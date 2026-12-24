@@ -187,17 +187,21 @@ pub fn build_inspect_native_enrichments(
         let diag = detect_exploded_stroke_text(doc, &StrokeOcrConfig::default());
         if diag.exploded_stroke_text_detected {
             let (ocr_status, recognized_texts, ocr_error, ocr_hint) =
-                match StrokeOcrSidecarClient::from_env(std::time::Duration::from_secs(15)) {
-                    Ok(client) => match client.recognize_rois(&diag.candidate_text_rois) {
-                        Ok(rec) => ("recognized", Some(rec), None, None),
-                        Err(e) => ("sidecar_error", None, Some(e.to_string()), None),
-                    },
-                    Err(_) => (
+                match cad_runtime::runtime_config::RuntimeConfig::from_env().ocr_sidecar {
+                    Some(command) => {
+                        let timeout = std::time::Duration::from_secs(15);
+                        let client = StrokeOcrSidecarClient::new(command, Vec::new(), timeout);
+                        match client.recognize_rois(&diag.candidate_text_rois) {
+                            Ok(rec) => ("recognized", Some(rec), None, None),
+                            Err(e) => ("sidecar_error", None, Some(e.to_string()), None),
+                        }
+                    }
+                    None => (
                         "sidecar_not_configured",
                         None,
                         None,
                         Some(
-                            "Set CADPEEK_OCR_SIDECAR=/path/to/ocr_worker to run offline OCR on detected stroke ROIs",
+                            "Set MAIYULAO_OCR_SIDECAR=/path/to/ocr_worker to run offline OCR on detected stroke ROIs",
                         ),
                     ),
                 };

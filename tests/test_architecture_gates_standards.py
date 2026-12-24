@@ -168,6 +168,23 @@ class TestStandardsRatchetGatesP2(unittest.TestCase):
             self.assertIn("[P2-CENTRALIZED-ENV-CONFIG]", errs[0])
             self.assertIn("2 > 0", errs[0])
 
+    def test_p2_centralized_env_config_allows_only_listed_platform_path(self) -> None:
+        self.assertEqual(vag.LEGACY_ENV_VAR_FILES, {})
+        platform = 'pub fn p() -> Option<std::ffi::OsString> { std::env::var_os("ProgramFiles") }\n'
+        other = 'pub fn q() -> Option<std::ffi::OsString> { std::env::var_os("CADPEEK_SHX_DIR") }\n'
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shx = "rust/crates/cad-shx/src/lib.rs"
+            _write(root, shx, platform)
+            self.assertEqual(vag.check_centralized_env_config(root), [])
+
+            # Any other variable in the same file, or the same variable elsewhere, still fails
+            _write(root, shx, platform + other)
+            _write(root, "rust/cadpeek_rs/src/leaky.rs", platform)
+            errs = vag.check_centralized_env_config(root)
+            self.assertEqual(len(errs), 2)
+            self.assertTrue(all("1 > 0" in e for e in errs), errs)
+
     def test_p2_no_prod_cad_review_env(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

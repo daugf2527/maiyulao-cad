@@ -14,7 +14,7 @@
 //! - plan door / window tags
 //!
 //! Ablation is decided once at the sidecar registry boundary
-//! (`cad_kernel::domain_lexicons_disabled()`); nothing in this module reads the environment.
+//! (`crate::domain_lexicons_disabled()`); nothing in this module reads the environment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;

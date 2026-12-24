@@ -1515,7 +1515,7 @@ fn parse_schedule_rows(
 ) -> Vec<(String, usize, String)> {
     // Schedule title / code / qty / summary headers are all lexicons, so the whole
     // schedule parse is off under `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
-    if cad_kernel::domain_lexicons_disabled() || rows.len() < 2 {
+    if crate::domain_lexicons_disabled() || rows.len() < 2 {
         return Vec::new();
     }
     // Locate header row (within first 3 rows) containing code + qty column headers
@@ -2194,7 +2194,7 @@ impl AecDomainAnalyzer {
                     .median_text_height
                     .is_some_and(|h| h > 0. && b.gap_min >= 3. * h)
         });
-        let has_aec_layer = !cad_kernel::domain_lexicons_disabled()
+        let has_aec_layer = !crate::domain_lexicons_disabled()
             && scene.layer_distribution.keys().any(|ly| {
                 let u = ly.to_ascii_uppercase();
                 u.contains("WALL")
@@ -2433,7 +2433,7 @@ mod tests {
     fn schedule_header_lexicon_follows_ablation_switch() {
         // door/window schedule header words are a lexicon.
         // The switch is cached per process: also run this test once with it on.
-        if !cad_kernel::domain_lexicons_disabled() {
+        if !crate::domain_lexicons_disabled() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "domains::aec::tests::schedule_header_lexicon_follows_ablation_switch"])
                 .env("MAIYULAO_DISABLE_DOMAIN_LEXICONS", "1")
@@ -2448,8 +2448,8 @@ mod tests {
             .map(|r| r.iter().map(|c| c.to_string()).collect())
             .collect();
         let items = parse_schedule_rows("DOOR SCHEDULE", &rows);
-        assert_eq!(items.is_empty(), cad_kernel::domain_lexicons_disabled());
-        if !cad_kernel::domain_lexicons_disabled() {
+        assert_eq!(items.is_empty(), crate::domain_lexicons_disabled());
+        if !crate::domain_lexicons_disabled() {
             assert_eq!(items.len(), 2);
         }
     }

@@ -2694,7 +2694,7 @@ impl McadDomainAnalyzer {
             let max_span = w.max(h);
             max_span > 5.0 && max_span <= 1250.0
         });
-        let has_mech_layer = !cad_kernel::domain_lexicons_disabled()
+        let has_mech_layer = !crate::domain_lexicons_disabled()
             && scene.layer_distribution.keys().any(|ly| {
                 let u = ly.to_ascii_uppercase();
                 u.contains("CENTER")

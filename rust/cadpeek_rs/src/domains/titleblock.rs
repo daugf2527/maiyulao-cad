@@ -1295,7 +1295,7 @@ impl cad_plugin_api::DomainAnalyzer for TitleblockAnalyzer {
                 detected_frame_count: scene.detected_frame_count,
                 headerless_cells_count: scene.headerless_titleblock_cells.len(),
                 custom_alias_slots: pack.titleblock_aliases.keys().cloned().collect(),
-                lexicon_ablation_enabled: cad_kernel::domain_lexicons_disabled(),
+                lexicon_ablation_enabled: crate::domain_lexicons_disabled(),
                 matched_signals: evidence.signal_names(),
             },
         )

@@ -1,7 +1,11 @@
-//! Single workspace source of truth for ablation switches read from the environment:
-//! - `MAIYULAO_DISABLE_DOMAIN_LEXICONS` (domain-lexicon ablation, see [`domain_lexicons_disabled`]);
-//! - `MAIYULAO_DISABLE_PROJECT_CONSISTENCY` (project consistency checks of directory and sheet-set
-//!   audits, see [`project_consistency_disabled`]).
+//! Single workspace source of truth for the ablation switches:
+//! - [`domain_lexicons_disabled`] (domain-lexicon ablation);
+//! - [`project_consistency_disabled`] (project consistency checks of directory and sheet-set
+//!   audits).
+//!
+//! This crate sits below `cad-runtime` and never reads the environment: the host injects the
+//! `RuntimeConfig` values through [`register_ablation_source`]. Until it does, both switches are
+//! off.
 //!
 //! All domain hook registries (`cad_protocol`, `doc_loader`, `decode_ctx`, `protocol`,
 //! `render`, `batch_frames`, `format_units`) consult [`domain_lexicons_disabled`] at the
@@ -10,44 +14,40 @@
 
 use std::sync::OnceLock;
 
-/// Truthy environment flag: `1`, `true`, `yes` or `on` (trimmed, case-insensitive).
-fn env_flag(var: &str) -> bool {
-    std::env::var(var).ok().is_some_and(|v| {
-        let s = v.trim();
-        s == "1"
-            || s.eq_ignore_ascii_case("true")
-            || s.eq_ignore_ascii_case("yes")
-            || s.eq_ignore_ascii_case("on")
-    })
+/// Values of the ablation switches; the default leaves everything enabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AblationSwitches {
+    pub domain_lexicons_disabled: bool,
+    pub project_consistency_disabled: bool,
 }
 
-/// Returns `true` when domain-lexicon ablation is active via
-/// `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` (or legacy aliases
-/// `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1` / `MAIYULAO_NO_TITLEBLOCK_LEXICON=1`).
-///
-/// Cached once via `OnceLock` so hot cell-level loops avoid repeated `getenv` calls
-/// and POSIX `environ` races under concurrent MCP / PyO3 threads.
+static SOURCE: OnceLock<fn() -> AblationSwitches> = OnceLock::new();
+
+/// Set where the switches come from; only the first call takes effect. `source` runs once, on the
+/// first query after registration rather than here, so a Python host can still set the variables
+/// between `import` and its first call.
+pub fn register_ablation_source(source: fn() -> AblationSwitches) {
+    let _ = SOURCE.set(source);
+}
+
+/// Cached once so hot cell-level loops stay cheap and the switches never change mid-process.
+#[inline]
+fn switches() -> AblationSwitches {
+    static CACHED: OnceLock<AblationSwitches> = OnceLock::new();
+    SOURCE.get().map_or_else(AblationSwitches::default, |source| *CACHED.get_or_init(source))
+}
+
+/// Returns `true` when domain-lexicon ablation is active.
 #[inline]
 pub fn domain_lexicons_disabled() -> bool {
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        [
-            "MAIYULAO_DISABLE_DOMAIN_LEXICONS",
-            "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN",
-            "MAIYULAO_NO_TITLEBLOCK_LEXICON",
-        ]
-        .into_iter()
-        .any(env_flag)
-    })
+    switches().domain_lexicons_disabled
 }
 
-/// Returns `true` when `MAIYULAO_DISABLE_PROJECT_CONSISTENCY=1` turns off the project
-/// consistency checks of `audit <dir>` / `audit <x.dst>`. Cached once via `OnceLock` like
-/// [`domain_lexicons_disabled`].
+/// Returns `true` when the project consistency checks of `audit <dir>` / `audit <x.dst>` are
+/// turned off.
 #[inline]
 pub fn project_consistency_disabled() -> bool {
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| env_flag("MAIYULAO_DISABLE_PROJECT_CONSISTENCY"))
+    switches().project_consistency_disabled
 }
 
 #[cfg(test)]
@@ -55,19 +55,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ablation_flag_defaults_false_when_unset() {
-        if std::env::var_os("MAIYULAO_DISABLE_DOMAIN_LEXICONS").is_none()
-            && std::env::var_os("MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN").is_none()
-            && std::env::var_os("MAIYULAO_NO_TITLEBLOCK_LEXICON").is_none()
-        {
-            assert!(!domain_lexicons_disabled());
-        }
-    }
-
-    #[test]
-    fn project_consistency_flag_defaults_false_when_unset() {
-        if std::env::var_os("MAIYULAO_DISABLE_PROJECT_CONSISTENCY").is_none() {
-            assert!(!project_consistency_disabled());
-        }
+    fn switches_are_off_until_a_source_is_registered() {
+        assert!(!domain_lexicons_disabled());
+        assert!(!project_consistency_disabled());
     }
 }

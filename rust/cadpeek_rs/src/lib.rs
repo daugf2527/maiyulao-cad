@@ -313,9 +313,41 @@ pub use cad_kernel::{
     parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote, LayerState, MAX_BLOCK_DEPTH,
 };
 
+/// Inject `RuntimeConfig` into `cad-kernel` and `cad-shx`, which sit below `cad-runtime` and
+/// never read the environment themselves (#283).
+fn ensure_runtime_config_injected() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        use cad_runtime::runtime_config::RuntimeConfig;
+        cad_kernel::register_ablation_source(|| {
+            let cfg = RuntimeConfig::from_env();
+            cad_kernel::AblationSwitches {
+                domain_lexicons_disabled: cfg.domain_lexicons_disabled,
+                project_consistency_disabled: cfg.project_consistency_disabled,
+            }
+        });
+        cad_shx::register_shx_dir_source(RuntimeConfig::shx_dir_from_env);
+        let cfg = RuntimeConfig::from_env();
+        cad_shx::register_shx_cache_limits(cad_shx::CacheLimits {
+            max_entries: cfg.shx_cache_entries,
+            max_bytes: cfg.shx_cache_bytes(),
+        });
+    });
+}
+
+/// The domain-lexicon ablation switch. Code in this crate calls this wrapper instead of
+/// `cad_kernel`'s query, so the switch is injected even when it is checked before any hook
+/// registration.
+#[inline]
+pub fn domain_lexicons_disabled() -> bool {
+    ensure_runtime_config_injected();
+    cad_kernel::domain_lexicons_disabled()
+}
+
 /// Register all process-level idle-cache eviction hooks into `cad_runtime::memory_budget`
 /// so `memory_budget` holds zero upward imports into `scene_ir`, `doc_loader`, or `render`.
 pub(crate) fn ensure_cache_eviction_hooks_registered() {
+    ensure_runtime_config_injected();
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         cad_runtime::memory_budget::register_cache_eviction_hook(
@@ -327,11 +359,6 @@ pub(crate) fn ensure_cache_eviction_hooks_registered() {
         cad_runtime::memory_budget::register_font_cache_clear_hook(
             crate::render::clear_font_caches,
         );
-        let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
-        cad_shx::register_shx_cache_limits(cad_shx::CacheLimits {
-            max_entries: cfg.shx_cache_entries,
-            max_bytes: cfg.shx_cache_bytes(),
-        });
     });
 }
 
@@ -416,9 +443,7 @@ pub mod text_decode {
     }
 }
 pub(crate) use text_decode::*;
-pub use cad_kernel::{
-    domain_lexicons_disabled, CadUnits, DegradationMeta, PhysicalMm, ScaleContext,
-};
+pub use cad_kernel::{CadUnits, DegradationMeta, PhysicalMm, ScaleContext};
 pub use text_decode::{
     decode_cad_text_rs, decode_cad_text_with_font_cp_rs, decode_cad_text_with_font_rs,
     maybe_trim_heap, register_heap_collector, strip_mtext_formatting,
