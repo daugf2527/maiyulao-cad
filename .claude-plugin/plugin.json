@@ -1,6 +1,6 @@
 {
   "name": "maiyulao-cad",
-  "version": "12.1.0",
+  "version": "12.2.0",
   "description": "CAD DWG/DXF Drawing, Editing, Inspection, BOM Takeoff & Audit (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust): exact closed-room area, catch faked DIMOVERRIDE dimensions, searchable CJK vector PDF, RANSAC diff & GIS tiles via cad_eval JS/TS compiler MCP (plus legacy 7-tool profile) + SOP skill. QQ Group: 450053762",
   "author": {
     "name": "Maiyulao CAD Contributors",
