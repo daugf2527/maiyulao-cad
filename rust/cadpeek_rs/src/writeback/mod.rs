@@ -7,10 +7,11 @@ mod dwg_tests;
 mod fidelity;
 pub(crate) mod inventory;
 mod preflight;
+pub(crate) mod r12;
 pub(crate) mod references;
 
 pub(crate) use conservation::{
-    same_attributes, same_block_identity, same_common, same_entity_geometry, same_review, same_spline_shape,
+    same_attributes, same_block_identity, same_common, same_owned, same_entity_geometry, same_review, same_spline_shape,
 };
 pub(crate) use fidelity::{
     verify_doc_settings, writeback_differences, writeback_fidelity_report,

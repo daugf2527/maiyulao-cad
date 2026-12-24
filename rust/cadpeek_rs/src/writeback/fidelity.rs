@@ -199,6 +199,8 @@ pub(crate) fn writeback_fidelity_report(
     actual: &CadDocument,
 ) -> WritebackFidelityReport {
     let mut issues = Vec::new();
+    let ids = super::r12::Identities::new(expected, actual);
+    let indexed = super::r12::native(expected, actual);
     let known_handles = collect_known_handles(expected);
     if expected.version != actual.version {
         issues.push(format!(
@@ -261,8 +263,10 @@ pub(crate) fn writeback_fidelity_report(
     // Several SHX shape records can legitimately share the empty name.
     let by_handle: std::collections::HashMap<_,_> =
         actual.text_styles.iter().map(|s| (s.handle,s)).collect();
+    let mut ordered = actual.text_styles.iter();
     for style in expected.text_styles.iter() {
-        if by_handle.get(&style.handle).is_none_or(|s| {
+        let saved = if indexed { ordered.next() } else { by_handle.get(&style.handle).copied() };
+        if saved.is_none_or(|s| {
             style.name != s.name || style.flags != s.flags
                 || style.font_file != s.font_file || style.big_font_file != s.big_font_file
                 || style.true_type_font != s.true_type_font || style.is_vertical != s.is_vertical
@@ -273,6 +277,9 @@ pub(crate) fn writeback_fidelity_report(
         }) {
             text_styles.record(style.handle);
         }
+    }
+    if indexed && ordered.next().is_some() {
+        issues.push("extra_text_styles".into());
     }
     text_styles.report("text_style_content", &mut issues);
     let mut blocks = 0usize;
@@ -300,7 +307,7 @@ pub(crate) fn writeback_fidelity_report(
         if br.name != saved.name && br.is_anonymous() && br.name.starts_with("*D") {
             renumbered.insert(br.name.as_str(), saved.name.as_str());
         }
-        if br.handle != saved.handle
+        if ids.block(br.handle) != saved.handle
             || br.entity_handles != saved.entity_handles
             || before_order.handle_view(br.handle,&br.entity_handles)
                 != after_order.handle_view(saved.handle,&saved.entity_handles)
@@ -344,7 +351,7 @@ pub(crate) fn writeback_fidelity_report(
         };
         let mut entity_lossy = false;
         if crate::dxftype_name(e) != crate::dxftype_name(saved)
-            || !conservation::same_common(e.common(), saved.common())
+            || !conservation::same_owned(e.common(), saved.common(), ids.block(e.common().owner_handle))
         {
             common.record(handle);
             entity_lossy = true;
@@ -456,9 +463,9 @@ pub(crate) fn writeback_fidelity_report(
         if expected.is_unwritten_object(obj) {
             continue;
         }
-        match actual.objects.get(&h) {
+        match actual.objects.get(&ids.object(h)) {
             None => objects_missing += 1,
-            Some(saved) if !super::references::same_object(obj, saved) => object_content.record(h),
+            Some(saved) if !ids.same_object(obj, saved) => object_content.record(h),
             _ => {}
         }
     }
@@ -544,6 +551,7 @@ pub(crate) fn verify_doc_settings(
             )));
         }
     }
+    let ids = super::r12::Identities::new(expected, actual);
     for obj in expected.objects.values() {
         if let ObjectType::Layout(l) = obj {
             if l.viewports.is_empty() {
@@ -569,7 +577,7 @@ pub(crate) fn verify_doc_settings(
                 || !near(l.plot_origin_y, saved.plot_origin_y)
                 || !near(l.plot_scale_numerator, saved.plot_scale_numerator)
                 || !near(l.plot_scale_denominator, saved.plot_scale_denominator)
-                || l.block_record != saved.block_record
+                || ids.block(l.block_record) != saved.block_record
             {
                 return Err(crate::CadError::runtime(format!(
                     "layout settings changed: {}",

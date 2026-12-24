@@ -85,21 +85,23 @@ pub(super) fn verify(expected: &CadDocument, actual: &CadDocument) -> Result<(),
     if actual.layers.iter().next().is_none_or(|l| l.name != "0") {
         return Err(loss("DWG layer 0 must be first"));
     }
+    let indexed = super::r12::native(expected, actual);
     if !expected
         .layers
         .iter()
-        .map(|l| (l.handle, &l.name))
-        .eq(actual.layers.iter().map(|l| (l.handle, &l.name)))
+        .map(|l| ((!indexed).then_some(l.handle), &l.name))
+        .eq(actual.layers.iter().map(|l| ((!indexed).then_some(l.handle), &l.name)))
     {
         return Err(loss("DWG layer control order or membership changed"));
     }
     for key in ["ACAD_MLEADERSTYLE", "ACAD_TABLESTYLE"] {
         verify_dictionary(expected, actual, key)?;
     }
+    let ids = super::r12::Identities::new(expected, actual);
     for (handle, object) in &expected.objects {
         if !actual
             .objects
-            .get(handle)
+            .get(&ids.object(*handle))
             .is_some_and(|saved| std::mem::discriminant(object) == std::mem::discriminant(saved))
         {
             return Err(loss(format!("Missing or retyped DWG object at {handle}")));

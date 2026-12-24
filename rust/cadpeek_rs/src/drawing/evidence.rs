@@ -180,8 +180,8 @@ impl Assertion {
     }
 }
 
-fn equivalent(a: &EntityType, b: &EntityType) -> bool {
-    writeback::same_common(a.common(), b.common())
+fn equivalent(a: &EntityType, b: &EntityType, owner: Handle) -> bool {
+    writeback::same_owned(a.common(), b.common(), owner)
         && a.common().extended_data == b.common().extended_data
         && writeback::same_geometry_payload(a, b)
         && writeback::same_attributes(a, b)
@@ -202,6 +202,7 @@ pub(super) fn verify(
         .get("*Model_Space")
         .ok_or("missing Model")?
         .handle;
+    let read_model = writeback::r12::Identities::new(original, read).block(model);
     let mut modified = Vec::new();
     let mut added = Vec::new();
     let mut removed = Vec::new();
@@ -218,7 +219,7 @@ pub(super) fn verify(
             // Format tolerances grow with absolute coordinates. They can
             // explain round-trip noise on a net no-op, not erase a real edit.
             Some(after) if before == after => continue,
-            Some(after) if working.get_entity(h) == Some(before) && equivalent(before, after) => {
+            Some(after) if working.get_entity(h) == Some(before) && equivalent(before, after, read_model) => {
                 continue;
             }
             Some(_) => modified.push(h),
@@ -227,7 +228,7 @@ pub(super) fn verify(
     }
     for e in read.entities() {
         let c = e.common();
-        if c.owner_handle == model && original.get_entity(c.handle).is_none() {
+        if c.owner_handle == read_model && original.get_entity(c.handle).is_none() {
             added.push(c.handle);
             changed.insert(c.handle);
         }

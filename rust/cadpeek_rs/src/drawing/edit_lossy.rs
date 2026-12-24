@@ -423,7 +423,13 @@ fn describe_entity_diff(
     let a = expected.common();
     let b_cow = normalize_common_for_version(read.version, a, actual.common());
     let b = b_cow.as_ref();
-    if !writeback::same_common(a, b) {
+    let same = if writeback::r12::native(working, read) {
+        let owner = writeback::r12::Identities::new(working, read).block(a.owner_handle);
+        writeback::same_owned(a, b, owner)
+    } else {
+        writeback::same_common(a, b)
+    };
+    if !same {
         let mut diffs = Vec::new();
         if a.handle != b.handle { diffs.push(format!("handle({:?}->{:?})", a.handle, b.handle)); }
         if a.owner_handle != b.owner_handle { diffs.push(format!("owner({:?}->{:?})", a.owner_handle, b.owner_handle)); }

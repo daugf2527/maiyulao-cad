@@ -208,3 +208,33 @@ fn native_mesh_marker_cannot_be_renumbered_or_forgotten() {
         }
     }
 }
+
+#[test]
+fn r12_uses_ordered_layer_indices_but_never_remaps_stored_entities() {
+    let mut d = CadDocument::with_version(acadrust::DxfVersion::AC1009);
+    d.dwg_source_version = Some(d.version);
+    for name in ["A", "B"] {
+        let mut layer = acadrust::tables::Layer::new(name);
+        layer.handle = d.allocate_handle();
+        d.layers.add(layer).unwrap();
+    }
+    let h = d.add_entity(EntityType::Line(acadrust::entities::Line::new())).unwrap();
+    let mut saved = d.clone();
+    let shifted = saved.allocate_handle();
+    saved.layers.get_mut("A").unwrap().handle = shifted;
+    assert!(dwg::verify(&d, &saved).is_ok());
+    saved.dwg_source_version = None;
+    assert!(dwg::verify(&d, &saved).is_err());
+    saved.dwg_source_version = Some(d.version);
+    let layer = saved.layers.remove("A").unwrap();
+    saved.layers.add(layer).unwrap();
+    assert!(dwg::verify(&d, &saved).is_err());
+
+    let mut moved = d.clone();
+    moved.get_entity_mut(h).unwrap().common_mut().layer = "B".into();
+    assert!(!writeback_differences(&d, &moved).is_empty());
+    let mut reassigned = d.clone();
+    let paper = d.block_records.get("*Paper_Space").unwrap().handle;
+    reassigned.get_entity_mut(h).unwrap().common_mut().owner_handle = paper;
+    assert!(!writeback_differences(&d, &reassigned).is_empty());
+}

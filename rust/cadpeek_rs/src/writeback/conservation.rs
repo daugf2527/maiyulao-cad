@@ -191,8 +191,12 @@ fn canonical_linetype(s: &str) -> &str {
 }
 
 pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
+    same_owned(a, b, a.owner_handle)
+}
+
+pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> bool {
     a.handle == b.handle
-        && a.owner_handle == b.owner_handle
+        && owner == b.owner_handle
         && a.layer == b.layer
         && a.color == b.color
         && a.color_name == b.color_name
