@@ -10,7 +10,6 @@ description = "AutoCAD native engine enablers on top of acadrust (dynamic blocks
 acadrust = { workspace = true }
 cad-kernel = { path = "../cad-kernel" }
 cad-plugin-api = { path = "../cad-plugin-api" }
-regex = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 

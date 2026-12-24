@@ -318,7 +318,6 @@ dependencies = [
  "acadrust",
  "cad-kernel",
  "cad-plugin-api",
- "regex",
  "serde",
  "serde_json",
 ]
