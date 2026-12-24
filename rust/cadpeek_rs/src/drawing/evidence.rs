@@ -221,6 +221,7 @@ pub(super) fn verify(
         .ok_or("missing Model")?
         .handle;
     verify_linetypes(working, read, batch)?;
+    super::draw_order::verify(working, read, batch)?;
     let mut modified = Vec::new();
     let mut added = Vec::new();
     let mut removed = Vec::new();

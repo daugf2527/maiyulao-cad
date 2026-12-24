@@ -4,6 +4,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **Draw Order in Edits (`#509`)**: `annotate --edit`, `--create` and `cad.edit` accept `draw_order` to send Model objects to the back or front, or just behind other objects. A solid hatch no longer has to cover the text inside it.
 - **REGION Area (#280)**: Planar REGION entities whose boundary closes now report their net area (holes subtracted, projected onto XY) as one closed row per face in `query`, and the same area enters `measure` and `audit` totals. A ring shared by two adjacent faces is listed by `--loops` but not subtracted from their union. When a REGION covers part of a hole of another one, the totals are withheld with `unresolved_curve_containment`. `measure --source` and `render --source` accept these rows.
 - **REGION Area Certainty (#280)**: When the area of a REGION in the measured selection cannot be computed, `measure` and `audit` now withhold net and gross totals, report `area_certainty` `partial` or `unavailable` and name `acis_region_geometry_omitted(N)` instead of returning a total marked `exact`.
 - **REGION Placement (#280)**: Inside a drawing, REGION outlines no longer have their ACIS body placement applied twice, so `query`, `inspect`, `render` and block extents report them where they are drawn.
