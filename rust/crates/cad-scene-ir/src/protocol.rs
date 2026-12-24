@@ -299,6 +299,43 @@ fn hydrate_rich_decode(out: &cad_plugin_api::EnablerOutput) -> Option<TarchDecod
     serde_json::from_value(v.clone()).ok()
 }
 
+fn intern_decoded_from(source: Option<&str>) -> &'static str {
+    match source {
+        Some("dxf_group_codes") => "dxf_group_codes",
+        Some("dwg_proxy_text_payload") => "dwg_proxy_text_payload",
+        Some("tch_acadsharp_wall") => "tch_acadsharp_wall",
+        Some("tch_acadsharp_opening") => "tch_acadsharp_opening",
+        Some("tch_acadsharp_elevation") => "tch_acadsharp_elevation",
+        Some("tch_acadsharp_text") => "tch_acadsharp_text",
+        Some("tch_acadsharp_radiusdim") => "tch_acadsharp_radiusdim",
+        Some("tch_acadsharp_rectstair") => "tch_acadsharp_rectstair",
+        Some("tch_acadsharp_parallelstair") => "tch_acadsharp_parallelstair",
+        Some("tch_acadsharp_mountroof") => "tch_acadsharp_mountroof",
+        Some("tch_acadsharp_drawingindex") => "tch_acadsharp_drawingindex",
+        Some("tch_ac1018_space") => "tch_ac1018_space",
+        Some("tch_ac1018_t5_wall") => "tch_ac1018_t5_wall",
+        Some("tch_ac1018_t6_wall") => "tch_ac1018_t6_wall",
+        Some("tch_ac1018_t8_wall") => "tch_ac1018_t8_wall",
+        Some("tch_ac1018_tag06_wall") => "tch_ac1018_tag06_wall",
+        Some("tch_ac1021_t8_wall") => "tch_ac1021_t8_wall",
+        Some("tch_ac1027_wall") => "tch_ac1027_wall",
+        Some("tch_ac1018_t5_opening") => "tch_ac1018_t5_opening",
+        Some("tch_ac1018_t6_opening") => "tch_ac1018_t6_opening",
+        Some("tch_ac1018_t8_opening") => "tch_ac1018_t8_opening",
+        Some("tch_ac1018_t8_opening_props") => "tch_ac1018_t8_opening_props",
+        Some("tch_ac1018_tag06_opening") => "tch_ac1018_tag06_opening",
+        Some("tch_ac1021_t8_opening") => "tch_ac1021_t8_opening",
+        Some("tch_ac1027_opening") => "tch_ac1027_opening",
+        Some("tch_ac1015_t8_text") => "tch_ac1015_t8_text",
+        Some("tch_ac1018_t5_text") => "tch_ac1018_t5_text",
+        Some("tch_ac1018_t6_text") => "tch_ac1018_t6_text",
+        Some("tch_ac1018_t8_text") => "tch_ac1018_t8_text",
+        Some("tch_binary_stream_dimension2") => "tch_binary_stream_dimension2",
+        Some("tch_binary_inline_dimension2") => "tch_binary_inline_dimension2",
+        _ => "dwg_binary_payload",
+    }
+}
+
 /// Deterministically decode a single custom entity via the registered [`cad_plugin_api::EnablerRegistry`]
 /// for kernel SceneIR/normalize use.
 pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
@@ -359,10 +396,18 @@ pub fn decode_single_tarch_dxf_entity_scaled(
     let out = enabler.decode_entity(&view);
     let mut dec = hydrate_rich_decode(&out)?;
     dec.handle = handle;
-    dec.decoded_from = match out.semantic_props.get("decoded_from").and_then(|v| v.as_str()) {
-        Some("dxf_group_codes") => "dxf_group_codes",
-        _ => "dwg_binary_payload",
-    };
+    if let EntityType::Unknown(u) = ent {
+        dec.has_proxy_graphics = u
+            .common
+            .graphic_data
+            .as_deref()
+            .is_some_and(|b| !b.is_empty());
+    }
+    dec.decoded_from = intern_decoded_from(
+        out.semantic_props
+            .get("decoded_from")
+            .and_then(|v| v.as_str()),
+    );
     Some(dec)
 }
 

@@ -2163,6 +2163,8 @@ impl<'a> RichBuildCtx<'a> {
             };
             let mut emitted = false;
             let mut first_emitted = false;
+            let text_rot_rad =
+                effective_text_rot(dec.rotation_deg.unwrap_or(0.0).to_radians(), 1.0, mat);
             for (line_idx, line) in lines.iter().enumerate() {
                 let line = line.trim_end();
                 if line.is_empty() {
@@ -2175,7 +2177,7 @@ impl<'a> RichBuildCtx<'a> {
                         anchor_world: [wx, wy - line_idx as f64 * line_step],
                         height_world,
                         width_factor: 0.85,
-                        rotation_rad: 0.0,
+                        rotation_rad: text_rot_rad,
                         align_x: 0.0,
                         align_y: 0.0,
                         underlined: false,
@@ -2198,7 +2200,7 @@ impl<'a> RichBuildCtx<'a> {
             // their decoded point sequence (callout leaders). Draw it under the
             // text so the annotation reads as a leadered label rather than
             // floating text.
-            if dec.points.len() >= 2 {
+            if !self.text_only && dec.points.len() >= 2 {
                 let pts: Vec<[f64; 2]> = dec
                     .points
                     .iter()
@@ -2221,71 +2223,12 @@ impl<'a> RichBuildCtx<'a> {
             return emitted;
         }
         if let Some(chain) = dec.dimension_chain() {
-            // Geometry and labels come fully converted from the shared builder
-            // on the decoded entity; this path only maps them into rich
-            // primitives, transforming coordinates into world space.
-            let n = chain.dimline.len();
-            if n >= 2 {
-                let to_world = |p: [f64; 2]| {
-                    let (wx, wy) = mat.apply(p[0], p[1]);
-                    [wx, wy]
-                };
-                let mut push_line = |a: [f64; 2], b: [f64; 2]| {
-                    self.primitives.push(RichPrimitive::StrokePolyline {
-                        pts: vec![to_world(a), to_world(b)],
-                        closed: false,
-                        style: style_id,
-                        width_mul: 1.0,
-                        constant_width_world: 0.0,
-                        force_solid: false,
-                        explicit_dash_px: None,
-                        clip_id,
-                    });
-                };
-                push_line(chain.dimline[0], chain.dimline[n - 1]);
-                // A degraded chain draws the dimension line on the measured
-                // line, so its extension lines would be zero-length.
-                if !chain.degraded {
-                    for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
-                        push_line(*m, *d);
-                    }
-                }
-                // Decoded label height when present; otherwise a fixed 3.0 paper-unit
-                // height x max($DIMSCALE, 1), the fixed fallback for decoded dimension
-                // runs. Unlike TOLERANCE it is not derived from $DIMTXT/$INSUNITS.
-                let height_world = self.resolve_custom_dim_label_height_world(
-                    chain.label_height,
-                    mat.scale_est(),
-                    clip_id,
-                );
-                let dir = dec.direction_rad.unwrap_or(0.0);
-                for (mid, content) in &chain.labels {
-                    let (wx, wy) = mat.apply(mid[0], mid[1]);
-                    self.primitives.push(RichPrimitive::PositionedText(Box::new(
-                        crate::rich_ir::PositionedTextData {
-                            text: content.clone(),
-                            anchor_world: [wx, wy],
-                            height_world,
-                            width_factor: 0.85,
-                            rotation_rad: dir,
-                            align_x: 0.5,
-                            align_y: -0.2,
-                            underlined: false,
-                            primary_font: String::new(),
-                            big_font: String::new(),
-                            etype: "TEXT",
-                            handle: Some(dec.handle.clone()),
-                            is_label: true,
-                            label_group: None,
-                            group_full_text: None,
-                            group_anchor_world: None,
-                            style: style_id,
-                            clip_id,
-                        },
-                    )));
-                }
+            if self.emit_custom_dim_chain(&dec, &chain, mat, style_id, clip_id) {
                 return true;
             }
+        }
+        if self.text_only {
+            return false;
         }
         if !dec.detail_polylines.is_empty()
             && self.emit_detail_polylines(&dec.detail_polylines, mat, style_id, clip_id)
@@ -2297,6 +2240,81 @@ impl<'a> RichBuildCtx<'a> {
         }
         self.skip_entity(e, "missing_custom_geometry");
         false
+    }
+
+    fn emit_custom_dim_chain(
+        &mut self,
+        dec: &crate::protocol::TarchDecodedEntity,
+        chain: &crate::protocol::DimensionChainGeometry,
+        mat: &SceneMat2D,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        let n = chain.dimline.len();
+        if n < 2 {
+            return false;
+        }
+        let mut emitted = false;
+        if !self.text_only {
+            let to_world = |p: [f64; 2]| {
+                let (wx, wy) = mat.apply(p[0], p[1]);
+                [wx, wy]
+            };
+            let mut push_line = |a: [f64; 2], b: [f64; 2]| {
+                self.primitives.push(RichPrimitive::StrokePolyline {
+                    pts: vec![to_world(a), to_world(b)],
+                    closed: false,
+                    style: style_id,
+                    width_mul: 1.0,
+                    constant_width_world: 0.0,
+                    force_solid: false,
+                    explicit_dash_px: None,
+                    clip_id,
+                });
+            };
+            push_line(chain.dimline[0], chain.dimline[n - 1]);
+            // A degraded chain draws the dimension line on the measured
+            // line, so its extension lines would be zero-length.
+            if !chain.degraded {
+                for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
+                    push_line(*m, *d);
+                }
+            }
+            emitted = true;
+        }
+        let height_world = self.resolve_custom_dim_label_height_world(
+            chain.label_height,
+            mat.scale_est(),
+            clip_id,
+        );
+        let dir = dec.direction_rad.unwrap_or(0.0);
+        for (mid, content) in &chain.labels {
+            let (wx, wy) = mat.apply(mid[0], mid[1]);
+            self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                crate::rich_ir::PositionedTextData {
+                    text: content.clone(),
+                    anchor_world: [wx, wy],
+                    height_world,
+                    width_factor: 0.85,
+                    rotation_rad: dir,
+                    align_x: 0.5,
+                    align_y: -0.2,
+                    underlined: false,
+                    primary_font: String::new(),
+                    big_font: String::new(),
+                    etype: "TEXT",
+                    handle: Some(dec.handle.clone()),
+                    is_label: true,
+                    label_group: None,
+                    group_full_text: None,
+                    group_anchor_world: None,
+                    style: style_id,
+                    clip_id,
+                },
+            )));
+            emitted = true;
+        }
+        emitted
     }
 
     fn emit_custom_outline(
@@ -2322,56 +2340,57 @@ impl<'a> RichBuildCtx<'a> {
         true
     }
 
-    fn emit_proxy_fallback(
+    fn emit_proxy_real_graphics(
         &mut self,
-        e: &EntityType,
+        pf: &crate::fidelity_ext::ProxyFallback,
         mat: SceneMat2D,
-        eff_layer: &str,
         style_id: StyleId,
         clip_id: Option<u32>,
     ) -> bool {
-        let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &self.decode_ctx) else {
+        if pf.is_placeholder || (pf.polylines.is_empty() && pf.texts.is_empty()) {
             return false;
-        };
-        if !pf.polylines.is_empty() || !pf.texts.is_empty() {
-            if !self.text_only {
-                for poly in &pf.polylines {
-                    if poly.len() >= 2 {
-                        let wpts: Vec<[f64; 2]> = poly
-                            .iter()
-                            .map(|&(x, y)| {
-                                let (wx, wy) = mat.apply(x, y);
-                                [wx, wy]
-                            })
-                            .collect();
-                        self.primitives.push(RichPrimitive::StrokePolyline {
-                            pts: wpts,
-                            closed: false,
-                            style: style_id,
-                            width_mul: 1.0,
-                            constant_width_world: 0.0,
-                            force_solid: false,
-                            explicit_dash_px: None,
-                            clip_id,
-                        });
-                    }
+        }
+        let mut emitted = false;
+        if !self.text_only {
+            for poly in &pf.polylines {
+                if poly.len() >= 2 {
+                    let wpts: Vec<[f64; 2]> = poly
+                        .iter()
+                        .map(|&(x, y)| {
+                            let (wx, wy) = mat.apply(x, y);
+                            [wx, wy]
+                        })
+                        .collect();
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: wpts,
+                        closed: false,
+                        style: style_id,
+                        width_mul: 1.0,
+                        constant_width_world: 0.0,
+                        force_solid: false,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
+                    emitted = true;
                 }
             }
-            let bbox_h = pf
-                .bounds
-                .map(|((_, y0), (_, y1))| (y1 - y0).abs() * mat.scale_est());
-            let has_polylines = !pf.polylines.is_empty();
-            for (tx, ty, th, txt) in &pf.texts {
-                let trimmed = txt.trim();
-                if trimmed.is_empty()
-                    || self.proxy_banners.is_proxy_banner(trimmed, &pf.class_name)
-                    || should_skip_proxy_stub_text(trimmed, pf.is_placeholder, has_polylines)
-                {
-                    continue;
-                }
-                let (wx, wy) = mat.apply(*tx, *ty);
-                let h = cap_proxy_text_height(*th, mat.scale_est(), bbox_h);
-                self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
+        }
+        let bbox_h = pf
+            .bounds
+            .map(|((_, y0), (_, y1))| (y1 - y0).abs() * mat.scale_est());
+        let has_polylines = !pf.polylines.is_empty();
+        for (tx, ty, th, txt) in &pf.texts {
+            let trimmed = txt.trim();
+            if trimmed.is_empty()
+                || self.proxy_banners.is_proxy_banner(trimmed, &pf.class_name)
+                || should_skip_proxy_stub_text(trimmed, pf.is_placeholder, has_polylines)
+            {
+                continue;
+            }
+            let (wx, wy) = mat.apply(*tx, *ty);
+            let h = cap_proxy_text_height(*th, mat.scale_est(), bbox_h);
+            self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                crate::rich_ir::PositionedTextData {
                     text: trimmed.to_string(),
                     anchor_world: [wx, wy],
                     height_world: h,
@@ -2390,10 +2409,20 @@ impl<'a> RichBuildCtx<'a> {
                     group_anchor_world: None,
                     style: style_id,
                     clip_id,
-                })));
-            }
-            return true;
+                },
+            )));
+            emitted = true;
         }
+        emitted
+    }
+
+    fn emit_proxy_placeholder_bounds(
+        &mut self,
+        pf: &crate::fidelity_ext::ProxyFallback,
+        mat: SceneMat2D,
+        eff_layer: &str,
+        clip_id: Option<u32>,
+    ) {
         if !self.text_only {
             if let Some(((x0, y0), (x1, y1))) = pf.bounds {
                 let p0 = mat.apply(x0, y0);
@@ -2417,6 +2446,7 @@ impl<'a> RichBuildCtx<'a> {
                 if sw >= 40.0 && sh >= 18.0 {
                     let label = pf
                         .placeholder_label
+                        .clone()
                         .unwrap_or_else(|| format!("[PROXY: {}]", pf.class_name));
                     let cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0);
                     let cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1);
@@ -2426,30 +2456,31 @@ impl<'a> RichBuildCtx<'a> {
                         .clamp(7.5, 13.0)
                         .min(sh * 0.38);
                     let h_world = (target_px as f64) / (self.px_per_unit.max(1e-9) * 1.28);
-                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
-                        text: label,
-                        anchor_world: [cx, cy],
-                        height_world: h_world,
-                        width_factor: 0.85,
-                        rotation_rad: 0.0,
-                        align_x: 0.5,
-                        align_y: 0.5,
-                        underlined: false,
-                        primary_font: String::new(),
-                        big_font: String::new(),
-                        etype: "PLACEHOLDER",
-                        handle: None,
-                        is_label: false,
-                        label_group: None,
-                        group_full_text: None,
-                        group_anchor_world: None,
-                        style: label_style,
-                        clip_id,
-                    })));
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                        crate::rich_ir::PositionedTextData {
+                            text: label,
+                            anchor_world: [cx, cy],
+                            height_world: h_world,
+                            width_factor: 0.85,
+                            rotation_rad: 0.0,
+                            align_x: 0.5,
+                            align_y: 0.5,
+                            underlined: false,
+                            primary_font: String::new(),
+                            big_font: String::new(),
+                            etype: "PLACEHOLDER",
+                            handle: None,
+                            is_label: false,
+                            label_group: None,
+                            group_full_text: None,
+                            group_anchor_world: None,
+                            style: label_style,
+                            clip_id,
+                        },
+                    )));
                 }
             }
         }
-        false
     }
 
     fn visit_block(
@@ -2847,6 +2878,8 @@ impl<'a> RichBuildCtx<'a> {
                     | EntityType::Table(_)
                     | EntityType::MultiLeader(_)
                     | EntityType::Tolerance(_)
+                    | EntityType::Unknown(_)
+                    | EntityType::Extended(_)
             )
         {
             self.skip_entity(e, "text_only");
@@ -5180,20 +5213,21 @@ impl<'a> RichBuildCtx<'a> {
                     }
                 }
             }
-            EntityType::Extended(_) => {
-                // For PROXYGRAPHICS=0 TianZheng custom entities, prefer deterministic TArch
-                // architectural geometry (double-line walls/columns/openings) before generic
-                // proxy placeholders. Entities WITH real AcGi proxy graphics return `false`
-                // from `emit_tarch_dxf_fallback` and fall straight into `emit_proxy_fallback`.
-                if !self.emit_tarch_dxf_fallback(e, &mat, style_id, clip_id) {
-                    self.emit_proxy_fallback(e, mat, eff_layer, style_id, clip_id);
-                }
-            }
-            EntityType::Unknown(_) => {
-                if !self.emit_tarch_dxf_fallback(e, &mat, style_id, clip_id)
-                    && !self.emit_proxy_fallback(e, mat, eff_layer, style_id, clip_id)
-                {
-                    self.note_unsupported("UNKNOWN");
+            EntityType::Extended(_) | EntityType::Unknown(_) => {
+                // Dual-track contract: prefer real non-placeholder AcGi proxy graphics first;
+                // fall back to deterministic custom-entity decoders only when no real proxy
+                // graphics were emitted, and render placeholder bounds strictly last.
+                let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &self.decode_ctx);
+                let emitted_proxy = pf
+                    .as_ref()
+                    .is_some_and(|p| self.emit_proxy_real_graphics(p, mat, style_id, clip_id));
+                if !emitted_proxy && !self.emit_tarch_dxf_fallback(e, &mat, style_id, clip_id) {
+                    if let Some(p) = pf.as_ref() {
+                        self.emit_proxy_placeholder_bounds(p, mat, eff_layer, clip_id);
+                    }
+                    if matches!(e, EntityType::Unknown(_)) {
+                        self.note_unsupported("UNKNOWN");
+                    }
                 }
             }
             _ => {}

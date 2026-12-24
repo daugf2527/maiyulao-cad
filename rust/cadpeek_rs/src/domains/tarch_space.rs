@@ -202,6 +202,19 @@ pub fn decode_space_entity(
         return None;
     }
     let payload_start = common_payload_start(raw, handle_bits, version)?;
+    decode_space_entity_at(dxf_name, raw, payload_start, version)
+}
+
+/// Decode an AC1018 `TCH_SPACE` using a precomputed `payload_start`.
+pub(crate) fn decode_space_entity_at(
+    dxf_name: &str,
+    raw: &[u8],
+    payload_start: i64,
+    version: DxfVersion,
+) -> Option<TarchDecodedEntity> {
+    if !dxf_name.eq_ignore_ascii_case("TCH_SPACE") || version != DxfVersion::AC1018 {
+        return None;
+    }
     let space = read_tch_space(raw, payload_start)?;
     let outline_obj = TchOutline {
         flags: 0,
