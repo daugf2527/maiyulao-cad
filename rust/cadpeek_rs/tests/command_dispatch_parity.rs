@@ -595,6 +595,51 @@ fn cli_and_mcp_fail_closed_with_identical_error_codes() {
 }
 
 #[test]
+fn render_modes_without_a_region_refuse_one() {
+    let tmp = hermetic_tempdir();
+    let dwg = stage_fixture(tmp.path(), "lineweights.dwg");
+    let dwg_s = dwg.to_str().unwrap();
+    let glb = tmp.path().join("out.glb");
+    let dir = tmp.path().join("out_dir");
+    let cad = tmp.path().join("cad_dir");
+    let (glb_s, dir_s, cad_s) =
+        (glb.to_str().unwrap(), dir.to_str().unwrap(), cad.to_str().unwrap());
+
+    for (out, flags, options) in [
+        (dir_s, vec!["--tiles"], json!({ "tiles": true })),
+        (dir_s, vec!["--preview"], json!({ "preview": true })),
+        (dir_s, vec!["--split-frames"], json!({ "split_frames": true })),
+        (dir_s, vec!["--split-frames", "--format", "pdf"],
+            json!({ "split_frames": true, "format": "pdf" })),
+        (dir_s, vec!["--export-cad-dir", cad_s], json!({ "export_cad_dir": cad_s })),
+        (glb_s, vec![], json!({})),
+    ] {
+        for (region, value) in [("bbox", "0,0,10,10"), ("norm", "0.1,0.1,0.5,0.5")] {
+            let region_flag = format!("--{region}");
+            let mut args = vec!["render", dwg_s, "-o", out, region_flag.as_str(), value, "--json"];
+            args.extend(&flags);
+            let mut mcp_args = options.clone();
+            mcp_args["file"] = json!(dwg_s);
+            mcp_args["out"] = json!(out);
+            mcp_args[region] = json!(value);
+
+            let (rc, cli) = run_cli_json(&args);
+            let (err, mcp) = run_mcp_tool("cad_render", mcp_args, tmp.path());
+            assert_eq!(rc, 2, "{args:?}: {cli}");
+            assert!(err, "{args:?}: {mcp}");
+            for body in [&cli, &mcp] {
+                assert_eq!(body["error_code"], "INVALID_ARGS", "{args:?}: {body}");
+                let text = body.to_string();
+                assert!(text.contains("does not support bbox or norm"), "{args:?}: {text}");
+            }
+        }
+    }
+    for path in [&glb, &dir, &cad] {
+        assert!(!path.exists(), "{path:?} was written");
+    }
+}
+
+#[test]
 fn cli_and_mcp_parity_on_measure_rooms_and_reconciliation() {
     let tmp = hermetic_tempdir();
     let bench_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");

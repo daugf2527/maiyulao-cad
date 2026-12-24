@@ -15,6 +15,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - **AC1009 (R12) DWG Edits (`#374`)**: Editing an R12 DWG no longer fails with `LOSSY_WRITE_REFUSED: readback altered … owner(…)`. R12 stores no handles for block records, text styles and layouts, so they are renumbered on every read; readback verification now restores them by name before comparing. Real owner changes, ambiguous names and handle collisions are still refused.
 - **ByLayer / ByBlock in Drawing Edits (`#450`)**: `color` and `lineweight` of an entity now accept `"ByLayer"` and `"ByBlock"`, and `lineweight` also `"Default"`, in `annotate --edit`, `--create` and `cad_eval` edits. Changing the color of a DWG object that had a color book color is no longer refused.
 - **Centralized Environment Configuration (#283)**: `cad-kernel`, `cad-shx` and `cad-sidecar` no longer read environment variables; the CLI, MCP and Python entry points inject `RuntimeConfig` values. Added `MAIYULAO_SHX_DIR` and `MAIYULAO_OCR_SIDECAR` as primary names; `CADPEEK_SHX_DIR`, `CADPEEK_OCR_SIDECAR` and all ablation variables keep working.
+- **Region in Render Modes That Ignore It**: `render` and `cad_render` now refuse `--bbox` / `--norm` together with `--tiles`, `--preview`, `--split-frames`, `--export-cad-dir` or a `.glb` output. The region was silently ignored and the whole drawing was written; only split-frame PDFs were refused.
 
 ## [12.2.0] - 2026-12-24
 
