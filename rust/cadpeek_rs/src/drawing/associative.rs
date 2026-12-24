@@ -446,6 +446,7 @@ pub(super) fn verify_readback(
     read: &CadDocument,
     batch: &Batch,
 ) -> Result<(), crate::CadError> {
+    crate::writeback::verify_contexts(original, read, &batch.modified)?;
     for &(assoc, h) in &batch.dimension_labels {
         if original.objects.get(&assoc) != read.objects.get(&assoc)
             || super::dimensions::label_association(read, h) != Some(assoc)

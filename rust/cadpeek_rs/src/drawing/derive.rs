@@ -91,6 +91,9 @@ enum Command {
 fn replace_value(entity: &mut EntityType, text: String) -> Result<(), String> {
     match entity {
         EntityType::Text(t) => {
+            if t.common.xdictionary_handle.is_some() && text.contains("%<") {
+                return Err("field expression in annotated text".into());
+            }
             properties::check_text(&text)?;
             t.value = text;
         }
@@ -109,7 +112,9 @@ fn text_target<'a>(
     let e = doc.get_entity(h).ok_or("unknown edit target")?;
     if matches!(e, EntityType::MText(_)) && crate::writeback::single_scale_label(doc, e).is_some() {
         batch.annotation_labels.insert(h);
-    } else {
+    } else if !matches!(e, EntityType::Text(_))
+        || crate::writeback::context_blocks(doc, e).is_none()
+    {
         super::transforms::validate_owner(doc, e, false)?;
     }
     Ok(e)

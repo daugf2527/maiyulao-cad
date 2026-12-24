@@ -474,13 +474,15 @@ pub(super) fn styles(
 pub(super) fn label_association(doc: &CadDocument, h: Handle) -> Option<Handle> {
     use acadrust::objects::{AssociativeData, ObjectType};
     let c = doc.get_entity(h)?.common();
-    let &[id] = c.reactors.as_slice() else {
-        return None;
-    };
+
     let owner = c.xdictionary_handle?;
     let ObjectType::Dictionary(dict) = doc.objects.get(&owner)? else {
         return None;
     };
+    let id = dict.get("ACAD_DIMASSOC")?;
+    if !c.reactors.is_empty() && c.reactors != [id] {
+        return None;
+    }
     let ObjectType::Associative(assoc) = doc.objects.get(&id)? else {
         return None;
     };
@@ -489,11 +491,32 @@ pub(super) fn label_association(doc: &CadDocument, h: Handle) -> Option<Handle> 
     };
     (dict.owner == h
         && dict.entries.len() == 1
-        && dict.get("ACAD_DIMASSOC") == Some(id)
+        && dict.handle == owner
+        && dict.reactors.is_empty()
+        && dict.xdictionary_handle.is_none()
         && assoc.owner == owner
         && assoc.handle == id
         && data.dimension == h)
         .then_some(id)
+}
+
+// Only these three complete MTEXT line alignment controls are transparent
+// for literal comparison. Preserve the control on replacement.
+fn label_content(value: &str) -> &str {
+    [r"\A0;", r"\A1;", r"\A2;"]
+        .into_iter()
+        .find_map(|prefix| value.strip_prefix(prefix))
+        .unwrap_or(value)
+}
+
+fn set_label(doc: &mut CadDocument, id: Handle, value: &str) -> Result<(), String> {
+    let Some(EntityType::MText(label)) = doc.get_entity_mut(id) else {
+        return Err("lost dimension label".into());
+    };
+    let start = label.value.len() - label_content(&label.value).len();
+    label.value.replace_range(start.., value);
+    label.common.raw_record = None;
+    Ok(())
 }
 
 // A private dimension block can place its single centered MTEXT away from
@@ -518,10 +541,11 @@ fn display_label(
                 let explicit = d.base().text_override().filter(|s| *s != "<>");
                 if found.is_some()
                     || (t.insertion_point != d.base().text_middle_point
-                        && (t.attachment_point != acadrust::entities::AttachmentPoint::MiddleCenter
+                        && (t.attachment_point
+                            != acadrust::entities::AttachmentPoint::MiddleCenter
                             || t.normal != Vector3::UNIT_Z
                             || t.column_data.column_type != 0))
-                    || explicit.is_some_and(|s| s != t.value)
+                    || explicit.is_some_and(|s| s != label_content(&t.value))
                     || t.value.contains("%<")
                     || t.common.xdictionary_handle.is_some()
                     || !t.common.reactors.is_empty()
@@ -538,6 +562,37 @@ fn display_label(
         }
     }
     Ok(found)
+}
+
+fn scale_labels(
+    doc: &CadDocument,
+    d: &Dimension,
+    blocks: &[Handle],
+) -> Result<Vec<Handle>, String> {
+    let mut labels = Vec::new();
+    for &owner in blocks {
+        let block = doc
+            .block_records
+            .iter()
+            .find(|b| b.handle == owner)
+            .filter(|b| b.is_anonymous() && b.name.starts_with("*D"))
+            .ok_or("missing scale display block")?;
+        if doc.entities().any(|e| match e {
+            EntityType::Dimension(other) => {
+                other.base().common.handle != d.base().common.handle
+                    && other.base().block_name.eq_ignore_ascii_case(&block.name)
+            }
+            _ => cad_kernel::as_insert(e)
+                .is_some_and(|i| i.block_name.eq_ignore_ascii_case(&block.name)),
+        }) {
+            return Err("shared scale display block".into());
+        }
+        labels.push(
+            display_label(doc, d, owner, &block.entity_handles)?
+                .ok_or("ambiguous scale display label")?,
+        );
+    }
+    Ok(labels)
 }
 
 fn reposition(
@@ -628,9 +683,11 @@ pub(super) fn update(
     let (first, second) = match dim.as_ref() {
         Dimension::Linear(d) => (d.first_point, d.second_point),
         Dimension::Aligned(d) if literal.is_some() => (d.first_point, d.second_point),
-        _ => return Err("expected linear dimension or aligned label edit".into()),
+        Dimension::Angular2Ln(d) if literal.is_some() => (d.first_point, d.second_point),
+        _ => return Err("expected linear dimension or supported label edit".into()),
     };
     let association = label_association(doc, h);
+    let contexts = literal.and_then(|_| crate::writeback::context_blocks(doc, &src));
     let annotated = literal.is_some() && crate::writeback::single_scale_label(doc, &src).is_some();
     if c.owner_handle
         != doc
@@ -641,6 +698,7 @@ pub(super) fn update(
         || doc.layers.get(&c.layer).is_none_or(|l| l.is_locked())
         || ((c.xdictionary_handle.is_some() || !c.reactors.is_empty())
             && !annotated
+            && contexts.is_none()
             && (literal.is_none() || association.is_none()))
         || base.normal != Vector3::UNIT_Z
         || !first.z.is_finite()
@@ -667,15 +725,17 @@ pub(super) fn update(
     if let Some(value) = literal {
         super::properties::check_text(value)?;
         if let Some(id) = display_label(doc, dim, b.handle, &ids)? {
-            let Some(EntityType::MText(label)) = doc.get_entity_mut(id) else {
-                return Err("lost dimension label".into());
+            let labels = match &contexts {
+                Some(blocks) => scale_labels(doc, dim, blocks)?,
+                None => vec![id],
             };
-            label.value = value.to_owned();
-            label.common.raw_record = None;
+            for member in labels {
+                set_label(doc, member, value)?;
+                batch.modified.insert(member);
+            }
             dim.base_mut().set_text_override(Some(value.to_owned()));
             next.common_mut().raw_record = None;
             *doc.get_entity_mut(h).ok_or("lost dimension")? = next;
-            batch.modified.insert(id);
             if annotated {
                 batch.annotation_labels.insert(h);
             }
@@ -684,7 +744,7 @@ pub(super) fn update(
             }
             return Ok(());
         }
-        if annotated {
+        if annotated || contexts.is_some() {
             return Err("cannot identify annotated dimension label".into());
         }
         if association.is_some() {

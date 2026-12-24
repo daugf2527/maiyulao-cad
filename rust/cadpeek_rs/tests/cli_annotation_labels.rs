@@ -47,7 +47,7 @@ fn single_scale_text_and_dimension_survive_two_edits() {
             saved.recomposed_layer_handles()
         );
         assert_eq!(contents(&saved, 0xc25), text);
-        assert_eq!(contents(&saved, 0xcbcc), label);
+        assert_eq!(contents(&saved, 0xcbcc), format!(r"\A1;{label}"));
         let Some(EntityType::Dimension(d)) = saved.get_entity(Handle::new(0x9ea)) else {
             panic!("missing dimension")
         };
@@ -129,7 +129,16 @@ fn xy_translation_and_deletion_keep_elevated_lines_in_their_plane() {
             "op":"move", "etype":"LINE", "handle_hex":format!("{:X}", h.value()), "delta":[3,4]
         })
     };
-    assert!(edit(&src, &out, json!([op(sloped)])).is_err());
+    let sloped_out = dir.path().join("sloped.dwg");
+    edit(&src, &sloped_out, json!([op(sloped)])).unwrap();
+    let sloped_doc = read(&sloped_out);
+    let Some(EntityType::Line(line)) = sloped_doc.get_entity(sloped) else {
+        panic!("lost sloped line")
+    };
+    assert_eq!(line.start, Vector3::new(3., 6., -2.));
+    assert_eq!(line.end, Vector3::new(11., 6., 0.));
+    let scale = json!({"op":"scale","etype":"LINE","handle_hex":format!("{:X}",sloped.value()),"center":[0,0],"factor":2});
+    assert!(edit(&src, &out, json!([scale])).is_err());
     assert!(!out.exists());
     let ops = json!([op(moved), {
         "op":"delete","etype":"LINE","handle_hex":format!("{:X}",deleted.value())
@@ -224,4 +233,109 @@ fn strict_layer_creation_resolves_default_linetype_in_the_source_table() {
         saved.layers.get("NewLayer").unwrap().line_type,
         "CONTINUOUS"
     );
+}
+
+#[test]
+fn static_hatch_reference_moves_without_touching_its_members() {
+    use acadrust::{entities::Insert, tables::BlockRecord, DwgWriter, Line, Vector3};
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("hatch.dwg");
+    let out = dir.path().join("out.dwg");
+    let mut doc = CadDocument::new();
+    let mut br = BlockRecord::new("*X1");
+    br.flags.anonymous = true;
+    br.handle = doc.allocate_handle();
+    let mut line = Line::from_coords(1., 2., 0., 5., 6., 0.);
+    line.common.owner_handle = br.handle;
+    doc.block_records.add(br).unwrap();
+    let member = doc.add_entity(EntityType::Line(line)).unwrap();
+    let id = doc
+        .add_entity(EntityType::Insert(Insert::new("*X1", Vector3::ZERO)))
+        .unwrap();
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let source = read(&src);
+    let Some(EntityType::Insert(ins)) = source.get_entity(id) else {
+        panic!("source")
+    };
+    let action = |op| json!([{"op":op,"handle_hex":format!("{:X}", id.value()),"etype":"INSERT","block":ins.block_name,"delta":[12,-7]}]);
+    assert!(edit(&src, &out, action("copy")).is_err());
+    assert!(!out.exists());
+    edit(&src, &out, action("move")).unwrap();
+    let saved = read(&out);
+    let Some(EntityType::Insert(i)) = saved.get_entity(id) else {
+        panic!("missing insert")
+    };
+    assert_eq!(i.insert_point, Vector3::new(12., -7., 0.));
+    let Some(EntityType::Line(l)) = saved.get_entity(member) else {
+        panic!("missing line")
+    };
+    assert_eq!(l.start, Vector3::new(1., 2., 0.));
+    assert_eq!(l.end, Vector3::new(5., 6., 0.));
+}
+
+#[test]
+fn moving_a_block_preserves_its_attribute_identity_and_alignment() {
+    use acadrust::{
+        entities::{AttributeEntity, Insert},
+        tables::BlockRecord,
+        DwgWriter, Vector3,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("attr.dwg");
+    let out = dir.path().join("out.dwg");
+    let mut doc = CadDocument::new();
+    let mut br = BlockRecord::new("VALVE");
+    br.handle = doc.allocate_handle();
+    doc.block_records.add(br).unwrap();
+    let mut i = Insert::new("VALVE", Vector3::new(10., 20., 0.));
+    i.common.handle = doc.allocate_handle();
+    let mut a = AttributeEntity::new("TAG".into(), "alpha".into());
+    a.common.handle = doc.allocate_handle();
+    a.common.owner_handle = i.common.handle;
+    a.insertion_point = Vector3::new(11., 21., 0.);
+    a.alignment_point = Vector3::new(14., 23., 0.);
+    let mut center = a.clone();
+    center.tag = "NUMBER".into();
+    center.common.handle = doc.allocate_handle();
+    center.horizontal_alignment =
+        acadrust::entities::attribute_definition::HorizontalAlignment::Center;
+    i.attributes.push(a);
+    i.attributes.push(center);
+    i.seqend_handle = Some(doc.allocate_handle());
+    let id = doc.add_entity(EntityType::Insert(i)).unwrap();
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let op = json!([{"op":"move","handle_hex":format!("{:X}", id.value()),"etype":"INSERT","block":"VALVE","delta":[12,-7]}]);
+    edit(&src, &out, op.clone()).unwrap();
+    let mut before = read(&src);
+    let saved = read(&out);
+    let Some(EntityType::Insert(x)) = before.get_entity(id) else {
+        panic!("source")
+    };
+    let Some(EntityType::Insert(y)) = saved.get_entity(id) else {
+        panic!("output")
+    };
+    assert_eq!(x.seqend_handle, y.seqend_handle);
+    let delta = Vector3::new(12., -7., 0.);
+    assert_eq!(y.insert_point, x.insert_point + delta);
+    assert_eq!(y.attributes.len(), 2);
+    let (a, b) = (&x.attributes[0], &y.attributes[0]);
+    assert_eq!(a.common.handle, b.common.handle);
+    assert_eq!(b.common.owner_handle, id);
+    assert_eq!(b.value, "alpha");
+    assert_eq!(b.insertion_point, a.insertion_point + delta);
+    assert_eq!(b.alignment_point, a.alignment_point);
+    assert_eq!(
+        y.attributes[1].alignment_point,
+        x.attributes[1].alignment_point + delta
+    );
+    assert_eq!(y.attributes[1].common.handle, x.attributes[1].common.handle);
+    let Some(EntityType::Insert(i)) = before.get_entity_mut(id) else {
+        panic!("source")
+    };
+    i.attributes[0].value = "%<field>%".into();
+    i.attributes[0].common.raw_record = None;
+    DwgWriter::write_to_file(&src, &before).unwrap();
+    let blocked = dir.path().join("field.dwg");
+    assert!(edit(&src, &blocked, op).is_err());
+    assert!(!blocked.exists());
 }

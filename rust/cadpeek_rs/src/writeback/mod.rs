@@ -2,7 +2,7 @@
 //! native CAD writers (`health_annotate`, `drawing::create`, `drawing::edit`, `batch_frames`).
 mod annotation_labels;
 mod annotation_storage;
-pub(crate) use annotation_labels::single_scale_label;
+pub(crate) use annotation_labels::{context_blocks, single_scale_label, verify_contexts};
 mod conservation;
 mod dwg;
 #[cfg(test)]

@@ -464,16 +464,10 @@ pub(crate) fn writeback_fidelity_report(
     geometry.report("entity_geometry", &mut issues);
     attributes.report("entity_attributes", &mut issues);
     let actual_known_handles = collect_known_handles(actual);
-    let mut obj_xdata_keys: Vec<acadrust::Handle> = expected.object_xdata.keys().copied().collect();
-    obj_xdata_keys.sort_by_key(|h| h.value());
-    for h in obj_xdata_keys {
-        if !actual_known_handles.contains(&h) {
-            continue;
-        }
-        let Some(exp_xd) = expected.object_xdata.get(&h) else {
-            continue;
-        };
-        if exp_xd.is_empty() {
+    let mut entries: Vec<_> = expected.object_xdata.iter().collect();
+    entries.sort_unstable_by_key(|(h, _)| h.value());
+    for (&h, exp_xd) in entries {
+        if exp_xd.is_empty() || !actual_known_handles.contains(&h) {
             continue;
         }
         let empty = acadrust::xdata::ExtendedData::default();

@@ -372,6 +372,59 @@ fn validate_shape(
     }
     Ok(())
 }
+// An anonymous hatch block can consist solely of private linework. Move
+// its reference without expanding it or editing the shared definition.
+fn static_hatch_reference(doc: &CadDocument, e: &EntityType, block: Option<&str>) -> bool {
+    let Some(ins) = cad_kernel::as_insert(e) else {
+        return false;
+    };
+    let Some(br) = resolve_insert_block(doc, ins) else {
+        return false;
+    };
+    let c = &ins.common;
+    br.is_anonymous()
+        && br.name.starts_with("*X")
+        && block == Some(ins.block_name.as_str())
+        && ins.block_name == br.name
+        && !br.flags.is_external
+        && !crate::fidelity_ext::is_xref_block(br)
+        && !ins.has_attributes()
+        && !ins.is_minsert()
+        && ins.normal == Vector3::UNIT_Z
+        && c.xdictionary_handle.is_none()
+        && c.reactors.is_empty()
+        && doc.dynamic_definition_for_insert(c.handle) == Some(br.handle)
+        && doc.dynamic_block_definition(br.handle).is_none()
+        && doc.extension_dictionary_handle(br.handle).is_none()
+        && doc.object_xdata(br.handle).is_none()
+        && !br.entity_handles.is_empty()
+        && br.entity_handles.iter().all(|&id| {
+            matches!(doc.get_entity(id), Some(EntityType::Line(l))
+                if l.common.owner_handle == br.handle && l.common.reactors.is_empty()
+                    && l.common.xdictionary_handle.is_none())
+        })
+}
+
+// Only an in-place translation keeps the existing ATTRIB sequence and
+// both text alignment points without having to rebuild the block definition.
+fn validate_attributes(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+    let ins = cad_kernel::as_insert(e).ok_or("expected INSERT")?;
+    super::attributes::placement(doc, ins.common.handle)?;
+    let mut seen = HashSet::new();
+    for attr in &ins.attributes {
+        let c = &attr.common;
+        if c.owner_handle != ins.common.handle
+            || c.handle.is_null()
+            || !seen.insert(c.handle)
+            || attr.normal != Vector3::UNIT_Z
+            || attr.value.contains("%<")
+        {
+            return Err("unsupported or protected attribute".into());
+        }
+    }
+    Ok(())
+}
+
 impl Change {
     pub(super) fn deletion(&self) -> Option<Handle> {
         matches!(self.action, Operation::Delete { .. }).then_some(self.handle)
@@ -403,14 +456,29 @@ impl Change {
         }
         let before = doc.get_entity_arc(handle).ok_or("unknown entity")?;
         let in_place = !matches!(action, Operation::Copy { .. } | Operation::Delete { .. });
-        // Only XY translation and deletion can use a nonzero horizontal plane.
-        // In particular a uniform scale about z=0 would change the elevation.
-        if matches!(action, Operation::Move { .. } | Operation::Delete { .. })
-            && etype == "LINE"
+        let translation = matches!(
+            action,
+            Operation::Move { .. } | Operation::MoveInsert { .. }
+        );
+        let direct = match before.as_ref() {
+            EntityType::Line(l) if etype == "LINE" => {
+                l.start.z.is_finite() && l.end.z.is_finite() && l.normal == Vector3::UNIT_Z
+            }
+            EntityType::Circle(c) if etype == "CIRCLE" => {
+                c.center.z.is_finite() && c.normal == Vector3::UNIT_Z
+            }
+            _ => false,
+        };
+        if ((translation || matches!(action, Operation::Delete { .. }))
             && block.is_none()
-            && level_line(&before)
+            && direct)
+            || translation && etype == "INSERT" && static_hatch_reference(doc, &before, block)
         {
             validate_owner(doc, &before, in_place)?;
+        } else if translation && cad_kernel::as_insert(&before).is_some_and(|i| i.has_attributes())
+        {
+            placement(doc, &before, etype, block, true)?;
+            validate_attributes(doc, &before)?;
         } else {
             validate_action(doc, &before, etype, block, in_place)?;
         }
@@ -495,6 +563,18 @@ impl Change {
                 *moved = ins.clone();
                 moved.common = common;
                 moved.insert_point = q;
+                for attr in &mut moved.attributes {
+                    use acadrust::entities::Entity;
+                    // Left/baseline ATTRIB has no second alignment point in DWG.
+                    let alignment = attr.alignment_point;
+                    attr.translate(point(delta));
+                    if attr.horizontal_alignment.to_value() == 0
+                        && attr.vertical_alignment.to_value() == 0
+                    {
+                        attr.alignment_point = alignment;
+                    }
+                    attr.common.raw_record = None;
+                }
             }
             if self.legacy() {
                 result = json!({"op":"move_insert","handle_hex":hex,"block":ins.block_name,"from":[p.x,p.y],"to":[q.x,q.y]})
