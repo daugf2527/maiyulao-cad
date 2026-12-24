@@ -1099,7 +1099,7 @@ pub(super) fn call_inspect_in_process(
 ) -> Result<Value, String> {
     let p = Path::new(path);
     if crate::project_audit::is_dst_path(p) {
-        return crate::project_audit::inspect_dst_path(p);
+        return crate::project_audit::inspect_dst_path(p).map_err(|e| e.message().to_owned());
     }
     if p.is_dir() {
         let recursive = opts
@@ -1402,7 +1402,8 @@ pub(super) fn call_audit_in_process(
                 .and_then(Value::as_u64)
                 .map(|n| n as usize),
         };
-        return crate::project_audit::audit_project_graph_path(p, &audit_opts);
+        return crate::project_audit::audit_project_graph_path(p, &audit_opts)
+            .map_err(|e| e.message().to_owned());
     }
     let layout = opts
         .and_then(|o| o.get("layout"))

@@ -1299,7 +1299,7 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/crates/cad-scene-ir/src/scene_ir/stitch.rs": 3,
 }
 
-# Tracking issue #263 (103 files / 691 hits; every migrated function lowers its file, never raise a number)
+# Tracking issue #263 (103 files / 680 hits; every migrated function lowers its file, never raise a number)
 LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/batch_frames.rs": 33,
     "rust/cadpeek_rs/src/batch_frames/csv_export.rs": 4,
@@ -1358,7 +1358,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/pdf_export.rs": 8,
     "rust/cadpeek_rs/src/pdf_export/plot.rs": 3,
     "rust/cadpeek_rs/src/pdf_export/publication.rs": 4,
-    "rust/cadpeek_rs/src/project_audit.rs": 15,
+    "rust/cadpeek_rs/src/project_audit.rs": 4,
     "rust/cadpeek_rs/src/pyo3_bindings.rs": 4,
     "rust/cadpeek_rs/src/render.rs": 16,
     "rust/cadpeek_rs/src/render_3d_zbuf.rs": 2,

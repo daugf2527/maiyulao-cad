@@ -92,7 +92,7 @@ Every standards gate below locks existing debt **strictly downward** (new files 
 | `[P2-NO-NAN-UNSAFE-SORT]` | Zero new `partial_cmp(...).unwrap_or(...)` across `rust/` | 0 | 0 | Enforced (`#276` closed) |
 | `[P2-NO-NEW-TOO-MANY-ARGS]` | Zero new `#[allow(clippy::too_many_arguments)]` per file across `rust/` | 32 files (92 hits) | 0 (non-FFI) | `#266` |
 | `[P2-MAX-NEW-FN-LINES]` | Zero new prod functions `> 150` lines (and legacy growth `<= +10` lines) | 167 legacy fns | 0 | `#266` |
-| `[P2-STRING-ERROR-BUDGET-RATCHET]` | Zero new `Result<_, String>` types per file across `rust/` | 103 files (691 hits) | 0 | `#263` |
+| `[P2-STRING-ERROR-BUDGET-RATCHET]` | Zero new `Result<_, String>` types per file across `rust/` | 103 files (680 hits) | 0 | `#263` |
 | `[P2-ERROR-CLASSIFY-GUESS-RATCHET]` | Zero new text matches in `error_classify.rs` | 85 | `<= 10` | `#263` |
 | `[P2-NO-NEW-SCORE-MAGIC]` | Zero new heuristic `score +=` float accumulators (uses `TieredDetection` strict tiers) | 0 | 0 | Enforced (`#278` closed) |
 | `[P2-ZERO-MCP-BACKEDGE]` | Zero lower-layer (`L0..L4`) references to `mcp_stdio` | 0 | 0 | `#260` |

@@ -4180,9 +4180,9 @@ fn catalog_impl(
         let canon_root = Path::new(input_dir)
             .canonicalize()
             .map_err(|e| format!("Failed resolving input dir {input_dir}: {e}"))?;
-        for (rel, dst_path) in &dst_files {
+        for (_, dst_path) in &dst_files {
             check_cancelled()?;
-            match crate::project_audit::read_directory_dst(&canon_root, rel, dst_path) {
+            match crate::project_audit::read_dst_index(dst_path, &canon_root) {
                 Ok(index) => dst_sheets.extend(index.sheets),
                 Err(_) => dst_failed += 1,
             }

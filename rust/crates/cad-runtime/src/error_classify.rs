@@ -266,6 +266,15 @@ impl CadError {
         Self::FileNotFound(msg.into())
     }
 
+    /// `msg` with the code of the I/O error behind it. The error text itself is no evidence:
+    /// Windows writes it in the system language.
+    pub fn io(msg: impl Into<String>, err: &std::io::Error) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::NotFound => Self::file_not_found(msg),
+            _ => Self::runtime(msg),
+        }
+    }
+
     pub fn output_too_large(msg: impl Into<String>) -> Self {
         Self::OutputTooLarge(msg.into())
     }
@@ -1206,6 +1215,18 @@ mod tests {
         assert!(validate_norm4(-0.1, 0.0, 1.0, 1.0).is_err());
         assert!(validate_norm4(0.5, 0.0, 0.5, 1.0).is_err());
         assert!(validate_region_bbox((f64::NAN, 0.0, 10.0, 10.0)).is_err());
+    }
+
+    #[test]
+    fn io_errors_are_classified_by_kind_and_not_by_text() {
+        use std::io::{Error, ErrorKind};
+        let localized = Error::new(ErrorKind::NotFound, "系统找不到指定的文件。 (os error 2)");
+        let missing = CadError::io(format!("Failed reading x: {localized}"), &localized);
+        assert_eq!(missing.code(), CadErrorCode::FileNotFound);
+        assert_eq!(missing.message(), "Failed reading x: 系统找不到指定的文件。 (os error 2)");
+
+        let denied = Error::new(ErrorKind::PermissionDenied, "no such file or directory");
+        assert_eq!(CadError::io(denied.to_string(), &denied).code(), CadErrorCode::RuntimeError);
     }
 
     #[test]
