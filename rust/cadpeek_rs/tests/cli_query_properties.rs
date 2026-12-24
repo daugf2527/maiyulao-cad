@@ -411,4 +411,10 @@ fn a_script_can_ask_for_the_values() {
     let mut colors: Vec<_> = body["result"].as_array().unwrap().iter().map(Value::to_string).collect();
     colors.sort_unstable();
     assert_eq!(colors, ["\"ByBlock\"", "\"ByLayer\"", "1", "5"], "{body}");
+
+    std::fs::create_dir(dir.path().join("parts")).unwrap();
+    let code = "return cad.query('parts', { include_properties: true });";
+    let (ok, body) = run(&["eval", "--code", code, "--workspace", path_str(dir.path()), "--json"]);
+    assert!(!ok, "{body}");
+    assert!(body.to_string().contains("needs the rows of one layout"), "{body}");
 }

@@ -1258,7 +1258,7 @@ pub(super) fn call_query_in_process(
         count_only,
         group_by: raw_group,
         offset,
-        is_dir: false,
+        is_dir: Path::new(path).is_dir(),
         has_spatial_filter: bbox.is_some(),
         has_layer_filter: !layers.is_empty(),
         has_type_filter: !etypes.is_empty(),
