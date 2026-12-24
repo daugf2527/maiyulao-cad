@@ -322,6 +322,18 @@ saved output again before starting the next transaction.
   {"op":"delete","etype":"LINE","handle_hex":"2F","on_association":"rebind","replacement_handle_hex":"79"}
   ```
 
+  For a straight associative HATCH boundary, specify the first existing
+  LINE and list the remaining LINEs in traversal order from the old start
+  to the old end. Every LINE must be independent and have matching properties.
+  Together they must cover the original segment exactly, with no gaps,
+  turns or overlaps. Each HATCH retains its own winding. Endpoint dimensions
+  follow the first and last LINE. Include all replacement LINEs and affected
+  HATCHes in `expected_changes.modified` and the old LINE in `expected_changes.removed`.
+
+  ```json
+  {"op":"delete","etype":"LINE","handle_hex":"2F","on_association":"rebind","replacement_handle_hex":"79","continuation_handles":["7A","7B"]}
+  ```
+
 ### Resume from an earlier drawing
 
 Keep each successful DWG under a separate name. To resume from an earlier

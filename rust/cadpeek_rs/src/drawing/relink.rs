@@ -26,7 +26,7 @@ enum Edit {
 
 pub(super) struct Links {
     lines: Vec<Handle>,
-    replacement: Option<(Handle, Handle)>,
+    replacement: Option<Handle>,
     hatches: BTreeSet<Handle>,
     dimensions: BTreeSet<Handle>,
 }

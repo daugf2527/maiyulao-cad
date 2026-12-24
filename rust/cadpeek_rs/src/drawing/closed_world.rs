@@ -230,9 +230,13 @@ fn judge(
             diff_modified.insert(h);
         }
     }
+    // Subdivision can register as a HATCH geometry change. Only accept
+    // paths independently reconstructed and proved topologically equal
+    // by reference_changes. A moved support is never a subdivision.
     let links = &expected.supports.references;
     if !links.is_empty() && (!links.is_subset(source_model) || !links.is_subset(staged_model)
-        || !diff_modified.is_empty() || diff.listed_changes < diff.total_changes)
+        || !diff.moved.is_empty() || !diff_modified.is_subset(&expected.supports.subdivided)
+        || diff.listed_changes < diff.total_changes)
     {
         return Err(crate::CadError::closed_world_unverified("unexpected geometry change during rebind"));
     }

@@ -90,7 +90,58 @@ fn rewrite(doc: &CadDocument, path: &mut BoundaryPath, p: Partition) -> Result<(
         edges.remove(joint);
         refs.retain(|&h| h != p.second);
     }
-    if !old.relate(&region(&edges, p.whole)?).is_equal_topo() {
+    store_region(path, edges, old, p.whole)
+}
+
+/// Substitute a nominated support chain in path traversal order. The stored
+/// reference slot need not have the same index as the geometric edge.
+pub(in crate::drawing) fn replace_support(
+    doc: &CadDocument,
+    path: &mut BoundaryPath,
+    old: Handle,
+    chain: &[Handle],
+) -> Result<(), CadError> {
+    let bad = || CadError::invalid_args("missing HATCH replacement");
+    let slot = path
+        .boundary_handles
+        .iter()
+        .position(|&h| h == old)
+        .ok_or_else(bad)?;
+    if let &[single] = chain {
+        path.boundary_handles[slot] = single;
+        return Ok(());
+    }
+    let mut edges = segments(path)?;
+    let i = ordered(doc, path, &edges, None)?
+        .iter()
+        .position(|&h| h == old)
+        .ok_or_else(bad)?;
+    let whole = edges[i];
+    let original = region(&edges, whole)?;
+    let mut pieces = chain
+        .iter()
+        .map(|&h| Ok((h, super::identity::support(doc, h)?)))
+        .collect::<Result<Vec<_>, CadError>>()?;
+    if pieces.first().ok_or_else(bad)?.1.p0 != whole.p0 {
+        pieces.reverse();
+        for (_, span) in &mut pieces {
+            *span = span.reversed();
+        }
+    }
+    path.boundary_handles
+        .splice(slot..=slot, pieces.iter().map(|&(h, _)| h));
+    edges.splice(i..=i, pieces.into_iter().map(|(_, span)| span));
+    ordered(doc, path, &edges, None)?;
+    store_region(path, edges, original, whole)
+}
+
+fn store_region(
+    path: &mut BoundaryPath,
+    edges: Vec<Line>,
+    old: geo::Polygon,
+    whole: Line,
+) -> Result<(), CadError> {
+    if !old.relate(&region(&edges, whole)?).is_equal_topo() {
         return Err(CadError::invalid_args("HATCH region changed"));
     }
     if let [BoundaryEdge::Polyline(poly)] = path.edges.as_mut_slice() {

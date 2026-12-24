@@ -332,3 +332,112 @@ fn shared_replacement_inherits_both_rooms_and_only_direct_dimensions() {
     assert!(!rejected.exists());
     assert_eq!(std::fs::read(&broken).unwrap(), bytes);
 }
+
+fn chain_request(old: Handle, first: Handle, tail: &[Handle]) -> Value {
+    let mut op = request(old, first);
+    op["continuation_handles"] = json!(tail
+        .iter()
+        .map(|h| format!("{:X}", h.value()))
+        .collect::<Vec<_>>());
+    op
+}
+
+#[test]
+fn shared_replacement_chain_tracks_opposite_winding_and_outer_snaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, old, rooms, [_, top, _]) = super::shared::rooms(0.);
+    let upper = doc
+        .associate_dimension_point(top, 0, old, DimensionOsnap::Start)
+        .unwrap();
+    let lower = doc
+        .get_entity(old)
+        .unwrap()
+        .common()
+        .reactors
+        .iter()
+        .copied()
+        .find(|h| *h != upper && !rooms.contains(h))
+        .unwrap();
+    let [a, b, c] = [(80., 60.), (60., 20.), (20., 0.)].map(|(y, z)| {
+        doc.add_entity(EntityType::Line(Line::from_coords(0., y, 0., 0., z, 0.)))
+            .unwrap()
+    });
+    let src = dir.path().join("shared.dwg");
+    let out = dir.path().join("inherited.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let key = |h: Handle| format!("{:X}", h.value());
+    let mut tx = json!({"snapshot_version":_rust_core::scene_ir::drawing_snapshot_version(&src).unwrap(),
+        "operations":[chain_request(old,a,&[b,c])],
+        "expected_changes":{"removed":[key(old)],"modified":[key(a),key(c),key(rooms[0]),key(rooms[1])]}});
+    let run =
+        |t: &Value| _rust_core::drawing::edit(src.to_str().unwrap(), t, out.to_str().unwrap());
+    assert!(run(&tx).unwrap_err().starts_with("ExpectedChangesMismatch"));
+    assert!(!out.exists());
+    tx["expected_changes"]["modified"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(key(b)));
+    let receipt = run(&tx).unwrap();
+    assert_eq!(receipt["readback_verified"], true);
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    assert!(saved.get_entity(old).is_none());
+    assert_eq!(refs(&saved, upper)[0], a);
+    assert_eq!(refs(&saved, lower)[0], c);
+    assert_eq!(saved.get_entity(b).unwrap().common().reactors, rooms);
+    for (id, chain) in [(rooms[0], [a, b, c]), (rooms[1], [c, b, a])] {
+        let Some(EntityType::Hatch(fill)) = saved.get_entity(id) else {
+            panic!()
+        };
+        let path = &fill.paths[0];
+        assert_eq!(path.edges.len(), 6);
+        assert!(path.boundary_handles.windows(3).any(|r| r == chain));
+        assert!(!path.boundary_handles.contains(&old));
+    }
+    let joined = dir.path().join("joined.dwg");
+    let join = |x, y| json!({"op":"join","on_association":"preserve","handles":[key(x),key(y)]});
+    edit(&out, &joined, json!([join(a, b), join(a, c)])).unwrap();
+    let read = DwgReader::from_file(&joined).unwrap().read().unwrap();
+    assert_eq!(refs(&read, upper)[0], a);
+    assert_eq!(refs(&read, lower)[0], a);
+    assert!(read.get_entity(b).is_none() && read.get_entity(c).is_none());
+}
+
+#[test]
+fn rejects_incomplete_overlapping_or_reused_replacement_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, old, _) = pair();
+    add_triangle(&mut doc, old);
+    let a = support(&mut doc, 0., 30.);
+    let b = support(&mut doc, 30., 70.);
+    let c = support(&mut doc, 70., 100.);
+    let reverse = support(&mut doc, 70., 30.);
+    let short = support(&mut doc, 30., 99.);
+    let overlap = support(&mut doc, 29., 100.);
+    let cross = doc
+        .add_entity(EntityType::Line(Line::from_coords(
+            30., 0., 0., 60., 1., 0.,
+        )))
+        .unwrap();
+    let last = doc
+        .add_entity(EntityType::Line(Line::from_coords(
+            60., 1., 0., 100., 0., 0.,
+        )))
+        .unwrap();
+    let src = dir.path().join("source.dwg");
+    let out = dir.path().join("bad.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let bytes = std::fs::read(&src).unwrap();
+    for tail in [
+        vec![c],
+        vec![b, b, c],
+        vec![old],
+        vec![short],
+        vec![overlap],
+        vec![b, reverse, short],
+        vec![cross, last],
+    ] {
+        assert!(edit(&src, &out, json!([chain_request(old, a, &tail)])).is_err());
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), bytes);
+    }
+}

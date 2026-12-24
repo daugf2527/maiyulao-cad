@@ -10,7 +10,7 @@ mod reconnect;
 mod repartition;
 pub(super) use identity::{ordered,validate_seeds};
 pub(super) use reconnect::{reconnect, verify_reconnected};
-pub(super) use repartition::{repartition, segments, verify_line_paths};
+pub(super) use repartition::{repartition, replace_support, segments, verify_line_paths};
 pub(super) use lines::verify_supports;
 
 use super::{

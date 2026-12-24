@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Supports {
     pub references: BTreeSet<Handle>,
+    pub subdivided: BTreeSet<Handle>,
     pub reconnected: BTreeSet<Handle>,
     coincident: BTreeSet<(Handle, Handle)>,
 }
@@ -23,6 +24,7 @@ impl Resolved {
     ) -> Result<(), CadError> {
         if let Some(links) = &batch.relink {
             self.supports.references = links.reference_changes(original, read)?;
+            self.supports.subdivided = links.subdivided_hatches();
             self.supports.reconnected.clone_from(&batch.reconnected);
         }
         self.supports
