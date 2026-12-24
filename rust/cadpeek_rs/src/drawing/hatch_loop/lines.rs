@@ -119,21 +119,6 @@ fn ordered(
     Ok(result)
 }
 
-fn corner(a: Line, b: Line) -> Result<P, CadError> {
-    let mut p = snap::hit(a, b)
-        .map_err(CadError::invalid_args)?
-        .ok_or_else(|| invalid("open hatch boundary"))?;
-    for l in [a, b] {
-        if l.p0.x == l.p1.x {
-            p.x = l.p0.x;
-        }
-        if l.p0.y == l.p1.y {
-            p.y = l.p0.y;
-        }
-    }
-    Ok(p)
-}
-
 fn reclip(
     original: &CadDocument,
     doc: &CadDocument,
@@ -141,12 +126,15 @@ fn reclip(
     v: &[P],
 ) -> Result<Vec<P>, CadError> {
     let lines = ordered(original, doc, path, v)?;
-    let mut prev = *lines.last().ok_or_else(|| invalid("empty loop"))?;
-    let mut next = Vec::new();
-    for &l in &lines {
-        next.push(corner(prev, l)?);
-        prev = l;
-    }
+    let edges: Vec<_> = lines
+        .iter()
+        .map(|l| [snap::coords(l.p0), snap::coords(l.p1)])
+        .collect();
+    let next: Vec<_> = crate::scene_ir::supported_cycle(&edges)
+        .map_err(invalid)?
+        .into_iter()
+        .map(|[x, y]| P::new(x, y))
+        .collect();
     for ((a, b), (c, d)) in pairs(v).zip(pairs(&next)) {
         if (*b - *a).dot(*d - *c) <= 0. {
             return Err(invalid("reversed hatch edge"));

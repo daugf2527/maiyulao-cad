@@ -75,6 +75,63 @@ pub(super) fn run(lines: Vec<Line3D>) -> Check<geo_polygonize_core::PolygonizerR
     Ok(out)
 }
 
+/// Polygonize one ordered cycle of finite XY supports. Return the corner
+/// before each input edge, independent of the library's start and winding.
+/// Dangles beyond a corner are legal. Extra faces, gaps, reordered edges
+/// and merged source IDs cannot represent the same cycle.
+pub fn supported_cycle(edges: &[[[f64; 2]; 2]]) -> Result<Vec<[f64; 2]>, &'static str> {
+    let n = edges.len();
+    if !(3..=MAX_EDGES).contains(&n) {
+        return Err("unsupported cycle size");
+    }
+    let mut lines = Vec::with_capacity(n);
+    for (i, &[a, b]) in edges.iter().enumerate() {
+        if a == b || !a.into_iter().chain(b).all(f64::is_finite) {
+            return Err("invalid cycle support");
+        }
+        lines.push(Line3D::new(
+            Coord3D::new(a[0], a[1], 0.),
+            Coord3D::new(b[0], b[1], 0.),
+            i as u32 + 1,
+        ));
+    }
+    let out = run(lines)?;
+    let [face] = out.polygons.as_slice() else {
+        return Err("expected one closed face");
+    };
+    let ids = &face.exterior_ids;
+    if !face.interiors.is_empty()
+        || ids.len() != n
+        || face.exterior.len() != n + 1
+        || face.exterior.first() != face.exterior.last()
+    {
+        return Err("cycle topology changed");
+    }
+    let mut corners = vec![None; n];
+    let mut prev = *ids.last().ok_or("empty cycle")? as usize;
+    for (&id, p) in ids.iter().zip(&face.exterior) {
+        let next = id as usize;
+        if !(1..=n).contains(&prev) || !(1..=n).contains(&next) {
+            return Err("missing cycle support");
+        }
+        let index = if prev % n + 1 == next {
+            next - 1
+        } else if next % n + 1 == prev {
+            prev - 1
+        } else {
+            return Err("nonadjacent cycle supports");
+        };
+        if corners[index].replace([p.x, p.y]).is_some() {
+            return Err("repeated cycle corner");
+        }
+        prev = next;
+    }
+    corners
+        .into_iter()
+        .map(|p| p.ok_or("missing cycle corner"))
+        .collect()
+}
+
 pub(super) fn source_plane(scene: &NormalizedScene, segments: &[OpenSeg]) -> Check<f64> {
     // Fix the choice for the process lifetime, including all cached loop views.
     static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

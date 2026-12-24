@@ -169,3 +169,30 @@ fn translating_only_the_circle_keeps_pattern_origin_and_pick_point() {
     };
     assert_eq!(edge.center, Vector2::new(20., 3.));
 }
+
+#[test]
+fn finite_cycle_preserves_support_order_and_rejects_gaps_and_extra_faces() {
+    use _rust_core::scene_ir::supported_cycle;
+    let edges = [
+        [[0., 2.], [0., -1.]],
+        [[-1., 0.], [3., 0.]],
+        [[2., 0.], [2., 2.]],
+        [[0., 2.], [2., 2.]],
+    ];
+    let corners = [[0., 2.], [0., 0.], [2., 0.], [2., 2.]];
+    assert_eq!(supported_cycle(&edges).unwrap(), corners);
+    let mut rotated = edges;
+    rotated.rotate_left(1);
+    assert_eq!(
+        supported_cycle(&rotated).unwrap(),
+        [corners[1], corners[2], corners[3], corners[0]]
+    );
+    rotated.swap(1, 2);
+    assert!(supported_cycle(&rotated).is_err());
+    let mut gap = edges;
+    gap[0][0][1] = 2f64.next_down();
+    assert!(supported_cycle(&gap).is_err());
+    let mut split = edges.to_vec();
+    split.push([[1., 0.], [1., 2.]]);
+    assert!(supported_cycle(&split).is_err());
+}
