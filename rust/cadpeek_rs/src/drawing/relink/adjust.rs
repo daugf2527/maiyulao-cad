@@ -4,6 +4,7 @@ use super::{derive, handle, hatch_loop, hex, rebind, source, Batch, CadDocument,
 use acadrust::EntityType;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,17 +37,29 @@ pub(in crate::drawing) fn apply(
         return Err("reconnect requires a nonzero LINE move".into());
     }
     let target = handle(&m.handle_hex)?;
-    let id = owning_hatch(doc, target)?;
-    // Rebuild the path on the isolated working document. Only now do we know
-    // the two neighbours, including for unordered source handle lists. LINE
-    // geometry still holds the old endpoints for DIMASSOC validation.
-    let changes = hatch_loop::reconnect(doc, id, target, m.delta).map_err(|e| e.to_string())?;
-    let inputs: Vec<_> = changes.iter().map(|&(h, _)| h).collect();
-    let mut links = Links::collect(doc, &inputs)?;
-    if links.hatches.len() != 1 || !links.hatches.contains(&id) {
-        return Err("reconnect requires a single HATCH shared by all three LINEs".into());
+    let owners = owning_hatches(doc, target)?;
+    // Solve every loop against the same original LINEs. Each loop writes
+    // only its own path until all proposals for shared endpoints agree.
+    let mut proposals = BTreeMap::new();
+    for &id in &owners {
+        let changes = hatch_loop::reconnect(doc, id, target, m.delta).map_err(|e| e.to_string())?;
+        let mut local = BTreeSet::new();
+        for (h, line) in changes {
+            if !local.insert(h) || proposals.insert(h, line).is_some_and(|old| old != line) {
+                return Err("conflicting HATCH support positions".into());
+            }
+            batch.retired_links.insert((id, h), "HATCH boundary");
+        }
+        if local.len() != 3 || !local.contains(&target) {
+            return Err("expected the moved edge and its two neighbours".into());
+        }
     }
-    for (h, line) in changes {
+    let inputs: Vec<_> = proposals.keys().copied().collect();
+    let mut links = Links::collect_incident(doc, &inputs)?;
+    if links.hatches != owners {
+        return Err("neighbour drives an additional HATCH".into());
+    }
+    for (h, line) in proposals {
         let old = doc.get_entity(h).ok_or("missing HATCH support")?;
         if !batch.reconnected.insert(h) {
             return Err("shared or repeated HATCH support".into());
@@ -58,16 +71,14 @@ pub(in crate::drawing) fn apply(
         let next = derive::segment(old, line)?;
         derive::replace(doc, h, next)?;
         batch.modified.insert(h);
-        batch.retired_links.insert((id, h), "HATCH boundary");
         links.lines.push(h);
     }
-    if !batch.reconnected.contains(&target) || batch.reconnected.len() != 3 {
-        return Err("expected the moved edge and its two neighbours".into());
+    for &id in &owners {
+        hatch_loop::verify_reconnected(doc, id, target).map_err(|e| e.to_string())?;
+        batch.modified.insert(id);
     }
-    hatch_loop::verify_reconnected(doc, id, target).map_err(|e| e.to_string())?;
-    batch.modified.insert(id);
     let mut receipt = json!({"op":"move","on_association":"reconnect","handle_hex":hex(target),
-        "delta":m.delta,"associations":[hex(id)],
+        "delta":m.delta,"associations":owners.iter().copied().map(hex).collect::<Vec<_>>(),
         "changed_supports":links.lines.iter().copied().map(hex).collect::<Vec<_>>()});
     if !links.dimensions.is_empty() {
         receipt["dimension_associations"] = json!(links
@@ -82,17 +93,17 @@ pub(in crate::drawing) fn apply(
     Ok((receipt, vec![target], 1))
 }
 
-fn owning_hatch(doc: &CadDocument, target: Handle) -> Result<Handle, String> {
+fn owning_hatches(doc: &CadDocument, target: Handle) -> Result<BTreeSet<Handle>, String> {
     let line = doc.get_entity(target).ok_or("missing LINE")?;
-    let mut hatches = line
+    let hatches: BTreeSet<_> = line
         .common()
         .reactors
         .iter()
         .copied()
-        .filter(|&id| matches!(doc.get_entity(id), Some(EntityType::Hatch(_))));
-    let id = hatches.next().ok_or("missing HATCH reactor")?;
-    if hatches.next().is_some() {
-        return Err("reconnect requires a single HATCH".into());
+        .filter(|&id| matches!(doc.get_entity(id), Some(EntityType::Hatch(_))))
+        .collect();
+    if hatches.is_empty() {
+        return Err("missing HATCH reactor".into());
     }
-    Ok(id)
+    Ok(hatches)
 }

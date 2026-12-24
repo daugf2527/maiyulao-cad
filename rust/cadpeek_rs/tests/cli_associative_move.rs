@@ -324,3 +324,6 @@ mod dispatch;
 
 #[path = "assoc_cases/identity.rs"]
 mod identity;
+
+#[path = "assoc_cases/shared.rs"]
+mod shared;

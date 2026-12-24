@@ -201,18 +201,21 @@ before the next operation. No policy is inferred from coincident geometry.
   with the two neighbouring supports. The two new corners can slide along
   the moved line. A tangential offset alone is rejected. The other ends of
   the neighbours stay fixed. The target and both neighbours must be
-  LINEs on one simple loop with a distinct support per edge. The other
+  LINEs on a simple loop with a distinct support per edge. The other
   edges can include fixed native counterclockwise ARCs of at most 180°.
-  An ARC adjacent to the target, shared driving hatches, ambiguous corners,
-  seed crossings, reversed edges, open paths and self-intersections are
-  rejected.
+  A common wall can drive multiple single-loop hatches. Each loop must
+  independently give the shared LINE identical directed endpoints. All
+  affected neighbours must belong exclusively to this set of hatches.
+  Conflicting endpoints, an ARC adjacent to the target, ambiguous corners,
+  seed crossings, reversed edges, open paths and self-intersections abort
+  the transaction.
 
   Direct endpoint associations on the three LINEs are resolved together.
   A linear or aligned dimension can refer to two of those LINEs. Its
   measurement and display block update once using both final endpoints.
   A dimension attached only to a fixed endpoint keeps its display.
-  Declare the three LINEs, the HATCH and each changed Model dimension in
-  `expected_changes.modified`. Omit unchanged dimensions and nested
+  Declare the union of changed LINEs, all affected HATCHes and each
+  changed Model dimension in `expected_changes.modified`. Omit unchanged dimensions and nested
   display block members.
 
   ```json
@@ -265,6 +268,21 @@ A stale snapshot, a failed change assertion or an existing destination
 leaves the saved drawings intact. The caller manages this version history.
 The edit API does not maintain a persistent undo stack.
 
+### Add an associative fill to existing geometry
+
+An edit can add a HATCH to one existing closed Model boundary. For example,
+use the following operation with the handle of an XY circle.
+
+```json
+{"op":"add","type":"hatch","id":"fill","refs":["32"],"associative":true}
+```
+
+The boundary gains a reactor. Include `"32"` in `expected_changes.modified`
+and `"fill"` in `expected_changes.added` when checking the change list.
+The transaction verifies both directions of the link and the stored path.
+Reopen the saved drawing before moving the support. A later command that
+leaves the new path stale in the same transaction prevents publication.
+
 ## Number six doors independently
 
 ```sh
@@ -314,6 +332,13 @@ the segment index for multi-segment paths. CIRCLE starts at +X, CCW.
 and source handles with segment parameters where applicable. `source_intervals`
 on trim/break gives the retained ranges in segment-index-plus-fraction units
 (a range can cross the closing seam). These are historical receipts, not links.
+
+Open, continuous XY control-point SPLINEs support `endpoint`, `midpoint`
+and `parameter` snaps on supported linear, quadratic and cubic knot spans.
+Specify a zero-based span `index` for a multi-span midpoint or parameter.
+For example, `{"snap":"parameter","of":"splineA","index":1,"parameter":0.5}`
+evaluates halfway through the second span's parameter interval with its
+native weights. The resulting point has no persistent constraint.
 
 Curve operations use Model XY LINE, ARC, CIRCLE and LWPOLYLINE with circular
 bulges. Cutting a circle produces a native ARC. Unsupported cases such as
