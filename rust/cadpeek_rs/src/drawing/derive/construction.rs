@@ -1,7 +1,11 @@
 //! Group placements and two-line corners, working only on native XY sources.
 use super::{coords, insert, line, point, replace, segment, target, Batch, Point};
-use crate::expander::as_insert_mut;
-use acadrust::{entities::Arc, types::Transform, CadDocument, EntityType, Handle};
+use crate::{decode_ctx::DocDecodeCtx, expander::as_insert_mut};
+use acadrust::{
+    entities::{Arc, MirrorOptions, TextHorizontalAlignment, TextVerticalAlignment},
+    types::Transform,
+    CadDocument, EntityType, Handle,
+};
 use kurbo::{Line, Point as P, Vec2};
 use std::collections::HashSet;
 
@@ -19,9 +23,15 @@ fn weight(doc: &CadDocument, batch: &Batch, e: &EntityType) -> Result<usize, Str
             .ok_or("missing block definition".into());
     }
     match e {
-        EntityType::Line(_) | EntityType::Circle(_) | EntityType::Arc(_) => Ok(1),
+        EntityType::Line(_)
+        | EntityType::Circle(_)
+        | EntityType::Arc(_)
+        | EntityType::Text(_)
+        | EntityType::MText(_) => Ok(1),
         EntityType::LwPolyline(p) => Ok(p.vertices.len()),
-        _ => Err("placement requires LINE, ARC, CIRCLE, LWPOLYLINE or static INSERT".into()),
+        _ => Err(
+            "placement requires LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT or static INSERT".into(),
+        ),
     }
 }
 
@@ -70,6 +80,32 @@ pub(super) fn array(
     Ok(out)
 }
 
+/// The width of the box `query` reports. Readable text moves by it when its start and end swap.
+fn text_width(e: &EntityType, ctx: &DocDecodeCtx) -> Option<f64> {
+    let EntityType::Text(text) = e else {
+        return None;
+    };
+    let [a, b, ..] = crate::geometry_core::text_visual_corners_2d(text, ctx)?;
+    Some((b.0 - a.0).hypot(b.1 - a.1))
+}
+
+/// Left-aligned text with a top, middle or bottom anchor hangs from the alignment point. The
+/// pinned reader moves only the insertion point by the width, so move the anchor along with it.
+fn keep_left_anchor(source: &EntityType, image: &mut EntityType, transform: &Transform) {
+    let (EntityType::Text(old), EntityType::Text(new)) = (source, image) else {
+        return;
+    };
+    if new.horizontal_alignment != TextHorizontalAlignment::Left
+        || new.vertical_alignment == TextVerticalAlignment::Baseline
+    {
+        return;
+    }
+    let shift = new.insertion_point - transform.apply(old.insertion_point);
+    if let Some(anchor) = old.alignment_point {
+        new.alignment_point = Some(transform.apply(anchor) + shift);
+    }
+}
+
 pub(super) fn mirror(
     doc: &mut CadDocument,
     batch: &mut Batch,
@@ -88,12 +124,20 @@ pub(super) fn mirror(
     if transform.is_identity() {
         return Err("invalid mirror axis".into());
     }
+    let ctx = DocDecodeCtx::from_doc(doc, None);
+    let mirror_text = doc.header.mirror_text;
     let mut out = Vec::with_capacity(ids.len());
     for h in ids {
         let source = super::super::attributes::placement(doc, h)?;
         let cost = weight(doc, batch, source)?;
         let mut image = source.clone();
-        image.apply_mirror(&transform);
+        let options = MirrorOptions {
+            mirror_text,
+            text_width: text_width(source, &ctx),
+            ..MirrorOptions::default()
+        };
+        image.apply_mirror_with_options(&transform, options);
+        keep_left_anchor(source, &mut image, &transform);
         if keep {
             batch.reserve(1, cost)?;
             out.push(insert(doc, image)?);
