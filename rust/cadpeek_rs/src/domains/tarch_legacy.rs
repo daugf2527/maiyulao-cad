@@ -65,6 +65,10 @@ const T8_OPENING_EMPTY_PROP_TAG: u64 = 0x08;
 const T8_PROP_VT_STRING: i64 = 101;
 const T8_PROP_VT_DOUBLE: i64 = 200;
 const T8_PROP_SENTINEL: u64 = 0x04;
+const T8_PROP_SENTINEL_ALT: u64 = 0x05;
+const TAG06_S4_TDB_SENTINEL: u64 = 0x46;
+const TAG06_S4_TDB_PRE_BITS: u64 = 0b01;
+const TAG06_S4_ENTRY_TAG: u64 = 0x108;
 const T5_GEOM_OFFSET: i64 = 82;
 const T6_HDR4_OFFSET: i64 = 80;
 const T6_GEOM_OFFSET: i64 = 84;
@@ -547,8 +551,42 @@ pub fn read_t8_opening_empty_props(raw: &[u8], payload_start: i64) -> Option<Tch
     validate_opening_values(vals)
 }
 
-/// Decode a `TArch 8` (`tag == 0x05`, `slot == 0x04`) `TCH_OPENING` with inline
-/// GB18030 `PropertyMap` entries before the 7 `BitDouble`s.
+fn read_inline_props(r: &mut TchBitReader<'_>) -> Option<BTreeMap<String, Option<String>>> {
+    let count = r.read_bits(6)?;
+    if count > MAX_PROP_COUNT {
+        return None;
+    }
+    let mut props = BTreeMap::new();
+    for _ in 0..count {
+        let key = decode_gb18030_cstr(&read_raw_tv(r)?)?;
+        match r.read_bit_short()? {
+            T8_PROP_VT_STRING => {
+                let val = decode_gb18030_cstr(&read_raw_tv(r)?)?;
+                props.insert(key, Some(val));
+            }
+            T8_PROP_VT_DOUBLE => {
+                let (val, _) = r.read_bit_double_strict()?;
+                if !val.is_finite() {
+                    return None;
+                }
+                props.insert(key, Some(format!("{val:.3}")));
+            }
+            _ => return None,
+        }
+    }
+    Some(props)
+}
+
+fn read_bytes_exact(r: &mut TchBitReader<'_>, count: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(r.read_bits(8)? as u8);
+    }
+    Some(out)
+}
+
+/// Decode a `TArch 8` (`AC1015 | AC1018`, `tag == 0x05`, `slot == 0x04`) `TCH_OPENING`
+/// with inline GB18030 `PropertyMap` entries before the 7 `BitDouble`s.
 pub fn read_t8_opening_with_props(
     raw: &[u8],
     payload_start: i64,
@@ -563,33 +601,91 @@ pub fn read_t8_opening_with_props(
         return None;
     }
     let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_OPENING_PROPS_OFFSET)?);
-    let count = r.read_bits(6)?;
-    if count > MAX_PROP_COUNT {
-        return None;
-    }
-    let mut props = BTreeMap::new();
-    for _ in 0..count {
-        let key = decode_gb18030_cstr(&read_raw_tv(&mut r)?)?;
-        match r.read_bit_short()? {
-            T8_PROP_VT_STRING => {
-                let val = decode_gb18030_cstr(&read_raw_tv(&mut r)?)?;
-                props.insert(key, Some(val));
-            }
-            T8_PROP_VT_DOUBLE => {
-                let (val, _) = r.read_bit_double_strict()?;
-                if !val.is_finite() {
-                    return None;
-                }
-                props.insert(key, Some(format!("{val:.3}")));
-            }
-            _ => return None,
-        }
-    }
-    if r.read_bits(8)? != T8_PROP_SENTINEL {
+    let props = read_inline_props(&mut r)?;
+    let sentinel = r.read_bits(8)?;
+    if sentinel != T8_PROP_SENTINEL && sentinel != T8_PROP_SENTINEL_ALT {
         return None;
     }
     let (vals, _) = read_n_bit_doubles::<7>(raw, r.position)?;
     Some((validate_opening_values(vals)?, props))
+}
+
+/// Decode an `AC1018` `tag == 0x06`, `slot == 0x04` `TCH_OPENING` carrying inline
+/// GB18030 `PropertyMap` entries followed by a `TDBXDATAMAP` block (empty or 1 entry).
+pub fn read_tag06_opening_with_props(
+    raw: &[u8],
+    payload_start: i64,
+) -> Option<(TchLegacyOpening, BTreeMap<String, Option<String>>)> {
+    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_06 {
+        return None;
+    }
+    if TchBitReader::new(raw, payload_start.checked_add(80)?).read_bits(16)? != 0x3000
+        || TchBitReader::new(raw, payload_start.checked_add(T8_OPENING_PROP_TAG_OFFSET)?)
+            .read_bits(8)?
+            != T8_OPENING_PROP_SLOT
+    {
+        return None;
+    }
+    let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_OPENING_PROPS_OFFSET)?);
+    let props = read_inline_props(&mut r)?;
+    if r.read_bits(8)? != TAG06_S4_TDB_SENTINEL
+        || r.read_bits(2)? != TAG06_S4_TDB_PRE_BITS
+        || read_bytes_exact(&mut r, TDB_BEGIN_Z.len())?.as_slice() != TDB_BEGIN_Z
+    {
+        return None;
+    }
+    let first = read_raw_tv(&mut r)?;
+    if first.as_slice() != TDB_END_Z {
+        if r.read_bits(10)? != TAG06_S4_ENTRY_TAG {
+            return None;
+        }
+        let _entry_val = read_raw_tv(&mut r)?;
+        if read_raw_tv(&mut r)?.as_slice() != TDB_END_Z {
+            return None;
+        }
+    }
+    if r.read_bits(8)? != T8_PROP_SENTINEL_ALT {
+        return None;
+    }
+    let (vals, _) = read_n_bit_doubles::<7>(raw, r.position)?;
+    Some((validate_opening_values(vals)?, props))
+}
+
+/// Decode an `AC1021` `tag == 0x05`, `slot == 0x04` `TCH_OPENING` where `vt == 101`
+/// property strings reside in the DWG 2007 string stream and `vt == 200` doubles stay inline.
+pub fn read_ac1021_opening_with_props(raw: &[u8], payload_start: i64) -> Option<TchLegacyOpening> {
+    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T8 {
+        return None;
+    }
+    if TchBitReader::new(raw, payload_start.checked_add(T8_OPENING_PROP_TAG_OFFSET)?)
+        .read_bits(8)?
+        != T8_OPENING_PROP_SLOT
+    {
+        return None;
+    }
+    let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_OPENING_PROPS_OFFSET)?);
+    let count = r.read_bits(6)?;
+    if count > MAX_PROP_COUNT {
+        return None;
+    }
+    for _ in 0..count {
+        match r.read_bit_short()? {
+            T8_PROP_VT_STRING => {}
+            T8_PROP_VT_DOUBLE => {
+                let (v, _) = r.read_bit_double_strict()?;
+                if !v.is_finite() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let sentinel = r.read_bits(8)?;
+    if sentinel != T8_PROP_SENTINEL && sentinel != T8_PROP_SENTINEL_ALT {
+        return None;
+    }
+    let (vals, _) = read_n_bit_doubles::<7>(raw, r.position)?;
+    validate_opening_values(vals)
 }
 
 /// Decode an `AC1018` `tag == 0x06` `TCH_OPENING` after an empty `TDBXDATAMAP`.
@@ -695,6 +791,14 @@ fn decode_legacy_opening(
     version: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
     match version {
+        DxfVersion::AC1015 => {
+            if let Some(op) = read_t8_opening_empty_props(raw, ps) {
+                Some(opening_to_decoded(dxf_name, op, "tch_ac1015_t8_opening", BTreeMap::new()))
+            } else {
+                let (op, props) = read_t8_opening_with_props(raw, ps)?;
+                Some(opening_to_decoded(dxf_name, op, "tch_ac1015_t8_opening_props", props))
+            }
+        }
         DxfVersion::AC1018 => {
             if let Some(op) = read_t5_opening(raw, ps) {
                 Some(opening_to_decoded(dxf_name, op, "tch_ac1018_t5_opening", BTreeMap::new()))
@@ -704,14 +808,20 @@ fn decode_legacy_opening(
                 Some(opening_to_decoded(dxf_name, op, "tch_ac1018_t8_opening", BTreeMap::new()))
             } else if let Some((op, props)) = read_t8_opening_with_props(raw, ps) {
                 Some(opening_to_decoded(dxf_name, op, "tch_ac1018_t8_opening_props", props))
-            } else {
-                let op = read_tag06_tdb_opening(raw, ps)?;
+            } else if let Some(op) = read_tag06_tdb_opening(raw, ps) {
                 Some(opening_to_decoded(dxf_name, op, "tch_ac1018_tag06_opening", BTreeMap::new()))
+            } else {
+                let (op, props) = read_tag06_opening_with_props(raw, ps)?;
+                Some(opening_to_decoded(dxf_name, op, "tch_ac1018_tag06_opening_props", props))
             }
         }
         DxfVersion::AC1021 => {
-            let op = read_t8_opening_empty_props(raw, ps)?;
-            Some(opening_to_decoded(dxf_name, op, "tch_ac1021_t8_opening", BTreeMap::new()))
+            if let Some(op) = read_t8_opening_empty_props(raw, ps) {
+                Some(opening_to_decoded(dxf_name, op, "tch_ac1021_t8_opening", BTreeMap::new()))
+            } else {
+                let op = read_ac1021_opening_with_props(raw, ps)?;
+                Some(opening_to_decoded(dxf_name, op, "tch_ac1021_t8_opening_props", BTreeMap::new()))
+            }
         }
         DxfVersion::AC1027 => {
             let op = read_t8_opening_empty_props(raw, ps)?;
@@ -721,7 +831,7 @@ fn decode_legacy_opening(
     }
 }
 
-/// Entry point gated strictly to supported `AC1018` / `AC1021` / `AC1027`
+/// Entry point gated strictly to supported `AC1015` / `AC1018` / `AC1021` / `AC1027`
 /// `TCH_WALL` and `TCH_OPENING` records, using a precomputed `payload_start`.
 pub fn decode_legacy_entity(
     dxf_name: &str,
@@ -731,7 +841,7 @@ pub fn decode_legacy_entity(
 ) -> Option<TarchDecodedEntity> {
     if !matches!(
         version,
-        DxfVersion::AC1018 | DxfVersion::AC1021 | DxfVersion::AC1027
+        DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021 | DxfVersion::AC1027
     ) {
         return None;
     }
@@ -1151,5 +1261,99 @@ mod tests {
         assert!(read_tag06_tdb_wall(&raw, ps).is_none());
         let (bad_rad, pb) = build_tag06_tdb_wall(0xda, std::f64::consts::FRAC_PI_2, [5000.0, 100.0, 3000.0]);
         assert!(read_tag06_tdb_curved_wall(&bad_rad, pb).is_none());
+    }
+
+    #[test]
+    fn decodes_ac1015_tag06_s4_and_ac1021_s4_openings_and_rejects_bad_markers() {
+        let ps = 8i64;
+        let op7 = [155_597.83, 55_006.61, 0.0, 1200.0, 100.0, 2200.0, 1.5];
+
+        let mut w15 = BitWriter::new();
+        w15.push_zeros(ps as usize);
+        w15.push_u8(LEGACY_TAG_T8 as u8);
+        w15.push_zeros((ps + T8_OPENING_PROP_TAG_OFFSET - w15.bits.len() as i64) as usize);
+        w15.push_u8(T8_OPENING_PROP_SLOT as u8);
+        w15.push_bits(1, 6);
+        w15.push_tv(b"k\0");
+        w15.push_bit_short(T8_PROP_VT_STRING as u16);
+        w15.push_tv(b"v\0");
+        w15.push_u8(T8_PROP_SENTINEL_ALT as u8);
+        for v in op7 {
+            w15.push_bit_double(v);
+        }
+        let d15 = decode_legacy_entity("TCH_OPENING", &w15.into_bytes(), ps, DxfVersion::AC1015)
+            .expect("ac1015 s4 opening");
+        assert_eq!(d15.decoded_from, "tch_ac1015_t8_opening_props");
+        assert_eq!(d15.width, Some(1200.0));
+        assert_eq!(d15.properties.get("k").and_then(|v| v.as_deref()), Some("v"));
+
+        let build_t6_s4 = |entry: Option<(&[u8], &[u8])>, post: u8| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_06 as u8);
+            w.push_zeros((ps + 80 - w.bits.len() as i64) as usize);
+            w.push_bits(0x3000, 16);
+            w.push_u8(T8_OPENING_PROP_SLOT as u8);
+            w.push_bits(1, 6);
+            w.push_tv(b"use\0");
+            w.push_bit_short(T8_PROP_VT_STRING as u16);
+            w.push_tv(b"door\0");
+            w.push_u8(TAG06_S4_TDB_SENTINEL as u8);
+            w.push_bits(TAG06_S4_TDB_PRE_BITS, 2);
+            w.push_bytes(TDB_BEGIN_Z);
+            if let Some((ek, ev)) = entry {
+                w.push_tv(ek);
+                w.push_bits(TAG06_S4_ENTRY_TAG, 10);
+                w.push_tv(ev);
+            }
+            w.push_tv(TDB_END_Z);
+            w.push_u8(post);
+            for v in op7 {
+                w.push_bit_double(v);
+            }
+            w.into_bytes()
+        };
+        for entry in [None, Some((b"T20s1\0".as_slice(), b"".as_slice())), Some((b"T20s1\0".as_slice(), b"abc123\0".as_slice()))] {
+            let dec = decode_legacy_entity(
+                "TCH_OPENING",
+                &build_t6_s4(entry, T8_PROP_SENTINEL_ALT as u8),
+                ps,
+                DxfVersion::AC1018,
+            )
+            .expect("tag06 s4 opening");
+            assert_eq!(dec.decoded_from, "tch_ac1018_tag06_opening_props");
+            assert_eq!(dec.properties.get("use").and_then(|v| v.as_deref()), Some("door"));
+        }
+        assert!(read_tag06_opening_with_props(&build_t6_s4(None, 0x09), ps).is_none());
+
+        let build_ac21 = |vts: &[u16], sent: u8| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_T8 as u8);
+            w.push_zeros((ps + T8_OPENING_PROP_TAG_OFFSET - w.bits.len() as i64) as usize);
+            w.push_u8(T8_OPENING_PROP_SLOT as u8);
+            w.push_bits(vts.len() as u64, 6);
+            for &vt in vts {
+                w.push_bit_short(vt);
+                if vt == T8_PROP_VT_DOUBLE as u16 {
+                    w.push_bit_double(0.0);
+                }
+            }
+            w.push_u8(sent);
+            for v in op7 {
+                w.push_bit_double(v);
+            }
+            w.into_bytes()
+        };
+        let d21 = decode_legacy_entity(
+            "TCH_OPENING",
+            &build_ac21(&[200, 101], T8_PROP_SENTINEL_ALT as u8),
+            ps,
+            DxfVersion::AC1021,
+        )
+        .expect("ac1021 s4 opening");
+        assert_eq!(d21.decoded_from, "tch_ac1021_t8_opening_props");
+        assert_eq!(d21.thickness, Some(200.0));
+        assert!(read_ac1021_opening_with_props(&build_ac21(&[999], 0x04), ps).is_none());
     }
 }
