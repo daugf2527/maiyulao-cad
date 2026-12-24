@@ -427,11 +427,9 @@ impl OpenDocHandle {
                 let sc = self.scene(false)?;
                 serde_json::to_value(sc.hidden_layer_summary()).map_err(|e| e.to_string())
             }
-            "snapshotVersion" => {
-                let fresh = crate::cache_version::FileVersion::read(&self.path, Some(self.version))
-                    .map_err(|e| e.to_string())?;
-                Ok(Value::String(fresh.token()))
-            }
+            // The version this handle was read from, not the one on disk now: an edit built from
+            // these entities must be refused once the file has changed.
+            "snapshotVersion" => Ok(Value::String(self.version.token())),
             "entities" => {
                 if opts
                     .and_then(|o| o.get("expand_blocks"))
