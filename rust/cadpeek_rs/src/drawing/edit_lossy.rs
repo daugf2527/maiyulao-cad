@@ -41,6 +41,8 @@ pub(crate) struct EditExtendedReq {
     #[serde(default)]
     blocks: Vec<Block>,
     #[serde(default)]
+    dimension_styles: Vec<super::schema::Style>,
+    #[serde(default)]
     dry_run: bool,
     #[serde(default)]
     allow_lossy: bool,
@@ -1034,6 +1036,7 @@ pub(crate) fn edit_extended_with_cached(
     let mut working = (**original).clone();
     check_cancelled()?;
     let mut batch = Batch::with_limits(ent_cap, geom_budget);
+    super::dimensions::add_styles(&mut working, std::mem::take(&mut req.dimension_styles))?;
     let added_blocks = apply_new_tables(
         &mut working,
         &mut batch,
@@ -1207,6 +1210,27 @@ mod tests {
         assert_eq!(res["readback_verified"], true);
         assert_eq!(res["entities_omitted"], true);
         assert!(res.get("changes").is_none());
+    }
+
+    #[test]
+    fn edit_extended_adds_a_dimension_style_before_the_operations() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("base.dxf");
+        let line = json!({ "type": "line", "layer": "0", "from": [0, 0], "to": [100, 0] });
+        let created =
+            crate::drawing::create(&json!({ "units": "mm", "entities": [line] }), &src.to_string_lossy())
+                .unwrap();
+        let out = td.path().join("styled.dxf");
+        let req = json!({
+            "snapshot_version": created["snapshot_version"],
+            "dimension_styles": [{ "name": "Plan", "text_height": 2.5 }],
+            "operations": [{ "op": "add", "type": "dimension", "layer": "0", "axis": "x",
+                "from": [0, 0], "to": [100, 0], "offset": 20, "style": "Plan" }],
+        });
+        edit_extended(&src.to_string_lossy(), &req, &out.to_string_lossy(), &ProtectSpec::default())
+            .unwrap();
+        let doc = acadrust::DxfReader::from_file(&out).unwrap().read().unwrap();
+        assert_eq!(doc.dim_styles.get("Plan").unwrap().dimtxt, 2.5);
     }
 
     #[test]

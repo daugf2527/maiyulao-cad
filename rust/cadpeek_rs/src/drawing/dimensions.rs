@@ -446,6 +446,17 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
     parts
 }
 
+/// Add the new dimension styles of an edit.
+pub(super) fn add_styles(
+    doc: &mut CadDocument,
+    new: Vec<super::schema::Style>,
+) -> Result<(), crate::CadError> {
+    if new.len() > 128 {
+        return Err(crate::CadError::invalid_args("maximum 128 dimension styles"));
+    }
+    styles(doc, new).map_err(crate::CadError::invalid_args)
+}
+
 pub(super) fn styles(
     doc: &mut CadDocument,
     styles: Vec<super::schema::Style>,
@@ -465,6 +476,9 @@ pub(super) fn styles(
             .clone();
         style.handle = doc.allocate_handle();
         style.name = s.name;
+        // The sizes given are drawing sizes, whatever scale Standard has.
+        style.dimscale = 1.;
+        style.annotative = false;
         let h = positive(s.text_height, "text_height")?;
         style.dimtxt = h;
         style.dimasz = positive(s.arrow_size.unwrap_or(h * 0.7), "arrow_size")?;
