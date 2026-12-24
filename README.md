@@ -16,11 +16,11 @@
 
 **English** | [简体中文](./README_ZH.md) · [Download](https://github.com/daugf2527/maiyulao-cad/releases/latest) · [Docs](./docs/README.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md) · [Code of Conduct](./CODE_OF_CONDUCT.md)
 
-> **💎 Sponsored by [AIPayPro](https://aipaypro.net/?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad)** · ChatGPT Plus / Pro top-up on your own account, no password needed, Alipay / WeChat / USDT, instant delivery, 30-day guarantee.
+> **💎 Sponsored by [AIPayPro](https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad)** · ChatGPT Plus / Pro top-up on your own account, no password needed, Alipay / WeChat / USDT, instant delivery, 30-day guarantee.
 >
-> <a href="https://aipaypro.net/?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad"><picture><source media="(prefers-color-scheme: dark)" srcset="https://aipaypro.net/brand/aipaypro-logo-v2-on-dark.png"><img src="https://aipaypro.net/brand/aipaypro-logo-v2.png" height="28" alt="AIPayPro"></picture></a>
+> <a href="https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad"><picture><source media="(prefers-color-scheme: dark)" srcset="https://aipaypro.net/brand/aipaypro-logo-v2-on-dark.png"><img src="https://aipaypro.net/brand/aipaypro-logo-v2.png" height="28" alt="AIPayPro"></picture></a>
 >
-> 👉 [Get started / pricing](https://aipaypro.net/?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad) · [Upgrade Plus to Pro with prorated difference](https://aipaypro.net/upgrade?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad)
+> 👉 [Get started / pricing](https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad) · [Upgrade Plus to Pro with prorated difference](https://aipaypro.net/upgrade?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad)
 
 No AutoCAD installed and a DWG file you cannot open? A TianZheng drawing that opens as proxy objects, with walls, doors and windows missing? A DWG you cannot view on a Mac? Need to count doors and valves, measure pipe lengths and room areas, catch faked dimensions, batch-convert hundreds of DWG files to PDF, or have AI draw a floor plan or a pressure-piping weld map from scratch? Hand the drawing to your AI — it reads the geometry, blocks, layers and text directly and works from real numbers, not screenshot guesses. And when it draws, it generates a real DWG/DXF you can open, not an image.
 
