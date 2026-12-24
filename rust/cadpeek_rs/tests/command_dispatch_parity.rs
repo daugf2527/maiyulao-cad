@@ -740,3 +740,125 @@ fn audit_all_layouts_does_not_add_paper_area_to_a_model_area_rule() {
         }
     }
 }
+
+/// A 4 x 3 m room with 200 mm walls and a 900 mm door opening, `k` drawing units to the metre.
+fn write_room_fixture(path: &Path, insunits: i16, k: f64) {
+    use acadrust::entities::{Line, LwPolyline, LwVertex, Text};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
+
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = insunits;
+    let inner = [(1.5, 0.0), (0.0, 0.0), (0.0, 3.0), (4.0, 3.0), (4.0, 0.0), (2.4, 0.0)];
+    let outer = [(1.5, -0.2), (-0.2, -0.2), (-0.2, 3.2), (4.2, 3.2), (4.2, -0.2), (2.4, -0.2)];
+    for face in [inner, outer] {
+        let mut poly = LwPolyline::new();
+        poly.common.layer = "WALL".into();
+        poly.vertices =
+            face.map(|(x, y)| LwVertex::new(Vector2::new(x * k, y * k))).to_vec();
+        doc.add_entity(EntityType::LwPolyline(poly)).expect("wall face");
+    }
+    for x in [1.5, 2.4] {
+        let mut jamb = Line::from_coords(x * k, -0.2 * k, 0.0, x * k, 0.0, 0.0);
+        jamb.common.layer = "WALL".into();
+        doc.add_entity(EntityType::Line(jamb)).expect("jamb");
+    }
+    let label = Text::with_value("OFFICE".to_string(), Vector3::new(2.2 * k, 1.6 * k, 0.0));
+    doc.add_entity(EntityType::Text(label.with_height(0.18 * k))).expect("label");
+    DxfWriter::new(&doc).write_to_file(path).expect("write room fixture");
+}
+
+/// Run `measure <file> <mode>` and the same MCP call, each with the unit and scale if given.
+fn measure_with_units(
+    file: &Path,
+    mode: &str,
+    unit: Option<&str>,
+    scale: Option<f64>,
+) -> [Value; 2] {
+    let file_s = file.to_str().unwrap();
+    let flag = format!("--{mode}");
+    let scale_s = scale.map(|s| s.to_string());
+    let mut args = vec!["measure", file_s, flag.as_str(), "--json"];
+    let mut mcp_args = json!({ "file": file_s });
+    mcp_args[mode] = json!(true);
+    if let Some(u) = unit {
+        args.extend(["--unit", u]);
+        mcp_args["unit"] = json!(u);
+    }
+    if let (Some(text), Some(value)) = (scale_s.as_deref(), scale) {
+        args.extend(["--scale", text]);
+        mcp_args["scale"] = json!(value);
+    }
+    let (rc, cli) = run_cli_json(&args);
+    assert_eq!(rc, 0, "{args:?}: {cli}");
+    let (err, mcp) = run_mcp_tool("cad_measure", mcp_args, file.parent().unwrap());
+    assert!(!err, "{args:?}: {mcp}");
+    [cli, mcp]
+}
+
+#[test]
+fn measure_rooms_uses_the_given_unit_and_scale() {
+    let tmp = hermetic_tempdir();
+    let with_context = tmp.path().join("with_context");
+    std::fs::create_dir(&with_context).expect("context directory");
+    std::fs::write(
+        with_context.join(".maiyulao-context.toml"),
+        "[context]\nbase_unit = \"dm\"\nscale = 2.0\n",
+    )
+    .expect("write context");
+
+    let plain = tmp.path().to_path_buf();
+    for (dir, name, insunits, k, unit, scale, known) in [
+        (&plain, "millimetres.dxf", 4, 1000.0, None, None, true),
+        (&plain, "unitless.dxf", 0, 1000.0, Some("mm"), None, true),
+        // A scale alone does not say what the units of a unitless drawing are.
+        (&plain, "unitless.dxf", 0, 1000.0, None, Some(1.0), false),
+        // Drawn in metres under a millimetre header.
+        (&plain, "metres.dxf", 4, 1.0, Some("m"), None, true),
+        // A 1:20 detail.
+        (&plain, "detail.dxf", 4, 50.0, Some("mm"), Some(20.0), true),
+        (&plain, "detail.dxf", 4, 50.0, None, Some(20.0), true),
+        // The drawing context says decimetres at 1:2; the options of a call go before it.
+        (&with_context, "context.dxf", 4, 5.0, None, None, true),
+        (&with_context, "context.dxf", 4, 5.0, Some("cm"), Some(20.0), true),
+    ] {
+        let file = dir.join(name);
+        write_room_fixture(&file, insunits, k);
+        for body in measure_with_units(&file, "rooms", unit, scale) {
+            let case = format!("{name} unit={unit:?} scale={scale:?}: {body}");
+            assert_eq!(body["rooms_meta"]["unit_inferred"], !known, "{case}");
+            if !known {
+                assert_eq!(body["rooms_total_area_m2"], Value::Null, "{case}");
+                continue;
+            }
+            assert_eq!(body["rooms_count"], 1, "{case}");
+            let area = body["rooms_total_area_m2"].as_f64().expect("area in square metres");
+            assert!((area - 12.0).abs() < 0.01, "{case}");
+            let door = body["door_openings"][0]["clear_width_mm"].as_f64().expect("door width");
+            assert!((door - 900.0).abs() < 1.0, "{case}");
+        }
+    }
+}
+
+#[test]
+fn measure_symbols_uses_the_given_unit_and_scale() {
+    let tmp = hermetic_tempdir();
+    let name = "03_layer0_exploded_symbols.dxf";
+    let file = tmp.path().join(name);
+    let bench_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");
+    std::fs::copy(bench_dir.join(name), &file).expect("copy fixture");
+
+    // Symbols are 30 to 1800 mm. Read as metres, or 1000 times larger, nothing here is that small.
+    for (unit, scale, instances) in [
+        (None, None, 10),
+        (Some("mm"), None, 10),
+        (Some("m"), None, 0),
+        (None, Some(1000.0), 0),
+    ] {
+        for body in measure_with_units(&file, "symbols", unit, scale) {
+            assert_eq!(
+                body["total_field_instances"], instances,
+                "unit={unit:?} scale={scale:?}: {body}"
+            );
+        }
+    }
+}

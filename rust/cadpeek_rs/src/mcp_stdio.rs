@@ -2397,6 +2397,8 @@ fn measure_with_context(
                 layers: &layers,
                 bbox: bounds,
                 limit,
+                unit: explicit_unit,
+                scale: eff_scale,
                 pack: &pack,
             },
         )?;
@@ -2421,6 +2423,8 @@ fn measure_with_context(
                 bbox: bounds,
                 include_vertices,
                 limit,
+                unit: explicit_unit,
+                scale: eff_scale,
                 pack: &pack,
             },
         )?;

@@ -2549,6 +2549,9 @@ pub struct MeasureRoomsRequest<'a> {
     pub bbox: Option<(f64, f64, f64, f64)>,
     pub include_vertices: bool,
     pub limit: usize,
+    /// Unit given for this call; without one, the unit in the context of `pack` applies.
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
 
@@ -2557,6 +2560,7 @@ pub struct MeasureRoomsRequest<'a> {
 pub fn execute_measure_rooms(
     req: &MeasureRoomsRequest<'_>,
 ) -> Result<crate::response_envelope::MeasureRoomsBody, CadError> {
+    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
     let cached = load_cad_doc_cached(req.file)?;
     let (active_layout, _, _) =
         resolve_measure_layout_with_reason(&cached.doc, req.layout, cached.layer_states())?;
@@ -2600,6 +2604,7 @@ pub fn execute_measure_rooms(
             selected: &layer_set,
             predecoded_tarch: None,
             pack: Some(req.pack),
+            units,
         },
     )
     .map_err(CadError::runtime)?;
@@ -2701,6 +2706,9 @@ pub struct MeasureSymbolsRequest<'a> {
     pub layers: &'a [String],
     pub bbox: Option<(f64, f64, f64, f64)>,
     pub limit: usize,
+    /// Unit given for this call; without one, the unit in the context of `pack` applies.
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
 
@@ -2709,6 +2717,7 @@ pub struct MeasureSymbolsRequest<'a> {
 pub fn execute_measure_symbols(
     req: &MeasureSymbolsRequest<'_>,
 ) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
+    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
     let cached = load_cad_doc_cached(req.file)?;
     let layer_states = crate::build_layer_states(&cached.doc);
     let (active_layout, _, _) =
@@ -2731,7 +2740,7 @@ pub fn execute_measure_symbols(
         grid_tables,
         req.layers,
         req.bbox,
-        Some(req.pack),
+        crate::symbol_takeoff::SymbolTakeoffContext { pack: Some(req.pack), units },
     )
     .map_err(CadError::runtime)?;
 
