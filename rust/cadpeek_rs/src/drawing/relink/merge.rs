@@ -4,7 +4,7 @@
 use super::{dim_links, endpoints, handle, hatch_loop, hex, source, Batch, Links};
 use crate::CadError;
 use acadrust::{entities::Hatch, CadDocument, EntityType, Handle};
-use geo::{BooleanOps, Polygon, Relate};
+use geo::{Polygon, Relate};
 use kurbo::Line;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -89,15 +89,21 @@ impl Face {
         if style != self.fill || !self.polygon.relate(&other.polygon).is_touches() {
             return Err("expected adjacent HATCHes with matching properties".into());
         }
-        let union = self.polygon.union(&other.polygon);
-        let [merged] = union.0.as_slice() else {
+        // The interiors are disjoint. Reuse the kernel's i64 overlay for
+        // this union, then prove equivalence against the original LINEs.
+        let rings = [&self, &other].map(|face| {
+            face.polygon.exterior().coords().map(|p| [p.x, p.y]).collect()
+        });
+        let union = crate::scene_ir::union_polygons_i64(&rings);
+        let [shape] = union.as_slice() else {
             return Err("expected one merged region".into());
         };
-        if !merged.interiors().is_empty() {
+        let [ring] = shape.as_slice() else {
             return Err("merge would introduce holes".into());
-        }
+        };
+        let merged = Polygon::new(geo::LineString::from(ring.clone()), Vec::new());
         for face in [&self, &other] {
-            hatch_loop::validate_seeds(Some(&face.polygon), merged, &face.fill.seed_points, true)
+            hatch_loop::validate_seeds(Some(&face.polygon), &merged, &face.fill.seed_points, true)
                 .map_err(String::from)?;
         }
         if self.edges.last().map(|l| l.p1) != other.edges.first().map(|l| l.p0) {
@@ -121,7 +127,7 @@ impl Face {
             return Err("missing outer loop".into());
         };
         path.boundary_handles = self.handles;
-        hatch_loop::store_region(path, self.edges, merged.clone(), wall).map_err(String::from)?;
+        hatch_loop::store_region(path, self.edges, merged, wall).map_err(String::from)?;
         self.fill.seed_points.extend(other.fill.seed_points);
         Ok(self.fill)
     }
