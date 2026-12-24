@@ -566,7 +566,10 @@ fn text_value_expected_old_accepts_query_decoded_text() {
     let message = format!(
         "InvalidArgs: operations[0]: expected_old mismatch: value expected \"WRONG\" got {stored:?} (decoded {decoded:?})"
     );
-    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+    assert!(
+        stderr.contains(&message),
+        "expected {message:?} in {stderr}"
+    );
 }
 
 /// DIMENSION 的 text_override：无 override（impact 读作 null）与 "<>" 都表示显示测量值，
@@ -622,4 +625,80 @@ fn text_override_angle_brackets_equal_empty() {
         stderr.contains(r#"InvalidArgs: operations[0]: expected_old mismatch: text_override expected "Z" got "<>""#),
         "{stderr}"
     );
+}
+
+#[test]
+fn elevated_text_keeps_z_and_respects_locked_layer() {
+    use acadrust::{DwgReader, DwgWriter, EntityType, Handle};
+    let dir = hermetic_tempdir();
+    let tmp = dir.path();
+    let f = create(tmp, "dwg");
+    let h = Handle::new(u64::from_str_radix(&f.text, 16).unwrap());
+    let mut doc = DwgReader::from_file(&f.path).unwrap().read().unwrap();
+    let Some(EntityType::Text(text)) = doc.get_entity_mut(h) else {
+        panic!("expected text")
+    };
+    text.insertion_point.z = -12.5;
+    let insert = text.insertion_point;
+    for locked in [false, true] {
+        doc.layers.get_mut("T").unwrap().flags.locked = locked;
+        let src = tmp.join(format!("elevated-{locked}.dwg"));
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let query = run_cli_json(
+            tmp,
+            "snapshot",
+            &["query", path_str(&src), "--dependencies", &f.text, "--json"],
+        );
+        let ops = json!([{"op":"set", "handle_hex": f.text, "value":"revision"}]);
+        let out = tmp.join(format!("result-{locked}.dwg"));
+        if locked {
+            let message = edit_refused(tmp, "locked", &src, &query["snapshot_version"], ops, &out);
+            assert!(message.contains("locked"), "{message}");
+        } else {
+            edit_ok(tmp, "elevated", &src, &query["snapshot_version"], ops, &out);
+            let back = DwgReader::from_file(&out).unwrap().read().unwrap();
+            let Some(EntityType::Text(text)) = back.get_entity(h) else {
+                panic!("lost text")
+            };
+            assert_eq!(text.insertion_point, insert);
+            assert_eq!(text.value, "revision");
+        }
+    }
+}
+
+#[test]
+fn label_override_does_not_rewrite_shared_dimension_graphics() {
+    use acadrust::{DwgReader, DwgWriter, Handle};
+    let dir = hermetic_tempdir();
+    let tmp = dir.path();
+    let f = create(tmp, "dwg");
+    let h = Handle::new(u64::from_str_radix(&f.dimension, 16).unwrap());
+    let mut doc = DwgReader::from_file(&f.path).unwrap().read().unwrap();
+    let mut copy = doc.get_entity(h).unwrap().clone();
+    copy.common_mut().handle = Handle::NULL;
+    copy.common_mut().raw_record = None;
+    doc.add_entity(copy).unwrap();
+    let src = tmp.join("shared.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let query = run_cli_json(
+        tmp,
+        "snapshot",
+        &[
+            "query",
+            path_str(&src),
+            "--dependencies",
+            &f.dimension,
+            "--json",
+        ],
+    );
+    let ops = json!([{"op":"set","handle_hex": f.dimension,"text_override":"revision"}]);
+    let message = edit_refused(
+        tmp,
+        "shared",
+        &src,
+        &query["snapshot_version"],
+        ops,
+        &tmp.join("refused.dwg"),
+    );
+    assert!(message.contains("shared dimension block"), "{message}");
 }

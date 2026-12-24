@@ -88,6 +88,25 @@ enum Command {
     },
 }
 
+fn replace_value(entity: &mut EntityType, text: String) -> Result<(), String> {
+    match entity {
+        EntityType::Text(t) => {
+            properties::check_text(&text)?;
+            t.value = text;
+        }
+        EntityType::MText(m) => m.value = super::entities::encode_mtext_content(&text)?,
+        _ => return Err("value requires TEXT or MTEXT".into()),
+    }
+    Ok(())
+}
+
+// A value replacement leaves every coordinate untouched, including elevation.
+fn text_target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
+    let e = doc.get_entity(h).ok_or("unknown edit target")?;
+    super::transforms::validate_owner(doc, e, false)?;
+    Ok(e)
+}
+
 fn target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
     let e = doc.get_entity(h).ok_or("unknown edit target")?;
     validate(
@@ -480,7 +499,18 @@ pub(super) fn apply(
                 if text_override.is_some() || offset.is_some() {
                     return Err("expected DIMENSION".into());
                 }
-                let mut e = target(doc, h)?.clone();
+                let content_only = value.is_some()
+                    && from.is_none()
+                    && to.is_none()
+                    && layer.is_none()
+                    && lineweight.is_none()
+                    && color.is_none()
+                    && linetype.is_none();
+                let mut e = if content_only {
+                    text_target(doc, h)?.clone()
+                } else {
+                    target(doc, h)?.clone()
+                };
                 if from.is_some() || to.is_some() {
                     let l = line(&e)?;
                     let at = |[x, y]: Point| P::new(x, y);
@@ -499,16 +529,7 @@ pub(super) fn apply(
                     e.common_mut().layer_handle = Some(layer.handle);
                 }
                 if let Some(text) = value {
-                    match &mut e {
-                        EntityType::Text(t) => {
-                            properties::check_text(&text)?;
-                            t.value = text;
-                        }
-                        EntityType::MText(m) => {
-                            m.value = super::entities::encode_mtext_content(&text)?;
-                        }
-                        _ => return Err("value requires TEXT or MTEXT".into()),
-                    }
+                    replace_value(&mut e, text)?;
                 }
                 properties::apply(doc, &mut e, lineweight, color, linetype)?;
                 if doc.get_entity(h) == Some(&e) {

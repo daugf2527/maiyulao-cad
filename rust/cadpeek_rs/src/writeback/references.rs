@@ -195,6 +195,7 @@ pub(crate) fn check_references_typed(
     deleted: &HashSet<Handle>,
     modified: &HashSet<Handle>,
     propagated_hatches: &HashSet<Handle>,
+    dimension_labels: &HashSet<(Handle, Handle)>,
 ) -> Result<(), crate::CadError> {
     if modified.is_empty() && deleted.is_empty() {
         return Ok(());
@@ -206,6 +207,7 @@ pub(crate) fn check_references_typed(
         }
         let blocked_mod = modified.contains(&target)
             && blocks_modification(doc, owner, kind)
+            && !dimension_labels.contains(&(owner, target))
             && !(kind == "HATCH boundary" && propagated_hatches.contains(&owner));
         if deleted.contains(&target) || blocked_mod {
             return Err(crate::CadError::lossy_write_refused(format!(
@@ -223,7 +225,7 @@ pub(crate) fn check_references(
     modified: &HashSet<Handle>,
     propagated_hatches: &HashSet<Handle>,
 ) -> Result<(), String> {
-    check_references_typed(doc, deleted, modified, propagated_hatches).map_err(String::from)
+    check_references_typed(doc, deleted, modified, propagated_hatches, &HashSet::new()).map_err(String::from)
 }
 
 pub(super) fn same_object(a: &ObjectType, b: &ObjectType) -> bool {

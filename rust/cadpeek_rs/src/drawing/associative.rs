@@ -446,6 +446,15 @@ pub(super) fn verify_readback(
     read: &CadDocument,
     batch: &Batch,
 ) -> Result<(), crate::CadError> {
+    for &(assoc, h) in &batch.dimension_labels {
+        if original.objects.get(&assoc) != read.objects.get(&assoc)
+            || super::dimensions::label_association(read, h) != Some(assoc)
+        {
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "dimension association changed at {h}"
+            )));
+        }
+    }
     for (&h_hatch, &sim) in &batch.propagated_hatches {
         let Some(EntityType::Hatch(orig_h)) = original.get_entity(h_hatch) else {
             return Err(crate::CadError::lossy_write_refused(

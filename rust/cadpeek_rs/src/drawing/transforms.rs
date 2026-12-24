@@ -189,6 +189,15 @@ fn placement(
     block: Option<&str>,
     in_place: bool,
 ) -> Result<(), String> {
+    validate_owner(doc, e, in_place)?;
+    validate_shape(doc, e, etype, block, in_place)
+}
+
+pub(super) fn validate_owner(
+    doc: &CadDocument,
+    e: &EntityType,
+    in_place: bool,
+) -> Result<(), String> {
     let c = e.common();
     if c.owner_handle
         != doc
@@ -224,6 +233,17 @@ fn placement(
             c.handle.value()
         ));
     }
+    Ok(())
+}
+
+fn validate_shape(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+    in_place: bool,
+) -> Result<(), String> {
+    let c = e.common();
     if let Some(ins) = cad_kernel::as_insert(e) {
         let br = resolve_insert_block(doc, ins).ok_or("missing block definition")?;
         if etype != "INSERT"

@@ -879,6 +879,7 @@ fn prepare_working_for_stage(
         &batch.deleted,
         &batch.modified,
         &propagated_hatches,
+        &batch.dimension_labels,
     )?;
     // Prove the edit itself left unrelated entities and pre-existing blocks untouched BEFORE
     // `prepare_document_for_write` runs `purge_dangling_handles` (which detaches COW pointers).
