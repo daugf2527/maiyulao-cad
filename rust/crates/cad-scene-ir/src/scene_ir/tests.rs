@@ -1038,6 +1038,36 @@ fn test_xclip_child_pruning_cycle_guard_minsert_cap_and_lru_cache() {
 }
 
 #[test]
+fn the_text_index_is_built_on_the_first_lookup_and_already_counted_in_the_cache_size() {
+    let mut doc = CadDocument::new();
+    for (value, x) in [("A", 1.0), ("  ", 2.0), ("B", 3.0), ("B", 3.0)] {
+        let mut text = Text::default();
+        text.value = value.to_string();
+        text.insertion_point = Vector3::new(x, 5.0, 0.0);
+        doc.add_entity(EntityType::Text(text)).unwrap();
+    }
+    doc.add_entity(EntityType::Line(acadrust::entities::Line::from_coords(0., 0., 0., 9., 0., 0.))).unwrap();
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert!(scene.text_rtree.get().is_none());
+    let size = estimate_scene_bytes(&scene);
+
+    let mut rows: Vec<_> = scene.text_rtree().iter().map(|row| (row.data, *row.geom())).collect();
+    rows.sort_unstable_by_key(|row| row.0);
+    let expected: Vec<_> = scene.entities.iter().enumerate()
+        .filter(|(_, e)| e.text.as_deref().is_some_and(|text| !text.trim().is_empty()))
+        .map(|(i, e)| (i, [(e.bbox[0] + e.bbox[2]) * 0.5, (e.bbox[1] + e.bbox[3]) * 0.5]))
+        .collect();
+    assert_eq!(expected.len(), 3);
+    assert_eq!(rows, expected);
+    assert!(std::ptr::eq(scene.text_rtree(), scene.text_rtree()));
+
+    assert_eq!(estimate_scene_bytes(&scene), size);
+    let first = scene.entities.iter_mut().find(|e| e.text.as_deref() == Some("A")).unwrap();
+    first.text = Some(" ".into());
+    assert_eq!(estimate_scene_bytes(&scene), size - 64);
+}
+
+#[test]
 fn scene_cache_mru_survives_capacity_eviction() {
     // Other parallel tests deliberately evict the global cache on budget pressure.
     // Keep the real loader and cache, but give the capacity test its own process.
