@@ -2,7 +2,8 @@
 //! `Point`, `Wipeout`, `Ellipse`, `Spline`, `Hatch`, `Leader`, `MultiLeader`, and `Table`.
 
 use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, HatchStyleType};
-use acadrust::entities::EntityType;
+use acadrust::entities::{EntityType, Hatch, HatchPattern};
+use acadrust::types::Vector2;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 
@@ -153,8 +154,16 @@ fn hatch_boundary(h: &acadrust::entities::Hatch) -> Option<Value> {
     accepts_hatch_boundary(&boundary).then_some(boundary)
 }
 
+/// The pattern before its scale and angle. The stored lines already have both,
+/// and `d.hatch` applies `scale` and `angleDeg` to the lines it is given.
+fn pattern_before_scale_and_angle(h: &Hatch, scale: Option<f64>, angle: Option<f64>) -> HatchPattern {
+    let mut pattern = h.pattern.clone();
+    pattern.update(Vector2::ZERO, -angle.unwrap_or(0.0), scale.unwrap_or(1.0).recip());
+    pattern
+}
+
 fn hatch_to_js_and_json(
-    h: &acadrust::entities::Hatch,
+    h: &Hatch,
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
@@ -173,16 +182,17 @@ fn hatch_to_js_and_json(
         "double": h.is_double,
     });
     if !h.is_solid {
-        if h.pattern_scale.is_finite() && h.pattern_scale > 0.0 {
-            opts["scale"] = json!(h.pattern_scale);
+        let scale = Some(h.pattern_scale).filter(|s| s.is_normal() && *s > 0.0);
+        let angle = Some(h.pattern_angle).filter(|a| a.is_finite());
+        if let Some(scale) = scale {
+            opts["scale"] = json!(scale);
         }
-        if h.pattern_angle.is_finite() {
-            opts["angleDeg"] = json!(h.pattern_angle.to_degrees());
+        if let Some(angle) = angle {
+            opts["angleDeg"] = json!(angle.to_degrees());
         }
         let is_builtin = cad_kernel::hatch_patterns::builtin_pat_lines(&h.pattern.name, 1.0, 0.0).is_some();
         if !is_builtin && !h.pattern.lines.is_empty() {
-            let lines: Vec<Value> = h
-                .pattern
+            let lines: Vec<Value> = pattern_before_scale_and_angle(h, scale, angle)
                 .lines
                 .iter()
                 .map(|ln| {
