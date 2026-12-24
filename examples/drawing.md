@@ -418,7 +418,7 @@ Use `query --layout Model --no-rotate --json` for primitive handles or `--instan
 | copy | delta | Keep the source and return new_handle_hex |
 | rotate | center, angle_deg | Rotate counterclockwise about center |
 | scale | center, factor | Uniform positive scale about center |
-| delete | none | Remove the selected entity from the new file |
+| delete | none | Remove the selected entity and its draw order entry from the new file |
 
 The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Use the output snapshot for further edits. Dimensions and viewport entities are excluded from these transforms.
 

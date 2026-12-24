@@ -516,6 +516,7 @@ impl Batch {
             let change = run().map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?;
             self.changes.push(change);
         }
+        crate::writeback::remove_draw_order_entries(doc, &self.deleted);
         super::parameters::check(doc)
             .map_err(|e| format!("InvalidArgs: parameter validation: {e}"))?;
         Ok(())

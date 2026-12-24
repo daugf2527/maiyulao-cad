@@ -1,9 +1,9 @@
 //! A perfectly faithful serialization of an already dangling link is still
 //! a bad edit. Check incoming links on the original, not just the readback.
-use acadrust::objects::{AssociativeData, AssociativeObject, ObjectType};
+use acadrust::objects::{AssociativeData, AssociativeObject, ObjectType, SortEntitiesTable};
 use acadrust::xdata::{ExtendedData, XDataValue};
 use acadrust::{CadDocument, EntityType, Handle};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub(crate) fn dependency(a: &AssociativeObject) -> Option<&acadrust::objects::AssocDependency> {
     match &a.data {
@@ -146,6 +146,46 @@ pub(crate) fn visit(
     .map_err(String::from)
 }
 
+/// Take the entries of `deleted` off one draw order table.
+fn remove_entries(table: &mut SortEntitiesTable, deleted: &BTreeSet<Handle>) {
+    let mut changed = false;
+    for &h in deleted {
+        changed |= table.remove_entry(h).is_some();
+    }
+    if !changed {
+        return;
+    }
+    // Drop the same entries (331 entity, 5 key) from the groups the table was read with. Once
+    // those no longer match, the DXF writer gives every entity of the block a new key.
+    if let Some(codes) = &mut table.raw_dxf_codes {
+        let mut drop_key = false;
+        codes.retain(|(code, value)| match code {
+            331 => {
+                drop_key = u64::from_str_radix(value.trim(), 16)
+                    .is_ok_and(|h| deleted.contains(&Handle::new(h)));
+                !drop_key
+            }
+            5 => !std::mem::take(&mut drop_key),
+            _ => true,
+        });
+    }
+}
+
+/// Deleting an entity also deletes its place in the draw order. The other entries keep their
+/// keys, so the order of the remaining entities does not change.
+pub(crate) fn remove_draw_order_entries(doc: &mut CadDocument, deleted: &HashSet<Handle>) {
+    if deleted.is_empty() {
+        return;
+    }
+    // `remove_entry` moves the last entry into the gap: sort for a reproducible result.
+    let deleted: BTreeSet<Handle> = deleted.iter().copied().collect();
+    for obj in doc.objects.values_mut() {
+        if let ObjectType::SortEntitiesTable(table) = obj {
+            remove_entries(table, &deleted);
+        }
+    }
+}
+
 pub(crate) fn blocks_modification(doc: &CadDocument, owner: Handle, kind: &str) -> bool {
     kind == "HATCH boundary" || matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
 }
@@ -160,6 +200,10 @@ pub(crate) fn check_references_typed(
         return Ok(());
     }
     visit_typed(doc, deleted, modified, |owner, target, kind| {
+        // `remove_draw_order_entries` takes deleted entities off these tables.
+        if kind == "draw order" {
+            return Ok(());
+        }
         let blocked_mod = modified.contains(&target)
             && blocks_modification(doc, owner, kind)
             && !(kind == "HATCH boundary" && propagated_hatches.contains(&owner));
