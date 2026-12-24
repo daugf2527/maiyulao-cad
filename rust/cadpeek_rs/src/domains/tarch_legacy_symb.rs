@@ -31,7 +31,6 @@ use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
 use std::collections::BTreeMap;
 
-const OBJECT_SCALE_OFFSET: i64 = 8;
 const RUPTURE_T5_OFFSET: i64 = 82;
 const RUPTURE_T6_OFFSET: i64 = 84;
 const RUPTURE_T8_OFFSET: i64 = 94;
@@ -42,7 +41,6 @@ const COORD_TAG06_POST: u64 = 0x03;
 const T5_HEADER_BYTE: u64 = 0x01;
 const COORD_T5_F1: u64 = 0x01;
 const COORD_T5_F2: u64 = 0x30;
-const MAX_OBJECT_SCALE: f64 = 1.0e6;
 const MAX_PAPER_HEIGHT: f64 = 1.0e5;
 const MAX_MODEL_HEIGHT: f64 = 1.0e7;
 const MAX_ABS_COORD: f64 = 1.0e8;
@@ -76,13 +74,6 @@ pub struct TchLegacyCoord {
     pub justify: u8,
 }
 
-pub(crate) fn read_object_scale(raw: &[u8], payload_start: i64) -> Option<f64> {
-    let (scale, _) =
-        TchBitReader::new(raw, payload_start.checked_add(OBJECT_SCALE_OFFSET)?)
-            .read_bit_double_strict()?;
-    (scale.is_finite() && scale > 0.0 && scale <= MAX_OBJECT_SCALE).then_some(scale)
-}
-
 pub(crate) fn read_raw_2d(r: &mut TchBitReader<'_>, max_abs: f64) -> Option<[f64; 2]> {
     let x = r.read_raw_double()?;
     let y = r.read_raw_double()?;
@@ -90,6 +81,14 @@ pub(crate) fn read_raw_2d(r: &mut TchBitReader<'_>, max_abs: f64) -> Option<[f64
         return None;
     }
     Some([x, y])
+}
+
+/// Reject interior NULs and non-whitespace ASCII control bytes so misaligned IEEE-754
+/// doubles never decode as silent GB18030 mojibake.
+pub(crate) fn is_valid_gb18030_text_bytes(trimmed: &[u8]) -> bool {
+    trimmed
+        .iter()
+        .all(|&b| b != 0 && (b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r')))
 }
 
 pub(crate) fn read_gb18030_optional_tv(r: &mut TchBitReader<'_>) -> Option<Option<String>> {
@@ -107,6 +106,9 @@ pub(crate) fn read_gb18030_optional_tv(r: &mut TchBitReader<'_>) -> Option<Optio
     let trimmed = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
     if trimmed.is_empty() {
         return Some(None);
+    }
+    if !is_valid_gb18030_text_bytes(trimmed) {
+        return None;
     }
     let decoded = GB18030.decode_without_bom_handling_and_without_replacement(trimmed)?;
     let normalized = normalize_tarch_label_text(&decoded);
@@ -154,31 +156,28 @@ fn empty_symbol(dxf_name: &str, decoded_from: &'static str) -> TarchDecodedEntit
     empty_tarch_entity(dxf_name, TarchEntityKind::Symbol, decoded_from)
 }
 
-/// Decode a legacy `TCH_RUPTURE` breakline segment (`tag ∈ {0x02, 0x03, 0x05, 0x06}`).
+/// Decode a legacy `TCH_RUPTURE` breakline segment (`tag ∈ {0x02, 0x03, 0x05, 0x06}`)
+/// advancing sequentially after `object_scale: BD` so `object_scale == 1.0` (2-bit `BD`) aligns.
 pub fn read_legacy_rupture(raw: &[u8], payload_start: i64) -> Option<(TchLegacyRupture, u64)> {
-    if payload_start < 0 {
-        return None;
-    }
-    let tag = TchBitReader::new(raw, payload_start).read_bits(8)?;
+    let (mut hr, tag, object_scale) = open_after_scale(raw, payload_start)?;
     let start_bit = match tag {
-        LEGACY_TAG_T5 => payload_start.checked_add(RUPTURE_T5_OFFSET)?,
-        LEGACY_TAG_T6 => payload_start.checked_add(RUPTURE_T6_OFFSET)?,
+        LEGACY_TAG_T5 => hr.position.checked_add(8)?,
+        LEGACY_TAG_T6 => hr.position.checked_add(10)?,
         LEGACY_TAG_T8 => {
-            if TchBitReader::new(raw, payload_start.checked_add(SYMB_SLOT_OFFSET)?)
-                .read_bits(8)?
-                != SYMB_EMPTY_SLOT
-            {
+            let _fl6 = hr.read_bits(6)?;
+            if hr.read_bits(8)? != SYMB_EMPTY_SLOT {
                 return None;
             }
-            payload_start.checked_add(RUPTURE_T8_OFFSET)?
+            hr.position.checked_add(6)?
         }
         LEGACY_TAG_06 => {
-            let after = read_tdb_empty_markers(raw, payload_start.checked_add(SYMB_SLOT_OFFSET)?)?;
-            let mut hr = TchBitReader::new(raw, after);
-            if hr.read_bits(8)? != RUPTURE_TAG06_POST {
+            let _fl6 = hr.read_bits(6)?;
+            let after = read_tdb_empty_markers(raw, hr.position)?;
+            let mut tr = TchBitReader::new(raw, after);
+            if tr.read_bits(8)? != RUPTURE_TAG06_POST {
                 return None;
             }
-            hr.position
+            tr.position
         }
         _ => return None,
     };
@@ -188,12 +187,11 @@ pub fn read_legacy_rupture(raw: &[u8], payload_start: i64) -> Option<(TchLegacyR
     if (end[0] - start[0]).hypot(end[1] - start[1]) < MIN_SEG_LEN {
         return None;
     }
-    let object_scale = read_object_scale(raw, payload_start);
     Some((
         TchLegacyRupture {
             start,
             end,
-            object_scale,
+            object_scale: Some(object_scale),
         },
         tag,
     ))

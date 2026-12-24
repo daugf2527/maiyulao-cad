@@ -624,6 +624,16 @@ fn decode_dwg_tarch_single_scan(
         {
             return Some(eq_arch);
         }
+        if let Some(tail) =
+            crate::domains::tarch_legacy_tail::decode_legacy_tail(dxf_name, raw, ps, ver)
+        {
+            return Some(tail);
+        }
+        if let Some(rare) =
+            crate::domains::tarch_legacy_rare::decode_legacy_rare(dxf_name, raw, ps, ver)
+        {
+            return Some(rare);
+        }
     }
     let stream_end_bit = (raw.len() as i64 * 8 - dwg_handle_bits.max(0)).max(0);
     let stream = crate::domains::tarch_binary::find_string_stream(raw, stream_end_bit);
@@ -1383,6 +1393,13 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
     let positive = |v: &f64| v.is_finite() && *v > 0.;
     let (points, closed, width_mul) = match e.kind {
         TarchEntityKind::Wall => {
+            if e.points.len() >= 4 && e.points.iter().flatten().all(|v| v.is_finite()) {
+                return Some(CustomOutline {
+                    points: e.points.clone(),
+                    closed: true,
+                    width_mul: 1.0,
+                });
+            }
             let (a,b) = (e.start?, e.end?);
             let (dx,dy) = (b[0]-a[0], b[1]-a[1]);
             let length = dx.hypot(dy);
@@ -1426,7 +1443,14 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
             }
         }
         TarchEntityKind::Dimension => {
-            if e.dxf_class.eq_ignore_ascii_case("TCH_RADIUSDIM") {
+            if e.dxf_class.eq_ignore_ascii_case("TCH_RADIUSDIM")
+                || (e.start.is_some()
+                    && e.end.is_some()
+                    && matches!(
+                        e.dxf_class.to_ascii_uppercase().as_str(),
+                        "TCH_VPIPEDIM" | "TCH_HVACDIMENSION" | "TCH_WIREDIM2" | "TCH_PIPEMULTDIM"
+                    ))
+            {
                 (vec![e.start?, e.end?], false, 0.9)
             } else {
                 return None;
@@ -1438,10 +1462,20 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
                 (e.points.clone(), true, 0.8)
             } else if matches!(
                 cls.as_str(),
-                "TCH_MOUNTROOF" | "TCH_RECTSTAIR" | "TCH_PARALLELSTAIR"
+                "TCH_MOUNTROOF"
+                    | "TCH_RECTSTAIR"
+                    | "TCH_PARALLELSTAIR"
+                    | "TCH_BALCONY"
+                    | "TCH_STEP"
+                    | "TCH_SLAB"
+                    | "TCH_APRON"
             ) && e.points.len() >= 3
             {
                 (e.points.clone(), true, 1.0)
+            } else if cls == "TCH_HANDRAIL" && e.points.len() >= 2 {
+                (e.points.clone(), false, 0.9)
+            } else if matches!(cls.as_str(), "TCH_CABLETRY" | "TCH_CUT") {
+                (vec![e.start?, e.end?], false, 1.0)
             } else if cls == "TCH_DRAWINGINDEX" {
                 let [cx, cy] = e.center?;
                 let r = e.width.filter(positive)?;
@@ -1457,10 +1491,46 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
                 return None;
             }
         }
-        TarchEntityKind::Text
-        | TarchEntityKind::PipeFitting
-        | TarchEntityKind::Equipment
-        | TarchEntityKind::Symbol => return None,
+        TarchEntityKind::Symbol => {
+            let cls = e.dxf_class.to_ascii_uppercase();
+            if e.points.len() >= 2 {
+                (e.points.clone(), false, 0.9)
+            } else if cls == "TCH_DRAWINGINDEX" {
+                let [cx, cy] = e.center?;
+                let r = e
+                    .width
+                    .or_else(|| {
+                        let pr = e.properties.get("paper_radius")?.as_deref()?.parse::<f64>().ok()?;
+                        let sc = e.object_scale?;
+                        Some(pr * sc)
+                    })
+                    .filter(positive)?;
+                let segs = 32usize;
+                let pts = (0..segs)
+                    .map(|i| {
+                        let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
+                        [cx + r * a.cos(), cy + r * a.sin()]
+                    })
+                    .collect();
+                (pts, true, 0.9)
+            } else if cls == "TCH_NORTHTHUMB" {
+                let [cx, cy] = e.center?;
+                let r = e.width.filter(positive)?;
+                let segs = 24usize;
+                let pts = (0..segs)
+                    .map(|i| {
+                        let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
+                        [cx + r * a.cos(), cy + r * a.sin()]
+                    })
+                    .collect();
+                (pts, true, 0.9)
+            } else {
+                return None;
+            }
+        }
+        TarchEntityKind::Text | TarchEntityKind::PipeFitting | TarchEntityKind::Equipment => {
+            return None;
+        }
     };
     points.iter().flatten().all(|p| p.is_finite()).then_some(CustomOutline {points,closed,width_mul})
 }
@@ -1583,7 +1653,17 @@ fn push_decoded_shape_primitive(
     if decoded.points.len() >= 2 {
         let closed = matches!(
             decoded.dxf_class.to_ascii_uppercase().as_str(),
-            "TCH_MOUNTROOF" | "TCH_RECTSTAIR" | "TCH_PARALLELSTAIR" | "TCH_SPACE"
+            "TCH_WALL"
+                | "TCH_CURTAIN_WALL"
+                | "TCH_COLUMN"
+                | "TCH_BALCONY"
+                | "TCH_SLAB"
+                | "TCH_STEP"
+                | "TCH_APRON"
+                | "TCH_MOUNTROOF"
+                | "TCH_RECTSTAIR"
+                | "TCH_PARALLELSTAIR"
+                | "TCH_SPACE"
         );
         out.push(CanonicalPrimitiveDto::Polyline2D {
             points: decoded.points.clone(),

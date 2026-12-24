@@ -32,18 +32,18 @@ const VPIPEDIM_H5_AC21_A: [u8; 5] = [0x02, 0x10, 0x24, 0x1c, 0x05];
 const VPIPEDIM_H5_AC21_B: [u8; 5] = [0x02, 0x10, 0x24, 0x1c, 0x06];
 
 #[derive(Default)]
-struct TdbMap {
-    pts: BTreeMap<String, [f64; 3]>,
-    reals: BTreeMap<String, f64>,
-    strs: BTreeMap<String, String>,
+pub(crate) struct TdbMap {
+    pub(crate) pts: BTreeMap<String, [f64; 3]>,
+    pub(crate) reals: BTreeMap<String, f64>,
+    pub(crate) strs: BTreeMap<String, String>,
 }
 
-fn read_bd_strict(r: &mut TchBitReader<'_>) -> Option<f64> {
+pub(crate) fn read_bd_strict(r: &mut TchBitReader<'_>) -> Option<f64> {
     let (v, _) = r.read_bit_double_strict()?;
     v.is_finite().then_some(v)
 }
 
-fn read_bd3_bounded(r: &mut TchBitReader<'_>) -> Option<[f64; 3]> {
+pub(crate) fn read_bd3_bounded(r: &mut TchBitReader<'_>) -> Option<[f64; 3]> {
     let p = [read_bd_strict(r)?, read_bd_strict(r)?, read_bd_strict(r)?];
     if p[0].abs() > MAX_ABS_SITE_COORD || p[1].abs() > MAX_ABS_SITE_COORD || p[2].abs() > MAX_ABS_Z
     {
@@ -52,7 +52,7 @@ fn read_bd3_bounded(r: &mut TchBitReader<'_>) -> Option<[f64; 3]> {
     Some(p)
 }
 
-fn read_bl_inline(r: &mut TchBitReader<'_>) -> Option<i32> {
+pub(crate) fn read_bl_inline(r: &mut TchBitReader<'_>) -> Option<i32> {
     match r.read_bits(2)? {
         0 => {
             let b0 = r.read_bits(8)? as u8;
@@ -67,7 +67,7 @@ fn read_bl_inline(r: &mut TchBitReader<'_>) -> Option<i32> {
     }
 }
 
-fn read_tv_raw(r: &mut TchBitReader<'_>) -> Option<Vec<u8>> {
+pub(crate) fn read_tv_raw(r: &mut TchBitReader<'_>) -> Option<Vec<u8>> {
     let len = r.read_bit_short()?;
     if len < 0 || len as i64 > MAX_TV_LEN {
         return None;
@@ -79,10 +79,13 @@ fn read_tv_raw(r: &mut TchBitReader<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_gbk_opt(bytes: &[u8]) -> Option<Option<String>> {
+pub(crate) fn decode_gbk_opt(bytes: &[u8]) -> Option<Option<String>> {
     let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     if trimmed.is_empty() {
         return Some(None);
+    }
+    if !crate::domains::tarch_legacy_symb::is_valid_gb18030_text_bytes(trimmed) {
+        return None;
     }
     let s = GB18030.decode_without_bom_handling_and_without_replacement(trimmed)?;
     let norm = normalize_tarch_label_text(&s);
@@ -90,12 +93,21 @@ fn decode_gbk_opt(bytes: &[u8]) -> Option<Option<String>> {
     Some((!clean.is_empty()).then(|| clean.to_string()))
 }
 
-fn read_gbk_tv(r: &mut TchBitReader<'_>) -> Option<Option<String>> {
+pub(crate) fn skip_bits_checked(r: &mut TchBitReader<'_>, mut count: usize) -> Option<()> {
+    while count > 0 {
+        let chunk = count.min(64);
+        let _ = r.read_bits(chunk)?;
+        count -= chunk;
+    }
+    Some(())
+}
+
+pub(crate) fn read_gbk_tv(r: &mut TchBitReader<'_>) -> Option<Option<String>> {
     let raw = read_tv_raw(r)?;
     decode_gbk_opt(&raw)
 }
 
-fn read_mep_props(
+pub(crate) fn read_mep_props(
     r: &mut TchBitReader<'_>,
     is_ac1021: bool,
 ) -> Option<BTreeMap<String, Option<String>>> {
@@ -136,7 +148,7 @@ fn read_mep_props(
     Some(props)
 }
 
-fn read_tdb_entries(r: &mut TchBitReader<'_>) -> Option<TdbMap> {
+pub(crate) fn read_tdb_entries(r: &mut TchBitReader<'_>) -> Option<TdbMap> {
     let mut map = TdbMap::default();
     for _ in 0..MAX_TDB_ENTRIES {
         let key_raw = read_tv_raw(r)?;
@@ -180,7 +192,7 @@ fn read_tdb_entries(r: &mut TchBitReader<'_>) -> Option<TdbMap> {
     None
 }
 
-fn read_tdb_map(r: &mut TchBitReader<'_>, npre: usize) -> Option<TdbMap> {
+pub(crate) fn read_tdb_map(r: &mut TchBitReader<'_>, npre: usize) -> Option<TdbMap> {
     if (r.read_bits(6)? & 0x03) != 0x02 {
         return None;
     }
@@ -193,7 +205,73 @@ fn read_tdb_map(r: &mut TchBitReader<'_>, npre: usize) -> Option<TdbMap> {
     read_tdb_entries(r)
 }
 
-fn skip_tag06_s4_tdb(r: &mut TchBitReader<'_>) -> Option<()> {
+/// Read an `AC1021` split `TDBXDATAMAP` whose keys and `vt == 0x08` strings live in the
+/// trailing `RL`-anchored UTF-16LE string stream.
+pub(crate) fn read_tdb_map_split(
+    r: &mut TchBitReader<'_>,
+    npre: usize,
+    strings: &[String],
+) -> Option<TdbMap> {
+    if (r.read_bits(6)? & 0x03) != 0x02 {
+        return None;
+    }
+    for _ in 0..npre {
+        let _ = r.read_bit_short()?;
+    }
+    if strings.first().map(String::as_str) != Some("TDBXDATAMAP_BLOCK_BEGIN_")
+        || strings.last().map(String::as_str) != Some("TDBXDATAMAP_BLOCK_END_")
+    {
+        return None;
+    }
+    let mut map = TdbMap::default();
+    let end_idx = strings.len().checked_sub(1)?;
+    let mut si = 1usize;
+    for _ in 0..MAX_TDB_ENTRIES {
+        if si >= end_idx {
+            return (si == end_idx).then_some(map);
+        }
+        let key = strings[si].clone();
+        si += 1;
+        match r.read_bit_short()? {
+            0x03 => {
+                let _ = r.read_bit_short()?;
+            }
+            0x04 => {
+                let _ = read_bl_inline(r)?;
+            }
+            0x05 => {
+                let v = read_bd_strict(r)?;
+                if !key.is_empty() {
+                    map.reals.insert(key, v);
+                }
+            }
+            0x08 => {
+                if si >= end_idx {
+                    return None;
+                }
+                let val = normalize_tarch_label_text(&strings[si]).trim().to_string();
+                si += 1;
+                if !key.is_empty() && !val.is_empty() {
+                    map.strs.insert(key, val);
+                }
+            }
+            0x13 | 0x15 => {}
+            0x4005 | 0x4007 => {
+                if r.read_bits(16)? != 0 {
+                    return None;
+                }
+                let p = read_bd3_bounded(r)?;
+                if !key.is_empty() {
+                    map.pts.insert(key, p);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub(crate) fn skip_tag06_s4_tdb(r: &mut TchBitReader<'_>) -> Option<()> {
     if r.read_bits(8)? != TDB_AFTER_46_TAG || r.read_bits(2)? != 0b01 {
         return None;
     }
@@ -333,7 +411,7 @@ fn decode_pipe_fitting(
         },
         _ => return None,
     };
-    let _hdr = r.read_bits(skip_bits)?;
+    skip_bits_checked(&mut r, skip_bits)?;
     let p0 = read_bd3_bounded(&mut r)?;
     let v0 = [read_bd_strict(&mut r)?, read_bd_strict(&mut r)?, read_bd_strict(&mut r)?];
     let src = match (ver, tag) {
@@ -392,7 +470,7 @@ fn decode_pipe_valve(
         },
         _ => return None,
     };
-    let _hdr = r.read_bits(skip_bits)?;
+    skip_bits_checked(&mut r, skip_bits)?;
     let p0 = read_bd3_bounded(&mut r)?;
     let vdir = [read_bd_strict(&mut r)?, read_bd_strict(&mut r)?, read_bd_strict(&mut r)?];
     let (label, size2) = if tag == LEGACY_TAG_T6 {
@@ -750,5 +828,40 @@ mod tests {
         assert_eq!(duct.height, Some(320.0));
         assert_eq!(duct.label.as_deref(), Some("EXHAUST"));
         assert!(decode_legacy_mep("TCH_DBHVACDUCT", &[], 8, DxfVersion::AC1021).is_none());
+
+        // Regression [P0-2]: TCH_PIPEFITTING SLOT_PROPS and SLOT_TDB_09 skip 66 bits (>64-bit
+        // TchBitReader single-call cap) and must decode instead of silently returning None.
+        let mut wpf = BitWriter::new();
+        wpf.push_u8(0);
+        wpf.push_u8(LEGACY_TAG_T8 as u8);
+        wpf.push_bit_double(100.0);
+        wpf.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wpf.push_u8(SLOT_PROPS as u8);
+        wpf.push_bits(0, 6);
+        wpf.push_bits(0, 64);
+        wpf.push_bits(0, 2);
+        wpf.push_bd3([659_219.76, 841_313.62, 3000.0]);
+        wpf.push_bd3([1.0, 0.0, 0.0]);
+        let pf = decode_legacy_mep("TCH_PIPEFITTING", &wpf.into_bytes(), 8, DxfVersion::AC1018)
+            .expect("slot_props pipefitting");
+        assert_eq!(pf.decoded_from, "tch_ac1018_t8_pipefitting");
+        assert_eq!(pf.center, Some([659_219.76, 841_313.62]));
+
+        let mut wpf6 = BitWriter::new();
+        wpf6.push_u8(0);
+        wpf6.push_u8(LEGACY_TAG_06 as u8);
+        wpf6.push_bit_double(100.0);
+        wpf6.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wpf6.push_bits(0x02, 6);
+        wpf6.push_tv(TDB_BEGIN_Z);
+        wpf6.push_tv(TDB_END_Z);
+        wpf6.push_bits(0, 64);
+        wpf6.push_bits(0, 2);
+        wpf6.push_bd3([-42_002.56, 167_574.48, 0.0]);
+        wpf6.push_bd3([0.0, 1.0, 0.0]);
+        let pf6 = decode_legacy_mep("TCH_PIPEFITTING", &wpf6.into_bytes(), 8, DxfVersion::AC1018)
+            .expect("tag06 tdb pipefitting");
+        assert_eq!(pf6.decoded_from, "tch_ac1018_tag06_pipefitting");
+        assert_eq!(pf6.center, Some([-42_002.56, 167_574.48]));
     }
 }

@@ -18,7 +18,6 @@ use crate::domains::tarch_legacy_mleader::{
     MAX_ABS_SITE_COORD, SLOT_EMPTY, SLOT_PROPS,
 };
 use crate::domains::tarch_legacy_symb::{empty_tarch_entity, read_gb18030_optional_tv, read_raw_2d};
-use crate::domains::tarch_tch::tch_wall_outline;
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
@@ -109,7 +108,9 @@ fn read_tv_raw(r: &mut TchBitReader<'_>) -> Option<Vec<u8>> {
 fn read_gbk_text(r: &mut TchBitReader<'_>) -> Option<Option<String>> {
     let bytes = read_tv_raw(r)?;
     let trimmed = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || !crate::domains::tarch_legacy_symb::is_valid_gb18030_text_bytes(trimmed)
+    {
         return Some(None);
     }
     let s = GB18030.decode_without_bom_handling_and_without_replacement(trimmed)?;
@@ -171,6 +172,27 @@ fn decode_equipment(
             } else if b96 == 0x10 {
                 let mut r = TchBitReader::new(raw, ps.checked_add(142)?);
                 (None, read_bd3_bounded(&mut r)?, read_bd3_bounded(&mut r)?, "tch_ac1018_t6_equipment")
+            } else if b96 == 0x04 {
+                let mut r = TchBitReader::new(raw, ps.checked_add(96)?);
+                if r.read_bits(6)? != 1 {
+                    return None;
+                }
+                let ln1 = r.read_bits(8)? as usize;
+                let mut nm1_bytes = Vec::with_capacity(ln1);
+                for _ in 0..ln1 {
+                    nm1_bytes.push(r.read_bits(8)? as u8);
+                }
+                let nm1 = GB18030
+                    .decode_without_bom_handling_and_without_replacement(
+                        nm1_bytes.strip_suffix(&[0]).unwrap_or(&nm1_bytes),
+                    )
+                    .map(|s| normalize_tarch_label_text(&s).trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if r.read_bits(8)? != 1 {
+                    return None;
+                }
+                let nm2 = read_gbk_text(&mut r)?;
+                (nm1.or(nm2), read_bd3_bounded(&mut r)?, read_bd3_bounded(&mut r)?, "tch_ac1018_t6_equipment")
             } else {
                 return None;
             }
@@ -193,6 +215,22 @@ fn decode_equipment(
         (DxfVersion::AC1018, LEGACY_TAG_T8, SLOT_EMPTY) => {
             let (lbl, p0, p1) = read_eq_shared_body(raw, ps.checked_add(104)?)?;
             (lbl, p0, p1, "tch_ac1018_t8_equipment")
+        }
+        (DxfVersion::AC1018, LEGACY_TAG_06, SLOT_PROPS) => {
+            let mut r = TchBitReader::new(raw, ps.checked_add(88)?);
+            if r.read_bits(6)? != 1
+                || read_tv_raw(&mut r)? != b"EquipmentType\0"
+                || r.read_bit_short()? != 2
+                || r.read_bits(8)? > 1
+            {
+                return None;
+            }
+            crate::domains::tarch_legacy_mep::skip_tag06_s4_tdb(&mut r)?;
+            if read_bytes_fixed::<3>(&mut r)? != [0x01, 0x01, 0x01] {
+                return None;
+            }
+            r.position = r.position.checked_add(42)?;
+            (None, read_bd3_bounded(&mut r)?, read_bd3_bounded(&mut r)?, "tch_ac1018_tag06_equipment")
         }
         (DxfVersion::AC1018, LEGACY_TAG_06, 0x09) => {
             let st = read_tdb_empty_markers(raw, ps.checked_add(80)?)?;
@@ -432,18 +470,7 @@ fn decode_curtain_wall(
     let wall = read_t8_wall(raw, ps)
         .or_else(|| read_t8_xor_wall(raw, ps))
         .or_else(|| (ver == DxfVersion::AC1018).then(|| read_tag06_tdb_wall(raw, ps)).flatten())?;
-    let outline = tch_wall_outline(&wall);
-    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Wall, "tch_legacy_curtain_wall");
-    dec.start = Some([wall.start[0], wall.start[1]]);
-    dec.end = Some([wall.end[0], wall.end[1]]);
-    dec.center = Some([
-        0.5 * (wall.start[0] + wall.end[0]),
-        0.5 * (wall.start[1] + wall.end[1]),
-    ]);
-    dec.thickness = Some(wall.left + wall.right);
-    dec.height = Some(wall.height);
-    dec.points = outline;
-    Some(dec)
+    crate::domains::tarch_legacy::wall_to_decoded(dxf_name, wall, "tch_legacy_curtain_wall")
 }
 
 fn decode_rect_or_linestair(
@@ -606,6 +633,50 @@ fn decode_composing_pipetext_wiredim(
     if dxf_name.eq_ignore_ascii_case("TCH_COMPOSING") {
         let tag = TchBitReader::new(raw, ps).read_bits(8)?;
         let b80 = TchBitReader::new(raw, ps.checked_add(80)?).read_bits(8)?;
+        if ver == DxfVersion::AC1021 && tag == LEGACY_TAG_T8 && b80 == SLOT_PROPS {
+            let mut r = TchBitReader::new(raw, ps.checked_add(88)?);
+            if r.read_bits(6)? != 1 || r.read_bit_short()? != 200 {
+                return None;
+            }
+            let _ = read_bd_strict(&mut r)?;
+            let mut pr = TchBitReader::new(raw, ps.checked_add(338)?);
+            let p1 = read_raw_2d(&mut pr, MAX_ABS_SITE_COORD)?;
+            let p2 = read_raw_2d(&mut pr, MAX_ABS_SITE_COORD)?;
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_legacy_composing");
+            dec.start = Some(p1);
+            dec.end = Some(p2);
+            dec.center = Some([0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1])]);
+            return Some(dec);
+        }
+        if ver == DxfVersion::AC1018 && tag == LEGACY_TAG_08 {
+            let mut r = TchBitReader::new(raw, ps.checked_add(80)?);
+            let mut b = r.read_bits(8)?;
+            if matches!(b, 0x40 | 0x22) {
+                r.position = r.position.checked_add(56)?;
+                b = r.read_bits(8)?;
+            }
+            if b != 0x04 || r.read_bits(6)? != 3 {
+                return None;
+            }
+            let _k0 = read_tv_raw(&mut r)?;
+            if r.read_bit_short()? != 200 {
+                return None;
+            }
+            let _v0 = read_bd_strict(&mut r)?;
+            let _k1 = read_tv_raw(&mut r)?;
+            if r.read_bit_short()? != 100 {
+                return None;
+            }
+            let hdr22 = r.read_bits(22)?;
+            if !matches!(hdr22, 0x1019ca | 0x1029ca | 0x1039ca) {
+                return None;
+            }
+            let p1 = read_bd3_bounded(&mut r)?;
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_legacy_composing");
+            dec.center = Some([p1[0], p1[1]]);
+            dec.start = Some([p1[0], p1[1]]);
+            return Some(dec);
+        }
         let off = match (ver, tag, b80) {
             (DxfVersion::AC1018, LEGACY_TAG_T6, 0x20) => {
                 let mut hr = TchBitReader::new(raw, ps.checked_add(80)?);
@@ -627,23 +698,32 @@ fn decode_composing_pipetext_wiredim(
         return Some(dec);
     }
     if dxf_name.eq_ignore_ascii_case("TCH_PIPETEXT") && ver == DxfVersion::AC1015 {
-        let mut r = TchBitReader::new(raw, ps);
-        if r.read_bits(8)? != LEGACY_TAG_T8
-            || TchBitReader::new(raw, ps.checked_add(80)?).read_bits(22)? != 0x20100
+        let (mut r, tag, scale) = crate::domains::tarch_legacy_mleader::open_after_scale(raw, ps)?;
+        if tag != LEGACY_TAG_T8
+            || r.read_bits(6)? != 0x20
+            || r.read_bits(16)? != 0x0804
+            || r.read_bits(6)? != 0
         {
             return None;
         }
-        let mut gr = TchBitReader::new(raw, ps.checked_add(102)?);
-        let pos = read_bd3_bounded(&mut gr)?;
-        let _dir = read_bd3_bounded(&mut gr)?;
-        if gr.read_bits(8)? != 0x01 {
+        let pos = read_bd3_bounded(&mut r)?;
+        let _dir = read_bd3_bounded(&mut r)?;
+        if r.read_bits(8)? != 0x01 {
             return None;
         }
-        let ph = read_bd_strict(&mut gr)?;
+        let ph = read_bd_strict(&mut r)?;
+        if r.read_bits(10)? != 0b10_0000_0001 {
+            return None;
+        }
+        let label = read_gbk_text(&mut r)?;
+        let mh = ph * scale;
         let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, "tch_ac1015_t8_pipetext");
         dec.center = Some([pos[0], pos[1]]);
         dec.start = Some([pos[0], pos[1]]);
-        dec.height = (ph > 0.0).then_some(ph);
+        dec.height = (mh.is_finite() && mh > 0.0).then_some(mh);
+        dec.label = label;
+        dec.object_scale = Some(scale);
+        dec.object_scale_source = Some("inline_object_scale".to_string());
         return Some(dec);
     }
     if dxf_name.eq_ignore_ascii_case("TCH_WIREDIM2") && ver == DxfVersion::AC1021 {
@@ -824,5 +904,25 @@ mod tests {
         assert_eq!(bal.decoded_from, "tch_ac1021_balcony");
         assert_eq!(bal.points.len(), 4);
         assert!(decode_legacy_eq_or_arch("TCH_BALCONY", &[], ps, DxfVersion::AC1018).is_none());
+
+        // Regression [P1-4]: AC1015 TCH_PIPETEXT reads 10-bit trailer + GB18030 label and scales height.
+        let mut wpt = BitWriter::new();
+        wpt.push_zeros(ps as usize);
+        wpt.push_u8(LEGACY_TAG_T8 as u8);
+        wpt.push_bit_double(100.0);
+        wpt.push_bits(0x20, 6);
+        wpt.push_bits(0x0804, 16);
+        wpt.push_bits(0, 6);
+        wpt.push_bd3([10.0, 20.0, 0.0]);
+        wpt.push_bd3([1.0, 0.0, 0.0]);
+        wpt.push_u8(0x01);
+        wpt.push_bit_double(3.5);
+        wpt.push_bits(0b10_0000_0001, 10);
+        wpt.push_tv(b"J\0");
+        let pt = decode_legacy_eq_or_arch("TCH_PIPETEXT", &wpt.into_bytes(), ps, DxfVersion::AC1015)
+            .expect("ac1015 pipetext");
+        assert_eq!(pt.label.as_deref(), Some("J"));
+        assert_eq!(pt.height, Some(350.0));
+        assert_eq!(pt.object_scale, Some(100.0));
     }
 }

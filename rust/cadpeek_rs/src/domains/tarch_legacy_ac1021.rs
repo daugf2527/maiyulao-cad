@@ -28,9 +28,13 @@ const PIPETEXT_TRAILER_10B: u64 = 0b10_0000_0001;
 const ARROW_PRE64: u64 = 0x0000_0000_0000_1023;
 const ARROW_PRE10: u64 = 0x3c0;
 const DRAWINGNAME_T8_SLOT: u64 = 0x09;
+const DRAWINGNAME_T8_FL8: u64 = 0x03;
 const DRAWINGNAME_T6_HDR6: u64 = 0x02;
 const DRAWINGNAME_T6_POST: u64 = 0x40;
-const DRAWINGNAME_NO_GUID_FLAG: u64 = 0x20;
+const DRAWINGNAME_T6_FL2: u64 = 0b11;
+const ELEV_SENTINEL_BD: f64 = -1000.0;
+const ELEV_SF_HI_03: u64 = 0x10703;
+const ELEV_SF_HI_04: u64 = 0x10704;
 const DRAWINGNAME_STYLE_HDR_BITS: usize = 66;
 const DRAWINGNAME_SENTINEL_9B: u64 = 0b100000111;
 const AXIS_PC1_DESC_10B: u64 = 0x202;
@@ -361,31 +365,31 @@ fn decode_ac1021_drawing_name(
     if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
         return None;
     }
-    let (flags, title_idx, scale_idx, src) = match tag {
+    let (title_idx, scale_idx, src) = match tag {
         LEGACY_TAG_T8 => {
-            if r.read_bits(8)? != DRAWINGNAME_T8_SLOT || ss.strings.len() != 2 {
+            if r.read_bits(8)? != DRAWINGNAME_T8_SLOT
+                || r.read_bits(8)? != DRAWINGNAME_T8_FL8
+                || ss.strings.len() != 2
+            {
                 return None;
             }
-            (r.read_bits(14)?, 0usize, 1usize, "tch_ac1021_t8_drawingname")
+            (0usize, 1usize, "tch_ac1021_t8_drawingname")
         }
         LEGACY_TAG_06 => {
             if r.read_bits(6)? != DRAWINGNAME_T6_HDR6
                 || r.read_bits(8)? != DRAWINGNAME_T6_POST
+                || r.read_bits(2)? != DRAWINGNAME_T6_FL2
                 || ss.strings.len() != 4
                 || ss.strings[0] != TDB_BEGIN
                 || ss.strings[1] != TDB_END
             {
                 return None;
             }
-            (r.read_bits(8)?, 2usize, 3usize, "tch_ac1021_tag06_drawingname")
+            (2usize, 3usize, "tch_ac1021_tag06_drawingname")
         }
         _ => return None,
     };
-    if (flags & DRAWINGNAME_NO_GUID_FLAG) == 0 {
-        for _ in 0..16 {
-            let _ = r.read_bits(8)?;
-        }
-    }
+    let _p0 = read_bd3_strict(&mut r)?;
     let _d0 = read_bd_strict(&mut r)?;
     let ph = read_bd_strict(&mut r)?;
     for _ in 0..DRAWINGNAME_STYLE_HDR_BITS {
@@ -579,6 +583,168 @@ fn decode_ac1021_axis_label(
     Some(dec)
 }
 
+fn decode_ac1021_elevation(
+    dxf_name: &str,
+    raw: &[u8],
+    ps: i64,
+    ss: &Ac1021StringStream,
+) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if !matches!(tag, LEGACY_TAG_T8 | LEGACY_TAG_06) || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
+        return None;
+    }
+    let slot = r.read_bits(8)?;
+    let (elev_idx, src) = match (tag, slot) {
+        (LEGACY_TAG_T8, SLOT_PROPS) => {
+            if r.read_bits(6)? != 1
+                || r.read_bit_short()? != 0
+                || r.read_bit_short()? != 0
+                || r.read_bits(7)? != 0x03
+                || ss.strings.len() != 3
+            {
+                return None;
+            }
+            (1usize, "tch_ac1021_t8_elevation")
+        }
+        (LEGACY_TAG_T8, SLOT_EMPTY) => {
+            if r.read_bits(6)? != 0x03 || ss.strings.len() != 2 {
+                return None;
+            }
+            (0usize, "tch_ac1021_t8_elevation")
+        }
+        (LEGACY_TAG_06, SLOT_PROPS) => {
+            if r.read_bits(6)? != 1
+                || r.read_bit_short()? != 0
+                || r.read_bit_short()? != 0
+                || r.read_bits(7)? != 0x03
+                || ss.strings.len() != 5
+                || ss.strings[1] != TDB_BEGIN
+                || ss.strings[2] != TDB_END
+            {
+                return None;
+            }
+            (3usize, "tch_ac1021_tag06_elevation")
+        }
+        _ => return None,
+    };
+    let ph = read_bd_strict(&mut r)?;
+    let d3 = read_bd_strict(&mut r)?;
+    if ph <= 0.0 || ph > MAX_PAPER_HEIGHT || d3 != 0.0 {
+        return None;
+    }
+    let sym_flags = r.read_bits(26)?;
+    let pos = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+    let n_pre = if (sym_flags & 0x0c) != 0 { 2 } else { 1 };
+    for _ in 0..n_pre {
+        let _ = read_bd_strict(&mut r)?;
+    }
+    if (read_bd_strict(&mut r)? - ELEV_SENTINEL_BD).abs() > 1e-9 {
+        return None;
+    }
+    let _b0 = r.read_bits(8)?;
+    for _ in 0..4 {
+        let v = r.read_raw_double()?;
+        if !v.is_finite() {
+            return None;
+        }
+    }
+    match sym_flags >> 8 {
+        ELEV_SF_HI_03 => {}
+        ELEV_SF_HI_04 => {
+            if r.read_bits(8)? != 0 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    if r.position != ss.ss_start {
+        return None;
+    }
+    let h = model_height(ph, scale)?;
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Elevation, src);
+    dec.center = Some(pos);
+    dec.start = Some(pos);
+    dec.height = Some(h);
+    dec.label = clean_text(&ss.strings[elev_idx]);
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(dec)
+}
+
+fn decode_ac1021_multileader(
+    dxf_name: &str,
+    raw: &[u8],
+    ps: i64,
+    ss: &Ac1021StringStream,
+) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if !matches!(tag, LEGACY_TAG_T8 | LEGACY_TAG_06) || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
+        return None;
+    }
+    if r.read_bits(8)? != SLOT_PROPS {
+        return None;
+    }
+    crate::domains::tarch_legacy_mleader::skip_inline_props_s4(&mut r, true)?;
+    if r.read_bits(8)? != 0x03 {
+        return None;
+    }
+    let ph = read_bd_strict(&mut r)?;
+    let _d3 = read_bd_strict(&mut r)?;
+    if ph <= 0.0 || ph > MAX_PAPER_HEIGHT {
+        return None;
+    }
+    let _fl = r.read_bits(26)?;
+    let anchor = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+    let text_offset = read_bd_strict(&mut r)?;
+    if r.read_bits(8)? != 0 {
+        return None;
+    }
+    let lc = r.read_bits(8)? as usize;
+    if lc == 0 || lc > 32 {
+        return None;
+    }
+    let mut leaders = Vec::with_capacity(lc);
+    for _ in 0..lc {
+        leaders.push(read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?);
+    }
+    if r.position > ss.ss_start {
+        return None;
+    }
+    let (upper_idx, lower_idx, src) = match tag {
+        LEGACY_TAG_T8 if ss.strings.len() == 3 => (1usize, 2usize, "tch_ac1021_t8_multileader"),
+        LEGACY_TAG_06
+            if ss.strings.len() == 5
+                && ss.strings[1] == TDB_BEGIN
+                && ss.strings[2] == TDB_END =>
+        {
+            (3usize, 4usize, "tch_ac1021_tag06_multileader")
+        }
+        _ => return None,
+    };
+    let upper = clean_text(&ss.strings[upper_idx]);
+    let lower = clean_text(&ss.strings[lower_idx]);
+    let mut items = Vec::new();
+    if let Some(u) = &upper {
+        items.push(u.clone());
+    }
+    if let Some(l) = &lower {
+        items.push(l.clone());
+    }
+    let label = (!items.is_empty()).then(|| items.join("\n"));
+    let h = model_height(ph, scale)?;
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, src);
+    dec.center = Some(anchor);
+    dec.start = Some(anchor);
+    dec.height = Some(h);
+    dec.label = label;
+    dec.text_items = items;
+    dec.points = leaders;
+    dec.dimline_offset = Some(text_offset * scale);
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(dec)
+}
+
 /// Entry point for `AC1021` (DWG 2007) entities whose strings reside in the `RL`-anchored
 /// trailing UTF-16LE string stream.
 pub fn decode_ac1021_entity(
@@ -611,6 +777,12 @@ pub fn decode_ac1021_entity(
     }
     if dxf_name.eq_ignore_ascii_case("TCH_AXIS_LABEL") {
         return decode_ac1021_axis_label(dxf_name, raw, payload_start, &ss);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_ELEVATION") {
+        return decode_ac1021_elevation(dxf_name, raw, payload_start, &ss);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER") {
+        return decode_ac1021_multileader(dxf_name, raw, payload_start, &ss);
     }
     None
 }

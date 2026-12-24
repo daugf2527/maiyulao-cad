@@ -409,11 +409,36 @@ fn intern_legacy_tarch_mep_eq(s: &str) -> Option<&'static str> {
     })
 }
 
+fn intern_legacy_tarch_tail(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "tch_ac1018_t4_drawingname" => "tch_ac1018_t4_drawingname",
+        "tch_ac1021_t8_curved_wall" => "tch_ac1021_t8_curved_wall",
+        "tch_ac1021_t8_elevation" => "tch_ac1021_t8_elevation",
+        "tch_ac1021_tag06_elevation" => "tch_ac1021_tag06_elevation",
+        "tch_ac1018_t8_dbhequipment" => "tch_ac1018_t8_dbhequipment",
+        "tch_ac1018_tag06_dbhequipment" => "tch_ac1018_tag06_dbhequipment",
+        "tch_ac1021_t8_cabletry" => "tch_ac1021_t8_cabletry",
+        "tch_ac1021_t8_efitting" => "tch_ac1021_t8_efitting",
+        "tch_ac1015_t8_symb_section" => "tch_ac1015_t8_symb_section",
+        "tch_ac1018_symb_section" => "tch_ac1018_symb_section",
+        "tch_ac1021_t8_symb_section" => "tch_ac1021_t8_symb_section",
+        "tch_ac1018_sheet" => "tch_ac1018_sheet",
+        "tch_ac1021_t8_sheet" => "tch_ac1021_t8_sheet",
+        "tch_legacy_norththumb" => "tch_legacy_norththumb",
+        "tch_legacy_corner_window" => "tch_legacy_corner_window",
+        "tch_legacy_rare_geom" => "tch_legacy_rare_geom",
+        _ => return None,
+    })
+}
+
 fn intern_decoded_from(source: Option<&str>) -> &'static str {
     let Some(s) = source else {
         return "dwg_binary_payload";
     };
-    if let Some(hit) = intern_legacy_tarch_annot(s).or_else(|| intern_legacy_tarch_mep_eq(s)) {
+    if let Some(hit) = intern_legacy_tarch_annot(s)
+        .or_else(|| intern_legacy_tarch_mep_eq(s))
+        .or_else(|| intern_legacy_tarch_tail(s))
+    {
         return hit;
     }
     match s {

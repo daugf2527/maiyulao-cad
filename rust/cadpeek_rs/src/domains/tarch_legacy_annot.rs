@@ -50,7 +50,11 @@ const T4_PAD12_ARROW: u64 = 0x003;
 const T5_HEADER_BYTE: u64 = 0x01;
 const DRAWINGNAME_T8_SLOT: u64 = 0x09;
 const DRAWINGNAME_TAG06_POST: u64 = 0x40;
-const DRAWINGNAME_NO_GUID_FLAG: u64 = 0x20;
+const DRAWINGNAME_T4_HDR12: u64 = 0x040;
+const DRAWINGNAME_T4_FL2: u64 = 0b01;
+const DRAWINGNAME_T8_FL8: u64 = 0x03;
+const DRAWINGNAME_T6_FL2: u64 = 0b11;
+const ARROW_ZOLI_SYM_FLAGS: u64 = 0x0305_0241;
 const DRAWINGNAME_STYLE_HDR_BITS: usize = 66;
 const DRAWINGNAME_SENTINEL_9B: u64 = 0b100000111;
 const MAX_ARROW_VERTICES: usize = 16;
@@ -105,6 +109,9 @@ pub fn read_legacy_arrow(
     payload_start: i64,
     version: DxfVersion,
 ) -> Option<(TchLegacyArrow, u64)> {
+    if version == DxfVersion::AC1021 {
+        return None;
+    }
     let (mut r, tag, object_scale) = open_after_scale(raw, payload_start)?;
     let is_ac1021 = version == DxfVersion::AC1021;
     let (paper_height, flag_bits) = match tag {
@@ -167,7 +174,16 @@ pub fn read_legacy_arrow(
     if !valid_paper_height(paper_height) {
         return None;
     }
-    let _sym_flags = r.read_bits(flag_bits)?;
+    let sym_flags = r.read_bits(flag_bits)?;
+    if flag_bits == 26 && sym_flags == ARROW_ZOLI_SYM_FLAGS {
+        let mut zoli = [0u8; 4];
+        for b in &mut zoli {
+            *b = r.read_bits(8)? as u8;
+        }
+        if &zoli != b"ZOLI" {
+            return None;
+        }
+    }
     let label = if is_ac1021 {
         None
     } else {
@@ -322,47 +338,49 @@ pub fn read_legacy_drawing_index(
     ))
 }
 
-/// Decode a legacy `TCH_DRAWINGNAME` view title + scale record (`tag ∈ {0x05, 0x06, 0x08}`).
+/// Decode a legacy `TCH_DRAWINGNAME` view title + scale record (`tag ∈ {0x04, 0x05, 0x06, 0x08}`).
+///
+/// Header stores constant flag bits (`fl8 == 0x03` / `fl2 == 0b11` / `0b01`) followed directly
+/// by `p0: BD3` (no GUID field); `tag == 0x04` omits the trailing `anchor: BD3` and uses `p0`.
 pub fn read_legacy_drawing_name(
     raw: &[u8],
     payload_start: i64,
 ) -> Option<(TchLegacyDrawingName, u64)> {
     let (mut r, tag, object_scale) = open_after_scale(raw, payload_start)?;
-    let flags = match tag {
-        LEGACY_TAG_T8 => {
-            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM || r.read_bits(8)? != DRAWINGNAME_T8_SLOT {
+    if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
+        return None;
+    }
+    let has_anc = match tag {
+        LEGACY_TAG_T7 => {
+            if r.read_bits(12)? != DRAWINGNAME_T4_HDR12 || r.read_bits(2)? != DRAWINGNAME_T4_FL2 {
                 return None;
             }
-            r.read_bits(14)?
+            false
+        }
+        LEGACY_TAG_T8 => {
+            if r.read_bits(8)? != DRAWINGNAME_T8_SLOT || r.read_bits(8)? != DRAWINGNAME_T8_FL8 {
+                return None;
+            }
+            true
         }
         LEGACY_TAG_06 => {
-            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
-                return None;
-            }
             skip_tdb_empty(raw, &mut r)?;
-            if r.read_bits(8)? != DRAWINGNAME_TAG06_POST {
+            if r.read_bits(8)? != DRAWINGNAME_TAG06_POST || r.read_bits(2)? != DRAWINGNAME_T6_FL2 {
                 return None;
             }
-            r.read_bits(8)?
+            true
         }
         LEGACY_TAG_08 => {
-            if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
-                return None;
-            }
-            skip_tdb_empty(raw, &mut r)?;
+            let _tdb = crate::domains::tarch_legacy_mep::read_tdb_map(&mut r, 0)?;
             let _class_guid = read_gb18030_optional_tv(&mut r)?;
-            if r.read_bits(8)? != DRAWINGNAME_TAG06_POST {
+            if r.read_bits(8)? != DRAWINGNAME_TAG06_POST || r.read_bits(2)? != DRAWINGNAME_T6_FL2 {
                 return None;
             }
-            r.read_bits(8)?
+            true
         }
         _ => return None,
     };
-    if (flags & DRAWINGNAME_NO_GUID_FLAG) == 0 {
-        for _ in 0..16 {
-            let _ = r.read_bits(8)?;
-        }
-    }
+    let p0 = read_bd3_strict(&mut r)?;
     let title = read_gb18030_optional_tv(&mut r)??;
     let scale_label = read_gb18030_optional_tv(&mut r)?;
     let (d0, _) = r.read_bit_double_strict()?;
@@ -389,7 +407,7 @@ pub fn read_legacy_drawing_name(
     if r.read_bits(9)? != DRAWINGNAME_SENTINEL_9B {
         return None;
     }
-    let anchor = read_bd3_strict(&mut r)?;
+    let anchor = if has_anc { read_bd3_strict(&mut r)? } else { p0 };
     if anchor[0].abs() > MAX_ABS_SITE_COORD || anchor[1].abs() > MAX_ABS_SITE_COORD {
         return None;
     }
@@ -433,6 +451,7 @@ fn drawing_index_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
 fn drawing_name_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
     match (version, tag) {
         (DxfVersion::AC1015, LEGACY_TAG_T8) => Some("tch_ac1015_t8_drawingname"),
+        (DxfVersion::AC1018, LEGACY_TAG_T7) => Some("tch_ac1018_t4_drawingname"),
         (DxfVersion::AC1018, LEGACY_TAG_T8) => Some("tch_ac1018_t8_drawingname"),
         (DxfVersion::AC1018, LEGACY_TAG_06) => Some("tch_ac1018_tag06_drawingname"),
         (DxfVersion::AC1018, LEGACY_TAG_08) => Some("tch_ac1018_tag08_drawingname"),
@@ -673,10 +692,8 @@ mod tests {
         w21.push_bit_double(0.0);
         w21.push_raw_double(1000.0);
         w21.push_raw_double(3100.0);
-        let a21 = decode_legacy_annot("TCH_ARROW", &w21.into_bytes(), ps, DxfVersion::AC1021)
-            .expect("ac1021 arrow geom");
-        assert_eq!(a21.decoded_from, "tch_ac1021_t8_arrow");
-        assert!(a21.label.is_none());
+        // [P2-5]: AC1021 TCH_ARROW is owned exclusively by `tarch_legacy_ac1021` (`ss_start`-anchored).
+        assert!(decode_legacy_annot("TCH_ARROW", &w21.into_bytes(), ps, DxfVersion::AC1021).is_none());
     }
 
     #[test]
@@ -722,28 +739,25 @@ mod tests {
         assert_eq!(di2.decoded_from, "tch_ac1018_t5_drawingindex");
         assert_eq!(di2.label.as_deref(), Some("C"));
 
-        let build_name = |tag: u64, with_guid: bool, sentinel: u64| -> Vec<u8> {
+        let build_name = |tag: u64, p0: [f64; 3], sentinel: u64| -> Vec<u8> {
             let mut wn = BitWriter::new();
             wn.push_zeros(ps as usize);
             wn.push_u8(tag as u8);
             wn.push_bit_double(100.0);
             wn.push_bits(T6_BRANCH_OMIT_DATUM, 6);
-            let flags = if with_guid { 0x05u64 } else { 0x2Au64 };
             if tag == LEGACY_TAG_T8 {
                 wn.push_u8(DRAWINGNAME_T8_SLOT as u8);
-                wn.push_bits(0xC0 | flags, 14);
+                wn.push_u8(DRAWINGNAME_T8_FL8 as u8);
             } else {
                 wn.push_empty_tdb();
                 if tag == LEGACY_TAG_08 {
                     wn.push_tv(b"{00000000-0000-0000-0000-000000000000}\0");
                 }
                 wn.push_u8(DRAWINGNAME_TAG06_POST as u8);
-                wn.push_bits(0xC0 | flags, 8);
+                wn.push_bits(DRAWINGNAME_T6_FL2, 2);
             }
-            if with_guid {
-                for b in 0..16u8 {
-                    wn.push_u8(b);
-                }
+            for v in p0 {
+                wn.push_bit_double(v);
             }
             wn.push_tv(b"PLAN A\0");
             wn.push_tv(b"1:100\0");
@@ -764,24 +778,27 @@ mod tests {
 
         let dn1 = decode_legacy_annot(
             "TCH_DRAWINGNAME",
-            &build_name(LEGACY_TAG_T8, true, DRAWINGNAME_SENTINEL_9B),
+            &build_name(LEGACY_TAG_T8, [100.0, 200.0, -1.0], DRAWINGNAME_SENTINEL_9B),
             ps,
             DxfVersion::AC1015,
         )
-        .expect("ac1015 drawing name");
+        .expect("ac1015 drawing name with p0.z == -1.0");
         assert_eq!(dn1.decoded_from, "tch_ac1015_t8_drawingname");
         assert_eq!(dn1.label.as_deref(), Some("PLAN A"));
         assert_eq!(dn1.center, Some([12345.5, -6789.25]));
 
         let dn2 = decode_legacy_annot(
             "TCH_DRAWINGNAME",
-            &build_name(LEGACY_TAG_08, false, DRAWINGNAME_SENTINEL_9B),
+            &build_name(LEGACY_TAG_08, [0.0, 0.0, 0.0], DRAWINGNAME_SENTINEL_9B),
             ps,
             DxfVersion::AC1018,
         )
         .expect("tag08 drawing name");
         assert_eq!(dn2.decoded_from, "tch_ac1018_tag08_drawingname");
 
-        assert!(read_legacy_drawing_name(&build_name(LEGACY_TAG_T8, false, 0x155), ps).is_none());
+        assert!(
+            read_legacy_drawing_name(&build_name(LEGACY_TAG_T8, [0.0, 0.0, 0.0], 0x155), ps)
+                .is_none()
+        );
     }
 }

@@ -3,10 +3,10 @@
 //!
 //! Every decoder is anchored strictly from `common_payload_start(raw, handle_bits, version)`
 //! (`O(1)` time, zero bit-scans, zero brute-force XOR key guesses, zero heuristics),
-//! and fails closed (`None`) on any unmapped header, curved wall (`|field_6| > 1e-12`;
-//! note that on `tag == 0x06` field 6 stores the arc sweep angle in radians rather than
-//! DXF `bulge = tan(theta/4)` — kept fail-closed until sign orientation is verified on
-//! paired `_t3.dwg` ground truth), invalid property tag, or non-finite/out-of-bounds value:
+//! and fails closed (`None`) on any unmapped header, unsupported curved variant
+//! (`AC1018 tag == 0x06` and `AC1021 tag == 0x05 var 0x20..=0x24` curved walls decode via
+//! `curved_wall_to_decoded`, verified `sweep > 0 => CCW` to `Δ <= 0.01 mm` against paired
+//! `_t3.dwg` `ARC` ground truth), invalid property tag, or non-finite/out-of-bounds value:
 //!
 //! Key-derivation invariants (validated `1,768/1,768` with `0` failures across real corpus):
 //! `read_t8_wall` (`payload[98] ^ 0x12`), `read_ac1027_wall` (`payload[98]`), and
@@ -311,8 +311,10 @@ pub fn read_t8_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
 }
 
 /// Decode an encrypted `TArch 8` / `AC1027` (`tag ∈ {0x05, 0x06}`, `30 00 08 {20..=24}`)
-/// straight `TCH_WALL` using the unified pure-XOR formula `key = payload[98] ^ (payload[13] & 0x03)`.
-pub fn read_t8_xor_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
+/// `TCH_WALL` returning `(wall, sweep_angle_rad)` so curved `AC1021` walls (`|sweep| > 1e-12`)
+/// can be routed through `curved_wall_to_decoded` (verified `sweep > 0 => CCW` via tangency and
+/// concentricity to `0.0000 mm`).
+pub fn read_t8_xor_wall_with_sweep(raw: &[u8], payload_start: i64) -> Option<(TchWall, f64)> {
     let pb = read_payload_bytes(raw, payload_start, T8_WALL_PREFIX_LEN)?;
     let tag = pb.first().copied()? as u64;
     let variant = pb.get(13).copied()?;
@@ -329,7 +331,28 @@ pub fn read_t8_xor_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
         return None;
     }
     let xored: Vec<u8> = body.iter().map(|&b| b ^ key).collect();
-    read_fixed_wall(&xored, &AC1027_WALL_OFFSETS)
+    let mut vals = [0.0f64; 10];
+    for (slot, &off) in vals.iter_mut().zip(AC1027_WALL_OFFSETS.iter()) {
+        *slot = read_f64_le_bits(&xored, off)?;
+    }
+    let sweep = vals[6];
+    if !sweep.is_finite() || sweep.abs() >= std::f64::consts::TAU - 1e-6 {
+        return None;
+    }
+    let wall = validate_wall(
+        [vals[0], vals[1], vals[2]],
+        [vals[3], vals[4], vals[5]],
+        0.0,
+        [vals[7], vals[8], vals[9]],
+    )?;
+    Some((wall, sweep))
+}
+
+/// Decode an encrypted `TArch 8` / `AC1027` (`tag ∈ {0x05, 0x06}`, `30 00 08 {20..=24}`)
+/// straight `TCH_WALL` using the unified pure-XOR formula `key = payload[98] ^ (payload[13] & 0x03)`.
+pub fn read_t8_xor_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
+    let (wall, sweep) = read_t8_xor_wall_with_sweep(raw, payload_start)?;
+    (sweep.abs() <= 1e-12).then_some(wall)
 }
 
 /// Decode an encrypted `AC1027` (`tag == 0x06`, `30 00 08 24`) straight `TCH_WALL`.
@@ -651,10 +674,17 @@ pub fn read_tag06_opening_with_props(
     Some((validate_opening_values(vals)?, props))
 }
 
-/// Decode an `AC1021` `tag == 0x05`, `slot == 0x04` `TCH_OPENING` where `vt == 101`
+/// Decode an `AC1021` `tag ∈ {0x05, 0x06}`, `slot == 0x04` `TCH_OPENING` where `vt == 101`
 /// property strings reside in the DWG 2007 string stream and `vt == 200` doubles stay inline.
 pub fn read_ac1021_opening_with_props(raw: &[u8], payload_start: i64) -> Option<TchLegacyOpening> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T8 {
+    if payload_start < 0 {
+        return None;
+    }
+    let tag = TchBitReader::new(raw, payload_start).read_bits(8)?;
+    let tag_ok = tag == LEGACY_TAG_T8
+        || (tag == LEGACY_TAG_06
+            && TchBitReader::new(raw, payload_start.checked_add(80)?).read_bits(16)? == 0x3000);
+    if !tag_ok {
         return None;
     }
     if TchBitReader::new(raw, payload_start.checked_add(T8_OPENING_PROP_TAG_OFFSET)?)
@@ -698,7 +728,7 @@ pub fn read_tag06_tdb_opening(raw: &[u8], payload_start: i64) -> Option<TchLegac
     validate_opening_values(vals)
 }
 
-fn wall_to_decoded(
+pub(crate) fn wall_to_decoded(
     dxf_name: &str,
     wall: TchWall,
     source: &'static str,
@@ -775,7 +805,16 @@ fn decode_legacy_wall(
             if let Some(w) = read_t8_wall(raw, ps) {
                 (w, "tch_ac1021_t8_wall")
             } else {
-                (read_t8_xor_wall(raw, ps)?, "tch_ac1021_t8_xor_wall")
+                let (w, sweep) = read_t8_xor_wall_with_sweep(raw, ps)?;
+                if sweep.abs() > 1e-12 {
+                    return curved_wall_to_decoded(
+                        dxf_name,
+                        w,
+                        sweep,
+                        "tch_ac1021_t8_curved_wall",
+                    );
+                }
+                (w, "tch_ac1021_t8_xor_wall")
             }
         }
         DxfVersion::AC1027 => (read_ac1027_wall(raw, ps)?, "tch_ac1027_wall"),

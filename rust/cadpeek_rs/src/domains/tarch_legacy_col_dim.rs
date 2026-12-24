@@ -27,6 +27,7 @@ use crate::domains::tarch_binary::{
     tessellate_outline, TchBitReader, TchOutline, TchOutlineVertex,
 };
 use crate::domains::tarch_legacy::{read_tdb_empty_markers, read_tdb_empty_markers_masked};
+use crate::domains::tarch_legacy_mleader::open_after_scale;
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use std::collections::BTreeMap;
@@ -39,7 +40,6 @@ const OBJECT_SCALE_OFFSET: i64 = 8;
 const COL_T6_HDR74: u64 = 0x20;
 const COL_T6_HDR80: u64 = 0x10;
 const COL_T6_Y_OFF: i64 = 152;
-const COL_T8_HDR_OFFSET: i64 = 80;
 const COL_T8_Y_OFF: i64 = 178;
 const COL_TAG06_SUBTYPE: u64 = 0x01;
 const COL_TAG06_Y_OFF: i64 = 70;
@@ -54,7 +54,7 @@ const DIM_T8_EMPTY_SLOT: u64 = 0x08;
 const MAX_DIM_SEGS: u64 = 128;
 const MAX_DIM_SEG_LEN: f64 = 1.0e6;
 const MAX_DIM_PAPER_OFF: f64 = 1.0e5;
-const MAX_ABS_DIR_RAD: f64 = 7.0;
+const MAX_ABS_DIR_RAD: f64 = 1.0e6;
 const MAX_OBJECT_SCALE: f64 = 1.0e6;
 const MAX_ABS_COORD: f64 = 1.0e8;
 const MAX_ABS_Z: f64 = 1.0e6;
@@ -148,39 +148,41 @@ fn read_column_polygon(raw: &[u8], base: i64, y_off: i64) -> Option<TchLegacyCol
     })
 }
 
-/// Decode an `AC1018` `TArch 6` (`tag == 0x03`, `ps+74: 0x20`, `ps+80: 0x10`) `TCH_COLUMN`.
+/// Decode an `AC1018` `TArch 6` (`tag == 0x03`, `after_scale: 0x20`, `+6: 0x10`) `TCH_COLUMN`.
 pub fn read_t6_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T6 {
+    let (mut r, tag, _scale) = open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_T6 {
         return None;
     }
-    if TchBitReader::new(raw, payload_start.checked_add(74)?).read_bits(6)? != COL_T6_HDR74
-        || TchBitReader::new(raw, payload_start.checked_add(COL_T8_HDR_OFFSET)?).read_bits(6)?
-            != COL_T6_HDR80
-    {
+    let after_scale = r.position;
+    if r.read_bits(6)? != COL_T6_HDR74 || r.read_bits(6)? != COL_T6_HDR80 {
         return None;
     }
-    read_column_polygon(raw, payload_start, COL_T6_Y_OFF)
+    read_column_polygon(raw, after_scale, COL_T6_Y_OFF - 74)
 }
 
 /// Decode an `AC1018` / `AC1021` `tag == 0x05` `TCH_COLUMN`.
 pub fn read_t8_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T8 {
+    let (mut r, tag, _scale) = open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_T8 {
         return None;
     }
-    let mut r = TchBitReader::new(raw, payload_start.checked_add(COL_T8_HDR_OFFSET)?);
+    let after_scale = r.position;
+    let _b6 = r.read_bits(6)?;
     if r.read_bits(16)? != 0x3000 || (r.read_bits(6)? & 0x03) != 0x02 || r.read_bits(10)? != 0x0018
     {
         return None;
     }
-    read_column_polygon(raw, payload_start, COL_T8_Y_OFF)
+    read_column_polygon(raw, after_scale, COL_T8_Y_OFF - 74)
 }
 
 /// Decode an `AC1018` / `AC1021` `tag == 0x06` `TCH_COLUMN` after an empty `TDBXDATAMAP`.
 pub fn read_tag06_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_06 {
+    let (mut r, tag, _scale) = open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_06 {
         return None;
     }
-    let mut r = TchBitReader::new(raw, payload_start.checked_add(COL_T8_HDR_OFFSET)?);
+    let _b6 = r.read_bits(6)?;
     if r.read_bits(16)? != 0x3000 {
         return None;
     }
@@ -278,42 +280,55 @@ fn read_dimension_run(raw: &[u8], payload_start: i64, start_bit: i64) -> Option<
     })
 }
 
+/// Decode a legacy `TCH_DIMENSION` / `TCH_DIMENSION2` chain from `tag ∈ {2, 3, 5, 6}`
+/// with optional version context (needed for `AC1021` `tag == 0x06, slot == 0x08` without
+/// `TDB_EMPTY` markers and dynamic `object_scale == 1.0` bit width).
+fn read_legacy_dimension_for_version(
+    dxf_name: &str,
+    raw: &[u8],
+    payload_start: i64,
+    version: Option<DxfVersion>,
+) -> Option<(TchLegacyDimension, u64)> {
+    let (mut r, tag, _scale) = open_after_scale(raw, payload_start)?;
+    let start_bit = match tag {
+        LEGACY_TAG_T5 => r.position.checked_add(8)?,
+        LEGACY_TAG_T6 => r.position.checked_add(10)?,
+        LEGACY_TAG_T8 => {
+            let _ = r.read_bits(6)?;
+            if r.read_bits(8)? != DIM_T8_EMPTY_SLOT {
+                return None;
+            }
+            r.position.checked_add(6)?
+        }
+        LEGACY_TAG_06 => {
+            let _ = r.read_bits(6)?;
+            let slot_pos = r.position;
+            if version == Some(DxfVersion::AC1021) && r.read_bits(8)? == DIM_T8_EMPTY_SLOT {
+                r.position.checked_add(6)?
+            } else {
+                let after = read_tdb_empty_markers(raw, slot_pos)?;
+                let sub = TchBitReader::new(raw, after).read_bits(8)?;
+                let is_dim2 = dxf_name.eq_ignore_ascii_case("TCH_DIMENSION2");
+                match sub {
+                    0x00 => after.checked_add(6)?,
+                    0x01 if is_dim2 => after.checked_add(8)?,
+                    0x03 if !is_dim2 => after.checked_add(8)?,
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some((read_dimension_run(raw, payload_start, start_bit)?, tag))
+}
+
 /// Decode a legacy `TCH_DIMENSION` / `TCH_DIMENSION2` chain from `tag ∈ {2, 3, 5, 6}`.
 pub fn read_legacy_dimension(
     dxf_name: &str,
     raw: &[u8],
     payload_start: i64,
 ) -> Option<(TchLegacyDimension, u64)> {
-    if payload_start < 0 {
-        return None;
-    }
-    let tag = TchBitReader::new(raw, payload_start).read_bits(8)?;
-    let start_bit = match tag {
-        LEGACY_TAG_T5 => payload_start.checked_add(DIM_T5_OFFSET)?,
-        LEGACY_TAG_T6 => payload_start.checked_add(DIM_T6_OFFSET)?,
-        LEGACY_TAG_T8 => {
-            if TchBitReader::new(raw, payload_start.checked_add(DIM_T8_SLOT_OFFSET)?)
-                .read_bits(8)?
-                != DIM_T8_EMPTY_SLOT
-            {
-                return None;
-            }
-            payload_start.checked_add(DIM_T8_OFFSET)?
-        }
-        LEGACY_TAG_06 => {
-            let after = read_tdb_empty_markers(raw, payload_start.checked_add(DIM_T8_SLOT_OFFSET)?)?;
-            let sub = TchBitReader::new(raw, after).read_bits(8)?;
-            let is_dim2 = dxf_name.eq_ignore_ascii_case("TCH_DIMENSION2");
-            match sub {
-                0x00 => after.checked_add(6)?,
-                0x01 if is_dim2 => after.checked_add(8)?,
-                0x03 if !is_dim2 => after.checked_add(8)?,
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    Some((read_dimension_run(raw, payload_start, start_bit)?, tag))
+    read_legacy_dimension_for_version(dxf_name, raw, payload_start, None)
 }
 
 fn dim_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
@@ -364,7 +379,7 @@ pub fn decode_legacy_col_or_dim(
     ) {
         return None;
     }
-    let (dim, tag) = read_legacy_dimension(dxf_name, raw, payload_start)?;
+    let (dim, tag) = read_legacy_dimension_for_version(dxf_name, raw, payload_start, Some(version))?;
     let source = dim_source(version, tag)?;
     let dimline_offset = dim.paper_offset * dim.object_scale;
     if !dimline_offset.is_finite() {
@@ -468,7 +483,7 @@ mod tests {
         let ps = 8i64;
         w.push_zeros(ps as usize);
         w.push_u8(LEGACY_TAG_T6 as u8);
-        w.push_zeros((ps + 74 - w.bits.len() as i64) as usize);
+        w.push_bit_double(100.0);
         w.push_bits(hdr74, 6);
         w.push_bits(hdr80, 6);
         write_col_poly(&mut w, ps, COL_T6_Y_OFF, verts, h);
@@ -480,7 +495,8 @@ mod tests {
         let ps = 8i64;
         w.push_zeros(ps as usize);
         w.push_u8(LEGACY_TAG_T8 as u8);
-        w.push_zeros((ps + COL_T8_HDR_OFFSET - w.bits.len() as i64) as usize);
+        w.push_bit_double(100.0);
+        w.push_zeros(6);
         w.push_bits(0x3000, 16);
         w.push_bits(b6, 6);
         w.push_bits(0x0018, 10);
@@ -493,7 +509,8 @@ mod tests {
         let ps = 8i64;
         w.push_zeros(ps as usize);
         w.push_u8(LEGACY_TAG_06 as u8);
-        w.push_zeros((ps + COL_T8_HDR_OFFSET - w.bits.len() as i64) as usize);
+        w.push_bit_double(100.0);
+        w.push_zeros(6);
         w.push_bits(0x3000, 16);
         w.push_bits(b6, 6);
         w.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");

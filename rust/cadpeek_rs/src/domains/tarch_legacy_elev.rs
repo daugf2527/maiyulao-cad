@@ -21,24 +21,19 @@ const LEGACY_TAG_T5: u64 = 0x02;
 const LEGACY_TAG_T6: u64 = 0x03;
 const LEGACY_TAG_T8: u64 = 0x05;
 const LEGACY_TAG_06: u64 = 0x06;
-const OBJECT_SCALE_OFFSET: i64 = 8;
 const BRANCH_HDR_OFFSET: i64 = 74;
 const BRANCH_OMIT_DATUM: u64 = 0b100000;
 const BRANCH_WITH_DATUM: u64 = 0b001000;
-const OMIT_DATUM_NEXT_OFFSET: i64 = 82;
-const WITH_DATUM_OFFSET: i64 = 80;
 const T8_ELEV_SLOT_OFFSET: i64 = 80;
 const T8_ELEV_PROP_SLOT: u64 = 0x04;
 const T8_ELEV_EMPTY_SLOT: u64 = 0x08;
 const T8_ELEV_EMPTY_FLAGS: u64 = 0x03;
-const T8_ELEV_PROPS_OFFSET: i64 = 88;
 const T8_ELEV_VT_EMPTY: i64 = 0;
 const T8_ELEV_VT_EXT: i64 = 6;
 const TAG06_TDB_PRE_BITS: u64 = 0b01;
 const TAG06_POST_BYTE: u64 = 0x03;
 const TDB_BEGIN_Z: &[u8] = b"TDBXDATAMAP_BLOCK_BEGIN_\0";
 const TDB_END_Z: &[u8] = b"TDBXDATAMAP_BLOCK_END_\0";
-const MAX_OBJECT_SCALE: f64 = 1.0e6;
 const MAX_PAPER_HEIGHT: f64 = 1.0e5;
 const MAX_MODEL_HEIGHT: f64 = 1.0e7;
 const MAX_ABS_COORD: f64 = 1.0e8;
@@ -69,6 +64,9 @@ fn read_gb18030_optional_tv(r: &mut TchBitReader<'_>) -> Option<Option<String>> 
     if trimmed.is_empty() {
         return Some(None);
     }
+    if !crate::domains::tarch_legacy_symb::is_valid_gb18030_text_bytes(trimmed) {
+        return None;
+    }
     let decoded = GB18030.decode_without_bom_handling_and_without_replacement(trimmed)?;
     let normalized = normalize_tarch_label_text(&decoded);
     let trimmed_text = normalized.trim();
@@ -77,28 +75,25 @@ fn read_gb18030_optional_tv(r: &mut TchBitReader<'_>) -> Option<Option<String>> 
 
 /// Decode an `AC1018` `TArch 6` (`tag == 0x03`) `TCH_ELEVATION` record.
 pub fn read_t6_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T6 {
+    let (mut hr, tag, object_scale) =
+        crate::domains::tarch_legacy_mleader::open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_T6 {
         return None;
     }
-    let (object_scale, _) =
-        TchBitReader::new(raw, payload_start.checked_add(OBJECT_SCALE_OFFSET)?)
-            .read_bit_double_strict()?;
-    if !(object_scale.is_finite() && object_scale > 0.0 && object_scale <= MAX_OBJECT_SCALE) {
-        return None;
-    }
-    let branch =
-        TchBitReader::new(raw, payload_start.checked_add(BRANCH_HDR_OFFSET)?).read_bits(6)?;
+    let branch = hr.read_bits(6)?;
     let mut r = match branch {
         BRANCH_OMIT_DATUM => {
-            TchBitReader::new(raw, payload_start.checked_add(OMIT_DATUM_NEXT_OFFSET)?)
+            if hr.read_bits(2)? != 0 {
+                return None;
+            }
+            hr
         }
         BRANCH_WITH_DATUM => {
-            let mut dr = TchBitReader::new(raw, payload_start.checked_add(WITH_DATUM_OFFSET)?);
-            let (datum, _) = dr.read_bit_double_strict()?;
+            let (datum, _) = hr.read_bit_double_strict()?;
             if !datum.is_finite() {
                 return None;
             }
-            dr
+            hr
         }
         _ => return None,
     };
@@ -125,13 +120,6 @@ pub fn read_t6_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElev
         flags: flags as u32,
         label,
     })
-}
-
-fn read_object_scale(raw: &[u8], payload_start: i64) -> Option<f64> {
-    let (scale, _) =
-        TchBitReader::new(raw, payload_start.checked_add(OBJECT_SCALE_OFFSET)?)
-            .read_bit_double_strict()?;
-    (scale.is_finite() && scale > 0.0 && scale <= MAX_OBJECT_SCALE).then_some(scale)
 }
 
 fn read_bytes_exact(r: &mut TchBitReader<'_>, count: usize) -> Option<Vec<u8>> {
@@ -194,29 +182,17 @@ fn read_t8_elev_tail(
 /// Decode an `AC1018` `TArch 5` (`tag == 0x02`) `TCH_ELEVATION` record.
 ///
 /// `TArch 5` carries no inline `paper_height` field, so `paper_height` stays `None`
-/// (zero magic default).
+/// (zero magic default). Uses `open_after_scale` so `object_scale == 1.0` (2-bit `BD`) aligns.
 pub fn read_t5_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T5 {
+    let (mut r, tag, object_scale) =
+        crate::domains::tarch_legacy_mleader::open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_T5 || r.read_bits(8)? != 0x01 || r.read_bits(48)? != 0 {
         return None;
     }
-    let object_scale = read_object_scale(raw, payload_start)?;
-    let hdr_pos = payload_start.checked_add(BRANCH_HDR_OFFSET)?;
-    let b0 = TchBitReader::new(raw, hdr_pos).read_bits(8)?;
-    let mut r = match b0 {
-        0x01 => {
-            let mut hr = TchBitReader::new(raw, hdr_pos.checked_add(8)?);
-            if hr.read_bits(48)? != 0 {
-                return None;
-            }
-            let h2 = hr.read_bits(8)?;
-            if !matches!(h2, 0x03 | 0x05) {
-                return None;
-            }
-            hr
-        }
-        0x10 => TchBitReader::new(raw, hdr_pos),
-        _ => return None,
-    };
+    let h2 = r.read_bits(8)?;
+    if !matches!(h2, 0x03 | 0x05) {
+        return None;
+    }
     let flags = r.read_bits(26)? as u32;
     let x = r.read_raw_double()?;
     let y = r.read_raw_double()?;
@@ -238,13 +214,13 @@ pub fn read_t5_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElev
 /// Supports `slot == 0x04` (single-entry property block with `vt ∈ {0, 6}`) and
 /// `slot == 0x08` (empty property block, `6b == 0x03`).
 pub fn read_t8_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T8 {
+    let (mut r, tag, object_scale) =
+        crate::domains::tarch_legacy_mleader::open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_T8 {
         return None;
     }
-    let object_scale = read_object_scale(raw, payload_start)?;
-    let slot = TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_SLOT_OFFSET)?)
-        .read_bits(8)?;
-    let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_PROPS_OFFSET)?);
+    let _fl6 = r.read_bits(6)?;
+    let slot = r.read_bits(8)?;
     let flags = match slot {
         T8_ELEV_PROP_SLOT => read_t8_elev_prop_header(&mut r)?.1,
         T8_ELEV_EMPTY_SLOT => {
@@ -261,16 +237,15 @@ pub fn read_t8_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElev
 
 /// Decode an `AC1018` `tag == 0x06` `TCH_ELEVATION` record carrying an empty `TDBXDATAMAP`.
 pub fn read_tag06_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
-    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_06 {
+    let (mut r, tag, object_scale) =
+        crate::domains::tarch_legacy_mleader::open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_06 {
         return None;
     }
-    let object_scale = read_object_scale(raw, payload_start)?;
-    if TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_SLOT_OFFSET)?).read_bits(8)?
-        != T8_ELEV_PROP_SLOT
-    {
+    let _fl6 = r.read_bits(6)?;
+    if r.read_bits(8)? != T8_ELEV_PROP_SLOT {
         return None;
     }
-    let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_PROPS_OFFSET)?);
     let (vt, flags) = read_t8_elev_prop_header(&mut r)?;
     if vt != T8_ELEV_VT_EMPTY || r.read_bits(2)? != TAG06_TDB_PRE_BITS {
         return None;
@@ -573,7 +548,9 @@ mod tests {
         w_t5_short.push_zeros(ps as usize);
         w_t5_short.push_u8(LEGACY_TAG_T5 as u8);
         w_t5_short.push_bit_double(1.0);
-        w_t5_short.push_zeros((ps + BRANCH_HDR_OFFSET - w_t5_short.bits.len() as i64) as usize);
+        w_t5_short.push_u8(0x01);
+        w_t5_short.push_zeros(48);
+        w_t5_short.push_u8(0x03);
         w_t5_short.push_bits(0x0400131, 26);
         w_t5_short.push_raw_double(261.24);
         w_t5_short.push_raw_double(370.45);

@@ -204,6 +204,9 @@ fn read_gb18030_text_lossless(r: &mut TchBitReader<'_>) -> Option<String> {
     if trimmed.is_empty() {
         return Some(String::new());
     }
+    if !crate::domains::tarch_legacy_symb::is_valid_gb18030_text_bytes(trimmed) {
+        return None;
+    }
     let decoded = GB18030.decode_without_bom_handling_and_without_replacement(trimmed)?;
     Some(normalize_tarch_label_text(&decoded).trim().to_string())
 }
@@ -281,6 +284,9 @@ pub fn read_legacy_multileader(
     payload_start: i64,
     version: DxfVersion,
 ) -> Option<(TchLegacyMultileader, u64)> {
+    if version == DxfVersion::AC1021 {
+        return None;
+    }
     let (mut r, tag, object_scale) = open_after_scale(raw, payload_start)?;
     let (paper_height, strings_external) = read_mleader_header(&mut r, tag, version)?;
     let anchor = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
@@ -392,6 +398,9 @@ pub fn read_legacy_axis_label(
     payload_start: i64,
     version: DxfVersion,
 ) -> Option<(TchLegacyAxisLabel, u64)> {
+    if version == DxfVersion::AC1021 {
+        return None;
+    }
     let (mut r, tag, object_scale) = open_after_scale(raw, payload_start)?;
     let is_ac1021 = version == DxfVersion::AC1021;
     read_axis_label_header(raw, &mut r, tag, is_ac1021)?;
@@ -683,10 +692,12 @@ mod tests {
         w21.push_raw_double(3_070_000_000.0);
         w21.push_bit_double(0.0);
         w21.push_u8(0);
-        let d21 = decode_legacy_mleader_or_axis("TCH_MULTILEADER", &w21.into_bytes(), ps, DxfVersion::AC1021)
-            .expect("ac1021 geodetic mleader");
-        assert_eq!(d21.decoded_from, "tch_ac1021_tag06_multileader");
-        assert_eq!(d21.center, Some([1_000.0, 3_070_000_000.0]));
+        // [P1-3]/[P2-5]: AC1021 TCH_MULTILEADER is owned exclusively by `tarch_legacy_ac1021`
+        // so label-less geometry never shadows UTF-16LE callout strings.
+        assert!(
+            decode_legacy_mleader_or_axis("TCH_MULTILEADER", &w21.into_bytes(), ps, DxfVersion::AC1021)
+                .is_none()
+        );
     }
 
     #[test]
