@@ -132,3 +132,131 @@ fn arc_contact_stale_radius_seed_loss_and_moving_an_arc_neighbour_are_atomic() {
         assert_eq!(raw, std::fs::read(&src).unwrap());
     }
 }
+
+// A major arc above two vertical walls. The same supports can be traversed
+// either way. The cap can also consist of two consecutive tangent arcs.
+fn cap(clockwise: bool, divided: bool) -> (CadDocument, [Handle; 4], Handle) {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+    let (mut doc, ids, hatch) = linked();
+    let radius = 5_f64.hypot(5.);
+    let start = TAU - FRAC_PI_4;
+    let end = PI + FRAC_PI_4;
+    let middle = FRAC_PI_2;
+    let make_arc = |a, b| Arc::from_coords(5., 15., 0., radius, a, b);
+    let second = divided.then(|| {
+        let h = doc
+            .add_entity(EntityType::Arc(make_arc(middle, end)))
+            .unwrap();
+        doc.get_entity_mut(h)
+            .unwrap()
+            .common_mut()
+            .reactors
+            .push(hatch);
+        h
+    });
+    let Some(EntityType::Arc(arc)) = doc.get_entity_mut(ids[3]) else {
+        panic!()
+    };
+    let common = arc.common.clone();
+    *arc = make_arc(start, if divided { middle } else { end });
+    arc.common = common;
+    let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(hatch) else {
+        panic!()
+    };
+    fill.seed_points[0] = Vector2::new(5., 15.);
+    let path = &mut fill.paths[0];
+    let edge = |a, b| {
+        BoundaryEdge::CircularArc(CircularArcEdge {
+            center: Vector2::new(5., 15.),
+            radius,
+            start_angle: if clockwise { TAU - b } else { a },
+            end_angle: if clockwise { TAU - a } else { b },
+            counter_clockwise: !clockwise,
+        })
+    };
+    if let Some(h) = second {
+        path.boundary_handles.push(h);
+        path.edges[2] = edge(middle, end);
+        path.edges.insert(3, edge(start, middle));
+    } else {
+        path.edges[2] = edge(start, end);
+    }
+    if !clockwise {
+        path.edges.reverse();
+        for edge in &mut path.edges {
+            if let BoundaryEdge::Line(l) = edge {
+                std::mem::swap(&mut l.start, &mut l.end);
+            }
+        }
+    }
+    (doc, ids, hatch)
+}
+
+#[test]
+fn keep_major_or_tangent_pair_in_either_winding() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, (cw, divided)) in [(false, false), (true, false), (true, true), (false, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let (d, ids, hatch) = cap(cw, divided);
+        let src = dir.path().join(format!("in{i}.dwg"));
+        let out = dir.path().join(format!("out{i}.dwg"));
+        let back = dir.path().join(format!("back{i}.dwg"));
+        DwgWriter::write_to_file(&src, &d).unwrap();
+        let original = DwgReader::from_file(&src).unwrap().read().unwrap();
+        edit(&src, &out, request(ids[0], 2.)).unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let fill = |doc: &CadDocument| {
+            let Some(EntityType::Hatch(h)) = doc.get_entity(hatch) else {
+                panic!()
+            };
+            h.clone()
+        };
+        let old = fill(&original);
+        let new = fill(&saved);
+        assert!(new.is_associative);
+        assert_eq!(old.seed_points, new.seed_points);
+        assert_eq!(old.paths[0].boundary_handles, new.paths[0].boundary_handles);
+        for (a, b) in old.paths[0].edges.iter().zip(&new.paths[0].edges) {
+            if matches!(a, BoundaryEdge::CircularArc(_)) {
+                assert_eq!(a, b);
+            }
+        }
+        edit(&out, &back, request(ids[0], -2.)).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        for &h in old.paths[0].boundary_handles.iter().chain([&hatch]) {
+            assert_eq!(original.get_entity(h), restored.get_entity(h));
+            if matches!(original.get_entity(h), Some(EntityType::Arc(_))) {
+                assert_eq!(original.get_entity(h), saved.get_entity(h));
+            }
+        }
+    }
+}
+
+#[test]
+fn clockwise_cap_refuses_stale_angles_direction_and_seed_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..4 {
+        let (mut d, ids, hatch) = cap(true, false);
+        let Some(EntityType::Hatch(fill)) = d.get_entity_mut(hatch) else {
+            panic!()
+        };
+        let BoundaryEdge::CircularArc(a) = &mut fill.paths[0].edges[2] else {
+            panic!()
+        };
+        match i {
+            0 => a.counter_clockwise = true,
+            1 => a.start_angle = a.start_angle.next_up(),
+            2 => fill.seed_points[0] = Vector2::new(5., 1.),
+            _ => std::mem::swap(&mut a.start_angle, &mut a.end_angle),
+        }
+        let src = dir.path().join(format!("bad{i}.dwg"));
+        let out = dir.path().join("unsafe.dwg");
+        DwgWriter::write_to_file(&src, &d).unwrap();
+        let original = std::fs::read(&src).unwrap();
+        assert!(edit(&src, &out, request(ids[0], 2.)).is_err(), "{i}");
+        assert!(!out.exists());
+        assert_eq!(original, std::fs::read(src).unwrap());
+    }
+}

@@ -9,29 +9,34 @@ pub(in crate::drawing) fn translated(l: Line, v: Vec2) -> Line {
     Line::new(l.p0 + v, l.p1 + v)
 }
 
+impl Span {
+    // CavalierContours accepts at most a semicircle per segment. Share this
+    // exact subdivision between offsets and mixed HATCH topology checks.
+    pub(in crate::drawing) fn bulge_vertices(self) -> impl Iterator<Item = (kurbo::Point, f64)> {
+        let parts = if self.arc.is_some_and(|a| a.sweep_angle.abs() > PI) {
+            2
+        } else {
+            1
+        };
+        let bulge = self
+            .arc
+            .map_or(0., |a| arc_sweep_to_bulge(a.sweep_angle / parts as f64));
+        (0..parts).map(move |i| (self.at(i as f64 / parts as f64), bulge))
+    }
+}
+
 pub(in crate::drawing) fn offset_polyline(
     spans: &[Span],
     closed: bool,
     delta: f64,
 ) -> Result<Polyline, String> {
     let d = delta.abs();
-    // The offset library accepts at most semicircles. Subdivide
-    // longer sweeps into two circular bulges, never line chords.
     let mut input = Polyline::new();
     input.set_is_closed(closed);
     let mut scale = d;
     for s in spans {
-        let parts = if s.arc.is_some_and(|a| a.sweep_angle.abs() > PI) {
-            2
-        } else {
-            1
-        };
-        let bulge = s
-            .arc
-            .map_or(0., |a| arc_sweep_to_bulge(a.sweep_angle / parts as f64));
         scale = scale.max(s.length());
-        for i in 0..parts {
-            let q = s.at(i as f64 / parts as f64);
+        for (q, bulge) in s.bulge_vertices() {
             input.add(q.x, q.y, bulge)
         }
     }

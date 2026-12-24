@@ -13,13 +13,12 @@ use acadrust::{
     entities::hatch::{BoundaryEdge, BoundaryPath, CircularArcEdge},
     CadDocument, EntityType, Handle, Vector2,
 };
-use cad_kernel::curves::biarc::arc_sweep_to_bulge;
 use cavalier_contours::{
     core::math::vec2,
     polyline::{PlineSelfIntersectOptions, PlineSource, PlineSourceMut, Polyline},
 };
 use kurbo::{Line, Point};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 type Check<T> = Result<T, CadError>;
 fn invalid(reason: &'static str) -> CadError {
@@ -35,12 +34,18 @@ struct Edge {
 // Keep a strict one-to-one relationship. Angles at zero and a complete
 // turn can differ between an ARC record and its HATCH copy.
 fn same_arc(a: &CircularArcEdge, b: &acadrust::entities::Arc) -> bool {
-    a.counter_clockwise
-        && a.center.x == b.center.x
+    // A clockwise HATCH stores the negated angles in reverse order.
+    // Compare in the stored direction so negation cannot hide a stale edge.
+    let (start, end) = if a.counter_clockwise {
+        (b.start_angle, b.end_angle)
+    } else {
+        (-b.end_angle, -b.start_angle)
+    };
+    a.center.x == b.center.x
         && a.center.y == b.center.y
         && a.radius == b.radius
-        && a.start_angle.rem_euclid(TAU) == b.start_angle.rem_euclid(TAU)
-        && a.end_angle.rem_euclid(TAU) == b.end_angle.rem_euclid(TAU)
+        && a.start_angle.rem_euclid(TAU) == start.rem_euclid(TAU)
+        && a.end_angle.rem_euclid(TAU) == end.rem_euclid(TAU)
 }
 
 fn bind(doc: &CadDocument, path: &BoundaryPath) -> Check<Vec<Edge>> {
@@ -79,7 +84,12 @@ fn bind(doc: &CadDocument, path: &BoundaryPath) -> Check<Vec<Edge>> {
                             return None;
                         }
                     }
-                    (BoundaryEdge::CircularArc(a), EntityType::Arc(b)) if same_arc(a, b) => {}
+                    (BoundaryEdge::CircularArc(a), EntityType::Arc(b)) if same_arc(a, b) => {
+                        if !a.counter_clockwise {
+                            *chord = chord.reversed();
+                            part.span.arc = Some(part.span.arc?.reversed());
+                        }
+                    }
                     _ => return None,
                 }
                 Some((i, part))
@@ -121,16 +131,13 @@ fn signature(edges: &[Edge], seeds: &[Vector2]) -> Check<(bool, Vec<i32>)> {
         if !joined || a.span.chord.length() <= eps {
             return Err(invalid("open or collapsed mixed HATCH junction"));
         }
-        let bulge = match a.span.arc {
-            None => 0.,
-            Some(arc) if arc.sweep_angle <= PI => arc_sweep_to_bulge(arc.sweep_angle),
-            Some(_) => return Err(invalid("major ARC in mixed HATCH")),
-        };
-        let v = a.span.chord.p0 - origin;
-        if !v.is_finite() {
-            return Err(invalid("invalid local HATCH coordinate"));
+        for (point, bulge) in a.span.bulge_vertices() {
+            let v = point - origin;
+            if !v.is_finite() {
+                return Err(invalid("invalid local HATCH coordinate"));
+            }
+            pl.add(v.x, v.y, bulge);
         }
-        pl.add(v.x, v.y, bulge);
     }
     let area = pl.area();
     if !area.is_finite()
