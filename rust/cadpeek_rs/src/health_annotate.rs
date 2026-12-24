@@ -1744,6 +1744,19 @@ fn annotate_xref_overlay_typed(
     })
 }
 
+/// Whether the review goes to a DWG. The output replaces an existing file, so a name that is not a
+/// drawing, such as the notes file itself, is refused instead of receiving DXF content.
+fn output_is_dwg(out_p: &Path) -> Result<bool, crate::CadError> {
+    match out_p.extension().and_then(|s| s.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("dwg") => Ok(true),
+        Some(ext) if ext.eq_ignore_ascii_case("dxf") => Ok(false),
+        _ => Err(crate::CadError::invalid_args(format!(
+            "annotate writes a drawing; specify a .dxf or .dwg output instead of '{}'",
+            out_p.display()
+        ))),
+    }
+}
+
 /// Strongly-typed core implementation of AI revision-cloud annotation writeback.
 pub fn annotate_review_dxf_typed(
     input_path: &str,
@@ -1786,15 +1799,10 @@ pub fn annotate_review_dxf_typed(
             "Refusing to overwrite original CAD file; specify a distinct output .dxf path",
         ));
     }
+    let is_dwg_out = output_is_dwg(out_p)?;
     if overlay {
         return annotate_xref_overlay_typed(input_path, out_dxf_path, notes, opts);
     }
-
-    let is_dwg_out = out_p
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("dwg"))
-        .unwrap_or(false);
 
     let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
     let (doc_arc, probe, _) = load_cached_doc(in_p)?;

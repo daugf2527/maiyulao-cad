@@ -270,6 +270,38 @@ fn cloud_center(out: &Path) -> (f64, f64) {
 }
 
 /// $UCSXDIR = 30° 的模型空间图，取 inspect（自动 UCS 归正）坐标作 --note，
+/// annotate 会替换已有的输出文件，因此输出名必须是图纸：写成备注文件或漏写扩展名时拒绝，原文件不变
+#[test]
+fn annotate_refuses_an_output_that_is_not_a_drawing() {
+    let tmp = hermetic_tempdir();
+    let input = write_dxf(tmp.path(), "plan.dxf", PLAIN_HEADER, &line_ent((0.0, 0.0), (100.0, 50.0)));
+    let notes = tmp.path().join("notes.json");
+    let notes_text = r#"[{"x": 50, "y": 25, "message": "CHECK"}]"#;
+    std::fs::write(&notes, notes_text).unwrap();
+    let bare = tmp.path().join("reviewed");
+    let annotate = |out: &Path, extra: &[&str]| {
+        let args = ["annotate", path_str(&input), "--notes-json", path_str(&notes), "-o", path_str(out)];
+        hermetic_cmd().args(args).args(extra).output().expect("spawn maiyulao-cad")
+    };
+
+    for out in [&notes, &bare] {
+        for extra in [&["--json"][..], &["--json", "--overlay"]] {
+            let res = annotate(out, extra);
+            let said = [res.stdout, res.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(!res.status.success(), "{} was accepted: {said}", out.display());
+            assert!(said.contains("specify a .dxf or .dwg output"), "{said}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), notes_text);
+    assert!(!bare.exists());
+
+    let upper = tmp.path().join("REVIEWED.DXF");
+    let res = annotate(&upper, &["--json"]);
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    assert!(upper.exists());
+}
+
 /// annotate 的逆旋转把修订云中心还原到原 WCS 插入点；--no-rotate 对照证明逆旋转来自 UCS 分支
 #[test]
 fn annotate_inverts_ucs_rotation_roundtrip() {
