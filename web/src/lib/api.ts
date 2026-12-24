@@ -1,7 +1,7 @@
-import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, NoteText, Properties, SnapGeometry } from '../../shared/types'
-import type { Messages } from '../i18n/en'
-import { lookUp } from './format'
-import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types'
+import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, NoteText, Properties, SnapGeometry } from '../../shared/types.ts'
+import type { Messages } from '../i18n/en.ts'
+import { lookUp } from './format.ts'
+import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types.ts'
 
 export class ApiError extends Error {
   readonly code: string

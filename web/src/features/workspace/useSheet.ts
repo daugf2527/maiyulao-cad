@@ -32,7 +32,13 @@ export function useSheet({ doc, before, theme, showBefore }: Options) {
   const snapId = showBefore && before ? before.id : detailsId
   const snap = useQuery({ ...queries.snap(snapId, name), enabled: enabled && drawing.data !== undefined })
 
-  const svg = useMemo(() => (drawing.data ? prepareSvg(drawing.data.svg, theme) : null), [drawing.data, theme])
+  const picture = useMemo(() => {
+    try {
+      return { svg: drawing.data ? prepareSvg(drawing.data.svg, theme) : null, error: null }
+    } catch (error) {
+      return { svg: null, error }
+    }
+  }, [drawing.data, theme])
   const layerList = useMemo(() => [...(layers.data?.groups ?? [])].sort((a, b) => b.count - a.count), [layers.data])
   const names = useMemo(() => {
     const all = [...(info?.layouts ?? []), ...(info?.other_layouts ?? [])].map((l) => l.name)
@@ -49,7 +55,7 @@ export function useSheet({ doc, before, theme, showBefore }: Options) {
     detailsId,
     settling: detailsId !== doc.id,
     drawing: drawing.data,
-    svg,
+    svg: picture.svg,
     layers: layerList,
     units: measure.data?.units,
     blocks: measure.data?.by_block ?? [],
@@ -59,7 +65,7 @@ export function useSheet({ doc, before, theme, showBefore }: Options) {
     snapId,
     /** A small distance that suits the size of this drawing, in world units. */
     small: drawing.data ? boxSize(drawing.data.bbox) * 0.03 : 1,
-    error: inspect.error ?? drawing.error,
+    error: inspect.error ?? drawing.error ?? picture.error,
     retry: () => void (inspect.isError ? inspect.refetch() : drawing.refetch()),
   }
 }
