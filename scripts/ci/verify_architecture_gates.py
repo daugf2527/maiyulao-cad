@@ -55,6 +55,9 @@ SCENE_IR_SRC_ROOT = SCENE_IR_CRATE_ROOT / "src"
 CAD_VM_SRC_ROOT = REPO / "rust/crates/cad-vm/src"
 SIDECAR_SRC_ROOT = REPO / "rust/crates/cad-sidecar/src"
 RUNTIME_SRC_ROOT = REPO / "rust/crates/cad-runtime/src"
+JSON_PROJECTION_CRATE_ROOT = REPO / "rust/crates/cad-json-projection"
+# Code moved out of the main crate stays under the rules written for the main crate.
+MAIN_CRATE_SRC_ROOTS = (SRC_ROOT, JSON_PROJECTION_CRATE_ROOT / "src")
 SIDECAR_PROJECT_GRAPH = SIDECAR_SRC_ROOT / "project_graph.rs"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
@@ -222,6 +225,10 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 def has_cjk(s: str) -> bool:
     return not s.isascii() and bool(_CJK_RE.search(s))
+
+
+def main_crate_sources() -> list[Path]:
+    return sorted(p for root in MAIN_CRATE_SRC_ROOTS for p in root.rglob("*.rs"))
 
 
 def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
@@ -394,7 +401,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
         "MAIYULAO_NO_TITLEBLOCK_LEXICON",
         "MAIYULAO_DISABLE_PROJECT_CONSISTENCY",
     )
-    for root_dir in (SRC_ROOT, KERNEL_CRATE_ROOT / "src", SCENE_IR_SRC_ROOT, SIDECAR_SRC_ROOT, RUNTIME_SRC_ROOT):
+    for root_dir in (*MAIN_CRATE_SRC_ROOTS, KERNEL_CRATE_ROOT / "src", SCENE_IR_SRC_ROOT, SIDECAR_SRC_ROOT, RUNTIME_SRC_ROOT):
         for p in sorted(root_dir.rglob("*.rs")):
             rel = p.relative_to(REPO).as_posix()
             if rel in (
@@ -536,6 +543,8 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
                 errors.append(f"[P2-SCENE-IR-DEP] rust/crates/cad-scene-ir/Cargo.toml must not depend on `{forbidden}`")
         if re.search(r'(?m)^\s*acadrust\s*=.*\b(?:render|export)\b', scene_toml_text):
             errors.append("[P2-SCENE-IR-DEP] rust/crates/cad-scene-ir/Cargo.toml must not enable acadrust render/export features")
+    if re.search(r"\bpath\s*=", (JSON_PROJECTION_CRATE_ROOT / "Cargo.toml").read_text(encoding="utf-8")):
+        errors.append("[P2-JSON-PROJECTION-DEP] rust/crates/cad-json-projection/Cargo.toml must not depend on any workspace crate")
     lib_lines = len((SRC_ROOT / "lib.rs").read_text(encoding="utf-8").splitlines())
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
@@ -745,7 +754,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     # `cad-kernel/src/mat2d.rs::KernelMat2D` is the sole struct; `scene_ir/mat2d.rs` only re-exports it.
     mat_struct_re = re.compile(r"\bstruct\s+(?:Scene|Kernel)?Mat2D\b")
     mat_defs = []
-    for scan_root in (SRC_ROOT, SCENE_IR_SRC_ROOT):
+    for scan_root in (*MAIN_CRATE_SRC_ROOTS, SCENE_IR_SRC_ROOT):
         if not scan_root.is_dir():
             continue
         for p in sorted(scan_root.rglob("*.rs")):
@@ -826,7 +835,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     raw_tuple_re = re.compile(
         r"\(String,\s*String,\s*String,\s*u16|\(usize,\s*usize,\s*usize,\s*usize,\s*f64,\s*f64,\s*String\)"
     )
-    for p in sorted(SRC_ROOT.rglob("*.rs")):
+    for p in main_crate_sources():
         if p.name in ("lib_tests.rs", "tests.rs", "layer_probe.rs", "mixed_gap_tests.rs", "cross_layer_tests.rs"):
             continue
         hits = [
@@ -836,7 +845,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         ]
         if hits:
             errors.append(
-                f"[P2-NO-RAW-78-TUPLES] {p.relative_to(SRC_ROOT).as_posix()} reintroduced raw 7/8-element tuple at lines {hits[:5]}"
+                f"[P2-NO-RAW-78-TUPLES] {p.relative_to(REPO).as_posix()} reintroduced raw 7/8-element tuple at lines {hits[:5]}"
             )
 
     # Global zero production .unwrap() gate across rust/cadpeek_rs/src (Nails 1-3):
@@ -857,7 +866,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     # Wave 1 permanent architecture ratchets (#189, #190, #192):
     # 1) Zero RulePack thread_local! implicit global state:
     tls_ban_re = re.compile(r"\b(?:ACTIVE_RULE_PACK|enter_active_rule_pack|ActiveRulePackGuard)\b")
-    for p in sorted(SRC_ROOT.rglob("*.rs")):
+    for p in main_crate_sources():
         if p.name in unwrap_test_only:
             continue
         hits = [
@@ -867,14 +876,14 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         ]
         if hits:
             errors.append(
-                f"[P2-ZERO-RULEPACK-TLS] {p.relative_to(SRC_ROOT).as_posix()} resurrects RulePack TLS at lines {hits[:5]}"
+                f"[P2-ZERO-RULEPACK-TLS] {p.relative_to(REPO).as_posix()} resurrects RulePack TLS at lines {hits[:5]}"
             )
 
     # 2) Single production writeback gate (only writeback/ may invoke DwgWriter/DxfWriter write_to*):
     writer_re = re.compile(r"DwgWriter::write_to|DxfWriter::new\([^)]*\)\.write_to")
-    for p in sorted(SRC_ROOT.rglob("*.rs")):
-        rel = p.relative_to(SRC_ROOT).as_posix()
-        if p.name in unwrap_test_only or rel.startswith("writeback/"):
+    for p in main_crate_sources():
+        rel = p.relative_to(REPO).as_posix()
+        if p.name in unwrap_test_only or p.is_relative_to(SRC_ROOT / "writeback"):
             continue
         hits = [
             ln
@@ -906,7 +915,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     v7_path = SRC_ROOT / "v7_bridge.rs"
     if v7_path.exists():
         errors.append("[P2-NO-V7-BRIDGE] rust/cadpeek_rs/src/v7_bridge.rs must not exist")
-    for p in sorted(SRC_ROOT.rglob("*.rs")):
+    for p in main_crate_sources():
         if p.name in unwrap_test_only:
             continue
         hits = [
@@ -916,7 +925,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         ]
         if hits:
             errors.append(
-                f"[P2-NO-V7-BRIDGE] {p.relative_to(SRC_ROOT).as_posix()} references deleted v7_bridge at lines {hits[:5]}"
+                f"[P2-NO-V7-BRIDGE] {p.relative_to(REPO).as_posix()} references deleted v7_bridge at lines {hits[:5]}"
             )
 
     # 4b) Domains must not import i_overlay directly (must route through scene_ir::overlay_ops):
@@ -1047,7 +1056,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     # (only `cad-kernel/{mat2d,transform}.rs` array bridges and non-matrix `const ...: [f64; 6]` tables are allowed).
     raw_mat6_re = re.compile(r"\[f64;\s*6\]")
     const_mat6_re = re.compile(r"\bconst\s+[A-Z0-9_]+\s*:\s*\[f64;\s*6\]")
-    for scan_root in (SRC_ROOT, kernel_src, SCENE_IR_SRC_ROOT):
+    for scan_root in (*MAIN_CRATE_SRC_ROOTS, kernel_src, SCENE_IR_SRC_ROOT):
         if not scan_root.exists():
             continue
         for p in sorted(scan_root.rglob("*.rs")):
