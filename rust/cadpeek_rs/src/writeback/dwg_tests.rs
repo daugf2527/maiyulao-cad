@@ -78,10 +78,16 @@ fn dwg_table_style_only_allows_removal_of_stale_bit() {
     clean.modern_unknown_long1 = 0;
     let before = object(original);
     let after = object(clean.clone());
-    assert!(dwg::same_style(Some(&before), Some(&after)));
-    assert!(!dwg::same_style(Some(&after), Some(&before)));
+    assert!(dwg::same_style(Some(&before), Some(&after), acadrust::DxfVersion::AC1024));
+    assert!(!dwg::same_style(Some(&after), Some(&before), acadrust::DxfVersion::AC1024));
+    clean.modern_unknown_long1 = 8;
+    let legacy = object(clean.clone());
+    assert!(dwg::same_style(Some(&before), Some(&legacy), acadrust::DxfVersion::AC1021));
+    assert!(!dwg::same_style(Some(&before), Some(&legacy), acadrust::DxfVersion::AC1024));
     clean.horizontal_margin += 1.0;
-    assert!(!dwg::same_style(Some(&before), Some(&object(clean))));
+    assert!(!dwg::same_style(Some(&before), Some(&object(clean.clone())), acadrust::DxfVersion::AC1021));
+    clean.modern_unknown_long1 = 0;
+    assert!(!dwg::same_style(Some(&before), Some(&object(clean)), acadrust::DxfVersion::AC1024));
 }
 
 #[test]

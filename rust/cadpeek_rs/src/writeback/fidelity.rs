@@ -107,6 +107,37 @@ pub(super) fn collect_known_handles(doc: &CadDocument) -> std::collections::Hash
     handles
 }
 
+// R2007 VISUALSTYLE uses a mandatory ACAD version pair. Only accept an
+// insertion at the front, with the entire original payload still present.
+fn legacy_style_xdata(
+    source: &CadDocument,
+    saved: &CadDocument,
+    h: acadrust::Handle,
+    expected: &acadrust::xdata::ExtendedData,
+    actual: &acadrust::xdata::ExtendedData,
+) -> bool {
+    use acadrust::{objects::ObjectType, xdata::XDataValue, DxfVersion};
+    if ![source, saved].iter().all(|doc| {
+        doc.version == DxfVersion::AC1021
+            && doc.dwg_source_version == Some(doc.version)
+            && matches!(doc.objects.get(&h), Some(ObjectType::VisualStyle(v)) if v.handle == h)
+    }) {
+        return false;
+    }
+    let Some(acad) = expected.get_record("ACAD") else {
+        return false;
+    };
+    let marker = XDataValue::String("AcDbSavedByObjectVersion".into());
+    if acad.application_name != "ACAD" || acad.values.contains(&marker) {
+        return false;
+    }
+    let mut encoded = acad.clone();
+    encoded.values.splice(0..0, [marker, XDataValue::Integer16(0)]);
+    let mut records = expected.clone();
+    records.upsert_record(encoded);
+    records.records() == actual.records()
+}
+
 fn classify_xdata_diff(
     owner_label: &str,
     expected: &acadrust::xdata::ExtendedData,
@@ -447,6 +478,9 @@ pub(crate) fn writeback_fidelity_report(
         }
         let empty = acadrust::xdata::ExtendedData::default();
         let act_xd = actual.object_xdata.get(&h).unwrap_or(&empty);
+        if legacy_style_xdata(expected, actual, h, exp_xd, act_xd) {
+            continue;
+        }
         classify_xdata_diff(
             &format!("object {:X}", h.value()),
             exp_xd,
@@ -598,4 +632,51 @@ pub(crate) fn verify_doc_settings(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod legacy_style_tests {
+    use super::*;
+    use acadrust::{
+        objects::{ObjectType, VisualStyle},
+        xdata::{ExtendedData, ExtendedDataRecord, XDataValue},
+        DxfVersion,
+    };
+
+    #[test]
+    fn marker_is_specific_to_the_version_object_application_and_payload() {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1021);
+        doc.dwg_source_version = Some(doc.version);
+        let mut style = VisualStyle::new();
+        let id = doc.allocate_handle();
+        style.handle = id;
+        doc.objects.insert(id, ObjectType::VisualStyle(style));
+        let payload = |app: &str, marker: Option<i16>, number: i16| {
+            let mut data = ExtendedData::default();
+            let mut record = ExtendedDataRecord::new(app);
+            if let Some(version) = marker {
+                record.add_value(XDataValue::String("AcDbSavedByObjectVersion".into()));
+                record.add_value(XDataValue::Integer16(version));
+            }
+            record.add_value(XDataValue::Integer16(number));
+            data.add_record(record);
+            data
+        };
+        let old = payload("ACAD", None, 7);
+        let saved = payload("ACAD", Some(0), 7);
+        assert!(legacy_style_xdata(&doc, &doc, id, &old, &saved));
+        for bad in [
+            payload("ACAD", Some(1), 7),
+            payload("ACAD", Some(0), 8),
+            payload("OTHER", Some(0), 7),
+        ] {
+            assert!(!legacy_style_xdata(&doc, &doc, id, &old, &bad));
+        }
+        let mut changed = doc.clone();
+        changed.objects.remove(&id);
+        assert!(!legacy_style_xdata(&doc, &changed, id, &old, &saved));
+        doc.version = DxfVersion::AC1024;
+        doc.dwg_source_version = Some(doc.version);
+        assert!(!legacy_style_xdata(&doc, &doc, id, &old, &saved));
+    }
 }

@@ -94,5 +94,5 @@ pub(super) fn same_style_reference(a: &CadDocument, b: &CadDocument, h: Handle) 
             return &expected == y;
         }
     }
-    super::dwg::same_style(left, right)
+    super::dwg::same_style(left, right, b.version)
 }

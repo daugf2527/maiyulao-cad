@@ -16,7 +16,7 @@ fn dictionary(
     }
 }
 
-pub(super) fn same_style(a: Option<&ObjectType>, b: Option<&ObjectType>) -> bool {
+pub(super) fn same_style(a: Option<&ObjectType>, b: Option<&ObjectType>, version: acadrust::DxfVersion) -> bool {
     if a == b {
         return a.is_some();
     }
@@ -35,7 +35,7 @@ pub(super) fn same_style(a: Option<&ObjectType>, b: Option<&ObjectType>) -> bool
         .remove(acadrust::objects::TableStyleFlags::from_bits_retain(
             STALE_TABLE_STYLE_FLAG,
         ));
-    if encoded.modern_unknown_long1 == i32::from(x.flags.bits()) {
+    if version >= acadrust::DxfVersion::AC1024 && encoded.modern_unknown_long1 == i32::from(x.flags.bits()) {
         encoded.modern_unknown_long1 = i32::from(encoded.flags.bits());
     }
     &encoded == y
