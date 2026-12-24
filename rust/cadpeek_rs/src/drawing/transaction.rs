@@ -72,21 +72,9 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
             "incomplete source document",
         ));
     }
-    if original
-        .block_records
-        .iter()
-        .any(crate::fidelity_ext::is_xref_block)
-    {
-        return Err(crate::CadError::invalid_args(
-            "edits of drawings with external references are unsupported",
-        ));
-    }
-    // A standalone document's snapshot token is its content version.
-    if request.snapshot_version != version.token() {
-        return Err(crate::CadError::input_changed(
-            "query --instances again before editing",
-        ));
-    }
+    let status = crate::fidelity_ext::collect_xref_status_rs(original, source);
+    let refs = super::xref_guard::HostRefs::capture(original, source, target, status)?;
+    refs.check_snapshot(version, &request.snapshot_version)?;
     let dwg = format == "dwg";
     writeback::inventory::before_edit(source, original, dwg)?;
     let mut members = HashSet::new();
@@ -107,6 +95,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     // Re-check encoding on the mutated working document so edits introducing non-ASCII
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.
     writeback::check_encoding(&working, dwg)?;
+    refs.verify(original, &working)?;
     let expected_changes = request
         .expected_changes
         .as_ref()
@@ -169,6 +158,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         .with_edit_source(Some(original));
     let encode_budget = crate::memory_budget::reserve("edit encode buffer", estimate)?;
     tx.stage_document_with_encode_budget(&working, None, Some(encode_budget), |read| {
+        refs.verify(original, read)?;
         super::parameters::verify(&working, read)?;
         let issues = writeback::writeback_differences(&working, read);
         if !issues.is_empty() {
@@ -205,12 +195,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         }
         None => None,
     };
-    let output_version = if request.dry_run {
-        tx.verify_source_and_abort()?;
-        None
-    } else {
-        Some(tx.commit(|| Ok(()))?)
-    };
+    let output_version = refs.finish(tx, original, target, request.dry_run)?;
     let mut response =
         json!({"ok":true,"mode":"edit","out_path":output_version.as_ref().map(|_|out),"format":format,
         "published":output_version.is_some(),"impact":impact,"assertions_checked":request.assertions.len(),
@@ -220,5 +205,6 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     if let Some(cw) = closed_world {
         response["closed_world"] = cw;
     }
+    refs.report(&mut response);
     Ok(response)
 }

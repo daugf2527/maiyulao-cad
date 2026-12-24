@@ -24,6 +24,7 @@ mod suggestions;
 mod transaction;
 mod transforms;
 pub(crate) mod validation;
+mod xref_guard;
 pub mod xref_overlay;
 use document::build;
 use schema::Drawing;

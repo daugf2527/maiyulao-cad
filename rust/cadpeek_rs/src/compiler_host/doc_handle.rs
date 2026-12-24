@@ -428,6 +428,9 @@ impl OpenDocHandle {
                 serde_json::to_value(sc.hidden_layer_summary()).map_err(|e| e.to_string())
             }
             "snapshotVersion" => {
+                if self.cached.doc.block_records.iter().any(crate::fidelity_ext::is_xref_block) {
+                    return crate::scene_ir::drawing_snapshot_version(&self.path).map(Value::String);
+                }
                 let fresh = crate::cache_version::FileVersion::read(&self.path, Some(self.version))
                     .map_err(|e| e.to_string())?;
                 Ok(Value::String(fresh.token()))

@@ -607,11 +607,6 @@ fn check_source_lossiness(
             "source drawing contains unknown/recovered records; pass allow_lossy: true to opt in",
         ));
     }
-    if !xref_status.is_empty() {
-        return Err(CadError::invalid_args(
-            "edits of drawings with external references require allow_lossy: true",
-        ));
-    }
     Ok(())
 }
 
@@ -943,7 +938,13 @@ fn resolve_source_doc(
     preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
 ) -> Result<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion), CadError> {
     match preloaded {
-        Some((c, v)) => Ok((c, crate::cache_version::FileVersion::read(source, Some(v))?)),
+        Some((c, v)) => {
+            let fresh = crate::cache_version::FileVersion::read(source, Some(v))?;
+            if !v.same_content(fresh) {
+                return Err(CadError::input_changed("drawing changed since open"));
+            }
+            Ok((c, fresh))
+        }
         None => {
             let (c, _, v) = crate::doc_loader::load_versioned_doc(file, None)?;
             Ok((c, v))
@@ -1000,6 +1001,38 @@ fn validate_edit_paths<'a>(file: &str, out: &'a str) -> Result<(&'a Path, String
     Ok((target, format))
 }
 
+struct SourceChecks {
+    refs: super::xref_guard::HostRefs,
+    xref_status: Vec<crate::fidelity_ext::XrefStatusItem>,
+    degraded_reasons: Vec<String>,
+}
+
+fn prepare_source(
+    req: &EditExtendedReq,
+    cached: &crate::doc_loader::CachedCadDoc,
+    (source, target): (&Path, &Path),
+    version: crate::cache_version::FileVersion,
+    dwg: bool,
+) -> Result<SourceChecks, CadError> {
+    let mut xref_status = crate::fidelity_ext::collect_xref_status_rs(&cached.doc, source);
+    let mut degraded_reasons = Vec::new();
+    check_source_lossiness(req.allow_lossy, &cached.probe, &xref_status, &mut degraded_reasons)?;
+    let refs = if req.allow_lossy {
+        if req.snapshot_version != version.token() {
+            crate::cache_version::verify_file_snapshot_version_typed(source, Some(&req.snapshot_version))?;
+        }
+        super::xref_guard::HostRefs::default()
+    } else {
+        let refs = super::xref_guard::HostRefs::capture(
+            &cached.doc, source, target, std::mem::take(&mut xref_status),
+        )?;
+        refs.check_snapshot(version, &req.snapshot_version)?;
+        writeback::inventory::before_edit(source, &cached.doc, dwg)?;
+        refs
+    };
+    Ok(SourceChecks { refs, xref_status, degraded_reasons })
+}
+
 pub(crate) fn edit_extended_with_cached(
     file: &str,
     spec: &Value,
@@ -1016,18 +1049,9 @@ pub(crate) fn edit_extended_with_cached(
     let (cached, version) = resolve_source_doc(file, source, preloaded)?;
     let probe = &cached.probe;
     let original = &cached.doc;
-    let xref_status = crate::fidelity_ext::collect_xref_status_rs(original, source);
-    let mut degraded_reasons = Vec::new();
-    check_source_lossiness(req.allow_lossy, probe, &xref_status, &mut degraded_reasons)?;
-    if req.snapshot_version != version.token() {
-        return Err(CadError::input_changed(
-            "query --instances again before editing",
-        ));
-    }
     let dwg = format == "dwg";
-    if !req.allow_lossy {
-        writeback::inventory::before_edit(source, original, dwg)?;
-    }
+    let SourceChecks { refs, xref_status, mut degraded_reasons } =
+        prepare_source(&req, &cached, (source, target), version, dwg)?;
     let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
     let _working_budget = crate::memory_budget::reserve(
         "edit working copy",
@@ -1063,6 +1087,7 @@ pub(crate) fn edit_extended_with_cached(
         &mut degraded_reasons,
     )?;
     check_protected_entities_survive_preflight(original, &working, protect)?;
+    refs.verify(original, &working)?;
     let expected_changes = req
         .expected_changes
         .as_ref()
@@ -1096,6 +1121,7 @@ pub(crate) fn edit_extended_with_cached(
         allowed_invalid.as_ref(),
         Some(encode_budget),
         |read| {
+            refs.verify(original, read)?;
             let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
             impact = verified;
             if expected_changes.is_some() {
@@ -1115,12 +1141,7 @@ pub(crate) fn edit_extended_with_cached(
         &readback_modified,
         expected_changes.as_ref(),
     )?;
-    let output_version = if req.dry_run {
-        tx.verify_source_and_abort()?;
-        None
-    } else {
-        Some(tx.commit(|| Ok(()))?)
-    };
+    let output_version = refs.finish(tx, original, target, req.dry_run)?;
     emit_edit_commit_trace(EditTraceMeta {
         out,
         published: output_version.is_some(),
@@ -1131,7 +1152,7 @@ pub(crate) fn edit_extended_with_cached(
         changes_count: batch.changes.len(),
         total_us: t_edit.elapsed().as_micros() as u64,
     });
-    Ok(build_edit_response(
+    let mut response = build_edit_response(
         &req,
         &working,
         batch,
@@ -1147,7 +1168,9 @@ pub(crate) fn edit_extended_with_cached(
             readback_lossy_entities,
             closed_world,
         },
-    ))
+    );
+    refs.report(&mut response);
+    Ok(response)
 }
 
 #[cfg(test)]
