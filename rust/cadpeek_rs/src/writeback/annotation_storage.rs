@@ -1,6 +1,6 @@
 //! AC1021 can store a single-scale annotation in place on a scale layer.
 //! Editing uses the recomposed model. Only the encoder sees the storage
-//! representation, and only for complete groups untouched by the edit.
+//! representation. Require complete groups and explicit label-only edits.
 use crate::CadError;
 use acadrust::{
     io::dwg::DwgReadOptions, objects::ObjectType, CadDocument, DwgReader, DxfVersion, EntityType,
@@ -16,6 +16,7 @@ pub(super) struct Storage {
     pub doc: CadDocument,
     leaves: Vec<(Handle, Handle)>,
     ids: HashSet<Handle>,
+    labels: HashSet<Handle>,
     _budget: crate::memory_budget::Reservation<'static>,
 }
 
@@ -27,6 +28,7 @@ pub(super) fn prepare(
     path: &Path,
     original: &CadDocument,
     working: &CadDocument,
+    labels: &HashSet<Handle>,
 ) -> Result<Option<Storage>, CadError> {
     let layers: HashSet<_> = original
         .recomposed_layer_handles()
@@ -38,7 +40,13 @@ pub(super) fn prepare(
         || original.dwg_source_version != Some(original.version)
         || working.version != original.version
     {
+        if !labels.is_empty() {
+            return Err(loss("missing annotation storage"));
+        }
         return Ok(None);
+    }
+    if !super::annotation_labels::exclusive(original, labels) {
+        return Err(loss("shared or invalid annotation context"));
     }
     let size = std::fs::metadata(path).map_err(loss)?.len();
     let _read = crate::memory_budget::reading(size, true)?;
@@ -58,13 +66,15 @@ pub(super) fn prepare(
             }
         })
         .map_err(loss)?;
-    if !copies.iter().any(|e| {
-        matches!(e, EntityType::Dimension(_))
-            && matches!(
-                original.get_entity(e.common().handle),
-                Some(EntityType::Dimension(_))
-            )
-    }) {
+    if labels.is_empty()
+        && !copies.iter().any(|e| {
+            matches!(e, EntityType::Dimension(_))
+                && matches!(
+                    original.get_entity(e.common().handle),
+                    Some(EntityType::Dimension(_))
+                )
+        })
+    {
         return Ok(None);
     }
     if !stored.recomposed_layer_handles().is_empty() || stored.version != original.version {
@@ -76,19 +86,36 @@ pub(super) fn prepare(
     )?;
     let mut doc = working.clone();
     let mut ids = HashSet::new();
-    for e in copies {
+    for mut e in copies {
         let h = e.common().handle;
         let before = original
             .get_entity(h)
             .ok_or_else(|| loss("multi-scale copy"))?;
+        let after = working
+            .get_entity(h)
+            .ok_or_else(|| loss("lost annotation"))?;
+        if labels.contains(&h) {
+            let leaf = super::annotation_labels::single_scale_label(original, before)
+                .ok_or_else(|| loss("invalid annotation context"))?;
+            if stored.objects.contains_key(&leaf)
+                || e.common().xdictionary_handle != before.common().xdictionary_handle
+                || !super::annotation_labels::project(before, after, &mut e)
+            {
+                return Err(loss(format!("unsafe annotation edit at {h}")));
+            }
+        } else if after != before {
+            return Err(loss(format!("changed annotation {h}")));
+        }
         if !ids.insert(h)
             || e.common().owner_handle != before.common().owner_handle
             || std::mem::discriminant(&e) != std::mem::discriminant(before)
-            || working.get_entity(h) != Some(before)
             || doc.replace_entity_arc(h, e.into()).is_none()
         {
             return Err(loss(format!("changed annotation {h}")));
         }
+    }
+    if !labels.is_subset(&ids) {
+        return Err(loss("missing in-place annotation representation"));
     }
     restore_layers(&mut doc, original, &stored, &layers)?;
     let leaves = restore_objects(&mut doc, original, &stored, &ids, &layers)?;
@@ -96,6 +123,7 @@ pub(super) fn prepare(
         doc,
         leaves,
         ids,
+        labels: labels.clone(),
         _budget: budget,
     }))
 }
@@ -218,6 +246,9 @@ impl Storage {
         if expected.recomposed_layer_handles() != read.recomposed_layer_handles() {
             return Err(loss("scale layer inventory changed"));
         }
+        if !super::annotation_labels::exclusive(read, &self.labels) {
+            return Err(loss("invalid annotation context after reopening"));
+        }
         for &id in &self.ids {
             let a = expected
                 .get_entity(id)
@@ -330,6 +361,7 @@ mod tests {
             doc: CadDocument::new(),
             leaves: vec![(manager, old)],
             ids: HashSet::new(),
+            labels: HashSet::new(),
             _budget: crate::memory_budget::reserve_typed("context test", 0).unwrap(),
         };
         (storage, original, read)

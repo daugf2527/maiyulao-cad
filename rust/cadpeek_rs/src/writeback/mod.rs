@@ -1,6 +1,8 @@
 //! Unified staging, preflight, fidelity validation, and atomic publication gate for all
 //! native CAD writers (`health_annotate`, `drawing::create`, `drawing::edit`, `batch_frames`).
+mod annotation_labels;
 mod annotation_storage;
+pub(crate) use annotation_labels::single_scale_label;
 mod conservation;
 mod dwg;
 #[cfg(test)]
@@ -180,7 +182,7 @@ pub(crate) struct WritebackTransaction<'a> {
     mode: PublishMode,
     source: Option<SourceGuard<'a>>,
     staged: Option<tempfile::TempPath>,
-    edit_source: Option<&'a CadDocument>,
+    edit_source: Option<(&'a CadDocument, &'a std::collections::HashSet<acadrust::Handle>)>,
 }
 
 impl<'a> WritebackTransaction<'a> {
@@ -204,9 +206,18 @@ impl<'a> WritebackTransaction<'a> {
         self
     }
 
-    pub(crate) fn with_edit_source(mut self, original: Option<&'a CadDocument>) -> Self {
-        self.edit_source = original;
-        self
+    pub(crate) fn with_edit_source(
+        mut self,
+        original: Option<&'a CadDocument>,
+        labels: &'a std::collections::HashSet<acadrust::Handle>,
+    ) -> Result<Self, crate::CadError> {
+        if !labels.is_empty() && (!self.is_dwg || original.is_none() || self.source.is_none()) {
+            return Err(crate::CadError::lossy_write_refused(
+                "annotation labels require strict DWG storage",
+            ));
+        }
+        self.edit_source = original.map(|doc| (doc, labels));
+        Ok(self)
     }
 
     pub(crate) fn staged_path(&self) -> Option<&Path> {
@@ -293,9 +304,9 @@ impl<'a> WritebackTransaction<'a> {
     ) -> Result<(), crate::CadError> {
         let is_dwg = self.is_dwg;
         let storage = match (is_dwg, self.source, self.edit_source) {
-            (true, Some(src), Some(original)) => {
+            (true, Some(src), Some((original, labels))) => {
                 self.verify_source_invariant()?;
-                annotation_storage::prepare(src.path, original, doc)?
+                annotation_storage::prepare(src.path, original, doc, labels)?
             }
             _ => None,
         };

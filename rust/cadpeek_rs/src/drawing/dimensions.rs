@@ -623,6 +623,7 @@ pub(super) fn update(
             && !s.contains(['{', '}', '\\'])
     });
     let association = label_association(doc, h);
+    let annotated = literal.is_some() && crate::writeback::single_scale_label(doc, &src).is_some();
     if c.owner_handle
         != doc
             .block_records
@@ -631,6 +632,7 @@ pub(super) fn update(
             .handle
         || doc.layers.get(&c.layer).is_none_or(|l| l.is_locked())
         || ((c.xdictionary_handle.is_some() || !c.reactors.is_empty())
+            && !annotated
             && (literal.is_none() || association.is_none()))
         || d.base.normal != Vector3::UNIT_Z
         || d.first_point.z != 0.
@@ -665,10 +667,16 @@ pub(super) fn update(
             next.common_mut().raw_record = None;
             *doc.get_entity_mut(h).ok_or("lost dimension")? = next;
             batch.modified.insert(id);
+            if annotated {
+                batch.annotation_labels.insert(h);
+            }
             if let Some(assoc) = association {
                 batch.dimension_labels.insert((assoc, h));
             }
             return Ok(());
+        }
+        if annotated {
+            return Err("cannot identify annotated dimension label".into());
         }
         if association.is_some() {
             return Err("cannot identify associated dimension label".into());

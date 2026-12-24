@@ -85,6 +85,7 @@ pub(super) struct Batch {
     aliases: HashMap<String, Handle>,
     created: Vec<(usize, String, Option<String>, Handle)>,
     pub modified: HashSet<Handle>,
+    pub annotation_labels: HashSet<Handle>,
     pub dimension_labels: HashSet<(Handle, Handle)>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,

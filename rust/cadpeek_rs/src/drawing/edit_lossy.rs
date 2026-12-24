@@ -1101,7 +1101,7 @@ pub(crate) fn edit_extended_with_cached(
     let mut tx =
         writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
             .with_source(source, Some(version))
-            .with_edit_source((!req.allow_lossy).then_some(original));
+            .with_edit_source((!req.allow_lossy).then_some(original), &batch.annotation_labels)?;
     let allowed_invalid =
         collect_allowed_invalid_handles(original, &batch, req.allow_lossy, &mut degraded_reasons);
     let vctx = StageVerifyCtx {

@@ -101,9 +101,17 @@ fn replace_value(entity: &mut EntityType, text: String) -> Result<(), String> {
 }
 
 // A value replacement leaves every coordinate untouched, including elevation.
-fn text_target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
+fn text_target<'a>(
+    doc: &'a CadDocument,
+    h: Handle,
+    batch: &mut super::batch::Batch,
+) -> Result<&'a EntityType, String> {
     let e = doc.get_entity(h).ok_or("unknown edit target")?;
-    super::transforms::validate_owner(doc, e, false)?;
+    if matches!(e, EntityType::MText(_)) && crate::writeback::single_scale_label(doc, e).is_some() {
+        batch.annotation_labels.insert(h);
+    } else {
+        super::transforms::validate_owner(doc, e, false)?;
+    }
     Ok(e)
 }
 
@@ -507,7 +515,7 @@ pub(super) fn apply(
                     && color.is_none()
                     && linetype.is_none();
                 let mut e = if content_only {
-                    text_target(doc, h)?.clone()
+                    text_target(doc, h, batch)?.clone()
                 } else {
                     target(doc, h)?.clone()
                 };
