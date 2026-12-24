@@ -278,3 +278,6 @@ fn crossing_tracks_the_secondary_line_and_rejects_a_lost_intersection() {
         |&m| matches!(saved.get_entity(m),Some(EntityType::MText(t)) if t.value.ends_with("44"))
     ));
 }
+
+#[path = "assoc_cases/loops.rs"]
+mod loops;
