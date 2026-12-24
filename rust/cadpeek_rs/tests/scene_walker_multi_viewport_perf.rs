@@ -434,17 +434,22 @@ fn test_multi_viewport_sublinear_scaling_vs_single_viewport() {
     let doc_1vp = build_six_viewport_doc(3_000, &[2]);
     let doc_6vp = build_six_viewport_doc(3_000, &all_vps);
 
-    // Warm up once, then measure 1-VP vs 6-VP scene build.
-    let _ = scene_ir::build_normalized_scene(&doc_1vp, "Layout1", &[]).expect("warmup");
-    let t0 = Instant::now();
-    let s1 = scene_ir::build_normalized_scene(&doc_1vp, "Layout1", &[]).expect("1vp");
-    let dt1 = t0.elapsed().as_secs_f64().max(1e-6);
+    // The best of several alternating runs: one run of a few milliseconds is easily doubled by
+    // whatever else the machine does at that moment.
+    let build = |doc: &CadDocument| {
+        let start = Instant::now();
+        let scene = scene_ir::build_normalized_scene(doc, "Layout1", &[]).expect("build scene");
+        (start.elapsed().as_secs_f64(), scene.entities.len())
+    };
+    let (_, n1) = build(&doc_1vp);
+    let (_, n6) = build(&doc_6vp);
+    assert!(n6 > n1);
+    let (mut dt1, mut dt6) = (f64::INFINITY, f64::INFINITY);
+    for _ in 0..7 {
+        dt1 = dt1.min(build(&doc_1vp).0.max(1e-6));
+        dt6 = dt6.min(build(&doc_6vp).0);
+    }
 
-    let t1 = Instant::now();
-    let s6 = scene_ir::build_normalized_scene(&doc_6vp, "Layout1", &[]).expect("6vp");
-    let dt6 = t1.elapsed().as_secs_f64();
-
-    assert!(s6.entities.len() > s1.entities.len());
     // Without multi-VP spatial pruning + signature caching, 6 VPs would scale ~6.0x linearly.
     // With Layer 1 + Layer 2, 6 VPs must stay dramatically sublinear (< 4.0x, typically ~1.1-1.6x).
     let ratio = dt6 / dt1;
