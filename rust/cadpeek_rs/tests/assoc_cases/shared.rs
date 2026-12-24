@@ -129,3 +129,185 @@ fn conflicting_shared_corner_or_seed_crossing_aborts_both_rooms() {
         assert_eq!(raw, std::fs::read(&src).unwrap());
     }
 }
+
+fn along(h: Handle, others: &[Handle], dy: f64) -> Value {
+    let mut item = move_line(h, [0., dy]);
+    item["on_association"] = json!("reconnect");
+    item["continuation_handles"] = json!(others
+        .iter()
+        .map(|h| format!("{:X}", h.value()))
+        .collect::<Vec<_>>());
+    json!([item])
+}
+
+fn upper_edges(d: &CadDocument, rooms: [Handle; 2]) -> [Handle; 2] {
+    rooms.map(|h| {
+        let Some(EntityType::Hatch(fill))=d.get_entity(h) else {panic!()};
+        *fill.paths[0].boundary_handles.iter().find(|&&id| matches!(d.get_entity(id),Some(EntityType::Line(l)) if l.start.y>=80. && l.end.y>=80.)).unwrap()
+    })
+}
+
+#[test]
+fn tilted_witness_refusal_does_not_publish_either_room() {
+    let (d, _, rooms, _) = rooms(0.);
+    let [a, b] = upper_edges(&d, rooms);
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("rooms.dwg");
+    DwgWriter::write_to_file(&src, &d).unwrap();
+    let raw = std::fs::read(&src).unwrap();
+    for (h, other) in [(a, b), (b, a)] {
+        let out = t.path().join(format!("{}.dwg", h.value()));
+        let err = edit(&src, &out, along(h, &[other], -10.)).unwrap_err();
+        assert!(
+            err.contains("unsupported or stale dimension style"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), raw);
+    }
+}
+
+#[test]
+fn continuation_refuses_skew_duplicate_or_seed_crossing_before_publish() {
+    let t = tempfile::tempdir().unwrap();
+    for skew in [0., 20.] {
+        let (d, _, rooms, _) = rooms(skew);
+        let [a, b] = upper_edges(&d, rooms);
+        let src = t.path().join(format!("rooms{skew}.dwg"));
+        let out = t.path().join("reject.dwg");
+        DwgWriter::write_to_file(&src, &d).unwrap();
+        let raw = std::fs::read(&src).unwrap();
+        for op in [
+            along(a, &[a], -10.),
+            along(a, &[b], if skew == 0. { -50. } else { -10. }),
+        ] {
+            assert!(edit(&src, &out, op).is_err());
+            assert!(!out.exists());
+            assert_eq!(std::fs::read(&src).unwrap(), raw);
+        }
+    }
+}
+
+fn three_rooms() -> (CadDocument, [Handle; 3], [Handle; 4], [Handle; 3], Handle) {
+    let mut doc = CadDocument::new();
+    let walls = [0., 100., 200., 300.].map(|x| {
+        doc.add_entity(EntityType::Line(Line::from_coords(x, 0., 0., x, 80., 0.)))
+            .unwrap()
+    });
+    let mut tops = [walls[0]; 3];
+    let fills = [0usize, 1, 2].map(|i| {
+        let x = i as f64 * 100.;
+        let mut path = BoundaryPath::external();
+        for (k, (a, b, u, v)) in [
+            (x, 0., x + 100., 0.),
+            (x + 100., 0., x + 100., 80.),
+            (x + 100., 80., x, 80.),
+            (x, 80., x, 0.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let h = match k {
+                1 => walls[i + 1],
+                3 => walls[i],
+                _ => doc
+                    .add_entity(EntityType::Line(Line::from_coords(a, b, 0., u, v, 0.)))
+                    .unwrap(),
+            };
+            if k == 2 {
+                tops[i] = h;
+            }
+            path.boundary_handles.push(h);
+            path.add_edge(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(a, b),
+                end: Vector2::new(u, v),
+            }));
+        }
+        path.boundary_handles.rotate_left(i);
+        let refs = path.boundary_handles.clone();
+        let mut fill = Hatch::solid();
+        fill.is_associative = true;
+        fill.seed_points.push(Vector2::new(x + 50., 40.));
+        fill.paths.push(path);
+        let id = doc.add_entity(EntityType::Hatch(Box::new(fill))).unwrap();
+        for h in refs {
+            doc.get_entity_mut(h)
+                .unwrap()
+                .common_mut()
+                .reactors
+                .push(id);
+        }
+        id
+    });
+    let mut d = DimensionAligned::new(Vector3::new(200., 80., 0.), Vector3::new(300., 80., 0.));
+    d.set_offset(10.);
+    d.base.definition_point = d.definition_point;
+    d.base.actual_measurement = 100.;
+    let dim = doc
+        .add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(d))))
+        .unwrap();
+    doc.build_dimension_block(dim).unwrap();
+    doc.associate_dimension_point(dim, 0, tops[2], DimensionOsnap::End)
+        .unwrap();
+    doc.associate_dimension_point(dim, 1, tops[2], DimensionOsnap::Start)
+        .unwrap();
+    (doc, tops, walls, fills, dim)
+}
+
+#[test]
+fn three_rooms_resolve_once_in_either_order_and_restore() {
+    let (doc, [a, b, c], walls, fills, dim) = three_rooms();
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("original.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let raw = std::fs::read(&src).unwrap();
+    let rejected = t.path().join("rejected.dwg");
+    for others in [&[][..], &[b], &[c], &[b, c, b]] {
+        assert!(edit(&src, &rejected, along(a, others, -10.)).is_err());
+        assert!(!rejected.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), raw);
+    }
+    let mut results = Vec::new();
+    for (h, others) in [(a, [c, b]), (c, [a, b]), (b, [a, c])] {
+        let out = t.path().join(format!("{}.dwg", h.value()));
+        let result = edit(&src, &out, along(h, &others, -10.)).unwrap();
+        assert_eq!(result["impact"]["modified"].as_array().unwrap().len(), 11);
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        for wall in walls {
+            let Some(EntityType::Line(line)) = saved.get_entity(wall) else {
+                panic!()
+            };
+            assert_eq!((line.start.y, line.end.y), (0., 70.));
+        }
+        for id in fills {
+            let Some(EntityType::Hatch(fill)) = saved.get_entity(id) else {
+                panic!()
+            };
+            let BoundaryEdge::Line(edge) = &fill.paths[0].edges[2] else {
+                panic!()
+            };
+            assert_eq!((edge.start.y, edge.end.y), (70., 70.));
+        }
+        let Some(EntityType::Dimension(d)) = saved.get_entity(dim) else {
+            panic!()
+        };
+        let Dimension::Aligned(d) = d.as_ref() else {
+            panic!()
+        };
+        assert_eq!((d.first_point.y, d.second_point.y), (70., 70.));
+        assert_eq!(d.base.actual_measurement, 100.);
+        results.push(saved);
+        let back = t.path().join(format!("back{}.dwg", h.value()));
+        edit(&out, &back, along(h, &others, 10.)).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        for e in before.entities() {
+            assert_eq!(restored.get_entity(e.common().handle), Some(e));
+        }
+    }
+    for d in &results[1..] {
+        for e in results[0].entities() {
+            assert_eq!(d.get_entity(e.common().handle), Some(e));
+        }
+    }
+}

@@ -12,6 +12,8 @@ struct Movement {
     handle_hex: String,
     etype: String,
     delta: [f64; 2],
+    #[serde(default)]
+    continuation_handles: Vec<String>,
 }
 
 pub(in crate::drawing) fn apply(
@@ -37,16 +39,22 @@ pub(in crate::drawing) fn apply(
         return Err("reconnect requires a nonzero LINE move".into());
     }
     let target = handle(&m.handle_hex)?;
-    let owners = owning_hatches(doc, target)?;
+    let drivers = drivers(doc, target, &m.continuation_handles)?;
+    let owners: BTreeSet<_> = drivers.keys().copied().collect();
+    let mut connected = Connections::default();
     // Solve every loop against the same original LINEs. Each loop writes
     // only its own path until all proposals for shared endpoints agree.
     let mut proposals = BTreeMap::new();
-    for &id in &owners {
+    for (&id, &target) in &drivers {
+        crate::cache_version::check_cancelled().map_err(|e| e.to_string())?;
         let changes = hatch_loop::reconnect(doc, id, target, m.delta).map_err(|e| e.to_string())?;
         let mut local = BTreeSet::new();
         for (h, line) in changes {
             if !local.insert(h) || proposals.insert(h, line).is_some_and(|old| old != line) {
                 return Err("conflicting HATCH support positions".into());
+            }
+            if h != target && !m.continuation_handles.is_empty() {
+                connected.visit(doc, h, target)?;
             }
             batch.retired_links.insert((id, h), "HATCH boundary");
         }
@@ -54,6 +62,7 @@ pub(in crate::drawing) fn apply(
             return Err("expected the moved edge and its two neighbours".into());
         }
     }
+    connected.verify(target, &m.continuation_handles)?;
     let inputs: Vec<_> = proposals.keys().copied().collect();
     let mut links = Links::collect_incident(doc, &inputs)?;
     if links.hatches != owners {
@@ -73,13 +82,16 @@ pub(in crate::drawing) fn apply(
         batch.modified.insert(h);
         links.lines.push(h);
     }
-    for &id in &owners {
+    for (&id, &target) in &drivers {
         hatch_loop::verify_reconnected(doc, id, target).map_err(|e| e.to_string())?;
         batch.modified.insert(id);
     }
     let mut receipt = json!({"op":"move","on_association":"reconnect","handle_hex":hex(target),
         "delta":m.delta,"associations":owners.iter().copied().map(hex).collect::<Vec<_>>(),
         "changed_supports":links.lines.iter().copied().map(hex).collect::<Vec<_>>()});
+    if !m.continuation_handles.is_empty() {
+        receipt["continuation_handles"] = json!(m.continuation_handles);
+    }
     if !links.dimensions.is_empty() {
         receipt["dimension_associations"] = json!(links
             .dimensions
@@ -106,4 +118,90 @@ fn owning_hatches(doc: &CadDocument, target: Handle) -> Result<BTreeSet<Handle>,
         return Err("missing HATCH reactor".into());
     }
     Ok(hatches)
+}
+
+// A loop has one driving edge. Solve the full declared set against the same
+// source geometry, without searching for more lines by proximity.
+fn drivers(
+    doc: &CadDocument,
+    target: Handle,
+    others: &[String],
+) -> Result<BTreeMap<Handle, Handle>, String> {
+    use crate::drawing::geometry::coords;
+    use geo::{kernels::RobustKernel, Kernel, Orientation};
+    let mut result = BTreeMap::new();
+    for id in owning_hatches(doc, target)? {
+        result.insert(id, target);
+    }
+    if others.is_empty() {
+        return Ok(result);
+    }
+    let (_, base) = source(doc, target)?;
+    for key in others {
+        let h = handle(key)?;
+        let (_, line) = source(doc, h)?;
+        for p in [line.p0, line.p1] {
+            if RobustKernel::orient2d(
+                coords(base.p0).into(),
+                coords(base.p1).into(),
+                coords(p).into(),
+            ) != Orientation::Collinear
+            {
+                return Err("expected collinear HATCH continuation".into());
+            }
+        }
+        for id in owning_hatches(doc, h)? {
+            if result.insert(id, h).is_some() {
+                return Err("multiple driving edges for one HATCH".into());
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Default)]
+struct Connections {
+    walls: BTreeMap<Handle, Handle>,
+    neighbours: BTreeMap<Handle, BTreeSet<Handle>>,
+}
+
+impl Connections {
+    fn visit(&mut self, doc: &CadDocument, wall: Handle, driver: Handle) -> Result<(), String> {
+        let Some(other) = self.walls.insert(wall, driver) else {
+            return Ok(());
+        };
+        if other == driver {
+            return Ok(());
+        }
+        let (_, a) = source(doc, other)?;
+        let (_, b) = source(doc, driver)?;
+        let (_, side) = source(doc, wall)?;
+        let point =
+            crate::drawing::geometry::hit(a, b)?.ok_or("disconnected HATCH continuation")?;
+        if ![a.p0, a.p1].contains(&point)
+            || ![b.p0, b.p1].contains(&point)
+            || ![side.p0, side.p1].contains(&point)
+        {
+            return Err("expected an exact shared wall endpoint".into());
+        }
+        self.neighbours.entry(driver).or_default().insert(other);
+        self.neighbours.entry(other).or_default().insert(driver);
+        Ok(())
+    }
+
+    fn verify(&self, root: Handle, others: &[String]) -> Result<(), String> {
+        let mut seen = BTreeSet::from([root]);
+        let mut pending = vec![root];
+        while let Some(h) = pending.pop() {
+            for &next in self.neighbours.get(&h).into_iter().flatten() {
+                if seen.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+        if seen.len() != others.len() + 1 {
+            return Err("continuations must connect through shared HATCH supports".into());
+        }
+        Ok(())
+    }
 }

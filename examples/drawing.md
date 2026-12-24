@@ -206,11 +206,16 @@ before the next operation. No policy is inferred from coincident geometry.
   A common wall can drive multiple single-loop hatches. Each loop must
   independently give the shared LINE identical directed endpoints. All
   affected neighbours must belong exclusively to this set of hatches.
+  To extend the move across connected rooms, list the additional collinear
+  driving LINEs in `continuation_handles`, for example `["38","3B"]`.
+  Each loop must have exactly one driver. Consecutive drivers must meet
+  at an exact endpoint of a shared wall. The list may be unordered.
+  An incomplete or disconnected chain prevents publication.
   Conflicting endpoints, an ARC adjacent to the target, ambiguous corners,
   seed crossings, reversed edges, open paths and self-intersections abort
   the transaction.
 
-  Direct endpoint associations on the three LINEs are resolved together.
+  Direct endpoint associations on all changed LINEs are resolved together.
   A linear or aligned dimension can refer to two of those LINEs. Its
   measurement and display block update once using both final endpoints.
   A dimension attached only to a fixed endpoint keeps its display.
