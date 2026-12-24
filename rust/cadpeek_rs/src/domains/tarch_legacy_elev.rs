@@ -12,6 +12,7 @@
 
 use crate::domains::tarch::normalize_tarch_label_text;
 use crate::domains::tarch_binary::TchBitReader;
+use crate::domains::tarch_legacy_mleader::{skip_tdb_after_46, LEGACY_TAG_08, TDB_AFTER_46_TAG};
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
@@ -46,6 +47,7 @@ pub struct TchLegacyElevation {
     pub position: [f64; 2],
     pub object_scale: f64,
     pub paper_height: Option<f64>,
+    pub rotation_rad: Option<f64>,
     pub flags: u32,
     pub label: Option<String>,
 }
@@ -119,6 +121,7 @@ pub fn read_t6_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElev
         position: [x, y],
         object_scale,
         paper_height: Some(paper_height),
+        rotation_rad: None,
         flags: flags as u32,
         label,
     })
@@ -176,6 +179,7 @@ fn read_t8_elev_tail(
         position: [x, y],
         object_scale,
         paper_height: Some(paper_height),
+        rotation_rad: None,
         flags,
         label,
     })
@@ -206,6 +210,7 @@ pub fn read_t5_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElev
         position: [x, y],
         object_scale,
         paper_height: None,
+        rotation_rad: None,
         flags,
         label,
     })
@@ -267,6 +272,35 @@ pub fn read_tag06_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyE
     read_t8_elev_tail(&mut r, object_scale, flags)
 }
 
+/// Decode an `AC1018` `tag == 0x08` `TCH_ELEVATION` record carrying `rot_rad`, `slot == 0x04`
+/// properties, a `0x46`-prefixed `TDBXDATAMAP`, a GUID `TV`, and `post == 0x03`.
+pub fn read_tag08_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
+    let (mut r, tag, object_scale) =
+        crate::domains::tarch_legacy_mleader::open_after_scale(raw, payload_start)?;
+    if tag != LEGACY_TAG_08 {
+        return None;
+    }
+    let (rot_rad, _) = r.read_bit_double_strict()?;
+    if !rot_rad.is_finite() || r.read_bits(4)? != 0 {
+        return None;
+    }
+    if r.read_bits(8)? != T8_ELEV_PROP_SLOT {
+        return None;
+    }
+    let (_vt, flags) = read_t8_elev_prop_header(&mut r)?;
+    if r.read_bits(8)? != TDB_AFTER_46_TAG {
+        return None;
+    }
+    skip_tdb_after_46(&mut r)?;
+    let _guid = read_gb18030_optional_tv(&mut r)?;
+    if r.read_bits(8)? != TAG06_POST_BYTE {
+        return None;
+    }
+    let mut elev = read_t8_elev_tail(&mut r, object_scale, flags)?;
+    elev.rotation_rad = (rot_rad.is_finite() && rot_rad != 0.0).then_some(rot_rad);
+    Some(elev)
+}
+
 fn elev_to_decoded(
     dxf_name: &str,
     elev: TchLegacyElevation,
@@ -298,7 +332,7 @@ fn elev_to_decoded(
         width: None,
         height,
         thickness: None,
-        rotation_deg: None,
+        rotation_deg: elev.rotation_rad.map(f64::to_degrees).filter(|d| d.is_finite()),
         label: elev.label,
         properties,
         text_items: Vec::new(),
@@ -311,6 +345,7 @@ fn elev_to_decoded(
         object_scale_source: Some("inline_object_scale".to_string()),
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     })
 }
@@ -338,9 +373,11 @@ pub fn decode_legacy_elevation(
                 elev_to_decoded(dxf_name, elev, "tch_ac1018_t6_elevation")
             } else if let Some(elev) = read_t8_elevation(raw, payload_start) {
                 elev_to_decoded(dxf_name, elev, "tch_ac1018_t8_elevation")
-            } else {
-                let elev = read_tag06_elevation(raw, payload_start)?;
+            } else if let Some(elev) = read_tag06_elevation(raw, payload_start) {
                 elev_to_decoded(dxf_name, elev, "tch_ac1018_tag06_elevation")
+            } else {
+                let elev = read_tag08_elevation(raw, payload_start)?;
+                elev_to_decoded(dxf_name, elev, "tch_ac1018_tag08_elevation")
             }
         }
         _ => None,
@@ -627,5 +664,73 @@ mod tests {
         assert_eq!(dec_06.label.as_deref(), Some("-5.900"));
         assert!(read_tag06_elevation(&build_tag06(0x04), ps).is_none());
         assert!(decode_legacy_elevation("TCH_ELEVATION", &build_tag06(0x03), ps, DxfVersion::AC1021).is_none());
+    }
+
+    #[test]
+    fn decodes_tag08_elevation_with_rotation_and_non_empty_tdb() {
+        let ps = 8i64;
+        let build_tag08 = |rot_rad: f64, pad4: u64, post: u8| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_08 as u8);
+            w.push_bit_double(100.0);
+            w.push_bit_double(rot_rad);
+            w.push_bits(pad4, 4);
+            w.push_u8(T8_ELEV_PROP_SLOT as u8);
+            w.push_bits(1, 6);
+            w.push_tv(b"k\0");
+            w.push_bit_short(0);
+            w.push_bit_short(0);
+            w.push_bits(0x46, 7);
+            w.push_u8(TDB_AFTER_46_TAG as u8);
+            w.push_bits(0b01, 2);
+            for &b in TDB_BEGIN_Z {
+                w.push_u8(b);
+            }
+            w.push_tv(b"T20s1\0");
+            w.push_bits(0x108, 10);
+            w.push_tv(b"meta\0");
+            w.push_tv(TDB_END_Z);
+            w.push_tv(b"{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\0");
+            w.push_u8(post);
+            w.push_bit_double(3.5);
+            w.push_bit_double(0.0);
+            w.push_bits(0, 26);
+            w.push_raw_double(12_345.5);
+            w.push_raw_double(67_890.25);
+            w.push_tv(b"3.600\0");
+            w.into_bytes()
+        };
+        let dec_rot = decode_legacy_elevation(
+            "TCH_ELEVATION",
+            &build_tag08(std::f64::consts::FRAC_PI_2, 0, TAG06_POST_BYTE as u8),
+            ps,
+            DxfVersion::AC1018,
+        )
+        .expect("tag08 rotated elev");
+        assert_eq!(dec_rot.decoded_from, "tch_ac1018_tag08_elevation");
+        assert_eq!(dec_rot.rotation_deg, Some(90.0));
+        assert_eq!(dec_rot.center, Some([12_345.5, 67_890.25]));
+        assert_eq!(dec_rot.height, Some(350.0));
+        assert_eq!(dec_rot.label.as_deref(), Some("3.600"));
+
+        let dec_zero = decode_legacy_elevation(
+            "TCH_ELEVATION",
+            &build_tag08(0.0, 0, TAG06_POST_BYTE as u8),
+            ps,
+            DxfVersion::AC1018,
+        )
+        .expect("tag08 zero-rot elev");
+        assert_eq!(dec_zero.rotation_deg, None);
+
+        assert!(read_tag08_elevation(&build_tag08(0.0, 1, TAG06_POST_BYTE as u8), ps).is_none());
+        assert!(read_tag08_elevation(&build_tag08(0.0, 0, 0x04), ps).is_none());
+        assert!(decode_legacy_elevation(
+            "TCH_ELEVATION",
+            &build_tag08(0.0, 0, TAG06_POST_BYTE as u8),
+            ps,
+            DxfVersion::AC1021
+        )
+        .is_none());
     }
 }

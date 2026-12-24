@@ -557,11 +557,28 @@ pub fn decode_legacy_mleader_or_axis(
         dec.start = Some(ax.start);
         dec.end = Some(ax.end);
         dec.center = Some(ax.start);
+        let dx = ax.end[0] - ax.start[0];
+        let dy = ax.end[1] - ax.start[1];
+        let len = dx.hypot(dy);
+        if len.is_finite() && len > 0.0 {
+            let dir = (-dy).atan2(-dx);
+            if dir.is_finite() {
+                dec.direction_rad = Some(dir);
+            }
+        }
         dec.label = ax.labels.first().filter(|s| !s.is_empty()).cloned();
         dec.text_items = ax.labels;
         dec.measurements = ax.spacings;
         dec.object_scale = Some(ax.object_scale);
         dec.object_scale_source = Some("inline_object_scale".to_string());
+        dec.properties.insert(
+            "bubble_radius".to_string(),
+            Some(format!("{:.3}", 4.0 * ax.object_scale)),
+        );
+        dec.properties.insert(
+            "axis_ray_end".to_string(),
+            Some(format!("{:.3},{:.3}", ax.end[0], ax.end[1])),
+        );
         if ax.strings_external {
             dec.properties
                 .insert("strings_in_ac1021_stream".to_string(), Some("true".to_string()));
@@ -727,6 +744,15 @@ mod tests {
         assert_eq!(ax.decoded_from, "tch_ac1018_t8_axis_label");
         assert_eq!(ax.text_items, vec!["1"]);
         assert_eq!(ax.measurements, vec![9_000.0]);
+        assert_eq!(ax.direction_rad, Some(-std::f64::consts::FRAC_PI_2));
+        assert_eq!(
+            ax.properties.get("bubble_radius").and_then(|v| v.as_deref()),
+            Some("400.000")
+        );
+        assert_eq!(
+            ax.properties.get("axis_ray_end").and_then(|v| v.as_deref()),
+            Some("100.000,5000.000")
+        );
 
         let mut w5 = BitWriter::new();
         w5.push_u8(0);

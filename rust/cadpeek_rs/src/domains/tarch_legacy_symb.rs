@@ -3,20 +3,21 @@
 //!
 //! Strictly anchored at precomputed `payload_start = common_payload_start(raw, handle_bits, version)`
 //! (`O(1)` time, zero bit-scans, zero heuristics) and verified against paired `_t3.dwg` ground truth:
-//! - `TCH_RUPTURE` (`AC1015` `0x05`; `AC1018` `0x02 | 0x03 | 0x05 | 0x06`; `AC1021` `0x05`):
+//! - `TCH_RUPTURE` (`AC1015` `0x05`; `AC1018` `0x02 | 0x03 | 0x05 | 0x06 | 0x08`; `AC1021` `0x05`):
 //!   - `tag == 0x02`: 4 raw LE `f64` `(x0, y0, x1, y1)` at `ps + 82`.
 //!   - `tag == 0x03`: 4 raw LE `f64` `(x0, y0, x1, y1)` at `ps + 84`.
 //!   - `tag == 0x05`: `slot == 0x08` at `ps + 80`, 4 raw LE `f64` at `ps + 94`.
 //!   - `tag == 0x06`: empty `TDBXDATAMAP` markers at `ps + 80`, `u8 == 0x01`, 4 raw LE `f64`.
+//!   - `tag == 0x08`: `fl6 == 0x20`, `read_tdb_map(0)`, GUID `TV`, `u8 == 0x01`, 4 raw LE `f64`.
 //! - `TCH_INDEXPOINTER` (`AC1018`, `tag == 0x03`, `414/414`):
 //!   - `ps + 74` 6-bit branch (`0b100000` -> `+82`; `0b001000` -> `BD datum` at `+80`),
 //!     `BD d1`, `BD paper_height`, `BD d3`, `16b flags`, two raw LE 2D points `(p1, p2)`,
 //!     `BD paper_radius`, `BD angle_rad`, `BD offset`, and GB18030 `TV` `(detail_no, sheet_no)`.
-//! - `TCH_COORD` (`AC1018` `0x05 | 0x06`; `AC1021` `0x05`, `334/334`):
+//! - `TCH_COORD` (`AC1018` `0x02 | 0x05 | 0x06 | 0x08`; `AC1021` `0x05`, `497/497`):
 //!   - `tag == 0x05`: `slot == 0x08` at `ps + 80`, `6b flags`.
 //!   - `tag == 0x06`: empty `TDBXDATAMAP` markers at `ps + 80`, `u8 == 0x03`.
 //!   - Body: `BD paper_height`, `BD d3`, `26b sym_flags`, `u8 justify ∈ 0..=3`,
-//!     3 raw LE 2D points `(anchor, elbow, label_pt)`.
+//!     `(p0=anchor, p1=WCS survey coord [Y, X], p2=label_pt)` (`tag == 0x02` omits `p2`).
 
 use crate::domains::tarch::normalize_tarch_label_text;
 use crate::domains::tarch_binary::TchBitReader;
@@ -152,6 +153,7 @@ pub(crate) fn empty_tarch_entity(
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     }
 }
@@ -160,7 +162,7 @@ fn empty_symbol(dxf_name: &str, decoded_from: &'static str) -> TarchDecodedEntit
     empty_tarch_entity(dxf_name, TarchEntityKind::Symbol, decoded_from)
 }
 
-/// Decode a legacy `TCH_RUPTURE` breakline segment (`tag ∈ {0x02, 0x03, 0x05, 0x06}`)
+/// Decode a legacy `TCH_RUPTURE` breakline segment (`tag ∈ {0x02, 0x03, 0x05, 0x06, 0x08}`)
 /// advancing sequentially after `object_scale: BD` so `object_scale == 1.0` (2-bit `BD`) aligns.
 pub fn read_legacy_rupture(raw: &[u8], payload_start: i64) -> Option<(TchLegacyRupture, u64)> {
     let (mut hr, tag, object_scale) = open_after_scale(raw, payload_start)?;
@@ -182,6 +184,17 @@ pub fn read_legacy_rupture(raw: &[u8], payload_start: i64) -> Option<(TchLegacyR
                 return None;
             }
             tr.position
+        }
+        LEGACY_TAG_08 => {
+            if hr.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
+                return None;
+            }
+            let _tdb = crate::domains::tarch_legacy_mep::read_tdb_map(&mut hr, 0)?;
+            let _guid = read_gb18030_optional_tv(&mut hr)?;
+            if hr.read_bits(8)? != RUPTURE_TAG06_POST {
+                return None;
+            }
+            hr.position
         }
         _ => return None,
     };
@@ -409,6 +422,7 @@ fn rupture_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
         (DxfVersion::AC1018, LEGACY_TAG_T6) => Some("tch_ac1018_t6_rupture"),
         (DxfVersion::AC1018, LEGACY_TAG_T8) => Some("tch_ac1018_t8_rupture"),
         (DxfVersion::AC1018, LEGACY_TAG_06) => Some("tch_ac1018_tag06_rupture"),
+        (DxfVersion::AC1018, LEGACY_TAG_08) => Some("tch_ac1018_tag08_rupture"),
         (DxfVersion::AC1021, LEGACY_TAG_T8) => Some("tch_ac1021_t8_rupture"),
         _ => None,
     }
@@ -492,20 +506,27 @@ pub fn decode_legacy_symbol(
         if !(model_height.is_finite() && model_height > 0.0 && model_height < MAX_MODEL_HEIGHT) {
             return None;
         }
+        let [p0, p1, p2] = coord.points;
         let mut dec = empty_symbol(dxf_name, source);
-        dec.start = Some(coord.points[0]);
-        dec.end = Some(coord.points[2]);
-        dec.center = Some(coord.points[0]);
-        dec.points = if tag == LEGACY_TAG_T5 {
-            dec.properties
-                .insert("p0_p1_semantics".to_string(), Some("unverified".to_string()));
-            coord.points[..2].to_vec()
+        dec.start = Some(p0);
+        dec.center = Some(p0);
+        if tag == LEGACY_TAG_T5 {
+            dec.end = None;
+            dec.points = Vec::new();
         } else {
-            coord.points.to_vec()
-        };
+            dec.end = Some(p2);
+            dec.points = vec![p0, p2];
+            dec.properties
+                .insert("label_pt".to_string(), Some(format!("{:.3},{:.3}", p2[0], p2[1])));
+        }
+        dec.label = Some(format!("X={:.3}\nY={:.3}", p1[1], p1[0]));
         dec.height = Some(model_height);
         dec.object_scale = Some(coord.object_scale);
         dec.object_scale_source = Some("inline_object_scale".to_string());
+        dec.properties
+            .insert("survey_x".to_string(), Some(format!("{:.3}", p1[1])));
+        dec.properties
+            .insert("survey_y".to_string(), Some(format!("{:.3}", p1[0])));
         dec.properties
             .insert("justify".to_string(), Some(coord.justify.to_string()));
         return Some(dec);
@@ -682,10 +703,88 @@ mod tests {
         let dc5 = decode_legacy_symbol("TCH_COORD", &build_coord(LEGACY_TAG_T8, 1), ps, DxfVersion::AC1021)
             .expect("ac1021 coord");
         assert_eq!(dc5.decoded_from, "tch_ac1021_t8_coord");
-        assert_eq!(dc5.points.len(), 3);
+        // p1 holds WCS survey coordinates [Y, X] and must NOT appear in geometry points.
+        assert_eq!(
+            dc5.points,
+            vec![[532_931.935, 4_188_023.704], [532_927.67, 4_188_033.334]]
+        );
+        assert_eq!(dc5.end, Some([532_927.67, 4_188_033.334]));
+        assert_eq!(
+            dc5.label.as_deref(),
+            Some("X=4188023.704\nY=532931.935")
+        );
+        assert_eq!(
+            dc5.properties.get("survey_x").and_then(|v| v.as_deref()),
+            Some("4188023.704")
+        );
+        assert_eq!(
+            dc5.properties.get("survey_y").and_then(|v| v.as_deref()),
+            Some("532931.935")
+        );
+        assert_eq!(
+            dc5.properties.get("label_pt").and_then(|v| v.as_deref()),
+            Some("532927.670,4188033.334")
+        );
         let dc6 = decode_legacy_symbol("TCH_COORD", &build_coord(LEGACY_TAG_06, 0), ps, DxfVersion::AC1018)
             .expect("tag06 coord");
         assert_eq!(dc6.decoded_from, "tch_ac1018_tag06_coord");
         assert!(read_legacy_coord(&build_coord(LEGACY_TAG_T8, 9), ps).is_none());
+
+        // TCH_COORD tag == 0x02 carries only (p0, p1) with no elbow/label point.
+        let mut wc2 = BitWriter::new();
+        wc2.push_zeros(ps as usize);
+        wc2.push_u8(LEGACY_TAG_T5 as u8);
+        wc2.push_bit_double(100.0);
+        wc2.push_u8(T5_HEADER_BYTE as u8);
+        wc2.push_bit_double(3.5);
+        wc2.push_u8(COORD_T5_F1 as u8);
+        wc2.push_u8(COORD_T5_F2 as u8);
+        wc2.push_u8(2);
+        for v in [10.0, 20.0, 123_456.789, 4_567_890.123] {
+            wc2.push_raw_double(v);
+        }
+        let dc2 = decode_legacy_symbol("TCH_COORD", &wc2.into_bytes(), ps, DxfVersion::AC1018)
+            .expect("t5 coord");
+        assert_eq!(dc2.decoded_from, "tch_ac1018_t5_coord");
+        assert_eq!(dc2.start, Some([10.0, 20.0]));
+        assert_eq!(dc2.end, None);
+        assert!(dc2.points.is_empty());
+        assert_eq!(
+            dc2.label.as_deref(),
+            Some("X=4567890.123\nY=123456.789")
+        );
+        assert!(!dc2.properties.contains_key("label_pt"));
+
+        // TCH_RUPTURE tag == 0x08 with non-empty TDBXDATAMAP and GUID.
+        let build_rup08 = |post: u8| -> Vec<u8> {
+            let mut wr = BitWriter::new();
+            wr.push_zeros(ps as usize);
+            wr.push_u8(LEGACY_TAG_08 as u8);
+            wr.push_bit_double(100.0);
+            wr.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            wr.push_bits(0x02, 6);
+            wr.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
+            wr.push_tv(b"K\0");
+            wr.push_bit_short(0x08);
+            wr.push_tv(b"V\0");
+            wr.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
+            wr.push_tv(b"{fedcba98-7654-3210-fedc-ba9876543210}\0");
+            wr.push_u8(post);
+            for v in [100.0, 200.0, 900.0, 200.0] {
+                wr.push_raw_double(v);
+            }
+            wr.into_bytes()
+        };
+        let dr8 = decode_legacy_symbol(
+            "TCH_RUPTURE",
+            &build_rup08(RUPTURE_TAG06_POST as u8),
+            ps,
+            DxfVersion::AC1018,
+        )
+        .expect("tag08 rupture");
+        assert_eq!(dr8.decoded_from, "tch_ac1018_tag08_rupture");
+        assert_eq!(dr8.start, Some([100.0, 200.0]));
+        assert_eq!(dr8.end, Some([900.0, 200.0]));
+        assert!(read_legacy_rupture(&build_rup08(0x03), ps).is_none());
     }
 }

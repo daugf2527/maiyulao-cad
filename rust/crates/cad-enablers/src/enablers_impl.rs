@@ -748,6 +748,60 @@ pub fn decode_document_custom_entities(
     )
 }
 
+/// Default cap on custom entities deeply decoded into full raw views (bounds memory/CPU).
+/// Entities beyond this cap are still counted by enabler match without full payload decoding.
+pub const DEFAULT_MAX_ENABLER_ENTITIES: usize = 20_000;
+/// Default cap on sample records retained in `DocumentEnablersReport::{samples, unmatched_samples}`.
+pub const DEFAULT_MAX_ENABLER_SAMPLES: usize = 16;
+
+fn count_overflow_custom_entity(
+    doc: &CadDocument,
+    ent: &EntityType,
+    reg: &EnablerRegistry,
+    counts: &mut (BTreeMap<String, usize>, usize),
+) {
+    let has_od = !doc.object_data(ent.common().handle).is_empty();
+    let lookup_names = match ent {
+        EntityType::Extended(ex) => match &ex.data {
+            ExtendedEntityData::Arch(data) => {
+                Some((data.dxf_name.as_str(), data.cpp_class_name.as_str()))
+            }
+            ExtendedEntityData::Proxy(p) => {
+                let dxf_name = if !p.dxf_subclass.trim().is_empty() {
+                    p.dxf_subclass.trim()
+                } else {
+                    "ACAD_PROXY_ENTITY"
+                };
+                Some((dxf_name, dxf_name))
+            }
+            ExtendedEntityData::RegisteredClass(r) => {
+                let dxf_name = if !r.dxf_name.trim().is_empty() {
+                    r.dxf_name.trim()
+                } else {
+                    r.cpp_class_name.trim()
+                };
+                if dxf_name.is_empty() && !has_od {
+                    None
+                } else if dxf_name.is_empty() {
+                    Some(("ADE_OBJECTDATA", r.cpp_class_name.as_str()))
+                } else {
+                    Some((dxf_name, r.cpp_class_name.as_str()))
+                }
+            }
+            _ => has_od.then_some(("ADE_OBJECTDATA", "AcMapObjectData")),
+        },
+        EntityType::Unknown(u) => Some((u.dxf_name.as_str(), u.dxf_name.as_str())),
+        _ => has_od.then_some(("ADE_OBJECTDATA", "AcMapObjectData")),
+    };
+    if let Some((dxf_name, cpp_name)) = lookup_names {
+        if let Some(enabler) = reg.lookup(dxf_name, cpp_name) {
+            *counts.0.entry(enabler.id().to_string()).or_insert(0) += 1;
+        } else {
+            counts.1 += 1;
+        }
+    }
+}
+
 /// Decode all vertical custom entities in `doc` using a caller-supplied [`EnablerRegistry`]
 /// so production hosts can inject domain-complete enabler implementations (single registry truth).
 pub fn decode_document_custom_entities_with_registry(
@@ -764,11 +818,13 @@ pub fn decode_document_custom_entities_with_registry(
     let mut raw_views: Vec<CustomEntityRawView> = Vec::new();
     let mut sources: Vec<&'static str> = Vec::new();
     let mut map3d_sidecars: Vec<Option<Value>> = Vec::new();
+    let mut overflow = (BTreeMap::<String, usize>::new(), 0usize);
     let mut truncated = false;
     for ent in doc.entities() {
         if raw_views.len() >= max_entities {
             truncated = true;
-            break;
+            count_overflow_custom_entity(doc, ent, reg, &mut overflow);
+            continue;
         }
         let h_val = ent.common().handle.value();
         let layer = ent.common().layer.clone();
@@ -1148,6 +1204,8 @@ pub fn decode_document_custom_entities_with_registry(
             }
         }
     }
+    overflow.0.into_iter().for_each(|(k, v)| *by_enabler.entry(k).or_insert(0) += v);
+    unmatched_total += overflow.1;
     let matched_total = by_enabler.values().sum();
     DocumentEnablersReport {
         matched_total,
@@ -1452,5 +1510,30 @@ mod tests {
             "warnings={:?}",
             rec.output.warnings
         );
+    }
+
+    #[test]
+    fn test_decode_cap_counts_all_entities_while_bounding_samples() {
+        use acadrust::entities::UnknownEntity;
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_WALL")))
+            .unwrap();
+        doc.add_entity(EntityType::Unknown(UnknownEntity::new("CUSTOM_FOO")))
+            .unwrap();
+        for _ in 0..4 {
+            doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_WALL")))
+                .unwrap();
+        }
+        for _ in 0..2 {
+            doc.add_entity(EntityType::Unknown(UnknownEntity::new("CUSTOM_FOO")))
+                .unwrap();
+        }
+        let rep = decode_document_custom_entities(&doc, &HashMap::new(), 2, 1);
+        assert!(rep.truncated);
+        assert_eq!(rep.matched_total, 5);
+        assert_eq!(rep.by_enabler.get("enabler-tarch"), Some(&5));
+        assert_eq!(rep.unmatched_total, 3);
+        assert_eq!(rep.samples.len(), 1);
+        assert_eq!(rep.unmatched_samples.len(), 1);
     }
 }

@@ -90,8 +90,9 @@ pub(crate) fn extract_table_entity(
                 if let Some(be) = doc.get_entity(bh) {
                     match be {
                         EntityType::MText(m) => {
+                            let sfont = ctx.primary_decode_font(&m.style);
                             let s = decode_ctx
-                                .strip_mtext(&m.value, "")
+                                .strip_mtext(&m.value, sfont)
                                 .replace('\n', " ")
                                 .trim()
                                 .to_string();
@@ -105,7 +106,8 @@ pub(crate) fn extract_table_entity(
                             }
                         }
                         EntityType::Text(t) => {
-                            let s = decode_ctx.decode_text(&t.value, "").trim().to_string();
+                            let sfont = ctx.primary_decode_font(&t.style);
+                            let s = decode_ctx.decode_text(&t.value, sfont).trim().to_string();
                             if !s.is_empty() {
                                 let (wx, wy) = mat.apply(
                                     tb.insertion_point.x + t.insertion_point.x,

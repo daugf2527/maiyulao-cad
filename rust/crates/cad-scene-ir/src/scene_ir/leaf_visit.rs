@@ -341,7 +341,7 @@ impl<'a> BuildCtx<'a> {
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, t.normal, t.rotation);
         let h = (t.height.abs() * leaf.mat.scale_est()).max(0.0);
-        let bbox = crate::text_visual_corners_2d(t, &self.decode_ctx)
+        let bbox = crate::text_visual_corners_2d_with_font(t, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
                     .into_iter()
@@ -396,7 +396,7 @@ impl<'a> BuildCtx<'a> {
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, m.normal, m.rotation);
         let h = (m.height.abs() * leaf.mat.scale_est()).max(0.0);
         let _ = AttachmentPoint::MiddleCenter;
-        let bbox = crate::mtext_visual_corners_2d(m, &self.decode_ctx)
+        let bbox = crate::mtext_visual_corners_2d_with_font(m, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
                     .into_iter()
@@ -454,7 +454,7 @@ impl<'a> BuildCtx<'a> {
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, att.normal, att.rotation);
         let h = (att.height.abs() * leaf.mat.scale_est()).max(0.0);
-        let bbox = crate::attrib_visual_corners_2d(att, &self.decode_ctx)
+        let bbox = crate::attrib_visual_corners_2d_with_font(att, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
                     .into_iter()
@@ -848,16 +848,22 @@ impl<'a> BuildCtx<'a> {
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
         // Dual-track contract matching `normalize.rs`: prefer real non-placeholder AcGi
-        // proxy graphics first; fall back to deterministic custom decoders only when no
-        // real proxy graphics were emitted; emit placeholder extent bounds strictly last.
+        // proxy graphics independently per channel (strokes vs texts) so partial proxy
+        // polylines never suppress decoded custom texts and real strokes are never doubled.
         let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &self.decode_ctx);
-        if let Some(p) = pf.as_ref() {
-            if let Some(bbox) = self.visit_proxy_real_graphics(p, &leaf) {
-                return Some(bbox);
-            }
-        }
-        if let Some(bbox) = self.visit_decoded_custom_entity(e, &leaf) {
-            return Some(bbox);
+        let proxy_res = pf
+            .as_ref()
+            .map(|p| self.visit_proxy_real_graphics(p, &leaf))
+            .unwrap_or_default();
+        let dec_bbox = self.visit_decoded_custom_entity(
+            e,
+            &leaf,
+            proxy_res.emitted_strokes,
+            proxy_res.emitted_texts,
+        );
+        let merged = merge_bbox_opt(proxy_res.bbox, dec_bbox);
+        if merged.is_some() {
+            return merged;
         }
         self.visit_proxy_extent(pf.as_ref()?, leaf)
     }
@@ -866,248 +872,160 @@ impl<'a> BuildCtx<'a> {
         &mut self,
         e: &EntityType,
         leaf: &LeafVisitCtx<'_>,
+        skip_strokes: bool,
+        skip_texts: bool,
     ) -> Option<[f64; 4]> {
         let dec =
             crate::protocol::decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale)?;
-        if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
-            if let (Some(center), Some(txt)) = (dec.center, dec.label.clone()) {
-                if !txt.trim().is_empty() {
-                    if let Some(base_h) = dec.height.filter(|v| v.is_finite() && *v > 0.0) {
-                        let (wx, wy) = leaf.mat.apply(center[0], center[1]);
-                        let scale_est = leaf.mat.scale_est().max(1e-9);
-                        let is_paper = !leaf.space.eq_ignore_ascii_case("Model");
-                        let applied = dec.object_scale.filter(|s| s.is_finite() && *s > 0.0);
-                        let h = if is_paper
-                            && !leaf.block_path.is_empty()
-                            && dec.object_scale_source.as_deref() == Some("default_scale")
-                        {
-                            applied
-                                .filter(|&s| s > 1.0)
-                                .map_or(base_h * scale_est, |s| (base_h / s) * scale_est)
-                        } else if is_paper
-                            && leaf.block_path.is_empty()
-                            && dec.object_scale_source.as_deref() == Some("dim_scale")
-                        {
-                            applied.map_or(base_h * scale_est, |s| base_h / s)
-                        } else {
-                            base_h * scale_est
-                        };
-                        // Multi-line callouts stay a single scene row — splitting them would break
-                        // inspect/query pagination parity and handle-based source lookups.
-                        let lines: Vec<&str> = txt.split('\n').collect();
-                        let line_step = h * 1.5;
-                        let w = lines
-                            .iter()
-                            .map(|line| cad_kernel::estimate_cad_text_width(line, h.max(1e-12), 0.85))
-                            .fold(0.0f64, f64::max);
-                        // Keep empty-line spacing matching the render pass.
-                        let last_line_idx = lines
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, l)| !l.trim().is_empty())
-                            .map(|(i, _)| i)
-                            .max()
-                            .unwrap_or(0);
-                        let bottom = wy - last_line_idx as f64 * line_step;
-                        let bbox = [wx, bottom, wx + w.max(h * 0.5), wy + h.max(1e-12)];
-                        // Test visibility against every line anchor for partial XCLIP coverage.
-                        let anchors: Vec<[f64; 2]> = lines
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, l)| !l.trim().is_empty())
-                            .map(|(i, _)| [wx, wy - i as f64 * line_step])
-                            .collect();
-                        let rot_deg = cad_kernel::mat2d::effective_text_rotation_rad(
-                            &leaf.mat,
-                            1.0,
-                            dec.rotation_deg.unwrap_or(0.0).to_radians(),
-                        )
-                        .to_degrees();
-                        self.push_entity(
-                            SceneEntity {
-                                representation: Representation::TextAnchor,
-                                handle: leaf.handle,
-                                handle_hex: leaf.handle_hex.clone(),
-                                etype: dec.dxf_class.clone(),
-                                layer: leaf.layer.clone(),
-                                space: leaf.space.to_string(),
-                                block_path: Arc::clone(leaf.block_path),
-                                bbox,
-                                text: Some(txt),
-                                points: anchors,
-                                length: 0.0,
-                                area: 0.0,
-                                closed: false,
-                                height: h,
-                                rotation_deg: rot_deg,
-                                custom_decoded_text: true,
-                                ..Default::default()
-                            },
-                            leaf.clips,
-                        );
-                        return Some(bbox);
-                    }
-                }
-            }
+        let is_paper = !leaf.space.eq_ignore_ascii_case("Model");
+        let mut renderable = dec.renderable(self.doc.header.dim_scale, is_paper);
+        if renderable.strokes.is_empty() && renderable.texts.is_empty() {
+            renderable = fallback_decoded_renderable(
+                &dec,
+                self.doc.header.dim_scale,
+                leaf,
+            );
         }
-        if let Some(chain) = dec.dimension_chain() {
+        self.emit_decoded_renderable(&dec, renderable, leaf, (skip_strokes, skip_texts))
+    }
+
+    fn emit_decoded_renderable(
+        &mut self,
+        dec: &crate::protocol::TarchDecodedEntity,
+        renderable: crate::protocol::DecodedCustomRenderable,
+        leaf: &LeafVisitCtx<'_>,
+        skip: (bool, bool),
+    ) -> Option<[f64; 4]> {
+        let (skip_strokes, skip_texts) = skip;
+        let has_texts = !renderable.texts.is_empty();
+        let mut merged_bbox: Option<[f64; 4]> = None;
+        if !skip_strokes && !renderable.strokes.is_empty() {
             let mut all_pts: Vec<[f64; 2]> = Vec::new();
             let mut total_len = 0.0;
-            if chain.dimline.len() >= 2 {
-                let dpts: Vec<[f64; 2]> = chain
-                    .dimline
-                    .iter()
-                    .map(|&[x, y]| leaf.mat.apply(x, y).into())
-                    .collect();
-                total_len += polyline_perimeter(&dpts, false);
-                all_pts.extend(dpts);
-            }
-            if !chain.degraded {
-                for (&m, &d) in chain.measured.iter().zip(chain.dimline.iter()) {
-                    let wm: [f64; 2] = leaf.mat.apply(m[0], m[1]).into();
-                    let wd: [f64; 2] = leaf.mat.apply(d[0], d[1]).into();
-                    total_len += (wd[0] - wm[0]).hypot(wd[1] - wm[1]);
-                    all_pts.push(wm);
-                    all_pts.push(wd);
+            let mut single_area = 0.0;
+            let mut single_closed = false;
+            let stroke_count = renderable.strokes.len();
+            for stroke in &renderable.strokes {
+                if stroke.points.len() < 2 {
+                    continue;
                 }
-            }
-            let scale_est = leaf.mat.scale_est().max(1e-9);
-            let is_paper = !leaf.space.eq_ignore_ascii_case("Model");
-            let label_h = match chain.label_height {
-                Some(h) => h * scale_est,
-                None if is_paper && !leaf.clips.is_empty() => 3.0,
-                None => 3.0 * self.doc.header.dim_scale.max(1.0) * scale_est,
-            };
-            for (mid, content) in &chain.labels {
-                let (wx, wy) = leaf.mat.apply(mid[0], mid[1]);
-                let half_w = 0.5 * cad_kernel::estimate_cad_text_width(content, label_h.max(1e-12), 0.85);
-                all_pts.push([wx - half_w, wy - label_h]);
-                all_pts.push([wx + half_w, wy + label_h]);
+                let wpts: Vec<[f64; 2]> = stroke
+                    .points
+                    .iter()
+                    .filter_map(|&[x, y]| {
+                        let (wx, wy) = leaf.mat.apply(x, y);
+                        (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+                    })
+                    .collect();
+                if wpts.len() < 2 {
+                    continue;
+                }
+                total_len += polyline_perimeter(&wpts, stroke.closed);
+                if stroke_count == 1 && stroke.closed {
+                    single_closed = true;
+                    single_area = contour_signed_area(&wpts).abs();
+                }
+                all_pts.extend(wpts);
             }
             if let Some(bbox) = bbox_from_points(&all_pts) {
+                let geom_text = if has_texts || skip_texts {
+                    None
+                } else {
+                    dec.label.clone().filter(|s| !s.trim().is_empty())
+                };
+                merged_bbox = merge_bbox_opt(merged_bbox, Some(bbox));
                 self.push_entity(
                     SceneEntity {
                         representation: Representation::DecodedProxy,
                         handle: leaf.handle,
                         handle_hex: leaf.handle_hex.clone(),
-                        etype: dec.dxf_class,
+                        etype: dec.dxf_class.clone(),
                         layer: leaf.layer.clone(),
                         space: leaf.space.to_string(),
                         block_path: Arc::clone(leaf.block_path),
                         bbox,
-                        text: dec.label.filter(|s| !s.trim().is_empty()),
+                        text: geom_text,
                         points: all_pts,
                         length: total_len,
-                        area: 0.0,
-                        closed: false,
-                        height: label_h,
-                        rotation_deg: dec.direction_rad.unwrap_or(0.0).to_degrees(),
-                        ..Default::default()
-                    },
-                    leaf.clips,
-                );
-                return Some(bbox);
-            }
-        }
-        if !dec.detail_polylines.is_empty() {
-            let mut all_pts: Vec<[f64; 2]> = Vec::new();
-            let mut total_len = 0.0;
-            for poly in &dec.detail_polylines {
-                if poly.points.len() >= 2 {
-                    let wpts: Vec<[f64; 2]> = poly
-                        .points
-                        .iter()
-                        .map(|&[x, y]| leaf.mat.apply(x, y).into())
-                        .collect();
-                    total_len += polyline_perimeter(&wpts, poly.closed);
-                    all_pts.extend(wpts);
-                }
-            }
-            if let Some(bbox) = bbox_from_points(&all_pts) {
-                self.push_entity(
-                    SceneEntity {
-                        representation: Representation::DecodedProxy,
-                        handle: leaf.handle,
-                        handle_hex: leaf.handle_hex.clone(),
-                        etype: dec.dxf_class,
-                        layer: leaf.layer.clone(),
-                        space: leaf.space.to_string(),
-                        block_path: Arc::clone(leaf.block_path),
-                        bbox,
-                        text: dec.label.filter(|s| !s.trim().is_empty()),
-                        points: dec.points,
-                        length: total_len,
-                        area: 0.0,
-                        closed: false,
+                        area: single_area,
+                        closed: single_closed,
                         height: 0.0,
                         rotation_deg: dec.rotation_deg.unwrap_or(0.0),
                         ..Default::default()
                     },
                     leaf.clips,
                 );
-                return Some(bbox);
             }
         }
-        if let Some(shape) = dec.outline() {
-            let pts: Vec<[f64; 2]> = shape
-                .points
-                .into_iter()
-                .map(|[x, y]| leaf.mat.apply(x, y).into())
-                .collect();
-            let closed = shape.closed;
-            let len = polyline_perimeter(&pts, closed);
-            let area = if closed {
-                contour_signed_area(&pts).abs()
-            } else {
-                0.0
-            };
-            let bbox = bbox_from_points(&pts)?;
-            self.push_entity(
-                SceneEntity {
-                    representation: Representation::DecodedProxy,
-                    handle: leaf.handle,
-                    handle_hex: leaf.handle_hex.clone(),
-                    etype: dec.dxf_class,
-                    layer: leaf.layer.clone(),
-                    space: leaf.space.to_string(),
-                    block_path: Arc::clone(leaf.block_path),
-                    bbox,
-                    text: dec.label.filter(|s| !s.trim().is_empty()),
-                    points: pts,
-                    length: len,
-                    area,
-                    closed,
-                    height: 0.0,
-                    rotation_deg: dec.rotation_deg.unwrap_or(0.0),
-                    ..Default::default()
-                },
-                leaf.clips,
-            );
-            return Some(bbox);
+        if !skip_texts && has_texts {
+            let single_text_kind = matches!(dec.kind, crate::protocol::TarchEntityKind::Text)
+                && renderable.texts.len() == 1;
+            let is_dim = dec.dimension_chain().is_some()
+                || matches!(dec.kind, crate::protocol::TarchEntityKind::Dimension);
+            let scale_est = leaf.mat.scale_est().max(1e-9);
+            for (t_idx, span) in renderable.texts.iter().enumerate() {
+                let txt = span.text.trim();
+                if txt.is_empty()
+                    || self.proxy_banners.is_proxy_banner(txt, &dec.dxf_class)
+                    || !span.anchor[0].is_finite()
+                    || !span.anchor[1].is_finite()
+                    || !span.height.is_finite()
+                    || span.height <= 0.0
+                {
+                    continue;
+                }
+                let (wx, wy) = leaf.mat.apply(span.anchor[0], span.anchor[1]);
+                if !wx.is_finite() || !wy.is_finite() {
+                    continue;
+                }
+                let h = (span.height * scale_est).max(0.0);
+                let base_rot =
+                    cad_kernel::mat2d::effective_text_rotation_rad(&leaf.mat, 1.0, span.rotation_rad);
+                let rot_rad = if is_dim {
+                    crate::protocol::upright_rotation_rad(base_rot)
+                } else {
+                    base_rot
+                };
+                let (bbox, anchors) =
+                    custom_span_bbox_and_anchors(txt, [wx, wy], h, rot_rad, (span.align_x, span.align_y));
+                merged_bbox = merge_bbox_opt(merged_bbox, Some(bbox));
+                self.push_entity(
+                    SceneEntity {
+                        representation: Representation::TextAnchor,
+                        handle: leaf.handle,
+                        handle_hex: leaf.handle_hex.clone(),
+                        etype: dec.dxf_class.clone(),
+                        layer: leaf.layer.clone(),
+                        space: leaf.space.to_string(),
+                        block_path: Arc::clone(leaf.block_path),
+                        sub_id: (!single_text_kind).then(|| format!("t{t_idx}")),
+                        bbox,
+                        text: Some(txt.to_string()),
+                        points: anchors,
+                        length: 0.0,
+                        area: 0.0,
+                        closed: false,
+                        height: h,
+                        rotation_deg: rot_rad.to_degrees(),
+                        custom_decoded_text: true,
+                        ..Default::default()
+                    },
+                    leaf.clips,
+                );
+            }
         }
-        None
+        merged_bbox
     }
 
     fn visit_proxy_real_graphics(
         &mut self,
         pf: &crate::fidelity_ext::ProxyFallback,
         leaf: &LeafVisitCtx<'_>,
-    ) -> Option<[f64; 4]> {
+    ) -> ProxyEmitResult {
         if pf.is_placeholder {
-            return None;
+            return ProxyEmitResult::default();
         }
-        let mut merged_bbox: Option<[f64; 4]> = None;
-        let merge_bb = |acc: &mut Option<[f64; 4]>, b: [f64; 4]| {
-            *acc = Some(match *acc {
-                Some(c) => [
-                    c[0].min(b[0]),
-                    c[1].min(b[1]),
-                    c[2].max(b[2]),
-                    c[3].max(b[3]),
-                ],
-                None => b,
-            });
-        };
+        let mut res = ProxyEmitResult::default();
         for (index, poly) in pf.polylines.iter().enumerate() {
             let wpts: Vec<[f64; 2]> = poly
                 .iter()
@@ -1119,7 +1037,8 @@ impl<'a> BuildCtx<'a> {
             if wpts.len() >= 2 {
                 if let Some(pb) = bbox_from_points(&wpts) {
                     let seg_len = polyline_perimeter(&wpts, false);
-                    merge_bb(&mut merged_bbox, pb);
+                    res.bbox = merge_bbox_opt(res.bbox, Some(pb));
+                    res.emitted_strokes = true;
                     self.push_entity(
                         SceneEntity {
                             representation: Representation::ProxyStroke,
@@ -1163,7 +1082,8 @@ impl<'a> BuildCtx<'a> {
             let h_eff = h.max(1e-12);
             let est_w = cad_kernel::estimate_cad_text_width(&clean, h_eff, 0.85).max(h * 0.25);
             let tb = [wx, wy, wx + est_w, wy + h_eff];
-            merge_bb(&mut merged_bbox, tb);
+            res.bbox = merge_bbox_opt(res.bbox, Some(tb));
+            res.emitted_texts = true;
             let raw_text = raw_text_if_formatted(raw_txt, &clean);
             self.push_entity(
                 SceneEntity {
@@ -1189,7 +1109,7 @@ impl<'a> BuildCtx<'a> {
                 leaf.clips,
             );
         }
-        merged_bbox
+        res
     }
 
     fn visit_proxy_extent(
@@ -1332,5 +1252,393 @@ impl<'a> BuildCtx<'a> {
             }
         }
         None
+    }
+}
+
+#[derive(Default)]
+struct ProxyEmitResult {
+    bbox: Option<[f64; 4]>,
+    emitted_strokes: bool,
+    emitted_texts: bool,
+}
+
+#[inline]
+fn merge_bbox_opt(acc: Option<[f64; 4]>, b: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    match (acc, b) {
+        (Some(a), Some(c)) => Some([
+            a[0].min(c[0]),
+            a[1].min(c[1]),
+            a[2].max(c[2]),
+            a[3].max(c[3]),
+        ]),
+        (Some(a), None) => Some(a),
+        (None, c) => c,
+    }
+}
+
+fn custom_span_bbox_and_anchors(
+    txt: &str,
+    anchor: [f64; 2],
+    h: f64,
+    rot_rad: f64,
+    align: (f32, f32),
+) -> ([f64; 4], Vec<[f64; 2]>) {
+    let lines: Vec<&str> = txt.split('\n').collect();
+    let line_step = h * 1.5;
+    let h_eff = h.max(1e-12);
+    let w = lines
+        .iter()
+        .map(|line| cad_kernel::estimate_cad_text_width(line, h_eff, 0.85))
+        .fold(0.0_f64, f64::max)
+        .max(h * 0.5);
+    let last_line_idx = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, _)| i)
+        .max()
+        .unwrap_or(0);
+    let total_h = h_eff + last_line_idx as f64 * line_step;
+    let (ax, ay) = (f64::from(align.0), f64::from(align.1));
+    let lx0 = -ax * w;
+    let lx1 = (1.0 - ax) * w;
+    let (ly0, ly1) = if last_line_idx > 0 && align.1 == 0.0 {
+        (-(last_line_idx as f64 * line_step), h_eff)
+    } else {
+        (-ay * total_h, (1.0 - ay) * total_h)
+    };
+    let (cr, sr) = (rot_rad.cos(), rot_rad.sin());
+    let [wx, wy] = anchor;
+    let corners = [
+        [wx + lx0 * cr - ly0 * sr, wy + lx0 * sr + ly0 * cr],
+        [wx + lx1 * cr - ly0 * sr, wy + lx1 * sr + ly0 * cr],
+        [wx + lx1 * cr - ly1 * sr, wy + lx1 * sr + ly1 * cr],
+        [wx + lx0 * cr - ly1 * sr, wy + lx0 * sr + ly1 * cr],
+    ];
+    let bbox = bbox_from_points(&corners).unwrap_or([wx, wy, wx + w, wy + h_eff]);
+    let anchors: Vec<[f64; 2]> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, _)| [wx, wy - i as f64 * line_step])
+        .collect();
+    let anchors = if anchors.is_empty() {
+        vec![anchor]
+    } else {
+        anchors
+    };
+    (bbox, anchors)
+}
+
+fn fallback_decoded_renderable(
+    dec: &crate::protocol::TarchDecodedEntity,
+    doc_dim_scale: f64,
+    leaf: &LeafVisitCtx<'_>,
+) -> crate::protocol::DecodedCustomRenderable {
+    let mut out = crate::protocol::DecodedCustomRenderable::default();
+    let is_paper = !leaf.space.eq_ignore_ascii_case("Model");
+    let scale_est = leaf.mat.scale_est().max(1e-9);
+    if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+        if let (Some(center), Some(txt), Some(base_h)) = (
+            dec.center,
+            dec.label.clone().filter(|s| !s.trim().is_empty()),
+            dec.height.filter(|v| v.is_finite() && *v > 0.0),
+        ) {
+            let applied = dec.object_scale.filter(|s| s.is_finite() && *s > 0.0);
+            let h = if is_paper
+                && !leaf.block_path.is_empty()
+                && dec.object_scale_source.as_deref() == Some("default_scale")
+            {
+                applied
+                    .filter(|&s| s > 1.0)
+                    .map_or(base_h, |s| base_h / s)
+            } else if is_paper
+                && leaf.block_path.is_empty()
+                && dec.object_scale_source.as_deref() == Some("dim_scale")
+            {
+                applied.map_or(base_h, |s| (base_h / s) / scale_est)
+            } else {
+                base_h
+            };
+            out.texts.push(crate::protocol::CustomTextSpan {
+                text: txt,
+                anchor: center,
+                height: h,
+                rotation_rad: dec.rotation_deg.unwrap_or(0.0).to_radians(),
+                align_x: 0.0,
+                align_y: 0.0,
+            });
+        }
+        if dec.points.len() >= 2 {
+            out.strokes.push(crate::protocol::CustomStroke {
+                points: dec.points.clone(),
+                closed: false,
+                width_mul: 1.0,
+                constant_width_world: 0.0,
+                force_solid: false,
+            });
+        }
+        return out;
+    }
+    if let Some(chain) = dec.dimension_chain() {
+        if chain.dimline.len() >= 2 {
+            out.strokes.push(crate::protocol::CustomStroke {
+                points: chain.dimline.clone(),
+                closed: false,
+                width_mul: 1.0,
+                constant_width_world: 0.0,
+                force_solid: false,
+            });
+        }
+        if !chain.degraded {
+            for (&m, &d) in chain.measured.iter().zip(chain.dimline.iter()) {
+                out.strokes.push(crate::protocol::CustomStroke {
+                    points: vec![m, d],
+                    closed: false,
+                    width_mul: 1.0,
+                    constant_width_world: 0.0,
+                    force_solid: false,
+                });
+            }
+        }
+        let label_h = match chain.label_height {
+            Some(h) => h,
+            None if is_paper && !leaf.clips.is_empty() => 3.0 / scale_est,
+            None => 3.0 * doc_dim_scale.max(1.0),
+        };
+        let dir = crate::protocol::upright_rotation_rad(dec.direction_rad.unwrap_or(0.0));
+        for (mid, content) in chain.labels {
+            out.texts.push(crate::protocol::CustomTextSpan {
+                text: content,
+                anchor: mid,
+                height: label_h,
+                rotation_rad: dir,
+                align_x: 0.5,
+                align_y: -0.2,
+            });
+        }
+        return out;
+    }
+    if !dec.detail_polylines.is_empty() {
+        for poly in &dec.detail_polylines {
+            if poly.points.len() >= 2 {
+                out.strokes.push(crate::protocol::CustomStroke {
+                    points: poly.points.clone(),
+                    closed: poly.closed,
+                    width_mul: 1.0,
+                    constant_width_world: 0.0,
+                    force_solid: false,
+                });
+            }
+        }
+    } else if let Some(shape) = dec.outline() {
+        if shape.points.len() >= 2 {
+            out.strokes.push(crate::protocol::CustomStroke {
+                points: shape.points,
+                closed: shape.closed,
+                width_mul: shape.width_mul,
+                constant_width_world: 0.0,
+                force_solid: false,
+            });
+        }
+    }
+    out.texts.extend(dec.extra_texts.iter().cloned());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        CustomStroke, CustomTextSpan, DecodedCustomRenderable, TarchDecodedEntity, TarchEntityKind,
+    };
+
+    fn make_decoded(dxf_class: &str, kind: TarchEntityKind, label: Option<&str>) -> TarchDecodedEntity {
+        TarchDecodedEntity {
+            handle: "1A".to_string(),
+            dxf_class: dxf_class.to_string(),
+            kind,
+            layer: "0".to_string(),
+            has_proxy_graphics: false,
+            decoded_from: "test",
+            experimental_heuristic: false,
+            start: None,
+            end: None,
+            center: None,
+            width: None,
+            height: None,
+            thickness: None,
+            rotation_deg: None,
+            label: label.map(str::to_string),
+            properties: Default::default(),
+            text_items: Vec::new(),
+            points: Vec::new(),
+            direction_rad: None,
+            dimline_offset: None,
+            measurements: Vec::new(),
+            measurement_labels: Vec::new(),
+            object_scale: None,
+            object_scale_source: None,
+            dimline_offset_unavailable_reason: None,
+            detail_polylines: Vec::new(),
+            extra_texts: Vec::new(),
+            dimension_run_unavailable_reason: None,
+        }
+    }
+
+    fn make_leaf(block_path: &Arc<[String]>) -> LeafVisitCtx<'_> {
+        LeafVisitCtx {
+            world: Mat4::IDENTITY,
+            mat: SceneMat2D::identity(),
+            layer: "0".to_string(),
+            space: "Model",
+            block_path,
+            clips: &[],
+            handle: 0x1A,
+            handle_hex: "1A".to_string(),
+            etype: "ACAD_PROXY_ENTITY".to_string(),
+        }
+    }
+
+    fn run_emit(
+        dec: &TarchDecodedEntity,
+        renderable: DecodedCustomRenderable,
+        skip: (bool, bool),
+    ) -> (Option<[f64; 4]>, Vec<SceneEntity>) {
+        let doc = CadDocument::new();
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let layer_states = crate::build_layer_states(&doc);
+        let layers = LayerTable::from_layer_states(&layer_states);
+        let xclip = build_xclip_index(&doc);
+        let sort_index = cad_kernel::SortOrderIndex::build(&doc);
+        let style_fonts = HashMap::new();
+        let xrefs = HashMap::new();
+        let mut surfaces = crate::explode::SurfaceCache::new();
+        let mut definitions = spatial::Definitions::default();
+        let mut model_clips = BTreeMap::new();
+        let mut xref_issues = Vec::new();
+        let mut ctx = BuildCtx {
+            window: None,
+            native_space: "Model",
+            doc: &doc,
+            placements: Default::default(),
+            definitions: &mut definitions,
+            source_document_id: 0,
+            surfaces: &mut surfaces,
+            decode_ctx,
+            layers: &layers,
+            layer_states: &layer_states,
+            linetype_intern: HashMap::new(),
+            parent_nonplot: false,
+            current_entity_color: (7, None),
+            current_entity_lineweight_mm: None,
+            current_entity_linetype: None,
+            current_entity_inherited_parent_layer: false,
+            xclip: &xclip,
+            model_clips: &mut model_clips,
+            sort_index: &sort_index,
+            style_fonts: &style_fonts,
+            xrefs: &xrefs,
+            xref_failures: None,
+            xref_issues: &mut xref_issues,
+            proxy_banners: ProxyBannerRegistry::from_doc(&doc),
+            anno_active_scale_name: String::new(),
+            entities: Vec::new(),
+            block_instances: Vec::new(),
+            ole_frames: Vec::new(),
+            insert_handle_stack: Arc::default(),
+            truncated: false,
+            depth_truncated_count: 0,
+            cycle_refs_count: 0,
+            invalid_entities_skipped: 0,
+            hidden_layer_entity_count: 0,
+            hidden_by_layer: BTreeMap::new(),
+            missing_xrefs_count: 0,
+            missing_xref_blocks: Vec::new(),
+            spline_errors: Default::default(),
+            projection_errors: Default::default(),
+            dim_samples: Vec::new(),
+            hatch_overlay: None,
+        };
+        let block_path: Arc<[String]> = Arc::default();
+        let leaf = make_leaf(&block_path);
+        let bbox = ctx.emit_decoded_renderable(dec, renderable, &leaf, skip);
+        (bbox, ctx.entities)
+    }
+
+    #[test]
+    fn decoded_pipevalve_lands_in_scene_entities_with_all_stroke_points() {
+        let dec = make_decoded("TCH_PIPEVALVE", TarchEntityKind::PipeFitting, None);
+        let renderable = DecodedCustomRenderable {
+            strokes: vec![
+                CustomStroke {
+                    points: vec![[0.0, 0.0], [100.0, 50.0]],
+                    closed: false,
+                    width_mul: 1.0,
+                    constant_width_world: 0.0,
+                    force_solid: false,
+                },
+                CustomStroke {
+                    points: vec![[100.0, 0.0], [0.0, 50.0]],
+                    closed: false,
+                    width_mul: 1.0,
+                    constant_width_world: 0.0,
+                    force_solid: false,
+                },
+            ],
+            texts: Vec::new(),
+        };
+        let (bbox, ents) = run_emit(&dec, renderable, (false, false));
+        assert_eq!(bbox, Some([0.0, 0.0, 100.0, 50.0]));
+        assert_eq!(ents.len(), 1);
+        assert_eq!(ents[0].etype, "TCH_PIPEVALVE");
+        assert_eq!(ents[0].representation, Representation::DecodedProxy);
+        assert_eq!(ents[0].points.len(), 4);
+        assert!(ents[0].length > 200.0);
+    }
+
+    #[test]
+    fn decoded_elevation_label_lands_in_any_text_without_duplicate_proxy_text() {
+        let dec = make_decoded("TCH_ELEVATION", TarchEntityKind::Elevation, Some("±0.000"));
+        let make_renderable = || DecodedCustomRenderable {
+            strokes: vec![CustomStroke {
+                points: vec![[0.0, 0.0], [150.0, 150.0], [-150.0, 150.0]],
+                closed: true,
+                width_mul: 1.0,
+                constant_width_world: 0.0,
+                force_solid: false,
+            }],
+            texts: vec![CustomTextSpan {
+                text: "±0.000".to_string(),
+                anchor: [180.0, 180.0],
+                height: 300.0,
+                rotation_rad: 0.0,
+                align_x: 0.0,
+                align_y: 0.0,
+            }],
+        };
+
+        let (_, ents) = run_emit(&dec, make_renderable(), (false, false));
+        assert_eq!(ents.len(), 2);
+        let geom = ents
+            .iter()
+            .find(|e| e.representation == Representation::DecodedProxy)
+            .expect("geometry row");
+        assert_eq!(geom.etype, "TCH_ELEVATION");
+        assert!(geom.text.is_none());
+        let txt = ents
+            .iter()
+            .find(|e| e.representation == Representation::TextAnchor)
+            .expect("text row");
+        assert!(txt.custom_decoded_text);
+        assert_eq!(txt.etype, "TCH_ELEVATION");
+        assert_eq!(txt.text.as_deref(), Some("±0.000"));
+
+        // Partial proxy already emitted strokes: decoded text still emits, geometry is skipped.
+        let (_, partial_ents) = run_emit(&dec, make_renderable(), (true, false));
+        assert_eq!(partial_ents.len(), 1);
+        assert_eq!(partial_ents[0].representation, Representation::TextAnchor);
+        assert!(partial_ents[0].custom_decoded_text);
+        assert_eq!(partial_ents[0].text.as_deref(), Some("±0.000"));
     }
 }

@@ -192,6 +192,7 @@ fn empty_legacy_decoded(
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     }
 }
@@ -465,9 +466,21 @@ fn curved_wall_to_decoded(
     let pt = |r: f64, a: f64| [cx + r * a.cos(), cy + r * a.sin()];
     let (l0, l1, r1, r0) = (pt(r_left, a0), pt(r_left, a1), pt(r_right, a1), pt(r_right, a0));
     let mut outline = vec![l0];
-    cad_kernel::curves::append_bulge_arc_pts(&mut outline, l0, l1, bulge);
+    cad_kernel::curves::append_bulge_arc_pts_policy(
+        &mut outline,
+        l0,
+        l1,
+        bulge,
+        cad_kernel::curves::ArcStepPolicy::SceneDeterministic,
+    );
     outline.push(r1);
-    cad_kernel::curves::append_bulge_arc_pts(&mut outline, r1, r0, -bulge);
+    cad_kernel::curves::append_bulge_arc_pts_policy(
+        &mut outline,
+        r1,
+        r0,
+        -bulge,
+        cad_kernel::curves::ArcStepPolicy::SceneDeterministic,
+    );
     if outline.len() < 4 || outline.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
         return None;
     }

@@ -113,6 +113,7 @@ pub fn decode_from_dxf_codes(
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     })
 }
@@ -716,6 +717,7 @@ fn dimension2_stream_entity(
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     };
     match crate::domains::tarch_binary::extract_dimension2_run_stream(raw, stream_start_bit) {
@@ -826,6 +828,7 @@ fn decode_binary_dimension2(ctx: &BinaryDecodeCtx<'_>) -> Option<TarchDecodedEnt
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     })
 }
@@ -1222,6 +1225,7 @@ fn decode_binary_tarch_fields_with_stream(
         object_scale_source: anchor.object_scale_source.map(str::to_string),
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     })
 }
@@ -1362,7 +1366,8 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         object_scale_source: None,
                         dimline_offset_unavailable_reason: None,
                         detail_polylines: Vec::new(),
-        dimension_run_unavailable_reason: None,
+                        extra_texts: Vec::new(),
+                        dimension_run_unavailable_reason: None,
                     });
                 }
                 let _ = &p.payload;
@@ -1387,10 +1392,175 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
     }
 }
 
+#[inline]
+fn finite_positive(v: f64) -> bool {
+    v.is_finite() && v > 0.0
+}
+
+#[inline]
+fn finite_pt(p: [f64; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
+}
+
+fn parse_prop_f64(e: &TarchDecodedEntity, key: &str) -> Option<f64> {
+    e.properties
+        .get(key)
+        .and_then(|v| v.as_deref())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|&v| finite_positive(v))
+}
+
+fn circle_pts_deterministic(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
+    let segs = cad_kernel::curves::ArcStepPolicy::SceneDeterministic
+        .steps(std::f64::consts::TAU, radius);
+    (0..segs)
+        .map(|i| {
+            let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
+            [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
+        })
+        .collect()
+}
+
+fn paper_radius_world(e: &TarchDecodedEntity) -> Option<f64> {
+    let pr = parse_prop_f64(e, "paper_radius")?;
+    let sc = e.object_scale.filter(|&s| finite_positive(s))?;
+    let r = pr * sc;
+    finite_positive(r).then_some(r)
+}
+
+fn axis_label_bubble_radius(e: &TarchDecodedEntity) -> Option<f64> {
+    parse_prop_f64(e, "bubble_radius")
+        .or_else(|| e.object_scale.filter(|&s| finite_positive(s)).map(|s| 4.0 * s))
+}
+
+fn symbol_circle_radius(e: &TarchDecodedEntity) -> Option<f64> {
+    e.width
+        .filter(|&v| finite_positive(v))
+        .or_else(|| paper_radius_world(e))
+}
+
+fn mep_half_size(e: &TarchDecodedEntity) -> Option<f64> {
+    e.width
+        .filter(|&v| finite_positive(v))
+        .map(|w| w * 0.5)
+        .or_else(|| e.object_scale.filter(|&s| finite_positive(s)).map(|s| 1.5 * s))
+}
+
+fn valve_bowtie_pts(center: [f64; 2], hw: f64, dir_rad: f64) -> Vec<[f64; 2]> {
+    let hh = hw * 0.6;
+    let (s, c) = dir_rad.sin_cos();
+    let place = |x: f64, y: f64| [center[0] + x * c - y * s, center[1] + x * s + y * c];
+    vec![
+        place(-hw, -hh),
+        place(-hw, hh),
+        place(hw, -hh),
+        place(hw, hh),
+    ]
+}
+
+fn equipment_outline_pts(e: &TarchDecodedEntity) -> Option<Vec<[f64; 2]>> {
+    let center = e.center.filter(|&p| finite_pt(p))?;
+    if let (Some(w), Some(h)) = (
+        e.width.filter(|&v| finite_positive(v)),
+        e.height.filter(|&v| finite_positive(v)),
+    ) {
+        let (hw, hh) = (w * 0.5, h * 0.5);
+        let rot = e
+            .rotation_deg
+            .map(f64::to_radians)
+            .or(e.direction_rad)
+            .unwrap_or(0.0);
+        let (s, c) = rot.sin_cos();
+        let place = |x: f64, y: f64| [center[0] + x * c - y * s, center[1] + x * s + y * c];
+        return Some(vec![
+            place(-hw, -hh),
+            place(hw, -hh),
+            place(hw, hh),
+            place(-hw, hh),
+        ]);
+    }
+    let r = e
+        .width
+        .filter(|&v| finite_positive(v))
+        .map(|w| w * 0.5)
+        .or_else(|| e.object_scale.filter(|&sc| finite_positive(sc)).map(|sc| 2.0 * sc))?;
+    Some(circle_pts_deterministic(center, r))
+}
+
+fn detail_polylines_bbox_rect(
+    polys: &[crate::protocol::CustomPolyline],
+) -> Option<Vec<[f64; 2]>> {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for poly in polys {
+        for &pt in &poly.points {
+            if !finite_pt(pt) {
+                return None;
+            }
+            x0 = x0.min(pt[0]);
+            y0 = y0.min(pt[1]);
+            x1 = x1.max(pt[0]);
+            y1 = y1.max(pt[1]);
+        }
+    }
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    Some(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+}
+
+fn other_or_symbol_outline(e: &TarchDecodedEntity) -> Option<(Vec<[f64; 2]>, bool, f32)> {
+    let cls = e.dxf_class.to_ascii_uppercase();
+    if e.kind == TarchEntityKind::Symbol {
+        if e.points.len() >= 2 {
+            return Some((e.points.clone(), false, 0.9));
+        }
+        if cls == "TCH_DRAWINGINDEX" || cls == "TCH_NORTHTHUMB" {
+            let center = e.center.filter(|&p| finite_pt(p))?;
+            let r = symbol_circle_radius(e)?;
+            return Some((circle_pts_deterministic(center, r), true, 0.9));
+        }
+        return None;
+    }
+    if cls == "TCH_SHEET" && !e.detail_polylines.is_empty() {
+        return Some((detail_polylines_bbox_rect(&e.detail_polylines)?, true, 1.0));
+    }
+    if cls == "TCH_SPACE" && e.points.len() >= 3 {
+        return Some((e.points.clone(), true, 0.8));
+    }
+    if matches!(
+        cls.as_str(),
+        "TCH_MOUNTROOF"
+            | "TCH_RECTSTAIR"
+            | "TCH_PARALLELSTAIR"
+            | "TCH_BALCONY"
+            | "TCH_STEP"
+            | "TCH_SLAB"
+            | "TCH_APRON"
+    ) && e.points.len() >= 3
+    {
+        return Some((e.points.clone(), true, 1.0));
+    }
+    if cls == "TCH_HANDRAIL" && e.points.len() >= 2 {
+        return Some((e.points.clone(), false, 0.9));
+    }
+    if matches!(cls.as_str(), "TCH_CABLETRY" | "TCH_CUT") {
+        return Some((vec![e.start?, e.end?], false, 1.0));
+    }
+    if cls == "TCH_DRAWINGINDEX" {
+        let center = e.center.filter(|&p| finite_pt(p))?;
+        let r = symbol_circle_radius(e)?;
+        return Some((circle_pts_deterministic(center, r), true, 0.9));
+    }
+    None
+}
+
 /// Reuse native CAD dimensions across scene extraction, framing and rendering.
 pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomOutline> {
     use crate::protocol::CustomOutline;
-    let positive = |v: &f64| v.is_finite() && *v > 0.;
+    let positive = |v: &f64| finite_positive(*v);
     let (points, closed, width_mul) = match e.kind {
         TarchEntityKind::Wall => {
             if e.points.len() >= 4 && e.points.iter().flatten().all(|v| v.is_finite()) {
@@ -1400,40 +1570,68 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
                     width_mul: 1.0,
                 });
             }
-            let (a,b) = (e.start?, e.end?);
-            let (dx,dy) = (b[0]-a[0], b[1]-a[1]);
+            let (a, b) = (e.start?, e.end?);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let length = dx.hypot(dy);
-            if !positive(&length) { return None; }
-            let factor = e.thickness.filter(positive)? / (2. * length);
-            let (nx,ny) = (-dy * factor, dx * factor);
-            (vec![[a[0]+nx,a[1]+ny], [b[0]+nx,b[1]+ny],
-                  [b[0]-nx,b[1]-ny], [a[0]-nx,a[1]-ny]], true, 1.)
+            if !positive(&length) {
+                return None;
+            }
+            let factor = e.thickness.filter(positive)? / (2.0 * length);
+            let (nx, ny) = (-dy * factor, dx * factor);
+            (
+                vec![
+                    [a[0] + nx, a[1] + ny],
+                    [b[0] + nx, b[1] + ny],
+                    [b[0] - nx, b[1] - ny],
+                    [a[0] - nx, a[1] - ny],
+                ],
+                true,
+                1.0,
+            )
         }
-        TarchEntityKind::Axis => (vec![e.start?,e.end?], false, 0.75),
+        TarchEntityKind::Axis => {
+            if e.dxf_class.eq_ignore_ascii_case("TCH_AXIS_LABEL") {
+                let center = e.center.filter(|&p| finite_pt(p))?;
+                let r = axis_label_bubble_radius(e)?;
+                (circle_pts_deterministic(center, r), true, 0.85)
+            } else {
+                (vec![e.start?, e.end?], false, 0.75)
+            }
+        }
         TarchEntityKind::Column | TarchEntityKind::Opening => {
-            // A decoded ReadPoly2D outline takes precedence over the
-            // centre/width/rotation box model.
             if e.kind == TarchEntityKind::Column && e.points.len() >= 2 {
-                let finite = e.points.iter().flatten().all(|v| v.is_finite());
-                if finite {
-                    return Some(CustomOutline { points: e.points.clone(), closed: true, width_mul: 1.0 });
+                if e.points.iter().flatten().all(|v| v.is_finite()) {
+                    return Some(CustomOutline {
+                        points: e.points.clone(),
+                        closed: true,
+                        width_mul: 1.0,
+                    });
                 }
             }
-            let [cx,cy] = e.center?;
+            let [cx, cy] = e.center?;
             let hw = e.width.filter(positive)? * 0.5;
-            let (s,c) = e.rotation_deg.unwrap_or(0.).to_radians().sin_cos();
-            let place = |x:f64,y:f64| [cx+x*c-y*s,cy+x*s+y*c];
+            let (s, c) = e.rotation_deg.unwrap_or(0.0).to_radians().sin_cos();
+            let place = |x: f64, y: f64| [cx + x * c - y * s, cy + x * s + y * c];
             if e.kind == TarchEntityKind::Opening {
-                (vec![place(-hw,0.),place(hw,0.)],false,1.)
+                (vec![place(-hw, 0.0), place(hw, 0.0)], false, 1.0)
             } else {
                 let hh = e.height.filter(positive)? * 0.5;
-                (vec![place(-hw,-hh),place(hw,-hh),place(hw,hh),place(-hw,hh)],true,1.)
+                (
+                    vec![
+                        place(-hw, -hh),
+                        place(hw, -hh),
+                        place(hw, hh),
+                        place(-hw, hh),
+                    ],
+                    true,
+                    1.0,
+                )
             }
         }
         TarchEntityKind::Elevation => {
-            let [x,y] = e.center?;
+            let [x, y] = e.center?;
             let h = e.height.filter(positive)?;
-            (vec![[x,y],[x-h*0.6,y+h],[x+h*0.6,y+h]], true, 0.9)
+            (vec![[x, y], [x - h * 0.6, y + h], [x + h * 0.6, y + h]], true, 0.9)
         }
         TarchEntityKind::Pipe => {
             if e.points.len() >= 2 {
@@ -1442,6 +1640,20 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
                 (vec![e.start?, e.end?], false, 1.0)
             }
         }
+        TarchEntityKind::PipeFitting => {
+            let center = e.center.filter(|&p| finite_pt(p))?;
+            let r = mep_half_size(e)?;
+            if e.dxf_class.eq_ignore_ascii_case("TCH_PIPEVALVE") {
+                (
+                    valve_bowtie_pts(center, r, e.direction_rad.unwrap_or(0.0)),
+                    true,
+                    0.9,
+                )
+            } else {
+                (circle_pts_deterministic(center, r), true, 0.9)
+            }
+        }
+        TarchEntityKind::Equipment => (equipment_outline_pts(e)?, true, 0.9),
         TarchEntityKind::Dimension => {
             if e.dxf_class.eq_ignore_ascii_case("TCH_RADIUSDIM")
                 || (e.start.is_some()
@@ -1456,83 +1668,505 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
                 return None;
             }
         }
-        TarchEntityKind::Other => {
-            let cls = e.dxf_class.to_ascii_uppercase();
-            if cls == "TCH_SPACE" && e.points.len() >= 3 {
-                (e.points.clone(), true, 0.8)
-            } else if matches!(
-                cls.as_str(),
-                "TCH_MOUNTROOF"
-                    | "TCH_RECTSTAIR"
-                    | "TCH_PARALLELSTAIR"
-                    | "TCH_BALCONY"
-                    | "TCH_STEP"
-                    | "TCH_SLAB"
-                    | "TCH_APRON"
-            ) && e.points.len() >= 3
-            {
-                (e.points.clone(), true, 1.0)
-            } else if cls == "TCH_HANDRAIL" && e.points.len() >= 2 {
-                (e.points.clone(), false, 0.9)
-            } else if matches!(cls.as_str(), "TCH_CABLETRY" | "TCH_CUT") {
-                (vec![e.start?, e.end?], false, 1.0)
-            } else if cls == "TCH_DRAWINGINDEX" {
-                let [cx, cy] = e.center?;
-                let r = e.width.filter(positive)?;
-                let segs = 32usize;
-                let pts = (0..segs)
-                    .map(|i| {
-                        let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
-                        [cx + r * a.cos(), cy + r * a.sin()]
-                    })
-                    .collect();
-                (pts, true, 0.9)
-            } else {
-                return None;
-            }
-        }
-        TarchEntityKind::Symbol => {
-            let cls = e.dxf_class.to_ascii_uppercase();
-            if e.points.len() >= 2 {
-                (e.points.clone(), false, 0.9)
-            } else if cls == "TCH_DRAWINGINDEX" {
-                let [cx, cy] = e.center?;
-                let r = e
-                    .width
-                    .or_else(|| {
-                        let pr = e.properties.get("paper_radius")?.as_deref()?.parse::<f64>().ok()?;
-                        let sc = e.object_scale?;
-                        Some(pr * sc)
-                    })
-                    .filter(positive)?;
-                let segs = 32usize;
-                let pts = (0..segs)
-                    .map(|i| {
-                        let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
-                        [cx + r * a.cos(), cy + r * a.sin()]
-                    })
-                    .collect();
-                (pts, true, 0.9)
-            } else if cls == "TCH_NORTHTHUMB" {
-                let [cx, cy] = e.center?;
-                let r = e.width.filter(positive)?;
-                let segs = 24usize;
-                let pts = (0..segs)
-                    .map(|i| {
-                        let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
-                        [cx + r * a.cos(), cy + r * a.sin()]
-                    })
-                    .collect();
-                (pts, true, 0.9)
-            } else {
-                return None;
-            }
-        }
-        TarchEntityKind::Text | TarchEntityKind::PipeFitting | TarchEntityKind::Equipment => {
-            return None;
-        }
+        TarchEntityKind::Other | TarchEntityKind::Symbol => other_or_symbol_outline(e)?,
+        TarchEntityKind::Text => return None,
     };
-    points.iter().flatten().all(|p| p.is_finite()).then_some(CustomOutline {points,closed,width_mul})
+    points
+        .iter()
+        .flatten()
+        .all(|p| p.is_finite())
+        .then_some(CustomOutline {
+            points,
+            closed,
+            width_mul,
+        })
+}
+
+fn plain_stroke(
+    points: Vec<[f64; 2]>,
+    closed: bool,
+    width_mul: f32,
+) -> crate::protocol::CustomStroke {
+    crate::protocol::CustomStroke {
+        points,
+        closed,
+        width_mul,
+        constant_width_world: 0.0,
+        force_solid: false,
+    }
+}
+
+fn elevation_symbol_height(e: &TarchDecodedEntity) -> Option<f64> {
+    e.height
+        .filter(|&v| finite_positive(v))
+        .or_else(|| e.object_scale.filter(|&s| finite_positive(s)).map(|s| 3.5 * s))
+}
+
+fn resolve_label_height(
+    e: &TarchDecodedEntity,
+    doc_dim_scale: f64,
+    is_paper_space: bool,
+) -> f64 {
+    if let Some(h) = e.height.filter(|&v| finite_positive(v)) {
+        return h;
+    }
+    if is_paper_space && e.object_scale_source.as_deref() == Some("inline_object_scale") {
+        return 2.5;
+    }
+    if let Some(sc) = e.object_scale.filter(|&s| finite_positive(s)) {
+        return 2.5 * sc;
+    }
+    let ds = if is_paper_space {
+        1.0
+    } else if doc_dim_scale.is_finite() && doc_dim_scale > 0.0 {
+        doc_dim_scale.max(1.0)
+    } else {
+        1.0
+    };
+    2.5 * ds
+}
+
+fn push_dimension_chain_renderable(
+    e: &TarchDecodedEntity,
+    doc_dim_scale: f64,
+    is_paper_space: bool,
+    out: &mut crate::protocol::DecodedCustomRenderable,
+) {
+    use crate::protocol::{CustomStroke, CustomTextSpan};
+    let Some(chain) = e.dimension_chain() else {
+        return;
+    };
+    let n = chain.dimline.len();
+    if n < 2 {
+        return;
+    }
+    out.strokes
+        .push(plain_stroke(vec![chain.dimline[0], chain.dimline[n - 1]], false, 1.0));
+    if !chain.degraded {
+        for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
+            out.strokes.push(plain_stroke(vec![*m, *d], false, 1.0));
+        }
+    }
+    let text_height = chain.label_height.unwrap_or_else(|| {
+        const FALLBACK_PAPER_HEIGHT_MM: f64 = 3.0;
+        if is_paper_space {
+            FALLBACK_PAPER_HEIGHT_MM
+        } else {
+            let ds = if doc_dim_scale.is_finite() && doc_dim_scale > 0.0 {
+                doc_dim_scale.max(1.0)
+            } else {
+                1.0
+            };
+            FALLBACK_PAPER_HEIGHT_MM * ds
+        }
+    });
+    let dir = e.direction_rad.unwrap_or(0.0);
+    if dir.is_finite() && finite_positive(text_height) {
+        let tick_half = 0.35 * text_height;
+        let (ts, tc) = (dir + std::f64::consts::FRAC_PI_4).sin_cos();
+        let (dx, dy) = (tick_half * tc, tick_half * ts);
+        for &pt in &chain.dimline {
+            if finite_pt(pt) {
+                out.strokes.push(CustomStroke {
+                    points: vec![[pt[0] - dx, pt[1] - dy], [pt[0] + dx, pt[1] + dy]],
+                    closed: false,
+                    width_mul: 1.5,
+                    constant_width_world: 0.0,
+                    force_solid: false,
+                });
+            }
+        }
+    }
+    let label_rot = crate::protocol::upright_rotation_rad(dir);
+    for (mid, content) in &chain.labels {
+        if finite_pt(*mid) && !content.trim().is_empty() {
+            out.texts.push(CustomTextSpan {
+                text: content.clone(),
+                anchor: *mid,
+                height: text_height,
+                rotation_rad: label_rot,
+                align_x: 0.5,
+                align_y: 0.0,
+            });
+        }
+    }
+}
+
+fn push_pipe_stroke(
+    e: &TarchDecodedEntity,
+    out: &mut crate::protocol::DecodedCustomRenderable,
+) -> bool {
+    let pts: Vec<[f64; 2]> = if e.points.len() >= 2 {
+        e.points.clone()
+    } else if let (Some(a), Some(b)) = (e.start, e.end) {
+        vec![a, b]
+    } else {
+        return false;
+    };
+    if !pts.iter().all(|&p| finite_pt(p)) {
+        return false;
+    }
+    let total_len: f64 = pts
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .sum();
+    let meter_scale = e.object_scale.is_some_and(|s| s.is_finite() && s > 0.0 && s < 1.0);
+    let raw_w = e.thickness.or(e.width).filter(|&v| finite_positive(v));
+    let constant_width_world = match raw_w {
+        Some(w) if !meter_scale && finite_positive(total_len) && w <= total_len * 0.25 => w,
+        _ => 0.0,
+    };
+    out.strokes.push(crate::protocol::CustomStroke {
+        points: pts,
+        closed: false,
+        width_mul: 1.8,
+        constant_width_world,
+        force_solid: false,
+    });
+    true
+}
+
+fn push_norththumb_renderable(
+    e: &TarchDecodedEntity,
+    out: &mut crate::protocol::DecodedCustomRenderable,
+) -> bool {
+    use crate::protocol::{CustomStroke, CustomTextSpan};
+    let (Some(center), Some(r)) = (e.center.filter(|&p| finite_pt(p)), symbol_circle_radius(e))
+    else {
+        return false;
+    };
+    let ang = e.rotation_deg.unwrap_or(0.0).to_radians();
+    let u = [ang.cos(), ang.sin()];
+    let perp = [-ang.sin(), ang.cos()];
+    out.strokes
+        .push(plain_stroke(circle_pts_deterministic(center, r), true, 0.9));
+    out.strokes.push(plain_stroke(
+        vec![
+            [center[0] - r * u[0], center[1] - r * u[1]],
+            [center[0] + r * u[0], center[1] + r * u[1]],
+        ],
+        false,
+        1.2,
+    ));
+    let base = [center[0] + r * 0.45 * u[0], center[1] + r * 0.45 * u[1]];
+    let tip = [center[0] + r * u[0], center[1] + r * u[1]];
+    let hw = r * 0.16;
+    out.strokes.push(CustomStroke {
+        points: vec![
+            tip,
+            [base[0] + hw * perp[0], base[1] + hw * perp[1]],
+            [base[0] - hw * perp[0], base[1] - hw * perp[1]],
+        ],
+        closed: true,
+        width_mul: 1.0,
+        constant_width_world: 0.0,
+        force_solid: true,
+    });
+    // Ratio derived from verified r = 12 * scale geometry on TianZheng north arrows.
+    let text_h = 5.0 * (r / 12.0);
+    let anchor = [
+        center[0] + (r + text_h) * u[0],
+        center[1] + (r + text_h) * u[1],
+    ];
+    if finite_positive(text_h) && finite_pt(anchor) {
+        out.texts.push(CustomTextSpan {
+            text: "北".to_string(),
+            anchor,
+            height: text_h,
+            rotation_rad: crate::protocol::upright_rotation_rad(
+                ang - std::f64::consts::FRAC_PI_2,
+            ),
+            align_x: 0.5,
+            align_y: 0.5,
+        });
+    }
+    true
+}
+
+fn push_symbol_strokes(
+    e: &TarchDecodedEntity,
+    cls: &str,
+    scale_ctx: (f64, bool),
+    out: &mut crate::protocol::DecodedCustomRenderable,
+) -> bool {
+    if cls == "TCH_AXIS_LABEL" {
+        if let (Some(c), Some(r)) = (
+            e.center.filter(|&p| finite_pt(p)),
+            axis_label_bubble_radius(e),
+        ) {
+            out.strokes
+                .push(plain_stroke(circle_pts_deterministic(c, r), true, 0.85));
+        }
+        // Always claim TCH_AXIS_LABEL so renderable never falls back to a [start, end] ray.
+        return true;
+    }
+    if cls == "TCH_NORTHTHUMB" {
+        return push_norththumb_renderable(e, out);
+    }
+    if cls == "TCH_ELEVATION" {
+        let (Some([x, y]), Some(h)) = (
+            e.center.filter(|&p| finite_pt(p)),
+            elevation_symbol_height(e),
+        ) else {
+            return false;
+        };
+        let bar_chars = e
+            .label
+            .as_deref()
+            .map_or(3usize, |s| s.trim().chars().count().max(3));
+        let bar_ext = h * 0.6 * bar_chars as f64;
+        out.strokes.push(plain_stroke(
+            vec![[x, y], [x - h * 0.6, y + h], [x + h * 0.6, y + h]],
+            true,
+            0.9,
+        ));
+        out.strokes.push(plain_stroke(
+            vec![[x - h * 0.6, y + h], [x + h * 0.6 + bar_ext, y + h]],
+            false,
+            0.9,
+        ));
+        return true;
+    }
+    if cls == "TCH_DRAWINGINDEX" {
+        let (Some([cx, cy]), Some(r)) = (
+            e.center.filter(|&p| finite_pt(p)),
+            symbol_circle_radius(e),
+        ) else {
+            return false;
+        };
+        out.strokes
+            .push(plain_stroke(circle_pts_deterministic([cx, cy], r), true, 0.9));
+        out.strokes
+            .push(plain_stroke(vec![[cx - r, cy], [cx + r, cy]], false, 0.9));
+        return true;
+    }
+    if cls == "TCH_INDEXPOINTER" {
+        let mut emitted = false;
+        if e.points.len() >= 2 && e.points.iter().all(|&p| finite_pt(p)) {
+            out.strokes.push(plain_stroke(e.points.clone(), false, 0.9));
+            emitted = true;
+        }
+        if let (Some(c), Some(r)) = (e.center.filter(|&p| finite_pt(p)), paper_radius_world(e)) {
+            out.strokes
+                .push(plain_stroke(circle_pts_deterministic(c, r), true, 0.9));
+            emitted = true;
+        }
+        return emitted;
+    }
+    if cls == "TCH_COORD" {
+        if e.points.len() >= 2 && e.points.iter().all(|&p| finite_pt(p)) {
+            let mut pts = e.points.clone();
+            if pts.len() == 2 {
+                let (p0, p2) = (pts[0], pts[1]);
+                let h = resolve_label_height(e, scale_ctx.0, scale_ctx.1);
+                let max_chars = e
+                    .label
+                    .as_deref()
+                    .map_or(10usize, |s| {
+                        s.split('\n')
+                            .map(|l| l.trim_end().chars().count())
+                            .max()
+                            .unwrap_or(10)
+                            .max(6)
+                    });
+                let dir_x = if p2[0] >= p0[0] { 1.0 } else { -1.0 };
+                let shelf_len = max_chars as f64 * h * 0.62;
+                if finite_positive(shelf_len) {
+                    pts.push([p2[0] + dir_x * shelf_len, p2[1]]);
+                }
+            }
+            out.strokes.push(plain_stroke(pts, false, 0.9));
+            return true;
+        }
+        return false;
+    }
+    if e.kind == TarchEntityKind::PipeFitting {
+        let (Some(center), Some(r)) = (e.center.filter(|&p| finite_pt(p)), mep_half_size(e))
+        else {
+            return false;
+        };
+        let dir = e.direction_rad.unwrap_or(0.0);
+        if cls == "TCH_PIPEVALVE" {
+            out.strokes
+                .push(plain_stroke(valve_bowtie_pts(center, r, dir), true, 0.9));
+        } else {
+            let (s, c) = dir.sin_cos();
+            out.strokes
+                .push(plain_stroke(circle_pts_deterministic(center, r), true, 0.9));
+            out.strokes.push(plain_stroke(
+                vec![
+                    [center[0] - r * c, center[1] - r * s],
+                    [center[0] + r * c, center[1] + r * s],
+                ],
+                false,
+                0.8,
+            ));
+            out.strokes.push(plain_stroke(
+                vec![
+                    [center[0] + r * s, center[1] - r * c],
+                    [center[0] - r * s, center[1] + r * c],
+                ],
+                false,
+                0.8,
+            ));
+        }
+        return true;
+    }
+    if e.kind == TarchEntityKind::Equipment {
+        if let Some(pts) = equipment_outline_pts(e) {
+            out.strokes.push(plain_stroke(pts, true, 0.9));
+            return true;
+        }
+    }
+    false
+}
+
+fn push_label_texts(
+    e: &TarchDecodedEntity,
+    cls: &str,
+    scale_ctx: (f64, bool),
+    out: &mut crate::protocol::DecodedCustomRenderable,
+) {
+    use crate::protocol::CustomTextSpan;
+    for span in &e.extra_texts {
+        if finite_pt(span.anchor) && finite_positive(span.height) && !span.text.trim().is_empty() {
+            out.texts.push(span.clone());
+        }
+    }
+    // MEP catalog labels store internal TArch block/style IDs (e.g. `<name>(00000628)-00000366`,
+    // `TWTSYS(00000386)`) rather than visible drawing annotations; keep them in `TarchEnabler`
+    // semantic_props and `TarchDecodedEntity.label`, never paint them over pipes/valves.
+    if e.dimension_chain().is_some()
+        || matches!(
+            cls,
+            "TCH_NORTHTHUMB" | "TCH_PIPEVALVE" | "TCH_PIPEFITTING" | "TCH_EQUIPMENT"
+        )
+    {
+        return;
+    }
+    let Some(label) = e.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if cls == "TCH_SHEET"
+        && !e.extra_texts.is_empty()
+        && e.extra_texts.iter().any(|t| t.text.trim() == label)
+    {
+        return;
+    }
+    if cls == "TCH_COORD" {
+        let Some(anchor) = e.end.or(e.center).filter(|&p| finite_pt(p)) else {
+            return;
+        };
+        let height = resolve_label_height(e, scale_ctx.0, scale_ctx.1);
+        let align_x = if e.points.len() >= 2 && e.points[1][0] < e.points[0][0] {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let lines: Vec<&str> = label
+            .split('\n')
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let (dy, align_y) = if lines.len() >= 2 && idx == 0 {
+                (height * 0.15, 0.0_f32)
+            } else if lines.len() >= 2 && idx == 1 {
+                (-height * 0.15, 1.0_f32)
+            } else {
+                (-(idx as f64) * height * 1.5, 0.0_f32)
+            };
+            out.texts.push(CustomTextSpan {
+                text: (*line).to_string(),
+                anchor: [anchor[0], anchor[1] + dy],
+                height,
+                rotation_rad: 0.0,
+                align_x,
+                align_y,
+            });
+        }
+        return;
+    }
+    let (anchor, align_x, align_y) = if cls == "TCH_AXIS_LABEL" {
+        (e.center, 0.5_f32, 0.5_f32)
+    } else if cls == "TCH_ELEVATION" {
+        let shifted = match (
+            e.center.filter(|&p| finite_pt(p)),
+            elevation_symbol_height(e),
+        ) {
+            (Some([x, y]), Some(h)) => Some([x + h * 0.6, y + h * 1.15]),
+            _ => e.center,
+        };
+        (shifted, 0.0_f32, 0.0_f32)
+    } else if cls == "TCH_DRAWINGINDEX" || cls == "TCH_INDEXPOINTER" {
+        (e.center, 0.5_f32, 0.5_f32)
+    } else {
+        (e.center.or(e.start), 0.0_f32, 0.0_f32)
+    };
+    let Some(anchor) = anchor.filter(|&p| finite_pt(p)) else {
+        return;
+    };
+    let height = resolve_label_height(e, scale_ctx.0, scale_ctx.1);
+    let rot = crate::protocol::upright_rotation_rad(e.rotation_deg.unwrap_or(0.0).to_radians());
+    let (nx, ny) = (rot.sin(), -rot.cos());
+    let line_step = height * 1.5;
+    for (idx, line) in label.split('\n').enumerate() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        out.texts.push(CustomTextSpan {
+            text: line.to_string(),
+            anchor: [
+                anchor[0] + idx as f64 * line_step * nx,
+                anchor[1] + idx as f64 * line_step * ny,
+            ],
+            height,
+            rotation_rad: rot,
+            align_x,
+            align_y,
+        });
+    }
+}
+
+/// Single-source-of-truth vector strokes and positioned text spans for a decoded
+/// TianZheng custom entity, shared across `SceneIR`, `render`, and `TarchEnabler`.
+pub(crate) fn renderable(
+    e: &TarchDecodedEntity,
+    doc_dim_scale: f64,
+    is_paper_space: bool,
+) -> crate::protocol::DecodedCustomRenderable {
+    use crate::protocol::DecodedCustomRenderable;
+    let mut out = DecodedCustomRenderable::default();
+    let has_chain = e.dimension_chain().is_some();
+    if has_chain {
+        push_dimension_chain_renderable(e, doc_dim_scale, is_paper_space, &mut out);
+    }
+    let has_detail = !e.detail_polylines.is_empty();
+    for poly in &e.detail_polylines {
+        if poly.points.len() >= 2 && poly.points.iter().all(|&p| finite_pt(p)) {
+            out.strokes.push(plain_stroke(poly.points.clone(), poly.closed, 1.0));
+        }
+    }
+    let cls = e.dxf_class.to_ascii_uppercase();
+    let specialized_done = if e.kind == TarchEntityKind::Pipe {
+        push_pipe_stroke(e, &mut out)
+    } else {
+        push_symbol_strokes(e, &cls, (doc_dim_scale, is_paper_space), &mut out)
+    };
+    if !specialized_done && !has_detail && !has_chain {
+        if let Some(shape) = outline(e) {
+            out.strokes
+                .push(plain_stroke(shape.points, shape.closed, shape.width_mul));
+        } else if e.kind == TarchEntityKind::Text
+            && e.points.len() >= 2
+            && e.points.iter().all(|&p| finite_pt(p))
+        {
+            out.strokes.push(plain_stroke(e.points.clone(), false, 1.0));
+        }
+    }
+    push_label_texts(e, &cls, (doc_dim_scale, is_paper_space), &mut out);
+    out
 }
 
 /// Synthesize fallback `RichPrimitive` vector geometry for decoded TianZheng entities
@@ -1626,80 +2260,6 @@ fn decode_raw_view_binary(
         raw.entity_mode,
         dim_scale,
     )
-}
-
-fn push_decoded_shape_primitive(
-    out: &mut Vec<cad_plugin_api::CanonicalPrimitiveDto>,
-    decoded: &TarchDecodedEntity,
-    layer: &Option<String>,
-) {
-    use cad_plugin_api::CanonicalPrimitiveDto;
-    if !decoded.detail_polylines.is_empty() {
-        for poly in &decoded.detail_polylines {
-            if poly.points.len() >= 2 {
-                out.push(CanonicalPrimitiveDto::Polyline2D {
-                    points: poly.points.clone(),
-                    bulges: Vec::new(),
-                    closed: poly.closed,
-                    layer: layer.clone(),
-                    aci_color: None,
-                    lineweight_mm: None,
-                    linetype: None,
-                });
-            }
-        }
-        return;
-    }
-    if decoded.points.len() >= 2 {
-        let closed = matches!(
-            decoded.dxf_class.to_ascii_uppercase().as_str(),
-            "TCH_WALL"
-                | "TCH_CURTAIN_WALL"
-                | "TCH_COLUMN"
-                | "TCH_BALCONY"
-                | "TCH_SLAB"
-                | "TCH_STEP"
-                | "TCH_APRON"
-                | "TCH_MOUNTROOF"
-                | "TCH_RECTSTAIR"
-                | "TCH_PARALLELSTAIR"
-                | "TCH_SPACE"
-        );
-        out.push(CanonicalPrimitiveDto::Polyline2D {
-            points: decoded.points.clone(),
-            bulges: Vec::new(),
-            closed,
-            layer: layer.clone(),
-            aci_color: None,
-            lineweight_mm: None,
-            linetype: None,
-        });
-    } else if decoded.dxf_class.eq_ignore_ascii_case("TCH_DRAWINGINDEX") {
-        if let (Some(center), Some(radius)) =
-            (decoded.center, decoded.width.filter(|r| r.is_finite() && *r > 0.0))
-        {
-            out.push(CanonicalPrimitiveDto::Circle {
-                center,
-                radius,
-                layer: layer.clone(),
-                aci_color: None,
-                lineweight_mm: None,
-                linetype: None,
-            });
-        }
-    } else if decoded.dxf_class.eq_ignore_ascii_case("TCH_RADIUSDIM") {
-        if let (Some(start), Some(end)) = (decoded.start, decoded.end) {
-            out.push(CanonicalPrimitiveDto::Polyline2D {
-                points: vec![start, end],
-                bulges: Vec::new(),
-                closed: false,
-                layer: layer.clone(),
-                aci_color: None,
-                lineweight_mm: None,
-                linetype: None,
-            });
-        }
-    }
 }
 
 impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
@@ -1845,67 +2405,26 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
             } else {
                 Some(raw.layer.clone())
             };
-            // Dimension runs come fully converted from the shared builder on
-            // the decoded entity (single conversion-semantics source); this
-            // path only maps the chain into canonical primitives.
-            if let Some(chain) = decoded.dimension_chain() {
-                let n = chain.dimline.len();
-                if n >= 2 {
+            let expanded = renderable(&decoded, dim_scale, raw.entity_mode == Some(1));
+            for stroke in expanded.strokes {
+                if stroke.points.len() >= 2 {
                     out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
-                        points: vec![chain.dimline[0], chain.dimline[n - 1]],
+                        points: stroke.points,
                         bulges: Vec::new(),
-                        closed: false,
+                        closed: stroke.closed,
                         layer: layer.clone(),
                         aci_color: None,
                         lineweight_mm: None,
                         linetype: None,
                     });
-                    // Extension lines tie every measured point to the dimension line;
-                    // a degraded chain draws the dimension line on the measured line,
-                    // so they would be zero-length and are skipped.
-                    if !chain.degraded {
-                        for (m, d) in chain.measured.iter().zip(chain.dimline.iter()) {
-                            out.primitives.push(CanonicalPrimitiveDto::Polyline2D {
-                                points: vec![*m, *d],
-                                bulges: Vec::new(),
-                                closed: false,
-                                layer: layer.clone(),
-                                aci_color: None,
-                                lineweight_mm: None,
-                                linetype: None,
-                            });
-                        }
-                    }
-                    let text_height = chain.label_height.unwrap_or(3.0 * dim_scale.max(1.0));
-                    let dir = decoded.direction_rad.unwrap_or(0.0);
-                    for (mid, content) in &chain.labels {
-                        out.primitives.push(CanonicalPrimitiveDto::Text {
-                            position: *mid,
-                            content: content.clone(),
-                            height: text_height,
-                            rotation_rad: dir,
-                            layer: layer.clone(),
-                            aci_color: None,
-                        });
-                    }
                 }
             }
-            push_decoded_shape_primitive(&mut out.primitives, &decoded, &layer);
-            if let (Some(label), Some(center)) = (&decoded.label, decoded.center) {
+            for span in expanded.texts {
                 out.primitives.push(CanonicalPrimitiveDto::Text {
-                    position: center,
-                    content: label.clone(),
-                    height: decoded.height.unwrap_or(0.0),
-                    rotation_rad: decoded.rotation_deg.unwrap_or(0.0).to_radians(),
-                    layer: layer.clone(),
-                    aci_color: None,
-                });
-            } else if let (Some(label), Some(start)) = (&decoded.label, decoded.start) {
-                out.primitives.push(CanonicalPrimitiveDto::Text {
-                    position: start,
-                    content: label.clone(),
-                    height: decoded.height.unwrap_or(0.0),
-                    rotation_rad: decoded.rotation_deg.unwrap_or(0.0).to_radians(),
+                    position: span.anchor,
+                    content: span.text,
+                    height: span.height,
+                    rotation_rad: span.rotation_rad,
                     layer: layer.clone(),
                     aci_color: None,
                 });
@@ -2751,11 +3270,221 @@ mod tests {
 
         let (heights, polylines) = summarize(&decode(Some(50.0)));
         assert_eq!(heights, vec![150.0; 3]);
-        assert_eq!(polylines, 1 + 4);
+        assert_eq!(polylines, 1 + 4 + 4);
 
         let (heights, polylines) = summarize(&decode(None));
         assert_eq!(heights, vec![300.0; 3]);
-        assert_eq!(polylines, 1);
+        assert_eq!(polylines, 1 + 4);
+    }
+}
+
+#[cfg(test)]
+mod renderable_tests {
+    use super::*;
+    use crate::protocol::{CustomPolyline, CustomTextSpan};
+    use cad_plugin_api::CustomEntityRawView;
+
+    fn sample_entity(dxf_class: &str, kind: TarchEntityKind) -> TarchDecodedEntity {
+        TarchDecodedEntity {
+            handle: "10".to_string(),
+            dxf_class: dxf_class.to_string(),
+            kind,
+            layer: "0".to_string(),
+            has_proxy_graphics: false,
+            decoded_from: "test",
+            experimental_heuristic: false,
+            start: None,
+            end: None,
+            center: None,
+            width: None,
+            height: None,
+            thickness: None,
+            rotation_deg: None,
+            label: None,
+            properties: std::collections::BTreeMap::new(),
+            text_items: Vec::new(),
+            points: Vec::new(),
+            direction_rad: None,
+            dimline_offset: None,
+            measurements: Vec::new(),
+            measurement_labels: Vec::new(),
+            object_scale: None,
+            object_scale_source: None,
+            dimline_offset_unavailable_reason: None,
+            detail_polylines: Vec::new(),
+            extra_texts: Vec::new(),
+            dimension_run_unavailable_reason: None,
+        }
+    }
+
+    #[test]
+    fn axis_label_emits_bubble_never_long_ray() {
+        let mut e = sample_entity("TCH_AXIS_LABEL", TarchEntityKind::Axis);
+        e.start = Some([0.0, 0.0]);
+        e.end = Some([17_272_000.0, 0.0]);
+        e.center = Some([100.0, 200.0]);
+        e.object_scale = Some(100.0);
+        e.label = Some("1".to_string());
+
+        let out_line = outline(&e).expect("axis label bubble outline");
+        assert!(out_line.closed);
+        assert_eq!(out_line.points.len(), 64);
+        assert!(out_line.points.iter().all(|p| (p[0] - 100.0).abs() <= 400.1));
+
+        let rend = renderable(&e, 100.0, false);
+        assert_eq!(rend.strokes.len(), 1);
+        assert!(rend.strokes[0].closed);
+        assert!(rend.strokes[0].points.iter().all(|p| p[0] < 1000.0));
+        assert_eq!(rend.texts.len(), 1);
+        assert_eq!(rend.texts[0].text, "1");
+        assert_eq!(rend.texts[0].anchor, [100.0, 200.0]);
+        assert_eq!((rend.texts[0].align_x, rend.texts[0].align_y), (0.5, 0.5));
+    }
+
+    #[test]
+    fn dimension2_flips_upside_down_labels_and_emits_oblique_ticks() {
+        let mut e = sample_entity("TCH_DIMENSION2", TarchEntityKind::Dimension);
+        e.start = Some([5000.0, 1000.0]);
+        e.direction_rad = Some(std::f64::consts::PI);
+        e.dimline_offset = Some(300.0);
+        e.measurements = vec![2400.0, 300.0, 1598.0];
+        e.height = Some(150.0);
+
+        let rend = renderable(&e, 100.0, false);
+        // 1 dimline + 4 extension lines + 4 oblique ticks
+        assert_eq!(rend.strokes.len(), 9);
+        assert_eq!(rend.texts.len(), 3);
+        for span in &rend.texts {
+            assert!(span.rotation_rad.abs() < 1e-9, "got {}", span.rotation_rad);
+        }
+        assert_eq!(rend.texts[0].text, "2400");
+        assert_eq!(rend.texts[1].text, "300");
+        assert_eq!(rend.texts[2].text, "1598");
+    }
+
+    #[test]
+    fn norththumb_emits_circle_needle_and_north_glyph() {
+        let mut e = sample_entity("TCH_NORTHTHUMB", TarchEntityKind::Symbol);
+        e.center = Some([1000.0, 2000.0]);
+        e.width = Some(1200.0);
+        e.rotation_deg = Some(90.0);
+
+        let rend = renderable(&e, 100.0, false);
+        assert_eq!(rend.strokes.len(), 3);
+        assert_eq!(rend.strokes[0].points.len(), 64);
+        assert!(rend.strokes[2].force_solid);
+        assert_eq!(rend.texts.len(), 1);
+        assert_eq!(rend.texts[0].text, "北");
+        assert!((rend.texts[0].height - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pipevalve_emits_bowtie_outline_and_enabler_primitives() {
+        let mut e = sample_entity("TCH_PIPEVALVE", TarchEntityKind::PipeFitting);
+        e.center = Some([300.0, 400.0]);
+        e.width = Some(200.0);
+        e.direction_rad = Some(0.0);
+        e.label = Some("BV(00000628)-00000366".to_string());
+
+        let ol = outline(&e).expect("valve outline");
+        assert!(ol.closed);
+        assert_eq!(ol.points.len(), 4);
+
+        let rend = renderable(&e, 100.0, false);
+        assert_eq!(rend.strokes.len(), 1);
+        assert_eq!(rend.strokes[0].points.len(), 4);
+        assert!(
+            rend.texts.is_empty(),
+            "internal MEP catalog IDs must not be painted onto the drawing canvas"
+        );
+
+        let reg = crate::domains::default_enabler_registry();
+        let rec = reg.decode_entity(&CustomEntityRawView {
+            handle: 0x55,
+            dxf_name: "TCH_PIPEVALVE".to_string(),
+            layer: "PIPE".to_string(),
+            dxf_codes: vec![
+                (10, "300.0".to_string()),
+                (20, "400.0".to_string()),
+                (40, "200.0".to_string()),
+            ],
+            dim_scale: Some(100.0),
+            ..Default::default()
+        });
+        assert!(!rec.output.primitives.is_empty());
+    }
+
+    #[test]
+    fn coord_emits_shelf_and_splits_xy_above_and_below() {
+        let mut e = sample_entity("TCH_COORD", TarchEntityKind::Symbol);
+        e.points = vec![[100.0, 200.0], [110.0, 215.0]];
+        e.end = Some([110.0, 215.0]);
+        e.height = Some(2.5);
+        e.label = Some("X=3927541.836\nY=464316.184".to_string());
+
+        let rend = renderable(&e, 1.0, false);
+        assert_eq!(rend.strokes.len(), 1);
+        assert_eq!(rend.strokes[0].points.len(), 3);
+        assert!(rend.strokes[0].points[2][0] > 110.0);
+        assert!((rend.strokes[0].points[2][1] - 215.0).abs() < 1e-9);
+        assert_eq!(rend.texts.len(), 2);
+        assert!(rend.texts[0].anchor[1] > 215.0);
+        assert!(rend.texts[1].anchor[1] < 215.0);
+        assert_eq!(rend.texts[0].align_x, 0.0);
+    }
+
+    #[test]
+    fn elevation_emits_triangle_bar_and_label_span() {
+        let mut e = sample_entity("TCH_ELEVATION", TarchEntityKind::Elevation);
+        e.center = Some([1000.0, 2000.0]);
+        e.height = Some(300.0);
+        e.label = Some("9.908".to_string());
+
+        let rend = renderable(&e, 100.0, false);
+        assert_eq!(rend.strokes.len(), 2);
+        assert!(rend.strokes[0].closed);
+        assert!(!rend.strokes[1].closed);
+        assert_eq!(rend.texts.len(), 1);
+        assert_eq!(rend.texts[0].text, "9.908");
+        assert!(rend.texts[0].anchor[1] > 2300.0);
+    }
+
+    #[test]
+    fn sheet_forwards_detail_polylines_and_extra_texts_without_duplicate_title() {
+        let mut e = sample_entity("TCH_SHEET", TarchEntityKind::Other);
+        e.label = Some("门窗表".to_string());
+        e.detail_polylines = vec![CustomPolyline {
+            points: vec![[0.0, 0.0], [1000.0, 0.0], [1000.0, 500.0], [0.0, 500.0]],
+            closed: true,
+        }];
+        e.extra_texts = vec![
+            CustomTextSpan {
+                text: "门窗表".to_string(),
+                anchor: [500.0, 450.0],
+                height: 25.0,
+                rotation_rad: 0.0,
+                align_x: 0.5,
+                align_y: 0.5,
+            },
+            CustomTextSpan {
+                text: "M1021".to_string(),
+                anchor: [200.0, 250.0],
+                height: 20.0,
+                rotation_rad: 0.0,
+                align_x: 0.0,
+                align_y: 0.5,
+            },
+        ];
+
+        let ol = outline(&e).expect("sheet bbox outline");
+        assert!(ol.closed);
+        assert_eq!(ol.points.len(), 4);
+
+        let rend = renderable(&e, 1.0, false);
+        assert_eq!(rend.strokes.len(), 1);
+        assert_eq!(rend.texts.len(), 2);
+        assert_eq!(rend.texts[0].text, "门窗表");
+        assert_eq!(rend.texts[1].text, "M1021");
     }
 }
 
