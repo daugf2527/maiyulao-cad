@@ -16,9 +16,9 @@
 
 [English](./README.md) | **简体中文** · [下载](https://github.com/daugf2527/maiyulao-cad/releases/latest) · [文档索引](./docs/README.md) · [更新日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md) · [行为准则](./CODE_OF_CONDUCT.md)
 
-> **💎 本项目由 [AIPayPro](https://aipaypro.net/?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad) 赞助** · ChatGPT Plus / Pro 免密码原号直充，支付宝 / 微信 / USDT 秒发，30 天质保。
-> <a href="https://aipaypro.net/?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad"><picture><source media="(prefers-color-scheme: dark)" srcset="https://aipaypro.net/brand/aipaypro-logo-v2-on-dark.png"><img src="https://aipaypro.net/brand/aipaypro-logo-v2.png" height="28" alt="AIPayPro"></picture></a>
-> 👉 [立即开通 / 查价](https://aipaypro.net/?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad) · [已有 Plus 补差升 Pro](https://aipaypro.net/upgrade?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad)
+> **💎 本项目由 [AIPayPro](https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad) 赞助** · ChatGPT Plus / Pro 免密码原号直充，支付宝 / 微信 / USDT 秒发，30 天质保。
+> <a href="https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad"><picture><source media="(prefers-color-scheme: dark)" srcset="https://aipaypro.net/brand/aipaypro-logo-v2-on-dark.png"><img src="https://aipaypro.net/brand/aipaypro-logo-v2.png" height="28" alt="AIPayPro"></picture></a>
+> 👉 [立即开通 / 查价](https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad) · [已有 Plus 补差升 Pro](https://aipaypro.net/upgrade?utm_source=github&utm_medium=readme_zh&utm_campaign=maiyulao-cad)
 
 电脑没装 AutoCAD，DWG 图纸打不开？天正图纸打开全是代理对象、门窗墙柱不显示？Mac 上看不了 DWG？要数门窗阀门、量管线面积、查假尺寸、几百张 DWG 批量转 PDF，或者让 AI 从零画一张户型图、压力管道焊点图？把图纸交给你的 AI，它直接读几何、图块、图层和文字，拿到真数字，不用对着截图猜；画图也是真生成能打开的 DWG/DXF，不是生成一张图片。
 
