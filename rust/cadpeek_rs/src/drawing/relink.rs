@@ -1,5 +1,4 @@
-//! Exact support subdivision and its inverse require an isolated operation.
-//! Explicit reconnect sequences merge their validated links for readback.
+//! Explicit support steps merge their validated links for final readback.
 use super::{
     associative::AssociativeHatchIndex,
     batch::{handle, hex, Batch},
@@ -69,13 +68,20 @@ fn interior(line: Line, p: Point) -> Result<(), String> {
 }
 
 impl Links {
-    pub(super) fn merge_reconnect(&mut self, step: Self) {
+    pub(super) fn verifies_dimension(&self, id: Handle) -> bool {
+        self.dimensions.contains(&id)
+    }
+
+    pub(super) fn merge_supports(&mut self, step: Self) {
+        self.lines.extend(step.lines);
         self.hatches.extend(step.hatches);
         self.dimensions.extend(step.dimensions);
     }
 
-    pub(super) fn set_reconnected_lines(&mut self, lines: &BTreeSet<Handle>) {
-        self.lines = lines.iter().copied().collect();
+    pub(super) fn retain_live_lines(&mut self, deleted: &HashSet<Handle>) {
+        self.lines.retain(|h| !deleted.contains(h));
+        self.lines.sort_unstable();
+        self.lines.dedup();
     }
 
     fn index(&self, doc: &CadDocument) -> Result<AssociativeHatchIndex, CadError> {
@@ -197,7 +203,7 @@ pub(super) fn apply(
     let cmd: Edit = serde_json::from_value(raw).map_err(|e| e.to_string())?;
     let (first, other, at) = match cmd {
         Edit::Break { handle_hex, at } => (handle(&handle_hex)?, None, Point::new(at[0], at[1])),
-        Edit::Join { handles: [a, b] } => (handle(&a)?, Some(handle(&b)?), Point::ORIGIN),
+        Edit::Join { handles: [a, b] } => (batch.reference(&a)?, Some(batch.reference(&b)?), Point::ORIGIN),
     };
     let (e, line) = source(doc, first)?;
     let inputs: Vec<_> = std::iter::once(first).chain(other).collect();

@@ -382,7 +382,7 @@ pub(super) fn verify(
         verify_driven(working, read, id)?;
         // Reconnect validates all endpoints together with the new HATCH
         // index. An independent trim/extend needs the same exact guard.
-        if batch.endpoint_edit.is_some() {
+        if batch.endpoint_edit.is_some() || !batch.sequence_cuts.is_empty() {
             super::relink::endpoints::validate(read, id).map_err(CadError::lossy_write_refused)?;
         }
     }
@@ -390,14 +390,24 @@ pub(super) fn verify(
         if let Some(link) = joint::link(original, h).filter(|link| link.dim == h) {
             link.verify(original, read, batch)?;
         }
-        let unchanged = original.objects.get(&id) == read.objects.get(&id);
+        // Links::verify checks every slot and the reciprocal reactors of
+        // these exact DIMASSOCs against the final staged document.
+        if working.objects.get(&id) != original.objects.get(&id)
+            && !batch.relink.as_ref().is_some_and(|links| links.verifies_dimension(id))
+        {
+            return Err(CadError::lossy_write_refused("unverified DIMASSOC migration"));
+        }
+        let unchanged = working.objects.get(&id) == read.objects.get(&id);
         let linked = joint::link(read, h).is_some_and(|link| link.id == id)
             || label_association(read, h) == Some(id)
             || references(read, id, h)
                 && read
                     .get_entity(h)
                     .is_some_and(|e| e.common().reactors.contains(&id));
-        if !unchanged || !linked {
+        let retired = batch.retired_links.get(&(id, h)) == Some(&"DIMASSOC")
+            && !references(read, id, h)
+            && read.get_entity(h).is_none_or(|e| !e.common().reactors.contains(&id));
+        if !unchanged || !(linked || retired) {
             return Err(CadError::lossy_write_refused(format!(
                 "dimension association changed at {h}"
             )));

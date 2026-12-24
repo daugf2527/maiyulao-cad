@@ -327,3 +327,6 @@ mod identity;
 
 #[path = "assoc_cases/shared.rs"]
 mod shared;
+
+#[path = "assoc_cases/sequence.rs"]
+mod sequence;

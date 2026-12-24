@@ -96,6 +96,7 @@ pub(super) struct Batch {
     pub relink: Option<super::relink::Links>,
     pub reconnected: BTreeSet<Handle>,
     pub endpoint_edit: Option<Handle>,
+    pub sequence_cuts: BTreeSet<Handle>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
     touch_counts: HashMap<Handle, usize>,
@@ -138,7 +139,7 @@ pub(super) fn handle(s: &str) -> Result<Handle, String> {
 }
 
 impl Batch {
-    pub fn reserve(&mut self, count: usize, weight: usize) -> Result<(), String> {
+    fn check_entity_limit(&self, count: usize) -> Result<(), String> {
         let cap = if self.max_entities == 0 {
             super::MAX_DRAWING_ENTITIES
         } else {
@@ -147,6 +148,11 @@ impl Batch {
         if self.created.len().saturating_add(count) > cap {
             return Err(format!("maximum {cap} generated Model entities"));
         }
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, count: usize, weight: usize) -> Result<(), String> {
+        self.check_entity_limit(count)?;
         self.budget = self
             .budget
             .checked_sub(count.saturating_mul(weight.max(1)))
