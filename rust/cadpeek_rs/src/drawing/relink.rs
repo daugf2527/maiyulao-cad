@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 pub(super) mod endpoints;
 mod adjust;
+mod curves;
 mod rebind;
 mod merge;
 mod repair;
@@ -43,22 +44,27 @@ pub(super) struct Partition {
 }
 
 pub(super) fn source(doc: &CadDocument, h: Handle) -> Result<(EntityType, Line), String> {
-    let mut e = doc.get_entity(h).ok_or("missing LINE")?.clone();
+    let e = clean_support(doc, h)?;
     let line = geometry::line(&e)?;
+    Ok((e, line))
+}
+
+fn clean_support(doc: &CadDocument, h: Handle) -> Result<EntityType, String> {
+    let mut e = doc.get_entity(h).ok_or("missing support")?.clone();
     let c = e.common_mut();
     if !c.extended_data.is_empty()
         || c.has_ds_data
         || c.graphic_data.is_some()
         || crate::geometry_core::extrusion_thickness(&e) != 0.
     {
-        return Err("cannot repartition LINE with attached data or thickness".into());
+        return Err("cannot repartition support with attached data or thickness".into());
     }
-    // Validate ownership, layer and dictionary as for an independent LINE.
+    // Validate ownership, layer and dictionary as for an independent entity.
     // The original reactors are verified separately before any link is retired.
     e.common_mut().reactors.clear();
     e.common_mut().raw_record = None;
-    transforms::validate(doc, &e, "LINE", None)?;
-    Ok((e, line))
+    transforms::validate(doc, &e, e.as_entity().entity_type(), None)?;
+    Ok(e)
 }
 
 fn interior(line: Line, p: Point) -> Result<(), String> {
@@ -157,7 +163,7 @@ impl Links {
             }
         }
         if links.hatches.is_empty() && links.dimensions.is_empty() {
-            return Err("preserve requires associated LINEs".into());
+            return Err("preserve requires associated supports".into());
         }
         if !links.hatches.is_empty() {
             let index = links.index(doc).map_err(|e| e.to_string())?;
@@ -184,7 +190,7 @@ impl Links {
             let a = work.get_entity(h).ok_or_else(bad)?;
             let b = read.get_entity(h).ok_or_else(bad)?;
             if !writeback::same_common(a.common(), b.common())
-                || geometry::line(a).map_err(|_| bad())? != geometry::line(b).map_err(|_| bad())?
+                || !curves::same_geometry(a, b)
             {
                 return Err(bad());
             }
@@ -232,7 +238,6 @@ pub(super) fn apply(
         Edit::Break { handle_hex, at } => (handle(&handle_hex)?, None, Point::new(at[0], at[1])),
         Edit::Join { handles: [a, b] } => (batch.reference(&a)?, Some(batch.reference(&b)?), Point::ORIGIN),
     };
-    let (e, line) = source(doc, first)?;
     let inputs: Vec<_> = std::iter::once(first).chain(other).collect();
     let mut links = Links::collect(doc, &inputs)?;
     if links.hatches.is_empty() {
@@ -240,6 +245,67 @@ pub(super) fn apply(
             endpoints::validate(doc, id)?;
         }
     }
+    let split = other.is_none();
+    let (second, partition) = if matches!(doc.get_entity(first), Some(EntityType::Arc(_))) {
+        if !links.hatches.is_empty() {
+            return Err("cannot repartition a curved HATCH support".into());
+        }
+        (curves::partition(doc, batch, first, other, at)?, None)
+    } else {
+        let p = partition_line(doc, batch, first, other, at)?;
+        (p.second, Some(p))
+    };
+    batch.modified.insert(first);
+    links.lines.push(first);
+    if split {
+        links.lines.push(second);
+    }
+    for &id in &links.hatches {
+        hatch_loop::repartition(doc, id, partition.ok_or("missing linear partition")?).map_err(|e| e.to_string())?;
+        batch.modified.insert(id);
+        for &h in &inputs {
+            batch.retired_links.insert((id, h), "HATCH boundary");
+        }
+        for &h in &links.lines {
+            doc.get_entity_mut(h)
+                .ok_or("missing support")?
+                .common_mut()
+                .reactors
+                .push(id);
+        }
+    }
+    for &id in &links.dimensions {
+        endpoints::remap(doc, id, endpoints::Transfer { first, second, split }, batch)?;
+    }
+    if let Some(h) = other {
+        doc.remove_entity(h).ok_or("missing joined LINE")?;
+        batch.modified.insert(h);
+        batch.deleted.insert(h);
+    }
+    let mut receipt = json!({"op":if split {"break"}else{"join"},"on_association":"preserve",
+        "source_handles":inputs.iter().copied().map(hex).collect::<Vec<_>>(),
+        "result_handles":links.lines.iter().copied().map(hex).collect::<Vec<_>>(),
+        "associations":links.hatches.iter().chain(&links.dimensions).copied().map(hex).collect::<Vec<_>>()});
+    if split {
+        receipt["new_handle_hex"] = json!(hex(second));
+    } else {
+        receipt["removed_handles"] = json!([hex(second)]);
+    }
+    let out = links.lines.clone();
+    batch.relink = Some(links);
+    batch.associations_updated = true;
+    Ok((receipt, out, 1))
+}
+
+
+fn partition_line(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    first: Handle,
+    other: Option<Handle>,
+    at: Point,
+) -> Result<Partition, String> {
+    let (e, line) = source(doc, first)?;
     let part = if let Some(second) = other {
         let (mut f, b) = source(doc, second)?;
         f.common_mut().handle = first;
@@ -273,44 +339,5 @@ pub(super) fn apply(
         part.whole
     };
     derive::replace(doc, first, derive::segment(&e, next)?)?;
-    batch.modified.insert(first);
-    links.lines.push(first);
-    if part.split {
-        links.lines.push(part.second);
-    }
-    for &id in &links.hatches {
-        hatch_loop::repartition(doc, id, part).map_err(|e| e.to_string())?;
-        batch.modified.insert(id);
-        for &h in &inputs {
-            batch.retired_links.insert((id, h), "HATCH boundary");
-        }
-        for &h in &links.lines {
-            doc.get_entity_mut(h)
-                .ok_or("missing support")?
-                .common_mut()
-                .reactors
-                .push(id);
-        }
-    }
-    for &id in &links.dimensions {
-        endpoints::remap(doc, id, part, batch)?;
-    }
-    if let Some(h) = other {
-        doc.remove_entity(h).ok_or("missing joined LINE")?;
-        batch.modified.insert(h);
-        batch.deleted.insert(h);
-    }
-    let mut receipt = json!({"op":if part.split {"break"}else{"join"},"on_association":"preserve",
-        "source_handles":inputs.iter().copied().map(hex).collect::<Vec<_>>(),
-        "result_handles":links.lines.iter().copied().map(hex).collect::<Vec<_>>(),
-        "associations":links.hatches.iter().chain(&links.dimensions).copied().map(hex).collect::<Vec<_>>()});
-    if part.split {
-        receipt["new_handle_hex"] = json!(hex(part.second));
-    } else {
-        receipt["removed_handles"] = json!([hex(part.second)]);
-    }
-    let out = links.lines.clone();
-    batch.relink = Some(links);
-    batch.associations_updated = true;
-    Ok((receipt, out, 1))
+    Ok(part)
 }

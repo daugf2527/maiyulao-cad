@@ -22,7 +22,7 @@ fn pos(p: Point) -> Vector2 {
     Vector2::new(p.x, p.y)
 }
 
-fn slice(source: &EntityType, path: &Path, from: f64, to: f64) -> Result<EntityType, String> {
+pub(in crate::drawing) fn slice(source: &EntityType, path: &Path, from: f64, to: f64) -> Result<EntityType, String> {
     if to - from <= EPS {
         return Err("empty curve interval".into());
     }

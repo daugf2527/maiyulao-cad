@@ -56,6 +56,16 @@ const NEAREST: u8 = 10;
 const MIDPOINT: u8 = 2;
 const EDGE: i32 = 2;
 
+pub(super) fn arc_end(a: &acadrust::entities::Arc) -> Result<f64, String> {
+    use std::f64::consts::TAU;
+    if !(0. ..=TAU).contains(&a.start_angle) || !(0. ..=TAU).contains(&a.end_angle)
+        || !(0. ..TAU).contains(&a.sweep_angle()) || a.sweep_angle() == 0.
+    {
+        return Err("expected a single nonempty ARC sweep".into());
+    }
+    Ok(if a.end_angle > a.start_angle { a.end_angle } else { a.end_angle + TAU })
+}
+
 pub(super) fn resolve(doc: &CadDocument, r: &AssocDimensionReference) -> Result<Vector3, String> {
     let [h] = r.xrefs.as_slice() else {
         return Err("nested or missing snap".into());
@@ -64,6 +74,15 @@ pub(super) fn resolve(doc: &CadDocument, r: &AssocDimensionReference) -> Result<
     let t = r.osnap_distance;
     if r.main_subent_type != EDGE || !t.is_finite() {
         return Err("unsupported LINE subentity".into());
+    }
+    if let Some(e @ EntityType::Arc(a)) = doc.get_entity(*h) {
+        super::path::Path::new(e)?;
+        let end = arc_end(a)?;
+        return match (r.osnap_type, r.main_gs_marker, r.intersection_objects.as_slice()) {
+            (k, 0, []) if k == DimensionOsnap::Start.osnap_type() && t == a.start_angle => Ok(a.start_point()),
+            (k, 0, []) if k == DimensionOsnap::End.osnap_type() && t == end => Ok(a.end_point()),
+            _ => Err("invalid ARC DIMASSOC endpoint".into()),
+        };
     }
     // A single open LWPOLYLINE segment has one unambiguous edge.
     // Only accept its direct endpoints, never a chord of a curved span.

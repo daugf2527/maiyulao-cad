@@ -1,6 +1,6 @@
 //! A split preserves the outer endpoints. Never silently turn a snapped
 //! junction into a nearest-point reference when the junction disappears.
-use super::{dim_links, Batch, Partition};
+use super::{dim_links, Batch};
 use acadrust::{
     entities::Dimension,
     objects::{AssociativeData, DimensionOsnap, ObjectType},
@@ -56,12 +56,23 @@ pub(in crate::drawing) fn validate(doc: &CadDocument, id: Handle) -> Result<(), 
     Ok(())
 }
 
+pub(super) struct Transfer {
+    pub first: Handle,
+    pub second: Handle,
+    pub split: bool,
+}
+
 pub(super) fn remap(
     doc: &mut CadDocument,
     id: Handle,
-    p: Partition,
+    p: Transfer,
     batch: &mut Batch,
 ) -> Result<(), String> {
+    let target = if p.split { p.second } else { p.first };
+    let end_angle = match doc.get_entity(target) {
+        Some(EntityType::Arc(arc)) => Some(dim_links::arc_end(arc)?),
+        _ => None,
+    };
     let Some(ObjectType::Associative(a)) = doc.objects.get_mut(&id) else {
         return Err("missing DIMASSOC".into());
     };
@@ -80,7 +91,10 @@ pub(super) fn remap(
         if !p.split && ((*h == p.first) == end) {
             return Err("cannot remove a dimensioned junction".into());
         }
-        *h = if p.split && end { p.second } else { p.first };
+        *h = if end { target } else { p.first };
+        if let (true, Some(t)) = (end, end_angle) {
+            r.osnap_distance = t;
+        }
     }
     for h in [p.first, p.second] {
         if dim_links::references(doc, id, h) {
