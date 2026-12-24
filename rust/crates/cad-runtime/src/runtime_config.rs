@@ -169,10 +169,13 @@ impl<F: FnMut(&str) -> Option<OsString>> EnvLookup<F> {
         })
     }
 
+    /// First SHX directory variable with a non-blank value, so a blank primary never masks the alias.
     fn shx_dir(&mut self) -> Option<(&'static str, OsString)> {
-        ["MAIYULAO_SHX_DIR", "CADPEEK_SHX_DIR"]
-            .into_iter()
-            .find_map(|key| (self.lookup)(key).map(|value| (key, value)))
+        ["MAIYULAO_SHX_DIR", "CADPEEK_SHX_DIR"].into_iter().find_map(|key| {
+            (self.lookup)(key)
+                .filter(|value| !value.to_string_lossy().trim().is_empty())
+                .map(|value| (key, value))
+        })
     }
 }
 
@@ -400,6 +403,25 @@ mod tests {
 
         let blank = RuntimeConfig::from_lookup(|k| (k == "CADPEEK_OCR_SIDECAR").then_some("  "));
         assert_eq!(blank.ocr_sidecar, None);
+    }
+
+    #[test]
+    fn blank_shx_dir_does_not_mask_the_legacy_name() {
+        let shx_dir = |primary: &'static str, legacy: &'static str| {
+            RuntimeConfig::from_lookup(|k| match k {
+                "MAIYULAO_SHX_DIR" => Some(primary),
+                "CADPEEK_SHX_DIR" => Some(legacy),
+                _ => None,
+            })
+            .shx_dir
+        };
+        for blank in ["", "  ", "\t\n"] {
+            assert_eq!(shx_dir(blank, "/old/shx"), Some(("CADPEEK_SHX_DIR", OsString::from("/old/shx"))), "{blank:?}");
+            assert_eq!(shx_dir("/new/shx", blank), Some(("MAIYULAO_SHX_DIR", OsString::from("/new/shx"))), "{blank:?}");
+            assert_eq!(shx_dir(blank, blank), None, "{blank:?}");
+        }
+        // Only blank values are skipped; a non-blank value is passed on untouched.
+        assert_eq!(shx_dir(" /new/shx ", "/old/shx"), Some(("MAIYULAO_SHX_DIR", OsString::from(" /new/shx "))));
     }
 
     #[test]
