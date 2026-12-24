@@ -20,10 +20,26 @@ pub(super) enum Weight {
     Millimeters(String),
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum ColorSpec {
+    Index(u8),
+    Named(String),
+}
+
 impl Weight {
     pub fn native(self) -> Result<LineWeight, String> {
         let n = match self {
             Self::Hundredths(n) => n,
+            Self::Millimeters(s) if s.trim().eq_ignore_ascii_case("bylayer") => {
+                return Ok(LineWeight::ByLayer);
+            }
+            Self::Millimeters(s) if s.trim().eq_ignore_ascii_case("byblock") => {
+                return Ok(LineWeight::ByBlock);
+            }
+            Self::Millimeters(s) if s.trim().eq_ignore_ascii_case("default") => {
+                return Ok(LineWeight::Default);
+            }
             Self::Millimeters(s) => {
                 let v = s
                     .strip_suffix("mm")
@@ -83,22 +99,31 @@ pub(super) fn line_type(doc: &CadDocument, name: &str) -> Result<String, String>
         .ok_or_else(|| format!("unknown linetype {name}"))
 }
 
+impl ColorSpec {
+    fn native(self) -> Result<Color, String> {
+        match self {
+            Self::Index(index) if index == 0 => Err("color must be 1..255".into()),
+            Self::Index(index) => Ok(Color::from_index(index.into())),
+            Self::Named(name) if name.eq_ignore_ascii_case("bylayer") => Ok(Color::ByLayer),
+            Self::Named(name) if name.eq_ignore_ascii_case("byblock") => Ok(Color::ByBlock),
+            Self::Named(_) => Err("color must be an ACI index, ByLayer, or ByBlock".into()),
+        }
+    }
+}
+
 pub(super) fn apply(
     doc: &CadDocument,
     e: &mut EntityType,
     w: Option<Weight>,
-    color: Option<u8>,
+    color: Option<ColorSpec>,
     lt: Option<String>,
 ) -> Result<(), String> {
     let c = e.common_mut();
     if let Some(w) = w {
         c.line_weight = w.native()?;
     }
-    if let Some(index) = color {
-        if index == 0 {
-            return Err("color must be 1..255".into());
-        }
-        c.color = Color::from_index(index.into());
+    if let Some(color) = color {
+        c.color = color.native()?;
         c.color_name = None;
     }
     if let Some(name) = lt {
@@ -255,4 +280,25 @@ pub(super) fn pattern(
         return Err("invalid hatch pattern origin".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ColorSpec, Weight};
+
+    #[test]
+    fn special_color_and_lineweight_names_are_native_values() {
+        let by_layer: ColorSpec = serde_json::from_value(serde_json::json!("ByLayer")).unwrap();
+        let by_block: ColorSpec = serde_json::from_value(serde_json::json!("ByBlock")).unwrap();
+        assert!(matches!(by_layer.native(), Ok(acadrust::Color::ByLayer)));
+        assert!(matches!(by_block.native(), Ok(acadrust::Color::ByBlock)));
+        assert!(matches!(
+            Weight::Millimeters("ByLayer".into()).native(),
+            Ok(acadrust::types::LineWeight::ByLayer)
+        ));
+        assert!(matches!(
+            Weight::Millimeters("Default".into()).native(),
+            Ok(acadrust::types::LineWeight::Default)
+        ));
+    }
 }

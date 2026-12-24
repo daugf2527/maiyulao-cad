@@ -77,7 +77,7 @@ enum Command {
         attributes: Option<super::attributes::Values>,
         layer: Option<String>,
         lineweight: Option<Weight>,
-        color: Option<u8>,
+        color: Option<super::properties::ColorSpec>,
         linetype: Option<String>,
         value: Option<String>,
         text_override: Option<String>,

@@ -969,7 +969,7 @@ macro_rules! operations_schema {
             "picks":{"type":"array","minItems":2,"maxItems":2,"description":"One point on each retained side of crossing lines."},
             "id":{"type":"string"},"ref":{"type":"string"},"handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
             "type":{"type":"string"},"etype":{"type":"string"},"block":{"type":"string"},
-            "layer":{"type":"string"},"color":{"type":"integer"},"linetype":{"type":"string"},
+            "layer":{"type":"string"},"color":{"anyOf":[{"type":"integer","minimum":1,"maximum":255},{"enum":["ByLayer","ByBlock"]}]},"linetype":{"type":"string"},
             "lineweight":{"type":["integer","string"]},"text_override":{"type":"string"},"offset":{"type":"number"},
             "distance":{"type":"number","exclusiveMinimum":0},"side":{"enum":["left","right","inside","outside"]},
             "against":{"type":"array","items":{"type":"string"}},"end":{"anyOf":[{"enum":["start","end"]},{"type":["array","object"]}],"description":"extend: the end to move. add/set: alias of to."},

@@ -517,7 +517,7 @@ struct AssocHatchPayload {
     #[serde(default = "default_true_flag")]
     associative: bool,
     layer: Option<String>,
-    color: Option<u8>,
+    color: Option<super::properties::ColorSpec>,
     linetype: Option<String>,
     lineweight: Option<super::properties::Weight>,
     pattern: Option<String>,
