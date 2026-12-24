@@ -37,6 +37,7 @@ jobs:
       rust: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.rust }}
       python: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.python }}
       npm: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.npm }}
+      web: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.web }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
@@ -65,6 +66,9 @@ jobs:
               - 'npm/**'
               - 'package.json'
               - 'tests/node_runtime.test.js'
+              - '.github/workflows/ci.yml'
+            web:
+              - 'web/**'
               - '.github/workflows/ci.yml'
 
   rust-tests:
@@ -493,6 +497,26 @@ jobs:
         run: .venv/bin/python scripts/eval/ci_gate.py
       - name: Check synthetic geometry, PDF, catalog and XREF regressions
         run: .venv/bin/python scripts/eval/refactor_gate.py rust/cadpeek_rs/target/ci/maiyulao-cad
+
+  web:
+    name: Web UI Lint, Tests & Build
+    needs: [changes]
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
 
   npm-pack:
     name: npm Package Check
