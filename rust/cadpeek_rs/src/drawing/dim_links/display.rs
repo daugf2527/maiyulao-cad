@@ -2,7 +2,7 @@
 //! no formatting. For changed lengths, carry each witness/arrow in its own
 //! dimension frame and let acadrust evaluate the effective DIMSTYLE.
 use super::{
-    ink, near, snap, witnesses, Batch, CadDocument, Dimension, EntityType, Handle, Vector3,
+    geometry, ink, near, witnesses, Batch, CadDocument, Dimension, EntityType, Handle, Vector3,
 };
 use crate::drawing::dimensions::label_content;
 use kurbo::Line;
@@ -323,10 +323,11 @@ fn angular(dim: &mut Dimension, p: [Vector3; 4], parts: &mut [EntityType]) -> Re
         d.definition_point,
     ];
     let center = |[a, b, c, d]: [Vector3; 4]| {
-        let point = Line::new(snap::xy(a), snap::xy(b))
-            .crossing_point(Line::new(snap::xy(c), snap::xy(d)))
-            .filter(|v| v.is_finite())
-            .ok_or("undefined angular center")?;
+        let point = geometry::crossing(
+            Line::new(geometry::xy(a), geometry::xy(b)),
+            Line::new(geometry::xy(c), geometry::xy(d)),
+        )
+        .ok_or("undefined angular center")?;
         Ok::<_, String>(Vector3::new(point.x, point.y, 0.))
     };
     for i in [0, 2] {

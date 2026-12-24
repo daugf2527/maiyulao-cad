@@ -2,8 +2,8 @@
 //! simple face with the original pick points, orientation and source edges.
 //! The chain can reverse when the opposite circular sector becomes a major arc.
 use super::super::{
+    geometry,
     path::{check_pairs, Path, Span, EPS},
-    snap,
 };
 use super::{lines, Batch};
 use crate::CadError;
@@ -98,15 +98,15 @@ impl Circle {
 fn signature(v: &[Vector3], c: &Circle, seeds: &[Vector2]) -> Option<Vec<i32>> {
     let mut pl = Polyline::new_closed();
     for (&a, &b) in lines::pairs(v) {
-        let p = snap::xy(a);
-        let q = snap::xy(b);
+        let p = geometry::xy(a);
+        let q = geometry::xy(b);
         if !(p.is_finite() && q.is_finite() && a.z.is_finite()) || p.distance(q) <= c.tolerance() {
             return None;
         }
         if a.z == 0. {
             pl.add(p.x - c.center.x, p.y - c.center.y, 0.);
         } else {
-            let arc = bulge_arc(snap::coords(p), snap::coords(q), a.z)?;
+            let arc = bulge_arc(geometry::coords(p), geometry::coords(q), a.z)?;
             let mid = p.midpoint(q) - Vec2::new(-(q.y - p.y), q.x - p.x) * (a.z * 0.5);
             if [p, mid, q]
                 .iter()
@@ -145,7 +145,7 @@ fn chain(vertices: &[Vector3]) -> Check<(Vec<P>, f64)> {
     let mut arc = false;
     for &v in vertices.iter().cycle().skip(start + 1).take(vertices.len()) {
         if !arc {
-            corners.push(snap::xy(v));
+            corners.push(geometry::xy(v));
         }
         arc |= v.z != 0.;
         if arc && (v.z == 0. || v.z.signum() != sign) {
@@ -281,10 +281,11 @@ pub(super) fn update(
                 let e = original
                     .get_entity(id)
                     .ok_or_else(|| invalid("missing mixed support"))?;
-                Ok((id, snap::line(e).map_err(CadError::invalid_args)?))
+                Ok((id, geometry::line(e).map_err(CadError::invalid_args)?))
             })
             .collect::<Check<Vec<_>>>()?;
-        let supports = lines::match_chain(doc, &lines, chain.windows(2).map(|s| (s[0], s[1])))?;
+        let supports =
+            super::identity::match_chain(doc, &lines, chain.windows(2).map(|s| (s[0], s[1])))?;
         poly.vertices = solve(&new, &supports, &chain, direction, |v| {
             signature(v, &new, seeds).as_ref() == Some(&sig)
         })?;

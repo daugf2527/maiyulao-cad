@@ -312,3 +312,15 @@ mod chain;
 
 #[path = "assoc_cases/savepoints.rs"]
 mod savepoints;
+
+#[path = "assoc_cases/geometry.rs"]
+mod geometry;
+
+#[path = "assoc_cases/spline.rs"]
+mod spline;
+
+#[path = "assoc_cases/dispatch.rs"]
+mod dispatch;
+
+#[path = "assoc_cases/identity.rs"]
+mod identity;

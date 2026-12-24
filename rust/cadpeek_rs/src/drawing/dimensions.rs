@@ -2,7 +2,7 @@ use super::{
     entities::{block_record, point},
     path::Path,
     schema::{Axis, DimensionMode, Point},
-    snap::coords,
+    geometry::coords,
 };
 use acadrust::{
     entities::{

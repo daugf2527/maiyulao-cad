@@ -8,6 +8,7 @@ mod dependencies;
 mod derive;
 mod dimensions;
 mod dim_links;
+mod geometry;
 mod hatch_loop;
 mod document;
 pub(crate) mod edit_lossy;
@@ -136,7 +137,10 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         crate::writeback::PublishMode::CreateNew,
         None,
         &doc,
-        |read| validation::verify(&doc, read),
+        |read| {
+            validation::verify(&doc, read)?;
+            batch.new_hatches.verify(&doc, read).map_err(String::from)
+        },
     )?;
     let ext_min = doc.header.model_space_extents_min;
     let ext_max = doc.header.model_space_extents_max;

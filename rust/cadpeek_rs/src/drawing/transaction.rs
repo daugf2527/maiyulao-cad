@@ -91,8 +91,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     check_cancelled()?;
     let mut batch = Batch::new();
     batch.run(&mut working, request.operations, true)?;
-    super::erase::reconcile(original, &mut working, &mut batch, dwg)?;
-    super::associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
+    super::associative::reconcile_and_propagate(original, &mut working, &mut batch, dwg)?;
     // Re-check encoding on the mutated working document so edits introducing non-ASCII
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.
     writeback::check_encoding(&working, dwg)?;
@@ -102,8 +101,6 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         .as_ref()
         .map(|e| e.resolve(&batch))
         .transpose()?;
-    // Check against the untouched source, after resolving all intra-batch aliases.
-    super::erase::check_references(original, &batch)?;
     // The document clone shares immutable entity images. A write to an
     // unrelated entity (including a COPY source) would detach that image.
     for entity in original.entities() {
@@ -167,8 +164,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         writeback::verify_doc_settings(&working, read)
             .map_err(|e| crate::CadError::lossy_write_refused(e.to_string()))?;
         super::transforms::verify_actions(&batch.actions, original, read)?;
-        super::associative::verify_readback(original, read, &batch)?;
-        super::erase::verify(&working, read, &batch)?;
+        super::associative::verify_readback(original, &working, read, &batch)?;
         let (verified, modified) =
             super::evidence::verify(original, &working, read, &batch, &request.assertions)?;
         impact = verified;

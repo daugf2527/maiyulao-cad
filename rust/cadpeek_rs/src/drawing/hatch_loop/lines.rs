@@ -1,16 +1,14 @@
 //! Match the stored directed edges to distinct supports, then intersect
 //! successive finite lines. Source handle order is independent of edge order.
-use super::super::{associative::Similarity, batch::Batch, snap};
+use super::super::{associative::Similarity, batch::Batch, geometry};
+use super::identity::{match_chain, support, validate_seeds};
 use crate::CadError;
 use acadrust::{
     entities::hatch::{BoundaryEdge, BoundaryPath},
     CadDocument, EntityType, Handle, Vector2, Vector3,
 };
-use geo::{
-    kernels::RobustKernel, Contains, Intersects, Kernel, LineString, Orientation, Point, Polygon,
-    Relate, Validation,
-};
-use kurbo::{Line, Point as P};
+use geo::{Contains, Intersects, LineString, Polygon, Relate, Validation};
+use kurbo::Point as P;
 
 fn invalid(reason: &'static str) -> CadError {
     CadError::invalid_args(reason)
@@ -19,7 +17,7 @@ fn invalid(reason: &'static str) -> CadError {
 pub(super) fn vertices(path: &BoundaryPath) -> Result<Vec<P>, CadError> {
     if let [BoundaryEdge::Polyline(p)] = path.edges.as_slice() {
         if p.is_closed && p.vertices.iter().all(|v| v.z == 0.) {
-            return Ok(p.vertices.iter().copied().map(snap::xy).collect());
+            return Ok(p.vertices.iter().copied().map(geometry::xy).collect());
         }
         return Err(invalid("expected straight closed polyline"));
     }
@@ -41,77 +39,12 @@ pub(super) fn polygon(v: &[P]) -> Result<Polygon, CadError> {
     if v.len() < 3 || pairs(v).any(|(a, b)| !a.is_finite() || a == b) {
         return Err(invalid("degenerate hatch loop"));
     }
-    let ring: LineString = v.iter().copied().map(snap::coords).collect();
+    let ring: LineString = v.iter().copied().map(geometry::coords).collect();
     let p = Polygon::new(ring, Vec::new());
     if !p.is_valid() {
         return Err(invalid("invalid or self-intersecting hatch loop"));
     }
     Ok(p)
-}
-
-// The saved intersection can be rounded to an adjacent floating-point
-// coordinate. Test the support against the enclosure of that stored point.
-// This tests the infinite support only. Check finite segment bounds separately.
-pub(in crate::drawing) fn incident(l: Line, p: P) -> bool {
-    let mut left = false;
-    let mut right = false;
-    for x in [p.x.next_down(), p.x.next_up()] {
-        for y in [p.y.next_down(), p.y.next_up()] {
-            match RobustKernel::orient2d(
-                snap::coords(l.p0).into(),
-                snap::coords(l.p1).into(),
-                [x, y].into(),
-            ) {
-                Orientation::Collinear => return true,
-                Orientation::Clockwise => right = true,
-                Orientation::CounterClockwise => left = true,
-            }
-        }
-    }
-    left && right
-}
-
-fn overlaps(l: Line, a: P, b: P) -> bool {
-    let overlaps_axis =
-        |x: f64, y: f64, u: f64, v: f64| x.min(y).max(u.min(v)) < x.max(y).min(u.max(v));
-    if (l.p1.x - l.p0.x).abs() >= (l.p1.y - l.p0.y).abs() {
-        overlaps_axis(a.x, b.x, l.p0.x, l.p1.x)
-    } else {
-        overlaps_axis(a.y, b.y, l.p0.y, l.p1.y)
-    }
-}
-
-fn support(doc: &CadDocument, h: Handle) -> Result<Line, CadError> {
-    snap::line(
-        doc.get_entity(h)
-            .ok_or_else(|| invalid("missing hatch support"))?,
-    )
-    .map_err(CadError::invalid_args)
-}
-
-pub(super) fn match_chain(
-    doc: &CadDocument,
-    lines: &[(Handle, Line)],
-    chain: impl Iterator<Item = (P, P)>,
-) -> Result<Vec<Line>, CadError> {
-    let mut used = std::collections::BTreeSet::new();
-    let mut result = Vec::new();
-    for (a, b) in chain {
-        let mut matches = lines
-            .iter()
-            .filter(|&&(_, l)| overlaps(l, a, b) && incident(l, a) && incident(l, b));
-        let &(h, _) = matches
-            .next()
-            .ok_or_else(|| invalid("missing support for stored edge"))?;
-        if matches.next().is_some() || !used.insert(h) {
-            return Err(invalid("ambiguous or repeated hatch support"));
-        }
-        result.push(support(doc, h)?);
-    }
-    if used.len() != lines.len() {
-        return Err(invalid("unused hatch support"));
-    }
-    Ok(result)
 }
 
 // A DWG support can repeat a corner while the hatch omits the zero-length
@@ -196,9 +129,9 @@ fn reclip(
     let lines = match_chain(doc, &sources, pairs(v).map(|(&a, &b)| (a, b)))?;
     let edges: Vec<_> = lines
         .iter()
-        .map(|l| [snap::coords(l.p0), snap::coords(l.p1)])
+        .map(|l| [geometry::coords(l.p0), geometry::coords(l.p1)])
         .collect();
-    let next: Vec<_> = crate::scene_ir::supported_cycle(&edges)
+    let next: Vec<_> = geometry::supported_cycle(&edges)
         .map_err(invalid)?
         .into_iter()
         .map(|[x, y]| P::new(x, y))
@@ -259,16 +192,7 @@ pub(super) fn update(
                 return Err(invalid("hatch loop containment changed"));
             }
         }
-        for seed in seeds {
-            let p = Point::new(seed.x, seed.y);
-            if (require_pick && !before.contains(&p))
-                || before.contains(&p) != after.contains(&p)
-                || before.exterior().intersects(&p)
-                || after.exterior().intersects(&p)
-            {
-                return Err(invalid("pick point crossed hatch boundary"));
-            }
-        }
+        validate_seeds(Some(&before), &after, seeds, require_pick)?;
         rings.push((before, after));
     }
     Ok(())

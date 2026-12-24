@@ -1,63 +1,16 @@
 //! A straight HATCH edge must have one exact source segment. Stored handle
 //! order is independent of path winding, including at the cyclic seam.
-use super::lines::{pairs, polygon, vertices};
-use crate::{
-    drawing::{relink::Partition, snap},
-    CadError,
+use super::{
+    identity::{ordered, region},
+    lines::{pairs, vertices},
 };
+use crate::{drawing::relink::Partition, CadError};
 use acadrust::{
     entities::hatch::{BoundaryEdge, BoundaryPath, LineEdge},
     CadDocument, EntityType, Handle, Vector2, Vector3,
 };
 use geo::Relate;
-use kurbo::{Line, Point};
-use std::collections::HashMap;
-
-fn edge(a: Point, b: Point) -> [[u64; 2]; 2] {
-    let key = |v: f64| if v == 0. { 0 } else { v.to_bits() };
-    let mut k = [[key(a.x), key(a.y)], [key(b.x), key(b.y)]];
-    k.sort_unstable();
-    k
-}
-
-pub(in crate::drawing) fn ordered(
-    doc: &CadDocument,
-    path: &BoundaryPath,
-    edges: &[Line],
-    p: Option<Partition>,
-) -> Result<Vec<Handle>, CadError> {
-    let mut map = HashMap::new();
-    for &h in &path.boundary_handles {
-        let line = if let Some(p) = p.filter(|p| h == p.first) {
-            if p.split {
-                p.whole
-            } else {
-                Line::new(p.whole.p0, p.cut)
-            }
-        } else {
-            snap::line(
-                doc.get_entity(h)
-                    .ok_or_else(|| CadError::invalid_args("missing LINE support"))?,
-            )
-            .map_err(CadError::invalid_args)?
-        };
-        if map.insert(edge(line.p0, line.p1), h).is_some() {
-            return Err(CadError::invalid_args("ambiguous HATCH support"));
-        }
-    }
-    let mut handles = Vec::new();
-    for &Line { p0: a, p1: b } in edges {
-        handles.push(
-            map.remove(&edge(a, b)).ok_or_else(|| {
-                CadError::invalid_args("HATCH edge differs from its LINE support")
-            })?,
-        );
-    }
-    if !map.is_empty() {
-        return Err(CadError::invalid_args("unused HATCH support"));
-    }
-    Ok(handles)
-}
+use kurbo::Line;
 
 pub(in crate::drawing) fn segments(path: &BoundaryPath) -> Result<Vec<Line>, CadError> {
     if let [BoundaryEdge::Polyline(_)] = path.edges.as_slice() {
@@ -75,22 +28,6 @@ pub(in crate::drawing) fn segments(path: &BoundaryPath) -> Result<Vec<Line>, Cad
             _ => Err(CadError::invalid_args("expected straight HATCH edges")),
         })
         .collect()
-}
-
-// Independent DWG segments may store adjacent representable coordinates at
-// a junction. Only the topology comparison shares a vertex. The stored edges
-// must each match a real support exactly and retain both original endpoints.
-pub(super) fn region(edges: &[Line], whole: Line) -> Result<geo::Polygon, CadError> {
-    let mut ring = Vec::new();
-    for (a, b) in pairs(edges) {
-        let (x, y) = (a.p1, b.p0);
-        let adjacent = |a: f64, b: f64| (a.next_down()..=a.next_up()).contains(&b);
-        if !x.is_finite() || !y.is_finite() || !adjacent(x.x, y.x) || !adjacent(x.y, y.y) {
-            return Err(CadError::invalid_args("open HATCH junction"));
-        }
-        ring.push(if x == whole.p0 || x == whole.p1 { x } else { y });
-    }
-    polygon(&ring)
 }
 
 // No relationship is retired until the original path has exactly one

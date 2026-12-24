@@ -88,7 +88,7 @@ fn connect(lines: &mut [Line]) -> Result<Line, String> {
     }
     let end = lines.last_mut().ok_or("missing closing LINE")?;
     let forward = (start - end.p1).dot(end.p1 - end.p0);
-    if !forward.is_finite() || forward <= 0. || !hatch_loop::lines::incident(*end, start) {
+    if !forward.is_finite() || forward <= 0. || !crate::drawing::geometry::incident(*end, start) {
         return Err("closing LINE must extend along its axis to the first endpoint".into());
     }
     end.p1 = start;
@@ -145,7 +145,7 @@ pub(super) fn apply(
         return Err("lost repaired HATCH".into());
     };
     // There was no closed region before this explicit repair.
-    hatch_loop::validate_seeds(None, &closed, &fill.seed_points).map_err(|e| e.to_string())?;
+    hatch_loop::validate_seeds(None, &closed, &fill.seed_points, false).map_err(|e| e.to_string())?;
     links.lines.push(target);
     batch.modified.extend([id, target]);
     batch.retired_links.insert((id, target), "HATCH boundary");

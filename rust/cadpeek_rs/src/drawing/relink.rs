@@ -3,7 +3,7 @@
 use super::{
     associative::AssociativeHatchIndex,
     batch::{handle, hex, Batch},
-    derive, dim_links, hatch_loop, snap, transforms,
+    derive, dim_links, hatch_loop, geometry, transforms,
 };
 use crate::{writeback, CadError};
 use acadrust::{CadDocument, EntityType, Handle};
@@ -43,7 +43,7 @@ pub(super) struct Partition {
 
 pub(super) fn source(doc: &CadDocument, h: Handle) -> Result<(EntityType, Line), String> {
     let mut e = doc.get_entity(h).ok_or("missing LINE")?.clone();
-    let line = snap::line(&e)?;
+    let line = geometry::line(&e)?;
     let c = e.common_mut();
     if !c.extended_data.is_empty()
         || c.has_ds_data
@@ -61,7 +61,7 @@ pub(super) fn source(doc: &CadDocument, h: Handle) -> Result<(EntityType, Line),
 }
 
 fn interior(line: Line, p: Point) -> Result<(), String> {
-    let segment = geo::Line::new(snap::coords(line.p0), snap::coords(line.p1));
+    let segment = geo::Line::new(geometry::coords(line.p0), geometry::coords(line.p1));
     if !p.is_finite() || !segment.contains(&geo::Point::new(p.x, p.y)) {
         return Err("expected exact interior point on LINE".into());
     }
@@ -83,6 +83,19 @@ impl Links {
     }
 
     fn collect(doc: &CadDocument, inputs: &[Handle]) -> Result<Self, String> {
+        let links = Self::collect_incident(doc, inputs)?;
+        for &id in &links.hatches {
+            let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
+                return Err("missing HATCH".into());
+            };
+            if !inputs.iter().all(|h| fill.paths.iter().any(|p| p.boundary_handles.contains(h))) {
+                return Err("joined LINEs must support the same hatches".into());
+            }
+        }
+        Ok(links)
+    }
+
+    fn collect_incident(doc: &CadDocument, inputs: &[Handle]) -> Result<Self, String> {
         let mut links = Self {
             lines: Vec::new(),
             replacement: None,
@@ -111,12 +124,9 @@ impl Links {
         if !links.hatches.is_empty() {
             let index = links.index(doc).map_err(|e| e.to_string())?;
             for &id in &links.hatches {
-                let b = index
+                index
                     .verified_boundaries(doc, id)
                     .ok_or("invalid HATCH links")?;
-                if !inputs.iter().all(|h| b.contains(h)) {
-                    return Err("joined LINEs must support the same hatches".into());
-                }
             }
         }
         Ok(links)
@@ -126,14 +136,13 @@ impl Links {
         &self,
         work: &CadDocument,
         read: &CadDocument,
-        deleted: &HashSet<Handle>,
     ) -> Result<(), CadError> {
         let bad = || CadError::lossy_write_refused("support partition changed on readback");
         for &h in &self.lines {
             let a = work.get_entity(h).ok_or_else(bad)?;
             let b = read.get_entity(h).ok_or_else(bad)?;
             if !writeback::same_common(a.common(), b.common())
-                || snap::line(a).map_err(|_| bad())? != snap::line(b).map_err(|_| bad())?
+                || geometry::line(a).map_err(|_| bad())? != geometry::line(b).map_err(|_| bad())?
             {
                 return Err(bad());
             }
@@ -159,27 +168,12 @@ impl Links {
         }
         for &id in &self.dimensions {
             if work.objects.get(&id) != read.objects.get(&id)
-                || endpoints::validate(read, id).is_err()
+                || (self.hatches.is_empty() && endpoints::validate(read, id).is_err())
             {
                 return Err(bad());
             }
         }
-        if deleted
-            .iter()
-            .any(|&h| read.get_entity(h).is_some() || read.objects.contains_key(&h))
-        {
-            return Err(bad());
-        }
-        writeback::check_references_typed(
-            read,
-            deleted,
-            deleted,
-            &HashSet::new(),
-            writeback::references::VerifiedLinks {
-                dimensions: &HashSet::new(),
-                retired: &Default::default(),
-            },
-        )
+        Ok(())
     }
 }
 
@@ -199,8 +193,10 @@ pub(super) fn apply(
     let (e, line) = source(doc, first)?;
     let inputs: Vec<_> = std::iter::once(first).chain(other).collect();
     let mut links = Links::collect(doc, &inputs)?;
-    for &id in &links.dimensions {
-        endpoints::validate(doc, id)?;
+    if links.hatches.is_empty() {
+        for &id in &links.dimensions {
+            endpoints::validate(doc, id)?;
+        }
     }
     let part = if let Some(second) = other {
         let (mut f, b) = source(doc, second)?;

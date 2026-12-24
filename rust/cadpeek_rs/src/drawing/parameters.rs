@@ -6,7 +6,7 @@ use super::{
     dimensions,
     entities::{point, positive, valid_name},
     schema::Point,
-    snap::{coords, xy},
+    geometry::{coords, xy},
     transforms::validate,
 };
 use acadrust::{
@@ -105,7 +105,7 @@ fn record(doc: &CadDocument, h: Handle, name: &str, links: &Links) -> Result<Rec
                 if *direction == [0., 0.] {
                     return Err("zero parameter direction".into());
                 }
-                super::snap::line(e)?;
+                super::geometry::line(e)?;
                 (l.start, l.end)
             }
             (Rule::Radius, EntityType::Arc(a)) => {

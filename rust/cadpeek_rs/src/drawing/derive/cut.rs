@@ -1,7 +1,9 @@
 //! Retain native segments, including the seam of closed paths.
+use super::super::geometry::{offset_polyline, translated};
 use super::{coords, insert, point, replace, segment, Batch, Path, EPS};
 use acadrust::{entities::Arc, CadDocument, EntityType, Handle, LwPolyline, Vector2};
-use cavalier_contours::polyline::{PlineOffsetOptions, PlineSource, PlineSourceMut, Polyline};
+use cad_kernel::curves::biarc::arc_sweep_to_bulge;
+use cavalier_contours::polyline::PlineSource;
 use kurbo::{Line, Point};
 use serde_json::{json, Value};
 use std::f64::consts::TAU;
@@ -38,7 +40,7 @@ fn slice(source: &EntityType, path: &Path, from: f64, to: f64) -> Result<EntityT
                 poly.vertices[i % path.spans.len()].bulge
             } else {
                 span.arc
-                    .map_or(0., |arc| (arc.sweep_angle * (b - a) / 4.).tan())
+                    .map_or(0., |arc| arc_sweep_to_bulge(arc.sweep_angle * (b - a)))
             };
             out.add_point_with_bulge(pos(span.at(a)), bulge);
             if i + 1 == to.ceil() as usize {
@@ -197,7 +199,7 @@ pub(super) fn extend(
         p.vertices[if start { i } else { i + 1 }].location = pos(s.at(t));
         if let Some(a) = s.arc {
             let fraction = if start { 1. - t } else { t };
-            p.vertices[i].bulge = (a.sweep_angle * fraction / 4.).tan();
+            p.vertices[i].bulge = arc_sweep_to_bulge(a.sweep_angle * fraction);
         }
         EntityType::LwPolyline(p)
     } else {
@@ -228,49 +230,7 @@ pub(super) fn offset(source: &EntityType, d: f64, side: &str) -> Result<EntityTy
         EntityType::Arc(a) => a.radius -= delta,
         EntityType::LwPolyline(p) => {
             simple(p)?;
-            // The offset library accepts at most semicircles. Subdivide
-            // longer sweeps into two circular bulges, never line chords.
-            let mut input = Polyline::new();
-            input.set_is_closed(p.is_closed);
-            let mut scale = d;
-            for s in &path.spans {
-                let parts = if s.arc.is_some_and(|a| a.sweep_angle.abs() > TAU / 2.) {
-                    2
-                } else {
-                    1
-                };
-                let bulge = s
-                    .arc
-                    .map_or(0., |a| (a.sweep_angle / (4. * parts as f64)).tan());
-                scale = scale.max(s.length());
-                for i in 0..parts {
-                    let q = s.at(i as f64 / parts as f64);
-                    input.add(q.x, q.y, bulge)
-                }
-            }
-            if !p.is_closed {
-                let q = path.spans.last().ok_or("empty polyline path")?.chord.p1;
-                input.add(q.x, q.y, 0.)
-            }
-            let eps = EPS * scale;
-            if d <= eps * 16. {
-                return Err("offset below coordinate resolution".into());
-            }
-            let result = input.parallel_offset_opt(
-                delta,
-                &PlineOffsetOptions {
-                    handle_self_intersects: true,
-                    pos_equal_eps: eps,
-                    offset_dist_eps: eps * 16.,
-                    ..Default::default()
-                },
-            );
-            let [out] = result.as_slice() else {
-                return Err("offset collapsed or produced multiple paths".into());
-            };
-            if out.is_closed() != p.is_closed {
-                return Err("offset changed closure".into());
-            }
+            let out = offset_polyline(&path.spans, path.closed, delta)?;
             p.vertices.clear();
             for v in out.iter_vertexes() {
                 p.add_point_with_bulge(Vector2::new(v.x, v.y), v.bulge)
@@ -279,10 +239,11 @@ pub(super) fn offset(source: &EntityType, d: f64, side: &str) -> Result<EntityTy
         _ => {
             let l = path.spans[0].chord;
             let v = (l.p1 - l.p0).normalize().turn_90() * delta;
-            if l.p0 + v == l.p0 || l.p1 + v == l.p1 {
+            let offset = translated(l, v);
+            if offset.p0 == l.p0 || offset.p1 == l.p1 {
                 return Err("offset below coordinate resolution".into());
             }
-            return segment(source, Line::new(l.p0 + v, l.p1 + v));
+            return segment(source, offset);
         }
     }
     if &next == source {

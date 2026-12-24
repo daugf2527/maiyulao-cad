@@ -26,7 +26,7 @@ fn half(d: &CadDocument, src: Handle) -> Handle {
         })
         .unwrap()
 }
-fn rectangle() -> (CadDocument, Handle, Handle) {
+pub(super) fn rectangle() -> (CadDocument, Handle, Handle) {
     let mut d = CadDocument::new();
     let mut p = BoundaryPath::external();
     for (x, y, u, v) in [

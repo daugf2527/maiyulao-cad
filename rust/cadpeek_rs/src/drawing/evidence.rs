@@ -129,10 +129,10 @@ impl Assertion {
                 let e = entity(handle_hex)?;
                 let p = match point {
                     Anchor::Origin => {
-                        super::snap::xy(position(e).ok_or("expected XY CIRCLE, ARC or INSERT")?)
+                        super::geometry::xy(position(e).ok_or("expected XY CIRCLE, ARC or INSERT")?)
                     }
-                    Anchor::Start => super::snap::line(e)?.p0,
-                    Anchor::End => super::snap::line(e)?.p1,
+                    Anchor::Start => super::geometry::line(e)?.p0,
+                    Anchor::End => super::geometry::line(e)?.p1,
                 };
                 let error = (p.x - expected[0]).hypot(p.y - expected[1]);
                 if !tolerance.is_finite()

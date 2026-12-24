@@ -23,6 +23,11 @@
 //!    `batch.associations_updated = true`, and verify reciprocal links + area
 //!    scaling on fresh disk readback.
 
+mod created;
+pub(super) use created::Created;
+mod dispatch;
+pub(super) use dispatch::{reconcile_and_propagate, verify_readback};
+
 use super::{
     batch::{hex, Batch},
     entities::point,
@@ -180,7 +185,7 @@ fn checked_boundaries(
             let joint = super::dim_links::joint::link(doc, bh).filter(|l| l.hatch == hatch_id);
             if bc.owner_handle != model
                 || doc.layers.get(&bc.layer).is_none_or(|l| l.is_locked())
-                || !bc.reactors.contains(&hatch_id)
+                || bc.reactors.iter().filter(|&&r| r == hatch_id).count() != 1
                 || joint.is_none() && (bc.xdictionary_handle.is_some() || !is_planar_xy_boundary_entity(be))
                 || bc.reactors.iter().any(|&r| {
                     !is_reciprocal_group(doc, r, bh)
@@ -401,45 +406,14 @@ fn affected(
     affected_hatches
 }
 
-pub(super) fn reconcile_and_propagate(
+fn propagate_hatches(
     original: &CadDocument,
     working: &mut CadDocument,
     batch: &mut Batch,
+    hatches: std::collections::BTreeMap<Handle, BTreeSet<Handle>>,
 ) -> Result<(), crate::CadError> {
-    // Explicit edits have already rebuilt their hatch paths. A reconnect
-    // can also change witnesses on either neighbouring LINE. Resolve the
-    // union of their dimensions once against the final three segments.
-    if batch.relink.is_some() {
-        if !batch.reconnected.is_empty() {
-            super::dim_links::propagate(original, working, batch)?;
-        }
-        return Ok(());
-    }
-    super::dim_links::propagate(original, working, batch)?;
-    if !touches_any_hatch(
-        original,
-        batch.modified.iter().chain(&batch.deleted).copied(),
-    ) {
-        return Ok(());
-    }
-    let index = AssociativeHatchIndex::build(original)?;
-    for h_hatch in affected(original, batch, &index) {
-        if batch.detached_hatches.contains(&h_hatch) {
-            continue;
-        }
-        let Some(boundaries) = index.verified_boundaries(original, h_hatch) else {
-            return Err(crate::CadError::invalid_args(format!(
-                "associative HATCH {:X} has non-reciprocal, locked or externally constrained boundary links",
-                h_hatch.value()
-            )));
-        };
-        if batch.deleted.contains(&h_hatch) || boundaries.iter().any(|bh| batch.deleted.contains(bh))
-        {
-            return Err(crate::CadError::invalid_args(format!(
-                "cannot delete associative HATCH {:X} or its boundary entities",
-                h_hatch.value()
-            )));
-        }
+    for (h_hatch, boundaries) in hatches {
+        crate::cache_version::check_cancelled()?;
         if boundaries.iter().any(|h| !batch.modified.contains(h))
             && boundaries.iter().any(|h| batch.modified.contains(h))
         {
@@ -545,13 +519,11 @@ pub(super) fn reconcile_and_propagate(
 /// Verify on freshly re-read document that every propagated associative HATCH
 /// retained `is_associative`, exact `boundary_handles`, reciprocal `{ACAD_REACTORS}`,
 /// and scaled/conserved loop area.
-pub(super) fn verify_readback(
+fn verify_hatches(
     original: &CadDocument,
     read: &CadDocument,
     batch: &Batch,
 ) -> Result<(), crate::CadError> {
-    crate::writeback::verify_contexts(original, read, &batch.modified)?;
-    super::dim_links::verify(original, read, batch)?;
     for (&h_hatch, update) in &batch.propagated_hatches {
         let Some(EntityType::Hatch(orig_h)) = original.get_entity(h_hatch) else {
             return Err(crate::CadError::lossy_write_refused(
@@ -587,7 +559,7 @@ pub(super) fn verify_readback(
                         bh.value()
                     )));
                 };
-                if !be.common().reactors.contains(&h_hatch) {
+                if be.common().reactors.iter().filter(|&&r| r == h_hatch).count() != 1 {
                     return Err(crate::CadError::lossy_write_refused(format!(
                         "boundary {:X} lost reactor to HATCH {:X} on readback",
                         bh.value(),
@@ -831,6 +803,7 @@ pub(super) fn create_from_refs(
         let be = doc
             .get_entity_mut(*bh)
             .ok_or("missing associative boundary entity")?;
+        be.common_mut().raw_record = None;
         let reactors = &mut be.common_mut().reactors;
         if !reactors.contains(&hatch_handle) {
             reactors.push(hatch_handle);
@@ -839,5 +812,6 @@ pub(super) fn create_from_refs(
     if local_associative_hatch_boundaries(doc, hatch_handle).is_none() {
         return Err("associative hatch failed reciprocal boundary verification".into());
     }
+    batch.new_hatches.register(hatch_handle, bound_handles);
     Ok(hatch_handle)
 }

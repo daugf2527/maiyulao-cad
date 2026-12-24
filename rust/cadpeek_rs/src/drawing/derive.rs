@@ -5,7 +5,7 @@ use super::{
     path::{Path, EPS},
     properties::{self, Weight},
     schema::Point,
-    snap::{coords, line},
+    geometry::{coords, line},
     transforms::validate,
 };
 use acadrust::{CadDocument, EntityType, Handle, LwPolyline, Vector2};

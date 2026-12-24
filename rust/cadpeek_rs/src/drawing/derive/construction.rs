@@ -1,4 +1,5 @@
 //! Group placements and two-line corners, working only on native XY sources.
+use super::super::geometry::{crossing, translated};
 use super::{coords, insert, line, point, replace, segment, target, Batch, Point};
 use crate::expander::as_insert_mut;
 use acadrust::{entities::Arc, types::Transform, CadDocument, EntityType, Handle};
@@ -133,10 +134,7 @@ pub(super) fn corner(
 ) -> Result<Option<Handle>, String> {
     let sources = [target(doc, ids[0])?, target(doc, ids[1])?];
     let lines = [line(sources[0])?, line(sources[1])?];
-    let vertex = lines[0]
-        .crossing_point(lines[1])
-        .filter(|p| p.is_finite())
-        .ok_or("no unique corner")?;
+    let vertex = crossing(lines[0], lines[1]).ok_or("no unique corner")?;
     let (u, first) = ray(lines[0], vertex, picks.map(|p| p[0]))?;
     let (v, second) = ray(lines[1], vertex, picks.map(|p| p[1]))?;
     let cross = u.cross(v);
@@ -165,10 +163,7 @@ pub(super) fn corner(
             // the tangent points without approximating the arc with chords.
             let a = u.turn_90() * (radius * cross.signum());
             let b = v.turn_90() * (-radius * cross.signum());
-            let offset = |l: Line, n: Vec2| Line::new(l.p0 + n, l.p1 + n);
-            let center = offset(lines[0], a)
-                .crossing_point(offset(lines[1], b))
-                .filter(|p| p.is_finite())
+            let center = crossing(translated(lines[0], a), translated(lines[1], b))
                 .ok_or("unrepresentable fillet center")?;
             ends = [center - a, center - b];
             let mut angles =

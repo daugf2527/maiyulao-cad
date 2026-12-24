@@ -1,14 +1,17 @@
 //! An explicit reconnect offsets one supporting line. Its two corners are
 //! intersections with the adjacent supports, not intersections with any
 //! nearby entity. The neighbours keep their opposite endpoints.
-use super::lines::incident;
-use super::repartition::{ordered, region, segments};
-use crate::{drawing::snap, CadError};
+use super::{
+    identity::{ordered, region, validate_region},
+    repartition::segments,
+};
+use crate::drawing::geometry::corner;
+use crate::{drawing::geometry, CadError};
 use acadrust::{
     entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags as Flags},
     CadDocument, EntityType, Handle, Vector2,
 };
-use geo::{kernels::RobustKernel, Contains, Intersects, Kernel, Orientation, Polygon, Winding};
+use geo::{kernels::RobustKernel, Kernel, Orientation};
 use kurbo::{Line, Point, Vec2};
 
 fn invalid(message: &'static str) -> CadError {
@@ -26,56 +29,12 @@ fn validate_path(path: &BoundaryPath) -> Result<(), CadError> {
     Ok(())
 }
 
-fn validate_region(before: &Polygon, after: &Polygon, seeds: &[Vector2]) -> Result<(), CadError> {
-    let order = before.exterior().winding_order();
-    if order.is_none() || order != after.exterior().winding_order() {
-        return Err(invalid("reversed HATCH loop"));
-    }
-    validate_seeds(Some(before), after, seeds)
-}
-
-pub(in crate::drawing) fn validate_seeds(
-    before: Option<&Polygon>,
-    after: &Polygon,
-    seeds: &[Vector2],
-) -> Result<(), CadError> {
-    crate::drawing::path::check_pairs(after.exterior().0.len(), seeds.len())
-        .map_err(CadError::invalid_args)?;
-    // Some edge-defined hatches carry a placeholder outside the region.
-    // Preserve that classification too. A seed on the boundary is ambiguous.
-    for seed in seeds {
-        let p = geo::Point::new(seed.x, seed.y);
-        if !seed.x.is_finite()
-            || !seed.y.is_finite()
-            || after.exterior().intersects(&p)
-            || before.is_some_and(|old| {
-                old.exterior().intersects(&p) || old.contains(&p) != after.contains(&p)
-            })
-        {
-            return Err(invalid("seed crossed HATCH boundary"));
-        }
-    }
-    Ok(())
-}
-
 fn shifted(p: Point, offset: Vec2) -> Result<Point, CadError> {
     let q = p + offset;
     if !q.is_finite() || (offset.x != 0. && q.x == p.x) || (offset.y != 0. && q.y == p.y) {
         return Err(invalid("unrepresentable HATCH displacement"));
     }
     Ok(q)
-}
-
-fn corner(moved: Line, adjacent: Line) -> Result<Point, CadError> {
-    // kurbo evaluates the intersection on its second argument. When a
-    // component cancels near zero, evaluate on the other support as well.
-    // Either candidate must pass the same two incidence predicates.
-    let valid = |&p: &Point| p.is_finite() && incident(moved, p) && incident(adjacent, p);
-    moved
-        .crossing_point(adjacent)
-        .filter(valid)
-        .or_else(|| adjacent.crossing_point(moved).filter(valid))
-        .ok_or_else(|| invalid("no unique finite HATCH corner"))
 }
 
 pub(super) fn oriented(
@@ -88,7 +47,7 @@ pub(super) fn oriented(
     if !direction.is_finite() || direction <= 0. || !new.length().is_finite() {
         return Err(invalid("collapsed or reversed HATCH support"));
     }
-    let source = snap::line(doc.get_entity(h).ok_or_else(|| invalid("missing LINE"))?)
+    let source = geometry::line(doc.get_entity(h).ok_or_else(|| invalid("missing LINE"))?)
         .map_err(CadError::invalid_args)?;
     // ordered() has already matched the two endpoints without direction.
     Ok(if source.p0 == old.p0 {
@@ -136,9 +95,9 @@ pub(super) fn corners(
     // A near-tangential offset can vanish on the original world grid.
     for p in [a, b] {
         if RobustKernel::orient2d(
-            snap::coords(old.p0).into(),
-            snap::coords(old.p1).into(),
-            snap::coords(p).into(),
+            geometry::coords(old.p0).into(),
+            geometry::coords(old.p1).into(),
+            geometry::coords(p).into(),
         ) != side
         {
             return Err(invalid("lost transverse HATCH displacement"));

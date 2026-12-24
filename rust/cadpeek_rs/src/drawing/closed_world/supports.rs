@@ -1,7 +1,7 @@
 //! Evidence specific to a single strict edit. Geometry alone does not
 //! distinguish two coincident supports or expose a reference-only change.
 use super::{handle, Batch, Resolved};
-use crate::{drawing::snap, CadError};
+use crate::{drawing::geometry, CadError};
 use acadrust::{CadDocument, EntityType, Handle};
 use std::collections::BTreeSet;
 
@@ -26,12 +26,13 @@ impl Resolved {
             self.supports.references = links.reference_changes(original, read)?;
             self.supports.reconnected.clone_from(&batch.reconnected);
         }
+        self.supports.references.extend(&batch.new_hatches.references);
         let Some(h) = batch.endpoint_edit else {
             return Ok(());
         };
         let bad = || CadError::closed_world_unverified("missing edited LINE");
         let edited = read.get_entity(h).ok_or_else(bad)?;
-        let line = snap::line(edited).map_err(|_| bad())?;
+        let line = geometry::line(edited).map_err(|_| bad())?;
         self.supports.endpoint = Some(h);
         for entity in read.entities() {
             let EntityType::Line(_) = entity else {
@@ -44,7 +45,7 @@ impl Resolved {
             {
                 continue;
             }
-            if snap::line(entity).is_ok_and(|l| l == line || l == line.reversed())
+            if geometry::line(entity).is_ok_and(|l| l == line || l == line.reversed())
                 && original.get_entity(c.handle) == Some(entity)
             {
                 self.supports.coincident.insert(c.handle);

@@ -6,13 +6,13 @@ use super::{
     dim_links,
 };
 use crate::{
-    writeback::{self, references::VerifiedLinks},
+    writeback,
     CadError,
 };
 use acadrust::{CadDocument, EntityType, Handle};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -217,36 +217,11 @@ fn freeze_dimension(
     Ok(())
 }
 
-pub(super) fn check_references(original: &CadDocument, batch: &Batch) -> Result<(), CadError> {
-    let hatches = batch.propagated_hatches.keys().copied().collect();
-    let links = VerifiedLinks {
-        dimensions: &batch.dimension_edges,
-        retired: &batch.retired_links,
-    };
-    if batch.detach.objects.is_empty() {
-        return writeback::check_references_typed(
-            original,
-            &batch.deleted,
-            &batch.modified,
-            &hatches,
-            links,
-        );
-    }
-    let mut deleted = batch.deleted.clone();
-    deleted.extend(&batch.detach.objects);
-    let mut modified = batch.modified.clone();
-    modified.extend(&batch.detach.objects);
-    writeback::check_references_typed(original, &deleted, &modified, &hatches, links)
-}
-
 pub(super) fn verify(
     working: &CadDocument,
     read: &CadDocument,
     batch: &Batch,
 ) -> Result<(), CadError> {
-    if let Some(links) = &batch.relink {
-        return links.verify(working, read, &batch.deleted);
-    }
     let Some(frozen) = batch.detach.frozen else {
         return Ok(());
     };
@@ -255,27 +230,7 @@ pub(super) fn verify(
             "detached association changed on readback at {frozen}"
         ))
     };
-    let mut erased = batch.deleted.clone();
-    erased.extend(&batch.detach.objects);
-    if erased
-        .iter()
-        .any(|h| read.get_entity(*h).is_some() || read.objects.contains_key(h))
-    {
-        return Err(invalid());
-    }
-    // Retired edges are exemptions only while reading the original.
-    // No surviving reference to a removed handle may be serialized.
-    writeback::check_references_typed(
-        read,
-        &erased,
-        &erased,
-        &HashSet::new(),
-        VerifiedLinks {
-            dimensions: &HashSet::new(),
-            retired: &HashMap::new(),
-        },
-    )?;
-    for &h in batch.modified.difference(&erased) {
+    for &h in batch.modified.difference(&batch.deleted) {
         let a = working.get_entity(h).ok_or_else(invalid)?;
         let b = read.get_entity(h).ok_or_else(invalid)?;
         if a.common().reactors != b.common().reactors

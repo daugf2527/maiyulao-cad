@@ -706,8 +706,7 @@ fn verify_stage_readback(
             .map_err(|e| CadError::lossy_write_refused(e.to_string()))?;
     }
     super::transforms::verify_actions(&ctx.batch.actions, original, read)?;
-    associative::verify_readback(original, read, ctx.batch)?;
-    super::erase::verify(working, read, ctx.batch)?;
+    associative::verify_readback(original, working, read, ctx.batch)?;
     evidence::verify(original, working, read, ctx.batch, ctx.assertions)
         .map_err(CadError::invalid_args)
 }
@@ -868,7 +867,6 @@ fn prepare_working_for_stage(
     args: StagePrepArgs<'_>,
     degraded_reasons: &mut Vec<String>,
 ) -> Result<writeback::PreflightOutcome, CadError> {
-    super::erase::check_references(original, batch)?;
     // Prove the edit itself left unrelated entities and pre-existing blocks untouched BEFORE
     // `prepare_document_for_write` runs `purge_dangling_handles` (which detaches COW pointers).
     verify_untouched_cow(original, working, batch, args.added_blocks)?;
@@ -1062,8 +1060,7 @@ pub(crate) fn edit_extended_with_cached(
     )?;
     let ops_count =
         apply_batch_with_trace(&mut working, &mut batch, std::mem::take(&mut req.operations))?;
-    super::erase::reconcile(original, &mut working, &mut batch, dwg && !req.allow_lossy)?;
-    associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
+    associative::reconcile_and_propagate(original, &mut working, &mut batch, dwg && !req.allow_lossy)?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !req.allow_lossy {
         writeback::check_encoding(&working, dwg)?;

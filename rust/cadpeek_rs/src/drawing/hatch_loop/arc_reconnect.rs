@@ -48,6 +48,7 @@ fn bind(doc: &CadDocument, path: &BoundaryPath) -> Check<Vec<Edge>> {
     if n < 4 || n != path.boundary_handles.len() || path.flags.is_not_closed() {
         return Err(invalid("incomplete mixed HATCH path"));
     }
+    super::identity::unique(path)?;
     check_pairs(n, n).map_err(CadError::invalid_args)?;
     let mut sources = Vec::with_capacity(n);
     for &handle in &path.boundary_handles {
@@ -112,11 +113,10 @@ fn signature(edges: &[Edge], seeds: &[Vector2]) -> Check<(bool, Vec<i32>)> {
     for (a, b) in pairs(edges) {
         let p = a.span.chord.p1;
         let q = b.span.chord.p0;
-        let adjacent = |x: f64, y: f64| (x.next_down()..=x.next_up()).contains(&y);
         let joined = if a.span.arc.is_some() || b.span.arc.is_some() {
             p.distance(q) <= eps
         } else {
-            adjacent(p.x, q.x) && adjacent(p.y, q.y)
+            super::identity::adjacent(p, q)
         };
         if !joined || a.span.chord.length() <= eps {
             return Err(invalid("open or collapsed mixed HATCH junction"));
