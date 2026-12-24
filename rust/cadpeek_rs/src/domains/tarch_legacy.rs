@@ -333,11 +333,16 @@ pub fn read_ac1027_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
     read_t8_xor_wall(raw, payload_start)
 }
 
-/// Read the empty `TDBXDATAMAP` marker pair (`6-bit 0x02` + BEGIN + END TVs)
-/// starting at `start_bit`, returning the bit position immediately after END.
-pub(crate) fn read_tdb_empty_markers(raw: &[u8], start_bit: i64) -> Option<i64> {
+/// Read the empty `TDBXDATAMAP` marker pair (`6-bit tag` where `(tag & mask) == expected`
+/// + BEGIN + END TVs) starting at `start_bit`, returning the bit position immediately after END.
+pub(crate) fn read_tdb_empty_markers_masked(
+    raw: &[u8],
+    start_bit: i64,
+    mask: u64,
+    expected: u64,
+) -> Option<i64> {
     let mut r = TchBitReader::new(raw, start_bit);
-    if r.read_bits(6)? != 0x02 {
+    if (r.read_bits(6)? & mask) != expected {
         return None;
     }
     if read_raw_tv(&mut r)?.as_slice() != TDB_BEGIN_Z {
@@ -347,6 +352,12 @@ pub(crate) fn read_tdb_empty_markers(raw: &[u8], start_bit: i64) -> Option<i64> 
         return None;
     }
     Some(r.position)
+}
+
+/// Read the empty `TDBXDATAMAP` marker pair (`6-bit 0x02` + BEGIN + END TVs)
+/// starting at `start_bit`, returning the bit position immediately after END.
+pub(crate) fn read_tdb_empty_markers(raw: &[u8], start_bit: i64) -> Option<i64> {
+    read_tdb_empty_markers_masked(raw, start_bit, 0x3f, 0x02)
 }
 
 fn read_tag06_empty_tdb_header(raw: &[u8], payload_start: i64) -> Option<(u64, i64)> {

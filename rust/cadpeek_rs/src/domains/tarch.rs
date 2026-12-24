@@ -589,6 +589,11 @@ fn decode_dwg_tarch_single_scan(
         {
             return Some(elev);
         }
+        if let Some(cd) =
+            crate::domains::tarch_legacy_col_dim::decode_legacy_col_or_dim(dxf_name, raw, ps, ver)
+        {
+            return Some(cd);
+        }
     }
     let stream_end_bit = (raw.len() as i64 * 8 - dwg_handle_bits.max(0)).max(0);
     let stream = crate::domains::tarch_binary::find_string_stream(raw, stream_end_bit);
