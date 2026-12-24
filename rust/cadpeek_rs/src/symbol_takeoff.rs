@@ -115,7 +115,7 @@ fn compute_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
 
 fn estimate_scene_diag_and_unit_to_mm(
     scene: &NormalizedScene,
-    pack: Option<&RulePack>,
+    SymbolTakeoffContext { pack, units }: SymbolTakeoffContext<'_>,
 ) -> (f64, f64, bool) {
     let mut x0 = f64::INFINITY;
     let mut y0 = f64::INFINITY;
@@ -143,7 +143,7 @@ fn estimate_scene_diag_and_unit_to_mm(
     };
 
     // Single authoritative L2 scale consensus resolver
-    let explicit_to_m = pack
+    let context_to_m = pack
         .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
         .map(|mm| mm / 1000.0);
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
@@ -159,8 +159,8 @@ fn estimate_scene_diag_and_unit_to_mm(
         crate::scale_consensus::SceneScaleEvidence::extract(&scene.entities, None, false, false);
     let (resolved_to_m, _cal, _src, reason, emit_conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
-            explicit_to_m,
-            None,
+            units.to_m.or(context_to_m),
+            units.scale,
             scene.units.insunits_code,
             scene.units.to_meters,
             raw_unit_mismatch.as_ref(),
@@ -171,7 +171,7 @@ fn estimate_scene_diag_and_unit_to_mm(
         );
 
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (sheet_diag, m * 1000.0, false);
+        return (sheet_diag, m * 1000.0 * units.scale.unwrap_or(1.0), false);
     }
     let note_to_m = declared_unit_vote
         .verified_len_to_m()
@@ -919,6 +919,13 @@ fn cluster_loose_exploded_primitives(
     clusters
 }
 
+/// Rules and units for [`extract_exploded_symbols_from_scene`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SymbolTakeoffContext<'a> {
+    pub pack: Option<&'a RulePack>,
+    pub units: crate::rule_pack_ctx::MeasureUnits,
+}
+
 /// Execute full legend-guided + unsupervised 0-layer exploded-symbol takeoff directly on
 /// L2 [`NormalizedScene`] and extracted tables.
 pub fn extract_exploded_symbols_from_scene(
@@ -927,17 +934,17 @@ pub fn extract_exploded_symbols_from_scene(
     grid_tables: &[GridTableItem],
     layers: &[String],
     bbox_filter: Option<(f64, f64, f64, f64)>,
-    pack: Option<&RulePack>,
+    ctx: SymbolTakeoffContext<'_>,
 ) -> Result<SymbolTakeoffReport, String> {
     crate::cache_version::check_cancelled()?;
-    let rules: SymbolTakeoffRules = crate::domains::takeoff_defaults::effective_symbol_takeoff_rules(pack);
+    let rules: SymbolTakeoffRules = crate::domains::takeoff_defaults::effective_symbol_takeoff_rules(ctx.pack);
     let layer_filter: Option<HashSet<String>> = if layers.is_empty() {
         None
     } else {
         Some(layers.iter().map(|s| s.to_ascii_lowercase()).collect())
     };
     let index = SceneGeomIndex::from_scene(scene, layer_filter.as_ref());
-    let (sheet_diag, unit_to_mm, unit_inferred) = estimate_scene_diag_and_unit_to_mm(scene, pack);
+    let (sheet_diag, unit_to_mm, unit_inferred) = estimate_scene_diag_and_unit_to_mm(scene, ctx);
     let mm_to_unit = 1.0 / unit_to_mm.max(1e-9);
     let min_symbol_cad = (rules.min_symbol_mm * mm_to_unit).max(1e-3);
     let max_symbol_cad = (rules.max_symbol_mm * mm_to_unit)
@@ -1499,7 +1506,7 @@ mod tests {
             table_style: None,
         };
 
-        let rep = extract_exploded_symbols_from_scene(&scene, &[], &[gt], &[], None, None)
+        let rep = extract_exploded_symbols_from_scene(&scene, &[], &[gt], &[], None, Default::default())
             .expect("symbol takeoff");
         assert_eq!(rep.legend_tables_found, 1);
         assert_eq!(rep.legend_templates_count, 2);
@@ -1559,7 +1566,8 @@ mod tests {
             let mut pack = RulePack::default();
             pack.takeoff.symbol_takeoff = Some(rules);
 
-            let rep = extract_exploded_symbols_from_scene(&scene, &[], &[], &[], None, Some(&pack))
+            let ctx = SymbolTakeoffContext { pack: Some(&pack), ..Default::default() };
+            let rep = extract_exploded_symbols_from_scene(&scene, &[], &[], &[], None, ctx)
                 .expect("unsupervised sweep");
             assert_eq!(rep.legend_tables_found, 0);
             assert_eq!(
@@ -1647,7 +1655,7 @@ mod tests {
             &[room_tbl, door_tbl, num_only_tbl],
             &[],
             None,
-            None,
+            Default::default(),
         )
         .expect("negatives");
         assert_eq!(rep.legend_tables_found, 0);

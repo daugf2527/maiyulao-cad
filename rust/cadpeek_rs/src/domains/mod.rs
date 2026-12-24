@@ -848,6 +848,7 @@ pub fn compute_audit_domain_payload(
                     selected: &layer_set,
                     predecoded_tarch: Some(&decoded_tarch),
                     pack,
+                    units: Default::default(),
                 },
             )
             .ok();

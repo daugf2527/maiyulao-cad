@@ -11,7 +11,7 @@ use cad_plugin_api::{discover_context_for_drawing, save_or_merge_context_toml, P
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::error_classify::CadError;
+use crate::error_classify::{validate_scale_typed, CadError};
 
 /// Pre-normalized custom title-block label aliases compiled from a `RulePack`
 /// (zero-external-dependency value type passed explicitly instead of TLS).
@@ -384,6 +384,24 @@ pub fn resolve_measure_priors<'a>(
 
     let eff_scale = explicit_scale.or(pack.context.scale);
     (eff_unit, eff_scale, unit_from_context)
+}
+
+/// Unit and linear scale given for one `measure --rooms` / `--symbols` call.
+/// The default gives neither, so the drawing context or the drawing itself decides.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MeasureUnits {
+    /// Metres per given unit; `None` for no unit or `auto`.
+    pub to_m: Option<f64>,
+    pub scale: Option<f64>,
+}
+
+impl MeasureUnits {
+    pub fn new(unit: Option<&str>, scale: Option<f64>) -> Result<Self, CadError> {
+        Ok(Self {
+            to_m: cad_kernel::format_units::parse_explicit_unit_to_meters(unit)?,
+            scale: validate_scale_typed(scale)?,
+        })
+    }
 }
 
 /// Mark `measure` output with `"units_source": "context_verified"` (and confidence tag)

@@ -78,6 +78,21 @@ impl EntityColor {
     }
 }
 
+/// Add the linetypes of an edit. A name the drawing already has keeps its
+/// pattern, so the same request can be sent twice.
+pub(super) fn add_linetypes(
+    doc: &mut CadDocument,
+    batch: &mut super::batch::Batch,
+    specs: Vec<LineTypeSpec>,
+) -> Result<(), crate::CadError> {
+    let new: Vec<_> = specs
+        .into_iter()
+        .filter(|s| !doc.line_types.contains(&s.name))
+        .collect();
+    batch.new_linetypes = new.iter().map(|s| s.name.clone()).collect();
+    linetypes(doc, new).map_err(crate::CadError::invalid_args)
+}
+
 pub(super) fn linetypes(doc: &mut CadDocument, specs: Vec<LineTypeSpec>) -> Result<(), String> {
     if specs.len() > 1024 {
         return Err("too many linetypes".into());
