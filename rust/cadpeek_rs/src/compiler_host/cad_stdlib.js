@@ -1502,6 +1502,16 @@ function __normalizeTargets(targets) {
   return list.map(__normalizeTarget);
 }
 
+function __associationPolicy(verb, options) {
+  if (options === undefined) return undefined;
+  const policy = options && options.on_association;
+  if (!options || Object.keys(options).length !== 1 || Object.keys(options)[0] !== "on_association" ||
+      (policy !== "detach" && policy !== "reject")) {
+    throw new CoachError("COACH_INVALID_ARGUMENT", verb + " expects {on_association: 'detach' | 'reject'}");
+  }
+  return policy;
+}
+
 class EditTransaction {
   constructor(path, snapshotVersion, units) {
     this._path = path;
@@ -1626,13 +1636,15 @@ class EditTransaction {
   array(target, rows, cols, spacing, opts) { return Drawing.prototype.array.call(this, target, rows, cols, spacing, opts); }
   join(targets, opts) { return Drawing.prototype.join.call(this, targets, opts); }
 
-  move(targets, dx, dy) {
+  move(targets, dx, dy, options) {
+    const policy = __associationPolicy("move", options);
     if (!__isFiniteNum(dx) || !__isFiniteNum(dy)) {
       throw new CoachError("COACH_INVALID_DELTA", "move(targets, dx, dy) requires finite dx, dy");
     }
     const items = __normalizeTargets(targets);
     for (let i = 0; i < items.length; i++) {
       const op = { op: "move", handle_hex: items[i].handle_hex, delta: [dx, dy] };
+      if (policy) op.on_association = policy;
       if (items[i].etype) op.etype = items[i].etype;
       if (items[i].block) op.block = items[i].block;
       this._ops.push(op);
@@ -1679,11 +1691,7 @@ class EditTransaction {
   }
 
   delete(targets, options) {
-    const policy = options && options.on_association;
-    if (options !== undefined && (!options || Object.keys(options).length !== 1 ||
-        (policy !== "detach" && policy !== "reject"))) {
-      throw new CoachError("COACH_INVALID_ARGUMENT", "delete expects {on_association: 'detach' | 'reject'}");
-    }
+    const policy = __associationPolicy("delete", options);
     const items = __normalizeTargets(targets);
     for (let i = 0; i < items.length; i++) {
       const op = { op: "delete", handle_hex: items[i].handle_hex };

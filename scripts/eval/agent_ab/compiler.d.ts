@@ -297,7 +297,7 @@ declare namespace cad {
     mirror(targets: TargetRef | TargetRef[], axis: [Pt, Pt], opts?: { keep_source?: boolean; id?: string }): this;
     array(target: TargetRef, rows: number, cols: number, spacing: Pt, opts?: { id?: string }): this;
     join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; id?: string }): this;
-    move(targets: TargetRef | TargetRef[], dx: number, dy: number): this;
+    move(targets: TargetRef | TargetRef[], dx: number, dy: number, options?: { on_association: "reject" | "detach" }): this;
     rotate(targets: TargetRef | TargetRef[], cx: number, cy: number, angleDeg: number): this;
     scale(targets: TargetRef | TargetRef[], cx: number, cy: number, factor: number): this;
     /** Default reject. Explicit detach freezes a supported hatch or singly driven

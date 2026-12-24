@@ -1,4 +1,4 @@
-//! Explicit deletion of one support. Keep the current presentation and
+//! Explicit detachment of one support. Keep the current presentation and
 //! retire the verified links. Never infer another support from proximity.
 use super::{
     associative::{allows_boundary_reactor_locally, AssociativeHatchIndex},
@@ -30,7 +30,7 @@ pub(super) struct Detachment {
 }
 
 pub(super) fn reactor(doc: &CadDocument, target: Handle) -> Result<Handle, String> {
-    let e = doc.get_entity(target).ok_or("missing delete target")?;
+    let e = doc.get_entity(target).ok_or("missing detach target")?;
     let [id] = e.common().reactors.as_slice() else {
         return Err("detach requires exactly one associative reactor".into());
     };
@@ -54,12 +54,17 @@ pub(super) fn reconcile(
     let Some(target) = action.detach_target() else {
         return Ok(());
     };
-    if !strict_dwg || batch.changes.len() != 1 || !batch.deleted.contains(&target) {
+    let id = reactor(original, target).map_err(CadError::invalid_args)?;
+    let moving_line = batch.deleted.is_empty()
+        && batch.modified.contains(&target)
+        && matches!(action.similarity(), Some(super::associative::Similarity::Translate(_)))
+        && matches!(original.get_entity(target), Some(EntityType::Line(_)))
+        && matches!(original.get_entity(id), Some(EntityType::Hatch(_)));
+    if !strict_dwg || batch.changes.len() != 1 || !(batch.deleted.contains(&target) || moving_line) {
         return Err(CadError::invalid_args(
-            "detach requires one strict DWG delete",
+            "detach requires one strict DWG delete or boundary LINE move",
         ));
     }
-    let id = reactor(original, target).map_err(CadError::invalid_args)?;
     if matches!(original.get_entity(id), Some(EntityType::Hatch(_))) {
         freeze_hatch(original, working, batch, target, id)?;
     } else {
@@ -91,12 +96,16 @@ fn freeze_hatch(
     if !boundaries.contains(&target)
         || h.paths
             .iter()
-            .any(|p| p.flags.is_not_closed() || p.edges.is_empty())
+            .any(|p| p.flags.is_not_closed() || p.edges.is_empty()
+                || p.edges.iter().any(|e| matches!(e,
+                    acadrust::entities::hatch::BoundaryEdge::Polyline(edge)
+                    if !edge.is_closed || edge.vertices.len() < 2
+                )))
         || !h.common.reactors.is_empty()
     {
         return Err(invalid());
     }
-    // Keep every path, edge, seed, pattern and flag. Erasing one support
+    // Keep every path, edge, seed, pattern and flag. Detaching a support
     // cannot leave a partially associated loop in a frozen hatch.
     h.is_associative = false;
     h.common.raw_record = None;
@@ -113,7 +122,7 @@ fn freeze_hatch(
             return Err(invalid());
         }
         batch.detach.links.insert((id, boundary), "HATCH boundary");
-        if boundary != target {
+        if !batch.deleted.contains(&boundary) {
             let c = working
                 .get_entity_mut(boundary)
                 .ok_or_else(invalid)?
@@ -272,7 +281,11 @@ pub(super) fn verify(
     if let (Some(EntityType::Hatch(a)), Some(EntityType::Hatch(b))) =
         (working.get_entity(frozen), read.get_entity(frozen))
     {
-        if a.seed_points != b.seed_points
+        if a.paths != b.paths
+            || b.is_associative
+            || a.pattern != b.pattern
+            || a.stored_pattern_origin() != b.stored_pattern_origin()
+            || a.seed_points != b.seed_points
             || read
                 .entities()
                 .any(|e| e.common().reactors.contains(&frozen))

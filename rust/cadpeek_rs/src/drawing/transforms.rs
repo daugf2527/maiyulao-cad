@@ -18,6 +18,8 @@ pub(super) enum Operation {
         delta: Point,
     },
     Move {
+        #[serde(default)]
+        on_association: super::erase::Policy,
         handle_hex: String,
         etype: String,
         block: Option<String>,
@@ -59,6 +61,15 @@ pub(super) struct Change {
 }
 
 impl Operation {
+    fn detach(&self) -> bool {
+        use super::erase::Policy::Detach;
+        matches!(
+            self,
+            Self::Delete { on_association: Detach, .. }
+                | Self::Move { on_association: Detach, .. }
+        )
+    }
+
     fn target(&self) -> (&str, &str, Option<&str>) {
         use Operation::*;
         match self {
@@ -446,10 +457,7 @@ fn validate_attributes(doc: &CadDocument, e: &EntityType) -> Result<(), String> 
 
 impl Change {
     pub(super) fn detach_target(&self) -> Option<Handle> {
-        matches!(
-            self.action,
-            Operation::Delete { on_association: super::erase::Policy::Detach, .. }
-        ).then_some(self.handle)
+        self.action.detach().then_some(self.handle)
     }
 
     pub(super) fn deletion(&self) -> Option<Handle> {
@@ -498,10 +506,13 @@ impl Change {
             }
             _ => false,
         };
-        if matches!(action, Operation::Delete { on_association: super::erase::Policy::Detach, .. }) {
-            // Defer only the one proven reciprocal link. No owner, shape,
-            // dictionary or layer check is relaxed for the deletion.
-            super::erase::reactor(doc, handle)?;
+        if action.detach() {
+            // Only release one verified reciprocal link. Retain the usual
+            // owner, shape, dictionary and layer checks.
+            let id = super::erase::reactor(doc, handle)?;
+            if translation && (etype != "LINE" || !matches!(doc.get_entity(id), Some(EntityType::Hatch(_)))) {
+                return Err("move with detach requires one LINE supporting a HATCH".into());
+            }
             let mut independent = (*before).clone();
             independent.common_mut().reactors.clear();
             validate(doc, &independent, etype, block)?;

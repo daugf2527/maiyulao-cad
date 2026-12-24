@@ -461,7 +461,7 @@ impl Batch {
                             serde_json::from_value(raw).map_err(|e| e.to_string())?;
                         let action = Change::resolve(doc, op, &mut seen)?;
                         if action.detach_target().is_some() && !single_edit {
-                            return Err("detach requires a single delete operation".into());
+                            return Err("detach requires a single delete or move operation".into());
                         }
                         if let Some(h) = action.deletion() {
                             self.deleted.insert(h);

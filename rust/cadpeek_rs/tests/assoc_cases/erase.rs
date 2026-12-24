@@ -28,6 +28,10 @@ fn explicit_detach_keeps_dimension_and_display_without_dangling_objects() {
         .xdictionary_handle
         .unwrap();
     let assoc = original.get_entity(line).unwrap().common().reactors[0];
+    let mut op = move_line(line, [1., 1.]);
+    op["on_association"] = json!("detach");
+    assert!(edit(&source, &out, json!([op])).is_err());
+    assert!(!out.exists());
     let response = edit(&source, &out, json!([erase(line)])).unwrap();
     assert_eq!(response["detached_association"]["etype"], "DIMENSION");
     assert_eq!(response["associations_updated"], true);
@@ -121,6 +125,37 @@ fn explicit_detach_freezes_loop_and_releases_remaining_supports() {
     op["on_association"] = json!("reject");
     assert!(edit(&source, &out, json!([op])).is_err());
     assert!(!out.exists());
+    let mut shift = move_line(members[0], [12., -7.]);
+    shift["on_association"] = json!("detach");
+    for ops in [
+        json!([move_line(members[0], [12., -7.])]),
+        json!([shift, move_line(members[1], [1., 1.])]),
+        json!([{"delta":[0.,0.], "op":"move","etype":"LINE","handle_hex":shift["handle_hex"],"on_association":"detach"}]),
+    ] {
+        assert!(edit(&source, &out, ops).is_err());
+        assert!(!out.exists());
+    }
+    let moved = dir.path().join("moved.dwg");
+    let response = edit(&source, &moved, json!([shift])).unwrap();
+    assert_eq!(response["detached_association"]["etype"], "HATCH");
+    let read = DwgReader::from_file(&moved).unwrap().read().unwrap();
+    let Some(EntityType::Hatch(fill)) = read.get_entity(id) else {
+        panic!()
+    };
+    assert!(!fill.is_associative);
+    assert!(fill.paths[0].boundary_handles.is_empty());
+    let Some(EntityType::Hatch(old)) = original.get_entity(id) else {
+        panic!()
+    };
+    assert_eq!(old.paths[0].edges, fill.paths[0].edges);
+    for &m in &members {
+        assert!(read.get_entity(m).unwrap().common().reactors.is_empty());
+    }
+    let Some(EntityType::Line(line)) = read.get_entity(members[0]) else {
+        panic!()
+    };
+    assert_eq!((line.start.x, line.start.y), (12., -7.));
+    assert_eq!((line.end.x, line.end.y), (22., -7.));
     let response = edit(&source, &out, json!([erase(members[0])])).unwrap();
     assert_eq!(response["detached_association"]["etype"], "HATCH");
     let read = DwgReader::from_file(&out).unwrap().read().unwrap();
