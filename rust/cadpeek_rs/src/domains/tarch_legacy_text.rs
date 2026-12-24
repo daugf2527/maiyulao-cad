@@ -19,6 +19,7 @@
 
 use crate::domains::tarch::normalize_tarch_label_text;
 use crate::domains::tarch_binary::TchBitReader;
+use crate::domains::tarch_legacy::read_tdb_empty_markers;
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
@@ -27,13 +28,16 @@ use std::collections::BTreeMap;
 const LEGACY_TAG_T5: u64 = 0x02;
 const LEGACY_TAG_T6: u64 = 0x03;
 const LEGACY_TAG_T8: u64 = 0x05;
+const LEGACY_TAG_06: u64 = 0x06;
 const T6_TEXT_HDR4: u64 = 0x02;
+const TAG06_TEXT_SUBTYPE: u64 = 0x02;
 const OBJECT_SCALE_OFFSET: i64 = 8;
 const T5_TEXT_OFFSET: i64 = 82;
 const T6_HDR4_OFFSET: i64 = 80;
 const T6_TEXT_OFFSET: i64 = 84;
 const T8_HDR_OFFSET: i64 = 80;
 const T8_TEXT_OFFSET: i64 = 94;
+const TAG06_TDB_OFFSET: i64 = 80;
 const MAX_TEXT_TV_LEN: i64 = 16_384;
 const MAX_ABS_COORD: f64 = 1.0e8;
 const MAX_ABS_Z: f64 = 1.0e6;
@@ -142,6 +146,20 @@ pub fn read_t8_text(raw: &[u8], payload_start: i64) -> Option<TchLegacyText> {
     read_text_at(raw, payload_start, payload_start.checked_add(T8_TEXT_OFFSET)?)
 }
 
+/// Decode an `AC1018` `tag == 0x06` plaintext `TCH_TEXT` / `TCH_MTEXT` after an
+/// empty `TDBXDATAMAP` header (`6-bit 0x02` + BEGIN/END TVs + `8-bit 0x02`).
+pub fn read_tag06_tdb_text(raw: &[u8], payload_start: i64) -> Option<TchLegacyText> {
+    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_06 {
+        return None;
+    }
+    let after_tdb = read_tdb_empty_markers(raw, payload_start.checked_add(TAG06_TDB_OFFSET)?)?;
+    let mut r = TchBitReader::new(raw, after_tdb);
+    if r.read_bits(8)? != TAG06_TEXT_SUBTYPE {
+        return None;
+    }
+    read_text_at(raw, payload_start, r.position)
+}
+
 fn text_to_decoded(
     dxf_name: &str,
     parsed: TchLegacyText,
@@ -207,8 +225,10 @@ pub fn decode_legacy_text(
                 (t, "tch_ac1018_t5_text")
             } else if let Some(t) = read_t6_text(raw, payload_start) {
                 (t, "tch_ac1018_t6_text")
+            } else if let Some(t) = read_t8_text(raw, payload_start) {
+                (t, "tch_ac1018_t8_text")
             } else {
-                (read_t8_text(raw, payload_start)?, "tch_ac1018_t8_text")
+                (read_tag06_tdb_text(raw, payload_start)?, "tch_ac1018_tag06_text")
             }
         }
         _ => return None,
@@ -425,5 +445,39 @@ mod tests {
         assert!(read_t8_text(&[], 0).is_none());
         assert!(decode_legacy_text("TCH_TEXT", &blank, pb, DxfVersion::AC1021).is_none());
         assert!(decode_legacy_text("TCH_WALL", &blank, pb, DxfVersion::AC1018).is_none());
+    }
+
+    #[test]
+    fn decodes_tag06_tdb_text_and_rejects_bad_subtype_or_empty_tv() {
+        let build = |subtype: u8, payload: &[u8]| -> (Vec<u8>, i64) {
+            let mut w = BitWriter::new();
+            let ps = 8i64;
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_06 as u8);
+            w.push_bit_double(100.0);
+            w.push_zeros((ps + TAG06_TDB_OFFSET - w.bits.len() as i64) as usize);
+            w.push_bits(0x02, 6);
+            w.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
+            w.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
+            w.push_u8(subtype);
+            w.push_tv(payload);
+            w.push_bit_double(13_381.5);
+            w.push_bit_double(8_109.25);
+            w.push_bit_double(0.0);
+            w.push_bit_double(3.5);
+            w.push_bit_double(0.0);
+            (w.into_bytes(), ps)
+        };
+        let (ok, ps) = build(TAG06_TEXT_SUBTYPE as u8, &[0xb4, 0xa2, 0xb2, 0xd8, 0xca, 0xd2, 0x00]); // "储藏室\0"
+        let dec = decode_legacy_text("TCH_TEXT", &ok, ps, DxfVersion::AC1018).expect("tag06 text");
+        assert_eq!(dec.label.as_deref(), Some("储藏室"));
+        assert_eq!(dec.height, Some(350.0));
+        assert_eq!(dec.decoded_from, "tch_ac1018_tag06_text");
+
+        let (bad_sub, ps_s) = build(0x01, b"OK\0");
+        assert!(read_tag06_tdb_text(&bad_sub, ps_s).is_none());
+
+        let (empty_tv, ps_e) = build(TAG06_TEXT_SUBTYPE as u8, b"");
+        assert!(read_tag06_tdb_text(&empty_tv, ps_e).is_none());
     }
 }

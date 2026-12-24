@@ -21,6 +21,7 @@ pub mod takeoff_defaults;
 pub mod tarch;
 pub mod tarch_binary;
 pub mod tarch_legacy;
+pub mod tarch_legacy_elev;
 pub mod tarch_legacy_text;
 pub mod tarch_space;
 pub mod tarch_tch;

@@ -280,13 +280,14 @@ pub fn read_t6_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
     read_plaintext_wall(raw, payload_start.checked_add(T6_GEOM_OFFSET)?)
 }
 
-/// Decode an encrypted `TArch 8` (`tag == 0x05`, `30 00 08 {1e|1f}`) straight `TCH_WALL`.
+/// Decode an encrypted `TArch 8` (`tag == 0x05`, `30 00 08 {1c..=1f}`) straight `TCH_WALL`
+/// using the rolling bit-mask cipher (`key = payload[98] ^ 0x12`).
 pub fn read_t8_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
     let pb = read_payload_bytes(raw, payload_start, T8_WALL_PREFIX_LEN)?;
     if pb.len() < T8_WALL_KEY_BYTE + 1
         || pb.first().copied()? as u64 != LEGACY_TAG_T8
         || pb.get(10..13)? != [0x30, 0x00, 0x08]
-        || !matches!(pb.get(13).copied()?, 0x1e | 0x1f)
+        || !matches!(pb.get(13).copied()?, 0x1c..=0x1f)
     {
         return None;
     }
@@ -305,22 +306,47 @@ pub fn read_t8_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
     read_fixed_wall(&unmasked, &T8_WALL_OFFSETS)
 }
 
-/// Decode an encrypted `AC1027` (`tag == 0x06`, `30 00 08 24`) straight `TCH_WALL`.
-pub fn read_ac1027_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
+/// Decode an encrypted `TArch 8` / `AC1027` (`tag ∈ {0x05, 0x06}`, `30 00 08 {20..=24}`)
+/// straight `TCH_WALL` using the unified pure-XOR formula `key = payload[98] ^ (payload[13] & 0x03)`.
+pub fn read_t8_xor_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
     let pb = read_payload_bytes(raw, payload_start, T8_WALL_PREFIX_LEN)?;
+    let tag = pb.first().copied()? as u64;
+    let variant = pb.get(13).copied()?;
     if pb.len() < T8_WALL_KEY_BYTE + 1
-        || pb.first().copied()? as u64 != LEGACY_TAG_06
-        || pb.get(10..14)? != [0x30, 0x00, 0x08, 0x24]
+        || (tag != LEGACY_TAG_T8 && tag != LEGACY_TAG_06)
+        || pb.get(10..13)? != [0x30, 0x00, 0x08]
+        || !matches!(variant, 0x20..=0x24)
     {
         return None;
     }
-    let key = pb.get(T8_WALL_KEY_BYTE).copied()?;
+    let key = pb.get(T8_WALL_KEY_BYTE).copied()? ^ (variant & 0x03);
     let body = pb.get(T8_WALL_BODY_BYTE..)?;
     if body.len() < T8_WALL_MIN_BYTES {
         return None;
     }
     let xored: Vec<u8> = body.iter().map(|&b| b ^ key).collect();
     read_fixed_wall(&xored, &AC1027_WALL_OFFSETS)
+}
+
+/// Decode an encrypted `AC1027` (`tag == 0x06`, `30 00 08 24`) straight `TCH_WALL`.
+pub fn read_ac1027_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
+    read_t8_xor_wall(raw, payload_start)
+}
+
+/// Read the empty `TDBXDATAMAP` marker pair (`6-bit 0x02` + BEGIN + END TVs)
+/// starting at `start_bit`, returning the bit position immediately after END.
+pub(crate) fn read_tdb_empty_markers(raw: &[u8], start_bit: i64) -> Option<i64> {
+    let mut r = TchBitReader::new(raw, start_bit);
+    if r.read_bits(6)? != 0x02 {
+        return None;
+    }
+    if read_raw_tv(&mut r)?.as_slice() != TDB_BEGIN_Z {
+        return None;
+    }
+    if read_raw_tv(&mut r)?.as_slice() != TDB_END_Z {
+        return None;
+    }
+    Some(r.position)
 }
 
 fn read_tag06_empty_tdb_header(raw: &[u8], payload_start: i64) -> Option<(u64, i64)> {
@@ -331,15 +357,8 @@ fn read_tag06_empty_tdb_header(raw: &[u8], payload_start: i64) -> Option<(u64, i
     if r.read_bits(16)? != 0x3000 {
         return None;
     }
-    if r.read_bits(6)? != 0x02 {
-        return None;
-    }
-    if read_raw_tv(&mut r)?.as_slice() != TDB_BEGIN_Z {
-        return None;
-    }
-    if read_raw_tv(&mut r)?.as_slice() != TDB_END_Z {
-        return None;
-    }
+    let after_tdb = read_tdb_empty_markers(raw, r.position)?;
+    let mut r = TchBitReader::new(raw, after_tdb);
     let subtype = r.read_bits(6)?;
     Some((subtype, r.position))
 }
@@ -548,11 +567,19 @@ fn decode_legacy_wall(
                 (w, "tch_ac1018_t6_wall")
             } else if let Some(w) = read_t8_wall(raw, ps) {
                 (w, "tch_ac1018_t8_wall")
+            } else if let Some(w) = read_t8_xor_wall(raw, ps) {
+                (w, "tch_ac1018_t8_xor_wall")
             } else {
                 (read_tag06_tdb_wall(raw, ps)?, "tch_ac1018_tag06_wall")
             }
         }
-        DxfVersion::AC1021 => (read_t8_wall(raw, ps)?, "tch_ac1021_t8_wall"),
+        DxfVersion::AC1021 => {
+            if let Some(w) = read_t8_wall(raw, ps) {
+                (w, "tch_ac1021_t8_wall")
+            } else {
+                (read_t8_xor_wall(raw, ps)?, "tch_ac1021_t8_xor_wall")
+            }
+        }
         DxfVersion::AC1027 => (read_ac1027_wall(raw, ps)?, "tch_ac1027_wall"),
         _ => return None,
     };
@@ -779,7 +806,7 @@ mod tests {
         (raw, 8)
     }
 
-    fn build_ac1027_wall(key: u8, bulge: f64, lrh: [f64; 3]) -> (Vec<u8>, i64) {
+    fn build_t8_xor_wall(tag: u8, variant: u8, key: u8, bulge: f64, lrh: [f64; 3]) -> (Vec<u8>, i64) {
         let mut bw = BitWriter::new();
         bw.push_zeros(T8_WALL_MIN_BYTES * 8);
         let vals = [1200.0, 2400.0, 0.0, 6200.0, 2400.0, 0.0, bulge, lrh[0], lrh[1], lrh[2]];
@@ -788,18 +815,22 @@ mod tests {
         }
         let plain = bw.into_bytes();
         let mut pb = vec![0u8; T8_WALL_BODY_BYTE + plain.len()];
-        pb[0] = LEGACY_TAG_06 as u8;
+        pb[0] = tag;
         pb[10] = 0x30;
         pb[11] = 0x00;
         for (i, &b) in plain.iter().enumerate() {
             pb[T8_WALL_BODY_BYTE + i] = b ^ key;
         }
         pb[12] = 0x08;
-        pb[13] = 0x24;
-        pb[T8_WALL_KEY_BYTE] = key;
+        pb[13] = variant;
+        pb[T8_WALL_KEY_BYTE] = key ^ (variant & 0x03);
         let mut raw = vec![0u8; 1 + pb.len()];
         raw[1..].copy_from_slice(&pb);
         (raw, 8)
+    }
+
+    fn build_ac1027_wall(key: u8, bulge: f64, lrh: [f64; 3]) -> (Vec<u8>, i64) {
+        build_t8_xor_wall(LEGACY_TAG_06 as u8, 0x24, key, bulge, lrh)
     }
 
     fn build_tag06_tdb_wall(key: u8, bulge: f64, lrh: [f64; 3]) -> (Vec<u8>, i64) {
@@ -853,13 +884,28 @@ mod tests {
 
     #[test]
     fn decodes_t8_tag06_and_ac1027_encrypted_walls() {
-        for (hdr, key) in [(0x1e, 0xae), (0x1e, 0xa2), (0x1f, 0xb6)] {
+        for (hdr, key) in [(0x1c, 0x9e), (0x1d, 0xaa), (0x1e, 0xae), (0x1e, 0xa2), (0x1f, 0xb6)] {
             let (raw, ps) = build_t8_wall(hdr, key, 0.0, [140.0, 170.0, 3000.0]);
             let w = read_t8_wall(&raw, ps).expect("t8 wall");
             assert_eq!(w.start, [1200.0, 2400.0, 0.0]);
             assert_eq!(w.end, [6200.0, 2400.0, 0.0]);
             assert_eq!((w.left, w.right, w.height), (140.0, 170.0, 3000.0));
         }
+
+        for (tag, variant, key) in [
+            (LEGACY_TAG_T8 as u8, 0x20, 0xac),
+            (LEGACY_TAG_T8 as u8, 0x21, 0x6d),
+            (LEGACY_TAG_T8 as u8, 0x22, 0xae),
+            (LEGACY_TAG_T8 as u8, 0x23, 0x6c),
+            (LEGACY_TAG_06 as u8, 0x24, 0x6c),
+        ] {
+            let (raw, ps) = build_t8_xor_wall(tag, variant, key, 0.0, [150.0, 150.0, 4200.0]);
+            let w = read_t8_xor_wall(&raw, ps).expect("t8 xor wall");
+            assert_eq!(w.end, [6200.0, 2400.0, 0.0]);
+            assert_eq!((w.left, w.right, w.height), (150.0, 150.0, 4200.0));
+        }
+        let (bad_var, ps_bad) = build_t8_xor_wall(LEGACY_TAG_T8 as u8, 0x25, 0x6c, 0.0, [150.0, 150.0, 3000.0]);
+        assert!(read_t8_xor_wall(&bad_var, ps_bad).is_none());
 
         let (raw06, ps06) = build_tag06_tdb_wall(0xce, 0.0, [100.0, 100.0, 2900.0]);
         let w06 = read_tag06_tdb_wall(&raw06, ps06).expect("tag06 wall");
