@@ -8,7 +8,7 @@ use super::{
     snap::{coords, line},
     transforms::validate,
 };
-use acadrust::{CadDocument, EntityType, Handle, LwPolyline, Vector2};
+use acadrust::{xdata::XDataValue, CadDocument, EntityType, Handle, LwPolyline, Vector2};
 use kurbo::{Line, Point as P};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -121,13 +121,25 @@ fn segment(source: &EntityType, l: Line) -> Result<EntityType, String> {
     Ok(e)
 }
 
+/// A new object keeps the extended data of its source, as `copy` does. A handle in that data links
+/// the source to another object, and only the application knows what a second link would mean.
+fn check_xdata(e: &EntityType) -> Result<(), String> {
+    let linked = |v: &XDataValue| matches!(v, XDataValue::Handle(h) if !h.is_null());
+    let records = e.common().extended_data.records();
+    match records.iter().find(|r| r.values.iter().any(linked)) {
+        Some(r) => Err(format!(
+            "cannot duplicate source XDATA: {} stores a handle (1005)",
+            r.application_name
+        )),
+        None => Ok(()),
+    }
+}
+
 fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle, String> {
     if crate::text_decode::entity_has_invalid_coords(&e) {
         return Err("invalid generated coordinates".into());
     }
-    if !e.common().extended_data.is_empty() {
-        return Err("cannot duplicate source XDATA".into());
-    }
+    check_xdata(&e)?;
     if let Some(ins) = crate::expander::as_insert_mut(&mut e) {
         super::attributes::fresh_identity(doc, ins);
     } else {
