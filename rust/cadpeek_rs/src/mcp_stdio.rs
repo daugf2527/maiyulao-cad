@@ -1504,7 +1504,7 @@ fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, C
 
 fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value, CadError> {
     for name in ["bbox","norm","layer","layers","types","type","entity_type","entity_types",
-        "instances","include_blocks","loops","rooms","line_faces","mixed_faces","block","block_name","text","pattern",
+        "instances","include_blocks","include_properties","loops","rooms","line_faces","mixed_faces","block","block_name","text","pattern",
         "like_bbox","sample_bbox","include_points","with_axes","tiles","preview","split_frames",
         "export_cad_dir","ctb","grid","labels_json","scale","unit","csv_dir"] {
         if args.get(name).is_some_and(|v| !v.is_null() && v != false) {
@@ -1680,6 +1680,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
         crate::scene_ir::instance_mode(&types, opt_bool(args, "instances", false), group_hint)?;
     let block_name = opt_str(args, "block_name").or_else(|| opt_str(args, "block"));
     let include_blocks = opt_bool(args, "include_blocks", false);
+    let include_properties = opt_bool(args, "include_properties", false);
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
@@ -1697,6 +1698,8 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
         has_like_bbox: has_like,
         has_instances,
         include_blocks,
+        include_properties,
+        all_layouts: layout.eq_ignore_ascii_case("all"),
         has_block: block_name.is_some(),
         count_only,
         group_by: raw_group,
@@ -1938,7 +1941,8 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
         };
         let page = QueryPage::load_with_opts(
             file, layout, !no_rotate, &filter, crate::scene_ir::PageCursor::new(offset, limit), true,
-        )?;
+        )?
+        .with_properties(file, layout, include_properties)?;
         let res = page.instances()?;
         let blocks = if include_blocks {
             let ref_names: Vec<String> = res
@@ -2026,7 +2030,8 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     };
     let page = QueryPage::load_with_opts(
         file, layout, !no_rotate, &filter, crate::scene_ir::PageCursor::new(offset, eff_limit), false,
-    )?;
+    )?
+    .with_properties(file, layout, include_properties)?;
     let res = page.entities(include_points, include_occluded)?;
     let doc_id = crate::cache_version::verify_request_snapshot_version_typed(
         Path::new(file),

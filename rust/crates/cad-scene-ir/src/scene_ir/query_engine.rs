@@ -176,6 +176,7 @@ impl Serialize for OwnedQueryEntity {
             viewport_ref: self.viewport_ref,
             layer_hidden: self.layer_hidden,
             layer_frozen: self.layer_frozen,
+            own: None,
         }
         .serialize(serializer)
     }
@@ -335,6 +336,7 @@ pub fn query_entity_view<'a>(
                 viewport_ref: source::viewport_ref(scene, index),
                 layer_hidden,
                 layer_frozen,
+                own: None,
             }
         },
     )
@@ -526,6 +528,7 @@ pub fn entity_page<'a, Row>(
         occluded_entities_count: scene.occluded_entities_count,
         degraded: !degraded_reasons.is_empty(),
         degraded_reasons,
+        drawing_properties: None,
         entities,
     })
 }
@@ -862,6 +865,7 @@ pub fn block_instance_page<'a, Row>(
         },
         degraded: !degraded_reasons.is_empty(),
         degraded_reasons,
+        drawing_properties: None,
         instances,
         blocks: None,
         dynamic_blocks: None,

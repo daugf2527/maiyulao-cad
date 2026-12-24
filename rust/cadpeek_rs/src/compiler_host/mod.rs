@@ -1216,6 +1216,10 @@ pub(super) fn call_query_in_process(
         .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_properties = opts
+        .and_then(|o| o.get("include_properties"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let instances = opts
         .and_then(|o| o.get("instances"))
         .and_then(Value::as_bool)
@@ -1243,6 +1247,8 @@ pub(super) fn call_query_in_process(
         has_like_bbox: false,
         has_instances: instances,
         include_blocks: false,
+        include_properties,
+        all_layouts: layout.eq_ignore_ascii_case("all"),
         has_block: block.is_some(),
         count_only,
         group_by: raw_group,
@@ -1284,7 +1290,8 @@ pub(super) fn call_query_in_process(
         &filter,
         crate::scene_ir::PageCursor::new(offset, limit),
         instances,
-    )?;
+    )?
+    .with_properties(path, layout, include_properties)?;
     if instances {
         let out = page.instances()?;
         serde_json::to_value(out).map_err(|e| e.to_string())

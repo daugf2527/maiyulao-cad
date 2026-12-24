@@ -260,6 +260,7 @@ domain = "aec"
         suggest_links: None,
         dependencies: None,
         include_blocks: true,
+        include_properties: false,
     })
     .expect("pyo3 query instances");
     let py_q: Value = serde_json::from_str(&py_q_s).expect("parse py query");
@@ -344,6 +345,7 @@ fn drift2_query_aggregate_and_source_apply_context_without_scene_summary_slow_pa
             suggest_links: None,
             dependencies: None,
             include_blocks: false,
+            include_properties: false,
         })
         .expect("pyo3 count_only"),
     )
@@ -799,14 +801,27 @@ fn assert_query_field_sets(file: &str, workspace: &Path) {
         suggest_links: None,
         dependencies: None,
         include_blocks: false,
+        include_properties: false,
     };
-    let cases: [(&str, &[&str], Value, Pyo3QueryOpts<'_>); 4] = [
+    let cases: [(&str, &[&str], Value, Pyo3QueryOpts<'_>); 6] = [
         ("query", &["--limit", "5"], json!({"limit": 5}), base),
         (
             "query instances",
             &["--limit", "5", "--type", "INSERT", "--include-blocks"],
             json!({"limit": 5, "types": ["INSERT"], "include_blocks": true}),
             Pyo3QueryOpts { types: &insert, include_blocks: true, ..base },
+        ),
+        (
+            "query properties",
+            &["--limit", "5", "--include-properties"],
+            json!({"limit": 5, "include_properties": true}),
+            Pyo3QueryOpts { include_properties: true, ..base },
+        ),
+        (
+            "query instance properties",
+            &["--limit", "5", "--type", "INSERT", "--include-properties"],
+            json!({"limit": 5, "types": ["INSERT"], "include_properties": true}),
+            Pyo3QueryOpts { types: &insert, include_properties: true, ..base },
         ),
         (
             "query count",

@@ -162,7 +162,7 @@ impl HasAxisPoint for crate::scene_ir::BlockInstanceRow {
     }
 }
 
-impl HasAxisPoint for &crate::scene_ir::BlockInstanceRow {
+impl HasAxisPoint for crate::scene_ir::InstanceRow<'_> {
     #[inline]
     fn axis_point(&self) -> Option<(f64, f64)> {
         Some((self.x, self.y))

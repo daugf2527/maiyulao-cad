@@ -972,7 +972,7 @@ fn annotate_review_dxf_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None, suggest_links=None, dependencies=None, include_blocks=false))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None, suggest_links=None, dependencies=None, include_blocks=false, include_properties=false))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -993,6 +993,7 @@ fn query_file(
     suggest_links: Option<String>,
     dependencies: Option<String>,
     include_blocks: bool,
+    include_properties: bool,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -1025,6 +1026,7 @@ fn query_file(
                 suggest_links: suggest_links.as_deref(),
                 dependencies: dependencies.as_deref(),
                 include_blocks,
+                include_properties,
             })
         }));
         match res {
