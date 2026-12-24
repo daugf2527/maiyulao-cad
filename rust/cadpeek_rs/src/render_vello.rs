@@ -26,8 +26,8 @@ use vello_cpu::{
 };
 
 use crate::render::{
-    clip_polygon_f64, clip_segment_f64, expand_single_line_tabs, for_each_clipped_run,
-    resolve_ir_dash_vec, PixelProjector, RasterEmitter, ThemeMode,
+    clamp_wide_stroke_mul, clip_polygon_f64, clip_segment_f64, expand_single_line_tabs,
+    for_each_clipped_run, resolve_ir_dash_vec, PixelProjector, RasterEmitter, ThemeMode,
 };
 use crate::rich_ir::{
     clip_chain, GradientFillMeta, PositionedTextData, RichFillRule, RichPrimitive, StyleEntry,
@@ -1071,7 +1071,11 @@ impl<'a> VelloDriver<'a> {
         let max_mul = (pw.max(ph) as f32 / emitter.canvas.stroke_w.max(0.2)).max(6.0);
         let eff_mul = if is_wide {
             let cw_px = (*constant_width_world * emitter.canvas.proj.px_scale()) as f32;
-            (cw_px / emitter.canvas.stroke_w.max(0.2)).clamp(base_lw * *width_mul, max_mul)
+            clamp_wide_stroke_mul(
+                cw_px / emitter.canvas.stroke_w.max(0.2),
+                base_lw * *width_mul,
+                max_mul,
+            )
         } else {
             base_lw * *width_mul
         };

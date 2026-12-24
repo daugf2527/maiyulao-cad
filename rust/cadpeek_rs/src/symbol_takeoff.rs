@@ -836,7 +836,7 @@ fn cluster_loose_exploded_primitives(
             })
             .collect(),
     );
-    let join_tol = (min_symbol_cad * 0.15).clamp(1e-3, max_symbol_cad * 0.03);
+    let join_tol = clamp_symbol_join_tol(min_symbol_cad, max_symbol_cad);
     let mut ds = DisjointSet::new(prims.len());
 
     for (idx, &(_, bb)) in prims.iter().enumerate() {
@@ -1349,6 +1349,22 @@ fn discover_unlabeled_exploded_clusters(
     Ok(unlabeled_clusters_count)
 }
 
+/// Compute a scale-adaptive symbol join tolerance without panicking when
+/// `max_symbol_cad < 0.0334` (e.g. meter-scaled drawings) or inputs are non-finite.
+fn clamp_symbol_join_tol(min_symbol_cad: f64, max_symbol_cad: f64) -> f64 {
+    let hi = if max_symbol_cad.is_finite() {
+        (max_symbol_cad * 0.03).max(0.0)
+    } else {
+        1e-3
+    };
+    let lo = 1e-3_f64.min(hi);
+    if min_symbol_cad.is_finite() {
+        (min_symbol_cad * 0.15).clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1654,5 +1670,16 @@ mod tests {
             vec!["".into(), "DOWNLIGHT".into()],
         ];
         assert!(is_plausible_grid_table_for_legend(&real_legend));
+    }
+
+    #[test]
+    fn clamp_symbol_join_tol_handles_tiny_and_non_finite_bounds() {
+        assert!((clamp_symbol_join_tol(100.0, 500.0) - 15.0).abs() < 1e-12);
+        assert!((clamp_symbol_join_tol(0.001, 500.0) - 1e-3).abs() < 1e-12);
+        // Previously panicked when `max_symbol_cad * 0.03 < 1e-3`.
+        assert!((clamp_symbol_join_tol(0.01, 0.02) - 0.0006).abs() < 1e-12);
+        assert_eq!(clamp_symbol_join_tol(0.01, 0.0), 0.0);
+        assert_eq!(clamp_symbol_join_tol(f64::NAN, 0.02), 0.0006);
+        assert_eq!(clamp_symbol_join_tol(10.0, f64::NAN), 1e-3);
     }
 }

@@ -2748,7 +2748,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 let max_mul = (pw.max(ph) as f32 / self.stroke_w.max(0.2)).max(6.0);
                 let eff_mul = if is_wide {
                     let cw_px = (*constant_width_world * self.proj.px_scale()) as f32;
-                    (cw_px / self.stroke_w.max(0.2)).clamp(base_lw * *width_mul, max_mul)
+                    clamp_wide_stroke_mul(cw_px / self.stroke_w.max(0.2), base_lw * *width_mul, max_mul)
                 } else {
                     base_lw * *width_mul
                 };
@@ -4287,6 +4287,27 @@ pub fn render_source_entity_highlight(
     }))
 }
 
+/// Clamp a wide polyline stroke multiplier into `[min(base_mul, max_mul), max_mul]`
+/// without panicking when `base_mul > max_mul` (e.g. `effective_lw_mul > 6.0` on a
+/// small canvas) or when any input is non-finite.
+pub(crate) fn clamp_wide_stroke_mul(cw_mul: f32, base_mul: f32, max_mul: f32) -> f32 {
+    let hi = if max_mul.is_finite() {
+        max_mul.max(0.0)
+    } else {
+        0.0
+    };
+    let lo = if base_mul.is_finite() {
+        base_mul.max(0.0).min(hi)
+    } else {
+        0.0
+    };
+    if cw_mul.is_finite() {
+        cw_mul.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5105,5 +5126,17 @@ mod tests {
                 "backend={backend:?}: expected semi-transparent stroke/text to be much lighter than opaque (opaque={luma_opaque}, semi={luma_semi})"
             );
         }
+    }
+
+    #[test]
+    fn clamp_wide_stroke_mul_handles_inverted_and_non_finite_bounds() {
+        assert_eq!(clamp_wide_stroke_mul(10.0, 2.0, 8.0), 8.0);
+        assert_eq!(clamp_wide_stroke_mul(1.0, 2.0, 8.0), 2.0);
+        // Previously panicked when `base_lw * width_mul` (e.g. 8.44) > `max_mul` (6.0).
+        assert_eq!(clamp_wide_stroke_mul(12.0, 8.44, 6.0), 6.0);
+        assert_eq!(clamp_wide_stroke_mul(3.0, 8.44, 6.0), 6.0);
+        assert_eq!(clamp_wide_stroke_mul(f32::NAN, 8.44, 6.0), 6.0);
+        assert_eq!(clamp_wide_stroke_mul(5.0, f32::NAN, 6.0), 5.0);
+        assert_eq!(clamp_wide_stroke_mul(5.0, 2.0, f32::NAN), 0.0);
     }
 }
