@@ -238,3 +238,39 @@ fn r12_uses_ordered_layer_indices_but_never_remaps_stored_entities() {
     reassigned.get_entity_mut(h).unwrap().common_mut().owner_handle = paper;
     assert!(!writeback_differences(&d, &reassigned).is_empty());
 }
+
+#[test]
+fn dwg_mleader_proxy_requires_exact_type_payload_and_references() {
+    use acadrust::objects::{ProxyObject, ProxyPayload};
+    let mut doc = CadDocument::new();
+    let (id, owner) = doc.objects.iter().find_map(|(id, obj)| match obj {
+        ObjectType::MultiLeaderStyle(s) => Some((*id, s.owner_handle)),
+        _ => None,
+    }).unwrap();
+    let proxy = ProxyObject {
+        handle: id,
+        owner,
+        dxf_subclass: "cn:AcDbMLeaderStyle".into(),
+        payload: ProxyPayload::from_bytes(&[0x55]),
+        ..Default::default()
+    };
+    let object = |p| ObjectType::ProxyObject(Box::new(p));
+    doc.objects.insert(id, object(proxy.clone()));
+    assert!(dwg::verify(&doc, &doc).is_ok());
+    for p in [
+        ProxyObject { payload: ProxyPayload::from_bytes(&[0x54]), ..proxy.clone() },
+        ProxyObject { reactors: vec![owner], ..proxy.clone() },
+        ProxyObject { dxf_subclass: "cn:AcDbMLeaderStyleOther".into(), ..proxy.clone() },
+        ProxyObject { from_dxf: true, ..proxy },
+    ] {
+        let mut changed = doc.clone();
+        changed.objects.insert(id, object(p));
+        assert!(dwg::verify(&doc, &changed).is_err());
+    }
+    for class in ["cn:AcDbMLeaderStyleOther", "AcDbTableStyle"] {
+        doc.objects.insert(id, object(ProxyObject {
+            handle: id, owner, dxf_subclass: class.into(), ..Default::default()
+        }));
+        assert!(dwg::verify(&doc, &doc).is_err());
+    }
+}

@@ -41,6 +41,18 @@ pub(super) fn same_style(a: Option<&ObjectType>, b: Option<&ObjectType>) -> bool
     &encoded == y
 }
 
+// A down-saved DWG may retain this class as an opaque proxy. Keep
+// same_style_reference mandatory: every payload bit and reference must match.
+fn is_mleader_style(object: Option<&ObjectType>) -> bool {
+    match object {
+        Some(ObjectType::MultiLeaderStyle(_)) => true,
+        Some(ObjectType::ProxyObject(proxy)) => {
+            proxy.dxf_subclass == "cn:AcDbMLeaderStyle" && !proxy.from_dxf
+        }
+        _ => false,
+    }
+}
+
 fn verify_dictionary(
     expected: &CadDocument,
     actual: &CadDocument,
@@ -61,12 +73,13 @@ fn verify_dictionary(
     let saved = dictionary(actual, id)?;
     for (key, h) in &dictionary(expected, id)?.entries {
         let style = expected.objects.get(h);
+        let valid_kind = match name {
+            "ACAD_MLEADERSTYLE" => is_mleader_style(style),
+            "ACAD_TABLESTYLE" => matches!(style, Some(ObjectType::TableStyle(_))),
+            _ => false,
+        };
         if saved.get(key) != Some(*h)
-            || !matches!(
-                (name, style),
-                ("ACAD_MLEADERSTYLE", Some(ObjectType::MultiLeaderStyle(_)))
-                    | ("ACAD_TABLESTYLE", Some(ObjectType::TableStyle(_)))
-            )
+            || !valid_kind
             || !super::r12::same_style_reference(expected, actual, *h)
         {
             return Err(loss(format!("Changed {name} entry {key} at {h}")));
@@ -114,7 +127,7 @@ pub(super) fn verify(expected: &CadDocument, actual: &CadDocument) -> Result<(),
                 m.style_handle,
                 matches!(actual.get_entity(id),
                 Some(EntityType::MultiLeader(n)) if m.style_handle == n.style_handle &&
-                n.style_handle.is_some_and(|h| matches!(actual.objects.get(&h), Some(ObjectType::MultiLeaderStyle(_))))),
+                n.style_handle.is_some_and(|h| is_mleader_style(actual.objects.get(&h)))),
             ),
             EntityType::Table(t) => (
                 t.table_style_handle,
