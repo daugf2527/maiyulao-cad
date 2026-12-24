@@ -168,10 +168,13 @@ impl<'a> FastSummaryWalk<'a> {
             .unwrap_or_else(|| eff.to_owned())
     }
 
-    fn layer_hidden(&self, raw: &str) -> bool {
+    fn layer_state(&self, raw: &str) -> Option<&cad_kernel::expander::LayerState> {
         let eff = if raw.is_empty() { "0" } else { raw };
-        let low = eff.to_ascii_lowercase();
-        self.layer_states.get(&low).is_some_and(|s| !s.visible)
+        self.layer_states.get(&eff.to_ascii_lowercase())
+    }
+
+    fn layer_hidden(&self, raw: &str) -> bool {
+        self.layer_state(raw).is_some_and(|s| !s.visible)
     }
 
     fn visit_top_level(&mut self, e: &acadrust::EntityType) {
@@ -209,7 +212,7 @@ impl<'a> FastSummaryWalk<'a> {
         &mut self,
         e: &acadrust::EntityType,
         parent_layer: &str,
-        parent_hidden: bool,
+        in_frozen_insert: bool,
         visiting: &mut HashSet<String>,
         depth: usize,
     ) -> BlockSummaryDelta {
@@ -226,7 +229,7 @@ impl<'a> FastSummaryWalk<'a> {
         } else {
             c.layer.as_str()
         };
-        let hidden = parent_hidden || self.layer_hidden(eff_layer);
+        let hidden = in_frozen_insert || self.layer_hidden(eff_layer);
         if let Some(ins) = cad_kernel::as_insert(e) {
             if depth >= SUMMARY_MAX_DEPTH || ins.block_name.is_empty() {
                 return out;
@@ -235,8 +238,12 @@ impl<'a> FastSummaryWalk<'a> {
             if !visiting.insert(b_low.clone()) {
                 return out;
             }
+            // A layer that is off hides only what is drawn on it, layer "0" content included;
+            // the rest of the block stays visible.
+            let frozen = in_frozen_insert
+                || self.layer_state(eff_layer).is_some_and(cad_kernel::expander::layer_blocks_container);
             let eff_low = eff_layer.to_ascii_lowercase();
-            let cache_key = (b_low.clone(), eff_low, hidden);
+            let cache_key = (b_low.clone(), eff_low, frozen);
             let child_delta = if let Some(cached) = self.memo.get(&cache_key) {
                 cached.clone()
             } else {
@@ -247,7 +254,7 @@ impl<'a> FastSummaryWalk<'a> {
                     }
                     for &h in &br.entity_handles {
                         if let Some(ch) = self.doc.get_entity(h) {
-                            let d = self.eval_entity(ch, eff_layer, hidden, visiting, depth + 1);
+                            let d = self.eval_entity(ch, eff_layer, frozen, visiting, depth + 1);
                             acc.add_scaled(&d, 1);
                         }
                     }
