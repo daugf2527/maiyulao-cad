@@ -566,6 +566,18 @@ fn decode_dwg_tarch_single_scan(
     entity_mode: Option<u8>,
     dim_scale: f64,
 ) -> Option<TarchDecodedEntity> {
+    if let Some(ver) = version {
+        if let Some(space) =
+            crate::domains::tarch_space::decode_space_entity(dxf_name, raw, dwg_handle_bits, ver)
+        {
+            return Some(space);
+        }
+        if let Some(legacy) =
+            crate::domains::tarch_legacy::decode_legacy_entity(dxf_name, raw, dwg_handle_bits, ver)
+        {
+            return Some(legacy);
+        }
+    }
     let stream = crate::domains::tarch_binary::find_string_stream(raw, raw.len() as i64 * 8);
     if let Some(ver) = version {
         let payload_start =
@@ -1376,7 +1388,9 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
         }
         TarchEntityKind::Other => {
             let cls = e.dxf_class.to_ascii_uppercase();
-            if matches!(
+            if cls == "TCH_SPACE" && e.points.len() >= 3 {
+                (e.points.clone(), true, 0.8)
+            } else if matches!(
                 cls.as_str(),
                 "TCH_MOUNTROOF" | "TCH_RECTSTAIR" | "TCH_PARALLELSTAIR"
             ) && e.points.len() >= 3
@@ -1523,7 +1537,7 @@ fn push_decoded_shape_primitive(
     if decoded.points.len() >= 2 {
         let closed = matches!(
             decoded.dxf_class.to_ascii_uppercase().as_str(),
-            "TCH_MOUNTROOF" | "TCH_RECTSTAIR" | "TCH_PARALLELSTAIR"
+            "TCH_MOUNTROOF" | "TCH_RECTSTAIR" | "TCH_PARALLELSTAIR" | "TCH_SPACE"
         );
         out.push(CanonicalPrimitiveDto::Polyline2D {
             points: decoded.points.clone(),
