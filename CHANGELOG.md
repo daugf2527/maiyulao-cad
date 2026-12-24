@@ -4,6 +4,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- Project audit now recognizes concrete / rebar grades, tolerances, drawing scales, equipment tags, ratings and door / window tags written directly against Chinese text (`采用C35混凝土`, `HRB400级`, `比例1:100`); previously they were found only when separated by a space or punctuation.
+
 ## [12.2.0] - 2026-12-24
 
 **天正 T20/T5/T8 原生解码与精确面积守恒、矢量 PDF→CAD 无损导入与恢复流水线（PR-1..PR-8）、JS `cad_eval` 绘图门面全套补齐（椭圆/样条/填充/关联填充/`cad.path`/反编译 IR）、透明度与 Unicode CMap 渲染修复、`duplicateSegments` R-tree 加速及社区修复合集 · Tianzheng T20/T5/T8 Native Decoding & Exact Area Conservation, Vector PDF-to-CAD Import & Recovery Pipeline (PR-1..PR-8), Complete JS `cad_eval` Drafting Facade (Ellipses/Splines/Hatches/Associative Hatch/`cad.path`/Decompiler IR), Alpha & Unicode CMap Rendering Fixes, `duplicateSegments` R-tree Acceleration & Community Fixes**
