@@ -20,6 +20,8 @@ struct Edit {
     #[serde(default)]
     dimension_styles: Vec<super::schema::Style>,
     #[serde(default)]
+    linetypes: Vec<super::schema::LineTypeSpec>,
+    #[serde(default)]
     max_operations: Option<usize>,
     #[serde(default)]
     dry_run: bool,
@@ -31,11 +33,13 @@ struct Edit {
 
 fn apply_request(
     working: &mut acadrust::CadDocument,
+    linetypes: Vec<super::schema::LineTypeSpec>,
     styles: Vec<super::schema::Style>,
     operations: Vec<Value>,
 ) -> Result<Batch, crate::CadError> {
     super::dimensions::add_styles(working, styles)?;
     let mut batch = Batch::new();
+    super::properties::add_linetypes(working, &mut batch, linetypes)?;
     batch.run(working, operations, true)?;
     Ok(batch)
 }
@@ -119,7 +123,8 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let _working_budget = crate::memory_budget::reserve("edit working copy", estimate)?;
     let mut working = (**original).clone();
     check_cancelled()?;
-    let mut batch = apply_request(&mut working, request.dimension_styles, request.operations)?;
+    let mut batch =
+        apply_request(&mut working, request.linetypes, request.dimension_styles, request.operations)?;
     super::associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
     // Re-check encoding on the mutated working document so edits introducing non-ASCII
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.

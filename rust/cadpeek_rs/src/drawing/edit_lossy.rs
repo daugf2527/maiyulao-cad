@@ -43,6 +43,8 @@ pub(crate) struct EditExtendedReq {
     #[serde(default)]
     dimension_styles: Vec<super::schema::Style>,
     #[serde(default)]
+    linetypes: Vec<super::schema::LineTypeSpec>,
+    #[serde(default)]
     dry_run: bool,
     #[serde(default)]
     allow_lossy: bool,
@@ -1037,6 +1039,7 @@ pub(crate) fn edit_extended_with_cached(
     check_cancelled()?;
     let mut batch = Batch::with_limits(ent_cap, geom_budget);
     super::dimensions::add_styles(&mut working, std::mem::take(&mut req.dimension_styles))?;
+    properties::add_linetypes(&mut working, &mut batch, std::mem::take(&mut req.linetypes))?;
     let added_blocks = apply_new_tables(
         &mut working,
         &mut batch,
@@ -1231,6 +1234,28 @@ mod tests {
             .unwrap();
         let doc = acadrust::DxfReader::from_file(&out).unwrap().read().unwrap();
         assert_eq!(doc.dim_styles.get("Plan").unwrap().dimtxt, 2.5);
+    }
+
+    #[test]
+    fn edit_extended_adds_linetypes_before_the_layers_that_use_them() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("base.dxf");
+        let line = json!({ "type": "line", "layer": "0", "from": [0, 0], "to": [100, 0] });
+        let created =
+            crate::drawing::create(&json!({ "units": "mm", "entities": [line] }), &src.to_string_lossy())
+                .unwrap();
+        let out = td.path().join("dashed.dxf");
+        let req = json!({
+            "snapshot_version": created["snapshot_version"],
+            "linetypes": [{ "name": "HIDDEN", "pattern": [6, -3] }],
+            "layers": [{ "name": "PIPE", "linetype": "HIDDEN" }],
+            "operations": [{ "op": "add", "type": "line", "layer": "PIPE", "from": [0, 9], "to": [9, 9] }],
+        });
+        edit_extended(&src.to_string_lossy(), &req, &out.to_string_lossy(), &ProtectSpec::default())
+            .unwrap();
+        let doc = acadrust::DxfReader::from_file(&out).unwrap().read().unwrap();
+        assert_eq!(doc.layers.get("PIPE").unwrap().line_type, "HIDDEN");
+        assert_eq!(doc.line_types.get("HIDDEN").unwrap().elements.len(), 2);
     }
 
     #[test]

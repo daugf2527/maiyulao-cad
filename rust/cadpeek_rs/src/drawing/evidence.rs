@@ -187,6 +187,24 @@ fn equivalent(a: &EntityType, b: &EntityType) -> bool {
         && writeback::same_attributes(a, b)
 }
 
+/// The fidelity guards compare the linetype names that entities use, not the table.
+fn verify_linetypes(
+    working: &CadDocument,
+    read: &CadDocument,
+    batch: &Batch,
+) -> Result<(), String> {
+    let lengths = |doc: &CadDocument, name: &str| -> Option<Vec<f64>> {
+        let linetype = doc.line_types.get(name)?;
+        Some(linetype.elements.iter().map(|e| e.length).collect())
+    };
+    for name in &batch.new_linetypes {
+        if lengths(read, name) != lengths(working, name) {
+            return Err(format!("LOSSY_WRITE_REFUSED: linetype {name} was not saved"));
+        }
+    }
+    Ok(())
+}
+
 /// Untouched objects have already passed the clone identity and whole-file
 /// fidelity guards. Check the remaining objects against the actual readback.
 /// Returns the impact JSON and its modified handles.
@@ -202,6 +220,7 @@ pub(super) fn verify(
         .get("*Model_Space")
         .ok_or("missing Model")?
         .handle;
+    verify_linetypes(working, read, batch)?;
     let mut modified = Vec::new();
     let mut added = Vec::new();
     let mut removed = Vec::new();

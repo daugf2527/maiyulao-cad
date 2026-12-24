@@ -442,6 +442,14 @@ An edit can add dimension styles before its operations run. Give the same `dimen
                  "from": [0,0], "to": [5000,0], "offset": 1000, "style": "Plan"}]}
 ```
 
+An edit can add linetypes before its operations run. Give the same `linetypes` list as for a new drawing: dashes are positive, gaps negative and dots 0, in drawing units. A name that the drawing already has keeps its pattern, so the same request can be sent twice.
+
+```json
+{"snapshot_version": "...",
+ "linetypes": [{"name": "HIDDEN", "pattern": [6, -3]}],
+ "operations": [{"op": "set", "handle_hex": "38", "linetype": "HIDDEN"}]}
+```
+
 ## Draw a detail sheet
 
 ```sh
