@@ -1,0 +1,458 @@
+@import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
+@import 'tailwindcss';
+
+/* Typed, so the glow can glide to the pointer instead of jumping. */
+@property --glow-at {
+  syntax: '<length-percentage>';
+  inherits: false;
+  initial-value: 50%;
+}
+
+@theme {
+  --ease-fluid: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@theme inline {
+  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, monospace;
+  --color-shell: var(--shell);
+  --color-bar: var(--bar);
+  --color-panel: var(--panel);
+  --color-canvas: var(--canvas);
+  --color-raised: var(--raised);
+  --color-track: var(--track);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-body: var(--body);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-soft: var(--accent-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-good: var(--good);
+  --color-good-soft: var(--good-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+}
+
+/* Black and white with cool greys. The logo's orange is the only accent; accent-ink is the same orange, readable as text. */
+:root {
+  color-scheme: light;
+  --shell: #f4f4f6;
+  --bar: #ffffff;
+  --panel: #ffffff;
+  --canvas: #ffffff;
+  --raised: #ffffff;
+  --track: #f4f4f5;
+  --line: #e6e6e9;
+  --ink: #0b0b0c;
+  --body: #2a2b30;
+  --muted: #686b73;
+  --control: 26px;
+  --row: 28px;
+  --accent: #ff8a2a;
+  --accent-hover: #f57c18;
+  --accent-ink: #a84a00;
+  --accent-soft: rgb(255 138 42 / 0.12);
+  --on-accent: #1a0c00;
+  --snap: #12924a;
+  --window: #3b82f6;
+  --crossing: #2fae5f;
+  --warn: #7d5b00;
+  --warn-soft: rgb(222 165 0 / 0.14);
+  --good: #0d7350;
+  --good-soft: rgb(20 168 118 / 0.13);
+  --bad: #b3261e;
+  --bad-soft: rgb(217 58 47 / 0.1);
+  --hover: rgb(15 16 20 / 0.045);
+  --press: rgb(15 16 20 / 0.075);
+  --thumb: rgb(15 16 20 / 0.25);
+  --shadow-float: 0 0 0 1px var(--line), 0 4px 16px rgb(15 16 20 / 0.08);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --shell: #131416;
+  --bar: #0c0d0e;
+  --panel: #0c0d0e;
+  --canvas: #060607;
+  --raised: #151618;
+  --track: #17181a;
+  --line: #222327;
+  --ink: #f7f8f8;
+  --body: #d0d3d9;
+  --muted: #8a8f98;
+  --accent-hover: #ff9b4a;
+  --accent-ink: #ffa057;
+  --accent-soft: rgb(255 138 42 / 0.14);
+  --snap: #3ddc7a;
+  --warn: #f0c453;
+  --warn-soft: rgb(240 196 83 / 0.13);
+  --good: #57cf9f;
+  --good-soft: rgb(87 207 159 / 0.13);
+  --bad: #ff8b80;
+  --bad-soft: rgb(255 139 128 / 0.13);
+  --hover: rgb(255 255 255 / 0.05);
+  --press: rgb(255 255 255 / 0.085);
+  --thumb: rgb(255 255 255 / 0.25);
+  --shadow-float: 0 0 0 1px #2a2c30, 0 8px 28px rgb(0 0 0 / 0.55);
+}
+
+/* Fingers need a larger target than a mouse does. */
+@media (pointer: coarse) {
+  :root {
+    --control: 34px;
+    --row: 38px;
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    overflow: hidden;
+    background: var(--canvas);
+    color: var(--body);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.4;
+    letter-spacing: -0.011em;
+    -webkit-font-smoothing: antialiased;
+  }
+  /* Thin scrollbars that only show while the pointer or the keyboard is in their area. The colour changes on the
+     area itself, because Chrome does not draw the bar again when only the bar's own rule depends on the pointer. */
+  :is(.scroll-area, .overflow-x-auto, .overflow-y-auto, textarea) {
+    --bar-now: transparent;
+  }
+  :is(.scroll-area, .overflow-x-auto, .overflow-y-auto, textarea):is(:hover, :focus-visible) {
+    --bar-now: var(--thumb);
+  }
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 8px;
+    background: var(--bar-now, transparent) content-box;
+  }
+  ::-webkit-scrollbar-thumb:active {
+    background-color: var(--thumb);
+  }
+  /* Firefox */
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--bar-now, transparent) transparent;
+    }
+  }
+  /* Chinese letters are full squares, so pulling them together makes them hard to read. */
+  :lang(zh) {
+    letter-spacing: normal;
+  }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .control,
+  .primary,
+  .segment {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex-shrink: 0;
+    height: var(--control);
+    border-radius: 6px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .control {
+    min-width: var(--control);
+    color: var(--muted);
+    transition: background-color 150ms ease-out, color 150ms ease-out, scale 200ms var(--ease-fluid);
+  }
+  .control.outlined {
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .control:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+  }
+  .control:active:not(:disabled),
+  .primary:active:not(:disabled) {
+    scale: 0.96;
+  }
+  .control:active:not(:disabled),
+  .control[aria-expanded='true'] {
+    background: var(--press);
+    color: var(--ink);
+  }
+  .control[aria-pressed='true'] {
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+  }
+  .control:disabled,
+  .primary:disabled {
+    opacity: 0.5;
+  }
+  .primary {
+    transition: background-color 150ms ease-out, scale 200ms var(--ease-fluid);
+    padding-inline: 10px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
+  }
+  .primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  /* ScrollArea.tsx sets --fade while it scrolls. */
+  .scroll-area {
+    overflow-y: auto;
+    mask-image: linear-gradient(transparent, #000 var(--fade, 0px));
+  }
+
+  .floating {
+    background: var(--raised);
+    box-shadow: var(--shadow-float);
+  }
+
+  .segments {
+    display: flex;
+    gap: 2px;
+  }
+  .segment {
+    position: relative;
+    transition: color 200ms ease-out;
+    flex: 1;
+    padding-inline: 9px;
+    color: var(--muted);
+  }
+  .segment:hover {
+    color: var(--ink);
+  }
+  .segment[aria-selected='true'] {
+    color: var(--ink);
+  }
+  .segment-pill {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: 100%;
+    border-radius: 6px;
+    background: var(--press);
+  }
+
+  .panel-motion {
+    transition: width 320ms var(--ease-fluid), height 320ms var(--ease-fluid), translate 320ms var(--ease-fluid),
+      visibility 320ms;
+  }
+  .panel-motion:has([data-dragging]) {
+    transition: none;
+  }
+
+  /* A glow on the panel edge that follows the pointer and fades out along the line. */
+  .resize-handle {
+    --glow-way: to bottom;
+    --glow: linear-gradient(
+      var(--glow-way),
+      transparent calc(var(--glow-at) - 110px),
+      var(--accent) var(--glow-at),
+      transparent calc(var(--glow-at) + 110px)
+    );
+    transition: --glow-at 120ms ease-out;
+  }
+  .resize-handle[aria-orientation='horizontal'] {
+    --glow-way: to right;
+  }
+  .resize-handle::before,
+  .resize-handle::after {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 2px;
+    background: var(--glow);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 250ms ease-out;
+    content: '';
+  }
+  .resize-handle::before {
+    width: 6px;
+    filter: blur(4px);
+  }
+  .resize-handle[aria-orientation='horizontal']::before {
+    width: auto;
+    height: 6px;
+  }
+  .resize-handle[aria-orientation='horizontal']::after {
+    width: auto;
+    height: 2px;
+  }
+  .resize-handle:is(:hover, :focus-visible, [data-dragging])::after {
+    opacity: 1;
+  }
+  .resize-handle:is(:hover, :focus-visible, [data-dragging])::before {
+    opacity: 0.55;
+  }
+
+  /* The start page: a drawing grid that lights up around the pointer.
+     A thick line after every five cells, as in AutoCAD. The 120px is also in GridStage.tsx. */
+  .grid-lines {
+    --thin: color-mix(in srgb, var(--ink) 4%, transparent);
+    --thick: color-mix(in srgb, var(--ink) 7.5%, transparent);
+    position: absolute;
+    inset: 0;
+    background-image: linear-gradient(to right, var(--thick) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--thick) 1px, transparent 1px), linear-gradient(to right, var(--thin) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--thin) 1px, transparent 1px);
+    background-size: 120px 120px, 120px 120px, 24px 24px, 24px 24px;
+  }
+  /* A round light with its middle at the pointer. Only its transform changes, so the browser moves a finished
+     picture. Safari falls behind when it has to paint the light again on every move. */
+  .light {
+    --reach: 300px;
+    position: absolute;
+    top: calc(-1 * var(--reach));
+    left: calc(-1 * var(--reach));
+    width: calc(2 * var(--reach));
+    height: calc(2 * var(--reach));
+    will-change: transform;
+  }
+  .grid-light {
+    overflow: hidden;
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    mask-image: radial-gradient(closest-side, #000, rgb(0 0 0 / 0.35) 45%, transparent);
+  }
+  /* The same lines in orange. They move against the light, so they stay on top of the grey ones. */
+  .grid-light > .grid-lines {
+    --thin: color-mix(in srgb, var(--accent) 38%, transparent);
+    --thick: color-mix(in srgb, var(--accent) 85%, transparent);
+    inset: var(--reach) auto auto var(--reach);
+    width: 100vw;
+    height: 100vh;
+    will-change: transform;
+  }
+  .grid-snap {
+    transition: translate 220ms var(--ease-fluid);
+  }
+  /* The light passes through the card and brightens its edge. */
+  .lit-card {
+    isolation: isolate;
+    background: color-mix(in srgb, var(--raised) 78%, transparent);
+  }
+  .card-glow,
+  .card-edge {
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    overflow: hidden;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+  .card-glow > .light {
+    --reach: 340px;
+    background: radial-gradient(closest-side, color-mix(in srgb, var(--accent) 16%, transparent), transparent);
+  }
+  .card-edge {
+    inset: -1px;
+    padding: 1px;
+    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  }
+  .card-edge > .light {
+    --reach: 260px;
+    background: radial-gradient(closest-side, var(--accent), transparent);
+  }
+
+  .card {
+    border-radius: 8px;
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .row {
+    display: flex;
+    width: 100%;
+    min-height: var(--row);
+    align-items: center;
+    gap: 8px;
+    border-radius: 6px;
+    text-align: left;
+  }
+  button.row:hover,
+  button.card:hover {
+    background: var(--hover);
+  }
+  .is-active,
+  button.is-active:hover {
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+
+  .brand > svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  /* Without line weights every line is as thin as the screen allows. */
+  .drawing:not(.with-weights) .line-weight {
+    stroke-width: 1px;
+  }
+  .drawing text {
+    font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  }
+
+  .rise {
+    animation: rise 260ms var(--ease-fluid);
+  }
+  .swap {
+    animation: rise 320ms var(--ease-fluid);
+  }
+  .pop {
+    animation: pop 200ms var(--ease-fluid);
+  }
+  .tooltip {
+    animation: appear 120ms ease-out;
+  }
+  @keyframes appear {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes pop {
+    from {
+      opacity: 0;
+      scale: 0.95;
+    }
+  }
+  @keyframes rise {
+    from {
+      opacity: 0;
+      translate: 0 6px;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition-duration: 0s !important;
+  }
+  .rise,
+  .swap,
+  .pop,
+  .tooltip {
+    animation: none;
+  }
+}

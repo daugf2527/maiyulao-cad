@@ -1,0 +1,105 @@
+# Web UI rules
+
+These rules cover `web/` only. The rules in the repository's main `AGENTS.md` still apply here, and win if the two disagree.
+
+## What this is
+
+A local page that shows what the `maiyulao-cad` CLI knows about a drawing. The CLI does all the CAD work. The page never parses a DWG or DXF itself, and files never leave the computer.
+
+There is one exception. No CLI command tells an object's own colour, line type and line weight, the line types in a drawing, or whether it shows line weights. `server/drawing/dxfProperties.ts` reads only these, and the codes inside a text, from the DXF copy that the CLI writes. Do not read anything else there. Remove it when `query` can answer this ([#452](https://github.com/daugf2527/maiyulao-cad/issues/452)).
+
+## Performance first
+
+**Very important. This is part of every feature, not a later step.** The page must stay fast on a big drawing. Try every change on `canteen.dwg`, which has about 48,000 pieces.
+
+- **60 frames a second** while the pointer moves, and while zooming, panning or dragging.
+- Work that runs on every pointer move skips React and writes to the page directly, as `Crosshair` does.
+- Move things with `transform`. Do not paint them again, because Safari then falls behind the pointer.
+- Never loop over every object in the drawing on a pointer move. Prepare the data once and look it up.
+- Show a result at once, such as a preview, and let the CLI finish behind it. Never freeze the page while the CLI works.
+- Ask the CLI each question once, with `share` in `server/documents/jobs.ts`. Pass the request's `signal` on, so a job stops when nobody needs it.
+- Run CLI questions that do not need each other at the same time.
+- Add a package only when it saves more than it costs to load.
+- Measure, do not guess. Test in a visible window, because browsers slow down hidden tabs. Check Safari too.
+
+## AutoCAD is the guide
+
+- Commands, short names, function keys, selection and prompts work as they do in AutoCAD. Do not invent shortcuts.
+- Only show buttons that work.
+
+## Every word in every language
+
+**Very important. This is part of every feature, not a later step.** The page works in English and Simplified Chinese. A feature is not done until all of its text is in both.
+
+- Never write text for people inside a component. Add it to `src/i18n/en.ts` and `src/i18n/zh-CN.ts`, then use `const { t } = useI18n()` and `t.layers.title`.
+- This covers labels, tooltips, placeholders, messages, errors, screen reader names and loading text.
+- Put values in with a function, such as `(n) => ...`. Never join pieces of a sentence, because the word order differs.
+- Get lengths, areas, units and object names from `fmt` in `useI18n()`.
+- The CLI writes English. Translate it by its code or fixed wording, as `findings`, `errors` and `changes` do. Show the CLI's own words when a code is new.
+- Never translate what comes from the drawing: layer names, block names, text and file names.
+- Use AutoCAD's own Chinese words: 图层, 图块, 布局, 对象捕捉, 多段线, 标注.
+
+Three checks help. The build fails when a language misses a key. The lint fails on text written straight into a component. The tests fail when Chinese text is still English. They cannot see text inside code, such as `notify('Saved')` or `open ? 'Hide' : 'Show'`, so look for those yourself.
+
+To add a language, copy `en.ts`, translate it, and add it to `src/i18n/languages.ts`.
+
+## Where things go
+
+| Folder | What belongs there |
+|---|---|
+| `shared/` | Types and small maths that both the page and the helper use |
+| `server/` | The helper: it runs the CLI and answers `/api`. `routes/` only reads the request and calls the other folders. `editing/` makes every change to a drawing |
+| `src/features/<name>/` | One folder for each feature, with its parts, hooks and tests |
+| `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `points/`, `selection/`, `notes/` |
+| `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts`. The steps of a drawing command are in `draft.ts`, and those of a command that changes objects are in `changes/`, written as the questions it asks. Its button is one line in `src/features/viewer/tools.ts` |
+| `src/features/properties/` | The layer, colour, line type, line weight and text of the selected objects |
+| `src/features/edit/` | Versions, undo, and changes that are on their way to the CLI |
+| `src/features/workspace/` | Joins the viewer and the panels. The only feature that may import other features |
+| `src/i18n/` | All text on the page, one file for each language |
+| `src/ui/` | Small parts with no CAD knowledge, used by two or more features |
+| `src/lib/` | Code without React parts that several features use: API, queries, formatting, types. `edges.ts` and `curves.ts` have the maths for lines and arcs |
+| `src/assets/brand/` | The original logo, the name in each language, and the loading animation. Do not redraw them |
+
+Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
+
+## Reuse before writing
+
+- Look in `src/ui/`, `src/lib/` and `shared/` first. If two features need the same thing, move it there instead of copying it.
+- Ask the server only through `src/lib/queries.ts`, so the same question is asked once.
+- Show loading and errors with `Loaded`, a name with a value with `Fact`, and lengths and areas with `fmt` from `useI18n()`.
+- Put anything that scrolls in `ScrollArea`, and its title outside it.
+- Use `ChoiceMenu` to pick one of a few things, never the browser's `<select>`. Other menus use `Menu`.
+- Hover labels come from `tip()` in `src/ui/tip.ts`, never the browser's `title`. `IconButton` and `Menu` already have one, and also show the shortcut.
+- Colours and control heights come from the variables in `src/index.css`. Orange is the only accent.
+
+## Code
+
+- One job per file. When a file passes about 250 lines, look for a part that can stand alone. `Workspace.tsx` is the exception, because it only joins parts.
+- Keep maths in plain functions without React, and test them.
+- No `any`, no unused code, no silenced lint rules.
+- Comments explain why, not what.
+- Never guess a unit. Show "units" when the drawing does not say.
+- No fixed distances in drawing units. Use screen pixels, or a share of the drawing's size.
+- When code copies a rule from the Rust source, name the Rust function in a comment.
+
+## Safety
+
+- Run the CLI with an argument list, never through a shell.
+- Every `/api` route stays behind `server/guard.ts`, which only answers this page on this computer. It is made for one person on one computer, and the README says so.
+- Read a JSON body with `bodyOf` in `server/routes/request.ts`, and give every list a limit.
+- Read the name of a layout or a block from a request with `nameOf` in `server/routes/request.ts`. Inside a body, use `isName` in `server/names.ts`.
+- Every copy of a drawing is made by `createDoc` in `server/documents/store.ts`, and every other file by `withTemp` beside it. They keep the total size under a limit.
+- Pass the request's `signal` to every CLI command.
+- Text and SVG from a drawing are untrusted. SVG must pass through `prepareSvg`, which only keeps the elements and attributes that the CLI draws with. When the CLI draws with a new one, add it there.
+- Never commit private drawings or personal paths. Samples come from `tests/fixtures/public_dwgs/`.
+
+## Before you say it is done
+
+```bash
+npm run lint
+npm test
+npm run build
+npm run test:cli   # needs the CLI
+```
+
+Then open the page and try the change in English and Chinese, in light mode and dark mode, and at phone width.

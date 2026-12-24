@@ -1,0 +1,137 @@
+import { useRef, useState, type Dispatch, type PointerEvent, type SetStateAction } from 'react'
+import type { Box, Point } from '../../../../shared/types'
+import { zoomAt, type View } from './view'
+
+const CLICK_SLOP = 4
+const DOUBLE_CLICK_MS = 400
+const WHEEL_BUTTON = 1
+const RIGHT_BUTTON = 2
+
+type Options = {
+  /** True when dragging draws a selection box instead of moving the drawing. */
+  selects: boolean
+  limits: [number, number]
+  setView: Dispatch<SetStateAction<View | null>>
+  toWorld: (at: Point) => Point | null
+  onFit: () => void
+  onMove: (at: Point, world: Point | null, press: Press) => void
+  onClick: (world: Point, press: Press) => void
+  onWindow: (box: Box, crossing: boolean, press: Press) => void
+}
+export type Press = { touch: boolean; shift: boolean }
+const pressOf = (event: PointerEvent): Press => ({ touch: event.pointerType === 'touch', shift: event.shiftKey })
+export type Area = { from: Point; to: Point }
+
+const pointOf = (event: PointerEvent): Point => {
+  const rect = event.currentTarget.getBoundingClientRect()
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top }
+}
+
+/** Turns mouse, pen and finger input into moving, zooming, clicking and box selection. */
+export function useGestures(options: Options) {
+  const { selects, limits, setView, toWorld, onFit, onMove, onClick, onWindow } = options
+  const [dragging, setDragging] = useState(false)
+  const [area, setArea] = useState<Area | null>(null)
+  const pointers = useRef(new Map<number, Point>())
+  const press = useRef<{ start: Point; moved: boolean; selecting: boolean } | null>(null)
+  /** True for a box that was started with a click. It follows the pointer until the next click. */
+  const stretching = useRef(false)
+  const lastWheelClick = useRef(0)
+
+  const pinch = (last: Point, at: Point, other: Point) => {
+    const before = Math.hypot(last.x - other.x, last.y - other.y)
+    const after = Math.hypot(at.x - other.x, at.y - other.y)
+    const middle = { x: (at.x + other.x) / 2, y: (at.y + other.y) / 2 }
+    const shift = { x: (at.x - last.x) / 2, y: (at.y - last.y) / 2 }
+    setView((v) => {
+      if (!v) return v
+      const zoomed = zoomAt(v, middle, after / Math.max(before, 1), limits)
+      return { ...zoomed, x: zoomed.x - shift.x / zoomed.k, y: zoomed.y - shift.y / zoomed.k }
+    })
+  }
+
+  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.button === RIGHT_BUTTON) return
+    if (event.button === WHEEL_BUTTON) {
+      const again = event.timeStamp - lastWheelClick.current < DOUBLE_CLICK_MS
+      lastWheelClick.current = again ? 0 : event.timeStamp
+      if (again) onFit()
+    }
+    event.currentTarget.setPointerCapture(event.pointerId)
+    const at = pointOf(event)
+    pointers.current.set(event.pointerId, at)
+    press.current = {
+      start: at,
+      moved: pointers.current.size > 1,
+      selecting: selects && event.button === 0 && event.pointerType !== 'touch',
+    }
+  }
+
+  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const at = pointOf(event)
+    const world = toWorld(at)
+    onMove(at, world, pressOf(event))
+    const last = pointers.current.get(event.pointerId)
+    if (!last || !press.current) {
+      if (stretching.current && world) setArea((a) => a && { ...a, to: world })
+      return
+    }
+    const other = [...pointers.current].find(([id]) => id !== event.pointerId)?.[1]
+    if (other) {
+      pointers.current.set(event.pointerId, at)
+      pinch(last, at, other)
+      return
+    }
+    const { start, moved, selecting } = press.current
+    if (!moved && Math.hypot(at.x - start.x, at.y - start.y) < CLICK_SLOP) return
+    press.current.moved = true
+    if (selecting) {
+      const from = toWorld(start)
+      if (from && world) setArea((a) => ({ from: a?.from ?? from, to: world }))
+      return
+    }
+    setDragging(true)
+    pointers.current.set(event.pointerId, at)
+    setView((v) => v && { ...v, x: v.x - (at.x - last.x) / v.k, y: v.y - (at.y - last.y) / v.k })
+  }
+
+  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    const released = event.type === 'pointerup'
+    const clicked = released && press.current?.moved === false && event.button === 0
+    const boxed = released && press.current?.selecting === true && (press.current.moved || stretching.current)
+    const start = press.current?.start
+    const how = pressOf(event)
+    pointers.current.delete(event.pointerId)
+    if (pointers.current.size > 0) return
+    press.current = null
+    setDragging(false)
+    // Moving the drawing with the wheel button does not end a box that was started with a click.
+    if (stretching.current && !boxed) return
+    stretching.current = false
+    setArea(null)
+    const to = toWorld(pointOf(event))
+    // A quick drag can end before its box was drawn, so the end comes from this event and not from the box.
+    const from = area?.from ?? (start && toWorld(start))
+    if (boxed && from && to) {
+      onWindow([Math.min(from.x, to.x), Math.min(from.y, to.y), Math.max(from.x, to.x), Math.max(from.y, to.y)], to.x < from.x, how)
+    } else if (clicked && to) onClick(to, how)
+  }
+
+  return {
+    dragging,
+    area,
+    /** Starts a selection box here, as AutoCAD does after a click on an empty place. */
+    startArea: (from: Point, to: Point) => {
+      stretching.current = true
+      setArea({ from, to })
+    },
+    /** Returns true when there was a box to put away. */
+    dropArea: () => {
+      const open = area !== null
+      stretching.current = false
+      setArea(null)
+      return open
+    },
+    handlers: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel: onPointerUp },
+  }
+}

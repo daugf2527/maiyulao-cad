@@ -1,0 +1,64 @@
+import type { Dispatch, SetStateAction } from 'react'
+import type { Box, Entity, Point } from '../../../../shared/types'
+import { boxAround, boxSize } from '../../../../shared/box'
+import { useI18n } from '../../../i18n/useI18n'
+import { api, errorText } from '../../../lib/api'
+import type { Notify, Picked } from '../../../lib/types'
+import type { Press } from '../canvas/useGestures'
+import { select, type Focus, type Take } from './focus'
+import { isInside, touches } from './hitTest'
+
+type Options = {
+  docId: string
+  sheet: string
+  hidden: ReadonlySet<string>
+  onFocus: Dispatch<SetStateAction<Focus | null>>
+  notify: Notify
+}
+
+/** Selects as AutoCAD does: every click and box adds to the selection, and with Shift it takes away. */
+export function usePicking({ docId, sheet, hidden, onFocus, notify }: Options) {
+  const { t } = useI18n()
+
+  const ask = async (question: Promise<Picked>, choose: (entities: Entity[]) => Entity[], take: Take) => {
+    try {
+      const { entities, units, truncated } = await question
+      const chosen = choose(entities)
+      // A click on an empty place keeps the selection, as in AutoCAD. A tap has no Esc key, so it clears it.
+      if (chosen.length > 0 || take === 'toggle') onFocus((focus) => (chosen.length > 0 ? select(focus, chosen, units, take) : null))
+      if (truncated) notify(t.selection.truncated(entities.length))
+      return chosen.length > 0
+    } catch (error) {
+      notify(errorText(error, t), { bad: true })
+      return true
+    }
+  }
+
+  return {
+    /** Returns false when there is nothing at that place. */
+    pickPoint: async (at: Point, reach: number, { touch, shift }: Press) => {
+      const area = boxAround(at, reach)
+      // Many objects can overlap at one point. The smallest one is what the person aimed at.
+      const smallest = (entities: Entity[]) =>
+        entities.filter((entity) => touches(area, entity, hidden)).sort((a, b) => boxSize(a.bbox) - boxSize(b.bbox)).slice(0, 1)
+      return ask(api.at(docId, sheet, area), smallest, touch ? 'toggle' : shift ? 'remove' : 'add')
+    },
+    /** Dragging right takes what is fully inside. Dragging left also takes what the box touches. */
+    pickArea: (box: Box, crossing: boolean, { shift }: Press) => {
+      const fits = crossing ? touches : isInside
+      void ask(api.inside(docId, sheet, box), (all) => all.filter((entity) => fits(box, entity, hidden)), shift ? 'remove' : 'add')
+    },
+    pickAll: (box: Box) =>
+      void ask(api.inside(docId, sheet, box), (all) => all.filter((entity) => touches(box, entity, hidden)), 'replace'),
+    /** Returns false when none of them are there any more. */
+    pickHandles: (handles: string[]) => ask(api.objects(docId, sheet, handles), (all) => all, 'replace'),
+    /** Reads selected objects again, after a change gave them another size. */
+    refresh: async (handles: string[]) => {
+      const { entities } = await api.objects(docId, sheet, handles)
+      const fresh = new Map(entities.map((entity) => [entity.handle_hex, entity]))
+      onFocus((focus) =>
+        focus?.kind === 'entities' ? { ...focus, entities: focus.entities.map((entity) => fresh.get(entity.handle_hex) ?? entity) } : focus,
+      )
+    },
+  }
+}

@@ -1,0 +1,62 @@
+import { keepPreviousData, queryOptions, type Query } from '@tanstack/react-query'
+import { api } from './api'
+import type { Theme } from './types'
+
+/**
+ * An edit makes a new version with a new id. Until its answer arrives, keep showing the answer for the
+ * same sheet of the version before it, so nothing on the page flashes.
+ */
+const keepSheet = (layout: string) => <T>(last: T | undefined, query?: Query<T, Error, T, string[]>) =>
+  query?.queryKey[2] === layout ? last : undefined
+
+/** Pictures and snap points can be many megabytes, and every edit makes new ones. Forget unused ones quickly. */
+const HEAVY_MS = 30_000
+
+/** One question about one sheet of one version. */
+const aboutSheet = <T>(name: string, ask: (id: string, layout: string, signal: AbortSignal) => Promise<T>) =>
+  (id: string, layout: string) =>
+    queryOptions({
+      queryKey: [name, id, layout],
+      queryFn: ({ signal }) => ask(id, layout, signal),
+      placeholderData: keepSheet(layout),
+    })
+
+/**
+ * Every question the page asks, in one place, so two parts of the page never ask the same thing twice.
+ * The signal stops the CLI when nobody waits for the answer any more.
+ */
+export const queries = {
+  samples: () => queryOptions({ queryKey: ['samples'], queryFn: api.samples }),
+  inspect: aboutSheet('inspect', api.inspect),
+  layers: aboutSheet('layers', api.layers),
+  measure: aboutSheet('measure', api.measure),
+  rooms: aboutSheet('rooms', api.rooms),
+  audit: aboutSheet('audit', api.audit),
+  drawing: (id: string, layout: string, theme: Theme) =>
+    queryOptions({
+      queryKey: ['drawing', id, layout, theme],
+      queryFn: ({ signal }) => api.drawing(id, layout, theme, signal),
+      placeholderData: keepSheet(layout),
+      gcTime: HEAVY_MS,
+    }),
+  /** An edit never adds or removes a layer, so the first version answers for all of them. */
+  layerTable: (id: string) => queryOptions({ queryKey: ['layer-table', id], queryFn: ({ signal }) => api.layerTable(id, signal) }),
+  /** What an edit sets is known at once, so the answer about an older version is good enough until this one is there. */
+  properties: (id: string) =>
+    queryOptions({ queryKey: ['properties', id], queryFn: ({ signal }) => api.properties(id, signal), placeholderData: keepPreviousData }),
+  // Old marks would be in the wrong place after an edit, so this one starts empty.
+  instances: (id: string, layout: string, block: string) =>
+    queryOptions({ queryKey: ['instances', id, layout, block], queryFn: ({ signal }) => api.instances(id, layout, block, signal) }),
+  /** The answer says which version it is about. The page can go on with an older one when things were only added. */
+  snap: (id: string, layout: string) =>
+    queryOptions({
+      queryKey: ['snap', id, layout],
+      queryFn: async ({ signal }) => ({ id, geometry: await api.snap(id, layout, signal) }),
+      placeholderData: keepSheet(layout),
+      gcTime: HEAVY_MS,
+    }),
+  search: (id: string, layout: string, text: string) =>
+    queryOptions({ queryKey: ['search', id, layout, text], queryFn: ({ signal }) => api.search(id, layout, text, signal) }),
+  diff: (before: string, after: string, layout: string) =>
+    queryOptions({ queryKey: ['diff', before, after, layout], queryFn: ({ signal }) => api.diff(before, after, layout, signal) }),
+}
