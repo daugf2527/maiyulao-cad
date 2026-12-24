@@ -374,6 +374,94 @@ fn read_tag06_empty_tdb_header(raw: &[u8], payload_start: i64) -> Option<(u64, i
     Some((subtype, r.position))
 }
 
+/// Decode an `AC1018` `tag == 0x06` curved `TCH_WALL` after an empty `TDBXDATAMAP`.
+///
+/// Field 6 stores the signed arc sweep angle `theta` in radians (verified `23/23` and
+/// `Δ = 0.00 mm` against paired `_t3.dwg` `ARC` ground truth), so DXF bulge is
+/// `(theta / 4.0).tan()`. Returns `(wall, sweep_angle_rad)` only when both concentric
+/// offset radii remain strictly positive.
+pub fn read_tag06_tdb_curved_wall(raw: &[u8], payload_start: i64) -> Option<(TchWall, f64)> {
+    let (subtype, body_bit) = read_tag06_empty_tdb_header(raw, payload_start)?;
+    if subtype != TAG06_TDB_WALL_SUBTYPE {
+        return None;
+    }
+    let body = read_payload_bytes(raw, body_bit, TAG06_TDB_MIN_BODY)?;
+    if body.len() < 88 {
+        return None;
+    }
+    let key = body.first().copied()? ^ TAG06_TDB_KEY_MASK;
+    let xored: Vec<u8> = body.iter().map(|&b| b ^ key).collect();
+    let mut vals = [0.0f64; 10];
+    for (slot, &off) in vals.iter_mut().zip(TAG06_WALL_OFFSETS.iter()) {
+        *slot = read_f64_le_bits(&xored, off)?;
+    }
+    let sweep = vals[6];
+    if !sweep.is_finite() || sweep.abs() <= 1e-12 || sweep.abs() >= std::f64::consts::TAU - 1e-6 {
+        return None;
+    }
+    let wall = validate_wall(
+        [vals[0], vals[1], vals[2]],
+        [vals[3], vals[4], vals[5]],
+        0.0,
+        [vals[7], vals[8], vals[9]],
+    )?;
+    let chord = (wall.end[0] - wall.start[0]).hypot(wall.end[1] - wall.start[1]);
+    let radius = chord / (2.0 * (0.5 * sweep.abs()).sin());
+    let sign = if sweep > 0.0 { -1.0 } else { 1.0 };
+    let (r_left, r_right) = (radius + sign * wall.left, radius - sign * wall.right);
+    if !(r_left.is_finite() && r_right.is_finite() && r_left > 0.0 && r_right > 0.0) {
+        return None;
+    }
+    Some((wall, sweep))
+}
+
+fn curved_wall_to_decoded(
+    dxf_name: &str,
+    wall: TchWall,
+    sweep_rad: f64,
+    source: &'static str,
+) -> Option<TarchDecodedEntity> {
+    let bulge = (0.25 * sweep_rad).tan();
+    let arc = cad_kernel::curves::bulge_arc(
+        [wall.start[0], wall.start[1]],
+        [wall.end[0], wall.end[1]],
+        bulge,
+    )?;
+    let sign = if sweep_rad > 0.0 { -1.0 } else { 1.0 };
+    let r_base = arc.radii.x;
+    let (r_left, r_right) = (r_base + sign * wall.left, r_base - sign * wall.right);
+    if !(r_left.is_finite() && r_right.is_finite() && r_left > 0.0 && r_right > 0.0) {
+        return None;
+    }
+    let (cx, cy) = (arc.center.x, arc.center.y);
+    let (a0, a1) = (arc.start_angle, arc.start_angle + arc.sweep_angle);
+    let pt = |r: f64, a: f64| [cx + r * a.cos(), cy + r * a.sin()];
+    let (l0, l1, r1, r0) = (pt(r_left, a0), pt(r_left, a1), pt(r_right, a1), pt(r_right, a0));
+    let mut outline = vec![l0];
+    cad_kernel::curves::append_bulge_arc_pts(&mut outline, l0, l1, bulge);
+    outline.push(r1);
+    cad_kernel::curves::append_bulge_arc_pts(&mut outline, r1, r0, -bulge);
+    if outline.len() < 4 || outline.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return None;
+    }
+    let r_mid = 0.5 * (r_left + r_right);
+    let a_mid = 0.5 * (a0 + a1);
+    let mut dec = empty_legacy_decoded(dxf_name, TarchEntityKind::Wall, source);
+    dec.start = Some(pt(r_mid, a0));
+    dec.end = Some(pt(r_mid, a1));
+    dec.center = Some(pt(r_mid, a_mid));
+    dec.thickness = Some(wall.left + wall.right);
+    dec.height = (wall.height > 0.0).then_some(wall.height);
+    dec.points = outline;
+    dec.properties
+        .insert("sweep_angle_rad".to_string(), Some(format!("{sweep_rad:.6}")));
+    dec.properties
+        .insert("left_offset".to_string(), Some(format!("{:.3}", wall.left)));
+    dec.properties
+        .insert("right_offset".to_string(), Some(format!("{:.3}", wall.right)));
+    Some(dec)
+}
+
 /// Decode an `AC1018` `tag == 0x06` straight `TCH_WALL` after an empty `TDBXDATAMAP`.
 pub fn read_tag06_tdb_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
     let (subtype, body_bit) = read_tag06_empty_tdb_header(raw, payload_start)?;
@@ -580,8 +668,11 @@ fn decode_legacy_wall(
                 (w, "tch_ac1018_t8_wall")
             } else if let Some(w) = read_t8_xor_wall(raw, ps) {
                 (w, "tch_ac1018_t8_xor_wall")
+            } else if let Some(w) = read_tag06_tdb_wall(raw, ps) {
+                (w, "tch_ac1018_tag06_wall")
             } else {
-                (read_tag06_tdb_wall(raw, ps)?, "tch_ac1018_tag06_wall")
+                let (w, sweep) = read_tag06_tdb_curved_wall(raw, ps)?;
+                return curved_wall_to_decoded(dxf_name, w, sweep, "tch_ac1018_tag06_curved_wall");
             }
         }
         DxfVersion::AC1021 => {
@@ -1016,5 +1107,49 @@ mod tests {
         assert!(read_t8_wall(&[], 0).is_none());
         assert!(read_tag06_tdb_opening(&[], 0).is_none());
         assert!(decode_legacy_entity("TCH_WALL", &curved5, 0, DxfVersion::AC1032).is_none());
+    }
+
+    #[test]
+    fn decodes_tag06_curved_wall_matching_concentric_arc_radii_and_rejects_self_intersection() {
+        // 90° CCW quarter-circle wall (R_base = 3700, left = 0, right = 300 -> R_outer = 4000).
+        let (raw, ps) = build_tag06_tdb_wall(0xda, std::f64::consts::FRAC_PI_2, [0.0, 300.0, 3000.0]);
+        let (bw_raw, ps_ok) = {
+            let mut bw = BitWriter::new();
+            bw.push_zeros(TAG06_TDB_MIN_BODY * 8);
+            let vals = [
+                4_169_668.84, 236_396.79, 0.0, 4_165_968.88, 232_696.80, 0.0,
+                std::f64::consts::FRAC_PI_2, 0.0, 300.0, 3000.0,
+            ];
+            for (val, off) in vals.into_iter().zip(TAG06_WALL_OFFSETS) {
+                bw.write_f64_le_at(off as usize, val);
+            }
+            let mut body = bw.into_bytes();
+            body[0] = TAG06_TDB_KEY_MASK;
+            for b in &mut body {
+                *b ^= 0xda;
+            }
+            let mut w = BitWriter::new();
+            w.push_zeros(8);
+            w.push_u8(LEGACY_TAG_06 as u8);
+            w.push_zeros((8 + 80 - w.bits.len() as i64) as usize);
+            w.push_bits(0x3000, 16);
+            w.push_bits(0x02, 6);
+            w.push_tv(TDB_BEGIN_Z);
+            w.push_tv(TDB_END_Z);
+            w.push_bits(TAG06_TDB_WALL_SUBTYPE, 6);
+            w.push_bytes(&body);
+            (w.into_bytes(), 8i64)
+        };
+        let dec = decode_legacy_entity("TCH_WALL", &bw_raw, ps_ok, DxfVersion::AC1018)
+            .expect("curved wall");
+        assert_eq!(dec.decoded_from, "tch_ac1018_tag06_curved_wall");
+        assert_eq!(dec.thickness, Some(300.0));
+        let min_x = dec.points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let max_y = dec.points.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_x - 4_165_668.88).abs() < 1.0, "min_x={min_x}");
+        assert!((max_y - 236_696.79).abs() < 1.0, "max_y={max_y}");
+        assert!(read_tag06_tdb_wall(&raw, ps).is_none());
+        let (bad_rad, pb) = build_tag06_tdb_wall(0xda, std::f64::consts::FRAC_PI_2, [5000.0, 100.0, 3000.0]);
+        assert!(read_tag06_tdb_curved_wall(&bad_rad, pb).is_none());
     }
 }

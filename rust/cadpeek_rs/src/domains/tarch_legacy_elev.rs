@@ -18,12 +18,18 @@ use encoding_rs::GB18030;
 use std::collections::BTreeMap;
 
 const LEGACY_TAG_T6: u64 = 0x03;
+const LEGACY_TAG_T8: u64 = 0x05;
 const OBJECT_SCALE_OFFSET: i64 = 8;
 const BRANCH_HDR_OFFSET: i64 = 74;
 const BRANCH_OMIT_DATUM: u64 = 0b100000;
 const BRANCH_WITH_DATUM: u64 = 0b001000;
 const OMIT_DATUM_NEXT_OFFSET: i64 = 82;
 const WITH_DATUM_OFFSET: i64 = 80;
+const T8_ELEV_SLOT_OFFSET: i64 = 80;
+const T8_ELEV_PROP_SLOT: u64 = 0x04;
+const T8_ELEV_PROPS_OFFSET: i64 = 88;
+const T8_ELEV_VT_EMPTY: i64 = 0;
+const T8_ELEV_VT_EXT: i64 = 6;
 const MAX_OBJECT_SCALE: f64 = 1.0e6;
 const MAX_PAPER_HEIGHT: f64 = 1.0e5;
 const MAX_MODEL_HEIGHT: f64 = 1.0e7;
@@ -113,18 +119,69 @@ pub fn read_t6_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElev
     })
 }
 
-/// Entry point gated strictly to `AC1018` `TCH_ELEVATION` records using a
-/// precomputed `payload_start`.
-pub fn decode_legacy_elevation(
-    dxf_name: &str,
-    raw: &[u8],
-    payload_start: i64,
-    version: DxfVersion,
-) -> Option<TarchDecodedEntity> {
-    if version != DxfVersion::AC1018 || !dxf_name.eq_ignore_ascii_case("TCH_ELEVATION") {
+/// Decode an `AC1018` `TArch 8` (`tag == 0x05`, `slot == 0x04`, single-entry
+/// property block with `vt ∈ {0, 6}`) `TCH_ELEVATION` record.
+pub fn read_t8_elevation(raw: &[u8], payload_start: i64) -> Option<TchLegacyElevation> {
+    if payload_start < 0 || TchBitReader::new(raw, payload_start).read_bits(8)? != LEGACY_TAG_T8 {
         return None;
     }
-    let elev = read_t6_elevation(raw, payload_start)?;
+    let (object_scale, _) =
+        TchBitReader::new(raw, payload_start.checked_add(OBJECT_SCALE_OFFSET)?)
+            .read_bit_double_strict()?;
+    if !(object_scale.is_finite() && object_scale > 0.0 && object_scale <= MAX_OBJECT_SCALE) {
+        return None;
+    }
+    if TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_SLOT_OFFSET)?).read_bits(8)?
+        != T8_ELEV_PROP_SLOT
+    {
+        return None;
+    }
+    let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_ELEV_PROPS_OFFSET)?);
+    if r.read_bits(6)? != 1 {
+        return None;
+    }
+    let _prop_key = read_gb18030_optional_tv(&mut r)?;
+    let vt = r.read_bit_short()?;
+    let tail_bits = match vt {
+        T8_ELEV_VT_EXT => {
+            let _sub_bs = r.read_bit_short()?;
+            8
+        }
+        T8_ELEV_VT_EMPTY => {
+            let _sub_bs = r.read_bit_short()?;
+            7
+        }
+        _ => return None,
+    };
+    let flags = r.read_bits(tail_bits)? as u16;
+    let (paper_height, _) = r.read_bit_double_strict()?;
+    let (d3, _) = r.read_bit_double_strict()?;
+    if !d3.is_finite()
+        || !(paper_height.is_finite() && paper_height > 0.0 && paper_height <= MAX_PAPER_HEIGHT)
+    {
+        return None;
+    }
+    let _sym_flags = r.read_bits(26)?;
+    let x = r.read_raw_double()?;
+    let y = r.read_raw_double()?;
+    if !x.is_finite() || !y.is_finite() || x.abs() > MAX_ABS_COORD || y.abs() > MAX_ABS_COORD {
+        return None;
+    }
+    let label = read_gb18030_optional_tv(&mut r)?;
+    Some(TchLegacyElevation {
+        position: [x, y],
+        object_scale,
+        paper_height,
+        flags,
+        label,
+    })
+}
+
+fn elev_to_decoded(
+    dxf_name: &str,
+    elev: TchLegacyElevation,
+    source: &'static str,
+) -> Option<TarchDecodedEntity> {
     let model_height = elev.paper_height * elev.object_scale;
     if !(model_height.is_finite() && model_height > 0.0 && model_height < MAX_MODEL_HEIGHT) {
         return None;
@@ -137,7 +194,7 @@ pub fn decode_legacy_elevation(
         kind: TarchEntityKind::Elevation,
         layer: String::new(),
         has_proxy_graphics: false,
-        decoded_from: "tch_ac1018_t6_elevation",
+        decoded_from: source,
         experimental_heuristic: false,
         start: None,
         end: None,
@@ -160,6 +217,24 @@ pub fn decode_legacy_elevation(
         detail_polylines: Vec::new(),
         dimension_run_unavailable_reason: None,
     })
+}
+
+/// Entry point gated strictly to `AC1018` `TCH_ELEVATION` records using a
+/// precomputed `payload_start`.
+pub fn decode_legacy_elevation(
+    dxf_name: &str,
+    raw: &[u8],
+    payload_start: i64,
+    version: DxfVersion,
+) -> Option<TarchDecodedEntity> {
+    if version != DxfVersion::AC1018 || !dxf_name.eq_ignore_ascii_case("TCH_ELEVATION") {
+        return None;
+    }
+    if let Some(elev) = read_t6_elevation(raw, payload_start) {
+        return elev_to_decoded(dxf_name, elev, "tch_ac1018_t6_elevation");
+    }
+    let elev = read_t8_elevation(raw, payload_start)?;
+    elev_to_decoded(dxf_name, elev, "tch_ac1018_t8_elevation")
 }
 
 #[cfg(test)]
@@ -301,5 +376,41 @@ mod tests {
         bad_hdr.push_zeros(240);
         assert!(read_t6_elevation(&bad_hdr.into_bytes(), 8).is_none());
         assert!(read_t6_elevation(&[], 0).is_none());
+    }
+
+    #[test]
+    fn decodes_t8_elevation_vt0_and_vt6_and_rejects_unknown_vt() {
+        let build_t8 = |vt: u16, label: &[u8]| -> (Vec<u8>, i64) {
+            let mut w = BitWriter::new();
+            let ps = 8i64;
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_T8 as u8);
+            w.push_bit_double(100.0);
+            w.push_zeros((ps + T8_ELEV_SLOT_OFFSET - w.bits.len() as i64) as usize);
+            w.push_u8(T8_ELEV_PROP_SLOT as u8);
+            w.push_bits(1, 6);
+            w.push_tv(b"key\0");
+            w.push_bit_short(vt);
+            w.push_bit_short(if vt == 6 { 1 } else { 0 });
+            w.push_bits(0x03, if vt == 6 { 8 } else { 7 });
+            w.push_bit_double(3.5);
+            w.push_bit_double(0.0);
+            w.push_bits(0, 26);
+            w.push_raw_double(5_449.75);
+            w.push_raw_double(11_748.25);
+            w.push_tv(label);
+            (w.into_bytes(), ps)
+        };
+        for vt in [0u16, 6u16] {
+            let (raw, ps) = build_t8(vt, b"9.908\0");
+            let dec = decode_legacy_elevation("TCH_ELEVATION", &raw, ps, DxfVersion::AC1018)
+                .expect("t8 elev");
+            assert_eq!(dec.label.as_deref(), Some("9.908"));
+            assert_eq!(dec.center, Some([5_449.75, 11_748.25]));
+            assert_eq!(dec.height, Some(350.0));
+            assert_eq!(dec.decoded_from, "tch_ac1018_t8_elevation");
+        }
+        let (bad_vt, pb) = build_t8(99, b"9.908\0");
+        assert!(read_t8_elevation(&bad_vt, pb).is_none());
     }
 }
