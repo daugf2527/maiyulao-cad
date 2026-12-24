@@ -285,3 +285,6 @@ mod loops;
 mod dims;
 #[path = "assoc_cases/erase.rs"]
 mod erase;
+
+#[path = "assoc_cases/islands.rs"]
+mod islands;

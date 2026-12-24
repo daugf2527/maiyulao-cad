@@ -33,7 +33,7 @@ fn vertices(path: &BoundaryPath) -> Result<Vec<P>, CadError> {
         .collect()
 }
 
-fn pairs<T>(v: &[T]) -> impl Iterator<Item = (&T, &T)> {
+pub(super) fn pairs<T>(v: &[T]) -> impl Iterator<Item = (&T, &T)> {
     v.iter().zip(v.iter().cycle().skip(1))
 }
 
@@ -89,22 +89,14 @@ fn support(doc: &CadDocument, h: Handle) -> Result<Line, CadError> {
     .map_err(CadError::invalid_args)
 }
 
-fn ordered(
-    original: &CadDocument,
+pub(super) fn match_chain(
     doc: &CadDocument,
-    path: &BoundaryPath,
-    v: &[P],
+    lines: &[(Handle, Line)],
+    chain: impl Iterator<Item = (P, P)>,
 ) -> Result<Vec<Line>, CadError> {
-    let mut lines = Vec::new();
-    for &h in &path.boundary_handles {
-        lines.push((h, support(original, h)?));
-    }
-    if lines.len() != v.len() {
-        return Err(invalid("expected one support per edge"));
-    }
     let mut used = std::collections::BTreeSet::new();
     let mut result = Vec::new();
-    for (&a, &b) in pairs(v) {
+    for (a, b) in chain {
         let mut matches = lines
             .iter()
             .filter(|&&(_, l)| overlaps(l, a, b) && incident(l, a) && incident(l, b));
@@ -116,6 +108,9 @@ fn ordered(
         }
         result.push(support(doc, h)?);
     }
+    if used.len() != lines.len() {
+        return Err(invalid("unused hatch support"));
+    }
     Ok(result)
 }
 
@@ -125,7 +120,12 @@ fn reclip(
     path: &mut BoundaryPath,
     v: &[P],
 ) -> Result<Vec<P>, CadError> {
-    let lines = ordered(original, doc, path, v)?;
+    let sources = path
+        .boundary_handles
+        .iter()
+        .map(|&h| Ok((h, support(original, h)?)))
+        .collect::<Result<Vec<_>, CadError>>()?;
+    let lines = match_chain(doc, &sources, pairs(v).map(|(&a, &b)| (a, b)))?;
     let edges: Vec<_> = lines
         .iter()
         .map(|l| [snap::coords(l.p0), snap::coords(l.p1)])

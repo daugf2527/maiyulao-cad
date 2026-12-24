@@ -53,7 +53,10 @@ pub(super) enum Similarity {
 
 pub(super) enum HatchUpdate {
     Whole(Similarity),
-    Loops(Vec<acadrust::entities::hatch::BoundaryPath>),
+    Loops {
+        paths: Vec<acadrust::entities::hatch::BoundaryPath>,
+        seeds: Vec<acadrust::Vector2>,
+    },
 }
 
 impl Similarity {
@@ -340,7 +343,10 @@ fn implicit_transform(
         b.common.raw_record = None;
         b.pattern.clone_from(&a.pattern);
         b.seed_points.clone_from(&a.seed_points);
-        HatchUpdate::Loops(b.paths.clone())
+        HatchUpdate::Loops {
+            paths: b.paths.clone(),
+            seeds: b.seed_points.clone(),
+        }
     } else {
         HatchUpdate::Whole(sim)
     };
@@ -402,7 +408,7 @@ pub(super) fn reconcile_and_propagate(
             if boundaries.iter().any(|&h| matches!(original.get_entity(h), Some(EntityType::Dimension(_)))) {
                 return Err(crate::CadError::invalid_args("DIMENSION text island requires a whole HATCH move"));
             }
-            let paths = super::hatch_loop::rebuild(original, working, batch, h_hatch, &boundaries)
+            let update = super::hatch_loop::rebuild(original, working, batch, h_hatch, &boundaries)
                 .map_err(|err| match err {
                     crate::CadError::InvalidArgs(why) => crate::CadError::invalid_args(format!(
                         "associative HATCH {:X} requires co-transforming all {} boundary handles [{}]: {why}",
@@ -413,7 +419,7 @@ pub(super) fn reconcile_and_propagate(
             if original.get_entity(h_hatch) != working.get_entity(h_hatch) {
                 batch.modified.insert(h_hatch);
             }
-            batch.propagated_hatches.insert(h_hatch, HatchUpdate::Loops(paths));
+            batch.propagated_hatches.insert(h_hatch, update);
             batch.associations_updated = true;
             continue;
         }
@@ -551,9 +557,9 @@ pub(super) fn verify_readback(
         }
         let sim = match update {
             HatchUpdate::Whole(sim) => sim,
-            HatchUpdate::Loops(paths) => {
+            HatchUpdate::Loops { paths, seeds } => {
                 if read_h.paths != *paths
-                    || read_h.seed_points != orig_h.seed_points
+                    || read_h.seed_points != *seeds
                     || read_h.pattern != orig_h.pattern
                     || read_h.stored_pattern_origin() != orig_h.stored_pattern_origin()
                 {

@@ -196,3 +196,114 @@ fn finite_cycle_preserves_support_order_and_rejects_gaps_and_extra_faces() {
     split.push([[1., 0.], [1., 2.]]);
     assert!(supported_cycle(&split).is_err());
 }
+
+#[test]
+fn picks_distinguish_complementary_faces_of_one_translated_circle() {
+    use acadrust::entities::hatch::PolylineEdge;
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = CadDocument::new();
+    let c = doc
+        .add_entity(EntityType::Circle(Circle::from_coords(0., 0., 0., 10.)))
+        .unwrap();
+    let x = doc
+        .add_entity(EntityType::Line(Line::from_coords(
+            -10., 0., 0., 10., 0., 0.,
+        )))
+        .unwrap();
+    let y = doc
+        .add_entity(EntityType::Line(Line::from_coords(
+            0., 10., 0., 0., -10., 0.,
+        )))
+        .unwrap();
+    let paths = [1., -1.]
+        .into_iter()
+        .map(|s| {
+            let mut p = BoundaryPath::external();
+            p.flags.set_derived(true);
+            p.flags.set_polyline(true);
+            let mut edge = PolylineEdge::new(vec![], true);
+            edge.add_vertex(Vector2::new(0., s * 10.), std::f64::consts::FRAC_PI_8.tan());
+            edge.add_vertex(Vector2::new(-s * 10., 0.), 0.);
+            edge.add_vertex(Vector2::ZERO, 0.);
+            p.add_edge(BoundaryEdge::Polyline(edge));
+            p.boundary_handles = vec![x, c, y];
+            p
+        })
+        .collect();
+    let picks = vec![Vector2::new(3., -3.), Vector2::new(-3., 3.)];
+    let h = link(&mut doc, paths, picks.clone());
+    let src = dir.path().join("in.dwg");
+    let out = dir.path().join("out.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let action = |dx: f64, dy: f64| json!([{"op":"move","handle_hex":format!("{:X}",c.value()),"etype":"CIRCLE","delta":[dx,dy]}]);
+    for dx in [10., 30.] {
+        assert!(edit(&src, &out, action(dx, 0.)).is_err());
+        assert!(!out.exists());
+    }
+    edit(&src, &out, action(1., -1.)).unwrap();
+    let back = dir.path().join("back.dwg");
+    edit(&out, &back, action(-1., 1.)).unwrap();
+    for (file, total) in [(out, std::f64::consts::TAU), (back, std::f64::consts::PI)] {
+        let read = DwgReader::from_file(&file).unwrap().read().unwrap();
+        let EntityType::Hatch(fill) = read.get_entity(h).unwrap() else {
+            panic!()
+        };
+        assert_eq!(fill.seed_points, picks);
+        let mut sweep = 0.;
+        for path in &fill.paths {
+            assert_eq!(path.boundary_handles, vec![x, c, y]);
+            let [BoundaryEdge::Polyline(edge)] = path.edges.as_slice() else {
+                panic!()
+            };
+            assert!(edge.is_closed);
+            sweep += edge.vertices.iter().map(|p| 4. * p.z.atan()).sum::<f64>();
+        }
+        assert!((sweep - total).abs() <= total * f64::EPSILON);
+    }
+}
+
+#[test]
+fn large_world_coordinates_keep_nearly_vertical_supports_on_the_circle() {
+    use acadrust::entities::hatch::PolylineEdge;
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = CadDocument::new();
+    let x = f64::from(1 << 21);
+    let cx = x.next_up();
+    let mut add = |e| doc.add_entity(e).unwrap();
+    let c = add(EntityType::Circle(Circle::from_coords(cx, 0., 0., 10.)));
+    let u = add(EntityType::Line(Line::from_coords(
+        cx - 10.,
+        0.,
+        0.,
+        x,
+        0.,
+        0.,
+    )));
+    let v = add(EntityType::Line(Line::from_coords(x, 0., 0., cx, 10., 0.)));
+    let mut p = BoundaryPath::external();
+    p.flags.set_derived(true);
+    p.flags.set_polyline(true);
+    let mut edge = PolylineEdge::new(vec![], true);
+    edge.add_vertex(Vector2::new(cx, 10.), std::f64::consts::FRAC_PI_8.tan());
+    edge.add_vertex(Vector2::new(cx - 10., 0.), 0.);
+    edge.add_vertex(Vector2::new(x, 0.), 0.);
+    p.add_edge(BoundaryEdge::Polyline(edge));
+    p.boundary_handles = vec![u, c, v];
+    let h = link(&mut doc, vec![p], vec![Vector2::new(cx - 3., 3.)]);
+    let src = dir.path().join("in.dwg");
+    let out = dir.path().join("out.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    edit(&src, &out, json!([{"op":"move","handle_hex":format!("{:X}",c.value()),"etype":"CIRCLE","delta":[1.,-1.]}])).unwrap();
+    let read = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let EntityType::Hatch(fill) = read.get_entity(h).unwrap() else {
+        panic!()
+    };
+    let [BoundaryEdge::Polyline(poly)] = fill.paths[0].edges.as_slice() else {
+        panic!()
+    };
+    assert_eq!(poly.vertices.len(), 3);
+    assert!(poly.vertices[0].z > 0.);
+    for p in &poly.vertices[..2] {
+        assert!(((p.x - (cx + 1.)).hypot(p.y + 1.) - 10.).abs() <= cx.next_up() - cx);
+    }
+}

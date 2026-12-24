@@ -9,6 +9,13 @@ use std::f64::consts::TAU;
 
 pub const EPS: f64 = 128. * f64::EPSILON;
 
+pub(super) fn check_pairs(a: usize, b: usize) -> Result<(), String> {
+    if a.saturating_mul(b) > 1_000_000 {
+        return Err("too many curve pairs".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub struct Span {
     pub chord: Line,
@@ -100,12 +107,22 @@ impl Span {
                     self.chord
                 };
                 use LineCircleIntr::*;
+                // Cavalier uses an absolute vertical-line threshold internally.
+                // Work on the unit X segment to avoid changing the slope of
+                // near-vertical supports or cancelling large WCS coordinates.
+                let length = l.length();
+                let axis = (l.p1 - l.p0) / length;
+                let center = (a.center - l.p0) / length;
+                let radius = a.radii.x / length;
+                if !axis.is_finite() || !center.is_finite() || !radius.is_finite() || radius <= 0. {
+                    return Err("invalid circle intersection frame".into());
+                }
                 match line_circle_intr(
-                    v(l.p0),
-                    v(l.p1),
-                    a.radii.x,
-                    v(a.center),
-                    EPS * l.length().min(a.radii.x),
+                    vec2(0., 0.),
+                    vec2(1., 0.),
+                    radius,
+                    vec2(axis.dot(center), axis.cross(center)),
+                    EPS * radius.min(1.),
                 ) {
                     NoIntersect => vec![],
                     TangentIntersect { t0 } => vec![l.eval(t0)],
@@ -247,9 +264,7 @@ impl Path {
         Ok(Self { spans, closed })
     }
     pub fn hits(&self, b: &Self) -> Result<Vec<Hit>, String> {
-        if self.spans.len().saturating_mul(b.spans.len()) > 1_000_000 {
-            return Err("too many curve pairs".into());
-        }
+        check_pairs(self.spans.len(), b.spans.len())?;
         let mut out = vec![];
         for (i, s) in self.spans.iter().enumerate() {
             if i % 256 == 0 {

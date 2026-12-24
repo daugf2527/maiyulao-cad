@@ -1,11 +1,15 @@
 //! Rebuild only proven partial HATCH translations. Preserve path encoding,
-//! order, support references, seeds and pattern origin, including untouched rings.
+//! order, support references, valid seeds and pattern origin.
 mod circles;
 mod lines;
+mod mixed;
 
-use super::{associative::Similarity, batch::Batch};
+use super::{
+    associative::{HatchUpdate, Similarity},
+    batch::Batch,
+};
 use crate::CadError;
-use acadrust::{entities::hatch::BoundaryPath, CadDocument, EntityType, Handle};
+use acadrust::{CadDocument, EntityType, Handle};
 use std::collections::BTreeSet;
 
 pub(super) fn rebuild(
@@ -14,7 +18,7 @@ pub(super) fn rebuild(
     batch: &Batch,
     id: Handle,
     handles: &BTreeSet<Handle>,
-) -> Result<Vec<BoundaryPath>, CadError> {
+) -> Result<HatchUpdate, CadError> {
     let Some(EntityType::Hatch(old)) = original.get_entity(id) else {
         return Err(CadError::invalid_args("missing hatch"));
     };
@@ -30,6 +34,7 @@ pub(super) fn rebuild(
         ));
     }
     let mut paths = old.paths.clone();
+    let mut seeds = old.seed_points.clone();
     if paths.iter().any(|p| p.flags.is_not_closed()) {
         return Err(CadError::invalid_args("source hatch has an open loop"));
     }
@@ -37,16 +42,22 @@ pub(super) fn rebuild(
         .iter()
         .all(|h| matches!(original.get_entity(*h), Some(EntityType::Circle(_))))
     {
-        circles::update(original, doc, &mut paths, &old.seed_points)?;
+        circles::update(original, doc, &mut paths, &mut seeds)?;
+    } else if handles
+        .iter()
+        .any(|h| matches!(original.get_entity(*h), Some(EntityType::Circle(_))))
+    {
+        mixed::update(original, doc, batch, &mut paths, &old.seed_points)?;
     } else {
         lines::update(original, doc, batch, &mut paths, &old.seed_points)?;
     }
-    if paths != old.paths {
+    if paths != old.paths || seeds != old.seed_points {
         let Some(EntityType::Hatch(h)) = doc.get_entity_mut(id) else {
             return Err(CadError::runtime("lost hatch"));
         };
         h.paths.clone_from(&paths);
+        h.seed_points.clone_from(&seeds);
         h.common.raw_record = None;
     }
-    Ok(paths)
+    Ok(HatchUpdate::Loops { paths, seeds })
 }
