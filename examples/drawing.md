@@ -145,6 +145,13 @@ CIRCLE, LWPOLYLINE or independent static INSERT. One output uses `id`;
 multiple results use `id.0`, `id.1`, etc. Arrays are limited by the batch's
 50,000 generated Model entities and expanded geometry budget.
 
+A new object keeps the extended data (XDATA) of its source, with positions
+and directions in it moved or mirrored along. This covers `copy`, `mirror`,
+`array`, `offset` and the second part of a `trim` or `break`. A connector
+starts without extended data. Except for `copy`, data with a handle of
+another object (code 1005) is refused, and so is an `offset` of data with a
+position (code 1011).
+
 ```json
 {"op":"fillet","refs":["horizontal","vertical"],"radius":80,
  "picks":[[-200,0],[0,200]],"id":"round"}

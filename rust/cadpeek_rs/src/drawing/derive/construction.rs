@@ -63,6 +63,8 @@ pub(super) fn array(
         if let Some(ins) = as_insert_mut(&mut copy) {
             // A translation must not decompose the signed scale or rotation.
             ins.insert_point = ins.insert_point + offset;
+            let moved = Transform::from_translation(offset);
+            ins.common.extended_data.apply_transform(&moved);
             for a in &mut ins.attributes {
                 a.insertion_point = a.insertion_point + offset;
                 if a.horizontal_alignment.to_value() != 0 || a.vertical_alignment.to_value() != 0 {
@@ -228,6 +230,8 @@ pub(super) fn corner(
             ))
         };
         *shape.common_mut() = sources[0].common().clone();
+        // A connector is not a copy of either line, so it does not take the data of one of them.
+        shape.common_mut().extended_data = Default::default();
         connector = Some(shape);
     }
     let mut parts = Vec::new();

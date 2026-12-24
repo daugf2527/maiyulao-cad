@@ -1,6 +1,8 @@
 //! Retain native segments, including the seam of closed paths.
 use super::{coords, insert, point, replace, segment, target, Batch, Path, EPS};
-use acadrust::{entities::Arc, CadDocument, EntityType, Handle, LwPolyline, Vector2};
+use acadrust::{
+    entities::Arc, xdata::XDataValue, CadDocument, EntityType, Handle, LwPolyline, Vector2,
+};
 use cavalier_contours::polyline::{PlineOffsetOptions, PlineSource, PlineSourceMut, Polyline};
 use kurbo::{Line, Point};
 use serde_json::{json, Value};
@@ -177,6 +179,11 @@ pub(super) fn extend(
 
 pub(super) fn offset(source: &EntityType, d: f64, side: &str) -> Result<EntityType, String> {
     let path = Path::new(source)?;
+    let records = source.common().extended_data.records();
+    let placed = |v: &XDataValue| matches!(v, XDataValue::Position3D(_));
+    if records.iter().any(|r| r.values.iter().any(placed)) {
+        return Err("cannot offset a position in source XDATA (1011)".into());
+    }
     let round = matches!(source, EntityType::Arc(_) | EntityType::Circle(_));
     let delta = match side {
         "left" => d,
