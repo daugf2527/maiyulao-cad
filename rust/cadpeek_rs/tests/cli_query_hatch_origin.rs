@@ -3,7 +3,7 @@
 use acadrust::{
     entities::hatch::{BoundaryEdge, BoundaryPath, Hatch, HatchPattern, HatchPatternLine, PolylineEdge},
     xdata::{ExtendedDataRecord, XDataValue},
-    CadDocument, DwgWriter, DxfWriter, EntityType, Vector2, Vector3,
+    CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter, EntityType, Vector2, Vector3,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -28,6 +28,60 @@ fn run_json(args: &[&str]) -> Value {
 
 fn path_str(path: &Path) -> &str {
     path.to_str().expect("UTF-8 path")
+}
+
+#[test]
+fn authored_pattern_lines_apply_scale_and_rotation_once() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let drawing = dir.path().join("drawing.json");
+    for (units, spacing) in [("mm", 79.375), ("in", 3.125)] {
+        let spec = json!({"units":units, "entities":[
+            {"type":"hatch", "points":[[0,0],[370,0],[370,370],[0,370]],
+             "pattern":"ANSI31", "pattern_scale":25},
+            {"type":"hatch", "points":[[400,0],[770,0],[770,370],[400,370]],
+             "pattern":"USER", "pattern_scale":2, "pattern_angle":90,
+             "pattern_lines":[{"angle_deg":0,"base":[2,3],"offset":[0,4],"dashes":[2,-1]}]}
+        ]});
+        std::fs::write(&drawing, spec.to_string()).unwrap();
+        for ext in ["dwg", "dxf"] {
+            let path = dir.path().join(format!("{units}.{ext}"));
+            let result = run_json(&[
+                "annotate", "--create", path_str(&drawing), "-o", path_str(&path), "--json",
+            ]);
+            assert_eq!(result["readback_verified"], true);
+            let doc = if ext == "dwg" {
+                DwgReader::from_file(&path).unwrap().read().unwrap()
+            } else {
+                DxfReader::from_file(&path).unwrap().read().unwrap()
+            };
+            let mut names = Vec::new();
+            for entity in doc.entities() {
+                let EntityType::Hatch(hatch) = entity else { continue };
+                let line = &hatch.pattern.lines[0];
+                names.push(hatch.pattern.name.as_str());
+                let near = |a: f64, b: f64| {
+                    assert!((a - b).abs() <= 64.0 * f64::EPSILON * b.abs().max(1.0),
+                            "{path:?}: {a} != {b}");
+                };
+                if hatch.pattern.name == "ANSI31" {
+                    near(hatch.pattern_scale, 25.0);
+                    near(line.offset.x.hypot(line.offset.y), spacing);
+                    near(line.angle, std::f64::consts::FRAC_PI_4);
+                } else {
+                    near(hatch.pattern_scale, 2.0);
+                    near(line.angle, std::f64::consts::FRAC_PI_2);
+                    near(line.base_point.x, -6.0);
+                    near(line.base_point.y, 4.0);
+                    near(line.offset.x, -8.0);
+                    near(line.offset.y, 0.0);
+                    assert_eq!(line.dash_lengths, [4.0, -2.0]);
+                }
+            }
+            names.sort_unstable();
+            assert_eq!(names, ["ANSI31", "USER"]);
+        }
+    }
 }
 
 fn query(path: &Path, args: &[&str]) -> Value {
