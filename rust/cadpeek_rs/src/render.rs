@@ -3920,6 +3920,32 @@ fn composite_3d_layer(
     Ok((out.tris, handles))
 }
 
+/// Fail fast before any rendering or image write: an output path that must be refused aborts
+/// the whole command up front, otherwise the caller loses the pre-existing image at `out` even
+/// though the command reports an error.
+fn check_scene_outputs(
+    source: &Path,
+    out: &str,
+    labels_path: Option<&str>,
+    allow_labels_overwrite: bool,
+) -> Result<(), crate::CadError> {
+    crate::writeback::refuse_source_overwrite(&[source], Path::new(out))?;
+    let Some(lp) = labels_path else {
+        return Ok(());
+    };
+    // The image and the labels export cannot share one path: whichever is
+    // written second destroys the first, so reject the combination before
+    // either write happens.
+    if paths_refer_to_same_target(Path::new(lp), Path::new(out)) {
+        return Err(crate::CadError::invalid_args(format!(
+            "InvalidArgs: InvalidArgument: labels_json path {lp} must differ from the image output path"
+        )));
+    }
+    crate::writeback::refuse_source_overwrite(&[source], Path::new(lp))?;
+    crate::svg_labels::check_labels_out_writable(Path::new(lp), allow_labels_overwrite)?;
+    Ok(())
+}
+
 /// Unified raster scene renderer (with optional synchronized label sidecar export).
 pub fn render_scene(
     render_opts: &RenderSceneOpts<'_>,
@@ -3949,22 +3975,8 @@ pub fn render_scene(
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
         }
     }
-    // Fail fast before any rendering or image write: a labels output path that
-    // would be refused at export time must abort the whole command up front,
-    // otherwise the caller loses the pre-existing image at `out_path_str` even
-    // though the command reports an error.
-    if let Some(lp) = labels_path {
-        // The image and the labels export cannot share one path: whichever is
-        // written second destroys the first, so reject the combination before
-        // either write happens.
-        if paths_refer_to_same_target(Path::new(lp), Path::new(out_path_str)) {
-            return Err(format!(
-                "InvalidArgs: InvalidArgument: labels_json path {lp} must differ from the image output path"
-            ));
-        }
-        crate::svg_labels::check_labels_out_writable(Path::new(lp), allow_labels_overwrite)?;
-    }
     let path = Path::new(path_str);
+    check_scene_outputs(path, out_path_str, labels_path, allow_labels_overwrite)?;
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
     let scene_bbox = if let Some(b) = bbox_override {
