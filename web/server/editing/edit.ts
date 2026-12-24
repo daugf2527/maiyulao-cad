@@ -1,8 +1,7 @@
-import { rm } from 'node:fs/promises'
 import path from 'node:path'
 import { MAX_TARGETS, type EachAction, type EditRequest, type EditTarget } from '../../shared/types.ts'
 import { CliError, runCli, type Json } from '../cli/run.ts'
-import { createDoc, tempFile, type StoredDoc } from '../documents/store.ts'
+import { createDoc, withTemp, type StoredDoc } from '../documents/store.ts'
 import { fingerprint, keepFingerprint } from '../documents/fingerprint.ts'
 import { leaveOut } from './leaveOut.ts'
 import { additions, curveOperation, eachOperation } from './operations.ts'
@@ -27,14 +26,14 @@ async function changeEach(doc: StoredDoc, action: EachAction, targets: EditTarge
 
   const write = async (out: string) => {
     const attempt = async (left: EditTarget[], last: boolean) => {
-      const file = last ? out : tempFile(doc, path.extname(doc.file))
       const steps = eachOperation(action, left)
       const input = JSON.stringify({ snapshot_version, operations: steps.map((step) => step.operation) })
       // The person's selection alone gets all the time it needs. The limit is for looking for protected objects.
       const signal = AbortSignal.any(reason ? [asker, stop.signal, late] : [asker, stop.signal])
       try {
-        const answer = await runCli(['annotate', doc.file, '--edit', '-', `--out=${file}`], { signal, input })
-        if (last) written = answer
+        const edit = (file: string) => runCli(['annotate', doc.file, '--edit', '-', `--out=${file}`], { signal, input })
+        if (last) written = await edit(out)
+        else await withTemp(doc, { ext: path.extname(doc.file), bytes: doc.bytes, write: edit, read: async () => {} })
         return { handles: new Set<string>(), linked: false }
       } catch (error) {
         if (!(error instanceof CliError)) throw error
@@ -42,8 +41,6 @@ async function changeEach(doc: StoredDoc, action: EachAction, targets: EditTarge
         if (handles.size === 0) throw explain(error)
         reason = explain(error)
         return { handles, linked: reason.code === 'EDIT_LINKED' }
-      } finally {
-        if (!last) await rm(file, { force: true })
       }
     }
     try {

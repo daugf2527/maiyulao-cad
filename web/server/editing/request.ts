@@ -1,8 +1,9 @@
 import {
-  LINE_WEIGHTS, MAX_CELLS, MAX_LONG_TEXT, MAX_TARGETS, MAX_TEXT, type AddAction, type ChangeAction, type EditRequest, type EditTarget,
-  type Settings, type Shape, type Vec,
+  LINE_WEIGHTS, MAX_CELLS, MAX_LONG_TEXT, MAX_POINTS, MAX_TARGETS, MAX_TEXT, type AddAction, type ChangeAction, type EditRequest,
+  type EditTarget, type Settings, type Shape, type Vec,
 } from '../../shared/types.ts'
 import { CliError } from '../cli/run.ts'
+import { isName } from '../names.ts'
 
 /** What a request claims to be, before it is checked. */
 type Raw = Record<string, unknown>
@@ -22,7 +23,7 @@ function parseShape(raw: unknown): Shape | null {
   if (!isRaw(raw)) return null
   const { type, from, to, points, bulges, closed, center, radius, start_deg, end_deg, at, value, height, rotation_deg } = raw
   if (type === 'line' && isVec(from) && isVec(to)) return { type, from, to }
-  if (type === 'polyline' && isList(points, isVec) && isList(bulges, isNumber) && points.length > 1 && bulges.length === points.length) {
+  if (type === 'polyline' && isList(points, isVec) && isList(bulges, isNumber) && points.length > 1 && points.length <= MAX_POINTS && bulges.length === points.length) {
     return { type, points, bulges, closed: closed === true }
   }
   if (type === 'circle' && isVec(center) && isSize(radius)) return { type, center, radius }
@@ -36,12 +37,11 @@ function parseShape(raw: unknown): Shape | null {
 }
 
 function parseAdd({ layer, shapes }: Raw): AddAction | null {
-  if (typeof layer !== 'string' || layer === '' || !Array.isArray(shapes) || shapes.length === 0) return null
+  if (!isName(layer) || !Array.isArray(shapes) || shapes.length === 0) return null
   const known = shapes.flatMap((shape) => parseShape(shape) ?? [])
   return known.length === shapes.length ? { op: 'add', layer, shapes: known } : null
 }
 
-const isName = (value: unknown): value is string => typeof value === 'string' && value !== '' && value.length <= MAX_TEXT
 /** Every value that is there must fit, and there must be one. */
 function parseSettings({ layer, color, linetype, lineweight, value }: Raw): Settings | null {
   const fits = {
@@ -83,7 +83,7 @@ function parseChange(raw: Raw): ChangeAction | null {
     case 'offset':
       return isSize(distance) && isOneOf(side, ['left', 'right', 'inside', 'outside']) ? { op, distance, side } : null
     case 'trim':
-      return isList(against, isHandle) && isVec(pick) ? { op, against, pick } : null
+      return isList(against, isHandle) && against.length <= MAX_TARGETS && isVec(pick) ? { op, against, pick } : null
     case 'extend':
       return isHandle(to) && isOneOf(end, ['start', 'end']) ? { op, to, end } : null
     case 'break':
@@ -99,12 +99,11 @@ function parseChange(raw: Raw): ChangeAction | null {
   }
 }
 
+const isTarget = (item: unknown): item is EditTarget =>
+  isRaw(item) && isHandle(item.handle_hex) && isName(item.etype) && (item.block === undefined || isName(item.block))
+/** One wrong object makes the whole request wrong. Leaving it out would change something else than what was asked. */
 const parseTargets = (value: unknown): EditTarget[] =>
-  (Array.isArray(value) ? value : []).flatMap((item: unknown) =>
-    isRaw(item) && isHandle(item.handle_hex) && typeof item.etype === 'string'
-      ? [{ handle_hex: item.handle_hex, etype: item.etype, block: typeof item.block === 'string' ? item.block : undefined }]
-      : [],
-  )
+  isList(value, isTarget) ? value.map(({ handle_hex, etype, block }) => ({ handle_hex, etype, block })) : []
 
 /** Checks everything the page sends before it goes to the CLI. */
 export function parseEdit(body: unknown): EditRequest {

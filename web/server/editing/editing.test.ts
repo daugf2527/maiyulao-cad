@@ -114,3 +114,18 @@ test('only values that the CLI knows get through', () => {
     assert.throws(() => set(bad), CliError, JSON.stringify(bad))
   }
 })
+
+test('names of layers, types and blocks are checked, and one wrong object stops the whole change', () => {
+  const good = { handle_hex: 'A', etype: 'LINE' }
+  const line = { type: 'line', from: [0, 0], to: [1, 1] }
+  const add = (layer: unknown) => parseEdit({ action: { op: 'add', layer, shapes: [line] } })
+  const erase = (target: object) => parseEdit({ action: { op: 'delete' }, targets: [good, target] })
+  assert.deepEqual(erase({ handle_hex: 'B', etype: 'INSERT', block: '*U4', extra: 1 }).targets[1], { handle_hex: 'B', etype: 'INSERT', block: '*U4' })
+  add('墙体 (new)')
+  for (const bad of ['', ' ', 'a\0b', 'a\nb', 'x'.repeat(256), 5, null]) {
+    assert.throws(() => add(bad), { code: 'BAD_EDIT' }, JSON.stringify(bad))
+    assert.throws(() => erase({ ...good, etype: bad }), { code: 'BAD_EDIT' }, JSON.stringify(bad))
+    assert.throws(() => erase({ ...good, block: bad }), { code: 'BAD_EDIT' }, JSON.stringify(bad))
+  }
+  assert.throws(() => erase({ handle_hex: '../x', etype: 'LINE' }), { code: 'BAD_EDIT' })
+})

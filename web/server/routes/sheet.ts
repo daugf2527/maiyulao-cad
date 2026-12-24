@@ -6,12 +6,14 @@ import { layerTable } from '../drawing/layerTable.ts'
 import { propertiesOf } from '../drawing/properties.ts'
 import { renderDrawing } from '../drawing/render.ts'
 import { objectsIn, sceneOf } from '../drawing/scene.ts'
+import { MAX_NAME } from '../names.ts'
 import { docOf, nameOf, sheetArgs } from './request.ts'
 
 const ONE_POINT = 200
-const MAX_SEARCH = 255
 /** Far more than a normal drawing has. It only keeps an extreme one from filling the browser's memory. */
 const WHOLE_AREA = 100_000
+/** More than fit in the address of a request that the browser and this server accept. */
+const MAX_HANDLES = 4096
 
 /** Passes one CLI question straight through and remembers the answer. */
 const ask = (command: string, extra: (c: Context) => string[] = () => []) => async (c: Context) => {
@@ -36,7 +38,8 @@ export const sheetRoutes = new Hono()
   .get('/audit', ask('audit'))
   .get('/instances', ask('measure', (c) => ['--instances', `--block=${nameOf(c.req.query('block'))}`, '--limit=2000']))
   .get('/search', async (c) => {
-    const text = c.req.query('text')?.trim().slice(0, MAX_SEARCH)
+    // Pasted text can have a tab or a line end in it, and the CLI cannot be started with some control characters.
+    const text = c.req.query('text')?.replace(/\p{Cc}/gu, ' ').trim().slice(0, MAX_NAME)
     return text ? ask('query', () => [`--text=${text}`, '--limit=40'])(c) : c.json({ total: 0, hits: [] })
   })
   .get('/at', async (c) => {
@@ -45,7 +48,7 @@ export const sheetRoutes = new Hono()
   })
   .get('/objects', async (c) => {
     const { units, objects } = await sceneOf(docOf(c), sheetArgs(c), c.req.raw.signal)
-    const handles = (c.req.query('handles') ?? '').split(',')
+    const handles = (c.req.query('handles') ?? '').split(',', MAX_HANDLES)
     return c.json({ units, entities: handles.flatMap((handle) => objects.get(handle) ?? []), truncated: false })
   })
   .get('/snap', async (c) => c.json((await sceneOf(docOf(c), sheetArgs(c), c.req.raw.signal)).snap))

@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { isAllowed } from './guard.ts'
 
-const page = { address: '127.0.0.1', host: 'localhost:5173', origin: 'http://localhost:5173', client: 'web' }
+const page = { address: '127.0.0.1', host: 'localhost:5173', origin: 'http://localhost:5173', site: 'same-origin', client: 'web' }
 
 test('accepts the local page', () => {
   assert.ok(isAllowed(page))
-  assert.ok(isAllowed({ address: '::ffff:127.0.0.1', host: '127.0.0.1:8787', client: 'web' }))
-  assert.ok(isAllowed({ address: '::1', host: '[::1]:5173', client: 'web' }))
+  assert.ok(isAllowed({ address: '::ffff:127.0.0.1', host: '127.0.0.1:8787', site: 'same-origin', client: 'web' }))
+  assert.ok(isAllowed({ address: '::1', host: '[::1]:5173', site: 'same-origin', client: 'web' }))
 })
 
 test('refuses other computers, even when they say they are this one', () => {
@@ -24,4 +24,10 @@ test('refuses other websites, other local apps, rebinding hosts and requests wit
   assert.ok(!isAllowed({ ...page, host: 'localhost.evil.example', origin: undefined }))
   assert.ok(!isAllowed({ ...page, host: undefined }))
   assert.ok(!isAllowed({ ...page, client: undefined }))
+})
+
+test('refuses what the browser itself says is not from this page', () => {
+  for (const site of ['cross-site', 'same-site', 'none', '', undefined]) assert.ok(!isAllowed({ ...page, site }), site)
+  // A simple request from a website may come without an origin.
+  assert.ok(!isAllowed({ ...page, origin: undefined, site: 'cross-site' }))
 })

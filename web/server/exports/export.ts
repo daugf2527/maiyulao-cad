@@ -1,11 +1,15 @@
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { ExportKind, NoteText } from '../../shared/types.ts'
 import { runCli } from '../cli/run.ts'
-import { tempFile, type StoredDoc } from '../documents/store.ts'
+import { readOutput } from '../documents/files.ts'
+import { withTemp, type StoredDoc } from '../documents/store.ts'
 
 type Options = { layout: string; notes: NoteText[]; includeAudit: boolean }
 type Output = { data: Uint8Array<ArrayBuffer>; fileName: string; type: string }
+
+/** A download is in memory once, so this is only for a file that went wrong. */
+const MAX_EXPORT = 1024 ** 3
 
 const TYPES: Record<string, string> = {
   '.pdf': 'application/pdf',
@@ -26,55 +30,49 @@ const KINDS: Record<Exclude<ExportKind, 'drawing'>, { ext: string; suffix: strin
 }
 
 async function take(file: string, fileName: string): Promise<Output> {
-  const data = new Uint8Array(await readFile(file))
+  const data = new Uint8Array(await readOutput(file, MAX_EXPORT))
   const type = TYPES[path.extname(file)] ?? 'application/octet-stream'
   return { data, fileName, type }
 }
 
-export async function exportDoc(doc: StoredDoc, kind: ExportKind, options: Options): Promise<Output> {
+export async function exportDoc(doc: StoredDoc, kind: ExportKind, options: Options, signal: AbortSignal): Promise<Output> {
   const { name } = path.parse(doc.name)
   if (kind === 'drawing') return take(doc.file, `${name}-edited${path.extname(doc.file)}`)
   const { ext, suffix } = KINDS[kind]
   const fileName = `${name}${suffix}${ext}`
   const layout = `--layout=${options.layout}`
+  const { bytes } = doc
 
   if (kind === 'csv-blocks' || kind === 'csv-layers') {
-    const dir = tempFile(doc, '')
-    try {
-      await runCli(['measure', doc.file, layout, `--csv-dir=${dir}`])
-      return await take(path.join(dir, kind === 'csv-blocks' ? 'blocks.csv' : 'layers.csv'), fileName)
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
+    return withTemp(doc, {
+      ext: '',
+      bytes,
+      write: (dir) => runCli(['measure', doc.file, layout, `--csv-dir=${dir}`], { signal }),
+      read: (dir) => take(path.join(dir, kind === 'csv-blocks' ? 'blocks.csv' : 'layers.csv'), fileName),
+    })
   }
 
-  const out = tempFile(doc, ext)
-  const notesFile = tempFile(doc, '.json')
-  try {
-    if (kind === 'notes-dwg' || kind === 'notes-dxf') {
-      const args = ['annotate', doc.file, layout, '--no-rotate', `--out=${out}`]
-      if (options.notes.length > 0) {
-        await writeFile(notesFile, JSON.stringify(options.notes))
-        args.push(`--notes-json=${notesFile}`)
-      }
-      if (options.includeAudit) args.push('--include-audit')
-      await runCli(args)
-    } else {
-      const target = kind === 'pdf-all' ? '--layout=all' : layout
-      await runCli(['render', doc.file, target, `--out=${out}`, ...(kind === 'png' ? ['--max-px=4096'] : [])])
-    }
-    return await take(out, fileName)
-  } finally {
-    await Promise.all([rm(out, { force: true }), rm(notesFile, { force: true })])
+  const make = (args: string[]) =>
+    withTemp(doc, { ext, bytes, write: (out) => runCli([...args, `--out=${out}`], { signal }), read: (out) => take(out, fileName) })
+
+  if (kind === 'notes-dwg' || kind === 'notes-dxf') {
+    const args = ['annotate', doc.file, layout, '--no-rotate', ...(options.includeAudit ? ['--include-audit'] : [])]
+    if (options.notes.length === 0) return make(args)
+    const notes = JSON.stringify(options.notes)
+    return withTemp(doc, {
+      ext: '.json',
+      bytes: Buffer.byteLength(notes),
+      write: (file) => writeFile(file, notes),
+      read: (file) => make([...args, `--notes-json=${file}`]),
+    })
   }
+  return make(['render', doc.file, kind === 'pdf-all' ? '--layout=all' : layout, ...(kind === 'png' ? ['--max-px=4096'] : [])])
 }
 
-export async function exportRedline(before: StoredDoc, after: StoredDoc, layout: string): Promise<Output> {
-  const out = tempFile(after, '.pdf')
-  try {
-    await runCli(['diff', before.file, after.file, `--layout=${layout}`, `--pdf=${out}`])
-    return await take(out, `${path.parse(after.name).name}-changes.pdf`)
-  } finally {
-    await rm(out, { force: true })
-  }
-}
+export const exportRedline = (before: StoredDoc, after: StoredDoc, layout: string, signal: AbortSignal): Promise<Output> =>
+  withTemp(after, {
+    ext: '.pdf',
+    bytes: after.bytes,
+    write: (out) => runCli(['diff', before.file, after.file, `--layout=${layout}`, `--pdf=${out}`], { signal }),
+    read: (out) => take(out, `${path.parse(after.name).name}-changes.pdf`),
+  })

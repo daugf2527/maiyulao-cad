@@ -7,6 +7,9 @@ export type Vec = [x: number, y: number]
 /** A note pinned to a place on the drawing, as the CLI's `--notes-json` expects it. */
 export type NoteText = Point & { message: string }
 
+/** Far more than a person writes on one drawing. */
+export const MAX_NOTES = 1000
+
 export const EXPORT_KINDS = ['drawing', 'pdf', 'pdf-all', 'svg', 'png', 'csv-blocks', 'csv-layers', 'notes-dwg', 'notes-dxf'] as const
 export type ExportKind = (typeof EXPORT_KINDS)[number]
 
@@ -90,6 +93,8 @@ export type EditRequest = { action: EditAction; targets: EditTarget[] }
 export const MAX_TEXT = 255
 /** The same for a text with several lines (`encode_mtext_content` in entities.rs). */
 export const MAX_LONG_TEXT = 16_384
+/** Far more than a person clicks for one polyline. */
+export const MAX_POINTS = 10_000
 /** The CLI's own limit for one edit (`EditRequest` in transaction.rs). */
 export const MAX_TARGETS = 1024
 

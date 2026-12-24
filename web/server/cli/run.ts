@@ -1,10 +1,17 @@
-import { execFile } from 'node:child_process'
+import { execFile, type ChildProcess } from 'node:child_process'
 
 const BIN = process.env.MAIYULAO_CAD_BIN ?? 'maiyulao-cad'
 const TIMEOUT_MS = 180_000
 const MAX_OUTPUT = 512 * 1024 * 1024
 
 export type Json = Record<string, unknown>
+const running = new Set<ChildProcess>()
+
+/** Stops every CLI command at once, for when the helper itself stops. */
+export function stopAll() {
+  for (const child of running) child.kill('SIGKILL')
+}
+
 type RunOptions = { signal?: AbortSignal; input?: string }
 
 /** An error the page can show as it is. `status` is the HTTP status to answer with. */
@@ -21,7 +28,8 @@ export class CliError extends Error {
   }
 }
 
-function parseJson(text: string): Json | null {
+/** Only an object. Anything else is `null`. */
+export function parseJson(text: string): Json | null {
   try {
     const value: unknown = JSON.parse(text)
     return value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : null
@@ -66,6 +74,8 @@ export function runCli(args: string[], { signal, input }: RunOptions = {}): Prom
         )
       },
     )
+    running.add(child)
+    child.once('close', () => running.delete(child))
     if (input !== undefined) child.stdin?.end(input)
   })
 }

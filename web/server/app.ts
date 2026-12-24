@@ -19,6 +19,7 @@ app.onError((error, c) => {
   if (error instanceof CliError) {
     return c.json({ code: error.code, message: error.message, hint: error.hint }, error.status)
   }
+  if (c.req.raw.signal.aborted) return c.json({ code: 'CANCELLED', message: 'This was stopped because it is no longer needed.' }, 422)
   console.error(error)
   return c.json({ code: 'SERVER_ERROR', message: 'Something went wrong in the local helper.' }, 500)
 })
