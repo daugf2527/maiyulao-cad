@@ -37,10 +37,10 @@ jobs:
           CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
         run: |
           status=0
-          for mode in flat tiled; do
-            .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" "verification/$mode" \
-              --mode "$mode" --counts 1000000 || status=1
-          done
+          .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" "verification/flat" \
+            --mode flat --counts 1000000 || status=1
+          MAIYULAO_CAD_MAX_EXPANDED=0 .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" "verification/tiled" \
+            --mode tiled --counts 1000000 || status=1
           .venv/bin/python scripts/eval/scale_geometry.py "$CAD_BIN" verification/matrix || status=1
           exit "$status"
       - name: Retain geometry measurements and failed reproducers
