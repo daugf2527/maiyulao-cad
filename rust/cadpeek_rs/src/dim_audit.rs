@@ -1329,36 +1329,40 @@ fn audit_dim_chains(
                     span_cad: round_coord(g),
                 });
             }
-            for i in 0..(dedup.len() - 1) {
-                let diff = dedup[i + 1].s0 - dedup[i].s1;
-                if diff > gap_tol {
+            // Sorted by start: a span nested in an earlier one must not pull the covered end back.
+            let mut covered_end = dedup[0].s1;
+            for sub in &dedup[1..] {
+                let gap = sub.s0 - covered_end;
+                let overlap_end = sub.s1.min(covered_end);
+                let ov = overlap_end - sub.s0;
+                if gap > gap_tol {
                     has_gap = true;
-                    max_interval_span = max_interval_span.max(diff);
+                    max_interval_span = max_interval_span.max(gap);
                     intervals.push(DimChainInterval {
                         kind: "internal_gap",
-                        start_xy: u_to_xy(dedup[i].s1),
-                        end_xy: u_to_xy(dedup[i + 1].s0),
-                        span_cad: round_coord(diff),
+                        start_xy: u_to_xy(covered_end),
+                        end_xy: u_to_xy(sub.s0),
+                        span_cad: round_coord(gap),
                     });
-                } else if diff < -gap_tol {
-                    let ov = -diff;
+                } else if ov > gap_tol {
                     has_overlap = true;
                     max_interval_span = max_interval_span.max(ov);
                     intervals.push(DimChainInterval {
                         kind: "overlap",
-                        start_xy: u_to_xy(dedup[i + 1].s0),
-                        end_xy: u_to_xy(dedup[i].s1),
+                        start_xy: u_to_xy(sub.s0),
+                        end_xy: u_to_xy(overlap_end),
                         span_cad: round_coord(ov),
                     });
                 }
+                covered_end = covered_end.max(sub.s1);
             }
-            if tot.s1 - dedup[dedup.len() - 1].s1 > gap_tol {
-                let g = tot.s1 - dedup[dedup.len() - 1].s1;
+            if tot.s1 - covered_end > gap_tol {
+                let g = tot.s1 - covered_end;
                 has_gap = true;
                 max_interval_span = max_interval_span.max(g);
                 intervals.push(DimChainInterval {
                     kind: "end_gap",
-                    start_xy: u_to_xy(dedup[dedup.len() - 1].s1),
+                    start_xy: u_to_xy(covered_end),
                     end_xy: u_to_xy(tot.s1),
                     span_cad: round_coord(g),
                 });
@@ -1782,6 +1786,50 @@ mod tests {
             .intervals
             .iter()
             .any(|iv| iv.kind == "overlap" && (iv.span_cad - 1000.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn test_nested_dimension_does_not_open_a_gap_in_the_chain() {
+        let audit_chain = |spans: &[(f64, f64)]| {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            for &(y0, y1) in spans {
+                for y in [y0, y1] {
+                    doc.add_entity(EntityType::Line(Line::from_coords(0.0, y, 0.0, 1000.0, y, 0.0)))
+                        .unwrap();
+                }
+                doc.add_entity(make_vdim(0.0, y0, y1, -400.0)).unwrap();
+            }
+            doc.add_entity(make_vdim(0.0, 0.0, 10000.0, -800.0)).unwrap();
+            let out = audit_doc(&doc, "Model", false).unwrap();
+            assert_eq!(out.dim_chain_anomalies.len(), 1, "{spans:?}");
+            let chain = &out.dim_chain_anomalies[0];
+            let intervals: Vec<_> = chain
+                .intervals
+                .iter()
+                .map(|iv| (iv.kind, iv.start_xy[1].round(), iv.end_xy[1].round(), iv.span_cad.round()))
+                .collect();
+            (chain.kind, intervals)
+        };
+
+        // 2000..3000 lies inside 0..6000, which reaches the next dimension.
+        assert_eq!(
+            audit_chain(&[(0.0, 6000.0), (2000.0, 3000.0), (6000.0, 10000.0)]),
+            ("chain_overlap", vec![("overlap", 2000.0, 3000.0, 1000.0)])
+        );
+        // The last dimension by start is nested, so the chain still reaches the end.
+        assert_eq!(
+            audit_chain(&[(0.0, 4000.0), (4000.0, 10000.0), (5000.0, 6000.0)]),
+            ("chain_overlap", vec![("overlap", 5000.0, 6000.0, 1000.0)])
+        );
+        // A real gap after a nested dimension is measured from the furthest end.
+        assert_eq!(
+            audit_chain(&[(0.0, 6000.0), (2000.0, 3000.0), (7000.0, 10000.0)]),
+            (
+                "chain_gap",
+                vec![("overlap", 2000.0, 3000.0, 1000.0), ("internal_gap", 6000.0, 7000.0, 1000.0)]
+            )
+        );
     }
 
     #[test]

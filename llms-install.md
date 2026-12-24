@@ -43,6 +43,17 @@ Add the following entry to your MCP client configuration (no API keys or environ
 }
 ```
 
+### Codex CLI registration
+
+Codex CLI does not read this JSON object as its MCP configuration. Register the server with its command instead:
+
+```bash
+codex mcp add maiyulao-cad -- maiyulao-cad mcp
+codex mcp get maiyulao-cad
+```
+
+Use the JSON example above for MCP clients that support `mcpServers` configuration. After either setup, run `tools/list` and call `cad_eval` with `{"code":"return cad.dts();"}`.
+
 ### Discover the tools after connecting
 
 Run `tools/list` in your MCP client to see what the installed binary exposes.

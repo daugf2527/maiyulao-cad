@@ -1,21 +1,22 @@
 //! Request-local, post-placement wire geometry. No document or camera is retained.
 use super::{
-    expand_checked, project_exploded_entity_2d, project_vec3, EntityType, OrthoCamera3D, Vector3,
+    expand_shared, project_exploded_entity_2d, project_vec3, EntityType, Expansion, OrthoCamera3D,
+    Vector3,
 };
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 type Wire3 = (Box<[Vector3]>, bool);
 pub type Wire2 = (Vec<[f64; 2]>, bool);
 
 pub enum LocalGeometry {
-    Original(Vec<EntityType>, Vec<usize>),
+    Original(Arc<Expansion>),
     Wires(Rc<[Wire3]>),
 }
 
 impl LocalGeometry {
     pub fn sub_id(&self, part: usize, fragment: usize) -> String {
-        if let Self::Original(_, ids) = self {
-            if let Some(record) = ids.get(part) {
+        if let Self::Original(expansion) = self {
+            if let Some(record) = expansion.records.get(part) {
                 return format!("sat/{record}/{fragment}");
             }
         }
@@ -24,7 +25,7 @@ impl LocalGeometry {
 
     pub fn conics(&self) -> impl Iterator<Item = (usize, &acadrust::entities::Ellipse)> {
         let parts: &[EntityType] = match self {
-            Self::Original(items, _) => items,
+            Self::Original(expansion) => &expansion.items,
             Self::Wires(_) => &[],
         };
         parts.iter().enumerate().filter_map(|(i, e)| match e {
@@ -39,8 +40,9 @@ impl LocalGeometry {
         separate_conics: bool,
     ) -> Box<dyn Iterator<Item = (usize, usize, Wire2)> + 'a> {
         match self {
-            Self::Original(items, _) => Box::new(
-                items
+            Self::Original(expansion) => Box::new(
+                expansion
+                    .items
                     .iter()
                     .enumerate()
                     .filter(move |(_, e)| !separate_conics || !matches!(e, EntityType::Ellipse(_)))
@@ -81,8 +83,9 @@ impl SurfaceCache {
 
     pub fn expand(&mut self, e: &EntityType) -> (LocalGeometry, bool) {
         if !matches!(e, EntityType::Surface(_)) {
-            let (items, complete, ids) = expand_checked(None, e);
-            return (LocalGeometry::Original(items, ids), complete);
+            let expansion = expand_shared(e);
+            let complete = expansion.complete;
+            return (LocalGeometry::Original(expansion), complete);
         }
         let key = std::ptr::from_ref(e);
         if let Some(wires) = self.wires.get(&key) {
@@ -90,19 +93,20 @@ impl SurfaceCache {
             return (LocalGeometry::Wires(Rc::clone(wires)), true);
         }
         let start = std::time::Instant::now();
-        let (items, complete, ids) = expand_checked(None, e);
+        let expansion = expand_shared(e);
+        let complete = expansion.complete;
         let packed = if complete && !cad_kernel::request_ctx::request_cancelled() {
-            self.pack(&items)
+            self.pack(&expansion.items)
         } else {
             None
         };
-        crate::cad_trace!("surface.expand", "parts" => items.len(), "complete" => complete,
+        crate::cad_trace!("surface.expand", "parts" => expansion.items.len(), "complete" => complete,
             "us" => start.elapsed().as_micros(), "cached" => packed.is_some(), "remaining" => self.remaining);
         if let Some(wires) = packed {
             self.wires.insert(key, Rc::clone(&wires));
             (LocalGeometry::Wires(wires), true)
         } else {
-            (LocalGeometry::Original(items, ids), complete)
+            (LocalGeometry::Original(expansion), complete)
         }
     }
 
@@ -159,7 +163,10 @@ mod tests {
         assert!(cache.pack(&parts).is_none());
         cache.remaining = 4096;
         let packed = LocalGeometry::Wires(cache.pack(&parts).unwrap());
-        let original = LocalGeometry::Original(parts, vec![]);
+        let original = LocalGeometry::Original(Arc::new(Expansion {
+            items: parts,
+            ..Default::default()
+        }));
         for cam in [
             OrthoCamera3D::top_down(),
             OrthoCamera3D {

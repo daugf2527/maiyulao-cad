@@ -14,6 +14,7 @@ mod pdf_import;
 mod sketch_dm;
 mod sketch_solver;
 
+use crate::command_dispatch::{canonical_query_group, QueryFlagSpec};
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
 use construction_ir::{ConstructionIr, IrNodeSpec};
 use doc_handle::{parse_bbox_opt, parse_string_list, resolve_relative, OpenDocHandle};
@@ -1223,7 +1224,7 @@ pub(super) fn call_query_in_process(
         .and_then(|o| o.get("count_only"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let group_by = opts.and_then(|o| o.get("group_by")).and_then(Value::as_str);
+    let raw_group = opts.and_then(|o| o.get("group_by")).and_then(Value::as_str);
     let offset = opts
         .and_then(|o| o.get("offset"))
         .and_then(Value::as_u64)
@@ -1234,11 +1235,29 @@ pub(super) fn call_query_in_process(
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(200);
+    let group_hint = raw_group.and_then(canonical_query_group);
+    let instances = crate::scene_ir::instance_mode(&etypes, instances, group_hint)?;
+    let group_by = QueryFlagSpec {
+        has_source: false,
+        has_text: text.is_some(),
+        has_like_bbox: false,
+        has_instances: instances,
+        include_blocks: false,
+        has_block: block.is_some(),
+        count_only,
+        group_by: raw_group,
+        offset,
+        is_dir: false,
+        has_spatial_filter: bbox.is_some(),
+        has_layer_filter: !layers.is_empty(),
+        has_type_filter: !etypes.is_empty(),
+    }
+    .validate()?;
 
     let filter = crate::scene_ir::SceneQueryFilter {
         bbox,
         layers: &layers,
-        etypes: &etypes,
+        etypes: if instances { &[] } else { &etypes },
         block_name: block,
         text_filter: text.map(|p| (p, regex)),
         include_occluded,
@@ -1846,6 +1865,192 @@ return { saved, editedOk: edited.executed };
         assert!(
             ml.context.text_style_handle.is_some_and(|h| !h.is_null()),
             "multileader context.text_style_handle must reference Standard text style"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snap_expr_overload_dispatch_line_circle_arc_insert() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_snap_dispatch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.block("PIN", function (b) { b.circle(0, 0, 2); });
+const l1 = d.addLine(0, 0, 100, 0);
+const l2 = d.addLine(0, 0, 0, 80);
+const c1 = d.addCircle(50, 40, 10);
+
+d.line(l1.mid(), l2.end(), { layer: "SNAP_LINE" });
+d.addLine(cad.snap.midpoint(l1), cad.snap.endpoint(l2, { end: "start" }), { layer: "SNAP_ADDLINE" });
+d.line(l1.mid(), cad.snap.tangent(c1, { near: [60, 40] }), { layer: "SNAP_CHAIN" });
+d.line({ from: l1.start(), to: l2.end(), layer: "SPEC_LINE" });
+d.circle(l1.mid(), 6, { layer: "SNAP_CIRCLE" });
+d.addCircle(cad.snap.center(c1), 4, { layer: "SNAP_ADDCIRCLE" });
+d.arc(l2.mid(), 8, 0, 90, { layer: "SNAP_ARC" });
+d.insert("PIN", l1.mid(), { layer: "SNAP_INSERT" });
+
+let badCaught = false;
+try {
+  d.line({ foo: 1 });
+} catch (err) {
+  badCaught = err && err.code === "COACH_INVALID_POINT";
+}
+const saved = d.save("snap-dispatch.dxf");
+return { saved, badCaught };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["result"]["badCaught"], json!(true));
+        assert_eq!(out["result"]["saved"]["readback_verified"], json!(true));
+        let loaded = crate::doc_loader::load_cad_doc(&dir.join("snap-dispatch.dxf"))
+            .unwrap_or_else(|e| panic!("load snap-dispatch.dxf: {e}"));
+        let find_line = |layer: &str| {
+            loaded
+                .0
+                .entities()
+                .find_map(|e| match e {
+                    acadrust::EntityType::Line(l) if l.common.layer == layer => Some(l),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing line on layer {layer}"))
+        };
+        let snap_line = find_line("SNAP_LINE");
+        assert!((snap_line.start.x - 50.0).abs() < 1e-6 && snap_line.start.y.abs() < 1e-6);
+        assert!(snap_line.end.x.abs() < 1e-6 && (snap_line.end.y - 80.0).abs() < 1e-6);
+        let snap_add = find_line("SNAP_ADDLINE");
+        assert!((snap_add.start.x - 50.0).abs() < 1e-6 && snap_add.end.x.abs() < 1e-6);
+        let snap_chain = find_line("SNAP_CHAIN");
+        assert!((snap_chain.start.x - 50.0).abs() < 1e-6 && snap_chain.start.y.abs() < 1e-6);
+        let dx = snap_chain.end.x - 50.0;
+        let dy = snap_chain.end.y - 40.0;
+        assert!(((dx * dx + dy * dy).sqrt() - 10.0).abs() < 1e-4, "end must lie on c1");
+        let spec_line = find_line("SPEC_LINE");
+        assert!(spec_line.start.x.abs() < 1e-6 && (spec_line.end.y - 80.0).abs() < 1e-6);
+        let circle = loaded
+            .0
+            .entities()
+            .find_map(|e| match e {
+                acadrust::EntityType::Circle(c) if c.common.layer == "SNAP_CIRCLE" => Some(c),
+                _ => None,
+            })
+            .expect("missing SNAP_CIRCLE");
+        assert!((circle.center.x - 50.0).abs() < 1e-6 && circle.center.y.abs() < 1e-6);
+        let add_circle = loaded
+            .0
+            .entities()
+            .find_map(|e| match e {
+                acadrust::EntityType::Circle(c) if c.common.layer == "SNAP_ADDCIRCLE" => Some(c),
+                _ => None,
+            })
+            .expect("missing SNAP_ADDCIRCLE");
+        assert!((add_circle.center.x - 50.0).abs() < 1e-6 && (add_circle.center.y - 40.0).abs() < 1e-6);
+        let arc = loaded
+            .0
+            .entities()
+            .find_map(|e| match e {
+                acadrust::EntityType::Arc(a) if a.common.layer == "SNAP_ARC" => Some(a),
+                _ => None,
+            })
+            .expect("missing SNAP_ARC");
+        assert!(arc.center.x.abs() < 1e-6 && (arc.center.y - 40.0).abs() < 1e-6);
+        let ins = loaded
+            .0
+            .entities()
+            .find_map(|e| match e {
+                acadrust::EntityType::Insert(i) if i.common.layer == "SNAP_INSERT" => Some(i),
+                _ => None,
+            })
+            .expect("missing SNAP_INSERT");
+        assert!((ins.insert_point.x - 50.0).abs() < 1e-6 && ins.insert_point.y.abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_snap_expr_base_near_and_depth_bound() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_nested_snap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+const baseLine = d.addLine(0, 0, 100, 0);
+const sideLine = d.addLine(0, 0, 0, 80);
+const refCircle = d.addCircle(50, 40, 10);
+
+d.line(baseLine.mid(), cad.snap.tangent(refCircle, baseLine.mid(), { near: sideLine.end() }), { layer: "NEST_TAN" });
+d.point(cad.snap.perpendicular(sideLine, refCircle.center()), { layer: "NEST_PERP" });
+d.point(cad.snap.nearest(baseLine, refCircle.center()), { layer: "NEST_NEAREST" });
+d.point(cad.snap.endpoint(baseLine, { near: sideLine.end() }), { layer: "NEST_END" });
+
+let badNearest = false;
+try {
+  cad.snap.nearest(baseLine, "bad");
+} catch (err) {
+  badNearest = err && err.code === "COACH_INVALID_POINT";
+}
+const saved = d.save("nested-snap.dxf");
+return { saved, badNearest };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["result"]["badNearest"], json!(true));
+        assert_eq!(out["result"]["saved"]["readback_verified"], json!(true));
+        let loaded = crate::doc_loader::load_cad_doc(&dir.join("nested-snap.dxf"))
+            .unwrap_or_else(|e| panic!("load nested-snap.dxf: {e}"));
+        let tan = loaded
+            .0
+            .entities()
+            .find_map(|e| match e {
+                acadrust::EntityType::Line(l) if l.common.layer == "NEST_TAN" => Some(l),
+                _ => None,
+            })
+            .expect("missing NEST_TAN");
+        let vx = tan.end.x - tan.start.x;
+        let vy = tan.end.y - tan.start.y;
+        let rx = tan.end.x - 50.0;
+        let ry = tan.end.y - 40.0;
+        assert!(((rx * rx + ry * ry).sqrt() - 10.0).abs() < 1e-4, "must lie on circle");
+        assert!((vx * rx + vy * ry).abs() < 1e-3, "tangent must be orthogonal to radius");
+        assert!(tan.end.x < 50.0, "near sideLine.end()=(0,80) must select left tangent");
+        let find_pt = |layer: &str| {
+            loaded
+                .0
+                .entities()
+                .find_map(|e| match e {
+                    acadrust::EntityType::Point(p) if p.common.layer == layer => Some(p),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing point on {layer}"))
+        };
+        let perp = find_pt("NEST_PERP");
+        assert!(perp.location.x.abs() < 1e-6 && (perp.location.y - 40.0).abs() < 1e-6);
+        let near = find_pt("NEST_NEAREST");
+        assert!((near.location.x - 50.0).abs() < 1e-6 && near.location.y.abs() < 1e-6);
+        let end = find_pt("NEST_END");
+        assert!(end.location.x.abs() < 1e-6 && end.location.y.abs() < 1e-6);
+
+        // Over-deep nesting must fail cleanly with SNAP_DEPTH_EXCEEDED rather than overflowing stack.
+        let deep_script = "const d = new cad.Drawing({ units: 'mm' }); const l = d.addLine(0,0,10,0); let e = [0,0]; for (let i = 0; i < 66; i++) e = { snap: 'perpendicular', of: l.id, base: e }; d.point(e); return d.save('deep.dxf');";
+        let deep_err = eval_cad_script(deep_script, &opts).unwrap_err().to_string();
+        assert!(
+            deep_err.contains("SNAP_DEPTH_EXCEEDED"),
+            "expected SNAP_DEPTH_EXCEEDED, got: {deep_err}"
+        );
+
+        // Unknown field inside nested snap must still surface deny_unknown_fields error.
+        let unk_script = "const d = new cad.Drawing({ units: 'mm' }); const l = d.addLine(0,0,10,0); d.point({ snap: 'nearest', of: l.id, near: { snap: 'midpoint', of: l.id, bogus_field: 1 } }); return d.save('unk.dxf');";
+        let unk_err = eval_cad_script(unk_script, &opts).unwrap_err().to_string();
+        assert!(
+            unk_err.contains("unknown field") && unk_err.contains("bogus_field"),
+            "expected deny_unknown_fields error, got: {unk_err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

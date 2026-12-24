@@ -22,7 +22,10 @@ pub mod scale_context;
 pub mod sort_order;
 pub mod transform;
 
-pub use ablation::{domain_lexicons_disabled, project_consistency_disabled};
+pub use ablation::{
+    domain_lexicons_disabled, project_consistency_disabled, register_ablation_source,
+    AblationSwitches,
+};
 pub use canonical_scene::{
     CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalScene,
     CanonicalVisualStyle,

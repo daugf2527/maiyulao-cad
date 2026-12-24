@@ -1,7 +1,7 @@
 use super::conservation;
 use acadrust::{CadDocument, EntityType};
 
-fn collect_known_handles(doc: &CadDocument) -> std::collections::HashSet<acadrust::Handle> {
+pub(super) fn collect_known_handles(doc: &CadDocument) -> std::collections::HashSet<acadrust::Handle> {
     let mut handles = std::collections::HashSet::new();
     for h in doc.objects.keys() {
         if !h.is_null() {

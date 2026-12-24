@@ -62,7 +62,7 @@ pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
     "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
 
 pub(crate) const MISSING_GLYPHS_REMEDIATION_SHX: &str =
-    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files in the drawing directory (or fonts or shx subfolder), via --shx-dir, or CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
+    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files in the drawing directory (or fonts or shx subfolder), via --shx-dir, or MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
 
 pub(crate) fn missing_glyphs_degraded_reason(mg: &MissingGlyphsReport) -> String {
     format!("missing_font_glyphs({}chars x{})", mg.unique_chars, mg.count)
@@ -231,6 +231,7 @@ pub(crate) fn clear_typeface_cache() {
         std::mem::take(&mut *g)
     };
     drop(dropped_fonts);
+    lock_font_misses(&FONTS_WITHOUT_CJK).clear();
 }
 
 pub fn clear_font_caches() {
@@ -564,6 +565,9 @@ fn cjk_face_index_for_path(path: &str) -> u32 {
     }
 }
 
+/// Largest font file that is read into memory.
+const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Clone)]
 struct FontSource {
     path: String,
@@ -572,9 +576,12 @@ struct FontSource {
 }
 
 impl FontSource {
+    /// `None` for a file that [`Self::read`] would reject, so that selection moves on to the
+    /// next candidate instead of ending with no font at all.
     fn file(path: String) -> Option<Self> {
         let metadata = fs::metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.len() == 0 || fs::File::open(&path).is_err() {
+        let size_ok = (1..=MAX_FONT_FILE_BYTES).contains(&metadata.len());
+        if !metadata.is_file() || !size_ok || fs::File::open(&path).is_err() {
             return None;
         }
         let index = cjk_face_index_for_path(&path);
@@ -582,7 +589,6 @@ impl FontSource {
     }
 
     fn read(&self) -> Option<Vec<u8>> {
-        const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
         if let Some(data) = self.embedded {
             return Some(data.to_vec());
         }
@@ -596,23 +602,92 @@ impl FontSource {
         Some(buf)
     }
 
-    /// Whether the font parses and maps `ch` to a real glyph. The file is memory-mapped
-    /// so probing a whole font directory only pages in the table headers and `cmap`.
-    fn maps_char(&self, ch: char) -> bool {
+    /// Whether the font parses and maps `ch` to a real glyph; `Err` if it cannot be read.
+    ///
+    /// Reads the few tables this needs instead of mapping the file: a mapped font that is
+    /// truncated during the scan raises `SIGBUS`, which `catch_unwind` cannot stop.
+    fn probe_char(&self, ch: char) -> std::io::Result<bool> {
         if let Some(data) = self.embedded {
-            return Font::bytes_map_char_at(data, self.index, ch);
+            return Ok(Font::bytes_map_char_at(data, self.index, ch));
         }
-        let Ok(file) = fs::File::open(&self.path) else {
-            return false;
-        };
-        // SAFETY: read-only private mapping of an installed font, dropped before returning.
-        let mapped = unsafe { memmap2::Mmap::map(&file) };
-        mapped.is_ok_and(|data| Font::bytes_map_char_at(&data, self.index, ch))
+        Font::reader_maps_char_at(&mut fs::File::open(&self.path)?, self.index, ch)
+    }
+
+    fn maps_char(&self, ch: char) -> bool {
+        self.probe_char(ch).unwrap_or(false)
+    }
+
+    fn probe_cjk(&self) -> std::io::Result<bool> {
+        self.probe_char('中')
     }
 
     fn covers_cjk(&self) -> bool {
-        self.maps_char('中')
+        self.probe_cjk().unwrap_or(false)
     }
+}
+
+/// Metadata that changes when a font file is replaced, rewritten or made readable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FontStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FontStamp {
+    fn read(path: &str) -> Option<Self> {
+        let m = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            size: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+type FontMisses = std::collections::BTreeMap<String, FontStamp>;
+
+/// Scanned font files known not to cover CJK, so that a machine without a Chinese font does
+/// not open and parse every installed font again each time a font is selected.
+static FONTS_WITHOUT_CJK: Mutex<FontMisses> = Mutex::new(FontMisses::new());
+
+fn lock_font_misses(misses: &Mutex<FontMisses>) -> std::sync::MutexGuard<'_, FontMisses> {
+    misses.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// First of `scanned` for which `probe` finds CJK coverage, skipping the files in `misses`
+/// that have not changed since. A file that could not be read is probed again next time.
+fn first_cjk_font(
+    scanned: &[String],
+    misses: &Mutex<FontMisses>,
+    probe: impl Fn(&FontSource) -> std::io::Result<bool>,
+) -> Option<FontSource> {
+    // One full scan: five roots of at most 4096 entries each.
+    const MAX_MISSES: usize = 5 * 4096;
+    scanned.iter().find_map(|path| {
+        // Taken before probing: a file still being written then differs on the next call.
+        let stamp = FontStamp::read(path)?;
+        if lock_font_misses(misses).get(path) == Some(&stamp) {
+            return None;
+        }
+        let source = FontSource::file(path.clone())?;
+        match probe(&source) {
+            Ok(true) => return Some(source),
+            Ok(false) => {
+                let mut known = lock_font_misses(misses);
+                if known.len() >= MAX_MISSES {
+                    known.clear();
+                }
+                known.insert(path.clone(), stamp);
+            }
+            Err(_) => {}
+        }
+        None
+    })
 }
 
 pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, u32, String)> {
@@ -697,9 +772,7 @@ fn select_fallback_font_source(
     latin_paths: &[&str],
 ) -> Option<(FontSource, &'static str)> {
     let scanned = discover_fonts_in_dirs(roots);
-    if let Some(source) =
-        scanned.iter().cloned().filter_map(FontSource::file).find(FontSource::covers_cjk)
-    {
+    if let Some(source) = first_cjk_font(&scanned, &FONTS_WITHOUT_CJK, FontSource::probe_cjk) {
         return Some((source, "scanned"));
     }
     #[cfg(feature = "embedded-cjk-font")]
@@ -1370,7 +1443,7 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
     {
         return None;
     }
-    if cad_kernel::domain_lexicons_disabled() {
+    if crate::domain_lexicons_disabled() {
         return None;
     }
     crate::ensure_domain_hooks_registered();
@@ -1422,6 +1495,7 @@ pub(crate) struct TextPlacement<'a> {
     pub(crate) underlined: bool,
     pub(crate) primary_font: &'a str,
     pub(crate) big_font: &'a str,
+    pub(crate) alpha: u8,
 }
 
 impl<'a> TextPlacement<'a> {
@@ -1438,6 +1512,7 @@ impl<'a> TextPlacement<'a> {
             underlined: pt.underlined,
             primary_font: pt.primary_font.as_str(),
             big_font: pt.big_font.as_str(),
+            alpha: 255,
         }
     }
 }
@@ -2231,23 +2306,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         clip_mask: Option<&Mask>,
         clip_rect_opt: Option<(f32, f32, f32, f32)>,
     ) {
-        let TextPlacement {
-            text,
-            anchor_world: [wx, wy],
-            height_world,
-            rot_rad,
-            width_factor,
-            align_x,
-            align_y,
-            underlined,
-            ..
-        } = *placement;
-        let Some(font) = self.font else {
-            return;
-        };
-        if text.is_empty() {
-            return;
-        }
+        let TextPlacement { text, anchor_world: [wx, wy], height_world, rot_rad, width_factor, align_x, align_y, underlined, alpha: text_alpha, .. } = *placement;
+        let Some(font) = self.font else { return; };
+        if text.is_empty() || text_alpha == 0 { return; }
         let px_h = (height_world.abs() * self.proj.px_scale() * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < self.min_text_px_h {
             let est_w = height_world.abs()
@@ -2375,7 +2436,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                             };
                             let ix = sx.round() as i32;
                             let iy = sy.round() as i32;
-                            let a = ((cov as u32) * 215) / 255;
+                            let a = ((cov as u32) * 215 * (text_alpha as u32)) / (255 * 255);
                             for &(dx, dy) in &[
                                 (-1, 0),
                                 (1, 0),
@@ -2464,7 +2525,8 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                                 continue;
                             }
                             let idx = (iy as usize) * stride + (ix as usize) * 4;
-                            let sa = eff_cov;
+                            let sa = (eff_cov * (text_alpha as u32) + 127) / 255;
+                            if sa == 0 { continue; }
                             let inv = 255 - sa;
                             if transparent_bg {
                                 // Porter-Duff SourceOver in premultiplied RGBA (transparent-tile safe)
@@ -2520,7 +2582,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             pb.line_to(sx1, sy1);
             if let Some(p) = pb.finish() {
                 let mut paint = Paint::default();
-                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
+                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, text_alpha));
                 paint.anti_alias = true;
                 let st = Stroke {
                     width: (px_h * 0.075).clamp(0.75, 2.2),
@@ -2585,8 +2647,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             underlined,
             primary_font,
             big_font,
+            alpha: text_alpha,
         } = *placement;
-        if text.is_empty() {
+        if text.is_empty() || text_alpha == 0 {
             return;
         }
         let h_abs = height_world.abs();
@@ -2614,7 +2677,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 let sr = rot_rad.sin();
                 let shx_style = StrokeStyle {
                     rgb,
-                    alpha: 255,
+                    alpha: text_alpha,
                     width: self.shx_stroke_mul,
                     dash: None,
                     force_butt_cap: false,
@@ -2872,7 +2935,8 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             }
             RichPrimitive::PositionedText(pt_data) => {
                 let rgb = self.lut.resolve_resolved(style.color);
-                let placement = TextPlacement::from_rich(pt_data.as_ref());
+                let mut placement = TextPlacement::from_rich(pt_data.as_ref());
+                placement.alpha = style.alpha;
                 self.draw_text_with_shx(&placement, rgb, clip_mask, clip_rect_opt);
             }
         }
@@ -2920,7 +2984,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 max_text_px_h: 112.0,
                 shx_stroke_mul: 0.72,
                 transparent_bg: false,
-                respect_stroke_alpha: false,
+                respect_stroke_alpha: true,
                 label_occ,
                 halo_rgb,
                 scratch_mask: None,
@@ -3081,10 +3145,12 @@ impl RasterEmitter<'_, '_> {
     pub(crate) fn emit_ttf_text(
         &mut self,
         pt_data: &crate::rich_ir::PositionedTextData,
-        rgb: (u8, u8, u8),
+        paint: ((u8, u8, u8), u8),
         clip_id: Option<u32>,
     ) {
-        let placement = TextPlacement::from_rich(pt_data);
+        let (rgb, alpha) = paint;
+        let mut placement = TextPlacement::from_rich(pt_data);
+        placement.alpha = alpha;
         if let Some(id) = clip_id {
             let idx = self.resolve_clip_idx(id);
             match &self.clip_lru[idx].1 {
@@ -3164,6 +3230,7 @@ impl RasterEmitter<'_, '_> {
                     underlined: false,
                     primary_font: "",
                     big_font: "",
+                    alpha: 255,
                 },
                 (25, 70, 140),
                 None,
@@ -3182,6 +3249,7 @@ impl RasterEmitter<'_, '_> {
                     underlined: false,
                     primary_font: "",
                     big_font: "",
+                    alpha: 255,
                 },
                 (25, 70, 140),
                 None,
@@ -3206,6 +3274,7 @@ impl RasterEmitter<'_, '_> {
                         underlined: false,
                         primary_font: "",
                         big_font: "",
+                        alpha: 255,
                     },
                     (25, 70, 140),
                     None,
@@ -3252,9 +3321,13 @@ pub(crate) fn compute_text_greeking_bar(
     }
     let bar_w_px = cap_px.clamp(0.55, 1.5) as f32;
     let area_ratio = (cap_px / f64::from(bar_w_px)).min(1.0);
-    let alpha = (AVG_GLYPH_INK_DENSITY * area_ratio * 255.0)
+    let base_alpha = (AVG_GLYPH_INK_DENSITY * area_ratio * 255.0)
         .round()
-        .clamp(16.0, 140.0) as u8;
+        .clamp(16.0, 140.0);
+    if placement.alpha == 0 {
+        return None;
+    }
+    let alpha = ((base_alpha * f64::from(placement.alpha)) / 255.0).round() as u8;
     let dx = -total_w_world * f64::from(placement.align_x);
     let y_mid = h_abs * (0.5 - f64::from(placement.align_y));
     let (sr, cr) = placement.rot_rad.sin_cos();
@@ -3823,7 +3896,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
 }
 
 /// SHX registry for a render of `path`: explicit `--shx-dir`, then SHX fonts bundled beside
-/// the drawing (same discovery as `inspect`/`query`), then `CADPEEK_SHX_DIR` and standard dirs.
+/// the drawing (same discovery as `inspect`/`query`), then the configured SHX directories and standard dirs.
 fn shx_registry_for_render(
     shx_dir: Option<&str>,
     path: &Path,
@@ -3845,6 +3918,32 @@ fn composite_3d_layer(
     let out = crate::render_3d_zbuf::composite_3d_solids_zbuf(doc, raw_layout, vp, theme_mode, pixmap)?;
     let handles = (!out.shaded_handles.is_empty()).then_some(out.shaded_handles);
     Ok((out.tris, handles))
+}
+
+/// Fail fast before any rendering or image write: an output path that must be refused aborts
+/// the whole command up front, otherwise the caller loses the pre-existing image at `out` even
+/// though the command reports an error.
+fn check_scene_outputs(
+    source: &Path,
+    out: &str,
+    labels_path: Option<&str>,
+    allow_labels_overwrite: bool,
+) -> Result<(), crate::CadError> {
+    crate::writeback::refuse_source_overwrite(&[source], Path::new(out))?;
+    let Some(lp) = labels_path else {
+        return Ok(());
+    };
+    // The image and the labels export cannot share one path: whichever is
+    // written second destroys the first, so reject the combination before
+    // either write happens.
+    if paths_refer_to_same_target(Path::new(lp), Path::new(out)) {
+        return Err(crate::CadError::invalid_args(format!(
+            "InvalidArgs: InvalidArgument: labels_json path {lp} must differ from the image output path"
+        )));
+    }
+    crate::writeback::refuse_source_overwrite(&[source], Path::new(lp))?;
+    crate::svg_labels::check_labels_out_writable(Path::new(lp), allow_labels_overwrite)?;
+    Ok(())
 }
 
 /// Unified raster scene renderer (with optional synchronized label sidecar export).
@@ -3876,22 +3975,8 @@ pub fn render_scene(
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
         }
     }
-    // Fail fast before any rendering or image write: a labels output path that
-    // would be refused at export time must abort the whole command up front,
-    // otherwise the caller loses the pre-existing image at `out_path_str` even
-    // though the command reports an error.
-    if let Some(lp) = labels_path {
-        // The image and the labels export cannot share one path: whichever is
-        // written second destroys the first, so reject the combination before
-        // either write happens.
-        if paths_refer_to_same_target(Path::new(lp), Path::new(out_path_str)) {
-            return Err(format!(
-                "InvalidArgs: InvalidArgument: labels_json path {lp} must differ from the image output path"
-            ));
-        }
-        crate::svg_labels::check_labels_out_writable(Path::new(lp), allow_labels_overwrite)?;
-    }
     let path = Path::new(path_str);
+    check_scene_outputs(path, out_path_str, labels_path, allow_labels_overwrite)?;
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
     let scene_bbox = if let Some(b) = bbox_override {
@@ -4614,6 +4699,153 @@ mod tests {
         assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(hinted.as_str()));
     }
 
+    /// A TrueType collection holding `fonts` one after another.
+    fn font_collection(fonts: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"ttcf\0\x01\0\0".to_vec();
+        out.extend((fonts.len() as u32).to_be_bytes());
+        let mut base = (12 + 4 * fonts.len()) as u32;
+        for font in fonts {
+            out.extend(base.to_be_bytes());
+            base += font.len() as u32;
+        }
+        for font in fonts {
+            let base = out.len() as u32;
+            let mut font = font.clone();
+            let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+            for record in font[12..12 + 16 * tables].chunks_exact_mut(16) {
+                let offset = u32::from_be_bytes(record[8..12].try_into().unwrap());
+                record[8..12].copy_from_slice(&(base + offset).to_be_bytes());
+            }
+            out.extend(font);
+        }
+        out
+    }
+
+    #[test]
+    fn reading_a_font_in_parts_answers_like_reading_it_whole() {
+        let single = minimal_font('中');
+        let collection = font_collection(&[minimal_font('A'), minimal_font('中')]);
+        let in_parts = |data: &[u8], index, ch| {
+            Font::reader_maps_char_at(&mut std::io::Cursor::new(data), index, ch).unwrap()
+        };
+        assert!(in_parts(&single, 0, '中') && !in_parts(&single, 0, 'A'));
+        assert!(in_parts(&collection, 1, '中') && !in_parts(&collection, 0, '中'));
+        // An index past the last face falls back to the first one.
+        assert!(in_parts(&single, 2, '中') && in_parts(&collection, 2, 'A'));
+
+        // Cut off at any byte, both ways agree and neither fails.
+        for font in [&single, &collection] {
+            for len in 0..=font.len() {
+                for (index, ch) in [(0, 'A'), (0, '中'), (1, '中'), (2, 'A')] {
+                    let data = &font[..len];
+                    let whole = Font::bytes_map_char_at(data, index, ch);
+                    assert_eq!(in_parts(data, index, ch), whole, "{len} bytes, {index}, {ch}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_font_that_shrinks_or_fails_while_it_is_read_is_not_fatal() {
+        use std::io::{Cursor, Error, Read, Result, Seek, SeekFrom};
+        /// Serves `reads` reads, then acts as a truncated file or as a failing disk.
+        struct Unstable {
+            data: Cursor<Vec<u8>>,
+            reads: usize,
+            failure: Option<std::io::ErrorKind>,
+        }
+        impl Read for Unstable {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                if self.reads == 0 {
+                    return self.failure.map_or(Ok(0), |kind| Err(Error::from(kind)));
+                }
+                self.reads -= 1;
+                self.data.read(buf)
+            }
+        }
+        impl Seek for Unstable {
+            fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+                self.data.seek(pos)
+            }
+        }
+        let probe = |reads, failure| {
+            let mut font = Unstable { data: Cursor::new(minimal_font('中')), reads, failure };
+            Font::reader_maps_char_at(&mut font, 0, '中')
+        };
+        assert!(probe(usize::MAX, None).unwrap());
+        for reads in 0..4 {
+            assert!(!probe(reads, None).unwrap());
+            assert!(probe(reads, Some(std::io::ErrorKind::Other)).is_err());
+        }
+    }
+
+    #[test]
+    fn fonts_without_cjk_are_probed_once_until_they_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let latin = write_font(&dir.path().join("latin.ttf"), &minimal_font('A'));
+        let corrupt = write_font(&dir.path().join("corrupt.ttf"), b"not a font");
+        let misses = Mutex::new(FontMisses::new());
+        let probed = Mutex::new(Vec::new());
+        let find = |scanned: &[String]| {
+            let found = first_cjk_font(scanned, &misses, |source| {
+                probed.lock().unwrap().push(source.path.clone());
+                source.probe_cjk()
+            });
+            (found.map(|s| s.path), std::mem::take(&mut *probed.lock().unwrap()))
+        };
+
+        let mut scanned = vec![latin.clone(), corrupt.clone()];
+        assert_eq!(find(&scanned), (None, vec![latin.clone(), corrupt.clone()]));
+        assert_eq!(find(&scanned), (None, vec![]));
+
+        // Overwriting a known file in place does not touch its directory, and must count.
+        write_font(Path::new(&corrupt), &minimal_font('中'));
+        assert_eq!(find(&scanned), (Some(corrupt.clone()), vec![corrupt.clone()]));
+        write_font(Path::new(&corrupt), b"broken again");
+        assert_eq!(find(&scanned), (None, vec![corrupt]));
+
+        // A newly installed font is the only one that needs probing.
+        let added = write_font(&dir.path().join("added.ttf"), &minimal_font('中'));
+        scanned.push(added.clone());
+        assert_eq!(find(&scanned), (Some(added.clone()), vec![added]));
+    }
+
+    #[test]
+    fn a_font_that_could_not_be_read_is_probed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let font = write_font(&dir.path().join("font.ttf"), &minimal_font('中'));
+        let misses = Mutex::new(FontMisses::new());
+        let scanned = [font.clone()];
+        let failed = first_cjk_font(&scanned, &misses, |_| Err(std::io::ErrorKind::Other.into()));
+        assert!(failed.is_none());
+        let found = first_cjk_font(&scanned, &misses, FontSource::probe_cjk);
+        assert_eq!(found.map(|s| s.path), Some(font));
+    }
+
+    #[test]
+    fn a_font_over_the_size_limit_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let resize = |path: &str, len| {
+            fs::File::options().write(true).open(path).unwrap().set_len(len).unwrap();
+        };
+        // The name puts it first, as for the 120 MB collection Source Han Sans ships.
+        let large = write_font(&dir.path().join("SourceHanSans.ttc"), &minimal_font('中'));
+        let usable = write_font(&dir.path().join("other.ttf"), &minimal_font('中'));
+        let roots = [dir.path().to_path_buf()];
+        resize(&large, MAX_FONT_FILE_BYTES + 1);
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(usable.as_str()));
+
+        // Asked for by name: report it and draw with the default font.
+        if let Some((_, default)) = load_font_with_source(None) {
+            let (loaded, warning) = load_font_with_source_checked(Some(&large));
+            assert_eq!(loaded.map(|(_, source)| source), Some(default));
+            assert_eq!(warning, Some(format!("font_unavailable({large})")));
+        }
+
+        resize(&large, MAX_FONT_FILE_BYTES);
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(large.as_str()));
+    }
+
     #[test]
     fn font_scan_prefers_regular_weight() {
         let dir = tempfile::tempdir().unwrap();
@@ -4782,6 +5014,7 @@ mod tests {
             underlined: false,
             primary_font: "",
             big_font: "",
+            alpha: 255,
         };
         // Below 0.15 px cap height -> suppressed completely.
         assert!(compute_text_greeking_bar(&mk(0.10), 10.0, 1.0).is_none());
@@ -4799,5 +5032,78 @@ mod tests {
             compute_text_greeking_bar(&mk(1.10), 20.0, 1.0).expect("greeking bar expected");
         assert!((bar_w2 - 1.10).abs() < 1e-4);
         assert!(alpha2 >= alpha, "taller greeked run must not be fainter than shorter run");
+    }
+
+    #[test]
+    fn full_frame_respects_stroke_alpha_on_tiny_skia_and_vello() {
+        let make_doc = |transparency: acadrust::types::Transparency| {
+            let mut doc = acadrust::CadDocument::new();
+            let mut line = acadrust::entities::Line::from_coords(0.0, 50.0, 0.0, 100.0, 50.0, 0.0);
+            line.common.color = acadrust::types::Color::Rgb { r: 0, g: 0, b: 0 };
+            line.common.transparency = transparency;
+            doc.add_entity(acadrust::EntityType::Line(line)).unwrap();
+            let mut txt = acadrust::entities::Text::with_value(
+                "WATERMARK".to_string(),
+                acadrust::types::Vector3::new(10.0, 10.0, 0.0),
+            )
+            .with_height(15.0);
+            txt.common.color = acadrust::types::Color::Rgb { r: 0, g: 0, b: 0 };
+            txt.common.transparency = transparency;
+            doc.add_entity(acadrust::EntityType::Text(txt)).unwrap();
+            doc
+        };
+        let render_min_luma = |doc: &acadrust::CadDocument, backend: RenderBackend| {
+            let dir = std::env::temp_dir().join(format!(
+                "cadpeek_alpha_{}_{}",
+                std::process::id(),
+                backend.as_str()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dxf = dir.join("in.dxf");
+            let png = dir.join("out.png");
+            acadrust::DxfWriter::new(doc).write_to_file(&dxf).unwrap();
+            let path_s = dxf.to_string_lossy();
+            let out_s = png.to_string_lossy();
+            let (outcome, _) = render_scene(&RenderSceneOpts {
+                path: &path_s,
+                out_path: &out_s,
+                layout: "Model",
+                auto_rotate: false,
+                theme: "light",
+                bbox_override: None,
+                max_px: 200,
+                max_kb: 0,
+                font_path: None,
+                ctb_path: None,
+                coord_grid: false,
+                revcloud_boxes: &[],
+                shx_dir: None,
+                layers: None,
+                labels_path: None,
+                allow_labels_overwrite: false,
+                renderer: backend,
+            })
+            .unwrap();
+            assert!(outcome.ok);
+            let img = image::open(&png).unwrap().to_rgba8();
+            let min_luma = img
+                .pixels()
+                .map(|p| p[0].min(p[1]).min(p[2]))
+                .min()
+                .unwrap_or(255);
+            let _ = std::fs::remove_dir_all(&dir);
+            min_luma
+        };
+        let opaque = make_doc(acadrust::types::Transparency::OPAQUE);
+        let semi = make_doc(acadrust::types::Transparency::Explicit(204));
+        for backend in [RenderBackend::TinySkia, RenderBackend::Vello] {
+            let luma_opaque = render_min_luma(&opaque, backend);
+            let luma_semi = render_min_luma(&semi, backend);
+            assert!(
+                luma_semi > luma_opaque.saturating_add(100),
+                "backend={backend:?}: expected semi-transparent stroke/text to be much lighter than opaque (opaque={luma_opaque}, semi={luma_semi})"
+            );
+        }
     }
 }

@@ -8,6 +8,7 @@ mod fidelity;
 pub(crate) mod inventory;
 mod preflight;
 pub(crate) mod r12;
+mod r12_handles;
 pub(crate) mod references;
 
 pub(crate) use conservation::{
@@ -98,6 +99,25 @@ pub(crate) fn same_target_path(input: &Path, output: &Path) -> bool {
         }
     }
     false
+}
+
+/// Refuse a derived output (preview, GLB, SVG, raster, redline) whose path resolves to a
+/// drawing the request reads, through any spelling, symlink or hard link. Call it before
+/// loading. A missing drawing passes, so the loader still reports `FileNotFound`.
+pub(crate) fn refuse_source_overwrite(
+    sources: &[&Path],
+    output: &Path,
+) -> Result<(), crate::CadError> {
+    if sources
+        .iter()
+        .any(|source| source.exists() && same_target_path(source, output))
+    {
+        return Err(crate::CadError::invalid_args(format!(
+            "OutputExists: refusing to overwrite source drawing {}; choose another output path",
+            output.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Centralized publication gate executed BEFORE atomic target replacement (`persist`).
@@ -211,14 +231,19 @@ impl<'a> WritebackTransaction<'a> {
         write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
-        self.stage_with_writer_budget(write, None, None, verify)
+        let policy = StagePolicy {
+            is_dwg: self.is_dwg,
+            allowed_invalid: None,
+            encode_budget: None,
+            expected: None,
+        };
+        self.stage_with_policy(write, policy, verify)
     }
 
-    fn stage_with_writer_budget(
+    fn stage_with_policy(
         &mut self,
         write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
-        allowed_invalid: Option<&std::collections::HashSet<acadrust::Handle>>,
-        encode_budget: Option<crate::memory_budget::Reservation<'_>>,
+        policy: StagePolicy<'_>,
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
         if let Some(src) = self.source {
@@ -228,11 +253,6 @@ impl<'a> WritebackTransaction<'a> {
                 ));
             }
         }
-        let policy = StagePolicy {
-            is_dwg: self.is_dwg,
-            allowed_invalid,
-            encode_budget,
-        };
         let path = stage_drawing_inner(self.target, policy, write, verify)?;
         self.staged = Some(path);
         Ok(())
@@ -263,7 +283,13 @@ impl<'a> WritebackTransaction<'a> {
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
         let is_dwg = self.is_dwg;
-        self.stage_with_writer_budget(
+        let policy = StagePolicy {
+            is_dwg,
+            allowed_invalid,
+            encode_budget,
+            expected: Some(doc),
+        };
+        self.stage_with_policy(
             |writer| {
                 if is_dwg {
                     DwgWriter::write_to_writer(writer, doc)
@@ -274,8 +300,7 @@ impl<'a> WritebackTransaction<'a> {
                         .map_err(|e| crate::CadError::runtime(format!("DXF writer: {e}")))
                 }
             },
-            allowed_invalid,
-            encode_budget,
+            policy,
             |read| {
                 if is_dwg && doc.dwg_source_version == Some(doc.version) {
                     dwg::verify(doc, read)?;
@@ -291,6 +316,7 @@ impl<'a> WritebackTransaction<'a> {
             self.staged = Some(staged);
         }
         Ok(())
+
     }
 
     pub(crate) fn verify_source_and_abort(mut self) -> Result<(), crate::CadError> {
@@ -449,6 +475,8 @@ struct StagePolicy<'a> {
     is_dwg: bool,
     allowed_invalid: Option<&'a std::collections::HashSet<acadrust::Handle>>,
     encode_budget: Option<crate::memory_budget::Reservation<'a>>,
+    /// Document being written, used to undo handle renumbering in AC1009 readbacks.
+    expected: Option<&'a CadDocument>,
 }
 
 /// Only the immutable cad.open handle may publish an unchanged source snapshot.
@@ -526,9 +554,12 @@ fn stage_drawing_inner(
     drop(policy.encode_budget);
     let path = tmp.into_temp_path();
     {
-        let (reread, probe) = crate::load_cad_doc(&path)
+        let (mut reread, probe) = crate::load_cad_doc(&path)
             .map_err(|e| crate::CadError::runtime(format!("Annotation readback failed: {e}")))?;
         check_readback_invalid_policy(&reread, &probe, policy.allowed_invalid)?;
+        if let (true, Some(expected)) = (policy.is_dwg, policy.expected) {
+            r12_handles::restore_synthesized_handles(expected, &mut reread);
+        }
         verify(&reread)?;
     }
     check_cancelled()?;
@@ -569,6 +600,7 @@ mod tests {
             is_dwg: false,
             allowed_invalid: None,
             encode_budget: Some(encode_budget),
+            expected: None,
         };
         let _staged = stage_drawing_inner(
             &target,

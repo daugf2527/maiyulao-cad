@@ -3563,6 +3563,17 @@ pub fn diff_impl_opts(
     )
 }
 
+/// The redline is drawn on drawing B, so its writers only know B. A is an input too.
+fn check_redline_outputs(
+    inputs: &[&Path],
+    outputs: [Option<&str>; 2],
+) -> Result<(), crate::CadError> {
+    for out in outputs.into_iter().flatten() {
+        crate::writeback::refuse_source_overwrite(inputs, Path::new(out))?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn diff_impl_opts_with_theme(
     path_a: &str,
@@ -3577,8 +3588,8 @@ pub fn diff_impl_opts_with_theme(
 ) -> Result<DiffOutcome, String> {
     let tol_opt = crate::error_classify::validate_finite_nonneg("--tol", tol_opt)?;
     crate::error_classify::validate_theme(theme)?;
-    let pa_path = Path::new(path_a);
-    let pb_path = Path::new(path_b);
+    let (pa_path, pb_path) = (Path::new(path_a), Path::new(path_b));
+    check_redline_outputs(&[pa_path, pb_path], [redline_pdf, redline_jpg])?;
     let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
     let doc_a_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_a.file_size_bytes, &doc_a);
     let _diff_doc_a_guard = crate::memory_budget::reserve("diff primary drawing", doc_a_bytes)?;

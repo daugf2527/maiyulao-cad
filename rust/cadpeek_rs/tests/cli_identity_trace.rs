@@ -1074,10 +1074,11 @@ fn hidden_render_commands_derive_identity_once() {
     }
 }
 
-/// 不动点：合成闭包的 CLI --json 结果与 MCP cad_render 结果（PNG、SVG、PDF、GLB 四种输出）、隐藏的旧子命令
+/// 不动点：合成闭包的 CLI --json 结果与 MCP cad_render 结果（PNG、SVG、PDF 三种成功输出）、隐藏的旧子命令
 /// crop 的 CLI 结果，以及公开样本上 --source 高亮渲染的 CLI 与 MCP 结果，各复制一份后以响应自身的 doc_id
 /// 再调用一次 attach_agent_fields，序列化逐字节不变，且 doc_id 紧跟 ok；合成闭包各输出的 doc_id 都等于
-/// query 的 doc_id，--source 结果的 doc_id 等于测试内独立计算的文件内容 token
+/// query 的 doc_id，--source 结果的 doc_id 等于测试内独立计算的文件内容 token。
+/// 该 2D-only 闭包的 GLB 导出另行断言为显式错误（#243 P0-3）。
 #[test]
 fn render_attach_is_final() {
     let tmp = hermetic_tempdir();
@@ -1087,7 +1088,7 @@ fn render_attach_is_final() {
     let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
     session.initialize();
     let mut ids = 1u64..;
-    for ext in ["png", "svg", "pdf", "glb"] {
+    for ext in ["png", "svg", "pdf"] {
         let cli_out = tmp.path().join(format!("cli.{ext}"));
         let mcp_out = tmp.path().join(format!("mcp.{ext}"));
         let cli = cli_json(&render_cli_args(file, path_str(&cli_out)), true);
@@ -1099,6 +1100,32 @@ fn render_attach_is_final() {
             assert_eq!(resp["doc_id"], query_id.as_str(), "{tag}: doc_id != query doc_id");
         }
     }
+    // 2D-only 闭包：GLB 导出必须显式失败，CLI --json 与 MCP 均给出标准 error_code 且不写空文件
+    let cli_glb = tmp.path().join("cli.glb");
+    let mcp_glb = tmp.path().join("mcp.glb");
+    let cli = cli_json(&render_cli_args(file, path_str(&cli_glb)), false);
+    assert_eq!(cli["ok"], false, "cli glb: {cli}");
+    assert_eq!(cli["error_code"], "INVALID_ARGS", "cli glb: {cli}");
+    assert!(
+        cli["message"].as_str().is_some_and(|m| m.contains("EmptyGlbExport")),
+        "cli glb: {cli}"
+    );
+    assert!(!cli_glb.exists(), "empty GLB must not be written");
+    let id = ids.next().expect("request id");
+    let text = session.tool_text(
+        id,
+        "cad_render",
+        json!({"file": file, "out": path_str(&mcp_glb)}),
+        true,
+    );
+    let inner: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(inner["ok"], false, "mcp glb: {inner}");
+    assert_eq!(inner["error_code"], "INVALID_ARGS", "mcp glb: {inner}");
+    assert!(
+        inner["message"].as_str().is_some_and(|m| m.contains("EmptyGlbExport")),
+        "mcp glb: {inner}"
+    );
+    assert!(!mcp_glb.exists(), "empty GLB must not be written by MCP");
     // 旧子命令 crop 不带规则包上下文，走写入 doc_id 的另一个出口（与 render 一样在请求作用域内，槽位优先）
     let legacy_out = tmp.path().join("legacy.jpg");
     let legacy = cli_json(&["crop", file, "-o", path_str(&legacy_out), "--json"], true);

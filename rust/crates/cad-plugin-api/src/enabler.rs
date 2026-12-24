@@ -137,6 +137,12 @@ pub struct CustomEntityRawView {
     /// by the host object; paper entities annotate at scale 1.
     #[serde(default)]
     pub entity_mode: Option<u8>,
+    /// Source DWG format version (e.g. `"AC1027"`) when `raw_bytes` comes from a DWG record.
+    #[serde(default)]
+    pub dwg_source_version: Option<String>,
+    /// Bit offset of the entity's handle stream inside `raw_bytes`, used for DWG record framing.
+    #[serde(default)]
+    pub dwg_handle_bits: i64,
 }
 
 /// Standardized domain-agnostic key in [`EnablerOutput::semantic_props`] used by

@@ -682,3 +682,61 @@ fn cli_and_mcp_parity_on_measure_symbols_and_legend_exclusion() {
         "evidence handles must be populated"
     );
 }
+
+/// A 100 x 100 square in Model and, on request, a 20 x 10 border in the paper layout.
+fn write_area_fixture(path: &Path, with_paper_border: bool) {
+    use acadrust::entities::{LwPolyline, LwVertex};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector2};
+
+    let rect = |w: f64, h: f64| {
+        let mut poly = LwPolyline::new();
+        poly.is_closed = true;
+        poly.vertices = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+            .map(|(x, y)| LwVertex::new(Vector2::new(x, y)))
+            .to_vec();
+        EntityType::LwPolyline(poly)
+    };
+    let mut doc = CadDocument::new();
+    doc.add_entity(rect(100.0, 100.0)).expect("model square");
+    if with_paper_border {
+        doc.add_paper_space_entity(rect(20.0, 10.0)).expect("paper border");
+    }
+    DxfWriter::new(&doc).write_to_file(path).expect("write fixture");
+}
+
+#[test]
+fn audit_all_layouts_does_not_add_paper_area_to_a_model_area_rule() {
+    let tmp = hermetic_tempdir();
+    let rules = tmp.path().join("limits.toml");
+    std::fs::write(
+        &rules,
+        "[[compliance_rules]]\nid = \"AREA\"\ntarget = \"total_net_area_cad\"\nmin = 10100.0\n",
+    )
+    .expect("write rules");
+    let rules = rules.to_str().unwrap();
+
+    for (name, with_paper, layout, status, observed) in [
+        // 10,000 is below the limit. Adding the 200 of the paper border would pass it.
+        ("mixed.dxf", true, "Model", "violated", json!(10000.0)),
+        ("mixed.dxf", true, "all", "pending_domain_metrics", Value::Null),
+        ("model.dxf", false, "all", "violated", json!(10000.0)),
+    ] {
+        let file = tmp.path().join(name);
+        write_area_fixture(&file, with_paper);
+        let file = file.to_str().unwrap();
+        let (rc, cli) =
+            run_cli_json(&["audit", file, "--layout", layout, "--standards", rules, "--json"]);
+        assert_eq!(rc, 0, "{name} {layout}: {cli}");
+        let (err, mcp) = run_mcp_tool(
+            "cad_audit",
+            json!({ "file": file, "layout": layout, "standards": rules }),
+            tmp.path(),
+        );
+        assert!(!err, "{name} {layout}: {mcp}");
+        for body in [&cli, &mcp] {
+            let rule = &body["standards_audit"]["compliance_rule_results"][0];
+            assert_eq!(rule["status"], status, "{name} {layout}: {rule}");
+            assert_eq!(rule["observed_number"], observed, "{name} {layout}: {rule}");
+        }
+    }
+}

@@ -277,7 +277,7 @@ CRITICAL RULES FOR AI AGENTS:
   * Always check `needs_oda_fallback` in `inspect --json`: if true (3D ACIS solid or proprietary
     custom objects), inform the user that full 3D/proprietary geometry requires AutoCAD/ODA.
   * For VLM context efficiency, keep --max-kb <= 100 and --max-px <= 1200.
-  * Set CADPEEK_SHX_DIR or pass --shx-dir <DIR> to enable native AutoCAD .shx vector fonts.
+  * Set MAIYULAO_SHX_DIR (alias CADPEEK_SHX_DIR) or pass --shx-dir <DIR> to enable native AutoCAD .shx vector fonts.
   * Run `maiyulao-cad schema` or `maiyulao-cad <SUBCOMMAND> --help` for exact flags and JSON fields.";
 
 #[derive(Parser)]
@@ -594,7 +594,7 @@ struct RenderArgs {
     /// Optional explicit TTF/TTC/OTF CJK font file path
     #[arg(long)]
     font: Option<String>,
-    /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
+    /// Directory containing AutoCAD .shx fonts (overrides/augments MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR)
     #[arg(long)]
     shx_dir: Option<String>,
     /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
@@ -671,7 +671,7 @@ struct CropArgs {
     /// Auto-detect all drawing frames and export one clean JPEG per frame into -o dir
     #[arg(long)]
     split_frames: bool,
-    /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
+    /// Directory containing AutoCAD .shx fonts (overrides/augments MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR)
     #[arg(long)]
     shx_dir: Option<String>,
     /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
@@ -2014,16 +2014,18 @@ fn build_doctor_fonts_json() -> Value {
         }),
         None => Value::Null,
     };
+    // Unset keeps reporting the original variable name (doctor JSON compatibility).
+    let (env_var, env_value) = shx_env.map_or(("CADPEEK_SHX_DIR", None), |(name, v)| (name, Some(v)));
     serde_json::json!({
         "shx": {
-            "env_var": "CADPEEK_SHX_DIR",
-            "env_value": shx_env,
+            "env_var": env_var,
+            "env_value": env_value,
             "search_dirs": search_dirs,
             "shx_files_found": shx_found,
             "drawing_dir_note": "Some commands also look for .shx files in the drawing directory and its fonts/ and shx/ subdirectories; doctor does not list those per-drawing directories",
         },
         "ttf": ttf,
-        "setup_hint": "maiyulao-cad does not bundle or download SHX fonts; copy licensed .shx files into one of the search directories, or pass --shx-dir <dir> / set CADPEEK_SHX_DIR. For CJK text pass --font <path> or set MAIYULAO_CAD_FONT.",
+        "setup_hint": "maiyulao-cad does not bundle or download SHX fonts; copy licensed .shx files into one of the search directories, or pass --shx-dir <dir> / set MAIYULAO_SHX_DIR (alias CADPEEK_SHX_DIR). For CJK text pass --font <path> or set MAIYULAO_CAD_FONT.",
     })
 }
 
@@ -2049,7 +2051,8 @@ fn print_doctor_font_lines(obj: &Value) {
         })
         .collect();
     println!(
-        "SHX dirs    : CADPEEK_SHX_DIR={}; {}",
+        "SHX dirs    : {}={}; {}",
+        text(&shx["env_var"]),
         shx["env_value"].as_str().unwrap_or("(not set)"),
         dirs.join("; ")
     );
@@ -2222,18 +2225,7 @@ fn execute_catalog_search_cmd(
     Ok(())
 }
 
-fn execute_instances_cmd_paged(
-    file: &str,
-    layout: &str,
-    no_rotate: bool,
-    block: Option<&str>,
-    bb: Option<[f64; 4]>,
-    layers: &[String],
-    offset: usize,
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    let page = QueryPage::load(file, layout, !no_rotate, bb, layers, &[], block, None, true, offset, limit)?;
+fn print_instances_page(page: &QueryPage<'_>, json: bool) -> Result<(), String> {
     let res = page.instances()?;
     if json {
         print_json_pretty(&res)?;
@@ -2272,7 +2264,8 @@ fn execute_instances_cmd(
     limit: usize,
     json: bool,
 ) -> Result<(), String> {
-    execute_instances_cmd_paged(file, layout, no_rotate, block, bb, layers, 0, limit, json)
+    let page = QueryPage::load(file, layout, !no_rotate, bb, layers, &[], block, None, true, 0, limit)?;
+    print_instances_page(&page, json)
 }
 
 fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError> {
@@ -3408,15 +3401,15 @@ fn run() -> Result<(), CadError> {
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                 let layers = parse_csv_list(&layer);
                 if instances {
+                    let page = QueryPage::load_with_opts(
+                        &file, &layout, !no_rotate,
+                        &_rust_core::scene_ir::SceneQueryFilter {
+                            bbox: bb, layers: &layers, etypes: &[], block_name: block.as_deref(),
+                            text_filter: None, include_occluded: false, include_hidden_layers: include_hidden,
+                        },
+                        _rust_core::scene_ir::PageCursor::new(offset, limit), true,
+                    )?;
                     if json {
-                        let page = QueryPage::load_with_opts(
-                            &file, &layout, !no_rotate,
-                            &_rust_core::scene_ir::SceneQueryFilter {
-                                bbox: bb, layers: &layers, etypes: &[], block_name: block.as_deref(),
-                                text_filter: None, include_occluded: false, include_hidden_layers: include_hidden,
-                            },
-                            _rust_core::scene_ir::PageCursor::new(offset, limit), true,
-                        )?;
                         let res = page.instances()?;
                         let blocks = if include_blocks {
                             let ref_names: Vec<String> = res
@@ -3445,17 +3438,7 @@ fn run() -> Result<(), CadError> {
                             stream,
                         )?;
                     } else {
-                        execute_instances_cmd_paged(
-                            &file,
-                            &layout,
-                            no_rotate,
-                            block.as_deref(),
-                            bb,
-                            &layers,
-                            offset,
-                            limit,
-                            false,
-                        )?;
+                        print_instances_page(&page, false)?;
                         if save_context {
                             rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                         }
@@ -3942,9 +3925,9 @@ fn run() -> Result<(), CadError> {
                         }
                     }
                 } else if instances {
+                    let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
+                        block.as_deref(), None, true, offset, limit)?;
                     if json {
-                        let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
-                            block.as_deref(), None, true, offset, limit)?;
                         let res = page.instances()?;
                         let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
                         let doc_id = _rust_core::request_doc_id_or_derive(&file);
@@ -3962,17 +3945,7 @@ fn run() -> Result<(), CadError> {
                         );
                         print_json_pretty(&env)?;
                     } else {
-                        execute_instances_cmd_paged(
-                            &file,
-                            &norm_layout,
-                            no_rotate,
-                            block.as_deref(),
-                            bb_arr,
-                            &layers,
-                            offset,
-                            limit,
-                            false,
-                        )?;
+                        print_instances_page(&page, false)?;
                         if save_context {
                             rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                         }
@@ -4193,6 +4166,14 @@ fn run() -> Result<(), CadError> {
                         req.chord_tol,
                         None,
                     )?;
+                    if !res.ok {
+                        // Both text and --json modes must exit non-zero with a canonical
+                        // error_code rather than returning ok=false at rc=0.
+                        return Err(CadError::invalid_args(
+                            res.error
+                                .unwrap_or_else(|| "EmptyGlbExport: no 3D geometry".to_string()),
+                        ));
+                    }
                     if args.common.json {
                         print_render_outcome(&res, "auto", req.file, v7_ctx)?;
                     } else {

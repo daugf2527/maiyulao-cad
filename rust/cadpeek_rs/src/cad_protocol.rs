@@ -73,7 +73,7 @@ pub(crate) fn register_titleblock_hooks_with_grid(hooks: TitleBlockDomainHooks, 
 
 #[inline]
 fn registered_tb_hooks() -> Option<&'static (TitleBlockDomainHooks, TbLabelLookup)> {
-    if cad_kernel::domain_lexicons_disabled() {
+    if crate::domain_lexicons_disabled() {
         return None;
     }
     crate::ensure_domain_hooks_registered();
@@ -87,7 +87,7 @@ pub(crate) fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
 
 #[inline]
 pub(crate) fn tb_ablated() -> bool {
-    cad_kernel::domain_lexicons_disabled()
+    crate::domain_lexicons_disabled()
 }
 
 #[inline]
@@ -3702,7 +3702,7 @@ mod tests {
         // NTS / AS SHOWN and JAN..DEC are lexicons, so they must stop
         // matching under `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`; numeric grammars stay on.
         // The switch is cached per process: also run this test once with it on.
-        if !cad_kernel::domain_lexicons_disabled() {
+        if !crate::domain_lexicons_disabled() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "cad_protocol::tests::english_scale_and_month_words_follow_lexicon_ablation"])
                 .env("MAIYULAO_DISABLE_DOMAIN_LEXICONS", "1")

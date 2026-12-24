@@ -30,6 +30,34 @@ fn temp_ws() -> tempfile::TempDir {
     tmp
 }
 
+/// Entities read from a drawing can be added to another one without renaming their fields (#243).
+#[test]
+fn e2e_read_fields_can_be_drawn_again() {
+    let ws = temp_ws();
+    let script = r#"
+        const read = (path) => {
+            const doc = cad.open(path);
+            const line = doc.entities({ type: "LINE" })[0];
+            const text = doc.entities({ type: "TEXT" })[0];
+            return { start: line.start, end: line.end, text: text.text };
+        };
+        const a = new cad.Drawing({ units: "mm" });
+        a.line(10, 20, 120, 50);
+        a.text(10, 60, "NOTE", { height: 5 });
+        a.save("source.dxf");
+        const source = read("source.dxf");
+
+        const b = new cad.Drawing({ units: "mm" });
+        b.add({ type: "line", start: source.start, end: source.end });
+        b.add({ type: "text", at: [10, 60], text: source.text, height: 5 });
+        b.save("redrawn.dxf");
+        return { source: source, redrawn: read("redrawn.dxf") };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("redraw script");
+    assert_eq!(out["result"]["source"]["text"], "NOTE");
+    assert_eq!(out["result"]["redrawn"], out["result"]["source"]);
+}
+
 #[test]
 fn e2e_flange_polar_array_compile_and_verify() {
     let ws = temp_ws();
@@ -141,6 +169,132 @@ fn e2e_frozen_layer_summary_and_include_hidden_288() {
     assert_eq!(out["result"]["all_len"], 2);
     assert_eq!(out["result"]["hidden_row"]["layer_hidden"], true);
     assert_eq!(out["result"]["hidden_row"]["layer_frozen"], true);
+}
+
+#[test]
+fn e2e_summary_bbox_is_null_with_reason_when_nothing_is_visible_373() {
+    let ws = temp_ws();
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN_NOTES");
+    frozen.flags.frozen = true;
+    doc.layers.add(frozen).expect("add frozen layer");
+    let mut hidden = Text::new();
+    hidden.value = "HIDDEN_LABEL".to_owned();
+    hidden.height = 10.0;
+    hidden.common.layer = "FROZEN_NOTES".to_owned();
+    doc.add_entity(EntityType::Text(hidden)).expect("add frozen text");
+    acadrust::DxfWriter::new(&doc)
+        .write_to_file(ws.path().join("all_hidden.dxf"))
+        .expect("write fixture dxf");
+
+    let script = r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.line(0, 0, 100, 50);
+        d.save("visible.dxf");
+        const pick = s => ({ bbox: s.bbox, reason: s.bbox_unavailable_reason });
+        return {
+            hidden: pick(cad.open("all_hidden.dxf").summary()),
+            visible: pick(cad.open("visible.dxf").summary()),
+        };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("summary bbox script");
+    assert_eq!(
+        out["result"],
+        serde_json::json!({
+            "hidden": { "bbox": null, "reason": "missing visible layout extents" },
+            "visible": { "bbox": [0, 0, 100, 50], "reason": null },
+        })
+    );
+}
+
+/// Three inserts of a block with one line on layer "0" and a shorter one on the visible layer
+/// ON: on a layer that is off, nested on that layer, and on a frozen layer. `with_visible`
+/// puts one more in front, on ON.
+fn write_blocks_on_hidden_layers(path: &Path, with_visible: bool) {
+    use acadrust::{
+        entities::{Insert, Line},
+        tables::BlockRecord,
+        Handle,
+    };
+    fn add_block(doc: &mut CadDocument, name: &str) -> Handle {
+        let mut block = BlockRecord::new(name);
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        let handle = block.handle;
+        doc.block_records.add(block).expect("add block");
+        handle
+    }
+    fn insert(name: &str, layer: &str, x: f64, y: f64) -> Insert {
+        let mut insert = Insert::new(name, Vector3::new(x, y, 0.0));
+        insert.common.layer = layer.to_owned();
+        insert
+    }
+
+    let mut doc = CadDocument::new();
+    for name in ["ON", "OFF", "FROZEN"] {
+        let mut layer = Layer::new(name);
+        layer.flags.off = name == "OFF";
+        layer.flags.frozen = name == "FROZEN";
+        doc.layers.add(layer).expect("add layer");
+    }
+    let mark = add_block(&mut doc, "MARK");
+    for (layer, x, y) in [("0", 1000.0, 0.0), ("ON", 10.0, 5.0)] {
+        let mut line = Line::from_points(Vector3::new(0.0, 0.0, 0.0), Vector3::new(x, y, 0.0));
+        line.common.layer = layer.to_owned();
+        line.common.owner_handle = mark;
+        doc.add_entity(EntityType::Line(line)).expect("add block line");
+    }
+    let nest = add_block(&mut doc, "NEST");
+    let mut nested = insert("MARK", "0", 0.0, 0.0);
+    nested.common.owner_handle = nest;
+    doc.add_entity(EntityType::Insert(nested)).expect("add nested insert");
+
+    let visible = with_visible.then(|| insert("MARK", "ON", 2000.0, 0.0));
+    let hidden = [
+        insert("MARK", "OFF", 0.0, 0.0),
+        insert("NEST", "OFF", 0.0, 100.0),
+        insert("MARK", "FROZEN", 5000.0, 5000.0),
+    ];
+    for insert in visible.into_iter().chain(hidden) {
+        doc.add_entity(EntityType::Insert(insert)).expect("add insert");
+    }
+    acadrust::DxfWriter::new(&doc).write_to_file(path).expect("write fixture dxf");
+}
+
+/// `summary()` follows the same layer rules for blocks as `entities()`: a layer that is off
+/// hides what is drawn on it and the layer "0" content that inherits it, not the whole block.
+#[test]
+fn e2e_summary_of_blocks_on_off_and_frozen_layers_373() {
+    let ws = temp_ws();
+    write_blocks_on_hidden_layers(&ws.path().join("hidden.dxf"), false);
+    write_blocks_on_hidden_layers(&ws.path().join("mixed.dxf"), true);
+    let script = r#"
+        const check = path => {
+            const doc = cad.open(path);
+            const s = doc.summary();
+            return {
+                bbox: s.bbox,
+                visible: s.visible_entity_count,
+                listed: doc.entities({ type: "LINE" }).length,
+                hidden: s.hidden_by_layer,
+            };
+        };
+        return { hidden: check("hidden.dxf"), mixed: check("mixed.dxf") };
+    "#;
+    let out = eval_cad_script(script, &opts_in(ws.path())).expect("summary script");
+    let hidden_by_layer = serde_json::json!({ "FROZEN": 1, "OFF": 2, "ON": 1 });
+    assert_eq!(
+        out["result"],
+        serde_json::json!({
+            "hidden": {
+                "bbox": [0, 0, 10, 105], "visible": 2, "listed": 2, "hidden": hidden_by_layer,
+            },
+            "mixed": {
+                "bbox": [0, 0, 3000, 105], "visible": 4, "listed": 4, "hidden": hidden_by_layer,
+            },
+        })
+    );
 }
 
 #[test]

@@ -337,6 +337,55 @@ fn intersect_y(a: [f64; 2], b: [f64; 2], y: f64) -> [f64; 2] {
     [a[0] + t * (b[0] - a[0]), y]
 }
 
+/// Remove consecutive exact duplicate vertices, closing duplicate (`last == first`),
+/// and degenerate zero-area backtrack spurs (`[.., a, b, a, ..]`) from a closed polygon loop.
+pub(crate) fn dedup_closed_polygon(input: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(input.len());
+    for p in input {
+        if pts.last().is_none_or(|prev| prev[0] != p[0] || prev[1] != p[1]) {
+            pts.push(p);
+        }
+    }
+    loop {
+        let mut changed = false;
+        while pts.len() >= 2 && pts[0] == pts[pts.len() - 1] {
+            pts.pop();
+            changed = true;
+        }
+        if pts.len() >= 3 {
+            let n = pts.len();
+            let mut drop_idx: Option<(usize, usize)> = None;
+            for i in 0..n {
+                let prev = pts[(i + n - 1) % n];
+                let next = pts[(i + 1) % n];
+                if prev == next {
+                    drop_idx = Some((i, (i + 1) % n));
+                    break;
+                }
+            }
+            if let Some((a, b)) = drop_idx {
+                let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+                pts.remove(hi);
+                pts.remove(lo);
+                changed = true;
+            }
+        }
+        if !changed || pts.len() < 3 {
+            break;
+        }
+    }
+    let mut deduped: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if deduped.last().is_none_or(|prev| prev[0] != p[0] || prev[1] != p[1]) {
+            deduped.push(p);
+        }
+    }
+    while deduped.len() >= 2 && deduped[0] == deduped[deduped.len() - 1] {
+        deduped.pop();
+    }
+    if deduped.len() >= 3 { deduped } else { Vec::new() }
+}
+
 /// Exact Sutherland–Hodgman clipping of a closed polygon against an axis-aligned rectangle.
 pub(crate) fn clip_polygon_rect(pts: &[[f64; 2]], rect: Rect) -> Vec<[f64; 2]> {
     if pts.len() < 3 {
@@ -346,7 +395,7 @@ pub(crate) fn clip_polygon_rect(pts: &[[f64; 2]], rect: Rect) -> Vec<[f64; 2]> {
     let p = clip_poly_edge(&p, |v| v[0] <= rect.x1, |a, b| intersect_x(a, b, rect.x1));
     let p = clip_poly_edge(&p, |v| v[1] >= rect.y0, |a, b| intersect_y(a, b, rect.y0));
     let p = clip_poly_edge(&p, |v| v[1] <= rect.y1, |a, b| intersect_y(a, b, rect.y1));
-    if p.len() >= 3 { p } else { Vec::new() }
+    dedup_closed_polygon(p)
 }
 
 /// Compute clipped area of the transformed image pixel rectangle `[0, img_w] x [0, img_h]`
@@ -436,6 +485,13 @@ mod tests {
         let poly = clip_polygon_rect(&[[0.0, 0.0], [30.0, 0.0], [30.0, 100.0], [0.0, 100.0]], rect);
         assert_eq!(poly.len(), 4);
         assert!(poly.iter().all(|p| p[0] >= 10.0 - 1e-9 && p[0] <= 30.0 + 1e-9));
+
+        // Vertex lying directly on clip edge must not emit duplicate vertices; degenerate
+        // collinear / backtrack-spur loops must collapse to empty.
+        let on_edge = clip_polygon_rect(&[[0.0, 30.0], [10.0, 30.0], [10.0, 50.0], [0.0, 50.0]], rect);
+        assert!(on_edge.is_empty(), "collinear on-edge sliver must vanish, got {on_edge:?}");
+        let spur = dedup_closed_polygon(vec![[1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [0.0, 1.0]]);
+        assert!(spur.is_empty(), "zero-area backtrack spur must vanish, got {spur:?}");
 
         // Real multi-pixel image (4367x3214, matching `hayro-interpret` pixel-space CTM):
         // shifted so half falls outside [0,0..100,100] -> clipped area must equal 5000 (not ~1e-3!).

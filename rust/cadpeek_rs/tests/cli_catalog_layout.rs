@@ -36,13 +36,17 @@ fn mcp_query(file: &Path, layout: &str) -> (bool, Value) {
 }
 
 fn mcp_query_with_protocol(file: &Path, layout: &str, protocol: &str) -> (bool, Value) {
+    let args = json!({"file": file, "layout": layout, "text": "ONLY",
+                      "offset": 1, "limit": 1});
+    mcp_query_args(args, protocol)
+}
+
+fn mcp_query_args(args: Value, protocol: &str) -> (bool, Value) {
     let init = json!({
         "jsonrpc": "2.0", "id": 0, "method": "initialize",
         "params": {"protocolVersion": protocol, "capabilities": {},
                    "clientInfo": {"name": "catalog-layout-test", "version": "0"}}
     });
-    let args = json!({"file": file, "layout": layout, "text": "ONLY",
-                      "offset": 1, "limit": 1});
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                       "params": {"name": "cad_query", "arguments": args}});
     let mut child = clean_command()
@@ -234,4 +238,80 @@ fn catalog_search_reports_drawings_that_failed_to_index() {
     check_failures(&no_match);
     assert_eq!(no_match["matched_drawings"], 0);
     assert_eq!(no_match["results"], json!([]));
+}
+
+#[test]
+fn capped_index_keeps_coverage_warning_separate_from_search_pagination() {
+    use acadrust::entities::{EntityType, Text};
+    use acadrust::types::Vector3;
+    use acadrust::CadDocument;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join(".git")).unwrap();
+    for (name, label) in [("a.dxf", "ALPHA"), ("b.dxf", "ALPHA"), ("c.dxf", "BETA")] {
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Text(
+            Text::with_value(label.to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(5.0),
+        )).unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&dir.join(name)).unwrap();
+    }
+    let search = |path: &Path, text: &str| {
+        let (out, value) = cli(&["query", path.to_str().unwrap(), "--text", text, "--limit", "1", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let args = json!({"file": path, "text": text, "limit": 1});
+        for protocol in ["2024-11-05", "2025-06-18"] {
+            assert_eq!(mcp_query_args(args.clone(), protocol), (false, value.clone()));
+        }
+        value
+    };
+    let live = search(dir, "BETA");
+    assert_eq!(live["matched_drawings"], 1);
+    assert_eq!(live["degraded"], false);
+    let root = dir.to_str().unwrap();
+    let (built, _) = cli(&["inspect", root, "--max-files", "2", "--json"]);
+    assert!(built.status.success(), "{built:?}");
+    let catalog = dir.join(".cadpeek_catalog");
+    for path in [dir, catalog.as_path()] {
+        for (text, matched, truncated) in [("BETA", 0, false), ("ALPHA", 2, true)] {
+            let result = search(path, text);
+            assert_eq!(result["total_drawings_searched"], 2);
+            assert_eq!(result["matched_drawings"], matched);
+            assert_eq!(result["truncated"], truncated);
+            assert_eq!(result["degraded"], true);
+            assert_eq!(result["degraded_reasons"], json!(["max_files_truncated(limit=2,total=3)"]));
+        }
+    }
+    // Optional legacy metadata is best-effort; a valid manifest and index still work.
+    let header_path = catalog.join("catalog.json");
+    let original = std::fs::read_to_string(&header_path).unwrap();
+    for (invalid, degraded) in [
+        (json!(null), false),
+        (json!("legacy"), false),
+        (json!({}), false),
+        (json!(true), false),
+        (json!(42), false),
+        (json!([42, "max_files_truncated(limit=2,total=3)"]), true),
+    ] {
+        let mut header: Value = serde_json::from_str(&original).unwrap();
+        header["degraded_reasons"] = invalid;
+        std::fs::write(&header_path, serde_json::to_vec(&header).unwrap()).unwrap();
+        let result = search(dir, "ALPHA");
+        assert_eq!(result["matched_drawings"], 2);
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["degraded"], degraded);
+    }
+    std::fs::write(&header_path, original).unwrap();
+
+    // Historical standalone JSONL has no build metadata; never guess coverage.
+    let legacy = tmp.path().join("legacy");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::copy(catalog.join("catalog_search.jsonl"), legacy.join("catalog_search.jsonl")).unwrap();
+    let historical = search(&legacy, "BETA");
+    assert_eq!(historical["matched_drawings"], 0);
+    assert_eq!(historical["degraded"], false);
+    let (rebuilt, _) = cli(&["inspect", root, "--json"]);
+    assert!(rebuilt.status.success(), "{rebuilt:?}");
+    let complete = search(dir, "BETA");
+    assert_eq!(complete["matched_drawings"], 1);
+    assert_eq!(complete["degraded"], false);
 }

@@ -992,8 +992,8 @@ pub fn leaf_entity_bbox_mat4(
         | EntityType::Surface(_)
         | EntityType::Body(_)
         | EntityType::MLine(_) => {
-            let exploded = crate::explode::explode_acis_or_mline(e);
-            if exploded.is_empty() {
+            let exploded = crate::explode::expand_shared(e);
+            if exploded.items.is_empty() {
                 return None;
             }
             let cam = cad_kernel::transform::OrthoCamera3D::top_down();
@@ -1002,7 +1002,7 @@ pub fn leaf_entity_bbox_mat4(
             let mut xmax = f64::NEG_INFINITY;
             let mut ymax = f64::NEG_INFINITY;
             let mut any = false;
-            for sub in &exploded {
+            for sub in &exploded.items {
                 for (pts2d, _) in crate::explode::project_exploded_entity_2d(sub, &cam) {
                     for p in pts2d {
                         if p[0].is_finite() && p[1].is_finite() {

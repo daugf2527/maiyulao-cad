@@ -987,6 +987,7 @@ pub fn decode_document_custom_entities_with_registry(
                         dxf_codes: p.dxf_data.clone(),
                         dim_scale: Some(doc.header.dim_scale),
                         entity_mode: ent.common().entity_mode,
+                        ..Default::default()
                     });
                     sources.push("extended_proxy");
                     map3d_sidecars.push(attached_od);
@@ -1045,6 +1046,8 @@ pub fn decode_document_custom_entities_with_registry(
                     dxf_codes: u.raw_dxf_codes.clone().unwrap_or_default(),
                     dim_scale: Some(doc.header.dim_scale),
                     entity_mode: u.common.entity_mode,
+                    dwg_source_version: u.dwg_source_version.map(|v| v.as_str().to_string()),
+                    dwg_handle_bits: u.dwg_handle_bits,
                 });
                 sources.push("unknown_entity");
                 map3d_sidecars.push(attached_od);

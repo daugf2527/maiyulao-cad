@@ -144,6 +144,30 @@ const f = new Flange({ outerR: 120, boreR: 40, boltCount: 8 });
 }
 
 #[test]
+fn flat_map_reads_each_returned_array_before_the_next_call() {
+    let script = r#"
+const point = [0, 0];
+const reused = [1, 2].flatMap((x) => { point[0] = x; point[1] = x * 10; return point; });
+const nested = [1, 2].flatMap((x) => [[x], x]);
+const scalars = [1, 2].flatMap((x) => x * 2);
+const dropped = [1, 2, 3].flatMap((x) => (x === 2 ? [] : [x]));
+const sparse = [1, , 3];
+let calls = 0;
+const holes = sparse.flatMap((x) => { calls++; return [x, , x]; });
+const args = [7].flatMap(function (x, i, all) { return [x, i, all.length, this.k]; }, { k: "k" });
+({ reused, nested, scalars, dropped, holes, calls, args })
+"#;
+    let out = CadVm::default().eval(script, &mut NoopHost).expect("flatMap script");
+    assert_eq!(out.value["reused"], json!([1, 10, 2, 20]));
+    assert_eq!(out.value["nested"], json!([[1], 1, [2], 2]));
+    assert_eq!(out.value["scalars"], json!([2, 4]));
+    assert_eq!(out.value["dropped"], json!([1, 3]));
+    assert_eq!(out.value["holes"], json!([1, 1, 3, 3]));
+    assert_eq!(out.value["calls"], json!(2));
+    assert_eq!(out.value["args"], json!([7, 0, 1, "k"]));
+}
+
+#[test]
 fn supports_for_of_destructuring_hofs_object_json_regex_and_deterministic_builtins() {
     let vm = CadVm::new(CadVmConfig {
         random_seed: 42,
@@ -751,4 +775,26 @@ fn heap_bomb_and_uncharged_array_growth_trip_heap_limit_fast() {
         )
         .expect("setter fallback must succeed");
     assert_eq!(res4.value, serde_json::json!(3));
+}
+
+#[test]
+fn array_elements_written_after_a_removal_are_visible() {
+    let vm = CadVm::new(CadVmConfig::default());
+    for (script, expected) in [
+        ("const a=[1]; a.pop(); a.push(9); return [a.length, a[0], a.at(0), 0 in a, Object.keys(a)];", json!([1, 9, 9, true, ["0"]])),
+        ("const a=[1,2]; a.shift(); a.push(3); return [a[0], a[1]];", json!([2, 3])),
+        ("const a=[1,2]; a.splice(1,1); a.push(3); return [a[0], a[1]];", json!([1, 3])),
+        ("const a=[1,2,3]; delete a[1]; a.fill(7); return [a[0], a[1], a[2]];", json!([7, 7, 7])),
+        ("const a=[3,1,2]; delete a[0]; a.sort(); return [a[0], a[1], a.length, 2 in a];", json!([1, 2, 3, false])),
+        ("const a=[]; delete a[1]; a.push(4,5); return [a[0], a[1]];", json!([4, 5])),
+        // Depth-first walk: every pop reads the slot that an earlier pop vacated.
+        ("const kids={r:['a','b'],a:['c'],b:[],c:[]}; const stack=['r']; const seen=[]; while(stack.length){ const n=stack.pop(); seen.push(n); for(const k of kids[n]) stack.push(k); } return seen;", json!(["r", "b", "a", "c"])),
+        // `delete` itself still leaves a hole.
+        ("const a=[1,2]; delete a[0]; return [a.length, 0 in a, a[0] === undefined, Object.keys(a)];", json!([2, false, true, ["1"]])),
+    ] {
+        let out = vm
+            .eval(script, &mut NoopHost)
+            .unwrap_or_else(|e| panic!("{script}: {}: {}", e.code, e.message));
+        assert_eq!(out.value, expected, "{script}");
+    }
 }

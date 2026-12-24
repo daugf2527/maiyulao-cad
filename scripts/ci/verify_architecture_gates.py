@@ -11,8 +11,9 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
          unit/dim symbols in `format_units.rs` / `topology.rs` and <=3 CLI help descriptions).
        - 0 vendor class prefixes (`TCH_`, `TIANZHENG`, `AECC_`) in pure kernel modules.
     3. Unified ablation switch: no stray private `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN` bypasses
-       outside `cad_kernel::domain_lexicons_disabled()` (`cad-kernel/src/ablation.rs`), also
-       scanned in `rust/crates/cad-sidecar/src`; the sidecar `project_graph.rs` holds 0 CJK
+       outside the central `RuntimeConfig` (`cad-runtime/src/runtime_config.rs`), which hosts
+       inject into `cad_kernel::domain_lexicons_disabled()`; also scanned in
+       `rust/crates/cad-sidecar/src`; the sidecar `project_graph.rs` holds 0 CJK
        literals and 0 `Regex::new` (lexicons injected from `domains/project_lexicon.rs`).
     4. Release binary size cap: `<= 36.0 MiB` (`37_748_736` bytes; accounts for pure-Rust `hayro-interpret` PDF engine + `vello_cpu` + embedded `cad-vm` JS/TS compiler + `ezpz` 2D constraint solver) when `--check-binary` is passed.
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
@@ -53,6 +54,7 @@ SCENE_IR_CRATE_ROOT = REPO / "rust/crates/cad-scene-ir"
 SCENE_IR_SRC_ROOT = SCENE_IR_CRATE_ROOT / "src"
 CAD_VM_SRC_ROOT = REPO / "rust/crates/cad-vm/src"
 SIDECAR_SRC_ROOT = REPO / "rust/crates/cad-sidecar/src"
+RUNTIME_SRC_ROOT = REPO / "rust/crates/cad-runtime/src"
 SIDECAR_PROJECT_GRAPH = SIDECAR_SRC_ROOT / "project_graph.rs"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
@@ -385,18 +387,18 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
             if '"' in code and VENDOR_RE.search(code):
                 errors.append(f"[KERNEL-VENDOR] {rel}:{ln} hardcodes vendor class token: {code.strip()[:100]}")
 
-    # 3. Single ablation source check (only cad-kernel/src/ablation.rs may read ablation env vars)
+    # 3. Single ablation source check (only cad-runtime/src/runtime_config.rs may name ablation env vars)
     ablation_env_tokens = (
         "MAIYULAO_DISABLE_DOMAIN_LEXICONS",
         "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN",
         "MAIYULAO_NO_TITLEBLOCK_LEXICON",
         "MAIYULAO_DISABLE_PROJECT_CONSISTENCY",
     )
-    for root_dir in (SRC_ROOT, KERNEL_CRATE_ROOT / "src", SCENE_IR_SRC_ROOT, SIDECAR_SRC_ROOT):
+    for root_dir in (SRC_ROOT, KERNEL_CRATE_ROOT / "src", SCENE_IR_SRC_ROOT, SIDECAR_SRC_ROOT, RUNTIME_SRC_ROOT):
         for p in sorted(root_dir.rglob("*.rs")):
             rel = p.relative_to(REPO).as_posix()
             if rel in (
-                "rust/crates/cad-kernel/src/ablation.rs",
+                "rust/crates/cad-runtime/src/runtime_config.rs",
                 "rust/cadpeek_rs/src/lib_tests.rs",
             ):
                 continue
@@ -1215,6 +1217,10 @@ ENV_VAR_RE = re.compile(r"\b(?:std::)?env::(?:var|var_os)\s*\(")
 ENV_CONFIG_BOUNDARY_FILES = {
     "rust/crates/cad-runtime/src/runtime_config.rs",
 }
+# Platform path discovery, not configuration: only these exact variables may be read in these files.
+PLATFORM_PATH_ENV_READS: dict[str, re.Pattern[str]] = {
+    "rust/crates/cad-shx/src/lib.rs": re.compile(r'\b(?:std::)?env::var_os\(\s*"ProgramFiles"\s*\)'),
+}
 ENV_PASSTHROUGH_RE = re.compile(r"\bpub\s+fn\s+(?:var|var_os|var_result|parse_usize|parse_u64)\s*\(")
 CAD_REVIEW_ENV_RE = re.compile(r"\bCAD_REVIEW_[A-Z0-9_]+\b")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
@@ -1236,13 +1242,9 @@ LEGACY_WORKSPACE_UNWRAP_FILES: dict[str, int] = {}
 # Tracking issue #261 (closed: 0 production `thread_local!` blocks across the entire Rust workspace)
 LEGACY_THREAD_LOCAL_FILES: dict[str, int] = {}
 
-# Tracking issues #283 / #282 (L1..L5 centralized into strongly-typed cad-runtime/src/runtime_config.rs;
-# only 3 L0/sidecar crates that sit below/beside cad-runtime remain: 3 files / 5 hits)
-LEGACY_ENV_VAR_FILES: dict[str, int] = {
-    "rust/crates/cad-kernel/src/ablation.rs": 1,
-    "rust/crates/cad-shx/src/lib.rs": 3,
-    "rust/crates/cad-sidecar/src/stroke_ocr.rs": 1,
-}
+# Tracking issues #283 / #282 (closed: 0 files / 0 hits; crates below cad-runtime get RuntimeConfig
+# values injected by the host, platform path discovery is listed in PLATFORM_PATH_ENV_READS)
+LEGACY_ENV_VAR_FILES: dict[str, int] = {}
 
 # Tracking issue #276 (closed: 0 files / 0 hits across the entire Rust workspace)
 LEGACY_NAN_SORT_FILES: dict[str, int] = {}
@@ -1322,7 +1324,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/domains/project_consistency.rs", "check_with_coverage"): 232,
     ("rust/cadpeek_rs/src/domains/project_lexicon.rs", "extract_schedule_definitions"): 178,
     ("rust/cadpeek_rs/src/domains/room_reconcile.rs", "reconcile_rooms_with_pack"): 476,
-    ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_binary_tarch_fields"): 504,
     ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_entity"): 220,
     ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_tarch_entities"): 157,
     ("rust/cadpeek_rs/src/domains/titleblock.rs", "classify_attrib_slot_lexicon"): 238,
@@ -1618,6 +1619,9 @@ def check_centralized_env_config(
             continue
         if "env::var" not in blob:
             continue
+        platform_read = PLATFORM_PATH_ENV_READS.get(rel)
+        if platform_read:
+            blob = platform_read.sub("", blob)
         c = len(ENV_VAR_RE.findall(blob))
         if c:
             counts[rel] = c

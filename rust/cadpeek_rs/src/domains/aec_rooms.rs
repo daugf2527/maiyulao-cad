@@ -161,7 +161,7 @@ fn is_room_name_candidate(s: &str) -> i32 {
         return -4;
     }
     // Ablatable architectural room keyword boost (Tier 4)
-    if !cad_kernel::domain_lexicons_disabled() {
+    if !crate::domain_lexicons_disabled() {
         let cn_keys = [
             "卧", "客厅", "起居", "餐厅", "厨房", "厨", "卫", "浴", "阳台", "书房", "储藏", "玄关",
             "过道", "走道", "走廊", "门厅", "大堂", "办公", "会议", "电梯", "楼梯", "机房", "配电",

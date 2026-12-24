@@ -80,15 +80,24 @@ const snap = {
     return __withSnapOpts({ snap: "quadrant", of: __refId(target), index: index }, opts);
   },
   tangent: function (target, baseOrOpts, opts) {
-    const o = Array.isArray(baseOrOpts) ? Object.assign({}, opts || {}, { base: baseOrOpts }) : baseOrOpts;
+    const o =
+      Array.isArray(baseOrOpts) || __isSnapExpr(baseOrOpts)
+        ? Object.assign({}, opts || {}, { base: baseOrOpts })
+        : baseOrOpts;
     return __withSnapOpts({ snap: "tangent", of: __refId(target) }, o);
   },
   perpendicular: function (target, baseOrOpts, opts) {
-    const o = Array.isArray(baseOrOpts) ? Object.assign({}, opts || {}, { base: baseOrOpts }) : baseOrOpts;
+    const o =
+      Array.isArray(baseOrOpts) || __isSnapExpr(baseOrOpts)
+        ? Object.assign({}, opts || {}, { base: baseOrOpts })
+        : baseOrOpts;
     return __withSnapOpts({ snap: "perpendicular", of: __refId(target) }, o);
   },
   nearest: function (target, near, opts) {
-    return __withSnapOpts({ snap: "nearest", of: __refId(target), near: near }, opts);
+    return __withSnapOpts(
+      { snap: "nearest", of: __refId(target), near: __checkPt(near, "snap.near") },
+      opts
+    );
   },
   vertex: function (target, index, opts) {
     return __withSnapOpts({ snap: "vertex", of: __refId(target), index: index }, opts);
@@ -485,7 +494,7 @@ class Drawing {
     let fromPt;
     let toPt;
     let o;
-    if (Array.isArray(x1)) {
+    if (Array.isArray(x1) || __isSnapExpr(x1)) {
       fromPt = __checkPt(x1, "line.from");
       toPt = __checkPt(y1, "line.to");
       o = x2;
@@ -506,7 +515,7 @@ class Drawing {
     let center;
     let radius;
     let o;
-    if (Array.isArray(cx)) {
+    if (Array.isArray(cx) || __isSnapExpr(cx)) {
       center = __checkPt(cx, "circle.center");
       radius = __checkPos(cy, "circle.radius");
       o = r;
@@ -529,7 +538,7 @@ class Drawing {
     let sDeg;
     let eDeg;
     let o;
-    if (Array.isArray(cx)) {
+    if (Array.isArray(cx) || __isSnapExpr(cx)) {
       center = __checkPt(cx, "arc.center");
       radius = __checkPos(cy, "arc.radius");
       sDeg = r;
@@ -860,7 +869,10 @@ class Drawing {
       if (e.type === "line") {
         this.line(e.from[0], e.from[1], e.to[0], e.to[1], o);
       } else if (e.type === "arc") {
-        this.arc(e.center[0], e.center[1], e.radius, e.start_deg, e.end_deg, o);
+        // ARC entities always run counter-clockwise: undo the mirrored angles of a clockwise edge.
+        const from = e.ccw ? e.start_deg : -e.end_deg;
+        const to = e.ccw ? e.end_deg : -e.start_deg;
+        this.arc(e.center[0], e.center[1], e.radius, from, to, o);
       } else if (e.type === "spline") {
         this.splineControl(e.control_points, Object.assign({}, o, { degree: e.degree, knots: e.knots, closed: false }));
       }
@@ -1350,7 +1362,7 @@ class Drawing {
   insert(blockName, x, y, opts) {
     let at;
     let o;
-    if (Array.isArray(x)) {
+    if (Array.isArray(x) || __isSnapExpr(x)) {
       at = __checkPt(x, "insert.at");
       o = y || {};
     } else {
@@ -1505,7 +1517,8 @@ class EditTransaction {
   _collect(fn) {
     const tmp = new Drawing({ units: this._units, _collector: true });
     fn(tmp);
-    this.add(tmp._entities[0]);
+    // stroke() and hatch({ polygons }) emit one entity per edge or polygon. add() rejects "none".
+    for (let i = 0; i < Math.max(tmp._entities.length, 1); i++) this.add(tmp._entities[i]);
     return this;
   }
 
@@ -2182,7 +2195,7 @@ class Path {
     const isCcw = ccw !== false;
     const rad = endDeg * Math.PI / 180;
     const end = [c[0] + radius * Math.cos(rad), c[1] + radius * Math.sin(rad)];
-    this._segments.push({ type: "arc", center: c, radius: radius, start_deg: startDeg, end_deg: endDeg, ccw: isCcw });
+    this._segments.push({ type: "arc", center: c, radius: radius, start_deg: startDeg, end_deg: endDeg, ccw: isCcw, to: end });
     this._cur = end;
     return this;
   }
@@ -2225,15 +2238,20 @@ class Path {
     return this._closed;
   }
 
+  // Hatch edges use the DXF convention: a clockwise arc stores its angles mirrored about the X axis.
   toEdges() {
     const edges = [];
+    function pushArc(center, radius, startDeg, endDeg, ccw) {
+      const sign = ccw ? 1 : -1;
+      edges.push({ type: "arc", center: center, radius: radius, start_deg: sign * startDeg, end_deg: sign * endDeg, ccw: ccw });
+    }
     let cur = this._start;
     for (let i = 0; i < this._segments.length; i++) {
       const s = this._segments[i];
       if (s.type === "line") {
         edges.push({ type: "line", from: cur, to: s.to });
       } else if (s.type === "arc") {
-        edges.push({ type: "arc", center: s.center, radius: s.radius, start_deg: s.start_deg, end_deg: s.end_deg, ccw: s.ccw });
+        pushArc(s.center, s.radius, s.start_deg, s.end_deg, s.ccw);
       } else if (s.type === "bulge") {
         if (Math.abs(s.bulge) <= 1e-12) {
           edges.push({ type: "line", from: cur, to: s.to });
@@ -2249,7 +2267,7 @@ class Path {
           const cy = 0.5 * (cur[1] + s.to[1]) + (dx / d) * ap;
           const a0 = Math.atan2(cur[1] - cy, cur[0] - cx) * 180 / Math.PI;
           const a1 = Math.atan2(s.to[1] - cy, s.to[0] - cx) * 180 / Math.PI;
-          edges.push({ type: "arc", center: [cx, cy], radius: r, start_deg: a0, end_deg: a1, ccw: s.bulge > 0 });
+          pushArc([cx, cy], r, a0, a1, s.bulge > 0);
         }
       } else if (s.type === "quad") {
         edges.push({ type: "spline", degree: 2, control_points: [cur, s.ctrl, s.to], knots: [0, 0, 0, 1, 1, 1], closed: false });

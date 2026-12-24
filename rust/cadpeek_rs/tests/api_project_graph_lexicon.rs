@@ -581,3 +581,31 @@ fn sheet_level_fraction_callout_resolves_without_target_detail_labels() {
     assert_eq!(dangling.reason, "missing_target_sheet");
     assert_eq!(dangling.raw_text, "3/A-999");
 }
+
+/// 中文图纸里标号、比例、设备规格常与汉字紧邻，不留空格
+#[test]
+fn test_tokens_adjacent_to_cjk_text_are_recognized() {
+    assert_no_cadpeek_env();
+    install_hooks();
+    let mut notes = CadDocument::new();
+    add_text(&mut notes, "图号: S-01", 800.0, 20.0, 5.0, "TB");
+    add_text(&mut notes, "图名: 结构设计总说明", 800.0, 40.0, 8.0, "TB");
+    add_text(&mut notes, "比例1:100", 800.0, 10.0, 4.0, "TB");
+    add_text(&mut notes, "主体结构采用C35混凝土", 20.0, 500.0, 4.0, "NOTE");
+    add_text(&mut notes, "垫层混凝土强度等级为C20", 20.0, 485.0, 4.0, "NOTE");
+    add_text(&mut notes, "受力钢筋采用HRB400E级", 20.0, 470.0, 4.0, "NOTE");
+    add_text(&mut notes, "未注公差按GB/T 1804-m执行", 20.0, 455.0, 4.0, "NOTE");
+    // 较长的 ASCII 编号里不能截出标号
+    add_text(&mut notes, "混凝土试块编号AC30、C3012、C25B", 20.0, 440.0, 4.0, "NOTE");
+    add_text(&mut notes, "配电室设1#TR变压器630kVA一台", 20.0, 425.0, 4.0, "NOTE");
+    let graph = ProjectGraph::from_documents(&[("S-01.dxf", &notes)]);
+
+    assert_eq!(graph.sheets[0].scale.as_deref(), Some("1:100"));
+    let grades: Vec<&str> = graph
+        .global_design_params
+        .iter()
+        .filter(|p| p.category != "seismic_grade")
+        .map(|p| p.value.as_str())
+        .collect();
+    assert_eq!(grades, ["C35", "C20", "HRB400E", "GB/T1804-m"]);
+}

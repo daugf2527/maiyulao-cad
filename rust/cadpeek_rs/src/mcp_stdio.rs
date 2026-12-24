@@ -2931,6 +2931,31 @@ fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, CadErro
     }
 }
 
+/// Export a `.glb` for MCP `cad_render`. Fail through the canonical `CadError` path before
+/// `finalize_render_envelope` so `save_context` is never persisted for a failed render and the
+/// response carries `isError: true` with a structured `error_code`.
+fn tool_cad_render_glb(
+    file: &str,
+    out: &str,
+    chord_tol: Option<f64>,
+    close_gaps: Option<f64>,
+) -> Result<Value, CadError> {
+    let res = crate::rich_ir::explode_bridge::export_document_glb_file(
+        file,
+        out,
+        chord_tol,
+        close_gaps,
+    )?;
+    if !res.ok {
+        return Err(CadError::invalid_args(
+            res.error
+                .unwrap_or_else(|| "EmptyGlbExport: no 3D geometry".to_string()),
+        ));
+    }
+    serde_json::to_value(&res)
+        .map_err(|e| CadError::runtime(format!("SerializeError: {e}")))
+}
+
 fn tool_cad_render(
     args: &Value,
     config: &McpServerConfig,
@@ -3092,14 +3117,8 @@ fn tool_cad_render(
             RenderRoute::Glb => {
                 let out = req_str(args, "out")?;
                 policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
-                let res = crate::rich_ir::explode_bridge::export_document_glb_file(
-                    file,
-                    out,
-                    render_req.chord_tol,
-                    render_req.close_gaps,
-                )?;
                 (
-                    serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
+                    tool_cad_render_glb(file, out, render_req.chord_tol, render_req.close_gaps)?,
                     None,
                 )
             }
@@ -4119,6 +4138,49 @@ mod tests {
         assert_eq!(inner["ok"], false);
         assert!(inner["error_code"].is_string());
         assert!(inner["message"].is_string());
+    }
+
+    #[test]
+    fn test_mcp_glb_failure_reports_is_error_and_does_not_persist_save_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("plan2d.dxf");
+        std::fs::write(
+            &src,
+            "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n80\n31\n0\n0\nENDSEC\n0\nEOF\n",
+        )
+        .unwrap();
+        let out = dir.path().join("plan2d.glb");
+        let cfg = McpServerConfig {
+            allow_external_output: true,
+            ..McpServerConfig::default()
+        };
+        let req = json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "cad_render",
+                "arguments": {
+                    "file": src.to_str().unwrap(),
+                    "out": out.to_str().unwrap(),
+                    "save_context": true
+                }
+            }
+        });
+        let raw = handle_mcp_message_with_config(&req.to_string(), &cfg).unwrap();
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["result"]["isError"], true, "MCP failure must set isError: {val}");
+        let text = val["result"]["content"][0]["text"].as_str().unwrap();
+        let inner: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(inner["ok"], false, "{inner}");
+        assert_eq!(inner["error_code"], "INVALID_ARGS", "{inner}");
+        assert!(
+            inner["message"].as_str().is_some_and(|m| m.contains("EmptyGlbExport")),
+            "{inner}"
+        );
+        assert!(!out.exists(), "failed GLB export must not write output");
+        assert!(
+            !dir.path().join(".maiyulao-context.toml").exists(),
+            "failed render must not persist save_context"
+        );
     }
 
     #[test]

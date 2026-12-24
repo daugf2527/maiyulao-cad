@@ -131,15 +131,17 @@ def eval_tier1_sdb(bin_path: str, sdb_dir: Path) -> dict[str, Any]:
     for q in questions:
         qtype = q["type"]
         bucket = by_type.setdefault(qtype, {"answerable": 0, "answered": 0, "pass_2": 0, "pass_5": 0, "exact": 0})
-        if q["answer"] == "unanswerable":
+        nts = q["answer"] == "unanswerable"
+        if nts:
             unanswerable += 1
-            continue
-        answerable += 1
-        bucket["answerable"] += 1
+        else:
+            answerable += 1
+            bucket["answerable"] += 1
         st = sheet_status.get(q["sheet"], {})
         if not st.get("ok") or st.get("is_raster_only"):
             continue
-        vector_answerable += 1
+        if not nts:
+            vector_answerable += 1
 
         prov = q.get("provenance") or {}
         unit = str(q.get("unit") or "").lower()
@@ -176,6 +178,10 @@ def eval_tier1_sdb(bin_path: str, sdb_dir: Path) -> dict[str, Any]:
                 else:
                     pred = int(grp.get("field_count", 0))
 
+        if nts:
+            # Use the same prediction as for answerable questions; zero is still an answer.
+            hallucinated += int(pred is not None)
+            continue
         if pred is None:
             continue
 
@@ -756,8 +762,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     )
 
     t3a = report["tier3a_synthetic"]
+    nts_rate = f"{100 * t3a['hallucinated'] / t3a['unanswerable']:.3g}%" if t3a["unanswerable"] else "n/a"
     lines.append(
-        f"| **Tier 3a: 6 类国产脏图脱敏最小集** | 6 DXF / {t3a['answerable']} 可答题 + {t3a['unanswerable']} NTS | {t3a['answered']}/{t3a['answerable']} | {t3a['pass_2_pct']}% | **{t3a['pass_5_pct']}%** | **{t3a['hallucinated']}/{t3a['unanswerable']} (0%)** | DIMLFAC 死锁 / 假 Inches 645× / 炸开图元 / 敞开门洞 / Axes 切分 |"
+        f"| **Tier 3a: 6 类国产脏图脱敏最小集** | 6 DXF / {t3a['answerable']} 可答题 + {t3a['unanswerable']} NTS | {t3a['answered']}/{t3a['answerable']} | {t3a['pass_2_pct']}% | **{t3a['pass_5_pct']}%** | **{t3a['hallucinated']}/{t3a['unanswerable']} ({nts_rate})** | DIMLFAC 死锁 / 假 Inches 645× / 炸开图元 / 敞开门洞 / Axes 切分 |"
     )
 
     t3b = report.get("tier3b_private")

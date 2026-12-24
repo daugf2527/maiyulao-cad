@@ -464,7 +464,9 @@ pub fn expand_checked(
     res.unwrap_or_default()
 }
 
+mod shared;
 mod surface_cache;
+pub use shared::{expand_shared, with_shared_expansions, Expansion};
 pub use surface_cache::{LocalGeometry, SurfaceCache};
 
 #[inline]

@@ -188,7 +188,9 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
         let mut in_crs_element = false;
         let mut crs_epsg_fallback: Option<u32> = None;
         loop {
-            match reader.read_event() {
+            let event = reader.read_event();
+            let is_empty = matches!(&event, Ok(Event::Empty(_)));
+            match event {
                 Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                     let local_name = e.local_name();
                     let local: &str = local_name.as_ref();
@@ -254,6 +256,22 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
                         in_name = true;
                     } else if local.eq_ignore_ascii_case("AuthorityCode") {
                         in_authority_code = true;
+                    }
+                    // Empty XML elements have no matching End event. Reset the
+                    // parser state immediately so later siblings cannot be
+                    // mistaken for text inside the empty element.
+                    if is_empty {
+                        if local.eq_ignore_ascii_case("Name") {
+                            in_name = false;
+                        } else if local.eq_ignore_ascii_case("AuthorityCode") {
+                            in_authority_code = false;
+                        } else if local.eq_ignore_ascii_case("ProjectedCoordinateSystem")
+                            || local.eq_ignore_ascii_case("ProjectedCRS")
+                            || local.eq_ignore_ascii_case("GeographicCoordinateSystem")
+                            || local.eq_ignore_ascii_case("GeographicCRS")
+                        {
+                            in_crs_element = false;
+                        }
                     }
                 }
                 Ok(Event::Text(ref e)) => {
@@ -2172,8 +2190,9 @@ const TILE_META = {meta_json};
       }});
       osm.addTo(map);
 
+      // EPSG:3857 XYZ addresses use 256 CSS pixels per tile, regardless of PNG/JPEG resolution.
       const cadLayer = L.tileLayer('./{{z}}/{{x}}/{{y}}.' + ext, {{
-        tileSize: ts, minZoom: TILE_META.min_zoom, maxZoom: 22, maxNativeZoom: TILE_META.max_zoom,
+        tileSize: 256, minZoom: TILE_META.min_zoom, maxZoom: 22, maxNativeZoom: TILE_META.max_zoom,
         bounds: bounds, noWrap: true, opacity: 0.92, zIndex: 500
       }}).addTo(map);
 
@@ -3575,6 +3594,10 @@ mod tests {
         // AuthorityCode + EPSG:xxxx
         let auth_xml = "<ProjectedCRS id=\"CGCS2000_GK_CM114E\"><AuthorityCode>4547</AuthorityCode></ProjectedCRS>";
         assert_eq!(parse_crs_from_definition(auth_xml).0, Some(4547));
+
+        // Self-closing Name must not capture text from a later sibling.
+        let empty_name = r#"<ProjectedCRS><Name/><Unrelated>NOT_A_CRS_NAME</Unrelated></ProjectedCRS>"#;
+        assert_eq!(parse_crs_from_definition(empty_name).1, None);
 
         let wkt = r#"PROJCS["CGCS2000 / 3-degree Gauss-Kruger CM 120E",GEOGCS["China Geodetic Coordinate System 2000",DATUM["China_2000",SPHEROID["CGCS2000",6378137,298.257222101]],AUTHORITY["EPSG","4490"]],PROJECTION["Transverse_Mercator"],AUTHORITY["EPSG","4549"]]"#;
         assert_eq!(parse_crs_from_definition(wkt).0, Some(4549));

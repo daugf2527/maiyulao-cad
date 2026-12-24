@@ -168,10 +168,13 @@ impl<'a> FastSummaryWalk<'a> {
             .unwrap_or_else(|| eff.to_owned())
     }
 
-    fn layer_hidden(&self, raw: &str) -> bool {
+    fn layer_state(&self, raw: &str) -> Option<&cad_kernel::expander::LayerState> {
         let eff = if raw.is_empty() { "0" } else { raw };
-        let low = eff.to_ascii_lowercase();
-        self.layer_states.get(&low).is_some_and(|s| !s.visible)
+        self.layer_states.get(&eff.to_ascii_lowercase())
+    }
+
+    fn layer_hidden(&self, raw: &str) -> bool {
+        self.layer_state(raw).is_some_and(|s| !s.visible)
     }
 
     fn visit_top_level(&mut self, e: &acadrust::EntityType) {
@@ -209,7 +212,7 @@ impl<'a> FastSummaryWalk<'a> {
         &mut self,
         e: &acadrust::EntityType,
         parent_layer: &str,
-        parent_hidden: bool,
+        in_frozen_insert: bool,
         visiting: &mut HashSet<String>,
         depth: usize,
     ) -> BlockSummaryDelta {
@@ -226,7 +229,7 @@ impl<'a> FastSummaryWalk<'a> {
         } else {
             c.layer.as_str()
         };
-        let hidden = parent_hidden || self.layer_hidden(eff_layer);
+        let hidden = in_frozen_insert || self.layer_hidden(eff_layer);
         if let Some(ins) = cad_kernel::as_insert(e) {
             if depth >= SUMMARY_MAX_DEPTH || ins.block_name.is_empty() {
                 return out;
@@ -235,8 +238,12 @@ impl<'a> FastSummaryWalk<'a> {
             if !visiting.insert(b_low.clone()) {
                 return out;
             }
+            // A layer that is off hides only what is drawn on it, layer "0" content included;
+            // the rest of the block stays visible.
+            let frozen = in_frozen_insert
+                || self.layer_state(eff_layer).is_some_and(cad_kernel::expander::layer_blocks_container);
             let eff_low = eff_layer.to_ascii_lowercase();
-            let cache_key = (b_low.clone(), eff_low, hidden);
+            let cache_key = (b_low.clone(), eff_low, frozen);
             let child_delta = if let Some(cached) = self.memo.get(&cache_key) {
                 cached.clone()
             } else {
@@ -247,7 +254,7 @@ impl<'a> FastSummaryWalk<'a> {
                     }
                     for &h in &br.entity_handles {
                         if let Some(ch) = self.doc.get_entity(h) {
-                            let d = self.eval_entity(ch, eff_layer, hidden, visiting, depth + 1);
+                            let d = self.eval_entity(ch, eff_layer, frozen, visiting, depth + 1);
                             acc.add_scaled(&d, 1);
                         }
                     }
@@ -351,6 +358,41 @@ impl OpenDocHandle {
             Some((&self.cached, self.version)),
             include_hidden,
         )
+    }
+
+    /// Fill the view chosen in `cad.open(path, opts)` into a method's own options. An option given
+    /// on the method call wins; `null` counts as not given. Of the path-based dispatchers only
+    /// `query` reads `include_hidden`.
+    fn with_open_defaults(
+        &self,
+        opts: Option<&serde_json::Map<String, Value>>,
+    ) -> serde_json::Map<String, Value> {
+        let mut merged = opts.cloned().unwrap_or_default();
+        merged.retain(|_, v| !v.is_null());
+        merged
+            .entry("layout")
+            .or_insert_with(|| Value::String(self.layout.clone()));
+        merged
+            .entry("no_rotate")
+            .or_insert(Value::Bool(!self.auto_rotate));
+        if !merged.contains_key("include_hidden_layers") {
+            merged
+                .entry("include_hidden")
+                .or_insert(Value::Bool(self.default_include_hidden));
+        }
+        merged
+    }
+
+    /// Run a path-based dispatcher on the view of this handle. The request scope makes a
+    /// multi-page PDF decode the page named by `layout` instead of the first one.
+    fn dispatch_in_view<T>(
+        &self,
+        opts: Option<&serde_json::Map<String, Value>>,
+        dispatch: impl FnOnce(&serde_json::Map<String, Value>) -> T,
+    ) -> T {
+        let view = self.with_open_defaults(opts);
+        let layout = view.get("layout").and_then(Value::as_str).unwrap_or("auto");
+        crate::with_request_layout_snapshot(&self.path_str, layout, || dispatch(&view))
     }
 
     pub(super) fn open_trace_summary(&self) -> String {
@@ -469,22 +511,19 @@ impl OpenDocHandle {
             }
             "decompile" => self.method_decompile_opts(include_hidden, opts),
             "decompileIR" => self.method_decompile_ir(include_hidden),
-            "inspect" => super::call_inspect_in_process(&self.path_str, opts),
-            "query" => super::call_query_in_process(&self.path_str, opts),
-            "measure" => super::call_measure_in_process(&self.path_str, opts),
-            "audit" => super::call_audit_in_process(&self.path_str, opts),
+            "inspect" => self.dispatch_in_view(opts, |o| super::call_inspect_in_process(&self.path_str, Some(o))),
+            "query" => self.dispatch_in_view(opts, |o| super::call_query_in_process(&self.path_str, Some(o))),
+            "measure" => self.dispatch_in_view(opts, |o| super::call_measure_in_process(&self.path_str, Some(o))),
+            "audit" => self.dispatch_in_view(opts, |o| super::call_audit_in_process(&self.path_str, Some(o))),
             "render" => {
                 let out_raw = args
                     .first()
                     .and_then(Value::as_str)
                     .ok_or_else(|| "InvalidArgs: render(out, opts?) requires output path".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
-                let r_opts = args.get(1).and_then(Value::as_object);
-                super::call_render_in_process(
-                    &self.path_str,
-                    &out_path.to_string_lossy(),
-                    r_opts,
-                )
+                self.dispatch_in_view(args.get(1).and_then(Value::as_object), |o| {
+                    super::call_render_in_process(&self.path_str, &out_path.to_string_lossy(), Some(o))
+                })
             }
             "saveAs" => {
                 let out_raw = args
@@ -504,13 +543,9 @@ impl OpenDocHandle {
                     .get(1)
                     .ok_or_else(|| "InvalidArgs: note(out, notes, opts?) requires notes array".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
-                let n_opts = args.get(2).and_then(Value::as_object);
-                super::call_note_in_process(
-                    &self.path_str,
-                    &out_path.to_string_lossy(),
-                    notes_val,
-                    n_opts,
-                )
+                self.dispatch_in_view(args.get(2).and_then(Value::as_object), |o| {
+                    super::call_note_in_process(&self.path_str, &out_path.to_string_lossy(), notes_val, Some(o))
+                })
             }
             _ => Err(format!(
                 "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, saveAs, note (call cad.dts() for signatures)"
@@ -602,12 +637,16 @@ impl OpenDocHandle {
             .into_iter()
             .map(|(name, count)| json!({ "name": name, "count": count }))
             .collect();
-        let bbox = crate::drawing::session::fast_visible_layout_extents(
-            &self.cached.doc,
-            &top_ents,
-            layer_states,
-        )
-        .unwrap_or([0.0; 4]);
+        // `[0, 0, 0, 0]` would read as a real extent at the origin, so report why there is none.
+        let (bbox, bbox_unavailable_reason) =
+            match crate::drawing::session::fast_visible_layout_extents(
+                &self.cached.doc,
+                &top_ents,
+                layer_states,
+            ) {
+                Ok(extents) => (json!(extents), Value::Null),
+                Err(reason) => (Value::Null, Value::String(reason)),
+            };
         let units = crate::scene_ir::resolve_drawing_units(&self.cached.doc);
         let frame_count = if include_frames {
             Value::from(
@@ -625,6 +664,7 @@ impl OpenDocHandle {
             "units": units.name,
             "insunits_code": self.cached.doc.header.insertion_units,
             "bbox": bbox,
+            "bbox_unavailable_reason": bbox_unavailable_reason,
             "visible_entity_count": ctx.visible_entity_count,
             "hidden_layer_entity_count": ctx.hidden_layer_entity_count,
             "hidden_by_layer": ctx.hidden_by_layer,

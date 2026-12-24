@@ -32,7 +32,7 @@ use hayro_interpret::hayro_syntax::object::dict::keys::NAME;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::hayro_syntax::Pdf;
-use hayro_interpret::kurbo::{self, Affine, BezPath, PathEl, Point, Rect, Shape};
+use hayro_interpret::kurbo::{self, Affine, BezPath, Cap, PathEl, Point, Rect, Shape};
 use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask, StrokeProps,
@@ -86,10 +86,16 @@ pub(crate) struct PdfExportOutcome {
     pub has_raster_underlay: bool,
     pub is_raster_only: bool,
     pub stroked_text_suspected: bool,
+    pub unsupported_shadings: usize,
+    pub unsupported_patterns: usize,
     pub scale_ratio: Option<f64>,
     pub scale_source: &'static str,
     pub is_nts: bool,
     pub truncated_entities: bool,
+    pub coord_scale: f64,
+    pub images: Vec<crate::pdf_images::RawRasterImage>,
+    pub skipped_raster_images: usize,
+    pub entity_stream_order: Vec<(acadrust::Handle, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +138,12 @@ enum RawGeom {
     SolidHatch {
         loops: Vec<Vec<[f64; 2]>>,
     },
+    /// Zero-length stroked subpath with `Cap::Round` and positive line width
+    /// (ISO 32000-2 §8.5.3.2): rendered as an exact filled circle (AutoCAD `DONUT`).
+    RoundDot {
+        center: [f64; 2],
+        diameter: f64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +151,17 @@ struct RawPathEntity {
     geom: RawGeom,
     layer: String,
     rgb: Option<[u8; 3]>,
+    alpha: u8,
+    lineweight_mm: Option<f64>,
+    dashed: bool,
+    is_fill_only: bool,
+    stream_seq: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PathDrawStyle {
+    rgb: Option<[u8; 3]>,
+    alpha: u8,
     lineweight_mm: Option<f64>,
     dashed: bool,
     is_fill_only: bool,
@@ -158,6 +181,8 @@ struct RawGlyph {
     adv_mm: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
+    alpha: u8,
+    stream_seq: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +197,107 @@ struct RawTextEntity {
     angle_rad: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
+    alpha: u8,
+    stream_seq: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GlyphRunSig {
+    transform_bits: [u64; 6],
+    glyph_count: usize,
+    first_char_code: u32,
+}
+
+impl GlyphRunSig {
+    fn from_run(transform: Affine, glyph_run: &GlyphRun<'_, '_>) -> Self {
+        let coeffs = transform.as_coeffs();
+        let mut count = 0usize;
+        let mut first = 0u32;
+        for g in glyph_run.glyphs() {
+            if count == 0 {
+                first = g.char_code();
+            }
+            count += 1;
+        }
+        Self {
+            transform_bits: [
+                coeffs[0].to_bits(),
+                coeffs[1].to_bits(),
+                coeffs[2].to_bits(),
+                coeffs[3].to_bits(),
+                coeffs[4].to_bits(),
+                coeffs[5].to_bits(),
+            ],
+            glyph_count: count,
+            first_char_code: first,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RoundDotKey {
+    layer: String,
+    rgb: Option<[u8; 3]>,
+    alpha: u8,
+    x_bits: u64,
+    y_bits: u64,
+    d_bits: u64,
+}
+
+impl RoundDotKey {
+    #[inline]
+    fn norm_bits(v: f64) -> u64 {
+        if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() }
+    }
+
+    fn new(layer: &str, rgb: Option<[u8; 3]>, alpha: u8, center: [f64; 2], diameter: f64) -> Self {
+        Self {
+            layer: layer.to_string(),
+            rgb,
+            alpha,
+            x_bits: Self::norm_bits(center[0]),
+            y_bits: Self::norm_bits(center[1]),
+            d_bits: Self::norm_bits(diameter),
+        }
+    }
+}
+
+/// Bit-exact deduplication key for coincident `LINE` segments between opaque occluders
+/// (`SolidHatch` / `RasterImage`). Solid lines canonicalize endpoint order; dashed lines
+/// preserve `(p0, p1)` direction because dash phase starts at `p0`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExactLineKey {
+    layer: String,
+    rgb: Option<[u8; 3]>,
+    alpha: u8,
+    lw_bits: Option<u64>,
+    dashed: bool,
+    p0_bits: [u64; 2],
+    p1_bits: [u64; 2],
+}
+
+impl ExactLineKey {
+    fn new(layer: &str, style: PathDrawStyle, p0: [f64; 2], p1: [f64; 2]) -> Self {
+        let (a, b) = if !style.dashed
+            && p1[0]
+                .total_cmp(&p0[0])
+                .then_with(|| p1[1].total_cmp(&p0[1]))
+                .is_lt()
+        {
+            (p1, p0)
+        } else {
+            (p0, p1)
+        };
+        Self {
+            layer: layer.to_string(),
+            rgb: style.rgb,
+            alpha: style.alpha,
+            lw_bits: style.lineweight_mm.map(RoundDotKey::norm_bits),
+            dashed: style.dashed,
+            p0_bits: [RoundDotKey::norm_bits(a[0]), RoundDotKey::norm_bits(a[1])],
+            p1_bits: [RoundDotKey::norm_bits(b[0]), RoundDotKey::norm_bits(b[1])],
+        }
+    }
 }
 
 struct PdfVectorCollector<'b> {
@@ -182,14 +308,26 @@ struct PdfVectorCollector<'b> {
     prop_ocg_names: HashMap<Vec<u8>, String>,
     ocg_stack: Vec<Option<String>>,
     clip_stack: Vec<Rect>,
+    opacity_stack: Vec<f32>,
     paths: Vec<RawPathEntity>,
+    seen_round_dots: HashMap<RoundDotKey, usize>,
+    seen_lines: HashMap<ExactLineKey, usize>,
+    occluders: Vec<(usize, Rect)>,
     glyphs: Vec<RawGlyph>,
+    images: Vec<crate::pdf_images::RawRasterImage>,
+    capture_images: bool,
+    skipped_raster_images: usize,
+    next_stream_seq: usize,
     short_strokes: usize,
     raster_images: usize,
     raster_area_mm2: f64,
+    unsupported_shadings: usize,
+    unsupported_patterns: usize,
+    last_fill_glyph_run: Option<GlyphRunSig>,
     truncated_entities: bool,
     curve_mode: PdfCurveMode,
     font_cap_ratios: HashMap<u128, f64>,
+    font_gid_to_unicode: HashMap<u128, HashMap<u32, char>>,
 }
 
 impl<'b> PdfVectorCollector<'b> {
@@ -218,14 +356,26 @@ impl<'b> PdfVectorCollector<'b> {
             prop_ocg_names,
             ocg_stack: Vec::new(),
             clip_stack: Vec::new(),
+            opacity_stack: Vec::new(),
             paths: Vec::new(),
+            seen_round_dots: HashMap::new(),
+            seen_lines: HashMap::new(),
+            occluders: Vec::new(),
             glyphs: Vec::new(),
+            images: Vec::new(),
+            capture_images: false,
+            skipped_raster_images: 0,
+            next_stream_seq: 0,
             short_strokes: 0,
             raster_images: 0,
             raster_area_mm2: 0.0,
+            unsupported_shadings: 0,
+            unsupported_patterns: 0,
+            last_fill_glyph_run: None,
             truncated_entities: false,
             curve_mode: PdfCurveMode::Native,
             font_cap_ratios: HashMap::new(),
+            font_gid_to_unicode: HashMap::new(),
         }
     }
 
@@ -296,30 +446,194 @@ impl<'b> PdfVectorCollector<'b> {
         acc
     }
 
-    fn push_geom(
-        &mut self,
-        geom: RawGeom,
-        rgb: Option<[u8; 3]>,
-        lineweight_mm: Option<f64>,
-        dashed: bool,
-        is_fill_only: bool,
-    ) {
+    #[inline]
+    fn current_opacity(&self) -> f32 {
+        *self.opacity_stack.last().unwrap_or(&1.0)
+    }
+
+    fn push_geom(&mut self, geom: RawGeom, style: PathDrawStyle) {
+        let layer = self.current_layer();
+        let geom_bb = raw_geom_bbox(&geom);
+        let dedup_key = match &geom {
+            RawGeom::RoundDot { center, diameter } => {
+                let key = RoundDotKey::new(&layer, style.rgb, style.alpha, *center, *diameter);
+                if let Some(&prev_seq) = self.seen_round_dots.get(&key) {
+                    if !self.is_occluded_since(prev_seq, geom_bb) {
+                        return;
+                    }
+                }
+                Some((Some(key), None))
+            }
+            RawGeom::Line { p0, p1 } => {
+                let key = ExactLineKey::new(&layer, style, *p0, *p1);
+                if let Some(&prev_seq) = self.seen_lines.get(&key) {
+                    if !self.is_occluded_since(prev_seq, geom_bb) {
+                        return;
+                    }
+                }
+                Some((None, Some(key)))
+            }
+            _ => None,
+        };
         if !self.try_claim_entity() {
             return;
+        }
+        let seq = self.next_stream_seq;
+        self.next_stream_seq = self.next_stream_seq.saturating_add(1);
+        if let Some((dot_key, line_key)) = dedup_key {
+            if let Some(k) = dot_key {
+                self.seen_round_dots.insert(k, seq);
+            }
+            if let Some(k) = line_key {
+                self.seen_lines.insert(k, seq);
+            }
+        } else if matches!(geom, RawGeom::SolidHatch { .. }) && style.alpha == 255 {
+            if let Some(bb) = geom_bb {
+                self.occluders.push((seq, bb));
+            }
         }
         self.short_strokes = self.short_strokes.saturating_add(count_glyph_sized_strokes(&geom));
         self.paths.push(RawPathEntity {
             geom,
-            layer: self.current_layer(),
-            rgb,
-            lineweight_mm,
-            dashed,
-            is_fill_only,
+            layer,
+            rgb: style.rgb,
+            alpha: style.alpha,
+            lineweight_mm: style.lineweight_mm,
+            dashed: style.dashed,
+            is_fill_only: style.is_fill_only,
+            stream_seq: seq,
         });
+    }
+
+    fn resolve_glyph_paint(
+        &self,
+        paint: &Paint<'_>,
+        draw_mode: &DrawMode,
+    ) -> Option<(Option<[u8; 3]>, u8)> {
+        let rgba = paint_rgba(paint);
+        let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
+        let eff_alpha = if matches!(draw_mode, DrawMode::Invisible) {
+            255
+        } else {
+            let eff = combine_opacity_u8(rgba.map_or(255, |c| c[3]), self.current_opacity());
+            if eff == 0 {
+                return None;
+            }
+            eff
+        };
+        Some((rgb, eff_alpha))
+    }
+
+    fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> String {
+        match g.as_unicode() {
+            Some(BfString::Char(c)) => return c.to_string(),
+            Some(BfString::String(s)) => return s,
+            None => {}
+        }
+        // When a PDF omits CID entries from `/ToUnicode`, fall back to the embedded
+        // font's own non-symbol Unicode `cmap` keyed by the resolved glyph ID before
+        // resorting to raw ASCII byte codes (which misread e.g. GID 0x28 as '(' instead of 'E').
+        if let Glyph::Outline(og) = g {
+            let gid = og.glyph_id();
+            if gid != hayro_interpret::font::GlyphId::NOTDEF {
+                if let Some(fd) = og.font_data() {
+                    let map = self
+                        .font_gid_to_unicode
+                        .entry(fd.cache_key)
+                        .or_insert_with(|| build_gid_to_unicode_map((*fd.data).as_ref()));
+                    if let Some(&ch) = map.get(&gid.to_u32()) {
+                        return ch.to_string();
+                    }
+                }
+            }
+        }
+        let cc = g.char_code();
+        if (0x20..=0x7E).contains(&cc) {
+            char::from_u32(cc).map(|c| c.to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    }
+
+    /// True when any opaque `SolidHatch` emitted strictly after `prev_seq` intersects `bb`.
+    fn is_occluded_since(&self, prev_seq: usize, bb: Option<Rect>) -> bool {
+        let Some(bb) = bb else {
+            return true;
+        };
+        self.occluders
+            .iter()
+            .rev()
+            .take_while(|(occ_seq, _)| *occ_seq > prev_seq)
+            .any(|(_, occ)| {
+                bb.x0 <= occ.x1 && bb.x1 >= occ.x0 && bb.y0 <= occ.y1 && bb.y1 >= occ.y0
+            })
+    }
+}
+
+fn raw_geom_bbox(geom: &RawGeom) -> Option<Rect> {
+    match geom {
+        RawGeom::Line { p0, p1 } => {
+            Some(Rect::new(p0[0].min(p1[0]), p0[1].min(p1[1]), p0[0].max(p1[0]), p0[1].max(p1[1])))
+        }
+        RawGeom::RoundDot { center, diameter } => {
+            let r = diameter * 0.5;
+            Some(Rect::new(center[0] - r, center[1] - r, center[0] + r, center[1] + r))
+        }
+        RawGeom::SolidHatch { loops } => {
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for lp in loops {
+                for p in lp {
+                    x0 = x0.min(p[0]);
+                    y0 = y0.min(p[1]);
+                    x1 = x1.max(p[0]);
+                    y1 = y1.max(p[1]);
+                }
+            }
+            (x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
+                .then_some(Rect::new(x0, y0, x1, y1))
+        }
+        _ => None,
     }
 }
 
 /// Count paper-space sub-segments whose physical length sits in the CAD lettering stroke band.
+fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
+    use skrifa::MetadataProvider;
+    use std::collections::hash_map::Entry;
+    let Ok(font) = skrifa::FontRef::from_index(bytes, 0) else {
+        return HashMap::new();
+    };
+    let charmap = font.charmap();
+    if !charmap.has_map() || charmap.is_symbol() {
+        return HashMap::new();
+    }
+    let mut out: HashMap<u32, char> = HashMap::new();
+    for (cp, gid) in charmap.mappings() {
+        let gid_u32 = gid.to_u32();
+        if gid_u32 == 0 {
+            continue;
+        }
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
+        if ch.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+            continue;
+        }
+        match out.entry(gid_u32) {
+            Entry::Vacant(e) => {
+                e.insert(ch);
+            }
+            Entry::Occupied(mut e) => {
+                if ch < *e.get() {
+                    *e.get_mut() = ch;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
     match geom {
         RawGeom::Line { p0, p1 } => {
@@ -369,7 +683,10 @@ fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
             }
             count
         }
-        RawGeom::Ellipse { .. } | RawGeom::Spline { .. } | RawGeom::SolidHatch { .. } => 0,
+        RawGeom::Ellipse { .. }
+        | RawGeom::Spline { .. }
+        | RawGeom::SolidHatch { .. }
+        | RawGeom::RoundDot { .. } => 0,
     }
 }
 
@@ -424,11 +741,45 @@ fn decode_pdf_text_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn paint_rgba(paint: &Paint<'_>) -> Option<[u8; 4]> {
+enum ResolvedPaint {
+    Solid { rgb: [u8; 3], alpha: u8 },
+    UnsupportedShading,
+    UnsupportedTiling,
+}
+
+fn resolve_paint(paint: &Paint<'_>) -> ResolvedPaint {
     match paint {
-        Paint::Color(c) => Some(c.to_rgba().to_rgba8()),
-        Paint::Pattern(_) => None,
+        Paint::Color(c) => {
+            let [r, g, b, a] = c.to_rgba().to_rgba8();
+            ResolvedPaint::Solid {
+                rgb: [r, g, b],
+                alpha: a,
+            }
+        }
+        Paint::Pattern(pat) => match &**pat {
+            hayro_interpret::pattern::Pattern::Shading(_) => ResolvedPaint::UnsupportedShading,
+            hayro_interpret::pattern::Pattern::Tiling(_) => ResolvedPaint::UnsupportedTiling,
+        },
     }
+}
+
+fn paint_rgba(paint: &Paint<'_>) -> Option<[u8; 4]> {
+    match resolve_paint(paint) {
+        ResolvedPaint::Solid { rgb, alpha } => Some([rgb[0], rgb[1], rgb[2], alpha]),
+        ResolvedPaint::UnsupportedShading | ResolvedPaint::UnsupportedTiling => None,
+    }
+}
+
+#[inline]
+fn combine_opacity_u8(paint_alpha: u8, group_opacity: f32) -> u8 {
+    let g = if group_opacity.is_finite() {
+        group_opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (((paint_alpha as f32) / 255.0) * g * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 fn affine_mean_scale(aff: Affine) -> f64 {
@@ -443,16 +794,41 @@ struct SubpathCtx {
     is_white_fill: bool,
     page_area_mm2: f64,
     curve_mode: PdfCurveMode,
+    line_cap: Cap,
+    stroke_width_mm: Option<f64>,
 }
 
-fn split_transformed_subpaths(path: &BezPath, transform: Affine) -> Vec<Vec<PathEl>> {
-    let mut subpaths: Vec<Vec<PathEl>> = Vec::new();
-    let mut cur: Vec<PathEl> = Vec::new();
+/// Detect a zero-length PDF subpath in **pre-CTM user space**, including the exact
+/// `p.x += 0.0001` nudge injected by `hayro-interpret` (`src/interpret/mod.rs:297`) when
+/// `LineTo` matches `last_point`.
+fn zero_length_subpath_anchor(raw_sp: &[PathEl]) -> Option<Point> {
+    let PathEl::MoveTo(p0) = *raw_sp.first()? else {
+        return None;
+    };
+    if raw_sp.len() < 2 {
+        return None;
+    }
+    let nudged_x = p0.x + 0.0001;
+    let all_at_anchor = raw_sp[1..].iter().all(|el| match *el {
+        PathEl::ClosePath => true,
+        PathEl::LineTo(p) => (p.x == p0.x || p.x == nudged_x) && p.y == p0.y,
+        _ => false,
+    });
+    all_at_anchor.then_some(p0)
+}
+
+fn split_raw_and_transformed_subpaths(
+    path: &BezPath,
+    transform: Affine,
+) -> Vec<(Vec<PathEl>, Vec<PathEl>)> {
+    let mut subpaths: Vec<(Vec<PathEl>, Vec<PathEl>)> = Vec::new();
+    let mut cur_raw: Vec<PathEl> = Vec::new();
+    let mut cur_tr: Vec<PathEl> = Vec::new();
     for el in path.elements() {
         let tel = match *el {
             PathEl::MoveTo(p) => {
-                if !cur.is_empty() {
-                    subpaths.push(std::mem::take(&mut cur));
+                if !cur_raw.is_empty() {
+                    subpaths.push((std::mem::take(&mut cur_raw), std::mem::take(&mut cur_tr)));
                 }
                 PathEl::MoveTo(transform * p)
             }
@@ -463,10 +839,11 @@ fn split_transformed_subpaths(path: &BezPath, transform: Affine) -> Vec<Vec<Path
             }
             PathEl::ClosePath => PathEl::ClosePath,
         };
-        cur.push(tel);
+        cur_raw.push(*el);
+        cur_tr.push(tel);
     }
-    if !cur.is_empty() {
-        subpaths.push(cur);
+    if !cur_raw.is_empty() {
+        subpaths.push((cur_raw, cur_tr));
     }
     subpaths
 }
@@ -489,14 +866,33 @@ fn fitted_to_raw(c: FittedCurve) -> RawGeom {
     }
 }
 
+fn adaptive_flatten_tol(bb: Rect) -> f64 {
+    let diag = bb.width().hypot(bb.height());
+    if diag.is_finite() && diag > 0.0 {
+        (diag * 0.002).clamp(1e-6, FLATTEN_TOL_PAPER_MM)
+    } else {
+        FLATTEN_TOL_PAPER_MM
+    }
+}
+
+fn adaptive_close_tol(bb: Rect) -> f64 {
+    let span = bb.width().max(bb.height());
+    if span.is_finite() && span > 0.0 {
+        (span * 1e-4).clamp(1e-7, 1e-3)
+    } else {
+        1e-7
+    }
+}
+
 fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
+    let dedup_eps = (tol * 0.002).max(1e-7);
     let mut pts = Vec::new();
     kurbo::flatten(bez.elements().iter().copied(), tol, |el| match el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => {
             let pt = [p.x, p.y];
             if pts
                 .last()
-                .is_none_or(|prev: &[f64; 2]| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4)
+                .is_none_or(|prev: &[f64; 2]| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > dedup_eps)
             {
                 pts.push(pt);
             }
@@ -507,37 +903,50 @@ fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
 }
 
 fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
-    let subpaths = split_transformed_subpaths(path, ctx.transform);
+    let subpaths = split_raw_and_transformed_subpaths(path, ctx.transform);
     if ctx.is_fill_only {
         let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
-        for sp in subpaths {
-            if sp.len() < 2 {
+        for (raw_sp, sp) in subpaths {
+            if sp.len() < 2 || zero_length_subpath_anchor(&raw_sp).is_some() {
                 continue;
             }
             let bez = BezPath::from_vec(sp);
             let bb = bez.bounding_box();
             if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
-                || bb.width().max(bb.height()) < 1e-4
+                || bb.width().max(bb.height()) < 1e-7
             {
                 continue;
             }
             if ctx.is_white_fill && (bb.width() * bb.height()) >= ctx.page_area_mm2 * 0.70 {
                 continue;
             }
-            let mut pts = flatten_bez_points(&bez, FLATTEN_TOL_PAPER_MM);
+            let close_tol = adaptive_close_tol(bb);
+            let mut pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
             if pts.len() >= 3 {
                 let first = pts[0];
                 if let Some(&last) = pts.last() {
-                    if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-3 {
+                    if (first[0] - last[0]).hypot(first[1] - last[1]) <= close_tol {
                         pts.pop();
                     }
                 }
             }
             if let Some(rect) = ctx.clip {
                 pts = crate::pdf_guard::clip_polygon_rect(&pts, rect);
+            } else {
+                pts = crate::pdf_guard::dedup_closed_polygon(pts);
             }
             if pts.len() >= 3 {
-                loops.push(pts);
+                let area2 = (0..pts.len())
+                    .map(|i| {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % pts.len()];
+                        a[0] * b[1] - b[0] * a[1]
+                    })
+                    .sum::<f64>()
+                    .abs();
+                if area2 > 0.0 {
+                    loops.push(pts);
+                }
             }
         }
         return if loops.is_empty() {
@@ -548,20 +957,39 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
     }
 
     let mut out = Vec::new();
-    for sp in subpaths {
+    for (raw_sp, sp) in subpaths {
         if sp.len() < 2 {
+            continue;
+        }
+        // ISO 32000-2 §8.5.3.2: zero-length stroked subpaths produce output only for round caps
+        // (filled circle of diameter `line_width`); butt and projecting square caps emit nothing.
+        if let Some(p0) = zero_length_subpath_anchor(&raw_sp) {
+            if ctx.line_cap == Cap::Round {
+                if let Some(d) = ctx.stroke_width_mm.filter(|d| d.is_finite() && *d > 0.0) {
+                    let c_pt = ctx.transform * p0;
+                    let r = d * 0.5;
+                    let in_clip = ctx.clip.is_none_or(|c| {
+                        c_pt.x + r >= c.x0 && c_pt.x - r <= c.x1 && c_pt.y + r >= c.y0 && c_pt.y - r <= c.y1
+                    });
+                    if in_clip && c_pt.x.is_finite() && c_pt.y.is_finite() {
+                        out.push(RawGeom::RoundDot {
+                            center: [c_pt.x, c_pt.y],
+                            diameter: d,
+                        });
+                    }
+                }
+            }
             continue;
         }
         let bez = BezPath::from_vec(sp.clone());
         let bb = bez.bounding_box();
         if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
-            || bb.width().max(bb.height()) < 1e-4
+            || bb.width().max(bb.height()) < 1e-7
         {
             continue;
         }
         if let Some(c) = ctx.clip {
-            if bb.x1 < c.x0 - 0.5 || bb.x0 > c.x1 + 0.5 || bb.y1 < c.y0 - 0.5 || bb.y0 > c.y1 + 0.5
-            {
+            if bb.x1 < c.x0 || bb.x0 > c.x1 || bb.y1 < c.y0 || bb.y0 > c.y1 {
                 continue;
             }
         }
@@ -592,10 +1020,10 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
                     continue;
                 }
             }
-            let pts = flatten_bez_points(&bez, FLATTEN_TOL_PAPER_MM);
+            let pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
             emit_points_clipped(&mut out, pts, explicit_closed, ctx.clip);
         } else {
-            let pts = flatten_bez_points(&bez, FLATTEN_TOL_PAPER_MM);
+            let pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
             emit_points_clipped(&mut out, pts, explicit_closed, ctx.clip);
         }
     }
@@ -664,22 +1092,35 @@ fn emit_points(out: &mut Vec<RawGeom>, mut pts: Vec<[f64; 2]>, mut closed: bool)
 
 impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
+        self.last_fill_glyph_run = None;
         if self.is_budget_exhausted() {
             self.truncated_entities = true;
             return;
         }
-        let rgba = paint_rgba(&props.paint);
-        if rgba.is_some_and(|c| c[3] == 0) {
-            return;
-        }
-        let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
+        let (rgb, eff_alpha) = match resolve_paint(&props.paint) {
+            ResolvedPaint::Solid { alpha: 0, .. } => return,
+            ResolvedPaint::Solid { rgb, alpha } => {
+                let eff = combine_opacity_u8(alpha, self.current_opacity());
+                if eff == 0 {
+                    return;
+                }
+                (Some(rgb), eff)
+            }
+            ResolvedPaint::UnsupportedShading => {
+                self.unsupported_shadings = self.unsupported_shadings.saturating_add(1);
+                return;
+            }
+            ResolvedPaint::UnsupportedTiling => {
+                self.unsupported_patterns = self.unsupported_patterns.saturating_add(1);
+                return;
+            }
+        };
         let is_white = rgb.is_some_and(crate::pdf_guard::is_near_white_rgb);
         let clip = self.current_clip();
 
         match draw_mode {
             DrawMode::Invisible => {}
             DrawMode::Fill(_) => {
-                let lw = if is_white { None } else { Some(0.50) };
                 let ctx = SubpathCtx {
                     transform: props.transform,
                     clip,
@@ -687,12 +1128,23 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     is_white_fill: is_white,
                     page_area_mm2: self.page_area_mm2,
                     curve_mode: self.curve_mode,
+                    line_cap: Cap::Butt,
+                    stroke_width_mm: None,
                 };
                 for g in convert_subpaths(path, &ctx) {
-                    self.push_geom(g, rgb, lw, false, true);
+                    self.push_geom(
+                        g,
+                        PathDrawStyle {
+                            rgb,
+                            alpha: eff_alpha,
+                            lineweight_mm: None,
+                            dashed: false,
+                            is_fill_only: true,
+                        },
+                    );
                 }
             }
-            DrawMode::Stroke(StrokeProps { line_width, dash_array, .. }) => {
+            DrawMode::Stroke(StrokeProps { line_width, line_cap, dash_array, .. }) => {
                 let lw = (*line_width as f64) * affine_mean_scale(props.transform);
                 let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
                 let ctx = SubpathCtx {
@@ -702,13 +1154,24 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     is_white_fill: false,
                     page_area_mm2: self.page_area_mm2,
                     curve_mode: self.curve_mode,
+                    line_cap: *line_cap,
+                    stroke_width_mm: lw_opt,
                 };
                 for g in convert_subpaths(path, &ctx) {
-                    self.push_geom(g, rgb, lw_opt, !dash_array.is_empty(), false);
+                    let is_dot = matches!(g, RawGeom::RoundDot { .. });
+                    self.push_geom(
+                        g,
+                        PathDrawStyle {
+                            rgb,
+                            alpha: eff_alpha,
+                            lineweight_mm: if is_dot { None } else { lw_opt },
+                            dashed: !is_dot && !dash_array.is_empty(),
+                            is_fill_only: false,
+                        },
+                    );
                 }
             }
-            DrawMode::FillAndStroke(_, StrokeProps { line_width, dash_array, .. }) => {
-                let fill_lw = if is_white { None } else { Some(0.50) };
+            DrawMode::FillAndStroke(_, StrokeProps { line_width, line_cap, dash_array, .. }) => {
                 let fill_ctx = SubpathCtx {
                     transform: props.transform,
                     clip,
@@ -716,9 +1179,20 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     is_white_fill: is_white,
                     page_area_mm2: self.page_area_mm2,
                     curve_mode: self.curve_mode,
+                    line_cap: Cap::Butt,
+                    stroke_width_mm: None,
                 };
                 for g in convert_subpaths(path, &fill_ctx) {
-                    self.push_geom(g, rgb, fill_lw, false, true);
+                    self.push_geom(
+                        g,
+                        PathDrawStyle {
+                            rgb,
+                            alpha: eff_alpha,
+                            lineweight_mm: None,
+                            dashed: false,
+                            is_fill_only: true,
+                        },
+                    );
                 }
                 let lw = (*line_width as f64) * affine_mean_scale(props.transform);
                 let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
@@ -729,9 +1203,21 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     is_white_fill: false,
                     page_area_mm2: self.page_area_mm2,
                     curve_mode: self.curve_mode,
+                    line_cap: *line_cap,
+                    stroke_width_mm: lw_opt,
                 };
                 for g in convert_subpaths(path, &stroke_ctx) {
-                    self.push_geom(g, rgb, lw_opt, !dash_array.is_empty(), false);
+                    let is_dot = matches!(g, RawGeom::RoundDot { .. });
+                    self.push_geom(
+                        g,
+                        PathDrawStyle {
+                            rgb,
+                            alpha: eff_alpha,
+                            lineweight_mm: if is_dot { None } else { lw_opt },
+                            dashed: !is_dot && !dash_array.is_empty(),
+                            is_fill_only: false,
+                        },
+                    );
                 }
             }
         }
@@ -752,41 +1238,58 @@ impl Device<'_> for PdfVectorCollector<'_> {
 
     fn push_transparency_group(
         &mut self,
-        _: f32,
+        opacity: f32,
         _: Option<SoftMask<'_>>,
         _: BlendMode,
         _: bool,
         _: bool,
     ) {
+        let clamped = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let next = (self.current_opacity() * clamped).clamp(0.0, 1.0);
+        self.opacity_stack.push(next);
     }
 
-    fn pop_transparency_group(&mut self) {}
+    fn pop_transparency_group(&mut self) {
+        self.opacity_stack.pop();
+    }
 
     fn draw_glyph_run(
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
         props: DrawProps<'_>,
-        _draw_mode: &DrawMode,
+        draw_mode: &DrawMode,
     ) {
         // NOTE: Intentionally keep `DrawMode::Invisible` (`3 Tr` in PDF) because AutoCAD
         // `DWG To PDF.pc3` exports SHX text as vector strokes plus an invisible searchable
         // Unicode text overlay (`3 Tr`) carrying room labels, dimensions, and scale notes.
-        let rgb = paint_rgba(&props.paint).map(|c| [c[0], c[1], c[2]]);
+        // For PDF `Tr=2`/`Tr=6` (`FillStroke`), `hayro-interpret` emits `Fill` immediately
+        // followed by `Stroke` on the exact same run/transform; skip only that paired `Stroke`.
+        let sig = GlyphRunSig::from_run(props.transform, glyph_run);
+        match draw_mode {
+            DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _) => {
+                self.last_fill_glyph_run = Some(sig);
+            }
+            DrawMode::Stroke(_) => {
+                if self.last_fill_glyph_run.take() == Some(sig) {
+                    return;
+                }
+            }
+            DrawMode::Invisible => {
+                self.last_fill_glyph_run = None;
+            }
+        }
+        let Some((rgb, eff_alpha)) = self.resolve_glyph_paint(&props.paint, draw_mode) else {
+            return;
+        };
         let layer = self.current_layer();
+        let clip = self.current_clip();
 
         for g in glyph_run.glyphs() {
-            let text_str = match g.as_unicode() {
-                Some(BfString::Char(c)) => c.to_string(),
-                Some(BfString::String(s)) => s,
-                None => {
-                    let cc = g.char_code();
-                    if (0x20..=0x7E).contains(&cc) {
-                        char::from_u32(cc).map(|c| c.to_string()).unwrap_or_default()
-                    } else {
-                        String::new()
-                    }
-                }
-            };
+            let text_str = self.resolve_glyph_text(g);
             if text_str.is_empty() || text_str.chars().all(|c| c.is_control()) {
                 continue;
             }
@@ -798,8 +1301,12 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let [a, b, c, d, _, _] = full.as_coeffs();
             let sx = (a * UNITS_PER_EM_F64).hypot(b * UNITS_PER_EM_F64);
             let sy = (c * UNITS_PER_EM_F64).hypot(d * UNITS_PER_EM_F64);
-            let height_mm = if sy > 1e-4 { sy } else { sx }.clamp(0.1, 1000.0);
-            let raw_ratio = if sy > 1e-4 && sx > 1e-4 {
+            let raw_h = if sy > 1e-9 { sy } else { sx };
+            if !raw_h.is_finite() || raw_h <= 1e-9 {
+                continue;
+            }
+            let height_mm = raw_h.min(10_000.0);
+            let raw_ratio = if sy > 1e-9 && sx > 1e-9 {
                 sx / sy
             } else {
                 1.0
@@ -809,7 +1316,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             } else {
                 1.0
             };
-            let (ux, uy, angle_rad) = if sx > 1e-6 {
+            let (ux, uy, angle_rad) = if sx > 1e-9 {
                 let ux = (a * UNITS_PER_EM_F64) / sx;
                 let uy = (b * UNITS_PER_EM_F64) / sx;
                 (ux, uy, uy.atan2(ux))
@@ -824,6 +1331,19 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 Some(w) => (w as f64) * (sx / UNITS_PER_EM_F64),
                 None => estimate_glyph_advance_mm(&text_str, height_mm) * width_factor,
             };
+            if let Some(rect) = clip {
+                let end_x = origin.x + ux * adv_mm;
+                let end_y = origin.y + uy * adv_mm;
+                let up_x = -uy * height_mm;
+                let up_y = ux * height_mm;
+                let gx0 = origin.x.min(end_x).min(origin.x + up_x).min(end_x + up_x);
+                let gx1 = origin.x.max(end_x).max(origin.x + up_x).max(end_x + up_x);
+                let gy0 = origin.y.min(end_y).min(origin.y + up_y).min(end_y + up_y);
+                let gy1 = origin.y.max(end_y).max(origin.y + up_y).max(end_y + up_y);
+                if gx1 < rect.x0 || gx0 > rect.x1 || gy1 < rect.y0 || gy0 > rect.y1 {
+                    continue;
+                }
+            }
             let cap_ratio = match &**g {
                 Glyph::Outline(og) => {
                     let fk = og.identifier().font_key();
@@ -849,6 +1369,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 }
                 Glyph::Type3(_) => None,
             };
+            let seq = self.next_stream_seq;
+            self.next_stream_seq = self.next_stream_seq.saturating_add(1);
             self.glyphs.push(RawGlyph {
                 text: text_str,
                 x_mm: origin.x,
@@ -862,11 +1384,14 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 adv_mm,
                 layer: layer.clone(),
                 rgb,
+                alpha: eff_alpha,
+                stream_seq: seq,
             });
         }
     }
 
     fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
+        self.last_fill_glyph_run = None;
         self.raster_images = self.raster_images.saturating_add(1);
         let clip_rect = self
             .current_clip()
@@ -878,6 +1403,26 @@ impl Device<'_> for PdfVectorCollector<'_> {
             clip_rect,
         );
         self.raster_area_mm2 = (self.raster_area_mm2 + area).min(self.page_area_mm2);
+        if self.capture_images {
+            let seq = self.next_stream_seq;
+            self.next_stream_seq = self.next_stream_seq.saturating_add(1);
+            let layer = self.current_layer();
+            match crate::pdf_images::extract_raw_raster_image(
+                image,
+                props.transform,
+                self.current_clip(),
+                layer,
+            ) {
+                Some(mut ri) => {
+                    ri.stream_seq = seq;
+                    self.seen_round_dots.clear();
+                    self.seen_lines.clear();
+                    self.occluders.clear();
+                    self.images.push(ri);
+                }
+                None => self.skipped_raster_images = self.skipped_raster_images.saturating_add(1),
+            }
+        }
     }
 
     fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
@@ -924,139 +1469,232 @@ fn estimate_glyph_advance_mm(text: &str, height_mm: f64) -> f64 {
     (height_mm * sum_ratio).max(0.05)
 }
 
+/// Suppress duplicate overprinted glyphs (e.g. faux-bold double draws shifted by a fraction
+/// of glyph width, or duplicated invisible overlays matching visible glyphs) while preserving
+/// real repeated characters (`"11"`, `"00"`, `"AA"`) whose baseline step is ~1× advance.
+fn deduplicate_overlapping_glyphs(glyphs: &[RawGlyph]) -> Vec<RawGlyph> {
+    if glyphs.len() <= 1 {
+        return glyphs.to_vec();
+    }
+    let mut order: Vec<usize> = (0..glyphs.len()).collect();
+    order.sort_by(|&a, &b| {
+        glyphs[a]
+            .layer
+            .cmp(&glyphs[b].layer)
+            .then_with(|| glyphs[a].text.cmp(&glyphs[b].text))
+            .then_with(|| glyphs[a].x_mm.total_cmp(&glyphs[b].x_mm))
+            .then_with(|| glyphs[a].y_mm.total_cmp(&glyphs[b].y_mm))
+    });
+    let mut drop_flags = vec![false; glyphs.len()];
+    let mut i = 0usize;
+    while i < order.len() {
+        let idx_i = order[i];
+        if drop_flags[idx_i] {
+            i += 1;
+            continue;
+        }
+        let gi = &glyphs[idx_i];
+        let tol_base = gi.adv_mm.max(gi.height_mm * 0.25);
+        let mut j = i + 1;
+        while j < order.len() {
+            let idx_j = order[j];
+            let gj = &glyphs[idx_j];
+            if gj.layer != gi.layer || gj.text != gi.text {
+                break;
+            }
+            let x_limit = tol_base * 1.25 * 0.35 + gi.height_mm * 1.25 * 0.25;
+            if gj.x_mm - gi.x_mm > x_limit {
+                break;
+            }
+            if !drop_flags[idx_j] {
+                let mut da = (gj.angle_rad - gi.angle_rad).abs();
+                if da > PI {
+                    da = TAU - da;
+                }
+                let h_ratio =
+                    (gj.height_mm / gi.height_mm.max(1e-9)).max(gi.height_mm / gj.height_mm.max(1e-9));
+                let dx = gj.x_mm - gi.x_mm;
+                let dy = gj.y_mm - gi.y_mm;
+                let along = (dx * gi.ux + dy * gi.uy).abs();
+                let perp = (-dx * gi.uy + dy * gi.ux).abs();
+                if da <= 0.12
+                    && h_ratio <= 1.25
+                    && along <= tol_base * 0.35
+                    && perp <= gi.height_mm * 0.25
+                    && gj.alpha == gi.alpha
+                {
+                    drop_flags[idx_j] = true;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    glyphs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, g)| (!drop_flags[idx]).then(|| g.clone()))
+        .collect()
+}
+
+/// Compute `TEXT.width_factor` from the actual PDF run span divided by the renderer's natural
+/// advance at `width_factor = 1.0` (single source of truth via `text_layout::line_advance_em`).
+fn compute_run_width_factor(
+    trimmed: &str,
+    cad_height_mm: f64,
+    pdf_run_width: f64,
+    fallback_wf: f64,
+    font: Option<&crate::lazy_font::LazyFont>,
+) -> f64 {
+    let em_units = crate::rich_ir::text_layout::line_advance_em(font, trimmed);
+    let natural_w = cad_height_mm * crate::rich_ir::text_layout::EM_PER_HEIGHT * em_units;
+    if pdf_run_width.is_finite() && pdf_run_width > 0.0 && natural_w.is_finite() && natural_w > 0.0 {
+        (pdf_run_width / natural_w).clamp(0.25, 2.0)
+    } else {
+        fallback_wf.clamp(0.25, 2.0)
+    }
+}
+
+struct TextRunAcc {
+    text: String,
+    start_x: f64,
+    start_y: f64,
+    prev_x: f64,
+    prev_y: f64,
+    prev_adv: f64,
+    ux: f64,
+    uy: f64,
+    angle: f64,
+    height: f64,
+    cap_ratio: Option<f64>,
+    width_factor: f64,
+    layer: String,
+    rgb: Option<[u8; 3]>,
+    alpha: u8,
+    stream_seq: usize,
+}
+
+impl TextRunAcc {
+    fn start(g: &RawGlyph) -> Self {
+        Self {
+            text: g.text.clone(),
+            start_x: g.x_mm,
+            start_y: g.y_mm,
+            prev_x: g.x_mm,
+            prev_y: g.y_mm,
+            prev_adv: g.adv_mm,
+            ux: g.ux,
+            uy: g.uy,
+            angle: g.angle_rad,
+            height: g.height_mm,
+            cap_ratio: g.cap_ratio,
+            width_factor: g.width_factor,
+            layer: g.layer.clone(),
+            rgb: g.rgb,
+            alpha: g.alpha,
+            stream_seq: g.stream_seq,
+        }
+    }
+
+    fn flush_into(self, out: &mut Vec<RawTextEntity>, font_ref: Option<&crate::lazy_font::LazyFont>) {
+        let trimmed = self.text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let end_x = self.prev_x + self.ux * self.prev_adv;
+        let end_y = self.prev_y + self.uy * self.prev_adv;
+        let cx = 0.5 * (self.start_x + end_x) - self.uy * (0.4 * self.height);
+        let cy = 0.5 * (self.start_y + end_y) + self.ux * (0.4 * self.height);
+        let cap_scale = self
+            .cap_ratio
+            .unwrap_or(1.0 / crate::rich_ir::text_layout::EM_PER_HEIGHT);
+        let cad_height_mm = (self.height * cap_scale).max(1e-7);
+        let pdf_run_width = (end_x - self.start_x) * self.ux + (end_y - self.start_y) * self.uy;
+        let fitted_wf = compute_run_width_factor(
+            trimmed,
+            cad_height_mm,
+            pdf_run_width,
+            self.width_factor,
+            font_ref,
+        );
+        out.push(RawTextEntity {
+            text: trimmed.to_string(),
+            x_mm: self.start_x,
+            y_mm: self.start_y,
+            cx_mm: cx,
+            cy_mm: cy,
+            height_mm: cad_height_mm,
+            width_factor: fitted_wf,
+            angle_rad: self.angle,
+            layer: self.layer,
+            rgb: self.rgb,
+            alpha: self.alpha,
+            stream_seq: self.stream_seq,
+        });
+    }
+}
+
 /// Merge sequential positioned glyphs on the same baseline/angle into clean CAD `Text` entities.
 fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     if glyphs.is_empty() {
         return Vec::new();
     }
+    let fallback_font = crate::render::load_font(None);
+    let font_ref = fallback_font.as_deref();
+    let deduped = deduplicate_overlapping_glyphs(glyphs);
     let mut out: Vec<RawTextEntity> = Vec::new();
-    let mut cur_str = String::new();
-    let mut start_x = 0.0_f64;
-    let mut start_y = 0.0_f64;
-    let mut prev_x = 0.0_f64;
-    let mut prev_y = 0.0_f64;
-    let mut prev_adv = 0.0_f64;
-    let mut ux = 1.0_f64;
-    let mut uy = 0.0_f64;
-    let mut angle = 0.0_f64;
-    let mut height = 1.0_f64;
-    let mut cap_ratio: Option<f64> = None;
-    let mut width_factor = 1.0_f64;
-    let mut layer = String::new();
-    let mut rgb: Option<[u8; 3]> = None;
-    let mut active = false;
+    let mut cur: Option<TextRunAcc> = None;
 
-    let flush = |out: &mut Vec<RawTextEntity>,
-                 cur_str: &mut String,
-                 start_x: f64,
-                 start_y: f64,
-                 prev_x: f64,
-                 prev_y: f64,
-                 prev_adv: f64,
-                 ux: f64,
-                 uy: f64,
-                 height: f64,
-                 cap_ratio: Option<f64>,
-                 width_factor: f64,
-                 angle: f64,
-                 layer: &str,
-                 rgb: Option<[u8; 3]>| {
-        let trimmed = cur_str.trim();
-        if !trimmed.is_empty() {
-            let end_x = prev_x + ux * prev_adv;
-            let end_y = prev_y + uy * prev_adv;
-            let cx = 0.5 * (start_x + end_x) - uy * (0.4 * height);
-            let cy = 0.5 * (start_y + end_y) + ux * (0.4 * height);
-            // Convert PDF em-box size to CAD cap-height using the font's measured uppercase
-            // glyph outline ratio when available; otherwise invert the renderer's single
-            // source-of-truth `EM_PER_HEIGHT` contract so CJK/Type3 runs round-trip at 1:1 em.
-            let cap_scale = cap_ratio.unwrap_or(1.0 / crate::rich_ir::text_layout::EM_PER_HEIGHT);
-            let cad_height_mm = (height * cap_scale).max(0.05);
-            out.push(RawTextEntity {
-                text: trimmed.to_string(),
-                x_mm: start_x,
-                y_mm: start_y,
-                cx_mm: cx,
-                cy_mm: cy,
-                height_mm: cad_height_mm,
-                width_factor,
-                angle_rad: angle,
-                layer: layer.to_string(),
-                rgb,
-            });
-        }
-        cur_str.clear();
-    };
-
-    for g in glyphs {
-        if active {
-            let dx = g.x_mm - prev_x;
-            let dy = g.y_mm - prev_y;
-            let along = dx * ux + dy * uy;
-            let perp = (-dx * uy + dy * ux).abs();
-            let mut da = (g.angle_rad - angle).abs();
+    for g in &deduped {
+        if let Some(ref mut acc) = cur {
+            let dx = g.x_mm - acc.prev_x;
+            let dy = g.y_mm - acc.prev_y;
+            let along = dx * acc.ux + dy * acc.uy;
+            let perp = (-dx * acc.uy + dy * acc.ux).abs();
+            let mut da = (g.angle_rad - acc.angle).abs();
             if da > PI {
                 da = TAU - da;
             }
-            let h_ratio = (g.height_mm / height.max(1e-6)).max(height / g.height_mm.max(1e-6));
+            let h_ratio = (g.height_mm / acc.height.max(1e-9)).max(acc.height / g.height_mm.max(1e-9));
+            let gap = along - acc.prev_adv;
+            let adv_ref = acc.prev_adv.max(acc.height * 0.25);
             let same_line = da <= 0.12
                 && h_ratio <= 1.35
-                && perp <= height * 0.40
-                && along >= -height * 0.20
-                && along <= height * 2.2
-                && g.layer == layer;
+                && perp <= acc.height * 0.40
+                && gap >= -adv_ref * 0.25
+                && gap <= acc.height * 1.1
+                && g.layer == acc.layer
+                && g.rgb == acc.rgb
+                && g.alpha == acc.alpha;
             if same_line {
-                // Insert a single space if there is a clear inter-word gap beyond glyph advance.
-                let gap = along - prev_adv;
                 let is_space = g.text.chars().all(|c| c.is_whitespace());
                 if !is_space
-                    && gap > height * 0.36
-                    && !cur_str.ends_with(' ')
-                    && !cur_str.is_empty()
+                    && gap > acc.height * 0.36
+                    && !acc.text.ends_with(' ')
+                    && !acc.text.is_empty()
                 {
-                    cur_str.push(' ');
+                    acc.text.push(' ');
                 }
-                cur_str.push_str(&g.text);
-                prev_x = g.x_mm;
-                prev_y = g.y_mm;
-                prev_adv = g.adv_mm;
-                if cap_ratio.is_none() {
-                    cap_ratio = g.cap_ratio;
+                acc.text.push_str(&g.text);
+                acc.prev_x = g.x_mm;
+                acc.prev_y = g.y_mm;
+                acc.prev_adv = g.adv_mm;
+                if acc.cap_ratio.is_none() {
+                    acc.cap_ratio = g.cap_ratio;
                 }
                 continue;
             }
-            flush(
-                &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-                cap_ratio, width_factor, angle, &layer, rgb,
-            );
+            if let Some(finished) = cur.take() {
+                finished.flush_into(&mut out, font_ref);
+            }
         }
-
-        if g.text.chars().all(|c| c.is_whitespace()) {
-            active = false;
-            continue;
+        if !g.text.chars().all(|c| c.is_whitespace()) {
+            cur = Some(TextRunAcc::start(g));
         }
-        active = true;
-        cur_str.push_str(&g.text);
-        start_x = g.x_mm;
-        start_y = g.y_mm;
-        prev_x = g.x_mm;
-        prev_y = g.y_mm;
-        prev_adv = g.adv_mm;
-        ux = g.ux;
-        uy = g.uy;
-        angle = g.angle_rad;
-        height = g.height_mm;
-        cap_ratio = g.cap_ratio;
-        width_factor = g.width_factor;
-        layer = g.layer.clone();
-        rgb = g.rgb;
     }
 
-    if active {
-        flush(
-            &mut out, &mut cur_str, start_x, start_y, prev_x, prev_y, prev_adv, ux, uy, height,
-            cap_ratio, width_factor, angle, &layer, rgb,
-        );
+    if let Some(finished) = cur {
+        finished.flush_into(&mut out, font_ref);
     }
     out
 }
@@ -1091,9 +1729,12 @@ fn apply_path_style(entity: &mut EntityType, rp: &RawPathEntity) {
     if rp.dashed {
         c.linetype = "DASHED".to_string();
     }
+    if rp.alpha < 255 {
+        c.transparency = acadrust::types::Transparency::Explicit(255u8.saturating_sub(rp.alpha));
+    }
 }
 
-fn apply_text_style(entity: &mut EntityType, layer: &str, rgb: Option<[u8; 3]>) {
+fn apply_text_style(entity: &mut EntityType, layer: &str, rgb: Option<[u8; 3]>, alpha: u8) {
     let c = entity.common_mut();
     c.layer = layer.to_string();
     if let Some(rgb) = rgb {
@@ -1102,6 +1743,9 @@ fn apply_text_style(entity: &mut EntityType, layer: &str, rgb: Option<[u8; 3]>) 
         } else {
             c.color = Color::from_rgb(rgb[0], rgb[1], rgb[2]);
         }
+    }
+    if alpha < 255 {
+        c.transparency = acadrust::types::Transparency::Explicit(255u8.saturating_sub(alpha));
     }
 }
 
@@ -1121,10 +1765,14 @@ struct DecodedPdfPage {
     page_idx: usize,
     paths: Vec<RawPathEntity>,
     texts: Vec<RawTextEntity>,
+    images: Vec<crate::pdf_images::RawRasterImage>,
+    skipped_raster_images: usize,
     short_strokes: usize,
     raster_images: usize,
     raster_area_mm2: f64,
     page_area_mm2: f64,
+    unsupported_shadings: usize,
+    unsupported_patterns: usize,
     truncated_entities: bool,
     scale: PdfScaleResolution,
 }
@@ -1156,6 +1804,7 @@ struct PdfDecodeOpts<'a> {
     shared_budget: Option<&'a AtomicUsize>,
     settings: &'a InterpreterSettings,
     curve_mode: PdfCurveMode,
+    capture_images: bool,
 }
 
 /// Decode a single PDF page with a dedicated ephemeral `InterpreterCache`.
@@ -1187,6 +1836,7 @@ fn decode_single_pdf_page(
         opts.shared_budget,
     );
     collector.curve_mode = opts.curve_mode;
+    collector.capture_images = opts.capture_images;
     interpret_page(page, &mut context, &mut collector);
 
     let texts = merge_glyphs_into_texts(&collector.glyphs);
@@ -1205,10 +1855,14 @@ fn decode_single_pdf_page(
         page_idx: opts.page_idx,
         paths: collector.paths,
         texts,
+        images: collector.images,
+        skipped_raster_images: collector.skipped_raster_images,
         short_strokes: collector.short_strokes,
         raster_images: collector.raster_images,
         raster_area_mm2: collector.raster_area_mm2,
         page_area_mm2: collector.page_area_mm2,
+        unsupported_shadings: collector.unsupported_shadings,
+        unsupported_patterns: collector.unsupported_patterns,
         truncated_entities: collector.truncated_entities,
         scale,
     })
@@ -1313,6 +1967,18 @@ fn build_cad_entity_from_raw(geom: RawGeom, coord_scale: f64) -> EntityType {
             }
             EntityType::Hatch(Box::new(hatch))
         }
+        RawGeom::RoundDot { center, diameter } => {
+            let r_mid = (diameter * 0.25) * coord_scale;
+            let w = (diameter * 0.5) * coord_scale;
+            let cx = center[0] * coord_scale;
+            let cy = center[1] * coord_scale;
+            let mut poly = LwPolyline::new();
+            poly.add_point_with_bulge(Vector2::new(cx - r_mid, cy), 1.0);
+            poly.add_point_with_bulge(Vector2::new(cx + r_mid, cy), 1.0);
+            poly.is_closed = true;
+            poly.constant_width = w;
+            EntityType::LwPolyline(poly)
+        }
     }
 }
 
@@ -1322,7 +1988,7 @@ fn append_decoded_page_to_doc(
     has_dashed: &mut bool,
     decoded: DecodedPdfPage,
     coord_scale_override: Option<f64>,
-) {
+) -> Vec<(acadrust::Handle, usize)> {
     let force_model = coord_scale_override.is_some();
     let coord_scale = coord_scale_override.unwrap_or_else(|| {
         if decoded.page_idx == 0 {
@@ -1337,14 +2003,18 @@ fn append_decoded_page_to_doc(
         Some(format!("Page {}", decoded.page_idx + 1))
     };
 
-    let add_ent = |doc: &mut CadDocument, ent: EntityType| {
+    let mut order = Vec::with_capacity(decoded.paths.len() + decoded.texts.len());
+    let mut add_ent = |doc: &mut CadDocument, ent: EntityType, seq: usize| {
         let res = if let Some(ref lname) = layout_name {
             doc.add_entity_to_layout(ent, lname)
         } else {
             doc.add_entity(ent)
         };
-        if let Err(err) = res {
-            crate::cad_trace!("pdf_ingest.add_entity_failed", "error" => format!("{err}"));
+        match res {
+            Ok(h) => order.push((h, seq)),
+            Err(err) => {
+                crate::cad_trace!("pdf_ingest.add_entity_failed", "error" => format!("{err}"));
+            }
         }
     };
 
@@ -1357,9 +2027,10 @@ fn append_decoded_page_to_doc(
         if rp.dashed {
             *has_dashed = true;
         }
+        let seq = rp.stream_seq;
         let mut ent = build_cad_entity_from_raw(rp.geom.clone(), coord_scale);
         apply_path_style(&mut ent, &rp);
-        add_ent(doc, ent);
+        add_ent(doc, ent, seq);
     }
 
     for rt in decoded.texts {
@@ -1368,7 +2039,8 @@ fn append_decoded_page_to_doc(
                 crate::cad_trace!("pdf_ingest.add_layer_failed", "layer" => &rt.layer, "error" => format!("{err}"));
             }
         }
-        let h = (rt.height_mm * coord_scale).max(1e-3);
+        let h = (rt.height_mm * coord_scale).max(1e-7);
+        let seq = rt.stream_seq;
         let mut t = CadText::with_value(
             rt.text,
             Vector3::new(rt.x_mm * coord_scale, rt.y_mm * coord_scale, 0.0),
@@ -1377,9 +2049,10 @@ fn append_decoded_page_to_doc(
         .with_rotation(rt.angle_rad.rem_euclid(TAU));
         t.width_factor = rt.width_factor;
         let mut ent = EntityType::Text(t);
-        apply_text_style(&mut ent, &rt.layer, rt.rgb);
-        add_ent(doc, ent);
+        apply_text_style(&mut ent, &rt.layer, rt.rgb, rt.alpha);
+        add_ent(doc, ent, seq);
     }
+    order
 }
 
 struct PdfParallelFoldResult {
@@ -1444,6 +2117,7 @@ fn decode_all_pdf_pages_parallel(
                                 shared_budget: Some(&shared_budget),
                                 settings,
                                 curve_mode: PdfCurveMode::Native,
+                                capture_images: false,
                             },
                         )
                     })
@@ -1538,6 +2212,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
                         shared_budget: None,
                         settings: &settings,
                         curve_mode: PdfCurveMode::Native,
+                        capture_images: false,
                     },
                 )?;
                 single.max_raster_coverage_ratio =
@@ -1606,11 +2281,24 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
 
 /// Decode one target PDF page (`1`-based) directly into `*Model_Space` of a fresh `AC1027`
 /// `CadDocument` with explicit scale handling for `cad.importPdf`.
+#[cfg(test)]
 pub(crate) fn load_single_pdf_page_for_export(
     path: &Path,
     page_1based: usize,
     scale_mode: PdfScaleMode,
     curve_mode: PdfCurveMode,
+) -> Result<PdfExportOutcome, CadError> {
+    load_single_pdf_page_for_export_with_mode(path, page_1based, scale_mode, curve_mode, false)
+}
+
+/// Variant of [`load_single_pdf_page_for_export`] that also optionally captures decoded raster
+/// images so the caller can run VLM handoff checks before writing any sidecar PNG files to disk.
+pub(crate) fn load_single_pdf_page_for_export_with_mode(
+    path: &Path,
+    page_1based: usize,
+    scale_mode: PdfScaleMode,
+    curve_mode: PdfCurveMode,
+    capture_images: bool,
 ) -> Result<PdfExportOutcome, CadError> {
     let (pdf, _ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
     let pages = pdf.pages();
@@ -1629,7 +2317,7 @@ pub(crate) fn load_single_pdf_page_for_export(
     let entity_budget = pdf_entity_budget_from_repo();
     let settings = InterpreterSettings::default();
     crate::cache_version::check_cancelled_typed()?;
-    let decoded = decode_single_pdf_page(
+    let mut decoded = decode_single_pdf_page(
         &pdf,
         &pages[page_idx],
         &PdfDecodeOpts {
@@ -1638,6 +2326,7 @@ pub(crate) fn load_single_pdf_page_for_export(
             shared_budget: None,
             settings: &settings,
             curve_mode,
+            capture_images,
         },
     )?;
 
@@ -1646,7 +2335,11 @@ pub(crate) fn load_single_pdf_page_for_export(
     let vector_entities = decoded.paths.len();
     let text_entities = decoded.texts.len();
     let raster_images = decoded.raster_images;
+    let images = std::mem::take(&mut decoded.images);
+    let skipped_raster_images = decoded.skipped_raster_images;
     let short_strokes = decoded.short_strokes;
+    let unsupported_shadings = decoded.unsupported_shadings;
+    let unsupported_patterns = decoded.unsupported_patterns;
     let truncated_entities = decoded.truncated_entities;
     let is_nts = decoded.scale.is_nts;
     let (scale_ratio, scale_source, coord_scale, insunits) = match scale_mode {
@@ -1674,7 +2367,7 @@ pub(crate) fn load_single_pdf_page_for_export(
     let mut known_layers = HashSet::new();
     known_layers.insert("0".to_string());
     let mut has_dashed = false;
-    append_decoded_page_to_doc(
+    let entity_stream_order = append_decoded_page_to_doc(
         &mut doc,
         &mut known_layers,
         &mut has_dashed,
@@ -1699,10 +2392,16 @@ pub(crate) fn load_single_pdf_page_for_export(
         has_raster_underlay,
         is_raster_only,
         stroked_text_suspected,
+        unsupported_shadings,
+        unsupported_patterns,
         scale_ratio,
         scale_source,
         is_nts,
         truncated_entities,
+        coord_scale,
+        images,
+        skipped_raster_images,
+        entity_stream_order,
     })
 }
 
@@ -2297,5 +2996,406 @@ mod tests {
             .expect("export biarc curves");
         assert!(bia.doc.entities().any(|e| matches!(e, EntityType::Ellipse(_))));
         assert!(bia.doc.entities().any(|e| matches!(e, EntityType::LwPolyline(p) if p.vertices.iter().any(|v| v.bulge.abs() > 1e-4))));
+    }
+
+    #[test]
+    fn pr5_tr2_fillstroke_faux_bold_clip_gap_and_shading_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Tr=2 (FillStroke) must emit once, Tr=1 (Stroke-only) must still emit,
+        //    double-0 Tr faux-bold (0.08em shift) must dedup while "1100" keeps repeats,
+        //    clipped-out text must be dropped, and wide-gap columns must stay split.
+        let txt_stream = "\
+BT /F1 12 Tf 2 Tr 1 0 0 1 20 180 Tm (Title) Tj ET\n\
+BT /F1 12 Tf 1 Tr 1 0 0 1 20 160 Tm (OUTLINE) Tj ET\n\
+BT /F1 12 Tf 0 Tr 1 0 0 1 20 140 Tm (BOLD) Tj ET\n\
+BT /F1 12 Tf 0 Tr 1 0 0 1 20.8 140 Tm (BOLD) Tj ET\n\
+BT /F1 12 Tf 0 Tr 1 0 0 1 20 120 Tm (1100) Tj ET\n\
+BT /F1 12 Tf 0 Tr 1 0 0 1 20 100 Tm (L) Tj 1 0 0 1 42 100 Tm (R) Tj ET\n\
+q 0 0 120 120 re W n BT /F1 12 Tf 0 Tr 1 0 0 1 150 60 Tm (CLIPPED) Tj ET Q\n\
+q 0 0 120 120 re W n BT /F1 12 Tf 0 Tr 1 0 0 1 20 60 Tm (KEPT) Tj ET Q\n";
+        let t_path = dir.path().join("pr5_text.pdf");
+        std::fs::write(
+            &t_path,
+            build_minimal_pdf(220.0, 220.0, 0, txt_stream, None, false),
+        )
+        .unwrap();
+        let t_out = load_single_pdf_page_for_export(
+            &t_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export pr5_text");
+        let texts: Vec<String> = t_out
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) => Some(t.value.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|s| s == "Title"), "Tr=2 duplicated/missing: {texts:?}");
+        assert!(texts.iter().any(|s| s == "OUTLINE"), "Tr=1 missing: {texts:?}");
+        assert_eq!(
+            texts.iter().filter(|s| s.as_str() == "BOLD").count(),
+            1,
+            "double-0 Tr faux-bold must dedup: {texts:?}"
+        );
+        assert!(texts.iter().any(|s| s == "1100"), "real repeated chars lost: {texts:?}");
+        assert!(texts.iter().any(|s| s == "L") && texts.iter().any(|s| s == "R"), "columns merged: {texts:?}");
+        assert!(texts.iter().any(|s| s == "KEPT"), "in-clip text dropped: {texts:?}");
+        assert!(!texts.iter().any(|s| s.contains("CLIPPED")), "clipped-out text leaked: {texts:?}");
+
+        // 2. Axial `/Shading` (`sh`) must NOT become a solid ACI 7 black HATCH.
+        let mut sh_pdf = Vec::<u8>::new();
+        let sh_stream = "q 10 10 40 40 re W n /Sh0 sh Q\n";
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{sh_stream}\nendstream", sh_stream.len()),
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>".to_string(),
+        ];
+        use std::io::Write as _;
+        sh_pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let mut offs = vec![0usize];
+        for (i, body) in objs.iter().enumerate() {
+            offs.push(sh_pdf.len());
+            let _ = writeln!(sh_pdf, "{} 0 obj\n{body}\nendobj", i + 1);
+        }
+        let xp = sh_pdf.len();
+        let _ = writeln!(sh_pdf, "xref\n0 {}", objs.len() + 1);
+        let _ = writeln!(sh_pdf, "0000000000 65535 f ");
+        for off in offs.iter().skip(1) {
+            let _ = writeln!(sh_pdf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            sh_pdf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xp}\n%%EOF",
+            objs.len() + 1
+        );
+        let sh_path = dir.path().join("pr5_shading.pdf");
+        std::fs::write(&sh_path, sh_pdf).unwrap();
+        let sh_out = load_single_pdf_page_for_export(
+            &sh_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export pr5_shading");
+        let hatch_count = sh_out
+            .doc
+            .entities()
+            .filter(|e| matches!(e, EntityType::Hatch(_)))
+            .count();
+        assert_eq!(hatch_count, 0, "shading must not become fake ACI 7 black HATCH");
+        assert!(sh_out.unsupported_shadings >= 1, "expected unsupported_shadings >= 1");
+    }
+
+    #[test]
+    fn pr6_micro_scale_text_preserves_true_height_and_width_factor_fits_pdf_span() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. AutoCAD-style `0.03 0 0 0.03 0 0 cm` scaling: 0.25 pt * 0.03 = 0.0075 pt (~0.0026 mm).
+        //    Must NOT be inflated to 0.1 / 0.05 mm, and separate labels 0.05 pt*0.03? No: 2 pt*0.03 = 0.021 mm
+        //    apart (~8x true height) must stay separate instead of fusing into one giant string.
+        let micro_stream = "\
+0.03 0 0 0.03 0 0 cm\n\
+BT /F1 0.25 Tf 0 Tr 1 0 0 1 100 100 Tm (A) Tj 1 0 0 1 102 100 Tm (B) Tj ET\n";
+        let m_path = dir.path().join("pr6_micro.pdf");
+        std::fs::write(&m_path, build_minimal_pdf(595.0, 842.0, 0, micro_stream, None, false)).unwrap();
+        let m_out = load_single_pdf_page_for_export(
+            &m_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export micro pdf");
+        let texts: Vec<_> = m_out
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 2, "micro labels must stay split: {:?}", texts.iter().map(|t| &t.value).collect::<Vec<_>>());
+        for t in &texts {
+            assert!(
+                t.height < 0.01,
+                "micro text height inflated to {} (expected < 0.01 mm)",
+                t.height
+            );
+        }
+
+        // 2. Horizontally condensed text (`0.65` X scale via Tm) must write fitted width_factor < 0.9.
+        let cond_stream = "BT /F1 12 Tf 0 Tr 0.65 0 0 1 20 100 Tm (CONDENSED) Tj ET\n";
+        let c_path = dir.path().join("pr6_cond.pdf");
+        std::fs::write(&c_path, build_minimal_pdf(200.0, 200.0, 0, cond_stream, None, false)).unwrap();
+        let c_out = load_single_pdf_page_for_export(
+            &c_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export condensed pdf");
+        let cond = c_out
+            .doc
+            .entities()
+            .find_map(|e| match e {
+                EntityType::Text(t) if t.value == "CONDENSED" => Some(t),
+                _ => None,
+            })
+            .expect("condensed text present");
+        assert!(
+            cond.width_factor < 0.90 && cond.width_factor >= 0.25,
+            "expected condensed width_factor in [0.25, 0.90), got {}",
+            cond.width_factor
+        );
+    }
+
+    #[test]
+    fn pr7_sidecar_raster_images_attach_with_imagedef_and_reactor() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("with_img.pdf");
+        let stream = "q 40 0 0 20 10 10 cm /Im0 Do Q\n0 0 0 RG 0.5 w 10 10 40 20 re S\n";
+        std::fs::write(&pdf_path, build_minimal_pdf(100.0, 100.0, 0, stream, None, true)).unwrap();
+
+        let mut out = load_single_pdf_page_for_export_with_mode(
+            &pdf_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+            true,
+        )
+        .expect("export pdf with image capture");
+        assert_eq!(out.images.len(), 1, "expected 1 captured raster image");
+
+        let dxf_out = dir.path().join("exported.dxf");
+        let report = crate::pdf_images::write_sidecar_images_and_attach(
+            &mut out.doc,
+            &out.images,
+            &out.entity_stream_order,
+            &dxf_out,
+            out.coord_scale,
+        )
+        .expect("attach sidecar image");
+        assert_eq!(report.exported_images, 1);
+        assert_eq!(report.unique_files, 1);
+        assert_eq!(report.skipped_images, 0);
+        let sidecar = dir.path().join("exported_images");
+        assert!(sidecar.is_dir(), "sidecar dir missing");
+        let pngs: Vec<_> = std::fs::read_dir(&sidecar).unwrap().flatten().collect();
+        assert_eq!(pngs.len(), 1, "expected 1 sidecar PNG");
+
+        let img_ent = out
+            .doc
+            .entities()
+            .find_map(|e| match e {
+                EntityType::RasterImage(ri) => Some(ri),
+                _ => None,
+            })
+            .expect("RasterImage entity missing");
+        let def_h = img_ent.definition_handle.expect("definition_handle missing");
+        let reactor_h = img_ent
+            .definition_reactor_handle
+            .expect("reactor_handle missing");
+        match out.doc.objects.get(&def_h) {
+            Some(acadrust::objects::ObjectType::ImageDefinition(def)) => {
+                assert!(def.file_name.starts_with("exported_images/img_"));
+                assert!(def.reactors.contains(&reactor_h));
+            }
+            other => panic!("expected ImageDefinition, got {other:?}"),
+        }
+        assert!(matches!(
+            out.doc.objects.get(&reactor_h),
+            Some(acadrust::objects::ObjectType::ImageDefinitionReactor(_))
+        ));
+    }
+
+    #[test]
+    fn pr8_zero_length_strokes_obey_iso32000_line_cap_and_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("iso_dots.pdf");
+        // 1) Butt cap (0 J) & square cap (2 J) zero-length strokes -> no output.
+        // 2) Round cap (1 J) with 0 w -> no output.
+        // 3) Round cap (1 J) with 4 w repeated twice -> deduplicated into 1 DONUT LwPolyline.
+        // 4) Micro-scale `0.03 cm` round cap with 24 w -> exact scaled DONUT diameter.
+        // 5) Real non-zero stroke -> preserved as LINE.
+        let stream = "\
+0 J 4 w 10 10 m 10 10 l S\n\
+2 J 4 w 20 10 m 20 10 l S\n\
+1 J 0 w 30 10 m 30 10 l S\n\
+1 J 4 w 40 10 m 40 10 l S\n\
+1 J 4 w 40 10 m 40 10 l S\n\
+0 J 1 w 50 10 m 55 10 l S\n\
+0 J 1 w 55 10 m 50 10 l S\n\
+1 1 1 rg 180 180 5 5 re f\n\
+0 J 1 w 50 10 m 55 10 l S\n\
+1 1 1 rg 45 5 15 15 re f\n\
+0 J 1 w 50 10 m 55 10 l S\n\
+q 0.03 0 0 0.03 0 0 cm 1 J 24 w 1000 1000 m 1000 1000 l S Q\n";
+        std::fs::write(
+            &pdf_path,
+            build_minimal_pdf(200.0, 200.0, 0, stream, None, false),
+        )
+        .unwrap();
+
+        let out = load_single_pdf_page_for_export(
+            &pdf_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export iso_dots.pdf");
+
+        let mut lines = 0usize;
+        let mut donuts: Vec<(f64, bool, usize)> = Vec::new();
+        for e in out.doc.entities() {
+            match e {
+                EntityType::Line(_) => lines += 1,
+                EntityType::LwPolyline(p) => {
+                    assert!(
+                        p.vertices.iter().all(|v| (v.bulge - 1.0).abs() < 1e-12),
+                        "expected DONUT bulge == 1.0"
+                    );
+                    donuts.push((p.constant_width, p.is_closed, p.vertices.len()));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(lines, 2, "reversed dup collapses, line after opaque fill stays");
+        assert_eq!(donuts.len(), 2, "expected 2 deduped DONUT dots, got {donuts:?}");
+        for &(cw, closed, vlen) in &donuts {
+            assert!(closed && vlen == 2, "expected closed 2-vertex DONUT");
+            assert!(cw > 0.0);
+        }
+        let mut widths: Vec<f64> = donuts.iter().map(|d| d.0).collect();
+        widths.sort_by(f64::total_cmp);
+        let expect_micro = 24.0 * 0.03 * PT_TO_MM * 0.5;
+        let expect_four = 4.0 * PT_TO_MM * 0.5;
+        assert!((widths[0] - expect_micro).abs() < 1e-6, "got {}, want {expect_micro}", widths[0]);
+        assert!((widths[1] - expect_four).abs() < 1e-6, "got {}, want {expect_four}", widths[1]);
+    }
+
+    #[test]
+    fn pdf_extgstate_and_transparency_group_alpha_propagate_to_cad_entities() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pdf_path = dir.path().join("alpha_watermark.pdf");
+        let form_stream = "0 0 0 rg BT /F1 12 Tf 20 80 Td (GROUP) Tj ET";
+        let page_stream = "\
+q /GS20 gs 0 0 0 rg 0 0 0 RG BT /F1 24 Tf 10 20 Td (DRAFT) Tj ET 10 10 m 80 10 l S Q\n\
+q /GS50 gs /Fm1 Do Q\n\
+q /GS0 gs 0 0 0 rg 0 0 0 RG BT /F1 12 Tf 10 120 Td (HIDDEN_VIS) Tj ET 10 110 m 80 110 l S 3 Tr BT /F1 12 Tf 10 140 Td (SHX_3TR) Tj ET Q\n\
+q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
+        let objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> /ExtGState << /GS20 6 0 R /GS50 7 0 R /GS0 8 0 R >> /XObject << /Fm1 9 0 R >> >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{page_stream}\nendstream", page_stream.len()),
+            "<< /Type /ExtGState /ca 0.2 /CA 0.2 >>".to_string(),
+            "<< /Type /ExtGState /ca 0.5 /CA 0.5 >>".to_string(),
+            "<< /Type /ExtGState /ca 0.0 /CA 0.0 >>".to_string(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /Type /Group /S /Transparency /I true >> /Resources << /Font << /F1 4 0 R >> >> /Length {} >>\nstream\n{form_stream}\nendstream",
+                form_stream.len()
+            ),
+        ];
+        let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+        let mut offsets = vec![0usize];
+        for (i, body) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for off in offsets.iter().skip(1) {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n", objs.len() + 1).as_bytes(),
+        );
+        std::fs::write(&pdf_path, pdf).expect("write pdf");
+
+        let out = load_single_pdf_page_for_export(
+            &pdf_path,
+            1,
+            PdfScaleMode::Paper,
+            PdfCurveMode::Native,
+        )
+        .expect("export alpha_watermark.pdf");
+
+        let mut texts = std::collections::HashMap::new();
+        let mut line_tr = Vec::new();
+        for e in out.doc.entities() {
+            match e {
+                EntityType::Text(t) => {
+                    texts.insert(t.value.clone(), t.common.transparency);
+                }
+                EntityType::Line(l) => {
+                    line_tr.push(l.common.transparency);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(texts.get("DRAFT"), Some(&acadrust::types::Transparency::Explicit(204)));
+        assert_eq!(texts.get("GROUP"), Some(&acadrust::types::Transparency::Explicit(127)));
+        assert_eq!(texts.get("OPAQUE"), Some(&acadrust::types::Transparency::ByLayer));
+        assert!(!texts.contains_key("HIDDEN_VIS"), "visible alpha=0 text must be dropped");
+        assert_eq!(texts.get("SHX_3TR"), Some(&acadrust::types::Transparency::ByLayer), "3 Tr searchable text must survive");
+        assert_eq!(line_tr, vec![acadrust::types::Transparency::Explicit(204)], "alpha=0 line dropped, /CA 0.2 kept");
+    }
+
+    #[test]
+    fn build_gid_to_unicode_map_handles_valid_symbol_and_invalid_fonts() {
+        // Minimal sfnt with a single Windows Unicode BMP cmap format-4 table mapping:
+        // 'E' (0x0045) -> GID 0x0028, 'P' (0x0050) -> GID 0x0033, '云' (0x4E91) -> GID 0x04C1.
+        let build_sfnt = |enc_id: u16| -> Vec<u8> {
+            let starts: [u16; 4] = [0x0045, 0x0050, 0x4E91, 0xFFFF];
+            let ends: [u16; 4] = [0x0045, 0x0050, 0x4E91, 0xFFFF];
+            let deltas: [i16; 4] = [
+                (0x0028i32 - 0x0045i32) as i16,
+                (0x0033i32 - 0x0050i32) as i16,
+                (0x04C1i32 - 0x4E91i32) as i16,
+                1,
+            ];
+            let mut f4 = Vec::new();
+            let seg_count = starts.len() as u16;
+            let len = 16 + seg_count * 8;
+            for v in [4u16, len, 0, seg_count * 2, 8, 2, 0] {
+                f4.extend_from_slice(&v.to_be_bytes());
+            }
+            for v in ends { f4.extend_from_slice(&v.to_be_bytes()); }
+            f4.extend_from_slice(&0u16.to_be_bytes());
+            for v in starts { f4.extend_from_slice(&v.to_be_bytes()); }
+            for v in deltas { f4.extend_from_slice(&v.to_be_bytes()); }
+            for _ in 0..seg_count { f4.extend_from_slice(&0u16.to_be_bytes()); }
+
+            let mut cmap = Vec::new();
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+            cmap.extend_from_slice(&1u16.to_be_bytes());
+            cmap.extend_from_slice(&3u16.to_be_bytes()); // Windows
+            cmap.extend_from_slice(&enc_id.to_be_bytes());
+            cmap.extend_from_slice(&12u32.to_be_bytes());
+            cmap.extend_from_slice(&f4);
+
+            let mut sfnt = Vec::new();
+            sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            for v in [1u16, 16, 0, 0] { sfnt.extend_from_slice(&v.to_be_bytes()); }
+            sfnt.extend_from_slice(b"cmap");
+            sfnt.extend_from_slice(&0u32.to_be_bytes());
+            sfnt.extend_from_slice(&28u32.to_be_bytes());
+            sfnt.extend_from_slice(&(cmap.len() as u32).to_be_bytes());
+            sfnt.extend_from_slice(&cmap);
+            sfnt
+        };
+        let unicode_map = build_gid_to_unicode_map(&build_sfnt(1));
+        assert_eq!(unicode_map.get(&0x0028), Some(&'E'));
+        assert_eq!(unicode_map.get(&0x0033), Some(&'P'));
+        assert_eq!(unicode_map.get(&0x04C1), Some(&'云'));
+        assert!(build_gid_to_unicode_map(&build_sfnt(0)).is_empty(), "symbol cmap must be rejected");
+        assert!(build_gid_to_unicode_map(b"not-a-font").is_empty());
     }
 }

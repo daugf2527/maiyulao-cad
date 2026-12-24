@@ -84,6 +84,10 @@ pub struct TarchDecodedEntity {
     /// token; `None` when the offset is present or not applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimline_offset_unavailable_reason: Option<String>,
+    /// Optional multi-polyline detail strokes (e.g. stair treads and wells)
+    /// emitted verbatim by renderers and folded into `bbox_2d_scaled`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_polylines: Vec<CustomPolyline>,
     /// Why no dimension run (anchor, direction, measurements) was decoded, as a
     /// stable snake_case token; `None` when a run was decoded or not applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,6 +243,9 @@ impl TarchDecodedEntity {
             fold(&chain.measured);
             fold(&chain.dimline);
         }
+        for poly in &self.detail_polylines {
+            fold(&poly.points);
+        }
         acc
     }
 
@@ -246,6 +253,13 @@ impl TarchDecodedEntity {
     pub fn bbox_2d(&self) -> Option<(f64, f64, f64, f64)> {
         self.bbox_2d_scaled(1.0)
     }
+}
+
+/// Domain-agnostic 2D polyline stroke attached to a [`TarchDecodedEntity`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomPolyline {
+    pub points: Vec<[f64; 2]>,
+    pub closed: bool,
 }
 
 pub struct CustomOutline {
@@ -313,6 +327,8 @@ pub fn decode_single_tarch_dxf_entity_scaled(
                 dxf_codes: u.raw_dxf_codes.clone().unwrap_or_default(),
                 dim_scale: Some(dim_scale),
                 entity_mode: u.common.entity_mode,
+                dwg_source_version: u.dwg_source_version.map(|v| v.as_str().to_string()),
+                dwg_handle_bits: u.dwg_handle_bits,
                 ..Default::default()
             };
             (u.dxf_name.clone(), view)
@@ -653,6 +669,7 @@ mod dimension_chain_tests {
             object_scale: None,
             object_scale_source: None,
             dimline_offset_unavailable_reason: None,
+            detail_polylines: Vec::new(),
             dimension_run_unavailable_reason: None,
         }
     }

@@ -953,9 +953,9 @@ const DIFF_ARGS: &[ArgSpec] = &[
 ];
 
 macro_rules! operations_schema {
-    () => { r#"{"type":"array","minItems":1,"maxItems":1024,"items":{
+    () => { r#"{"type":"array","minItems":1,"maxItems":500000,"items":{
         "type":"object","required":["op"],
-        "description":"Ordered XY Model commands. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to; set expected_old guards the values it replaces. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
+        "description":"Ordered XY Model commands. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to; set expected_old guards the values it replaces. add and set also accept start/end for from/to and text for value. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
         "properties":{
             "op":{"enum":["add","set","offset","trim","extend","join","break","fillet","chamfer","mirror","array","bind_parameter","set_parameter","move_insert","move","copy","rotate","scale","delete"]},
             "targets":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["of","field"],"properties":{"of":{"type":"string"},"field":{"enum":["from","to","translate","radius","attribute"]},"direction":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tag":{"type":"string"}}},"description":"Explicit dependents of a linear dimension. LINE fields require direction per unit change; attribute requires tag. Radius or attribute must equal the driving value."},
@@ -972,7 +972,7 @@ macro_rules! operations_schema {
             "layer":{"type":"string"},"color":{"type":"integer"},"linetype":{"type":"string"},
             "lineweight":{"type":["integer","string"]},"text_override":{"type":"string"},"offset":{"type":"number"},
             "distance":{"type":"number","exclusiveMinimum":0},"side":{"enum":["left","right","inside","outside"]},
-            "against":{"type":"array","items":{"type":"string"}},"end":{"enum":["start","end"]},
+            "against":{"type":"array","items":{"type":"string"}},"end":{"anyOf":[{"enum":["start","end"]},{"type":["array","object"]}],"description":"extend: the end to move. add/set: alias of to."},
             "handles":{"type":"array","items":{"type":"string"}},"refs":{"type":"array","items":{"type":"string"}},
             "tolerance":{"type":"number","minimum":0},"delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
             "angle_deg":{"type":"number"},"factor":{"type":"number","exclusiveMinimum":0}
@@ -1046,7 +1046,7 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
                 "points":{"type":"array","minItems":3,"maxItems":4097,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"description":"Polygon boundary in Model XY, 3 to 4096 vertices. The first point may be repeated at the end."},
                 "show_frame":{"type":"boolean","description":"Sets the drawing-wide WIPEOUT frame mode to 1 (true) or 0 (false). Prefer top-level wipeout_frame for one setting per drawing."}
             }}}],
-            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. point: at (native POINT at Z=0). line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y) or rotation_deg,offset or dim_line_point,text_middle_point?,ext_line_rotation_deg?,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset/dim_line_point and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?. wipeout: points,show_frame?."
+            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. point: at (native POINT at Z=0). line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y) or rotation_deg,offset or dim_line_point,text_middle_point?,ext_line_rotation_deg?,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset/dim_line_point and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?. wipeout: points,show_frame?. Aliases: start,end for from,to (line, rect, dimension); text for value (text, mtext, multileader)."
         }}
     }
 }"#);
@@ -1056,6 +1056,7 @@ const EDIT_SCHEMA: &str = concat!(r#"{
     "properties":{
         "snapshot_version":{"type":"string","minLength":1,"description":"From create, edit or query for this input file"},
         "dry_run":{"type":"boolean","default":false,"description":"Stage and verify the actual file without publishing. Supply a new same-format out path."},
+        "max_operations":{"type":"integer","minimum":1,"maximum":500000,"default":10000,"description":"Per-request operation budget. Defaults to 10000; use a smaller value to fail fast. The hard limit is 500000."},
         "assertions":{"type":"array","maxItems":1024,"description":"Verify staged Model entities before publication. Native drawing coordinates, absolute tolerance. Handles may be batch IDs.",
             "items":{"oneOf":[
                 {"type":"object","additionalProperties":false,"required":["type","handles"],"properties":{
@@ -1310,7 +1311,7 @@ Execute JavaScript/TypeScript in-process against the pure-Rust CAD kernel via gl
 
 API CONTRACT (`globalThis.cad`):
 - Open & cache drawing: `const doc = cad.open(path, { layout?, auto_rotate?, include_hidden?, max_file_bytes? })` -> `DrawingDoc`:
-  - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
+  - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, bbox_unavailable_reason, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
   - `doc.hiddenLayers()` -> `{ hidden_layer_entity_count, hidden_by_layer }`
   - `doc.snapshotVersion()` -> string
   - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, text?, height?, rotation?, block_name?, scale?, measurement?`)

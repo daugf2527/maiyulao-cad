@@ -17,9 +17,11 @@ ERROR = "split-frame PDF export does not support bbox or norm"
 def drawing(tmp_path):
     doc = ezdxf.new("R2018", units=4)
     model = doc.modelspace()
-    for x in (0, 1000):
+    for sheet, x in enumerate((0, 1000), start=1):
         model.add_lwpolyline([(x, 0), (x + 420, 0), (x + 420, 297), (x, 297)], close=True)
         model.add_line((x + 30, 30), (x + 300, 200))
+        for y, label in ((70, f"SHEET-{sheet}"), (140, "PLAN"), (210, "REV A")):
+            model.add_text(label, height=8).set_placement((x + 40, y))
     path = tmp_path / "frames.dxf"
     doc.saveas(path)
     return path
@@ -83,6 +85,19 @@ def test_mcp_split_pdf_rejects_explicit_crop(binary, drawing, tool, key, value):
     assert not out.exists()
 
 
+
+
+def _pdf_sheet_labels(path):
+    import pymupdf
+
+    labels = []
+    with pymupdf.open(path) as pdf:
+        for page in pdf:
+            markers = set(page.get_text().split()) & {"SHEET-1", "SHEET-2"}
+            assert len(markers) == 1, (path, markers)
+            labels.extend(markers)
+    return sorted(labels)
+
 @pytest.mark.parametrize("entry", ["pdf", "render", "cad_pdf", "cad_render"])
 def test_split_without_crop_and_unsplit_with_crop_still_work(binary, drawing, entry):
     frame_dir = drawing.parent / "frames-out"
@@ -104,8 +119,10 @@ def test_split_without_crop_and_unsplit_with_crop_still_work(binary, drawing, en
         split = json.loads(split_process.stdout)
         crop = json.loads(crop_process.stdout)
 
-    assert split["frame_count"] > 0
-    assert Path(split["combined_pdf_path"]).read_bytes().startswith(b"%PDF-")
+    assert split["frame_count"] == 2
+    assert _pdf_sheet_labels(split["combined_pdf_path"]) == ["SHEET-1", "SHEET-2"]
+    sheet_files = [item["pdf_path"] for item in split["items"]]
+    assert sorted(_pdf_sheet_labels(path) for path in sheet_files) == [["SHEET-1"], ["SHEET-2"]]
     assert len(crop["pages"]) == 1
     assert crop["pages"][0]["bbox"] == BBOX
     assert crop_pdf.read_bytes().startswith(b"%PDF-")

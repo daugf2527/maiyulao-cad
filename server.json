@@ -7,12 +7,12 @@
     "url": "https://github.com/daugf2527/maiyulao-cad",
     "source": "github"
   },
-  "version": "12.1.0",
+  "version": "12.2.0",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/daugf2527/maiyulao-cad/releases/download/v12.0.0/maiyulao-cad-12.0.0.mcpb",
-      "fileSha256": "b1eed24558ea9d687492723a336702cade68c54ff088f0043bf6a26f6b34f24b",
+      "identifier": "https://github.com/daugf2527/maiyulao-cad/releases/download/v12.2.0/maiyulao-cad-12.2.0.mcpb",
+      "fileSha256": "cc80cee6b5de059c97cf83291c5f72e59f81761c49a12ee1d685a0cad1f1e41a",
       "transport": {
         "type": "stdio"
       }
