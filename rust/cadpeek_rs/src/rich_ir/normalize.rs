@@ -772,7 +772,7 @@ enum XrefModelBboxEntry<'a> {
         ins: &'a acadrust::entities::Insert,
         unclipped_box: Option<(f64, f64, f64, f64)>,
     },
-    Segment(acadrust::types::Vector3, acadrust::types::Vector3),
+    Segment(&'a acadrust::entities::Line),
     Point(acadrust::types::Vector3),
     Box((f64, f64, f64, f64)),
 }
@@ -841,7 +841,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                     if anno.is_identity() {
                         match xe {
                             EntityType::Line(ln) => {
-                                local_entries.push(XrefModelBboxEntry::Segment(ln.start, ln.end));
+                                local_entries.push(XrefModelBboxEntry::Segment(ln));
                                 continue;
                             }
                             EntityType::Point(pt) => {
@@ -1056,9 +1056,12 @@ fn collect_prepared_xref_insert_boxes(
                         }
                     }
                 }
-                XrefModelBboxEntry::Segment(s0, s1) => {
-                    let p0 = rx_mat.apply_xyz_xy(s0.x, s0.y, s0.z);
-                    let p1 = rx_mat.apply_xyz_xy(s1.x, s1.y, s1.z);
+                XrefModelBboxEntry::Segment(ln) => {
+                    if cad_kernel::entity_geom::polyline::is_degenerate_origin_line(ln, &rx_mat) {
+                        continue;
+                    }
+                    let p0 = rx_mat.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z);
+                    let p1 = rx_mat.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z);
                     if next_clips.is_empty() {
                         let wb = (p0.0.min(p1.0), p0.1.min(p1.1), p0.0.max(p1.0), p0.1.max(p1.1));
                         if is_finite_box(wb) {
