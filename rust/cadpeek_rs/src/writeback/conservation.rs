@@ -398,6 +398,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         }
         (EntityType::Polyline2D(x), EntityType::Polyline2D(y)) => {
             x.flags == y.flags
+                && x.seqend_line_weight == y.seqend_line_weight
                 && near(x.normal, y.normal)
                 && close(x.elevation, y.elevation)
                 && close(x.thickness, y.thickness)
@@ -405,6 +406,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 && close(x.end_width, y.end_width)
                 && paired(&x.vertices, &y.vertices, |u, v| {
                     near(u.location, v.location)
+                        && u.line_weight == v.line_weight
                         && close(u.bulge, v.bulge)
                         && close(u.start_width, v.start_width)
                         && close(u.end_width, v.end_width)
