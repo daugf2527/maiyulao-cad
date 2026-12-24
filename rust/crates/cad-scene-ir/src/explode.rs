@@ -462,7 +462,7 @@ pub fn expand_checked(
     res.unwrap_or_default()
 }
 
-mod region;
+pub(crate) mod region;
 mod shared;
 mod surface_cache;
 pub use shared::{expand_shared, with_shared_expansions, Expansion};

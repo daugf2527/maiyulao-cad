@@ -209,6 +209,8 @@ pub struct SceneEntity {
     /// True when this entity originates from a non-plottable layer in its owning document / host
     /// `XREF|LAYER` override (preserving nonplot exclusions across attached XREFs).
     pub nonplot_in_source: bool,
+    /// True on the wire rows of a REGION whose area could not be computed. Not serialized.
+    pub area_omitted: bool,
     /// Optional per-segment `(signed_delta_area, exact_arc_length)` metadata for open curved entities
     /// (`ARC`, open bulge `LWPOLYLINE`) so stitched planar cycles preserve exact Green's Theorem
     /// area and analytic arc perimeter (`V6-09b`).
@@ -1170,7 +1172,8 @@ pub struct NormalizedScene {
     pub hidden_by_layer: BTreeMap<String, usize>,
     pub calibrated_scale: Option<crate::CalibratedScale>,
     pub spline_errors: Vec<String>,
-    // Wire projections contribute length but never enter the planar loop solver.
+    pub(super) omitted_regions: region_area::OmittedRegions,
+    // Other wire projections contribute length but never enter the planar loop solver.
     pub projection_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
@@ -1199,6 +1202,13 @@ impl NormalizedScene {
     /// limits, missing/cyclic XREFs, spline/projection errors, plot unit errors, and document
     /// probe reasons), deduplicated in deterministic order.
     pub fn degraded_reasons(&self) -> Vec<String> {
+        let mut reasons = self.placement_reasons();
+        reasons.extend(self.omitted_regions.reason());
+        reasons
+    }
+
+    /// [`Self::degraded_reasons`] of a request that reads no areas.
+    pub(super) fn placement_reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
         let mut push_unique = |reason: String| {
             if !reasons.contains(&reason) {
@@ -1411,6 +1421,7 @@ impl NormalizedScene {
                     .iter()
                     .chain(&self.projection_errors)
                     .cloned()
+                    .chain(self.omitted_regions.reason())
                     .collect(),
             },
             shared_rtree: Some(&self.entity_rtree),
@@ -1487,6 +1498,7 @@ impl NormalizedScene {
                     .get_or_init(|| {
                         let mut reasons = self.spline_errors.clone();
                         reasons.extend_from_slice(&self.projection_errors);
+                        reasons.extend(self.omitted_regions.reason());
                         reasons.push(reason);
                         Box::new(cad_kernel::CanonicalScene::from_entities(
                                 self.path.clone(),

@@ -1743,6 +1743,8 @@ pub struct AreaCollectScope<'a> {
 pub struct CollectedSceneAreaInputs<'a> {
     pub by_space: HashMap<String, AreaSpaceBucket<'a>>,
     pub excluded_nonplot_map: HashMap<String, (String, usize, f64)>,
+    /// Boxes of the selected REGION instances whose area is missing.
+    pub omitted_regions: Vec<[f64; 4]>,
 }
 
 pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
@@ -2080,6 +2082,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
     let mut by_space: HashMap<String, AreaSpaceBucket<'a>> = HashMap::new();
     let mut excluded_nonplot_map: HashMap<String, (String, usize, f64)> = HashMap::new();
     let mut open_arc_candidates: Vec<usize> = Vec::new();
+    let mut omitted: Vec<usize> = Vec::new();
     let mut visible = |&idx: &usize| {
         let ent = &scene.entities[idx];
         if !scope.include_occluded && ent.occluded_by_wipeout {
@@ -2103,7 +2106,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
         // is set or the caller explicitly filtered for that layer.
         let is_geom_for_area = matches!(
             ent.etype.as_str(),
-            "HATCH" | "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" | "LINE" | "ARC"
+            "HATCH" | "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" | "LINE" | "ARC" | "REGION"
         );
         if is_geom_for_area
             && !scene.layers.measure_entity(ent, scope.include_nonplot_layers, !layer_set.is_empty())
@@ -2164,6 +2167,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
                         .hatch_area_space += ent.area;
                 }
             }
+            "REGION" if ent.area_omitted => omitted.push(idx),
             "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ARC" | "ELLIPSE" | "SPLINE"
                 if ent.closed_for_area() =>
             {
@@ -2298,6 +2302,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
     CollectedSceneAreaInputs {
         by_space,
         excluded_nonplot_map,
+        omitted_regions: region_area::omitted_boxes(scene, &omitted),
     }
 }
 
@@ -2420,6 +2425,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     let CollectedSceneAreaInputs {
         mut by_space,
         excluded_nonplot_map,
+        omitted_regions,
     } = collect_scene_area_inputs(
         scene,
         candidate_indices,
@@ -2454,6 +2460,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     let mut incomplete_layers = HashSet::new();
     let mut unresolved_layers = 0;
     let mut degraded_reasons = collect_scene_input_degradations(scene);
+    degraded_reasons.extend(region_area::selection_reason(&omitted_regions));
     let mut any_incomplete = !degraded_reasons.is_empty();
     let mut any_area_degraded = any_incomplete;
     let mut used_curve_approx = false;

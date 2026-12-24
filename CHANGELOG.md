@@ -4,6 +4,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **REGION Area Certainty (#280)**: When the area of a REGION in the measured selection cannot be computed, `measure` and `audit` now withhold net and gross totals, report `area_certainty` `partial` or `unavailable` and name `acis_region_geometry_omitted(N)` instead of returning a total marked `exact`.
 - **REGION Placement (#280)**: Inside a drawing, REGION outlines no longer have their ACIS body placement applied twice, so `query`, `inspect`, `render` and block extents report them where they are drawn.
 ## [12.4.0] - 2026-12-25
 

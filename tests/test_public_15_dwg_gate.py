@@ -90,20 +90,24 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
         st = stats_drawing(dwg)
         lp = extract_loops(dwg, include_vertices=False, limit=50)
         aud = audit_drawing(dwg)
-        net_stats = common.quantity(st, "total_net_area")
-        net_loops = common.quantity(lp, "total_net_area")
-        net_audit = common.quantity(aud, "total_net_area_cad")
-        gross_stats = common.quantity(st, "total_gross_area")
-        gross_loops = common.quantity(lp, "total_gross_area")
-        gross_audit = common.quantity(aud, "total_gross_area_cad")
+        if any(r.startswith("acis_region_geometry_omitted(") for r in st["degraded_reasons"]):
+            assert st["total_net_area"] is lp["total_net_area"] is aud["total_net_area_cad"] is None, rel
+            assert st["total_gross_area_lower_bound"] == pytest.approx(exp["total_gross_area"], rel=1e-3), rel
+        else:
+            net_stats = common.quantity(st, "total_net_area")
+            net_loops = common.quantity(lp, "total_net_area")
+            net_audit = common.quantity(aud, "total_net_area_cad")
+            gross_stats = common.quantity(st, "total_gross_area")
+            gross_loops = common.quantity(lp, "total_gross_area")
+            gross_audit = common.quantity(aud, "total_gross_area_cad")
 
-        assert net_stats == pytest.approx(exp["total_net_area"], rel=1e-3, abs=1e-2), rel
-        assert gross_stats == pytest.approx(exp["total_gross_area"], rel=1e-3, abs=1e-2), rel
-        assert net_stats <= gross_stats + 1e-2, f"{rel} net > gross"
-        assert net_loops == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=loops net"
-        assert net_audit == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit net"
-        assert gross_loops == pytest.approx(gross_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=loops gross"
-        assert gross_audit == pytest.approx(gross_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit gross"
+            assert net_stats == pytest.approx(exp["total_net_area"], rel=1e-3, abs=1e-2), rel
+            assert gross_stats == pytest.approx(exp["total_gross_area"], rel=1e-3, abs=1e-2), rel
+            assert net_stats <= gross_stats + 1e-2, f"{rel} net > gross"
+            assert net_loops == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=loops net"
+            assert net_audit == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit net"
+            assert gross_loops == pytest.approx(gross_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=loops gross"
+            assert gross_audit == pytest.approx(gross_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit gross"
         assert common.quantity(st, "total_linear_length") == pytest.approx(exp["total_linear_length"], rel=1e-3, abs=1e-2), rel
         assert aud.get("total_dims") == exp["audit_total_dims"], rel
         assert aud.get("drawing_regime") == exp["drawing_regime"], rel

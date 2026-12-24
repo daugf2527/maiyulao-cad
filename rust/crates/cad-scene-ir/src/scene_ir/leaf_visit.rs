@@ -751,6 +751,7 @@ impl<'a> BuildCtx<'a> {
         }
         let cam = cad_kernel::transform::OrthoCamera3D::from_linear_transform(&leaf.world);
         let mut merged_bbox: Option<[f64; 4]> = None;
+        let area_omitted = matches!(e, EntityType::Region(_));
         let separate_conics = matches!(e, EntityType::Solid3D(_));
         if separate_conics {
             let m = leaf.world;
@@ -834,10 +835,14 @@ impl<'a> BuildCtx<'a> {
                     closed: is_closed,
                     height: 0.0,
                     rotation_deg: 0.0,
+                    area_omitted,
                     ..Default::default()
                 },
                 leaf.clips,
             );
+        }
+        if area_omitted {
+            region_area::OmittedRegions::count(&mut self.projection_errors, merged_bbox.is_some());
         }
         merged_bbox
     }

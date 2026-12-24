@@ -40,7 +40,7 @@ fn gap_projection_preserves_endpoints_and_degenerate_segments() {
     assert_eq!(project((-2., 0.), (1e16, 0.), (1., 0.)), (1., 0.));
 }
 
-fn add_xclip_to_insert(
+pub(super) fn add_xclip_to_insert(
     doc: &mut CadDocument,
     ins_handle: Handle,
     pts: Vec<Vector2>,
@@ -2049,6 +2049,7 @@ fn local_contours_move_buffers_and_reuse_nesting_for_clips() {
         bboxes: rings.iter().map(|p| bbox_from_points(p).unwrap()).collect(),
         source_approx: vec![false; rings.len()],
         contours: rings.into_iter().map(|p| (p, None, None, None, false)).collect(),
+        omitted_regions: Vec::new(),
         degraded_reasons: Vec::new(),
         empty_scene: false,
     };

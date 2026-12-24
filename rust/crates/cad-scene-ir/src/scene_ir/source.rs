@@ -1354,6 +1354,7 @@ pub(super) fn clip_area<'a>(
                     .iter()
                     .map(|&j| contours[j].4 && contours[j].1.is_none())
                     .collect(),
+                omitted_regions: Vec::new(),
                 degraded_reasons: Vec::new(),
                 empty_scene: false,
             };

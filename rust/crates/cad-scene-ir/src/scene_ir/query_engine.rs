@@ -300,6 +300,7 @@ pub fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> 
                 custom_decoded_text: src.custom_decoded_text,
                 occluded_by_wipeout: src.occluded_by_wipeout,
                 nonplot_in_source: src.nonplot_in_source,
+                area_omitted: src.area_omitted,
                 seg_curvatures: Vec::new(),
                 projected_arc: None,
                 spline_map: None,
@@ -848,7 +849,7 @@ pub fn block_instance_page<'a, Row>(
     let slice_start = offset.min(total);
     let returned = instances.len();
     let has_more = slice_start + returned < total;
-    let degraded_reasons = query_input_reasons(scene);
+    let degraded_reasons = scene.placement_reasons();
     BlockInstancesResult {
         snapshot_version: scene.doc_id().map(str::to_owned),
         ok: true,

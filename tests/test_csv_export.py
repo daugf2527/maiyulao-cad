@@ -59,7 +59,7 @@ def _stats(path, binary):
         blocks.append([row["block"], row["count"], row["dynamic_count"], ";".join(row["layers"])])
     for row in stats["by_layer"]:
         layers.append([row["layer"], row["entity_count"], f'{row["total_length"]:.3f}',
-                       f'{row["closed_area"]:.3f}'])
+                       "" if row["closed_area"] is None else f'{row["closed_area"]:.3f}'])
     assert len(layers) > 1 and len(blocks) > 1
     for tab, rows in [("blocks.csv", blocks), ("layers.csv", layers)]:
         for invocation in ("measure", "measure-text", "stats-text", "cad_measure", "cad_stats"):
