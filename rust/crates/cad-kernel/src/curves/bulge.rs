@@ -206,6 +206,16 @@ pub fn append_bulge_arc_pts(pts: &mut Vec<[f64; 2]>, p0: [f64; 2], p1: [f64; 2],
     visit_bulge_segment(p0, p1, bulge, viewport_steps, |p| pts.push(p));
 }
 
+pub fn append_bulge_arc_pts_policy(
+    pts: &mut Vec<[f64; 2]>,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    bulge: f64,
+    policy: ArcStepPolicy,
+) {
+    visit_bulge_segment(p0, p1, bulge, |a, r| policy.steps(a, r), |p| pts.push(p));
+}
+
 /// Stream borrowed vertices, including the closing segment when requested.
 pub fn visit_bulge_poly(
     vertices: impl Iterator<Item = ([f64; 2], f64)>,

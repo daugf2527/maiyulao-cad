@@ -275,6 +275,7 @@ pub(crate) fn decode_space_entity_at(
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     })
 }

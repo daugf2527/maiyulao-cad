@@ -20,7 +20,7 @@ use crate::domains::takeoff_defaults::{
     classify_entity_role, effective_room_closure_rules, is_opening_name_lexicon,
     is_segment_in_excluded_box, is_segment_on_axis_grid, EntityRole,
 };
-use crate::domains::tarch::{decode_tarch_entities, TarchEntityKind};
+use crate::domains::tarch::{decode_tarch_entities, TarchDecodedEntity, TarchEntityKind};
 use crate::doc_loader::load_cached_doc;
 use crate::rot_xy;
 use crate::scene_ir::{
@@ -162,23 +162,64 @@ fn is_room_name_candidate(s: &str) -> i32 {
     }
     // Ablatable architectural room keyword boost (Tier 4)
     if !crate::domain_lexicons_disabled() {
-        let cn_keys = [
-            "卧", "客厅", "起居", "餐厅", "厨房", "厨", "卫", "浴", "阳台", "书房", "储藏", "玄关",
-            "过道", "走道", "走廊", "门厅", "大堂", "办公", "会议", "电梯", "楼梯", "机房", "配电",
-            "设备", "茶水", "衣帽", "车库", "教室", "病房", "大厅", "间", "室", "厅", "房", "库",
+        let attr_suffixes = [
+            "净高度", "净高", "面积", "做法", "层高", "编号", "名称", "高度", "体积",
+            "备注", "说明", "统计", "合计", "小计", "净空", "数量", "序号", "类别",
+            "等级", "系数", "限值", "指标",
         ];
-        if cn_keys.iter().any(|k| t.contains(k)) {
+        if attr_suffixes.iter().any(|sf| t.ends_with(sf)) {
+            return -5;
+        }
+        let cn_specific = [
+            "卧", "客厅", "起居", "餐厅", "厨房", "厨", "卫", "浴", "阳台", "书房", "储藏",
+            "玄关", "过道", "走道", "走廊", "门厅", "大堂", "办公", "会议", "电梯", "楼梯",
+            "机房", "配电", "设备", "茶水", "衣帽", "车库", "教室", "病房", "大厅",
+        ];
+        if cn_specific.iter().any(|k| t.contains(k)) {
+            crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
+            return 100;
+        }
+        // Generic single-char room nouns must terminate the room name (allowing only trailing
+        // ASCII qualifiers or parenthetical tags like "(男)" / "（大）"), never matching mid-word
+        // inside column headers such as "空间净高度" or "房间面积".
+        let cn_generic_suffix = ["间", "室", "厅", "房", "库"];
+        let matches_generic_suffix = cn_generic_suffix.iter().any(|k| {
+            t.match_indices(k).any(|(idx, matched)| {
+                let rest = t[idx + matched.len()..].trim_start();
+                rest.is_empty()
+                    || rest.starts_with('(')
+                    || rest.starts_with('（')
+                    || rest.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | '#')
+                    })
+            })
+        });
+        if matches_generic_suffix {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return 100;
         }
         let en_keys = [
             "BEDROOM", "LIVING", "KITCHEN", "BATH", "TOILET", "WC", "OFFICE", "MEETING", "CONF",
-            "CORRIDOR", "HALL", "LOBBY", "BALCONY", "STUDY", "DINING", "STORAGE", "CLOSET", "ROOM",
-            "STAIR", "ELEV", "MECH", "GARAGE", "FOYER", "LOUNGE", "SHOP",
+            "CORRIDOR", "HALL", "LOBBY", "BALCONY", "STUDY", "DINING", "STORAGE", "CLOSET",
+            "ROOM", "STAIR", "ELEV", "MECH", "GARAGE", "FOYER", "LOUNGE", "SHOP",
         ];
         if en_keys.iter().any(|k| up.contains(k)) {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return 100;
+        }
+        // Prevent bare single-char generic nouns followed by non-ASCII words (e.g. "空间净高度",
+        // "房间类型") from leaking through the structural fallback below.
+        let has_midword_generic = cn_generic_suffix.iter().any(|k| {
+            t.match_indices(k).any(|(idx, matched)| {
+                let rest = t[idx + matched.len()..].trim_start();
+                !rest.is_empty()
+                    && !rest.starts_with('(')
+                    && !rest.starts_with('（')
+                    && rest.chars().any(|c| !c.is_ascii())
+            })
+        });
+        if has_midword_generic {
+            return -5;
         }
     }
     // Structural fallback (lexicon-free): short non-numeric CJK or multi-letter word
@@ -705,6 +746,566 @@ struct HatchSegParams {
     in_small_repeated_block: bool,
 }
 
+struct DecodedTarchSpace {
+    pts: Vec<[f64; 2]>,
+    bb: [f64; 4],
+    label_point: [f64; 2],
+    poly_area_cad: f64,
+    area_m2: f64,
+    perimeter_mm: f64,
+    handle: String,
+    layer: String,
+}
+
+struct TarchIngestCtx<'a> {
+    selected: &'a HashSet<String>,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    w_min: f64,
+    unit_to_mm: f64,
+    area_to_m2: f64,
+    unit_inferred: bool,
+}
+
+struct TarchIngestSink<'a> {
+    all_segs: &'a mut Vec<RawSeg>,
+    opening_hints: &'a mut Vec<OpeningHint>,
+    tarch_spaces: &'a mut Vec<DecodedTarchSpace>,
+    sheet_table_bboxes: &'a mut Vec<[f64; 4]>,
+}
+
+struct TarchReconcileCtx<'a> {
+    axis_grid: Option<&'a AxisGrid>,
+    mm_to_unit: f64,
+    unit_inferred: bool,
+}
+
+fn transform_tarch_pt(p: [f64; 2], ctx: &TarchIngestCtx<'_>) -> [f64; 2] {
+    if ctx.do_rot {
+        let (rx, ry) = rot_xy(p[0], p[1], ctx.cos_a, ctx.sin_a);
+        [rx, ry]
+    } else {
+        p
+    }
+}
+
+fn parse_tarch_space(te: &TarchDecodedEntity, ctx: &TarchIngestCtx<'_>) -> Option<DecodedTarchSpace> {
+    if !te.dxf_class.eq_ignore_ascii_case("TCH_SPACE")
+        || te.points.len() < 3
+        || te.points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite())
+    {
+        return None;
+    }
+    let parse_prop = |key: &str| -> Option<f64> {
+        te.properties
+            .get(key)
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let area_m2 = parse_prop("area_m2")?;
+    let perimeter_mm = parse_prop("perimeter_mm")?;
+    let mut pts: Vec<[f64; 2]> = te.points.iter().map(|&p| transform_tarch_pt(p, ctx)).collect();
+    if pts.len() > 3 {
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-6 {
+                pts.pop();
+            }
+        }
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    let pts = ensure_ccw(pts);
+    let poly_area_cad = poly_signed_area(&pts).abs();
+    let poly_perim_cad = polyline_perimeter(&pts, true);
+    if !poly_area_cad.is_finite() || poly_area_cad <= 1e-6 || !poly_perim_cad.is_finite() {
+        return None;
+    }
+    // Conservation self-check: decoded `area_m2` and `perimeter_mm` must match the polygon.
+    let (calc_area_m2, calc_perim_mm) = if ctx.unit_inferred {
+        (poly_area_cad * 1e-6, poly_perim_cad)
+    } else {
+        (poly_area_cad * ctx.area_to_m2, poly_perim_cad * ctx.unit_to_mm)
+    };
+    let area_tol = 0.05_f64.max(0.02 * area_m2.max(calc_area_m2));
+    let perim_tol = 5.0_f64.max(0.02 * perimeter_mm.max(calc_perim_mm));
+    if (area_m2 - calc_area_m2).abs() > area_tol || (perimeter_mm - calc_perim_mm).abs() > perim_tol {
+        return None;
+    }
+    let label_point = te
+        .center
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .map(|p| transform_tarch_pt(p, ctx))
+        .unwrap_or_else(|| poly_interior_point(&pts));
+    Some(DecodedTarchSpace {
+        bb: poly_bbox(&pts),
+        pts,
+        label_point,
+        poly_area_cad,
+        area_m2,
+        perimeter_mm,
+        handle: te.handle.clone(),
+        layer: te.layer.clone(),
+    })
+}
+
+fn collect_tarch_entities(
+    tarch: &crate::domains::tarch::TarchDecodeReport,
+    ctx: &TarchIngestCtx<'_>,
+    sink: &mut TarchIngestSink<'_>,
+) {
+    for te in &tarch.entities {
+        if te.dxf_class.eq_ignore_ascii_case("TCH_SHEET") {
+            if te.points.len() >= 2
+                && te.points.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+            {
+                let xpts: Vec<[f64; 2]> =
+                    te.points.iter().map(|&p| transform_tarch_pt(p, ctx)).collect();
+                let bb = poly_bbox(&xpts);
+                if bb[2] > bb[0] && bb[3] > bb[1] {
+                    sink.sheet_table_bboxes.push(bb);
+                }
+            } else if let (Some(c), Some(w), Some(h)) = (
+                te.center.filter(|p| p[0].is_finite() && p[1].is_finite()),
+                te.width.filter(|v| v.is_finite() && *v > 0.0),
+                te.height.filter(|v| v.is_finite() && *v > 0.0),
+            ) {
+                let p = transform_tarch_pt(c, ctx);
+                sink.sheet_table_bboxes.push([
+                    p[0] - 0.5 * w,
+                    p[1] - 0.5 * h,
+                    p[0] + 0.5 * w,
+                    p[1] + 0.5 * h,
+                ]);
+            }
+            continue;
+        }
+        if !ctx.selected.is_empty() && !ctx.selected.contains(&te.layer.to_ascii_lowercase()) {
+            continue;
+        }
+        if te.dxf_class.eq_ignore_ascii_case("TCH_SPACE") {
+            if let Some(sp) = parse_tarch_space(te, ctx) {
+                sink.tarch_spaces.push(sp);
+            }
+            continue;
+        }
+        match te.kind {
+            TarchEntityKind::Wall => {
+                let valid_outline = te.points.len() >= 3
+                    && te.points.iter().all(|p| p[0].is_finite() && p[1].is_finite());
+                if valid_outline {
+                    let curved = te.properties.contains_key("sweep_angle_rad");
+                    let pts: Vec<[f64; 2]> =
+                        te.points.iter().map(|&p| transform_tarch_pt(p, ctx)).collect();
+                    let n = pts.len();
+                    for i in 0..n {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % n];
+                        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+                        if (curved && len > 1e-6) || (!curved && len >= ctx.w_min * 0.4) {
+                            sink.all_segs.push(RawSeg {
+                                a,
+                                b,
+                                layer: te.layer.clone(),
+                                handle_hex: te.handle.clone(),
+                                lineweight_mm: None,
+                                in_small_repeated_block: false,
+                                is_wall_layer: true,
+                                from_line: false,
+                                curved_wall: curved,
+                            });
+                        }
+                    }
+                } else if let (Some(st), Some(en)) = (te.start, te.end) {
+                    let a = transform_tarch_pt(st, ctx);
+                    let b = transform_tarch_pt(en, ctx);
+                    let Some(thick) = te.thickness.filter(|v| v.is_finite() && *v > 0.0) else {
+                        continue;
+                    };
+                    if let Some((_, n, _)) = canonical_dir(a, b) {
+                        let hw = 0.5 * thick;
+                        for sign in [1.0_f64, -1.0_f64] {
+                            sink.all_segs.push(RawSeg {
+                                a: [a[0] + sign * n[0] * hw, a[1] + sign * n[1] * hw],
+                                b: [b[0] + sign * n[0] * hw, b[1] + sign * n[1] * hw],
+                                layer: te.layer.clone(),
+                                handle_hex: te.handle.clone(),
+                                lineweight_mm: None,
+                                in_small_repeated_block: false,
+                                is_wall_layer: true,
+                                from_line: false,
+                                curved_wall: false,
+                            });
+                        }
+                    }
+                }
+            }
+            TarchEntityKind::Opening => {
+                let Some(c) = te.center.filter(|p| p[0].is_finite() && p[1].is_finite()) else {
+                    continue;
+                };
+                let Some(width) = te.width.filter(|v| v.is_finite() && *v > 0.0) else {
+                    continue;
+                };
+                let hw = 0.5 * width;
+                let (center, bbox, seg) = match te.rotation_deg.filter(|v| v.is_finite()) {
+                    Some(rot_deg) => {
+                        let rad = rot_deg.to_radians();
+                        let (dx, dy) = (hw * rad.cos(), hw * rad.sin());
+                        let a = transform_tarch_pt([c[0] - dx, c[1] - dy], ctx);
+                        let b = transform_tarch_pt([c[0] + dx, c[1] + dy], ctx);
+                        let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+                        (
+                            mid,
+                            [
+                                a[0].min(b[0]),
+                                a[1].min(b[1]),
+                                a[0].max(b[0]),
+                                a[1].max(b[1]),
+                            ],
+                            Some((a, b)),
+                        )
+                    }
+                    None => {
+                        let p = transform_tarch_pt(c, ctx);
+                        (p, [p[0] - hw, p[1] - hw, p[0] + hw, p[1] + hw], None)
+                    }
+                };
+                sink.opening_hints.push(OpeningHint {
+                    bbox,
+                    center,
+                    radius: hw,
+                    seg,
+                    span: Some(width),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_room_text_tree(
+    room_texts: &[RoomText],
+) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    RTree::bulk_load(
+        room_texts
+            .iter()
+            .enumerate()
+            .map(|(i, rt)| GeomWithData::new(Rectangle::from_corners(rt.xy, rt.xy), i))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn bind_room_texts_in_poly(
+    pts: &[[f64; 2]],
+    anchor: [f64; 2],
+    room_texts: &[RoomText],
+    text_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+) -> (Option<String>, Vec<String>) {
+    let bb = poly_bbox(pts);
+    let bb_env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
+    let mut text_indices: Vec<usize> = text_tree
+        .locate_in_envelope_intersecting(bb_env)
+        .map(|nb| nb.data)
+        .collect();
+    text_indices.sort_unstable();
+    let mut inside: Vec<(&RoomText, i32, f64)> = Vec::new();
+    for ti in text_indices {
+        let rt = &room_texts[ti];
+        if !point_in_poly(rt.xy, pts) {
+            continue;
+        }
+        let sc = is_room_name_candidate(&rt.text);
+        let dist = (rt.xy[0] - anchor[0]).hypot(rt.xy[1] - anchor[1]);
+        inside.push((rt, sc, dist));
+    }
+    inside.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
+    let name = inside.first().filter(|t| t.1 > 0).map(|t| t.0.text.clone());
+    let mut labels = Vec::new();
+    let mut seen = HashSet::new();
+    for (rt, _, _) in &inside {
+        if seen.insert(rt.text.clone()) {
+            labels.push(rt.text.clone());
+        }
+    }
+    (name, labels)
+}
+
+fn space_bbox_overlap_ratios(a: [f64; 4], b: [f64; 4]) -> (f64, f64) {
+    let inter = crate::scene_ir::bbox_intersection_area(a, b);
+    if inter <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let area_a = ((a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)).max(1e-12);
+    let area_b = ((b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)).max(1e-12);
+    (inter / area_a, inter / area_b)
+}
+
+fn build_tarch_space_room(
+    sp: &DecodedTarchSpace,
+    room_texts: &[RoomText],
+    text_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    ctx: &TarchReconcileCtx<'_>,
+) -> VirtualRoom {
+    let (name, labels) = bind_room_texts_in_poly(&sp.pts, sp.label_point, room_texts, text_tree);
+    let axis_location = ctx
+        .axis_grid
+        .and_then(|g| format_room_axis_location(g, sp.label_point, sp.bb, ctx.mm_to_unit));
+    let perim_cad = if ctx.unit_inferred {
+        sp.perimeter_mm
+    } else {
+        sp.perimeter_mm * ctx.mm_to_unit
+    };
+    let source_handles = if sp.handle.is_empty() {
+        Vec::new()
+    } else {
+        vec![sp.handle.clone()]
+    };
+    let source_layers = if sp.layer.is_empty() {
+        Vec::new()
+    } else {
+        vec![sp.layer.clone()]
+    };
+    VirtualRoom {
+        id: 0,
+        name,
+        labels,
+        area_cad: r2(sp.poly_area_cad),
+        gross_area_cad: r2(sp.poly_area_cad),
+        area_m2: Some(r3(sp.area_m2)),
+        perimeter_cad: r2(perim_cad),
+        centroid: [r2(sp.label_point[0]), r2(sp.label_point[1])],
+        bbox: [r2(sp.bb[0]), r2(sp.bb[1]), r2(sp.bb[2]), r2(sp.bb[3])],
+        vertices: sp.pts.iter().map(|p| [r2(p[0]), r2(p[1])]).collect(),
+        holes: Vec::new(),
+        virtual_bridges_used: 0,
+        subtracted_islands: 0,
+        axis_location,
+        source_handles,
+        source_layers,
+    }
+}
+
+fn reconcile_rooms_with_tarch_spaces(
+    mut rooms: Vec<VirtualRoom>,
+    tarch_spaces: &[DecodedTarchSpace],
+    room_texts: &[RoomText],
+    text_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    ctx: &TarchReconcileCtx<'_>,
+) -> Vec<VirtualRoom> {
+    let mut room_order: Vec<usize> = (0..rooms.len()).collect();
+    room_order.sort_by(|&a, &b| rooms[a].area_cad.total_cmp(&rooms[b].area_cad).then_with(|| a.cmp(&b)));
+    let mut room_consumed = vec![false; rooms.len()];
+    let mut space_consumed = vec![false; tarch_spaces.len()];
+    let mut out: Vec<VirtualRoom> = Vec::with_capacity(rooms.len().max(tarch_spaces.len()));
+
+    // Pass 1 (1:N): one geometric room enclosing >= 2 TCH_SPACE polygons is replaced by them.
+    for &ri in &room_order {
+        let enclosed: Vec<usize> = tarch_spaces
+            .iter()
+            .enumerate()
+            .filter(|(si, sp)| {
+                if space_consumed[*si] {
+                    return false;
+                }
+                let (ov_sp, _) = space_bbox_overlap_ratios(sp.bb, rooms[ri].bbox);
+                ov_sp >= 0.60 && point_in_poly(sp.label_point, &rooms[ri].vertices)
+            })
+            .map(|(si, _)| si)
+            .collect();
+        if enclosed.len() >= 2 {
+            room_consumed[ri] = true;
+            for si in enclosed {
+                space_consumed[si] = true;
+                out.push(build_tarch_space_room(&tarch_spaces[si], room_texts, text_tree, ctx));
+            }
+        }
+    }
+
+    // Pass 2 (1:1): upgrade matched geometric room with decoded TCH_SPACE truth & union handles.
+    for &ri in &room_order {
+        if room_consumed[ri] {
+            continue;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for (si, sp) in tarch_spaces.iter().enumerate() {
+            if space_consumed[si] {
+                continue;
+            }
+            let (ov_sp, ov_r) = space_bbox_overlap_ratios(sp.bb, rooms[ri].bbox);
+            if ov_sp <= 0.0 && ov_r <= 0.0 {
+                continue;
+            }
+            let label_in_room = point_in_poly(sp.label_point, &rooms[ri].vertices);
+            let centroid_in_space = point_in_poly(rooms[ri].centroid, &sp.pts);
+            let matched = (label_in_room && ov_sp >= 0.45)
+                || (centroid_in_space && ov_r >= 0.45)
+                || (ov_sp >= 0.50 && ov_r >= 0.50);
+            if matched {
+                let quality = ov_sp.min(ov_r);
+                if best.is_none_or(|(bi, bq)| {
+                    quality.total_cmp(&bq).is_gt() || (quality == bq && si < bi)
+                }) {
+                    best = Some((si, quality));
+                }
+            }
+        }
+        if let Some((si, _)) = best {
+            let sp = &tarch_spaces[si];
+            room_consumed[ri] = true;
+            space_consumed[si] = true;
+            let mut upgraded = rooms[ri].clone();
+            upgraded.vertices = sp.pts.iter().map(|p| [r2(p[0]), r2(p[1])]).collect();
+            upgraded.bbox = [r2(sp.bb[0]), r2(sp.bb[1]), r2(sp.bb[2]), r2(sp.bb[3])];
+            upgraded.centroid = [r2(sp.label_point[0]), r2(sp.label_point[1])];
+            upgraded.area_cad = r2(sp.poly_area_cad);
+            upgraded.gross_area_cad = r2(sp.poly_area_cad);
+            upgraded.area_m2 = Some(r3(sp.area_m2));
+            upgraded.perimeter_cad = r2(if ctx.unit_inferred {
+                sp.perimeter_mm
+            } else {
+                sp.perimeter_mm * ctx.mm_to_unit
+            });
+            upgraded.holes.clear();
+            upgraded.subtracted_islands = 0;
+            let mut handles: BTreeSet<String> = upgraded.source_handles.into_iter().collect();
+            if !sp.handle.is_empty() {
+                handles.insert(sp.handle.clone());
+            }
+            upgraded.source_handles = handles.into_iter().collect();
+            let mut layers: BTreeSet<String> = upgraded.source_layers.into_iter().collect();
+            if !sp.layer.is_empty() {
+                layers.insert(sp.layer.clone());
+            }
+            upgraded.source_layers = layers.into_iter().collect();
+            if upgraded.name.is_none() {
+                let (name, labels) =
+                    bind_room_texts_in_poly(&sp.pts, sp.label_point, room_texts, text_tree);
+                if name.is_some() || upgraded.labels.is_empty() {
+                    upgraded.name = name;
+                    upgraded.labels = labels;
+                }
+            }
+            out.push(upgraded);
+        }
+    }
+
+    // Pass 3: keep remaining unmatched geometric rooms & emit unmatched TCH_SPACE rooms directly.
+    for (ri, r) in rooms.drain(..).enumerate() {
+        if !room_consumed[ri] {
+            out.push(r);
+        }
+    }
+    for (si, sp) in tarch_spaces.iter().enumerate() {
+        if !space_consumed[si] {
+            out.push(build_tarch_space_room(sp, room_texts, text_tree, ctx));
+        }
+    }
+    out.sort_by(|a, b| {
+        b.area_cad.total_cmp(&a.area_cad).then_with(|| {
+            b.centroid[1]
+                .total_cmp(&a.centroid[1])
+                .then_with(|| a.centroid[0].total_cmp(&b.centroid[0]))
+        })
+    });
+    for (idx, r) in out.iter_mut().enumerate() {
+        r.id = idx + 1;
+    }
+    out
+}
+
+fn compute_rooms_total_m2(
+    rooms: &[VirtualRoom],
+    unit_inferred: bool,
+) -> (Option<f64>, Option<&'static str>) {
+    let all_have_area_m2 = !rooms.is_empty() && rooms.iter().all(|r| r.area_m2.is_some());
+    let total_m2 = if rooms.is_empty() || (unit_inferred && !all_have_area_m2) {
+        None
+    } else {
+        Some(r3(rooms.iter().filter_map(|r| r.area_m2).sum::<f64>()))
+    };
+    let reason = if total_m2.is_some() {
+        None
+    } else {
+        unit_inferred.then_some("unit_inferred")
+    };
+    (total_m2, reason)
+}
+
+struct DoorOpeningCollectCtx {
+    unit_to_mm: f64,
+    mm_to_unit: f64,
+    door_min_mm: f64,
+    door_max_mm: f64,
+}
+
+fn collect_door_openings(
+    door_arcs: &[DoorArc],
+    virtual_bridges: &[([f64; 2], [f64; 2])],
+    ctx: &DoorOpeningCollectCtx,
+    degradation: &mut cad_kernel::DegradationMeta,
+) -> (Vec<DoorOpeningItem>, bool) {
+    let mut door_openings: Vec<DoorOpeningItem> = Vec::new();
+    for da in door_arcs {
+        let w_mm = da.radius * ctx.unit_to_mm;
+        if w_mm.is_finite() && (ctx.door_min_mm..=ctx.door_max_mm).contains(&w_mm) {
+            door_openings.push(DoorOpeningItem {
+                clear_width_mm: r2(w_mm),
+                source: "door_arc",
+                xy: [r2(da.center[0]), r2(da.center[1])],
+            });
+        }
+    }
+    if !virtual_bridges.is_empty() {
+        let arc_opening_tree = RTree::bulk_load(
+            door_openings
+                .iter()
+                .enumerate()
+                .map(|(i, d)| GeomWithData::new(Rectangle::from_corners(d.xy, d.xy), i))
+                .collect::<Vec<_>>(),
+        );
+        let mut bridge_openings: Vec<DoorOpeningItem> = Vec::new();
+        for &(a, b) in virtual_bridges {
+            let w_mm = (b[0] - a[0]).hypot(b[1] - a[1]) * ctx.unit_to_mm;
+            if w_mm.is_finite() && (ctx.door_min_mm..=ctx.door_max_mm).contains(&w_mm) {
+                let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+                let tol_cad = w_mm.max(600.0) * ctx.mm_to_unit;
+                let env = AABB::from_corners(
+                    [mid[0] - tol_cad, mid[1] - tol_cad],
+                    [mid[0] + tol_cad, mid[1] + tol_cad],
+                );
+                let near_arc = arc_opening_tree
+                    .locate_in_envelope_intersecting(env)
+                    .any(|nb| {
+                        let d = &door_openings[nb.data];
+                        ((d.xy[0] - mid[0]).hypot(d.xy[1] - mid[1]) * ctx.unit_to_mm)
+                            < w_mm.max(600.0)
+                    });
+                if !near_arc {
+                    bridge_openings.push(DoorOpeningItem {
+                        clear_width_mm: r2(w_mm),
+                        source: "virtual_bridge",
+                        xy: [r2(mid[0]), r2(mid[1])],
+                    });
+                }
+            }
+        }
+        door_openings.extend(bridge_openings);
+    }
+    door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
+    let total_doors = door_openings.len();
+    let truncated = total_doors > 256;
+    if truncated {
+        degradation.push(format!(
+            "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
+        ));
+        door_openings.truncate(256);
+    }
+    (door_openings, truncated)
+}
+
 fn push_solid_hatch_wall_segs(
     e: &crate::scene_ir::SceneEntity,
     sink: &mut HatchSegSink<'_>,
@@ -963,10 +1564,12 @@ fn extract_rooms_on_layers_with_budget(
                 } else {
                     continue;
                 };
-                room_texts.push(RoomText {
-                    text: txt.to_string(),
-                    xy,
-                });
+                if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
+                    room_texts.push(RoomText {
+                        text: txt.to_string(),
+                        xy,
+                    });
+                }
             }
             continue;
         }
@@ -1234,7 +1837,7 @@ fn extract_rooms_on_layers_with_budget(
         }
     }
 
-    // Tier 2: Incorporate native TArch walls/openings (reusing caller's predecoded report when provided)
+    // Tier 2: Incorporate native TArch walls/openings/spaces/sheet bboxes (reusing caller's predecoded report when provided)
     let owned_tarch;
     let tarch = match predecoded_tarch {
         Some(t) => t,
@@ -1243,71 +1846,32 @@ fn extract_rooms_on_layers_with_budget(
             &owned_tarch
         }
     };
-    let xf_pt = |p: [f64; 2]| -> [f64; 2] {
-        if do_rot {
-            let (rx, ry) = rot_xy(p[0], p[1], cos_a, sin_a);
-            [rx, ry]
-        } else {
-            p
-        }
-    };
-    for te in &tarch.entities {
-        if !selected.is_empty() && !selected.contains(&te.layer.to_ascii_lowercase()) {
-            continue;
-        }
-        match te.kind {
-            TarchEntityKind::Wall => {
-                if let (Some(st), Some(en)) = (te.start, te.end) {
-                    let a = xf_pt(st);
-                    let b = xf_pt(en);
-                    let Some(thick) = te.thickness.filter(|v| v.is_finite() && *v > 0.) else {
-                        continue;
-                    };
-                    if let Some((_, n, _)) = canonical_dir(a, b) {
-                        let hw = 0.5 * thick;
-                        all_segs.push(RawSeg {
-                            a: [a[0] + n[0] * hw, a[1] + n[1] * hw],
-                            b: [b[0] + n[0] * hw, b[1] + n[1] * hw],
-                            layer: te.layer.clone(),
-                            handle_hex: te.handle.clone(),
-                            lineweight_mm: None,
-                            in_small_repeated_block: false,
-                            is_wall_layer: true,
-                            from_line: false,
-                            curved_wall: false,
-                        });
-                        all_segs.push(RawSeg {
-                            a: [a[0] - n[0] * hw, a[1] - n[1] * hw],
-                            b: [b[0] - n[0] * hw, b[1] - n[1] * hw],
-                            layer: te.layer.clone(),
-                            handle_hex: te.handle.clone(),
-                            lineweight_mm: None,
-                            in_small_repeated_block: false,
-                            is_wall_layer: true,
-                            from_line: false,
-                            curved_wall: false,
-                        });
-                    }
-                }
-            }
-            TarchEntityKind::Opening => {
-                if let Some(c) = te.center {
-                    let p = xf_pt(c);
-                    let Some(width) = te.width.filter(|v| v.is_finite() && *v > 0.) else {
-                        continue;
-                    };
-                    let hw = 0.5 * width;
-                    opening_hints.push(OpeningHint {
-                        bbox: [p[0] - hw, p[1] - hw, p[0] + hw, p[1] + hw],
-                        center: p,
-                        radius: hw,
-                        seg: None,
-                        span: Some(width),
-                    });
-                }
-            }
-            _ => {}
-        }
+    let mut tarch_spaces: Vec<DecodedTarchSpace> = Vec::new();
+    let mut sheet_table_bboxes: Vec<[f64; 4]> = Vec::new();
+    collect_tarch_entities(
+        tarch,
+        &TarchIngestCtx {
+            selected,
+            do_rot,
+            cos_a,
+            sin_a,
+            w_min,
+            unit_to_mm,
+            area_to_m2,
+            unit_inferred,
+        },
+        &mut TarchIngestSink {
+            all_segs: &mut all_segs,
+            opening_hints: &mut opening_hints,
+            tarch_spaces: &mut tarch_spaces,
+            sheet_table_bboxes: &mut sheet_table_bboxes,
+        },
+    );
+    if !sheet_table_bboxes.is_empty() {
+        room_texts.retain(|rt| !is_segment_in_excluded_box(rt.xy, rt.xy, &sheet_table_bboxes));
+        all_segs.retain(|s| {
+            s.is_wall_layer || !is_segment_in_excluded_box(s.a, s.b, &sheet_table_bboxes)
+        });
     }
 
     // If huge drawing with explicit wall layers, focus on explicit wall layers to keep runtime crisp,
@@ -1361,14 +1925,32 @@ fn extract_rooms_on_layers_with_budget(
     }
 
     if cand_segs.len() < 4 {
+        let virtual_rooms = if tarch_spaces.is_empty() {
+            Vec::new()
+        } else {
+            let text_tree = build_room_text_tree(&room_texts);
+            reconcile_rooms_with_tarch_spaces(
+                Vec::new(),
+                &tarch_spaces,
+                &room_texts,
+                &text_tree,
+                &TarchReconcileCtx {
+                    axis_grid,
+                    mm_to_unit,
+                    unit_inferred,
+                },
+            )
+        };
+        let (total_m2, area_m2_unavailable_reason) =
+            compute_rooms_total_m2(&virtual_rooms, unit_inferred);
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
-            area_m2_unavailable_reason: unit_inferred.then_some("unit_inferred"),
+            area_m2_unavailable_reason,
             wall_pairs_detected: 0,
             virtual_bridges_inserted: 0,
-            virtual_rooms: Vec::new(),
-            virtual_rooms_total_area_m2: None,
+            virtual_rooms,
+            virtual_rooms_total_area_m2: total_m2,
             door_openings: Vec::new(),
             segments_filtered,
             door_openings_truncated: false,
@@ -1876,7 +2458,7 @@ fn extract_rooms_on_layers_with_budget(
                     filter_overhanging_gridlines(&cand_segs, &sl_indices, snap_tol, grid_overhang);
             }
         }
-        if sl_indices.len() >= 3 {
+        if sl_indices.len() >= 3 || cand_segs.iter().filter(|s| s.curved_wall).count() >= 3 {
             for &i in &sl_indices {
                 confirmed_wall[i] = true;
             }
@@ -1891,36 +2473,43 @@ fn extract_rooms_on_layers_with_budget(
             );
             single_line_mode = true;
         } else {
-            let mut door_openings: Vec<DoorOpeningItem> = door_arcs
-                .iter()
-                .filter_map(|da| {
-                    let w_mm = da.radius * unit_to_mm;
-                    (w_mm.is_finite() && (rules.door_min_mm..=rules.door_max_mm).contains(&w_mm))
-                        .then_some(DoorOpeningItem {
-                            clear_width_mm: r2(w_mm),
-                            source: "door_arc",
-                            xy: [r2(da.center[0]), r2(da.center[1])],
-                        },
-                    )
-                })
-                .collect();
-            door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
-            let total_doors = door_openings.len();
-            let door_openings_truncated = total_doors > 256;
-            if door_openings_truncated {
-                degradation.push(format!(
-                    "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
-                ));
-                door_openings.truncate(256);
-            }
+            let virtual_rooms = if tarch_spaces.is_empty() {
+                Vec::new()
+            } else {
+                let text_tree = build_room_text_tree(&room_texts);
+                reconcile_rooms_with_tarch_spaces(
+                    Vec::new(),
+                    &tarch_spaces,
+                    &room_texts,
+                    &text_tree,
+                    &TarchReconcileCtx {
+                        axis_grid,
+                        mm_to_unit,
+                        unit_inferred,
+                    },
+                )
+            };
+            let (total_m2, area_m2_unavailable_reason) =
+                compute_rooms_total_m2(&virtual_rooms, unit_inferred);
+            let (door_openings, door_openings_truncated) = collect_door_openings(
+                &door_arcs,
+                &[],
+                &DoorOpeningCollectCtx {
+                    unit_to_mm,
+                    mm_to_unit,
+                    door_min_mm: rules.door_min_mm,
+                    door_max_mm: rules.door_max_mm,
+                },
+                &mut degradation,
+            );
             return Ok(VirtualRoomsReport {
                 unit_to_mm,
                 unit_inferred,
-                area_m2_unavailable_reason: unit_inferred.then_some("unit_inferred"),
+                area_m2_unavailable_reason,
                 wall_pairs_detected: 0,
                 virtual_bridges_inserted: 0,
-                virtual_rooms: Vec::new(),
-                virtual_rooms_total_area_m2: None,
+                virtual_rooms,
+                virtual_rooms_total_area_m2: total_m2,
                 door_openings,
                 segments_filtered,
                 door_openings_truncated,
@@ -2760,13 +3349,7 @@ fn extract_rooms_on_layers_with_budget(
     }
     } // end if !single_line_mode
 
-    let text_tree = RTree::bulk_load(
-        room_texts
-            .iter()
-            .enumerate()
-            .map(|(i, rt)| GeomWithData::new(Rectangle::from_corners(rt.xy, rt.xy), i))
-            .collect::<Vec<_>>(),
-    );
+    let text_tree = build_room_text_tree(&room_texts);
 
     // Extract closed 4-LINE / small stitched-segment obstacle cycles on column/wall layers into `island_polys`
     if col_segs.len() >= 3 {
@@ -3391,74 +3974,40 @@ fn extract_rooms_on_layers_with_budget(
         });
     }
 
-    let total_m2 = if unit_inferred || virtual_rooms.is_empty() {
-        None
+    let virtual_rooms = if tarch_spaces.is_empty() {
+        virtual_rooms
     } else {
-        Some(r3(virtual_rooms
-            .iter()
-            .filter_map(|r| r.area_m2)
-            .sum::<f64>()))
+        reconcile_rooms_with_tarch_spaces(
+            virtual_rooms,
+            &tarch_spaces,
+            &room_texts,
+            &text_tree,
+            &TarchReconcileCtx {
+                axis_grid,
+                mm_to_unit,
+                unit_inferred,
+            },
+        )
     };
+    let (total_m2, area_m2_unavailable_reason) =
+        compute_rooms_total_m2(&virtual_rooms, unit_inferred);
 
-    let mut door_openings: Vec<DoorOpeningItem> = Vec::new();
-    for da in &door_arcs {
-        let w_mm = da.radius * unit_to_mm;
-        if w_mm.is_finite() && (rules.door_min_mm..=rules.door_max_mm).contains(&w_mm) {
-            door_openings.push(DoorOpeningItem {
-                clear_width_mm: r2(w_mm),
-                source: "door_arc",
-                xy: [r2(da.center[0]), r2(da.center[1])],
-            });
-        }
-    }
-    let arc_opening_tree = RTree::bulk_load(
-        door_openings
-            .iter()
-            .enumerate()
-            .map(|(i, d)| GeomWithData::new(Rectangle::from_corners(d.xy, d.xy), i))
-            .collect::<Vec<_>>(),
+    let (door_openings, door_openings_truncated) = collect_door_openings(
+        &door_arcs,
+        &virtual_bridges,
+        &DoorOpeningCollectCtx {
+            unit_to_mm,
+            mm_to_unit,
+            door_min_mm: rules.door_min_mm,
+            door_max_mm: rules.door_max_mm,
+        },
+        &mut degradation,
     );
-    let mut bridge_openings: Vec<DoorOpeningItem> = Vec::new();
-    for &(a, b) in &virtual_bridges {
-        let w_mm = (b[0] - a[0]).hypot(b[1] - a[1]) * unit_to_mm;
-        if w_mm.is_finite() && (rules.door_min_mm..=rules.door_max_mm).contains(&w_mm) {
-            let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
-            let tol_cad = w_mm.max(600.0) * mm_to_unit;
-            let env = AABB::from_corners(
-                [mid[0] - tol_cad, mid[1] - tol_cad],
-                [mid[0] + tol_cad, mid[1] + tol_cad],
-            );
-            // Avoid double-counting a doorway already represented by a nearby door swing arc.
-            let near_arc = arc_opening_tree
-                .locate_in_envelope_intersecting(env)
-                .any(|nb| {
-                    let d = &door_openings[nb.data];
-                    ((d.xy[0] - mid[0]).hypot(d.xy[1] - mid[1]) * unit_to_mm) < w_mm.max(600.0)
-                });
-            if !near_arc {
-                bridge_openings.push(DoorOpeningItem {
-                    clear_width_mm: r2(w_mm),
-                    source: "virtual_bridge",
-                    xy: [r2(mid[0]), r2(mid[1])],
-                });
-            }
-        }
-    }
-    door_openings.extend(bridge_openings);
-    door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
-    let total_doors = door_openings.len();
-    let door_openings_truncated = total_doors > 256;
-    if door_openings_truncated {
-        degradation.push(format!(
-            "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
-        ));
-        door_openings.truncate(256);
-    }
 
     Ok(VirtualRoomsReport {
         unit_to_mm,
         unit_inferred,
-        area_m2_unavailable_reason: unit_inferred.then_some("unit_inferred"),
+        area_m2_unavailable_reason,
         wall_pairs_detected,
         virtual_bridges_inserted: virtual_bridges.len(),
         virtual_rooms,
@@ -4044,5 +4593,232 @@ mod tests {
                 corr.area_m2
             );
         }
+    }
+
+    fn make_tarch_entity(
+        handle: &str,
+        dxf_class: &str,
+        kind: TarchEntityKind,
+        layer: &str,
+    ) -> TarchDecodedEntity {
+        TarchDecodedEntity {
+            handle: handle.to_string(),
+            dxf_class: dxf_class.to_string(),
+            kind,
+            layer: layer.to_string(),
+            has_proxy_graphics: false,
+            decoded_from: "test",
+            experimental_heuristic: false,
+            start: None,
+            end: None,
+            center: None,
+            width: None,
+            height: None,
+            thickness: None,
+            rotation_deg: None,
+            label: None,
+            properties: std::collections::BTreeMap::new(),
+            text_items: Vec::new(),
+            points: Vec::new(),
+            direction_rad: None,
+            dimline_offset: None,
+            measurements: Vec::new(),
+            measurement_labels: Vec::new(),
+            object_scale: None,
+            object_scale_source: None,
+            dimline_offset_unavailable_reason: None,
+            detail_polylines: Vec::new(),
+            extra_texts: Vec::new(),
+            dimension_run_unavailable_reason: None,
+        }
+    }
+
+    fn make_tarch_report(entities: Vec<TarchDecodedEntity>) -> crate::domains::tarch::TarchDecodeReport {
+        crate::domains::tarch::TarchDecodeReport {
+            total_tarch_entities: entities.len(),
+            proxy_graphics_missing: entities.len(),
+            decoded_count: entities.len(),
+            walls: 0,
+            openings: 0,
+            columns: 0,
+            axes: 0,
+            elevations: 0,
+            others: entities.len(),
+            entities,
+            unit_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn test_room_name_candidate_rejects_table_headers() {
+        for bad in ["空间净高度", "房间面积", "卫生间做法", "房间类型", "机房面积"] {
+            assert!(is_room_name_candidate(bad) < 0, "expected rejection for {bad}");
+        }
+        for good in [
+            "主卧",
+            "卫生间",
+            "会议室",
+            "会议室1",
+            "卫生间(男)",
+            "配电间",
+            "水泵房",
+            "储藏室A",
+            "核心筒",
+            "仓库",
+        ] {
+            assert!(is_room_name_candidate(good) > 0, "expected room match for {good}");
+        }
+    }
+
+    #[test]
+    fn test_tarch_space_one_to_one_upgrade_without_double_count() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+        // 4000 x 3000 mm double-line room (12.0 m²)
+        add_poly(&mut doc, &[(0.0, 0.0), (4000.0, 0.0), (4000.0, 3000.0), (0.0, 3000.0)], true, "WALL");
+        add_poly(&mut doc, &[(-200.0, -200.0), (4200.0, -200.0), (4200.0, 3200.0), (-200.0, 3200.0)], true, "WALL");
+        doc.add_entity(EntityType::Text(
+            Text::with_value("会议室".to_string(), Vector3::new(1900.0, 1500.0, 0.0)).with_height(200.0),
+        ))
+        .unwrap();
+
+        let mut sp = make_tarch_entity("SP1", "TCH_SPACE", TarchEntityKind::Other, "PUB_ROOM");
+        // Slightly inset verified space polygon (3900 x 2950 = 11.505 m², perim = 13700 mm)
+        sp.points = vec![[50.0, 25.0], [3950.0, 25.0], [3950.0, 2975.0], [50.0, 2975.0]];
+        sp.center = Some([2000.0, 1500.0]);
+        sp.properties.insert("area_m2".to_string(), Some("11.5050".to_string()));
+        sp.properties.insert("perimeter_mm".to_string(), Some("13700.00".to_string()));
+        let tarch = make_tarch_report(vec![sp]);
+        let empty = HashSet::new();
+        let rep = extract_rooms_on_layers_with_context(
+            &doc,
+            "space_1to1.dxf",
+            "Model",
+            false,
+            &RoomExtractContext {
+                scene: None,
+                axis_grid: None,
+                excluded_table_bboxes: &[],
+                selected: &empty,
+                predecoded_tarch: Some(&tarch),
+                pack: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 1, "must not double-count TCH_SPACE: {:?}", rep.virtual_rooms);
+        let r = &rep.virtual_rooms[0];
+        assert_eq!(r.name.as_deref(), Some("会议室"));
+        assert!((r.area_m2.unwrap() - 11.505).abs() < 1e-3);
+        assert!((r.perimeter_cad - 13700.0).abs() < 0.1);
+        assert!(r.source_handles.iter().any(|h| h == "SP1"));
+        assert!(r.source_handles.len() >= 2, "must union wall and TCH_SPACE handles: {:?}", r.source_handles);
+    }
+
+    #[test]
+    fn test_tarch_space_one_to_many_replaces_enclosing_and_emits_unmatched() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        add_poly(&mut doc, &[(0.0, 0.0), (6000.0, 0.0), (6000.0, 3000.0), (0.0, 3000.0)], true, "WALL");
+        add_poly(&mut doc, &[(-200.0, -200.0), (6200.0, -200.0), (6200.0, 3200.0), (-200.0, 3200.0)], true, "WALL");
+        doc.add_entity(EntityType::Text(
+            Text::with_value("左室".to_string(), Vector3::new(1500.0, 1500.0, 0.0)).with_height(200.0),
+        ))
+        .unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("右室".to_string(), Vector3::new(4500.0, 1500.0, 0.0)).with_height(200.0),
+        ))
+        .unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("储藏室".to_string(), Vector3::new(9000.0, 1000.0, 0.0)).with_height(200.0),
+        ))
+        .unwrap();
+
+        let make_sp = |h: &str, bb: [f64; 4]| {
+            let mut sp = make_tarch_entity(h, "TCH_SPACE", TarchEntityKind::Other, "PUB_ROOM");
+            sp.points = vec![[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]];
+            sp.center = Some([0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])]);
+            let w = bb[2] - bb[0];
+            let ht = bb[3] - bb[1];
+            sp.properties.insert("area_m2".to_string(), Some(format!("{:.4}", w * ht * 1e-6)));
+            sp.properties.insert("perimeter_mm".to_string(), Some(format!("{:.2}", 2.0 * (w + ht))));
+            sp
+        };
+        let tarch = make_tarch_report(vec![
+            make_sp("SP_L", [0.0, 0.0, 3000.0, 3000.0]),
+            make_sp("SP_R", [3000.0, 0.0, 6000.0, 3000.0]),
+            make_sp("SP_S", [8000.0, 0.0, 10000.0, 2000.0]),
+        ]);
+        let empty = HashSet::new();
+        let rep = extract_rooms_on_layers_with_context(
+            &doc,
+            "space_1ton.dxf",
+            "Model",
+            false,
+            &RoomExtractContext {
+                scene: None,
+                axis_grid: None,
+                excluded_table_bboxes: &[],
+                selected: &empty,
+                predecoded_tarch: Some(&tarch),
+                pack: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 3, "rooms={:?}", rep.virtual_rooms);
+        let names: Vec<&str> = rep.virtual_rooms.iter().filter_map(|r| r.name.as_deref()).collect();
+        assert!(names.contains(&"左室") && names.contains(&"右室") && names.contains(&"储藏室"), "names={names:?}");
+        assert!((rep.virtual_rooms_total_area_m2.unwrap() - 22.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_curved_tarch_wall_points_ingested_opening_seg_and_sheet_bbox() {
+        let mut cw = make_tarch_entity("CW1", "TCH_WALL", TarchEntityKind::Wall, "WALL");
+        cw.points = vec![
+            [1000.0, 0.0],
+            [707.1, 707.1],
+            [0.0, 1000.0],
+            [0.0, 800.0],
+            [565.7, 565.7],
+            [800.0, 0.0],
+        ];
+        cw.properties.insert("sweep_angle_rad".to_string(), Some("1.570796".to_string()));
+        let mut op = make_tarch_entity("OP1", "TCH_OPENING", TarchEntityKind::Opening, "DOOR");
+        op.center = Some([2000.0, 0.0]);
+        op.width = Some(900.0);
+        op.rotation_deg = Some(0.0);
+        let mut sheet = make_tarch_entity("SH1", "TCH_SHEET", TarchEntityKind::Other, "TABLE");
+        sheet.points = vec![[10000.0, 0.0], [15000.0, 4000.0]];
+
+        let tarch = make_tarch_report(vec![cw, op, sheet]);
+        let empty = HashSet::new();
+        let mut all_segs = Vec::new();
+        let mut opening_hints = Vec::new();
+        let mut tarch_spaces = Vec::new();
+        let mut sheet_table_bboxes = Vec::new();
+        collect_tarch_entities(
+            &tarch,
+            &TarchIngestCtx {
+                selected: &empty,
+                do_rot: false,
+                cos_a: 1.0,
+                sin_a: 0.0,
+                w_min: 60.0,
+                unit_to_mm: 1.0,
+                area_to_m2: 1e-6,
+                unit_inferred: false,
+            },
+            &mut TarchIngestSink {
+                all_segs: &mut all_segs,
+                opening_hints: &mut opening_hints,
+                tarch_spaces: &mut tarch_spaces,
+                sheet_table_bboxes: &mut sheet_table_bboxes,
+            },
+        );
+        assert_eq!(all_segs.len(), 6, "curved TCH_WALL must ingest all 6 closed edges");
+        assert!(all_segs.iter().all(|s| s.curved_wall && s.is_wall_layer));
+        assert_eq!(opening_hints.len(), 1);
+        let seg = opening_hints[0].seg.expect("opening seg must be populated");
+        assert!((seg.0[0] - 1550.0).abs() < 1e-6 && (seg.1[0] - 2450.0).abs() < 1e-6);
+        assert_eq!(sheet_table_bboxes, vec![[10000.0, 0.0, 15000.0, 4000.0]]);
     }
 }

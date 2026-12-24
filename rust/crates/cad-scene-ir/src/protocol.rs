@@ -88,10 +88,30 @@ pub struct TarchDecodedEntity {
     /// emitted verbatim by renderers and folded into `bbox_2d_scaled`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detail_polylines: Vec<CustomPolyline>,
+    /// Optional positioned extra texts (e.g. table cells, multi-bubble axis labels)
+    /// emitted by shared `renderable()` across `inspect`, `query`, `render`, and `TarchEnabler`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_texts: Vec<CustomTextSpan>,
     /// Why no dimension run (anchor, direction, measurements) was decoded, as a
     /// stable snake_case token; `None` when a run was decoded or not applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimension_run_unavailable_reason: Option<String>,
+}
+
+/// Normalize a text rotation angle (radians) into the upright readable range
+/// `(-FRAC_PI_2, FRAC_PI_2]` by flipping upside-down angles by `±PI`.
+pub fn upright_rotation_rad(rad: f64) -> f64 {
+    if !rad.is_finite() {
+        return 0.0;
+    }
+    let tau = std::f64::consts::TAU;
+    let mut a = (rad + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI;
+    if a > std::f64::consts::FRAC_PI_2 {
+        a -= std::f64::consts::PI;
+    } else if a <= -std::f64::consts::FRAC_PI_2 {
+        a += std::f64::consts::PI;
+    }
+    a
 }
 
 /// Fully converted geometry of a decoded dimension run: the measured chain,
@@ -246,7 +266,26 @@ impl TarchDecodedEntity {
         for poly in &self.detail_polylines {
             fold(&poly.points);
         }
+        for span in &self.extra_texts {
+            if span.anchor[0].is_finite() && span.anchor[1].is_finite() {
+                fold(&[span.anchor]);
+            }
+        }
         acc
+    }
+
+    /// Compute the single-source-of-truth strokes and positioned texts for this
+    /// decoded custom entity across `entity_extract`, `normalize`, `leaf_visit`,
+    /// and `TarchEnabler`.
+    pub fn renderable(&self, doc_dim_scale: f64, is_paper_space: bool) -> DecodedCustomRenderable {
+        if cad_kernel::domain_lexicons_disabled() {
+            return DecodedCustomRenderable::default();
+        }
+        crate::ensure_domain_hooks_bootstrapped();
+        if let Some(f) = CUSTOM_RENDERABLE.get() {
+            return f(self, doc_dim_scale, is_paper_space);
+        }
+        DecodedCustomRenderable::default()
     }
 
     /// Compute a conservative 2D world bounding box for this decoded custom entity.
@@ -262,6 +301,34 @@ pub struct CustomPolyline {
     pub closed: bool,
 }
 
+/// Styled stroke emitted by a registered custom-entity renderable hook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomStroke {
+    pub points: Vec<[f64; 2]>,
+    pub closed: bool,
+    pub width_mul: f32,
+    pub constant_width_world: f64,
+    pub force_solid: bool,
+}
+
+/// Positioned text span emitted by a [`TarchDecodedEntity`] or its renderable hook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomTextSpan {
+    pub text: String,
+    pub anchor: [f64; 2],
+    pub height: f64,
+    pub rotation_rad: f64,
+    pub align_x: f32,
+    pub align_y: f32,
+}
+
+/// Unified renderable expansion (strokes + positioned texts) of a decoded custom entity.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DecodedCustomRenderable {
+    pub strokes: Vec<CustomStroke>,
+    pub texts: Vec<CustomTextSpan>,
+}
+
 pub struct CustomOutline {
     pub points: Vec<[f64; 2]>,
     pub closed: bool,
@@ -271,6 +338,12 @@ pub type OutlineFn = fn(&TarchDecodedEntity) -> Option<CustomOutline>;
 static CUSTOM_OUTLINE: std::sync::OnceLock<OutlineFn> = std::sync::OnceLock::new();
 pub fn register_custom_outline(f: OutlineFn) {
     let _ = CUSTOM_OUTLINE.set(f);
+}
+
+pub type RenderableFn = fn(&TarchDecodedEntity, f64, bool) -> DecodedCustomRenderable;
+static CUSTOM_RENDERABLE: std::sync::OnceLock<RenderableFn> = std::sync::OnceLock::new();
+pub fn register_custom_renderable(f: RenderableFn) {
+    let _ = CUSTOM_RENDERABLE.set(f);
 }
 
 /// The custom-object enabler registry through which every production decode
@@ -306,6 +379,7 @@ fn intern_legacy_tarch_annot(s: &str) -> Option<&'static str> {
         "tch_ac1018_t6_rupture" => "tch_ac1018_t6_rupture",
         "tch_ac1018_t8_rupture" => "tch_ac1018_t8_rupture",
         "tch_ac1018_tag06_rupture" => "tch_ac1018_tag06_rupture",
+        "tch_ac1018_tag08_rupture" => "tch_ac1018_tag08_rupture",
         "tch_ac1021_t8_rupture" => "tch_ac1021_t8_rupture",
         "tch_ac1015_t8_indexpointer" => "tch_ac1015_t8_indexpointer",
         "tch_ac1018_t5_indexpointer" => "tch_ac1018_t5_indexpointer",
@@ -478,20 +552,25 @@ fn intern_decoded_from(source: Option<&str>) -> &'static str {
         "tch_ac1018_t5_text" => "tch_ac1018_t5_text",
         "tch_ac1018_t6_text" => "tch_ac1018_t6_text",
         "tch_ac1018_t8_text" => "tch_ac1018_t8_text",
+        "tch_ac1018_t4_text" => "tch_ac1018_t4_text",
         "tch_ac1018_tag06_text" => "tch_ac1018_tag06_text",
+        "tch_ac1018_tag08_text" => "tch_ac1018_tag08_text",
         "tch_ac1018_t6_elevation" => "tch_ac1018_t6_elevation",
         "tch_ac1018_t5_elevation" => "tch_ac1018_t5_elevation",
         "tch_ac1018_t8_elevation" => "tch_ac1018_t8_elevation",
         "tch_ac1018_tag06_elevation" => "tch_ac1018_tag06_elevation",
+        "tch_ac1018_tag08_elevation" => "tch_ac1018_tag08_elevation",
         "tch_ac1015_t8_elevation" => "tch_ac1015_t8_elevation",
         "tch_ac1018_t6_column" => "tch_ac1018_t6_column",
         "tch_ac1018_t8_column" => "tch_ac1018_t8_column",
         "tch_ac1018_tag06_column" => "tch_ac1018_tag06_column",
         "tch_ac1021_t8_column" => "tch_ac1021_t8_column",
+        "tch_ac1018_t4_dim" => "tch_ac1018_t4_dim",
         "tch_ac1018_t5_dim" => "tch_ac1018_t5_dim",
         "tch_ac1018_t6_dim" => "tch_ac1018_t6_dim",
         "tch_ac1018_t8_dim" => "tch_ac1018_t8_dim",
         "tch_ac1018_tag06_dim" => "tch_ac1018_tag06_dim",
+        "tch_ac1018_tag08_dim" => "tch_ac1018_tag08_dim",
         "tch_ac1015_t8_dim" => "tch_ac1015_t8_dim",
         "tch_ac1021_t8_dim" => "tch_ac1021_t8_dim",
         "tch_ac1021_tag06_dim" => "tch_ac1021_tag06_dim",
@@ -880,6 +959,7 @@ mod dimension_chain_tests {
             object_scale_source: None,
             dimline_offset_unavailable_reason: None,
             detail_polylines: Vec::new(),
+            extra_texts: Vec::new(),
             dimension_run_unavailable_reason: None,
         }
     }

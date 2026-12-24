@@ -744,9 +744,63 @@ pub fn parse_room_schedule_grid(
     parse_room_schedule_with_schemas(grid, bbox, &schemas)
 }
 
+fn has_parenthesized_si_unit(cell: &str) -> bool {
+    let lo = cell.trim().to_ascii_lowercase();
+    const SI_UNITS: &[&str] = &[
+        "mm", "cm", "m", "m2", "m²", "㎡", "m3", "m³", "kg", "kn", "kw", "pa", "kpa", "mpa",
+        "°c", "℃", "%", "db", "l/s", "m3/h", "m³/h", "w/m", "w/m2", "w/m²",
+    ];
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        let mut rest = lo.as_str();
+        while let Some(s) = rest.find(open) {
+            let after = &rest[s + open.len_utf8()..];
+            let Some(e) = after.find(close) else {
+                break;
+            };
+            let inner = after[..e].trim();
+            if SI_UNITS.contains(&inner) {
+                return true;
+            }
+            rest = &after[e + close.len_utf8()..];
+        }
+    }
+    false
+}
+
+fn is_numeric_table_cell(raw: &str) -> bool {
+    let s = raw.trim().trim_end_matches('%').replace(',', "");
+    !s.is_empty() && s.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn is_parameter_grid_table(gt: &GridTableItem) -> bool {
+    if gt.source == "three_line_open" {
+        return true;
+    }
+    if gt.row_count < 2 || gt.col_count < 2 {
+        return false;
+    }
+    for (r_idx, row) in gt.grid.iter().enumerate().take(2) {
+        for (c_idx, cell) in row.iter().enumerate() {
+            if !has_parenthesized_si_unit(cell) {
+                continue;
+            }
+            let has_numeric_data = gt
+                .grid
+                .iter()
+                .skip(r_idx + 1)
+                .filter_map(|dr| dr.get(c_idx))
+                .any(|v| is_numeric_table_cell(v));
+            if has_numeric_data {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Collect bounding boxes of verified schedule/native tables (`native_tables` + schedule-verified
-/// `grid_tables`) so room topology extraction excludes table frames purely geometrically without
-/// ever excluding false-positive floor-plan grids.
+/// or parameter-unit-header `grid_tables`) so room topology extraction excludes table frames
+/// purely geometrically without excluding real floor-plan rooms.
 pub fn collect_excluded_table_bboxes(
     native_tables: &[NativeTableItem],
     grid_tables: &[GridTableItem],
@@ -764,7 +818,8 @@ pub fn collect_excluded_table_bboxes(
             continue;
         }
         let is_sched = !parse_room_schedule_with_schemas(&gt.grid, gt.bbox, &schemas).is_empty()
-            || !parse_room_schedule_structural(&gt.grid, gt.bbox).is_empty();
+            || !parse_room_schedule_structural(&gt.grid, gt.bbox).is_empty()
+            || is_parameter_grid_table(gt);
         if is_sched {
             bboxes.push(gt.bbox);
         }
@@ -1742,5 +1797,34 @@ exclude_block_tokens = ["rollstuhl"]
         ];
         let one_rows = parse_room_schedule_with_schemas(&one_grid, [0.0; 4], &[]);
         assert!(one_rows.iter().all(|r| r.declared_seats.is_none()));
+    }
+
+    #[test]
+    fn test_collect_excluded_table_bboxes_parameter_tables_and_floorplan_guard() {
+        let mut three_line = make_grid_table(
+            vec![vec!["Parameter", "Value"], vec!["Height", "3.2"]],
+            [100.0, 100.0, 500.0, 400.0],
+        );
+        three_line.source = "three_line_open";
+        let param_tbl = make_grid_table(
+            vec![
+                vec!["Zone", "Net Volume (m³)", "Temp (℃)"],
+                vec!["Z1", "120.5", "22"],
+            ],
+            [600.0, 100.0, 1200.0, 400.0],
+        );
+        let floor_plan_2x2 = make_grid_table(
+            vec![vec!["主卧", "客厅"], vec!["厨房", "卫生间"]],
+            [2000.0, 0.0, 10000.0, 8000.0],
+        );
+        let boxes = collect_excluded_table_bboxes(
+            &[],
+            &[three_line, param_tbl, floor_plan_2x2],
+            None,
+        );
+        assert_eq!(boxes.len(), 2);
+        assert!(boxes.contains(&[100.0, 100.0, 500.0, 400.0]));
+        assert!(boxes.contains(&[600.0, 100.0, 1200.0, 400.0]));
+        assert!(!boxes.contains(&[2000.0, 0.0, 10000.0, 8000.0]));
     }
 }

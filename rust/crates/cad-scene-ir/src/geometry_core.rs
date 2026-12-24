@@ -582,11 +582,48 @@ pub fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
     if is_finite_box(b) { Some(b) } else { None }
 }
 
+fn doc_style_primary_font<'a>(doc: &'a CadDocument, style_name: &str) -> &'a str {
+    doc.text_styles
+        .iter()
+        .find(|st| st.name.eq_ignore_ascii_case(style_name))
+        .map(|st| {
+            if !st.font_file.trim().is_empty() {
+                st.font_file.trim()
+            } else if !st.big_font_file.trim().is_empty() {
+                st.big_font_file.trim()
+            } else {
+                st.true_type_font.trim()
+            }
+        })
+        .unwrap_or("")
+}
+
 pub fn text_visual_corners_2d(
     t: &acadrust::entities::Text,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<[(f64, f64); 4]> {
-    let txt = decode_ctx.decode_text(&t.value, "");
+    text_visual_corners_2d_with_font(t, decode_ctx, "")
+}
+
+/// Non-mutating visual corner estimator using the resolved style font name so
+/// rebar glyphs decode accurately and secondary bbox passes never inflate
+/// `decode_ctx`'s `undecodable_percent_codes` telemetry.
+pub fn text_visual_corners_2d_with_font(
+    t: &acadrust::entities::Text,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    font_name: &str,
+) -> Option<[(f64, f64); 4]> {
+    if t.value.is_empty() {
+        return None;
+    }
+    let txt = crate::decode_ctx::decode_cad_text_with_registry(
+        &t.value,
+        font_name,
+        &decode_ctx.code_page_name,
+        decode_ctx.legacy_encoding,
+        Some(&decode_ctx.shx_registry),
+    )
+    .0;
     let trimmed = txt.trim();
     if trimmed.is_empty() {
         return None;
@@ -662,7 +699,39 @@ pub fn mtext_visual_corners_2d(
     m: &acadrust::entities::MText,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<[(f64, f64); 4]> {
-    let txt = decode_ctx.strip_mtext(&m.value, "");
+    mtext_visual_corners_2d_with_font(m, decode_ctx, "")
+}
+
+/// Non-mutating MTEXT visual corner estimator using the resolved style font name.
+pub fn mtext_visual_corners_2d_with_font(
+    m: &acadrust::entities::MText,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    font_name: &str,
+) -> Option<[(f64, f64); 4]> {
+    if m.value.is_empty() {
+        return None;
+    }
+    let mappers = cad_kernel::mtext::MTextStackMappers {
+        superscript: crate::map_unicode_superscript,
+        subscript: crate::map_unicode_subscript,
+    };
+    let parsed = cad_kernel::mtext::parse_mtext_spans_with_mappers(
+        &m.value,
+        font_name,
+        Some(decode_ctx.legacy_encoding),
+        mappers,
+        |piece, eff_font| {
+            crate::decode_ctx::decode_cad_text_with_registry(
+                piece,
+                eff_font,
+                &decode_ctx.code_page_name,
+                decode_ctx.legacy_encoding,
+                Some(&decode_ctx.shx_registry),
+            )
+            .0
+        },
+    );
+    let txt = cad_kernel::mtext::plain_mtext(&parsed);
     let trimmed = txt.trim();
     if trimmed.is_empty() {
         return None;
@@ -731,10 +800,26 @@ pub fn attrib_visual_corners_2d(
     att: &acadrust::entities::AttributeEntity,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<[(f64, f64); 4]> {
-    if att.flags.invisible {
+    attrib_visual_corners_2d_with_font(att, decode_ctx, "")
+}
+
+/// Non-mutating ATTRIB visual corner estimator using the resolved style font name.
+pub fn attrib_visual_corners_2d_with_font(
+    att: &acadrust::entities::AttributeEntity,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    font_name: &str,
+) -> Option<[(f64, f64); 4]> {
+    if att.flags.invisible || att.value.is_empty() {
         return None;
     }
-    let txt = decode_ctx.decode_text(&att.value, "");
+    let txt = crate::decode_ctx::decode_cad_text_with_registry(
+        &att.value,
+        font_name,
+        &decode_ctx.code_page_name,
+        decode_ctx.legacy_encoding,
+        Some(&decode_ctx.shx_registry),
+    )
+    .0;
     let trimmed = txt.trim();
     if trimmed.is_empty() {
         return None;
@@ -863,6 +948,59 @@ fn exact_insert_leaf_bbox_mat4(
     }
 }
 
+fn leaf_exploded_acis_bbox(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
+    let exploded = crate::explode::expand_shared(e);
+    if exploded.items.is_empty() {
+        return None;
+    }
+    let cam = cad_kernel::transform::OrthoCamera3D::top_down();
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut any = false;
+    for sub in &exploded.items {
+        for (pts2d, _) in crate::explode::project_exploded_entity_2d(sub, &cam) {
+            for p in pts2d {
+                if p[0].is_finite() && p[1].is_finite() {
+                    xmin = xmin.min(p[0]);
+                    ymin = ymin.min(p[1]);
+                    xmax = xmax.max(p[0]);
+                    ymax = ymax.max(p[1]);
+                    any = true;
+                }
+            }
+        }
+    }
+    any.then_some((xmin, ymin, xmax, ymax))
+}
+
+fn leaf_custom_or_proxy_bbox(
+    e: &EntityType,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    dim_scale: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity_scaled(e, dim_scale) {
+        if let Some(b) = dec.bbox_2d() {
+            return Some(b);
+        }
+    }
+    if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx) {
+        if !pf.is_placeholder {
+            if let Some(((x0, y0), (x1, y1))) = pf.bounds {
+                let is_zero = x0.abs() < 1e-12
+                    && y0.abs() < 1e-12
+                    && x1.abs() < 1e-12
+                    && y1.abs() < 1e-12;
+                if !is_zero {
+                    return Some((x0, y0, x1, y1));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Single authoritative 2D XY bounding-box evaluator for leaf CAD entities under an arbitrary
 /// SE(3) `world` transform (`Mat4::IDENTITY`, UCS rotation, or block-cell `Mat4`).
 ///
@@ -874,6 +1012,17 @@ pub fn leaf_entity_bbox_mat4(
     world: &crate::transform::Mat4,
     is_identity_world: bool,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> Option<(f64, f64, f64, f64)> {
+    leaf_entity_bbox_mat4_scaled(e, world, is_identity_world, decode_ctx, 1.0)
+}
+
+/// Dimension-scale-aware variant of [`leaf_entity_bbox_mat4`] for custom proxy decoding.
+pub fn leaf_entity_bbox_mat4_scaled(
+    e: &EntityType,
+    world: &crate::transform::Mat4,
+    is_identity_world: bool,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    dim_scale: f64,
 ) -> Option<(f64, f64, f64, f64)> {
     if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world) {
         return bb;
@@ -991,60 +1140,9 @@ pub fn leaf_entity_bbox_mat4(
         | EntityType::Region(_)
         | EntityType::Surface(_)
         | EntityType::Body(_)
-        | EntityType::MLine(_) => {
-            let exploded = crate::explode::expand_shared(e);
-            if exploded.items.is_empty() {
-                return None;
-            }
-            let cam = cad_kernel::transform::OrthoCamera3D::top_down();
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            let mut any = false;
-            for sub in &exploded.items {
-                for (pts2d, _) in crate::explode::project_exploded_entity_2d(sub, &cam) {
-                    for p in pts2d {
-                        if p[0].is_finite() && p[1].is_finite() {
-                            xmin = xmin.min(p[0]);
-                            ymin = ymin.min(p[1]);
-                            xmax = xmax.max(p[0]);
-                            ymax = ymax.max(p[1]);
-                            any = true;
-                        }
-                    }
-                }
-            }
-            if any {
-                transform_raw_box((xmin, ymin, xmax, ymax))
-            } else {
-                None
-            }
-        }
+        | EntityType::MLine(_) => leaf_exploded_acis_bbox(e).and_then(transform_raw_box),
         EntityType::Unknown(_) | EntityType::Extended(_) => {
-            if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
-                if let Some(b) = dec.bbox_2d() {
-                    if let Some(xb) = transform_raw_box(b) {
-                        return Some(xb);
-                    }
-                }
-            }
-            if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx) {
-                if !pf.is_placeholder {
-                    if let Some(((x0, y0), (x1, y1))) = pf.bounds {
-                        let is_zero = x0.abs() < 1e-12
-                            && y0.abs() < 1e-12
-                            && x1.abs() < 1e-12
-                            && y1.abs() < 1e-12;
-                        if !is_zero {
-                            if let Some(xb) = transform_raw_box((x0, y0, x1, y1)) {
-                                return Some(xb);
-                            }
-                        }
-                    }
-                }
-            }
-            None
+            leaf_custom_or_proxy_bbox(e, decode_ctx, dim_scale).and_then(transform_raw_box)
         }
         _ => {
             // Preserves existing `e.bounding_box()` + `is_zero` semantics (including `3DFACE`).
@@ -1070,7 +1168,15 @@ pub fn entity_raw_bbox_2d_with_ctx(
     e: &EntityType,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<(f64, f64, f64, f64)> {
-    leaf_entity_bbox_mat4(e, &crate::transform::Mat4::IDENTITY, true, decode_ctx)
+    entity_raw_bbox_2d_with_ctx_scaled(e, decode_ctx, 1.0)
+}
+
+pub fn entity_raw_bbox_2d_with_ctx_scaled(
+    e: &EntityType,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    dim_scale: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    leaf_entity_bbox_mat4_scaled(e, &crate::transform::Mat4::IDENTITY, true, decode_ctx, dim_scale)
 }
 
 pub fn dimension_bbox_points_2d(
@@ -1169,14 +1275,20 @@ pub fn dimension_bbox_points_2d(
                 }
                 match be {
                     EntityType::Text(t) => {
-                        if let Some(corners) = text_visual_corners_2d(t, &decode_ctx) {
+                        let font = doc_style_primary_font(doc, &t.style);
+                        if let Some(corners) =
+                            text_visual_corners_2d_with_font(t, &decode_ctx, font)
+                        {
                             for (cx, cy) in corners {
                                 push_valid(cx + shift_x, cy + shift_y);
                             }
                         }
                     }
                     EntityType::MText(m) => {
-                        if let Some(corners) = mtext_visual_corners_2d(m, &decode_ctx) {
+                        let font = doc_style_primary_font(doc, &m.style);
+                        if let Some(corners) =
+                            mtext_visual_corners_2d_with_font(m, &decode_ctx, font)
+                        {
                             for (cx, cy) in corners {
                                 push_valid(cx + shift_x, cy + shift_y);
                             }
@@ -1187,7 +1299,7 @@ pub fn dimension_bbox_points_2d(
                     }
                     _ => {
                         if let Some((bx0, by0, bx1, by1)) =
-                            entity_raw_bbox_2d_with_ctx(be, &decode_ctx)
+                            entity_raw_bbox_2d_with_ctx_scaled(be, &decode_ctx, doc.header.dim_scale)
                         {
                             push_valid(bx0 + shift_x, by0 + shift_y);
                             push_valid(bx1 + shift_x, by1 + shift_y);
@@ -1216,14 +1328,18 @@ pub fn dimension_bbox_points_2d(
                     }
                 }
                 EntityType::Text(t) => {
-                    if let Some(corners) = text_visual_corners_2d(&t, &decode_ctx) {
+                    let font = doc_style_primary_font(doc, &t.style);
+                    if let Some(corners) = text_visual_corners_2d_with_font(&t, &decode_ctx, font) {
                         for (cx, cy) in corners {
                             push_valid(cx, cy);
                         }
                     }
                 }
                 EntityType::MText(m) => {
-                    if let Some(corners) = mtext_visual_corners_2d(&m, &decode_ctx) {
+                    let font = doc_style_primary_font(doc, &m.style);
+                    if let Some(corners) =
+                        mtext_visual_corners_2d_with_font(&m, &decode_ctx, font)
+                    {
                         for (cx, cy) in corners {
                             push_valid(cx, cy);
                         }
@@ -1231,7 +1347,7 @@ pub fn dimension_bbox_points_2d(
                 }
                 _ => {
                     if let Some((bx0, by0, bx1, by1)) =
-                        entity_raw_bbox_2d_with_ctx(&sub, &decode_ctx)
+                        entity_raw_bbox_2d_with_ctx_scaled(&sub, &decode_ctx, doc.header.dim_scale)
                     {
                         push_valid(bx0, by0);
                         push_valid(bx1, by1);
@@ -1388,7 +1504,11 @@ pub fn transform_insert_local_box_rotated_with_layers(
             if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
                 continue;
             }
-            if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
+            if let Some(pts) = attrib_visual_corners_2d_with_font(
+                att,
+                &decode_ctx,
+                doc_style_primary_font(doc, &att.text_style),
+            ) {
                 for (ax, ay) in pts {
                     let (rx, ry) = apply_rot(ax, ay);
                     if rx.is_finite() && ry.is_finite() {
@@ -1512,7 +1632,7 @@ pub fn compute_block_bbox_rec(
                         }
                     }
                 }
-                _ => entity_raw_bbox_2d_with_ctx(e, decode_ctx),
+                _ => entity_raw_bbox_2d_with_ctx_scaled(e, decode_ctx, doc.header.dim_scale),
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -1701,7 +1821,7 @@ pub fn expand_insert_boxes_rec(
                                 }
                             }
                         }
-                        _ => entity_raw_bbox_2d_with_ctx(be, decode_ctx),
+                        _ => entity_raw_bbox_2d_with_ctx_scaled(be, decode_ctx, doc.header.dim_scale),
                     };
                     if let Some((bx0, by0, bx1, by1)) = raw_bb {
                         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
@@ -1737,7 +1857,11 @@ pub fn expand_insert_boxes_rec(
         {
             continue;
         }
-        if let Some(corners) = attrib_visual_corners_2d(att, decode_ctx) {
+        if let Some(corners) = attrib_visual_corners_2d_with_font(
+            att,
+            decode_ctx,
+            doc_style_primary_font(doc, &att.text_style),
+        ) {
             let mut xmin = f64::INFINITY;
             let mut ymin = f64::INFINITY;
             let mut xmax = f64::NEG_INFINITY;
@@ -1814,8 +1938,12 @@ pub fn annotated_entity_bbox(
     }
     let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let corners = match e {
-        EntityType::Text(t) => text_visual_corners_2d(t, &ctx),
-        EntityType::MText(m) => mtext_visual_corners_2d(m, &ctx),
+        EntityType::Text(t) => {
+            text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(doc, &t.style))
+        }
+        EntityType::MText(m) => {
+            mtext_visual_corners_2d_with_font(m, &ctx, doc_style_primary_font(doc, &m.style))
+        }
         _ => {
             let (l, b, r, t) = entity_bbox_rotated_indexed(
                 doc, e, blk_bboxes, Some(xclip_index), 1.0, 0.0, false,
@@ -1925,7 +2053,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 do_rot,
             )
         }
-        _ => leaf_entity_bbox_mat4(e, &rot_mat, !do_rot, &decode_ctx),
+        _ => leaf_entity_bbox_mat4_scaled(e, &rot_mat, !do_rot, &decode_ctx, doc.header.dim_scale),
     }
 }
 
@@ -2606,7 +2734,11 @@ pub fn exact_insert_bbox_mat4_with_clips(
             if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
                 continue;
             }
-            if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
+            if let Some(pts) = attrib_visual_corners_2d_with_font(
+                att,
+                &decode_ctx,
+                doc_style_primary_font(doc, &att.text_style),
+            ) {
                 let mut ax0 = f64::INFINITY;
                 let mut ay0 = f64::INFINITY;
                 let mut ax1 = f64::NEG_INFINITY;
@@ -2923,5 +3055,32 @@ mod leaf_bbox_tests {
         assert!((res.sheet.2 - 2_483_887.0).abs() < 1e-6);
         // Raw extents_bbox MUST remain completely untouched.
         assert!((res.extents.0 - 1_169_089.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn text_visual_corners_with_rebar_font_does_not_inflate_undecodable_percent_codes() {
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_936");
+        let mut t = acadrust::entities::Text::new();
+        t.value = "%%13012@150".to_string();
+        t.height = 300.0;
+        t.width_factor = 0.8;
+        assert!(text_visual_corners_2d(&t, &decode_ctx).is_some());
+        assert!(text_visual_corners_2d_with_font(&t, &decode_ctx, "tssdeng.shx").is_some());
+        assert_eq!(decode_ctx.snapshot_telemetry().0, 0);
+
+        let mut m = acadrust::entities::MText::new();
+        m.value = "%%13216@200".to_string();
+        m.height = 300.0;
+        assert!(mtext_visual_corners_2d(&m, &decode_ctx).is_some());
+        assert!(mtext_visual_corners_2d_with_font(&m, &decode_ctx, "tssdeng.shx").is_some());
+        assert_eq!(decode_ctx.snapshot_telemetry().0, 0);
+
+        let mut att = acadrust::entities::AttributeEntity::default();
+        att.value = "%%1308".to_string();
+        att.height = 300.0;
+        att.width_factor = 0.8;
+        assert!(attrib_visual_corners_2d(&att, &decode_ctx).is_some());
+        assert!(attrib_visual_corners_2d_with_font(&att, &decode_ctx, "tssdeng.shx").is_some());
+        assert_eq!(decode_ctx.snapshot_telemetry().0, 0);
     }
 }

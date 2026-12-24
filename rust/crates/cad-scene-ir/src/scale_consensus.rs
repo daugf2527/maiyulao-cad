@@ -70,6 +70,10 @@ pub struct SceneScaleEvidence {
     pub has_cjk_text: bool,
     pub has_imperial_dim_format: bool,
     pub has_metric_range_dims: bool,
+    /// Positive finite heights of native/decoded text entities in CAD units.
+    pub text_heights_cad: Vec<f64>,
+    /// Positive finite lengths of decoded proxy dimension chains in CAD units.
+    pub decoded_dim_lengths_cad: Vec<f64>,
     /// Optional physical door-leaf width range `(min_m, max_m)` injected from `RulePack`
     /// (`takeoff.room_closure.{door_min_mm, door_max_mm}`) so industrial wide doors (`2.5..6 m`)
     /// are not falsely judged against default residential single-leaf bounds (`0.55..1.35 m`).
@@ -533,6 +537,21 @@ impl SceneScaleEvidence {
             }
 
             // 2. Detect 90-degree door-swing arcs (`ARC` with length ≈ (π/2) * r and w ≈ h).
+            if (matches!(e.etype.as_str(), "TEXT" | "MTEXT") || e.custom_decoded_text)
+                && e.height.is_finite()
+                && e.height > 0.0
+            {
+                ev.text_heights_cad.push(e.height);
+            }
+            if e.representation == crate::scene_ir::spatial::Representation::DecodedProxy
+                && !e.closed
+                && e.height.is_finite()
+                && e.height > 0.0
+                && e.length.is_finite()
+                && e.length > 0.0
+            {
+                ev.decoded_dim_lengths_cad.push(e.length);
+            }
             if e.etype == "ARC" && e.length.is_finite() && e.length > 1e-6 {
                 let w = (e.bbox[2] - e.bbox[0]).abs();
                 let h = (e.bbox[3] - e.bbox[1]).abs();
@@ -735,7 +754,7 @@ pub fn resolve_m_per_cad_with_scene_evidence(
         );
     }
 
-    let (mut resolved, mut cal_opt, mut source, mut reason, mut emit_warn) =
+    let (resolved, mut cal_opt, source, reason, emit_warn) =
         crate::resolve_m_per_cad_with_vote(
             explicit_to_m,
             scale_arg,
@@ -889,44 +908,180 @@ pub fn resolve_m_per_cad_with_scene_evidence(
         }
     }
 
-    // Rule 4: Graphic scale bar fallback when zero associative dimensions exist (`CN-DWG-03`).
+    // Rules 4-6: No calibrating native dimensions (graphic scale bar, overridden dim consensus,
+    // or geometrically corroborated unambiguous declared unit note on unitless sheets).
     if resolved.is_none() && reason.as_deref() == Some("no_calibrating_dimensions") {
-        if let Some(ref bar) = evidence.graphic_scale_bar {
-            let m_per_cad = match header_to_m {
-                Some(hm) if hm > 0.0 && (bar.m_per_cad - hm).abs() / hm <= 0.015 => hm,
-                _ => round_sig12(bar.m_per_cad),
-            };
-            resolved = Some(m_per_cad);
-            cal_opt = Some(CalibratedScale {
-                value: round_sig12(bar.m_per_cad / header_to_m.unwrap_or(1.0)),
-                n_dims: bar.tick_count,
-                spread: round_sig12(bar.max_dev),
-                confidence: "medium",
-            });
-            source = "graphic_scale_bar".to_string();
-            reason = None;
-            emit_warn = false;
-            return (resolved, cal_opt, source, reason, emit_warn);
-        }
-
-        // Rule 5: Consistent bare-numeric overridden dimensions + verified unit note (`CN-DWG-05/06`).
-        if let (Some(nm), Some(ref ov)) = (note_m, &evidence.override_dim_consensus) {
-            let m_per_cad = round_sig12(ov.ratio * nm);
-            resolved = Some(m_per_cad);
-            cal_opt = Some(CalibratedScale {
-                value: round_sig12(ov.ratio),
-                n_dims: ov.support,
-                spread: round_sig12(ov.spread),
-                confidence: "medium",
-            });
-            source = "note×override_dim_consensus".to_string();
-            reason = None;
-            emit_warn = false;
-            return (resolved, cal_opt, source, reason, emit_warn);
+        let unitless_note_m = (header_insunits == 0 && !emit_warn)
+            .then(|| declared_unit_vote.verified_len_to_m())
+            .flatten();
+        if let Some(out) = resolve_no_dim_fallbacks(header_to_m, note_m, unitless_note_m, evidence)
+        {
+            return out;
         }
     }
 
     (resolved, cal_opt, source, reason, emit_warn)
+}
+
+fn sorted_median_positive(vals: &[f64]) -> Option<f64> {
+    let mut clean: Vec<f64> = vals
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    clean.sort_by(f64::total_cmp);
+    let mid = clean.len() / 2;
+    Some(if clean.len() % 2 == 1 {
+        clean[mid]
+    } else {
+        0.5 * (clean[mid - 1] + clean[mid])
+    })
+}
+
+/// Geometrically corroborate an unambiguous declared unit note (`nm` m/CAD) on a unitless
+/// (`$INSUNITS == 0`), native-dimension-free sheet. Fails closed (`None`) on conflicting
+/// witnesses or when zero independent architectural cues corroborate `nm`.
+fn corroborate_unitless_declared_note(nm: f64, evidence: &SceneScaleEvidence) -> Option<usize> {
+    if !nm.is_finite() || nm <= 0.0 {
+        return None;
+    }
+    const METRIC_UNITS: &[f64] = &[0.001, 0.01, 1.0];
+    if evidence.has_imperial_dim_format
+        && METRIC_UNITS.iter().any(|&u| (nm - u).abs() / u <= 0.02)
+    {
+        return None;
+    }
+    let (door_min_m, door_max_m) = evidence.effective_door_width_range_m();
+    let count_door_hits = |u: f64| {
+        evidence
+            .door_arc_radii_cad
+            .iter()
+            .filter(|&&r| r.is_finite() && (door_min_m..=door_max_m).contains(&(r * u)))
+            .count()
+    };
+    let nm_door_hits = count_door_hits(nm);
+    let max_rival_hits = METRIC_UNITS
+        .iter()
+        .copied()
+        .filter(|&u| (u - nm).abs() / nm > 0.05)
+        .map(count_door_hits)
+        .max()
+        .unwrap_or(0);
+    if max_rival_hits > 0 && (nm_door_hits == 0 || nm_door_hits < max_rival_hits) {
+        return None;
+    }
+    let door_ok = nm_door_hits >= 1 && (max_rival_hits == 0 || nm_door_hits >= 2 * max_rival_hits);
+
+    let dim_ok = evidence.decoded_dim_lengths_cad.len() >= 2
+        && sorted_median_positive(&evidence.decoded_dim_lengths_cad).is_some_and(|med| {
+            let in_range = evidence
+                .decoded_dim_lengths_cad
+                .iter()
+                .filter(|&&l| l.is_finite() && (0.3..=500.0).contains(&(l * nm)))
+                .count();
+            (0.5..=250.0).contains(&(med * nm))
+                && in_range * 10 >= evidence.decoded_dim_lengths_cad.len() * 7
+        });
+
+    let mut text_ok = false;
+    let mut text_conflict = false;
+    if evidence.text_heights_cad.len() >= 3 {
+        if let Some(med_h) = sorted_median_positive(&evidence.text_heights_cad) {
+            let h_mm = med_h * nm * 1000.0;
+            let scales: Vec<f64> = evidence
+                .printed_scale_ratios
+                .iter()
+                .copied()
+                .filter(|&s| s.is_finite() && (1.0..=5000.0).contains(&s))
+                .collect();
+            if !scales.is_empty() {
+                if scales.iter().any(|&s| (1.5..=10.0).contains(&(h_mm / s))) {
+                    text_ok = true;
+                } else if !scales.iter().any(|&s| (1.0..=15.0).contains(&(h_mm / s))) {
+                    text_conflict = true;
+                }
+            } else if (80.0..=1500.0).contains(&h_mm) {
+                text_ok = true;
+            } else if !(10.0..=5000.0).contains(&h_mm) {
+                text_conflict = true;
+            }
+        }
+    }
+    if text_conflict {
+        return None;
+    }
+    let witnesses = usize::from(door_ok) + usize::from(dim_ok) + usize::from(text_ok);
+    (witnesses > 0).then_some(witnesses)
+}
+
+fn resolve_no_dim_fallbacks(
+    header_to_m: Option<f64>,
+    note_m: Option<f64>,
+    unitless_note_m: Option<f64>,
+    evidence: &SceneScaleEvidence,
+) -> Option<(
+    Option<f64>,
+    Option<CalibratedScale>,
+    String,
+    Option<String>,
+    bool,
+)> {
+    // Rule 4: Graphic scale bar fallback when zero associative dimensions exist (`CN-DWG-03`).
+    if let Some(ref bar) = evidence.graphic_scale_bar {
+        let m_per_cad = match header_to_m {
+            Some(hm) if hm > 0.0 && (bar.m_per_cad - hm).abs() / hm <= 0.015 => hm,
+            _ => round_sig12(bar.m_per_cad),
+        };
+        return Some((
+            Some(m_per_cad),
+            Some(CalibratedScale {
+                value: round_sig12(bar.m_per_cad / header_to_m.unwrap_or(1.0)),
+                n_dims: bar.tick_count,
+                spread: round_sig12(bar.max_dev),
+                confidence: "medium",
+            }),
+            "graphic_scale_bar".to_string(),
+            None,
+            false,
+        ));
+    }
+    // Rule 5: Consistent bare-numeric overridden dimensions + verified unit note (`CN-DWG-05/06`).
+    if let (Some(nm), Some(ref ov)) = (note_m, &evidence.override_dim_consensus) {
+        return Some((
+            Some(round_sig12(ov.ratio * nm)),
+            Some(CalibratedScale {
+                value: round_sig12(ov.ratio),
+                n_dims: ov.support,
+                spread: round_sig12(ov.spread),
+                confidence: "medium",
+            }),
+            "note×override_dim_consensus".to_string(),
+            None,
+            false,
+        ));
+    }
+    // Rule 6: Unambiguous declared unit note on a unitless, native-dimension-free sheet,
+    // accepted only when corroborated by independent architectural geometry.
+    if let Some(nm) = unitless_note_m {
+        if let Some(witnesses) = corroborate_unitless_declared_note(nm, evidence) {
+            return Some((
+                Some(round_sig12(nm)),
+                Some(CalibratedScale {
+                    value: 1.0,
+                    n_dims: witnesses,
+                    spread: 0.0,
+                    confidence: "medium",
+                }),
+                "note_unit_corroborated".to_string(),
+                None,
+                false,
+            ));
+        }
+    }
+    None
 }
 
 /// Text token in PDF paper-millimetre coordinates used for unified sheet scale calibration.
@@ -1454,5 +1609,94 @@ mod tests {
         // Because genuine 3.8..4.2 m doors match the header unit (Meters) under the industrial RulePack,
         // the fake-meters heuristic must abstain instead of forcing millimeters.
         assert_eq!(detect_fake_header_mm_override(6, &ev), None);
+    }
+
+    #[test]
+    fn unitless_declared_note_corroborated_vs_fail_closed() {
+        let vote_mm = DeclaredUnitVote::Verified {
+            code: 4,
+            name: "millimeters",
+            len_to_m: 0.001,
+            area_to_m2: 1e-6,
+            evidence: "本图尺寸均以毫米计".into(),
+        };
+
+        // Positive 1: corroborated by text heights, decoded dim chains, and door arc.
+        let ok_full = SceneScaleEvidence {
+            door_arc_radii_cad: vec![900.0],
+            decoded_dim_lengths_cad: vec![3600.0, 4800.0],
+            text_heights_cad: vec![250.0, 300.0, 350.0],
+            ..Default::default()
+        };
+        let (m, cal, src, rsn, warn) = resolve_m_per_cad_with_scene_evidence(
+            None, None, 0, None, None, &vote_mm, &[], None, &ok_full,
+        );
+        assert_eq!(m, Some(0.001));
+        assert_eq!(src, "note_unit_corroborated");
+        assert!(rsn.is_none());
+        assert!(!warn);
+        assert_eq!(cal.unwrap().n_dims, 3);
+
+        // Positive 2: corroborated without door arcs (decoded dims + text heights).
+        let ok_no_doors = SceneScaleEvidence {
+            decoded_dim_lengths_cad: vec![4200.0, 8400.0],
+            text_heights_cad: vec![300.0, 350.0, 500.0],
+            ..Default::default()
+        };
+        let (m2, _, src2, _, _) = resolve_m_per_cad_with_scene_evidence(
+            None, None, 0, None, None, &vote_mm, &[], None, &ok_no_doors,
+        );
+        assert_eq!(m2, Some(0.001));
+        assert_eq!(src2, "note_unit_corroborated");
+
+        // Negative 1: uncorroborated note-only sheet fails closed.
+        let empty = SceneScaleEvidence::default();
+        let (m_empty, _, _, rsn_empty, _) = resolve_m_per_cad_with_scene_evidence(
+            None, None, 0, None, None, &vote_mm, &[], None, &empty,
+        );
+        assert!(m_empty.is_none());
+        assert_eq!(rsn_empty.as_deref(), Some("no_calibrating_dimensions"));
+
+        // Negative 2: meter-scale text heights contradict mm note -> fails closed.
+        let bad_text = SceneScaleEvidence {
+            text_heights_cad: vec![0.25, 0.30, 0.35],
+            decoded_dim_lengths_cad: vec![3600.0, 4800.0],
+            ..Default::default()
+        };
+        assert!(resolve_m_per_cad_with_scene_evidence(
+            None, None, 0, None, None, &vote_mm, &[], None, &bad_text,
+        ).0.is_none());
+
+        // Negative 3: meter-scale door arc contradicts mm note -> fails closed.
+        let bad_door = SceneScaleEvidence {
+            door_arc_radii_cad: vec![0.9],
+            decoded_dim_lengths_cad: vec![3600.0, 4800.0],
+            text_heights_cad: vec![250.0, 300.0, 350.0],
+            ..Default::default()
+        };
+        assert!(resolve_m_per_cad_with_scene_evidence(
+            None, None, 0, None, None, &vote_mm, &[], None, &bad_door,
+        ).0.is_none());
+
+        // Negative 4: imperial dim format contradicts metric note -> fails closed.
+        let bad_imp = SceneScaleEvidence {
+            has_imperial_dim_format: true,
+            door_arc_radii_cad: vec![900.0],
+            text_heights_cad: vec![250.0, 300.0, 350.0],
+            ..Default::default()
+        };
+        assert!(resolve_m_per_cad_with_scene_evidence(
+            None, None, 0, None, None, &vote_mm, &[], None, &bad_imp,
+        ).0.is_none());
+
+        // Negative 5: printed scale 1:100 with meter-scale text heights -> fails closed.
+        let bad_paper = SceneScaleEvidence {
+            printed_scale_ratios: vec![100.0],
+            text_heights_cad: vec![3.0, 3.5, 4.0],
+            ..Default::default()
+        };
+        assert!(resolve_m_per_cad_with_scene_evidence(
+            None, None, 0, None, None, &vote_mm, &[], None, &bad_paper,
+        ).0.is_none());
     }
 }

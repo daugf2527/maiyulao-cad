@@ -25,10 +25,10 @@ pub mod policy;
 pub mod shallow;
 
 pub use bulge::{
-    append_bulge_arc_pts, bulge_arc, bulge_poly_bbox_xy, display_arc_steps, drawable_bulge_arc,
-    emit_bulge_arc_interior, placed_bulge_arc, project_bulge_poly, tessellate_ocs_bulge_poly,
-    viewport_bulge_poly, visit_bulge_poly, visit_bulge_segment, visit_placed_bulge_poly,
-    visit_placed_bulge_poly_policy,
+    append_bulge_arc_pts, append_bulge_arc_pts_policy, bulge_arc, bulge_poly_bbox_xy,
+    display_arc_steps, drawable_bulge_arc, emit_bulge_arc_interior, placed_bulge_arc,
+    project_bulge_poly, tessellate_ocs_bulge_poly, viewport_bulge_poly, visit_bulge_poly,
+    visit_bulge_segment, visit_placed_bulge_poly, visit_placed_bulge_poly_policy,
 };
 pub use policy::ArcStepPolicy;
 

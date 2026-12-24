@@ -8,8 +8,8 @@ use crate::dimensions_scale::{
     estimate_cad_text_width, mtext_entity_visual_center_wcs, text_entity_visual_center_ocs,
 };
 use crate::geometry_core::{
-    attrib_anchor_xy, attrib_visual_corners_2d, entity_bbox_rotated_indexed,
-    mtext_visual_corners_2d, ocs_xy, proxy_text_etype, text_visual_corners_2d,
+    attrib_anchor_xy, attrib_visual_corners_2d_with_font, entity_bbox_rotated_indexed,
+    mtext_visual_corners_2d_with_font, ocs_xy, proxy_text_etype, text_visual_corners_2d_with_font,
     visual_corners_aabb_xf, TextItem,
 };
 use crate::scene_ir::SceneMat2D;
@@ -80,7 +80,7 @@ pub(crate) fn extract_text_entity(
     let (cwx, cwy) = placement.mat.apply(cox, coy);
     let (rcx, rcy) = placement.rotation.rotate_xy(cwx, cwy);
     let vb = visual_corners_aabb_xf(
-        text_visual_corners_2d(t, &ctx.decode_ctx),
+        text_visual_corners_2d_with_font(t, &ctx.decode_ctx, sfont),
         placement.mat_opt(),
         placement.rotation.do_rot,
         placement.rotation.cos_a,
@@ -130,7 +130,7 @@ pub(crate) fn extract_mtext_entity(
     let (cwx, cwy) = placement.mat.apply(cox, coy);
     let (rcx, rcy) = placement.rotation.rotate_xy(cwx, cwy);
     let vb = visual_corners_aabb_xf(
-        mtext_visual_corners_2d(m, &ctx.decode_ctx),
+        mtext_visual_corners_2d_with_font(m, &ctx.decode_ctx, sfont),
         placement.mat_opt(),
         placement.rotation.do_rot,
         placement.rotation.cos_a,
@@ -166,11 +166,8 @@ pub(crate) fn extract_attrib_entity(
     target
         .referenced_styles
         .insert(att.text_style.to_ascii_lowercase());
-    let txt = ctx.decode_ctx.extract_attrib_text(
-        ctx.doc,
-        att,
-        ctx.primary_decode_font(&att.text_style),
-    );
+    let sfont = ctx.primary_decode_font(&att.text_style);
+    let txt = ctx.decode_ctx.extract_attrib_text(ctx.doc, att, sfont);
     if txt.is_empty() {
         return;
     }
@@ -181,7 +178,7 @@ pub(crate) fn extract_attrib_entity(
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let vb = visual_corners_aabb_xf(
-        attrib_visual_corners_2d(att, &ctx.decode_ctx),
+        attrib_visual_corners_2d_with_font(att, &ctx.decode_ctx, sfont),
         placement.mat_opt(),
         placement.rotation.do_rot,
         placement.rotation.cos_a,
@@ -352,6 +349,62 @@ pub(crate) fn extract_tolerance_text(
     });
 }
 
+fn emit_decoded_tarch_texts(
+    ctx: &DocViewContext<'_>,
+    dec: &crate::protocol::TarchDecodedEntity,
+    meta: &EntityStyleMeta,
+    placement: &EntityPlacement<'_>,
+    target: &mut TextExtractTarget<'_>,
+) -> bool {
+    let sc = placement.mat.scale_est();
+    // `DocViewContext`/`EntityPlacement` do not carry the active space flag yet; use
+    // Model-space scaling until callers plumb `is_paper` through `walk_bridge`.
+    let renderable = dec.renderable(ctx.doc.header.dim_scale, false);
+    let mut emitted = false;
+    for span in renderable.texts {
+        let txt = span.text.trim();
+        if txt.is_empty()
+            || ctx.proxy_banners.is_proxy_banner(txt, &dec.dxf_class)
+            || !span.anchor[0].is_finite()
+            || !span.anchor[1].is_finite()
+            || !span.height.is_finite()
+            || span.height <= 0.0
+        {
+            continue;
+        }
+        let (wx, wy) = placement.mat.apply(span.anchor[0], span.anchor[1]);
+        if !wx.is_finite() || !wy.is_finite() || !placement.in_clip(wx, wy) {
+            continue;
+        }
+        let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+        let world_h = span.height * sc;
+        let est_w = estimate_cad_text_width(txt, world_h.abs().max(1e-3), 0.85);
+        let rot =
+            cad_kernel::mat2d::effective_text_rotation_rad(&placement.mat, 1.0, span.rotation_rad);
+        let dx = (0.5 - f64::from(span.align_x)) * est_w;
+        let dy = (0.5 - f64::from(span.align_y)) * world_h;
+        let (rcx, rcy) = placement
+            .rotation
+            .rotate_xy(wx + dx * rot.cos() - dy * rot.sin(), wy + dx * rot.sin() + dy * rot.cos());
+        target.texts.push(TextItem {
+            x: norm_coord(rx),
+            y: norm_coord(ry),
+            cx: norm_coord(rcx),
+            cy: norm_coord(rcy),
+            text: txt.to_string(),
+            etype: dec.dxf_class.clone(),
+            layer: meta.layer.clone(),
+            aci: meta.aci,
+            rgb: meta.rgb,
+            height: norm_coord(world_h),
+            handle: meta.handle.clone(),
+            visual_bbox: None,
+        });
+        emitted = true;
+    }
+    emitted
+}
+
 pub(crate) fn extract_block_proxy_or_tarch(
     ctx: &DocViewContext<'_>,
     be: &EntityType,
@@ -372,36 +425,8 @@ pub(crate) fn extract_block_proxy_or_tarch(
     });
     if !has_real_proxy_texts {
         if let Some(dec) = decoded_tarch.as_ref() {
-            if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
-                if let (Some(center), Some(txt), Some(height)) =
-                    (dec.center, dec.label.as_ref(), dec.height)
-                {
-                    let txt = txt.trim().to_string();
-                    if !txt.is_empty() && height.is_finite() && height > 0.0 {
-                        let (wx, wy) = placement.mat.apply(center[0], center[1]);
-                        if wx.is_finite() && wy.is_finite() && placement.in_clip(wx, wy) {
-                            let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-                            let world_h = height * sc;
-                            let est_w =
-                                estimate_cad_text_width(&txt, world_h.abs().max(1e-3), 0.85);
-                            target.texts.push(TextItem {
-                                x: norm_coord(rx),
-                                y: norm_coord(ry),
-                                cx: norm_coord(rx + 0.5 * est_w),
-                                cy: norm_coord(ry),
-                                text: txt,
-                                etype: dec.dxf_class.clone(),
-                                layer: meta.layer.clone(),
-                                aci: meta.aci,
-                                rgb: meta.rgb,
-                                height: norm_coord(world_h),
-                                handle: meta.handle.clone(),
-                                visual_bbox: None,
-                            });
-                            return;
-                        }
-                    }
-                }
+            if emit_decoded_tarch_texts(ctx, dec, meta, placement, target) {
+                return;
             }
         }
     }
@@ -529,36 +554,24 @@ pub(crate) fn extract_top_proxy_or_tarch(
     });
     if !has_real_proxy_texts {
         if let Some(dec) = decoded_tarch.as_ref() {
-            if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
-                if let (Some(center), Some(txt), Some(height)) =
-                    (dec.center, dec.label.as_ref(), dec.height)
-                {
-                    let txt = txt.trim().to_string();
-                    if !txt.is_empty() && height.is_finite() && height > 0.0 {
-                        let (wx, wy) = placement.mat.apply(center[0], center[1]);
-                        if wx.is_finite() && wy.is_finite() {
-                            let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-                            let world_h = height * sc;
-                            let est_w =
-                                estimate_cad_text_width(&txt, world_h.abs().max(1e-3), 0.85);
-                            accum.texts.push(TextItem {
-                                x: norm_coord(rx),
-                                y: norm_coord(ry),
-                                cx: norm_coord(rx + 0.5 * est_w),
-                                cy: norm_coord(ry),
-                                text: txt,
-                                etype: dec.dxf_class.clone(),
-                                layer: meta.layer.clone(),
-                                aci: meta.aci,
-                                rgb: meta.rgb,
-                                height: norm_coord(world_h),
-                                handle: Some(h_hex_str.to_string()),
-                                visual_bbox: None,
-                            });
-                            return;
-                        }
-                    }
-                }
+            let mut target = TextExtractTarget {
+                referenced_styles: &mut accum.referenced_styles,
+                texts: &mut accum.texts,
+                proxy_banners_filtered: &mut accum.proxy_banners_filtered,
+            };
+            let top_meta = if meta.handle.is_some() {
+                None
+            } else {
+                Some(EntityStyleMeta {
+                    layer: meta.layer.clone(),
+                    aci: meta.aci,
+                    rgb: meta.rgb,
+                    handle: Some(h_hex_str.to_string()),
+                })
+            };
+            let eff_meta = top_meta.as_ref().unwrap_or(meta);
+            if emit_decoded_tarch_texts(ctx, dec, eff_meta, placement, &mut target) {
+                return;
             }
         }
     }

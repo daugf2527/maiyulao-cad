@@ -379,6 +379,7 @@ pub fn ensure_domain_hooks_registered() {
             crate::domains::aec::decode_rebar_private_codes_hook,
         );
         crate::protocol::register_custom_outline(crate::domains::tarch::outline);
+        crate::protocol::register_custom_renderable(crate::domains::tarch::renderable);
         crate::protocol::register_enabler_registry(crate::domains::default_enabler_registry());
         crate::render::register_linetype_name_fallback(
             crate::domains::titleblock::cjk_linetype_fallback,

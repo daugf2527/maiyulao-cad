@@ -216,9 +216,19 @@ pub fn build_inspect_native_enrichments(
     }
 
     if wants("custom_object_enablers") {
+        const MAX_ENABLER_DECODE_ENTITIES: usize =
+            cad_enablers::enablers_impl::DEFAULT_MAX_ENABLER_ENTITIES;
+        const MAX_ENABLER_SAMPLES: usize =
+            cad_enablers::enablers_impl::DEFAULT_MAX_ENABLER_SAMPLES;
         let reg = crate::domains::default_enabler_registry();
         let empty_extra = HashMap::new();
-        let report = decode_document_custom_entities_with_registry(doc, &reg, &empty_extra, 2000, 16);
+        let report = decode_document_custom_entities_with_registry(
+            doc,
+            &reg,
+            &empty_extra,
+            MAX_ENABLER_DECODE_ENTITIES,
+            MAX_ENABLER_SAMPLES,
+        );
         if report.matched_total > 0 || report.unmatched_total > 0 {
             out.custom_object_enablers = Some(report);
         }

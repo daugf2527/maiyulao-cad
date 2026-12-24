@@ -842,6 +842,7 @@ fn empty_decoded(
         object_scale_source: None,
         dimline_offset_unavailable_reason: None,
         detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
         dimension_run_unavailable_reason: None,
     }
 }
@@ -1275,7 +1276,7 @@ mod tests {
             Some((s, raw.len() as i64 * 8)),
         )
         .expect("drawingindex entity");
-        assert!(crate::domains::tarch::outline(&idx_dec).is_some_and(|o| o.closed && o.points.len() == 32));
+        assert!(crate::domains::tarch::outline(&idx_dec).is_some_and(|o| o.closed && o.points.len() == 64));
 
         let (raw, s) = decode_b64(RADIUSDIM_B64);
         let rad_dec = decode_entity_with_stream(

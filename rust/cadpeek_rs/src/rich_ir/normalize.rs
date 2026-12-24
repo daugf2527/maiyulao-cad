@@ -2122,38 +2122,209 @@ impl<'a> RichBuildCtx<'a> {
     fn emit_tarch_dxf_fallback(
         &mut self,
         e: &EntityType,
-        mat: &SceneMat2D,
-        style_id: StyleId,
-        clip_id: Option<u32>,
-    ) -> bool {
+        ctx: &CustomEmitCtx,
+    ) -> (bool, bool) {
         use crate::protocol::decode_single_tarch_dxf_entity_scaled;
         let Some(dec) = decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale) else {
-            return false;
+            return (false, false);
         };
+        let renderable = dec.renderable(self.doc.header.dim_scale, self.is_paper_space);
+        if !renderable.strokes.is_empty() || !renderable.texts.is_empty() {
+            return self.emit_renderable_tarch(&dec, renderable, ctx);
+        }
+        if let Some(chain) = dec.dimension_chain() {
+            let res = self.emit_custom_dim_chain(&dec, &chain, ctx);
+            if res.0 || res.1 {
+                return res;
+            }
+        }
         if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+            return self.emit_custom_text_fallback(e, &dec, ctx);
+        }
+        if self.text_only || ctx.skip_strokes {
+            return (false, false);
+        }
+        if !dec.detail_polylines.is_empty()
+            && self.emit_detail_polylines(&dec.detail_polylines, &ctx.mat, ctx.style_id, ctx.clip_id)
+        {
+            return (true, false);
+        }
+        if self.emit_custom_outline(&dec, &ctx.mat, ctx.style_id, ctx.clip_id) {
+            return (true, false);
+        }
+        if !ctx.skip_texts {
+            self.skip_entity(e, "missing_custom_geometry");
+        }
+        (false, false)
+    }
+
+    fn emit_renderable_tarch(
+        &mut self,
+        dec: &crate::protocol::TarchDecodedEntity,
+        renderable: crate::protocol::DecodedCustomRenderable,
+        ctx: &CustomEmitCtx,
+    ) -> (bool, bool) {
+        let mut emitted_strokes = false;
+        let mut emitted_texts = false;
+        let mat_scale = ctx.mat.scale_est();
+        if !self.text_only && !ctx.skip_strokes {
+            for stroke in renderable.strokes {
+                if stroke.points.len() < 2 {
+                    continue;
+                }
+                let pts: Vec<[f64; 2]> = stroke
+                    .points
+                    .iter()
+                    .filter_map(|&[x, y]| {
+                        let (wx, wy) = ctx.mat.apply(x, y);
+                        (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+                    })
+                    .collect();
+                if pts.len() < 2 {
+                    continue;
+                }
+                let constant_width_world =
+                    if stroke.constant_width_world.is_finite() && stroke.constant_width_world > 0.0
+                    {
+                        stroke.constant_width_world * mat_scale
+                    } else {
+                        0.0
+                    };
+                self.primitives.push(RichPrimitive::StrokePolyline {
+                    pts,
+                    closed: stroke.closed,
+                    style: ctx.style_id,
+                    width_mul: stroke.width_mul,
+                    constant_width_world,
+                    force_solid: stroke.force_solid,
+                    explicit_dash_px: None,
+                    clip_id: ctx.clip_id,
+                });
+                emitted_strokes = true;
+            }
+        }
+        if !ctx.skip_texts {
+            let is_dim = dec.dimension_chain().is_some()
+                || matches!(dec.kind, crate::protocol::TarchEntityKind::Dimension);
+            let is_text_kind = matches!(dec.kind, crate::protocol::TarchEntityKind::Text);
+            let multi_grp = if is_text_kind && renderable.texts.len() > 1 {
+                self.next_label_group = self.next_label_group.wrapping_add(1);
+                Some(self.next_label_group)
+            } else {
+                None
+            };
+            let mut first_in_multi_grp = true;
+            for span in renderable.texts {
+                let raw = span.text.trim_end();
+                if raw.is_empty()
+                    || self
+                        .proxy_banners
+                        .is_proxy_banner(raw.trim(), &dec.dxf_class)
+                    || !span.anchor[0].is_finite()
+                    || !span.anchor[1].is_finite()
+                    || !span.height.is_finite()
+                    || span.height <= 0.0
+                {
+                    continue;
+                }
+                let (wx, wy) = ctx.mat.apply(span.anchor[0], span.anchor[1]);
+                if !wx.is_finite() || !wy.is_finite() {
+                    continue;
+                }
+                let height_world = span.height * mat_scale;
+                let base_rot = effective_text_rot(span.rotation_rad, 1.0, &ctx.mat);
+                let rotation_rad = if is_dim {
+                    crate::protocol::upright_rotation_rad(base_rot)
+                } else {
+                    base_rot
+                };
+                let lines: Vec<&str> = raw.split('\n').collect();
+                let line_step = height_world * 1.5;
+                let span_grp = if multi_grp.is_some() {
+                    multi_grp
+                } else if lines.iter().filter(|l| !l.trim_end().is_empty()).count() > 1 {
+                    self.next_label_group = self.next_label_group.wrapping_add(1);
+                    Some(self.next_label_group)
+                } else {
+                    None
+                };
+                let mut first_in_span = true;
+                for (line_idx, line) in lines.iter().enumerate() {
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let is_grp_head = if multi_grp.is_some() {
+                        first_in_multi_grp
+                    } else {
+                        span_grp.is_some() && first_in_span
+                    };
+                    let group_full_text = is_grp_head.then(|| {
+                        if multi_grp.is_some() {
+                            dec.label.clone().unwrap_or_else(|| raw.to_string())
+                        } else {
+                            raw.to_string()
+                        }
+                    });
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                        crate::rich_ir::PositionedTextData {
+                            text: line.to_string(),
+                            anchor_world: [wx, wy - line_idx as f64 * line_step],
+                            height_world,
+                            width_factor: 0.85,
+                            rotation_rad,
+                            align_x: span.align_x,
+                            align_y: span.align_y,
+                            underlined: false,
+                            primary_font: String::new(),
+                            big_font: String::new(),
+                            etype: "TEXT",
+                            handle: Some(dec.handle.clone()),
+                            is_label: true,
+                            label_group: span_grp,
+                            group_full_text,
+                            group_anchor_world: is_grp_head.then_some([wx, wy]),
+                            style: ctx.style_id,
+                            clip_id: ctx.clip_id,
+                        },
+                    )));
+                    emitted_texts = true;
+                    first_in_span = false;
+                    first_in_multi_grp = false;
+                }
+            }
+        }
+        (emitted_strokes, emitted_texts)
+    }
+
+    fn emit_custom_text_fallback(
+        &mut self,
+        e: &EntityType,
+        dec: &crate::protocol::TarchDecodedEntity,
+        ctx: &CustomEmitCtx,
+    ) -> (bool, bool) {
+        let mut emitted_texts = false;
+        let mut emitted_strokes = false;
+        if !ctx.skip_texts {
             let Some(center) = dec.center else {
                 self.skip_entity(e, "missing_custom_text_anchor");
-                return false;
+                return (false, false);
             };
             let Some(text) = dec.label.as_ref().filter(|s| !s.trim().is_empty()) else {
                 self.skip_entity(e, "missing_custom_text_value");
-                return false;
+                return (false, false);
             };
-            let base_h = dec.height.filter(|v| v.is_finite() && *v > 0.0);
-            let Some(base_h) = base_h else {
+            let Some(base_h) = dec.height.filter(|v| v.is_finite() && *v > 0.0) else {
                 self.skip_entity(e, "missing_custom_text_height");
-                return false;
+                return (false, false);
             };
-            let (wx, wy) = mat.apply(center[0], center[1]);
-            // Multi-line callouts (T20 multileader joins payload lines with '\n'):
-            // the glyph drawing loop is single-line only, so emit one positioned
-            // text per line stacked downward at 1.5x the text height.
+            let (wx, wy) = ctx.mat.apply(center[0], center[1]);
             let height_world = self.resolve_custom_text_height_world(
                 base_h,
                 dec.object_scale,
                 dec.object_scale_source.as_deref(),
-                mat.scale_est(),
-                clip_id,
+                ctx.mat.scale_est(),
+                ctx.clip_id,
             );
             let line_step = height_world * 1.5;
             let lines: Vec<&str> = text.split('\n').collect();
@@ -2164,10 +2335,9 @@ impl<'a> RichBuildCtx<'a> {
             } else {
                 None
             };
-            let mut emitted = false;
             let mut first_emitted = false;
             let text_rot_rad =
-                effective_text_rot(dec.rotation_deg.unwrap_or(0.0).to_radians(), 1.0, mat);
+                effective_text_rot(dec.rotation_deg.unwrap_or(0.0).to_radians(), 1.0, &ctx.mat);
             for (line_idx, line) in lines.iter().enumerate() {
                 let line = line.trim_end();
                 if line.is_empty() {
@@ -2192,87 +2362,65 @@ impl<'a> RichBuildCtx<'a> {
                         label_group: grp,
                         group_full_text: first.then(|| text.clone()),
                         group_anchor_world: first.then_some([wx, wy]),
-                        style: style_id,
-                        clip_id,
+                        style: ctx.style_id,
+                        clip_id: ctx.clip_id,
                     },
                 )));
-                emitted = true;
+                emitted_texts = true;
                 first_emitted = true;
             }
-            // Text-like custom entities can also carry a connector polyline in
-            // their decoded point sequence (callout leaders). Draw it under the
-            // text so the annotation reads as a leadered label rather than
-            // floating text.
-            if !self.text_only && dec.points.len() >= 2 {
-                let pts: Vec<[f64; 2]> = dec
-                    .points
-                    .iter()
-                    .map(|&[x, y]| {
-                        let (wx2, wy2) = mat.apply(x, y);
-                        [wx2, wy2]
-                    })
-                    .collect();
-                self.primitives.push(RichPrimitive::StrokePolyline {
-                    pts,
-                    closed: false,
-                    style: style_id,
-                    width_mul: 1.0,
-                    constant_width_world: 0.0,
-                    force_solid: false,
-                    explicit_dash_px: None,
-                    clip_id,
-                });
-            }
-            return emitted;
         }
-        if let Some(chain) = dec.dimension_chain() {
-            if self.emit_custom_dim_chain(&dec, &chain, mat, style_id, clip_id) {
-                return true;
-            }
+        if !self.text_only && !ctx.skip_strokes && dec.points.len() >= 2 {
+            let pts: Vec<[f64; 2]> = dec
+                .points
+                .iter()
+                .map(|&[x, y]| {
+                    let (wx2, wy2) = ctx.mat.apply(x, y);
+                    [wx2, wy2]
+                })
+                .collect();
+            self.primitives.push(RichPrimitive::StrokePolyline {
+                pts,
+                closed: false,
+                style: ctx.style_id,
+                width_mul: 1.0,
+                constant_width_world: 0.0,
+                force_solid: false,
+                explicit_dash_px: None,
+                clip_id: ctx.clip_id,
+            });
+            emitted_strokes = true;
         }
-        if self.text_only {
-            return false;
-        }
-        if !dec.detail_polylines.is_empty()
-            && self.emit_detail_polylines(&dec.detail_polylines, mat, style_id, clip_id)
-        {
-            return true;
-        }
-        if self.emit_custom_outline(&dec, mat, style_id, clip_id) {
-            return true;
-        }
-        self.skip_entity(e, "missing_custom_geometry");
-        false
+        (emitted_strokes, emitted_texts)
     }
 
     fn emit_custom_dim_chain(
         &mut self,
         dec: &crate::protocol::TarchDecodedEntity,
         chain: &crate::protocol::DimensionChainGeometry,
-        mat: &SceneMat2D,
-        style_id: StyleId,
-        clip_id: Option<u32>,
-    ) -> bool {
+        ctx: &CustomEmitCtx,
+    ) -> (bool, bool) {
         let n = chain.dimline.len();
         if n < 2 {
-            return false;
+            return (false, false);
         }
-        let mut emitted = false;
-        if !self.text_only {
+        let mut emitted_strokes = false;
+        let mut emitted_texts = false;
+        if !self.text_only && !ctx.skip_strokes {
             let to_world = |p: [f64; 2]| {
-                let (wx, wy) = mat.apply(p[0], p[1]);
+                let (wx, wy) = ctx.mat.apply(p[0], p[1]);
                 [wx, wy]
             };
             let mut push_line = |a: [f64; 2], b: [f64; 2]| {
                 self.primitives.push(RichPrimitive::StrokePolyline {
                     pts: vec![to_world(a), to_world(b)],
                     closed: false,
-                    style: style_id,
+                    style: ctx.style_id,
                     width_mul: 1.0,
                     constant_width_world: 0.0,
                     force_solid: false,
                     explicit_dash_px: None,
-                    clip_id,
+                    clip_id: ctx.clip_id,
                 });
             };
             push_line(chain.dimline[0], chain.dimline[n - 1]);
@@ -2283,41 +2431,45 @@ impl<'a> RichBuildCtx<'a> {
                     push_line(*m, *d);
                 }
             }
-            emitted = true;
+            emitted_strokes = true;
         }
-        let height_world = self.resolve_custom_dim_label_height_world(
-            chain.label_height,
-            mat.scale_est(),
-            clip_id,
-        );
-        let dir = dec.direction_rad.unwrap_or(0.0);
-        for (mid, content) in &chain.labels {
-            let (wx, wy) = mat.apply(mid[0], mid[1]);
-            self.primitives.push(RichPrimitive::PositionedText(Box::new(
-                crate::rich_ir::PositionedTextData {
-                    text: content.clone(),
-                    anchor_world: [wx, wy],
-                    height_world,
-                    width_factor: 0.85,
-                    rotation_rad: dir,
-                    align_x: 0.5,
-                    align_y: -0.2,
-                    underlined: false,
-                    primary_font: String::new(),
-                    big_font: String::new(),
-                    etype: "TEXT",
-                    handle: Some(dec.handle.clone()),
-                    is_label: true,
-                    label_group: None,
-                    group_full_text: None,
-                    group_anchor_world: None,
-                    style: style_id,
-                    clip_id,
-                },
-            )));
-            emitted = true;
+        if !ctx.skip_texts {
+            let height_world = self.resolve_custom_dim_label_height_world(
+                chain.label_height,
+                ctx.mat.scale_est(),
+                ctx.clip_id,
+            );
+            let base_rot =
+                effective_text_rot(dec.direction_rad.unwrap_or(0.0), 1.0, &ctx.mat);
+            let dir = crate::protocol::upright_rotation_rad(base_rot);
+            for (mid, content) in &chain.labels {
+                let (wx, wy) = ctx.mat.apply(mid[0], mid[1]);
+                self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                    crate::rich_ir::PositionedTextData {
+                        text: content.clone(),
+                        anchor_world: [wx, wy],
+                        height_world,
+                        width_factor: 0.85,
+                        rotation_rad: dir,
+                        align_x: 0.5,
+                        align_y: -0.2,
+                        underlined: false,
+                        primary_font: String::new(),
+                        big_font: String::new(),
+                        etype: "TEXT",
+                        handle: Some(dec.handle.clone()),
+                        is_label: true,
+                        label_group: None,
+                        group_full_text: None,
+                        group_anchor_world: None,
+                        style: ctx.style_id,
+                        clip_id: ctx.clip_id,
+                    },
+                )));
+                emitted_texts = true;
+            }
         }
-        emitted
+        (emitted_strokes, emitted_texts)
     }
 
     fn emit_custom_outline(
@@ -2349,11 +2501,12 @@ impl<'a> RichBuildCtx<'a> {
         mat: SceneMat2D,
         style_id: StyleId,
         clip_id: Option<u32>,
-    ) -> bool {
+    ) -> (bool, bool) {
         if pf.is_placeholder || (pf.polylines.is_empty() && pf.texts.is_empty()) {
-            return false;
+            return (false, false);
         }
-        let mut emitted = false;
+        let mut emitted_strokes = false;
+        let mut emitted_texts = false;
         if !self.text_only {
             for poly in &pf.polylines {
                 if poly.len() >= 2 {
@@ -2374,7 +2527,7 @@ impl<'a> RichBuildCtx<'a> {
                         explicit_dash_px: None,
                         clip_id,
                     });
-                    emitted = true;
+                    emitted_strokes = true;
                 }
             }
         }
@@ -2414,9 +2567,9 @@ impl<'a> RichBuildCtx<'a> {
                     clip_id,
                 },
             )));
-            emitted = true;
+            emitted_texts = true;
         }
-        emitted
+        (emitted_strokes, emitted_texts)
     }
 
     fn emit_proxy_placeholder_bounds(
@@ -5217,14 +5370,22 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::Extended(_) | EntityType::Unknown(_) => {
-                // Dual-track contract: prefer real non-placeholder AcGi proxy graphics first;
-                // fall back to deterministic custom-entity decoders only when no real proxy
-                // graphics were emitted, and render placeholder bounds strictly last.
+                // Dual-track contract: prefer real non-placeholder AcGi proxy graphics per
+                // channel (strokes vs texts independently) so partial proxy polylines never
+                // suppress decoded texts and real proxy strokes are never double-drawn.
                 let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &self.decode_ctx);
-                let emitted_proxy = pf
-                    .as_ref()
-                    .is_some_and(|p| self.emit_proxy_real_graphics(p, mat, style_id, clip_id));
-                if !emitted_proxy && !self.emit_tarch_dxf_fallback(e, &mat, style_id, clip_id) {
+                let (proxy_strokes, proxy_texts) = pf.as_ref().map_or((false, false), |p| {
+                    self.emit_proxy_real_graphics(p, mat, style_id, clip_id)
+                });
+                let custom_ctx = CustomEmitCtx {
+                    mat,
+                    style_id,
+                    clip_id,
+                    skip_strokes: proxy_strokes,
+                    skip_texts: proxy_texts,
+                };
+                let (dec_strokes, dec_texts) = self.emit_tarch_dxf_fallback(e, &custom_ctx);
+                if !proxy_strokes && !proxy_texts && !dec_strokes && !dec_texts {
                     if let Some(p) = pf.as_ref() {
                         self.emit_proxy_placeholder_bounds(p, mat, eff_layer, clip_id);
                     }
@@ -5240,6 +5401,14 @@ impl<'a> RichBuildCtx<'a> {
 
 /// Shared resolved per-entity context passed from `RichBuilder::emit_entity` to entity-cluster
 /// emitters so the dispatcher stays concise without re-resolving style/transform state.
+struct CustomEmitCtx {
+    mat: SceneMat2D,
+    style_id: StyleId,
+    clip_id: Option<u32>,
+    skip_strokes: bool,
+    skip_texts: bool,
+}
+
 struct EmitCtx<'b> {
     e: &'b EntityType,
     c: &'b acadrust::entities::EntityCommon,
@@ -6332,4 +6501,158 @@ pub fn build_rich_scene_ir(
     let prepared = PreparedLayout::prepare(doc, parent_path, layout_arg, auto_rotate, false)?;
     let opts = RichBuildOptions::default();
     Ok(build_rich_scene_ir_prepared(doc, parent_path, &prepared, &opts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        CustomStroke, CustomTextSpan, DecodedCustomRenderable, TarchDecodedEntity, TarchEntityKind,
+    };
+
+    #[test]
+    fn dimension_chain_180_deg_text_emits_upright() {
+        let doc = CadDocument::new();
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let parent_path = Path::new("test.dxf");
+        let layer_states = Arc::new(build_layer_states(&doc));
+        let sort_index = Arc::new(SortOrderIndex::build(&doc));
+        let text_styles = Arc::new(build_text_style_map(&doc));
+        let text_style_fonts = Arc::new(build_text_style_font_map(&doc));
+        let xref_map = Arc::new(HashMap::new());
+        let xclip_index = Arc::new(crate::scene_ir::build_xclip_index(&doc));
+        let mut ctx = RichBuildCtx {
+            curves: Default::default(),
+            doc: &doc,
+            decode_ctx,
+            parent_path,
+            layer_states,
+            sort_index,
+            text_styles,
+            text_style_fonts,
+            xref_map,
+            xclip_index,
+            anno_active_scale_name: String::new(),
+            lt_by_handle: Arc::new(HashMap::new()),
+            complex_linetypes: Arc::new(HashMap::new()),
+            merged_linetypes: HashMap::new(),
+            in_xref: false,
+            is_paper_space: false,
+            shx_reg: None,
+            layout_font: None,
+            global_lt_scale: 1.0,
+            vp_lt_scale: 1.0,
+            vp_frozen_layers: HashSet::new(),
+            vp_layer_overrides: HashMap::new(),
+            parent_alpha: 255,
+            layer_filter: None,
+            raster_cache: HashMap::new(),
+            proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&doc),
+            px_per_unit: 1.0,
+            view_span_world: 1000.0,
+            subpixel_cull: false,
+            mega_guard: false,
+            text_only: false,
+            expand_complex_linetypes: false,
+            generate_hatch_patterns: false,
+            decode_rasters: false,
+            include_nonplot: true,
+            skip_acis_wireframe: false,
+            shaded_3d_handles: None,
+            styles: StyleTable::new(),
+            clips: Vec::new(),
+            primitives: Vec::new(),
+            origins: Default::default(),
+            track_origins: false,
+            origin_path: 0,
+            trace_path: Vec::new(),
+            next_label_group: 0,
+            viewport_rendered: false,
+            unsupported_count: 0,
+            unsupported_kinds: Vec::new(),
+            complex_linetype_texts: 0,
+            exploded_fallbacks: 0,
+            raster_quads: 0,
+            nonrect_vpclips: 0,
+            depth_truncated_count: 0,
+            cycle_refs_count: 0,
+            hidden_layer_entity_count: 0,
+            hidden_by_layer: std::collections::BTreeMap::new(),
+            hatch_segments_total: 0,
+            raster_decoded_bytes: 0,
+        };
+        let dec = TarchDecodedEntity {
+            handle: "2B".to_string(),
+            dxf_class: "TCH_DIMENSION2".to_string(),
+            kind: TarchEntityKind::Dimension,
+            layer: "0".to_string(),
+            has_proxy_graphics: false,
+            decoded_from: "test",
+            experimental_heuristic: false,
+            start: Some([0.0, 0.0]),
+            end: None,
+            center: None,
+            width: None,
+            height: Some(300.0),
+            thickness: None,
+            rotation_deg: None,
+            label: None,
+            properties: Default::default(),
+            text_items: Vec::new(),
+            points: Vec::new(),
+            direction_rad: Some(std::f64::consts::PI),
+            dimline_offset: Some(300.0),
+            measurements: vec![1200.0],
+            measurement_labels: Vec::new(),
+            object_scale: None,
+            object_scale_source: None,
+            dimline_offset_unavailable_reason: None,
+            detail_polylines: Vec::new(),
+            extra_texts: Vec::new(),
+            dimension_run_unavailable_reason: None,
+        };
+        let custom_ctx = CustomEmitCtx {
+            mat: SceneMat2D::identity(),
+            style_id: StyleId(0),
+            clip_id: None,
+            skip_strokes: false,
+            skip_texts: false,
+        };
+        let chain = dec.dimension_chain().expect("dimension chain");
+        let (strokes_ok, texts_ok) = ctx.emit_custom_dim_chain(&dec, &chain, &custom_ctx);
+        assert!(strokes_ok && texts_ok);
+
+        let renderable = DecodedCustomRenderable {
+            strokes: vec![CustomStroke {
+                points: vec![[0.0, -300.0], [-1200.0, -300.0]],
+                closed: false,
+                width_mul: 1.0,
+                constant_width_world: 0.0,
+                force_solid: false,
+            }],
+            texts: vec![CustomTextSpan {
+                text: "1200".to_string(),
+                anchor: [-600.0, -300.0],
+                height: 300.0,
+                rotation_rad: std::f64::consts::PI,
+                align_x: 0.5,
+                align_y: -0.2,
+            }],
+        };
+        let (r_strokes, r_texts) = ctx.emit_renderable_tarch(&dec, renderable, &custom_ctx);
+        assert!(r_strokes && r_texts);
+
+        let text_rots: Vec<f64> = ctx
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                RichPrimitive::PositionedText(t) => Some(t.rotation_rad),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_rots.len(), 2);
+        for rot in text_rots {
+            assert!(rot.abs() < 1e-12, "expected upright rotation 0.0, got {rot}");
+        }
+    }
 }
