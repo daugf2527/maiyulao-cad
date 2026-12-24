@@ -1,6 +1,7 @@
 //! Resolve DIMASSOC once per object against the final batch. Only the exact
 //! edges solved here are exemptions from the incoming-reference guard.
 mod display;
+mod ink;
 use super::{associative::Similarity, batch::Batch, dimensions::label_association, snap};
 use crate::{writeback::near, CadError};
 use acadrust::{
@@ -187,6 +188,7 @@ pub(super) fn propagate(
             *uses.entry(name.to_ascii_uppercase()).or_insert(0_usize) += 1;
         }
     }
+    let fonts = cad_runtime::runtime_config::RuntimeConfig::dimension_fonts_from_env();
     for id in ids {
         crate::cache_version::check_cancelled()?;
         let d = data(original, id).ok_or_else(|| CadError::invalid_args("lost DIMASSOC"))?;
@@ -204,7 +206,7 @@ pub(super) fn propagate(
         if uses.get(&dim.base().block_name.to_ascii_uppercase()) != Some(&1) {
             return Err(err("shared dimension block".into()));
         }
-        display::refresh(doc, batch, h, &points).map_err(err)?;
+        display::refresh(doc, batch, h, &points, &fonts).map_err(err)?;
         if let Some(EntityType::Dimension(dim)) = doc.get_entity(h) {
             batch
                 .driven_measurements

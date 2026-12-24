@@ -66,6 +66,7 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_ACCORE_BIN", legacy_alias: None, description: "Optional AutoCAD Core Console sidecar binary path" },
     EnvVarSpec { primary: "MAIYULAO_ACCORE_COMMANDS", legacy_alias: None, description: "Optional comma-separated AcCore sidecar command list" },
     EnvVarSpec { primary: "MAIYULAO_KEEP_ACCORE_SANDBOX", legacy_alias: None, description: "Retain AcCore sidecar temporary directory when set to 1/true" },
+    EnvVarSpec { primary: "MAIYULAO_DIMENSION_FONTS", legacy_alias: None, description: "JSON map of exact DWG typeface names to absolute font files for driven decimal dimension labels" },
     EnvVarSpec { primary: "MAIYULAO_CAD_FONT", legacy_alias: Some("CADPEEK_CJK_FONT"), description: "Preferred CJK/TrueType font file path for rendering" },
     EnvVarSpec { primary: "MAIYULAO_NODING_BUDGET_MS", legacy_alias: Some("CADPEEK_NODING_BUDGET_MS"), description: "Planar cycle noding virtual millisecond budget" },
     EnvVarSpec { primary: "MAIYULAO_CAD_LOOP_WORK_BUDGET", legacy_alias: Some("CADPEEK_LOOP_WORK_BUDGET"), description: "Closed-loop work-unit budget cap" },
@@ -180,6 +181,15 @@ impl RuntimeConfig {
     /// Snapshot the current process environment into a typed [`RuntimeConfig`].
     pub fn from_env() -> Self {
         Self::from_os_lookup(|key| std::env::var_os(key))
+    }
+
+    /// Read once per associative edit, independently of display-font preferences.
+    /// A missing or invalid mapping preserves the existing label placement.
+    pub fn dimension_fonts_from_env() -> std::collections::BTreeMap<String, String> {
+        std::env::var("MAIYULAO_DIMENSION_FONTS")
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
     }
 
     /// Only [`Self::shx_dir`] from the process environment: SHX fonts are looked up once per

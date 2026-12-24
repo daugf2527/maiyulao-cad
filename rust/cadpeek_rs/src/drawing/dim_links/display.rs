@@ -1,7 +1,9 @@
 //! Retain the private block and its identities. A rigid displacement needs
 //! no formatting. For changed lengths, carry each witness/arrow in its own
 //! dimension frame and let acadrust evaluate the effective DIMSTYLE.
-use super::{near, snap, witnesses, Batch, CadDocument, Dimension, EntityType, Handle, Vector3};
+use super::{
+    ink, near, snap, witnesses, Batch, CadDocument, Dimension, EntityType, Handle, Vector3,
+};
 use crate::drawing::dimensions::label_content;
 use kurbo::Line;
 use std::f64::consts::TAU;
@@ -131,7 +133,13 @@ impl Frame {
     fn rotate(&self, old: &Self, v: Vector3) -> Vector3 {
         self.axis * v.dot(&old.axis) + perp(self.axis) * v.dot(&perp(old.axis))
     }
-    fn reposition(&self, old: &Self, parts: &mut [EntityType], label: &str) -> Result<(), String> {
+    fn reposition(
+        &self,
+        old: &Self,
+        parts: &mut [EntityType],
+        label: &str,
+        ink: Option<ink::Ink>,
+    ) -> Result<(), String> {
         let [EntityType::Line(a), EntityType::Line(b), EntityType::Line(bar), i, j, EntityType::MText(t), EntityType::Point(p), EntityType::Point(q), EntityType::Point(r)] =
             parts
         else {
@@ -191,6 +199,17 @@ impl Frame {
         {
             return Err("off-center text".into());
         }
+        let gap = if let Some(ink) = ink.filter(|ink| {
+            // Do not silently replace an unexplained original placement.
+            let saved = ink.clearance + t.extents_height * 0.5;
+            t.extents_height > 0. && near(t.insertion_point, old.middle() + n * saved)
+        }) {
+            t.extents_width = ink.width;
+            t.extents_height = ink.height;
+            ink.clearance + ink.height * 0.5
+        } else {
+            gap
+        };
         t.insertion_point = self.middle() + perp(v) * gap;
         t.rotation = angle(v).rem_euclid(TAU);
         t.dwg_x_direction = Some(v);
@@ -203,6 +222,7 @@ fn length(
     dim: &mut Dimension,
     points: [Vector3; 2],
     parts: &mut [EntityType],
+    fonts: &ink::Fonts,
 ) -> Result<(), String> {
     let old_points = match dim {
         Dimension::Linear(d) => [d.first_point, d.second_point],
@@ -268,7 +288,12 @@ fn length(
         dim.set_definition_point(new.tips[1]);
         dim.base_mut().actual_measurement = dim.measurement() * style.dimlfac;
         let label = formatted(doc, dim)?;
-        new.reposition(&old, parts, &label)?;
+        let ink = if dim.base().text_override().is_some_and(|s| s != "<>") {
+            None
+        } else {
+            ink::layout(doc, &style, parts, &label, fonts)
+        };
+        new.reposition(&old, parts, &label, ink)?;
     }
     Ok(())
 }
@@ -337,6 +362,7 @@ pub(super) fn refresh(
     batch: &mut Batch,
     h: Handle,
     points: &[Vector3],
+    fonts: &ink::Fonts,
 ) -> Result<(), String> {
     let Some(EntityType::Dimension(src)) = doc.get_entity(h) else {
         return Err("missing dimension".into());
@@ -348,7 +374,7 @@ pub(super) fn refresh(
         .map(|&id| doc.get_entity(id).cloned().ok_or("missing member"))
         .collect::<Result<Vec<_>, _>>()?;
     match points {
-        [a, b] => length(doc, &mut dim, [*a, *b], &mut parts)?,
+        [a, b] => length(doc, &mut dim, [*a, *b], &mut parts, fonts)?,
         [a, b, c, d] => angular(&mut dim, [*a, *b, *c, *d], &mut parts)?,
         _ => return Err("unsupported witnesses".into()),
     }

@@ -281,3 +281,5 @@ fn crossing_tracks_the_secondary_line_and_rejects_a_lost_intersection() {
 
 #[path = "assoc_cases/loops.rs"]
 mod loops;
+#[path = "assoc_cases/dims.rs"]
+mod dims;
