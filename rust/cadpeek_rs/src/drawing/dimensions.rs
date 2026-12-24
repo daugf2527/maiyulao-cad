@@ -9,9 +9,25 @@ use acadrust::{
         Arc, Dimension, DimensionAligned, DimensionAngular3Pt, DimensionDiameter, DimensionLinear,
         DimensionRadius, Solid,
     },
+    tables::DimStyle,
     CadDocument, EntityType, Handle, Vector3,
 };
 use serde_json::{json, Value};
+
+/// The factor DIMSCALE puts on every size of a style. It mirrors the rule the
+/// native exploder draws the text with: 0 (annotative) and non-finite count as 1.
+fn dimension_scale(style: &DimStyle) -> f64 {
+    if style.dimscale.is_finite() && style.dimscale != 0. {
+        style.dimscale.abs()
+    } else {
+        1.
+    }
+}
+
+/// The height dimension text has on the drawing: DIMTXT times DIMSCALE.
+fn text_height(style: &DimStyle) -> f64 {
+    style.dimtxt * dimension_scale(style)
+}
 
 pub(super) fn resolve(
     doc: &CadDocument,
@@ -74,7 +90,8 @@ pub(super) fn dimension(
     let a = point(from);
     let b = point(to);
     let style = doc.dim_styles.get(style).ok_or("missing dimension style")?;
-    let height = style.dimtxt;
+    let height = text_height(style);
+    let gap = style.dimgap * dimension_scale(style);
     if vertex.is_some() != matches!(mode, DimensionMode::Angular) {
         return Err("only angular dimensions require vertex".into());
     }
@@ -132,7 +149,7 @@ pub(super) fn dimension(
             };
             let bisector = (u + w).normalize();
             d.definition_point = v + bisector * offset;
-            d.base.text_middle_point = v + bisector * (offset + height * 1.6 + style.dimgap);
+            d.base.text_middle_point = v + bisector * (offset + height * 1.6 + gap);
             d.base.actual_measurement = d.measurement_radians();
             if !(d.base.actual_measurement > 0. && d.base.actual_measurement < std::f64::consts::PI)
             {
@@ -547,11 +564,11 @@ pub(super) fn update(
         if !new.is_finite() || new == f || new == t {
             return Err("invalid dimension offset".into());
         }
-        let height = doc
-            .dim_styles
-            .get(&d.base.style_name)
-            .ok_or("unknown dimension style")?
-            .dimtxt;
+        let height = text_height(
+            doc.dim_styles
+                .get(&d.base.style_name)
+                .ok_or("unknown dimension style")?,
+        );
         match axis {
             Axis::X => {
                 if d.first_point.x == d.second_point.x {
@@ -685,5 +702,169 @@ mod tests {
             "expected single degree symbol in MText: {:?}",
             ang_texts[0]
         );
+    }
+
+    const TEXT_HEIGHT: f64 = 2.5;
+    const TEXT_GAP: f64 = 1.0;
+    /// DIMSCALE as stored, and the factor it stands for.
+    const SCALES: [(f64, f64); 4] = [(1.0, 1.0), (100.0, 100.0), (0.0, 1.0), (-100.0, 100.0)];
+
+    fn scaled_doc(dimscale: f64) -> CadDocument {
+        let mut doc = CadDocument::new();
+        let mut style = doc.dim_styles.get("Standard").unwrap().clone();
+        style.handle = doc.allocate_handle();
+        style.name = "Scaled".into();
+        style.dimtxt = TEXT_HEIGHT;
+        style.dimgap = TEXT_GAP;
+        style.dimscale = dimscale;
+        doc.dim_styles.add(style).unwrap();
+        doc
+    }
+
+    fn place(doc: &mut CadDocument, mut spec: Value) -> Handle {
+        spec["type"] = json!("dimension");
+        spec["layer"] = json!("0");
+        spec["style"] = json!("Scaled");
+        super::super::batch::Batch::new().add(doc, spec, 0).unwrap()
+    }
+
+    /// The stored middle of the text, after checking that the drawn text sits
+    /// there and has the height `height`.
+    fn text_middle(doc: &CadDocument, h: Handle, height: f64) -> [f64; 2] {
+        let Some(EntityType::Dimension(dim)) = doc.get_entity(h) else {
+            panic!("expected a dimension");
+        };
+        let base = dim.base();
+        let at = base.text_middle_point;
+        let block = doc.block_records.get(&base.block_name).unwrap();
+        let text = block
+            .entity_handles
+            .iter()
+            .find_map(|&id| match doc.get_entity(id) {
+                Some(EntityType::MText(t)) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert!((text.height - height).abs() < 1e-9, "drawn height {}", text.height);
+        assert!((text.insertion_point - at).length() < 1e-9);
+        [at.x, at.y]
+    }
+
+    fn assert_near(actual: [f64; 2], expected: [f64; 2], case: &str) {
+        assert!(
+            (actual[0] - expected[0]).abs() < 1e-6 && (actual[1] - expected[1]).abs() < 1e-6,
+            "{case}: text middle at {actual:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn new_dimension_text_clears_the_line_by_the_scaled_height() {
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+        // Point on the dimension line, then the direction to the text
+        // multiplied by the number of text heights and of text gaps.
+        let cases = [
+            (
+                json!({"mode": "linear", "axis": "x", "from": [0, 0], "to": [5000, 0], "offset": 1000}),
+                [2500.0, 1000.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+            ),
+            (
+                json!({"mode": "linear", "axis": "y", "from": [0, 0], "to": [0, 5000], "offset": 1000}),
+                [1000.0, 2500.0],
+                [2.0, 0.0],
+                [0.0, 0.0],
+            ),
+            (
+                json!({"mode": "linear", "axis": "x", "from": [0, 0], "to": [5000, 0], "dim_line_point": [5000, 1000]}),
+                [2500.0, 1000.0],
+                [0.0, 1.2],
+                [0.0, 0.0],
+            ),
+            (
+                json!({"mode": "linear", "rotation_deg": 90, "from": [0, 0], "to": [0, 5000], "offset": -1000}),
+                [1000.0, 2500.0],
+                [1.2, 0.0],
+                [0.0, 0.0],
+            ),
+            (
+                json!({"mode": "aligned", "from": [0, 0], "to": [5000, 0], "offset": 1000}),
+                [2500.0, 1000.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+            ),
+            (
+                json!({"mode": "aligned", "from": [0, 0], "to": [5000, 0], "dim_line_point": [5000, -1000]}),
+                [2500.0, -1000.0],
+                [0.0, -1.0],
+                [0.0, 0.0],
+            ),
+            (
+                json!({"mode": "radius", "from": [0, 0], "to": [1000, 0], "offset": 500}),
+                [1500.0, 0.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+            ),
+            (
+                json!({"mode": "diameter", "from": [0, 0], "to": [1000, 0]}),
+                [500.0, 0.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+            ),
+            (
+                json!({"mode": "angular", "vertex": [0, 0], "from": [2000, 0], "to": [0, 2000], "offset": 1000}),
+                [1000.0 * diagonal, 1000.0 * diagonal],
+                [1.6 * diagonal, 1.6 * diagonal],
+                [diagonal, diagonal],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (dimscale, factor) in SCALES {
+            for (spec, line, heights, gaps) in &cases {
+                let mut doc = scaled_doc(dimscale);
+                let h = place(&mut doc, spec.clone());
+                let actual = text_middle(&doc, h, TEXT_HEIGHT * factor);
+                let expected = [0, 1].map(|i| {
+                    line[i] + (heights[i] * TEXT_HEIGHT + gaps[i] * TEXT_GAP) * factor
+                });
+                if (0..2).any(|i| (actual[i] - expected[i]).abs() >= 1e-6) {
+                    wrong.push(format!(
+                        "DIMSCALE {dimscale} {spec}: text middle at {actual:?}, expected {expected:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn moved_dimension_text_clears_the_line_by_the_scaled_height() {
+        for (dimscale, factor) in SCALES {
+            let height = TEXT_HEIGHT * factor;
+            for (axis, to, expected) in [
+                ("x", [5000, 0], [2500.0, 2000.0 + height]),
+                ("y", [0, 5000], [2000.0 + 2.0 * height, 2500.0]),
+            ] {
+                let mut doc = scaled_doc(dimscale);
+                let h = place(
+                    &mut doc,
+                    json!({"mode": "linear", "axis": axis, "from": [0, 0], "to": to, "offset": 1000}),
+                );
+                let mut batch = super::super::batch::Batch::new();
+                update(&mut doc, &mut batch, h, None, Some(2000.0), None, None).unwrap();
+                let case = format!("DIMSCALE {dimscale} axis {axis}");
+                assert_near(text_middle(&doc, h, height), expected, &case);
+            }
+        }
+    }
+
+    #[test]
+    fn given_text_middle_point_wins_over_the_scaled_height() {
+        let mut doc = scaled_doc(100.0);
+        let h = place(
+            &mut doc,
+            json!({"mode": "linear", "axis": "x", "from": [0, 0], "to": [5000, 0], "offset": 1000, "text_middle_point": [70, 80]}),
+        );
+        assert_near(text_middle(&doc, h, 250.0), [70.0, 80.0], "given point");
     }
 }
