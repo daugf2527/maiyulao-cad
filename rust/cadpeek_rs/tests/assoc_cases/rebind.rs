@@ -266,3 +266,69 @@ fn closed_world_requires_the_replacement_and_every_reference_only_hatch_change()
     assert_eq!(receipt["closed_world"]["basis"], "readback+diff+references");
     assert_eq!(receipt["closed_world"]["removed"], json!([key(old)]));
 }
+
+#[test]
+fn shared_replacement_inherits_both_rooms_and_only_direct_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, old, rooms, [bottom, top, fixed]) = super::shared::rooms(0.);
+    let new = doc
+        .add_entity(EntityType::Line(Line::from_coords(0., 80., 0., 0., 0., 0.)))
+        .unwrap();
+    let upper = doc
+        .associate_dimension_point(top, 0, old, DimensionOsnap::Start)
+        .unwrap();
+    let lower = doc
+        .get_entity(old)
+        .unwrap()
+        .common()
+        .reactors
+        .iter()
+        .copied()
+        .find(|h| *h != upper && !rooms.contains(h))
+        .unwrap();
+    let src = dir.path().join("rooms.dwg");
+    let out = dir.path().join("rebound.dwg");
+    let moved = dir.path().join("shift.dwg");
+    let back = dir.path().join("restored.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let op = json!([request(old, new)]);
+    edit(&src, &out, op.clone()).unwrap();
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    assert!(saved.get_entity(old).is_none());
+    assert_eq!(
+        saved.get_entity(new).unwrap().common().reactors,
+        before.get_entity(old).unwrap().common().reactors
+    );
+    for id in [upper, lower] {
+        assert_eq!(refs(&saved, id), [new, refs(&before, id)[1]]);
+    }
+    for h in [bottom, top, fixed] {
+        assert_eq!(saved.get_entity(h), before.get_entity(h));
+    }
+    for h in rooms {
+        let Some(EntityType::Hatch(fill)) = saved.get_entity(h) else {
+            panic!()
+        };
+        assert!(fill.paths[0].boundary_handles.contains(&new));
+        assert!(!fill.paths[0].boundary_handles.contains(&old));
+    }
+    edit(&out, &moved, super::shared::shift(new, 25.)).unwrap();
+    edit(&moved, &back, super::shared::shift(new, -25.)).unwrap();
+    let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+    for e in saved.entities() {
+        assert_eq!(restored.get_entity(e.common().handle), Some(e));
+    }
+    let broken = dir.path().join("broken.dwg");
+    let rejected = dir.path().join("rejected.dwg");
+    doc.get_entity_mut(old)
+        .unwrap()
+        .common_mut()
+        .reactors
+        .retain(|h| *h != upper);
+    DwgWriter::write_to_file(&broken, &doc).unwrap();
+    let bytes = std::fs::read(&broken).unwrap();
+    assert!(edit(&broken, &rejected, op).is_err());
+    assert!(!rejected.exists());
+    assert_eq!(std::fs::read(&broken).unwrap(), bytes);
+}

@@ -7,7 +7,7 @@ use acadrust::{
     Vector2,
 };
 
-fn rooms(skew: f64) -> (CadDocument, Handle, [Handle; 2], [Handle; 3]) {
+pub(super) fn rooms(skew: f64) -> (CadDocument, Handle, [Handle; 2], [Handle; 3]) {
     let (mut doc, lines, first, dims) = super::chain::box_with_dimensions();
     let mut path = BoundaryPath::external();
     for (i, (x, y, u, v)) in [
@@ -48,7 +48,7 @@ fn rooms(skew: f64) -> (CadDocument, Handle, [Handle; 2], [Handle; 3]) {
     (doc, lines[0], [first, second], dims)
 }
 
-fn shift(h: Handle, x: f64) -> Value {
+pub(super) fn shift(h: Handle, x: f64) -> Value {
     let mut item = move_line(h, [x, 0.]);
     item["on_association"] = json!("reconnect");
     json!([item])

@@ -94,6 +94,26 @@ impl Links {
                 snaps.extend(r.xrefs.iter().map(|&h| (id, h)));
             }
         }
+        // The index checks every boundary, including stationary neighbours.
+        // Prove their own reciprocal snaps locally, without granting migration
+        // or readback exceptions to any additional DIMASSOC.
+        for &id in &self.hatches {
+            let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
+                return Err(CadError::invalid_args("missing HATCH"));
+            };
+            for &h in fill.paths.iter().flat_map(|path| &path.boundary_handles) {
+                let edge = doc.get_entity(h)
+                    .ok_or_else(|| CadError::invalid_args("missing HATCH support"))?;
+                for &r in &edge.common().reactors {
+                    if !snaps.contains(&(r, h))
+                        && dim_links::references(doc, r, h)
+                        && endpoints::validate(doc, r).is_ok()
+                    {
+                        snaps.insert((r, h));
+                    }
+                }
+            }
+        }
         AssociativeHatchIndex::with_endpoints(doc, snaps)
     }
 
