@@ -232,6 +232,45 @@ fn wipeout_rejects_repeated_interior_vertex_but_accepts_explicit_closure() {
     }
 }
 
+/// Covering an old label with a WIPEOUT and writing the new one on top is a usual way to revise a
+/// drawing. The old text is still in the file, but nobody can see it.
+#[test]
+fn loops_and_audit_ignore_text_covered_by_a_wipeout() {
+    let dir = temp_dir();
+    let spec = dir.path().join("revised.json");
+    let path = dir.path().join("revised.dxf");
+    let label = |value: &str| {
+        json!({"type": "text", "layer": "0", "at": [2000, 1800], "value": value, "height": 300})
+    };
+    let drawing = json!({
+        "units": "mm",
+        "entities": [
+            {"type": "polyline", "layer": "0", "closed": true,
+             "points": [[0, 0], [10000, 0], [10000, 8000], [0, 8000]]},
+            label("HALL 50m2"),
+            {"type": "wipeout", "layer": "0",
+             "points": [[1000, 1000], [9000, 1000], [9000, 3000], [1000, 3000]]},
+            label("HALL 80m2"),
+        ]
+    });
+    std::fs::write(&spec, drawing.to_string()).unwrap();
+    run_json(&["annotate", "--create", path_str(&spec), "-o", path_str(&path), "--json"]);
+
+    let loops = |extra: &[&str]| {
+        let args = ["measure", path_str(&path), "--loops", "--layout", "Model", "--json"];
+        run_json(&[&args[..], extra].concat())["loops"][0]["contained_texts"].clone()
+    };
+    assert_eq!(loops(&[]), json!(["HALL 80m2"]));
+    assert_eq!(loops(&["--include-occluded"]), json!(["HALL 50m2", "HALL 80m2"]));
+
+    let out = run_json(&["audit", path_str(&path), "--layout", "Model", "--json"]);
+    let audit = out.get("audit").unwrap_or(&out);
+    assert_eq!(audit["top_loops"][0]["label"], "HALL 80m2", "{audit}");
+    let claims: Vec<&Value> =
+        audit["area_checks"].as_array().unwrap().iter().map(|c| &c["text"]).collect();
+    assert_eq!(claims, ["HALL 80m2"], "{audit}");
+}
+
 #[test]
 fn rotated_linear_dimension_and_explicit_text_position_round_trip() {
     let dir = temp_dir();
