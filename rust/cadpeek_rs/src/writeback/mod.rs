@@ -1,5 +1,6 @@
 //! Unified staging, preflight, fidelity validation, and atomic publication gate for all
 //! native CAD writers (`health_annotate`, `drawing::create`, `drawing::edit`, `batch_frames`).
+mod annotation_storage;
 mod conservation;
 mod dwg;
 #[cfg(test)]
@@ -179,6 +180,7 @@ pub(crate) struct WritebackTransaction<'a> {
     mode: PublishMode,
     source: Option<SourceGuard<'a>>,
     staged: Option<tempfile::TempPath>,
+    edit_source: Option<&'a CadDocument>,
 }
 
 impl<'a> WritebackTransaction<'a> {
@@ -189,6 +191,7 @@ impl<'a> WritebackTransaction<'a> {
             mode,
             source: None,
             staged: None,
+            edit_source: None,
         }
     }
 
@@ -198,6 +201,11 @@ impl<'a> WritebackTransaction<'a> {
         version: Option<crate::cache_version::FileVersion>,
     ) -> Self {
         self.source = Some(SourceGuard { path, version });
+        self
+    }
+
+    pub(crate) fn with_edit_source(mut self, original: Option<&'a CadDocument>) -> Self {
+        self.edit_source = original;
         self
     }
 
@@ -236,6 +244,7 @@ impl<'a> WritebackTransaction<'a> {
             allowed_invalid: None,
             encode_budget: None,
             expected: None,
+            storage: None,
         };
         self.stage_with_policy(write, policy, verify)
     }
@@ -283,16 +292,25 @@ impl<'a> WritebackTransaction<'a> {
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
         let is_dwg = self.is_dwg;
+        let storage = match (is_dwg, self.source, self.edit_source) {
+            (true, Some(src), Some(original)) => {
+                self.verify_source_invariant()?;
+                annotation_storage::prepare(src.path, original, doc)?
+            }
+            _ => None,
+        };
+        let encoded = storage.as_ref().map_or(doc, |s| &s.doc);
         let policy = StagePolicy {
             is_dwg,
             allowed_invalid,
             encode_budget,
             expected: Some(doc),
+            storage: storage.as_ref(),
         };
         self.stage_with_policy(
             |writer| {
                 if is_dwg {
-                    DwgWriter::write_to_writer(writer, doc)
+                    DwgWriter::write_to_writer(writer, encoded)
                         .map_err(|e| crate::CadError::runtime(format!("DWG writer: {e}")))
                 } else {
                     DxfWriter::new(doc)
@@ -312,7 +330,7 @@ impl<'a> WritebackTransaction<'a> {
             let staged = self.staged.take().ok_or_else(|| {
                 crate::CadError::runtime("No staged DWG for inventory check")
             })?;
-            inventory::staged(&staged, doc)?;
+            inventory::staged(&staged, encoded)?;
             self.staged = Some(staged);
         }
         Ok(())
@@ -477,6 +495,7 @@ struct StagePolicy<'a> {
     encode_budget: Option<crate::memory_budget::Reservation<'a>>,
     /// Document being written, used to undo handle renumbering in AC1009 readbacks.
     expected: Option<&'a CadDocument>,
+    storage: Option<&'a annotation_storage::Storage>,
 }
 
 /// Only the immutable cad.open handle may publish an unchanged source snapshot.
@@ -559,6 +578,9 @@ fn stage_drawing_inner(
         check_readback_invalid_policy(&reread, &probe, policy.allowed_invalid)?;
         if let (true, Some(expected)) = (policy.is_dwg, policy.expected) {
             r12_handles::restore_synthesized_handles(expected, &mut reread);
+            if let Some(storage) = policy.storage {
+                storage.align(expected, &mut reread)?;
+            }
         }
         verify(&reread)?;
     }
@@ -601,6 +623,7 @@ mod tests {
             allowed_invalid: None,
             encode_budget: Some(encode_budget),
             expected: None,
+            storage: None,
         };
         let _staged = stage_drawing_inner(
             &target,

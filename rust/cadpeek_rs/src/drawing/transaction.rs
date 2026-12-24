@@ -165,7 +165,8 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let mut readback_modified = BTreeSet::new();
     let mut impact = Value::Null;
     let mut tx = writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
-        .with_source(source, Some(version));
+        .with_source(source, Some(version))
+        .with_edit_source(Some(original));
     let encode_budget = crate::memory_budget::reserve("edit encode buffer", estimate)?;
     tx.stage_document_with_encode_budget(&working, None, Some(encode_budget), |read| {
         super::parameters::verify(&working, read)?;
