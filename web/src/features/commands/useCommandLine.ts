@@ -1,18 +1,20 @@
 import { useEffect, useEffectEvent, useState } from 'react'
 import { osFrom } from '../../lib/platform'
-import { findCommand, suggest, type CommandId } from '../../lib/commands'
+import { findCommand, isOther, suggest, type CommandId } from '../../lib/commands'
 import type { Aid } from '../../lib/types'
 
 type Options = {
   /** True while a command waits for something. What is typed is then an answer, not a new command. */
   running: boolean
+  /** True for a command that takes only the mouse, such as PAN. Another command can then be typed right away. */
+  silent: boolean
   onRun: (id: CommandId) => void
   /** Returns false when the running command cannot use the text. */
   onAnswer: (text: string) => boolean
   onEnter: () => void
   onCancel: () => void
-  onUnknown: (text: string, running: boolean) => void
-  /** Does nothing when nothing is selected. */
+  onUnknown: (text: string, why: 'answer' | 'busy' | 'other' | 'unknown') => void
+  /** Only when no command runs. Does nothing when nothing is selected. */
   onDelete: () => void
   onSelectAll: () => void
   onAid: (aid: Aid) => void
@@ -23,15 +25,17 @@ const AIDS: Record<string, Aid> = { F3: 'snap', F7: 'grid', F8: 'ortho', F9: 'gr
 const isMac = osFrom(navigator.userAgent) === 'mac'
 /** AutoCAD's keyboard. Anything typed over the drawing goes to the command line, without clicking on it first. */
 export function useCommandLine(options: Options) {
-  const { running, onRun, onAnswer, onEnter, onCancel, onUnknown } = options
+  const { running, silent, onRun, onAnswer, onEnter, onCancel, onUnknown } = options
   const [typed, setTyped] = useState('')
   const [cursor, setCursor] = useState(0)
   const [last, setLast] = useState<CommandId | null>(null)
-  const offers = running ? [] : suggest(typed)
+  const asking = running && !silent
+  const offers = asking ? [] : suggest(typed)
 
   const write = (text: string) => {
     setTyped(text)
-    setCursor(0)
+    // Nothing is chosen yet for the name of a command that is not here, so Enter does not start its neighbour.
+    setCursor(isOther(text) ? -1 : 0)
   }
   const run = (id: CommandId) => {
     write('')
@@ -45,10 +49,13 @@ export function useCommandLine(options: Options) {
       else if (last) run(last)
       return
     }
-    if (running && onAnswer(typed)) return
+    if (asking) {
+      if (!onAnswer(typed)) onUnknown(typed, findCommand(typed) ? 'busy' : 'answer')
+      return
+    }
     const id = findCommand(typed) ?? offers[cursor]?.id
     if (id) run(id)
-    else onUnknown(typed, running)
+    else onUnknown(typed, isOther(typed) ? 'other' : 'unknown')
   }
 
   const onPlainKey = (event: KeyboardEvent): (() => void) | undefined => {
@@ -65,11 +72,13 @@ export function useCommandLine(options: Options) {
       return onButton ? undefined : event.repeat ? () => {} : enter
     }
     if (key === 'Backspace' && typed !== '') return () => write(typed.slice(0, -1))
-    if (key === 'Delete' || (key === 'Backspace' && isMac)) return options.onDelete
-    if ((key === 'ArrowUp' || key === 'ArrowDown') && offers.length > 1) {
-      return () => setCursor((cursor + (key === 'ArrowDown' ? 1 : -1) + offers.length) % offers.length)
+    // Someone who corrects a number can press Backspace once too often, and must not lose the objects.
+    if (key === 'Delete' || (key === 'Backspace' && isMac)) return running ? () => {} : options.onDelete
+    if ((key === 'ArrowUp' || key === 'ArrowDown') && offers.length > 0) {
+      const next = key === 'ArrowDown' ? cursor + 1 : cursor <= 0 ? offers.length - 1 : cursor - 1
+      return () => setCursor(next % offers.length)
     }
-    if (key === '?' || key === 'F1') return () => run('help')
+    if (key === '?' || key === 'F1') return () => onRun('help')
     const aid = AIDS[key]
     if (aid) return () => options.onAid(aid)
     return TYPED.test(key) ? () => write(typed + key.toUpperCase()) : undefined

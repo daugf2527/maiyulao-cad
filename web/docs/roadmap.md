@@ -53,7 +53,19 @@ Most of this came with step 1. Each new command adds its own names and prompts.
 - [x] Type AutoCAD commands and short names, such as `M`, `CO` and `DI`
 - [x] Show what the command needs next
 - [x] Space or Enter repeats the last command
-- [ ] Go through all commands once more when steps 2 and 3 are done
+- [x] Go through all commands once more when steps 2 and 3 are done
+- [x] Zoom into a box, and go back to the last view
+- [x] `ALL` and `P` while a command selects objects
+- [x] Undo at any time, also while the CLI still works on the last change
+
+While a command runs, only its own answers work, so press Esc before typing another command. Short names of AutoCAD commands that are not here, such as `S` for Stretch, do not start a different command.
+
+Not here yet:
+
+- Trimming many lines at once by dragging over them
+- Width in polylines, and justify in text
+- Commands that the CLI does not have, such as Stretch and Explode
+- Commands that the CLI could already do, such as Hatch, Ellipse, Dimension and Leader
 
 ### 5. Properties
 

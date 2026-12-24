@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react'
 import type { AddAction, Box, Drawing, Entity, Point, Vec } from '../../../shared/types'
+import { boxSize } from '../../../shared/box'
 import { useI18n } from '../../i18n/useI18n'
 import type { Curve } from '../../lib/curves'
 import type { Edit, Mode, Units } from '../../lib/types'
@@ -26,6 +27,9 @@ export type ViewerHandle = {
   /** Zooms to a multiple of the size that fits the whole drawing. */
   zoomTo: (scale: number) => void
   focus: (box: Box) => void
+  zoomInto: (box: Box) => void
+  /** Goes back to the view before this one. */
+  previous: () => void
   typePoint: (text: string) => boolean
   /** Puts away a half-finished selection box. Returns false when there was none. */
   dropArea: () => boolean
@@ -57,6 +61,7 @@ type Props = {
   /** Returns false when there is nothing at that place. */
   onPickPoint: (at: Point, reach: number, press: Press) => Promise<boolean>
   onPickArea: (box: Box, crossing: boolean, press: Press) => void
+  onZoomArea: (box: Box) => void
   onZoom: (percent: number) => void
   /** A right-click works as Enter while a command is running. */
   onRightClick?: () => void
@@ -75,7 +80,7 @@ const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddActio
 export function Viewer(props: Props) {
   const { t } = useI18n()
   const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, points, picks, picked, writing, onZoom, onRightClick } = props
-  const { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus } = useViewport(drawing)
+  const { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus, zoomInto, previous } = useViewport(drawing)
   const hostRef = usePaint({ svg, elements: drawing.elements, view, screen, hidden })
   const crossRef = useRef<SVGSVGElement>(null)
   const readoutRef = useRef<HTMLParagraphElement>(null)
@@ -98,7 +103,7 @@ export function Viewer(props: Props) {
     startArea(world, pointer.current?.world ?? world)
   }
   const { dragging, area, startArea, dropArea, handlers } = useGestures({
-    selects: mode === 'select',
+    selects: mode === 'select' || mode === 'zoom',
     limits,
     setView,
     toWorld,
@@ -119,8 +124,12 @@ export function Viewer(props: Props) {
       if (asks) pointRef.current?.click(world, askReach(press.touch), press.shift)
       if (mode === 'note') notes.add(world)
       if (mode === 'select') void pick(world, press)
+      if (mode === 'zoom' && !press.touch) startArea(world, world)
     },
-    onWindow: props.onPickArea,
+    onWindow: (box, crossing, press) => {
+      if (mode !== 'zoom') props.onPickArea(box, crossing, press)
+      else if (boxSize(box) > 0) props.onZoomArea(box)
+    },
   })
   const onSheet = view && { sheet: drawing, view, hidden, place }
   /** The change so far, while the command only wants something typed. */
@@ -132,6 +141,8 @@ export function Viewer(props: Props) {
     zoomBy,
     zoomTo: (scale) => zoomBy((scale * 100) / percent),
     focus,
+    zoomInto,
+    previous,
     typePoint: (text) => pointRef.current?.type(text) ?? false,
     dropArea,
   }))

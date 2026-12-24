@@ -102,10 +102,10 @@ export type DrawTool = 'line' | 'polyline' | 'rectangle' | 'circle' | 'arc' | 't
 /** The running command. `select` means that none is running. */
 export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | ChangeTool | DrawTool
 /**
- * What the pointer does on the drawing. In `pick` a click takes one line for the running command, in `write` it ends
+ * What the pointer does on the drawing. In `zoom` it draws a box around what to see, in `pick` a click takes one line for the running command, in `write` it ends
  * the text that is being typed, and in `wait` it does nothing, because the command only takes something typed.
  */
-export type Mode = 'select' | 'pan' | 'point' | 'pick' | 'wait' | 'note' | 'write'
+export type Mode = 'select' | 'pan' | 'zoom' | 'point' | 'pick' | 'wait' | 'note' | 'write'
 
 /** AutoCAD's drawing aids, from the status bar. */
 export type Aid = 'grid' | 'gridSnap' | 'ortho' | 'polar' | 'snap' | 'track'

@@ -43,12 +43,15 @@ export type Question = {
 export type Settings = {
   offset: number | null
   radius: number
+  /** ROTATE and SCALE offer nothing the first time, because 0 and 1 change nothing. */
+  angle: number | null
+  factor: number | null
   distances: [number, number]
   rows: number
   columns: number
   items: number
 }
-export const FIRST_SETTINGS: Settings = { offset: null, radius: 0, distances: [0, 0], rows: 3, columns: 4, items: 6 }
+export const FIRST_SETTINGS: Settings = { offset: null, radius: 0, angle: null, factor: null, distances: [0, 0], rows: 3, columns: 4, items: 6 }
 
 export type Context = { selection: Entity[]; finder: CurveFinder | null }
 export type Ending = Outcome & { again?: boolean }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Shape } from '../../../shared/types.ts'
 import type { DrawTool } from '../../lib/types.ts'
-import { acceptOffer, addNumber, addPoint, choose, isDone, optionsOf, promptFor, shapesOf, startDraft, type Draft } from './draft.ts'
+import { addNumber, addPoint, choose, isDone, offerFor, optionsOf, promptFor, shapesOf, startDraft, type Draft } from './draft.ts'
 import { optionFor } from './options.ts'
 
 /** Answers a command: a point, a number, or the letters of an option. */
@@ -63,6 +63,9 @@ test('CIRCLE by radius, diameter, two points and three points', () => {
   assert.deepEqual(only(draw('circle', '3P', [0, 0], [10, 0], [5, 5])), { type: 'circle', center: [5, 0], radius: 5 })
   assert.equal(addPoint(draw('circle', '3P', [0, 0], [10, 0]), { x: 20, y: 0 }), null)
   assert.equal(addNumber(draw('circle', [1, 2]), 0), null)
+  assert.equal(offerFor(draw('circle', [1, 2]), { height: 3, radius: 7 }), 7)
+  assert.equal(offerFor(draw('circle', [1, 2], 'D'), { height: 3, radius: 7 }), 14)
+  assert.equal(offerFor(draw('circle', [1, 2]), { height: 3, radius: null }), null)
 })
 
 test('ARC goes through its three points, whichever way round', () => {
@@ -76,16 +79,26 @@ test('ARC goes through its three points, whichever way round', () => {
   const expected = { type: 'arc', center: [0, 0], radius: 10, start_deg: 0, end_deg: 90 }
   assert.deepEqual(only(draw('arc', 'C', [0, 0], [10, 0], [0, 3])), expected)
   assert.deepEqual(only(draw('arc', [10, 0], 'C', [0, 0], [0, 3])), expected)
+  // A typed angle counts from the start, and less than 0 goes with the clock.
+  for (const typed of [draw('arc', 'C', [0, 0], [10, 0], 90), draw('arc', 'C', [0, 0], [0, 10], -90), draw('arc', [0, 10], 'C', [0, 0], -90)]) {
+    const arc = only(typed)
+    assert.ok(arc.type === 'arc')
+    close(arc.start_deg, 0)
+    close(arc.end_deg, 90)
+  }
+  assert.equal(addNumber(draw('arc', 'C', [0, 0], [10, 0]), 360), null)
 })
 
 test('TEXT asks for a place, a height and an angle, and puts lines below each other', () => {
   let text = draw('text', [0, 0])
   assert.equal(promptFor(text), 'textHeight')
-  text = acceptOffer(text, 3)!
+  const sizes = { height: 3, radius: 7 }
+  assert.equal(offerFor(draw('text'), sizes), null)
+  text = addNumber(text, offerFor(text, sizes)!)!
   assert.equal(promptFor(text), 'textAngle')
-  text = acceptOffer(text, 3)!
+  text = addNumber(text, offerFor(text, sizes)!)!
   assert.equal(promptFor(text), 'textLine')
-  assert.equal(acceptOffer(text, 3), null)
+  assert.equal(offerFor(text, sizes), null)
   const [first, second] = shapesOf({ ...text, lines: ['one', '', 'three'] })
   assert.deepEqual(first, { type: 'text', at: [0, 0], value: 'one', height: 3, rotation_deg: 0 })
   assert.ok(second?.type === 'text' && second.value === 'three')

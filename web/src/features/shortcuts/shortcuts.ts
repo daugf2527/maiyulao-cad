@@ -68,6 +68,8 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
         { action: words.inside, then: words.dragRight },
         { action: words.touching, then: words.dragLeft },
         { action: words.all, keys: keys.all },
+        { action: words.typeAll, typed: 'ALL' },
+        { action: words.typePrevious, typed: 'P' },
       ],
     },
     {
@@ -86,6 +88,8 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
         { action: words.move, then: words.holdWheel },
         { ...command('pan'), action: words.moveNoWheel, then: words.thenDrag },
         { action: words.fit, typed: `${shortName('zoom')} E`, then: words.orWheel },
+        { action: words.window, typed: shortName('zoom'), then: words.twoCorners },
+        { action: words.previous, typed: `${shortName('zoom')} P` },
       ],
     },
     {

@@ -20,6 +20,10 @@ export const OPTION_KEYS = {
   multiple: ['M', 'MULTIPLE'],
   firstPoint: ['F', 'FIRST'],
   here: ['@'],
+  lastPoint: ['@'],
+  extents: ['E', 'EXTENTS', 'A', 'ALL'],
+  previous: ['P', 'PREVIOUS'],
+  all: ['ALL'],
 } satisfies Record<string, string[]>
 export type Option = keyof typeof OPTION_KEYS
 

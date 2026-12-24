@@ -1,10 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Box, Drawing } from '../../../../shared/types'
-import { boxToSheet, carryView, fitRect, zoomAt, type Size, type View } from './view'
+import { boxToSheet, carryView, fitRect, zoomAt, type Sheet, type Size, type View } from './view'
 
 const padding = (screen: Size) => (screen.width < 640 ? 20 : 56)
 const WHEEL_SPEED = 0.0022
 const PINCH_SPEED = 0.01
+/** Zooming and moving in one go counts as one view. */
+const REST_MS = 500
+const MAX_VIEWS = 10
+type Seen = { sheet: Sheet; view: View }
 
 /** Which part of the drawing is on screen, and every way to change it. Mount it again for another sheet. */
 export function useViewport(drawing: Drawing) {
@@ -62,20 +66,45 @@ export function useViewport(drawing: Drawing) {
     return () => root.removeEventListener('wheel', onWheel)
   }, [limits])
 
+  // Remembers where the view came to rest, so ZOOM can go back to it.
+  const seen = useRef<{ now: Seen | null; before: Seen[] }>({ now: null, before: [] })
+  const { bbox, width, height } = drawing
+  useEffect(() => {
+    if (!view) return
+    const timer = setTimeout(() => {
+      const { now, before } = seen.current
+      if (now?.view === view) return
+      seen.current = { now: { sheet: { bbox, width, height }, view }, before: now ? [...before, now].slice(-MAX_VIEWS) : before }
+    }, REST_MS)
+    return () => clearTimeout(timer)
+  }, [view, bbox, width, height])
+  const previous = () => {
+    const { now, before } = seen.current
+    const moving = now !== null && now.view !== view
+    const last = moving ? now : before.at(-1)
+    if (!last) return
+    const next = { sheet: drawing, view: carryView(last.sheet, drawing, last.view, screen) }
+    seen.current = { now: next, before: moving ? before : before.slice(0, -1) }
+    setView(next.view)
+  }
+
   const fit = () => fitView && setView(fitView)
   const zoomBy = (factor: number) =>
     setView((v) => v && zoomAt(v, { x: screen.width / 2, y: screen.height / 2 }, factor, limits))
-  const focus = (box: Box) => {
+  const show = (box: Box, pad: number, closest: number) => {
     const rect = boxToSheet(drawing, box)
-    const target = fitRect(rect, screen, Math.min(screen.width, screen.height) * 0.3)
-    const k = Math.min(target.k, (fitView?.k ?? 1) * 12)
+    const k = Math.min(fitRect(rect, screen, pad).k, closest)
     setView({
       k,
       x: rect.x + rect.width / 2 - screen.width / 2 / k,
       y: rect.y + rect.height / 2 - screen.height / 2 / k,
     })
   }
+  /** Points something out, with room around it. */
+  const focus = (box: Box) => show(box, Math.min(screen.width, screen.height) * 0.3, (fitView?.k ?? 1) * 12)
+  /** Fills the screen with this part, as ZOOM does. */
+  const zoomInto = (box: Box) => show(box, 0, limits[1])
   const percent = view && fitView ? Math.round((view.k / fitView.k) * 100) : 100
 
-  return { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus }
+  return { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus, zoomInto, previous }
 }

@@ -107,6 +107,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const { lines, gone, finder, added } = useLines({
     known: sheet.snap.data, before: shownSide === 'before' ? sheet.snapId : null, history: edits.history, pending: editing.pending, hidden: layers.hidden,
   })
+  /** The objects of the last change, for Previous at “Select objects”. */
+  const lastChosen = useRef<string[]>([])
+  const selectAll = () => sheet.drawing && picking.pickAll(sheet.drawing.bbox)
   const command = useCommand({
     selection,
     finder,
@@ -116,6 +119,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
       return why === null
     },
     onEdit: (edit) => {
+      if (!edit.targets) lastChosen.current = selection.map((entity) => entity.handle_hex)
       editing.change(edit, edit.targets ? NONE : selection)
       // The copies are finished with Enter, so the same objects can be copied again.
       if (edit.action.op !== 'copy') clearSelection()
@@ -124,7 +128,19 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     onDraw: (shapes) => editing.change({ action: { op: 'add', layer: layer.name, shapes } }, NONE),
     textHeight: usualHeight(sheet.info?.texts ?? [], sheet.drawing ? boxSize(sheet.drawing.bbox) : 0),
     onClear: clearSelection,
-    onZoom: (scale) => (scale === 'all' ? viewer.current?.fit() : viewer.current?.zoomTo(scale)),
+    onZoom: (to) => {
+      viewer.current?.dropArea()
+      if (to === 'all') viewer.current?.fit()
+      else if (to === 'previous') viewer.current?.previous()
+      else if (typeof to === 'number') viewer.current?.zoomTo(to)
+      else viewer.current?.zoomInto(to)
+    },
+    onUndo: editing.undo,
+    onSelectAll: selectAll,
+    onSelectPrevious: async () => {
+      const found = lastChosen.current.length > 0 && (await picking.pickHandles(lastChosen.current))
+      if (!found) notify(t.edit.noPrevious)
+    },
   })
   const needsLines = command.mode === 'pick' || (command.mode === 'point' && aids.on.has('snap'))
   const fresh = useMemo(() => {
@@ -201,7 +217,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     pan: start('pan'),
     zoom: start('zoom'),
     // TRIM and the like go on, so one wrong click does not end them.
-    undo: () => command.undoPoint() || (command.repeats ? editing.undo() : travel(editing.undo)),
+    undo: () => command.undoStep() || travel(editing.undo),
     redo: () => travel(editing.redo),
     save: () => (edits.edited ? exportFile('drawing') : notify(t.edit.nothingToSave)),
     open: actions.onOpen,
@@ -212,6 +228,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   }
   const line = useCommandLine({
     running: command.tool !== 'select',
+    silent: command.tool === 'pan' || command.tool === 'note',
     onRun: (id) => commands[id](),
     onAnswer: (text) => command.word(text) || (viewer.current?.typePoint(text) ?? false),
     onEnter: command.enter,
@@ -222,9 +239,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
       notes.close()
       command.stop()
     },
-    onUnknown: (text, running) => notify(running ? t.commandLine.notAPoint(text) : t.commandLine.unknown(text), { bad: true }),
+    onUnknown: (text, why) => notify(t.commandLine.wrong[why](text), { bad: true }),
     onDelete: () => selection.length > 0 && commands.erase(),
-    onSelectAll: () => sheet.drawing && picking.pickAll(sheet.drawing.bbox),
+    onSelectAll: () => command.mode === 'select' && selectAll(),
     onAid: aids.toggle,
   })
 
@@ -233,8 +250,8 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     command.stop()
   }
   const history = {
-    canUndo: edits.canUndo && !editing.busy,
-    canRedo: edits.canRedo && !editing.busy,
+    canUndo: editing.canUndo,
+    canRedo: editing.canRedo,
     onUndo: () => line.run('undo'),
     onRedo: () => line.run('redo'),
   }
@@ -293,7 +310,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
               layers={sheet.layers}
               blocks={sheet.blocks}
               onText={(hit) => {
-                picking.pickHandle(hit.insert_handle_path?.[0] ?? hit.handle_hex)
+                void picking.pickHandles([hit.insert_handle_path?.[0] ?? hit.handle_hex])
                 viewer.current?.focus(hit.bbox)
               }}
               onBlock={(name) => {
@@ -375,6 +392,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   picked={command.picked}
                   onPickPoint={picking.pickPoint}
                   onPickArea={picking.pickArea}
+                  onZoomArea={command.zoomTo}
                   onZoom={setZoom}
                   onRightClick={command.tool === 'select' ? undefined : command.enter}
                 />

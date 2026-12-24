@@ -11,7 +11,7 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
   { id: 'rectangle', names: ['REC', 'RECTANG', 'RECTANGLE'] },
   { id: 'circle', names: ['C', 'CIRCLE'] },
   { id: 'arc', names: ['A', 'ARC'] },
-  { id: 'text', names: ['DT', 'TEXT', 'DTEXT'] },
+  { id: 'text', names: ['DT', 'T', 'TEXT', 'DTEXT', 'MT', 'MTEXT'] },
   { id: 'move', names: ['M', 'MOVE'] },
   { id: 'copy', names: ['CO', 'CP', 'COPY'] },
   { id: 'rotate', names: ['RO', 'ROTATE'] },
@@ -35,10 +35,14 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
   { id: 'save', names: ['SAVE', 'QSAVE', 'SAVEAS'] },
   { id: 'open', names: ['OPEN'] },
   { id: 'grid', names: ['GRID'] },
-  { id: 'gridSnap', names: ['SNAP'] },
+  { id: 'gridSnap', names: ['SNAP', 'SN'] },
   { id: 'ortho', names: ['ORTHO'] },
   { id: 'help', names: ['HELP'] },
 ]
+
+/** Short names of AutoCAD commands that are not here, such as S for STRETCH. They must not start another command instead. */
+const OTHERS = new Set(['B', 'CH', 'D', 'EXT', 'FI', 'G', 'GR', 'H', 'HE', 'LI', 'MO', 'OP', 'PA', 'R', 'RE', 'S', 'UN'])
+export const isOther = (typed: string) => OTHERS.has(typed.toUpperCase())
 
 /** What to type for a command, as short as it gets. */
 export const shortName = (id: CommandId): string => COMMANDS.find((command) => command.id === id)!.names[0]!

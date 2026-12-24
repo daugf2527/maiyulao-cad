@@ -7,9 +7,10 @@ import type { Problem } from './changes/ending'
 import { FIRST_SETTINGS, fits, preview, run, type Answer, type Picked } from './changes/script'
 import { NEEDS_SELECTION, SCRIPTS } from './changes/scripts'
 import {
-  acceptOffer, addNumber, addPoint, anchorOf, choose, isDone, lineStart, optionsOf, promptFor, shapesOf, startDraft, type Draft,
+  addNumber, addPoint, anchorOf, choose, isDone, lineStart, offerFor, optionsOf, promptFor, shapesOf, startDraft, type Draft, type Sizes,
 } from './draft'
-import { optionFor } from './options'
+import { optionFor, type Option } from './options'
+import { readZoom, ZOOM_OPTIONS, type ZoomTo } from './zoom'
 
 type State = {
   tool: Tool
@@ -17,13 +18,15 @@ type State = {
   chosen: boolean
   /** Everything that a command that changes objects was told so far. */
   answers: Answer[]
+  /** How many changes this command has made. Undo takes back only those, and the command goes on. */
+  made: number
   /** The two points of DIST. */
   from: Point | null
   to: Point | null
   /** The object that is being drawn. */
   draft: Draft | null
 }
-const IDLE: State = { tool: 'select', chosen: false, answers: [], from: null, to: null, draft: null }
+const IDLE: State = { tool: 'select', chosen: false, answers: [], made: 0, from: null, to: null, draft: null }
 
 type Options = {
   selection: Entity[]
@@ -35,22 +38,27 @@ type Options = {
   onProblem: (problem: Problem) => void
   onDraw: (shapes: Shape[]) => void
   onClear: () => void
-  onZoom: (scale: number | 'all') => void
+  onZoom: (to: ZoomTo) => void
+  /** Returns false when there is nothing to take back yet. */
+  onUndo: () => boolean
+  onSelectAll: () => void
+  /** Selects the objects of the last change again. */
+  onSelectPrevious: () => void
   /** Suits the other text in this drawing. */
   textHeight: number
 }
 
 const isDraw = (tool: Tool): tool is DrawTool => ['line', 'polyline', 'rectangle', 'circle', 'arc', 'text'].includes(tool)
 const isChange = (tool: Tool): tool is ChangeTool => tool in SCRIPTS
-/** `2` or `2X` in AutoCAD's ZOOM. */
-const SCALE = /^(\d+\.?\d*|\.\d+)X?$/i
 const NONE: Shape[] = []
 
 /** The running command: what it asks for next, and what it does with each answer. The steps are AutoCAD's. */
 export function useCommand(options: Options) {
-  const { selection, finder, canEdit, onEdit, onProblem, onDraw, onClear, onZoom, textHeight } = options
+  const { selection, finder, canEdit, onEdit, onProblem, onDraw, onClear, onZoom, onUndo, textHeight } = options
   const [{ tool, draft, answers, from, to, ...state }, setState] = useState(IDLE)
-  const [lastHeight, setLastHeight] = useState<number | null>(null)
+  const [sizes, setSizes] = useState<Sizes>({ height: null, radius: null })
+  /** Where the last line ended. The next one can go on from there. */
+  const [lastEnd, setLastEnd] = useState<Point | null>(null)
   const [settings, setSettings] = useState(FIRST_SETTINGS)
   const context = { selection, finder }
 
@@ -63,13 +71,19 @@ export function useCommand(options: Options) {
     step === 'textLine' ? 'write'
     : draft || tool === 'distance' ? 'point'
     : question ? (question.click ?? 'wait')
-    : tool === 'pan' || tool === 'note' ? tool
+    : tool === 'pan' || tool === 'note' || tool === 'zoom' ? tool
     : 'select'
-  const offeredHeight = lastHeight ?? textHeight
+  const canContinue = (draft?.tool === 'line' || draft?.tool === 'polyline') && draft.points.length === 0 && lastEnd !== null
+  const drawOptions: Option[] = canContinue ? ['lastPoint'] : draft ? optionsOf(draft) : []
+  const drawOffer = draft && offerFor(draft, { ...sizes, height: sizes.height ?? textHeight })
 
   const keep = (finished: Draft) => {
     const shapes = shapesOf(finished)
-    if (shapes.length > 0) onDraw(shapes)
+    if (shapes.length === 0) return
+    onDraw(shapes)
+    const [shape] = shapes
+    if (shape?.type === 'circle') setSizes((all) => ({ ...all, radius: shape.radius }))
+    if (finished.tool === 'line' || finished.tool === 'polyline') setLastEnd((finished.closed ? finished.points[0] : finished.points.at(-1)) ?? null)
   }
   const stop = () => {
     // The copied objects stay selected for the next copy, so they are let go here.
@@ -83,7 +97,7 @@ export function useCommand(options: Options) {
   /** Goes on with the drawing. Returns false when the answer did not fit. */
   const advance = (next: Draft | null): boolean => {
     if (!next) return false
-    if (next.height !== null) setLastHeight(next.height)
+    if (next.height !== null) setSizes((all) => ({ ...all, height: next.height }))
     if (isDone(next)) keep(next)
     setState(isDone(next) ? IDLE : { ...IDLE, tool, draft: next })
     return true
@@ -91,8 +105,10 @@ export function useCommand(options: Options) {
   /** Goes on with a change. The command decides from all its answers what comes next. */
   const proceed = (next: ChangeTool, given: Answer[]) => {
     const { ending, question: following, settings: used, kept } = run(SCRIPTS[next], given, context, settings)
+    // A command that has just started has no answers yet.
+    const made = given.length > 0 ? state.made : 0
     if (following) {
-      setState({ ...IDLE, tool: next, chosen: true, answers: given })
+      setState({ ...IDLE, tool: next, chosen: true, answers: given, made })
       return
     }
     if (ending && 'problem' in ending) {
@@ -102,7 +118,7 @@ export function useCommand(options: Options) {
       return
     }
     if (ending) onEdit(ending.edit)
-    if (ending?.again) setState({ ...IDLE, tool: next, chosen: true, answers: given.slice(0, kept) })
+    if (ending?.again) setState({ ...IDLE, tool: next, chosen: true, answers: given.slice(0, kept), made: made + 1 })
     else {
       setSettings(used)
       setState(IDLE)
@@ -121,9 +137,17 @@ export function useCommand(options: Options) {
     else proceed(next, [])
   }
 
-  const zoomTo = (scale: number | 'all') => {
-    onZoom(scale)
+  const zoomTo = (to: ZoomTo) => {
+    onZoom(to)
     stop()
+  }
+  /** Takes back one step of the running command, as AutoCAD's Undo option does. Returns false when it has done nothing yet. */
+  const undoStep = (): boolean => {
+    if (draft) return draft.points.length > 0 && mode === 'point' && advance(choose(draft, 'undo'))
+    if (!running || state.made === 0) return false
+    // What was half done is dropped, and the command asks for the next object again.
+    if (onUndo()) setState((now) => ({ ...now, made: now.made - 1, answers: question?.round ? answers : answers.slice(0, running.kept) }))
+    return true
   }
   const wouldBe = (given: Answer | null): Edit | null => {
     if (!change || !question) return null
@@ -142,8 +166,8 @@ export function useCommand(options: Options) {
     /** Numbers that belong in the prompt. */
     values: question?.values ?? [],
     /** What Enter answers. */
-    offer: step === 'textHeight' ? offeredHeight : step === 'textAngle' ? 0 : offerOf(question?.offer),
-    options: draft ? optionsOf(draft) : (question?.options ?? []),
+    offer: canContinue ? 'lastPoint' : tool === 'zoom' ? 'extents' : (drawOffer ?? offerOf(question?.offer)),
+    options: draft ? drawOptions : tool === 'zoom' ? ZOOM_OPTIONS : [...(question?.options ?? []), ...(question?.round && state.made > 0 ? ['undo' as const] : [])],
     /** True when Enter ends this part of the command, so the page can offer a button for it. */
     canFinish: picking ? selection.length > 0 : step === 'next' || question?.round === true,
     /** What the drawing command has finished so far. */
@@ -158,8 +182,6 @@ export function useCommand(options: Options) {
     lifting: question?.lifts === true,
     /** Objects that were clicked for this change. */
     picked: running?.picked ?? [],
-    /** True for a command that goes on after each change, so undo should not end it. */
-    repeats: question?.round === true && tool !== 'copy',
     writing: draft && mode === 'write'
       ? {
           at: lineStart(draft, draft.lines.length),
@@ -189,14 +211,15 @@ export function useCommand(options: Options) {
     },
     enter: () => {
       if (draft) {
-        if (!advance(acceptOffer(draft, offeredHeight))) stop()
+        const next = canContinue ? addPoint(draft, lastEnd) : drawOffer === null ? null : addNumber(draft, drawOffer)
+        if (!advance(next)) stop()
       } else if (tool === 'zoom') zoomTo('all')
       else if (question?.offer) answer(question.offer)
       else if (picking && selection.length > 0) begin(change)
       else stop()
     },
-    /** Takes back the last point of the object that is being drawn. Returns false when there is none. */
-    undoPoint: () => draft !== null && draft.points.length > 0 && mode === 'point' && advance(choose(draft, 'undo')),
+    undoStep,
+    zoomTo,
     /** A point that was clicked or typed. */
     point: (at: Point) => {
       if (draft) advance(addPoint(draft, at))
@@ -210,20 +233,26 @@ export function useCommand(options: Options) {
     /** Typed words for a command that wants words, such as an option or a size. */
     word: (text: string): boolean => {
       if (draft) {
+        if (canContinue && optionFor(['lastPoint'], text)) return advance(addPoint(draft, lastEnd))
         const option = optionFor(optionsOf(draft), text)
         return advance(option ? choose(draft, option) : addNumber(draft, Number(text)))
+      }
+      if (picking) {
+        const all = optionFor(['all'], text)
+        if (!all && !optionFor(['previous'], text)) return false
+        if (all) options.onSelectAll()
+        else options.onSelectPrevious()
+        return true
       }
       if (question) {
         const option = optionFor(question.options ?? [], text)
         if (option) return answer({ kind: 'option', id: option })
+        if (optionFor(['undo'], text) && undoStep()) return true
         return Number.isFinite(Number(text)) && answer({ kind: 'number', value: Number(text) })
       }
-      if (tool !== 'zoom') return false
-      const scale = SCALE.exec(text)
-      if (/^(A|ALL|E|EXTENTS)$/i.test(text)) zoomTo('all')
-      else if (scale && Number(scale[1]) > 0) zoomTo(Number(scale[1]))
-      else return false
-      return true
+      const to = tool === 'zoom' ? readZoom(text) : null
+      if (to !== null) zoomTo(to)
+      return to !== null
     },
   }
 }

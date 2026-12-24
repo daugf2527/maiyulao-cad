@@ -1,4 +1,5 @@
 import { circleThrough } from '../../../shared/circle.ts'
+import { apply, turn } from '../../../shared/matrix.ts'
 import type { Point, Shape, Vec } from '../../../shared/types.ts'
 import { angle, distance, turnOf } from '../../lib/points.ts'
 import { RADIANS } from '../../lib/shapes.ts'
@@ -10,7 +11,7 @@ export type DraftOption = Extract<Option, 'close' | 'undo' | 'arc' | 'line' | 'd
 type Way = Exclude<DraftOption, 'close' | 'undo' | 'line'> | 'startCenter'
 export type DraftPrompt =
   | 'first' | 'next' | 'second' | 'third' | 'corner' | 'otherCorner' | 'center' | 'radius' | 'diameter'
-  | 'arcStart' | 'arcSecond' | 'arcEnd' | 'textAt' | 'textHeight' | 'textAngle' | 'textLine'
+  | 'arcStart' | 'arcSecond' | 'arcEnd' | 'arcEndOrAngle' | 'textAt' | 'textHeight' | 'textAngle' | 'textLine'
 
 /** An object that is being drawn: the answers so far. Each function below returns a new one, or null for an answer that does not fit. */
 export type Draft = {
@@ -29,6 +30,9 @@ export type Draft = {
 
 /** AutoCAD puts the next line of TEXT this many heights lower. */
 const LINE_SPACING = 5 / 3
+
+/** The sizes that were used last. The next drawing offers them again, as AutoCAD does. */
+export type Sizes = { height: number | null; radius: number | null }
 
 export const startDraft = (tool: DrawTool): Draft => ({
   tool, points: [], way: null, bulges: [], closed: false, height: null, rotation: null, lines: [],
@@ -133,6 +137,17 @@ export function addPoint(draft: Draft, at: Point): Draft | null {
   return isDone(next) && shapesOf(next).length === 0 ? null : next
 }
 
+/** The end of an arc around its centre, that many degrees from the start. Less than 0 goes with the clock. */
+function addAngle(draft: Draft, degrees: number): Draft | null {
+  if (degrees % 360 === 0) return null
+  const [one, two] = draft.points as [Point, Point]
+  const [center, start] = draft.way === 'center' ? [one, two] : [two, one]
+  const [x, y] = apply(turn(vec(center), degrees), vec(start))
+  const end = { x, y }
+  // An arc always runs against the clock, so this one is drawn from its end.
+  return degrees > 0 ? addPoint(draft, end) : addPoint({ ...draft, points: draft.way === 'center' ? [center, end] : [end, center] }, start)
+}
+
 /** A typed number that is a size and not a distance toward the pointer. */
 export function addNumber(draft: Draft, value: number): Draft | null {
   const { tool, points, way, height, rotation } = draft
@@ -141,16 +156,19 @@ export function addNumber(draft: Draft, value: number): Draft | null {
   if (tool === 'circle' && points.length === 1 && (way === null || way === 'diameter')) {
     return value > 0 ? addPoint(draft, { x: first.x + value, y: first.y }) : null
   }
+  if (tool === 'arc' && points.length === 2 && (way === 'center' || way === 'startCenter')) return addAngle(draft, value)
   if (tool !== 'text') return null
   if (height === null) return value > 0 ? { ...draft, height: value } : null
   return rotation === null ? { ...draft, rotation: value } : null
 }
 
-/** Enter takes the value that the prompt offers. Returns null when Enter ends the command instead. */
-export function acceptOffer(draft: Draft, height: number): Draft | null {
-  if (draft.tool !== 'text' || draft.points.length === 0) return null
-  if (draft.height === null) return { ...draft, height }
-  return draft.rotation === null ? { ...draft, rotation: 0 } : null
+/** The number that Enter takes, or null when Enter ends the command instead. */
+export function offerFor(draft: Draft, { height, radius }: Sizes): number | null {
+  const prompt = promptFor(draft)
+  if (prompt === 'textAngle') return 0
+  if (prompt === 'textHeight') return height
+  if (prompt === 'radius') return radius
+  return prompt === 'diameter' && radius !== null ? radius * 2 : null
 }
 
 export function optionsOf({ tool, points, way }: Draft): DraftOption[] {
@@ -195,8 +213,8 @@ export function promptFor({ tool, points, way, height, rotation }: Draft): Draft
       if (way === 'twoPoint' || way === 'threePoint') return (['first', 'second', 'third'] as const)[count]!
       return count === 0 ? 'center' : way === 'diameter' ? 'diameter' : 'radius'
     case 'arc':
-      if (way === 'center') return (['center', 'arcStart', 'arcEnd'] as const)[count]!
-      return (['arcStart', way === 'startCenter' ? 'center' : 'arcSecond', 'arcEnd'] as const)[count]!
+      if (way === 'center') return (['center', 'arcStart', 'arcEndOrAngle'] as const)[count]!
+      return (['arcStart', way === 'startCenter' ? 'center' : 'arcSecond', way === 'startCenter' ? 'arcEndOrAngle' : 'arcEnd'] as const)[count]!
     case 'text':
       return count === 0 ? 'textAt' : height === null ? 'textHeight' : rotation === null ? 'textAngle' : 'textLine'
   }

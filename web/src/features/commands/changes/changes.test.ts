@@ -86,6 +86,10 @@ test('ROTATE by angle, by point, with a copy and from a reference', () => {
   assert.deepEqual(change('rotate', [[0, 0], 'R', [0, 0], [0, 5], 100], ['H']).action, { op: 'rotate', center: [0, 0], angle_deg: 10 })
   // Turning by nothing changes nothing.
   assert.equal(command('rotate', [[0, 0], 0], ['H']).ending, null)
+  // Enter turns by the last angle again.
+  const { settings } = command('rotate', [[0, 0], 30], ['H'])
+  assert.deepEqual(command('rotate', [[0, 0]], ['H'], settings).question?.offer, { kind: 'number', value: 30 })
+  assert.equal(command('rotate', [[0, 0]], ['H']).question?.offer, undefined)
 })
 
 test('SCALE by factor and from a reference length', () => {
@@ -195,6 +199,11 @@ test('FILLET without a radius makes a sharp corner, and says why it cannot', () 
   const corner = change('fillet', [{ on: [10, 0] }, { on: [60, -10] }])
   assert.deepEqual(corner.action, { op: 'fillet', radius: 0, picks: [[10, 0], [60, -10]] })
   near(ends(corner.sketch!.gone[0]!), [100, 0, 60, 0])
+  // Shift makes a sharp corner, and the radius stays for the next one.
+  const sharp = command('fillet', ['R', 5, { on: [10, 0] }, { on: [60, -10], shift: true }])
+  assert.ok(sharp.ending && 'edit' in sharp.ending)
+  assert.deepEqual(sharp.ending.edit.action, corner.action)
+  assert.equal(sharp.settings.radius, 5)
   assert.equal(refusal('fillet', [{ on: [10, 0] }, { on: [10, -50] }]), 'EDIT_NO_CORNER')
   assert.equal(refusal('fillet', [{ on: [10, 0] }, { on: [250, 100] }]), 'EDIT_LINES_ONLY')
   assert.equal(refusal('fillet', ['R', 500, { on: [10, 200] }, { on: [68, 230] }]), 'EDIT_CORNER_BIG')

@@ -50,6 +50,7 @@ export function usePicking({ docId, sheet, hidden, onFocus, notify }: Options) {
     },
     pickAll: (box: Box) =>
       void ask(api.inside(docId, sheet, box), (all) => all.filter((entity) => touches(box, entity, hidden)), 'replace'),
-    pickHandle: (handle: string) => void ask(api.objects(docId, sheet, [handle]), (all) => all, 'replace'),
+    /** Returns false when none of them are there any more. */
+    pickHandles: (handles: string[]) => ask(api.objects(docId, sheet, handles), (all) => all, 'replace'),
   }
 }

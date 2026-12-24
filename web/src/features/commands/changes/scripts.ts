@@ -9,7 +9,7 @@ import { breakUp, extend, trim } from './cutting.ts'
 import type { Outcome } from './ending.ts'
 import { join } from './join.ts'
 import { offset } from './offset.ts'
-import type { Answer, Context, Ending, Picked, Question, Script, Settings } from './script.ts'
+import { FIRST_SETTINGS, type Answer, type Context, type Ending, type Picked, type Question, type Script, type Settings } from './script.ts'
 
 type Asking<T> = Generator<Question, T, Answer>
 
@@ -77,17 +77,18 @@ function* copy(): Asking<Ending | null> {
 
 /** ROTATE and SCALE ask the same: a base point, and then a value that can also be a copy or count from a reference. */
 const around = (kind: 'rotate' | 'scale'): Script =>
-  function* (context) {
+  function* (context, settings) {
     const turns = kind === 'rotate'
     const read = turns ? angle : distance
     const from = yield* askPoint({ prompt: 'base' })
     const center = toVec(from)
     let copies = false
     let reference: number | null = null
+    const last = turns ? settings.angle : settings.factor
     for (;;) {
       const prompt = reference === null ? (turns ? 'angle' : 'factor') : turns ? 'newAngle' : 'newLength'
       const options: Option[] = [...(copies ? [] : ['copy' as const]), ...(reference === null ? ['reference' as const] : [])]
-      const value = yield* askSize({ prompt, from, options, lifts: !copies, number: turns ? isAny : isPositive }, read)
+      const value = yield* askSize({ prompt, from, options, lifts: !copies, number: turns ? isAny : isPositive, ...(last === null || reference !== null ? {} : offering(last)) }, read)
       if (value === 'copy') copies = true
       else if (value === 'reference') {
         reference = Number(yield* askSize(turns ? { prompt: 'refAngle', number: isAny, ...offering(0) } : { prompt: 'refLength', ...offering(1) }, read))
@@ -95,10 +96,14 @@ const around = (kind: 'rotate' | 'scale'): Script =>
         const copy_at = copies ? { copy_at: handleOf(context, center) } : {}
         if (turns) {
           const angle_deg = Number(value) - (reference ?? 0)
-          return angle_deg % 360 === 0 ? null : make({ op: 'rotate', center, angle_deg, ...copy_at })
+          if (angle_deg % 360 === 0) return null
+          settings.angle = angle_deg
+          return make({ op: 'rotate', center, angle_deg, ...copy_at })
         }
         const factor = Number(value) / (reference ?? 1)
-        return factor === 1 || factor === 0 ? null : make({ op: 'scale', center, factor, ...copy_at })
+        if (factor === 1 || factor === 0) return null
+        settings.factor = factor
+        return make({ op: 'scale', center, factor, ...copy_at })
       }
     }
   }
@@ -222,7 +227,9 @@ const rounding = (kind: 'fillet' | 'chamfer'): Script =>
       }
     }
     const [a, b] = picks as [Picked, Picked]
-    return { ...corner(a, b, rounds ? { radius: settings.radius } : { distances: settings.distances }), again: many }
+    // With Shift the two lines meet in a sharp corner, whatever the size is.
+    const { radius, distances } = b.shift ? FIRST_SETTINGS : settings
+    return { ...corner(a, b, rounds ? { radius } : { distances }), again: many }
   }
 
 /** A command that asks nothing more once the objects are chosen. */
