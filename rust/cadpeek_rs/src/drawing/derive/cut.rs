@@ -8,7 +8,7 @@ use kurbo::{Line, Point};
 use serde_json::{json, Value};
 use std::f64::consts::TAU;
 
-pub(super) fn simple(p: &LwPolyline) -> Result<(), String> {
+pub(in crate::drawing) fn simple(p: &LwPolyline) -> Result<(), String> {
     if p.vertices
         .iter()
         .any(|v| v.vertex_id != 0 || v.start_width != 0. || v.end_width != 0.)

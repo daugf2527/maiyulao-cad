@@ -3,9 +3,41 @@
 use super::{dim_links, Batch};
 use acadrust::{
     entities::Dimension,
-    objects::{AssociativeData, DimensionOsnap, ObjectType},
+    objects::{AssocDimensionReference, AssociativeData, DimensionOsnap, ObjectType},
     CadDocument, EntityType, Handle,
 };
+
+// For explicit support edits only, accept the canonical vertex references
+// emitted by associate_dimension_vertex. Never project a witness onto a chord.
+fn endpoint(
+    doc: &CadDocument,
+    e: &EntityType,
+    r: &AssocDimensionReference,
+) -> Result<acadrust::Vector3, String> {
+    if !matches!(e, EntityType::LwPolyline(_)) {
+        return dim_links::resolve(doc, r);
+    }
+    let path = crate::drawing::path::Path::new(e)?;
+    let marker = usize::try_from(r.main_gs_marker).map_err(|_| "negative vertex marker")?;
+    if r.main_subent_type != dim_links::EDGE || path.closed || marker == 0 {
+        return Err("invalid open polyline edge reference".into());
+    }
+    let span = path
+        .spans
+        .get(marker - 1)
+        .ok_or("invalid polyline vertex marker")?;
+    let p = if r.osnap_type == DimensionOsnap::Start.osnap_type()
+        && marker == 1
+        && r.osnap_distance == 0.
+    {
+        span.chord.p0
+    } else if r.osnap_type == DimensionOsnap::End.osnap_type() && r.osnap_distance == 1. {
+        span.chord.p1
+    } else {
+        return Err("invalid polyline vertex parameter".into());
+    };
+    Ok(acadrust::Vector3::new(p.x, p.y, 0.))
+}
 
 pub(in crate::drawing) fn validate(doc: &CadDocument, id: Handle) -> Result<(), String> {
     let d = dim_links::data(doc, id).ok_or("broken DIMASSOC owner")?;
@@ -45,7 +77,7 @@ pub(in crate::drawing) fn validate(doc: &CadDocument, id: Handle) -> Result<(), 
                 DimensionOsnap::End.osnap_type(),
             ]
             .contains(&r.osnap_type)
-            || points.get(i) != Some(&dim_links::resolve(doc, r)?)
+            || points.get(i) != Some(&endpoint(doc, e, r)?)
         {
             return Err("expected an exact reciprocal DIMASSOC endpoint".into());
         }
@@ -60,12 +92,14 @@ pub(super) struct Transfer {
     pub first: Handle,
     pub second: Handle,
     pub split: bool,
+    // Split: number of whole spans before the cut. Join: first path's length in spans.
+    pub vertex_offset: Option<i32>,
 }
 
 pub(super) fn remap(
     doc: &mut CadDocument,
     id: Handle,
-    p: Transfer,
+    p: &Transfer,
     batch: &mut Batch,
 ) -> Result<(), String> {
     let target = if p.split { p.second } else { p.first };
@@ -88,6 +122,22 @@ pub(super) fn remap(
         }
         batch.retired_links.insert((id, *h), "DIMASSOC");
         let end = r.osnap_type == DimensionOsnap::End.osnap_type();
+        if let Some(offset) = p.vertex_offset {
+            if p.split {
+                if end && r.main_gs_marker > offset {
+                    *h = p.second;
+                    r.main_gs_marker -= offset;
+                }
+            } else if *h == p.second {
+                // The second path's start becomes the end of the incoming span.
+                *h = p.first;
+                let index = if end { r.main_gs_marker } else { 0 };
+                r.main_gs_marker = offset.checked_add(index).ok_or("vertex marker overflow")?;
+                r.osnap_type = DimensionOsnap::End.osnap_type();
+                r.osnap_distance = 1.;
+            }
+            continue;
+        }
         if !p.split && ((*h == p.first) == end) {
             return Err("cannot remove a dimensioned junction".into());
         }

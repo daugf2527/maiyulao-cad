@@ -246,14 +246,17 @@ pub(super) fn apply(
         }
     }
     let split = other.is_none();
-    let (second, partition) = if matches!(doc.get_entity(first), Some(EntityType::Arc(_))) {
+    let (second, partition, vertex_offset) = if matches!(
+        doc.get_entity(first), Some(EntityType::Arc(_) | EntityType::LwPolyline(_))
+    ) {
         if !links.hatches.is_empty() {
             return Err("cannot repartition a curved HATCH support".into());
         }
-        (curves::partition(doc, batch, first, other, at)?, None)
+        let (second, offset) = curves::partition(doc, batch, first, other, at)?;
+        (second, None, offset)
     } else {
         let p = partition_line(doc, batch, first, other, at)?;
-        (p.second, Some(p))
+        (p.second, Some(p), None)
     };
     batch.modified.insert(first);
     links.lines.push(first);
@@ -274,11 +277,12 @@ pub(super) fn apply(
                 .push(id);
         }
     }
+    let transfer = endpoints::Transfer { first, second, split, vertex_offset };
     for &id in &links.dimensions {
-        endpoints::remap(doc, id, endpoints::Transfer { first, second, split }, batch)?;
+        endpoints::remap(doc, id, &transfer, batch)?;
     }
     if let Some(h) = other {
-        doc.remove_entity(h).ok_or("missing joined LINE")?;
+        doc.remove_entity(h).ok_or("missing joined support")?;
         batch.modified.insert(h);
         batch.deleted.insert(h);
     }

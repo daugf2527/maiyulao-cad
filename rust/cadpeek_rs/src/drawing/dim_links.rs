@@ -54,7 +54,7 @@ pub(super) fn references(doc: &CadDocument, id: Handle, h: Handle) -> bool {
 const INTERSECTION: u8 = 6;
 const NEAREST: u8 = 10;
 const MIDPOINT: u8 = 2;
-const EDGE: i32 = 2;
+pub(super) const EDGE: i32 = 2;
 
 pub(super) fn arc_end(a: &acadrust::entities::Arc) -> Result<f64, String> {
     use std::f64::consts::TAU;
