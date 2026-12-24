@@ -2,6 +2,7 @@
 use super::{entities::point, schema::Point};
 use crate::expander::{as_insert_mut, resolve_insert_block};
 use crate::geometry_core::extrusion_thickness;
+use acadrust::objects::{Dictionary, ObjectType};
 use acadrust::{types::Transform, EntityType};
 use acadrust::{CadDocument, Handle, Vector3};
 use serde::Deserialize;
@@ -193,6 +194,69 @@ fn placement(
     validate_shape(doc, e, etype, block, in_place)
 }
 
+// Empty extension dictionaries carry ownership but no geometry-dependent data.
+// Preserve them on in-place static INSERT transforms only. Never duplicate or
+// orphan an existing dictionary through COPY, DELETE or replacement.
+fn empty_insert_dictionary<'a>(doc: &'a CadDocument, e: &EntityType) -> Option<&'a Dictionary> {
+    let insert = cad_kernel::as_insert(e)?;
+    let block = resolve_insert_block(doc, insert)?;
+    let c = e.common();
+    let id = c.xdictionary_handle?;
+    let ObjectType::Dictionary(dict) = doc.objects.get(&id)? else {
+        return None;
+    };
+    (!id.is_null()
+        && id != c.handle
+        && !block.flags.is_external
+        && !crate::fidelity_ext::is_xref_block(block)
+        && dict.handle == id
+        && dict.owner == c.handle
+        && dict.hard_owner
+        && dict.entries.is_empty()
+        && dict.hard_owner_entries.is_empty()
+        && dict.reactors.is_empty()
+        && dict.xdictionary_handle.is_none()
+        && doc.extension_dictionary_handle(id).is_none()
+        && doc.object_xdata(id).is_none()
+        && doc.object_reactors(id).is_empty())
+        .then_some(dict)
+}
+
+pub(super) fn verify_actions(
+    actions: &[Change],
+    original: &CadDocument,
+    read: &CadDocument,
+) -> Result<(), crate::CadError> {
+    let mut owned = std::collections::HashMap::new();
+    for op in actions {
+        op.verify(read).map_err(crate::CadError::lossy_write_refused)?;
+        let Some(id) = op.before.common().xdictionary_handle else { continue };
+        let before = empty_insert_dictionary(original, &op.before);
+        let saved = read.get_entity(op.handle).and_then(|e| empty_insert_dictionary(read, e));
+        if before.is_none() || before != saved {
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "extension dictionary {id} changed on transformed insert"
+            )));
+        }
+        owned.insert(id, op.handle);
+    }
+    if !owned.is_empty() {
+        for doc in [original, read] {
+            for e in doc.entities() {
+                let c = e.common();
+                if let Some(id) = c.xdictionary_handle {
+                    if owned.get(&id).is_some_and(|owner| *owner != c.handle) {
+                        return Err(crate::CadError::lossy_write_refused(format!(
+                            "shared extension dictionary {id}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_owner(
     doc: &CadDocument,
     e: &EntityType,
@@ -212,7 +276,9 @@ pub(super) fn validate_owner(
         return Err(format!("locked or missing layer {}", c.layer));
     }
     if let Some(id) = c.xdictionary_handle {
-        return Err(format!("protected extension dictionary {id}"));
+        if !in_place || empty_insert_dictionary(doc, e).is_none() {
+            return Err(format!("protected extension dictionary {id}"));
+        }
     }
     for &id in &c.reactors {
         // A GROUP stores membership, not geometry. Copies and replacements

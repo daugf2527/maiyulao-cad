@@ -166,9 +166,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         }
         writeback::verify_doc_settings(&working, read)
             .map_err(|e| crate::CadError::lossy_write_refused(e.to_string()))?;
-        for op in &batch.actions {
-            op.verify(read)?;
-        }
+        super::transforms::verify_actions(&batch.actions, original, read)?;
         super::associative::verify_readback(original, read, &batch)?;
         let (verified, modified) =
             super::evidence::verify(original, &working, read, &batch, &request.assertions)?;

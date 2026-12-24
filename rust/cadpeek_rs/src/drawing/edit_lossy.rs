@@ -705,9 +705,7 @@ fn verify_stage_readback(
         writeback::verify_doc_settings(working, read)
             .map_err(|e| CadError::lossy_write_refused(e.to_string()))?;
     }
-    for op in &ctx.batch.actions {
-        op.verify(read).map_err(CadError::lossy_write_refused)?;
-    }
+    super::transforms::verify_actions(&ctx.batch.actions, original, read)?;
     associative::verify_readback(original, read, ctx.batch)?;
     evidence::verify(original, working, read, ctx.batch, ctx.assertions)
         .map_err(CadError::invalid_args)
