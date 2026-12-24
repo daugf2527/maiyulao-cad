@@ -260,3 +260,95 @@ fn clockwise_cap_refuses_stale_angles_direction_and_seed_loss() {
         assert_eq!(original, std::fs::read(src).unwrap());
     }
 }
+
+fn side(h: Handle, dx: f64) -> Value {
+    let mut ops = request(h, 0.);
+    ops[0]["delta"] = json!([dx, 0.]);
+    ops
+}
+
+#[test]
+fn transverse_arc_neighbour_keeps_circle_and_opposite_endpoint_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reference = None;
+    for (i, (cw, divided, index, dx)) in [
+        (false, false, 1, 1.),
+        (true, false, 2, -1.),
+        (false, true, 2, 1.),
+        (true, true, 1, -1.),
+        (true, false, 1, 1.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (d, ids, hatch) = cap(cw, divided);
+        let src = dir.path().join(format!("in{i}.dwg"));
+        let out = dir.path().join(format!("out{i}.dwg"));
+        let back = dir.path().join(format!("back{i}.dwg"));
+        DwgWriter::write_to_file(&src, &d).unwrap();
+        let original = DwgReader::from_file(&src).unwrap().read().unwrap();
+        edit(&src, &out, side(ids[index], dx)).unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::Line(wall)) = saved.get_entity(ids[index]) else {
+            panic!()
+        };
+        let x = if index == 1 { dx } else { 10. + dx };
+        assert_eq!((wall.start.x, wall.end.x), (x, x));
+        let y = wall.start.y.max(wall.end.y);
+        assert!(y < 15. && y > 0.);
+        let mut changed = 0;
+        for e in original.entities() {
+            let EntityType::Arc(a) = e else { continue };
+            let Some(EntityType::Arc(b)) = saved.get_entity(a.common.handle) else {
+                panic!()
+            };
+            if a == b {
+                continue;
+            }
+            changed += 1;
+            assert_eq!(a.center, b.center);
+            assert_eq!(a.radius, b.radius);
+            assert_eq!(a.common.reactors, b.common.reactors);
+            let joint = if index == 1 {
+                assert_eq!(a.start_angle, b.start_angle);
+                b.end_point()
+            } else {
+                assert_eq!(a.end_angle, b.end_angle);
+                b.start_point()
+            };
+            assert!((joint.x - x).hypot(joint.y - y) <= 128. * f64::EPSILON * a.radius);
+        }
+        assert_eq!(changed, 1);
+        edit(&out, &back, side(ids[index], -dx)).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        let Some(EntityType::Hatch(h)) = restored.get_entity(hatch) else {
+            panic!()
+        };
+        assert!(h.is_associative);
+        assert_eq!(h.seed_points, [Vector2::new(5., 15.)]);
+        let Some(EntityType::Line(l)) = restored.get_entity(ids[index]) else {
+            panic!()
+        };
+        assert_eq!(l.start.x, x - dx);
+        if index == 1 && !divided {
+            let positions = (wall.start, wall.end, l.start, l.end);
+            assert_eq!(*reference.get_or_insert(positions), positions);
+        }
+        assert!((l.start.y.max(l.end.y) - 10.).abs() <= 128. * f64::EPSILON * 10.);
+    }
+}
+
+#[test]
+fn lost_or_tangent_arc_intersections_are_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (doc, ids, _) = cap(true, false);
+    let src = dir.path().join("cap.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let bytes = std::fs::read(&src).unwrap();
+    for dx in [-3., 5. - 5_f64.hypot(5.), 10.] {
+        let out = dir.path().join("bad.dwg");
+        assert!(edit(&src, &out, side(ids[1], dx)).is_err());
+        assert!(!out.exists());
+        assert_eq!(bytes, std::fs::read(&src).unwrap());
+    }
+}

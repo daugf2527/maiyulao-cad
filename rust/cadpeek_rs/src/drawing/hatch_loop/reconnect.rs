@@ -5,7 +5,7 @@ use super::{
     identity::{ordered, region, validate_region},
     repartition::segments,
 };
-use crate::drawing::geometry::corner;
+use crate::drawing::geometry::{corner, Span};
 use crate::{drawing::geometry, CadError};
 use acadrust::{
     entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags as Flags},
@@ -73,10 +73,30 @@ fn write(path: &mut BoundaryPath, edges: &[Line]) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::drawing) enum SupportChange {
+    Straight(Line),
+    ArcEndpoint { start: bool, angle: f64 },
+}
+
+fn junction(old: Line, moved: Line, other: Span, first: bool) -> Result<Point, CadError> {
+    if other.arc.is_some() {
+        return super::arc_reconnect::intersection(old, moved, other, first);
+    }
+    corner(
+        moved,
+        if first {
+            other.chord.reversed()
+        } else {
+            other.chord
+        },
+    )
+}
+
 pub(super) fn corners(
     old: Line,
-    prev: Line,
-    next: Line,
+    prev: Span,
+    next: Span,
     delta: [f64; 2],
 ) -> Result<[Point; 2], CadError> {
     let offset = Vec2::new(delta[0], delta[1]);
@@ -90,8 +110,8 @@ pub(super) fn corners(
     if side == Orientation::Collinear {
         return Err(invalid("reconnect requires a transverse displacement"));
     }
-    let a = corner(moved, prev.reversed())?;
-    let b = corner(moved, next)?;
+    let a = junction(old, moved, prev, true)?;
+    let b = junction(old, moved, next, false)?;
     // A near-tangential offset can vanish on the original world grid.
     for p in [a, b] {
         if RobustKernel::orient2d(
@@ -132,7 +152,7 @@ pub(in crate::drawing) fn reconnect(
     id: Handle,
     target: Handle,
     delta: [f64; 2],
-) -> Result<Vec<(Handle, Line)>, CadError> {
+) -> Result<Vec<(Handle, SupportChange)>, CadError> {
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(invalid("missing HATCH"));
     };
@@ -157,14 +177,18 @@ pub(in crate::drawing) fn reconnect(
     let next = (i + 1) % edges.len();
     let indices = [i, prev, next];
     let original = indices.map(|j| edges[j]);
-    let [a, b] = corners(old, edges[prev], edges[next], delta)?;
+    let straight = |chord| Span { chord, arc: None };
+    let [a, b] = corners(old, straight(edges[prev]), straight(edges[next]), delta)?;
     edges[prev].p1 = a;
     edges[i] = Line::new(a, b);
     edges[next].p0 = b;
     let mut changes = Vec::new();
     for (j, previous) in indices.into_iter().zip(original) {
         let h = handles[j];
-        changes.push((h, oriented(doc, h, previous, edges[j])?));
+        changes.push((
+            h,
+            SupportChange::Straight(oriented(doc, h, previous, edges[j])?),
+        ));
     }
     validate_region(&before, &region(&edges, edges[i])?, &fill.seed_points)?;
     let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(id) else {

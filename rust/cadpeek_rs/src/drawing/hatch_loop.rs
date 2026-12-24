@@ -9,7 +9,7 @@ mod arc_reconnect;
 mod reconnect;
 mod repartition;
 pub(super) use identity::{ordered,validate_seeds};
-pub(super) use reconnect::{reconnect, validate_path, verify_reconnected};
+pub(super) use reconnect::{SupportChange, reconnect, validate_path, verify_reconnected};
 pub(super) use repartition::{repartition, replace_support, segments, store_region, verify_line_paths};
 pub(super) use lines::verify_supports;
 

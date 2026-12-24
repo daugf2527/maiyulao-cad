@@ -80,16 +80,11 @@ pub(in crate::drawing) fn move_support(
     if links.hatches != owners {
         return Err("neighbour drives an additional HATCH".into());
     }
-    for (h, line) in proposals {
-        let old = doc.get_entity(h).ok_or("missing HATCH support")?;
+    for (h, change) in proposals {
         if !batch.reconnected.insert(h) {
             return Err("shared or repeated HATCH support".into());
         }
-        let (_, previous) = source(doc, h)?;
-        if previous == line {
-            return Err("reconnect did not change a support".into());
-        }
-        let next = derive::segment(old, line)?;
+        let next = changed_support(doc, h, change)?;
         derive::replace(doc, h, next)?;
         batch.modified.insert(h);
         links.lines.push(h);
@@ -237,5 +232,46 @@ impl Connections {
             }
         }
         Ok(())
+    }
+}
+
+fn changed_support(
+    doc: &CadDocument,
+    h: Handle,
+    change: hatch_loop::SupportChange,
+) -> Result<EntityType, String> {
+    let old = doc.get_entity(h).ok_or("missing HATCH support")?;
+    match change {
+        hatch_loop::SupportChange::Straight(line) => {
+            let (_, previous) = source(doc, h)?;
+            if previous == line {
+                return Err("reconnect did not change a support".into());
+            }
+            derive::segment(old, line)
+        }
+        hatch_loop::SupportChange::ArcEndpoint { start, angle } => {
+            super::clean_support(doc, h)?;
+            if old
+                .common()
+                .reactors
+                .iter()
+                .any(|&id| !matches!(doc.get_entity(id), Some(EntityType::Hatch(_))))
+            {
+                return Err("cannot change a constrained ARC".into());
+            }
+            let EntityType::Arc(mut arc) = old.clone() else {
+                return Err("expected ARC neighbour".into());
+            };
+            let field = if start {
+                &mut arc.start_angle
+            } else {
+                &mut arc.end_angle
+            };
+            if *field == angle {
+                return Err("unchanged ARC endpoint".into());
+            }
+            *field = angle;
+            Ok(EntityType::Arc(arc))
+        }
     }
 }

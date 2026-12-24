@@ -1,9 +1,8 @@
-//! A straight three-edge edit inside a single loop containing fixed ARC
-//! supports. Use native circular bulges only for topology checks. Never
+//! A straight driver with line or circular neighbours in a single loop. Use native circular bulges only for topology checks. Never
 //! approximate the loop with chords or rewrite an untouched arc.
 use super::{
     lines::pairs,
-    reconnect::{corners, oriented},
+    reconnect::{corners, oriented, SupportChange},
 };
 use crate::{
     drawing::path::{check_pairs, Path, Span, EPS},
@@ -183,8 +182,8 @@ fn read(
         .ok_or_else(|| invalid("missing target LINE"))?;
     let n = edges.len();
     let indices = [i, (i + n - 1) % n, (i + 1) % n];
-    if indices.iter().any(|&j| edges[j].span.arc.is_some()) {
-        return Err(invalid("reconnect requires straight neighbours"));
+    if edges[i].span.arc.is_some() {
+        return Err(invalid("reconnect requires a straight driver"));
     }
     Ok((edges, indices, fill.seed_points.clone()))
 }
@@ -195,24 +194,115 @@ pub(in crate::drawing) fn verify(doc: &CadDocument, id: Handle, target: Handle) 
     Ok(())
 }
 
+// Parallel motion preserves the sign of the radial projection along a
+// secant. Crossing the tangent would destroy this branch identity.
+pub(super) fn intersection(old: Line, moved: Line, span: Span, first: bool) -> Check<Point> {
+    let arc = span.arc.ok_or_else(|| invalid("missing adjacent arc"))?;
+    // Use the same intersection frame in either loop winding. The line
+    // always runs from the far endpoint toward the circular junction.
+    let (old, moved) = if first {
+        (old.reversed(), moved.reversed())
+    } else {
+        (old, moved)
+    };
+    let at = old.p1;
+    let axis = (old.p1 - old.p0).normalize();
+    let side = |p: Point| axis.dot(p - arc.center);
+    let ambiguous = || invalid("reconnect requires straight neighbours at ambiguous arc contacts");
+    let roots = |line| -> Check<[Point; 2]> {
+        let hits = span
+            .support_intersections(
+                Span {
+                    chord: line,
+                    arc: None,
+                },
+                true,
+            )
+            .map_err(CadError::invalid_args)?;
+        let [a, b] = hits.as_slice() else {
+            return Err(ambiguous());
+        };
+        if !a.is_finite() || !b.is_finite() || side(*a).signum() == side(*b).signum() {
+            return Err(ambiguous());
+        }
+        Ok([*a, *b])
+    };
+    let original = roots(old)?;
+    let branch = side(at);
+    if !branch.is_finite() || branch.abs() <= EPS * arc.radii.x {
+        return Err(ambiguous());
+    }
+    let pick = |[a, b]: [Point; 2]| {
+        if side(a).signum() == branch.signum() {
+            a
+        } else {
+            b
+        }
+    };
+    let scale = at.x.abs().max(at.y.abs()).max(arc.radii.x);
+    if pick(original).distance(at) > EPS * scale {
+        return Err(ambiguous());
+    }
+    Ok(pick(roots(moved)?))
+}
+
+fn adjust_arc(span: &mut Span, first: bool) -> Check<SupportChange> {
+    let arc = span
+        .arc
+        .as_mut()
+        .ok_or_else(|| invalid("missing neighbour ARC"))?;
+    let point = if first { span.chord.p0 } else { span.chord.p1 };
+    let radial = point - arc.center;
+    let old_angle = if first {
+        arc.start_angle
+    } else {
+        arc.start_angle + arc.sweep_angle
+    };
+    let movement = cavalier_contours::core::math::delta_angle(old_angle, radial.angle());
+    let sweep = arc.sweep_angle + if first { -movement } else { movement };
+    if !sweep.is_finite()
+        || sweep.abs() >= TAU
+        || sweep == 0.
+        || sweep.signum() != arc.sweep_angle.signum()
+    {
+        return Err(invalid(
+            "adjacent ARC would collapse or cross its fixed endpoint",
+        ));
+    }
+    let angle = radial.angle().rem_euclid(TAU);
+    if first {
+        arc.start_angle = angle;
+    }
+    arc.sweep_angle = sweep;
+    Ok(SupportChange::ArcEndpoint {
+        start: first == (sweep > 0.),
+        angle,
+    })
+}
+
 pub(in crate::drawing) fn reconnect(
     doc: &mut CadDocument,
     id: Handle,
     target: Handle,
     delta: [f64; 2],
-) -> Check<Vec<(Handle, Line)>> {
+) -> Check<Vec<(Handle, SupportChange)>> {
     let (mut edges, indices, seeds) = read(doc, id, target)?;
     let before = signature(&edges, &seeds)?;
     let [i, prev, next] = indices;
     let original = indices.map(|j| edges[j].span.chord);
-    let [a, b] = corners(original[0], original[1], original[2], delta)?;
+    let [a, b] = corners(original[0], edges[prev].span, edges[next].span, delta)?;
     edges[i].span.chord = Line::new(a, b);
     edges[prev].span.chord.p1 = a;
     edges[next].span.chord.p0 = b;
     let mut result = Vec::new();
     for (j, old) in indices.into_iter().zip(original) {
-        let e = edges[j];
-        result.push((e.handle, oriented(doc, e.handle, old, e.span.chord)?));
+        let e = &mut edges[j];
+        let change = if e.span.arc.is_some() {
+            adjust_arc(&mut e.span, j == next)?
+        } else {
+            SupportChange::Straight(oriented(doc, e.handle, old, e.span.chord)?)
+        };
+        result.push((e.handle, change));
     }
     if signature(&edges, &seeds)? != before {
         return Err(invalid("mixed HATCH orientation or seed changed"));
@@ -220,13 +310,27 @@ pub(in crate::drawing) fn reconnect(
     let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(id) else {
         return Err(CadError::runtime("lost HATCH"));
     };
-    for j in indices {
-        let BoundaryEdge::Line(l) = &mut fill.paths[0].edges[j] else {
-            return Err(CadError::runtime("lost LINE edge"));
-        };
-        let line = edges[j].span.chord;
-        l.start = Vector2::new(line.p0.x, line.p0.y);
-        l.end = Vector2::new(line.p1.x, line.p1.y);
+    for (j, (_, change)) in indices.into_iter().zip(&result) {
+        match (&mut fill.paths[0].edges[j], *change) {
+            (BoundaryEdge::Line(l), SupportChange::Straight(_)) => {
+                let line = edges[j].span.chord;
+                l.start = Vector2::new(line.p0.x, line.p0.y);
+                l.end = Vector2::new(line.p1.x, line.p1.y);
+            }
+            (BoundaryEdge::CircularArc(a), SupportChange::ArcEndpoint { start, angle }) => {
+                let field = if start == a.counter_clockwise {
+                    &mut a.start_angle
+                } else {
+                    &mut a.end_angle
+                };
+                *field = if a.counter_clockwise {
+                    angle
+                } else {
+                    (-angle).rem_euclid(TAU)
+                };
+            }
+            _ => return Err(CadError::runtime("lost mixed HATCH edge")),
+        }
     }
     fill.common.raw_record = None;
     Ok(result)

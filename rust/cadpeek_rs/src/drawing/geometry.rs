@@ -160,6 +160,15 @@ impl Span {
         (0. ..=1.).contains(&self.parameter(p))
     }
     pub fn intersections(self, other: Self, extend: bool) -> Result<Vec<P>, String> {
+        let pts = self.support_intersections(other, extend)?;
+        Ok(pts
+            .into_iter()
+            .filter(|p| p.is_finite() && (extend || self.contains(*p)) && other.contains(*p))
+            .collect())
+    }
+    pub(in crate::drawing) fn support_intersections(
+        self, other: Self, extend: bool,
+    ) -> Result<Vec<P>, String> {
         let pts = match (self.arc, other.arc) {
             (None, None) if !extend => hit(self.chord, other.chord)?.into_iter().collect(),
             (None, None) => crossing(self.chord, other.chord).into_iter().collect(),
@@ -194,10 +203,7 @@ impl Span {
                 }
             }
         };
-        Ok(pts
-            .into_iter()
-            .filter(|p| p.is_finite() && (extend || self.contains(*p)) && other.contains(*p))
-            .collect())
+        Ok(pts)
     }
     pub fn feet(self, base: P, tangent: bool) -> Result<Vec<P>, String> {
         let Some(a) = self.arc else {
