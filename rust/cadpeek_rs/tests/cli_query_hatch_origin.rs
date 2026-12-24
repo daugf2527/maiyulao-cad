@@ -257,3 +257,32 @@ fn authored_hatch_preserves_explicit_pattern_origin() {
         check(&edited, handle, Some([9., 3.5]));
     }
 }
+
+#[test]
+fn edited_hatch_uses_measurement_independently_of_insertion_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    for (units, measurement, expected) in [(0, 0, 0.125), (1, 1, 3.175)] {
+        let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1027);
+        doc.header.insertion_units = units;
+        doc.header.measurement = measurement;
+        DwgWriter::write_to_file(root.join("base.dwg"), &doc).unwrap();
+        let out = format!("saved-{measurement}.dwg");
+        let script = format!(r#"const d=cad.open("base.dwg").beginEdit();
+            d.hatch([[0,0],[10,0],[10,10],[0,10]],{{pattern:"ANSI31",scale:1}});
+            return d.commit("{out}",{{allow_lossy:false}});"#);
+        std::fs::write(root.join("edit.js"), script).unwrap();
+        let result = run_json(&[
+            "eval", "--workspace", path_str(root), "--file", path_str(&root.join("edit.js")), "--json",
+        ]);
+        assert_eq!(result["result"]["readback_verified"], true);
+        let saved = DwgReader::from_file(root.join(out)).unwrap().read().unwrap();
+        let offsets: Vec<_> = saved.entities().filter_map(|e| match e {
+            EntityType::Hatch(h) => Some(h.pattern.lines[0].offset),
+            _ => None,
+        }).collect();
+        assert_eq!(offsets.len(), 1);
+        assert!((offsets[0].x.hypot(offsets[0].y) - expected).abs() <= 64.0 * f64::EPSILON);
+    }
+}

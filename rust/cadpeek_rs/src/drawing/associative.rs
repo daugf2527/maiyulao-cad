@@ -695,7 +695,7 @@ pub(super) fn create_from_refs(
     hatch.is_associative = true;
     super::properties::pattern(
         &mut hatch,
-        doc.header.insertion_units,
+        doc.header.measurement,
         super::properties::HatchStyleOpts {
             name: payload.pattern.as_deref(),
             scale: payload.pattern_scale,

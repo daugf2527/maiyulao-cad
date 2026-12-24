@@ -155,7 +155,7 @@ pub(super) struct HatchStyleOpts<'a> {
 
 pub(super) fn pattern(
     h: &mut Hatch,
-    units: i16,
+    measurement: i16,
     opts: HatchStyleOpts<'_>,
 ) -> Result<(), String> {
     if let Some(style_str) = opts.style {
@@ -222,7 +222,8 @@ pub(super) fn pattern(
         if name_upper == "SOLID" && opts.scale.is_none() && opts.angle.is_none() && opts.origin.is_none() {
             return Ok(());
         }
-        let unit_scale = if matches!(units, 1 | 2) { 1.0 / 25.4 } else { 1.0 };
+        // $MEASUREMENT selects the pattern library independently of $INSUNITS.
+        let unit_scale = if measurement == 0 { 1.0 / 25.4 } else { 1.0 };
         let pat_lines = cad_kernel::hatch_patterns::builtin_pat_lines(&name_upper, unit_scale, 0.0)
             .ok_or_else(|| format!("unknown hatch pattern '{name_upper}'; pass SOLID, a standard acad.pat name, or pattern_lines"))?;
         let mut pat = HatchPattern::new(name_upper);
