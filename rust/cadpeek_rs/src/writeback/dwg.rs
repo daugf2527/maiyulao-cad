@@ -67,7 +67,7 @@ fn verify_dictionary(
                 ("ACAD_MLEADERSTYLE", Some(ObjectType::MultiLeaderStyle(_)))
                     | ("ACAD_TABLESTYLE", Some(ObjectType::TableStyle(_)))
             )
-            || !same_style(style, actual.objects.get(h))
+            || !super::r12::same_style_reference(expected, actual, *h)
         {
             return Err(loss(format!("Changed {name} entry {key} at {h}")));
         }
@@ -125,7 +125,7 @@ pub(super) fn verify(expected: &CadDocument, actual: &CadDocument) -> Result<(),
             _ => continue,
         };
         if let Some(h) = style.filter(|h| !h.is_null()) {
-            if !ok || !same_style(expected.objects.get(&h), actual.objects.get(&h)) {
+            if !ok || !super::r12::same_style_reference(expected, actual, h) {
                 return Err(loss(format!(
                     "Changed DWG style {h} referenced by entity {id}"
                 )));

@@ -72,3 +72,27 @@ impl Identities {
         super::references::same_object(a, b)
     }
 }
+
+pub(super) fn same_style_reference(a: &CadDocument, b: &CadDocument, h: Handle) -> bool {
+    let (left, right) = (a.objects.get(&h), b.objects.get(&h));
+    if native(a, b) {
+        if let (Some(ObjectType::MultiLeaderStyle(x)), Some(ObjectType::MultiLeaderStyle(y))) =
+            (left, right)
+        {
+            let mut expected = x.clone();
+            if let Some(id) = x.text_style_handle {
+                let Some((_, saved)) = a
+                    .text_styles
+                    .iter()
+                    .zip(b.text_styles.iter())
+                    .find(|(old, new)| old.handle == id && old.name == new.name)
+                else {
+                    return false;
+                };
+                expected.text_style_handle = Some(saved.handle);
+            }
+            return &expected == y;
+        }
+    }
+    super::dwg::same_style(left, right)
+}
