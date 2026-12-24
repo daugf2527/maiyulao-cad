@@ -11,7 +11,8 @@
 //!    zero external parameter / `AssocDependency` drivers on `H` or its boundaries.
 //! 3. Require coherent in-place similarity transforms (`move`, `rotate`, uniform
 //!    positive `scale`): every boundary entity in `B(H)` must receive the exact
-//!    same similarity transform in the transaction batch. Partial boundary edits,
+//!    same similarity transform, except for partial LINE translations that
+//!    pass the rectangle proof in hatch_loop. Other partial edits,
 //!    mismatched transforms, copies, deletions, trims, splits, or endpoint-only
 //!    `set` edits are refused before publication.
 //! 4. Automatically propagate that identical similarity transform once to `H`
@@ -47,6 +48,11 @@ pub(super) enum Similarity {
     Translate(Point),
     Rotate { center: Point, angle_deg: f64 },
     Scale { center: Point, factor: f64 },
+}
+
+pub(super) enum HatchUpdate {
+    Whole(Similarity),
+    Rectangle(Vec<Vector3>),
 }
 
 impl Similarity {
@@ -315,6 +321,7 @@ pub(super) fn reconcile_and_propagate(
     working: &mut CadDocument,
     batch: &mut Batch,
 ) -> Result<(), crate::CadError> {
+    super::dim_links::propagate(original, working, batch)?;
     if !touches_any_hatch(
         original,
         batch.modified.iter().chain(&batch.deleted).copied(),
@@ -354,6 +361,21 @@ pub(super) fn reconcile_and_propagate(
                 "cannot delete associative HATCH {:X} or its boundary entities",
                 h_hatch.value()
             )));
+        }
+        if boundaries.iter().any(|h| !batch.modified.contains(h))
+            && boundaries.iter().any(|h| batch.modified.contains(h))
+        {
+            let vertices = super::hatch_loop::rebuild(original, working, batch, h_hatch, &boundaries)
+                .map_err(|why| crate::CadError::invalid_args(format!(
+                    "associative HATCH {:X} requires co-transforming all {} boundary handles [{}]: {why}",
+                    h_hatch.value(), boundaries.len(), format_handles(&boundaries)
+                )))?;
+            if original.get_entity(h_hatch) != working.get_entity(h_hatch) {
+                batch.modified.insert(h_hatch);
+            }
+            batch.propagated_hatches.insert(h_hatch, HatchUpdate::Rectangle(vertices));
+            batch.associations_updated = true;
+            continue;
         }
         let Some(&first_bh) = boundaries.iter().next() else {
             return Err(crate::CadError::invalid_args(format!(
@@ -407,7 +429,7 @@ pub(super) fn reconcile_and_propagate(
                     h_hatch.value(),
                 )));
             }
-            batch.propagated_hatches.insert(h_hatch, sim);
+            batch.propagated_hatches.insert(h_hatch, HatchUpdate::Whole(sim));
             batch.associations_updated = true;
         } else {
             let old = original
@@ -431,7 +453,7 @@ pub(super) fn reconcile_and_propagate(
                 .get_entity_mut(h_hatch)
                 .ok_or_else(|| crate::CadError::runtime("lost associative HATCH"))? = next;
             batch.modified.insert(h_hatch);
-            batch.propagated_hatches.insert(h_hatch, sim);
+            batch.propagated_hatches.insert(h_hatch, HatchUpdate::Whole(sim));
             batch.associations_updated = true;
         }
     }
@@ -447,16 +469,8 @@ pub(super) fn verify_readback(
     batch: &Batch,
 ) -> Result<(), crate::CadError> {
     crate::writeback::verify_contexts(original, read, &batch.modified)?;
-    for &(assoc, h) in &batch.dimension_labels {
-        if original.objects.get(&assoc) != read.objects.get(&assoc)
-            || super::dimensions::label_association(read, h) != Some(assoc)
-        {
-            return Err(crate::CadError::lossy_write_refused(format!(
-                "dimension association changed at {h}"
-            )));
-        }
-    }
-    for (&h_hatch, &sim) in &batch.propagated_hatches {
+    super::dim_links::verify(original, read, batch)?;
+    for (&h_hatch, update) in &batch.propagated_hatches {
         let Some(EntityType::Hatch(orig_h)) = original.get_entity(h_hatch) else {
             return Err(crate::CadError::lossy_write_refused(
                 "missing original associative HATCH",
@@ -498,6 +512,17 @@ pub(super) fn verify_readback(
                 }
             }
         }
+        let sim = match update {
+            HatchUpdate::Whole(sim) => sim,
+            HatchUpdate::Rectangle(vertices) => {
+                use acadrust::entities::hatch::BoundaryEdge;
+                if !matches!(read_h.paths[0].edges.as_slice(), [BoundaryEdge::Polyline(p)] if p.is_closed && p.vertices == *vertices)
+                    || read_h.seed_points != orig_h.seed_points {
+                    return Err(crate::CadError::lossy_write_refused(format!("HATCH {h_hatch} loop changed on readback")));
+                }
+                continue;
+            }
+        };
         if let (Some(a0), Some(a1)) = (orig_h.area(), read_h.area()) {
             let expected = a0 * sim.area_factor();
             if a0 > 0.

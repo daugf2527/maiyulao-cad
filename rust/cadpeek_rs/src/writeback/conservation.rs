@@ -25,7 +25,7 @@ impl Changes {
     }
 }
 
-pub(super) fn close(a: f64, b: f64) -> bool {
+pub(crate) fn close(a: f64, b: f64) -> bool {
     a.is_finite()
         && b.is_finite()
         && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
@@ -50,7 +50,7 @@ impl PartialEq for Readback {
     }
 }
 
-pub(super) fn near(a: Vector3, b: Vector3) -> bool {
+pub(crate) fn near(a: Vector3, b: Vector3) -> bool {
     close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z)
 }
 

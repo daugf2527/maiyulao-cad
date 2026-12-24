@@ -502,7 +502,7 @@ pub(super) fn label_association(doc: &CadDocument, h: Handle) -> Option<Handle> 
 
 // Only these three complete MTEXT line alignment controls are transparent
 // for literal comparison. Preserve the control on replacement.
-fn label_content(value: &str) -> &str {
+pub(super) fn label_content(value: &str) -> &str {
     [r"\A0;", r"\A1;", r"\A2;"]
         .into_iter()
         .find_map(|prefix| value.strip_prefix(prefix))
@@ -740,7 +740,7 @@ pub(super) fn update(
                 batch.annotation_labels.insert(h);
             }
             if let Some(assoc) = association {
-                batch.dimension_labels.insert((assoc, h));
+                batch.dimension_edges.insert((assoc, h));
             }
             return Ok(());
         }

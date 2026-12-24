@@ -272,6 +272,10 @@ pub(super) fn validate_owner(
     e: &EntityType,
     in_place: bool,
 ) -> Result<(), String> {
+    check_owner(doc, e, in_place, false)
+}
+
+fn check_owner(doc: &CadDocument, e: &EntityType, in_place: bool, move_line: bool) -> Result<(), String> {
     let c = e.common();
     if c.owner_handle
         != doc
@@ -297,7 +301,8 @@ pub(super) fn validate_owner(
             && (doc
                 .get_group_by_handle(id)
                 .is_some_and(|g| g.entities.contains(&c.handle))
-                || super::associative::allows_boundary_reactor_locally(doc, c.handle, id))
+                || super::associative::allows_boundary_reactor_locally(doc, c.handle, id)
+                || move_line && super::dim_links::references(doc, id, c.handle))
         {
             continue;
         }
@@ -474,7 +479,7 @@ impl Change {
             && direct)
             || translation && etype == "INSERT" && static_hatch_reference(doc, &before, block)
         {
-            validate_owner(doc, &before, in_place)?;
+            check_owner(doc, &before, in_place, translation && etype == "LINE")?;
         } else if translation && cad_kernel::as_insert(&before).is_some_and(|i| i.has_attributes())
         {
             placement(doc, &before, etype, block, true)?;

@@ -7,6 +7,8 @@ mod curves;
 mod dependencies;
 mod derive;
 mod dimensions;
+mod dim_links;
+mod hatch_loop;
 mod document;
 pub(crate) mod edit_lossy;
 mod entities;
