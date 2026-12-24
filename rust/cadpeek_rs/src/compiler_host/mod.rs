@@ -1971,6 +1971,91 @@ return { saved, badCaught };
     }
 
     #[test]
+    fn nested_snap_expr_base_near_and_depth_bound() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_nested_snap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+const baseLine = d.addLine(0, 0, 100, 0);
+const sideLine = d.addLine(0, 0, 0, 80);
+const refCircle = d.addCircle(50, 40, 10);
+
+d.line(baseLine.mid(), cad.snap.tangent(refCircle, baseLine.mid(), { near: sideLine.end() }), { layer: "NEST_TAN" });
+d.point(cad.snap.perpendicular(sideLine, refCircle.center()), { layer: "NEST_PERP" });
+d.point(cad.snap.nearest(baseLine, refCircle.center()), { layer: "NEST_NEAREST" });
+d.point(cad.snap.endpoint(baseLine, { near: sideLine.end() }), { layer: "NEST_END" });
+
+let badNearest = false;
+try {
+  cad.snap.nearest(baseLine, "bad");
+} catch (err) {
+  badNearest = err && err.code === "COACH_INVALID_POINT";
+}
+const saved = d.save("nested-snap.dxf");
+return { saved, badNearest };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["result"]["badNearest"], json!(true));
+        assert_eq!(out["result"]["saved"]["readback_verified"], json!(true));
+        let loaded = crate::doc_loader::load_cad_doc(&dir.join("nested-snap.dxf"))
+            .unwrap_or_else(|e| panic!("load nested-snap.dxf: {e}"));
+        let tan = loaded
+            .0
+            .entities()
+            .find_map(|e| match e {
+                acadrust::EntityType::Line(l) if l.common.layer == "NEST_TAN" => Some(l),
+                _ => None,
+            })
+            .expect("missing NEST_TAN");
+        let vx = tan.end.x - tan.start.x;
+        let vy = tan.end.y - tan.start.y;
+        let rx = tan.end.x - 50.0;
+        let ry = tan.end.y - 40.0;
+        assert!(((rx * rx + ry * ry).sqrt() - 10.0).abs() < 1e-4, "must lie on circle");
+        assert!((vx * rx + vy * ry).abs() < 1e-3, "tangent must be orthogonal to radius");
+        assert!(tan.end.x < 50.0, "near sideLine.end()=(0,80) must select left tangent");
+        let find_pt = |layer: &str| {
+            loaded
+                .0
+                .entities()
+                .find_map(|e| match e {
+                    acadrust::EntityType::Point(p) if p.common.layer == layer => Some(p),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing point on {layer}"))
+        };
+        let perp = find_pt("NEST_PERP");
+        assert!(perp.location.x.abs() < 1e-6 && (perp.location.y - 40.0).abs() < 1e-6);
+        let near = find_pt("NEST_NEAREST");
+        assert!((near.location.x - 50.0).abs() < 1e-6 && near.location.y.abs() < 1e-6);
+        let end = find_pt("NEST_END");
+        assert!(end.location.x.abs() < 1e-6 && end.location.y.abs() < 1e-6);
+
+        // Over-deep nesting must fail cleanly with SNAP_DEPTH_EXCEEDED rather than overflowing stack.
+        let deep_script = "const d = new cad.Drawing({ units: 'mm' }); const l = d.addLine(0,0,10,0); let e = [0,0]; for (let i = 0; i < 66; i++) e = { snap: 'perpendicular', of: l.id, base: e }; d.point(e); return d.save('deep.dxf');";
+        let deep_err = eval_cad_script(deep_script, &opts).unwrap_err().to_string();
+        assert!(
+            deep_err.contains("SNAP_DEPTH_EXCEEDED"),
+            "expected SNAP_DEPTH_EXCEEDED, got: {deep_err}"
+        );
+
+        // Unknown field inside nested snap must still surface deny_unknown_fields error.
+        let unk_script = "const d = new cad.Drawing({ units: 'mm' }); const l = d.addLine(0,0,10,0); d.point({ snap: 'nearest', of: l.id, near: { snap: 'midpoint', of: l.id, bogus_field: 1 } }); return d.save('unk.dxf');";
+        let unk_err = eval_cad_script(unk_script, &opts).unwrap_err().to_string();
+        assert!(
+            unk_err.contains("unknown field") && unk_err.contains("bogus_field"),
+            "expected deny_unknown_fields error, got: {unk_err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pr3_elliptic_arcs_c2_closed_spline_fit_and_rational_nurbs_circle_round_trip() {
         let dir = std::env::temp_dir().join(format!("cadpeek_pr3_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

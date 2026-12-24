@@ -423,13 +423,14 @@ pub struct ShxFontRegistry {
 }
 
 impl ShxFontRegistry {
-    /// Create a registry populated from `CADPEEK_SHX_DIR` and standard OS AutoCAD SHX directories.
+    /// Create a registry populated from the configured SHX directories and standard OS AutoCAD
+    /// SHX directories.
     pub fn new() -> Self {
         Self::with_dirs(Vec::<PathBuf>::new())
     }
 
-    /// Create a registry checking `extra_dirs` first (e.g. CLI `--shx-dir`), then `CADPEEK_SHX_DIR`
-    /// and standard OS AutoCAD SHX directories.
+    /// Create a registry checking `extra_dirs` first (e.g. CLI `--shx-dir`), then the configured
+    /// SHX directories ([`register_shx_dir_source`]) and standard OS AutoCAD SHX directories.
     pub fn with_dirs<I, P>(extra_dirs: I) -> Self
     where
         I: IntoIterator<Item = P>,
@@ -439,8 +440,8 @@ impl ShxFontRegistry {
         for d in extra_dirs {
             reg.add_dir(d);
         }
-        if let Some(env_dirs) = cadpeek_shx_dir_env() {
-            for dir in shx_dirs_from_env(&env_dirs) {
+        if let Some((_, dirs)) = configured_shx_dir() {
+            for dir in split_shx_dirs(&dirs) {
                 reg.add_dir(dir);
             }
         }
@@ -524,7 +525,7 @@ impl ShxFontRegistry {
 
     /// Build or reuse a cached registry that automatically discovers `.shx` files bundled in
     /// `doc_dir` (plus case-insensitive `fonts/` and `shx/` subdirectories) without needing
-    /// `CADPEEK_SHX_DIR` (`V6-20`).
+    /// a configured SHX directory (`V6-20`).
     pub fn for_doc_dir(doc_dir: Option<&Path>) -> Arc<Self> {
         cached_shx_registry_for_doc_dir(None, doc_dir)
     }
@@ -788,13 +789,13 @@ fn lock_shx_cache(
     })
 }
 
-fn shx_env_dir_key() -> String {
-    std::env::var("CADPEEK_SHX_DIR").unwrap_or_default()
+fn configured_shx_dir_key() -> String {
+    configured_shx_dir().map_or_else(String::new, |(_, dirs)| dirs.to_string_lossy().into_owned())
 }
 
-/// Return a process-cached [`ShxFontRegistry`] keyed by `(CADPEEK_SHX_DIR, extra_dir)`.
+/// Return a process-cached [`ShxFontRegistry`] keyed by `(configured SHX dirs, extra_dir)`.
 pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
-    let env_key = shx_env_dir_key();
+    let env_key = configured_shx_dir_key();
     let extra_key = extra_dir
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -850,8 +851,8 @@ fn drawing_parent_dir(drawing_path: &Path) -> Option<&Path> {
 /// Search order: explicit `extra_dir` (`--shx-dir`), then `.shx` files bundled beside the
 /// drawing (its directory plus case-insensitive `fonts/` and `shx/` subdirectories, the same
 /// discovery `inspect`/`query` use via [`ShxFontRegistry::for_doc_dir`]), then
-/// `CADPEEK_SHX_DIR`, then the standard directories. When the drawing has no bundled SHX
-/// fonts this is exactly [`cached_shx_registry`]. The cache key includes the bundled
+/// the configured SHX directories, then the standard directories. When the drawing has no
+/// bundled SHX fonts this is exactly [`cached_shx_registry`]. The cache key includes the bundled
 /// directories, so registries of different drawing directories are never mixed, and the
 /// shared cache keeps its [`CacheLimits`] entry-count and estimated-byte bounds.
 const MAX_SHX_DIR_ENTRIES: usize = 4096;
@@ -934,7 +935,7 @@ fn cached_shx_registry_for_doc_dir(
     if local_dirs.is_empty() {
         return cached_shx_registry(extra_dir);
     }
-    let env_key = shx_env_dir_key();
+    let env_key = configured_shx_dir_key();
     let extra_key = extra_dir
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -1261,17 +1262,28 @@ fn normalize_shx_key(raw: &str) -> String {
     lower.strip_suffix(".shx").unwrap_or(&lower).to_string()
 }
 
-/// The raw `CADPEEK_SHX_DIR` value, read in one place so SHX lookup and the `doctor` font
-/// diagnostics (#133) share a single environment read.
-fn cadpeek_shx_dir_env() -> Option<std::ffi::OsString> {
-    std::env::var_os("CADPEEK_SHX_DIR")
+/// Environment variable that configures extra SHX directories, and its raw path-list value.
+pub type ShxDirSetting = (&'static str, std::ffi::OsString);
+
+static SHX_DIR_SOURCE: OnceLock<fn() -> Option<ShxDirSetting>> = OnceLock::new();
+
+/// Set where the configured SHX directories come from; only the first call takes effect.
+/// This crate sits below `cad-runtime`, so the host passes in its `RuntimeConfig` reader.
+/// `source` runs on every lookup, so a changed setting applies to the next registry.
+pub fn register_shx_dir_source(source: fn() -> Option<ShxDirSetting>) {
+    let _ = SHX_DIR_SOURCE.set(source);
+}
+
+/// The configured SHX directories, shared by SHX lookup and the `doctor` font diagnostics (#133).
+fn configured_shx_dir() -> Option<ShxDirSetting> {
+    SHX_DIR_SOURCE.get().and_then(|source| source())
 }
 
 /// One SHX search directory as reported by `doctor` font diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShxSearchDirReport {
     pub path: PathBuf,
-    /// `CADPEEK_SHX_DIR` or `default`.
+    /// Name of the variable that configured it, or `default`.
     pub source: &'static str,
     pub exists: bool,
     /// File names with a `.shx` extension (any case) directly inside the directory, sorted.
@@ -1279,14 +1291,12 @@ pub struct ShxSearchDirReport {
 }
 
 /// Read-only list of the SHX directories a registry built without `--shx-dir` searches, in
-/// search order: every non-empty `CADPEEK_SHX_DIR` entry (split like the registry splits it),
-/// then the standard OS directories. Directories that do not exist are kept with
-/// `exists = false`. Nothing is created or written. Drawing-directory discovery
+/// search order: every non-empty configured entry (split like the registry splits it), then the
+/// standard OS directories. Also returns the variable name and value that configured them.
+/// Directories that do not exist are kept with `exists = false`. Nothing is created or written. Drawing-directory discovery
 /// (`for_doc_dir`) is per drawing and therefore not listed here.
-pub fn shx_search_dir_report() -> (Option<String>, Vec<ShxSearchDirReport>) {
-    let env_value = cadpeek_shx_dir_env()
-        .map(|v| v.to_string_lossy().into_owned())
-        .filter(|v| !v.trim().is_empty());
+pub fn shx_search_dir_report() -> (Option<(&'static str, String)>, Vec<ShxSearchDirReport>) {
+    let setting = configured_shx_dir().filter(|(_, v)| !v.to_string_lossy().trim().is_empty());
     let mut out: Vec<ShxSearchDirReport> = Vec::new();
     let mut push = |dir: PathBuf, source: &'static str| {
         if out.iter().any(|d| d.path == dir) {
@@ -1311,20 +1321,20 @@ pub fn shx_search_dir_report() -> (Option<String>, Vec<ShxSearchDirReport>) {
         shx_files.sort();
         out.push(ShxSearchDirReport { path: dir, source, exists, shx_files });
     };
-    if let Some(v) = cadpeek_shx_dir_env().filter(|_| env_value.is_some()) {
-        for dir in shx_dirs_from_env(&v) {
-            push(dir, "CADPEEK_SHX_DIR");
+    if let Some((name, value)) = &setting {
+        for dir in split_shx_dirs(value) {
+            push(dir, name);
         }
     }
     for d in standard_shx_dirs() {
         push(d, "default");
     }
-    (env_value, out)
+    (setting.map(|(name, value)| (name, value.to_string_lossy().into_owned())), out)
 }
 
-/// Split a `CADPEEK_SHX_DIR` value into directories using the platform path-list separator
+/// Split a configured SHX path list into directories using the platform path-list separator
 /// (`;` on Windows, `:` elsewhere); non-Windows platforms also accept `;`.
-fn shx_dirs_from_env(value: &std::ffi::OsStr) -> Vec<PathBuf> {
+fn split_shx_dirs(value: &std::ffi::OsStr) -> Vec<PathBuf> {
     std::env::split_paths(value)
         .flat_map(|dir| {
             let dir = dir.to_string_lossy().into_owned();
@@ -1782,16 +1792,16 @@ mod tests {
     }
 
     #[test]
-    fn shx_dir_env_splits_platform_path_lists() {
+    fn configured_shx_dirs_split_platform_path_lists() {
         use std::path::PathBuf;
         if cfg!(windows) {
             assert_eq!(
-                shx_dirs_from_env(std::ffi::OsStr::new(r"C:\CAD\Fonts; D:\cad fonts ;;")),
+                split_shx_dirs(std::ffi::OsStr::new(r"C:\CAD\Fonts; D:\cad fonts ;;")),
                 vec![PathBuf::from(r"C:\CAD\Fonts"), PathBuf::from(r"D:\cad fonts")]
             );
         } else {
             assert_eq!(
-                shx_dirs_from_env(std::ffi::OsStr::new(" /a/fonts :/b;/c ;; ")),
+                split_shx_dirs(std::ffi::OsStr::new(" /a/fonts :/b;/c ;; ")),
                 vec![PathBuf::from("/a/fonts"), PathBuf::from("/b"), PathBuf::from("/c")]
             );
         }

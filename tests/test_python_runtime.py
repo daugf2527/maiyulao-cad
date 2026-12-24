@@ -114,3 +114,26 @@ if pid == 0:
 assert os.waitpid(pid, 0)[1] == 0
 """
     subprocess.run([sys.executable, "-c", code], timeout=10, check=True)
+
+
+@pytest.mark.parametrize("when", ["never", "before_import", "after_import"])
+def test_extension_injects_domain_lexicon_ablation(when):
+    """The kernel never reads the environment (#283); importing the extension must wire the switch up."""
+    switch = "MAIYULAO_DISABLE_DOMAIN_LEXICONS"
+    sample = Path(__file__).resolve().parent / "fixtures/public_dwgs/title_block-iso.dwg"
+    code = f"""
+import cadpeek, os, sys
+if sys.argv[2] == "after_import":
+    os.environ["{switch}"] = "1"
+result = cadpeek.inspect_cad(sys.argv[1])
+assert result["bbox"]
+print("title_block" if result.get("title_block") else "none")
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CADPEEK_", "MAIYULAO_"))}
+    if when == "before_import":
+        env[switch] = "1"
+    result = subprocess.run(
+        [sys.executable, "-c", code, sample, when],
+        env=env, check=True, capture_output=True, text=True, timeout=40,
+    )
+    assert result.stdout.strip() == ("title_block" if when == "never" else "none")

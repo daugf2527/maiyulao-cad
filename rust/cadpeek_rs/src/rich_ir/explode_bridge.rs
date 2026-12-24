@@ -222,11 +222,12 @@ pub fn export_document_glb_file(
     chord_tolerance: Option<f64>,
     close_gaps: Option<f64>,
 ) -> Result<GlbExportOutcome, String> {
+    let out_p = std::path::Path::new(out_path_str);
+    crate::writeback::refuse_source_overwrite(&[std::path::Path::new(path_str)], out_p)?;
     let cached = crate::load_cad_doc_cached(path_str)?;
     let exported = export_document_glb(&cached.doc, chord_tolerance, close_gaps);
     let error = empty_glb_error(&exported);
     if error.is_none() {
-        let out_p = std::path::Path::new(out_path_str);
         if let Some(parent) = out_p.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -273,6 +274,8 @@ pub fn extract_dwg_preview_file(
     path_str: &str,
     out_path_str: &str,
 ) -> Result<DwgPreviewOutcome, String> {
+    let out_p = std::path::Path::new(out_path_str);
+    crate::writeback::refuse_source_overwrite(&[std::path::Path::new(path_str)], out_p)?;
     let cached = crate::load_cad_doc_cached(path_str)?;
     let Some(ref preview) = cached.doc.preview else {
         return Err("NoEmbeddedPreview: drawing does not contain an embedded DWG thumbnail".to_string());
@@ -323,7 +326,6 @@ pub fn extract_dwg_preview_file(
             }
         }
     };
-    let out_p = std::path::Path::new(out_path_str);
     if let Some(parent) = out_p.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)

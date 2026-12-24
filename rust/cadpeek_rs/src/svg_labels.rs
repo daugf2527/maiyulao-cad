@@ -1875,6 +1875,7 @@ pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, Stri
         }
     }
     let path = Path::new(path_str);
+    crate::writeback::refuse_source_overwrite(&[path], Path::new(out_svg_path))?;
     let (doc, probe, _doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);

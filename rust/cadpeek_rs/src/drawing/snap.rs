@@ -38,6 +38,8 @@ pub(super) fn hit(a: Line, b: Line) -> Result<Option<P>, String> {
     }
 }
 
+const MAX_SNAP_DEPTH: usize = 64;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snap {
@@ -46,35 +48,72 @@ struct Snap {
     end: Option<String>,
     index: Option<usize>,
     parameter: Option<f64>,
-    near: Option<Point>,
-    base: Option<Point>,
+    near: Option<Value>,
+    base: Option<Value>,
     #[serde(default)]
     offset: Point,
 }
 
+struct SnapCtx<'a> {
+    doc: &'a CadDocument,
+    batch: &'a Batch,
+    depth: usize,
+}
+
+fn resolve_point_or_snap(
+    ctx: &SnapCtx<'_>,
+    value: Value,
+    label: &str,
+) -> Result<(Point, Option<Value>), String> {
+    match value {
+        Value::Array(_) => {
+            let pt: Point = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            Ok((pt, None))
+        }
+        Value::Object(_) => {
+            if ctx.depth >= MAX_SNAP_DEPTH {
+                return Err(format!(
+                    "SNAP_DEPTH_EXCEEDED: nested snap for {label} exceeds max depth {MAX_SNAP_DEPTH}"
+                ));
+            }
+            let nested: Snap = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            let mut sub_trace = json!({ "field": label });
+            let child = SnapCtx {
+                doc: ctx.doc,
+                batch: ctx.batch,
+                depth: ctx.depth + 1,
+            };
+            let pt = resolve(&child, nested, None, &mut sub_trace)?;
+            Ok((pt, Some(sub_trace)))
+        }
+        _ => Err(format!("expected [x, y] or snap expression for {label}")),
+    }
+}
+
+fn resolve_opt_point_or_snap(
+    ctx: &SnapCtx<'_>,
+    value: Option<Value>,
+    label: &str,
+    trace: &mut Value,
+) -> Result<Option<Point>, String> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    let (pt, sub_trace) = resolve_point_or_snap(ctx, v, label)?;
+    if let Some(sub) = sub_trace {
+        trace[format!("{label}_trace")] = sub;
+    }
+    Ok(Some(pt))
+}
+
 fn resolve(
-    doc: &CadDocument,
-    batch: &Batch,
+    ctx: &SnapCtx<'_>,
     s: Snap,
     from: Option<Point>,
     trace: &mut Value,
 ) -> Result<Point, String> {
-    let entity = |id: &str| batch.source(doc, id);
+    let entity = |id: &str| ctx.batch.source(ctx.doc, id);
     let at = |[x, y]: Point| P::new(x, y);
-    let endpoint = |a: P, b: P| match s.end.as_deref() {
-        Some("start") => Ok(a),
-        Some("end") => Ok(b),
-        None => match s
-            .near
-            .map(at)
-            .map(|p| p.distance(a).total_cmp(&p.distance(b)))
-        {
-            Some(std::cmp::Ordering::Less) => Ok(a),
-            Some(std::cmp::Ordering::Greater) => Ok(b),
-            _ => Err("AMBIGUOUS_SNAP: specify end=start/end or a unique near point"),
-        },
-        _ => Err("invalid endpoint selector"),
-    };
     let mode = s.snap.as_str();
     trace["snap"] = json!(mode);
     let mut sources = vec![];
@@ -94,13 +133,28 @@ fn resolve(
     {
         return Err("invalid selector for snap mode".into());
     }
+    let near = resolve_opt_point_or_snap(ctx, s.near, "near", trace)?;
+    let base_pt = resolve_opt_point_or_snap(ctx, s.base, "base", trace)?;
+    let endpoint = |a: P, b: P| match s.end.as_deref() {
+        Some("start") => Ok(a),
+        Some("end") => Ok(b),
+        None => match near
+            .map(at)
+            .map(|p| p.distance(a).total_cmp(&p.distance(b)))
+        {
+            Some(std::cmp::Ordering::Less) => Ok(a),
+            Some(std::cmp::Ordering::Greater) => Ok(b),
+            _ => Err("AMBIGUOUS_SNAP: specify end=start/end or a unique near point"),
+        },
+        _ => Err("invalid endpoint selector"),
+    };
     let p = if mode == "intersection" {
         let [a, b]: [String; 2] =
             serde_json::from_value(s.of).map_err(|_| "intersection needs two references")?;
         let (ea, eb) = (entity(&a)?, entity(&b)?);
         let (pa, pb) = (Path::new(ea)?, Path::new(eb)?);
         let hits = pa.hits(&pb)?;
-        let p = select(hits.iter().map(|hit| hit.point).collect(), s.near.map(at))?;
+        let p = select(hits.iter().map(|hit| hit.point).collect(), near.map(at))?;
         for hit in hits.iter().filter(|hit| hit.point == p) {
             source(ea, &pa, Some(hit.first));
             source(eb, &pb, Some(hit.second));
@@ -113,12 +167,12 @@ fn resolve(
         let mut param = None;
         let p = match mode {
             "nearest" => {
-                let (t, p) = path.nearest(at(s.near.ok_or("nearest requires near")?))?;
+                let (t, p) = path.nearest(at(near.ok_or("nearest requires near")?))?;
                 param = Some(t);
                 p
             }
             "tangent" | "perpendicular" => {
-                let base = at(s.base.or(from).ok_or("missing base")?);
+                let base = at(base_pt.or(from).ok_or("missing base")?);
                 let mut pts = vec![];
                 for (i, span) in spans.iter().enumerate() {
                     for p in span.feet(base, mode == "tangent")? {
@@ -127,7 +181,7 @@ fn resolve(
                 }
                 let p = select(
                     pts.iter().map(|(p, _)| *p).collect(),
-                    s.near.map(at).or((mode == "perpendicular").then_some(base)),
+                    near.map(at).or((mode == "perpendicular").then_some(base)),
                 )?;
                 for (_, t) in pts.into_iter().filter(|(q, _)| *q == p) {
                     source(e, &path, Some(t))
@@ -224,7 +278,12 @@ pub(super) fn points(
             if let Some(i) = index {
                 trace["index"] = json!(i)
             }
-            *v = json!(resolve(doc, batch, s, base, &mut trace)?);
+            let ctx = SnapCtx {
+                doc,
+                batch,
+                depth: 0,
+            };
+            *v = json!(resolve(&ctx, s, base, &mut trace)?);
             traces.push(trace);
         }
         Ok(())

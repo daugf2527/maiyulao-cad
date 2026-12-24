@@ -89,29 +89,44 @@ struct ExtentsCtx<'a> {
     decode: &'a DocDecodeCtx,
     layer_states: Option<&'a HashMap<String, cad_kernel::expander::LayerState>>,
     stack: Vec<String>,
-    memo: HashMap<String, BlockExtent>,
+    /// Whether layer "0" content of the block being walked is hidden: it takes the layer of
+    /// the enclosing insert, which may be off.
+    zero_hidden: bool,
+    /// Block extents by lowercase name, one map for each value of `zero_hidden`.
+    memo: [HashMap<String, BlockExtent>; 2],
 }
 
-fn entity_hidden_for_extents(
-    ent: &EntityType,
-    layer_states: &HashMap<String, cad_kernel::expander::LayerState>,
-    depth: usize,
-) -> bool {
-    if ent.common().invisible {
-        return true;
+impl<'a> ExtentsCtx<'a> {
+    fn new(
+        doc: &'a CadDocument,
+        decode: &'a DocDecodeCtx,
+        layer_states: Option<&'a HashMap<String, cad_kernel::expander::LayerState>>,
+    ) -> Self {
+        Self {
+            doc,
+            decode,
+            layer_states,
+            stack: Vec::new(),
+            zero_hidden: false,
+            memo: Default::default(),
+        }
     }
+}
+
+/// How the layer of `ent` affects it, as `(blocks_container, hides_leaf)`: a frozen layer hides
+/// an insert with everything in it, a layer that is off only what is drawn on it.
+fn layer_effect_for_extents(ent: &EntityType, ctx: &ExtentsCtx<'_>, depth: usize) -> (bool, bool) {
+    let Some(layer_states) = ctx.layer_states else {
+        return (false, false);
+    };
     let raw_ly = ent.common().layer.as_str();
-    let is_ins = cad_kernel::is_insert(ent);
     if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") {
-        return false;
+        // An insert on a frozen layer is never expanded, so nothing inherits one.
+        return (false, ctx.zero_hidden);
     }
     let key = if raw_ly.is_empty() { "0" } else { raw_ly }.to_ascii_lowercase();
-    layer_states.get(&key).is_some_and(|ls| {
-        if is_ins {
-            cad_kernel::expander::layer_blocks_container(ls)
-        } else {
-            !ls.visible
-        }
+    layer_states.get(&key).map_or((false, false), |ls| {
+        (cad_kernel::expander::layer_blocks_container(ls), !ls.visible)
     })
 }
 
@@ -142,7 +157,8 @@ fn get_or_compute_block_extent(
     ctx: &mut ExtentsCtx<'_>,
     depth: usize,
 ) -> Result<BlockExtent, String> {
-    if let Some(&cached) = ctx.memo.get(b_low) {
+    let variant = usize::from(ctx.zero_hidden);
+    if let Some(&cached) = ctx.memo[variant].get(b_low) {
         return Ok(cached);
     }
     let mut local = BlockExtent::default();
@@ -150,8 +166,8 @@ fn get_or_compute_block_extent(
     let res = walk_extents_recursive(&br.entity_handles, &Mat4::IDENTITY, ctx, &mut local, depth + 1);
     ctx.stack.pop();
     res?;
-    if ctx.memo.len() < EXTENTS_MAX_MEMO_ENTRIES {
-        ctx.memo.insert(b_low.to_owned(), local);
+    if ctx.memo[variant].len() < EXTENTS_MAX_MEMO_ENTRIES {
+        ctx.memo[variant].insert(b_low.to_owned(), local);
     }
     Ok(local)
 }
@@ -230,14 +246,21 @@ fn visit_extent_entity(
     acc: &mut BlockExtent,
     depth: usize,
 ) -> Result<(), String> {
-    if ctx
-        .layer_states
-        .is_some_and(|ls| entity_hidden_for_extents(ent, ls, depth))
-    {
+    if ctx.layer_states.is_some() && ent.common().invisible {
         return Ok(());
     }
+    let (blocks_container, hides_leaf) = layer_effect_for_extents(ent, ctx, depth);
     if let Some(ins) = cad_kernel::as_insert(ent) {
-        return expand_insert_extents(ins, world, ctx, acc, depth);
+        if blocks_container {
+            return Ok(());
+        }
+        let outer = std::mem::replace(&mut ctx.zero_hidden, hides_leaf);
+        let res = expand_insert_extents(ins, world, ctx, acc, depth);
+        ctx.zero_hidden = outer;
+        return res;
+    }
+    if hides_leaf {
+        return Ok(());
     }
     let is_identity = depth == 0 || is_planar_identity(world);
     acc.visited = acc.visited.saturating_add(1);
@@ -282,13 +305,7 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
     };
     let decode = DocDecodeCtx::from_doc(doc, None);
     let t0 = std::time::Instant::now();
-    let mut ctx = ExtentsCtx {
-        doc,
-        decode: &decode,
-        layer_states: None,
-        stack: Vec::new(),
-        memo: HashMap::new(),
-    };
+    let mut ctx = ExtentsCtx::new(doc, &decode, None);
     let mut acc = BlockExtent::default();
     walk_extents_recursive(&ms.entity_handles, &Mat4::IDENTITY, &mut ctx, &mut acc, 0)?;
     if !acc.any_entity {
@@ -304,7 +321,7 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
             "draw.extents.fast",
             json!({
                 "visited": acc.visited,
-                "cached_blocks": ctx.memo.len(),
+                "cached_blocks": ctx.memo.iter().map(HashMap::len).sum::<usize>(),
                 "any_non_point": acc.any_non_point,
                 "bbox": [x0, y0, x1, y1],
                 "elapsed_us": t0.elapsed().as_micros() as u64,
@@ -322,13 +339,7 @@ pub(crate) fn fast_visible_layout_extents(
     layer_states: &HashMap<String, cad_kernel::expander::LayerState>,
 ) -> Result<[f64; 4], String> {
     let decode = DocDecodeCtx::from_doc(doc, None);
-    let mut ctx = ExtentsCtx {
-        doc,
-        decode: &decode,
-        layer_states: Some(layer_states),
-        stack: Vec::new(),
-        memo: HashMap::new(),
-    };
+    let mut ctx = ExtentsCtx::new(doc, &decode, Some(layer_states));
     let mut acc = BlockExtent::default();
     for &ent in top_ents {
         if acc.visited % 2048 == 0 {
@@ -975,13 +986,7 @@ impl NativeDrawingBuilder {
                 let Some(ins) = cad_kernel::as_insert(other) else {
                     return;
                 };
-                let mut ctx = ExtentsCtx {
-                    doc: &self.doc,
-                    decode: &self.decode_ctx,
-                    layer_states: None,
-                    stack: Vec::new(),
-                    memo: HashMap::new(),
-                };
+                let mut ctx = ExtentsCtx::new(&self.doc, &self.decode_ctx, None);
                 let mut acc = BlockExtent::default();
                 if expand_insert_extents(ins, &Mat4::IDENTITY, &mut ctx, &mut acc, 0).is_ok() {
                     if let Some(b) = acc.bbox {

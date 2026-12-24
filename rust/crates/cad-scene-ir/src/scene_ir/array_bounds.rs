@@ -242,7 +242,8 @@ pub(super) fn points(
     // Reject extreme inputs rather than prune away invalid-metric diagnostics.
     let scale = ins.x_scale().abs().max(ins.y_scale().abs())
         * (parent.0[0].abs() + parent.0[1].abs()).max(parent.0[4].abs() + parent.0[5].abs());
-    if !(env.magnitude * scale < crate::MAX_SAFE_COORD / 32768.) {
+    let prod = env.magnitude * scale;
+    if prod.is_nan() || prod >= crate::MAX_SAFE_COORD / 32768. {
         return None;
     }
     Some(env.corners().to_vec())

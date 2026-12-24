@@ -234,8 +234,12 @@ async function runAsync(args, opts = {}) {
     } catch (error) {
       if (stdout) {
         // No child pipe exists yet, but the admitted job owns this destination.
-        async function* failedStartup() { throw error; }
-        await pipeline(failedStartup(), stdout).catch(() => {});
+        const failedStartup = new Readable({
+          read() {
+            this.destroy(error);
+          },
+        });
+        await pipeline(failedStartup, stdout).catch(() => {});
       }
       throw error;
     }

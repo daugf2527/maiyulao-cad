@@ -9,7 +9,7 @@
 //!    `native_tables` bounding boxes, `CENTER`/`DASHDOT` linetypes, parallel wall pairs, and
 //!    door swing arcs operate with ZERO lexicons even when `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
 //! 4. **Tier 4 (Ablatable Default Lexicons)** — Multilingual fallback keywords gated strictly
-//!    by `!cad_kernel::domain_lexicons_disabled()` with `rule_telemetry::record_hit` instrumentation.
+//!    by `!crate::domain_lexicons_disabled()` with `rule_telemetry::record_hit` instrumentation.
 
 use crate::domains::aec::AxisGrid;
 use cad_plugin_api::{
@@ -48,7 +48,7 @@ pub fn effective_symbol_takeoff_rules(pack: Option<&RulePack>) -> SymbolTakeoffR
 
 /// Built-in default multilingual room-area & capacity schedule schema (Tier 4, ablatable).
 pub fn default_schedule_schemas() -> Vec<ScheduleSchemaRule> {
-    if cad_kernel::domain_lexicons_disabled() {
+    if crate::domain_lexicons_disabled() {
         return Vec::new();
     }
     vec![ScheduleSchemaRule {
@@ -134,7 +134,7 @@ pub fn effective_schedule_schemas(pack: Option<&RulePack>) -> Vec<ScheduleSchema
 
 /// Built-in default seat/chair block counting rule (Tier 4, ablatable).
 pub fn default_seat_counting_rules() -> Vec<CountingRule> {
-    if cad_kernel::domain_lexicons_disabled() {
+    if crate::domain_lexicons_disabled() {
         return Vec::new();
     }
     vec![CountingRule {
@@ -278,7 +278,7 @@ pub fn is_segment_in_excluded_box(a: [f64; 2], b: [f64; 2], boxes: &[[f64; 4]]) 
 
 /// Tier-4 ablatable opening-name classifier (layer or block name).
 pub fn is_opening_name_lexicon(name: &str) -> bool {
-    if cad_kernel::domain_lexicons_disabled() {
+    if crate::domain_lexicons_disabled() {
         return false;
     }
     if name.contains('门') || name.contains('窗') {
@@ -326,7 +326,7 @@ pub fn is_opening_name_lexicon(name: &str) -> bool {
 }
 
 fn is_explicit_wall_layer_lexicon(layer: &str) -> bool {
-    if cad_kernel::domain_lexicons_disabled() {
+    if crate::domain_lexicons_disabled() {
         return false;
     }
     let up = layer.to_ascii_uppercase();
@@ -338,7 +338,7 @@ fn is_explicit_wall_layer_lexicon(layer: &str) -> bool {
 }
 
 fn is_column_or_shaft_layer_lexicon(layer: &str) -> bool {
-    if cad_kernel::domain_lexicons_disabled() {
+    if crate::domain_lexicons_disabled() {
         return false;
     }
     let up = layer.to_ascii_uppercase();
@@ -356,7 +356,7 @@ fn is_column_or_shaft_layer_lexicon(layer: &str) -> bool {
 }
 
 fn is_non_wall_layer_lexicon(layer: &str) -> bool {
-    if cad_kernel::domain_lexicons_disabled() {
+    if crate::domain_lexicons_disabled() {
         return false;
     }
     let up = layer.to_ascii_uppercase();

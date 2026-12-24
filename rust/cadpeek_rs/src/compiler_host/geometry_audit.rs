@@ -5,6 +5,8 @@
 use crate::decode_ctx::DocDecodeCtx;
 use crate::scene_ir::{NormalizedScene, SceneEntity};
 use acadrust::{CadDocument, EntityType};
+use rstar::primitives::GeomWithData;
+use rstar::{RTree, AABB};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -332,7 +334,6 @@ pub(super) fn find_duplicate_segments(
 
     struct Cluster {
         layer: String,
-        layer_low: String,
         p1: [f64; 2],
         p2: [f64; 2],
         length: f64,
@@ -340,31 +341,56 @@ pub(super) fn find_duplicate_segments(
     }
 
     let mut clusters: Vec<Cluster> = Vec::new();
+    let mut layer_trees: HashMap<String, RTree<GeomWithData<[f64; 4], usize>>> = HashMap::new();
+    let mut layer_low = String::new();
+    let clamp_lo = |v: f64| (v - tol).max(-f64::MAX);
+    let clamp_hi = |v: f64| (v + tol).min(f64::MAX);
+
     for s in segs {
         let (p1, p2) = canonical_pair(s);
-        let layer_low = s.layer.to_ascii_lowercase();
-        let mut matched = false;
-        for c in &mut clusters {
-            if c.layer_low != layer_low {
+        layer_low.clear();
+        layer_low.push_str(&s.layer);
+        layer_low.make_ascii_lowercase();
+        let envelope = AABB::from_corners(
+            [clamp_lo(p1[0]), clamp_lo(p1[1]), clamp_lo(p2[0]), clamp_lo(p2[1])],
+            [clamp_hi(p1[0]), clamp_hi(p1[1]), clamp_hi(p2[0]), clamp_hi(p2[1])],
+        );
+        let tree = match layer_trees.get_mut(&layer_low) {
+            Some(existing) => existing,
+            None => layer_trees.entry(layer_low.clone()).or_default(),
+        };
+        let mut best: Option<usize> = None;
+        for entry in tree.locate_in_envelope_intersecting(envelope) {
+            let c_idx = entry.data;
+            if best.is_some_and(|b| c_idx >= b) {
+                continue;
+            }
+            let c = &clusters[c_idx];
+            if (c.p1[0] - p1[0]).abs() > tol
+                || (c.p1[1] - p1[1]).abs() > tol
+                || (c.p2[0] - p2[0]).abs() > tol
+                || (c.p2[1] - p2[1]).abs() > tol
+            {
                 continue;
             }
             let d1 = (c.p1[0] - p1[0]).hypot(c.p1[1] - p1[1]);
             let d2 = (c.p2[0] - p2[0]).hypot(c.p2[1] - p2[1]);
             if d1 <= tol && d2 <= tol {
-                c.handles.push(s.handle.clone());
-                matched = true;
-                break;
+                best = Some(c_idx);
             }
         }
-        if !matched {
+        if let Some(c_idx) = best {
+            clusters[c_idx].handles.push(s.handle.clone());
+        } else {
+            let c_idx = clusters.len();
             clusters.push(Cluster {
                 layer: s.layer.clone(),
-                layer_low,
                 p1,
                 p2,
                 length: s.length,
                 handles: vec![s.handle.clone()],
             });
+            tree.insert(GeomWithData::new([p1[0], p1[1], p2[0], p2[1]], c_idx));
         }
     }
 
@@ -628,4 +654,117 @@ pub(super) fn verify_protected_geometry(
         "layers": layers,
         "handles": handles,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_force_duplicate_segments(segs: &[FlatSegment], tol: f64) -> Vec<Value> {
+        let mut clusters: Vec<(String, String, [f64; 2], [f64; 2], f64, Vec<String>)> = Vec::new();
+        for s in segs {
+            let (p1, p2) = canonical_pair(s);
+            let layer_low = s.layer.to_ascii_lowercase();
+            let mut matched = false;
+            for c in &mut clusters {
+                if c.1 != layer_low {
+                    continue;
+                }
+                let d1 = (c.2[0] - p1[0]).hypot(c.2[1] - p1[1]);
+                let d2 = (c.3[0] - p2[0]).hypot(c.3[1] - p2[1]);
+                if d1 <= tol && d2 <= tol {
+                    c.5.push(s.handle.clone());
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                clusters.push((s.layer.clone(), layer_low, p1, p2, s.length, vec![s.handle.clone()]));
+            }
+        }
+        clusters
+            .into_iter()
+            .filter(|c| c.5.len() >= 2)
+            .map(|c| {
+                json!({
+                    "layer": c.0,
+                    "p1": c.2,
+                    "p2": c.3,
+                    "length": c.4,
+                    "count": c.5.len(),
+                    "handles": c.5,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn duplicate_segments_rtree_matches_reference_order_and_handles_adversarial_cases() {
+        let mut segs = Vec::new();
+        let make = |id: usize, layer: &str, x1: f64, y1: f64, x2: f64, y2: f64| FlatSegment {
+            handle: format!("{id:X}"),
+            layer: layer.to_owned(),
+            x1,
+            y1,
+            x2,
+            y2,
+            length: (x2 - x1).hypot(y2 - y1),
+        };
+        // Case-insensitive layers, reversed endpoints, jitter inside/outside tol=0.5,
+        // and greedy seed tiebreak where seg 2 matches seed 0 before seed 1.
+        segs.push(make(1, "Wall", 0.0, 0.0, 100.0, 0.0));
+        segs.push(make(2, "WALL", 0.4, 0.0, 100.4, 0.0)); // within 0.5 of seed 1
+        segs.push(make(3, "wall", 100.6, 0.0, 0.6, 0.0)); // reversed, outside seed 1, inside seed 2? No, matches new seed!
+        segs.push(make(4, "Wall", 0.0, 0.0, 100.0, 0.0));
+        segs.push(make(5, "Other", 0.0, 0.0, 100.0, 0.0));
+        segs.push(make(6, "Other", 100.0, 0.0, 0.0, 0.0));
+        // Add radial fan sharing origin (0, 0) + slight jitter within tol.
+        for k in 0..120 {
+            let ang = (k as f64) * 0.05;
+            segs.push(make(100 + k, "Fan", 0.0, 0.0, ang.cos() * 50.0, ang.sin() * 50.0));
+        }
+        // Corner of L-inf box (dx=0.45, dy=0.45 => hypot=0.636 > tol=0.5) must NOT match.
+        segs.push(make(300, "Wall", 0.45, 0.45, 100.0, 0.0));
+
+        assert_eq!(
+            find_duplicate_segments(&segs, Some(0.5), None),
+            brute_force_duplicate_segments(&segs, 0.5)
+        );
+        // Huge tolerance must not overflow AABB corners.
+        let huge = find_duplicate_segments(&segs, Some(f64::MAX / 2.0), None);
+        assert_eq!(huge, brute_force_duplicate_segments(&segs, f64::MAX / 2.0));
+    }
+
+    #[test]
+    fn duplicate_segments_rtree_handles_10k_jittered_stack_and_distinct_grid() {
+        let mut segs = Vec::with_capacity(12_000);
+        for i in 0..5_000 {
+            let eps = ((i % 7) as f64) * 0.01;
+            segs.push(FlatSegment {
+                handle: format!("S{i}"),
+                layer: "DUP".to_owned(),
+                x1: eps,
+                y1: 0.0,
+                x2: 100.0 + eps,
+                y2: 0.0,
+                length: 100.0,
+            });
+        }
+        for i in 0..5_000 {
+            let x = (i % 100) as f64 * 10.0;
+            let y = (i / 100) as f64 * 10.0;
+            segs.push(FlatSegment {
+                handle: format!("G{i}"),
+                layer: "GRID".to_owned(),
+                x1: x,
+                y1: y,
+                x2: x,
+                y2: y + 8.0,
+                length: 8.0,
+            });
+        }
+        let out = find_duplicate_segments(&segs, Some(0.5), None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["count"], json!(5_000));
+    }
 }

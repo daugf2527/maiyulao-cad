@@ -327,6 +327,7 @@ struct PdfVectorCollector<'b> {
     truncated_entities: bool,
     curve_mode: PdfCurveMode,
     font_cap_ratios: HashMap<u128, f64>,
+    font_gid_to_unicode: HashMap<u128, HashMap<u32, char>>,
 }
 
 impl<'b> PdfVectorCollector<'b> {
@@ -374,6 +375,7 @@ impl<'b> PdfVectorCollector<'b> {
             truncated_entities: false,
             curve_mode: PdfCurveMode::Native,
             font_cap_ratios: HashMap::new(),
+            font_gid_to_unicode: HashMap::new(),
         }
     }
 
@@ -522,6 +524,37 @@ impl<'b> PdfVectorCollector<'b> {
         Some((rgb, eff_alpha))
     }
 
+    fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> String {
+        match g.as_unicode() {
+            Some(BfString::Char(c)) => return c.to_string(),
+            Some(BfString::String(s)) => return s,
+            None => {}
+        }
+        // When a PDF omits CID entries from `/ToUnicode`, fall back to the embedded
+        // font's own non-symbol Unicode `cmap` keyed by the resolved glyph ID before
+        // resorting to raw ASCII byte codes (which misread e.g. GID 0x28 as '(' instead of 'E').
+        if let Glyph::Outline(og) = g {
+            let gid = og.glyph_id();
+            if gid != hayro_interpret::font::GlyphId::NOTDEF {
+                if let Some(fd) = og.font_data() {
+                    let map = self
+                        .font_gid_to_unicode
+                        .entry(fd.cache_key)
+                        .or_insert_with(|| build_gid_to_unicode_map((*fd.data).as_ref()));
+                    if let Some(&ch) = map.get(&gid.to_u32()) {
+                        return ch.to_string();
+                    }
+                }
+            }
+        }
+        let cc = g.char_code();
+        if (0x20..=0x7E).contains(&cc) {
+            char::from_u32(cc).map(|c| c.to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    }
+
     /// True when any opaque `SolidHatch` emitted strictly after `prev_seq` intersects `bb`.
     fn is_occluded_since(&self, prev_seq: usize, bb: Option<Rect>) -> bool {
         let Some(bb) = bb else {
@@ -565,6 +598,42 @@ fn raw_geom_bbox(geom: &RawGeom) -> Option<Rect> {
 }
 
 /// Count paper-space sub-segments whose physical length sits in the CAD lettering stroke band.
+fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
+    use skrifa::MetadataProvider;
+    use std::collections::hash_map::Entry;
+    let Ok(font) = skrifa::FontRef::from_index(bytes, 0) else {
+        return HashMap::new();
+    };
+    let charmap = font.charmap();
+    if !charmap.has_map() || charmap.is_symbol() {
+        return HashMap::new();
+    }
+    let mut out: HashMap<u32, char> = HashMap::new();
+    for (cp, gid) in charmap.mappings() {
+        let gid_u32 = gid.to_u32();
+        if gid_u32 == 0 {
+            continue;
+        }
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
+        if ch.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+            continue;
+        }
+        match out.entry(gid_u32) {
+            Entry::Vacant(e) => {
+                e.insert(ch);
+            }
+            Entry::Occupied(mut e) => {
+                if ch < *e.get() {
+                    *e.get_mut() = ch;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
     match geom {
         RawGeom::Line { p0, p1 } => {
@@ -1220,18 +1289,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
         let clip = self.current_clip();
 
         for g in glyph_run.glyphs() {
-            let text_str = match g.as_unicode() {
-                Some(BfString::Char(c)) => c.to_string(),
-                Some(BfString::String(s)) => s,
-                None => {
-                    let cc = g.char_code();
-                    if (0x20..=0x7E).contains(&cc) {
-                        char::from_u32(cc).map(|c| c.to_string()).unwrap_or_default()
-                    } else {
-                        String::new()
-                    }
-                }
-            };
+            let text_str = self.resolve_glyph_text(g);
             if text_str.is_empty() || text_str.chars().all(|c| c.is_control()) {
                 continue;
             }
@@ -3288,5 +3346,56 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert!(!texts.contains_key("HIDDEN_VIS"), "visible alpha=0 text must be dropped");
         assert_eq!(texts.get("SHX_3TR"), Some(&acadrust::types::Transparency::ByLayer), "3 Tr searchable text must survive");
         assert_eq!(line_tr, vec![acadrust::types::Transparency::Explicit(204)], "alpha=0 line dropped, /CA 0.2 kept");
+    }
+
+    #[test]
+    fn build_gid_to_unicode_map_handles_valid_symbol_and_invalid_fonts() {
+        // Minimal sfnt with a single Windows Unicode BMP cmap format-4 table mapping:
+        // 'E' (0x0045) -> GID 0x0028, 'P' (0x0050) -> GID 0x0033, '云' (0x4E91) -> GID 0x04C1.
+        let build_sfnt = |enc_id: u16| -> Vec<u8> {
+            let starts: [u16; 4] = [0x0045, 0x0050, 0x4E91, 0xFFFF];
+            let ends: [u16; 4] = [0x0045, 0x0050, 0x4E91, 0xFFFF];
+            let deltas: [i16; 4] = [
+                (0x0028i32 - 0x0045i32) as i16,
+                (0x0033i32 - 0x0050i32) as i16,
+                (0x04C1i32 - 0x4E91i32) as i16,
+                1,
+            ];
+            let mut f4 = Vec::new();
+            let seg_count = starts.len() as u16;
+            let len = 16 + seg_count * 8;
+            for v in [4u16, len, 0, seg_count * 2, 8, 2, 0] {
+                f4.extend_from_slice(&v.to_be_bytes());
+            }
+            for v in ends { f4.extend_from_slice(&v.to_be_bytes()); }
+            f4.extend_from_slice(&0u16.to_be_bytes());
+            for v in starts { f4.extend_from_slice(&v.to_be_bytes()); }
+            for v in deltas { f4.extend_from_slice(&v.to_be_bytes()); }
+            for _ in 0..seg_count { f4.extend_from_slice(&0u16.to_be_bytes()); }
+
+            let mut cmap = Vec::new();
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+            cmap.extend_from_slice(&1u16.to_be_bytes());
+            cmap.extend_from_slice(&3u16.to_be_bytes()); // Windows
+            cmap.extend_from_slice(&enc_id.to_be_bytes());
+            cmap.extend_from_slice(&12u32.to_be_bytes());
+            cmap.extend_from_slice(&f4);
+
+            let mut sfnt = Vec::new();
+            sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            for v in [1u16, 16, 0, 0] { sfnt.extend_from_slice(&v.to_be_bytes()); }
+            sfnt.extend_from_slice(b"cmap");
+            sfnt.extend_from_slice(&0u32.to_be_bytes());
+            sfnt.extend_from_slice(&28u32.to_be_bytes());
+            sfnt.extend_from_slice(&(cmap.len() as u32).to_be_bytes());
+            sfnt.extend_from_slice(&cmap);
+            sfnt
+        };
+        let unicode_map = build_gid_to_unicode_map(&build_sfnt(1));
+        assert_eq!(unicode_map.get(&0x0028), Some(&'E'));
+        assert_eq!(unicode_map.get(&0x0033), Some(&'P'));
+        assert_eq!(unicode_map.get(&0x04C1), Some(&'云'));
+        assert!(build_gid_to_unicode_map(&build_sfnt(0)).is_empty(), "symbol cmap must be rejected");
+        assert!(build_gid_to_unicode_map(b"not-a-font").is_empty());
     }
 }

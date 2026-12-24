@@ -2056,6 +2056,7 @@ fn with_request_scope<T>(
 /// Scope an in-memory per-layout unrotated `NormalizedScene` cache to the live borrow of `doc`.
 /// Ensures `inspect_with_rows` builds at most one unrotated `NormalizedScene` per layout even
 /// outside `with_request_snapshot` (e.g. `with_request_version` or standalone unit tests).
+/// ACIS expansions of `doc` are shared for the same time ([`crate::explode::expand_shared`]).
 pub fn with_doc_scene_scope<T>(doc: &CadDocument, run: impl FnOnce() -> T) -> T {
     let doc_ptr = std::ptr::from_ref(doc) as usize;
     let already_active = ACTIVE_DOC_SCENES
@@ -2070,7 +2071,7 @@ pub fn with_doc_scene_scope<T>(doc: &CadDocument, run: impl FnOnce() -> T) -> T 
         }
     }
     let _restore = Restore(ACTIVE_DOC_SCENES.replace(Some((doc_ptr, HashMap::new()))));
-    run()
+    crate::explode::with_shared_expansions(doc, run)
 }
 
 /// Record the document identity derived for `path_str` in the current request. The slot

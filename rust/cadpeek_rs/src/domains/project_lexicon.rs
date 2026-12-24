@@ -14,7 +14,7 @@
 //! - plan door / window tags
 //!
 //! Ablation is decided once at the sidecar registry boundary
-//! (`cad_kernel::domain_lexicons_disabled()`); nothing in this module reads the environment.
+//! (`crate::domain_lexicons_disabled()`); nothing in this module reads the environment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -24,6 +24,9 @@ use cad_sidecar::project_graph::{
     ScheduleDefinition, SheetFacts, SheetText,
 };
 use regex::Regex;
+
+// Token patterns below use the ASCII boundary `(?-u:\b)`: under Unicode rules CJK ideographs are
+// word characters, so `\b` never matches between them and a token (`采用C35混凝土`, `比例1:100`).
 
 /// The hook bundle mapping each project-graph lexicon to its implementation in this module.
 pub fn project_lexicon_hooks() -> cad_sidecar::project_graph::ProjectLexiconHooks {
@@ -61,7 +64,7 @@ fn extract_title_metadata(
             .expect("valid regex")
     });
     let re_scale = RE_SCALE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:比\s*例|SCALE)\s*[:：=]?\s*\b(1\s*:\s*\d+(?:\.\d+)?|\d+\s*:\s*1)\b")
+        Regex::new(r"(?i)^(?:比\s*例|SCALE)\s*[:：=]?\s*(?-u:\b)(1\s*:\s*\d+(?:\.\d+)?|\d+\s*:\s*1)(?-u:\b)")
             .expect("valid regex")
     });
 
@@ -219,10 +222,10 @@ fn extract_global_params(sh: &SheetFacts<'_>) -> Vec<GlobalDesignParam> {
     static RE_TOL: OnceLock<Regex> = OnceLock::new();
 
     let re_concrete = RE_CONCRETE.get_or_init(|| {
-        Regex::new(r"\b(C(?:15|20|25|30|35|40|45|50|55|60|65|70|75|80))\b").expect("valid regex")
+        Regex::new(r"(?-u:\b)(C(?:15|20|25|30|35|40|45|50|55|60|65|70|75|80))(?-u:\b)").expect("valid regex")
     });
     let re_rebar = RE_REBAR.get_or_init(|| {
-        Regex::new(r"\b(HPB300|HRB335|HRB400E?|HRB500E?|CRB550|CRB600H)\b").expect("valid regex")
+        Regex::new(r"(?-u:\b)(HPB300|HRB335|HRB400E?|HRB500E?|CRB550|CRB600H)(?-u:\b)").expect("valid regex")
     });
     let re_seismic_zh = RE_SEISMIC_ZH.get_or_init(|| {
         Regex::new(r"抗震等级[：:\s为]*([特一二三四]级)").expect("valid regex")
@@ -232,7 +235,7 @@ fn extract_global_params(sh: &SheetFacts<'_>) -> Vec<GlobalDesignParam> {
             .expect("valid regex")
     });
     let re_tol = RE_TOL.get_or_init(|| {
-        Regex::new(r"(?i)\b(GB/T\s*1804-[fmcv]|ISO\s*2768-[fmcv][HKL]?)\b").expect("valid regex")
+        Regex::new(r"(?i)(?-u:\b)(GB/T\s*1804-[fmcv]|ISO\s*2768-[fmcv][HKL]?)(?-u:\b)").expect("valid regex")
     });
 
     let is_notes_sheet = sh.role == "general_notes";
@@ -391,16 +394,16 @@ fn extract_schedule_definitions(sh: &SheetFacts<'_>) -> Vec<ScheduleDefinition> 
         Regex::new(r"^(FM|M|C|GM|LM|ML|MC|D-|W-)(\d{2,4}[A-Za-z]?)$").expect("valid regex")
     });
     let re_eq = RE_EQUIP_TAG.get_or_init(|| {
-        Regex::new(r"\b(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)\b").expect("valid regex")
+        Regex::new(r"(?-u:\b)(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)(?-u:\b)").expect("valid regex")
     });
     let re_dim = RE_DIM_PAIR.get_or_init(|| {
-        Regex::new(r"\b(\d{3,4})\s*[xX×*]\s*(\d{3,4})\b").expect("valid regex")
+        Regex::new(r"(?-u:\b)(\d{3,4})\s*[xX×*]\s*(\d{3,4})(?-u:\b)").expect("valid regex")
     });
     let re_fire = RE_FIRE.get_or_init(|| {
         Regex::new(r"(甲级|乙级|丙级|\d+(?:\.\d+)?\s*(?:HR|H|MIN))").expect("valid regex")
     });
     let re_rating = RE_RATING.get_or_init(|| {
-        Regex::new(r"(?i)\b(\d+(?:\.\d+)?\s*(?:kVA|kW|MVA|MW|A|kV|V|m3/h|kPa|HP|RT|DN\d+))\b")
+        Regex::new(r"(?i)(?-u:\b)(\d+(?:\.\d+)?\s*(?:kVA|kW|MVA|MW|A|kV|V|m3/h|kPa|HP|RT|DN\d+))(?-u:\b)")
             .expect("valid regex")
     });
     let re_qty_lbl = RE_QTY_LABELED.get_or_init(|| {
@@ -563,7 +566,7 @@ fn extract_equipment_mentions(sh: &SheetFacts<'_>) -> Vec<EquipmentMention> {
     let mut out = Vec::new();
     static RE_EQ_SPEC: OnceLock<Regex> = OnceLock::new();
     let re = RE_EQ_SPEC.get_or_init(|| {
-        Regex::new(r"(?i)\b(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)\b[^0-9A-Za-z\n]{0,12}(\d+(?:\.\d+)?\s*(?:kVA|kW|MVA|MW|kV|A|HP|RT|m3/h|kPa))")
+        Regex::new(r"(?i)(?-u:\b)(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)(?-u:\b)[^0-9A-Za-z\n]{0,12}(\d+(?:\.\d+)?\s*(?:kVA|kW|MVA|MW|kV|A|HP|RT|m3/h|kPa))")
             .expect("valid regex")
     });
     let is_sched = sh.role == "schedule";
@@ -713,7 +716,7 @@ fn collect_defined_detail_labels(sh: &SheetFacts<'_>) -> BTreeSet<String> {
 fn extract_plan_door_window_tags(sh: &SheetFacts<'_>) -> Vec<String> {
     static RE_TAG: OnceLock<Regex> = OnceLock::new();
     let re_tag = RE_TAG.get_or_init(|| {
-        Regex::new(r"\b(FM\d{4}[A-Za-z]?|M\d{4}[A-Za-z]?|C\d{4}[A-Za-z]?|GM\d{4}[A-Za-z]?|D-\d{2,4}[A-Za-z]?|W-\d{2,4}[A-Za-z]?)\b")
+        Regex::new(r"(?-u:\b)(FM\d{4}[A-Za-z]?|M\d{4}[A-Za-z]?|C\d{4}[A-Za-z]?|GM\d{4}[A-Za-z]?|D-\d{2,4}[A-Za-z]?|W-\d{2,4}[A-Za-z]?)(?-u:\b)")
             .expect("valid regex")
     });
     let mut tags = Vec::new();

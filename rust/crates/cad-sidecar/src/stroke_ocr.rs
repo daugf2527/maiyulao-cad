@@ -90,7 +90,6 @@ pub struct RecoveredVirtualText {
 /// Errors produced by [`StrokeOcrSidecarClient`].
 #[derive(Debug)]
 pub enum StrokeOcrError {
-    NotConfigured(String),
     Io(std::io::Error),
     Timeout(Duration),
     Protocol(String),
@@ -100,7 +99,6 @@ pub enum StrokeOcrError {
 impl fmt::Display for StrokeOcrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotConfigured(msg) => write!(f, "OCR sidecar not configured: {msg}"),
             Self::Io(e) => write!(f, "OCR sidecar I/O error: {e}"),
             Self::Timeout(d) => write!(f, "OCR sidecar timed out after {:?}", d),
             Self::Protocol(msg) => write!(f, "OCR sidecar protocol error: {msg}"),
@@ -550,22 +548,6 @@ impl StrokeOcrSidecarClient {
             args,
             timeout,
         }
-    }
-
-    /// Construct a client from the `CADPEEK_OCR_SIDECAR` environment variable.
-    pub fn from_env(timeout: Duration) -> Result<Self, StrokeOcrError> {
-        let raw = std::env::var("CADPEEK_OCR_SIDECAR").map_err(|_| {
-            StrokeOcrError::NotConfigured(
-                "environment variable CADPEEK_OCR_SIDECAR is not set".to_string(),
-            )
-        })?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(StrokeOcrError::NotConfigured(
-                "CADPEEK_OCR_SIDECAR is empty".to_string(),
-            ));
-        }
-        Ok(Self::new(PathBuf::from(trimmed), Vec::new(), timeout))
     }
 
     /// Dispatch candidate ROIs over JSON-RPC stdio (`{"method":"ocr_rois","rois":[...]}`)

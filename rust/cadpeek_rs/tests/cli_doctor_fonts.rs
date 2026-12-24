@@ -115,6 +115,24 @@ fn doctor_json_reports_cadpeek_shx_dir_entries() {
     assert!(!absent.exists(), "doctor created the missing SHX directory");
 }
 
+/// 主名 MAIYULAO_SHX_DIR 优先于旧名 CADPEEK_SHX_DIR：env_var、env_value 与目录来源都取主名，旧名的目录不再搜索。
+#[test]
+fn doctor_json_prefers_maiyulao_shx_dir() {
+    let tmp = hermetic_tempdir();
+    let (new, old) = (tmp.path().join("new"), tmp.path().join("old"));
+    let env = [
+        ("MAIYULAO_SHX_DIR", new.to_str().expect("utf-8 path")),
+        ("CADPEEK_SHX_DIR", old.to_str().expect("utf-8 path")),
+    ];
+    let doctor = run_json(tmp.path(), &["doctor", "--json"], &env);
+    let shx = &doctor["fonts"]["shx"];
+    assert_eq!(shx["env_var"], "MAIYULAO_SHX_DIR");
+    assert_eq!(shx["env_value"], env[0].1);
+    let dirs = shx["search_dirs"].as_array().expect("search_dirs array");
+    assert_eq!((&dirs[0]["path"], &dirs[0]["source"]), (&env[0].1.into(), &"MAIYULAO_SHX_DIR".into()));
+    assert!(dirs[1..].iter().all(|d| d["source"] == "default"));
+}
+
 /// MAIYULAO_CAD_FONT 指向一个存在的字体文件时，fonts.ttf 报告该文件且来源为 env:MAIYULAO_CAD_FONT。
 /// 用系统里任意一个已知路径的字体；本机没有任何候选字体时跳过。
 #[test]

@@ -442,7 +442,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
             {
                 let dt = dxftype_name(e);
                 *self.accum.has_3d.entry(dt.to_string()).or_insert(0) += 1;
-                if crate::rich_ir::explode_bridge::explode_acis_or_mline(e).is_empty() {
+                if cad_scene_ir::explode::expand_shared(e).items.is_empty() {
                     self.accum.unexploded_acis_count += 1;
                 }
             }

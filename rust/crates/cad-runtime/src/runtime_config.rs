@@ -49,7 +49,7 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_WORKING_SET_MB", legacy_alias: Some("CADPEEK_WORKING_SET_MB"), description: "Process working-set admission budget in MiB" },
     EnvVarSpec { primary: "MAIYULAO_DOC_CACHE_MB", legacy_alias: Some("CADPEEK_DOC_CACHE_MB"), description: "In-memory parsed CAD document LRU cache budget in MiB" },
     EnvVarSpec { primary: "MAIYULAO_SCENE_CACHE_MB", legacy_alias: Some("CADPEEK_SCENE_CACHE_MB"), description: "NormalizedScene LRU cache budget in MiB" },
-    EnvVarSpec { primary: "MAIYULAO_SURFACE_CACHE_MB", legacy_alias: Some("CADPEEK_SURFACE_CACHE_MB"), description: "3D surface explode cache budget in MiB" },
+    EnvVarSpec { primary: "MAIYULAO_SURFACE_CACHE_MB", legacy_alias: Some("CADPEEK_SURFACE_CACHE_MB"), description: "3D solid and surface explode cache budget in MiB, per request and per scene build; 0 turns it off" },
     EnvVarSpec { primary: "MAIYULAO_FONT_CACHE_ENTRIES", legacy_alias: None, description: "Max TrueType/OpenType fonts kept in the process font cache (the newest is always kept)" },
     EnvVarSpec { primary: "MAIYULAO_FONT_CACHE_MB", legacy_alias: None, description: "Process font cache budget in MiB (the newest font is always kept)" },
     EnvVarSpec { primary: "MAIYULAO_SHX_CACHE_ENTRIES", legacy_alias: None, description: "Max SHX font registries kept in the process cache (the newest is always kept)" },
@@ -73,6 +73,11 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_CAD_LOOP_MAX_CONTOURS", legacy_alias: Some("CADPEEK_LOOP_MAX_CONTOURS"), description: "Closed-loop maximum contour count cap" },
     EnvVarSpec { primary: "MAIYULAO_OVERLAY_POINT_BUDGET", legacy_alias: Some("CADPEEK_OVERLAY_POINT_BUDGET"), description: "Maximum overlay polygon vertex budget" },
     EnvVarSpec { primary: "MAIYULAO_POLYGONIZER", legacy_alias: Some("CADPEEK_POLYGONIZER"), description: "Select polygonizer engine (`legacy` enables fallback)" },
+    EnvVarSpec { primary: "MAIYULAO_SHX_DIR", legacy_alias: Some("CADPEEK_SHX_DIR"), description: "Extra AutoCAD .shx font directories (platform path list) searched before the standard ones" },
+    EnvVarSpec { primary: "MAIYULAO_OCR_SIDECAR", legacy_alias: Some("CADPEEK_OCR_SIDECAR"), description: "Optional offline stroke-OCR sidecar executable path" },
+    EnvVarSpec { primary: "MAIYULAO_DISABLE_DOMAIN_LEXICONS", legacy_alias: Some("MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN"), description: "Turn off all domain lexicons when any of its names is 1/true/yes/on (ablation)" },
+    EnvVarSpec { primary: "MAIYULAO_NO_TITLEBLOCK_LEXICON", legacy_alias: None, description: "Second legacy name of MAIYULAO_DISABLE_DOMAIN_LEXICONS" },
+    EnvVarSpec { primary: "MAIYULAO_DISABLE_PROJECT_CONSISTENCY", legacy_alias: None, description: "Turn off the project consistency checks of directory and sheet-set audits when 1/true/yes/on" },
 ];
 
 /// Immutable, strongly-typed snapshot of all `L1..L5` runtime configuration knobs.
@@ -120,6 +125,11 @@ pub struct RuntimeConfig {
     pub loop_max_contours: Option<usize>,
     pub overlay_point_budget: Option<usize>,
     pub polygonizer_legacy: bool,
+    /// Variable that supplied the SHX search directories, and its raw path-list value.
+    pub shx_dir: Option<(&'static str, OsString)>,
+    pub ocr_sidecar: Option<String>,
+    pub domain_lexicons_disabled: bool,
+    pub project_consistency_disabled: bool,
 }
 
 struct EnvLookup<F> {
@@ -151,12 +161,31 @@ impl<F: FnMut(&str) -> Option<OsString>> EnvLookup<F> {
         self.text(primary, alias)
             .and_then(|v| v.trim().parse::<u64>().ok())
     }
+
+    /// Truthy flag: `1`, `true`, `yes` or `on` (trimmed, case-insensitive).
+    fn flag(&mut self, key: &str) -> bool {
+        self.text(key, None).is_some_and(|v| {
+            ["1", "true", "yes", "on"].iter().any(|on| v.trim().eq_ignore_ascii_case(on))
+        })
+    }
+
+    fn shx_dir(&mut self) -> Option<(&'static str, OsString)> {
+        ["MAIYULAO_SHX_DIR", "CADPEEK_SHX_DIR"]
+            .into_iter()
+            .find_map(|key| (self.lookup)(key).map(|value| (key, value)))
+    }
 }
 
 impl RuntimeConfig {
     /// Snapshot the current process environment into a typed [`RuntimeConfig`].
     pub fn from_env() -> Self {
         Self::from_os_lookup(|key| std::env::var_os(key))
+    }
+
+    /// Only [`Self::shx_dir`] from the process environment: SHX fonts are looked up once per
+    /// decoded text, too often to build a whole snapshot each time.
+    pub fn shx_dir_from_env() -> Option<(&'static str, OsString)> {
+        EnvLookup { lookup: |key: &str| std::env::var_os(key) }.shx_dir()
     }
 
     /// Build a [`RuntimeConfig`] from a pure UTF-8 lookup closure (zero global env mutation).
@@ -227,6 +256,13 @@ impl RuntimeConfig {
             loop_max_contours: env.usize_opt("MAIYULAO_CAD_LOOP_MAX_CONTOURS", Some("CADPEEK_LOOP_MAX_CONTOURS")),
             overlay_point_budget: env.usize_opt("MAIYULAO_OVERLAY_POINT_BUDGET", Some("CADPEEK_OVERLAY_POINT_BUDGET")),
             polygonizer_legacy: env.text("MAIYULAO_POLYGONIZER", Some("CADPEEK_POLYGONIZER")).is_some_and(|v| v.trim() == "legacy"),
+            shx_dir: env.shx_dir(),
+            ocr_sidecar: env.text("MAIYULAO_OCR_SIDECAR", Some("CADPEEK_OCR_SIDECAR")).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()),
+            // Any of the three names turns the switch on, so a falsy one never masks another.
+            domain_lexicons_disabled: ["MAIYULAO_DISABLE_DOMAIN_LEXICONS", "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN", "MAIYULAO_NO_TITLEBLOCK_LEXICON"]
+                .into_iter()
+                .any(|key| env.flag(key)),
+            project_consistency_disabled: env.flag("MAIYULAO_DISABLE_PROJECT_CONSISTENCY"),
         }
     }
 
@@ -343,6 +379,54 @@ mod tests {
     }
 
     #[test]
+    fn shx_dir_and_ocr_sidecar_prefer_primary_and_keep_legacy_names() {
+        let legacy = RuntimeConfig::from_lookup(|k| match k {
+            "CADPEEK_SHX_DIR" => Some("/old/shx"),
+            "CADPEEK_OCR_SIDECAR" => Some(" /old/ocr "),
+            _ => None,
+        });
+        assert_eq!(legacy.shx_dir, Some(("CADPEEK_SHX_DIR", OsString::from("/old/shx"))));
+        assert_eq!(legacy.ocr_sidecar.as_deref(), Some("/old/ocr"));
+
+        let primary = RuntimeConfig::from_lookup(|k| match k {
+            "MAIYULAO_SHX_DIR" => Some("/new/shx"),
+            "CADPEEK_SHX_DIR" => Some("/old/shx"),
+            "MAIYULAO_OCR_SIDECAR" => Some("/new/ocr"),
+            "CADPEEK_OCR_SIDECAR" => Some("/old/ocr"),
+            _ => None,
+        });
+        assert_eq!(primary.shx_dir, Some(("MAIYULAO_SHX_DIR", OsString::from("/new/shx"))));
+        assert_eq!(primary.ocr_sidecar.as_deref(), Some("/new/ocr"));
+
+        let blank = RuntimeConfig::from_lookup(|k| (k == "CADPEEK_OCR_SIDECAR").then_some("  "));
+        assert_eq!(blank.ocr_sidecar, None);
+    }
+
+    #[test]
+    fn ablation_switches_accept_every_name_and_truthy_spelling() {
+        let lexicons_off = |name: &str, value: &'static str| {
+            RuntimeConfig::from_lookup(|k| (k == name).then_some(value)).domain_lexicons_disabled
+        };
+        for name in ["MAIYULAO_DISABLE_DOMAIN_LEXICONS", "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN", "MAIYULAO_NO_TITLEBLOCK_LEXICON"] {
+            for on in ["1", " TRUE ", "yes", "On"] {
+                assert!(lexicons_off(name, on), "{name}={on}");
+            }
+            for off in ["", "0", "false", "2"] {
+                assert!(!lexicons_off(name, off), "{name}={off}");
+            }
+        }
+        // A falsy primary does not mask a truthy legacy name.
+        let mixed = RuntimeConfig::from_lookup(|k| match k {
+            "MAIYULAO_DISABLE_DOMAIN_LEXICONS" => Some("0"),
+            "MAIYULAO_NO_TITLEBLOCK_LEXICON" => Some("1"),
+            _ => None,
+        });
+        assert!(mixed.domain_lexicons_disabled && !mixed.project_consistency_disabled);
+        let consistency = RuntimeConfig::from_lookup(|k| (k == "MAIYULAO_DISABLE_PROJECT_CONSISTENCY").then_some("1"));
+        assert!(consistency.project_consistency_disabled && !consistency.domain_lexicons_disabled);
+    }
+
+    #[test]
     fn runtime_config_defaults_match_documented_budgets() {
         let cfg = RuntimeConfig::from_lookup(|_| None);
         assert_eq!((cfg.font_cache_entries, cfg.font_cache_mb), (DEFAULT_FONT_CACHE_ENTRIES, DEFAULT_FONT_CACHE_MB));
@@ -357,6 +441,8 @@ mod tests {
         assert!(cfg.mcp_structured);
         assert!(!cfg.verify_content);
         assert!(!cfg.polygonizer_legacy);
+        assert_eq!((&cfg.shx_dir, &cfg.ocr_sidecar), (&None, &None));
+        assert!(!cfg.domain_lexicons_disabled && !cfg.project_consistency_disabled);
         assert!(ENV_VAR_SPECS.len() >= 30);
     }
 }

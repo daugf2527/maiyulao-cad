@@ -686,7 +686,8 @@ pub(in crate::scene_ir) fn line_contacts(
                         });
                         if valid != Some(true) { break; }
                         let Some(piece) = curve(part, origin, [0., 1.]) else { break };
-                        if !(distance(piece.point_at(0.), origin) <= eps) { break; }
+                        let d0 = distance(piece.point_at(0.), origin);
+                        if d0.is_nan() || d0 > eps { break; }
                         tail = piece.point_at(1.);
                         offset = origin;
                         tol = eps;

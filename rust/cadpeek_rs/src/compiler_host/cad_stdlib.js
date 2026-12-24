@@ -80,15 +80,24 @@ const snap = {
     return __withSnapOpts({ snap: "quadrant", of: __refId(target), index: index }, opts);
   },
   tangent: function (target, baseOrOpts, opts) {
-    const o = Array.isArray(baseOrOpts) ? Object.assign({}, opts || {}, { base: baseOrOpts }) : baseOrOpts;
+    const o =
+      Array.isArray(baseOrOpts) || __isSnapExpr(baseOrOpts)
+        ? Object.assign({}, opts || {}, { base: baseOrOpts })
+        : baseOrOpts;
     return __withSnapOpts({ snap: "tangent", of: __refId(target) }, o);
   },
   perpendicular: function (target, baseOrOpts, opts) {
-    const o = Array.isArray(baseOrOpts) ? Object.assign({}, opts || {}, { base: baseOrOpts }) : baseOrOpts;
+    const o =
+      Array.isArray(baseOrOpts) || __isSnapExpr(baseOrOpts)
+        ? Object.assign({}, opts || {}, { base: baseOrOpts })
+        : baseOrOpts;
     return __withSnapOpts({ snap: "perpendicular", of: __refId(target) }, o);
   },
   nearest: function (target, near, opts) {
-    return __withSnapOpts({ snap: "nearest", of: __refId(target), near: near }, opts);
+    return __withSnapOpts(
+      { snap: "nearest", of: __refId(target), near: __checkPt(near, "snap.near") },
+      opts
+    );
   },
   vertex: function (target, index, opts) {
     return __withSnapOpts({ snap: "vertex", of: __refId(target), index: index }, opts);
