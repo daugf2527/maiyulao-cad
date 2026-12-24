@@ -2383,6 +2383,49 @@ return dec;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn decompiler_reports_unsupported_entities_inside_referenced_blocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "cadpeek_decompile_block_loss_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.block("MIXED", (b) => {
+  b.line(0, 0, 10, 0);
+  b.raw({ type: "hatch", layer: "0", points: [[0, 0], [10, 0], [10, 10], [0, 10]], pattern: "SOLID" });
+});
+d.insert("MIXED", 20, 20);
+d.save("block.dxf");
+const doc = cad.open("block.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let report = &out["result"]["loss_report"];
+        assert!(
+            report["skipped_count"].as_u64().unwrap_or(0) > 0,
+            "referenced block loss must be reported: {report}"
+        );
+        let skipped = report["skipped_by_type"]
+            .as_object()
+            .expect("skipped_by_type object");
+        assert!(
+            skipped.keys().any(|key| key.contains("Hatch")),
+            "expected unsupported block HATCH in loss report: {skipped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
     #[test]
     fn decompiler_preserves_entity_level_aci_colors_across_types_and_blocks() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_color_{}", std::process::id()));
