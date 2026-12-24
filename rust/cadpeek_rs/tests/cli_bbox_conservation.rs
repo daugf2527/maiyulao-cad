@@ -411,6 +411,97 @@ fn top_level_degenerate_origin_line_is_filtered_under_rotated_ucs() {
     }
 }
 
+/// 宿主图：块 CX 外部参照同目录的 child，按 ents 放置
+fn write_xref_host(dir: &Path, name: &str, child: &str, ents: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(
+        &p,
+        format!(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n8\n0\n2\nCX\n70\n4\n10\n0\n20\n0\n30\n0\n3\nCX\n1\n{child}\n\
+0\nENDBLK\n8\n0\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{ents}{DXF_TAIL}"
+        ),
+    )
+    .expect("write synthetic xref host dxf");
+    p
+}
+
+/// 参照图模型空间为 body 时宿主图的取景字段；nested 时经中间参照图再套一层。
+/// 孤立的零点框可能被 smart bbox 当离群值剔除，故同时取 extents_bbox 与 bbox_outliers_excluded
+fn xref_framing(tmp: &Path, name: &str, body: &str, ents: &str, nested: bool) -> ([f64; 4], [Value; 3]) {
+    let mut child = format!("{name}_child.dxf");
+    write_dxf(tmp, &child, body);
+    if nested {
+        let mid = format!("{name}_mid.dxf");
+        write_xref_host(tmp, &mid, &child, &dxf_insert("B2", "CX", 3, 4, 30));
+        child = mid;
+    }
+    let host = write_xref_host(tmp, &format!("{name}_host.dxf"), &child, ents);
+    let bbox = conserved_bbox(&host);
+    let ins = run_json(&["inspect", path_str(&host), "--json"])["inspect"].take();
+    (bbox, ["bbox", "extents_bbox", "bbox_outliers_excluded"].map(|k| ins[k].clone()))
+}
+
+/// XREF 模型空间内的零点占位 LINE 不参与宿主图取景（含平移、旋转、嵌套参照）；
+/// 平面视图下投影为一点的原点竖直线同理
+#[test]
+fn xref_degenerate_origin_line_does_not_pull_bbox() {
+    let tmp = hermetic_tempdir();
+    let several = |x0: i64, y0: i64| -> String {
+        (0..4)
+            .map(|i| dxf_line(&format!("A{i}"), [x0 + i * 10, y0, 0], [x0 + i * 10 + 5, y0 + 40, 0]))
+            .collect()
+    };
+    for (tag, real) in [
+        ("far_single", real_line()),
+        ("far", several(500_000, 200_000)),
+        ("near", several(60, 40)),
+    ] {
+        for (name, ents, nested) in [
+            ("origin", dxf_insert("B1", "CX", 0, 0, 0), false),
+            ("placed", dxf_insert("B1", "CX", 10, -20, 30), false),
+            ("nested", dxf_insert("B1", "CX", 7, 9, 15), true),
+        ] {
+            let framing = |kind: &str, extra: String| {
+                let file = format!("{tag}_{name}_{kind}");
+                xref_framing(tmp.path(), &file, &(real.clone() + &extra), &ents, nested).1
+            };
+            let want = framing("ctrl", String::new());
+            for (kind, end) in [("zero", [0; 3]), ("vertical", [0, 0, 100])] {
+                let got = framing(kind, dxf_line("AF", [0; 3], end));
+                assert_eq!(got, want, "{tag}/{name}: {kind} origin LINE leaked into XREF framing");
+            }
+        }
+    }
+}
+
+/// 负例：XREF 内非占位的 LINE 照常计入取景，判定只看实体自身坐标
+#[test]
+fn xref_non_placeholder_lines_still_extend_bbox() {
+    let tmp = hermetic_tempdir();
+    let bbox_with = |name: &str, extra: String, ents: &str| {
+        xref_framing(tmp.path(), name, &(real_line() + &extra), ents, false).0
+    };
+    let far = [500_300, 200_000, 0];
+    let at_origin = dxf_insert("B1", "CX", 0, 0, 0);
+
+    let off_origin = bbox_with("off_origin", dxf_line("AF", far, far), &at_origin);
+    assert_bbox_close("off-origin zero-length LINE", off_origin, [5e5, 2e5, 500_300.0, 200_080.0], 1e-6);
+
+    let from_origin = bbox_with("from_origin", dxf_line("AF", [0; 3], [500_000, 200_000, 0]), &at_origin);
+    assert_bbox_close("LINE starting at origin", from_origin, [0.0, 0.0, 500_120.0, 200_080.0], 1e-6);
+
+    // 自身坐标远离原点，仅因 INSERT 平移才落到宿主原点：不是占位线
+    let moved = dxf_insert("B1", "CX", -500_300, -200_000, 0);
+    let on_host_origin = bbox_with("on_host_origin", dxf_line("AF", far, far), &moved);
+    assert_bbox_close("LINE placed on host origin", on_host_origin, [-300.0, 0.0, 0.0, 80.0], 1e-6);
+
+    // 倾斜 INSERT（法向 -Y）把子图 Z 轴投影到平面内，原点竖直线是真实线段
+    let tilted = at_origin + "210\n0\n220\n-1\n230\n0\n";
+    let vertical = bbox_with("tilted", dxf_line("AF", [0; 3], [0, 0, 100]), &tilted);
+    assert_bbox_close("vertical LINE under tilted INSERT", vertical, [0.0, -100.0, 500_120.0, 0.0], 1e-6);
+}
+
 /// 3DFACE 的 bbox 恒按 4 个角点计算，与不可见边标志无关；顶层与块内 inspect / render 一致
 #[test]
 fn face3d_bbox_ignores_invisible_edge_flags() {
