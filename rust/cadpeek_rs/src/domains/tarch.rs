@@ -1886,6 +1886,7 @@ fn push_norththumb_renderable(
 fn push_symbol_strokes(
     e: &TarchDecodedEntity,
     cls: &str,
+    scale_ctx: (f64, bool),
     out: &mut crate::protocol::DecodedCustomRenderable,
 ) -> bool {
     if cls == "TCH_AXIS_LABEL" {
@@ -1954,7 +1955,27 @@ fn push_symbol_strokes(
     }
     if cls == "TCH_COORD" {
         if e.points.len() >= 2 && e.points.iter().all(|&p| finite_pt(p)) {
-            out.strokes.push(plain_stroke(e.points.clone(), false, 0.9));
+            let mut pts = e.points.clone();
+            if pts.len() == 2 {
+                let (p0, p2) = (pts[0], pts[1]);
+                let h = resolve_label_height(e, scale_ctx.0, scale_ctx.1);
+                let max_chars = e
+                    .label
+                    .as_deref()
+                    .map_or(10usize, |s| {
+                        s.split('\n')
+                            .map(|l| l.trim_end().chars().count())
+                            .max()
+                            .unwrap_or(10)
+                            .max(6)
+                    });
+                let dir_x = if p2[0] >= p0[0] { 1.0 } else { -1.0 };
+                let shelf_len = max_chars as f64 * h * 0.62;
+                if finite_positive(shelf_len) {
+                    pts.push([p2[0] + dir_x * shelf_len, p2[1]]);
+                }
+            }
+            out.strokes.push(plain_stroke(pts, false, 0.9));
             return true;
         }
         return false;
@@ -2012,7 +2033,15 @@ fn push_label_texts(
             out.texts.push(span.clone());
         }
     }
-    if e.dimension_chain().is_some() || cls == "TCH_NORTHTHUMB" {
+    // MEP catalog labels store internal TArch block/style IDs (e.g. `<name>(00000628)-00000366`,
+    // `TWTSYS(00000386)`) rather than visible drawing annotations; keep them in `TarchEnabler`
+    // semantic_props and `TarchDecodedEntity.label`, never paint them over pipes/valves.
+    if e.dimension_chain().is_some()
+        || matches!(
+            cls,
+            "TCH_NORTHTHUMB" | "TCH_PIPEVALVE" | "TCH_PIPEFITTING" | "TCH_EQUIPMENT"
+        )
+    {
         return;
     }
     let Some(label) = e.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -2024,10 +2053,42 @@ fn push_label_texts(
     {
         return;
     }
+    if cls == "TCH_COORD" {
+        let Some(anchor) = e.end.or(e.center).filter(|&p| finite_pt(p)) else {
+            return;
+        };
+        let height = resolve_label_height(e, scale_ctx.0, scale_ctx.1);
+        let align_x = if e.points.len() >= 2 && e.points[1][0] < e.points[0][0] {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let lines: Vec<&str> = label
+            .split('\n')
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let (dy, align_y) = if lines.len() >= 2 && idx == 0 {
+                (height * 0.15, 0.0_f32)
+            } else if lines.len() >= 2 && idx == 1 {
+                (-height * 0.15, 1.0_f32)
+            } else {
+                (-(idx as f64) * height * 1.5, 0.0_f32)
+            };
+            out.texts.push(CustomTextSpan {
+                text: (*line).to_string(),
+                anchor: [anchor[0], anchor[1] + dy],
+                height,
+                rotation_rad: 0.0,
+                align_x,
+                align_y,
+            });
+        }
+        return;
+    }
     let (anchor, align_x, align_y) = if cls == "TCH_AXIS_LABEL" {
         (e.center, 0.5_f32, 0.5_f32)
-    } else if cls == "TCH_COORD" {
-        (e.end.or(e.center), 0.0_f32, 0.0_f32)
     } else if cls == "TCH_ELEVATION" {
         let shifted = match (
             e.center.filter(|&p| finite_pt(p)),
@@ -2091,7 +2152,7 @@ pub(crate) fn renderable(
     let specialized_done = if e.kind == TarchEntityKind::Pipe {
         push_pipe_stroke(e, &mut out)
     } else {
-        push_symbol_strokes(e, &cls, &mut out)
+        push_symbol_strokes(e, &cls, (doc_dim_scale, is_paper_space), &mut out)
     };
     if !specialized_done && !has_detail && !has_chain {
         if let Some(shape) = outline(e) {
@@ -3323,6 +3384,7 @@ mod renderable_tests {
         e.center = Some([300.0, 400.0]);
         e.width = Some(200.0);
         e.direction_rad = Some(0.0);
+        e.label = Some("BV(00000628)-00000366".to_string());
 
         let ol = outline(&e).expect("valve outline");
         assert!(ol.closed);
@@ -3331,6 +3393,10 @@ mod renderable_tests {
         let rend = renderable(&e, 100.0, false);
         assert_eq!(rend.strokes.len(), 1);
         assert_eq!(rend.strokes[0].points.len(), 4);
+        assert!(
+            rend.texts.is_empty(),
+            "internal MEP catalog IDs must not be painted onto the drawing canvas"
+        );
 
         let reg = crate::domains::default_enabler_registry();
         let rec = reg.decode_entity(&CustomEntityRawView {
@@ -3346,6 +3412,25 @@ mod renderable_tests {
             ..Default::default()
         });
         assert!(!rec.output.primitives.is_empty());
+    }
+
+    #[test]
+    fn coord_emits_shelf_and_splits_xy_above_and_below() {
+        let mut e = sample_entity("TCH_COORD", TarchEntityKind::Symbol);
+        e.points = vec![[100.0, 200.0], [110.0, 215.0]];
+        e.end = Some([110.0, 215.0]);
+        e.height = Some(2.5);
+        e.label = Some("X=3927541.836\nY=464316.184".to_string());
+
+        let rend = renderable(&e, 1.0, false);
+        assert_eq!(rend.strokes.len(), 1);
+        assert_eq!(rend.strokes[0].points.len(), 3);
+        assert!(rend.strokes[0].points[2][0] > 110.0);
+        assert!((rend.strokes[0].points[2][1] - 215.0).abs() < 1e-9);
+        assert_eq!(rend.texts.len(), 2);
+        assert!(rend.texts[0].anchor[1] > 215.0);
+        assert!(rend.texts[1].anchor[1] < 215.0);
+        assert_eq!(rend.texts[0].align_x, 0.0);
     }
 
     #[test]

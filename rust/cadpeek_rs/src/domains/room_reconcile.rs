@@ -773,9 +773,9 @@ fn is_numeric_table_cell(raw: &str) -> bool {
 }
 
 fn is_parameter_grid_table(gt: &GridTableItem) -> bool {
-    if gt.source == "three_line_open" {
-        return true;
-    }
+    // Require actual parenthesized SI-unit column headers + numeric data rows even for
+    // `three_line_open`, because real floor-plan sheets and dining-hall layouts can be
+    // heuristically grouped as `three_line_open` tables.
     if gt.row_count < 2 || gt.col_count < 2 {
         return false;
     }
@@ -1801,11 +1801,16 @@ exclude_block_tokens = ["rollstuhl"]
 
     #[test]
     fn test_collect_excluded_table_bboxes_parameter_tables_and_floorplan_guard() {
-        let mut three_line = make_grid_table(
-            vec![vec!["Parameter", "Value"], vec!["Height", "3.2"]],
+        let mut three_line_no_unit = make_grid_table(
+            vec![vec!["Parameter", "Value"], vec!["1", "2"]],
             [100.0, 100.0, 500.0, 400.0],
         );
-        three_line.source = "three_line_open";
+        three_line_no_unit.source = "three_line_open";
+        let mut three_line_with_unit = make_grid_table(
+            vec![vec!["Parameter", "Height (m)"], vec!["H1", "3.2"]],
+            [100.0, 500.0, 500.0, 800.0],
+        );
+        three_line_with_unit.source = "three_line_open";
         let param_tbl = make_grid_table(
             vec![
                 vec!["Zone", "Net Volume (m³)", "Temp (℃)"],
@@ -1819,12 +1824,13 @@ exclude_block_tokens = ["rollstuhl"]
         );
         let boxes = collect_excluded_table_bboxes(
             &[],
-            &[three_line, param_tbl, floor_plan_2x2],
+            &[three_line_no_unit, three_line_with_unit, param_tbl, floor_plan_2x2],
             None,
         );
         assert_eq!(boxes.len(), 2);
-        assert!(boxes.contains(&[100.0, 100.0, 500.0, 400.0]));
+        assert!(boxes.contains(&[100.0, 500.0, 500.0, 800.0]));
         assert!(boxes.contains(&[600.0, 100.0, 1200.0, 400.0]));
+        assert!(!boxes.contains(&[100.0, 100.0, 500.0, 400.0]));
         assert!(!boxes.contains(&[2000.0, 0.0, 10000.0, 8000.0]));
     }
 }
