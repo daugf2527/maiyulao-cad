@@ -6,9 +6,10 @@
 //! scanline rasterization. Also shares the backing `krilla::Data` (`Arc<[u8]>`) with
 //! vector PDF export so the raw font bytes are only read and stored once.
 
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use tiny_skia::{FillRule, Mask, PathBuilder, Transform};
-use ttf_parser::{Face, GlyphId, OutlineBuilder};
+use ttf_parser::{Face, GlyphId, OutlineBuilder, RawFace, RawFaceTables};
 use yoke::{Yoke, Yokeable};
 
 #[derive(Yokeable)]
@@ -42,6 +43,78 @@ pub struct LazyFont {
     face_index: u32,
     units_per_em: f32,
     pdf: std::sync::OnceLock<Option<krilla::text::Font>>,
+}
+
+const COLLECTION_MAGIC: &[u8] = b"ttcf";
+
+fn is_unusable_font(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof)
+}
+
+/// Read exactly `len` bytes at `offset`. The buffer grows with the bytes that exist, so a
+/// corrupt length cannot allocate more than the file holds.
+fn read_at<R: Read + Seek>(source: &mut R, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+    source.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    source.by_ref().take(len).read_to_end(&mut buf)?;
+    if buf.len() as u64 != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(buf)
+}
+
+fn read_u32_at<R: Read + Seek>(source: &mut R, offset: u64) -> io::Result<u32> {
+    let bytes = read_at(source, offset, 4)?;
+    Ok(bytes.iter().fold(0, |value, byte| (value << 8) | u32::from(*byte)))
+}
+
+/// Whether face `face_index` maps `ch` to a real glyph; an error when that face is unusable.
+fn probe_face<R: Read + Seek>(source: &mut R, face_index: u32, ch: char) -> io::Result<bool> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let start = if read_at(source, 0, 4)? == COLLECTION_MAGIC {
+        if face_index >= read_u32_at(source, 8)? {
+            return Err(invalid());
+        }
+        u64::from(read_u32_at(source, 12 + 4 * u64::from(face_index))?)
+    } else if face_index == 0 {
+        0
+    } else {
+        return Err(invalid());
+    };
+
+    let header = read_at(source, start, 12)?;
+    if header.starts_with(COLLECTION_MAGIC) {
+        return Err(invalid()); // a face inside a collection cannot be another collection
+    }
+    let table_count = u64::from(u16::from_be_bytes([header[4], header[5]]));
+    let directory = read_at(source, start, 12 + 16 * table_count)?;
+    let raw = RawFace::parse(&directory, 0).map_err(|_| invalid())?;
+
+    let (mut head, mut hhea, mut maxp, mut cmap) = (None, None, None, None);
+    for record in raw.table_records {
+        let slot = match &record.tag.to_bytes() {
+            b"head" => &mut head,
+            b"hhea" => &mut hhea,
+            b"maxp" => &mut maxp,
+            b"cmap" => &mut cmap,
+            _ => continue,
+        };
+        // As in `Face::parse`, a table outside the file counts as absent.
+        *slot = match read_at(source, record.offset.into(), record.length.into()) {
+            Ok(table) => Some(table),
+            Err(e) if is_unusable_font(&e) => None,
+            Err(e) => return Err(e),
+        };
+    }
+    let face = Face::from_raw_tables(RawFaceTables {
+        head: head.as_deref().unwrap_or_default(),
+        hhea: hhea.as_deref().unwrap_or_default(),
+        maxp: maxp.as_deref().unwrap_or_default(),
+        cmap: cmap.as_deref(),
+        ..Default::default()
+    })
+    .map_err(|_| invalid())?;
+    Ok(face.glyph_index(ch).is_some_and(|gid| gid.0 != 0))
 }
 
 impl LazyFont {
@@ -86,6 +159,26 @@ impl LazyFont {
         Face::parse(data, face_index)
             .or_else(|_| if face_index != 0 { Face::parse(data, 0) } else { Err(ttf_parser::FaceParsingError::NoHeadTable) })
             .is_ok_and(|face| face.glyph_index(ch).is_some_and(|gid| gid.0 != 0))
+    }
+
+    /// Same answer as [`Self::bytes_map_char_at`] for a font file that is not in memory,
+    /// reading only its table directory and the `head`, `hhea`, `maxp` and `cmap` tables.
+    ///
+    /// Content that is not a usable font, including a file that shrinks while it is being
+    /// read, is `Ok(false)`. `Err` means the file could not be read, so nothing is known.
+    pub fn reader_maps_char_at<R: Read + Seek>(
+        source: &mut R,
+        face_index: u32,
+        ch: char,
+    ) -> io::Result<bool> {
+        let answer = match probe_face(source, face_index, ch) {
+            Err(e) if face_index != 0 && is_unusable_font(&e) => probe_face(source, 0, ch),
+            other => other,
+        };
+        match answer {
+            Err(e) if is_unusable_font(&e) => Ok(false),
+            other => other,
+        }
     }
 
     /// Shared zero-copy backing bytes for `krilla::text::Font::new`.
