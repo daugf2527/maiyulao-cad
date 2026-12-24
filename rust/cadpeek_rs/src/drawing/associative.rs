@@ -216,6 +216,73 @@ pub(super) fn apply_hatch_transform(
     }
 }
 
+/// The hatch `old` after `sim`, refused when that is not a representable change.
+fn transformed_hatch(old: &EntityType, sim: Similarity) -> Result<EntityType, String> {
+    let mut next = old.clone();
+    let translation = match sim {
+        Similarity::Translate(d) => Some(d),
+        _ => None,
+    };
+    apply_hatch_transform(old, &mut next, translation, &sim.matrix());
+    if crate::text_decode::entity_has_invalid_coords(&next)
+        || crate::writeback::same_geometry_payload(old, &next)
+    {
+        return Err(format!(
+            "associative HATCH {:X} geometry unchanged or beyond coordinate precision",
+            old.common().handle.value(),
+        ));
+    }
+    Ok(next)
+}
+
+/// An associative HATCH created by the batch, with the touch count each
+/// boundary had at that moment.
+pub(super) struct NewHatch {
+    hatch: Handle,
+    boundaries: Vec<(Handle, usize)>,
+}
+
+/// Move the hatches created by this batch with boundaries that moved after them.
+/// `reconcile_and_propagate` compares with the source document, so it only
+/// covers hatches that were saved before. The rule is the same: every boundary
+/// needs the same similarity transform.
+pub(super) fn follow_new_hatches(doc: &mut CadDocument, batch: &mut Batch) -> Result<(), String> {
+    for NewHatch { hatch, boundaries } in std::mem::take(&mut batch.new_hatches) {
+        let hatch_moved = batch.touch_count(hatch) > 0;
+        if !hatch_moved && boundaries.iter().all(|&(h, n)| batch.touch_count(h) == n) {
+            continue;
+        }
+        let mut transforms = boundaries.iter().map(|&(h, n)| {
+            let once = batch.touch_count(h) == n + 1;
+            batch.similarities.get(&h).copied().filter(|_| once)
+        });
+        let sim = transforms
+            .next()
+            .flatten()
+            .filter(|&first| transforms.all(|other| other == Some(first)))
+            .ok_or_else(|| {
+                format!(
+                    "associative HATCH {:X} requires the same transform on all {} boundary handles [{}]",
+                    hatch.value(),
+                    boundaries.len(),
+                    format_handles(&boundaries.iter().map(|&(h, _)| h).collect()),
+                )
+            })?;
+        if !hatch_moved {
+            let old = doc.get_entity(hatch).ok_or("missing associative HATCH")?;
+            let next = transformed_hatch(old, sim)?;
+            *doc.get_entity_mut(hatch).ok_or("lost associative HATCH")? = next;
+        } else if batch.touch_count(hatch) != 1 || batch.similarities.get(&hatch) != Some(&sim) {
+            return Err(format!(
+                "associative HATCH {:X} transform conflicts with its boundary transform",
+                hatch.value(),
+            ));
+        }
+        batch.associations_updated = true;
+    }
+    Ok(())
+}
+
 /// Document-wide reciprocity and external-constraint index built in a single linear pass.
 pub(super) struct AssociativeHatchIndex {
     reactor_sources_to_hatch: HashMap<Handle, BTreeSet<Handle>>,
@@ -413,20 +480,7 @@ pub(super) fn reconcile_and_propagate(
             let old = original
                 .get_entity(h_hatch)
                 .ok_or_else(|| crate::CadError::runtime("missing associative HATCH"))?;
-            let mut next = old.clone();
-            let translation = match sim {
-                Similarity::Translate(d) => Some(d),
-                _ => None,
-            };
-            apply_hatch_transform(old, &mut next, translation, &sim.matrix());
-            if crate::text_decode::entity_has_invalid_coords(&next)
-                || crate::writeback::same_geometry_payload(old, &next)
-            {
-                return Err(crate::CadError::invalid_args(format!(
-                    "associative HATCH {:X} geometry unchanged or beyond coordinate precision",
-                    h_hatch.value(),
-                )));
-            }
+            let next = transformed_hatch(old, sim).map_err(crate::CadError::invalid_args)?;
             *working
                 .get_entity_mut(h_hatch)
                 .ok_or_else(|| crate::CadError::runtime("lost associative HATCH"))? = next;
@@ -718,5 +772,7 @@ pub(super) fn create_from_refs(
     if local_associative_hatch_boundaries(doc, hatch_handle).is_none() {
         return Err("associative hatch failed reciprocal boundary verification".into());
     }
+    let boundaries = bound_handles.iter().map(|&h| (h, batch.touch_count(h))).collect();
+    batch.new_hatches.push(NewHatch { hatch: hatch_handle, boundaries });
     Ok(hatch_handle)
 }

@@ -89,6 +89,7 @@ pub(super) struct Batch {
     pub similarities: HashMap<Handle, super::associative::Similarity>,
     touch_counts: HashMap<Handle, usize>,
     pub propagated_hatches: HashMap<Handle, super::associative::Similarity>,
+    pub new_hatches: Vec<super::associative::NewHatch>,
     pub changes: Vec<Value>,
     pub actions: Vec<Change>,
     pub associations_updated: bool,
@@ -518,9 +519,124 @@ impl Batch {
             let change = run().map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?;
             self.changes.push(change);
         }
+        super::associative::follow_new_hatches(doc, self)
+            .map_err(|e| format!("InvalidArgs: {e}"))?;
         crate::writeback::remove_draw_order_entries(doc, &self.deleted);
         super::parameters::check(doc)
             .map_err(|e| format!("InvalidArgs: parameter validation: {e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outline(id: &str, min: f64, max: f64) -> Value {
+        json!({"op": "add", "id": id, "type": "polyline", "layer": "0", "closed": true,
+            "points": [[min, min], [max, min], [max, max], [min, max]]})
+    }
+
+    fn hatch(id: &str, holes: &[&str]) -> Value {
+        json!({"op": "add", "id": id, "type": "hatch", "layer": "0", "associative": true,
+            "pattern": "ANSI31", "refs": ["outer"], "hole_refs": holes})
+    }
+
+    fn shift(id: &str, etype: &str, dx: f64) -> Value {
+        json!({"op": "move", "ref": id, "etype": etype, "delta": [dx, 0]})
+    }
+
+    fn run(ops: &[Value]) -> Result<(CadDocument, Batch), String> {
+        let mut doc = CadDocument::new();
+        let mut batch = Batch::new();
+        batch.run(&mut doc, ops.to_vec(), false)?;
+        Ok((doc, batch))
+    }
+
+    fn entity(doc: &CadDocument, batch: &Batch, id: &str) -> EntityType {
+        doc.get_entity(batch.reference(id).unwrap()).unwrap().clone()
+    }
+
+    #[test]
+    fn new_hatch_follows_like_a_saved_one() {
+        let add = [outline("outer", 0., 100.), outline("hole", 30., 70.), hatch("fill", &["hole"])];
+        for change in [
+            json!({"op": "move", "delta": [50, 0]}),
+            json!({"op": "rotate", "center": [10, 20], "angle_deg": 30}),
+            json!({"op": "scale", "center": [10, 20], "factor": 2}),
+        ] {
+            let on = |key: &str, value: String| {
+                let mut op = change.clone();
+                op["etype"] = json!("LWPOLYLINE");
+                op[key] = json!(value);
+                op
+            };
+            let mut ops = add.to_vec();
+            ops.extend([on("ref", "outer".into()), on("ref", "hole".into())]);
+            let (one_edit, batch) = run(&ops).unwrap();
+
+            let (saved, first) = run(&add).unwrap();
+            let mut two_edits = saved.clone();
+            let mut second = Batch::new();
+            let later = ["outer", "hole"]
+                .map(|id| on("handle_hex", hex(first.reference(id).unwrap())))
+                .to_vec();
+            second.run(&mut two_edits, later, true).unwrap();
+            super::super::associative::reconcile_and_propagate(&saved, &mut two_edits, &mut second)
+                .unwrap();
+
+            let fill = entity(&one_edit, &batch, "fill");
+            assert_ne!(fill, entity(&saved, &first, "fill"), "{change}");
+            assert_eq!(fill, entity(&two_edits, &first, "fill"), "{change}");
+        }
+    }
+
+    #[test]
+    fn new_hatch_follows_only_moves_made_after_it() {
+        let (doc, batch) = run(&[
+            outline("outer", 0., 100.),
+            hatch("before", &[]),
+            shift("outer", "LWPOLYLINE", 50.),
+            hatch("after", &[]),
+        ])
+        .unwrap();
+        let (before, after) = (entity(&doc, &batch, "before"), entity(&doc, &batch, "after"));
+        let (EntityType::Hatch(before), EntityType::Hatch(after)) = (before, after) else {
+            panic!("expected hatches");
+        };
+        assert_eq!(before.paths[0].edges, after.paths[0].edges);
+    }
+
+    #[test]
+    fn new_hatch_moved_together_with_its_outline_is_not_moved_twice() {
+        let both = |dx| {
+            run(&[
+                outline("outer", 0., 100.),
+                hatch("fill", &[]),
+                shift("outer", "LWPOLYLINE", 50.),
+                shift("fill", "HATCH", dx),
+            ])
+        };
+        let (doc, batch) = both(50.).unwrap();
+        let (alone, other) =
+            run(&[outline("outer", 0., 100.), hatch("fill", &[]), shift("outer", "LWPOLYLINE", 50.)])
+                .unwrap();
+        assert_eq!(entity(&doc, &batch, "fill"), entity(&alone, &other, "fill"));
+        let err = both(20.).err().expect("different moves");
+        assert!(err.contains("conflicts with its boundary transform"), "{err}");
+    }
+
+    #[test]
+    fn new_hatch_refuses_a_partial_move() {
+        let add = [outline("outer", 0., 100.), outline("hole", 30., 70.), hatch("fill", &["hole"])];
+        for moves in [
+            vec![shift("outer", "LWPOLYLINE", 50.)],
+            vec![shift("outer", "LWPOLYLINE", 50.), shift("hole", "LWPOLYLINE", 20.)],
+            vec![shift("fill", "HATCH", 50.)],
+        ] {
+            let ops: Vec<_> = add.iter().cloned().chain(moves).collect();
+            let err = run(&ops).err().expect("partial move");
+            assert!(err.contains("requires the same transform on all 2 boundary handles"), "{err}");
+        }
     }
 }
