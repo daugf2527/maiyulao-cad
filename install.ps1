@@ -222,6 +222,8 @@ function Add-UserPathEntry {
 
 $Version = Resolve-LatestVersion
 $InstallDir = if ($env:MAIYULAO_CAD_INSTALL_DIR) { $env:MAIYULAO_CAD_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "maiyulao-cad\bin" }
+# A relative directory in PATH would be looked up from the current folder of every program.
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $IsLegacyWin = ($env:MAIYULAO_CAD_WIN7 -eq "1") -or ([System.Environment]::OSVersion.Version -lt [Version]"10.0")
 $TargetSuffix = if ($IsLegacyWin) { "windows-x86_64-win7" } else { "windows-x86_64" }
 $Asset = "maiyulao-cad-$Version-$TargetSuffix.zip"
