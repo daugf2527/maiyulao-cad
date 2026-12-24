@@ -54,7 +54,7 @@ pub(in crate::drawing) fn apply(
                 return Err("conflicting HATCH support positions".into());
             }
             if h != target && !m.continuation_handles.is_empty() {
-                connected.visit(doc, h, target)?;
+                connected.walls.entry(h).or_default().insert(target);
             }
             batch.retired_links.insert((id, h), "HATCH boundary");
         }
@@ -62,7 +62,7 @@ pub(in crate::drawing) fn apply(
             return Err("expected the moved edge and its two neighbours".into());
         }
     }
-    connected.verify(target, &m.continuation_handles)?;
+    connected.verify(doc, target, m.continuation_handles.len())?;
     let inputs: Vec<_> = proposals.keys().copied().collect();
     let mut links = Links::collect_incident(doc, &inputs)?;
     if links.hatches != owners {
@@ -161,46 +161,68 @@ fn drivers(
 
 #[derive(Default)]
 struct Connections {
-    walls: BTreeMap<Handle, Handle>,
-    neighbours: BTreeMap<Handle, BTreeSet<Handle>>,
+    walls: BTreeMap<Handle, BTreeSet<Handle>>,
 }
 
 impl Connections {
-    fn visit(&mut self, doc: &CadDocument, wall: Handle, driver: Handle) -> Result<(), String> {
-        let Some(other) = self.walls.insert(wall, driver) else {
-            return Ok(());
-        };
-        if other == driver {
-            return Ok(());
+    // Deduplicate repeated occurrences of a driver before deciding which
+    // other driver it meets. Never let hatch enumeration choose a pairing.
+    fn verify(&self, doc: &CadDocument, root: Handle, additional: usize) -> Result<(), String> {
+        let mut neighbours = BTreeMap::<Handle, BTreeSet<Handle>>::new();
+        let mut links = Vec::new();
+        let mut edges = 0;
+        for (&wall, drivers) in &self.walls {
+            let mut ids = drivers.iter().copied();
+            let (Some(a), Some(b)) = (ids.next(), ids.next()) else {
+                continue;
+            };
+            if ids.next().is_some() {
+                return Err("branching HATCH continuation at shared wall".into());
+            }
+            if neighbours.entry(a).or_default().insert(b) {
+                edges += 1;
+                neighbours.entry(b).or_default().insert(a);
+            }
+            links.push((wall, a, b));
         }
-        let (_, a) = source(doc, other)?;
-        let (_, b) = source(doc, driver)?;
-        let (_, side) = source(doc, wall)?;
-        let point =
-            crate::drawing::geometry::hit(a, b)?.ok_or("disconnected HATCH continuation")?;
-        if ![a.p0, a.p1].contains(&point)
-            || ![b.p0, b.p1].contains(&point)
-            || ![side.p0, side.p1].contains(&point)
-        {
-            return Err("expected an exact shared wall endpoint".into());
-        }
-        self.neighbours.entry(driver).or_default().insert(other);
-        self.neighbours.entry(other).or_default().insert(driver);
-        Ok(())
-    }
-
-    fn verify(&self, root: Handle, others: &[String]) -> Result<(), String> {
         let mut seen = BTreeSet::from([root]);
         let mut pending = vec![root];
         while let Some(h) = pending.pop() {
-            for &next in self.neighbours.get(&h).into_iter().flatten() {
+            for &next in neighbours.get(&h).into_iter().flatten() {
                 if seen.insert(next) {
                     pending.push(next);
                 }
             }
         }
-        if seen.len() != others.len() + 1 {
+        if seen.len() != additional + 1 {
             return Err("continuations must connect through shared HATCH supports".into());
+        }
+        // A connected simple graph is acyclic iff it has |V| - 1 edges.
+        if edges != additional {
+            return Err("cyclic HATCH continuation".into());
+        }
+        let mut ends = BTreeMap::new();
+        for (wall, first, second) in links {
+            crate::cache_version::check_cancelled().map_err(|e| e.to_string())?;
+            let (_, a) = source(doc, first)?;
+            let (_, b) = source(doc, second)?;
+            let (_, side) = source(doc, wall)?;
+            let point =
+                crate::drawing::geometry::hit(a, b)?.ok_or("disconnected HATCH continuation")?;
+            if ![side.p0, side.p1].contains(&point) {
+                return Err("expected an exact shared wall endpoint".into());
+            }
+            for (id, line, other) in [(first, a, second), (second, b, first)] {
+                if ![line.p0, line.p1].contains(&point) {
+                    return Err("expected an exact driving edge endpoint".into());
+                }
+                if ends
+                    .insert((id, line.p0 == point), other)
+                    .is_some_and(|old| old != other)
+                {
+                    return Err("branching HATCH continuation at driver endpoint".into());
+                }
+            }
         }
         Ok(())
     }

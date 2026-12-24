@@ -210,7 +210,8 @@ before the next operation. No policy is inferred from coincident geometry.
   driving LINEs in `continuation_handles`, for example `["38","3B"]`.
   Each loop must have exactly one driver. Consecutive drivers must meet
   at an exact endpoint of a shared wall. The list may be unordered.
-  An incomplete or disconnected chain prevents publication.
+  The declared edges must form a single connected path. A branch, cycle,
+  missing link or coincident wall with a different handle prevents publication.
   Conflicting endpoints, an ARC adjacent to the target, ambiguous corners,
   seed crossings, reversed edges, open paths and self-intersections abort
   the transaction.

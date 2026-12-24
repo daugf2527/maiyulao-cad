@@ -311,3 +311,94 @@ fn three_rooms_resolve_once_in_either_order_and_restore() {
         }
     }
 }
+
+// Each pair indexes two explicit vertical walls. Distinct wall handles
+// may occupy the same position without forming an association.
+fn network(xs: &[f64], pairs: &[(usize, usize)]) -> (CadDocument, Vec<Handle>) {
+    let mut doc = CadDocument::new();
+    let walls: Vec<_> = xs
+        .iter()
+        .map(|&x| {
+            doc.add_entity(EntityType::Line(Line::from_coords(x, 0., 0., x, 80., 0.)))
+                .unwrap()
+        })
+        .collect();
+    let mut tops = Vec::new();
+    for &(left, right) in pairs {
+        let (x, u) = (xs[left], xs[right]);
+        let mut path = BoundaryPath::external();
+        for (a, b, c, d, side) in [
+            (x, 0., u, 0., None),
+            (u, 0., u, 80., Some(walls[right])),
+            (u, 80., x, 80., None),
+            (x, 80., x, 0., Some(walls[left])),
+        ] {
+            let h = side.unwrap_or_else(|| {
+                doc.add_entity(EntityType::Line(Line::from_coords(a, b, 0., c, d, 0.)))
+                    .unwrap()
+            });
+            if b == 80. && d == 80. {
+                tops.push(h);
+            }
+            path.boundary_handles.push(h);
+            path.add_edge(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(a, b),
+                end: Vector2::new(c, d),
+            }));
+        }
+        let refs = path.boundary_handles.clone();
+        let mut fill = Hatch::solid();
+        fill.is_associative = true;
+        fill.seed_points.push(Vector2::new((x + u) / 2., 40.));
+        fill.paths.push(path);
+        let id = doc.add_entity(EntityType::Hatch(Box::new(fill))).unwrap();
+        for h in refs {
+            doc.get_entity_mut(h)
+                .unwrap()
+                .common_mut()
+                .reactors
+                .push(id);
+        }
+    }
+    (doc, tops)
+}
+
+fn refuse_network(xs: &[f64], pairs: &[(usize, usize)], reason: &str) {
+    let (d, mut tops) = network(xs, pairs);
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("source.dwg");
+    let out = t.path().join("rejected.dwg");
+    DwgWriter::write_to_file(&src, &d).unwrap();
+    let raw = std::fs::read(&src).unwrap();
+    for _ in 0..tops.len() {
+        let err = edit(&src, &out, along(tops[0], &tops[1..], -10.)).unwrap_err();
+        assert!(err.contains(reason), "{err}");
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), raw);
+        tops.rotate_left(1);
+    }
+}
+
+#[test]
+fn continuation_rejects_branching_in_every_hatch_order() {
+    let xs = [0., 100., 200., -100.];
+    let mut pairs = [(0, 1), (1, 2), (3, 1)];
+    for _ in 0..pairs.len() {
+        refuse_network(&xs, &pairs, "branching HATCH continuation");
+        pairs.rotate_left(1);
+    }
+}
+
+#[test]
+fn continuation_rejects_cycles_and_coincident_but_unlinked_walls() {
+    refuse_network(
+        &[0., 100., 200., 100.],
+        &[(0, 1), (1, 2), (3, 2), (0, 3)],
+        "cyclic HATCH continuation",
+    );
+    refuse_network(
+        &[0., 100., 100., 200.],
+        &[(0, 1), (2, 3)],
+        "connect through shared",
+    );
+}
