@@ -952,6 +952,10 @@ const DIFF_ARGS: &[ArgSpec] = &[
     ARG_JSON_CLI_ONLY,
 ];
 
+macro_rules! dimension_styles_schema {
+    () => { r#"{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"arrow_type":{"enum":["architectural_tick","closed_filled"]},"extension_length":{"type":"number","minimum":0},"extension_offset":{"type":"number","minimum":0},"text_gap":{"type":"number","minimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}}"# };
+}
+
 macro_rules! operations_schema {
     () => { r#"{"type":"array","minItems":1,"maxItems":500000,"items":{
         "type":"object","required":["op"],
@@ -1016,7 +1020,7 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
         "point_display_mode":{"enum":[0,1,2,3,4,32,33,34,35,36,64,65,66,67,68,96,97,98,99,100],"default":0,"description":"Drawing-wide $PDMODE marker shape for native POINT entities."},
         "point_display_size":{"type":"number","default":0,"description":"Drawing-wide $PDSIZE: positive = drawing units, zero = default, negative = viewport percentage in viewers that support it."},
         "wipeout_frame":{"enum":[0,1,2],"description":"Drawing-wide WIPEOUT frame: 0 hidden, 1 shown and plotted, 2 shown but not plotted."},
-        "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"arrow_type":{"enum":["architectural_tick","closed_filled"]},"extension_length":{"type":"number","minimum":0},"extension_offset":{"type":"number","minimum":0},"text_gap":{"type":"number","minimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
+        "dimension_styles":"#,dimension_styles_schema!(),r#",
         "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{
             "name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},
             "plot_style":{"type":"string","description":"CTB/STB filename; supply the matching file explicitly at plot time."},
@@ -1067,6 +1071,7 @@ const EDIT_SCHEMA: &str = concat!(r#"{
                     "type":{"const":"position"},"handle_hex":{"type":"string"},"point":{"enum":["origin","start","end"],"default":"origin","description":"XY insertion point or circle/arc center (origin), or LINE start/end."},"expected":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tolerance":{"type":"number","minimum":0}}}
             ]}},
         "expected_changes":{"type":"object","additionalProperties":false,"properties":{"modified":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"added":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"removed":{"type":"array","uniqueItems":true,"items":{"type":"string"}}},"description":"Closed-world check: after staging, added and removed must equal the staged-minus-source and source-minus-staged top-level Model handle sets, and modified must equal the handles both the readback and diff report as modified (handles or batch IDs); otherwise nothing is published (EXPECTED_CHANGES_MISMATCH). Edits diff cannot confirm (invisible-layer entities, lineweight/linetype, moves within tolerance, unresolved curves, more than 500 modified entities) are refused with CLOSED_WORLD_UNVERIFIED; omit expected_changes for them."},
+        "dimension_styles":"#,dimension_styles_schema!(),r#",
         "operations":"#,operations_schema!(),r#"
     }
 }"#);

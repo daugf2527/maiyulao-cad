@@ -18,6 +18,8 @@ struct Edit {
     snapshot_version: String,
     operations: Vec<Value>,
     #[serde(default)]
+    dimension_styles: Vec<super::schema::Style>,
+    #[serde(default)]
     max_operations: Option<usize>,
     #[serde(default)]
     dry_run: bool,
@@ -25,6 +27,17 @@ struct Edit {
     assertions: Vec<super::evidence::Assertion>,
     #[serde(default)]
     expected_changes: Option<super::closed_world::ExpectedChanges>,
+}
+
+fn apply_request(
+    working: &mut acadrust::CadDocument,
+    styles: Vec<super::schema::Style>,
+    operations: Vec<Value>,
+) -> Result<Batch, crate::CadError> {
+    super::dimensions::add_styles(working, styles)?;
+    let mut batch = Batch::new();
+    batch.run(working, operations, true)?;
+    Ok(batch)
 }
 
 pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
@@ -106,8 +119,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let _working_budget = crate::memory_budget::reserve("edit working copy", estimate)?;
     let mut working = (**original).clone();
     check_cancelled()?;
-    let mut batch = Batch::new();
-    batch.run(&mut working, request.operations, true)?;
+    let mut batch = apply_request(&mut working, request.dimension_styles, request.operations)?;
     super::associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
     // Re-check encoding on the mutated working document so edits introducing non-ASCII
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.
