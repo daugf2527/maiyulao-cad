@@ -664,7 +664,9 @@ jobs:
   sync-back:
     name: Sync Tier-B installers back to main
     needs: [publish-github-release]
-    if: ${{ !inputs.python_only && !inputs.skip_macos }}
+    # Disabled by default: set repo variable ENABLE_SYNC_BACK=true when Tier-B
+    # installer files (including server.json) are ready to be synced back to main.
+    if: ${{ vars.ENABLE_SYNC_BACK == 'true' && !inputs.python_only && !inputs.skip_macos }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -726,7 +728,9 @@ jobs:
   publish-mcp-registry:
     name: Publish to Official MCP Registry (after sync-back)
     needs: [publish-github-release, sync-back]
-    if: ${{ !inputs.python_only && !inputs.skip_macos }}
+    # Disabled by default: set repo variable ENABLE_MCP_REGISTRY_PUBLISH=true to
+    # allow MCP Registry publishing independently of skip_macos.
+    if: ${{ !cancelled() && vars.ENABLE_MCP_REGISTRY_PUBLISH == 'true' && !inputs.python_only && needs.publish-github-release.result == 'success' && (needs.sync-back.result == 'success' || needs.sync-back.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
