@@ -23,7 +23,7 @@ geo-033 = { package = "geo", path = "../crates/geo-compat-033" }
 rstar = { path = "../crates/rstar-compat" }
 
 [workspace.dependencies]
-acadrust = { git = "https://github.com/daugf2527/acadrust.git", rev = "1bedc333f752d2253d5bb246cc0800c5764f81dc" }
+acadrust = { git = "https://github.com/daugf2527/acadrust.git", rev = "76ca11bbe6bc5c90abf15ffd3fa01cd35dc59a89" }
 tempfile = "3"
 walkdir = "3.1"
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
