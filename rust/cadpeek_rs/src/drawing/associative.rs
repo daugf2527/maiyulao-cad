@@ -383,8 +383,8 @@ pub(super) fn reconcile_and_propagate(
     batch: &mut Batch,
 ) -> Result<(), crate::CadError> {
     propagate(original, working, batch)?;
-    // Only now: a boundary with just a new link has no transform to propagate.
-    batch.record_links(original);
+    // Only now: an entity that kept its geometry has no transform to propagate.
+    batch.record_geometry_kept(original);
     Ok(())
 }
 
@@ -488,7 +488,8 @@ fn propagate(
             batch.propagated_hatches.insert(h_hatch, sim);
             batch.associations_updated = true;
         } else {
-            let old = original
+            // Not the source: this edit may have changed the color or layer of the hatch.
+            let old = working
                 .get_entity(h_hatch)
                 .ok_or_else(|| crate::CadError::runtime("missing associative HATCH"))?;
             let next = transformed_hatch(old, sim).map_err(crate::CadError::invalid_args)?;
@@ -779,7 +780,7 @@ pub(super) fn create_from_refs(
         if !reactors.contains(&hatch_handle) {
             reactors.push(hatch_handle);
         }
-        batch.linked.insert(*bh);
+        batch.geometry_kept.insert(*bh);
     }
     if local_associative_hatch_boundaries(doc, hatch_handle).is_none() {
         return Err("associative hatch failed reciprocal boundary verification".into());
