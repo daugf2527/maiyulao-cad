@@ -55,7 +55,7 @@ async function changeEach(doc: StoredDoc, action: EachAction, targets: EditTarge
     }
     if (changed.length === 0) throw targets.length > 1 ? new CliError('EDIT_NONE', 'All of these objects are protected.') : reason!
   }
-  const next = await createDoc(doc.name, write)
+  const next = await createDoc(doc.name, doc, write)
   keepFingerprint(next, written)
   const done = new Set(changed.map((target) => target.handle_hex))
   return { doc: next, skipped: targets.flatMap(({ handle_hex }) => (done.has(handle_hex) ? [] : [handle_hex])) }
@@ -66,7 +66,7 @@ async function changeTogether(doc: StoredDoc, operations: object[], signal: Abor
   const input = JSON.stringify({ snapshot_version: await fingerprint(doc, signal), operations })
   let written: Json = {}
   try {
-    const next = await createDoc(doc.name, async (out) => {
+    const next = await createDoc(doc.name, doc, async (out) => {
       written = await runCli(['annotate', doc.file, '--edit', '-', `--out=${out}`], { signal, input })
     })
     keepFingerprint(next, written)

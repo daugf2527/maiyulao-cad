@@ -85,7 +85,9 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 ## Safety
 
 - Run the CLI with an argument list, never through a shell.
-- Every `/api` route stays behind `server/guard.ts`.
+- Every `/api` route stays behind `server/guard.ts`, which only answers this page on this computer.
+- Read the name of a layout or a block from a request with `nameOf` in `server/routes/request.ts`.
+- Every copy of a drawing is made by `createDoc` in `server/documents/store.ts`, which keeps their total size under a limit.
 - Text and SVG from a drawing are untrusted. SVG must pass through `prepareSvg`.
 - Never commit private drawings or personal paths. Samples come from `tests/fixtures/public_dwgs/`.
 

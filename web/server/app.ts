@@ -8,6 +8,11 @@ import { sheetRoutes } from './routes/sheet.ts'
 
 export const app = new Hono().basePath('/api')
 
+/** The browser must believe the type of an answer, and never guess it from the content. */
+app.use('*', async (c, next) => {
+  await next()
+  c.header('X-Content-Type-Options', 'nosniff')
+})
 app.use('*', localOnly)
 
 app.onError((error, c) => {

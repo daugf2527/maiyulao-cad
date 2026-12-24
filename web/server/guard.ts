@@ -1,3 +1,4 @@
+import type { HttpBindings } from '@hono/node-server'
 import type { MiddlewareHandler } from 'hono'
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
@@ -10,19 +11,27 @@ function isLocalUrl(value: string): boolean {
   }
 }
 
-export function isAllowed(headers: { host?: string; origin?: string; client?: string }): boolean {
-  if (!headers.host || !isLocalUrl(`http://${headers.host}`)) return false
-  if (headers.origin && !isLocalUrl(headers.origin)) return false
-  return headers.client === 'web'
+/** IPv4 addresses can also come written as IPv6. */
+const isThisComputer = (address: string) => address === '::1' || /^(::ffff:)?127\./.test(address)
+
+type Caller = { address?: string; host?: string; origin?: string; client?: string }
+
+export function isAllowed({ address, host, origin, client }: Caller): boolean {
+  if (!address || !isThisComputer(address)) return false
+  if (!host || !isLocalUrl(`http://${host}`)) return false
+  if (origin && origin !== `http://${host}`) return false
+  return client === 'web'
 }
 
 /**
- * Other websites open in the same browser can send requests to a local server.
- * The Host check stops DNS rebinding. The custom header cannot be sent across
+ * Another computer can write any header it likes, so its address is what counts.
+ * Other websites and local apps open in the same browser can send requests to a local server.
+ * The Host check stops DNS rebinding, and the origin must be this page with its own port. The custom header cannot be sent across
  * origins without a CORS preflight, and this server never approves one.
  */
-export const localOnly: MiddlewareHandler = async (c, next) => {
+export const localOnly: MiddlewareHandler<{ Bindings: Partial<HttpBindings> }> = async (c, next) => {
   const allowed = isAllowed({
+    address: c.env?.incoming?.socket.remoteAddress,
     host: c.req.header('host'),
     origin: c.req.header('origin'),
     client: c.req.header('x-maiyulao-client'),

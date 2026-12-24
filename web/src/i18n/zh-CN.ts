@@ -509,6 +509,8 @@ export const zhCN: Messages = {
     HELPER_DOWN: '应用没有运行，请用 "npm run dev" 启动。',
     TIMEOUT: '耗时太长，已停止。',
     DOC_GONE: '这张图纸已关闭，请重新打开。',
+    STORAGE_FULL: '临时存储空间已满，请关闭不需要的图纸再试。',
+    BAD_NAME: '这个名称无效。',
     NO_SIZE: '无法读取这张图纸的范围。',
     BAD_EDIT: '无法进行这个修改。',
     EDIT_TOO_MANY: '一次处理的对象太多，每次最多 1,024 项修改。',

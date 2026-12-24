@@ -6,9 +6,10 @@ import { layerTable } from '../drawing/layerTable.ts'
 import { propertiesOf } from '../drawing/properties.ts'
 import { renderDrawing } from '../drawing/render.ts'
 import { objectsIn, sceneOf } from '../drawing/scene.ts'
-import { docOf, sheetArgs } from './request.ts'
+import { docOf, nameOf, sheetArgs } from './request.ts'
 
 const ONE_POINT = 200
+const MAX_SEARCH = 255
 /** Far more than a normal drawing has. It only keeps an extreme one from filling the browser's memory. */
 const WHOLE_AREA = 100_000
 
@@ -33,9 +34,9 @@ export const sheetRoutes = new Hono()
   .get('/measure', ask('measure'))
   .get('/rooms', ask('measure', () => ['--rooms', '--limit=0']))
   .get('/audit', ask('audit'))
-  .get('/instances', ask('measure', (c) => ['--instances', `--block=${c.req.query('block') ?? ''}`, '--limit=2000']))
+  .get('/instances', ask('measure', (c) => ['--instances', `--block=${nameOf(c.req.query('block'))}`, '--limit=2000']))
   .get('/search', async (c) => {
-    const text = c.req.query('text')?.trim()
+    const text = c.req.query('text')?.trim().slice(0, MAX_SEARCH)
     return text ? ask('query', () => [`--text=${text}`, '--limit=40'])(c) : c.json({ total: 0, hits: [] })
   })
   .get('/at', async (c) => {

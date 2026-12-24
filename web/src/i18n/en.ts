@@ -527,6 +527,8 @@ export const en = {
     HELPER_DOWN: 'The app is not running. Start it with "npm run dev".',
     TIMEOUT: 'This took too long, so it was stopped.',
     DOC_GONE: 'This drawing is no longer open. Please open it again.',
+    STORAGE_FULL: 'There is no room for more copies of drawings. Close the drawings you do not need, then try again.',
+    BAD_NAME: 'That name is not valid.',
     NO_SIZE: 'The size of this drawing could not be read.',
     BAD_EDIT: 'That change is not possible.',
     EDIT_TOO_MANY: 'That is too many objects at once. Up to 1,024 changes work at a time.',

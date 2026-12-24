@@ -3,7 +3,7 @@ import { EXPORT_KINDS, type ExportKind, type NoteText } from '../../shared/types
 import { CliError } from '../cli/run.ts'
 import { askOnce, getDoc } from '../documents/store.ts'
 import { exportDoc, exportRedline } from '../exports/export.ts'
-import { docOf, layoutOf, sheetArgs } from './request.ts'
+import { docOf, layoutOf, nameOf, sheetArgs } from './request.ts'
 
 function fileResponse(file: Awaited<ReturnType<typeof exportDoc>>) {
   return new Response(file.data, {
@@ -35,8 +35,7 @@ export const fileRoutes = new Hono()
   .post('/docs/:id/export', async (c) => {
     const body = await c.req.json<Record<string, unknown>>()
     if (!isExportKind(body.kind)) throw new CliError('BAD_EXPORT', 'That export type is not supported.')
-    const layout = typeof body.layout === 'string' ? body.layout : 'auto'
-    const options = { layout, notes: parseNotes(body.notes), includeAudit: body.includeAudit === true }
+    const options = { layout: nameOf(body.layout ?? 'auto'), notes: parseNotes(body.notes), includeAudit: body.includeAudit === true }
     return fileResponse(await exportDoc(docOf(c), body.kind, options))
   })
   .get('/diff', async (c) => {
