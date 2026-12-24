@@ -599,6 +599,11 @@ fn decode_dwg_tarch_single_scan(
         {
             return Some(sym);
         }
+        if let Some(ac21) =
+            crate::domains::tarch_legacy_ac1021::decode_ac1021_entity(dxf_name, raw, ps, ver)
+        {
+            return Some(ac21);
+        }
         if let Some(annot) =
             crate::domains::tarch_legacy_annot::decode_legacy_annot(dxf_name, raw, ps, ver)
         {
