@@ -7,7 +7,7 @@
 set -eu
 
 REPO="daugf2527/maiyulao-cad"
-FALLBACK_VERSION="v12.2.0"
+FALLBACK_VERSION="v12.3.0"
 PROXY="${GH_PROXY:-}"
 SKIP_VERIFY="${MAIYULAO_SKIP_VERIFY:-0}"
 
@@ -77,6 +77,27 @@ lookup_builtin_sha256() {
   ver="$1"
   asset_name="$2"
   case "${ver}:${asset_name}" in
+    v12.3.0:maiyulao-cad-v12.3.0-android-aarch64.tar.gz)
+      printf '%s' "e0841cf727e7ca0e5bb2f4c2f265f5f1770478d6381d0c984fed4be83680fa49"
+      ;;
+    v12.3.0:maiyulao-cad-v12.3.0-darwin-arm64.tar.gz)
+      printf '%s' "ba21fb76ef37a5e208793e10c8921b6d4f1cfaff8a78888b19049fd5afacfb97"
+      ;;
+    v12.3.0:maiyulao-cad-v12.3.0-darwin-x86_64.tar.gz)
+      printf '%s' "5a0dc053177e816d2e43c405256ee9e66935627acd9155df36d4ebf149736fa8"
+      ;;
+    v12.3.0:maiyulao-cad-v12.3.0-linux-aarch64.tar.gz)
+      printf '%s' "ab95a4b7d15bfeb54e6a8ca96c6dda972bcfcf06e0a0e4786458c33c5b2012b0"
+      ;;
+    v12.3.0:maiyulao-cad-v12.3.0-linux-x86_64.tar.gz)
+      printf '%s' "5f033a7c6a40f38375d9b3ce964825a30331598d1bbc2cc81a09b8d0b476c6e0"
+      ;;
+    v12.3.0:maiyulao-cad-v12.3.0-windows-x86_64.zip)
+      printf '%s' "a2d443177cfc341f5e809c9df3a8cbfd558b98827cb0918becea226b30c63e28"
+      ;;
+    v12.3.0:maiyulao-cad-v12.3.0-windows-x86_64-win7.zip)
+      printf '%s' "16860331639a7ea9421b55b785fdffedb27f8811c64d5e9cff1832a4d1c38a6a"
+      ;;
     v12.2.0:maiyulao-cad-v12.2.0-android-aarch64.tar.gz)
       printf '%s' "4076d71d1519b481af9181734686b835289f9d94b8d0181bae258db0f73290fc"
       ;;
