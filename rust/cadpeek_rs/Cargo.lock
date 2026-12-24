@@ -2103,6 +2103,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "mimalloc",
+ "miniz_oxide 0.9.1",
  "nalgebra",
  "petgraph",
  "proj4rs",
