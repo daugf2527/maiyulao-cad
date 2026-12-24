@@ -133,7 +133,7 @@ not editable targets.
 | `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
-| `set` | Layer, color, lineweight, linetype; LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
+| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
 
 For crossing lines use `picks` to select the two **retained** sides in input
 order. Without picks the intersection must be at or beyond both segments'
@@ -511,7 +511,9 @@ for the physical page. Print at actual size, not "fit to page".
 
 Layers take `plot`, `lineweight` (50 or `"0.50mm"`) and `linetype`. Define
 custom linetypes in `linetypes`, e.g. `[{"name":"DASHED","pattern":[12.7,-6.35]}]`.
-Entities may override color, lineweight and linetype. TEXT `justify` (alias
+Entities may override color, lineweight and linetype. `color` takes 1 to 255,
+`"ByLayer"` or `"ByBlock"`; `lineweight` also takes these two names and
+`"Default"`. TEXT `justify` (alias
 `align`) takes L/C/R or TL/TC/TR, ML/MC/MR, BL/BC/BR. Polyline `bulges`
 has one number per vertex; the last must be zero for open paths. A closed
 two-vertex polyline can use an arc and a chord or two distinct arcs. HATCH

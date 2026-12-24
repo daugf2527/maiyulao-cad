@@ -44,6 +44,38 @@ impl Weight {
         }
         Ok(w)
     }
+
+    /// The names an entity accepts in addition to `native`. A layer cannot follow a layer or block.
+    fn named(&self) -> Option<LineWeight> {
+        let Self::Millimeters(name) = self else {
+            return None;
+        };
+        [LineWeight::ByLayer, LineWeight::ByBlock, LineWeight::Default]
+            .into_iter()
+            .find(|w| name.trim().eq_ignore_ascii_case(&w.to_string()))
+    }
+}
+
+/// Color of an entity: an ACI number, or a name to follow its layer or block.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum EntityColor {
+    Index(serde_json::Number),
+    Name(String),
+}
+
+impl EntityColor {
+    fn native(&self) -> Option<Color> {
+        match self {
+            Self::Index(n) => {
+                let index = u8::try_from(n.as_u64()?).ok()?;
+                (index != 0).then_some(Color::Index(index))
+            }
+            Self::Name(s) if s.trim().eq_ignore_ascii_case("ByLayer") => Some(Color::ByLayer),
+            Self::Name(s) if s.trim().eq_ignore_ascii_case("ByBlock") => Some(Color::ByBlock),
+            Self::Name(_) => None,
+        }
+    }
 }
 
 pub(super) fn linetypes(doc: &mut CadDocument, specs: Vec<LineTypeSpec>) -> Result<(), String> {
@@ -87,19 +119,23 @@ pub(super) fn apply(
     doc: &CadDocument,
     e: &mut EntityType,
     w: Option<Weight>,
-    color: Option<u8>,
+    color: Option<EntityColor>,
     lt: Option<String>,
 ) -> Result<(), String> {
     let c = e.common_mut();
     if let Some(w) = w {
-        c.line_weight = w.native()?;
+        c.line_weight = match w.named() {
+            Some(named) => named,
+            None => w.native()?,
+        };
     }
-    if let Some(index) = color {
-        if index == 0 {
-            return Err("color must be 1..255".into());
-        }
-        c.color = Color::from_index(index.into());
+    if let Some(color) = color {
+        c.color = color
+            .native()
+            .ok_or("color must be 1..255, \"ByLayer\" or \"ByBlock\"")?;
+        // The DWG writer would otherwise store the color book entry again.
         c.color_name = None;
+        c.color_book_handle = None;
     }
     if let Some(name) = lt {
         let resolved = line_type(doc, &name)?;
