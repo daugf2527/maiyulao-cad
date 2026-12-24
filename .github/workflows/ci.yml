@@ -93,9 +93,9 @@ jobs:
           cargo nextest run --locked --no-tests=pass --workspace --exclude maiyulao-cad
 
   rust-cli-ci:
-    name: Rust CLI Build (ci profile for Python)
+    name: Rust CLI Build (ci profile for Python & Web UI)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -517,6 +517,33 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+
+  web-cli:
+    name: Web UI Smoke Test (real CLI)
+    needs: [changes, rust-cli-ci]
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Download Linux CI CLI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-cli-ci
+          path: rust/cadpeek_rs/target/ci
+      - run: npm ci
+      - name: Run the web UI with the CLI from this commit
+        run: |
+          export MAIYULAO_CAD_BIN="$GITHUB_WORKSPACE/rust/cadpeek_rs/target/ci/maiyulao-cad"
+          chmod +x "$MAIYULAO_CAD_BIN"
+          npm run test:cli
 
   npm-pack:
     name: npm Package Check

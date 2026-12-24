@@ -85,10 +85,12 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 ## Safety
 
 - Run the CLI with an argument list, never through a shell.
-- Every `/api` route stays behind `server/guard.ts`, which only answers this page on this computer.
-- Read the name of a layout or a block from a request with `nameOf` in `server/routes/request.ts`.
-- Every copy of a drawing is made by `createDoc` in `server/documents/store.ts`, which keeps their total size under a limit.
-- Text and SVG from a drawing are untrusted. SVG must pass through `prepareSvg`.
+- Every `/api` route stays behind `server/guard.ts`, which only answers this page on this computer. It is made for one person on one computer, and the README says so.
+- Read a JSON body with `bodyOf` in `server/routes/request.ts`, and give every list a limit.
+- Read the name of a layout or a block from a request with `nameOf` in `server/routes/request.ts`. Inside a body, use `isName` in `server/names.ts`.
+- Every copy of a drawing is made by `createDoc` in `server/documents/store.ts`, and every other file by `withTemp` beside it. They keep the total size under a limit.
+- Pass the request's `signal` to every CLI command.
+- Text and SVG from a drawing are untrusted. SVG must pass through `prepareSvg`, which only keeps the elements and attributes that the CLI draws with. When the CLI draws with a new one, add it there.
 - Never commit private drawings or personal paths. Samples come from `tests/fixtures/public_dwgs/`.
 
 ## Before you say it is done
@@ -97,6 +99,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 npm run lint
 npm test
 npm run build
+npm run test:cli   # needs the CLI
 ```
 
 Then open the page and try the change in English and Chinese, in light mode and dark mode, and at phone width.
