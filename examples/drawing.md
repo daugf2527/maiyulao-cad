@@ -128,8 +128,8 @@ not editable targets.
 | `break` | Project `at` (alias `from`) and optional `to` onto the curve. One interior point splits an open path; two interior points remove a gap. Closed curves require two points and remove the forward interval. |
 | `fillet` | Two LINE `refs` or `handles`, `radius` in model units. A positive radius inserts a native tangent ARC. Zero trims/extends to a sharp corner, retaining both handles. |
 | `chamfer` | Two LINE `refs` or `handles`, positive setbacks `distance` and optional `distance2` (defaults to the first). Creates a LINE. |
-| `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. |
-| `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. |
+| `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT and static INSERT. Text stays readable unless `MIRRTEXT` is 1 in the drawing. |
+| `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. Same types as `mirror`. |
 | `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
