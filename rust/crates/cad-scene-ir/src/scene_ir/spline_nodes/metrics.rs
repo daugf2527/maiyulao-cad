@@ -70,7 +70,7 @@ pub(in crate::scene_ir) fn integrate_partition(
             let at = |point: [f64; 2], node: [f64; 2]| {
                 let residual =
                     (point[0] - offset[0] - node[0]).hypot(point[1] - offset[1] - node[1]);
-                if !(residual <= tol) {
+                if residual.is_nan() || residual > tol {
                     crate::cad_trace!("topo.partition_refused","reason"=>"displaced_parameter",
                         "source"=>src,"residual"=>residual,"tolerance"=>tol);
                     return false;
