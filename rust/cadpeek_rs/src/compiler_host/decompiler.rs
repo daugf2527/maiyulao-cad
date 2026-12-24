@@ -743,6 +743,10 @@ fn emit_referenced_blocks(
                 || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
             if emitted {
                 count += 1;
+            } else {
+                // Referenced blocks are decompiled separately from top-level entities.
+                // Keep unsupported members visible in loss_report instead of silently dropping them.
+                ctx.skip(&entity_type_label(ent));
             }
         }
         if count == 0 {
