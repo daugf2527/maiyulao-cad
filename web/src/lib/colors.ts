@@ -1,4 +1,4 @@
-import type { Theme } from '../../../lib/types.ts'
+import type { Theme } from './types.ts'
 
 function toHsl(hex: string): [number, number, number] {
   const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number]
@@ -73,7 +73,10 @@ function readable(hex: string, theme: Theme): string {
   return `#${channels.map((value) => toHex(value + (end - value) * high + 0.5)).join('')}`
 }
 
-/** The colour of new objects on a layer, the same as in the CLI's picture, so nothing changes when that arrives. */
+/** AutoCAD's palette as it is in the file, for choosing a colour. */
+export const paletteColor = (index: number, theme: Theme) => aciHex(index) ?? SEVEN[theme]
+
+/** The colour of a colour number on the page, the same as in the CLI's picture, so nothing changes when that arrives. */
 export function aciColor(index: number, theme: Theme): string {
   const hex = aciHex(index)
   return softenColor(hex ? readable(hex, theme) : SEVEN[theme], theme)

@@ -56,6 +56,7 @@ export function leaves(action: ChangeAction): boolean {
     case 'array':
     case 'polar':
     case 'offset':
+    case 'set':
       return false
     case 'mirror':
       return !action.keep_source

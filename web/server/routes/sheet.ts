@@ -3,6 +3,7 @@ import type { Box } from '../../shared/types.ts'
 import { CliError } from '../cli/run.ts'
 import { askOnce } from '../documents/store.ts'
 import { layerTable } from '../drawing/layerTable.ts'
+import { propertiesOf } from '../drawing/properties.ts'
 import { renderDrawing } from '../drawing/render.ts'
 import { objectsIn, sceneOf } from '../drawing/scene.ts'
 import { docOf, sheetArgs } from './request.ts'
@@ -28,6 +29,7 @@ export const sheetRoutes = new Hono()
   .get('/inspect', ask('inspect'))
   .get('/layers', ask('query', () => ['--group-by=layer']))
   .get('/layer-table', async (c) => c.json(await layerTable(docOf(c), c.req.raw.signal)))
+  .get('/properties', async (c) => c.json(await propertiesOf(docOf(c), c.req.raw.signal)))
   .get('/measure', ask('measure'))
   .get('/rooms', ask('measure', () => ['--rooms', '--limit=0']))
   .get('/audit', ask('audit'))

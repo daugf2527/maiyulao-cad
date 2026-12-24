@@ -47,10 +47,23 @@ export type Shape =
   | { type: 'arc'; center: Vec; radius: number; start_deg: number; end_deg: number }
   | { type: 'text'; at: Vec; value: string; height: number; rotation_deg: number }
 
+/** The line weights that CAD programs know, in hundredths of a millimetre. */
+export const LINE_WEIGHTS = [0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211]
+/** New values for the chosen objects, with the CLI's own names. `value` is the text of a TEXT or MTEXT. */
+export type Settings = { layer?: string; color?: number; linetype?: string; lineweight?: number; value?: string }
+/**
+ * What an object has of its own. What it takes from its layer is left out. The numbers are those of DXF: colour 0 and
+ * line weight -2 follow the block, and line weight -3 is the default. A colour outside the palette is `#rrggbb`.
+ */
+export type Own = { color?: number | string; lineType?: string; weight?: number; text?: string; styled?: true }
+/** `styled` text has fonts or colours inside it, which are lost when it changes. */
+export type Properties = { showWeights: boolean; lineTypes: string[]; own: Record<string, Own> }
+
 /** Changes where every chosen object goes its own way, so one that the CLI refuses can be left out. */
 export type EachAction =
   | { op: 'move' | 'copy'; delta: Vec }
   | { op: 'delete' }
+  | ({ op: 'set' } & Settings)
   /** With `copy_at`, the originals stay. It is any point of the objects away from `center`. */
   | { op: 'rotate'; center: Vec; angle_deg: number; copy_at?: Vec }
   | { op: 'scale'; center: Vec; factor: number; copy_at?: Vec }
@@ -75,6 +88,8 @@ export type EditAction = ChangeAction | AddAction
 export type EditRequest = { action: EditAction; targets: EditTarget[] }
 /** The CLI's own limit for one text (`check_text` in properties.rs). */
 export const MAX_TEXT = 255
+/** The same for a text with several lines (`encode_mtext_content` in entities.rs). */
+export const MAX_LONG_TEXT = 16_384
 /** The CLI's own limit for one edit (`EditRequest` in transaction.rs). */
 export const MAX_TARGETS = 1024
 

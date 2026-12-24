@@ -4,7 +4,7 @@ A local page for opening, measuring, checking and comparing DWG and DXF drawings
 
 ## Start
 
-You need Node.js 22.12 or newer, and the `maiyulao-cad` CLI on your `PATH`.
+You need Node.js 22.12 or newer, and the `maiyulao-cad` CLI on your `PATH`. Version 12.2 or newer is best, because older ones cannot change text with several lines.
 
 ```bash
 npm install

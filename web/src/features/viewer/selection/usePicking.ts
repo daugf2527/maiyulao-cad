@@ -52,5 +52,13 @@ export function usePicking({ docId, sheet, hidden, onFocus, notify }: Options) {
       void ask(api.inside(docId, sheet, box), (all) => all.filter((entity) => touches(box, entity, hidden)), 'replace'),
     /** Returns false when none of them are there any more. */
     pickHandles: (handles: string[]) => ask(api.objects(docId, sheet, handles), (all) => all, 'replace'),
+    /** Reads selected objects again, after a change gave them another size. */
+    refresh: async (handles: string[]) => {
+      const { entities } = await api.objects(docId, sheet, handles)
+      const fresh = new Map(entities.map((entity) => [entity.handle_hex, entity]))
+      onFocus((focus) =>
+        focus?.kind === 'entities' ? { ...focus, entities: focus.entities.map((entity) => fresh.get(entity.handle_hex) ?? entity) } : focus,
+      )
+    },
   }
 }

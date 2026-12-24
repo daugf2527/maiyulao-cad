@@ -2,7 +2,7 @@ import type { ChangeTool, DrawTool } from './types.ts'
 
 export type CommandId =
   | DrawTool | ChangeTool | 'undo' | 'redo' | 'distance' | 'pan' | 'zoom' | 'note' | 'save' | 'open'
-  | 'grid' | 'gridSnap' | 'ortho' | 'help'
+  | 'grid' | 'gridSnap' | 'ortho' | 'lineWeights' | 'properties' | 'textEdit' | 'help'
 
 /** AutoCAD's names, the short one first. NOTE is the only one that AutoCAD does not have. */
 export const COMMANDS: { id: CommandId; names: string[] }[] = [
@@ -26,6 +26,8 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
   { id: 'chamfer', names: ['CHA', 'CHAMFER'] },
   { id: 'array', names: ['AR', 'ARRAY'] },
   { id: 'erase', names: ['E', 'ERASE'] },
+  { id: 'properties', names: ['PR', 'PROPS', 'PROPERTIES', 'MO', 'CH'] },
+  { id: 'textEdit', names: ['ED', 'TEXTEDIT', 'DDEDIT'] },
   { id: 'undo', names: ['U', 'UNDO'] },
   { id: 'redo', names: ['REDO'] },
   { id: 'distance', names: ['DI', 'DIST'] },
@@ -37,11 +39,12 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
   { id: 'grid', names: ['GRID'] },
   { id: 'gridSnap', names: ['SNAP', 'SN'] },
   { id: 'ortho', names: ['ORTHO'] },
+  { id: 'lineWeights', names: ['LW', 'LWEIGHT', 'LWDISPLAY'] },
   { id: 'help', names: ['HELP'] },
 ]
 
 /** Short names of AutoCAD commands that are not here, such as S for STRETCH. They must not start another command instead. */
-const OTHERS = new Set(['B', 'CH', 'D', 'EXT', 'FI', 'G', 'GR', 'H', 'HE', 'LI', 'MO', 'OP', 'PA', 'R', 'RE', 'S', 'UN'])
+const OTHERS = new Set(['B', 'D', 'EXT', 'FI', 'G', 'GR', 'H', 'HE', 'LI', 'OP', 'PA', 'R', 'RE', 'S', 'UN'])
 export const isOther = (typed: string) => OTHERS.has(typed.toUpperCase())
 
 /** What to type for a command, as short as it gets. */

@@ -1,4 +1,4 @@
-import type { Box, ChangeAction, Edge, EditTarget, Entity, NoteText, Vec } from '../../shared/types.ts'
+import type { Box, ChangeAction, Edge, EditTarget, Entity, NoteText, Settings, Vec } from '../../shared/types.ts'
 
 export type { Doc, Entity } from '../../shared/types.ts'
 
@@ -98,6 +98,8 @@ export type ChangeTool =
 export type Sketch = { gone: Edge[]; shown: Edge[] }
 /** `targets` is left out when the change is about the selected objects. */
 export type Edit = { action: ChangeAction; targets?: EditTarget[]; sketch?: Sketch }
+/** Objects that got new values, such as another layer. Their lines stayed as they were. */
+export type SetStep = { handles: string[]; settings: Settings }
 export type DrawTool = 'line' | 'polyline' | 'rectangle' | 'circle' | 'arc' | 'text'
 /** The running command. `select` means that none is running. */
 export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | ChangeTool | DrawTool
@@ -108,7 +110,7 @@ export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | ChangeTool 
 export type Mode = 'select' | 'pan' | 'zoom' | 'point' | 'pick' | 'wait' | 'note' | 'write'
 
 /** AutoCAD's drawing aids, from the status bar. */
-export type Aid = 'grid' | 'gridSnap' | 'ortho' | 'polar' | 'snap' | 'track'
+export type Aid = 'grid' | 'gridSnap' | 'ortho' | 'polar' | 'snap' | 'track' | 'lineWeights'
 
 export type ToastMessage = { message: string; bad?: boolean; action?: { label: string; run: () => void } }
 /** Shows a short message above the command line. */

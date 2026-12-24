@@ -33,6 +33,8 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
         command('chamfer'),
         command('array'),
         command('erase', keys.erase),
+        command('properties'),
+        { ...command('textEdit'), then: words.orDoubleClick },
       ],
     },
     {
@@ -44,6 +46,7 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
         { action: words.gridSnap, keys: keys.gridSnap },
         { action: words.polar, keys: keys.polar },
         { action: words.track, keys: keys.track, then: words.restFirst },
+        { ...command('lineWeights'), action: words.lineWeights },
       ],
     },
     {

@@ -15,6 +15,8 @@ test('finds the object the CLI complains about', () => {
   assert.deepEqual([...blamed('LOSSY_WRITE_REFUSED: draw order reference from 0x2DF to 0xA4CEE would be invalidated', handles)], ['A4CEE'])
   const hatch = 'InvalidArgs: associative HATCH 4DCC2 requires co-transforming all 43 boundary handles [4DCC4, 4DCF0]; missing 4DCC4'
   assert.deepEqual([...blamed(hatch, handles)], ['4DCF0'])
+  assert.deepEqual([...blamed('entity_properties(1: first=0x43)', handles)], ['43'])
+  assert.equal(blamed('entity_properties(1: first=0x43), objects(14)', handles).size, 0)
   assert.equal(blamed('InvalidArgs: edits of drawings with external references are unsupported', handles).size, 0)
 })
 
@@ -31,6 +33,9 @@ test('turns each refusal into a code the page can explain', () => {
   assert.equal(codeFor('operations[0]: offset collapsed or produced multiple paths'), 'EDIT_OFFSET')
   assert.equal(codeFor('operations[0]: join needs an ordered chain with unique matching endpoints'), 'EDIT_JOIN')
   assert.equal(codeFor('operations[0]: corner exceeds available line or coordinate precision'), 'EDIT_CORNER_BIG')
+  assert.equal(codeFor('operations[0]: set requires a change'), 'EDIT_SAME')
+  assert.equal(codeFor('operations[0]: value requires TEXT'), 'EDIT_OLD')
+  assert.equal(codeFor('operations[0]: value requires TEXT or MTEXT'), 'EDIT_KIND')
   assert.equal(codeFor('something new'), 'INVALID_ARGS')
 })
 
@@ -92,4 +97,20 @@ test('only well-formed changes get through, without anything extra', () => {
     { op: 'fillet', radius: -1, picks: [[0, 0], [1, 1]] },
     { op: 'explode' },
   ]) assert.throws(() => parse(bad), CliError)
+})
+
+test('new values are sent without the type of the object, which the CLI does not take here', () => {
+  assert.deepEqual(toOperations({ op: 'set', color: 1, lineweight: 50 }, [{ handle_hex: 'A', etype: 'LINE' }]), [
+    { op: 'set', color: 1, lineweight: 50, handle_hex: 'A' },
+  ])
+})
+
+test('only values that the CLI knows get through', () => {
+  const set = (settings: object) => parseEdit({ action: { op: 'set', ...settings }, targets: [{ handle_hex: '1F', etype: 'LINE' }] }).action
+  assert.deepEqual(set({ layer: 'Walls', color: 255, extra: 1 }), { op: 'set', layer: 'Walls', color: 255 })
+  assert.deepEqual(set({ lineweight: 0 }), { op: 'set', lineweight: 0 })
+  assert.deepEqual(set({ value: 'two\nlines' }), { op: 'set', value: 'two\nlines' })
+  for (const bad of [{}, { color: 256 }, { color: 1.5 }, { lineweight: 26 }, { lineweight: null }, { layer: '' }, { value: ' ' }, { color: 1, linetype: 3 }]) {
+    assert.throws(() => set(bad), CliError, JSON.stringify(bad))
+  }
 })

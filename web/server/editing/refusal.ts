@@ -11,7 +11,10 @@ const REASONS: [pattern: RegExp, code: string][] = [
   [/protected reactor|associative HATCH|associative hatch/, 'EDIT_LINKED'],
   [/locked (or missing )?layer/, 'EDIT_LOCKED'],
   [/protected extension dictionary|expected a static XY INSERT|source XDATA|vertex identifiers or variable widths/, 'EDIT_PROTECTED'],
-  [/unsupported XY entity|placement requires LINE|expected XY LINE|expected LINE|degenerate curve segment/, 'EDIT_KIND'],
+  [/set requires a change/, 'EDIT_SAME'],
+  // CLI 12.0 only changes TEXT. The page sends no wrong characters, so the second one is about MTEXT too.
+  [/value requires TEXT$|expected 1\.\.255 printable/, 'EDIT_OLD'],
+  [/unsupported XY entity|value requires TEXT|dimension set accepts|placement requires LINE|expected XY LINE|expected LINE|degenerate curve segment/, 'EDIT_KIND'],
   [/trim needs an interior cut|misses target|AMBIGUOUS_SNAP/, 'EDIT_NO_CUT'],
   [/extension needs one reachable end|no extendable end/, 'EDIT_NO_EDGE'],
   [/break requires distinct interior/, 'EDIT_BREAK'],
@@ -38,6 +41,8 @@ export function blamed(message: string, handles: string[]): Set<string> {
   const named = [
     ...message.matchAll(/reference from 0x[0-9A-F]+ to 0x([0-9A-F]+) would be invalidated/g),
     ...message.matchAll(/associative HATCH ([0-9A-F]+)/g),
+    // The values of this object would be lost. With more reasons in the message, it is the file and not the object.
+    ...message.matchAll(/^(?:LOSSY_WRITE_REFUSED: )?entity_\w+\(\d+: first=0x([0-9A-F]+)\)$/g),
   ].map((match) => match[1]!)
   const edges = /boundary handles \[([^\]]*)\]/.exec(message)?.[1]?.split(', ') ?? []
   const known = new Set([...named, ...edges])

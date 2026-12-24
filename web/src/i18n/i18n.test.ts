@@ -48,6 +48,9 @@ test('reads what the CLI says about a change', () => {
 test('never guesses a unit, in any language', () => {
   const metres = { name: 'Millimeters', to_meters: 0.001 }
   assert.equal(formatFor(en).length(1500, metres), '1.50 m')
+  assert.equal(formatFor(en).length(150, metres), '150 mm')
+  assert.equal(formatFor(en).area(15_000, metres), '15,000 mm²')
+  assert.equal(formatFor(en).area(2_500_000, metres), '2.50 m²')
   assert.equal(formatFor(en).area(3), '3.00 units²')
   assert.equal(formatFor(zhCN).length(1500, metres), '1.50 m')
   assert.equal(formatFor(zhCN).length(1500), '1,500.00 单位')

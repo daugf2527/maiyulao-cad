@@ -1,11 +1,21 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { leaves } from '../../../shared/matrix'
-import type { EditRequest } from '../../../shared/types'
+import type { EditAction, EditRequest } from '../../../shared/types'
 import { api } from '../../lib/api'
 import type { Doc } from '../../lib/types'
-import { canRedo, canUndo, currentOf, isUnsaved, markSaved, pushVersion, startHistory, step, type History } from './history'
+import { canRedo, canUndo, currentOf, isUnsaved, markSaved, pushVersion, startHistory, step, type History, type Version } from './history'
 
 const forget = (docs: Doc[]) => docs.forEach((doc) => api.forget(doc.id))
+
+/** What to remember about an edit. `handles` are the objects that the CLI did change. */
+function difference(action: EditAction, handles: string[]): Partial<Version> {
+  if (action.op === 'add') return { added: action }
+  if (action.op === 'set') {
+    const { op: _, ...settings } = action
+    return { set: { handles, settings } }
+  }
+  return leaves(action) ? { gone: handles } : {}
+}
 
 /** The open drawing with all its versions. Versions that can no longer be reached are deleted from the disk. */
 export function useHistory() {
@@ -58,9 +68,9 @@ export function useHistory() {
         return []
       }
       const { action, targets } = request
-      const gone = targets.flatMap(({ handle_hex }) => (skipped.includes(handle_hex) ? [] : [handle_hex]))
-      const version = { ...doc, ...(action.op === 'add' ? { added: action } : leaves(action) ? { gone } : {}) }
-      const { history: next, dropped } = pushVersion(latest.current!, version)
+      const left = new Set(skipped)
+      const changed = targets.flatMap(({ handle_hex }) => (left.has(handle_hex) ? [] : [handle_hex]))
+      const { history: next, dropped } = pushVersion(latest.current!, { ...doc, ...difference(action, changed) })
       forget(dropped)
       change(next)
       return skipped

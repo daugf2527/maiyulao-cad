@@ -6,6 +6,8 @@ These rules cover `web/` only. The rules in the repository's main `AGENTS.md` st
 
 A local page that shows what the `maiyulao-cad` CLI knows about a drawing. The CLI does all the CAD work. The page never parses a DWG or DXF itself, and files never leave the computer.
 
+There is one exception. No CLI command tells an object's own colour, line type and line weight, the line types in a drawing, or whether it shows line weights. `server/drawing/dxfProperties.ts` reads only these, and the codes inside a text, from the DXF copy that the CLI writes. Do not read anything else there. Remove it when `query` can answer this ([#452](https://github.com/daugf2527/maiyulao-cad/issues/452)).
+
 ## Performance first
 
 **Very important. This is part of every feature, not a later step.** The page must stay fast on a big drawing. Try every change on `canteen.dwg`, which has about 48,000 pieces.
@@ -50,6 +52,7 @@ To add a language, copy `en.ts`, translate it, and add it to `src/i18n/languages
 | `src/features/<name>/` | One folder for each feature, with its parts, hooks and tests |
 | `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `points/`, `selection/`, `notes/` |
 | `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts`. The steps of a drawing command are in `draft.ts`, and those of a command that changes objects are in `changes/`, written as the questions it asks. Its button is one line in `src/features/viewer/tools.ts` |
+| `src/features/properties/` | The layer, colour, line type, line weight and text of the selected objects |
 | `src/features/edit/` | Versions, undo, and changes that are on their way to the CLI |
 | `src/features/workspace/` | Joins the viewer and the panels. The only feature that may import other features |
 | `src/i18n/` | All text on the page, one file for each language |

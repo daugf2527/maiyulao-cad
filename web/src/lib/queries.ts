@@ -1,4 +1,4 @@
-import { queryOptions, type Query } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions, type Query } from '@tanstack/react-query'
 import { api } from './api'
 import type { Theme } from './types'
 
@@ -41,6 +41,9 @@ export const queries = {
     }),
   /** An edit never adds or removes a layer, so the first version answers for all of them. */
   layerTable: (id: string) => queryOptions({ queryKey: ['layer-table', id], queryFn: ({ signal }) => api.layerTable(id, signal) }),
+  /** What an edit sets is known at once, so the answer about an older version is good enough until this one is there. */
+  properties: (id: string) =>
+    queryOptions({ queryKey: ['properties', id], queryFn: ({ signal }) => api.properties(id, signal), placeholderData: keepPreviousData }),
   // Old marks would be in the wrong place after an edit, so this one starts empty.
   instances: (id: string, layout: string, block: string) =>
     queryOptions({ queryKey: ['instances', id, layout, block], queryFn: ({ signal }) => api.instances(id, layout, block, signal) }),

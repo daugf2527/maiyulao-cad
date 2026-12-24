@@ -31,6 +31,8 @@ function forOne(action: EachAction, target: EditTarget, id: string): Operation[]
       const { copy_at: at, center, factor } = action
       return at ? placed(target, id, at, grow(center, factor), { op: 'scale', factor }) : [{ ...action, ...named(target) }]
     }
+    case 'set':
+      return [{ ...action, handle_hex: target.handle_hex }]
     case 'mirror':
       return [{ ...action, handles: [target.handle_hex] }]
     case 'array': {

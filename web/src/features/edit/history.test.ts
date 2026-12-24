@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { canRedo, canUndo, changedSince, currentOf, isUnsaved, markSaved, pushVersion, startHistory, step } from './history.ts'
+import { canRedo, canUndo, changedSince, currentOf, isUnsaved, markSaved, pushVersion, setSteps, startHistory, step } from './history.ts'
 
 const doc = (id: string, bytes = 1) => ({ id, name: 'plan.dwg', bytes })
 const open = (...ids: string[]) => ids.slice(1).reduce((h, id) => pushVersion(h, doc(id)).history, startHistory(doc(ids[0]!)))
@@ -44,4 +44,12 @@ test('knows what was drawn and what changed since a version', () => {
   assert.deepEqual(changedSince(moved, 'c'), { added: [], gone: ['1F'] })
   // After an undo, a later version says nothing about the one on screen.
   assert.equal(changedSince(step(drawn, -1), 'c'), null)
+})
+
+test('an undo also takes back what was set', () => {
+  const set = (color: number) => ({ handles: ['1F'], settings: { color } })
+  const first = pushVersion(startHistory(doc('a')), { ...doc('b'), set: set(1) }).history
+  const second = pushVersion(first, { ...doc('c'), set: set(2) }).history
+  assert.deepEqual(setSteps(second), [set(1), set(2)])
+  assert.deepEqual(setSteps(step(second, -1)), [set(1)])
 })

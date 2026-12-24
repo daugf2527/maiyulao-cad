@@ -28,6 +28,10 @@ const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 export const lookUp = <T>(part: Record<string, T>, code: string): T | undefined =>
   Object.hasOwn(part, code) ? part[code] : undefined
 
+const short = (value: number) => value.toLocaleString('en', { maximumFractionDigits: 2 })
+/** Below these, metres have too few digits to be of use. */
+const SMALL = { length: 1, area: 0.1 }
+
 /** Values that contain words, in one language. Get it from `useI18n()`. */
 export function formatFor(t: Messages) {
   const unknown = t.units.unknown
@@ -35,11 +39,17 @@ export function formatFor(t: Messages) {
     unitName: (name?: string) => SHORT[name?.toLowerCase() ?? ''] ?? unknown,
 
     /** Drawings without a known unit are shown in plain "units". We never guess metres. */
-    length: (value: number, units?: Units) =>
-      units?.to_meters ? `${number(value * units.to_meters)} m` : `${number(value)} ${unknown}`,
+    length: (value: number, units?: Units) => {
+      if (!units?.to_meters) return `${number(value)} ${unknown}`
+      const metres = value * units.to_meters
+      return metres > 0 && metres < SMALL.length ? `${short(metres * 1000)} mm` : `${number(metres)} m`
+    },
 
-    area: (value: number, units?: Units) =>
-      units?.to_meters ? `${number(value * units.to_meters ** 2)} m²` : `${number(value)} ${unknown}²`,
+    area: (value: number, units?: Units) => {
+      if (!units?.to_meters) return `${number(value)} ${unknown}²`
+      const metres = value * units.to_meters ** 2
+      return metres > 0 && metres < SMALL.area ? `${short(metres * 1e6)} mm²` : `${number(metres)} m²`
+    },
 
     entityName: (type: string) => lookUp(t.entities, type) ?? sentence(type.toLowerCase().replaceAll('_', ' ')),
 

@@ -404,6 +404,10 @@
     width: 100%;
     height: auto;
   }
+  /* Without line weights every line is as thin as the screen allows. */
+  .drawing:not(.with-weights) .line-weight {
+    stroke-width: 1px;
+  }
   .drawing text {
     font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   }

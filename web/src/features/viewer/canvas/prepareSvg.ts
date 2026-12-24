@@ -1,11 +1,18 @@
+import { LINE_WEIGHTS } from '../../../../shared/types'
+import { softenColor } from '../../../lib/colors'
 import type { Theme } from '../../../lib/types'
-import { softenColor } from './colors'
 
 const ALLOWED = new Set([
   'svg', 'g', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon', 'text', 'tspan', 'defs',
   'clippath', 'pattern', 'lineargradient', 'radialgradient', 'stop', 'image', 'use', 'mask',
 ])
 const THIN_LINE = 2
+
+/** How wide the CLI draws the default line weight, 0.25 mm, and so every other one (`effective_lw_mul` in render.rs). */
+const DEFAULT_WIDTH = 0.95
+const WEIGHT_WIDTHS = new Set(LINE_WEIGHTS.map((weight) => Number(((weight / 25) * DEFAULT_WIDTH).toFixed(2))))
+/** A wide polyline has a real width in the drawing. That one grows with the zoom and is never hidden, unlike a line weight. */
+const isLineWeight = (width: number) => width <= DEFAULT_WIDTH || WEIGHT_WIDTHS.has(width)
 
 const isLocalRef = (value: string) => value.startsWith('#') || /^data:image\/(png|jpeg|gif|webp);/i.test(value)
 
@@ -19,8 +26,10 @@ function cleanElement(element: Element, theme: Theme) {
     const color = element.getAttribute(key)
     if (color) element.setAttribute(key, softenColor(color, theme))
   }
-  const width = element.getAttribute('stroke-width')
-  if (width && Number(width) <= THIN_LINE) element.setAttribute('vector-effect', 'non-scaling-stroke')
+  const width = Number(element.getAttribute('stroke-width'))
+  if (width === 0) return
+  if (isLineWeight(width)) element.setAttribute('class', 'line-weight')
+  if (isLineWeight(width) || width <= THIN_LINE) element.setAttribute('vector-effect', 'non-scaling-stroke')
 }
 
 /**

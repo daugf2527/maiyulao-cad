@@ -1,5 +1,6 @@
 import {
-  MAX_CELLS, MAX_TARGETS, MAX_TEXT, type AddAction, type ChangeAction, type EditRequest, type EditTarget, type Shape, type Vec,
+  LINE_WEIGHTS, MAX_CELLS, MAX_LONG_TEXT, MAX_TARGETS, MAX_TEXT, type AddAction, type ChangeAction, type EditRequest, type EditTarget,
+  type Settings, type Shape, type Vec,
 } from '../../shared/types.ts'
 import { CliError } from '../cli/run.ts'
 
@@ -40,6 +41,20 @@ function parseAdd({ layer, shapes }: Raw): AddAction | null {
   return known.length === shapes.length ? { op: 'add', layer, shapes: known } : null
 }
 
+const isName = (value: unknown): value is string => typeof value === 'string' && value !== '' && value.length <= MAX_TEXT
+/** Every value that is there must fit, and there must be one. */
+function parseSettings({ layer, color, linetype, lineweight, value }: Raw): Settings | null {
+  const fits = {
+    layer: isName(layer),
+    color: Number.isInteger(color) && Number(color) >= 1 && Number(color) <= 255,
+    linetype: isName(linetype),
+    lineweight: typeof lineweight === 'number' && LINE_WEIGHTS.includes(lineweight),
+    value: typeof value === 'string' && value.trim() !== '' && value.length <= MAX_LONG_TEXT,
+  }
+  const given = Object.entries({ layer, color, linetype, lineweight, value }).filter(([, one]) => one !== undefined)
+  return given.length > 0 && given.every(([name]) => fits[name as keyof Settings]) ? Object.fromEntries(given) : null
+}
+
 /** Copies only the known fields here too. */
 function parseChange(raw: Raw): ChangeAction | null {
   const { op, delta, center, angle_deg, factor, copy_at, axis, keep_source, rows, cols, spacing, items, step_deg } = raw
@@ -48,6 +63,10 @@ function parseChange(raw: Raw): ChangeAction | null {
   switch (op) {
     case 'delete':
       return { op }
+    case 'set': {
+      const settings = parseSettings(raw)
+      return settings && { op, ...settings }
+    }
     case 'move':
     case 'copy':
       return isVec(delta) ? { op, delta } : null

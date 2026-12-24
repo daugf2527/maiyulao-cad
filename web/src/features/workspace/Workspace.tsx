@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import type { Box, Entity, ExportKind } from '../../../shared/types'
+import type { Box, Entity, ExportKind, Settings } from '../../../shared/types'
 import type { Messages } from '../../i18n/en'
 import { useI18n } from '../../i18n/useI18n'
 import { api, errorText } from '../../lib/api'
 import { boxAround, boxSize } from '../../../shared/box'
 import type { CommandId } from '../../lib/commands'
+import { aciColor, softenColor } from '../../lib/colors'
 import { changeKey } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import { snapOf } from '../../lib/shapes'
@@ -27,11 +28,13 @@ import { InfoPanel } from '../info/InfoPanel'
 import { LayerMenu } from '../layers/LayerMenu'
 import { LayersPanel } from '../layers/LayersPanel'
 import { useCurrentLayer } from '../layers/useCurrentLayer'
+import { BY_LAYER, shared, type Look } from '../properties/look'
+import { PropertyRows } from '../properties/PropertyRows'
+import { TextField } from '../properties/TextField'
 import { SearchBox } from '../search/SearchBox'
 import { ShortcutsDialog } from '../shortcuts/ShortcutsDialog'
 import { TakeoffPanel } from '../takeoff/TakeoffPanel'
 import { AidsBar } from '../viewer/AidsBar'
-import { aciColor } from '../viewer/canvas/colors'
 import { NoteCard } from '../viewer/notes/NoteCard'
 import { useNotes } from '../viewer/notes/useNotes'
 import { marksFor, roomOf, selectionOf, type Focus } from '../viewer/selection/focus'
@@ -45,6 +48,7 @@ import { DetailsPanel } from './DetailsPanel'
 import { Header } from './Header'
 import { Sidebar } from './Sidebar'
 import { useLines } from './useLines'
+import { useProperties } from './useProperties'
 import { useLayerVisibility } from './useLayerVisibility'
 import { useSheet } from './useSheet'
 
@@ -81,7 +85,6 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const viewer = useRef<ViewerHandle>(null)
   const [tab, setTab] = useState<Tab>('takeoff')
   const [side, setSide] = useState<Side>('after')
-  const aids = useAids()
   const [zoom, setZoom] = useState(100)
   const [focus, setFocus] = useState<Focus | null>(null)
   const [layersOpen, setLayersOpen] = useState(isWide)
@@ -107,17 +110,23 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const { lines, gone, finder, added } = useLines({
     known: sheet.snap.data, before: shownSide === 'before' ? sheet.snapId : null, history: edits.history, pending: editing.pending, hidden: layers.hidden,
   })
+  const properties = useProperties({
+    docId: sheet.detailsId, ready: sheet.snap.data !== undefined, selection: editable ? selection : NONE, history: edits.history, pending: editing.pending,
+  })
+  const aids = useAids(properties.showWeights)
+  const cardRef = useRef<HTMLDivElement>(null)
   /** The objects of the last change, for Previous at “Select objects”. */
   const lastChosen = useRef<string[]>([])
   const selectAll = () => sheet.drawing && picking.pickAll(sheet.drawing.bbox)
+  const canEdit = () => {
+    const why = shownSide === 'before' ? t.edit.olderVersion : layout === 'Model' ? null : t.edit.onlyModel
+    if (why) notify(why, { bad: true })
+    return why === null
+  }
   const command = useCommand({
     selection,
     finder,
-    canEdit: () => {
-      const why = shownSide === 'before' ? t.edit.olderVersion : layout === 'Model' ? null : t.edit.onlyModel
-      if (why) notify(why, { bad: true })
-      return why === null
-    },
+    canEdit,
     onEdit: (edit) => {
       if (!edit.targets) lastChosen.current = selection.map((entity) => entity.handle_hex)
       editing.change(edit, edit.targets ? NONE : selection)
@@ -179,6 +188,38 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     viewer.current?.focus(box)
   }
 
+  /** Texts with new words. The frame around them has another size once the new picture is there. */
+  const rewritten = useRef<string[]>([])
+  const refreshFrames = useEffectEvent(() => {
+    if (rewritten.current.length === 0) return
+    // Without an answer the old frame stays, which is no reason for a message.
+    picking.refresh(rewritten.current).catch(() => {})
+    rewritten.current = []
+  })
+  useEffect(() => refreshFrames(), [sheet.detailsId])
+  /** What goes on a layer must be visible there. */
+  const showLayer = (name: string) => layers.hidden.has(name) && layers.toggle(name)
+  const change = (settings: Settings) => {
+    const targets = properties.changedBy(settings)
+    if (targets.length === 0) return
+    if (settings.layer !== undefined) showLayer(settings.layer)
+    lastChosen.current = targets.map((entity) => entity.handle_hex)
+    if (settings.value !== undefined) rewritten.current = lastChosen.current
+    sheet.setLayout(layout)
+    editing.change({ action: { op: 'set', ...settings }, targets }, NONE)
+  }
+  const colorOf = (look: Look) =>
+    typeof look.color === 'string'
+      ? softenColor(look.color, theme)
+      : look.color ? aciColor(look.color === BY_LAYER.color ? layer.colorOf(look.layer) : look.color, theme) : 'var(--muted)'
+  /** Puts the keyboard in the card of the selected objects. */
+  const goToCard = (part: string, hint: string) => {
+    const target = cardRef.current?.querySelector<HTMLElement>(part)
+    if (target) target.focus()
+    else if (canEdit()) notify(hint)
+  }
+  const editText = () => goToCard('textarea', t.edit.selectText)
+
   const travel = (go: () => void) => {
     command.stop()
     clearSelection()
@@ -224,6 +265,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     grid: () => aids.toggle('grid'),
     gridSnap: () => aids.toggle('gridSnap'),
     ortho: () => aids.toggle('ortho'),
+    lineWeights: () => aids.toggle('lineWeights'),
+    properties: () => goToCard('[aria-haspopup]', t.edit.selectFirst),
+    textEdit: editText,
     help: () => setHelpOpen(true),
   }
   const line = useCommandLine({
@@ -274,6 +318,19 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
       value={tab}
       onChange={changeTab}
       className={className}
+    />
+  )
+
+  const rows = editable && selection.length > 0 && (
+    <PropertyRows
+      looks={properties.looks}
+      loading={properties.loading}
+      layers={layer.choices.map(({ name }) => name)}
+      lineTypes={properties.lineTypes}
+      theme={theme}
+      paint={paint}
+      paintLook={colorOf}
+      onSet={change}
     />
   )
 
@@ -333,13 +390,18 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <ToolStrip tool={command.tool} editable={editable} onSelect={select} onRun={line.run}>
               {editable && (
+                // As in AutoCAD, it shows and changes the layer of the selected objects when there are any.
                 <LayerMenu
-                  layer={layer}
+                  label={selection.length > 0 ? t.layers.ofSelection : t.layers.current(layer.name)}
+                  value={selection.length > 0 ? shared(properties.looks, 'layer') : layer.name}
+                  choices={layer.choices.map(({ name }) => name)}
                   paint={paint}
                   onChange={(name) => {
-                    layer.setName(name)
-                    // What is drawn next must be visible.
-                    if (layers.hidden.has(name)) layers.toggle(name)
+                    if (selection.length > 0) change({ layer: name })
+                    else {
+                      layer.setName(name)
+                      showLayer(name)
+                    }
                   }}
                 />
               )}
@@ -393,6 +455,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   onPickPoint={picking.pickPoint}
                   onPickArea={picking.pickArea}
                   onZoomArea={command.zoomTo}
+                  onDoubleClick={() => properties.text && editText()}
                   onZoom={setZoom}
                   onRightClick={command.tool === 'select' ? undefined : command.enter}
                 />
@@ -409,7 +472,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                 </div>
               )}
 
-              <div className="pointer-events-none absolute inset-x-3 top-3 flex justify-start *:pointer-events-auto">
+              <div ref={cardRef} className="pointer-events-none absolute inset-x-3 top-3 z-10 flex justify-start *:pointer-events-auto">
                 {notes.open ? (
                   <NoteCard
                     key={notes.open.id}
@@ -426,9 +489,15 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                 ) : (
                   focus?.kind === 'entities' && (
                     focus.entities.length === 1 ? (
-                      <EntityCard entity={focus.entities[0]!} units={focus.units} onClose={clearSelection} />
+                      <EntityCard
+                        entity={focus.entities[0]!}
+                        text={properties.text && <TextField key={properties.text.handle} {...properties.text} onChange={(value) => change({ value })} />}
+                        rows={rows}
+                        units={focus.units}
+                        onClose={clearSelection}
+                      />
                     ) : (
-                      <GroupCard entities={focus.entities} units={focus.units} onClose={clearSelection} />
+                      <GroupCard entities={focus.entities} rows={rows} units={focus.units} onClose={clearSelection} />
                     )
                   )
                 )}

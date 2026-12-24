@@ -63,6 +63,7 @@ type Props = {
   onPickArea: (box: Box, crossing: boolean, press: Press) => void
   onZoomArea: (box: Box) => void
   onZoom: (percent: number) => void
+  onDoubleClick: () => void
   /** A right-click works as Enter while a command is running. */
   onRightClick?: () => void
 }
@@ -163,6 +164,7 @@ export function Viewer(props: Props) {
         pointRef.current?.leave()
       }}
       onMouseDown={(event) => event.button === 1 && event.preventDefault()}
+      onDoubleClick={() => mode === 'select' && props.onDoubleClick()}
       onContextMenu={(event) => {
         if (!onRightClick) return
         event.preventDefault()
@@ -172,7 +174,7 @@ export function Viewer(props: Props) {
       aria-label={t.viewer.label}
     >
       {view && points.aids.has('grid') && <Grid sheet={drawing} view={view} screen={screen} />}
-      <div ref={hostRef} className="drawing pointer-events-none absolute inset-0 origin-top-left" />
+      <div ref={hostRef} className={`drawing pointer-events-none absolute inset-0 origin-top-left ${points.aids.has('lineWeights') ? 'with-weights' : ''}`} />
       {view && onSheet && (
         <>
           {pending.map(({ edit, entities }, i) =>
