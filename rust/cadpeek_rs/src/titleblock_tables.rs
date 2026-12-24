@@ -13,6 +13,14 @@ use crate::geometry_core::{BBoxDict, TextItem};
 use crate::inspect_engine::build_text_rows_rs;
 use crate::{advanced_tables, LayerState, MAX_BLOCK_DEPTH};
 
+/// Bound `val` into `[lo.min(cap), cap]` (with `cap = raw_cap.max(floor)`) so
+/// small components or narrow tables never violate `f64::clamp`'s `min <= max` invariant.
+#[inline]
+fn clamp_with_cap(val: f64, lo: f64, raw_cap: f64, floor: f64) -> f64 {
+    let cap = raw_cap.max(floor);
+    val.clamp(lo.min(cap), cap)
+}
+
 #[derive(Clone, Copy)]
 struct OrthoSeg {
     a: (f64, f64),
@@ -453,7 +461,7 @@ pub(crate) fn extract_grid_tables_rs(
         if texts_in < 2 {
             continue;
         }
-        let comp_snap = (comp_span * 0.0025).clamp(snap_tol, (med_th * 0.8).max(comp_span * 0.01));
+        let comp_snap = clamp_with_cap(comp_span * 0.0025, snap_tol, (med_th * 0.8).max(comp_span * 0.01), geom_eps);
         let cycles = crate::scene_ir::extract_cycles_from_point_segments(&comp_segs, comp_snap);
         for poly in cycles {
             let area = crate::scene_ir::contour_signed_area(&poly).abs();
@@ -1341,7 +1349,7 @@ pub(crate) fn extract_grid_tables_rs(
                 }
             }
             let col_tol = if min_intra_dx.is_finite() {
-                (min_intra_dx * 0.35).clamp(med_th * 0.8, tw * 0.15)
+                clamp_with_cap(min_intra_dx * 0.35, med_th * 0.8, tw * 0.15, eps_3l)
             } else {
                 (med_th * 2.0).min(tw * 0.12)
             };
@@ -3675,6 +3683,46 @@ mod tests {
         ];
         let lca = scopes.common_component(&segs, &[0, 1]);
         assert_eq!(lca, frame_a);
+    }
+
+    #[test]
+    fn extract_grid_tables_handles_inverted_component_and_column_clamp_bounds() {
+        use acadrust::entities::Line;
+
+        let mut doc = CadDocument::new();
+        // Sheet-wide long lines raise p10_len so snap_tol (~1.263) exceeds small-component cap (0.8).
+        for i in 0..10 {
+            let y = 200.0 + i as f64 * 100.0;
+            doc.add_entity(EntityType::Line(Line::from_coords(0.0, y, 0.0, 50.52, y, 0.0)))
+                .unwrap();
+        }
+        // Small 3x3 orthogonal grid (comp_span = 40 -> comp_cap = max(0.8, 0.4) = 0.8 < snap_tol).
+        for r in 0..3 {
+            let y = r as f64 * 20.0;
+            doc.add_entity(EntityType::Line(Line::from_coords(0.0, y, 0.0, 40.0, y, 0.0)))
+                .unwrap();
+            let x = r as f64 * 20.0;
+            doc.add_entity(EntityType::Line(Line::from_coords(x, 0.0, 0.0, x, 40.0, 0.0)))
+                .unwrap();
+        }
+        // Narrow 3-line gridless table (tw = 4.0 -> tw*0.15 = 0.6 < med_th*0.8 = 0.8).
+        for r in 0..3 {
+            let y = 80.0 + r as f64 * 5.0;
+            doc.add_entity(EntityType::Line(Line::from_coords(500.0, y, 0.0, 504.0, y, 0.0)))
+                .unwrap();
+        }
+        let texts = vec![
+            mk_text(5.0, 5.0, 1.0, "A"),
+            mk_text(25.0, 25.0, 1.0, "B"),
+            mk_text(500.5, 81.0, 1.0, "C1"),
+            mk_text(502.5, 81.0, 1.0, "C2"),
+            mk_text(500.5, 84.0, 1.0, "D1"),
+            mk_text(502.5, 84.0, 1.0, "D2"),
+        ];
+        let ls = crate::build_layer_states(&doc);
+        let (_, _, ents, _) = crate::resolve_active_layout(&doc, "Model", &ls).unwrap();
+        let bb = BBoxDict::from_bounds(0.0, 0.0, 1000.0, 1200.0);
+        let _ = extract_grid_tables_rs(&doc, &ents, &ls, &texts, &[], Some(&bb), false, 1.0, 0.0);
     }
 }
 
