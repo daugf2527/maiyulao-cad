@@ -85,6 +85,8 @@ pub(super) struct Batch {
     aliases: HashMap<String, Handle>,
     created: Vec<(usize, String, Option<String>, Handle)>,
     pub modified: HashSet<Handle>,
+    /// Boundaries that gained the reactor of a new associative HATCH.
+    pub linked: HashSet<Handle>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
     touch_counts: HashMap<Handle, usize>,
@@ -200,6 +202,19 @@ impl Batch {
             return Err(format!("invalid or duplicate id {id}"));
         }
         Ok(())
+    }
+    /// List source entities whose only change is a new link as modified. `linked`
+    /// keeps exactly those, so `geometry_modified` can tell them apart.
+    pub(super) fn record_links(&mut self, original: &CadDocument) {
+        let modified = &self.modified;
+        self.linked
+            .retain(|h| original.get_entity(*h).is_some() && !modified.contains(h));
+        self.modified.extend(&self.linked);
+    }
+    /// Modified entities without those that only gained a link: a new reactor
+    /// cannot invalidate what other objects take from the entity.
+    pub(super) fn geometry_modified(&self) -> HashSet<Handle> {
+        self.modified.difference(&self.linked).copied().collect()
     }
     pub(super) fn touch_count(&self, h: Handle) -> usize {
         self.touch_counts.get(&h).copied().unwrap_or(0)

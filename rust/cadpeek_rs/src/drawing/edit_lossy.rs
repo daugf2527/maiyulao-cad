@@ -876,7 +876,7 @@ fn prepare_working_for_stage(
     writeback::check_references_typed(
         original,
         &batch.deleted,
-        &batch.modified,
+        &batch.geometry_modified(),
         &propagated_hatches,
     )?;
     // Prove the edit itself left unrelated entities and pre-existing blocks untouched BEFORE
