@@ -119,7 +119,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         .transpose()?;
     let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
     // Check against the untouched source, after resolving all intra-batch aliases.
-    writeback::check_references_typed(original, &batch.deleted, &batch.modified, &propagated_hatches)?;
+    writeback::check_references_typed(original, &batch.deleted, &batch.geometry_modified(), &propagated_hatches)?;
     // The document clone shares immutable entity images. A write to an
     // unrelated entity (including a COPY source) would detach that image.
     for entity in original.entities() {

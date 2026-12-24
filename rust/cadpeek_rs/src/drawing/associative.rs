@@ -315,6 +315,17 @@ pub(super) fn reconcile_and_propagate(
     working: &mut CadDocument,
     batch: &mut Batch,
 ) -> Result<(), crate::CadError> {
+    propagate(original, working, batch)?;
+    // Only now: a boundary with just a new link has no transform to propagate.
+    batch.record_links(original);
+    Ok(())
+}
+
+fn propagate(
+    original: &CadDocument,
+    working: &mut CadDocument,
+    batch: &mut Batch,
+) -> Result<(), crate::CadError> {
     if !touches_any_hatch(
         original,
         batch.modified.iter().chain(&batch.deleted).copied(),
@@ -714,9 +725,190 @@ pub(super) fn create_from_refs(
         if !reactors.contains(&hatch_handle) {
             reactors.push(hatch_handle);
         }
+        batch.linked.insert(*bh);
     }
     if local_associative_hatch_boundaries(doc, hatch_handle).is_none() {
         return Err("associative hatch failed reciprocal boundary verification".into());
     }
     Ok(hatch_handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drawing::edit_lossy::{edit_extended, ProtectSpec};
+    use serde_json::{json, Value};
+    use std::path::{Path, PathBuf};
+
+    fn no_protect() -> ProtectSpec {
+        ProtectSpec { layers: Vec::new(), handles: Vec::new() }
+    }
+
+    fn square(id: &str, min: f64, max: f64) -> Value {
+        json!({"id": id, "type": "polyline", "layer": "0", "closed": true,
+            "points": [[min, min], [max, min], [max, max], [min, max]]})
+    }
+
+    fn hatch(outline: Handle, holes: &[Handle]) -> Value {
+        json!({"op": "add", "type": "hatch", "layer": "0", "associative": true,
+            "pattern": "SOLID", "refs": [hex(outline)],
+            "hole_refs": holes.iter().copied().map(hex).collect::<Vec<_>>()})
+    }
+
+    fn shift(h: Handle) -> Value {
+        json!({"op": "move", "handle_hex": hex(h), "etype": "LWPOLYLINE", "delta": [50, 0]})
+    }
+
+    fn read(path: &Path) -> CadDocument {
+        if path.extension().unwrap() == "dwg" {
+            acadrust::DwgReader::from_file(path).unwrap().read().unwrap()
+        } else {
+            acadrust::DxfReader::from_file(path).unwrap().read().unwrap()
+        }
+    }
+
+    /// A saved drawing holding an outline and a smaller outline inside it.
+    fn saved_outlines(dir: &Path, ext: &str) -> (PathBuf, Handle, Handle) {
+        let path = dir.join(format!("outlines.{ext}"));
+        let spec = json!({"units": "mm", "entities": [square("a", 0., 100.), square("b", 30., 70.)]});
+        crate::drawing::create(&spec, path.to_str().unwrap()).unwrap();
+        let handles: Vec<_> = read(&path).entities().map(|e| e.common().handle).collect();
+        (path, handles[0], handles[1])
+    }
+
+    fn request(src: &Path, ops: Value) -> Value {
+        let version = crate::cache_version::FileVersion::read(src, None).unwrap();
+        json!({"snapshot_version": version.token(), "operations": ops})
+    }
+
+    fn edit(src: &Path, name: &str, ops: Value) -> Result<(PathBuf, Value), String> {
+        let out = src.with_file_name(name).with_extension(src.extension().unwrap());
+        let res = crate::drawing::edit(
+            src.to_str().unwrap(),
+            &request(src, ops),
+            out.to_str().unwrap(),
+        )?;
+        Ok((out, res["impact"].clone()))
+    }
+
+    fn added(impact: &Value) -> Handle {
+        let [one] = impact["added"].as_array().unwrap().as_slice() else {
+            panic!("expected one new entity: {impact}");
+        };
+        super::super::batch::handle(one.as_str().unwrap()).unwrap()
+    }
+
+    /// Smallest x of each boundary path, after checking the links of the hatch
+    /// in both directions.
+    fn linked_paths(doc: &CadDocument, id: Handle, outlines: &[Handle]) -> Vec<f64> {
+        let Some(EntityType::Hatch(h)) = doc.get_entity(id) else {
+            panic!("missing hatch");
+        };
+        assert!(h.is_associative);
+        let targets: Vec<_> = h.paths.iter().flat_map(|p| p.boundary_handles.clone()).collect();
+        assert_eq!(targets, outlines);
+        for &o in outlines {
+            assert!(doc.get_entity(o).unwrap().common().reactors.contains(&id));
+        }
+        h.paths
+            .iter()
+            .map(|p| {
+                let [acadrust::entities::hatch::BoundaryEdge::Polyline(e)] = p.edges.as_slice()
+                else {
+                    panic!("expected one polyline edge");
+                };
+                e.vertices.iter().map(|v| v.x).fold(f64::INFINITY, f64::min)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hatch_on_saved_outline_and_hole_links_both_ways_and_follows() {
+        for ext in ["dxf", "dwg"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, outline, hole) = saved_outlines(dir.path(), ext);
+            let (hatched, impact) =
+                edit(&src, "hatched", json!([hatch(outline, &[hole])])).unwrap();
+            let id = added(&impact);
+            assert_eq!(impact["modified"], json!([hex(outline), hex(hole)]));
+            assert_eq!(linked_paths(&read(&hatched), id, &[outline, hole]), [0., 30.]);
+
+            let (moved, _) =
+                edit(&hatched, "moved", json!([shift(outline), shift(hole)])).unwrap();
+            assert_eq!(linked_paths(&read(&moved), id, &[outline, hole]), [50., 80.]);
+        }
+    }
+
+    #[test]
+    fn second_hatch_leaves_the_first_alone_and_both_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, outline, _) = saved_outlines(dir.path(), "dwg");
+        let (one, impact) = edit(&src, "one", json!([hatch(outline, &[])])).unwrap();
+        let first = added(&impact);
+        let (two, impact) = edit(&one, "two", json!([hatch(outline, &[])])).unwrap();
+        let second = added(&impact);
+        assert_eq!(impact["modified"], json!([hex(outline)]));
+        assert_eq!(read(&one).get_entity(first), read(&two).get_entity(first));
+
+        let (moved, _) = edit(&two, "moved", json!([shift(outline)])).unwrap();
+        let doc = read(&moved);
+        assert_eq!(linked_paths(&doc, first, &[outline]), [50.]);
+        assert_eq!(linked_paths(&doc, second, &[outline]), [50.]);
+    }
+
+    #[test]
+    fn a_new_link_does_not_excuse_a_move_in_the_same_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, outline, hole) = saved_outlines(dir.path(), "dwg");
+        let (one, impact) = edit(&src, "one", json!([hatch(outline, &[hole])])).unwrap();
+        let first = added(&impact);
+
+        // The first hatch needs its hole to move too, new link or not.
+        for ops in [
+            json!([shift(outline), hatch(outline, &[])]),
+            json!([hatch(outline, &[]), shift(outline)]),
+        ] {
+            let err = edit(&one, "refused", ops).unwrap_err();
+            assert!(err.contains("requires co-transforming"), "{err}");
+        }
+        let ops = json!([shift(outline), shift(hole), hatch(outline, &[])]);
+        let (both, impact) = edit(&one, "both", ops).unwrap();
+        let doc = read(&both);
+        assert_eq!(linked_paths(&doc, first, &[outline, hole]), [50., 80.]);
+        assert_eq!(linked_paths(&doc, added(&impact), &[outline]), [50.]);
+    }
+
+    #[test]
+    fn new_outline_is_reported_as_added_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, _, _) = saved_outlines(dir.path(), "dwg");
+        let mut outline = square("new", 200., 300.);
+        outline["op"] = json!("add");
+        let fill = json!({"op": "add", "type": "hatch", "layer": "0", "refs": ["new"]});
+        let (_, impact) = edit(&src, "same", json!([outline, fill])).unwrap();
+        assert_eq!(impact["added"].as_array().unwrap().len(), 2);
+        assert_eq!(impact["modified"], json!([]));
+    }
+
+    #[test]
+    fn protected_or_locked_outline_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, outline, _) = saved_outlines(dir.path(), "dwg");
+        let run = |name: &str, protect: &ProtectSpec| {
+            let out = dir.path().join(name);
+            let spec = request(&src, json!([hatch(outline, &[])]));
+            edit_extended(src.to_str().unwrap(), &spec, out.to_str().unwrap(), protect)
+        };
+        let res = run("extended.dwg", &no_protect()).unwrap();
+        assert_eq!(res["impact_summary"]["modified_count"], 1);
+        let protect = ProtectSpec { layers: Vec::new(), handles: vec![hex(outline)] };
+        let err = run("protected.dwg", &protect).unwrap_err();
+        assert!(err.contains("COACH_PROTECTED_GEOMETRY_MODIFIED"), "{err}");
+
+        let mut doc = read(&src);
+        doc.layers.get_mut("0").unwrap().lock();
+        let ops = vec![hatch(outline, &[])];
+        let err = Batch::new().run(&mut doc, ops, true).unwrap_err();
+        assert!(err.contains("locked layer"), "{err}");
+    }
 }
