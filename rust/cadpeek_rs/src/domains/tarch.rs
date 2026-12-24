@@ -317,7 +317,7 @@ fn scan_binary_payload_heuristics(
     (p0, p1, thickness, label)
 }
 
-fn normalize_tarch_label_text(raw: &str) -> String {
+pub(crate) fn normalize_tarch_label_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     let mut superscript = false;
@@ -566,22 +566,28 @@ fn decode_dwg_tarch_single_scan(
     entity_mode: Option<u8>,
     dim_scale: f64,
 ) -> Option<TarchDecodedEntity> {
-    if let Some(ver) = version {
+    let payload_start = version
+        .and_then(|ver| crate::domains::tarch_tch::common_payload_start(raw, dwg_handle_bits, ver));
+    if let (Some(ver), Some(ps)) = (version, payload_start) {
         if let Some(space) =
-            crate::domains::tarch_space::decode_space_entity(dxf_name, raw, dwg_handle_bits, ver)
+            crate::domains::tarch_space::decode_space_entity_at(dxf_name, raw, ps, ver)
         {
             return Some(space);
         }
         if let Some(legacy) =
-            crate::domains::tarch_legacy::decode_legacy_entity(dxf_name, raw, dwg_handle_bits, ver)
+            crate::domains::tarch_legacy::decode_legacy_entity(dxf_name, raw, ps, ver)
         {
             return Some(legacy);
         }
+        if let Some(text) =
+            crate::domains::tarch_legacy_text::decode_legacy_text(dxf_name, raw, ps, ver)
+        {
+            return Some(text);
+        }
     }
-    let stream = crate::domains::tarch_binary::find_string_stream(raw, raw.len() as i64 * 8);
-    if let Some(ver) = version {
-        let payload_start =
-            crate::domains::tarch_tch::common_payload_start(raw, dwg_handle_bits, ver);
+    let stream_end_bit = (raw.len() as i64 * 8 - dwg_handle_bits.max(0)).max(0);
+    let stream = crate::domains::tarch_binary::find_string_stream(raw, stream_end_bit);
+    if version.is_some() {
         if let Some(dec) =
             crate::domains::tarch_tch::decode_entity_with_stream(dxf_name, raw, payload_start, stream)
         {

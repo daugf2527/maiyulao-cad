@@ -362,41 +362,51 @@ pub(crate) fn extract_block_proxy_or_tarch(
     let sc = placement.mat.scale_est();
     let decoded_tarch =
         crate::protocol::decode_single_tarch_dxf_entity_scaled(be, ctx.doc.header.dim_scale);
-    if let Some(dec) = decoded_tarch.as_ref() {
-        if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
-            if let (Some(center), Some(txt), Some(height)) =
-                (dec.center, dec.label.as_ref(), dec.height)
-            {
-                let txt = txt.trim().to_string();
-                if !txt.is_empty() && height.is_finite() && height > 0.0 {
-                    let (wx, wy) = placement.mat.apply(center[0], center[1]);
-                    if wx.is_finite() && wy.is_finite() && placement.in_clip(wx, wy) {
-                        let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-                        let world_h = height * sc;
-                        let est_w =
-                            estimate_cad_text_width(&txt, world_h.abs().max(1e-3), 0.85);
-                        target.texts.push(TextItem {
-                            x: norm_coord(rx),
-                            y: norm_coord(ry),
-                            cx: norm_coord(rx + 0.5 * est_w),
-                            cy: norm_coord(ry),
-                            text: txt,
-                            etype: dec.dxf_class.clone(),
-                            layer: meta.layer.clone(),
-                            aci: meta.aci,
-                            rgb: meta.rgb,
-                            height: norm_coord(world_h),
-                            handle: meta.handle.clone(),
-                            visual_bbox: None,
-                        });
+    let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(be, &ctx.decode_ctx);
+    let has_real_proxy_texts = pf.as_ref().is_some_and(|p| {
+        !p.is_placeholder
+            && p.texts.iter().any(|(_, _, _, raw_txt)| {
+                let t = ctx.decode_ctx.strip_mtext(raw_txt, "");
+                !t.is_empty() && !ctx.proxy_banners.is_proxy_banner(&t, &p.class_name)
+            })
+    });
+    if !has_real_proxy_texts {
+        if let Some(dec) = decoded_tarch.as_ref() {
+            if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+                if let (Some(center), Some(txt), Some(height)) =
+                    (dec.center, dec.label.as_ref(), dec.height)
+                {
+                    let txt = txt.trim().to_string();
+                    if !txt.is_empty() && height.is_finite() && height > 0.0 {
+                        let (wx, wy) = placement.mat.apply(center[0], center[1]);
+                        if wx.is_finite() && wy.is_finite() && placement.in_clip(wx, wy) {
+                            let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+                            let world_h = height * sc;
+                            let est_w =
+                                estimate_cad_text_width(&txt, world_h.abs().max(1e-3), 0.85);
+                            target.texts.push(TextItem {
+                                x: norm_coord(rx),
+                                y: norm_coord(ry),
+                                cx: norm_coord(rx + 0.5 * est_w),
+                                cy: norm_coord(ry),
+                                text: txt,
+                                etype: dec.dxf_class.clone(),
+                                layer: meta.layer.clone(),
+                                aci: meta.aci,
+                                rgb: meta.rgb,
+                                height: norm_coord(world_h),
+                                handle: meta.handle.clone(),
+                                visual_bbox: None,
+                            });
+                            return;
+                        }
                     }
                 }
             }
         }
-        return;
     }
 
-    if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(be, &ctx.decode_ctx) {
+    if let Some(pf) = pf {
         if !pf.is_placeholder {
             let p_etype = proxy_text_etype(&pf.class_name);
             for (tx, ty, th, raw_txt) in pf.texts {
@@ -509,37 +519,48 @@ pub(crate) fn extract_top_proxy_or_tarch(
     let sc = placement.mat.scale_est();
     let decoded_tarch =
         crate::protocol::decode_single_tarch_dxf_entity_scaled(e, ctx.doc.header.dim_scale);
-    if let Some(dec) = decoded_tarch.as_ref() {
-        if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
-            if let (Some(center), Some(txt), Some(height)) =
-                (dec.center, dec.label.as_ref(), dec.height)
-            {
-                let txt = txt.trim().to_string();
-                if !txt.is_empty() && height.is_finite() && height > 0.0 {
-                    let (wx, wy) = placement.mat.apply(center[0], center[1]);
-                    if wx.is_finite() && wy.is_finite() {
-                        let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-                        let world_h = height * sc;
-                        let est_w = estimate_cad_text_width(&txt, world_h.abs().max(1e-3), 0.85);
-                        accum.texts.push(TextItem {
-                            x: norm_coord(rx),
-                            y: norm_coord(ry),
-                            cx: norm_coord(rx + 0.5 * est_w),
-                            cy: norm_coord(ry),
-                            text: txt,
-                            etype: dec.dxf_class.clone(),
-                            layer: meta.layer.clone(),
-                            aci: meta.aci,
-                            rgb: meta.rgb,
-                            height: norm_coord(world_h),
-                            handle: Some(h_hex_str.to_string()),
-                            visual_bbox: None,
-                        });
+    let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &ctx.decode_ctx);
+    let has_real_proxy_texts = pf.as_ref().is_some_and(|p| {
+        !p.is_placeholder
+            && p.texts.iter().any(|(_, _, _, raw_txt)| {
+                let t = ctx.decode_ctx.strip_mtext(raw_txt, "");
+                !t.is_empty() && !ctx.proxy_banners.is_proxy_banner(&t, &p.class_name)
+            })
+    });
+    if !has_real_proxy_texts {
+        if let Some(dec) = decoded_tarch.as_ref() {
+            if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+                if let (Some(center), Some(txt), Some(height)) =
+                    (dec.center, dec.label.as_ref(), dec.height)
+                {
+                    let txt = txt.trim().to_string();
+                    if !txt.is_empty() && height.is_finite() && height > 0.0 {
+                        let (wx, wy) = placement.mat.apply(center[0], center[1]);
+                        if wx.is_finite() && wy.is_finite() {
+                            let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+                            let world_h = height * sc;
+                            let est_w =
+                                estimate_cad_text_width(&txt, world_h.abs().max(1e-3), 0.85);
+                            accum.texts.push(TextItem {
+                                x: norm_coord(rx),
+                                y: norm_coord(ry),
+                                cx: norm_coord(rx + 0.5 * est_w),
+                                cy: norm_coord(ry),
+                                text: txt,
+                                etype: dec.dxf_class.clone(),
+                                layer: meta.layer.clone(),
+                                aci: meta.aci,
+                                rgb: meta.rgb,
+                                height: norm_coord(world_h),
+                                handle: Some(h_hex_str.to_string()),
+                                visual_bbox: None,
+                            });
+                            return;
+                        }
                     }
                 }
             }
         }
-        return;
     }
 
     let is_opaque_proxy = match e {
@@ -549,7 +570,7 @@ pub(crate) fn extract_top_proxy_or_tarch(
         }
         _ => false,
     };
-    if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &ctx.decode_ctx) {
+    if let Some(pf) = pf {
         if !pf.is_placeholder && (!pf.texts.is_empty() || !pf.polylines.is_empty()) {
             if is_opaque_proxy {
                 accum.proxy_fallback_extracted_count += 1;
@@ -584,7 +605,7 @@ pub(crate) fn extract_top_proxy_or_tarch(
                     visual_bbox: None,
                 });
             }
-        } else if is_opaque_proxy {
+        } else if is_opaque_proxy && decoded_tarch.is_none() {
             accum.unextracted_proxy_count += 1;
             let samples = accum
                 .warning_samples
@@ -597,7 +618,7 @@ pub(crate) fn extract_top_proxy_or_tarch(
                 ));
             }
         }
-    } else if is_opaque_proxy {
+    } else if is_opaque_proxy && decoded_tarch.is_none() {
         accum.unextracted_proxy_count += 1;
         let samples = accum
             .warning_samples
