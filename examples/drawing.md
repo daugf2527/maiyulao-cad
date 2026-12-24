@@ -135,6 +135,18 @@ not editable targets.
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
 | `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
 
+To read the values a `set` changes, add `--include-properties` to `query`
+(MCP and Python: `include_properties`). Each row then has
+`"own": {"color": "ByLayer", "linetype": "ByLayer", "lineweight": 50}`: what the
+object named by `handle_hex` stores, while `aci` and `rgb` stay the resolved
+color. `set` takes `"ByLayer"`, `"ByBlock"`, ACI numbers, linetype names and
+standard lineweights back as they are. `own` can also hold values that `set` cannot
+write: an RGB color (`[r, g, b]`), a color book color (its RGB or ACI value, with the
+entry in `color_name`), the color `"None"`, and a lineweight that is not a standard
+one. Objects of an external reference have no `own`.
+`drawing_properties` lists the linetypes of the drawing and says whether it shows
+lineweights (`$LWDISPLAY`).
+
 For crossing lines use `picks` to select the two **retained** sides in input
 order. Without picks the intersection must be at or beyond both segments'
 endpoints. A connector takes its properties from the first line; both must

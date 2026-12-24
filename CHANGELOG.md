@@ -4,6 +4,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **Own Color, Linetype and Lineweight in `query` (`#452`)**: `query --include-properties` (MCP / Python / `cad_eval` `include_properties`) adds `own` to each entity or INSERT row with the values stored on the object: `"ByLayer"`, `"ByBlock"`, an ACI number, hundredths of a millimetre, as `annotate --edit` takes them, or an RGB color `[r, g, b]`, which it does not write. A color book color also has its `color_name`. It adds `drawing_properties` with the linetype names and `$LWDISPLAY`. The default output is unchanged.
+
 ## [12.3.0] - 2026-12-24
 
 **老版天正（`AC1015`/`AC1018`/`AC1021`）全链路接通与渲染/表格/坐标/房间校准、新增源码运行本地 Web UI、编辑功能增强（标注样式/线型/关联填充/`ByLayer`/`ByBlock`/镜像阵列文字与 XDATA）、计量与渲染参数校验对齐、3D/字体/XREF 性能与稳定性加固 · Legacy Tianzheng (`AC1015`/`AC1018`/`AC1021`) End-to-End Pipeline & Renderables, Source-Run Local Web UI, Drawing Edit Enhancements (DimStyles/Linetypes/Associative Hatch/`ByLayer`/`ByBlock`/Text Mirror-Array/XDATA), Measure & Render Validation Parity, 3D/Font/XREF Perf & Stability Hardening**

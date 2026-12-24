@@ -249,6 +249,8 @@ pub struct QueryPage<'a> {
     types: &'a [String],
     block: Option<&'a str>,
     text: Option<(&'a str, bool)>,
+    /// The drawing of the scene, kept to report the values stored on its objects.
+    properties: Option<Arc<crate::doc_loader::CachedCadDoc>>,
 }
 
 impl<'a> QueryPage<'a> {
@@ -305,7 +307,35 @@ impl<'a> QueryPage<'a> {
             types,
             block,
             text,
+            properties: None,
         })
+    }
+
+    /// Report the color, linetype and lineweight stored on the object of each row. `file` and
+    /// `layout` are those the page was loaded with. Fails with `InputChanged` when the drawing is
+    /// no longer the one the rows were read from.
+    pub fn with_properties(
+        mut self,
+        file: &str,
+        layout: &str,
+        include: bool,
+    ) -> Result<Self, String> {
+        if include {
+            let (doc, ..) = crate::doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+            crate::cache_version::verify_request_snapshot_version(Path::new(file), self.scene.doc_id())?;
+            self.properties = Some(doc);
+        }
+        Ok(self)
+    }
+
+    /// Objects of an external reference are stored in another drawing and have no such values.
+    fn own(&self, document: usize, handle: u64, path: &[String]) -> Option<OwnProperties<'_>> {
+        let cached = self.properties.as_ref().filter(|_| document == 0)?;
+        own_properties::read_own(&cached.doc, handle, path)
+    }
+
+    fn drawing_properties(&self) -> Option<DrawingProperties> {
+        self.properties.as_ref().map(|cached| DrawingProperties::of(&cached.doc))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -370,6 +400,7 @@ impl<'a> QueryPage<'a> {
                 viewport_ref: source::viewport_ref(&self.scene, index),
                 layer_hidden,
                 layer_frozen,
+                own: self.own(entity.source_document_id, entity.handle, &entity.insert_handle_path),
             }
         })
     }
@@ -557,11 +588,15 @@ impl<'a> QueryPage<'a> {
             page.total = total;
             page.truncated = page.next_offset.is_some() || self.scene.truncated;
         }
+        page.drawing_properties = self.drawing_properties();
         Ok(page)
     }
 
-    pub fn instances(&self) -> Result<BlockInstancesResult<&BlockInstanceRow>, String> {
-        self.instance_rows(std::convert::identity)
+    pub fn instances(&self) -> Result<BlockInstancesResult<InstanceRow<'_>>, String> {
+        self.instance_rows(|row| InstanceRow {
+            row,
+            own: self.own(row.source_document_id, row.handle, &row.insert_handle_path),
+        })
     }
 
     pub(super) fn instance_rows<'b, R>(
@@ -585,6 +620,7 @@ impl<'a> QueryPage<'a> {
             page.total = total;
             page.truncated = page.next_offset.is_some() || self.scene.truncated;
         }
+        page.drawing_properties = self.drawing_properties();
         Ok(page)
     }
 }

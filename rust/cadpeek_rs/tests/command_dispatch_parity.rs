@@ -546,6 +546,20 @@ fn cli_and_mcp_fail_closed_with_identical_error_codes() {
             "INVALID_ARGS",
         ),
         (
+            "query include_properties rejects counts",
+            vec!["query", dwg_s, "--include-properties", "--count-only", "--json"],
+            "cad_query",
+            json!({ "file": dwg_s, "include_properties": true, "count_only": true }),
+            "INVALID_ARGS",
+        ),
+        (
+            "query include_properties rejects layout=all",
+            vec!["query", dwg_s, "--include-properties", "--layout", "all", "--json"],
+            "cad_query",
+            json!({ "file": dwg_s, "include_properties": true, "layout": "all" }),
+            "INVALID_ARGS",
+        ),
+        (
             "measure csv_dir rejects loops",
             vec!["measure", dwg_s, "--loops", "--csv-dir", csv_dir_s, "--json"],
             "cad_measure",

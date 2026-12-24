@@ -1525,6 +1525,7 @@ pub struct Pyo3QueryOpts<'a> {
     pub suggest_links: Option<&'a str>,
     pub dependencies: Option<&'a str>,
     pub include_blocks: bool,
+    pub include_properties: bool,
 }
 
 /// Core implementation of PyO3 `query_file`, wired into read-only `.maiyulao-context.toml`
@@ -1541,6 +1542,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             || opts.include_points
             || opts.include_occluded
             || opts.include_blocks
+            || opts.include_properties
             || opts.count_only
             || opts.group_by.is_some()
             || opts.source.is_some()
@@ -1557,6 +1559,26 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
     crate::with_request_layout_snapshot(opts.path, opts.layout, || pyo3_query_rows_json(opts))
 }
 
+/// The flags of a Python row query for the conflict check that CLI and MCP use. `source` queries
+/// have returned before.
+fn pyo3_query_flags<'a>(opts: &Pyo3QueryOpts<'a>, has_instances: bool) -> QueryFlagSpec<'a> {
+    QueryFlagSpec {
+        has_instances,
+        include_blocks: opts.include_blocks,
+        include_properties: opts.include_properties,
+        all_layouts: opts.layout.eq_ignore_ascii_case("all"),
+        has_block: opts.block_name.is_some(),
+        count_only: opts.count_only,
+        group_by: opts.group_by,
+        offset: opts.offset,
+        is_dir: Path::new(opts.path).is_dir(),
+        has_spatial_filter: opts.bbox.is_some(),
+        has_layer_filter: !opts.layers.is_empty(),
+        has_type_filter: !opts.types.is_empty(),
+        ..Default::default()
+    }
+}
+
 /// Query results already carry the drawing identity as `snapshot_version`; `doc_id` repeats it.
 fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
     let file_path = Path::new(opts.path);
@@ -1570,6 +1592,7 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             || opts.include_points
             || opts.include_occluded
             || opts.include_blocks
+            || opts.include_properties
             || opts.count_only
             || opts.group_by.is_some()
         {
@@ -1601,10 +1624,8 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             "include_blocks requires INSERT instance mode",
         ));
     }
+    pyo3_query_flags(opts, instances).validate()?;
     if opts.count_only || opts.group_by.is_some() {
-        if opts.offset != 0 {
-            return Err(CadError::invalid_args("counts do not accept offset"));
-        }
         let value = crate::scene_ir::QueryPage::counts(
             opts.path,
             opts.layout,
@@ -1639,7 +1660,8 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         instances,
         opts.offset,
         opts.limit,
-    )?;
+    )?
+    .with_properties(opts.path, opts.layout, opts.include_properties)?;
     if instances {
         let mut res = query.instances()?;
         if opts.include_blocks {
@@ -2353,6 +2375,9 @@ pub fn execute_tile_render(req: &TileRenderRequest<'_>) -> Result<TilePyramidOut
 // Query / MatchSymbol / Measure (Stats & Loops): shared validation & execution
 // ---------------------------------------------------------------------------
 
+const PROPERTIES_SCOPE: &str =
+    "`include_properties` needs the rows of one layout; it cannot be combined with counts, `source`, `like_bbox`, layout `all` or a directory";
+
 /// Shared query flag conflict contract enforced identically by CLI `query` and MCP `cad_query`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QueryFlagSpec<'a> {
@@ -2361,6 +2386,8 @@ pub struct QueryFlagSpec<'a> {
     pub has_like_bbox: bool,
     pub has_instances: bool,
     pub include_blocks: bool,
+    pub include_properties: bool,
+    pub all_layouts: bool,
     pub has_block: bool,
     pub count_only: bool,
     pub group_by: Option<&'a str>,
@@ -2403,6 +2430,11 @@ impl<'a> QueryFlagSpec<'a> {
             return Err(CadError::invalid_args(
                 "`include_blocks` requires `instances` (without `count_only` or `group_by`)",
             ));
+        }
+        if self.include_properties
+            && (aggregate || self.has_source || self.has_like_bbox || self.all_layouts || self.is_dir)
+        {
+            return Err(CadError::invalid_args(PROPERTIES_SCOPE));
         }
         if self.has_text
             && self.is_dir
@@ -3571,6 +3603,24 @@ mod tests {
             ..Default::default()
         };
         assert!(blocks_without_inst.validate().is_err());
+
+        let properties = QueryFlagSpec {
+            include_properties: true,
+            ..Default::default()
+        };
+        assert!(properties.validate().is_ok());
+        assert!(QueryFlagSpec { has_instances: true, ..properties }.validate().is_ok());
+        assert!(QueryFlagSpec { has_text: true, ..properties }.validate().is_ok());
+        for conflict in [
+            QueryFlagSpec { count_only: true, ..properties },
+            QueryFlagSpec { group_by: Some("layer"), ..properties },
+            QueryFlagSpec { has_source: true, ..properties },
+            QueryFlagSpec { has_like_bbox: true, ..properties },
+            QueryFlagSpec { all_layouts: true, ..properties },
+            QueryFlagSpec { is_dir: true, has_text: true, ..properties },
+        ] {
+            assert!(conflict.validate().is_err(), "{conflict:?}");
+        }
 
         let dir_with_spatial = QueryFlagSpec {
             has_text: true,

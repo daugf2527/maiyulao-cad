@@ -39,7 +39,7 @@ use crate::native_enablers_bridge::{
 };
 use crate::render::RenderOutcome;
 use crate::scene_ir::{
-    AreaCertainty, BlockInstancesResult, DrawingUnits, ExcludedNonplotLayer, NetAreaError,
+    AreaCertainty, BlockInstancesResult, DrawingProperties, DrawingUnits, ExcludedNonplotLayer, NetAreaError,
     PaperSpaceMeasureBreakdown, QueryResult,
 };
 use crate::svg_labels::LabelsExportOutcome;
@@ -638,6 +638,8 @@ pub struct QueryPageBody<'a, Row: Serialize> {
     pub degraded_reasons: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub degraded_hints: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_properties: Option<&'a DrawingProperties>,
     pub entities: &'a [Row],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<&'a str>,
@@ -682,6 +684,7 @@ impl<'a, Row: Serialize> QueryPageBody<'a, Row> {
             degraded: res.degraded,
             degraded_reasons,
             degraded_hints,
+            drawing_properties: res.drawing_properties.as_ref(),
             entities: rows,
             query: pattern,
             hit_count: pattern.map(|_| res.total),
@@ -724,6 +727,8 @@ pub struct BlockInstancesPageBody<'a, Row: Serialize> {
     pub degraded_reasons: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub degraded_hints: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_properties: Option<&'a DrawingProperties>,
     pub instances: &'a [Row],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<&'a [BlockDefinitionOut]>,
@@ -769,6 +774,7 @@ impl<'a, Row: Serialize> BlockInstancesPageBody<'a, Row> {
             degraded: res.degraded,
             degraded_reasons,
             degraded_hints,
+            drawing_properties: res.drawing_properties.as_ref(),
             instances: rows,
             blocks: blocks.or(res.blocks.as_deref()),
             dynamic_blocks: dynamic_blocks.or(res.dynamic_blocks.as_deref()),
@@ -2625,6 +2631,7 @@ mod tests {
             occluded_entities_count: 0,
             degraded: true,
             degraded_reasons: vec!["missing_shx_fonts(1)".to_string()],
+            drawing_properties: None,
             entities: vec![FakeRow { x: 1.0, y: 2.0 }],
         };
         let body = QueryPageBody::from_query_result(&qr, Some("A")).with_axis_grid_summary(Some(

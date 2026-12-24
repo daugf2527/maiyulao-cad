@@ -79,7 +79,9 @@ pub use planar_cycles::*;
 pub use overlay_ops::*;
 mod array_page;
 mod array_bounds;
+mod own_properties;
 pub use array_page::{instance_mode, QueryPage};
+pub use own_properties::{DrawingProperties, InstanceRow, OwnColor, OwnLineweight, OwnProperties};
 use spatial::Representation;
 pub mod source;
 

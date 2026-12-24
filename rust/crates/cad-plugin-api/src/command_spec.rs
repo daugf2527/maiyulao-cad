@@ -819,6 +819,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
     flg("regex", "--regex", None, ArgType::Boolean, false, Some("false"), &[], "Treat text pattern as case-insensitive regular expression"),
     flg("instances", "--instances", None, ArgType::Boolean, false, Some("false"), &[], "Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs"),
     flg("include_blocks", "--include-blocks", None, ArgType::Boolean, false, Some("false"), &[], "With --instances: include referenced block definitions (base_point, attdefs, local entities) for lossless block-level rebuild"),
+    flg("include_properties", "--include-properties", None, ArgType::Boolean, false, Some("false"), &[], "Add own {color, linetype, lineweight} to each row: the values stored on the object (ByLayer, ByBlock, ACI number, hundredths of mm). RGB as [r,g,b] and color book colors (with color_name) cannot be set by annotate edit. Also drawing_properties {linetypes, lineweight_display}. One layout, rows only."),
     flg("count_only", "--count-only", None, ArgType::Boolean, false, Some("false"), &[], "Count matches in one layout before pagination, without rows"),
     flg("group_by", "--group-by", None, ArgType::String, false, None, &["layer","type","block_name"], "Group counts by layer, type or block_name (instances). No offset, source, text or like_bbox."),
     flg("suggest_links","--suggest-links",None,ArgType::String,false,None,&[],"Read-only: give a Model linear DIMENSION handle to preview a width binding. No filters. Review evidence and submit proposal separately to annotate edit."),
@@ -1153,7 +1154,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "count_only", "scope", "groups", "group_by", "const_width", "has_varying_width",
             "width_space", "width_unavailable_reason", "status", "proposal", "evidence", "reason",
             "handle_hex", "value", "optional_attributes", "attributes_truncated", "witnesses", "tolerance",
-            "sector",
+            "sector", "own", "drawing_properties",
         ],
         examples: &[
             "maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json",
@@ -2146,7 +2147,7 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
                 }),
                 &["snapshot_version"],
             );
-            put(json!({ "type": "object" }), &["units"]);
+            put(json!({ "type": "object" }), &["units", "drawing_properties"]);
             put(
                 json!({ "type": "array", "items": { "type": "string" } }),
                 &["missing_shx_fonts"],

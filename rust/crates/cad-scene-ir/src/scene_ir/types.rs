@@ -294,6 +294,7 @@ pub struct QueryEntity<'a> {
     pub(super) viewport_ref: Option<(usize, u128)>,
     pub(super) layer_hidden: bool,
     pub(super) layer_frozen: bool,
+    pub(super) own: Option<OwnProperties<'a>>,
 }
 
 impl Serialize for SceneEntity {
@@ -304,6 +305,7 @@ impl Serialize for SceneEntity {
             viewport_ref: None,
             layer_hidden: false,
             layer_frozen: false,
+            own: None,
         }
         .serialize(serializer)
     }
@@ -324,6 +326,8 @@ impl Serialize for QueryEntity<'_> {
             aci: u16,
             #[serde(skip_serializing_if = "Option::is_none")]
             rgb: Option<[u8; 3]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            own: Option<OwnProperties<'a>>,
             space: &'a str,
             block_path: &'a [String],
             #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
@@ -358,7 +362,7 @@ impl Serialize for QueryEntity<'_> {
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             layer_frozen: bool,
         }
-        let Self { entity: e, include_points, viewport_ref, layer_hidden, layer_frozen } = *self;
+        let Self { entity: e, include_points, viewport_ref, layer_hidden, layer_frozen, own } = *self;
         Fields {
             source_document_id: e.source_document_id,
             handle: e.handle,
@@ -368,6 +372,7 @@ impl Serialize for QueryEntity<'_> {
             layer: &e.layer,
             aci: if e.aci == 0 { 7 } else { e.aci },
             rgb: e.rgb,
+            own,
             space: &e.space,
             block_path: &e.block_path,
             insert_handle_path: &e.insert_handle_path,
@@ -640,6 +645,8 @@ pub struct QueryResult<Row = SceneEntity> {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_properties: Option<DrawingProperties>,
     pub entities: Vec<Row>,
 }
 
@@ -659,6 +666,8 @@ pub struct BlockInstancesResult<Row = BlockInstanceRow> {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_properties: Option<DrawingProperties>,
     pub instances: Vec<Row>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<crate::block_defs::BlockDefinitionOut>>,
