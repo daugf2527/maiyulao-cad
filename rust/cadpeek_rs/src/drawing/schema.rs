@@ -80,7 +80,7 @@ pub(super) struct Block {
 pub(super) struct Item {
     pub(super) layer: Option<String>,
     pub lineweight: Option<super::properties::Weight>,
-    pub color: Option<u8>,
+    pub color: Option<super::properties::EntityColor>,
     pub linetype: Option<String>,
     #[serde(flatten)]
     pub(super) shape: Shape,
