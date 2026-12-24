@@ -120,9 +120,9 @@ fn add_new_layers(doc: &mut CadDocument, layers: Vec<LayerSpec>) -> Result<(), C
         if let Some(w) = layer.lineweight {
             l.line_weight = w.native().map_err(CadError::invalid_args)?;
         }
-        if let Some(name) = layer.linetype {
-            l.line_type = properties::line_type(doc, &name).map_err(CadError::invalid_args)?;
-        }
+        // Defaults must use the spelling stored in the source table too.
+        let name = layer.linetype.as_deref().unwrap_or(&l.line_type);
+        l.line_type = properties::line_type(doc, name).map_err(CadError::invalid_args)?;
         if let Some(plot) = layer.plot {
             l.is_plottable = plot;
         }

@@ -496,11 +496,13 @@ pub(super) fn label_association(doc: &CadDocument, h: Handle) -> Option<Handle> 
         .then_some(id)
 }
 
-// Only a single MTEXT at the dimension's own text anchor is unambiguous.
+// A private dimension block can place its single centered MTEXT away from
+// the nominal midpoint (justification, text gap or an elevated dimension).
+// Identify it by ownership and uniqueness, never a distance threshold.
 // Leave the original linework, arrows, style, alignment and handles in place.
 fn display_label(
     doc: &CadDocument,
-    d: &DimensionLinear,
+    d: &Dimension,
     owner: Handle,
     ids: &[Handle],
 ) -> Result<Option<Handle>, String> {
@@ -513,9 +515,12 @@ fn display_label(
         match entity {
             EntityType::Text(_) => return Ok(None),
             EntityType::MText(t) => {
-                let explicit = d.base.text_override().filter(|s| *s != "<>");
+                let explicit = d.base().text_override().filter(|s| *s != "<>");
                 if found.is_some()
-                    || t.insertion_point != d.base.text_middle_point
+                    || (t.insertion_point != d.base().text_middle_point
+                        && (t.attachment_point != acadrust::entities::AttachmentPoint::MiddleCenter
+                            || t.normal != Vector3::UNIT_Z
+                            || t.column_data.column_type != 0))
                     || explicit.is_some_and(|s| s != t.value)
                     || t.value.contains("%<")
                     || t.common.xdictionary_handle.is_some()
@@ -609,10 +614,8 @@ pub(super) fn update(
     let EntityType::Dimension(dim) = &mut next else {
         return Err("expected DIMENSION".into());
     };
-    let Dimension::Linear(d) = dim.as_mut() else {
-        return Err("expected linear dimension".into());
-    };
-    let c = &d.base.common;
+    let base = dim.base();
+    let c = &base.common;
     let literal = text.as_deref().filter(|s| {
         offset.is_none()
             && from.is_none()
@@ -622,6 +625,11 @@ pub(super) fn update(
             && !s.contains("%<")
             && !s.contains(['{', '}', '\\'])
     });
+    let (first, second) = match dim.as_ref() {
+        Dimension::Linear(d) => (d.first_point, d.second_point),
+        Dimension::Aligned(d) if literal.is_some() => (d.first_point, d.second_point),
+        _ => return Err("expected linear dimension or aligned label edit".into()),
+    };
     let association = label_association(doc, h);
     let annotated = literal.is_some() && crate::writeback::single_scale_label(doc, &src).is_some();
     if c.owner_handle
@@ -634,13 +642,14 @@ pub(super) fn update(
         || ((c.xdictionary_handle.is_some() || !c.reactors.is_empty())
             && !annotated
             && (literal.is_none() || association.is_none()))
-        || d.base.normal != Vector3::UNIT_Z
-        || d.first_point.z != 0.
-        || d.second_point.z != 0.
+        || base.normal != Vector3::UNIT_Z
+        || !first.z.is_finite()
+        || first.z != second.z
+        || (first.z != 0. && literal.is_none())
     {
         return Err("expected independent XY model dimension".into());
     }
-    let name = &d.base.block_name;
+    let name = &base.block_name;
     let b = doc
         .block_records
         .get(name)
@@ -657,13 +666,13 @@ pub(super) fn update(
     let ids = b.entity_handles.clone();
     if let Some(value) = literal {
         super::properties::check_text(value)?;
-        if let Some(id) = display_label(doc, d, b.handle, &ids)? {
+        if let Some(id) = display_label(doc, dim, b.handle, &ids)? {
             let Some(EntityType::MText(label)) = doc.get_entity_mut(id) else {
                 return Err("lost dimension label".into());
             };
             label.value = value.to_owned();
             label.common.raw_record = None;
-            d.base.set_text_override(Some(value.to_owned()));
+            dim.base_mut().set_text_override(Some(value.to_owned()));
             next.common_mut().raw_record = None;
             *doc.get_entity_mut(h).ok_or("lost dimension")? = next;
             batch.modified.insert(id);
@@ -681,6 +690,13 @@ pub(super) fn update(
         if association.is_some() {
             return Err("cannot identify associated dimension label".into());
         }
+    }
+    // Regeneration supports linear dimensions in the XY plane only.
+    let Dimension::Linear(d) = dim.as_mut() else {
+        return Err("cannot identify aligned dimension label".into());
+    };
+    if first.z != 0. {
+        return Err("cannot identify elevated dimension label".into());
     }
     if let Some(s) = text {
         super::properties::check_text(&s)?;

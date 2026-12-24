@@ -172,7 +172,17 @@ pub(super) fn validate_placement(
     placement(doc, e, etype, block, false)
 }
 
+fn level_line(e: &EntityType) -> bool {
+    matches!(e, EntityType::Line(line)
+        if line.normal == Vector3::UNIT_Z
+            && line.start.z.is_finite()
+            && line.start.z == line.end.z)
+}
+
 pub(super) fn validate_transform(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+    if level_line(e) {
+        return validate_owner(doc, e, true);
+    }
     let ins = cad_kernel::as_insert(e);
     validate_action(
         doc,
@@ -393,7 +403,17 @@ impl Change {
         }
         let before = doc.get_entity_arc(handle).ok_or("unknown entity")?;
         let in_place = !matches!(action, Operation::Copy { .. } | Operation::Delete { .. });
-        validate_action(doc, &before, etype, block, in_place)?;
+        // Only XY translation and deletion can use a nonzero horizontal plane.
+        // In particular a uniform scale about z=0 would change the elevation.
+        if matches!(action, Operation::Move { .. } | Operation::Delete { .. })
+            && etype == "LINE"
+            && block.is_none()
+            && level_line(&before)
+        {
+            validate_owner(doc, &before, in_place)?;
+        } else {
+            validate_action(doc, &before, etype, block, in_place)?;
+        }
         action.matrix()?;
         Ok(Self {
             handle,
@@ -518,6 +538,14 @@ impl Change {
             return Err("LOSSY_WRITE_REFUSED: delete lost".into());
         }
         if let Operation::MoveInsert { delta, .. } | Operation::Move { delta, .. } = self.action {
+            if let EntityType::Line(line) = self.before.as_ref() {
+                let Some(EntityType::Line(saved)) = read.get_entity(self.handle) else {
+                    return Err("missing moved line".into());
+                };
+                if saved.start.z != line.start.z || saved.end.z != line.end.z {
+                    return Err("LOSSY_WRITE_REFUSED: line elevation changed".into());
+                }
+            }
             if let Some(i) = cad_kernel::as_insert(&self.before) {
                 let p = i.insert_point;
                 let q = read

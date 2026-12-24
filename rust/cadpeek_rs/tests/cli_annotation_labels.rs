@@ -108,3 +108,120 @@ fn no_geometry_fields_or_format_conversion_on_protected_labels() {
         assert!(!out.exists());
     }
 }
+
+#[test]
+fn xy_translation_and_deletion_keep_elevated_lines_in_their_plane() {
+    use acadrust::{DwgWriter, Line, Vector3};
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("elevated.dwg");
+    let out = dir.path().join("moved.dwg");
+    let mut doc = CadDocument::new();
+    let mut line = |y, end_z| {
+        let line = Line::from_coords(0., y, -2., 8., y, end_z);
+        doc.add_entity(EntityType::Line(line)).unwrap()
+    };
+    let moved = line(0., -2.);
+    let deleted = line(1., -2.);
+    let sloped = line(2., 0.);
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let op = |h: Handle| {
+        json!({
+            "op":"move", "etype":"LINE", "handle_hex":format!("{:X}", h.value()), "delta":[3,4]
+        })
+    };
+    assert!(edit(&src, &out, json!([op(sloped)])).is_err());
+    assert!(!out.exists());
+    let ops = json!([op(moved), {
+        "op":"delete","etype":"LINE","handle_hex":format!("{:X}",deleted.value())
+    }]);
+    edit(&src, &out, ops).unwrap();
+    let saved = read(&out);
+    let Some(EntityType::Line(line)) = saved.get_entity(moved) else {
+        panic!("lost line")
+    };
+    assert_eq!(line.start, Vector3::new(3., 4., -2.));
+    assert_eq!(line.end, Vector3::new(11., 4., -2.));
+    assert!(saved.get_entity(deleted).is_none());
+}
+
+#[test]
+fn aligned_label_uses_the_private_block_without_moving_or_guessing() {
+    use acadrust::entities::{AttachmentPoint, Dimension, DimensionAligned, MText};
+    use acadrust::{tables::BlockRecord, DwgWriter, Vector3};
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("aligned.dwg");
+    let out = dir.path().join("label.dwg");
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("*D1");
+    block.handle = doc.allocate_handle();
+    block.flags.anonymous = true;
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    let mut dim = DimensionAligned::new(Vector3::ZERO, Vector3::new(3., 4., 0.));
+    dim.set_offset(2.);
+    dim.base.block_name = "*D1".into();
+    let id = doc
+        .add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim))))
+        .unwrap();
+    let mut label = MText::new();
+    label.value = "5".into();
+    label.attachment_point = AttachmentPoint::MiddleCenter;
+    label.insertion_point = Vector3::new(1., 7., 0.);
+    label.common.owner_handle = owner;
+    let text = doc
+        .add_entity(EntityType::MText(Box::new(label.clone())))
+        .unwrap();
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let op = json!([{"op":"set","handle_hex":format!("{:X}",id.value()),"text_override":"REV"}]);
+    edit(&src, &out, op.clone()).unwrap();
+    let saved = read(&out);
+    let Some(EntityType::MText(t)) = saved.get_entity(text) else {
+        panic!("missing display label")
+    };
+    assert_eq!(t.insertion_point, label.insertion_point);
+    assert_eq!(t.value, "REV");
+    doc.add_entity(EntityType::MText(Box::new(label))).unwrap();
+    let ambiguous = dir.path().join("ambiguous.dwg");
+    DwgWriter::write_to_file(&ambiguous, &doc).unwrap();
+    let refused = dir.path().join("refused.dwg");
+    assert!(edit(&ambiguous, &refused, op).is_err());
+    assert!(!refused.exists());
+}
+
+#[test]
+fn strict_layer_creation_resolves_default_linetype_in_the_source_table() {
+    use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
+    use acadrust::{DwgWriter, Line};
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = CadDocument::new();
+    doc.line_types.get_mut("Continuous").unwrap().name = "CONTINUOUS".into();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 1., 0., 0.)))
+        .unwrap();
+    let src = dir.path().join("source.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    assert_eq!(
+        read(&src).line_types.get("Continuous").unwrap().name,
+        "CONTINUOUS"
+    );
+    let opts = CompilerEvalOpts {
+        workspace: Some(dir.path().to_owned()),
+        filename: "layer.js".to_owned(),
+        ..CompilerEvalOpts::default()
+    };
+    let result = eval_cad_script(
+        r#"
+        const d = cad.open("source.dwg").beginEdit();
+        d.layer("NewLayer", {color: 3});
+        d.line(0, 1, 1, 1, {layer: "NewLayer"});
+        return d.commit("result.dwg", {allow_lossy: false});
+        "#,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(result["result"]["readback_verified"], true);
+    let saved = read(&dir.path().join("result.dwg"));
+    assert_eq!(
+        saved.layers.get("NewLayer").unwrap().line_type,
+        "CONTINUOUS"
+    );
+}
