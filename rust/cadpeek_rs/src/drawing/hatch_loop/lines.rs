@@ -1,14 +1,14 @@
 //! Match the stored directed edges to distinct supports, then intersect
 //! successive finite lines. Source handle order is independent of edge order.
-use super::super::{batch::Batch, snap};
+use super::super::{associative::Similarity, batch::Batch, snap};
 use crate::CadError;
 use acadrust::{
     entities::hatch::{BoundaryEdge, BoundaryPath},
-    CadDocument, Handle, Vector2, Vector3,
+    CadDocument, EntityType, Handle, Vector2, Vector3,
 };
 use geo::{
     kernels::RobustKernel, Contains, Intersects, Kernel, LineString, Orientation, Point, Polygon,
-    Validation,
+    Relate, Validation,
 };
 use kurbo::{Line, Point as P};
 
@@ -114,10 +114,78 @@ pub(super) fn match_chain(
     Ok(result)
 }
 
+// A DWG support can repeat a corner while the hatch omits the zero-length
+// span. Normalize only the comparison copy, never the stored vertex sequence.
+fn comparison_ring(mut points: Vec<P>) -> Vec<P> {
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    points
+}
+
+// The stored HATCH path may start at a different vertex, wind the other
+// way, or have extra collinear vertices. Compare the actual regions.
+pub(in crate::drawing) fn verify_supports(doc: &CadDocument, id: Handle) -> Result<(), CadError> {
+    let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
+        return Err(invalid("missing associative HATCH"));
+    };
+    for path in &fill.paths {
+        if path.flags.is_not_closed() {
+            return Err(invalid("source hatch has an open loop"));
+        }
+        let &[h] = path.boundary_handles.as_slice() else {
+            continue;
+        };
+        let Some(EntityType::LwPolyline(poly)) = doc.get_entity(h) else {
+            continue;
+        };
+        if !poly.is_closed || poly.vertices.iter().any(|v| v.bulge != 0.) {
+            continue;
+        }
+        let outline: Vec<_> = poly
+            .vertices
+            .iter()
+            .map(|v| P::new(v.location.x, v.location.y))
+            .collect();
+        let outline = comparison_ring(outline);
+        let ring = comparison_ring(vertices(path)?);
+        let support = polygon(&outline)?;
+        if ring != outline && !support.relate(&polygon(&ring)?).is_equal_topo() {
+            return Err(CadError::invalid_args(format!(
+                "HATCH {id} loop differs from closed LWPOLYLINE {h}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn translated_or_clipped(
+    original: &CadDocument,
+    doc: &CadDocument,
+    batch: &Batch,
+    path: &mut BoundaryPath,
+    v: &[P],
+) -> Result<Vec<P>, CadError> {
+    let next = match path.boundary_handles.as_slice() {
+        [h] if matches!(original.get_entity(*h), Some(EntityType::LwPolyline(p))
+            if p.is_closed && p.vertices.iter().all(|v| v.bulge == 0.)) =>
+        {
+            let Some(Similarity::Translate([dx, dy])) = batch.similarities.get(h) else {
+                return Err(invalid("expected a translated polyline"));
+            };
+            v.iter().map(|p| P::new(p.x + dx, p.y + dy)).collect()
+        }
+        _ => reclip(original, doc, path, v)?,
+    };
+    write_vertices(path, &next)?;
+    Ok(next)
+}
+
 fn reclip(
     original: &CadDocument,
     doc: &CadDocument,
-    path: &mut BoundaryPath,
+    path: &BoundaryPath,
     v: &[P],
 ) -> Result<Vec<P>, CadError> {
     let sources = path
@@ -140,10 +208,14 @@ fn reclip(
             return Err(invalid("reversed hatch edge"));
         }
     }
+    Ok(next)
+}
+
+fn write_vertices(path: &mut BoundaryPath, next: &[P]) -> Result<(), CadError> {
     if let [BoundaryEdge::Polyline(p)] = path.edges.as_mut_slice() {
         p.vertices = next.iter().map(|v| Vector3::new(v.x, v.y, 0.)).collect();
     } else {
-        for (e, (a, b)) in path.edges.iter_mut().zip(pairs(&next)) {
+        for (e, (a, b)) in path.edges.iter_mut().zip(pairs(next)) {
             let BoundaryEdge::Line(l) = e else {
                 return Err(invalid("expected LINE edge"));
             };
@@ -151,7 +223,7 @@ fn reclip(
             l.end = Vector2::new(b.x, b.y);
         }
     }
-    Ok(next)
+    Ok(())
 }
 
 fn nested(a: &Polygon, b: &Polygon) -> Result<(bool, bool), CadError> {
@@ -178,7 +250,7 @@ pub(super) fn update(
             .iter()
             .any(|h| batch.modified.contains(h))
         {
-            polygon(&reclip(original, doc, path, &v)?)?
+            polygon(&translated_or_clipped(original, doc, batch, path, &v)?)?
         } else {
             before.clone()
         };

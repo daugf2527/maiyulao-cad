@@ -423,6 +423,7 @@ pub(super) fn reconcile_and_propagate(
             batch.associations_updated = true;
             continue;
         }
+        super::hatch_loop::verify_supports(original, h_hatch)?;
         let Some(&first_bh) = boundaries.iter().next() else {
             return Err(crate::CadError::invalid_args(format!(
                 "associative HATCH {:X} has no boundary entities",
@@ -531,6 +532,8 @@ pub(super) fn verify_readback(
                 h_hatch.value()
             )));
         }
+        super::hatch_loop::verify_supports(read, h_hatch)
+            .map_err(|e| crate::CadError::lossy_write_refused(format!("HATCH {h_hatch} on readback: {e}")))?;
         for (op, rp) in orig_h.paths.iter().zip(&read_h.paths) {
             if op.boundary_handles != rp.boundary_handles {
                 return Err(crate::CadError::lossy_write_refused(format!(

@@ -307,3 +307,106 @@ fn large_world_coordinates_keep_nearly_vertical_supports_on_the_circle() {
         assert!(((p.x - (cx + 1.)).hypot(p.y + 1.) - 10.).abs() <= cx.next_up() - cx);
     }
 }
+
+fn supported_ring(doc: &mut CadDocument, lo: f64, hi: f64) -> BoundaryPath {
+    use acadrust::{entities::hatch::PolylineEdge, LwPolyline};
+    let a = Vector2::new(lo, lo);
+    let b = Vector2::new(hi, lo);
+    let c = Vector2::new(hi, hi);
+    let d = Vector2::new(lo, hi);
+    let mut poly = LwPolyline::from_points(vec![a, a, b, c, c, d]);
+    poly.close();
+    let id = doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+    let mut path = BoundaryPath::new();
+    path.flags.set_polyline(true);
+    let mut edge = PolylineEdge::new(vec![], true);
+    // Different winding, seam and collinear subdivision from the support.
+    for pt in [c, b, Vector2::new((lo + hi) / 2., lo), a, d] {
+        edge.add_vertex(pt, 0.);
+    }
+    path.add_edge(BoundaryEdge::Polyline(edge));
+    path.boundary_handles.push(id);
+    path
+}
+
+fn poly_shift(id: Handle, x: f64) -> Value {
+    json!({"op":"move","handle_hex":format!("{:X}",id.value()),"etype":"LWPOLYLINE","delta":[x,0.]})
+}
+
+#[test]
+fn island_translation_preserves_ring_identity_and_rejects_topology_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = CadDocument::new();
+    let mut outer = supported_ring(&mut doc, 0., 20.);
+    outer.flags.set_external(true);
+    let hole = supported_ring(&mut doc, 3., 7.);
+    let id = hole.boundary_handles[0];
+    let h = link(&mut doc, vec![outer, hole], vec![Vector2::new(10., 5.)]);
+    let src = dir.path().join("in.dwg");
+    let out = dir.path().join("out.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let original = DwgReader::from_file(&src).unwrap().read().unwrap();
+    for x in [-3., 4., 13., 14., 21.] {
+        assert!(edit(&src, &out, json!([poly_shift(id, x)])).is_err());
+        assert!(!out.exists());
+    }
+    let receipt = edit(&src, &out, json!([poly_shift(id, 2.)])).unwrap();
+    assert_eq!(receipt["associations_updated"], true);
+    let read = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let EntityType::Hatch(fill) = read.get_entity(h).unwrap() else {
+        panic!()
+    };
+    let EntityType::Hatch(old) = original.get_entity(h).unwrap() else {
+        panic!()
+    };
+    assert_eq!(fill.paths[0], old.paths[0]);
+    assert_eq!(fill.paths[1].boundary_handles, vec![id]);
+    assert_eq!(fill.seed_points, old.seed_points);
+    assert_eq!(read.get_entity(id).unwrap().common().reactors, vec![h]);
+    let [BoundaryEdge::Polyline(edge)] = fill.paths[1].edges.as_slice() else {
+        panic!()
+    };
+    let EntityType::LwPolyline(support) = read.get_entity(id).unwrap() else {
+        panic!()
+    };
+    assert_eq!(support.vertices.len(), 6);
+    assert_eq!(support.vertices[0].location, support.vertices[1].location);
+    assert_eq!(edge.vertices.len(), 5);
+    assert_eq!(edge.vertices[0], Vector3::new(9., 7., 0.));
+    let back = dir.path().join("back.dwg");
+    edit(&out, &back, json!([poly_shift(id, -2.)])).unwrap();
+    let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+    let EntityType::Hatch(after) = restored.get_entity(h).unwrap() else {
+        panic!()
+    };
+    assert_eq!(after.paths, old.paths);
+}
+
+#[test]
+fn stale_equal_area_support_blocks_partial_and_whole_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = CadDocument::new();
+    let mut outer = supported_ring(&mut doc, 0., 20.);
+    outer.flags.set_external(true);
+    let hole = supported_ring(&mut doc, 3., 7.);
+    let a = outer.boundary_handles[0];
+    let b = hole.boundary_handles[0];
+    let _h = link(&mut doc, vec![outer, hole], vec![Vector2::new(1., 1.)]);
+    let EntityType::LwPolyline(poly) = doc.get_entity_mut(b).unwrap() else {
+        panic!()
+    };
+    for v in &mut poly.vertices {
+        v.location.x += 1.;
+    }
+    let src = dir.path().join("in.dwg");
+    let out = dir.path().join("out.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    for ops in [
+        json!([poly_shift(a, 1.)]),
+        json!([poly_shift(a, 1.), poly_shift(b, 1.)]),
+    ] {
+        let e = edit(&src, &out, ops).unwrap_err();
+        assert!(e.contains("loop differs from closed LWPOLYLINE"), "{e}");
+        assert!(!out.exists());
+    }
+}

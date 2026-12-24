@@ -4,6 +4,8 @@ mod circles;
 mod lines;
 mod mixed;
 
+pub(super) use lines::verify_supports;
+
 use super::{
     associative::{HatchUpdate, Similarity},
     batch::Batch,
@@ -35,9 +37,7 @@ pub(super) fn rebuild(
     }
     let mut paths = old.paths.clone();
     let mut seeds = old.seed_points.clone();
-    if paths.iter().any(|p| p.flags.is_not_closed()) {
-        return Err(CadError::invalid_args("source hatch has an open loop"));
-    }
+    verify_supports(original, id)?;
     if handles
         .iter()
         .all(|h| matches!(original.get_entity(*h), Some(EntityType::Circle(_))))
