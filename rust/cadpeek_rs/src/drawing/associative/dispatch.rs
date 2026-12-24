@@ -82,7 +82,7 @@ pub(in crate::drawing) fn verify_readback(
     verify_hatches(original, read, batch)?;
     batch.new_hatches.verify(working, read)?;
     if let Some(links) = &batch.relink {
-        links.verify(working, read)?;
+        links.verify(original, working, read)?;
     }
     erase::verify(working, read, batch)?;
     if batch.deleted.is_empty() && batch.detach.objects.is_empty() {

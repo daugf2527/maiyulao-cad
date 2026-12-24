@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 pub(super) mod endpoints;
 mod adjust;
 mod rebind;
+mod merge;
 mod repair;
 pub(super) use adjust::{apply as adjust, move_support};
 
@@ -27,6 +28,7 @@ enum Edit {
 pub(super) struct Links {
     lines: Vec<Handle>,
     replacement: Option<Handle>,
+    merged: Option<merge::Regions>,
     hatches: BTreeSet<Handle>,
     dimensions: BTreeSet<Handle>,
 }
@@ -134,6 +136,7 @@ impl Links {
         let mut links = Self {
             lines: Vec::new(),
             replacement: None,
+            merged: None,
             hatches: BTreeSet::new(),
             dimensions: BTreeSet::new(),
         };
@@ -169,10 +172,14 @@ impl Links {
 
     pub(super) fn verify(
         &self,
+        original: &CadDocument,
         work: &CadDocument,
         read: &CadDocument,
     ) -> Result<(), CadError> {
         let bad = || CadError::lossy_write_refused("support partition changed on readback");
+        if let Some(regions) = self.merged {
+            regions.verify(original, read, &self.lines)?;
+        }
         for &h in &self.lines {
             let a = work.get_entity(h).ok_or_else(bad)?;
             let b = read.get_entity(h).ok_or_else(bad)?;

@@ -135,7 +135,7 @@ pub(in crate::drawing) fn replace_support(
     store_region(path, edges, original, whole)
 }
 
-fn store_region(
+pub(in crate::drawing) fn store_region(
     path: &mut BoundaryPath,
     edges: Vec<Line>,
     old: geo::Polygon,

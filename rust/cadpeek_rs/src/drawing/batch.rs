@@ -463,7 +463,7 @@ impl Batch {
                 let snaps = snap::points(doc, self, &mut raw)?;
                 self.resolve_handle(&mut raw)?;
                 let (mut change, outputs, existing) =
-                    if matches!(raw["on_association"].as_str(), Some("rebind" | "reconnect" | "repair")) {
+                    if matches!(raw["on_association"].as_str(), Some("rebind" | "reconnect" | "repair" | "merge_hatches")) {
                         let result = super::relink::adjust(doc, self, raw, single_edit)?;
                         for &h in &self.reconnected {
                             *self.touch_counts.entry(h).or_insert(0) += 1;

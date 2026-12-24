@@ -214,6 +214,9 @@ impl Links {
         original: &CadDocument,
         read: &CadDocument,
     ) -> Result<std::collections::BTreeSet<Handle>, crate::CadError> {
+        if self.merged.is_some() {
+            return Ok(self.lines.iter().copied().collect());
+        }
         let Some(old) = self.replacement else {
             return Ok(Default::default());
         };

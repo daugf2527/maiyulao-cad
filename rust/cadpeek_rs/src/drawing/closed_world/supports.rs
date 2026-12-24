@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 pub(super) struct Supports {
     pub references: BTreeSet<Handle>,
     pub subdivided: BTreeSet<Handle>,
+    pub merged: Option<Handle>,
     pub reconnected: BTreeSet<Handle>,
     coincident: BTreeSet<(Handle, Handle)>,
 }
@@ -25,6 +26,7 @@ impl Resolved {
         if let Some(links) = &batch.relink {
             self.supports.references = links.reference_changes(original, read)?;
             self.supports.subdivided = links.subdivided_hatches();
+            self.supports.merged = links.merged_hatch();
             self.supports.reconnected.clone_from(&batch.reconnected);
         }
         self.supports

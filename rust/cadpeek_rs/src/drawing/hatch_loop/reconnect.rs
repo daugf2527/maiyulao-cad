@@ -18,7 +18,7 @@ fn invalid(message: &'static str) -> CadError {
     CadError::invalid_args(message)
 }
 
-fn validate_path(path: &BoundaryPath) -> Result<(), CadError> {
+pub(in crate::drawing) fn validate_path(path: &BoundaryPath) -> Result<(), CadError> {
     let allowed = Flags::EXTERNAL.bits()
         | Flags::OUTERMOST.bits()
         | Flags::DERIVED.bits()

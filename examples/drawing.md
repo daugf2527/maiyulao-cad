@@ -334,6 +334,20 @@ saved output again before starting the next transaction.
   {"op":"delete","etype":"LINE","handle_hex":"2F","on_association":"rebind","replacement_handle_hex":"79","continuation_handles":["7A","7B"]}
   ```
 
+* Use `delete` with `merge_hatches` to remove a common LINE between two
+  adjacent associative solid fills. Name both fills explicitly. Each must have
+  one straight loop and matching properties. A dimension on the common LINE
+  blocks deletion. The surviving HATCH inherits the other perimeter edges
+  and seed points. Dimensions on those edges stay attached.
+
+  Include the common LINE and `remove_hatch` in `expected_changes.removed`.
+  Include `keep_hatch` and the transferred perimeter LINEs in
+  `expected_changes.modified`. Submit this operation alone in a strict DWG edit.
+
+  ```json
+  {"op":"delete","etype":"LINE","handle_hex":"32","on_association":"merge_hatches","keep_hatch":"36","remove_hatch":"6B"}
+  ```
+
 ### Resume from an earlier drawing
 
 Keep each successful DWG under a separate name. To resume from an earlier

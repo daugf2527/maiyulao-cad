@@ -27,6 +27,7 @@ pub(in crate::drawing) fn apply(
     }
     match (raw["op"].as_str(), raw["on_association"].as_str()) {
         (Some("delete"), Some("rebind")) => return rebind::apply(doc, batch, raw),
+        (Some("delete"), Some("merge_hatches")) => return super::merge::apply(doc, batch, raw),
         (Some("repair_hatch"), Some("repair")) => return super::repair::apply(doc, batch, raw),
         (Some("move"), Some("reconnect")) => {}
         _ => return Err("invalid support edit policy for this operation".into()),

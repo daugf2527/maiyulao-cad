@@ -330,3 +330,6 @@ mod shared;
 
 #[path = "assoc_cases/sequence.rs"]
 mod sequence;
+
+#[path = "assoc_cases/merge.rs"]
+mod merge;
