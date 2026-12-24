@@ -577,6 +577,14 @@ fn decode_dwg_tarch_single_scan(
         {
             return Some(legacy);
         }
+        if let Some(text) = crate::domains::tarch_legacy_text::decode_legacy_text(
+            dxf_name,
+            raw,
+            dwg_handle_bits,
+            ver,
+        ) {
+            return Some(text);
+        }
     }
     let stream = crate::domains::tarch_binary::find_string_stream(raw, raw.len() as i64 * 8);
     if let Some(ver) = version {
