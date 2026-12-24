@@ -15,7 +15,8 @@
 //!    preserve verified loop topology in hatch_loop. Other partial edits,
 //!    mismatched transforms, copies, ordinary deletions, trims, splits, or endpoint-only
 //!    `set` edits are refused before publication.
-//!    Explicit single-support detachment is verified separately in erase.
+//!    Exact subdivision and inverse joins use relink. Single-support
+//!    detachment is verified separately in erase.
 //! 4. Automatically propagate that identical similarity transform once to `H`
 //!    (or verify a matching explicit transform on `H` without double-applying),
 //!    record `H` in `batch.modified` + `batch.propagated_hatches`, set
@@ -137,6 +138,14 @@ pub(super) fn local_associative_hatch_boundaries(
     doc: &CadDocument,
     hatch_id: Handle,
 ) -> Option<BTreeSet<Handle>> {
+    checked_boundaries(doc, hatch_id, &HashSet::new())
+}
+
+fn checked_boundaries(
+    doc: &CadDocument,
+    hatch_id: Handle,
+    endpoints: &HashSet<(Handle, Handle)>,
+) -> Option<BTreeSet<Handle>> {
     let model = doc.block_records.get("*Model_Space")?.handle;
     let EntityType::Hatch(hatch) = doc.get_entity(hatch_id)? else {
         return None;
@@ -176,6 +185,7 @@ pub(super) fn local_associative_hatch_boundaries(
                 || bc.reactors.iter().any(|&r| {
                     !is_reciprocal_group(doc, r, bh)
                         && !joint.is_some_and(|link| link.id == r)
+                        && !endpoints.contains(&(r, bh))
                         && !matches!(doc.get_entity(r), Some(EntityType::Hatch(_)))
                 })
             {
@@ -232,10 +242,20 @@ pub(super) struct AssociativeHatchIndex {
     reactor_sources_to_hatch: HashMap<Handle, BTreeSet<Handle>>,
     pub boundary_to_hatches: HashMap<Handle, BTreeSet<Handle>>,
     externally_blocked: HashSet<Handle>,
+    endpoints: HashSet<(Handle, Handle)>,
 }
 
 impl AssociativeHatchIndex {
     pub fn build(doc: &CadDocument) -> Result<Self, crate::CadError> {
+        Self::with_endpoints(doc, HashSet::new())
+    }
+
+    // Only a subdivision transaction can prove that a direct endpoint snap
+    // remains fixed while responsibility moves between two LINE handles.
+    pub(super) fn with_endpoints(
+        doc: &CadDocument,
+        endpoints: HashSet<(Handle, Handle)>,
+    ) -> Result<Self, crate::CadError> {
         let mut reactor_sources_to_hatch: HashMap<Handle, BTreeSet<Handle>> = HashMap::new();
         let mut boundary_to_hatches: HashMap<Handle, BTreeSet<Handle>> = HashMap::new();
         let mut candidates: HashSet<Handle> = HashSet::new();
@@ -273,6 +293,7 @@ impl AssociativeHatchIndex {
                 }
                 if kind == "parameter"
                     || (matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
+                        && !(kind == "DIMASSOC" && endpoints.contains(&(owner, target)))
                         && !super::dim_links::joint::link(doc, target).is_some_and(|link| link.id == owner))
                     || (kind == "HATCH boundary"
                         && matches!(doc.get_entity(target), Some(EntityType::Hatch(_))))
@@ -287,6 +308,7 @@ impl AssociativeHatchIndex {
             reactor_sources_to_hatch,
             boundary_to_hatches,
             externally_blocked,
+            endpoints,
         })
     }
 
@@ -294,7 +316,7 @@ impl AssociativeHatchIndex {
         if self.externally_blocked.contains(&hatch_id) {
             return None;
         }
-        let boundaries = local_associative_hatch_boundaries(doc, hatch_id)?;
+        let boundaries = checked_boundaries(doc, hatch_id, &self.endpoints)?;
         if boundaries.iter().any(|bh| self.externally_blocked.contains(bh)) {
             return None;
         }
@@ -353,19 +375,11 @@ fn implicit_transform(
     Ok((next, update))
 }
 
-pub(super) fn reconcile_and_propagate(
+fn affected(
     original: &CadDocument,
-    working: &mut CadDocument,
-    batch: &mut Batch,
-) -> Result<(), crate::CadError> {
-    super::dim_links::propagate(original, working, batch)?;
-    if !touches_any_hatch(
-        original,
-        batch.modified.iter().chain(&batch.deleted).copied(),
-    ) {
-        return Ok(());
-    }
-    let index = AssociativeHatchIndex::build(original)?;
+    batch: &Batch,
+    index: &AssociativeHatchIndex,
+) -> BTreeSet<Handle> {
     let mut affected_hatches = BTreeSet::new();
     for &h in batch.modified.iter().chain(&batch.deleted) {
         if let Some(EntityType::Hatch(hatch)) = original.get_entity(h) {
@@ -384,8 +398,28 @@ pub(super) fn reconcile_and_propagate(
             affected_hatches.extend(hatches.iter().copied());
         }
     }
+    affected_hatches
+}
 
-    for h_hatch in affected_hatches {
+pub(super) fn reconcile_and_propagate(
+    original: &CadDocument,
+    working: &mut CadDocument,
+    batch: &mut Batch,
+) -> Result<(), crate::CadError> {
+    // A single exact subdivision/reunion rewrites references in place.
+    // It has no similarity transform or displaced dimension witness.
+    if batch.relink.is_some() {
+        return Ok(());
+    }
+    super::dim_links::propagate(original, working, batch)?;
+    if !touches_any_hatch(
+        original,
+        batch.modified.iter().chain(&batch.deleted).copied(),
+    ) {
+        return Ok(());
+    }
+    let index = AssociativeHatchIndex::build(original)?;
+    for h_hatch in affected(original, batch, &index) {
         if batch.detached_hatches.contains(&h_hatch) {
             continue;
         }

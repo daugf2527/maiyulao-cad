@@ -90,6 +90,8 @@ pub(super) struct Batch {
     pub dimension_edges: HashSet<(Handle, Handle)>,
     pub detached_hatches: HashSet<Handle>,
     pub detach: super::erase::Detachment,
+    pub retired_links: HashMap<(Handle, Handle), &'static str>,
+    pub relink: Option<super::relink::Links>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
     touch_counts: HashMap<Handle, usize>,
@@ -453,7 +455,7 @@ impl Batch {
                         )
                     ) {
                         let before_mod = self.modified.clone();
-                        let (receipt, out, ex) = derive::apply(doc, self, raw)?;
+                        let (receipt, out, ex) = derive::apply(doc, self, raw, single_edit)?;
                         self.record_non_similarity_touches(&before_mod, &out);
                         (receipt, out, ex)
                     } else {

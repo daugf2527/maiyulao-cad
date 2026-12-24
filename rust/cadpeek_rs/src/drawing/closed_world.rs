@@ -95,7 +95,7 @@ fn listed(set: &BTreeSet<Handle>) -> Vec<String> {
 struct DiffEvidence {
     /// file_b handles of listed `modified` items.
     modified: Vec<String>,
-    /// Handles listed both as added (file_b) and as removed (file_a): far moves.
+    /// Surviving handles reported as added after a far move or split.
     moved: Vec<String>,
     /// diff's total modified count; listed items stop at DIFF_CHANGES_LIMIT.
     modified_total: usize,
@@ -106,15 +106,31 @@ struct DiffEvidence {
 }
 
 impl DiffEvidence {
-    fn new(outcome: &crate::topology::DiffOutcome) -> Self {
+    fn new(
+        outcome: &crate::topology::DiffOutcome,
+        source: &BTreeSet<Handle>,
+        staged: &BTreeSet<Handle>,
+    ) -> Self {
         let listed = |status: &'static str| outcome.changes.iter().filter(move |c| c.status == status);
-        let removed: BTreeSet<&String> = listed("removed")
+        // A split can pair the old geometry with its longer, newly allocated
+        // child. The original must then also appear as an added geometry.
+        // Require both diff records and the actual handle-set transition.
+        let mut displaced: BTreeSet<&String> = listed("removed")
             .filter_map(|c| c.source_handle.as_ref())
             .collect();
+        for item in listed("modified") {
+            if let (Some(old), Ok(new)) = (&item.source_handle, handle(&item.handle)) {
+                if staged.contains(&new) && !source.contains(&new)
+                    && handle(old).is_ok_and(|h| source.contains(&h) && staged.contains(&h))
+                {
+                    displaced.insert(old);
+                }
+            }
+        }
         DiffEvidence {
             modified: listed("modified").map(|c| c.handle.clone()).collect(),
             moved: listed("added")
-                .filter(|c| removed.contains(&c.handle))
+                .filter(|c| displaced.contains(&c.handle))
                 .map(|c| c.handle.clone())
                 .collect(),
             modified_total: outcome.modified,
@@ -148,7 +164,7 @@ pub(super) fn compare(
         source_model,
         staged_model,
         readback_modified,
-        &DiffEvidence::new(&outcome),
+        &DiffEvidence::new(&outcome, source_model, staged_model),
         expected,
     )
 }

@@ -16,7 +16,7 @@ fn invalid(reason: &'static str) -> CadError {
     CadError::invalid_args(reason)
 }
 
-fn vertices(path: &BoundaryPath) -> Result<Vec<P>, CadError> {
+pub(super) fn vertices(path: &BoundaryPath) -> Result<Vec<P>, CadError> {
     if let [BoundaryEdge::Polyline(p)] = path.edges.as_slice() {
         if p.is_closed && p.vertices.iter().all(|v| v.z == 0.) {
             return Ok(p.vertices.iter().copied().map(snap::xy).collect());
@@ -37,7 +37,7 @@ pub(super) fn pairs<T>(v: &[T]) -> impl Iterator<Item = (&T, &T)> {
     v.iter().zip(v.iter().cycle().skip(1))
 }
 
-fn polygon(v: &[P]) -> Result<Polygon, CadError> {
+pub(super) fn polygon(v: &[P]) -> Result<Polygon, CadError> {
     if v.len() < 3 || pairs(v).any(|(a, b)| !a.is_finite() || a == b) {
         return Err(invalid("degenerate hatch loop"));
     }

@@ -10,7 +10,7 @@ use acadrust::entities::hatch::{BoundaryEdge, BoundaryPathFlags};
 use std::collections::HashMap;
 
 // DWG parameter-only snaps encode an absent osnap point with this Z.
-const NO_POINT_Z: f64 = 2.0e50;
+pub(in crate::drawing) const NO_POINT_Z: f64 = 2.0e50;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub(in crate::drawing) struct Link {

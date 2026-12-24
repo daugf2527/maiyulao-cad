@@ -131,7 +131,7 @@ fn target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
     Ok(e)
 }
 
-fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), String> {
+pub(super) fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), String> {
     e.common_mut().raw_record = None;
     if crate::text_decode::entity_has_invalid_coords(&e) {
         return Err("invalid derived coordinates".into());
@@ -140,7 +140,7 @@ fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), St
     Ok(())
 }
 
-fn segment(source: &EntityType, l: Line) -> Result<EntityType, String> {
+pub(super) fn segment(source: &EntityType, l: Line) -> Result<EntityType, String> {
     if !l.is_finite() || !l.length().is_finite() || l.length() == 0. {
         return Err("invalid derived line".into());
     }
@@ -153,7 +153,7 @@ fn segment(source: &EntityType, l: Line) -> Result<EntityType, String> {
     Ok(e)
 }
 
-fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle, String> {
+pub(super) fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle, String> {
     if crate::text_decode::entity_has_invalid_coords(&e) {
         return Err("invalid generated coordinates".into());
     }
@@ -168,24 +168,33 @@ fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle, String> {
     doc.add_entity(e).map_err(|e| e.to_string())
 }
 
+impl Command {
+    fn bevel(&self) -> Option<f64> {
+        match self {
+            Self::Chamfer { distance, distance2, .. } => Some(distance2.unwrap_or(*distance)),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn apply(
     doc: &mut CadDocument,
     batch: &mut Batch,
     raw: Value,
+    single_edit: bool,
 ) -> Result<(Value, Vec<Handle>, usize), String> {
+    if raw["on_association"] == "preserve" {
+        if !single_edit {
+            return Err("preserve requires a single edit".into());
+        }
+        return super::relink::apply(doc, batch, raw);
+    }
     let mut result = json!({"op":raw["op"]});
     if let Some(v) = raw.get("handle_hex") {
         result["handle_hex"] = v.clone();
     }
     let cmd: Command = serde_json::from_value(raw).map_err(|e| e.to_string())?;
-    let bevel = match &cmd {
-        Command::Chamfer {
-            distance,
-            distance2,
-            ..
-        } => Some(distance2.unwrap_or(*distance)),
-        _ => None,
-    };
+    let bevel = cmd.bevel();
     let mut existing = 1;
     let handles = match cmd {
         Command::Array {

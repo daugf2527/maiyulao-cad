@@ -84,6 +84,8 @@ pub(super) fn members(
     Ok(b.entity_handles.clone())
 }
 
+mod solid;
+
 fn formatted(doc: &mut CadDocument, d: &Dimension) -> Result<String, String> {
     let mut detached = d.clone();
     detached.base_mut().block_name.clear();
@@ -232,6 +234,7 @@ fn length(
     parts: &mut [EntityType],
     fonts: &ink::Fonts,
 ) -> Result<(), String> {
+    let before = dim.clone();
     let old_points = match dim {
         Dimension::Linear(d) => [d.first_point, d.second_point],
         Dimension::Aligned(d) => [d.first_point, d.second_point],
@@ -295,6 +298,9 @@ fn length(
     } else {
         dim.set_definition_point(new.tips[1]);
         dim.base_mut().actual_measurement = dim.measurement() * style.dimlfac;
+        if parts.iter().any(|e| matches!(e, EntityType::Solid(_))) {
+            return solid::refresh(doc, &before, dim, parts);
+        }
         let label = formatted(doc, dim)?;
         let ink = if dim.base().text_override().is_some_and(|s| s != "<>") {
             None

@@ -4,6 +4,8 @@ mod circles;
 mod lines;
 mod mixed;
 
+mod repartition;
+pub(super) use repartition::repartition;
 pub(super) use lines::verify_supports;
 
 use super::{

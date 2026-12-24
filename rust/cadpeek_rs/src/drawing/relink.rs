@@ -1,0 +1,272 @@
+//! Exact support subdivision and its inverse. One opt-in operation per
+//! transaction so no other operation can invalidate the reference plan.
+use super::{
+    associative::AssociativeHatchIndex,
+    batch::{handle, hex, Batch},
+    derive, dim_links, hatch_loop, snap, transforms,
+};
+use crate::{writeback, CadError};
+use acadrust::{CadDocument, EntityType, Handle};
+use geo::Contains;
+use kurbo::{Line, Point};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashSet};
+mod endpoints;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Edit {
+    Break { handle_hex: String, at: [f64; 2] },
+    Join { handles: [String; 2] },
+}
+
+pub(super) struct Links {
+    lines: Vec<Handle>,
+    hatches: BTreeSet<Handle>,
+    dimensions: BTreeSet<Handle>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Partition {
+    pub first: Handle,
+    pub second: Handle,
+    pub whole: Line,
+    pub cut: Point,
+    pub split: bool,
+}
+
+fn source(doc: &CadDocument, h: Handle) -> Result<(EntityType, Line), String> {
+    let mut e = doc.get_entity(h).ok_or("missing LINE")?.clone();
+    let line = snap::line(&e)?;
+    let c = e.common_mut();
+    if !c.extended_data.is_empty()
+        || c.has_ds_data
+        || c.graphic_data.is_some()
+        || crate::geometry_core::extrusion_thickness(&e) != 0.
+    {
+        return Err("cannot repartition LINE with attached data or thickness".into());
+    }
+    // Validate ownership, layer and dictionary as for an independent LINE.
+    // The original reactors are verified separately before any link is retired.
+    e.common_mut().reactors.clear();
+    e.common_mut().raw_record = None;
+    transforms::validate(doc, &e, "LINE", None)?;
+    Ok((e, line))
+}
+
+fn interior(line: Line, p: Point) -> Result<(), String> {
+    let segment = geo::Line::new(snap::coords(line.p0), snap::coords(line.p1));
+    if !p.is_finite() || !segment.contains(&geo::Point::new(p.x, p.y)) {
+        return Err("expected exact interior point on LINE".into());
+    }
+    Ok(())
+}
+
+impl Links {
+    fn index(&self, doc: &CadDocument) -> Result<AssociativeHatchIndex, CadError> {
+        let mut snaps = HashSet::new();
+        for &id in &self.dimensions {
+            endpoints::validate(doc, id).map_err(CadError::invalid_args)?;
+            let d = dim_links::data(doc, id)
+                .ok_or_else(|| CadError::invalid_args("missing DIMASSOC"))?;
+            for r in d.references.iter().flatten() {
+                snaps.extend(r.xrefs.iter().map(|&h| (id, h)));
+            }
+        }
+        AssociativeHatchIndex::with_endpoints(doc, snaps)
+    }
+
+    fn collect(doc: &CadDocument, inputs: &[Handle]) -> Result<Self, String> {
+        let mut links = Self {
+            lines: Vec::new(),
+            hatches: BTreeSet::new(),
+            dimensions: BTreeSet::new(),
+        };
+        for &h in inputs {
+            let c = doc.get_entity(h).ok_or("missing support")?.common();
+            let mut unique = HashSet::new();
+            for &id in &c.reactors {
+                if !unique.insert(id) {
+                    return Err("duplicate support reactor".into());
+                }
+                if matches!(doc.get_entity(id), Some(EntityType::Hatch(_))) {
+                    links.hatches.insert(id);
+                } else if dim_links::references(doc, id, h) {
+                    links.dimensions.insert(id);
+                } else {
+                    return Err(format!("unsupported reactor {id} on {h}"));
+                }
+            }
+        }
+        if links.hatches.is_empty() && links.dimensions.is_empty() {
+            return Err("preserve requires associated LINEs".into());
+        }
+        if !links.hatches.is_empty() {
+            let index = links.index(doc).map_err(|e| e.to_string())?;
+            for &id in &links.hatches {
+                let b = index
+                    .verified_boundaries(doc, id)
+                    .ok_or("invalid HATCH links")?;
+                if !inputs.iter().all(|h| b.contains(h)) {
+                    return Err("joined LINEs must support the same hatches".into());
+                }
+            }
+        }
+        Ok(links)
+    }
+
+    pub(super) fn verify(
+        &self,
+        work: &CadDocument,
+        read: &CadDocument,
+        deleted: &HashSet<Handle>,
+    ) -> Result<(), CadError> {
+        let bad = || CadError::lossy_write_refused("support partition changed on readback");
+        for &h in &self.lines {
+            let a = work.get_entity(h).ok_or_else(bad)?;
+            let b = read.get_entity(h).ok_or_else(bad)?;
+            if !writeback::same_common(a.common(), b.common())
+                || snap::line(a).map_err(|_| bad())? != snap::line(b).map_err(|_| bad())?
+            {
+                return Err(bad());
+            }
+        }
+        if !self.hatches.is_empty() {
+            let index = self.index(read)?;
+            for &id in &self.hatches {
+                let (Some(EntityType::Hatch(a)), Some(EntityType::Hatch(b))) =
+                    (work.get_entity(id), read.get_entity(id))
+                else {
+                    return Err(bad());
+                };
+                if index.verified_boundaries(read, id).is_none()
+                    || !writeback::same_common(&a.common, &b.common)
+                    || a.paths != b.paths
+                    || a.seed_points != b.seed_points
+                    || a.pattern != b.pattern
+                    || a.stored_pattern_origin() != b.stored_pattern_origin()
+                {
+                    return Err(bad());
+                }
+            }
+        }
+        for &id in &self.dimensions {
+            if work.objects.get(&id) != read.objects.get(&id)
+                || endpoints::validate(read, id).is_err()
+            {
+                return Err(bad());
+            }
+        }
+        if deleted
+            .iter()
+            .any(|&h| read.get_entity(h).is_some() || read.objects.contains_key(&h))
+        {
+            return Err(bad());
+        }
+        writeback::check_references_typed(
+            read,
+            deleted,
+            deleted,
+            &HashSet::new(),
+            writeback::references::VerifiedLinks {
+                dimensions: &HashSet::new(),
+                retired: &Default::default(),
+            },
+        )
+    }
+}
+
+pub(super) fn apply(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    mut raw: Value,
+) -> Result<(Value, Vec<Handle>, usize), String> {
+    raw.as_object_mut()
+        .ok_or("expected operation")?
+        .remove("on_association");
+    let cmd: Edit = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    let (first, other, at) = match cmd {
+        Edit::Break { handle_hex, at } => (handle(&handle_hex)?, None, Point::new(at[0], at[1])),
+        Edit::Join { handles: [a, b] } => (handle(&a)?, Some(handle(&b)?), Point::ORIGIN),
+    };
+    let (e, line) = source(doc, first)?;
+    let inputs: Vec<_> = std::iter::once(first).chain(other).collect();
+    let mut links = Links::collect(doc, &inputs)?;
+    for &id in &links.dimensions {
+        endpoints::validate(doc, id)?;
+    }
+    let part = if let Some(second) = other {
+        let (mut f, b) = source(doc, second)?;
+        f.common_mut().handle = first;
+        if first == second || line.p1 != b.p0 || e.common() != f.common() {
+            return Err("join requires compatible LINEs ordered end to start".into());
+        }
+        let whole = Line::new(line.p0, b.p1);
+        interior(whole, line.p1)?;
+        Partition {
+            first,
+            second,
+            whole,
+            cut: line.p1,
+            split: false,
+        }
+    } else {
+        interior(line, at)?;
+        batch.reserve(1, 1)?;
+        let second = derive::insert(doc, derive::segment(&e, Line::new(at, line.p1))?)?;
+        Partition {
+            first,
+            second,
+            whole: line,
+            cut: at,
+            split: true,
+        }
+    };
+    let next = if part.split {
+        Line::new(line.p0, at)
+    } else {
+        part.whole
+    };
+    derive::replace(doc, first, derive::segment(&e, next)?)?;
+    batch.modified.insert(first);
+    links.lines.push(first);
+    if part.split {
+        links.lines.push(part.second);
+    }
+    for &id in &links.hatches {
+        hatch_loop::repartition(doc, id, part).map_err(|e| e.to_string())?;
+        batch.modified.insert(id);
+        for &h in &inputs {
+            batch.retired_links.insert((id, h), "HATCH boundary");
+        }
+        for &h in &links.lines {
+            doc.get_entity_mut(h)
+                .ok_or("missing support")?
+                .common_mut()
+                .reactors
+                .push(id);
+        }
+    }
+    for &id in &links.dimensions {
+        endpoints::remap(doc, id, part, batch)?;
+    }
+    if let Some(h) = other {
+        doc.remove_entity(h).ok_or("missing joined LINE")?;
+        batch.modified.insert(h);
+        batch.deleted.insert(h);
+    }
+    let mut receipt = json!({"op":if part.split {"break"}else{"join"},"on_association":"preserve",
+        "source_handles":inputs.iter().copied().map(hex).collect::<Vec<_>>(),
+        "result_handles":links.lines.iter().copied().map(hex).collect::<Vec<_>>(),
+        "associations":links.hatches.iter().chain(&links.dimensions).copied().map(hex).collect::<Vec<_>>()});
+    if part.split {
+        receipt["new_handle_hex"] = json!(hex(part.second));
+    } else {
+        receipt["removed_handles"] = json!([hex(part.second)]);
+    }
+    let out = links.lines.clone();
+    batch.relink = Some(links);
+    batch.associations_updated = true;
+    Ok((receipt, out, 1))
+}

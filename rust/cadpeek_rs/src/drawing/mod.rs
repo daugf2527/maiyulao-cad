@@ -20,6 +20,7 @@ mod layouts;
 mod parameters;
 mod path;
 mod properties;
+mod relink;
 mod schema;
 pub(crate) mod session;
 mod snap;

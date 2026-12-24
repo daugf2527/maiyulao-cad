@@ -288,3 +288,6 @@ mod erase;
 
 #[path = "assoc_cases/islands.rs"]
 mod islands;
+
+#[path = "assoc_cases/relink.rs"]
+mod relink;

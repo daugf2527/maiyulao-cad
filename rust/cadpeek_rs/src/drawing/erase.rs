@@ -26,7 +26,6 @@ pub(super) enum Policy {
 pub(super) struct Detachment {
     frozen: Option<Handle>,
     pub objects: BTreeSet<Handle>,
-    links: HashMap<(Handle, Handle), &'static str>,
 }
 
 pub(super) fn reactor(doc: &CadDocument, target: Handle) -> Result<Handle, String> {
@@ -48,6 +47,9 @@ pub(super) fn reconcile(
     batch: &mut Batch,
     strict_dwg: bool,
 ) -> Result<(), CadError> {
+    if batch.relink.is_some() && (!strict_dwg || batch.changes.len() != 1) {
+        return Err(CadError::invalid_args("preserve requires a single strict DWG edit"));
+    }
     let [action] = batch.actions.as_slice() else {
         return Ok(());
     };
@@ -121,7 +123,7 @@ fn freeze_hatch(
         if owners.len() != 1 || !owners.contains(&id) || e.common().reactors != [id] {
             return Err(invalid());
         }
-        batch.detach.links.insert((id, boundary), "HATCH boundary");
+        batch.retired_links.insert((id, boundary), "HATCH boundary");
         if !batch.deleted.contains(&boundary) {
             let c = working
                 .get_entity_mut(boundary)
@@ -200,7 +202,7 @@ fn freeze_dimension(
         working.objects.remove(&obj).ok_or_else(invalid)?;
         batch.detach.objects.insert(obj);
     }
-    batch.detach.links.extend([
+    batch.retired_links.extend([
         ((id, target), "DIMASSOC"),
         ((id, h), "DIMASSOC"),
         ((id, dict), "DIMASSOC"),
@@ -217,7 +219,7 @@ pub(super) fn check_references(original: &CadDocument, batch: &Batch) -> Result<
     let hatches = batch.propagated_hatches.keys().copied().collect();
     let links = VerifiedLinks {
         dimensions: &batch.dimension_edges,
-        retired: &batch.detach.links,
+        retired: &batch.retired_links,
     };
     if batch.detach.objects.is_empty() {
         return writeback::check_references_typed(
@@ -240,6 +242,9 @@ pub(super) fn verify(
     read: &CadDocument,
     batch: &Batch,
 ) -> Result<(), CadError> {
+    if let Some(links) = &batch.relink {
+        return links.verify(working, read, &batch.deleted);
+    }
     let Some(frozen) = batch.detach.frozen else {
         return Ok(());
     };

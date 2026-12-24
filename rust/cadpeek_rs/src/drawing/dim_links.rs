@@ -56,7 +56,7 @@ const NEAREST: u8 = 10;
 const MIDPOINT: u8 = 2;
 const EDGE: i32 = 2;
 
-fn resolve(doc: &CadDocument, r: &AssocDimensionReference) -> Result<Vector3, String> {
+pub(super) fn resolve(doc: &CadDocument, r: &AssocDimensionReference) -> Result<Vector3, String> {
     let [h] = r.xrefs.as_slice() else {
         return Err("nested or missing snap".into());
     };
@@ -81,7 +81,7 @@ fn resolve(doc: &CadDocument, r: &AssocDimensionReference) -> Result<Vector3, St
     Ok(Vector3::new(p.x, p.y, 0.))
 }
 
-fn witnesses(dim: &Dimension) -> Result<Vec<Vector3>, String> {
+pub(super) fn witnesses(dim: &Dimension) -> Result<Vec<Vector3>, String> {
     match dim {
         Dimension::Linear(d) if d.ext_line_rotation == 0. => {
             Ok(vec![d.first_point, d.second_point])
