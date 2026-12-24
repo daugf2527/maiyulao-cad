@@ -16,10 +16,12 @@ use std::collections::HashSet;
 
 mod construction;
 mod cut;
+mod rect_edge;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    StretchRectEdge(rect_edge::Request),
     Break {
         handle_hex: String,
         #[serde(alias = "from")]
@@ -188,6 +190,7 @@ pub(super) fn apply(
     };
     let mut existing = 1;
     let handles = match cmd {
+        Command::StretchRectEdge(request) => rect_edge::apply(doc, batch, request)?,
         Command::Array {
             handle_hex,
             rows,
