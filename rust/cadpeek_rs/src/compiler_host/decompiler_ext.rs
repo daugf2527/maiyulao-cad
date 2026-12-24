@@ -6,7 +6,9 @@ use acadrust::entities::EntityType;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 
-use super::decompiler::{fmt_num, js_str, quantize_for_fmt, sanitize_single_line_text};
+use super::decompiler::{
+    apply_json_color, fmt_color_opt, fmt_num, js_str, quantize_for_fmt, sanitize_single_line_text,
+};
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
     let qx = quantize_for_fmt(x)?;
@@ -81,6 +83,7 @@ fn hatch_to_js_and_json(
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
+    color: Option<u8>,
 ) -> Option<(Value, String)> {
     let first = h.paths.first()?;
     let (boundary, is_poly) = if let Some(BoundaryEdge::Polyline(pe)) = first.edges.first() {
@@ -211,6 +214,9 @@ fn hatch_to_js_and_json(
             rec["hole_edges"] = he.clone();
         }
     }
+    if let Some(c) = color {
+        opts["color"] = json!(c);
+    }
     let line = format!("d.hatch({boundary}, {opts});");
     Some((rec, line))
 }
@@ -220,6 +226,7 @@ fn emit_ellipse(
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
+    color: Option<u8>,
 ) -> Option<(Value, String)> {
     let center = fmt_pt(el.center.x, el.center.y)?;
     let major = fmt_pt(el.major_axis.x, el.major_axis.y)?;
@@ -240,11 +247,12 @@ fn emit_ellipse(
         "end_parameter": el.end_parameter,
     });
     let line = format!(
-        "d.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {} }});",
+        "d.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {}{} }});",
         fmt_num(ratio),
         js_str(safe_layer),
         fmt_num(sp),
-        fmt_num(ep)
+        fmt_num(ep),
+        fmt_color_opt(color)
     );
     Some((rec, line))
 }
@@ -254,6 +262,7 @@ fn emit_spline(
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
+    color: Option<u8>,
 ) -> Option<(Value, String)> {
     if !sp.control_points.is_empty()
         && sp.degree >= 1
@@ -268,6 +277,9 @@ fn emit_spline(
             "periodic": sp.flags.periodic,
             "layer": safe_layer,
         });
+        if let Some(c) = color {
+            opts["color"] = json!(c);
+        }
         let mut rec = json!({
             "handle": handle,
             "type": "spline",
@@ -295,7 +307,10 @@ fn emit_spline(
             "fit_points": fps,
             "closed": sp.flags.closed,
         });
-        let opts = json!({ "closed": sp.flags.closed, "layer": safe_layer });
+        let mut opts = json!({ "closed": sp.flags.closed, "layer": safe_layer });
+        if let Some(c) = color {
+            opts["color"] = json!(c);
+        }
         return Some((rec, format!("d.splineFit({fps_js}, {opts});")));
     }
     None
@@ -308,15 +323,17 @@ pub(super) fn try_emit_extended(
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
+    color: Option<u8>,
     entities_json: &mut Option<Vec<Value>>,
     code: &mut String,
 ) -> Result<bool, &'static str> {
+    let color_opt = fmt_color_opt(color);
     let emitted: Option<(Value, String)> = match e {
         EntityType::Point(p) => {
             let pt = fmt_pt(p.location.x, p.location.y).ok_or("Point(invalid)")?;
             Some((
                 json!({ "handle": handle, "type": "point", "layer": raw_layer, "at": [p.location.x, p.location.y] }),
-                format!("d.point({pt}, {{ layer: {} }});", js_str(safe_layer)),
+                format!("d.point({pt}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
             ))
         }
         EntityType::Wipeout(w) => {
@@ -334,12 +351,12 @@ pub(super) fn try_emit_extended(
             let pts_js = fmt_pts(&pts).ok_or("Wipeout(invalid)")?;
             Some((
                 json!({ "handle": handle, "type": "wipeout", "layer": raw_layer, "points": pts }),
-                format!("d.wipeout({pts_js}, {{ layer: {} }});", js_str(safe_layer)),
+                format!("d.wipeout({pts_js}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
             ))
         }
-        EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer).ok_or("Ellipse(invalid)")?),
-        EntityType::Spline(sp) => Some(emit_spline(sp, handle, raw_layer, safe_layer).ok_or("Spline(unsupported)")?),
-        EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer).ok_or("Hatch(unsupported)")?),
+        EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer, color).ok_or("Ellipse(invalid)")?),
+        EntityType::Spline(sp) => Some(emit_spline(sp, handle, raw_layer, safe_layer, color).ok_or("Spline(unsupported)")?),
+        EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer, color).ok_or("Hatch(unsupported)")?),
         EntityType::Leader(l) => {
             if l.vertices.len() < 2 {
                 return Err("Leader(degenerate)");
@@ -349,7 +366,7 @@ pub(super) fn try_emit_extended(
             Some((
                 json!({ "handle": handle, "type": "leader", "layer": raw_layer, "points": pts, "arrow": l.arrow_enabled }),
                 format!(
-                    "d.leader({pts_js}, {{ layer: {}, arrow: {} }});",
+                    "d.leader({pts_js}, {{ layer: {}, arrow: {}{color_opt} }});",
                     js_str(safe_layer),
                     l.arrow_enabled
                 ),
@@ -382,7 +399,7 @@ pub(super) fn try_emit_extended(
                     "height": h,
                 }),
                 format!(
-                    "d.multileader({tips_js}, {at_js}, {}, {{ layer: {}, height: {} }});",
+                    "d.multileader({tips_js}, {at_js}, {}, {{ layer: {}, height: {}{color_opt} }});",
                     js_str(&text),
                     js_str(safe_layer),
                     fmt_num(h)
@@ -408,11 +425,14 @@ pub(super) fn try_emit_extended(
             let at = [tb.insertion_point.x, tb.insertion_point.y];
             let at_js = fmt_pt(at[0], at[1]).ok_or("Table(invalid)")?;
             let cells_json = json!(cells);
-            let opts = json!({
+            let mut opts = json!({
                 "layer": safe_layer,
                 "row_height": row_h,
                 "column_widths": widths,
             });
+            if let Some(c) = color {
+                opts["color"] = json!(c);
+            }
             Some((
                 json!({
                     "handle": handle,
@@ -428,9 +448,10 @@ pub(super) fn try_emit_extended(
         }
         _ => None,
     };
-    let Some((rec, line)) = emitted else {
+    let Some((mut rec, line)) = emitted else {
         return Ok(false);
     };
+    apply_json_color(&mut rec, color);
     if let Some(list) = entities_json.as_mut() {
         list.push(rec);
     }
@@ -442,6 +463,7 @@ pub(super) fn decompile_angular_3pt_dim(
     da: &acadrust::entities::DimensionAngular3Pt,
     handle: &str,
     layer: &str,
+    color: Option<u8>,
     entities_json: &mut Vec<Value>,
     code: &mut String,
 ) -> bool {
@@ -450,7 +472,7 @@ pub(super) fn decompile_angular_3pt_dim(
     let p2 = da.second_point;
     let arc_pt = da.definition_point;
     let offset = (arc_pt.x - v.x).hypot(arc_pt.y - v.y);
-    entities_json.push(json!({
+    let mut rec = json!({
         "handle": handle,
         "type": "dimension",
         "subtype": "angular",
@@ -460,13 +482,15 @@ pub(super) fn decompile_angular_3pt_dim(
         "to": [p2.x, p2.y],
         "dim_line_point": [arc_pt.x, arc_pt.y],
         "offset": offset,
-    }));
+    });
+    apply_json_color(&mut rec, color);
+    entities_json.push(rec);
     if !offset.is_finite() || offset <= 1e-9 {
         return false;
     }
     let _ = writeln!(
         code,
-        "d.raw({{ type: \"dimension\", mode: \"angular\", layer: {}, vertex: [{}, {}], from: [{}, {}], to: [{}, {}], offset: {} }});",
+        "d.raw({{ type: \"dimension\", mode: \"angular\", layer: {}, vertex: [{}, {}], from: [{}, {}], to: [{}, {}], offset: {}{} }});",
         js_str(layer),
         fmt_num(v.x),
         fmt_num(v.y),
@@ -475,6 +499,7 @@ pub(super) fn decompile_angular_3pt_dim(
         fmt_num(p2.x),
         fmt_num(p2.y),
         fmt_num(offset),
+        fmt_color_opt(color),
     );
     true
 }
