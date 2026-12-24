@@ -37,7 +37,7 @@ pub use cad_scene_ir::hatch_table;
 pub mod drawing;
 mod writeback;
 pub mod health_annotate;
-pub mod json_projection;
+pub use cad_json_projection as json_projection;
 pub use cad_render_assets::lazy_font;
 pub mod mcp_stdio;
 pub(crate) mod pdf_curves;

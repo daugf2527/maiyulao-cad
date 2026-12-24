@@ -10,7 +10,7 @@
 
 Every crate in Layer `k` may depend **only** on crates in Layers `< k`. Upward back-edges and circular module dependencies are forbidden and progressively enforced by Cargo itself:
 
-1. **L0 — Foundations** (`cad-kernel`, `cad-plugin-api`, `cad-shx`): Pure domain-agnostic geometry, SE(3) transforms, analytic curves, unit dimensional analysis, `CanonicalScene`, `RequestContext`, plugin trait bus, SHX vector fonts. Zero `domains::` references, zero vendor class tokens (`TCH_`, `TIANZHENG`, `AECC_`), zero CJK business lexicons, zero IO in geometry primitives.
+1. **L0 — Foundations** (`cad-kernel`, `cad-plugin-api`, `cad-shx`, `cad-json-projection`): Pure domain-agnostic geometry, SE(3) transforms, analytic curves, unit dimensional analysis, `CanonicalScene`, `RequestContext`, plugin trait bus, SHX vector fonts, post-serialization JSON projection. Zero `domains::` references, zero vendor class tokens (`TCH_`, `TIANZHENG`, `AECC_`), zero CJK business lexicons, zero IO in geometry primitives.
 2. **L1 — Runtime & Assets** (`cad-runtime`, `cad-standards`, `cad-enablers`, `cad-render-assets`): Tracing, typed error classification, memory budgets, curve cache, standards compliance, native AutoCAD enablers, `.ctb`/`.stb` & zero-copy font rasterization.
 3. **L2 — Unified Scene & Geometry** (`cad-scene-ir`, `cad-rich-ir`): Scale-adaptive normalized scene IR, spatial indices, planar topology, polygonal XCLIP, annotative scale evaluation, and rich presentation IR.
 4. **L3 — Parallel Consumers** (`cad-inspect`, `cad-sidecar`, `cad-render`, `cad-pdf`, `cad-tiles`, `cad-drawing`): Read-only inspection/BOM/tables, visual render/PDF/tile backends, and transactional writeback (`writeback/` is the sole `DwgWriter`/`DxfWriter` gate).

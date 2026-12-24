@@ -323,6 +323,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-json-projection"
+version = "12.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cad-kernel"
 version = "12.4.0"
 dependencies = [
@@ -2077,6 +2085,7 @@ dependencies = [
  "acadrust",
  "base64",
  "cad-enablers",
+ "cad-json-projection",
  "cad-kernel",
  "cad-plugin-api",
  "cad-render-assets",

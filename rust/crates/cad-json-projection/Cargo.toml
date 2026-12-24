@@ -1,0 +1,15 @@
+[package]
+name = "cad-json-projection"
+version = "12.3.0"
+edition = "2021"
+rust-version = "1.92"
+license = "AGPL-3.0-only"
+workspace = "../../cadpeek_rs"
+description = "Post-serialization JSON projection for agent responses: --fields allowlist and --budget-tokens pruning"
+
+[dependencies]
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

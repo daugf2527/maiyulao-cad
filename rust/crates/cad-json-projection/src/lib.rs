@@ -1,7 +1,7 @@
 //! Single legal post-serialization JSON projection point (`--fields` & `--budget-tokens`).
 //!
 //! All default CAD read paths serialize strongly-typed structs directly via
-//! [`crate::response_envelope::ResponseEnvelope`] without constructing intermediate
+//! `ResponseEnvelope` (in `maiyulao-cad`) without constructing intermediate
 //! `serde_json::Value` DOM trees. Only when the caller explicitly requests arbitrary
 //! `--fields` filtering or a `--budget-tokens N` cap does a response pass through this module.
 

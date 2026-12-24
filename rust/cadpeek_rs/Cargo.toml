@@ -4,6 +4,7 @@ members = [
     ".",
     "../crates/cad-kernel",
     "../crates/cad-plugin-api",
+    "../crates/cad-json-projection",
     "../crates/cad-shx",
     "../crates/cad-render-assets",
     "../crates/cad-runtime",
@@ -90,6 +91,7 @@ sha2 = "0.10"
 sha2 = { version = "0.10", optional = true }
 acadrust = { workspace = true, features = ["render", "export"] }
 cad-enablers = { path = "../crates/cad-enablers" }
+cad-json-projection = { path = "../crates/cad-json-projection" }
 cad-kernel = { path = "../crates/cad-kernel" }
 cad-plugin-api = { path = "../crates/cad-plugin-api" }
 cad-render-assets = { path = "../crates/cad-render-assets" }

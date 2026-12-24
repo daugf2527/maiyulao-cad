@@ -1010,7 +1010,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         )
 
     # 5c) Wave 4 T1A/T1B permanent ratchet: zero post-hoc `.as_object_mut(` JSON patching
-    # across the 5 primary response-assembly modules (only `json_projection.rs` handles --fields/--budget-tokens).
+    # across the 5 primary response-assembly modules (only `cad-json-projection` handles --fields/--budget-tokens).
     for rel in (
         "inspect_engine.rs",
         "command_dispatch.rs",
@@ -1345,7 +1345,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs", "apply_wipeout_and_xref_texts"): 151,
     ("rust/cadpeek_rs/src/inspect_engine/table_extract.rs", "extract_table_entity"): 310,
     ("rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs", "on_entity"): 176,
-    ("rust/cadpeek_rs/src/json_projection.rs", "apply_inspect_token_budget_map"): 491,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "measure_with_context"): 484,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "query_with_context"): 466,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "read_next_mcp_message_ex"): 221,
@@ -1401,6 +1400,7 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-enablers/src/native_engines.rs", "evaluate_document_fields_with_context"): 152,
     ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
     ("rust/crates/cad-enablers/src/vertical_classes.rs", "inspect_vertical_classes"): 421,
+    ("rust/crates/cad-json-projection/src/lib.rs", "apply_inspect_token_budget_map"): 491,
     ("rust/crates/cad-kernel/src/entity_geom/leader.rs", "extract_multileader_with_decoder"): 223,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_entity_rec"): 158,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_insert_rec"): 320,
