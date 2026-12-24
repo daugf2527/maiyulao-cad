@@ -23,6 +23,7 @@ use crate::domains::takeoff_defaults::{
 use crate::domains::tarch::{decode_tarch_entities, TarchDecodedEntity, TarchEntityKind};
 use crate::doc_loader::load_cached_doc;
 use crate::rot_xy;
+use crate::rule_pack_ctx::MeasureUnits;
 use crate::scene_ir::{
     contour_signed_area as poly_signed_area, polygon_centroid,
     polygon_difference_net_and_largest_shell, polyline_perimeter, NormalizedScene, PolyCurveSeg,
@@ -380,11 +381,13 @@ fn estimate_geometric_unit_to_mm(scene: &NormalizedScene, note_to_m: Option<f64>
 
 /// Resolve authoritative room-takeoff scale via the single L2 scale consensus resolver
 /// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred)`.
+/// A unit in `units` goes before the one in the drawing context; its scale is part of `unit_to_mm`.
 fn resolve_scene_unit_to_mm(
     scene: &NormalizedScene,
     pack: Option<&cad_plugin_api::RulePack>,
+    units: MeasureUnits,
 ) -> (f64, bool) {
-    let explicit_to_m = pack
+    let context_to_m = pack
         .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
         .map(|mm| mm / 1000.0);
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
@@ -401,8 +404,8 @@ fn resolve_scene_unit_to_mm(
             .with_rule_pack(pack);
     let (resolved_to_m, _cal, _source, reason, emit_conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
-            explicit_to_m,
-            None,
+            units.to_m.or(context_to_m),
+            units.scale,
             scene.units.insunits_code,
             scene.units.to_meters,
             raw_unit_mismatch.as_ref(),
@@ -412,7 +415,7 @@ fn resolve_scene_unit_to_mm(
             &scene_evidence,
         );
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (m * 1000.0, false);
+        return (m * 1000.0 * units.scale.unwrap_or(1.0), false);
     }
     // Synthetic / dimension-free drawings with an explicit non-zero `$INSUNITS` header and
     // zero unit-note conflicts remain calibrated via `$INSUNITS` (while drawings with conflicting
@@ -586,6 +589,7 @@ pub(crate) struct RoomExtractContext<'a> {
     pub selected: &'a std::collections::HashSet<String>,
     pub predecoded_tarch: Option<&'a crate::domains::tarch::TarchDecodeReport>,
     pub pack: Option<&'a cad_plugin_api::RulePack>,
+    pub units: MeasureUnits,
 }
 
 /// Extract virtual enclosed rooms from parallel double-line walls with open doorways
@@ -622,6 +626,7 @@ pub fn extract_virtual_rooms_from_doc_with_budget(
             selected: &empty,
             predecoded_tarch: None,
             pack: None,
+            units: MeasureUnits::default(),
         },
         budget,
     )
@@ -649,6 +654,7 @@ pub fn extract_virtual_rooms_from_doc_with_pack(
             selected: &empty,
             predecoded_tarch: None,
             pack,
+            units: MeasureUnits::default(),
         },
     )
 }
@@ -1375,7 +1381,7 @@ fn extract_rooms_on_layers_with_budget(
         excluded_table_bboxes,
         selected,
         predecoded_tarch,
-        pack,
+        pack, units,
     } = *ctx;
 
     // Single L2 geometry truth: consume caller's cached `NormalizedScene` or build once from `doc`
@@ -1402,7 +1408,7 @@ fn extract_rooms_on_layers_with_budget(
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
-    let (unit_to_mm, unit_inferred) = resolve_scene_unit_to_mm(scene_ref, pack);
+    let (unit_to_mm, unit_inferred) = resolve_scene_unit_to_mm(scene_ref, pack, units);
     let mm_to_unit = 1.0 / unit_to_mm.max(1e-9);
     let area_to_m2 = (unit_to_mm / 1000.0).powi(2);
 
@@ -4040,6 +4046,7 @@ pub fn extract_virtual_rooms_rs(
             selected: &empty,
             predecoded_tarch: None,
             pack: None,
+            units: MeasureUnits::default(),
         },
     )
 }
@@ -4702,6 +4709,7 @@ mod tests {
                 selected: &empty,
                 predecoded_tarch: Some(&tarch),
                 pack: None,
+                units: MeasureUnits::default(),
             },
         )
         .unwrap();
@@ -4761,6 +4769,7 @@ mod tests {
                 selected: &empty,
                 predecoded_tarch: Some(&tarch),
                 pack: None,
+                units: MeasureUnits::default(),
             },
         )
         .unwrap();

@@ -956,6 +956,10 @@ macro_rules! dimension_styles_schema {
     () => { r#"{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"arrow_type":{"enum":["architectural_tick","closed_filled"]},"extension_length":{"type":"number","minimum":0},"extension_offset":{"type":"number","minimum":0},"text_gap":{"type":"number","minimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}}"# };
 }
 
+macro_rules! linetypes_schema {
+    () => { r#"{"type":"array","items":{"type":"object","required":["name","pattern"],"description":"pattern: up to 12 signed lengths (dash +, gap -, dot 0)"}}"# };
+}
+
 macro_rules! operations_schema {
     () => { r#"{"type":"array","minItems":1,"maxItems":500000,"items":{
         "type":"object","required":["op"],
@@ -1029,7 +1033,7 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
                 "properties":{"locked":{"type":"boolean"},"scale":{"type":"number","exclusiveMinimum":0},"view_height":{"type":"number","exclusiveMinimum":0}},
                 "description":"center and size in paper mm; view_center and view_height in model units, or scale denominator (50 = 1:50)."}}}}},
         "operations":"#,operations_schema!(),r#",
-        "linetypes":{"type":"array","items":{"type":"object","required":["name","pattern"],"description":"pattern: up to 12 signed lengths (dash +, gap -, dot 0)"}},
+        "linetypes":"#,linetypes_schema!(),r#",
         "layers":{"type":"array","items":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"color":{"type":"integer","minimum":1,"maximum":255,"default":7},"lineweight":{"type":["integer","string"],"description":"50 or 0.50mm"},"linetype":{"type":"string"},"plot":{"type":"boolean"}}}},
         "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0], dimensions, inserts of earlier static definitions and attdef: tag,at,height,default?,prompt?,rotation_deg?,invisible?."}}}},
         "entities":{"type":"array","minItems":1,"items":{
@@ -1072,6 +1076,7 @@ const EDIT_SCHEMA: &str = concat!(r#"{
             ]}},
         "expected_changes":{"type":"object","additionalProperties":false,"properties":{"modified":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"added":{"type":"array","uniqueItems":true,"items":{"type":"string"}},"removed":{"type":"array","uniqueItems":true,"items":{"type":"string"}}},"description":"Closed-world check: after staging, added and removed must equal the staged-minus-source and source-minus-staged top-level Model handle sets, and modified must equal the handles both the readback and diff report as modified (handles or batch IDs); otherwise nothing is published (EXPECTED_CHANGES_MISMATCH). Edits diff cannot confirm (invisible-layer entities, lineweight/linetype, moves within tolerance, unresolved curves, more than 500 modified entities) are refused with CLOSED_WORLD_UNVERIFIED; omit expected_changes for them."},
         "dimension_styles":"#,dimension_styles_schema!(),r#",
+        "linetypes":"#,linetypes_schema!(),r#",
         "operations":"#,operations_schema!(),r#"
     }
 }"#);

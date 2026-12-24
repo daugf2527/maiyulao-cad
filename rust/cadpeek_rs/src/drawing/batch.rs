@@ -95,6 +95,7 @@ pub(super) struct Batch {
     pub changes: Vec<Value>,
     pub actions: Vec<Change>,
     pub associations_updated: bool,
+    pub new_linetypes: Vec<String>,
     snaps: HashMap<Handle, Vec<Value>>,
     dims: usize,
     next_dim: usize,

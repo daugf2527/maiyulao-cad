@@ -3712,7 +3712,7 @@ fn run() -> Result<(), CadError> {
                             layers: &layers,
                             bbox: bb,
                             limit,
-                            pack: &pack,
+                            unit: unit.as_deref(), scale: eff_scale, pack: &pack,
                         },
                     )?;
                     if json {
@@ -3752,7 +3752,7 @@ fn run() -> Result<(), CadError> {
                             bbox: bb,
                             include_vertices: !no_vertices,
                             limit,
-                            pack: &pack,
+                            unit: unit.as_deref(), scale: eff_scale, pack: &pack,
                         },
                     )?;
                     if json {
