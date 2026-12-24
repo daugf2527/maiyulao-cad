@@ -4,9 +4,12 @@ import type { Aid } from '../../lib/types'
 /** The angles that AutoCAD offers. */
 export const POLAR_STEPS = [90, 45, 30, 15]
 
+/** On from the start, as in a new AutoCAD drawing. Snap to grid stays off, because it would pull every point away from the pointer. */
+const FIRST: readonly Aid[] = ['grid', 'polar', 'track', 'snap']
+
 /** Which drawing aids are on. The drawing itself says whether it shows line weights, until someone chooses. */
 export function useAids(showWeights: boolean) {
-  const [chosen, setOn] = useState<ReadonlySet<Aid>>(new Set<Aid>(['polar', 'track', 'snap']))
+  const [chosen, setOn] = useState<ReadonlySet<Aid>>(() => new Set(FIRST))
   const [weights, setWeights] = useState<boolean | null>(null)
   const on = useMemo(() => ((weights ?? showWeights) ? new Set<Aid>([...chosen, 'lineWeights']) : chosen), [chosen, weights, showWeights])
   const [polarStep, setPolarStep] = useState(POLAR_STEPS[0]!)
