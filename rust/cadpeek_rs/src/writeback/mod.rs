@@ -16,7 +16,9 @@ pub(crate) use preflight::{
     PreflightOutcome,
 };
 pub use preflight::sanitize_doc_for_dwg_write;
-pub(crate) use references::{check_references, check_references_typed};
+pub(crate) use references::{
+    check_references, check_references_typed, remove_draw_order_entries,
+};
 
 pub(crate) fn same_geometry_payload(
     a: &acadrust::EntityType,
