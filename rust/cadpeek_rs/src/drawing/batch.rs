@@ -13,6 +13,8 @@ pub(super) fn hex(h: Handle) -> String {
     format!("{:X}", h.value())
 }
 
+mod sequence;
+
 const MAX_EXPANDED_BLOCK_COST: usize = 500_000;
 
 fn expanded_block_cost(
@@ -402,11 +404,37 @@ impl Batch {
         ops: Vec<Value>,
         editing: bool,
     ) -> Result<(), String> {
+        self.run_at(doc, ops, editing, 0)
+    }
+
+    fn resolve_handle(&self, raw: &mut Value) -> Result<(), String> {
+        if let Some(key) = raw.as_object_mut().ok_or("expected object")?.remove("ref") {
+            if raw.get("handle_hex").is_some() {
+                return Err("use ref or handle_hex".into());
+            }
+            let h = self
+                .aliases
+                .get(key.as_str().ok_or("invalid ref")?)
+                .ok_or("unknown or forward ref")?;
+            raw["handle_hex"] = json!(hex(*h));
+        } else if !self.editing && raw.get("handle_hex").is_some() {
+            return Err("create requires a previous id".into());
+        }
+        Ok(())
+    }
+
+    fn run_at(
+        &mut self,
+        doc: &mut CadDocument,
+        ops: Vec<Value>,
+        editing: bool,
+        offset: usize,
+    ) -> Result<(), String> {
         self.editing = editing;
         let single_edit = editing && ops.len() == 1;
         let mut seen = HashSet::new();
         let base = self.created.len();
-        for (i, mut raw) in ops.into_iter().enumerate() {
+        for (i, mut raw) in (offset..).zip(ops) {
             crate::cache_version::check_cancelled()?;
             let run = || -> Result<Value, String> {
                 if editing
@@ -427,18 +455,7 @@ impl Batch {
                 super::field_aliases::normalize(&mut raw);
                 let id = take_id(&mut raw)?;
                 let snaps = snap::points(doc, self, &mut raw)?;
-                if let Some(key) = raw.as_object_mut().ok_or("expected object")?.remove("ref") {
-                    if raw.get("handle_hex").is_some() {
-                        return Err("use ref or handle_hex".into());
-                    }
-                    let h = self
-                        .aliases
-                        .get(key.as_str().ok_or("invalid ref")?)
-                        .ok_or("unknown or forward ref")?;
-                    raw["handle_hex"] = json!(hex(*h));
-                } else if !editing && raw.get("handle_hex").is_some() {
-                    return Err("create requires a previous id".into());
-                }
+                self.resolve_handle(&mut raw)?;
                 let (mut change, outputs, existing) =
                     if matches!(raw["on_association"].as_str(), Some("rebind" | "reconnect" | "repair")) {
                         let result = super::relink::adjust(doc, self, raw, single_edit)?;

@@ -901,13 +901,15 @@ fn prepare_working_for_stage(
 }
 
 fn apply_batch_with_trace(
+    original: &CadDocument,
     working: &mut CadDocument,
     batch: &mut Batch,
     ops: Vec<Value>,
+    strict_dwg: bool,
 ) -> Result<usize, CadError> {
     let ops_count = ops.len();
     let t_apply = std::time::Instant::now();
-    batch.run(working, ops, true).map_err(CadError::invalid_args)?;
+    batch.apply_edit(original, working, ops, strict_dwg)?;
     if crate::cad_trace::is_enabled() {
         crate::cad_trace::emit(
             "edit.apply",
@@ -1058,9 +1060,13 @@ pub(crate) fn edit_extended_with_cached(
         std::mem::take(&mut req.blocks),
         (ent_cap, geom_budget),
     )?;
-    let ops_count =
-        apply_batch_with_trace(&mut working, &mut batch, std::mem::take(&mut req.operations))?;
-    associative::reconcile_and_propagate(original, &mut working, &mut batch, dwg && !req.allow_lossy)?;
+    let ops_count = apply_batch_with_trace(
+        original,
+        &mut working,
+        &mut batch,
+        std::mem::take(&mut req.operations),
+        dwg && !req.allow_lossy,
+    )?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !req.allow_lossy {
         writeback::check_encoding(&working, dwg)?;

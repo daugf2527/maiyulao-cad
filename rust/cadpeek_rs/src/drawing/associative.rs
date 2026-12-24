@@ -26,7 +26,7 @@
 mod created;
 pub(super) use created::Created;
 mod dispatch;
-pub(super) use dispatch::{reconcile_and_propagate, verify_readback};
+pub(super) use dispatch::{check_references, reconcile_and_propagate, verify_readback};
 
 use super::{
     batch::{hex, Batch},

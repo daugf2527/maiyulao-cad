@@ -112,7 +112,7 @@ pub(in crate::drawing) fn verify_readback(
     )
 }
 
-fn check_references(original: &CadDocument, batch: &Batch) -> Result<(), CadError> {
+pub(in crate::drawing) fn check_references(original: &CadDocument, batch: &Batch) -> Result<(), CadError> {
     let hatches = batch.propagated_hatches.keys().copied().collect();
     let links = VerifiedLinks {
         dimensions: &batch.dimension_edges,

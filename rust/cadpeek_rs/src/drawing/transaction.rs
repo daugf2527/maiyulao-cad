@@ -90,8 +90,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let mut working = (**original).clone();
     check_cancelled()?;
     let mut batch = Batch::new();
-    batch.run(&mut working, request.operations, true)?;
-    super::associative::reconcile_and_propagate(original, &mut working, &mut batch, dwg)?;
+    batch.apply_edit(original, &mut working, request.operations, dwg)?;
     // Re-check encoding on the mutated working document so edits introducing non-ASCII
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.
     writeback::check_encoding(&working, dwg)?;

@@ -1,5 +1,5 @@
-//! Exact support subdivision and its inverse. One opt-in operation per
-//! transaction so no other operation can invalidate the reference plan.
+//! Exact support subdivision and its inverse require an isolated operation.
+//! Explicit reconnect sequences merge their validated links for readback.
 use super::{
     associative::AssociativeHatchIndex,
     batch::{handle, hex, Batch},
@@ -69,6 +69,15 @@ fn interior(line: Line, p: Point) -> Result<(), String> {
 }
 
 impl Links {
+    pub(super) fn merge_reconnect(&mut self, step: Self) {
+        self.hatches.extend(step.hatches);
+        self.dimensions.extend(step.dimensions);
+    }
+
+    pub(super) fn set_reconnected_lines(&mut self, lines: &BTreeSet<Handle>) {
+        self.lines = lines.iter().copied().collect();
+    }
+
     fn index(&self, doc: &CadDocument) -> Result<AssociativeHatchIndex, CadError> {
         let mut snaps = HashSet::new();
         for &id in &self.dimensions {
