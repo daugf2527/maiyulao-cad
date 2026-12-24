@@ -2402,6 +2402,93 @@ struct GeoJsonExportStats {
     truncated_segment_features: usize,
 }
 
+/// Contours of one filled shape as GeoJSON polygons, each `[outer, holes…]`.
+///
+/// A contour inside an odd number of larger ones is a hole of the smallest of them. Every other
+/// contour is an area of its own: separate regions, islands in holes, segments of a wide polyline.
+fn filled_polygons(
+    contours: &[Vec<[f64; 2]>],
+    to_xy: impl Fn(f64, f64) -> Option<[f64; 2]>,
+) -> Vec<Vec<Vec<[f64; 2]>>> {
+    use cad_kernel::entity_geom::hatch::{bbox_contains, interior_probe_point, loop_bbox};
+    struct Shape {
+        world: Vec<[f64; 2]>,
+        ring: Vec<[f64; 2]>,
+        bbox: [f64; 4],
+        probe: [f64; 2],
+        area: f64,
+    }
+    let shapes: Vec<Shape> = contours
+        .iter()
+        .filter_map(|contour| {
+            let (world, mut ring): (Vec<_>, Vec<_>) = contour
+                .iter()
+                .filter_map(|&p| to_xy(p[0], p[1]).map(|out| (p, out)))
+                .unzip();
+            if ring.len() < 3 {
+                return None;
+            }
+            if ring.first() != ring.last() {
+                ring.push(ring[0]);
+            }
+            Some(Shape {
+                bbox: loop_bbox(&world)?,
+                probe: interior_probe_point(&world)?,
+                area: cad_kernel::contour_signed_area(&world).abs(),
+                world,
+                ring,
+            })
+        })
+        .collect();
+    let boxes = RTree::bulk_load(
+        shapes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let [x0, y0, x1, y1] = s.bbox;
+                GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i)
+            })
+            .collect(),
+    );
+    let mut hole_of: Vec<Option<usize>> = vec![None; shapes.len()];
+    for (i, shape) in shapes.iter().enumerate() {
+        let around: Vec<usize> = boxes
+            .locate_in_envelope_intersecting(AABB::from_point(shape.probe))
+            .map(|node| node.data)
+            .filter(|&j| {
+                let outer = &shapes[j];
+                j != i
+                    && outer.area > shape.area * (1.0 + 1e-6)
+                    && bbox_contains(outer.bbox, shape.bbox)
+                    && cad_kernel::point_in_polygon(shape.probe[0], shape.probe[1], &outer.world)
+            })
+            .collect();
+        if around.len() % 2 == 1 {
+            hole_of[i] = around
+                .into_iter()
+                .min_by(|&a, &b| shapes[a].area.total_cmp(&shapes[b].area));
+        }
+    }
+    let mut polygons: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    let mut slot: Vec<Option<usize>> = vec![None; shapes.len()];
+    let mut holes = Vec::new();
+    for (i, shape) in shapes.into_iter().enumerate() {
+        match hole_of[i].filter(|&outer| hole_of[outer].is_none()) {
+            Some(outer) => holes.push((outer, shape.ring)),
+            None => {
+                slot[i] = Some(polygons.len());
+                polygons.push(vec![shape.ring]);
+            }
+        }
+    }
+    for (outer, ring) in holes {
+        if let Some(at) = slot[outer] {
+            polygons[at].push(ring);
+        }
+    }
+    polygons
+}
+
 fn export_ir_to_geojson(
     ir: &RichSceneIR,
     mapper: Option<&CadGeoMapper>,
@@ -2446,6 +2533,7 @@ fn export_ir_to_geojson(
     #[serde(tag = "type")]
     enum GeoGeom<'a> {
         Polygon { coordinates: &'a [Vec<[f64; 2]>] },
+        MultiPolygon { coordinates: &'a [Vec<Vec<[f64; 2]>>] },
         LineString { coordinates: &'a [[f64; 2]] },
         MultiLineString { coordinates: &'a [[ [f64; 2]; 2 ]] },
         Point { coordinates: [f64; 2] },
@@ -2635,32 +2723,23 @@ fn export_ir_to_geojson(
                 contours, style, ..
             } => {
                 let layer = layer_of(*style);
-                let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
-                for c in contours {
-                    let mut ring: Vec<[f64; 2]> =
-                        c.iter().filter_map(|p| to_xy(p[0], p[1])).collect();
-                    if ring.len() >= 3 {
-                        if let Some(&first) = ring.first() {
-                            if ring.last() != Some(&first) {
-                                ring.push(first);
-                            }
-                        }
-                        rings.push(ring);
-                    }
-                }
-                if !rings.is_empty() {
-                    write_feat(&mut count, &GeoFeature {
-                        kind: "Feature",
-                        geometry: GeoGeom::Polygon { coordinates: &rings },
-                        properties: GeoProps {
-                            layer,
-                            etype: "HATCH",
-                            closed: None,
-                            radius: None,
-                            text: None,
-                        },
-                    })?;
-                }
+                let areas = filled_polygons(contours, &to_xy);
+                let geometry = match areas.as_slice() {
+                    [] => continue,
+                    [area] => GeoGeom::Polygon { coordinates: area },
+                    _ => GeoGeom::MultiPolygon { coordinates: &areas },
+                };
+                write_feat(&mut count, &GeoFeature {
+                    kind: "Feature",
+                    geometry,
+                    properties: GeoProps {
+                        layer,
+                        etype: "HATCH",
+                        closed: None,
+                        radius: None,
+                        text: None,
+                    },
+                })?;
             }
             RichPrimitive::PositionedText(pt_data) => {
                 let crate::rich_ir::PositionedTextData {
