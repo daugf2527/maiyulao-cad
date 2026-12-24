@@ -2090,6 +2090,32 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
+    fn emit_detail_polylines(
+        &mut self,
+        polylines: &[crate::protocol::CustomPolyline],
+        mat: &SceneMat2D,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        let mut emitted = false;
+        for poly in polylines {
+            if poly.points.len() >= 2 {
+                self.primitives.push(RichPrimitive::StrokePolyline {
+                    pts: poly.points.iter().map(|&[x, y]| mat.apply(x, y).into()).collect(),
+                    closed: poly.closed,
+                    style: style_id,
+                    width_mul: 1.0,
+                    constant_width_world: 0.0,
+                    force_solid: false,
+                    explicit_dash_px: None,
+                    clip_id,
+                });
+                emitted = true;
+            }
+        }
+        emitted
+    }
+
     fn emit_tarch_dxf_fallback(
         &mut self,
         e: &EntityType,
@@ -2261,14 +2287,37 @@ impl<'a> RichBuildCtx<'a> {
                 return true;
             }
         }
+        if !dec.detail_polylines.is_empty()
+            && self.emit_detail_polylines(&dec.detail_polylines, mat, style_id, clip_id)
+        {
+            return true;
+        }
+        if self.emit_custom_outline(&dec, mat, style_id, clip_id) {
+            return true;
+        }
+        self.skip_entity(e, "missing_custom_geometry");
+        false
+    }
+
+    fn emit_custom_outline(
+        &mut self,
+        dec: &crate::protocol::TarchDecodedEntity,
+        mat: &SceneMat2D,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
         let Some(shape) = dec.outline() else {
-            self.skip_entity(e, "missing_custom_geometry");
             return false;
         };
         self.primitives.push(RichPrimitive::StrokePolyline {
-            pts: shape.points.into_iter().map(|[x,y]| mat.apply(x,y).into()).collect(),
-            closed: shape.closed, style: style_id, width_mul: shape.width_mul,
-            constant_width_world: 0., force_solid: false, explicit_dash_px: None, clip_id,
+            pts: shape.points.into_iter().map(|[x, y]| mat.apply(x, y).into()).collect(),
+            closed: shape.closed,
+            style: style_id,
+            width_mul: shape.width_mul,
+            constant_width_world: 0.,
+            force_solid: false,
+            explicit_dash_px: None,
+            clip_id,
         });
         true
     }
