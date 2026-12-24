@@ -319,6 +319,64 @@ class TestStandardsRatchetGatesP2(unittest.TestCase):
             self.assertEqual(len(errs_grow), 1)
             self.assertIn("[P2-MAX-NEW-FN-LINES]", errs_grow[0])
 
+    def test_p2_string_error_count_reads_the_whole_type(self) -> None:
+        for blob, expected in [
+            ("fn a() -> Result<(), String> {}", 1),
+            ("fn a() -> Result<Vec<(String, PathBuf)>, std::string::String> {}", 1),
+            ("fn a() -> Result<\n    HashMap<String, String>,\n    String,\n> {}", 1),
+            ("fn a(f: impl Fn() -> Result<Box<dyn Fn(u8) -> [f64; 2]>, String>) {}", 1),
+            ("type R = Option<Result<Result<u8, String>, String>>;", 2),
+            ("type Result<T, E = String> = std::result::Result<T, E>;", 1),
+            ("fn a() { Result::<u8, String>::Ok(1) }", 1),
+            ("fn a() -> Result<HashMap<String, String>, CadError> {}", 0),
+            ('const HELP: &str = "returns Result<T, String>";', 0),
+            ("fn a() -> Result<String, &'static str> {}", 0),
+            ("fn a() -> io::Result<String> {}", 0),
+            ("fn a() -> fmt::Result { let m: HashMap<u8, String> = f(); }", 0),
+            ("fn a() -> Result<u8, StringError> {}", 0),
+        ]:
+            self.assertEqual(vag.count_string_errors(blob), expected, blob)
+
+    def test_p2_string_error_budget_only_goes_down(self) -> None:
+        rel = "rust/cadpeek_rs/src/legacy.rs"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(
+                root,
+                rel,
+                "// fn old() -> Result<(), String>\n"
+                "pub fn a() -> Result<(), String> { Ok(()) }\n"
+                "pub fn b() -> Result<(), String> { Ok(()) }\n"
+                "#[cfg(test)]\n"
+                "mod tests { fn t() -> Result<(), String> { Ok(()) } }\n",
+            )
+            self.assertEqual(vag.check_string_error_budget(root, {rel: 2}), [])
+            errs = vag.check_string_error_budget(root, {rel: 1})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-STRING-ERROR-BUDGET-RATCHET]", errs[0])
+            self.assertEqual(len(vag.check_string_error_budget(root, {})), 1)
+
+            notices: list[str] = []
+            self.assertEqual(vag.check_string_error_budget(root, {rel: 3}, notices), [])
+            self.assertEqual(len(notices), 1)
+            self.assertIn("is now 2 (was 3); lower the allowlist", notices[0])
+
+    def test_p2_error_classify_guesses_only_go_down(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(vag.check_error_classify_guesses(root, {}), [])
+            _write(
+                root,
+                vag.ERROR_CLASSIFY_FILE,
+                'pub fn guess(m: &str) -> bool { m.starts_with("A:") || m.contains("b") }\n'
+                'pub fn unit(x: f64) -> bool { (0.0..=1.0).contains(&x) }\n'
+                '#[cfg(test)]\nmod tests { fn t() { assert!("x".contains("x")); } }\n',
+            )
+            self.assertEqual(vag.check_error_classify_guesses(root, {vag.ERROR_CLASSIFY_FILE: 2}), [])
+            errs = vag.check_error_classify_guesses(root, {vag.ERROR_CLASSIFY_FILE: 1})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-ERROR-CLASSIFY-GUESS-RATCHET]", errs[0])
+
     def test_p2_no_new_score_magic(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
