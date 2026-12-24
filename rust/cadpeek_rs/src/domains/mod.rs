@@ -25,6 +25,7 @@ pub mod tarch_legacy_ac1021;
 pub mod tarch_legacy_annot;
 pub mod tarch_legacy_col_dim;
 pub mod tarch_legacy_elev;
+pub mod tarch_legacy_eq_arch;
 pub mod tarch_legacy_mep;
 pub mod tarch_legacy_mleader;
 pub mod tarch_legacy_symb;
