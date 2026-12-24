@@ -95,6 +95,19 @@ fn interior_angle(arc: ProjectedArc, p: Point, det: f64) -> Option<f64> {
     (angle > eps && angle < arc.sweep.abs() - eps).then_some(angle)
 }
 
+/// Whether `p` is within `gap` of the arc.
+pub(super) fn on_arc(arc: ProjectedArc, p: Point, gap: f64) -> bool {
+    let det = arc.det();
+    let (dx, dy) = (p.0 - arc.center.0, p.1 - arc.center.1);
+    let radius = (arc.v.1 * dx - arc.v.0 * dy).hypot(arc.u.0 * dy - arc.u.1 * dx) / det.abs();
+    let near = |(x, y): Point| (p.0 - x).hypot(p.1 - y) <= gap;
+    near((arc.center.0 + dx / radius, arc.center.1 + dy / radius))
+        && (arc.full()
+            || interior_angle(arc, p, det).is_some()
+            || near(arc.point(arc.start))
+            || near(arc.point(arc.start + arc.sweep)))
+}
+
 pub(super) fn split(
     seg: &OpenSeg,
     arc: ProjectedArc,

@@ -152,14 +152,14 @@ def test_v5_s1_canteen_room_recovery_and_cross_verb_conservation() -> None:
     meas = _cli("measure", str(dwg), "--json")
     loops = _cli("measure", str(dwg), "--loops", "--no-vertices", "--limit", "50", "--json")
     aud = _cli("audit", str(dwg), "--json")
-    for result in (meas, loops, aud):
-        assert "acis_region_geometry_omitted(20)" in result["degraded_reasons"]
-        assert result["loops_incomplete"] is True
-        assert result["area_certainty"] == "partial"
-    assert meas["total_net_area"] is loops["total_net_area"] is aud["total_net_area_cad"] is None
-    assert meas["total_gross_area_lower_bound"] > 2.0e9
+    assert meas["degraded"] is False
+    assert meas["loops_incomplete"] is False
+    assert meas["total_gross_area"] > 2.0e9
     assert loops["total"] > 10_000
     assert loops["truncated"] is True  # pagination: limit=50 < total
+    assert loops["loops_incomplete"] is False
+    assert loops["total_gross_area"] == pytest.approx(meas["total_gross_area"], rel=1e-6)
+    assert aud["total_gross_area_cad"] == pytest.approx(meas["total_gross_area"], rel=1e-6)
 
 
 # ---------------------------------------------------------------------------

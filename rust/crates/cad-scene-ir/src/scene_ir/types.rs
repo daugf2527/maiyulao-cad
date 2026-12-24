@@ -87,6 +87,9 @@ pub struct HatchPaths {
     pub style: acadrust::entities::HatchStyleType,
     #[serde(skip)]
     pub(super) metric: Option<HatchMetric>,
+    /// One entry per ring of a REGION face, empty for a hatch.
+    #[serde(skip)]
+    pub(super) traits: Box<[region_area::RingTraits]>,
 }
 
 /// Structured geometry for one `MULTILEADER` root (shared landing + 1..N leader lines).
@@ -153,7 +156,7 @@ pub(super) fn pack_hatch(
     for ring in iter {
         points.extend(ring);
     }
-    (points, Box::new(HatchPaths { ends, style, metric: None }))
+    (points, Box::new(HatchPaths { ends, style, metric: None, traits: Box::default() }))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -506,6 +509,9 @@ pub struct LoopOrigins {
     pub(super) spline_partition: Option<usize>,
     #[serde(skip)]
     pub(super) support: Option<Box<crate::transform::ProjectedArc>>,
+    /// Combined over all coincident contours of the row.
+    #[serde(skip)]
+    pub(super) faces: region_area::RingFaces,
     #[serde(skip)]
     pub(super) basis: loop_measure::Basis,
     #[cfg(any(test, feature = "test-probes"))]
@@ -542,6 +548,7 @@ pub(super) struct ClusterEvidence {
 
 impl LoopOrigins {
     pub(super) fn merge_duplicate_evidence(&mut self, other: &mut Self) {
+        self.faces.merge(&other.faces);
         if self.touching_hole.is_none() {
             self.touching_hole = other.touching_hole.take();
             if let Some(hole) = &mut self.touching_hole {

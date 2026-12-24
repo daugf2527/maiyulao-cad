@@ -207,6 +207,7 @@ pub(super) fn prepare_model_region_contours(
                         None,
                         cyc.curve_segments,
                         cyc_curved,
+                        Default::default(),
                     ));
                     source_approx.push(cyc.used_approx);
                 }
@@ -242,30 +243,10 @@ pub(super) fn prepare_model_region_contours(
                     }
                 }
             }
-            let [ci_ox, ci_oy, _, _] = local.bbox;
-            let ci_eps_area = local.eps_area;
-            if let Some(shapes) = local.shapes {
-                for shape in shapes {
-                    for mut ring in shape {
-                        if split_ring_area(&ring, ci_eps_area).is_some() {
-                            restore_ring_origin(&mut ring, ci_ox, ci_oy);
-                            contours.push((ring, None, None, None, ci.is_curved));
-                            source_approx.push(ci.is_curved || ci.gap_bridged);
-                        }
-                    }
-                }
-            } else {
-                let exact_world = ci.exact_area;
-                let src_approx = ci.gap_bridged || ci.src == "spline" || (ci.is_curved && exact_world.is_none());
-                contours.push((
-                    ci.pts.into_owned(),
-                    exact_world,
-                    ci.arc,
-                    ci.curve_segments.map(<[_]>::to_vec),
-                    ci.is_curved,
-                ));
-                source_approx.push(src_approx);
-            }
+            let split = local.shapes.is_some();
+            let approx = ci.gap_bridged || ci.approximate() || (split && ci.is_curved);
+            contours.extend(ci.into_area_contours(local));
+            source_approx.resize(contours.len(), approx);
         }
     }
 
@@ -293,7 +274,7 @@ pub(super) fn prepare_model_region_contours(
 }
 
 pub(super) fn shift_area_contour(c: &AreaContour, ox: f64, oy: f64) -> AreaContour {
-    let (ref pts, exact_a, mut arc, ref segs_opt, is_curved) = *c;
+    let (ref pts, exact_a, mut arc, ref segs_opt, is_curved, ref faces) = *c;
     if let Some(a) = &mut arc {
         a.center.0 -= ox;
         a.center.1 -= oy;
@@ -318,7 +299,7 @@ pub(super) fn shift_area_contour(c: &AreaContour, ox: f64, oy: f64) -> AreaConto
             .collect()
     });
     let shifted: Vec<[f64; 2]> = pts.iter().map(|&[x, y]| [x - ox, y - oy]).collect();
-    (shifted, exact_a, arc, shifted_segs, is_curved)
+    (shifted, exact_a, arc, shifted_segs, is_curved, faces.clone())
 }
 
 // Disjoint enclosing boxes certify a lower bound on the union. Only used
@@ -601,7 +582,8 @@ pub(super) fn evaluate_region_with_clips<C: std::borrow::Borrow<AreaContour>>(
         if unique.is_empty() {
             continue;
         }
-        let Some(by_depth) = contours_by_depth(&unique, eps_len) else {
+        let sound = region_area::settle_faces(&mut unique, eps_len, None, |_| ());
+        let Some(by_depth) = sound.then(|| contours_by_depth(&unique, eps_len)).flatten() else {
             return ClippedModelRegion {
                 gross_area: None, net_area: None, area_certainty: AreaCertainty::Partial,
                 degraded_reasons: vec!["unresolved_curve_containment".into()],

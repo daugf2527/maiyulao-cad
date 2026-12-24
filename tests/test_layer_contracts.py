@@ -120,11 +120,7 @@ def test_conservation(drawing):
     m = _cli("measure", drawing, "--no-rotate")
     loops = _cli("measure", drawing, "--no-rotate", "--loops", "--no-vertices")
     audit = _cli("audit", drawing, "--no-rotate")
-    withheld = any(r.startswith("acis_region_geometry_omitted(") for r in m["degraded_reasons"])
     for field in ("total_gross_area", "total_net_area"):
-        if withheld:
-            assert m[field] is loops[field] is audit[field + "_cad"] is None
-            continue
         area = common.quantity(m, field)
         for value in (common.quantity(loops, field), common.quantity(audit, field + "_cad")):
             assert value == pytest.approx(area, rel=1e-4, abs=1e-8)

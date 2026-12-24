@@ -53,18 +53,12 @@ def _run_cli(binary: str, args: list[str], cache: dict[tuple[str, ...], dict]) -
     return data
 
 
-def _region_area_withheld(payload: dict) -> bool:
-    return any(r.startswith("acis_region_geometry_omitted(") for r in payload.get("degraded_reasons") or [])
-
-
 def _eval_one(binary: str, qa: dict, cache: dict[tuple[str, ...], dict]) -> tuple[bool, Any]:
     fp = str(PUBLIC_DIR / qa["file"])
     cmd = qa["cmd"]
     if cmd[0] == "conserve_area":
         m = _run_cli(binary, ["measure", fp, "--json"], cache)
         a = _run_cli(binary, ["audit", fp, "--json"], cache)
-        if _region_area_withheld(m) and _region_area_withheld(a):
-            return m["total_net_area"] is a["total_net_area_cad"] is None, "withheld"
         mn = common.quantity(m, "total_net_area")
         an = common.quantity(a, "total_net_area_cad")
         val = abs(mn - an)
@@ -73,8 +67,6 @@ def _eval_one(binary: str, qa: dict, cache: dict[tuple[str, ...], dict]) -> tupl
         extra = cmd[1:]
         payload = _run_cli(binary, [verb, fp, *extra, "--json"], cache)
         val = _dig(payload, qa["path"])
-        if val is None and _region_area_withheld(payload):
-            return qa["path"] in ("total_net_area", "total_gross_area"), "withheld"
 
     op = qa["op"]
     exp = qa["expected"]

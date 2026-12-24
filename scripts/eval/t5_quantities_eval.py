@@ -198,9 +198,6 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
         an = au.get("total_net_area_cad")
         if an is None:
             an = (au.get("loops_summary") or {}).get("total_net_area")
-        reasons = [str(r) for v in (m, lp, au) for r in v.get("degraded_reasons") or []]
-        if sum(r.startswith("acis_region_geometry_omitted(") for r in reasons) == 3 and mn is ln is an is None:
-            mn = ln = an = 0.0  # Withheld by all three verbs; REGION area is not computed yet.
         comparable = all(type(n) in (float, int) and math.isfinite(n) and n >= 0 for n in (mn, ln, an))
         conserved = comparable and all(
             abs(mn - n) <= 1e-4 * max(abs(mn), 1.0) for n in (ln, an)

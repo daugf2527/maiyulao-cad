@@ -4,6 +4,7 @@
 //! a pre-resolved [`LeafVisitCtx`] and emits normalized [`SceneEntity`] rows into `BuildCtx`.
 
 use super::*;
+use crate::explode::LocalGeometry;
 
 #[inline]
 fn raw_text_if_formatted(raw: &str, display: &str) -> Option<Box<str>> {
@@ -751,7 +752,32 @@ impl<'a> BuildCtx<'a> {
         }
         let cam = cad_kernel::transform::OrthoCamera3D::from_linear_transform(&leaf.world);
         let mut merged_bbox: Option<[f64; 4]> = None;
-        let area_omitted = matches!(e, EntityType::Region(_));
+        let mut area_omitted = false;
+        if let (EntityType::Region(_), LocalGeometry::Original(region)) = (e, &exploded) {
+            let faces = region_area::face_rows(region, &leaf.world);
+            area_omitted = faces.is_none();
+            for (face, geometry) in faces.into_iter().flatten().enumerate() {
+                let bb = geometry.bbox;
+                merged_bbox = Some(merged_bbox.map_or(bb, |prev| union_box(prev, bb)));
+                self.push_entity(
+                    SceneEntity {
+                        representation: Representation::Exploded { complete },
+                        handle: leaf.handle,
+                        handle_hex: leaf.handle_hex.clone(),
+                        etype: leaf.etype.clone(),
+                        layer: leaf.layer.clone(),
+                        space: leaf.space.to_string(),
+                        sub_id: Some(format!("face/{face}")),
+                        block_path: Arc::clone(leaf.block_path),
+                        ..geometry
+                    },
+                    leaf.clips,
+                );
+            }
+            if merged_bbox.is_some() {
+                return merged_bbox;
+            }
+        }
         let separate_conics = matches!(e, EntityType::Solid3D(_));
         if separate_conics {
             let m = leaf.world;

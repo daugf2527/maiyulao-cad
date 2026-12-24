@@ -1,6 +1,106 @@
 //! REGION boundary curves in body coordinates; [`super::expand_checked`] places them once.
+use super::{decode_edge, MAX_EXPLODE_PRIMITIVES};
+use acadrust::entities::acis::{
+    upgrade_records_from_v400, SatCoedge, SatEdge, SatFace, SatLoop, SatPlaneSurface, SatPointer,
+    Sense,
+};
 use acadrust::entities::{AcisData, Region};
+use acadrust::types::Vector3;
 use acadrust::{EntityType, SatDocument};
+use cad_kernel::transform::Mat4;
+
+/// One boundary curve of a ring, and whether the walk along the ring runs against it.
+#[derive(Clone, Copy, Debug)]
+pub struct RegionEdge {
+    pub item: usize,
+    pub reversed: bool,
+}
+
+/// A planar face of a REGION.
+#[derive(Clone, Debug)]
+pub struct RegionFace {
+    /// Two perpendicular directions of equal length that span its plane.
+    pub axes: [Vector3; 2],
+    /// Closed boundary rings in walk order, empty when the boundary is not fully decoded.
+    pub rings: Vec<Vec<RegionEdge>>,
+}
+
+/// The faces of a planar region and all their boundary curves.
+/// No face unless every one is planar. No curves unless all loops run through decodable edges
+/// back to their first coedge, so that one unreadable edge never silently drops out of an area.
+pub(super) fn boundary(sat: &SatDocument) -> (Vec<RegionFace>, Option<Vec<EntityType>>) {
+    let mut upgraded = None;
+    let sat = if sat.header.version.major < 7 {
+        let copy = upgraded.insert(sat.clone());
+        upgrade_records_from_v400(copy);
+        copy
+    } else {
+        sat
+    };
+    let records = sat.faces();
+    let planes = records.iter().map(|face| plane(sat, face)).collect::<Option<Vec<_>>>();
+    let one_body = sat.bodies().len() == 1;
+    let Some(mut faces) = planes.filter(|faces| one_body && !faces.is_empty()) else {
+        return (Vec::new(), None);
+    };
+    let mut items = Vec::new();
+    let walked = records.iter().zip(&mut faces)
+        .try_for_each(|(record, face)| walk_face(sat, record, &mut face.rings, &mut items));
+    if walked.is_none() {
+        faces.iter_mut().for_each(|face| face.rings.clear());
+    }
+    (faces, walked.map(|()| items))
+}
+
+fn plane(sat: &SatDocument, face: &SatFace<'_>) -> Option<RegionFace> {
+    let (x, y, z) = SatPlaneSurface::from_record(sat.resolve(face.surface())?)?.normal();
+    let frame = Mat4::from_ocs_arbitrary_axis(Vector3::new(x, y, z));
+    let axes = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| frame.transform_vector(axis));
+    Some(RegionFace { axes, rings: Vec::new() })
+}
+
+fn walk_face(
+    sat: &SatDocument,
+    face: &SatFace<'_>,
+    rings: &mut Vec<Vec<RegionEdge>>,
+    items: &mut Vec<EntityType>,
+) -> Option<()> {
+    let mut pointer = face.first_loop();
+    // Every loop holds a coedge, so the item cap also ends a cyclic loop list.
+    loop {
+        let ring = SatLoop::from_record(sat.resolve(pointer)?)?;
+        rings.push(walk_loop(sat, ring.first_coedge(), items)?);
+        pointer = ring.next_loop();
+        if pointer.is_null() {
+            return Some(());
+        }
+    }
+}
+
+fn walk_loop(
+    sat: &SatDocument,
+    first: SatPointer,
+    items: &mut Vec<EntityType>,
+) -> Option<Vec<RegionEdge>> {
+    let mut ring = Vec::new();
+    let mut pointer = first;
+    loop {
+        // One below the cap: an expansion that reaches it is reported as incomplete.
+        if items.len() + 1 >= MAX_EXPLODE_PRIMITIVES {
+            return None;
+        }
+        let coedge = SatCoedge::from_record(sat.resolve(pointer)?)?;
+        let edge = SatEdge::from_record(sat.resolve(coedge.edge())?)?;
+        let (curve, backwards) = decode_edge(sat, &edge)?;
+        let reversed = backwards != (coedge.sense() == Sense::Reversed);
+        ring.push(RegionEdge { item: items.len(), reversed });
+        items.push(curve);
+        pointer = coedge.next();
+        if pointer == first {
+            return Some(ring);
+        }
+    }
+}
 
 /// acadrust places decoded REGION curves itself, leaves its vertex-polygon fallback unplaced and
 /// draws stored display wires (world coordinates) instead of the ACIS curves when there are any.

@@ -68,6 +68,8 @@ impl LocalGeometry {
 /// Pointer identity distinguishes zero/repeated handles; entries never outlive that build.
 pub struct SurfaceCache {
     wires: HashMap<*const EntityType, Rc<[Wire3]>>,
+    /// Kept so that the rings of a REGION are checked once for all its instances.
+    regions: HashMap<*const EntityType, Arc<Expansion>>,
     remaining: usize,
 }
 
@@ -77,13 +79,28 @@ impl SurfaceCache {
             cad_runtime::runtime_config::RuntimeConfig::from_env().surface_cache_bytes();
         Self {
             wires: HashMap::new(),
+            regions: HashMap::new(),
             remaining,
         }
     }
 
+    fn expand_region(&mut self, e: &EntityType) -> Arc<Expansion> {
+        let key = std::ptr::from_ref(e);
+        if let Some(known) = self.regions.get(&key) {
+            return Arc::clone(known);
+        }
+        let expansion = expand_shared(e);
+        if let Some(remaining) = self.remaining.checked_sub(expansion.estimated_bytes()) {
+            self.remaining = remaining;
+            self.regions.insert(key, Arc::clone(&expansion));
+        }
+        expansion
+    }
+
     pub fn expand(&mut self, e: &EntityType) -> (LocalGeometry, bool) {
         if !matches!(e, EntityType::Surface(_)) {
-            let expansion = expand_shared(e);
+            let region = matches!(e, EntityType::Region(_));
+            let expansion = if region { self.expand_region(e) } else { expand_shared(e) };
             let complete = expansion.complete;
             return (LocalGeometry::Original(expansion), complete);
         }
@@ -148,7 +165,22 @@ impl SurfaceCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::entities::Polyline3D;
+    use crate::explode::region::fixture::{body, rect};
+    use acadrust::entities::{Polyline3D, Region};
+
+    #[test]
+    fn a_region_is_expanded_once_while_the_budget_lasts() {
+        let sat = body(&[vec![rect(0.0, 0.0, 4.0, 3.0)]]).to_sat_string();
+        let region = EntityType::Region(Region::from_sat(&sat));
+        for (remaining, kept) in [(4096, true), (1, false)] {
+            let mut cache = SurfaceCache { wires: HashMap::new(), regions: HashMap::new(), remaining };
+            let [a, b] = [(); 2].map(|()| match cache.expand(&region).0 {
+                LocalGeometry::Original(expansion) => expansion,
+                LocalGeometry::Wires(_) => panic!("a region keeps its faces"),
+            });
+            assert_eq!((a.faces.len(), Arc::ptr_eq(&a, &b)), (1, kept));
+        }
+    }
 
     #[test]
     fn packed_wire_reprojects_without_losing_depth_or_closure() {
@@ -158,6 +190,7 @@ mod tests {
         let parts = vec![EntityType::Polyline3D(line)];
         let mut cache = SurfaceCache {
             wires: HashMap::new(),
+            regions: HashMap::new(),
             remaining: 1,
         };
         assert!(cache.pack(&parts).is_none());

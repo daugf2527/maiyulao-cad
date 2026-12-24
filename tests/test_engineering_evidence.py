@@ -104,14 +104,13 @@ def test_dimension_display_is_not_a_physical_scale():
     p = PUBLIC / "sample_AC1014.dwg"
     for r in (run("measure", p, "--json"), mcp("cad_measure", file=str(p)),
               cadpeek.stats_drawing(p), cadpeek.extract_loops(p)):
-        assert r["total_net_area"] is None
-        assert "acis_region_geometry_omitted(1)" in r["degraded_reasons"]
+        assert r["total_net_area"] == pytest.approx(468115.984879)
         assert r.get("total_net_area_m2") is None
         assert r["area_m2_confidence"] == "unavailable"
         assert r["area_m2_unavailable_reason"] == "dimension_text_requires_explicit_unit"
         assert all(row.get("area_m2") is None for row in r.get("loops", []))
     r = cadpeek.stats_drawing(p, unit="in", scale=2)
-    assert r["total_net_area_m2"] is None
+    assert r["total_net_area_m2"] == pytest.approx(468115.984879 * (2 * .0254)**2)
     detail = r["length_basis"]
     assert detail == run("measure", p, "--only", "lengths", "--scale", "2", "--json")["length_basis"]
     assert detail["by_reason"]["projected"]["length"] == pytest.approx(2 * 88.241045)

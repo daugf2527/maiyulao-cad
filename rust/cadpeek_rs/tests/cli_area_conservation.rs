@@ -172,11 +172,12 @@ fn assert_close(tag: &str, actual: f64, expected: f64, tol: f64) {
 /// 1000 ms 不降级），hermetic_cmd 已清除该变量，默认预算下不可达，不是排除理由。
 /// 全文不使用比例缩放参数（已知缺陷：measure --loops --scale 对已按 12 位有效数字取整的面积再缩放，
 /// 总面积末位与 measure 不一致）。
-const MODEL_SAMPLES: [&str; 6] = [
+const MODEL_SAMPLES: [&str; 7] = [
     "mechanical_example-imperial.dwg",
     "architectural_example-imperial.dwg",
     "map-of-uae.dwg",
     "title_block-iso.dwg",
+    "sample_AC1018.dwg",
     "xref_office/title-block.dwg",
     "xref_office/Landscaping_REV1.dwg",
 ];
@@ -249,10 +250,11 @@ fn model_space_area_conserved_across_audit_measure_loops() {
 }
 
 /// (样本, 以 inspect.bbox 为基准的比例过滤框 [fx0, fy0, fx1, fy1])
-const BBOX_CASES: [(&str, [f64; 4]); 3] = [
+const BBOX_CASES: [(&str, [f64; 4]); 4] = [
     ("mechanical_example-imperial.dwg", [0.0, 0.0, 0.6, 0.6]),
     ("mechanical_example-imperial.dwg", [0.4, 0.3, 1.0, 1.0]),
     ("map-of-uae.dwg", [0.1, 0.1, 0.7, 0.8]),
+    ("sample_AC1018.dwg", [0.0, 0.0, 0.5, 1.0]),
 ];
 
 /// --bbox 以正向 / 反向 / 混合坐标顺序传入时 audit、measure、measure --loops 输出字节一致，
@@ -523,24 +525,36 @@ fn flat_world_bbox_measures_collinear_overlap_only() {
     }
 }
 
-/// REGION area is not computed yet: every area verb withholds its totals and names the reason (#280).
+/// One region boundary reports one number in query, measure, measure --loops and audit (#280).
 #[test]
-fn region_drawing_withholds_area_in_every_verb() {
+fn region_net_area_agrees_across_verbs() {
     let tmp = hermetic_tempdir();
     let src = stage(tmp.path(), "sample_AC1018.dwg");
     let f = path_str(&src);
+    let query = run_json(&["query", f, "--type", "REGION", "--json"]);
+    let [row] = arr(&query, "entities", "query") else {
+        panic!("one planar face is one row: {query}");
+    };
+    assert_eq!((row["handle_hex"].as_str(), row["sub_id"].as_str()), (Some("D69"), Some("face/0")));
+    assert_eq!(row["closed"].as_bool(), Some(true));
+    let area = num(row, "area", "query");
+    assert_close("query area", area, 22.66628968179059, 1e-9 * area);
+
     let audit = run_json(&["audit", f, "--json"]);
     let measure = run_json(&["measure", f, "--json"]);
     let loops = run_json(&["measure", f, "--loops", "--limit", "0", "--json"]);
-    for (v, net, gross) in [
-        (&audit, "total_net_area_cad", "total_gross_area_cad"),
-        (&measure, "total_net_area", "total_gross_area"),
-        (&loops, "total_net_area", "total_gross_area"),
-    ] {
-        assert!(v[net].is_null() && v[gross].is_null(), "{net} is not withheld: {}", v[net]);
-        assert_eq!(v["loops_incomplete"].as_bool(), Some(true));
-        assert_eq!(v["area_certainty"], "partial");
-        let reasons = arr(v, "degraded_reasons", net);
-        assert!(reasons.iter().any(|r| r == "acis_region_geometry_omitted(1)"), "{reasons:?}");
+    assert_area_conserved("REGION", &audit, &measure, &loops);
+    let net = num(&measure, "total_net_area", "measure");
+    assert_close("measure net", net, 468115.984879, 1e-9 * net);
+    for v in [&audit, &measure, &loops] {
+        assert_eq!(v["area_certainty"], "exact");
     }
+    let of_region = |v: &Value, key| {
+        let rows = arr(v, key, key).iter().filter(|l| l["source"] == "region").cloned();
+        rows.collect::<Vec<_>>()
+    };
+    let (listed, top) = (of_region(&loops, "loops"), of_region(&audit, "top_loops"));
+    assert_eq!((listed.len(), top.len()), (1, 1));
+    assert_area_r2_vs_sig12("measure --loops", num(&top[0], "area_cad", "audit"), num(&listed[0], "area", "loops"));
+    assert_close("loop area", num(&listed[0], "area", "loops"), area, 1e-9 * area);
 }
