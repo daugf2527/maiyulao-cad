@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, fs::File};
 struct Records {
     order: Option<Vec<u64>>,
     layers: BTreeMap<u64, String>,
+    linetypes: BTreeMap<u64, String>,
     ends: BTreeMap<u64, u64>,
     polyline_ends: BTreeMap<u64, u64>,
     attributes: BTreeMap<u64, u64>,
@@ -34,18 +35,21 @@ impl Records {
         let kind = reader.type_code_at(pos).map_err(describe)?;
         if !matches!(
             kind,
-            OBJ_LAYER_CONTROL | OBJ_LAYER | OBJ_ATTRIB | OBJ_SEQEND
+            OBJ_LAYER_CONTROL | OBJ_LAYER | OBJ_LTYPE | OBJ_ATTRIB | OBJ_SEQEND
         ) {
             return Ok(());
         }
         let (_, mut bits) = reader.read_record_at(pos).map_err(describe)?;
-        let id = if matches!(kind, OBJ_LAYER_CONTROL | OBJ_LAYER) {
+        let id = if matches!(kind, OBJ_LAYER_CONTROL | OBJ_LAYER | OBJ_LTYPE) {
             let data = reader.read_common_non_entity_data(&mut bits, kind);
             if kind == OBJ_LAYER_CONTROL {
                 let order = tables::read_table_control(&mut bits).entry_handles;
                 if self.order.replace(order).is_some() {
                     return Err("multiple LAYER_CONTROL records".into());
                 }
+            } else if kind == OBJ_LTYPE {
+                let lt = tables::read_linetype(&mut bits, reader.version());
+                self.linetypes.insert(h, lt.name);
             } else {
                 let layer = tables::read_layer(&mut bits, reader.version(), reader.dxf_version());
                 self.layers.insert(h, layer.name);
@@ -81,6 +85,7 @@ impl Records {
     }
 
     fn verify(mut self, doc: &CadDocument, removed: &[Handle], source: bool) -> Result<(), String> {
+        verify_linetypes(self.linetypes, doc)?;
         let order = self.order.ok_or("missing LAYER_CONTROL")?;
         let mut removed = removed.iter().peekable();
         let mut layers = doc.layers.iter();
@@ -201,4 +206,44 @@ pub(super) fn verify(
         records.collect(&reader, h)?;
     }
     records.verify(doc, removed, source)
+}
+
+// A name lookup hides distinct legacy records sharing the same display name.
+fn verify_linetypes(mut records: BTreeMap<u64, String>, doc: &CadDocument) -> Result<(), String> {
+    for lt in doc.line_types.iter() {
+        let h = lt.handle.value();
+        if records.remove(&h).as_ref() != Some(&lt.name) {
+            return Err(format!("LTYPE identity mismatch at {h:X}"));
+        }
+    }
+    if let Some((h, _)) = records.first_key_value() {
+        return Err(format!("unaccounted LTYPE {h:X}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linetype_identity_requires_both_handle_and_name() {
+        let mut doc = CadDocument::new();
+        let mut rows = doc
+            .line_types
+            .iter()
+            .map(|lt| (lt.handle.value(), lt.name.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert!(verify_linetypes(rows.clone(), &doc).is_ok());
+        let mut extra = doc.line_types.get("Continuous").unwrap().clone();
+        extra.handle = doc.allocate_handle();
+        let id = extra.handle.value();
+        rows.insert(id, extra.name.clone());
+        assert!(verify_linetypes(rows.clone(), &doc).is_err());
+        doc.line_types.add_allow_duplicate(extra);
+        assert!(verify_linetypes(rows.clone(), &doc).is_ok());
+        let name = rows.remove(&id).unwrap();
+        rows.insert(doc.allocate_handle().value(), name);
+        assert!(verify_linetypes(rows, &doc).is_err());
+    }
 }
