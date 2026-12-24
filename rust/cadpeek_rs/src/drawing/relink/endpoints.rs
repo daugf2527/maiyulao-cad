@@ -7,7 +7,7 @@ use acadrust::{
     CadDocument, EntityType, Handle,
 };
 
-pub(super) fn validate(doc: &CadDocument, id: Handle) -> Result<(), String> {
+pub(in crate::drawing) fn validate(doc: &CadDocument, id: Handle) -> Result<(), String> {
     let d = dim_links::data(doc, id).ok_or("broken DIMASSOC owner")?;
     let Some(EntityType::Dimension(dim)) = doc.get_entity(d.dimension) else {
         return Err("missing dimension".into());

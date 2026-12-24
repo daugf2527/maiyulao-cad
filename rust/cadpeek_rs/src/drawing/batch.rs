@@ -92,6 +92,7 @@ pub(super) struct Batch {
     pub detach: super::erase::Detachment,
     pub retired_links: HashMap<(Handle, Handle), &'static str>,
     pub relink: Option<super::relink::Links>,
+    pub endpoint_edit: Option<Handle>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
     touch_counts: HashMap<Handle, usize>,
@@ -212,7 +213,10 @@ impl Batch {
         self.touch_counts.get(&h).copied().unwrap_or(0)
     }
     fn record_non_similarity_touches(&mut self, before: &HashSet<Handle>, outputs: &[Handle]) {
-        for &h in self.modified.difference(before).chain(outputs.iter()) {
+        // A retained output is also in the newly modified set. Count it
+        // once for this command, but count it again on subsequent edits.
+        let other = outputs.iter().filter(|h| before.contains(h) || !self.modified.contains(h));
+        for &h in self.modified.difference(before).chain(other) {
             *self.touch_counts.entry(h).or_insert(0) += 1;
             self.similarities.remove(&h);
         }
@@ -434,7 +438,9 @@ impl Batch {
                     return Err("create requires a previous id".into());
                 }
                 let (mut change, outputs, existing) =
-                    if matches!(raw["op"].as_str(), Some("bind_parameter" | "set_parameter")) {
+                    if matches!(raw["on_association"].as_str(), Some("rebind" | "reconnect")) {
+                        super::relink::adjust(doc, self, raw, single_edit)?
+                    } else if matches!(raw["op"].as_str(), Some("bind_parameter" | "set_parameter")) {
                         let before_mod = self.modified.clone();
                         let (receipt, h) = super::parameters::apply(doc, self, raw)?;
                         self.record_non_similarity_touches(&before_mod, &[h]);

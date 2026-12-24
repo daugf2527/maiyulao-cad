@@ -4,8 +4,10 @@ mod circles;
 mod lines;
 mod mixed;
 
+mod reconnect;
 mod repartition;
-pub(super) use repartition::repartition;
+pub(super) use reconnect::reconnect;
+pub(super) use repartition::{repartition, verify_line_paths};
 pub(super) use lines::verify_supports;
 
 use super::{

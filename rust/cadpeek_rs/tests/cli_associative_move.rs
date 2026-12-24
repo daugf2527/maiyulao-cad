@@ -291,3 +291,12 @@ mod islands;
 
 #[path = "assoc_cases/relink.rs"]
 mod relink;
+
+#[path = "assoc_cases/reconnect.rs"]
+mod reconnect;
+
+#[path = "assoc_cases/endcut.rs"]
+mod endcut;
+
+#[path = "assoc_cases/rebind.rs"]
+mod rebind;

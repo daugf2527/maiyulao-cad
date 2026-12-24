@@ -1,5 +1,5 @@
 //! Retain native segments, including the seam of closed paths.
-use super::{coords, insert, point, replace, segment, target, Batch, Path, EPS};
+use super::{coords, insert, point, replace, segment, Batch, Path, EPS};
 use acadrust::{entities::Arc, CadDocument, EntityType, Handle, LwPolyline, Vector2};
 use cavalier_contours::polyline::{PlineOffsetOptions, PlineSource, PlineSourceMut, Polyline};
 use kurbo::{Line, Point};
@@ -62,6 +62,43 @@ fn slice(source: &EntityType, path: &Path, from: f64, to: f64) -> Result<EntityT
     segment(source, Line::new(first.at(from), first.at(to)))
 }
 
+pub(super) fn trim_interval(
+    doc: &CadDocument,
+    batch: &Batch,
+    path: &Path,
+    against: Vec<String>,
+    pick: Point,
+) -> Result<(f64, f64), String> {
+    if against.is_empty() || against.len() > 1024 {
+        return Err("expected 1..1024 cutting edges".into());
+    }
+    let n = path.spans.len() as f64;
+    let mut cuts = if path.closed { vec![] } else { vec![0., n] };
+    for key in against {
+        let hits = path.hits(&Path::new(batch.source(doc, &key)?)?)?;
+        if hits.is_empty() {
+            return Err(format!("cutting edge {key} misses target"));
+        }
+        cuts.extend(hits.into_iter().map(|hit| hit.first));
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() <= EPS);
+    let t = path.nearest(pick)?.0;
+    let required = if path.closed { 2 } else { 3 };
+    if cuts.len() < required || cuts.iter().any(|c| (c - t).abs() <= EPS) {
+        return Err("trim needs an interior cut and a pick away from cuts".into());
+    }
+    let i = cuts.partition_point(|v| *v < t);
+    let (Some(&first_cut), Some(&last_cut)) = (cuts.first(), cuts.last()) else {
+        return Err("trim needs an interior cut and a pick away from cuts".into());
+    };
+    Ok(if i == 0 || i == cuts.len() {
+        (last_cut, first_cut + n)
+    } else {
+        (cuts[i - 1], cuts[i])
+    })
+}
+
 pub(super) fn split(
     doc: &mut CadDocument,
     batch: &mut Batch,
@@ -71,7 +108,7 @@ pub(super) fn split(
     result: &mut Value,
 ) -> Result<Vec<Handle>, String> {
     let n = path.spans.len() as f64;
-    let source = target(doc, h)?;
+    let source = super::endpoint::target(doc, batch, h)?;
     let mut ranges = vec![];
     if path.closed {
         // Start at the second cut and walk forward across parameter zero.

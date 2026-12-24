@@ -16,6 +16,7 @@ use std::collections::HashSet;
 
 mod construction;
 mod cut;
+mod endpoint;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -171,7 +172,11 @@ pub(super) fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle,
 impl Command {
     fn bevel(&self) -> Option<f64> {
         match self {
-            Self::Chamfer { distance, distance2, .. } => Some(distance2.unwrap_or(*distance)),
+            Self::Chamfer {
+                distance,
+                distance2,
+                ..
+            } => Some(distance2.unwrap_or(*distance)),
             _ => None,
         }
     }
@@ -180,20 +185,32 @@ impl Command {
 pub(super) fn apply(
     doc: &mut CadDocument,
     batch: &mut Batch,
-    raw: Value,
+    mut raw: Value,
     single_edit: bool,
 ) -> Result<(Value, Vec<Handle>, usize), String> {
-    if raw["on_association"] == "preserve" {
+    let preserve = raw["on_association"] == "preserve";
+    if preserve {
         if !single_edit {
             return Err("preserve requires a single edit".into());
         }
-        return super::relink::apply(doc, batch, raw);
+        if !matches!(raw["op"].as_str(), Some("trim" | "extend")) {
+            return super::relink::apply(doc, batch, raw);
+        }
+        raw.as_object_mut()
+            .ok_or("expected operation")?
+            .remove("on_association");
     }
     let mut result = json!({"op":raw["op"]});
     if let Some(v) = raw.get("handle_hex") {
         result["handle_hex"] = v.clone();
     }
     let cmd: Command = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    let support = if preserve {
+        result["on_association"] = json!("preserve");
+        Some(endpoint::prepare(doc, batch, &cmd)?)
+    } else {
+        None
+    };
     let bevel = cmd.bevel();
     let mut existing = 1;
     let handles = match cmd {
@@ -284,36 +301,10 @@ pub(super) fn apply(
             pick,
         } => {
             let h = handle(&handle_hex)?;
-            let source = target(doc, h)?;
+            let source = endpoint::target(doc, batch, h)?;
             let path = Path::new(source)?;
-            if against.is_empty() || against.len() > 1024 {
-                return Err("expected 1..1024 cutting edges".into());
-            }
-            let n = path.spans.len() as f64;
-            let mut cuts = if path.closed { vec![] } else { vec![0., n] };
-            for key in against {
-                let hits = path.hits(&Path::new(batch.source(doc, &key)?)?)?;
-                if hits.is_empty() {
-                    return Err(format!("cutting edge {key} misses target"));
-                }
-                cuts.extend(hits.into_iter().map(|hit| hit.first));
-            }
-            cuts.sort_by(f64::total_cmp);
-            cuts.dedup_by(|a, b| (*a - *b).abs() <= EPS);
-            let t = path.nearest(P::new(pick[0], pick[1]))?.0;
-            let required = if path.closed { 2 } else { 3 };
-            if cuts.len() < required || cuts.iter().any(|c| (c - t).abs() <= EPS) {
-                return Err("trim needs an interior cut and a pick away from cuts".into());
-            }
-            let i = cuts.partition_point(|v| *v < t);
-            let (Some(&first_cut), Some(&last_cut)) = (cuts.first(), cuts.last()) else {
-                return Err("trim needs an interior cut and a pick away from cuts".into());
-            };
-            let interval = if i == 0 || i == cuts.len() {
-                (last_cut, first_cut + n)
-            } else {
-                (cuts[i - 1], cuts[i])
-            };
+            let interval =
+                cut::trim_interval(doc, batch, &path, against, P::new(pick[0], pick[1]))?;
             cut::split(doc, batch, h, &path, interval, &mut result)?
         }
         Command::Extend {
@@ -322,7 +313,7 @@ pub(super) fn apply(
             end,
         } => {
             let h = handle(&handle_hex)?;
-            let source = target(doc, h)?;
+            let source = endpoint::target(doc, batch, h)?;
             let extended = cut::extend(source, batch.source(doc, &to)?, end.as_deref())?;
             replace(doc, h, extended)?;
             batch.modified.insert(h);
@@ -563,6 +554,12 @@ pub(super) fn apply(
             vec![h]
         }
     };
+    if let Some((h, before)) = support {
+        let after = line(doc.get_entity(h).ok_or("lost endpoint support")?)?;
+        if handles != [h] || (before.p0 == after.p0) == (before.p1 == after.p1) {
+            return Err("expected exactly one changed LINE endpoint".into());
+        }
+    }
     result["result_handles"] = json!(handles.iter().copied().map(hex).collect::<Vec<_>>());
     Ok((result, handles, existing))
 }

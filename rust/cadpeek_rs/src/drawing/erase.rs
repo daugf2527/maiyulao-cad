@@ -47,8 +47,10 @@ pub(super) fn reconcile(
     batch: &mut Batch,
     strict_dwg: bool,
 ) -> Result<(), CadError> {
-    if batch.relink.is_some() && (!strict_dwg || batch.changes.len() != 1) {
-        return Err(CadError::invalid_args("preserve requires a single strict DWG edit"));
+    if (batch.relink.is_some() || batch.endpoint_edit.is_some())
+        && (!strict_dwg || batch.changes.len() != 1)
+    {
+        return Err(CadError::invalid_args("linked support changes require a single strict DWG edit"));
     }
     let [action] = batch.actions.as_slice() else {
         return Ok(());

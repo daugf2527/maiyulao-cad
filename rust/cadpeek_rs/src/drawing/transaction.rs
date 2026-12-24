@@ -97,7 +97,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.
     writeback::check_encoding(&working, dwg)?;
     refs.verify(original, &working)?;
-    let expected_changes = request
+    let mut expected_changes = request
         .expected_changes
         .as_ref()
         .map(|e| e.resolve(&batch))
@@ -172,7 +172,8 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         let (verified, modified) =
             super::evidence::verify(original, &working, read, &batch, &request.assertions)?;
         impact = verified;
-        if expected_changes.is_some() {
+        if let Some(exp) = &mut expected_changes {
+            exp.observe(original, read, &batch)?;
             readback_modified = modified;
             staged_model = super::closed_world::model_handles(read)?;
         }

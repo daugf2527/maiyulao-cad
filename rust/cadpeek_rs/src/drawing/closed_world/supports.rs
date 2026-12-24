@@ -1,0 +1,72 @@
+//! Evidence specific to a single strict edit. Geometry alone does not
+//! distinguish two coincident supports or expose a reference-only change.
+use super::{handle, Batch, Resolved};
+use crate::{drawing::snap, CadError};
+use acadrust::{CadDocument, EntityType, Handle};
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+pub(super) struct Supports {
+    pub references: BTreeSet<Handle>,
+    pub reconnected: BTreeSet<Handle>,
+    endpoint: Option<Handle>,
+    coincident: BTreeSet<Handle>,
+}
+
+impl Resolved {
+    // Called only after the staged links, display and untouched objects
+    // have passed their independent transaction checks.
+    pub(in crate::drawing) fn observe(
+        &mut self,
+        original: &CadDocument,
+        read: &CadDocument,
+        batch: &Batch,
+    ) -> Result<(), CadError> {
+        if let Some(links) = &batch.relink {
+            self.supports.references = links.reference_changes(original, read)?;
+            self.supports.reconnected.extend(links.reconnected_lines());
+        }
+        let Some(h) = batch.endpoint_edit else {
+            return Ok(());
+        };
+        let bad = || CadError::closed_world_unverified("missing edited LINE");
+        let edited = read.get_entity(h).ok_or_else(bad)?;
+        let line = snap::line(edited).map_err(|_| bad())?;
+        self.supports.endpoint = Some(h);
+        for entity in read.entities() {
+            let EntityType::Line(_) = entity else {
+                continue;
+            };
+            let c = entity.common();
+            if c.handle == h
+                || c.owner_handle != edited.common().owner_handle
+                || c.layer != edited.common().layer
+            {
+                continue;
+            }
+            if snap::line(entity).is_ok_and(|l| l == line || l == line.reversed())
+                && original.get_entity(c.handle) == Some(entity)
+            {
+                self.supports.coincident.insert(c.handle);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Supports {
+    pub(super) fn destination(&self, item: &crate::topology::DiffItem) -> String {
+        // An unchanged duplicate can consume the edited geometry during
+        // spatial matching. Require the exact source handle on the diff row.
+        if let Some(old) = &item.source_handle {
+            if item.entity_type == "LINE"
+                && self.endpoint.is_some()
+                && handle(old).ok() == self.endpoint
+                && handle(&item.handle).is_ok_and(|h| self.coincident.contains(&h))
+            {
+                return old.clone();
+            }
+        }
+        item.handle.clone()
+    }
+}

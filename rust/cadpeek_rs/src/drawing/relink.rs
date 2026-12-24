@@ -12,7 +12,10 @@ use kurbo::{Line, Point};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
-mod endpoints;
+pub(super) mod endpoints;
+mod adjust;
+mod rebind;
+pub(super) use adjust::apply as adjust;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -23,6 +26,8 @@ enum Edit {
 
 pub(super) struct Links {
     lines: Vec<Handle>,
+    replacement: Option<(Handle, Handle)>,
+    reconnect: bool,
     hatches: BTreeSet<Handle>,
     dimensions: BTreeSet<Handle>,
 }
@@ -36,7 +41,7 @@ pub(super) struct Partition {
     pub split: bool,
 }
 
-fn source(doc: &CadDocument, h: Handle) -> Result<(EntityType, Line), String> {
+pub(super) fn source(doc: &CadDocument, h: Handle) -> Result<(EntityType, Line), String> {
     let mut e = doc.get_entity(h).ok_or("missing LINE")?.clone();
     let line = snap::line(&e)?;
     let c = e.common_mut();
@@ -64,6 +69,10 @@ fn interior(line: Line, p: Point) -> Result<(), String> {
 }
 
 impl Links {
+    pub(super) fn reconnected_lines(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.lines.iter().copied().filter(|_| self.reconnect)
+    }
+
     fn index(&self, doc: &CadDocument) -> Result<AssociativeHatchIndex, CadError> {
         let mut snaps = HashSet::new();
         for &id in &self.dimensions {
@@ -80,6 +89,8 @@ impl Links {
     fn collect(doc: &CadDocument, inputs: &[Handle]) -> Result<Self, String> {
         let mut links = Self {
             lines: Vec::new(),
+            replacement: None,
+            reconnect: false,
             hatches: BTreeSet::new(),
             dimensions: BTreeSet::new(),
         };

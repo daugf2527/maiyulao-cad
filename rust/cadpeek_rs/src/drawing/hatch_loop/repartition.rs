@@ -20,15 +20,15 @@ fn edge(a: Point, b: Point) -> [[u64; 2]; 2] {
     k
 }
 
-fn ordered(
+pub(super) fn ordered(
     doc: &CadDocument,
     path: &BoundaryPath,
     edges: &[Line],
-    p: Partition,
+    p: Option<Partition>,
 ) -> Result<Vec<Handle>, CadError> {
     let mut map = HashMap::new();
     for &h in &path.boundary_handles {
-        let line = if h == p.first {
+        let line = if let Some(p) = p.filter(|p| h == p.first) {
             if p.split {
                 p.whole
             } else {
@@ -59,7 +59,7 @@ fn ordered(
     Ok(handles)
 }
 
-fn segments(path: &BoundaryPath) -> Result<Vec<Line>, CadError> {
+pub(super) fn segments(path: &BoundaryPath) -> Result<Vec<Line>, CadError> {
     if let [BoundaryEdge::Polyline(_)] = path.edges.as_slice() {
         return Ok(pairs(&vertices(path)?)
             .map(|(&a, &b)| Line::new(a, b))
@@ -80,7 +80,7 @@ fn segments(path: &BoundaryPath) -> Result<Vec<Line>, CadError> {
 // Independent DWG segments may store adjacent representable coordinates at
 // a junction. Only the topology comparison shares a vertex. The stored edges
 // must each match a real support exactly and retain both original endpoints.
-fn region(edges: &[Line], whole: Line) -> Result<geo::Polygon, CadError> {
+pub(super) fn region(edges: &[Line], whole: Line) -> Result<geo::Polygon, CadError> {
     let mut ring = Vec::new();
     for (a, b) in pairs(edges) {
         let (x, y) = (a.p1, b.p0);
@@ -93,10 +93,45 @@ fn region(edges: &[Line], whole: Line) -> Result<geo::Polygon, CadError> {
     polygon(&ring)
 }
 
+// No relationship is retired until the original path has exactly one
+// directed segment for each of its existing supports.
+pub(in crate::drawing) fn verify_line_paths(
+    doc: &CadDocument,
+    id: Handle,
+    target: Handle,
+) -> Result<(), CadError> {
+    super::verify_supports(doc, id)?;
+    let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
+        return Err(CadError::invalid_args("missing HATCH"));
+    };
+    let mut matched = false;
+    for path in &fill.paths {
+        if !path.boundary_handles.contains(&target) {
+            continue;
+        }
+        let edges = segments(path)?;
+        let handles = ordered(doc, path, &edges, None)?;
+        let line = handles
+            .iter()
+            .zip(&edges)
+            .find_map(|(&h, &l)| (h == target).then_some(l))
+            .ok_or_else(|| CadError::invalid_args("missing HATCH support"))?;
+        region(&edges, line)?;
+        if matched {
+            return Err(CadError::invalid_args("repeated HATCH support"));
+        }
+        matched = true;
+    }
+    if !matched {
+        return Err(CadError::invalid_args("missing HATCH boundary reference"));
+    }
+    Ok(())
+}
+
 fn rewrite(doc: &CadDocument, path: &mut BoundaryPath, p: Partition) -> Result<(), CadError> {
     let mut edges = segments(path)?;
     let old = region(&edges, p.whole)?;
-    let handles = ordered(doc, path, &edges, p)?;
+    let handles = ordered(doc, path, &edges, Some(p))?;
     let refs = &mut path.boundary_handles;
     if p.split {
         let i = handles

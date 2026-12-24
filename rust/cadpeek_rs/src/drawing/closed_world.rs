@@ -19,7 +19,10 @@ pub(super) struct ExpectedChanges {
     removed: Vec<String>,
 }
 
+mod supports;
+
 pub(super) struct Resolved {
+    supports: supports::Supports,
     modified: BTreeSet<Handle>,
     added: BTreeSet<Handle>,
     removed: BTreeSet<Handle>,
@@ -42,6 +45,7 @@ impl ExpectedChanges {
             Ok(out)
         };
         let resolved = Resolved {
+            supports: Default::default(),
             modified: set("modified", &self.modified)?,
             added: set("added", &self.added)?,
             removed: set("removed", &self.removed)?,
@@ -110,6 +114,7 @@ impl DiffEvidence {
         outcome: &crate::topology::DiffOutcome,
         source: &BTreeSet<Handle>,
         staged: &BTreeSet<Handle>,
+        supports: &supports::Supports,
     ) -> Self {
         let listed = |status: &'static str| outcome.changes.iter().filter(move |c| c.status == status);
         // A split can pair the old geometry with its longer, newly allocated
@@ -127,8 +132,23 @@ impl DiffEvidence {
                 }
             }
         }
+        // A reconnect can spatially pair one changed support with its
+        // neighbour. Follow only complete chains on the verified LINEs,
+        // from an actual removal to an actual addition.
+        let lines = &supports.reconnected;
+        let member = |s: &String| handle(s).is_ok_and(|h| lines.contains(&h));
+        let mut pending: Vec<_> = displaced.iter().copied().filter(|s| member(s)).collect();
+        while let Some(end) = pending.pop() {
+            for item in listed("modified").filter(|c| c.entity_type == "LINE" && &c.handle == end) {
+                if let Some(old) = item.source_handle.as_ref().filter(|s| member(s)) {
+                    if displaced.insert(old) {
+                        pending.push(old);
+                    }
+                }
+            }
+        }
         DiffEvidence {
-            modified: listed("modified").map(|c| c.handle.clone()).collect(),
+            modified: listed("modified").map(|c| supports.destination(c)).collect(),
             moved: listed("added")
                 .filter(|c| displaced.contains(&c.handle))
                 .map(|c| c.handle.clone())
@@ -164,7 +184,7 @@ pub(super) fn compare(
         source_model,
         staged_model,
         readback_modified,
-        &DiffEvidence::new(&outcome, source_model, staged_model),
+        &DiffEvidence::new(&outcome, source_model, staged_model, &expected.supports),
         expected,
     )
 }
@@ -210,6 +230,13 @@ fn judge(
             diff_modified.insert(h);
         }
     }
+    let links = &expected.supports.references;
+    if !links.is_empty() && (!links.is_subset(source_model) || !links.is_subset(staged_model)
+        || !diff_modified.is_empty() || diff.listed_changes < diff.total_changes)
+    {
+        return Err(crate::CadError::closed_world_unverified("unexpected geometry change during rebind"));
+    }
+    diff_modified.extend(links);
     if diff_modified != *readback_modified {
         if diff.listed_changes < diff.total_changes {
             return Err(crate::CadError::closed_world_unverified(format!(
@@ -224,6 +251,7 @@ fn judge(
         )));
     }
     let actual = Resolved {
+        supports: Default::default(),
         modified: diff_modified,
         added: staged_model.difference(source_model).copied().collect(),
         removed: source_model.difference(staged_model).copied().collect(),
@@ -243,7 +271,8 @@ fn judge(
             .collect();
         return Err(crate::CadError::expected_changes_mismatch(parts.join("; ")));
     }
-    Ok(json!({"basis":"readback+diff","modified":listed(&actual.modified),
+    let basis = if links.is_empty() { "readback+diff" } else { "readback+diff+references" };
+    Ok(json!({"basis":basis,"modified":listed(&actual.modified),
         "added":listed(&actual.added),"removed":listed(&actual.removed),
         "representation_only":diff.representation_only}))
 }
@@ -275,6 +304,7 @@ mod tests {
 
     fn declared(modified: &[u64], added: &[u64], removed: &[u64]) -> Resolved {
         Resolved {
+            supports: Default::default(),
             modified: set(modified),
             added: set(added),
             removed: set(removed),

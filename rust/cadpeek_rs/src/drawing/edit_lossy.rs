@@ -1082,7 +1082,7 @@ pub(crate) fn edit_extended_with_cached(
     )?;
     check_protected_entities_survive_preflight(original, &working, protect)?;
     refs.verify(original, &working)?;
-    let expected_changes = req
+    let mut expected_changes = req
         .expected_changes
         .as_ref()
         .map(|e| e.resolve(&batch))
@@ -1118,7 +1118,8 @@ pub(crate) fn edit_extended_with_cached(
             refs.verify(original, read)?;
             let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
             impact = verified;
-            if expected_changes.is_some() {
+            if let Some(exp) = &mut expected_changes {
+                exp.observe(original, read, &batch)?;
                 readback_modified = modified;
                 staged_model = closed_world::model_handles(read)?;
             }
