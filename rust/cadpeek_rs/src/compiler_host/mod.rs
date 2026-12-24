@@ -524,10 +524,12 @@ impl CadCompilerHost {
                 let protect = args.get(3).and_then(Value::as_object);
                 let src_path = self.resolve_str(src_raw)?;
                 let out_path = self.resolve_str(out_raw)?;
+                // Two handles of one path can hold different versions of the file.
+                let snapshot = tx_val.get("snapshot_version").and_then(Value::as_str);
                 let preloaded = self
                     .docs
                     .values()
-                    .find(|d| d.path_str == src_path)
+                    .find(|d| d.path_str == src_path && snapshot.is_some_and(|s| s == d.version.token()))
                     .map(|d| (std::sync::Arc::clone(&d.cached), d.version));
                 let res =
                     commit_edit_in_process(&src_path, tx_val, &out_path, protect, preloaded)?;
