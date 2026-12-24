@@ -953,7 +953,7 @@ const DIFF_ARGS: &[ArgSpec] = &[
 ];
 
 macro_rules! operations_schema {
-    () => { r#"{"type":"array","minItems":1,"maxItems":1024,"items":{
+    () => { r#"{"type":"array","minItems":1,"maxItems":500000,"items":{
         "type":"object","required":["op"],
         "description":"Ordered XY Model commands. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to; set expected_old guards the values it replaces. add and set also accept start/end for from/to and text for value. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
         "properties":{
@@ -1056,6 +1056,7 @@ const EDIT_SCHEMA: &str = concat!(r#"{
     "properties":{
         "snapshot_version":{"type":"string","minLength":1,"description":"From create, edit or query for this input file"},
         "dry_run":{"type":"boolean","default":false,"description":"Stage and verify the actual file without publishing. Supply a new same-format out path."},
+        "max_operations":{"type":"integer","minimum":1,"maximum":500000,"default":10000,"description":"Per-request operation budget. Defaults to 10000; use a smaller value to fail fast. The hard limit is 500000."},
         "assertions":{"type":"array","maxItems":1024,"description":"Verify staged Model entities before publication. Native drawing coordinates, absolute tolerance. Handles may be batch IDs.",
             "items":{"oneOf":[
                 {"type":"object","additionalProperties":false,"required":["type","handles"],"properties":{

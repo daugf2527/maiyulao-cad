@@ -4,6 +4,9 @@ use crate::{cache_version::check_cancelled, writeback};
 use acadrust::Handle;
 use serde::Deserialize;
 use serde_json::{json, Value};
+pub(crate) const DEFAULT_MAX_EDIT_OPS: usize = 10_000;
+pub(crate) const HARD_MAX_EDIT_OPS: usize = 500_000;
+
 use std::{
     collections::{BTreeSet, HashSet},
     path::Path,
@@ -14,6 +17,8 @@ use std::{
 struct Edit {
     snapshot_version: String,
     operations: Vec<Value>,
+    #[serde(default)]
+    max_operations: Option<usize>,
     #[serde(default)]
     dry_run: bool,
     #[serde(default)]
@@ -36,11 +41,20 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
             "edit accepts at most 1024 assertions",
         ));
     }
-    if request.snapshot_version.trim().is_empty() || !(1..=1024).contains(&request.operations.len())
+    let op_cap = request.max_operations.unwrap_or(DEFAULT_MAX_EDIT_OPS);
+    if !(1..=HARD_MAX_EDIT_OPS).contains(&op_cap) {
+        return Err(crate::CadError::invalid_args(format!(
+            "max_operations must be within 1..={HARD_MAX_EDIT_OPS} (got {op_cap})"
+        )));
+    }
+    if request.snapshot_version.trim().is_empty()
+        || request.operations.is_empty()
+        || request.operations.len() > op_cap
     {
-        return Err(crate::CadError::invalid_args(
-            "edit requires a snapshot_version and 1..1024 operations",
-        ));
+        return Err(crate::CadError::invalid_args(format!(
+            "edit requires a snapshot_version and 1..={op_cap} operations (got {})",
+            request.operations.len()
+        )));
     }
     if !source
         .extension()
