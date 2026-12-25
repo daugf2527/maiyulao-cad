@@ -9,6 +9,7 @@
 use crate::pdf_export::{export_diff_redline_pdf, export_pdf_frames};
 use crate::doc_loader::load_cached_doc;
 use crate::render::{render_file_ex, render_file_with_revclouds};
+use crate::scene_ir::{OwnLineweight, OwnProperties};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
     entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
@@ -19,6 +20,7 @@ use rstar::{RTree, RTreeObject, AABB};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
+use std::hash::Hash;
 use std::path::Path;
 
 // ===========================================================================
@@ -1819,6 +1821,9 @@ struct DiffEnt {
     exact_sig: String,
     text_val: String,
     color: acadrust::Color,
+    /// In lower case, because two drawings can spell the same name differently.
+    linetype: String,
+    lineweight: OwnLineweight,
     thickness: f64,
     elevation: f64,
     geom: DiffGeom,
@@ -1828,6 +1833,12 @@ impl DiffEnt {
     fn attribute_change(&self, other: &Self, tol: f64) -> Option<&'static str> {
         if self.color != other.color {
             return Some("color");
+        }
+        if self.linetype != other.linetype {
+            return Some("linetype");
+        }
+        if self.lineweight != other.lineweight {
+            return Some("lineweight");
         }
         if self.presentation != other.presentation {
             return Some("presentation");
@@ -2770,6 +2781,9 @@ fn hash_entity_local_content(
     let code = color.index().map(i64::from)
         .unwrap_or_else(|| 0x1000000 + i64::from(color.to_true_color_value().unwrap_or_default()));
     hash_i64(&mut h, code);
+    let own = OwnProperties::of(doc, e.common());
+    hash_str(&mut h, &own.linetype.to_ascii_lowercase());
+    own.lineweight.hash(&mut h);
     hash_i64(&mut h, q(crate::geometry_core::extrusion_thickness(e)));
     hash_i64(&mut h, q(diff_elevation(e)));
     if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
@@ -3471,6 +3485,7 @@ fn extract_diff_entities_aligned(
             _ => format!("B:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3)),
         };
         let sig = format!("{}|{}|{}|{}", dt, ly, geom_fp, txt);
+        let own = OwnProperties::of(doc, e.common());
         out.push(DiffEnt {
             presentation,
             handle: h_hex,
@@ -3481,6 +3496,8 @@ fn extract_diff_entities_aligned(
             exact_sig: sig,
             text_val: txt,
             color: e.common().color,
+            linetype: own.linetype.to_ascii_lowercase(),
+            lineweight: own.lineweight,
             thickness: crate::geometry_core::extrusion_thickness(e) * align_scale,
             elevation: diff_elevation(e) * align_scale,
             geom: cont_geom,

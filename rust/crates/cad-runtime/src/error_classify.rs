@@ -788,7 +788,7 @@ const HINT_UNSUPPORTED_FORMAT: &str =
 const HINT_LOSSY_WRITE_REFUSED: &str =
     "Output would lose metadata, XDATA/handle fidelity, or custom/proxy records; keep the drawing read-only, write matching .dwg, or pass --allow-lossy (without --strict-lossless) to explicitly accept degraded output.";
 const HINT_EXPECTED_CHANGES_MISMATCH: &str = "expected_changes differs from the edit's actual top-level Model handle sets. Set modified/added/removed to the got lists in the message (a dry_run without expected_changes lists them in impact), then retry.";
-const HINT_CLOSED_WORLD_UNVERIFIED: &str = "The closed-world check could not confirm this edit. Split the batch, or omit expected_changes and assert with changed_handles; diff does not see invisible-layer entities, lineweight/linetype, or moves within its tolerance.";
+const HINT_CLOSED_WORLD_UNVERIFIED: &str = "The closed-world check could not confirm this edit. Split the batch, or omit expected_changes and assert with changed_handles; diff does not see invisible-layer entities or moves within its tolerance.";
 const HINT_LOSSY_DWG_WRITE_REFUSED: &str =
     "If .dxf has no unsupported custom/proxy omissions, write .dxf with --strict-lossless; otherwise pass --allow-lossy (or --allow-lossy-dwg) to explicitly opt into degraded output.";
 const HINT_RESOURCE_MEM: &str =

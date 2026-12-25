@@ -25,7 +25,7 @@ impl From<Color> for OwnColor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash, Serialize)]
 #[serde(untagged)]
 pub enum OwnLineweight {
     Named(&'static str),
@@ -52,6 +52,20 @@ pub struct OwnProperties<'a> {
     pub color_name: Option<&'a str>,
     pub linetype: &'a str,
     pub lineweight: OwnLineweight,
+}
+
+impl<'a> OwnProperties<'a> {
+    pub fn of(doc: &'a CadDocument, common: &'a EntityCommon) -> Self {
+        // Drawings before AutoCAD 2000 have no lineweights. The DWG reader reports 0 for R13 and R14.
+        let has_weight = doc.version > DxfVersion::AC1014;
+        let weight = if has_weight { common.line_weight } else { LineWeight::ByLayer };
+        Self {
+            color: common.color.into(),
+            color_name: common.color_name.as_deref().filter(|name| !name.is_empty()),
+            linetype: linetype(doc, &common.linetype),
+            lineweight: weight.into(),
+        }
+    }
 }
 
 /// Facts about the drawing that a reader of [`OwnProperties`] needs.
@@ -96,15 +110,7 @@ pub(super) fn read_own<'a>(
         Some(entity) => entity.common(),
         None => attribute(doc, handle, path)?,
     };
-    // Drawings before AutoCAD 2000 have no lineweights. The DWG reader reports 0 for R13 and R14.
-    let has_weight = doc.version > DxfVersion::AC1014;
-    let weight = if has_weight { common.line_weight } else { LineWeight::ByLayer };
-    Some(OwnProperties {
-        color: common.color.into(),
-        color_name: common.color_name.as_deref().filter(|name| !name.is_empty()),
-        linetype: linetype(doc, &common.linetype),
-        lineweight: weight.into(),
-    })
+    Some(OwnProperties::of(doc, common))
 }
 
 fn attribute<'a>(

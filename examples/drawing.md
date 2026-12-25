@@ -401,7 +401,7 @@ If a set differs from the declaration, nothing is published, including for `dry_
 
 When the check cannot confirm the edit, nothing is published either and the error code is `CLOSED_WORLD_UNVERIFIED` (`ClosedWorldUnverified: ...`), whatever was declared:
 
-- diff does not see a modification the readback reports (`ClosedWorldUnverified: readback modified [33] but diff modified []`): entities on off or frozen layers, lineweight or linetype changes, moves smaller than diff's scale-adaptive tolerance, and edits that make diff pair coincident entities crosswise;
+- diff does not see a modification the readback reports (`ClosedWorldUnverified: readback modified [33] but diff modified []`): entities on off or frozen layers, moves smaller than diff's scale-adaptive tolerance, and edits that make diff pair coincident entities crosswise;
 - diff could not resolve some curves;
 - diff lists at most 500 changes: more than 500 modified entities, or a readback/diff disagreement while the list is truncated, refuse with `split the batch`; added and removed entities are not limited;
 - diff itself fails, for example on drawings close to the memory budget.
