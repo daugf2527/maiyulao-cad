@@ -1458,26 +1458,30 @@ fn valve_bowtie_pts(center: [f64; 2], hw: f64, dir_rad: f64) -> Vec<[f64; 2]> {
     ]
 }
 
+fn rotated_rect_pts(center: [f64; 2], w: f64, h: f64, rot_rad: f64) -> Vec<[f64; 2]> {
+    let (hw, hh) = (w * 0.5, h * 0.5);
+    let (s, c) = rot_rad.sin_cos();
+    let place = |x: f64, y: f64| [center[0] + x * c - y * s, center[1] + x * s + y * c];
+    vec![
+        place(-hw, -hh),
+        place(hw, -hh),
+        place(hw, hh),
+        place(-hw, hh),
+    ]
+}
+
 fn equipment_outline_pts(e: &TarchDecodedEntity) -> Option<Vec<[f64; 2]>> {
     let center = e.center.filter(|&p| finite_pt(p))?;
     if let (Some(w), Some(h)) = (
         e.width.filter(|&v| finite_positive(v)),
         e.height.filter(|&v| finite_positive(v)),
     ) {
-        let (hw, hh) = (w * 0.5, h * 0.5);
         let rot = e
             .rotation_deg
             .map(f64::to_radians)
             .or(e.direction_rad)
             .unwrap_or(0.0);
-        let (s, c) = rot.sin_cos();
-        let place = |x: f64, y: f64| [center[0] + x * c - y * s, center[1] + x * s + y * c];
-        return Some(vec![
-            place(-hw, -hh),
-            place(hw, -hh),
-            place(hw, hh),
-            place(-hw, hh),
-        ]);
+        return Some(rotated_rect_pts(center, w, h, rot));
     }
     let r = e
         .width
@@ -1543,10 +1547,20 @@ fn other_or_symbol_outline(e: &TarchDecodedEntity) -> Option<(Vec<[f64; 2]>, boo
     {
         return Some((e.points.clone(), true, 1.0));
     }
-    if cls == "TCH_HANDRAIL" && e.points.len() >= 2 {
+    if matches!(cls.as_str(), "TCH_HANDRAIL" | "TCH_PATH_ARRAY") && e.points.len() >= 2 {
         return Some((e.points.clone(), false, 0.9));
     }
-    if matches!(cls.as_str(), "TCH_CABLETRY" | "TCH_CUT") {
+    if matches!(cls.as_str(), "TCH_RECT" | "TCH_ERRORMSG") {
+        let center = e.center.filter(|&p| finite_pt(p))?;
+        let w = e.width.filter(|&v| finite_positive(v))?;
+        let h = e.height.filter(|&v| finite_positive(v))?;
+        let rot = e.rotation_deg.unwrap_or(0.0).to_radians();
+        return Some((rotated_rect_pts(center, w, h, rot), true, 0.9));
+    }
+    if cls == "TCH_EFITTING" {
+        return Some((equipment_outline_pts(e)?, true, 0.9));
+    }
+    if matches!(cls.as_str(), "TCH_CABLETRY" | "TCH_CUT" | "TCH_COMPOSING") {
         return Some((vec![e.start?, e.end?], false, 1.0));
     }
     if cls == "TCH_DRAWINGINDEX" {
@@ -1563,7 +1577,7 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
     let positive = |v: &f64| finite_positive(*v);
     let (points, closed, width_mul) = match e.kind {
         TarchEntityKind::Wall => {
-            if e.points.len() >= 4 && e.points.iter().flatten().all(|v| v.is_finite()) {
+            if e.points.len() >= 3 && e.points.iter().flatten().all(|v| v.is_finite()) {
                 return Some(CustomOutline {
                     points: e.points.clone(),
                     closed: true,
@@ -3485,6 +3499,102 @@ mod renderable_tests {
         assert_eq!(rend.texts.len(), 2);
         assert_eq!(rend.texts[0].text, "门窗表");
         assert_eq!(rend.texts[1].text, "M1021");
+    }
+
+    #[test]
+    fn legacy_2000_2007_classes_emit_outlines_strokes_and_primitives() {
+        let base = |cls: &str, kind: TarchEntityKind| -> TarchDecodedEntity {
+            TarchDecodedEntity {
+                handle: "1".to_string(),
+                dxf_class: cls.to_string(),
+                kind,
+                layer: "0".to_string(),
+                has_proxy_graphics: false,
+                decoded_from: "test",
+                experimental_heuristic: false,
+                start: None,
+                end: None,
+                center: None,
+                width: None,
+                height: None,
+                thickness: None,
+                rotation_deg: None,
+                label: None,
+                properties: Default::default(),
+                text_items: Vec::new(),
+                points: Vec::new(),
+                direction_rad: None,
+                dimline_offset: None,
+                measurements: Vec::new(),
+                measurement_labels: Vec::new(),
+                object_scale: None,
+                object_scale_source: None,
+                dimline_offset_unavailable_reason: None,
+                detail_polylines: Vec::new(),
+                extra_texts: Vec::new(),
+                dimension_run_unavailable_reason: None,
+            }
+        };
+
+        let mut pa = base("TCH_PATH_ARRAY", TarchEntityKind::Other);
+        pa.points = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 200.0]];
+        assert!(!outline(&pa).expect("path array outline").closed);
+        assert_eq!(renderable(&pa, 1.0, false).strokes.len(), 1);
+
+        let mut wp = base("TCH_WALL_PATCH", TarchEntityKind::Wall);
+        wp.points = vec![[0.0, 0.0], [300.0, 0.0], [300.0, 200.0]];
+        assert!(outline(&wp).expect("3-vert wall patch outline").closed);
+
+        let mut rect = base("TCH_RECT", TarchEntityKind::Other);
+        rect.center = Some([50.0, 50.0]);
+        rect.width = Some(200.0);
+        rect.height = Some(100.0);
+        rect.rotation_deg = Some(90.0);
+        let r_ol = outline(&rect).expect("rect outline");
+        assert!(r_ol.closed && r_ol.points.len() == 4);
+
+        let mut err_box = base("TCH_ERRORMSG", TarchEntityKind::Other);
+        err_box.center = Some([0.0, 0.0]);
+        err_box.width = Some(80.0);
+        err_box.height = Some(40.0);
+        assert!(outline(&err_box).expect("errormsg outline").closed);
+
+        let mut ef = base("TCH_EFITTING", TarchEntityKind::Other);
+        ef.center = Some([10.0, 20.0]);
+        ef.width = Some(400.0);
+        ef.height = Some(200.0);
+        assert!(outline(&ef).expect("efitting outline").closed);
+
+        let mut comp = base("TCH_COMPOSING", TarchEntityKind::Other);
+        comp.start = Some([0.0, 0.0]);
+        comp.end = Some([500.0, 0.0]);
+        assert!(!outline(&comp).expect("composing outline").closed);
+
+        // Negative cases: missing required dimensions/endpoints fail closed.
+        let mut rect_empty = base("TCH_RECT", TarchEntityKind::Other);
+        rect_empty.center = Some([0.0, 0.0]);
+        assert!(outline(&rect_empty).is_none());
+        let mut comp_empty = base("TCH_COMPOSING", TarchEntityKind::Other);
+        comp_empty.center = Some([0.0, 0.0]);
+        assert!(outline(&comp_empty).is_none());
+
+        // Verify synthesize_tarch_primitives converts all 6 into SceneIR primitives.
+        let report = TarchDecodeReport {
+            total_tarch_entities: 6,
+            proxy_graphics_missing: 6,
+            decoded_count: 6,
+            walls: 1,
+            openings: 0,
+            columns: 0,
+            axes: 0,
+            elevations: 0,
+            others: 5,
+            entities: vec![pa, wp, rect, err_box, ef, comp],
+            unit_scale: 1.0,
+        };
+        let mut styles = StyleTable::default();
+        let prims = synthesize_tarch_primitives(&report, &mut styles);
+        assert_eq!(prims.len(), 6);
     }
 }
 
