@@ -1,7 +1,8 @@
 //! Let acadrust lay out closed arrows. Rebuild only in an isolated document:
 //! replacing the real anonymous block would invalidate its member handles.
 use super::{CadDocument, Dimension, EntityType, Handle};
-use crate::writeback::same_geometry_payload;
+use crate::writeback::{close, near, same_geometry_payload};
+use acadrust::Vector3;
 
 fn render(source: &CadDocument, dim: &Dimension) -> Result<Vec<EntityType>, String> {
     let mut scratch = CadDocument::new();
@@ -37,16 +38,87 @@ fn render(source: &CadDocument, dim: &Dimension) -> Result<Vec<EntityType>, Stri
         .collect()
 }
 
+// A CAD host can measure the actual font instead of using the block
+// builder's nominal width. Reconstruct that alternate *reference*, never
+// snap an input vertex. The entire block still has to match the reference.
+fn measured_split(
+    doc: &CadDocument,
+    dim: &Dimension,
+    parts: &[EntityType],
+    reference: &mut [EntityType],
+) {
+    use EntityType::{Line, MText, Point, Solid};
+    let [Line(_), Line(_), Line(left), Line(right), Solid(_), Solid(arrow), MText(label), Point(_), Point(_), Point(_)] =
+        reference
+    else {
+        return;
+    };
+    let Some(MText(text)) = parts.get(6) else {
+        return;
+    };
+    let base = dim.base();
+    let Some(style) = doc.dim_styles.get(&base.style_name) else {
+        return;
+    };
+    let style = doc.dim_style_in_effect(style, &base.common.extended_data);
+    let mid = label.insertion_point;
+    let gap = style.dimgap * style.dimscale;
+    let half = text.extents_width * 0.5 + gap;
+    let start = mid - Vector3::UNIT_X * half;
+    let end = mid + Vector3::UNIT_X * half;
+    if style.annotative
+        || style.dimtad != 0
+        || style.dimtvp != 0.
+        || style.dimscale <= 0.
+        || gap < 0.
+        || !half.is_finite()
+        || text.extents_width <= 0.
+        || text.rectangle_width != 0.
+        || !close(text.extents_height, label.height)
+        || text.rotation != 0.
+        || text
+            .dwg_x_direction
+            .is_none_or(|v| !near(v, Vector3::UNIT_X))
+        || !near(mid, (left.start + right.end) * 0.5)
+        || !near(
+            left.end,
+            mid - Vector3::UNIT_X * (label.extents_width * 0.5 + gap),
+        )
+        || !near(
+            right.start,
+            mid + Vector3::UNIT_X * (label.extents_width * 0.5 + gap),
+        )
+        || left.start.x >= start.x
+        || end.x >= right.end.x
+        || arrow.third_corner != arrow.fourth_corner
+    {
+        return;
+    }
+    // Both bars run from the arrow base towards the label. The second
+    // triangular SOLID has the opposite ordering of its two base corners.
+    left.end = start;
+    right.start = right.end;
+    right.end = end;
+    std::mem::swap(&mut arrow.first_corner, &mut arrow.second_corner);
+}
+
 pub(super) fn refresh(
     doc: &CadDocument,
     before: &Dimension,
     after: &Dimension,
     parts: &mut [EntityType],
 ) -> Result<(), String> {
-    let old = render(doc, before)?;
+    let mut old = render(doc, before)?;
     let new = render(doc, after)?;
     if old.len() != parts.len() || new.len() != parts.len() {
         return Err("changed closed-arrow block topology".into());
+    }
+    if !parts
+        .iter()
+        .zip(&old)
+        .all(|(x, y)| same_geometry_payload(x, y))
+    {
+        measured_split(doc, before, parts, &mut old);
     }
     for (part, (a, b)) in parts.iter_mut().zip(old.iter().zip(new)) {
         if !same_geometry_payload(part, a) {

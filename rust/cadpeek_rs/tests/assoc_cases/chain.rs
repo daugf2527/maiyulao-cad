@@ -275,3 +275,79 @@ fn sloped_neighbours_drive_both_witnesses_of_one_dimension() {
         assert!(members.any(|e| matches!(e,EntityType::MText(t) if t.value=="\\A1;80.0000")));
     }
 }
+
+#[test]
+fn measured_closed_arrows_require_both_gap_endpoints_and_the_original_tips() {
+    let dir = tempfile::tempdir().unwrap();
+    for issue in ["valid", "gap", "tip", "width"] {
+        let (mut doc, lines, _, [dim, ..]) = box_with_dimensions();
+        let Some(EntityType::Dimension(d)) = doc.get_entity(dim) else {
+            panic!()
+        };
+        let style = doc.dim_styles.get(&d.base().style_name).unwrap();
+        let gap = style.dimscale * style.dimgap;
+        let members = doc
+            .block_records
+            .get(&d.base().block_name)
+            .unwrap()
+            .entity_handles
+            .clone();
+        let Some(EntityType::MText(text)) = doc.get_entity_mut(members[6]) else {
+            panic!()
+        };
+        let center = text.insertion_point;
+        text.extents_width = text.height * 6.;
+        text.extents_height = text.height;
+        text.dwg_x_direction = Some(Vector3::UNIT_X);
+        let half = text.extents_width * 0.5 + gap;
+        if issue == "width" {
+            text.extents_width += text.height;
+        }
+        let Some(EntityType::Line(left)) = doc.get_entity_mut(members[2]) else {
+            panic!()
+        };
+        left.end = center - Vector3::UNIT_X * half;
+        let Some(EntityType::Line(right)) = doc.get_entity_mut(members[3]) else {
+            panic!()
+        };
+        right.start = right.end;
+        right.end = center + Vector3::UNIT_X * half;
+        if issue == "gap" {
+            right.end.x += gap;
+        }
+        let Some(EntityType::Solid(arrow)) = doc.get_entity_mut(members[5]) else {
+            panic!()
+        };
+        std::mem::swap(&mut arrow.first_corner, &mut arrow.second_corner);
+        if issue == "tip" {
+            arrow.third_corner.x += gap;
+            arrow.fourth_corner = arrow.third_corner;
+        }
+        let src = dir.path().join(format!("{issue}.dwg"));
+        let out = dir.path().join(format!("{issue}-out.dwg"));
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let result = edit(&src, &out, request(lines[0], 25.));
+        if issue != "valid" {
+            let err = result.unwrap_err();
+            assert!(err.contains("stale closed-arrow graphic"), "{issue} {err}");
+            assert!(!out.exists());
+            continue;
+        }
+        result.unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::Dimension(d)) = saved.get_entity(dim) else {
+            panic!()
+        };
+        assert_eq!(d.base().actual_measurement, 75.);
+        assert_eq!(
+            saved
+                .block_records
+                .get(&d.base().block_name)
+                .unwrap()
+                .entity_handles,
+            members
+        );
+        let back = dir.path().join("back.dwg");
+        edit(&out, &back, request(lines[0], -25.)).unwrap();
+    }
+}
