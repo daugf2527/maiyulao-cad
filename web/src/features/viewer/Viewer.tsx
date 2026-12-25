@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react'
-import type { AddAction, Box, Drawing, Entity, Point, Vec } from '../../../shared/types'
+import type { AddAction, Box, DimStyle, Drawing, Entity, Point, Vec } from '../../../shared/types'
 import { boxSize } from '../../../shared/box'
 import { useI18n } from '../../i18n/useI18n'
 import type { Curve } from '../../lib/curves'
@@ -50,8 +50,9 @@ type Props = {
   leaving: boolean
   /** Changes that the picture does not show yet. */
   pending: { edit: Edit | { action: AddAction }; entities: Entity[] }[]
-  /** The colour of new objects on a layer. */
-  paint: (layer: string) => string
+  /** The colour of new objects. */
+  paint: (action: AddAction) => string
+  dimStyles: DimStyle[]
   points: PointRequest
   picks: PickRequest
   /** Lines that were already clicked for the running command. */
@@ -80,7 +81,7 @@ const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddActio
 /** The drawing with everything on top of it. It decides what the pointer does; each folder beside it does one job. */
 export function Viewer(props: Props) {
   const { t } = useI18n()
-  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, points, picks, picked, writing, onZoom, onRightClick } = props
+  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, writing, onZoom, onRightClick } = props
   const { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus, zoomInto, previous } = useViewport(drawing)
   const hostRef = usePaint({ svg, elements: drawing.elements, view, screen, hidden })
   const crossRef = useRef<SVGSVGElement>(null)
@@ -105,6 +106,9 @@ export function Viewer(props: Props) {
   }
   const { dragging, area, startArea, dropArea, handlers } = useGestures({
     selects: mode === 'select' || mode === 'zoom',
+    strokes: mode === 'pick' && picks.fence !== null,
+    onStroke: (world, { shift }) => pointRef.current?.drag?.over(world, shift),
+    onStrokeEnd: ({ shift }, done) => pointRef.current?.drag?.end(shift, done),
     limits,
     setView,
     toWorld,
@@ -185,7 +189,7 @@ export function Viewer(props: Props) {
           )}
           <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
             {pending.map(({ edit }, i) =>
-              isAdded(edit) ? <NewShapes key={i} shapes={edit.action.shapes} color={paint(edit.action.layer)} place={place} /> : null,
+              isAdded(edit) ? <NewShapes key={i} shapes={edit.action.shapes} color={paint(edit.action)} dimStyles={dimStyles} place={place} /> : null,
             )}
             <Highlights marks={marks} room={room} place={place} />
             {area && <SelectArea area={area} place={place} />}
@@ -196,6 +200,7 @@ export function Viewer(props: Props) {
               {...points}
               {...onSheet}
               units={units}
+              dimStyles={dimStyles}
               dragging={dragging}
             />
           )}
@@ -204,7 +209,7 @@ export function Viewer(props: Props) {
           {waiting && points.changed && <ChangePreview edit={waiting} entities={points.changed.entities} {...onSheet} decided={false} />}
           {writing && points.drawn && (
             <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
-              <NewShapes shapes={points.drawn.preview(null)} color={writing.color} place={place} />
+              <NewShapes shapes={points.drawn.preview(null)} color={writing.color} dimStyles={dimStyles} place={place} />
             </svg>
           )}
           {writing && <TextEntry {...writing} place={place} />}

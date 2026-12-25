@@ -1,3 +1,8 @@
+import { HATCH_PATTERNS, JUSTIFIES } from '../../../shared/types.ts'
+
+/** Things that are typed as they are called. */
+const asNamed = <T extends string>(names: readonly T[]) => Object.fromEntries(names.map((name): [T, string[]] => [name, [name]])) as Record<T, string[]>
+
 /** What to type for each option of a command, as in AutoCAD. The first one is shown. */
 export const OPTION_KEYS = {
   close: ['C', 'CL', 'CLOSE'],
@@ -24,6 +29,18 @@ export const OPTION_KEYS = {
   extents: ['E', 'EXTENTS', 'A', 'ALL'],
   previous: ['P', 'PREVIOUS'],
   all: ['ALL'],
+  horizontal: ['H', 'HORIZONTAL'],
+  vertical: ['V', 'VERTICAL'],
+  aligned: ['G', 'ALIGNED'],
+  angular: ['A', 'ANGULAR'],
+  text: ['T', 'TEXT'],
+  noText: ['N', 'NONE'],
+  pattern: ['P', 'PATTERN'],
+  scale: ['S', 'SCALE'],
+  angle: ['A', 'ANGLE'],
+  justify: ['J', 'JUSTIFY'],
+  ...asNamed(JUSTIFIES),
+  ...asNamed(HATCH_PATTERNS),
 } satisfies Record<string, string[]>
 export type Option = keyof typeof OPTION_KEYS
 

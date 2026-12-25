@@ -17,7 +17,7 @@ export function EntityCard({ entity, text, units, rows, onClose }: Common & { en
   const { t, fmt } = useI18n()
   return (
     <FloatingCard title={fmt.entityName(entity.etype)} onClose={onClose}>
-      {text ?? (entity.text && <p className="mb-2 line-clamp-4 whitespace-pre-line text-ink">{entity.text}</p>)}
+      {text || (entity.text && <p className="mb-2 line-clamp-4 whitespace-pre-line text-ink">{entity.text}</p>)}
       {rows}
       <div className="mt-1 flex flex-col gap-1">
         {!rows && <Fact mono name={t.selection.layer} value={entity.layer} />}

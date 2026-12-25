@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply, flip } from '../../shared/matrix.ts'
-import type { Vec } from '../../shared/types.ts'
+import { MAX_POINTS, MAX_TARGETS, type EachAction, type EditTarget, type Vec } from '../../shared/types.ts'
 import { CliError } from '../cli/run.ts'
-import { curveOperation, eachOperation } from './operations.ts'
+import { additions, curveOperation, eachOperation } from './operations.ts'
 import { blamed, explain } from './refusal.ts'
 import { parseEdit } from './request.ts'
 
@@ -79,7 +79,7 @@ test('a circle of copies is made with two mirrors for each', () => {
 
 test('a change to lines is one operation, about one object or about all of them', () => {
   const [a, b] = [{ handle_hex: 'A', etype: 'LINE' }, { handle_hex: 'B', etype: 'LINE' }]
-  assert.deepEqual(curveOperation({ op: 'trim', against: ['B'], pick: [1, 2] }, [a]), { op: 'trim', against: ['B'], pick: [1, 2], handle_hex: 'A' })
+  assert.deepEqual(curveOperation({ op: 'break', at: [1, 2] }, [a]), { op: 'break', at: [1, 2], handle_hex: 'A' })
   assert.deepEqual(curveOperation({ op: 'join', tolerance: 0 }, [a, b]), { op: 'join', tolerance: 0, handles: ['A', 'B'] })
 })
 
@@ -92,7 +92,9 @@ test('only well-formed changes get through, without anything extra', () => {
     { op: 'scale', center: [0, 0], factor: 0 },
     { op: 'array', rows: 1.5, cols: 2, spacing: [1, 1] },
     { op: 'array', rows: 9999, cols: 9999, spacing: [1, 1] },
-    { op: 'trim', against: ['../x'], pick: [0, 0] },
+    { op: 'extend', to: '../x', end: 'end' },
+    { op: 'cuts', cuts: [{ op: 'trim', handle_hex: 'A', pick: [0, 0] }] },
+    { op: 'cuts', cuts: [{ op: 'break', handle_hex: 'A', at: [0, 0] }] },
     { op: 'offset', distance: 5, side: 'up' },
     { op: 'fillet', radius: -1, picks: [[0, 0], [1, 1]] },
     { op: 'explode' },
@@ -115,6 +117,69 @@ test('only values that the CLI knows get through', () => {
   }
 })
 
+const add = (shape: object, look: object = {}) => {
+  const { action } = parseEdit({ action: { op: 'add', layer: '0', ...look, shapes: [shape] }, targets: [] })
+  return action.op === 'add' ? action : assert.fail()
+}
+
+test('every kind of new object gets through with only its own fields', () => {
+  const size = { type: 'dimension', from: [0, 0], to: [10, 0], text_middle_point: [5, 6], style: 'Standard' }
+  const fill = { type: 'hatch', points: [[0, 0], [9, 0], [9, 9]], bulges: [0, 0, 0], holes: [[[1, 1], [2, 1]]], hole_bulges: [[1, 1]] }
+  for (const shape of [
+    { type: 'ellipse', center: [0, 0], major_axis: [5, 0], ratio: 0.5 },
+    { ...size, mode: 'linear', axis: 'x', dim_line_point: [10, 5] },
+    { ...size, mode: 'aligned', dim_line_point: [10, 5] },
+    { ...size, mode: 'diameter', offset: 0 },
+    { ...size, mode: 'angular', vertex: [0, 5], offset: 4 },
+    { ...fill, pattern: 'SOLID' },
+    { ...fill, pattern: 'ANSI31', pattern_scale: 2, pattern_angle: 45 },
+    { type: 'leader', points: [[0, 0], [5, 5]], style: 'Standard' },
+    { type: 'text', at: [0, 0], value: 'x', height: 1, rotation_deg: 0, justify: 'MC' },
+  ]) assert.deepEqual(add({ ...shape, extra: 1 }).shapes, [shape])
+  assert.deepEqual(add({ ...fill, pattern: 'SOLID', pattern_scale: 3 }).shapes, [{ ...fill, pattern: 'SOLID' }])
+  for (const bad of [
+    { type: 'ellipse', center: [0, 0], major_axis: [5, 0], ratio: 1.5 },
+    { ...size, mode: 'linear', dim_line_point: [10, 5] },
+    { ...size, mode: 'radius', offset: -1 },
+    { ...fill, pattern: 'NOPE', pattern_scale: 1, pattern_angle: 0 },
+    { ...fill, pattern: 'ANSI31' },
+    { ...fill, pattern: 'SOLID', hole_bulges: [] },
+    { type: 'leader', points: [[0, 0]], style: 'Standard' },
+    { type: 'text', at: [0, 0], value: 'x', height: 1, rotation_deg: 0, justify: 'UP' },
+  ]) assert.throws(() => add(bad), CliError, JSON.stringify(bad))
+})
+
+test('new objects carry their own colour, line type and line weight', () => {
+  const line = { type: 'line', from: [0, 0], to: [1, 1] }
+  assert.deepEqual(additions(add(line, { color: 1, lineweight: 50, extra: 2 })), [{ op: 'add', layer: '0', color: 1, lineweight: 50, ...line }])
+  assert.throws(() => add(line, { color: 256 }), CliError)
+})
+
+test('one object can be cut in more than one place', () => {
+  const across = [[8, -1], [8, 1]]
+  const cuts = [{ handle_hex: 'A', op: 'trim', across, pick: [9, 0], extra: 1 }, { handle_hex: 'A', op: 'break', at: [2, 0], to: [4, 0] }, { handle_hex: 'D', op: 'delete' }]
+  const targets = [{ handle_hex: 'A', etype: 'LINE' }, { handle_hex: 'D', etype: 'LINE' }]
+  const { action } = parseEdit({ action: { op: 'cuts', cuts }, targets })
+  const steps = eachOperation(action as EachAction, targets as EditTarget[])
+  // Everything that one cut needs is about the same object, so it is left out together when the CLI refuses it.
+  assert.deepEqual(steps.map(({ owner }) => owner), ['A', 'A', 'A', 'A', 'D'])
+  assert.deepEqual(steps.map(({ operation }) => operation), [
+    { op: 'add', type: 'line', id: 'copy0.0', from: [8, -1], to: [8, 1] },
+    { op: 'trim', handle_hex: 'A', against: ['copy0.0'], pick: [9, 0] },
+    { op: 'delete', ref: 'copy0.0', etype: 'LINE' },
+    { op: 'break', handle_hex: 'A', at: [2, 0], to: [4, 0] },
+    // The CLI wants to know what kind of object it takes away.
+    { op: 'delete', handle_hex: 'D', etype: 'LINE' },
+  ])
+  for (const bad of [[], [{ handle_hex: 'A', op: 'move' }], [{ op: 'delete' }]]) assert.throws(() => parseEdit({ action: { op: 'cuts', cuts: bad }, targets }), CliError)
+})
+
+test('the texts of a block change on their own', () => {
+  const set = (settings: object) => parseEdit({ action: { op: 'set', ...settings }, targets: [{ handle_hex: '1F', etype: 'INSERT' }] }).action
+  assert.deepEqual(set({ attributes: { DATE: '2026', NOTE: '' } }), { op: 'set', attributes: { DATE: '2026', NOTE: '' } })
+  for (const bad of [{ attributes: {} }, { attributes: { A: 1 } }, { attributes: { A: 'two\nlines' } }, { attributes: { A: 'x' }, color: 1 }]) assert.throws(() => set(bad), CliError)
+})
+
 test('names of layers, types and blocks are checked, and one wrong object stops the whole change', () => {
   const good = { handle_hex: 'A', etype: 'LINE' }
   const line = { type: 'line', from: [0, 0], to: [1, 1] }
@@ -128,4 +193,42 @@ test('names of layers, types and blocks are checked, and one wrong object stops 
     assert.throws(() => erase({ ...good, block: bad }), { code: 'BAD_EDIT' }, JSON.stringify(bad))
   }
   assert.throws(() => erase({ handle_hex: '../x', etype: 'LINE' }), { code: 'BAD_EDIT' })
+})
+
+test('long lists stop at a limit', () => {
+  const many = <T>(count: number, item: T): T[] => Array.from({ length: count }, () => item)
+  const ring = (count: number) => ({ points: many(count, [0, 0]), bulges: many(count, 0) })
+  const holes = (count: number, corners: number) => ({ holes: many(count, ring(corners).points), hole_bulges: many(count, ring(corners).bulges) })
+  const fill = { type: 'hatch', pattern: 'SOLID', ...ring(4), ...holes(0, 0) }
+  const [polyline, leader] = [{ type: 'polyline', closed: false }, { type: 'leader', style: 'Standard' }]
+  for (const good of [
+    { ...polyline, ...ring(MAX_POINTS) }, { ...leader, points: ring(4096).points }, { ...fill, ...ring(4096) }, { ...fill, ...holes(256, 2) }, { ...fill, ...holes(1, 4092) },
+  ]) assert.equal(add(good).shapes.length, 1)
+  for (const bad of [
+    { ...polyline, ...ring(MAX_POINTS + 1) }, { ...leader, points: ring(4097).points }, { ...fill, ...ring(4097) }, { ...fill, ...holes(257, 2) }, { ...fill, ...holes(1, 4093) },
+  ]) assert.throws(() => add(bad), { code: 'BAD_EDIT' })
+
+  const targets = [{ handle_hex: 'A', etype: 'LINE' }]
+  const change = (action: object) => parseEdit({ action, targets }).action.op
+  const cuts = (count: number) => ({ op: 'cuts', cuts: many(count, { op: 'break', handle_hex: 'A', at: [0, 0], to: [1, 1] }) })
+  const texts = (count: number) => ({ op: 'set', attributes: Object.fromEntries(many(count, '').map((text, i) => [`TAG${i}`, text])) })
+  for (const good of [cuts(MAX_TARGETS), texts(1000)]) assert.equal(change(good), good.op)
+  assert.throws(() => change(texts(1001)), { code: 'BAD_EDIT' })
+  assert.throws(() => change(cuts(MAX_TARGETS + 1)), { code: 'EDIT_TOO_MANY' })
+})
+
+test('a cut of an object that was not chosen is refused, not left out', () => {
+  const cuts = [{ handle_hex: 'A', op: 'delete' }, { handle_hex: 'B', op: 'delete' }]
+  assert.throws(() => parseEdit({ action: { op: 'cuts', cuts }, targets: [{ handle_hex: 'A', etype: 'LINE' }] }), { code: 'BAD_EDIT' })
+})
+
+test('new objects have the same checks for names and texts as everything else', () => {
+  const text = { type: 'text', at: [0, 0], height: 1, rotation_deg: 0 }
+  const leader = { type: 'leader', points: [[0, 0], [5, 5]] }
+  assert.equal(add({ ...text, value: 'Ø50 墙体' }).shapes.length, 1)
+  for (const bad of ['', 'a\tb', 'a\nb', 'x'.repeat(256), 5]) {
+    assert.throws(() => add({ ...text, value: bad }), { code: 'BAD_EDIT' }, JSON.stringify(bad))
+    assert.throws(() => add({ ...leader, style: bad }), { code: 'BAD_EDIT' }, JSON.stringify(bad))
+  }
+  assert.throws(() => add({ type: 'line', from: [0, 0], to: [1, 1] }, { linetype: 'a\nb' }), { code: 'BAD_EDIT' })
 })

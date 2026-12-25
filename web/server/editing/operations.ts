@@ -1,5 +1,5 @@
 import { apply, grow, turn, type Matrix } from '../../shared/matrix.ts'
-import type { AddAction, CurveAction, EachAction, EditTarget, Vec } from '../../shared/types.ts'
+import type { AddAction, CurveAction, Cut, EachAction, EditTarget, Vec } from '../../shared/types.ts'
 
 type Operation = Record<string, unknown>
 
@@ -18,6 +18,17 @@ function placed(target: EditTarget, id: string, at: Vec, place: Matrix, change: 
   return [{ op: 'copy', handle_hex, ...kind, id, delta: [to[0] - at[0], to[1] - at[1]] }, { ref: id, ...kind, center: to, ...change }]
 }
 
+/**
+ * The CLI only cuts an end off where another object crosses it. It can lose that crossing by a rounding error when the
+ * other object was cut there too, or stop at an earlier one. So it gets a short line at the right place, which goes again.
+ */
+function cutUp({ handle_hex, ...cut }: Cut, target: EditTarget, id: string): Operation[] {
+  if (cut.op === 'delete') return [{ op: 'delete', ...named(target) }]
+  if (cut.op !== 'trim') return [{ ...cut, handle_hex }]
+  const [from, to] = cut.across
+  return [{ op: 'add', type: 'line', id, from, to }, { op: 'trim', handle_hex, against: [id], pick: cut.pick }, { op: 'delete', ref: id, etype: 'LINE' }]
+}
+
 /** What the CLI has to do for one of the chosen objects. */
 function forOne(action: EachAction, target: EditTarget, id: string): Operation[] {
   switch (action.op) {
@@ -33,6 +44,8 @@ function forOne(action: EachAction, target: EditTarget, id: string): Operation[]
     }
     case 'set':
       return [{ ...action, handle_hex: target.handle_hex }]
+    case 'cuts':
+      return action.cuts.filter((cut) => cut.handle_hex === target.handle_hex).flatMap((cut, i) => cutUp(cut, target, `${id}.${i}`))
     case 'mirror':
       return [{ ...action, handles: [target.handle_hex] }]
     case 'array': {
@@ -69,4 +82,4 @@ export function curveOperation(action: CurveAction, targets: EditTarget[]): Oper
   return TOGETHER.includes(action.op) ? { ...action, handles } : { ...action, handle_hex: handles[0] }
 }
 
-export const additions = ({ layer, shapes }: AddAction): Operation[] => shapes.map((shape) => ({ op: 'add', layer, ...shape }))
+export const additions = ({ shapes, ...common }: AddAction): Operation[] => shapes.map((shape) => ({ ...common, ...shape }))

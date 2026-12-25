@@ -1,7 +1,7 @@
-import type { ChangeTool, DrawTool } from './types.ts'
+import type { DrawTool, ScriptTool } from './types.ts'
 
 export type CommandId =
-  | DrawTool | ChangeTool | 'undo' | 'redo' | 'distance' | 'pan' | 'zoom' | 'note' | 'save' | 'open'
+  | DrawTool | ScriptTool | 'undo' | 'redo' | 'distance' | 'pan' | 'zoom' | 'note' | 'save' | 'open'
   | 'grid' | 'gridSnap' | 'ortho' | 'lineWeights' | 'properties' | 'textEdit' | 'help'
 
 /** AutoCAD's names, the short one first. NOTE is the only one that AutoCAD does not have. */
@@ -11,7 +11,16 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
   { id: 'rectangle', names: ['REC', 'RECTANG', 'RECTANGLE'] },
   { id: 'circle', names: ['C', 'CIRCLE'] },
   { id: 'arc', names: ['A', 'ARC'] },
+  { id: 'ellipse', names: ['EL', 'ELLIPSE'] },
+  { id: 'hatch', names: ['H', 'HATCH', 'BH', 'BHATCH'] },
   { id: 'text', names: ['DT', 'T', 'TEXT', 'DTEXT', 'MT', 'MTEXT'] },
+  { id: 'dimension', names: ['DIM'] },
+  { id: 'dimLinear', names: ['DLI', 'DIMLIN', 'DIMLINEAR'] },
+  { id: 'dimAligned', names: ['DAL', 'DIMALI', 'DIMALIGNED'] },
+  { id: 'dimRadius', names: ['DRA', 'DIMRAD', 'DIMRADIUS'] },
+  { id: 'dimDiameter', names: ['DDI', 'DIMDIA', 'DIMDIAMETER'] },
+  { id: 'dimAngular', names: ['DAN', 'DIMANG', 'DIMANGULAR'] },
+  { id: 'leader', names: ['LE', 'QLEADER', 'LEAD', 'LEADER', 'MLD', 'MLEADER'] },
   { id: 'move', names: ['M', 'MOVE'] },
   { id: 'copy', names: ['CO', 'CP', 'COPY'] },
   { id: 'rotate', names: ['RO', 'ROTATE'] },
@@ -44,7 +53,7 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
 ]
 
 /** Short names of AutoCAD commands that are not here, such as S for STRETCH. They must not start another command instead. */
-const OTHERS = new Set(['B', 'D', 'EXT', 'FI', 'G', 'GR', 'H', 'HE', 'LI', 'OP', 'PA', 'R', 'RE', 'S', 'UN'])
+const OTHERS = new Set(['B', 'D', 'EXT', 'FI', 'G', 'GR', 'HE', 'LI', 'OP', 'PA', 'R', 'RE', 'S', 'UN'])
 export const isOther = (typed: string) => OTHERS.has(typed.toUpperCase())
 
 /** What to type for a command, as short as it gets. */
