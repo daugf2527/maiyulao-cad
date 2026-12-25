@@ -1,11 +1,11 @@
 //! Unified staging, preflight, fidelity validation, and atomic publication gate for all
 //! native CAD writers (`health_annotate`, `drawing::create`, `drawing::edit`, `batch_frames`).
 mod conservation;
+mod default_styles;
 mod fidelity;
 mod preflight;
 mod r12_handles;
 pub(crate) mod references;
-mod default_styles;
 
 pub(crate) use conservation::{
     same_attributes, same_common, same_entity_geometry, same_review, same_spline_shape,

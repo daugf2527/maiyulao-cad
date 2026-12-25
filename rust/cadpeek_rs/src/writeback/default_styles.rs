@@ -63,7 +63,7 @@ fn default_styles(doc: &CadDocument, dictionary: Handle) -> Option<Vec<Handle>> 
     let unchanged = list.xdictionary_handle.is_none()
         && styles.iter().chain([&dictionary]).all(|h| !doc.object_xdata.contains_key(h))
         && styles.iter().all(|h| match doc.objects.get(h) {
-            Some(ObjectType::TableStyle(style)) => is_default_table_style(style),
+            Some(ObjectType::TableStyle(style)) => is_default_table_style(doc, style),
             Some(ObjectType::MultiLeaderStyle(style)) => is_default_multileader_style(doc, style),
             _ => false,
         });
@@ -75,13 +75,14 @@ fn default_styles(doc: &CadDocument, dictionary: Handle) -> Option<Vec<Handle>> 
     (unchanged && !doc.entities().any(used)).then_some(styles)
 }
 
-fn is_default_table_style(style: &TableStyle) -> bool {
+fn is_default_table_style(doc: &CadDocument, style: &TableStyle) -> bool {
     let mut default = TableStyle::standard();
     default.handle = style.handle;
     default.owner_handle = style.owner_handle;
-    // The text style of the source keeps its own handle; its name is still checked.
-    default.set_all_text_styles("Standard", style.data_row_style.text_style_handle);
-    *style == default
+    // The text style of the source keeps its own handle, the same one in all rows.
+    let text_style = style.data_row_style.text_style_handle;
+    default.set_all_text_styles("Standard", text_style);
+    *style == default && is_standard_text_style(doc, text_style)
 }
 
 fn is_default_multileader_style(doc: &CadDocument, style: &MultiLeaderStyle) -> bool {
@@ -89,12 +90,15 @@ fn is_default_multileader_style(doc: &CadDocument, style: &MultiLeaderStyle) -> 
     default.handle = style.handle;
     default.owner_handle = style.owner_handle;
     default.text_style_handle = style.text_style_handle;
-    *style == default
-        && doc
-            .text_styles
-            .iter()
-            .filter(|s| Some(s.handle) == style.text_style_handle)
-            .all(|s| s.name.eq_ignore_ascii_case("Standard"))
+    *style == default && is_standard_text_style(doc, style.text_style_handle)
+}
+
+/// Whether the text style with this handle, if there is one, is `Standard`.
+fn is_standard_text_style(doc: &CadDocument, handle: Option<Handle>) -> bool {
+    doc.text_styles
+        .iter()
+        .filter(|s| Some(s.handle) == handle)
+        .all(|s| s.name.eq_ignore_ascii_case("Standard"))
 }
 
 #[cfg(test)]
@@ -187,6 +191,21 @@ mod tests {
         s.text_style_handle = Some(text.handle);
         font.text_styles.add(text).expect("text style");
         assert_eq!(default_styles(&font, list), None);
+    }
+
+    /// The rows of a table style store the name of the text style as well as its handle.
+    #[test]
+    fn a_table_style_with_another_text_style_is_not_left_out() {
+        let mut doc = drawing();
+        let (list, style) = listed(&doc, "ACAD_TABLESTYLE");
+        assert_eq!(default_styles(&doc, list), Some(vec![style]));
+
+        let mut text = acadrust::TextStyle::new("Notes");
+        text.handle = doc.allocate_handle();
+        let Some(ObjectType::TableStyle(s)) = doc.objects.get_mut(&style) else { panic!() };
+        s.set_all_text_styles("Standard", Some(text.handle));
+        doc.text_styles.add(text).expect("text style");
+        assert_eq!(default_styles(&doc, list), None);
     }
 
     /// Drawings with only a header and entities, as many programs write them.
