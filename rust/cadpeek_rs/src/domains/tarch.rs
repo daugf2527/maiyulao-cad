@@ -23,6 +23,43 @@ pub use crate::protocol::{
     decode_single_tarch_dxf_entity, TarchDecodedEntity, TarchEntityKind,
 };
 
+pub(super) fn empty_tarch_entity(
+    dxf_name: impl Into<String>,
+    kind: TarchEntityKind,
+    decoded_from: &'static str,
+) -> TarchDecodedEntity {
+    TarchDecodedEntity {
+        handle: String::new(),
+        dxf_class: dxf_name.into(),
+        kind,
+        layer: String::new(),
+        has_proxy_graphics: false,
+        decoded_from,
+        experimental_heuristic: false,
+        start: None,
+        end: None,
+        center: None,
+        width: None,
+        height: None,
+        thickness: None,
+        rotation_deg: None,
+        label: None,
+        properties: Default::default(),
+        text_items: Vec::new(),
+        points: Vec::new(),
+        direction_rad: None,
+        dimline_offset: None,
+        measurements: Vec::new(),
+        measurement_labels: Vec::new(),
+        object_scale: None,
+        object_scale_source: None,
+        dimline_offset_unavailable_reason: None,
+        detail_polylines: Vec::new(),
+        extra_texts: Vec::new(),
+        dimension_run_unavailable_reason: None,
+    }
+}
+
 fn parse_f64_code(codes: &[(i32, String)], target: i32) -> Option<f64> {
     codes
         .iter()
@@ -88,12 +125,8 @@ pub fn decode_from_dxf_codes(
 
     Some(TarchDecodedEntity {
         handle,
-        dxf_class,
-        kind,
         layer,
         has_proxy_graphics,
-        decoded_from: "dxf_group_codes",
-        experimental_heuristic: false,
         start,
         end,
         center,
@@ -102,19 +135,7 @@ pub fn decode_from_dxf_codes(
         thickness,
         rotation_deg,
         label,
-        properties: std::collections::BTreeMap::new(),
-        text_items: Vec::new(),
-        points: Vec::new(),
-        direction_rad: None,
-        dimline_offset: None,
-        measurements: Vec::new(),
-        measurement_labels: Vec::new(),
-        object_scale: None,
-        object_scale_source: None,
-        dimline_offset_unavailable_reason: None,
-        detail_polylines: Vec::new(),
-        extra_texts: Vec::new(),
-        dimension_run_unavailable_reason: None,
+        ..empty_tarch_entity(dxf_class, kind, "dxf_group_codes")
     })
 }
 
@@ -746,34 +767,9 @@ fn dimension2_stream_entity(
     stream_start_bit: i64,
 ) -> TarchDecodedEntity {
     let mut entity = TarchDecodedEntity {
-        handle: String::new(),
-        dxf_class: dxf_name.to_string(),
-        kind,
-        layer: String::new(),
-        has_proxy_graphics: false,
-        decoded_from: "tch_binary_stream_dimension2",
-        experimental_heuristic: false,
-        start: None,
-        end: None,
-        center: None,
-        width: None,
-        height: None,
-        thickness: None,
-        rotation_deg: None,
-        label: None,
         properties: payload.properties.clone(),
         text_items: payload.text_items.clone(),
-        points: Vec::new(),
-        direction_rad: None,
-        dimline_offset: None,
-        measurements: Vec::new(),
-        measurement_labels: Vec::new(),
-        object_scale: None,
-        object_scale_source: None,
-        dimline_offset_unavailable_reason: None,
-        detail_polylines: Vec::new(),
-        extra_texts: Vec::new(),
-        dimension_run_unavailable_reason: None,
+        ..empty_tarch_entity(dxf_name, kind, "tch_binary_stream_dimension2")
     };
     match crate::domains::tarch_binary::extract_dimension2_run_stream(raw, stream_start_bit) {
         Ok(run) => {
@@ -857,34 +853,13 @@ fn decode_binary_dimension2(ctx: &BinaryDecodeCtx<'_>) -> Option<TarchDecodedEnt
     }
     let run = crate::domains::tarch_binary::extract_dimension2_run_inline(ctx.raw)?;
     Some(TarchDecodedEntity {
-        handle: String::new(),
-        dxf_class: ctx.dxf_name.to_string(),
-        kind: ctx.kind,
-        layer: String::new(),
-        has_proxy_graphics: false,
-        decoded_from: "tch_binary_inline_dimension2",
-        experimental_heuristic: false,
         start: Some(run.anchor),
-        end: None,
         center: Some(run.anchor),
-        width: None,
-        height: None,
-        thickness: None,
-        rotation_deg: None,
-        label: None,
         properties: ctx.payload.properties.clone(),
-        text_items: Vec::new(),
-        points: Vec::new(),
         direction_rad: Some(run.direction),
         dimline_offset: Some(run.dimline_offset),
         measurements: run.segments,
-        measurement_labels: Vec::new(),
-        object_scale: None,
-        object_scale_source: None,
-        dimline_offset_unavailable_reason: None,
-        detail_polylines: Vec::new(),
-        extra_texts: Vec::new(),
-        dimension_run_unavailable_reason: None,
+        ..empty_tarch_entity(ctx.dxf_name, ctx.kind, "tch_binary_inline_dimension2")
     })
 }
 
@@ -1254,34 +1229,18 @@ fn decode_binary_tarch_fields_with_stream(
         }
     }
     Some(TarchDecodedEntity {
-        handle: String::new(),
-        dxf_class: dxf_name.to_string(),
-        kind,
-        layer: String::new(),
-        has_proxy_graphics: false,
-        decoded_from: "dwg_binary_payload",
         experimental_heuristic: anchor.first.is_some(),
         start,
         end,
         center,
-        width: None,
         height: anchor.height,
-        thickness: None,
-        rotation_deg: None,
         label: anchor.label,
         properties,
         text_items: payload.text_items,
         points: polyline,
-        direction_rad: None,
-        dimline_offset: None,
-        measurements: Vec::new(),
-        measurement_labels: Vec::new(),
         object_scale: anchor.object_scale,
         object_scale_source: anchor.object_scale_source.map(str::to_string),
-        dimline_offset_unavailable_reason: None,
-        detail_polylines: Vec::new(),
-        extra_texts: Vec::new(),
-        dimension_run_unavailable_reason: None,
+        ..empty_tarch_entity(dxf_name, kind, "dwg_binary_payload")
     })
 }
 
@@ -1396,33 +1355,10 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                 if clean_label.is_some() {
                     entities.push(TarchDecodedEntity {
                         handle,
-                        dxf_class: class_name.to_string(),
-                        kind,
                         layer,
                         has_proxy_graphics: has_gfx,
-                        decoded_from: "dwg_proxy_text_payload",
-                        experimental_heuristic: false,
-                        start: None,
-                        end: None,
-                        center: None,
-                        width: None,
-                        height: None,
-                        thickness: None,
-                        rotation_deg: None,
                         label: clean_label,
-                        properties: Default::default(),
-                        text_items: Vec::new(),
-                        points: Vec::new(),
-                        direction_rad: None,
-                        dimline_offset: None,
-                        measurements: Vec::new(),
-                        measurement_labels: Vec::new(),
-                        object_scale: None,
-                        object_scale_source: None,
-                        dimline_offset_unavailable_reason: None,
-                        detail_polylines: Vec::new(),
-                        extra_texts: Vec::new(),
-                        dimension_run_unavailable_reason: None,
+                        ..empty_tarch_entity(class_name, kind, "dwg_proxy_text_payload")
                     });
                 }
                 let _ = &p.payload;
@@ -3397,33 +3333,8 @@ mod renderable_tests {
     fn sample_entity(dxf_class: &str, kind: TarchEntityKind) -> TarchDecodedEntity {
         TarchDecodedEntity {
             handle: "10".to_string(),
-            dxf_class: dxf_class.to_string(),
-            kind,
             layer: "0".to_string(),
-            has_proxy_graphics: false,
-            decoded_from: "test",
-            experimental_heuristic: false,
-            start: None,
-            end: None,
-            center: None,
-            width: None,
-            height: None,
-            thickness: None,
-            rotation_deg: None,
-            label: None,
-            properties: std::collections::BTreeMap::new(),
-            text_items: Vec::new(),
-            points: Vec::new(),
-            direction_rad: None,
-            dimline_offset: None,
-            measurements: Vec::new(),
-            measurement_labels: Vec::new(),
-            object_scale: None,
-            object_scale_source: None,
-            dimline_offset_unavailable_reason: None,
-            detail_polylines: Vec::new(),
-            extra_texts: Vec::new(),
-            dimension_run_unavailable_reason: None,
+            ..empty_tarch_entity(dxf_class, kind, "test")
         }
     }
 
@@ -3610,33 +3521,8 @@ mod renderable_tests {
         let base = |cls: &str, kind: TarchEntityKind| -> TarchDecodedEntity {
             TarchDecodedEntity {
                 handle: "1".to_string(),
-                dxf_class: cls.to_string(),
-                kind,
                 layer: "0".to_string(),
-                has_proxy_graphics: false,
-                decoded_from: "test",
-                experimental_heuristic: false,
-                start: None,
-                end: None,
-                center: None,
-                width: None,
-                height: None,
-                thickness: None,
-                rotation_deg: None,
-                label: None,
-                properties: Default::default(),
-                text_items: Vec::new(),
-                points: Vec::new(),
-                direction_rad: None,
-                dimline_offset: None,
-                measurements: Vec::new(),
-                measurement_labels: Vec::new(),
-                object_scale: None,
-                object_scale_source: None,
-                dimline_offset_unavailable_reason: None,
-                detail_polylines: Vec::new(),
-                extra_texts: Vec::new(),
-                dimension_run_unavailable_reason: None,
+                ..empty_tarch_entity(cls, kind, "test")
             }
         };
 
@@ -3895,36 +3781,7 @@ mod enabler_tests {
     }
 
     fn empty_decoded_for_test(dxf_class: &str, kind: TarchEntityKind) -> TarchDecodedEntity {
-        TarchDecodedEntity {
-            handle: String::new(),
-            dxf_class: dxf_class.to_string(),
-            kind,
-            layer: String::new(),
-            has_proxy_graphics: false,
-            start: None,
-            end: None,
-            center: None,
-            width: None,
-            height: None,
-            thickness: None,
-            rotation_deg: None,
-            label: None,
-            points: Vec::new(),
-            direction_rad: None,
-            dimline_offset: None,
-            measurements: Vec::new(),
-            measurement_labels: Vec::new(),
-            dimline_offset_unavailable_reason: None,
-            dimension_run_unavailable_reason: None,
-            detail_polylines: Vec::new(),
-            extra_texts: Vec::new(),
-            object_scale: None,
-            object_scale_source: None,
-            text_items: Vec::new(),
-            properties: std::collections::BTreeMap::new(),
-            decoded_from: "test",
-            experimental_heuristic: false,
-        }
+        empty_tarch_entity(dxf_class, kind, "test")
     }
 }
 

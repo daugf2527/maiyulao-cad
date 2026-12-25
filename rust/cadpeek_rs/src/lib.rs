@@ -189,6 +189,8 @@ pub mod scene_ir {
     mod mixed_gap_tests;
     #[cfg(test)]
     mod cross_layer_tests;
+    #[cfg(test)]
+    pub(crate) use cross_layer_tests::add_xclip_to_insert;
 }
 
 /// Custom-object protocol facade preserving lazy domain-hook registration for direct callers.
