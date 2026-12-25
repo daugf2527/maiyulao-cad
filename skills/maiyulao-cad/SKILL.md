@@ -1,9 +1,9 @@
 ---
 name: maiyulao-cad
-description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v12.4.0 (zero AutoCAD/ODA/Python required).
+description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v12.5.0 (zero AutoCAD/ODA/Python required).
 ---
 
-# `maiyulao-cad` v12.4.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
+# `maiyulao-cad` v12.5.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
 
 > **Unified `CanonicalScene` / `RichSceneIR` Architecture + Default JS/TS Compiler MCP (`cad_eval`) + 7 Orthogonal CLI Primitives**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf` / `.dst` / `.dws` / `.dwt`) with in-process JS/TS execution (zero Node.js), `ezpz` 2D constraint solver (`cad.sketch()`), `petgraph` parametric dependency graph (`cad.ir()`), `i_overlay` polygon offset/booleans, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI / Standards** vertical semantic packs.
 
