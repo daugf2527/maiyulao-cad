@@ -100,12 +100,13 @@ export function PointInput(props: Props) {
     if (found) return { at: found.at, snap: found, guides: [], jumps: true }
     const onGrid = aids.has('gridSnap')
     const free = onGrid ? toGrid(at, gridStep(worldPerPixel(sheet, view))) : at
-    const straight = aids.has('ortho') && from ? straighten(from, free) : null
+    const line = drawn?.boxed ? null : from
+    const straight = aids.has('ortho') && line ? straighten(line, free) : null
     const guides = [
-      ...(from && aids.has('polar') && !straight ? [polarGuide(from, at, polarStep)] : []),
+      ...(line && aids.has('polar') && !straight ? [polarGuide(line, at, polarStep)] : []),
       ...(aids.has('track') ? remembered.flatMap((p) => [{ from: p, angle: 0 }, { from: p, angle: Math.PI / 2 }]) : []),
     ]
-    const fixed = straight && from ? { from, angle: straight.y === from.y ? 0 : Math.PI / 2 } : undefined
+    const fixed = straight && line ? { from: line, angle: straight.y === line.y ? 0 : Math.PI / 2 } : undefined
     const held = guides.length > 0 ? track(guides, fixed ? free : at, reach, fixed) : null
     if (held && held.guides.length > 0) return { ...held, snap: null, jumps: false }
     return { at: straight ?? free, snap: null, guides: [], jumps: onGrid && !straight }

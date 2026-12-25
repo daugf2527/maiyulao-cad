@@ -286,6 +286,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     dimDiameter: startSize('dimDiameter'),
     dimAngular: startSize('dimAngular'),
     leader: start('leader'),
+    mtext: start('mtext'),
     move: start('move'),
     copy: start('copy'),
     rotate: start('rotate'),
@@ -479,7 +480,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   pending={editing.pending}
                   paint={({ layer: on, color = BY_LAYER.color }) => colorOf({ ...newLook.look, layer: on, color })}
                   dimStyles={properties.dimStyles}
-                  writing={command.writing && { ...command.writing, color: newColor }}
+                  writing={command.writing && { ...command.writing, color: newColor, onRefused: (why) => notify(t.edit.refused[why], { bad: true }) }}
                   points={{
                     from: command.from,
                     typed: line.typed,
@@ -493,7 +494,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                           preview: command.drawn,
                           color: newColor,
                           ruler: command.ruler,
-                          boxed: command.tool === 'rectangle',
+                          boxed: command.boxed,
                         }
                       : undefined,
                     inside: command.inside,

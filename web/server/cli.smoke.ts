@@ -125,6 +125,21 @@ test('a pattern has the lines it should have, and a corner is trimmed', { timeou
   assert.ok(rest.every(({ bbox }) => Math.abs(bbox[2] - meet[0]!) < 0.01))
 })
 
+test('a text with several lines is still there after saving and opening again', { timeout: 60_000 }, async () => {
+  const doc = await open('title_block-iso.dwg')
+  const value = 'First {line}\n第二行 \\P\n\n2^16 50%'
+  const shapes = [{ type: 'mtext', at: [1000, 0], value, height: 5, width: 200 }]
+  const made = (await (await post(`/docs/${doc.id}/edit`, { action: { op: 'add', layer: '0', color: 1, shapes }, targets: [] })).json()) as EditResult
+  const saved = await (await post(`/docs/${made.doc.id}/export`, { kind: 'drawing', layout: 'Model', notes: [], includeAudit: false })).arrayBuffer()
+  const again = (await (await ask('/docs?name=again.dwg', { method: 'POST', body: saved })).json()) as Doc
+  const { entities } = await get<{ entities: Entity[] }>(`/docs/${again.id}/at?layout=Model&bbox=900,-100,1300,200&many=1`)
+  assert.deepEqual(entities.map(({ etype }) => etype), ['MTEXT'])
+  // `query` leaves the empty line out, but the file has it.
+  assert.equal(entities[0]!.text, value.replace('\n\n', '\n'))
+  const { own } = await get<Properties>(`/docs/${again.id}/properties`)
+  assert.equal(own[entities[0]!.handle_hex]?.text, value)
+})
+
 test('every drawing is deleted when the program is stopped', { timeout: 20_000, skip: process.platform === 'win32' && 'Windows has no SIGTERM' }, async () => {
   assert.ok(readdirSync(temp).some((name) => name.startsWith('maiyulao-web-')))
   // Several commands are in the middle of their work, and would write into the folder again.

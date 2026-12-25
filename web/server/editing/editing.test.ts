@@ -134,6 +134,7 @@ test('every kind of new object gets through with only its own fields', () => {
     { ...fill, pattern: 'SOLID' },
     { ...fill, pattern: 'ANSI31', pattern_scale: 2, pattern_angle: 45 },
     { type: 'leader', points: [[0, 0], [5, 5]], style: 'Standard' },
+    { type: 'mtext', at: [0, 0], value: '一\n{b} \\P', height: 1, width: 0 },
     { type: 'text', at: [0, 0], value: 'x', height: 1, rotation_deg: 0, justify: 'MC' },
   ]) assert.deepEqual(add({ ...shape, extra: 1 }).shapes, [shape])
   assert.deepEqual(add({ ...fill, pattern: 'SOLID', pattern_scale: 3 }).shapes, [{ ...fill, pattern: 'SOLID' }])
@@ -145,6 +146,10 @@ test('every kind of new object gets through with only its own fields', () => {
     { ...fill, pattern: 'ANSI31' },
     { ...fill, pattern: 'SOLID', hole_bulges: [] },
     { type: 'leader', points: [[0, 0]], style: 'Standard' },
+    { type: 'mtext', at: [0, 0], value: ' \n', height: 1, width: 5 },
+    { type: 'mtext', at: [0, 0], value: 'a\tb', height: 1, width: 5 },
+    { type: 'mtext', at: [0, 0], value: 'x', height: 1, width: -1 },
+    { type: 'mtext', at: [0, 0], value: 'x'.repeat(16_385), height: 1, width: 5 },
     { type: 'text', at: [0, 0], value: 'x', height: 1, rotation_deg: 0, justify: 'UP' },
   ]) assert.throws(() => add(bad), CliError, JSON.stringify(bad))
 })
