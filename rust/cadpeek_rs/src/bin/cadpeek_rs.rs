@@ -4145,13 +4145,23 @@ fn run() -> Result<(), CadError> {
                     )?;
                 }
                 RenderRoute::ExportCad => {
-                    let out_is_pdf = Path::new(req.out)
+                    let out_path = Path::new(req.out);
+                    let ext_is_pdf = out_path
                         .extension()
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("pdf"))
                         .unwrap_or(false);
+                    let fmt_is_pdf = req
+                        .format
+                        .is_some_and(|f| f.eq_ignore_ascii_case("pdf"));
+                    let out_is_pdf = ext_is_pdf || fmt_is_pdf;
+                    let pdf_target = if out_is_pdf && !ext_is_pdf && out_path.is_dir() {
+                        Some(out_path.join("frames.pdf").to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
                     let exp_dir = (req.split_frames && !out_is_pdf).then_some(req.out);
-                    let exp_pdf = out_is_pdf.then_some(req.out);
+                    let exp_pdf = out_is_pdf.then_some(pdf_target.as_deref().unwrap_or(req.out));
                     let res = export_frames_unified_with_cad_rs(
                         req.file,
                         req.layout,
