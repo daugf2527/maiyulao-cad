@@ -32,7 +32,7 @@ pub(crate) use context::{resolve_primary_style_font, DocViewContext, Rotation2D}
 use context::ExtractionAccum;
 use diagnostics::{collect_inspect_diagnostics, DiagnosticsInput};
 use layout_analysis::{
-    analyze_layout_semantics, apply_wipeout_and_xref_texts, LayoutAnalysisInput,
+    analyze_layout_semantics, apply_wipeout_and_xref_texts, LayoutAnalysisInput, LayoutFieldNeeds,
 };
 use scene_ir::SceneMat2D;
 
@@ -217,6 +217,7 @@ pub fn inspect_doc_rs_with_aliases(
             retain_rows: true,
             discover_paper: true,
             tb_aliases,
+            field_needs: LayoutFieldNeeds::ALL,
         },
     )
 }
@@ -306,6 +307,29 @@ fn inspect_and_detect_frames(
     let rows = opts.include_entities && wants("entity_rows");
     let discover_paper =
         opts.single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
+    let need_callouts = wants("callout_clusters");
+    let need_degraded = wants("degraded") || wants("degraded_reasons");
+    let need_notes =
+        wants("design_notes") || need_callouts || wants("calibrated_scale") || need_degraded;
+    let need_title_block = wants("title_block") || need_notes;
+    let need_ole = wants("ole_tables") || need_notes || need_degraded;
+    let need_grid_tables = wants("grid_tables")
+        || wants("grid_tables_total")
+        || wants("grid_tables_truncated")
+        || wants("grid_tables_skipped_reason")
+        || wants("diagonal_headers")
+        || wants("stitched_tables")
+        || need_title_block
+        || need_degraded;
+    let field_needs = LayoutFieldNeeds {
+        text_rows: wants("text_rows"),
+        vertical_labels: wants("vertical_labels"),
+        grid_tables: need_grid_tables,
+        title_block: need_title_block,
+        design_notes: need_notes,
+        callout_clusters: need_callouts,
+        ole_tables: need_ole,
+    };
     let mut res = inspect_with_rows(
         file,
         &cached.doc,
@@ -317,6 +341,7 @@ fn inspect_and_detect_frames(
             retain_rows: rows || frames,
             discover_paper,
             tb_aliases: opts.tb_aliases,
+            field_needs,
         },
     )?;
     let detected = if frames && res.visible_entities > 0 {
@@ -356,6 +381,7 @@ struct InspectRunOptions<'a> {
     retain_rows: bool,
     discover_paper: bool,
     tb_aliases: Option<Arc<cad_protocol::TitleBlockAliasMap>>,
+    field_needs: LayoutFieldNeeds,
 }
 
 /// Thin delegation to [`SceneMat2D::apply`] (zero hand-rolled affine math).
@@ -618,6 +644,7 @@ fn inspect_with_rows_inner(
     let wipeout_xref = apply_wipeout_and_xref_texts(
         &ctx,
         &layout_analysis::WipeoutXrefOpts {
+            path_str,
             host: &host,
             raw_layout: &raw_layout,
             auto_rotate: opts.auto_rotate,
@@ -688,6 +715,7 @@ fn inspect_with_rows_inner(
             dedup_texts: &dedup_texts,
             native_tables: &accum.native_tables,
             bbox: bbox.as_ref(),
+            field_needs: opts.field_needs,
         },
     )?;
 

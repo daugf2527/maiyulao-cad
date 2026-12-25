@@ -385,9 +385,7 @@ pub(crate) fn extract_grid_tables_rs(
     let raw_sheet_area = raw_sheet_w * raw_sheet_h;
     lens.sort_by(|a, b| a.total_cmp(b));
     let p10_len = lens[lens.len() / 10];
-    let max_snap = (raw_sheet_w.max(raw_sheet_h) * 0.002)
-        .max(med_th * 0.6)
-        .max(geom_eps);
+    let max_snap = if med_th > geom_eps { med_th * 0.6 } else { raw_sheet_w.max(raw_sheet_h) * 0.002 }.max(geom_eps);
     let snap_tol = (p10_len * 0.025).clamp(geom_eps, max_snap);
 
     // Connected components of orthogonal segments via R*-tree, strictly isolated per top-level
@@ -461,7 +459,8 @@ pub(crate) fn extract_grid_tables_rs(
         if texts_in < 2 {
             continue;
         }
-        let comp_snap = clamp_with_cap(comp_span * 0.0025, snap_tol, (med_th * 0.8).max(comp_span * 0.01), geom_eps);
+        let comp_cap = if med_th > geom_eps { med_th * 0.8 } else { comp_span * 0.0025 };
+        let comp_snap = clamp_with_cap(comp_span * 0.0025, snap_tol, comp_cap, geom_eps);
         let cycles = crate::scene_ir::extract_cycles_from_point_segments(&comp_segs, comp_snap);
         for poly in cycles {
             let area = crate::scene_ir::contour_signed_area(&poly).abs();
