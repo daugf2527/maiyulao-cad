@@ -251,7 +251,7 @@ fn emit_curve_js(
     layer: &str,
     code: &mut String,
 ) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + &fmt_lineweight_opt(e.common().line_weight);
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
     let layer_opt = format!("{{ layer: {}{color_opt} }}", js_str(layer));
     match e {
         EntityType::Line(l) => {
@@ -417,7 +417,7 @@ fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
 }
 
 fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + &fmt_lineweight_opt(e.common().line_weight);
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
     match e {
         EntityType::Text(t) => {
             let (x, y) = crate::text_anchor_ocs(t);
