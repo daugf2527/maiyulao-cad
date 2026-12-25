@@ -144,6 +144,7 @@ impl Plot {
             cos_a: 1.,
             sin_a: 0.,
             lineweights: l.plot_flags.print_lineweights,
+            to_scale: true,
         })
     }
 

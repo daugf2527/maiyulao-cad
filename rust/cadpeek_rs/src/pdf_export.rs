@@ -47,6 +47,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod layers;
+mod page_points;
 mod plot;
 mod publication;
 use layers::Layers;
@@ -124,6 +125,7 @@ fn summary_pdf_bbox(pages: &[PdfPageInfo]) -> Option<[f64; 4]> {
 #[derive(Clone, Copy)]
 struct PdfViewport {
     lineweights: bool,
+    to_scale: bool,
     xmin: f64,
     ymin: f64,
     scale: f64,
@@ -163,6 +165,7 @@ impl PdfViewport {
         let rad = -ucs_deg.to_radians();
         Self {
             lineweights: false,
+            to_scale: false,
             xmin: bbox.0 - (eff_pad_x - pad) / scale,
             ymin: bbox.1 - (eff_pad_y - pad) / scale,
             scale,
@@ -841,12 +844,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
                 .filter(|&(x, y)| x.is_finite() && y.is_finite())
                 .collect();
+            let points = self.vp.stroke_points(&raw);
             let mut pb = PathBuilder::new();
             crate::render::for_each_clipped_run(&raw, chunk_closed, clip_rect, |run, keep_closed| {
-                pb.move_to(run[0].0 as f32, run[0].1 as f32);
-                for &(px, py) in &run[1..] {
-                    pb.line_to(px as f32, py as f32);
-                }
+                points.add(&mut pb, run);
                 if keep_closed {
                     pb.close();
                 }
@@ -1085,10 +1086,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             if clipped.len() < 3 {
                                 continue;
                             }
-                            bpb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
-                            for &(px, py) in &clipped[1..] {
-                                bpb.line_to(px as f32, py as f32);
-                            }
+                            self.vp.fill_points(&clipped).add(&mut bpb, &clipped);
                             bpb.close();
                             any_b = true;
                         }
@@ -1197,23 +1195,23 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             pushed_hatch_clip = true;
                         }
                         for chunk in segments.chunks(4096) {
-                            let mut pb = PathBuilder::new();
-                            let mut any = false;
+                            let mut ends = Vec::with_capacity(chunk.len() * 2);
                             for &(a, b) in chunk {
                                 let p0 = self.vp.world_to_pt_f64(a[0], a[1]);
                                 let p1 = self.vp.world_to_pt_f64(b[0], b[1]);
                                 if let Some((c0, c1)) =
                                     crate::render::clip_segment_f64(p0, p1, clip_rect)
                                 {
-                                    pb.move_to(c0.0 as f32, c0.1 as f32);
-                                    pb.line_to(c1.0 as f32, c1.1 as f32);
-                                    any = true;
+                                    ends.extend([c0, c1]);
                                 }
                             }
-                            if any {
-                                if let Some(path) = pb.finish() {
-                                    self.stroke_path(&path, rgb_col, w, alpha_f, dash.clone());
-                                }
+                            let points = self.vp.stroke_points(&ends);
+                            let mut pb = PathBuilder::new();
+                            for segment in ends.chunks_exact(2) {
+                                points.add(&mut pb, segment);
+                            }
+                            if let Some(path) = pb.finish() {
+                                self.stroke_path(&path, rgb_col, w, alpha_f, dash.clone());
                             }
                         }
                         if pushed_hatch_clip {
@@ -1259,22 +1257,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         if clipped.len() < 3 {
                             continue;
                         }
-                        let x0 = clipped[0].0 as f32;
-                        let y0 = clipped[0].1 as f32;
-                        gx0 = gx0.min(x0);
-                        gy0 = gy0.min(y0);
-                        gx1 = gx1.max(x0);
-                        gy1 = gy1.max(y0);
-                        pb.move_to(x0, y0);
-                        for &(px, py) in &clipped[1..] {
-                            let fx = px as f32;
-                            let fy = py as f32;
-                            gx0 = gx0.min(fx);
-                            gy0 = gy0.min(fy);
-                            gx1 = gx1.max(fx);
-                            gy1 = gy1.max(fy);
-                            pb.line_to(fx, fy);
+                        for &(px, py) in clipped.iter() {
+                            gx0 = gx0.min(px as f32);
+                            gy0 = gy0.min(py as f32);
+                            gx1 = gx1.max(px as f32);
+                            gy1 = gy1.max(py as f32);
                         }
+                        self.vp.fill_points(&clipped).add(&mut pb, &clipped);
                         pb.close();
                         any = true;
                     }
@@ -2334,6 +2323,41 @@ mod tests {
 
         let _ = fs::remove_file(&dxf_p);
         let _ = fs::remove_file(&pdf_p);
+    }
+
+    #[test]
+    fn test_pdf_lines_have_three_decimals_and_tiny_ones_are_still_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dxf_p, pdf_p) = (dir.path().join("lines.dxf"), dir.path().join("lines.pdf"));
+        let mut doc = CadDocument::new();
+        for [x0, y0, x1, y1] in [
+            [0.0, 0.0, 1_000_000.0, 333_333.3],
+            [123_456.7, 100_000.0, 876_543.2, 690_000.1],
+            // About 0.0003 pt long on the page.
+            [500_000.0, 300_000.0, 500_000.3, 300_000.2],
+        ] {
+            let line = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        DxfWriter::new(&doc).write_to_file(&dxf_p).unwrap();
+        let (src, dst) = (dxf_p.to_str().unwrap(), pdf_p.to_str().unwrap());
+        export_pdf_impl(src, dst, "Model", false, "light", None, None, None, false).unwrap();
+
+        let parsed = lopdf::Document::load(&pdf_p).unwrap();
+        let content = parsed.get_and_decode_page_content(parsed.get_pages()[&1]).unwrap();
+        let (mut strokes, mut points) = (Vec::new(), Vec::new());
+        for op in &content.operations {
+            match op.operator.as_str() {
+                "m" | "l" => points.push([0, 1].map(|i| op.operands[i].as_float().unwrap())),
+                "S" => strokes.push(std::mem::take(&mut points)),
+                "f" => points.clear(),
+                _ => {}
+            }
+        }
+        assert_eq!(strokes.len(), 3, "{strokes:?}");
+        let decimals = |v: &f32| v.to_string().split_once('.').map_or(0, |(_, d)| d.len());
+        assert!(strokes[..2].iter().flatten().flatten().all(|v| decimals(v) <= 3), "{strokes:?}");
+        assert_ne!(strokes[2][0], strokes[2][1], "the tiny line has no length left");
     }
 
     #[test]
