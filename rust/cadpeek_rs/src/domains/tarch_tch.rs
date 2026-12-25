@@ -39,6 +39,8 @@ const RADIUS_CIRCLE_OFFSET: i64 = 168;
 const RADIUS_STRINGS_AFTER_BLOCK: usize = 2;
 const DIM2_ANCHOR_OFFSET: i64 = 110;
 const DIM2_SKIPPED_STRINGS: usize = 9;
+const DIM2_LABEL_PAPER_HEIGHT_MM: f64 = 3.0;
+const DIM2_MAX_STREAM_SEGMENTS: i64 = 256;
 const MOUNTROOF_SKIPPED_STRINGS: usize = 15;
 const MOUNTROOF_POSITION_OFFSET: i64 = 66;
 const DRAWINGINDEX_CENTER_BITS: i64 = 128;
@@ -1394,12 +1396,96 @@ fn decode_0c13_hvacduct(
     None
 }
 
+struct Tch0c13Dim2Run {
+    direction: f64,
+    dimline_offset: f64,
+    object_scale: f64,
+    segments: Vec<f64>,
+}
+
+fn read_0c13_dim2_int(r: &mut TchBitReader<'_>, end: i64, key: (u32, u8)) -> Option<i64> {
+    if r.position >= end {
+        return None;
+    }
+    let raw = r.read_utf16_string_strict()?;
+    let v = parse_0c13_number_keyed(&raw, key)?;
+    let rounded = v.round();
+    if !v.is_finite()
+        || (v - rounded).abs() > 1e-6
+        || rounded < i64::MIN as f64
+        || rounded > i64::MAX as f64
+    {
+        return None;
+    }
+    Some(rounded as i64)
+}
+
+fn read_0c13_dim2_num(r: &mut TchBitReader<'_>, end: i64, key: (u32, u8)) -> Option<f64> {
+    if r.position >= end {
+        return None;
+    }
+    let raw = r.read_utf16_string_strict()?;
+    parse_0c13_number_keyed(&raw, key)
+}
+
+fn read_0c13_dim2_stream(
+    raw: &[u8],
+    stream: (i64, i64),
+    key: (u32, u8),
+) -> Option<Tch0c13Dim2Run> {
+    let mut r = TchBitReader::new(raw, stream.0);
+    let end = stream.1;
+    let _guid = (r.position < end).then(|| r.read_utf16_string_strict())??;
+    let object_scale = read_0c13_dim2_num(&mut r, end, key).filter(|v| finite_pos(*v))?;
+    let _ = (r.position < end).then(|| r.read_utf16_string_strict())??;
+    let _ = (r.position < end).then(|| r.read_utf16_string_strict())??;
+    let mut found_end = false;
+    for _ in 0..MAX_PROPERTY_ENTRIES {
+        if r.position >= end {
+            return None;
+        }
+        if r.read_utf16_string_strict()? == BLOCK_END_MARKER {
+            found_end = true;
+            break;
+        }
+    }
+    if !found_end || r.position >= end || !r.read_utf16_string_strict()?.starts_with('{') {
+        return None;
+    }
+    if read_0c13_dim2_int(&mut r, end, key)? != 0 {
+        return None;
+    }
+    let direction = read_0c13_dim2_num(&mut r, end, key).filter(|v| v.is_finite())?;
+    let off_paper = read_0c13_dim2_num(&mut r, end, key).filter(|v| v.is_finite())?;
+    let dimline_offset = off_paper * object_scale;
+    if !dimline_offset.is_finite() {
+        return None;
+    }
+    let n_seg = read_0c13_dim2_int(&mut r, end, key)?;
+    if !(1..=DIM2_MAX_STREAM_SEGMENTS).contains(&n_seg) {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(n_seg as usize);
+    for _ in 0..n_seg {
+        let seg = read_0c13_dim2_num(&mut r, end, key).filter(|v| finite_pos(*v))?;
+        segments.push(seg);
+    }
+    Some(Tch0c13Dim2Run {
+        direction,
+        dimline_offset,
+        object_scale,
+        segments,
+    })
+}
+
 fn decode_0c13_dimension2(
     dxf_name: &str,
     raw: &[u8],
-    stream_start: i64,
+    stream: (i64, i64),
     ps: i64,
+    key: (u32, u8),
 ) -> Option<TarchDecodedEntity> {
+    let stream_start = stream.0;
     let mut pos = ps.checked_add(18)?;
     let limit = stream_start.checked_sub(16)?;
     while pos <= limit {
@@ -1415,6 +1501,15 @@ fn decode_0c13_dimension2(
                     let mut dec = empty_decoded(dxf_name, TarchEntityKind::Dimension, "tch_0c13_dimension2");
                     dec.center = Some([x, y]);
                     dec.start = Some([x, y]);
+                    if let Some(run) = read_0c13_dim2_stream(raw, stream, key) {
+                        dec.direction_rad = Some(run.direction);
+                        dec.dimline_offset = Some(run.dimline_offset);
+                        dec.object_scale = Some(run.object_scale);
+                        dec.object_scale_source = Some("stream_object_scale".to_string());
+                        dec.height = Some(DIM2_LABEL_PAPER_HEIGHT_MM * run.object_scale)
+                            .filter(|h| finite_pos(*h));
+                        dec.measurements = run.segments;
+                    }
                     dec.properties = read_stream_properties(raw, stream_start);
                     return Some(dec);
                 }
@@ -1881,7 +1976,7 @@ fn decode_0c13_ext_class(
             Some(dec)
         }
         "TCH_DBHVACDUCT" => decode_0c13_hvacduct(dxf_name, raw, stream_start, ps),
-        "TCH_DIMENSION2" => decode_0c13_dimension2(dxf_name, raw, stream_start, ps),
+        "TCH_DIMENSION2" => decode_0c13_dimension2(dxf_name, raw, stream, ps, key),
         "TCH_MULTILEADER" => decode_0c13_multileader(dxf_name, raw, stream_start, ps),
         _ => None,
     }
@@ -3021,5 +3116,84 @@ mod tests {
         let bad = decode_entity_with_stream("TCH_SHEET", &bad_raw, Some(0), Some((bss, bend)))
             .expect("falls back to anchor-only tch_0c13_sheet");
         assert_eq!(bad.decoded_from, "tch_0c13_sheet");
+    }
+
+    #[test]
+    fn t20_0c13_dimension2_decodes_full_chain_and_degrades_on_invalid_stream() {
+        let enc_0c13 = |s: &str| -> String {
+            let bytes = s.as_bytes();
+            let mut full = Vec::with_capacity(bytes.len() + 2);
+            full.extend_from_slice(b"12");
+            full.push(bytes[0]);
+            full.push(b'7');
+            full.extend_from_slice(&bytes[1..]);
+            let mut out = String::with_capacity(full.len() * 2);
+            for b in full {
+                out.push(char::from_u32(u32::from(b / 26) + 0xda).expect("hi"));
+                out.push(char::from_u32(u32::from(b % 26) + 0xda).expect("lo"));
+            }
+            out
+        };
+        let build = |scale: &str, kind: &str, seg0: &str, include_end: bool| {
+            let mut bw = BW(Vec::new());
+            bw.push_bits(T20_0C13_TAG, 16);
+            bw.push_bits(0, 2);
+            bw.push_bits(0x0213, 16);
+            bw.push_bd(-347_577.54);
+            bw.push_bd(0.0);
+            bw.push_bd(6_486_485.64);
+            let ss = bw.0.len() as i64;
+            bw.push_utf16(crate::domains::tarch_binary::T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13(scale));
+            bw.push_utf16(&enc_0c13("0.0"));
+            bw.push_utf16(&enc_0c13("0"));
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            if include_end {
+                bw.push_utf16(BLOCK_END_MARKER);
+            }
+            bw.push_utf16("{2143F26C-50DE-40D1-8DC1-33A8F24F5E74}");
+            bw.push_utf16(&enc_0c13(kind));
+            bw.push_utf16(&enc_0c13("4.71238898038469"));
+            bw.push_utf16(&enc_0c13("-5.254"));
+            bw.push_utf16(&enc_0c13("3"));
+            for s in [seg0, "160.0", "3240.0"] {
+                bw.push_utf16(&enc_0c13(s));
+            }
+            bw.push_utf16(&enc_0c13("0"));
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+
+        let (raw, ss, end) = build("100.0", "0", "100.0", true);
+        let dec = decode_entity_with_stream("TCH_DIMENSION2", &raw, Some(0), Some((ss, end)))
+            .expect("0c13 dim2");
+        assert_eq!(dec.decoded_from, "tch_0c13_dimension2");
+        assert_eq!(dec.start, Some([6_486_485.64, -347_577.54]));
+        assert_eq!(dec.object_scale, Some(100.0));
+        assert_eq!(dec.object_scale_source.as_deref(), Some("stream_object_scale"));
+        assert_eq!(dec.measurements, vec![100.0, 160.0, 3240.0]);
+        assert!((dec.dimline_offset.expect("offset") - (-525.4)).abs() < 1e-6);
+        assert!((dec.height.expect("height") - 300.0).abs() < 1e-6);
+        let chain = dec.dimension_chain().expect("renderable chain");
+        assert_eq!(chain.dimline.len(), 4);
+        assert!((chain.dimline[0][0] - (6_486_485.64 - 525.4)).abs() < 1e-4);
+        assert!((chain.dimline[3][1] - (-347_577.54 - 3500.0)).abs() < 1e-4);
+        assert_eq!(chain.labels.len(), 3);
+
+        // Negative guards: unknown kind, non-positive scale, negative segment, missing block end
+        // all degrade cleanly to anchor-only instead of fabricating geometry.
+        for (sc, kd, sg, has_end) in [
+            ("100.0", "1", "100.0", true),
+            ("0.0", "0", "100.0", true),
+            ("100.0", "0", "-50.0", true),
+            ("100.0", "0", "100.0", false),
+        ] {
+            let (bad_raw, bss, bend) = build(sc, kd, sg, has_end);
+            let bad = decode_entity_with_stream("TCH_DIMENSION2", &bad_raw, Some(0), Some((bss, bend)))
+                .expect("anchor-only fallback");
+            assert!(bad.measurements.is_empty());
+            assert!(bad.dimline_offset.is_none());
+            assert!(bad.dimension_chain().is_none());
+        }
     }
 }
