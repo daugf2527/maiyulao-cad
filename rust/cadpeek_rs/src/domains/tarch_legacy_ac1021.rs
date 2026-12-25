@@ -23,6 +23,8 @@ use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 
 const TEXT_HDR14: u64 = 0x0202;
+const LEGACY_TAG_07: u64 = 0x07;
+const ARROW_ZOLI_SYM_FLAGS: u64 = 0x0107_0500;
 const PIPETEXT_B0: u64 = 0x04;
 const PIPETEXT_TRAILER_10B: u64 = 0b10_0000_0001;
 const ARROW_PRE64: u64 = 0x0000_0000_0000_1023;
@@ -745,14 +747,352 @@ fn decode_ac1021_multileader(
     Some(dec)
 }
 
-/// Entry point for `AC1021` (DWG 2007) entities whose strings reside in the `RL`-anchored
-/// trailing UTF-16LE string stream.
+fn mark_external_strings(mut dec: TarchDecodedEntity) -> TarchDecodedEntity {
+    dec.properties
+        .insert("strings_in_external_stream".to_string(), Some("true".to_string()));
+    dec
+}
+
+fn decode_ac1027_text(dxf_name: &str, raw: &[u8], ps: i64) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if !matches!(tag, LEGACY_TAG_T8 | LEGACY_TAG_06 | LEGACY_TAG_07)
+        || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+        || r.read_bits(14)? != TEXT_HDR14
+    {
+        return None;
+    }
+    let x = read_bd_strict(&mut r)?;
+    let y = read_bd_strict(&mut r)?;
+    let _z = read_bd_strict(&mut r)?;
+    let ph = read_bd_strict(&mut r)?;
+    let rot_rad = read_bd_strict(&mut r)?;
+    if x.abs() > MAX_ABS_SITE_COORD || y.abs() > MAX_ABS_SITE_COORD || r.read_bits(8).is_none() {
+        return None;
+    }
+    if r.read_bits(8)? != 0 {
+        return None;
+    }
+    let h = model_height(ph, scale)?;
+    let src = match tag {
+        LEGACY_TAG_T8 => "tch_ac1027_t8_text",
+        LEGACY_TAG_06 => "tch_ac1027_tag06_text",
+        LEGACY_TAG_07 => "tch_ac1027_tag07_text",
+        _ => return None,
+    };
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, src);
+    dec.center = Some([x, y]);
+    dec.start = Some([x, y]);
+    dec.height = Some(h);
+    dec.rotation_deg = Some(rot_rad.to_degrees());
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(mark_external_strings(dec))
+}
+
+fn decode_ac1027_mtext(dxf_name: &str, raw: &[u8], ps: i64) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if !matches!(tag, LEGACY_TAG_T8 | LEGACY_TAG_06)
+        || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+        || r.read_bits(14)? != TEXT_HDR14
+    {
+        return None;
+    }
+    let x = read_bd_strict(&mut r)?;
+    let y = read_bd_strict(&mut r)?;
+    let _z = read_bd_strict(&mut r)?;
+    let ph = read_bd_strict(&mut r)?;
+    let rot_rad = read_bd_strict(&mut r)?;
+    if x.abs() > MAX_ABS_SITE_COORD
+        || y.abs() > MAX_ABS_SITE_COORD
+        || r.read_bits(8).is_none()
+        || r.read_bits(8)? != 0
+        || r.read_bits(6)? != 0
+    {
+        return None;
+    }
+    let _d_a = read_bd_strict(&mut r)?;
+    let box_width = read_bd_strict(&mut r)?;
+    let _d_c = read_bd_strict(&mut r)?;
+    if box_width < 0.0 {
+        return None;
+    }
+    let h = model_height(ph, scale)?;
+    let src = if tag == LEGACY_TAG_T8 {
+        "tch_ac1027_t8_mtext"
+    } else {
+        "tch_ac1027_tag06_mtext"
+    };
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, src);
+    dec.center = Some([x, y]);
+    dec.start = Some([x, y]);
+    dec.height = Some(h);
+    dec.width = (box_width > 0.0).then_some(box_width * scale);
+    dec.rotation_deg = Some(rot_rad.to_degrees());
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(mark_external_strings(dec))
+}
+
+fn decode_ac1027_arrow(dxf_name: &str, raw: &[u8], ps: i64) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if tag != LEGACY_TAG_06
+        || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+        || r.read_bits(8)? != SLOT_EMPTY
+        || r.read_bits(6)? != 0x03
+    {
+        return None;
+    }
+    let ph = read_bd_strict(&mut r)?;
+    let _d3 = read_bd_strict(&mut r)?;
+    let sym_fl = r.read_bits(26)?;
+    if sym_fl == ARROW_ZOLI_SYM_FLAGS {
+        let mut zoli = [0u8; 4];
+        for b in &mut zoli {
+            *b = r.read_bits(8)? as u8;
+        }
+        if &zoli != b"ZOLI" {
+            return None;
+        }
+    }
+    let _anc = read_bd3_strict(&mut r)?;
+    if r.read_bits(8)? != 0 {
+        return None;
+    }
+    let nv = r.read_bit_short()?;
+    if nv < 1 || nv as usize > MAX_ARROW_VERTICES {
+        return None;
+    }
+    let mut prev = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+    let mut points = Vec::with_capacity(nv as usize);
+    points.push(prev);
+    for _ in 1..nv {
+        let bulge = read_bd_strict(&mut r)?;
+        let next = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+        if bulge.abs() > 0.0 {
+            cad_kernel::curves::append_bulge_arc_pts(&mut points, prev, next, bulge);
+        }
+        points.push(next);
+        prev = next;
+    }
+    let h = model_height(ph, scale)?;
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Symbol, "tch_ac1027_tag06_arrow");
+    dec.start = points.first().copied();
+    dec.end = points.last().copied();
+    dec.center = dec.start;
+    dec.points = points;
+    dec.height = Some(h);
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(mark_external_strings(dec))
+}
+
+fn decode_ac1027_drawing_index(dxf_name: &str, raw: &[u8], ps: i64) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if tag != LEGACY_TAG_06
+        || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+        || r.read_bits(8)? != SLOT_EMPTY
+        || r.read_bits(6)? != 0x03
+    {
+        return None;
+    }
+    let ph = read_bd_strict(&mut r)?;
+    let _d3 = read_bd_strict(&mut r)?;
+    let _sym_fl = r.read_bits(18)?;
+    let center = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+    let paper_radius = read_bd_strict(&mut r)?;
+    let _offset = read_bd_strict(&mut r)?;
+    if !(paper_radius.is_finite() && paper_radius >= 0.0 && paper_radius <= MAX_PAPER_HEIGHT) {
+        return None;
+    }
+    let h = model_height(ph, scale)?;
+    let mut dec = empty_tarch_entity(
+        dxf_name,
+        TarchEntityKind::Symbol,
+        "tch_ac1027_tag06_drawingindex",
+    );
+    dec.center = Some(center);
+    dec.start = Some(center);
+    dec.height = Some(h);
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    dec.properties
+        .insert("paper_radius".to_string(), Some(format!("{paper_radius:.3}")));
+    Some(mark_external_strings(dec))
+}
+
+fn decode_ac1027_drawing_name(dxf_name: &str, raw: &[u8], ps: i64) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if !matches!(tag, LEGACY_TAG_T8 | LEGACY_TAG_06)
+        || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+        || r.read_bits(8)? != DRAWINGNAME_T8_SLOT
+        || r.read_bits(8)? != DRAWINGNAME_T8_FL8
+    {
+        return None;
+    }
+    let _p0 = read_bd3_strict(&mut r)?;
+    let _d0 = read_bd_strict(&mut r)?;
+    let ph = read_bd_strict(&mut r)?;
+    for _ in 0..DRAWINGNAME_STYLE_HDR_BITS {
+        let _ = r.read_bits(1)?;
+    }
+    let _d1 = read_bd_strict(&mut r)?;
+    let _d2 = read_bd_strict(&mut r)?;
+    let _style_a = r.read_bits(2)?;
+    match r.read_bits(2)? {
+        0 => {}
+        2 => {
+            let _ = r.read_bits(8)?;
+        }
+        _ => return None,
+    }
+    if r.read_bits(9)? != DRAWINGNAME_SENTINEL_9B {
+        return None;
+    }
+    let anc = read_bd3_strict(&mut r)?;
+    if anc[0].abs() > MAX_ABS_SITE_COORD || anc[1].abs() > MAX_ABS_SITE_COORD {
+        return None;
+    }
+    let h = model_height(ph, scale)?;
+    let src = if tag == LEGACY_TAG_T8 {
+        "tch_ac1027_t8_drawingname"
+    } else {
+        "tch_ac1027_tag06_drawingname"
+    };
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, src);
+    dec.center = Some([anc[0], anc[1]]);
+    dec.start = Some([anc[0], anc[1]]);
+    dec.height = Some(h);
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(mark_external_strings(dec))
+}
+
+fn decode_ac1027_axis_label(dxf_name: &str, raw: &[u8], ps: i64) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if tag != LEGACY_TAG_06
+        || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+        || r.read_bits(8)? != SLOT_EMPTY
+    {
+        return None;
+    }
+    let fl6 = r.read_bits(6)?;
+    if fl6 != 0x05 && fl6 != 0x06 {
+        return None;
+    }
+    let _style_id = r.read_bit_short()?;
+    let start = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+    let end = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Axis, "tch_ac1027_tag06_axis_label");
+    dec.start = Some(start);
+    dec.end = Some(end);
+    dec.center = Some(start);
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(mark_external_strings(dec))
+}
+
+fn decode_ac1027_elevation(dxf_name: &str, raw: &[u8], ps: i64) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if tag != LEGACY_TAG_06 || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
+        return None;
+    }
+    match r.read_bits(8)? {
+        SLOT_PROPS => {
+            if r.read_bits(6)? != 1 {
+                return None;
+            }
+            let v0 = r.read_bit_short()?;
+            let v1 = r.read_bit_short()?;
+            let ok = (v0 == 0 && v1 == 0 && r.read_bits(7)? == 0x03)
+                || (v0 == 6 && v1 == 1 && r.read_bits(8)? == 0x03);
+            if !ok {
+                return None;
+            }
+        }
+        SLOT_EMPTY => {
+            if r.read_bits(6)? != 0x03 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let ph = read_bd_strict(&mut r)?;
+    let d3 = read_bd_strict(&mut r)?;
+    if ph <= 0.0 || ph > MAX_PAPER_HEIGHT || d3 != 0.0 {
+        return None;
+    }
+    let sym_flags = r.read_bits(26)?;
+    let pos = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
+    let n_pre = if (sym_flags & 0x0c) != 0 { 2 } else { 1 };
+    for _ in 0..n_pre {
+        let _ = read_bd_strict(&mut r)?;
+    }
+    if (read_bd_strict(&mut r)? - ELEV_SENTINEL_BD).abs() > 1e-9 {
+        return None;
+    }
+    let _b0 = r.read_bits(8)?;
+    for _ in 0..4 {
+        if !r.read_raw_double()?.is_finite() {
+            return None;
+        }
+    }
+    if !matches!(sym_flags >> 8, ELEV_SF_HI_03 | ELEV_SF_HI_04) {
+        return None;
+    }
+    let h = model_height(ph, scale)?;
+    let mut dec = empty_tarch_entity(
+        dxf_name,
+        TarchEntityKind::Elevation,
+        "tch_ac1027_tag06_elevation",
+    );
+    dec.center = Some(pos);
+    dec.start = Some(pos);
+    dec.height = Some(h);
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(mark_external_strings(dec))
+}
+
+fn decode_ac1027_split_entity(
+    dxf_name: &str,
+    raw: &[u8],
+    payload_start: i64,
+) -> Option<TarchDecodedEntity> {
+    if dxf_name.eq_ignore_ascii_case("TCH_TEXT") {
+        return decode_ac1027_text(dxf_name, raw, payload_start);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_MTEXT") {
+        return decode_ac1027_mtext(dxf_name, raw, payload_start);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_ARROW") {
+        return decode_ac1027_arrow(dxf_name, raw, payload_start);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_DRAWINGINDEX") {
+        return decode_ac1027_drawing_index(dxf_name, raw, payload_start);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_DRAWINGNAME") {
+        return decode_ac1027_drawing_name(dxf_name, raw, payload_start);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_AXIS_LABEL") {
+        return decode_ac1027_axis_label(dxf_name, raw, payload_start);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_ELEVATION") {
+        return decode_ac1027_elevation(dxf_name, raw, payload_start);
+    }
+    None
+}
+
+/// Entry point for `AC1021` (DWG 2007) three-stream entities and `AC1027` (DWG 2013)
+/// split-string geometry-only entities (labels live in the external `AC1027` string stream).
 pub fn decode_ac1021_entity(
     dxf_name: &str,
     raw: &[u8],
     payload_start: i64,
     version: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
+    if version == DxfVersion::AC1027 {
+        return decode_ac1027_split_entity(dxf_name, raw, payload_start);
+    }
     if version != DxfVersion::AC1021 {
         return None;
     }
@@ -971,5 +1311,187 @@ mod tests {
         bad_body.push_u8(2);
         let (braw, bps) = BitWriter::build_record(bad_body, &["ONLY_ONE"]);
         assert!(decode_ac1021_entity("TCH_AXIS_LABEL", &braw, bps, DxfVersion::AC1021).is_none());
+    }
+
+    #[test]
+    fn decodes_ac1027_split_string_annot_and_text_geometry_with_guards() {
+        let wrap = |body: BitWriter| -> (Vec<u8>, i64) {
+            let mut bits = vec![0u8; 8];
+            bits.extend(body.bits);
+            let mut out = vec![0u8; bits.len().div_ceil(8)];
+            for (i, bit) in bits.iter().enumerate() {
+                if *bit != 0 {
+                    out[i >> 3] |= 1 << (7 - (i & 7));
+                }
+            }
+            (out, 8)
+        };
+
+        // TCH_TEXT (tag=0x06 and tag=0x07)
+        for tag in [LEGACY_TAG_T8, LEGACY_TAG_06, LEGACY_TAG_07] {
+            let mut b = BitWriter::new();
+            b.push_u8(tag as u8);
+            b.push_bit_double(100.0);
+            b.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            b.push_bits(TEXT_HDR14, 14);
+            b.push_bit_double(3_382_358.2);
+            b.push_bit_double(-672_162.1);
+            b.push_bit_double(0.0);
+            b.push_bit_double(3.5);
+            b.push_bit_double(0.0);
+            b.push_u8(0);
+            b.push_u8(0);
+            let (raw, ps) = wrap(b);
+            let t = decode_ac1021_entity("TCH_TEXT", &raw, ps, DxfVersion::AC1027)
+                .expect("ac1027 text");
+            assert_eq!(t.height, Some(350.0));
+            assert_eq!(
+                t.properties.get("strings_in_external_stream").and_then(|v| v.as_deref()),
+                Some("true")
+            );
+            assert!(decode_ac1021_entity("TCH_TEXT", &raw, ps, DxfVersion::AC1018).is_none());
+        }
+
+        // TCH_MTEXT
+        let mut bm = BitWriter::new();
+        bm.push_u8(LEGACY_TAG_06 as u8);
+        bm.push_bit_double(100.0);
+        bm.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        bm.push_bits(TEXT_HDR14, 14);
+        bm.push_bit_double(1000.0);
+        bm.push_bit_double(2000.0);
+        bm.push_bit_double(0.0);
+        bm.push_bit_double(3.5);
+        bm.push_bit_double(0.0);
+        bm.push_u8(0);
+        bm.push_u8(0);
+        bm.push_bits(0, 6);
+        bm.push_bit_double(0.0);
+        bm.push_bit_double(6.325);
+        bm.push_bit_double(0.0);
+        let (mraw, mps) = wrap(bm);
+        let mt = decode_ac1021_entity("TCH_MTEXT", &mraw, mps, DxfVersion::AC1027)
+            .expect("ac1027 mtext");
+        assert_eq!(mt.width, Some(632.5));
+
+        // TCH_ARROW with ZOLI
+        let mut ba = BitWriter::new();
+        ba.push_u8(LEGACY_TAG_06 as u8);
+        ba.push_bit_double(100.0);
+        ba.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        ba.push_u8(SLOT_EMPTY as u8);
+        ba.push_bits(0x03, 6);
+        ba.push_bit_double(3.5);
+        ba.push_bit_double(0.0);
+        ba.push_bits(ARROW_ZOLI_SYM_FLAGS, 26);
+        for &c in b"ZOLI" {
+            ba.push_u8(c);
+        }
+        ba.push_bit_double(0.0);
+        ba.push_bit_double(0.0);
+        ba.push_bit_double(0.0);
+        ba.push_u8(0);
+        ba.push_bit_short(2);
+        ba.push_raw_double(100.0);
+        ba.push_raw_double(200.0);
+        ba.push_bit_double(0.0);
+        ba.push_raw_double(500.0);
+        ba.push_raw_double(200.0);
+        let (araw, aps) = wrap(ba);
+        let ar = decode_ac1021_entity("TCH_ARROW", &araw, aps, DxfVersion::AC1027)
+            .expect("ac1027 arrow");
+        assert_eq!(ar.points.len(), 2);
+
+        // TCH_DRAWINGINDEX
+        let mut bi = BitWriter::new();
+        bi.push_u8(LEGACY_TAG_06 as u8);
+        bi.push_bit_double(50.0);
+        bi.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        bi.push_u8(SLOT_EMPTY as u8);
+        bi.push_bits(0x03, 6);
+        bi.push_bit_double(3.5);
+        bi.push_bit_double(0.0);
+        bi.push_bits(0, 18);
+        bi.push_raw_double(268_376.5);
+        bi.push_raw_double(285_114.6);
+        bi.push_bit_double(4.0);
+        bi.push_bit_double(0.0);
+        let (iraw, ips) = wrap(bi);
+        let di = decode_ac1021_entity("TCH_DRAWINGINDEX", &iraw, ips, DxfVersion::AC1027)
+            .expect("ac1027 drawingindex");
+        assert_eq!(di.center, Some([268_376.5, 285_114.6]));
+
+        // TCH_AXIS_LABEL
+        let mut bx = BitWriter::new();
+        bx.push_u8(LEGACY_TAG_06 as u8);
+        bx.push_bit_double(100.0);
+        bx.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        bx.push_u8(SLOT_EMPTY as u8);
+        bx.push_bits(0x06, 6);
+        bx.push_bit_short(136);
+        for v in [3_364_433.8, -613_932.0, 3_382_133.8, -613_932.0] {
+            bx.push_raw_double(v);
+        }
+        let (xraw, xps) = wrap(bx);
+        let ax = decode_ac1021_entity("TCH_AXIS_LABEL", &xraw, xps, DxfVersion::AC1027)
+            .expect("ac1027 axis label");
+        assert_eq!(ax.end, Some([3_382_133.8, -613_932.0]));
+
+        // TCH_ELEVATION (v0=6, v1=1, 8b=0x03) & negative guard (bad v0)
+        let build_el27 = |v0: u16, v1: u16, extra8: bool| -> (Vec<u8>, i64) {
+            let mut be = BitWriter::new();
+            be.push_u8(LEGACY_TAG_06 as u8);
+            be.push_bit_double(100.0);
+            be.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            be.push_u8(SLOT_PROPS as u8);
+            be.push_bits(1, 6);
+            be.push_bit_short(v0);
+            be.push_bit_short(v1);
+            be.push_bits(0x03, if extra8 { 8 } else { 7 });
+            be.push_bit_double(3.5);
+            be.push_bit_double(0.0);
+            be.push_bits(ELEV_SF_HI_04 << 8, 26);
+            be.push_raw_double(24_381.8);
+            be.push_raw_double(58_640.9);
+            be.push_bit_double(0.0);
+            be.push_bit_double(ELEV_SENTINEL_BD);
+            be.push_u8(0);
+            for _ in 0..4 {
+                be.push_raw_double(0.0);
+            }
+            wrap(be)
+        };
+        let (eraw, eps) = build_el27(6, 1, true);
+        let el = decode_ac1021_entity("TCH_ELEVATION", &eraw, eps, DxfVersion::AC1027)
+            .expect("ac1027 elevation");
+        assert_eq!(el.center, Some([24_381.8, 58_640.9]));
+        let (ebad, ebps) = build_el27(9, 1, true);
+        assert!(decode_ac1021_entity("TCH_ELEVATION", &ebad, ebps, DxfVersion::AC1027).is_none());
+
+        // TCH_DRAWINGNAME
+        let mut bn = BitWriter::new();
+        bn.push_u8(LEGACY_TAG_06 as u8);
+        bn.push_bit_double(100.0);
+        bn.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        bn.push_u8(DRAWINGNAME_T8_SLOT as u8);
+        bn.push_u8(DRAWINGNAME_T8_FL8 as u8);
+        for v in [0.0, 0.0, 0.0, 0.0, 3.5] {
+            bn.push_bit_double(v);
+        }
+        for _ in 0..DRAWINGNAME_STYLE_HDR_BITS {
+            bn.push_bits(0, 1);
+        }
+        bn.push_bit_double(0.0);
+        bn.push_bit_double(0.0);
+        bn.push_bits(0, 2);
+        bn.push_bits(0, 2);
+        bn.push_bits(DRAWINGNAME_SENTINEL_9B, 9);
+        for v in [10_000.0, 20_000.0, 0.0] {
+            bn.push_bit_double(v);
+        }
+        let (nraw, nps) = wrap(bn);
+        let dn = decode_ac1021_entity("TCH_DRAWINGNAME", &nraw, nps, DxfVersion::AC1027)
+            .expect("ac1027 drawingname");
+        assert_eq!(dn.center, Some([10_000.0, 20_000.0]));
     }
 }
