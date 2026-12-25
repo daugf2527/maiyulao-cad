@@ -17,6 +17,19 @@ Pass the same script body to MCP `cad_eval` as `{"code": "..."}`. Use:
 - `cad.open(path)` + `.beginEdit().move(...).protect(...).commit(out)` for safe transactional edits.
 - `cad.sketch()` for 2D constraint solving and `cad.ir()` for parametric dependency graphs with rollback assertions.
 
+## Move a door and both wall ends
+
+Run the [opening example](relocate-opening.js) from the repository root with fresh output paths.
+
+```sh
+maiyulao-cad annotate --create examples/apartment.json -o source.dwg --json
+maiyulao-cad eval --workspace . --file examples/relocate-opening.js --json
+```
+
+The script writes `moved.dwg`. It selects the south Door900 instance in Model space, moves it 300 mm to the right, and edits two wall outlines and four interior lines in one transaction. Check the seven modified handles in `result.receipt.closed_world`. The example assumes the apartment's layers, millimeter units, straight walls and unrotated door. It rejects ambiguous matches and unresolved obstructions. Use `preview:true` in the final request to inspect the plan without publishing.
+
+The underlying `cad.edit` operation `{op:"stretch_rect_edge", handle_hex, axis:"x", edge, destination}` changes the two vertices at an exact existing X coordinate. Use `axis:"y"` for Y. Both coordinates are absolute in the polyline's own plane. The entity must be a closed, four-vertex, axis-aligned LWPOLYLINE with straight sides. The opposite edge stays fixed. A missing edge, unchanged position, collapse or inversion fails the transaction. Include related entities explicitly in the plan.
+
 ## Compatibility Mode: Declarative JSON (`annotate --create` / legacy `cad_annotate`)
 
 The `.json` samples in this directory remain supported for CLI `annotate --create`, Python helpers, legacy MCP JSON profiles (`maiyulao-cad mcp --profile core`), and regression fixtures.
