@@ -172,19 +172,26 @@ enum IndexEntry {
     Text(String),
 }
 
+use crate::domains::tarch_legacy_mleader::MAX_ABS_SITE_COORD;
+
+#[inline]
+fn is_valid_coord(value: f64) -> bool {
+    value.is_finite() && (value == 0.0 || value.is_normal()) && value.abs() <= MAX_ABS_SITE_COORD
+}
+
 #[inline]
 fn finite_pos(value: f64) -> bool {
-    value.is_finite() && value > 0.0
+    value.is_finite() && value.is_normal() && value > 0.0 && value <= MAX_ABS_SITE_COORD
 }
 
 #[inline]
 fn finite_nonneg(value: f64) -> bool {
-    value.is_finite() && value >= 0.0
+    value.is_finite() && (value == 0.0 || value.is_normal()) && value >= 0.0 && value <= MAX_ABS_SITE_COORD
 }
 
 #[inline]
 fn finite_pt(pt: [f64; 3]) -> bool {
-    pt[0].is_finite() && pt[1].is_finite() && pt[2].is_finite()
+    is_valid_coord(pt[0]) && is_valid_coord(pt[1]) && is_valid_coord(pt[2])
 }
 
 fn is_content_string(value: &str) -> bool {
@@ -479,7 +486,7 @@ pub fn read_tch_text(payload: &[u8], stream_offset: i64, payload_start: i64) -> 
         let y = TchBitReader::new(payload, payload_start + 84).read_raw_double();
         let x = TchBitReader::new(payload, payload_start + 152).read_raw_double();
         if let (Some(x), Some(y)) = (x, y) {
-            if x.is_finite() && y.is_finite() {
+            if is_valid_coord(x) && is_valid_coord(y) {
                 insertion_point = Some([x, y]);
             }
         }
@@ -1287,5 +1294,35 @@ mod tests {
         )
         .expect("radiusdim entity");
         assert!(crate::domains::tarch::outline(&rad_dec).is_some_and(|o| !o.closed && o.points.len() == 2));
+    }
+
+    #[test]
+    fn tch_text_rejects_extreme_and_subnormal_insertion_points() {
+        let (base, s) = decode_b64(TEXT_B64);
+        let overwrite_raw_f64 = |buf: &mut [u8], bit_off: usize, val: f64| {
+            let bits = val.to_le_bytes();
+            let byte_off = bit_off / 8;
+            let shift = bit_off % 8;
+            if shift == 0 {
+                buf[byte_off..byte_off + 8].copy_from_slice(&bits);
+                return;
+            }
+            for (k, &b) in bits.iter().enumerate() {
+                let lo_mask = (1u8 << shift) - 1;
+                buf[byte_off + k] = (buf[byte_off + k] & (0xffu8 << (8 - shift))) | (b >> shift);
+                buf[byte_off + k + 1] =
+                    (buf[byte_off + k + 1] & (0xffu8 >> shift)) | ((b & lo_mask) << (8 - shift));
+            }
+        };
+        for bad in [8.09e67_f64, 5.37e229_f64, f64::from_bits(1), f64::INFINITY, f64::NAN] {
+            let mut mutated = base.clone();
+            overwrite_raw_f64(&mut mutated, 84, bad);
+            let t = read_tch_text(&mutated, s, 0).expect("text body stays readable");
+            assert_eq!(t.insertion_point, None, "must reject bad coord {bad:e}");
+        }
+        assert!(is_valid_coord(4.0e7));
+        assert!(is_valid_coord(0.0));
+        assert!(!is_valid_coord(f64::from_bits(1)));
+        assert!(!is_valid_coord(8.09e67));
     }
 }

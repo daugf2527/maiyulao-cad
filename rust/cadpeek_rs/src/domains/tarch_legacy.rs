@@ -798,6 +798,22 @@ fn decode_legacy_wall(
     version: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
     let (wall, source) = match version {
+        DxfVersion::AC1015 => {
+            if let Some(w) = read_t8_wall(raw, ps) {
+                (w, "tch_ac1015_t8_wall")
+            } else {
+                let (w, sweep) = read_t8_xor_wall_with_sweep(raw, ps)?;
+                if sweep.abs() > 1e-12 {
+                    return curved_wall_to_decoded(
+                        dxf_name,
+                        w,
+                        sweep,
+                        "tch_ac1015_t8_curved_wall",
+                    );
+                }
+                (w, "tch_ac1015_t8_xor_wall")
+            }
+        }
         DxfVersion::AC1018 => {
             if let Some(w) = read_t5_wall(raw, ps) {
                 (w, "tch_ac1018_t5_wall")
@@ -830,7 +846,13 @@ fn decode_legacy_wall(
                 (w, "tch_ac1021_t8_xor_wall")
             }
         }
-        DxfVersion::AC1027 => (read_ac1027_wall(raw, ps)?, "tch_ac1027_wall"),
+        DxfVersion::AC1027 => {
+            let (w, sweep) = read_t8_xor_wall_with_sweep(raw, ps)?;
+            if sweep.abs() > 1e-12 {
+                return curved_wall_to_decoded(dxf_name, w, sweep, "tch_ac1027_curved_wall");
+            }
+            (w, "tch_ac1027_wall")
+        }
         _ => return None,
     };
     wall_to_decoded(dxf_name, wall, source)
