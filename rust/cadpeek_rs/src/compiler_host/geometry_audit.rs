@@ -123,21 +123,22 @@ pub(super) fn extract_dimensions(
             if m.is_finite() { m } else { 0.0 }
         };
         let raw_override = d.base().text.trim();
-        let is_overridden = !raw_override.is_empty() && raw_override != "<>";
-        let display_text = if is_overridden {
-            eff.shown_text.clone()
-        } else if !eff.shown_text.is_empty() {
+        // `<>` is the measured value, so text such as `<>mm` or `\A1;<>` still follows the geometry.
+        let is_overridden = eff.is_explicit_override;
+        // The value the dimension shows for its geometry, which includes DIMLFAC.
+        let expected = if eff.shown_numeric.is_finite() { eff.shown_numeric } else { actual };
+        let display_text = if is_overridden || !eff.shown_text.is_empty() {
             eff.shown_text.clone()
         } else {
-            crate::dimensions_scale::format_dimension_number(actual)
+            crate::dimensions_scale::format_dimension_number(expected)
         };
         let numeric_text = if is_overridden {
             parse_numeric_dim_text(raw_override).or_else(|| parse_numeric_dim_text(&display_text))
         } else {
-            Some(actual)
+            Some(expected)
         };
         let mismatch_delta = match (is_overridden, numeric_text) {
-            (true, Some(num)) => (num - actual).abs(),
+            (true, Some(num)) => (num - expected).abs(),
             _ => 0.0,
         };
         let dim_type = match d.as_ref() {
