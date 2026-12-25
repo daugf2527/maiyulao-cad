@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use super::decompiler::{
     apply_json_color, fmt_color_opt, fmt_num, js_str, quantize_for_fmt, sanitize_single_line_text,
 };
-use crate::drawing::accepts_hatch_boundary;
+use crate::drawing::{accepts_hatch_boundary, accepts_hatch_gradient};
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
     let qx = quantize_for_fmt(x)?;
@@ -198,18 +198,7 @@ fn hatch_to_js_and_json(
         }
     }
     if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
-        let colors: Vec<Value> = h
-            .gradient_color
-            .colors
-            .iter()
-            .map(|c| json!({ "pos": c.value, "aci": c.color.index() }))
-            .collect();
-        opts["gradient"] = json!({
-            "name": h.gradient_color.name,
-            "angle_deg": h.gradient_color.angle.to_degrees(),
-            "shift": h.gradient_color.shift,
-            "colors": colors,
-        });
+        opts["gradient"] = hatch_gradient(h, opts["pattern"].as_str()?)?;
     }
     let mut rec = json!({
         "handle": handle,
@@ -228,6 +217,22 @@ fn hatch_to_js_and_json(
     }
     let line = format!("d.hatch({boundary}, {opts});");
     Some((rec, line))
+}
+
+/// The gradient in a form that `d.hatch` accepts, or `None` if it cannot be drawn again.
+fn hatch_gradient(h: &acadrust::entities::Hatch, pattern: &str) -> Option<Value> {
+    let gradient = &h.gradient_color;
+    let color = |c: &acadrust::entities::hatch::GradientColorEntry| match c.color.true_color_rgb() {
+        Some((r, g, b)) => json!({ "pos": c.value, "rgb": [r, g, b] }),
+        None => json!({ "pos": c.value, "aci": c.color.index() }),
+    };
+    let gradient = json!({
+        "name": gradient.name,
+        "angle_deg": gradient.angle.to_degrees(),
+        "shift": gradient.shift,
+        "colors": gradient.colors.iter().map(color).collect::<Vec<Value>>(),
+    });
+    accepts_hatch_gradient(pattern, &gradient).then_some(gradient)
 }
 
 fn emit_ellipse(

@@ -307,7 +307,8 @@ pub(super) struct HatchLineSpec {
 #[serde(deny_unknown_fields)]
 pub(super) struct HatchGradientColorSpec {
     pub(super) pos: f64,
-    pub(super) aci: u8,
+    pub(super) aci: Option<u8>,
+    pub(super) rgb: Option<[u8; 3]>,
 }
 
 #[derive(Deserialize)]
