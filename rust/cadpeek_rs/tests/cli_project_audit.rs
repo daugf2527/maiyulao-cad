@@ -467,6 +467,51 @@ fn unreadable_sheet_set_counts_as_failed_in_inspect_but_fails_audit() {
 }
 
 #[test]
+fn sheet_set_errors_take_their_code_from_the_cause_and_not_from_the_file_name() {
+    const GARBAGE: &str = "CAD decode error: Encoding error: invalid utf-8 sequence of 1 bytes from index 0";
+    let tmp = hermetic_tempdir();
+    let missing = std::fs::read(tmp.path().join("missing.dst")).expect_err("missing.dst must not exist");
+    let no_folder = tmp.path().join("nowhere").canonicalize().expect_err("nowhere must not exist");
+    // Names that contain the words of other error codes.
+    for name in ["bad.dst", "empty drawing.dst", "set/FileNotFound.dst"] {
+        let path = tmp.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create folder");
+        std::fs::write(path, b"not a sheet set").expect("write garbage");
+    }
+    let audit = |rest: String| format!("Failed building ProjectGraph from {rest}");
+    let cases = [
+        ("audit", "missing.dst", "FILE_NOT_FOUND",
+            audit(format!(".dst: failed to parse .dst sheet set missing.dst: CAD decode error: IO error: {missing}"))),
+        ("audit", "nowhere/missing.dst", "FILE_NOT_FOUND", audit(format!(".dst: {no_folder}"))),
+        ("inspect", "missing.dst", "FILE_NOT_FOUND",
+            format!("Failed reading .dst sheet set: CAD decode error: IO error: {missing}")),
+        ("audit", "bad.dst", "RUNTIME_ERROR",
+            audit(format!(".dst: failed to parse .dst sheet set bad.dst: {GARBAGE}"))),
+        ("inspect", "bad.dst", "RUNTIME_ERROR", format!("Failed reading .dst sheet set: {GARBAGE}")),
+        ("audit", "empty drawing.dst", "RUNTIME_ERROR",
+            audit(format!(".dst: failed to parse .dst sheet set empty drawing.dst: {GARBAGE}"))),
+        ("audit", "set", "RUNTIME_ERROR",
+            audit(format!("directory: failed to parse .dst sheet set FileNotFound.dst: {GARBAGE}"))),
+    ];
+    for (index, (verb, target, code, text)) in cases.iter().enumerate() {
+        let tag = format!("sheet_set_error_{index}");
+        let (exit, stdout, stderr) = run_cli(tmp.path(), &tag, &[verb, target, "--json"], Some(tmp.path()));
+        assert_eq!(exit.code(), Some(1), "{verb} {target}: {stderr}");
+        let body: Value = serde_json::from_str(&stdout).expect("error body");
+        assert_eq!(body["error_code"], *code, "{verb} {target}");
+        let prefix = if *code == "FILE_NOT_FOUND" { "FileNotFound: " } else { "" };
+        assert_eq!(body["message"], format!("{prefix}{text}"), "{verb} {target}");
+
+        // Scripts get the text alone.
+        let script = format!("try {{ cad.{verb}({target:?}) }} catch (e) {{ return e.message }}");
+        let (_, stdout, stderr) =
+            run_cli(tmp.path(), &format!("{tag}_script"), &["eval", "--code", &script, "--json"], Some(tmp.path()));
+        let body: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout} {stderr}"));
+        assert_eq!(body["result"], *text, "script {verb} {target}");
+    }
+}
+
+#[test]
 fn inspect_directory_project_graph_ignores_caller_layout() {
     let tmp = hermetic_tempdir();
     let dir = stage_office(tmp.path());

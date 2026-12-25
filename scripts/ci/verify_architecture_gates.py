@@ -36,6 +36,8 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        - `[P2-NO-NAN-UNSAFE-SORT]` (#276)
        - `[P2-NO-NEW-TOO-MANY-ARGS]` (#266)
        - `[P2-MAX-NEW-FN-LINES]` (#266)
+       - `[P2-STRING-ERROR-BUDGET-RATCHET]` (#263)
+       - `[P2-ERROR-CLASSIFY-GUESS-RATCHET]` (#263)
        - `[P2-NO-NEW-SCORE-MAGIC]` (#278)
        - `[P2-PUBLIC-REPO-HYGIENE]` (MIT public hygiene)
 """
@@ -1233,6 +1235,15 @@ PLATFORM_PATH_ENV_READS: dict[str, re.Pattern[str]] = {
 ENV_PASSTHROUGH_RE = re.compile(r"\bpub\s+fn\s+(?:var|var_os|var_result|parse_usize|parse_u64)\s*\(")
 CAD_REVIEW_ENV_RE = re.compile(r"\bCAD_REVIEW_[A-Z0-9_]+\b")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
+RESULT_TYPE_RE = re.compile(r"\bResult\s*(?:::\s*)?<")
+# The error argument of a result type, also as a default: `type Result<T, E = String>`.
+STRING_ERROR_RE = re.compile(r"(?:\w+\s*=\s*)?(?:(?:::)?(?:std|alloc)::string::)?String")
+# A numeric range check such as `(0.0..=1.0).contains(&x)` matches no text.
+TEXT_MATCH_RE = re.compile(
+    r"(\([^()]*\.\.[^()]*\)\s*\.contains\s*\()"
+    r"|\.(?:starts_with|ends_with|contains|strip_prefix|strip_suffix|split_once|rsplit_once"
+    r"|find|matches|eq_ignore_ascii_case)\s*\("
+)
 SILENT_IO_SWALLOW_RE = re.compile(
     r"\blet\s+_\s*=\s*[^;]{0,160}(?:"
     r"\bfs::(?:write|create_dir|create_dir_all|rename|copy|set_permissions)\s*\("
@@ -1296,6 +1307,139 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/crates/cad-scene-ir/src/scene_ir/query_engine.rs": 2,
     "rust/crates/cad-scene-ir/src/scene_ir/stitch.rs": 3,
 }
+
+# Tracking issue #263 (125 files / 790 hits; every migrated function lowers its file, never raise a number)
+LEGACY_STRING_ERROR_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 33,
+    "rust/cadpeek_rs/src/batch_frames/csv_export.rs": 4,
+    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 22,
+    "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 1,
+    "rust/cadpeek_rs/src/cli_schema.rs": 1,
+    "rust/cadpeek_rs/src/compiler_host/construction_ir.rs": 58,
+    "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 16,
+    "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 3,
+    "rust/cadpeek_rs/src/compiler_host/geometry_audit.rs": 1,
+    "rust/cadpeek_rs/src/compiler_host/mod.rs": 26,
+    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 7,
+    "rust/cadpeek_rs/src/compiler_host/render_call.rs": 2,
+    "rust/cadpeek_rs/src/compiler_host/sketch_solver.rs": 31,
+    "rust/cadpeek_rs/src/domains/aec.rs": 9,
+    "rust/cadpeek_rs/src/domains/aec_rooms.rs": 7,
+    "rust/cadpeek_rs/src/domains/arrow_attr.rs": 2,
+    "rust/cadpeek_rs/src/domains/mcad.rs": 5,
+    "rust/cadpeek_rs/src/domains/mod.rs": 8,
+    "rust/cadpeek_rs/src/drawing/associative.rs": 5,
+    "rust/cadpeek_rs/src/drawing/attributes.rs": 5,
+    "rust/cadpeek_rs/src/drawing/batch.rs": 18,
+    "rust/cadpeek_rs/src/drawing/curves.rs": 8,
+    "rust/cadpeek_rs/src/drawing/dependencies.rs": 2,
+    "rust/cadpeek_rs/src/drawing/derive.rs": 10,
+    "rust/cadpeek_rs/src/drawing/derive/construction.rs": 5,
+    "rust/cadpeek_rs/src/drawing/derive/cut.rs": 7,
+    "rust/cadpeek_rs/src/drawing/derive/endpoint.rs": 3,
+    "rust/cadpeek_rs/src/drawing/dim_links.rs": 5,
+    "rust/cadpeek_rs/src/drawing/dim_links/chain.rs": 5,
+    "rust/cadpeek_rs/src/drawing/dim_links/display.rs": 7,
+    "rust/cadpeek_rs/src/drawing/dim_links/display/solid.rs": 3,
+    "rust/cadpeek_rs/src/drawing/dimensions.rs": 11,
+    "rust/cadpeek_rs/src/drawing/document.rs": 2,
+    "rust/cadpeek_rs/src/drawing/draw_order.rs": 8,
+    "rust/cadpeek_rs/src/drawing/entities.rs": 8,
+    "rust/cadpeek_rs/src/drawing/erase.rs": 1,
+    "rust/cadpeek_rs/src/drawing/evidence.rs": 3,
+    "rust/cadpeek_rs/src/drawing/expected.rs": 2,
+    "rust/cadpeek_rs/src/drawing/geometry.rs": 6,
+    "rust/cadpeek_rs/src/drawing/geometry/offset.rs": 1,
+    "rust/cadpeek_rs/src/drawing/geometry/spline.rs": 3,
+    "rust/cadpeek_rs/src/drawing/layout_space.rs": 4,
+    "rust/cadpeek_rs/src/drawing/layouts.rs": 1,
+    "rust/cadpeek_rs/src/drawing/mod.rs": 5,
+    "rust/cadpeek_rs/src/drawing/parameters.rs": 7,
+    "rust/cadpeek_rs/src/drawing/path.rs": 5,
+    "rust/cadpeek_rs/src/drawing/properties.rs": 7,
+    "rust/cadpeek_rs/src/drawing/relink.rs": 8,
+    "rust/cadpeek_rs/src/drawing/relink/adjust.rs": 7,
+    "rust/cadpeek_rs/src/drawing/relink/curves.rs": 3,
+    "rust/cadpeek_rs/src/drawing/relink/endpoints.rs": 5,
+    "rust/cadpeek_rs/src/drawing/relink/frozen.rs": 1,
+    "rust/cadpeek_rs/src/drawing/relink/merge.rs": 4,
+    "rust/cadpeek_rs/src/drawing/relink/plane.rs": 3,
+    "rust/cadpeek_rs/src/drawing/relink/rebind.rs": 3,
+    "rust/cadpeek_rs/src/drawing/relink/repair.rs": 3,
+    "rust/cadpeek_rs/src/drawing/session.rs": 21,
+    "rust/cadpeek_rs/src/drawing/snap.rs": 6,
+    "rust/cadpeek_rs/src/drawing/suggestions.rs": 2,
+    "rust/cadpeek_rs/src/drawing/transaction.rs": 1,
+    "rust/cadpeek_rs/src/drawing/transforms.rs": 15,
+    "rust/cadpeek_rs/src/drawing/validation.rs": 1,
+    "rust/cadpeek_rs/src/drawing/xref_overlay.rs": 2,
+    "rust/cadpeek_rs/src/elicitation_eval.rs": 3,
+    "rust/cadpeek_rs/src/health_annotate.rs": 14,
+    "rust/cadpeek_rs/src/inspect_engine.rs": 13,
+    "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs": 2,
+    "rust/cadpeek_rs/src/lib.rs": 13,
+    "rust/cadpeek_rs/src/mcp_stdio.rs": 9,
+    "rust/cadpeek_rs/src/mcp_stdio/policy.rs": 5,
+    "rust/cadpeek_rs/src/mcp_stdio/prompts.rs": 1,
+    "rust/cadpeek_rs/src/mcp_stdio/runtime.rs": 4,
+    "rust/cadpeek_rs/src/measure_search.rs": 13,
+    "rust/cadpeek_rs/src/native_enablers_bridge.rs": 1,
+    "rust/cadpeek_rs/src/pdf_export.rs": 8,
+    "rust/cadpeek_rs/src/pdf_export/plot.rs": 3,
+    "rust/cadpeek_rs/src/pdf_export/publication.rs": 4,
+    "rust/cadpeek_rs/src/project_audit.rs": 4,
+    "rust/cadpeek_rs/src/pyo3_bindings.rs": 4,
+    "rust/cadpeek_rs/src/render.rs": 15,
+    "rust/cadpeek_rs/src/render_3d_zbuf.rs": 2,
+    "rust/cadpeek_rs/src/rich_ir/explode_bridge.rs": 2,
+    "rust/cadpeek_rs/src/rich_ir/mod.rs": 1,
+    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 3,
+    "rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs": 2,
+    "rust/cadpeek_rs/src/sidecar_accore.rs": 1,
+    "rust/cadpeek_rs/src/svg_labels.rs": 7,
+    "rust/cadpeek_rs/src/symbol_match.rs": 6,
+    "rust/cadpeek_rs/src/symbol_takeoff.rs": 5,
+    "rust/cadpeek_rs/src/tiles.rs": 11,
+    "rust/cadpeek_rs/src/topology.rs": 15,
+    "rust/cadpeek_rs/src/writeback/inventory/raw.rs": 5,
+    "rust/cadpeek_rs/src/writeback/mod.rs": 2,
+    "rust/cadpeek_rs/src/writeback/references.rs": 3,
+    "rust/crates/cad-kernel/src/format_units.rs": 1,
+    "rust/crates/cad-plugin-api/src/command_spec.rs": 3,
+    "rust/crates/cad-plugin-api/src/elicitation.rs": 1,
+    "rust/crates/cad-plugin-api/src/rule_pack.rs": 10,
+    "rust/crates/cad-render-assets/src/ctb.rs": 3,
+    "rust/crates/cad-runtime/src/cache_version.rs": 1,
+    "rust/crates/cad-runtime/src/error_classify.rs": 10,
+    "rust/crates/cad-runtime/src/memory_budget.rs": 1,
+    "rust/crates/cad-scene-ir/src/cache_version.rs": 2,
+    "rust/crates/cad-scene-ir/src/doc_loader.rs": 10,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 4,
+    "rust/crates/cad-scene-ir/src/scene_ir.rs": 5,
+    "rust/crates/cad-scene-ir/src/scene_ir/arc_overlap.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/array_page.rs": 11,
+    "rust/crates/cad-scene-ir/src/scene_ir/cache.rs": 7,
+    "rust/crates/cad-scene-ir/src/scene_ir/hidden_layers.rs": 4,
+    "rust/crates/cad-scene-ir/src/scene_ir/line_faces.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/mixed_faces.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/mixed_faces_report.rs": 2,
+    "rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs": 5,
+    "rust/crates/cad-scene-ir/src/scene_ir/planar_cycles.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/query_engine.rs": 11,
+    "rust/crates/cad-scene-ir/src/scene_ir/source.rs": 18,
+    "rust/crates/cad-scene-ir/src/scene_ir/spline_nodes.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/types.rs": 4,
+    "rust/crates/cad-shx/src/lib.rs": 5,
+    "rust/crates/cad-standards/src/dws_importer.rs": 2,
+    "rust/crates/cad-vm/src/lib.rs": 3,
+    "rust/crates/cad-vm/src/preflight.rs": 1,
+    "rust/crates/cad-vm/src/prelude.rs": 1,
+}
+
+# Tracking issue #263 (text matches left in the classifier; the goal is <= 10 for third-party text)
+ERROR_CLASSIFY_FILE = "rust/crates/cad-runtime/src/error_classify.rs"
+LEGACY_ERROR_CLASSIFY_GUESSES: dict[str, int] = {ERROR_CLASSIFY_FILE: 85}
 
 # Tracking issue #278 (closed: 0 files / 0 hits across the entire Rust workspace)
 LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {}
@@ -1529,6 +1673,10 @@ def _check_per_file_ratchet(
             if cur == 0 and limit > 0:
                 notices.append(
                     f"[RATCHET-CLEANUP] [{gate_id}] {rel} is now 0 (was {limit}); remove from allowlist ({issue_ref})"
+                )
+            elif cur < limit:
+                notices.append(
+                    f"[RATCHET-CLEANUP] [{gate_id}] {rel} is now {cur} (was {limit}); lower the allowlist ({issue_ref})"
                 )
     return errors
 
@@ -1822,6 +1970,71 @@ def check_max_new_fn_lines(
     return errors
 
 
+def count_string_errors(blob: str) -> int:
+    """Count the `Result<_, String>` types in production code, whatever the success type nests.
+
+    An alias `type R<T> = Result<T, String>` counts once, at its definition.
+    """
+    blob = _RUST_LIT_RE.sub('""', blob)
+    count = 0
+    for m in RESULT_TYPE_RE.finditer(blob):
+        depth, last_arg = 0, m.end()
+        for i in range(m.end(), len(blob)):
+            c = blob[i]
+            if c in "<([":
+                depth += 1
+            elif c == "," and depth == 0:
+                if blob[i + 1 :].lstrip()[:1] == ">":
+                    continue
+                last_arg = i + 1
+            elif c in ">)]" and blob[i - 1 : i + 1] != "->":
+                if depth == 0:
+                    error = blob[last_arg:i].strip(" \t\r\n,")
+                    count += last_arg > m.end() and STRING_ERROR_RE.fullmatch(error) is not None
+                    break
+                depth -= 1
+    return count
+
+
+def check_string_error_budget(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_STRING_ERROR_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        c = count_string_errors(blob) if "Result" in blob else 0
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-STRING-ERROR-BUDGET-RATCHET",
+        "#263",
+        "`Result<_, String>` types (return a typed error such as `CadError`)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_error_classify_guesses(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_ERROR_CLASSIFY_GUESSES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    path = repo_root / ERROR_CLASSIFY_FILE
+    blob = read_prod_blob(path) if path.is_file() else ""
+    count = sum(m.group(1) is None for m in TEXT_MATCH_RE.finditer(blob))
+    return _check_per_file_ratchet(
+        "P2-ERROR-CLASSIFY-GUESS-RATCHET",
+        "#263",
+        "error text matches (build the typed `CadError` at the source instead)",
+        {ERROR_CLASSIFY_FILE: count},
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
 def check_no_new_score_magic(
     repo_root: Path = REPO,
     legacy_allowlist: dict[str, int] = LEGACY_SCORE_MAGIC_FILES,
@@ -1919,6 +2132,8 @@ def check_p2_standards_ratchets(
     errors.extend(check_no_nan_unsafe_sort(repo_root, notices=notices))
     errors.extend(check_no_new_too_many_args(repo_root, notices=notices))
     errors.extend(check_max_new_fn_lines(repo_root, notices=notices))
+    errors.extend(check_string_error_budget(repo_root, notices=notices))
+    errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
     return errors

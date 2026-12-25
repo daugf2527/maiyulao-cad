@@ -17,12 +17,13 @@ use std::path::{Path, PathBuf};
 use acadrust::CadDocument;
 use cad_sidecar::project_graph::FailedSheetFile;
 use cad_sidecar::{DrawingNoSource, ProjectGraph, SheetMeta, SheetRecord, SheetSummary};
-use cad_standards::read_dst_file;
+use cad_standards::{read_dst_file, StandardsError};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::batch_frames::{self, FramesOutput};
+use crate::cache_version::check_cancelled_typed;
 use crate::doc_identity::{normalize_closure_key, DOC_ID_FIELD, MISSING_KEY, OUTSIDE_KEY};
 use crate::error_classify::CadError;
 use crate::{InspectOutput, TitleBlockInfo};
@@ -168,9 +169,8 @@ pub(crate) struct DstIndex {
 ///
 /// The database is read through an absolute path: relative layout references are joined to
 /// the `.dst` folder, and a relative folder would lose leading `..` components there.
-pub(crate) fn read_dst_index(dst_path: &Path, sandbox_root: &Path) -> Result<DstIndex, String> {
-    let dst_abs = std::path::absolute(dst_path).map_err(|e| e.to_string())?;
-    let db = cad_standards::read_dst_database(&dst_abs).map_err(|e| e.to_string())?;
+pub(crate) fn read_dst_index(dst_path: &Path, sandbox_root: &Path) -> Result<DstIndex, StandardsError> {
+    let db = cad_standards::read_dst_database(std::path::absolute(dst_path)?)?;
     let mut index = DstIndex { sheets: Vec::new(), members: Vec::new() };
     for sheet in db.sheets() {
         let number = sheet.prop("Number").unwrap_or("").trim().to_owned();
@@ -378,10 +378,12 @@ pub(crate) fn reduce_loaded_member(
     Ok(ReducedMember { summary, member, facts })
 }
 
-/// Read a `.dst` found at `rel` under a directory whose canonical path is `canon_root`; the
-/// error names the sheet set by `rel` and carries no prefix.
-pub(crate) fn read_directory_dst(canon_root: &Path, rel: &str, dst_path: &Path) -> Result<DstIndex, String> {
-    read_dst_index(dst_path, canon_root).map_err(|e| format!("failed to parse .dst sheet set {rel}: {e}"))
+/// `message` with the code of the error that stopped the reading of a sheet set.
+fn dst_error(message: String, err: &StandardsError) -> CadError {
+    match err {
+        StandardsError::Io(io) | StandardsError::Cad(acadrust::DxfError::Io(io)) => CadError::io(message, io),
+        _ => CadError::runtime(message),
+    }
 }
 
 /// Sheet-set entries by member key; a later entry for the same key replaces an earlier one.
@@ -402,9 +404,9 @@ pub(crate) fn join_project_graph(summaries: Vec<SheetSummary>, dst_sheets: &[Dst
 pub use cad_runtime::agent_hints::is_dst_path;
 
 /// Inspect an AutoCAD `.dst` Sheet Set directly, returning its sheet tree & `ProjectGraph`.
-pub fn inspect_dst_path(path: &Path) -> Result<Value, String> {
-    let tree =
-        read_dst_file(path).map_err(|e| format!("Failed reading .dst sheet set: {e}"))?;
+pub fn inspect_dst_path(path: &Path) -> Result<Value, CadError> {
+    let tree = read_dst_file(path)
+        .map_err(|e| dst_error(format!("Failed reading .dst sheet set: {e}"), &e))?;
     let result = dst_project_graph(path)?;
     Ok(json!({
         "ok": true,
@@ -448,12 +450,12 @@ pub fn validate_project_audit_region(has_bbox: bool, has_norm: bool) -> Result<(
 pub fn audit_project_graph_path(
     path: &Path,
     opts: &ProjectAuditOptions,
-) -> Result<Value, String> {
+) -> Result<Value, CadError> {
     audit_project_value(path, opts)
 }
 
 /// `audit <dir>` / `audit <x.dst>` root object (keys and order are part of the contract).
-pub(crate) fn audit_project_value(path: &Path, opts: &ProjectAuditOptions) -> Result<Value, String> {
+pub(crate) fn audit_project_value(path: &Path, opts: &ProjectAuditOptions) -> Result<Value, CadError> {
     crate::ensure_domain_hooks_registered();
     let collect_facts = !cad_kernel::project_consistency_disabled();
     let result = if path.is_dir() {
@@ -461,10 +463,10 @@ pub(crate) fn audit_project_value(path: &Path, opts: &ProjectAuditOptions) -> Re
     } else if is_dst_path(path) {
         build_sheet_set_project(path, opts, collect_facts)?
     } else {
-        return Err(format!(
+        return Err(CadError::invalid_args(format!(
             "InvalidArgs: '{}' is neither a directory nor a .dst sheet set",
             path.display()
-        ));
+        )));
     };
     let out = audit_root_value(&result);
     crate::cad_flow_step!(
@@ -481,7 +483,7 @@ pub(crate) fn audit_project_value(path: &Path, opts: &ProjectAuditOptions) -> Re
 }
 
 /// The `project_graph` of `inspect <x.dst>`; identical to the one `audit <x.dst>` reports.
-pub(crate) fn dst_project_graph(path: &Path) -> Result<ProjectAuditResult, String> {
+pub(crate) fn dst_project_graph(path: &Path) -> Result<ProjectAuditResult, CadError> {
     crate::ensure_domain_hooks_registered();
     build_sheet_set_project(path, &ProjectAuditOptions::default(), false)
 }
@@ -513,15 +515,6 @@ fn audit_root_value(result: &ProjectAuditResult) -> Value {
     })
 }
 
-/// Keep cancellation errors verbatim so they stay classifiable; prefix everything else.
-fn prefixed(prefix: &str, err: String) -> String {
-    if err.starts_with("Cancelled:") {
-        err
-    } else {
-        format!("{prefix}{err}")
-    }
-}
-
 /// Sort by relative path and keep at most `cap` entries; returns whether any were dropped.
 fn cap_project_files(files: &mut Vec<(String, PathBuf)>, cap: usize) -> bool {
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -542,11 +535,22 @@ fn build_directory_project(
     root: &Path,
     opts: &ProjectAuditOptions,
     collect_facts: bool,
-) -> Result<ProjectAuditResult, String> {
-    let canon_root = root.canonicalize().map_err(|e| format!("{DIRECTORY_ERROR_PREFIX}{e}"))?;
-    let found =
-        batch_frames::discover_project_files(&root.to_string_lossy(), opts.recursive, MAX_PROJECT_DIR_DEPTH)
-        .map_err(|e| prefixed(DIRECTORY_ERROR_PREFIX, e))?;
+) -> Result<ProjectAuditResult, CadError> {
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| CadError::io(format!("{DIRECTORY_ERROR_PREFIX}{e}"), &e))?;
+    let found = match batch_frames::discover_project_files(
+        &root.to_string_lossy(),
+        opts.recursive,
+        MAX_PROJECT_DIR_DEPTH,
+    ) {
+        Ok(found) => found,
+        Err(e) => {
+            // The walk still reports text. If it was cancelled, that error stays without the prefix.
+            check_cancelled_typed()?;
+            return Err(CadError::from(format!("{DIRECTORY_ERROR_PREFIX}{e}")));
+        }
+    };
     let mut listed = found.files;
     listed.extend(found.dst_files);
     let files_limited = cap_project_files(&mut listed, MAX_PROJECT_FILES);
@@ -556,9 +560,10 @@ fn build_directory_project(
     let mut dst_sheets = Vec::new();
     let mut seen: HashSet<PathBuf> = members.iter().filter_map(|(_, p)| p.canonicalize().ok()).collect();
     for (rel, dst_path) in &dst_files {
-        crate::cache_version::check_cancelled()?;
-        let index = read_directory_dst(&canon_root, rel, dst_path)
-            .map_err(|e| format!("{DIRECTORY_ERROR_PREFIX}{e}"))?;
+        check_cancelled_typed()?;
+        let index = read_dst_index(dst_path, &canon_root).map_err(|e| {
+            dst_error(format!("{DIRECTORY_ERROR_PREFIX}failed to parse .dst sheet set {rel}: {e}"), &e)
+        })?;
         dst_sheets.extend(index.sheets);
         for (key, canonical) in index.members {
             if seen.insert(canonical.clone()) {
@@ -586,12 +591,14 @@ fn build_sheet_set_project(
     dst_path: &Path,
     opts: &ProjectAuditOptions,
     collect_facts: bool,
-) -> Result<ProjectAuditResult, String> {
+) -> Result<ProjectAuditResult, CadError> {
     let parent = dst_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let sandbox = parent.canonicalize().map_err(|e| format!("{DST_ERROR_PREFIX}{e}"))?;
+    let sandbox = parent
+        .canonicalize()
+        .map_err(|e| CadError::io(format!("{DST_ERROR_PREFIX}{e}"), &e))?;
     let index = read_dst_index(dst_path, &sandbox).map_err(|e| {
         let name = dst_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-        format!("{DST_ERROR_PREFIX}failed to parse .dst sheet set {name}: {e}")
+        dst_error(format!("{DST_ERROR_PREFIX}failed to parse .dst sheet set {name}: {e}"), &e)
     })?;
     let mut seen = HashSet::new();
     let mut members: Vec<(String, PathBuf)> =
@@ -610,7 +617,7 @@ fn assemble_project(
     dst_sheets: &[DstSheet],
     mut reasons: Vec<String>,
     collect_facts: bool,
-) -> Result<ProjectAuditResult, String> {
+) -> Result<ProjectAuditResult, CadError> {
     const MEGA_FILE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
     let dst_by_key = dst_sheets_by_key(dst_sheets);
     let mut summaries = Vec::with_capacity(members.len());
@@ -628,7 +635,7 @@ fn assemble_project(
     let batch_size = pool.as_ref().map_or(1, |p| p.current_num_threads());
     let mut idx = 0usize;
     while idx < members.len() {
-        crate::cache_version::check_cancelled()?;
+        check_cancelled_typed()?;
         let window = &members[idx..members.len().min(idx + batch_size)];
         let count = window
             .iter()
@@ -636,41 +643,34 @@ fn assemble_project(
                 std::fs::metadata(path).is_ok_and(|m| m.len() >= MEGA_FILE_THRESHOLD_BYTES)
             })
             .unwrap_or(window.len());
-        let results: Vec<(String, Result<MemberRead, String>)> = if count == 0 {
+        let results: Vec<Result<MemberRead, FailedSheetFile>> = if count == 0 {
             let _permit = crate::cache_version::wait_for_key(batch_frames::mega_file_gate())?;
-            crate::cache_version::check_cancelled()?;
+            check_cancelled_typed()?;
             let (rel, path) = &window[0];
-            vec![(
-                rel.clone(),
-                read_member(rel, path, dst_by_key.get(rel.as_str()).copied(), collect_facts),
-            )]
+            vec![read_member(rel, path, dst_by_key.get(rel.as_str()).copied(), collect_facts)]
         } else if let Some(pool) = pool.as_ref() {
             pool.install(|| {
                 (0..count)
                     .into_par_iter()
                     .map(|i| {
                         let (rel, path) = &window[i];
-                        let res = request.run(|| {
+                        request.run(|| {
                             read_member(
                                 rel,
                                 path,
                                 dst_by_key.get(rel.as_str()).copied(),
                                 collect_facts,
                             )
-                        });
-                        (rel.clone(), res)
+                        })
                     })
                     .collect()
             })
         } else {
             let (rel, path) = &window[0];
-            vec![(
-                rel.clone(),
-                read_member(rel, path, dst_by_key.get(rel.as_str()).copied(), collect_facts),
-            )]
+            vec![read_member(rel, path, dst_by_key.get(rel.as_str()).copied(), collect_facts)]
         };
         idx += results.len();
-        for (rel, outcome) in results {
+        for outcome in results {
             match outcome {
                 Ok((reduced, frame_failed)) => {
                     summaries.push(reduced.summary);
@@ -680,14 +680,14 @@ fn assemble_project(
                         all.extend(one);
                     }
                 }
-                Err(error) => failed.push(FailedSheetFile { file_path: rel, error }),
+                Err(member) => failed.push(member),
             }
         }
     }
     if let Some(pool) = pool {
         pool.broadcast(|_| crate::maybe_trim_heap(60_000));
     }
-    crate::cache_version::check_cancelled()?;
+    check_cancelled_typed()?;
 
     let mut graph = join_project_graph(summaries, dst_sheets);
     if frame_errors > 0 {
@@ -709,13 +709,14 @@ type MemberRead = (ReducedMember, bool);
 /// Load, inspect and reduce one member; the member carries the identity derived inside the
 /// request scope, the boolean reports a frame-detection failure, and the facts are collected
 /// from the loaded document when `collect_facts` is set.
-/// Errors never contain the member's host path (it is replaced by `rel`).
+/// A member that cannot be read does not stop the project: the error is its `failed_files` row,
+/// whose text never contains the member's host path (it is replaced by `rel`).
 fn read_member(
     rel: &str,
     path: &Path,
     dst: Option<&DstSheet>,
     collect_facts: bool,
-) -> Result<MemberRead, String> {
+) -> Result<MemberRead, FailedSheetFile> {
     let file_str = path.to_string_lossy().into_owned();
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<MemberRead, String> {
         crate::cache_version::check_cancelled()?;
@@ -742,10 +743,8 @@ fn read_member(
         crate::maybe_trim_heap(visible);
         Ok((reduced, frames.is_err()))
     }));
-    match res {
-        Ok(result) => result.map_err(|e| e.replace(&file_str, rel)),
-        Err(_) => Err("Internal panic while parsing drawing".to_owned()),
-    }
+    res.unwrap_or_else(|_| Err("Internal panic while parsing drawing".to_owned()))
+        .map_err(|e| FailedSheetFile { file_path: rel.to_owned(), error: e.replace(&file_str, rel) })
 }
 
 #[cfg(test)]
@@ -850,6 +849,39 @@ mod tests {
         assert_eq!(files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["a.dxf", "b.dst"]);
         assert!(!cap_project_files(&mut files, 2));
         assert_eq!(files.len(), 2);
+    }
+
+    fn audit_error(path: &Path) -> CadError {
+        audit_project_graph_path(path, &ProjectAuditOptions::default()).expect_err("the audit must fail")
+    }
+
+    #[test]
+    fn a_cancelled_audit_reports_the_cancellation_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // The walk checks for cancellation at every entry.
+        std::fs::write(dir.path().join("a.dxf"), b"").unwrap();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let err = cad_kernel::request_ctx::with_request(Some(flag), || audit_error(dir.path()));
+        assert_eq!(err, CadError::cancelled("request cancelled"));
+        assert_eq!(err.to_string(), "Cancelled: request cancelled");
+    }
+
+    #[test]
+    fn a_path_that_is_no_project_is_an_invalid_argument() {
+        let err = audit_error(Path::new("a.txt"));
+        assert_eq!(err.classify().code, "INVALID_ARGS");
+        assert_eq!(err.to_string(), "InvalidArgs: 'a.txt' is neither a directory nor a .dst sheet set");
+    }
+
+    #[test]
+    fn a_member_that_cannot_be_read_is_a_failed_file_without_its_host_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("empty.dxf"), b"").unwrap();
+        let value = audit_project_graph_path(dir.path(), &ProjectAuditOptions::default()).unwrap();
+        assert_eq!(
+            value["project_graph"]["failed_files"],
+            json!([{ "file_path": "empty.dxf", "error": "EmptyFile: empty.dxf" }])
+        );
     }
 
     #[test]
