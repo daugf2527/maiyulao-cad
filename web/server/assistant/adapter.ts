@@ -31,8 +31,8 @@ export type Turn = {
   /** A file that only this person can read, for the way to the tools. It must not be in `folder`. */
   secretFile: string
   tools: ToolDoor
-  /** The person has to reply to something, which can take as long as they like. */
-  isWaiting: () => boolean
+  /** Until when the person had something to reply to, which can take as long as they like. That is now while it still waits. */
+  askedUntil: () => number
   /** Stops the answer. The program is gone when `answer` ends. */
   signal: AbortSignal
   /** The next words of the answer. The tools tell by themselves when they are used. */

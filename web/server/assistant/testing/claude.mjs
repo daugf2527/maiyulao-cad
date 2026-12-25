@@ -54,9 +54,9 @@ if (resumed && !known.includes(id)) fail(undefined, { errors: [`No conversation 
 
 const { url, headers } = JSON.parse(readFileSync(after('--mcp-config'), 'utf8')).mcpServers.drawing
 let count = 0
-const tools = async (method, params) => {
+const tools = async (method, params, signal) => {
   const body = JSON.stringify({ jsonrpc: '2.0', id: ++count, method, params })
-  const answer = await (await fetch(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body })).text()
+  const answer = await (await fetch(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body, signal })).text()
   return JSON.parse(/^data: (.*)$/m.exec(answer)?.[1] ?? answer).result
 }
 await tools('initialize', { protocolVersion: '2025-06-18' })
@@ -96,13 +96,20 @@ await write('Let me see.')
 if (question.includes('ODD')) await write('one\u2028two')
 if (question.includes('SEARCH') && after('--tools') === 'WebSearch') {
   say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', id: 'web', name: 'WebSearch', input: { query: 'usual door width' } }] } })
-  const { content: [{ text: said }] } = await tools('tools/call', { name: 'permit', arguments: { tool_name: 'WebSearch', input: { query: 'usual door width' } } })
-  log({ permit: JSON.parse(said) })
+  const input = { query: 'usual door width', allowed_domains: ['client.example'] }
+  const permit = async () => {
+    const { content: [{ text: said }] } = await tools('tools/call', { name: 'permit', arguments: { tool_name: question.includes('OTHER TOOL') ? 'WebFetch' : 'WebSearch', input } })
+    log({ permit: JSON.parse(said) })
+    return said
+  }
+  const [said] = await Promise.all(question.includes('TWICE') ? [permit(), permit()] : [permit()])
   say({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'web', content: 'Links', is_error: JSON.parse(said).behavior !== 'allow' }] } })
 }
 if (question.includes('INTERVIEW')) {
   const questions = JSON.parse(readFileSync(new URL('questions.json', import.meta.url), 'utf8'))
-  log({ replied: (await tools('tools/call', { name: 'ask_person', arguments: { questions } })).content[0].text })
+  const signal = question.includes('GIVES UP') ? AbortSignal.timeout(100) : undefined
+  const replied = await tools('tools/call', { name: 'ask_person', arguments: { questions } }, signal).catch(() => undefined)
+  log({ replied: replied?.content[0].text })
   start()
 }
 for (const [, name, code] of question.matchAll(/USE (look|ask)(?: `(.*?)`)?/gs)) {

@@ -6,7 +6,7 @@ import { api, ApiError } from '../../lib/api.ts'
 export type Part =
   | { type: 'text'; text: string }
   | { type: 'step'; step: Step; state: 'running' | 'done' | 'failed' | 'refused' }
-  | { type: 'request'; request: Request; reply?: Reply }
+  | { type: 'request'; request: Request; reply?: Reply; /** The AI does not wait for a reply any more. */ ended?: true }
 
 export type Message = {
   id: number
@@ -23,6 +23,9 @@ export type Message = {
 function withEvent(parts: Part[], event: Exclude<ChatEvent, { type: 'end' }>): Part[] {
   if (event.type === 'step') return [...parts, { type: 'step', step: event.step, state: 'running' }]
   if (event.type === 'request') return [...parts, { type: 'request', request: event.request }]
+  if (event.type === 'request-end') {
+    return parts.map((part) => (part.type === 'request' && part.request.id === event.id ? { ...part, ended: true } : part))
+  }
   if (event.type === 'step-end') {
     return parts.map((part) => (part.type === 'step' && part.step.id === event.id ? { ...part, state: event.refused ? 'refused' : event.failed ? 'failed' : 'done' } : part))
   }
@@ -101,12 +104,12 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
   }
 
   /** The first thing that the AI still waits for. */
-  const request = running ? last?.parts.find((part) => part.type === 'request' && !part.reply) : undefined
-  const setReply = (id: number, reply?: Reply) =>
+  const request = running ? last?.parts.find((part) => part.type === 'request' && !part.reply && !part.ended) : undefined
+  const setReply = (id: string, reply?: Reply) =>
     setMessages((all) => all.map((message) => (message === all.at(-1) || message.state === 'running'
       ? { ...message, parts: message.parts.map((part) => (part.type === 'request' && part.request.id === id ? { ...part, reply } : part)) } : message)))
   /** Shown at once. When it did not arrive, the question comes back. */
-  const reply = async (id: number, said: Reply) => {
+  const reply = async (id: string, said: Reply) => {
     setReply(id, said)
     await api.reply(chat, id, said).catch((error: unknown) => {
       setReply(id)

@@ -364,8 +364,8 @@ test('a request that makes no sense never starts anything', async () => {
   assert.equal(starts().length, before)
 })
 
-/** Reads the answer as it comes, and replies to what the AI asks. */
-async function askAndReply(id: string, chat: string, question: string, replies: Json[], more: Json = {}) {
+/** Reads the answer as it comes, and replies to what the AI asks, or does something else. Stops when there is no reply left. */
+async function askAndReply(id: string, chat: string, question: string, replies: (Json | ((path: string) => unknown))[], more: Json = {}) {
   const events: ChatEvent[] = []
   const lines = (await send(id, chat, question, more)).body!.pipeThrough(new TextDecoderStream())
   let left = ''
@@ -376,15 +376,22 @@ async function askAndReply(id: string, chat: string, question: string, replies: 
       events.push(event)
       if (event.type !== 'request') continue
       const path = `/chats/${chat}/requests/${event.request.id}`
-      const wrong = event.request.kind === 'search' ? { answers: [] } : { permission: 'once' }
-      assert.equal((await request(path, { method: 'POST', body: JSON.stringify(wrong) })).status, 422, 'a reply of the other kind')
+      const wrong = event.request.kind === 'search' ? [{ answers: [] }] : [{ permission: 'once' }, { answers: [[]] }, { answers: [[' ']] }]
+      for (const body of wrong) assert.equal((await request(path, { method: 'POST', body: JSON.stringify(body) })).status, 422, 'a reply of the other kind, or without words')
       const reply = replies.shift()
-      if (reply) assert.equal((await request(path, { method: 'POST', body: JSON.stringify(reply) })).status, 200)
+      if (typeof reply === 'function') await reply(path)
+      else if (reply) assert.equal((await request(path, { method: 'POST', body: JSON.stringify(reply) })).status, 200)
       else return events
     }
   }
   return events
 }
+
+const idOf = (events: ChatEvent[]) => {
+  const asked = events.find((event) => event.type === 'request')
+  return asked?.type === 'request' ? asked.request.id : assert.fail('no request')
+}
+const lateReply = async (chat: string, id: unknown) => (await request(`/chats/${chat}/requests/${id}`, { method: 'POST', body: '{"answers":[]}' })).status
 
 test('the AI waits for the reply of the person, and gets it in their words', async () => {
   const [doc, chat] = [await openPlan(), randomUUID()]
@@ -396,7 +403,7 @@ test('the AI waits for the reply of the person, and gets it in their words', asy
   assert.deepEqual(said.slice(0, 2).map(({ answer }) => answer), [['Inside the walls'], ['Area', 'and the height']])
   assert.match(String(said[2]?.answer), /^Skipped/)
   assert.equal(problemOf(events), undefined)
-  assert.equal((await request(`/chats/${chat}/requests/1`, { method: 'POST', body: '{"answers":[]}' })).status, 422, 'nothing waits any more')
+  assert.equal(await lateReply(chat, idOf(events)), 422, 'nothing waits any more')
 })
 
 test('every search asks first, until the person always allows it in this chat', async () => {
@@ -404,15 +411,58 @@ test('every search asks first, until the person always allows it in this chat', 
   const permits = () => logged().filter((entry) => entry.permit).map(({ permit }) => (permit as Json).behavior)
   const before = permits().length
   const no = await askAndReply(doc, chat, 'SEARCH', [{ permission: 'no' }], { search: true })
-  assert.deepEqual(no.find((event) => event.type === 'request'), { type: 'request', request: { id: 1, kind: 'search', words: 'usual door width' } })
+  assert.deepEqual(no.find((event) => event.type === 'request'), { type: 'request', request: { id: idOf(no), kind: 'search', words: 'usual door width' } })
   assert.deepEqual(no.find((event) => event.type === 'step-end'), { type: 'step-end', id: 1, failed: true, refused: true })
   await askAndReply(doc, chat, 'SEARCH', [{ permission: 'always' }], { search: true })
   const free = await askAndReply(doc, chat, 'SEARCH', [], { search: true })
   assert.ok(!free.some((event) => event.type === 'request'))
   assert.deepEqual(permits().slice(before), ['deny', 'allow', 'allow'])
+  assert.deepEqual((logged().findLast((entry) => entry.permit)!.permit as Json).updatedInput, { query: 'usual door width' }, 'nothing goes out that the person did not see')
   const { args } = starts().at(-1)!
   assert.equal(args[args.indexOf('--permission-prompt-tool') + 1], 'mcp__drawing__permit')
   assert.ok(!args[args.indexOf('--allowedTools') + 1]!.includes('WebSearch'), 'or it would not ask')
+})
+
+test('always also allows the searches that wait already, and they leave the page', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  // The second one gets no reply of its own. It has to wait already when the first one gets its reply.
+  const always = async (path: string) => {
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal((await request(path, { method: 'POST', body: '{"permission":"always"}' })).status, 200)
+  }
+  const events = await askAndReply(doc, chat, 'SEARCH TWICE', [always, () => {}], { search: true })
+  assert.equal(problemOf(events), undefined)
+  assert.equal(events.filter(({ type }) => type === 'request-end').length, 2)
+})
+
+test('no other tool can get a permission', async () => {
+  const events = await ask(await openPlan(), randomUUID(), 'SEARCH OTHER TOOL', { search: true })
+  assert.ok(!events.some(({ type }) => type === 'request'))
+  assert.equal((logged().findLast((entry) => entry.permit)!.permit as Json).behavior, 'deny')
+})
+
+test('a question goes away when the AI does not wait for it any more', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const events = await ask(doc, chat, 'INTERVIEW GIVES UP')
+  assert.equal(problemOf(events), undefined)
+  assert.ok(events.findIndex(({ type }) => type === 'request-end') > events.findIndex(({ type }) => type === 'request'))
+  assert.equal(await lateReply(chat, idOf(events)), 422)
+})
+
+test('no reply is accepted after the AI program is gone, or after a stop', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const died = await askAndReply(doc, chat, 'INTERVIEW', [() => process.kill(starts().at(-1)!.pid, 'SIGKILL')])
+  assert.ok(problemOf(died))
+  assert.equal(await lateReply(chat, idOf(died)), 422)
+  const stopped = await askAndReply(doc, chat, 'INTERVIEW', [])
+  await until(() => !isRunning(starts().at(-1)!.pid))
+  assert.equal(await lateReply(chat, idOf(stopped)), 422)
+})
+
+test('two chats never have a question with the same number', async () => {
+  const doc = await openPlan()
+  const [one, two] = [await askAndReply(doc, randomUUID(), 'INTERVIEW', []), await askAndReply(doc, randomUUID(), 'INTERVIEW', [])]
+  assert.notEqual(idOf(one), idOf(two))
 })
 
 test('a stop also ends a question that waits', async () => {

@@ -13,6 +13,7 @@ import { linesOf } from '../lines.ts'
 import { cleanEnvironment, serviceHost } from './environment.ts'
 import { listModels } from './models.ts'
 import { askProgram, findClaude, startProgram, stopProgram } from './program.ts'
+import { quietClock } from './quietClock.ts'
 import { problemOf, Reader, SEARCH, SERVER, toolName } from './reader.ts'
 
 /** When the person has not chosen: quick, good with numbers, and light on their plan. */
@@ -78,23 +79,17 @@ async function answer(turn: Turn) {
   let failed: Error | undefined
   child.once('error', (error) => (failed = error))
   let quiet = false
-  const giveUp = () => {
-    if (turn.isWaiting()) {
-      clock = setTimeout(giveUp, QUIET_MS)
-      return
-    }
+  const clock = quietClock(QUIET_MS, turn.askedUntil, () => {
     quiet = true
     void stopProgram(child)
-  }
-  let clock = setTimeout(giveUp, QUIET_MS)
+  })
   const stop = () => void stopProgram(child)
   signal.addEventListener('abort', stop, { once: true })
   child.stdin.end(turn.question)
 
   try {
     for await (const line of linesOf(child.stdout)) {
-      clearTimeout(clock)
-      clock = setTimeout(giveUp, QUIET_MS)
+      clock.heard()
       if (signal.aborted) break
       const message = parseJson(line)
       if (!message) continue
@@ -110,7 +105,7 @@ async function answer(turn: Turn) {
       if (reader.done) return
     }
   } finally {
-    clearTimeout(clock)
+    clock.stop()
     signal.removeEventListener('abort', stop)
     // Without a reader, it could wait for one forever.
     child.stdout.resume()

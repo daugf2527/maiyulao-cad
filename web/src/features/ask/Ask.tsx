@@ -10,6 +10,7 @@ import { Problem } from '../../ui/Status'
 import { BarMotion } from './BarMotion'
 import { Composer } from './Composer'
 import { Conversation } from './Conversation'
+import { QuestionBar } from './QuestionBar'
 import { RequestCard, type Progress } from './RequestCard'
 import { RestBar } from './RestBar'
 import { keepPress } from './keepPress'
@@ -147,20 +148,26 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
   const step = last?.parts.at(-1)
   const doing = running ? (step?.type === 'step' && step.state === 'running' ? (step.step.title ?? ask.steps[step.step.tool]) : ask.thinking) : null
 
+  const waiting = request && (request.kind === 'search' ? ask.maySearch : request.questions[progress?.id === request.id ? progress.index : 0]?.question)
+  const toAnswer = () => {
+    onWide(false)
+    onOpen()
+  }
+
   return (
     <>
       {!inPanel && (wide ? (
         <div ref={dock} className="flex max-w-full flex-col items-center gap-2">
           {todo && <div ref={fluidHeight} data-keeps-keys onKeyDown={({ key }) => key === 'Escape' && onWide(false)} className="floating pop flex max-h-80 w-120 max-w-full flex-col items-start gap-2 overflow-y-auto rounded-xl p-3">{todo}</div>}
+          {waiting && <QuestionBar question={waiting} onAnswer={toAnswer} />}
           {composer}
         </div>
-      ) : (
+      ) : waiting ? <QuestionBar ref={bar} question={waiting} onAnswer={toAnswer} /> : (
         <RestBar
           ref={bar}
           selected={about.selected.length}
           draft={draft}
           doing={doing}
-          question={request && (request.kind === 'search' ? ask.maySearch : request.questions[progress?.id === request.id ? progress.index : 0]?.question)}
           unseen={unseen ? (last?.state === 'failed' ? 'failed' : 'ready') : undefined}
           onOpen={() => onWide(true)}
           onStop={chat.stop}
@@ -183,6 +190,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
           )}
           {inPanel && (
             <div ref={fluidHeight} className="flex min-h-0 flex-col justify-end p-2 pt-1">
+              <p role="status" className="sr-only">{waiting && `${ask.aiAsks}: ${waiting}`}</p>
               {request ? (
                 <RequestCard
                   key={request.id}

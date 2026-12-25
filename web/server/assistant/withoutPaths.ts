@@ -13,7 +13,7 @@ export function withoutPaths(tool: Tool, ...folders: string[]): Tool {
   const hide = (text: string) => forms.reduce((left, form) => left.replaceAll(form, '.'), text)
   return {
     ...tool,
-    run: (input) => tool.run(input).then(hide, (error: unknown) => {
+    run: (input, gone) => tool.run(input, gone).then(hide, (error: unknown) => {
       throw error instanceof CliError ? new CliError(error.code, hide(error.message)) : error
     }),
   }

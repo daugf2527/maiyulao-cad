@@ -42,7 +42,7 @@ const MAX_ENDED = 1000
 async function openChat(): Promise<Chat> {
   const [drawing, own] = await Promise.all([createFolder(), createFolder()])
   await mkdir(path.join(own.path, 'work'))
-  const chat: Chat = { drawing, own, program: new CadProgram(drawing.path), lastUsed: Date.now(), requests: new Map(), requestCount: 0 }
+  const chat: Chat = { drawing, own, program: new CadProgram(drawing.path), lastUsed: Date.now(), requests: new Map(), askedUntil: 0 }
   open.add(chat)
   return chat
 }
@@ -91,9 +91,9 @@ export async function restChat(id: string) {
 }
 
 /** The person replied to something that the AI asked. */
-export async function replyTo(id: string, number: number, reply: Reply) {
+export async function replyTo(id: string, asked: string, reply: Reply) {
   const chat = await chats.get(id)?.catch(() => null)
-  const request = chat?.requests.get(number)
+  const request = chat?.requests.get(asked)
   if (!request || ('permission' in reply) !== (request.kind === 'search')) throw new CliError('BAD_REQUEST', 'Nothing waits for this reply.')
   request.reply(reply)
 }
@@ -137,11 +137,11 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     send({ type: 'step', step: { id, tool: 'search', title: shortTitle(words) } })
     return (failed: boolean) => send({ type: 'step-end', id, failed, ...(refused.delete(words) && { refused: true }) })
   }
-  const person = personFor(chat, search, signal, send, (words) => refused.add(words))
+  const over = new AbortController()
+  const person = personFor(chat, search, AbortSignal.any([signal, over.signal]), send, (words) => refused.add(words))
   const scripts = new Set<Promise<Json>>()
-  let isOver = false
   const run = async (code: string) => {
-    if (isOver) throw new CliError('STOPPED', 'The answer was stopped.')
+    if (over.signal.aborted) throw new CliError('STOPPED', 'The answer was stopped.')
     const script = runScript(chat, name, layout, code)
     scripts.add(script)
     return script.finally(() => scripts.delete(script))
@@ -153,7 +153,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
   try {
     const turn = {
       question: wordsFor(question, { changed: chat.session !== undefined && chat.seen !== seen, selected: selected.length, search }),
-      isWaiting: () => chat.requests.size > 0, instructions: INSTRUCTIONS, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
+      askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: INSTRUCTIONS, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
       onSearch,
       onText: (text: string) => send({ type: 'text', text }),
       onSession: (session: Session) => {
@@ -172,7 +172,8 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     chat.seen = seen
     chat.hasAnswered = true
   } finally {
-    isOver = true
+    // Also ends what still waits for the person. A program that died cannot hear the reply.
+    over.abort()
     tools.close()
     // It would hold up the next question, and then clean up the folder with the name of the old copy.
     if (scripts.size > 0) chat.program.stop()

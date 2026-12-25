@@ -14,6 +14,8 @@ type Options = Parameters<typeof useChat>[0]
 type Call = { url: string; body: Record<string, unknown>; signal?: AbortSignal; send: (...events: ChatEvent[]) => Promise<void>; close: () => Promise<void> }
 
 const calls: Call[] = []
+/** The next requests do not arrive. */
+let isDown = false
 globalThis.fetch = (async (url: string, init: RequestInit) => {
   let stream!: ReadableStreamDefaultController<Uint8Array>
   const body = new ReadableStream<Uint8Array>({ start: (controller) => void (stream = controller) })
@@ -34,6 +36,7 @@ globalThis.fetch = (async (url: string, init: RequestInit) => {
     }),
     close: () => step(() => stream.close()),
   })
+  if (isDown) throw new TypeError('no network')
   return new Response(url.includes('/ask') ? body : '{}')
 }) as typeof fetch
 const asks = () => calls.filter(({ url }) => url.includes('/ask'))
@@ -43,6 +46,7 @@ let leave = () => {}
 afterEach(() => {
   leave()
   calls.length = 0
+  isDown = false
 })
 function open(first: Partial<Options> = {}) {
   const now: { chat: ReturnType<typeof useChat> } = { chat: undefined! }
@@ -183,14 +187,20 @@ test('a question of the AI waits for the reply, and comes back when the reply di
   const { now, ready } = open()
   await ready
   await act(async () => now.chat.send('Make a schedule'))
-  const request = { id: 1, kind: 'search' as const, words: 'door width' }
+  const request = { id: 'one', kind: 'search' as const, words: 'door width' }
   await asks()[0]!.send({ type: 'request', request })
   assert.deepEqual(now.chat.request, request)
-  await act(async () => void (await now.chat.reply(1, { permission: 'once' })))
+  isDown = true
+  await act(async () => assert.rejects(now.chat.reply('one', { permission: 'once' })))
+  assert.deepEqual(now.chat.request, request)
+  isDown = false
+  await act(async () => void (await now.chat.reply('one', { permission: 'once' })))
   assert.equal(now.chat.request, undefined)
   assert.deepEqual(calls.at(-1)?.body, { permission: 'once' })
-  await asks()[0]!.send({ type: 'request', request: { ...request, id: 2 } })
-  assert.deepEqual(now.chat.request, { ...request, id: 2 })
+  await asks()[0]!.send({ type: 'request', request: { ...request, id: 'two' } }, { type: 'request', request: { ...request, id: 'three' } })
+  assert.deepEqual(now.chat.request, { ...request, id: 'two' })
+  await asks()[0]!.send({ type: 'request-end', id: 'two' })
+  assert.deepEqual(now.chat.request, { ...request, id: 'three' }, 'the AI does not wait for the second one any more')
   await act(async () => now.chat.stop())
   assert.equal(now.chat.request, undefined, 'nobody waits after a stop')
 })

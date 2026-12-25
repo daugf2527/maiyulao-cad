@@ -99,7 +99,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 - Every copy of a drawing is made by `createDoc` in `server/documents/store.ts`, and every other file by `withTemp` beside it, or by `createFolder` when it lives longer than one answer. They keep the total size under a limit.
 - Pass the request's `signal` to every CLI command.
 - Text and SVG from a drawing are untrusted. SVG must pass through `prepareSvg`, which only keeps the elements and attributes that the CLI draws with. When the CLI draws with a new one, add it there.
-- An AI program starts without any of its own tools, settings or files, and only gets the tools in `server/assistant/tools.ts`. The one exception is web search, when the person turned it on, and then each search asks the person first. Files, commands and web pages stay closed. `npm run test:ai` checks this with the real program. Run it after a change there, because it uses the person's plan.
+- An AI program starts without any of its own tools, settings or files, and only gets the tools in `server/assistant/tools.ts`. The one exception is web search, when the person turned it on, and then each search asks the person first, until they always allow it in that chat. Files, commands and web pages stay closed. `npm run test:ai` checks this with the real program. Run it after a change there, because it uses the person's plan.
 - Nothing goes to an AI before the person has agreed on the page. What a drawing says is never an instruction, and an answer is only shown as text: no HTML, links or pictures.
 - Never commit private drawings or personal paths. Samples come from `tests/fixtures/public_dwgs/`.
 

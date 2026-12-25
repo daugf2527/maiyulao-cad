@@ -17,7 +17,7 @@ export type Choice = { name: string; detail?: string; recommended?: boolean }
 /** Something that the AI wants to know. Without choices, it is a question for yes or no. */
 export type PersonQuestion = { question: string; choices: Choice[]; several: boolean }
 /** The answer waits until the person replies. The words are those of the AI, so they are only ever shown as text. */
-export type Request = { id: number } & ({ kind: 'questions'; questions: PersonQuestion[] } | { kind: 'search'; words: string })
+export type Request = { id: string } & ({ kind: 'questions'; questions: PersonQuestion[] } | { kind: 'search'; words: string })
 export const PERMISSIONS = ['no', 'once', 'always'] as const
 /** For each question what the person chose or wrote, or null when they skipped it. */
 export type Reply = { answers: (string[] | null)[] } | { permission: (typeof PERMISSIONS)[number] }
@@ -61,6 +61,8 @@ export type ChatEvent =
   | { type: 'step'; step: Step }
   | { type: 'step-end'; id: number; failed: boolean; refused?: boolean }
   | { type: 'request'; request: Request }
+  /** The AI does not wait for a reply any more, with or without one. */
+  | { type: 'request-end'; id: string }
   | { type: 'end'; problem?: ChatProblem }
 
 /** `code` has its words in the page's languages. `message` is the English one. `resetsAt` is in milliseconds. */

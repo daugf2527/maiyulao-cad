@@ -16,8 +16,11 @@ export type Tool = {
   waits?: boolean
   /** Not for the AI, only for the program it runs in. */
   isHidden?: boolean
-  /** Gives the answer for the AI. An error it throws is told to the AI, which can then try something else. */
-  run: (input: Json) => Promise<string>
+  /**
+   * Gives the answer for the AI. An error it throws is told to the AI, which can then try something else.
+   * `gone` tells that nobody waits for the answer any more.
+   */
+  run: (input: Json, gone: AbortSignal) => Promise<string>
 }
 
 const MAX_REQUEST = 1024 * 1024
@@ -37,7 +40,7 @@ function sameKey(sent: string | undefined, key: string): boolean {
 export async function openDoor(tools: Tool[]): Promise<ToolDoor & { close: () => void }> {
   const key = randomBytes(32).toString('hex')
 
-  const answer = async ({ method, params }: Json): Promise<Json> => {
+  const answer = async ({ method, params }: Json, gone: AbortSignal): Promise<Json> => {
     const { name, arguments: input, protocolVersion } = (params ?? {}) as Json
     if (method === 'initialize') {
       return { protocolVersion: typeof protocolVersion === 'string' ? protocolVersion : VERSION, capabilities: { tools: {} }, serverInfo: { name: 'maiyulao-web', version: '1' } }
@@ -46,7 +49,7 @@ export async function openDoor(tools: Tool[]): Promise<ToolDoor & { close: () =>
     const tool = method === 'tools/call' && tools.find((one) => one.name === name)
     if (!tool) return Promise.reject(new Error('Not here.'))
     try {
-      return { content: [{ type: 'text', text: await tool.run((input ?? {}) as Json) }] }
+      return { content: [{ type: 'text', text: await tool.run((input ?? {}) as Json, gone) }] }
     } catch (error) {
       const said = error instanceof CliError ? error.message : 'This did not work.'
       return { content: [{ type: 'text', text: said }], isError: true }
@@ -64,6 +67,8 @@ export async function openDoor(tools: Tool[]): Promise<ToolDoor & { close: () =>
     // A message without a number is only news, such as "initialized".
     if (body.id === undefined) return send(202)
     const { id } = body
+    const gone = new AbortController()
+    response.once('close', () => gone.abort())
     const isLong = body.method === 'tools/call' && tools.some(({ name, waits }) => waits && name === (body.params as Json | undefined)?.name)
     if (isLong) {
       const say = (message: Json) => response.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', ...message })}\n\n`)
@@ -75,11 +80,11 @@ export async function openDoor(tools: Tool[]): Promise<ToolDoor & { close: () =>
       }, ALIVE_MS)
       response.once('close', () => clearInterval(alive))
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).flushHeaders()
-      say({ id, result: await answer(body) })
+      say({ id, result: await answer(body, gone.signal) })
       response.end()
       return
     }
-    await answer(body).then(
+    await answer(body, gone.signal).then(
       (result) => send(200, { jsonrpc: '2.0', id, result }),
       () => send(200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Not here.' } }),
     )

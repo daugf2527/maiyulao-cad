@@ -176,11 +176,11 @@ function readQuestions(input: Json): PersonQuestion[] {
   return questions
 }
 
-/** What the person can be asked. Ends when they replied, or when the answer is stopped. */
+/** What the person can be asked. Ends when they replied, or when `gone` says that the AI does not wait any more. */
 export type Person = {
-  ask: (questions: PersonQuestion[]) => Promise<Reply>
+  ask: (questions: PersonQuestion[], gone: AbortSignal) => Promise<Reply>
   /** True when these words may go to the internet. Not there while the search is off. */
-  allowSearch?: (words: string) => Promise<boolean>
+  allowSearch?: (words: string, gone: AbortSignal) => Promise<boolean>
 }
 
 const personTools = ({ ask: askPerson, allowSearch }: Person): Tool[] => [
@@ -189,9 +189,9 @@ const personTools = ({ ask: askPerson, allowSearch }: Person): Tool[] => [
     description: ASK_PERSON,
     inputSchema: ASK_PERSON_INPUT,
     waits: true,
-    run: async (input) => {
+    run: async (input, gone) => {
       const questions = readQuestions(input)
-      const reply = await askPerson(questions)
+      const reply = await askPerson(questions, gone)
       const answers = 'answers' in reply ? reply.answers : []
       return JSON.stringify(questions.map(({ question }, i) => ({ question, answer: answers[i] ?? 'Skipped. Decide this yourself, and say what you took.' })))
     },
@@ -204,11 +204,12 @@ const personTools = ({ ask: askPerson, allowSearch }: Person): Tool[] => [
     inputSchema: { type: 'object', properties: { tool_name: { type: 'string' }, input: { type: 'object' } } },
     waits: true,
     isHidden: true,
-    run: async ({ tool_name: tool, input }: Json) => {
+    run: async ({ tool_name: tool, input }: Json, gone: AbortSignal) => {
       const { query } = (input ?? {}) as Json
-      const isAllowed = tool === 'WebSearch' && typeof query === 'string' && (await allowSearch(query))
+      const isAllowed = tool === 'WebSearch' && typeof query === 'string' && (await allowSearch(query, gone))
       return JSON.stringify(isAllowed
-        ? { behavior: 'allow', updatedInput: input }
+        // Only what the person saw. The program can also give names of websites, which would go out too.
+        ? { behavior: 'allow', updatedInput: { query } }
         : { behavior: 'deny', message: 'The person does not allow this search. Do not try it again. Answer without it, and say what is missing.' })
     },
   }] : []),

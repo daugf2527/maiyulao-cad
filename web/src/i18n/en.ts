@@ -91,6 +91,7 @@ export const en = {
     ownAnswer: 'Or write your own answer',
     skip: 'Skip',
     skipped: 'Skipped',
+    notAnswered: 'Not answered',
     back: 'Back',
     next: 'Next',
     yes: 'Yes',
@@ -122,7 +123,7 @@ export const en = {
     thinking: 'Thinking…',
     /** When the AI gives a step no title. */
     steps: { look: 'Look at the drawing', ask: 'Ask the drawing', search: 'Search the web' },
-    searchOn: 'Web search is on. Claude asks before each search.',
+    searchOn: 'Web search is on. Claude asks before each search, unless you always allow it.',
     stepFailed: 'This did not work',
     stopped: 'Stopped',
     model: 'Model',

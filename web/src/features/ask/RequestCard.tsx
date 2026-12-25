@@ -6,13 +6,13 @@ import { IconButton } from '../../ui/Buttons'
 import { joinRefs } from '../../ui/joinRefs'
 import { takeKeyboard } from './keyboard'
 
-/** Someone who was writing may still press Enter. That must not answer a question they have not seen. */
+/** Someone may still be writing, or click twice. That must not answer a question that they have not seen yet. */
 const CALM_MS = 600
 
 /** What the person picked and wrote for one question. */
 type Answer = { picked: string[]; own: string }
 /** How far the person is. It outlives the card, so closing the chat loses nothing. */
-export type Progress = { id: number; index: number; answers: Answer[]; replies: (string[] | null)[] }
+export type Progress = { id: string; index: number; answers: Answer[]; replies: (string[] | null)[] }
 
 type Props = {
   ref?: Ref<HTMLDivElement>
@@ -33,12 +33,12 @@ export function RequestCard({ ref, request, progress, onProgress, onReply, onSto
   }
   return (
     <Card ref={ref} icon={<GlobeIcon className="size-3.5" />} title={ask.permission} question={ask.maySearch} onStop={onStop}>
-      <p className="px-1.5 pb-2 text-xs break-words text-muted">{ask.onlyThese(request.words)}</p>
-      <div className="flex gap-1">
+      <p className="mb-2 min-h-8 overflow-y-auto px-1.5 text-xs break-words text-muted">{ask.onlyThese(request.words)}</p>
+      <div className="flex shrink-0 gap-1">
         <button type="button" className="control outlined flex-1 text-xs text-ink" onClick={() => onReply({ permission: 'no' })}>{ask.no}</button>
         <button type="button" className="primary flex-1 text-xs" onClick={() => onReply({ permission: 'once' })}>{ask.yesOnce}</button>
       </div>
-      <button type="button" className="control mt-0.5 w-full text-xs" onClick={() => onReply({ permission: 'always' })}>{ask.always}</button>
+      <button type="button" className="control mt-0.5 w-full shrink-0 text-xs" onClick={() => onReply({ permission: 'always' })}>{ask.always}</button>
     </Card>
   )
 }
@@ -71,6 +71,16 @@ function Questions({ ref, questions, progress, onProgress, onReply, onStop }: Qu
     else onProgress({ ...progress, replies: next, index: index + 1 })
   }
   const onKey = (event: KeyboardEvent, isWriting: boolean) => {
+    const way = isWriting ? 0 : event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+    if (way !== 0 && choices.length > 0) {
+      const buttons = [...event.currentTarget.querySelectorAll<HTMLElement>('.choice')]
+      const focused = buttons.indexOf(document.activeElement as HTMLElement)
+      const from = focused >= 0 ? focused : choices.findIndex(({ name }) => answer.picked.includes(name))
+      const to = from < 0 ? (way > 0 ? 0 : choices.length - 1) : (from + way + choices.length) % choices.length
+      buttons[to]?.focus()
+      if (!several) pick(choices[to]!.name)
+      return true
+    }
     if (event.key === 'Enter' && words.length > 0 && choices.length > 0) {
       go(words)
       return true
@@ -103,7 +113,7 @@ function Questions({ ref, questions, progress, onProgress, onReply, onStop }: Qu
         </>
       ) : (
         <>
-          <div role={several ? 'group' : 'radiogroup'} aria-label={question} className="-mx-0.5 flex min-h-0 flex-col gap-0.5 overflow-y-auto px-0.5 py-px">
+          <div role={several ? 'group' : 'radiogroup'} aria-label={question} className="-mx-0.5 flex min-h-14 flex-col gap-0.5 overflow-y-auto px-0.5 py-px">
             {choices.map(({ name, detail, recommended }, i) => (
               <button
                 key={name}
@@ -168,11 +178,13 @@ function Card({ ref, icon, title, question, step = 0, onKey, onStop, children }:
   const box = useRef<HTMLDivElement>(null)
   // The question field is still there while this is drawn the first time. Someone who works on the drawing keeps the keyboard.
   const [wasInUse] = useState(() => document.activeElement?.closest('[data-ask]') != null)
-  const shownAt = useRef(0)
-  useEffect(() => {
-    shownAt.current = performance.now()
-    return wasInUse && box.current ? takeKeyboard(box.current) : undefined
-  }, [wasInUse])
+  const calmUntil = useRef(0)
+  const waitForCalm = () => {
+    calmUntil.current = performance.now() + CALM_MS
+  }
+  const isCalm = () => performance.now() >= calmUntil.current
+  useEffect(waitForCalm, [step])
+  useEffect(() => (wasInUse && box.current ? takeKeyboard(box.current) : undefined), [wasInUse])
   // The button that was pressed may be gone with the question before.
   useEffect(() => {
     if (step > 0) box.current?.focus({ preventScroll: true })
@@ -183,9 +195,12 @@ function Card({ ref, icon, title, question, step = 0, onKey, onStop, children }:
     // Letters would start a command on the drawing.
     event.stopPropagation()
     const isWriting = event.target instanceof HTMLInputElement
-    const isOnButton = event.target instanceof HTMLButtonElement && !event.target.matches('.choice')
-    if (event.repeat || (event.key === 'Enter' && (isOnButton || performance.now() - shownAt.current < CALM_MS))) return
-    if (onKey?.(event, isWriting)) event.preventDefault()
+    const isOnButton = event.target instanceof HTMLButtonElement
+    // The browser presses the button. On a choice that is picked already, Enter goes on.
+    if (event.repeat || (event.key === 'Enter' && isOnButton && !(event.target as Element).matches('.choice[aria-checked="true"]'))) return
+    if (isCalm() && onKey?.(event, isWriting)) event.preventDefault()
+    // They are still writing what they wrote before this came.
+    else if (!isWriting && !isOnButton && event.key.length === 1) waitForCalm()
   }
   return (
     <div
@@ -195,7 +210,7 @@ function Card({ ref, icon, title, question, step = 0, onKey, onStop, children }:
       tabIndex={-1}
       data-ask
       data-keeps-keys
-      className="rise flex min-h-0 flex-col rounded-xl bg-raised p-1.5 shadow-[inset_0_0_0_1px_var(--line)] outline-none"
+      className="rise flex min-h-0 flex-col overflow-y-auto rounded-xl bg-raised p-1.5 shadow-[inset_0_0_0_1px_var(--line)] outline-none"
       onKeyDown={onKeyDown}
     >
       <div className="flex shrink-0 items-center gap-1.5 pl-1.5 text-xs text-accent-ink">
@@ -203,7 +218,7 @@ function Card({ ref, icon, title, question, step = 0, onKey, onStop, children }:
         <span className="flex-1">{title}</span>
         <IconButton label={ask.stop} onClick={onStop}><SquareIcon className="size-3 fill-current" /></IconButton>
       </div>
-      <div key={step} className={`flex min-h-0 flex-col ${step > 0 ? 'rise' : ''}`}>
+      <div key={step} onClickCapture={(event) => !isCalm() && event.stopPropagation()} className={`flex min-h-0 flex-col ${step > 0 ? 'rise' : ''}`}>
         <p className="shrink-0 px-1.5 pb-2 font-semibold break-words text-ink">{question}</p>
         {children}
       </div>

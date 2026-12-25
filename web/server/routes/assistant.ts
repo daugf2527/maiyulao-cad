@@ -13,10 +13,14 @@ const NAME = /^[A-Za-z0-9][\w.:/@[\]-]{0,199}$/
 const isName = (value: unknown): value is string | undefined => value === undefined || (typeof value === 'string' && NAME.test(value))
 
 const MAX_REPLY = 20
+/** A browser may give up on an answer without any news, and a person can take long to reply. */
+const ALIVE_MS = 15_000
 function parseReply({ permission, answers }: Json): Reply {
   const allowed = PERMISSIONS.find((one) => one === permission)
   if (allowed) return { permission: allowed }
-  const isAnswer = (one: unknown) => one === null || (Array.isArray(one) && one.length <= MAX_REPLY && one.every((words) => typeof words === 'string' && words.length <= MAX_QUESTION))
+  // Without any words, the question was skipped, which is null.
+  const isAnswer = (one: unknown) =>
+    one === null || (Array.isArray(one) && one.length > 0 && one.length <= MAX_REPLY && one.every((words) => typeof words === 'string' && words.trim() && words.length <= MAX_QUESTION))
   if (!Array.isArray(answers) || answers.length > MAX_REPLY || !answers.every(isAnswer)) throw badRequest()
   return { answers: answers as (string[] | null)[] }
 }
@@ -46,7 +50,8 @@ export const assistantRoutes = new Hono()
       start: async (stream) => {
         const encoder = new TextEncoder()
         const write = (event: ChatEvent) => !left.signal.aborted && stream.enqueue(encoder.encode(`${JSON.stringify(event)}\n`))
-        await askChat(doc, question, AbortSignal.any([left.signal, c.req.raw.signal]), gather(write))
+        const alive = setInterval(() => !left.signal.aborted && stream.enqueue(encoder.encode('\n')), ALIVE_MS)
+        await askChat(doc, question, AbortSignal.any([left.signal, c.req.raw.signal]), gather(write)).finally(() => clearInterval(alive))
         if (!left.signal.aborted) stream.close()
       },
       // The page pressed Stop, or is gone.
@@ -55,7 +60,7 @@ export const assistantRoutes = new Hono()
     return new Response(lines, { headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' } })
   })
   .post('/chats/:chat/requests/:request', async (c) => {
-    await replyTo(chatOf(c), Number(c.req.param('request')), parseReply(await bodyOf(c)))
+    await replyTo(chatOf(c), c.req.param('request'), parseReply(await bodyOf(c)))
     return c.json({ ok: true })
   })
   .post('/chats/:chat/rest', async (c) => {

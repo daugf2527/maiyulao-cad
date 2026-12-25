@@ -61,7 +61,8 @@ async function* linesOf<T>(response: Response): AsyncGenerator<T> {
       if (done) return
       const lines = (open + value).split('\n')
       open = lines.pop()!
-      for (const line of lines) yield JSON.parse(line) as T
+      // An empty line only says that the helper is still there.
+      for (const line of lines) if (line) yield JSON.parse(line) as T
     }
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error
@@ -110,7 +111,7 @@ export const api = {
     yield* linesOf<ChatEvent>(await call(`/docs/${id}/ask`, { ...asJson(question), signal }))
   },
   /** Answers something that the AI asked the person. */
-  reply: (chat: string, request: number, reply: Reply) => call(`/chats/${chat}/requests/${request}`, asJson(reply)),
+  reply: (chat: string, request: string, reply: Reply) => call(`/chats/${chat}/requests/${request}`, asJson(reply)),
   /** Nobody looks at the chat now, so the helper can stop its programs. */
   restChat: (chat: string) => void call(`/chats/${chat}/rest`, { method: 'POST' }).catch(() => {}),
   /** The page may be closing, so the browser has to finish this on its own. */
