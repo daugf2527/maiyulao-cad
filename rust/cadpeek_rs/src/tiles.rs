@@ -1999,6 +1999,10 @@ pub struct TilePyramidOutcome {
     pub truncated: bool,
     pub bounds: [f64; 4],
     pub cad_bbox: [f64; 4],
+    /// Padded/square CAD coordinate grid mapped onto the tile pyramid (for HUD inverse projection),
+    /// kept separate so `cad_bbox` conserves the exact unpadded drawing `smart_bbox`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_grid_bbox: Option<[f64; 4]>,
     pub wgs84_bbox: Option<[f64; 4]>,
     pub mercator_bbox: Option<[f64; 4]>,
     pub epsg: Option<u32>,
@@ -2218,7 +2222,7 @@ const TILE_META = {meta_json};
       map.on('zoomend', () => updateHUD(null));
       updateHUD(null);
     }} else {{
-      const b = TILE_META.cad_bbox;
+      const b = TILE_META.tile_grid_bbox || TILE_META.bounds;
       const maxZ = TILE_META.max_zoom;
       const worldSize = ts * Math.pow(2, maxZ);
       const map = L.map('map', {{ crs: L.CRS.Simple, minZoom: TILE_META.min_zoom, maxZoom: maxZ + 2 }});
@@ -2958,6 +2962,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let rad = -prepared.ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
+    let unpadded_cad_bbox = prepared.smart_bbox.unwrap_or(raw_cad_bbox);
     let cad_box = if let Some((xmin, ymin, xmax, ymax)) = prepared.smart_bbox {
         let bw = (xmax - xmin).abs();
         let bh = (ymax - ymin).abs();
@@ -3060,6 +3065,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             truncated: gj_truncated,
             bounds: bounds_out,
             cad_bbox: [cad_box.0, cad_box.1, cad_box.2, cad_box.3],
+            tile_grid_bbox: None,
             wgs84_bbox: wgs84_out,
             mercator_bbox: mercator_out,
             epsg: mapper.as_ref().and_then(|m| m.epsg),
@@ -3200,7 +3206,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     // Enumerate intersecting tile candidates across min_z..=max_z
     let mut zoom_grid_capped = false;
     let mut max_candidate_zoom: Option<u32> = None;
-    let (mode_str, bounds_out, cad_out_box, wgs84_out, mercator_out, candidates) =
+    let (mode_str, bounds_out, tile_grid_bbox, wgs84_out, mercator_out, candidates) =
         if let Some(ref m) = mapper {
             let mbox = m.bbox_cad_to_mercator(cad_box);
             let (lon_min, lat_min) = mercator_to_lonlat(mbox.0, mbox.1);
@@ -3225,7 +3231,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             (
                 "geo_xyz".to_string(),
                 [lon_min, lat_min, lon_max, lat_max],
-                [cad_box.0, cad_box.1, cad_box.2, cad_box.3],
+                Some([cad_box.0, cad_box.1, cad_box.2, cad_box.3]),
                 Some([lon_min, lat_min, lon_max, lat_max]),
                 Some([mbox.0, mbox.1, mbox.2, mbox.3]),
                 cands,
@@ -3260,7 +3266,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             (
                 "local_deepzoom".to_string(),
                 [sq_xmin, sq_ymin, sq_xmax, sq_ymax],
-                [sq_xmin, sq_ymin, sq_xmax, sq_ymax],
+                Some([sq_xmin, sq_ymin, sq_xmax, sq_ymax]),
                 None,
                 None,
                 cands,
@@ -3499,7 +3505,13 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         capped_by_max_tiles,
         truncated: tile_truncated,
         bounds: bounds_out,
-        cad_bbox: cad_out_box,
+        cad_bbox: [
+            unpadded_cad_bbox.0,
+            unpadded_cad_bbox.1,
+            unpadded_cad_bbox.2,
+            unpadded_cad_bbox.3,
+        ],
+        tile_grid_bbox,
         wgs84_bbox: wgs84_out,
         mercator_bbox: mercator_out,
         epsg: mapper.as_ref().and_then(|m| m.epsg),

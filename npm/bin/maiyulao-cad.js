@@ -166,7 +166,11 @@ function resolveBinary() {
     "release",
     binName
   );
-  if (isExecutableFile(localDev) && !isSelfWrapper(localDev)) {
+  if (
+    process.env.MAIYULAO_CAD_USE_LOCAL_DEV === "1" &&
+    isExecutableFile(localDev) &&
+    !isSelfWrapper(localDev)
+  ) {
     return localDev;
   }
 
@@ -178,6 +182,10 @@ function resolveBinary() {
     if (isExecutableFile(candidate) && !isSelfWrapper(candidate)) {
       return fs.realpathSync(candidate);
     }
+  }
+
+  if (isExecutableFile(localDev) && !isSelfWrapper(localDev)) {
+    return localDev;
   }
 
   return null;
