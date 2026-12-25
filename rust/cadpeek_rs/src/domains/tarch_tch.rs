@@ -61,6 +61,8 @@ const T20_0C13_RUPTURE_HDR34: u64 = 0x304e_0213;
 const T20_0C13_HVACDUCT_TAIL30: u64 = 0x1031_3aaa;
 /// Exact 12-bit encoding of two zero `BD3(0, 0, 0)` anchors (`6 x 0b10`) closing a `TCH_MULTILEADER`.
 const T20_0C13_MLEADER_ZERO_BD3_TAIL12: u64 = 0xaaa;
+const MAX_SHEET_DIM: usize = 512;
+const MAX_SHEET_CELLS: usize = 4096;
 const T20_0C13_ELEV_ALT_POS_OFFSET: i64 = 61;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1474,16 +1476,325 @@ fn decode_0c13_multileader(
     None
 }
 
+struct SheetStreamReader<'a> {
+    raw: &'a [u8],
+    reader: TchBitReader<'a>,
+    end: i64,
+    key: (u32, u8),
+}
+
+impl<'a> SheetStreamReader<'a> {
+    fn new(raw: &'a [u8], stream: (i64, i64), key: (u32, u8)) -> Self {
+        Self {
+            raw,
+            reader: TchBitReader::new(raw, stream.0),
+            end: stream.1,
+            key,
+        }
+    }
+
+    fn read_raw(&mut self) -> Option<String> {
+        if self.reader.position >= self.end {
+            return None;
+        }
+        self.reader.read_utf16_string_strict()
+    }
+
+    fn read_num(&mut self) -> Option<f64> {
+        let raw = self.read_raw()?;
+        parse_0c13_number_keyed(&raw, self.key)
+    }
+
+    fn read_int(&mut self) -> Option<i64> {
+        let v = self.read_num()?;
+        let r = v.round();
+        if !v.is_finite() || (v - r).abs() > 1e-6 || r < i64::MIN as f64 || r > i64::MAX as f64 {
+            return None;
+        }
+        Some(r as i64)
+    }
+
+    fn read_style(&mut self, fmt: i64) -> Option<f64> {
+        let (_b0, _b1, _wf, ht) = (self.read_int()?, self.read_int()?, self.read_num()?, self.read_num()?);
+        if fmt == 2 && self.read_int()? != 0 {
+            return None;
+        }
+        Some(ht)
+    }
+
+    fn read_cell(&mut self) -> Option<(Option<String>, Option<f64>)> {
+        if self.read_int()? != 0 {
+            return None;
+        }
+        let c1 = self.read_int()?;
+        if !(0..=0x3f).contains(&c1) {
+            return None;
+        }
+        if (c1 & 0x01) != 0 {
+            let _ = self.read_int()?;
+        }
+        if (c1 & 0x02) != 0 {
+            let _ = self.read_int()?;
+        }
+        let cell_ht = if (c1 & 0x20) != 0 {
+            Some(self.read_num()?).filter(|v| finite_pos(*v))
+        } else {
+            None
+        };
+        if (c1 & 0x10) != 0 {
+            let _ = self.read_int()?;
+        }
+        let _c2 = self.read_int()?;
+        let raw = self.read_raw()?;
+        let clean = normalize_tarch_label_text(&raw).trim().to_string();
+        Some(((!clean.is_empty()).then_some(clean), cell_ht))
+    }
+
+    fn remaining_count(&self) -> Option<usize> {
+        let mut r = TchBitReader::new(self.raw, self.reader.position);
+        let mut count = 0usize;
+        while r.position < self.end {
+            let _ = r.read_utf16_string_strict()?;
+            count += 1;
+            if count > 16 {
+                return None;
+            }
+        }
+        (r.position == self.end).then_some(count)
+    }
+}
+
+fn read_0c13_sheet_dims(sr: &mut SheetStreamReader<'_>) -> Option<(Vec<f64>, Vec<f64>)> {
+    let n_cols = usize::try_from(sr.read_int()?).ok()?;
+    if !(1..=MAX_SHEET_DIM).contains(&n_cols) {
+        return None;
+    }
+    let mut col_widths = Vec::with_capacity(n_cols);
+    for _ in 0..n_cols {
+        if sr.read_int()? == 1 {
+            let _ = sr.read_int()?;
+        }
+        let (_fb, _x2, _x1) = (sr.read_int()?, sr.read_int()?, sr.read_int()?);
+        let cw = sr.read_num()?;
+        if !finite_nonneg(cw) {
+            return None;
+        }
+        col_widths.push(cw);
+    }
+    let n_rows = usize::try_from(sr.read_int()?).ok()?;
+    if !(1..=MAX_SHEET_DIM).contains(&n_rows) || n_rows.saturating_mul(n_cols) > MAX_SHEET_CELLS {
+        return None;
+    }
+    let mut row_heights = Vec::with_capacity(n_rows);
+    for ri in 0..n_rows {
+        if ri > 0 {
+            let _rz = sr.read_int()?;
+        }
+        if sr.read_int()? == 1 {
+            let _ = (sr.read_int()?, sr.read_num()?);
+        }
+        let _rf = sr.read_int()?;
+        let rh = sr.read_num()?;
+        if !finite_pos(rh) {
+            return None;
+        }
+        row_heights.push(rh);
+    }
+    let _rz_last = sr.read_int()?;
+    Some((col_widths, row_heights))
+}
+
+fn read_0c13_sheet_body(
+    sr: &mut SheetStreamReader<'_>,
+    n_rows: usize,
+    n_cols: usize,
+) -> Option<(Vec<[usize; 4]>, Vec<Option<String>>, Vec<Option<f64>>, Vec<Option<String>>, Vec<(usize, usize, Option<f64>)>)> {
+    let n_merged = usize::try_from(sr.read_int()?).ok()?;
+    if n_merged > MAX_SHEET_DIM {
+        return None;
+    }
+    let mut merged = Vec::with_capacity(n_merged);
+    let mut merged_texts = Vec::with_capacity(n_merged);
+    let mut merged_hts = Vec::with_capacity(n_merged);
+    for _ in 0..n_merged {
+        let (txt, ht) = sr.read_cell()?;
+        let r0 = usize::try_from(sr.read_int()?).ok()?;
+        let c0 = usize::try_from(sr.read_int()?).ok()?;
+        let r1 = usize::try_from(sr.read_int()?).ok()?;
+        let c1 = usize::try_from(sr.read_int()?).ok()?;
+        if r0 > r1 || c0 > c1 || r1 >= n_rows || c1 >= n_cols {
+            return None;
+        }
+        merged.push([r0, c0, r1, c1]);
+        merged_texts.push(txt);
+        merged_hts.push(ht);
+    }
+    let mut owner = vec![0i64; n_rows * n_cols];
+    for (mid, &[r0, c0, r1, c1]) in merged.iter().enumerate() {
+        for ri in r0..=r1 {
+            for ci in c0..=c1 {
+                owner[ri * n_cols + ci] = (mid + 1) as i64;
+            }
+        }
+    }
+    let cap = n_rows * n_cols;
+    let mut grid_texts = Vec::with_capacity(cap);
+    let mut unmerged_cells = Vec::with_capacity(cap);
+    for ri in 0..n_rows {
+        for ci in 0..n_cols {
+            let expected = owner[ri * n_cols + ci];
+            if expected != 0 {
+                if sr.read_int()? != expected {
+                    return None;
+                }
+            } else {
+                let (txt, ht) = sr.read_cell()?;
+                grid_texts.push(txt);
+                unmerged_cells.push((ri, ci, ht));
+            }
+        }
+    }
+    Some((merged, merged_texts, merged_hts, grid_texts, unmerged_cells))
+}
+
+fn decode_0c13_sheet_full(
+    dxf_name: &str,
+    raw: &[u8],
+    stream: (i64, i64),
+    origin: [f64; 3],
+    key: (u32, u8),
+) -> Option<TarchDecodedEntity> {
+    use crate::domains::tarch_legacy_tail::{
+        build_sheet_extra_texts, build_sheet_grid, build_sheet_polylines, SheetLayoutSpec,
+        SheetTextSpec,
+    };
+    let mut sr = SheetStreamReader::new(raw, stream, key);
+    let _guid = sr.read_raw()?;
+    let scale = sr.read_num()?;
+    if !finite_pos(scale) {
+        return None;
+    }
+    let (_ang, _flg) = (sr.read_num()?, sr.read_int()?);
+    if sr.read_raw()? != "TDBXDATAMAP_BLOCK_BEGIN_" {
+        return None;
+    }
+    loop {
+        if sr.read_raw()? == BLOCK_END_MARKER {
+            break;
+        }
+    }
+    if !sr.read_raw()?.starts_with('{') {
+        return None;
+    }
+    let (_a0, _a1, _a2, fmt) = (sr.read_int()?, sr.read_int()?, sr.read_int()?, sr.read_int()?);
+    if !matches!(fmt, 1 | 2) {
+        return None;
+    }
+    let default_ht = sr.read_style(fmt)?;
+    for _ in 0..3 {
+        let _ = (sr.read_int()?, sr.read_int()?, sr.read_num()?);
+    }
+    let ext = sr.read_int()?;
+    if ext == 1 {
+        let _ = (sr.read_int()?, sr.read_num()?);
+    }
+    let mut x4 = sr.read_int()?;
+    if x4 == 1 {
+        let _ = (sr.read_int()?, sr.read_num()?);
+        x4 = sr.read_int()?;
+    }
+    if x4 != 4 {
+        return None;
+    }
+    let dh = sr.read_num()?;
+    if sr.read_int()? != 2 || sr.read_int()? != 0 || sr.read_int()? != 127 {
+        return None;
+    }
+    let (t0, t1) = (sr.read_int()?, sr.read_int()?);
+    if !matches!(t0, 0 | 1) || !matches!(t1, 1..=3) {
+        return None;
+    }
+    let title_ht = sr.read_style(fmt)?;
+    let raw_title = sr.read_raw()?;
+    let title = {
+        let clean = normalize_tarch_label_text(&raw_title).trim().to_string();
+        (!clean.is_empty()).then_some(clean)
+    };
+    let f2 = sr.read_int()?;
+    if !matches!(f2, 0 | 1) {
+        return None;
+    }
+    let f2 = f2 as u64;
+    let (col_widths, row_heights) = read_0c13_sheet_dims(&mut sr)?;
+    let (merged, merged_texts, merged_hts, grid_texts, unmerged_cells) =
+        read_0c13_sheet_body(&mut sr, row_heights.len(), col_widths.len())?;
+    if sr.remaining_count()? != 4 {
+        return None;
+    }
+    let (_dt, t_one, _t_zero, t_end) = (sr.read_num()?, sr.read_int()?, sr.read_num()?, sr.read_int()?);
+    if t_one != 1 || !matches!(t_end, 0 | 2) {
+        return None;
+    }
+    let grid = build_sheet_grid(&SheetLayoutSpec {
+        origin: [origin[0], origin[1]],
+        scale,
+        f2,
+        dh,
+        col_widths: &col_widths,
+        row_heights: &row_heights,
+        merged: &merged,
+    })?;
+    let detail_polylines = build_sheet_polylines(&grid, f2);
+    let extra_texts = build_sheet_extra_texts(
+        &grid,
+        &SheetTextSpec {
+            f2,
+            dh,
+            scale,
+            default_ht: finite_pos(default_ht).then_some(default_ht),
+            title_ht: finite_pos(title_ht).then_some(title_ht),
+            title: title.as_deref(),
+            row_heights: &row_heights,
+            merged: &merged,
+            merged_texts: &merged_texts,
+            merged_hts: &merged_hts,
+            grid_texts: &grid_texts,
+            unmerged_cells: &unmerged_cells,
+        },
+    );
+    let mut text_items: Vec<String> = merged_texts.into_iter().flatten().collect();
+    text_items.extend(grid_texts.into_iter().flatten());
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_sheet_table");
+    dec.center = Some([origin[0], origin[1]]);
+    dec.start = Some([origin[0], origin[1]]);
+    dec.label = title;
+    dec.text_items = text_items;
+    dec.detail_polylines = detail_polylines;
+    dec.extra_texts = extra_texts;
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("stream_object_scale".to_string());
+    dec.properties.insert("rows".to_string(), Some(row_heights.len().to_string()));
+    dec.properties.insert("cols".to_string(), Some(col_widths.len().to_string()));
+    dec.properties.insert("merged_count".to_string(), Some(merged.len().to_string()));
+    dec.properties.insert("origin_corner_semantics".to_string(), Some("top_left".to_string()));
+    Some(dec)
+}
+
 fn decode_0c13_ext_class(
     dxf_name: &str,
     raw: &[u8],
-    stream_start: i64,
+    stream: (i64, i64),
     ps: i64,
+    key: (u32, u8),
 ) -> Option<TarchDecodedEntity> {
+    let stream_start = stream.0;
     match dxf_name.to_ascii_uppercase().as_str() {
         "TCH_RUPTURE" => decode_0c13_rupture(dxf_name, raw, stream_start, ps),
         "TCH_SHEET" => {
             let [pt] = find_0c13_bd3_exact::<1>(raw, ps, stream_start, 0x0413, None)?;
+            if let Some(full) = decode_0c13_sheet_full(dxf_name, raw, stream, pt, key) {
+                return Some(full);
+            }
             let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_sheet");
             dec.center = Some([pt[0], pt[1]]);
             dec.start = Some([pt[0], pt[1]]);
@@ -1731,8 +2042,8 @@ pub fn decode_entity_with_stream(
         | "TCH_DBHVACDUCT"
         | "TCH_DIMENSION2"
         | "TCH_MULTILEADER" => {
-            let _key = resolve_0c13_key(raw, stream_start, ps)?;
-            decode_0c13_ext_class(dxf_name, raw, stream_start, ps)
+            let key = resolve_0c13_key(raw, stream_start, ps)?;
+            decode_0c13_ext_class(dxf_name, raw, (stream_start, stream_end), ps, key)
         }
         _ => None,
     }
@@ -2375,5 +2686,84 @@ mod tests {
         assert_eq!(mls.points.len(), 2);
         assert_eq!(mls.points[0], [-1_311_786.9861288883, 247_237.79135016515]);
         assert_eq!(mls.properties.get("anchor_a").and_then(|v| v.as_deref()), Some("9270.360,-3.000,0.000"));
+    }
+
+    #[test]
+    fn t20_0c13_sheet_decodes_grid_merged_cells_and_caret_text() {
+        let enc_0c13 = |s: &str| -> String {
+            let bytes = s.as_bytes();
+            let mut full = Vec::with_capacity(bytes.len() + 2);
+            full.extend_from_slice(b"12");
+            full.push(bytes[0]);
+            full.push(b'7');
+            full.extend_from_slice(&bytes[1..]);
+            let mut out = String::with_capacity(full.len() * 2);
+            for b in full {
+                out.push(char::from_u32(u32::from(b / 26) + 0xda).expect("hi"));
+                out.push(char::from_u32(u32::from(b % 26) + 0xda).expect("lo"));
+            }
+            out
+        };
+        let guid = "{B57091A6-F071-40A1-90B5-CF05B09C431A}";
+        let mut bw = BW(Vec::new());
+        bw.push_bits(T20_0C13_TAG, 16);
+        bw.push_bits(0, 2);
+        bw.push_bits(0x0413, 16);
+        bw.push_bd(5000.0);
+        bw.push_bd(0.0);
+        bw.push_bd(1000.0);
+        let ss = bw.0.len() as i64;
+        bw.push_utf16(guid);
+        for n in ["100.0", "0.0", "0"] {
+            bw.push_utf16(&enc_0c13(n));
+        }
+        bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+        bw.push_utf16(BLOCK_END_MARKER);
+        bw.push_utf16("{209943AA-4212-4AFA-BB0C-AB88470D5E81}");
+        for n in [
+            "0", "127", "1", "2", "0", "1", "0.4", "5.0", "0",
+            "1", "0", "0.2", "1", "0", "0.0", "1", "0", "0.0", "0",
+            "4", "10.0", "2", "0", "127", "0", "1", "0", "1", "0.4", "5.0", "0",
+        ] {
+            bw.push_utf16(&enc_0c13(n));
+        }
+        bw.push_utf16("T");
+        bw.push_utf16(&enc_0c13("1"));
+        bw.push_utf16(&enc_0c13("2"));
+        for cw in ["20.0", "30.0"] {
+            for n in ["0", "0", "2", "1", cw] {
+                bw.push_utf16(&enc_0c13(n));
+            }
+        }
+        bw.push_utf16(&enc_0c13("2"));
+        for n in ["2", "4", "10.0", "0", "2", "4", "12.0", "0"] {
+            bw.push_utf16(&enc_0c13(n));
+        }
+        // 1 merged header spanning row 0 cols 0..1 with c1 = 0x23 (0x01|0x02|0x20 cell_ht=4.0)
+        for n in ["1", "0", "35", "0", "2", "4.0", "0"] {
+            bw.push_utf16(&enc_0c13(n));
+        }
+        bw.push_utf16("1000m^U3^U/h");
+        for n in ["0", "0", "0", "1", "1", "1", "0", "0", "0"] {
+            bw.push_utf16(&enc_0c13(n));
+        }
+        bw.push_utf16("A");
+        for n in ["0", "0", "0"] {
+            bw.push_utf16(&enc_0c13(n));
+        }
+        bw.push_utf16("B");
+        for n in ["10.0", "1", "0.0", "2"] {
+            bw.push_utf16(&enc_0c13(n));
+        }
+        let end = bw.0.len() as i64;
+        let dec = decode_entity_with_stream("TCH_SHEET", &bw.into_bytes(), Some(0), Some((ss, end)))
+            .expect("0c13 full sheet");
+        assert_eq!(dec.decoded_from, "tch_0c13_sheet_table");
+        assert_eq!(dec.label.as_deref(), Some("T"));
+        assert_eq!(dec.text_items, vec!["1000m³/h", "A", "B"]);
+        assert_eq!(dec.properties.get("rows").and_then(|v| v.as_deref()), Some("2"));
+        assert_eq!(dec.properties.get("cols").and_then(|v| v.as_deref()), Some("2"));
+        assert!(!dec.detail_polylines.is_empty());
+        assert_eq!(dec.extra_texts.len(), 4);
     }
 }
