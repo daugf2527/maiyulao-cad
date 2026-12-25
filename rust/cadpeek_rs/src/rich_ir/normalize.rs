@@ -1191,6 +1191,14 @@ fn resolve_lineweight_mm_x100(
 // Core Normalizer Context
 // ============================================================================
 
+fn build_complex_linetype_map(doc: &CadDocument) -> HashMap<String, &LineType> {
+    doc.line_types
+        .iter()
+        .filter(|lt| linetype::is_complex_linetype(lt))
+        .map(|lt| (lt.name.to_ascii_lowercase(), lt))
+        .collect()
+}
+
 struct PreparedRichXref<'a> {
     prep_id: usize,
     xref: &'a ResolvedXref,
@@ -1201,6 +1209,7 @@ struct PreparedRichXref<'a> {
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
     anno_active_scale_name: String,
     lt_by_handle: Arc<HashMap<Handle, String>>,
+    linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
     children: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
@@ -1223,13 +1232,7 @@ impl<'a> PreparedRichXref<'a> {
             for (k, v) in child_lt {
                 merged_linetypes.entry(k).or_insert(v);
             }
-            let child_complex_lt: HashMap<String, &'a LineType> = xr
-                .doc
-                .line_types
-                .iter()
-                .filter(|lt| linetype::is_complex_linetype(lt))
-                .map(|lt| (lt.name.to_ascii_lowercase(), lt))
-                .collect();
+            let child_complex_lt = build_complex_linetype_map(&xr.doc);
             let children =
                 Self::build_map(&eff_layer_states, &xr.children, merged_linetypes, next_prep_id);
             out.insert(
@@ -1244,6 +1247,9 @@ impl<'a> PreparedRichXref<'a> {
                     xclip_index: Arc::new(crate::scene_ir::build_xclip_index(&xr.doc)),
                     anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
                     lt_by_handle: Arc::new(child_lt_h),
+                    linked_mtext_col_widths: Arc::new(
+                        super::text_layout::collect_linked_mtext_column_widths(&xr.doc),
+                    ),
                     complex_linetypes: Arc::new(child_complex_lt),
                     proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
                     children,
@@ -1289,6 +1295,7 @@ struct RichBuildCtx<'a> {
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
     anno_active_scale_name: String,
     lt_by_handle: Arc<HashMap<Handle, String>>,
+    linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     merged_linetypes: HashMap<String, Vec<f64>>,
     in_xref: bool,
@@ -2705,6 +2712,10 @@ impl<'a> RichBuildCtx<'a> {
                 let old_ts_fonts =
                     std::mem::replace(&mut self.text_style_fonts, Arc::clone(&prep.text_style_fonts));
                 let old_lt_h = std::mem::replace(&mut self.lt_by_handle, Arc::clone(&prep.lt_by_handle));
+                let old_linked_col_w = std::mem::replace(
+                    &mut self.linked_mtext_col_widths,
+                    Arc::clone(&prep.linked_mtext_col_widths),
+                );
                 let old_complex_lt =
                     std::mem::replace(&mut self.complex_linetypes, Arc::clone(&prep.complex_linetypes));
                 let old_xref_map = std::mem::replace(&mut self.xref_map, Arc::clone(&prep.children));
@@ -2757,6 +2768,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.text_styles = old_ts;
                 self.text_style_fonts = old_ts_fonts;
                 self.lt_by_handle = old_lt_h;
+                self.linked_mtext_col_widths = old_linked_col_w;
                 self.complex_linetypes = old_complex_lt;
                 self.xref_map = old_xref_map;
                 self.xclip_index = old_xclip_index;
@@ -4342,7 +4354,11 @@ impl<'a> RichBuildCtx<'a> {
                 let (base_wf, base_h) =
                     resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
                 let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
-                let layout = super::text_layout::layout(m, &decoded, base_h, base_wf, self.layout_font);
+                let opts = super::text_layout::LayoutOpts::new(
+                    self.layout_font,
+                    self.linked_mtext_col_widths.get(&m.common.handle).copied(),
+                );
+                let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
                 if layout.incomplete {
                     self.note_unsupported("MTEXT_RUN_LIMIT");
                     return self.skip_entity(e, "mtext_run_limit");
@@ -5472,12 +5488,7 @@ fn normalize_layout<'a>(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (mut linetypes, lt_by_handle) = build_linetype_tables(doc);
-    let complex_linetypes: HashMap<String, &LineType> = doc
-        .line_types
-        .iter()
-        .filter(|lt| linetype::is_complex_linetype(lt))
-        .map(|lt| (lt.name.to_ascii_lowercase(), lt))
-        .collect();
+    let complex_linetypes = build_complex_linetype_map(doc);
     let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
     let mut next_prep_id = 1usize;
     let xref_map = PreparedRichXref::build_map(
@@ -5513,6 +5524,7 @@ fn normalize_layout<'a>(
         xclip_index: Arc::new(prepared.xclip_index.clone()),
         anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
         lt_by_handle: Arc::new(lt_by_handle),
+        linked_mtext_col_widths: Arc::new(super::text_layout::collect_linked_mtext_column_widths(doc)),
         complex_linetypes: Arc::new(complex_linetypes),
         merged_linetypes: linetypes,
         in_xref: false,
@@ -6141,6 +6153,7 @@ struct SavedRichXrefCtx<'a> {
     text_styles: Arc<HashMap<String, (f64, f64)>>,
     text_style_fonts: Arc<HashMap<String, (String, String)>>,
     lt_by_handle: Arc<HashMap<Handle, String>>,
+    linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     xref_map: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
@@ -6266,6 +6279,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 &mut self.ctx.lt_by_handle,
                 Arc::clone(&prep.lt_by_handle),
             ),
+            linked_mtext_col_widths: std::mem::replace(
+                &mut self.ctx.linked_mtext_col_widths,
+                Arc::clone(&prep.linked_mtext_col_widths),
+            ),
             complex_linetypes: std::mem::replace(
                 &mut self.ctx.complex_linetypes,
                 Arc::clone(&prep.complex_linetypes),
@@ -6306,6 +6323,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
         self.ctx.text_styles = saved.text_styles;
         self.ctx.text_style_fonts = saved.text_style_fonts;
         self.ctx.lt_by_handle = saved.lt_by_handle;
+        self.ctx.linked_mtext_col_widths = saved.linked_mtext_col_widths;
         self.ctx.complex_linetypes = saved.complex_linetypes;
         self.ctx.xref_map = saved.xref_map;
         self.ctx.xclip_index = saved.xclip_index;
@@ -6534,6 +6552,7 @@ mod tests {
             xclip_index,
             anno_active_scale_name: String::new(),
             lt_by_handle: Arc::new(HashMap::new()),
+            linked_mtext_col_widths: Arc::new(HashMap::new()),
             complex_linetypes: Arc::new(HashMap::new()),
             merged_linetypes: HashMap::new(),
             in_xref: false,
