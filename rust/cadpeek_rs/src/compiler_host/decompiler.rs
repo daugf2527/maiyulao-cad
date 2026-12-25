@@ -473,9 +473,13 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) ->
             } else {
                 0.0
             };
+            let rot_opt = match quantize_for_fmt(m.rotation.to_degrees().rem_euclid(360.0)) {
+                Some(deg) if deg != 0.0 && deg < 360.0 => format!(", rotation: {}", fmt_num(deg)),
+                _ => String::new(),
+            };
             let _ = writeln!(
                 code,
-                "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {}{color_opt} }});",
+                "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {}{rot_opt}{color_opt} }});",
                 fmt_num(x),
                 fmt_num(y),
                 js_str(&clean),
