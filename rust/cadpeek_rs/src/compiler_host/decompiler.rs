@@ -193,9 +193,9 @@ pub(super) fn mtext_plain_text(raw: &str) -> String {
             '\\' => match chars.next() {
                 Some('P') => out.push('\n'),
                 Some(lit @ ('\\' | '{' | '}')) => out.push(lit),
-                _ => return cad_kernel::strip_mtext_codes(raw),
+                _ => return crate::strip_mtext_formatting(raw),
             },
-            '{' | '}' => return cad_kernel::strip_mtext_codes(raw),
+            '{' | '}' => return crate::strip_mtext_formatting(raw),
             _ => out.push(c),
         }
     }
