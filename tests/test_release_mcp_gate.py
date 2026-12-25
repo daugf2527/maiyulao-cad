@@ -101,3 +101,56 @@ def test_sync_back_exports_published_bundle_checksum(jobs, tmp_path, sums, expec
     assert jobs["sync-back"]["outputs"]["bundle_sha256"] == "${{ steps.bundle.outputs.sha256 }}"
     gate = next(s for s in jobs["publish-mcp-registry"]["steps"] if s.get("id") == "gate")
     assert gate["env"]["BUNDLE_SHA256"] == "${{ needs.sync-back.outputs.bundle_sha256 }}"
+
+
+def test_macos_runner_pool_split_and_arm64_reuse_macho_gate(jobs, tmp_path):
+    import struct
+    import tarfile
+    import zipfile
+
+    assert jobs["build-macos-arm64"]["runs-on"] == "macos-15"
+    assert jobs["build-macos-intel"]["runs-on"] == "macos-15-intel"
+    verify_step = next(
+        s for s in jobs["reuse-macos-arm64"]["steps"]
+        if s.get("name", "").startswith("Verify reused darwin-arm64")
+    )
+
+    (tmp_path / "reused-bin-arm64").mkdir()
+    (tmp_path / "reused-wheel-arm64").mkdir()
+    arm64_hdr = struct.pack("<II", 0xFEEDFACF, 0x0100000C) + b"\x00" * 24
+    bin_file = tmp_path / "maiyulao-cad"
+    bin_file.write_bytes(arm64_hdr)
+    tar_path = tmp_path / "reused-bin-arm64" / f"maiyulao-cad-{TAG}-darwin-arm64.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        tf.add(bin_file, arcname="./maiyulao-cad")
+    whl_path = tmp_path / "reused-wheel-arm64" / f"maiyulao_cad-{VERSION}-cp38-abi3-macosx_11_0_arm64.whl"
+    with zipfile.ZipFile(whl_path, "w") as zf:
+        zf.writestr("cadpeek/_rust_core.abi3.so", arm64_hdr)
+
+    ok = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", verify_step["run"]],
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "TAG": TAG},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert "[REUSE-OK]" in ok.stdout
+
+    # Negative case: reject an x86_64 Mach-O disguised inside the arm64 wheel
+    x64_hdr = struct.pack("<II", 0xFEEDFACF, 0x01000007) + b"\x00" * 24
+    with zipfile.ZipFile(whl_path, "w") as zf:
+        zf.writestr("cadpeek/_rust_core.abi3.so", x64_hdr)
+    bad = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", verify_step["run"]],
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "TAG": TAG},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert bad.returncode != 0
+    assert "Unexpected wheel Mach-O header" in bad.stderr
