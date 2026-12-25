@@ -29,6 +29,7 @@ jobs:
         run: |
           python3 scripts/ci/sync_versions.py --check
           python3 scripts/ci/verify_architecture_gates.py --phase p2
+          python3 -m unittest tests/test_visual_audit.py
 
   changes:
     name: Detect Changed Paths
