@@ -132,7 +132,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-maturin-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
@@ -283,7 +283,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
@@ -344,7 +344,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
@@ -407,7 +407,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-verify-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
@@ -469,7 +469,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
