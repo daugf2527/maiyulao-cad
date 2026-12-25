@@ -324,6 +324,12 @@ pub struct CustomTextSpan {
     /// Optional world-unit enclosing box height used to compress line pitch when wrapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_height: Option<f64>,
+    /// Optional explicit baseline-to-baseline pitch (entity units, multiplied by transform scale).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_step: Option<f64>,
+    /// Optional horizontal width factor for layout and rendering (defaults to `0.85` when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_factor: Option<f64>,
 }
 
 /// Unified renderable expansion (strokes + positioned texts) of a decoded custom entity.

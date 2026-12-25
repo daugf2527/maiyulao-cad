@@ -1402,22 +1402,35 @@ fn layout_custom_text_span(
     raw: &str,
 ) -> (Vec<String>, [f64; 2], f32, f64) {
     let ([wx, wy], mat_scale, height_world) = metrics;
+    let wf = span
+        .width_factor
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or(0.85);
     let lines: Vec<String> = match span.wrap_width.filter(|w| w.is_finite() && *w > 0.0) {
         Some(wrap_w) => crate::rich_ir::text_layout::wrap_lines_with_font(
             font,
             raw,
             (wrap_w * mat_scale) / height_world,
-            0.85,
+            wf,
         ),
-        None => raw.split('\n').map(str::to_string).collect(),
+        None => raw
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect(),
     };
     let non_empty_count = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
     let is_wrapped = span.wrap_width.is_some() && non_empty_count > 1;
-    let default_step = if is_wrapped {
-        height_world * 1.35
-    } else {
-        height_world * 1.5
-    };
+    let default_step = span
+        .line_step
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| s * mat_scale)
+        .unwrap_or_else(|| {
+            if is_wrapped {
+                height_world * 1.35
+            } else {
+                height_world * 1.5
+            }
+        });
     let line_step = if is_wrapped {
         match span.box_height.filter(|bh| bh.is_finite() && *bh > 0.0) {
             Some(bh) => {
@@ -1437,9 +1450,15 @@ fn layout_custom_text_span(
     };
     if is_wrapped {
         let wrap_w_world = span.wrap_width.unwrap_or(0.0) * mat_scale;
-        let left_x = wx - f64::from(span.align_x) * wrap_w_world;
-        let top_y = wy + 0.5 * ((non_empty_count - 1) as f64) * line_step;
-        (lines, [left_x, top_y], 0.0_f32, line_step)
+        let rot = span.rotation_rad;
+        let (tx, ty) = (rot.cos(), rot.sin());
+        let (nx, ny) = (rot.sin(), -rot.cos());
+        let left_shift = f64::from(span.align_x) * wrap_w_world;
+        let top_shift =
+            (1.0 - f64::from(span.align_y)) * ((non_empty_count - 1) as f64) * line_step;
+        let bx = wx - left_shift * tx - top_shift * nx;
+        let by = wy - left_shift * ty - top_shift * ny;
+        (lines, [bx, by], 0.0_f32, line_step)
     } else {
         (lines, [wx, wy], span.align_x, line_step)
     }
@@ -2325,12 +2344,20 @@ impl<'a> RichBuildCtx<'a> {
                             raw.to_string()
                         }
                     });
+                    let eff_wf = span
+                        .width_factor
+                        .filter(|w| w.is_finite() && *w > 0.0)
+                        .unwrap_or(0.85);
+                    let (nx, ny) = (rotation_rad.sin(), -rotation_rad.cos());
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(
                         crate::rich_ir::PositionedTextData {
                             text: line.to_string(),
-                            anchor_world: [base_wx, base_wy - emitted_idx as f64 * line_step],
+                            anchor_world: [
+                                base_wx + emitted_idx as f64 * line_step * nx,
+                                base_wy + emitted_idx as f64 * line_step * ny,
+                            ],
                             height_world,
-                            width_factor: 0.85,
+                            width_factor: eff_wf,
                             rotation_rad,
                             align_x: eff_align_x,
                             align_y: span.align_y,
@@ -6711,6 +6738,8 @@ mod tests {
                 align_y: -0.2,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             }],
         };
         let (r_strokes, r_texts) = ctx.emit_renderable_tarch(&dec, renderable, &custom_ctx);
@@ -6743,6 +6772,8 @@ mod tests {
             align_y: 0.5,
             wrap_width: Some(90.0),
             box_height: Some(80.0),
+            line_step: None,
+            width_factor: None,
         };
         // With width_factor=0.85, 90 / (10 * 0.85) = 10.58 => 10 CJK chars/line => 10+10+6 = 3 lines.
         let (lines, [bx, _by], ax, step) =
@@ -6771,12 +6802,33 @@ mod tests {
         let short = CustomTextSpan {
             text: "短文本".to_string(),
             wrap_width: Some(90.0),
-            ..span
+            ..span.clone()
         };
         let (slines, spt, sax, _) =
             layout_custom_text_span(None, &short, ([50.0, 900.0], 1.0, 10.0), "短文本");
         assert_eq!(slines, vec!["短文本"]);
         assert_eq!(spt, [50.0, 900.0]);
         assert_eq!(sax, 0.5);
+
+        // Top-left TCH_MTEXT keeps top anchor pinned and honors explicit line_step + width_factor.
+        let mtext = CustomTextSpan {
+            text: full.to_string(),
+            anchor: [10.0, 200.0],
+            height: 10.0,
+            rotation_rad: 0.0,
+            align_x: 0.0,
+            align_y: 1.0,
+            wrap_width: Some(90.0),
+            box_height: None,
+            line_step: Some(15.5),
+            width_factor: Some(0.7),
+        };
+        let (mlines, mpt, max, mstep) =
+            layout_custom_text_span(None, &mtext, ([10.0, 200.0], 1.0, 10.0), full);
+        assert_eq!(mlines.len(), 3);
+        assert_eq!(mlines[0].chars().count(), 12); // 90 / (10 * 0.7) = 12.85 => 12 CJK chars/line
+        assert_eq!(mpt, [10.0, 200.0]);
+        assert_eq!(max, 0.0);
+        assert!((mstep - 15.5).abs() < 1e-6);
     }
 }

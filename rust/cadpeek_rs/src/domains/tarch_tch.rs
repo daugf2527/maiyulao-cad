@@ -1439,6 +1439,8 @@ fn decode_0c13_hvacdim(
             align_y: 0.5,
             wrap_width: None,
             box_height: None,
+            line_step: None,
+            width_factor: None,
         });
     }
     Some(dec)
@@ -1755,6 +1757,8 @@ fn apply_0c13_multileader_stream(
             align_y: 0.0,
             wrap_width: None,
             box_height: None,
+            line_step: None,
+            width_factor: None,
         });
     }
     if !bot_clean.is_empty() {
@@ -1768,6 +1772,8 @@ fn apply_0c13_multileader_stream(
             align_y: 1.0,
             wrap_width: None,
             box_height: None,
+            line_step: None,
+            width_factor: None,
         });
     }
 }
@@ -2408,6 +2414,8 @@ fn decode_0c13_arrow(
                 align_y: 0.0,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             });
         }
         dec.text_items.push(label);
@@ -2491,6 +2499,8 @@ fn push_axis_bubble(
             align_y: 0.5,
             wrap_width: None,
             box_height: None,
+            line_step: None,
+            width_factor: None,
         });
         dec.text_items.push(label.to_string());
     }
@@ -2587,6 +2597,102 @@ fn decode_0c13_axis_label(
         }
         _ => None,
     }
+}
+
+fn decode_0c13_mtext(
+    dxf_name: &str,
+    raw: &[u8],
+    stream: (i64, i64),
+    ps: i64,
+    key: (u32, u8),
+) -> Option<TarchDecodedEntity> {
+    let stream_start = stream.0;
+    let anchor = read_text_pos_0c13(dxf_name, raw, stream_start, ps)?;
+    let mut head = TchBitReader::new(raw, stream_start);
+    if !skip_string(&mut head) {
+        return None;
+    }
+    let scale = read_streamed_double_0c13(&mut head, key).filter(|s| finite_pos(*s))?;
+    let angle_ref = read_streamed_double_0c13(&mut head, key)
+        .filter(|a| a.is_finite())
+        .unwrap_or(0.0);
+    let mut r = skip_property_block(raw, stream_start, 0)?;
+    if !skip_string(&mut r) || !skip_string(&mut r) {
+        return None;
+    }
+    let raw_text = r.read_utf16_string_strict()?;
+    let clean = normalize_tarch_label_text(&raw_text.replace("\r\n", "\n").replace('\r', "\n"));
+    let height_paper = read_streamed_double_0c13(&mut r, key).filter(|h| finite_pos(*h))?;
+    let rot_rel = read_streamed_double_0c13(&mut r, key)
+        .filter(|a| a.is_finite())
+        .unwrap_or(0.0);
+    if !skip_string(&mut r) || !skip_string(&mut r) {
+        return None;
+    }
+    let wrap_w_paper = read_streamed_double_0c13(&mut r, key).filter(|w| finite_pos(*w))?;
+    let line_gap_paper =
+        read_streamed_double_0c13(&mut r, key).filter(|g| g.is_finite() && *g >= 0.0);
+    let height = height_paper * scale;
+    let wrap_width = wrap_w_paper * scale;
+    if !(finite_pos(height) && finite_pos(wrap_width)) {
+        return None;
+    }
+    let line_step = line_gap_paper
+        .map(|g| (height_paper + g) * scale)
+        .filter(|s| finite_pos(*s));
+    let raw_rot = (angle_ref + rot_rel).rem_euclid(std::f64::consts::TAU);
+    let deg = raw_rot.to_degrees();
+    let rot_rad = if deg.abs() < 1e-3 || (360.0 - deg).abs() < 1e-3 {
+        0.0
+    } else {
+        raw_rot
+    };
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_0c13_mtext");
+    dec.center = Some(anchor);
+    dec.height = Some(height);
+    dec.width = Some(wrap_width);
+    dec.rotation_deg = (rot_rad != 0.0).then_some(rot_rad.to_degrees());
+    if !clean.trim().is_empty() {
+        dec.label = Some(clean.clone());
+        dec.extra_texts.push(crate::protocol::CustomTextSpan {
+            text: clean,
+            anchor,
+            height,
+            rotation_rad: rot_rad,
+            align_x: 0.0,
+            align_y: 1.0,
+            wrap_width: Some(wrap_width),
+            box_height: None,
+            line_step,
+            width_factor: None,
+        });
+    }
+    Some(dec)
+}
+
+fn decode_text_like_entity(
+    dxf_name: &str,
+    upper_name: &str,
+    raw: &[u8],
+    stream: (i64, i64),
+    ps: i64,
+) -> Option<TarchDecodedEntity> {
+    if upper_name == "TCH_MTEXT" {
+        if let Some(key) = resolve_0c13_key(raw, stream.0, ps) {
+            if let Some(dec) = decode_0c13_mtext(dxf_name, raw, stream, ps, key) {
+                return Some(dec);
+            }
+        }
+    }
+    let t = read_tch_text_with_end(dxf_name, raw, stream, ps)?;
+    if t.value.is_none() && t.insertion_point.is_none() {
+        return None;
+    }
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_acadsharp_text");
+    dec.center = t.insertion_point;
+    dec.label = t.value.map(|s| normalize_tarch_label_text(&s));
+    dec.height = t.height;
+    Some(dec)
 }
 
 fn decode_0c13_ext_class(
@@ -2768,15 +2874,7 @@ pub fn decode_entity_with_stream(
             Some(dec)
         }
         "TCH_TEXT" | "TCH_MTEXT" | "TCH_DRAWINGNAME" => {
-            let t = read_tch_text_with_end(dxf_name, raw, (stream_start, stream_end), ps)?;
-            if t.value.is_none() && t.insertion_point.is_none() {
-                return None;
-            }
-            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_acadsharp_text");
-            dec.center = t.insertion_point;
-            dec.label = t.value.map(|s| normalize_tarch_label_text(&s));
-            dec.height = t.height;
-            Some(dec)
+            decode_text_like_entity(dxf_name, &name, raw, (stream_start, stream_end), ps)
         }
         "TCH_RADIUSDIM" => {
             let rd = read_tch_radius_dim(raw, stream_start, ps)?;
@@ -4191,5 +4289,77 @@ mod tests {
 
         let (bad_tag, tss, tend) = build(T20_0C13_HVACDIM_HDR34, T20_0C13_HVACDIM_REAL_TAG10 ^ 1, 0.0, "X|||");
         assert!(decode_entity_with_stream("TCH_HVACDIMENSION", &bad_tag, Some(0), Some((tss, tend))).is_none());
+    }
+
+    #[test]
+    fn decode_0c13_mtext_extracts_wrap_width_line_step_and_combined_rotation() {
+        let build = |scale: &str, ang_ref: &str, text: &str, h: &str, rot_rel: &str, wrap_w: &str, gap: &str| {
+            let mut bw = BW(Vec::new());
+            bw.push_bits(0x304e_0413, 34);
+            bw.push_bits(0x0413, 16);
+            bw.push_bd(1000.0);
+            bw.push_bd(2000.0);
+            bw.push_bd(0.0);
+            bw.push_bits(0x0213, 16);
+            let ss = bw.0.len() as i64;
+            bw.push_utf16(T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13_default(scale));
+            bw.push_utf16(&enc_0c13_default(ang_ref));
+            bw.push_utf16(&enc_0c13_default("0"));
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            bw.push_utf16(BLOCK_END_MARKER);
+            bw.push_utf16(T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13_default("0"));
+            bw.push_utf16(text);
+            bw.push_utf16(&enc_0c13_default(h));
+            bw.push_utf16(&enc_0c13_default(rot_rel));
+            bw.push_utf16(&enc_0c13_default("10"));
+            bw.push_utf16(&enc_0c13_default("0"));
+            bw.push_utf16(&enc_0c13_default(wrap_w));
+            bw.push_utf16(&enc_0c13_default(gap));
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+
+        let (raw, ss, end) = build(
+            "100",
+            "0",
+            "第一行\r\n第二行",
+            "4.5",
+            "0",
+            "114",
+            "2.475",
+        );
+        let dec = decode_entity_with_stream("TCH_MTEXT", &raw, Some(0), Some((ss, end)))
+            .expect("0c13 mtext");
+        assert_eq!(dec.decoded_from, "tch_0c13_mtext");
+        assert_eq!(dec.width, Some(11400.0));
+        assert_eq!(dec.height, Some(450.0));
+        assert_eq!(dec.label.as_deref(), Some("第一行\n第二行"));
+        assert_eq!(dec.extra_texts.len(), 1);
+        let sp = &dec.extra_texts[0];
+        assert_eq!(sp.align_y, 1.0);
+        assert_eq!(sp.wrap_width, Some(11400.0));
+        assert!((sp.line_step.unwrap() - 697.5).abs() < 1e-6);
+
+        // strs[2] = pi/2 + post[4] = 3*pi/2 => 0 rad horizontal (matches T3).
+        let (rraw, rss, rend) = build(
+            "150",
+            "1.5707963267948966",
+            "DN50\r\n",
+            "3.5",
+            "4.71238898038469",
+            "7.6",
+            "0.49",
+        );
+        let rdec = decode_entity_with_stream("TCH_MTEXT", &rraw, Some(0), Some((rss, rend)))
+            .expect("rotated cancelling to 0");
+        assert_eq!(rdec.extra_texts[0].rotation_rad, 0.0);
+        assert_eq!(rdec.rotation_deg, None);
+
+        // Negative case: zero wrap_width returns None from decode_0c13_mtext.
+        let (zraw, zss, zend) = build("100", "0", "X", "4.5", "0", "0", "2.475");
+        let k = resolve_0c13_key(&zraw, zss, 0).expect("key");
+        assert!(decode_0c13_mtext("TCH_MTEXT", &zraw, (zss, zend), 0, k).is_none());
     }
 }
