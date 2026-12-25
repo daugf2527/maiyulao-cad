@@ -1559,6 +1559,38 @@ fn extract_eval_inline_image(eval_out: &Value, config: &McpServerConfig) -> Opti
     Some(bytes)
 }
 
+fn eval_instruction_budget(timeout_ms: Option<u64>) -> usize {
+    match timeout_ms {
+        Some(ms) => (ms.clamp(1, 120_000) as usize).saturating_mul(500),
+        None => 5_000_000,
+    }
+}
+
+fn eval_with_wall_deadline<T>(timeout_ms: Option<u64>, run: impl FnOnce() -> T) -> T {
+    let Some(ms) = timeout_ms.map(|m| m.clamp(1, 120_000)) else {
+        return run();
+    };
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let timer_flag = std::sync::Arc::clone(&flag);
+    let handle = std::thread::Builder::new()
+        .name("cad-eval-deadline".to_owned())
+        .spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                done_rx.recv_timeout(std::time::Duration::from_millis(ms))
+            {
+                timer_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .ok();
+    let out = cad_kernel::request_ctx::with_request(Some(flag), run);
+    drop(done_tx);
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+    out
+}
+
 fn tool_cad_eval(
     args: &Value,
     config: &McpServerConfig,
@@ -1567,10 +1599,7 @@ fn tool_cad_eval(
     let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
     #[cfg(feature = "agent-compiler")]
     {
-        let max_instructions = match timeout_ms {
-            Some(ms) => ((ms.clamp(100, 120_000) as usize).saturating_mul(500)).max(5_000_000),
-            None => 5_000_000,
-        };
+        let max_instructions = eval_instruction_budget(timeout_ms);
         let ws = config
             .workspace
             .clone()
@@ -1581,7 +1610,10 @@ fn tool_cad_eval(
             filename: "cad_eval.js".to_owned(),
             ..Default::default()
         };
-        let eval_out = crate::compiler_host::eval_cad_script(code, &opts).map_err(|err_val| {
+        let eval_out = eval_with_wall_deadline(timeout_ms, || {
+            crate::compiler_host::eval_cad_script(code, &opts)
+        })
+        .map_err(|err_val| {
             let msg = serde_json::to_string(&err_val).unwrap_or_else(|_| {
                 err_val
                     .get("message")
@@ -4782,5 +4814,26 @@ mod tests {
             let after = serde_json::to_string(&payload).unwrap();
             assert_eq!(before, after, "{tag}: must be attach_agent_fields fixed point");
         }
+    }
+
+    #[test]
+    fn test_eval_instruction_budget_and_wall_deadline() {
+        assert_eq!(eval_instruction_budget(None), 5_000_000);
+        assert_eq!(eval_instruction_budget(Some(20)), 10_000);
+        assert_eq!(eval_instruction_budget(Some(0)), 500);
+        assert_eq!(eval_instruction_budget(Some(200_000)), 60_000_000);
+
+        let flagged = eval_with_wall_deadline(Some(20), || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            cad_kernel::request_ctx::current_request()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        assert!(flagged, "wall-clock deadline must trip active CancelFlag");
+
+        let early = eval_with_wall_deadline(Some(5_000), || {
+            cad_kernel::request_ctx::current_request()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        assert!(!early, "early return must leave CancelFlag clear");
     }
 }
