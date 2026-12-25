@@ -1314,3 +1314,11 @@ fn nested_line_stretches_at_a_remote_or_common_endpoint_and_reverses() {
         }
     }
 }
+
+#[path = "finite.rs"]
+mod finite;
+#[path = "textbox.rs"]
+mod textbox;
+
+#[path = "driver_cuts.rs"]
+mod driver_cuts;

@@ -313,7 +313,7 @@ pub(super) fn follow_new_hatches(doc: &mut CadDocument, batch: &mut Batch) -> Re
 pub(super) struct AssociativeHatchIndex {
     reactor_sources_to_hatch: HashMap<Handle, BTreeSet<Handle>>,
     pub boundary_to_hatches: HashMap<Handle, BTreeSet<Handle>>,
-    externally_blocked: HashSet<Handle>,
+    externally_blocked: HashMap<Handle, Handle>,
     endpoints: HashSet<(Handle, Handle)>,
 }
 
@@ -357,7 +357,7 @@ impl AssociativeHatchIndex {
             }
         }
 
-        let mut externally_blocked = HashSet::new();
+        let mut externally_blocked = HashMap::<Handle, Handle>::new();
         if !candidates.is_empty() {
             references::visit_typed(doc, &Default::default(), &candidates, |owner, target, kind| {
                 if !candidates.contains(&target) {
@@ -370,7 +370,10 @@ impl AssociativeHatchIndex {
                     || (kind == "HATCH boundary"
                         && matches!(doc.get_entity(target), Some(EntityType::Hatch(_))))
                 {
-                    externally_blocked.insert(target);
+                    // Keep a deterministic witness for rejected reconnects.
+                    externally_blocked.entry(target)
+                        .and_modify(|previous| *previous = (*previous).min(owner))
+                        .or_insert(owner);
                 }
                 Ok(())
             })?;
@@ -384,12 +387,29 @@ impl AssociativeHatchIndex {
         })
     }
 
+    pub(super) fn rejection(&self, doc: &CadDocument, id: Handle) -> String {
+        let reason = format!("invalid HATCH links for {id}");
+        let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
+            return reason;
+        };
+        let bounds = fill.paths.iter().flat_map(|p| &p.boundary_handles);
+        for target in std::iter::once(&id).chain(bounds) {
+            if let Some(&owner) = self.externally_blocked.get(target) {
+                if super::dim_links::references(doc, owner, *target) {
+                    return format!("{reason}: unverified DIMASSOC {owner} references {target}");
+                }
+                return format!("{reason}: external reference from {owner} to {target}");
+            }
+        }
+        reason
+    }
+
     pub fn verified_boundaries(&self, doc: &CadDocument, hatch_id: Handle) -> Option<BTreeSet<Handle>> {
-        if self.externally_blocked.contains(&hatch_id) {
+        if self.externally_blocked.contains_key(&hatch_id) {
             return None;
         }
         let boundaries = checked_boundaries(doc, hatch_id, &self.endpoints)?;
-        if boundaries.iter().any(|bh| self.externally_blocked.contains(bh)) {
+        if boundaries.iter().any(|bh| self.externally_blocked.contains_key(bh)) {
             return None;
         }
         if self.reactor_sources_to_hatch.get(&hatch_id) != Some(&boundaries) {

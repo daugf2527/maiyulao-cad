@@ -295,6 +295,12 @@ mod relink;
 #[path = "assoc_cases/reconnect.rs"]
 mod reconnect;
 
+#[path = "assoc_cases/contact_picks.rs"]
+mod contact_picks;
+
+#[path = "assoc_cases/notices.rs"]
+mod notices;
+
 #[path = "assoc_cases/endcut.rs"]
 mod endcut;
 
@@ -303,6 +309,9 @@ mod rebind;
 
 #[path = "assoc_cases/arc_reconnect.rs"]
 mod arc_reconnect;
+
+#[path = "assoc_cases/bulge_reconnect.rs"]
+mod bulge_reconnect;
 
 #[path = "assoc_cases/repair.rs"]
 mod repair;

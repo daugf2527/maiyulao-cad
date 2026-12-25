@@ -1,7 +1,9 @@
 //! Reconnect intersects the offset driver with its adjacent supports by
 //! default. Explicit stretch translates both shared vertices, allowing
 //! neighbours to rotate about their opposite endpoints.
+mod contacts;
 mod nested;
+mod textbox;
 use super::{
     clipped::Coverage,
     identity::{ordered, region, validate_region},
@@ -150,10 +152,43 @@ fn mixed(path: &BoundaryPath) -> bool {
 
 #[derive(Default)]
 pub(in crate::drawing) struct Proof {
+    drivers: BTreeMap<Handle, DriverCuts>,
+    mixed_drivers: BTreeSet<Handle>,
     paths: BTreeMap<(Handle, usize), Coverage>,
+    textboxes: BTreeMap<(Handle, usize), BoundaryPath>,
     frozen: BTreeSet<Handle>,
 }
+#[derive(Default)]
+struct DriverCuts {
+    owners: usize,
+    intervals: Vec<(Line, Line)>,
+    ties: contacts::Ties,
+}
+
 impl Proof {
+    pub(in crate::drawing) fn shared_driver(&self, h: Handle) -> bool {
+        !self.mixed_drivers.contains(&h) && self.drivers.get(&h).is_some_and(|cuts| cuts.owners > 1)
+    }
+
+    // An overhang of a local interval may be a constrained endpoint of
+    // another HATCH. Solve all cuts in physical LINE order, then recheck
+    // every path against the final finite support in verify_reconnected.
+    pub(in crate::drawing) fn resolve_shared(
+        &self,
+        doc: &CadDocument,
+        delta: [f64; 2],
+        proposals: &mut BTreeMap<Handle, SupportChange>,
+    ) -> Result<(), CadError> {
+        for (&h, cuts) in &self.drivers {
+            if self.shared_driver(h) {
+                let source = super::identity::support(doc, h)?;
+                let line = driver(source, cuts.intervals.iter(), delta, &cuts.ties)?;
+                proposals.insert(h, SupportChange::Straight(line));
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::drawing) fn frozen(&self, h: Handle) -> bool {
         self.frozen.contains(&h)
     }
@@ -168,13 +203,22 @@ pub(in crate::drawing) fn verify_reconnected(
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(invalid("missing HATCH"));
     };
-    if fill.paths.len() == 1 && fill.paths.first().is_some_and(mixed) {
+    if super::arc_reconnect::sector_paths(&fill.paths) {
+        super::arc_reconnect::sectors_verify(doc, id, target)
+    } else if fill.paths.len() == 1 && fill.paths.first().is_some_and(mixed) {
         super::arc_reconnect::verify(doc, id, target)
     } else {
         let mut found = false;
         for (index, path) in fill.paths.iter().enumerate() {
             let active = path.boundary_handles.contains(&target);
             super::identity::unique(path)?;
+            if let Some(original) = proof.textboxes.get(&(id, index)) {
+                if active || path != original {
+                    return Err(invalid("changed stationary HATCH textbox"));
+                }
+                textbox::validate(doc, id, path)?;
+                continue;
+            }
             let (actual, _) = resolve(doc, path, &segments(path)?, !active)?;
             if proof.paths.get(&(id, index)) != Some(&actual) {
                 return Err(invalid("changed HATCH interval ownership"));
@@ -310,8 +354,6 @@ fn preserve_offsets(
         let axis = side.p1 - side.p0;
         if RobustKernel::orient2d([0., 0.].into(), [axis.x, axis.y].into(), delta.into())
             != Orientation::Collinear
-            || p == side.p0
-            || p == side.p1
         {
             continue;
         }
@@ -323,10 +365,31 @@ fn preserve_offsets(
                 geometry::coords(point).into(),
             )
         };
-        if on_segment(side, translated)
+        // Orthogonal supports each supply one coordinate verbatim. Evaluating
+        // the intersection along the other segment can round that coordinate
+        // again before the stored pick has been tested.
+        let exact = |line: Line| {
+            if line.p0.y == line.p1.y && side.p0.x == side.p1.x {
+                Some(Point::new(side.p0.x, line.p0.y))
+            } else if line.p0.x == line.p1.x && side.p0.y == side.p1.y {
+                Some(Point::new(line.p0.x, side.p0.y))
+            } else {
+                None
+            }
+        };
+        let old_corner = exact(wall).map_or_else(|| corner(wall, side), Ok)?;
+        let contact = exact(moved).unwrap_or(*q);
+        let joint = [side.p0, side.p1].into_iter().any(|end| {
+            let next = end + offset;
+            next - offset == end
+                && super::identity::adjacent(next, contact)
+                && super::identity::adjacent(end, old_corner)
+        });
+        if (on_segment(side, translated) || joint)
+            && translated - offset == p
             && on_segment(moved, translated)
             && orientation(translated) == orientation(*q)
-            && super::identity::adjacent(*q, translated)
+            && super::identity::adjacent(contact, translated)
         {
             *q = translated;
         }
@@ -475,7 +538,12 @@ fn finish(doc: &CadDocument, proposal: Proposal, seeds: &[Vector2]) -> Result<Pl
 // Each visible interval can occupy only part of the physical driver.
 // A repeated corner must have one destination. Preserve the order of all
 // cuts and use the outermost cuts to decide which free ends must extend.
-fn driver(source: Line, plans: &BTreeMap<usize, Plan>, delta: [f64; 2]) -> Result<Line, CadError> {
+fn driver<'a>(
+    source: Line,
+    intervals: impl Iterator<Item = &'a (Line, Line)>,
+    delta: [f64; 2],
+    ties: &contacts::Ties,
+) -> Result<Line, CadError> {
     let mut cuts = Vec::new();
     let axis = source.p1 - source.p0;
     // Compare directly on the dominant component, as for interval
@@ -487,7 +555,7 @@ fn driver(source: Line, plans: &BTreeMap<usize, Plan>, delta: [f64; 2]) -> Resul
             p.y * axis.y.signum()
         }
     };
-    for &(old, new) in plans.values().flat_map(|plan| &plan.intervals) {
+    for &(old, new) in intervals {
         for (p, q) in [(old.p0, new.p0), (old.p1, new.p1)] {
             if !project(p).is_finite() || !project(q).is_finite() {
                 return Err(invalid("unrepresentable HATCH cut"));
@@ -499,6 +567,12 @@ fn driver(source: Line, plans: &BTreeMap<usize, Plan>, delta: [f64; 2]) -> Resul
     cuts.dedup();
     for pair in cuts.windows(2) {
         let [(p, a), (q, b)] = [pair[0], pair[1]];
+        if project(p) == project(q)
+            && project(a) == project(b)
+            && ties.contains(&super::identity::edge(p, q))
+        {
+            continue;
+        }
         if project(p) >= project(q) || project(a) >= project(b) {
             return Err(invalid("conflicting HATCH support positions"));
         }
@@ -572,6 +646,10 @@ fn check_regions(
             let first = *ring.first().ok_or_else(|| invalid("empty sibling loop"))?;
             let island = region(&ring, first)?;
             for plan in plans.values() {
+                if textbox::marked(path) {
+                    textbox::check(plan, &island)?;
+                    continue;
+                }
                 let old = plan.before.relate(&island);
                 if old.is_touches() && old == plan.after.relate(&island) {
                     check_contacts(plan, &island, &island)?;
@@ -598,12 +676,20 @@ pub(in crate::drawing) fn reconnect(
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(invalid("missing HATCH"));
     };
+    if super::arc_reconnect::sector_paths(&fill.paths) {
+        if stretch_neighbors {
+            return Err(invalid("stretch_neighbors requires only LINE supports"));
+        }
+        proof.mixed_drivers.insert(target);
+        return super::arc_reconnect::sectors_move(doc, id, target, delta);
+    }
     if let [path] = fill.paths.as_slice() {
         if mixed(path) {
             if stretch_neighbors {
                 return Err(invalid("stretch_neighbors requires only LINE supports"));
             }
             validate_path(path)?;
+            proof.mixed_drivers.insert(target);
             return super::arc_reconnect::reconnect(doc, id, target, delta);
         }
     }
@@ -619,8 +705,13 @@ pub(in crate::drawing) fn reconnect(
     let mut proposals = BTreeMap::new();
     for (i, path) in fill.paths.iter().enumerate() {
         crate::cache_version::check_cancelled()?;
-        validate_path(path)?;
         let active = path.boundary_handles.contains(&target);
+        if !active && !stretch_neighbors && textbox::marked(path) {
+            proof.frozen.insert(textbox::validate(doc, id, path)?);
+            proof.textboxes.insert((id, i), path.clone());
+            continue;
+        }
+        validate_path(path)?;
         super::identity::unique(path)?;
         let edges = segments(path)?;
         if !path.is_polyline() && edges.len() != path.boundary_handles.len() {
@@ -670,10 +761,12 @@ pub(in crate::drawing) fn reconnect(
     let source = super::identity::support(doc, target)?;
     // The two translated driver endpoints are already unique by exact
     // source identity. Only intersection mode preserves adjacent axes.
+    let mut ties = contacts::Ties::new();
     if proposals.len() > 1 && !stretch_neighbors {
         let offset = Vec2::new(delta[0], delta[1]);
         let moved = Line::new(shifted(source.p0, offset)?, shifted(source.p1, offset)?);
         reconcile(doc, &mut proposals, source, moved)?;
+        ties = contacts::preserve(doc, &mut proposals, source, moved, offset)?;
     }
     let mut plans = BTreeMap::new();
     let mut changes = BTreeMap::new();
@@ -686,7 +779,12 @@ pub(in crate::drawing) fn reconnect(
         }
         plans.insert(i, plan);
     }
-    let line = driver(source, &plans, delta)?;
+    let intervals = plans.values().flat_map(|plan| plan.intervals.iter());
+    let line = driver(source, intervals.clone(), delta, &ties)?;
+    let cuts = proof.drivers.entry(target).or_default();
+    cuts.owners += 1;
+    cuts.intervals.extend(intervals.copied());
+    cuts.ties.extend(ties);
     changes.insert(target, line);
     for (&index, plan) in &plans {
         let coverage = proof

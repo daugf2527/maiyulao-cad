@@ -1,5 +1,6 @@
 //! A straight driver with line or circular neighbours in a single loop. Use native circular bulges only for topology checks. Never
 //! approximate the loop with chords or rewrite an untouched arc.
+mod sectors;
 use super::{
     lines::pairs,
     reconnect::{corners, oriented, SupportChange},
@@ -17,6 +18,7 @@ use cavalier_contours::{
     polyline::{PlineSelfIntersectOptions, PlineSource, PlineSourceMut, Polyline},
 };
 use kurbo::{Line, Point};
+pub(super) use sectors::{sector_paths, sectors_move, sectors_verify};
 use std::f64::consts::TAU;
 
 type Check<T> = Result<T, CadError>;

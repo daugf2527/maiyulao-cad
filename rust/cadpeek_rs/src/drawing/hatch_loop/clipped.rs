@@ -47,6 +47,9 @@ pub(super) fn driver(
             return Ok(next);
         }
         let moved = super::reconnect::shifted(p, offset)?;
+        if identity::adjacent(p, prev) && identity::adjacent(moved, next) && moved - offset == p {
+            return Ok(moved);
+        }
         let excess = (moved - next).dot(outward);
         if !excess.is_finite() {
             return Err(invalid());
@@ -94,6 +97,35 @@ pub(super) fn nested_cut(a: Line, b: Line, edge: Line) -> bool {
             .any(|p| p == b.p0 || p == b.p1)
 }
 
+fn oblique_interior(line: Line, p: Point) -> bool {
+    let bounds = kurbo::Rect::from_points(line.p0, line.p1);
+    bounds.x0 < p.x && p.x < bounds.x1 && bounds.y0 < p.y && p.y < bounds.y1
+}
+
+// At an interior clipping point, one step on the coarse world-coordinate
+// axis may span several steps on the other axis along an oblique LINE.
+// Require a proper finite crossing, the stored axis coordinate verbatim
+// and a common representable witness. Never adjust the saved vertex here.
+fn interior_crossing(a: Line, b: Line, p: Point) -> bool {
+    let (slope, axis) = if oblique_interior(a, p) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let on_axis = |v: f64, a: f64, b: f64| a.min(b) < v && v < a.max(b);
+    if !oblique_interior(slope, p)
+        || !(axis.p0.x == p.x && axis.p1.x == p.x && on_axis(p.y, axis.p0.y, axis.p1.y)
+            || axis.p0.y == p.y && axis.p1.y == p.y && on_axis(p.x, axis.p0.x, axis.p1.x))
+    {
+        return false;
+    }
+    let segment = |l: Line| geo::Line::new(geometry::coords(l.p0), geometry::coords(l.p1));
+    geo::line_intersection::line_intersection(segment(a), segment(b))
+        .is_some_and(|hit| hit.is_proper())
+        && super::reconnect::rounding_box(p)
+            .any(|q| oblique_interior(slope, q) && covers(slope, q) && covers(axis, q))
+}
+
 pub(super) fn resolve(
     doc: &CadDocument,
     path: &BoundaryPath,
@@ -114,12 +146,16 @@ pub(super) fn resolve(
     // The saved HATCH vertex and a LINE end can each be independently
     // rounded. This is only a candidate filter. Both adjacent supports
     // must subsequently agree on one finite corner.
-    let candidate = |l: Line, p: Point| {
+    let supported = |l: Line, p: Point| {
         covers(l, p)
             || super::reconnect::rounding_box(p).any(|q| {
                 (stationary || identity::adjacent(q, l.p0) || identity::adjacent(q, l.p1))
                     && covers(l, q)
             })
+    };
+    let candidate = |l: Line, p: Point| {
+        supported(l, p)
+            || (oblique_interior(l, p) && super::reconnect::rounding_box(p).any(|q| covers(l, q)))
     };
     for (index, edge) in edges.iter().enumerate() {
         if edge.p0 == edge.p1 {
@@ -171,8 +207,15 @@ pub(super) fn resolve(
     }
     for ((&(_, a), &(_, b)), edge) in super::lines::pairs(&matched).zip(edges) {
         let p = edge.p1;
-        if covers(a, p) && covers(b, p) {
+        if covers(a, p) && covers(b, p) || interior_crossing(a, b, p) {
             continue;
+        }
+        // An oblique interior candidate must have passed the paired
+        // crossing proof above. The endpoint rule cannot certify it.
+        if !supported(a, p) || !supported(b, p) {
+            return Err(CadError::invalid_args(format!(
+                "uncertified interior LINE crossing at picked HATCH corner {p:?}"
+            )));
         }
         let corner = geometry::corner(a, b)?;
         if !super::reconnect::rounding_box(p)
@@ -197,19 +240,50 @@ pub(super) fn neighbour(source: Line, old: Line, new: Line) -> Result<Option<Lin
         (old.p1, old.p0, new.p0)
     };
     if (prev - fixed).dot(next - fixed) <= 0. || !geometry::incident(source, next) {
-        return Err(invalid());
-    }
-    if covers(source, next) && prev != source.p0 && prev != source.p1 {
-        return Ok(None);
+        return Err(CadError::invalid_args(
+            "reversed or off-line picked HATCH neighbour",
+        ));
     }
     let forward = (prev - fixed).dot(source.p1 - source.p0) > 0.;
+    let end = if forward { source.p1 } else { source.p0 };
+    // A stored vertex and the physical end can round independently.
+    // For an axial slide carry each original coordinate, provided both
+    // have the same rounding witness before and after the translation.
+    let delta = next - prev;
+    let moved = end + delta;
+    let axial = (source.p0.x == source.p1.x && delta.x == 0.)
+        || (source.p0.y == source.p1.y && delta.y == 0.);
+    let joint = |a, b| super::reconnect::rounding_box(a).any(|q| identity::adjacent(q, b));
+    // A proper interior pick leaves the physical overhang stationary,
+    // even when the excess is only one representable step.
+    let interior = (end - prev).dot(prev - fixed) > 0.;
+    let retain = axial
+        && !interior
+        && joint(prev, end)
+        && joint(next, moved)
+        && moved - delta == end
+        && (moved - if forward { source.p0 } else { source.p1 }).dot(next - fixed) > 0.;
+    if !retain && covers(source, next) && prev != source.p0 && prev != source.p1 {
+        return Ok(None);
+    }
+    let next = if retain { moved } else { next };
     let result = if forward {
         Line::new(source.p0, next)
     } else {
         Line::new(next, source.p1)
     };
-    if !covers(result, fixed) || !result.length().is_finite() {
-        return Err(invalid());
+    // resolve() has already certified the corner against both adjoining
+    // supports. If the stored vertex and the unchanged physical end each
+    // rounded independently, retain one common witness on both spans.
+    // verify_reconnected() checks the adjoining support again after edits.
+    let anchor = if forward { source.p0 } else { source.p1 };
+    let retained = covers(result, fixed)
+        || super::reconnect::rounding_box(fixed)
+            .any(|q| identity::adjacent(anchor, q) && covers(source, q) && covers(result, q));
+    if !retained || !result.length().is_finite() {
+        return Err(CadError::invalid_args(format!(
+            "lost fixed end of picked HATCH neighbour at {fixed:?}"
+        )));
     }
     Ok(Some(result))
 }

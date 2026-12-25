@@ -47,6 +47,21 @@ pub(in crate::drawing) fn validate(doc: &CadDocument, id: Handle) -> Result<(), 
 // that parameter only on a translated LINE. dim_links::solve checks both
 // endpoint displacements against the pre-edit geometry before propagation.
 pub(super) fn validate_snaps(doc: &CadDocument, id: Handle, reconnect: bool) -> Result<(), String> {
+    validate_points(doc, id, reconnect, false)
+}
+
+// Some legacy LINE snaps store the actual witness instead of a sentinel.
+// Only accept these on a frozen dimension whose entire context is verified.
+pub(super) fn cached(doc: &CadDocument, id: Handle) -> bool {
+    validate_points(doc, id, false, true).is_ok()
+}
+
+fn validate_points(
+    doc: &CadDocument,
+    id: Handle,
+    reconnect: bool,
+    cached: bool,
+) -> Result<(), String> {
     let d = dim_links::data(doc, id).ok_or("broken DIMASSOC owner")?;
     let Some(EntityType::Dimension(dim)) = doc.get_entity(d.dimension) else {
         return Err("missing dimension".into());
@@ -58,6 +73,16 @@ pub(super) fn validate_snaps(doc: &CadDocument, id: Handle, reconnect: bool) -> 
         return Err("expected unlocked linear or aligned dimension".into());
     }
     let points = dim_links::witnesses(dim)?;
+    if cached
+        && (d.associativity != 3
+            || c.reactors != [id]
+            || doc
+                .block_records
+                .get("*Model_Space")
+                .is_none_or(|b| b.handle != c.owner_handle))
+    {
+        return Err("expected stationary two-point dimension".into());
+    }
     let mut mask = 0;
     for (i, slot) in d.references.iter().enumerate() {
         if slot.is_empty() {
@@ -77,7 +102,15 @@ pub(super) fn validate_snaps(doc: &CadDocument, id: Handle, reconnect: bool) -> 
                 && r.intersection_subent_type == 0
                 && r.intersection_gs_marker == 0
         } else {
-            r.osnap_point == acadrust::Vector3::new(0., 0., dim_links::joint::NO_POINT_Z)
+            let stored = if cached {
+                matches!(e, EntityType::Line(_))
+                    && r.intersection_subent_type == 0
+                    && r.intersection_gs_marker == 0
+                    && points.get(i) == Some(&r.osnap_point)
+            } else {
+                r.osnap_point == acadrust::Vector3::new(0., 0., dim_links::joint::NO_POINT_Z)
+            };
+            stored
                 && [
                     DimensionOsnap::Start.osnap_type(),
                     DimensionOsnap::End.osnap_type(),

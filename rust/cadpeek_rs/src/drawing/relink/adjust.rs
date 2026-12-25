@@ -94,11 +94,16 @@ fn apply_move(
         crate::cache_version::check_cancelled().map_err(|e| e.to_string())?;
         let changes =
             hatch_loop::reconnect(doc, id, target, (delta, stretch_neighbors), &mut proof)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("HATCH {id} driver {target} solve: {e}"))?;
         let mut local = BTreeSet::new();
         for (h, line) in changes {
-            if !local.insert(h) || proposals.insert(h, line).is_some_and(|old| old != line) {
-                return Err("conflicting HATCH support positions".into());
+            if !local.insert(h) {
+                return Err(format!("duplicate support {h} in HATCH {id}"));
+            }
+            if let Some(old) = proposals.insert(h, line) {
+                if old != line && (h != target || !continuation.is_empty() || !proof.shared_driver(h)) {
+                    return Err(format!("conflicting HATCH support positions for {h} in HATCH {id}"));
+                }
             }
             if h != target && !continuation.is_empty() {
                 connected.walls.entry(h).or_default().insert(target);
@@ -110,6 +115,9 @@ fn apply_move(
         if !local.contains(&target) || (!continuation.is_empty() && local.len() != 3) {
             return Err("expected the moved edge and its two neighbours".into());
         }
+    }
+    if continuation.is_empty() {
+        proof.resolve_shared(doc, delta, &mut proposals).map_err(|e| e.to_string())?;
     }
     if proposals.keys().any(|h| proof.frozen(*h)) {
         return Err("cannot move overlapping HATCH supports".into());

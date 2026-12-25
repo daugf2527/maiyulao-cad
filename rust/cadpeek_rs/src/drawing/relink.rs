@@ -18,6 +18,7 @@ pub(super) mod frozen;
 mod rebind;
 mod merge;
 mod repair;
+mod notices;
 pub(super) use adjust::{apply as adjust, move_support};
 
 #[derive(Deserialize)]
@@ -36,6 +37,7 @@ pub(super) struct Links {
     // A reconnect in a later step cannot relax validation of a partition.
     nearest: BTreeSet<Handle>,
     stationary: BTreeSet<(Handle, Handle)>,
+    notices: BTreeSet<(Handle, Handle)>,
     chains: BTreeSet<Handle>,
     driven_chains: BTreeSet<Handle>,
 }
@@ -96,6 +98,7 @@ impl Links {
         self.dimensions.extend(step.dimensions);
         self.nearest.extend(step.nearest);
         self.stationary.extend(step.stationary);
+        self.notices.extend(step.notices);
         self.chains.extend(step.chains);
         self.driven_chains.extend(step.driven_chains);
     }
@@ -108,6 +111,7 @@ impl Links {
 
     fn index(&self, doc: &CadDocument) -> Result<AssociativeHatchIndex, CadError> {
         let mut snaps: HashSet<_> = self.stationary.iter().copied().collect();
+        snaps.extend(self.notices.iter().copied());
         frozen::add_snaps(doc, &self.chains, &mut snaps).map_err(CadError::invalid_args)?;
         for &id in &self.dimensions {
             if self.drives_chain(id) {
@@ -166,7 +170,9 @@ impl Links {
                         return Err("duplicate support reactor".into());
                     }
                     if let Some(d) = dim_links::data(doc, r) {
-                        if d.references.iter().any(|slot| slot.len() > 1)
+                        if (d.references.iter().any(|slot| slot.len() > 1)
+                            || (!self.dimensions.contains(&r)
+                                && (endpoints::cached(doc, r) || frozen::radial(doc, r) == Some(h))))
                             && dim_links::references(doc, r, h)
                             && !self.drives_chain(r)
                         {
@@ -245,6 +251,7 @@ impl Links {
             dimensions: BTreeSet::new(),
             nearest: BTreeSet::new(),
             stationary: BTreeSet::new(),
+            notices: BTreeSet::new(),
             chains: BTreeSet::new(),
             driven_chains: BTreeSet::new(),
         };
@@ -269,6 +276,10 @@ impl Links {
                     }) {
                         links.nearest.insert(id);
                     }
+                } else if reconnect && notices::sources(doc, id)
+                    .is_some_and(|sources| sources.iter().all(|s| !inputs.contains(s)))
+                {
+                    links.notices.insert((id, h));
                 } else {
                     return Err(format!("unsupported reactor {id} on {h}"));
                 }
@@ -285,7 +296,7 @@ impl Links {
             for &id in &links.hatches {
                 index
                     .verified_boundaries(doc, id)
-                    .ok_or("invalid HATCH links")?;
+                    .ok_or_else(|| index.rejection(doc, id))?;
             }
         }
         Ok(links)
@@ -299,6 +310,7 @@ impl Links {
     ) -> Result<(), CadError> {
         let bad = || CadError::lossy_write_refused("support partition changed on readback");
         self.verify_stationary(original, work, read)?;
+        notices::verify(self, original, work, read)?;
         frozen::verify(self, original, work, read)?;
         if let Some(regions) = self.merged {
             regions.verify(original, read, &self.lines)?;
@@ -320,6 +332,16 @@ impl Links {
                 else {
                     return Err(bad());
                 };
+                for path in &a.paths {
+                    if path.flags.bits() & acadrust::entities::hatch::BoundaryPathFlags::TEXTBOX.bits() != 0 {
+                        for &h in &path.boundary_handles {
+                            let source = original.get_entity(h).ok_or_else(bad)?;
+                            if work.get_entity(h) != Some(source) || read.get_entity(h) != Some(source) {
+                                return Err(bad());
+                            }
+                        }
+                    }
+                }
                 if index.verified_boundaries(read, id).is_none()
                     || !writeback::same_common(&a.common, &b.common)
                     || a.paths != b.paths
