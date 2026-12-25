@@ -90,7 +90,7 @@ def check_ring_intervals(binary, files, baseline, output):
         raise ValueError("no intervals")
     with output.open("x") as dst:
         for sha, group in groups.items():
-            def export(mode, requests):
+            def export(mode, requests, *, sha=sha):
                 data = "".join(json.dumps(q, allow_nan=False) + "\n" for q in requests)
                 result = subprocess.check_output([binary, files[sha], mode], input=data,
                                                  text=True, timeout=180)
