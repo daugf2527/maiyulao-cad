@@ -1395,6 +1395,56 @@ struct WalkCtx<'a> {
     depth: usize,
 }
 
+fn layout_custom_text_span(
+    font: Option<&crate::lazy_font::LazyFont>,
+    span: &crate::protocol::CustomTextSpan,
+    metrics: ([f64; 2], f64, f64),
+    raw: &str,
+) -> (Vec<String>, [f64; 2], f32, f64) {
+    let ([wx, wy], mat_scale, height_world) = metrics;
+    let lines: Vec<String> = match span.wrap_width.filter(|w| w.is_finite() && *w > 0.0) {
+        Some(wrap_w) => crate::rich_ir::text_layout::wrap_lines_with_font(
+            font,
+            raw,
+            (wrap_w * mat_scale) / height_world,
+            0.85,
+        ),
+        None => raw.split('\n').map(str::to_string).collect(),
+    };
+    let non_empty_count = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
+    let is_wrapped = span.wrap_width.is_some() && non_empty_count > 1;
+    let default_step = if is_wrapped {
+        height_world * 1.35
+    } else {
+        height_world * 1.5
+    };
+    let line_step = if is_wrapped {
+        match span.box_height.filter(|bh| bh.is_finite() && *bh > 0.0) {
+            Some(bh) => {
+                let bh_world = bh * mat_scale;
+                if bh_world > height_world
+                    && (non_empty_count - 1) as f64 * default_step + height_world > bh_world
+                {
+                    ((bh_world - height_world) / (non_empty_count - 1) as f64).max(height_world)
+                } else {
+                    default_step
+                }
+            }
+            None => default_step,
+        }
+    } else {
+        default_step
+    };
+    if is_wrapped {
+        let wrap_w_world = span.wrap_width.unwrap_or(0.0) * mat_scale;
+        let left_x = wx - f64::from(span.align_x) * wrap_w_world;
+        let top_y = wy + 0.5 * ((non_empty_count - 1) as f64) * line_step;
+        (lines, [left_x, top_y], 0.0_f32, line_step)
+    } else {
+        (lines, [wx, wy], span.align_x, line_step)
+    }
+}
+
 impl<'a> RichBuildCtx<'a> {
     fn skipped(&self, handle: u64, kind: &str, reason: &str) {
         crate::cad_trace!("render.skip", "path"=>self.trace_path,
@@ -2245,18 +2295,20 @@ impl<'a> RichBuildCtx<'a> {
                 } else {
                     base_rot
                 };
-                let lines: Vec<&str> = raw.split('\n').collect();
-                let line_step = height_world * 1.5;
+                let (lines, [base_wx, base_wy], eff_align_x, line_step) =
+                    layout_custom_text_span(self.layout_font, &span, ([wx, wy], mat_scale, height_world), raw);
+                let non_empty_count = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
                 let span_grp = if multi_grp.is_some() {
                     multi_grp
-                } else if lines.iter().filter(|l| !l.trim_end().is_empty()).count() > 1 {
+                } else if non_empty_count > 1 {
                     self.next_label_group = self.next_label_group.wrapping_add(1);
                     Some(self.next_label_group)
                 } else {
                     None
                 };
                 let mut first_in_span = true;
-                for (line_idx, line) in lines.iter().enumerate() {
+                let mut emitted_idx = 0usize;
+                for line in &lines {
                     let line = line.trim_end();
                     if line.is_empty() {
                         continue;
@@ -2276,11 +2328,11 @@ impl<'a> RichBuildCtx<'a> {
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(
                         crate::rich_ir::PositionedTextData {
                             text: line.to_string(),
-                            anchor_world: [wx, wy - line_idx as f64 * line_step],
+                            anchor_world: [base_wx, base_wy - emitted_idx as f64 * line_step],
                             height_world,
                             width_factor: 0.85,
                             rotation_rad,
-                            align_x: span.align_x,
+                            align_x: eff_align_x,
                             align_y: span.align_y,
                             underlined: false,
                             primary_font: String::new(),
@@ -2290,12 +2342,13 @@ impl<'a> RichBuildCtx<'a> {
                             is_label: true,
                             label_group: span_grp,
                             group_full_text,
-                            group_anchor_world: is_grp_head.then_some([wx, wy]),
+                            group_anchor_world: is_grp_head.then_some([base_wx, base_wy]),
                             style: ctx.style_id,
                             clip_id: ctx.clip_id,
                         },
                     )));
                     emitted_texts = true;
+                    emitted_idx += 1;
                     first_in_span = false;
                     first_in_multi_grp = false;
                 }
@@ -6656,6 +6709,8 @@ mod tests {
                 rotation_rad: std::f64::consts::PI,
                 align_x: 0.5,
                 align_y: -0.2,
+                wrap_width: None,
+                box_height: None,
             }],
         };
         let (r_strokes, r_texts) = ctx.emit_renderable_tarch(&dec, renderable, &custom_ctx);
@@ -6673,5 +6728,55 @@ mod tests {
         for rot in text_rots {
             assert!(rot.abs() < 1e-12, "expected upright rotation 0.0, got {rot}");
         }
+    }
+
+    #[test]
+    fn layout_custom_text_span_wraps_font_metrics_ascii_words_and_box_height() {
+        use crate::protocol::CustomTextSpan;
+        let full = "绿色建筑设计专篇长文本测试换行内容必须控制在列宽内部";
+        let span = CustomTextSpan {
+            text: full.to_string(),
+            anchor: [50.0, 960.0],
+            height: 10.0,
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.5,
+            wrap_width: Some(90.0),
+            box_height: Some(80.0),
+        };
+        // With width_factor=0.85, 90 / (10 * 0.85) = 10.58 => 10 CJK chars/line => 10+10+6 = 3 lines.
+        let (lines, [bx, _by], ax, step) =
+            layout_custom_text_span(None, &span, ([50.0, 960.0], 1.0, 10.0), full);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].chars().count(), 10);
+        assert_eq!(lines[1].chars().count(), 10);
+        assert_eq!(lines[2].chars().count(), 6);
+        assert_eq!(ax, 0.0);
+        assert!((bx - 5.0).abs() < 1e-6);
+        assert!((step - 13.5).abs() < 1e-6);
+
+        // Tight box_height compresses line pitch smoothly down toward 1.0 * height.
+        let mut tight = span.clone();
+        tight.box_height = Some(30.0);
+        let (_, _, _, tight_step) =
+            layout_custom_text_span(None, &tight, ([50.0, 960.0], 1.0, 10.0), full);
+        assert!((tight_step - 10.0).abs() < 1e-6);
+
+        // ASCII word boundary stays intact when moving token to next line fits.
+        let ascii = "GB55015-2021 DB37/5155";
+        let wlines = crate::rich_ir::text_layout::wrap_lines_with_font(None, ascii, 8.0, 0.85);
+        assert_eq!(wlines, vec!["GB55015-2021", "DB37/5155"]);
+
+        // Single-line cell keeps original centered anchor and align_x.
+        let short = CustomTextSpan {
+            text: "短文本".to_string(),
+            wrap_width: Some(90.0),
+            ..span
+        };
+        let (slines, spt, sax, _) =
+            layout_custom_text_span(None, &short, ([50.0, 900.0], 1.0, 10.0), "短文本");
+        assert_eq!(slines, vec!["短文本"]);
+        assert_eq!(spt, [50.0, 900.0]);
+        assert_eq!(sax, 0.5);
     }
 }

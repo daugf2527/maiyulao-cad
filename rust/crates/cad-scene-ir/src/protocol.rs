@@ -309,7 +309,7 @@ pub struct CustomStroke {
 }
 
 /// Positioned text span emitted by a [`TarchDecodedEntity`] or its renderable hook.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CustomTextSpan {
     pub text: String,
     pub anchor: [f64; 2],
@@ -317,6 +317,13 @@ pub struct CustomTextSpan {
     pub rotation_rad: f64,
     pub align_x: f32,
     pub align_y: f32,
+    /// Optional world-unit wrapping width; when set, `rich_ir` wraps lines using
+    /// the real loaded font metrics (`LazyFont::advance_width`) instead of pre-splitting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_width: Option<f64>,
+    /// Optional world-unit enclosing box height used to compress line pitch when wrapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_height: Option<f64>,
 }
 
 /// Unified renderable expansion (strokes + positioned texts) of a decoded custom entity.

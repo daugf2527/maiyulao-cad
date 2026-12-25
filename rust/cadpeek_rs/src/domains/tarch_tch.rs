@@ -1437,6 +1437,8 @@ fn decode_0c13_hvacdim(
             rotation_rad: upright_rotation_rad(rot_rad),
             align_x: 0.5,
             align_y: 0.5,
+            wrap_width: None,
+            box_height: None,
         });
     }
     Some(dec)
@@ -1751,6 +1753,8 @@ fn apply_0c13_multileader_stream(
             rotation_rad: 0.0,
             align_x: 0.5,
             align_y: 0.0,
+            wrap_width: None,
+            box_height: None,
         });
     }
     if !bot_clean.is_empty() {
@@ -1762,6 +1766,8 @@ fn apply_0c13_multileader_stream(
             rotation_rad: 0.0,
             align_x: 0.5,
             align_y: 1.0,
+            wrap_width: None,
+            box_height: None,
         });
     }
 }
@@ -2400,6 +2406,8 @@ fn decode_0c13_arrow(
                 rotation_rad: rot,
                 align_x: 0.5,
                 align_y: 0.0,
+                wrap_width: None,
+                box_height: None,
             });
         }
         dec.text_items.push(label);
@@ -2481,6 +2489,8 @@ fn push_axis_bubble(
             rotation_rad: 0.0,
             align_x: 0.5,
             align_y: 0.5,
+            wrap_width: None,
+            box_height: None,
         });
         dec.text_items.push(label.to_string());
     }

@@ -56,6 +56,76 @@ pub(crate) fn line_advance_em(font: Option<&LazyFont>, text: &str) -> f64 {
         .sum()
 }
 
+/// Wrap text into visual lines using the active renderer font's real glyph advance
+/// metrics (`LazyFont::advance_width`) and horizontal `width_factor`.
+/// Preserves explicit `\n` breaks, breaks ASCII word tokens on boundaries when they
+/// fit on a fresh line, and wraps wide/CJK characters per glyph.
+pub(crate) fn wrap_lines_with_font(
+    font: Option<&LazyFont>,
+    text: &str,
+    max_width_em: f64,
+    width_factor: f64,
+) -> Vec<String> {
+    if !max_width_em.is_finite() || max_width_em <= 0.0 {
+        return text.split('\n').map(|l| l.trim_end().to_string()).collect();
+    }
+    let wf = f64::from(horizontal_scale(width_factor)).max(0.25);
+    let char_w = |ch: char| advance_em(font, ch) * wf;
+    let is_ascii_word = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-' | '/');
+    let mut lines = Vec::new();
+    for raw_para in text.split('\n') {
+        let para = raw_para.trim_end_matches('\r');
+        if para.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = para.chars().collect();
+        let mut cur = String::new();
+        let mut pen = 0.0_f64;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if is_ascii_word(ch) {
+                let start = i;
+                let mut tok_w = 0.0_f64;
+                while i < chars.len() && is_ascii_word(chars[i]) {
+                    tok_w += char_w(chars[i]);
+                    i += 1;
+                }
+                if !cur.is_empty() && pen + tok_w > max_width_em && tok_w <= max_width_em {
+                    lines.push(std::mem::take(&mut cur).trim_end().to_string());
+                    pen = 0.0;
+                }
+                for &wc in &chars[start..i] {
+                    let cw = char_w(wc);
+                    if !cur.is_empty() && pen + cw > max_width_em {
+                        lines.push(std::mem::take(&mut cur).trim_end().to_string());
+                        pen = 0.0;
+                    }
+                    cur.push(wc);
+                    pen += cw;
+                }
+                continue;
+            }
+            let cw = char_w(ch);
+            if !cur.is_empty() && pen + cw > max_width_em {
+                lines.push(std::mem::take(&mut cur).trim_end().to_string());
+                pen = 0.0;
+                if ch == ' ' {
+                    i += 1;
+                    continue;
+                }
+            }
+            cur.push(ch);
+            pen += cw;
+            i += 1;
+        }
+        if !cur.trim_end().is_empty() {
+            lines.push(cur.trim_end().to_string());
+        }
+    }
+    lines
+}
+
 fn padded_space<T: Copy + PartialEq + From<u8>>(chars: &[T], i: usize) -> bool {
     let space = T::from(b' ');
     chars[i] == space && ((i > 0 && chars[i - 1] == space) || chars.get(i + 1) == Some(&space))

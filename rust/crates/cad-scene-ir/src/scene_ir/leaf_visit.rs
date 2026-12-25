@@ -1367,6 +1367,8 @@ fn fallback_decoded_renderable(
                 rotation_rad: dec.rotation_deg.unwrap_or(0.0).to_radians(),
                 align_x: 0.0,
                 align_y: 0.0,
+                wrap_width: None,
+                box_height: None,
             });
         }
         if dec.points.len() >= 2 {
@@ -1415,6 +1417,8 @@ fn fallback_decoded_renderable(
                 rotation_rad: dir,
                 align_x: 0.5,
                 align_y: -0.2,
+                wrap_width: None,
+                box_height: None,
             });
         }
         return out;
@@ -1615,6 +1619,8 @@ mod tests {
                 rotation_rad: 0.0,
                 align_x: 0.0,
                 align_y: 0.0,
+                wrap_width: None,
+                box_height: None,
             }],
         };
 

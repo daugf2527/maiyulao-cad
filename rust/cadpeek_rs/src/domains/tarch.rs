@@ -1869,6 +1869,8 @@ fn push_dimension_chain_renderable(
                 rotation_rad: label_rot,
                 align_x: 0.5,
                 align_y: 0.0,
+                wrap_width: None,
+                box_height: None,
             });
         }
     }
@@ -1960,6 +1962,8 @@ fn push_norththumb_renderable(
             ),
             align_x: 0.5,
             align_y: 0.5,
+            wrap_width: None,
+            box_height: None,
         });
     }
     true
@@ -2165,6 +2169,8 @@ fn push_label_texts(
                 rotation_rad: 0.0,
                 align_x,
                 align_y,
+                wrap_width: None,
+                box_height: None,
             });
         }
         return;
@@ -2207,6 +2213,8 @@ fn push_label_texts(
             rotation_rad: rot,
             align_x,
             align_y,
+            wrap_width: None,
+            box_height: None,
         });
     }
 }
@@ -3557,6 +3565,8 @@ mod renderable_tests {
                 rotation_rad: 0.0,
                 align_x: 0.5,
                 align_y: 0.5,
+                wrap_width: None,
+                box_height: None,
             },
             CustomTextSpan {
                 text: "M1021".to_string(),
@@ -3565,6 +3575,8 @@ mod renderable_tests {
                 rotation_rad: 0.0,
                 align_x: 0.0,
                 align_y: 0.5,
+                wrap_width: None,
+                box_height: None,
             },
         ];
 
