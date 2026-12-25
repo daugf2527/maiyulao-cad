@@ -41,7 +41,7 @@ Thresholds are mirrored in `rust/cadpeek_rs/clippy.toml` and enforced by P2 CI r
 
 ## Pillar 4: Type-Driven Design, Math Rigor & Config Discipline (类型驱动与数学严谨性)
 
-- **Typed Errors Over `String`**: New internal and dispatch functions must return `Result<T, CadError>` (`[P2-TYPED-DISPATCH-ERROR]`), never `Result<_, String>`. Do not add string-prefix heuristics to `error_classify.rs` (`#263`).
+- **Typed Errors Over `String`**: New internal and dispatch functions must return `Result<T, CadError>` (`[P2-TYPED-DISPATCH-ERROR]`), never `Result<_, String>` (`[P2-STRING-ERROR-BUDGET-RATCHET]`). Do not add string-prefix heuristics to `error_classify.rs` (`[P2-ERROR-CLASSIFY-GUESS-RATCHET]`, `#263`).
 - **Typed Structs Over Raw JSON & Wide Tuples**: Return strongly typed `Serialize` structs instead of raw `serde_json::Value` (`[P2-TYPED-DOMAIN-ANALYZERS]`, `[P2-NO-JSON-SCRAPING-IN-EVAL]`, `[P2-ZERO-JSON-PATCHING]`), and never introduce 7/8-element raw tuples (`[P2-NO-RAW-78-TUPLES]`) or raw `[f64; 6]` affine arrays (`[P2-NO-RAW-MAT6]`; use `cad_kernel::KernelMat2D`).
 - **Large-Coordinate Numerical Stability**: Before computing polygon areas, shoelace sums, or cross products on world coordinates (`~1e6..1e8` geodetic CAD drawings), translate to a local origin first (reuse `cad_kernel::geom2d`) to prevent catastrophic floating-point cancellation (`#276`).
 - **Scale-Adaptive & Exact Geometry**: Never hardcode physical CAD tolerances (`1e-6`, `1e-9`, or `1 CAD unit = 1 mm`). Normalize geometric tolerances via `ScaleContext` (`#277`), use exact orientation predicates (`robust`) for planar predicates, and route boolean/area topology through deterministic integer snap rounding (`i_overlay` via `scene_ir::overlay_ops`).
@@ -92,6 +92,8 @@ Every standards gate below locks existing debt **strictly downward** (new files 
 | `[P2-NO-NAN-UNSAFE-SORT]` | Zero new `partial_cmp(...).unwrap_or(...)` across `rust/` | 0 | 0 | Enforced (`#276` closed) |
 | `[P2-NO-NEW-TOO-MANY-ARGS]` | Zero new `#[allow(clippy::too_many_arguments)]` per file across `rust/` | 32 files (92 hits) | 0 (non-FFI) | `#266` |
 | `[P2-MAX-NEW-FN-LINES]` | Zero new prod functions `> 150` lines (and legacy growth `<= +10` lines) | 167 legacy fns | 0 | `#266` |
+| `[P2-STRING-ERROR-BUDGET-RATCHET]` | Zero new `Result<_, String>` types per file across `rust/` | 125 files (790 hits) | 0 | `#263` |
+| `[P2-ERROR-CLASSIFY-GUESS-RATCHET]` | Zero new text matches in `error_classify.rs` | 85 | `<= 10` | `#263` |
 | `[P2-NO-NEW-SCORE-MAGIC]` | Zero new heuristic `score +=` float accumulators (uses `TieredDetection` strict tiers) | 0 | 0 | Enforced (`#278` closed) |
 | `[P2-ZERO-MCP-BACKEDGE]` | Zero lower-layer (`L0..L4`) references to `mcp_stdio` | 0 | 0 | `#260` |
 | `[P2-PUBLIC-REPO-HYGIENE]` | Zero personal home paths or GPL license headers in tracked sources/docs/tests | 0 | 0 | Enforced |
