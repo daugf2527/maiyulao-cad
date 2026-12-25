@@ -292,6 +292,7 @@ pub struct PdfExportOpts<'a> {
     pub layers: Option<&'a [String]>,
     pub physical: bool,
     pub stb_layers: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
 }
 
 struct PdfEmitterInit<'a> {
@@ -317,6 +318,7 @@ struct PdfPageRenderCtx<'a, 'doc> {
     revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
     layer_filter: Option<&'a std::collections::HashSet<String>>,
     plot: Option<&'a Plot>,
+    shx_dir: Option<&'a str>,
 }
 
 impl<'a, 'b> PdfEmitter<'a, 'b> {
@@ -1467,6 +1469,7 @@ fn render_prepared_into_pdf_doc(
         revcloud_boxes,
         layer_filter,
         plot,
+        shx_dir,
     } = ctx;
     let target_bbox = if let Some((x0, y0, x1, y1)) = bbox_opt {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
@@ -1500,7 +1503,7 @@ fn render_prepared_into_pdf_doc(
         expand_complex_linetypes: true,
         generate_hatch_patterns: true,
         decode_rasters: true,
-        shx_dir: None,
+        shx_dir: shx_dir.map(String::from),
         layer_filter: layer_filter.cloned(),
         include_nonplot: false,
         skip_acis_wireframe: false,
@@ -1510,11 +1513,15 @@ fn render_prepared_into_pdf_doc(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
     ir.check_text_layout()?;
+    let shx_reg = crate::shx_font::cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(parent_path),
+    );
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font_scan.map(|(f, _)| f),
         font_scan.map(|(_, s)| s),
-        None,
+        Some(shx_reg.as_ref()),
         None,
     );
 
@@ -1773,6 +1780,7 @@ pub fn export_pdf_impl(
         layers: None,
         physical: false,
         stb_layers: None,
+        shx_dir: None,
     })
 }
 
@@ -1804,6 +1812,7 @@ pub fn export_pdf_options(
         layers,
         physical,
         stb_layers,
+        shx_dir: None,
     })
 }
 
@@ -1822,6 +1831,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
         layers,
         physical,
         stb_layers,
+        shx_dir,
     } = *pdf_opts;
     crate::error_classify::validate_theme(theme_str)?;
     if physical
@@ -1928,6 +1938,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                     revcloud_boxes: &[],
                     layer_filter: layer_filter.as_ref(),
                     plot: plot.as_ref(),
+                    shx_dir,
                 },
                 &mut pdf_layers,
             )
@@ -1960,6 +1971,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                 revcloud_boxes: &[],
                 layer_filter: layer_filter.as_ref(),
                 plot: plot.as_ref(),
+                shx_dir,
             },
             &mut pdf_layers,
         )?;
@@ -2049,6 +2061,7 @@ pub fn export_pdf_frames(
                 revcloud_boxes: &[],
                 layer_filter: None,
                 plot: None,
+                shx_dir: None,
             },
             &mut pdf_layers,
         )?;
@@ -2105,6 +2118,7 @@ pub fn export_diff_redline_pdf(
             revcloud_boxes,
             layer_filter: None,
             plot: None,
+            shx_dir: None,
         },
         &mut pdf_layers,
     )?;
@@ -2185,6 +2199,7 @@ mod tests {
             layers: Some(&layers_list),
             physical: false,
             stb_layers: None,
+            shx_dir: None,
         })
         .unwrap();
         assert!(res.ok && res.total_pages == 1);

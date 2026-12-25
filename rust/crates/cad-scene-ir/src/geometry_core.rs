@@ -252,11 +252,12 @@ pub fn resolve_active_layout_with_reason<'a>(
             .iter()
             .position(|s| s.raw_name == layout_arg || s.name == layout_arg)
             .or_else(|| {
-                if layout_arg.eq_ignore_ascii_case("Model") {
-                    summaries.iter().position(|s| s.raw_name.eq_ignore_ascii_case("Model"))
-                } else {
-                    None
-                }
+                let wants_model = layout_arg.eq_ignore_ascii_case("Model")
+                    || (layout_arg.eq_ignore_ascii_case("Page 1")
+                        && summaries.iter().any(|s| s.raw_name.eq_ignore_ascii_case("Page 2")));
+                wants_model
+                    .then(|| summaries.iter().position(|s| s.raw_name.eq_ignore_ascii_case("Model")))
+                    .flatten()
             });
         if let Some(i) = index {
             let (raw_name, br_h, ents, _, _) = cached_ents.swap_remove(i);
@@ -3082,5 +3083,27 @@ mod leaf_bbox_tests {
         assert!(attrib_visual_corners_2d(&att, &decode_ctx).is_some());
         assert!(attrib_visual_corners_2d_with_font(&att, &decode_ctx, "tssdeng.shx").is_some());
         assert_eq!(decode_ctx.snapshot_telemetry().0, 0);
+    }
+
+    #[test]
+    fn resolve_active_layout_aliases_page_1_only_for_multipage_pdf_layout_sets() {
+        let mut pdf_doc = CadDocument::new();
+        pdf_doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0)))
+            .unwrap();
+        pdf_doc.add_layout("Page 2").unwrap();
+        let (raw, _, _, _, _) =
+            resolve_active_layout_with_reason(&pdf_doc, "Page 1", &HashMap::new())
+                .expect("Page 1 aliases Model when Page 2 exists");
+        assert!(raw.eq_ignore_ascii_case("Model"));
+
+        let mut dwg_doc = CadDocument::new();
+        dwg_doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0)))
+            .unwrap();
+        assert!(
+            resolve_active_layout_with_reason(&dwg_doc, "Page 1", &HashMap::new()).is_err(),
+            "ordinary drawing without Page 2 must not silently alias Page 1"
+        );
     }
 }

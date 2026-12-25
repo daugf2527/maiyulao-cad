@@ -2895,6 +2895,7 @@ fn tool_cad_svg(args: &Value, config: &McpServerConfig) -> Result<Value, CadErro
         max_px: opt_u32(args, "max_px", 1600).clamp(8, 4096),
         ctb: opt_str(args, "ctb"),
         font: opt_str(args, "font"),
+        shx_dir: opt_str(args, "shx_dir"),
         layers: (!layers.is_empty()).then_some(layers.as_slice()),
     })?;
     serde_json::to_value(&res)
@@ -2931,6 +2932,7 @@ fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, CadErro
         layers: (!layers.is_empty()).then_some(layers.as_slice()),
         plot: opt_bool(args, "plot", false),
         stb_layers: opt_str(args, "stb_layers"),
+        shx_dir: opt_str(args, "shx_dir"),
     })? {
         PdfRenderOutput::SplitFrames(res) => to_wire_value(&res).map_err(|e| {
             CadError::runtime(format!("Failed serializing split-frames PDF result: {e}"))
