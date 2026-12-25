@@ -52,7 +52,7 @@ pub(super) fn references(doc: &CadDocument, id: Handle, h: Handle) -> bool {
 
 // DXF group 72. Start and End are defined by the acadrust API.
 const INTERSECTION: u8 = 6;
-const NEAREST: u8 = 10;
+pub(super) const NEAREST: u8 = 10;
 const MIDPOINT: u8 = 2;
 pub(super) const EDGE: i32 = 2;
 
@@ -191,6 +191,13 @@ fn solve(
                         && !matches!(batch.similarities.get(&h), Some(Similarity::Translate(_))))
                 {
                     return Err("expected one LINE move or validated endpoint edit".into());
+                }
+                if r.osnap_type == NEAREST && batch.reconnected.contains(&h) {
+                    let before = geometry::line(e)?;
+                    let after = geometry::line(doc.get_entity(h).ok_or("lost NEAREST support")?)?;
+                    if after.p0 - before.p0 != after.p1 - before.p1 {
+                        return Err("NEAREST reconnect requires a translated LINE".into());
+                    }
                 }
                 changed.insert(h);
                 moved = true;

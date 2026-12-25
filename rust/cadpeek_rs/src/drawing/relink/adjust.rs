@@ -78,7 +78,8 @@ pub(in crate::drawing) fn move_support(
     }
     connected.verify(doc, target, continuation.len())?;
     let inputs: Vec<_> = proposals.keys().copied().collect();
-    let mut links = Links::collect_incident(doc, &inputs)?;
+    // Trim/extend can reuse the wall solver, but still requires endpoint snaps.
+    let mut links = Links::collect_incident(doc, &inputs, batch.endpoint_edit.is_none())?;
     if links.hatches != owners {
         return Err("neighbour drives an additional HATCH".into());
     }

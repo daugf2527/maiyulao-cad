@@ -40,6 +40,13 @@ fn endpoint(
 }
 
 pub(in crate::drawing) fn validate(doc: &CadDocument, id: Handle) -> Result<(), String> {
+    validate_snaps(doc, id, false)
+}
+
+// A Near snap stores a curve parameter (DXF 40). A reconnect may keep
+// that parameter only on a translated LINE. dim_links::solve checks both
+// endpoint displacements against the pre-edit geometry before propagation.
+pub(super) fn validate_snaps(doc: &CadDocument, id: Handle, reconnect: bool) -> Result<(), String> {
     let d = dim_links::data(doc, id).ok_or("broken DIMASSOC owner")?;
     let Some(EntityType::Dimension(dim)) = doc.get_entity(d.dimension) else {
         return Err("missing dimension".into());
@@ -64,19 +71,27 @@ pub(in crate::drawing) fn validate(doc: &CadDocument, id: Handle) -> Result<(), 
             return Err("expected one DIMASSOC support".into());
         };
         let e = doc.get_entity(h).ok_or("missing dimension support")?;
+        let valid_snap = if reconnect && r.osnap_type == dim_links::NEAREST {
+            matches!(e, EntityType::Line(_))
+                && r.osnap_point == acadrust::Vector3::ZERO
+                && r.intersection_subent_type == 0
+                && r.intersection_gs_marker == 0
+        } else {
+            r.osnap_point == acadrust::Vector3::new(0., 0., dim_links::joint::NO_POINT_Z)
+                && [
+                    DimensionOsnap::Start.osnap_type(),
+                    DimensionOsnap::End.osnap_type(),
+                ]
+                .contains(&r.osnap_type)
+        };
         if r.class_name != "AcDbOsnapPointRef"
-            || r.osnap_point != acadrust::Vector3::new(0., 0., dim_links::joint::NO_POINT_Z)
+            || !valid_snap
             || r.has_last_point_reference
             || !r.xref_paths.is_empty()
             || !r.intersection_xref_paths.is_empty()
             || !r.intersection_objects.is_empty()
             || e.common().owner_handle != c.owner_handle
             || e.common().reactors.iter().filter(|&&a| a == id).count() != 1
-            || ![
-                DimensionOsnap::Start.osnap_type(),
-                DimensionOsnap::End.osnap_type(),
-            ]
-            .contains(&r.osnap_type)
             || points.get(i) != Some(&endpoint(doc, e, r)?)
         {
             return Err("expected an exact reciprocal DIMASSOC endpoint".into());

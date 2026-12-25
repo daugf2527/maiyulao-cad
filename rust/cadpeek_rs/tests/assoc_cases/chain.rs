@@ -351,3 +351,100 @@ fn measured_closed_arrows_require_both_gap_endpoints_and_the_original_tips() {
         edit(&out, &back, request(lines[0], -25.)).unwrap();
     }
 }
+
+fn nearest_pair(parameter: f64) -> (CadDocument, Handle, Handle, Handle, Handle) {
+    use acadrust::objects::{AssociativeData, ObjectType};
+    let (mut doc, lower, hatch) = super::relink::rectangle();
+    let Some(EntityType::Hatch(fill)) = doc.get_entity(hatch) else {
+        panic!()
+    };
+    let [right, upper, ..] = fill.paths[0].boundary_handles[..] else {
+        panic!()
+    };
+    let mut d = DimensionAligned::new(Vector3::new(25., 0., 0.), Vector3::new(25., 50., 0.));
+    d.set_offset(10.);
+    d.base.definition_point = d.definition_point;
+    d.base.actual_measurement = 50.;
+    let dim = doc
+        .add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(d))))
+        .unwrap();
+    doc.build_dimension_block(dim).unwrap();
+    let id = doc
+        .associate_dimension_point(dim, 0, lower, DimensionOsnap::Start)
+        .unwrap();
+    doc.associate_dimension_point(dim, 1, upper, DimensionOsnap::End)
+        .unwrap();
+    let Some(ObjectType::Associative(obj)) = doc.objects.get_mut(&id) else {
+        panic!()
+    };
+    let AssociativeData::DimensionAssociation(data) = &mut obj.data else {
+        panic!()
+    };
+    for (i, t) in [parameter, 0.75].into_iter().enumerate() {
+        let r = &mut data.references[i][0];
+        r.osnap_type = 10;
+        r.osnap_distance = t;
+        r.osnap_point = Vector3::ZERO;
+    }
+    (doc, lower, right, dim, id)
+}
+
+#[test]
+fn nearest_reconnect_requires_original_parameter_and_translation_without_resizing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (doc, lower, right, dim, id) = nearest_pair(0.25);
+    let src = dir.path().join("input.dwg");
+    let dst = dir.path().join("saved.dwg");
+    let back = dir.path().join("restored.dwg");
+    let rejected = dir.path().join("reject.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let move_y = |h, dy| {
+        let mut op = move_line(h, [0., dy]);
+        op["on_association"] = json!("reconnect");
+        json!([op])
+    };
+    edit(&src, &dst, move_y(lower, 5.)).unwrap();
+    let read = DwgReader::from_file(&dst).unwrap().read().unwrap();
+    assert_eq!(before.objects.get(&id), read.objects.get(&id));
+    let Some(EntityType::Dimension(label)) = read.get_entity(dim) else {
+        panic!()
+    };
+    let Dimension::Aligned(label) = label.as_ref() else {
+        panic!()
+    };
+    assert_eq!(label.first_point, Vector3::new(25., 5., 0.));
+    assert_eq!(label.second_point, Vector3::new(25., 50., 0.));
+    assert_eq!(label.base.actual_measurement, 45.);
+    edit(&dst, &back, move_y(lower, -5.)).unwrap();
+    let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+    assert_eq!(before.get_entity(dim), restored.get_entity(dim));
+    let err = edit(&src, &rejected, request(right, 5.)).unwrap_err();
+    assert!(
+        err.contains("NEAREST reconnect requires a translated LINE"),
+        "{err}"
+    );
+    assert!(!rejected.exists());
+    let split = json!([{"op":"break","on_association":"preserve","handle_hex":format!("{:X}",lower.value()),"at":[40.,0.]}]);
+    assert!(edit(&src, &rejected, split).is_err());
+    assert!(!rejected.exists());
+    let lowered = move_y(lower, 5.);
+    let restored_in_batch = move_y(lower, -5.);
+    let seq = dir.path().join("sequence.dwg");
+    edit(&src, &seq, json!([lowered[0], restored_in_batch[0]])).unwrap();
+    let read = DwgReader::from_file(&seq).unwrap().read().unwrap();
+    assert_eq!(read.get_entity(dim), before.get_entity(dim));
+    assert_eq!(read.objects.get(&id), before.objects.get(&id));
+    let split_after = json!({"op":"break","on_association":"preserve",
+        "handle_hex":format!("{:X}",lower.value()),"at":[40.,5.]});
+    let err = edit(&src, &rejected, json!([lowered[0], split_after])).unwrap_err();
+    assert!(err.contains("operations[1]"), "{err}");
+    assert!(!rejected.exists());
+    for (n, t) in [0.25_f64.next_up(), -0.125, 1.125].into_iter().enumerate() {
+        let (d, h, ..) = nearest_pair(t);
+        let stale = dir.path().join(format!("stale-{n}.dwg"));
+        DwgWriter::write_to_file(&stale, &d).unwrap();
+        assert!(edit(&stale, &rejected, move_y(h, 5.)).is_err());
+        assert!(!rejected.exists());
+    }
+}

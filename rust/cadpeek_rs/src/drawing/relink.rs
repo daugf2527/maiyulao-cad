@@ -32,6 +32,8 @@ pub(super) struct Links {
     merged: Option<merge::Regions>,
     hatches: BTreeSet<Handle>,
     dimensions: BTreeSet<Handle>,
+    // A reconnect in a later step cannot relax validation of a partition.
+    nearest: BTreeSet<Handle>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +86,7 @@ impl Links {
         self.lines.extend(step.lines);
         self.hatches.extend(step.hatches);
         self.dimensions.extend(step.dimensions);
+        self.nearest.extend(step.nearest);
     }
 
     pub(super) fn retain_live_lines(&mut self, deleted: &HashSet<Handle>) {
@@ -95,7 +98,8 @@ impl Links {
     fn index(&self, doc: &CadDocument) -> Result<AssociativeHatchIndex, CadError> {
         let mut snaps = HashSet::new();
         for &id in &self.dimensions {
-            endpoints::validate(doc, id).map_err(CadError::invalid_args)?;
+            endpoints::validate_snaps(doc, id, self.nearest.contains(&id))
+                .map_err(CadError::invalid_args)?;
             let d = dim_links::data(doc, id)
                 .ok_or_else(|| CadError::invalid_args("missing DIMASSOC"))?;
             for r in d.references.iter().flatten() {
@@ -126,7 +130,7 @@ impl Links {
     }
 
     fn collect(doc: &CadDocument, inputs: &[Handle]) -> Result<Self, String> {
-        let links = Self::collect_incident(doc, inputs)?;
+        let links = Self::collect_incident(doc, inputs, false)?;
         for &id in &links.hatches {
             let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
                 return Err("missing HATCH".into());
@@ -138,13 +142,14 @@ impl Links {
         Ok(links)
     }
 
-    fn collect_incident(doc: &CadDocument, inputs: &[Handle]) -> Result<Self, String> {
+    fn collect_incident(doc: &CadDocument, inputs: &[Handle], reconnect: bool) -> Result<Self, String> {
         let mut links = Self {
             lines: Vec::new(),
             replacement: None,
             merged: None,
             hatches: BTreeSet::new(),
             dimensions: BTreeSet::new(),
+            nearest: BTreeSet::new(),
         };
         for &h in inputs {
             let c = doc.get_entity(h).ok_or("missing support")?.common();
@@ -157,6 +162,11 @@ impl Links {
                     links.hatches.insert(id);
                 } else if dim_links::references(doc, id, h) {
                     links.dimensions.insert(id);
+                    if reconnect && dim_links::data(doc, id).is_some_and(|d| {
+                        d.references.iter().flatten().any(|r| r.osnap_type == dim_links::NEAREST)
+                    }) {
+                        links.nearest.insert(id);
+                    }
                 } else {
                     return Err(format!("unsupported reactor {id} on {h}"));
                 }
