@@ -78,6 +78,22 @@ const WIN7_SPEC = {
 
 // Fallback pinned checksums for official releases when GitHub SHA256SUMS.txt cannot be reached directly
 const BUILTIN_SHA256 = {
+  "12.4.0": {
+    "maiyulao-cad-v12.4.0-android-aarch64.tar.gz":
+      "2a659ffe1e37b8703a5124bb2d2bdcb3afe4088f72dd14121884589c9537ead0",
+    "maiyulao-cad-v12.4.0-darwin-arm64.tar.gz":
+      "303587444ad9cb7ee35e8a5a7ba44b56144c9e55433602398bcfa9e0a07ec019",
+    "maiyulao-cad-v12.4.0-darwin-x86_64.tar.gz":
+      "a226d587ba241480c366f3c53da7b6f7ddd6fa50de5b1740c50d48cd5336f974",
+    "maiyulao-cad-v12.4.0-linux-aarch64.tar.gz":
+      "9266bb4792e98147c0abff4f57bec5f869f64b2a11aec654efc1b57c1cc04bb3",
+    "maiyulao-cad-v12.4.0-linux-x86_64.tar.gz":
+      "a5a9576d318004061eb8aa0f8165cff93bb7341c012207e4c1c86bc5e2d70acc",
+    "maiyulao-cad-v12.4.0-windows-x86_64.zip":
+      "b794827a5276d3678a35f3727581d2d6a8c136140bada6f209edd5d2f48648dc",
+    "maiyulao-cad-v12.4.0-windows-x86_64-win7.zip":
+      "ff5ee6cce361e4ca506c8bd54c9e7a3919bc2d722c42c7f5111a8c8c4ce3158b",
+  },
   "12.3.0": {
     "maiyulao-cad-v12.3.0-android-aarch64.tar.gz":
       "e0841cf727e7ca0e5bb2f4c2f265f5f1770478d6381d0c984fed4be83680fa49",
