@@ -24,6 +24,7 @@ The bar at the bottom of the drawing opens a chat, also with the key `/`. It ans
 - **What goes out:** your questions, and the file name, layer and block names, texts and numbers from the drawing that an answer needs. They go to Anthropic, or to the service that Claude Code is set to use, such as a company's own. The drawing file itself is not sent. Claude Code also adds the email address of your Claude account. Before the first question, the page says where they go and asks if you agree.
 - **What the AI can do:** look at the open drawing and measure it with the CLI, in a folder with only a copy of it. It cannot change the drawing, open your files, run commands or open web pages.
 - **Web search:** off until you turn it on with the plus button under the question. While it is on, the question shows it. The AI then searches with words of its own. It is told never to search for names, numbers or texts from the drawing.
+- **Questions to you:** Claude can ask you something and waits for your answer. Before each web search, it shows you the words and asks if it may.
 - **Model and effort:** choose them under the question. The list comes from your Claude Code, so it shows what your version and account offer. The choice counts from the next question, also in the middle of a chat.
 - **Layers, blocks and ready questions:** write `@` to put a layer or a block on the question, and `/` at the start for a list of questions.
 - **Cost:** each question counts towards your Claude plan, or your own service.

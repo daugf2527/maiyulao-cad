@@ -1,9 +1,12 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
-import type { ChatEvent, Step } from '../../../shared/chat.ts'
+import type { ChatEvent, Reply, Request, Step } from '../../../shared/chat.ts'
 import { api, ApiError } from '../../lib/api.ts'
 
-/** An answer is words and steps, in the order they came. */
-export type Part = { type: 'text'; text: string } | { type: 'step'; step: Step; state: 'running' | 'done' | 'failed' }
+/** An answer is words, steps and requests to the person, in the order they came. */
+export type Part =
+  | { type: 'text'; text: string }
+  | { type: 'step'; step: Step; state: 'running' | 'done' | 'failed' | 'refused' }
+  | { type: 'request'; request: Request; reply?: Reply }
 
 export type Message = {
   id: number
@@ -19,8 +22,9 @@ export type Message = {
 /** Parts that did not change stay the same objects, so the page draws only the new one. */
 function withEvent(parts: Part[], event: Exclude<ChatEvent, { type: 'end' }>): Part[] {
   if (event.type === 'step') return [...parts, { type: 'step', step: event.step, state: 'running' }]
+  if (event.type === 'request') return [...parts, { type: 'request', request: event.request }]
   if (event.type === 'step-end') {
-    return parts.map((part) => (part.type === 'step' && part.step.id === event.id ? { ...part, state: event.failed ? 'failed' : 'done' } : part))
+    return parts.map((part) => (part.type === 'step' && part.step.id === event.id ? { ...part, state: event.refused ? 'refused' : event.failed ? 'failed' : 'done' } : part))
   }
   const last = parts.at(-1)
   if (last?.type === 'text') return [...parts.slice(0, -1), { type: 'text', text: last.text + event.text }]
@@ -96,6 +100,20 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
     setMessages((all) => all.map((message) => (message.state === 'running' ? { ...message, state: 'stopped' } : message)))
   }
 
+  /** The first thing that the AI still waits for. */
+  const request = running ? last?.parts.find((part) => part.type === 'request' && !part.reply) : undefined
+  const setReply = (id: number, reply?: Reply) =>
+    setMessages((all) => all.map((message) => (message === all.at(-1) || message.state === 'running'
+      ? { ...message, parts: message.parts.map((part) => (part.type === 'request' && part.request.id === id ? { ...part, reply } : part)) } : message)))
+  /** Shown at once. When it did not arrive, the question comes back. */
+  const reply = async (id: number, said: Reply) => {
+    setReply(id, said)
+    await api.reply(chat, id, said).catch((error: unknown) => {
+      setReply(id)
+      throw error
+    })
+  }
+
   const stopNow = useEffectEvent(stop)
 
   useEffect(() => {
@@ -125,6 +143,9 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
   return {
     messages,
     running,
+    /** What the AI wants to know from the person now. */
+    request: request?.type === 'request' ? request.request : undefined,
+    reply,
     send,
     stop,
     /** Sends the last question again, in place of the answer that failed. */

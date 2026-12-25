@@ -4,6 +4,7 @@ import { useI18n } from '../../i18n/useI18n'
 import { errorText } from '../../lib/api'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Answer } from './Answer'
+import { ReplyRow } from './ReplyRow'
 import { StepRow } from './StepRow'
 import type { Message } from './useChat'
 
@@ -29,7 +30,7 @@ export function Conversation({ messages, lastQuestion, onAgain }: Props) {
       // A closed panel has no size, and says nothing about where the person was.
       if (box.clientHeight > 0) isAtEnd.current = box.scrollTop + box.clientHeight >= box.scrollHeight - NEAR
     }
-    // More of the answer may have come while the panel was closed.
+    // A question of the AI takes room from below, and more may have come while the panel was closed.
     const observer = new ResizeObserver(() => isAtEnd.current && (box.scrollTop = box.scrollHeight))
     observer.observe(box)
     box.addEventListener('scroll', onScroll, { passive: true })
@@ -56,8 +57,8 @@ function Exchange({ message, question: ref, onAgain }: { message: Message; quest
   return (
     <div className="flex flex-col gap-2">
       <p ref={ref} className="ml-6 self-end rounded-lg bg-track px-2.5 py-1.5 break-words whitespace-pre-wrap text-ink">{question}</p>
-      {parts.map((part, i) => (part.type === 'text' ? <Answer key={i} text={part.text} /> : <StepRow key={i} {...part} running={state === 'running' && part.state === 'running'} />))}
-      {state === 'running' && (!last || (last.type === 'step' && last.state !== 'running')) && (
+      {parts.map((part, i) => (part.type === 'text' ? <Answer key={i} text={part.text} /> : part.type === 'request' ? <ReplyRow key={i} {...part} running={state === 'running'} /> : <StepRow key={i} {...part} running={state === 'running' && part.state === 'running'} />))}
+      {state === 'running' && (!last || (last.type === 'step' && last.state !== 'running') || (last.type === 'request' && last.reply && !parts.some((part) => part.type === 'step' && part.state === 'running'))) && (
         <p role="status" className="flex animate-pulse items-center gap-2 text-xs text-muted motion-reduce:animate-none">
           <SparklesIcon className="size-3.5 shrink-0" aria-hidden="true" />{t.ask.thinking}
         </p>

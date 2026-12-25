@@ -1,12 +1,13 @@
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import type { AiStatus, ChatEvent, ChatProblem, Question } from '../../shared/chat.ts'
+import type { AiStatus, ChatEvent, ChatProblem, Question, Reply } from '../../shared/chat.ts'
 import { CliError, type Json } from '../cli/run.ts'
 import { createFolder, FORGOTTEN_MS, keepOnly, type Folder, type StoredDoc } from '../documents/store.ts'
 import { AiError, type Session } from './adapter.ts'
 import { CadProgram, killCadPrograms } from './cadProgram.ts'
 import { claude } from './claude/run.ts'
 import { killPrograms } from './claude/program.ts'
+import { personFor, type Waiting } from './person.ts'
 import { INSTRUCTIONS, wordsFor } from './prompt.ts'
 import { openDoor } from './toolDoor.ts'
 import { shortTitle, toolsFor, type Begin } from './tools.ts'
@@ -15,7 +16,7 @@ import { withoutPaths } from './withoutPaths.ts'
 /** Each chat has a copy of its drawing. Nobody needs this many at the same time. */
 const MAX_CHATS = 12
 
-type Chat = {
+type Chat = Waiting & {
   /** Holds only the copy of the drawing. The CAD program sees nothing else. */
   drawing: Folder
   /** Holds what belongs to the AI program. */
@@ -41,7 +42,7 @@ const MAX_ENDED = 1000
 async function openChat(): Promise<Chat> {
   const [drawing, own] = await Promise.all([createFolder(), createFolder()])
   await mkdir(path.join(own.path, 'work'))
-  const chat: Chat = { drawing, own, program: new CadProgram(drawing.path), lastUsed: Date.now() }
+  const chat: Chat = { drawing, own, program: new CadProgram(drawing.path), lastUsed: Date.now(), requests: new Map(), requestCount: 0 }
   open.add(chat)
   return chat
 }
@@ -89,6 +90,14 @@ export async function restChat(id: string) {
   if (chat && !chat.answer) chat.program.stop()
 }
 
+/** The person replied to something that the AI asked. */
+export async function replyTo(id: string, number: number, reply: Reply) {
+  const chat = await chats.get(id)?.catch(() => null)
+  const request = chat?.requests.get(number)
+  if (!request || ('permission' in reply) !== (request.kind === 'search')) throw new CliError('BAD_REQUEST', 'Nothing waits for this reply.')
+  request.reply(reply)
+}
+
 /** For when the helper stops, so nothing here may take time. The folders are inside the one that `cleanUp` deletes. */
 export function stopChats() {
   killPrograms()
@@ -122,6 +131,13 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     send({ type: 'step', step: { id, ...about } })
     return (failed) => send({ type: 'step-end', id, failed })
   }
+  const refused = new Set<string>()
+  const onSearch = (words: string) => {
+    const id = ++steps
+    send({ type: 'step', step: { id, tool: 'search', title: shortTitle(words) } })
+    return (failed: boolean) => send({ type: 'step-end', id, failed, ...(refused.delete(words) && { refused: true }) })
+  }
+  const person = personFor(chat, search, signal, send, (words) => refused.add(words))
   const scripts = new Set<Promise<Json>>()
   let isOver = false
   const run = async (code: string) => {
@@ -131,14 +147,14 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     return script.finally(() => scripts.delete(script))
   }
   const tools = await openDoor(
-    toolsFor({ doc, layout, selected, signal, run }, begin).map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
+    toolsFor({ doc, layout, selected, signal, run }, begin, person).map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
   )
   const seen = `${doc.id} ${layout}`
   try {
     const turn = {
       question: wordsFor(question, { changed: chat.session !== undefined && chat.seen !== seen, selected: selected.length, search }),
-      instructions: INSTRUCTIONS, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
-      onSearch: (words: string) => begin({ tool: 'search', title: shortTitle(words) }),
+      isWaiting: () => chat.requests.size > 0, instructions: INSTRUCTIONS, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
+      onSearch,
       onText: (text: string) => send({ type: 'text', text }),
       onSession: (session: Session) => {
         chat.session = session

@@ -74,7 +74,7 @@ test('Claude Code starts sealed, and the question and the key are not in its arg
   assert.equal(after('--tools'), '')
   assert.equal(after('--setting-sources'), '')
   assert.equal(after('--permission-mode'), 'dontAsk')
-  assert.equal(after('--allowedTools'), 'mcp__drawing__look,mcp__drawing__ask')
+  assert.equal(after('--allowedTools'), 'mcp__drawing__look,mcp__drawing__ask,mcp__drawing__ask_person')
   for (const flag of ['--strict-mcp-config', '--disable-slash-commands', '--no-chrome']) assert.ok(args.includes(flag), flag)
   assert.equal(attachments, '1')
   assert.ok(!env.includes('ANTHROPIC_API_KEY'))
@@ -126,8 +126,8 @@ test('web search is only there when the person turned it on', async () => {
   assert.ok(!off.some(({ type }) => type === 'step'))
   await ask(doc, chat, 'SEARCH', { search: 'yes' })
   assert.deepEqual(allowed(), ['', false, true])
-  const on = await ask(doc, chat, 'SEARCH USE look', { search: true })
-  assert.deepEqual(allowed(), ['WebSearch', true, false])
+  const on = await askAndReply(doc, chat, 'SEARCH USE look', [{ permission: 'once' }], { search: true })
+  assert.deepEqual(allowed(), ['WebSearch', false, false])
   assert.deepEqual(on.filter(({ type }) => type.startsWith('step')), [
     { type: 'step', step: { id: 1, tool: 'search', title: 'usual door width' } }, { type: 'step-end', id: 1, failed: false },
     { type: 'step', step: { id: 2, tool: 'look' } }, { type: 'step-end', id: 2, failed: false },
@@ -362,6 +362,65 @@ test('a request that makes no sense never starts anything', async () => {
   assert.equal(await codeOf({ question: 'x'.repeat(8001) }), 'REQUEST_TOO_BIG')
   assert.equal((await request(`/docs/${doc}/ask`, { method: 'POST', headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status, 403)
   assert.equal(starts().length, before)
+})
+
+/** Reads the answer as it comes, and replies to what the AI asks. */
+async function askAndReply(id: string, chat: string, question: string, replies: Json[], more: Json = {}) {
+  const events: ChatEvent[] = []
+  const lines = (await send(id, chat, question, more)).body!.pipeThrough(new TextDecoderStream())
+  let left = ''
+  for await (const piece of lines) {
+    const all = (left + piece).split('\n')
+    left = all.pop()!
+    for (const event of all.map((line) => JSON.parse(line) as ChatEvent)) {
+      events.push(event)
+      if (event.type !== 'request') continue
+      const path = `/chats/${chat}/requests/${event.request.id}`
+      const wrong = event.request.kind === 'search' ? { answers: [] } : { permission: 'once' }
+      assert.equal((await request(path, { method: 'POST', body: JSON.stringify(wrong) })).status, 422, 'a reply of the other kind')
+      const reply = replies.shift()
+      if (reply) assert.equal((await request(path, { method: 'POST', body: JSON.stringify(reply) })).status, 200)
+      else return events
+    }
+  }
+  return events
+}
+
+test('the AI waits for the reply of the person, and gets it in their words', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const events = await askAndReply(doc, chat, 'INTERVIEW', [{ answers: [['Inside the walls'], ['Area', 'and the height'], null] }])
+  const asked = events.find((event) => event.type === 'request')
+  assert.ok(asked?.type === 'request' && asked.request.kind === 'questions')
+  assert.deepEqual(asked.request.questions.map(({ several, choices }) => [several, choices.length]), [[false, 3], [true, 4], [false, 0]])
+  const said = JSON.parse(logged().findLast((entry) => entry.replied)!.replied as string) as { answer: unknown }[]
+  assert.deepEqual(said.slice(0, 2).map(({ answer }) => answer), [['Inside the walls'], ['Area', 'and the height']])
+  assert.match(String(said[2]?.answer), /^Skipped/)
+  assert.equal(problemOf(events), undefined)
+  assert.equal((await request(`/chats/${chat}/requests/1`, { method: 'POST', body: '{"answers":[]}' })).status, 422, 'nothing waits any more')
+})
+
+test('every search asks first, until the person always allows it in this chat', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const permits = () => logged().filter((entry) => entry.permit).map(({ permit }) => (permit as Json).behavior)
+  const before = permits().length
+  const no = await askAndReply(doc, chat, 'SEARCH', [{ permission: 'no' }], { search: true })
+  assert.deepEqual(no.find((event) => event.type === 'request'), { type: 'request', request: { id: 1, kind: 'search', words: 'usual door width' } })
+  assert.deepEqual(no.find((event) => event.type === 'step-end'), { type: 'step-end', id: 1, failed: true, refused: true })
+  await askAndReply(doc, chat, 'SEARCH', [{ permission: 'always' }], { search: true })
+  const free = await askAndReply(doc, chat, 'SEARCH', [], { search: true })
+  assert.ok(!free.some((event) => event.type === 'request'))
+  assert.deepEqual(permits().slice(before), ['deny', 'allow', 'allow'])
+  const { args } = starts().at(-1)!
+  assert.equal(args[args.indexOf('--permission-prompt-tool') + 1], 'mcp__drawing__permit')
+  assert.ok(!args[args.indexOf('--allowedTools') + 1]!.includes('WebSearch'), 'or it would not ask')
+})
+
+test('a stop also ends a question that waits', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  await askAndReply(doc, chat, 'INTERVIEW', [])
+  const { pid } = starts().at(-1)!
+  await request(`/chats/${chat}`, { method: 'DELETE' })
+  await until(() => !isRunning(pid))
 })
 
 test('nothing is shown when Claude Code does not say which tools it has', async () => {

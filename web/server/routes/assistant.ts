@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono'
-import { MAX_QUESTION, MAX_SELECTED, type ChatEvent, type Question } from '../../shared/chat.ts'
-import { aiStatus, askChat, endChat, restChat } from '../assistant/chats.ts'
+import { MAX_QUESTION, MAX_SELECTED, PERMISSIONS, type ChatEvent, type Question, type Reply } from '../../shared/chat.ts'
+import { aiStatus, askChat, endChat, replyTo, restChat } from '../assistant/chats.ts'
 import { gather } from '../assistant/gather.ts'
 import type { Json } from '../cli/run.ts'
 import { badRequest, bodyOf, docOf, nameOf, tooBig } from './request.ts'
@@ -11,6 +11,15 @@ const HANDLE = /^[0-9A-F]{1,16}$/i
 /** These become arguments of the AI program, so they must not look like an option. */
 const NAME = /^[A-Za-z0-9][\w.:/@[\]-]{0,199}$/
 const isName = (value: unknown): value is string | undefined => value === undefined || (typeof value === 'string' && NAME.test(value))
+
+const MAX_REPLY = 20
+function parseReply({ permission, answers }: Json): Reply {
+  const allowed = PERMISSIONS.find((one) => one === permission)
+  if (allowed) return { permission: allowed }
+  const isAnswer = (one: unknown) => one === null || (Array.isArray(one) && one.length <= MAX_REPLY && one.every((words) => typeof words === 'string' && words.length <= MAX_QUESTION))
+  if (!Array.isArray(answers) || answers.length > MAX_REPLY || !answers.every(isAnswer)) throw badRequest()
+  return { answers: answers as (string[] | null)[] }
+}
 
 function parseQuestion({ chat, question, layout, selected, model, effort, search }: Json): Question {
   if (typeof chat !== 'string' || !CHAT.test(chat) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || !isName(model) || !isName(effort)) {
@@ -44,6 +53,10 @@ export const assistantRoutes = new Hono()
       cancel: () => left.abort(),
     })
     return new Response(lines, { headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' } })
+  })
+  .post('/chats/:chat/requests/:request', async (c) => {
+    await replyTo(chatOf(c), Number(c.req.param('request')), parseReply(await bodyOf(c)))
+    return c.json({ ok: true })
   })
   .post('/chats/:chat/rest', async (c) => {
     await restChat(chatOf(c))

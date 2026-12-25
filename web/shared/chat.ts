@@ -4,14 +4,23 @@ export const MAX_QUESTION = 8000
 /** As many as the page can select at once. */
 export const MAX_SELECTED = 100_000
 
-/** The tools of the AI. It has no others. */
-export type AiTool = 'look' | 'ask'
+/** The tools of the AI. It has no others. `permit` is only for the AI program, which asks there before it searches the web. */
+export type AiTool = 'look' | 'ask' | 'ask_person' | 'permit'
 
 /** What a script is for, which is only for the icon in the chat. */
 export const STEP_KINDS = ['count', 'measure', 'read', 'check'] as const
 
 /** One use of a tool, or one search on the web. `title` is in the words of the AI, so it is only ever shown as text. */
-export type Step = { id: number; tool: AiTool | 'search'; kind?: (typeof STEP_KINDS)[number]; title?: string }
+export type Step = { id: number; tool: 'look' | 'ask' | 'search'; kind?: (typeof STEP_KINDS)[number]; title?: string }
+
+export type Choice = { name: string; detail?: string; recommended?: boolean }
+/** Something that the AI wants to know. Without choices, it is a question for yes or no. */
+export type PersonQuestion = { question: string; choices: Choice[]; several: boolean }
+/** The answer waits until the person replies. The words are those of the AI, so they are only ever shown as text. */
+export type Request = { id: number } & ({ kind: 'questions'; questions: PersonQuestion[] } | { kind: 'search'; words: string })
+export const PERMISSIONS = ['no', 'once', 'always'] as const
+/** For each question what the person chose or wrote, or null when they skipped it. */
+export type Reply = { answers: (string[] | null)[] } | { permission: (typeof PERMISSIONS)[number] }
 
 export type AiModel = {
   id: string
@@ -50,7 +59,8 @@ export type Question = {
 export type ChatEvent =
   | { type: 'text'; text: string }
   | { type: 'step'; step: Step }
-  | { type: 'step-end'; id: number; failed: boolean }
+  | { type: 'step-end'; id: number; failed: boolean; refused?: boolean }
+  | { type: 'request'; request: Request }
   | { type: 'end'; problem?: ChatProblem }
 
 /** `code` has its words in the page's languages. `message` is the English one. `resetsAt` is in milliseconds. */

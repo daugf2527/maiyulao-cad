@@ -12,7 +12,7 @@ export class AiError extends CliError {
 }
 
 /** Where the AI finds its tools: an MCP server on this computer that is there for one answer only. */
-export type ToolDoor = { url: string; key: string; names: AiTool[] }
+export type ToolDoor = { url: string; key: string; /** Those that the AI itself may use. */ names: AiTool[] }
 
 /** The AI's own memory of a chat, by its own name for it. Without one, the chat is new. */
 export type Session = { id: string }
@@ -22,7 +22,7 @@ export type Turn = {
   instructions: string
   model?: string
   effort?: string
-  /** Allows web search, and nothing else of the web. Without it, the program must not have any. */
+  /** Allows web search, and nothing else of the web. Without it, the program must not have any. Each search has to ask the tool `permit` first. */
   search: boolean
   /** What the earlier answers left behind. */
   session?: Session
@@ -31,6 +31,8 @@ export type Turn = {
   /** A file that only this person can read, for the way to the tools. It must not be in `folder`. */
   secretFile: string
   tools: ToolDoor
+  /** The person has to reply to something, which can take as long as they like. */
+  isWaiting: () => boolean
   /** Stops the answer. The program is gone when `answer` ends. */
   signal: AbortSignal
   /** The next words of the answer. The tools tell by themselves when they are used. */

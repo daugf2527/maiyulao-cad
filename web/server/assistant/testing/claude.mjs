@@ -56,10 +56,11 @@ const { url, headers } = JSON.parse(readFileSync(after('--mcp-config'), 'utf8'))
 let count = 0
 const tools = async (method, params) => {
   const body = JSON.stringify({ jsonrpc: '2.0', id: ++count, method, params })
-  return (await (await fetch(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body })).json()).result
+  const answer = await (await fetch(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body })).text()
+  return JSON.parse(/^data: (.*)$/m.exec(answer)?.[1] ?? answer).result
 }
 await tools('initialize', { protocolVersion: '2025-06-18' })
-const names = (await tools('tools/list')).tools.map(({ name }) => `mcp__drawing__${name}`)
+const names = (await tools('tools/list')).tools.map(({ name }) => `mcp__drawing__${name}`).filter((name) => name !== after('--permission-prompt-tool'))
 if (!question.includes('NO START')) say({ type: 'system', subtype: 'init', session_id: id, tools: [...names, ...(after('--tools') ? [after('--tools')] : []), ...(question.includes('UNSEALED') ? ['Bash'] : [])] })
 
 const synthetic = (words, error) => say({ type: 'assistant', error, message: { id: 'x', model: '<synthetic>', content: [{ type: 'text', text: words }] } })
@@ -95,7 +96,14 @@ await write('Let me see.')
 if (question.includes('ODD')) await write('one\u2028two')
 if (question.includes('SEARCH') && after('--tools') === 'WebSearch') {
   say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', id: 'web', name: 'WebSearch', input: { query: 'usual door width' } }] } })
-  say({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'web', content: 'Links' }] } })
+  const { content: [{ text: said }] } = await tools('tools/call', { name: 'permit', arguments: { tool_name: 'WebSearch', input: { query: 'usual door width' } } })
+  log({ permit: JSON.parse(said) })
+  say({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'web', content: 'Links', is_error: JSON.parse(said).behavior !== 'allow' }] } })
+}
+if (question.includes('INTERVIEW')) {
+  const questions = JSON.parse(readFileSync(new URL('questions.json', import.meta.url), 'utf8'))
+  log({ replied: (await tools('tools/call', { name: 'ask_person', arguments: { questions } })).content[0].text })
+  start()
 }
 for (const [, name, code] of question.matchAll(/USE (look|ask)(?: `(.*?)`)?/gs)) {
   say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', name: `mcp__drawing__${name}`, input: {} }] } })

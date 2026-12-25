@@ -1,4 +1,4 @@
-import { STEP_KINDS, type Step } from '../../shared/chat.ts'
+import { STEP_KINDS, type PersonQuestion, type Reply, type Step } from '../../shared/chat.ts'
 import type { Entity } from '../../shared/types.ts'
 import { CliError, parseJson, type Json } from '../cli/run.ts'
 import { askOnce, type StoredDoc } from '../documents/store.ts'
@@ -118,7 +118,103 @@ export const shortTitle = (title: unknown) => (typeof title === 'string' ? title
 /** Tells the page that a step starts, and gives what to call when it ends. */
 export type Begin = (about: Omit<Step, 'id'>) => (failed: boolean) => void
 
-export function toolsFor(view: View, begin: Begin): Tool[] {
+const ASK_PERSON = `Asks the person and waits for their answer. Use it when the answer depends on something that only they can decide and the drawing does not tell, such as which of two ways to measure, or what a schedule must hold. Also when they ask you to interview them.
+Do not use it for what you can find out yourself, or to ask if you may go on. Ask everything you need at once. Give two to four choices that are really different, and mark the one you would take as recommended. The person can also write an answer of their own, so do not add "Other". For a question that is only yes or no, leave the choices empty. Never ask for a password or another secret.`
+
+const MAX_QUESTIONS = 4
+const MAX_CHOICES = 6
+
+const ASK_PERSON_INPUT = {
+  type: 'object',
+  properties: {
+    questions: {
+      type: 'array',
+      minItems: 1,
+      maxItems: MAX_QUESTIONS,
+      items: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: 'One short question, in the language of the person.' },
+          several: { type: 'boolean', description: 'The person can pick more than one.' },
+          choices: {
+            type: 'array',
+            maxItems: MAX_CHOICES,
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: 'One to five words.' },
+                detail: { type: 'string', description: 'What it means, in at most ten words.' },
+                recommended: { type: 'boolean' },
+              },
+              required: ['name'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['question', 'choices'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['questions'],
+  additionalProperties: false,
+}
+
+const line = (value: unknown, max: number) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '')
+const objects = (value: unknown) => list(value).filter((one) => one !== null && typeof one === 'object')
+
+function readQuestions(input: Json): PersonQuestion[] {
+  const questions = objects(input.questions).slice(0, MAX_QUESTIONS).map((one) => {
+    const choices = objects(one.choices)
+      .map(({ name, detail, recommended }) => ({ name: line(name, 80), ...(line(detail, 160) && { detail: line(detail, 160) }), ...(recommended === true && { recommended: true }) }))
+      // Two with the same name could not be told apart in the answer.
+      .filter(({ name }, i, all) => name && all.findIndex((other) => other.name === name) === i)
+      .slice(0, MAX_CHOICES)
+    return { question: line(one.question, 300), several: one.several === true, choices }
+  })
+  if (questions.length === 0 || questions.some(({ question }) => !question)) throw new CliError('BAD_REQUEST', 'Give at least one question, each with its words as `question`.')
+  return questions
+}
+
+/** What the person can be asked. Ends when they replied, or when the answer is stopped. */
+export type Person = {
+  ask: (questions: PersonQuestion[]) => Promise<Reply>
+  /** True when these words may go to the internet. Not there while the search is off. */
+  allowSearch?: (words: string) => Promise<boolean>
+}
+
+const personTools = ({ ask: askPerson, allowSearch }: Person): Tool[] => [
+  {
+    name: 'ask_person',
+    description: ASK_PERSON,
+    inputSchema: ASK_PERSON_INPUT,
+    waits: true,
+    run: async (input) => {
+      const questions = readQuestions(input)
+      const reply = await askPerson(questions)
+      const answers = 'answers' in reply ? reply.answers : []
+      return JSON.stringify(questions.map(({ question }, i) => ({ question, answer: answers[i] ?? 'Skipped. Decide this yourself, and say what you took.' })))
+    },
+  },
+  // The AI program defines this shape. It asks here before it uses a tool that is not allowed yet, which can only be the search.
+  // Without a search, the program would take it for one of the tools of the AI.
+  ...(allowSearch ? [{
+    name: 'permit' as const,
+    description: 'Only for the page.',
+    inputSchema: { type: 'object', properties: { tool_name: { type: 'string' }, input: { type: 'object' } } },
+    waits: true,
+    isHidden: true,
+    run: async ({ tool_name: tool, input }: Json) => {
+      const { query } = (input ?? {}) as Json
+      const isAllowed = tool === 'WebSearch' && typeof query === 'string' && (await allowSearch(query))
+      return JSON.stringify(isAllowed
+        ? { behavior: 'allow', updatedInput: input }
+        : { behavior: 'deny', message: 'The person does not allow this search. Do not try it again. Answer without it, and say what is missing.' })
+    },
+  }] : []),
+]
+
+export function toolsFor(view: View, begin: Begin, person: Person): Tool[] {
   const step = async (about: Omit<Step, 'id'>, work: () => Promise<string>) => {
     const end = begin(about)
     try {
@@ -147,5 +243,6 @@ export function toolsFor(view: View, begin: Begin): Tool[] {
         return step({ tool: 'ask', ...(kind && { kind }), ...(title && { title }) }, () => ask(view, input))
       },
     },
+    ...personTools(person),
   ]
 }

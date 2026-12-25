@@ -12,11 +12,16 @@ export type Tool = {
   name: AiTool
   description: string
   inputSchema: Json
+  /** Waits for the person. The AI program hears that it still runs, or it would give up. */
+  waits?: boolean
+  /** Not for the AI, only for the program it runs in. */
+  isHidden?: boolean
   /** Gives the answer for the AI. An error it throws is told to the AI, which can then try something else. */
   run: (input: Json) => Promise<string>
 }
 
 const MAX_REQUEST = 1024 * 1024
+const ALIVE_MS = 15_000
 const VERSION = '2025-06-18'
 
 function sameKey(sent: string | undefined, key: string): boolean {
@@ -59,6 +64,21 @@ export async function openDoor(tools: Tool[]): Promise<ToolDoor & { close: () =>
     // A message without a number is only news, such as "initialized".
     if (body.id === undefined) return send(202)
     const { id } = body
+    const isLong = body.method === 'tools/call' && tools.some(({ name, waits }) => waits && name === (body.params as Json | undefined)?.name)
+    if (isLong) {
+      const say = (message: Json) => response.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', ...message })}\n\n`)
+      const { progressToken } = ((body.params as Json)._meta ?? {}) as Json
+      let progress = 0
+      const alive = setInterval(() => {
+        if (progressToken === undefined) response.write(': waiting\n\n')
+        else say({ method: 'notifications/progress', params: { progressToken, progress: ++progress } })
+      }, ALIVE_MS)
+      response.once('close', () => clearInterval(alive))
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).flushHeaders()
+      say({ id, result: await answer(body) })
+      response.end()
+      return
+    }
     await answer(body).then(
       (result) => send(200, { jsonrpc: '2.0', id, result }),
       () => send(200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Not here.' } }),
@@ -71,7 +91,7 @@ export async function openDoor(tools: Tool[]): Promise<ToolDoor & { close: () =>
   return {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
     key,
-    names: tools.map(({ name }) => name),
+    names: tools.filter(({ isHidden }) => !isHidden).map(({ name }) => name),
     close: () => {
       server.close()
       server.closeAllConnections()

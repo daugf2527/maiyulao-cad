@@ -178,3 +178,19 @@ test('leaving the page ends the chat, also when the browser keeps the page for t
   assert.ok(asks()[0]!.signal!.aborted)
   assert.deepEqual([now.chat.messages[0]!.state, others()], ['stopped', ['DELETE /api/chats/ID']])
 })
+
+test('a question of the AI waits for the reply, and comes back when the reply did not arrive', async () => {
+  const { now, ready } = open()
+  await ready
+  await act(async () => now.chat.send('Make a schedule'))
+  const request = { id: 1, kind: 'search' as const, words: 'door width' }
+  await asks()[0]!.send({ type: 'request', request })
+  assert.deepEqual(now.chat.request, request)
+  await act(async () => void (await now.chat.reply(1, { permission: 'once' })))
+  assert.equal(now.chat.request, undefined)
+  assert.deepEqual(calls.at(-1)?.body, { permission: 'once' })
+  await asks()[0]!.send({ type: 'request', request: { ...request, id: 2 } })
+  assert.deepEqual(now.chat.request, { ...request, id: 2 })
+  await act(async () => now.chat.stop())
+  assert.equal(now.chat.request, undefined, 'nobody waits after a stop')
+})

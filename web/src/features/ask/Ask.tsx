@@ -10,6 +10,7 @@ import { Problem } from '../../ui/Status'
 import { BarMotion } from './BarMotion'
 import { Composer } from './Composer'
 import { Conversation } from './Conversation'
+import { RequestCard, type Progress } from './RequestCard'
 import { RestBar } from './RestBar'
 import { keepPress } from './keepPress'
 import { withMentions, type Mention } from './mentions'
@@ -31,24 +32,26 @@ type Props = {
   onWide: (wide: boolean) => void
   onOpen: () => void
   onClose: () => void
+  onProblem: (error: unknown) => void
 }
 
 /** Remembers where the person said yes to. Another service is another question. */
 const AGREED = 'maiyulao-ai-agreed'
 
 /** The chat with an AI about the open drawing. It starts in the bar on the drawing, and goes on in the panel. Loaded with the first click on the bar. */
-export default function Ask({ about, changing, inPanel, panel, wide, first, onWide, onOpen, onClose }: Props) {
+export default function Ask({ about, changing, inPanel, panel, wide, first, onWide, onOpen, onClose, onProblem }: Props) {
   const { t } = useI18n()
   const { ask } = t
   const status = useStatus()
   const [agreed, setAgreed] = useState(() => localStorage.getItem(AGREED))
   const [draft, setDraft] = useState('')
   const [mentions, setMentions] = useState<Mention[]>([])
+  const [progress, setProgress] = useState<Progress>()
   const choice = useModel(status.data ?? { state: 'missing' })
   const chat = useChat({
     about, changing, shown: inPanel || wide, model: choice.model?.id, effort: choice.effort, search: choice.search,
   })
-  const { messages, running } = chat
+  const { messages, running, request } = chat
   const bar = useRef<HTMLDivElement>(null)
   const question = useRef<HTMLParagraphElement>(null)
   const dock = useRef<HTMLDivElement>(null)
@@ -157,6 +160,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
           selected={about.selected.length}
           draft={draft}
           doing={doing}
+          question={request && (request.kind === 'search' ? ask.maySearch : request.questions[progress?.id === request.id ? progress.index : 0]?.question)}
           unseen={unseen ? (last?.state === 'failed' ? 'failed' : 'ready') : undefined}
           onOpen={() => onWide(true)}
           onStop={chat.stop}
@@ -164,7 +168,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
         />
       ))}
       {panel && createPortal(
-        <>
+        <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line pr-2 pl-4">
             <SparklesIcon className="size-3.5 text-accent-ink" aria-hidden="true" />
             <h2 className="flex-1 font-semibold text-ink">{ask.open}</h2>
@@ -177,8 +181,22 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
           ) : (
             <Conversation messages={messages} lastQuestion={question} onAgain={chat.again} />
           )}
-          {inPanel && <div className="shrink-0 p-2 pt-1">{composer}</div>}
-        </>,
+          {inPanel && (
+            <div ref={fluidHeight} className="flex min-h-0 flex-col justify-end p-2 pt-1">
+              {request ? (
+                <RequestCard
+                  key={request.id}
+                  ref={bar}
+                  request={request}
+                  progress={progress}
+                  onProgress={setProgress}
+                  onReply={(reply) => void chat.reply(request.id, reply).catch(onProblem)}
+                  onStop={chat.stop}
+                />
+              ) : composer}
+            </div>
+          )}
+        </div>,
         panel,
       )}
       <BarMotion bar={bar} question={question} place={inPanel ? 'panel' : 'dock'} wide={wide} asked={messages.length} first={first} />

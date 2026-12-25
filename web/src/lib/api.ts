@@ -1,4 +1,4 @@
-import type { AiStatus, ChatEvent, Question } from '../../shared/chat.ts'
+import type { AiStatus, ChatEvent, Question, Reply } from '../../shared/chat.ts'
 import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, NoteText, Properties, SnapGeometry } from '../../shared/types.ts'
 import type { Messages } from '../i18n/en.ts'
 import { lookUp } from './format.ts'
@@ -109,6 +109,8 @@ export const api = {
   ask: async function* (id: string, question: Question, signal: AbortSignal) {
     yield* linesOf<ChatEvent>(await call(`/docs/${id}/ask`, { ...asJson(question), signal }))
   },
+  /** Answers something that the AI asked the person. */
+  reply: (chat: string, request: number, reply: Reply) => call(`/chats/${chat}/requests/${request}`, asJson(reply)),
   /** Nobody looks at the chat now, so the helper can stop its programs. */
   restChat: (chat: string) => void call(`/chats/${chat}/rest`, { method: 'POST' }).catch(() => {}),
   /** The page may be closing, so the browser has to finish this on its own. */

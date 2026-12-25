@@ -1,0 +1,21 @@
+[
+  {
+    "question": "Which area do you need?",
+    "choices": [
+      { "name": "Inside the walls", "detail": "Net area, usual for a room schedule", "recommended": true },
+      { "name": "To the middle of the walls", "detail": "Usual for rent and sales" },
+      { "name": "With the walls", "detail": "Gross area, usual for cost" }
+    ]
+  },
+  {
+    "question": "What should be in the schedule?",
+    "several": true,
+    "choices": [
+      { "name": "Room name and number", "detail": "From the texts in the drawing", "recommended": true },
+      { "name": "Area", "detail": "In square metres", "recommended": true },
+      { "name": "Doors and windows", "detail": "Count for each room" },
+      { "name": "Floor length", "detail": "Around each room" }
+    ]
+  },
+  { "question": "Shall I leave out rooms without a name?", "choices": [] }
+]
