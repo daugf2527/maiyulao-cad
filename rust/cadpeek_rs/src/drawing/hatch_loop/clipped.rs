@@ -1,8 +1,10 @@
 //! A picked straight edge may end inside a longer support. Never shorten
 //! an overhang. Reconnect only a uniquely covered finite interval.
-use super::identity::{self, support};
+mod fixed;
+use super::identity;
 use crate::{drawing::geometry, CadError};
 use acadrust::{entities::hatch::BoundaryPath, CadDocument, Handle};
+pub(super) use fixed::{adjust, support};
 use kurbo::{Line, Point};
 use std::collections::BTreeSet;
 
@@ -72,6 +74,7 @@ pub(super) fn driver(
 pub(super) struct Coverage {
     pub(super) handles: Vec<Handle>,
     pub(super) shared: Vec<(usize, Handle, Line)>,
+    pub(super) fixed: Vec<(usize, Line)>,
 }
 
 fn contains(outer: Line, inner: Line) -> bool {
@@ -103,11 +106,8 @@ pub(super) fn resolve(
     identity::unique(path)?;
     crate::drawing::path::check_pairs(edges.len(), path.boundary_handles.len())
         .map_err(CadError::invalid_args)?;
-    let lines = path
-        .boundary_handles
-        .iter()
-        .map(|&h| Ok((h, support(doc, h)?)))
-        .collect::<Result<Vec<_>, CadError>>()?;
+    let lines = fixed::sources(doc, path, edges.len())?;
+    let mut fixed = Vec::new();
     let mut used = BTreeSet::new();
     let mut matched = Vec::new();
     let mut shared = Vec::new();
@@ -125,18 +125,26 @@ pub(super) fn resolve(
         if edge.p0 == edge.p1 {
             return Err(invalid());
         }
-        let mut hits = lines
-            .iter()
-            .filter(|(_, l)| candidate(*l, edge.p0) && candidate(*l, edge.p1));
-        let &(h, line) = hits.next().ok_or_else(|| {
+        let mut hits = lines.iter().filter(|&&(_, l, read_only)| {
+            if read_only {
+                fixed::bounded(l, *edge)
+            } else {
+                candidate(l, edge.p0) && candidate(l, edge.p1)
+            }
+        });
+        let &(h, line, read_only) = hits.next().ok_or_else(|| {
             CadError::invalid_args(format!(
-                "no finite LINE support for picked HATCH edge {index} ({:?} to {:?})",
+                "no finite straight support for picked HATCH edge {index} ({:?} to {:?})",
                 edge.p0, edge.p1
             ))
         })?;
         used.insert(h);
-        if let Some(&(other, second)) = hits.next() {
-            if hits.next().is_some() || edges.len() == lines.len() {
+        if let Some(&(other, second, second_fixed)) = hits.next() {
+            if read_only
+                || second_fixed
+                || hits.next().is_some()
+                || edges.len() == path.boundary_handles.len()
+            {
                 return Err(invalid());
             }
             // An unchanged cut can lie on a long support and on a shorter
@@ -153,10 +161,13 @@ pub(super) fn resolve(
             shared.push((index, inner, *edge));
             matched.push(outer);
         } else {
+            if read_only {
+                fixed.push((index, line));
+            }
             matched.push((h, line));
         }
     }
-    if used.len() != lines.len() {
+    if used.len() != path.boundary_handles.len() {
         return Err(CadError::invalid_args("unused picked HATCH support"));
     }
     for ((&(_, a), &(_, b)), edge) in super::lines::pairs(&matched).zip(edges) {
@@ -176,6 +187,7 @@ pub(super) fn resolve(
     Ok(Coverage {
         handles: matched.into_iter().map(|(h, _)| h).collect(),
         shared,
+        fixed,
     })
 }
 

@@ -10,7 +10,7 @@ fn invalid(reason: &'static str) -> CadError {
     CadError::invalid_args(reason)
 }
 
-fn spans(doc: &CadDocument, h: Handle) -> Result<Vec<Line>, CadError> {
+pub(super) fn spans(doc: &CadDocument, h: Handle) -> Result<Vec<Line>, CadError> {
     let entity = doc
         .get_entity(h)
         .ok_or_else(|| invalid("missing HATCH support"))?;

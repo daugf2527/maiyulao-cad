@@ -184,6 +184,7 @@ fn resolve(
             Coverage {
                 handles,
                 shared: Vec::new(),
+                fixed: Vec::new(),
             },
             false,
         )),
@@ -197,6 +198,7 @@ fn resolve(
 struct Proposal {
     edges: Vec<Line>,
     handles: Vec<Handle>,
+    fixed: Vec<(usize, Line)>,
     clipped: bool,
     cuts: Vec<Cut>,
 }
@@ -238,7 +240,10 @@ fn solve(
         let straight = |chord| Span { chord, arc: None };
         let support = |j: usize| {
             if clipped {
-                super::clipped::aligned(super::identity::support(doc, handles[j])?, edges[j])
+                super::clipped::aligned(
+                    super::clipped::support(doc, handles[j], j, &coverage.fixed)?,
+                    edges[j],
+                )
             } else {
                 Ok(edges[j])
             }
@@ -258,6 +263,7 @@ fn solve(
         return Err(invalid("missing moved HATCH support"));
     }
     Ok(Proposal {
+        fixed: coverage.fixed.clone(),
         edges,
         handles,
         clipped,
@@ -333,7 +339,7 @@ fn reconcile(
             let edge = plan.edges[i];
             for (end, (point, j)) in [(edge.p0, prev), (edge.p1, next)].into_iter().enumerate() {
                 let key = super::identity::edge(point, point);
-                let side = super::identity::support(doc, plan.handles[j])?;
+                let side = super::clipped::support(doc, plan.handles[j], j, &plan.fixed)?;
                 groups.entry(key).or_insert_with(Vec::new).push((
                     (id, slot),
                     end,
@@ -382,6 +388,7 @@ fn reconcile(
 
 fn finish(doc: &CadDocument, proposal: Proposal, seeds: &[Vector2]) -> Result<Plan, CadError> {
     let Proposal {
+        fixed,
         mut edges,
         handles,
         clipped,
@@ -415,8 +422,8 @@ fn finish(doc: &CadDocument, proposal: Proposal, seeds: &[Vector2]) -> Result<Pl
     for (j, previous) in adjacent {
         let h = handles[j];
         let line = if clipped {
-            let source = super::identity::support(doc, h)?;
-            let Some(line) = super::clipped::neighbour(source, previous, edges[j])? else {
+            let Some(line) = super::clipped::adjust(doc, h, (j, &fixed), previous, edges[j])?
+            else {
                 continue;
             };
             line
@@ -568,6 +575,15 @@ pub(in crate::drawing) fn reconnect(
             return super::arc_reconnect::reconnect(doc, id, target, delta);
         }
     }
+    // An endpoint of a picked interval need not be a free endpoint of
+    // its LINE. A stationary sibling or a nested overlap owns the source
+    // too. Slide the pick only within the existing finite support.
+    let mut stationary = BTreeSet::new();
+    for path in &fill.paths {
+        if !path.boundary_handles.contains(&target) {
+            stationary.extend(path.boundary_handles.iter().copied());
+        }
+    }
     let mut proposals = BTreeMap::new();
     for (i, path) in fill.paths.iter().enumerate() {
         crate::cache_version::check_cancelled()?;
@@ -581,11 +597,31 @@ pub(in crate::drawing) fn reconnect(
             ));
         }
         let (coverage, clipped) = resolve(doc, path, &edges, !active)?;
+        proof
+            .frozen
+            .extend(coverage.fixed.iter().map(|&(i, _)| coverage.handles[i]));
         for &(index, h, _) in &coverage.shared {
             proof.frozen.extend([h, coverage.handles[index]]);
         }
         if active {
-            proposals.insert(i, solve(doc, edges, target, delta, (&coverage, clipped))?);
+            let mut proposal = solve(doc, edges, target, delta, (&coverage, clipped))?;
+            if clipped {
+                let mut constrained = BTreeSet::new();
+                for &(index, _, _) in &coverage.shared {
+                    constrained.insert(coverage.handles[index]);
+                }
+                for (j, &h) in coverage.handles.iter().enumerate() {
+                    if h != target && (stationary.contains(&h) || constrained.contains(&h)) {
+                        if !matches!(doc.get_entity(h), Some(EntityType::Line(_))) {
+                            continue;
+                        }
+                        proposal.fixed.push((j, super::identity::support(doc, h)?));
+                        proof.frozen.insert(h);
+                    }
+                }
+                proposal.fixed.sort_unstable_by_key(|&(j, _)| j);
+            }
+            proposals.insert(i, proposal);
         }
         proof.paths.insert((id, i), coverage);
     }
