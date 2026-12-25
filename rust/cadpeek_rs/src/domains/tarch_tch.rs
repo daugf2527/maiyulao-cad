@@ -1751,6 +1751,8 @@ fn apply_0c13_multileader_stream(
             rotation_rad: 0.0,
             align_x: 0.5,
             align_y: 0.0,
+            wrap_width: None,
+            box_height: None,
         });
     }
     if !bot_clean.is_empty() {
@@ -1762,6 +1764,8 @@ fn apply_0c13_multileader_stream(
             rotation_rad: 0.0,
             align_x: 0.5,
             align_y: 1.0,
+            wrap_width: None,
+            box_height: None,
         });
     }
 }
