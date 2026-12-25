@@ -174,12 +174,6 @@ test('one object can be cut in more than one place', () => {
   for (const bad of [[], [{ handle_hex: 'A', op: 'move' }], [{ op: 'delete' }]]) assert.throws(() => parseEdit({ action: { op: 'cuts', cuts: bad }, targets }), CliError)
 })
 
-test('the scale of a pattern counts once', () => {
-  const fill = { type: 'hatch', points: [[0, 0], [9, 0], [9, 9]], bulges: [0, 0, 0], holes: [], hole_bulges: [] }
-  assert.equal(additions(add({ ...fill, pattern: 'ANSI31', pattern_scale: 9, pattern_angle: 0 }))[0]?.pattern_scale, 3)
-  assert.ok(!('pattern_scale' in additions(add({ ...fill, pattern: 'SOLID' }))[0]!))
-})
-
 test('the texts of a block change on their own', () => {
   const set = (settings: object) => parseEdit({ action: { op: 'set', ...settings }, targets: [{ handle_hex: '1F', etype: 'INSERT' }] }).action
   assert.deepEqual(set({ attributes: { DATE: '2026', NOTE: '' } }), { op: 'set', attributes: { DATE: '2026', NOTE: '' } })

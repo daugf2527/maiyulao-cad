@@ -1,5 +1,5 @@
 import { apply, grow, turn, type Matrix } from '../../shared/matrix.ts'
-import type { AddAction, CurveAction, Cut, EachAction, EditTarget, Shape, Vec } from '../../shared/types.ts'
+import type { AddAction, CurveAction, Cut, EachAction, EditTarget, Vec } from '../../shared/types.ts'
 
 type Operation = Record<string, unknown>
 
@@ -82,10 +82,4 @@ export function curveOperation(action: CurveAction, targets: EditTarget[]): Oper
   return TOGETHER.includes(action.op) ? { ...action, handles } : { ...action, handle_hex: handles[0] }
 }
 
-/**
- * The CLI multiplies the distance between the lines of a pattern by the scale twice (`pattern` in properties.rs, issue #541),
- * so it gets the square root. The smoke test counts the lines, and fails when the CLI no longer needs this.
- */
-const once = (shape: Shape): Shape => (shape.type === 'hatch' && shape.pattern_scale !== undefined ? { ...shape, pattern_scale: Math.sqrt(shape.pattern_scale) } : shape)
-
-export const additions = ({ shapes, ...common }: AddAction): Operation[] => shapes.map((shape) => ({ ...common, ...once(shape) }))
+export const additions = ({ shapes, ...common }: AddAction): Operation[] => shapes.map((shape) => ({ ...common, ...shape }))

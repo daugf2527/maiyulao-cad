@@ -106,7 +106,7 @@ test('a pattern has the lines it should have, and a corner is trimmed', { timeou
 
   const { svg } = await get<Drawing>(`/docs/${made.doc.id}/drawing?layout=Model`)
   const strokes = Math.max(...[...svg.matchAll(/ d="([^"]*)"/g)].map(([, d]) => (/^(M[\d.\s-]+L[\d.\s-]+)+$/.test(d!) ? d!.split('M').length - 1 : 0)))
-  // The lines of ANSI31 are 3.175 apart, times 4, along a diagonal of 141.4. When this fails, look at `once` in operations.ts.
+  // The lines of ANSI31 are 3.175 apart, times 4, along a diagonal of 141.4.
   assert.ok(strokes >= 10 && strokes <= 12, `${strokes} lines`)
 
   const near = async (id: string) => (await get<{ entities: Entity[] }>(`/docs/${id}/at?layout=Model&bbox=${x},${y + 190},${x + 100},${y + 270}`)).entities.filter(({ etype }) => etype === 'LINE')

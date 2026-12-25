@@ -103,7 +103,7 @@ What does not work yet:
 - A hatch does not follow its outline when that changes. The CLI can link the two since 12.3.0 ([#505](https://github.com/daugf2527/maiyulao-cad/issues/505)), and the page can follow. It still refuses to move only some of the outlines, which is asked for in [#542](https://github.com/daugf2527/maiyulao-cad/issues/542).
 - The text of a dimension is as high as its style says. Many drawings only have a style with very small text, and the CLI cannot add one yet. The page says so. Asked for in [#508](https://github.com/daugf2527/maiyulao-cad/issues/508).
 - The page works out where the text of a dimension goes, because the CLI puts it on the line when the style has a scale. Reported in [#507](https://github.com/daugf2527/maiyulao-cad/issues/507).
-- The CLI counts the scale of a hatch pattern twice. The page makes up for it, so the lines are as far apart as they should be, but the file then says the square root of the scale. Reported in [#541](https://github.com/daugf2527/maiyulao-cad/issues/541).
+- Version 12.3.0 of the CLI and older ones count the scale of a hatch pattern twice, so the lines are too far apart or too close together. Fixed after 12.3.0 ([#541](https://github.com/daugf2527/maiyulao-cad/issues/541)).
 - A fill can have up to 4,096 points and 256 holes. The page says so when an area has more, or when finding it takes too long.
 - A block text with several lines, or in a dynamic block, cannot be changed.
 
