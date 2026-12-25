@@ -131,6 +131,7 @@ not editable targets.
 | `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT and static INSERT. Text stays readable unless `MIRRTEXT` is 1 in the drawing. |
 | `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. Same types as `mirror`. |
 | `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. |
+| `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
 | `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
@@ -392,6 +393,23 @@ mismatch refuses the whole batch with
 and publishes nothing. `impact.details` before/after entries now include
 TEXT/MTEXT `text`, INSERT `attributes` (tag to value) and DIMENSION
 `text_override` (null when none).
+
+### Draw order
+
+A new object is drawn on top. `draw_order` changes that for Model objects, including those added earlier in the same edit. This places a new hatch just behind its outline, as AutoCAD does by default:
+
+```json
+{"snapshot_version": "...",
+ "operations": [{"op": "add", "id": "fill", "type": "hatch", "layer": "0", "pattern": "SOLID",
+                 "points": [[200,200],[350,200],[350,300],[200,300]]},
+                {"op": "draw_order", "refs": ["fill"], "below": ["2B"]}]}
+```
+
+- `"to": "back"` draws the objects before all others, `"to": "front"` after all others.
+- `below` accepts several objects and uses the one that is drawn first.
+- Objects moved together keep their order. `changed` is false when they are already in place.
+- Objects on a locked layer are refused.
+- `impact` does not list the objects, because only the drawing's `SORTENTSTABLE` changes. The saved order is checked, but `expected_changes` is refused with `CLOSED_WORLD_UNVERIFIED`, because `diff` does not compare the draw order.
 
 ### Closed-world check with `expected_changes`
 

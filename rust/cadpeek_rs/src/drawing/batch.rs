@@ -96,6 +96,8 @@ pub(super) struct Batch {
     pub actions: Vec<Change>,
     pub associations_updated: bool,
     pub new_linetypes: Vec<String>,
+    /// Objects with a new place in the draw order. The objects themselves are not modified.
+    pub reordered: HashSet<Handle>,
     snaps: HashMap<Handle, Vec<Value>>,
     dims: usize,
     next_dim: usize,
@@ -427,6 +429,9 @@ impl Batch {
                     let h = self.add(doc, raw, base + i)?;
                     return Ok(json!({"op":"add","handle_hex":hex(h),"id":id}));
                 }
+                if raw["op"] == "draw_order" {
+                    return super::draw_order::apply(doc, self, raw);
+                }
                 super::field_aliases::normalize(&mut raw);
                 let id = take_id(&mut raw)?;
                 let snaps = snap::points(doc, self, &mut raw)?;
@@ -538,6 +543,7 @@ impl Batch {
         super::associative::follow_new_hatches(doc, self)
             .map_err(|e| format!("InvalidArgs: {e}"))?;
         crate::writeback::remove_draw_order_entries(doc, &self.deleted);
+        super::draw_order::finish(doc, self).map_err(|e| format!("InvalidArgs: {e}"))?;
         super::parameters::check(doc)
             .map_err(|e| format!("InvalidArgs: parameter validation: {e}"))?;
         Ok(())

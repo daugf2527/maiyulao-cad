@@ -27,6 +27,11 @@ pub(super) struct Resolved {
 
 impl ExpectedChanges {
     pub(super) fn resolve(&self, batch: &Batch) -> Result<Resolved, crate::CadError> {
+        if !batch.reordered.is_empty() {
+            return Err(crate::CadError::closed_world_unverified(
+                "diff does not compare the draw order",
+            ));
+        }
         let set = |name: &str, keys: &[String]| -> Result<BTreeSet<Handle>, crate::CadError> {
             let mut out = BTreeSet::new();
             for key in keys {

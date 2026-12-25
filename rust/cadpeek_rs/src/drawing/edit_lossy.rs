@@ -268,7 +268,7 @@ fn check_prewrite_protect(
         .filter(|s| !s.is_empty())
         .collect();
     let prot_handles = parse_protect_handles(protect)?;
-    for &h in batch.modified.iter().chain(batch.deleted.iter()) {
+    for &h in batch.modified.iter().chain(&batch.deleted).chain(&batch.reordered) {
         if prot_handles.contains(&h) {
             return Err(CadError::invalid_args(format!(
                 "COACH_PROTECTED_GEOMETRY_MODIFIED: edit modifies protected handle {:X}",
@@ -1234,6 +1234,31 @@ mod tests {
             .unwrap();
         let doc = acadrust::DxfReader::from_file(&out).unwrap().read().unwrap();
         assert_eq!(doc.dim_styles.get("Plan").unwrap().dimtxt, 2.5);
+    }
+
+    #[test]
+    fn edit_extended_changes_the_draw_order_except_of_protected_objects() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("base.dxf");
+        let line = json!({ "type": "line", "layer": "0", "from": [0, 0], "to": [100, 0] });
+        let created = crate::drawing::create(
+            &json!({ "units": "mm", "entities": [line, line] }),
+            &src.to_string_lossy(),
+        )
+        .unwrap();
+        let last = created["entities"][1]["handle_hex"].as_str().unwrap();
+        let req = json!({
+            "snapshot_version": created["snapshot_version"],
+            "operations": [{ "op": "draw_order", "handles": [last], "to": "back" }],
+        });
+        let edit = |name: &str, protect: &ProtectSpec| {
+            let out = td.path().join(name);
+            edit_extended(&src.to_string_lossy(), &req, &out.to_string_lossy(), protect)
+        };
+        let protect = ProtectSpec { layers: Vec::new(), handles: vec![last.to_owned()] };
+        let err = edit("protected.dxf", &protect).unwrap_err();
+        assert!(err.contains("COACH_PROTECTED_GEOMETRY_MODIFIED"), "{err}");
+        edit("ordered.dxf", &ProtectSpec::default()).unwrap();
     }
 
     #[test]

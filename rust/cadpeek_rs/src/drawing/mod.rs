@@ -8,6 +8,7 @@ mod dependencies;
 mod derive;
 mod dimensions;
 mod document;
+mod draw_order;
 pub(crate) mod edit_lossy;
 mod entities;
 mod evidence;
@@ -133,7 +134,10 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         crate::writeback::PublishMode::CreateNew,
         None,
         &doc,
-        |read| validation::verify(&doc, read),
+        |read| {
+            validation::verify(&doc, read)?;
+            draw_order::verify(&doc, read, &batch)
+        },
     )?;
     let ext_min = doc.header.model_space_extents_min;
     let ext_max = doc.header.model_space_extents_max;
