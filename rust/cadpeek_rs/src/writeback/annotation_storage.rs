@@ -68,11 +68,13 @@ pub(super) fn prepare(
         .map_err(loss)?;
     if labels.is_empty()
         && !copies.iter().any(|e| {
-            matches!(e, EntityType::Dimension(_))
-                && matches!(
-                    original.get_entity(e.common().handle),
-                    Some(EntityType::Dimension(_))
-                )
+            // Text-only scale layers need the same inverse projection as
+            // dimensions, even when an unrelated entity is being edited.
+            match (e, original.get_entity(e.common().handle)) {
+                (EntityType::Dimension(_), Some(EntityType::Dimension(_))) => true,
+                (EntityType::MText(_), Some(EntityType::MText(m))) => m.is_annotative,
+                _ => false,
+            }
         })
     {
         return Ok(None);
