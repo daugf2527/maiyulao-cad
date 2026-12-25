@@ -30,6 +30,91 @@ const MAX_SHEET_DIM: usize = 512;
 const MAX_SHEET_MERGED: usize = 512;
 const SECTION_U8B_EXT_TAIL: u64 = 0x20;
 const SECTION_TAIL_TAG_16B: u64 = 0xC408;
+/// Exact 34-bit `TDBXDATAMAP` `Point3d` entry prefix observed across `AC1024`/`AC1027`/`AC1032`.
+const TDBX_PT34_MARKER: u64 = 0x0540_0000;
+const TDBX_PT34_MASK: u64 = (1u64 << 34) - 1;
+const MAX_TDBX_PT34_POINTS: usize = 16;
+
+fn scan_tdbx_pt34_points(raw: &[u8], ps: i64) -> Vec<[f64; 3]> {
+    let bits = raw.len() as i64 * 8;
+    let Some(start) = ps.checked_add(18) else {
+        return Vec::new();
+    };
+    if start + 34 + 6 > bits {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = start;
+    let mut win: u64 = 0;
+    let mut loaded: usize = 0;
+    let limit = bits - 6;
+    while pos < limit && out.len() < MAX_TDBX_PT34_POINTS {
+        let byte = raw[(pos >> 3) as usize];
+        let bit = ((byte >> (7 - (pos & 7))) & 1) as u64;
+        win = ((win << 1) | bit) & TDBX_PT34_MASK;
+        loaded = (loaded + 1).min(34);
+        pos += 1;
+        if loaded == 34 && win == TDBX_PT34_MARKER {
+            let mut r = TchBitReader::new(raw, pos);
+            if let Some(pt) = read_bd3_bounded(&mut r) {
+                if pt.iter().all(|v| v.is_finite()) {
+                    out.push(pt);
+                    pos = r.position;
+                    win = 0;
+                    loaded = 0;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decode_tdbx_pt34_modern(
+    dxf_name: &str,
+    raw: &[u8],
+    ps: i64,
+    ver: DxfVersion,
+) -> Option<TarchDecodedEntity> {
+    if !matches!(ver, DxfVersion::AC1024 | DxfVersion::AC1027 | DxfVersion::AC1032) {
+        return None;
+    }
+    let name = dxf_name.to_ascii_uppercase();
+    let (kind, source, need_pair) = match name.as_str() {
+        "TCH_DBHVACDUCT" => (TarchEntityKind::Pipe, "tch_tdbx_pt34_hvacduct", true),
+        "TCH_CABLETRY" => (TarchEntityKind::Other, "tch_tdbx_pt34_cabletry", true),
+        "TCH_HVACDIMENSION" if matches!(ver, DxfVersion::AC1024 | DxfVersion::AC1032) => {
+            (TarchEntityKind::Dimension, "tch_tdbx_pt34_hvacdim", true)
+        }
+        "TCH_DBHFITTING" => (TarchEntityKind::PipeFitting, "tch_tdbx_pt34_hvacfitting", false),
+        "TCH_DBHEQUIPMENT" => (TarchEntityKind::Equipment, "tch_tdbx_pt34_dbhequipment", false),
+        "TCH_EFITTING" => (TarchEntityKind::Other, "tch_tdbx_pt34_efitting", false),
+        _ => return None,
+    };
+    let pts = scan_tdbx_pt34_points(raw, ps);
+    let min_pts = if need_pair { 2 } else { 1 };
+    if pts.len() < min_pts {
+        return None;
+    }
+    let mut dec = empty_tarch_entity(dxf_name, kind, source);
+    let p0 = pts[0];
+    dec.start = Some([p0[0], p0[1]]);
+    if need_pair {
+        let p1 = pts[1];
+        dec.end = Some([p1[0], p1[1]]);
+        dec.center = Some([0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])]);
+        dec.properties
+            .insert("p0_z".to_string(), Some(format!("{:.3}", p0[2])));
+        dec.properties
+            .insert("p1_z".to_string(), Some(format!("{:.3}", p1[2])));
+    } else {
+        dec.center = Some([p0[0], p0[1]]);
+        dec.properties
+            .insert("pt0_z".to_string(), Some(format!("{:.3}", p0[2])));
+    }
+    dec.properties
+        .insert("tdb_pt_count".to_string(), Some(pts.len().to_string()));
+    Some(dec)
+}
 
 fn read_idx(r: &mut TchBitReader<'_>, is_t5: bool) -> Option<usize> {
     let v = if is_t5 {
@@ -954,13 +1039,16 @@ pub fn decode_legacy_tail(
         return None;
     }
     if dxf_name.eq_ignore_ascii_case("TCH_DBHEQUIPMENT") {
-        return decode_dbhequipment(dxf_name, raw, payload_start, version);
+        return decode_dbhequipment(dxf_name, raw, payload_start, version)
+            .or_else(|| decode_tdbx_pt34_modern(dxf_name, raw, payload_start, version));
     }
     if dxf_name.eq_ignore_ascii_case("TCH_CABLETRY") {
-        return decode_cabletry(dxf_name, raw, payload_start, version);
+        return decode_cabletry(dxf_name, raw, payload_start, version)
+            .or_else(|| decode_tdbx_pt34_modern(dxf_name, raw, payload_start, version));
     }
     if dxf_name.eq_ignore_ascii_case("TCH_EFITTING") {
-        return decode_efitting(dxf_name, raw, payload_start, version);
+        return decode_efitting(dxf_name, raw, payload_start, version)
+            .or_else(|| decode_tdbx_pt34_modern(dxf_name, raw, payload_start, version));
     }
     if dxf_name.eq_ignore_ascii_case("TCH_SYMB_SECTION") {
         return decode_symb_section(dxf_name, raw, payload_start, version);
@@ -968,7 +1056,7 @@ pub fn decode_legacy_tail(
     if dxf_name.eq_ignore_ascii_case("TCH_SHEET") {
         return decode_sheet(dxf_name, raw, payload_start, version);
     }
-    None
+    decode_tdbx_pt34_modern(dxf_name, raw, payload_start, version)
 }
 
 #[cfg(test)]
@@ -1290,5 +1378,67 @@ mod tests {
         assert_eq!(d0.extra_texts.len(), 3);
         assert_eq!(d0.extra_texts[0].text, "MERGED");
         assert_eq!(d0.extra_texts[0].anchor, [3500.0, 3750.0]);
+    }
+
+    #[test]
+    fn tdbx_pt34_modern_decodes_six_classes_and_rejects_bad_inputs() {
+        let build = |marker: u64, pts: &[[f64; 3]]| {
+            let mut w = BitWriter::new();
+            w.push_bits(0x0c13, 16);
+            w.push_bits(0, 24);
+            for pt in pts {
+                w.push_bits(marker, 34);
+                for &v in pt {
+                    if v == 0.0 {
+                        w.push_bits(2, 2);
+                    } else if v == 1.0 {
+                        w.push_bits(1, 2);
+                    } else {
+                        w.push_bits(0, 2);
+                        for b in v.to_le_bytes() {
+                            w.push_bits(u64::from(b), 8);
+                        }
+                    }
+                }
+            }
+            w.into_bytes()
+        };
+        let duct_raw = build(
+            TDBX_PT34_MARKER,
+            &[[-2_883_994.0, -12_595_728.6, -1360.0], [-2_884_146.5, -12_595_728.6, -1360.0]],
+        );
+        let duct = decode_legacy_tail("TCH_DBHVACDUCT", &duct_raw, 0, DxfVersion::AC1032)
+            .expect("ac1032 duct");
+        assert_eq!(duct.start, Some([-2_883_994.0, -12_595_728.6]));
+        assert_eq!(duct.end, Some([-2_884_146.5, -12_595_728.6]));
+        assert_eq!(duct.properties.get("p0_z").and_then(|v| v.as_deref()), Some("-1360.000"));
+
+        let eq_raw = build(TDBX_PT34_MARKER, &[[3_395_040.6, -937_547.3, 0.0]]);
+        let eq = decode_legacy_tail("TCH_DBHEQUIPMENT", &eq_raw, 0, DxfVersion::AC1027)
+            .expect("ac1027 dbhequipment");
+        assert_eq!(eq.center, Some([3_395_040.6, -937_547.3]));
+
+        let cb_raw = build(
+            TDBX_PT34_MARKER,
+            &[[3_375_279.7, -748_259.7, 0.0], [3_373_702.2, -749_229.9, 0.0]],
+        );
+        let cb = decode_legacy_tail("TCH_CABLETRY", &cb_raw, 0, DxfVersion::AC1027)
+            .expect("ac1027 cabletry");
+        assert_eq!(cb.start, Some([3_375_279.7, -748_259.7]));
+        assert_eq!(cb.end, Some([3_373_702.2, -749_229.9]));
+
+        let ef_raw = build(TDBX_PT34_MARKER, &[[3_373_269.1, -749_479.9, 0.0]]);
+        assert!(decode_legacy_tail("TCH_EFITTING", &ef_raw, 0, DxfVersion::AC1027).is_some());
+        assert!(decode_legacy_tail("TCH_DBHFITTING", &ef_raw, 0, DxfVersion::AC1032).is_some());
+        assert!(decode_legacy_tail("TCH_HVACDIMENSION", &cb_raw, 0, DxfVersion::AC1024).is_some());
+
+        // AC1027 TCH_HVACDIMENSION stays owned by tarch_legacy_mep (with text/rotation).
+        assert!(decode_legacy_tail("TCH_HVACDIMENSION", &cb_raw, 0, DxfVersion::AC1027).is_none());
+        // Legacy versions and wrong 34-bit marker must be rejected.
+        assert!(decode_legacy_tail("TCH_DBHVACDUCT", &duct_raw, 0, DxfVersion::AC1018).is_none());
+        let bad_marker = build(TDBX_PT34_MARKER ^ 1, &[[-2_883_994.0, -12_595_728.6, 0.0]]);
+        assert!(decode_legacy_tail("TCH_DBHEQUIPMENT", &bad_marker, 0, DxfVersion::AC1032).is_none());
+        // Pair-required class with only 1 point fails closed.
+        assert!(decode_legacy_tail("TCH_CABLETRY", &eq_raw, 0, DxfVersion::AC1027).is_none());
     }
 }
