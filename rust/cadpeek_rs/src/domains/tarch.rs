@@ -611,6 +611,19 @@ fn decode_dwg_tarch_single_scan(
 ) -> Option<TarchDecodedEntity> {
     let payload_start = version
         .and_then(|ver| crate::domains::tarch_tch::common_payload_start(raw, dwg_handle_bits, ver));
+    let mut cached_stream: Option<Option<(i64, i64)>> = None;
+    let stream_end_bit = (raw.len() as i64 * 8 - dwg_handle_bits.max(0)).max(0);
+    if version.is_some()
+        && payload_start.is_some_and(|ps| crate::domains::tarch_tch::is_t20_0c13_header(raw, ps))
+    {
+        let stream = crate::domains::tarch_binary::find_string_stream(raw, stream_end_bit);
+        cached_stream = Some(stream);
+        if let Some(dec) =
+            crate::domains::tarch_tch::decode_entity_with_stream(dxf_name, raw, payload_start, stream)
+        {
+            return Some(dec);
+        }
+    }
     if let (Some(ver), Some(ps)) = (version, payload_start) {
         if let Some(space) =
             crate::domains::tarch_space::decode_space_entity_at(dxf_name, raw, ps, ver)
@@ -678,8 +691,8 @@ fn decode_dwg_tarch_single_scan(
             return Some(rare);
         }
     }
-    let stream_end_bit = (raw.len() as i64 * 8 - dwg_handle_bits.max(0)).max(0);
-    let stream = crate::domains::tarch_binary::find_string_stream(raw, stream_end_bit);
+    let stream = cached_stream
+        .unwrap_or_else(|| crate::domains::tarch_binary::find_string_stream(raw, stream_end_bit));
     if version.is_some() {
         if let Some(dec) =
             crate::domains::tarch_tch::decode_entity_with_stream(dxf_name, raw, payload_start, stream)
@@ -3767,6 +3780,92 @@ mod enabler_tests {
         let mut text = empty_decoded_for_test("TCH_TEXT", TarchEntityKind::Text);
         text.height = Some(350.0);
         assert!((resolve_label_height(&text, 100.0, false) - 350.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn t20_0c13_hvacduct_decodes_clean_coords_with_tail30_marker() {
+        struct BW(Vec<bool>);
+        impl BW {
+            fn push_bits(&mut self, v: u64, n: usize) {
+                for i in (0..n).rev() {
+                    self.0.push(((v >> i) & 1) != 0);
+                }
+            }
+            fn push_bytes(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.push_bits(u64::from(b), 8);
+                }
+            }
+            fn push_bd(&mut self, v: f64) {
+                if v == 0.0 {
+                    self.push_bits(2, 2);
+                } else if v == 1.0 {
+                    self.push_bits(1, 2);
+                } else {
+                    self.push_bits(0, 2);
+                    self.push_bytes(&v.to_le_bytes());
+                }
+            }
+            fn push_utf16(&mut self, s: &str) {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                if units.len() < 256 {
+                    self.push_bits(1, 2);
+                    self.push_bits(units.len() as u64, 8);
+                } else {
+                    self.push_bits(0, 2);
+                    self.push_bits((units.len() & 0xff) as u64, 8);
+                    self.push_bits((units.len() >> 8) as u64, 8);
+                }
+                for u in units {
+                    self.push_bytes(&u.to_le_bytes());
+                }
+            }
+            fn into_bytes(self) -> Vec<u8> {
+                let mut out = vec![0u8; self.0.len().div_ceil(8)];
+                for (i, bit) in self.0.into_iter().enumerate() {
+                    if bit {
+                        out[i >> 3] |= 1 << (7 - (i & 7));
+                    }
+                }
+                out
+            }
+        }
+
+        let mut bw = BW(Vec::new());
+        bw.push_bits(0x0c13, 16);
+        bw.push_bits(0, 2);
+        bw.push_bits(0x0413, 16);
+        for v in [
+            -1_080_442.5_f64,
+            -1360.0,
+            -227_240.7,
+            -1_080_442.5,
+            -1360.0,
+            -227_088.2,
+            0.0,
+            0.0,
+            1.0,
+        ] {
+            bw.push_bd(v);
+        }
+        bw.push_bits(0x1031_3aaa, 30);
+        let ss = bw.0.len() as i64;
+        bw.push_utf16("{B57091A6-F071-40A1-90B5-CF05B09C431A}");
+        let end = bw.0.len() as i64;
+        let raw = bw.into_bytes();
+        assert!(crate::domains::tarch_tch::is_t20_0c13_header(&raw, 0));
+        let dec = crate::domains::tarch_tch::decode_entity_with_stream(
+            "TCH_DBHVACDUCT",
+            &raw,
+            Some(0),
+            Some((ss, end)),
+        )
+        .expect("0c13 hvacduct");
+        assert_eq!(dec.decoded_from, "tch_0c13_hvacduct");
+        assert_eq!(dec.start, Some([-227_240.7, -1_080_442.5]));
+        assert_eq!(dec.end, Some([-227_088.2, -1_080_442.5]));
+        // Negative: non-0x0c13 header must not be routed through the 0x0c13 priority path.
+        assert!(!crate::domains::tarch_tch::is_t20_0c13_header(&[0u8; 4], 0));
     }
 
     fn empty_decoded_for_test(dxf_class: &str, kind: TarchEntityKind) -> TarchDecodedEntity {
