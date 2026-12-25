@@ -1608,6 +1608,31 @@ pub fn cross_check_schedule_rs_with_pack(
     cross_check_schedule_with_context(path_str, layout_arg, auto_rotate, None, None, pack)
 }
 
+fn collect_schedule_items(
+    inspect: &crate::InspectOutput,
+) -> (usize, Vec<[f64; 4]>, Vec<(String, usize, String)>) {
+    let mut schedule_bboxes: Vec<[f64; 4]> = Vec::new();
+    let mut parsed_items: Vec<(String, usize, String)> = Vec::new();
+    let mut schedule_tables_found = 0usize;
+    for nt in &inspect.native_tables {
+        let items = parse_schedule_rows(nt.table_title.as_deref().unwrap_or(""), &nt.grid);
+        if !items.is_empty() {
+            schedule_tables_found += 1;
+            schedule_bboxes.push(nt.bbox);
+            parsed_items.extend(items);
+        }
+    }
+    for gt in &inspect.grid_tables {
+        let items = parse_schedule_rows(gt.table_title.as_deref().unwrap_or(""), &gt.grid);
+        if !items.is_empty() {
+            schedule_tables_found += 1;
+            schedule_bboxes.push(gt.bbox);
+            parsed_items.extend(items);
+        }
+    }
+    (schedule_tables_found, schedule_bboxes, parsed_items)
+}
+
 pub(crate) fn cross_check_schedule_with_context(
     path_str: &str,
     layout_arg: &str,
@@ -1626,6 +1651,22 @@ pub(crate) fn cross_check_schedule_with_context(
             ins
         }
     };
+    let (schedule_tables_found, schedule_bboxes, parsed_items) = collect_schedule_items(&inspect);
+    if parsed_items.is_empty() {
+        return Ok(CrossCheckReport {
+            ok: true,
+            file: path_str.to_string(),
+            layout: inspect.active_layout.clone(),
+            schedule_tables_found,
+            items_checked: 0,
+            matched: 0,
+            plan_missing: 0,
+            plan_extra: 0,
+            items: Vec::new(),
+            filter_not_applied: Vec::new(),
+        });
+    }
+
     let owned_grid;
     let axis_grid: Option<&AxisGrid> = match precomputed_axis_grid {
         Some(g) => Some(g),
@@ -1653,27 +1694,6 @@ pub(crate) fn cross_check_schedule_with_context(
             owned_tarch.as_ref()
         }
     };
-
-    let mut schedule_bboxes: Vec<[f64; 4]> = Vec::new();
-    let mut parsed_items: Vec<(String, usize, String)> = Vec::new();
-    let mut schedule_tables_found = 0usize;
-
-    for nt in &inspect.native_tables {
-        let items = parse_schedule_rows(nt.table_title.as_deref().unwrap_or(""), &nt.grid);
-        if !items.is_empty() {
-            schedule_tables_found += 1;
-            schedule_bboxes.push(nt.bbox);
-            parsed_items.extend(items);
-        }
-    }
-    for gt in &inspect.grid_tables {
-        let items = parse_schedule_rows(gt.table_title.as_deref().unwrap_or(""), &gt.grid);
-        if !items.is_empty() {
-            schedule_tables_found += 1;
-            schedule_bboxes.push(gt.bbox);
-            parsed_items.extend(items);
-        }
-    }
 
     // Aggregate duplicate codes across multi-part schedules
     let mut by_code: HashMap<String, (String, usize, String)> = HashMap::new();
