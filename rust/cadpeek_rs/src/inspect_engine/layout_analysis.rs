@@ -33,11 +33,43 @@ pub(crate) struct WipeoutXrefResult {
 
 /// Options for shared WIPEOUT occlusion filtering & XREF text projection.
 pub(crate) struct WipeoutXrefOpts<'a> {
+    pub path_str: &'a str,
     pub host: &'a Path,
     pub raw_layout: &'a str,
     pub auto_rotate: bool,
     pub include_occluded: bool,
     pub policy: &'a fidelity_ext::XrefSandboxPolicy,
+}
+
+/// Reuse the request-scoped `NormalizedScene` for WIPEOUT-only drawings, or build and cache
+/// an XREF-tracked scene once for downstream `domains::` and `command_dispatch` consumers.
+fn resolve_wipeout_scene(
+    ctx: &DocViewContext<'_>,
+    opts: &WipeoutXrefOpts<'_>,
+    has_xrefs: bool,
+    deps: &mut fidelity_ext::XrefDependencies,
+) -> Option<std::sync::Arc<scene_ir::NormalizedScene>> {
+    if !has_xrefs {
+        if let Some(sc) =
+            crate::doc_loader::request_cached_scene(opts.path_str, opts.raw_layout, opts.auto_rotate)
+        {
+            return Some(sc);
+        }
+    }
+    let sc = scene_ir::build_normalized_scene_tracked(
+        ctx.doc,
+        opts.host,
+        opts.raw_layout,
+        opts.auto_rotate,
+        &[],
+        opts.policy,
+        deps,
+    )
+    .ok()?;
+    let arc = std::sync::Arc::new(sc);
+    crate::doc_loader::record_request_doc_scene(ctx.doc, opts.raw_layout, &arc);
+    crate::doc_loader::record_request_scene(opts.path_str, opts.raw_layout, opts.auto_rotate, &arc);
+    Some(arc)
 }
 
 /// Apply single-source-of-truth WIPEOUT occlusion & XREF text projection shared with
@@ -65,17 +97,7 @@ pub(crate) fn apply_wipeout_and_xref_texts(
         };
     }
 
-    if let Ok(scene) = scene_ir::build_normalized_scene_tracked(
-        ctx.doc,
-        opts.host,
-        opts.raw_layout,
-        opts.auto_rotate,
-        &[],
-        opts.policy,
-        deps,
-    ) {
-        let scene = std::sync::Arc::new(scene);
-        crate::doc_loader::record_request_doc_scene(ctx.doc, opts.raw_layout, &scene);
+    if let Some(scene) = resolve_wipeout_scene(ctx, opts, !xref_names_lower.is_empty(), deps) {
         occluded_entities_count = scene.occluded_entities_count;
         xref_cycle_cnt = scene.xref_cycle_count();
         if !opts.include_occluded && occluded_entities_count > 0 {
@@ -224,6 +246,31 @@ pub(crate) struct LayoutSemanticResult {
     pub layout_canon_tb_bbox: Option<[f64; 4]>,
 }
 
+/// Dependency-closed selection flags so `--fields bbox` (etc.) skips expensive grid-table
+/// PSLG extraction and OLE probing when none of the requested fields consume them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LayoutFieldNeeds {
+    pub text_rows: bool,
+    pub vertical_labels: bool,
+    pub grid_tables: bool,
+    pub title_block: bool,
+    pub design_notes: bool,
+    pub callout_clusters: bool,
+    pub ole_tables: bool,
+}
+
+impl LayoutFieldNeeds {
+    pub const ALL: Self = Self {
+        text_rows: true,
+        vertical_labels: true,
+        grid_tables: true,
+        title_block: true,
+        design_notes: true,
+        callout_clusters: true,
+        ole_tables: true,
+    };
+}
+
 /// Read-only inputs to layout semantic analysis.
 pub(crate) struct LayoutAnalysisInput<'a> {
     pub path: &'a str,
@@ -234,6 +281,7 @@ pub(crate) struct LayoutAnalysisInput<'a> {
     pub dedup_texts: &'a [TextItem],
     pub native_tables: &'a [NativeTableItem],
     pub bbox: Option<&'a BBoxDict>,
+    pub field_needs: LayoutFieldNeeds,
 }
 
 fn detect_guarded_layout_rotation(
@@ -275,7 +323,7 @@ fn detect_guarded_layout_rotation(
             })
             .map(|&(_, _, _, w)| w)
             .sum();
-        if upright_w >= 6 {
+        if upright_w >= 6 && input.field_needs.grid_tables {
             let (z_gt, z_tot, z_trunc, z_skip) = extract_grid_tables_rs(
                 ctx.doc,
                 input.ents,
@@ -365,6 +413,79 @@ fn detect_guarded_layout_rotation(
     (layout_rot_rad, precomputed_zero_layout)
 }
 
+struct FrameSemanticsOpts<'a> {
+    ents: &'a [&'a EntityType],
+    texts: &'a [TextItem],
+    native_tables: &'a [NativeTableItem],
+    ole_tables: &'a [advanced_tables::OleTableItem],
+    bbox: Option<&'a BBoxDict>,
+    rotation: super::context::Rotation2D,
+    field_needs: LayoutFieldNeeds,
+}
+
+struct FrameSemanticsOut {
+    text_rows: Vec<TextRowItem>,
+    vertical_labels: Vec<VerticalLabelItem>,
+    grid_tables: Vec<GridTableItem>,
+    grid_tables_total: usize,
+    grid_tables_truncated: bool,
+    grid_tables_skipped_reason: Option<String>,
+    title_block: Option<TitleBlockInfo>,
+    design_notes: Vec<DesignNoteBlock>,
+    callout_clusters: Vec<CalloutClusterItem>,
+}
+
+fn extract_frame_semantics(
+    ctx: &DocViewContext<'_>,
+    opts: &FrameSemanticsOpts<'_>,
+    pre: Option<PrecomputedZeroLayout>,
+    pslg_budget_capped: &mut bool,
+) -> FrameSemanticsOut {
+    let text_rows = opts.field_needs.text_rows.then(|| build_text_rows_rs(opts.texts)).unwrap_or_default();
+    let vertical_labels = opts.field_needs.vertical_labels.then(|| extract_vertical_labels_rs(opts.texts)).unwrap_or_default();
+    let (grid_tables, grid_tables_total, grid_tables_truncated, grid_tables_skipped_reason, title_block) =
+        if !opts.field_needs.grid_tables {
+            (Vec::new(), 0, false, None, None)
+        } else if let Some(z) = pre {
+            (z.grid_tables, z.grid_tables_total, z.grid_tables_truncated, z.grid_tables_skipped_reason, z.title_block)
+        } else {
+            let (gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
+                ctx.doc, opts.ents, &ctx.layer_states, opts.texts, opts.native_tables,
+                opts.bbox, opts.rotation.do_rot, opts.rotation.cos_a, opts.rotation.sin_a,
+            );
+            let tb = opts.field_needs.title_block.then(|| {
+                extract_title_block_layered_with_aliases_rs(
+                    &TitleBlockLayeredInput {
+                        doc: ctx.doc, decode_ctx: &ctx.decode_ctx, ents: opts.ents,
+                        layer_states: &ctx.layer_states, text_style_fonts: &ctx.text_style_fonts,
+                        blk_bboxes: &ctx.blk_bboxes, texts: opts.texts, grid_tables: &gt,
+                        native_tables: opts.native_tables, bbox: opts.bbox,
+                        do_rot: opts.rotation.do_rot, cos_a: opts.rotation.cos_a, sin_a: opts.rotation.sin_a,
+                    },
+                    ctx.tb_aliases.as_deref(), pslg_budget_capped,
+                )
+            }).flatten();
+            (gt, gt_tot, gt_trunc, gt_skip, tb)
+        };
+    let design_notes = opts.field_needs.design_notes.then(|| {
+        extract_design_notes_rs(opts.texts, &grid_tables, opts.native_tables, opts.ole_tables, title_block.as_ref())
+    }).unwrap_or_default();
+    let callout_clusters = opts.field_needs.callout_clusters.then(|| {
+        extract_callout_clusters_rs(
+            opts.ents, &ctx.layer_states, opts.texts,
+            &CalloutExclusions {
+                native_tables: opts.native_tables, grid_tables: &grid_tables,
+                title_block: title_block.as_ref(), design_notes: &design_notes,
+            },
+            opts.rotation,
+        )
+    }).unwrap_or_default();
+    FrameSemanticsOut {
+        text_rows, vertical_labels, grid_tables, grid_tables_total,
+        grid_tables_truncated, grid_tables_skipped_reason, title_block, design_notes, callout_clusters,
+    }
+}
+
 /// Run reading-order row grouping, vertical labels, grid tables, title block, design notes,
 /// and callout clusters in either the canonical rotated frame or the upright layout frame.
 pub(crate) fn analyze_layout_semantics(
@@ -380,7 +501,9 @@ pub(crate) fn analyze_layout_semantics(
         crate::rule_telemetry::record_hit("layout.rotation_normalized");
     }
 
-    let ole_tables = if let Some(scene) = crate::doc_loader::request_cached_scene(
+    let ole_tables = if !input.field_needs.ole_tables {
+        Vec::new()
+    } else if let Some(scene) = crate::doc_loader::request_cached_scene(
         input.path,
         input.raw_layout,
         false,
@@ -445,58 +568,26 @@ pub(crate) fn analyze_layout_semantics(
         }
         let canon_bbox = compute_smart_bbox_rs(&canon_boxes).or_else(|| input.bbox.cloned());
 
-        let mut text_rows = build_text_rows_rs(&canon_texts);
-        let mut vertical_labels = extract_vertical_labels_rs(&canon_texts);
-        let (mut grid_tables, grid_tables_total, grid_tables_truncated, grid_tables_skipped_reason) =
-            extract_grid_tables_rs(
-                ctx.doc,
-                input.ents,
-                &ctx.layer_states,
-                &canon_texts,
-                &canon_native_tables,
-                canon_bbox.as_ref(),
-                true,
-                comb_rot.cos_a,
-                comb_rot.sin_a,
-            );
-        let mut title_block = extract_title_block_layered_with_aliases_rs(
-            &TitleBlockLayeredInput {
-                doc: ctx.doc,
-                decode_ctx: &ctx.decode_ctx,
+        let out = extract_frame_semantics(
+            ctx,
+            &FrameSemanticsOpts {
                 ents: input.ents,
-                layer_states: &ctx.layer_states,
-                text_style_fonts: &ctx.text_style_fonts,
-                blk_bboxes: &ctx.blk_bboxes,
                 texts: &canon_texts,
-                grid_tables: &grid_tables,
                 native_tables: &canon_native_tables,
+                ole_tables: &canon_ole_tables,
                 bbox: canon_bbox.as_ref(),
-                do_rot: true,
-                cos_a: comb_rot.cos_a,
-                sin_a: comb_rot.sin_a,
+                rotation: comb_rot,
+                field_needs: input.field_needs,
             },
-            ctx.tb_aliases.as_deref(),
+            None,
             &mut pslg_budget_capped,
         );
-        let mut design_notes = extract_design_notes_rs(
-            &canon_texts,
-            &grid_tables,
-            &canon_native_tables,
-            &canon_ole_tables,
-            title_block.as_ref(),
-        );
-        let mut callout_clusters = extract_callout_clusters_rs(
-            input.ents,
-            &ctx.layer_states,
-            &canon_texts,
-            &CalloutExclusions {
-                native_tables: &canon_native_tables,
-                grid_tables: &grid_tables,
-                title_block: title_block.as_ref(),
-                design_notes: &design_notes,
-            },
-            comb_rot,
-        );
+        let (mut text_rows, mut vertical_labels, mut grid_tables) =
+            (out.text_rows, out.vertical_labels, out.grid_tables);
+        let (grid_tables_total, grid_tables_truncated, grid_tables_skipped_reason) =
+            (out.grid_tables_total, out.grid_tables_truncated, out.grid_tables_skipped_reason);
+        let (mut title_block, mut design_notes, mut callout_clusters) =
+            (out.title_block, out.design_notes, out.callout_clusters);
 
         let layout_canon_grid_bboxes: Vec<[f64; 4]> = grid_tables.iter().map(|g| g.bbox).collect();
         let layout_canon_note_bboxes: Vec<[f64; 4]> = design_notes.iter().map(|n| n.bbox).collect();
@@ -551,69 +642,26 @@ pub(crate) fn analyze_layout_semantics(
         });
     }
 
-    let text_rows = build_text_rows_rs(input.dedup_texts);
-    let vertical_labels = extract_vertical_labels_rs(input.dedup_texts);
-    let (grid_tables, grid_tables_total, grid_tables_truncated, grid_tables_skipped_reason, title_block) =
-        if let Some(pre) = precomputed_zero_layout {
-            (
-                pre.grid_tables,
-                pre.grid_tables_total,
-                pre.grid_tables_truncated,
-                pre.grid_tables_skipped_reason,
-                pre.title_block,
-            )
-        } else {
-            let (gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
-                ctx.doc,
-                input.ents,
-                &ctx.layer_states,
-                input.dedup_texts,
-                input.native_tables,
-                input.bbox,
-                ctx.rotation.do_rot,
-                ctx.rotation.cos_a,
-                ctx.rotation.sin_a,
-            );
-            let tb = extract_title_block_layered_with_aliases_rs(
-                &TitleBlockLayeredInput {
-                    doc: ctx.doc,
-                    decode_ctx: &ctx.decode_ctx,
-                    ents: input.ents,
-                    layer_states: &ctx.layer_states,
-                    text_style_fonts: &ctx.text_style_fonts,
-                    blk_bboxes: &ctx.blk_bboxes,
-                    texts: input.dedup_texts,
-                    grid_tables: &gt,
-                    native_tables: input.native_tables,
-                    bbox: input.bbox,
-                    do_rot: ctx.rotation.do_rot,
-                    cos_a: ctx.rotation.cos_a,
-                    sin_a: ctx.rotation.sin_a,
-                },
-                ctx.tb_aliases.as_deref(),
-                &mut pslg_budget_capped,
-            );
-            (gt, gt_tot, gt_trunc, gt_skip, tb)
-        };
-    let design_notes = extract_design_notes_rs(
-        input.dedup_texts,
-        &grid_tables,
-        input.native_tables,
-        &ole_tables,
-        title_block.as_ref(),
-    );
-    let callout_clusters = extract_callout_clusters_rs(
-        input.ents,
-        &ctx.layer_states,
-        input.dedup_texts,
-        &CalloutExclusions {
+    let out = extract_frame_semantics(
+        ctx,
+        &FrameSemanticsOpts {
+            ents: input.ents,
+            texts: input.dedup_texts,
             native_tables: input.native_tables,
-            grid_tables: &grid_tables,
-            title_block: title_block.as_ref(),
-            design_notes: &design_notes,
+            ole_tables: &ole_tables,
+            bbox: input.bbox,
+            rotation: ctx.rotation,
+            field_needs: input.field_needs,
         },
-        ctx.rotation,
+        precomputed_zero_layout,
+        &mut pslg_budget_capped,
     );
+    let (text_rows, vertical_labels, grid_tables) =
+        (out.text_rows, out.vertical_labels, out.grid_tables);
+    let (grid_tables_total, grid_tables_truncated, grid_tables_skipped_reason) =
+        (out.grid_tables_total, out.grid_tables_truncated, out.grid_tables_skipped_reason);
+    let (title_block, design_notes, callout_clusters) =
+        (out.title_block, out.design_notes, out.callout_clusters);
 
     Ok(LayoutSemanticResult {
         text_rows,
