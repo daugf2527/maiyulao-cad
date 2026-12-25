@@ -6,14 +6,21 @@ const MIN_MS = 350
 const MAX_MS = 1200
 const MS_PER_STEP = 600
 
+/** How many parts of the way are looked at to see what comes past. */
+const PARTS = 20
+/** A picture that is shown this much bigger than it was painted starts to look soft. */
+const SOFT = 1.35
+/** On the way out, a picture with this much more in it saves painting a new one for every frame. */
+const AHEAD = 3
+
 const easeInOut = (t: number) => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2)
 
 export type Glide = {
   duration: number
   at: (ms: number) => View
   to: View
-  /** Has everything in sight that comes past. */
-  wide: View
+  /** The next picture to paint for a view on the way, or nothing while the painted one is still good. */
+  pictureFor: (view: View, painted: View) => View | undefined
 }
 
 /**
@@ -46,13 +53,38 @@ export function glideTo(from: View, to: View, screen: Size): Glide {
     const k = screen.width / w
     return { k, x: a.x + dx * along - w / 2, y: a.y + dy * along - screen.height / 2 / k }
   }
-  const seen = Array.from({ length: 21 }, (_, i) => on(i / 20)).reduce((all, view) => around(all, view, screen), around(from, to, screen))
+  const stops = Array.from({ length: PARTS + 1 }, (_, i) => (i === PARTS ? to : on(i / PARTS)))
+  /** How far along the way each view is that was given out. */
+  const parts = new WeakMap<View, number>([[from, 0], [to, 1]])
+  const at = (ms: number) => {
+    if (ms >= duration) return to
+    if (ms <= 0) return from
+    const part = easeInOut(ms / duration)
+    const view = on(part)
+    parts.set(view, part)
+    return view
+  }
+  /** Has this view in it and what comes past next, as far as that does not make it too small. */
+  const ahead = (view: View) => {
+    let all = view
+    for (const stop of stops.slice(Math.floor((parts.get(view) ?? 1) * PARTS) + 1)) {
+      const more = around(all, stop, screen)
+      if (all !== view && more.k < view.k / AHEAD) break
+      all = more
+    }
+    // A little more, for the moments between those.
+    return all === view ? view : zoomAt(all, { x: screen.width / 2, y: screen.height / 2 }, 0.96, [0, Infinity])
+  }
   return {
     duration,
     to,
-    // A little more, for the moments between those.
-    wide: zoomAt(seen, { x: screen.width / 2, y: screen.height / 2 }, 0.96, [0, Infinity]),
-    at: (ms) => (ms >= duration ? to : ms <= 0 ? from : on(easeInOut(ms / duration))),
+    at,
+    pictureFor: (view, painted) => {
+      const whole = around(view, painted, screen).k > painted.k * (1 - 1e-6)
+      if (whole && view.k <= painted.k * SOFT) return undefined
+      const next = ahead(view)
+      return !whole || next.k > painted.k * SOFT ? next : undefined
+    },
   }
 }
 

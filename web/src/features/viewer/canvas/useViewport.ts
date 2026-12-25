@@ -15,11 +15,10 @@ type Seen = { sheet: Sheet; view: View }
 export function useViewport(drawing: Drawing) {
   const rootRef = useRef<HTMLDivElement>(null)
   const [screen, setScreen] = useState<Size>({ width: 0, height: 0 })
-  const [view, setNow] = useState<View | null>(null)
+  /** A glide stays here after its end, until something else moves the view. */
+  const [{ view, way }, setNow] = useState<{ view: View | null; way?: Glide }>({ view: null })
   /** Where the view is gliding to. */
   const target = useRef<View | null>(null)
-  /** The last glide, for the picture. */
-  const [way, setWay] = useState<Glide>()
   const frame = useRef(0)
   const stopGlide = useCallback(() => {
     cancelAnimationFrame(frame.current)
@@ -29,7 +28,7 @@ export function useViewport(drawing: Drawing) {
   /** At once, for the hand of the person. It also takes over from a glide. */
   const setView = useCallback((next: SetStateAction<View | null>) => {
     stopGlide()
-    setNow(next)
+    setNow((now) => ({ view: typeof next === 'function' ? next(now.view) : next }))
   }, [stopGlide])
   const shown = useRef<{ drawing: Drawing; fit: View } | null>(null)
 
@@ -60,13 +59,14 @@ export function useViewport(drawing: Drawing) {
     // On its way to another place, that place counts.
     const to = target.current
     stopGlide()
-    setNow((now) => {
+    const settle = (now: View | null) => {
       const v = to ?? now
       if (!v || !last) return fitView
       // Stay fitted when a panel or the theme changes. Another version can have another size, so that one keeps its place.
       if (v === last.fit && String(last.drawing.bbox) === String(drawing.bbox)) return fitView
       return last.drawing === drawing ? v : carryView(last.drawing, drawing, v, screen)
-    })
+    }
+    setNow((now) => ({ view: settle(now.view) }))
   }, [fitView, drawing, screen, stopGlide])
 
   // React listens to wheel passively, so the page would scroll or zoom too without this.
@@ -100,7 +100,8 @@ export function useViewport(drawing: Drawing) {
   }, [view, bbox, width, height])
   const previous = () => {
     const { now, before } = seen.current
-    const moving = now !== null && now.view !== view
+    // On its way to another place, that place counts.
+    const moving = now !== null && now.view !== (target.current ?? view)
     const last = moving ? now : before.at(-1)
     if (!last) return
     const next = { sheet: drawing, view: carryView(last.sheet, drawing, last.view, screen) }
@@ -117,12 +118,11 @@ export function useViewport(drawing: Drawing) {
     cancelAnimationFrame(frame.current)
     const next = glideTo(view, to, screen)
     target.current = to
-    setWay(next)
     let start: number | undefined
     const step = (time: number) => {
       start ??= time
       const done = time - start >= next.duration
-      setNow(next.at(time - start))
+      setNow({ view: next.at(time - start), way: next })
       if (done) target.current = null
       else frame.current = requestAnimationFrame(step)
     }
@@ -130,8 +130,14 @@ export function useViewport(drawing: Drawing) {
   }
 
   const fit = () => fitView && glideThere(fitView)
-  const zoomBy = (factor: number) =>
-    setView((v) => v && zoomAt(v, { x: screen.width / 2, y: screen.height / 2 }, factor, limits))
+  /** From where a glide is going, so a button pressed on the way does not stop it halfway. */
+  const zoom = (factorOf: (from: View) => number) => {
+    const from = target.current ?? view
+    if (from) setView(zoomAt(from, { x: screen.width / 2, y: screen.height / 2 }, factorOf(from), limits))
+  }
+  const zoomBy = (factor: number) => zoom(() => factor)
+  /** 1 is the whole drawing. */
+  const zoomTo = (scale: number) => fitView && zoom((from) => (fitView.k * scale) / from.k)
   const show = (box: Box, pad: number, closest: number) => {
     const rect = boxToSheet(drawing, box)
     const k = Math.min(fitRect(rect, screen, pad).k, closest)
@@ -147,5 +153,5 @@ export function useViewport(drawing: Drawing) {
   const zoomInto = (box: Box) => show(box, 0, limits[1])
   const percent = view && fitView ? Math.round((view.k / fitView.k) * 100) : 100
 
-  return { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, focus, zoomInto, previous }
+  return { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, zoomInto, previous }
 }

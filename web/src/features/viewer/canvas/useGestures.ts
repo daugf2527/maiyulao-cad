@@ -60,7 +60,11 @@ export function useGestures(options: Options) {
     if (event.button === WHEEL_BUTTON) {
       const again = event.timeStamp - lastWheelClick.current < DOUBLE_CLICK_MS
       lastWheelClick.current = again ? 0 : event.timeStamp
-      if (again) onFit()
+      if (again) {
+        // Not a press to drag with, or a hand that shakes a little would stop it.
+        onFit()
+        return
+      }
     }
     event.currentTarget.setPointerCapture(event.pointerId)
     const at = pointOf(event)

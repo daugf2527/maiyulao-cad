@@ -1,11 +1,9 @@
 import { useLayoutEffect, useRef } from 'react'
-import { around, type Glide } from './glide'
+import type { Glide } from './glide'
 import type { Size, View } from './view'
 
 const HEAVY = 6000
 const REST_MS = 140
-/** A picture that is shown this much bigger than it was painted starts to look soft. */
-const SOFT = 1.35
 
 function show(svg: SVGSVGElement, screen: Size, { x, y, k }: View) {
   // A fixed size, so a panel that opens moves the finished picture and does not stretch it.
@@ -19,7 +17,7 @@ export function usePaint(options: {
   svg: SVGSVGElement
   elements: number
   view: View | null
-  /** The last glide to another place. */
+  /** The glide that the view is on. */
   way?: Glide
   screen: Size
   hidden: ReadonlySet<string>
@@ -27,7 +25,6 @@ export function usePaint(options: {
   const { svg, elements, view, way, screen, hidden } = options
   const hostRef = useRef<HTMLDivElement>(null)
   const painted = useRef<View | null>(null)
-  const lastWay = useRef<Glide>(undefined)
 
   useLayoutEffect(() => {
     painted.current = null
@@ -50,29 +47,21 @@ export function usePaint(options: {
       host.style.willChange = ''
       painted.current = view
     }
-    // A big drawing goes to another place as one picture, so everything on the way must be in it before it starts.
-    const starts = way !== lastWay.current
-    lastWay.current = way
-    if (way && elements >= HEAVY && painted.current) {
-      if (view === way.to) {
-        paint()
-        return
-      }
-      // Closer by, less is left to pass, so a new picture of only that is sharp again.
-      const left = starts ? way.wide : around(view, way.to, screen)
-      if (starts || (host.style.willChange && left.k > painted.current.k * SOFT)) {
-        show(svg, screen, left)
-        host.style.willChange = 'transform'
-        painted.current = left
-      }
-    }
-    const base = painted.current
-    if (elements < HEAVY || !base) {
+    if (elements < HEAVY || !painted.current || view === way?.to) {
       paint()
       return
     }
+    const next = way?.pictureFor(view, painted.current)
+    if (next) {
+      show(svg, screen, next)
+      painted.current = next
+    }
+    if (way) host.style.willChange = 'transform'
+    const base = painted.current
     const scale = view.k / base.k
     host.style.transform = `translate(${(base.x - view.x) * view.k}px, ${(base.y - view.y) * view.k}px) scale(${scale})`
+    // A slow moment on the way is not the end of it.
+    if (way) return
     const timer = setTimeout(paint, REST_MS)
     return () => clearTimeout(timer)
   }, [view, way, svg, screen, elements])
