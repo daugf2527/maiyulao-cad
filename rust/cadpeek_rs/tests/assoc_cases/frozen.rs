@@ -237,3 +237,86 @@ fn driven_chain_rejects_stale_parameters_and_clamped_feet_atomically() {
     assert!(err.contains("interior DIMASSOC chain parameter"), "{err}");
     assert!(!out.exists());
 }
+
+#[test]
+fn extended_snap_requires_adjacent_ordinate_and_both_stored_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, t, stale) in [
+        ("valid", 1_f64.next_up(), false),
+        ("far", 1.5, false),
+        ("bad", 1_f64.next_up(), true),
+    ] {
+        let (mut doc, _, hatch) = rectangle();
+        let Some(EntityType::Hatch(fill)) = doc.get_entity(hatch) else {
+            panic!()
+        };
+        let upper = fill.paths[0].boundary_handles[1];
+        let driver = fill.paths[0].boundary_handles[0];
+        let [target, main] = [0., 80.].map(|x| {
+            doc.add_entity(EntityType::Line(Line::from_coords(x, 18., 0., x, 50., 0.)))
+                .unwrap()
+        });
+        let y = 18. + t * 32.;
+        let mut dim = acadrust::entities::DimensionLinear::horizontal(
+            Vector3::new(80., y, 0.),
+            Vector3::new(0., y, 0.),
+        );
+        dim.set_offset(10.);
+        dim.base.definition_point = dim.definition_point;
+        dim.base.actual_measurement = 80.;
+        let h = doc
+            .add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+            .unwrap();
+        doc.build_dimension_block(h).unwrap();
+        let id = doc
+            .associate_dimension_point(h, 1, target, DimensionOsnap::End)
+            .unwrap();
+        for support in [main, upper, h] {
+            doc.get_entity_mut(support)
+                .unwrap()
+                .common_mut()
+                .reactors
+                .push(id);
+        }
+        let Some(ObjectType::Associative(obj)) = doc.objects.get_mut(&id) else {
+            panic!()
+        };
+        let AssociativeData::DimensionAssociation(data) = &mut obj.data else {
+            panic!()
+        };
+        let slot = &mut data.references[1];
+        let foot = &mut slot[0];
+        foot.osnap_type = 8;
+        foot.osnap_distance = t;
+        foot.osnap_point = Vector3::ZERO;
+        foot.has_last_point_reference = true;
+        let mut prev = foot.clone();
+        prev.osnap_type = 11;
+        prev.xrefs = vec![main];
+        prev.intersection_objects = vec![upper];
+        prev.intersection_subent_type = 2;
+        prev.has_last_point_reference = false;
+        if stale {
+            prev.osnap_distance = 1.5;
+        }
+        slot.push(prev);
+        let src = dir.path().join(format!("{name}.dwg"));
+        let dst = dir.path().join(format!("{name}-out.dwg"));
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let mut op = move_line(driver, [5., 0.]);
+        op["on_association"] = json!("reconnect");
+        let result = edit(&src, &dst, json!([op]));
+        if name == "valid" {
+            assert_eq!(result.unwrap()["readback_verified"], true);
+            let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+            let after = DwgReader::from_file(&dst).unwrap().read().unwrap();
+            assert_eq!(before.objects.get(&id), after.objects.get(&id));
+            assert_eq!(before.get_entity(h), after.get_entity(h));
+        } else {
+            assert!(result
+                .unwrap_err()
+                .contains("unverified extended DIMASSOC witnesses"));
+            assert!(!dst.exists());
+        }
+    }
+}
