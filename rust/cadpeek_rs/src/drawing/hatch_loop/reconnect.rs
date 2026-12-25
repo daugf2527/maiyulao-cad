@@ -147,7 +147,7 @@ pub(in crate::drawing) fn verify_reconnected(
         let mut found = false;
         for path in &fill.paths {
             if path.boundary_handles.contains(&target) {
-                resolve(doc, path, &segments(path)?, target)?;
+                resolve(doc, path, &segments(path)?, false)?;
                 found = true;
             }
         }
@@ -161,12 +161,12 @@ fn resolve(
     doc: &CadDocument,
     path: &BoundaryPath,
     edges: &[Line],
-    target: Handle,
+    stationary: bool,
 ) -> Result<(Vec<Handle>, bool), CadError> {
     match ordered(doc, path, edges, None) {
         Ok(handles) => Ok((handles, false)),
         Err(_) if path.is_polyline() => {
-            Ok((super::clipped::resolve(doc, path, edges, target)?, true))
+            Ok((super::clipped::resolve(doc, path, edges, stationary)?, true))
         }
         Err(e) => Err(e),
     }
@@ -201,7 +201,7 @@ fn solve(
             "inconsistent support count across one or multiple HATCH paths",
         ));
     }
-    let (handles, clipped) = resolve(doc, path, &edges, target)?;
+    let (handles, clipped) = resolve(doc, path, &edges, false)?;
     let i = handles
         .iter()
         .position(|&h| h == target)
@@ -222,25 +222,67 @@ fn solve(
             Ok(edges[j])
         }
     };
-    let [a, b] = corners(
-        support(i)?,
-        straight(support(prev)?),
-        straight(support(next)?),
-        delta,
-    )?;
+    let wall = support(i)?;
+    let sides = [support(prev)?, support(next)?];
+    let mut corners = corners(wall, straight(sides[0]), straight(sides[1]), delta)?;
+    if clipped {
+        preserve_offsets(wall, edges[i], sides, delta, &mut corners)?;
+    }
     Ok(Proposal {
         edges,
         handles,
         clipped,
         indices: [i, prev, next],
-        corners: [a, b],
+        corners,
     })
+}
+
+// Two paths can encode the same cut with different last bits. If the
+// translation runs along the side, transport each existing interior pick
+// without snapping it to a freshly computed intersection. This preserves
+// the order of cuts and which endpoints touch on the two stored rings.
+fn preserve_offsets(
+    wall: Line,
+    edge: Line,
+    sides: [Line; 2],
+    delta: [f64; 2],
+    corners: &mut [Point; 2],
+) -> Result<(), CadError> {
+    use super::polyline::on_segment;
+    let offset = Vec2::new(delta[0], delta[1]);
+    let moved = Line::new(shifted(wall.p0, offset)?, shifted(wall.p1, offset)?);
+    for ((q, side), p) in corners.iter_mut().zip(sides).zip([edge.p0, edge.p1]) {
+        let axis = side.p1 - side.p0;
+        if RobustKernel::orient2d([0., 0.].into(), [axis.x, axis.y].into(), delta.into())
+            != Orientation::Collinear
+            || p == side.p0
+            || p == side.p1
+        {
+            continue;
+        }
+        let translated = shifted(p, offset)?;
+        let orientation = |point| {
+            RobustKernel::orient2d(
+                geometry::coords(wall.p0).into(),
+                geometry::coords(wall.p1).into(),
+                geometry::coords(point).into(),
+            )
+        };
+        if on_segment(side, translated)
+            && on_segment(moved, translated)
+            && orientation(translated) == orientation(*q)
+            && super::identity::adjacent(*q, translated)
+        {
+            *q = translated;
+        }
+    }
+    Ok(())
 }
 
 // The common rounding box is a subset of the first corner's box.
 // Try unchanged components first, then the adjacent representable values.
 // All points are rechecked against the original supports.
-fn rounding_box(p: Point) -> impl Iterator<Item = Point> {
+pub(super) fn rounding_box(p: Point) -> impl Iterator<Item = Point> {
     let values = |a: f64| [a, a.next_down(), a.next_up()];
     values(p.x)
         .into_iter()
@@ -352,7 +394,15 @@ fn finish(doc: &CadDocument, proposal: Proposal, seeds: &[Vector2]) -> Result<Pl
 fn driver(source: Line, plans: &BTreeMap<usize, Plan>, delta: [f64; 2]) -> Result<Line, CadError> {
     let mut cuts = Vec::new();
     let axis = source.p1 - source.p0;
-    let project = |p: Point| (p - source.p0).dot(axis);
+    // Compare directly on the dominant component, as for interval
+    // overlap. Subtracting a distant origin can collapse adjacent cuts.
+    let project = |p: Point| {
+        if axis.x.abs() >= axis.y.abs() {
+            p.x * axis.x.signum()
+        } else {
+            p.y * axis.y.signum()
+        }
+    };
     for plan in plans.values() {
         let (old, new) = plan.interval;
         for (p, q) in [(old.p0, new.p0), (old.p1, new.p1)] {
@@ -436,7 +486,7 @@ fn check_regions(
                 return Err(invalid("changed neighbour drives another HATCH path"));
             }
             let ring = segments(path)?;
-            ordered(doc, path, &ring, None)?;
+            resolve(doc, path, &ring, true)?;
             let first = *ring.first().ok_or_else(|| invalid("empty sibling loop"))?;
             let island = region(&ring, first)?;
             for plan in plans.values() {

@@ -723,3 +723,157 @@ fn sloped_shared_corner_has_a_common_representable_position_in_either_order() {
         assert_eq!(wall.start, Vector3::new(4., 1.5, 0.));
     }
 }
+
+#[test]
+fn clipped_reconnect_requires_a_common_corner_and_preserves_the_overhanging_sibling() {
+    let y = 50_f64;
+    for (end, accept) in [(y.next_down(), true), (y.next_down().next_down(), false)] {
+        let points = [
+            (0., 0.),
+            (100., 0.),
+            (100., y),
+            (75., y.next_up()),
+            (75., 35.),
+            (0., 35.),
+        ];
+        let (mut doc, ids, owner) = linked(&points, true);
+        // The stored corner and the finite vertical support must both
+        // admit the intersection (75, y) on the longer horizontal LINE.
+        let Some(EntityType::Line(top)) = doc.get_entity_mut(ids[2]) else {
+            panic!()
+        };
+        top.start = Vector3::new(65., y, 0.);
+        let Some(EntityType::Line(vertical)) = doc.get_entity_mut(ids[3]) else {
+            panic!()
+        };
+        vertical.end.y = end;
+        let Some(EntityType::Line(driver)) = doc.get_entity_mut(ids[0]) else {
+            panic!()
+        };
+        driver.start.x = 120.;
+        let mut sibling = BoundaryPath::external();
+        let far = [(200., 0.), (250., 0.), (250., y), (200., y)];
+        for (&(x, y), &(u, v)) in far.iter().zip(far.iter().cycle().skip(1)) {
+            let mut line = Line::from_coords(x, y, 0., u, v, 0.);
+            line.start.x -= u - x;
+            line.start.y -= v - y;
+            line.common.reactors.push(owner);
+            sibling
+                .boundary_handles
+                .push(doc.add_entity(EntityType::Line(line)).unwrap());
+        }
+        sibling.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            far.map(|(x, y)| Vector2::new(x, y)).to_vec(),
+            true,
+        )));
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+            panic!()
+        };
+        fill.paths.push(sibling);
+        fill.seed_points.push(Vector2::new(225., 20.));
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in.dwg");
+        let out = dir.path().join("out.dwg");
+        let back = dir.path().join("back.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        let result = edit(&src, &out, request(ids[0], [0., 5.]));
+        if !accept {
+            assert!(result.is_err());
+            assert!(!out.exists());
+            continue;
+        }
+        result.unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::Hatch(original)) = before.get_entity(owner) else {
+            panic!()
+        };
+        let Some(EntityType::Hatch(updated)) = saved.get_entity(owner) else {
+            panic!()
+        };
+        assert_eq!(updated.paths.len(), 2);
+        assert_eq!(updated.paths[1], original.paths[1]);
+        assert_eq!(updated.seed_points, original.seed_points);
+        let [BoundaryEdge::Polyline(poly)] = updated.paths[0].edges.as_slice() else {
+            panic!()
+        };
+        assert_eq!(poly.vertices[0], Vector3::new(0., 5., 0.));
+        assert_eq!(poly.vertices[1], Vector3::new(100., 5., 0.));
+        assert_eq!(poly.vertices[3], Vector3::new(75., y.next_up(), 0.));
+        for &h in original.paths[1].boundary_handles.iter().chain(&ids[2..5]) {
+            assert_eq!(saved.get_entity(h), before.get_entity(h));
+        }
+        edit(&out, &back, request(ids[0], [0., -5.])).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        for entity in before.entities() {
+            assert_eq!(restored.get_entity(entity.common().handle), Some(entity));
+        }
+    }
+}
+
+#[test]
+fn shared_interior_picks_preserve_distinct_cuts_in_both_orders() {
+    for swap in [false, true] {
+        let y = 50_f64;
+        let (mut doc, ids, owner) = linked(
+            &[(0., 0.), (100., 0.), (100., y.next_down()), (0., y)],
+            true,
+        );
+        for (index, a, b) in [
+            (0, (0., 0.), (200., 0.)),
+            (1, (100., -20.), (100., 70.)),
+            (2, (0., y), (200., y)),
+        ] {
+            let Some(EntityType::Line(l)) = doc.get_entity_mut(ids[index]) else {
+                panic!()
+            };
+            l.start = Vector3::new(a.0, a.1, 0.);
+            l.end = Vector3::new(b.0, b.1, 0.);
+        }
+        let mut far = Line::from_coords(200., 0., 0., 200., y, 0.);
+        far.common.reactors.push(owner);
+        let right = doc.add_entity(EntityType::Line(far)).unwrap();
+        let mut second = BoundaryPath::external();
+        second.boundary_handles = vec![right, ids[0], ids[2], ids[1]];
+        second.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            [(100., 0.), (200., 0.), (200., y), (100., y)]
+                .map(|(x, y)| Vector2::new(x, y))
+                .to_vec(),
+            true,
+        )));
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+            panic!()
+        };
+        fill.paths.push(second);
+        fill.seed_points.push(Vector2::new(150., 20.));
+        if swap {
+            fill.paths.reverse();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in.dwg");
+        let out = dir.path().join("out.dwg");
+        let back = dir.path().join("back.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        edit(&src, &out, request(ids[1], [0.5, 0.])).unwrap();
+        let next = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::Hatch(fill)) = next.get_entity(owner) else {
+            panic!()
+        };
+        for (path, top) in fill.paths.iter().zip(if swap {
+            [y, y.next_down()]
+        } else {
+            [y.next_down(), y]
+        }) {
+            let [BoundaryEdge::Polyline(poly)] = path.edges.as_slice() else {
+                panic!()
+            };
+            assert!(poly.vertices.contains(&Vector3::new(100.5, top, 0.)));
+        }
+        edit(&out, &back, request(ids[1], [-0.5, 0.])).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        for entity in before.entities() {
+            assert_eq!(restored.get_entity(entity.common().handle), Some(entity));
+        }
+    }
+}

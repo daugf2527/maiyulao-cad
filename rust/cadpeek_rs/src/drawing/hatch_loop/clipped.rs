@@ -69,12 +69,9 @@ pub(super) fn resolve(
     doc: &CadDocument,
     path: &BoundaryPath,
     edges: &[Line],
-    target: Handle,
+    stationary: bool,
 ) -> Result<Vec<Handle>, CadError> {
-    if !path.is_polyline()
-        || !path.boundary_handles.contains(&target)
-        || edges.len() != path.boundary_handles.len()
-    {
+    if !path.is_polyline() || edges.len() != path.boundary_handles.len() {
         return Err(invalid());
     }
     identity::unique(path)?;
@@ -85,18 +82,49 @@ pub(super) fn resolve(
         .map(|&h| Ok((h, support(doc, h)?)))
         .collect::<Result<Vec<_>, CadError>>()?;
     let mut used = BTreeSet::new();
-    let mut ids = Vec::new();
-    for edge in edges {
+    let mut matched = Vec::new();
+    // The saved HATCH vertex and a LINE end can each be independently
+    // rounded. This is only a candidate filter. Both adjacent supports
+    // must subsequently agree on one finite corner.
+    let candidate = |l: Line, p: Point| {
+        covers(l, p)
+            || super::reconnect::rounding_box(p).any(|q| {
+                (stationary || identity::adjacent(q, l.p0) || identity::adjacent(q, l.p1))
+                    && covers(l, q)
+            })
+    };
+    for (index, edge) in edges.iter().enumerate() {
         let mut hits = lines
             .iter()
-            .filter(|(_, l)| covers(*l, edge.p0) && covers(*l, edge.p1));
-        let &(h, _) = hits.next().ok_or_else(invalid)?;
+            .filter(|(_, l)| candidate(*l, edge.p0) && candidate(*l, edge.p1));
+        let &(h, line) = hits.next().ok_or_else(|| {
+            CadError::invalid_args(format!(
+                "no finite LINE support for picked HATCH edge {index} ({:?} to {:?})",
+                edge.p0, edge.p1
+            ))
+        })?;
         if hits.next().is_some() || !used.insert(h) {
-            return Err(invalid());
+            return Err(CadError::invalid_args(
+                "ambiguous or repeated picked HATCH support",
+            ));
         }
-        ids.push(h);
+        matched.push((h, line));
     }
-    Ok(ids)
+    for ((&(_, a), &(_, b)), edge) in super::lines::pairs(&matched).zip(edges) {
+        let p = edge.p1;
+        if covers(a, p) && covers(b, p) {
+            continue;
+        }
+        let corner = geometry::corner(a, b)?;
+        if !super::reconnect::rounding_box(p)
+            .any(|q| identity::adjacent(corner, q) && covers(a, q) && covers(b, q))
+        {
+            return Err(CadError::invalid_args(format!(
+                "no common finite LINE support at picked HATCH corner {p:?}"
+            )));
+        }
+    }
+    Ok(matched.into_iter().map(|(h, _)| h).collect())
 }
 
 pub(super) fn neighbour(source: Line, old: Line, new: Line) -> Result<Option<Line>, CadError> {
