@@ -14,8 +14,8 @@ use crate::domains::tarch_legacy::{
     read_t8_wall, read_t8_xor_wall, read_tdb_empty_markers, read_tag06_tdb_wall,
 };
 use crate::domains::tarch_legacy_mleader::{
-    LEGACY_TAG_06, LEGACY_TAG_08, LEGACY_TAG_T5, LEGACY_TAG_T6, LEGACY_TAG_T8,
-    MAX_ABS_SITE_COORD, SLOT_EMPTY, SLOT_PROPS,
+    open_after_scale, LEGACY_TAG_06, LEGACY_TAG_08, LEGACY_TAG_T5, LEGACY_TAG_T6, LEGACY_TAG_T8,
+    MAX_ABS_SITE_COORD, SLOT_EMPTY, SLOT_PROPS, T6_BRANCH_OMIT_DATUM,
 };
 use crate::domains::tarch_legacy_symb::{empty_tarch_entity, read_gb18030_optional_tv, read_raw_2d};
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
@@ -146,12 +146,66 @@ fn read_eq_shared_body(
     Some((label, p0, p1))
 }
 
+const AC1027_RECTSTAIR_HDR9: [u8; 9] = [0x04, 0x05, 0x07, 0x02, 0x40, 0x00, 0x30, 0xc0, 0x81];
+
+fn decode_ac1027_equipment(
+    dxf_name: &str,
+    raw: &[u8],
+    ps: i64,
+) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if tag != LEGACY_TAG_06
+        || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+        || r.read_bits(8)? != SLOT_EMPTY
+    {
+        return None;
+    }
+    let [b0, b1, b2] = read_bytes_fixed::<3>(&mut r)?;
+    if b0 != 0x04 || b1 != 0x04 {
+        return None;
+    }
+    let skip_bits = match b2 {
+        0x00 => 6,
+        0x04 | 0x08 => 38,
+        _ => return None,
+    };
+    let _ = r.read_bits(skip_bits)?;
+    let p0 = read_bd3_bounded(&mut r)?;
+    let p1 = read_bd3_bounded(&mut r)?;
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Equipment, "tch_ac1027_tag06_equipment");
+    dec.center = Some([p0[0], p0[1]]);
+    dec.start = Some([p0[0], p0[1]]);
+    dec.end = Some([p1[0], p1[1]]);
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    dec.properties.insert("p0_z".to_string(), Some(format!("{:.3}", p0[2])));
+    dec.properties
+        .insert("p1_semantics".to_string(), Some("unverified".to_string()));
+    Some(dec)
+}
+
+fn ac1027_rectstair_geom_pos(raw: &[u8], ps: i64) -> Option<i64> {
+    let (mut r, tag, _scale) = open_after_scale(raw, ps)?;
+    if tag != LEGACY_TAG_06
+        || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+        || r.read_bits(8)? != 0x10
+        || read_bytes_fixed::<9>(&mut r)? != AC1027_RECTSTAIR_HDR9
+        || r.read_bits(2)? != 0b01
+    {
+        return None;
+    }
+    Some(r.position)
+}
+
 fn decode_equipment(
     dxf_name: &str,
     raw: &[u8],
     ps: i64,
     ver: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
+    if ver == DxfVersion::AC1027 {
+        return decode_ac1027_equipment(dxf_name, raw, ps);
+    }
     if ps < 0 {
         return None;
     }
@@ -408,41 +462,45 @@ fn decode_rectstair(
     ps: i64,
     ver: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
-    if !matches!(ver, DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021) || ps < 0 {
-        return None;
-    }
-    let tag = TchBitReader::new(raw, ps).read_bits(8)?;
-    let is_ac1021 = ver == DxfVersion::AC1021;
-    let geom_pos = match (ver, tag) {
-        (DxfVersion::AC1015, LEGACY_TAG_T8) => ps.checked_add(110)?,
-        (DxfVersion::AC1018, LEGACY_TAG_T5) => ps.checked_add(90)?,
-        (DxfVersion::AC1018, LEGACY_TAG_T6) => ps.checked_add(92)?,
-        (_, LEGACY_TAG_T8) | (DxfVersion::AC1018, LEGACY_TAG_06) => {
-            let mut r = TchBitReader::new(raw, ps.checked_add(80)?);
-            let _b80 = r.read_bits(8)?;
-            let b88 = r.read_bits(8)?;
-            if tag == LEGACY_TAG_06 && b88 == 0x19 {
-                if r.read_bits(8)? != TDB_BEGIN_Z.len() as u64 {
+    let geom_pos = if ver == DxfVersion::AC1027 {
+        ac1027_rectstair_geom_pos(raw, ps)?
+    } else {
+        if !matches!(ver, DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021) || ps < 0 {
+            return None;
+        }
+        let tag = TchBitReader::new(raw, ps).read_bits(8)?;
+        let is_ac1021 = ver == DxfVersion::AC1021;
+        match (ver, tag) {
+            (DxfVersion::AC1015, LEGACY_TAG_T8) => ps.checked_add(110)?,
+            (DxfVersion::AC1018, LEGACY_TAG_T5) => ps.checked_add(90)?,
+            (DxfVersion::AC1018, LEGACY_TAG_T6) => ps.checked_add(92)?,
+            (_, LEGACY_TAG_T8) | (DxfVersion::AC1018, LEGACY_TAG_06) => {
+                let mut r = TchBitReader::new(raw, ps.checked_add(80)?);
+                let _b80 = r.read_bits(8)?;
+                let b88 = r.read_bits(8)?;
+                if tag == LEGACY_TAG_06 && b88 == 0x19 {
+                    if r.read_bits(8)? != TDB_BEGIN_Z.len() as u64 {
+                        return None;
+                    }
+                    skip_rectstair_tdb(&mut r)?;
+                    let _sent = r.read_bits(16)?;
+                    r.position
+                } else if (b88 & 0x0c) == 0x08 {
+                    ps.checked_add(110)?
+                } else if (b88 & 0x0c) == 0x04 {
+                    skip_rectstair_props(&mut r, is_ac1021)?;
+                    if tag == LEGACY_TAG_06 {
+                        let _pad10 = r.read_bits(10)?;
+                        skip_rectstair_tdb(&mut r)?;
+                    }
+                    let _sent = r.read_bits(16)?;
+                    r.position
+                } else {
                     return None;
                 }
-                skip_rectstair_tdb(&mut r)?;
-                let _sent = r.read_bits(16)?;
-                r.position
-            } else if (b88 & 0x0c) == 0x08 {
-                ps.checked_add(110)?
-            } else if (b88 & 0x0c) == 0x04 {
-                skip_rectstair_props(&mut r, is_ac1021)?;
-                if tag == LEGACY_TAG_06 {
-                    let _pad10 = r.read_bits(10)?;
-                    skip_rectstair_tdb(&mut r)?;
-                }
-                let _sent = r.read_bits(16)?;
-                r.position
-            } else {
-                return None;
             }
+            _ => return None,
         }
-        _ => return None,
     };
     let mut r = TchBitReader::new(raw, geom_pos);
     let origin = read_bd3_bounded(&mut r)?;
@@ -451,7 +509,12 @@ fn decode_rectstair(
     let tread_w = read_bd_strict(&mut r)?;
     let flight_w = read_bd_strict(&mut r)?;
     let landing_w = read_bd_strict(&mut r)?;
-    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_legacy_rectstair");
+    let src = if ver == DxfVersion::AC1027 {
+        "tch_ac1027_tag06_rectstair"
+    } else {
+        "tch_legacy_rectstair"
+    };
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, src);
     dec.center = Some([origin[0], origin[1]]);
     dec.start = Some([origin[0], origin[1]]);
     dec.rotation_deg = Some(rot_rad.to_degrees());
@@ -928,5 +991,79 @@ mod tests {
         assert_eq!(pt.label.as_deref(), Some("J"));
         assert_eq!(pt.height, Some(350.0));
         assert_eq!(pt.object_scale, Some(100.0));
+    }
+
+    #[test]
+    fn decodes_ac1027_equipment_and_rectstair_with_guards() {
+        let ps = 8i64;
+        // AC1027 TCH_EQUIPMENT b2=0x00 (6-bit skip) and b2=0x04 (38-bit skip).
+        let build_eq27 = |b2: u8, skip: usize, p0: [f64; 3], p1: [f64; 3]| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_06 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_u8(SLOT_EMPTY as u8);
+            w.push_u8(0x04);
+            w.push_u8(0x04);
+            w.push_u8(b2);
+            w.push_zeros(skip);
+            w.push_bd3(p0);
+            w.push_bd3(p1);
+            w.into_bytes()
+        };
+        let eq0 = decode_legacy_eq_or_arch(
+            "TCH_EQUIPMENT",
+            &build_eq27(0x00, 6, [3_378_030.74, -603_591.57, 0.0], [3_378_030.74, -603_591.57, 0.0]),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .expect("ac1027 eq b2=0x00");
+        assert_eq!(eq0.decoded_from, "tch_ac1027_tag06_equipment");
+        assert_eq!(eq0.center, Some([3_378_030.74, -603_591.57]));
+        let eq4 = decode_legacy_eq_or_arch(
+            "TCH_EQUIPMENT",
+            &build_eq27(0x04, 38, [3_371_515.59, -601_281.60, 0.0], [-1.0, 0.0, 0.0]),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .expect("ac1027 eq b2=0x04");
+        assert_eq!(eq4.end, Some([-1.0, 0.0]));
+        assert!(decode_legacy_eq_or_arch(
+            "TCH_EQUIPMENT",
+            &build_eq27(0xff, 38, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .is_none());
+
+        // AC1027 TCH_RECTSTAIR (tag=0x06, slot=0x10, 9-byte header + fl2=0b01).
+        let build_rs27 = |fl2: u64| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_06 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_u8(0x10);
+            for b in AC1027_RECTSTAIR_HDR9 {
+                w.push_u8(b);
+            }
+            w.push_bits(fl2, 2);
+            w.push_bd3([3_451_965.59, -843_232.04, 0.0]);
+            w.push_bit_double(std::f64::consts::PI);
+            w.push_bit_double(161.11);
+            w.push_bit_double(260.0);
+            w.push_bit_double(1_200.0);
+            w.push_bit_double(1_270.0);
+            w.into_bytes()
+        };
+        let rs = decode_legacy_eq_or_arch("TCH_RECTSTAIR", &build_rs27(0b01), ps, DxfVersion::AC1027)
+            .expect("ac1027 rectstair");
+        assert_eq!(rs.decoded_from, "tch_ac1027_tag06_rectstair");
+        assert_eq!(rs.width, Some(1_200.0));
+        assert_eq!(rs.properties.get("riser_h").and_then(|v| v.as_deref()), Some("161.11"));
+        assert_eq!(rs.properties.get("tread_w").and_then(|v| v.as_deref()), Some("260.00"));
+        assert_eq!(rs.properties.get("landing_w").and_then(|v| v.as_deref()), Some("1270.00"));
+        assert!(decode_legacy_eq_or_arch("TCH_RECTSTAIR", &build_rs27(0b00), ps, DxfVersion::AC1027).is_none());
     }
 }
