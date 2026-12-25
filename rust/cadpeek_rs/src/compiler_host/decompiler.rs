@@ -716,8 +716,69 @@ pub(super) fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &st
         .collect()
 }
 
-fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, include_code: bool) -> (Vec<Value>, HashMap<String, String>) {
+/// Returns the `d.linetype(...)` call that recreates a layer's linetype, or
+/// `None` when `cad.Drawing` cannot rebuild it (shape/text elements, a name it
+/// rejects, or a pattern outside 1..12 plain lengths).
+fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
+    let lt = doc.line_types.get(name)?;
+    let name_ok = !lt.name.is_empty()
+        && lt.name.trim() == lt.name
+        && lt.name.encode_utf16().count() <= 255
+        && !lt.name.contains(is_forbidden_cad_char);
+    let pattern_ok = (1..=12).contains(&lt.elements.len())
+        && lt.elements.iter().all(|e| e.complex.is_none() && e.length.is_finite())
+        && lt.elements.iter().any(|e| e.length != 0.);
+    if !name_ok || !pattern_ok || lt.description.chars().any(char::is_control) {
+        return None;
+    }
+    let pattern: Vec<String> = lt.elements.iter().map(|e| fmt_num(e.length)).collect();
+    let desc = if lt.description.is_empty() {
+        String::new()
+    } else {
+        format!(", {{ description: {} }}", js_str(&lt.description))
+    };
+    Some(format!("d.linetype({}, [{}]{desc});", js_str(&lt.name), pattern.join(", ")))
+}
+
+/// Layer linetype option for `d.layer(...)`. Continuous (the default) needs no
+/// option; a custom linetype is defined once in `defs`. A linetype that cannot
+/// be rebuilt is left out and counted in `lost`.
+pub(super) fn layer_linetype_opt(doc: &CadDocument, name: &str, defs: &mut Vec<(String, String)>, lost: &mut usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || ["continuous", "bylayer", "byblock"].iter().any(|s| trimmed.eq_ignore_ascii_case(s)) {
+        return String::new();
+    }
+    let key = trimmed.to_ascii_uppercase();
+    if let Some((_, def)) = defs.iter().find(|(k, _)| *k == key) {
+        return if def.is_empty() { lost_linetype(lost) } else { linetype_ref(doc, trimmed) };
+    }
+    match linetype_def_js(doc, trimmed) {
+        Some(def) => {
+            defs.push((key, def));
+            linetype_ref(doc, trimmed)
+        }
+        None => {
+            defs.push((key, String::new()));
+            lost_linetype(lost)
+        }
+    }
+}
+
+fn linetype_ref(doc: &CadDocument, name: &str) -> String {
+    let stored = doc.line_types.get(name).map_or(name, |lt| lt.name.as_str());
+    format!(", linetype: {}", js_str(stored))
+}
+
+fn lost_linetype(lost: &mut usize) -> String {
+    *lost += 1;
+    String::new()
+}
+
+fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, include_code: bool) -> (Vec<Value>, HashMap<String, String>, usize) {
     let mut layers_json = Vec::new();
+    let mut linetype_defs: Vec<(String, String)> = Vec::new();
+    let mut layer_code = String::new();
+    let mut lost_linetypes = 0usize;
     let mut layer_map: HashMap<String, String> = HashMap::new();
     let mut used_lower: HashSet<String> = HashSet::new();
     used_lower.insert("0".to_owned());
@@ -763,11 +824,17 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
                 acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
                 _ => String::new(),
             };
+            let linetype = layer_linetype_opt(doc, &ly.line_type, &mut linetype_defs, &mut lost_linetypes);
             let plot = if ly.is_plottable { "" } else { ", plot: false" };
-            let _ = writeln!(code, "d.layer({}, {{ color: {color}{weight}{plot} }});", js_str(&safe));
+            let _ = writeln!(layer_code, "d.layer({}, {{ color: {color}{weight}{linetype}{plot} }});", js_str(&safe));
         }
     }
-    (layers_json, layer_map)
+    // Linetypes must exist before the layers that use them.
+    for (_, def) in linetype_defs.iter().filter(|(_, def)| !def.is_empty()) {
+        let _ = writeln!(code, "{def}");
+    }
+    code.push_str(&layer_code);
+    (layers_json, layer_map, lost_linetypes)
 }
 
 fn emit_referenced_blocks(
@@ -1230,7 +1297,7 @@ pub(super) fn decompile_document_with_opts(
     if opts.include_code {
         let _ = writeln!(code, "const d = new cad.Drawing({{ units: {} }});", js_str(&code_units));
     }
-    let (layers_json, layer_map) = emit_layers(doc, scene, &mut code, opts.include_code);
+    let (layers_json, layer_map, lost_linetypes) = emit_layers(doc, scene, &mut code, opts.include_code);
     let visible_entities: Vec<&EntityType> = collect_layout_entities(doc, &scene.active_layout)
         .into_iter()
         .filter(|e| {
@@ -1247,6 +1314,9 @@ pub(super) fn decompile_document_with_opts(
         skipped_count: 0,
         emitted_count: 0,
     };
+    for _ in 0..lost_linetypes {
+        ctx.skip("LAYER_LINETYPE");
+    }
     let blocks_json = emit_referenced_blocks(
         doc,
         &visible_entities,
