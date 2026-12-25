@@ -182,6 +182,26 @@ pub(super) fn sanitize_single_line_text(raw: &str) -> Option<String> {
     Some(cleaned)
 }
 
+/// The text `d.mtext()` takes for a stored MTEXT value. `d.mtext()` escapes `\\`, `{` and `}` and
+/// writes a line break as `\P`, so those are turned back exactly. A value with any other MTEXT
+/// code (fonts, heights, colors, stacks) keeps its words and loses that formatting.
+pub(super) fn mtext_plain_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('P') => out.push('\n'),
+                Some(lit @ ('\\' | '{' | '}')) => out.push(lit),
+                _ => return cad_kernel::strip_mtext_codes(raw),
+            },
+            '{' | '}' => return cad_kernel::strip_mtext_codes(raw),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(super) fn sanitize_mtext_value(raw: &str) -> Option<String> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
     let cleaned: String = normalized
@@ -435,7 +455,7 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) ->
             if !x.is_finite() || !y.is_finite() || !m.height.is_finite() || m.height <= 0.0 {
                 return Err("MText(invalid)");
             }
-            let Some(clean) = sanitize_mtext_value(&m.value) else {
+            let Some(clean) = sanitize_mtext_value(&mtext_plain_text(&m.value)) else {
                 return Err("MText(invalid_value)");
             };
             let w = if m.rectangle_width.is_finite() && m.rectangle_width > 0.0 {
