@@ -15,7 +15,7 @@ use crate::domains::tarch::normalize_tarch_label_text;
 use crate::domains::tarch_binary::{
     decode_cipher, decode_cipher_0c13_keyed, find_string_stream, is_ciphertext,
     is_ciphertext_0c13_keyed, is_text_content, lookup_0c13_key, parse_properties, TchBitReader,
-    TchStringEntry,
+    TchStringEntry, T20_0C13_GUID,
 };
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use std::collections::BTreeMap;
@@ -55,6 +55,7 @@ const T20_0C13_OPENING_E0613_HDR34: u64 = 0x304e_0613;
 const T20_0C13_OPENING_D0172_HDR34: u64 = 0x304d_0172;
 const T20_0C13_ELEV_HDR34: u64 = 0x304d_0141;
 const T20_0C13_ELEV_ALT_HDR34: u64 = 0x304d_01a0;
+const T20_0C13_ELEV_E0413_HDR34: u64 = 0x304e_0413;
 const T20_0C13_COLUMN_HDR34: u64 = 0x304e_0913;
 const T20_0C13_EQUIP_HDR34: u64 = 0x304e_0101;
 const T20_0C13_RUPTURE_HDR34: u64 = 0x304e_0213;
@@ -64,6 +65,7 @@ const T20_0C13_MLEADER_ZERO_BD3_TAIL12: u64 = 0xaaa;
 const MAX_SHEET_DIM: usize = 512;
 const MAX_SHEET_CELLS: usize = 4096;
 const T20_0C13_ELEV_ALT_POS_OFFSET: i64 = 61;
+const T20_0C13_ELEV_E0413_POS_OFFSET: i64 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TchWall {
@@ -704,6 +706,7 @@ pub fn read_tch_elevation(
         let pos_off = match hdr34 {
             T20_0C13_ELEV_HDR34 => 78,
             T20_0C13_ELEV_ALT_HDR34 => T20_0C13_ELEV_ALT_POS_OFFSET,
+            T20_0C13_ELEV_E0413_HDR34 => T20_0C13_ELEV_E0413_POS_OFFSET,
             _ => return None,
         };
         read_inline_raw_position(payload, payload_start + pos_off)?
@@ -1507,7 +1510,8 @@ struct SheetStreamReader<'a> {
     raw: &'a [u8],
     reader: TchBitReader<'a>,
     end: i64,
-    key: (u32, u8),
+    outer_key: (u32, u8),
+    inner_key: (u32, u8),
 }
 
 impl<'a> SheetStreamReader<'a> {
@@ -1516,7 +1520,8 @@ impl<'a> SheetStreamReader<'a> {
             raw,
             reader: TchBitReader::new(raw, stream.0),
             end: stream.1,
-            key,
+            outer_key: key,
+            inner_key: key,
         }
     }
 
@@ -1527,13 +1532,13 @@ impl<'a> SheetStreamReader<'a> {
         self.reader.read_utf16_string_strict()
     }
 
-    fn read_num(&mut self) -> Option<f64> {
+    fn read_num_with(&mut self, key: (u32, u8)) -> Option<f64> {
         let raw = self.read_raw()?;
-        parse_0c13_number_keyed(&raw, self.key)
+        parse_0c13_number_keyed(&raw, key)
     }
 
-    fn read_int(&mut self) -> Option<i64> {
-        let v = self.read_num()?;
+    fn read_int_with(&mut self, key: (u32, u8)) -> Option<i64> {
+        let v = self.read_num_with(key)?;
         let r = v.round();
         if !v.is_finite() || (v - r).abs() > 1e-6 || r < i64::MIN as f64 || r > i64::MAX as f64 {
             return None;
@@ -1541,37 +1546,79 @@ impl<'a> SheetStreamReader<'a> {
         Some(r as i64)
     }
 
-    fn read_style(&mut self, fmt: i64) -> Option<f64> {
-        let (_b0, _b1, _wf, ht) = (self.read_int()?, self.read_int()?, self.read_num()?, self.read_num()?);
-        if fmt == 2 && self.read_int()? != 0 {
+    fn read_num(&mut self) -> Option<f64> {
+        self.read_num_with(self.inner_key)
+    }
+
+    fn read_int(&mut self) -> Option<i64> {
+        self.read_int_with(self.inner_key)
+    }
+
+    fn read_outer_num(&mut self) -> Option<f64> {
+        self.read_num_with(self.outer_key)
+    }
+
+    fn read_outer_int(&mut self) -> Option<i64> {
+        self.read_int_with(self.outer_key)
+    }
+
+    /// Some re-keyed `0x0c13` `TCH_SHEET` entities keep their outer frame fields
+    /// under `outer_key` while serializing the embedded table/style sub-object
+    /// under the default `T20_0C13_GUID` key. Probe only those two exact keys.
+    fn resolve_inner_key(&mut self) -> Option<()> {
+        let saved = self.reader.position;
+        let peek = self.read_raw()?;
+        self.reader.position = saved;
+        if parse_0c13_number_keyed(&peek, self.outer_key).is_some() {
+            self.inner_key = self.outer_key;
+            return Some(());
+        }
+        let default_key = lookup_0c13_key(T20_0C13_GUID)?;
+        if self.outer_key != default_key && parse_0c13_number_keyed(&peek, default_key).is_some() {
+            self.inner_key = default_key;
+            return Some(());
+        }
+        None
+    }
+
+    /// Unified `T20` `0x0c13` `TCH_SHEET` style serializer (`m0`, `mt`, column,
+    /// and cell styles): 7-bit mask (`0x01`/`0x02`/`0x08`/`0x10` int, `0x04` flag
+    /// with 0 payload fields, `0x20` width factor, `0x40` text height), always
+    /// followed by one trailing integer (`z` / `fb` / `c2`).
+    fn read_style_obj(&mut self) -> Option<(i64, Option<f64>, i64)> {
+        let mask = self.read_int()?;
+        if !(0..=0x7f).contains(&mask) {
             return None;
         }
-        Some(ht)
+        if (mask & 0x01) != 0 {
+            let _ = self.read_int()?;
+        }
+        if (mask & 0x02) != 0 {
+            let _ = self.read_int()?;
+        }
+        if (mask & 0x08) != 0 {
+            let _ = self.read_int()?;
+        }
+        if (mask & 0x10) != 0 {
+            let _ = self.read_int()?;
+        }
+        if (mask & 0x20) != 0 {
+            let _ = self.read_num()?;
+        }
+        let ht = if (mask & 0x40) != 0 {
+            Some(self.read_num()?).filter(|v| finite_pos(*v))
+        } else {
+            None
+        };
+        let tail = self.read_int()?;
+        Some((mask, ht, tail))
     }
 
     fn read_cell(&mut self) -> Option<(Option<String>, Option<f64>)> {
         if self.read_int()? != 0 {
             return None;
         }
-        let c1 = self.read_int()?;
-        if !(0..=0x3f).contains(&c1) {
-            return None;
-        }
-        if (c1 & 0x01) != 0 {
-            let _ = self.read_int()?;
-        }
-        if (c1 & 0x02) != 0 {
-            let _ = self.read_int()?;
-        }
-        let cell_ht = if (c1 & 0x20) != 0 {
-            Some(self.read_num()?).filter(|v| finite_pos(*v))
-        } else {
-            None
-        };
-        if (c1 & 0x10) != 0 {
-            let _ = self.read_int()?;
-        }
-        let _c2 = self.read_int()?;
+        let (_mask, cell_ht, _c2) = self.read_style_obj()?;
         let raw = self.read_raw()?;
         let clean = normalize_tarch_label_text(&raw).trim().to_string();
         Some(((!clean.is_empty()).then_some(clean), cell_ht))
@@ -1592,23 +1639,21 @@ impl<'a> SheetStreamReader<'a> {
 }
 
 fn read_0c13_sheet_dims(sr: &mut SheetStreamReader<'_>) -> Option<(Vec<f64>, Vec<f64>)> {
-    let n_cols = usize::try_from(sr.read_int()?).ok()?;
+    let n_cols = usize::try_from(sr.read_outer_int()?).ok()?;
     if !(1..=MAX_SHEET_DIM).contains(&n_cols) {
         return None;
     }
     let mut col_widths = Vec::with_capacity(n_cols);
     for _ in 0..n_cols {
-        if sr.read_int()? == 1 {
-            let _ = sr.read_int()?;
-        }
-        let (_fb, _x2, _x1) = (sr.read_int()?, sr.read_int()?, sr.read_int()?);
+        let _ = sr.read_style_obj()?;
+        let (_x2, _x1) = (sr.read_int()?, sr.read_int()?);
         let cw = sr.read_num()?;
         if !finite_nonneg(cw) {
             return None;
         }
         col_widths.push(cw);
     }
-    let n_rows = usize::try_from(sr.read_int()?).ok()?;
+    let n_rows = usize::try_from(sr.read_outer_int()?).ok()?;
     if !(1..=MAX_SHEET_DIM).contains(&n_rows) || n_rows.saturating_mul(n_cols) > MAX_SHEET_CELLS {
         return None;
     }
@@ -1636,7 +1681,7 @@ fn read_0c13_sheet_body(
     n_rows: usize,
     n_cols: usize,
 ) -> Option<(Vec<[usize; 4]>, Vec<Option<String>>, Vec<Option<f64>>, Vec<Option<String>>, Vec<(usize, usize, Option<f64>)>)> {
-    let n_merged = usize::try_from(sr.read_int()?).ok()?;
+    let n_merged = usize::try_from(sr.read_outer_int()?).ok()?;
     if n_merged > MAX_SHEET_DIM {
         return None;
     }
@@ -1697,11 +1742,11 @@ fn decode_0c13_sheet_full(
     };
     let mut sr = SheetStreamReader::new(raw, stream, key);
     let _guid = sr.read_raw()?;
-    let scale = sr.read_num()?;
+    let scale = sr.read_outer_num()?;
     if !finite_pos(scale) {
         return None;
     }
-    let (_ang, _flg) = (sr.read_num()?, sr.read_int()?);
+    let (_ang, _flg) = (sr.read_outer_num()?, sr.read_outer_int()?);
     if sr.read_raw()? != "TDBXDATAMAP_BLOCK_BEGIN_" {
         return None;
     }
@@ -1713,11 +1758,13 @@ fn decode_0c13_sheet_full(
     if !sr.read_raw()?.starts_with('{') {
         return None;
     }
-    let (_a0, _a1, _a2, fmt) = (sr.read_int()?, sr.read_int()?, sr.read_int()?, sr.read_int()?);
-    if !matches!(fmt, 1 | 2) {
+    let _a0 = sr.read_outer_int()?;
+    sr.resolve_inner_key()?;
+    let (m0, default_ht_opt, _z0) = sr.read_style_obj()?;
+    if m0 != 0x7f {
         return None;
     }
-    let default_ht = sr.read_style(fmt)?;
+    let default_ht = default_ht_opt.unwrap_or(0.0);
     for _ in 0..3 {
         let _ = (sr.read_int()?, sr.read_int()?, sr.read_num()?);
     }
@@ -1734,14 +1781,14 @@ fn decode_0c13_sheet_full(
         return None;
     }
     let dh = sr.read_num()?;
-    if sr.read_int()? != 2 || sr.read_int()? != 0 || sr.read_int()? != 127 {
+    if sr.read_int()? != 2 || sr.read_int()? != 0 {
         return None;
     }
-    let (t0, t1) = (sr.read_int()?, sr.read_int()?);
-    if !matches!(t0, 0 | 1) || !matches!(t1, 1..=3) {
+    let (mt, title_ht_opt, _zt) = sr.read_style_obj()?;
+    if mt != 0x7f {
         return None;
     }
-    let title_ht = sr.read_style(fmt)?;
+    let title_ht = title_ht_opt.unwrap_or(0.0);
     let raw_title = sr.read_raw()?;
     let title = {
         let clean = normalize_tarch_label_text(&raw_title).trim().to_string();
@@ -1758,7 +1805,12 @@ fn decode_0c13_sheet_full(
     if sr.remaining_count()? != 4 {
         return None;
     }
-    let (_dt, t_one, _t_zero, t_end) = (sr.read_num()?, sr.read_int()?, sr.read_num()?, sr.read_int()?);
+    let (_dt, t_one, _t_zero, t_end) = (
+        sr.read_outer_num()?,
+        sr.read_outer_int()?,
+        sr.read_outer_num()?,
+        sr.read_outer_int()?,
+    );
     if t_one != 1 || !matches!(t_end, 0 | 2) {
         return None;
     }
@@ -2819,5 +2871,155 @@ mod tests {
         no_end.push_utf16("PropertyLabel");
         no_end.push_utf16(cipher_100);
         assert_eq!(find_opening_usage_after_block_end(&no_end.into_bytes(), 0, key_f3), None);
+    }
+
+    #[test]
+    fn t20_0c13_elevation_e0413_reads_xy_at_offset_50_and_rejects_bad_hdr() {
+        let enc_0c13 = |s: &str| -> String {
+            let bytes = s.as_bytes();
+            let mut full = Vec::with_capacity(bytes.len() + 2);
+            full.extend_from_slice(b"12");
+            full.push(bytes[0]);
+            full.push(b'7');
+            full.extend_from_slice(&bytes[1..]);
+            let mut out = String::with_capacity(full.len() * 2);
+            for b in full {
+                out.push(char::from_u32(u32::from(b / 26) + 0xda).expect("hi"));
+                out.push(char::from_u32(u32::from(b % 26) + 0xda).expect("lo"));
+            }
+            out
+        };
+        let build = |hdr34: u64, y: f64, x: f64| {
+            let mut bw = BW(Vec::new());
+            bw.push_bits(hdr34, 34);
+            bw.push_bits(0, 16); // offset 34..50
+            for v in [y, x] {
+                for b in v.to_le_bytes() {
+                    bw.push_bits(u64::from(b), 8);
+                }
+            }
+            let ss = bw.0.len() as i64;
+            bw.push_utf16(T20_0C13_GUID);
+            for _ in 0..7 {
+                bw.push_utf16(&enc_0c13("0"));
+            }
+            bw.push_utf16(&enc_0c13("1.0"));
+            (bw.into_bytes(), ss)
+        };
+        let (raw, ss) = build(T20_0C13_ELEV_E0413_HDR34, -530_882.901, 6_511_050.934);
+        let elev = read_tch_elevation(&raw, ss, 0).expect("0x304e0413 elevation");
+        assert!((elev.position[0] - 6_511_050.934).abs() < 1e-6);
+        assert!((elev.position[1] - (-530_882.901)).abs() < 1e-6);
+
+        let (bad, bad_ss) = build(T20_0C13_ELEV_E0413_HDR34 ^ (1 << 16), -530_882.901, 6_511_050.934);
+        assert!(read_tch_elevation(&bad, bad_ss, 0).is_none());
+    }
+
+    #[test]
+    fn t20_0c13_sheet_supports_0x57_0x7f_style_masks_and_mixed_outer_default_key() {
+        let enc_key = |s: &str, key: u32, xor: u8| -> String {
+            let bytes = s.as_bytes();
+            let mut full = Vec::with_capacity(bytes.len() + 2);
+            full.extend_from_slice(b"12");
+            full.push(bytes[0]);
+            full.push(b'7');
+            full.extend_from_slice(&bytes[1..]);
+            let mut out = String::with_capacity(full.len() * 2);
+            for b in full {
+                let enc = b ^ xor;
+                out.push(char::from_u32(u32::from(enc / 26) + key).expect("hi"));
+                out.push(char::from_u32(u32::from(enc % 26) + key).expect("lo"));
+            }
+            out
+        };
+        let outer_guid = "{7370C43E-0E2F-41DD-800B-E11C788E3C8E}";
+        let (ok_k, ok_x) = lookup_0c13_key(outer_guid).expect("outer key");
+        let (ik_k, ik_x) = lookup_0c13_key(T20_0C13_GUID).expect("default key");
+        let build = |use_bad_inner: bool| {
+            let (in_k, in_x) = if use_bad_inner { (0x00f3, 0) } else { (ik_k, ik_x) };
+            let mut bw = BW(Vec::new());
+            bw.push_bits(T20_0C13_TAG, 16);
+            bw.push_bits(0, 2);
+            bw.push_bits(0x0413, 16);
+            bw.push_bd(1000.0);
+            bw.push_bd(0.0);
+            bw.push_bd(2000.0);
+            let ss = bw.0.len() as i64;
+            bw.push_utf16(outer_guid);
+            for n in ["100.0", "0.0", "0"] {
+                bw.push_utf16(&enc_key(n, ok_k, ok_x));
+            }
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            bw.push_utf16(BLOCK_END_MARKER);
+            bw.push_utf16("{209943AA-4212-4AFA-BB0C-AB88470D5E81}");
+            bw.push_utf16(&enc_key("0", ok_k, ok_x)); // a0 uses outer key
+            for n in [
+                "127", "1", "2", "0", "1", "0.4", "4.5", "0",
+                "1", "0", "0.2", "1", "0", "0.0", "1", "0", "0.0", "0",
+                "4", "7.0", "2", "0", "127", "0", "1", "0", "1", "0.4", "5.0", "0",
+            ] {
+                bw.push_utf16(&enc_key(n, in_k, in_x));
+            }
+            bw.push_utf16("M");
+            bw.push_utf16(&enc_key("1", in_k, in_x)); // f2
+            bw.push_utf16(&enc_key("2", ok_k, ok_x)); // n_cols (outer key)
+            // col 0: mask = 0x57 (87), 4 payload fields + fb=0 + x2,x1,cw
+            for n in ["87", "1", "1", "1", "4.5", "0", "2", "1", "30.0"] {
+                bw.push_utf16(&enc_key(n, in_k, in_x));
+            }
+            // col 1: mask = 0x7f (127), 6 payload fields + fb=0 + x2,x1,cw
+            for n in ["127", "0", "0", "0", "1", "0.4", "3.5", "0", "2", "1", "20.0"] {
+                bw.push_utf16(&enc_key(n, in_k, in_x));
+            }
+            bw.push_utf16(&enc_key("2", ok_k, ok_x)); // n_rows (outer key)
+            for n in ["2", "4", "10.0", "0", "2", "4", "10.0", "0"] {
+                bw.push_utf16(&enc_key(n, in_k, in_x));
+            }
+            bw.push_utf16(&enc_key("0", ok_k, ok_x)); // n_merged (outer key)
+            // cell (0,0): c1=0x04 (0 payload fields)
+            for n in ["0", "4", "0"] {
+                bw.push_utf16(&enc_key(n, in_k, in_x));
+            }
+            bw.push_utf16("C00");
+            // cell (0,1): c1=0x50 (80 = 0x40|0x10), cell_ht=4.0
+            for n in ["0", "80", "0", "4.0", "0"] {
+                bw.push_utf16(&enc_key(n, in_k, in_x));
+            }
+            bw.push_utf16("C01");
+            // cell (1,0): c1=0x7f (127), wf=0.4, cell_ht=3.5
+            for n in ["0", "127", "1", "2", "0", "1", "0.4", "3.5", "0"] {
+                bw.push_utf16(&enc_key(n, in_k, in_x));
+            }
+            bw.push_utf16("C10");
+            // cell (1,1): c1=0x23 (35 = 0x01|0x02|0x20), wf=1.0 (NOT cell_ht)
+            for n in ["0", "35", "0", "2", "1.0", "0"] {
+                bw.push_utf16(&enc_key(n, in_k, in_x));
+            }
+            bw.push_utf16("C11");
+            for n in ["13.5", "1", "0.0", "2"] {
+                bw.push_utf16(&enc_key(n, ok_k, ok_x));
+            }
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+        let (raw, ss, end) = build(false);
+        let dec = decode_entity_with_stream("TCH_SHEET", &raw, Some(0), Some((ss, end)))
+            .expect("mixed-key masked sheet");
+        assert_eq!(dec.decoded_from, "tch_0c13_sheet_table");
+        assert_eq!(dec.label.as_deref(), Some("M"));
+        assert_eq!(dec.text_items, vec!["C00", "C01", "C10", "C11"]);
+        // Verify bit 0x40 sets cell text height (scaled by object_scale=100), while 0x20 does not.
+        let c01 = dec.extra_texts.iter().find(|t| t.text == "C01").expect("C01");
+        let c10 = dec.extra_texts.iter().find(|t| t.text == "C10").expect("C10");
+        let c11 = dec.extra_texts.iter().find(|t| t.text == "C11").expect("C11");
+        assert!((c01.height - 400.0).abs() < 1e-6);
+        assert!((c10.height - 350.0).abs() < 1e-6);
+        assert!((c11.height - 450.0).abs() < 1e-6);
+
+        // Negative: arbitrary third key in inner sub-object must be rejected (no key guessing).
+        let (bad_raw, bss, bend) = build(true);
+        let bad = decode_entity_with_stream("TCH_SHEET", &bad_raw, Some(0), Some((bss, bend)))
+            .expect("falls back to anchor-only tch_0c13_sheet");
+        assert_eq!(bad.decoded_from, "tch_0c13_sheet");
     }
 }
