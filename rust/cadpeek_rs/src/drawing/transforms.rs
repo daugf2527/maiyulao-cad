@@ -455,6 +455,42 @@ fn validate_attributes(doc: &CadDocument, e: &EntityType) -> Result<(), String> 
     Ok(())
 }
 
+// Translation in the +Z plane does not require a zero elevation. Other
+// operations keep their own placement restrictions.
+fn planar_move(e: &EntityType) -> bool {
+    match e {
+        EntityType::Arc(a) => a.normal == Vector3::UNIT_Z && a.center.z.is_finite(),
+        EntityType::Text(t) => {
+            t.normal == Vector3::UNIT_Z
+                && t.insertion_point.z.is_finite()
+                && t.alignment_point.is_none_or(|p| p.z.is_finite())
+        }
+        EntityType::MText(t) => t.normal == Vector3::UNIT_Z && t.insertion_point.z.is_finite(),
+        _ => false,
+    }
+}
+
+fn preserved_move(source: &EntityType, saved: &EntityType, delta: Point) -> bool {
+    let moved = |p: Vector3, q: Vector3| {
+        p.z == q.z
+            && (delta[0] == 0. || p.x != q.x)
+            && (delta[1] == 0. || p.y != q.y)
+            && crate::writeback::near(p + point(delta), q)
+    };
+    let valid = match (source, saved) {
+        (EntityType::Arc(a), EntityType::Arc(b)) => moved(a.center, b.center),
+        (EntityType::Text(a), EntityType::Text(b)) => {
+            moved(a.insertion_point, b.insertion_point)
+                && a.alignment_point.is_none_or(|p| b.alignment_point.is_some_and(|q| moved(p, q)))
+        }
+        (EntityType::MText(a), EntityType::MText(b)) => moved(a.insertion_point, b.insertion_point),
+        _ => false,
+    };
+    let mut expected = source.clone();
+    expected.translate(point(delta));
+    valid && crate::writeback::same_geometry_payload(&expected, saved)
+}
+
 impl Change {
     pub(super) fn detach_target(&self) -> Option<Handle> {
         self.action.detach().then_some(self.handle)
@@ -504,7 +540,7 @@ impl Change {
             EntityType::Circle(c) if etype == "CIRCLE" => {
                 c.center.z.is_finite() && c.normal == Vector3::UNIT_Z
             }
-            _ => false,
+            _ => translation && etype == before.as_entity().entity_type() && planar_move(&before),
         };
         if action.detach() {
             // Only release one verified reciprocal link. Retain the usual
@@ -553,7 +589,12 @@ impl Change {
         };
         let old = doc.get_entity(self.handle).ok_or("missing source")?;
         let mut next = old.clone();
-        if let (EntityType::Dimension(_), Move { delta, .. }) = (old, &self.action) {
+        // Native translation leaves the original arc angles and text axes intact.
+        if let (
+            EntityType::Dimension(_) | EntityType::Arc(_) | EntityType::Text(_) | EntityType::MText(_),
+            Move { delta, .. },
+        ) = (old, &self.action)
+        {
             next.translate(point(*delta));
             next.common_mut().raw_record = None;
         } else if matches!(old, EntityType::Hatch(_)) {
@@ -674,6 +715,13 @@ impl Change {
             return Err("LOSSY_WRITE_REFUSED: delete lost".into());
         }
         if let Operation::MoveInsert { delta, .. } | Operation::Move { delta, .. } = self.action {
+            if planar_move(&self.before)
+                && !read
+                    .get_entity(self.handle)
+                    .is_some_and(|saved| preserved_move(&self.before, saved, delta))
+            {
+                return Err("LOSSY_WRITE_REFUSED: planar displacement or shape changed".into());
+            }
             if let EntityType::Line(line) = self.before.as_ref() {
                 let Some(EntityType::Line(saved)) = read.get_entity(self.handle) else {
                     return Err("missing moved line".into());

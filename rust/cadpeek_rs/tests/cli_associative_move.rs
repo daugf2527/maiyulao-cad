@@ -345,3 +345,6 @@ mod merge;
 
 #[path = "assoc_cases/curve_partition.rs"]
 mod curve_partition;
+
+#[path = "assoc_cases/elevated_move.rs"]
+mod elevated_move;
