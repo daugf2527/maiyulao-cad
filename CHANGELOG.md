@@ -4,11 +4,13 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **Edit Objects on a Sheet (`#494`)**: `annotate --edit` changes, moves, copies, trims and deletes objects on a layout sheet, not only in Model. `add` takes `layout` with the name of an existing sheet; Model stays the default. One operation cannot use objects of two layouts, and viewports stay protected. `expected_changes`, assertions and `impact` cover the sheets (`scope` is then `layout_entities` / `top_level_layouts`). `query --dependencies` accepts objects on a sheet.
 - **Layer and Color of Linked Objects and Dimensions (`#486`)**: `set` with only `layer`, `color`, `linetype` or `lineweight` in `annotate --edit` and `cad_eval` now accepts objects linked by a constraint, an associative hatch, a group or an attached dimension, every kind of DIMENSION, and every block reference. It was refused as if the object moved. The graphics of a dimension change layer with it (refused when two dimensions share them), and a hatch keeps its new color when its outline moves in the same edit. A `set` that also changes geometry or text keeps all checks.
 - **Draw Order in Edits (`#509`)**: `annotate --edit`, `--create` and `cad.edit` accept `draw_order` to send Model objects to the back or front, or just behind other objects. A solid hatch no longer has to cover the text inside it.
 - **REGION Area (#280)**: Planar REGION entities whose boundary closes now report their net area (holes subtracted, projected onto XY) as one closed row per face in `query`, and the same area enters `measure` and `audit` totals. A ring shared by two adjacent faces is listed by `--loops` but not subtracted from their union. When a REGION covers part of a hole of another one, the totals are withheld with `unresolved_curve_containment`. `measure --source` and `render --source` accept these rows.
 - **REGION Area Certainty (#280)**: When the area of a REGION in the measured selection cannot be computed, `measure` and `audit` now withhold net and gross totals, report `area_certainty` `partial` or `unavailable` and name `acis_region_geometry_omitted(N)` instead of returning a total marked `exact`.
 - **REGION Placement (#280)**: Inside a drawing, REGION outlines no longer have their ACIS body placement applied twice, so `query`, `inspect`, `render` and block extents report them where they are drawn.
+
 ## [12.4.0] - 2026-12-25
 
 **天正 `AC1027` / `0x0c13` 全系解码与坐标校验、本地 Web UI 扩展至标注/填充/椭圆/引线/拖拽修剪、PDF/SVG/瓦片/渲染导出增强、`query`/`diff`/编译器/`decompile`/编辑保真修复、拓扑与性能加固、Release 体积门禁升至 `50 MiB` · Tianzheng `AC1027`/`0x0c13` Decoding & Coordinate Validation, Local Web UI Drafting Tools, PDF/SVG/Tile Export Fixes, `query`/`diff`/Compiler/`decompile`/Edit Fidelity Fixes, Topology & Performance Hardening, `50 MiB` Release Size Gate**
@@ -35,7 +37,6 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ### Docs
 - Replaced README logo with the official Web UI logo (`47801841`, `df75ad43`).
-
 
 ## [12.3.0] - 2026-12-24
 

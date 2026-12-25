@@ -331,7 +331,7 @@ Check `changes` and `readback_verified`, then inspect the rendered result. The w
 
 Use `query drawing.dwg --dependencies 362 --json` (MCP `cad_query` or
 Python `query_entities` with `dependencies="362"`). This is a direct,
-read-only Model handle lookup, not a spatial filter. `outgoing` follows
+read-only handle lookup, not a spatial filter. `outgoing` follows
 stored references; `incoming` lists records pointing back. A reactor can
 point to an associative dependency that itself reads or writes this entity.
 Inspect `owner_type`, `read`, `write`, and explicit parameter rules. A null
@@ -367,7 +367,7 @@ distance for LINE `start`/`end` or, by default, an INSERT point or ARC/CIRCLE
 center. `radius` checks ARC/CIRCLE; `length` checks XY LINE, ARC, CIRCLE
 and LWPOLYLINE including bulges. Tolerances are absolute native drawing units.
 Use a handle or a batch ID. `changed_handles` checks the exact union of
-added, removed and modified top-level Model entities, not individual steps
+added, removed and modified top-level entities of Model and the sheets, not individual steps
 or private dimension graphics. `impact` lists those handles and up to 128
 selected before/after fields. It is a same-transaction receipt, not an
 identity assumption for `diff` on arbitrary drawings. Without assertions,
@@ -413,7 +413,7 @@ A new object is drawn on top. `draw_order` changes that for Model objects, inclu
 
 ### Closed-world check with `expected_changes`
 
-Add `"expected_changes": {"modified": [...], "added": [...], "removed": [...]}` to an edit to declare every top-level Model entity the edit changes. Items are handles or batch IDs; omitted lists are empty. After the edit is staged, `added` and `removed` must equal the top-level Model handles only in the staged file and only in the source. This is a handle-set difference and does not depend on geometry: deleting an entity and redrawing it in place, `join`, `explode` and entities on invisible layers all count by handle. `modified` must equal the handles that both the readback (`impact.modified`) and `diff` report as modified; a far move that diff lists as removed plus added under the same handle still counts as modified.
+Add `"expected_changes": {"modified": [...], "added": [...], "removed": [...]}` to an edit to declare every top-level entity of Model and the sheets that the edit changes. Items are handles or batch IDs; omitted lists are empty. After the edit is staged, `added` and `removed` must equal the top-level handles only in the staged file and only in the source. This is a handle-set difference and does not depend on geometry: deleting an entity and redrawing it in place, `join`, `explode` and entities on invisible layers all count by handle. `modified` must equal the handles that both the readback (`impact.modified`) and `diff` report as modified; a far move that diff lists as removed plus added under the same handle still counts as modified.
 
 If a set differs from the declaration, nothing is published, including for `dry_run`. The error code is `EXPECTED_CHANGES_MISMATCH` and one message lists all three sets, for example `ExpectedChangesMismatch: modified expected [] got [32]; added expected [] got []; removed expected [] got []`.
 
@@ -479,6 +479,19 @@ An edit can add linetypes before its operations run. Give the same `linetypes` l
  "linetypes": [{"name": "HIDDEN", "pattern": [6, -3]}],
  "operations": [{"op": "set", "handle_hex": "38", "linetype": "HIDDEN"}]}
 ```
+
+## Edit a sheet
+
+The same edits work on objects of a layout sheet, such as a title block or a sheet note. A handle already tells which layout its object is on. A copy stays on that layout. To put a new object on a sheet, give `add` the name of an existing one. Without `layout` it goes to Model.
+
+```json
+{"snapshot_version": "...", "operations": [
+  {"op": "set", "handle_hex": "2A4", "attributes": {"DATE": "2026-12-24"}},
+  {"op": "add", "type": "text", "layout": "A-101", "at": [20, 15], "height": 3.5, "value": "ISSUED FOR REVIEW"}
+]}
+```
+
+Coordinates on a sheet are paper units. One operation cannot use objects of two layouts: for example, an edge on one sheet cannot trim a line on another. Viewports are protected, `layout` does not create a sheet, and `bind_parameter` works in Model only. When an edit changes a sheet, `scope` is `layout_entities`, `impact.scope` is `top_level_layouts` and the rows in `impact.details` name the `layout`.
 
 ## Draw a detail sheet
 

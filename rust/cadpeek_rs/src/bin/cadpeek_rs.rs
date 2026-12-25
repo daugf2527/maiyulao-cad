@@ -849,7 +849,7 @@ AI AGENT NOTES:
         /// Preview a possible width binding for a Model linear dimension handle
         #[arg(long)]
         suggest_links: Option<String>,
-        /// Inspect incoming and outgoing native links for a Model entity handle
+        /// Inspect incoming and outgoing native links for an entity handle of Model or a sheet
         #[arg(long, conflicts_with = "suggest_links")]
         dependencies: Option<String>,
         /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
@@ -1447,7 +1447,7 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Create CAD geometry, edit Model entities or add review notes to a copy
+    /// Create CAD geometry, edit Model or sheet entities or add review notes to a copy
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad annotate --create drawing.json -o plan.dwg --json
@@ -1468,7 +1468,7 @@ AI AGENT NOTES:
         /// Create an editable Model drawing from JSON (units, layers, blocks, entities). Use - for stdin.
         #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
         create: Option<String>,
-        /// Apply a JSON transaction to Model entities. Use - for stdin. See schema annotate.
+        /// Apply a JSON transaction to Model or sheet entities. Use - for stdin. See schema annotate.
         #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
         edit: Option<String>,
         /// Output .dxf or .dwg file path (must differ from input file)

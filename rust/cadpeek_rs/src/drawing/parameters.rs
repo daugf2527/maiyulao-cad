@@ -297,7 +297,8 @@ pub(super) fn apply(
             }
             let mut links = vec![];
             for t in targets {
-                let e = attributes::placement(doc, batch.reference(&t.of)?)?;
+                let target = batch.source(doc, &t.of)?.common().handle;
+                let e = attributes::placement(doc, target)?;
                 links.push((e.common().handle, t.rule));
             }
             // Validate the private graphics before accepting a new driver.

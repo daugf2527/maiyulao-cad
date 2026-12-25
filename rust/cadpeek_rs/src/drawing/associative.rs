@@ -1,13 +1,13 @@
 //! Lossless associative HATCH boundary co-transformation and propagation.
 //!
-//! An associative Model-space HATCH (`is_associative == true`) stores explicit
+//! An associative HATCH (`is_associative == true`) stores explicit
 //! `boundary_handles` on its boundary paths while each boundary entity carries a
 //! reciprocal `{ACAD_REACTORS -> hatch_handle}` link.
 //!
 //! Safety & conservation rules:
 //! 1. Never strip `is_associative`, `boundary_handles`, or `{ACAD_REACTORS}`.
 //! 2. Require exact reciprocity (`ReactorsPointingTo(H) == BoundaryHandlesOf(H)`),
-//!    unlocked layers, top-level `*Model_Space` ownership, planar XY geometry, and
+//!    unlocked layers, ownership by one layout, planar XY geometry, and
 //!    zero external parameter / `AssocDependency` drivers on `H` or its boundaries.
 //! 3. Require coherent in-place similarity transforms (`move`, `rotate`, uniform
 //!    positive `scale`): every boundary entity in `B(H)` must receive the exact
@@ -120,20 +120,20 @@ fn is_reciprocal_group(doc: &CadDocument, group_id: Handle, member: Handle) -> b
         .is_some_and(|g| g.entities.contains(&member))
 }
 
-/// Fast local (`O(|B(H)|)`) check that `hatch_id` is a planar XY Model associative
-/// `HATCH` on an unlocked layer whose explicit boundary handles all exist in Model
-/// space, are unlocked planar XY entities, and point back via `{ACAD_REACTORS}`.
+/// Fast local (`O(|B(H)|)`) check that `hatch_id` is a planar XY associative `HATCH`
+/// on an unlocked layer whose explicit boundary handles all exist on the same layout,
+/// are unlocked planar XY entities, and point back via `{ACAD_REACTORS}`.
 pub(super) fn local_associative_hatch_boundaries(
     doc: &CadDocument,
     hatch_id: Handle,
 ) -> Option<BTreeSet<Handle>> {
-    let model = doc.block_records.get("*Model_Space")?.handle;
-    let EntityType::Hatch(hatch) = doc.get_entity(hatch_id)? else {
+    let entity = doc.get_entity(hatch_id)?;
+    let EntityType::Hatch(hatch) = entity else {
         return None;
     };
+    let space = super::layout_space::of(doc, entity)?;
     let hc = &hatch.common;
-    if hc.owner_handle != model
-        || doc.layers.get(&hc.layer).is_none_or(|l| l.is_locked())
+    if doc.layers.get(&hc.layer).is_none_or(|l| l.is_locked())
         || hatch.is_mpolygon
         || !hatch.is_associative
         || hatch.normal != Vector3::UNIT_Z
@@ -158,7 +158,7 @@ pub(super) fn local_associative_hatch_boundaries(
             }
             let be = doc.get_entity(bh)?;
             let bc = be.common();
-            if bc.owner_handle != model
+            if bc.owner_handle != space
                 || doc.layers.get(&bc.layer).is_none_or(|l| l.is_locked())
                 || bc.xdictionary_handle.is_some()
                 || !bc.reactors.contains(&hatch_id)
@@ -710,7 +710,7 @@ fn resolve_ref_boundary(
     Ok((h, path))
 }
 
-/// Create a Model-space associative `HATCH` bound to existing closed boundary
+/// Create an associative `HATCH` bound to existing closed boundary
 /// entities via `boundary_handles` (DXF 330) and reciprocal `{ACAD_REACTORS}`.
 pub(super) fn create_from_refs(
     doc: &mut CadDocument,
@@ -767,6 +767,9 @@ pub(super) fn create_from_refs(
     let mut entity = EntityType::Hatch(Box::new(hatch));
     super::properties::apply(doc, &mut entity, payload.lineweight, payload.color, payload.linetype)?;
     entity.common_mut().layer = layer;
+    if let Some(space) = batch.space() {
+        entity.common_mut().owner_handle = space;
+    }
     if crate::text_decode::entity_has_invalid_coords(&entity) {
         return Err("entity coordinates exceed safe bounds (MAX_SAFE_COORD)".into());
     }

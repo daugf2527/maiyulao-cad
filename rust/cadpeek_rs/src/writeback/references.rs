@@ -5,6 +5,9 @@ use acadrust::xdata::{ExtendedData, XDataValue};
 use acadrust::{CadDocument, EntityType, Handle};
 use std::collections::{BTreeSet, HashSet};
 
+/// The outline that clips a viewport on a sheet. Without it the viewport shows the wrong area.
+const VIEWPORT_CLIP: &str = "VIEWPORT clip boundary";
+
 pub(crate) fn dependency(a: &AssociativeObject) -> Option<&acadrust::objects::AssocDependency> {
     match &a.data {
         AssociativeData::Dependency(d) => Some(d),
@@ -54,6 +57,9 @@ pub(crate) fn visit_typed(
                     edge(id, to, "HATCH boundary")?;
                 }
             }
+        }
+        if let EntityType::Viewport(v) = e {
+            edge(id, v.clip_boundary_handle, VIEWPORT_CLIP)?;
         }
         if let EntityType::Leader(l) = e {
             edge(id, l.annotation_handle, "LEADER annotation")?;
@@ -187,7 +193,9 @@ pub(crate) fn remove_draw_order_entries(doc: &mut CadDocument, deleted: &HashSet
 }
 
 pub(crate) fn blocks_modification(doc: &CadDocument, owner: Handle, kind: &str) -> bool {
-    kind == "HATCH boundary" || matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
+    kind == "HATCH boundary"
+        || kind == VIEWPORT_CLIP
+        || matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
 }
 
 pub(crate) fn check_references_typed(
