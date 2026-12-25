@@ -1,4 +1,4 @@
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { MAX_QUESTION, MAX_SELECTED, type ChatEvent, type Question } from '../../shared/chat.ts'
 import { aiStatus, askChat, endChat, restChat } from '../assistant/chats.ts'
 import { gather } from '../assistant/gather.ts'
@@ -18,6 +18,12 @@ function parseQuestion({ chat, question, layout, selected, model, effort, search
   }
   if (question.length > MAX_QUESTION || selected.length > MAX_SELECTED) throw tooBig()
   return { chat, model, effort, search: search === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
+}
+
+function chatOf(c: Context): string {
+  const chat = c.req.param('chat') ?? ''
+  if (!CHAT.test(chat)) throw badRequest()
+  return chat
 }
 
 /** The chat with an AI about the open drawing. Nothing here can change a drawing. */
@@ -40,10 +46,10 @@ export const assistantRoutes = new Hono()
     return new Response(lines, { headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' } })
   })
   .post('/chats/:chat/rest', async (c) => {
-    await restChat(c.req.param('chat'))
+    await restChat(chatOf(c))
     return c.json({ ok: true })
   })
   .delete('/chats/:chat', async (c) => {
-    await endChat(c.req.param('chat'))
+    await endChat(chatOf(c))
     return c.json({ ok: true })
   })

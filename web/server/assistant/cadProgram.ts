@@ -47,11 +47,19 @@ export class CadProgram {
     return this.running?.child.pid
   }
 
-  /** Starts it, if needed, and checks that it can do what we need. */
-  async start(): Promise<void> {
+  /** Starts it, if needed, and checks that it can do what we need. One that hangs is stopped when nobody waits any more. */
+  async start(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
     const { ready } = (this.running ??= this.open())
     this.stayAwake()
-    await ready
+    const stop = () => this.stop()
+    signal?.addEventListener('abort', stop, { once: true })
+    try {
+      await ready
+    } finally {
+      signal?.removeEventListener('abort', stop)
+      signal?.throwIfAborted()
+    }
   }
 
   /** Runs a script and gives what `cad_eval` prints about it. */

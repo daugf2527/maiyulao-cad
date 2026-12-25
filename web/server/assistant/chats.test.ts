@@ -296,8 +296,66 @@ test('a chat that ends leaves nothing behind', async () => {
   await until(() => logged().some(({ purge }) => purge === cwd))
 })
 
+/** Reads until the answer has these words. */
+async function readUntil(answer: Response, words: string) {
+  const reader = answer.body!.getReader()
+  while (!new TextDecoder().decode((await reader.read()).value).includes(words));
+  return reader
+}
+const lastCad = () => Number(logged().findLast(({ cad }) => cad)!.cad)
+
+test('a chat that ends in the middle of an answer leaves nothing behind either', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const answer = await send(doc, chat, 'USE ask `1` FOREVER STUBBORN')
+  await readUntil(answer, 'and on')
+  const [{ pid, cwd }, cad] = [starts().at(-1)!, lastCad()]
+  assert.ok(isRunning(pid) && isRunning(cad))
+  await request(`/chats/${chat}`, { method: 'DELETE' })
+  assert.ok(!isRunning(pid) && !existsSync(cwd))
+  await until(() => !isRunning(cad))
+})
+
+test('Stop also ends a CAD program that hangs', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  process.env.STAND_IN_MUTE_CAD = '1'
+  const count = logged().filter(({ cad }) => cad).length
+  const answer = await send(doc, chat, 'Hello')
+  await until(() => logged().filter(({ cad }) => cad).length > count)
+  const start = Date.now()
+  await answer.body!.cancel()
+  await request(`/chats/${chat}`, { method: 'DELETE' })
+  assert.ok(Date.now() - start < 3000)
+  delete process.env.STAND_IN_MUTE_CAD
+  // A script that never ends.
+  const other = randomUUID()
+  const reader = await readUntil(await send(doc, other, 'USE ask `HANG`'), '"step"')
+  const cad = lastCad()
+  await reader.cancel()
+  await until(() => !isRunning(cad))
+})
+
+test('the key to the tools is for this person only, and is gone after the answer', { skip: process.platform === 'win32' }, async () => {
+  await ask(await openPlan(), randomUUID(), 'Hello')
+  const { args, keyMode } = starts().at(-1)! as unknown as { args: string[]; keyMode: number }
+  assert.equal(keyMode, 0o600)
+  assert.ok(!existsSync(args[args.indexOf('--mcp-config') + 1]!))
+})
+
+test('look tells what the person has selected, and never the place of the file', async () => {
+  const doc = await openPlan()
+  await ask(doc, randomUUID(), 'USE look', { selected: ['A2', 'FF'] })
+  const { selected } = JSON.parse(results().at(-1)!.content[0]!.text) as { selected: Json }
+  assert.deepEqual(selected, { count: 1, objects: [{ handle: 'A2', type: 'LINE', layer: 'Wall', length: 5 }] })
+  process.env.STAND_IN_NO_FILE = '1'
+  await ask(await openPlan(), randomUUID(), 'USE look')
+  delete process.env.STAND_IN_NO_FILE
+  const { content, isError } = results().at(-1)!
+  assert.ok(isError && !content[0]!.text.includes(path.dirname(getDoc(doc).dir)), content[0]!.text)
+})
+
 test('a request that makes no sense never starts anything', async () => {
   const [doc, before] = [await openPlan(), starts().length]
+  assert.equal((await request('/chats/anything', { method: 'DELETE' })).status, 422)
   const codeOf = async (more: Json) => ((await (await send(doc, randomUUID(), 'Hello', more)).json()) as { code: string }).code
   for (const more of [{ chat: '../x' }, { chat: 5 }, { question: ' ' }, { question: null }, { selected: 'A' }, { model: '--tools' }, { model: 'a b' }, { effort: 5 }]) assert.equal(await codeOf(more), 'BAD_REQUEST', JSON.stringify(more))
   assert.equal(await codeOf({ layout: '' }), 'BAD_NAME')

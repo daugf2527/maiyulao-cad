@@ -16,6 +16,9 @@ const KEPT = new Set([
 /** Where Claude Code runs, its sign-in there, and its models. */
 const SERVICE = /^(?:ANTHROPIC_BASE_URL|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_[A-Z0-9_]+_MODEL)$/
 
+/** The clouds that people choose in the settings, and what each of them needs. */
+const CLOUD = /^(?:CLAUDE_CODE_(?:USE_(?:BEDROCK|VERTEX|FOUNDRY)|SKIP_(?:BEDROCK|VERTEX|FOUNDRY)_AUTH)|AWS_[A-Z0-9_]+|ANTHROPIC_(?:BEDROCK|VERTEX|FOUNDRY)_[A-Z0-9_]+|CLOUD_ML_REGION|VERTEX_REGION_[A-Z0-9_]+|GOOGLE_[A-Z0-9_]+)$/
+
 /**
  * Claude Code starts without the person's settings, so the service they chose there has to come this way. Nothing else
  * of the file is used, and nothing of it is ever logged.
@@ -28,7 +31,7 @@ function serviceFromSettings(source: NodeJS.ProcessEnv = process.env, home = os.
     const env = (settings as { env?: unknown } | null)?.env
     if (env === null || typeof env !== 'object') return {}
     return Object.fromEntries(
-      Object.entries(env).filter((entry): entry is [string, string] => SERVICE.test(entry[0]) && typeof entry[1] === 'string' && entry[1].trim() !== ''),
+      Object.entries(env).filter((entry): entry is [string, string] => (SERVICE.test(entry[0]) || CLOUD.test(entry[0])) && typeof entry[1] === 'string' && entry[1].trim() !== ''),
     )
   } catch {
     return {}
@@ -70,8 +73,11 @@ export function cleanEnvironment(
     if (SERVICE.test(same) || same === 'ANTHROPIC_CUSTOM_HEADERS') shell[same] = value
     else clean[name] = value
   }
+  // Our tools are on this computer, so no proxy may see the way to them.
+  const direct = [source.NO_PROXY ?? source.no_proxy, '127.0.0.1'].filter(Boolean).join(',')
   return {
     ...clean,
+    ...(Object.keys(clean).some((name) => /^(?:https?|all)_proxy$/i.test(name)) && { NO_PROXY: direct, no_proxy: direct }),
     ...chooseService(shell, settings),
     // Without this, "@/any/file" in a question puts that file into the chat, also when every tool is off.
     CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',

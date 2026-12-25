@@ -34,8 +34,9 @@ type Chat = {
 const chats = new Map<string, Promise<Chat>>()
 /** The same chats, for when there is no time to wait. */
 const open = new Set<Chat>()
-/** The end of a chat can arrive before its question. */
+/** The end of a chat can arrive before its question. Only the last ones matter. */
 const ended = new Set<string>()
+const MAX_ENDED = 1000
 
 async function openChat(): Promise<Chat> {
   const [drawing, own] = await Promise.all([createFolder(), createFolder()])
@@ -53,7 +54,8 @@ async function removeOld() {
   const idle = all.filter(({ chat }) => !chat?.answer).sort((a, b) => (a.chat?.lastUsed ?? 0) - (b.chat?.lastUsed ?? 0))
   const tooMany = Math.max(0, chats.size - MAX_CHATS)
   const old = idle.filter(({ chat }, i) => i < tooMany || !chat || chat.lastUsed < Date.now() - FORGOTTEN_MS)
-  await Promise.all(old.map(({ id }) => endChat(id)))
+  // A folder that cannot be deleted now is no reason to refuse a new chat. It goes when the helper stops.
+  await Promise.allSettled(old.map(({ id }) => endChat(id)))
 }
 
 async function chatFor(id: string): Promise<Chat> {
@@ -68,6 +70,8 @@ async function chatFor(id: string): Promise<Chat> {
 /** Stops the answer and the programs, and deletes everything the chat left on this computer. */
 export async function endChat(id: string) {
   ended.add(id)
+  const [oldest] = ended
+  if (oldest && ended.size > MAX_ENDED) ended.delete(oldest)
   const chat = await chats.get(id)?.catch(() => null)
   chats.delete(id)
   if (!chat) return
@@ -110,10 +114,8 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
   signal.throwIfAborted()
   if (chat.copy?.of !== doc.id) chat.copy = { of: doc.id, name: await chat.drawing.keepCopy(doc) }
   const { name } = chat.copy
-  signal.throwIfAborted()
   // An old CLI must be found out before anything goes to the AI.
-  await chat.program.start()
-  signal.throwIfAborted()
+  await chat.program.start(signal)
   let steps = 0
   const begin: Begin = (about) => {
     const id = ++steps
@@ -129,7 +131,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     return script.finally(() => scripts.delete(script))
   }
   const tools = await openDoor(
-    toolsFor({ doc, layout, selected, signal, run }, begin).map((tool) => withoutPaths(tool, chat.drawing.path)),
+    toolsFor({ doc, layout, selected, signal, run }, begin).map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
   )
   const seen = `${doc.id} ${layout}`
   try {

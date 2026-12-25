@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { after, test } from 'node:test'
 import { cleanEnvironment, serviceHost } from './environment.ts'
+
+const folder = mkdtempSync(path.join(tmpdir(), 'claude-settings-'))
+after(() => rmSync(folder, { recursive: true }))
 
 const SWITCHES = {
   CLAUDE_CODE_DISABLE_ATTACHMENTS: '1', CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
@@ -31,4 +37,18 @@ test('says where the words go when it is not Anthropic', () => {
   assert.equal(serviceHost(clean({ CLAUDE_CODE_USE_VERTEX: 'true' }, elsewhere)), 'Google Vertex AI')
   assert.equal(serviceHost(clean({ CLAUDE_CODE_USE_FOUNDRY: '1' })), 'Microsoft Foundry')
   assert.equal(serviceHost(clean({ CLAUDE_CODE_USE_BEDROCK: '0' })), undefined)
+})
+
+test('a cloud that is chosen in the settings comes along with what it needs', () => {
+  const settings = { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'eu-west-1', ANTHROPIC_BEDROCK_BASE_URL: 'https://b.example.com', EDITOR: 'vi' }
+  writeFileSync(path.join(folder, 'settings.json'), JSON.stringify({ env: settings }))
+  const environment = cleanEnvironment({ CLAUDE_CONFIG_DIR: folder })
+  assert.equal(serviceHost(environment), 'Amazon Bedrock')
+  assert.deepEqual([environment.AWS_REGION, environment.ANTHROPIC_BEDROCK_BASE_URL, environment.EDITOR], ['eu-west-1', 'https://b.example.com', undefined])
+})
+
+test('the way to the tools does not go through a proxy', () => {
+  const { NO_PROXY, no_proxy } = clean({ HTTPS_PROXY: 'http://proxy:8080', no_proxy: 'intern.example.com' })
+  assert.deepEqual([NO_PROXY, no_proxy], ['intern.example.com,127.0.0.1', 'intern.example.com,127.0.0.1'])
+  assert.equal(clean({}).NO_PROXY, undefined)
 })

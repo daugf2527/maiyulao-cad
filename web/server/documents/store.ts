@@ -144,7 +144,8 @@ export async function createFolder(): Promise<Folder> {
     },
     remove: async () => {
       drop()
-      await rm(folder, { recursive: true, force: true })
+      // Windows keeps the folder of a program for a moment after its end.
+      await rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
     },
   }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Stands in for Claude Code in the tests, so they need no plan and no network. It prints the same kinds of lines as
 // Claude Code 2.1.357, and really uses the tools. The question says how to behave.
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { text } from 'node:stream/consumers'
 
 const args = process.argv.slice(2)
@@ -43,8 +43,9 @@ const resumed = args.includes('--resume')
 const id = resumed ? after('--resume') : after('--session-id')
 const sessions = `${process.env.STAND_IN_LOG}.sessions`
 const known = existsSync(sessions) ? readFileSync(sessions, 'utf8').split('\n') : []
-log({ args, question, cwd: process.cwd(), pid: process.pid, env: Object.keys(process.env), attachments: process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS })
+log({ args, question, cwd: process.cwd(), pid: process.pid, env: Object.keys(process.env), keyMode: statSync(after('--mcp-config')).mode & 0o777, attachments: process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS })
 
+if (question.includes('STUBBORN')) process.on('SIGTERM', () => {})
 const fail = (result, more = {}) => {
   say({ type: 'result', subtype: 'success', is_error: true, result, session_id: id, ...more })
   process.exit(1)
