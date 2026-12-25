@@ -319,17 +319,46 @@ fn scan_binary_payload_heuristics(
 }
 
 pub(crate) fn normalize_tarch_label_text(raw: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CaretScript {
+        Normal,
+        Super,
+        Sub,
+    }
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
-    let mut superscript = false;
+    let mut mode = CaretScript::Normal;
     while let Some(c) = chars.next() {
-        if c == '^' && chars.peek() == Some(&'U') {
-            chars.next();
-            superscript = !superscript;
-            continue;
+        if c == '^' {
+            match chars.peek().copied() {
+                Some('U') => {
+                    chars.next();
+                    mode = if mode == CaretScript::Super {
+                        CaretScript::Normal
+                    } else {
+                        CaretScript::Super
+                    };
+                    continue;
+                }
+                Some('L') => {
+                    chars.next();
+                    mode = if mode == CaretScript::Sub {
+                        CaretScript::Normal
+                    } else {
+                        CaretScript::Sub
+                    };
+                    continue;
+                }
+                Some('C') => {
+                    chars.next();
+                    continue;
+                }
+                _ => {}
+            }
         }
-        if superscript {
-            let mapped = match c {
+        let mapped = match mode {
+            CaretScript::Normal => c,
+            CaretScript::Super => match c {
                 '0' => '⁰',
                 '1' => '¹',
                 '2' => '²',
@@ -343,11 +372,24 @@ pub(crate) fn normalize_tarch_label_text(raw: &str) -> String {
                 '+' => '⁺',
                 '-' => '⁻',
                 other => other,
-            };
-            out.push(mapped);
-        } else {
-            out.push(c);
-        }
+            },
+            CaretScript::Sub => match c {
+                '0' => '₀',
+                '1' => '₁',
+                '2' => '₂',
+                '3' => '₃',
+                '4' => '₄',
+                '5' => '₅',
+                '6' => '₆',
+                '7' => '₇',
+                '8' => '₈',
+                '9' => '₉',
+                '+' => '₊',
+                '-' => '₋',
+                other => other,
+            },
+        };
+        out.push(mapped);
     }
     out
 }
@@ -2729,6 +2771,16 @@ mod tests {
     #[test]
     fn test_tarch_superscript_label_normalization() {
         assert_eq!(normalize_tarch_label_text("413.07m^U2^U"), "413.07m²");
+        assert_eq!(
+            normalize_tarch_label_text("热工计算建筑面积(A^L0^L)m^U2^U"),
+            "热工计算建筑面积(A₀)m²"
+        );
+        assert_eq!(normalize_tarch_label_text("C^Lw^L+C^Ltr^L"), "Cw+Ctr");
+        assert_eq!(normalize_tarch_label_text("^C1/1^C-^C33^C立面图"), "1/1-33立面图");
+        assert_eq!(normalize_tarch_label_text("^C微^C"), "微");
+        assert_eq!(normalize_tarch_label_text("2^16"), "2^16");
+        assert_eq!(normalize_tarch_label_text("10^12"), "10^12");
+        assert_eq!(normalize_tarch_label_text("A-1 M-20 ^c ^u ^l ^AB ^"), "A-1 M-20 ^c ^u ^l ^AB ^");
     }
 
     #[test]

@@ -11,6 +11,7 @@
 //! reader in this module runs in linear bounded time with strict finiteness
 //! validation on every decoded float.
 
+use crate::domains::tarch::normalize_tarch_label_text;
 use crate::domains::tarch_binary::{
     decode_cipher, decode_cipher_0c13_keyed, find_string_stream, is_ciphertext,
     is_ciphertext_0c13_keyed, is_text_content, lookup_0c13_key, parse_properties, TchBitReader,
@@ -56,6 +57,8 @@ const T20_0C13_ELEV_HDR34: u64 = 0x304d_0141;
 const T20_0C13_ELEV_ALT_HDR34: u64 = 0x304d_01a0;
 const T20_0C13_COLUMN_HDR34: u64 = 0x304e_0913;
 const T20_0C13_EQUIP_HDR34: u64 = 0x304e_0101;
+const T20_0C13_RUPTURE_HDR34: u64 = 0x304e_0213;
+const T20_0C13_HVACDUCT_TAIL30: u64 = 0x1031_3aaa;
 const T20_0C13_ELEV_ALT_POS_OFFSET: i64 = 61;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1270,8 +1273,6 @@ pub fn stair_detail_polylines(
 }
 
 /// Decode a supported T20 trailing-stream entity using a verified `payload_start`.
-/// `TCH_DIMENSION2` is intentionally left to `tarch::dimension2_stream_entity`,
-/// which preserves typed failure diagnostics and object-scale provenance.
 pub fn decode_entity(
     dxf_name: &str,
     raw: &[u8],
@@ -1280,6 +1281,207 @@ pub fn decode_entity(
     let bits = raw.len() as i64 * 8;
     let stream = find_string_stream(raw, bits);
     decode_entity_with_stream(dxf_name, raw, payload_start, stream)
+}
+
+fn decode_0c13_rupture(
+    dxf_name: &str,
+    raw: &[u8],
+    stream_start: i64,
+    ps: i64,
+) -> Option<TarchDecodedEntity> {
+    let mut r = TchBitReader::new(raw, ps);
+    if r.read_bits(34)? != T20_0C13_RUPTURE_HDR34 {
+        return None;
+    }
+    let y0 = r.read_raw_double()?;
+    let x0 = r.read_raw_double()?;
+    let y1 = r.read_raw_double()?;
+    let x1 = r.read_raw_double()?;
+    if r.position != stream_start
+        || ![x0, y0, x1, y1].into_iter().all(is_valid_coord)
+    {
+        return None;
+    }
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_rupture");
+    dec.start = Some([x0, y0]);
+    dec.end = Some([x1, y1]);
+    dec.center = Some([0.5 * (x0 + x1), 0.5 * (y0 + y1)]);
+    dec.points = vec![[x0, y0], [x1, y1]];
+    dec.properties = read_stream_properties(raw, stream_start);
+    Some(dec)
+}
+
+fn decode_0c13_hvacduct(
+    dxf_name: &str,
+    raw: &[u8],
+    stream_start: i64,
+    ps: i64,
+) -> Option<TarchDecodedEntity> {
+    let mut pos = ps.checked_add(18)?;
+    let limit = stream_start.checked_sub(46)?;
+    while pos <= limit {
+        if TchBitReader::new(raw, pos).read_bits(16) == Some(0x0413) {
+            let mut r = TchBitReader::new(raw, pos + 16);
+            let mut pts = [[0.0; 3]; 3];
+            let mut ok = true;
+            for pt in &mut pts {
+                let (Some((y, _)), Some((z, _)), Some((x, _))) = (
+                    r.read_bit_double_strict(),
+                    r.read_bit_double_strict(),
+                    r.read_bit_double_strict(),
+                ) else {
+                    ok = false;
+                    break;
+                };
+                if !finite_pt([x, y, z]) {
+                    ok = false;
+                    break;
+                }
+                *pt = [x, y, z];
+            }
+            if ok && r.position + 30 == stream_start && r.read_bits(30) == Some(T20_0C13_HVACDUCT_TAIL30) {
+                let [p0, p1, dir] = pts;
+                let mut dec = empty_decoded(dxf_name, TarchEntityKind::Pipe, "tch_0c13_hvacduct");
+                dec.start = Some([p0[0], p0[1]]);
+                dec.end = Some([p1[0], p1[1]]);
+                dec.center = Some([0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])]);
+                dec.properties = read_stream_properties(raw, stream_start);
+                dec.properties.insert("p0_z".to_string(), Some(format!("{:.3}", p0[2])));
+                dec.properties.insert("p1_z".to_string(), Some(format!("{:.3}", p1[2])));
+                dec.properties.insert(
+                    "dir".to_string(),
+                    Some(format!("{:.4},{:.4},{:.4}", dir[0], dir[1], dir[2])),
+                );
+                return Some(dec);
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn decode_0c13_dimension2(
+    dxf_name: &str,
+    raw: &[u8],
+    stream_start: i64,
+    ps: i64,
+) -> Option<TarchDecodedEntity> {
+    let mut pos = ps.checked_add(18)?;
+    let limit = stream_start.checked_sub(16)?;
+    while pos <= limit {
+        if TchBitReader::new(raw, pos).read_bits(16) == Some(0x0213) {
+            let mut r = TchBitReader::new(raw, pos + 16);
+            if let (Some((y, _)), Some((z, _)), Some((x, _))) = (
+                r.read_bit_double_strict(),
+                r.read_bit_double_strict(),
+                r.read_bit_double_strict(),
+            ) {
+                let rem = stream_start - r.position;
+                if finite_pt([x, y, z]) && rem >= 0 && rem % 128 == 0 {
+                    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Dimension, "tch_0c13_dimension2");
+                    dec.center = Some([x, y]);
+                    dec.start = Some([x, y]);
+                    dec.properties = read_stream_properties(raw, stream_start);
+                    return Some(dec);
+                }
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn read_bd3_yxz_checked(r: &mut TchBitReader<'_>) -> Option<[f64; 3]> {
+    let (y, _) = r.read_bit_double_strict()?;
+    let (z, _) = r.read_bit_double_strict()?;
+    let (x, _) = r.read_bit_double_strict()?;
+    finite_pt([x, y, z]).then_some([x, y, z])
+}
+
+fn decode_0c13_multileader(
+    dxf_name: &str,
+    raw: &[u8],
+    stream_start: i64,
+    ps: i64,
+) -> Option<TarchDecodedEntity> {
+    let mut pos = ps.checked_add(18)?;
+    let limit = stream_start.checked_sub(156)?;
+    while pos <= limit {
+        if TchBitReader::new(raw, pos).read_bits(16) == Some(0x0713) {
+            let span = stream_start - (pos + 16);
+            if span >= 140 && (span - 12) % 128 == 0 {
+                let k_all = ((span - 12) / 128) as usize;
+                if (1..=MAX_ELEMENT_COUNT as usize).contains(&k_all) {
+                    let mut r = TchBitReader::new(raw, pos + 16);
+                    let mut pts = Vec::with_capacity(k_all);
+                    let mut valid_len = 0usize;
+                    for _ in 0..k_all {
+                        let (Some(y), Some(x)) = (r.read_raw_double(), r.read_raw_double()) else {
+                            break;
+                        };
+                        if !is_valid_coord(x) || !is_valid_coord(y) {
+                            break;
+                        }
+                        pts.push([x, y]);
+                        valid_len += 1;
+                    }
+                    if valid_len == k_all && r.position + 12 == stream_start {
+                        let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_0c13_multileader");
+                        dec.start = pts.first().copied();
+                        dec.end = pts.last().copied();
+                        dec.center = pts.last().copied();
+                        dec.points = pts;
+                        dec.properties = read_stream_properties(raw, stream_start);
+                        return Some(dec);
+                    }
+                    for k in 1..=valid_len.min(k_all.saturating_sub(1)) {
+                        let mut r2 = TchBitReader::new(raw, pos + 16 + (k as i64) * 128);
+                        if let (Some(a), Some(b)) =
+                            (read_bd3_yxz_checked(&mut r2), read_bd3_yxz_checked(&mut r2))
+                        {
+                            if r2.position == stream_start {
+                                pts.truncate(k);
+                                let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_0c13_multileader_bd3");
+                                dec.start = pts.first().copied();
+                                dec.end = pts.last().copied();
+                                dec.center = pts.last().copied();
+                                dec.points = pts;
+                                dec.properties = read_stream_properties(raw, stream_start);
+                                dec.properties.insert("anchor_a".to_string(), Some(format!("{:.3},{:.3},{:.3}", a[0], a[1], a[2])));
+                                dec.properties.insert("anchor_b".to_string(), Some(format!("{:.3},{:.3},{:.3}", b[0], b[1], b[2])));
+                                return Some(dec);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn decode_0c13_ext_class(
+    dxf_name: &str,
+    raw: &[u8],
+    stream_start: i64,
+    ps: i64,
+) -> Option<TarchDecodedEntity> {
+    match dxf_name.to_ascii_uppercase().as_str() {
+        "TCH_RUPTURE" => decode_0c13_rupture(dxf_name, raw, stream_start, ps),
+        "TCH_SHEET" => {
+            let [pt] = find_0c13_bd3_exact::<1>(raw, ps, stream_start, 0x0413, None)?;
+            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_sheet");
+            dec.center = Some([pt[0], pt[1]]);
+            dec.start = Some([pt[0], pt[1]]);
+            dec.properties = read_stream_properties(raw, stream_start);
+            Some(dec)
+        }
+        "TCH_DBHVACDUCT" => decode_0c13_hvacduct(dxf_name, raw, stream_start, ps),
+        "TCH_DIMENSION2" => decode_0c13_dimension2(dxf_name, raw, stream_start, ps),
+        "TCH_MULTILEADER" => decode_0c13_multileader(dxf_name, raw, stream_start, ps),
+        _ => None,
+    }
 }
 
 fn decode_0c13_mep_or_col(
@@ -1317,7 +1519,7 @@ fn decode_0c13_mep_or_col(
             let mut dec = empty_decoded(dxf_name, TarchEntityKind::Equipment, "tch_0c13_equipment");
             dec.center = Some([pt[0], pt[1]]);
             dec.start = Some([pt[0], pt[1]]);
-            dec.label = label;
+            dec.label = label.map(|s| normalize_tarch_label_text(&s));
             dec.properties = read_stream_properties(raw, stream_start);
             Some(dec)
         }
@@ -1365,7 +1567,7 @@ fn decode_0c13_mep_or_col(
                 .get("VPIPE_DIM_TEXT")
                 .and_then(|v| v.as_ref())
                 .filter(|s| !s.trim().is_empty())
-                .cloned();
+                .map(|s| normalize_tarch_label_text(s));
             Some(dec)
         }
         "TCH_LINESTAIR" => {
@@ -1415,7 +1617,7 @@ pub fn decode_entity_with_stream(
             dec.width = Some(op.width);
             dec.height = Some(op.height);
             dec.thickness = Some(2.0 * op.half_thickness);
-            dec.label = op.usage;
+            dec.label = op.usage.map(|s| normalize_tarch_label_text(&s));
             dec.properties = read_stream_properties(raw, stream_start);
             Some(dec)
         }
@@ -1424,7 +1626,7 @@ pub fn decode_entity_with_stream(
             let mut dec =
                 empty_decoded(dxf_name, TarchEntityKind::Elevation, "tch_acadsharp_elevation");
             dec.center = Some([el.position[0], el.position[1]]);
-            dec.label = el.level;
+            dec.label = el.level.map(|s| normalize_tarch_label_text(&s));
             dec.properties = read_stream_properties(raw, stream_start);
             Some(dec)
         }
@@ -1435,7 +1637,7 @@ pub fn decode_entity_with_stream(
             }
             let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_acadsharp_text");
             dec.center = t.insertion_point;
-            dec.label = t.value;
+            dec.label = t.value.map(|s| normalize_tarch_label_text(&s));
             dec.height = t.height;
             Some(dec)
         }
@@ -1495,7 +1697,7 @@ pub fn decode_entity_with_stream(
             dec.center = Some([di.center[0], di.center[1]]);
             dec.width = Some(di.radius);
             dec.height = Some(di.text_height);
-            dec.label = di.scale_text;
+            dec.label = di.scale_text.map(|s| normalize_tarch_label_text(&s));
             dec.properties.insert("index_label".to_string(), di.index_label);
             dec.properties
                 .insert("drawing_label".to_string(), di.drawing_label);
@@ -1510,6 +1712,14 @@ pub fn decode_entity_with_stream(
         | "TCH_LINESTAIR" => {
             let key = resolve_0c13_key(raw, stream_start, ps)?;
             decode_0c13_mep_or_col(dxf_name, raw, stream_start, ps, key)
+        }
+        "TCH_RUPTURE"
+        | "TCH_SHEET"
+        | "TCH_DBHVACDUCT"
+        | "TCH_DIMENSION2"
+        | "TCH_MULTILEADER" => {
+            let _key = resolve_0c13_key(raw, stream_start, ps)?;
+            decode_0c13_ext_class(dxf_name, raw, stream_start, ps)
         }
         _ => None,
     }
@@ -1732,53 +1942,54 @@ mod tests {
         assert!(!is_valid_coord(8.09e67));
     }
 
-    #[test]
-    fn t20_0c13_wall_and_text_decode_b570_and_preserve_flush_walls() {
-        struct BW(Vec<u8>);
-        impl BW {
-            fn push_bits(&mut self, v: u64, n: usize) {
-                for i in (0..n).rev() {
-                    self.0.push(((v >> i) & 1) as u8);
-                }
-            }
-            fn push_bd(&mut self, v: f64) {
-                if v == 0.0 {
-                    self.push_bits(2, 2);
-                } else if v == 1.0 {
-                    self.push_bits(1, 2);
-                } else {
-                    self.push_bits(0, 2);
-                    for b in v.to_le_bytes() {
-                        self.push_bits(b as u64, 8);
-                    }
-                }
-            }
-            fn push_utf16(&mut self, s: &str) {
-                let units: Vec<u16> = s.encode_utf16().collect();
-                if units.is_empty() {
-                    self.push_bits(2, 2);
-                } else if units.len() <= 255 {
-                    self.push_bits(1, 2);
-                    self.push_bits(units.len() as u64, 8);
-                } else {
-                    self.push_bits(0, 2);
-                    self.push_bits(units.len() as u64, 16);
-                }
-                for u in units {
-                    self.push_bits((u & 0xff) as u64, 8);
-                    self.push_bits((u >> 8) as u64, 8);
-                }
-            }
-            fn into_bytes(self) -> Vec<u8> {
-                let mut out = vec![0u8; self.0.len().div_ceil(8)];
-                for (i, b) in self.0.into_iter().enumerate() {
-                    if b != 0 {
-                        out[i / 8] |= 0x80 >> (i % 8);
-                    }
-                }
-                out
+    struct BW(Vec<u8>);
+    impl BW {
+        fn push_bits(&mut self, v: u64, n: usize) {
+            for i in (0..n).rev() {
+                self.0.push(((v >> i) & 1) as u8);
             }
         }
+        fn push_bd(&mut self, v: f64) {
+            if v == 0.0 {
+                self.push_bits(2, 2);
+            } else if v == 1.0 {
+                self.push_bits(1, 2);
+            } else {
+                self.push_bits(0, 2);
+                for b in v.to_le_bytes() {
+                    self.push_bits(b as u64, 8);
+                }
+            }
+        }
+        fn push_utf16(&mut self, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            if units.is_empty() {
+                self.push_bits(2, 2);
+            } else if units.len() <= 255 {
+                self.push_bits(1, 2);
+                self.push_bits(units.len() as u64, 8);
+            } else {
+                self.push_bits(0, 2);
+                self.push_bits(units.len() as u64, 16);
+            }
+            for u in units {
+                self.push_bits((u & 0xff) as u64, 8);
+                self.push_bits((u >> 8) as u64, 8);
+            }
+        }
+        fn into_bytes(self) -> Vec<u8> {
+            let mut out = vec![0u8; self.0.len().div_ceil(8)];
+            for (i, b) in self.0.into_iter().enumerate() {
+                if b != 0 {
+                    out[i / 8] |= 0x80 >> (i % 8);
+                }
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn t20_0c13_wall_and_text_decode_b570_and_preserve_flush_walls() {
         let enc = |raw: &str| -> String {
             raw.bytes()
                 .map(|b| {
@@ -1969,5 +2180,160 @@ mod tests {
             .expect("0c13 vpipedim");
         assert_eq!(vp.start, Some([895_394.58, 158_241.55]));
         assert_eq!(vp.end, Some([895_394.76, 159_333.49]));
+    }
+
+    #[test]
+    fn t20_0c13_ext_five_classes_decode_and_reject_bad_tails() {
+        let guid = "{B57091A6-F071-40A1-90B5-CF05B09C431A}";
+        // 1. TCH_RUPTURE (exact 0x304e0213 + 4xRD(y0,x0,y1,x1))
+        let mut br = BW(Vec::new());
+        br.push_bits(T20_0C13_RUPTURE_HDR34, 34);
+        for v in [-12_595_968.45_f64, -2_882_841.02, -12_595_489.61, -2_882_841.02] {
+            for b in v.to_le_bytes() {
+                br.push_bits(b as u64, 8);
+            }
+        }
+        let rss = br.0.len() as i64;
+        br.push_utf16(guid);
+        let rend = br.0.len() as i64;
+        let rup = decode_entity_with_stream("TCH_RUPTURE", &br.into_bytes(), Some(0), Some((rss, rend)))
+            .expect("0c13 rupture");
+        assert_eq!(rup.start, Some([-2_882_841.02, -12_595_968.45]));
+        assert_eq!(rup.end, Some([-2_882_841.02, -12_595_489.61]));
+
+        // Negative: extra trailing bit breaks stream_start match.
+        let mut br_bad = BW(Vec::new());
+        br_bad.push_bits(T20_0C13_RUPTURE_HDR34, 34);
+        for v in [1.0_f64, 2.0, 3.0, 4.0] {
+            for b in v.to_le_bytes() {
+                br_bad.push_bits(b as u64, 8);
+            }
+        }
+        br_bad.push_bits(0, 1);
+        let rbss = br_bad.0.len() as i64;
+        br_bad.push_utf16(guid);
+        let rbend = br_bad.0.len() as i64;
+        assert!(decode_entity_with_stream("TCH_RUPTURE", &br_bad.into_bytes(), Some(0), Some((rbss, rbend))).is_none());
+
+        // 2. TCH_SHEET (0x0413 + BD3(y,z,x) == stream_start)
+        let mut bs = BW(Vec::new());
+        bs.push_bits(T20_0C13_TAG, 16);
+        bs.push_bits(0, 2);
+        bs.push_bits(0x0413, 16);
+        bs.push_bd(-12_274_483.44);
+        bs.push_bd(0.0);
+        bs.push_bd(-2_849_636.36);
+        let sss = bs.0.len() as i64;
+        bs.push_utf16(guid);
+        let send = bs.0.len() as i64;
+        let sh = decode_entity_with_stream("TCH_SHEET", &bs.into_bytes(), Some(0), Some((sss, send)))
+            .expect("0c13 sheet");
+        assert_eq!(sh.center, Some([-2_849_636.36, -12_274_483.44]));
+
+        // 3. TCH_DBHVACDUCT (0x0413 + 3xBD3 + tail30 0x10313aaa)
+        let mut bd = BW(Vec::new());
+        bd.push_bits(T20_0C13_TAG, 16);
+        bd.push_bits(0, 2);
+        bd.push_bits(0x0413, 16);
+        for v in [-12_595_728.6_f64, -1360.0, -2_884_146.5, -12_595_728.6, -1360.0, -2_883_994.0, 0.0, 0.0, 1.0] {
+            bd.push_bd(v);
+        }
+        bd.push_bits(T20_0C13_HVACDUCT_TAIL30, 30);
+        let dss = bd.0.len() as i64;
+        bd.push_utf16(guid);
+        let dend = bd.0.len() as i64;
+        let duct = decode_entity_with_stream("TCH_DBHVACDUCT", &bd.into_bytes(), Some(0), Some((dss, dend)))
+            .expect("0c13 hvacduct");
+        assert_eq!(duct.start, Some([-2_884_146.5, -12_595_728.6]));
+        assert_eq!(duct.end, Some([-2_883_994.0, -12_595_728.6]));
+
+        // Negative: wrong 30-bit tail in TCH_DBHVACDUCT rejected.
+        let mut bd_bad = BW(Vec::new());
+        bd_bad.push_bits(T20_0C13_TAG, 16);
+        bd_bad.push_bits(0, 2);
+        bd_bad.push_bits(0x0413, 16);
+        for v in [10.0_f64, 0.0, 20.0, 30.0, 0.0, 40.0, 0.0, 0.0, 1.0] {
+            bd_bad.push_bd(v);
+        }
+        bd_bad.push_bits(T20_0C13_HVACDUCT_TAIL30 ^ 1, 30);
+        let dbss = bd_bad.0.len() as i64;
+        bd_bad.push_utf16(guid);
+        let dbend = bd_bad.0.len() as i64;
+        assert!(decode_entity_with_stream("TCH_DBHVACDUCT", &bd_bad.into_bytes(), Some(0), Some((dbss, dbend))).is_none());
+
+        // 4. TCH_DIMENSION2 (0x0213 + BD3 + rem % 128 == 0)
+        let mut bdim = BW(Vec::new());
+        bdim.push_bits(T20_0C13_TAG, 16);
+        bdim.push_bits(0, 2);
+        bdim.push_bits(0x0213, 16);
+        bdim.push_bd(-24_552.8);
+        bdim.push_bd(0.0);
+        bdim.push_bd(33_607.9);
+        for _ in 0..128 {
+            bdim.push_bits(0, 1);
+        }
+        let dimss = bdim.0.len() as i64;
+        bdim.push_utf16(guid);
+        let dimend = bdim.0.len() as i64;
+        let dim = decode_entity_with_stream("TCH_DIMENSION2", &bdim.into_bytes(), Some(0), Some((dimss, dimend)))
+            .expect("0c13 dimension2");
+        assert_eq!(dim.center, Some([33_607.9, -24_552.8]));
+
+        // Negative: non-multiple-of-128 remainder rejected.
+        let mut bdim_bad = BW(Vec::new());
+        bdim_bad.push_bits(T20_0C13_TAG, 16);
+        bdim_bad.push_bits(0, 2);
+        bdim_bad.push_bits(0x0213, 16);
+        bdim_bad.push_bd(10.0);
+        bdim_bad.push_bd(0.0);
+        bdim_bad.push_bd(20.0);
+        for _ in 0..64 {
+            bdim_bad.push_bits(0, 1);
+        }
+        let dimbss = bdim_bad.0.len() as i64;
+        bdim_bad.push_utf16(guid);
+        let dimbend = bdim_bad.0.len() as i64;
+        assert!(decode_entity_with_stream("TCH_DIMENSION2", &bdim_bad.into_bytes(), Some(0), Some((dimbss, dimbend))).is_none());
+
+        // 5a. TCH_MULTILEADER Form A (k*RD2 + 12-bit tail)
+        let mut bml = BW(Vec::new());
+        bml.push_bits(T20_0C13_TAG, 16);
+        bml.push_bits(0, 2);
+        bml.push_bits(0x0713, 16);
+        for v in [15_009.8_f64, -3_239.7, 15_009.8, -2_200.0] {
+            for b in v.to_le_bytes() {
+                bml.push_bits(b as u64, 8);
+            }
+        }
+        bml.push_bits(0b1010_1010_1010, 12);
+        let mlss = bml.0.len() as i64;
+        bml.push_utf16(guid);
+        let mlend = bml.0.len() as i64;
+        let ml = decode_entity_with_stream("TCH_MULTILEADER", &bml.into_bytes(), Some(0), Some((mlss, mlend)))
+            .expect("0c13 multileader form A");
+        assert_eq!(ml.points, vec![[-3_239.7, 15_009.8], [-2_200.0, 15_009.8]]);
+
+        // 5b. TCH_MULTILEADER Form B (k*RD2 + 2*BD3)
+        let mut bmlb = BW(Vec::new());
+        bmlb.push_bits(T20_0C13_TAG, 16);
+        bmlb.push_bits(0, 2);
+        bmlb.push_bits(0x0713, 16);
+        for v in [-1_008_032.8_f64, -205_720.6, -1_008_710.9, -205_720.6] {
+            for b in v.to_le_bytes() {
+                bmlb.push_bits(b as u64, 8);
+            }
+        }
+        for _ in 0..2 {
+            bmlb.push_bd(-1_977_787.55);
+            bmlb.push_bd(0.0);
+            bmlb.push_bd(491_642.46);
+        }
+        let mlbss = bmlb.0.len() as i64;
+        bmlb.push_utf16(guid);
+        let mlbend = bmlb.0.len() as i64;
+        let mlb = decode_entity_with_stream("TCH_MULTILEADER", &bmlb.into_bytes(), Some(0), Some((mlbss, mlbend)))
+            .expect("0c13 multileader form B");
+        assert_eq!(mlb.points, vec![[-205_720.6, -1_008_032.8], [-205_720.6, -1_008_710.9]]);
+        assert_eq!(mlb.properties.get("anchor_a").and_then(|v| v.as_deref()), Some("491642.460,-1977787.550,0.000"));
     }
 }
