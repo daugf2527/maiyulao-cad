@@ -300,7 +300,11 @@ fn decode_block_insert(
     ps: i64,
     ver: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
-    if !matches!(ver, DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021) || ps < 0 {
+    if !matches!(
+        ver,
+        DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021 | DxfVersion::AC1027
+    ) || ps < 0
+    {
         return None;
     }
     let mut r = TchBitReader::new(raw, ps);
@@ -464,7 +468,7 @@ fn decode_curtain_wall(
     ps: i64,
     ver: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
-    if !matches!(ver, DxfVersion::AC1018 | DxfVersion::AC1021) || ps < 0 {
+    if !matches!(ver, DxfVersion::AC1018 | DxfVersion::AC1021 | DxfVersion::AC1027) || ps < 0 {
         return None;
     }
     let wall = read_t8_wall(raw, ps)

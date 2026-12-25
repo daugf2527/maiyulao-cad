@@ -170,10 +170,13 @@ pub fn read_t6_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn>
     read_column_polygon(raw, after_scale, COL_T6_Y_OFF - 74)
 }
 
-/// Decode an `AC1018` / `AC1021` `tag == 0x05` `TCH_COLUMN`.
-pub fn read_t8_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn> {
+fn read_t8_layout_column(
+    raw: &[u8],
+    payload_start: i64,
+    expected_tag: u64,
+) -> Option<TchLegacyColumn> {
     let (mut r, tag, _scale) = open_after_scale(raw, payload_start)?;
-    if tag != LEGACY_TAG_T8 {
+    if tag != expected_tag {
         return None;
     }
     let after_scale = r.position;
@@ -183,6 +186,11 @@ pub fn read_t8_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn>
         return None;
     }
     read_column_polygon(raw, after_scale, COL_T8_Y_OFF - 74)
+}
+
+/// Decode an `AC1015` / `AC1018` / `AC1021` `tag == 0x05` `TCH_COLUMN`.
+pub fn read_t8_column(raw: &[u8], payload_start: i64) -> Option<TchLegacyColumn> {
+    read_t8_layout_column(raw, payload_start, LEGACY_TAG_T8)
 }
 
 /// Decode an `AC1018` / `AC1021` `tag == 0x06` `TCH_COLUMN` after an empty `TDBXDATAMAP`.
@@ -385,6 +393,7 @@ pub fn decode_legacy_col_or_dim(
 ) -> Option<TarchDecodedEntity> {
     if dxf_name.eq_ignore_ascii_case("TCH_COLUMN") {
         let (col, source) = match version {
+            DxfVersion::AC1015 => (read_t8_column(raw, payload_start)?, "tch_ac1015_t8_column"),
             DxfVersion::AC1018 => {
                 if let Some(c) = read_t6_column(raw, payload_start) {
                     (c, "tch_ac1018_t6_column")
@@ -394,7 +403,22 @@ pub fn decode_legacy_col_or_dim(
                     (read_tag06_column(raw, payload_start)?, "tch_ac1018_tag06_column")
                 }
             }
-            DxfVersion::AC1021 => (read_t8_column(raw, payload_start)?, "tch_ac1021_t8_column"),
+            DxfVersion::AC1021 => {
+                if let Some(c) = read_t8_column(raw, payload_start) {
+                    (c, "tch_ac1021_t8_column")
+                } else {
+                    (read_tag06_column(raw, payload_start)?, "tch_ac1021_tag06_column")
+                }
+            }
+            DxfVersion::AC1027 => {
+                if let Some(c) = read_t8_column(raw, payload_start) {
+                    (c, "tch_ac1027_t8_column")
+                } else if let Some(c) = read_t8_layout_column(raw, payload_start, LEGACY_TAG_06) {
+                    (c, "tch_ac1027_tag06_column")
+                } else {
+                    (read_tag06_column(raw, payload_start)?, "tch_ac1027_tag06_tdb_column")
+                }
+            }
             _ => return None,
         };
         return column_to_decoded(dxf_name, col, source);

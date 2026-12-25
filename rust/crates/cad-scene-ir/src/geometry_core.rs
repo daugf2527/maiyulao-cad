@@ -2110,8 +2110,8 @@ fn mark_outlier_clusters(
         if root == main_root {
             continue;
         }
-        // Protect non-trivial sub-sheets (>= 5% of all entities or > 1/8 of main cluster).
-        if c.count * 20 >= total_count || c.count * 8 > main_c.count {
+        // Protect non-trivial sub-sheets (> 1/8 of main cluster) and enclosing outer frames.
+        if c.count * 8 > main_c.count {
             continue;
         }
         let encloses_main = c.bb.0 <= main_bb.0 + tol
@@ -2122,6 +2122,11 @@ fn mark_outlier_clusters(
             continue;
         }
         let dist = rect_gap_dist(c.bb, main_bb);
+        let is_extreme_island = c.count <= 2 && dist > 20.0 * main_diag;
+        // Protect >= 5% sub-sheets, except 1-2 entity islands far past 20x the main diagonal.
+        if !is_extreme_island && c.count * 20 >= total_count {
+            continue;
+        }
         let union_bb = (
             main_bb.0.min(c.bb.0),
             main_bb.1.min(c.bb.1),
@@ -2130,7 +2135,6 @@ fn mark_outlier_clusters(
         );
         let area_ratio = safe_box_area(union_bb) / main_area;
         let is_remote_inflator = dist > 3.0 * main_diag && area_ratio > 10.0;
-        let is_extreme_island = c.count <= 2 && dist > 20.0 * main_diag;
         if is_remote_inflator || is_extreme_island {
             ejected.insert(root);
         }
@@ -3055,6 +3059,34 @@ mod leaf_bbox_tests {
         assert!((res.sheet.2 - 2_483_887.0).abs() < 1e-6);
         // Raw extents_bbox MUST remain completely untouched.
         assert!((res.extents.0 - 1_169_089.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extreme_two_entity_island_is_ejected_even_at_five_percent_boundary() {
+        // Mirrors real 40-entity sheet with 2 remote DIMENSION outliers at > 20x diagonal.
+        let mut boxes = Vec::new();
+        for k in 0..38 {
+            let x = 79_025_662.0 + ((k % 8) as f64) * 3_500.0;
+            let y = 89_523_118.0 + ((k / 8) as f64) * 3_500.0;
+            boxes.push((x, y, x + 2_000.0, y + 2_000.0));
+        }
+        boxes.push((157_984_871.0, 89_032_657.0, 157_986_121.0, 89_036_297.0));
+        boxes.push((157_984_566.0, 89_030_833.0, 157_985_621.0, 89_032_661.0));
+        let res = compute_smart_bbox_with_stats_and_kinds(&boxes, None).expect("smart bbox");
+        assert_eq!(res.excluded_outlier_clusters, 1);
+        assert_eq!(res.outliers_excluded, 2);
+        assert!(res.sheet.2 - res.sheet.0 < 100_000.0);
+
+        // Tiny 5-entity drawing (3 main + 2 far): > 1/8 main-cluster guard must protect both.
+        let tiny = vec![
+            (0.0, 0.0, 10.0, 10.0),
+            (1.0, 1.0, 11.0, 11.0),
+            (2.0, 2.0, 12.0, 12.0),
+            (5000.0, 0.0, 5010.0, 10.0),
+            (5001.0, 0.0, 5011.0, 10.0),
+        ];
+        let res_tiny = compute_smart_bbox_with_stats_and_kinds(&tiny, None).expect("tiny bbox");
+        assert_eq!(res_tiny.excluded_outlier_clusters, 0);
     }
 
     #[test]

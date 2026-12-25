@@ -178,12 +178,19 @@ pub fn read_legacy_rupture(raw: &[u8], payload_start: i64) -> Option<(TchLegacyR
         }
         LEGACY_TAG_06 => {
             let _fl6 = hr.read_bits(6)?;
-            let after = read_tdb_empty_markers(raw, hr.position)?;
-            let mut tr = TchBitReader::new(raw, after);
-            if tr.read_bits(8)? != RUPTURE_TAG06_POST {
-                return None;
+            let after_tdb = read_tdb_empty_markers(raw, hr.position).and_then(|after| {
+                let mut tr = TchBitReader::new(raw, after);
+                (tr.read_bits(8)? == RUPTURE_TAG06_POST).then_some(tr.position)
+            });
+            if let Some(pos) = after_tdb {
+                pos
+            } else {
+                // AC1027 `tag == 0x06` breaklines reuse the T8 `slot=0x08` header without inline TDB markers.
+                if hr.read_bits(8)? != SYMB_EMPTY_SLOT {
+                    return None;
+                }
+                hr.position.checked_add(6)?
             }
-            tr.position
         }
         LEGACY_TAG_08 => {
             if hr.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
@@ -424,6 +431,7 @@ fn rupture_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
         (DxfVersion::AC1018, LEGACY_TAG_06) => Some("tch_ac1018_tag06_rupture"),
         (DxfVersion::AC1018, LEGACY_TAG_08) => Some("tch_ac1018_tag08_rupture"),
         (DxfVersion::AC1021, LEGACY_TAG_T8) => Some("tch_ac1021_t8_rupture"),
+        (DxfVersion::AC1027, LEGACY_TAG_06) => Some("tch_ac1027_tag06_rupture"),
         _ => None,
     }
 }

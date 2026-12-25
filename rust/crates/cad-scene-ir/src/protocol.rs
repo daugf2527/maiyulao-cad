@@ -278,9 +278,6 @@ impl TarchDecodedEntity {
     /// decoded custom entity across `entity_extract`, `normalize`, `leaf_visit`,
     /// and `TarchEnabler`.
     pub fn renderable(&self, doc_dim_scale: f64, is_paper_space: bool) -> DecodedCustomRenderable {
-        if cad_kernel::domain_lexicons_disabled() {
-            return DecodedCustomRenderable::default();
-        }
         crate::ensure_domain_hooks_bootstrapped();
         if let Some(f) = CUSTOM_RENDERABLE.get() {
             return f(self, doc_dim_scale, is_paper_space);
@@ -358,9 +355,6 @@ pub fn register_enabler_registry(reg: cad_plugin_api::EnablerRegistry) {
 }
 
 fn enabler_registry() -> Option<&'static cad_plugin_api::EnablerRegistry> {
-    if cad_kernel::domain_lexicons_disabled() {
-        return None;
-    }
     crate::ensure_domain_hooks_bootstrapped();
     ENABLER_REGISTRY.get()
 }
