@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 pub(super) mod endpoints;
 mod adjust;
 mod curves;
-mod frozen;
+pub(super) mod frozen;
 mod rebind;
 mod merge;
 mod repair;
@@ -37,6 +37,7 @@ pub(super) struct Links {
     nearest: BTreeSet<Handle>,
     stationary: BTreeSet<(Handle, Handle)>,
     chains: BTreeSet<Handle>,
+    driven_chains: BTreeSet<Handle>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +86,10 @@ impl Links {
         self.dimensions.contains(&id)
     }
 
+    pub(super) fn drives_chain(&self, id: Handle) -> bool {
+        self.driven_chains.contains(&id)
+    }
+
     pub(super) fn merge_supports(&mut self, step: Self) {
         self.lines.extend(step.lines);
         self.hatches.extend(step.hatches);
@@ -92,6 +97,7 @@ impl Links {
         self.nearest.extend(step.nearest);
         self.stationary.extend(step.stationary);
         self.chains.extend(step.chains);
+        self.driven_chains.extend(step.driven_chains);
     }
 
     pub(super) fn retain_live_lines(&mut self, deleted: &HashSet<Handle>) {
@@ -104,6 +110,11 @@ impl Links {
         let mut snaps: HashSet<_> = self.stationary.iter().copied().collect();
         frozen::add_snaps(doc, &self.chains, &mut snaps).map_err(CadError::invalid_args)?;
         for &id in &self.dimensions {
+            if self.drives_chain(id) {
+                let sources = dim_links::chain::validate(doc, id).map_err(CadError::invalid_args)?;
+                snaps.extend(sources.map(|h| (id, h)));
+                continue;
+            }
             endpoints::validate_snaps(doc, id, self.nearest.contains(&id))
                 .map_err(CadError::invalid_args)?;
             let d = dim_links::data(doc, id)
@@ -157,6 +168,7 @@ impl Links {
                     if let Some(d) = dim_links::data(doc, r) {
                         if d.references.iter().any(|slot| slot.len() > 1)
                             && dim_links::references(doc, r, h)
+                            && !self.drives_chain(r)
                         {
                             if self.dimensions.contains(&r)
                                 || d.references.iter().flatten().flat_map(dim_links::supports)
@@ -234,6 +246,7 @@ impl Links {
             nearest: BTreeSet::new(),
             stationary: BTreeSet::new(),
             chains: BTreeSet::new(),
+            driven_chains: BTreeSet::new(),
         };
         for &h in inputs {
             let c = doc.get_entity(h).ok_or("missing support")?.common();
@@ -246,6 +259,11 @@ impl Links {
                     links.hatches.insert(id);
                 } else if dim_links::references(doc, id, h) {
                     links.dimensions.insert(id);
+                    if reconnect && dim_links::data(doc, id).is_some_and(|d| {
+                        d.references.iter().any(|slot| slot.len() > 1)
+                    }) {
+                        links.driven_chains.insert(id);
+                    }
                     if reconnect && dim_links::data(doc, id).is_some_and(|d| {
                         d.references.iter().flatten().any(|r| r.osnap_type == dim_links::NEAREST)
                     }) {

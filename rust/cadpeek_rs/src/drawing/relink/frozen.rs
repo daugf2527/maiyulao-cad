@@ -1,5 +1,6 @@
-//! Preserve an opaque perpendicular/apparent-intersection chain only when
-//! its complete input and output objects stay untouched. No snap is solved.
+//! Validate the shared topology of perpendicular/apparent-intersection chains.
+//! Stationary chains retain their complete inputs and display unchanged.
+//! Explicitly driven chains also require geometric validation in dim_links::chain.
 use super::{
     dim_links, geometry, BTreeSet, CadDocument, CadError, EntityType, Handle, HashSet, Links,
 };
@@ -9,7 +10,7 @@ use acadrust::{entities::Dimension, Vector3};
 const PERPENDICULAR: u8 = 8;
 const APPARENT_INTERSECTION: u8 = 11;
 
-fn sources(doc: &CadDocument, id: Handle) -> Option<[Handle; 3]> {
+pub(in crate::drawing) fn sources(doc: &CadDocument, id: Handle) -> Option<[Handle; 3]> {
     let data = dim_links::data(doc, id)?;
     let [first, second, a, b] = &data.references;
     let [foot, previous] = second.as_slice() else {
@@ -86,22 +87,7 @@ pub(super) fn add_snaps(
         let edges = sources(doc, id).ok_or_else(|| format!("invalid stationary DIMASSOC {id}"))?;
         snaps.extend(edges.map(|h| (id, h)));
     }
-    // An extra reactor outside the HATCH would otherwise escape local checks.
-    for e in doc.entities() {
-        let c = e.common();
-        for &id in &c.reactors {
-            if chains.contains(&id)
-                && !dim_links::references(doc, id, c.handle)
-                && !dim_links::data(doc, id).is_some_and(|d| d.dimension == c.handle)
-            {
-                return Err(format!(
-                    "unexpected stationary DIMASSOC {id} on {}",
-                    c.handle
-                ));
-            }
-        }
-    }
-    Ok(())
+    dim_links::verify_sources(doc, chains)
 }
 
 pub(super) fn verify(

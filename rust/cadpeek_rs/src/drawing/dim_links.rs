@@ -1,5 +1,6 @@
 //! Resolve DIMASSOC once per object against the final batch. Only the exact
 //! edges solved here are exemptions from the incoming-reference guard.
+pub(super) mod chain;
 mod display;
 mod ink;
 pub(super) mod joint;
@@ -148,10 +149,13 @@ fn endpoint_change(batch: &Batch, h: Handle) -> bool {
 
 fn solve(
     original: &CadDocument,
-    doc: &CadDocument,
+    doc: &mut CadDocument,
     batch: &Batch,
     id: Handle,
 ) -> Result<(Vec<Vector3>, BTreeSet<Handle>), String> {
+    if batch.relink.as_ref().is_some_and(|links| links.drives_chain(id)) {
+        return chain::solve(original, doc, batch, id);
+    }
     let d = data(original, id).ok_or("invalid DIMASSOC")?;
     let Some(EntityType::Dimension(dim)) = original.get_entity(d.dimension) else {
         return Err("missing dimension".into());
@@ -220,11 +224,23 @@ fn solve(
 
 // Checking only the slots cannot detect an additional reactor from a
 // third entity. Scan once for all driven objects, including fixed endpoints.
-fn verify_sources(doc: &CadDocument, ids: &BTreeSet<Handle>) -> Result<(), String> {
+pub(super) fn verify_sources(doc: &CadDocument, ids: &BTreeSet<Handle>) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
     }
-    for e in doc.entities() {
+    // CadDocument::entities omits BLOCK/ENDBLK. Imported delimiters and
+    // nested ATTRIBs also carry reactors and cannot be direct LINE sources.
+    let markers = doc.block_records.iter()
+        .flat_map(|b| [b.block_entity_handle, b.block_end_handle])
+        .filter_map(|h| doc.get_entity(h));
+    for e in doc.entities().chain(markers) {
+        if let Some(insert) = cad_kernel::as_insert(e) {
+            for attr in &insert.attributes {
+                if let Some(id) = attr.common.reactors.iter().find(|&r| ids.contains(r)) {
+                    return Err(format!("unexpected DIMASSOC reactor {id} on {}", attr.common.handle));
+                }
+            }
+        }
         let c = e.common();
         for &id in &c.reactors {
             if ids.contains(&id)
@@ -377,6 +393,10 @@ fn verify_driven(working: &CadDocument, read: &CadDocument, id: Handle) -> Resul
         {
             return Err(bad());
         }
+    }
+    if d.references.iter().any(|slot| slot.len() > 1) {
+        chain::validate(read, id).map_err(|_| bad())?;
+        return Ok(());
     }
     let points = witnesses(dim).map_err(|_| bad())?;
     for (slot, p) in d.references.iter().zip(points) {

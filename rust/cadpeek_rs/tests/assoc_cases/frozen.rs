@@ -83,7 +83,7 @@ fn stationary_chain_preserves_intersection_and_all_display_members() {
 }
 
 #[test]
-fn stationary_chain_rejects_nonreciprocal_or_moving_sources_and_partition() {
+fn stationary_chain_rejects_nonreciprocal_sources_lost_intersection_and_partition() {
     let (base, driver, sources, _, id) = fixture();
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("reject.dwg");
@@ -101,7 +101,7 @@ fn stationary_chain_rejects_nonreciprocal_or_moving_sources_and_partition() {
     }
     let src = dir.path().join("in.dwg");
     DwgWriter::write_to_file(&src, &base).unwrap();
-    for ops in [reconnect(sources[2], 5.), json!([split(driver)])] {
+    for ops in [reconnect(sources[2], 15.), json!([split(driver)])] {
         assert!(edit(&src, &out, ops).is_err());
         assert!(!out.exists());
     }
@@ -119,6 +119,121 @@ fn stationary_chain_rejects_nonreciprocal_or_moving_sources_and_partition() {
         .push(id);
     let src = dir.path().join("extra.dwg");
     DwgWriter::write_to_file(&src, &extra).unwrap();
-    assert!(edit(&src, &out, reconnect(driver, 5.)).is_err());
+    for h in [driver, sources[2]] {
+        let err = edit(&src, &out, reconnect(h, 5.)).unwrap_err();
+        assert!(err.contains("unexpected DIMASSOC reactor"), "{err}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn chained_dimension_rejects_a_reactor_on_a_hidden_block_marker() {
+    let (doc, lower, [_, _, upper], _, id) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let initial = dir.path().join("initial.dwg");
+    DwgWriter::write_to_file(&initial, &doc).unwrap();
+    let mut doc = DwgReader::from_file(&initial).unwrap().read().unwrap();
+    let marker = doc
+        .block_records
+        .get("*Model_Space")
+        .unwrap()
+        .block_entity_handle;
+    doc.get_entity_mut(marker)
+        .unwrap()
+        .common_mut()
+        .reactors
+        .push(id);
+    let src = dir.path().join("with-marker.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+    assert!(before
+        .get_entity(marker)
+        .unwrap()
+        .common()
+        .reactors
+        .contains(&id));
+    let out = dir.path().join("reject.dwg");
+    for h in [lower, upper] {
+        let err = edit(&src, &out, reconnect(h, 5.)).unwrap_err();
+        assert!(err.contains("unexpected DIMASSOC reactor"), "{err}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn driven_chain_recomputes_crossing_and_foot_on_each_reopen() {
+    let (doc, _, [foot, prior, upper], dim, id) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let mut current = src;
+    for (dy, y, t, file) in [(5., 55., 0.25, "out.dwg"), (-5., 50., 0.5, "back.dwg")] {
+        let out = dir.path().join(file);
+        edit(&current, &out, reconnect(upper, dy)).unwrap();
+        let read = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::Dimension(d)) = read.get_entity(dim) else {
+            panic!()
+        };
+        let Dimension::Aligned(d) = d.as_ref() else {
+            panic!()
+        };
+        assert_eq!(d.first_point, Vector3::new(20., 50., 0.));
+        assert_eq!(d.second_point, Vector3::new(80., y, 0.));
+        assert_eq!(d.base.actual_measurement, 60f64.hypot(y - 50.));
+        let Some(ObjectType::Associative(obj)) = read.objects.get(&id) else {
+            panic!()
+        };
+        let AssociativeData::DimensionAssociation(data) = &obj.data else {
+            panic!()
+        };
+        let [a, b] = data.references[1].as_slice() else {
+            panic!()
+        };
+        assert_eq!([a.osnap_distance, b.osnap_distance], [t, t]);
+        assert_eq!(a.xrefs, [foot]);
+        assert_eq!(b.xrefs, [prior]);
+        assert_eq!(b.intersection_objects, [upper]);
+        for h in [foot, prior] {
+            assert_eq!(read.get_entity(h), before.get_entity(h));
+        }
+        current = out;
+    }
+}
+
+#[test]
+fn driven_chain_rejects_stale_parameters_and_clamped_feet_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("reject.dwg");
+    for (i, t) in [
+        (0, 1f64.next_up()),
+        (1, 1f64.next_up()),
+        (0, 0.5f64.next_down()),
+        (1, 0.5f64.next_up()),
+    ] {
+        let (mut doc, _, [_, _, upper], _, id) = fixture();
+        let Some(ObjectType::Associative(obj)) = doc.objects.get_mut(&id) else {
+            panic!()
+        };
+        let AssociativeData::DimensionAssociation(data) = &mut obj.data else {
+            panic!()
+        };
+        data.references[1][i].osnap_distance = t;
+        let src = dir.path().join(format!("invalid-{i}-{}.dwg", t.to_bits()));
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let err = edit(&src, &out, reconnect(upper, 5.)).unwrap_err();
+        assert!(err.contains("stale or locked DIMASSOC chain"), "{err}");
+        assert!(!out.exists());
+    }
+    let (mut doc, _, [foot, _, upper], _, _) = fixture();
+    let Some(EntityType::Line(l)) = doc.get_entity_mut(foot) else {
+        panic!()
+    };
+    l.start.y = 54.;
+    l.end.y = 46.;
+    let src = dir.path().join("clamp.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let err = edit(&src, &out, reconnect(upper, 5.)).unwrap_err();
+    assert!(err.contains("interior DIMASSOC chain parameter"), "{err}");
     assert!(!out.exists());
 }
