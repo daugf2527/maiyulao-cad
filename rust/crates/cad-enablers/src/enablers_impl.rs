@@ -713,15 +713,76 @@ pub struct UnmatchedCustomEntitySample {
     pub warnings: Vec<String>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Whole-drawing per-DXF-class custom entity decode counts (never capped at `max_samples`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomClassDecodeStats {
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub native_decoded: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub proxy_graphics_only: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub metadata_only: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_by_cap: usize,
+}
+
+fn normalize_class_key(dxf_name: &str, cpp_class_name: &str) -> String {
+    let raw = if !dxf_name.trim().is_empty() {
+        dxf_name.trim()
+    } else if !cpp_class_name.trim().is_empty() {
+        cpp_class_name.trim()
+    } else {
+        "UNKNOWN"
+    };
+    raw.to_ascii_uppercase()
+}
+
+fn record_decoded_class_stat(
+    by_dxf_class: &mut BTreeMap<String, CustomClassDecodeStats>,
+    by_geometry_status: &mut BTreeMap<String, usize>,
+    class_key: String,
+    geometry_status: &str,
+) {
+    *by_geometry_status
+        .entry(geometry_status.to_string())
+        .or_insert(0) += 1;
+    let stat = by_dxf_class.entry(class_key).or_default();
+    stat.total += 1;
+    match geometry_status {
+        "native_decoded" => stat.native_decoded += 1,
+        "proxy_graphics_only" => stat.proxy_graphics_only += 1,
+        _ => stat.metadata_only += 1,
+    }
+}
+
+#[derive(Default)]
+struct OverflowEnablerCounts {
+    by_enabler: BTreeMap<String, usize>,
+    matched_by_class: BTreeMap<String, usize>,
+    unmatched_total: usize,
+    unmatched_by_class: BTreeMap<String, usize>,
+}
+
 /// Summary report of all document custom entities decoded through [`default_enabler_registry`]
 /// backed by real `acadrust::classes::{arch, civil, map3d}` and `CadDocument::object_data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocumentEnablersReport {
     pub matched_total: usize,
     pub by_enabler: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_geometry_status: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_dxf_class: BTreeMap<String, CustomClassDecodeStats>,
     pub samples: Vec<DecodedCustomEntitySample>,
     #[serde(default)]
     pub unmatched_total: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unmatched_by_class: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmatched_samples: Vec<UnmatchedCustomEntitySample>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -758,7 +819,7 @@ fn count_overflow_custom_entity(
     doc: &CadDocument,
     ent: &EntityType,
     reg: &EnablerRegistry,
-    counts: &mut (BTreeMap<String, usize>, usize),
+    counts: &mut OverflowEnablerCounts,
 ) {
     let has_od = !doc.object_data(ent.common().handle).is_empty();
     let lookup_names = match ent {
@@ -794,11 +855,139 @@ fn count_overflow_custom_entity(
         _ => has_od.then_some(("ADE_OBJECTDATA", "AcMapObjectData")),
     };
     if let Some((dxf_name, cpp_name)) = lookup_names {
+        let cls_key = normalize_class_key(dxf_name, cpp_name);
         if let Some(enabler) = reg.lookup(dxf_name, cpp_name) {
-            *counts.0.entry(enabler.id().to_string()).or_insert(0) += 1;
+            *counts.by_enabler.entry(enabler.id().to_string()).or_insert(0) += 1;
+            *counts.matched_by_class.entry(cls_key).or_insert(0) += 1;
         } else {
-            counts.1 += 1;
+            counts.unmatched_total += 1;
+            *counts.unmatched_by_class.entry(cls_key).or_insert(0) += 1;
         }
+    }
+}
+
+struct EnablerReportContext {
+    sources: Vec<&'static str>,
+    map3d_sidecars: Vec<Option<Value>>,
+    overflow: OverflowEnablerCounts,
+    max_samples: usize,
+    truncated: bool,
+}
+
+fn build_enablers_report(
+    decoded: Vec<cad_plugin_api::BatchDecodeRecord>,
+    ctx: EnablerReportContext,
+) -> DocumentEnablersReport {
+    let mut by_enabler: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_geometry_status: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_dxf_class: BTreeMap<String, CustomClassDecodeStats> = BTreeMap::new();
+    let mut samples: Vec<DecodedCustomEntitySample> = Vec::new();
+    let mut unmatched_total: usize = 0;
+    let mut unmatched_by_class: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unmatched_samples: Vec<UnmatchedCustomEntitySample> = Vec::new();
+    for ((item, src), sidecar_od) in decoded
+        .into_iter()
+        .zip(ctx.sources.into_iter())
+        .zip(ctx.map3d_sidecars.into_iter())
+    {
+        let usable_primitives = item.output.primitives.len();
+        let has_proxy_graphics = usable_primitives > 0;
+        let cls_key = normalize_class_key(&item.dxf_name, &item.cpp_class_name);
+        if let Some(eid) = item.enabler_id {
+            *by_enabler.entry(eid.clone()).or_insert(0) += 1;
+            let mut props = item.output.semantic_props;
+            let mut overlap_enablers: Vec<String> = if item.matched_enabler_ids.len() > 1 {
+                item.matched_enabler_ids
+            } else {
+                Vec::new()
+            };
+            if eid != "enabler-map3d" {
+                if let Some(od_val) = sidecar_od {
+                    props.insert("map3d_object_data".into(), od_val);
+                    if overlap_enablers.is_empty() {
+                        overlap_enablers.push(eid.clone());
+                    }
+                    if !overlap_enablers.iter().any(|x| x == "enabler-map3d") {
+                        overlap_enablers.push("enabler-map3d".to_string());
+                    }
+                }
+            }
+            let geometry_status = props
+                .get("geometry_status")
+                .and_then(Value::as_str)
+                .unwrap_or("metadata_only")
+                .to_string();
+            record_decoded_class_stat(
+                &mut by_dxf_class,
+                &mut by_geometry_status,
+                cls_key,
+                &geometry_status,
+            );
+            let semantics_status = props
+                .get("semantics_status")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_string();
+            let measurable = props
+                .get("capabilities")
+                .and_then(|c| c.get("geometry"))
+                .and_then(|g| g.get("measurable"))
+                .and_then(Value::as_bool)
+                .unwrap_or(geometry_status != "metadata_only");
+            if samples.len() < ctx.max_samples {
+                samples.push(DecodedCustomEntitySample {
+                    handle: format!("{:X}", item.handle),
+                    enabler_id: eid,
+                    source: src.to_string(),
+                    geometry_status,
+                    semantics_status,
+                    measurable,
+                    usable_primitives,
+                    has_proxy_graphics,
+                    overlap_enablers,
+                    warnings: item.output.warnings,
+                    semantic_props: props,
+                });
+            }
+        } else {
+            unmatched_total += 1;
+            *unmatched_by_class.entry(cls_key).or_insert(0) += 1;
+            if unmatched_samples.len() < ctx.max_samples {
+                unmatched_samples.push(UnmatchedCustomEntitySample {
+                    handle: format!("{:X}", item.handle),
+                    dxf_name: item.dxf_name,
+                    cpp_class_name: item.cpp_class_name,
+                    source: src.to_string(),
+                    has_proxy_graphics,
+                    usable_primitives,
+                    warnings: item.output.warnings,
+                });
+            }
+        }
+    }
+    for (k, v) in ctx.overflow.by_enabler {
+        *by_enabler.entry(k).or_insert(0) += v;
+    }
+    for (k, v) in ctx.overflow.matched_by_class {
+        let stat = by_dxf_class.entry(k).or_default();
+        stat.total += v;
+        stat.skipped_by_cap += v;
+    }
+    for (k, v) in ctx.overflow.unmatched_by_class {
+        *unmatched_by_class.entry(k).or_insert(0) += v;
+    }
+    unmatched_total += ctx.overflow.unmatched_total;
+    let matched_total = by_enabler.values().sum();
+    DocumentEnablersReport {
+        matched_total,
+        by_enabler,
+        by_geometry_status,
+        by_dxf_class,
+        samples,
+        unmatched_total,
+        unmatched_by_class,
+        unmatched_samples,
+        truncated: ctx.truncated,
     }
 }
 
@@ -818,7 +1007,7 @@ pub fn decode_document_custom_entities_with_registry(
     let mut raw_views: Vec<CustomEntityRawView> = Vec::new();
     let mut sources: Vec<&'static str> = Vec::new();
     let mut map3d_sidecars: Vec<Option<Value>> = Vec::new();
-    let mut overflow = (BTreeMap::<String, usize>::new(), 0usize);
+    let mut overflow = OverflowEnablerCounts::default();
     let mut truncated = false;
     for ent in doc.entities() {
         if raw_views.len() >= max_entities {
@@ -1128,93 +1317,16 @@ pub fn decode_document_custom_entities_with_registry(
     }
 
     let decoded = reg.decode_batch(&raw_views);
-    let mut by_enabler: BTreeMap<String, usize> = BTreeMap::new();
-    let mut samples: Vec<DecodedCustomEntitySample> = Vec::new();
-    let mut unmatched_total: usize = 0;
-    let mut unmatched_samples: Vec<UnmatchedCustomEntitySample> = Vec::new();
-    for ((item, src), sidecar_od) in decoded
-        .into_iter()
-        .zip(sources.into_iter())
-        .zip(map3d_sidecars.into_iter())
-    {
-        let usable_primitives = item.output.primitives.len();
-        let has_proxy_graphics = usable_primitives > 0;
-        if let Some(eid) = item.enabler_id {
-            *by_enabler.entry(eid.clone()).or_insert(0) += 1;
-            let mut props = item.output.semantic_props;
-            let mut overlap_enablers: Vec<String> = if item.matched_enabler_ids.len() > 1 {
-                item.matched_enabler_ids
-            } else {
-                Vec::new()
-            };
-            if eid != "enabler-map3d" {
-                if let Some(od_val) = sidecar_od {
-                    props.insert("map3d_object_data".into(), od_val);
-                    if overlap_enablers.is_empty() {
-                        overlap_enablers.push(eid.clone());
-                    }
-                    if !overlap_enablers.iter().any(|x| x == "enabler-map3d") {
-                        overlap_enablers.push("enabler-map3d".to_string());
-                    }
-                }
-            }
-            let geometry_status = props
-                .get("geometry_status")
-                .and_then(Value::as_str)
-                .unwrap_or("metadata_only")
-                .to_string();
-            let semantics_status = props
-                .get("semantics_status")
-                .and_then(Value::as_str)
-                .unwrap_or("none")
-                .to_string();
-            let measurable = props
-                .get("capabilities")
-                .and_then(|c| c.get("geometry"))
-                .and_then(|g| g.get("measurable"))
-                .and_then(Value::as_bool)
-                .unwrap_or(geometry_status != "metadata_only");
-            if samples.len() < max_samples {
-                samples.push(DecodedCustomEntitySample {
-                    handle: format!("{:X}", item.handle),
-                    enabler_id: eid,
-                    source: src.to_string(),
-                    geometry_status,
-                    semantics_status,
-                    measurable,
-                    usable_primitives,
-                    has_proxy_graphics,
-                    overlap_enablers,
-                    warnings: item.output.warnings,
-                    semantic_props: props,
-                });
-            }
-        } else {
-            unmatched_total += 1;
-            if unmatched_samples.len() < max_samples {
-                unmatched_samples.push(UnmatchedCustomEntitySample {
-                    handle: format!("{:X}", item.handle),
-                    dxf_name: item.dxf_name,
-                    cpp_class_name: item.cpp_class_name,
-                    source: src.to_string(),
-                    has_proxy_graphics,
-                    usable_primitives,
-                    warnings: item.output.warnings,
-                });
-            }
-        }
-    }
-    overflow.0.into_iter().for_each(|(k, v)| *by_enabler.entry(k).or_insert(0) += v);
-    unmatched_total += overflow.1;
-    let matched_total = by_enabler.values().sum();
-    DocumentEnablersReport {
-        matched_total,
-        by_enabler,
-        samples,
-        unmatched_total,
-        unmatched_samples,
-        truncated,
-    }
+    build_enablers_report(
+        decoded,
+        EnablerReportContext {
+            sources,
+            map3d_sidecars,
+            overflow,
+            max_samples,
+            truncated,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1532,8 +1644,47 @@ mod tests {
         assert!(rep.truncated);
         assert_eq!(rep.matched_total, 5);
         assert_eq!(rep.by_enabler.get("enabler-tarch"), Some(&5));
+        assert_eq!(rep.by_geometry_status.get("metadata_only"), Some(&1));
+        assert_eq!(
+            rep.by_dxf_class.get("TCH_WALL"),
+            Some(&CustomClassDecodeStats {
+                total: 5,
+                native_decoded: 0,
+                proxy_graphics_only: 0,
+                metadata_only: 1,
+                skipped_by_cap: 4,
+            })
+        );
         assert_eq!(rep.unmatched_total, 3);
+        assert_eq!(rep.unmatched_by_class.get("CUSTOM_FOO"), Some(&3));
         assert_eq!(rep.samples.len(), 1);
         assert_eq!(rep.unmatched_samples.len(), 1);
+    }
+
+    #[test]
+    fn test_full_per_class_counts_never_truncated_by_max_samples() {
+        use acadrust::entities::UnknownEntity;
+        let mut doc = CadDocument::new();
+        for _ in 0..20 {
+            doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_WALL")))
+                .unwrap();
+        }
+        for _ in 0..5 {
+            doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_PIPE")))
+                .unwrap();
+        }
+        for _ in 0..3 {
+            doc.add_entity(EntityType::Unknown(UnknownEntity::new("VENDOR_BAR")))
+                .unwrap();
+        }
+        let rep = decode_document_custom_entities(&doc, &HashMap::new(), 100, 1);
+        assert!(!rep.truncated);
+        assert_eq!(rep.samples.len(), 1);
+        assert_eq!(rep.unmatched_samples.len(), 1);
+        assert_eq!(rep.matched_total, 25);
+        assert_eq!(rep.by_dxf_class.get("TCH_WALL").map(|s| s.total), Some(20));
+        assert_eq!(rep.by_dxf_class.get("TCH_PIPE").map(|s| s.total), Some(5));
+        assert_eq!(rep.unmatched_total, 3);
+        assert_eq!(rep.unmatched_by_class.get("VENDOR_BAR"), Some(&3));
     }
 }

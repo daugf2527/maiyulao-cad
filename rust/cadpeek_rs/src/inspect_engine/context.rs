@@ -204,6 +204,8 @@ impl<'a> DocViewContext<'a> {
 /// Mutable accumulator collected during the active layout entity pass.
 pub(crate) struct ExtractionAccum {
     pub visible_entities: usize,
+    pub tarch_decoded_count: usize,
+    pub unknown_decoded_count: usize,
     pub proxy_fallback_extracted_count: usize,
     pub unextracted_proxy_count: usize,
     pub proxy_banners_filtered: usize,
@@ -232,6 +234,8 @@ impl ExtractionAccum {
     pub(crate) fn with_capacity(ent_count: usize, retain_rows: bool) -> Self {
         Self {
             visible_entities: 0,
+            tarch_decoded_count: 0,
+            unknown_decoded_count: 0,
             proxy_fallback_extracted_count: 0,
             unextracted_proxy_count: 0,
             proxy_banners_filtered: 0,
