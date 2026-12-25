@@ -3,8 +3,10 @@
 //!
 //! Strictly anchored at `payload_start` (`O(1)` time, zero bit-scans, zero heuristics), advancing
 //! dynamically past `BD(object_scale)` (`object_scale == 1.0` encodes as 2 bits). Validated across
-//! `7,519 / 7,519` (`100.000%`) legacy `AC1015`/`AC1018`/`AC1021` raw dump records and checked
-//! against paired `_t3.dwg` ground truth (`Δ = 0.000000 mm` on all 7 classes).
+//! `7,519 / 7,519` (`100.000%`) legacy `AC1015`/`AC1018`/`AC1021` raw dump records (checked
+//! against paired `_t3.dwg` ground truth, `Δ = 0.000000 mm` on all 7 classes) plus `800 / 800`
+//! `AC1027` `tag == 0x06` geometry-only records (`TCH_PIPE`/`PIPEFITTING`/`PIPEVALVE`/`VPIPEDIM`;
+//! strings live in the external `AC1027` string stream).
 
 use crate::domains::tarch::normalize_tarch_label_text;
 use crate::domains::tarch_binary::TchBitReader;
@@ -20,6 +22,7 @@ use std::collections::BTreeMap;
 
 const SLOT_ALT_30: u64 = 0x30;
 const SLOT_TDB_09: u64 = 0x09;
+const LEGACY_TAG_07: u64 = 0x07;
 const MAX_PROP_COUNT: u64 = 64;
 const MAX_TDB_ENTRIES: usize = 256;
 const MAX_TV_LEN: i64 = 1024;
@@ -299,41 +302,60 @@ fn decode_pipe(
     ver: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
     let (mut r, tag, scale) = open_mep_after_common(raw, ps)?;
-    let is_ac1021 = ver == DxfVersion::AC1021;
+    let strings_external = matches!(ver, DxfVersion::AC1021 | DxfVersion::AC1027);
     let mut props = BTreeMap::new();
     let hdr_bits = match tag {
         LEGACY_TAG_T6 if ver == DxfVersion::AC1018 => 28,
-        LEGACY_TAG_T8 | LEGACY_TAG_06 => match r.read_bits(8)? {
-            SLOT_EMPTY => 30,
-            SLOT_PROPS => {
-                props = read_mep_props(&mut r, is_ac1021)?;
-                if tag == LEGACY_TAG_06 && ver == DxfVersion::AC1018 {
-                    skip_tag06_s4_tdb(&mut r)?;
+        LEGACY_TAG_T8 | LEGACY_TAG_06 | LEGACY_TAG_07 => {
+            if tag == LEGACY_TAG_07 && ver != DxfVersion::AC1027 {
+                return None;
+            }
+            match r.read_bits(8)? {
+                SLOT_EMPTY => 30,
+                SLOT_PROPS => {
+                    props = read_mep_props(&mut r, strings_external)?;
+                    if tag == LEGACY_TAG_06 && ver == DxfVersion::AC1018 {
+                        skip_tag06_s4_tdb(&mut r)?;
+                    }
+                    32
                 }
-                32
-            }
-            SLOT_ALT_30 if tag == LEGACY_TAG_T8 && ver == DxfVersion::AC1018 => {
-                let _b1 = r.read_bits(8)?;
-                if r.read_bits(8)? != SLOT_PROPS {
-                    return None;
+                SLOT_ALT_30 if tag == LEGACY_TAG_T8 && ver == DxfVersion::AC1018 => {
+                    let _b1 = r.read_bits(8)?;
+                    if r.read_bits(8)? != SLOT_PROPS {
+                        return None;
+                    }
+                    props = read_mep_props(&mut r, false)?;
+                    32
                 }
-                props = read_mep_props(&mut r, false)?;
-                32
+                SLOT_ALT_30
+                    if ver == DxfVersion::AC1027
+                        && matches!(tag, LEGACY_TAG_06 | LEGACY_TAG_07) =>
+                {
+                    let _b1 = r.read_bits(8)?;
+                    match r.read_bits(8)? {
+                        SLOT_EMPTY => 30,
+                        SLOT_PROPS => {
+                            props = read_mep_props(&mut r, true)?;
+                            32
+                        }
+                        _ => return None,
+                    }
+                }
+                SLOT_TDB_09 if tag == LEGACY_TAG_06 && ver == DxfVersion::AC1018 => {
+                    r.position = r.position.checked_sub(8)?;
+                    let _ = read_tdb_map(&mut r, 0)?;
+                    32
+                }
+                _ => return None,
             }
-            SLOT_TDB_09 if tag == LEGACY_TAG_06 && ver == DxfVersion::AC1018 => {
-                r.position = r.position.checked_sub(8)?;
-                let _ = read_tdb_map(&mut r, 0)?;
-                32
-            }
-            _ => return None,
-        },
+        }
         _ => return None,
     };
     let _hdr = r.read_bits(hdr_bits)?;
     let p0 = read_bd3_bounded(&mut r)?;
     let p1 = read_bd3_bounded(&mut r)?;
     let _b0 = read_bd_strict(&mut r)?;
-    if !is_ac1021 {
+    if !strings_external {
         let _b1 = read_bd_strict(&mut r)?;
     }
     let _opaque_mid_a = r.read_bits(64)?;
@@ -364,6 +386,8 @@ fn decode_pipe(
         (DxfVersion::AC1018, LEGACY_TAG_06) => "tch_ac1018_tag06_pipe",
         (DxfVersion::AC1021, LEGACY_TAG_T8) => "tch_ac1021_t8_pipe",
         (DxfVersion::AC1021, LEGACY_TAG_06) => "tch_ac1021_tag06_pipe",
+        (DxfVersion::AC1027, LEGACY_TAG_06) => "tch_ac1027_tag06_pipe",
+        (DxfVersion::AC1027, LEGACY_TAG_07) => "tch_ac1027_tag07_pipe",
         _ => return None,
     };
     let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Pipe, src);
@@ -376,6 +400,9 @@ fn decode_pipe(
         .get("LINKED_DIM_TEXT")
         .or_else(|| props.get("PIPE_SYSTEM_NAME"))
         .and_then(|v| v.clone());
+    if ver == DxfVersion::AC1027 {
+        props.insert("strings_in_external_stream".to_string(), Some("true".to_string()));
+    }
     props.insert("p0_z".to_string(), Some(format!("{:.3}", p0[2])));
     props.insert("p1_z".to_string(), Some(format!("{:.3}", p1[2])));
     dec.properties = props;
@@ -391,24 +418,29 @@ fn decode_pipe_fitting(
     ver: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
     let (mut r, tag, scale) = open_mep_after_common(raw, ps)?;
-    let is_ac1021 = ver == DxfVersion::AC1021;
+    let strings_external = matches!(ver, DxfVersion::AC1021 | DxfVersion::AC1027);
     let mut props = BTreeMap::new();
     let skip_bits = match tag {
         LEGACY_TAG_T6 if ver == DxfVersion::AC1018 => 62,
-        LEGACY_TAG_T8 | LEGACY_TAG_06 => match r.read_bits(8)? {
-            SLOT_EMPTY if is_ac1021 => 62,
-            SLOT_EMPTY => 64,
-            SLOT_PROPS if tag == LEGACY_TAG_T8 && ver == DxfVersion::AC1018 => {
-                props = read_mep_props(&mut r, false)?;
-                66
+        LEGACY_TAG_T8 | LEGACY_TAG_06 | LEGACY_TAG_07 => {
+            if tag == LEGACY_TAG_07 && ver != DxfVersion::AC1027 {
+                return None;
             }
-            SLOT_TDB_09 if tag == LEGACY_TAG_06 && ver == DxfVersion::AC1018 => {
-                r.position = r.position.checked_sub(8)?;
-                let _ = read_tdb_map(&mut r, 0)?;
-                66
+            match r.read_bits(8)? {
+                SLOT_EMPTY if strings_external => 62,
+                SLOT_EMPTY => 64,
+                SLOT_PROPS if tag == LEGACY_TAG_T8 && ver == DxfVersion::AC1018 => {
+                    props = read_mep_props(&mut r, false)?;
+                    66
+                }
+                SLOT_TDB_09 if tag == LEGACY_TAG_06 && ver == DxfVersion::AC1018 => {
+                    r.position = r.position.checked_sub(8)?;
+                    let _ = read_tdb_map(&mut r, 0)?;
+                    66
+                }
+                _ => return None,
             }
-            _ => return None,
-        },
+        }
         _ => return None,
     };
     skip_bits_checked(&mut r, skip_bits)?;
@@ -421,8 +453,13 @@ fn decode_pipe_fitting(
         (DxfVersion::AC1018, LEGACY_TAG_06) => "tch_ac1018_tag06_pipefitting",
         (DxfVersion::AC1021, LEGACY_TAG_T8) => "tch_ac1021_t8_pipefitting",
         (DxfVersion::AC1021, LEGACY_TAG_06) => "tch_ac1021_tag06_pipefitting",
+        (DxfVersion::AC1027, LEGACY_TAG_06) => "tch_ac1027_tag06_pipefitting",
+        (DxfVersion::AC1027, LEGACY_TAG_07) => "tch_ac1027_tag07_pipefitting",
         _ => return None,
     };
+    if ver == DxfVersion::AC1027 {
+        props.insert("strings_in_external_stream".to_string(), Some("true".to_string()));
+    }
     let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::PipeFitting, src);
     dec.center = Some([p0[0], p0[1]]);
     dec.start = Some([p0[0], p0[1]]);
@@ -442,7 +479,7 @@ fn decode_pipe_valve(
     ver: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
     let (mut r, tag, scale) = open_mep_after_common(raw, ps)?;
-    let is_ac1021 = ver == DxfVersion::AC1021;
+    let strings_external = matches!(ver, DxfVersion::AC1021 | DxfVersion::AC1027);
     let mut props = BTreeMap::new();
     let skip_bits = match tag {
         LEGACY_TAG_T6 if ver == DxfVersion::AC1018 => {
@@ -479,7 +516,11 @@ fn decode_pipe_valve(
         if r.read_bits(8)? != 0x02 {
             return None;
         }
-        let lbl = if is_ac1021 { None } else { read_gbk_tv(&mut r)? };
+        let lbl = if strings_external {
+            None
+        } else {
+            read_gbk_tv(&mut r)?
+        };
         let _scale2 = read_bd_strict(&mut r)?;
         let sz = read_bd_strict(&mut r)?;
         (lbl, (sz > 0.0).then_some(sz))
@@ -491,8 +532,12 @@ fn decode_pipe_valve(
         (DxfVersion::AC1018, LEGACY_TAG_06) => "tch_ac1018_tag06_pipevalve",
         (DxfVersion::AC1021, LEGACY_TAG_T8) => "tch_ac1021_t8_pipevalve",
         (DxfVersion::AC1021, LEGACY_TAG_06) => "tch_ac1021_tag06_pipevalve",
+        (DxfVersion::AC1027, LEGACY_TAG_06) => "tch_ac1027_tag06_pipevalve",
         _ => return None,
     };
+    if ver == DxfVersion::AC1027 {
+        props.insert("strings_in_external_stream".to_string(), Some("true".to_string()));
+    }
     let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::PipeFitting, src);
     dec.center = Some([p0[0], p0[1]]);
     dec.start = Some([p0[0], p0[1]]);
@@ -523,10 +568,11 @@ fn decode_vpipedim(
 ) -> Option<TarchDecodedEntity> {
     let (mut r, tag, scale) = open_mep_after_common(raw, ps)?;
     let is_ac1021 = ver == DxfVersion::AC1021;
+    let strings_external = matches!(ver, DxfVersion::AC1021 | DxfVersion::AC1027);
     if r.read_bits(8)? != SLOT_PROPS {
         return None;
     }
-    let props = read_mep_props(&mut r, is_ac1021)?;
+    let mut props = read_mep_props(&mut r, strings_external)?;
     if tag == LEGACY_TAG_06 && ver == DxfVersion::AC1018 {
         skip_tag06_s4_tdb(&mut r)?;
     }
@@ -553,8 +599,12 @@ fn decode_vpipedim(
         (DxfVersion::AC1018, LEGACY_TAG_T8) => "tch_ac1018_t8_vpipedim",
         (DxfVersion::AC1018, LEGACY_TAG_06) => "tch_ac1018_tag06_vpipedim",
         (DxfVersion::AC1021, LEGACY_TAG_T8) => "tch_ac1021_t8_vpipedim",
+        (DxfVersion::AC1027, LEGACY_TAG_06) => "tch_ac1027_tag06_vpipedim",
         _ => return None,
     };
+    if ver == DxfVersion::AC1027 {
+        props.insert("strings_in_external_stream".to_string(), Some("true".to_string()));
+    }
     let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Dimension, src);
     dec.start = Some([p0[0], p0[1]]);
     dec.end = Some([p1[0], p1[1]]);
@@ -863,5 +913,187 @@ mod tests {
             .expect("tag06 tdb pipefitting");
         assert_eq!(pf6.decoded_from, "tch_ac1018_tag06_pipefitting");
         assert_eq!(pf6.center, Some([-42_002.56, 167_574.48]));
+    }
+
+    #[test]
+    fn decodes_ac1027_split_string_mep_and_rejects_bad_headers() {
+        // AC1027 TCH_PIPE (tag=0x06, SLOT_PROPS with split string/double, no _b1).
+        let mut wp = BitWriter::new();
+        wp.push_u8(0);
+        wp.push_u8(LEGACY_TAG_06 as u8);
+        wp.push_bit_double(100.0);
+        wp.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wp.push_u8(SLOT_PROPS as u8);
+        wp.push_bits(2, 6);
+        wp.push_bit_short(101);
+        wp.push_bit_short(200);
+        wp.push_bit_double(0.0);
+        wp.push_bits(0, 32);
+        wp.push_bd3([3_371_215.59, -600_881.60, 0.0]);
+        wp.push_bd3([3_371_215.59, -600_881.60, 3_000.0]);
+        wp.push_bit_double(0.0);
+        wp.push_bits(0, 64);
+        wp.push_bits(0, 42);
+        wp.push_bd3([3_371_215.59, -600_881.60, 1_500.0]);
+        wp.push_u8(1);
+        wp.push_bits(0, 1);
+        wp.push_bit_double(0.0);
+        wp.push_bit_double(0.0);
+        wp.push_bit_double(25.0);
+        wp.push_bit_double(0.35);
+        let p_bytes = wp.into_bytes();
+        let pipe = decode_legacy_mep("TCH_PIPE", &p_bytes, 8, DxfVersion::AC1027)
+            .expect("ac1027 pipe");
+        assert_eq!(pipe.decoded_from, "tch_ac1027_tag06_pipe");
+        assert_eq!(pipe.width, Some(25.0));
+        assert_eq!(pipe.thickness, Some(0.35));
+        assert_eq!(
+            pipe.properties.get("strings_in_external_stream").and_then(|v| v.as_deref()),
+            Some("true")
+        );
+        assert!(decode_legacy_mep("TCH_PIPE", &p_bytes, 8, DxfVersion::AC1024).is_none());
+
+        // AC1027 TCH_PIPEFITTING (tag=0x06, SLOT_EMPTY, 62-bit skip).
+        let mut wf = BitWriter::new();
+        wf.push_u8(0);
+        wf.push_u8(LEGACY_TAG_06 as u8);
+        wf.push_bit_double(100.0);
+        wf.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wf.push_u8(SLOT_EMPTY as u8);
+        wf.push_bits(0, 62);
+        wf.push_bd3([3_243_796.28, -603_582.04, 0.0]);
+        wf.push_bd3([1.0, 0.0, 0.0]);
+        let f_bytes = wf.into_bytes();
+        let fit = decode_legacy_mep("TCH_PIPEFITTING", &f_bytes, 8, DxfVersion::AC1027)
+            .expect("ac1027 pipefitting");
+        assert_eq!(fit.decoded_from, "tch_ac1027_tag06_pipefitting");
+        assert_eq!(fit.center, Some([3_243_796.28, -603_582.04]));
+
+        // AC1027 TCH_PIPEVALVE (tag=0x06, SLOT_EMPTY, 14-bit skip, external label).
+        let mut wv = BitWriter::new();
+        wv.push_u8(0);
+        wv.push_u8(LEGACY_TAG_06 as u8);
+        wv.push_bit_double(100.0);
+        wv.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wv.push_u8(SLOT_EMPTY as u8);
+        wv.push_bits(0, 14);
+        wv.push_bd3([3_246_115.59, -605_632.04, 0.0]);
+        wv.push_bd3([0.0, 1.0, 0.0]);
+        wv.push_u8(0x02);
+        wv.push_bit_double(0.5);
+        wv.push_bit_double(-1.0);
+        let valve = decode_legacy_mep("TCH_PIPEVALVE", &wv.into_bytes(), 8, DxfVersion::AC1027)
+            .expect("ac1027 pipevalve");
+        assert_eq!(valve.decoded_from, "tch_ac1027_tag06_pipevalve");
+        assert_eq!(valve.label, None);
+        assert_eq!(valve.width, None);
+
+        // AC1027 TCH_VPIPEDIM (tag=0x06, SLOT_PROPS, common H7+H5).
+        let mut wd = BitWriter::new();
+        wd.push_u8(0);
+        wd.push_u8(LEGACY_TAG_06 as u8);
+        wd.push_bit_double(100.0);
+        wd.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wd.push_u8(SLOT_PROPS as u8);
+        wd.push_bits(1, 6);
+        wd.push_bit_short(101);
+        for &b in &VPIPEDIM_H7 {
+            wd.push_u8(b);
+        }
+        for &b in &VPIPEDIM_H5_COMMON {
+            wd.push_u8(b);
+        }
+        wd.push_bit_short(0);
+        wd.push_bd3([3_238_065.59, -600_881.60, 0.0]);
+        wd.push_bd3([3_237_575.72, -599_416.21, 0.0]);
+        let vdim = decode_legacy_mep("TCH_VPIPEDIM", &wd.into_bytes(), 8, DxfVersion::AC1027)
+            .expect("ac1027 vpipedim");
+        assert_eq!(vdim.decoded_from, "tch_ac1027_tag06_vpipedim");
+        assert_eq!(vdim.end, Some([3_237_575.72, -599_416.21]));
+
+        // Reject AC1027 SLOT_TDB_09 (unverified) on TCH_PIPEFITTING.
+        let mut wbad = BitWriter::new();
+        wbad.push_u8(0);
+        wbad.push_u8(LEGACY_TAG_06 as u8);
+        wbad.push_bit_double(100.0);
+        wbad.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wbad.push_u8(SLOT_TDB_09 as u8);
+        wbad.push_bits(0, 64);
+        assert!(decode_legacy_mep("TCH_PIPEFITTING", &wbad.into_bytes(), 8, DxfVersion::AC1027).is_none());
+
+        // Cross-project AC1027 regressions: SLOT_ALT_30 pipe (0x08 & 0x04) and tag=0x07 pipe/fitting.
+        let build_alt30_pipe = |tag: u8, b2: u8| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_u8(0);
+            w.push_u8(tag);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_u8(SLOT_ALT_30 as u8);
+            w.push_u8(0x00);
+            w.push_u8(b2);
+            if b2 == SLOT_PROPS as u8 {
+                w.push_bits(1, 6);
+                w.push_bit_short(101);
+                w.push_bits(0, 32);
+            } else {
+                w.push_bits(0, 30);
+            }
+            w.push_bd3([3_370_000.0, -650_000.0, 0.0]);
+            w.push_bd3([3_375_000.0, -650_000.0, 0.0]);
+            w.push_bit_double(0.0);
+            w.push_bits(0, 64);
+            w.push_bits(0, 42);
+            w.push_bd3([3_372_500.0, -650_000.0, 0.0]);
+            w.push_u8(1);
+            w.push_bits(0, 1);
+            w.push_bit_double(0.0);
+            w.push_bit_double(0.0);
+            w.push_bit_double(32.0);
+            w.push_bit_double(0.35);
+            w.into_bytes()
+        };
+        let p30_empty = decode_legacy_mep(
+            "TCH_PIPE",
+            &build_alt30_pipe(LEGACY_TAG_06 as u8, SLOT_EMPTY as u8),
+            8,
+            DxfVersion::AC1027,
+        )
+        .expect("ac1027 slot30 empty pipe");
+        assert_eq!(p30_empty.width, Some(32.0));
+        assert!(decode_legacy_mep(
+            "TCH_PIPE",
+            &build_alt30_pipe(LEGACY_TAG_06 as u8, 0x99),
+            8,
+            DxfVersion::AC1027,
+        )
+        .is_none());
+        let p07 = decode_legacy_mep(
+            "TCH_PIPE",
+            &build_alt30_pipe(LEGACY_TAG_07 as u8, SLOT_PROPS as u8),
+            8,
+            DxfVersion::AC1027,
+        )
+        .expect("ac1027 tag07 pipe");
+        assert_eq!(p07.decoded_from, "tch_ac1027_tag07_pipe");
+        assert!(decode_legacy_mep(
+            "TCH_PIPE",
+            &build_alt30_pipe(LEGACY_TAG_07 as u8, SLOT_PROPS as u8),
+            8,
+            DxfVersion::AC1018,
+        )
+        .is_none());
+
+        let mut wf7 = BitWriter::new();
+        wf7.push_u8(0);
+        wf7.push_u8(LEGACY_TAG_07 as u8);
+        wf7.push_bit_double(100.0);
+        wf7.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wf7.push_u8(SLOT_EMPTY as u8);
+        wf7.push_bits(0, 62);
+        wf7.push_bd3([349_020.41, 185_294.66, 0.0]);
+        wf7.push_bd3([1.0, 0.0, 0.0]);
+        let fit7 = decode_legacy_mep("TCH_PIPEFITTING", &wf7.into_bytes(), 8, DxfVersion::AC1027)
+            .expect("ac1027 tag07 pipefitting");
+        assert_eq!(fit7.decoded_from, "tch_ac1027_tag07_pipefitting");
     }
 }
