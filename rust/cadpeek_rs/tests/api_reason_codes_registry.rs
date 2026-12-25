@@ -221,6 +221,19 @@ fn frozen_v1_matches_independent_snapshot() {
 fn version_matches_frozen_snapshots() {
     assert_eq!(&FROZEN_V2[FROZEN_V1_EXPECTED.len()..], &["xref_cycle_truncated"]);
     assert_eq!(
+        &FROZEN_V3[FROZEN_V2.len()..],
+        &[
+            "raster_only_pdf",
+            "pdf_stroked_text_no_text_layer",
+            "pdf_uncalibrated_scale",
+            "pdf_nts_abstained",
+            "pdf_pages_truncated",
+            "pdf_entities_truncated",
+        ]
+    );
+    assert_eq!(&FROZEN_V4[FROZEN_V3.len()..], &["missing_font_glyphs"]);
+    assert_eq!(&FROZEN_V5[FROZEN_V4.len()..], &["acis_region_geometry_omitted"]);
+    assert_eq!(
         REASON_CODES_VERSION as usize,
         SNAPSHOTS.len(),
         "REASON_CODES_VERSION must equal the number of frozen snapshots"
