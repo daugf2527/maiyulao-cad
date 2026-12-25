@@ -12,8 +12,8 @@
 //! validation on every decoded float.
 
 use crate::domains::tarch_binary::{
-    decode_cipher, find_string_stream, is_ciphertext, is_text_content, parse_properties,
-    TchBitReader, TchStringEntry,
+    decode_cipher, decode_cipher_0c13, find_string_stream, is_ciphertext, is_ciphertext_0c13,
+    is_text_content, parse_properties, TchBitReader, TchStringEntry, T20_0C13_GUID,
 };
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use std::collections::BTreeMap;
@@ -41,6 +41,18 @@ const MOUNTROOF_SKIPPED_STRINGS: usize = 15;
 const MOUNTROOF_POSITION_OFFSET: i64 = 66;
 const DRAWINGINDEX_CENTER_BITS: i64 = 128;
 const DRAWINGINDEX_ENTRIES: usize = 12;
+const T20_0C13_TAG: u64 = 0x0c13;
+const T20_0C13_WALL_HDR34: u64 = 0x304e_0c13;
+const T20_0C13_WALL_ALT_HDR34: u64 = 0x304e_40e4;
+const T20_0C13_TEXT_HDR34: u64 = 0x304e_0413;
+const T20_0C13_DRAWINGNAME_HDR34: u64 = 0x304e_4104;
+const T20_0C13_OPENING_HDR34: u64 = 0x304d_0159;
+const T20_0C13_OPENING_PLAIN_HDR34: u64 = 0x304d_0272;
+const T20_0C13_ELEV_HDR34: u64 = 0x304d_0141;
+const T20_0C13_ELEV_ALT_HDR34: u64 = 0x304d_01a0;
+const T20_0C13_WALL_ALT_POS_OFFSET: i64 = 198;
+const T20_0C13_OPENING_PLAIN_POS_OFFSET: i64 = 64;
+const T20_0C13_ELEV_ALT_POS_OFFSET: i64 = 61;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TchWall {
@@ -207,6 +219,100 @@ fn read_streamed_double(reader: &mut TchBitReader<'_>, xor: u8) -> Option<f64> {
     let text = decode_cipher(&cipher, xor)?;
     let value = text.trim().parse::<f64>().ok()?;
     value.is_finite().then_some(value)
+}
+
+fn parse_0c13_number(raw_value: &str) -> Option<f64> {
+    let decoded = if is_ciphertext_0c13(raw_value) {
+        decode_cipher_0c13(raw_value)?
+    } else if is_ciphertext(raw_value) {
+        return None;
+    } else {
+        raw_value.to_string()
+    };
+    let value = decoded.trim().parse::<f64>().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn read_streamed_double_0c13(reader: &mut TchBitReader<'_>) -> Option<f64> {
+    let raw_value = reader.read_utf16_string_strict()?;
+    parse_0c13_number(&raw_value)
+}
+
+/// Strictly detect `T20` `0x0c 0x13` payload headers (never guesses between keys).
+pub fn is_t20_0c13_header(payload: &[u8], payload_start: i64) -> bool {
+    payload_start >= 0 && TchBitReader::new(payload, payload_start).read_bits(16) == Some(T20_0C13_TAG)
+}
+
+fn is_0c13_b570_record(payload: &[u8], stream_offset: i64, payload_start: i64) -> bool {
+    if !is_t20_0c13_header(payload, payload_start) {
+        return false;
+    }
+    TchBitReader::new(payload, stream_offset)
+        .read_utf16_string_strict()
+        .is_some_and(|g| g == T20_0C13_GUID)
+}
+
+fn read_wall_baseline_0c13(
+    payload: &[u8],
+    stream_offset: i64,
+    payload_start: i64,
+) -> Option<([f64; 3], [f64; 3])> {
+    let hdr34 = TchBitReader::new(payload, payload_start).read_bits(34)?;
+    let offset = match hdr34 {
+        T20_0C13_WALL_HDR34 => payload_start.checked_add(34)?,
+        T20_0C13_WALL_ALT_HDR34 => payload_start.checked_add(T20_0C13_WALL_ALT_POS_OFFSET)?,
+        _ => return None,
+    };
+    let mut r = TchBitReader::new(payload, offset);
+    let mut pts = [[0.0; 3]; 2];
+    for pt in &mut pts {
+        let (y, _) = r.read_bit_double_strict()?;
+        let (z, _) = r.read_bit_double_strict()?;
+        let (x, _) = r.read_bit_double_strict()?;
+        if !finite_pt([x, y, z]) {
+            return None;
+        }
+        *pt = [x, y, z];
+    }
+    (r.position == stream_offset).then_some((pts[0], pts[1]))
+}
+
+fn read_text_pos_0c13(
+    dxf_name: &str,
+    payload: &[u8],
+    stream_offset: i64,
+    payload_start: i64,
+) -> Option<[f64; 2]> {
+    let hdr34 = TchBitReader::new(payload, payload_start).read_bits(34)?;
+    let (offset, exact_end) = if dxf_name.eq_ignore_ascii_case("TCH_DRAWINGNAME") {
+        if hdr34 != T20_0C13_DRAWINGNAME_HDR34 {
+            return None;
+        }
+        let span = stream_offset - payload_start;
+        let off = match span {
+            176 => 42,
+            304 => 170,
+            _ => return None,
+        };
+        (payload_start.checked_add(off)?, true)
+    } else if hdr34 == T20_0C13_TEXT_HDR34 {
+        (payload_start.checked_add(34)?, dxf_name.eq_ignore_ascii_case("TCH_TEXT"))
+    } else {
+        return None;
+    };
+    let mut r = TchBitReader::new(payload, offset);
+    let (y, _) = r.read_bit_double_strict()?;
+    let (z, _) = r.read_bit_double_strict()?;
+    let (x, _) = r.read_bit_double_strict()?;
+    if !finite_pt([x, y, z]) {
+        return None;
+    }
+    let end_ok = if exact_end {
+        r.position == stream_offset
+    } else {
+        r.position <= stream_offset
+    };
+    end_ok.then_some([x, y])
 }
 
 fn skip_string(reader: &mut TchBitReader<'_>) -> bool {
@@ -377,22 +483,38 @@ pub fn read_tch_wall(payload: &[u8], stream_offset: i64, payload_start: i64) -> 
     if stream_offset < 0 || payload_start < 0 {
         return None;
     }
-    let baseline = try_read_inline_path_from(payload, 2, stream_offset, payload_start + 16)?;
+    let is_0c13 = is_0c13_b570_record(payload, stream_offset, payload_start);
+    let (start, end) = if is_0c13 {
+        read_wall_baseline_0c13(payload, stream_offset, payload_start)?
+    } else {
+        let baseline = try_read_inline_path_from(payload, 2, stream_offset, payload_start + 16)?;
+        (baseline[0], baseline[1])
+    };
     let mut reader = skip_property_block(payload, stream_offset, 28)?;
     for _ in 0..4 {
         if !skip_string(&mut reader) {
             return None;
         }
     }
-    let left = read_streamed_double(&mut reader, OBJECT_XOR)?;
-    let right = read_streamed_double(&mut reader, OBJECT_XOR)?;
-    let height = read_streamed_double(&mut reader, OBJECT_XOR)?;
-    if !finite_pos(left) || !finite_pos(right) || !finite_pos(height) {
+    let (left, right, height) = if is_0c13 {
+        (
+            read_streamed_double_0c13(&mut reader)?,
+            read_streamed_double_0c13(&mut reader)?,
+            read_streamed_double_0c13(&mut reader)?,
+        )
+    } else {
+        (
+            read_streamed_double(&mut reader, OBJECT_XOR)?,
+            read_streamed_double(&mut reader, OBJECT_XOR)?,
+            read_streamed_double(&mut reader, OBJECT_XOR)?,
+        )
+    };
+    if !finite_nonneg(left) || !finite_nonneg(right) || !finite_pos(left + right) || !finite_pos(height) {
         return None;
     }
     Some(TchWall {
-        start: baseline[0],
-        end: baseline[1],
+        start,
+        end,
         left,
         right,
         height,
@@ -414,6 +536,53 @@ pub fn tch_wall_outline(wall: &TchWall) -> Vec<[f64; 2]> {
     ]
 }
 
+fn read_tch_opening_0c13(
+    payload: &[u8],
+    stream_offset: i64,
+    payload_start: i64,
+) -> Option<TchOpening> {
+    let hdr34 = TchBitReader::new(payload, payload_start).read_bits(34)?;
+    let mut r_usage = TchBitReader::new(payload, stream_offset);
+    let usage = find_usage_text(&mut r_usage, OPENING_SKIPPED_STRINGS);
+    let (position, mut r) = match hdr34 {
+        T20_0C13_OPENING_HDR34 => {
+            let mut r = TchBitReader::new(payload, stream_offset);
+            for _ in 0..=OPENING_SKIPPED_STRINGS {
+                if !skip_string(&mut r) {
+                    return None;
+                }
+            }
+            (read_inline_position(payload, payload_start + 52)?, r)
+        }
+        T20_0C13_OPENING_PLAIN_HDR34 => {
+            let mut r = skip_property_block(payload, stream_offset, 0)?;
+            for _ in 0..2 {
+                if !skip_string(&mut r) {
+                    return None;
+                }
+            }
+            (
+                read_inline_position(payload, payload_start + T20_0C13_OPENING_PLAIN_POS_OFFSET)?,
+                r,
+            )
+        }
+        _ => return None,
+    };
+    let width = read_streamed_double_0c13(&mut r)?;
+    let half_thickness = read_streamed_double_0c13(&mut r)?;
+    let height = read_streamed_double_0c13(&mut r)?;
+    if !finite_pos(width) || !finite_nonneg(half_thickness) || !finite_pos(height) {
+        return None;
+    }
+    Some(TchOpening {
+        position,
+        width,
+        half_thickness,
+        height,
+        usage,
+    })
+}
+
 pub fn read_tch_opening(
     payload: &[u8],
     stream_offset: i64,
@@ -421,6 +590,9 @@ pub fn read_tch_opening(
 ) -> Option<TchOpening> {
     if stream_offset < 0 || payload_start < 0 {
         return None;
+    }
+    if is_0c13_b570_record(payload, stream_offset, payload_start) {
+        return read_tch_opening_0c13(payload, stream_offset, payload_start);
     }
     let mut r_usage = TchBitReader::new(payload, stream_offset);
     let usage = find_usage_text(&mut r_usage, OPENING_SKIPPED_STRINGS);
@@ -457,7 +629,18 @@ pub fn read_tch_elevation(
     if stream_offset < 0 || payload_start < 0 {
         return None;
     }
-    let position = read_inline_raw_position(payload, payload_start + 78)?;
+    let is_0c13 = is_0c13_b570_record(payload, stream_offset, payload_start);
+    let position = if is_0c13 {
+        let hdr34 = TchBitReader::new(payload, payload_start).read_bits(34)?;
+        let pos_off = match hdr34 {
+            T20_0C13_ELEV_HDR34 => 78,
+            T20_0C13_ELEV_ALT_HDR34 => T20_0C13_ELEV_ALT_POS_OFFSET,
+            _ => return None,
+        };
+        read_inline_raw_position(payload, payload_start + pos_off)?
+    } else {
+        read_inline_raw_position(payload, payload_start + 78)?
+    };
     let level = find_level_text(payload, stream_offset);
     let mut r = TchBitReader::new(payload, stream_offset);
     for _ in 0..ELEVATION_SKIPPED_STRINGS {
@@ -465,7 +648,11 @@ pub fn read_tch_elevation(
             return None;
         }
     }
-    let _ = read_streamed_double(&mut r, OBJECT_XOR);
+    let _ = if is_0c13 {
+        read_streamed_double_0c13(&mut r)
+    } else {
+        read_streamed_double(&mut r, OBJECT_XOR)
+    };
     let entries = read_property_entries(payload, stream_offset);
     let is_right_handed = entries.iter().any(|e| e.text == ELEVATION_RIGHT_PROP);
     Some(TchElevation {
@@ -481,8 +668,25 @@ pub fn read_tch_text(payload: &[u8], stream_offset: i64, payload_start: i64) -> 
     if stream_offset < 0 || payload_start < 0 {
         return None;
     }
+    let (_, stream_end) = find_string_stream(payload, payload.len() as i64 * 8)?;
+    read_tch_text_with_end("TCH_TEXT", payload, (stream_offset, stream_end), payload_start)
+}
+
+fn read_tch_text_with_end(
+    dxf_name: &str,
+    payload: &[u8],
+    stream: (i64, i64),
+    payload_start: i64,
+) -> Option<TchText> {
+    let (stream_offset, stream_end) = stream;
+    if stream_offset < 0 || stream_end <= stream_offset || payload_start < 0 {
+        return None;
+    }
+    let is_0c13 = is_0c13_b570_record(payload, stream_offset, payload_start);
     let mut insertion_point = None;
-    if payload.len() as i64 * 8 >= payload_start + 152 + 64 {
+    if is_0c13 {
+        insertion_point = read_text_pos_0c13(dxf_name, payload, stream_offset, payload_start);
+    } else if payload.len() as i64 * 8 >= payload_start + 152 + 64 {
         let y = TchBitReader::new(payload, payload_start + 84).read_raw_double();
         let x = TchBitReader::new(payload, payload_start + 152).read_raw_double();
         if let (Some(x), Some(y)) = (x, y) {
@@ -491,14 +695,44 @@ pub fn read_tch_text(payload: &[u8], stream_offset: i64, payload_start: i64) -> 
             }
         }
     }
-    let (_, stream_end) = find_string_stream(payload, payload.len() as i64 * 8)?;
     let mut head = TchBitReader::new(payload, stream_offset);
     let scale = if skip_string(&mut head) {
-        read_streamed_double(&mut head, OBJECT_XOR).filter(|s| finite_pos(*s))
+        if is_0c13 {
+            read_streamed_double_0c13(&mut head).filter(|s| finite_pos(*s))
+        } else {
+            read_streamed_double(&mut head, OBJECT_XOR).filter(|s| finite_pos(*s))
+        }
     } else {
         None
     };
     let mut r = skip_property_block(payload, stream_offset, 0)?;
+    if is_0c13 {
+        if !skip_string(&mut r) || !skip_string(&mut r) {
+            return None;
+        }
+        let raw_text = r.read_utf16_string_strict()?;
+        let value = (!raw_text.trim().is_empty()).then_some(raw_text);
+        let height = if dxf_name.eq_ignore_ascii_case("TCH_DRAWINGNAME") {
+            if !skip_string(&mut r) || !skip_string(&mut r) {
+                None
+            } else {
+                scale.zip(read_streamed_double_0c13(&mut r)).and_then(|(s, h)| {
+                    let v = h * s;
+                    finite_pos(v).then_some(v)
+                })
+            }
+        } else {
+            scale.zip(read_streamed_double_0c13(&mut r)).and_then(|(s, h)| {
+                let v = h * s;
+                finite_pos(v).then_some(v)
+            })
+        };
+        return Some(TchText {
+            insertion_point,
+            value,
+            height,
+        });
+    }
     let mut best: Option<(String, i64)> = None;
     for _ in 0..MAX_PROPERTY_ENTRIES {
         if r.position >= stream_end {
@@ -745,6 +979,14 @@ fn index_text(entries: &[IndexEntry], i: usize) -> Option<String> {
 }
 
 pub fn read_tch_drawing_index(payload: &[u8], stream_offset: i64) -> Option<TchDrawingIndex> {
+    read_tch_drawing_index_mode(payload, stream_offset, false)
+}
+
+fn read_tch_drawing_index_mode(
+    payload: &[u8],
+    stream_offset: i64,
+    is_0c13: bool,
+) -> Option<TchDrawingIndex> {
     let bits = payload.len() as i64 * 8;
     let offset = stream_offset - DRAWINGINDEX_CENTER_BITS;
     if stream_offset < 0 || offset <= 0 || stream_offset >= bits {
@@ -755,16 +997,36 @@ pub fn read_tch_drawing_index(payload: &[u8], stream_offset: i64) -> Option<TchD
     if !skip_string(&mut head) {
         return None;
     }
-    let scale = read_streamed_double(&mut head, OBJECT_XOR)?;
-    let rotation = read_streamed_double(&mut head, OBJECT_XOR)?;
+    let (scale, rotation) = if is_0c13 {
+        (
+            read_streamed_double_0c13(&mut head)?,
+            read_streamed_double_0c13(&mut head)?,
+        )
+    } else {
+        (
+            read_streamed_double(&mut head, OBJECT_XOR)?,
+            read_streamed_double(&mut head, OBJECT_XOR)?,
+        )
+    };
     if !finite_pos(scale) || !rotation.is_finite() {
         return None;
     }
     let mut r = skip_property_block(payload, stream_offset, 0)?;
     let mut entries = Vec::with_capacity(DRAWINGINDEX_ENTRIES);
-    for _ in 0..DRAWINGINDEX_ENTRIES {
+    for idx in 0..DRAWINGINDEX_ENTRIES {
         let entry = r.read_utf16_string_strict()?;
-        if is_ciphertext(&entry) {
+        if is_0c13 {
+            if is_ciphertext_0c13(&entry) {
+                let value = decode_cipher_0c13(&entry)
+                    .and_then(|t| t.trim().parse::<f64>().ok())?;
+                entries.push(IndexEntry::Number(value));
+            } else if matches!(idx, 5 | 10 | 11) {
+                let value = entry.trim().parse::<f64>().ok()?;
+                entries.push(IndexEntry::Number(value));
+            } else {
+                entries.push(IndexEntry::Text(entry));
+            }
+        } else if is_ciphertext(&entry) {
             let value = decode_cipher(&entry, OBJECT_XOR)
                 .and_then(|t| t.trim().parse::<f64>().ok())?;
             entries.push(IndexEntry::Number(value));
@@ -994,7 +1256,7 @@ pub fn decode_entity_with_stream(
     stream: Option<(i64, i64)>,
 ) -> Option<TarchDecodedEntity> {
     let ps = payload_start?;
-    let (stream_start, _) = stream?;
+    let (stream_start, stream_end) = stream?;
     let name = dxf_name.to_ascii_uppercase();
     match name.as_str() {
         "TCH_WALL" => {
@@ -1034,7 +1296,7 @@ pub fn decode_entity_with_stream(
             Some(dec)
         }
         "TCH_TEXT" | "TCH_MTEXT" | "TCH_DRAWINGNAME" => {
-            let t = read_tch_text(raw, stream_start, ps)?;
+            let t = read_tch_text_with_end(dxf_name, raw, (stream_start, stream_end), ps)?;
             if t.value.is_none() && t.insertion_point.is_none() {
                 return None;
             }
@@ -1092,7 +1354,8 @@ pub fn decode_entity_with_stream(
             Some(dec)
         }
         "TCH_DRAWINGINDEX" => {
-            let di = read_tch_drawing_index(raw, stream_start)?;
+            let is_0c13 = is_0c13_b570_record(raw, stream_start, ps);
+            let di = read_tch_drawing_index_mode(raw, stream_start, is_0c13)?;
             let mut dec =
                 empty_decoded(dxf_name, TarchEntityKind::Other, "tch_acadsharp_drawingindex");
             dec.start = Some([di.center[0], di.center[1]]);
@@ -1324,5 +1587,131 @@ mod tests {
         assert!(is_valid_coord(0.0));
         assert!(!is_valid_coord(f64::from_bits(1)));
         assert!(!is_valid_coord(8.09e67));
+    }
+
+    #[test]
+    fn t20_0c13_wall_and_text_decode_b570_and_preserve_flush_walls() {
+        struct BW(Vec<u8>);
+        impl BW {
+            fn push_bits(&mut self, v: u64, n: usize) {
+                for i in (0..n).rev() {
+                    self.0.push(((v >> i) & 1) as u8);
+                }
+            }
+            fn push_bd(&mut self, v: f64) {
+                if v == 0.0 {
+                    self.push_bits(2, 2);
+                } else if v == 1.0 {
+                    self.push_bits(1, 2);
+                } else {
+                    self.push_bits(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.push_bits(b as u64, 8);
+                    }
+                }
+            }
+            fn push_utf16(&mut self, s: &str) {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                if units.is_empty() {
+                    self.push_bits(2, 2);
+                } else if units.len() <= 255 {
+                    self.push_bits(1, 2);
+                    self.push_bits(units.len() as u64, 8);
+                } else {
+                    self.push_bits(0, 2);
+                    self.push_bits(units.len() as u64, 16);
+                }
+                for u in units {
+                    self.push_bits((u & 0xff) as u64, 8);
+                    self.push_bits((u >> 8) as u64, 8);
+                }
+            }
+            fn into_bytes(self) -> Vec<u8> {
+                let mut out = vec![0u8; self.0.len().div_ceil(8)];
+                for (i, b) in self.0.into_iter().enumerate() {
+                    if b != 0 {
+                        out[i / 8] |= 0x80 >> (i % 8);
+                    }
+                }
+                out
+            }
+        }
+        let enc = |raw: &str| -> String {
+            raw.bytes()
+                .map(|b| {
+                    format!(
+                        "{}{}",
+                        char::from_u32((b / 26) as u32 + 0xda).unwrap(),
+                        char::from_u32((b % 26) as u32 + 0xda).unwrap()
+                    )
+                })
+                .collect()
+        };
+        let mut bw = BW(Vec::new());
+        bw.push_bits(T20_0C13_WALL_HDR34, 34);
+        bw.push_bd(242_786.837);
+        bw.push_bd(0.0);
+        bw.push_bd(660_501.291);
+        bw.push_bd(242_786.837);
+        bw.push_bd(0.0);
+        bw.push_bd(664_001.29);
+        let ss = bw.0.len() as i64;
+        bw.push_utf16(T20_0C13_GUID);
+        bw.push_utf16(&enc("001000.0"));
+        bw.push_utf16(&enc("0000.0"));
+        bw.push_utf16(&enc("001"));
+        bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+        bw.push_utf16(BLOCK_END_MARKER);
+        for _ in 0..4 {
+            bw.push_utf16("0");
+        }
+        bw.push_utf16(&enc("0000.0"));
+        bw.push_utf16(&enc("001000.0"));
+        bw.push_utf16(&enc("0030000.0"));
+        let end = bw.0.len() as i64;
+        let raw = bw.into_bytes();
+        let wall = decode_entity_with_stream("TCH_WALL", &raw, Some(0), Some((ss, end)))
+            .expect("0c13 flush wall");
+        assert_eq!(wall.start, Some([660_501.291, 242_786.837]));
+        assert_eq!(wall.end, Some([664_001.29, 242_786.837]));
+        assert_eq!(wall.thickness, Some(100.0));
+        assert_eq!(wall.height, Some(3000.0));
+
+        // 0c13 text: [y, z, x] -> [x=385854.766, y=466342.089] matches ground truth.
+        let mut bt = BW(Vec::new());
+        bt.push_bits(T20_0C13_TEXT_HDR34, 34);
+        bt.push_bd(466_342.089);
+        bt.push_bd(0.0);
+        bt.push_bd(385_854.766);
+        let tss = bt.0.len() as i64;
+        bt.push_utf16(T20_0C13_GUID);
+        bt.push_utf16(&enc("001000.0"));
+        bt.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+        bt.push_utf16(BLOCK_END_MARKER);
+        bt.push_utf16("{2143F26C-50DE-40D1-8DC1-33A8F24F5E74}");
+        bt.push_utf16(&enc("0000"));
+        bt.push_utf16("建施");
+        bt.push_utf16(&enc("0050.0000000000000000"));
+        let tend = bt.0.len() as i64;
+        let traw = bt.into_bytes();
+        let txt = decode_entity_with_stream("TCH_TEXT", &traw, Some(0), Some((tss, tend)))
+            .expect("0c13 text");
+        assert_eq!(txt.center, Some([385_854.766, 466_342.089]));
+        assert_eq!(txt.label.as_deref(), Some("建施"));
+        assert_eq!(txt.height, Some(500.0));
+
+        // Negative: non-B570 GUID in 0c13 wall must fail cleanly instead of guessing K.
+        let mut bad = BW(Vec::new());
+        bad.push_bits(T20_0C13_WALL_HDR34, 34);
+        bad.push_bd(1000.0);
+        bad.push_bd(0.0);
+        bad.push_bd(2000.0);
+        bad.push_bd(1000.0);
+        bad.push_bd(0.0);
+        bad.push_bd(3000.0);
+        let bss = bad.0.len() as i64;
+        bad.push_utf16("{2940BED2-0000-0000-0000-000000000000}");
+        let bend = bad.0.len() as i64;
+        assert!(decode_entity_with_stream("TCH_WALL", &bad.into_bytes(), Some(0), Some((bss, bend))).is_none());
     }
 }
