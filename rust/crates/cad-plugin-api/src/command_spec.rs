@@ -1195,7 +1195,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         args: RENDER_ARGS,
         json_output_keys: &[
             "ok", "doc_id", "out_path", "width", "height", "size_kb", "layout", "bbox",
-            "total_pages", "elements_written", "tile_count", "labels_json", "elicitation",
+            "total_pages", "skipped_layouts", "elements_written", "tile_count", "labels_json", "elicitation",
             "degraded_hints",
         ],
         examples: &[
@@ -1636,7 +1636,7 @@ static FULL_LEGACY_EXTRA_SPECS: &[CommandSpec] = &[
         summary: "Export pure-Rust searchable vector PDF (supports layout='all', split_frames=true, CJK font subsetting, and .ctb plot styles).",
         output_kind: "pdf+json",
         args: LEGACY_PDF_ARGS,
-        json_output_keys: &["ok", "out_path", "total_pages", "size_kb", "pages"],
+        json_output_keys: &["ok", "out_path", "total_pages", "skipped_layouts", "size_kb", "pages"],
         examples: &["maiyulao-cad pdf drawing.dwg -o drawing.pdf --layout all --json"],
     },
     CommandSpec {
@@ -2211,6 +2211,10 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
             put(
                 json!({ "type": "integer" }),
                 &["width", "height", "total_pages", "elements_written", "tile_count"],
+            );
+            put(
+                json!({ "type": "array", "items": { "type": "string" }, "description": "layout=all to PDF: sheets left out because they have no visible content. Missing when there are none." }),
+                &["skipped_layouts"],
             );
             put(json!({ "type": "number" }), &["size_kb"]);
             put(json!({ "type": "boolean" }), &["doc_cache_hit"]);
