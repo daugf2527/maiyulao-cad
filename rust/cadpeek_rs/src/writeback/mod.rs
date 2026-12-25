@@ -5,6 +5,7 @@ mod fidelity;
 mod preflight;
 mod r12_handles;
 pub(crate) mod references;
+mod default_styles;
 
 pub(crate) use conservation::{
     same_attributes, same_common, same_entity_geometry, same_review, same_spline_shape,
