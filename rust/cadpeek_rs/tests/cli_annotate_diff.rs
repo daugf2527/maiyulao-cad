@@ -302,6 +302,34 @@ fn annotate_refuses_an_output_that_is_not_a_drawing() {
     assert!(upper.exists());
 }
 
+/// A DXF names linetypes in any letter case and gives a second alignment point to texts that do not
+/// use it. Neither is kept by a DWG, and neither changes the drawing: it can be reviewed and saved
+/// as a DWG.
+#[test]
+fn dxf_drawings_are_annotated_and_saved_as_dwg() {
+    let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");
+    for name in ["01_dimlfac10_unitless.dxf", "05_axes_seam_and_schedule.dxf"] {
+        let tmp = hermetic_tempdir();
+        let dir = tmp.path();
+        let text = std::fs::read_to_string(bench.join(name)).expect(name);
+        let layers = text.replace("  6\nContinuous\n", "  6\nCONTINUOUS\n");
+        assert_ne!(layers, text, "{name} has no layer with a linetype");
+        let [src, noted, saved] = ["in.dxf", "noted.dwg", "saved.dwg"].map(|f| dir.join(f));
+        std::fs::write(&src, layers).unwrap();
+
+        let note = ["annotate", path_str(&src), "-o", path_str(&noted), "--note", "0,0,CHECK"];
+        let out = run_json(&[&note[..], &["--json"]].concat());
+        assert_eq!(out["write_warnings"], json!([]), "{name}: {out}");
+        assert_eq!(out["degraded"], json!(false), "{name}: {out}");
+
+        let code = "return cad.open('in.dxf').saveAs('saved.dwg').ok;";
+        let out = run_json(&["eval", "--code", code, "--workspace", path_str(dir), "--json"]);
+        assert_eq!(out["result"], json!(true), "{name}: {out}");
+        let diff = run_json(&["diff", path_str(&src), path_str(&saved), "--json"]);
+        assert_eq!(diff["total_changes"], json!(0), "{name}: {diff}");
+    }
+}
+
 /// annotate 的逆旋转把修订云中心还原到原 WCS 插入点；--no-rotate 对照证明逆旋转来自 UCS 分支
 #[test]
 fn annotate_inverts_ucs_rotation_roundtrip() {
