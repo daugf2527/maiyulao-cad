@@ -630,15 +630,26 @@ fn decode_rect_or_linestair(
     ver: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
     if dxf_name.eq_ignore_ascii_case("TCH_RECT") {
-        let mut r = TchBitReader::new(raw, ps);
-        if r.read_bits(8)? != LEGACY_TAG_T8 {
-            return None;
-        }
-        let _scale = read_bd_strict(&mut r)?;
-        if TchBitReader::new(raw, ps.checked_add(80)?).read_bits(24)? != 0x10_080a {
-            return None;
-        }
-        let mut gr = TchBitReader::new(raw, ps.checked_add(104)?);
+        let (mut gr, scale, src) = if ver == DxfVersion::AC1027 {
+            let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+            if tag != LEGACY_TAG_06
+                || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+                || r.read_bits(24)? != 0x10_080a
+            {
+                return None;
+            }
+            (r, Some(scale), "tch_ac1027_tag06_rect")
+        } else {
+            let mut r = TchBitReader::new(raw, ps);
+            if r.read_bits(8)? != LEGACY_TAG_T8 {
+                return None;
+            }
+            let scale = read_bd_strict(&mut r)?;
+            if TchBitReader::new(raw, ps.checked_add(80)?).read_bits(24)? != 0x10_080a {
+                return None;
+            }
+            (TchBitReader::new(raw, ps.checked_add(104)?), Some(scale), "tch_legacy_rect")
+        };
         let origin = read_bd3_bounded(&mut gr)?;
         let rot = read_bd_strict(&mut gr)?;
         let w = read_bd_strict(&mut gr)?;
@@ -646,16 +657,21 @@ fn decode_rect_or_linestair(
         let post = gr.read_bits(8)?;
         if (ver == DxfVersion::AC1018 && post != 0xa9)
             || (ver == DxfVersion::AC1021 && post != 0xa8)
+            || (ver == DxfVersion::AC1027 && !matches!(post, 0xa8 | 0xa9))
             || ver == DxfVersion::AC1015
         {
             return None;
         }
-        let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_legacy_rect");
+        let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, src);
         dec.center = Some([origin[0], origin[1]]);
         dec.start = Some([origin[0], origin[1]]);
         dec.width = (w > 0.0).then_some(w);
         dec.height = (h > 0.0).then_some(h);
         dec.rotation_deg = Some(rot.to_degrees());
+        dec.object_scale = scale.filter(|s| s.is_finite() && *s > 0.0);
+        if dec.object_scale.is_some() {
+            dec.object_scale_source = Some("inline_object_scale".to_string());
+        }
         return Some(dec);
     }
     if dxf_name.eq_ignore_ascii_case("TCH_LINESTAIR") {
@@ -887,6 +903,15 @@ pub fn decode_legacy_eq_or_arch(
     }
     if dxf_name.eq_ignore_ascii_case("TCH_CURTAIN_WALL") {
         return decode_curtain_wall(dxf_name, raw, payload_start, version);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_RECT")
+        && payload_start >= 0
+        && matches!(
+            version,
+            DxfVersion::AC1018 | DxfVersion::AC1021 | DxfVersion::AC1027
+        )
+    {
+        return decode_rect_or_linestair(dxf_name, raw, payload_start, version);
     }
     decode_misc_arch(dxf_name, raw, payload_start, version)
 }
@@ -1203,5 +1228,63 @@ mod tests {
         assert_eq!(ls8.width, Some(1_400.0));
         assert!(ls8.rotation_deg.is_some_and(|d| (d - 90.0).abs() < 1e-6));
         assert!(decode_legacy_eq_or_arch("TCH_LINESTAIR", &build_t8(0x9999), ps, DxfVersion::AC1015).is_none());
+    }
+
+    #[test]
+    fn decodes_ac1027_rect_with_strict_post_and_header_guards() {
+        let ps = 8i64;
+        let build = |tag: u8, m24: u64, post: u8| {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(tag);
+            w.push_bit_double(80.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_bits(m24, 24);
+            w.push_bd3([3_309_262.73, -759_655.07, 0.0]);
+            w.push_bit_double(0.0);
+            w.push_bit_double(1_306.88);
+            w.push_bit_double(652.99);
+            w.push_u8(post);
+            w.into_bytes()
+        };
+        let r9 = decode_legacy_eq_or_arch(
+            "TCH_RECT",
+            &build(LEGACY_TAG_06 as u8, 0x10_080a, 0xa9),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .expect("ac1027 rect 0xa9");
+        assert_eq!(r9.decoded_from, "tch_ac1027_tag06_rect");
+        assert_eq!(r9.width, Some(1_306.88));
+        assert_eq!(r9.height, Some(652.99));
+        assert_eq!(r9.object_scale, Some(80.0));
+        assert!(decode_legacy_eq_or_arch(
+            "TCH_RECT",
+            &build(LEGACY_TAG_06 as u8, 0x10_080a, 0xa8),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .is_some());
+        assert!(decode_legacy_eq_or_arch(
+            "TCH_RECT",
+            &build(LEGACY_TAG_06 as u8, 0x10_080a, 0xa7),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .is_none());
+        assert!(decode_legacy_eq_or_arch(
+            "TCH_RECT",
+            &build(LEGACY_TAG_06 as u8, 0x10_080b, 0xa9),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .is_none());
+        assert!(decode_legacy_eq_or_arch(
+            "TCH_RECT",
+            &build(LEGACY_TAG_T8 as u8, 0x10_080a, 0xa9),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .is_none());
     }
 }
