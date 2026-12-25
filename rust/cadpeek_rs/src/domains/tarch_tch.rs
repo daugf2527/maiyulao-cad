@@ -1527,12 +1527,130 @@ fn read_bd3_yxz_checked(r: &mut TchBitReader<'_>) -> Option<[f64; 3]> {
     finite_pt([x, y, z]).then_some([x, y, z])
 }
 
+fn read_0c13_ml_num(r: &mut TchBitReader<'_>, end: i64, key: (u32, u8)) -> Option<f64> {
+    if r.position >= end {
+        return None;
+    }
+    let raw = r.read_utf16_string_strict()?;
+    parse_0c13_number_keyed(&raw, key)
+}
+
+fn read_0c13_ml_str<'a>(r: &mut TchBitReader<'a>, end: i64) -> Option<String> {
+    (r.position < end).then(|| r.read_utf16_string_strict())?
+}
+
+fn apply_0c13_multileader_stream(
+    dec: &mut TarchDecodedEntity,
+    raw: &[u8],
+    stream: (i64, i64),
+    key: (u32, u8),
+) {
+    use crate::protocol::{CustomPolyline, CustomTextSpan};
+    let Some(p0) = dec.points.first().copied().filter(|p| p[0].is_finite() && p[1].is_finite()) else {
+        return;
+    };
+    let mut r = TchBitReader::new(raw, stream.0);
+    let end = stream.1;
+    let Some(_guid) = read_0c13_ml_str(&mut r, end) else {
+        return;
+    };
+    let Some(scale) = read_0c13_ml_num(&mut r, end, key).filter(|v| finite_pos(*v)) else {
+        return;
+    };
+    if read_0c13_ml_str(&mut r, end).is_none() || read_0c13_ml_str(&mut r, end).is_none() {
+        return;
+    }
+    let mut found_end = false;
+    for _ in 0..MAX_PROPERTY_ENTRIES {
+        let Some(tok) = read_0c13_ml_str(&mut r, end) else {
+            return;
+        };
+        if tok == BLOCK_END_MARKER {
+            found_end = true;
+            break;
+        }
+    }
+    if !found_end || !read_0c13_ml_str(&mut r, end).is_some_and(|s| s.starts_with('{')) {
+        return;
+    }
+    let (Some(_p1), Some(ht_paper), Some(_p3), Some(_p4), Some(_p5), Some(landing_paper), Some(f7)) = (
+        read_0c13_ml_num(&mut r, end, key),
+        read_0c13_ml_num(&mut r, end, key),
+        read_0c13_ml_num(&mut r, end, key),
+        read_0c13_ml_num(&mut r, end, key),
+        read_0c13_ml_num(&mut r, end, key),
+        read_0c13_ml_num(&mut r, end, key),
+        read_0c13_ml_num(&mut r, end, key),
+    ) else {
+        return;
+    };
+    if !finite_pos(ht_paper) || !landing_paper.is_finite() || f7.abs() > 1e-6 {
+        return;
+    }
+    let (Some(top_raw), Some(bot_raw)) =
+        (read_0c13_ml_str(&mut r, end), read_0c13_ml_str(&mut r, end))
+    else {
+        return;
+    };
+    let height = ht_paper * scale;
+    let landing_len = landing_paper * scale;
+    if !finite_pos(height) || !landing_len.is_finite() {
+        return;
+    }
+    let top_clean = normalize_tarch_label_text(&top_raw).trim().to_string();
+    let bot_clean = normalize_tarch_label_text(&bot_raw).trim().to_string();
+    if top_clean.is_empty() && bot_clean.is_empty() && landing_len == 0.0 {
+        return;
+    }
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("stream_object_scale".to_string());
+    dec.height = Some(height);
+    if dec.points.len() >= 2 {
+        dec.detail_polylines.push(CustomPolyline {
+            points: dec.points.clone(),
+            closed: false,
+        });
+    }
+    if landing_len != 0.0 {
+        dec.detail_polylines.push(CustomPolyline {
+            points: vec![p0, [p0[0] + landing_len, p0[1]]],
+            closed: false,
+        });
+    }
+    let mid_x = p0[0] + 0.5 * landing_len;
+    let gap = 0.2 * height;
+    if !top_clean.is_empty() {
+        dec.text_items.push(top_clean.clone());
+        dec.extra_texts.push(CustomTextSpan {
+            text: top_clean,
+            anchor: [mid_x, p0[1] + gap],
+            height,
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.0,
+        });
+    }
+    if !bot_clean.is_empty() {
+        dec.text_items.push(bot_clean.clone());
+        dec.extra_texts.push(CustomTextSpan {
+            text: bot_clean,
+            anchor: [mid_x, p0[1] - gap],
+            height,
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 1.0,
+        });
+    }
+}
+
 fn decode_0c13_multileader(
     dxf_name: &str,
     raw: &[u8],
-    stream_start: i64,
+    stream: (i64, i64),
     ps: i64,
+    key: (u32, u8),
 ) -> Option<TarchDecodedEntity> {
+    let stream_start = stream.0;
     let mut pos = ps.checked_add(18)?;
     let limit = stream_start.checked_sub(156)?;
     while pos <= limit {
@@ -1570,6 +1688,7 @@ fn decode_0c13_multileader(
                         dec.center = pts.last().copied();
                         dec.points = pts;
                         dec.properties = read_stream_properties(raw, stream_start);
+                        apply_0c13_multileader_stream(&mut dec, raw, stream, key);
                         return Some(dec);
                     }
                     // Walk from the largest `k` downward so real leading vertices are never
@@ -1589,6 +1708,7 @@ fn decode_0c13_multileader(
                                 dec.properties = read_stream_properties(raw, stream_start);
                                 dec.properties.insert("anchor_a".to_string(), Some(format!("{:.3},{:.3},{:.3}", a[0], a[1], a[2])));
                                 dec.properties.insert("anchor_b".to_string(), Some(format!("{:.3},{:.3},{:.3}", b[0], b[1], b[2])));
+                                apply_0c13_multileader_stream(&mut dec, raw, stream, key);
                                 return Some(dec);
                             }
                         }
@@ -1977,7 +2097,7 @@ fn decode_0c13_ext_class(
         }
         "TCH_DBHVACDUCT" => decode_0c13_hvacduct(dxf_name, raw, stream_start, ps),
         "TCH_DIMENSION2" => decode_0c13_dimension2(dxf_name, raw, stream, ps, key),
-        "TCH_MULTILEADER" => decode_0c13_multileader(dxf_name, raw, stream_start, ps),
+        "TCH_MULTILEADER" => decode_0c13_multileader(dxf_name, raw, stream, ps, key),
         _ => None,
     }
 }
@@ -3195,5 +3315,82 @@ mod tests {
             assert!(bad.dimline_offset.is_none());
             assert!(bad.dimension_chain().is_none());
         }
+    }
+
+    #[test]
+    fn t20_0c13_multileader_decodes_landing_and_dual_labels_and_fails_closed() {
+        let enc_0c13 = |s: &str| -> String {
+            let bytes = s.as_bytes();
+            let mut full = Vec::with_capacity(bytes.len() + 2);
+            full.extend_from_slice(b"12");
+            full.push(bytes[0]);
+            full.push(b'7');
+            full.extend_from_slice(&bytes[1..]);
+            let mut out = String::with_capacity(full.len() * 2);
+            for b in full {
+                out.push(char::from_u32(u32::from(b / 26) + 0xda).expect("hi"));
+                out.push(char::from_u32(u32::from(b % 26) + 0xda).expect("lo"));
+            }
+            out
+        };
+        let build = |landing: &str, f7: &str, top: &str, bot: &str| {
+            let mut bw = BW(Vec::new());
+            bw.push_bits(T20_0C13_TAG, 16);
+            bw.push_bits(0, 2);
+            bw.push_bits(0x0713, 16);
+            for v in [-543_251.16_f64, 6_514_586.92, -542_276.07, 6_513_002.40] {
+                for b in v.to_le_bytes() {
+                    bw.push_bits(u64::from(b), 8);
+                }
+            }
+            bw.push_bits(T20_0C13_MLEADER_ZERO_BD3_TAIL12, 12);
+            let ss = bw.0.len() as i64;
+            bw.push_utf16(crate::domains::tarch_binary::T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13("100.0"));
+            bw.push_utf16(&enc_0c13("0.0"));
+            bw.push_utf16(&enc_0c13("0"));
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            bw.push_utf16(BLOCK_END_MARKER);
+            bw.push_utf16("{2143F26C-50DE-40D1-8DC1-33A8F24F5E74}");
+            bw.push_utf16(&enc_0c13("0"));
+            bw.push_utf16(&enc_0c13("3.5"));
+            bw.push_utf16(&enc_0c13("0.0"));
+            bw.push_utf16(&enc_0c13("7"));
+            bw.push_utf16(&enc_0c13("0"));
+            bw.push_utf16(&enc_0c13(landing));
+            bw.push_utf16(&enc_0c13(f7));
+            bw.push_utf16(top);
+            bw.push_utf16(bot);
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+
+        // Positive right landing + dual labels (verifies %%C normalization and exact 0.2*h baseline offset)
+        let (raw, ss, end) = build("41.4662", "0", "TOP", "%%C114x3.5");
+        let dec = decode_entity_with_stream("TCH_MULTILEADER", &raw, Some(0), Some((ss, end)))
+            .expect("0c13 multileader");
+        assert_eq!(dec.label, None);
+        assert_eq!(dec.text_items, vec!["TOP", "%%C114x3.5"]);
+        assert_eq!(dec.detail_polylines.len(), 2);
+        assert!((dec.detail_polylines[1].points[1][0] - (6_514_586.92 + 4146.62)).abs() < 1e-4);
+        assert_eq!(dec.extra_texts.len(), 2);
+        assert!((dec.extra_texts[0].height - 350.0).abs() < 1e-6);
+        assert!((dec.extra_texts[0].anchor[1] - (-543_251.16 + 70.0)).abs() < 1e-6);
+        assert!((dec.extra_texts[1].anchor[1] - (-543_251.16 - 70.0)).abs() < 1e-6);
+
+        // Negative left landing extends left
+        let (lraw, lss, lend) = build("-21.2377", "0", "LEFT", "");
+        let ldec = decode_entity_with_stream("TCH_MULTILEADER", &lraw, Some(0), Some((lss, lend)))
+            .expect("left landing");
+        assert!((ldec.detail_polylines[1].points[1][0] - (6_514_586.92 - 2123.77)).abs() < 1e-4);
+        assert_eq!(ldec.extra_texts.len(), 1);
+
+        // Negative guard: non-zero sentinel f7 fails closed to shaft-only geometry.
+        let (bad_raw, bss, bend) = build("20.0", "1", "BAD", "");
+        let bad = decode_entity_with_stream("TCH_MULTILEADER", &bad_raw, Some(0), Some((bss, bend)))
+            .expect("shaft-only fallback");
+        assert!(bad.detail_polylines.is_empty());
+        assert!(bad.extra_texts.is_empty());
+        assert!(bad.text_items.is_empty());
     }
 }
