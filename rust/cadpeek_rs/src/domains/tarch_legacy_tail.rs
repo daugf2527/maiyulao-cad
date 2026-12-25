@@ -810,41 +810,6 @@ pub(super) struct SheetTextSpec<'a> {
     pub(super) unmerged_cells: &'a [(usize, usize, Option<f64>)],
 }
 
-fn char_advance_em(ch: char) -> f64 {
-    // Matches `rich_ir::text_layout::advance_em` fallback without coupling `domains::` to `rich_ir::`.
-    if ch.is_ascii() {
-        0.56
-    } else {
-        1.0
-    }
-}
-
-fn wrap_sheet_cell_lines(text: &str, usable_w: f64, height: f64) -> Vec<String> {
-    let limit_em = (usable_w / height.max(1e-6)).max(1.0);
-    let mut lines = Vec::new();
-    for raw_para in text.split('\n') {
-        let para = raw_para.trim_end_matches('\r');
-        if para.is_empty() {
-            continue;
-        }
-        let mut cur = String::new();
-        let mut cur_em = 0.0;
-        for ch in para.chars() {
-            let adv = char_advance_em(ch);
-            if !cur.is_empty() && cur_em + adv > limit_em {
-                lines.push(std::mem::take(&mut cur));
-                cur_em = 0.0;
-            }
-            cur.push(ch);
-            cur_em += adv;
-        }
-        if !cur.is_empty() {
-            lines.push(cur);
-        }
-    }
-    lines
-}
-
 fn push_sheet_cell_text(
     out: &mut Vec<CustomTextSpan>,
     text: &str,
@@ -860,41 +825,16 @@ fn push_sheet_cell_text(
         cell_w * 0.03
     };
     let usable_w = (cell_w - 2.0 * pad).max(height);
-    let lines = wrap_sheet_cell_lines(text, usable_w, height);
-    if lines.is_empty() {
-        return;
-    }
-    let cy = 0.5 * (y0 + y1);
-    if lines.len() == 1 {
-        out.push(CustomTextSpan {
-            text: lines[0].clone(),
-            anchor: [0.5 * (x0 + x1), cy],
-            height,
-            rotation_rad: 0.0,
-            align_x: 0.5,
-            align_y: 0.5,
-        });
-        return;
-    }
-    let n = lines.len();
-    let default_step = 1.35 * height;
-    let step = if n > 1 && cell_h > height && (n - 1) as f64 * default_step + height > cell_h {
-        ((cell_h - height) / (n - 1) as f64).max(height)
-    } else {
-        default_step
-    };
-    let y_top = cy + 0.5 * ((n - 1) as f64) * step;
-    let anchor_x = x0.min(x1) + pad;
-    for (idx, line) in lines.into_iter().enumerate() {
-        out.push(CustomTextSpan {
-            text: line,
-            anchor: [anchor_x, y_top - idx as f64 * step],
-            height,
-            rotation_rad: 0.0,
-            align_x: 0.0,
-            align_y: 0.5,
-        });
-    }
+    out.push(CustomTextSpan {
+        text: text.to_string(),
+        anchor: [0.5 * (x0 + x1), 0.5 * (y0 + y1)],
+        height,
+        rotation_rad: 0.0,
+        align_x: 0.5,
+        align_y: 0.5,
+        wrap_width: Some(usable_w),
+        box_height: (cell_h > 0.0).then_some(cell_h),
+    });
 }
 
 pub(super) fn build_sheet_extra_texts(grid: &SheetGrid, spec: &SheetTextSpec<'_>) -> Vec<CustomTextSpan> {
@@ -918,6 +858,8 @@ pub(super) fn build_sheet_extra_texts(grid: &SheetGrid, spec: &SheetTextSpec<'_>
                 rotation_rad: 0.0,
                 align_x: 0.5,
                 align_y: 0.5,
+                wrap_width: None,
+                box_height: None,
             });
         }
     }
@@ -1522,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn sheet_extra_texts_wrap_long_cjk_and_keep_short_cells_centered() {
+    fn sheet_extra_texts_emit_single_span_with_wrap_width_and_box_height() {
         let grid = build_sheet_grid(&SheetLayoutSpec {
             origin: [0.0, 1000.0],
             scale: 1.0,
@@ -1533,10 +1475,8 @@ mod tests {
             merged: &[],
         })
         .expect("sheet grid");
-        let grid_texts = vec![
-            Some("绿色建筑设计专篇长文本测试换行内容必须控制在列宽内部".to_string()),
-            Some("短文本".to_string()),
-        ];
+        let full = "绿色建筑设计专篇长文本测试换行内容必须控制在列宽内部".to_string();
+        let grid_texts = vec![Some(full.clone()), Some("短文本".to_string())];
         let spans = build_sheet_extra_texts(
             &grid,
             &SheetTextSpec {
@@ -1554,17 +1494,13 @@ mod tests {
                 unmerged_cells: &[(0, 0, Some(10.0)), (1, 0, Some(10.0))],
             },
         );
-        // 100mm wide, pad=5mm each side => 90mm usable => 9 CJK chars per line => 3 lines for 26 chars.
-        assert_eq!(spans.len(), 4);
-        assert_eq!(spans[0].text.chars().count(), 9);
-        assert_eq!(spans[1].text.chars().count(), 9);
-        assert_eq!(spans[2].text.chars().count(), 8);
-        assert_eq!(spans[0].align_x, 0.0);
-        assert_eq!(spans[0].anchor[0], 5.0);
-        assert!(spans[0].anchor[1] > spans[1].anchor[1] && spans[1].anchor[1] > spans[2].anchor[1]);
-        // Single-line cell remains centered.
-        assert_eq!(spans[3].text, "短文本");
-        assert_eq!(spans[3].align_x, 0.5);
-        assert_eq!(spans[3].anchor, [50.0, 900.0]);
+        // Full cell text stays intact for search/SceneIR while rich_ir wraps using real font metrics.
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].text, full);
+        assert_eq!(spans[0].wrap_width, Some(90.0));
+        assert_eq!(spans[0].box_height, Some(80.0));
+        assert_eq!(spans[1].text, "短文本");
+        assert_eq!(spans[1].align_x, 0.5);
+        assert_eq!(spans[1].anchor, [50.0, 900.0]);
     }
 }
