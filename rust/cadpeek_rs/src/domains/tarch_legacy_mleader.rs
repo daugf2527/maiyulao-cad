@@ -288,7 +288,7 @@ pub fn read_legacy_multileader(
         return None;
     }
     let (mut r, tag, object_scale) = open_after_scale(raw, payload_start)?;
-    if version == DxfVersion::AC1027 && tag != LEGACY_TAG_06 {
+    if version == DxfVersion::AC1027 && !matches!(tag, LEGACY_TAG_T8 | LEGACY_TAG_06) {
         return None;
     }
     let (paper_height, strings_external) = read_mleader_header(&mut r, tag, version)?;
@@ -496,6 +496,7 @@ fn mleader_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
         (DxfVersion::AC1018, LEGACY_TAG_08) => Some("tch_ac1018_tag08_multileader"),
         (DxfVersion::AC1021, LEGACY_TAG_T8) => Some("tch_ac1021_t8_multileader"),
         (DxfVersion::AC1021, LEGACY_TAG_06) => Some("tch_ac1021_tag06_multileader"),
+        (DxfVersion::AC1027, LEGACY_TAG_T8) => Some("tch_ac1027_t8_multileader"),
         (DxfVersion::AC1027, LEGACY_TAG_06) => Some("tch_ac1027_tag06_multileader"),
         _ => None,
     }
@@ -740,6 +741,32 @@ mod tests {
             decode_legacy_mleader_or_axis("TCH_MULTILEADER", &build_t6(100.0, 1), ps, DxfVersion::AC1027)
                 .is_none()
         );
+        // AC1027 tag=0x05 (T8 split-string layout, verified cross-project).
+        let mut w27_t8 = BitWriter::new();
+        w27_t8.push_u8(0);
+        w27_t8.push_u8(LEGACY_TAG_T8 as u8);
+        w27_t8.push_bit_double(100.0);
+        w27_t8.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        w27_t8.push_u8(SLOT_PROPS as u8);
+        w27_t8.push_bits(1, 6);
+        w27_t8.push_bit_short(200);
+        w27_t8.push_bit_double(0.0);
+        w27_t8.push_u8(POST_03 as u8);
+        w27_t8.push_bit_double(3.5);
+        w27_t8.push_bit_double(0.0);
+        w27_t8.push_bits(0x0107_0500, 26);
+        w27_t8.push_raw_double(500.0);
+        w27_t8.push_raw_double(600.0);
+        w27_t8.push_bit_double(0.0);
+        w27_t8.push_u8(0);
+        let ml27_t8 = decode_legacy_mleader_or_axis(
+            "TCH_MULTILEADER",
+            &w27_t8.into_bytes(),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .expect("ac1027 t8 mleader");
+        assert_eq!(ml27_t8.decoded_from, "tch_ac1027_t8_multileader");
     }
 
     #[test]

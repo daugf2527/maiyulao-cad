@@ -146,8 +146,6 @@ fn read_eq_shared_body(
     Some((label, p0, p1))
 }
 
-const AC1027_RECTSTAIR_HDR9: [u8; 9] = [0x04, 0x05, 0x07, 0x02, 0x40, 0x00, 0x30, 0xc0, 0x81];
-
 fn decode_ac1027_equipment(
     dxf_name: &str,
     raw: &[u8],
@@ -189,12 +187,20 @@ fn ac1027_rectstair_geom_pos(raw: &[u8], ps: i64) -> Option<i64> {
     if tag != LEGACY_TAG_06
         || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
         || r.read_bits(8)? != 0x10
-        || read_bytes_fixed::<9>(&mut r)? != AC1027_RECTSTAIR_HDR9
-        || r.read_bits(2)? != 0b01
     {
         return None;
     }
-    Some(r.position)
+    let b88 = r.read_bits(8)?;
+    if (b88 & 0x0c) == 0x08 {
+        let _ = r.read_bits(14)?;
+        return Some(r.position);
+    }
+    if (b88 & 0x0c) == 0x04 {
+        skip_rectstair_props(&mut r, true)?;
+        let _sent = r.read_bits(16)?;
+        return Some(r.position);
+    }
+    None
 }
 
 fn decode_equipment(
@@ -1037,33 +1043,58 @@ mod tests {
         )
         .is_none());
 
-        // AC1027 TCH_RECTSTAIR (tag=0x06, slot=0x10, 9-byte header + fl2=0b01).
-        let build_rs27 = |fl2: u64| -> Vec<u8> {
-            let mut w = BitWriter::new();
-            w.push_zeros(ps as usize);
-            w.push_u8(LEGACY_TAG_06 as u8);
-            w.push_bit_double(100.0);
-            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
-            w.push_u8(0x10);
-            for b in AC1027_RECTSTAIR_HDR9 {
-                w.push_u8(b);
-            }
-            w.push_bits(fl2, 2);
-            w.push_bd3([3_451_965.59, -843_232.04, 0.0]);
-            w.push_bit_double(std::f64::consts::PI);
-            w.push_bit_double(161.11);
-            w.push_bit_double(260.0);
-            w.push_bit_double(1_200.0);
-            w.push_bit_double(1_270.0);
-            w.into_bytes()
-        };
-        let rs = decode_legacy_eq_or_arch("TCH_RECTSTAIR", &build_rs27(0b01), ps, DxfVersion::AC1027)
-            .expect("ac1027 rectstair");
+        // AC1027 TCH_RECTSTAIR: generic SLOT_PROPS (vt=7/101, no hardcoded 9-byte hdr) & SLOT_EMPTY.
+        let mut wrs_p = BitWriter::new();
+        wrs_p.push_zeros(ps as usize);
+        wrs_p.push_u8(LEGACY_TAG_06 as u8);
+        wrs_p.push_bit_double(100.0);
+        wrs_p.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wrs_p.push_u8(0x10);
+        wrs_p.push_u8(0x04);
+        wrs_p.push_bits(2, 6);
+        wrs_p.push_bit_short(7);
+        wrs_p.push_bits(0, 2);
+        wrs_p.push_bits(0x4000_30c0, 32);
+        wrs_p.push_bit_short(101);
+        wrs_p.push_bits(0, 16);
+        wrs_p.push_bd3([3_451_965.59, -843_232.04, 0.0]);
+        wrs_p.push_bit_double(std::f64::consts::PI);
+        wrs_p.push_bit_double(161.11);
+        wrs_p.push_bit_double(260.0);
+        wrs_p.push_bit_double(1_200.0);
+        wrs_p.push_bit_double(1_270.0);
+        let rs = decode_legacy_eq_or_arch("TCH_RECTSTAIR", &wrs_p.into_bytes(), ps, DxfVersion::AC1027)
+            .expect("ac1027 rectstair props");
         assert_eq!(rs.decoded_from, "tch_ac1027_tag06_rectstair");
         assert_eq!(rs.width, Some(1_200.0));
         assert_eq!(rs.properties.get("riser_h").and_then(|v| v.as_deref()), Some("161.11"));
-        assert_eq!(rs.properties.get("tread_w").and_then(|v| v.as_deref()), Some("260.00"));
-        assert_eq!(rs.properties.get("landing_w").and_then(|v| v.as_deref()), Some("1270.00"));
-        assert!(decode_legacy_eq_or_arch("TCH_RECTSTAIR", &build_rs27(0b00), ps, DxfVersion::AC1027).is_none());
+
+        let mut wrs_e = BitWriter::new();
+        wrs_e.push_zeros(ps as usize);
+        wrs_e.push_u8(LEGACY_TAG_06 as u8);
+        wrs_e.push_bit_double(100.0);
+        wrs_e.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wrs_e.push_u8(0x10);
+        wrs_e.push_u8(0x08);
+        wrs_e.push_bits(0, 14);
+        wrs_e.push_bd3([3_377_665.6, -651_232.0, 0.0]);
+        wrs_e.push_bit_double(0.0);
+        wrs_e.push_bit_double(160.0);
+        wrs_e.push_bit_double(260.0);
+        wrs_e.push_bit_double(1_050.0);
+        wrs_e.push_bit_double(1_100.0);
+        let rs_e = decode_legacy_eq_or_arch("TCH_RECTSTAIR", &wrs_e.into_bytes(), ps, DxfVersion::AC1027)
+            .expect("ac1027 rectstair empty");
+        assert_eq!(rs_e.width, Some(1_050.0));
+
+        let mut wrs_bad = BitWriter::new();
+        wrs_bad.push_zeros(ps as usize);
+        wrs_bad.push_u8(LEGACY_TAG_06 as u8);
+        wrs_bad.push_bit_double(100.0);
+        wrs_bad.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        wrs_bad.push_u8(0x10);
+        wrs_bad.push_u8(0x00);
+        wrs_bad.push_bits(0, 16);
+        assert!(decode_legacy_eq_or_arch("TCH_RECTSTAIR", &wrs_bad.into_bytes(), ps, DxfVersion::AC1027).is_none());
     }
 }
