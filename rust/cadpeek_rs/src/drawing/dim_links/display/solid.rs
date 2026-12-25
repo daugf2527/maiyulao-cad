@@ -153,3 +153,86 @@ pub(super) fn refresh(
     }
     Ok(())
 }
+
+// DIMFXL is measured from the bar towards the witness. DIMEXE is on the
+// opposite side. A corrected witness can cross the bar without changing
+// either arrow or the displayed measurement.
+pub(super) fn fixed_extensions(
+    doc: &CadDocument,
+    before: &Dimension,
+    (old, new): (&super::Frame, &super::Frame),
+    parts: &mut [EntityType],
+    style: &acadrust::tables::DimStyle,
+) -> Result<(), String> {
+    use EntityType::{Line, MText, Point, Solid};
+    let length = style.dimfxl * style.dimscale;
+    let over = style.dimexe * style.dimscale;
+    let gap = style.dimexo * style.dimscale;
+    if !matches!(before, Dimension::Linear(d) if d.rotation == 0.)
+        || old.tips != new.tips
+        || old.points[0] != new.points[0]
+        || old.tips[1] != before.definition_point()
+        || style.annotative
+        || style.dimse1
+        || style.dimse2
+        || style.dimscale <= 0.
+        || style.dimtad != 1
+        || ![length, over, gap]
+            .into_iter()
+            .all(|x| x.is_finite() && x >= 0.)
+        || length == 0.
+    {
+        return Err("unsupported fixed extension placement".into());
+    }
+    let reference = render(doc, before)?;
+    let [Line(_), Line(_), Line(_), Solid(_), Solid(_), MText(label), Point(_), Point(_), Point(_)] =
+        reference.as_slice()
+    else {
+        return Err("unsupported fixed extension reference".into());
+    };
+    if parts.len() != reference.len()
+        || !parts
+            .iter()
+            .zip(&reference)
+            .enumerate()
+            .all(|(i, (a, b))| matches!(i, 0 | 1 | 5) || same_geometry_payload(a, b))
+    {
+        return Err("stale fixed dimension block".into());
+    }
+    let [Line(a), Line(b), _, _, _, MText(text), Point(p), Point(q), Point(r)] = parts else {
+        return Err("unsupported fixed extension members".into());
+    };
+    if [p.location, q.location] != old.points
+        || r.location != old.tips[1]
+        || !near(text.insertion_point, label.insertion_point)
+        || !close(text.height, label.height)
+        || text.rotation != 0.
+        || text
+            .dwg_x_direction
+            .is_some_and(|v| !near(v, Vector3::UNIT_X))
+        || super::label_content(&text.value) != super::label_content(&label.value)
+    {
+        return Err("stale fixed dimension markers or label".into());
+    }
+    let endpoints = |frame: &super::Frame, i: usize| {
+        let tip = frame.tips[i];
+        let dy = frame.points[i].y - tip.y;
+        if !dy.is_finite() || dy.abs() < length + gap {
+            return Err("insufficient fixed extension clearance".to_string());
+        }
+        let direction = Vector3::UNIT_Y * dy.signum();
+        Ok((tip + direction * length, tip - direction * over))
+    };
+    for (i, line) in [a, b].into_iter().enumerate() {
+        let (start, end) = endpoints(old, i)?;
+        if !near(line.start, start) || !near(line.end, end) {
+            return Err("stale fixed extension line".into());
+        }
+        let updated = endpoints(new, i)?;
+        if updated != (start, end) {
+            (line.start, line.end) = updated;
+        }
+    }
+    q.location = new.points[1];
+    Ok(())
+}

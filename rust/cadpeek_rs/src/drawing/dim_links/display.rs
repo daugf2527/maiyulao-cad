@@ -266,7 +266,6 @@ fn length(
             || style.dimlim
             || style.dimlunit != 2
             || style.dimjust != 0
-            || style.dimfxlon
             || style.dimlfac <= 0.
             || !style.dimlfac.is_finite()
             || !near(old.tips[1], def)
@@ -300,6 +299,9 @@ fn length(
     } else {
         dim.set_definition_point(new.tips[1]);
         dim.base_mut().actual_measurement = dim.measurement() * style.dimlfac;
+        if style.dimfxlon {
+            return solid::fixed_extensions(doc, &before, (&old, &new), parts, &style);
+        }
         if closed {
             // DIMTIH keeps inside text horizontal even when one witness
             // rotates the dimension. Only the native block builder handles

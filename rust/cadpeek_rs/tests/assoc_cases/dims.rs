@@ -248,3 +248,72 @@ fn angular_island_requires_one_rigid_move_and_preserves_both_links() {
     assert!(super::edit(&stale, &blocked, all(5.)).is_err());
     assert!(!blocked.exists());
 }
+
+#[test]
+fn fixed_extension_flips_only_with_verified_clearance_and_cached_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, dy, stale) in [
+        ("flip", 20., false),
+        ("short", 9., false),
+        ("stale", 20., true),
+    ] {
+        let mut doc = CadDocument::new();
+        let style = doc.dim_styles.get_mut("Standard").unwrap();
+        style.dimtad = 1;
+        style.dimfxlon = true;
+        style.dimfxl = 3.;
+        style.dimscale = 1.;
+        style.dimexe = 1.;
+        style.dimexo = 0.5;
+        let line = doc
+            .add_entity(EntityType::Line(Line::from_coords(
+                100., 0., 0., 100., 5., 0.,
+            )))
+            .unwrap();
+        let mut d = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(100., 0., 0.));
+        d.set_offset(10.);
+        d.base.definition_point = d.definition_point;
+        d.base.actual_measurement = 100.;
+        let id = doc
+            .add_entity(EntityType::Dimension(Box::new(Dimension::Linear(d))))
+            .unwrap();
+        let block = doc.build_dimension_block(id).unwrap();
+        let members = doc
+            .block_records
+            .get(&block)
+            .unwrap()
+            .entity_handles
+            .clone();
+        for &h in &members[..2] {
+            let Some(EntityType::Line(ext)) = doc.get_entity_mut(h) else {
+                panic!()
+            };
+            ext.start.y = if stale { 6. } else { 7. };
+            ext.end.y = 11.;
+        }
+        doc.associate_dimension_point(id, 1, line, DimensionOsnap::Start)
+            .unwrap();
+        let src = dir.path().join(format!("{name}.dwg"));
+        let out = dir.path().join(format!("{name}-out.dwg"));
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let result = super::edit(&src, &out, json!([move_line(line, [0., dy])]));
+        if name != "flip" {
+            assert!(result.is_err() && !out.exists());
+            continue;
+        }
+        assert_eq!(result.unwrap()["readback_verified"], true);
+        let read = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::Line(ext)) = read.get_entity(members[1]) else {
+            panic!()
+        };
+        assert_eq!((ext.start.y, ext.end.y), (13., 9.));
+        let Some(EntityType::Point(q)) = read.get_entity(members[7]) else {
+            panic!()
+        };
+        assert_eq!(q.location, Vector3::new(100., 20., 0.));
+        let old = DwgReader::from_file(&src).unwrap().read().unwrap();
+        for i in [0, 2, 3, 4, 5, 6, 8] {
+            assert_eq!(old.get_entity(members[i]), read.get_entity(members[i]));
+        }
+    }
+}
