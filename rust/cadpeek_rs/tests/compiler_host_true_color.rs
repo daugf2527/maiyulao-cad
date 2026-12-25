@@ -58,7 +58,7 @@ const code = doc.decompile().code;
 return {
   summary: pick(doc.summary().layers),
   decompile: pick(doc.decompile().layers),
-  orange_code: code.split("\n").filter((l) => l.includes('"ORANGE"')),
+  orange_code: code.split("\n").filter((l) => l.includes('d.layer("ORANGE"')),
 };
 "#,
     );
