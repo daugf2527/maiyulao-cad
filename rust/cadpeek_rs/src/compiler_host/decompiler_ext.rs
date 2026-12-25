@@ -1,7 +1,7 @@
 //! Extended entity decompilation for PR-2/3/4 drafting primitives:
 //! `Point`, `Wipeout`, `Ellipse`, `Spline`, `Hatch`, `Leader`, `MultiLeader`, and `Table`.
 
-use acadrust::entities::hatch::{BoundaryEdge, HatchStyleType};
+use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, HatchStyleType};
 use acadrust::entities::EntityType;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use super::decompiler::{
     apply_json_color, fmt_color_opt, fmt_num, js_str, quantize_for_fmt, sanitize_single_line_text,
 };
+use crate::drawing::accepts_hatch_boundary;
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
     let qx = quantize_for_fmt(x)?;
@@ -78,6 +79,80 @@ fn hatch_edge_json(edge: &BoundaryEdge) -> Option<Value> {
     }
 }
 
+/// Points and bulges of a boundary loop.
+type Ring = (Vec<[f64; 2]>, Vec<f64>);
+
+/// The loop of a path that is one polyline, without the repeated closing point.
+fn polyline_ring(path: &BoundaryPath) -> Option<Ring> {
+    let [BoundaryEdge::Polyline(pe)] = path.edges.as_slice() else {
+        return None;
+    };
+    let mut pts: Vec<[f64; 2]> = pe.vertices.iter().map(|v| [v.x, v.y]).collect();
+    let mut bulges: Vec<f64> = pe.vertices.iter().map(|v| v.z).collect();
+    if pts.len() >= 2 && pts.first() == pts.last() {
+        pts.pop();
+        bulges.pop();
+    }
+    Some((pts, bulges))
+}
+
+fn points_boundary(outer: &Ring, others: &[Ring]) -> Value {
+    let curved = |bulges: &[f64]| bulges.iter().any(|x| x.abs() > 1e-12);
+    let mut b = json!({ "points": outer.0 });
+    if curved(&outer.1) {
+        b["bulges"] = json!(outer.1);
+    }
+    if !others.is_empty() {
+        b["holes"] = others.iter().map(|(pts, _)| json!(pts)).collect();
+        if others.iter().any(|(_, bulges)| curved(bulges)) {
+            b["hole_bulges"] = others.iter().map(|(_, bulges)| json!(bulges)).collect();
+        }
+    }
+    b
+}
+
+fn edges_boundary(mut loops: Vec<Vec<Value>>) -> Value {
+    let others = loops.split_off(1.min(loops.len()));
+    let outer = loops.pop().unwrap_or_default();
+    let mut b = json!({ "edges": outer });
+    if !others.is_empty() {
+        b["hole_edges"] = json!(others);
+    }
+    b
+}
+
+fn line_edges(ring: &Ring) -> Vec<Value> {
+    let pts = &ring.0;
+    pts.iter()
+        .zip(pts.iter().cycle().skip(1))
+        .filter(|(from, to)| from != to)
+        .map(|(from, to)| json!({ "type": "line", "from": from, "to": to }))
+        .collect()
+}
+
+/// The boundary in a form that `d.hatch` accepts, or `None` if there is none.
+fn hatch_boundary(h: &acadrust::entities::Hatch) -> Option<Value> {
+    let rings: Option<Vec<Ring>> = h.paths.iter().map(polyline_ring).collect();
+    let boundary = if let Some(rings) = rings {
+        let (outer, others) = rings.split_first()?;
+        let by_points = points_boundary(outer, others);
+        if accepts_hatch_boundary(&by_points) {
+            return Some(by_points);
+        }
+        if by_points.get("bulges").or_else(|| by_points.get("hole_bulges")).is_some() {
+            return None;
+        }
+        // `holes` have to lie inside `points`. Edges may form separate areas and islands.
+        edges_boundary(rings.iter().map(line_edges).collect())
+    } else {
+        let edges = |path: &BoundaryPath| -> Option<Vec<Value>> {
+            path.edges.iter().map(hatch_edge_json).collect()
+        };
+        edges_boundary(h.paths.iter().map(edges).collect::<Option<Vec<_>>>()?)
+    };
+    accepts_hatch_boundary(&boundary).then_some(boundary)
+}
+
 fn hatch_to_js_and_json(
     h: &acadrust::entities::Hatch,
     handle: &str,
@@ -85,62 +160,7 @@ fn hatch_to_js_and_json(
     safe_layer: &str,
     color: Option<u8>,
 ) -> Option<(Value, String)> {
-    let first = h.paths.first()?;
-    let (boundary, is_poly) = if let Some(BoundaryEdge::Polyline(pe)) = first.edges.first() {
-        if first.edges.len() != 1 || pe.vertices.len() < 2 {
-            return None;
-        }
-        let mut pts: Vec<[f64; 2]> = pe.vertices.iter().map(|v| [v.x, v.y]).collect();
-        let mut bulges: Vec<f64> = pe.vertices.iter().map(|v| v.z).collect();
-        if pts.len() >= 2 && pts.first() == pts.last() {
-            pts.pop();
-            bulges.pop();
-        }
-        let mut holes = Vec::new();
-        let mut hole_bulges = Vec::new();
-        for path in h.paths.iter().skip(1) {
-            let Some(BoundaryEdge::Polyline(hp)) = path.edges.first() else {
-                return None;
-            };
-            let mut hpts: Vec<[f64; 2]> = hp.vertices.iter().map(|v| [v.x, v.y]).collect();
-            let mut hb: Vec<f64> = hp.vertices.iter().map(|v| v.z).collect();
-            if hpts.len() >= 2 && hpts.first() == hpts.last() {
-                hpts.pop();
-                hb.pop();
-            }
-            holes.push(hpts);
-            hole_bulges.push(hb);
-        }
-        let mut b = json!({ "points": pts });
-        if bulges.iter().any(|x| x.abs() > 1e-12) {
-            b["bulges"] = json!(bulges);
-        }
-        if !holes.is_empty() {
-            b["holes"] = json!(holes);
-            if hole_bulges.iter().flatten().any(|x| x.abs() > 1e-12) {
-                b["hole_bulges"] = json!(hole_bulges);
-            }
-        }
-        (b, true)
-    } else {
-        let mut outer_edges = Vec::with_capacity(first.edges.len());
-        for e in &first.edges {
-            outer_edges.push(hatch_edge_json(e)?);
-        }
-        let mut hole_edges = Vec::new();
-        for path in h.paths.iter().skip(1) {
-            let mut he = Vec::with_capacity(path.edges.len());
-            for e in &path.edges {
-                he.push(hatch_edge_json(e)?);
-            }
-            hole_edges.push(he);
-        }
-        let mut b = json!({ "edges": outer_edges });
-        if !hole_edges.is_empty() {
-            b["hole_edges"] = json!(hole_edges);
-        }
-        (b, false)
-    };
+    let boundary = hatch_boundary(h)?;
 
     let mut opts = json!({
         "layer": safe_layer,
@@ -200,19 +220,8 @@ fn hatch_to_js_and_json(
         "style": opts["style"],
         "double": h.is_double,
     });
-    if is_poly {
-        rec["points"] = boundary["points"].clone();
-        if let Some(bs) = boundary.get("bulges") {
-            rec["bulges"] = bs.clone();
-        }
-        if let Some(hs) = boundary.get("holes") {
-            rec["holes"] = hs.clone();
-        }
-    } else {
-        rec["edges"] = boundary["edges"].clone();
-        if let Some(he) = boundary.get("hole_edges") {
-            rec["hole_edges"] = he.clone();
-        }
+    if let (Some(rec), Some(boundary)) = (rec.as_object_mut(), boundary.as_object()) {
+        rec.extend(boundary.clone());
     }
     if let Some(c) = color {
         opts["color"] = json!(c);
