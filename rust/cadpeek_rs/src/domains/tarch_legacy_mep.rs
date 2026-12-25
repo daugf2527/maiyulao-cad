@@ -306,6 +306,25 @@ fn open_mep_after_common(raw: &[u8], ps: i64) -> Option<(TchBitReader<'_>, u64, 
     Some((r, tag, scale))
 }
 
+fn resolve_ac1021_pipe_dn_label(raw: &[u8], dn: f64, u_flag: u64) -> Option<String> {
+    if (u_flag & 0x80) == 0 || !dn.is_finite() || dn <= 0.0 {
+        return None;
+    }
+    let ss = crate::domains::tarch_legacy_ac1021::extract_ac1021_string_stream(raw)?;
+    let prefix = ss
+        .strings
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .find(|s| matches!(*s, "DN" | "dn" | "De" | "DE" | "D"))?;
+    let val = if (dn - dn.round()).abs() < 1e-6 {
+        format!("{}", dn.round() as i64)
+    } else {
+        format!("{dn}")
+    };
+    Some(format!("{prefix}{val}"))
+}
+
 fn decode_pipe(
     dxf_name: &str,
     raw: &[u8],
@@ -372,15 +391,15 @@ fn decode_pipe(
     let _opaque_mid_a = r.read_bits(64)?;
     let _opaque_mid_b = r.read_bits(42)?;
     let _pm = read_bd3_bounded(&mut r)?;
-    let (dn, ew) = if tag == LEGACY_TAG_T6 {
+    let (dn, ew, u_flag) = if tag == LEGACY_TAG_T6 {
         let _f9 = r.read_bits(9)?;
         let dn = read_bd_strict(&mut r)?;
         let _off = read_bd_strict(&mut r)?;
         let _rad = read_bd_strict(&mut r)?;
         let ew = read_bd_strict(&mut r)?;
-        (dn, ew)
+        (dn, ew, 0u64)
     } else {
-        let _u = r.read_bits(8)?;
+        let u = r.read_bits(8)?;
         if r.read_bits(1)? != 0 {
             return None;
         }
@@ -388,7 +407,7 @@ fn decode_pipe(
         let _d1 = read_bd_strict(&mut r)?;
         let dn = read_bd_strict(&mut r)?;
         let ew = read_bd_strict(&mut r)?;
-        (dn, ew)
+        (dn, ew, u)
     };
     let src = match (ver, tag) {
         (DxfVersion::AC1015, LEGACY_TAG_T8) => "tch_ac1015_t8_pipe",
@@ -410,7 +429,12 @@ fn decode_pipe(
     dec.label = props
         .get("LINKED_DIM_TEXT")
         .or_else(|| props.get("PIPE_SYSTEM_NAME"))
-        .and_then(|v| v.clone());
+        .and_then(|v| v.clone())
+        .or_else(|| {
+            (ver == DxfVersion::AC1021)
+                .then(|| resolve_ac1021_pipe_dn_label(raw, dn, u_flag))
+                .flatten()
+        });
     if ver == DxfVersion::AC1027 {
         props.insert("strings_in_external_stream".to_string(), Some("true".to_string()));
     }
@@ -1364,5 +1388,72 @@ mod tests {
         assert_eq!(p4.end, Some([3_387_065.6, -706_282.0]));
         assert!(decode_legacy_mep("TCH_FLOORPIPE", &build(false, true, true), 8, DxfVersion::AC1027).is_none());
         assert!(decode_legacy_mep("TCH_FLOORPIPE", &build(false, true, false), 8, DxfVersion::AC1021).is_none());
+    }
+
+    #[test]
+    fn decodes_ac1021_pipe_dn_label_only_when_flag_and_stream_prefix_present() {
+        let build = |u_flag: u8, dn: f64, strings: &[&str]| {
+            let mut w = BitWriter::new();
+            w.push_bits(2, 2); // BS(0) object type
+            let rl_pos = w.bits.len();
+            for _ in 0..4 {
+                w.push_u8(0); // RL placeholder
+            }
+            w.push_u8(LEGACY_TAG_T8 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_u8(SLOT_EMPTY as u8);
+            w.push_bits(0, 30);
+            w.push_bd3([1000.0, 2000.0, 0.0]);
+            w.push_bd3([4000.0, 2000.0, 0.0]);
+            w.push_bit_double(0.5);
+            w.push_bits(0, 64);
+            w.push_bits(0, 42);
+            w.push_bd3([2500.0, 2000.0, 0.0]);
+            w.push_u8(u_flag);
+            w.push_bits(0, 1);
+            w.push_bit_double(0.5);
+            w.push_bit_double(0.0);
+            w.push_bit_double(dn);
+            w.push_bit_double(0.6);
+            let s_start = w.bits.len();
+            for s in strings {
+                let mut units: Vec<u16> = s.encode_utf16().collect();
+                units.push(0);
+                w.push_bits(1, 2);
+                w.push_u8(units.len() as u8);
+                for u in units {
+                    w.push_u8((u & 0xff) as u8);
+                    w.push_u8((u >> 8) as u8);
+                }
+            }
+            let s_len = (w.bits.len() - s_start) as u16;
+            w.push_u8((s_len & 0xff) as u8);
+            w.push_u8((s_len >> 8) as u8);
+            w.push_bits(1, 1);
+            let rl = w.bits.len() as u32;
+            for (bi, b) in rl.to_le_bytes().into_iter().enumerate() {
+                for bit in 0..8 {
+                    w.bits[rl_pos + bi * 8 + bit] = (b >> (7 - bit)) & 1;
+                }
+            }
+            w.into_bytes()
+        };
+        let dn_bytes = build(0x81, 32.0, &["", "DN", ""]);
+        let ss = crate::domains::tarch_legacy_ac1021::extract_ac1021_string_stream(&dn_bytes)
+            .expect("ac1021 string stream");
+        assert_eq!(ss.strings, vec!["", "DN", ""]);
+        let p_on = decode_legacy_mep("TCH_PIPE", &dn_bytes, 34, DxfVersion::AC1021)
+            .expect("ac1021 flagged pipe");
+        assert_eq!(p_on.label.as_deref(), Some("DN32"));
+        let p_lower = decode_legacy_mep("TCH_PIPE", &build(0x81, 25.0, &["", "dn", ""]), 34, DxfVersion::AC1021)
+            .expect("ac1021 lower prefix pipe");
+        assert_eq!(p_lower.label.as_deref(), Some("dn25"));
+        let p_off = decode_legacy_mep("TCH_PIPE", &build(0x01, 32.0, &["", "DN", ""]), 34, DxfVersion::AC1021)
+            .expect("ac1021 unflagged pipe");
+        assert_eq!(p_off.label, None);
+        let p_no_prefix = decode_legacy_mep("TCH_PIPE", &build(0x81, 32.0, &["", "", ""]), 34, DxfVersion::AC1021)
+            .expect("ac1021 empty prefix pipe");
+        assert_eq!(p_no_prefix.label, None);
     }
 }
