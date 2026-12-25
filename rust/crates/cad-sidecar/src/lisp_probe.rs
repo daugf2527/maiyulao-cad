@@ -1794,21 +1794,27 @@ impl<'a> LispSandbox<'a> {
     }
 
     fn builtin_ssget(&mut self, args: &[LispValue]) -> Result<LispValue, LispError> {
-        let filter_val = match args.len() {
-            0 => None,
-            1 => match &args[0] {
-                LispValue::Str(mode) if mode.eq_ignore_ascii_case("X") => None,
-                LispValue::Cons(_, _) | LispValue::Nil => Some(&args[0]),
-                _ => None,
-            },
-            2 => {
-                // e.g. (ssget "X" '((0 . "LINE") (8 . "WALL")))
-                Some(&args[1])
+        let filter_val = match args {
+            [] => None,
+            [LispValue::Str(mode), rest @ ..] => {
+                check_ssget_mode(mode)?;
+                match rest {
+                    [] => None,
+                    [filter] => Some(filter),
+                    _ => {
+                        return Err(LispError::ArityError(
+                            "ssget \"X\" accepts one filter list".into(),
+                        ))
+                    }
+                }
             }
-            _ => {
-                return Err(LispError::ArityError(
-                    "ssget accepts 0, 1, or 2 arguments".into(),
-                ))
+            [filter @ (LispValue::Cons(_, _) | LispValue::Nil)] => Some(filter),
+            // e.g. (ssget nil '((0 . "LINE") (8 . "WALL")))
+            [LispValue::Nil, filter] => Some(filter),
+            [other, ..] => {
+                return Err(LispError::TypeError(format!(
+                    "ssget expects \"X\" and a filter list, got {other:?}"
+                )))
             }
         };
 
@@ -2127,6 +2133,17 @@ enum FilterNode {
     Or(Vec<FilterNode>),
     And(Vec<FilterNode>),
     Not(Box<FilterNode>),
+}
+
+/// Selecting by window, crossing, fence, point or previous selection needs the screen of an editor.
+/// Without one those modes would return every entity, so only `"X"` (the whole drawing) is accepted.
+fn check_ssget_mode(mode: &str) -> Result<(), LispError> {
+    if mode.strip_prefix('_').unwrap_or(mode).eq_ignore_ascii_case("X") {
+        return Ok(());
+    }
+    Err(LispError::TypeError(format!(
+        "unsupported ssget mode \"{mode}\"; use (ssget \"X\" filter-list)"
+    )))
 }
 
 fn parse_ssget_filter(val: &LispValue) -> Result<Vec<FilterNode>, LispError> {
