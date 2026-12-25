@@ -628,12 +628,12 @@ fn drawing_edit_native_ac1018_dwg_reaches_reactor_and_readback_gates() {
 }
 
 #[test]
-fn annotate_native_ac1015_dwg_refused_by_strict_dwg_gate() {
+fn annotate_native_ac1015_preserves_legacy_style_targets() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // Preserve native DWG strict refusal coverage via sample_AC1015.dwg (known lossy objects).
+    // Formerly dropped eight objects, including the target of the native leaders.
     let sample_ac1015 = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/public_dwgs/sample_AC1015.dwg");
-    let out_ac1015 = dir.path().join("ac1015_refused.dwg");
+    let out_ac1015 = dir.path().join("ac1015_checked.dwg");
     let notes = vec![ReviewAnnotation {
         x: 0.0,
         y: 0.0,
@@ -641,7 +641,7 @@ fn annotate_native_ac1015_dwg_refused_by_strict_dwg_gate() {
         radius: Some(4.0),
         severity: None,
     }];
-    let err_ac1015 = annotate_review_dxf_with_strict_opts(
+    let outcome = annotate_review_dxf_with_strict_opts(
         sample_ac1015.to_str().expect("utf8"),
         out_ac1015.to_str().expect("utf8"),
         &notes,
@@ -652,12 +652,25 @@ fn annotate_native_ac1015_dwg_refused_by_strict_dwg_gate() {
         false,
         false,
     )
-    .expect_err("lossy AC1015 DWG write must be refused by strict DWG gate");
-    assert!(
-        err_ac1015.contains("LOSSY_DWG_WRITE_REFUSED") && err_ac1015.contains("objects("),
-        "expected LOSSY_DWG_WRITE_REFUSED.*objects(, got: {err_ac1015}"
-    );
-    assert!(!out_ac1015.exists());
+    .expect("preserve native AC1015 styles");
+    assert!(!outcome.degraded);
+    assert_eq!(outcome.annotations_added, 1);
+    let (before, _) = load_cad_doc(&sample_ac1015).unwrap();
+    let (after, _) = load_cad_doc(&out_ac1015).unwrap();
+    assert_eq!(before.version, after.version);
+    assert!(before.objects.keys().all(|h| after.objects.contains_key(h)));
+    let mut leaders = 0;
+    for e in before.entities() {
+        if let EntityType::MultiLeader(m) = e {
+            let h = m.style_handle.expect("source style");
+            assert!(matches!(after.get_entity(m.common.handle),
+                Some(EntityType::MultiLeader(n)) if n.style_handle == Some(h)));
+            assert!(matches!(after.objects.get(&h), Some(ObjectType::MultiLeaderStyle(_))));
+            assert_eq!(before.objects.get(&h), after.objects.get(&h));
+            leaders += 1;
+        }
+    }
+    assert_eq!(leaders, 15);
 }
 
 #[test]
@@ -1009,7 +1022,7 @@ fn concurrent_create_same_target_allows_exactly_one_winner() {
 }
 
 #[test]
-fn annotate_xref_overlay_bypasses_lossy_dwg_refusal_for_dwg_dxf_and_mcp() {
+fn annotate_xref_overlay_preserves_base_for_dwg_dxf_and_mcp() {
     use _rust_core::fidelity_ext::{collect_xref_status_rs, resolve_xrefs_rs};
     use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
     use acadrust::{DwgReader, DxfReader};
@@ -1027,9 +1040,9 @@ fn annotate_xref_overlay_bypasses_lossy_dwg_refusal_for_dwg_dxf_and_mcp() {
     let orig_size = orig_bytes.len();
     assert!(orig_size > 100_000, "fixture should be a substantial DWG");
 
-    // 1. Sanity check: non-overlay DWG writeback on sample_AC1015 still refuses lossy write.
-    let direct_out = dir.path().join("direct_refused.dwg");
-    let direct_err = annotate_review_dxf_with_strict_opts(
+    // 1. Direct annotation preserves the legacy objects too.
+    let direct_out = dir.path().join("direct_checked.dwg");
+    let direct = annotate_review_dxf_with_strict_opts(
         base_dwg.to_str().expect("utf8"),
         direct_out.to_str().expect("utf8"),
         &[ReviewAnnotation {
@@ -1046,11 +1059,10 @@ fn annotate_xref_overlay_bypasses_lossy_dwg_refusal_for_dwg_dxf_and_mcp() {
         false,
         false,
     )
-    .expect_err("non-overlay DWG writeback on lossy AC1015 must still fail");
-    assert!(
-        direct_err.contains("LOSSY_DWG_WRITE_REFUSED"),
-        "expected LOSSY_DWG_WRITE_REFUSED, got: {direct_err}"
-    );
+    .expect("direct annotation of AC1015");
+    assert!(!direct.degraded);
+    assert!(direct_out.is_file());
+    assert_eq!(Sha256::digest(fs::read(&base_dwg).unwrap()), orig_sha256);
 
     // 2. CLI --overlay -> .dwg (same directory)
     let out_dwg = dir.path().join("review_overlay.dwg");
@@ -1249,4 +1261,76 @@ fn annotate_xref_overlay_bypasses_lossy_dwg_refusal_for_dwg_dxf_and_mcp() {
         Sha256::digest(fs::read(&base_dwg).expect("reread base final")),
         orig_sha256
     );
+}
+
+fn annotate_identity_fixture(dir: &Path, doc: &CadDocument) -> CadDocument {
+    let source = dir.join("original.dwg");
+    let output = dir.join("review.dwg");
+    DwgWriter::write_to_file(&source, doc).unwrap();
+    let notes = [ReviewAnnotation {
+        x: 12.0,
+        y: 6.0,
+        radius: Some(2.0),
+        message: "CHECK".into(),
+        severity: None,
+    }];
+    let result = annotate_review_dxf_with_strict_opts(
+        source.to_str().unwrap(),
+        output.to_str().unwrap(),
+        &notes,
+        false,
+        None,
+        "Model",
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(!result.degraded);
+    let saved = acadrust::DwgReader::from_file(output).unwrap().read().unwrap();
+    assert_eq!(saved.version, doc.version);
+    saved
+}
+
+#[test]
+fn revision_cloud_preserves_distinct_chinese_code_pages_and_text() {
+    for version in [DxfVersion::AC1015, DxfVersion::AC1018, DxfVersion::AC1021] {
+        for (page, id) in [("GB2312", 31_u16), ("ANSI_936", 39)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut doc = CadDocument::with_version(version);
+            doc.header.code_page = page.into();
+            let value = "钢筋 2%%13112@150";
+            let text = Text::with_value(value, Vector3::new(0.0, 0.0, 0.0)).with_height(2.0);
+            let handle = doc.add_entity(EntityType::Text(text)).unwrap();
+            let saved = annotate_identity_fixture(dir.path(), &doc);
+            let bytes = fs::read(dir.path().join("review.dwg")).unwrap();
+            assert_eq!(bytes[0x13..0x15], id.to_le_bytes());
+            assert_eq!(saved.header.code_page, page);
+            assert!(matches!(saved.get_entity(handle), Some(EntityType::Text(t)) if t.value == value));
+        }
+    }
+}
+
+#[test]
+fn r12_cloud_retains_existing_entity_handles_and_arc_bulges() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = CadDocument::with_version(DxfVersion::AC1009);
+    let mut line = Line::from_coords(0.0, 2.0, 0.0, 15.0, 5.0, 0.0);
+    line.common.handle = Handle::new(0x4321);
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    let saved = annotate_identity_fixture(dir.path(), &doc);
+    let original = acadrust::DwgReader::from_file(dir.path().join("original.dwg"))
+        .unwrap().read().unwrap();
+    assert!(original.get_entity(Handle::new(0x4321)).is_some());
+    for entity in original.entities() {
+        let after = saved.get_entity(entity.common().handle).unwrap();
+        assert_eq!(std::mem::discriminant(after), std::mem::discriminant(entity));
+    }
+    let cloud = saved.entities().find_map(|e| match e {
+        EntityType::Polyline2D(p) if p.common.layer == "AI_REVIEW_NOTES" => Some(p),
+        _ => None,
+    }).unwrap();
+    assert!(cloud.is_closed());
+    assert_eq!(cloud.vertices.len(), 8);
+    assert!(cloud.vertices.iter().all(|v| v.bulge == 0.45));
 }

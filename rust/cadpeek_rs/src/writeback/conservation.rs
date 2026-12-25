@@ -174,6 +174,7 @@ pub(crate) fn same_review(a: &EntityType, b: &EntityType) -> bool {
                 && close(x.height, y.height)
         }
         (EntityType::Line(_), EntityType::Line(_))
+        | (EntityType::Polyline2D(_), EntityType::Polyline2D(_))
         | (EntityType::LwPolyline(_), EntityType::LwPolyline(_)) => same_payload(a, b),
         _ => false,
     }
