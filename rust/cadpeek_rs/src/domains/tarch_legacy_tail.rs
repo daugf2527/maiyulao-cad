@@ -810,6 +810,93 @@ pub(super) struct SheetTextSpec<'a> {
     pub(super) unmerged_cells: &'a [(usize, usize, Option<f64>)],
 }
 
+fn char_advance_em(ch: char) -> f64 {
+    // Matches `rich_ir::text_layout::advance_em` fallback without coupling `domains::` to `rich_ir::`.
+    if ch.is_ascii() {
+        0.56
+    } else {
+        1.0
+    }
+}
+
+fn wrap_sheet_cell_lines(text: &str, usable_w: f64, height: f64) -> Vec<String> {
+    let limit_em = (usable_w / height.max(1e-6)).max(1.0);
+    let mut lines = Vec::new();
+    for raw_para in text.split('\n') {
+        let para = raw_para.trim_end_matches('\r');
+        if para.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_em = 0.0;
+        for ch in para.chars() {
+            let adv = char_advance_em(ch);
+            if !cur.is_empty() && cur_em + adv > limit_em {
+                lines.push(std::mem::take(&mut cur));
+                cur_em = 0.0;
+            }
+            cur.push(ch);
+            cur_em += adv;
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
+}
+
+fn push_sheet_cell_text(
+    out: &mut Vec<CustomTextSpan>,
+    text: &str,
+    bounds: [f64; 4],
+    height: f64,
+) {
+    let [x0, y0, x1, y1] = bounds;
+    let cell_w = (x1 - x0).abs();
+    let cell_h = (y1 - y0).abs();
+    let pad = if cell_w > 2.0 * height {
+        0.5 * height
+    } else {
+        cell_w * 0.03
+    };
+    let usable_w = (cell_w - 2.0 * pad).max(height);
+    let lines = wrap_sheet_cell_lines(text, usable_w, height);
+    if lines.is_empty() {
+        return;
+    }
+    let cy = 0.5 * (y0 + y1);
+    if lines.len() == 1 {
+        out.push(CustomTextSpan {
+            text: lines[0].clone(),
+            anchor: [0.5 * (x0 + x1), cy],
+            height,
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.5,
+        });
+        return;
+    }
+    let n = lines.len();
+    let default_step = 1.35 * height;
+    let step = if n > 1 && cell_h > height && (n - 1) as f64 * default_step + height > cell_h {
+        ((cell_h - height) / (n - 1) as f64).max(height)
+    } else {
+        default_step
+    };
+    let y_top = cy + 0.5 * ((n - 1) as f64) * step;
+    let anchor_x = x0.min(x1) + pad;
+    for (idx, line) in lines.into_iter().enumerate() {
+        out.push(CustomTextSpan {
+            text: line,
+            anchor: [anchor_x, y_top - idx as f64 * step],
+            height,
+            rotation_rad: 0.0,
+            align_x: 0.0,
+            align_y: 0.5,
+        });
+    }
+}
+
 pub(super) fn build_sheet_extra_texts(grid: &SheetGrid, spec: &SheetTextSpec<'_>) -> Vec<CustomTextSpan> {
     let mut out = Vec::new();
     let fallback_title_band = spec.row_heights.first().copied().unwrap_or(0.0);
@@ -844,23 +931,19 @@ pub(super) fn build_sheet_extra_texts(grid: &SheetGrid, spec: &SheetTextSpec<'_>
             continue;
         };
         let cell_ht = spec.merged_hts.get(mid).copied().flatten();
-        out.push(CustomTextSpan {
-            text: t.to_string(),
-            anchor: [
-                0.5 * (grid.xs[c0] + grid.xs[c1 + 1]),
-                0.5 * (grid.ys[r0] + grid.ys[r1 + 1]),
-            ],
-            height: sheet_text_height(
-                cell_ht,
-                spec.default_ht,
-                spec.dh,
-                spec.row_heights[r0],
-                spec.scale,
-            ),
-            rotation_rad: 0.0,
-            align_x: 0.5,
-            align_y: 0.5,
-        });
+        let h = sheet_text_height(
+            cell_ht,
+            spec.default_ht,
+            spec.dh,
+            spec.row_heights[r0],
+            spec.scale,
+        );
+        push_sheet_cell_text(
+            &mut out,
+            t,
+            [grid.xs[c0], grid.ys[r0], grid.xs[c1 + 1], grid.ys[r1 + 1]],
+            h,
+        );
     }
     for (idx, &(ri, ci, cell_ht)) in spec.unmerged_cells.iter().enumerate() {
         let Some(t) = spec
@@ -871,23 +954,19 @@ pub(super) fn build_sheet_extra_texts(grid: &SheetGrid, spec: &SheetTextSpec<'_>
         else {
             continue;
         };
-        out.push(CustomTextSpan {
-            text: t.to_string(),
-            anchor: [
-                0.5 * (grid.xs[ci] + grid.xs[ci + 1]),
-                0.5 * (grid.ys[ri] + grid.ys[ri + 1]),
-            ],
-            height: sheet_text_height(
-                cell_ht,
-                spec.default_ht,
-                spec.dh,
-                spec.row_heights[ri],
-                spec.scale,
-            ),
-            rotation_rad: 0.0,
-            align_x: 0.5,
-            align_y: 0.5,
-        });
+        let h = sheet_text_height(
+            cell_ht,
+            spec.default_ht,
+            spec.dh,
+            spec.row_heights[ri],
+            spec.scale,
+        );
+        push_sheet_cell_text(
+            &mut out,
+            t,
+            [grid.xs[ci], grid.ys[ri], grid.xs[ci + 1], grid.ys[ri + 1]],
+            h,
+        );
     }
     out
 }
@@ -1440,5 +1519,52 @@ mod tests {
         assert!(decode_legacy_tail("TCH_DBHEQUIPMENT", &bad_marker, 0, DxfVersion::AC1032).is_none());
         // Pair-required class with only 1 point fails closed.
         assert!(decode_legacy_tail("TCH_CABLETRY", &eq_raw, 0, DxfVersion::AC1027).is_none());
+    }
+
+    #[test]
+    fn sheet_extra_texts_wrap_long_cjk_and_keep_short_cells_centered() {
+        let grid = build_sheet_grid(&SheetLayoutSpec {
+            origin: [0.0, 1000.0],
+            scale: 1.0,
+            f2: 0,
+            dh: 0.0,
+            col_widths: &[100.0],
+            row_heights: &[80.0, 40.0],
+            merged: &[],
+        })
+        .expect("sheet grid");
+        let grid_texts = vec![
+            Some("绿色建筑设计专篇长文本测试换行内容必须控制在列宽内部".to_string()),
+            Some("短文本".to_string()),
+        ];
+        let spans = build_sheet_extra_texts(
+            &grid,
+            &SheetTextSpec {
+                f2: 0,
+                dh: 0.0,
+                scale: 1.0,
+                default_ht: Some(10.0),
+                title_ht: None,
+                title: None,
+                row_heights: &[80.0, 40.0],
+                merged: &[],
+                merged_texts: &[],
+                merged_hts: &[],
+                grid_texts: &grid_texts,
+                unmerged_cells: &[(0, 0, Some(10.0)), (1, 0, Some(10.0))],
+            },
+        );
+        // 100mm wide, pad=5mm each side => 90mm usable => 9 CJK chars per line => 3 lines for 26 chars.
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0].text.chars().count(), 9);
+        assert_eq!(spans[1].text.chars().count(), 9);
+        assert_eq!(spans[2].text.chars().count(), 8);
+        assert_eq!(spans[0].align_x, 0.0);
+        assert_eq!(spans[0].anchor[0], 5.0);
+        assert!(spans[0].anchor[1] > spans[1].anchor[1] && spans[1].anchor[1] > spans[2].anchor[1]);
+        // Single-line cell remains centered.
+        assert_eq!(spans[3].text, "短文本");
+        assert_eq!(spans[3].align_x, 0.5);
+        assert_eq!(spans[3].anchor, [50.0, 900.0]);
     }
 }
