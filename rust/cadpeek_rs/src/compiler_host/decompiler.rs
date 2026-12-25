@@ -436,6 +436,27 @@ fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
     Some(ent)
 }
 
+/// `justify` option for `d.text(...)`. The anchor written for the text is its
+/// alignment point (see `text_anchor_ocs`), so without this the text is replayed
+/// left-aligned at that point and moves. Left/baseline, left/bottom (anchored at
+/// its insertion point), Fit and Aligned need no option.
+pub(super) fn text_justify_opt(t: &acadrust::entities::Text) -> &'static str {
+    use acadrust::entities::{TextHorizontalAlignment as H, TextVerticalAlignment as V};
+    match (t.horizontal_alignment, t.vertical_alignment) {
+        (H::Center, V::Baseline) => ", justify: \"C\"",
+        (H::Right, V::Baseline) => ", justify: \"R\"",
+        (H::Middle, _) | (H::Center, V::Middle) => ", justify: \"MC\"",
+        (H::Left, V::Middle) => ", justify: \"ML\"",
+        (H::Right, V::Middle) => ", justify: \"MR\"",
+        (H::Left, V::Top) => ", justify: \"TL\"",
+        (H::Center, V::Top) => ", justify: \"TC\"",
+        (H::Right, V::Top) => ", justify: \"TR\"",
+        (H::Center, V::Bottom) => ", justify: \"BC\"",
+        (H::Right, V::Bottom) => ", justify: \"BR\"",
+        _ => "",
+    }
+}
+
 fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) -> Result<bool, &'static str> {
     let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
     match e {
@@ -448,9 +469,10 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) ->
                 return Err("Text(invalid_value)");
             };
             let rot = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
+            let justify = text_justify_opt(t);
             let _ = writeln!(
                 code,
-                "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {}{color_opt} }});",
+                "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {}{justify}{color_opt} }});",
                 fmt_num(x),
                 fmt_num(y),
                 js_str(&clean),

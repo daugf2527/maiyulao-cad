@@ -2384,6 +2384,42 @@ return dec.code;
     }
 
     #[test]
+    fn decompiler_keeps_text_justification() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_justify_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.text(30, 0, "ABCD", { height: 2, justify: "MC" });
+d.text(30, 10, "ABCD", { height: 2, justify: "R" });
+d.text(30, 20, "ABCD", { height: 2, justify: "TL" });
+d.text(30, 30, "ABCD", { height: 2 });
+d.save("justify.dxf");
+const doc = cad.open("justify.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec.code;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"].as_str().expect("decompiled code").to_owned();
+        for expected in [
+            r#"d.text(30, 0, "ABCD", { layer: "0", height: 2, rotation: 0, justify: "MC" });"#,
+            r#"d.text(30, 10, "ABCD", { layer: "0", height: 2, rotation: 0, justify: "R" });"#,
+            r#"d.text(30, 20, "ABCD", { layer: "0", height: 2, rotation: 0, justify: "TL" });"#,
+            r#"d.text(30, 30, "ABCD", { layer: "0", height: 2, rotation: 0 });"#,
+        ] {
+            assert!(code.contains(expected), "missing {expected}: {code}");
+        }
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn decompiler_reports_unsupported_entities_inside_referenced_blocks() {
         let dir = std::env::temp_dir().join(format!(
             "cadpeek_decompile_block_loss_{}",
