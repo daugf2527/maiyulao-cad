@@ -246,9 +246,10 @@ pub fn find_string_stream(data: &[u8], handle_offset: i64) -> Option<(i64, i64)>
         return None;
     }
     let mut endbit = handle_offset.min(bits - 1);
-    while endbit > handle_offset - 4096 && endbit > 32 {
-        let mut probe = TchBitReader::new(data, endbit);
-        if probe.read_bit() == Some(true) {
+    let min_endbit = (handle_offset - 4096).max(32);
+    while endbit > min_endbit {
+        let byte = data[(endbit as usize) >> 3];
+        if ((byte >> (7 - (endbit & 7))) & 1) == 1 {
             let mut size_at = endbit - 16;
             if size_at >= 0 {
                 let Some(raw_size) = TchBitReader::new(data, size_at).read_u16_le() else {
@@ -537,6 +538,55 @@ pub fn decode_cipher(value: &str, xor: u8) -> Option<String> {
 
 pub fn decode_cipher_number(value: &str, xor: u8) -> Option<f64> {
     decode_cipher(value, xor)?.parse::<f64>().ok()
+}
+
+/// Default `TgDataEncrypt` GUID carried in `T20` `0x0c 0x13` string streams whose
+/// obfuscated numbers use base `K = 0xDA`, `xor = 0x00`, and keep indices `2, 4..`.
+pub const T20_0C13_GUID: &str = "{B57091A6-F071-40A1-90B5-CF05B09C431A}";
+
+const T20_0C13_KEY: u32 = 0xda;
+const T20_0C13_KEY_MAX: u32 = T20_0C13_KEY + 25;
+
+/// Strict shape guard for `0x0c 0x13` (`{B57091A6-...}`) pair-encoded decimal text.
+/// Rejects non-Latin1 Unicode alphabets from per-object keyed records rather than guessing `K`.
+pub fn is_ciphertext_0c13(value: &str) -> bool {
+    let mut count = 0usize;
+    for c in value.chars() {
+        let code = c as u32;
+        if !(T20_0C13_KEY..=T20_0C13_KEY_MAX).contains(&code) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 6 && count.is_multiple_of(2)
+}
+
+/// Decode a `0x0c 0x13` (`{B57091A6-...}`) pair-encoded string (`K = 0xDA`, `xor = 0x00`).
+/// Discards padding characters at decoded indices `0`, `1`, and `3`, returning `out[2] + out[4..]`.
+/// Keep [`decode_cipher`] (`K = 0xDF`, `xor = 0x0A`, `out[1] + out[3..]`) strictly for `0x0a 0x11`.
+pub fn decode_cipher_0c13(value: &str) -> Option<String> {
+    if !is_ciphertext_0c13(value) {
+        return None;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = Vec::with_capacity(chars.len() / 2);
+    for pair in chars.chunks_exact(2) {
+        let a = (pair[0] as u32) - T20_0C13_KEY;
+        let b = (pair[1] as u32) - T20_0C13_KEY;
+        if a > 25 || b > 25 {
+            return None;
+        }
+        out.push((a * 26 + b) as u8 as char);
+    }
+    if out.len() < 3 {
+        return None;
+    }
+    let mut result = String::with_capacity(out.len().saturating_sub(2));
+    result.push(out[2]);
+    if out.len() > 4 {
+        result.extend(out.iter().skip(4));
+    }
+    Some(result)
 }
 
 fn is_typed_field_descriptor(value: &str) -> bool {
@@ -2123,6 +2173,34 @@ mod tests {
     fn test_cipher_shape_and_decode_guard() {
         assert!(!is_ciphertext("DN25"));
         assert!(decode_cipher("DN25", 0x0a).is_none());
+    }
+
+    #[test]
+    fn test_cipher_0c13_decodes_b570_and_rejects_other_keys() {
+        let encode_0c13 = |raw: &str| -> String {
+            raw.bytes()
+                .map(|b| {
+                    let a = (b / 26) as u32 + 0xda;
+                    let c = (b % 26) as u32 + 0xda;
+                    format!("{}{}", char::from_u32(a).unwrap(), char::from_u32(c).unwrap())
+                })
+                .collect()
+        };
+        assert_eq!(decode_cipher_0c13(&encode_0c13("6603")).as_deref(), Some("0"));
+        assert_eq!(decode_cipher_0c13(&encode_0c13("05110")).as_deref(), Some("10"));
+        assert_eq!(
+            decode_cipher_0c13(&encode_0c13("481750.0000000000000000")).as_deref(),
+            Some("150.0000000000000000")
+        );
+        assert_eq!(
+            decode_cipher_0c13(&encode_0c13("9132000.0000000000000000")).as_deref(),
+            Some("3000.0000000000000000")
+        );
+        // Reject short, plaintext, legacy 0xDF-encoded digits (contains 0xF5 > 0xF3), and per-GUID shifted Unicode strings.
+        assert!(decode_cipher_0c13("ÜÛÜÜ").is_none());
+        assert!(decode_cipher_0c13("800.0").is_none());
+        assert!(decode_cipher_0c13("\u{02cb}\u{02e0}\u{02cc}\u{02ca}\u{02cc}\u{02cc}").is_none());
+        assert!(decode_cipher_0c13("\u{00e0}\u{00f5}\u{00e0}\u{00f5}\u{00e0}\u{00f5}").is_none());
     }
 
     #[test]
