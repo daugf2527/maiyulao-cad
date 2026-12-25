@@ -54,7 +54,7 @@ export function glideTo(from: View, to: View, screen: Size): Glide {
     return { k, x: a.x + dx * along - w / 2, y: a.y + dy * along - screen.height / 2 / k }
   }
   const stops = Array.from({ length: PARTS + 1 }, (_, i) => (i === PARTS ? to : on(i / PARTS)))
-  /** How far along the way each view is that was given out. */
+  /** How far along the way each view from `at` is, from 0 to 1. */
   const parts = new WeakMap<View, number>([[from, 0], [to, 1]])
   const at = (ms: number) => {
     if (ms >= duration) return to
@@ -72,7 +72,7 @@ export function glideTo(from: View, to: View, screen: Size): Glide {
       if (all !== view && more.k < view.k / AHEAD) break
       all = more
     }
-    // A little more, for the moments between those.
+    // A little more, for the moments between the stops.
     return all === view ? view : zoomAt(all, { x: screen.width / 2, y: screen.height / 2 }, 0.96, [0, Infinity])
   }
   return {
@@ -89,7 +89,7 @@ export function glideTo(from: View, to: View, screen: Size): Glide {
 }
 
 /** The view that has both views in it. */
-export function around(a: View, b: View, screen: Size): View {
+function around(a: View, b: View, screen: Size): View {
   const x = Math.min(a.x, b.x)
   const y = Math.min(a.y, b.y)
   const width = Math.max(a.x + screen.width / a.k, b.x + screen.width / b.k) - x

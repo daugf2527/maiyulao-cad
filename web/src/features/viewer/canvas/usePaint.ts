@@ -17,7 +17,7 @@ export function usePaint(options: {
   svg: SVGSVGElement
   elements: number
   view: View | null
-  /** The glide that the view is on. */
+  /** The glide that brought the view here, also after its end. */
   way?: Glide
   screen: Size
   hidden: ReadonlySet<string>

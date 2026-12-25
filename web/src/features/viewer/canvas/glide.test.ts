@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { around, glideTo } from './glide.ts'
+import { glideTo } from './glide.ts'
 import type { View } from './view.ts'
 
 const screen = { width: 800, height: 600 }
@@ -85,12 +85,4 @@ test('a slow moment on the way does not leave an empty edge', () => {
 
 test('zooming out needs only a few pictures', () => {
   assert.ok(travel(view(2000, 1500, 20), view(0, 0, 1), smooth).pictures <= 6)
-})
-
-test('the view around two others has both in it', () => {
-  const both = around(view(0, 0, 4), view(1000, 500, 2), screen)
-  for (const { x, y, k } of [view(0, 0, 4), view(1000, 500, 2)]) {
-    assert.ok(both.x <= x && both.y <= y)
-    assert.ok(both.x + 800 / both.k >= x + 800 / k && both.y + 600 / both.k >= y + 600 / k)
-  }
 })

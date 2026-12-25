@@ -92,16 +92,19 @@ export function useViewport(drawing: Drawing) {
   useEffect(() => {
     if (!view) return
     const timer = setTimeout(() => {
+      // The page stood still in the middle of a glide.
+      if (target.current) return
       const { now, before } = seen.current
       if (now?.view === view) return
       seen.current = { now: { sheet: { bbox, width, height }, view }, before: now ? [...before, now].slice(-MAX_VIEWS) : before }
     }, REST_MS)
     return () => clearTimeout(timer)
   }, [view, bbox, width, height])
+  /** The view, or on the way to another place that place. */
+  const heading = () => target.current ?? view
   const previous = () => {
     const { now, before } = seen.current
-    // On its way to another place, that place counts.
-    const moving = now !== null && now.view !== (target.current ?? view)
+    const moving = now !== null && now.view !== heading()
     const last = moving ? now : before.at(-1)
     if (!last) return
     const next = { sheet: drawing, view: carryView(last.sheet, drawing, last.view, screen) }
@@ -130,9 +133,9 @@ export function useViewport(drawing: Drawing) {
   }
 
   const fit = () => fitView && glideThere(fitView)
-  /** From where a glide is going, so a button pressed on the way does not stop it halfway. */
+  /** Counts from where a glide is going, so a button pressed on the way does not zoom from halfway. */
   const zoom = (factorOf: (from: View) => number) => {
-    const from = target.current ?? view
+    const from = heading()
     if (from) setView(zoomAt(from, { x: screen.width / 2, y: screen.height / 2 }, factorOf(from), limits))
   }
   const zoomBy = (factor: number) => zoom(() => factor)
