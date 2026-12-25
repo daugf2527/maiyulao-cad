@@ -698,6 +698,7 @@ impl CadCompilerHost {
             if ir.cached_entities.is_empty() && !ir.nodes.is_empty() {
                 ir.evaluate_all().map_err(format_coach_ir_error)?;
             }
+            ir.refresh().map_err(format_coach_ir_error)?;
             let spec = ir.flatten_draw_spec_checked().map_err(format_coach_ir_error)?;
             self.update_ir_entity_accounting(handle_id)?;
             return crate::drawing::create(&spec, &out_path);
@@ -712,6 +713,7 @@ impl CadCompilerHost {
         if matches!(
             method,
             "addNode" | "removeNode" | "evaluate" | "patchParams" | "patchNode"
+                | "inspect" | "toJSON" | "flatten"
         ) {
             self.update_ir_entity_accounting(handle_id)?;
         }
@@ -724,6 +726,9 @@ fn dispatch_ir_mutation(
     method: &str,
     args: &[Value],
 ) -> Result<Value, String> {
+    if matches!(method, "inspect" | "toJSON" | "flatten") {
+        ir.refresh().map_err(format_coach_ir_error)?;
+    }
     match method {
         "param" => {
             let name = req_arg_str(args, 0, "ir.param(name, value)")?;
@@ -734,15 +739,13 @@ fn dispatch_ir_mutation(
                 .ok_or_else(|| {
                     format!("InvalidArgs: ir.param('{name}', value) requires a finite number")
                 })?;
-            ir.params.insert(name.to_owned(), val);
+            ir.set_params(BTreeMap::from([(name.to_owned(), val)]));
             Ok(json!({ "ok": true, "name": name, "value": val }))
         }
         "setParams" => {
             let updates = parse_f64_param_map(args.first(), "ir.setParams(obj)")?;
             let count = updates.len();
-            for (k, v) in updates {
-                ir.params.insert(k, v);
-            }
+            ir.set_params(updates);
             Ok(json!({ "ok": true, "count": count }))
         }
         "addNode" => {

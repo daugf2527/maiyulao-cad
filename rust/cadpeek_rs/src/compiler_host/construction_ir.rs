@@ -57,6 +57,9 @@ pub struct ConstructionIr {
     pub cached_sketches: BTreeMap<String, Value>,
     #[serde(default)]
     pub last_patch: Option<PatchReport>,
+    /// Parameters changed by [`Self::set_params`] that `cached_entities` does not show yet.
+    #[serde(skip)]
+    stale_params: BTreeSet<String>,
 }
 
 impl Default for ConstructionIr {
@@ -655,6 +658,7 @@ impl ConstructionIr {
             cached_entities: BTreeMap::new(),
             cached_sketches: BTreeMap::new(),
             last_patch: None,
+            stale_params: BTreeSet::new(),
         }
     }
 
@@ -750,6 +754,7 @@ impl ConstructionIr {
             self.eval_single_node(id)?;
         }
 
+        self.stale_params.clear();
         self.revision += 1;
         let report = PatchReport {
             revision: self.revision,
@@ -762,6 +767,31 @@ impl ConstructionIr {
         };
         self.last_patch = Some(report.clone());
         Ok(report)
+    }
+
+    /// Declare or change parameters without evaluating yet, so that several of them can change
+    /// before the assertions run. [`Self::refresh`] then updates the nodes that use them.
+    pub fn set_params(&mut self, updates: BTreeMap<String, f64>) {
+        for (name, value) in updates {
+            let old = self.params.insert(name.clone(), value);
+            if old.is_some_and(|old| old.to_bits() != value.to_bits()) {
+                self.stale_params.insert(name);
+            }
+        }
+    }
+
+    /// Bring the cached geometry up to date with [`Self::set_params`]. Like [`Self::evaluate_all`],
+    /// this also updates protected nodes; a failure leaves the cached geometry as it was.
+    pub fn refresh(&mut self) -> Result<(), String> {
+        if self.stale_params.is_empty() || self.cached_entities.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.clone();
+        if let Err(err) = self.run_incremental_patch(Vec::new(), true) {
+            *self = snapshot;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Transactionally patch one or more parameters, recomputing ONLY downstream
@@ -924,9 +954,15 @@ impl ConstructionIr {
 
     fn run_incremental_patch(
         &mut self,
-        changed_roots: Vec<String>,
+        mut changed_roots: Vec<String>,
         allow_protected: bool,
     ) -> Result<PatchReport, String> {
+        for name in &self.stale_params {
+            let root = param_graph_key(name);
+            if !changed_roots.contains(&root) {
+                changed_roots.push(root);
+            }
+        }
         let (graph, index_map) = self.build_dependency_graph()?;
         let topo_features = extract_topo_features(&graph)?;
 
@@ -968,6 +1004,7 @@ impl ConstructionIr {
             }
         }
 
+        self.stale_params.clear();
         self.revision += 1;
         let report = PatchReport {
             revision: self.revision,
