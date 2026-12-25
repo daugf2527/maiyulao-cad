@@ -34,6 +34,7 @@ pub(super) struct Links {
     dimensions: BTreeSet<Handle>,
     // A reconnect in a later step cannot relax validation of a partition.
     nearest: BTreeSet<Handle>,
+    stationary: BTreeSet<(Handle, Handle)>,
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +88,7 @@ impl Links {
         self.hatches.extend(step.hatches);
         self.dimensions.extend(step.dimensions);
         self.nearest.extend(step.nearest);
+        self.stationary.extend(step.stationary);
     }
 
     pub(super) fn retain_live_lines(&mut self, deleted: &HashSet<Handle>) {
@@ -96,7 +98,7 @@ impl Links {
     }
 
     fn index(&self, doc: &CadDocument) -> Result<AssociativeHatchIndex, CadError> {
-        let mut snaps = HashSet::new();
+        let mut snaps: HashSet<_> = self.stationary.iter().copied().collect();
         for &id in &self.dimensions {
             endpoints::validate_snaps(doc, id, self.nearest.contains(&id))
                 .map_err(CadError::invalid_args)?;
@@ -129,6 +131,71 @@ impl Links {
         AssociativeHatchIndex::with_endpoints(doc, snaps)
     }
 
+    // A legacy DIMASSOC reactor may remain on a LINE which is no longer
+    // a snap source. Never migrate it or infer a new snap. The exemption
+    // applies only to that stationary boundary and that specific reactor.
+    fn record_stationary(&mut self, doc: &CadDocument, inputs: &[Handle]) -> Result<(), String> {
+        let moving: HashSet<_> = inputs.iter().copied().collect();
+        for &id in &self.hatches {
+            let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
+                return Err("missing HATCH".into());
+            };
+            for &h in fill.paths.iter().flat_map(|path| &path.boundary_handles) {
+                if moving.contains(&h) {
+                    continue;
+                }
+                let edge = doc.get_entity(h).ok_or("missing HATCH support")?;
+                let mut seen = HashSet::new();
+                for &r in &edge.common().reactors {
+                    if !seen.insert(r) {
+                        return Err("duplicate support reactor".into());
+                    }
+                    if let Some(d) = dim_links::data(doc, r) {
+                        if !self.dimensions.contains(&r)
+                            && !dim_links::references(doc, r, h)
+                            && !d.references.iter().flatten().flat_map(dim_links::supports)
+                                .any(|source| moving.contains(&source))
+                        {
+                            self.stationary.insert((r, h));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_stationary(
+        &self,
+        original: &CadDocument,
+        work: &CadDocument,
+        read: &CadDocument,
+    ) -> Result<(), CadError> {
+        let bad = || CadError::lossy_write_refused("stationary DIMASSOC context changed");
+        let mut frozen = BTreeSet::new();
+        for &(id, edge) in &self.stationary {
+            let d = dim_links::data(original, id).ok_or_else(bad)?;
+            if dim_links::references(original, id, edge)
+                || self.dimensions.contains(&id)
+                || [work, read].iter().any(|doc| {
+                    doc.objects.get(&id) != original.objects.get(&id)
+                        || dim_links::data(doc, id) != Some(d)
+                })
+            {
+                return Err(bad());
+            }
+            frozen.extend([edge, d.dimension]);
+            frozen.extend(d.references.iter().flatten().flat_map(dim_links::supports));
+        }
+        for h in frozen {
+            let e = original.get_entity(h).ok_or_else(bad)?;
+            if work.get_entity(h) != Some(e) || read.get_entity(h) != Some(e) {
+                return Err(bad());
+            }
+        }
+        Ok(())
+    }
+
     fn collect(doc: &CadDocument, inputs: &[Handle]) -> Result<Self, String> {
         let links = Self::collect_incident(doc, inputs, false)?;
         for &id in &links.hatches {
@@ -150,6 +217,7 @@ impl Links {
             hatches: BTreeSet::new(),
             dimensions: BTreeSet::new(),
             nearest: BTreeSet::new(),
+            stationary: BTreeSet::new(),
         };
         for &h in inputs {
             let c = doc.get_entity(h).ok_or("missing support")?.common();
@@ -176,6 +244,9 @@ impl Links {
             return Err("preserve requires associated supports".into());
         }
         if !links.hatches.is_empty() {
+            if reconnect {
+                links.record_stationary(doc, inputs)?;
+            }
             let index = links.index(doc).map_err(|e| e.to_string())?;
             for &id in &links.hatches {
                 index
@@ -193,6 +264,7 @@ impl Links {
         read: &CadDocument,
     ) -> Result<(), CadError> {
         let bad = || CadError::lossy_write_refused("support partition changed on readback");
+        self.verify_stationary(original, work, read)?;
         if let Some(regions) = self.merged {
             regions.verify(original, read, &self.lines)?;
         }

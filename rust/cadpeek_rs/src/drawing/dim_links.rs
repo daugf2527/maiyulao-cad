@@ -36,7 +36,7 @@ fn raw_data(doc: &CadDocument, id: Handle) -> Option<&AssocDimensionAssociation>
     .then_some(d)
 }
 
-fn supports(r: &AssocDimensionReference) -> impl Iterator<Item = Handle> + '_ {
+pub(super) fn supports(r: &AssocDimensionReference) -> impl Iterator<Item = Handle> + '_ {
     r.xrefs.iter().chain(&r.intersection_objects).copied()
 }
 

@@ -877,3 +877,49 @@ fn shared_interior_picks_preserve_distinct_cuts_in_both_orders() {
         }
     }
 }
+
+#[test]
+fn legacy_dimension_reactor_is_frozen_only_on_a_stationary_support() {
+    for moving in [false, true] {
+        let (mut doc, ids, _) = linked(&[(0., 0.), (100., 0.), (100., 50.), (0., 50.)], true);
+        let remote = doc
+            .add_entity(EntityType::Line(Line::from_coords(
+                200., 0., 0., 300., 0., 0.,
+            )))
+            .unwrap();
+        let mut d = DimensionAligned::new(Vector3::new(200., 0., 0.), Vector3::new(300., 0., 0.));
+        d.set_offset(10.);
+        d.base.definition_point = d.definition_point;
+        d.base.actual_measurement = 100.;
+        let dim = doc
+            .add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(d))))
+            .unwrap();
+        doc.build_dimension_block(dim).unwrap();
+        let id = doc
+            .associate_dimension_point(dim, 0, remote, DimensionOsnap::Start)
+            .unwrap();
+        let edge = if moving { ids[1] } else { ids[2] };
+        doc.get_entity_mut(edge)
+            .unwrap()
+            .common_mut()
+            .reactors
+            .push(id);
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.dwg");
+        let out = dir.path().join("saved.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        let result = edit(&src, &out, request(ids[0], [0., 5.]));
+        if moving {
+            assert!(result.is_err());
+            assert!(!out.exists());
+            continue;
+        }
+        result.unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        assert_eq!(before.objects.get(&id), saved.objects.get(&id));
+        for h in [dim, remote, edge] {
+            assert_eq!(before.get_entity(h), saved.get_entity(h));
+        }
+    }
+}
