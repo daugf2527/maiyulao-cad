@@ -2137,7 +2137,7 @@ fn push_label_texts(
     let Some(label) = e.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    if matches!(cls, "TCH_SHEET" | "TCH_MTEXT")
+    if matches!(cls, "TCH_SHEET" | "TCH_MTEXT" | "TCH_DRAWINGNAME")
         && !e.extra_texts.is_empty()
         && e.extra_texts.iter().any(|t| t.text.trim() == label)
     {
@@ -2194,6 +2194,8 @@ fn push_label_texts(
         (shifted, 0.0_f32, 0.0_f32)
     } else if cls == "TCH_DRAWINGINDEX" || cls == "TCH_INDEXPOINTER" {
         (e.center, 0.5_f32, 0.5_f32)
+    } else if cls == "TCH_DRAWINGNAME" {
+        (e.center.or(e.start), 0.5_f32, 0.0_f32)
     } else {
         (e.center.or(e.start), 0.0_f32, 0.0_f32)
     };
