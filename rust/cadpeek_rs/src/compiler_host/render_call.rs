@@ -98,14 +98,9 @@ pub(super) fn call_render_in_process(
                 theme,
                 bbox,
                 norm,
-                full_norm_unbounded: false,
-                ctb: None,
                 grid,
-                font: None,
-                split_frames: false,
                 layers,
-                plot: false,
-                stb_layers: None,
+                ..Default::default()
             })?;
             match out {
                 PdfRenderOutput::Document(res) => serde_json::to_value(res),
@@ -126,9 +121,8 @@ pub(super) fn call_render_in_process(
             bbox,
             norm,
             max_px: max_px.unwrap_or(1600),
-            ctb: None,
-            font: None,
             layers,
+            ..Default::default()
         })?),
         _ => {
             let out = execute_raster_render(&RasterRenderRequest {
@@ -141,17 +135,9 @@ pub(super) fn call_render_in_process(
                 norm,
                 max_px: max_px.unwrap_or(1200),
                 max_kb: get("max_kb").and_then(Value::as_u64).map_or(100, |n| n as usize),
-                ctb: None,
                 grid,
-                font: None,
-                split_frames: false,
-                split_frames_pdf: false,
-                shx_dir: None,
-                labels_json: None,
-                allow_labels_overwrite: false,
-                revclouds: &[],
                 layers,
-                renderer: crate::render::RenderBackend::TinySkia,
+                ..Default::default()
             })?;
             match out {
                 RasterRenderOutput::Image(res, _labels) => serde_json::to_value(res),

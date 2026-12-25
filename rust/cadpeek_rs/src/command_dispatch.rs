@@ -2048,7 +2048,7 @@ impl<'a> RenderRequest<'a> {
 }
 
 /// Strongly-typed raster / crop render request (eliminates `too_many_arguments` in CLI & MCP).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RasterRenderRequest<'a> {
     pub file: &'a str,
     pub out: &'a str,
@@ -2152,7 +2152,7 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
 }
 
 /// Strongly-typed PDF render request shared by CLI (`render`/`pdf`) and MCP (`cad_render`/`cad_pdf`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PdfRenderRequest<'a> {
     pub file: &'a str,
     pub out: &'a str,
@@ -2245,7 +2245,7 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
 }
 
 /// Strongly-typed SVG render request shared by CLI (`render`/`svg`) and MCP (`cad_render`/`cad_svg`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SvgRenderRequest<'a> {
     pub file: &'a str,
     pub out: &'a str,
