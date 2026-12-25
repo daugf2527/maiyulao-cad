@@ -32,6 +32,8 @@ use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
 use std::collections::BTreeMap;
 
+const LEGACY_TAG_07: u64 = 0x07;
+
 #[cfg(test)]
 const RUPTURE_T5_OFFSET: i64 = 82;
 #[cfg(test)]
@@ -169,7 +171,7 @@ pub fn read_legacy_rupture(raw: &[u8], payload_start: i64) -> Option<(TchLegacyR
     let start_bit = match tag {
         LEGACY_TAG_T5 => hr.position.checked_add(8)?,
         LEGACY_TAG_T6 => hr.position.checked_add(10)?,
-        LEGACY_TAG_T8 => {
+        LEGACY_TAG_T8 | LEGACY_TAG_07 => {
             let _fl6 = hr.read_bits(6)?;
             if hr.read_bits(8)? != SYMB_EMPTY_SLOT {
                 return None;
@@ -432,6 +434,7 @@ fn rupture_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
         (DxfVersion::AC1018, LEGACY_TAG_08) => Some("tch_ac1018_tag08_rupture"),
         (DxfVersion::AC1021, LEGACY_TAG_T8) => Some("tch_ac1021_t8_rupture"),
         (DxfVersion::AC1027, LEGACY_TAG_06) => Some("tch_ac1027_tag06_rupture"),
+        (DxfVersion::AC1027, LEGACY_TAG_07) => Some("tch_ac1027_tag07_rupture"),
         _ => None,
     }
 }
@@ -617,12 +620,13 @@ mod tests {
             (LEGACY_TAG_T6, DxfVersion::AC1018, RUPTURE_T6_OFFSET, "tch_ac1018_t6_rupture"),
             (LEGACY_TAG_T8, DxfVersion::AC1015, RUPTURE_T8_OFFSET, "tch_ac1015_t8_rupture"),
             (LEGACY_TAG_T8, DxfVersion::AC1021, RUPTURE_T8_OFFSET, "tch_ac1021_t8_rupture"),
+            (LEGACY_TAG_07, DxfVersion::AC1027, RUPTURE_T8_OFFSET, "tch_ac1027_tag07_rupture"),
         ] {
             let mut w = BitWriter::new();
             w.push_zeros(ps as usize);
             w.push_u8(tag as u8);
             w.push_bit_double(100.0);
-            if tag == LEGACY_TAG_T8 {
+            if tag == LEGACY_TAG_T8 || tag == LEGACY_TAG_07 {
                 w.push_zeros((ps + SYMB_SLOT_OFFSET - w.bits.len() as i64) as usize);
                 w.push_u8(SYMB_EMPTY_SLOT as u8);
             }
@@ -630,11 +634,14 @@ mod tests {
             for v in [955_786.5, 580_790.13, 946_816.31, 580_790.13] {
                 w.push_raw_double(v);
             }
-            let dec = decode_legacy_symbol("TCH_RUPTURE", &w.into_bytes(), ps, ver)
-                .expect("rupture");
+            let bytes = w.into_bytes();
+            let dec = decode_legacy_symbol("TCH_RUPTURE", &bytes, ps, ver).expect("rupture");
             assert_eq!(dec.decoded_from, expect_src);
             assert_eq!(dec.start, Some([955_786.5, 580_790.13]));
             assert_eq!(dec.end, Some([946_816.31, 580_790.13]));
+            if tag == LEGACY_TAG_07 {
+                assert!(decode_legacy_symbol("TCH_RUPTURE", &bytes, ps, DxfVersion::AC1018).is_none());
+            }
         }
 
         let mut w6 = BitWriter::new();
