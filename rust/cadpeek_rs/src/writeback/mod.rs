@@ -643,6 +643,7 @@ mod tests {
                 is_dwg: true,
                 allowed_invalid: None,
                 encode_budget: None,
+                storage: None,
                 expected: Some(&expected),
             };
             let err = stage_drawing_inner(
