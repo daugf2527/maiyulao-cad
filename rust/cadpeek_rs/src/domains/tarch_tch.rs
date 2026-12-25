@@ -61,6 +61,18 @@ const T20_0C13_ELEV_E0413_HDR34: u64 = 0x304e_0413;
 const T20_0C13_COLUMN_HDR34: u64 = 0x304e_0913;
 const T20_0C13_EQUIP_HDR34: u64 = 0x304e_0101;
 const T20_0C13_RUPTURE_HDR34: u64 = 0x304e_0213;
+const T20_0C13_RECT_HDR34: u64 = 0x304e_0313;
+const T20_0C13_RECT_TAIL6: u64 = 0b100110;
+const T20_0C13_ARROW_HDR34: u64 = 0x304e_0413;
+const T20_0C13_ARROW_ALT_HDR34: u64 = 0x304e_40e0;
+const T20_0C13_ARROW_ALT_PFX12: u64 = 0x0413;
+const T20_0C13_ARROW_TAG16: u64 = 0x0613;
+const T20_0C13_AXIS_HDR34: u64 = 0x304d_0141;
+const T20_0C13_AXIS_SINGLE_HDR34: u64 = 0x304e_0762;
+const T20_0C13_AXIS_MARKER8: u64 = 0x13;
+const MAX_ARROW_POINTS: usize = 32;
+const MAX_AXIS_BUBBLES: usize = 128;
+const MAX_POST_STRINGS: usize = 512;
 const T20_0C13_HVACDUCT_TAIL30: u64 = 0x1031_3aaa;
 /// Exact 12-bit encoding of two zero `BD3(0, 0, 0)` anchors (`6 x 0b10`) closing a `TCH_MULTILEADER`.
 const T20_0C13_MLEADER_ZERO_BD3_TAIL12: u64 = 0xaaa;
@@ -2074,6 +2086,388 @@ fn decode_0c13_sheet_full(
     Some(dec)
 }
 
+fn read_0c13_scale_and_post(
+    raw: &[u8],
+    stream: (i64, i64),
+    key: (u32, u8),
+) -> Option<(f64, Vec<String>)> {
+    let mut r = TchBitReader::new(raw, stream.0);
+    if r.position >= stream.1 {
+        return None;
+    }
+    let _guid = r.read_utf16_string_strict()?;
+    let scale_raw = r.read_utf16_string_strict()?;
+    let scale = parse_0c13_number_keyed(&scale_raw, key).filter(|v| finite_pos(*v))?;
+    let mut found_end = false;
+    for _ in 0..MAX_PROPERTY_ENTRIES {
+        if r.position >= stream.1 {
+            return None;
+        }
+        if r.read_utf16_string_strict()? == BLOCK_END_MARKER {
+            found_end = true;
+            break;
+        }
+    }
+    if !found_end {
+        return None;
+    }
+    let mut post = Vec::new();
+    while r.position < stream.1 && post.len() < MAX_POST_STRINGS {
+        post.push(r.read_utf16_string_strict()?);
+    }
+    (r.position == stream.1).then_some((scale, post))
+}
+
+fn parse_0c13_int_keyed(raw_value: &str, key: (u32, u8)) -> Option<i64> {
+    let v = parse_0c13_number_keyed(raw_value, key)?;
+    let r = v.round();
+    if !v.is_finite() || (v - r).abs() > 1e-6 || r < i64::MIN as f64 || r > i64::MAX as f64 {
+        return None;
+    }
+    Some(r as i64)
+}
+
+fn circle_polyline_deterministic(center: [f64; 2], radius: f64) -> Option<crate::protocol::CustomPolyline> {
+    if !(finite_pt([center[0], center[1], 0.0]) && finite_pos(radius)) {
+        return None;
+    }
+    let segs = cad_kernel::curves::ArcStepPolicy::SceneDeterministic
+        .steps(std::f64::consts::TAU, radius);
+    let points = (0..segs)
+        .map(|i| {
+            let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
+            [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
+        })
+        .collect();
+    Some(crate::protocol::CustomPolyline { points, closed: true })
+}
+
+fn decode_0c13_rect(
+    dxf_name: &str,
+    raw: &[u8],
+    stream: (i64, i64),
+    ps: i64,
+    key: (u32, u8),
+) -> Option<TarchDecodedEntity> {
+    let mut r = TchBitReader::new(raw, ps);
+    if r.read_bits(34)? != T20_0C13_RECT_HDR34 {
+        return None;
+    }
+    let center3 = read_bd3_yxz_checked(&mut r)?;
+    if r.read_bits(6)? != T20_0C13_RECT_TAIL6 || r.position != stream.0 {
+        return None;
+    }
+    let (scale, post) = read_0c13_scale_and_post(raw, stream, key)?;
+    if post.len() < 8 {
+        return None;
+    }
+    let rot_rad = parse_0c13_number_keyed(&post[3], key)?;
+    let width = parse_0c13_number_keyed(&post[4], key)?;
+    let height = parse_0c13_number_keyed(&post[5], key)?;
+    if !(rot_rad.is_finite() && finite_pos(width) && finite_pos(height)) {
+        return None;
+    }
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_rect");
+    dec.center = Some([center3[0], center3[1]]);
+    dec.start = Some([center3[0], center3[1]]);
+    dec.width = Some(width);
+    dec.height = Some(height);
+    dec.rotation_deg = Some(rot_rad.to_degrees());
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("stream_object_scale".to_string());
+    dec.properties = read_stream_properties(raw, stream.0);
+    Some(dec)
+}
+
+fn build_arrow_head_polyline(prev: [f64; 2], tip: [f64; 2], text_h: f64) -> Option<crate::protocol::CustomPolyline> {
+    let (dx, dy) = (tip[0] - prev[0], tip[1] - prev[1]);
+    let len = dx.hypot(dy);
+    if !finite_pos(len) || !finite_pos(text_h) {
+        return None;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let (nx, ny) = (-uy, ux);
+    let head_len = (0.8 * text_h).min(len * 0.6);
+    let half_w = 0.35 * head_len;
+    let base = [tip[0] - ux * head_len, tip[1] - uy * head_len];
+    Some(crate::protocol::CustomPolyline {
+        points: vec![
+            [base[0] + nx * half_w, base[1] + ny * half_w],
+            tip,
+            [base[0] - nx * half_w, base[1] - ny * half_w],
+        ],
+        closed: false,
+    })
+}
+
+fn decode_0c13_arrow(
+    dxf_name: &str,
+    raw: &[u8],
+    stream: (i64, i64),
+    ps: i64,
+    key: (u32, u8),
+) -> Option<TarchDecodedEntity> {
+    let mut r = TchBitReader::new(raw, ps);
+    let hdr34 = r.read_bits(34)?;
+    match hdr34 {
+        T20_0C13_ARROW_HDR34 => {}
+        T20_0C13_ARROW_ALT_HDR34 => {
+            if r.read_bits(12)? != T20_0C13_ARROW_ALT_PFX12 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    if r.read_bits(16)? != T20_0C13_ARROW_TAG16 {
+        return None;
+    }
+    for _ in 0..3 {
+        let (_, _) = r.read_bit_double_strict()?;
+    }
+    if r.read_bits(8)? != 0 {
+        return None;
+    }
+    let n_pts = usize::try_from(r.read_bit_short()?).ok()?;
+    if !(2..=MAX_ARROW_POINTS).contains(&n_pts) {
+        return None;
+    }
+    let mut pts = Vec::with_capacity(n_pts);
+    for _ in 0..n_pts {
+        let x = r.read_raw_double()?;
+        let y = r.read_raw_double()?;
+        let (z, _) = r.read_bit_double_strict()?;
+        if !finite_pt([x, y, z]) {
+            return None;
+        }
+        pts.push([x, y]);
+    }
+    let _closing = read_bd3_yxz_checked(&mut r)?;
+    if r.position != stream.0 {
+        return None;
+    }
+    let (scale, post) = read_0c13_scale_and_post(raw, stream, key)?;
+    if post.len() < 11 {
+        return None;
+    }
+    let ht_paper = parse_0c13_number_keyed(&post[2], key)?;
+    let kind_val = parse_0c13_int_keyed(&post[5], key)?;
+    let text_h = ht_paper * scale;
+    if !(finite_pos(ht_paper) && finite_pos(text_h)) {
+        return None;
+    }
+    let label = normalize_tarch_label_text(&post[6]).trim().to_string();
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Symbol, "tch_0c13_arrow");
+    dec.start = pts.first().copied();
+    dec.end = pts.last().copied();
+    dec.center = pts.last().copied();
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("stream_object_scale".to_string());
+    dec.height = Some(text_h);
+    dec.properties = read_stream_properties(raw, stream.0);
+    dec.properties.insert("arrow_kind".to_string(), Some(kind_val.to_string()));
+    dec.detail_polylines.push(crate::protocol::CustomPolyline {
+        points: pts.clone(),
+        closed: false,
+    });
+    if let Some(head) = build_arrow_head_polyline(pts[n_pts - 2], pts[n_pts - 1], text_h) {
+        dec.detail_polylines.push(head);
+    }
+    if !label.is_empty() {
+        let (p0, p1) = (pts[0], pts[1]);
+        let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+        let seg_len = dx.hypot(dy);
+        if finite_pos(seg_len) {
+            let dir = dy.atan2(dx);
+            let rot = crate::protocol::upright_rotation_rad(dir);
+            let (nx, ny) = (-rot.sin(), rot.cos());
+            let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+            let anchor = [mid[0] + nx * 0.2 * text_h, mid[1] + ny * 0.2 * text_h];
+            dec.extra_texts.push(crate::protocol::CustomTextSpan {
+                text: label.clone(),
+                anchor,
+                height: text_h,
+                rotation_rad: rot,
+                align_x: 0.5,
+                align_y: 0.0,
+            });
+        }
+        dec.text_items.push(label);
+    }
+    dec.points = pts;
+    Some(dec)
+}
+
+struct AxisBubbleRecord {
+    label: String,
+    spacing: f64,
+    trim_0x400: Option<f64>,
+}
+
+fn parse_0c13_axis_post(
+    post: &[String],
+    key: (u32, u8),
+) -> Option<(Vec<AxisBubbleRecord>, f64, f64)> {
+    if post.len() < 10 {
+        return None;
+    }
+    let n_bubbles = usize::try_from(parse_0c13_int_keyed(&post[3], key)?).ok()?;
+    if !(1..=MAX_AXIS_BUBBLES).contains(&n_bubbles) {
+        return None;
+    }
+    let mut idx = 4usize;
+    let mut bubbles = Vec::with_capacity(n_bubbles);
+    for _ in 0..n_bubbles {
+        let flags = parse_0c13_int_keyed(post.get(idx)?, key)?;
+        let label = normalize_tarch_label_text(post.get(idx + 1)?).trim().to_string();
+        let spacing = parse_0c13_number_keyed(post.get(idx + 2)?, key)?;
+        if !spacing.is_finite() {
+            return None;
+        }
+        idx += 3;
+        if (flags & 0x80) != 0 {
+            let _ = parse_0c13_number_keyed(post.get(idx)?, key)?;
+            idx += 1;
+        }
+        if (flags & 0x100) != 0 {
+            let _ = parse_0c13_number_keyed(post.get(idx)?, key)?;
+            idx += 1;
+        }
+        let trim_0x400 = if (flags & 0x400) != 0 {
+            let v = parse_0c13_number_keyed(post.get(idx)?, key)?;
+            idx += 1;
+            v.is_finite().then_some(v)
+        } else {
+            None
+        };
+        bubbles.push(AxisBubbleRecord { label, spacing, trim_0x400 });
+    }
+    let tail = post.get(idx..)?;
+    if tail.len() < 6 {
+        return None;
+    }
+    let leader_len = parse_0c13_number_keyed(&tail[1], key)?;
+    let ht_paper = parse_0c13_number_keyed(&tail[3], key)?;
+    if !(leader_len.is_finite() && finite_pos(ht_paper)) {
+        return None;
+    }
+    Some((bubbles, leader_len, ht_paper))
+}
+
+fn push_axis_bubble(
+    dec: &mut TarchDecodedEntity,
+    center: [f64; 2],
+    radius: f64,
+    label: &str,
+) {
+    if let Some(circle) = circle_polyline_deterministic(center, radius) {
+        dec.detail_polylines.push(circle);
+    }
+    if !label.is_empty() {
+        dec.extra_texts.push(crate::protocol::CustomTextSpan {
+            text: label.to_string(),
+            anchor: center,
+            height: radius,
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.5,
+        });
+        dec.text_items.push(label.to_string());
+    }
+}
+
+fn decode_0c13_axis_label(
+    dxf_name: &str,
+    raw: &[u8],
+    stream: (i64, i64),
+    ps: i64,
+    key: (u32, u8),
+) -> Option<TarchDecodedEntity> {
+    let hdr34 = TchBitReader::new(raw, ps).read_bits(34)?;
+    let stream_start = stream.0;
+    let span = stream_start.checked_sub(ps)?;
+    let (scale, post) = read_0c13_scale_and_post(raw, stream, key)?;
+    let (bubbles, leader_len, ht_paper) = parse_0c13_axis_post(&post, key)?;
+    let radius = ht_paper * scale;
+    if !finite_pos(radius) {
+        return None;
+    }
+    // Leave `dec.object_scale = None` and `dec.label = None` so `tarch.rs` does not draw a
+    // second bubble circle or label on top of bubble 0 from `detail_polylines`/`extra_texts`.
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Axis, "tch_0c13_axis_label");
+    dec.properties = read_stream_properties(raw, stream_start);
+    dec.properties.insert("object_scale".to_string(), Some(format!("{scale}")));
+    dec.properties.insert("bubble_count".to_string(), Some(bubbles.len().to_string()));
+    match hdr34 {
+        T20_0C13_AXIS_HDR34 => {
+            if !matches!(span, 312 | 320)
+                || TchBitReader::new(raw, stream_start - 264).read_bits(8)? != T20_0C13_AXIS_MARKER8
+            {
+                return None;
+            }
+            let mut r = TchBitReader::new(raw, stream_start - 256);
+            let (y0, x0, y1, x1) = (
+                r.read_raw_double()?,
+                r.read_raw_double()?,
+                r.read_raw_double()?,
+                r.read_raw_double()?,
+            );
+            if ![x0, y0, x1, y1].into_iter().all(is_valid_coord) {
+                return None;
+            }
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let len = dx.hypot(dy);
+            if !finite_pos(len) {
+                return None;
+            }
+            let (ux, uy) = (dx / len, dy / len);
+            let (nx, ny) = (uy, -ux);
+            let first_trim = bubbles[0].trim_0x400.unwrap_or(0.0);
+            let raw_lead = leader_len * scale;
+            let lead_world = if first_trim > 0.0 && first_trim <= raw_lead {
+                raw_lead - first_trim
+            } else {
+                raw_lead.max(0.0)
+            };
+            let mut s_cum = 0.0;
+            for (idx, bubble) in bubbles.iter().enumerate() {
+                let cx = x0 + s_cum * nx - (lead_world + radius) * ux;
+                let cy = y0 + s_cum * ny - (lead_world + radius) * uy;
+                if !finite_pt([cx, cy, 0.0]) {
+                    return None;
+                }
+                if idx == 0 {
+                    dec.center = Some([cx, cy]);
+                }
+                push_axis_bubble(&mut dec, [cx, cy], radius, &bubble.label);
+                s_cum += bubble.spacing;
+            }
+            dec.start = Some([x0, y0]);
+            dec.end = Some([x1, y1]);
+            Some(dec)
+        }
+        T20_0C13_AXIS_SINGLE_HDR34 => {
+            if span != 300
+                || TchBitReader::new(raw, stream_start - 264).read_bits(8)? != T20_0C13_AXIS_MARKER8
+            {
+                return None;
+            }
+            let mut r = TchBitReader::new(raw, stream_start - 256);
+            let (y1, x, y0) = (r.read_raw_double()?, r.read_raw_double()?, r.read_raw_double()?);
+            if ![x, y0, y1].into_iter().all(is_valid_coord) {
+                return None;
+            }
+            let dir_y = if y1 >= y0 { 1.0 } else { -1.0 };
+            let center = [x, y0 - dir_y * radius];
+            dec.center = Some(center);
+            dec.start = Some([x, y0]);
+            dec.end = Some([x, y1]);
+            push_axis_bubble(&mut dec, center, radius, &bubbles[0].label);
+            Some(dec)
+        }
+        _ => None,
+    }
+}
+
 fn decode_0c13_ext_class(
     dxf_name: &str,
     raw: &[u8],
@@ -2098,6 +2492,9 @@ fn decode_0c13_ext_class(
         "TCH_DBHVACDUCT" => decode_0c13_hvacduct(dxf_name, raw, stream_start, ps),
         "TCH_DIMENSION2" => decode_0c13_dimension2(dxf_name, raw, stream, ps, key),
         "TCH_MULTILEADER" => decode_0c13_multileader(dxf_name, raw, stream, ps, key),
+        "TCH_RECT" => decode_0c13_rect(dxf_name, raw, stream, ps, key),
+        "TCH_ARROW" => decode_0c13_arrow(dxf_name, raw, stream, ps, key),
+        "TCH_AXIS_LABEL" => decode_0c13_axis_label(dxf_name, raw, stream, ps, key),
         _ => None,
     }
 }
@@ -2335,7 +2732,10 @@ pub fn decode_entity_with_stream(
         | "TCH_SHEET"
         | "TCH_DBHVACDUCT"
         | "TCH_DIMENSION2"
-        | "TCH_MULTILEADER" => {
+        | "TCH_MULTILEADER"
+        | "TCH_RECT"
+        | "TCH_ARROW"
+        | "TCH_AXIS_LABEL" => {
             let key = resolve_0c13_key(raw, stream_start, ps)?;
             decode_0c13_ext_class(dxf_name, raw, (stream_start, stream_end), ps, key)
         }
@@ -3392,5 +3792,213 @@ mod tests {
         assert!(bad.detail_polylines.is_empty());
         assert!(bad.extra_texts.is_empty());
         assert!(bad.text_items.is_empty());
+    }
+
+    fn enc_0c13_default(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut full = Vec::with_capacity(bytes.len() + 2);
+        full.extend_from_slice(b"12");
+        full.push(bytes[0]);
+        full.push(b'7');
+        full.extend_from_slice(&bytes[1..]);
+        let mut out = String::with_capacity(full.len() * 2);
+        for b in full {
+            out.push(char::from_u32(u32::from(b / 26) + 0xda).expect("hi"));
+            out.push(char::from_u32(u32::from(b % 26) + 0xda).expect("lo"));
+        }
+        out
+    }
+
+    #[test]
+    fn t20_0c13_rect_arrow_and_axis_label_decode_and_reject_bad_framing() {
+        let push_f64 = |bw: &mut BW, v: f64| {
+            for b in v.to_le_bytes() {
+                bw.push_bits(u64::from(b), 8);
+            }
+        };
+
+        // 1. TCH_RECT (center, width, height, rotation, outline reuse, bad tail6 rejected)
+        let build_rect = |tail6: u64| {
+            let mut bw = BW(Vec::new());
+            bw.push_bits(T20_0C13_RECT_HDR34, 34);
+            bw.push_bd(-339_956.04);
+            bw.push_bd(0.0);
+            bw.push_bd(6_501_367.83);
+            bw.push_bits(tail6, 6);
+            let ss = bw.0.len() as i64;
+            bw.push_utf16(T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13_default("100.0"));
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            bw.push_utf16(BLOCK_END_MARKER);
+            bw.push_utf16("{209943AA-4212-4AFA-BB0C-AB88470D5E81}");
+            for n in ["0", "3", "1.5707963267948966", "300.0", "200.0", "0.0", "0"] {
+                bw.push_utf16(&enc_0c13_default(n));
+            }
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+        let (r_raw, rss, rend) = build_rect(T20_0C13_RECT_TAIL6);
+        let rect = decode_entity_with_stream("TCH_RECT", &r_raw, Some(0), Some((rss, rend)))
+            .expect("0c13 rect");
+        assert_eq!(rect.center, Some([6_501_367.83, -339_956.04]));
+        assert_eq!(rect.width, Some(300.0));
+        assert_eq!(rect.height, Some(200.0));
+        assert!((rect.rotation_deg.expect("rot") - 90.0).abs() < 1e-6);
+        assert!(crate::domains::tarch::renderable(&rect, 100.0, false).strokes.len() == 1);
+        let (rb_raw, rbss, rbend) = build_rect(T20_0C13_RECT_TAIL6 ^ 1);
+        assert!(decode_entity_with_stream("TCH_RECT", &rb_raw, Some(0), Some((rbss, rbend))).is_none());
+
+        // 2. TCH_ARROW (both 0x304e0413 and 0x304e40e0 forms, bad rc rejected)
+        let build_arrow = |alt: bool, rc: u64| {
+            let mut bw = BW(Vec::new());
+            if alt {
+                bw.push_bits(T20_0C13_ARROW_ALT_HDR34, 34);
+                bw.push_bits(T20_0C13_ARROW_ALT_PFX12, 12);
+            } else {
+                bw.push_bits(T20_0C13_ARROW_HDR34, 34);
+            }
+            bw.push_bits(T20_0C13_ARROW_TAG16, 16);
+            bw.push_bd(0.0);
+            bw.push_bd(0.0);
+            bw.push_bd(0.0);
+            bw.push_bits(rc, 8);
+            bw.push_bits(1, 2);
+            bw.push_bits(2, 8);
+            for (x, y) in [(6_494_462.07, -552_768.32), (6_495_749.20, -552_768.32)] {
+                push_f64(&mut bw, x);
+                push_f64(&mut bw, y);
+                bw.push_bd(0.0);
+            }
+            bw.push_bd(0.0);
+            bw.push_bd(0.0);
+            bw.push_bd(0.0);
+            let ss = bw.0.len() as i64;
+            bw.push_utf16(T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13_default("100.0"));
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            bw.push_utf16(BLOCK_END_MARKER);
+            bw.push_utf16("{209943AA-4212-4AFA-BB0C-AB88470D5E81}");
+            for n in ["0", "3.5", "0", "7", "2"] {
+                bw.push_utf16(&enc_0c13_default(n));
+            }
+            bw.push_utf16("i=0.003");
+            for n in ["0", "0", "0", "0", "0"] {
+                bw.push_utf16(&enc_0c13_default(n));
+            }
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+        for alt in [false, true] {
+            let (a_raw, ass, aend) = build_arrow(alt, 0);
+            let arr = decode_entity_with_stream("TCH_ARROW", &a_raw, Some(0), Some((ass, aend)))
+                .expect("0c13 arrow");
+            assert_eq!(arr.detail_polylines.len(), 2);
+            assert_eq!(arr.extra_texts.len(), 1);
+            assert_eq!(arr.extra_texts[0].text, "i=0.003");
+            assert!((arr.extra_texts[0].anchor[1] - (-552_768.32 + 70.0)).abs() < 1e-6);
+            assert!(arr.label.is_none());
+            assert_eq!(crate::domains::tarch::renderable(&arr, 100.0, false).texts.len(), 1);
+        }
+        let (ab_raw, abss, abend) = build_arrow(false, 1);
+        assert!(decode_entity_with_stream("TCH_ARROW", &ab_raw, Some(0), Some((abss, abend))).is_none());
+
+        // 3a. TCH_AXIS_LABEL multi-bubble 0x304d0141 (span 312 & 320, leader_len + 0x400 trim)
+        let build_axis = |span320: bool, with_trim: bool, bad_hdr: bool| {
+            let mut bw = BW(Vec::new());
+            bw.push_bits(if bad_hdr { T20_0C13_AXIS_HDR34 ^ 1 } else { T20_0C13_AXIS_HDR34 }, 34);
+            bw.push_bits(0, if span320 { 22 } else { 14 });
+            bw.push_bits(T20_0C13_AXIS_MARKER8, 8);
+            if with_trim {
+                for v in [-659.1647106927121, 6_486_545.521225577, 16_640.835269622912, 6_486_545.521225577] {
+                    push_f64(&mut bw, v);
+                }
+            } else {
+                for v in [1590.835269622796, 6_485_568.029079821, 1590.835269622796, 6_564_445.521225577] {
+                    push_f64(&mut bw, v);
+                }
+            }
+            let ss = bw.0.len() as i64;
+            bw.push_utf16(T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13_default("50.0"));
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            bw.push_utf16(BLOCK_END_MARKER);
+            bw.push_utf16("{209943AA-4212-4AFA-BB0C-AB88470D5E81}");
+            for n in ["0", "0.0", "2"] {
+                bw.push_utf16(&enc_0c13_default(n));
+            }
+            if with_trim {
+                bw.push_utf16(&enc_0c13_default("1024"));
+                bw.push_utf16("1");
+                bw.push_utf16(&enc_0c13_default("3300.0"));
+                bw.push_utf16(&enc_0c13_default("1125.8466803613119"));
+                bw.push_utf16(&enc_0c13_default("1024"));
+                bw.push_utf16("2");
+                bw.push_utf16(&enc_0c13_default("0.0"));
+                bw.push_utf16(&enc_0c13_default("1125.8466803613119"));
+                for n in ["0.0", "24.0", "24.0", "4.0", "7.0", "121.0"] {
+                    bw.push_utf16(&enc_0c13_default(n));
+                }
+            } else {
+                bw.push_utf16(&enc_0c13_default("517"));
+                bw.push_utf16("1/0A");
+                bw.push_utf16(&enc_0c13_default("-1800.0"));
+                bw.push_utf16(&enc_0c13_default("4"));
+                bw.push_utf16("A");
+                bw.push_utf16(&enc_0c13_default("0.0"));
+                for n in ["0.0", "32.0", "32.0", "4.0", "7.0", "101.0"] {
+                    bw.push_utf16(&enc_0c13_default(n));
+                }
+            }
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+        let (ax1_raw, ax1ss, ax1end) = build_axis(false, false, false);
+        let ax1 = decode_entity_with_stream("TCH_AXIS_LABEL", &ax1_raw, Some(0), Some((ax1ss, ax1end)))
+            .expect("0c13 axis 5FD91");
+        assert_eq!(ax1.detail_polylines.len(), 2);
+        assert_eq!(ax1.extra_texts.len(), 2);
+        assert!((ax1.extra_texts[0].anchor[0] - 6_483_768.029079821).abs() < 1e-4);
+        assert!((ax1.extra_texts[1].anchor[1] - 3390.835269622796).abs() < 1e-4);
+        // Ensure tarch::renderable does not emit a duplicate circle on top of bubble 0.
+        assert_eq!(crate::domains::tarch::renderable(&ax1, 50.0, false).strokes.len(), 2);
+
+        let (ax2_raw, ax2ss, ax2end) = build_axis(true, true, false);
+        let ax2 = decode_entity_with_stream("TCH_AXIS_LABEL", &ax2_raw, Some(0), Some((ax2ss, ax2end)))
+            .expect("0c13 axis 5FD94 span320");
+        assert!((ax2.extra_texts[0].anchor[1] - (-933.3180303314002)).abs() < 1e-4);
+        assert!((ax2.extra_texts[1].anchor[0] - 6_489_845.521225577).abs() < 1e-4);
+
+        let (axb_raw, axbss, axbend) = build_axis(false, false, true);
+        assert!(decode_entity_with_stream("TCH_AXIS_LABEL", &axb_raw, Some(0), Some((axbss, axbend))).is_none());
+
+        // 3b. TCH_AXIS_LABEL single-bubble 0x304e0762 (span 300)
+        let mut bs = BW(Vec::new());
+        bs.push_bits(T20_0C13_AXIS_SINGLE_HDR34, 34);
+        bs.push_bits(0, 2);
+        bs.push_bits(T20_0C13_AXIS_MARKER8, 8);
+        for v in [85_858_018.46906003, 78_866_397.50768314, 85_819_680.13913627, 0.0] {
+            push_f64(&mut bs, v);
+        }
+        let sss = bs.0.len() as i64;
+        bs.push_utf16(T20_0C13_GUID);
+        bs.push_utf16(&enc_0c13_default("100.0"));
+        bs.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+        bs.push_utf16(BLOCK_END_MARKER);
+        bs.push_utf16("{209943AA-4212-4AFA-BB0C-AB88470D5E81}");
+        for n in ["0", "0.0", "1", "128"] {
+            bs.push_utf16(&enc_0c13_default(n));
+        }
+        bs.push_utf16("12");
+        for n in ["0.0", "17.234765", "0.0", "17.234765", "40.0", "4.0", "7.0", "51.0"] {
+            bs.push_utf16(&enc_0c13_default(n));
+        }
+        let send = bs.0.len() as i64;
+        let single = decode_entity_with_stream("TCH_AXIS_LABEL", &bs.into_bytes(), Some(0), Some((sss, send)))
+            .expect("0c13 axis single 0762");
+        assert_eq!(single.detail_polylines.len(), 1);
+        assert_eq!(single.extra_texts.len(), 1);
+        assert_eq!(single.extra_texts[0].text, "12");
+        assert!((single.extra_texts[0].anchor[1] - (85_819_680.13913627 - 400.0)).abs() < 1e-4);
+        assert_eq!(crate::domains::tarch::renderable(&single, 100.0, false).strokes.len(), 1);
     }
 }
