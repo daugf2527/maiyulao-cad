@@ -59,6 +59,8 @@ const T20_0C13_COLUMN_HDR34: u64 = 0x304e_0913;
 const T20_0C13_EQUIP_HDR34: u64 = 0x304e_0101;
 const T20_0C13_RUPTURE_HDR34: u64 = 0x304e_0213;
 const T20_0C13_HVACDUCT_TAIL30: u64 = 0x1031_3aaa;
+/// Exact 12-bit encoding of two zero `BD3(0, 0, 0)` anchors (`6 x 0b10`) closing a `TCH_MULTILEADER`.
+const T20_0C13_MLEADER_ZERO_BD3_TAIL12: u64 = 0xaaa;
 const T20_0C13_ELEV_ALT_POS_OFFSET: i64 = 61;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1425,7 +1427,16 @@ fn decode_0c13_multileader(
                         pts.push([x, y]);
                         valid_len += 1;
                     }
-                    if valid_len == k_all && r.position + 12 == stream_start {
+                    // Trailing 12 bits are always the end of two `BD3(y, z, x)` anchors.
+                    // Only `0xaaa` (`6 x 0b10`) means both anchors are exact `(0, 0, 0)`; otherwise
+                    // the raw bytes of non-zero `BD3` anchors can accidentally decode as tiny
+                    // normal IEEE-754 doubles (causing spikes to `(0, 0)`), so never accept the
+                    // pure `RD2` form without `0xaaa`.
+                    let tail12 = TchBitReader::new(raw, stream_start - 12).read_bits(12);
+                    if tail12 == Some(T20_0C13_MLEADER_ZERO_BD3_TAIL12)
+                        && valid_len == k_all
+                        && r.position + 12 == stream_start
+                    {
                         let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_0c13_multileader");
                         dec.start = pts.first().copied();
                         dec.end = pts.last().copied();
@@ -1434,7 +1445,9 @@ fn decode_0c13_multileader(
                         dec.properties = read_stream_properties(raw, stream_start);
                         return Some(dec);
                     }
-                    for k in 1..=valid_len.min(k_all.saturating_sub(1)) {
+                    // Walk from the largest `k` downward so real leading vertices are never
+                    // mis-consumed as bogus `BD3` anchors with accidental non-zero `z`.
+                    for k in (1..=valid_len.min(k_all.saturating_sub(1))).rev() {
                         let mut r2 = TchBitReader::new(raw, pos + 16 + (k as i64) * 128);
                         if let (Some(a), Some(b)) =
                             (read_bd3_yxz_checked(&mut r2), read_bd3_yxz_checked(&mut r2))
@@ -2335,5 +2348,32 @@ mod tests {
             .expect("0c13 multileader form B");
         assert_eq!(mlb.points, vec![[-205_720.6, -1_008_032.8], [-205_720.6, -1_008_710.9]]);
         assert_eq!(mlb.properties.get("anchor_a").and_then(|v| v.as_deref()), Some("491642.460,-1977787.550,0.000"));
+
+        // 5c. Regression: non-0xaaa BD3 anchors whose raw bytes happen to parse as tiny normal
+        // IEEE-754 floats (like real `TCH_MULTILEADER` spikes to `(0, 0)`) must decode as Form B,
+        // never as extra `RD2` vertices.
+        let mut bml_spike = BW(Vec::new());
+        bml_spike.push_bits(T20_0C13_TAG, 16);
+        bml_spike.push_bits(0, 2);
+        bml_spike.push_bits(0x0713, 16);
+        for v in [247_237.79135016515_f64, -1_311_786.9861288883, 247_237.79135016515, -1_311_786.9861288883] {
+            for b in v.to_le_bytes() {
+                bml_spike.push_bits(b as u64, 8);
+            }
+        }
+        for _ in 0..2 {
+            bml_spike.push_bd(-3.0);
+            bml_spike.push_bd(0.0);
+            bml_spike.push_bd(9_270.36);
+        }
+        let mlsss = bml_spike.0.len() as i64;
+        bml_spike.push_utf16(guid);
+        let mlssend = bml_spike.0.len() as i64;
+        let mls = decode_entity_with_stream("TCH_MULTILEADER", &bml_spike.into_bytes(), Some(0), Some((mlsss, mlssend)))
+            .expect("0c13 multileader non-0xaaa bd3");
+        assert_eq!(mls.decoded_from, "tch_0c13_multileader_bd3");
+        assert_eq!(mls.points.len(), 2);
+        assert_eq!(mls.points[0], [-1_311_786.9861288883, 247_237.79135016515]);
+        assert_eq!(mls.properties.get("anchor_a").and_then(|v| v.as_deref()), Some("9270.360,-3.000,0.000"));
     }
 }
