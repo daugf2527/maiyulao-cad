@@ -173,6 +173,9 @@ fn checked_boundaries(
     {
         return None;
     }
+    // Projected picks can still refer to XY geometry. A reconnect on an
+    // elevated plane must instead keep *all* sources at the exact same Z.
+    let mut plane = None;
     let mut boundaries = BTreeSet::new();
     for path in &hatch.paths {
         if path.boundary_handles.is_empty() {
@@ -185,10 +188,19 @@ fn checked_boundaries(
             let be = doc.get_entity(bh)?;
             let bc = be.common();
             let joint = super::dim_links::joint::link(doc, bh).filter(|l| l.hatch == hatch_id);
+            let z = match be {
+                EntityType::Line(l) if l.normal == Vector3::UNIT_Z && l.start.z == l.end.z => l.start.z,
+                EntityType::LwPolyline(p) if p.normal == Vector3::UNIT_Z => p.elevation,
+                _ if joint.is_some() || is_planar_xy_boundary_entity(be) => 0.,
+                _ => return None,
+            };
+            if (z != 0. && z != elevation) || plane.replace(z).is_some_and(|old| old != z) {
+                return None;
+            }
             if bc.owner_handle != model
                 || doc.layers.get(&bc.layer).is_none_or(|l| l.is_locked())
                 || bc.reactors.iter().filter(|&&r| r == hatch_id).count() != 1
-                || joint.is_none() && (bc.xdictionary_handle.is_some() || !is_planar_xy_boundary_entity(be))
+                || joint.is_none() && bc.xdictionary_handle.is_some()
                 || bc.reactors.iter().any(|&r| {
                     !is_reciprocal_group(doc, r, bh)
                         && !joint.is_some_and(|link| link.id == r)

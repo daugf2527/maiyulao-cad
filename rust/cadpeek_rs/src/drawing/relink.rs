@@ -13,8 +13,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 pub(super) mod endpoints;
 mod adjust;
+mod plane;
 mod curves;
 pub(super) mod frozen;
+mod frozen_polyline;
 mod rebind;
 mod merge;
 mod repair;
@@ -172,7 +174,8 @@ impl Links {
                     if let Some(d) = dim_links::data(doc, r) {
                         if (d.references.iter().any(|slot| slot.len() > 1)
                             || (!self.dimensions.contains(&r)
-                                && (endpoints::cached(doc, r) || frozen::radial(doc, r) == Some(h))))
+                                && (endpoints::cached(doc, r) || frozen::radial(doc, r) == Some(h)
+                                    || frozen_polyline::support(doc, r) == Some(h))))
                             && dim_links::references(doc, r, h)
                             && !self.drives_chain(r)
                         {

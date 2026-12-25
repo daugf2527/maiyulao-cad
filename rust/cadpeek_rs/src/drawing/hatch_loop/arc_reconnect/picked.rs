@@ -16,7 +16,7 @@ pub(super) fn applies(doc: &CadDocument, id: Handle) -> bool {
 
 // Coincident circles alone do not identify a finite arc. The directed
 // parameter interval must also fit without crossing either endpoint.
-fn covers(source: Span, part: Span) -> bool {
+pub(super) fn covers(source: Span, part: Span) -> bool {
     let l = part.chord;
     match (source.arc, part.arc) {
         (None, None) => on_segment(source.chord, l.p0) && on_segment(source.chord, l.p1),
@@ -52,6 +52,23 @@ fn covers(source: Span, part: Span) -> bool {
         }
         _ => false,
     }
+}
+
+pub(super) fn stored_span(a: acadrust::Vector3, b: acadrust::Vector3) -> Check<Span> {
+    let chord = Line::new(xy(a), xy(b));
+    let arc = if a.z == 0. {
+        None
+    } else {
+        Some(
+            cad_kernel::curves::bulge_arc(coords(chord.p0), coords(chord.p1), a.z)
+                .ok_or_else(|| invalid("invalid picked circular span"))?,
+        )
+    };
+    let span = Span { chord, arc };
+    if !span.valid(false) {
+        return Err(invalid("degenerate mixed picked edge"));
+    }
+    Ok(span)
 }
 
 struct Pick {
@@ -106,19 +123,7 @@ fn read(doc: &CadDocument, id: Handle, target: Handle) -> Check<Pick> {
     let mut edges = Vec::with_capacity(n);
     let mut owners = Vec::with_capacity(n);
     for (&a, &b) in pairs(&poly.vertices) {
-        let chord = Line::new(xy(a), xy(b));
-        let arc = if a.z == 0. {
-            None
-        } else {
-            Some(
-                cad_kernel::curves::bulge_arc(coords(chord.p0), coords(chord.p1), a.z)
-                    .ok_or_else(|| invalid("invalid picked circular span"))?,
-            )
-        };
-        let span = Span { chord, arc };
-        if !span.valid(false) {
-            return Err(invalid("degenerate mixed picked edge"));
-        }
+        let span = stored_span(a, b)?;
         let index = owner(&sources, span)?;
         let handle = sources[index].handle;
         used.insert(handle);

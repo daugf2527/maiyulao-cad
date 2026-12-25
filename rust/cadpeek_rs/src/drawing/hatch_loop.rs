@@ -6,6 +6,7 @@ mod identity;
 pub(super) mod lines;
 mod mixed;
 mod polyline;
+mod polyline_fixed;
 
 mod arc_reconnect;
 mod reconnect;

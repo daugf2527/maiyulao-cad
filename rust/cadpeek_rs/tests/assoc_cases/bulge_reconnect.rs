@@ -391,3 +391,359 @@ fn picked_cap_refuses_stale_bulge_seed_crossing_and_out_of_range_contact() {
         assert_eq!(std::fs::read(&src).unwrap(), before);
     }
 }
+
+fn divided_arch() -> (CadDocument, [Handle; 4], Handle) {
+    let mut doc = CadDocument::new();
+    let ids = [
+        EntityType::Line(Line::from_coords(-15., 0., 0., 15., 0., 0.)),
+        EntityType::Line(Line::from_coords(0., -15., 0., 0., 15., 0.)),
+        EntityType::Circle(Circle::from_coords(0., 0., 0., 10.)),
+        EntityType::Circle(Circle::from_coords(4., 2., 0., 0.5)),
+    ]
+    .map(|e| doc.add_entity(e).unwrap());
+    let mut fill = Hatch::solid();
+    fill.is_associative = true;
+    for sign in [1., -1.] {
+        let mut path = BoundaryPath::external();
+        path.flags.set_derived(true);
+        path.flags.set_polyline(true);
+        path.boundary_handles = ids[..3].to_vec();
+        let mut poly = PolylineEdge::new(vec![], true);
+        let b = 1. / (1. + std::f64::consts::SQRT_2);
+        if sign > 0. {
+            poly.add_vertex(Vector2::new(0., 0.), 0.);
+            poly.add_vertex(Vector2::new(10., 0.), b);
+            poly.add_vertex(Vector2::new(0., 10.), 0.);
+        } else {
+            path.boundary_handles.reverse();
+            poly.add_vertex(Vector2::new(0., 10.), b);
+            poly.add_vertex(Vector2::new(-10., 0.), 0.);
+            poly.add_vertex(Vector2::new(0., 0.), 0.);
+        }
+        path.add_edge(BoundaryEdge::Polyline(poly));
+        fill.paths.push(path);
+        fill.seed_points.push(Vector2::new(sign * 6., 3.));
+    }
+    let mut hole = BoundaryPath::external();
+    hole.flags.set_external(false);
+    hole.flags.set_derived(true);
+    hole.flags.set_polyline(true);
+    hole.boundary_handles = vec![ids[3]];
+    let mut arc = PolylineEdge::new(vec![], true);
+    arc.add_vertex(Vector2::new(3.5, 2.), -1.);
+    arc.add_vertex(Vector2::new(4.5, 2.), -1.);
+    hole.add_edge(BoundaryEdge::Polyline(arc));
+    fill.paths.insert(1, hole);
+    let id = doc.add_entity(EntityType::Hatch(Box::new(fill))).unwrap();
+    for h in ids {
+        doc.get_entity_mut(h)
+            .unwrap()
+            .common_mut()
+            .reactors
+            .push(id);
+    }
+    (doc, ids, id)
+}
+
+fn move_divider(h: Handle, dx: f64) -> Value {
+    let mut op = move_line(h, [dx, 0.]);
+    op["on_association"] = json!("reconnect");
+    json!([op])
+}
+
+#[test]
+fn shared_arch_reconnects_both_bulges_preserving_the_circular_island() {
+    let (doc, ids, id) = divided_arch();
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = dir.path().join("arch.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let original = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let before = hatch(&original, id);
+    for (i, (dx, x)) in [(1., 1.), (1., 2.), (-2., 0.)].into_iter().enumerate() {
+        let out = dir.path().join(format!("step{i}.dwg"));
+        edit(&src, &out, move_divider(ids[1], dx)).unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let after = hatch(&saved, id);
+        assert_eq!(before.paths[1], after.paths[1]);
+        if x == 0. {
+            assert_eq!(before.paths, after.paths);
+        }
+        assert!(after.is_associative);
+        assert_eq!(before.seed_points, after.seed_points);
+        for h in [ids[0], ids[2], ids[3]] {
+            assert_eq!(original.get_entity(h), saved.get_entity(h));
+        }
+        let Some(EntityType::Line(driver)) = saved.get_entity(ids[1]) else {
+            panic!()
+        };
+        assert_eq!(driver.start, Vector3::new(x, -15., 0.));
+        assert_eq!(driver.end, Vector3::new(x, 15., 0.));
+        let mut top = None;
+        for (j, k) in [(0, 2), (2, 0)] {
+            assert_eq!(
+                before.paths[j].boundary_handles,
+                after.paths[j].boundary_handles
+            );
+            let BoundaryEdge::Polyline(poly) = &after.paths[j].edges[0] else {
+                panic!()
+            };
+            let v = poly.vertices[k];
+            assert_eq!(v.x, x);
+            assert!(v.y > 0.);
+            assert!((v.x.hypot(v.y) - 10.).abs() <= f64::EPSILON * 100.);
+            if let Some(y) = top.replace(v.y) {
+                assert_eq!(v.y, y);
+            }
+            let bulge = if j == 0 {
+                poly.vertices[1].z
+            } else {
+                poly.vertices[0].z
+            };
+            assert!(bulge > 0.);
+            if x != 0. {
+                assert_eq!(bulge < 1. / (1. + std::f64::consts::SQRT_2), j == 0);
+            }
+        }
+        src = out;
+    }
+}
+
+#[test]
+fn shared_arch_rejects_unpaired_cuts_island_crossing_and_stale_arcs() {
+    let dir = tempfile::tempdir().unwrap();
+    for (case, dx) in [
+        ("island", 5.),
+        ("seed", -7.),
+        ("tangent", -10.),
+        ("stale", 1.),
+        ("missing", 1.),
+    ] {
+        let (mut doc, ids, id) = divided_arch();
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(id) else {
+            panic!()
+        };
+        if case == "missing" {
+            fill.paths.pop();
+            fill.seed_points.pop();
+        }
+        if case == "stale" {
+            let BoundaryEdge::Polyline(poly) = &mut fill.paths[0].edges[0] else {
+                panic!()
+            };
+            poly.vertices[1].z = 0.5;
+        }
+        let src = dir.path().join(format!("{case}.dwg"));
+        let out = dir.path().join("bad.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let bytes = std::fs::read(&src).unwrap();
+        assert!(
+            edit(&src, &out, move_divider(ids[1], dx)).is_err(),
+            "{case}"
+        );
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn translated_arch_never_widens_a_gap_or_accepts_a_different_circle() {
+    let dir = tempfile::tempdir().unwrap();
+    for case in ["valid", "bulge", "radius", "vertex", "gap"] {
+        let (mut doc, ids, id) = divided_arch();
+        let origin = if case == "gap" { 1e13 } else { 1e12 };
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(id) else {
+            panic!()
+        };
+        let BoundaryEdge::Polyline(first) = &mut fill.paths[0].edges[0] else {
+            panic!()
+        };
+        if case == "bulge" {
+            first.vertices[1].z += 0.0001;
+        }
+        if case == "vertex" {
+            first.vertices[0].x += 0.001;
+        }
+        for path in &mut fill.paths {
+            let BoundaryEdge::Polyline(poly) = &mut path.edges[0] else {
+                panic!()
+            };
+            for v in &mut poly.vertices {
+                v.x += origin;
+                v.y += origin;
+            }
+        }
+        for seed in &mut fill.seed_points {
+            seed.x += origin;
+            seed.y += origin;
+        }
+        for key in ids {
+            match doc.get_entity_mut(key).unwrap() {
+                EntityType::Line(l) => {
+                    if key == ids[0] && case == "gap" {
+                        l.end.x = 9.999;
+                    }
+                    for p in [&mut l.start, &mut l.end] {
+                        p.x += origin;
+                        p.y += origin;
+                    }
+                }
+                EntityType::Circle(c) => {
+                    if key == ids[2] && case == "radius" {
+                        c.radius += 0.001;
+                    }
+                    c.center.x += origin;
+                    c.center.y += origin;
+                }
+                _ => panic!(),
+            }
+        }
+        let src = dir.path().join(format!("{case}.dwg"));
+        let out = dir.path().join(format!("{case}-edited.dwg"));
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let bytes = std::fs::read(&src).unwrap();
+        let result = edit(&src, &out, move_divider(ids[1], 1.));
+        if case == "valid" {
+            result.unwrap();
+            let back = dir.path().join("back.dwg");
+            edit(&out, &back, move_divider(ids[1], -1.)).unwrap();
+            let old = DwgReader::from_file(&src).unwrap().read().unwrap();
+            let saved = DwgReader::from_file(&back).unwrap().read().unwrap();
+            assert_eq!(hatch(&old, id).paths, hatch(&saved, id).paths);
+        } else {
+            assert!(result.is_err(), "{case}");
+            assert!(!out.exists());
+        }
+        assert_eq!(std::fs::read(&src).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn one_driver_trims_both_feet_of_an_arch_without_extending_the_open_polylines() {
+    use acadrust::LwPolyline;
+    let mut doc = CadDocument::new();
+    let arch = |r: f64| {
+        let mut poly = LwPolyline::from_points(vec![
+            Vector2::new(r, 0.),
+            Vector2::new(r, 10.),
+            Vector2::new(-r, 10.),
+            Vector2::new(-r, 0.),
+        ]);
+        poly.vertices[1].bulge = 0.5;
+        EntityType::LwPolyline(poly)
+    };
+    let ids = [
+        EntityType::Line(Line::from_coords(6., 0., 0., -6., 0., 0.)),
+        arch(6.),
+        arch(4.),
+    ]
+    .map(|e| doc.add_entity(e).unwrap());
+    let mut path = BoundaryPath::external();
+    path.flags.set_polyline(true);
+    path.flags.set_derived(true);
+    path.boundary_handles = ids.to_vec();
+    let mut poly = PolylineEdge::new(vec![], true);
+    for (x, y, b) in [
+        (4., 10., 0.),
+        (4., 0., 0.),
+        (6., 0., 0.),
+        (6., 10., 0.5),
+        (-6., 10., 0.),
+        (-6., 0., 0.),
+        (-4., 0., 0.),
+        (-4., 10., -0.5),
+    ] {
+        poly.add_vertex(Vector2::new(x, y), b);
+    }
+    path.add_edge(BoundaryEdge::Polyline(poly));
+    let mut fill = Hatch::solid();
+    fill.paths.push(path);
+    fill.is_associative = true;
+    fill.seed_points.push(Vector2::new(5., 6.));
+    let id = doc.add_entity(EntityType::Hatch(Box::new(fill))).unwrap();
+    for h in ids {
+        doc.get_entity_mut(h)
+            .unwrap()
+            .common_mut()
+            .reactors
+            .push(id);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = dir.path().join("arch.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let original = DwgReader::from_file(&src).unwrap().read().unwrap();
+    for (i, (dy, y)) in [(1., 1.), (1., 2.), (-2., 0.)].into_iter().enumerate() {
+        let out = dir.path().join(format!("step{i}.dwg"));
+        edit(&src, &out, op(ids[0], dy)).unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        for &h in &ids[1..] {
+            assert_eq!(original.get_entity(h), saved.get_entity(h));
+        }
+        let mut expected = hatch(&original, id).paths.clone();
+        let BoundaryEdge::Polyline(poly) = &mut expected[0].edges[0] else {
+            panic!()
+        };
+        for j in [1, 2, 5, 6] {
+            poly.vertices[j].y = y;
+        }
+        assert_eq!(hatch(&saved, id).paths, expected);
+        src = out;
+    }
+    let bytes = std::fs::read(&src).unwrap();
+    let out = dir.path().join("past-end.dwg");
+    assert!(edit(&src, &out, op(ids[0], -1.)).is_err());
+    assert!(!out.exists());
+    assert_eq!(std::fs::read(&src).unwrap(), bytes);
+}
+
+#[test]
+fn stationary_polyline_radius_requires_the_finite_arc_and_its_center() {
+    use acadrust::{
+        entities::DimensionRadius,
+        objects::{AssociativeData, ObjectType},
+    };
+    for (x, y, ok) in [(5., 12.5, true), (5., 0., false), (6., 12.5, false)] {
+        let (mut doc, ids, _) = picked_cap(true);
+        let center = Vector3::new(x, 6.25, 0.);
+        let tip = Vector3::new(x, y, 0.);
+        let mut dim = DimensionRadius::new(center, tip);
+        dim.base.definition_point = tip;
+        dim.base.text_middle_point = tip + Vector3::new(0., 5., 0.);
+        let label = doc
+            .add_entity(EntityType::Dimension(Box::new(Dimension::Radius(dim))))
+            .unwrap();
+        doc.build_dimension_block(label).unwrap();
+        let snap = doc.associate_dimension_vertex(label, 1, ids[2], 1).unwrap();
+        doc.get_entity_mut(label)
+            .unwrap()
+            .common_mut()
+            .reactors
+            .push(snap);
+        let Some(ObjectType::Associative(obj)) = doc.objects.get_mut(&snap) else {
+            panic!()
+        };
+        let AssociativeData::DimensionAssociation(data) = &mut obj.data else {
+            panic!()
+        };
+        let r = &mut data.references[1][0];
+        r.osnap_type = DimensionOsnap::Center.osnap_type();
+        r.osnap_point = Vector3::ZERO;
+        r.osnap_distance = 0.;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.dwg");
+        let out = dir.path().join("out.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let result = edit(&src, &out, op(ids[0], 1.));
+        if ok {
+            result.unwrap();
+            let a = DwgReader::from_file(&src).unwrap().read().unwrap();
+            let b = DwgReader::from_file(&out).unwrap().read().unwrap();
+            assert_eq!(a.objects.get(&snap), b.objects.get(&snap));
+            for h in [label, ids[2]] {
+                assert_eq!(a.get_entity(h), b.get_entity(h));
+            }
+        } else {
+            assert!(result.is_err());
+            assert!(!out.exists());
+        }
+    }
+}

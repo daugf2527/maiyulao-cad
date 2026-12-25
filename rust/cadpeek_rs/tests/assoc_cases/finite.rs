@@ -285,3 +285,150 @@ fn clipped_line_cannot_acquire_both_fixed_polyline_ends_on_reopen() {
     assert!(!out.exists());
     assert_eq!(std::fs::read(&src).unwrap(), original);
 }
+
+#[test]
+fn fixed_span_rounding_requires_real_finite_crossings_at_both_ends() {
+    let x = 100_f64;
+    for (end, pick, accept) in [
+        (x, x.next_up(), true),
+        (x, x.next_up().next_up(), false),
+        (x.next_down(), x.next_down(), false),
+    ] {
+        let (mut doc, wall, side, owner) = fixed_polyline_room();
+        let Some(EntityType::Line(driver)) = doc.get_entity_mut(wall) else {
+            panic!()
+        };
+        driver.start.x = end;
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+            panic!()
+        };
+        let [BoundaryEdge::Polyline(path)] = fill.paths[0].edges.as_mut_slice() else {
+            panic!()
+        };
+        path.vertices[1].x = pick;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.dwg");
+        let out = dir.path().join("output.dwg");
+        let back = dir.path().join("return.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        let result = edit(&src, &out, request(wall, [0., -5.]));
+        if !accept {
+            assert!(result.is_err());
+            assert!(!out.exists());
+            continue;
+        }
+        result.unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        assert_eq!(saved.get_entity(side), before.get_entity(side));
+        let Some(EntityType::Hatch(fill)) = saved.get_entity(owner) else {
+            panic!()
+        };
+        let [BoundaryEdge::Polyline(path)] = fill.paths[0].edges.as_slice() else {
+            panic!()
+        };
+        assert_eq!(path.vertices[1], Vector3::new(pick, -5., 0.));
+        edit(&out, &back, request(wall, [0., 5.])).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        for entity in before.entities() {
+            assert_eq!(restored.get_entity(entity.common().handle), Some(entity));
+        }
+    }
+}
+
+#[test]
+fn shallow_crossing_rounds_to_the_same_height_as_a_line_endpoint() {
+    let y = 50_f64;
+    let high = f64::from_bits(y.to_bits() + 4);
+    for (end, accept) in [(high, true), (y.next_down(), false)] {
+        let (mut doc, ids, _) = linked(&[(0., 0.), (100., 0.), (100., y), (0., y)], true);
+        // The top LINE crosses the left side one ULP above the stored
+        // corner. A side that stops below that crossing cannot support it.
+        let Some(EntityType::Line(top)) = doc.get_entity_mut(ids[2]) else {
+            panic!()
+        };
+        top.start = Vector3::new(-200., high, 0.);
+        let Some(EntityType::Line(left)) = doc.get_entity_mut(ids[3]) else {
+            panic!()
+        };
+        left.end.y = end;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.dwg");
+        let out = dir.path().join("moved.dwg");
+        let back = dir.path().join("undo.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        let result = edit(&src, &out, request(ids[0], [0., 5.]));
+        if !accept {
+            assert!(result.is_err());
+            assert!(!out.exists());
+            continue;
+        }
+        result.unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        assert_eq!(before.get_entity(ids[2]), saved.get_entity(ids[2]));
+        edit(&out, &back, request(ids[0], [0., -5.])).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        for entity in before.entities() {
+            assert_eq!(restored.get_entity(entity.common().handle), Some(entity));
+        }
+    }
+}
+
+#[test]
+fn oblique_fixed_cut_preserves_the_stored_intersection_residual() {
+    // Along x = y - 30 the y coordinate has twice the spacing of x.
+    // The two independent rounding boxes meet at six x steps, not seven.
+    let x = f64::from_bits(20_f64.to_bits() + 6);
+    for pick in [x, x.next_up()] {
+        let (mut doc, ids, owner) = linked(
+            &[(pick, 50.), (100., 50.), (100., 0.), (0., 0.), (0., 30.)],
+            true,
+        );
+        let Some(EntityType::Line(wall)) = doc.get_entity_mut(ids[0]) else {
+            panic!()
+        };
+        wall.end.x = -10.;
+        let mut chain = acadrust::LwPolyline::from_points(
+            [(100., 70.), (100., 0.), (0., 0.), (0., 30.), (30., 60.)]
+                .map(|(u, v)| Vector2::new(u, v))
+                .to_vec(),
+        );
+        chain.common.reactors.push(owner);
+        let side = doc.add_entity(EntityType::LwPolyline(chain)).unwrap();
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+            panic!()
+        };
+        fill.paths[0].boundary_handles = vec![ids[0], side];
+        for &id in &ids[1..] {
+            doc.remove_entity(id).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.dwg");
+        let out = dir.path().join("changed.dwg");
+        let back = dir.path().join("restored.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        let result = edit(&src, &out, request(ids[0], [0., 5.]));
+        if pick != x {
+            assert!(result.is_err());
+            assert!(!out.exists());
+            continue;
+        }
+        result.unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        assert_eq!(saved.get_entity(side), before.get_entity(side));
+        let Some(EntityType::Hatch(fill)) = saved.get_entity(owner) else {
+            panic!()
+        };
+        let [BoundaryEdge::Polyline(path)] = fill.paths[0].edges.as_slice() else {
+            panic!()
+        };
+        assert_eq!(path.vertices[0], Vector3::new(x + 5., 55., 0.));
+        edit(&out, &back, request(ids[0], [0., -5.])).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        for e in before.entities() {
+            assert_eq!(restored.get_entity(e.common().handle), Some(e));
+        }
+    }
+}

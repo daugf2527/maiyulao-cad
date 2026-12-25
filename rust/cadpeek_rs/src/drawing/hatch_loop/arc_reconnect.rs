@@ -2,6 +2,7 @@
 //! approximate the loop with chords or rewrite an untouched arc.
 mod picked;
 mod sectors;
+pub(super) mod shared;
 use super::{
     lines::pairs,
     reconnect::{corners, oriented, SupportChange},

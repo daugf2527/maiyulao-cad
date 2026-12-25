@@ -1,4 +1,4 @@
-//! Open polylines are read-only. Keep the selected source span, not just
+//! Fixed polylines are read-only. Keep the selected source span, not just
 //! the handle: separate edges can lie on different spans of one entity.
 use super::{covers, identity, invalid};
 use crate::CadError;
@@ -15,12 +15,14 @@ pub(super) fn sources(
         if let Some(EntityType::LwPolyline(poly)) = doc.get_entity(h) {
             crate::drawing::path::check_pairs(
                 count,
-                lines
-                    .len()
-                    .saturating_add(poly.vertices.len().saturating_sub(1)),
+                lines.len().saturating_add(
+                    poly.vertices
+                        .len()
+                        .saturating_sub(usize::from(!poly.is_closed)),
+                ),
             )
             .map_err(CadError::invalid_args)?;
-            let spans = super::super::polyline::spans(doc, h)?;
+            let spans = super::super::polyline_fixed::spans(doc, h)?;
             if spans.is_empty() || spans.iter().any(|l| !l.length().is_finite()) {
                 return Err(invalid());
             }
@@ -33,12 +35,21 @@ pub(super) fn sources(
     Ok(lines)
 }
 
-pub(super) fn bounded(line: Line, edge: Line) -> bool {
+// Preserve the exact finite interval on every varying coordinate. For
+// an axial span the constant coordinate is an incidence constraint, not
+// a parameter bound. Resolve must still certify both adjoining corners.
+pub(super) fn candidate(line: Line, edge: Line) -> bool {
     let bounds = kurbo::Rect::from_points(line.p0, line.p1);
     [edge.p0, edge.p1].into_iter().all(|p| {
-        (bounds.x0..=bounds.x1).contains(&p.x)
-            && (bounds.y0..=bounds.y1).contains(&p.y)
-            && covers(line, p)
+        (bounds.x0 == bounds.x1 || (bounds.x0..=bounds.x1).contains(&p.x))
+            && (bounds.y0 == bounds.y1 || (bounds.y0..=bounds.y1).contains(&p.y))
+            && (covers(line, p) || super::interior_candidate(line, p))
+    })
+}
+
+pub(super) fn needs_crossing(fixed: &[(usize, Line)], index: usize, p: kurbo::Point) -> bool {
+    lookup(index, fixed).is_some_and(|l| {
+        (l.p0.x == l.p1.x && l.p0.x != p.x) || (l.p0.y == l.p1.y && l.p0.y != p.y) || !covers(l, p)
     })
 }
 
@@ -70,7 +81,7 @@ pub(in crate::drawing::hatch_loop) fn adjust(
 ) -> Result<Option<Line>, CadError> {
     if let Some(span) = lookup(index, fixed) {
         let direction = (previous.p1 - previous.p0).dot(new.p1 - new.p0);
-        if !direction.is_finite() || direction <= 0. || !bounded(span, new) {
+        if !direction.is_finite() || direction <= 0. || !candidate(span, new) {
             return Err(CadError::invalid_args("cut leaves its fixed support span"));
         }
         return Ok(None);

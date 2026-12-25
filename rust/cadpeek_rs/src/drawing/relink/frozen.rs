@@ -258,7 +258,7 @@ pub(super) fn add_snaps(
             snaps.extend(edges.map(|h| (id, h)));
         } else if let Some(edges) = endpoint_projection(doc, id) {
             snaps.extend(edges.map(|h| (id, h)));
-        } else if let Some(h) = radial(doc, id) {
+        } else if let Some(h) = radial(doc, id).or_else(|| super::frozen_polyline::support(doc, id)) {
             snaps.insert((id, h));
         } else {
             if !super::endpoints::cached(doc, id) {

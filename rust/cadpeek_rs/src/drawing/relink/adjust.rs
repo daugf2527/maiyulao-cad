@@ -50,7 +50,11 @@ pub(in crate::drawing) fn apply(
     } else {
         Mode::Intersect(&m.continuation_handles)
     };
-    let receipt = apply_move(doc, batch, target, m.delta, mode)?;
+    let receipt = if matches!(mode, Mode::Intersect([])) {
+        super::plane::solve(doc, target, |doc| apply_move(doc, batch, target, m.delta, mode))?
+    } else {
+        apply_move(doc, batch, target, m.delta, mode)?
+    };
     Ok((receipt, vec![target], 1))
 }
 

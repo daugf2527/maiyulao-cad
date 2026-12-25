@@ -217,6 +217,8 @@ pub(in crate::drawing) fn verify_reconnected(
         super::clipped::brace::verify(doc, id, target)
     } else if super::arc_reconnect::sector_paths(&fill.paths) {
         super::arc_reconnect::sectors_verify(doc, id, target)
+    } else if super::arc_reconnect::shared::matches(doc, &fill.paths, target) {
+        super::arc_reconnect::shared::verify(doc, id, target)
     } else if fill.paths.len() == 1 && fill.paths.first().is_some_and(mixed) {
         super::arc_reconnect::verify(doc, id, target)
     } else {
@@ -330,6 +332,12 @@ fn solve(
         let mut corners = corners(wall, straight(sides[0]), straight(sides[1]), delta)?;
         if clipped {
             preserve_offsets(wall, edges[i], sides, delta, &mut corners)?;
+            for (end, j) in [prev, next].into_iter().enumerate() {
+                if coverage.fixed.binary_search_by_key(&j, |v| v.0).is_ok() {
+                    let pick = if end == 0 { edges[i].p0 } else { edges[i].p1 };
+                    super::clipped::preserve_fixed(wall, pick, sides[end], delta, &mut corners[end])?;
+                }
+            }
         }
         cuts.push(Cut {
             indices: [i, prev, next],
@@ -517,6 +525,7 @@ fn finish(doc: &CadDocument, proposal: Proposal, seeds: &[Vector2]) -> Result<Pl
         {
             return Err(invalid("ambiguous shared HATCH neighbour"));
         }
+        super::polyline_fixed::check_cut(doc, &handles, &fixed, [prev, next], [edges[i], Line::new(a, b)])?;
         intervals.push((edges[i], Line::new(a, b)));
         edges[prev].p1 = a;
         edges[i] = Line::new(a, b);
@@ -699,6 +708,19 @@ pub(in crate::drawing) fn reconnect(
         }
         proof.mixed_drivers.insert(target);
         return super::arc_reconnect::sectors_move(doc, id, target, delta);
+    }
+    if super::arc_reconnect::shared::matches(doc, &fill.paths, target) {
+        if stretch_neighbors {
+            return Err(invalid("stretch_neighbors requires only LINE supports"));
+        }
+        proof.mixed_drivers.insert(target);
+        proof.frozen.extend(
+            fill.paths
+                .iter()
+                .flat_map(|p| p.boundary_handles.iter().copied())
+                .filter(|&h| h != target),
+        );
+        return super::arc_reconnect::shared::reconnect(doc, id, target, delta);
     }
     if let [path] = fill.paths.as_slice() {
         if mixed(path) {

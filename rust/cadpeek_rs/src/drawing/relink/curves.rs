@@ -25,6 +25,9 @@ pub(super) fn same_geometry(a: &EntityType, b: &EntityType) -> bool {
                 && x.start_angle == y.start_angle
                 && x.end_angle == y.end_angle
         }
+        (EntityType::Line(x), EntityType::Line(y)) => {
+            x.start == y.start && x.end == y.end && x.normal == y.normal && x.thickness == y.thickness
+        }
         _ => matches!((geometry::line(a), geometry::line(b)), (Ok(x),Ok(y)) if x==y),
     }
 }

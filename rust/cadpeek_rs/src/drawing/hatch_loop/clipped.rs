@@ -103,6 +103,23 @@ fn oblique_interior(line: Line, p: Point) -> bool {
     bounds.x0 < p.x && p.x < bounds.x1 && bounds.y0 < p.y && p.y < bounds.y1
 }
 
+// The stored corner can round onto an endpoint's ordinate even when
+// the actual intersection lies strictly inside both source segments.
+// This is a candidate test only. Prove the finite crossing below.
+fn interior_candidate(line: Line, p: Point) -> bool {
+    let bounds = kurbo::Rect::from_points(line.p0, line.p1);
+    bounds.x0 != bounds.x1
+        && bounds.y0 != bounds.y1
+        && super::reconnect::rounding_box(p).any(|q| oblique_interior(line, q) && covers(line, q))
+}
+
+fn finite_corner(a: Line, b: Line, p: Point) -> bool {
+    geometry::hit(a, b)
+        .ok()
+        .flatten()
+        .is_some_and(|q| identity::adjacent(p, q) && covers(a, q) && covers(b, q))
+}
+
 // At an interior clipping point, one step on the coarse world-coordinate
 // axis may span several steps on the other axis along an oblique LINE.
 // Require a proper finite crossing, the stored axis coordinate verbatim
@@ -125,6 +142,41 @@ fn interior_crossing(a: Line, b: Line, p: Point) -> bool {
         .is_some_and(|hit| hit.is_proper())
         && super::reconnect::rounding_box(p)
             .any(|q| oblique_interior(slope, q) && covers(slope, q) && covers(axis, q))
+}
+
+// A cut into an oblique, immutable span can have a nonzero stored
+// residual even at a proper crossing. Preserve it relative to the two
+// actual intersections, never by translating the oblique span itself.
+pub(super) fn preserve_fixed(
+    wall: Line,
+    pick: Point,
+    side: Line,
+    delta: [f64; 2],
+    next: &mut Point,
+) -> Result<(), CadError> {
+    if !oblique_interior(side, pick) || !interior_crossing(wall, side, pick) {
+        return Ok(());
+    }
+    let offset = kurbo::Vec2::new(delta[0], delta[1]);
+    let moved = Line::new(wall.p0 + offset, wall.p1 + offset);
+    let crossing = |axis| geometry::hit(axis, side).ok().flatten().ok_or_else(invalid);
+    let original = crossing(wall)?;
+    let changed = crossing(moved)?;
+    let residual = pick - original;
+    if residual == kurbo::Vec2::ZERO {
+        return Ok(());
+    }
+    let saved = changed + residual;
+    if !identity::adjacent(changed, *next)
+        || saved - changed != residual
+        || original + (saved - changed) != pick
+        || !interior_crossing(moved, side, saved)
+        || !covers(moved, saved)
+    {
+        return Err(invalid());
+    }
+    *next = saved;
+    Ok(())
 }
 
 pub(super) fn resolve(
@@ -154,17 +206,14 @@ pub(super) fn resolve(
                     && covers(l, q)
             })
     };
-    let candidate = |l: Line, p: Point| {
-        supported(l, p)
-            || (oblique_interior(l, p) && super::reconnect::rounding_box(p).any(|q| covers(l, q)))
-    };
+    let candidate = |l: Line, p: Point| supported(l, p) || interior_candidate(l, p);
     for (index, edge) in edges.iter().enumerate() {
         if edge.p0 == edge.p1 {
             return Err(invalid());
         }
         let mut hits = lines.iter().filter(|&&(_, l, read_only)| {
             if read_only {
-                fixed::bounded(l, *edge)
+                fixed::candidate(l, *edge)
             } else {
                 candidate(l, edge.p0) && candidate(l, edge.p1)
             }
@@ -206,14 +255,28 @@ pub(super) fn resolve(
     if used.len() != path.boundary_handles.len() {
         return Err(CadError::invalid_args("unused picked HATCH support"));
     }
-    for ((&(_, a), &(_, b)), edge) in super::lines::pairs(&matched).zip(edges) {
+    for (index, ((&(_, a), &(_, b)), edge)) in super::lines::pairs(&matched).zip(edges).enumerate()
+    {
         let p = edge.p1;
+        // A rounded perpendicular coordinate of a fixed span must
+        // correspond to an actual point shared by both finite sources.
+        // Never extend a read-only span to satisfy the HATCH.
+        let next = (index + 1) % edges.len();
+        if fixed::needs_crossing(&fixed, index, p) || fixed::needs_crossing(&fixed, next, p) {
+            if finite_corner(a, b, p) || interior_crossing(a, b, p) {
+                continue;
+            }
+            return Err(invalid());
+        }
         if covers(a, p) && covers(b, p) || interior_crossing(a, b, p) {
             continue;
         }
         // An oblique interior candidate must have passed the paired
         // crossing proof above. The endpoint rule cannot certify it.
         if !supported(a, p) || !supported(b, p) {
+            if finite_corner(a, b, p) {
+                continue;
+            }
             return Err(CadError::invalid_args(format!(
                 "uncertified interior LINE crossing at picked HATCH corner {p:?}"
             )));

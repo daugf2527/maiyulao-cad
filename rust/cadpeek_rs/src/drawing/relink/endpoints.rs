@@ -96,6 +96,9 @@ fn validate_points(
             return Err("expected one DIMASSOC support".into());
         };
         let e = doc.get_entity(h).ok_or("missing dimension support")?;
+        if matches!(e, EntityType::LwPolyline(_)) && dim.base().normal != acadrust::Vector3::UNIT_Z {
+            return Err("polyline witness requires a matching XY dimension plane".into());
+        }
         let valid_snap = if reconnect && r.osnap_type == dim_links::NEAREST {
             matches!(e, EntityType::Line(_))
                 && r.osnap_point == acadrust::Vector3::ZERO

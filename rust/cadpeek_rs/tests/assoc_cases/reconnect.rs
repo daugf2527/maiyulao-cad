@@ -1132,7 +1132,7 @@ fn clipped_open_polyline_stays_fixed_across_reconnect_and_reverse() {
 }
 
 #[test]
-fn clipped_open_polyline_rejects_extrapolation_ambiguity_bulges_and_closure() {
+fn clipped_open_polyline_rejects_extrapolation_ambiguity_bulges_and_overlapping_closure() {
     for case in ["extrapolation", "ambiguous", "bulge", "closed", "offset"] {
         let (mut doc, wall, side, _) = fixed_polyline_room();
         let Some(EntityType::LwPolyline(poly)) = doc.get_entity_mut(side) else {
@@ -1143,7 +1143,7 @@ fn clipped_open_polyline_rejects_extrapolation_ambiguity_bulges_and_closure() {
             "extrapolation" => dy = -11.,
             "ambiguous" => poly.add_point(Vector2::new(100., 60.)),
             "bulge" => poly.vertices[0].bulge = 1.,
-            "closed" => poly.close(),
+            "closed" => { poly.close(); dy = -10.; }
             "offset" => poly.elevation = 1.,
             _ => unreachable!(),
         }
@@ -1322,3 +1322,6 @@ mod textbox;
 
 #[path = "driver_cuts.rs"]
 mod driver_cuts;
+
+#[path = "closed_support.rs"]
+mod closed_support;
