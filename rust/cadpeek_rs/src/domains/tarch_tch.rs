@@ -217,9 +217,10 @@ fn finite_pt(pt: [f64; 3]) -> bool {
     is_valid_coord(pt[0]) && is_valid_coord(pt[1]) && is_valid_coord(pt[2])
 }
 
-fn is_content_string(value: &str) -> bool {
+fn is_content_string(value: &str, key_0c13: Option<u32>) -> bool {
     value.len() > 1
         && !is_ciphertext(value)
+        && !key_0c13.is_some_and(|k| is_ciphertext_0c13_keyed(value, k))
         && !value.starts_with("TDBXDATAMAP")
         && !value.starts_with("T20")
         && !value.starts_with('{')
@@ -488,18 +489,43 @@ fn read_inline_raw_position(payload: &[u8], offset: i64) -> Option<[f64; 3]> {
     finite_pt(pt).then_some(pt)
 }
 
-fn find_usage_text(reader: &mut TchBitReader<'_>, limit: usize) -> Option<String> {
+fn find_usage_text(
+    reader: &mut TchBitReader<'_>,
+    limit: usize,
+    key_0c13: Option<u32>,
+) -> Option<String> {
     for _ in 0..limit {
         let value = reader.read_utf16_string_strict()?;
-        if !is_content_string(&value) {
+        if !is_content_string(&value, key_0c13) {
             continue;
         }
         let following = reader.read_utf16_string_strict()?;
-        return Some(if is_content_string(&following) {
+        return Some(if is_content_string(&following, key_0c13) {
             following
         } else {
             value
         });
+    }
+    None
+}
+
+/// For `0x0c13` opening variants whose stream starts with a property block,
+/// scan for usage text only after `BLOCK_END_MARKER` so property labels are
+/// never mistaken for visible door/window tags.
+fn find_opening_usage_after_block_end(
+    payload: &[u8],
+    stream_offset: i64,
+    key_0c13: u32,
+) -> Option<String> {
+    let mut reader = TchBitReader::new(payload, stream_offset);
+    for _ in 0..512 {
+        if reader.position >= reader.length_bits() - 16 {
+            return None;
+        }
+        let value = reader.read_utf16_string_strict()?;
+        if value == BLOCK_END_MARKER {
+            return find_usage_text(&mut reader, OPENING_SKIPPED_STRINGS, Some(key_0c13));
+        }
     }
     None
 }
@@ -583,30 +609,31 @@ fn read_tch_opening_0c13(
     key: (u32, u8),
 ) -> Option<TchOpening> {
     let hdr34 = TchBitReader::new(payload, payload_start).read_bits(34)?;
-    let mut r_usage = TchBitReader::new(payload, stream_offset);
-    let usage = find_usage_text(&mut r_usage, OPENING_SKIPPED_STRINGS);
     let [position, _] =
         find_0c13_bd3_exact::<2>(payload, payload_start, stream_offset, 0x0613, None)?;
-    let mut r = match hdr34 {
+    let (mut r, usage) = match hdr34 {
         T20_0C13_OPENING_HDR34 => {
+            let mut r_usage = TchBitReader::new(payload, stream_offset);
+            let usage = find_usage_text(&mut r_usage, OPENING_SKIPPED_STRINGS, Some(key.0));
             let mut r = TchBitReader::new(payload, stream_offset);
             for _ in 0..=OPENING_SKIPPED_STRINGS {
                 if !skip_string(&mut r) {
                     return None;
                 }
             }
-            r
+            (r, usage)
         }
         T20_0C13_OPENING_PLAIN_HDR34
         | T20_0C13_OPENING_E0613_HDR34
         | T20_0C13_OPENING_D0172_HDR34 => {
             let mut r = skip_property_block(payload, stream_offset, 0)?;
+            let usage = find_opening_usage_after_block_end(payload, stream_offset, key.0);
             for _ in 0..2 {
                 if !skip_string(&mut r) {
                     return None;
                 }
             }
-            r
+            (r, usage)
         }
         _ => return None,
     };
@@ -637,7 +664,7 @@ pub fn read_tch_opening(
         return read_tch_opening_0c13(payload, stream_offset, payload_start, key);
     }
     let mut r_usage = TchBitReader::new(payload, stream_offset);
-    let usage = find_usage_text(&mut r_usage, OPENING_SKIPPED_STRINGS);
+    let usage = find_usage_text(&mut r_usage, OPENING_SKIPPED_STRINGS, None);
     let mut r = TchBitReader::new(payload, stream_offset);
     for _ in 0..OPENING_SKIPPED_STRINGS {
         if !skip_string(&mut r) {
@@ -2765,5 +2792,32 @@ mod tests {
         assert_eq!(dec.properties.get("cols").and_then(|v| v.as_deref()), Some("2"));
         assert!(!dec.detail_polylines.is_empty());
         assert_eq!(dec.extra_texts.len(), 4);
+    }
+
+    #[test]
+    fn opening_usage_rejects_keyed_0c13_ciphertext_and_property_labels() {
+        let key_f3: u32 = 0x00f3;
+        let cipher_100 = "õóôĊôĊôĊôĉôĉôćôĉôĉôĉ";
+        assert!(!is_content_string(cipher_100, Some(key_f3)));
+        assert!(is_content_string("MC2924", Some(key_f3)));
+        assert!(is_content_string("普通门", Some(key_f3)));
+
+        let mut bw = BW(Vec::new());
+        bw.push_utf16("PropertyLabel");
+        bw.push_utf16(BLOCK_END_MARKER);
+        bw.push_utf16("{2143F26C-50DE-40D1-8DC1-33A8F24F5E74}");
+        bw.push_utf16(cipher_100);
+        bw.push_utf16("MC2924");
+        bw.push_utf16(cipher_100);
+        let raw = bw.into_bytes();
+        assert_eq!(
+            find_opening_usage_after_block_end(&raw, 0, key_f3).as_deref(),
+            Some("MC2924")
+        );
+
+        let mut no_end = BW(Vec::new());
+        no_end.push_utf16("PropertyLabel");
+        no_end.push_utf16(cipher_100);
+        assert_eq!(find_opening_usage_after_block_end(&no_end.into_bytes(), 0, key_f3), None);
     }
 }

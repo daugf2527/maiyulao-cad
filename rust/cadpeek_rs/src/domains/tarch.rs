@@ -1763,8 +1763,21 @@ fn resolve_label_height(
     doc_dim_scale: f64,
     is_paper_space: bool,
 ) -> f64 {
-    if let Some(h) = e.height.filter(|&v| finite_positive(v)) {
-        return h;
+    // Only annotation/text entities store text height in `e.height`.
+    // Physical elements (Wall, Opening, Column, Pipe, Equipment) store 3D
+    // extrusion/opening heights (e.g. 2100 mm door height), not font sizes.
+    let height_is_text = matches!(
+        e.kind,
+        TarchEntityKind::Text
+            | TarchEntityKind::Elevation
+            | TarchEntityKind::Dimension
+            | TarchEntityKind::Symbol
+            | TarchEntityKind::Axis
+    );
+    if height_is_text {
+        if let Some(h) = e.height.filter(|&v| finite_positive(v)) {
+            return h;
+        }
     }
     if is_paper_space && e.object_scale_source.as_deref() == Some("inline_object_scale") {
         return 2.5;
@@ -3738,6 +3751,55 @@ mod enabler_tests {
         };
         let rec2 = reg.decode_entity(&bad_ver);
         assert_eq!(rec2.enabler_id.as_deref(), Some("enabler-tarch"));
+    }
+
+    #[test]
+    fn resolve_label_height_ignores_physical_3d_height_on_openings_and_walls() {
+        let mut opening = empty_decoded_for_test("TCH_OPENING", TarchEntityKind::Opening);
+        opening.height = Some(2100.0);
+        opening.object_scale = Some(100.0);
+        assert!((resolve_label_height(&opening, 100.0, false) - 250.0).abs() < 1e-6);
+
+        let mut wall = empty_decoded_for_test("TCH_WALL", TarchEntityKind::Wall);
+        wall.height = Some(3000.0);
+        assert!((resolve_label_height(&wall, 50.0, false) - 125.0).abs() < 1e-6);
+
+        let mut text = empty_decoded_for_test("TCH_TEXT", TarchEntityKind::Text);
+        text.height = Some(350.0);
+        assert!((resolve_label_height(&text, 100.0, false) - 350.0).abs() < 1e-6);
+    }
+
+    fn empty_decoded_for_test(dxf_class: &str, kind: TarchEntityKind) -> TarchDecodedEntity {
+        TarchDecodedEntity {
+            handle: String::new(),
+            dxf_class: dxf_class.to_string(),
+            kind,
+            layer: String::new(),
+            has_proxy_graphics: false,
+            start: None,
+            end: None,
+            center: None,
+            width: None,
+            height: None,
+            thickness: None,
+            rotation_deg: None,
+            label: None,
+            points: Vec::new(),
+            direction_rad: None,
+            dimline_offset: None,
+            measurements: Vec::new(),
+            measurement_labels: Vec::new(),
+            dimline_offset_unavailable_reason: None,
+            dimension_run_unavailable_reason: None,
+            detail_polylines: Vec::new(),
+            extra_texts: Vec::new(),
+            object_scale: None,
+            object_scale_source: None,
+            text_items: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
+            decoded_from: "test",
+            experimental_heuristic: false,
+        }
     }
 }
 
