@@ -531,3 +531,63 @@ fn diff_reports_a_small_turn_or_scale_change_of_a_block_reference() {
     assert_eq!(diff(&wider, &[]), 1);
     assert_eq!(diff(&wider, &["--tol", "0.1"]), 1);
 }
+
+/// A line, and a reference to a block with another line. `dashed` is how the drawing spells the
+/// name of its linetype.
+fn styled_drawing(dir: &Path, name: &str, dashed: &str, line: Value, in_block: Value) -> PathBuf {
+    let styled = |mut entity: Value, own: Value| {
+        entity.as_object_mut().unwrap().extend(own.as_object().unwrap().clone());
+        entity
+    };
+    let long = json!({"type": "line", "layer": "0", "from": [0, 0], "to": [100, 0]});
+    let short = json!({"type": "line", "layer": "0", "from": [0, 0], "to": [20, 0]});
+    let drawing = json!({
+        "units": "mm",
+        "linetypes": [{"name": dashed, "pattern": [12.7, -6.35]}],
+        "blocks": [{"name": "MARK", "entities": [styled(short, in_block)]}],
+        "entities": [
+            styled(long, line),
+            {"type": "insert", "layer": "0", "block": "MARK", "at": [0, 50]}
+        ]
+    });
+    let (spec, out) = (dir.join(format!("{name}.json")), dir.join(format!("{name}.dxf")));
+    std::fs::write(&spec, drawing.to_string()).unwrap();
+    run_json(&["annotate", "--create", path_str(&spec), "-o", path_str(&out), "--json"]);
+    out
+}
+
+/// Linetype and lineweight count like the color: as stored on the object, at the top level and
+/// inside a block. No linetype means ByLayer, and the case of a name does not matter.
+#[test]
+fn diff_reports_linetype_and_lineweight() {
+    let tmp = hermetic_tempdir();
+    let dir = tmp.path();
+    let changes = |old: &Path, new: &Path| {
+        let v = diff_json(old, new);
+        let changes = v["changes"].as_array().unwrap_or_else(|| panic!("changes missing: {v}"));
+        let text = |c: &Value, key: &str| c[key].as_str().expect(key).to_owned();
+        let found = changes.iter().map(|c| ["status", "entity_type", "detail"].map(|k| text(c, k)));
+        found.collect::<Vec<_>>()
+    };
+    let plain = styled_drawing(dir, "plain", "DASHED", json!({}), json!({}));
+    let by_layer = json!({"linetype": "ByLayer", "lineweight": "ByLayer"});
+    let same = styled_drawing(dir, "same", "DASHED", by_layer.clone(), by_layer);
+    assert!(changes(&plain, &same).is_empty());
+
+    let own = |linetype: &str| json!({"linetype": linetype, "lineweight": 50});
+    let upper = styled_drawing(dir, "upper", "DASHED", own("DASHED"), own("DASHED"));
+    let mixed = styled_drawing(dir, "mixed", "Dashed", own("Dashed"), own("Dashed"));
+    assert!(changes(&upper, &mixed).is_empty());
+
+    for (field, value) in [("linetype", json!("DASHED")), ("lineweight", json!(50))] {
+        let own = json!({field: value});
+        let line = styled_drawing(dir, field, "DASHED", own.clone(), json!({}));
+        let detail = format!("{field} changed");
+        assert_eq!(changes(&plain, &line), [["modified", "LINE", detail.as_str()]]);
+
+        let block = styled_drawing(dir, &format!("{field}-block"), "DASHED", json!({}), own);
+        let found = changes(&plain, &block);
+        assert_eq!(found.len(), 1, "{field}: {found:?}");
+        assert_eq!(found[0][..2], ["modified", "INSERT"], "{field}: {found:?}");
+    }
+}
