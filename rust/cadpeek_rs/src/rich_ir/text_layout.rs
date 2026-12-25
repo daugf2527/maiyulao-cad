@@ -248,6 +248,7 @@ pub(crate) fn collect_linked_mtext_column_widths(doc: &CadDocument) -> HashMap<H
     out
 }
 
+#[cfg(test)]
 pub(crate) fn layout<'a>(
     m: &MText,
     doc: &'a MTextDocument,
