@@ -71,7 +71,7 @@ Thresholds are mirrored in `rust/cadpeek_rs/clippy.toml` and enforced by P2 CI r
   python3 scripts/ci/verify_architecture_gates.py --phase p2
   python3 scripts/ci/sync_versions.py --check
   ```
-- **5-Platform GitHub Actions Verification**: Push your feature branch and open a PR to execute the full Linux / Windows / macOS (`arm64` + `x86_64`) / Python+PyO3 / npm CI matrix and the `<= 36.0 MiB` stripped release binary cap (matching `scripts/ci/verify_architecture_gates.py` and `.github/workflows/ci.yml`).
+- **5-Platform GitHub Actions Verification**: Push your feature branch and open a PR to execute the full Linux / Windows / macOS (`arm64` + `x86_64`) / Python+PyO3 / npm CI matrix and the `<= 50.0 MiB` stripped release binary cap (matching `scripts/ci/verify_architecture_gates.py` and `.github/workflows/ci.yml`).
 - **Zero Unapproved Gate Exemptions**: Never widen a ratchet ceiling or add a new allowlist entry in `scripts/ci/verify_architecture_gates.py` without explicit maintainer approval and a linked tracking issue.
 
 ---
