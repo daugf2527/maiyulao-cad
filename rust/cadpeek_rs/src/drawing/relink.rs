@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 pub(super) mod endpoints;
 mod adjust;
 mod curves;
+mod frozen;
 mod rebind;
 mod merge;
 mod repair;
@@ -35,6 +36,7 @@ pub(super) struct Links {
     // A reconnect in a later step cannot relax validation of a partition.
     nearest: BTreeSet<Handle>,
     stationary: BTreeSet<(Handle, Handle)>,
+    chains: BTreeSet<Handle>,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +91,7 @@ impl Links {
         self.dimensions.extend(step.dimensions);
         self.nearest.extend(step.nearest);
         self.stationary.extend(step.stationary);
+        self.chains.extend(step.chains);
     }
 
     pub(super) fn retain_live_lines(&mut self, deleted: &HashSet<Handle>) {
@@ -99,6 +102,7 @@ impl Links {
 
     fn index(&self, doc: &CadDocument) -> Result<AssociativeHatchIndex, CadError> {
         let mut snaps: HashSet<_> = self.stationary.iter().copied().collect();
+        frozen::add_snaps(doc, &self.chains, &mut snaps).map_err(CadError::invalid_args)?;
         for &id in &self.dimensions {
             endpoints::validate_snaps(doc, id, self.nearest.contains(&id))
                 .map_err(CadError::invalid_args)?;
@@ -151,6 +155,17 @@ impl Links {
                         return Err("duplicate support reactor".into());
                     }
                     if let Some(d) = dim_links::data(doc, r) {
+                        if d.references.iter().any(|slot| slot.len() > 1)
+                            && dim_links::references(doc, r, h)
+                        {
+                            if self.dimensions.contains(&r)
+                                || d.references.iter().flatten().flat_map(dim_links::supports)
+                                    .any(|source| moving.contains(&source))
+                            {
+                                return Err("cannot move a chained DIMASSOC source".into());
+                            }
+                            self.chains.insert(r);
+                        }
                         if !self.dimensions.contains(&r)
                             && !dim_links::references(doc, r, h)
                             && !d.references.iter().flatten().flat_map(dim_links::supports)
@@ -218,6 +233,7 @@ impl Links {
             dimensions: BTreeSet::new(),
             nearest: BTreeSet::new(),
             stationary: BTreeSet::new(),
+            chains: BTreeSet::new(),
         };
         for &h in inputs {
             let c = doc.get_entity(h).ok_or("missing support")?.common();
@@ -265,6 +281,7 @@ impl Links {
     ) -> Result<(), CadError> {
         let bad = || CadError::lossy_write_refused("support partition changed on readback");
         self.verify_stationary(original, work, read)?;
+        frozen::verify(self, original, work, read)?;
         if let Some(regions) = self.merged {
             regions.verify(original, read, &self.lines)?;
         }

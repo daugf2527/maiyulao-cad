@@ -1,4 +1,6 @@
 use super::*;
+#[path = "frozen.rs"]
+mod frozen;
 use acadrust::{
     entities::{
         hatch::{BoundaryEdge, BoundaryPath, LineEdge},
