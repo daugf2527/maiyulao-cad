@@ -4,9 +4,33 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
-- **Own Color, Linetype and Lineweight in `query` (`#452`)**: `query --include-properties` (MCP / Python / `cad_eval` `include_properties`) adds `own` to each entity or INSERT row with the values stored on the object: `"ByLayer"`, `"ByBlock"`, an ACI number, hundredths of a millimetre, as `annotate --edit` takes them, or an RGB color `[r, g, b]`, which it does not write. A color book color also has its `color_name`. It adds `drawing_properties` with the linetype names and `$LWDISPLAY`. The default output is unchanged.
-- **Hatch Pattern Scale (`#541`)**: `pattern_scale` now scales the lines of a new hatch once. Scale 10 placed them 10 times too far apart. Custom `pattern_lines` also had `pattern_angle` applied twice.
-- **PDF of Every Sheet**: `render --layout all` leaves out an unused sheet that only has its own viewport. It stopped the whole PDF with `EMPTY_DRAWING`. The new `skipped_layouts` names every sheet that was left out because it has no visible content.
+## [12.4.0] - 2026-12-25
+
+**天正 `AC1027` / `0x0c13` 全系解码与坐标校验、本地 Web UI 扩展至标注/填充/椭圆/引线/拖拽修剪、PDF/SVG/瓦片/渲染导出增强、`query`/`diff`/编译器/`decompile`/编辑保真修复、拓扑与性能加固、Release 体积门禁升至 `50 MiB` · Tianzheng `AC1027`/`0x0c13` Decoding & Coordinate Validation, Local Web UI Drafting Tools, PDF/SVG/Tile Export Fixes, `query`/`diff`/Compiler/`decompile`/Edit Fidelity Fixes, Topology & Performance Hardening, `50 MiB` Release Size Gate**
+
+### Local Web UI (`#543`)
+- **Drafting & Trimming Tools (`#543`)**: Added dimensions (`DIM`/`DLI`/`DAL`/`DRA`/`DDI`/`DAN`), solid/pattern hatch, ellipse, leader, justify for new text, property overrides for new objects, block attribute text editing, and drag/fence trimming and extending (source-run `web/`, `"private": true`). Removed the temporary `Math.sqrt(scale)` hatch-scale workaround after `#546` landed.
+
+### Tianzheng (`AC1015` / `AC1018` / `AC1021` / `AC1027` / `T20 0x0c13`) Decoding (`#570`, `#574`, `#575`, `#577`, `#579`–`#582`, `#584`–`#586`, `#588`–`#589`, `#591`–`#592`, `#597`, `#599`, `#602`–`#606`, `#608`)
+- **Modern `T20 0x0c13` & `TDBXDATAMAP`**: Added 34-key `0x0c13` cipher table and `B57091A6` cipher decoding (`#584`, `#588`), decoded 6 `TDBXDATAMAP` classes (`#589`), normalized `^L`/`^C` caret codes and 5 exact `0x0c13` classes (`#591`), full `TCH_SHEET` table grids/merges/cells (`#599`), `TCH_DIMENSION2` runs/scales/offsets/segments (`#604`), `TCH_MULTILEADER` landing bar and dual-line labels (`#605`), `TCH_HVACDIMENSION` S1 label/height/rotation (`#606`), and `TCH_RECT`/`TCH_ARROW`/`TCH_AXIS_LABEL` (`#608`). Prioritized `0x0c13` decoders with `0x304e0413` elevation and unified `TCH_SHEET` style mask (`#603`), enforced exact `0xaaa` tail before `TCH_MULTILEADER` RD2 form (`#597`), and rejected keyed `0x0c13` ciphertext and 3D element heights on opening labels (`#602`).
+- **`AC1027` & Legacy `AC1015`/`AC1018`/`AC1021`**: Completed `AC1027` decoders across `tag06` MEP/multileader/equipment/rectstair (`#575`), wall variants `0x25`–`0x27`/split openings/`tag07` rupture (`#579`), split-string geometry for 7 annot/text classes (`#580`), `TCH_DIMENSION2` chains across tags `0x05`–`0x07` (`#581`), `TCH_HVACDIMENSION` (`#582`), `TCH_RECT` (`#585`), `TCH_FLOORPIPE` (`#586`), and `AC1021` `TCH_PIPE` DN label (`#592`). Completed legacy `AC1015`/`AC1018`/`AC1021` decoders and end-to-end outline wiring (`#577`), T20 coordinate validation and decoupled enabler ablation (`#570`), and full per-class decode counts without false ODA fallback (`#574`).
+
+### Query, Diff, Measure & Render (`#519`, `#534`, `#535`, `#537`, `#571`–`#573`, `#583`, `#593`, `#600`, `#609`, `#611`)
+- **Own Properties & RGB/ACI (`#519`, `#583`)**: `query --include-properties` reports entity/INSERT `own` color/linetype/lineweight plus `drawing_properties` (`#452` / `#519`); RGB colors and their nearest ACI are now reported (`#491` / `#583`).
+- **`diff` & `measure`/`audit` (`#535`, `#537`, `#593`)**: `diff` now reports linetype/lineweight changes (`#593`) and small turns/scale changes on block references (`#537`); `measure`/`audit` exclude text occluded by `WIPEOUT` from loop labels (`#535`).
+- **PDF, SVG, Tiles & Text Layout (`#534`, `#571`–`#573`, `#600`, `#609`, `#611`)**: `render --layout all` to PDF skips empty sheets and reports them in `skipped_layouts` (`#611`). Multi-column and linked `MTEXT` now use column width (`#600`), and `CustomTextSpan` wraps via `rich_ir` font metrics (`#609`). Forwarded `--shx-dir` to PDF/SVG, embedded SVG rasters, and aliased PDF Page 1 (`#573`); honored `--format pdf` on split-frame export and enforced `cad_eval` `timeout_ms` (`#572`); conserved tile `cad_bbox`, calibrated DXF read factor, and preferred `PATH` over stale `localDev` in npm (`#571`); emitted separate GeoJSON polygons for disjoint hatch regions (`#534`).
+
+### Compiler, `decompile()`, Edit & Annotate (`#531`–`#533`, `#546`, `#551`, `#555`–`#558`, `#590`, `#619`)
+- **Hatch & Decompile Fidelity (`#546`, `#551`, `#556`, `#558`, `#590`, `#619`)**: Fixed double-applied hatch pattern scale/angle (`#541` / `#546`), drew hatches with separate areas again (`#549` / `#590`), preserved non-zero `base_point` of referenced blocks (`#614` / `#619`), reported unsupported members inside referenced blocks (`#551`), applied render options passed by scripts (`#556`), and rendered `ConstructionIR` with parameters modified via `ir.param` (`#558`).
+- **Validation & Safety Guards (`#531`–`#533`, `#555`, `#557`)**: Refused edits when the drawing changed after `cad.open` (`#531`), refused non-drawing output paths in `annotate` (`#532`), judged overridden dimensions by displayed value (`#533`), refused overlay notes for paper layouts (`#555`), and refused `ssget` modes requiring an interactive editor (`#557`).
+
+### Performance, Architecture & CI (`#536`, `#560`, `#561`, `#567`, `#568`, `#594`, `#595`, `#624`)
+- **Topology & Performance (`#560`, `#561`, `#568`, `#594`, `#595`)**: Eliminated endpoint clustering/noding stalls on dense drawings (`#568`), switched local-frame difference overlay to `i32` engine to prevent `i64` snap hangs (`#595`), made `scene_ir` text-center index lazy (`#267` / `#561`), returned early from `cross_check_schedule` when empty (`#594`), and stabilized viewport build timing tests (`#560`).
+- **Lexers, Installer & CI Gate (`#536`, `#567`, `#624`)**: Replaced MCAD annotation regexes with lexers (`#279` / `#567`), added absolute folder to `PATH` on Windows installer (`#536`), and raised the release binary-size gate from `36.0 MiB` to `50.0 MiB` (`#624`).
+
+### Docs
+- Replaced README logo with the official Web UI logo (`47801841`, `df75ad43`).
+
 
 ## [12.3.0] - 2026-12-24
 
