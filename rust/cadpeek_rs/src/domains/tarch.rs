@@ -1871,6 +1871,8 @@ fn push_dimension_chain_renderable(
                 align_y: 0.0,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             });
         }
     }
@@ -1964,6 +1966,8 @@ fn push_norththumb_renderable(
             align_y: 0.5,
             wrap_width: None,
             box_height: None,
+            line_step: None,
+            width_factor: None,
         });
     }
     true
@@ -2133,7 +2137,7 @@ fn push_label_texts(
     let Some(label) = e.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    if cls == "TCH_SHEET"
+    if matches!(cls, "TCH_SHEET" | "TCH_MTEXT")
         && !e.extra_texts.is_empty()
         && e.extra_texts.iter().any(|t| t.text.trim() == label)
     {
@@ -2171,6 +2175,8 @@ fn push_label_texts(
                 align_y,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             });
         }
         return;
@@ -2215,6 +2221,8 @@ fn push_label_texts(
             align_y,
             wrap_width: None,
             box_height: None,
+            line_step: None,
+            width_factor: None,
         });
     }
 }
@@ -3567,6 +3575,8 @@ mod renderable_tests {
                 align_y: 0.5,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             },
             CustomTextSpan {
                 text: "M1021".to_string(),
@@ -3577,6 +3587,8 @@ mod renderable_tests {
                 align_y: 0.5,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             },
         ];
 

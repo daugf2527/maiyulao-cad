@@ -834,6 +834,8 @@ fn push_sheet_cell_text(
         align_y: 0.5,
         wrap_width: Some(usable_w),
         box_height: (cell_h > 0.0).then_some(cell_h),
+        line_step: None,
+        width_factor: None,
     });
 }
 
@@ -860,6 +862,8 @@ pub(super) fn build_sheet_extra_texts(grid: &SheetGrid, spec: &SheetTextSpec<'_>
                 align_y: 0.5,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             });
         }
     }

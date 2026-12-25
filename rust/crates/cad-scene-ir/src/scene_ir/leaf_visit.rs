@@ -1369,6 +1369,8 @@ fn fallback_decoded_renderable(
                 align_y: 0.0,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             });
         }
         if dec.points.len() >= 2 {
@@ -1419,6 +1421,8 @@ fn fallback_decoded_renderable(
                 align_y: -0.2,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             });
         }
         return out;
@@ -1621,6 +1625,8 @@ mod tests {
                 align_y: 0.0,
                 wrap_width: None,
                 box_height: None,
+                line_step: None,
+                width_factor: None,
             }],
         };
 
