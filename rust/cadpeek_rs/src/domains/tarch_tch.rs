@@ -73,6 +73,9 @@ const T20_0C13_AXIS_MARKER8: u64 = 0x13;
 const MAX_ARROW_POINTS: usize = 32;
 const MAX_AXIS_BUBBLES: usize = 128;
 const MAX_POST_STRINGS: usize = 512;
+const T20_0C13_HVACDIM_HDR34: u64 = 0x304e_4210;
+const T20_0C13_HVACDIM_PT34_MARKER: u64 = 0x0540_0000;
+const T20_0C13_HVACDIM_REAL_TAG10: u64 = 0x105;
 const T20_0C13_HVACDUCT_TAIL30: u64 = 0x1031_3aaa;
 /// Exact 12-bit encoding of two zero `BD3(0, 0, 0)` anchors (`6 x 0b10`) closing a `TCH_MULTILEADER`.
 const T20_0C13_MLEADER_ZERO_BD3_TAIL12: u64 = 0xaaa;
@@ -1331,6 +1334,114 @@ pub fn decode_entity(
     decode_entity_with_stream(dxf_name, raw, payload_start, stream)
 }
 
+fn find_0c13_block_prop_value(raw: &[u8], stream: (i64, i64), key_name: &str) -> Option<String> {
+    let mut r = TchBitReader::new(raw, stream.0);
+    let mut in_block = false;
+    for _ in 0..MAX_PROPERTY_ENTRIES {
+        if r.position >= stream.1 {
+            return None;
+        }
+        let tok = r.read_utf16_string_strict()?;
+        if tok == "TDBXDATAMAP_BLOCK_BEGIN_" {
+            in_block = true;
+            continue;
+        }
+        if tok == BLOCK_END_MARKER {
+            return None;
+        }
+        if in_block && tok == key_name && r.position < stream.1 {
+            return r.read_utf16_string_strict();
+        }
+    }
+    None
+}
+
+fn decode_0c13_hvacdim(
+    dxf_name: &str,
+    raw: &[u8],
+    stream: (i64, i64),
+    ps: i64,
+    key: (u32, u8),
+) -> Option<TarchDecodedEntity> {
+    use crate::protocol::{upright_rotation_rad, CustomTextSpan};
+    let stream_start = stream.0;
+    if TchBitReader::new(raw, ps).read_bits(34)? != T20_0C13_HVACDIM_HDR34 {
+        return None;
+    }
+    let mut pts = Vec::with_capacity(2);
+    let mut after_p1 = 0i64;
+    let mut pos = ps.checked_add(34)?;
+    let limit = stream_start.checked_sub(40)?;
+    while pos <= limit && pts.len() < 2 {
+        if TchBitReader::new(raw, pos).read_bits(34) == Some(T20_0C13_HVACDIM_PT34_MARKER) {
+            let mut r = TchBitReader::new(raw, pos + 34);
+            if let (Some((x, _)), Some((y, _)), Some((z, _))) = (
+                r.read_bit_double_strict(),
+                r.read_bit_double_strict(),
+                r.read_bit_double_strict(),
+            ) {
+                if r.position <= stream_start && finite_pt([x, y, z]) {
+                    pts.push([x, y]);
+                    after_p1 = r.position;
+                    pos = r.position;
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut r = TchBitReader::new(raw, after_p1);
+    if r.read_bits(10)? != T20_0C13_HVACDIM_REAL_TAG10 {
+        return None;
+    }
+    let (ht_paper, _) = r.read_bit_double_strict()?;
+    if r.read_bits(10)? != T20_0C13_HVACDIM_REAL_TAG10 {
+        return None;
+    }
+    let (rot_rad, _) = r.read_bit_double_strict()?;
+    if r.position > stream_start || !finite_pos(ht_paper) || !rot_rad.is_finite() {
+        return None;
+    }
+    let mut sr = TchBitReader::new(raw, stream_start);
+    let _guid = (sr.position < stream.1).then(|| sr.read_utf16_string_strict())??;
+    let scale_raw = (sr.position < stream.1).then(|| sr.read_utf16_string_strict())??;
+    let scale = parse_0c13_number_keyed(&scale_raw, key).filter(|v| finite_pos(*v))?;
+    let height = ht_paper * scale;
+    if !finite_pos(height) {
+        return None;
+    }
+    let props = read_stream_properties(raw, stream_start);
+    let label_raw = find_0c13_block_prop_value(raw, stream, "S1")
+        .or_else(|| props.get("S1").and_then(|v| v.clone()))
+        .unwrap_or_default();
+    let clean = normalize_tarch_label_text(label_raw.trim_end_matches('|')).trim().to_string();
+    let [p0, p1] = [pts[0], pts[1]];
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Dimension, "tch_0c13_hvacdim");
+    dec.start = Some(p0);
+    dec.end = Some(p1);
+    dec.center = Some(p0);
+    dec.rotation_deg = Some(rot_rad.to_degrees());
+    dec.height = Some(height);
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("stream_object_scale".to_string());
+    dec.properties = props;
+    if !clean.is_empty() {
+        dec.text_items.push(clean.clone());
+        dec.extra_texts.push(CustomTextSpan {
+            text: clean,
+            anchor: p0,
+            height,
+            rotation_rad: upright_rotation_rad(rot_rad),
+            align_x: 0.5,
+            align_y: 0.5,
+        });
+    }
+    Some(dec)
+}
+
 fn decode_0c13_rupture(
     dxf_name: &str,
     raw: &[u8],
@@ -2490,6 +2601,7 @@ fn decode_0c13_ext_class(
             Some(dec)
         }
         "TCH_DBHVACDUCT" => decode_0c13_hvacduct(dxf_name, raw, stream_start, ps),
+        "TCH_HVACDIMENSION" => decode_0c13_hvacdim(dxf_name, raw, stream, ps, key),
         "TCH_DIMENSION2" => decode_0c13_dimension2(dxf_name, raw, stream, ps, key),
         "TCH_MULTILEADER" => decode_0c13_multileader(dxf_name, raw, stream, ps, key),
         "TCH_RECT" => decode_0c13_rect(dxf_name, raw, stream, ps, key),
@@ -2731,6 +2843,7 @@ pub fn decode_entity_with_stream(
         "TCH_RUPTURE"
         | "TCH_SHEET"
         | "TCH_DBHVACDUCT"
+        | "TCH_HVACDIMENSION"
         | "TCH_DIMENSION2"
         | "TCH_MULTILEADER"
         | "TCH_RECT"
@@ -4000,5 +4113,73 @@ mod tests {
         assert_eq!(single.extra_texts[0].text, "12");
         assert!((single.extra_texts[0].anchor[1] - (85_819_680.13913627 - 400.0)).abs() < 1e-4);
         assert_eq!(crate::domains::tarch::renderable(&single, 100.0, false).strokes.len(), 1);
+    }
+
+    #[test]
+    fn t20_0c13_hvacdim_decodes_s1_height_and_rotation_and_rejects_bad_tags() {
+        let enc_0c13 = |s: &str| -> String {
+            let bytes = s.as_bytes();
+            let mut full = Vec::with_capacity(bytes.len() + 2);
+            full.extend_from_slice(b"12");
+            full.push(bytes[0]);
+            full.push(b'7');
+            full.extend_from_slice(&bytes[1..]);
+            let mut out = String::with_capacity(full.len() * 2);
+            for b in full {
+                out.push(char::from_u32(u32::from(b / 26) + 0xda).expect("hi"));
+                out.push(char::from_u32(u32::from(b % 26) + 0xda).expect("lo"));
+            }
+            out
+        };
+        let build = |hdr34: u64, tag: u64, rot: f64, s1: &str| {
+            let mut bw = BW(Vec::new());
+            bw.push_bits(hdr34, 34);
+            for pt in [
+                [6_492_440.81_f64, -336_844.56, 0.0],
+                [6_492_815.81, -336_844.56, 0.0],
+            ] {
+                bw.push_bits(T20_0C13_HVACDIM_PT34_MARKER, 34);
+                for v in pt {
+                    bw.push_bd(v);
+                }
+            }
+            bw.push_bits(T20_0C13_HVACDIM_REAL_TAG10, 10);
+            bw.push_bd(3.5);
+            bw.push_bits(tag, 10);
+            bw.push_bd(rot);
+            let ss = bw.0.len() as i64;
+            bw.push_utf16(T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13("100.0"));
+            bw.push_utf16(&enc_0c13("0.0"));
+            bw.push_utf16(&enc_0c13("0"));
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            bw.push_utf16("S1");
+            bw.push_utf16(s1);
+            bw.push_utf16(BLOCK_END_MARKER);
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+
+        let (raw, ss, end) = build(
+            T20_0C13_HVACDIM_HDR34,
+            T20_0C13_HVACDIM_REAL_TAG10,
+            3.0 * std::f64::consts::FRAC_PI_2,
+            "PF 200×120|||",
+        );
+        let dec = decode_entity_with_stream("TCH_HVACDIMENSION", &raw, Some(0), Some((ss, end)))
+            .expect("0c13 hvacdim");
+        assert_eq!(dec.decoded_from, "tch_0c13_hvacdim");
+        assert_eq!(dec.label, None);
+        assert_eq!(dec.text_items, vec!["PF 200×120"]);
+        assert_eq!(dec.center, Some([6_492_440.81, -336_844.56]));
+        assert_eq!(dec.height, Some(350.0));
+        assert_eq!(dec.extra_texts.len(), 1);
+        assert!((dec.extra_texts[0].rotation_rad - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+
+        let (bad_hdr, bss, bend) = build(T20_0C13_HVACDIM_HDR34 ^ 1, T20_0C13_HVACDIM_REAL_TAG10, 0.0, "X|||");
+        assert!(decode_entity_with_stream("TCH_HVACDIMENSION", &bad_hdr, Some(0), Some((bss, bend))).is_none());
+
+        let (bad_tag, tss, tend) = build(T20_0C13_HVACDIM_HDR34, T20_0C13_HVACDIM_REAL_TAG10 ^ 1, 0.0, "X|||");
+        assert!(decode_entity_with_stream("TCH_HVACDIMENSION", &bad_tag, Some(0), Some((tss, tend))).is_none());
     }
 }
