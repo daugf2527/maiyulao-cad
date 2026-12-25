@@ -61,6 +61,16 @@ pub(super) fn fmt_color_opt(color: Option<u8>) -> String {
     }
 }
 
+/// Format an explicit lineweight suffix for JS option object literals. ByLayer and Default are
+/// what `d.*` writes when the option is left out.
+pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+    match weight {
+        acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
+        acadrust::types::LineWeight::ByBlock => ", lineweight: \"ByBlock\"".to_owned(),
+        acadrust::types::LineWeight::ByLayer | acadrust::types::LineWeight::Default => String::new(),
+    }
+}
+
 /// Attach an explicit ACI color field to a serialized entity JSON record when present.
 pub(super) fn apply_json_color(rec: &mut Value, color: Option<u8>) {
     if let Some(c) = color {
@@ -241,7 +251,7 @@ fn emit_curve_js(
     layer: &str,
     code: &mut String,
 ) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common()));
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
     let layer_opt = format!("{{ layer: {}{color_opt} }}", js_str(layer));
     match e {
         EntityType::Line(l) => {
@@ -407,7 +417,7 @@ fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
 }
 
 fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common()));
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
     match e {
         EntityType::Text(t) => {
             let (x, y) = crate::text_anchor_ocs(t);
@@ -703,7 +713,12 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
         }
         layers_json.push(entry);
         if include_code && safe != "0" && !ly.name.eq_ignore_ascii_case("0") {
-            let _ = writeln!(code, "d.layer({}, {{ color: {color} }});", js_str(&safe));
+            let weight = match ly.line_weight {
+                acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
+                _ => String::new(),
+            };
+            let plot = if ly.is_plottable { "" } else { ", plot: false" };
+            let _ = writeln!(code, "d.layer({}, {{ color: {color}{weight}{plot} }});", js_str(&safe));
         }
     }
     (layers_json, layer_map)
