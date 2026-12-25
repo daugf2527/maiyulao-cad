@@ -218,7 +218,7 @@ pub(crate) fn writeback_fidelity_report(
             continue;
         };
         if l.is_frozen() != saved.is_frozen()
-            || l.line_type != saved.line_type
+            || !conservation::same_linetype(&l.line_type, &saved.line_type)
             || l.line_weight != saved.line_weight
             || l.flags.frozen_in_new_viewport != saved.flags.frozen_in_new_viewport
             || l.is_off() != saved.is_off()

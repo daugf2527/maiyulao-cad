@@ -1,8 +1,8 @@
 //! Compare logical CAD fields across a DWG/DXF round trip. Storage caches,
 //! generated references and DWG-only flags cannot be compared byte-for-byte.
 use acadrust::entities::{
-    hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, MText, Spline,
-    TextHorizontalAlignment, TextVerticalAlignment,
+    hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, HorizontalAlignment, MText,
+    Spline, TextHorizontalAlignment, TextVerticalAlignment, VerticalAlignment,
 };
 use acadrust::{CadDocument, EntityType, Handle, Vector3};
 
@@ -179,15 +179,41 @@ pub(crate) fn same_review(a: &EntityType, b: &EntityType) -> bool {
     }
 }
 
-/// `acadrust::EntityCommon::has_linetype` treats `""` and `"ByLayer"` as the
-/// exact two representations of the default ByLayer linetype, omitting DXF
-/// group code 6 and writing DWG `linetype_flags = 0b00` for both.
-fn canonical_linetype(s: &str) -> &str {
-    if s == "ByLayer" {
-        ""
-    } else {
-        s
+/// Linetype names are case-insensitive: DXF files write `BYBLOCK` or `CONTINUOUS` where a DWG
+/// returns the name of the table record. An omitted name is the default `ByLayer`.
+pub(super) fn same_linetype(a: &str, b: &str) -> bool {
+    fn canonical(s: &str) -> &str {
+        if s.eq_ignore_ascii_case("ByLayer") {
+            ""
+        } else {
+            s
+        }
     }
+    canonical(a).eq_ignore_ascii_case(canonical(b))
+}
+
+/// The second alignment point of a text (DXF group 11) has a meaning only when the text is not
+/// aligned to the left of its baseline (group 72 or 73 is not 0). DXF files often repeat the
+/// insertion point there anyway; a DWG returns the point only where it is used.
+fn same_alignment_point(used: bool, a: Option<Vector3>, b: Option<Vector3>) -> bool {
+    match (a, b) {
+        (Some(p), Some(q)) => near(p, q),
+        (None, None) => true,
+        _ => !used,
+    }
+}
+
+/// The same for attributes, which keep an absent point as the origin.
+fn same_attribute_alignment(
+    horizontal: HorizontalAlignment,
+    vertical: VerticalAlignment,
+    a: Vector3,
+    b: Vector3,
+) -> bool {
+    let used =
+        horizontal != HorizontalAlignment::Left || vertical != VerticalAlignment::Baseline;
+    let point = |p: Vector3| (p != Vector3::ZERO).then_some(p);
+    same_alignment_point(used, point(a), point(b))
 }
 
 pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
@@ -199,7 +225,7 @@ pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
         && a.line_weight == b.line_weight
         && a.invisible == b.invisible
         && a.transparency == b.transparency
-        && canonical_linetype(&a.linetype) == canonical_linetype(&b.linetype)
+        && same_linetype(&a.linetype, &b.linetype)
         && close(a.linetype_scale, b.linetype_scale)
         && a.material_handle == b.material_handle
         && a.xdictionary_handle == b.xdictionary_handle
@@ -235,7 +261,12 @@ fn same_attribute(a: &AttributeEntity, b: &AttributeEntity) -> bool {
         && a.horizontal_alignment == b.horizontal_alignment
         && a.vertical_alignment == b.vertical_alignment
         && close(a.oblique_angle, b.oblique_angle)
-        && near(a.alignment_point, b.alignment_point)
+        && same_attribute_alignment(
+            a.horizontal_alignment,
+            a.vertical_alignment,
+            a.alignment_point,
+            b.alignment_point,
+        )
         && near(a.insertion_point, b.insertion_point)
         && near(a.normal, b.normal)
         && close(a.height, b.height)
@@ -279,7 +310,12 @@ pub(crate) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
                 && x.horizontal_alignment == y.horizontal_alignment
                 && x.vertical_alignment == y.vertical_alignment
                 && close(x.oblique_angle, y.oblique_angle)
-                && near(x.alignment_point, y.alignment_point)
+                && same_attribute_alignment(
+                    x.horizontal_alignment,
+                    x.vertical_alignment,
+                    x.alignment_point,
+                    y.alignment_point,
+                )
                 && near(x.insertion_point, y.insertion_point)
                 && near(x.normal, y.normal)
                 && close(x.height, y.height)
@@ -397,17 +433,12 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 })
         }
         (EntityType::Text(x), EntityType::Text(y)) => {
-            let default_align = x.horizontal_alignment == TextHorizontalAlignment::Left
-                && x.vertical_alignment == TextVerticalAlignment::Baseline;
+            let aligned = x.horizontal_alignment != TextHorizontalAlignment::Left
+                || x.vertical_alignment != TextVerticalAlignment::Baseline;
             same_review(a, b)
                 && x.horizontal_alignment == y.horizontal_alignment
                 && x.vertical_alignment == y.vertical_alignment
-                && match (x.alignment_point, y.alignment_point) {
-                    (Some(p), Some(q)) => near(p, q),
-                    (None, None) => true,
-                    (None, Some(_)) => default_align,
-                    (Some(_), None) => false,
-                }
+                && same_alignment_point(aligned, x.alignment_point, y.alignment_point)
                 && close(x.thickness, y.thickness)
                 && near(x.normal, y.normal)
                 && same_angle(x.rotation, y.rotation)
@@ -817,5 +848,61 @@ mod tests {
         assert!(!same_common(&a, &b));
         b.linetype = "Continuous".into();
         assert!(!same_common(&a, &b));
+    }
+
+    #[test]
+    fn linetype_names_are_compared_without_letter_case() {
+        for (a, b) in [("BYBLOCK", "ByBlock"), ("CONTINUOUS", "Continuous"), ("BYLAYER", "")] {
+            assert!(same_linetype(a, b) && same_linetype(b, a), "{a} {b}");
+        }
+        for (a, b) in [("BYBLOCK", "BYLAYER"), ("CONTINUOUS", ""), ("DASHED", "DASHED2")] {
+            assert!(!same_linetype(a, b) && !same_linetype(b, a), "{a} {b}");
+        }
+        let (mut doc, _) = baseline();
+        let mut layer = acadrust::tables::Layer::new("WALL");
+        layer.line_type = "CONTINUOUS".into();
+        doc.layers.add(layer).unwrap();
+        let mut actual = doc.clone();
+        actual.layers.get_mut("WALL").unwrap().line_type = "Continuous".into();
+        assert_eq!(writeback_differences(&doc, &actual), Vec::<String>::new());
+        actual.layers.get_mut("WALL").unwrap().line_type = "DASHED".into();
+        assert_eq!(writeback_differences(&doc, &actual), ["layer_props(1)"]);
+    }
+
+    /// Only a text that is not aligned to the left of its baseline uses the second alignment point.
+    #[test]
+    fn an_alignment_point_may_be_lost_only_where_it_is_unused() {
+        let (p, q) = (Vector3::new(5., 50., 0.), Vector3::new(5., 51., 0.));
+        let text = |horizontal, vertical, point| {
+            let mut t = Text::with_value("A", p);
+            t.horizontal_alignment = horizontal;
+            t.vertical_alignment = vertical;
+            t.alignment_point = point;
+            EntityType::Text(t)
+        };
+        let (left, right) = (TextHorizontalAlignment::Left, TextHorizontalAlignment::Right);
+        let (baseline, top) = (TextVerticalAlignment::Baseline, TextVerticalAlignment::Top);
+        for (h, v, used) in [(left, baseline, false), (right, baseline, true), (left, top, true)] {
+            let (with, without) = (text(h, v, Some(p)), text(h, v, None));
+            assert_eq!(same_payload(&with, &without), !used, "{h:?} {v:?}");
+            assert_eq!(same_payload(&without, &with), !used, "{h:?} {v:?}");
+            assert!(!same_payload(&with, &text(h, v, Some(q))), "{h:?} {v:?}");
+        }
+
+        let attribute = |horizontal, vertical, point| {
+            let mut a = AttributeEntity::new("TAG".into(), "1".into());
+            a.horizontal_alignment = horizontal;
+            a.vertical_alignment = vertical;
+            a.alignment_point = point;
+            a
+        };
+        let (left, right) = (HorizontalAlignment::Left, HorizontalAlignment::Right);
+        let (baseline, top) = (VerticalAlignment::Baseline, VerticalAlignment::Top);
+        for (h, v, used) in [(left, baseline, false), (right, baseline, true), (left, top, true)] {
+            let (with, without) = (attribute(h, v, p), attribute(h, v, Vector3::ZERO));
+            assert_eq!(same_attribute(&with, &without), !used, "{h:?} {v:?}");
+            assert_eq!(same_attribute(&without, &with), !used, "{h:?} {v:?}");
+            assert!(!same_attribute(&with, &attribute(h, v, q)), "{h:?} {v:?}");
+        }
     }
 }
