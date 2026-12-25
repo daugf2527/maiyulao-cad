@@ -251,6 +251,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         layers: None,
         plot: false,
         stb_layers: None,
+        shx_dir: None,
     };
     assert!(bad_pdf.validate().is_err());
 
@@ -290,6 +291,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         ctb: None,
         font: None,
         layers: None,
+        shx_dir: None,
     };
     assert!(bad_svg.validate().is_err());
 
