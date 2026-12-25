@@ -93,6 +93,11 @@ fn apply(doc: &mut CadDocument, remap: &Remap) {
                 restore(&mut layout.handle);
                 restore(&mut layout.block_record);
             }
+            ObjectType::MultiLeaderStyle(style) => {
+                if let Some(text_style) = &mut style.text_style_handle {
+                    restore(text_style);
+                }
+            }
             ObjectType::Dictionary(dict) => {
                 for (_, target) in &mut dict.entries {
                     restore(target);

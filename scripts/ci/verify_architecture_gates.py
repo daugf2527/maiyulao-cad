@@ -1331,7 +1331,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/drawing/dimensions.rs", "dimension"): 182,
     ("rust/cadpeek_rs/src/drawing/document.rs", "build"): 271,
     ("rust/cadpeek_rs/src/drawing/entities.rs", "add_item"): 373,
-    ("rust/cadpeek_rs/src/drawing/snap.rs", "resolve"): 153,
     ("rust/cadpeek_rs/src/drawing/suggestions.rs", "match_geometry"): 173,
     ("rust/cadpeek_rs/src/drawing/transaction.rs", "edit_typed"): 185,
     ("rust/cadpeek_rs/src/elicitation_eval.rs", "build_scene_summary_from_scene"): 212,

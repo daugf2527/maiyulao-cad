@@ -59,6 +59,26 @@ pub(super) fn curve(span: &SplineSpan, offset: [f64; 2], range: [f64; 2]) -> Opt
     span.with_controls_xyw(|net| curve_from_controls(net, offset, range))?
 }
 
+/// Evaluate one native knot span using the same weighted control net as
+/// scene intersections. The parameter is local to the selected span.
+pub fn evaluate_span(span: &SplineSpan, t: f64) -> Option<[f64; 2]> {
+    if !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    let origin = span.with_controls_xyw(|net| net.first().copied())??;
+    let [x, y, _] = origin;
+    let c = curve(span, [x, y], [0., 1.])?;
+    if t == 0. || t == 1. {
+        let [a, b, _] = span.with_controls_xyw(|net| {
+            if t == 0. { net.first().copied() } else { net.last().copied() }
+        })??;
+        return Some([a, b]);
+    }
+    let p = c.point_at(t);
+    let result = [x + p.x, y + p.y];
+    result.iter().all(|v| v.is_finite()).then_some(result)
+}
+
 fn curve_from_controls(controls: &[[f64; 3]], offset: [f64; 2], [lo, hi]: [f64; 2]) -> Option<Curve> {
     let n = controls.len();
     if !(2..=4).contains(&n) || !(0. <= lo && lo < hi && hi <= 1.) {

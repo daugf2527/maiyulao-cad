@@ -7,9 +7,13 @@ mod curves;
 mod dependencies;
 mod derive;
 mod dimensions;
+mod dim_links;
+mod geometry;
+mod hatch_loop;
 mod document;
 pub(crate) mod edit_lossy;
 mod entities;
+mod erase;
 mod evidence;
 mod expected;
 mod field_aliases;
@@ -17,6 +21,7 @@ mod layouts;
 mod parameters;
 mod path;
 mod properties;
+mod relink;
 mod schema;
 pub(crate) mod session;
 mod snap;
@@ -24,6 +29,7 @@ mod suggestions;
 mod transaction;
 mod transforms;
 pub(crate) mod validation;
+mod xref_guard;
 pub mod xref_overlay;
 use document::build;
 use schema::Drawing;
@@ -131,7 +137,10 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         crate::writeback::PublishMode::CreateNew,
         None,
         &doc,
-        |read| validation::verify(&doc, read),
+        |read| {
+            validation::verify(&doc, read)?;
+            batch.new_hatches.verify(&doc, read).map_err(String::from)
+        },
     )?;
     let ext_min = doc.header.model_space_extents_min;
     let ext_max = doc.header.model_space_extents_max;

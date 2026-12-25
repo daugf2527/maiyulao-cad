@@ -5,7 +5,7 @@ use super::{
     path::{Path, EPS},
     properties::{self, Weight},
     schema::Point,
-    snap::{coords, line},
+    geometry::{coords, line},
     transforms::validate,
 };
 use acadrust::{xdata::XDataValue, CadDocument, EntityType, Handle, LwPolyline, Vector2};
@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 mod construction;
-mod cut;
+pub(super) mod cut;
+mod endpoint;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -88,6 +89,38 @@ enum Command {
     },
 }
 
+fn replace_value(entity: &mut EntityType, text: String) -> Result<(), String> {
+    match entity {
+        EntityType::Text(t) => {
+            if t.common.xdictionary_handle.is_some() && text.contains("%<") {
+                return Err("field expression in annotated text".into());
+            }
+            properties::check_text(&text)?;
+            t.value = text;
+        }
+        EntityType::MText(m) => m.value = super::entities::encode_mtext_content(&text)?,
+        _ => return Err("value requires TEXT or MTEXT".into()),
+    }
+    Ok(())
+}
+
+// A value replacement leaves every coordinate untouched, including elevation.
+fn text_target<'a>(
+    doc: &'a CadDocument,
+    h: Handle,
+    batch: &mut super::batch::Batch,
+) -> Result<&'a EntityType, String> {
+    let e = doc.get_entity(h).ok_or("unknown edit target")?;
+    if matches!(e, EntityType::MText(_)) && crate::writeback::single_scale_label(doc, e).is_some() {
+        batch.annotation_labels.insert(h);
+    } else if !matches!(e, EntityType::Text(_))
+        || crate::writeback::context_blocks(doc, e).is_none()
+    {
+        super::transforms::validate_owner(doc, e, false)?;
+    }
+    Ok(e)
+}
+
 fn target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
     let e = doc.get_entity(h).ok_or("unknown edit target")?;
     validate(
@@ -99,7 +132,7 @@ fn target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
     Ok(e)
 }
 
-fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), String> {
+pub(super) fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), String> {
     e.common_mut().raw_record = None;
     if crate::text_decode::entity_has_invalid_coords(&e) {
         return Err("invalid derived coordinates".into());
@@ -108,7 +141,7 @@ fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), St
     Ok(())
 }
 
-fn segment(source: &EntityType, l: Line) -> Result<EntityType, String> {
+pub(super) fn segment(source: &EntityType, l: Line) -> Result<EntityType, String> {
     if !l.is_finite() || !l.length().is_finite() || l.length() == 0. {
         return Err("invalid derived line".into());
     }
@@ -135,7 +168,7 @@ fn check_xdata(e: &EntityType) -> Result<(), String> {
     }
 }
 
-fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle, String> {
+pub(super) fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle, String> {
     if crate::text_decode::entity_has_invalid_coords(&e) {
         return Err("invalid generated coordinates".into());
     }
@@ -148,24 +181,50 @@ fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle, String> {
     doc.add_entity(e).map_err(|e| e.to_string())
 }
 
+impl Command {
+    fn bevel(&self) -> Option<f64> {
+        match self {
+            Self::Chamfer {
+                distance,
+                distance2,
+                ..
+            } => Some(distance2.unwrap_or(*distance)),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn apply(
     doc: &mut CadDocument,
     batch: &mut Batch,
-    raw: Value,
+    mut raw: Value,
+    single_edit: bool,
 ) -> Result<(Value, Vec<Handle>, usize), String> {
+    let preserve = raw["on_association"] == "preserve";
+    let mut driver = None;
+    if preserve {
+        if !single_edit {
+            return Err("preserve requires a single edit".into());
+        }
+        if !matches!(raw["op"].as_str(), Some("trim" | "extend")) {
+            return super::relink::apply(doc, batch, raw);
+        }
+        let fields = raw.as_object_mut().ok_or("expected operation")?;
+        fields.remove("on_association");
+        driver = fields.remove("reconnect_handle");
+    }
     let mut result = json!({"op":raw["op"]});
     if let Some(v) = raw.get("handle_hex") {
         result["handle_hex"] = v.clone();
     }
     let cmd: Command = serde_json::from_value(raw).map_err(|e| e.to_string())?;
-    let bevel = match &cmd {
-        Command::Chamfer {
-            distance,
-            distance2,
-            ..
-        } => Some(distance2.unwrap_or(*distance)),
-        _ => None,
+    let support = if preserve {
+        result["on_association"] = json!("preserve");
+        Some(endpoint::prepare(doc, batch, &cmd, driver)?)
+    } else {
+        None
     };
+    let bevel = cmd.bevel();
     let mut existing = 1;
     let handles = match cmd {
         Command::Array {
@@ -255,36 +314,13 @@ pub(super) fn apply(
             pick,
         } => {
             let h = handle(&handle_hex)?;
-            let source = target(doc, h)?;
+            let source = endpoint::target(doc, batch, h)?;
             let path = Path::new(source)?;
-            if against.is_empty() || against.len() > 1024 {
-                return Err("expected 1..1024 cutting edges".into());
+            let interval =
+                cut::trim_interval(doc, batch, &path, against, P::new(pick[0], pick[1]))?;
+            if preserve && interval.0 > 0. && interval.1 < 1. {
+                return Err("preserve cannot remove an interior interval".into());
             }
-            let n = path.spans.len() as f64;
-            let mut cuts = if path.closed { vec![] } else { vec![0., n] };
-            for key in against {
-                let hits = path.hits(&Path::new(batch.source(doc, &key)?)?)?;
-                if hits.is_empty() {
-                    return Err(format!("cutting edge {key} misses target"));
-                }
-                cuts.extend(hits.into_iter().map(|hit| hit.first));
-            }
-            cuts.sort_by(f64::total_cmp);
-            cuts.dedup_by(|a, b| (*a - *b).abs() <= EPS);
-            let t = path.nearest(P::new(pick[0], pick[1]))?.0;
-            let required = if path.closed { 2 } else { 3 };
-            if cuts.len() < required || cuts.iter().any(|c| (c - t).abs() <= EPS) {
-                return Err("trim needs an interior cut and a pick away from cuts".into());
-            }
-            let i = cuts.partition_point(|v| *v < t);
-            let (Some(&first_cut), Some(&last_cut)) = (cuts.first(), cuts.last()) else {
-                return Err("trim needs an interior cut and a pick away from cuts".into());
-            };
-            let interval = if i == 0 || i == cuts.len() {
-                (last_cut, first_cut + n)
-            } else {
-                (cuts[i - 1], cuts[i])
-            };
             cut::split(doc, batch, h, &path, interval, &mut result)?
         }
         Command::Extend {
@@ -293,7 +329,7 @@ pub(super) fn apply(
             end,
         } => {
             let h = handle(&handle_hex)?;
-            let source = target(doc, h)?;
+            let source = endpoint::target(doc, batch, h)?;
             let extended = cut::extend(source, batch.source(doc, &to)?, end.as_deref())?;
             replace(doc, h, extended)?;
             batch.modified.insert(h);
@@ -492,7 +528,18 @@ pub(super) fn apply(
                 if text_override.is_some() || offset.is_some() {
                     return Err("expected DIMENSION".into());
                 }
-                let mut e = target(doc, h)?.clone();
+                let content_only = value.is_some()
+                    && from.is_none()
+                    && to.is_none()
+                    && layer.is_none()
+                    && lineweight.is_none()
+                    && color.is_none()
+                    && linetype.is_none();
+                let mut e = if content_only {
+                    text_target(doc, h, batch)?.clone()
+                } else {
+                    target(doc, h)?.clone()
+                };
                 if from.is_some() || to.is_some() {
                     let l = line(&e)?;
                     let at = |[x, y]: Point| P::new(x, y);
@@ -511,16 +558,7 @@ pub(super) fn apply(
                     e.common_mut().layer_handle = Some(layer.handle);
                 }
                 if let Some(text) = value {
-                    match &mut e {
-                        EntityType::Text(t) => {
-                            properties::check_text(&text)?;
-                            t.value = text;
-                        }
-                        EntityType::MText(m) => {
-                            m.value = super::entities::encode_mtext_content(&text)?;
-                        }
-                        _ => return Err("value requires TEXT or MTEXT".into()),
-                    }
+                    replace_value(&mut e, text)?;
                 }
                 properties::apply(doc, &mut e, lineweight, color, linetype)?;
                 if doc.get_entity(h) == Some(&e) {
@@ -532,6 +570,9 @@ pub(super) fn apply(
             vec![h]
         }
     };
+    if let Some(support) = support {
+        support.finish(doc, batch, &handles, &mut result)?;
+    }
     result["result_handles"] = json!(handles.iter().copied().map(hex).collect::<Vec<_>>());
     Ok((result, handles, existing))
 }

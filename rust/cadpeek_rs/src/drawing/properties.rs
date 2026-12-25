@@ -206,7 +206,7 @@ pub(super) struct HatchStyleOpts<'a> {
 
 pub(super) fn pattern(
     h: &mut Hatch,
-    units: i16,
+    measurement: i16,
     opts: HatchStyleOpts<'_>,
 ) -> Result<(), String> {
     if let Some(style_str) = opts.style {
@@ -244,14 +244,13 @@ pub(super) fn pattern(
         h.gradient_color = gp;
         return Ok(());
     }
-    if let Some(lines) = opts.custom_lines {
+    // acadrust's setters transform the definition lines, including base points
+    // and dash lengths. Supply unrotated lines at unit scale to both paths.
+    let pat = if let Some(lines) = opts.custom_lines {
         if lines.is_empty() || lines.len() > 64 {
             return Err("custom hatch pattern_lines must contain 1..64 lines".into());
         }
         let mut pat = HatchPattern::new(opts.name.unwrap_or("USER"));
-        let sc = positive(opts.scale.unwrap_or(1.0), "pattern_scale")?;
-        let extra = opts.angle.unwrap_or(0.0).rem_euclid(360.0).to_radians();
-        let (cea, sea) = (extra.cos(), extra.sin());
         for line in lines {
             if !line.angle_deg.is_finite() || !line.offset[0].is_finite() || !line.offset[1].is_finite() || line.dashes.iter().any(|d| !d.is_finite()) {
                 return Err("custom hatch pattern line has non-finite values".into());
@@ -260,41 +259,31 @@ pub(super) fn pattern(
             if !bx0.is_finite() || !by0.is_finite() {
                 return Err("custom hatch base point must be finite".into());
             }
-            let ang = line.angle_deg.to_radians() + extra;
             let [ox0, oy0] = line.offset;
             pat.add_line(HatchPatternLine {
-                angle: ang,
-                base_point: Vector2::new((bx0 * cea - by0 * sea) * sc, (bx0 * sea + by0 * cea) * sc),
-                offset: Vector2::new((ox0 * cea - oy0 * sea) * sc, (ox0 * sea + oy0 * cea) * sc),
-                dash_lengths: line.dashes.iter().map(|&d| d * sc).collect(),
+                angle: line.angle_deg.to_radians(),
+                base_point: Vector2::new(bx0, by0),
+                offset: Vector2::new(ox0, oy0),
+                dash_lengths: line.dashes.clone(),
             });
         }
-        h.is_solid = false;
-        h.is_double = opts.double.unwrap_or(false);
-        h.pattern = pat;
-        h.set_pattern_scale(sc);
-        h.set_pattern_angle(extra);
-        if opts.origin.is_some_and(|[x, y]| !h.set_pattern_origin(Vector2::new(x, y))) {
-            return Err("invalid hatch pattern origin".into());
-        }
-        return Ok(());
-    }
-    let name_upper = opts.name.unwrap_or("SOLID").trim().to_ascii_uppercase();
-    if name_upper == "SOLID" && opts.scale.is_none() && opts.angle.is_none() && opts.origin.is_none() {
-        return Ok(());
-    }
-    let user_scale = positive(opts.scale.unwrap_or(1.0), "pattern_scale")?;
-    let eff_scale = if matches!(units, 1 | 2) {
-        user_scale / 25.4
+        pat
     } else {
-        user_scale
+        let name_upper = opts.name.unwrap_or("SOLID").trim().to_ascii_uppercase();
+        if name_upper == "SOLID" && opts.scale.is_none() && opts.angle.is_none() && opts.origin.is_none() {
+            return Ok(());
+        }
+        // $MEASUREMENT selects the pattern library independently of $INSUNITS.
+        let unit_scale = if measurement == 0 { 1.0 / 25.4 } else { 1.0 };
+        let pat_lines = cad_kernel::hatch_patterns::builtin_pat_lines(&name_upper, unit_scale, 0.0)
+            .ok_or_else(|| format!("unknown hatch pattern '{name_upper}'; pass SOLID, a standard acad.pat name, or pattern_lines"))?;
+        let mut pat = HatchPattern::new(name_upper);
+        for pl in pat_lines {
+            pat.add_line(pl);
+        }
+        pat
     };
-    let pat_lines = cad_kernel::hatch_patterns::builtin_pat_lines(&name_upper, eff_scale, 0.0)
-        .ok_or_else(|| format!("unknown hatch pattern '{name_upper}'; pass SOLID, a standard acad.pat name, or pattern_lines"))?;
-    let mut pat = HatchPattern::new(name_upper);
-    for pl in pat_lines {
-        pat.add_line(pl);
-    }
+    let user_scale = positive(opts.scale.unwrap_or(1.0), "pattern_scale")?;
     h.is_solid = false;
     h.is_double = opts.double.unwrap_or(false);
     h.pattern = pat;

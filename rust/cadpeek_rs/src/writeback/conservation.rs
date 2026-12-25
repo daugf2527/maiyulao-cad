@@ -25,7 +25,7 @@ impl Changes {
     }
 }
 
-pub(super) fn close(a: f64, b: f64) -> bool {
+pub(crate) fn close(a: f64, b: f64) -> bool {
     a.is_finite()
         && b.is_finite()
         && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
@@ -50,7 +50,7 @@ impl PartialEq for Readback {
     }
 }
 
-pub(super) fn near(a: Vector3, b: Vector3) -> bool {
+pub(crate) fn near(a: Vector3, b: Vector3) -> bool {
     close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z)
 }
 
@@ -191,8 +191,12 @@ fn canonical_linetype(s: &str) -> &str {
 }
 
 pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
+    same_owned(a, b, a.owner_handle)
+}
+
+pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> bool {
     a.handle == b.handle
-        && a.owner_handle == b.owner_handle
+        && owner == b.owner_handle
         && a.layer == b.layer
         && a.color == b.color
         && a.color_name == b.color_name
@@ -207,7 +211,16 @@ pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
 }
 
 fn same_mtext(a: &MText, b: &MText) -> bool {
-    a.value == b.value
+    // DXF group 90 selects explicit fill or the drawing background.
+    const COLOR_FILL: i32 = 1;
+    const WINDOW_FILL: i32 = 2;
+    let flags = a.background_fill_flags;
+    a.background_fill_flags == b.background_fill_flags
+        && (flags & (COLOR_FILL | WINDOW_FILL) == 0
+            || (close(a.background_scale, b.background_scale)
+                && a.background_transparency == b.background_transparency
+                && (flags & WINDOW_FILL != 0 || a.background_color == b.background_color)))
+        && a.value == b.value
         && a.style == b.style
         && a.attachment_point == b.attachment_point
         && near(a.insertion_point, b.insertion_point)
@@ -230,7 +243,7 @@ fn same_attribute(a: &AttributeEntity, b: &AttributeEntity) -> bool {
         && a.tag == b.tag
         && a.value == b.value
         && a.flags == b.flags
-        && a.text_style == b.text_style
+        && a.text_style.eq_ignore_ascii_case(&b.text_style)
         && a.text_generation_flags == b.text_generation_flags
         && a.horizontal_alignment == b.horizontal_alignment
         && a.vertical_alignment == b.vertical_alignment
@@ -290,6 +303,21 @@ pub(crate) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
         }
         _ => true,
     }
+}
+
+fn same_viewport_layers(a: &[Handle], b: &[Handle]) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    // The frozen layer list has no display order. Preserve multiplicity.
+    let mut left = a.to_vec();
+    let mut right = b.to_vec();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
 }
 
 /// The caller also checks identity and common fields for *all* entity types.
@@ -355,6 +383,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         }
         (EntityType::LwPolyline(x), EntityType::LwPolyline(y)) => {
             x.is_closed == y.is_closed
+                && x.plinegen == y.plinegen
                 && near(x.normal, y.normal)
                 && close(x.elevation, y.elevation)
                 && close(x.thickness, y.thickness)
@@ -369,6 +398,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         }
         (EntityType::Polyline2D(x), EntityType::Polyline2D(y)) => {
             x.flags == y.flags
+                && x.seqend_line_weight == y.seqend_line_weight
                 && near(x.normal, y.normal)
                 && close(x.elevation, y.elevation)
                 && close(x.thickness, y.thickness)
@@ -376,6 +406,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 && close(x.end_width, y.end_width)
                 && paired(&x.vertices, &y.vertices, |u, v| {
                     near(u.location, v.location)
+                        && u.line_weight == v.line_weight
                         && close(u.bulge, v.bulge)
                         && close(u.start_width, v.start_width)
                         && close(u.end_width, v.end_width)
@@ -536,6 +567,10 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
             };
             x.id == y.id
                 && x.is_locked() == y.is_locked()
+                && same_angle(x.twist_angle, y.twist_angle)
+                && near(x.view_direction, y.view_direction)
+                && near(x.view_target, y.view_target)
+                && same_viewport_layers(&x.frozen_layers, &y.frozen_layers)
                 && pt(x.center, y.center)
                 && close_tol(x.width, y.width, 1e-10)
                 && close_tol(x.height, y.height, 1e-10)
@@ -544,6 +579,56 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         }
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
+}
+
+/// AutoCAD may reassign the numeric suffix of a flagged anonymous block.
+/// Matching only a prefix would also admit named records and layout blocks.
+pub(crate) fn same_block_identity(
+    before: &CadDocument,
+    after: &CadDocument,
+    a: &acadrust::tables::BlockRecord,
+    b: &acadrust::tables::BlockRecord,
+) -> bool {
+    fn family(name: &str) -> Option<u8> {
+        match name.as_bytes() {
+            [b'*', kind, digits @ ..] if kind.is_ascii_alphabetic()
+                && !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => Some(*kind),
+            _ => None,
+        }
+    }
+    if a.handle != b.handle || a.flags.anonymous != b.flags.anonymous {
+        return false;
+    }
+    if a.name == b.name {
+        return true;
+    }
+    a.flags.anonymous && !a.handle.is_null()
+        && family(&a.name).is_some_and(|k| family(&b.name) == Some(k))
+        && a.entity_handles == b.entity_handles
+        && near(a.base_point, b.base_point)
+        && before.dynamic_block_definition(a.handle) == after.dynamic_block_definition(b.handle)
+}
+
+pub(super) fn same_insert(
+    expected: &CadDocument, actual: &CadDocument, a: &EntityType, b: &EntityType,
+) -> bool {
+    let (Some(x), Some(y)) = (cad_kernel::as_insert(a), cad_kernel::as_insert(b)) else { return false };
+    if x.block_name == y.block_name {
+        return same_payload(a, b);
+    }
+    let Some((left, right)) = expected.block_records.get(&x.block_name)
+        .zip(actual.block_records.get(&y.block_name)) else { return false };
+    if !same_block_identity(expected, actual, left, right)
+        || expected.dynamic_definition_for_insert(x.common.handle)
+            != actual.dynamic_definition_for_insert(y.common.handle)
+        || x.view_rep_handle != y.view_rep_handle
+    {
+        return false;
+    }
+    let mut normalized = a.clone();
+    let Some(insert) = cad_kernel::expander::as_insert_mut(&mut normalized) else { return false };
+    insert.block_name.clone_from(&y.block_name);
+    same_payload(&normalized, b)
 }
 
 /// Compare entity geometry and attributes across documents, allowing DWG writers to
@@ -557,6 +642,9 @@ pub(crate) fn same_entity_geometry(
 ) -> bool {
     if !same_attributes(a, b) {
         return false;
+    }
+    if cad_kernel::as_insert(a).is_some() {
+        return same_insert(expected, actual, a, b);
     }
     if let (EntityType::Dimension(x), EntityType::Dimension(y)) = (a, b) {
         let same_block_handle = if x.base().block_name.is_empty() && y.base().block_name.is_empty() {
@@ -599,6 +687,67 @@ mod tests {
             .add_entity(EntityType::Line(Line::from_coords(0., 1., 2., 3., 4., 5.)))
             .unwrap();
         (doc, h)
+    }
+
+    #[test]
+    fn viewport_checks_camera_and_frozen_layers_independently_of_the_frame() {
+        let mut view = acadrust::entities::Viewport::new();
+        view.frozen_layers = vec![Handle::new(7), Handle::new(8)];
+        let entity = |v| EntityType::Viewport(Box::new(v));
+        let before = entity(view.clone());
+        view.frozen_layers.reverse();
+        view.twist_angle = std::f64::consts::TAU;
+        assert!(same_payload(&before, &entity(view.clone())));
+        view.twist_angle = std::f64::consts::FRAC_PI_2;
+        assert!(!same_payload(&before, &entity(view.clone())));
+        view.twist_angle = 0.0;
+        view.view_target = Vector3::UNIT_Z;
+        assert!(!same_payload(&before, &entity(view.clone())));
+        view.view_target = Vector3::ZERO;
+        view.view_direction = Vector3::UNIT_X;
+        assert!(!same_payload(&before, &entity(view.clone())));
+        view.view_direction = Vector3::UNIT_Z;
+        view.frozen_layers[0] = Handle::new(9);
+        assert!(!same_payload(&before, &entity(view)));
+    }
+
+    #[test]
+    fn line_pattern_continuity_is_part_of_a_lightweight_polyline() {
+        let mut line = acadrust::entities::LwPolyline::from_points(vec![
+            acadrust::Vector2::new(0., 0.),
+            acadrust::Vector2::new(1., 0.),
+            acadrust::Vector2::new(1., 1.),
+        ]);
+        let before = EntityType::LwPolyline(line.clone());
+        assert!(same_payload(&before, &before));
+        line.plinegen = !line.plinegen;
+        assert!(!same_payload(&before, &EntityType::LwPolyline(line)));
+    }
+
+    #[test]
+    fn mtext_checks_active_mask_properties_and_frame_visibility() {
+        let mut text = MText::new();
+        let entity = |t| EntityType::MText(Box::new(t));
+        let plain = entity(text.clone());
+        text.background_color = Color::Index(2);
+        assert!(same_payload(&plain, &entity(text.clone())));
+        text.background_fill_flags = 1;
+        let masked = entity(text.clone());
+        assert!(!same_payload(&plain, &masked));
+        text.background_color = Color::Index(3);
+        assert!(!same_payload(&masked, &entity(text.clone())));
+        text.background_color = Color::Index(2);
+        text.background_scale += 1.;
+        assert!(!same_payload(&masked, &entity(text.clone())));
+        text.background_scale -= 1.;
+        text.background_transparency = 1;
+        assert!(!same_payload(&masked, &entity(text.clone())));
+        text.background_fill_flags = 3;
+        let window = entity(text.clone());
+        text.background_color = Color::Index(5);
+        assert!(same_payload(&window, &entity(text.clone())));
+        text.background_fill_flags = 16;
+        assert!(!same_payload(&plain, &entity(text)));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 use super::{entities::point, schema::Point};
 use crate::expander::{as_insert_mut, resolve_insert_block};
 use crate::geometry_core::extrusion_thickness;
+use acadrust::objects::{Dictionary, ObjectType};
 use acadrust::{types::Transform, EntityType};
 use acadrust::{CadDocument, Handle, Vector3};
 use serde::Deserialize;
@@ -17,6 +18,8 @@ pub(super) enum Operation {
         delta: Point,
     },
     Move {
+        #[serde(default)]
+        on_association: super::erase::Policy,
         handle_hex: String,
         etype: String,
         block: Option<String>,
@@ -43,6 +46,8 @@ pub(super) enum Operation {
         factor: f64,
     },
     Delete {
+        #[serde(default)]
+        on_association: super::erase::Policy,
         handle_hex: String,
         etype: String,
         block: Option<String>,
@@ -56,6 +61,15 @@ pub(super) struct Change {
 }
 
 impl Operation {
+    fn detach(&self) -> bool {
+        use super::erase::Policy::Detach;
+        matches!(
+            self,
+            Self::Delete { on_association: Detach, .. }
+                | Self::Move { on_association: Detach, .. }
+        )
+    }
+
     fn target(&self) -> (&str, &str, Option<&str>) {
         use Operation::*;
         match self {
@@ -87,6 +101,7 @@ impl Operation {
                 ..
             }
             | Delete {
+                on_association: _,
                 handle_hex,
                 etype,
                 block,
@@ -171,7 +186,17 @@ pub(super) fn validate_placement(
     placement(doc, e, etype, block, false)
 }
 
+fn level_line(e: &EntityType) -> bool {
+    matches!(e, EntityType::Line(line)
+        if line.normal == Vector3::UNIT_Z
+            && line.start.z.is_finite()
+            && line.start.z == line.end.z)
+}
+
 pub(super) fn validate_transform(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+    if level_line(e) {
+        return validate_owner(doc, e, true);
+    }
     let ins = cad_kernel::as_insert(e);
     validate_action(
         doc,
@@ -189,6 +214,93 @@ fn placement(
     block: Option<&str>,
     in_place: bool,
 ) -> Result<(), String> {
+    validate_owner(doc, e, in_place)?;
+    validate_shape(doc, e, etype, block, in_place)
+}
+
+// Empty extension dictionaries carry ownership but no geometry-dependent data.
+// Preserve them on in-place static INSERT transforms only. Never duplicate or
+// orphan an existing dictionary through COPY, DELETE or replacement.
+fn empty_insert_dictionary<'a>(doc: &'a CadDocument, e: &EntityType) -> Option<&'a Dictionary> {
+    let insert = cad_kernel::as_insert(e)?;
+    let block = resolve_insert_block(doc, insert)?;
+    let c = e.common();
+    let id = c.xdictionary_handle?;
+    let ObjectType::Dictionary(dict) = doc.objects.get(&id)? else {
+        return None;
+    };
+    (!id.is_null()
+        && id != c.handle
+        && !block.flags.is_external
+        && !crate::fidelity_ext::is_xref_block(block)
+        && dict.handle == id
+        && dict.owner == c.handle
+        && dict.hard_owner
+        && dict.entries.is_empty()
+        && dict.hard_owner_entries.is_empty()
+        && dict.reactors.is_empty()
+        && dict.xdictionary_handle.is_none()
+        && doc.extension_dictionary_handle(id).is_none()
+        && doc.object_xdata(id).is_none()
+        && doc.object_reactors(id).is_empty())
+        .then_some(dict)
+}
+
+pub(super) fn verify_actions(
+    actions: &[Change],
+    original: &CadDocument,
+    read: &CadDocument,
+) -> Result<(), crate::CadError> {
+    let mut owned = std::collections::HashMap::new();
+    for op in actions {
+        op.verify(read).map_err(crate::CadError::lossy_write_refused)?;
+        let Some(id) = op.before.common().xdictionary_handle else { continue };
+        if matches!(op.before.as_ref(), EntityType::Dimension(_)) {
+            if original.objects.get(&id) != read.objects.get(&id)
+                || read.get_entity(op.handle).and_then(|e| e.common().xdictionary_handle) != Some(id)
+            {
+                return Err(crate::CadError::lossy_write_refused(format!(
+                    "extension dictionary {id} changed on moved dimension"
+                )));
+            }
+            owned.insert(id, op.handle);
+            continue;
+        }
+        let before = empty_insert_dictionary(original, &op.before);
+        let saved = read.get_entity(op.handle).and_then(|e| empty_insert_dictionary(read, e));
+        if before.is_none() || before != saved {
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "extension dictionary {id} changed on transformed insert"
+            )));
+        }
+        owned.insert(id, op.handle);
+    }
+    if !owned.is_empty() {
+        for doc in [original, read] {
+            for e in doc.entities() {
+                let c = e.common();
+                if let Some(id) = c.xdictionary_handle {
+                    if owned.get(&id).is_some_and(|owner| *owner != c.handle) {
+                        return Err(crate::CadError::lossy_write_refused(format!(
+                            "shared extension dictionary {id}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_owner(
+    doc: &CadDocument,
+    e: &EntityType,
+    in_place: bool,
+) -> Result<(), String> {
+    check_owner(doc, e, in_place, false)
+}
+
+fn check_owner(doc: &CadDocument, e: &EntityType, in_place: bool, move_line: bool) -> Result<(), String> {
     let c = e.common();
     if c.owner_handle
         != doc
@@ -203,7 +315,9 @@ fn placement(
         return Err(format!("locked or missing layer {}", c.layer));
     }
     if let Some(id) = c.xdictionary_handle {
-        return Err(format!("protected extension dictionary {id}"));
+        if !in_place || empty_insert_dictionary(doc, e).is_none() {
+            return Err(format!("protected extension dictionary {id}"));
+        }
     }
     for &id in &c.reactors {
         // A GROUP stores membership, not geometry. Copies and replacements
@@ -212,7 +326,8 @@ fn placement(
             && (doc
                 .get_group_by_handle(id)
                 .is_some_and(|g| g.entities.contains(&c.handle))
-                || super::associative::allows_boundary_reactor_locally(doc, c.handle, id))
+                || super::associative::allows_boundary_reactor_locally(doc, c.handle, id)
+                || move_line && super::dim_links::references(doc, id, c.handle))
         {
             continue;
         }
@@ -224,6 +339,17 @@ fn placement(
             c.handle.value()
         ));
     }
+    Ok(())
+}
+
+fn validate_shape(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+    in_place: bool,
+) -> Result<(), String> {
+    let c = e.common();
     if let Some(ins) = cad_kernel::as_insert(e) {
         let br = resolve_insert_block(doc, ins).ok_or("missing block definition")?;
         if etype != "INSERT"
@@ -276,7 +402,64 @@ fn placement(
     }
     Ok(())
 }
+// An anonymous hatch block can consist solely of private linework. Move
+// its reference without expanding it or editing the shared definition.
+fn static_hatch_reference(doc: &CadDocument, e: &EntityType, block: Option<&str>) -> bool {
+    let Some(ins) = cad_kernel::as_insert(e) else {
+        return false;
+    };
+    let Some(br) = resolve_insert_block(doc, ins) else {
+        return false;
+    };
+    let c = &ins.common;
+    br.is_anonymous()
+        && br.name.starts_with("*X")
+        && block == Some(ins.block_name.as_str())
+        && ins.block_name == br.name
+        && !br.flags.is_external
+        && !crate::fidelity_ext::is_xref_block(br)
+        && !ins.has_attributes()
+        && !ins.is_minsert()
+        && ins.normal == Vector3::UNIT_Z
+        && c.xdictionary_handle.is_none()
+        && c.reactors.is_empty()
+        && doc.dynamic_definition_for_insert(c.handle) == Some(br.handle)
+        && doc.dynamic_block_definition(br.handle).is_none()
+        && doc.extension_dictionary_handle(br.handle).is_none()
+        && doc.object_xdata(br.handle).is_none()
+        && !br.entity_handles.is_empty()
+        && br.entity_handles.iter().all(|&id| {
+            matches!(doc.get_entity(id), Some(EntityType::Line(l))
+                if l.common.owner_handle == br.handle && l.common.reactors.is_empty()
+                    && l.common.xdictionary_handle.is_none())
+        })
+}
+
+// Only an in-place translation keeps the existing ATTRIB sequence and
+// both text alignment points without having to rebuild the block definition.
+fn validate_attributes(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+    let ins = cad_kernel::as_insert(e).ok_or("expected INSERT")?;
+    super::attributes::placement(doc, ins.common.handle)?;
+    let mut seen = HashSet::new();
+    for attr in &ins.attributes {
+        let c = &attr.common;
+        if c.owner_handle != ins.common.handle
+            || c.handle.is_null()
+            || !seen.insert(c.handle)
+            || attr.normal != Vector3::UNIT_Z
+            || attr.value.contains("%<")
+        {
+            return Err("unsupported or protected attribute".into());
+        }
+    }
+    Ok(())
+}
+
 impl Change {
+    pub(super) fn detach_target(&self) -> Option<Handle> {
+        self.action.detach().then_some(self.handle)
+    }
+
     pub(super) fn deletion(&self) -> Option<Handle> {
         matches!(self.action, Operation::Delete { .. }).then_some(self.handle)
     }
@@ -307,7 +490,51 @@ impl Change {
         }
         let before = doc.get_entity_arc(handle).ok_or("unknown entity")?;
         let in_place = !matches!(action, Operation::Copy { .. } | Operation::Delete { .. });
-        validate_action(doc, &before, etype, block, in_place)?;
+        let translation = matches!(
+            action,
+            Operation::Move { .. } | Operation::MoveInsert { .. }
+        );
+        let joint = super::dim_links::joint::link(doc, handle).filter(|_| {
+            translation && block.is_none() && etype == before.as_entity().entity_type()
+        });
+        let direct = match before.as_ref() {
+            EntityType::Line(l) if etype == "LINE" => {
+                l.start.z.is_finite() && l.end.z.is_finite() && l.normal == Vector3::UNIT_Z
+            }
+            EntityType::Circle(c) if etype == "CIRCLE" => {
+                c.center.z.is_finite() && c.normal == Vector3::UNIT_Z
+            }
+            _ => false,
+        };
+        if action.detach() {
+            // Only release one verified reciprocal link. Retain the usual
+            // owner, shape, dictionary and layer checks.
+            let id = super::erase::reactor(doc, handle)?;
+            if translation && (etype != "LINE" || !matches!(doc.get_entity(id), Some(EntityType::Hatch(_)))) {
+                return Err("move with detach requires one LINE supporting a HATCH".into());
+            }
+            let mut independent = (*before).clone();
+            independent.common_mut().reactors.clear();
+            validate(doc, &independent, etype, block)?;
+        } else if let Some(link) = joint {
+            // The boundary check covers owner, layers, dictionary and both
+            // reactors. The whole batch must still move as a rigid component.
+            if !super::associative::allows_boundary_reactor_locally(doc, handle, link.hatch) {
+                return Err("protected DIMASSOC or HATCH component".into());
+            }
+        } else if ((translation || matches!(action, Operation::Delete { .. }))
+            && block.is_none()
+            && direct)
+            || translation && etype == "INSERT" && static_hatch_reference(doc, &before, block)
+        {
+            check_owner(doc, &before, in_place, translation && etype == "LINE")?;
+        } else if translation && cad_kernel::as_insert(&before).is_some_and(|i| i.has_attributes())
+        {
+            placement(doc, &before, etype, block, true)?;
+            validate_attributes(doc, &before)?;
+        } else {
+            validate_action(doc, &before, etype, block, in_place)?;
+        }
         action.matrix()?;
         Ok(Self {
             handle,
@@ -326,7 +553,10 @@ impl Change {
         };
         let old = doc.get_entity(self.handle).ok_or("missing source")?;
         let mut next = old.clone();
-        if matches!(old, EntityType::Hatch(_)) {
+        if let (EntityType::Dimension(_), Move { delta, .. }) = (old, &self.action) {
+            next.translate(point(*delta));
+            next.common_mut().raw_record = None;
+        } else if matches!(old, EntityType::Hatch(_)) {
             let translation = match self.action {
                 MoveInsert { delta, .. } | Move { delta, .. } | Copy { delta, .. } => Some(delta),
                 _ => None,
@@ -389,6 +619,18 @@ impl Change {
                 *moved = ins.clone();
                 moved.common = common;
                 moved.insert_point = q;
+                for attr in &mut moved.attributes {
+                    use acadrust::entities::Entity;
+                    // Left/baseline ATTRIB has no second alignment point in DWG.
+                    let alignment = attr.alignment_point;
+                    attr.translate(point(delta));
+                    if attr.horizontal_alignment.to_value() == 0
+                        && attr.vertical_alignment.to_value() == 0
+                    {
+                        attr.alignment_point = alignment;
+                    }
+                    attr.common.raw_record = None;
+                }
             }
             if self.legacy() {
                 result = json!({"op":"move_insert","handle_hex":hex,"block":ins.block_name,"from":[p.x,p.y],"to":[q.x,q.y]})
@@ -432,6 +674,14 @@ impl Change {
             return Err("LOSSY_WRITE_REFUSED: delete lost".into());
         }
         if let Operation::MoveInsert { delta, .. } | Operation::Move { delta, .. } = self.action {
+            if let EntityType::Line(line) = self.before.as_ref() {
+                let Some(EntityType::Line(saved)) = read.get_entity(self.handle) else {
+                    return Err("missing moved line".into());
+                };
+                if saved.start.z != line.start.z || saved.end.z != line.end.z {
+                    return Err("LOSSY_WRITE_REFUSED: line elevation changed".into());
+                }
+            }
             if let Some(i) = cad_kernel::as_insert(&self.before) {
                 let p = i.insert_point;
                 let q = read

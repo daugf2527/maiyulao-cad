@@ -1962,6 +1962,7 @@ mod radial;
 mod curve_nodes;
 pub mod spline_nodes;
 mod polygonize;
+pub use polygonize::supported_cycle;
 pub mod stitch;
 use stitch::stitch_open_segments_for_space;
 

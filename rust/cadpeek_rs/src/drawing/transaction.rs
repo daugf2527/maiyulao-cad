@@ -31,19 +31,6 @@ struct Edit {
     expected_changes: Option<super::closed_world::ExpectedChanges>,
 }
 
-fn apply_request(
-    working: &mut acadrust::CadDocument,
-    linetypes: Vec<super::schema::LineTypeSpec>,
-    styles: Vec<super::schema::Style>,
-    operations: Vec<Value>,
-) -> Result<Batch, crate::CadError> {
-    super::dimensions::add_styles(working, styles)?;
-    let mut batch = Batch::new();
-    super::properties::add_linetypes(working, &mut batch, linetypes)?;
-    batch.run(working, operations, true)?;
-    Ok(batch)
-}
-
 pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     edit_typed(file, spec, out).map_err(String::from)
 }
@@ -84,33 +71,16 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let (cached, _, version) = crate::doc_loader::load_versioned_doc(file, None)?;
     let probe = &cached.probe;
     let original = &cached.doc;
-    if probe.skipped_records
-        + probe.recovered_errors
-        + probe.invalid_entities
-        + probe.unknown_entities
-        != 0
-    {
+    if crate::writeback::incomplete_source(probe) {
         return Err(crate::CadError::lossy_write_refused(
             "incomplete source document",
         ));
     }
-    if original
-        .block_records
-        .iter()
-        .any(crate::fidelity_ext::is_xref_block)
-    {
-        return Err(crate::CadError::invalid_args(
-            "edits of drawings with external references are unsupported",
-        ));
-    }
-    // A standalone document's snapshot token is its content version.
-    if request.snapshot_version != version.token() {
-        return Err(crate::CadError::input_changed(
-            "query --instances again before editing",
-        ));
-    }
+    let status = crate::fidelity_ext::collect_xref_status_rs(original, source);
+    let refs = super::xref_guard::HostRefs::capture(original, source, target, status)?;
+    refs.check_snapshot(version, &request.snapshot_version)?;
     let dwg = format == "dwg";
-    writeback::check_encoding(original, dwg)?;
+    writeback::inventory::before_edit(source, original, dwg)?;
     let mut members = HashSet::new();
     for e in original.entities() {
         let h = e.common().handle;
@@ -123,20 +93,19 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let _working_budget = crate::memory_budget::reserve("edit working copy", estimate)?;
     let mut working = (**original).clone();
     check_cancelled()?;
-    let mut batch =
-        apply_request(&mut working, request.linetypes, request.dimension_styles, request.operations)?;
-    super::associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
+    super::dimensions::add_styles(&mut working, request.dimension_styles)?;
+    let mut batch = Batch::new();
+    super::properties::add_linetypes(&mut working, &mut batch, request.linetypes)?;
+    batch.apply_edit(original, &mut working, request.operations, dwg)?;
     // Re-check encoding on the mutated working document so edits introducing non-ASCII
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.
     writeback::check_encoding(&working, dwg)?;
-    let expected_changes = request
+    refs.verify(original, &working)?;
+    let mut expected_changes = request
         .expected_changes
         .as_ref()
         .map(|e| e.resolve(&batch))
         .transpose()?;
-    let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
-    // Check against the untouched source, after resolving all intra-batch aliases.
-    writeback::check_references_typed(original, &batch.deleted, &batch.geometry_modified(), &propagated_hatches)?;
     // The document clone shares immutable entity images. A write to an
     // unrelated entity (including a COPY source) would detach that image.
     for entity in original.entities() {
@@ -187,9 +156,11 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let mut readback_modified = BTreeSet::new();
     let mut impact = Value::Null;
     let mut tx = writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
-        .with_source(source, Some(version));
+        .with_source(source, Some(version))
+        .with_edit_source(Some(original), &batch.annotation_labels)?;
     let encode_budget = crate::memory_budget::reserve("edit encode buffer", estimate)?;
     tx.stage_document_with_encode_budget(&working, None, Some(encode_budget), |read| {
+        refs.verify(original, read)?;
         super::parameters::verify(&working, read)?;
         let issues = writeback::writeback_differences(&working, read);
         if !issues.is_empty() {
@@ -197,14 +168,13 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         }
         writeback::verify_doc_settings(&working, read)
             .map_err(|e| crate::CadError::lossy_write_refused(e.to_string()))?;
-        for op in &batch.actions {
-            op.verify(read)?;
-        }
-        super::associative::verify_readback(original, read, &batch)?;
+        super::transforms::verify_actions(&batch.actions, original, read)?;
+        super::associative::verify_readback(original, &working, read, &batch)?;
         let (verified, modified) =
             super::evidence::verify(original, &working, read, &batch, &request.assertions)?;
         impact = verified;
-        if expected_changes.is_some() {
+        if let Some(exp) = &mut expected_changes {
+            exp.observe(original, read, &batch)?;
             readback_modified = modified;
             staged_model = super::closed_world::model_handles(read)?;
         }
@@ -226,12 +196,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         }
         None => None,
     };
-    let output_version = if request.dry_run {
-        tx.verify_source_and_abort()?;
-        None
-    } else {
-        Some(tx.commit(|| Ok(()))?)
-    };
+    let output_version = refs.finish(tx, original, target, request.dry_run)?;
     let mut response =
         json!({"ok":true,"mode":"edit","out_path":output_version.as_ref().map(|_|out),"format":format,
         "published":output_version.is_some(),"impact":impact,"assertions_checked":request.assertions.len(),
@@ -241,5 +206,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     if let Some(cw) = closed_world {
         response["closed_world"] = cw;
     }
+    super::erase::report(&batch, &mut response);
+    refs.report(&mut response);
     Ok(response)
 }

@@ -19,7 +19,10 @@ pub(super) struct ExpectedChanges {
     removed: Vec<String>,
 }
 
+mod supports;
+
 pub(super) struct Resolved {
+    supports: supports::Supports,
     modified: BTreeSet<Handle>,
     added: BTreeSet<Handle>,
     removed: BTreeSet<Handle>,
@@ -42,6 +45,7 @@ impl ExpectedChanges {
             Ok(out)
         };
         let resolved = Resolved {
+            supports: Default::default(),
             modified: set("modified", &self.modified)?,
             added: set("added", &self.added)?,
             removed: set("removed", &self.removed)?,
@@ -95,7 +99,7 @@ fn listed(set: &BTreeSet<Handle>) -> Vec<String> {
 struct DiffEvidence {
     /// file_b handles of listed `modified` items.
     modified: Vec<String>,
-    /// Handles listed both as added (file_b) and as removed (file_a): far moves.
+    /// Surviving handles reported as added after a far move or split.
     moved: Vec<String>,
     /// diff's total modified count; listed items stop at DIFF_CHANGES_LIMIT.
     modified_total: usize,
@@ -106,15 +110,47 @@ struct DiffEvidence {
 }
 
 impl DiffEvidence {
-    fn new(outcome: &crate::topology::DiffOutcome) -> Self {
+    fn new(
+        outcome: &crate::topology::DiffOutcome,
+        source: &BTreeSet<Handle>,
+        staged: &BTreeSet<Handle>,
+        supports: &supports::Supports,
+    ) -> Self {
         let listed = |status: &'static str| outcome.changes.iter().filter(move |c| c.status == status);
-        let removed: BTreeSet<&String> = listed("removed")
+        // A split can pair the old geometry with its longer, newly allocated
+        // child. The original must then also appear as an added geometry.
+        // Require both diff records and the actual handle-set transition.
+        let mut displaced: BTreeSet<&String> = listed("removed")
             .filter_map(|c| c.source_handle.as_ref())
             .collect();
+        for item in listed("modified") {
+            if let (Some(old), Ok(new)) = (&item.source_handle, handle(&item.handle)) {
+                if staged.contains(&new) && !source.contains(&new)
+                    && handle(old).is_ok_and(|h| source.contains(&h) && staged.contains(&h))
+                {
+                    displaced.insert(old);
+                }
+            }
+        }
+        // A reconnect can spatially pair one changed support with its
+        // neighbour. Follow only complete chains on the verified LINEs,
+        // from an actual removal to an actual addition.
+        let lines = &supports.reconnected;
+        let member = |s: &String| handle(s).is_ok_and(|h| lines.contains(&h));
+        let mut pending: Vec<_> = displaced.iter().copied().filter(|s| member(s)).collect();
+        while let Some(end) = pending.pop() {
+            for item in listed("modified").filter(|c| c.entity_type == "LINE" && &c.handle == end) {
+                if let Some(old) = item.source_handle.as_ref().filter(|s| member(s)) {
+                    if displaced.insert(old) {
+                        pending.push(old);
+                    }
+                }
+            }
+        }
         DiffEvidence {
-            modified: listed("modified").map(|c| c.handle.clone()).collect(),
+            modified: listed("modified").map(|c| supports.destination(c)).collect(),
             moved: listed("added")
-                .filter(|c| removed.contains(&c.handle))
+                .filter(|c| displaced.contains(&c.handle))
                 .map(|c| c.handle.clone())
                 .collect(),
             modified_total: outcome.modified,
@@ -148,7 +184,7 @@ pub(super) fn compare(
         source_model,
         staged_model,
         readback_modified,
-        &DiffEvidence::new(&outcome),
+        &DiffEvidence::new(&outcome, source_model, staged_model, &expected.supports),
         expected,
     )
 }
@@ -194,6 +230,21 @@ fn judge(
             diff_modified.insert(h);
         }
     }
+    // Subdivision can register as a HATCH geometry change. Only accept
+    // paths independently reconstructed and proved topologically equal
+    // by reference_changes. A moved support is never a subdivision.
+    let links = &expected.supports.references;
+    if let Some(keep) = expected.supports.merged {
+        if diff_modified != BTreeSet::from([keep]) || diff.listed_changes < diff.total_changes {
+            return Err(crate::CadError::closed_world_unverified("unexpected geometry change during HATCH merge"));
+        }
+    } else if !links.is_empty() && (!links.is_subset(source_model) || !links.is_subset(staged_model)
+        || !diff.moved.is_empty() || !diff_modified.is_subset(&expected.supports.subdivided)
+        || diff.listed_changes < diff.total_changes)
+    {
+        return Err(crate::CadError::closed_world_unverified("unexpected geometry change during rebind"));
+    }
+    diff_modified.extend(links);
     if diff_modified != *readback_modified {
         if diff.listed_changes < diff.total_changes {
             return Err(crate::CadError::closed_world_unverified(format!(
@@ -208,6 +259,7 @@ fn judge(
         )));
     }
     let actual = Resolved {
+        supports: Default::default(),
         modified: diff_modified,
         added: staged_model.difference(source_model).copied().collect(),
         removed: source_model.difference(staged_model).copied().collect(),
@@ -227,7 +279,8 @@ fn judge(
             .collect();
         return Err(crate::CadError::expected_changes_mismatch(parts.join("; ")));
     }
-    Ok(json!({"basis":"readback+diff","modified":listed(&actual.modified),
+    let basis = if links.is_empty() { "readback+diff" } else { "readback+diff+references" };
+    Ok(json!({"basis":basis,"modified":listed(&actual.modified),
         "added":listed(&actual.added),"removed":listed(&actual.removed),
         "representation_only":diff.representation_only}))
 }
@@ -259,6 +312,7 @@ mod tests {
 
     fn declared(modified: &[u64], added: &[u64], removed: &[u64]) -> Resolved {
         Resolved {
+            supports: Default::default(),
             modified: set(modified),
             added: set(added),
             removed: set(removed),

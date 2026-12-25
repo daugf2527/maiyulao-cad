@@ -46,7 +46,14 @@ pub(super) fn collect_known_handles(doc: &CadDocument) -> std::collections::Hash
                         handles.insert(sh);
                     }
                 }
+                EntityType::PolygonMesh(m) => {
+                    handles.extend(m.vertices.iter().map(|v| v.common.handle)
+                        .chain(m.seqend_handle).filter(|h| !h.is_null()));
+                }
                 EntityType::Polyline3D(p) => {
+                    if let Some(sh) = p.seqend_handle.filter(|h| !h.is_null()) {
+                        handles.insert(sh);
+                    }
                     for v in &p.vertices {
                         if !v.handle.is_null() {
                             handles.insert(v.handle);
@@ -98,6 +105,37 @@ pub(super) fn collect_known_handles(doc: &CadDocument) -> std::collections::Hash
     }
     handles.remove(&acadrust::Handle::NULL);
     handles
+}
+
+// R2007 VISUALSTYLE uses a mandatory ACAD version pair. Only accept an
+// insertion at the front, with the entire original payload still present.
+fn legacy_style_xdata(
+    source: &CadDocument,
+    saved: &CadDocument,
+    h: acadrust::Handle,
+    expected: &acadrust::xdata::ExtendedData,
+    actual: &acadrust::xdata::ExtendedData,
+) -> bool {
+    use acadrust::{objects::ObjectType, xdata::XDataValue, DxfVersion};
+    if ![source, saved].iter().all(|doc| {
+        doc.version == DxfVersion::AC1021
+            && doc.dwg_source_version == Some(doc.version)
+            && matches!(doc.objects.get(&h), Some(ObjectType::VisualStyle(v)) if v.handle == h)
+    }) {
+        return false;
+    }
+    let Some(acad) = expected.get_record("ACAD") else {
+        return false;
+    };
+    let marker = XDataValue::String("AcDbSavedByObjectVersion".into());
+    if acad.application_name != "ACAD" || acad.values.contains(&marker) {
+        return false;
+    }
+    let mut encoded = acad.clone();
+    encoded.values.splice(0..0, [marker, XDataValue::Integer16(0)]);
+    let mut records = expected.clone();
+    records.upsert_record(encoded);
+    records.records() == actual.records()
 }
 
 fn classify_xdata_diff(
@@ -192,6 +230,8 @@ pub(crate) fn writeback_fidelity_report(
     actual: &CadDocument,
 ) -> WritebackFidelityReport {
     let mut issues = Vec::new();
+    let ids = super::r12::Identities::new(expected, actual);
+    let indexed = super::r12::native(expected, actual);
     let known_handles = collect_known_handles(expected);
     if expected.version != actual.version {
         issues.push(format!(
@@ -254,8 +294,10 @@ pub(crate) fn writeback_fidelity_report(
     // Several SHX shape records can legitimately share the empty name.
     let by_handle: std::collections::HashMap<_,_> =
         actual.text_styles.iter().map(|s| (s.handle,s)).collect();
+    let mut ordered = actual.text_styles.iter();
     for style in expected.text_styles.iter() {
-        if by_handle.get(&style.handle).is_none_or(|s| {
+        let saved = if indexed { ordered.next() } else { by_handle.get(&style.handle).copied() };
+        if saved.is_none_or(|s| {
             style.name != s.name || style.flags != s.flags
                 || style.font_file != s.font_file || style.big_font_file != s.big_font_file
                 || style.true_type_font != s.true_type_font || style.is_vertical != s.is_vertical
@@ -267,6 +309,9 @@ pub(crate) fn writeback_fidelity_report(
             text_styles.record(style.handle);
         }
     }
+    if indexed && ordered.next().is_some() {
+        issues.push("extra_text_styles".into());
+    }
     text_styles.report("text_style_content", &mut issues);
     let mut blocks = 0usize;
     let mut xrefs = 0usize;
@@ -274,15 +319,15 @@ pub(crate) fn writeback_fidelity_report(
     // DXF may materialize implicit sort keys, so compare effective order.
     let before_order = crate::rich_ir::SortOrderIndex::build(expected);
     let after_order = crate::rich_ir::SortOrderIndex::build(actual);
-    // DWG can renumber the *D display blocks. Match only anonymous dimension
-    // graphics by persistent identity; ordinary named definitions stay strict.
-    let dimension_blocks: std::collections::HashMap<_,_> = actual.block_records.iter()
-        .filter(|b| b.is_anonymous() && b.name.starts_with("*D") && !b.handle.is_null())
+    // DWG can renumber flagged anonymous records on reopen.
+    let anonymous_blocks: std::collections::HashMap<_,_> = actual.block_records.iter()
+        .filter(|b| b.flags.anonymous && !b.handle.is_null())
         .map(|b| (b.handle, b)).collect();
     let mut renumbered = std::collections::HashMap::new();
     for br in expected.block_records.iter() {
-        let saved = if br.is_anonymous() && br.name.starts_with("*D") {
-            dimension_blocks.get(&br.handle).copied()
+        let saved = if br.flags.anonymous && !br.handle.is_null() {
+            anonymous_blocks.get(&br.handle).copied()
+                .filter(|b| conservation::same_block_identity(expected, actual, br, b))
         } else {
             actual.block_records.get(&br.name)
         };
@@ -293,7 +338,7 @@ pub(crate) fn writeback_fidelity_report(
         if br.name != saved.name && br.is_anonymous() && br.name.starts_with("*D") {
             renumbered.insert(br.name.as_str(), saved.name.as_str());
         }
-        if br.handle != saved.handle
+        if ids.block(br.handle) != saved.handle
             || br.entity_handles != saved.entity_handles
             || before_order.handle_view(br.handle,&br.entity_handles)
                 != after_order.handle_view(saved.handle,&saved.entity_handles)
@@ -337,12 +382,14 @@ pub(crate) fn writeback_fidelity_report(
         };
         let mut entity_lossy = false;
         if crate::dxftype_name(e) != crate::dxftype_name(saved)
-            || !conservation::same_common(e.common(), saved.common())
+            || !conservation::same_owned(e.common(), saved.common(), ids.block(e.common().owner_handle))
         {
             common.record(handle);
             entity_lossy = true;
         }
-        let same = if let EntityType::Dimension(dim) = e {
+        let same = if cad_kernel::as_insert(e).is_some() {
+            conservation::same_insert(expected, actual, e, saved)
+        } else if let EntityType::Dimension(dim) = e {
             if let Some(name) = renumbered.get(dim.base().block_name.as_str()) {
                 let mut normalized = dim.clone();
                 normalized.base_mut().block_name = (*name).into();
@@ -417,20 +464,17 @@ pub(crate) fn writeback_fidelity_report(
     geometry.report("entity_geometry", &mut issues);
     attributes.report("entity_attributes", &mut issues);
     let actual_known_handles = collect_known_handles(actual);
-    let mut obj_xdata_keys: Vec<acadrust::Handle> = expected.object_xdata.keys().copied().collect();
-    obj_xdata_keys.sort_by_key(|h| h.value());
-    for h in obj_xdata_keys {
-        if !actual_known_handles.contains(&h) {
-            continue;
-        }
-        let Some(exp_xd) = expected.object_xdata.get(&h) else {
-            continue;
-        };
-        if exp_xd.is_empty() {
+    let mut entries: Vec<_> = expected.object_xdata.iter().collect();
+    entries.sort_unstable_by_key(|(h, _)| h.value());
+    for (&h, exp_xd) in entries {
+        if exp_xd.is_empty() || !actual_known_handles.contains(&h) {
             continue;
         }
         let empty = acadrust::xdata::ExtendedData::default();
         let act_xd = actual.object_xdata.get(&h).unwrap_or(&empty);
+        if legacy_style_xdata(expected, actual, h, exp_xd, act_xd) {
+            continue;
+        }
         classify_xdata_diff(
             &format!("object {:X}", h.value()),
             exp_xd,
@@ -447,9 +491,9 @@ pub(crate) fn writeback_fidelity_report(
         if expected.is_unwritten_object(obj) {
             continue;
         }
-        match actual.objects.get(&h) {
+        match actual.objects.get(&ids.object(h)) {
             None => objects_missing += 1,
-            Some(saved) if !super::references::same_object(obj, saved) => object_content.record(h),
+            Some(saved) if !ids.same_object(obj, saved) => object_content.record(h),
             _ => {}
         }
     }
@@ -535,6 +579,7 @@ pub(crate) fn verify_doc_settings(
             )));
         }
     }
+    let ids = super::r12::Identities::new(expected, actual);
     for obj in expected.objects.values() {
         if let ObjectType::Layout(l) = obj {
             if l.viewports.is_empty() {
@@ -560,7 +605,7 @@ pub(crate) fn verify_doc_settings(
                 || !near(l.plot_origin_y, saved.plot_origin_y)
                 || !near(l.plot_scale_numerator, saved.plot_scale_numerator)
                 || !near(l.plot_scale_denominator, saved.plot_scale_denominator)
-                || l.block_record != saved.block_record
+                || ids.block(l.block_record) != saved.block_record
             {
                 return Err(crate::CadError::runtime(format!(
                     "layout settings changed: {}",
@@ -581,4 +626,51 @@ pub(crate) fn verify_doc_settings(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod legacy_style_tests {
+    use super::*;
+    use acadrust::{
+        objects::{ObjectType, VisualStyle},
+        xdata::{ExtendedData, ExtendedDataRecord, XDataValue},
+        DxfVersion,
+    };
+
+    #[test]
+    fn marker_is_specific_to_the_version_object_application_and_payload() {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1021);
+        doc.dwg_source_version = Some(doc.version);
+        let mut style = VisualStyle::new();
+        let id = doc.allocate_handle();
+        style.handle = id;
+        doc.objects.insert(id, ObjectType::VisualStyle(style));
+        let payload = |app: &str, marker: Option<i16>, number: i16| {
+            let mut data = ExtendedData::default();
+            let mut record = ExtendedDataRecord::new(app);
+            if let Some(version) = marker {
+                record.add_value(XDataValue::String("AcDbSavedByObjectVersion".into()));
+                record.add_value(XDataValue::Integer16(version));
+            }
+            record.add_value(XDataValue::Integer16(number));
+            data.add_record(record);
+            data
+        };
+        let old = payload("ACAD", None, 7);
+        let saved = payload("ACAD", Some(0), 7);
+        assert!(legacy_style_xdata(&doc, &doc, id, &old, &saved));
+        for bad in [
+            payload("ACAD", Some(1), 7),
+            payload("ACAD", Some(0), 8),
+            payload("OTHER", Some(0), 7),
+        ] {
+            assert!(!legacy_style_xdata(&doc, &doc, id, &old, &bad));
+        }
+        let mut changed = doc.clone();
+        changed.objects.remove(&id);
+        assert!(!legacy_style_xdata(&doc, &changed, id, &old, &saved));
+        doc.version = DxfVersion::AC1024;
+        doc.dwg_source_version = Some(doc.version);
+        assert!(!legacy_style_xdata(&doc, &doc, id, &old, &saved));
+    }
 }

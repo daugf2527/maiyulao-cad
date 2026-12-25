@@ -1,5 +1,5 @@
 //! Host bridge for explicit vector-PDF materialization (`cad.importPdf` & `doc.saveAs`).
-//! All writes flow through `writeback::publish_document_checked` + `drawing::validation::verify`.
+//! Re-encodes use drawing validation. Immutable DWG copies use full content verification.
 
 use std::path::Path;
 
@@ -252,11 +252,12 @@ pub(super) fn import_pdf_in_process(
 }
 
 pub(super) fn save_doc_as_in_process(
-    cached: &crate::doc_loader::CachedCadDoc,
-    src_path: &Path,
+    opened: &super::doc_handle::OpenDocHandle,
     out_path: &Path,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    let cached = &opened.cached;
+    let src_path = &opened.path;
     let out_str = out_path.to_string_lossy();
     let (target, format) = crate::drawing::new_target(&out_str)?;
     let is_pdf = src_path
@@ -277,23 +278,58 @@ pub(super) fn save_doc_as_in_process(
         ));
     }
 
+    let doc = &cached.doc;
+    let native_dwg = format == "dwg"
+        && src_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dwg"));
+    if native_dwg && doc.dwg_source_version == Some(doc.version) && opts.is_none_or(Map::is_empty) {
+        crate::writeback::publish_dwg_snapshot(
+            src_path, target, opened.version, cached.probe.file_size_bytes,
+        ).map_err(String::from)?;
+        return Ok(json!({
+            "ok": true, "out_path": out_str, "format": format,
+            "version": format!("{:?}", doc.version),
+            "insertion_units": doc.header.insertion_units,
+            "entity_count": doc.entities().count(),
+            "write_mode": "byte_copy",
+        }));
+    }
+    if native_dwg && crate::writeback::incomplete_source(&cached.probe) {
+        let probe = &cached.probe;
+        return Err(crate::CadError::lossy_write_refused(format!(
+            "Incomplete DWG source (skipped={}, recovered={}, invalid={}, unknown={})",
+            probe.skipped_records, probe.recovered_errors, probe.invalid_entities, probe.unknown_entities
+        )).into());
+    }
+    if native_dwg {
+        crate::writeback::inventory::source(src_path, doc).map_err(String::from)?;
+    }
     let mut doc: CadDocument = (*cached.doc).clone();
     if is_pdf {
         doc.version = DxfVersion::AC1027;
     }
     let is_dwg = format == "dwg";
-    publish_document_checked(
+    crate::writeback::publish_document_checked_typed(
         target,
         is_dwg,
         PublishMode::CreateNew,
-        None,
+        Some(crate::writeback::SourceGuard { path: src_path, version: Some(opened.version) }),
         &doc,
-        |read| crate::drawing::validation::verify(&doc, read),
-    )?;
+        |read| {
+            crate::drawing::validation::verify(&doc, read).map_err(crate::CadError::from)?;
+            if native_dwg {
+                let issues = crate::writeback::writeback_differences(&doc, read);
+                if !issues.is_empty() {
+                    return Err(crate::CadError::lossy_write_refused(issues.join(", ")));
+                }
+            }
+            Ok(())
+        },
+    ).map_err(String::from)?;
     Ok(json!({
         "ok": true,
         "out_path": out_str,
         "format": format,
+        "write_mode": "reencode",
         "version": format!("{:?}", doc.version),
         "insertion_units": doc.header.insertion_units,
         "entity_count": doc.entities().count(),

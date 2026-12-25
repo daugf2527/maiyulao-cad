@@ -1108,7 +1108,10 @@ impl NativeDrawingBuilder {
             crate::writeback::PublishMode::CreateNew,
             None,
             &self.doc,
-            |read| validation::verify(&self.doc, read),
+            |read| {
+                validation::verify(&self.doc, read)?;
+                self.batch.new_hatches.verify(&self.doc, read).map_err(String::from)
+            },
         )?;
         let publish_us = t_pub.elapsed().as_micros() as u64;
         if crate::cad_trace::is_enabled() {

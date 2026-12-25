@@ -5,20 +5,28 @@
 //! reciprocal `{ACAD_REACTORS -> hatch_handle}` link.
 //!
 //! Safety & conservation rules:
-//! 1. Never strip `is_associative`, `boundary_handles`, or `{ACAD_REACTORS}`.
+//! 1. Propagation never strips `is_associative`, `boundary_handles`, or `{ACAD_REACTORS}`.
 //! 2. Require exact reciprocity (`ReactorsPointingTo(H) == BoundaryHandlesOf(H)`),
 //!    unlocked layers, top-level `*Model_Space` ownership, planar XY geometry, and
 //!    zero external parameter / `AssocDependency` drivers on `H` or its boundaries.
 //! 3. Require coherent in-place similarity transforms (`move`, `rotate`, uniform
 //!    positive `scale`): every boundary entity in `B(H)` must receive the exact
-//!    same similarity transform in the transaction batch. Partial boundary edits,
-//!    mismatched transforms, copies, deletions, trims, splits, or endpoint-only
+//!    same similarity transform, except for partial boundary translations that
+//!    preserve verified loop topology in hatch_loop. Other partial edits,
+//!    mismatched transforms, copies, ordinary deletions, trims, splits, or endpoint-only
 //!    `set` edits are refused before publication.
+//!    Exact subdivision and inverse joins use relink. Single-support
+//!    detachment is verified separately in erase.
 //! 4. Automatically propagate that identical similarity transform once to `H`
 //!    (or verify a matching explicit transform on `H` without double-applying),
 //!    record `H` in `batch.modified` + `batch.propagated_hatches`, set
 //!    `batch.associations_updated = true`, and verify reciprocal links + area
 //!    scaling on fresh disk readback.
+
+mod created;
+pub(super) use created::Created;
+mod dispatch;
+pub(super) use dispatch::{check_references, reconcile_and_propagate, verify_readback};
 
 use super::{
     batch::{hex, Batch},
@@ -47,6 +55,14 @@ pub(super) enum Similarity {
     Translate(Point),
     Rotate { center: Point, angle_deg: f64 },
     Scale { center: Point, factor: f64 },
+}
+
+pub(super) enum HatchUpdate {
+    Whole(Similarity),
+    Loops {
+        paths: Vec<acadrust::entities::hatch::BoundaryPath>,
+        seeds: Vec<acadrust::Vector2>,
+    },
 }
 
 impl Similarity {
@@ -127,6 +143,14 @@ pub(super) fn local_associative_hatch_boundaries(
     doc: &CadDocument,
     hatch_id: Handle,
 ) -> Option<BTreeSet<Handle>> {
+    checked_boundaries(doc, hatch_id, &HashSet::new())
+}
+
+fn checked_boundaries(
+    doc: &CadDocument,
+    hatch_id: Handle,
+    endpoints: &HashSet<(Handle, Handle)>,
+) -> Option<BTreeSet<Handle>> {
     let model = doc.block_records.get("*Model_Space")?.handle;
     let EntityType::Hatch(hatch) = doc.get_entity(hatch_id)? else {
         return None;
@@ -158,13 +182,15 @@ pub(super) fn local_associative_hatch_boundaries(
             }
             let be = doc.get_entity(bh)?;
             let bc = be.common();
+            let joint = super::dim_links::joint::link(doc, bh).filter(|l| l.hatch == hatch_id);
             if bc.owner_handle != model
                 || doc.layers.get(&bc.layer).is_none_or(|l| l.is_locked())
-                || bc.xdictionary_handle.is_some()
-                || !bc.reactors.contains(&hatch_id)
-                || !is_planar_xy_boundary_entity(be)
+                || bc.reactors.iter().filter(|&&r| r == hatch_id).count() != 1
+                || joint.is_none() && (bc.xdictionary_handle.is_some() || !is_planar_xy_boundary_entity(be))
                 || bc.reactors.iter().any(|&r| {
                     !is_reciprocal_group(doc, r, bh)
+                        && !joint.is_some_and(|link| link.id == r)
+                        && !endpoints.contains(&(r, bh))
                         && !matches!(doc.get_entity(r), Some(EntityType::Hatch(_)))
                 })
             {
@@ -247,7 +273,7 @@ pub(super) struct NewHatch {
 /// covers hatches that were saved before. The rule is the same: every boundary
 /// needs the same similarity transform.
 pub(super) fn follow_new_hatches(doc: &mut CadDocument, batch: &mut Batch) -> Result<(), String> {
-    for NewHatch { hatch, boundaries } in std::mem::take(&mut batch.new_hatches) {
+    for NewHatch { hatch, boundaries } in std::mem::take(&mut batch.pending_hatches) {
         let hatch_moved = batch.touch_count(hatch) > 0;
         if !hatch_moved && boundaries.iter().all(|&(h, n)| batch.touch_count(h) == n) {
             continue;
@@ -288,10 +314,20 @@ pub(super) struct AssociativeHatchIndex {
     reactor_sources_to_hatch: HashMap<Handle, BTreeSet<Handle>>,
     pub boundary_to_hatches: HashMap<Handle, BTreeSet<Handle>>,
     externally_blocked: HashSet<Handle>,
+    endpoints: HashSet<(Handle, Handle)>,
 }
 
 impl AssociativeHatchIndex {
     pub fn build(doc: &CadDocument) -> Result<Self, crate::CadError> {
+        Self::with_endpoints(doc, HashSet::new())
+    }
+
+    // Only a subdivision transaction can prove that a direct endpoint snap
+    // remains fixed while responsibility moves between two LINE handles.
+    pub(super) fn with_endpoints(
+        doc: &CadDocument,
+        endpoints: HashSet<(Handle, Handle)>,
+    ) -> Result<Self, crate::CadError> {
         let mut reactor_sources_to_hatch: HashMap<Handle, BTreeSet<Handle>> = HashMap::new();
         let mut boundary_to_hatches: HashMap<Handle, BTreeSet<Handle>> = HashMap::new();
         let mut candidates: HashSet<Handle> = HashSet::new();
@@ -328,7 +364,9 @@ impl AssociativeHatchIndex {
                     return Ok(());
                 }
                 if kind == "parameter"
-                    || matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
+                    || (matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
+                        && !(kind == "DIMASSOC" && endpoints.contains(&(owner, target)))
+                        && !super::dim_links::joint::link(doc, target).is_some_and(|link| link.id == owner))
                     || (kind == "HATCH boundary"
                         && matches!(doc.get_entity(target), Some(EntityType::Hatch(_))))
                 {
@@ -342,6 +380,7 @@ impl AssociativeHatchIndex {
             reactor_sources_to_hatch,
             boundary_to_hatches,
             externally_blocked,
+            endpoints,
         })
     }
 
@@ -349,7 +388,7 @@ impl AssociativeHatchIndex {
         if self.externally_blocked.contains(&hatch_id) {
             return None;
         }
-        let boundaries = local_associative_hatch_boundaries(doc, hatch_id)?;
+        let boundaries = checked_boundaries(doc, hatch_id, &self.endpoints)?;
         if boundaries.iter().any(|bh| self.externally_blocked.contains(bh)) {
             return None;
         }
@@ -377,29 +416,42 @@ pub(super) fn touches_any_hatch(doc: &CadDocument, handles: impl IntoIterator<It
     false
 }
 
-pub(super) fn reconcile_and_propagate(
-    original: &CadDocument,
-    working: &mut CadDocument,
-    batch: &mut Batch,
-) -> Result<(), crate::CadError> {
-    propagate(original, working, batch)?;
-    // Only now: a boundary with just a new link has no transform to propagate.
-    batch.record_links(original);
-    Ok(())
+/// MOVE on a circle drives only the clipped outline. Moving the HATCH
+/// itself also moves the pattern base points, ACAD origin and seed points.
+fn implicit_transform(
+    old: &EntityType,
+    sim: Similarity,
+    circle_only: bool,
+) -> Result<(EntityType, HatchUpdate), crate::CadError> {
+    let mut next = old.clone();
+    let delta = match sim {
+        Similarity::Translate(d) => Some(d),
+        _ => None,
+    };
+    apply_hatch_transform(old, &mut next, delta, &sim.matrix());
+    let update = if circle_only && delta.is_some() {
+        let (EntityType::Hatch(a), EntityType::Hatch(b)) = (old, &mut next) else {
+            return Err(crate::CadError::runtime("lost associative HATCH"));
+        };
+        b.common.clone_from(&a.common);
+        b.common.raw_record = None;
+        b.pattern.clone_from(&a.pattern);
+        b.seed_points.clone_from(&a.seed_points);
+        HatchUpdate::Loops {
+            paths: b.paths.clone(),
+            seeds: b.seed_points.clone(),
+        }
+    } else {
+        HatchUpdate::Whole(sim)
+    };
+    Ok((next, update))
 }
 
-fn propagate(
+fn affected(
     original: &CadDocument,
-    working: &mut CadDocument,
-    batch: &mut Batch,
-) -> Result<(), crate::CadError> {
-    if !touches_any_hatch(
-        original,
-        batch.modified.iter().chain(&batch.deleted).copied(),
-    ) {
-        return Ok(());
-    }
-    let index = AssociativeHatchIndex::build(original)?;
+    batch: &Batch,
+    index: &AssociativeHatchIndex,
+) -> BTreeSet<Handle> {
     let mut affected_hatches = BTreeSet::new();
     for &h in batch.modified.iter().chain(&batch.deleted) {
         if let Some(EntityType::Hatch(hatch)) = original.get_entity(h) {
@@ -418,21 +470,39 @@ fn propagate(
             affected_hatches.extend(hatches.iter().copied());
         }
     }
+    affected_hatches
+}
 
-    for h_hatch in affected_hatches {
-        let Some(boundaries) = index.verified_boundaries(original, h_hatch) else {
-            return Err(crate::CadError::invalid_args(format!(
-                "associative HATCH {:X} has non-reciprocal, locked or externally constrained boundary links",
-                h_hatch.value()
-            )));
-        };
-        if batch.deleted.contains(&h_hatch) || boundaries.iter().any(|bh| batch.deleted.contains(bh))
+fn propagate_hatches(
+    original: &CadDocument,
+    working: &mut CadDocument,
+    batch: &mut Batch,
+    hatches: std::collections::BTreeMap<Handle, BTreeSet<Handle>>,
+) -> Result<(), crate::CadError> {
+    for (h_hatch, boundaries) in hatches {
+        crate::cache_version::check_cancelled()?;
+        if boundaries.iter().any(|h| !batch.modified.contains(h))
+            && boundaries.iter().any(|h| batch.modified.contains(h))
         {
-            return Err(crate::CadError::invalid_args(format!(
-                "cannot delete associative HATCH {:X} or its boundary entities",
-                h_hatch.value()
-            )));
+            if boundaries.iter().any(|&h| matches!(original.get_entity(h), Some(EntityType::Dimension(_)))) {
+                return Err(crate::CadError::invalid_args("DIMENSION text island requires a whole HATCH move"));
+            }
+            let update = super::hatch_loop::rebuild(original, working, batch, h_hatch, &boundaries)
+                .map_err(|err| match err {
+                    crate::CadError::InvalidArgs(why) => crate::CadError::invalid_args(format!(
+                        "associative HATCH {:X} requires co-transforming all {} boundary handles [{}]: {why}",
+                        h_hatch.value(), boundaries.len(), format_handles(&boundaries)
+                    )),
+                    other => other,
+                })?;
+            if original.get_entity(h_hatch) != working.get_entity(h_hatch) {
+                batch.modified.insert(h_hatch);
+            }
+            batch.propagated_hatches.insert(h_hatch, update);
+            batch.associations_updated = true;
+            continue;
         }
+        super::hatch_loop::verify_supports(original, h_hatch)?;
         let Some(&first_bh) = boundaries.iter().next() else {
             return Err(crate::CadError::invalid_args(format!(
                 "associative HATCH {:X} has no boundary entities",
@@ -485,18 +555,28 @@ fn propagate(
                     h_hatch.value(),
                 )));
             }
-            batch.propagated_hatches.insert(h_hatch, sim);
+            batch.propagated_hatches.insert(h_hatch, HatchUpdate::Whole(sim));
             batch.associations_updated = true;
         } else {
             let old = original
                 .get_entity(h_hatch)
                 .ok_or_else(|| crate::CadError::runtime("missing associative HATCH"))?;
-            let next = transformed_hatch(old, sim).map_err(crate::CadError::invalid_args)?;
+            let circle_only = boundaries.len() == 1
+                && matches!(original.get_entity(first_bh), Some(EntityType::Circle(_)));
+            let (next, update) = implicit_transform(old, sim, circle_only)?;
+            if crate::text_decode::entity_has_invalid_coords(&next)
+                || crate::writeback::same_geometry_payload(old, &next)
+            {
+                return Err(crate::CadError::invalid_args(format!(
+                    "associative HATCH {:X} geometry unchanged or beyond coordinate precision",
+                    h_hatch.value(),
+                )));
+            }
             *working
                 .get_entity_mut(h_hatch)
                 .ok_or_else(|| crate::CadError::runtime("lost associative HATCH"))? = next;
             batch.modified.insert(h_hatch);
-            batch.propagated_hatches.insert(h_hatch, sim);
+            batch.propagated_hatches.insert(h_hatch, update);
             batch.associations_updated = true;
         }
     }
@@ -506,12 +586,12 @@ fn propagate(
 /// Verify on freshly re-read document that every propagated associative HATCH
 /// retained `is_associative`, exact `boundary_handles`, reciprocal `{ACAD_REACTORS}`,
 /// and scaled/conserved loop area.
-pub(super) fn verify_readback(
+fn verify_hatches(
     original: &CadDocument,
     read: &CadDocument,
     batch: &Batch,
 ) -> Result<(), crate::CadError> {
-    for (&h_hatch, &sim) in &batch.propagated_hatches {
+    for (&h_hatch, update) in &batch.propagated_hatches {
         let Some(EntityType::Hatch(orig_h)) = original.get_entity(h_hatch) else {
             return Err(crate::CadError::lossy_write_refused(
                 "missing original associative HATCH",
@@ -529,6 +609,8 @@ pub(super) fn verify_readback(
                 h_hatch.value()
             )));
         }
+        super::hatch_loop::verify_supports(read, h_hatch)
+            .map_err(|e| crate::CadError::lossy_write_refused(format!("HATCH {h_hatch} on readback: {e}")))?;
         for (op, rp) in orig_h.paths.iter().zip(&read_h.paths) {
             if op.boundary_handles != rp.boundary_handles {
                 return Err(crate::CadError::lossy_write_refused(format!(
@@ -544,7 +626,7 @@ pub(super) fn verify_readback(
                         bh.value()
                     )));
                 };
-                if !be.common().reactors.contains(&h_hatch) {
+                if be.common().reactors.iter().filter(|&&r| r == h_hatch).count() != 1 {
                     return Err(crate::CadError::lossy_write_refused(format!(
                         "boundary {:X} lost reactor to HATCH {:X} on readback",
                         bh.value(),
@@ -553,6 +635,19 @@ pub(super) fn verify_readback(
                 }
             }
         }
+        let sim = match update {
+            HatchUpdate::Whole(sim) => sim,
+            HatchUpdate::Loops { paths, seeds } => {
+                if read_h.paths != *paths
+                    || read_h.seed_points != *seeds
+                    || read_h.pattern != orig_h.pattern
+                    || read_h.stored_pattern_origin() != orig_h.stored_pattern_origin()
+                {
+                    return Err(crate::CadError::lossy_write_refused(format!("HATCH {h_hatch} loop changed on readback")));
+                }
+                continue;
+            }
+        };
         if let (Some(a0), Some(a1)) = (orig_h.area(), read_h.area()) {
             let expected = a0 * sim.area_factor();
             if a0 > 0.
@@ -751,7 +846,7 @@ pub(super) fn create_from_refs(
     hatch.is_associative = true;
     super::properties::pattern(
         &mut hatch,
-        doc.header.insertion_units,
+        doc.header.measurement,
         super::properties::HatchStyleOpts {
             name: payload.pattern.as_deref(),
             scale: payload.pattern_scale,
@@ -775,17 +870,18 @@ pub(super) fn create_from_refs(
         let be = doc
             .get_entity_mut(*bh)
             .ok_or("missing associative boundary entity")?;
+        be.common_mut().raw_record = None;
         let reactors = &mut be.common_mut().reactors;
         if !reactors.contains(&hatch_handle) {
             reactors.push(hatch_handle);
         }
-        batch.linked.insert(*bh);
     }
     if local_associative_hatch_boundaries(doc, hatch_handle).is_none() {
         return Err("associative hatch failed reciprocal boundary verification".into());
     }
     let boundaries = bound_handles.iter().map(|&h| (h, batch.touch_count(h))).collect();
-    batch.new_hatches.push(NewHatch { hatch: hatch_handle, boundaries });
+    batch.pending_hatches.push(NewHatch { hatch: hatch_handle, boundaries });
+    batch.new_hatches.register(hatch_handle, bound_handles);
     Ok(hatch_handle)
 }
 

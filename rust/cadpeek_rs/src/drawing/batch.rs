@@ -7,11 +7,13 @@ use super::{
 };
 use acadrust::{CadDocument, EntityType, Handle};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(super) fn hex(h: Handle) -> String {
     format!("{:X}", h.value())
 }
+
+mod sequence;
 
 const MAX_EXPANDED_BLOCK_COST: usize = 500_000;
 
@@ -85,13 +87,22 @@ pub(super) struct Batch {
     aliases: HashMap<String, Handle>,
     created: Vec<(usize, String, Option<String>, Handle)>,
     pub modified: HashSet<Handle>,
-    /// Boundaries that gained the reactor of a new associative HATCH.
-    pub linked: HashSet<Handle>,
+    pub annotation_labels: HashSet<Handle>,
+    pub driven_dimensions: BTreeSet<Handle>,
+    pub dimension_edges: HashSet<(Handle, Handle)>,
+    pub detached_hatches: HashSet<Handle>,
+    pub detach: super::erase::Detachment,
+    pub retired_links: HashMap<(Handle, Handle), &'static str>,
+    pub relink: Option<super::relink::Links>,
+    pub reconnected: BTreeSet<Handle>,
+    pub endpoint_edit: Option<Handle>,
+    pub sequence_cuts: BTreeSet<Handle>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
     touch_counts: HashMap<Handle, usize>,
-    pub propagated_hatches: HashMap<Handle, super::associative::Similarity>,
-    pub new_hatches: Vec<super::associative::NewHatch>,
+    pub pending_hatches: Vec<super::associative::NewHatch>,
+    pub new_hatches: super::associative::Created,
+    pub propagated_hatches: HashMap<Handle, super::associative::HatchUpdate>,
     pub changes: Vec<Value>,
     pub actions: Vec<Change>,
     pub associations_updated: bool,
@@ -130,7 +141,7 @@ pub(super) fn handle(s: &str) -> Result<Handle, String> {
 }
 
 impl Batch {
-    pub fn reserve(&mut self, count: usize, weight: usize) -> Result<(), String> {
+    fn check_entity_limit(&self, count: usize) -> Result<(), String> {
         let cap = if self.max_entities == 0 {
             super::MAX_DRAWING_ENTITIES
         } else {
@@ -139,6 +150,11 @@ impl Batch {
         if self.created.len().saturating_add(count) > cap {
             return Err(format!("maximum {cap} generated Model entities"));
         }
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, count: usize, weight: usize) -> Result<(), String> {
+        self.check_entity_limit(count)?;
         self.budget = self
             .budget
             .checked_sub(count.saturating_mul(weight.max(1)))
@@ -205,24 +221,14 @@ impl Batch {
         }
         Ok(())
     }
-    /// List source entities whose only change is a new link as modified. `linked`
-    /// keeps exactly those, so `geometry_modified` can tell them apart.
-    pub(super) fn record_links(&mut self, original: &CadDocument) {
-        let modified = &self.modified;
-        self.linked
-            .retain(|h| original.get_entity(*h).is_some() && !modified.contains(h));
-        self.modified.extend(&self.linked);
-    }
-    /// Modified entities without those that only gained a link: a new reactor
-    /// cannot invalidate what other objects take from the entity.
-    pub(super) fn geometry_modified(&self) -> HashSet<Handle> {
-        self.modified.difference(&self.linked).copied().collect()
-    }
     pub(super) fn touch_count(&self, h: Handle) -> usize {
         self.touch_counts.get(&h).copied().unwrap_or(0)
     }
     fn record_non_similarity_touches(&mut self, before: &HashSet<Handle>, outputs: &[Handle]) {
-        for &h in self.modified.difference(before).chain(outputs.iter()) {
+        // A retained output is also in the newly modified set. Count it
+        // once for this command, but count it again on subsequent edits.
+        let other = outputs.iter().filter(|h| before.contains(h) || !self.modified.contains(h));
+        for &h in self.modified.difference(before).chain(other) {
             *self.touch_counts.entry(h).or_insert(0) += 1;
             self.similarities.remove(&h);
         }
@@ -406,10 +412,37 @@ impl Batch {
         ops: Vec<Value>,
         editing: bool,
     ) -> Result<(), String> {
+        self.run_at(doc, ops, editing, 0)
+    }
+
+    fn resolve_handle(&self, raw: &mut Value) -> Result<(), String> {
+        if let Some(key) = raw.as_object_mut().ok_or("expected object")?.remove("ref") {
+            if raw.get("handle_hex").is_some() {
+                return Err("use ref or handle_hex".into());
+            }
+            let h = self
+                .aliases
+                .get(key.as_str().ok_or("invalid ref")?)
+                .ok_or("unknown or forward ref")?;
+            raw["handle_hex"] = json!(hex(*h));
+        } else if !self.editing && raw.get("handle_hex").is_some() {
+            return Err("create requires a previous id".into());
+        }
+        Ok(())
+    }
+
+    fn run_at(
+        &mut self,
+        doc: &mut CadDocument,
+        ops: Vec<Value>,
+        editing: bool,
+        offset: usize,
+    ) -> Result<(), String> {
         self.editing = editing;
+        let single_edit = editing && ops.len() == 1;
         let mut seen = HashSet::new();
         let base = self.created.len();
-        for (i, mut raw) in ops.into_iter().enumerate() {
+        for (i, mut raw) in (offset..).zip(ops) {
             crate::cache_version::check_cancelled()?;
             let run = || -> Result<Value, String> {
                 if editing
@@ -430,20 +463,15 @@ impl Batch {
                 super::field_aliases::normalize(&mut raw);
                 let id = take_id(&mut raw)?;
                 let snaps = snap::points(doc, self, &mut raw)?;
-                if let Some(key) = raw.as_object_mut().ok_or("expected object")?.remove("ref") {
-                    if raw.get("handle_hex").is_some() {
-                        return Err("use ref or handle_hex".into());
-                    }
-                    let h = self
-                        .aliases
-                        .get(key.as_str().ok_or("invalid ref")?)
-                        .ok_or("unknown or forward ref")?;
-                    raw["handle_hex"] = json!(hex(*h));
-                } else if !editing && raw.get("handle_hex").is_some() {
-                    return Err("create requires a previous id".into());
-                }
+                self.resolve_handle(&mut raw)?;
                 let (mut change, outputs, existing) =
-                    if matches!(raw["op"].as_str(), Some("bind_parameter" | "set_parameter")) {
+                    if matches!(raw["on_association"].as_str(), Some("rebind" | "reconnect" | "repair" | "merge_hatches")) {
+                        let result = super::relink::adjust(doc, self, raw, single_edit)?;
+                        for &h in &self.reconnected {
+                            *self.touch_counts.entry(h).or_insert(0) += 1;
+                        }
+                        result
+                    } else if matches!(raw["op"].as_str(), Some("bind_parameter" | "set_parameter")) {
                         let before_mod = self.modified.clone();
                         let (receipt, h) = super::parameters::apply(doc, self, raw)?;
                         self.record_non_similarity_touches(&before_mod, &[h]);
@@ -464,13 +492,16 @@ impl Batch {
                         )
                     ) {
                         let before_mod = self.modified.clone();
-                        let (receipt, out, ex) = derive::apply(doc, self, raw)?;
+                        let (receipt, out, ex) = derive::apply(doc, self, raw, single_edit)?;
                         self.record_non_similarity_touches(&before_mod, &out);
                         (receipt, out, ex)
                     } else {
                         let op: Operation =
                             serde_json::from_value(raw).map_err(|e| e.to_string())?;
                         let action = Change::resolve(doc, op, &mut seen)?;
+                        if action.detach_target().is_some() && !single_edit {
+                            return Err("detach requires a single delete or move operation".into());
+                        }
                         if let Some(h) = action.deletion() {
                             self.deleted.insert(h);
                         }
@@ -598,7 +629,7 @@ mod tests {
                 .map(|id| on("handle_hex", hex(first.reference(id).unwrap())))
                 .to_vec();
             second.run(&mut two_edits, later, true).unwrap();
-            super::super::associative::reconcile_and_propagate(&saved, &mut two_edits, &mut second)
+            super::super::associative::reconcile_and_propagate(&saved, &mut two_edits, &mut second, true)
                 .unwrap();
 
             let fill = entity(&one_edit, &batch, "fill");

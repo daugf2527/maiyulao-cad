@@ -22,6 +22,7 @@ pub(super) struct OpenDocHandle {
     pub auto_rotate: bool,
     pub default_include_hidden: bool,
     pub cached: Arc<CachedCadDoc>,
+    pub snapshot: String,
     pub version: crate::cache_version::FileVersion,
 }
 
@@ -339,7 +340,17 @@ impl OpenDocHandle {
         let (cached, _, version) =
             crate::doc_loader::load_versioned_doc_for_layout(&path_str, &layout, None)
                 .map_err(|e| e.to_string())?;
+        let snapshot = if cached.doc.block_records.iter().any(crate::fidelity_ext::is_xref_block) {
+            let token = crate::scene_ir::drawing_snapshot_version(&path)?;
+            if !version.unchanged(&path) {
+                return Err("InputChanged: drawing changed while resolving references".into());
+            }
+            token
+        } else {
+            version.token()
+        };
         Ok(Self {
+            snapshot,
             path,
             path_str,
             layout,
@@ -427,9 +438,7 @@ impl OpenDocHandle {
                 let sc = self.scene(false)?;
                 serde_json::to_value(sc.hidden_layer_summary()).map_err(|e| e.to_string())
             }
-            // The version this handle was read from, not the one on disk now: an edit built from
-            // these entities must be refused once the file has changed.
-            "snapshotVersion" => Ok(Value::String(self.version.token())),
+            "snapshotVersion" => Ok(Value::String(self.snapshot.clone())),
             "entities" => {
                 if opts
                     .and_then(|o| o.get("expand_blocks"))
@@ -530,7 +539,7 @@ impl OpenDocHandle {
                     .ok_or_else(|| "InvalidArgs: saveAs(outPath, opts?) requires output path".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
                 let s_opts = args.get(1).and_then(Value::as_object);
-                super::pdf_import::save_doc_as_in_process(&self.cached, &self.path, &out_path, s_opts)
+                super::pdf_import::save_doc_as_in_process(self, &out_path, s_opts)
             }
             "note" => {
                 let out_raw = args
@@ -568,22 +577,18 @@ impl OpenDocHandle {
                 .unwrap_or(true),
         };
         let sc = self.scene(decompile_opts.include_hidden)?;
-        let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
-            .map_err(|e| e.to_string())?;
         Ok(decompile_document_with_opts(
             &self.cached.doc,
             &sc,
-            &version.token(),
+            &self.snapshot,
             decompile_opts,
         ))
     }
 
     fn method_decompile_ir(&self, include_hidden: bool) -> Result<Value, String> {
         let sc = self.scene(include_hidden)?;
-        let (_, _, version) = crate::doc_loader::load_versioned_doc(&self.path_str, None)
-            .map_err(|e| e.to_string())?;
         let decompiled =
-            decompile_document(&self.cached.doc, &sc, &version.token(), include_hidden);
+            decompile_document(&self.cached.doc, &sc, &self.snapshot, include_hidden);
         let entities = decompiled
             .get("entities")
             .and_then(Value::as_array)
