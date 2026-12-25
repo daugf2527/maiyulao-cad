@@ -38,6 +38,12 @@ const AC27_HVACDIM_HDR15: [u8; 15] = [
 ];
 const AC27_HVACDIM_MID_HI10: u64 = 5;
 const AC27_HVACDIM_MID_BITS: usize = 34;
+const AC27_FLOORPIPE_HDR32: u64 = 0x1004_49ca;
+const AC27_FLOORPIPE_M16: u64 = 0xb6d7;
+const AC27_FLOORPIPE_SEG_TAG: u64 = 0x72;
+const AC27_FLOORPIPE_SEG_SHORT: u64 = 0x17;
+const AC27_FLOORPIPE_VTX_SEP: u64 = 0x1ca;
+const AC27_FLOORPIPE_A7: u64 = 0xa7;
 
 #[derive(Default)]
 pub(crate) struct TdbMap {
@@ -743,6 +749,99 @@ fn decode_hvac_family(
     None
 }
 
+fn decode_ac27_floorpipe(dxf_name: &str, raw: &[u8], ps: i64) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_mep_after_common(raw, ps)?;
+    if tag != LEGACY_TAG_06
+        || r.read_bits(32)? != AC27_FLOORPIPE_HDR32
+    {
+        return None;
+    }
+    let _header_pt = read_bd3_bounded(&mut r)?;
+    if r.read_bits(16)? != AC27_FLOORPIPE_M16 {
+        return None;
+    }
+    for _ in 0..4 {
+        if r.read_bits(6)? != 0x08 {
+            return None;
+        }
+        let _ = read_bd_strict(&mut r)?;
+        if r.read_bits(8)? != AC27_FLOORPIPE_SEG_TAG {
+            return None;
+        }
+        let t8 = r.read_bits(8)?;
+        if t8 == AC27_FLOORPIPE_SEG_SHORT {
+            continue;
+        }
+        if t8 < 0x10 {
+            skip_bits_checked(&mut r, 64)?;
+        } else {
+            return None;
+        }
+    }
+    if r.read_bits(6)? != 0x0a {
+        return None;
+    }
+    let first_bd = read_bd_strict(&mut r)?;
+    let pts = if first_bd == 0.0 {
+        if r.read_bits(8)? != AC27_FLOORPIPE_A7 || r.read_bits(6)? != 0x0a {
+            return None;
+        }
+        let v0 = read_bd3_bounded(&mut r)?;
+        if r.read_bits(10)? != AC27_FLOORPIPE_VTX_SEP {
+            return None;
+        }
+        let v1 = read_bd3_bounded(&mut r)?;
+        if r.read_bits(8)? != AC27_FLOORPIPE_SEG_TAG || r.read_bits(44)? != 0 {
+            return None;
+        }
+        skip_bits_checked(&mut r, 42)?;
+        let v2 = read_bd3_bounded(&mut r)?;
+        vec![[v0[0], v0[1]], [v1[0], v1[1]], [v2[0], v2[1]]]
+    } else {
+        let y0 = read_bd_strict(&mut r)?;
+        let z0 = read_bd_strict(&mut r)?;
+        if first_bd.abs() > MAX_ABS_SITE_COORD
+            || y0.abs() > MAX_ABS_SITE_COORD
+            || z0.abs() > MAX_ABS_Z
+        {
+            return None;
+        }
+        if r.read_bits(10)? != AC27_FLOORPIPE_VTX_SEP {
+            return None;
+        }
+        let v1 = read_bd3_bounded(&mut r)?;
+        if r.read_bits(10)? != AC27_FLOORPIPE_VTX_SEP {
+            return None;
+        }
+        let v2 = read_bd3_bounded(&mut r)?;
+        if r.read_bits(8)? != AC27_FLOORPIPE_SEG_TAG || r.read_bits(44)? != 0 {
+            return None;
+        }
+        skip_bits_checked(&mut r, 42)?;
+        let v3 = read_bd3_bounded(&mut r)?;
+        vec![
+            [first_bd, y0],
+            [v1[0], v1[1]],
+            [v2[0], v2[1]],
+            [v3[0], v3[1]],
+        ]
+    };
+    let mut props = BTreeMap::new();
+    props.insert(
+        "strings_in_external_stream".to_string(),
+        Some("true".to_string()),
+    );
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Pipe, "tch_ac1027_tag06_floorpipe");
+    dec.start = pts.first().copied();
+    dec.end = pts.last().copied();
+    dec.center = pts.first().copied();
+    dec.points = pts;
+    dec.properties = props;
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(dec)
+}
+
 /// Entry point for legacy MEP piping and HVAC duct records.
 pub fn decode_legacy_mep(
     dxf_name: &str,
@@ -761,6 +860,11 @@ pub fn decode_legacy_mep(
     }
     if dxf_name.eq_ignore_ascii_case("TCH_VPIPEDIM") {
         return decode_vpipedim(dxf_name, raw, payload_start, version);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_FLOORPIPE") {
+        return (version == DxfVersion::AC1027)
+            .then(|| decode_ac27_floorpipe(dxf_name, raw, payload_start))
+            .flatten();
     }
     decode_hvac_family(dxf_name, raw, payload_start, version)
 }
@@ -1196,5 +1300,69 @@ mod tests {
             DxfVersion::AC1018,
         )
         .is_none());
+    }
+
+    #[test]
+    fn decodes_ac1027_floorpipe_3v_and_4v_with_guards() {
+        let build = |alt: bool, seg_ext: bool, bad_sep: bool| {
+            let mut w = BitWriter::new();
+            w.push_u8(0);
+            w.push_u8(LEGACY_TAG_06 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_bits(AC27_FLOORPIPE_HDR32, 32);
+            w.push_bd3([3_383_990.59, -706_282.04, 0.0]);
+            w.push_bits(AC27_FLOORPIPE_M16, 16);
+            for _ in 0..4 {
+                w.push_bits(0x08, 6);
+                w.push_bit_double(if seg_ext { 109.65 } else { 100.0 });
+                w.push_u8(AC27_FLOORPIPE_SEG_TAG as u8);
+                if seg_ext {
+                    w.push_u8(0x05);
+                    w.push_bits(0, 64);
+                } else {
+                    w.push_u8(AC27_FLOORPIPE_SEG_SHORT as u8);
+                }
+            }
+            w.push_bits(0x0a, 6);
+            if alt {
+                w.push_bd3([3_383_665.6, -705_805.0, 0.0]);
+                w.push_bits(AC27_FLOORPIPE_VTX_SEP, 10);
+                w.push_bd3([3_384_115.6, -706_482.0, 0.0]);
+                w.push_bits(AC27_FLOORPIPE_VTX_SEP, 10);
+                w.push_bd3([3_383_865.6, -706_482.0, 0.0]);
+                w.push_u8(AC27_FLOORPIPE_SEG_TAG as u8);
+                w.push_bits(0, 44);
+                w.push_bits(0, 42);
+                w.push_bd3([3_387_065.6, -706_282.0, 0.0]);
+            } else {
+                w.push_bit_double(0.0);
+                w.push_u8(AC27_FLOORPIPE_A7 as u8);
+                w.push_bits(0x0a, 6);
+                w.push_bd3([3_370_665.59, -699_682.04, 0.0]);
+                w.push_bits(
+                    if bad_sep { 0x1c8 } else { AC27_FLOORPIPE_VTX_SEP },
+                    10,
+                );
+                w.push_bd3([3_370_665.59, -699_932.04, 0.0]);
+                w.push_u8(AC27_FLOORPIPE_SEG_TAG as u8);
+                w.push_bits(0, 44);
+                w.push_bits(0, 42);
+                w.push_bd3([3_367_765.59, -696_731.16, 0.0]);
+            }
+            w.into_bytes()
+        };
+        let p3 = decode_legacy_mep("TCH_FLOORPIPE", &build(false, true, false), 8, DxfVersion::AC1027)
+            .expect("ac1027 3v floorpipe");
+        assert_eq!(p3.decoded_from, "tch_ac1027_tag06_floorpipe");
+        assert_eq!(p3.points.len(), 3);
+        assert_eq!(p3.start, Some([3_370_665.59, -699_682.04]));
+        assert_eq!(p3.end, Some([3_367_765.59, -696_731.16]));
+        let p4 = decode_legacy_mep("TCH_FLOORPIPE", &build(true, false, false), 8, DxfVersion::AC1027)
+            .expect("ac1027 4v floorpipe");
+        assert_eq!(p4.points.len(), 4);
+        assert_eq!(p4.end, Some([3_387_065.6, -706_282.0]));
+        assert!(decode_legacy_mep("TCH_FLOORPIPE", &build(false, true, true), 8, DxfVersion::AC1027).is_none());
+        assert!(decode_legacy_mep("TCH_FLOORPIPE", &build(false, true, false), 8, DxfVersion::AC1021).is_none());
     }
 }
