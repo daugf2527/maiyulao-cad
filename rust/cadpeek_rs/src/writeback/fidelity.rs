@@ -223,6 +223,22 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
     writeback_fidelity_report(expected, actual).issues
 }
 
+// Compare the declared identity, not the decoder. GB2312 and ANSI_936
+// share a decoder but designate distinct DWG code pages (31 and 39).
+pub(super) fn verify_code_page(
+    expected: &CadDocument,
+    actual: &CadDocument,
+) -> Result<(), crate::CadError> {
+    let before = &expected.header.code_page;
+    let after = &actual.header.code_page;
+    if !before.eq_ignore_ascii_case(after) {
+        return Err(crate::CadError::lossy_write_refused(format!(
+            "code_page({before}->{after})"
+        )));
+    }
+    Ok(())
+}
+
 /// Detailed readback fidelity report including both human-readable issue summaries and
 /// the structured count of distinct entities that suffered loss on readback.
 pub(crate) fn writeback_fidelity_report(
@@ -238,6 +254,9 @@ pub(crate) fn writeback_fidelity_report(
             "version({:?}->{:?})",
             expected.version, actual.version
         ));
+    }
+    if let Err(error) = verify_code_page(expected, actual) {
+        issues.push(error.to_string());
     }
     if expected.header.insertion_units != actual.header.insertion_units {
         issues.push("insertion_units".into());
@@ -547,6 +566,7 @@ pub(crate) fn verify_doc_settings(
     actual: &CadDocument,
 ) -> Result<(), crate::CadError> {
     use acadrust::objects::ObjectType;
+    verify_code_page(expected, actual)?;
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.);
     if expected.header.point_display_mode != actual.header.point_display_mode
         || !near(

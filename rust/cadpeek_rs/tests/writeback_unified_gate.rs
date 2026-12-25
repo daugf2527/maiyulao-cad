@@ -1262,3 +1262,75 @@ fn annotate_xref_overlay_preserves_base_for_dwg_dxf_and_mcp() {
         orig_sha256
     );
 }
+
+fn annotate_identity_fixture(dir: &Path, doc: &CadDocument) -> CadDocument {
+    let source = dir.join("original.dwg");
+    let output = dir.join("review.dwg");
+    DwgWriter::write_to_file(&source, doc).unwrap();
+    let notes = [ReviewAnnotation {
+        x: 12.0,
+        y: 6.0,
+        radius: Some(2.0),
+        message: "CHECK".into(),
+        severity: None,
+    }];
+    let result = annotate_review_dxf_with_strict_opts(
+        source.to_str().unwrap(),
+        output.to_str().unwrap(),
+        &notes,
+        false,
+        None,
+        "Model",
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(!result.degraded);
+    let saved = acadrust::DwgReader::from_file(output).unwrap().read().unwrap();
+    assert_eq!(saved.version, doc.version);
+    saved
+}
+
+#[test]
+fn revision_cloud_preserves_distinct_chinese_code_pages_and_text() {
+    for version in [DxfVersion::AC1015, DxfVersion::AC1018, DxfVersion::AC1021] {
+        for (page, id) in [("GB2312", 31_u16), ("ANSI_936", 39)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut doc = CadDocument::with_version(version);
+            doc.header.code_page = page.into();
+            let value = "钢筋 2%%13112@150";
+            let text = Text::with_value(value, Vector3::new(0.0, 0.0, 0.0)).with_height(2.0);
+            let handle = doc.add_entity(EntityType::Text(text)).unwrap();
+            let saved = annotate_identity_fixture(dir.path(), &doc);
+            let bytes = fs::read(dir.path().join("review.dwg")).unwrap();
+            assert_eq!(bytes[0x13..0x15], id.to_le_bytes());
+            assert_eq!(saved.header.code_page, page);
+            assert!(matches!(saved.get_entity(handle), Some(EntityType::Text(t)) if t.value == value));
+        }
+    }
+}
+
+#[test]
+fn r12_cloud_retains_existing_entity_handles_and_arc_bulges() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = CadDocument::with_version(DxfVersion::AC1009);
+    let mut line = Line::from_coords(0.0, 2.0, 0.0, 15.0, 5.0, 0.0);
+    line.common.handle = Handle::new(0x4321);
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    let saved = annotate_identity_fixture(dir.path(), &doc);
+    let original = acadrust::DwgReader::from_file(dir.path().join("original.dwg"))
+        .unwrap().read().unwrap();
+    assert!(original.get_entity(Handle::new(0x4321)).is_some());
+    for entity in original.entities() {
+        let after = saved.get_entity(entity.common().handle).unwrap();
+        assert_eq!(std::mem::discriminant(after), std::mem::discriminant(entity));
+    }
+    let cloud = saved.entities().find_map(|e| match e {
+        EntityType::Polyline2D(p) if p.common.layer == "AI_REVIEW_NOTES" => Some(p),
+        _ => None,
+    }).unwrap();
+    assert!(cloud.is_closed());
+    assert_eq!(cloud.vertices.len(), 8);
+    assert!(cloud.vertices.iter().all(|v| v.bulge == 0.45));
+}

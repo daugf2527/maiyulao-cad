@@ -1045,8 +1045,12 @@ fn sanitize_dxf_single_line(msg: &str) -> String {
 }
 
 fn pick_text_style(doc: &CadDocument) -> String {
-    if doc.text_styles.contains("Standard") {
-        "Standard".to_string()
+    if let Some(style) = doc.text_styles.get("Standard") {
+        // R12 omits the default text style and reads it back as the implicit default.
+        if doc.version == acadrust::DxfVersion::AC1009 {
+            return Text::new().style;
+        }
+        style.name.clone()
     } else {
         doc.text_styles
             .iter()
@@ -1132,7 +1136,21 @@ fn add_revcloud_callout(
         let vy = note.cloud_y + r * theta.sin();
         cloud.add_point_with_bulge(Vector2::new(vx, vy), REVCLOUD_BULGE);
     }
-    let cloud_h = add_entity_in_target_layout(doc, EntityType::LwPolyline(cloud), raw_layout)?;
+    // A lightweight polyline forces a whole-document R12 down-save, which
+    // discards unrelated entity handles. R12 vertices carry the same bulges.
+    let entity = if doc.version == acadrust::DxfVersion::AC1009 {
+        use acadrust::entities::{Polyline2D, Vertex2D};
+        let mut native = Polyline2D::new();
+        native.common = cloud.common;
+        native.close();
+        for vertex in cloud.vertices {
+            native.add_vertex(Vertex2D::from_point(vertex.location).with_bulge(vertex.bulge));
+        }
+        EntityType::Polyline2D(native)
+    } else {
+        EntityType::LwPolyline(cloud)
+    };
+    let cloud_h = add_entity_in_target_layout(doc, entity, raw_layout)?;
 
     // Leader line from cloud perimeter facing staggered text endpoint (text_x, text_y)
     let dx = note.text_x - note.cloud_x;
@@ -1561,6 +1579,9 @@ fn ensure_review_layer(doc: &mut CadDocument, layer_name: Option<&str>) -> Resul
         .to_string();
     if !doc.layers.contains(&target_layer) {
         let mut layer = Layer::with_color(target_layer.clone(), Color::RED);
+        if let Some(line_type) = doc.line_types.get(&layer.line_type) {
+            layer.line_type.clone_from(&line_type.name);
+        }
         layer.handle = doc.allocate_handle();
         doc.layers
             .add(layer)

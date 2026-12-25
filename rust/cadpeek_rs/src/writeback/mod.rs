@@ -504,7 +504,7 @@ struct StagePolicy<'a> {
     is_dwg: bool,
     allowed_invalid: Option<&'a std::collections::HashSet<acadrust::Handle>>,
     encode_budget: Option<crate::memory_budget::Reservation<'a>>,
-    /// Document being written, used to undo handle renumbering in AC1009 readbacks.
+    /// Document being written, used to verify the DWG code page and restore synthesized R12 handles.
     expected: Option<&'a CadDocument>,
     storage: Option<&'a annotation_storage::Storage>,
 }
@@ -588,6 +588,7 @@ fn stage_drawing_inner(
             .map_err(|e| crate::CadError::runtime(format!("Annotation readback failed: {e}")))?;
         check_readback_invalid_policy(&reread, &probe, policy.allowed_invalid)?;
         if let (true, Some(expected)) = (policy.is_dwg, policy.expected) {
+            fidelity::verify_code_page(expected, &reread)?;
             r12_handles::restore_synthesized_handles(expected, &mut reread);
             if let Some(storage) = policy.storage {
                 storage.align(expected, &mut reread)?;
@@ -618,6 +619,47 @@ pub(crate) fn publish_new(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_page_drift_rejects_staging_before_publication() {
+        use acadrust::DxfVersion;
+        for (version, changed) in [
+            (DxfVersion::AC1015, "GB2312"),
+            (DxfVersion::AC1018, "GB2312"),
+            (DxfVersion::AC1021, "ANSI_1252"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("review.dwg");
+            fs::write(&target, b"previous contents").unwrap();
+            let mut expected = CadDocument::with_version(version);
+            expected.header.code_page = "ANSI_936".into();
+            let mut damaged = expected.clone();
+            damaged.header.code_page = changed.into();
+            assert!(verify_doc_settings(&expected, &damaged).is_err());
+            assert!(writeback_differences(&expected, &damaged)
+                .iter()
+                .any(|issue| issue.contains("code_page(")));
+            let policy = StagePolicy {
+                is_dwg: true,
+                allowed_invalid: None,
+                encode_budget: None,
+                expected: Some(&expected),
+            };
+            let err = stage_drawing_inner(
+                &target,
+                policy,
+                |writer| {
+                    DwgWriter::write_to_writer(writer, &damaged)
+                        .map_err(|e| crate::CadError::runtime(e.to_string()))
+                },
+                |_| panic!("caller verification must not run after a code page change"),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("code_page("), "{err}");
+            assert_eq!(fs::read(target).unwrap(), b"previous contents");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
 
     #[test]
     fn stage_document_releases_encode_budget_before_readback() {
