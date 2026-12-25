@@ -65,17 +65,44 @@ pub(super) fn driver(
     })
 }
 
+// A shared interval must retain both original handles and both corners.
+// Keep the proof per edge so a different valid support cannot take over
+// silently after changing the neighbouring physical lines.
+#[derive(Default, PartialEq)]
+pub(super) struct Coverage {
+    pub(super) handles: Vec<Handle>,
+    pub(super) shared: Vec<(usize, Handle, Line)>,
+}
+
+fn contains(outer: Line, inner: Line) -> bool {
+    use geo::Intersects;
+    let l = geo::Line::new(geometry::coords(outer.p0), geometry::coords(outer.p1));
+    [inner.p0, inner.p1]
+        .into_iter()
+        .all(|p| l.intersects(&geo::Point::from(geometry::coords(p))))
+}
+
+fn nested_cut(a: Line, b: Line, edge: Line) -> bool {
+    contains(a, b)
+        && !contains(b, a)
+        && contains(b, edge)
+        && [edge.p0, edge.p1]
+            .into_iter()
+            .any(|p| p == b.p0 || p == b.p1)
+}
+
 pub(super) fn resolve(
     doc: &CadDocument,
     path: &BoundaryPath,
     edges: &[Line],
     stationary: bool,
-) -> Result<Vec<Handle>, CadError> {
-    if !path.is_polyline() || edges.len() != path.boundary_handles.len() {
+) -> Result<Coverage, CadError> {
+    if !path.is_polyline() || edges.len() < path.boundary_handles.len() {
         return Err(invalid());
     }
     identity::unique(path)?;
-    crate::drawing::path::check_pairs(edges.len(), edges.len()).map_err(CadError::invalid_args)?;
+    crate::drawing::path::check_pairs(edges.len(), path.boundary_handles.len())
+        .map_err(CadError::invalid_args)?;
     let lines = path
         .boundary_handles
         .iter()
@@ -83,6 +110,7 @@ pub(super) fn resolve(
         .collect::<Result<Vec<_>, CadError>>()?;
     let mut used = BTreeSet::new();
     let mut matched = Vec::new();
+    let mut shared = Vec::new();
     // The saved HATCH vertex and a LINE end can each be independently
     // rounded. This is only a candidate filter. Both adjacent supports
     // must subsequently agree on one finite corner.
@@ -94,6 +122,9 @@ pub(super) fn resolve(
             })
     };
     for (index, edge) in edges.iter().enumerate() {
+        if edge.p0 == edge.p1 {
+            return Err(invalid());
+        }
         let mut hits = lines
             .iter()
             .filter(|(_, l)| candidate(*l, edge.p0) && candidate(*l, edge.p1));
@@ -103,12 +134,30 @@ pub(super) fn resolve(
                 edge.p0, edge.p1
             ))
         })?;
-        if hits.next().is_some() || !used.insert(h) {
-            return Err(CadError::invalid_args(
-                "ambiguous or repeated picked HATCH support",
-            ));
+        used.insert(h);
+        if let Some(&(other, second)) = hits.next() {
+            if hits.next().is_some() || edges.len() == lines.len() {
+                return Err(invalid());
+            }
+            // An unchanged cut can lie on a long support and on a shorter
+            // one ending exactly at that cut. Neither may be edited. Use
+            // the enclosing line for the common corner test only.
+            let (outer, inner) = if nested_cut(line, second, *edge) {
+                ((h, line), other)
+            } else if nested_cut(second, line, *edge) {
+                ((other, second), h)
+            } else {
+                return Err(invalid());
+            };
+            used.insert(other);
+            shared.push((index, inner, *edge));
+            matched.push(outer);
+        } else {
+            matched.push((h, line));
         }
-        matched.push((h, line));
+    }
+    if used.len() != lines.len() {
+        return Err(CadError::invalid_args("unused picked HATCH support"));
     }
     for ((&(_, a), &(_, b)), edge) in super::lines::pairs(&matched).zip(edges) {
         let p = edge.p1;
@@ -124,7 +173,10 @@ pub(super) fn resolve(
             )));
         }
     }
-    Ok(matched.into_iter().map(|(h, _)| h).collect())
+    Ok(Coverage {
+        handles: matched.into_iter().map(|(h, _)| h).collect(),
+        shared,
+    })
 }
 
 pub(super) fn neighbour(source: Line, old: Line, new: Line) -> Result<Option<Line>, CadError> {

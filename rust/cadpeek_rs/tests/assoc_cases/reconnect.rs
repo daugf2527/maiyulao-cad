@@ -923,3 +923,146 @@ fn legacy_dimension_reactor_is_frozen_only_on_a_stationary_support() {
         }
     }
 }
+
+fn notched_ring(extra_source: bool) -> (CadDocument, Vec<Handle>, Handle) {
+    let points = [
+        (0., 0.),
+        (30., 0.),
+        (30., 10.),
+        (70., 10.),
+        (70., 0.),
+        (100., 0.),
+        (100., 50.),
+        (0., 50.),
+    ];
+    let (mut doc, ids, hatch) = linked(&points, true);
+    // The reversed driver supports both feet of the notch, with an overhang at either end.
+    let Some(EntityType::Line(driver)) = doc.get_entity_mut(ids[0]) else {
+        panic!()
+    };
+    driver.start = Vector3::new(120., 0., 0.);
+    driver.end = Vector3::new(-20., 0., 0.);
+    if extra_source {
+        let Some(EntityType::Line(extra)) = doc.get_entity_mut(ids[4]) else {
+            panic!()
+        };
+        extra.start = Vector3::new(250., 80., 0.);
+        extra.end = Vector3::new(200., 80., 0.);
+    } else {
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(hatch) else {
+            panic!()
+        };
+        fill.paths[0].boundary_handles.retain(|&h| h != ids[4]);
+        doc.remove_entity(ids[4]).unwrap();
+    }
+    (doc, ids, hatch)
+}
+
+#[test]
+fn same_ring_reconnect_moves_both_disjoint_intervals_of_one_clipped_line() {
+    let (doc, ids, hatch) = notched_ring(false);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("input.dwg");
+    let out = dir.path().join("moved.dwg");
+    let back = dir.path().join("restored.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let result = edit(&src, &out, request(ids[0], [0., 5.])).unwrap();
+    assert_eq!(result["associations_updated"], true);
+    let moved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let Some(EntityType::Hatch(fill)) = moved.get_entity(hatch) else {
+        panic!()
+    };
+    assert!(fill.is_associative);
+    assert_eq!(fill.seed_points, [Vector2::new(50., 20.)]);
+    assert_eq!(fill.paths.len(), 1);
+    assert_eq!(
+        fill.paths[0].boundary_handles,
+        [ids[1], ids[2], ids[3], ids[5], ids[6], ids[7], ids[0]]
+    );
+    let [BoundaryEdge::Polyline(poly)] = fill.paths[0].edges.as_slice() else {
+        panic!()
+    };
+    let expected = [
+        (0., 5.),
+        (30., 5.),
+        (30., 10.),
+        (70., 10.),
+        (70., 5.),
+        (100., 5.),
+        (100., 50.),
+        (0., 50.),
+    ]
+    .map(|(x, y)| Vector3::new(x, y, 0.));
+    assert_eq!(poly.vertices, expected);
+    for i in [0, 1, 2, 3, 5, 6, 7] {
+        let Some(EntityType::Line(line)) = moved.get_entity(ids[i]) else {
+            panic!()
+        };
+        assert_eq!(line.common.reactors, [hatch]);
+        if i == 0 {
+            assert_eq!(line.start, Vector3::new(120., 5., 0.));
+            assert_eq!(line.end, Vector3::new(-20., 5., 0.));
+        } else {
+            assert_eq!(line.start, expected[(i + 1) % expected.len()]);
+            assert_eq!(line.end, expected[i]);
+        }
+    }
+    edit(&out, &back, request(ids[0], [0., -5.])).unwrap();
+    let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+    for entity in before.entities() {
+        assert_eq!(restored.get_entity(entity.common().handle), Some(entity));
+    }
+}
+
+#[test]
+fn same_ring_reconnect_refuses_a_source_contributing_to_neither_interval() {
+    let (doc, ids, _) = notched_ring(true);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("input.dwg");
+    let out = dir.path().join("rejected.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let original = std::fs::read(&src).unwrap();
+    assert!(edit(&src, &out, request(ids[0], [0., 5.])).is_err());
+    assert!(!out.exists());
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+}
+
+#[test]
+fn nested_support_cut_is_frozen_and_independent_of_handle_order() {
+    for reversed in [true, false] {
+        let (mut doc, ids, hatch) = notched_ring(false);
+        let mut short = Line::from_coords(60., 0., 0., 75., 0., 0.);
+        short.common.reactors.push(hatch);
+        let short = doc.add_entity(EntityType::Line(short)).unwrap();
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(hatch) else {
+            panic!()
+        };
+        let path = &mut fill.paths[0];
+        path.boundary_handles.push(short);
+        if reversed {
+            path.boundary_handles.reverse();
+        }
+        let [BoundaryEdge::Polyline(poly)] = path.edges.as_mut_slice() else {
+            panic!()
+        };
+        poly.vertices.insert(5, Vector3::new(75., 0., 0.));
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.dwg");
+        let out = dir.path().join("moved.dwg");
+        let bad = dir.path().join("bad.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        edit(&src, &out, request(ids[6], [0., 2.])).unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        for h in [ids[0], short] {
+            assert_eq!(before.get_entity(h), saved.get_entity(h));
+            assert!(edit(&src, &bad, request(h, [0., 2.])).is_err());
+            assert!(!bad.exists());
+        }
+        // Sliding the notch over the cut would change the shared interval
+        // even though both physical horizontal lines remain stationary.
+        assert!(edit(&src, &bad, request(ids[3], [1., 0.])).is_err());
+        assert!(!bad.exists());
+    }
+}

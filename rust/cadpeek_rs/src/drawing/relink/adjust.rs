@@ -57,9 +57,11 @@ pub(in crate::drawing) fn move_support(
     // Solve every loop against the same original LINEs. Each loop writes
     // only its own path until all proposals for shared endpoints agree.
     let mut proposals = BTreeMap::new();
+    let mut proof = hatch_loop::Proof::default();
     for (&id, &target) in &drivers {
         crate::cache_version::check_cancelled().map_err(|e| e.to_string())?;
-        let changes = hatch_loop::reconnect(doc, id, target, delta).map_err(|e| e.to_string())?;
+        let changes = hatch_loop::reconnect(doc, id, target, delta, &mut proof)
+            .map_err(|e| e.to_string())?;
         let mut local = BTreeSet::new();
         for (h, line) in changes {
             if !local.insert(h) || proposals.insert(h, line).is_some_and(|old| old != line) {
@@ -75,6 +77,9 @@ pub(in crate::drawing) fn move_support(
         if !local.contains(&target) || (!continuation.is_empty() && local.len() != 3) {
             return Err("expected the moved edge and its two neighbours".into());
         }
+    }
+    if proposals.keys().any(|h| proof.frozen(*h)) {
+        return Err("cannot move overlapping HATCH supports".into());
     }
     connected.verify(doc, target, continuation.len())?;
     let inputs: Vec<_> = proposals.keys().copied().collect();
@@ -93,7 +98,7 @@ pub(in crate::drawing) fn move_support(
         links.lines.push(h);
     }
     for (&id, &target) in &drivers {
-        hatch_loop::verify_reconnected(doc, id, target).map_err(|e| e.to_string())?;
+        hatch_loop::verify_reconnected(doc, id, target, &proof).map_err(|e| e.to_string())?;
         batch.modified.insert(id);
     }
     let mut receipt = json!({"op":"move","on_association":"reconnect","handle_hex":hex(target),

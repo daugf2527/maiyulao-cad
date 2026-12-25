@@ -2,6 +2,7 @@
 //! intersections with the adjacent supports, not intersections with any
 //! nearby entity. The neighbours keep their opposite endpoints.
 use super::{
+    clipped::Coverage,
     identity::{ordered, region, validate_region},
     repartition::segments,
 };
@@ -13,7 +14,7 @@ use acadrust::{
 };
 use geo::{kernels::RobustKernel, Intersects, Kernel, Orientation, Polygon, Relate};
 use kurbo::{Line, Point, Vec2};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid(message: &'static str) -> CadError {
     CadError::invalid_args(message)
@@ -133,10 +134,22 @@ fn mixed(path: &BoundaryPath) -> bool {
         .any(|edge| matches!(edge, BoundaryEdge::CircularArc(_)))
 }
 
+#[derive(Default)]
+pub(in crate::drawing) struct Proof {
+    paths: BTreeMap<(Handle, usize), Coverage>,
+    frozen: BTreeSet<Handle>,
+}
+impl Proof {
+    pub(in crate::drawing) fn frozen(&self, h: Handle) -> bool {
+        self.frozen.contains(&h)
+    }
+}
+
 pub(in crate::drawing) fn verify_reconnected(
     doc: &CadDocument,
     id: Handle,
     target: Handle,
+    proof: &Proof,
 ) -> Result<(), CadError> {
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(invalid("missing HATCH"));
@@ -145,11 +158,14 @@ pub(in crate::drawing) fn verify_reconnected(
         super::arc_reconnect::verify(doc, id, target)
     } else {
         let mut found = false;
-        for path in &fill.paths {
-            if path.boundary_handles.contains(&target) {
-                resolve(doc, path, &segments(path)?, false)?;
-                found = true;
+        for (index, path) in fill.paths.iter().enumerate() {
+            let active = path.boundary_handles.contains(&target);
+            super::identity::unique(path)?;
+            let (actual, _) = resolve(doc, path, &segments(path)?, !active)?;
+            if proof.paths.get(&(id, index)) != Some(&actual) {
+                return Err(invalid("changed HATCH interval ownership"));
             }
+            found |= active;
         }
         found
             .then_some(())
@@ -162,9 +178,15 @@ fn resolve(
     path: &BoundaryPath,
     edges: &[Line],
     stationary: bool,
-) -> Result<(Vec<Handle>, bool), CadError> {
+) -> Result<(Coverage, bool), CadError> {
     match ordered(doc, path, edges, None) {
-        Ok(handles) => Ok((handles, false)),
+        Ok(handles) => Ok((
+            Coverage {
+                handles,
+                shared: Vec::new(),
+            },
+            false,
+        )),
         Err(_) if path.is_polyline() => {
             Ok((super::clipped::resolve(doc, path, edges, stationary)?, true))
         }
@@ -176,6 +198,10 @@ struct Proposal {
     edges: Vec<Line>,
     handles: Vec<Handle>,
     clipped: bool,
+    cuts: Vec<Cut>,
+}
+
+struct Cut {
     indices: [usize; 3],
     corners: [Point; 2],
 }
@@ -185,55 +211,57 @@ struct Plan {
     after: Polygon,
     edges: Vec<Line>,
     neighbours: Vec<(Handle, Line)>,
-    interval: (Line, Line),
+    intervals: Vec<(Line, Line)>,
 }
 
 fn solve(
     doc: &CadDocument,
-    path: &BoundaryPath,
+    edges: Vec<Line>,
     target: Handle,
     delta: [f64; 2],
+    (coverage, clipped): (&Coverage, bool),
 ) -> Result<Proposal, CadError> {
-    let edges = segments(path)?;
-    super::identity::unique(path)?;
-    if edges.len() != path.boundary_handles.len() {
-        return Err(invalid(
-            "inconsistent support count across one or multiple HATCH paths",
-        ));
-    }
-    let (handles, clipped) = resolve(doc, path, &edges, false)?;
-    let i = handles
-        .iter()
-        .position(|&h| h == target)
-        .ok_or_else(|| invalid("missing moved HATCH support"))?;
+    let handles = coverage.handles.clone();
     if edges.len() < 3 {
         return Err(invalid("degenerate HATCH loop"));
     }
-    // A valid simple ring has at least three edges. Keep both endpoints
-    // of every unrelated segment, even at a one-ULP junction.
-    let prev = (i + edges.len() - 1) % edges.len();
-    let next = (i + 1) % edges.len();
-
-    let straight = |chord| Span { chord, arc: None };
-    let support = |j: usize| {
-        if clipped {
-            super::clipped::aligned(super::identity::support(doc, handles[j])?, edges[j])
-        } else {
-            Ok(edges[j])
+    let mut cuts = Vec::new();
+    for (i, &h) in handles.iter().enumerate() {
+        if h != target {
+            continue;
         }
-    };
-    let wall = support(i)?;
-    let sides = [support(prev)?, support(next)?];
-    let mut corners = corners(wall, straight(sides[0]), straight(sides[1]), delta)?;
-    if clipped {
-        preserve_offsets(wall, edges[i], sides, delta, &mut corners)?;
+        // A valid simple ring has at least three edges. Keep both endpoints
+        // of every unrelated segment, even at a one-ULP junction.
+        let prev = (i + edges.len() - 1) % edges.len();
+        let next = (i + 1) % edges.len();
+
+        let straight = |chord| Span { chord, arc: None };
+        let support = |j: usize| {
+            if clipped {
+                super::clipped::aligned(super::identity::support(doc, handles[j])?, edges[j])
+            } else {
+                Ok(edges[j])
+            }
+        };
+        let wall = support(i)?;
+        let sides = [support(prev)?, support(next)?];
+        let mut corners = corners(wall, straight(sides[0]), straight(sides[1]), delta)?;
+        if clipped {
+            preserve_offsets(wall, edges[i], sides, delta, &mut corners)?;
+        }
+        cuts.push(Cut {
+            indices: [i, prev, next],
+            corners,
+        });
+    }
+    if cuts.is_empty() {
+        return Err(invalid("missing moved HATCH support"));
     }
     Ok(Proposal {
         edges,
         handles,
         clipped,
-        indices: [i, prev, next],
-        corners,
+        cuts,
     })
 }
 
@@ -300,15 +328,19 @@ fn reconcile(
 ) -> Result<(), CadError> {
     let mut groups = BTreeMap::new();
     for (&id, plan) in plans.iter() {
-        let [i, prev, next] = plan.indices;
-        let edge = plan.edges[i];
-        for (end, (point, j)) in [(edge.p0, prev), (edge.p1, next)].into_iter().enumerate() {
-            let key = super::identity::edge(point, point);
-            let side = super::identity::support(doc, plan.handles[j])?;
-            groups
-                .entry(key)
-                .or_insert_with(Vec::new)
-                .push((id, end, plan.corners[end], side));
+        for (slot, cut) in plan.cuts.iter().enumerate() {
+            let [i, prev, next] = cut.indices;
+            let edge = plan.edges[i];
+            for (end, (point, j)) in [(edge.p0, prev), (edge.p1, next)].into_iter().enumerate() {
+                let key = super::identity::edge(point, point);
+                let side = super::identity::support(doc, plan.handles[j])?;
+                groups.entry(key).or_insert_with(Vec::new).push((
+                    (id, slot),
+                    end,
+                    cut.corners[end],
+                    side,
+                ));
+            }
         }
     }
     for mut group in groups.into_values().filter(|g| g.len() > 1) {
@@ -338,11 +370,11 @@ fn reconcile(
                     .find(|&p| group.iter().all(|t| super::identity::adjacent(t.2, p)) && valid(&p))
             })
             .ok_or_else(|| invalid("conflicting HATCH support positions"))?;
-        for (id, end, _, _) in group {
+        for ((id, slot), end, _, _) in group {
             let plan = plans
                 .get_mut(&id)
                 .ok_or_else(|| invalid("missing HATCH proposal"))?;
-            plan.corners[end] = point;
+            plan.cuts[slot].corners[end] = point;
         }
     }
     Ok(())
@@ -353,18 +385,34 @@ fn finish(doc: &CadDocument, proposal: Proposal, seeds: &[Vector2]) -> Result<Pl
         mut edges,
         handles,
         clipped,
+        cuts,
+    } = proposal;
+    let mut intervals = Vec::new();
+    let mut adjacent = BTreeMap::new();
+    let first = cuts
+        .first()
+        .ok_or_else(|| invalid("missing HATCH cut"))?
+        .indices[0];
+    let before = region(&edges, edges[first])?;
+    for Cut {
         indices: [i, prev, next],
         corners: [a, b],
-    } = proposal;
-    let old = edges[i];
-    let before = region(&edges, old)?;
-    let indices = [prev, next];
-    let original = indices.map(|j| edges[j]);
-    edges[prev].p1 = a;
-    edges[i] = Line::new(a, b);
-    edges[next].p0 = b;
+    } in cuts
+    {
+        // Two distinct spans on one straight driver cannot share a side
+        // unless that side is collinear or collapsed.
+        if adjacent.insert(prev, edges[prev]).is_some()
+            || adjacent.insert(next, edges[next]).is_some()
+        {
+            return Err(invalid("ambiguous shared HATCH neighbour"));
+        }
+        intervals.push((edges[i], Line::new(a, b)));
+        edges[prev].p1 = a;
+        edges[i] = Line::new(a, b);
+        edges[next].p0 = b;
+    }
     let mut neighbours = Vec::new();
-    for (j, previous) in indices.into_iter().zip(original) {
+    for (j, previous) in adjacent {
         let h = handles[j];
         let line = if clipped {
             let source = super::identity::support(doc, h)?;
@@ -377,12 +425,12 @@ fn finish(doc: &CadDocument, proposal: Proposal, seeds: &[Vector2]) -> Result<Pl
         };
         neighbours.push((h, line));
     }
-    let after = region(&edges, edges[i])?;
+    let after = region(&edges, edges[first])?;
     validate_region(&before, &after, seeds)?;
     Ok(Plan {
         before,
         after,
-        interval: (old, edges[i]),
+        intervals,
         edges,
         neighbours,
     })
@@ -403,8 +451,7 @@ fn driver(source: Line, plans: &BTreeMap<usize, Plan>, delta: [f64; 2]) -> Resul
             p.y * axis.y.signum()
         }
     };
-    for plan in plans.values() {
-        let (old, new) = plan.interval;
+    for &(old, new) in plans.values().flat_map(|plan| &plan.intervals) {
         for (p, q) in [(old.p0, new.p0), (old.p1, new.p1)] {
             if !project(p).is_finite() || !project(q).is_finite() {
                 return Err(invalid("unrepresentable HATCH cut"));
@@ -459,7 +506,6 @@ fn check_contacts(plan: &Plan, before: &Polygon, after: &Polygon) -> Result<(), 
 }
 
 fn check_regions(
-    doc: &CadDocument,
     paths: &[BoundaryPath],
     plans: &BTreeMap<usize, Plan>,
     changes: &BTreeMap<Handle, Line>,
@@ -486,7 +532,7 @@ fn check_regions(
                 return Err(invalid("changed neighbour drives another HATCH path"));
             }
             let ring = segments(path)?;
-            resolve(doc, path, &ring, true)?;
+
             let first = *ring.first().ok_or_else(|| invalid("empty sibling loop"))?;
             let island = region(&ring, first)?;
             for plan in plans.values() {
@@ -511,6 +557,7 @@ pub(in crate::drawing) fn reconnect(
     id: Handle,
     target: Handle,
     delta: [f64; 2],
+    proof: &mut Proof,
 ) -> Result<Vec<(Handle, SupportChange)>, CadError> {
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(invalid("missing HATCH"));
@@ -525,10 +572,22 @@ pub(in crate::drawing) fn reconnect(
     for (i, path) in fill.paths.iter().enumerate() {
         crate::cache_version::check_cancelled()?;
         validate_path(path)?;
-        if !path.boundary_handles.contains(&target) {
-            continue;
+        let active = path.boundary_handles.contains(&target);
+        super::identity::unique(path)?;
+        let edges = segments(path)?;
+        if !path.is_polyline() && edges.len() != path.boundary_handles.len() {
+            return Err(invalid(
+                "inconsistent support count across one or multiple HATCH paths",
+            ));
         }
-        proposals.insert(i, solve(doc, path, target, delta)?);
+        let (coverage, clipped) = resolve(doc, path, &edges, !active)?;
+        for &(index, h, _) in &coverage.shared {
+            proof.frozen.extend([h, coverage.handles[index]]);
+        }
+        if active {
+            proposals.insert(i, solve(doc, edges, target, delta, (&coverage, clipped))?);
+        }
+        proof.paths.insert((id, i), coverage);
     }
     crate::drawing::path::check_pairs(proposals.len(), fill.paths.len())
         .map_err(CadError::invalid_args)?;
@@ -551,7 +610,7 @@ pub(in crate::drawing) fn reconnect(
     }
     let line = driver(source, &plans, delta)?;
     changes.insert(target, line);
-    check_regions(doc, &fill.paths, &plans, &changes)?;
+    check_regions(&fill.paths, &plans, &changes)?;
     let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(id) else {
         return Err(CadError::runtime("lost HATCH"));
     };
