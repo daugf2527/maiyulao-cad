@@ -4,6 +4,7 @@ mod annotation_labels;
 mod annotation_storage;
 pub(crate) use annotation_labels::{context_blocks, single_scale_label, verify_contexts};
 mod conservation;
+mod default_styles;
 mod dwg;
 #[cfg(test)]
 mod dwg_tests;

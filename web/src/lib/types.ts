@@ -94,6 +94,10 @@ export type Diff = {
 
 export type ChangeTool =
   | 'move' | 'copy' | 'rotate' | 'scale' | 'mirror' | 'offset' | 'trim' | 'extend' | 'break' | 'join' | 'fillet' | 'chamfer' | 'array' | 'erase'
+/** These ask questions like a change, but add something new. DIMENSION is all five kinds of size in one. */
+export type AddTool =
+  | 'ellipse' | 'hatch' | 'leader' | 'dimension' | 'dimLinear' | 'dimAligned' | 'dimRadius' | 'dimDiameter' | 'dimAngular'
+export type ScriptTool = ChangeTool | AddTool
 /** The lines that a change takes away and adds, until the CLI's own picture is there. */
 export type Sketch = { gone: Edge[]; shown: Edge[] }
 /** `targets` is left out when the change is about the selected objects. */
@@ -102,7 +106,7 @@ export type Edit = { action: ChangeAction; targets?: EditTarget[]; sketch?: Sket
 export type SetStep = { handles: string[]; settings: Settings }
 export type DrawTool = 'line' | 'polyline' | 'rectangle' | 'circle' | 'arc' | 'text'
 /** The running command. `select` means that none is running. */
-export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | ChangeTool | DrawTool
+export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | ScriptTool | DrawTool
 /**
  * What the pointer does on the drawing. In `zoom` it draws a box around what to see, in `pick` a click takes one line for the running command, in `write` it ends
  * the text that is being typed, and in `wait` it does nothing, because the command only takes something typed.

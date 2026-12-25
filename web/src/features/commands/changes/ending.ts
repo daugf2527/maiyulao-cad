@@ -1,3 +1,4 @@
+import type { Shape } from '../../../../shared/types.ts'
 import type { Messages } from '../../../i18n/en.ts'
 import type { Edit } from '../../../lib/types.ts'
 
@@ -5,4 +6,7 @@ import type { Edit } from '../../../lib/types.ts'
 export type Problem = keyof Messages['errors'] & `EDIT_${string}`
 export type Outcome = { edit: Edit } | { problem: Problem }
 
-export const problem = (code: Problem): Outcome => ({ problem: code })
+/** What a command that adds something ends with. */
+export type Addition = { draw: Shape[] } | { problem: Problem }
+
+export const problem = (code: Problem) => ({ problem: code })

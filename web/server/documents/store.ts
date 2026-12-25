@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import type { Doc } from '../../shared/types.ts'
 import { CliError, runCli, stopAll } from '../cli/run.ts'
 import { sizeOf } from './files.ts'
-import { clearJobs, share, type Jobs } from './jobs.ts'
+import { clearJobs, newJobs, share, stopKeeping, type Jobs } from './jobs.ts'
 import { openWorkDir } from './workDir.ts'
 
 const SAMPLES_DIR = fileURLToPath(new URL('../../../tests/fixtures/public_dwgs/', import.meta.url))
@@ -90,7 +90,7 @@ export async function createDoc(name: string, plan: Plan, write: (file: string) 
       await write(file)
     })
     const family = plan.family ?? { lastUsed: Date.now() }
-    const doc: StoredDoc = { id, name: path.basename(name), bytes: room.bytes, file, dir, jobs: new Map(), family, room }
+    const doc: StoredDoc = { id, name: path.basename(name), bytes: room.bytes, file, dir, jobs: newJobs(), family, room }
     docs.set(id, doc)
     return doc
   } catch (error) {
@@ -143,7 +143,8 @@ export function getDoc(id: string): StoredDoc {
   doc.family.lastUsed = Date.now()
   docs.delete(id)
   docs.set(id, doc)
-  for (const old of [...docs.values()].slice(0, -MAX_WARM)) clearJobs(old.jobs)
+  doc.jobs.keeps = true
+  for (const old of [...docs.values()].slice(0, -MAX_WARM)) stopKeeping(old.jobs)
   return doc
 }
 

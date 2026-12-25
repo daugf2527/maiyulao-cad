@@ -849,7 +849,7 @@ AI AGENT NOTES:
         /// Preview a possible width binding for a Model linear dimension handle
         #[arg(long)]
         suggest_links: Option<String>,
-        /// Inspect incoming and outgoing native links for a Model entity handle
+        /// Inspect incoming and outgoing native links for an entity handle of Model or a sheet
         #[arg(long, conflicts_with = "suggest_links")]
         dependencies: Option<String>,
         /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
@@ -1447,7 +1447,7 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Create CAD geometry, edit Model entities or add review notes to a copy
+    /// Create CAD geometry, edit Model or sheet entities or add review notes to a copy
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad annotate --create drawing.json -o plan.dwg --json
@@ -1468,7 +1468,7 @@ AI AGENT NOTES:
         /// Create an editable Model drawing from JSON (units, layers, blocks, entities). Use - for stdin.
         #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
         create: Option<String>,
-        /// Apply a JSON transaction to Model entities. Use - for stdin. See schema annotate.
+        /// Apply a JSON transaction to Model or sheet entities. Use - for stdin. See schema annotate.
         #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
         edit: Option<String>,
         /// Output .dxf or .dwg file path (must differ from input file)
@@ -2467,6 +2467,9 @@ fn execute_pdf_cmd(
                         p.drawn_primitives,
                         p.text_drawn
                     );
+                }
+                for name in &res.skipped_layouts {
+                    println!("  Skipped {name}: no visible content");
                 }
             }
         }
@@ -4145,13 +4148,23 @@ fn run() -> Result<(), CadError> {
                     )?;
                 }
                 RenderRoute::ExportCad => {
-                    let out_is_pdf = Path::new(req.out)
+                    let out_path = Path::new(req.out);
+                    let ext_is_pdf = out_path
                         .extension()
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("pdf"))
                         .unwrap_or(false);
+                    let fmt_is_pdf = req
+                        .format
+                        .is_some_and(|f| f.eq_ignore_ascii_case("pdf"));
+                    let out_is_pdf = ext_is_pdf || fmt_is_pdf;
+                    let pdf_target = if out_is_pdf && !ext_is_pdf && out_path.is_dir() {
+                        Some(out_path.join("frames.pdf").to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
                     let exp_dir = (req.split_frames && !out_is_pdf).then_some(req.out);
-                    let exp_pdf = out_is_pdf.then_some(req.out);
+                    let exp_pdf = out_is_pdf.then_some(pdf_target.as_deref().unwrap_or(req.out));
                     let res = export_frames_unified_with_cad_rs(
                         req.file,
                         req.layout,
@@ -4221,6 +4234,7 @@ fn run() -> Result<(), CadError> {
                         layers: layers_opt,
                         plot: req.plot,
                         stb_layers: req.stb_layers,
+                        shx_dir: req.shx_dir,
                     },
                     args.common.json,
                     v7_ctx,
@@ -4237,6 +4251,7 @@ fn run() -> Result<(), CadError> {
                         max_px: req.max_px,
                         ctb: req.ctb,
                         font: req.font,
+                        shx_dir: req.shx_dir,
                         layers: layers_opt,
                     },
                     args.common.json,
@@ -4369,6 +4384,7 @@ fn run() -> Result<(), CadError> {
                     layers: None,
                     plot: false,
                     stb_layers: None,
+                    shx_dir: None,
                 },
                 args.common.json,
                 None,
@@ -5111,6 +5127,7 @@ fn run() -> Result<(), CadError> {
                     max_px: args.max_px,
                     ctb: args.common.ctb.as_deref(),
                     font: None,
+                    shx_dir: None,
                     layers: None,
                 },
                 args.common.json,

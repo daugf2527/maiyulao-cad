@@ -11,6 +11,7 @@ mod geometry_ops;
 mod label_layout;
 mod log_guard;
 mod pdf_import;
+mod render_call;
 mod sketch_dm;
 mod sketch_solver;
 
@@ -504,7 +505,7 @@ impl CadCompilerHost {
                 let raw_out = req_arg_str(args, 1, "render(path, out, opts?)")?;
                 let pi = self.resolve_str(raw_in)?;
                 let po = self.resolve_str(raw_out)?;
-                call_render_in_process(&pi, &po, args.get(2).and_then(Value::as_object))
+                render_call::render_file(&pi, &po, args.get(2).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
             "schema" => {
@@ -711,6 +712,7 @@ impl CadCompilerHost {
             if ir.cached_entities.is_empty() && !ir.nodes.is_empty() {
                 ir.evaluate_all().map_err(format_coach_ir_error)?;
             }
+            ir.refresh().map_err(format_coach_ir_error)?;
             let spec = ir.flatten_draw_spec_checked().map_err(format_coach_ir_error)?;
             self.update_ir_entity_accounting(handle_id)?;
             return crate::drawing::create(&spec, &out_path);
@@ -725,6 +727,7 @@ impl CadCompilerHost {
         if matches!(
             method,
             "addNode" | "removeNode" | "evaluate" | "patchParams" | "patchNode"
+                | "inspect" | "toJSON" | "flatten"
         ) {
             self.update_ir_entity_accounting(handle_id)?;
         }
@@ -737,6 +740,9 @@ fn dispatch_ir_mutation(
     method: &str,
     args: &[Value],
 ) -> Result<Value, String> {
+    if matches!(method, "inspect" | "toJSON" | "flatten") {
+        ir.refresh().map_err(format_coach_ir_error)?;
+    }
     match method {
         "param" => {
             let name = req_arg_str(args, 0, "ir.param(name, value)")?;
@@ -747,15 +753,13 @@ fn dispatch_ir_mutation(
                 .ok_or_else(|| {
                     format!("InvalidArgs: ir.param('{name}', value) requires a finite number")
                 })?;
-            ir.params.insert(name.to_owned(), val);
+            ir.set_params(BTreeMap::from([(name.to_owned(), val)]));
             Ok(json!({ "ok": true, "name": name, "value": val }))
         }
         "setParams" => {
             let updates = parse_f64_param_map(args.first(), "ir.setParams(obj)")?;
             let count = updates.len();
-            for (k, v) in updates {
-                ir.params.insert(k, v);
-            }
+            ir.set_params(updates);
             Ok(json!({ "ok": true, "count": count }))
         }
         "addNode" => {
@@ -1477,98 +1481,6 @@ pub(super) fn call_diff_in_process(
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 
-pub(super) fn call_render_in_process(
-    path: &str,
-    out_path: &str,
-    opts: Option<&Map<String, Value>>,
-) -> Result<Value, String> {
-    let layout = opts
-        .and_then(|o| o.get("layout"))
-        .and_then(Value::as_str)
-        .unwrap_or("auto");
-    let auto_rotate = !opts
-        .and_then(|o| o.get("no_rotate"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let theme = opts
-        .and_then(|o| o.get("theme"))
-        .and_then(Value::as_str)
-        .unwrap_or("color");
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?
-        .map(|[a, b, c, d]| (a, b, c, d));
-    let ext = Path::new(out_path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "pdf" {
-        let out = crate::pdf_export::export_pdf_options(
-            path,
-            out_path,
-            layout,
-            auto_rotate,
-            theme,
-            bbox,
-            None,
-            None,
-            false,
-            None,
-            false,
-            None,
-        )?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
-    } else if ext == "svg" {
-        let max_px = opts
-            .and_then(|o| o.get("max_px"))
-            .and_then(Value::as_u64)
-            .map(|n| n as u32)
-            .unwrap_or(1600);
-        let out = crate::svg_labels::export_svg_with_font(
-            path,
-            out_path,
-            layout,
-            auto_rotate,
-            theme,
-            bbox,
-            max_px,
-            None,
-            None,
-            None,
-        )?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
-    } else {
-        let max_px = opts
-            .and_then(|o| o.get("max_px"))
-            .and_then(Value::as_u64)
-            .map(|n| n as u32)
-            .unwrap_or(1200);
-        let max_kb = opts
-            .and_then(|o| o.get("max_kb"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(100);
-        let (out, _labels) = crate::render::render_file_with_labels_opts(
-            path,
-            out_path,
-            layout,
-            auto_rotate,
-            theme,
-            bbox,
-            max_px,
-            max_kb,
-            None,
-            None,
-            false,
-            &[],
-            None,
-            None,
-            None,
-            false,
-        )?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
-    }
-}
-
 pub(super) fn call_note_in_process(
     path: &str,
     out_path: &str,
@@ -1753,6 +1665,46 @@ mod tests {
         let (_chord_bad, err_bad) =
             sketch_solver::arc_bisector_error([10.0, 1.0e7], [-50.0, 0.0], [50.0, 0.0]);
         assert!((err_bad - 10.0).abs() < 1e-6, "expected ~10.0 bisector error, got {err_bad}");
+    }
+
+    #[test]
+    fn decompiler_keeps_layer_and_object_lineweights() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_lineweight_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.layer("WALL", { color: 1, lineweight: 50 });
+d.layer("NOPLOT", { color: 2, plot: false });
+d.line(0, 0, 100, 0, { layer: "WALL", color: 3, lineweight: 30 });
+d.circle(0, 0, 5, { layer: "WALL", lineweight: "ByBlock" });
+d.text(0, 10, "A", { layer: "NOPLOT", height: 2, lineweight: 18 });
+d.line(0, 20, 10, 20, { layer: "WALL" });
+d.save("weights.dxf");
+const doc = cad.open("weights.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec.code;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"].as_str().expect("decompiled code").to_owned();
+        for expected in [
+            r#"d.layer("WALL", { color: 1, lineweight: 50 });"#,
+            r#"d.layer("NOPLOT", { color: 2, plot: false });"#,
+            r#"d.line(0, 0, 100, 0, { layer: "WALL", color: 3, lineweight: 30 });"#,
+            r#"d.circle(0, 0, 5, { layer: "WALL", lineweight: "ByBlock" });"#,
+            r#"d.line(0, 20, 10, 20, { layer: "WALL" });"#,
+        ] {
+            assert!(code.contains(expected), "missing {expected}: {code}");
+        }
+        assert!(code.contains("lineweight: 18"), "text lineweight must be written: {code}");
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2397,6 +2349,108 @@ return dec;
         let replayed =
             eval_cad_script(&replay_code, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\nCODE:\n{code}"));
         assert_eq!(replayed["result"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn decompiler_turns_mtext_codes_back_into_plain_text() {
+        assert_eq!(decompiler::mtext_plain_text(r"Line 1\PLine 2 \{x\} C:\\tmp"), "Line 1\nLine 2 {x} C:\\tmp");
+        assert_eq!(decompiler::mtext_plain_text(r"{\fArial|b1;Hello}\PWorld"), "Hello\nWorld");
+
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_mtext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.mtext(10, 30, "Line 1\nLine 2 {x} C:\\tmp", { height: 3, width: 40 });
+d.save("mtext.dxf");
+const doc = cad.open("mtext.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec.code;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"].as_str().expect("decompiled code").to_owned();
+        assert!(code.contains(r#"d.mtext(10, 30, "Line 1\nLine 2 {x} C:\\tmp", "#), "MTEXT must come back as written: {code}");
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_reports_unsupported_entities_inside_referenced_blocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "cadpeek_decompile_block_loss_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.clone()),
+            ..CompilerEvalOpts::default()
+        };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.block("MIXED", (b) => {
+  b.line(0, 0, 10, 0);
+  b.raw({ type: "hatch", layer: "0", points: [[0, 0], [10, 0], [10, 10], [0, 10]], pattern: "SOLID" });
+});
+d.insert("MIXED", 20, 20);
+d.save("block.dxf");
+const doc = cad.open("block.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let report = &out["result"]["loss_report"];
+        assert!(
+            report["skipped_count"].as_u64().unwrap_or(0) > 0,
+            "referenced block loss must be reported: {report}"
+        );
+        let skipped = report["skipped_by_type"]
+            .as_object()
+            .expect("skipped_by_type object");
+        assert!(
+            skipped.keys().any(|key| key.contains("Hatch")),
+            "expected unsupported block HATCH in loss report: {skipped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn decompiler_keeps_the_base_point_of_referenced_blocks() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_block_base_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.block("TAG", (b) => { b.circle(0, 0, 5); }, { base_point: [1, 2] });
+d.block("PLAIN", (b) => { b.circle(0, 0, 5); });
+d.insert("TAG", 50, 50);
+d.insert("PLAIN", 80, 50);
+d.save("block.dxf");
+const doc = cad.open("block.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec.code;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"].as_str().expect("decompiled code").to_owned();
+        assert!(code.contains("}, { base_point: [1, 2] });"), "base point must be written: {code}");
+        assert_eq!(code.matches("base_point").count(), 1, "a block at the origin needs no base point: {code}");
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -141,6 +141,47 @@ pub(super) fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Re
     Ok(())
 }
 
+/// The part of `set` that changes how an object looks, not where it is or what it says.
+struct Appearance {
+    layer: Option<String>,
+    lineweight: Option<Weight>,
+    color: Option<properties::EntityColor>,
+    linetype: Option<String>,
+}
+
+impl Appearance {
+    fn apply(self, doc: &CadDocument, e: &mut EntityType) -> Result<(), String> {
+        if let Some(name) = self.layer {
+            let layer = doc
+                .layers
+                .get(&name)
+                .filter(|l| !l.is_locked())
+                .ok_or("unknown or locked layer")?;
+            e.common_mut().layer = layer.name.clone();
+            e.common_mut().layer_handle = Some(layer.handle);
+        }
+        properties::apply(doc, e, self.lineweight, self.color, self.linetype)
+    }
+
+    /// Change only the appearance of `h`. Its geometry and links stay as they are, so the edit
+    /// is not a touch that a linked hatch has to follow. Returns whether anything changed.
+    fn restyle(self, doc: &mut CadDocument, batch: &mut Batch, h: Handle) -> Result<bool, String> {
+        let before = doc.get_entity_arc(h).ok_or("unknown edit target")?;
+        super::transforms::validate_appearance(doc, &before)?;
+        let mut e = (*before).clone();
+        self.apply(doc, &mut e)?;
+        if *before == e {
+            return Ok(false);
+        }
+        if e.common().layer != before.common().layer {
+            super::dimensions::move_graphics_to_layer(doc, batch, &before, e.common())?;
+        }
+        replace(doc, h, e)?;
+        batch.geometry_kept.insert(h);
+        Ok(true)
+    }
+}
+
 pub(super) fn segment(source: &EntityType, l: Line) -> Result<EntityType, String> {
     if !l.is_finite() || !l.length().is_finite() || l.length() == 0. {
         return Err("invalid derived line".into());
@@ -194,12 +235,21 @@ impl Command {
     }
 }
 
+pub(super) struct Applied {
+    pub receipt: Value,
+    pub handles: Vec<Handle>,
+    /// How many of `handles` were in the drawing before the command. They come first.
+    pub existing: usize,
+    /// `set` changed only the layer, color, linetype or lineweight.
+    pub appearance_only: bool,
+}
+
 pub(super) fn apply(
     doc: &mut CadDocument,
     batch: &mut Batch,
     mut raw: Value,
     single_edit: bool,
-) -> Result<(Value, Vec<Handle>, usize), String> {
+) -> Result<Applied, String> {
     let preserve = raw["on_association"] == "preserve";
     let mut driver = None;
     if preserve {
@@ -207,7 +257,8 @@ pub(super) fn apply(
             return Err("preserve requires a single edit".into());
         }
         if !matches!(raw["op"].as_str(), Some("trim" | "extend")) {
-            return super::relink::apply(doc, batch, raw);
+            let (receipt, handles, existing) = super::relink::apply(doc, batch, raw)?;
+            return Ok(Applied { receipt, handles, existing, appearance_only: false });
         }
         let fields = raw.as_object_mut().ok_or("expected operation")?;
         fields.remove("on_association");
@@ -226,6 +277,7 @@ pub(super) fn apply(
     };
     let bevel = cmd.bevel();
     let mut existing = 1;
+    let mut appearance_only = false;
     let handles = match cmd {
         Command::Array {
             handle_hex,
@@ -511,62 +563,58 @@ pub(super) fn apply(
                 }
                 let next = super::attributes::updated(doc, h, attributes)?;
                 replace(doc, h, next)?;
-            } else if matches!(doc.get_entity(h), Some(EntityType::Dimension(_))) {
-                if layer.is_some()
-                    || lineweight.is_some()
-                    || color.is_some()
-                    || linetype.is_some()
-                    || value.is_some()
-                {
-                    return Err("dimension set accepts text_override and offset only".into());
-                }
-                if text_override.is_none() && offset.is_none() && from.is_none() && to.is_none() {
-                    return Err("empty dimension set".into());
-                }
-                super::dimensions::update(doc, batch, h, text_override, offset, from, to)?;
+                batch.modified.insert(h);
             } else {
-                if text_override.is_some() || offset.is_some() {
+                let look = Appearance { layer, lineweight, color, linetype };
+                let dimension = matches!(doc.get_entity(h), Some(EntityType::Dimension(_)));
+                if dimension && value.is_some() {
+                    return Err("value requires TEXT or MTEXT".into());
+                }
+                if !dimension && (text_override.is_some() || offset.is_some()) {
                     return Err("expected DIMENSION".into());
                 }
-                let content_only = value.is_some()
-                    && from.is_none()
-                    && to.is_none()
-                    && layer.is_none()
-                    && lineweight.is_none()
-                    && color.is_none()
-                    && linetype.is_none();
-                let mut e = if content_only {
-                    text_target(doc, h, batch)?.clone()
+                let geometry = value.is_some()
+                    || text_override.is_some()
+                    || offset.is_some()
+                    || from.is_some()
+                    || to.is_some();
+                appearance_only = !geometry;
+                if !geometry {
+                    if !look.restyle(doc, batch, h)? {
+                        return Err("set requires a change".into());
+                    }
+                } else if dimension {
+                    super::dimensions::update(doc, batch, h, text_override, offset, from, to)?;
+                    batch.modified.insert(h);
+                    look.restyle(doc, batch, h)?;
                 } else {
-                    target(doc, h)?.clone()
-                };
-                if from.is_some() || to.is_some() {
-                    let l = line(&e)?;
-                    let at = |[x, y]: Point| P::new(x, y);
-                    e = segment(
-                        &e,
-                        Line::new(from.map(at).unwrap_or(l.p0), to.map(at).unwrap_or(l.p1)),
-                    )?;
+                    let content_only = value.is_some() && from.is_none() && to.is_none()
+                        && look.layer.is_none() && look.lineweight.is_none()
+                        && look.color.is_none() && look.linetype.is_none();
+                    let mut e = if content_only {
+                        text_target(doc, h, batch)?.clone()
+                    } else {
+                        target(doc, h)?.clone()
+                    };
+                    if from.is_some() || to.is_some() {
+                        let l = line(&e)?;
+                        let at = |[x, y]: Point| P::new(x, y);
+                        e = segment(
+                            &e,
+                            Line::new(from.map(at).unwrap_or(l.p0), to.map(at).unwrap_or(l.p1)),
+                        )?;
+                    }
+                    if let Some(text) = value {
+                        replace_value(&mut e, text)?;
+                    }
+                    look.apply(doc, &mut e)?;
+                    if doc.get_entity(h) == Some(&e) {
+                        return Err("set requires a change".into());
+                    }
+                    replace(doc, h, e)?;
+                    batch.modified.insert(h);
                 }
-                if let Some(name) = layer {
-                    let layer = doc
-                        .layers
-                        .get(&name)
-                        .filter(|l| !l.is_locked())
-                        .ok_or("unknown or locked layer")?;
-                    e.common_mut().layer = layer.name.clone();
-                    e.common_mut().layer_handle = Some(layer.handle);
-                }
-                if let Some(text) = value {
-                    replace_value(&mut e, text)?;
-                }
-                properties::apply(doc, &mut e, lineweight, color, linetype)?;
-                if doc.get_entity(h) == Some(&e) {
-                    return Err("set requires a change".into());
-                }
-                replace(doc, h, e)?;
             }
-            batch.modified.insert(h);
             vec![h]
         }
     };
@@ -574,5 +622,5 @@ pub(super) fn apply(
         support.finish(doc, batch, &handles, &mut result)?;
     }
     result["result_handles"] = json!(handles.iter().copied().map(hex).collect::<Vec<_>>());
-    Ok((result, handles, existing))
+    Ok(Applied { receipt: result, handles, existing, appearance_only })
 }

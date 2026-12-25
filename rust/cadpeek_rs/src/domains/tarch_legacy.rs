@@ -311,7 +311,7 @@ pub fn read_t8_wall(raw: &[u8], payload_start: i64) -> Option<TchWall> {
     read_fixed_wall(&unmasked, &T8_WALL_OFFSETS)
 }
 
-/// Decode an encrypted `TArch 8` / `AC1027` (`tag ∈ {0x05, 0x06}`, `30 00 08 {20..=24}`)
+/// Decode an encrypted `TArch 8` / `AC1027` (`tag ∈ {0x05, 0x06}`, `30 00 08 {20..=27}`)
 /// `TCH_WALL` returning `(wall, sweep_angle_rad)` so curved `AC1021` walls (`|sweep| > 1e-12`)
 /// can be routed through `curved_wall_to_decoded` (verified `sweep > 0 => CCW` via tangency and
 /// concentricity to `0.0000 mm`).
@@ -322,7 +322,7 @@ pub fn read_t8_xor_wall_with_sweep(raw: &[u8], payload_start: i64) -> Option<(Tc
     if pb.len() < T8_WALL_KEY_BYTE + 1
         || (tag != LEGACY_TAG_T8 && tag != LEGACY_TAG_06)
         || pb.get(10..13)? != [0x30, 0x00, 0x08]
-        || !matches!(variant, 0x20..=0x24)
+        || !matches!(variant, 0x20..=0x27)
     {
         return None;
     }
@@ -687,6 +687,26 @@ pub fn read_tag06_opening_with_props(
     Some((validate_opening_values(vals)?, props))
 }
 
+fn skip_split_opening_props(r: &mut TchBitReader<'_>) -> Option<()> {
+    let count = r.read_bits(6)?;
+    if count > MAX_PROP_COUNT {
+        return None;
+    }
+    for _ in 0..count {
+        match r.read_bit_short()? {
+            T8_PROP_VT_STRING => {}
+            T8_PROP_VT_DOUBLE => {
+                let (v, _) = r.read_bit_double_strict()?;
+                if !v.is_finite() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
 /// Decode an `AC1021` `tag ∈ {0x05, 0x06}`, `slot == 0x04` `TCH_OPENING` where `vt == 101`
 /// property strings reside in the DWG 2007 string stream and `vt == 200` doubles stay inline.
 pub fn read_ac1021_opening_with_props(raw: &[u8], payload_start: i64) -> Option<TchLegacyOpening> {
@@ -707,25 +727,57 @@ pub fn read_ac1021_opening_with_props(raw: &[u8], payload_start: i64) -> Option<
         return None;
     }
     let mut r = TchBitReader::new(raw, payload_start.checked_add(T8_OPENING_PROPS_OFFSET)?);
-    let count = r.read_bits(6)?;
-    if count > MAX_PROP_COUNT {
-        return None;
-    }
-    for _ in 0..count {
-        match r.read_bit_short()? {
-            T8_PROP_VT_STRING => {}
-            T8_PROP_VT_DOUBLE => {
-                let (v, _) = r.read_bit_double_strict()?;
-                if !v.is_finite() {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
+    skip_split_opening_props(&mut r)?;
     let sentinel = r.read_bits(8)?;
     if sentinel != T8_PROP_SENTINEL && sentinel != T8_PROP_SENTINEL_ALT {
         return None;
+    }
+    let (vals, _) = read_n_bit_doubles::<7>(raw, r.position)?;
+    validate_opening_values(vals)
+}
+
+/// Decode an `AC1027` `tag == 0x06` `TCH_OPENING` carrying split-string properties
+/// (`0x20` compact header with `slot ∈ {0x04, 0x08}`, or `0x30` header with `slot == 0x04`
+/// followed by `0x05` or `TAG06_S4_ENTRY_TAG (0x108) + 0x05`).
+pub fn read_ac1027_opening(raw: &[u8], payload_start: i64) -> Option<TchLegacyOpening> {
+    if payload_start < 0 {
+        return None;
+    }
+    let mut r = TchBitReader::new(raw, payload_start);
+    if r.read_bits(8)? != LEGACY_TAG_06 {
+        return None;
+    }
+    let (scale, _) = r.read_bit_double_strict()?;
+    if !(scale.is_finite() && scale > 0.0) || r.read_bits(6)? != 0x20 {
+        return None;
+    }
+    let hdr = r.read_bits(8)?;
+    let is_extended = match hdr {
+        0x20 => false,
+        0x30 => {
+            let _ = r.read_bits(8)?;
+            true
+        }
+        _ => return None,
+    };
+    match r.read_bits(8)? {
+        T8_OPENING_EMPTY_PROP_TAG if !is_extended => {
+            let _ = r.read_bits(6)?;
+        }
+        T8_OPENING_PROP_SLOT => {
+            skip_split_opening_props(&mut r)?;
+            let mark_pos = r.position;
+            let sent_ok = if is_extended && r.read_bits(10)? == TAG06_S4_ENTRY_TAG {
+                r.read_bits(8)? == T8_PROP_SENTINEL_ALT
+            } else {
+                r.position = mark_pos;
+                r.read_bits(8)? == T8_PROP_SENTINEL_ALT
+            };
+            if !sent_ok {
+                return None;
+            }
+        }
+        _ => return None,
     }
     let (vals, _) = read_n_bit_doubles::<7>(raw, r.position)?;
     validate_opening_values(vals)
@@ -798,6 +850,22 @@ fn decode_legacy_wall(
     version: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
     let (wall, source) = match version {
+        DxfVersion::AC1015 => {
+            if let Some(w) = read_t8_wall(raw, ps) {
+                (w, "tch_ac1015_t8_wall")
+            } else {
+                let (w, sweep) = read_t8_xor_wall_with_sweep(raw, ps)?;
+                if sweep.abs() > 1e-12 {
+                    return curved_wall_to_decoded(
+                        dxf_name,
+                        w,
+                        sweep,
+                        "tch_ac1015_t8_curved_wall",
+                    );
+                }
+                (w, "tch_ac1015_t8_xor_wall")
+            }
+        }
         DxfVersion::AC1018 => {
             if let Some(w) = read_t5_wall(raw, ps) {
                 (w, "tch_ac1018_t5_wall")
@@ -830,7 +898,13 @@ fn decode_legacy_wall(
                 (w, "tch_ac1021_t8_xor_wall")
             }
         }
-        DxfVersion::AC1027 => (read_ac1027_wall(raw, ps)?, "tch_ac1027_wall"),
+        DxfVersion::AC1027 => {
+            let (w, sweep) = read_t8_xor_wall_with_sweep(raw, ps)?;
+            if sweep.abs() > 1e-12 {
+                return curved_wall_to_decoded(dxf_name, w, sweep, "tch_ac1027_curved_wall");
+            }
+            (w, "tch_ac1027_wall")
+        }
         _ => return None,
     };
     wall_to_decoded(dxf_name, wall, source)
@@ -876,8 +950,17 @@ fn decode_legacy_opening(
             }
         }
         DxfVersion::AC1027 => {
-            let op = read_t8_opening_empty_props(raw, ps)?;
-            Some(opening_to_decoded(dxf_name, op, "tch_ac1027_opening", BTreeMap::new()))
+            if let Some(op) = read_t8_opening_empty_props(raw, ps) {
+                Some(opening_to_decoded(dxf_name, op, "tch_ac1027_opening", BTreeMap::new()))
+            } else {
+                let op = read_ac1027_opening(raw, ps)?;
+                let mut props = BTreeMap::new();
+                props.insert(
+                    "strings_in_external_stream".to_string(),
+                    Some("true".to_string()),
+                );
+                Some(opening_to_decoded(dxf_name, op, "tch_ac1027_opening_props", props))
+            }
         }
         _ => None,
     }
@@ -1162,13 +1245,16 @@ mod tests {
             (LEGACY_TAG_T8 as u8, 0x22, 0xae),
             (LEGACY_TAG_T8 as u8, 0x23, 0x6c),
             (LEGACY_TAG_06 as u8, 0x24, 0x6c),
+            (LEGACY_TAG_06 as u8, 0x25, 0x2d),
+            (LEGACY_TAG_06 as u8, 0x26, 0x2e),
+            (LEGACY_TAG_06 as u8, 0x27, 0x6f),
         ] {
             let (raw, ps) = build_t8_xor_wall(tag, variant, key, 0.0, [150.0, 150.0, 4200.0]);
             let w = read_t8_xor_wall(&raw, ps).expect("t8 xor wall");
             assert_eq!(w.end, [6200.0, 2400.0, 0.0]);
             assert_eq!((w.left, w.right, w.height), (150.0, 150.0, 4200.0));
         }
-        let (bad_var, ps_bad) = build_t8_xor_wall(LEGACY_TAG_T8 as u8, 0x25, 0x6c, 0.0, [150.0, 150.0, 3000.0]);
+        let (bad_var, ps_bad) = build_t8_xor_wall(LEGACY_TAG_T8 as u8, 0x28, 0x6c, 0.0, [150.0, 150.0, 3000.0]);
         assert!(read_t8_xor_wall(&bad_var, ps_bad).is_none());
 
         let (raw06, ps06) = build_tag06_tdb_wall(0xce, 0.0, [100.0, 100.0, 2900.0]);
@@ -1407,5 +1493,52 @@ mod tests {
         assert_eq!(d21.decoded_from, "tch_ac1021_t8_opening_props");
         assert_eq!(d21.thickness, Some(200.0));
         assert!(read_ac1021_opening_with_props(&build_ac21(&[999], 0x04), ps).is_none());
+
+        let build_ac27_op = |hdr: u8, slot: u8, with_entry_tag: bool, sent: u8| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_06 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(0x20, 6);
+            w.push_u8(hdr);
+            if hdr == 0x30 {
+                w.push_u8(0x00);
+            }
+            w.push_u8(slot);
+            if slot == T8_OPENING_EMPTY_PROP_TAG as u8 {
+                w.push_bits(0x05, 6);
+            } else {
+                w.push_bits(2, 6);
+                w.push_bit_short(T8_PROP_VT_DOUBLE as u16);
+                w.push_bit_double(0.0);
+                w.push_bit_short(T8_PROP_VT_STRING as u16);
+                if with_entry_tag {
+                    w.push_bits(TAG06_S4_ENTRY_TAG, 10);
+                }
+                w.push_u8(sent);
+            }
+            for v in op7 {
+                w.push_bit_double(v);
+            }
+            w.into_bytes()
+        };
+        for (hdr, slot, etag) in [
+            (0x20, T8_OPENING_EMPTY_PROP_TAG as u8, false),
+            (0x20, T8_OPENING_PROP_SLOT as u8, false),
+            (0x30, T8_OPENING_PROP_SLOT as u8, false),
+            (0x30, T8_OPENING_PROP_SLOT as u8, true),
+        ] {
+            let dec = decode_legacy_entity(
+                "TCH_OPENING",
+                &build_ac27_op(hdr, slot, etag, T8_PROP_SENTINEL_ALT as u8),
+                ps,
+                DxfVersion::AC1027,
+            )
+            .expect("ac1027 opening");
+            assert_eq!(dec.decoded_from, "tch_ac1027_opening_props");
+            assert_eq!(dec.width, Some(1200.0));
+        }
+        assert!(read_ac1027_opening(&build_ac27_op(0x20, T8_OPENING_PROP_SLOT as u8, true, 0x05), ps).is_none());
+        assert!(read_ac1027_opening(&build_ac27_op(0x30, T8_OPENING_PROP_SLOT as u8, false, 0x09), ps).is_none());
     }
 }

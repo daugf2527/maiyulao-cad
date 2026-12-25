@@ -444,13 +444,20 @@ fn evaluate_single_field_handle_rec(
         if f.evaluator_id == "_text" && !f.child_fields.is_empty() {
             let mut out = f.code.clone();
             for (idx, child_h) in f.child_fields.iter().enumerate() {
-                if let Some(child_val) =
+                let placeholder = format!("%<\\_FldIdx {idx}>%");
+                let Some(child_val) =
                     evaluate_single_field_handle_rec(doc, *child_h, host, ctx, depth + 1, visited)
-                {
-                    out = out.replace(&format!("%<\\_FldIdx {idx}>%"), &child_val);
-                }
+                else {
+                    // Never surface an unresolved `%<\_FldIdx N>%` placeholder as an evaluated value.
+                    return None;
+                };
+                out = out.replace(&placeholder, &child_val);
             }
-            Some(out)
+            if out.contains("%<\\_FldIdx ") {
+                None
+            } else {
+                Some(out)
+            }
         } else {
             fields::evaluate_code(doc, &f.code, &f.referenced_objects, Some(host), ctx)
         }

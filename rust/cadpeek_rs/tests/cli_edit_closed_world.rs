@@ -837,24 +837,31 @@ fn far_move_publishes_modified() {
     assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
 }
 
-/// 只改线宽：回读报告 modified，diff 不比较线宽，以 CLOSED_WORLD_UNVERIFIED 拒绝
+/// 只改线型或只改线宽：回读与 diff 都报告 modified；声明后发布，未声明则拒绝
 #[test]
-fn lineweight_edit_fails_closed() {
+fn linetype_and_lineweight_edits_are_confirmed() {
     let tmp = hermetic_tempdir();
-    let f = create(tmp.path(), "dxf");
-    let stderr = edit_refused(
-        tmp.path(),
-        "lineweight",
-        &f.path,
-        &request(
-            &f.snapshot,
-            json!([{"op": "set", "handle_hex": f.line, "lineweight": 50}]),
-            json!({"expected_changes": {"modified": [f.line]}}),
-        ),
-        &tmp.path().join("lineweight.dxf"),
-    );
-    let message = unverified(&format!("readback modified [{}] but diff modified []", f.line));
-    assert!(stderr.contains(&message), "expected {message:?} in {stderr}");
+    for ext in ["dxf", "dwg"] {
+        let f = create(tmp.path(), ext);
+        for (field, value) in [("linetype", json!("Continuous")), ("lineweight", json!(50))] {
+            let tag = format!("{field}-{ext}");
+            let mut set = json!({"op": "set", "handle_hex": f.line});
+            set[field] = value;
+            let edit = |expected: Value| {
+                request(&f.snapshot, json!([set]), json!({"expected_changes": expected}))
+            };
+            let out = tmp.path().join(format!("{tag}.{ext}"));
+            let (_, v) = edit_ok(tmp.path(), &tag, &f.path, &edit(json!({"modified": [f.line]})), &out);
+            assert_eq!(v["published"], true, "{tag}: {v}");
+            assert_eq!(set_of(&v, "modified"), [f.line.as_str()], "{tag}: {v}");
+
+            let refused = format!("{tag}-undeclared");
+            let out = tmp.path().join(format!("{refused}.{ext}"));
+            let stderr = edit_refused(tmp.path(), &refused, &f.path, &edit(json!({})), &out);
+            let message = mismatch([(&[], &[f.line.as_str()]), (&[], &[]), (&[], &[])]);
+            assert!(stderr.contains(&message), "{tag}: expected {message:?} in {stderr}");
+        }
+    }
 }
 
 /// array 510 列：509 个新增超过 diff 的列出上限，增删由句柄集合差得出，不受上限影响

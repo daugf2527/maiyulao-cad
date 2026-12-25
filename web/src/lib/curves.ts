@@ -1,8 +1,9 @@
 import type { Box, Edge, Point, SnapGeometry } from '../../shared/types.ts'
 import { boxAround } from '../../shared/box.ts'
 import { edgeIndexOf, isShown, type IndexedEdge, type LeftOut } from './edgeIndex.ts'
-import { boxOf, crossings, gapTo, heading, isArc, nearestShare, partOf, pointAt, reaches, ROUNDING, shareOf, toPoint } from './edges.ts'
+import { boxOf, crossings, gapTo, heading, isArc, nearestShare, partOf, pointAt, reaches, ROUNDING, shareOf, toPoint, toVec } from './edges.ts'
 import { distance } from './points.ts'
+import { regionFinder, type RegionFinder } from './region.ts'
 
 /** An object made of exact edges, in order. The CLI can cut, extend and offset these four kinds (`Path::new` in path.rs). */
 export type Curve = { handle_hex: string; etype: string; layer: string; closed: boolean; edges: Edge[] }
@@ -42,6 +43,9 @@ export type CurveFinder = {
   /** Every place where it can be cut, in order. The two ends do not count. */
   cutsOf: (curve: Curve) => Cut[]
   extensionOf: (curve: Curve, end: 'start' | 'end') => Extension | null
+  /** The curves that a straight line between two points crosses, and where. */
+  crossedBy: (from: Point, to: Point) => { curve: Curve; at: Point }[]
+  regionAt: RegionFinder
 }
 
 /** From the end of an edge as far as the drawing goes, in the direction that it has there. */
@@ -97,7 +101,17 @@ export function curveFinder(geometry: SnapGeometry, leftOut: LeftOut): CurveFind
     return best && { edge: partOf(last, 1, best.share), by: best.by }
   }
 
+  let findRegion: RegionFinder | undefined
+
   return {
+    crossedBy: (from, to) => {
+      const line = { a: toVec(from), b: toVec(to) }
+      return index.edgesIn(boxOf(line))
+        .filter((edge) => isCurve(edge) && isShown(index, leftOut, edge))
+        .flatMap((edge) => crossings(line, edge).map((at) => ({ curve: curveOf(edge), at })))
+    },
+    // Prepared for the first fill only, because most drawings never get one.
+    regionAt: (at) => (findRegion ??= regionFinder(index, leftOut))(at),
     curveAt: (at, reach) => {
       let best: IndexedEdge | null = null
       let gap = reach

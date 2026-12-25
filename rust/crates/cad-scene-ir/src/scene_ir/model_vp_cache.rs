@@ -2057,19 +2057,23 @@ pub(super) fn finalize_viewport_suffix(
                 return false;
             }
             ent.area = shapes_net_area_local(&shapes) * inv_vp_scale2;
+            let traits = region_area::clipped_traits(ent, &shapes);
             let rings: Vec<_> = shapes.into_iter().flatten().collect();
             ent.length = rings
                 .iter()
                 .map(|r| polyline_perimeter(r, true))
                 .sum::<f64>()
                 * inv_vp_scale;
-            let (points, paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
+            let (points, mut paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
+            paths.traits = traits;
             let Some(bounds) = bbox_from_points(&points) else {
                 return false;
             };
             ent.points = points;
             ent.hatch_paths = Some(paths);
             ent.bbox = bounds;
+            ent.curve_segments = None;
+            ent.seg_curvatures = Vec::new();
             return true;
         } else if ent.closed && ent.points.len() >= 3 {
             let shapes = clip_polygon_shapes_by_contours(&ent.points, &masks);

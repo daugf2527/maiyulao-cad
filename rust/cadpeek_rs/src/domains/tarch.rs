@@ -319,17 +319,46 @@ fn scan_binary_payload_heuristics(
 }
 
 pub(crate) fn normalize_tarch_label_text(raw: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CaretScript {
+        Normal,
+        Super,
+        Sub,
+    }
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
-    let mut superscript = false;
+    let mut mode = CaretScript::Normal;
     while let Some(c) = chars.next() {
-        if c == '^' && chars.peek() == Some(&'U') {
-            chars.next();
-            superscript = !superscript;
-            continue;
+        if c == '^' {
+            match chars.peek().copied() {
+                Some('U') => {
+                    chars.next();
+                    mode = if mode == CaretScript::Super {
+                        CaretScript::Normal
+                    } else {
+                        CaretScript::Super
+                    };
+                    continue;
+                }
+                Some('L') => {
+                    chars.next();
+                    mode = if mode == CaretScript::Sub {
+                        CaretScript::Normal
+                    } else {
+                        CaretScript::Sub
+                    };
+                    continue;
+                }
+                Some('C') => {
+                    chars.next();
+                    continue;
+                }
+                _ => {}
+            }
         }
-        if superscript {
-            let mapped = match c {
+        let mapped = match mode {
+            CaretScript::Normal => c,
+            CaretScript::Super => match c {
                 '0' => '⁰',
                 '1' => '¹',
                 '2' => '²',
@@ -343,11 +372,24 @@ pub(crate) fn normalize_tarch_label_text(raw: &str) -> String {
                 '+' => '⁺',
                 '-' => '⁻',
                 other => other,
-            };
-            out.push(mapped);
-        } else {
-            out.push(c);
-        }
+            },
+            CaretScript::Sub => match c {
+                '0' => '₀',
+                '1' => '₁',
+                '2' => '₂',
+                '3' => '₃',
+                '4' => '₄',
+                '5' => '₅',
+                '6' => '₆',
+                '7' => '₇',
+                '8' => '₈',
+                '9' => '₉',
+                '+' => '₊',
+                '-' => '₋',
+                other => other,
+            },
+        };
+        out.push(mapped);
     }
     out
 }
@@ -569,6 +611,19 @@ fn decode_dwg_tarch_single_scan(
 ) -> Option<TarchDecodedEntity> {
     let payload_start = version
         .and_then(|ver| crate::domains::tarch_tch::common_payload_start(raw, dwg_handle_bits, ver));
+    let mut cached_stream: Option<Option<(i64, i64)>> = None;
+    let stream_end_bit = (raw.len() as i64 * 8 - dwg_handle_bits.max(0)).max(0);
+    if version.is_some()
+        && payload_start.is_some_and(|ps| crate::domains::tarch_tch::is_t20_0c13_header(raw, ps))
+    {
+        let stream = crate::domains::tarch_binary::find_string_stream(raw, stream_end_bit);
+        cached_stream = Some(stream);
+        if let Some(dec) =
+            crate::domains::tarch_tch::decode_entity_with_stream(dxf_name, raw, payload_start, stream)
+        {
+            return Some(dec);
+        }
+    }
     if let (Some(ver), Some(ps)) = (version, payload_start) {
         if let Some(space) =
             crate::domains::tarch_space::decode_space_entity_at(dxf_name, raw, ps, ver)
@@ -636,8 +691,8 @@ fn decode_dwg_tarch_single_scan(
             return Some(rare);
         }
     }
-    let stream_end_bit = (raw.len() as i64 * 8 - dwg_handle_bits.max(0)).max(0);
-    let stream = crate::domains::tarch_binary::find_string_stream(raw, stream_end_bit);
+    let stream = cached_stream
+        .unwrap_or_else(|| crate::domains::tarch_binary::find_string_stream(raw, stream_end_bit));
     if version.is_some() {
         if let Some(dec) =
             crate::domains::tarch_tch::decode_entity_with_stream(dxf_name, raw, payload_start, stream)
@@ -1458,26 +1513,30 @@ fn valve_bowtie_pts(center: [f64; 2], hw: f64, dir_rad: f64) -> Vec<[f64; 2]> {
     ]
 }
 
+fn rotated_rect_pts(center: [f64; 2], w: f64, h: f64, rot_rad: f64) -> Vec<[f64; 2]> {
+    let (hw, hh) = (w * 0.5, h * 0.5);
+    let (s, c) = rot_rad.sin_cos();
+    let place = |x: f64, y: f64| [center[0] + x * c - y * s, center[1] + x * s + y * c];
+    vec![
+        place(-hw, -hh),
+        place(hw, -hh),
+        place(hw, hh),
+        place(-hw, hh),
+    ]
+}
+
 fn equipment_outline_pts(e: &TarchDecodedEntity) -> Option<Vec<[f64; 2]>> {
     let center = e.center.filter(|&p| finite_pt(p))?;
     if let (Some(w), Some(h)) = (
         e.width.filter(|&v| finite_positive(v)),
         e.height.filter(|&v| finite_positive(v)),
     ) {
-        let (hw, hh) = (w * 0.5, h * 0.5);
         let rot = e
             .rotation_deg
             .map(f64::to_radians)
             .or(e.direction_rad)
             .unwrap_or(0.0);
-        let (s, c) = rot.sin_cos();
-        let place = |x: f64, y: f64| [center[0] + x * c - y * s, center[1] + x * s + y * c];
-        return Some(vec![
-            place(-hw, -hh),
-            place(hw, -hh),
-            place(hw, hh),
-            place(-hw, hh),
-        ]);
+        return Some(rotated_rect_pts(center, w, h, rot));
     }
     let r = e
         .width
@@ -1543,10 +1602,20 @@ fn other_or_symbol_outline(e: &TarchDecodedEntity) -> Option<(Vec<[f64; 2]>, boo
     {
         return Some((e.points.clone(), true, 1.0));
     }
-    if cls == "TCH_HANDRAIL" && e.points.len() >= 2 {
+    if matches!(cls.as_str(), "TCH_HANDRAIL" | "TCH_PATH_ARRAY") && e.points.len() >= 2 {
         return Some((e.points.clone(), false, 0.9));
     }
-    if matches!(cls.as_str(), "TCH_CABLETRY" | "TCH_CUT") {
+    if matches!(cls.as_str(), "TCH_RECT" | "TCH_ERRORMSG") {
+        let center = e.center.filter(|&p| finite_pt(p))?;
+        let w = e.width.filter(|&v| finite_positive(v))?;
+        let h = e.height.filter(|&v| finite_positive(v))?;
+        let rot = e.rotation_deg.unwrap_or(0.0).to_radians();
+        return Some((rotated_rect_pts(center, w, h, rot), true, 0.9));
+    }
+    if cls == "TCH_EFITTING" {
+        return Some((equipment_outline_pts(e)?, true, 0.9));
+    }
+    if matches!(cls.as_str(), "TCH_CABLETRY" | "TCH_CUT" | "TCH_COMPOSING") {
         return Some((vec![e.start?, e.end?], false, 1.0));
     }
     if cls == "TCH_DRAWINGINDEX" {
@@ -1563,7 +1632,7 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
     let positive = |v: &f64| finite_positive(*v);
     let (points, closed, width_mul) = match e.kind {
         TarchEntityKind::Wall => {
-            if e.points.len() >= 4 && e.points.iter().flatten().all(|v| v.is_finite()) {
+            if e.points.len() >= 3 && e.points.iter().flatten().all(|v| v.is_finite()) {
                 return Some(CustomOutline {
                     points: e.points.clone(),
                     closed: true,
@@ -1707,8 +1776,21 @@ fn resolve_label_height(
     doc_dim_scale: f64,
     is_paper_space: bool,
 ) -> f64 {
-    if let Some(h) = e.height.filter(|&v| finite_positive(v)) {
-        return h;
+    // Only annotation/text entities store text height in `e.height`.
+    // Physical elements (Wall, Opening, Column, Pipe, Equipment) store 3D
+    // extrusion/opening heights (e.g. 2100 mm door height), not font sizes.
+    let height_is_text = matches!(
+        e.kind,
+        TarchEntityKind::Text
+            | TarchEntityKind::Elevation
+            | TarchEntityKind::Dimension
+            | TarchEntityKind::Symbol
+            | TarchEntityKind::Axis
+    );
+    if height_is_text {
+        if let Some(h) = e.height.filter(|&v| finite_positive(v)) {
+            return h;
+        }
     }
     if is_paper_space && e.object_scale_source.as_deref() == Some("inline_object_scale") {
         return 2.5;
@@ -1787,6 +1869,10 @@ fn push_dimension_chain_renderable(
                 rotation_rad: label_rot,
                 align_x: 0.5,
                 align_y: 0.0,
+                wrap_width: None,
+                box_height: None,
+                line_step: None,
+                width_factor: None,
             });
         }
     }
@@ -1878,6 +1964,10 @@ fn push_norththumb_renderable(
             ),
             align_x: 0.5,
             align_y: 0.5,
+            wrap_width: None,
+            box_height: None,
+            line_step: None,
+            width_factor: None,
         });
     }
     true
@@ -2047,7 +2137,7 @@ fn push_label_texts(
     let Some(label) = e.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    if cls == "TCH_SHEET"
+    if matches!(cls, "TCH_SHEET" | "TCH_MTEXT" | "TCH_DRAWINGNAME")
         && !e.extra_texts.is_empty()
         && e.extra_texts.iter().any(|t| t.text.trim() == label)
     {
@@ -2083,6 +2173,10 @@ fn push_label_texts(
                 rotation_rad: 0.0,
                 align_x,
                 align_y,
+                wrap_width: None,
+                box_height: None,
+                line_step: None,
+                width_factor: None,
             });
         }
         return;
@@ -2100,6 +2194,8 @@ fn push_label_texts(
         (shifted, 0.0_f32, 0.0_f32)
     } else if cls == "TCH_DRAWINGINDEX" || cls == "TCH_INDEXPOINTER" {
         (e.center, 0.5_f32, 0.5_f32)
+    } else if cls == "TCH_DRAWINGNAME" {
+        (e.center.or(e.start), 0.5_f32, 0.0_f32)
     } else {
         (e.center.or(e.start), 0.0_f32, 0.0_f32)
     };
@@ -2125,6 +2221,10 @@ fn push_label_texts(
             rotation_rad: rot,
             align_x,
             align_y,
+            wrap_width: None,
+            box_height: None,
+            line_step: None,
+            width_factor: None,
         });
     }
 }
@@ -2715,6 +2815,16 @@ mod tests {
     #[test]
     fn test_tarch_superscript_label_normalization() {
         assert_eq!(normalize_tarch_label_text("413.07m^U2^U"), "413.07m²");
+        assert_eq!(
+            normalize_tarch_label_text("热工计算建筑面积(A^L0^L)m^U2^U"),
+            "热工计算建筑面积(A₀)m²"
+        );
+        assert_eq!(normalize_tarch_label_text("C^Lw^L+C^Ltr^L"), "Cw+Ctr");
+        assert_eq!(normalize_tarch_label_text("^C1/1^C-^C33^C立面图"), "1/1-33立面图");
+        assert_eq!(normalize_tarch_label_text("^C微^C"), "微");
+        assert_eq!(normalize_tarch_label_text("2^16"), "2^16");
+        assert_eq!(normalize_tarch_label_text("10^12"), "10^12");
+        assert_eq!(normalize_tarch_label_text("A-1 M-20 ^c ^u ^l ^AB ^"), "A-1 M-20 ^c ^u ^l ^AB ^");
     }
 
     #[test]
@@ -3465,6 +3575,10 @@ mod renderable_tests {
                 rotation_rad: 0.0,
                 align_x: 0.5,
                 align_y: 0.5,
+                wrap_width: None,
+                box_height: None,
+                line_step: None,
+                width_factor: None,
             },
             CustomTextSpan {
                 text: "M1021".to_string(),
@@ -3473,6 +3587,10 @@ mod renderable_tests {
                 rotation_rad: 0.0,
                 align_x: 0.0,
                 align_y: 0.5,
+                wrap_width: None,
+                box_height: None,
+                line_step: None,
+                width_factor: None,
             },
         ];
 
@@ -3485,6 +3603,102 @@ mod renderable_tests {
         assert_eq!(rend.texts.len(), 2);
         assert_eq!(rend.texts[0].text, "门窗表");
         assert_eq!(rend.texts[1].text, "M1021");
+    }
+
+    #[test]
+    fn legacy_2000_2007_classes_emit_outlines_strokes_and_primitives() {
+        let base = |cls: &str, kind: TarchEntityKind| -> TarchDecodedEntity {
+            TarchDecodedEntity {
+                handle: "1".to_string(),
+                dxf_class: cls.to_string(),
+                kind,
+                layer: "0".to_string(),
+                has_proxy_graphics: false,
+                decoded_from: "test",
+                experimental_heuristic: false,
+                start: None,
+                end: None,
+                center: None,
+                width: None,
+                height: None,
+                thickness: None,
+                rotation_deg: None,
+                label: None,
+                properties: Default::default(),
+                text_items: Vec::new(),
+                points: Vec::new(),
+                direction_rad: None,
+                dimline_offset: None,
+                measurements: Vec::new(),
+                measurement_labels: Vec::new(),
+                object_scale: None,
+                object_scale_source: None,
+                dimline_offset_unavailable_reason: None,
+                detail_polylines: Vec::new(),
+                extra_texts: Vec::new(),
+                dimension_run_unavailable_reason: None,
+            }
+        };
+
+        let mut pa = base("TCH_PATH_ARRAY", TarchEntityKind::Other);
+        pa.points = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 200.0]];
+        assert!(!outline(&pa).expect("path array outline").closed);
+        assert_eq!(renderable(&pa, 1.0, false).strokes.len(), 1);
+
+        let mut wp = base("TCH_WALL_PATCH", TarchEntityKind::Wall);
+        wp.points = vec![[0.0, 0.0], [300.0, 0.0], [300.0, 200.0]];
+        assert!(outline(&wp).expect("3-vert wall patch outline").closed);
+
+        let mut rect = base("TCH_RECT", TarchEntityKind::Other);
+        rect.center = Some([50.0, 50.0]);
+        rect.width = Some(200.0);
+        rect.height = Some(100.0);
+        rect.rotation_deg = Some(90.0);
+        let r_ol = outline(&rect).expect("rect outline");
+        assert!(r_ol.closed && r_ol.points.len() == 4);
+
+        let mut err_box = base("TCH_ERRORMSG", TarchEntityKind::Other);
+        err_box.center = Some([0.0, 0.0]);
+        err_box.width = Some(80.0);
+        err_box.height = Some(40.0);
+        assert!(outline(&err_box).expect("errormsg outline").closed);
+
+        let mut ef = base("TCH_EFITTING", TarchEntityKind::Other);
+        ef.center = Some([10.0, 20.0]);
+        ef.width = Some(400.0);
+        ef.height = Some(200.0);
+        assert!(outline(&ef).expect("efitting outline").closed);
+
+        let mut comp = base("TCH_COMPOSING", TarchEntityKind::Other);
+        comp.start = Some([0.0, 0.0]);
+        comp.end = Some([500.0, 0.0]);
+        assert!(!outline(&comp).expect("composing outline").closed);
+
+        // Negative cases: missing required dimensions/endpoints fail closed.
+        let mut rect_empty = base("TCH_RECT", TarchEntityKind::Other);
+        rect_empty.center = Some([0.0, 0.0]);
+        assert!(outline(&rect_empty).is_none());
+        let mut comp_empty = base("TCH_COMPOSING", TarchEntityKind::Other);
+        comp_empty.center = Some([0.0, 0.0]);
+        assert!(outline(&comp_empty).is_none());
+
+        // Verify synthesize_tarch_primitives converts all 6 into SceneIR primitives.
+        let report = TarchDecodeReport {
+            total_tarch_entities: 6,
+            proxy_graphics_missing: 6,
+            decoded_count: 6,
+            walls: 1,
+            openings: 0,
+            columns: 0,
+            axes: 0,
+            elevations: 0,
+            others: 5,
+            entities: vec![pa, wp, rect, err_box, ef, comp],
+            unit_scale: 1.0,
+        };
+        let mut styles = StyleTable::default();
+        let prims = synthesize_tarch_primitives(&report, &mut styles);
+        assert_eq!(prims.len(), 6);
     }
 }
 
@@ -3576,6 +3790,141 @@ mod enabler_tests {
         };
         let rec2 = reg.decode_entity(&bad_ver);
         assert_eq!(rec2.enabler_id.as_deref(), Some("enabler-tarch"));
+    }
+
+    #[test]
+    fn resolve_label_height_ignores_physical_3d_height_on_openings_and_walls() {
+        let mut opening = empty_decoded_for_test("TCH_OPENING", TarchEntityKind::Opening);
+        opening.height = Some(2100.0);
+        opening.object_scale = Some(100.0);
+        assert!((resolve_label_height(&opening, 100.0, false) - 250.0).abs() < 1e-6);
+
+        let mut wall = empty_decoded_for_test("TCH_WALL", TarchEntityKind::Wall);
+        wall.height = Some(3000.0);
+        assert!((resolve_label_height(&wall, 50.0, false) - 125.0).abs() < 1e-6);
+
+        let mut text = empty_decoded_for_test("TCH_TEXT", TarchEntityKind::Text);
+        text.height = Some(350.0);
+        assert!((resolve_label_height(&text, 100.0, false) - 350.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn t20_0c13_hvacduct_decodes_clean_coords_with_tail30_marker() {
+        struct BW(Vec<bool>);
+        impl BW {
+            fn push_bits(&mut self, v: u64, n: usize) {
+                for i in (0..n).rev() {
+                    self.0.push(((v >> i) & 1) != 0);
+                }
+            }
+            fn push_bytes(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.push_bits(u64::from(b), 8);
+                }
+            }
+            fn push_bd(&mut self, v: f64) {
+                if v == 0.0 {
+                    self.push_bits(2, 2);
+                } else if v == 1.0 {
+                    self.push_bits(1, 2);
+                } else {
+                    self.push_bits(0, 2);
+                    self.push_bytes(&v.to_le_bytes());
+                }
+            }
+            fn push_utf16(&mut self, s: &str) {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                if units.len() < 256 {
+                    self.push_bits(1, 2);
+                    self.push_bits(units.len() as u64, 8);
+                } else {
+                    self.push_bits(0, 2);
+                    self.push_bits((units.len() & 0xff) as u64, 8);
+                    self.push_bits((units.len() >> 8) as u64, 8);
+                }
+                for u in units {
+                    self.push_bytes(&u.to_le_bytes());
+                }
+            }
+            fn into_bytes(self) -> Vec<u8> {
+                let mut out = vec![0u8; self.0.len().div_ceil(8)];
+                for (i, bit) in self.0.into_iter().enumerate() {
+                    if bit {
+                        out[i >> 3] |= 1 << (7 - (i & 7));
+                    }
+                }
+                out
+            }
+        }
+
+        let mut bw = BW(Vec::new());
+        bw.push_bits(0x0c13, 16);
+        bw.push_bits(0, 2);
+        bw.push_bits(0x0413, 16);
+        for v in [
+            -1_080_442.5_f64,
+            -1360.0,
+            -227_240.7,
+            -1_080_442.5,
+            -1360.0,
+            -227_088.2,
+            0.0,
+            0.0,
+            1.0,
+        ] {
+            bw.push_bd(v);
+        }
+        bw.push_bits(0x1031_3aaa, 30);
+        let ss = bw.0.len() as i64;
+        bw.push_utf16("{B57091A6-F071-40A1-90B5-CF05B09C431A}");
+        let end = bw.0.len() as i64;
+        let raw = bw.into_bytes();
+        assert!(crate::domains::tarch_tch::is_t20_0c13_header(&raw, 0));
+        let dec = crate::domains::tarch_tch::decode_entity_with_stream(
+            "TCH_DBHVACDUCT",
+            &raw,
+            Some(0),
+            Some((ss, end)),
+        )
+        .expect("0c13 hvacduct");
+        assert_eq!(dec.decoded_from, "tch_0c13_hvacduct");
+        assert_eq!(dec.start, Some([-227_240.7, -1_080_442.5]));
+        assert_eq!(dec.end, Some([-227_088.2, -1_080_442.5]));
+        // Negative: non-0x0c13 header must not be routed through the 0x0c13 priority path.
+        assert!(!crate::domains::tarch_tch::is_t20_0c13_header(&[0u8; 4], 0));
+    }
+
+    fn empty_decoded_for_test(dxf_class: &str, kind: TarchEntityKind) -> TarchDecodedEntity {
+        TarchDecodedEntity {
+            handle: String::new(),
+            dxf_class: dxf_class.to_string(),
+            kind,
+            layer: String::new(),
+            has_proxy_graphics: false,
+            start: None,
+            end: None,
+            center: None,
+            width: None,
+            height: None,
+            thickness: None,
+            rotation_deg: None,
+            label: None,
+            points: Vec::new(),
+            direction_rad: None,
+            dimline_offset: None,
+            measurements: Vec::new(),
+            measurement_labels: Vec::new(),
+            dimline_offset_unavailable_reason: None,
+            dimension_run_unavailable_reason: None,
+            detail_polylines: Vec::new(),
+            extra_texts: Vec::new(),
+            object_scale: None,
+            object_scale_source: None,
+            text_items: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
+            decoded_from: "test",
+            experimental_heuristic: false,
+        }
     }
 }
 

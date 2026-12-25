@@ -1,5 +1,8 @@
 //! One-hop edit evidence for a source handle, never inferred from proximity.
-use super::batch::{handle, hex};
+use super::{
+    batch::{handle, hex},
+    layout_space,
+};
 use crate::writeback::references;
 use acadrust::{objects::ObjectType, CadDocument, Handle};
 use serde_json::{json, Value};
@@ -17,8 +20,8 @@ pub(super) fn reactor_kind(doc: &CadDocument, id: Handle) -> &str {
 }
 
 pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Result<Value, String> {
-    if filters || !(layout.eq_ignore_ascii_case("Model") || layout.eq_ignore_ascii_case("auto")) {
-        return Err("InvalidArgs: dependencies requires Model without query filters".into());
+    if filters {
+        return Err("InvalidArgs: dependencies takes no query filters".into());
     }
     let h = handle(key).map_err(|e| format!("InvalidArgs: {e}"))?;
     let (cached, _, version) = crate::doc_loader::load_versioned_doc(file, None)?;
@@ -27,13 +30,7 @@ pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Resul
         .get_entity(h)
         .ok_or("InvalidArgs: unknown entity handle")?;
     let c = e.common();
-    if doc
-        .block_records
-        .get("*Model_Space")
-        .is_none_or(|b| b.handle != c.owner_handle)
-    {
-        return Err("InvalidArgs: dependencies requires a top-level Model entity".into());
-    }
+    let scope = reference_scope(doc, e, key, layout)?;
     let mut links = BTreeSet::new();
     references::visit(doc, &Default::default(), &[h].into(), |from, to, kind| {
         if (from == h || to == h) && !to.is_null() {
@@ -158,7 +155,7 @@ pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Resul
             .block_records
             .iter()
             .any(crate::fidelity_ext::is_xref_block);
-    Ok(json!({"ok":true,"scope":"direct_decoded_model_references",
+    Ok(json!({"ok":true,"scope":scope,
         "snapshot_version":version.token(),"handle_hex":hex(h),"etype":e.as_entity().entity_type(),
         "layer":c.layer,"locked":doc.layers.get(&c.layer).map(|l|l.is_locked()),
         "incoming":incoming,"outgoing":outgoing,"source_incomplete":incomplete,
@@ -186,4 +183,23 @@ fn describe_dimension(doc: &CadDocument, h: Handle, other: Handle, row: &mut Val
             row["move"] = json!("requires_batch_validation");
         }
     }
+}
+
+fn reference_scope(
+    doc: &CadDocument,
+    e: &acadrust::EntityType,
+    key: &str,
+    layout: &str,
+) -> Result<&'static str, String> {
+    let space = layout_space::of(doc, e)
+        .ok_or("InvalidArgs: dependencies requires a top-level entity of Model or a sheet")?;
+    let found = layout_space::name(doc, space);
+    if !layout.eq_ignore_ascii_case("auto") && layout.to_lowercase() != found.to_lowercase() {
+        return Err(format!("InvalidArgs: {key} is on layout {found}, not {layout}"));
+    }
+    Ok(if layout_space::model(doc) == Some(space) {
+        "direct_decoded_model_references"
+    } else {
+        "direct_decoded_layout_references"
+    })
 }

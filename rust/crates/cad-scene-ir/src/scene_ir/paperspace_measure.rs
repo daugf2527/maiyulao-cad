@@ -97,6 +97,8 @@ pub(super) struct PreparedModelRegionContours<C = AreaContour> {
     pub(super) contours: Vec<C>,
     pub(super) source_approx: Vec<bool>,
     pub(super) bboxes: Vec<[f64; 4]>,
+    /// Boxes of the REGION instances whose area is missing.
+    pub(super) omitted_regions: Vec<[f64; 4]>,
     pub(super) degraded_reasons: Vec<String>,
     pub(super) empty_scene: bool,
 }
@@ -115,12 +117,13 @@ pub(super) fn prepare_model_region_contours(
             contours: Vec::new(),
             source_approx: Vec::new(),
             bboxes: Vec::new(),
+            omitted_regions: Vec::new(),
             degraded_reasons: input_degraded,
             empty_scene: model_scene.entities.is_empty(),
         };
     }
 
-    let CollectedSceneAreaInputs { mut by_space, .. } = collect_scene_area_inputs(
+    let CollectedSceneAreaInputs { mut by_space, omitted_regions, .. } = collect_scene_area_inputs(
         model_scene,
         None,
         (
@@ -204,6 +207,7 @@ pub(super) fn prepare_model_region_contours(
                         None,
                         cyc.curve_segments,
                         cyc_curved,
+                        Default::default(),
                     ));
                     source_approx.push(cyc.used_approx);
                 }
@@ -239,30 +243,10 @@ pub(super) fn prepare_model_region_contours(
                     }
                 }
             }
-            let [ci_ox, ci_oy, _, _] = local.bbox;
-            let ci_eps_area = local.eps_area;
-            if let Some(shapes) = local.shapes {
-                for shape in shapes {
-                    for mut ring in shape {
-                        if split_ring_area(&ring, ci_eps_area).is_some() {
-                            restore_ring_origin(&mut ring, ci_ox, ci_oy);
-                            contours.push((ring, None, None, None, ci.is_curved));
-                            source_approx.push(ci.is_curved || ci.gap_bridged);
-                        }
-                    }
-                }
-            } else {
-                let exact_world = ci.exact_area;
-                let src_approx = ci.gap_bridged || ci.src == "spline" || (ci.is_curved && exact_world.is_none());
-                contours.push((
-                    ci.pts.into_owned(),
-                    exact_world,
-                    ci.arc,
-                    ci.curve_segments.map(<[_]>::to_vec),
-                    ci.is_curved,
-                ));
-                source_approx.push(src_approx);
-            }
+            let split = local.shapes.is_some();
+            let approx = ci.gap_bridged || ci.approximate() || (split && ci.is_curved);
+            contours.extend(ci.into_area_contours(local));
+            source_approx.resize(contours.len(), approx);
         }
     }
 
@@ -283,13 +267,14 @@ pub(super) fn prepare_model_region_contours(
         contours: valid_contours,
         source_approx: valid_approx,
         bboxes,
+        omitted_regions,
         degraded_reasons,
         empty_scene: model_scene.entities.is_empty(),
     }
 }
 
 pub(super) fn shift_area_contour(c: &AreaContour, ox: f64, oy: f64) -> AreaContour {
-    let (ref pts, exact_a, mut arc, ref segs_opt, is_curved) = *c;
+    let (ref pts, exact_a, mut arc, ref segs_opt, is_curved, ref faces) = *c;
     if let Some(a) = &mut arc {
         a.center.0 -= ox;
         a.center.1 -= oy;
@@ -314,7 +299,7 @@ pub(super) fn shift_area_contour(c: &AreaContour, ox: f64, oy: f64) -> AreaConto
             .collect()
     });
     let shifted: Vec<[f64; 2]> = pts.iter().map(|&[x, y]| [x - ox, y - oy]).collect();
-    (shifted, exact_a, arc, shifted_segs, is_curved)
+    (shifted, exact_a, arc, shifted_segs, is_curved, faces.clone())
 }
 
 // Disjoint enclosing boxes certify a lower bound on the union. Only used
@@ -438,20 +423,21 @@ pub(super) fn evaluate_region_with_clips<C: std::borrow::Borrow<AreaContour>>(
     need_world_contours: bool,
     clips: &[(usize, &ActiveClip)],
 ) -> ClippedModelRegion {
+    let withheld = |degraded_reasons| ClippedModelRegion {
+        gross_area: None,
+        net_area: None,
+        area_certainty: if prepared.empty_scene || prepared.contours.is_empty() {
+            AreaCertainty::Unavailable
+        } else {
+            AreaCertainty::Partial
+        },
+        gross_contours_world: Vec::new(),
+        net_contours_world: Vec::new(),
+        has_curved_world_contours: false,
+        degraded_reasons,
+    };
     if !prepared.degraded_reasons.is_empty() {
-        return ClippedModelRegion {
-            gross_area: None,
-            net_area: None,
-            area_certainty: if prepared.empty_scene || prepared.contours.is_empty() {
-                AreaCertainty::Unavailable
-            } else {
-                AreaCertainty::Partial
-            },
-            gross_contours_world: Vec::new(),
-            net_contours_world: Vec::new(),
-            has_curved_world_contours: false,
-            degraded_reasons: prepared.degraded_reasons.clone(),
-        };
+        return withheld(prepared.degraded_reasons.clone());
     }
 
     let empty_ok = || ClippedModelRegion {
@@ -463,7 +449,9 @@ pub(super) fn evaluate_region_with_clips<C: std::borrow::Borrow<AreaContour>>(
         has_curved_world_contours: false,
         degraded_reasons: Vec::new(),
     };
-    if clip_polys_model.is_empty() || prepared.contours.is_empty() {
+    if clip_polys_model.is_empty()
+        || (prepared.contours.is_empty() && prepared.omitted_regions.is_empty())
+    {
         return empty_ok();
     }
 
@@ -533,6 +521,10 @@ pub(super) fn evaluate_region_with_clips<C: std::borrow::Borrow<AreaContour>>(
     if clip_shapes_norm.is_empty() {
         return empty_ok();
     }
+    let clip_origin = [clip_min_x, clip_min_y];
+    if let Some(reason) = region_area::clipped_reason(&prepared.omitted_regions, &clip_shapes_norm, clip_origin) {
+        return withheld(vec![reason]);
+    }
     let Some(clip_bounds) = clip_shapes_norm.iter()
         .filter_map(|shape| bbox_from_points(shape.first()?))
         .reduce(union_box)
@@ -590,7 +582,8 @@ pub(super) fn evaluate_region_with_clips<C: std::borrow::Borrow<AreaContour>>(
         if unique.is_empty() {
             continue;
         }
-        let Some(by_depth) = contours_by_depth(&unique, eps_len) else {
+        let sound = region_area::settle_faces(&mut unique, eps_len, None, |_| ());
+        let Some(by_depth) = sound.then(|| contours_by_depth(&unique, eps_len)).flatten() else {
             return ClippedModelRegion {
                 gross_area: None, net_area: None, area_certainty: AreaCertainty::Partial,
                 degraded_reasons: vec!["unresolved_curve_containment".into()],

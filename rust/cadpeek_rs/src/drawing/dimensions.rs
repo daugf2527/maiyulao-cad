@@ -683,6 +683,61 @@ fn reposition(
     Ok(())
 }
 
+/// The graphics of a DIMENSION name its layer themselves, so they have to change with it.
+/// Definition points stay on their own layer. Other objects have no such graphics.
+pub(super) fn move_graphics_to_layer(
+    doc: &mut CadDocument,
+    batch: &mut super::batch::Batch,
+    before: &EntityType,
+    next: &acadrust::entities::EntityCommon,
+) -> Result<(), String> {
+    let EntityType::Dimension(dim) = before else {
+        return Ok(());
+    };
+    let common = &dim.base().common;
+    let Some(block) = doc.block_records.get(&dim.base().block_name) else {
+        return Ok(());
+    };
+    let follows = |id: &Handle| {
+        doc.get_entity(*id).is_some_and(|part| {
+            !matches!(part, EntityType::Point(_))
+                && part.common().layer.eq_ignore_ascii_case(&common.layer)
+        })
+    };
+    // A second layer change moves the same parts. By then, other parts can be on that layer too.
+    let parts = batch
+        .dimension_parts
+        .entry(common.handle)
+        .or_insert_with(|| block.entity_handles.iter().copied().filter(follows).collect())
+        .clone();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    if !block.is_anonymous() {
+        return Err(format!("dimension graphics in the named block {}", block.name));
+    }
+    if shared_block(doc, common.handle, &block.name) {
+        return Err("shared dimension block".into());
+    }
+    for id in parts {
+        let part = doc.get_entity_mut(id).ok_or("lost graphics")?.common_mut();
+        part.layer = next.layer.clone();
+        part.layer_handle = next.layer_handle;
+        part.raw_record = None;
+        batch.geometry_kept.insert(id);
+    }
+    Ok(())
+}
+
+fn shared_block(doc: &CadDocument, h: Handle, name: &str) -> bool {
+    doc.entities().any(|e| match e {
+        EntityType::Dimension(other) => {
+            other.base().common.handle != h && other.base().block_name.eq_ignore_ascii_case(name)
+        }
+        _ => cad_kernel::as_insert(e).is_some_and(|v| v.block_name.eq_ignore_ascii_case(name)),
+    })
+}
+
 /// Preserve handles of the original, private, style-generated DIMENSION graphics.
 /// Never replace a shared block or overwrite hand-edited graphics.
 pub(super) fn update(
@@ -719,12 +774,7 @@ pub(super) fn update(
     let association = label_association(doc, h);
     let contexts = literal.and_then(|_| crate::writeback::context_blocks(doc, &src));
     let annotated = literal.is_some() && crate::writeback::single_scale_label(doc, &src).is_some();
-    if c.owner_handle
-        != doc
-            .block_records
-            .get("*Model_Space")
-            .ok_or("missing model")?
-            .handle
+    if super::layout_space::of(doc, &src).is_none()
         || doc.layers.get(&c.layer).is_none_or(|l| l.is_locked())
         || ((c.xdictionary_handle.is_some() || !c.reactors.is_empty())
             && !annotated
@@ -735,7 +785,7 @@ pub(super) fn update(
         || first.z != second.z
         || (first.z != 0. && literal.is_none())
     {
-        return Err("expected independent XY model dimension".into());
+        return Err("expected an independent XY dimension of Model or a sheet".into());
     }
     let name = &base.block_name;
     let b = doc
@@ -743,12 +793,7 @@ pub(super) fn update(
         .get(name)
         .filter(|b| b.is_anonymous() && name.starts_with("*D"))
         .ok_or("missing private display block")?;
-    if doc.entities().any(|e| match e {
-        EntityType::Dimension(other) => {
-            other.base().common.handle != h && other.base().block_name.eq_ignore_ascii_case(name)
-        }
-        _ => cad_kernel::as_insert(e).is_some_and(|v| v.block_name.eq_ignore_ascii_case(name)),
-    }) {
+    if shared_block(doc, h, name) {
         return Err("shared dimension block".into());
     }
     let ids = b.entity_handles.clone();

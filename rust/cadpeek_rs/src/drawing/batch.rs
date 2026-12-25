@@ -1,6 +1,6 @@
 //! Ordered command scope. Only a native handle survives beyond a single request.
 use super::{
-    derive, document, entities,
+    derive, document, entities, layout_space,
     schema::{Item, Shape},
     snap,
     transforms::{Change, Operation},
@@ -97,6 +97,9 @@ pub(super) struct Batch {
     pub reconnected: BTreeSet<Handle>,
     pub endpoint_edit: Option<Handle>,
     pub sequence_cuts: BTreeSet<Handle>,
+    pub geometry_kept: HashSet<Handle>,
+    /// The graphics that change layer with each DIMENSION, chosen at its first layer change.
+    pub dimension_parts: HashMap<Handle, Vec<Handle>>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
     touch_counts: HashMap<Handle, usize>,
@@ -107,12 +110,16 @@ pub(super) struct Batch {
     pub actions: Vec<Change>,
     pub associations_updated: bool,
     pub new_linetypes: Vec<String>,
+    /// Objects with a new place in the draw order. The objects themselves are not modified.
+    pub reordered: HashSet<Handle>,
     snaps: HashMap<Handle, Vec<Value>>,
     dims: usize,
     next_dim: usize,
     chains: HashMap<String, Handle>,
     indexed: HashMap<usize, Handle>,
     editing: bool,
+    /// The layout of the current operation, see `layout_space::of_operation`.
+    space: Option<Handle>,
 }
 
 fn take_id(item: &mut Value) -> Result<Option<String>, String> {
@@ -202,24 +209,40 @@ impl Batch {
         }
         Err(format!("unknown or forward reference {key}"))
     }
+    /// An object that the current operation takes a point or an edge from.
     pub fn source<'a>(&self, doc: &'a CadDocument, key: &str) -> Result<&'a EntityType, String> {
+        let (e, space) = self.on_layout(doc, key)?;
+        if let Some(current) = self.space {
+            layout_space::check_same(doc, current, space)?;
+        }
+        Ok(e)
+    }
+    /// An object directly on Model or a sheet, and its layout.
+    pub fn on_layout<'a>(
+        &self,
+        doc: &'a CadDocument,
+        key: &str,
+    ) -> Result<(&'a EntityType, Handle), String> {
         let e = doc
             .get_entity(self.reference(key)?)
             .ok_or("missing or removed source")?;
-        if doc
-            .block_records
-            .get("*Model_Space")
-            .is_none_or(|b| b.handle != e.common().owner_handle)
-        {
-            return Err("snap requires a top-level Model entity".into());
-        }
-        Ok(e)
+        let space =
+            layout_space::of(doc, e).ok_or("snap requires a top-level entity of Model or a sheet")?;
+        Ok((e, space))
+    }
+    /// The layout that a new object goes to. `None` lets the document choose Model.
+    pub(super) fn space(&self) -> Option<Handle> {
+        self.space
     }
     pub fn bind(&mut self, id: &str, h: Handle) -> Result<(), String> {
         if !entities::valid_name(id) || self.aliases.insert(id.to_owned(), h).is_some() {
             return Err(format!("invalid or duplicate id {id}"));
         }
         Ok(())
+    }
+    /// Defer restyling until geometry and incoming links have been checked.
+    pub(super) fn record_geometry_kept(&mut self, original: &CadDocument) {
+        self.modified.extend(self.geometry_kept.iter().copied().filter(|h| original.get_entity(*h).is_some()));
     }
     pub(super) fn touch_count(&self, h: Handle) -> usize {
         self.touch_counts.get(&h).copied().unwrap_or(0)
@@ -275,6 +298,9 @@ impl Batch {
         let Some(EntityType::Dimension(dim)) = doc.get_entity(*prior) else {
             return Err("missing prior dimension".into());
         };
+        if self.space.is_some_and(|space| space != dim.base().common.owner_handle) {
+            return Err("the preceding dimension is on another layout".into());
+        }
         let acadrust::entities::Dimension::Linear(d) = dim.as_ref() else {
             return Err("expected linear dimension".into());
         };
@@ -391,7 +417,7 @@ impl Batch {
             _ => document::weight(&item),
         };
         self.reserve(1, weight)?;
-        let h = entities::add_item(doc, item, None, self.next_dim)?;
+        let h = entities::add_item(doc, item, self.space, self.next_dim)?;
         if !snaps.is_empty() {
             self.snaps.insert(h, snaps);
         }
@@ -454,11 +480,15 @@ impl Batch {
                 {
                     return Err("id shadows an existing handle".into());
                 }
+                self.space = layout_space::of_operation(doc, self, &mut raw, editing)?;
                 if raw["op"] == "add" {
                     raw.as_object_mut().ok_or("expected object")?.remove("op");
                     let id = raw.get("id").cloned();
                     let h = self.add(doc, raw, base + i)?;
                     return Ok(json!({"op":"add","handle_hex":hex(h),"id":id}));
+                }
+                if raw["op"] == "draw_order" {
+                    return super::draw_order::apply(doc, self, raw);
                 }
                 super::field_aliases::normalize(&mut raw);
                 let id = take_id(&mut raw)?;
@@ -492,40 +522,14 @@ impl Batch {
                         )
                     ) {
                         let before_mod = self.modified.clone();
-                        let (receipt, out, ex) = derive::apply(doc, self, raw, single_edit)?;
-                        self.record_non_similarity_touches(&before_mod, &out);
-                        (receipt, out, ex)
+                        let done = derive::apply(doc, self, raw, single_edit)?;
+                        // A linked hatch has to follow a move, but not a new color or layer.
+                        if !done.appearance_only {
+                            self.record_non_similarity_touches(&before_mod, &done.handles);
+                        }
+                        (done.receipt, done.handles, done.existing)
                     } else {
-                        let op: Operation =
-                            serde_json::from_value(raw).map_err(|e| e.to_string())?;
-                        let action = Change::resolve(doc, op, &mut seen)?;
-                        if action.detach_target().is_some() && !single_edit {
-                            return Err("detach requires a single delete or move operation".into());
-                        }
-                        if let Some(h) = action.deletion() {
-                            self.deleted.insert(h);
-                        }
-                        if let Some(h) = action.modifies_original() {
-                            self.modified.insert(h);
-                            *self.touch_counts.entry(h).or_insert(0) += 1;
-                            if let Some(sim) = action.similarity() {
-                                self.similarities.insert(h, sim);
-                            } else {
-                                self.similarities.remove(&h);
-                            }
-                        }
-                        let result = action.apply(doc)?;
-                        let h = result
-                            .get("new_handle_hex")
-                            .unwrap_or(&result["handle_hex"]);
-                        let outputs = if action.deletion().is_some() {
-                            vec![]
-                        } else {
-                            vec![handle(h.as_str().ok_or("missing handle")?)?]
-                        };
-                        self.actions.push(action);
-                        let existing = usize::from(result.get("new_handle_hex").is_none());
-                        (result, outputs, existing)
+                        self.apply_transform_op(doc, raw, &mut seen, single_edit)?
                     };
                 if let Some(id) = &id {
                     if outputs.is_empty() {
@@ -566,12 +570,50 @@ impl Batch {
             let change = run().map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?;
             self.changes.push(change);
         }
+        self.space = None;
         super::associative::follow_new_hatches(doc, self)
             .map_err(|e| format!("InvalidArgs: {e}"))?;
         crate::writeback::remove_draw_order_entries(doc, &self.deleted);
+        super::draw_order::finish(doc, self).map_err(|e| format!("InvalidArgs: {e}"))?;
         super::parameters::check(doc)
             .map_err(|e| format!("InvalidArgs: parameter validation: {e}"))?;
         Ok(())
+    }
+
+    fn apply_transform_op(
+        &mut self,
+        doc: &mut CadDocument,
+        raw: Value,
+        seen: &mut HashSet<Handle>,
+        single_edit: bool,
+    ) -> Result<(Value, Vec<Handle>, usize), String> {
+        let op: Operation = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+        let action = Change::resolve(doc, op, seen)?;
+        if action.detach_target().is_some() && !single_edit {
+            return Err("detach requires a single delete or move operation".into());
+        }
+        if let Some(h) = action.deletion() {
+            self.deleted.insert(h);
+        }
+        if let Some(h) = action.modifies_original() {
+            self.modified.insert(h);
+            *self.touch_counts.entry(h).or_insert(0) += 1;
+            if let Some(sim) = action.similarity() {
+                self.similarities.insert(h, sim);
+            } else {
+                self.similarities.remove(&h);
+            }
+        }
+        let result = action.apply(doc)?;
+        let h = result.get("new_handle_hex").unwrap_or(&result["handle_hex"]);
+        let outputs = if action.deletion().is_some() {
+            vec![]
+        } else {
+            vec![handle(h.as_str().ok_or("missing handle")?)?]
+        };
+        self.actions.push(action);
+        let existing = usize::from(result.get("new_handle_hex").is_none());
+        Ok((result, outputs, existing))
     }
 }
 

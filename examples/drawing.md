@@ -131,9 +131,10 @@ not editable targets.
 | `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT and static INSERT. Text stays readable unless `MIRRTEXT` is 1 in the drawing. |
 | `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. Same types as `mirror`. |
 | `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. |
+| `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
-| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
+| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. |
 
 To read the values a `set` changes, add `--include-properties` to `query`
 (MCP and Python: `include_properties`). Each row then has
@@ -558,7 +559,7 @@ Check `changes` and `readback_verified`, then inspect the rendered result. The w
 
 Use `query drawing.dwg --dependencies 362 --json` (MCP `cad_query` or
 Python `query_entities` with `dependencies="362"`). This is a direct,
-read-only Model handle lookup, not a spatial filter. `outgoing` follows
+read-only handle lookup, not a spatial filter. `outgoing` follows
 stored references; `incoming` lists records pointing back. A reactor can
 point to an associative dependency that itself reads or writes this entity.
 Inspect `owner_type`, `read`, `write`, and explicit parameter rules. A null
@@ -594,7 +595,7 @@ distance for LINE `start`/`end` or, by default, an INSERT point or ARC/CIRCLE
 center. `radius` checks ARC/CIRCLE; `length` checks XY LINE, ARC, CIRCLE
 and LWPOLYLINE including bulges. Tolerances are absolute native drawing units.
 Use a handle or a batch ID. `changed_handles` checks the exact union of
-added, removed and modified top-level Model entities, not individual steps
+added, removed and modified top-level entities of Model and the sheets, not individual steps
 or private dimension graphics. `impact` lists those handles and up to 128
 selected before/after fields. It is a same-transaction receipt, not an
 identity assumption for `diff` on arbitrary drawings. Without assertions,
@@ -621,9 +622,26 @@ and publishes nothing. `impact.details` before/after entries now include
 TEXT/MTEXT `text`, INSERT `attributes` (tag to value) and DIMENSION
 `text_override` (null when none).
 
+### Draw order
+
+A new object is drawn on top. `draw_order` changes that for Model objects, including those added earlier in the same edit. This places a new hatch just behind its outline, as AutoCAD does by default:
+
+```json
+{"snapshot_version": "...",
+ "operations": [{"op": "add", "id": "fill", "type": "hatch", "layer": "0", "pattern": "SOLID",
+                 "points": [[200,200],[350,200],[350,300],[200,300]]},
+                {"op": "draw_order", "refs": ["fill"], "below": ["2B"]}]}
+```
+
+- `"to": "back"` draws the objects before all others, `"to": "front"` after all others.
+- `below` accepts several objects and uses the one that is drawn first.
+- Objects moved together keep their order. `changed` is false when they are already in place.
+- Objects on a locked layer are refused.
+- `impact` does not list the objects, because only the drawing's `SORTENTSTABLE` changes. The saved order is checked, but `expected_changes` is refused with `CLOSED_WORLD_UNVERIFIED`, because `diff` does not compare the draw order.
+
 ### Closed-world check with `expected_changes`
 
-Add `"expected_changes": {"modified": [...], "added": [...], "removed": [...]}` to an edit to declare every top-level Model entity the edit changes. Items are handles or batch IDs; omitted lists are empty. After the edit is staged, `added` and `removed` must equal the top-level Model handles only in the staged file and only in the source. This is a handle-set difference and does not depend on geometry: deleting an entity and redrawing it in place, `join`, `explode` and entities on invisible layers all count by handle. `modified` must equal the handles that both the readback (`impact.modified`) and `diff` report as modified; a far move that diff lists as removed plus added under the same handle still counts as modified.
+Add `"expected_changes": {"modified": [...], "added": [...], "removed": [...]}` to an edit to declare every top-level entity of Model and the sheets that the edit changes. Items are handles or batch IDs; omitted lists are empty. After the edit is staged, `added` and `removed` must equal the top-level handles only in the staged file and only in the source. This is a handle-set difference and does not depend on geometry: deleting an entity and redrawing it in place, `join`, `explode` and entities on invisible layers all count by handle. `modified` must equal the handles that both the readback (`impact.modified`) and `diff` report as modified; a far move that diff lists as removed plus added under the same handle still counts as modified.
 
 For the single-operation policies above, the transaction also checks the
 saved support identities. A reconnect can pair adjacent changed lines in
@@ -638,7 +656,7 @@ If a set differs from the declaration, nothing is published, including for `dry_
 
 When the check cannot confirm the edit, nothing is published either and the error code is `CLOSED_WORLD_UNVERIFIED` (`ClosedWorldUnverified: ...`), whatever was declared:
 
-- diff does not see a modification the readback reports (`ClosedWorldUnverified: readback modified [33] but diff modified []`): entities on off or frozen layers, lineweight or linetype changes, moves smaller than diff's scale-adaptive tolerance, and edits that make diff pair coincident entities crosswise;
+- diff does not see a modification the readback reports (`ClosedWorldUnverified: readback modified [33] but diff modified []`): entities on off or frozen layers, moves smaller than diff's scale-adaptive tolerance, and edits that make diff pair coincident entities crosswise;
 - diff could not resolve some curves;
 - diff lists at most 500 changes: more than 500 modified entities, or a readback/diff disagreement while the list is truncated, refuse with `split the batch`; added and removed entities are not limited;
 - diff itself fails, for example on drawings close to the memory budget.
@@ -698,6 +716,19 @@ An edit can add linetypes before its operations run. Give the same `linetypes` l
  "linetypes": [{"name": "HIDDEN", "pattern": [6, -3]}],
  "operations": [{"op": "set", "handle_hex": "38", "linetype": "HIDDEN"}]}
 ```
+
+## Edit a sheet
+
+The same edits work on objects of a layout sheet, such as a title block or a sheet note. A handle already tells which layout its object is on. A copy stays on that layout. To put a new object on a sheet, give `add` the name of an existing one. Without `layout` it goes to Model.
+
+```json
+{"snapshot_version": "...", "operations": [
+  {"op": "set", "handle_hex": "2A4", "attributes": {"DATE": "2026-12-24"}},
+  {"op": "add", "type": "text", "layout": "A-101", "at": [20, 15], "height": 3.5, "value": "ISSUED FOR REVIEW"}
+]}
+```
+
+Coordinates on a sheet are paper units. One operation cannot use objects of two layouts: for example, an edge on one sheet cannot trim a line on another. Viewports are protected, `layout` does not create a sheet, and `bind_parameter` works in Model only. When an edit changes a sheet, `scope` is `layout_entities`, `impact.scope` is `top_level_layouts` and the rows in `impact.details` name the `layout`.
 
 ## Draw a detail sheet
 

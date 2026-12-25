@@ -311,10 +311,11 @@ pub fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, CadError> {
 
 pub fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, CadError> {
     let size = usize::try_from(size).unwrap_or(usize::MAX);
-    // Reader-phase working-set bound before `CadDocument` materialization; once decoded,
-    // `estimate_doc_bytes_for_doc` and scene reservations enforce exact structural budgets.
+    // Reader-phase working-set bound before `CadDocument` materialization; ASCII DXF measured
+    // ~5.8x peak RSS vs raw file bytes (151 MiB DXF -> 876 MiB RSS), whereas x16 falsely rejected
+    // valid PDF-imported DXFs. Keep DWG at x12 because compressed DWG streams expand further.
     let estimate = size
-        .saturating_mul(if dwg { 12 } else { 16 })
+        .saturating_mul(if dwg { 12 } else { 6 })
         .saturating_add(if dwg { 32 * MIB } else { 16 * MIB });
     // Compressed drawings may expand far beyond their file size. In a constrained
     // address space allow room for allocator arenas, thread stacks and mappings,

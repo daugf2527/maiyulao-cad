@@ -21,7 +21,7 @@ use crate::rich_ir::{
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
-    build_layer_states, collect_layouts, entity_is_visible, layout_entities,
+    build_layer_states, collect_layouts, entity_blocks_container, entity_is_visible, layout_entities,
     resolve_active_layout, rot_xy,
 };
 use acadrust::CadDocument;
@@ -47,6 +47,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod layers;
+mod page_points;
 mod plot;
 mod publication;
 use layers::Layers;
@@ -84,6 +85,9 @@ pub struct PdfExportOutcome {
     pub bbox: Option<[f64; 4]>,
     pub pages: Vec<PdfPageInfo>,
     pub total_pages: usize,
+    /// Sheets that `--layout all` left out, because they have no visible content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_layouts: Vec<String>,
     pub size_kb: f64,
     pub doc_cache_hit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,6 +125,7 @@ fn summary_pdf_bbox(pages: &[PdfPageInfo]) -> Option<[f64; 4]> {
 #[derive(Clone, Copy)]
 struct PdfViewport {
     lineweights: bool,
+    to_scale: bool,
     xmin: f64,
     ymin: f64,
     scale: f64,
@@ -160,6 +165,7 @@ impl PdfViewport {
         let rad = -ucs_deg.to_radians();
         Self {
             lineweights: false,
+            to_scale: false,
             xmin: bbox.0 - (eff_pad_x - pad) / scale,
             ymin: bbox.1 - (eff_pad_y - pad) / scale,
             scale,
@@ -292,6 +298,7 @@ pub struct PdfExportOpts<'a> {
     pub layers: Option<&'a [String]>,
     pub physical: bool,
     pub stb_layers: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
 }
 
 struct PdfEmitterInit<'a> {
@@ -317,6 +324,7 @@ struct PdfPageRenderCtx<'a, 'doc> {
     revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
     layer_filter: Option<&'a std::collections::HashSet<String>>,
     plot: Option<&'a Plot>,
+    shx_dir: Option<&'a str>,
 }
 
 impl<'a, 'b> PdfEmitter<'a, 'b> {
@@ -836,12 +844,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
                 .filter(|&(x, y)| x.is_finite() && y.is_finite())
                 .collect();
+            let points = self.vp.stroke_points(&raw);
             let mut pb = PathBuilder::new();
             crate::render::for_each_clipped_run(&raw, chunk_closed, clip_rect, |run, keep_closed| {
-                pb.move_to(run[0].0 as f32, run[0].1 as f32);
-                for &(px, py) in &run[1..] {
-                    pb.line_to(px as f32, py as f32);
-                }
+                points.add(&mut pb, run);
                 if keep_closed {
                     pb.close();
                 }
@@ -1080,10 +1086,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             if clipped.len() < 3 {
                                 continue;
                             }
-                            bpb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
-                            for &(px, py) in &clipped[1..] {
-                                bpb.line_to(px as f32, py as f32);
-                            }
+                            self.vp.fill_points(&clipped).add(&mut bpb, &clipped);
                             bpb.close();
                             any_b = true;
                         }
@@ -1192,23 +1195,23 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             pushed_hatch_clip = true;
                         }
                         for chunk in segments.chunks(4096) {
-                            let mut pb = PathBuilder::new();
-                            let mut any = false;
+                            let mut ends = Vec::with_capacity(chunk.len() * 2);
                             for &(a, b) in chunk {
                                 let p0 = self.vp.world_to_pt_f64(a[0], a[1]);
                                 let p1 = self.vp.world_to_pt_f64(b[0], b[1]);
                                 if let Some((c0, c1)) =
                                     crate::render::clip_segment_f64(p0, p1, clip_rect)
                                 {
-                                    pb.move_to(c0.0 as f32, c0.1 as f32);
-                                    pb.line_to(c1.0 as f32, c1.1 as f32);
-                                    any = true;
+                                    ends.extend([c0, c1]);
                                 }
                             }
-                            if any {
-                                if let Some(path) = pb.finish() {
-                                    self.stroke_path(&path, rgb_col, w, alpha_f, dash.clone());
-                                }
+                            let points = self.vp.stroke_points(&ends);
+                            let mut pb = PathBuilder::new();
+                            for segment in ends.chunks_exact(2) {
+                                points.add(&mut pb, segment);
+                            }
+                            if let Some(path) = pb.finish() {
+                                self.stroke_path(&path, rgb_col, w, alpha_f, dash.clone());
                             }
                         }
                         if pushed_hatch_clip {
@@ -1254,22 +1257,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         if clipped.len() < 3 {
                             continue;
                         }
-                        let x0 = clipped[0].0 as f32;
-                        let y0 = clipped[0].1 as f32;
-                        gx0 = gx0.min(x0);
-                        gy0 = gy0.min(y0);
-                        gx1 = gx1.max(x0);
-                        gy1 = gy1.max(y0);
-                        pb.move_to(x0, y0);
-                        for &(px, py) in &clipped[1..] {
-                            let fx = px as f32;
-                            let fy = py as f32;
-                            gx0 = gx0.min(fx);
-                            gy0 = gy0.min(fy);
-                            gx1 = gx1.max(fx);
-                            gy1 = gy1.max(fy);
-                            pb.line_to(fx, fy);
+                        for &(px, py) in clipped.iter() {
+                            gx0 = gx0.min(px as f32);
+                            gy0 = gy0.min(py as f32);
+                            gx1 = gx1.max(px as f32);
+                            gy1 = gy1.max(py as f32);
                         }
+                        self.vp.fill_points(&clipped).add(&mut pb, &clipped);
                         pb.close();
                         any = true;
                     }
@@ -1442,6 +1436,15 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     }
 }
 
+/// An unused sheet still has its own viewport. An INSERT on an OFF layer can show its children.
+fn shows_only_viewports(ents: &[&acadrust::EntityType], states: &HashMap<String, crate::LayerState>) -> bool {
+    ents.iter().all(|e| match e {
+        acadrust::EntityType::Viewport(_) => true,
+        _ if cad_kernel::as_insert(e).is_some() => entity_blocks_container(e, states),
+        _ => !entity_is_visible(e, states),
+    })
+}
+
 fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
     for state in states.values_mut() {
         state.visible &= state.plottable;
@@ -1467,6 +1470,7 @@ fn render_prepared_into_pdf_doc(
         revcloud_boxes,
         layer_filter,
         plot,
+        shx_dir,
     } = ctx;
     let target_bbox = if let Some((x0, y0, x1, y1)) = bbox_opt {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
@@ -1500,7 +1504,7 @@ fn render_prepared_into_pdf_doc(
         expand_complex_linetypes: true,
         generate_hatch_patterns: true,
         decode_rasters: true,
-        shx_dir: None,
+        shx_dir: shx_dir.map(String::from),
         layer_filter: layer_filter.cloned(),
         include_nonplot: false,
         skip_acis_wireframe: false,
@@ -1510,11 +1514,15 @@ fn render_prepared_into_pdf_doc(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
     ir.check_text_layout()?;
+    let shx_reg = crate::shx_font::cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(parent_path),
+    );
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font_scan.map(|(f, _)| f),
         font_scan.map(|(_, s)| s),
-        None,
+        Some(shx_reg.as_ref()),
         None,
     );
 
@@ -1735,6 +1743,7 @@ fn finish_pdf(
         bbox,
         pages,
         total_pages,
+        skipped_layouts: Vec::new(),
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
@@ -1773,6 +1782,7 @@ pub fn export_pdf_impl(
         layers: None,
         physical: false,
         stb_layers: None,
+        shx_dir: None,
     })
 }
 
@@ -1804,6 +1814,7 @@ pub fn export_pdf_options(
         layers,
         physical,
         stb_layers,
+        shx_dir: None,
     })
 }
 
@@ -1822,6 +1833,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
         layers,
         physical,
         stb_layers,
+        shx_dir,
     } = *pdf_opts;
     crate::error_classify::validate_theme(theme_str)?;
     if physical
@@ -1876,6 +1888,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
         .map(|(f, s)| (f.as_ref(), s.as_str()));
     let mut pdf_doc = new_pdf_document(path);
     let mut pages = Vec::new();
+    let mut skipped_layouts = Vec::new();
     let mut pdf_layers = Layers::new(layer_filter.is_some());
 
     if layout_arg.eq_ignore_ascii_case("all") {
@@ -1889,19 +1902,22 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
             if physical && raw_name.eq_ignore_ascii_case("model") {
                 continue;
             }
+            let decoded = decode_ctx.decode_text(&raw_name, "");
             let ents = layout_entities(&doc, br_h);
             if physical
                 && !ents
                     .iter()
                     .any(|e| !matches!(e,acadrust::EntityType::Viewport(v) if v.id==1))
             {
+                skipped_layouts.push(decoded);
                 continue;
             }
             let has_vis = ents.iter().any(|e| entity_is_visible(e, &layer_states));
             if !has_vis {
+                skipped_layouts.push(decoded);
                 continue;
             }
-            let decoded = decode_ctx.decode_text(&raw_name, "");
+            let unused = shows_only_viewports(&ents, &layer_states);
             let prepared = PreparedLayout::prepare_for_block(
                 &doc,
                 path,
@@ -1912,6 +1928,11 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                 auto_rotate,
                 true,
             )?;
+            // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
+            if unused && prepared.smart_bbox.is_none() {
+                skipped_layouts.push(decoded);
+                continue;
+            }
             let info = render_prepared_into_pdf_doc(
                 &mut pdf_doc,
                 PdfPageRenderCtx {
@@ -1928,6 +1949,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                     revcloud_boxes: &[],
                     layer_filter: layer_filter.as_ref(),
                     plot: plot.as_ref(),
+                    shx_dir,
                 },
                 &mut pdf_layers,
             )
@@ -1960,16 +1982,18 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                 revcloud_boxes: &[],
                 layer_filter: layer_filter.as_ref(),
                 plot: plot.as_ref(),
+                shx_dir,
             },
             &mut pdf_layers,
         )?;
         pages.push(info);
     }
 
-    finish_pdf(PdfSource {
+    let outcome = finish_pdf(PdfSource {
         path_str, out_path_str, doc: &doc, probe: &probe, xref_status: &xref_status,
         doc_hit, font_source, degraded_reasons,
-    }, pdf_doc, pages, &pdf_layers)
+    }, pdf_doc, pages, &pdf_layers)?;
+    Ok(PdfExportOutcome { skipped_layouts, ..outcome })
 }
 
 /// Split-frame PDFs use the bounds of each detected sheet, not a single crop.
@@ -2049,6 +2073,7 @@ pub fn export_pdf_frames(
                 revcloud_boxes: &[],
                 layer_filter: None,
                 plot: None,
+                shx_dir: None,
             },
             &mut pdf_layers,
         )?;
@@ -2105,6 +2130,7 @@ pub fn export_diff_redline_pdf(
             revcloud_boxes,
             layer_filter: None,
             plot: None,
+            shx_dir: None,
         },
         &mut pdf_layers,
     )?;
@@ -2128,6 +2154,7 @@ pub fn export_diff_redline_pdf(
         bbox,
         pages: vec![info],
         total_pages: 1,
+        skipped_layouts: Vec::new(),
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
@@ -2185,6 +2212,7 @@ mod tests {
             layers: Some(&layers_list),
             physical: false,
             stb_layers: None,
+            shx_dir: None,
         })
         .unwrap();
         assert!(res.ok && res.total_pages == 1);
@@ -2295,6 +2323,41 @@ mod tests {
 
         let _ = fs::remove_file(&dxf_p);
         let _ = fs::remove_file(&pdf_p);
+    }
+
+    #[test]
+    fn test_pdf_lines_have_three_decimals_and_tiny_ones_are_still_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dxf_p, pdf_p) = (dir.path().join("lines.dxf"), dir.path().join("lines.pdf"));
+        let mut doc = CadDocument::new();
+        for [x0, y0, x1, y1] in [
+            [0.0, 0.0, 1_000_000.0, 333_333.3],
+            [123_456.7, 100_000.0, 876_543.2, 690_000.1],
+            // About 0.0003 pt long on the page.
+            [500_000.0, 300_000.0, 500_000.3, 300_000.2],
+        ] {
+            let line = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        DxfWriter::new(&doc).write_to_file(&dxf_p).unwrap();
+        let (src, dst) = (dxf_p.to_str().unwrap(), pdf_p.to_str().unwrap());
+        export_pdf_impl(src, dst, "Model", false, "light", None, None, None, false).unwrap();
+
+        let parsed = lopdf::Document::load(&pdf_p).unwrap();
+        let content = parsed.get_and_decode_page_content(parsed.get_pages()[&1]).unwrap();
+        let (mut strokes, mut points) = (Vec::new(), Vec::new());
+        for op in &content.operations {
+            match op.operator.as_str() {
+                "m" | "l" => points.push([0, 1].map(|i| op.operands[i].as_float().unwrap())),
+                "S" => strokes.push(std::mem::take(&mut points)),
+                "f" => points.clear(),
+                _ => {}
+            }
+        }
+        assert_eq!(strokes.len(), 3, "{strokes:?}");
+        let decimals = |v: &f32| v.to_string().split_once('.').map_or(0, |(_, d)| d.len());
+        assert!(strokes[..2].iter().flatten().flatten().all(|v| decimals(v) <= 3), "{strokes:?}");
+        assert_ne!(strokes[2][0], strokes[2][1], "the tiny line has no length left");
     }
 
     #[test]

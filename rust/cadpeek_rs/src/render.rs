@@ -3719,47 +3719,6 @@ fn paths_refer_to_same_target(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Internal compatibility shim forwarding to [`render_scene`] for `command_dispatch` & `compiler_host`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_file_with_labels_opts(
-    path_str: &str,
-    out_path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    max_kb: usize,
-    font_path: Option<&str>,
-    ctb_path: Option<&str>,
-    coord_grid: bool,
-    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
-    shx_dir: Option<&str>,
-    layers: Option<&[String]>,
-    labels_path: Option<&str>,
-    allow_labels_overwrite: bool,
-) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
-    render_scene(&RenderSceneOpts {
-        path: path_str,
-        out_path: out_path_str,
-        layout: layout_arg,
-        auto_rotate,
-        theme,
-        bbox_override,
-        max_px,
-        max_kb,
-        font_path,
-        ctb_path,
-        coord_grid,
-        revcloud_boxes,
-        shx_dir,
-        layers,
-        labels_path,
-        allow_labels_overwrite,
-        renderer: RenderBackend::TinySkia,
-    })
-}
-
 /// Read-only shared rendering resources hoisted once per host drawing so multi-frame exports
 /// (`split-frames`) prepare `PreparedLayout`, CTB palette, SHX registry, and TrueType font once
 /// and rasterize every frame in parallel with zero repeated layout preparation.

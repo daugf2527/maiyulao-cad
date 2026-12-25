@@ -135,6 +135,7 @@ def test_workflow_least_privilege_permissions_and_checksum_publication() -> None
             "publish-recovered-arm": {"contents": "write", "id-token": "write"},
             "publish-pypi": {"contents": "read", "id-token": "write"},
             "publish-recovered-python": {"contents": "read", "id-token": "write"},
+            "reuse-macos-arm64": {"contents": "read", "actions": "read"},
             "sync-back": {"contents": "write"},
             "publish-mcp-registry": {"contents": "read", "id-token": "write"},
         },

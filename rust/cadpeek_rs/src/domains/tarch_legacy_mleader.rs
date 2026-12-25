@@ -220,7 +220,7 @@ fn read_mleader_header(
     tag: u64,
     version: DxfVersion,
 ) -> Option<(f64, bool)> {
-    let is_ac1021 = version == DxfVersion::AC1021;
+    let is_split = matches!(version, DxfVersion::AC1021 | DxfVersion::AC1027);
     let flag_bits = match tag {
         LEGACY_TAG_T5 => {
             if r.read_bits(8)? != 0x01 {
@@ -241,7 +241,7 @@ fn read_mleader_header(
             if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM || r.read_bits(8)? != SLOT_PROPS {
                 return None;
             }
-            skip_inline_props_s4(r, is_ac1021)?;
+            skip_inline_props_s4(r, is_split)?;
             if r.read_bits(8)? != POST_03 {
                 return None;
             }
@@ -251,8 +251,8 @@ fn read_mleader_header(
             if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM || r.read_bits(8)? != SLOT_PROPS {
                 return None;
             }
-            skip_inline_props_s4(r, is_ac1021)?;
-            if !is_ac1021 {
+            skip_inline_props_s4(r, is_split)?;
+            if !is_split {
                 if r.read_bits(8)? != TDB_AFTER_46_TAG {
                     return None;
                 }
@@ -274,7 +274,7 @@ fn read_mleader_header(
         return None;
     }
     let _flags = r.read_bits(flag_bits)?;
-    Some((ph, is_ac1021))
+    Some((ph, is_split))
 }
 
 /// Decode a legacy `TCH_MULTILEADER` callout (`AC1015 0x05`, `AC1018 0x02|0x03|0x05|0x06|0x08`,
@@ -288,6 +288,9 @@ pub fn read_legacy_multileader(
         return None;
     }
     let (mut r, tag, object_scale) = open_after_scale(raw, payload_start)?;
+    if version == DxfVersion::AC1027 && !matches!(tag, LEGACY_TAG_T8 | LEGACY_TAG_06) {
+        return None;
+    }
     let (paper_height, strings_external) = read_mleader_header(&mut r, tag, version)?;
     let anchor = read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?;
     let (text_offset, _) = r.read_bit_double_strict()?;
@@ -493,6 +496,8 @@ fn mleader_source(version: DxfVersion, tag: u64) -> Option<&'static str> {
         (DxfVersion::AC1018, LEGACY_TAG_08) => Some("tch_ac1018_tag08_multileader"),
         (DxfVersion::AC1021, LEGACY_TAG_T8) => Some("tch_ac1021_t8_multileader"),
         (DxfVersion::AC1021, LEGACY_TAG_06) => Some("tch_ac1021_tag06_multileader"),
+        (DxfVersion::AC1027, LEGACY_TAG_T8) => Some("tch_ac1027_t8_multileader"),
+        (DxfVersion::AC1027, LEGACY_TAG_06) => Some("tch_ac1027_tag06_multileader"),
         _ => None,
     }
 }
@@ -532,8 +537,13 @@ pub fn decode_legacy_mleader_or_axis(
         dec.object_scale = Some(ml.object_scale);
         dec.object_scale_source = Some("inline_object_scale".to_string());
         if ml.strings_external {
+            let key = if version == DxfVersion::AC1021 {
+                "strings_in_ac1021_stream"
+            } else {
+                "strings_in_external_stream"
+            };
             dec.properties
-                .insert("strings_in_ac1021_stream".to_string(), Some("true".to_string()));
+                .insert(key.to_string(), Some("true".to_string()));
         } else {
             if let Some(ref u) = ml.upper_text {
                 dec.text_items.push(u.clone());
@@ -711,10 +721,52 @@ mod tests {
         w21.push_u8(0);
         // [P1-3]/[P2-5]: AC1021 TCH_MULTILEADER is owned exclusively by `tarch_legacy_ac1021`
         // so label-less geometry never shadows UTF-16LE callout strings.
+        let w21_bytes = w21.into_bytes();
         assert!(
-            decode_legacy_mleader_or_axis("TCH_MULTILEADER", &w21.into_bytes(), ps, DxfVersion::AC1021)
+            decode_legacy_mleader_or_axis("TCH_MULTILEADER", &w21_bytes, ps, DxfVersion::AC1021)
                 .is_none()
         );
+        // AC1027 tag=0x06 shares the split-string layout (external string stream not inline).
+        let ml27 =
+            decode_legacy_mleader_or_axis("TCH_MULTILEADER", &w21_bytes, ps, DxfVersion::AC1027)
+                .expect("ac1027 tag06 mleader");
+        assert_eq!(ml27.decoded_from, "tch_ac1027_tag06_multileader");
+        assert_eq!(ml27.center, Some([1_000.0, 3_070_000_000.0]));
+        assert_eq!(ml27.height, Some(350.0));
+        assert_eq!(
+            ml27.properties.get("strings_in_external_stream").and_then(|v| v.as_deref()),
+            Some("true")
+        );
+        assert!(
+            decode_legacy_mleader_or_axis("TCH_MULTILEADER", &build_t6(100.0, 1), ps, DxfVersion::AC1027)
+                .is_none()
+        );
+        // AC1027 tag=0x05 (T8 split-string layout, verified cross-project).
+        let mut w27_t8 = BitWriter::new();
+        w27_t8.push_u8(0);
+        w27_t8.push_u8(LEGACY_TAG_T8 as u8);
+        w27_t8.push_bit_double(100.0);
+        w27_t8.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        w27_t8.push_u8(SLOT_PROPS as u8);
+        w27_t8.push_bits(1, 6);
+        w27_t8.push_bit_short(200);
+        w27_t8.push_bit_double(0.0);
+        w27_t8.push_u8(POST_03 as u8);
+        w27_t8.push_bit_double(3.5);
+        w27_t8.push_bit_double(0.0);
+        w27_t8.push_bits(0x0107_0500, 26);
+        w27_t8.push_raw_double(500.0);
+        w27_t8.push_raw_double(600.0);
+        w27_t8.push_bit_double(0.0);
+        w27_t8.push_u8(0);
+        let ml27_t8 = decode_legacy_mleader_or_axis(
+            "TCH_MULTILEADER",
+            &w27_t8.into_bytes(),
+            ps,
+            DxfVersion::AC1027,
+        )
+        .expect("ac1027 t8 mleader");
+        assert_eq!(ml27_t8.decoded_from, "tch_ac1027_t8_multileader");
     }
 
     #[test]

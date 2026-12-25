@@ -349,6 +349,7 @@ pub(super) fn node_open_segments_local_with_limits(
     // directions so no cross-worker list of raw contacts has to survive.
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     let pairs = AtomicU64::new(0);
+    let rev_pairs = AtomicU64::new(0);
     let raw = AtomicUsize::new(0);
     let unique = AtomicUsize::new(0);
     let workers = NODING_SCRATCH_WORKERS.min(n);
@@ -380,20 +381,20 @@ pub(super) fn node_open_segments_local_with_limits(
     let gather = |(i, sp): (usize, &mut Vec<f64>)| -> Result<(), String> {
         if check_noding_cancelled(cancel_flag.as_ref(), &cancelled) { return Err("cancelled".to_string()); }
         if seg_lens[i] <= min_seg { return Ok(()); }
-        let mut checks = 0u64;
+        let (mut checks, mut rev_checks, mut iter) = (0u64, 0u64, 0u64);
         for j in pair_candidates(i) {
-            if j > i {
-                checks += 1;
-                if checks.is_multiple_of(256) && check_noding_cancelled(cancel_flag.as_ref(), &cancelled) {
-                    return Err("cancelled".to_string());
-                }
-                if checks > eff_max_pair_checks { break; }
+            iter += 1;
+            if iter.is_multiple_of(256) && check_noding_cancelled(cancel_flag.as_ref(), &cancelled) {
+                return Err("cancelled".to_string());
             }
+            let c = if j > i { &mut checks } else { &mut rev_checks };
+            *c += 1;
+            if *c > eff_max_pair_checks { break; }
             check_pair(i, j, sp);
         }
-        if pairs.fetch_add(checks, Ordering::Relaxed) + checks > eff_max_pair_checks {
-            return Err(format!("loop_noding_budget_exceeded(n_segments={n}, pair_limit={eff_max_pair_checks})"));
-        }
+        let fwd_over = pairs.fetch_add(checks, Ordering::Relaxed) + checks > eff_max_pair_checks;
+        let rev_over = rev_pairs.fetch_add(rev_checks, Ordering::Relaxed) + rev_checks > eff_max_pair_checks;
+        if fwd_over || rev_over { return Err(format!("loop_noding_budget_exceeded(n_segments={n}, pair_limit={eff_max_pair_checks})")); }
         if sp.is_empty() { return Ok(()); }
         raw.fetch_add(sp.len(), Ordering::Relaxed);
         sp.sort_unstable_by(f64::total_cmp);
@@ -589,6 +590,60 @@ pub fn bridge_mask_matches_edge_deletion_on_all_five_vertex_graphs() {
             assert_eq!(alive[omit], connected.equiv(a, b), "{edges:?}, edge {omit}");
         }
     }
+}
+
+#[test]
+fn clique_endpoint_clustering_matches_bruteforce_and_survives_dense_blob() {
+    let tol = 10.0_f64;
+    let mut segs: Vec<OpenSeg> = Vec::new();
+    // Deterministic scattered points straddling cell boundaries & (+/-2, +/-2) corners.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    for _ in 0..80 {
+        let a = (next_u() * 45.0, next_u() * 45.0);
+        let b = (next_u() * 45.0, next_u() * 45.0);
+        segs.push(OpenSeg::straight(a, b, String::new()));
+    }
+    // Add two dense clusters separated by 1.05 * tol (must NOT merge) plus exact corner pair.
+    for k in 0..25 {
+        let f = (k as f64) * 0.01;
+        segs.push(OpenSeg::straight((100.0 + f, 100.0 + f), (110.5 + f, 100.0 + f), String::new()));
+    }
+    segs.push(OpenSeg::straight((200.0, 200.0), (200.0 + tol * 0.705, 200.0 + tol * 0.705), String::new()));
+
+    let pts: Vec<(f64, f64)> = segs.iter().flat_map(|s| [s.a, s.b]).collect();
+    let mut uf_clique = UnionFind::new(pts.len());
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    assert!(cluster_endpoints_uniform_clique(&segs, tol, &mut uf_clique, None, &cancelled));
+
+    let mut uf_brute = UnionFind::new(pts.len());
+    for i in 0..pts.len() {
+        for j in (i + 1)..pts.len() {
+            let dx = pts[j].0 - pts[i].0;
+            let dy = pts[j].1 - pts[i].1;
+            if dx * dx + dy * dy <= tol * tol {
+                uf_brute.union(i, j);
+            }
+        }
+    }
+    let m1 = crate::components::first_members(uf_clique);
+    let m2 = crate::components::first_members(uf_brute);
+    assert_eq!(m1, m2, "clique grid diverged from exact brute-force Euclidean clustering");
+
+    // Dense 3,000-point blob within a single tolerance disk must complete cleanly in one root.
+    let blob: Vec<OpenSeg> = (0..1500)
+        .map(|k| {
+            let d = (k as f64) * 0.001;
+            OpenSeg::straight((500.0 + d, 500.0 + d), (500.0 + d + 0.5, 500.0 + d + 0.5), String::new())
+        })
+        .collect();
+    let mut uf_blob = UnionFind::new(blob.len() * 2);
+    assert!(cluster_endpoints_uniform_clique(&blob, tol, &mut uf_blob, None, &cancelled));
+    let root0 = uf_blob.find(0);
+    assert!((0..(blob.len() * 2)).all(|idx| uf_blob.find(idx) == root0));
 }
 
 pub const MIXED_LAYER_ID: u32 = 0;
@@ -953,6 +1008,191 @@ pub fn extract_cycles_from_open_segments_local(
     )
 }
 
+struct EndpointCell {
+    rep: usize,
+    bbox: [f64; 4],
+    pts: Vec<usize>,
+}
+
+#[inline]
+fn point_bbox_min_max_d2(p: (f64, f64), bb: [f64; 4]) -> (f64, f64) {
+    let dx_min = (bb[0] - p.0).max(0.0).max(p.0 - bb[2]);
+    let dy_min = (bb[1] - p.1).max(0.0).max(p.1 - bb[3]);
+    let dx_max = (p.0 - bb[0]).abs().max((p.0 - bb[2]).abs());
+    let dy_max = (p.1 - bb[1]).abs().max((p.1 - bb[3]).abs());
+    (dx_min * dx_min + dy_min * dy_min, dx_max * dx_max + dy_max * dy_max)
+}
+
+#[inline]
+fn coord_key(p: (f64, f64)) -> (u64, u64) {
+    let x = if p.0 == 0.0 { 0.0 } else { p.0 };
+    let y = if p.1 == 0.0 { 0.0 } else { p.1 };
+    (x.to_bits(), y.to_bits())
+}
+
+/// Exact uniform-tolerance endpoint clustering via `0.7 * tol` sub-cell cliques.
+/// Every point in a cell lies within `sqrt(2) * 0.7 * tol < 0.99 * tol` of every
+/// other point in that cell (guaranteed under `max_abs / cell < 1e12`), so each
+/// cell shares one `UnionFind` representative and neighbor checks short-circuit in
+/// O(1) via component equivalence and bbox min/max squared-distance bounds.
+fn cluster_endpoints_uniform_clique(
+    noded: &[OpenSeg],
+    tol: f64,
+    uf: &mut UnionFind,
+    cancel_flag: Option<&cad_kernel::request_ctx::CancelFlag>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let cell_size = tol * 0.7;
+    let inv_cell = 1.0 / cell_size;
+    let tol2 = tol * tol;
+    let m = noded.len();
+    let mut grid: FxHashMap<(i64, i64), EndpointCell> = FxHashMap::default();
+    grid.reserve((m / 2).max(1));
+    let mut seen_coords: FxHashMap<(u64, u64), ()> = FxHashMap::default();
+    seen_coords.reserve(m);
+    let endpoint = |idx: usize| {
+        let s = &noded[idx / 2];
+        if idx % 2 == 0 { s.a } else { s.b }
+    };
+    for (i, p) in noded.iter().flat_map(|seg| [seg.a, seg.b]).enumerate() {
+        if i.is_multiple_of(1024) && check_noding_cancelled(cancel_flag, cancelled) {
+            return false;
+        }
+        let cx = (p.0 * inv_cell).floor() as i64;
+        let cy = (p.1 * inv_cell).floor() as i64;
+        let is_new_coord = seen_coords.insert(coord_key(p), ()).is_none();
+        let own = grid.entry((cx, cy)).or_insert_with(|| EndpointCell {
+            rep: i,
+            bbox: [p.0, p.1, p.0, p.1],
+            pts: Vec::new(),
+        });
+        let own_rep = own.rep;
+        if own_rep != i {
+            uf.union(own_rep, i);
+        }
+        if is_new_coord {
+            own.bbox[0] = own.bbox[0].min(p.0);
+            own.bbox[1] = own.bbox[1].min(p.1);
+            own.bbox[2] = own.bbox[2].max(p.0);
+            own.bbox[3] = own.bbox[3].max(p.1);
+            own.pts.push(i);
+            for dx_c in -2i64..=2 {
+                for dy_c in -2i64..=2 {
+                    if dx_c == 0 && dy_c == 0 {
+                        continue;
+                    }
+                    let Some(nb) = grid.get(&(cx + dx_c, cy + dy_c)) else {
+                        continue;
+                    };
+                    if uf.equiv(nb.rep, i) {
+                        continue;
+                    }
+                    let (min_d2, max_d2) = point_bbox_min_max_d2(p, nb.bbox);
+                    if min_d2 > tol2 {
+                        continue;
+                    }
+                    if max_d2 <= tol2 {
+                        uf.union(nb.rep, i);
+                        continue;
+                    }
+                    for &j in &nb.pts {
+                        let q = endpoint(j);
+                        let dx = q.0 - p.0;
+                        let dy = q.1 - p.1;
+                        if dx * dx + dy * dy <= tol2 {
+                            uf.union(nb.rep, i);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if m > 10000 {
+        crate::cad_trace!("topo.endpoints", "mode" => "clique_grid", "cells" => grid.len(),
+            "capacity" => grid.capacity(), "unique_pts" => seen_coords.len(),
+            "segments_bytes" => noded.len() * std::mem::size_of::<OpenSeg>(),
+            "grid_payload_bytes" => grid.capacity() * std::mem::size_of::<((i64, i64), EndpointCell)>());
+    }
+    true
+}
+
+fn cluster_endpoints_all(
+    noded: &[OpenSeg],
+    tol: f64,
+    uniform_tol: bool,
+    uf: &mut UnionFind,
+    endpoint_tol2: &dyn Fn(usize, usize) -> f64,
+) -> bool {
+    let cancel_flag = cad_kernel::request_ctx::current_request();
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let m = noded.len();
+    let total_pts = m * 2;
+    let tol2 = tol * tol;
+    let endpoints = || noded.iter().flat_map(|seg| [seg.a, seg.b]);
+    let max_abs = endpoints().fold(0.0_f64, |v, (x, y)| v.max(x.abs()).max(y.abs()));
+    if uniform_tol && tol > 0.0 && max_abs / (tol * 0.7) < 1e12 {
+        return cluster_endpoints_uniform_clique(noded, tol, uf, cancel_flag.as_ref(), &cancelled);
+    }
+    if tol > 0.0 && max_abs / tol < 1e14 {
+        let inv_tol = 1.0 / tol;
+        let mut grid: FxHashMap<(i64, i64), Vec<usize>> = FxHashMap::default();
+        grid.reserve(total_pts / 4);
+        for (i, p) in endpoints().enumerate() {
+            if i.is_multiple_of(1024) && check_noding_cancelled(cancel_flag.as_ref(), &cancelled) {
+                return false;
+            }
+            let cx = (p.0 * inv_tol).floor() as i64;
+            let cy = (p.1 * inv_tol).floor() as i64;
+            for dx_c in -1i64..=1 {
+                for dy_c in -1i64..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx_c, cy + dy_c)) {
+                        for &j in bucket {
+                            if uf.equiv(j, i) {
+                                continue;
+                            }
+                            let seg = &noded[j / 2];
+                            let q = if j % 2 == 0 { seg.a } else { seg.b };
+                            let dx = q.0 - p.0;
+                            let dy = q.1 - p.1;
+                            if dx * dx + dy * dy <= endpoint_tol2(i, j) {
+                                uf.union(j, i);
+                            }
+                        }
+                    }
+                }
+            }
+            grid.entry((cx, cy)).or_default().push(i);
+        }
+        if m > 10000 {
+            crate::cad_trace!("topo.endpoints", "mode" => "grid", "cells" => grid.len(), "capacity" => grid.capacity(),
+                "segments_bytes" => noded.len() * std::mem::size_of::<OpenSeg>(),
+                "grid_payload_bytes" => grid.capacity() * std::mem::size_of::<((i64,i64),Vec<usize>)>());
+        }
+        return true;
+    }
+    let tree = RTree::bulk_load(endpoints().enumerate()
+        .map(|(i, p)| GeomWithData::<[f64; 2], _>::new(p.into(), i)).collect());
+    for (i, p) in endpoints().enumerate() {
+        if i.is_multiple_of(1024) && check_noding_cancelled(cancel_flag.as_ref(), &cancelled) {
+            return false;
+        }
+        for candidate in tree.locate_within_distance(p.into(), tol2) {
+            let j = candidate.data;
+            if j <= i || uf.equiv(i, j) {
+                continue;
+            }
+            if uniform_tol || rstar::PointDistance::distance_2(candidate, &p.into()) <= endpoint_tol2(i, j) {
+                uf.union(i, j);
+            }
+        }
+    }
+    if m > 10000 {
+        crate::cad_trace!("topo.endpoints", "mode" => "rtree", "points" => total_pts);
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extract_cycles_from_open_segments_local_with_limits(
     segments: &[OpenSeg],
@@ -1038,56 +1278,14 @@ pub(super) fn extract_cycles_from_open_segments_local_with_limits(
             normal
         }
     };
-    // Keep the grid for well-scaled coordinates. A full point tree was slower
-    // on dense intersections. Both paths use the same ordered segment endpoints.
-    let max_abs = endpoints().fold(0.0_f64, |v, (x, y)| v.max(x.abs()).max(y.abs()));
-    if tol > 0.0 && max_abs / tol < 1e14 {
-        let inv_tol = 1.0 / tol;
-        let mut grid: FxHashMap<(i64, i64), Vec<usize>> = FxHashMap::default();
-        // A planar crossing normally contributes four endpoints to one cell.
-        // Grow for sparse inputs, and visit each pair once as its later endpoint arrives.
-        grid.reserve(total_pts / 4);
-        for (i, p) in endpoints().enumerate() {
-            let cx = (p.0 * inv_tol).floor() as i64;
-            let cy = (p.1 * inv_tol).floor() as i64;
-            for dx_c in -1i64..=1 {
-                for dy_c in -1i64..=1 {
-                    if let Some(bucket) = grid.get(&(cx + dx_c, cy + dy_c)) {
-                        for &j in bucket {
-                            let seg = &noded[j / 2];
-                            let q = if j % 2 == 0 { seg.a } else { seg.b };
-                            let dx = q.0 - p.0;
-                            let dy = q.1 - p.1;
-                            if dx * dx + dy * dy <= endpoint_tol2(i, j) {
-                                uf.union(j, i);
-                            }
-                        }
-                    }
-                }
-            }
-            grid.entry((cx, cy)).or_default().push(i);
-        }
-        if m > 10000 {
-            crate::cad_trace!("topo.endpoints", "cells" => grid.len(), "capacity" => grid.capacity(),
-                "segments_bytes" => noded.capacity() * std::mem::size_of::<OpenSeg>(),
-                "grid_payload_bytes" => grid.capacity() * std::mem::size_of::<((i64,i64),Vec<usize>)>());
-        }
-    } else {
-        let tree = RTree::bulk_load(endpoints().enumerate()
-            .map(|(i, p)| GeomWithData::<[f64; 2], _>::new(p.into(), i)).collect());
-        for (i, p) in endpoints().enumerate() {
-            for candidate in tree.locate_within_distance(p.into(), tol2) {
-                let j = candidate.data;
-                let unprotected = protected.is_none();
-                #[cfg(any(test, feature = "test-probes"))]
-                let unprotected = unprotected && selected_ends.is_none();
-                if j > i && (unprotected
-                    || rstar::PointDistance::distance_2(candidate, &p.into()) <= endpoint_tol2(i, j))
-                {
-                    uf.union(i, j);
-                }
-            }
-        }
+    let uniform_tol = protected.is_none() && {
+        #[cfg(any(test, feature = "test-probes"))]
+        { selected_ends.is_none() }
+        #[cfg(not(any(test, feature = "test-probes")))]
+        { true }
+    };
+    if !cluster_endpoints_all(&noded, tol, uniform_tol, &mut uf, &|i, j| endpoint_tol2(i, j)) {
+        return (Vec::new(), false, Some("cancelled".to_string()));
     }
 
     let mut pt_node_id = crate::components::first_members(uf);

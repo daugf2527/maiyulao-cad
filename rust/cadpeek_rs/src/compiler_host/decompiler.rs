@@ -61,6 +61,16 @@ pub(super) fn fmt_color_opt(color: Option<u8>) -> String {
     }
 }
 
+/// Format an explicit lineweight suffix for JS option object literals. ByLayer and Default are
+/// what `d.*` writes when the option is left out.
+pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+    match weight {
+        acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
+        acadrust::types::LineWeight::ByBlock => ", lineweight: \"ByBlock\"".to_owned(),
+        acadrust::types::LineWeight::ByLayer | acadrust::types::LineWeight::Default => String::new(),
+    }
+}
+
 /// Attach an explicit ACI color field to a serialized entity JSON record when present.
 pub(super) fn apply_json_color(rec: &mut Value, color: Option<u8>) {
     if let Some(c) = color {
@@ -182,6 +192,26 @@ pub(super) fn sanitize_single_line_text(raw: &str) -> Option<String> {
     Some(cleaned)
 }
 
+/// The text `d.mtext()` takes for a stored MTEXT value. `d.mtext()` escapes `\\`, `{` and `}` and
+/// writes a line break as `\P`, so those are turned back exactly. A value with any other MTEXT
+/// code (fonts, heights, colors, stacks) keeps its words and loses that formatting.
+pub(super) fn mtext_plain_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('P') => out.push('\n'),
+                Some(lit @ ('\\' | '{' | '}')) => out.push(lit),
+                _ => return crate::strip_mtext_formatting(raw),
+            },
+            '{' | '}' => return crate::strip_mtext_formatting(raw),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(super) fn sanitize_mtext_value(raw: &str) -> Option<String> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ");
     let cleaned: String = normalized
@@ -241,7 +271,7 @@ fn emit_curve_js(
     layer: &str,
     code: &mut String,
 ) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common()));
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
     let layer_opt = format!("{{ layer: {}{color_opt} }}", js_str(layer));
     match e {
         EntityType::Line(l) => {
@@ -407,7 +437,7 @@ fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
 }
 
 fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common()));
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
     match e {
         EntityType::Text(t) => {
             let (x, y) = crate::text_anchor_ocs(t);
@@ -435,7 +465,7 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) ->
             if !x.is_finite() || !y.is_finite() || !m.height.is_finite() || m.height <= 0.0 {
                 return Err("MText(invalid)");
             }
-            let Some(clean) = sanitize_mtext_value(&m.value) else {
+            let Some(clean) = sanitize_mtext_value(&mtext_plain_text(&m.value)) else {
                 return Err("MText(invalid_value)");
             };
             let w = if m.rectangle_width.is_finite() && m.rectangle_width > 0.0 {
@@ -669,7 +699,8 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
     let mut emitted_layers = 0usize;
 
     for ly in doc.layers.iter() {
-        let raw_idx = ly.color.index().unwrap_or(7);
+        let rgb = ly.color.true_color_rgb().map(|(r, g, b)| [r, g, b]);
+        let raw_idx = cad_kernel::reported_aci(ly.color.index().unwrap_or(7), rgb);
         let color = if (1..=255).contains(&raw_idx) { raw_idx as u8 } else { 7 };
         let is_hidden = scene.is_layer_hidden(&ly.name);
         let key = ly.name.to_ascii_lowercase();
@@ -694,12 +725,20 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
             "off": ly.is_off(),
             "hidden": is_hidden,
         });
+        if let Some(rgb) = rgb {
+            entry["rgb"] = json!(rgb);
+        }
         if safe != ly.name {
             entry["emitted_name"] = json!(safe);
         }
         layers_json.push(entry);
         if include_code && safe != "0" && !ly.name.eq_ignore_ascii_case("0") {
-            let _ = writeln!(code, "d.layer({}, {{ color: {color} }});", js_str(&safe));
+            let weight = match ly.line_weight {
+                acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
+                _ => String::new(),
+            };
+            let plot = if ly.is_plottable { "" } else { ", plot: false" };
+            let _ = writeln!(code, "d.layer({}, {{ color: {color}{weight}{plot} }});", js_str(&safe));
         }
     }
     (layers_json, layer_map)
@@ -743,6 +782,10 @@ fn emit_referenced_blocks(
                 || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
             if emitted {
                 count += 1;
+            } else {
+                // Referenced blocks are decompiled separately from top-level entities.
+                // Keep unsupported members visible in loss_report instead of silently dropping them.
+                ctx.skip(&entity_type_label(ent));
             }
         }
         if count == 0 {
@@ -752,7 +795,10 @@ fn emit_referenced_blocks(
         ctx.block_map.insert(key, safe.clone());
         ctx.emitted_blocks.insert(safe.clone());
         if let Some(out) = code.as_deref_mut() {
-            let _ = writeln!(out, "d.block({}, (b) => {{\n{body}}});", js_str(&safe));
+            let bp = cad_kernel::block_base_point(doc, &br.name);
+            let (bx, by) = (fmt_num(bp.x), fmt_num(bp.y));
+            let base_opt = if bx == "0" && by == "0" { String::new() } else { format!(", {{ base_point: [{bx}, {by}] }}") };
+            let _ = writeln!(out, "d.block({}, (b) => {{\n{body}}}{base_opt});", js_str(&safe));
         }
     }
     blocks_json

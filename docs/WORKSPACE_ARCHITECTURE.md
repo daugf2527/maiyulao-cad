@@ -20,10 +20,11 @@
 | `cad-shx` *(Step 1)* | `rust/crates/cad-shx` | 2,785 | SHX binary vector font decoder (Shapes 1.0/1.1, Unifont 1.0, CJK BigFont 1.0), built-in single-stroke engineering glyphs, process-level SHX registry cache |
 | `cad-standards` | `rust/crates/cad-standards` | 2,304 | `.dws`/`.dwt`/`.toml` CHECKSTANDARDS, `.dst` sheet sets, `.las` layer states |
 | `cad-render-assets` *(Step 2)* | `rust/crates/cad-render-assets` | 644 | Pure-Rust `.ctb`/`.stb` plot style table adapter + zero-copy `LazyFont` rasterizer (`ttf-parser` + `yoke` + `flate2` + `adler2` isolated here) |
+| `cad-json-projection` | `rust/crates/cad-json-projection` | 827 | `--fields` allowlist and `--budget-tokens` pruning of serialized responses (`serde` + `serde_json` only) |
 | `geo` (`geo-compat` / `geo-compat-033`) | `rust/crates/geo-compat{,-033}` | 6 | Patch facades aligning `geo-polygonize-core 1.3` (`0.32`) and `curvo 0.3.3` (`0.33`) with `geo 0.34.0` (single `i_overlay 9.4` stack) |
-| **`maiyulao-cad`** *(monolith)* | `rust/cadpeek_rs` | **130,380** | Remaining `rich_ir`, `pdf_ingest`, inspection/tables, rendering/PDF/tiles, domains, drawing edit/writeback, CLI/MCP/PyO3 |
+| **`maiyulao-cad`** *(monolith)* | `rust/cadpeek_rs` | **129,553** | Remaining `rich_ir`, `pdf_ingest`, inspection/tables, rendering/PDF/tiles, domains, drawing edit/writeback, CLI/MCP/PyO3 |
 
-The nine sibling crates now account for **92.5k LOC (41.5%)**, reducing `maiyulao-cad` from 183.3k LOC to **130.4k LOC** while isolating `i_overlay`, `geo-polygonize-core`, `robust`, `petgraph` (removed from `maiyulao-cad` `[dependencies]`) and demoting `curvo`/`nalgebra` to `[dev-dependencies]`.
+The ten sibling crates now account for **93.4k LOC (41.9%)**, reducing `maiyulao-cad` from 183.3k LOC to **129.6k LOC** while isolating `i_overlay`, `geo-polygonize-core`, `robust`, `petgraph` (removed from `maiyulao-cad` `[dependencies]`) and demoting `curvo`/`nalgebra` to `[dev-dependencies]`.
 
 ### 1.2 Tarjan SCC Audit & Root Cause of Monolithic Coupling
 
@@ -48,7 +49,7 @@ Every crate in Layer `k` may depend **only** on crates in Layers `< k`. Cycles a
 
 ```mermaid
 flowchart TD
-    L0["L0 Foundations: cad-kernel, cad-plugin-api, cad-shx"]
+    L0["L0 Foundations: cad-kernel, cad-plugin-api, cad-shx, cad-json-projection"]
     L1["L1 Runtime & Assets: cad-runtime, cad-standards, cad-enablers, cad-render-assets"]
     L2["L2 Unified Scene & Geometry: cad-scene-ir, cad-rich-ir"]
     L3A["L3a Analysis & Inspection: cad-inspect, cad-tables, cad-sidecar"]
@@ -80,8 +81,9 @@ flowchart TD
 | Layer | Crate | Status | Owned Modules (`rust/cadpeek_rs/src/` origin) | Est. LOC | Allowed Workspace Deps |
 |---|---|---|---|---:|---|
 | **L0** | `cad-kernel` | Existing *(+Step 2)* | `geom2d`, `mat2d`, `transform`, `curves`, `expander`, `canonical_scene`, `format_units`, `layer_table`, `sort_order`, `ablation`, **`request_ctx` (Step 2)**, *(+ future `components`)* | **12.6k** | *(none)* |
-| **L0** | `cad-plugin-api` | Existing | Trait bus, `DomainAnalyzer`, `CustomObjectEnabler`, `CommandSpec`, rule packs, *(+ future `json_projection`)* | ~7.5k | *(none)* |
+| **L0** | `cad-plugin-api` | Existing | Trait bus, `DomainAnalyzer`, `CustomObjectEnabler`, `CommandSpec`, rule packs | ~6.7k | *(none)* |
 | **L0** | **`cad-shx`** | **Landed (Step 1)** | `shx_font.rs`, `rich_ir/builtin_shx.rs`, `SHX_REGISTRY_CACHE` | **2.8k** | *(none)* |
+| **L0** | **`cad-json-projection`** | **Landed** | `json_projection` | **0.8k** | *(none)* |
 | **L1** | `cad-standards` | Existing | `.dws`/`.dwt`/`.toml` compliance, `.dst`, `.las` | 2.3k | *(none)* |
 | **L1** | `cad-enablers` | Existing | Dynamic blocks, annotative scales, DIESEL fields, smart count, DB audit, vertical classes | 5.6k | `cad-kernel`, `cad-plugin-api` |
 | **L1** | **`cad-runtime`** | **Landed (Step 2)** | `cad_trace`, `error_classify`, `memory_budget`, `curve_cache`, `agent_hints`, `doc_identity`, `cache_version` (core), `block_defs`, `presentation`, `rule_pack_ctx` (`TitleBlockAliasMap`). *(Deferred to Step 3: `doc_loader` -> `scene_ir::build_normalized_scene_with_opts`, `fidelity_ext` -> `doc_loader`/`scene_ir` tests, `text_decode` -> `geometry_core`/`dimensions_scale`, `decode_ctx` & `protocol` -> `text_decode` + L5 domain-hook bootstrap)* | **4.9k** | `cad-kernel`, `cad-plugin-api` |

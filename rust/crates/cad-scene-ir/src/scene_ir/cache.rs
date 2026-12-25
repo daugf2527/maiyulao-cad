@@ -47,12 +47,14 @@ pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
         + storage(&scene.dim_samples) + strings(&scene.spline_errors) + strings(&scene.projection_errors)
         + strings(&scene.missing_shx_fonts)
         + (scene.entity_rtree.size() + scene.block_rtree.size()) * 96
-        + scene.text_rtree.size() * 64
         + scene.layers.states.capacity() * 64 + scene.layers.canonical_names.capacity() * 64;
     for e in &scene.entities {
+        // Its entry in the text index, which may be built after this estimate.
+        bytes += usize::from(e.text_center().is_some()) * 64;
         bytes += storage(&e.points) + storage(&e.seg_curvatures)
             + e.hatch_paths.as_deref().map_or(0, |paths|
                 std::mem::size_of_val(paths) + std::mem::size_of_val(paths.ends.as_ref())
+                + std::mem::size_of_val(paths.traits.as_ref())
                 + paths.metric.as_ref().map_or(0, |m| std::mem::size_of_val(m.indices.as_ref())))
             + path_bytes(&e.block_path) + path_bytes(&e.insert_handle_path)
             + e.handle_hex.capacity() + e.etype.capacity() + e.layer.capacity() + e.space.capacity()

@@ -1,14 +1,13 @@
 //! Resolve against a single snapshot. Drop the working copy on any error.
-use super::{batch::Batch, new_target};
+use super::{batch::Batch, layout_space, new_target};
 use crate::{cache_version::check_cancelled, writeback};
-use acadrust::Handle;
 use serde::Deserialize;
 use serde_json::{json, Value};
 pub(crate) const DEFAULT_MAX_EDIT_OPS: usize = 10_000;
 pub(crate) const HARD_MAX_EDIT_OPS: usize = 500_000;
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::HashSet,
     path::Path,
 };
 
@@ -120,25 +119,12 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
             )));
         }
     }
-    for block in original
-        .block_records
-        .iter()
-        .filter(|b| !b.is_model_space())
-    {
-        if working.block_records.get(&block.name) != Some(block) {
-            return Err(crate::CadError::lossy_write_refused(format!(
-                "unintended block edit at {}",
-                block.handle
-            )));
-        }
-    }
+    layout_space::verify_blocks(original, &working, &batch, &HashSet::new())?;
     // Expand the saved bounds for moved geometry without discarding hidden
     // content, Z extents, or the user's current viewport.
-    if working
-        .block_records
-        .get("*Model_Space")
-        .is_some_and(|b| !b.entity_handles.is_empty())
-    {
+    let touched = layout_space::touched(original, &working, &batch);
+    layout_space::expand_extents(&mut working, &touched)?;
+    if layout_space::changes_model(&working, &touched) {
         let [x0, y0, x1, y1] = super::document::model_extents(&working)?;
         let min = &mut working.header.model_space_extents_min;
         min.x = min.x.min(x0);
@@ -147,13 +133,10 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         max.x = max.x.max(x1);
         max.y = max.y.max(y1);
     }
-    // Top-level Model handle sets are only needed for a declared closed-world check.
-    let source_model: BTreeSet<Handle> = match expected_changes {
-        Some(_) => super::closed_world::model_handles(original)?,
-        None => BTreeSet::new(),
-    };
-    let mut staged_model = BTreeSet::new();
-    let mut readback_modified = BTreeSet::new();
+    // Handle sets are only needed for a declared closed-world check.
+    let mut facts = expected_changes
+        .as_ref()
+        .map(|_| super::closed_world::Staged::before(original, &working, &batch));
     let mut impact = Value::Null;
     let mut tx = writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
         .with_source(source, Some(version))
@@ -175,22 +158,21 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         impact = verified;
         if let Some(exp) = &mut expected_changes {
             exp.observe(original, read, &batch)?;
-            readback_modified = modified;
-            staged_model = super::closed_world::model_handles(read)?;
+        }
+        if let Some(facts) = &mut facts {
+            facts.read(read, modified);
         }
         Ok(())
     })?;
-    let closed_world = match &expected_changes {
-        Some(exp) => {
+    let closed_world = match expected_changes.as_ref().zip(facts.as_ref()) {
+        Some((exp, facts)) => {
             let staged_path = tx.staged_path().ok_or_else(|| {
                 crate::CadError::runtime("Writeback transaction missing staged file")
             })?;
             Some(super::closed_world::compare(
                 file,
                 staged_path,
-                &source_model,
-                &staged_model,
-                &readback_modified,
+                facts,
                 exp,
             )?)
         }
@@ -202,7 +184,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         "published":output_version.is_some(),"impact":impact,"assertions_checked":request.assertions.len(),
         "input_snapshot_version":request.snapshot_version,"snapshot_version":output_version,
         "changes":batch.changes,"entities":batch.entities(&working),
-        "readback_verified":true,"scope":if batch.changes.len()==batch.actions.len() && batch.actions.iter().all(|op|op.legacy()){"model_insert_only"}else{"model_entities"},"associations_updated":batch.associations_updated,"executed":true});
+        "readback_verified":true,"scope":layout_space::scope(&working, &batch, &touched),"associations_updated":batch.associations_updated,"executed":true});
     if let Some(cw) = closed_world {
         response["closed_world"] = cw;
     }

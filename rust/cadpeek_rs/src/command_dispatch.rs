@@ -45,13 +45,13 @@ use crate::native_enablers_bridge::{
     self, AuditComplianceMetrics, AuditNativeEnrichments, AuditNativeOpts, InspectNativeOpts,
     MeasureNativeEnrichments,
 };
-use crate::pdf_export::{export_pdf_options, validate_split_frame_pdf_crop, PdfExportOutcome};
+use crate::pdf_export::{validate_split_frame_pdf_crop, PdfExportOutcome};
 use crate::render::{
     compute_robust_bbox_for_doc, overview_window, render_scene, RenderBackend, RenderOutcome,
     RenderSceneOpts,
 };
 use crate::scene_ir::{extract_closed_loops_rs_with_all_opts, ClosedLoopsResult};
-use crate::svg_labels::{export_svg_with_font, LabelsExportOutcome, SvgExportOutcome};
+use crate::svg_labels::{LabelsExportOutcome, SvgExportOutcome};
 use crate::symbol_match::{match_symbol_file_paged_rs, SymbolMatchPage};
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, GcpPoint, TilePyramidOutcome};
 use crate::topology::{diff_impl_opts_with_theme, AuditOutcome, DiffOutcome};
@@ -2048,7 +2048,7 @@ impl<'a> RenderRequest<'a> {
 }
 
 /// Strongly-typed raster / crop render request (eliminates `too_many_arguments` in CLI & MCP).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RasterRenderRequest<'a> {
     pub file: &'a str,
     pub out: &'a str,
@@ -2152,7 +2152,7 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
 }
 
 /// Strongly-typed PDF render request shared by CLI (`render`/`pdf`) and MCP (`cad_render`/`cad_pdf`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PdfRenderRequest<'a> {
     pub file: &'a str,
     pub out: &'a str,
@@ -2169,6 +2169,7 @@ pub struct PdfRenderRequest<'a> {
     pub layers: Option<&'a [String]>,
     pub plot: bool,
     pub stb_layers: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
 }
 
 pub enum PdfRenderOutput {
@@ -2227,25 +2228,26 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
         req.norm,
         req.full_norm_unbounded,
     )?;
-    let res = export_pdf_options(
-        req.file,
-        req.out,
-        req.layout,
-        req.auto_rotate,
-        req.theme,
-        bb,
-        req.font,
-        req.ctb,
-        req.grid,
-        req.layers,
-        req.plot,
-        req.stb_layers,
-    )?;
+    let res = crate::pdf_export::export_pdf(&crate::pdf_export::PdfExportOpts {
+        path: req.file,
+        out_path: req.out,
+        layout: req.layout,
+        auto_rotate: req.auto_rotate,
+        theme: req.theme,
+        bbox_opt: bb,
+        font_path: req.font,
+        ctb_path: req.ctb,
+        coord_grid: req.grid,
+        layers: req.layers,
+        physical: req.plot,
+        stb_layers: req.stb_layers,
+        shx_dir: req.shx_dir,
+    })?;
     Ok(PdfRenderOutput::Document(res))
 }
 
 /// Strongly-typed SVG render request shared by CLI (`render`/`svg`) and MCP (`cad_render`/`cad_svg`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SvgRenderRequest<'a> {
     pub file: &'a str,
     pub out: &'a str,
@@ -2257,6 +2259,7 @@ pub struct SvgRenderRequest<'a> {
     pub max_px: u32,
     pub ctb: Option<&'a str>,
     pub font: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
     pub layers: Option<&'a [String]>,
 }
 
@@ -2290,18 +2293,19 @@ pub fn execute_svg_render(req: &SvgRenderRequest<'_>) -> Result<SvgExportOutcome
         req.norm,
         false,
     )?;
-    export_svg_with_font(
-        req.file,
-        req.out,
-        req.layout,
-        req.auto_rotate,
-        req.theme,
-        resolved_bbox,
-        req.max_px,
-        req.ctb,
-        req.layers,
-        req.font,
-    )
+    crate::svg_labels::export_svg(&crate::svg_labels::SvgExportOpts {
+        path: req.file,
+        out_svg_path: req.out,
+        layout: req.layout,
+        auto_rotate: req.auto_rotate,
+        theme: req.theme,
+        bbox_override: resolved_bbox,
+        max_px: req.max_px,
+        ctb_path: req.ctb,
+        layers: req.layers,
+        font_path: req.font,
+        shx_dir: req.shx_dir,
+    })
     .map_err(CadError::from)
 }
 

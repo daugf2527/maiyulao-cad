@@ -207,6 +207,43 @@ pub(super) fn validate_transform(doc: &CadDocument, e: &EntityType) -> Result<()
     )
 }
 
+/// Checks for an edit that only changes the layer, color, linetype or lineweight. The object
+/// stays where it is, so its links, its plane and its block do not matter. The readback still
+/// compares all of them with the source.
+pub(super) fn validate_appearance(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+    unlocked_on_layout(doc, e)?;
+    match e {
+        EntityType::Hatch(hatch) if !hatch.is_mpolygon => Ok(()),
+        EntityType::Dimension(_)
+        | EntityType::Point(_)
+        | EntityType::Wipeout(_)
+        | EntityType::Line(_)
+        | EntityType::LwPolyline(_)
+        | EntityType::Circle(_)
+        | EntityType::Arc(_)
+        | EntityType::Ellipse(_)
+        | EntityType::Spline(_)
+        | EntityType::Text(_)
+        | EntityType::MText(_) => Ok(()),
+        _ if cad_kernel::is_insert(e) => Ok(()),
+        _ => Err(format!("unsupported entity {} for set", e.as_entity().entity_type())),
+    }
+}
+
+fn unlocked_on_layout(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+    let c = e.common();
+    if super::layout_space::of(doc, e).is_none() {
+        return Err("expected a top-level entity of Model or a sheet".into());
+    }
+    if matches!(e, EntityType::Viewport(_)) {
+        return Err("unsupported XY entity: VIEWPORT is protected".into());
+    }
+    if doc.layers.get(&c.layer).is_none_or(|l| l.is_locked()) {
+        return Err(format!("locked or missing layer {}", c.layer));
+    }
+    Ok(())
+}
+
 fn placement(
     doc: &CadDocument,
     e: &EntityType,
@@ -302,18 +339,7 @@ pub(super) fn validate_owner(
 
 fn check_owner(doc: &CadDocument, e: &EntityType, in_place: bool, move_line: bool) -> Result<(), String> {
     let c = e.common();
-    if c.owner_handle
-        != doc
-            .block_records
-            .get("*Model_Space")
-            .ok_or("missing Model")?
-            .handle
-    {
-        return Err("expected a top-level Model entity".into());
-    }
-    if doc.layers.get(&c.layer).is_none_or(|l| l.is_locked()) {
-        return Err(format!("locked or missing layer {}", c.layer));
-    }
+    unlocked_on_layout(doc, e)?;
     if let Some(id) = c.xdictionary_handle {
         if !in_place || empty_insert_dictionary(doc, e).is_none() {
             return Err(format!("protected extension dictionary {id}"));

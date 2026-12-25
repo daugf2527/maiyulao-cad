@@ -17,6 +17,10 @@ on:
         description: "Skip macOS builds (e.g. during hosted runner capacity outages) and publish other platforms without overwriting Tier-B installers"
         type: boolean
         default: false
+      reuse_arm64_run_id:
+        description: "Optional release.yml run ID on the exact same tag commit to reuse verified macOS arm64 artifacts during hosted arm64 runner outages"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -153,24 +157,10 @@ jobs:
           name: bin-windows-x86_64-win7
           path: maiyulao-cad-*.zip
 
-  build-macos:
-    if: ${{ !inputs.python_only && !inputs.skip_macos }}
-    name: Build CLI + Wheel (macos-15 / ${{ matrix.asset_target }}, macOS 11+)
+  build-macos-arm64:
+    if: ${{ !inputs.python_only && !inputs.skip_macos && !inputs.reuse_arm64_run_id }}
+    name: Build CLI + Wheel (macos-15 / darwin-arm64, macOS 11+)
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-            asset_target: darwin-arm64
-            maturin_target: aarch64
-            native_exec: true
-          - arch: x86_64
-            rust_target: x86_64-apple-darwin
-            asset_target: darwin-x86_64
-            maturin_target: x86_64
-            native_exec: false
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -179,55 +169,201 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-          key: macos-release-${{ matrix.arch }}
-      - name: Build, verify & package macOS ${{ matrix.arch }} CLI (MACOSX_DEPLOYMENT_TARGET=11.0)
+          key: macos-release-arm64
+      - name: Build, verify & package macOS arm64 CLI (MACOSX_DEPLOYMENT_TARGET=11.0)
         shell: bash
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           (
             cd rust/cadpeek_rs
-            cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target ${{ matrix.rust_target }}
+            cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target aarch64-apple-darwin
           )
-          bin="rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad"
-          lipo "$bin" -verify_arch "${{ matrix.arch }}"
+          bin="rust/cadpeek_rs/target/aarch64-apple-darwin/release/maiyulao-cad"
+          lipo "$bin" -verify_arch arm64
           python3 scripts/ci/verify_platform_compat.py --macos-bin "$bin" --max-minos 11.0
-          if [ "${{ matrix.native_exec }}" = "true" ]; then
-            python3 scripts/ci/verify_standalone.py "$bin"
-          fi
+          python3 scripts/ci/verify_standalone.py "$bin"
           rm -rf dist_bin && mkdir -p dist_bin
           cp "$bin" dist_bin/
           cp README.md README_ZH.md LICENSE dist_bin/
           cp -R examples dist_bin/
-          tar -czf "maiyulao-cad-${TAG}-${{ matrix.asset_target }}.tar.gz" -C dist_bin .
+          tar -czf "maiyulao-cad-${TAG}-darwin-arm64.tar.gz" -C dist_bin .
       - uses: actions/upload-artifact@v7
         with:
-          name: bin-${{ matrix.asset_target }}
-          path: maiyulao-cad-*-${{ matrix.asset_target }}.tar.gz
+          name: bin-darwin-arm64
+          path: maiyulao-cad-*-darwin-arm64.tar.gz
+          if-no-files-found: error
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Build macOS ${{ matrix.arch }} abi3 wheel and verify Mach-O architecture
+      - name: Build macOS arm64 abi3 wheel and verify Mach-O architecture
         shell: bash
         env:
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
         run: |
           set -euo pipefail
           python -m pip install --quiet 'maturin>=1.7,<2'
-          out_dir="dist-${{ matrix.maturin_target }}"
+          out_dir="dist-aarch64"
           rm -rf "$out_dir" unpacked
-          maturin build --locked --release --target "${{ matrix.rust_target }}" --out "$out_dir"
+          maturin build --locked --release --target aarch64-apple-darwin --out "$out_dir"
           unzip -q "${out_dir}"/*.whl -d unpacked
-          lipo unpacked/cadpeek/_rust_core*.so -verify_arch "${{ matrix.arch }}"
+          lipo unpacked/cadpeek/_rust_core*.so -verify_arch arm64
           rm -rf unpacked
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-macos-${{ matrix.maturin_target }}
-          path: dist-${{ matrix.maturin_target }}/*.whl
+          name: wheels-macos-aarch64
+          path: dist-aarch64/*.whl
+          if-no-files-found: error
+
+  build-macos-intel:
+    if: ${{ !inputs.python_only && !inputs.skip_macos }}
+    name: Build CLI + Wheel (macos-15-intel / darwin-x86_64, macOS 11+)
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          key: macos-release-x86_64
+      - name: Build, verify & package macOS x86_64 CLI (MACOSX_DEPLOYMENT_TARGET=11.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          (
+            cd rust/cadpeek_rs
+            cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-apple-darwin
+          )
+          bin="rust/cadpeek_rs/target/x86_64-apple-darwin/release/maiyulao-cad"
+          lipo "$bin" -verify_arch x86_64
+          python3 scripts/ci/verify_platform_compat.py --macos-bin "$bin" --max-minos 11.0
+          python3 scripts/ci/verify_standalone.py "$bin"
+          rm -rf dist_bin && mkdir -p dist_bin
+          cp "$bin" dist_bin/
+          cp README.md README_ZH.md LICENSE dist_bin/
+          cp -R examples dist_bin/
+          tar -czf "maiyulao-cad-${TAG}-darwin-x86_64.tar.gz" -C dist_bin .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-darwin-x86_64
+          path: maiyulao-cad-*-darwin-x86_64.tar.gz
+          if-no-files-found: error
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build macOS x86_64 abi3 wheel and verify Mach-O architecture
+        shell: bash
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'maturin>=1.7,<2'
+          out_dir="dist-x86_64"
+          rm -rf "$out_dir" unpacked
+          maturin build --locked --release --target x86_64-apple-darwin --out "$out_dir"
+          unzip -q "${out_dir}"/*.whl -d unpacked
+          lipo unpacked/cadpeek/_rust_core*.so -verify_arch x86_64
+          rm -rf unpacked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-x86_64
+          path: dist-x86_64/*.whl
+          if-no-files-found: error
+
+  reuse-macos-arm64:
+    if: ${{ !inputs.python_only && !inputs.skip_macos && inputs.reuse_arm64_run_id }}
+    name: Reuse verified macOS arm64 artifacts (same tag commit)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Verify source run provenance matches exact tag commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.reuse_arm64_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          EXPECTED_SHA="$(git rev-parse HEAD)"
+          META="$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}")"
+          ACTUAL_REPO="$(jq -r '.repository.full_name' <<<"$META")"
+          ACTUAL_PATH="$(jq -r '.path' <<<"$META")"
+          ACTUAL_SHA="$(jq -r '.head_sha' <<<"$META")"
+          test "$ACTUAL_REPO" = "$GH_REPO"
+          test "$ACTUAL_PATH" = ".github/workflows/release.yml"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::Source run $RUN_ID head_sha ($ACTUAL_SHA) does not match tag commit ($EXPECTED_SHA)"
+            exit 1
+          fi
+          echo "Verified run $RUN_ID provenance: repo=$ACTUAL_REPO workflow=$ACTUAL_PATH sha=$ACTUAL_SHA"
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-darwin-arm64
+          path: reused-bin-arm64
+          run-id: ${{ inputs.reuse_arm64_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels-macos-aarch64
+          path: reused-wheel-arm64
+          run-id: ${{ inputs.reuse_arm64_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify reused darwin-arm64 CLI archive and wheel Mach-O headers
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 - << 'PY'
+          import os, struct, tarfile, zipfile
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          tar_path = Path("reused-bin-arm64") / f"maiyulao-cad-{tag}-darwin-arm64.tar.gz"
+          assert tar_path.is_file(), f"Missing {tar_path}"
+          with tarfile.open(tar_path, "r:gz") as tf:
+              members = [m for m in tf.getmembers() if Path(m.name).name == "maiyulao-cad" and m.isfile()]
+              assert len(members) == 1, f"Expected 1 maiyulao-cad binary in {tar_path}, found {len(members)}"
+              hdr = tf.extractfile(members[0]).read(8)
+              magic, cputype = struct.unpack("<II", hdr)
+              assert (magic, cputype) == (0xFEEDFACF, 0x0100000C), f"Unexpected CLI Mach-O header: {(hex(magic), hex(cputype))}"
+
+          wheels = list(Path("reused-wheel-arm64").glob("maiyulao_cad-*macosx*arm64.whl"))
+          assert len(wheels) == 1, f"Expected 1 arm64 macOS wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0], "r") as zf:
+              sos = [n for n in zf.namelist() if n.startswith("cadpeek/_rust_core") and n.endswith(".so")]
+              assert len(sos) == 1, f"Expected 1 _rust_core.so in {wheels[0]}, found {sos}"
+              hdr = zf.read(sos[0])[:8]
+              magic, cputype = struct.unpack("<II", hdr)
+              assert (magic, cputype) == (0xFEEDFACF, 0x0100000C), f"Unexpected wheel Mach-O header: {(hex(magic), hex(cputype))}"
+          print(f"[REUSE-OK] Verified arm64 Mach-O headers in {tar_path.name} and {wheels[0].name}")
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-darwin-arm64
+          path: reused-bin-arm64/maiyulao-cad-*-darwin-arm64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-aarch64
+          path: reused-wheel-arm64/*.whl
+          if-no-files-found: error
 
   build-android:
     if: ${{ !inputs.python_only }}
@@ -460,8 +596,8 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-windows-win7, build-macos, build-android, build-wheels, build-sdist]
-    if: ${{ !cancelled() && !inputs.python_only && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-windows-win7.result == 'success' && needs.build-android.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && (needs.build-macos.result == 'success' || (inputs.skip_macos && needs.build-macos.result == 'skipped')) }}
+    needs: [build-linux, build-windows, build-windows-win7, build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-android, build-wheels, build-sdist]
+    if: ${{ !cancelled() && !inputs.python_only && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-windows-win7.result == 'success' && needs.build-android.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && ((needs.build-macos-intel.result == 'success' && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -549,8 +685,8 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-macos, build-wheels, build-sdist, publish-github-release]
-    if: ${{ !cancelled() && vars.ENABLE_PYPI_PUBLISH == 'true' && needs.publish-github-release.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && (needs.build-macos.result == 'success' || (inputs.skip_macos && needs.build-macos.result == 'skipped')) }}
+    needs: [build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-wheels, build-sdist, publish-github-release]
+    if: ${{ !cancelled() && vars.ENABLE_PYPI_PUBLISH == 'true' && needs.publish-github-release.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && ((needs.build-macos-intel.result == 'success' && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped')) }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -576,7 +712,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"

@@ -1,17 +1,18 @@
 import { circleThrough } from '../../../shared/circle.ts'
 import { apply, turn } from '../../../shared/matrix.ts'
-import type { Point, Shape, Vec } from '../../../shared/types.ts'
+import { JUSTIFIES, type Justify, type Point, type Shape, type Vec } from '../../../shared/types.ts'
 import { angle, distance, turnOf } from '../../lib/points.ts'
 import { RADIANS } from '../../lib/shapes.ts'
+import { LINE_SPACING } from '../../lib/textSpacing.ts'
 import type { DrawTool } from '../../lib/types.ts'
 import type { Option } from './options.ts'
 
-export type DraftOption = Extract<Option, 'close' | 'undo' | 'arc' | 'line' | 'diameter' | 'twoPoint' | 'threePoint' | 'center'>
+export type DraftOption = Extract<Option, 'close' | 'undo' | 'arc' | 'line' | 'diameter' | 'twoPoint' | 'threePoint' | 'center' | 'justify' | Justify>
 /** `startCenter` is an arc whose centre came after its start, so its points are in another order. */
-type Way = Exclude<DraftOption, 'close' | 'undo' | 'line'> | 'startCenter'
+type Way = Exclude<DraftOption, 'close' | 'undo' | 'line' | 'justify' | Justify> | 'startCenter'
 export type DraftPrompt =
   | 'first' | 'next' | 'second' | 'third' | 'corner' | 'otherCorner' | 'center' | 'radius' | 'diameter'
-  | 'arcStart' | 'arcSecond' | 'arcEnd' | 'arcEndOrAngle' | 'textAt' | 'textHeight' | 'textAngle' | 'textLine'
+  | 'arcStart' | 'arcSecond' | 'arcEnd' | 'arcEndOrAngle' | 'textAt' | 'textJustify' | 'textPoint' | 'textHeight' | 'textAngle' | 'textLine'
 
 /** An object that is being drawn: the answers so far. Each function below returns a new one, or null for an answer that does not fit. */
 export type Draft = {
@@ -22,20 +23,19 @@ export type Draft = {
   /** PLINE: how the part after each point bends. */
   bulges: number[]
   closed: boolean
-  /** TEXT */
+  /** TEXT. `choosing` is true while the person picks how it is justified. */
+  justify: Justify
+  choosing: boolean
   height: number | null
   rotation: number | null
   lines: string[]
 }
 
-/** AutoCAD puts the next line of TEXT this many heights lower. */
-const LINE_SPACING = 5 / 3
-
 /** The sizes that were used last. The next drawing offers them again, as AutoCAD does. */
 export type Sizes = { height: number | null; radius: number | null }
 
 export const startDraft = (tool: DrawTool): Draft => ({
-  tool, points: [], way: null, bulges: [], closed: false, height: null, rotation: null, lines: [],
+  tool, points: [], way: null, bulges: [], closed: false, justify: 'L', choosing: false, height: null, rotation: null, lines: [],
 })
 
 const vec = ({ x, y }: Point): Vec => [x, y]
@@ -90,7 +90,7 @@ export function lineStart({ points, height, rotation }: Draft, line: number): Po
 
 /** Everything that is finished enough to keep, also when the command is stopped here. */
 export function shapesOf(draft: Draft): Shape[] {
-  const { tool, points, bulges, closed, height, rotation, lines } = draft
+  const { tool, points, bulges, closed, height, rotation, lines, justify } = draft
   const [a, b] = points
   switch (tool) {
     case 'line':
@@ -108,7 +108,9 @@ export function shapesOf(draft: Draft): Shape[] {
       return [arcOf(draft)].filter((shape) => shape !== null)
     case 'text':
       return lines.flatMap((value, i) =>
-        value.trim() === '' ? [] : [{ type: 'text', at: vec(lineStart(draft, i)), value, height: height!, rotation_deg: rotation! }],
+        value.trim() === ''
+          ? []
+          : [{ type: 'text', at: vec(lineStart(draft, i)), value, height: height!, rotation_deg: rotation!, ...(justify === 'L' ? {} : { justify }) }],
       )
   }
 }
@@ -171,7 +173,7 @@ export function offerFor(draft: Draft, { height, radius }: Sizes): number | null
   return prompt === 'diameter' && radius !== null ? radius * 2 : null
 }
 
-export function optionsOf({ tool, points, way }: Draft): DraftOption[] {
+export function optionsOf({ tool, points, way, choosing }: Draft): DraftOption[] {
   const count = points.length
   if (tool === 'line' || tool === 'polyline') {
     if (count === 0) return []
@@ -179,10 +181,14 @@ export function optionsOf({ tool, points, way }: Draft): DraftOption[] {
     return [...(tool === 'polyline' ? [way === 'arc' ? 'line' : 'arc'] as const : []), ...close, 'undo']
   }
   if (tool === 'circle') return count === 0 && way === null ? ['threePoint', 'twoPoint'] : count === 1 && way === null ? ['diameter'] : []
+  if (tool === 'text') return choosing ? [...JUSTIFIES] : count === 0 ? ['justify'] : []
   return tool === 'arc' && count < 2 && way === null ? ['center'] : []
 }
 
+const isJustify = (option: DraftOption): option is Justify => JUSTIFIES.some((one) => one === option)
+
 export function choose(draft: Draft, option: DraftOption): Draft | null {
+  if (isJustify(option)) return { ...draft, justify: option, choosing: false }
   const { tool, points, bulges, way } = draft
   switch (option) {
     case 'undo':
@@ -194,6 +200,8 @@ export function choose(draft: Draft, option: DraftOption): Draft | null {
     }
     case 'line':
       return { ...draft, way: null }
+    case 'justify':
+      return { ...draft, choosing: true }
     case 'center':
       return { ...draft, way: points.length === 0 ? 'center' : 'startCenter' }
     default:
@@ -201,7 +209,7 @@ export function choose(draft: Draft, option: DraftOption): Draft | null {
   }
 }
 
-export function promptFor({ tool, points, way, height, rotation }: Draft): DraftPrompt {
+export function promptFor({ tool, points, way, height, rotation, justify, choosing }: Draft): DraftPrompt {
   const count = points.length
   switch (tool) {
     case 'line':
@@ -216,7 +224,8 @@ export function promptFor({ tool, points, way, height, rotation }: Draft): Draft
       if (way === 'center') return (['center', 'arcStart', 'arcEndOrAngle'] as const)[count]!
       return (['arcStart', way === 'startCenter' ? 'center' : 'arcSecond', way === 'startCenter' ? 'arcEndOrAngle' : 'arcEnd'] as const)[count]!
     case 'text':
-      return count === 0 ? 'textAt' : height === null ? 'textHeight' : rotation === null ? 'textAngle' : 'textLine'
+      if (count === 0) return choosing ? 'textJustify' : justify === 'L' ? 'textAt' : 'textPoint'
+      return height === null ? 'textHeight' : rotation === null ? 'textAngle' : 'textLine'
   }
 }
 

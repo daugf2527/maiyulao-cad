@@ -87,6 +87,9 @@ pub struct HatchPaths {
     pub style: acadrust::entities::HatchStyleType,
     #[serde(skip)]
     pub(super) metric: Option<HatchMetric>,
+    /// One entry per ring of a REGION face, empty for a hatch.
+    #[serde(skip)]
+    pub(super) traits: Box<[region_area::RingTraits]>,
 }
 
 /// Structured geometry for one `MULTILEADER` root (shared landing + 1..N leader lines).
@@ -153,7 +156,7 @@ pub(super) fn pack_hatch(
     for ring in iter {
         points.extend(ring);
     }
-    (points, Box::new(HatchPaths { ends, style, metric: None }))
+    (points, Box::new(HatchPaths { ends, style, metric: None, traits: Box::default() }))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -209,6 +212,8 @@ pub struct SceneEntity {
     /// True when this entity originates from a non-plottable layer in its owning document / host
     /// `XREF|LAYER` override (preserving nonplot exclusions across attached XREFs).
     pub nonplot_in_source: bool,
+    /// True on the wire rows of a REGION whose area could not be computed. Not serialized.
+    pub area_omitted: bool,
     /// Optional per-segment `(signed_delta_area, exact_arc_length)` metadata for open curved entities
     /// (`ARC`, open bulge `LWPOLYLINE`) so stitched planar cycles preserve exact Green's Theorem
     /// area and analytic arc perimeter (`V6-09b`).
@@ -236,6 +241,17 @@ impl SceneEntity {
     pub(super) fn filled_rings(&self, paths: &HatchPaths) -> Vec<Vec<[f64; 2]>> {
         hatch_fill_paths(self.hatch_rings().filter(|r| r.len() >= 3)
             .map(std::borrow::Cow::Borrowed).collect(), paths.style)
+    }
+
+    /// Box center of an entity that carries non-blank text.
+    pub(super) fn text_center(&self) -> Option<[f64; 2]> {
+        let text = self.text.as_ref()?;
+        (!text.trim().is_empty()).then(|| {
+            [
+                0.5 * (self.bbox[0] + self.bbox[2]),
+                0.5 * (self.bbox[1] + self.bbox[3]),
+            ]
+        })
     }
 
     // A clamped spline can return to its start without a DXF closure flag.
@@ -370,7 +386,7 @@ impl Serialize for QueryEntity<'_> {
             source_ref: viewport_ref.map(|(row, hash)| source::viewport_key(e.handle, row, hash)),
             etype: &e.etype,
             layer: &e.layer,
-            aci: if e.aci == 0 { 7 } else { e.aci },
+            aci: cad_kernel::reported_aci(if e.aci == 0 { 7 } else { e.aci }, e.rgb),
             rgb: e.rgb,
             own,
             space: &e.space,
@@ -493,6 +509,9 @@ pub struct LoopOrigins {
     pub(super) spline_partition: Option<usize>,
     #[serde(skip)]
     pub(super) support: Option<Box<crate::transform::ProjectedArc>>,
+    /// Combined over all coincident contours of the row.
+    #[serde(skip)]
+    pub(super) faces: region_area::RingFaces,
     #[serde(skip)]
     pub(super) basis: loop_measure::Basis,
     #[cfg(any(test, feature = "test-probes"))]
@@ -529,6 +548,7 @@ pub(super) struct ClusterEvidence {
 
 impl LoopOrigins {
     pub(super) fn merge_duplicate_evidence(&mut self, other: &mut Self) {
+        self.faces.merge(&other.faces);
         if self.touching_hole.is_none() {
             self.touching_hole = other.touching_hole.take();
             if let Some(hole) = &mut self.touching_hole {
@@ -1140,7 +1160,7 @@ pub struct NormalizedScene {
     pub(super) model_clips: BTreeMap<Arc<[String]>, ActiveClip>,
     pub entity_rtree: cad_kernel::canonical_scene::EntityIndex,
     pub block_rtree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
-    pub text_rtree: RTree<GeomWithData<[f64; 2], usize>>,
+    pub(super) text_rtree: OnceLock<RTree<GeomWithData<[f64; 2], usize>>>,
     /// Linear scale factor `paper_units / model_units` for each `space` (default `1.0`).
     /// For a 1:100 PaperSpace viewport, `space_scales["Layout1:VP2"] = 0.01`, so real-world
     /// length is `paper_len / scale` and real-world area is `paper_area / (scale * scale)`.
@@ -1159,7 +1179,8 @@ pub struct NormalizedScene {
     pub hidden_by_layer: BTreeMap<String, usize>,
     pub calibrated_scale: Option<crate::CalibratedScale>,
     pub spline_errors: Vec<String>,
-    // Wire projections contribute length but never enter the planar loop solver.
+    pub(super) omitted_regions: region_area::OmittedRegions,
+    // Other wire projections contribute length but never enter the planar loop solver.
     pub projection_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
@@ -1174,10 +1195,27 @@ pub struct NormalizedScene {
 }
 
 impl NormalizedScene {
+    /// Centers of the non-blank texts, with their `entities` index. Built on the first use.
+    pub fn text_rtree(&self) -> &RTree<GeomWithData<[f64; 2], usize>> {
+        self.text_rtree.get_or_init(|| {
+            let centers = self.entities.iter().enumerate().filter_map(|(idx, ent)| {
+                Some(GeomWithData::new(ent.text_center()?, idx))
+            });
+            RTree::bulk_load(centers.collect())
+        })
+    }
+
     /// Canonical list of scene degradation reasons (MINSERT/entity truncation, block depth/cycle
     /// limits, missing/cyclic XREFs, spline/projection errors, plot unit errors, and document
     /// probe reasons), deduplicated in deterministic order.
     pub fn degraded_reasons(&self) -> Vec<String> {
+        let mut reasons = self.placement_reasons();
+        reasons.extend(self.omitted_regions.reason());
+        reasons
+    }
+
+    /// [`Self::degraded_reasons`] of a request that reads no areas.
+    pub(super) fn placement_reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
         let mut push_unique = |reason: String| {
             if !reasons.contains(&reason) {
@@ -1390,6 +1428,7 @@ impl NormalizedScene {
                     .iter()
                     .chain(&self.projection_errors)
                     .cloned()
+                    .chain(self.omitted_regions.reason())
                     .collect(),
             },
             shared_rtree: Some(&self.entity_rtree),
@@ -1466,6 +1505,7 @@ impl NormalizedScene {
                     .get_or_init(|| {
                         let mut reasons = self.spline_errors.clone();
                         reasons.extend_from_slice(&self.projection_errors);
+                        reasons.extend(self.omitted_regions.reason());
                         reasons.push(reason);
                         Box::new(cad_kernel::CanonicalScene::from_entities(
                                 self.path.clone(),

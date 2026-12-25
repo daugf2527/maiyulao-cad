@@ -278,9 +278,6 @@ impl TarchDecodedEntity {
     /// decoded custom entity across `entity_extract`, `normalize`, `leaf_visit`,
     /// and `TarchEnabler`.
     pub fn renderable(&self, doc_dim_scale: f64, is_paper_space: bool) -> DecodedCustomRenderable {
-        if cad_kernel::domain_lexicons_disabled() {
-            return DecodedCustomRenderable::default();
-        }
         crate::ensure_domain_hooks_bootstrapped();
         if let Some(f) = CUSTOM_RENDERABLE.get() {
             return f(self, doc_dim_scale, is_paper_space);
@@ -312,7 +309,7 @@ pub struct CustomStroke {
 }
 
 /// Positioned text span emitted by a [`TarchDecodedEntity`] or its renderable hook.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CustomTextSpan {
     pub text: String,
     pub anchor: [f64; 2],
@@ -320,6 +317,19 @@ pub struct CustomTextSpan {
     pub rotation_rad: f64,
     pub align_x: f32,
     pub align_y: f32,
+    /// Optional world-unit wrapping width; when set, `rich_ir` wraps lines using
+    /// the real loaded font metrics (`LazyFont::advance_width`) instead of pre-splitting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_width: Option<f64>,
+    /// Optional world-unit enclosing box height used to compress line pitch when wrapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_height: Option<f64>,
+    /// Optional explicit baseline-to-baseline pitch (entity units, multiplied by transform scale).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_step: Option<f64>,
+    /// Optional horizontal width factor for layout and rendering (defaults to `0.85` when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_factor: Option<f64>,
 }
 
 /// Unified renderable expansion (strokes + positioned texts) of a decoded custom entity.
@@ -358,9 +368,6 @@ pub fn register_enabler_registry(reg: cad_plugin_api::EnablerRegistry) {
 }
 
 fn enabler_registry() -> Option<&'static cad_plugin_api::EnablerRegistry> {
-    if cad_kernel::domain_lexicons_disabled() {
-        return None;
-    }
     crate::ensure_domain_hooks_bootstrapped();
     ENABLER_REGISTRY.get()
 }

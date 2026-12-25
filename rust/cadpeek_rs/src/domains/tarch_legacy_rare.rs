@@ -23,6 +23,9 @@ use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 
 const MAX_POLY_VERTS: usize = 128;
+const MAX_PATH_ARRAY_VERTS: usize = 256;
+const MAX_WALL_PATCH_VERTS: usize = 64;
+const TDB_BEGIN_MARKER: &[u8] = b"TDBXDATAMAP_BLOCK_BEGIN_\0";
 
 fn read_bytes_eq(r: &mut TchBitReader<'_>, expected: &[u8]) -> Option<()> {
     for &b in expected {
@@ -516,6 +519,118 @@ fn decode_rare_mep_b(
     None
 }
 
+fn decode_path_array(
+    dxf_name: &str,
+    raw: &[u8],
+    ps: i64,
+    ver: DxfVersion,
+) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM || r.read_bits(8)? != 0x10 {
+        return None;
+    }
+    match (ver, tag) {
+        (DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021, LEGACY_TAG_T8) => {
+            read_bytes_eq(&mut r, &[0x08, 0x01])?;
+        }
+        (DxfVersion::AC1018, LEGACY_TAG_06) => {
+            if (r.read_bits(6)? & 0x03) != 0x02 {
+                return None;
+            }
+            if read_tv_raw(&mut r)? != TDB_BEGIN_MARKER {
+                return None;
+            }
+            let _ = crate::domains::tarch_legacy_mep::read_tdb_entries(&mut r)?;
+            let _pad10 = r.read_bits(10)?;
+        }
+        (DxfVersion::AC1018, LEGACY_TAG_08) => {
+            if r.read_bits(8)? != 0x59 || r.read_bits(8)? != TDB_BEGIN_MARKER.len() as u64 {
+                return None;
+            }
+            read_bytes_eq(&mut r, TDB_BEGIN_MARKER)?;
+            let _ = crate::domains::tarch_legacy_mep::read_tdb_entries(&mut r)?;
+            let _guid = read_tv_raw(&mut r)?;
+            if r.read_bits(10)? != 0x01 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let cnt = r.read_bits(8)? as usize;
+    if cnt < 2 || cnt > MAX_PATH_ARRAY_VERTS {
+        return None;
+    }
+    let first3 = read_bd3_bounded(&mut r)?;
+    let mut prev = [first3[0], first3[1]];
+    let mut points = Vec::with_capacity(cnt);
+    points.push(prev);
+    for _ in 1..cnt {
+        let bulge = read_bd_strict(&mut r)?;
+        if bulge.abs() > 1.0e6 {
+            return None;
+        }
+        let next3 = read_bd3_bounded(&mut r)?;
+        let next = [next3[0], next3[1]];
+        if bulge.abs() > 0.0 {
+            cad_kernel::curves::append_bulge_arc_pts(&mut points, prev, next, bulge);
+        }
+        points.push(next);
+        prev = next;
+    }
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_legacy_path_array");
+    dec.start = points.first().copied();
+    dec.end = points.last().copied();
+    dec.center = dec.start;
+    dec.points = points;
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(dec)
+}
+
+fn decode_wall_patch(
+    dxf_name: &str,
+    raw: &[u8],
+    ps: i64,
+    ver: DxfVersion,
+) -> Option<TarchDecodedEntity> {
+    if ver != DxfVersion::AC1018 {
+        return None;
+    }
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if tag != LEGACY_TAG_T8
+        || r.read_bits(6)? != T6_BRANCH_OMIT_DATUM
+        || r.read_bits(8)? != 0x30
+        || r.read_bits(32)? != 0x0008_1280
+    {
+        return None;
+    }
+    let bf = r.read_bits(8)?;
+    if bf != 0x50 && bf != 0x51 {
+        return None;
+    }
+    let n4 = r.read_bits(4)?;
+    let cnt = (((bf & 0x0f) << 4) | n4) as usize;
+    if cnt < 3 || cnt > MAX_WALL_PATCH_VERTS {
+        return None;
+    }
+    let mut pts = Vec::with_capacity(cnt);
+    pts.push(read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?);
+    for _ in 1..cnt {
+        let sel = r.read_bits(2)?;
+        if sel != 2 && sel != 3 {
+            return None;
+        }
+        pts.push(read_raw_2d(&mut r, MAX_ABS_SITE_COORD)?);
+    }
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Wall, "tch_ac1018_t8_wall_patch");
+    dec.center = pts.first().copied();
+    dec.start = dec.center;
+    dec.points = pts;
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(dec)
+}
+
 /// Entry point for legacy `<30`-row rare Tianzheng classes (`AC1015 | AC1018 | AC1021`).
 pub fn decode_legacy_rare(
     dxf_name: &str,
@@ -525,6 +640,12 @@ pub fn decode_legacy_rare(
 ) -> Option<TarchDecodedEntity> {
     if payload_start < 0 || !matches!(version, DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021) {
         return None;
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_PATH_ARRAY") {
+        return decode_path_array(dxf_name, raw, payload_start, version);
+    }
+    if dxf_name.eq_ignore_ascii_case("TCH_WALL_PATCH") {
+        return decode_wall_patch(dxf_name, raw, payload_start, version);
     }
     if dxf_name.eq_ignore_ascii_case("TCH_NORTHTHUMB") {
         return decode_norththumb(dxf_name, raw, payload_start, version);
@@ -644,5 +765,68 @@ mod tests {
             .expect("flange slot04");
         assert_eq!(fl.center, Some([106743.846, 61571.846]));
         assert!(fl.properties.get("slot_order_semantics").is_none());
+    }
+
+    #[test]
+    fn decodes_path_array_and_wall_patch_with_guards() {
+        let ps = 8i64;
+        // TCH_PATH_ARRAY tag=0x05 with bulge arc (3 vertices -> >3 tessellated points).
+        let build_pa = |cnt: u8| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_T8 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_u8(0x10);
+            w.push_u8(0x08);
+            w.push_u8(0x01);
+            w.push_u8(cnt);
+            for (idx, p) in [[0.0, 0.0, 0.0], [1_000.0, 0.0, 0.0], [1_000.0, 1_000.0, 0.0]]
+                .iter()
+                .take(cnt as usize)
+                .enumerate()
+            {
+                if idx > 0 {
+                    w.push_bit_double(if idx == 1 { 0.5 } else { 0.0 });
+                }
+                for v in p {
+                    w.push_bit_double(*v);
+                }
+            }
+            w.into_bytes()
+        };
+        let pa = decode_legacy_rare("TCH_PATH_ARRAY", &build_pa(3), ps, DxfVersion::AC1021)
+            .expect("path array");
+        assert_eq!(pa.decoded_from, "tch_legacy_path_array");
+        assert!(pa.points.len() > 3, "bulge arc must tessellate");
+        assert!(decode_legacy_rare("TCH_PATH_ARRAY", &build_pa(1), ps, DxfVersion::AC1015).is_none());
+
+        // TCH_WALL_PATCH AC1018 tag=0x05 with 4-vertex closed polygon + negative sel=1 guard.
+        let build_wp = |sel: u64| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_T8 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_u8(0x30);
+            w.push_bits(0x0008_1280, 32);
+            w.push_u8(0x50);
+            w.push_bits(4, 4);
+            let pts = [[0.0, 0.0], [1_300.0, 0.0], [1_300.0, 200.0], [0.0, 200.0]];
+            w.push_raw_double(pts[0][0]);
+            w.push_raw_double(pts[0][1]);
+            for p in &pts[1..] {
+                w.push_bits(sel, 2);
+                w.push_raw_double(p[0]);
+                w.push_raw_double(p[1]);
+            }
+            w.into_bytes()
+        };
+        let wp = decode_legacy_rare("TCH_WALL_PATCH", &build_wp(2), ps, DxfVersion::AC1018)
+            .expect("wall patch");
+        assert_eq!(wp.kind, TarchEntityKind::Wall);
+        assert_eq!(wp.points.len(), 4);
+        assert!(decode_legacy_rare("TCH_WALL_PATCH", &build_wp(1), ps, DxfVersion::AC1018).is_none());
+        assert!(decode_legacy_rare("TCH_WALL_PATCH", &build_wp(2), ps, DxfVersion::AC1021).is_none());
     }
 }

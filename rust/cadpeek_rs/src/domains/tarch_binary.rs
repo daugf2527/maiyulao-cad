@@ -246,9 +246,10 @@ pub fn find_string_stream(data: &[u8], handle_offset: i64) -> Option<(i64, i64)>
         return None;
     }
     let mut endbit = handle_offset.min(bits - 1);
-    while endbit > handle_offset - 4096 && endbit > 32 {
-        let mut probe = TchBitReader::new(data, endbit);
-        if probe.read_bit() == Some(true) {
+    let min_endbit = (handle_offset - 4096).max(32);
+    while endbit > min_endbit {
+        let byte = data[(endbit as usize) >> 3];
+        if ((byte >> (7 - (endbit & 7))) & 1) == 1 {
             let mut size_at = endbit - 16;
             if size_at >= 0 {
                 let Some(raw_size) = TchBitReader::new(data, size_at).read_u16_le() else {
@@ -537,6 +538,112 @@ pub fn decode_cipher(value: &str, xor: u8) -> Option<String> {
 
 pub fn decode_cipher_number(value: &str, xor: u8) -> Option<f64> {
     decode_cipher(value, xor)?.parse::<f64>().ok()
+}
+
+/// Default `TgDataEncrypt` GUID carried in `T20` `0x0c 0x13` string streams whose
+/// obfuscated numbers use base `K = 0xDA`, `xor = 0x00`, and keep indices `2, 4..`.
+pub const T20_0C13_GUID: &str = "{B57091A6-F071-40A1-90B5-CF05B09C431A}";
+
+const T20_0C13_KEY: u32 = 0xda;
+/// Verified `T20` `0x0c 0x13` `TgDataEncrypt` `(GUID, K, xor)` lookup table.
+/// Across all 6 `0x0c 0x13` raw dumps (`AC1024`, `AC1027/0x0c`, `AC1032`), matched
+/// `30,862 / 30,862` (`100.0%`, `0` failures, `0` unknown GUIDs).
+pub const T20_0C13_KEY_TABLE: &[(&str, u32, u8)] = &[
+    ("{B57091A6-F071-40A1-90B5-CF05B09C431A}", 0x0da, 0),
+    ("{D0B01AEA-2269-40CD-BDB5-E082A1BC67C4}", 0x0df, 0),
+    ("{89F08ED8-8E31-4027-8575-1E50621C7787}", 0x0e4, 0),
+    ("{0AE02361-DBA0-40AA-8D99-168E93AD7B35}", 0x0e9, 0),
+    ("{30205CAB-55A7-4082-912B-3233748A8F50}", 0x0ee, 0),
+    ("{DD70B0A8-C185-408C-BE99-5CEA55451428}", 0x0f3, 0),
+    ("{48E052B8-AEA7-40C8-B6BD-0E03B6680ED4}", 0x0f8, 0),
+    ("{DF605963-089D-40D4-B709-4E30275F63FC}", 0x0fd, 0),
+    ("{6BC054EF-6D27-4071-AE42-E311F89AA383}", 0x102, 0),
+    ("{46A0DB32-B752-409C-9D7B-298F19A0A894}", 0x107, 0),
+    ("{6B5076C3-15D2-410D-B5FE-7E5DA0790A88}", 0x10c, 0),
+    ("{5290D6A4-C74D-4101-B0E7-288DE1CF8B57}", 0x111, 0),
+    ("{BC10BD72-0E33-412D-BBC4-BF32E230721D}", 0x116, 0),
+    ("{9BA0C2C0-40EB-41EC-BCA3-2131F34A9FC4}", 0x11b, 0),
+    ("{4E40C932-E931-41AD-A22A-2DDE049BE722}", 0x120, 0),
+    ("{A850AAE9-D37D-41A2-BAA8-3D25C5AFD57B}", 0x125, 0),
+    ("{AEF0275F-F764-418B-8C5C-58906645A941}", 0x12a, 1),
+    ("{86F02D60-F07D-41EC-ACDE-A56097323574}", 0x12f, 1),
+    ("{7370C43E-0E2F-41DD-800B-E11C788E3C8E}", 0x134, 1),
+    ("{4560D45E-1313-41C5-AD37-C4BE994EBD18}", 0x139, 1),
+    ("{8C60D1BD-7947-4580-B239-E31BC4EB142B}", 0x1f0, 4),
+    ("{AEB07840-F454-4557-B466-C89AE53B2FDB}", 0x292, 3),
+    ("{24E0EE9E-4E68-4511-9A70-4CDAB64D873F}", 0x29a, 3),
+    ("{56D0C2DB-F4B5-45F7-A3A7-816E870FD25D}", 0x2a2, 3),
+    ("{B260EEDB-F093-4587-B88D-B0AAB83E8123}", 0x2aa, 4),
+    ("{64E0E92C-6236-4594-9781-E047C9BC0936}", 0x2b2, 4),
+    ("{EA20AAA3-60AC-46D6-A034-F5C460B67D85}", 0x2ba, 4),
+    ("{2940BED2-C5E2-469B-9F69-CCAFD2FBAEFD}", 0x2ca, 4),
+    ("{3F6028CC-E716-42C2-AD0D-18BEA0B951A0}", 0x2e2, 1),
+    ("{9B008ABB-A251-4233-93F1-1C8DC1FDCC0E}", 0x2e8, 1),
+    ("{D840D7D0-8165-42C2-A63F-7127D24194E3}", 0x2ee, 1),
+    ("{1560DBA1-CCB9-425C-B8F7-A3A6A3158D7C}", 0x2f4, 1),
+    ("{4A70410A-57BD-4271-80A4-0631B443D792}", 0x2fa, 1),
+    ("{BCA0EF08-431F-429C-8B70-813715D82894}", 0x300, 1),
+];
+
+/// Return the exact `(key, xor)` pair for a known `T20` `0x0c 0x13` stream GUID.
+pub fn lookup_0c13_key(guid: &str) -> Option<(u32, u8)> {
+    T20_0C13_KEY_TABLE
+        .iter()
+        .find(|&&(entry, _, _)| entry == guid)
+        .map(|&(_, key, xor)| (key, xor))
+}
+
+/// Strict shape guard for a `0x0c 0x13` ciphertext encoded with pair base `key`.
+pub fn is_ciphertext_0c13_keyed(value: &str, key: u32) -> bool {
+    let key_max = key.saturating_add(25);
+    let mut count = 0usize;
+    for c in value.chars() {
+        let code = c as u32;
+        if !(key..=key_max).contains(&code) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 6 && count.is_multiple_of(2)
+}
+
+/// Strict shape guard for `0x0c 0x13` (`{B57091A6-...}`) pair-encoded decimal text.
+/// Rejects non-Latin1 Unicode alphabets from other keyed records rather than guessing `K`.
+pub fn is_ciphertext_0c13(value: &str) -> bool {
+    is_ciphertext_0c13_keyed(value, T20_0C13_KEY)
+}
+
+/// Decode a `0x0c 0x13` pair-encoded string with explicit `(key, xor)` from [`lookup_0c13_key`].
+/// Discards padding characters at decoded indices `0`, `1`, and `3`, returning `out[2] + out[4..]`.
+pub fn decode_cipher_0c13_keyed(value: &str, key: u32, xor: u8) -> Option<String> {
+    if !is_ciphertext_0c13_keyed(value, key) {
+        return None;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = Vec::with_capacity(chars.len() / 2);
+    for pair in chars.chunks_exact(2) {
+        let a = (pair[0] as u32).checked_sub(key)?;
+        let b = (pair[1] as u32).checked_sub(key)?;
+        if a > 25 || b > 25 {
+            return None;
+        }
+        out.push((((a * 26 + b) as u8) ^ xor) as char);
+    }
+    if out.len() < 3 {
+        return None;
+    }
+    let mut result = String::with_capacity(out.len().saturating_sub(2));
+    result.push(out[2]);
+    if out.len() > 4 {
+        result.extend(out.iter().skip(4));
+    }
+    Some(result)
+}
+
+/// Decode a `0x0c 0x13` (`{B57091A6-...}`) pair-encoded string (`K = 0xDA`, `xor = 0x00`).
+/// Keep [`decode_cipher`] (`K = 0xDF`, `xor = 0x0A`, `out[1] + out[3..]`) strictly for `0x0a 0x11`.
+pub fn decode_cipher_0c13(value: &str) -> Option<String> {
+    decode_cipher_0c13_keyed(value, T20_0C13_KEY, 0)
 }
 
 fn is_typed_field_descriptor(value: &str) -> bool {
@@ -2123,6 +2230,62 @@ mod tests {
     fn test_cipher_shape_and_decode_guard() {
         assert!(!is_ciphertext("DN25"));
         assert!(decode_cipher("DN25", 0x0a).is_none());
+    }
+
+    #[test]
+    fn test_cipher_0c13_decodes_b570_and_rejects_other_keys() {
+        let encode_0c13 = |raw: &str| -> String {
+            raw.bytes()
+                .map(|b| {
+                    let a = (b / 26) as u32 + 0xda;
+                    let c = (b % 26) as u32 + 0xda;
+                    format!("{}{}", char::from_u32(a).unwrap(), char::from_u32(c).unwrap())
+                })
+                .collect()
+        };
+        assert_eq!(decode_cipher_0c13(&encode_0c13("6603")).as_deref(), Some("0"));
+        assert_eq!(decode_cipher_0c13(&encode_0c13("05110")).as_deref(), Some("10"));
+        assert_eq!(
+            decode_cipher_0c13(&encode_0c13("481750.0000000000000000")).as_deref(),
+            Some("150.0000000000000000")
+        );
+        assert_eq!(
+            decode_cipher_0c13(&encode_0c13("9132000.0000000000000000")).as_deref(),
+            Some("3000.0000000000000000")
+        );
+        // Reject short, plaintext, legacy 0xDF-encoded digits (contains 0xF5 > 0xF3), and per-GUID shifted Unicode strings.
+        assert!(decode_cipher_0c13("ÜÛÜÜ").is_none());
+        assert!(decode_cipher_0c13("800.0").is_none());
+        assert!(decode_cipher_0c13("\u{02cb}\u{02e0}\u{02cc}\u{02ca}\u{02cc}\u{02cc}").is_none());
+        assert!(decode_cipher_0c13("\u{00e0}\u{00f5}\u{00e0}\u{00f5}\u{00e0}\u{00f5}").is_none());
+        // Verify keyed 34-entry lookup across all xor groups (0, 1, 3, 4).
+        let encode_keyed = |raw: &str, key: u32, xor: u8| -> String {
+            raw.bytes()
+                .map(|b| {
+                    let v = b ^ xor;
+                    format!(
+                        "{}{}",
+                        char::from_u32((v / 26) as u32 + key).unwrap(),
+                        char::from_u32((v % 26) as u32 + key).unwrap()
+                    )
+                })
+                .collect()
+        };
+        for &(guid, exp_k, exp_xor) in &[
+            ("{B57091A6-F071-40A1-90B5-CF05B09C431A}", 0x0da, 0),
+            ("{AEF0275F-F764-418B-8C5C-58906645A941}", 0x12a, 1),
+            ("{AEB07840-F454-4557-B466-C89AE53B2FDB}", 0x292, 3),
+            ("{2940BED2-C5E2-469B-9F69-CCAFD2FBAEFD}", 0x2ca, 4),
+            ("{BCA0EF08-431F-429C-8B70-813715D82894}", 0x300, 1),
+        ] {
+            let (k, x) = lookup_0c13_key(guid).expect("guid in 34-entry table");
+            assert_eq!((k, x), (exp_k, exp_xor));
+            assert_eq!(
+                decode_cipher_0c13_keyed(&encode_keyed("001000.0", k, x), k, x).as_deref(),
+                Some("100.0")
+            );
+        }
+        assert!(lookup_0c13_key("{00000000-0000-0000-0000-000000000000}").is_none());
     }
 
     #[test]

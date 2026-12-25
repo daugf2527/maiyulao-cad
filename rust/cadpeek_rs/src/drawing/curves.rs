@@ -14,6 +14,8 @@ use acadrust::{
     EntityType, Vector2, Vector3,
 };
 use geo::{LineString, Polygon, Validation};
+use serde::Deserialize;
+use serde_json::Value;
 use std::f64::consts::TAU;
 
 pub(super) struct SplineSpec {
@@ -231,6 +233,8 @@ pub(super) fn spline(spec: SplineSpec) -> Result<EntityType, String> {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct HatchSpec {
     pub(super) points: Option<Vec<Point>>,
     pub(super) bulges: Option<Vec<f64>>,
@@ -340,6 +344,11 @@ fn build_boundary_edge(spec: HatchEdgeSpec) -> Result<BoundaryEdge, String> {
             }))
         }
     }
+}
+
+/// Whether [`hatch`] can build this boundary, written as the fields of a hatch entity.
+pub(crate) fn accepts_hatch_boundary(boundary: &Value) -> bool {
+    HatchSpec::deserialize(boundary).is_ok_and(|spec| hatch(spec).is_ok())
 }
 
 pub(super) fn hatch(spec: HatchSpec) -> Result<EntityType, String> {

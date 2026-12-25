@@ -11,12 +11,14 @@ mod dim_links;
 mod geometry;
 mod hatch_loop;
 mod document;
+mod draw_order;
 pub(crate) mod edit_lossy;
 mod entities;
 mod erase;
 mod evidence;
 mod expected;
 mod field_aliases;
+mod layout_space;
 mod layouts;
 mod parameters;
 mod path;
@@ -38,6 +40,8 @@ use serde_json::{json, Value};
 use std::{io::Read, path::Path};
 pub use suggestions::suggest_links;
 pub use dependencies::dependencies;
+pub(crate) use curves::accepts_hatch_boundary;
+pub(crate) use properties::accepts_hatch_gradient;
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::edit;
 
@@ -139,7 +143,8 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         &doc,
         |read| {
             validation::verify(&doc, read)?;
-            batch.new_hatches.verify(&doc, read).map_err(String::from)
+            batch.new_hatches.verify(&doc, read).map_err(String::from)?;
+            draw_order::verify(&doc, read, &batch)
         },
     )?;
     let ext_min = doc.header.model_space_extents_min;

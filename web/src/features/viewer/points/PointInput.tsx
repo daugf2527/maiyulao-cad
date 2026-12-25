@@ -1,5 +1,5 @@
-import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
-import type { Entity, Point, Shape, SnapGeometry } from '../../../../shared/types'
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
+import type { DimStyle, Entity, Point, Shape, SnapGeometry } from '../../../../shared/types'
 import { useI18n } from '../../../i18n/useI18n'
 import { angle, distance, isDistance, readPoint, straighten } from '../../../lib/points'
 import { edgeIndexOf } from '../../../lib/edgeIndex'
@@ -14,6 +14,7 @@ import { SnapMarker } from './SnapMarker'
 import { findSnap, type Snap } from './snap'
 import { Tag } from './Tag'
 import { polarGuide, track, type Guide } from './track'
+import { useRested } from './useRested'
 
 /** What the running command wants to know about points. */
 export type PointRequest = {
@@ -33,12 +34,16 @@ export type PointRequest = {
   changed?: { preview: (at: Point | null) => Edit | null; entities: Entity[] }
   /** The object that is being drawn, as it would be with one more point. */
   drawn?: { preview: (at: Point | null) => Shape[]; color: string; ruler: boolean; boxed: boolean }
+  /** The point is anywhere inside a closed area. Nothing pulls it away, and the area shows when the pointer rests. */
+  inside: boolean
   onPoint: (at: Point) => void
 }
 export type PointHandle = {
   /** Returns the place the crosshair jumps to, or null when it stays under the pointer. */
   move: (at: Point, reach: number, shift: boolean) => Point | null
   leave: () => void
+  /** Dragging over lines, for a command that takes many at once. */
+  drag?: { over: (at: Point, shift: boolean) => void; end: (shift: boolean, done: boolean) => void }
   click: (at: Point, reach: number, shift: boolean) => void
   /** Reads a typed distance or point. Returns false when it is neither. */
   type: (text: string) => boolean
@@ -50,6 +55,7 @@ type Props = PointRequest & {
   view: View
   hidden: ReadonlySet<string>
   units?: Units
+  dimStyles: DimStyle[]
   place: (p: Point) => Point
   /** The snap marker is in the way while the drawing itself moves. */
   dragging: boolean
@@ -59,7 +65,10 @@ type Hover = { at: Point; snap: Snap | null; guides: Guide[]; jumps: boolean }
 /** Resting on a snap point for this long remembers it for tracking, as in AutoCAD. */
 const REMEMBER_MS = 350
 const MAX_REMEMBERED = 7
+/** Finding an area takes a moment in a full drawing, so it waits until the pointer rests this long. */
+const AREA_MS = 60
 const NONE: Point[] = []
+const FREE: Pick<PointRequest, 'aids' | 'snap'> = { aids: new Set(), snap: [] }
 const same = (a: Point, b: Point) => a.x === b.x && a.y === b.y
 
 /**
@@ -67,7 +76,8 @@ const same = (a: Point, b: Point) => a.x === b.x && a.y === b.y
  * so only this small part is drawn again when the pointer moves.
  */
 export function PointInput(props: Props) {
-  const { ref, from, to, typed, aids, polarStep, snap, gone, changed, drawn, onPoint, sheet, view, hidden, units, place, dragging } = props
+  const { ref, from, to, typed, polarStep, gone, changed, drawn, inside, onPoint, sheet, view, hidden, units, dimStyles, place, dragging } = props
+  const { aids, snap } = inside ? FREE : props
   const { fmt } = useI18n()
   const [hover, setHover] = useState<Hover | null>(null)
   const [remembered, setRemembered] = useState(NONE)
@@ -135,6 +145,9 @@ export function PointInput(props: Props) {
   const pointer = hover && place(hover.at)
   const measuring = !changed && !drawn
   const edit = changed?.preview(hover?.at ?? null)
+  const at = useRested(hover?.at ?? null, inside ? AREA_MS : 0)
+  const draw = drawn?.preview
+  const shapes = useMemo(() => draw?.(at), [draw, at])
   const middle = measuring && from && end && { x: (place(from).x + place(end).x) / 2, y: (place(from).y + place(end).y) / 2 }
   const counted = start ?? hover?.guides[0]?.from
   return (
@@ -144,7 +157,7 @@ export function PointInput(props: Props) {
       )}
       <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
         <Guides guides={hover?.guides ?? []} remembered={remembered} place={place} />
-        {drawn && <NewShapes shapes={drawn.preview(hover?.at ?? null)} color={drawn.color} place={place} />}
+        {drawn && shapes && <NewShapes shapes={shapes} color={drawn.color} dimStyles={dimStyles} place={place} />}
         {from && (!drawn || drawn.ruler) && <Ruler from={place(from)} to={end && place(end)} dashed={drawn !== undefined} />}
         {middle && end && from && (
           <Tag x={middle.x} y={middle.y - 28} look="accent" centred>{fmt.length(distance(from, end), units)}</Tag>

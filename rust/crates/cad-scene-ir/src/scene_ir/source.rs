@@ -881,7 +881,11 @@ fn viewport_action(
             } else if e.hatch_paths.is_some() {
                 result["area_xy"] = json!(e.area * vp.scale * vp.scale);
                 result["length_scope"] = json!("projected_rings_may_include_cut_edges");
-                e.hatch_rings().map(|r| super::polyline_perimeter(r, true)).sum()
+                if e.etype == "REGION" {
+                    e.length * vp.scale
+                } else {
+                    e.hatch_rings().map(|r| super::polyline_perimeter(r, true)).sum()
+                }
             } else {
                 super::polyline_perimeter(&e.points, e.closed)
             };
@@ -1047,12 +1051,15 @@ pub fn run(
         Action::Measure if e.hatch_paths.is_some() => {
             result["scope"] = json!(if model { "whole_model_entity_drawing_units" }
                 else { "whole_paper_entity_paper_units" });
+            let (length, scope, reason) = super::region_area::source_length(e).unwrap_or_else(|| (
+                e.hatch_rings().map(|r| super::polyline_perimeter(r, true)).sum(),
+                "sampled_source_rings_before_clipping", "hatch_boundary_projection",
+            ));
             result["area_xy"] = json!(e.area);
-            result["length_xy"] = json!(e.hatch_rings()
-                .map(|r| super::polyline_perimeter(r, true)).sum::<f64>());
-            result["length_scope"] = json!("sampled_source_rings_before_clipping");
+            result["length_xy"] = json!(length);
+            result["length_scope"] = json!(scope);
             result["length_3d"] = Value::Null;
-            result["length_3d_unavailable_reason"] = json!("hatch_boundary_projection");
+            result["length_3d_unavailable_reason"] = json!(reason);
             result["error_bound"] = Value::Null;
         }
         Action::Measure => {
@@ -1352,8 +1359,9 @@ pub(super) fn clip_area<'a>(
                 bboxes: indices.iter().map(|&j| bounds[j]).collect(),
                 source_approx: indices
                     .iter()
-                    .map(|&j| contours[j].4 && contours[j].1.is_none())
+                    .map(|&j| contours[j].5.sampled || (contours[j].4 && contours[j].1.is_none()))
                     .collect(),
+                omitted_regions: Vec::new(),
                 degraded_reasons: Vec::new(),
                 empty_scene: false,
             };

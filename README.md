@@ -1,4 +1,4 @@
-<p align="center"><img src="./assets/logo-400.png" width="160" alt="Maiyulao CAD"></p>
+<p align="center"><img src="./web/src/assets/brand/logo.svg" width="160" alt="Maiyulao CAD"></p>
 
 # 🐟 Maiyulao CAD (卖鱼佬看图王)
 

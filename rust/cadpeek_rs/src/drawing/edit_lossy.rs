@@ -12,7 +12,7 @@ use super::{
     batch::{handle, Batch},
     closed_world, document,
     entities::{add_item, block_record, point, valid_name},
-    evidence, new_target, properties,
+    evidence, layout_space, new_target, properties,
     schema::{Block, LayerSpec, Shape},
     session::{self, parse_drawing_limits},
 };
@@ -23,7 +23,7 @@ use cad_scene_ir::geometry_core::leaf_entity_bbox_mat4;
 use cad_scene_ir::transform::Mat4;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 pub(crate) const DEFAULT_MAX_EDIT_OPS: usize = 10_000;
@@ -268,7 +268,7 @@ fn check_prewrite_protect(
         .filter(|s| !s.is_empty())
         .collect();
     let prot_handles = parse_protect_handles(protect)?;
-    for &h in batch.modified.iter().chain(&batch.deleted).chain(&batch.detach.objects) {
+    for &h in batch.modified.iter().chain(&batch.deleted).chain(&batch.detach.objects).chain(&batch.reordered) {
         if prot_handles.contains(&h) {
             return Err(CadError::invalid_args(format!(
                 "COACH_PROTECTED_GEOMETRY_MODIFIED: edit modifies protected handle {:X}",
@@ -356,22 +356,7 @@ fn verify_untouched_cow(
             )));
         }
     }
-    for block in original
-        .block_records
-        .iter()
-        .filter(|b| !b.is_model_space())
-    {
-        if added_blocks.contains(&block.name.to_lowercase()) {
-            continue;
-        }
-        if working.block_records.get(&block.name) != Some(block) {
-            return Err(CadError::lossy_write_refused(format!(
-                "unintended block edit at {}",
-                block.handle
-            )));
-        }
-    }
-    Ok(())
+    layout_space::verify_blocks(original, working, batch, added_blocks)
 }
 
 fn expand_extents_incremental(doc: &mut CadDocument, handles: &[Handle]) {
@@ -616,22 +601,14 @@ fn check_source_lossiness(
 
 fn update_working_extents(
     working: &mut CadDocument,
-    batch: &Batch,
+    touched: &BTreeMap<Handle, Vec<Handle>>,
     allow_lossy: bool,
 ) -> Result<(), CadError> {
+    layout_space::expand_extents(working, touched).map_err(CadError::invalid_args)?;
     if allow_lossy {
-        let touched: Vec<Handle> = batch
-            .modified
-            .iter()
-            .copied()
-            .chain(batch.created_handles())
-            .collect();
-        expand_extents_incremental(working, &touched);
-    } else if working
-        .block_records
-        .get("*Model_Space")
-        .is_some_and(|b| !b.entity_handles.is_empty())
-    {
+        let model = layout_space::model(working).and_then(|model| touched.get(&model));
+        expand_extents_incremental(working, model.map_or(&[], Vec::as_slice));
+    } else if layout_space::changes_model(working, touched) {
         let [x0, y0, x1, y1] =
             session::fast_model_extents(working).map_err(CadError::invalid_args)?;
         let min = &mut working.header.model_space_extents_min;
@@ -728,25 +705,16 @@ struct StageVerifyCtx<'a> {
 fn finish_closed_world(
     file: &str,
     tx: &writeback::WritebackTransaction<'_>,
-    source_model: &BTreeSet<Handle>,
-    staged_model: &BTreeSet<Handle>,
-    readback_modified: &BTreeSet<Handle>,
+    facts: Option<&closed_world::Staged>,
     expected_changes: Option<&closed_world::Resolved>,
 ) -> Result<Option<Value>, CadError> {
-    let Some(exp) = expected_changes else {
+    let Some((exp, facts)) = expected_changes.zip(facts) else {
         return Ok(None);
     };
     let staged_path = tx
         .staged_path()
         .ok_or_else(|| CadError::runtime("Writeback transaction missing staged file"))?;
-    Ok(Some(closed_world::compare(
-        file,
-        staged_path,
-        source_model,
-        staged_model,
-        readback_modified,
-        exp,
-    )?))
+    Ok(Some(closed_world::compare(file, staged_path, facts, exp)?))
 }
 
 struct EditOutcomeMeta<'a> {
@@ -759,6 +727,7 @@ struct EditOutcomeMeta<'a> {
     preflight: writeback::PreflightOutcome,
     readback_lossy_entities: usize,
     closed_world: Option<Value>,
+    scope: &'static str,
 }
 
 fn build_edit_response(
@@ -798,13 +767,7 @@ fn build_edit_response(
             "removed_count": removed_count,
             "sample_handles": sample_handles,
         },
-        "scope": if batch.changes.len() == batch.actions.len()
-            && batch.actions.iter().all(|op| op.legacy())
-        {
-            "model_insert_only"
-        } else {
-            "model_entities"
-        },
+        "scope": meta.scope,
         "associations_updated": batch.associations_updated,
         "executed": true,
     });
@@ -877,7 +840,8 @@ fn prepare_working_for_stage(
     if crate::cad_trace::is_enabled() {
         crate::cad_trace::emit("edit.protect_cow", json!({ "cow_verified": true }));
     }
-    update_working_extents(working, batch, args.allow_lossy)?;
+    let touched = layout_space::touched(original, working, batch);
+    update_working_extents(working, &touched, args.allow_lossy)?;
     let non_ascii = has_non_ascii_additions(working, batch);
     let preflight = writeback::prepare_document_for_write(
         working,
@@ -1096,12 +1060,9 @@ pub(crate) fn edit_extended_with_cached(
         .as_ref()
         .map(|e| e.resolve(&batch))
         .transpose()?;
-    let source_model: BTreeSet<Handle> = match expected_changes {
-        Some(_) => closed_world::model_handles(original)?,
-        None => BTreeSet::new(),
-    };
-    let mut staged_model = BTreeSet::new();
-    let mut readback_modified = BTreeSet::new();
+    let mut facts = expected_changes
+        .as_ref()
+        .map(|_| closed_world::Staged::before(original, &working, &batch));
     let mut impact = Value::Null;
     let mut tx =
         writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
@@ -1129,22 +1090,16 @@ pub(crate) fn edit_extended_with_cached(
             impact = verified;
             if let Some(exp) = &mut expected_changes {
                 exp.observe(original, read, &batch)?;
-                readback_modified = modified;
-                staged_model = closed_world::model_handles(read)?;
+            }
+            if let Some(facts) = &mut facts {
+                facts.read(read, modified);
             }
             Ok(())
         },
     )?;
     let readback_lossy_entities = vctx.readback_lossy_entities.get();
     drop(vctx);
-    let closed_world = finish_closed_world(
-        file,
-        &tx,
-        &source_model,
-        &staged_model,
-        &readback_modified,
-        expected_changes.as_ref(),
-    )?;
+    let closed_world = finish_closed_world(file, &tx, facts.as_ref(), expected_changes.as_ref())?;
     let output_version = refs.finish(tx, original, target, req.dry_run)?;
     emit_edit_commit_trace(EditTraceMeta {
         out,
@@ -1156,6 +1111,8 @@ pub(crate) fn edit_extended_with_cached(
         changes_count: batch.changes.len(),
         total_us: t_edit.elapsed().as_micros() as u64,
     });
+    let scope =
+        layout_space::scope(&working, &batch, &layout_space::touched(original, &working, &batch));
     let mut response = build_edit_response(
         &req,
         &working,
@@ -1171,6 +1128,7 @@ pub(crate) fn edit_extended_with_cached(
             preflight,
             readback_lossy_entities,
             closed_world,
+            scope,
         },
     );
     refs.report(&mut response);
@@ -1258,6 +1216,31 @@ mod tests {
             .unwrap();
         let doc = acadrust::DxfReader::from_file(&out).unwrap().read().unwrap();
         assert_eq!(doc.dim_styles.get("Plan").unwrap().dimtxt, 2.5);
+    }
+
+    #[test]
+    fn edit_extended_changes_the_draw_order_except_of_protected_objects() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("base.dxf");
+        let line = json!({ "type": "line", "layer": "0", "from": [0, 0], "to": [100, 0] });
+        let created = crate::drawing::create(
+            &json!({ "units": "mm", "entities": [line, line] }),
+            &src.to_string_lossy(),
+        )
+        .unwrap();
+        let last = created["entities"][1]["handle_hex"].as_str().unwrap();
+        let req = json!({
+            "snapshot_version": created["snapshot_version"],
+            "operations": [{ "op": "draw_order", "handles": [last], "to": "back" }],
+        });
+        let edit = |name: &str, protect: &ProtectSpec| {
+            let out = td.path().join(name);
+            edit_extended(&src.to_string_lossy(), &req, &out.to_string_lossy(), protect)
+        };
+        let protect = ProtectSpec { layers: Vec::new(), handles: vec![last.to_owned()] };
+        let err = edit("protected.dxf", &protect).unwrap_err();
+        assert!(err.contains("COACH_PROTECTED_GEOMETRY_MODIFIED"), "{err}");
+        edit("ordered.dxf", &ProtectSpec::default()).unwrap();
     }
 
     #[test]

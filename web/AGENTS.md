@@ -6,7 +6,13 @@ These rules cover `web/` only. The rules in the repository's main `AGENTS.md` st
 
 A local page that shows what the `maiyulao-cad` CLI knows about a drawing. The CLI does all the CAD work. The page never parses a DWG or DXF itself, and files never leave the computer.
 
-There is one exception. No CLI command tells an object's own colour, line type and line weight, the line types in a drawing, or whether it shows line weights. `server/drawing/dxfProperties.ts` reads only these, and the codes inside a text, from the DXF copy that the CLI writes. Do not read anything else there. Remove it when `query` can answer this ([#452](https://github.com/daugf2527/maiyulao-cad/issues/452)).
+There is one exception, because no CLI command tells these things. `server/drawing/dxfProperties.ts` reads them from the DXF copy that the CLI writes:
+
+- an object's own colour, line type and line weight, and the codes inside a text
+- the texts that belong to a block
+- the line types and dimension styles in a drawing, and whether it shows line weights
+
+Do not read anything else there. Remove it when `query` can answer this ([#452](https://github.com/daugf2527/maiyulao-cad/issues/452)).
 
 ## Performance first
 
@@ -51,13 +57,13 @@ To add a language, copy `en.ts`, translate it, and add it to `src/i18n/languages
 | `server/` | The helper: it runs the CLI and answers `/api`. `routes/` only reads the request and calls the other folders. `editing/` makes every change to a drawing |
 | `src/features/<name>/` | One folder for each feature, with its parts, hooks and tests |
 | `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `points/`, `selection/`, `notes/` |
-| `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts`. The steps of a drawing command are in `draft.ts`, and those of a command that changes objects are in `changes/`, written as the questions it asks. Its button is one line in `src/features/viewer/tools.ts` |
-| `src/features/properties/` | The layer, colour, line type, line weight and text of the selected objects |
+| `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts`. The first drawing commands are in `draft.ts`. Every other command is written as the questions it asks: those that change objects in `changes/`, and those that draw in `objects/`. Write new ones that way. Its button is one line in `src/features/viewer/tools.ts` |
+| `src/features/properties/` | The layer, colour, line type, line weight and texts of the selected objects, and the same for new objects |
 | `src/features/edit/` | Versions, undo, and changes that are on their way to the CLI |
 | `src/features/workspace/` | Joins the viewer and the panels. The only feature that may import other features |
 | `src/i18n/` | All text on the page, one file for each language |
 | `src/ui/` | Small parts with no CAD knowledge, used by two or more features |
-| `src/lib/` | Code without React parts that several features use: API, queries, formatting, types. `edges.ts` and `curves.ts` have the maths for lines and arcs |
+| `src/lib/` | Code without React parts that several features use: API, queries, formatting, types. `edges.ts` and `curves.ts` have the maths for lines and arcs, `region.ts` finds the closed area around a point, and `dimensions.ts` places a dimension |
 | `src/assets/brand/` | The original logo, the name in each language, and the loading animation. Do not redraw them |
 
 Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.

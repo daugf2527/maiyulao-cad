@@ -484,7 +484,7 @@ impl<'a> QueryPage<'a> {
             )?
             .total
         };
-        let reasons = query_input_reasons(scene);
+        let reasons = if instances { scene.placement_reasons() } else { query_input_reasons(scene) };
         let (group_by, group_rows) = match group {
             Some(field) => {
                 let buckets = groups

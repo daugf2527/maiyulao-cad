@@ -68,6 +68,7 @@ pub(in crate::drawing) fn reconcile_and_propagate(
     plan.dimensions.propagate(original, working, batch)?;
     propagate_hatches(original, working, batch, plan.hatches)?;
     check_references(original, batch)?;
+    batch.record_geometry_kept(original);
     super::created::reconcile(original, working, batch)
 }
 

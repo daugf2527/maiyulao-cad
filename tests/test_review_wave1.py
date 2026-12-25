@@ -118,6 +118,7 @@ def test_serde_json_preserve_order_declared_explicitly():
     for rel in [
         "rust/cadpeek_rs/Cargo.toml",
         "rust/crates/cad-enablers/Cargo.toml",
+        "rust/crates/cad-json-projection/Cargo.toml",
         "rust/crates/cad-plugin-api/Cargo.toml",
         "rust/crates/cad-sidecar/Cargo.toml",
         "rust/crates/cad-standards/Cargo.toml",

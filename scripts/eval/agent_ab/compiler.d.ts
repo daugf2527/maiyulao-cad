@@ -124,7 +124,7 @@ declare namespace cad {
     bbox: [number, number, number, number] | null; bbox_unavailable_reason: string | null;
     visible_entity_count: number; hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>;
     raw_top_level_entity_count: number; raw_top_level_hidden_count: number;
-    layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
+    layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; rgb?: [number, number, number]; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
     blocks: Array<{ name: string; count: number }>; frame_count: number;
   }
   interface RawEntityInfo {
@@ -196,7 +196,7 @@ declare namespace cad {
     spline(points: PtLike[], opts?: { mode?: "fit" | "control"; degree?: number; knots?: number[]; weights?: number[]; startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
     splineFit(fitPoints: PtLike[], opts?: { startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; layer?: string; color?: number; linetype?: string }): this;
     splineControl(controlPoints: PtLike[], opts?: { degree?: number; knots?: number[]; weights?: number[]; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
-    hatch(boundary: Pt[] | Path | EntityRef | { refs: Array<EntityRef | string>; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string> } | { points: Pt[]; bulges?: number[]; holes?: Pt[][]; hole_bulges?: number[][] } | { edges: object[]; hole_edges?: object[][] } | BooleanPolygon | BooleanPolygonsResult | OffsetPolygonResult, opts?: { associative?: boolean; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string>; holes?: Pt[][]; bulges?: number[]; hole_bulges?: number[][]; holeBulges?: number[][]; hole_edges?: object[][]; holeEdges?: object[][]; pattern?: string; scale?: number; pattern_scale?: number; angleDeg?: number; pattern_angle?: number; origin?: Pt; style?: "normal" | "outer" | "ignore"; double?: boolean; customLines?: object[]; pattern_lines?: object[]; gradient?: { name: string; angle_deg?: number; shift?: number; colors: Array<{ pos: number; aci: number }> }; layer?: string; color?: number }): this;
+    hatch(boundary: Pt[] | Path | EntityRef | { refs: Array<EntityRef | string>; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string> } | { points: Pt[]; bulges?: number[]; holes?: Pt[][]; hole_bulges?: number[][] } | { edges: object[]; hole_edges?: object[][] } | BooleanPolygon | BooleanPolygonsResult | OffsetPolygonResult, opts?: { associative?: boolean; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string>; holes?: Pt[][]; bulges?: number[]; hole_bulges?: number[][]; holeBulges?: number[][]; hole_edges?: object[][]; holeEdges?: object[][]; pattern?: string; scale?: number; pattern_scale?: number; angleDeg?: number; pattern_angle?: number; origin?: Pt; style?: "normal" | "outer" | "ignore"; double?: boolean; customLines?: object[]; pattern_lines?: object[]; gradient?: { name: string; angle_deg?: number; shift?: number; colors: Array<{ pos: number; aci: number } | { pos: number; rgb: [number, number, number] }> }; layer?: string; color?: number }): this;
     stroke(path: Path, opts?: { layer?: string; color?: number; linetype?: string; lineweight?: number | string }): this;
     rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
     centeredRect(cx: number, cy: number, w: number, h: number, opts?: Opts): this;
@@ -255,6 +255,7 @@ declare namespace cad {
   class EditTransaction {
     layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
+    /** `layout` in the spec names an existing sheet. Without it the object goes to Model. */
     add(entitySpec: object): this;
     line(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): this;
@@ -427,6 +428,7 @@ declare namespace cad {
   /** Pass a directory path to run multi-sheet index, title-block & callout reference consistency audit. */
   function audit(fileOrProjectDir: string, opts?: Opts): Result;
   function diff(a: string, b: string, opts?: Opts): Result;
+  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a source_ref) draws that item alone into a PNG. */
   function render(path: string, out: string, opts?: Opts): Result;
   function schema(verb?: string): Result;
   function create(spec: object, out: string, opts?: Opts): Result;

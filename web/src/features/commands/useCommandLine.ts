@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useState } from 'react'
-import { osFrom } from '../../lib/platform'
-import { findCommand, isOther, suggest, type CommandId } from '../../lib/commands'
-import type { Aid } from '../../lib/types'
+import { osFrom } from '../../lib/platform.ts'
+import { findCommand, isOther, suggest, type CommandId } from '../../lib/commands.ts'
+import type { Aid } from '../../lib/types.ts'
 
 type Options = {
   /** True while a command waits for something. What is typed is then an answer, not a new command. */

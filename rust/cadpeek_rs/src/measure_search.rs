@@ -349,8 +349,7 @@ fn resolve_length_units(
 
     // Read already-normalized drawing text, not just text on the measured layers.
     // An attached document's note does not describe the host's insertion units.
-    let texts = scene.text_rtree.iter().filter_map(|row| {
-        let ent = &scene.entities[row.data];
+    let texts = scene.entities.iter().filter_map(|ent| {
         if ent.source_document_id == 0 && (include_occluded || !ent.occluded_by_wipeout) {
             ent.text.as_deref()
         } else {

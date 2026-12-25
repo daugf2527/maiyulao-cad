@@ -12,12 +12,66 @@ use acadrust::{
     CadDocument, Color, EntityType, Text, Vector2,
 };
 use serde::Deserialize;
+use serde_json::Value;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 pub(super) enum Weight {
     Hundredths(i16),
     Millimeters(String),
+}
+
+const WEIGHT_EXPECTED: &str =
+    "a lineweight as an integer in hundredths of mm (50) or a string in mm (\"0.50mm\")";
+
+impl<'de> Deserialize<'de> for Weight {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WeightVisitor;
+
+        impl serde::de::Visitor<'_> for WeightVisitor {
+            type Value = Weight;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(WEIGHT_EXPECTED)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Weight, E> {
+                i16::try_from(v).map(Weight::Hundredths).map_err(|_| {
+                    E::custom(format!(
+                        "lineweight {v} is out of range; expected {WEIGHT_EXPECTED}"
+                    ))
+                })
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Weight, E> {
+                i64::try_from(v)
+                    .map_err(|_| {
+                        E::custom(format!(
+                            "lineweight {v} is out of range; expected {WEIGHT_EXPECTED}"
+                        ))
+                    })
+                    .and_then(|v| self.visit_i64(v))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Weight, E> {
+                if v.is_finite()
+                    && v.fract() == 0.0
+                    && v >= f64::from(i16::MIN)
+                    && v <= f64::from(i16::MAX)
+                {
+                    return Ok(Weight::Hundredths(v as i16));
+                }
+                Err(E::custom(format!(
+                    "lineweight {v} is not a whole number of hundredths of mm; pass {} or \"{v}mm\"",
+                    (v * 100.0).round()
+                )))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Weight, E> {
+                Ok(Weight::Millimeters(v.to_owned()))
+            }
+        }
+
+        deserializer.deserialize_any(WeightVisitor)
+    }
 }
 
 impl Weight {
@@ -193,6 +247,7 @@ pub(super) fn justify(t: &mut Text, j: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default)]
 pub(super) struct HatchStyleOpts<'a> {
     pub(super) name: Option<&'a str>,
     pub(super) scale: Option<f64>,
@@ -202,6 +257,14 @@ pub(super) struct HatchStyleOpts<'a> {
     pub(super) double: Option<bool>,
     pub(super) custom_lines: Option<&'a [HatchLineSpec]>,
     pub(super) gradient: Option<&'a HatchGradientSpec>,
+}
+
+/// Whether [`pattern`] can draw this gradient, written as the `gradient` of a hatch entity.
+pub(crate) fn accepts_hatch_gradient(name: &str, gradient: &Value) -> bool {
+    HatchGradientSpec::deserialize(gradient).is_ok_and(|spec| {
+        let opts = HatchStyleOpts { name: Some(name), gradient: Some(&spec), ..Default::default() };
+        pattern(&mut Hatch::solid(), 0, opts).is_ok()
+    })
 }
 
 pub(super) fn pattern(
@@ -235,10 +298,15 @@ pub(super) fn pattern(
         gp.shift = grad.shift;
         gp.is_single_color = grad.colors.len() == 1;
         for entry in &grad.colors {
-            if !entry.pos.is_finite() || !(0.0..=1.0).contains(&entry.pos) || entry.aci == 0 {
-                return Err("gradient color entry requires 0..1 pos and ACI 1..255".into());
+            let color = match (entry.aci, entry.rgb) {
+                (Some(aci @ 1..), None) => Color::from_index(aci.into()),
+                (None, Some([r, g, b])) => Color::from_rgb(r, g, b),
+                _ => return Err("gradient color entry requires either aci 1..255 or rgb [r, g, b]".into()),
+            };
+            if !entry.pos.is_finite() || !(0.0..=1.0).contains(&entry.pos) {
+                return Err("gradient color entry requires 0..1 pos".into());
             }
-            gp.add_color(entry.pos, Color::from_index(entry.aci.into()));
+            gp.add_color(entry.pos, color);
         }
         h.is_solid = true;
         h.gradient_color = gp;
@@ -295,4 +363,38 @@ pub(super) fn pattern(
         return Err("invalid hatch pattern origin".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::Weight;
+    use acadrust::types::LineWeight;
+
+    fn parse(v: serde_json::Value) -> Result<LineWeight, String> {
+        serde_json::from_value::<Weight>(v)
+            .map_err(|e| e.to_string())?
+            .native()
+    }
+
+    #[test]
+    fn lineweight_accepts_hundredths_and_millimetres() {
+        assert_eq!(parse(serde_json::json!(50)), Ok(LineWeight::Value(50)));
+        assert_eq!(parse(serde_json::json!(50.0)), Ok(LineWeight::Value(50)));
+        assert_eq!(parse(serde_json::json!("0.5mm")), Ok(LineWeight::Value(50)));
+    }
+
+    #[test]
+    fn lineweight_in_millimetres_as_a_number_says_what_to_pass() {
+        let err = parse(serde_json::json!(0.5)).unwrap_err();
+        assert!(err.contains("pass 50 or \"0.5mm\""), "{err}");
+        assert!(!err.contains("untagged"), "{err}");
+    }
+
+    #[test]
+    fn lineweight_of_another_type_names_the_accepted_forms() {
+        let err = parse(serde_json::json!(true)).unwrap_err();
+        assert!(err.contains("hundredths of mm (50)"), "{err}");
+        let err = parse(serde_json::json!(70000)).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+    }
 }

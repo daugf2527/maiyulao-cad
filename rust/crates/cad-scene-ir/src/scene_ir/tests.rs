@@ -40,7 +40,7 @@ fn gap_projection_preserves_endpoints_and_degenerate_segments() {
     assert_eq!(project((-2., 0.), (1e16, 0.), (1., 0.)), (1., 0.));
 }
 
-fn add_xclip_to_insert(
+pub(super) fn add_xclip_to_insert(
     doc: &mut CadDocument,
     ins_handle: Handle,
     pts: Vec<Vector2>,
@@ -1038,6 +1038,36 @@ fn test_xclip_child_pruning_cycle_guard_minsert_cap_and_lru_cache() {
 }
 
 #[test]
+fn the_text_index_is_built_on_the_first_lookup_and_already_counted_in_the_cache_size() {
+    let mut doc = CadDocument::new();
+    for (value, x) in [("A", 1.0), ("  ", 2.0), ("B", 3.0), ("B", 3.0)] {
+        let mut text = Text::default();
+        text.value = value.to_string();
+        text.insertion_point = Vector3::new(x, 5.0, 0.0);
+        doc.add_entity(EntityType::Text(text)).unwrap();
+    }
+    doc.add_entity(EntityType::Line(acadrust::entities::Line::from_coords(0., 0., 0., 9., 0., 0.))).unwrap();
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert!(scene.text_rtree.get().is_none());
+    let size = estimate_scene_bytes(&scene);
+
+    let mut rows: Vec<_> = scene.text_rtree().iter().map(|row| (row.data, *row.geom())).collect();
+    rows.sort_unstable_by_key(|row| row.0);
+    let expected: Vec<_> = scene.entities.iter().enumerate()
+        .filter(|(_, e)| e.text.as_deref().is_some_and(|text| !text.trim().is_empty()))
+        .map(|(i, e)| (i, [(e.bbox[0] + e.bbox[2]) * 0.5, (e.bbox[1] + e.bbox[3]) * 0.5]))
+        .collect();
+    assert_eq!(expected.len(), 3);
+    assert_eq!(rows, expected);
+    assert!(std::ptr::eq(scene.text_rtree(), scene.text_rtree()));
+
+    assert_eq!(estimate_scene_bytes(&scene), size);
+    let first = scene.entities.iter_mut().find(|e| e.text.as_deref() == Some("A")).unwrap();
+    first.text = Some(" ".into());
+    assert_eq!(estimate_scene_bytes(&scene), size - 64);
+}
+
+#[test]
 fn scene_cache_mru_survives_capacity_eviction() {
     // Other parallel tests deliberately evict the global cache on budget pressure.
     // Keep the real loader and cache, but give the capacity test its own process.
@@ -2000,7 +2030,7 @@ fn local_contours_move_buffers_and_reuse_nesting_for_clips() {
         .collect();
     let point_ptr = points.as_ptr();
     let segment_ptr = segments.as_ptr();
-    let input: AreaContour = (points, None, None, Some(segments), false);
+    let input: AreaContour = (points, None, None, Some(segments), false, Default::default());
     let nodes = deduplicate_area_contours_local(std::iter::once(input), 1e-6, 1e-12, |_, _| {}, None);
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].pts.as_ptr(), point_ptr);
@@ -2018,8 +2048,9 @@ fn local_contours_move_buffers_and_reuse_nesting_for_clips() {
     let prepared = PreparedModelRegionContours {
         bboxes: rings.iter().map(|p| bbox_from_points(p).unwrap()).collect(),
         source_approx: vec![false; rings.len()],
-        contours: rings.into_iter().map(|p| (p, None, None, None, false)).collect(),
+        contours: rings.into_iter().map(|p| (p, None, None, None, false, Default::default())).collect(),
         degraded_reasons: Vec::new(),
+        omitted_regions: Vec::new(),
         empty_scene: false,
     };
     for (clip, net, gross) in [

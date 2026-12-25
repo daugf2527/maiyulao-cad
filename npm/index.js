@@ -149,7 +149,13 @@ function getBinaryPath(env = process.env) {
     "release",
     binName
   );
-  if (isExecutableFile(localDev) && !isWrapperCandidate(localDev)) return localDev;
+  if (
+    getEnvironmentValue(env, "MAIYULAO_CAD_USE_LOCAL_DEV") === "1" &&
+    isExecutableFile(localDev) &&
+    !isWrapperCandidate(localDev)
+  ) {
+    return localDev;
+  }
 
   const envPath = getEnvironmentValue(env, "PATH");
   const rawPath = (envPath === undefined ? process.env.PATH : envPath) || "";
@@ -161,6 +167,8 @@ function getBinaryPath(env = process.env) {
       return fs.realpathSync(candidate);
     }
   }
+
+  if (isExecutableFile(localDev) && !isWrapperCandidate(localDev)) return localDev;
 
   throw Object.assign(
     new Error(

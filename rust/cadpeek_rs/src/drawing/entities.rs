@@ -344,7 +344,8 @@ pub(super) fn add_item(
             invisible,
             style,
         } => {
-            if owner.is_none() || !valid_name(&tag) || tag.contains(char::is_whitespace) {
+            let in_block = owner.is_some_and(|h| !super::layout_space::is_layout(doc, h));
+            if !in_block || !valid_name(&tag) || tag.contains(char::is_whitespace) {
                 return Err("attdef requires a block and a nonempty tag without spaces".into());
             }
             let prompt = prompt.unwrap_or_else(|| tag.clone());

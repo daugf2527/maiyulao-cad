@@ -1,16 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { Edge, Entity, SnapGeometry, Vec } from '../../../../shared/types.ts'
-import { curveFinder } from '../../../lib/curves.ts'
+import type { Edge } from '../../../../shared/types.ts'
 import { isArc, pointAt } from '../../../lib/edges.ts'
 import { bulgeArc } from '../../../lib/shapes.ts'
-import type { ChangeTool } from '../../../lib/types.ts'
-import { optionFor } from '../options.ts'
-import { FIRST_SETTINGS, fits, run, type Answer, type Context } from './script.ts'
-import { SCRIPTS } from './scripts.ts'
+import { fits } from './script.ts'
+import { commandOn } from './testing.ts'
 
 /** The same shapes as were tried with the CLI itself, so the answers here are known to work there. */
-const OBJECTS: Record<string, [etype: string, closed: boolean, edges: Edge[], layer?: number]> = {
+const { command } = commandOn({
   H: ['LINE', false, [{ a: [0, 0], b: [100, 0] }]],
   V1: ['LINE', false, [{ a: [30, -20], b: [30, 20] }]],
   V2: ['LINE', false, [{ a: [60, -20], b: [60, 0] }]],
@@ -26,46 +23,7 @@ const OBJECTS: Record<string, [etype: string, closed: boolean, edges: Edge[], la
   J2: ['LINE', false, [{ a: [80, 250], b: [50, 200] }]],
   PL: ['LINE', false, [{ a: [0, -50], b: [100, -50] }]],
   D: ['LINE', false, [{ a: [400, 0], b: [400, 50] }], 1],
-}
-const names = Object.keys(OBJECTS)
-const geometry: SnapGeometry = {
-  layers: ['Walls', 'Doors'],
-  objects: names.map((handle_hex) => ({ handle_hex, etype: OBJECTS[handle_hex]![0], closed: OBJECTS[handle_hex]![1] })),
-  edges: names.flatMap((name, owner) => OBJECTS[name]![2].map((edge) => ({ ...edge, owner, layer: OBJECTS[name]![3] ?? 0 }))),
-  ends: [],
-}
-const finder = curveFinder(geometry, { hidden: new Set(), gone: new Set() })
-const entity = (name: string): Entity => {
-  const [etype, closed, edges] = OBJECTS[name]!
-  const points = [pointAt(edges[0]!, 0), pointAt(edges.at(-1)!, 1)].map(({ x, y }): Vec => [x, y])
-  const bbox: Entity['bbox'] = [Math.min(points[0]![0], points[1]![0]), Math.min(points[0]![1], points[1]![1]), Math.max(points[0]![0], points[1]![0]), Math.max(points[0]![1], points[1]![1])]
-  return { handle_hex: name, etype, layer: 'Walls', bbox, text: null, length: 0, area: 0, parts: [{ etype, layer: 'Walls', bbox, points, closed }] }
-}
-
-/** Answers a command: a point, a number, the letters of an option, or a click on an object. */
-type Input = [number, number] | number | string | { on: [number, number]; shift?: boolean }
-function command(tool: ChangeTool, inputs: Input[], selected: string[] = [], settings = FIRST_SETTINGS) {
-  const context: Context = { selection: selected.map(entity), finder }
-  const answers: Answer[] = []
-  for (const input of inputs) {
-    const { question } = run(SCRIPTS[tool], answers, context, settings)
-    assert.ok(question, `${tool} asks nothing more before ${JSON.stringify(input)}`)
-    let answer: Answer
-    if (typeof input === 'number') answer = { kind: 'number', value: input }
-    else if (input === '') answer = question.offer!
-    else if (typeof input === 'string') answer = { kind: 'option', id: optionFor(question.options ?? [], input)! }
-    else if (Array.isArray(input)) answer = { kind: 'point', at: { x: input[0], y: input[1] } }
-    else {
-      const at = { x: input.on[0], y: input.on[1] }
-      const curve = finder.curveAt(at, 2)
-      assert.ok(curve && curve !== 'changing', `nothing at ${input.on.join()}`)
-      answer = { kind: 'pick', pick: { curve, at, shift: input.shift ?? false } }
-    }
-    assert.ok(fits(question, answer), `${tool}: ${JSON.stringify(input)} does not fit ${question.prompt}`)
-    answers.push(answer)
-  }
-  return { ...run(SCRIPTS[tool], answers, context, settings), answers }
-}
+})
 function change(...args: Parameters<typeof command>) {
   const { ending } = command(...args)
   assert.ok(ending && 'edit' in ending, JSON.stringify(ending))
@@ -126,17 +84,19 @@ test('ARRAY in rows and columns, and around a point', () => {
 
 test('TRIM takes the piece between the two nearest crossings', () => {
   const middle = change('trim', [{ on: [45, 0] }])
-  assert.deepEqual(middle.action, { op: 'trim', against: ['V1', 'V2'], pick: [45, 0] })
+  assert.deepEqual(middle.action, { op: 'cuts', cuts: [{ op: 'break', handle_hex: 'H', at: [30, 0], to: [60, 0] }] })
   near(ends(middle.sketch!.gone[0]!), [30, 0, 60, 0])
   const last = change('trim', [{ on: [80, 0] }])
-  assert.deepEqual(last.action, { op: 'trim', against: ['V2'], pick: [80, 0] })
+  const [end] = last.action.op === 'cuts' ? last.action.cuts : []
+  assert.ok(end?.op === 'trim')
+  assert.deepEqual([end.handle_hex, end.pick, end.across.map(([x]) => x)], ['H', [80, 0], [60, 60]])
   near(ends(last.sketch!.gone[0]!), [60, 0, 100, 0])
   const [top] = change('trim', [{ on: [150, 20] }]).sketch!.gone
   near(ends(top!), [150 + Math.sqrt(375), 5, 150 - Math.sqrt(375), 5])
   // Across the start of the circle.
   assert.equal(change('trim', [{ on: [150, -20] }]).sketch!.gone.length, 2)
   // Nothing crosses it, so all of it goes.
-  assert.deepEqual(change('trim', [{ on: [50, -50] }]).action, { op: 'delete' })
+  assert.deepEqual(change('trim', [{ on: [50, -50] }]).action, { op: 'cuts', cuts: [{ op: 'delete', handle_hex: 'PL' }] })
 })
 
 test('EXTEND goes to the first thing in the way, and Shift swaps it with TRIM', () => {

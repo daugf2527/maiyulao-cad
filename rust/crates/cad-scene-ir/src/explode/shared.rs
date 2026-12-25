@@ -4,7 +4,7 @@ use super::expand_checked;
 use acadrust::{CadDocument, EntityType};
 use cad_kernel::request_ctx::ScopedThreadSlot;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Result of [`expand_checked`].
 #[derive(Default)]
@@ -13,16 +13,23 @@ pub struct Expansion {
     pub complete: bool,
     /// SAT record number of each item, empty when the items do not come from solid edges.
     pub records: Vec<usize>,
+    /// Faces of a planar REGION, empty for every other entity.
+    pub faces: Vec<super::RegionFace>,
+    /// Whether the area solver reads the rings of [`Self::faces`] the way the area rows do.
+    /// Holds for every placement, so the first one decides it.
+    pub(crate) rings_verified: OnceLock<bool>,
 }
 
 impl Expansion {
     fn compute(e: &EntityType) -> Arc<Self> {
-        let (items, complete, records) = expand_checked(None, e);
-        Arc::new(Self { items, complete, records })
+        Arc::new(expand_checked(None, e))
     }
 
-    fn estimated_bytes(&self) -> usize {
-        self.items.iter().fold(128, |sum: usize, item| {
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let rings = self.faces.iter().flat_map(|face| &face.rings);
+        let faces = std::mem::size_of_val(self.faces.as_slice())
+            + rings.map(|r| std::mem::size_of_val(r) + std::mem::size_of_val(r.as_slice())).sum::<usize>();
+        self.items.iter().fold(128 + faces, |sum: usize, item| {
             let points = match item {
                 EntityType::Polyline3D(p) => std::mem::size_of_val(p.vertices.as_slice()),
                 EntityType::Spline(s) => std::mem::size_of_val(s.control_points.as_slice())

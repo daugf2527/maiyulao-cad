@@ -34,6 +34,7 @@ pub mod tarch_legacy_tail;
 pub mod tarch_legacy_text;
 pub mod tarch_space;
 pub mod tarch_tch;
+pub(crate) mod text_lex;
 pub mod titleblock;
 
 /// Build the deterministic default [`cad_plugin_api::AnalyzerRegistry`] with all 3 built-in

@@ -19,13 +19,14 @@ use crate::scene_ir::spatial::Representation;
 use crate::scene_ir::NormalizedScene;
 use crate::{collect_layouts, compute_smart_bbox_rs};
 use acadrust::CadDocument;
-use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+mod lex;
 
 // ============================================================================
 // 1. Exact GB/T 1800 / ISO 286-1:2010 Tolerance Band Solver
@@ -368,41 +369,16 @@ pub fn solve_iso286_zone(nominal_mm: f64, zone: &str) -> Option<Iso286ZoneResult
 
 /// Parse all ISO 286 fits alongside their byte spans `(start, end)` in `text`.
 fn parse_all_iso286_fits_with_spans(text: &str) -> Vec<(Iso286FitResult, (usize, usize))> {
-    static FIT_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = FIT_RE
-        .get_or_init(|| {
-            Regex::new(
-                r"(?x)
-                (?:(?:[ØΦøφ∅⌀\u{FF26}]|%%[cC])\s*)?
-                ((?:\d+(?:[.,]\d+)?|[.,]\d+))
-                \s*
-                (JS|js|[A-HJ-NP-U]|[a-hj-np-u])(\d{1,2})
-                (?:\s*/\s*(JS|js|[A-HJ-NP-U]|[a-hj-np-u])(\d{1,2}))?
-                ",
-            )
-            .ok()
-        })
-        .as_ref()
-    else {
-        return Vec::new();
-    };
-
     let bytes = text.as_bytes();
     let mut out = Vec::new();
-    for caps in re.captures_iter(text) {
-        let Some(full_m) = caps.get(0) else {
-            continue;
-        };
+    for tok in lex::fit_tokens(text) {
+        let full = &text[tok.start..tok.end];
         // Reject tokens glued onto an ASCII identifier prefix (like "M6H7" or "A10g6")
         // or glued decimal comma/dot unless preceded by a diameter sign.
-        let raw_slice = full_m.as_str();
-        let lead_ws = raw_slice.len() - raw_slice.trim_start().len();
-        let s_idx = full_m.start() + lead_ws;
-        let e_idx = full_m.end();
-        let trimmed = raw_slice.trim_start();
-        let has_dia_prefix = trimmed.starts_with(['Ø', 'Φ', 'ø', 'φ', '∅', '⌀', '\u{FF26}'])
-            || trimmed.starts_with("%%c")
-            || trimmed.starts_with("%%C");
+        let (s_idx, e_idx) = (tok.start, tok.end);
+        let has_dia_prefix = full.starts_with(['Ø', 'Φ', 'ø', 'φ', '∅', '⌀', '\u{FF26}'])
+            || full.starts_with("%%c")
+            || full.starts_with("%%C");
         if !has_dia_prefix
             && s_idx > 0
             && (bytes[s_idx - 1].is_ascii_alphanumeric()
@@ -416,23 +392,14 @@ fn parse_all_iso286_fits_with_spans(text: &str) -> Vec<(Iso286FitResult, (usize,
         if e_idx < bytes.len() && (bytes[e_idx].is_ascii_alphanumeric() || bytes[e_idx] == b'_') {
             continue;
         }
-        let (Some(m1), Some(m2), Some(m3)) = (caps.get(1), caps.get(2), caps.get(3)) else {
+        let Ok(nominal) = tok.nominal.replace(',', ".").parse::<f64>() else {
             continue;
         };
-        let Ok(nominal) = m1.as_str().replace(',', ".").parse::<f64>() else {
-            continue;
-        };
-        let z1_str = format!("{}{}", m2.as_str(), m3.as_str());
+        let z1_str = format!("{}{}", tok.zone.0, tok.zone.1);
         let Some(z1) = solve_iso286_zone(nominal, &z1_str) else {
             continue;
         };
-        let z2 = match (caps.get(4), caps.get(5)) {
-            (Some(l2), Some(g2)) => {
-                let s2 = format!("{}{}", l2.as_str(), g2.as_str());
-                solve_iso286_zone(nominal, &s2)
-            }
-            _ => None,
-        };
+        let z2 = tok.mate.and_then(|(l2, g2)| solve_iso286_zone(nominal, &format!("{l2}{g2}")));
         let (hole, shaft) = match (z1.is_hole, z2) {
             (true, Some(s)) if !s.is_hole => (Some(z1), Some(s)),
             (false, Some(h)) if h.is_hole => (Some(h), Some(z1)),
@@ -459,7 +426,7 @@ fn parse_all_iso286_fits_with_spans(text: &str) -> Vec<(Iso286FitResult, (usize,
 
         out.push((
             Iso286FitResult {
-                raw_text: full_m.as_str().trim().to_string(),
+                raw_text: full.trim().to_string(),
                 nominal_mm: nominal,
                 hole,
                 shaft,
@@ -632,43 +599,30 @@ pub fn lookup_iso2768_2_flatness_mm(nominal_mm: f64, geom_class: char) -> Option
 /// Parse general tolerance specification from engineering notes (e.g.,
 /// `"未注线性尺寸公差按 GB/T 1804-m"`, `"GB/T1804-2000-f"`, `"ISO 2768-mK"`, `"ISO 2768-1 c"`).
 pub fn parse_general_tolerance_spec(text: &str) -> Option<GeneralToleranceSpec> {
-    static GBT_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static ISO_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let gbt_re = GBT_RE.get_or_init(|| {
-        Regex::new(r"(?i)GB\s*/?\s*T?\s*1804(?:\s*[-—]\s*2000)?\s*[-—\s]\s*([fmcv])(?:[^A-Za-z]|$)").ok()
-    });
-    let iso_re = ISO_RE.get_or_init(|| {
-        Regex::new(r"(?i)ISO\s*2768(?:\s*-\s*[12])?\s*[-—\s]\s*([fmcv])([HKL])?(?:[^A-Za-z]|$)").ok()
-    });
-
-    if let Some(re) = gbt_re {
-        if let Some(caps) = re.captures(text) {
-            let cls = caps.get(1)?.as_str().to_ascii_lowercase();
-            return Some(GeneralToleranceSpec {
-                standard: "GB/T 1804-2000".to_string(),
-                designation: format!("GB/T 1804-{cls}"),
-                linear_class: cls,
-                geometric_class: None,
-                raw_note: text.trim().to_string(),
-            });
-        }
+    if let Some(cls) = lex::gbt_1804_class(text) {
+        let cls = cls.to_ascii_lowercase();
+        return Some(GeneralToleranceSpec {
+            standard: "GB/T 1804-2000".to_string(),
+            designation: format!("GB/T 1804-{cls}"),
+            linear_class: cls,
+            geometric_class: None,
+            raw_note: text.trim().to_string(),
+        });
     }
-    if let Some(re) = iso_re {
-        if let Some(caps) = re.captures(text) {
-            let cls = caps.get(1)?.as_str().to_ascii_lowercase();
-            let gcls = caps.get(2).map(|m| m.as_str().to_ascii_uppercase());
-            let des = match &gcls {
-                Some(g) => format!("ISO 2768-{cls}{g}"),
-                None => format!("ISO 2768-{cls}"),
-            };
-            return Some(GeneralToleranceSpec {
-                standard: "ISO 2768-1".to_string(),
-                linear_class: cls,
-                geometric_class: gcls,
-                designation: des,
-                raw_note: text.trim().to_string(),
-            });
-        }
+    if let Some((cls, geo)) = lex::iso_2768_classes(text) {
+        let cls = cls.to_ascii_lowercase();
+        let gcls = geo.map(|g| g.to_ascii_uppercase());
+        let des = match &gcls {
+            Some(g) => format!("ISO 2768-{cls}{g}"),
+            None => format!("ISO 2768-{cls}"),
+        };
+        return Some(GeneralToleranceSpec {
+            standard: "ISO 2768-1".to_string(),
+            linear_class: cls,
+            geometric_class: gcls,
+            designation: des,
+            raw_note: text.trim().to_string(),
+        });
     }
     None
 }
@@ -839,15 +793,7 @@ fn normalize_gdt_diameter_signs(raw: &str) -> String {
 }
 
 fn is_chamfer_dim_override(txt: &str) -> Option<f64> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = RE
-        .get_or_init(|| {
-            Regex::new(r"(?i)^\s*(?:\d+\s*[-x×]\s*)?C(\d+(?:\.\d+)?)(?:\s*[x×]\s*45\s*[°度]?)?\s*$")
-                .ok()
-        })
-        .as_ref()?;
-    let caps = re.captures(txt.trim())?;
-    let sz: f64 = caps.get(1)?.as_str().parse().ok()?;
+    let sz: f64 = lex::chamfer_override_size(txt.trim())?.parse().ok()?;
     if sz > 0.0 && sz <= 12.0 {
         Some(sz)
     } else {
@@ -856,18 +802,8 @@ fn is_chamfer_dim_override(txt: &str) -> Option<f64> {
 }
 
 fn is_thread_dim_override(txt: &str) -> bool {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = RE
-        .get_or_init(|| {
-            Regex::new(r"^\s*(?:\d+\s*[-xX×]\s*)?(?:M\d+(?:\.\d+)?(?:[xX×]\d+(?:\.\d+)?)?(?:-[4-8][A-Za-z])?|(?i:Tr)\d+[xX×]\d+(?:\.\d+)?|(?i:G)\s*\d+/\d+|(?i:NPT)\s*\d+/\d+)\s*$")
-                .ok()
-        })
-        .as_ref()
-    else {
-        return false;
-    };
     let trimmed = txt.trim();
-    if !re.is_match(trimmed) {
+    if !lex::is_thread_designation(trimmed) {
         return false;
     }
     if let Some(rest) = trimmed
@@ -903,14 +839,9 @@ fn parse_stroked_roughness_label(txt: &str) -> Option<(String, f64, bool)> {
     if trimmed.is_empty() || trimmed.len() > 16 {
         return None;
     }
-    static LAB_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = LAB_RE
-        .get_or_init(|| Regex::new(r"(?i)^\s*(Ra|Rz|Ry)?\s*[=:]?\s*((?:\d+(?:[.,]\d+)?|[.,]\d+))\s*$").ok())
-        .as_ref()?;
-    let caps = re.captures(trimmed)?;
-    let num_str = caps.get(2)?.as_str();
+    let (param, num_str) = lex::roughness_label(trimmed)?;
     let val: f64 = num_str.replace(',', ".").parse().ok()?;
-    let explicit_param = caps.get(1).map(|m| match m.as_str().to_ascii_lowercase().as_str() {
+    let explicit_param = param.map(|p| match p.to_ascii_lowercase().as_str() {
         "ra" => "Ra".to_string(),
         "rz" => "Rz".to_string(),
         _ => "Ry".to_string(),
@@ -943,40 +874,17 @@ fn parse_stroked_roughness_label(txt: &str) -> Option<(String, f64, bool)> {
 fn parse_explicit_dim_tolerance(txt: &str) -> Option<(f64, f64)> {
     let normalized = txt.replace(',', ".");
     let txt = normalized.as_str();
-    static SYM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static ASYM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let sym_re = SYM_RE.get_or_init(|| {
-        Regex::new(r"(?:±|\+/-|\+-|%%p|%%P)\s*((?:\d+(?:\.\d+)?|\.\d+))").ok()
-    });
-    if let Some(re) = sym_re {
-        if let Some(caps) = re.captures(txt) {
-            if let Some(m1) = caps.get(1) {
-                if let Ok(v) = m1.as_str().parse::<f64>() {
-                    if v > 0.0 && v < 100.0 {
-                        return Some((r4(v), r4(-v)));
-                    }
-                }
-            }
+    if let Some(Ok(v)) = lex::symmetric_tolerance(txt).map(str::parse::<f64>) {
+        if v > 0.0 && v < 100.0 {
+            return Some((r4(v), r4(-v)));
         }
     }
-    let asym_re = ASYM_RE.get_or_init(|| {
-        Regex::new(r"([+-]\s*(?:\d+(?:\.\d+)?|\.\d+)|0)\s*[/\^]\s*([+-]\s*(?:\d+(?:\.\d+)?|\.\d+)|0)|([+-]\s*(?:\d+(?:\.\d+)?|\.\d+))\s+([+-]\s*(?:\d+(?:\.\d+)?|\.\d+))").ok()
-    });
-    if let Some(re) = asym_re {
-        if let Some(caps) = re.captures(txt) {
-            let (m1, m2) = match (caps.get(1), caps.get(2)) {
-                (Some(a), Some(b)) => (a.as_str(), b.as_str()),
-                _ => match (caps.get(3), caps.get(4)) {
-                    (Some(a), Some(b)) => (a.as_str(), b.as_str()),
-                    _ => return None,
-                },
-            };
-            let s1 = m1.replace(' ', "");
-            let s2 = m2.replace(' ', "");
-            if let (Ok(v1), Ok(v2)) = (s1.parse::<f64>(), s2.parse::<f64>()) {
-                if v1.abs() < 100.0 && v2.abs() < 100.0 && (v1 != 0.0 || v2 != 0.0) {
-                    return Some((r4(v1.max(v2)), r4(v1.min(v2))));
-                }
+    if let Some((m1, m2)) = lex::asymmetric_tolerance(txt) {
+        let s1 = m1.replace(' ', "");
+        let s2 = m2.replace(' ', "");
+        if let (Ok(v1), Ok(v2)) = (s1.parse::<f64>(), s2.parse::<f64>()) {
+            if v1.abs() < 100.0 && v2.abs() < 100.0 && (v1 != 0.0 || v2 != 0.0) {
+                return Some((r4(v1.max(v2)), r4(v1.min(v2))));
             }
         }
     }
@@ -1903,25 +1811,8 @@ fn extract_pmi_from_scene_with_harvester(
         .max(scale_ctx.sheet_diag * 0.12)
         .max(1e-3);
 
-    static THREAD_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static CHAMFER_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static STANDALONE_CHAMFER_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static ROUGH_RE: OnceLock<Option<Regex>> = OnceLock::new();
-
-    // Case-sensitive `M` prevents lowercase shaft tolerance `m6` (`H7/m6`) and unit `m2`/`m3` (#8.6).
-    let thread_re = THREAD_RE.get_or_init(|| {
-        Regex::new(r"((?:M\d+(?:\.\d+)?(?:[xX×]\d+(?:\.\d+)?)?(?:-[4-8][A-Za-z])?)|(?:(?i:Tr)\d+[xX×]\d+(?:\.\d+)?)|(?:(?i:G)\s*\d+/\d+)|(?:(?i:NPT)\s*\d+/\d+))").ok()
-    });
-    let chamfer_re = CHAMFER_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:C(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*[x×]\s*45\s*[°度]?)").ok()
-    });
-    let standalone_chamfer_re = STANDALONE_CHAMFER_RE.get_or_init(|| {
-        Regex::new(r"^\s*(?:\d+\s*[x×]\s*)?C\d+(?:\.\d+)?(?:\s*[x×]\s*45\s*[°度]?)?(?:\s*[/,]\s*(?:\d+\s*[x×]\s*)?C\d+(?:\.\d+)?(?:\s*[x×]\s*45\s*[°度]?)?)*\s*$").ok()
-    });
-    let rough_re = ROUGH_RE.get_or_init(|| {
-        Regex::new(r"(?i)(Ra|Rz|Ry)\s*[=:]?\s*((?:\d+(?:[.,]\d+)?|[.,]\d+))").ok()
-    });
-
+    // Thread callouts keep a case-sensitive `M` so lowercase shaft tolerance `m6` (`H7/m6`) and
+    // unit `m2`/`m3` are not threads (#8.6).
     let ascii_ident_bounds = |s: &str, start: usize, end: usize| -> bool {
         let bytes = s.as_bytes();
         let prev_ok = start == 0
@@ -2013,37 +1904,73 @@ fn extract_pmi_from_scene_with_harvester(
                 fit.source_layout = src_lay.clone();
                 iso286_fits.push(fit);
             }
-            if let Some(re) = thread_re {
-                for caps in re.captures_iter(txt) {
-                    if let Some(m) = caps.get(1) {
-                        if !thread_ident_bounds(txt, m.start(), m.end()) {
+            for (m_start, m_end) in lex::thread_callouts(txt) {
+                if !thread_ident_bounds(txt, m_start, m_end) {
+                    continue;
+                }
+                if fit_spans.iter().any(|&(fs, fe)| m_start < fe && m_end > fs) {
+                    continue;
+                }
+                let s = &txt[m_start..m_end];
+                let up = s.to_ascii_uppercase();
+                if s.starts_with('M') {
+                    let digits: String =
+                        s[1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(d_val) = digits.parse::<u32>() {
+                        if d_val == 0 || d_val > 120 {
                             continue;
                         }
-                        if fit_spans.iter().any(|&(fs, fe)| m.start() < fe && m.end() > fs) {
-                            continue;
-                        }
-                        let s = m.as_str();
-                        let up = s.to_ascii_uppercase();
-                        if s.starts_with('M') {
-                            let digits: String =
-                                s[1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-                            if let Ok(d_val) = digits.parse::<u32>() {
-                                if d_val == 0 || d_val > 120 {
-                                    continue;
-                                }
+                    }
+                }
+                let std_kind = if up.starts_with("TR") {
+                    "trapezoidal"
+                } else if up.starts_with('G') || up.starts_with("NPT") {
+                    "pipe"
+                } else {
+                    "metric"
+                };
+                threads.push(ThreadCallout {
+                    raw_text: txt.clone(),
+                    standard: std_kind,
+                    designation: s.to_string(),
+                    xy: *xy,
+                    layer: layer.clone(),
+                    source_layout: src_lay.clone(),
+                });
+            }
+            let chamfer_tokens = lex::chamfer_callouts(txt);
+            if !chamfer_tokens.is_empty() {
+                let near_leader = !is_geom_bound
+                    && space
+                        .leaders
+                        .iter()
+                        .any(|l| (l.1[0] - xy[0]).hypot(l.1[1] - xy[1]) <= leader_txt_tol);
+                let is_standalone_chamfer = lex::is_standalone_chamfer(txt.trim());
+                let allow_c_prefix = *is_geom_bound || near_leader || is_standalone_chamfer;
+                for tok in &chamfer_tokens {
+                    if !ascii_ident_bounds(txt, tok.start, tok.end) {
+                        continue;
+                    }
+                    let is_c_prefix = tok.c_size.is_some();
+                    if is_c_prefix && !allow_c_prefix {
+                        continue;
+                    }
+                    let sz_opt = tok
+                        .c_size
+                        .or(tok.x45_size)
+                        .and_then(|m| m.parse::<f64>().ok())
+                        .filter(|v| {
+                            if is_c_prefix {
+                                *v > 0.0 && *v <= 12.0
+                            } else {
+                                *v > 0.0 && *v <= 100.0
                             }
-                        }
-                        let std_kind = if up.starts_with("TR") {
-                            "trapezoidal"
-                        } else if up.starts_with('G') || up.starts_with("NPT") {
-                            "pipe"
-                        } else {
-                            "metric"
-                        };
-                        threads.push(ThreadCallout {
+                        });
+                    if let Some(size_mm) = sz_opt {
+                        chamfers.push(ChamferCallout {
                             raw_text: txt.clone(),
-                            standard: std_kind,
-                            designation: s.to_string(),
+                            size_mm,
+                            angle_deg: 45.0,
                             xy: *xy,
                             layer: layer.clone(),
                             source_layout: src_lay.clone(),
@@ -2051,80 +1978,26 @@ fn extract_pmi_from_scene_with_harvester(
                     }
                 }
             }
-            if let Some(re) = chamfer_re {
-                if re.is_match(txt) {
-                    let near_leader = !is_geom_bound
-                        && space
-                            .leaders
-                            .iter()
-                            .any(|l| (l.1[0] - xy[0]).hypot(l.1[1] - xy[1]) <= leader_txt_tol);
-                    let is_standalone_chamfer = standalone_chamfer_re
-                        .as_ref()
-                        .map(|sr| sr.is_match(txt.trim()))
-                        .unwrap_or(false);
-                    let allow_c_prefix = *is_geom_bound || near_leader || is_standalone_chamfer;
-                    for caps in re.captures_iter(txt) {
-                        let Some(full_m) = caps.get(0) else {
-                            continue;
-                        };
-                        if !ascii_ident_bounds(txt, full_m.start(), full_m.end()) {
-                            continue;
-                        }
-                        let is_c_prefix = caps.get(1).is_some();
-                        if is_c_prefix && !allow_c_prefix {
-                            continue;
-                        }
-                        let sz_opt = caps
-                            .get(1)
-                            .or_else(|| caps.get(2))
-                            .and_then(|m| m.as_str().parse::<f64>().ok())
-                            .filter(|v| {
-                                if is_c_prefix {
-                                    *v > 0.0 && *v <= 12.0
-                                } else {
-                                    *v > 0.0 && *v <= 100.0
-                                }
-                            });
-                        if let Some(size_mm) = sz_opt {
-                            chamfers.push(ChamferCallout {
-                                raw_text: txt.clone(),
-                                size_mm,
-                                angle_deg: 45.0,
-                                xy: *xy,
-                                layer: layer.clone(),
-                                source_layout: src_lay.clone(),
-                            });
-                        }
-                    }
+            for ((r_start, r_end), p, v) in lex::roughness_callouts(txt) {
+                if !ascii_ident_bounds(txt, r_start, r_end) {
+                    continue;
                 }
-            }
-            if let Some(re) = rough_re {
-                for caps in re.captures_iter(txt) {
-                    let Some(full_m) = caps.get(0) else {
-                        continue;
-                    };
-                    if !ascii_ident_bounds(txt, full_m.start(), full_m.end()) {
-                        continue;
-                    }
-                    if let (Some(p), Some(v)) = (caps.get(1), caps.get(2)) {
-                        if let Ok(val) = v.as_str().replace(',', ".").parse::<f64>() {
-                            if val > 0.0 && val <= 1000.0 {
-                                let param = match p.as_str().to_ascii_lowercase().as_str() {
-                                    "ra" => "Ra",
-                                    "rz" => "Rz",
-                                    _ => "Ry",
-                                };
-                                roughness.push(RoughnessCallout {
-                                    raw_text: txt.clone(),
-                                    parameter: param.to_string(),
-                                    value_um: val,
-                                    xy: *xy,
-                                    layer: layer.clone(),
-                                    source: if *from_proxy { "proxy_symbol" } else { "text" },
-                                    source_layout: src_lay.clone(),
-                                });
-                            }
-                        }
+                if let Ok(val) = v.replace(',', ".").parse::<f64>() {
+                    if val > 0.0 && val <= 1000.0 {
+                        let param = match p.to_ascii_lowercase().as_str() {
+                            "ra" => "Ra",
+                            "rz" => "Rz",
+                            _ => "Ry",
+                        };
+                        roughness.push(RoughnessCallout {
+                            raw_text: txt.clone(),
+                            parameter: param.to_string(),
+                            value_um: val,
+                            xy: *xy,
+                            layer: layer.clone(),
+                            source: if *from_proxy { "proxy_symbol" } else { "text" },
+                            source_layout: src_lay.clone(),
+                        });
                     }
                 }
             }

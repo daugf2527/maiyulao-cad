@@ -1191,6 +1191,14 @@ fn resolve_lineweight_mm_x100(
 // Core Normalizer Context
 // ============================================================================
 
+fn build_complex_linetype_map(doc: &CadDocument) -> HashMap<String, &LineType> {
+    doc.line_types
+        .iter()
+        .filter(|lt| linetype::is_complex_linetype(lt))
+        .map(|lt| (lt.name.to_ascii_lowercase(), lt))
+        .collect()
+}
+
 struct PreparedRichXref<'a> {
     prep_id: usize,
     xref: &'a ResolvedXref,
@@ -1201,6 +1209,7 @@ struct PreparedRichXref<'a> {
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
     anno_active_scale_name: String,
     lt_by_handle: Arc<HashMap<Handle, String>>,
+    linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
     children: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
@@ -1223,13 +1232,7 @@ impl<'a> PreparedRichXref<'a> {
             for (k, v) in child_lt {
                 merged_linetypes.entry(k).or_insert(v);
             }
-            let child_complex_lt: HashMap<String, &'a LineType> = xr
-                .doc
-                .line_types
-                .iter()
-                .filter(|lt| linetype::is_complex_linetype(lt))
-                .map(|lt| (lt.name.to_ascii_lowercase(), lt))
-                .collect();
+            let child_complex_lt = build_complex_linetype_map(&xr.doc);
             let children =
                 Self::build_map(&eff_layer_states, &xr.children, merged_linetypes, next_prep_id);
             out.insert(
@@ -1244,6 +1247,9 @@ impl<'a> PreparedRichXref<'a> {
                     xclip_index: Arc::new(crate::scene_ir::build_xclip_index(&xr.doc)),
                     anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
                     lt_by_handle: Arc::new(child_lt_h),
+                    linked_mtext_col_widths: Arc::new(
+                        super::text_layout::collect_linked_mtext_column_widths(&xr.doc),
+                    ),
                     complex_linetypes: Arc::new(child_complex_lt),
                     proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
                     children,
@@ -1289,6 +1295,7 @@ struct RichBuildCtx<'a> {
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
     anno_active_scale_name: String,
     lt_by_handle: Arc<HashMap<Handle, String>>,
+    linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     merged_linetypes: HashMap<String, Vec<f64>>,
     in_xref: bool,
@@ -1386,6 +1393,75 @@ struct WalkCtx<'a> {
     parent_layer: &'a str,
     clip_id: Option<u32>,
     depth: usize,
+}
+
+fn layout_custom_text_span(
+    font: Option<&crate::lazy_font::LazyFont>,
+    span: &crate::protocol::CustomTextSpan,
+    metrics: ([f64; 2], f64, f64),
+    raw: &str,
+) -> (Vec<String>, [f64; 2], f32, f64) {
+    let ([wx, wy], mat_scale, height_world) = metrics;
+    let wf = span
+        .width_factor
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or(0.85);
+    let lines: Vec<String> = match span.wrap_width.filter(|w| w.is_finite() && *w > 0.0) {
+        Some(wrap_w) => crate::rich_ir::text_layout::wrap_lines_with_font(
+            font,
+            raw,
+            (wrap_w * mat_scale) / height_world,
+            wf,
+        ),
+        None => raw
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect(),
+    };
+    let non_empty_count = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
+    let is_wrapped = span.wrap_width.is_some() && non_empty_count > 1;
+    let default_step = span
+        .line_step
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| s * mat_scale)
+        .unwrap_or_else(|| {
+            if is_wrapped {
+                height_world * 1.35
+            } else {
+                height_world * 1.5
+            }
+        });
+    let line_step = if is_wrapped {
+        match span.box_height.filter(|bh| bh.is_finite() && *bh > 0.0) {
+            Some(bh) => {
+                let bh_world = bh * mat_scale;
+                if bh_world > height_world
+                    && (non_empty_count - 1) as f64 * default_step + height_world > bh_world
+                {
+                    ((bh_world - height_world) / (non_empty_count - 1) as f64).max(height_world)
+                } else {
+                    default_step
+                }
+            }
+            None => default_step,
+        }
+    } else {
+        default_step
+    };
+    if is_wrapped {
+        let wrap_w_world = span.wrap_width.unwrap_or(0.0) * mat_scale;
+        let rot = span.rotation_rad;
+        let (tx, ty) = (rot.cos(), rot.sin());
+        let (nx, ny) = (rot.sin(), -rot.cos());
+        let left_shift = f64::from(span.align_x) * wrap_w_world;
+        let top_shift =
+            (1.0 - f64::from(span.align_y)) * ((non_empty_count - 1) as f64) * line_step;
+        let bx = wx - left_shift * tx - top_shift * nx;
+        let by = wy - left_shift * ty - top_shift * ny;
+        (lines, [bx, by], 0.0_f32, line_step)
+    } else {
+        (lines, [wx, wy], span.align_x, line_step)
+    }
 }
 
 impl<'a> RichBuildCtx<'a> {
@@ -2238,18 +2314,20 @@ impl<'a> RichBuildCtx<'a> {
                 } else {
                     base_rot
                 };
-                let lines: Vec<&str> = raw.split('\n').collect();
-                let line_step = height_world * 1.5;
+                let (lines, [base_wx, base_wy], eff_align_x, line_step) =
+                    layout_custom_text_span(self.layout_font, &span, ([wx, wy], mat_scale, height_world), raw);
+                let non_empty_count = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
                 let span_grp = if multi_grp.is_some() {
                     multi_grp
-                } else if lines.iter().filter(|l| !l.trim_end().is_empty()).count() > 1 {
+                } else if non_empty_count > 1 {
                     self.next_label_group = self.next_label_group.wrapping_add(1);
                     Some(self.next_label_group)
                 } else {
                     None
                 };
                 let mut first_in_span = true;
-                for (line_idx, line) in lines.iter().enumerate() {
+                let mut emitted_idx = 0usize;
+                for line in &lines {
                     let line = line.trim_end();
                     if line.is_empty() {
                         continue;
@@ -2266,14 +2344,22 @@ impl<'a> RichBuildCtx<'a> {
                             raw.to_string()
                         }
                     });
+                    let eff_wf = span
+                        .width_factor
+                        .filter(|w| w.is_finite() && *w > 0.0)
+                        .unwrap_or(0.85);
+                    let (nx, ny) = (rotation_rad.sin(), -rotation_rad.cos());
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(
                         crate::rich_ir::PositionedTextData {
                             text: line.to_string(),
-                            anchor_world: [wx, wy - line_idx as f64 * line_step],
+                            anchor_world: [
+                                base_wx + emitted_idx as f64 * line_step * nx,
+                                base_wy + emitted_idx as f64 * line_step * ny,
+                            ],
                             height_world,
-                            width_factor: 0.85,
+                            width_factor: eff_wf,
                             rotation_rad,
-                            align_x: span.align_x,
+                            align_x: eff_align_x,
                             align_y: span.align_y,
                             underlined: false,
                             primary_font: String::new(),
@@ -2283,12 +2369,13 @@ impl<'a> RichBuildCtx<'a> {
                             is_label: true,
                             label_group: span_grp,
                             group_full_text,
-                            group_anchor_world: is_grp_head.then_some([wx, wy]),
+                            group_anchor_world: is_grp_head.then_some([base_wx, base_wy]),
                             style: ctx.style_id,
                             clip_id: ctx.clip_id,
                         },
                     )));
                     emitted_texts = true;
+                    emitted_idx += 1;
                     first_in_span = false;
                     first_in_multi_grp = false;
                 }
@@ -2705,6 +2792,10 @@ impl<'a> RichBuildCtx<'a> {
                 let old_ts_fonts =
                     std::mem::replace(&mut self.text_style_fonts, Arc::clone(&prep.text_style_fonts));
                 let old_lt_h = std::mem::replace(&mut self.lt_by_handle, Arc::clone(&prep.lt_by_handle));
+                let old_linked_col_w = std::mem::replace(
+                    &mut self.linked_mtext_col_widths,
+                    Arc::clone(&prep.linked_mtext_col_widths),
+                );
                 let old_complex_lt =
                     std::mem::replace(&mut self.complex_linetypes, Arc::clone(&prep.complex_linetypes));
                 let old_xref_map = std::mem::replace(&mut self.xref_map, Arc::clone(&prep.children));
@@ -2757,6 +2848,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.text_styles = old_ts;
                 self.text_style_fonts = old_ts_fonts;
                 self.lt_by_handle = old_lt_h;
+                self.linked_mtext_col_widths = old_linked_col_w;
                 self.complex_linetypes = old_complex_lt;
                 self.xref_map = old_xref_map;
                 self.xclip_index = old_xclip_index;
@@ -4342,7 +4434,11 @@ impl<'a> RichBuildCtx<'a> {
                 let (base_wf, base_h) =
                     resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
                 let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
-                let layout = super::text_layout::layout(m, &decoded, base_h, base_wf, self.layout_font);
+                let opts = super::text_layout::LayoutOpts::new(
+                    self.layout_font,
+                    self.linked_mtext_col_widths.get(&m.common.handle).copied(),
+                );
+                let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
                 if layout.incomplete {
                     self.note_unsupported("MTEXT_RUN_LIMIT");
                     return self.skip_entity(e, "mtext_run_limit");
@@ -5472,12 +5568,7 @@ fn normalize_layout<'a>(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (mut linetypes, lt_by_handle) = build_linetype_tables(doc);
-    let complex_linetypes: HashMap<String, &LineType> = doc
-        .line_types
-        .iter()
-        .filter(|lt| linetype::is_complex_linetype(lt))
-        .map(|lt| (lt.name.to_ascii_lowercase(), lt))
-        .collect();
+    let complex_linetypes = build_complex_linetype_map(doc);
     let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
     let mut next_prep_id = 1usize;
     let xref_map = PreparedRichXref::build_map(
@@ -5513,6 +5604,7 @@ fn normalize_layout<'a>(
         xclip_index: Arc::new(prepared.xclip_index.clone()),
         anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
         lt_by_handle: Arc::new(lt_by_handle),
+        linked_mtext_col_widths: Arc::new(super::text_layout::collect_linked_mtext_column_widths(doc)),
         complex_linetypes: Arc::new(complex_linetypes),
         merged_linetypes: linetypes,
         in_xref: false,
@@ -6141,6 +6233,7 @@ struct SavedRichXrefCtx<'a> {
     text_styles: Arc<HashMap<String, (f64, f64)>>,
     text_style_fonts: Arc<HashMap<String, (String, String)>>,
     lt_by_handle: Arc<HashMap<Handle, String>>,
+    linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     xref_map: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
@@ -6266,6 +6359,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 &mut self.ctx.lt_by_handle,
                 Arc::clone(&prep.lt_by_handle),
             ),
+            linked_mtext_col_widths: std::mem::replace(
+                &mut self.ctx.linked_mtext_col_widths,
+                Arc::clone(&prep.linked_mtext_col_widths),
+            ),
             complex_linetypes: std::mem::replace(
                 &mut self.ctx.complex_linetypes,
                 Arc::clone(&prep.complex_linetypes),
@@ -6306,6 +6403,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
         self.ctx.text_styles = saved.text_styles;
         self.ctx.text_style_fonts = saved.text_style_fonts;
         self.ctx.lt_by_handle = saved.lt_by_handle;
+        self.ctx.linked_mtext_col_widths = saved.linked_mtext_col_widths;
         self.ctx.complex_linetypes = saved.complex_linetypes;
         self.ctx.xref_map = saved.xref_map;
         self.ctx.xclip_index = saved.xclip_index;
@@ -6534,6 +6632,7 @@ mod tests {
             xclip_index,
             anno_active_scale_name: String::new(),
             lt_by_handle: Arc::new(HashMap::new()),
+            linked_mtext_col_widths: Arc::new(HashMap::new()),
             complex_linetypes: Arc::new(HashMap::new()),
             merged_linetypes: HashMap::new(),
             in_xref: false,
@@ -6637,6 +6736,10 @@ mod tests {
                 rotation_rad: std::f64::consts::PI,
                 align_x: 0.5,
                 align_y: -0.2,
+                wrap_width: None,
+                box_height: None,
+                line_step: None,
+                width_factor: None,
             }],
         };
         let (r_strokes, r_texts) = ctx.emit_renderable_tarch(&dec, renderable, &custom_ctx);
@@ -6654,5 +6757,78 @@ mod tests {
         for rot in text_rots {
             assert!(rot.abs() < 1e-12, "expected upright rotation 0.0, got {rot}");
         }
+    }
+
+    #[test]
+    fn layout_custom_text_span_wraps_font_metrics_ascii_words_and_box_height() {
+        use crate::protocol::CustomTextSpan;
+        let full = "绿色建筑设计专篇长文本测试换行内容必须控制在列宽内部";
+        let span = CustomTextSpan {
+            text: full.to_string(),
+            anchor: [50.0, 960.0],
+            height: 10.0,
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.5,
+            wrap_width: Some(90.0),
+            box_height: Some(80.0),
+            line_step: None,
+            width_factor: None,
+        };
+        // With width_factor=0.85, 90 / (10 * 0.85) = 10.58 => 10 CJK chars/line => 10+10+6 = 3 lines.
+        let (lines, [bx, _by], ax, step) =
+            layout_custom_text_span(None, &span, ([50.0, 960.0], 1.0, 10.0), full);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].chars().count(), 10);
+        assert_eq!(lines[1].chars().count(), 10);
+        assert_eq!(lines[2].chars().count(), 6);
+        assert_eq!(ax, 0.0);
+        assert!((bx - 5.0).abs() < 1e-6);
+        assert!((step - 13.5).abs() < 1e-6);
+
+        // Tight box_height compresses line pitch smoothly down toward 1.0 * height.
+        let mut tight = span.clone();
+        tight.box_height = Some(30.0);
+        let (_, _, _, tight_step) =
+            layout_custom_text_span(None, &tight, ([50.0, 960.0], 1.0, 10.0), full);
+        assert!((tight_step - 10.0).abs() < 1e-6);
+
+        // ASCII word boundary stays intact when moving token to next line fits.
+        let ascii = "GB55015-2021 DB37/5155";
+        let wlines = crate::rich_ir::text_layout::wrap_lines_with_font(None, ascii, 8.0, 0.85);
+        assert_eq!(wlines, vec!["GB55015-2021", "DB37/5155"]);
+
+        // Single-line cell keeps original centered anchor and align_x.
+        let short = CustomTextSpan {
+            text: "短文本".to_string(),
+            wrap_width: Some(90.0),
+            ..span.clone()
+        };
+        let (slines, spt, sax, _) =
+            layout_custom_text_span(None, &short, ([50.0, 900.0], 1.0, 10.0), "短文本");
+        assert_eq!(slines, vec!["短文本"]);
+        assert_eq!(spt, [50.0, 900.0]);
+        assert_eq!(sax, 0.5);
+
+        // Top-left TCH_MTEXT keeps top anchor pinned and honors explicit line_step + width_factor.
+        let mtext = CustomTextSpan {
+            text: full.to_string(),
+            anchor: [10.0, 200.0],
+            height: 10.0,
+            rotation_rad: 0.0,
+            align_x: 0.0,
+            align_y: 1.0,
+            wrap_width: Some(90.0),
+            box_height: None,
+            line_step: Some(15.5),
+            width_factor: Some(0.7),
+        };
+        let (mlines, mpt, max, mstep) =
+            layout_custom_text_span(None, &mtext, ([10.0, 200.0], 1.0, 10.0), full);
+        assert_eq!(mlines.len(), 3);
+        assert_eq!(mlines[0].chars().count(), 12); // 90 / (10 * 0.7) = 12.85 => 12 CJK chars/line
+        assert_eq!(mpt, [10.0, 200.0]);
+        assert_eq!(max, 0.0);
+        assert!((mstep - 15.5).abs() < 1e-6);
     }
 }

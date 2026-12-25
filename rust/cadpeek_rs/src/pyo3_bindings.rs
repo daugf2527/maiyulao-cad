@@ -321,6 +321,7 @@ fn export_pdf_file(
                 layers: None,
                 physical: plot,
                 stb_layers: stb_layers.as_deref(),
+                shx_dir: None,
             })
         }));
         match res {
@@ -818,6 +819,7 @@ fn export_svg_json(
                 ctb_path: ctb_path.as_deref(),
                 layers: None,
                 font_path: None,
+                shx_dir: None,
             })
         }));
         match res {

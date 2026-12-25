@@ -822,6 +822,7 @@ pub fn compare(scene: &NormalizedScene) -> Check<Value> {
         || scene.invalid_entities_skipped > 0
         || scene.missing_xrefs_count > 0
         || !scene.spline_errors.is_empty()
+        || scene.omitted_regions.reason().is_some()
     {
         return Err("partition_inputs");
     }

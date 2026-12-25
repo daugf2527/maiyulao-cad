@@ -542,6 +542,13 @@ pub(crate) fn extract_top_proxy_or_tarch(
     accum: &mut ExtractionAccum,
 ) {
     let sc = placement.mat.scale_est();
+    let is_unknown = matches!(e, EntityType::Unknown(_));
+    let is_opaque_proxy = is_unknown
+        || matches!(
+            e,
+            EntityType::Extended(ext)
+                if matches!(ext.data, acadrust::entities::ExtendedEntityData::Proxy(_))
+        );
     let decoded_tarch =
         crate::protocol::decode_single_tarch_dxf_entity_scaled(e, ctx.doc.header.dim_scale);
     let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &ctx.decode_ctx);
@@ -571,22 +578,27 @@ pub(crate) fn extract_top_proxy_or_tarch(
             };
             let eff_meta = top_meta.as_ref().unwrap_or(meta);
             if emit_decoded_tarch_texts(ctx, dec, eff_meta, placement, &mut target) {
+                if is_opaque_proxy {
+                    accum.tarch_decoded_count += 1;
+                }
+                if is_unknown {
+                    accum.unknown_decoded_count += 1;
+                }
                 return;
             }
         }
     }
 
-    let is_opaque_proxy = match e {
-        EntityType::Unknown(_) => true,
-        EntityType::Extended(ext) => {
-            matches!(ext.data, acadrust::entities::ExtendedEntityData::Proxy(_))
-        }
-        _ => false,
-    };
     if let Some(pf) = pf {
         if !pf.is_placeholder && (!pf.texts.is_empty() || !pf.polylines.is_empty()) {
             if is_opaque_proxy {
                 accum.proxy_fallback_extracted_count += 1;
+                if decoded_tarch.is_some() {
+                    accum.tarch_decoded_count += 1;
+                }
+            }
+            if is_unknown {
+                accum.unknown_decoded_count += 1;
             }
             let p_etype = proxy_text_etype(&pf.class_name);
             for (tx, ty, th, raw_txt) in pf.texts {
@@ -618,7 +630,12 @@ pub(crate) fn extract_top_proxy_or_tarch(
                     visual_bbox: None,
                 });
             }
-        } else if is_opaque_proxy && decoded_tarch.is_none() {
+        } else if is_opaque_proxy && decoded_tarch.is_some() {
+            accum.tarch_decoded_count += 1;
+            if is_unknown {
+                accum.unknown_decoded_count += 1;
+            }
+        } else if is_opaque_proxy {
             accum.unextracted_proxy_count += 1;
             let samples = accum
                 .warning_samples
@@ -631,7 +648,12 @@ pub(crate) fn extract_top_proxy_or_tarch(
                 ));
             }
         }
-    } else if is_opaque_proxy && decoded_tarch.is_none() {
+    } else if is_opaque_proxy && decoded_tarch.is_some() {
+        accum.tarch_decoded_count += 1;
+        if is_unknown {
+            accum.unknown_decoded_count += 1;
+        }
+    } else if is_opaque_proxy {
         accum.unextracted_proxy_count += 1;
         let samples = accum
             .warning_samples

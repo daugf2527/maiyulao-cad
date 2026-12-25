@@ -115,3 +115,16 @@ test('options are only offered when they work', () => {
   assert.deepEqual(optionsOf(startDraft('circle')), ['threePoint', 'twoPoint'])
   assert.equal(optionFor(optionsOf(startDraft('line')), 'C'), undefined)
 })
+
+test('TEXT sits around its point as chosen', () => {
+  const start = startDraft('text')
+  assert.equal(promptFor(start), 'textAt')
+  const asking = choose(start, optionFor(optionsOf(start), 'J')!)!
+  assert.equal(promptFor(asking), 'textJustify')
+  const chosen = choose(asking, optionFor(optionsOf(asking), 'MC')!)!
+  assert.equal(promptFor(chosen), 'textPoint')
+  const written = { ...draw('text', 'J', 'TR', [5, 5], 2, 0), lines: ['one', 'two'] }
+  assert.deepEqual(shapesOf(written).map((shape) => shape.type === 'text' && shape.justify), ['TR', 'TR'])
+  // Left is what a text does by itself, so it is not said.
+  assert.ok(!('justify' in shapesOf({ ...draw('text', [5, 5], 2, 0), lines: ['one'] })[0]!))
+})

@@ -277,6 +277,7 @@ pub struct SvgExportOpts<'a> {
     pub ctb_path: Option<&'a str>,
     pub layers: Option<&'a [String]>,
     pub font_path: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
 }
 
 /// Strongly-typed options for pixel-space label JSON export ([`export_labels_json`]).
@@ -1820,9 +1821,73 @@ impl<'a> SvgEmitter<'a> {
                     let placement = TextPlacement::from_rich(pt_data.as_ref());
                     self.emit_text(layer, pt_data.etype, &placement, rgb, pt_data.clip_id);
                 }
-                RichPrimitive::RasterQuad(_) => {}
+                RichPrimitive::RasterQuad(rq) => {
+                    self.emit_raster_quad(layer, &rq.spec, &rq.decoded, rq.clip_id);
+                }
             }
         }
+    }
+
+    fn emit_raster_quad(
+        &mut self,
+        layer: &str,
+        spec: &crate::rich_ir::raster_vpclip::RasterQuadSpec,
+        decoded: &crate::rich_ir::raster_vpclip::DecodedRasterImage,
+        clip_id: Option<u32>,
+    ) {
+        use base64::Engine;
+        let img_w = decoded.width.max(1) as f64;
+        let img_h = decoded.height.max(1) as f64;
+        let sx = spec.pixel_size[0].max(1) as f64 / img_w;
+        let sy = spec.pixel_size[1].max(1) as f64 / img_h;
+        let (u_wx, u_wy) = (spec.u_vec[0] * sx, spec.u_vec[1] * sx);
+        let (v_wx, v_wy) = (spec.v_vec[0] * sy, spec.v_vec[1] * sy);
+        let (tl_wx, tl_wy) = (spec.origin[0] + v_wx * img_h, spec.origin[1] + v_wy * img_h);
+        let (tl_px, tl_py) = self.vp.to_px_f64(tl_wx, tl_wy);
+        let (tr_px, tr_py) = self.vp.to_px_f64(tl_wx + u_wx * img_w, tl_wy + u_wy * img_w);
+        let (bl_px, bl_py) = self.vp.to_px_f64(spec.origin[0], spec.origin[1]);
+        let (a, ky) = ((tr_px - tl_px) / img_w, (tr_py - tl_py) / img_w);
+        let (kx, d) = ((bl_px - tl_px) / img_h, (bl_py - tl_py) / img_h);
+        if ![tl_px, tl_py, a, ky, kx, d].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let (mime, encoded) = if let Some(ref raw) = decoded.raw_jpeg {
+            ("image/jpeg", base64::engine::general_purpose::STANDARD.encode(raw.as_slice()))
+        } else {
+            let mut straight = Vec::with_capacity(decoded.rgba_premul.len());
+            for px in decoded.rgba_premul.chunks_exact(4) {
+                let pa = px[3] as u32;
+                if pa == 0 {
+                    straight.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    straight.push(((px[0] as u32 * 255 + pa / 2) / pa).min(255) as u8);
+                    straight.push(((px[1] as u32 * 255 + pa / 2) / pa).min(255) as u8);
+                    straight.push(((px[2] as u32 * 255 + pa / 2) / pa).min(255) as u8);
+                    straight.push(pa as u8);
+                }
+            }
+            let mut png = Vec::new();
+            let enc = image::codecs::png::PngEncoder::new(&mut png);
+            if image::ImageEncoder::write_image(
+                enc, &straight, decoded.width, decoded.height, image::ExtendedColorType::Rgba8,
+            )
+            .is_err()
+            {
+                return;
+            }
+            ("image/png", base64::engine::general_purpose::STANDARD.encode(&png))
+        };
+        let op_attr = if spec.alpha < 255 {
+            format!(" opacity=\"{:.2}\"", (spec.alpha as f32) / 255.0)
+        } else {
+            String::new()
+        };
+        let clip_attr = self.clip_attr(clip_id, None);
+        let elem = format!(
+            "  <image width=\"{}\" height=\"{}\" transform=\"matrix({a:.6} {ky:.6} {kx:.6} {d:.6} {tl_px:.2} {tl_py:.2})\" href=\"data:{mime};base64,{encoded}\"{op_attr}{clip_attr}/>\n",
+            decoded.width, decoded.height
+        );
+        self.layer_buf_mut(layer).push_str(&elem);
     }
 }
 
@@ -1851,6 +1916,7 @@ pub fn export_svg_with_font(
         ctb_path,
         layers,
         font_path,
+        shx_dir: None,
     })
 }
 
@@ -1867,6 +1933,7 @@ pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, Stri
         ctb_path,
         layers,
         font_path,
+        shx_dir,
     } = *svg_opts;
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -1922,8 +1989,8 @@ pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, Stri
         text_only: false,
         expand_complex_linetypes: true,
         generate_hatch_patterns: true,
-        decode_rasters: false,
-        shx_dir: None,
+        decode_rasters: true,
+        shx_dir: shx_dir.map(String::from),
         layer_filter,
         include_nonplot: false,
         skip_acis_wireframe: false,
@@ -2266,6 +2333,7 @@ mod tests {
             ctb_path: None,
             layers: None,
             font_path: None,
+            shx_dir: None,
         })
         .unwrap();
 

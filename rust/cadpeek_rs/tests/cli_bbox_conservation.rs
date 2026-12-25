@@ -567,3 +567,18 @@ fn glb_export_of_2d_only_drawing_is_explicit() {
     );
     assert!(!out.exists(), "empty GLB must not be written in --json mode");
 }
+
+/// REGION body placement applies once: the sheet row stays at its model position (#280).
+#[test]
+fn region_row_keeps_its_body_placement() {
+    let tmp = hermetic_tempdir();
+    let src = stage(tmp.path(), "sample_AC1018.dwg");
+    let q = run_json(&["query", path_str(&src), "--type", "REGION", "--json"]);
+    let rows = q["entities"].as_array().expect("query.entities");
+    assert!(!rows.is_empty(), "sample REGION rows missing: {q}");
+    let union = rows.iter().map(|e| bbox4(&e["bbox"])).reduce(|a, b| {
+        [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+    });
+    let expected = [21.772069826395153, -223.79081030579778, 28.199438729025417, -217.0092253777116];
+    assert_bbox_close("REGION D69", union.unwrap(), expected, 1e-9 * span(expected));
+}

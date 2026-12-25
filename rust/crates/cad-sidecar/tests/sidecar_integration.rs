@@ -454,6 +454,32 @@ fn test_lisp_ssget_entget_assoc_wall_length_takeoff() {
 }
 
 #[test]
+fn test_lisp_ssget_refuses_modes_that_need_an_editor() {
+    let doc = build_lisp_test_doc();
+    let count = |script: &str| eval_autolisp(&doc, script).map(|rep| rep.value);
+    let walls = count(r#"(sslength (ssget "X" '((8 . "WALL"))))"#).expect("walls");
+    for same in [
+        r#"(sslength (ssget "_X" '((8 . "WALL"))))"#,
+        r#"(sslength (ssget '((8 . "WALL"))))"#,
+    ] {
+        assert_eq!(count(same).expect(same), walls);
+    }
+    // Each of these selects a part of the drawing in an editor; none may answer with all of it.
+    for (mode, script) in [
+        ("L", r#"(sslength (ssget "L"))"#),
+        ("_P", r#"(sslength (ssget "_P" '((0 . "LINE"))))"#),
+        ("W", r#"(sslength (ssget "W" '(0 0) '(1 1)))"#),
+        ("_C", r#"(sslength (ssget "_C" '(0 0) '(1 1) '((0 . "LINE"))))"#),
+    ] {
+        let err = count(script).expect_err(script).to_string();
+        assert!(err.contains(&format!("ssget mode \"{mode}\"")), "{script}: {err}");
+    }
+    for script in [r#"(ssget '(0 0) '((0 . "LINE")))"#, "(ssget 5)"] {
+        assert!(matches!(count(script), Err(LispError::TypeError(_))), "{script}");
+    }
+}
+
+#[test]
 fn test_lisp_ssget_or_wildcard_color_and_all_entity_types() {
     let doc = build_lisp_test_doc();
     // Test -4 <OR ... OR> + layer wildcard + ACI color filter + block name wildcard

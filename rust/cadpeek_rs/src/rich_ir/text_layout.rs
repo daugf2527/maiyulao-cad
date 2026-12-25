@@ -6,8 +6,11 @@ use acadrust::entities::mtext_format::{
     MTextColor, MTextDocument, MTextLineAlignment, MTextLineSpacing, MTextParagraphAlignment,
     MTextScalar, SpanProperties,
 };
-use acadrust::entities::{LineSpacingStyle, MText};
-use acadrust::Color;
+use acadrust::entities::{EntityType, LineSpacingStyle, MText};
+use acadrust::types::Handle;
+use acadrust::xdata::XDataValue;
+use acadrust::{CadDocument, Color};
+use std::collections::HashMap;
 
 pub(crate) const EM_PER_HEIGHT: f64 = 1.28;
 
@@ -51,6 +54,76 @@ pub(crate) fn line_advance_em(font: Option<&LazyFont>, text: &str) -> f64 {
             }
         })
         .sum()
+}
+
+/// Wrap text into visual lines using the active renderer font's real glyph advance
+/// metrics (`LazyFont::advance_width`) and horizontal `width_factor`.
+/// Preserves explicit `\n` breaks, breaks ASCII word tokens on boundaries when they
+/// fit on a fresh line, and wraps wide/CJK characters per glyph.
+pub(crate) fn wrap_lines_with_font(
+    font: Option<&LazyFont>,
+    text: &str,
+    max_width_em: f64,
+    width_factor: f64,
+) -> Vec<String> {
+    if !max_width_em.is_finite() || max_width_em <= 0.0 {
+        return text.split('\n').map(|l| l.trim_end().to_string()).collect();
+    }
+    let wf = f64::from(horizontal_scale(width_factor)).max(0.25);
+    let char_w = |ch: char| advance_em(font, ch) * wf;
+    let is_ascii_word = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-' | '/');
+    let mut lines = Vec::new();
+    for raw_para in text.split('\n') {
+        let para = raw_para.trim_end_matches('\r');
+        if para.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = para.chars().collect();
+        let mut cur = String::new();
+        let mut pen = 0.0_f64;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if is_ascii_word(ch) {
+                let start = i;
+                let mut tok_w = 0.0_f64;
+                while i < chars.len() && is_ascii_word(chars[i]) {
+                    tok_w += char_w(chars[i]);
+                    i += 1;
+                }
+                if !cur.is_empty() && pen + tok_w > max_width_em && tok_w <= max_width_em {
+                    lines.push(std::mem::take(&mut cur).trim_end().to_string());
+                    pen = 0.0;
+                }
+                for &wc in &chars[start..i] {
+                    let cw = char_w(wc);
+                    if !cur.is_empty() && pen + cw > max_width_em {
+                        lines.push(std::mem::take(&mut cur).trim_end().to_string());
+                        pen = 0.0;
+                    }
+                    cur.push(wc);
+                    pen += cw;
+                }
+                continue;
+            }
+            let cw = char_w(ch);
+            if !cur.is_empty() && pen + cw > max_width_em {
+                lines.push(std::mem::take(&mut cur).trim_end().to_string());
+                pen = 0.0;
+                if ch == ' ' {
+                    i += 1;
+                    continue;
+                }
+            }
+            cur.push(ch);
+            pen += cw;
+            i += 1;
+        }
+        if !cur.trim_end().is_empty() {
+            lines.push(cur.trim_end().to_string());
+        }
+    }
+    lines
 }
 
 fn padded_space<T: Copy + PartialEq + From<u8>>(chars: &[T], i: usize) -> bool {
@@ -174,6 +247,78 @@ fn height_of(properties: &SpanProperties, base: f64) -> f64 {
     }
 }
 
+pub(crate) struct LayoutOpts<'a> {
+    pub font: Option<&'a LazyFont>,
+    pub linked_column_width: Option<f64>,
+}
+
+impl<'a> LayoutOpts<'a> {
+    pub(crate) fn new(font: Option<&'a LazyFont>, linked_column_width: Option<f64>) -> Self {
+        Self { font, linked_column_width }
+    }
+}
+
+/// Single-column wrap and alignment width for an `MTEXT`.
+///
+/// In R2007-R2013 drawings with static/dynamic columns, DXF group 41
+/// (`rectangle_width`) may hold the total multi-column span while XDATA
+/// group 48 (`column_data.width`) holds the per-column width on the lead
+/// entity. Linked continuation entities omit `ACAD_MTEXT_COLUMN_INFO` and
+/// inherit the lead entity's column width via `linked_column_width`.
+pub(crate) fn effective_wrap_width(m: &MText, linked_column_width: Option<f64>) -> f64 {
+    if m.column_data.column_type != 0
+        && m.column_data.width.is_finite()
+        && m.column_data.width > 0.0
+    {
+        m.column_data.width
+    } else if let Some(w) = linked_column_width.filter(|w| w.is_finite() && *w > 0.0) {
+        w
+    } else {
+        m.rectangle_width
+    }
+}
+
+/// Map linked continuation `MTEXT` handles (from `ACAD_MTEXT_COLUMNS_BEGIN`
+/// .. `ACAD_MTEXT_COLUMNS_END` in a lead entity's `"ACAD"` XDATA) to the
+/// lead entity's single-column width.
+pub(crate) fn collect_linked_mtext_column_widths(doc: &CadDocument) -> HashMap<Handle, f64> {
+    let mut out = HashMap::new();
+    for entity in doc.entities() {
+        let EntityType::MText(m) = entity else { continue };
+        if m.column_data.column_type == 0
+            || !m.column_data.width.is_finite()
+            || m.column_data.width <= 0.0
+        {
+            continue;
+        }
+        for rec in m.common.extended_data.records() {
+            if !rec.application_name.eq_ignore_ascii_case("ACAD") {
+                continue;
+            }
+            let mut iter = rec.values.iter();
+            while let Some(v) = iter.next() {
+                if !matches!(v, XDataValue::String(s) if s == "ACAD_MTEXT_COLUMNS_BEGIN") {
+                    continue;
+                }
+                while let Some(item) = iter.next() {
+                    match item {
+                        XDataValue::String(s) if s == "ACAD_MTEXT_COLUMNS_END" => break,
+                        XDataValue::Integer16(47) => {
+                            let _ = iter.next();
+                        }
+                        XDataValue::Handle(h) if h.value() != 0 => {
+                            out.insert(*h, m.column_data.width);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 pub(crate) fn layout<'a>(
     m: &MText,
     doc: &'a MTextDocument,
@@ -181,156 +326,214 @@ pub(crate) fn layout<'a>(
     base_width: f64,
     font: Option<&LazyFont>,
 ) -> Layout<'a> {
-    let mut runs = Vec::<Run<'a>>::new();
-    let mut incomplete = false;
-    let vertical = m.drawing_direction == DrawingDirection::TopToBottom;
+    layout_with_opts(
+        m,
+        doc,
+        base,
+        base_width,
+        LayoutOpts {
+            font,
+            linked_column_width: None,
+        },
+    )
+}
+
+struct LayoutParams<'a> {
+    font: Option<&'a LazyFont>,
+    base: f64,
+    base_width: f64,
+    wrap_width: f64,
+    gutter: f64,
+    vertical: bool,
+    ax: f64,
+    factor: f64,
+    line_spacing_style: LineSpacingStyle,
+}
+
+struct LayoutCursor {
+    down: f64,
+    bottom: f64,
+    column: f64,
+    right: f64,
+}
+
+fn layout_paragraph<'a>(
+    params: &LayoutParams<'_>,
+    para: &'a acadrust::entities::mtext_format::MTextParagraph,
+    runs: &mut Vec<Run<'a>>,
+    cur: &mut LayoutCursor,
+) -> bool {
+    if para.starts_column {
+        let column_width = params.wrap_width.max(params.base);
+        cur.column += column_width + params.gutter;
+        cur.down = 0.0;
+    }
+    let pp = &para.properties;
+    let spacing = pp.line_spacing.unwrap_or(match params.line_spacing_style {
+        LineSpacingStyle::Exactly => MTextLineSpacing::Exact(params.factor),
+        LineSpacingStyle::AtLeast => MTextLineSpacing::AtLeast(params.factor),
+    });
+    let align = match pp.alignment {
+        Some(MTextParagraphAlignment::Left) => 0.0,
+        Some(MTextParagraphAlignment::Center) => 0.5,
+        Some(MTextParagraphAlignment::Right) => 1.0,
+        _ => params.ax,
+    };
+    let mut line_begin = runs.len();
+    let mut pen = 0.0;
+    let mut tallest: f64 = 0.0;
+    cur.down += pp.spacing_before_distance(params.base).unwrap_or(0.0);
+    let finish_line =
+        |line: &mut [Run<'a>], pen: f64, tallest: f64, down: &mut f64, bottom: &mut f64| {
+            let h = if tallest > 0.0 {
+                tallest
+            } else {
+                height_of(&para.end_properties, params.base)
+            };
+            let spacing_h = if matches!(spacing, MTextLineSpacing::Exact(_)) {
+                params.base
+            } else {
+                h
+            };
+            let baseline = *down + spacing.baseline_offset(spacing_h);
+            let left = cur.column + (align - params.ax) * params.wrap_width.max(0.0) - align * pen;
+            for run in line {
+                let shift = match run.properties.line_align.unwrap_or_default() {
+                    MTextLineAlignment::Bottom => 0.0,
+                    MTextLineAlignment::Middle => 0.5 * (h - run.height),
+                    MTextLineAlignment::Top => h - run.height,
+                };
+                run.x += left;
+                run.y = shift - baseline + run.y_offset;
+            }
+            *bottom = bottom.max(baseline);
+            *down += spacing.line_pitch(spacing_h, params.factor);
+        };
+    for span in &para.spans {
+        let properties = &span.properties;
+        let height = height_of(properties, params.base);
+        let width = properties
+            .width_factor
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(params.base_width);
+        let scale = height * EM_PER_HEIGHT * f64::from(horizontal_scale(width));
+        if let Some(ref st) = span.stacking {
+            let mut st_cur = (pen, tallest, cur.down, cur.bottom, cur.right);
+            let sctx = StackSpanCtx {
+                st,
+                properties,
+                height,
+                width,
+                vertical: params.vertical,
+                column: cur.column,
+                line_pitch: spacing.line_pitch(height, params.factor),
+            };
+            if !push_stacked_span(sctx, params.font, runs, &mut st_cur) {
+                return false;
+            }
+            (pen, tallest, cur.down, cur.bottom, cur.right) = st_cur;
+            continue;
+        }
+        let mut in_run = 0usize;
+        for (i, ch) in span.text.char_indices() {
+            let advance = advance_em(params.font, ch);
+            let advance = if padded_space(span.text.as_bytes(), i) {
+                advance.max(0.56)
+            } else {
+                advance
+            } * scale;
+            if !params.vertical
+                && pen > 0.0
+                && params.wrap_width > 0.0
+                && pen + advance > params.wrap_width
+            {
+                finish_line(&mut runs[line_begin..], pen, tallest, &mut cur.down, &mut cur.bottom);
+                pen = 0.0;
+                tallest = 0.0;
+                in_run = 0;
+                line_begin = runs.len();
+            }
+            if params.vertical || in_run == 0 || in_run == RUN_CHARS || runs.is_empty() {
+                if runs.len() >= MAX_RUNS {
+                    return false;
+                }
+                runs.push(Run {
+                    text: String::new(),
+                    x: if params.vertical { cur.column } else { pen },
+                    y: if params.vertical { -cur.down - height } else { 0.0 },
+                    y_offset: 0.0,
+                    height,
+                    width,
+                    properties,
+                });
+                in_run = 0;
+            }
+            if let Some(run) = runs.last_mut() {
+                run.text.push(ch);
+            }
+            in_run += 1;
+            tallest = tallest.max(height);
+            if params.vertical {
+                cur.right = cur.right.max(cur.column + advance);
+                cur.bottom = cur.bottom.max(cur.down + height);
+                cur.down += spacing.line_pitch(height, params.factor);
+            } else {
+                pen += advance;
+            }
+        }
+    }
+    if params.vertical {
+        cur.column += spacing.line_pitch(tallest.max(params.base), params.factor);
+        cur.down = 0.0;
+    } else {
+        finish_line(&mut runs[line_begin..], pen, tallest, &mut cur.down, &mut cur.bottom);
+        cur.down += pp.spacing_after_distance(params.base).unwrap_or(0.0);
+    }
+    true
+}
+
+pub(crate) fn layout_with_opts<'a>(
+    m: &MText,
+    doc: &'a MTextDocument,
+    base: f64,
+    base_width: f64,
+    opts: LayoutOpts<'_>,
+) -> Layout<'a> {
     let attachment = m.attachment_point as i32 - 1;
     let ax = (attachment % 3) as f64 * 0.5;
     let ay = (attachment / 3) as f64 * 0.5;
-    let factor = if m.line_spacing_factor.is_finite() && m.line_spacing_factor > 0.0 {
-        m.line_spacing_factor
-    } else {
-        1.0
-    };
-    let mut down: f64 = 0.0;
-    let mut bottom: f64 = 0.0;
-    let mut column = 0.0;
-    let mut right: f64 = 0.0;
-    'paragraph: for para in &doc.paragraphs {
-        if para.starts_column {
-            let column_width = m.column_data.width.max(m.rectangle_width).max(base);
-            column += column_width + m.column_data.gutter;
-            down = 0.0;
-        }
-        let pp = &para.properties;
-        let spacing = pp.line_spacing.unwrap_or(match m.line_spacing_style {
-            LineSpacingStyle::Exactly => MTextLineSpacing::Exact(factor),
-            LineSpacingStyle::AtLeast => MTextLineSpacing::AtLeast(factor),
-        });
-        let align = match pp.alignment {
-            Some(MTextParagraphAlignment::Left) => 0.0,
-            Some(MTextParagraphAlignment::Center) => 0.5,
-            Some(MTextParagraphAlignment::Right) => 1.0,
-            _ => ax,
-        };
-        let mut line_begin = runs.len();
-        let mut pen = 0.0;
-        let mut tallest: f64 = 0.0;
-        down += pp.spacing_before_distance(base).unwrap_or(0.0);
-        let finish_line =
-            |line: &mut [Run<'a>], pen: f64, tallest: f64, down: &mut f64, bottom: &mut f64| {
-                let h = if tallest > 0.0 {
-                    tallest
-                } else {
-                    height_of(&para.end_properties, base)
-                };
-                let spacing_h = if matches!(spacing, MTextLineSpacing::Exact(_)) {
-                    base
-                } else {
-                    h
-                };
-                let baseline = *down + spacing.baseline_offset(spacing_h);
-                let left = column + (align - ax) * m.rectangle_width.max(0.0) - align * pen;
-                for run in line {
-                    let shift = match run.properties.line_align.unwrap_or_default() {
-                        MTextLineAlignment::Bottom => 0.0,
-                        MTextLineAlignment::Middle => 0.5 * (h - run.height),
-                        MTextLineAlignment::Top => h - run.height,
-                    };
-                    run.x += left;
-                    run.y = shift - baseline + run.y_offset;
-                }
-                *bottom = bottom.max(baseline);
-                *down += spacing.line_pitch(spacing_h, factor);
-            };
-        for span in &para.spans {
-            let properties = &span.properties;
-            let height = height_of(properties, base);
-            let width = properties
-                .width_factor
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(base_width);
-            let scale = height * EM_PER_HEIGHT * f64::from(horizontal_scale(width));
-            if let Some(ref st) = span.stacking {
-                let mut cur = (pen, tallest, down, bottom, right);
-                let sctx = StackSpanCtx { st, properties, height, width, vertical, column, line_pitch: spacing.line_pitch(height, factor) };
-                if !push_stacked_span(sctx, font, &mut runs, &mut cur) { incomplete = true; break 'paragraph; }
-                (pen, tallest, down, bottom, right) = cur;
-                continue;
-            }
-            let mut in_run = 0usize;
-            for (i, ch) in span.text.char_indices() {
-                let advance = advance_em(font, ch);
-                let advance = if padded_space(span.text.as_bytes(), i) {
-                    advance.max(0.56)
-                } else {
-                    advance
-                } * scale;
-                if !vertical
-                    && pen > 0.0
-                    && m.rectangle_width > 0.0
-                    && pen + advance > m.rectangle_width
-                {
-                    finish_line(
-                        &mut runs[line_begin..],
-                        pen,
-                        tallest,
-                        &mut down,
-                        &mut bottom,
-                    );
-                    pen = 0.0;
-                    tallest = 0.0;
-                    in_run = 0;
-                    line_begin = runs.len();
-                }
-                if vertical || in_run == 0 || in_run == RUN_CHARS || runs.is_empty() {
-                    if runs.len() >= MAX_RUNS {
-                        incomplete = true;
-                        break 'paragraph;
-                    }
-                    runs.push(Run {
-                        text: String::new(),
-                        x: if vertical { column } else { pen },
-                        y: if vertical { -down - height } else { 0.0 },
-                        y_offset: 0.0,
-                        height,
-                        width,
-                        properties,
-                    });
-                    in_run = 0;
-                }
-                if let Some(run) = runs.last_mut() {
-                    run.text.push(ch);
-                }
-                in_run += 1;
-                tallest = tallest.max(height);
-                if vertical {
-                    right = right.max(column + advance);
-                    bottom = bottom.max(down + height);
-                    down += spacing.line_pitch(height, factor);
-                } else {
-                    pen += advance;
-                }
-            }
-        }
-        if vertical {
-            column += spacing.line_pitch(tallest.max(base), factor);
-            down = 0.0;
+    let params = LayoutParams {
+        font: opts.font,
+        base,
+        base_width,
+        wrap_width: effective_wrap_width(m, opts.linked_column_width),
+        gutter: if m.column_data.gutter.is_finite() {
+            m.column_data.gutter.max(0.0)
         } else {
-            finish_line(
-                &mut runs[line_begin..],
-                pen,
-                tallest,
-                &mut down,
-                &mut bottom,
-            );
-            down += pp.spacing_after_distance(base).unwrap_or(0.0);
+            0.0
+        },
+        vertical: m.drawing_direction == DrawingDirection::TopToBottom,
+        ax,
+        factor: if m.line_spacing_factor.is_finite() && m.line_spacing_factor > 0.0 {
+            m.line_spacing_factor
+        } else {
+            1.0
+        },
+        line_spacing_style: m.line_spacing_style,
+    };
+    let mut runs = Vec::<Run<'a>>::new();
+    let mut cur = LayoutCursor { down: 0.0, bottom: 0.0, column: 0.0, right: 0.0 };
+    let mut incomplete = false;
+    for para in &doc.paragraphs {
+        if !layout_paragraph(&params, para, &mut runs, &mut cur) {
+            incomplete = true;
+            break;
         }
     }
     runs.retain_mut(|run| {
-        run.y += ay * bottom;
-        if vertical {
-            run.x -= ax * right;
+        run.y += ay * cur.bottom;
+        if params.vertical {
+            run.x -= ax * cur.right;
         }
         !run.text.trim().is_empty()
     });
@@ -451,5 +654,101 @@ mod tests {
         let vnum = vres.runs.iter().find(|r| r.text == "+0.05").expect("vertical numerator");
         let vden = vres.runs.iter().find(|r| r.text == "-0.02").expect("vertical denominator");
         assert!(vnum.y > vden.y, "vertical stacked runs must not overlap: vnum={:?} vden={:?}", vnum.y, vden.y);
+    }
+
+    #[test]
+    fn mtext_dynamic_columns_wrap_align_and_advance_use_column_width() {
+        let ctx = DocDecodeCtx::default_western();
+        let doc = ctx.decode_mtext_spans(r"MMMMMMMMMMMMMMMM\NBB", "");
+        let mut m = MText {
+            attachment_point: AttachmentPoint::TopRight,
+            rectangle_width: 65.0,
+            ..MText::default()
+        };
+        m.column_data.column_type = 2;
+        m.column_data.column_count = 3;
+        m.column_data.width = 18.9;
+        m.column_data.gutter = 4.3;
+
+        let res = layout(&m, &doc, 2.0, 1.0, None);
+        assert!(
+            res.runs.len() >= 3,
+            "first column must wrap at column_data.width=18.9 instead of rectangle_width=65.0, got {} runs",
+            res.runs.len()
+        );
+        let col1_y = res.runs[0].y;
+        assert!(
+            res.runs.iter().any(|r| r.text.contains('M') && r.y < col1_y),
+            "wrapped M run must advance to a lower baseline"
+        );
+        let col2 = res.runs.iter().find(|r| r.text == "BB").expect("second column run");
+        let bb_w = 2.0 * 0.56 * 2.0 * EM_PER_HEIGHT;
+        assert!(
+            ((col2.x + bb_w) - 23.2).abs() < 1e-6,
+            "TopRight col2 right-edge should sit at col1_width+gutter (23.2), got {}",
+            col2.x + bb_w
+        );
+        assert!(
+            res.runs[0].x < 0.0 && res.runs[0].x > -18.9,
+            "TopRight col1 left edge must stay within column_width=18.9, got {}",
+            res.runs[0].x
+        );
+    }
+
+    #[test]
+    fn mtext_linked_continuation_inherits_lead_column_width_and_ignores_invalid() {
+        use acadrust::xdata::ExtendedDataRecord;
+
+        let mut cad = CadDocument::new();
+        let mut lead = MText::with_value("COL1".to_string(), acadrust::Vector3::ZERO);
+        lead.rectangle_width = 320.0;
+        lead.column_data.column_type = 2;
+        lead.column_data.column_count = 3;
+        lead.column_data.width = 100.0;
+        lead.column_data.gutter = 10.0;
+
+        let mut cont = MText::with_value("A".repeat(40), acadrust::Vector3::ZERO);
+        cont.rectangle_width = 320.0;
+        let cont_h = cad.add_entity(EntityType::MText(Box::new(cont.clone()))).unwrap();
+
+        let mut unrelated = MText::with_value("A".repeat(40), acadrust::Vector3::ZERO);
+        unrelated.rectangle_width = 320.0;
+        unrelated.column_data.width = 10.0; // stale when column_type == 0
+
+        let mut rec = ExtendedDataRecord::new("ACAD");
+        rec.values = vec![
+            XDataValue::String("ACAD_MTEXT_COLUMNS_BEGIN".to_string()),
+            XDataValue::Integer16(47),
+            XDataValue::Integer16(3),
+            XDataValue::Handle(cont_h),
+            XDataValue::Handle(Handle::new(0)),
+            XDataValue::String("ACAD_MTEXT_COLUMNS_END".to_string()),
+            // Malformed block missing END must terminate cleanly without panicking.
+            XDataValue::String("ACAD_MTEXT_COLUMNS_BEGIN".to_string()),
+            XDataValue::Integer16(47),
+        ];
+        lead.common.extended_data.add_record(rec);
+        let lead_h = cad.add_entity(EntityType::MText(Box::new(lead))).unwrap();
+
+        let map = collect_linked_mtext_column_widths(&cad);
+        assert_eq!(map.get(&cont_h).copied(), Some(100.0));
+        assert!(!map.contains_key(&Handle::new(0)));
+        assert!(!map.contains_key(&lead_h));
+
+        let ctx = DocDecodeCtx::default_western();
+        let parsed = ctx.decode_mtext_spans(&"A".repeat(40), "");
+        let cont_layout = layout_with_opts(
+            &cont,
+            &parsed,
+            10.0,
+            1.0,
+            LayoutOpts {
+                font: None,
+                linked_column_width: map.get(&cont_h).copied(),
+            },
+        );
+        let other_layout = layout(&unrelated, &parsed, 10.0, 1.0, None);
+        assert!(cont_layout.runs.len() >= 2, "linked continuation must wrap at 100.0");
+        assert_eq!(other_layout.runs.len(), 1, "unlinked column_type==0 must keep rectangle_width=320.0");
     }
 }

@@ -9,6 +9,11 @@ import type { Tool } from '../../lib/types'
 const PolylineIcon = createLucideIcon('polyline', [['path', { d: 'M3 19h6V9h4a5 5 0 0 0 5-5', key: 'line' }]])
 const ArcIcon = createLucideIcon('arc', [['path', { d: 'M4 19A15 15 0 0 1 19 4', key: 'arc' }]])
 
+const EllipseIcon = createLucideIcon('ellipse', [['ellipse', { cx: 12, cy: 12, rx: 10, ry: 6, key: 'ellipse' }]])
+const HatchIcon = createLucideIcon('hatch', [['rect', { x: 3, y: 3, width: 18, height: 18, rx: 2, key: 'area' }], ['path', { d: 'M3 13 13 3M3 21 21 3M11 21l10-10', key: 'lines' }]])
+const DimensionIcon = createLucideIcon('dimension', [['path', { d: 'M3 20V6M21 20V6M3 10h18M6 7l-3 3 3 3M18 7l3 3-3 3', key: 'size' }]])
+const LeaderIcon = createLucideIcon('leader', [['path', { d: 'M4 20 14 8h7M4 14v6h6', key: 'arrow' }]])
+
 const MirrorIcon = createLucideIcon('mirror', [['path', { d: 'm3 7 5 5-5 5V7M21 7l-5 5 5 5V7M12 20v2M12 14v2M12 8v2M12 2v2', key: 'mirror' }]])
 const OffsetIcon = createLucideIcon('offset', [['path', { d: 'M4 20V10a6 6 0 0 1 6-6h10M11 20v-6a3 3 0 0 1 3-3h6', key: 'offset' }]])
 const ExtendIcon = createLucideIcon('extend', [['path', { d: 'M3 12h13M12 8l4 4-4 4M21 4v16', key: 'extend' }]])
@@ -19,7 +24,7 @@ const ChamferIcon = createLucideIcon('chamfer', [['path', { d: 'M4 20v-8l8-8h8',
 
 export type ToolButton = { id: CommandId & Tool; Icon: LucideIcon }
 /** `edits` marks the tools that change the drawing. They are only there when it can be changed. */
-export type ToolGroup = { id: 'view' | 'draw' | 'modify' | 'measure'; edits?: boolean; tools: ToolButton[] }
+export type ToolGroup = { id: 'view' | 'draw' | 'annotate' | 'modify' | 'measure'; edits?: boolean; tools: ToolButton[] }
 
 /** Every tool with a button, in order. A new command only needs a line here. */
 export const TOOL_GROUPS: ToolGroup[] = [
@@ -33,7 +38,17 @@ export const TOOL_GROUPS: ToolGroup[] = [
       { id: 'rectangle', Icon: RectangleHorizontalIcon },
       { id: 'circle', Icon: CircleIcon },
       { id: 'arc', Icon: ArcIcon },
+      { id: 'ellipse', Icon: EllipseIcon },
+      { id: 'hatch', Icon: HatchIcon },
+    ],
+  },
+  {
+    id: 'annotate',
+    edits: true,
+    tools: [
       { id: 'text', Icon: TypeIcon },
+      { id: 'dimension', Icon: DimensionIcon },
+      { id: 'leader', Icon: LeaderIcon },
     ],
   },
   {

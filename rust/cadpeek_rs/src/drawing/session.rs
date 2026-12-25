@@ -331,6 +331,15 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
     Ok([x0, y0, x1, y1])
 }
 
+/// Bounds of the listed objects, including the contents of block references.
+pub(super) fn extents_of(doc: &CadDocument, handles: &[Handle]) -> Result<Option<[f64; 4]>, String> {
+    let decode = DocDecodeCtx::from_doc(doc, None);
+    let mut ctx = ExtentsCtx::new(doc, &decode, None);
+    let mut acc = BlockExtent::default();
+    walk_extents_recursive(handles, &Mat4::IDENTITY, &mut ctx, &mut acc, 0)?;
+    Ok(acc.bbox.filter(|b| b.iter().all(|v| v.is_finite())))
+}
+
 /// Compute visible extents for any active layout (Model or PaperSpace) honoring layer
 /// visibility/frozen rules without allocating a `NormalizedScene`.
 pub(crate) fn fast_visible_layout_extents(
@@ -1110,7 +1119,8 @@ impl NativeDrawingBuilder {
             &self.doc,
             |read| {
                 validation::verify(&self.doc, read)?;
-                self.batch.new_hatches.verify(&self.doc, read).map_err(String::from)
+                self.batch.new_hatches.verify(&self.doc, read).map_err(String::from)?;
+                super::draw_order::verify(&self.doc, read, &self.batch)
             },
         )?;
         let publish_us = t_pub.elapsed().as_micros() as u64;

@@ -182,6 +182,30 @@ pub(crate) fn collect_missing_shx_fonts(
     missing_shx_fonts
 }
 
+/// Counts of custom/proxy entities actually resolved during active layout extraction.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DecodedCustomCounts {
+    pub unknown_decoded: usize,
+    pub tarch_decoded: usize,
+    pub proxy_fallback_extracted: usize,
+    pub unextracted_proxy: usize,
+}
+
+/// Discount already-decoded Tianzheng/proxy/unknown entities from raw `probe` flags
+/// before emitting `needs_oda_fallback` and `degraded_reasons`, while leaving raw
+/// `probe.tianzheng_suspected` / `probe.unknown_entities` untouched.
+pub(crate) fn unresolved_custom_flags(
+    tianzheng_suspected: bool,
+    probe_unknown_entities: usize,
+    counts: DecodedCustomCounts,
+) -> (bool, usize) {
+    let unresolved_unknown = probe_unknown_entities.saturating_sub(counts.unknown_decoded);
+    let has_decoded_custom = counts.tarch_decoded > 0 || counts.proxy_fallback_extracted > 0;
+    let unresolved_tianzheng = tianzheng_suspected
+        && (unresolved_unknown > 0 || counts.unextracted_proxy > 0 || !has_decoded_custom);
+    (unresolved_tianzheng, unresolved_unknown)
+}
+
 /// Pure priority decision for ODA fallback recommendation.
 pub(crate) fn resolve_oda_fallback(
     solid_3d: &Solid3DDominance,
@@ -300,11 +324,21 @@ pub(crate) fn collect_inspect_diagnostics(
     }
 
     let unrendered_ole = input.ole_tables.iter().filter(|o| !o.extracted).count();
+    let (unresolved_tianzheng, unresolved_unknown) = unresolved_custom_flags(
+        input.probe.tianzheng_suspected,
+        input.probe.unknown_entities,
+        DecodedCustomCounts {
+            unknown_decoded: accum.unknown_decoded_count,
+            tarch_decoded: accum.tarch_decoded_count,
+            proxy_fallback_extracted: accum.proxy_fallback_extracted_count,
+            unextracted_proxy: accum.unextracted_proxy_count,
+        },
+    );
     let (needs_oda_fallback, oda_fallback_reason) = resolve_oda_fallback(
         &solid_3d,
         unrendered_ole,
-        input.probe.tianzheng_suspected,
-        input.probe.unknown_entities,
+        unresolved_tianzheng,
+        unresolved_unknown,
         accum.unextracted_proxy_count,
     );
     let xref_status = fidelity_ext::collect_xref_status_rs(ctx.doc, input.path);
@@ -439,11 +473,11 @@ pub(crate) fn collect_inspect_diagnostics(
     if unrendered_ole > 0 {
         degraded_reasons.push(format!("ole2frame_unrendered({unrendered_ole})"));
     }
-    if input.probe.tianzheng_suspected {
+    if unresolved_tianzheng {
         degraded_reasons.push("tianzheng_suspected".to_string());
     }
-    if input.probe.unknown_entities > 0 {
-        degraded_reasons.push(format!("unknown_entities({})", input.probe.unknown_entities));
+    if unresolved_unknown > 0 {
+        degraded_reasons.push(format!("unknown_entities({unresolved_unknown})"));
     }
     if accum.unextracted_proxy_count > 0 {
         degraded_reasons.push(format!(
@@ -543,5 +577,50 @@ pub(crate) fn collect_inspect_diagnostics(
         depth_truncated_count,
         cycle_refs_count,
         dynamic_fields,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fully_decoded_tarch_clears_oda_fallback_and_degraded_flags() {
+        let (tz, unk) = unresolved_custom_flags(
+            true,
+            500,
+            DecodedCustomCounts {
+                unknown_decoded: 500,
+                tarch_decoded: 500,
+                proxy_fallback_extracted: 0,
+                unextracted_proxy: 0,
+            },
+        );
+        assert_eq!((tz, unk), (false, 0));
+    }
+
+    #[test]
+    fn partial_or_undecoded_tarch_keeps_exact_residual_counts() {
+        let (tz, unk) = unresolved_custom_flags(
+            true,
+            500,
+            DecodedCustomCounts {
+                unknown_decoded: 480,
+                tarch_decoded: 480,
+                proxy_fallback_extracted: 0,
+                unextracted_proxy: 0,
+            },
+        );
+        assert_eq!((tz, unk), (true, 20));
+
+        // Header marker with zero decoded custom entities stays fail-safe.
+        let (tz_hdr, unk_hdr) = unresolved_custom_flags(true, 0, DecodedCustomCounts::default());
+        assert_eq!((tz_hdr, unk_hdr), (true, 0));
+
+        // Non-TArch drawing with zero unknowns stays clean.
+        assert_eq!(
+            unresolved_custom_flags(false, 0, DecodedCustomCounts::default()),
+            (false, 0)
+        );
     }
 }
