@@ -17,16 +17,13 @@
 //! (`crate::domain_lexicons_disabled()`); nothing in this module reads the environment.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
 use cad_sidecar::project_graph::{
     normalize_sheet_no, DetailCallout, EquipmentMention, GlobalDesignParam, ProjectLexiconHooks,
     ScheduleDefinition, SheetFacts, SheetText,
 };
-use regex::Regex;
 
-// Token patterns below use the ASCII boundary `(?-u:\b)`: under Unicode rules CJK ideographs are
-// word characters, so `\b` never matches between them and a token (`采用C35混凝土`, `比例1:100`).
+mod lex;
 
 /// The hook bundle mapping each project-graph lexicon to its implementation in this module.
 pub fn project_lexicon_hooks() -> cad_sidecar::project_graph::ProjectLexiconHooks {
@@ -51,23 +48,6 @@ pub fn install_hooks() {
 fn extract_title_metadata(
     texts: &[SheetText],
 ) -> (String, String, Option<String>) {
-    static RE_DWG_NO: OnceLock<Regex> = OnceLock::new();
-    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
-    static RE_SCALE: OnceLock<Regex> = OnceLock::new();
-
-    let re_no = RE_DWG_NO.get_or_init(|| {
-        Regex::new(r"(?i)^(?:图\s*号|DWG\.?\s*NO\.?|DRAWING\s*NO\.?|SHEET\s*NO\.?)\s*[:：=]?\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,24})")
-            .expect("valid regex")
-    });
-    let re_title = RE_TITLE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:图\s*名|DRAWING\s*TITLE|SHEET\s*TITLE|TITLE)\s*[:：=]\s*(.+)")
-            .expect("valid regex")
-    });
-    let re_scale = RE_SCALE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:比\s*例|SCALE)\s*[:：=]?\s*(?-u:\b)(1\s*:\s*\d+(?:\.\d+)?|\d+\s*:\s*1)(?-u:\b)")
-            .expect("valid regex")
-    });
-
     let mut drawing_no: Option<String> = None;
     let mut drawing_title: Option<String> = None;
     let mut scale: Option<String> = None;
@@ -75,8 +55,8 @@ fn extract_title_metadata(
     for (idx, item) in texts.iter().enumerate() {
         let s = item.text.trim();
         if drawing_no.is_none() {
-            if let Some(cap) = re_no.captures(s) {
-                let val = cap[1].trim();
+            if let Some(cap) = lex::drawing_no(s) {
+                let val = cap.trim();
                 if !val.is_empty() && !is_label_keyword(val) {
                     drawing_no = Some(val.to_string());
                 }
@@ -87,8 +67,8 @@ fn extract_title_metadata(
             }
         }
         if drawing_title.is_none() {
-            if let Some(cap) = re_title.captures(s) {
-                let val = cap[1].trim();
+            if let Some(cap) = lex::drawing_title(s) {
+                let val = cap.trim();
                 if !val.is_empty() {
                     drawing_title = Some(val.to_string());
                 }
@@ -99,8 +79,8 @@ fn extract_title_metadata(
             }
         }
         if scale.is_none() {
-            if let Some(cap) = re_scale.captures(s) {
-                scale = Some(cap[1].replace(' ', ""));
+            if let Some(cap) = lex::printed_scale(s) {
+                scale = Some(cap.replace(' ', ""));
             }
         }
     }
@@ -215,29 +195,6 @@ fn classify_sheet_role(title: &str, texts: &[SheetText], has_native_table: bool)
 
 fn extract_global_params(sh: &SheetFacts<'_>) -> Vec<GlobalDesignParam> {
     let mut out = Vec::new();
-    static RE_CONCRETE: OnceLock<Regex> = OnceLock::new();
-    static RE_REBAR: OnceLock<Regex> = OnceLock::new();
-    static RE_SEISMIC_ZH: OnceLock<Regex> = OnceLock::new();
-    static RE_SEISMIC_EN: OnceLock<Regex> = OnceLock::new();
-    static RE_TOL: OnceLock<Regex> = OnceLock::new();
-
-    let re_concrete = RE_CONCRETE.get_or_init(|| {
-        Regex::new(r"(?-u:\b)(C(?:15|20|25|30|35|40|45|50|55|60|65|70|75|80))(?-u:\b)").expect("valid regex")
-    });
-    let re_rebar = RE_REBAR.get_or_init(|| {
-        Regex::new(r"(?-u:\b)(HPB300|HRB335|HRB400E?|HRB500E?|CRB550|CRB600H)(?-u:\b)").expect("valid regex")
-    });
-    let re_seismic_zh = RE_SEISMIC_ZH.get_or_init(|| {
-        Regex::new(r"抗震等级[：:\s为]*([特一二三四]级)").expect("valid regex")
-    });
-    let re_seismic_en = RE_SEISMIC_EN.get_or_init(|| {
-        Regex::new(r"(?i)SEISMIC\s+(?:DESIGN\s+)?(?:GRADE|CATEGORY|CLASS)\s*[:=]?\s*([A-E1-4]+)")
-            .expect("valid regex")
-    });
-    let re_tol = RE_TOL.get_or_init(|| {
-        Regex::new(r"(?i)(?-u:\b)(GB/T\s*1804-[fmcv]|ISO\s*2768-[fmcv][HKL]?)(?-u:\b)").expect("valid regex")
-    });
-
     let is_notes_sheet = sh.role == "general_notes";
     let mut seen = BTreeSet::new();
 
@@ -255,10 +212,10 @@ fn extract_global_params(sh: &SheetFacts<'_>) -> Vec<GlobalDesignParam> {
         if !has_notes_cue {
             continue;
         }
-        for cap in re_concrete.captures_iter(s) {
+        for cap in lex::concrete_grades(s) {
             // Avoid mistaking window tag C15xx / C20xx for concrete strength unless concrete context present.
             if is_notes_sheet || s.contains("混凝土") || s.contains("砼") || s.contains("CONCRETE") {
-                let val = cap[1].to_string();
+                let val = cap.to_string();
                 if seen.insert(("concrete_grade".to_string(), val.clone())) {
                     out.push(GlobalDesignParam {
                         category: "concrete_grade".to_string(),
@@ -270,8 +227,8 @@ fn extract_global_params(sh: &SheetFacts<'_>) -> Vec<GlobalDesignParam> {
                 }
             }
         }
-        for cap in re_rebar.captures_iter(s) {
-            let val = cap[1].to_string();
+        for cap in lex::rebar_grades(s) {
+            let val = cap.to_string();
             if seen.insert(("rebar_grade".to_string(), val.clone())) {
                 out.push(GlobalDesignParam {
                     category: "rebar_grade".to_string(),
@@ -282,8 +239,8 @@ fn extract_global_params(sh: &SheetFacts<'_>) -> Vec<GlobalDesignParam> {
                 });
             }
         }
-        if let Some(cap) = re_seismic_zh.captures(s) {
-            let val = cap[1].to_string();
+        if let Some(cap) = lex::seismic_grade_zh(s) {
+            let val = cap.to_string();
             if seen.insert(("seismic_grade".to_string(), val.clone())) {
                 out.push(GlobalDesignParam {
                     category: "seismic_grade".to_string(),
@@ -294,8 +251,8 @@ fn extract_global_params(sh: &SheetFacts<'_>) -> Vec<GlobalDesignParam> {
                 });
             }
         }
-        if let Some(cap) = re_seismic_en.captures(s) {
-            let val = cap[1].to_string();
+        if let Some(cap) = lex::seismic_grade_en(s) {
+            let val = cap.to_string();
             if seen.insert(("seismic_grade".to_string(), val.clone())) {
                 out.push(GlobalDesignParam {
                     category: "seismic_grade".to_string(),
@@ -306,8 +263,8 @@ fn extract_global_params(sh: &SheetFacts<'_>) -> Vec<GlobalDesignParam> {
                 });
             }
         }
-        for cap in re_tol.captures_iter(s) {
-            let val = cap[1].replace(' ', "");
+        for cap in lex::general_tolerances(s) {
+            let val = cap.replace(' ', "");
             if seen.insert(("general_tolerance".to_string(), val.clone())) {
                 out.push(GlobalDesignParam {
                     category: "general_tolerance".to_string(),
@@ -383,33 +340,6 @@ fn extract_schedule_definitions(sh: &SheetFacts<'_>) -> Vec<ScheduleDefinition> 
         }
     }
 
-    static RE_DOOR_WIN: OnceLock<Regex> = OnceLock::new();
-    static RE_EQUIP_TAG: OnceLock<Regex> = OnceLock::new();
-    static RE_DIM_PAIR: OnceLock<Regex> = OnceLock::new();
-    static RE_FIRE: OnceLock<Regex> = OnceLock::new();
-    static RE_RATING: OnceLock<Regex> = OnceLock::new();
-    static RE_QTY_LABELED: OnceLock<Regex> = OnceLock::new();
-
-    let re_dw = RE_DOOR_WIN.get_or_init(|| {
-        Regex::new(r"^(FM|M|C|GM|LM|ML|MC|D-|W-)(\d{2,4}[A-Za-z]?)$").expect("valid regex")
-    });
-    let re_eq = RE_EQUIP_TAG.get_or_init(|| {
-        Regex::new(r"(?-u:\b)(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)(?-u:\b)").expect("valid regex")
-    });
-    let re_dim = RE_DIM_PAIR.get_or_init(|| {
-        Regex::new(r"(?-u:\b)(\d{3,4})\s*[xX×*]\s*(\d{3,4})(?-u:\b)").expect("valid regex")
-    });
-    let re_fire = RE_FIRE.get_or_init(|| {
-        Regex::new(r"(甲级|乙级|丙级|\d+(?:\.\d+)?\s*(?:HR|H|MIN))").expect("valid regex")
-    });
-    let re_rating = RE_RATING.get_or_init(|| {
-        Regex::new(r"(?i)(?-u:\b)(\d+(?:\.\d+)?\s*(?:kVA|kW|MVA|MW|A|kV|V|m3/h|kPa|HP|RT|DN\d+))(?-u:\b)")
-            .expect("valid regex")
-    });
-    let re_qty_lbl = RE_QTY_LABELED.get_or_init(|| {
-        Regex::new(r"(?i)(?:数量|QTY|COUNT|TOTAL|共)\s*[:：=]?\s*(\d+)").expect("valid regex")
-    });
-
     let mut seen_tags = BTreeSet::new();
     let mut header_qty_col: Option<usize> = None;
 
@@ -428,18 +358,16 @@ fn extract_schedule_definitions(sh: &SheetFacts<'_>) -> Vec<ScheduleDefinition> 
         let joined = row.join(" ");
         // Check first cell or token for door/window schedule tag.
         let first_token = row[0].split_whitespace().next().unwrap_or("").trim();
-        if let Some(cap) = re_dw.captures(first_token) {
+        if let Some((prefix, digits)) = lex::door_window_code(first_token) {
             let tag = first_token.to_ascii_uppercase();
-            let prefix = cap[1].to_ascii_uppercase();
-            let digits = &cap[2];
+            let prefix = prefix.to_ascii_uppercase();
             let kind = if prefix.starts_with('C') || prefix.starts_with("W-") {
                 "window"
             } else {
                 "door"
             };
-            let (mut width_mm, mut height_mm) = re_dim
-                .captures(&joined)
-                .map(|c| (c[1].parse::<f64>().ok(), c[2].parse::<f64>().ok()))
+            let (mut width_mm, mut height_mm) = lex::dimension_pair(&joined)
+                .map(|(w, h)| (w.parse::<f64>().ok(), h.parse::<f64>().ok()))
                 .unwrap_or((None, None));
             if width_mm.is_none() && height_mm.is_none() {
                 // Parse standard 4-digit Chinese door/window code e.g. M1021 -> 1000 x 2100.
@@ -468,10 +396,8 @@ fn extract_schedule_definitions(sh: &SheetFacts<'_>) -> Vec<ScheduleDefinition> 
                 }
             }
 
-            let fire_rating = re_fire.captures(&joined).map(|c| c[1].to_string());
-            let mut quantity = re_qty_lbl
-                .captures(&joined)
-                .and_then(|c| c[1].parse::<usize>().ok());
+            let fire_rating = lex::fire_rating(&joined).map(str::to_string);
+            let mut quantity = lex::labeled_quantity(&joined).and_then(|c| c.parse::<usize>().ok());
             if quantity.is_none() {
                 if let Some(qcol) = header_qty_col {
                     if let Some(cell) = row.get(qcol) {
@@ -520,15 +446,14 @@ fn extract_schedule_definitions(sh: &SheetFacts<'_>) -> Vec<ScheduleDefinition> 
         }
 
         // Equipment schedule row: contains an equipment tag and an electrical/mechanical rating.
-        if let (Some(tag_cap), Some(rat_cap)) = (re_eq.captures(&joined), re_rating.captures(&joined))
+        if let (Some(tag_cap), Some(rat_cap)) =
+            (lex::equipment_tag(&joined), lex::equipment_rating(&joined))
         {
-            let tag = tag_cap[1].to_ascii_uppercase();
+            let tag = tag_cap.to_ascii_uppercase();
             // Exclude drawing numbers like A-201 / J-05 when no equipment rating is paired properly
             if is_probable_equipment_tag(&tag) && seen_tags.insert(tag.clone()) {
-                let spec = rat_cap[1].replace(' ', "");
-                let quantity = re_qty_lbl
-                    .captures(&joined)
-                    .and_then(|c| c[1].parse::<usize>().ok());
+                let spec = rat_cap.replace(' ', "");
+                let quantity = lex::labeled_quantity(&joined).and_then(|c| c.parse::<usize>().ok());
                 let mut attrs = BTreeMap::new();
                 attrs.insert("rating".to_string(), spec.clone());
                 out.push(ScheduleDefinition {
@@ -564,11 +489,6 @@ fn is_probable_equipment_tag(tag: &str) -> bool {
 
 fn extract_equipment_mentions(sh: &SheetFacts<'_>) -> Vec<EquipmentMention> {
     let mut out = Vec::new();
-    static RE_EQ_SPEC: OnceLock<Regex> = OnceLock::new();
-    let re = RE_EQ_SPEC.get_or_init(|| {
-        Regex::new(r"(?i)(?-u:\b)(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)(?-u:\b)[^0-9A-Za-z\n]{0,12}(\d+(?:\.\d+)?\s*(?:kVA|kW|MVA|MW|kV|A|HP|RT|m3/h|kPa))")
-            .expect("valid regex")
-    });
     let is_sched = sh.role == "schedule";
 
     let mut row_texts: Vec<String> = sh.texts.iter().map(|t| t.text.clone()).collect();
@@ -585,12 +505,12 @@ fn extract_equipment_mentions(sh: &SheetFacts<'_>) -> Vec<EquipmentMention> {
 
     let mut seen_on_sheet = BTreeSet::new();
     for line in row_texts {
-        for cap in re.captures_iter(&line) {
-            let tag = cap[1].to_ascii_uppercase();
+        for (tag, spec) in lex::equipment_specs(&line) {
+            let tag = tag.to_ascii_uppercase();
             if !is_probable_equipment_tag(&tag) {
                 continue;
             }
-            let spec = cap[2].trim().to_string();
+            let spec = spec.trim().to_string();
             let norm = spec.replace(' ', "").to_ascii_lowercase();
             if seen_on_sheet.insert((tag.clone(), norm.clone())) {
                 out.push(EquipmentMention {
@@ -607,32 +527,21 @@ fn extract_equipment_mentions(sh: &SheetFacts<'_>) -> Vec<EquipmentMention> {
 }
 
 fn extract_detail_callouts(sh: &SheetFacts<'_>) -> Vec<DetailCallout> {
-    static RE_INLINE_DETAIL: OnceLock<Regex> = OnceLock::new();
-    let re_inline = RE_INLINE_DETAIL.get_or_init(|| {
-        Regex::new(r"(?i)(?:DETAIL|详图|节点|大样)\s*([A-Za-z0-9]+)\s*/\s*([A-Za-z\u4e00-\u9fff]{1,4}-\d{1,4}[A-Za-z]?)")
-            .expect("valid regex")
-    });
-    static RE_BARE_FRAC: OnceLock<Regex> = OnceLock::new();
-    let re_bare = RE_BARE_FRAC.get_or_init(|| {
-        Regex::new(r"^\s*([A-Za-z0-9]{1,3})\s*/\s*([A-Za-z\u4e00-\u9fff]{1,4}-\d{1,4}[A-Za-z]?)\s*$")
-            .expect("valid regex")
-    });
-
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
 
     // 1. Inline callout text: "DETAIL 3 / A-201", "详图 3/J-05", "3 / J-05".
     for t in sh.texts {
-        if let Some(cap) = re_inline.captures(&t.text) {
-            let lbl = cap[1].trim().to_string();
-            let tgt = cap[2].trim().to_string();
+        if let Some((lbl, tgt)) = lex::inline_detail_callout(&t.text) {
+            let lbl = lbl.trim().to_string();
+            let tgt = tgt.trim().to_string();
             let key = (lbl.to_ascii_uppercase(), normalize_sheet_no(&tgt));
             if seen.insert(key) {
                 out.push((lbl, tgt, t.text.clone(), [t.x, t.y]));
             }
-        } else if let Some(cap) = re_bare.captures(&t.text) {
-            let lbl = cap[1].trim().to_string();
-            let tgt = cap[2].trim().to_string();
+        } else if let Some((lbl, tgt)) = lex::bare_detail_callout(&t.text) {
+            let lbl = lbl.trim().to_string();
+            let tgt = tgt.trim().to_string();
             let key = (lbl.to_ascii_uppercase(), normalize_sheet_no(&tgt));
             if seen.insert(key) {
                 out.push((lbl, tgt, t.text.clone(), [t.x, t.y]));
@@ -641,13 +550,6 @@ fn extract_detail_callouts(sh: &SheetFacts<'_>) -> Vec<DetailCallout> {
     }
 
     // 2. Graphical callout bubble: a Circle enclosing a numerator (detail label) above a denominator (sheet no).
-    static RE_SHEET_NO: OnceLock<Regex> = OnceLock::new();
-    let re_sheet = RE_SHEET_NO.get_or_init(|| {
-        Regex::new(r"^[A-Za-z\u4e00-\u9fff]{1,4}-\d{1,4}[A-Za-z]?$").expect("valid regex")
-    });
-    static RE_DETAIL_NUM: OnceLock<Regex> = OnceLock::new();
-    let re_num = RE_DETAIL_NUM.get_or_init(|| Regex::new(r"^[A-Za-z0-9]{1,3}$").expect("valid regex"));
-
     for c in sh.circles {
         let inside: Vec<&SheetText> = sh
             .texts
@@ -664,7 +566,7 @@ fn extract_detail_callouts(sh: &SheetFacts<'_>) -> Vec<DetailCallout> {
             sorted.sort_by(|a, b| b.y.total_cmp(&a.y));
             let top = sorted[0].text.trim();
             let bot = sorted[sorted.len() - 1].text.trim();
-            if re_num.is_match(top) && re_sheet.is_match(bot) && (sorted[0].y - sorted[sorted.len() - 1].y) > 0.0 {
+            if lex::is_detail_number(top) && lex::is_sheet_no(bot) && (sorted[0].y - sorted[sorted.len() - 1].y) > 0.0 {
                 let key = (top.to_ascii_uppercase(), normalize_sheet_no(bot));
                 if seen.insert(key) {
                     out.push((
@@ -682,17 +584,10 @@ fn extract_detail_callouts(sh: &SheetFacts<'_>) -> Vec<DetailCallout> {
 }
 
 fn collect_defined_detail_labels(sh: &SheetFacts<'_>) -> BTreeSet<String> {
-    static RE_DEF: OnceLock<Regex> = OnceLock::new();
-    let re_def = RE_DEF.get_or_init(|| {
-        Regex::new(r"(?i)(?:DETAIL|详图|节点|大样)\s*#?\s*([A-Za-z0-9]{1,3})\b|\b([A-Za-z0-9]{1,3})\s*号(?:详图|节点|大样)")
-            .expect("valid regex")
-    });
     let mut labels = BTreeSet::new();
     for t in sh.texts {
-        for cap in re_def.captures_iter(&t.text) {
-            if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
-                labels.insert(m.as_str().to_ascii_uppercase());
-            }
+        for label in lex::defined_detail_labels(&t.text) {
+            labels.insert(label.to_ascii_uppercase());
         }
     }
     // Also detect detail number inside a circle on detail sheets (where bottom text is "-" or empty).
@@ -714,21 +609,16 @@ fn collect_defined_detail_labels(sh: &SheetFacts<'_>) -> BTreeSet<String> {
 }
 
 fn extract_plan_door_window_tags(sh: &SheetFacts<'_>) -> Vec<String> {
-    static RE_TAG: OnceLock<Regex> = OnceLock::new();
-    let re_tag = RE_TAG.get_or_init(|| {
-        Regex::new(r"(?-u:\b)(FM\d{4}[A-Za-z]?|M\d{4}[A-Za-z]?|C\d{4}[A-Za-z]?|GM\d{4}[A-Za-z]?|D-\d{2,4}[A-Za-z]?|W-\d{2,4}[A-Za-z]?)(?-u:\b)")
-            .expect("valid regex")
-    });
     let mut tags = Vec::new();
     for t in sh.texts {
-        for cap in re_tag.captures_iter(&t.text) {
-            tags.push(cap[1].to_ascii_uppercase());
+        for tag in lex::plan_door_window_tags(&t.text) {
+            tags.push(tag.to_ascii_uppercase());
         }
     }
     for bname in sh.insert_block_names {
         let up = bname.trim().to_ascii_uppercase();
-        if let Some(cap) = re_tag.captures(&up) {
-            tags.push(cap[1].to_string());
+        if let Some(tag) = lex::plan_door_window_tag(&up) {
+            tags.push(tag.to_string());
         }
     }
     tags
