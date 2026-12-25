@@ -134,7 +134,7 @@ not editable targets.
 | `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
-| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
+| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. |
 
 To read the values a `set` changes, add `--include-properties` to `query`
 (MCP and Python: `include_properties`). Each row then has

@@ -85,8 +85,11 @@ pub(super) struct Batch {
     aliases: HashMap<String, Handle>,
     created: Vec<(usize, String, Option<String>, Handle)>,
     pub modified: HashSet<Handle>,
-    /// Boundaries that gained the reactor of a new associative HATCH.
-    pub linked: HashSet<Handle>,
+    /// Entities that changed but kept their geometry: boundaries that gained the reactor of a
+    /// new associative HATCH, and objects with a new layer, color, linetype or lineweight.
+    pub geometry_kept: HashSet<Handle>,
+    /// The graphics that change layer with each DIMENSION, chosen at its first layer change.
+    pub dimension_parts: HashMap<Handle, Vec<Handle>>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
     touch_counts: HashMap<Handle, usize>,
@@ -207,18 +210,18 @@ impl Batch {
         }
         Ok(())
     }
-    /// List source entities whose only change is a new link as modified. `linked`
+    /// List source entities that kept their geometry as modified. `geometry_kept`
     /// keeps exactly those, so `geometry_modified` can tell them apart.
-    pub(super) fn record_links(&mut self, original: &CadDocument) {
+    pub(super) fn record_geometry_kept(&mut self, original: &CadDocument) {
         let modified = &self.modified;
-        self.linked
+        self.geometry_kept
             .retain(|h| original.get_entity(*h).is_some() && !modified.contains(h));
-        self.modified.extend(&self.linked);
+        self.modified.extend(&self.geometry_kept);
     }
-    /// Modified entities without those that only gained a link: a new reactor
-    /// cannot invalidate what other objects take from the entity.
+    /// Modified entities without those that kept their geometry: a new reactor or
+    /// color cannot invalidate what other objects take from the entity.
     pub(super) fn geometry_modified(&self) -> HashSet<Handle> {
-        self.modified.difference(&self.linked).copied().collect()
+        self.modified.difference(&self.geometry_kept).copied().collect()
     }
     pub(super) fn touch_count(&self, h: Handle) -> usize {
         self.touch_counts.get(&h).copied().unwrap_or(0)
@@ -469,9 +472,12 @@ impl Batch {
                         )
                     ) {
                         let before_mod = self.modified.clone();
-                        let (receipt, out, ex) = derive::apply(doc, self, raw)?;
-                        self.record_non_similarity_touches(&before_mod, &out);
-                        (receipt, out, ex)
+                        let done = derive::apply(doc, self, raw)?;
+                        // A linked hatch has to follow a move, but not a new color or layer.
+                        if !done.appearance_only {
+                            self.record_non_similarity_touches(&before_mod, &done.handles);
+                        }
+                        (done.receipt, done.handles, done.existing)
                     } else {
                         let op: Operation =
                             serde_json::from_value(raw).map_err(|e| e.to_string())?;

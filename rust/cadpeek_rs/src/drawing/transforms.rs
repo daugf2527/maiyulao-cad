@@ -182,14 +182,30 @@ pub(super) fn validate_transform(doc: &CadDocument, e: &EntityType) -> Result<()
     )
 }
 
-fn placement(
-    doc: &CadDocument,
-    e: &EntityType,
-    etype: &str,
-    block: Option<&str>,
-    in_place: bool,
-) -> Result<(), String> {
-    let c = e.common();
+/// Checks for an edit that only changes the layer, color, linetype or lineweight. The object
+/// stays where it is, so its links, its plane and its block do not matter. The readback still
+/// compares all of them with the source.
+pub(super) fn validate_appearance(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+    unlocked_in_model(doc, e.common())?;
+    match e {
+        EntityType::Hatch(hatch) if !hatch.is_mpolygon => Ok(()),
+        EntityType::Dimension(_)
+        | EntityType::Point(_)
+        | EntityType::Wipeout(_)
+        | EntityType::Line(_)
+        | EntityType::LwPolyline(_)
+        | EntityType::Circle(_)
+        | EntityType::Arc(_)
+        | EntityType::Ellipse(_)
+        | EntityType::Spline(_)
+        | EntityType::Text(_)
+        | EntityType::MText(_) => Ok(()),
+        _ if cad_kernel::is_insert(e) => Ok(()),
+        _ => Err(format!("unsupported entity {} for set", e.as_entity().entity_type())),
+    }
+}
+
+fn unlocked_in_model(doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> Result<(), String> {
     if c.owner_handle
         != doc
             .block_records
@@ -202,6 +218,18 @@ fn placement(
     if doc.layers.get(&c.layer).is_none_or(|l| l.is_locked()) {
         return Err(format!("locked or missing layer {}", c.layer));
     }
+    Ok(())
+}
+
+fn placement(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+    in_place: bool,
+) -> Result<(), String> {
+    let c = e.common();
+    unlocked_in_model(doc, c)?;
     if let Some(id) = c.xdictionary_handle {
         return Err(format!("protected extension dictionary {id}"));
     }
