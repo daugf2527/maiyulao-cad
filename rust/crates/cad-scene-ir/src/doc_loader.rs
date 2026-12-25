@@ -2628,9 +2628,10 @@ pub fn entity_aci_rs(e: &EntityType, layer_states: &HashMap<String, LayerState>)
     let c = e.common();
     match c.color {
         Color::ByLayer => get_ascii_ci(layer_states, &c.layer)
-            .map(|ls| ls.aci)
+            .map(|ls| cad_kernel::reported_aci(ls.aci, ls.true_color.map(|(r, g, b)| [r, g, b])))
             .unwrap_or(7),
         Color::ByBlock => 7,
+        Color::Rgb { r, g, b } => cad_kernel::reported_aci(7, Some([r, g, b])),
         _ => c.color.index().unwrap_or(7),
     }
 }

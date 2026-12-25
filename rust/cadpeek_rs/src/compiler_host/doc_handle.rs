@@ -297,9 +297,10 @@ fn build_summary_layers(
         let frozen = st.is_some_and(|s| s.frozen);
         let off = st.is_some_and(|s| s.off);
         let hidden = st.is_some_and(|s| !s.visible);
-        let color = st.map_or(7, |s| s.aci);
+        let rgb = st.and_then(|s| s.true_color).map(|(r, g, b)| [r, g, b]);
+        let color = cad_kernel::reported_aci(st.map_or(7, |s| s.aci), rgb);
         let name = layer.name.clone();
-        layers_out.push(json!({
+        let mut entry = json!({
             "name": name,
             "frozen": frozen,
             "off": off,
@@ -308,7 +309,11 @@ fn build_summary_layers(
             "visible_count": ctx.visible_by_layer.get(&name).copied().unwrap_or(0),
             "hidden_count": ctx.hidden_by_layer.get(&name).copied().unwrap_or(0),
             "raw_top_level_count": ctx.raw_by_layer.get(&name).copied().unwrap_or(0),
-        }));
+        });
+        if let Some(rgb) = rgb {
+            entry["rgb"] = json!(rgb);
+        }
+        layers_out.push(entry);
     }
     for (name, &raw_cnt) in &ctx.raw_by_layer {
         if seen.insert(name.to_ascii_lowercase()) {

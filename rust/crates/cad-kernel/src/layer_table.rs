@@ -20,6 +20,19 @@ pub struct NormalizedLayerState {
     pub true_color: Option<(u8, u8, u8)>,
 }
 
+/// ACI reported for a resolved color: the nearest palette entry for a true color, else `aci`.
+///
+/// Scene rows and layer states keep ACI 7 as the placeholder for an RGB or color book color.
+/// Output reports the nearest ACI instead, so callers that read only `aci` or `color` still get a
+/// close color, and the exact value goes in a separate `rgb` field.
+#[inline]
+pub fn reported_aci(aci: u16, rgb: Option<[u8; 3]>) -> u16 {
+    match rgb {
+        Some([r, g, b]) => u16::from(acadrust::types::nearest_aci(r, g, b)),
+        None => aci,
+    }
+}
+
 /// Summary of a non-plotting layer (`Defpoints` or `Layer.is_plottable == false`) excluded from
 /// default area/loop calculations, exposed so exclusions are always visible and reversible.
 #[derive(Debug, Clone, Serialize)]
@@ -223,6 +236,15 @@ mod tests {
         fn is_nonplot_in_source(&self) -> bool {
             self.1
         }
+    }
+
+    #[test]
+    fn reported_aci_uses_nearest_palette_entry_for_true_color() {
+        assert_eq!(reported_aci(30, None), 30);
+        assert_eq!(reported_aci(7, Some([255, 0, 0])), 1);
+        assert_eq!(reported_aci(7, Some([255, 255, 255])), 7);
+        // 16744448 (0xFF8000) is closest to ACI 30 (255, 127, 0).
+        assert_eq!(reported_aci(7, Some([255, 128, 0])), 30);
     }
 
     #[test]

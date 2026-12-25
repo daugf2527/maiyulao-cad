@@ -39,7 +39,7 @@ pub use geom2d::{
 };
 pub use layer_table::{
     build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, normalize_vp_frozen_names,
-    resolve_effective_layer, resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable,
+    reported_aci, resolve_effective_layer, resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable,
     NormalizedLayerState, PlottableEntity,
 };
 pub use mat2d::{

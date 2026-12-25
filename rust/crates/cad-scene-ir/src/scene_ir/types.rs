@@ -370,7 +370,7 @@ impl Serialize for QueryEntity<'_> {
             source_ref: viewport_ref.map(|(row, hash)| source::viewport_key(e.handle, row, hash)),
             etype: &e.etype,
             layer: &e.layer,
-            aci: if e.aci == 0 { 7 } else { e.aci },
+            aci: cad_kernel::reported_aci(if e.aci == 0 { 7 } else { e.aci }, e.rgb),
             rgb: e.rgb,
             own,
             space: &e.space,
