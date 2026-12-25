@@ -53,7 +53,7 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
 ]
 
 /** Short names of AutoCAD commands that are not here, such as S for STRETCH. They must not start another command instead. */
-const OTHERS = new Set(['B', 'D', 'EXT', 'FI', 'G', 'GR', 'HE', 'LI', 'OP', 'PA', 'R', 'RE', 'S', 'UN'])
+const OTHERS = new Set(['ARR', 'B', 'D', 'DL', 'DR', 'ER', 'EXT', 'FI', 'G', 'GR', 'HE', 'LI', 'MLE', 'OP', 'PA', 'R', 'RE', 'S', 'UN'])
 export const isOther = (typed: string) => OTHERS.has(typed.toUpperCase())
 
 /** What to type for a command, as short as it gets. */
