@@ -361,11 +361,14 @@ fn reconcile(
             for (end, (point, j)) in [(edge.p0, prev), (edge.p1, next)].into_iter().enumerate() {
                 let key = super::identity::edge(point, point);
                 let side = super::clipped::support(doc, plan.handles[j], j, &plan.fixed)?;
+                let neighbour = plan.edges[j];
+                let anchor = if end == 0 { neighbour.p0 } else { neighbour.p1 };
                 groups.entry(key).or_insert_with(Vec::new).push((
                     (id, slot),
                     end,
                     cut.corners[end],
                     side,
+                    anchor,
                 ));
             }
         }
@@ -388,16 +391,21 @@ fn reconcile(
                 && geometry::incident(moved, p)
                 && group.iter().all(|t| geometry::incident(t.3, p))
         };
+        // Picking the smaller rounded intersection on both moves can select
+        // opposite supports on the way back, losing one ULP each cycle.
+        // Rank certified candidates by the unchanged end of the neighbouring
+        // edge, independent of traversal order, handle numbering and motion.
         let point = group
             .iter()
+            .filter(|t| valid(&t.2))
+            .min_by(|a, b| a.4.x.total_cmp(&b.4.x).then(a.4.y.total_cmp(&b.4.y)))
             .map(|t| t.2)
-            .find(valid)
             .or_else(|| {
                 rounding_box(first)
                     .find(|&p| group.iter().all(|t| super::identity::adjacent(t.2, p)) && valid(&p))
             })
             .ok_or_else(|| invalid("conflicting HATCH support positions"))?;
-        for ((id, slot), end, _, _) in group {
+        for ((id, slot), end, _, _, _) in group {
             let plan = plans
                 .get_mut(&id)
                 .ok_or_else(|| invalid("missing HATCH proposal"))?;

@@ -74,6 +74,96 @@ fn request(line: Handle, x: f64) -> Value {
     json!([op])
 }
 
+// The supports on the two sides of this wall intersect its offset at
+// neighbouring f64 values. Swapping construction order changes handle order.
+fn shared_rounding_case(upper: f64, reverse: bool) -> (CadDocument, Handle) {
+    let top = [(16., 100.), (48., 100.), (48., 104.), (upper, 104.)];
+    let bottom = [(48., 100.), (16., 100.), (15.9, 96.), (48., 96.)];
+    let (first, second) = if reverse {
+        (bottom, top)
+    } else {
+        (top, bottom)
+    };
+    let (mut doc, ids, owner) = super::reconnect::linked(&first, false);
+    let mut path = BoundaryPath::external();
+    for (i, (&(x, y), &(u, v))) in second.iter().zip(second.iter().cycle().skip(1)).enumerate() {
+        let id = if i == 0 {
+            ids[0]
+        } else {
+            let h = doc
+                .add_entity(EntityType::Line(Line::from_coords(x, y, 0., u, v, 0.)))
+                .unwrap();
+            doc.get_entity_mut(h)
+                .unwrap()
+                .common_mut()
+                .reactors
+                .push(owner);
+            h
+        };
+        path.boundary_handles.push(id);
+        path.add_edge(BoundaryEdge::Line(LineEdge {
+            start: Vector2::new(x, y),
+            end: Vector2::new(u, v),
+        }));
+    }
+    let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+        panic!()
+    };
+    fill.paths.push(path);
+    fill.seed_points = vec![Vector2::new(32., 102.), Vector2::new(32., 98.)];
+    (doc, ids[0])
+}
+
+#[test]
+fn shared_rounding_does_not_drift_on_repeated_inverse_moves() {
+    for reverse in [false, true] {
+        let (doc, wall) = shared_rounding_case(16.1_f64.next_up(), reverse);
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = dir.path().join("original.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let original = DwgReader::from_file(&src).unwrap().read().unwrap();
+        for step in 0..6 {
+            let dst = dir.path().join(format!("step{step}.dwg"));
+            let dy = if step % 2 == 0 { 0.5 } else { -0.5 };
+            let mut op = move_line(wall, [0., dy]);
+            op["on_association"] = json!("reconnect");
+            edit(&src, &dst, json!([op])).unwrap();
+            let saved = DwgReader::from_file(&dst).unwrap().read().unwrap();
+            if step % 2 == 0 {
+                let Some(EntityType::Line(line)) = saved.get_entity(wall) else {
+                    panic!()
+                };
+                assert_eq!(line.start.y, 100.5);
+                assert_eq!(line.end.y, 100.5);
+            } else {
+                for entity in original.entities() {
+                    assert_eq!(saved.get_entity(entity.common().handle), Some(entity));
+                }
+            }
+            src = dst;
+        }
+    }
+}
+
+#[test]
+fn shared_rounding_refuses_incompatible_supports_in_either_order() {
+    for reverse in [false, true] {
+        let (doc, wall) = shared_rounding_case(17., reverse);
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("original.dwg");
+        let dst = dir.path().join("out.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let mut op = move_line(wall, [0., 0.5]);
+        op["on_association"] = json!("reconnect");
+        let error = edit(&src, &dst, json!([op])).unwrap_err();
+        assert!(
+            error.contains("conflicting HATCH support positions"),
+            "{error}"
+        );
+        assert!(!dst.exists());
+    }
+}
+
 #[test]
 fn reconnect_drives_two_dimensions_once_and_leaves_the_fixed_end_alone() {
     let dir = tempfile::tempdir().unwrap();
