@@ -11,8 +11,9 @@ use acadrust::{
     entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags as Flags},
     CadDocument, EntityType, Handle, Vector2,
 };
-use geo::{kernels::RobustKernel, Kernel, Orientation};
+use geo::{kernels::RobustKernel, Intersects, Kernel, Orientation, Polygon, Relate};
 use kurbo::{Line, Point, Vec2};
+use std::collections::BTreeMap;
 
 fn invalid(message: &'static str) -> CadError {
     CadError::invalid_args(message)
@@ -143,64 +144,76 @@ pub(in crate::drawing) fn verify_reconnected(
     if fill.paths.len() == 1 && fill.paths.first().is_some_and(mixed) {
         super::arc_reconnect::verify(doc, id, target)
     } else {
-        if let [path] = fill.paths.as_slice() {
-            let edges = segments(path)?;
-            if ordered(doc, path, &edges, None).is_err() {
-                super::clipped::resolve(doc, path, &edges, target)?;
-                return Ok(());
+        let mut found = false;
+        for path in &fill.paths {
+            if path.boundary_handles.contains(&target) {
+                resolve(doc, path, &segments(path)?, target)?;
+                found = true;
             }
         }
-        super::repartition::verify_line_paths(doc, id, target).map(|_| ())
+        found
+            .then_some(())
+            .ok_or_else(|| invalid("lost HATCH driver"))
     }
 }
 
-pub(in crate::drawing) fn reconnect(
-    doc: &mut CadDocument,
-    id: Handle,
+fn resolve(
+    doc: &CadDocument,
+    path: &BoundaryPath,
+    edges: &[Line],
+    target: Handle,
+) -> Result<(Vec<Handle>, bool), CadError> {
+    match ordered(doc, path, edges, None) {
+        Ok(handles) => Ok((handles, false)),
+        Err(_) if path.is_polyline() => {
+            Ok((super::clipped::resolve(doc, path, edges, target)?, true))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+struct Proposal {
+    edges: Vec<Line>,
+    handles: Vec<Handle>,
+    clipped: bool,
+    indices: [usize; 3],
+    corners: [Point; 2],
+}
+
+struct Plan {
+    before: Polygon,
+    after: Polygon,
+    edges: Vec<Line>,
+    neighbours: Vec<(Handle, Line)>,
+    interval: (Line, Line),
+}
+
+fn solve(
+    doc: &CadDocument,
+    path: &BoundaryPath,
     target: Handle,
     delta: [f64; 2],
-) -> Result<Vec<(Handle, SupportChange)>, CadError> {
-    let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
-        return Err(invalid("missing HATCH"));
-    };
-    let mut owners = fill
-        .paths
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.boundary_handles.contains(&target));
-    let (index, path) = owners
-        .next()
-        .ok_or_else(|| invalid("missing HATCH support"))?;
-    if owners.next().is_some() {
-        return Err(invalid("reconnect target drives multiple HATCH paths"));
+) -> Result<Proposal, CadError> {
+    let edges = segments(path)?;
+    super::identity::unique(path)?;
+    if edges.len() != path.boundary_handles.len() {
+        return Err(invalid(
+            "inconsistent support count across one or multiple HATCH paths",
+        ));
     }
-    validate_path(path)?;
-    if mixed(path) {
-        if fill.paths.len() != 1 {
-            return Err(invalid("mixed reconnect requires one HATCH loop"));
-        }
-        return super::arc_reconnect::reconnect(doc, id, target, delta);
-    }
-    let mut edges = segments(path)?;
-    let (handles, clipped) = match ordered(doc, path, &edges, None) {
-        Ok(handles) => (handles, false),
-        Err(_) if fill.paths.len() == 1 && path.is_polyline() => {
-            (super::clipped::resolve(doc, path, &edges, target)?, true)
-        }
-        Err(e) => return Err(e),
-    };
+    let (handles, clipped) = resolve(doc, path, &edges, target)?;
     let i = handles
         .iter()
         .position(|&h| h == target)
         .ok_or_else(|| invalid("missing moved HATCH support"))?;
-    let old = edges[i];
-    let before = region(&edges, old)?;
+    if edges.len() < 3 {
+        return Err(invalid("degenerate HATCH loop"));
+    }
     // A valid simple ring has at least three edges. Keep both endpoints
     // of every unrelated segment, even at a one-ULP junction.
     let prev = (i + edges.len() - 1) % edges.len();
     let next = (i + 1) % edges.len();
-    let indices = [i, prev, next];
-    let original = indices.map(|j| edges[j]);
+
     let straight = |chord| Span { chord, arc: None };
     let support = |j: usize| {
         if clipped {
@@ -215,15 +228,103 @@ pub(in crate::drawing) fn reconnect(
         straight(support(next)?),
         delta,
     )?;
+    Ok(Proposal {
+        edges,
+        handles,
+        clipped,
+        indices: [i, prev, next],
+        corners: [a, b],
+    })
+}
+
+// The common rounding box is a subset of the first corner's box.
+// Try unchanged components first, then the adjacent representable values.
+// All points are rechecked against the original supports.
+fn rounding_box(p: Point) -> impl Iterator<Item = Point> {
+    let values = |a: f64| [a, a.next_down(), a.next_up()];
+    values(p.x)
+        .into_iter()
+        .flat_map(move |x| values(p.y).into_iter().map(move |y| Point::new(x, y)))
+}
+
+// Group only identical stored corners. Each choice must still be certified
+// on the translated driver and every incident physical support. Never average
+// the intersections or let traversal order choose the winner.
+fn reconcile(
+    doc: &CadDocument,
+    plans: &mut BTreeMap<usize, Proposal>,
+    source: Line,
+    moved: Line,
+) -> Result<(), CadError> {
+    let mut groups = BTreeMap::new();
+    for (&id, plan) in plans.iter() {
+        let [i, prev, next] = plan.indices;
+        let edge = plan.edges[i];
+        for (end, (point, j)) in [(edge.p0, prev), (edge.p1, next)].into_iter().enumerate() {
+            let key = super::identity::edge(point, point);
+            let side = super::identity::support(doc, plan.handles[j])?;
+            groups
+                .entry(key)
+                .or_insert_with(Vec::new)
+                .push((id, end, plan.corners[end], side));
+        }
+    }
+    for mut group in groups.into_values().filter(|g| g.len() > 1) {
+        crate::drawing::path::check_pairs(group.len(), group.len())
+            .map_err(CadError::invalid_args)?;
+        group.sort_by(|a, b| a.2.x.total_cmp(&b.2.x).then(a.2.y.total_cmp(&b.2.y)));
+        let first = group[0].2;
+        let side = |p: Point| {
+            RobustKernel::orient2d(
+                geometry::coords(source.p0).into(),
+                geometry::coords(source.p1).into(),
+                geometry::coords(p).into(),
+            )
+        };
+        let valid = |&p: &Point| {
+            p.is_finite()
+                && side(p) == side(first)
+                && geometry::incident(moved, p)
+                && group.iter().all(|t| geometry::incident(t.3, p))
+        };
+        let point = group
+            .iter()
+            .map(|t| t.2)
+            .find(valid)
+            .or_else(|| {
+                rounding_box(first)
+                    .find(|&p| group.iter().all(|t| super::identity::adjacent(t.2, p)) && valid(&p))
+            })
+            .ok_or_else(|| invalid("conflicting HATCH support positions"))?;
+        for (id, end, _, _) in group {
+            let plan = plans
+                .get_mut(&id)
+                .ok_or_else(|| invalid("missing HATCH proposal"))?;
+            plan.corners[end] = point;
+        }
+    }
+    Ok(())
+}
+
+fn finish(doc: &CadDocument, proposal: Proposal, seeds: &[Vector2]) -> Result<Plan, CadError> {
+    let Proposal {
+        mut edges,
+        handles,
+        clipped,
+        indices: [i, prev, next],
+        corners: [a, b],
+    } = proposal;
+    let old = edges[i];
+    let before = region(&edges, old)?;
+    let indices = [prev, next];
+    let original = indices.map(|j| edges[j]);
     edges[prev].p1 = a;
     edges[i] = Line::new(a, b);
     edges[next].p0 = b;
-    let mut changes = Vec::new();
+    let mut neighbours = Vec::new();
     for (j, previous) in indices.into_iter().zip(original) {
         let h = handles[j];
-        let line = if clipped && h == target {
-            super::clipped::driver(super::identity::support(doc, h)?, previous, edges[j], delta)?
-        } else if clipped {
+        let line = if clipped {
             let source = super::identity::support(doc, h)?;
             let Some(line) = super::clipped::neighbour(source, previous, edges[j])? else {
                 continue;
@@ -232,33 +333,184 @@ pub(in crate::drawing) fn reconnect(
         } else {
             oriented(doc, h, previous, edges[j])?
         };
-        changes.push((h, SupportChange::Straight(line)));
+        neighbours.push((h, line));
     }
     let after = region(&edges, edges[i])?;
-    validate_region(&before, &after, &fill.seed_points)?;
-    for (other, sibling) in fill.paths.iter().enumerate() {
-        if other == index {
-            continue;
-        }
-        validate_path(sibling)?;
-        if changes
-            .iter()
-            .any(|(h, _)| sibling.boundary_handles.contains(h))
-        {
-            return Err(invalid("changed neighbour drives another HATCH path"));
-        }
-        let ring = segments(sibling)?;
-        ordered(doc, sibling, &ring, None)?;
-        let first = *ring.first().ok_or_else(|| invalid("empty sibling loop"))?;
-        let island = region(&ring, first)?;
-        if super::lines::nested(&before, &island)? != super::lines::nested(&after, &island)? {
-            return Err(invalid("reconnect changes HATCH nesting"));
+    validate_region(&before, &after, seeds)?;
+    Ok(Plan {
+        before,
+        after,
+        interval: (old, edges[i]),
+        edges,
+        neighbours,
+    })
+}
+
+// Each visible interval can occupy only part of the physical driver.
+// A repeated corner must have one destination. Preserve the order of all
+// cuts and use the outermost cuts to decide which free ends must extend.
+fn driver(source: Line, plans: &BTreeMap<usize, Plan>, delta: [f64; 2]) -> Result<Line, CadError> {
+    let mut cuts = Vec::new();
+    let axis = source.p1 - source.p0;
+    let project = |p: Point| (p - source.p0).dot(axis);
+    for plan in plans.values() {
+        let (old, new) = plan.interval;
+        for (p, q) in [(old.p0, new.p0), (old.p1, new.p1)] {
+            if !project(p).is_finite() || !project(q).is_finite() {
+                return Err(invalid("unrepresentable HATCH cut"));
+            }
+            cuts.push((p, q));
         }
     }
+    cuts.sort_by(|a, b| project(a.0).total_cmp(&project(b.0)));
+    cuts.dedup();
+    for pair in cuts.windows(2) {
+        let [(p, a), (q, b)] = [pair[0], pair[1]];
+        if project(p) >= project(q) || project(a) >= project(b) {
+            return Err(invalid("conflicting HATCH support positions"));
+        }
+    }
+    let (Some(&(a, c)), Some(&(b, d))) = (cuts.first(), cuts.last()) else {
+        return Err(invalid("missing HATCH support"));
+    };
+    super::clipped::driver(source, Line::new(a, b), Line::new(c, d), delta)
+}
+
+// Equal polygon DE-9IM matrices alone allow a contact to migrate from
+// one edge to another. Track the participating endpoints by edge index.
+fn check_contacts(plan: &Plan, before: &Polygon, after: &Polygon) -> Result<(), CadError> {
+    crate::drawing::path::check_pairs(plan.edges.len(), before.exterior().0.len())
+        .map_err(CadError::invalid_args)?;
+    let contacts = |a: geo::Line, b: geo::Line| {
+        [
+            b.intersects(&a.start),
+            b.intersects(&a.end),
+            a.intersects(&b.start),
+            a.intersects(&b.end),
+        ]
+    };
+    let stationary = before == after;
+    for (a, b) in plan
+        .before
+        .exterior()
+        .lines()
+        .zip(plan.after.exterior().lines())
+    {
+        if a == b && stationary {
+            continue;
+        }
+        for (c, d) in before.exterior().lines().zip(after.exterior().lines()) {
+            if (a != b || c != d) && contacts(a, c) != contacts(b, d) {
+                return Err(invalid("reconnect changes HATCH contact endpoints"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_regions(
+    doc: &CadDocument,
+    paths: &[BoundaryPath],
+    plans: &BTreeMap<usize, Plan>,
+    changes: &BTreeMap<Handle, Line>,
+) -> Result<(), CadError> {
+    for (i, path) in paths.iter().enumerate() {
+        if let Some(plan) = plans.get(&i) {
+            for (_, other) in plans.range(..i) {
+                let old = plan.before.relate(&other.before);
+                if !(old.is_disjoint() || old.is_touches())
+                    || old != plan.after.relate(&other.after)
+                {
+                    return Err(invalid("reconnect changes shared HATCH adjacency"));
+                }
+                if old.is_touches() {
+                    check_contacts(plan, &other.before, &other.after)?;
+                }
+            }
+        } else {
+            if path
+                .boundary_handles
+                .iter()
+                .any(|h| changes.contains_key(h))
+            {
+                return Err(invalid("changed neighbour drives another HATCH path"));
+            }
+            let ring = segments(path)?;
+            ordered(doc, path, &ring, None)?;
+            let first = *ring.first().ok_or_else(|| invalid("empty sibling loop"))?;
+            let island = region(&ring, first)?;
+            for plan in plans.values() {
+                let old = plan.before.relate(&island);
+                if old.is_touches() && old == plan.after.relate(&island) {
+                    check_contacts(plan, &island, &island)?;
+                    continue;
+                }
+                if super::lines::nested(&plan.before, &island)?
+                    != super::lines::nested(&plan.after, &island)?
+                {
+                    return Err(invalid("reconnect changes HATCH nesting"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::drawing) fn reconnect(
+    doc: &mut CadDocument,
+    id: Handle,
+    target: Handle,
+    delta: [f64; 2],
+) -> Result<Vec<(Handle, SupportChange)>, CadError> {
+    let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
+        return Err(invalid("missing HATCH"));
+    };
+    if let [path] = fill.paths.as_slice() {
+        if mixed(path) {
+            validate_path(path)?;
+            return super::arc_reconnect::reconnect(doc, id, target, delta);
+        }
+    }
+    let mut proposals = BTreeMap::new();
+    for (i, path) in fill.paths.iter().enumerate() {
+        crate::cache_version::check_cancelled()?;
+        validate_path(path)?;
+        if !path.boundary_handles.contains(&target) {
+            continue;
+        }
+        proposals.insert(i, solve(doc, path, target, delta)?);
+    }
+    crate::drawing::path::check_pairs(proposals.len(), fill.paths.len())
+        .map_err(CadError::invalid_args)?;
+    let source = super::identity::support(doc, target)?;
+    if proposals.len() > 1 {
+        let offset = Vec2::new(delta[0], delta[1]);
+        let moved = Line::new(shifted(source.p0, offset)?, shifted(source.p1, offset)?);
+        reconcile(doc, &mut proposals, source, moved)?;
+    }
+    let mut plans = BTreeMap::new();
+    let mut changes = BTreeMap::new();
+    for (i, proposal) in proposals {
+        let plan = finish(doc, proposal, &fill.seed_points)?;
+        for &(h, line) in &plan.neighbours {
+            if changes.insert(h, line).is_some_and(|old| old != line) {
+                return Err(invalid("conflicting HATCH support positions"));
+            }
+        }
+        plans.insert(i, plan);
+    }
+    let line = driver(source, &plans, delta)?;
+    changes.insert(target, line);
+    check_regions(doc, &fill.paths, &plans, &changes)?;
     let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(id) else {
         return Err(CadError::runtime("lost HATCH"));
     };
-    write(&mut fill.paths[index], &edges);
+    for (index, plan) in plans {
+        write(&mut fill.paths[index], &plan.edges);
+    }
     fill.common.raw_record = None;
-    Ok(changes)
+    Ok(changes
+        .into_iter()
+        .map(|(h, l)| (h, SupportChange::Straight(l)))
+        .collect())
 }

@@ -70,7 +70,9 @@ pub(in crate::drawing) fn move_support(
             }
             batch.retired_links.insert((id, h), "HATCH boundary");
         }
-        if local.len() > 3 || !local.contains(&target) || (!continuation.is_empty() && local.len()!=3) {
+        // The solver validates two neighbours per path. Explicit chains
+        // additionally require one unambiguous pair per driver.
+        if !local.contains(&target) || (!continuation.is_empty() && local.len() != 3) {
             return Err("expected the moved edge and its two neighbours".into());
         }
     }

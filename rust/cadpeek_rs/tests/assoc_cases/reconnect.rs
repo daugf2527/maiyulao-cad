@@ -404,3 +404,322 @@ fn reconnect_refuses_partial_coverage_or_a_parallel_offset() {
         assert!(!out.exists());
     }
 }
+
+// Preserve the same geometry and DIMASSOC graph as the two-HATCH control.
+// A support shared by two paths needs only one reactor to their common owner.
+fn paired_paths(skew: f64, swap: bool) -> (CadDocument, Handle, Handle, [Handle; 3]) {
+    let (mut doc, wall, [owner, extra], dims) = super::shared::rooms(skew);
+    let Some(EntityType::Hatch(other)) = doc.remove_entity(extra) else {
+        panic!()
+    };
+    for &h in &other.paths[0].boundary_handles {
+        let reactors = &mut doc.get_entity_mut(h).unwrap().common_mut().reactors;
+        reactors.retain(|&id| id != extra);
+        if h != wall {
+            reactors.push(owner);
+        }
+    }
+    let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+        panic!()
+    };
+    fill.paths.extend(other.paths);
+    fill.seed_points.extend(other.seed_points);
+    if swap {
+        fill.paths.swap(0, 1);
+    }
+    (doc, wall, owner, dims)
+}
+
+fn check_paired_paths(before: &CadDocument, saved: &CadDocument, owner: Handle, x: f64) {
+    let (Some(EntityType::Hatch(old)), Some(EntityType::Hatch(new))) =
+        (before.get_entity(owner), saved.get_entity(owner))
+    else {
+        panic!()
+    };
+    assert!(new.is_associative);
+    assert_eq!(new.seed_points, old.seed_points);
+    let mut paths = old.paths.clone();
+    assert_eq!(paths.len(), 2);
+    for path in &mut paths {
+        for edge in &mut path.edges {
+            let BoundaryEdge::Line(line) = edge else {
+                panic!()
+            };
+            for p in [&mut line.start, &mut line.end] {
+                if p.x == 0. {
+                    p.x = x;
+                }
+            }
+        }
+    }
+    assert_eq!(new.paths, paths);
+    for e in before.entities() {
+        let EntityType::Line(line) = e else { continue };
+        if !line.common.reactors.contains(&owner) {
+            continue;
+        }
+        let Some(EntityType::Line(next)) = saved.get_entity(line.common.handle) else {
+            panic!()
+        };
+        let at_wall = |mut p: Vector3| {
+            if p.x == 0. {
+                p.x = x;
+            }
+            p
+        };
+        assert_eq!(next.start, at_wall(line.start));
+        assert_eq!(next.end, at_wall(line.end));
+        assert_eq!(next.common.reactors, line.common.reactors);
+        for id in line.common.reactors.iter().filter(|&&id| id != owner) {
+            assert_eq!(saved.objects.get(id), before.objects.get(id));
+        }
+    }
+}
+
+#[test]
+fn same_hatch_shared_wall_reconnect_follows_dimensions_across_reopens() {
+    for swap in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, wall, owner, [bottom, top, fixed]) = paired_paths(0., swap);
+        let mut src = dir.path().join("input.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        for (dx, x) in [(25., 25.), (-35., -10.), (10., 0.)] {
+            let out = dir.path().join(format!("wall-{x}.dwg"));
+            let result = edit(&src, &out, request(wall, [dx, 0.])).unwrap();
+            assert_eq!(result["readback_verified"], true);
+            // Wall, four neighbours, one HATCH and just the two driven labels.
+            assert_eq!(result["impact"]["modified"].as_array().unwrap().len(), 8);
+            let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+            check_paired_paths(&before, &saved, owner, x);
+            assert_eq!(saved.get_entity(fixed), before.get_entity(fixed));
+            for (id, y) in [(bottom, 0.), (top, 80.)] {
+                let Some(EntityType::Dimension(dim)) = saved.get_entity(id) else {
+                    panic!()
+                };
+                let Dimension::Aligned(d) = dim.as_ref() else {
+                    panic!()
+                };
+                assert_eq!(d.first_point, Vector3::new(x, y, 0.));
+                assert_eq!(d.second_point, Vector3::new(100., y, 0.));
+                assert_eq!(d.base.actual_measurement, 100. - x);
+                let name = &d.base.block_name;
+                let members = &saved.block_records.get(name).unwrap().entity_handles;
+                assert_eq!(
+                    members,
+                    &before.block_records.get(name).unwrap().entity_handles
+                );
+                let text = members
+                    .iter()
+                    .find_map(|&h| match saved.get_entity(h)? {
+                        EntityType::MText(t) => Some(t),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(text.value, format!("\\A1;{:.4}", 100. - x));
+                assert_eq!(text.insertion_point.x, (100. + x) / 2.);
+            }
+            src = out;
+        }
+        let restored = DwgReader::from_file(&src).unwrap().read().unwrap();
+        for e in before.entities() {
+            assert_eq!(restored.get_entity(e.common().handle), Some(e));
+        }
+    }
+}
+
+#[test]
+fn same_hatch_shared_wall_rejects_conflicting_corners_and_seed_transfer() {
+    for (skew, dx) in [(20., 25.), (0., 60.), (0., -60.)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, wall, _, _) = paired_paths(skew, false);
+        let src = dir.path().join("input.dwg");
+        let out = dir.path().join("unsafe.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let bytes = std::fs::read(&src).unwrap();
+        assert!(edit(&src, &out, request(wall, [dx, 0.])).is_err());
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn same_hatch_shared_wall_transaction_matches_reopen_and_rolls_back_a_bad_second_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (doc, wall, _, _) = paired_paths(0., false);
+    let src = dir.path().join("input.dwg");
+    let mid = dir.path().join("first.dwg");
+    let out = dir.path().join("second.dwg");
+    let batch = dir.path().join("batch.dwg");
+    let bad = dir.path().join("reject.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let bytes = std::fs::read(&src).unwrap();
+    let first = request(wall, [25., 0.]);
+    let second = request(wall, [-35., 0.]);
+    edit(&src, &mid, first.clone()).unwrap();
+    edit(&mid, &out, second.clone()).unwrap();
+    edit(&src, &batch, json!([first[0], second[0]])).unwrap();
+    let saved = DwgReader::from_file(&batch).unwrap().read().unwrap();
+    let reopened = DwgReader::from_file(&out).unwrap().read().unwrap();
+    for e in reopened.entities() {
+        assert_eq!(saved.get_entity(e.common().handle), Some(e));
+    }
+    // The second +35 alone is safe. Combined with the first +25, the
+    // shared edge would transfer the right-hand seed to the other path.
+    let unsafe_move = request(wall, [35., 0.]);
+    let err = edit(&src, &bad, json!([first[0], unsafe_move[0]])).unwrap_err();
+    assert!(
+        err.contains("operations[1]") && err.contains("seed crossed"),
+        "{err}"
+    );
+    assert!(!bad.exists());
+    assert_eq!(std::fs::read(&src).unwrap(), bytes);
+}
+
+#[test]
+fn split_visible_intervals_follow_one_reversed_driver_and_keep_the_far_room() {
+    let mut doc = CadDocument::new();
+    let mut fill = Hatch::solid();
+    fill.is_associative = true;
+    let mut sources = Vec::new();
+    let mut line = |x, y, u, v| {
+        let h = doc
+            .add_entity(EntityType::Line(Line::from_coords(x, y, 0., u, v, 0.)))
+            .unwrap();
+        sources.push(h);
+        h
+    };
+    let driver = line(100., 0., -20., 0.);
+    let divider = line(40., 0., 40., 60.);
+    let cap = line(0., 60., 80., 60.);
+    let left = line(0., 0., 0., 60.);
+    let right = line(80., 0., 80., 60.);
+    let far = [
+        line(80., 60., 120., 60.),
+        line(120., 60., 120., 0.),
+        line(120., 0., 80., 0.),
+    ];
+    for (x, refs) in [
+        (0., [left, driver, divider, cap]),
+        (40., [right, cap, driver, divider]),
+        (80., [right, far[0], far[1], far[2]]),
+    ] {
+        let mut path = BoundaryPath::external();
+        let vertices =
+            [(x, 0.), (x + 40., 0.), (x + 40., 60.), (x, 60.)].map(|(x, y)| Vector2::new(x, y));
+        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            vertices.to_vec(),
+            true,
+        )));
+        path.boundary_handles = refs.to_vec();
+        fill.paths.push(path);
+        fill.seed_points.push(Vector2::new(x + 20., 30.));
+    }
+    let owner = doc.add_entity(EntityType::Hatch(Box::new(fill))).unwrap();
+    for h in sources {
+        doc.get_entity_mut(h)
+            .unwrap()
+            .common_mut()
+            .reactors
+            .push(owner);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("intervals.dwg");
+    let out = dir.path().join("result.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    // The third room is supported by the very same right wall. Moving it
+    // without reconnecting the third room must not publish a dangling path.
+    assert!(edit(&src, &out, request(driver, [0., 5.])).is_err());
+    assert!(!out.exists());
+    let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+        panic!()
+    };
+    fill.paths.pop();
+    fill.seed_points.pop();
+    for h in far {
+        doc.remove_entity(h).unwrap();
+    }
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let result = edit(&src, &out, request(driver, [0., 5.])).unwrap();
+    assert_eq!(result["impact"]["modified"].as_array().unwrap().len(), 5);
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let Some(EntityType::Line(l)) = saved.get_entity(driver) else {
+        panic!()
+    };
+    assert_eq!(
+        (l.start, l.end),
+        (Vector3::new(100., 5., 0.), Vector3::new(-20., 5., 0.))
+    );
+    let Some(EntityType::Hatch(fill)) = saved.get_entity(owner) else {
+        panic!()
+    };
+    assert_eq!(fill.paths.len(), 2);
+    for path in &fill.paths {
+        let [BoundaryEdge::Polyline(poly)] = path.edges.as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            poly.vertices.iter().map(|p| p.y).collect::<Vec<_>>(),
+            [5., 5., 60., 60.]
+        );
+    }
+    let back = dir.path().join("back.dwg");
+    edit(&out, &back, request(driver, [0., -5.])).unwrap();
+    let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+    for entity in before.entities() {
+        assert_eq!(restored.get_entity(entity.common().handle), Some(entity));
+    }
+}
+
+#[test]
+fn sloped_shared_corner_has_a_common_representable_position_in_either_order() {
+    for swap in [false, true] {
+        let (mut doc, ids, owner) = linked(
+            &[(0., 0.), (4., 0.), (4., 3.), (2.5_f64.next_down(), 3.)],
+            false,
+        );
+        let mut path = BoundaryPath::external();
+        let points = [(4., 0.), (0., 0.), (-2.5_f64.next_up(), -3.), (4., -3.)];
+        for (i, (&(x, y), &(u, v))) in points.iter().zip(points.iter().cycle().skip(1)).enumerate()
+        {
+            let support = if i == 0 {
+                ids[0]
+            } else {
+                let id = doc
+                    .add_entity(EntityType::Line(Line::from_coords(x, y, 0., u, v, 0.)))
+                    .unwrap();
+                doc.get_entity_mut(id)
+                    .unwrap()
+                    .common_mut()
+                    .reactors
+                    .push(owner);
+                id
+            };
+            path.boundary_handles.push(support);
+            path.add_edge(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(x, y),
+                end: Vector2::new(u, v),
+            }));
+        }
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+            panic!()
+        };
+        fill.paths.push(path);
+        fill.seed_points = vec![Vector2::new(3., 2.), Vector2::new(2., -1.)];
+        if swap {
+            fill.paths.reverse();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.dwg");
+        let out = dir.path().join("output.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        edit(&src, &out, request(ids[0], [0., 1.5])).unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::Line(wall)) = saved.get_entity(ids[0]) else {
+            panic!()
+        };
+        assert_eq!(wall.end, Vector3::new(1.25, 1.5, 0.));
+        assert_eq!(wall.start, Vector3::new(4., 1.5, 0.));
+    }
+}
