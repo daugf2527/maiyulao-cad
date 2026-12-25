@@ -238,6 +238,17 @@ impl SceneEntity {
             .map(std::borrow::Cow::Borrowed).collect(), paths.style)
     }
 
+    /// Box center of an entity that carries non-blank text.
+    pub(super) fn text_center(&self) -> Option<[f64; 2]> {
+        let text = self.text.as_ref()?;
+        (!text.trim().is_empty()).then(|| {
+            [
+                0.5 * (self.bbox[0] + self.bbox[2]),
+                0.5 * (self.bbox[1] + self.bbox[3]),
+            ]
+        })
+    }
+
     // A clamped spline can return to its start without a DXF closure flag.
     // Keep the reader flag and length unchanged. Only area consumers use this view.
     pub(super) fn closed_for_area(&self) -> bool {
@@ -1140,7 +1151,7 @@ pub struct NormalizedScene {
     pub(super) model_clips: BTreeMap<Arc<[String]>, ActiveClip>,
     pub entity_rtree: cad_kernel::canonical_scene::EntityIndex,
     pub block_rtree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
-    pub text_rtree: RTree<GeomWithData<[f64; 2], usize>>,
+    pub(super) text_rtree: OnceLock<RTree<GeomWithData<[f64; 2], usize>>>,
     /// Linear scale factor `paper_units / model_units` for each `space` (default `1.0`).
     /// For a 1:100 PaperSpace viewport, `space_scales["Layout1:VP2"] = 0.01`, so real-world
     /// length is `paper_len / scale` and real-world area is `paper_area / (scale * scale)`.
@@ -1174,6 +1185,16 @@ pub struct NormalizedScene {
 }
 
 impl NormalizedScene {
+    /// Centers of the non-blank texts, with their `entities` index. Built on the first use.
+    pub fn text_rtree(&self) -> &RTree<GeomWithData<[f64; 2], usize>> {
+        self.text_rtree.get_or_init(|| {
+            let centers = self.entities.iter().enumerate().filter_map(|(idx, ent)| {
+                Some(GeomWithData::new(ent.text_center()?, idx))
+            });
+            RTree::bulk_load(centers.collect())
+        })
+    }
+
     /// Canonical list of scene degradation reasons (MINSERT/entity truncation, block depth/cycle
     /// limits, missing/cyclic XREFs, spline/projection errors, plot unit errors, and document
     /// probe reasons), deduplicated in deterministic order.
