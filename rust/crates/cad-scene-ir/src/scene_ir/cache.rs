@@ -54,6 +54,7 @@ pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
         bytes += storage(&e.points) + storage(&e.seg_curvatures)
             + e.hatch_paths.as_deref().map_or(0, |paths|
                 std::mem::size_of_val(paths) + std::mem::size_of_val(paths.ends.as_ref())
+                + std::mem::size_of_val(paths.traits.as_ref())
                 + paths.metric.as_ref().map_or(0, |m| std::mem::size_of_val(m.indices.as_ref())))
             + path_bytes(&e.block_path) + path_bytes(&e.insert_handle_path)
             + e.handle_hex.capacity() + e.etype.capacity() + e.layer.capacity() + e.space.capacity()

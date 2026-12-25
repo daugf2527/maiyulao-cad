@@ -1,10 +1,13 @@
 //! A signature selects candidates; only a verified boundary can replace another.
 use super::{
-    arc_overlap, canonical_contour_signature, same_ring_bounds, ContourNode, PolyCurveSeg,
+    arc_overlap, canonical_contour_signature, open_poly_steps, polyline_perimeter, same_ring_bounds,
+    ContourNode, PolyCurveSeg, CONTAINMENT_ALLOWANCE,
 };
+use crate::geometry_core::dist_pt_seg;
 use crate::transform::ProjectedArc;
 use geo::Relate;
 use nalgebra::{Matrix2, Vector2};
+use std::borrow::Cow;
 
 pub(super) fn support(
     arc: Option<ProjectedArc>,
@@ -61,6 +64,55 @@ impl ContourNode {
         };
         polygon(self).relate(&polygon(other)).is_equal_topo()
     }
+
+    fn edges(&self) -> Cow<'_, [PolyCurveSeg]> {
+        match (&self.arc, &self.curve_segments) {
+            (Some(arc), _) if arc.full() => vec![PolyCurveSeg::Arc(*arc)].into(),
+            (_, Some(segments)) => segments.into(),
+            _ => {
+                let next = self.pts.iter().cycle().skip(1);
+                self.pts.iter().zip(next).map(|(&a, &b)| PolyCurveSeg::Line(a, b)).collect()
+            }
+        }
+    }
+
+    /// Whether the two boundaries take the same course within `eps`, however each is divided into
+    /// edges. A strip that wide along the boundary must not hold more area than nesting ignores,
+    /// or thin rings side by side would pass.
+    pub(super) fn same_course(&self, other: &Self, eps: f64) -> bool {
+        if self.bbox.iter().zip(other.bbox).any(|(a, b)| (a - b).abs() > eps) {
+            return false;
+        }
+        let area = self.area.min(other.area);
+        let perimeter = polyline_perimeter(&self.pts, true).max(polyline_perimeter(&other.pts, true));
+        let gap = eps.min(CONTAINMENT_ALLOWANCE * area / perimeter);
+        let (a, b) = (self.edges(), other.edges());
+        follows(&a, &b, gap) && follows(&b, &a, gap)
+    }
+}
+
+/// Whether points on every edge of `walk` are within `gap` of `course`. Consecutive points are on
+/// the same or on neighbouring edges, so each search starts at the last hit and widens from there.
+fn follows(walk: &[PolyCurveSeg], course: &[PolyCurveSeg], gap: f64) -> bool {
+    let n = course.len();
+    let mut last = 0;
+    let mut on_course = |p: [f64; 2]| {
+        let hit = (0..n).map(|k| (last + if k % 2 == 0 { k / 2 } else { n - k.div_ceil(2) }) % n)
+            .find(|&i| match course[i] {
+                PolyCurveSeg::Line(a, b) => dist_pt_seg(p, a, b) <= gap,
+                PolyCurveSeg::Arc(arc) | PolyCurveSeg::Shallow(arc, _) => {
+                    arc_overlap::on_arc(arc, p.into(), gap)
+                }
+            });
+        last = hit.unwrap_or(last);
+        hit.is_some()
+    };
+    walk.iter().all(|edge| match *edge {
+        PolyCurveSeg::Line(a, b) => on_course(a) && on_course([a[0].midpoint(b[0]), a[1].midpoint(b[1])]),
+        PolyCurveSeg::Arc(arc) | PolyCurveSeg::Shallow(arc, _) => {
+            arc.samples(open_poly_steps(edge), false).all(|p| on_course(p.into()))
+        }
+    })
 }
 
 fn same_walk(a: &[PolyCurveSeg], b: &[PolyCurveSeg]) -> bool {

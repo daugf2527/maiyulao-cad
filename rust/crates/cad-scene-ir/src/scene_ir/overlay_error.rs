@@ -17,6 +17,11 @@ pub struct OverlayError {
 }
 
 impl OverlayError {
+    /// How far curve sampling can move the united areas, zero when nothing was sampled.
+    pub(super) fn sampling_area(&self) -> f64 {
+        self.sampling_area_bound_before_quantization.unwrap_or_default()
+    }
+
     pub(super) fn grid(&mut self, step: f64) {
         self.union_calls += 1;
         self.max_grid_step = self.max_grid_step.max(step);

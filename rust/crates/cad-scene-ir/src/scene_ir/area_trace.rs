@@ -94,7 +94,7 @@ fn indexed_layer_preserves_holes_repeats_and_original_input_ids() {
     let square = |x: f64, w: f64| -> AreaContour {
         (
             vec![[x, x], [x + w, x], [x + w, x + w], [x, x + w]],
-            None, None, None, false,
+            None, None, None, false, Default::default(),
         )
     };
     let inputs = [
@@ -123,6 +123,7 @@ fn enclosing_frame_does_not_erase_a_resolvable_hole() {
                 None,
                 None,
                 false,
+                Default::default(),
             )
         };
         let inputs = [square(0., size), square(10., 0.05)];
@@ -143,6 +144,7 @@ fn nested_overlap_duplicate_and_island() {
             None,
             None,
             false,
+            Default::default(),
         )
     };
     let inputs = [
@@ -214,7 +216,7 @@ fn area_decisions_survive_scale_reversal_and_order() {
             let points = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
                 .map(|p| p.map(|v| v * scale))
                 .to_vec();
-            (points, None, None, None, false)
+            (points, None, None, None, false, Default::default())
         };
         // Two overlapping shells, duplicate shell, overlapping holes,
         // one island, and a hole below the local area floor.

@@ -1201,6 +1201,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             "circle" => "circle",
             "ellipse" => "ellipse",
             "spline" => "spline",
+            "region" => "region",
             _ => "stitched_segments",
         };
         top_loops.push(TopologyLoop {

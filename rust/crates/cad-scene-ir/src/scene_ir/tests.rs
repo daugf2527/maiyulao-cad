@@ -40,7 +40,7 @@ fn gap_projection_preserves_endpoints_and_degenerate_segments() {
     assert_eq!(project((-2., 0.), (1e16, 0.), (1., 0.)), (1., 0.));
 }
 
-fn add_xclip_to_insert(
+pub(super) fn add_xclip_to_insert(
     doc: &mut CadDocument,
     ins_handle: Handle,
     pts: Vec<Vector2>,
@@ -2030,7 +2030,7 @@ fn local_contours_move_buffers_and_reuse_nesting_for_clips() {
         .collect();
     let point_ptr = points.as_ptr();
     let segment_ptr = segments.as_ptr();
-    let input: AreaContour = (points, None, None, Some(segments), false);
+    let input: AreaContour = (points, None, None, Some(segments), false, Default::default());
     let nodes = deduplicate_area_contours_local(std::iter::once(input), 1e-6, 1e-12, |_, _| {}, None);
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].pts.as_ptr(), point_ptr);
@@ -2048,8 +2048,9 @@ fn local_contours_move_buffers_and_reuse_nesting_for_clips() {
     let prepared = PreparedModelRegionContours {
         bboxes: rings.iter().map(|p| bbox_from_points(p).unwrap()).collect(),
         source_approx: vec![false; rings.len()],
-        contours: rings.into_iter().map(|p| (p, None, None, None, false)).collect(),
+        contours: rings.into_iter().map(|p| (p, None, None, None, false, Default::default())).collect(),
         degraded_reasons: Vec::new(),
+        omitted_regions: Vec::new(),
         empty_scene: false,
     };
     for (clip, net, gross) in [

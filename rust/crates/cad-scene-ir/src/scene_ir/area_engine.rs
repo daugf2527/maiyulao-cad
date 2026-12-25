@@ -257,6 +257,7 @@ pub(super) struct ContourNode {
     pub(super) is_convex: bool,
     pub(super) convex_ccw: bool,
     pub(super) is_axis_aligned_rect: bool,
+    pub(super) faces: region_area::RingFaces,
 }
 
 impl ContourNode {
@@ -307,6 +308,7 @@ impl ContourNode {
             is_convex,
             convex_ccw,
             is_axis_aligned_rect,
+            faces: Default::default(),
         }
     }
 
@@ -608,6 +610,34 @@ pub(super) fn polygon_strictly_contained_in_with_tree(
     shapes_net_area_local(&diff_shapes) <= allowance
 }
 
+/// Whether `inner` nests in the larger `outer`, or `None` when their curves leave that open.
+pub(super) fn strictly_contains(
+    outer: &ContourNode,
+    inner: &ContourNode,
+    eps: f64,
+    outer_edge_tree: Option<&EdgeRTree>,
+    overlay: &mut FloatOverlay<[f64; 2], i64>,
+) -> Option<bool> {
+    // An overlay's uncovered-area allowance can exceed the entire
+    // annulus. A failed containment proof is not proof of overlap.
+    let origin_mag = inner.origin_mag.max(outer.origin_mag);
+    match (inner.support(), outer.support()) {
+        (Some(a), Some(b)) => {
+            contour_identity::inside_conic(a, b, inner.area, outer.area, origin_mag)
+        }
+        (None, Some(b)) if !inner.is_curved => {
+            contour_identity::contains_polygon(b, &inner.pts, inner.area, outer.area, origin_mag)
+        }
+        // The allowance below cannot mistake a face in a hole for a second copy of it.
+        _ if outer.area <= inner.area * (1. + CONTAINMENT_ALLOWANCE)
+            && !inner.faces.opposes(&outer.faces) =>
+        {
+            narrow_containment(inner, outer)
+        }
+        _ => Some(polygon_strictly_contained_in_with_tree(inner, outer, eps, outer_edge_tree, overlay)),
+    }
+}
+
 /// Compute longest-path nesting depth in the strict-containment DAG for a set of local contours:
 /// `depth(i) = 0` if no contour strictly contains `i`, else `1 + max_{j strictly contains i} depth(j)`.
 /// Overlapping outer contours both have `depth = 0`; a hole inside their intersection has `depth = 1`.
@@ -723,24 +753,7 @@ pub(super) fn compute_strict_containment_depths_budgeted(
             {
                 outer_edge_trees[j] = Some(build_polygon_edge_rtree(&nodes[j].pts));
             }
-            // An overlay's uncovered-area allowance can exceed the entire
-            // annulus. A failed containment proof is not proof of overlap.
-            let origin_mag = nodes[i].origin_mag.max(nodes[j].origin_mag);
-            let contains = match (nodes[i].support(), nodes[j].support()) {
-                (Some(a), Some(b)) => contour_identity::inside_conic(
-                    a, b, area_i, nodes[j].area, origin_mag,
-                )?,
-                (None, Some(b)) if !nodes[i].is_curved => contour_identity::contains_polygon(
-                    b, &nodes[i].pts, area_i, nodes[j].area, origin_mag,
-                )?,
-                _ if nodes[j].area <= area_i * (1. + CONTAINMENT_ALLOWANCE) => {
-                    narrow_containment(&nodes[i], &nodes[j])?
-                }
-                _ => polygon_strictly_contained_in_with_tree(
-                    &nodes[i], &nodes[j], eps, outer_edge_trees[j].as_ref(), &mut overlay,
-                ),
-            };
-            if contains {
+            if strictly_contains(&nodes[j], &nodes[i], eps, outer_edge_trees[j].as_ref(), &mut overlay)? {
                 depths[i] = depths[j] + 1;
                 break;
             }
@@ -758,6 +771,7 @@ pub(super) type AreaContour = (
     Option<crate::transform::ProjectedArc>,
     Option<Vec<PolyCurveSeg>>,
     bool,
+    region_area::RingFaces,
 );
 
 pub(super) const AREA_REL_ERROR: f64 = 8e-7;
@@ -824,7 +838,7 @@ pub(super) fn poly_curve_bbox(segs: &[PolyCurveSeg]) -> Option<[f64; 4]> {
 }
 
 pub(super) fn area_contour_exact_bbox(contour: &AreaContour) -> Option<[f64; 4]> {
-    let (pts, _, arc, segs_opt, _) = contour;
+    let (pts, _, arc, segs_opt, ..) = contour;
     if let Some(a) = arc {
         if let Some((x0, y0, x1, y1)) = a.bbox() {
             return Some([x0, y0, x1, y1]);
@@ -1037,14 +1051,17 @@ pub(super) fn deduplicate_area_contours_local(
             }
             continue;
         }
-        let (points, _, arc, segments, curved) = contour;
+        let (points, _, arc, segments, curved, faces) = contour;
         let mut node = ContourNode::from_ring(points, bb, eff_area, arc, local_eps, &mut ring_buffer)
             .with_curved(curved || curved_analytic.is_some())
             .with_curve_segments(segments);
         node.input = _input;
+        node.faces = faces;
         let sig = node.candidate_key(dedup_eps);
         let bucket_bbs = seen.entry(sig).or_default();
-        if let Some(prior) = bucket_bbs.iter().map(|&id| &unique[id]).find(|other| node.same_boundary(other)) {
+        if let Some(id) = bucket_bbs.iter().copied().find(|&id| node.same_boundary(&unique[id])) {
+            let prior = &mut unique[id];
+            prior.faces.merge(&node.faces);
             duplicate(_input, prior.input);
             #[cfg(any(test, feature = "test-probes"))]
             if let Some(t) = trace.as_deref_mut() {
@@ -1055,6 +1072,13 @@ pub(super) fn deduplicate_area_contours_local(
             unique.push(node);
         }
     }
+    region_area::merge_shared_rings(&mut unique, eps_len, |node, prior| {
+        duplicate(node.input, prior.input);
+        #[cfg(any(test, feature = "test-probes"))]
+        if let Some(t) = trace.as_deref_mut() {
+            t.duplicates.push([t.inputs[node.input], t.inputs[prior.input]]);
+        }
+    });
     if unique.len() >= 128 {
         crate::cad_trace!("area.local_buffers", "nodes" => unique.len(),
             "points" => unique.iter().map(|n| n.pts.len()).sum::<usize>(),
@@ -1461,7 +1485,8 @@ pub fn compute_net_area_for_closed_loop_rows(rows: &[&ClosedLoopRow]) -> Option<
             return None;
         }
         let is_curved = matches!(r.source.as_str(), "circle" | "arc" | "ellipse" | "spline");
-        contours.push((r.vertices.clone(), Some(r.area), r.origins.support.as_deref().copied(), None, is_curved));
+        let support = r.origins.support.as_deref().copied();
+        contours.push((r.vertices.clone(), Some(r.area), support, None, is_curved, r.origins.faces.clone()));
     }
     let (net, _, _, incomplete, _) = strictly_nested_net_and_gross_partitioned(&contours);
     (!incomplete).then_some(net)
@@ -1490,7 +1515,17 @@ pub(super) fn local_area(
     if unique.is_empty() {
         return Some((0.0, 0.0, 0, false));
     }
-    let Some(by_depth) = contours_by_depth_budgeted(&unique, eps_len, Some(&budget.loop_work)) else {
+    let sound = region_area::settle_faces(&mut unique, eps_len, Some(&budget.loop_work), |_node| {
+        #[cfg(any(test, feature = "test-probes"))]
+        if let Some(t) = trace.as_deref_mut() {
+            t.excluded.push(area_trace::Exclusion {
+                input: t.inputs[_node.input], reason: "interior_boundary",
+                area: Some(_node.area), threshold: 0.,
+            });
+        }
+    });
+    let nested = sound.then(|| contours_by_depth_budgeted(&unique, eps_len, Some(&budget.loop_work)));
+    let Some(by_depth) = nested.flatten() else {
         if !budget.loop_work.is_exceeded() {
             stats.unresolved_containment = true;
         }
@@ -1582,6 +1617,7 @@ pub(super) fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
                 None,
                 None,
                 false,
+                Default::default(),
             )
         })
         .collect();
@@ -1675,6 +1711,7 @@ pub struct ClosedContourInput<'a> {
     pub curve_segments: Option<&'a [PolyCurveSeg]>,
     pub is_curved: bool,
     pub gap_bridged: bool,
+    pub faces: region_area::RingFaces,
 }
 
 pub(super) fn restore_ring_origin(ring: &mut [[f64; 2]], ox: f64, oy: f64) {
@@ -1723,6 +1760,33 @@ impl ClosedContourInput<'_> {
         };
         Some(LocalContour { bbox, eps_area: eps_len * eps_len, shifted, shapes })
     }
+
+    /// The ring as area inputs in its own measures: itself, or the pieces of a ring that touches
+    /// or crosses itself.
+    pub(super) fn into_area_contours(self, local: LocalContour<'_>) -> Vec<AreaContour> {
+        let Some(shapes) = local.shapes else {
+            let segments = self.curve_segments.map(<[_]>::to_vec);
+            return vec![(self.pts.into_owned(), self.exact_area, self.arc, segments, self.is_curved, self.faces)];
+        };
+        let [ox, oy, _, _] = local.bbox;
+        let mut out = Vec::new();
+        for shape in shapes {
+            for (depth, mut ring) in shape.into_iter().enumerate() {
+                if split_ring_area(&ring, local.eps_area).is_some() {
+                    restore_ring_origin(&mut ring, ox, oy);
+                    let faces = self.faces.clone();
+                    let faces = if depth == 0 { faces } else { faces.of_hole() };
+                    out.push((ring, None, None, None, self.is_curved, faces));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the area of the whole ring is known no better than the chords drawn for it.
+    pub(super) fn approximate(&self) -> bool {
+        self.src == "spline" || self.faces.sampled || (self.is_curved && self.exact_area.is_none())
+    }
 }
 
 #[derive(Default)]
@@ -1743,6 +1807,8 @@ pub struct AreaCollectScope<'a> {
 pub struct CollectedSceneAreaInputs<'a> {
     pub by_space: HashMap<String, AreaSpaceBucket<'a>>,
     pub excluded_nonplot_map: HashMap<String, (String, usize, f64)>,
+    /// Boxes of the selected REGION instances whose area is missing.
+    pub omitted_regions: Vec<[f64; 4]>,
 }
 
 pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
@@ -1901,6 +1967,7 @@ pub(super) fn reconstruct_full_co_conic_open_arcs(
                     curve_segments: None,
                     is_curved: true,
                     gap_bridged: false,
+                    faces: Default::default(),
                 });
         }
     }
@@ -2040,6 +2107,7 @@ pub(super) fn planar_polyline_closed_contour<'a>(
         curve_segments,
         is_curved,
         gap_bridged: gap_space > roundoff,
+        faces: Default::default(),
     })
 }
 
@@ -2080,6 +2148,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
     let mut by_space: HashMap<String, AreaSpaceBucket<'a>> = HashMap::new();
     let mut excluded_nonplot_map: HashMap<String, (String, usize, f64)> = HashMap::new();
     let mut open_arc_candidates: Vec<usize> = Vec::new();
+    let mut omitted: Vec<usize> = Vec::new();
     let mut visible = |&idx: &usize| {
         let ent = &scene.entities[idx];
         if !scope.include_occluded && ent.occluded_by_wipeout {
@@ -2103,7 +2172,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
         // is set or the caller explicitly filtered for that layer.
         let is_geom_for_area = matches!(
             ent.etype.as_str(),
-            "HATCH" | "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" | "LINE" | "ARC"
+            "HATCH" | "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" | "LINE" | "ARC" | "REGION"
         );
         if is_geom_for_area
             && !scene.layers.measure_entity(ent, scope.include_nonplot_layers, !layer_set.is_empty())
@@ -2164,6 +2233,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
                         .hatch_area_space += ent.area;
                 }
             }
+            "REGION" => region_area::collect_row(scene, idx, scope.norm_bbox, &mut by_space, &mut omitted),
             "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ARC" | "ELLIPSE" | "SPLINE"
                 if ent.closed_for_area() =>
             {
@@ -2217,6 +2287,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
                             curve_segments: ent.curve_segments.as_deref().map(Vec::as_slice),
                             is_curved,
                             gap_bridged: false,
+                            faces: Default::default(),
                         });
                 }
             }
@@ -2298,6 +2369,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
     CollectedSceneAreaInputs {
         by_space,
         excluded_nonplot_map,
+        omitted_regions: region_area::omitted_boxes(scene, &omitted),
     }
 }
 
@@ -2420,6 +2492,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     let CollectedSceneAreaInputs {
         mut by_space,
         excluded_nonplot_map,
+        omitted_regions,
     } = collect_scene_area_inputs(
         scene,
         candidate_indices,
@@ -2454,6 +2527,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     let mut incomplete_layers = HashSet::new();
     let mut unresolved_layers = 0;
     let mut degraded_reasons = collect_scene_input_degradations(scene);
+    degraded_reasons.extend(region_area::selection_reason(&omitted_regions));
     let mut any_incomplete = !degraded_reasons.is_empty();
     let mut any_area_degraded = any_incomplete;
     let mut used_curve_approx = false;
@@ -2536,6 +2610,9 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
             Default::default(),
             64,
         );
+        // Share recovered bounds by input index. Only whole-space contours
+        // contribute to the published net area, even when layers are rebuilt.
+        let mut bounds = FxHashMap::default();
         let mut shifted = Vec::new();
         for ci in bucket.closed_contours {
             if !overlay_budget
@@ -2594,13 +2671,13 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                     }
                     let mut hole_area = 0.;
                     let start = all_overlay_inputs.len();
-                    all_overlay_inputs.push((outer_world, None, None, None, ci.is_curved));
+                    all_overlay_inputs.push((outer_world, None, None, None, ci.is_curved, ci.faces.clone()));
                     for mut hole_world in holes {
                         if let Some(ha) = split_ring_area(&hole_world, ci_eps_area) {
                             shape_net_area -= ha;
                             hole_area += ha;
                             restore_ring_origin(&mut hole_world, ci_ox, ci_oy);
-                            all_overlay_inputs.push((hole_world, None, None, None, ci.is_curved));
+                            all_overlay_inputs.push((hole_world, None, None, None, ci.is_curved, ci.faces.clone().of_hole()));
                         }
                     }
                     let inputs = start..all_overlay_inputs.len();
@@ -2614,6 +2691,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                             origins: LoopOrigins {
                                 contours: ci.rows.clone(),
                                 basis: loop_measure::Basis::Split { holes: hole_area * inv_scale2 },
+                                faces: ci.faces.clone(),
                                 ..Default::default()
                             },
                             layer: ci.layer.clone(),
@@ -2642,16 +2720,20 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                     .exact_perim
                     .map(|p| p * scale)
                     .unwrap_or_else(|| polyline_perimeter(local.shifted, true));
-                if ci.src == "spline" || (ci.is_curved && exact_space_area.is_none()) {
+                if ci.approximate() {
                     used_curve_approx = true;
                     *by_layer_used_approx
                         .entry(ci.layer.to_ascii_lowercase())
                         .or_insert(false) = true;
                 }
                 let start = all_overlay_inputs.len();
+                if ci.faces.sampled {
+                    let bound = Err("sampled_curve_without_segments");
+                    bounds.insert(start, CurveEvidence { bound, spline_partition: None });
+                }
                 all_overlay_inputs.push((
                     ci.pts.into_owned(), exact_space_area, ci.arc,
-                    ci.curve_segments.map(<[_]>::to_vec), ci.is_curved,
+                    ci.curve_segments.map(<[_]>::to_vec), ci.is_curved, ci.faces.clone(),
                 ));
                 if compute_per_layer {
                     by_layer_inputs.entry(ci.layer.to_ascii_lowercase()).or_default().push(start);
@@ -2661,9 +2743,10 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                     origins: LoopOrigins {
                         basis: loop_measure::Basis::Contour {
                             joined: ci.rows.len() > 1,
-                            area: ci.exact_area.is_some(),
-                            length: ci.exact_perim.is_some(),
+                            area: ci.exact_area.is_some() && !ci.faces.sampled,
+                            length: ci.exact_perim.is_some() && !ci.faces.sampled,
                         },
+                        faces: ci.faces.clone(),
                         contours: ci.rows,
                         ..Default::default()
                     },
@@ -2679,9 +2762,6 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
             }
         }
 
-        // Share recovered bounds by input index. Only whole-space contours
-        // contribute to the published net area, even when layers are rebuilt.
-        let mut bounds = FxHashMap::default();
         let mut budget = spline_nodes::SamplingBudget::new();
         let mut record = |i, curved, segmented: bool, pts: &[[f64; 2]], origins: &LoopOrigins| {
             if curved && (!segmented || origins.edges.iter().any(|(_, edge)| {
@@ -2732,7 +2812,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                 let start = all_overlay_inputs.len();
                 record(start, cyc_curved, cyc.curve_segments.is_some(), &pts_world, &cyc.origins);
                 all_overlay_inputs.push((
-                    pts_world, cyc.exact_area, None, cyc.curve_segments, cyc_curved,
+                    pts_world, cyc.exact_area, None, cyc.curve_segments, cyc_curved, Default::default(),
                 ));
                 if compute_per_layer && cyc.reuse_for_layer && !cyc.is_mixed {
                     by_layer_inputs.entry(ly.to_ascii_lowercase()).or_default().push(start);
@@ -2792,6 +2872,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                         None,
                         cyc.curve_segments,
                         cyc_curved,
+                        Default::default(),
                     ));
                 }
             }
@@ -2986,7 +3067,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
             if rl.area_space <= rl_eps_area {
                 continue;
             }
-            let identity = |i: usize| aliases.get(&i).copied().unwrap_or(i);
+            let identity = |i| std::iter::successors(Some(i), |i| aliases.get(i).copied()).fold(i, |_, i| i);
             let key = (identity(outer), rl.inputs.len());
             let prior = published.get(&key).copied().filter(|&(_, first)| {
                 (1..rl.inputs.len()).all(|j| identity(first + j) == identity(outer + j))

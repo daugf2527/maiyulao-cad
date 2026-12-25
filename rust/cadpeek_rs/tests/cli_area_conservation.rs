@@ -524,3 +524,37 @@ fn flat_world_bbox_measures_collinear_overlap_only() {
         }
     }
 }
+
+/// One region boundary reports one number in query, measure, measure --loops and audit (#280).
+#[test]
+fn region_net_area_agrees_across_verbs() {
+    let tmp = hermetic_tempdir();
+    let src = stage(tmp.path(), "sample_AC1018.dwg");
+    let f = path_str(&src);
+    let query = run_json(&["query", f, "--type", "REGION", "--json"]);
+    let [row] = arr(&query, "entities", "query") else {
+        panic!("one planar face is one row: {query}");
+    };
+    assert_eq!((row["handle_hex"].as_str(), row["sub_id"].as_str()), (Some("D69"), Some("face/0")));
+    assert_eq!(row["closed"].as_bool(), Some(true));
+    let area = num(row, "area", "query");
+    assert_close("query area", area, 22.66628968179059, 1e-9 * area);
+
+    let audit = run_json(&["audit", f, "--json"]);
+    let measure = run_json(&["measure", f, "--json"]);
+    let loops = run_json(&["measure", f, "--loops", "--limit", "0", "--json"]);
+    assert_area_conserved("REGION", &audit, &measure, &loops);
+    let net = num(&measure, "total_net_area", "measure");
+    assert_close("measure net", net, 468115.984879, 1e-9 * net);
+    for v in [&audit, &measure, &loops] {
+        assert_eq!(v["area_certainty"], "exact");
+    }
+    let of_region = |v: &Value, key| {
+        let rows = arr(v, key, key).iter().filter(|l| l["source"] == "region").cloned();
+        rows.collect::<Vec<_>>()
+    };
+    let (listed, top) = (of_region(&loops, "loops"), of_region(&audit, "top_loops"));
+    assert_eq!((listed.len(), top.len()), (1, 1));
+    assert_area_r2_vs_sig12("measure --loops", num(&top[0], "area_cad", "audit"), num(&listed[0], "area", "loops"));
+    assert_close("loop area", num(&listed[0], "area", "loops"), area, 1e-9 * area);
+}

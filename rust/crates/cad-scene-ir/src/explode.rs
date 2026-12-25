@@ -127,22 +127,97 @@ fn parse_entity_acis(ent: &EntityType) -> Option<acadrust::SatDocument> {
     }
 }
 
-// acadrust's face expansion visits shared edges twice and connects start vertices
-// even when the coedge is reversed. Reject the entire path on unsupported trims.
-fn solid_edges(sat: &acadrust::SatDocument) -> Option<(Vec<EntityType>, Vec<usize>)> {
+/// Decode one edge into its exact curve over the edge's own range. The flag tells whether the
+/// curve runs from the edge's end vertex to its start. `None` for an unsupported or damaged trim.
+fn decode_edge(
+    sat: &acadrust::SatDocument,
+    edge: &acadrust::entities::acis::SatEdge<'_>,
+) -> Option<(EntityType, bool)> {
     use acadrust::entities::acis::{
-        SatCoedge, SatEdge, SatEllipseCurve, SatIntCurve, SatPoint, SatStraightCurve, SatVertex,
-        Sense,
+        SatEllipseCurve, SatIntCurve, SatPoint, SatStraightCurve, SatVertex, Sense,
     };
     use acadrust::entities::{Ellipse, Line};
-    if sat.bodies().len() != 1 {
-        return None;
-    }
     let point = |ptr| {
         let vertex = SatVertex::from_record(sat.resolve(ptr)?)?;
         let (x, y, z) = SatPoint::from_record(sat.resolve(vertex.point())?)?.position();
         (x.is_finite() && y.is_finite() && z.is_finite()).then(|| Vector3::new(x, y, z))
     };
+    let curve = sat.resolve(edge.curve())?;
+    let start = point(edge.start_vertex())?;
+    let end = point(edge.end_vertex())?;
+    if SatStraightCurve::from_record(curve).is_some() {
+        return Some((EntityType::Line(Line::from_points(start, end)), false));
+    }
+    let (lo, hi) = edge.parameters()?;
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return None;
+    }
+    if let Some(el) = SatEllipseCurve::from_record(curve) {
+        let (cx, cy, cz) = el.center();
+        let (x, y, z) = el.major_axis();
+        let (nx, ny, nz) = el.normal();
+        let axis = Vector3::new(x, y, z);
+        let normal = Vector3::new(nx, ny, nz);
+        if ![cx, cy, cz, axis.length(), normal.length(), el.ratio()]
+            .iter()
+            .all(|n| n.is_finite())
+            || axis.length() == 0.0
+            || normal.length() == 0.0
+            || el.ratio() <= 0.0
+            || hi - lo > TAU + 1e-9
+        {
+            return None;
+        }
+        let mut ellipse = Ellipse::from_center_axes(Vector3::new(cx, cy, cz), axis, el.ratio());
+        ellipse.normal = normal.normalize();
+        let reversed = edge.sense() == Sense::Reversed;
+        let (a, b) = if reversed { (-hi, -lo) } else { (lo, hi) };
+        if edge.start_vertex() == edge.end_vertex() {
+            if (hi - lo - TAU).abs() > 1e-9 {
+                return None;
+            }
+        } else {
+            ellipse.start_parameter = a;
+            ellipse.end_parameter = b;
+        }
+        return Some((EntityType::Ellipse(ellipse), reversed));
+    }
+    let spline = SatIntCurve::from_record(curve)?;
+    let (degree, knots, ctrl) = spline.bspline_in(sat)?;
+    let reversed = (edge.sense() == Sense::Reversed) != (spline.sense() == Sense::Reversed);
+    let (a, b) = if reversed { (-hi, -lo) } else { (lo, hi) };
+    if degree == 0
+        || ctrl.len() <= degree
+        || knots.len() != ctrl.len() + degree + 1
+        || (knots[degree] - a).abs() > 1e-9
+        || (knots[ctrl.len()] - b).abs() > 1e-9
+        || !knots.iter().all(|k| k.is_finite())
+        || !knots.is_sorted()
+        || ctrl
+            .iter()
+            .any(|p| p[3] <= 0.0 || !p.iter().all(|v| v.is_finite()))
+    {
+        return None;
+    }
+    let mut sp = Spline::from_control_points(
+        degree as i32,
+        ctrl.iter()
+            .map(|p| Vector3::new(p[0], p[1], p[2]) / p[3])
+            .collect(),
+    );
+    sp.knots = knots;
+    sp.weights = ctrl.iter().map(|p| p[3]).collect();
+    sp.flags.rational = sp.weights.iter().any(|&w| w != 1.0);
+    Some((EntityType::Spline(sp), reversed))
+}
+
+// acadrust's face expansion visits shared edges twice and connects start vertices
+// even when the coedge is reversed. Reject the entire path on unsupported trims.
+fn solid_edges(sat: &acadrust::SatDocument) -> Option<(Vec<EntityType>, Vec<usize>)> {
+    use acadrust::entities::acis::{SatCoedge, SatEdge};
+    if sat.bodies().len() != 1 {
+        return None;
+    }
     let mut lines = Vec::new();
     let mut records = Vec::new();
     for record in &sat.records {
@@ -160,83 +235,7 @@ fn solid_edges(sat: &acadrust::SatDocument) -> Option<(Vec<EntityType>, Vec<usiz
         {
             return None;
         }
-        let curve = sat.resolve(edge.curve())?;
-        let start = point(edge.start_vertex())?;
-        let end = point(edge.end_vertex())?;
-        if SatStraightCurve::from_record(curve).is_some() {
-            lines.push(EntityType::Line(Line::from_points(start, end)));
-            continue;
-        }
-        let (lo, hi) = edge.parameters()?;
-        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
-            return None;
-        }
-        if let Some(el) = SatEllipseCurve::from_record(curve) {
-            let (cx, cy, cz) = el.center();
-            let (x, y, z) = el.major_axis();
-            let (nx, ny, nz) = el.normal();
-            let axis = Vector3::new(x, y, z);
-            let normal = Vector3::new(nx, ny, nz);
-            if ![cx, cy, cz, axis.length(), normal.length(), el.ratio()]
-                .iter()
-                .all(|n| n.is_finite())
-                || axis.length() == 0.0
-                || normal.length() == 0.0
-                || el.ratio() <= 0.0
-                || hi - lo > TAU + 1e-9
-            {
-                return None;
-            }
-            let mut ellipse =
-                Ellipse::from_center_axes(Vector3::new(cx, cy, cz), axis, el.ratio());
-            ellipse.normal = normal.normalize();
-            let (a, b) = if edge.sense() == Sense::Reversed {
-                (-hi, -lo)
-            } else {
-                (lo, hi)
-            };
-            if edge.start_vertex() == edge.end_vertex() {
-                if (hi - lo - TAU).abs() > 1e-9 {
-                    return None;
-                }
-            } else {
-                ellipse.start_parameter = a;
-                ellipse.end_parameter = b;
-            }
-            lines.push(EntityType::Ellipse(ellipse));
-        } else {
-            let spline = SatIntCurve::from_record(curve)?;
-            let (degree, knots, ctrl) = spline.bspline_in(sat)?;
-            let (a, b) =
-                if (edge.sense() == Sense::Reversed) != (spline.sense() == Sense::Reversed) {
-                    (-hi, -lo)
-                } else {
-                    (lo, hi)
-                };
-            if degree == 0
-                || ctrl.len() <= degree
-                || knots.len() != ctrl.len() + degree + 1
-                || (knots[degree] - a).abs() > 1e-9
-                || (knots[ctrl.len()] - b).abs() > 1e-9
-                || !knots.iter().all(|k| k.is_finite())
-                || !knots.is_sorted()
-                || ctrl
-                    .iter()
-                    .any(|p| p[3] <= 0.0 || !p.iter().all(|v| v.is_finite()))
-            {
-                return None;
-            }
-            let mut sp = Spline::from_control_points(
-                degree as i32,
-                ctrl.iter()
-                    .map(|p| Vector3::new(p[0], p[1], p[2]) / p[3])
-                    .collect(),
-            );
-            sp.knots = knots;
-            sp.weights = ctrl.iter().map(|p| p[3]).collect();
-            sp.flags.rational = sp.weights.iter().any(|&w| w != 1.0);
-            lines.push(EntityType::Spline(sp));
-        }
+        lines.push(decode_edge(sat, &edge)?.0);
     }
     (!lines.is_empty()).then_some((lines, records))
 }
@@ -284,11 +283,6 @@ fn bridge_binary_acis_to_sat(ent: &EntityType, sat_doc: &acadrust::SatDocument) 
             let mut c = s.clone();
             c.acis_data = acadrust::entities::AcisData::from_sat(&sat_text);
             Some(EntityType::Solid3D(c))
-        }
-        EntityType::Region(r) if r.acis_data.is_binary => {
-            let mut c = r.clone();
-            c.acis_data = acadrust::entities::AcisData::from_sat(&sat_text);
-            Some(EntityType::Region(c))
         }
         EntityType::Surface(s) if s.acis_data.is_binary => {
             let mut c = s.as_ref().clone();
@@ -350,13 +344,13 @@ pub fn explode_acis_or_mline_with_doc(
     doc: Option<&CadDocument>,
     ent: &EntityType,
 ) -> Vec<EntityType> {
-    expand_checked(doc, ent).0
+    expand_checked(doc, ent).items
 }
 
 pub fn expand_checked(
     doc: Option<&CadDocument>,
     ent: &EntityType,
-) -> (Vec<EntityType>, bool, Vec<usize>) {
+) -> Expansion {
     if !matches!(
         ent,
         EntityType::Solid3D(_)
@@ -365,7 +359,7 @@ pub fn expand_checked(
             | EntityType::Body(_)
             | EntityType::MLine(_)
     ) {
-        return (Vec::new(), false, Vec::new());
+        return Expansion::default();
     }
 
     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -374,6 +368,7 @@ pub fn expand_checked(
         let sat = parse_entity_acis(ent);
         let acis_xf = sat.as_ref().and_then(acis_placement_transform);
         let mut records = Vec::new();
+        let mut faces = Vec::new();
         let mut top = match (doc, ent) {
             (_, EntityType::Solid3D(_)) => sat
                 .as_ref()
@@ -393,6 +388,13 @@ pub fn expand_checked(
                 } else {
                     ent.explode()
                 }
+            }
+            (_, EntityType::Region(region)) => {
+                sat.as_ref().map(|sat| {
+                    let (planar, edges) = region::boundary(sat);
+                    faces = planar;
+                    edges.unwrap_or_else(|| region::unplaced_curves(region, sat))
+                }).unwrap_or_default()
             }
             _ => ent.explode(),
         };
@@ -431,6 +433,9 @@ pub fn expand_checked(
             for item in &mut out {
                 item.apply_transform(xf);
             }
+            for axis in faces.iter_mut().flat_map(|face| &mut face.axes) {
+                *axis = xf.apply_rotation(*axis);
+            }
         }
 
         // Stage 3: Fallback to registered `acadrust::render::compile` curved B-rep tessellator.
@@ -458,14 +463,16 @@ pub fn expand_checked(
         complete &= !out.is_empty() && out.len() < MAX_EXPLODE_PRIMITIVES;
         out.truncate(MAX_EXPLODE_PRIMITIVES);
         debug_assert!(records.is_empty() || records.len() == out.len());
-        (out, complete, records)
+        Expansion { items: out, complete, records, faces, ..Default::default() }
     }));
 
     res.unwrap_or_default()
 }
 
+pub(crate) mod region;
 mod shared;
 mod surface_cache;
+pub use region::{RegionEdge, RegionFace};
 pub use shared::{expand_shared, with_shared_expansions, Expansion};
 pub use surface_cache::{LocalGeometry, SurfaceCache};
 
