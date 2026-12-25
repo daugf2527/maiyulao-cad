@@ -6,13 +6,13 @@ use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
 use acadrust::{
     entities::{
         hatch::{
-            BoundaryEdge, BoundaryPath, BoundaryPathFlags, HatchPattern, HatchStyleType,
-            PolylineEdge,
+            BoundaryEdge, BoundaryPath, BoundaryPathFlags, HatchGradientPattern, HatchPattern,
+            HatchStyleType, PolylineEdge,
         },
         Hatch, Line,
     },
     types::Vector2,
-    CadDocument, DxfWriter, EntityType,
+    CadDocument, Color, DxfWriter, EntityType,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -138,4 +138,105 @@ fn a_hatch_that_cannot_be_drawn_again_is_reported() {
     let code = got["code"].as_str().expect("code");
     let saved = eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;"));
     assert_eq!(saved, true);
+}
+
+fn gradient(name: &str, degrees: f64, shift: f64, colors: &[(f64, Color)]) -> HatchGradientPattern {
+    let mut gradient = HatchGradientPattern::new();
+    gradient.enabled = true;
+    gradient.name = name.to_owned();
+    gradient.angle = degrees.to_radians();
+    gradient.shift = shift;
+    for &(at, color) in colors {
+        gradient.add_color(at, color);
+    }
+    gradient
+}
+
+/// One square per gradient, from left to right.
+fn write_gradients(path: &Path, gradients: Vec<HatchGradientPattern>) {
+    let mut doc = CadDocument::new();
+    for (x, gradient) in (0u32..).zip(gradients) {
+        let mut hatch = Hatch::solid();
+        hatch.add_path(square(f64::from(x) * 100.0, 0.0, 50.0));
+        hatch.gradient_color = gradient;
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).expect("add hatch");
+    }
+    DxfWriter::new(&doc).write_to_file(path).expect("write dxf");
+}
+
+/// Name, angle, shift and colors of every gradient in the drawing.
+fn gradients(path: &Path) -> Vec<String> {
+    let (doc, _) = _rust_core::load_cad_doc(path).expect("load");
+    let describe = |e: &EntityType| {
+        let EntityType::Hatch(h) = e else { return None };
+        let g = &h.gradient_color;
+        assert!(g.enabled && h.is_solid);
+        let colors: Vec<_> = g.colors.iter().map(|c| (c.value, c.color)).collect();
+        Some(format!("{} {:.3} {:.3} {colors:?}", g.name, g.angle.to_degrees(), g.shift))
+    };
+    doc.entities().filter_map(describe).collect()
+}
+
+#[test]
+fn gradients_are_drawn_again_in_their_colors() {
+    let ws = hermetic_tempdir();
+    let source = ws.path().join("gradients.dxf");
+    let (blue, sand) = (Color::from_rgb(12, 34, 200), Color::from_rgb(250, 240, 190));
+    write_gradients(
+        &source,
+        vec![
+            gradient("LINEAR", 30.0, 0.0, &[(0.0, blue), (1.0, sand)]),
+            gradient("CYLINDER", 0.0, 1.0, &[(0.0, Color::Index(1)), (1.0, Color::Index(5))]),
+            gradient("SPHERICAL", 90.0, 0.5, &[(0.0, Color::Index(3)), (1.0, sand)]),
+        ],
+    );
+    let got = eval(ws.path(), r#"return cad.open("gradients.dxf").decompile();"#);
+    assert_eq!(got["loss_report"]["skipped_count"], 0, "{}", got["loss_report"]);
+    let code = got["code"].as_str().expect("code");
+    let before = gradients(&source);
+    assert_eq!(before.len(), 3);
+    for name in ["again.dxf", "again.dwg"] {
+        let saved = eval(ws.path(), &format!("{code}\nreturn d.save(\"{name}\").ok;"));
+        assert_eq!(saved, true);
+        assert_eq!(gradients(&ws.path().join(name)), before, "{name}");
+    }
+}
+
+#[test]
+fn a_gradient_that_cannot_be_drawn_again_is_reported() {
+    let ws = hermetic_tempdir();
+    let red = [(0.0, Color::Index(1)), (1.0, Color::from_rgb(255, 200, 200))];
+    let by_layer = [(0.0, Color::Index(1)), (1.0, Color::ByLayer)];
+    let drawn = vec![
+        gradient("LINEAR", 0.0, 0.0, &red),
+        gradient("WAVES", 0.0, 0.0, &red),
+        gradient("LINEAR", 0.0, 0.0, &by_layer),
+    ];
+    write_gradients(&ws.path().join("gradients.dxf"), drawn);
+    let got = eval(ws.path(), r#"return cad.open("gradients.dxf").decompile();"#);
+    assert_eq!(got["loss_report"]["skipped_by_type"], json!({ "Hatch(unsupported)": 2 }));
+    let code = got["code"].as_str().expect("code");
+    let saved = eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;"));
+    assert_eq!(saved, true);
+    assert_eq!(gradients(&ws.path().join("again.dxf")).len(), 1);
+}
+
+#[test]
+fn a_gradient_color_is_either_aci_or_rgb() {
+    let ws = hermetic_tempdir();
+    let script = r#"
+const save = (color, i) => {
+  const d = new cad.Drawing({ units: "mm" });
+  const colors = [{ pos: 0, ...color }, { pos: 1, aci: 7 }];
+  d.hatch([[0, 0], [9, 0], [9, 9]], { gradient: { name: "LINEAR", colors } });
+  try { return d.save(`out${i}.dxf`).ok; } catch (e) { return String(e.message); }
+};
+return [{ rgb: [1, 2, 3] }, { aci: 1, rgb: [1, 2, 3] }, {}, { aci: null }, { aci: 0 }].map(save);
+"#;
+    let got = eval(ws.path(), script);
+    let rows = got.as_array().expect("rows");
+    assert_eq!(rows[0], true, "{got}");
+    for row in &rows[1..] {
+        assert!(row.as_str().is_some_and(|m| m.contains("either aci 1..255 or rgb")), "{got}");
+    }
 }

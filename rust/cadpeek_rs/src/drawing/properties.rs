@@ -12,6 +12,7 @@ use acadrust::{
     CadDocument, Color, EntityType, Text, Vector2,
 };
 use serde::Deserialize;
+use serde_json::Value;
 
 pub(super) enum Weight {
     Hundredths(i16),
@@ -246,6 +247,7 @@ pub(super) fn justify(t: &mut Text, j: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default)]
 pub(super) struct HatchStyleOpts<'a> {
     pub(super) name: Option<&'a str>,
     pub(super) scale: Option<f64>,
@@ -255,6 +257,14 @@ pub(super) struct HatchStyleOpts<'a> {
     pub(super) double: Option<bool>,
     pub(super) custom_lines: Option<&'a [HatchLineSpec]>,
     pub(super) gradient: Option<&'a HatchGradientSpec>,
+}
+
+/// Whether [`pattern`] can draw this gradient, written as the `gradient` of a hatch entity.
+pub(crate) fn accepts_hatch_gradient(name: &str, gradient: &Value) -> bool {
+    HatchGradientSpec::deserialize(gradient).is_ok_and(|spec| {
+        let opts = HatchStyleOpts { name: Some(name), gradient: Some(&spec), ..Default::default() };
+        pattern(&mut Hatch::solid(), 0, opts).is_ok()
+    })
 }
 
 pub(super) fn pattern(
@@ -288,10 +298,15 @@ pub(super) fn pattern(
         gp.shift = grad.shift;
         gp.is_single_color = grad.colors.len() == 1;
         for entry in &grad.colors {
-            if !entry.pos.is_finite() || !(0.0..=1.0).contains(&entry.pos) || entry.aci == 0 {
-                return Err("gradient color entry requires 0..1 pos and ACI 1..255".into());
+            let color = match (entry.aci, entry.rgb) {
+                (Some(aci @ 1..), None) => Color::from_index(aci.into()),
+                (None, Some([r, g, b])) => Color::from_rgb(r, g, b),
+                _ => return Err("gradient color entry requires either aci 1..255 or rgb [r, g, b]".into()),
+            };
+            if !entry.pos.is_finite() || !(0.0..=1.0).contains(&entry.pos) {
+                return Err("gradient color entry requires 0..1 pos".into());
             }
-            gp.add_color(entry.pos, Color::from_index(entry.aci.into()));
+            gp.add_color(entry.pos, color);
         }
         h.is_solid = true;
         h.gradient_color = gp;
