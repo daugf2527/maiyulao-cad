@@ -2404,6 +2404,8 @@ fn decode_0c13_arrow(
                 rotation_rad: rot,
                 align_x: 0.5,
                 align_y: 0.0,
+                wrap_width: None,
+                box_height: None,
             });
         }
         dec.text_items.push(label);
@@ -2485,6 +2487,8 @@ fn push_axis_bubble(
             rotation_rad: 0.0,
             align_x: 0.5,
             align_y: 0.5,
+            wrap_width: None,
+            box_height: None,
         });
         dec.text_items.push(label.to_string());
     }
