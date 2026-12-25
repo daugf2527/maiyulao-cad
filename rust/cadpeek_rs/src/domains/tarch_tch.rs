@@ -1437,6 +1437,8 @@ fn decode_0c13_hvacdim(
             rotation_rad: upright_rotation_rad(rot_rad),
             align_x: 0.5,
             align_y: 0.5,
+            wrap_width: None,
+            box_height: None,
         });
     }
     Some(dec)
