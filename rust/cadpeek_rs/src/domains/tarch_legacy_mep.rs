@@ -33,6 +33,11 @@ const VPIPEDIM_H7: [u8; 7] = [0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
 const VPIPEDIM_H5_COMMON: [u8; 5] = [0x03, 0x10, 0x24, 0x1c, 0x06];
 const VPIPEDIM_H5_AC21_A: [u8; 5] = [0x02, 0x10, 0x24, 0x1c, 0x05];
 const VPIPEDIM_H5_AC21_B: [u8; 5] = [0x02, 0x10, 0x24, 0x1c, 0x06];
+const AC27_HVACDIM_HDR15: [u8; 15] = [
+    0x09, 0x08, 0x40, 0xd0, 0x24, 0x0d, 0x01, 0x40, 0xd0, 0x14, 0x54, 0x05, 0x40, 0x00, 0x00,
+];
+const AC27_HVACDIM_MID_HI10: u64 = 5;
+const AC27_HVACDIM_MID_BITS: usize = 34;
 
 #[derive(Default)]
 pub(crate) struct TdbMap {
@@ -616,12 +621,44 @@ fn decode_vpipedim(
     Some(dec)
 }
 
+fn decode_ac27_hvac_dim(dxf_name: &str, raw: &[u8], ps: i64) -> Option<TarchDecodedEntity> {
+    let (mut r, tag, scale) = open_mep_after_common(raw, ps)?;
+    if tag != LEGACY_TAG_06 {
+        return None;
+    }
+    if read_bytes_fixed::<15>(&mut r)? != AC27_HVACDIM_HDR15 {
+        return None;
+    }
+    let p0 = read_bd3_bounded(&mut r)?;
+    let mid = r.read_bits(AC27_HVACDIM_MID_BITS)?;
+    if (mid >> 24) != AC27_HVACDIM_MID_HI10 {
+        return None;
+    }
+    let p1 = read_bd3_bounded(&mut r)?;
+    let mut props = BTreeMap::new();
+    props.insert(
+        "strings_in_external_stream".to_string(),
+        Some("true".to_string()),
+    );
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Dimension, "tch_ac1027_tag06_hvacdim");
+    dec.start = Some([p0[0], p0[1]]);
+    dec.end = Some([p1[0], p1[1]]);
+    dec.center = Some([p0[0], p0[1]]);
+    dec.properties = props;
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    Some(dec)
+}
+
 fn decode_hvac_family(
     dxf_name: &str,
     raw: &[u8],
     ps: i64,
     ver: DxfVersion,
 ) -> Option<TarchDecodedEntity> {
+    if ver == DxfVersion::AC1027 && dxf_name.eq_ignore_ascii_case("TCH_HVACDIMENSION") {
+        return decode_ac27_hvac_dim(dxf_name, raw, ps);
+    }
     if ver != DxfVersion::AC1018 {
         return None;
     }
@@ -1095,5 +1132,69 @@ mod tests {
         let fit7 = decode_legacy_mep("TCH_PIPEFITTING", &wf7.into_bytes(), 8, DxfVersion::AC1027)
             .expect("ac1027 tag07 pipefitting");
         assert_eq!(fit7.decoded_from, "tch_ac1027_tag07_pipefitting");
+    }
+
+    #[test]
+    fn decodes_ac1027_hvac_dimension_and_rejects_bad_variants() {
+        let build = |tag: u8, hdr15: [u8; 15], mid_hi: u64| {
+            let mut w = BitWriter::new();
+            w.push_u8(0);
+            w.push_u8(tag);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            for b in hdr15 {
+                w.push_u8(b);
+            }
+            w.push_bd3([3_395_740.59, -938_524.28, 0.0]);
+            w.push_bits((mid_hi << 24) | 0x40_0000, AC27_HVACDIM_MID_BITS);
+            w.push_bd3([3_395_265.59, -938_524.28, 0.0]);
+            w.into_bytes()
+        };
+        let ok = decode_legacy_mep(
+            "TCH_HVACDIMENSION",
+            &build(LEGACY_TAG_06 as u8, AC27_HVACDIM_HDR15, AC27_HVACDIM_MID_HI10),
+            8,
+            DxfVersion::AC1027,
+        )
+        .expect("ac1027 hvac dim");
+        assert_eq!(ok.decoded_from, "tch_ac1027_tag06_hvacdim");
+        assert_eq!(ok.start, Some([3_395_740.59, -938_524.28]));
+        assert_eq!(ok.end, Some([3_395_265.59, -938_524.28]));
+        assert_eq!(ok.object_scale, Some(100.0));
+        assert_eq!(
+            ok.properties.get("strings_in_external_stream").and_then(|v| v.as_deref()),
+            Some("true")
+        );
+
+        let mut bad_hdr = AC27_HVACDIM_HDR15;
+        bad_hdr[14] = 0x01;
+        assert!(decode_legacy_mep(
+            "TCH_HVACDIMENSION",
+            &build(LEGACY_TAG_06 as u8, bad_hdr, AC27_HVACDIM_MID_HI10),
+            8,
+            DxfVersion::AC1027,
+        )
+        .is_none());
+        assert!(decode_legacy_mep(
+            "TCH_HVACDIMENSION",
+            &build(LEGACY_TAG_06 as u8, AC27_HVACDIM_HDR15, 6),
+            8,
+            DxfVersion::AC1027,
+        )
+        .is_none());
+        assert!(decode_legacy_mep(
+            "TCH_HVACDIMENSION",
+            &build(LEGACY_TAG_T8 as u8, AC27_HVACDIM_HDR15, AC27_HVACDIM_MID_HI10),
+            8,
+            DxfVersion::AC1027,
+        )
+        .is_none());
+        assert!(decode_legacy_mep(
+            "TCH_HVACDIMENSION",
+            &build(LEGACY_TAG_06 as u8, AC27_HVACDIM_HDR15, AC27_HVACDIM_MID_HI10),
+            8,
+            DxfVersion::AC1018,
+        )
+        .is_none());
     }
 }
