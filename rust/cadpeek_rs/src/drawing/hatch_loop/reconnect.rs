@@ -81,6 +81,7 @@ fn write(path: &mut BoundaryPath, edges: &[Line]) {
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::drawing) enum SupportChange {
     Straight(Line),
+    PolylineEnds { first: Point, last: Point },
     ArcEndpoint { start: bool, angle: f64 },
 }
 
@@ -145,15 +146,18 @@ fn displaced(
 }
 
 fn mixed(path: &BoundaryPath) -> bool {
-    path.edges
-        .iter()
-        .any(|edge| matches!(edge, BoundaryEdge::CircularArc(_)))
+    super::arc_reconnect::picked(path)
+        || path
+            .edges
+            .iter()
+            .any(|edge| matches!(edge, BoundaryEdge::CircularArc(_)))
 }
 
 #[derive(Default)]
 pub(in crate::drawing) struct Proof {
     drivers: BTreeMap<Handle, DriverCuts>,
     mixed_drivers: BTreeSet<Handle>,
+    braced_hatches: BTreeSet<Handle>,
     paths: BTreeMap<(Handle, usize), Coverage>,
     textboxes: BTreeMap<(Handle, usize), BoundaryPath>,
     frozen: BTreeSet<Handle>,
@@ -203,7 +207,15 @@ pub(in crate::drawing) fn verify_reconnected(
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(invalid("missing HATCH"));
     };
-    if super::arc_reconnect::sector_paths(&fill.paths) {
+    // A previously clipped LINE can land exactly on the open ends. Do not
+    // switch validation strategies based on the edited coordinates.
+    let braced = proof.braced_hatches.contains(&id);
+    if braced != super::clipped::brace::matches(doc, &fill.paths, target) {
+        return Err(invalid("changed HATCH polyline endpoint ownership"));
+    }
+    if braced {
+        super::clipped::brace::verify(doc, id, target)
+    } else if super::arc_reconnect::sector_paths(&fill.paths) {
         super::arc_reconnect::sectors_verify(doc, id, target)
     } else if fill.paths.len() == 1 && fill.paths.first().is_some_and(mixed) {
         super::arc_reconnect::verify(doc, id, target)
@@ -676,6 +688,11 @@ pub(in crate::drawing) fn reconnect(
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(invalid("missing HATCH"));
     };
+    if !stretch_neighbors && super::clipped::brace::matches(doc, &fill.paths, target) {
+        proof.mixed_drivers.insert(target);
+        proof.braced_hatches.insert(id);
+        return super::clipped::brace::reconnect(doc, id, target, delta);
+    }
     if super::arc_reconnect::sector_paths(&fill.paths) {
         if stretch_neighbors {
             return Err(invalid("stretch_neighbors requires only LINE supports"));
@@ -690,7 +707,14 @@ pub(in crate::drawing) fn reconnect(
             }
             validate_path(path)?;
             proof.mixed_drivers.insert(target);
-            return super::arc_reconnect::reconnect(doc, id, target, delta);
+            let sources = path.boundary_handles.clone();
+            let changes = super::arc_reconnect::reconnect(doc, id, target, delta)?;
+            proof.frozen.extend(
+                sources
+                    .into_iter()
+                    .filter(|h| !changes.iter().any(|(changed, _)| h == changed)),
+            );
+            return Ok(changes);
         }
     }
     // An endpoint of a picked interval need not be a free endpoint of

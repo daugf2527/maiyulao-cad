@@ -294,8 +294,15 @@ impl Links {
             }
             let index = links.index(doc).map_err(|e| e.to_string())?;
             for &id in &links.hatches {
+                // With a +Z normal the HATCH stores XY picks in its own
+                // parallel plane. Explicit reconnect changes XY only. Keep
+                // the original elevation exactly, even for tiny offsets.
+                let elevation = match doc.get_entity(id) {
+                    Some(EntityType::Hatch(fill)) if reconnect => fill.elevation,
+                    _ => 0.,
+                };
                 index
-                    .verified_boundaries(doc, id)
+                    .boundaries_at(doc, id, elevation)
                     .ok_or_else(|| index.rejection(doc, id))?;
             }
         }
@@ -342,7 +349,12 @@ impl Links {
                         }
                     }
                 }
-                if index.verified_boundaries(read, id).is_none()
+                let elevation = match original.get_entity(id) {
+                    Some(EntityType::Hatch(fill)) => fill.elevation,
+                    _ => 0.,
+                };
+                if a.elevation != elevation
+                    || index.boundaries_at(read, id, elevation).is_none()
                     || !writeback::same_common(&a.common, &b.common)
                     || a.paths != b.paths
                     || a.seed_points != b.seed_points

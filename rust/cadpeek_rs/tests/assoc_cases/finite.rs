@@ -104,3 +104,184 @@ fn interior_cut_requires_a_proper_crossing_and_a_common_witness() {
         }
     }
 }
+
+fn braced_room(reverse: bool) -> (CadDocument, Handle, Handle, Handle) {
+    let (mut doc, driver, chain, owner) = fixed_polyline_room();
+    let Some(EntityType::LwPolyline(poly)) = doc.get_entity_mut(chain) else {
+        panic!()
+    };
+    poly.vertices[0].location.y = 0.;
+    poly.vertices[3].location.y = 0.;
+    if reverse {
+        poly.vertices.reverse();
+    }
+    let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+        panic!()
+    };
+    if reverse {
+        fill.elevation = 3.25;
+        fill.paths[0].boundary_handles.reverse();
+    }
+    let [BoundaryEdge::Polyline(outline)] = fill.paths[0].edges.as_mut_slice() else {
+        panic!()
+    };
+    outline.vertices[1].x = 100_f64.next_down();
+    outline.vertices[2].y = 50_f64.next_up();
+    outline.vertices.rotate_left(2);
+    (doc, driver, chain, owner)
+}
+
+#[test]
+fn closing_line_extends_both_polyline_ends_and_keeps_independent_picks() {
+    for reverse in [true, false] {
+        let (doc, driver, chain, owner) = braced_room(reverse);
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = dir.path().join("input.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        let Some(EntityType::LwPolyline(original)) = before.get_entity(chain) else {
+            panic!()
+        };
+        for (i, (dy, y)) in [(-5., -5.), (10., 5.), (-5., 0.)].into_iter().enumerate() {
+            let out = dir.path().join(format!("step{i}.dwg"));
+            edit(&src, &out, request(driver, [0., dy])).unwrap();
+            let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+            let Some(EntityType::LwPolyline(actual)) = saved.get_entity(chain) else {
+                panic!()
+            };
+            let mut expected = original.vertices.clone();
+            expected[0].location.y = y;
+            expected[3].location.y = y;
+            assert_eq!(actual.vertices, expected);
+            assert_eq!(actual.common.reactors, [owner]);
+            let Some(EntityType::Hatch(fill)) = saved.get_entity(owner) else {
+                panic!()
+            };
+            let [BoundaryEdge::Polyline(outline)] = fill.paths[0].edges.as_slice() else {
+                panic!()
+            };
+            assert_eq!(fill.elevation, if reverse { 3.25 } else { 0. });
+            assert_eq!(
+                outline.vertices[3],
+                Vector3::new(100_f64.next_down(), y, 0.)
+            );
+            assert_eq!(outline.vertices[0].y, 50_f64.next_up());
+            if y == 0. {
+                for e in before.entities() {
+                    assert_eq!(saved.get_entity(e.common().handle), Some(e));
+                }
+            }
+            src = out;
+        }
+    }
+}
+
+#[test]
+fn closing_line_refuses_stale_picks_tangential_slides_or_shared_polyline() {
+    let dir = tempfile::tempdir().unwrap();
+    for case in [
+        "stale",
+        "tangential",
+        "seed",
+        "shared",
+        "short",
+        "width",
+        "bulge",
+    ] {
+        let (mut doc, driver, chain, owner) = braced_room(false);
+        let mut delta = [0., -5.];
+        let Some(EntityType::LwPolyline(poly)) = doc.get_entity_mut(chain) else {
+            panic!()
+        };
+        match case {
+            "stale" => {
+                let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+                    panic!()
+                };
+                let [BoundaryEdge::Polyline(outline)] = fill.paths[0].edges.as_mut_slice() else {
+                    panic!()
+                };
+                outline.vertices[3].x = 100_f64.next_down().next_down();
+            }
+            "tangential" => delta = [1., 0.],
+            "seed" => delta[1] = 25.,
+            "shared" => poly.common.reactors.push(driver),
+            "short" => poly.vertices[0].location.y = 1.,
+            "width" => poly.vertices[0].start_width = 2.,
+            "bulge" => poly.vertices[1].bulge = 1.,
+            _ => unreachable!(),
+        }
+        let src = dir.path().join(format!("{case}.dwg"));
+        let out = dir.path().join("reject.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let original = std::fs::read(&src).unwrap();
+        assert!(edit(&src, &out, request(driver, delta)).is_err(), "{case}");
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+    }
+}
+
+#[test]
+fn closing_line_intersects_oblique_ends_in_both_directions() {
+    let (mut doc, driver, chain, owner) = braced_room(false);
+    let Some(EntityType::LwPolyline(poly)) = doc.get_entity_mut(chain) else {
+        panic!()
+    };
+    poly.vertices[1].location.x = 25.;
+    poly.vertices[2].location.x = 75.;
+    let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+        panic!()
+    };
+    let [BoundaryEdge::Polyline(outline)] = fill.paths[0].edges.as_mut_slice() else {
+        panic!()
+    };
+    outline.vertices[0].x = 75.;
+    outline.vertices[1].x = 25.;
+    outline.vertices[3].x = 100.;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+    for dy in [-10., 10.] {
+        let out = dir.path().join(format!("{dy}.dwg"));
+        let back = dir.path().join(format!("undo{dy}.dwg"));
+        edit(&src, &out, request(driver, [0., dy])).unwrap();
+        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::LwPolyline(side)) = saved.get_entity(chain) else {
+            panic!()
+        };
+        let Some(EntityType::Line(wall)) = saved.get_entity(driver) else {
+            panic!()
+        };
+        assert_eq!(wall.end, Vector3::new(dy / 2., dy, 0.));
+        assert_eq!(wall.start, Vector3::new(100. - dy / 2., dy, 0.));
+        assert_eq!(
+            side.vertices[0].location,
+            Vector2::new(wall.end.x, wall.end.y)
+        );
+        assert_eq!(
+            side.vertices[3].location,
+            Vector2::new(wall.start.x, wall.start.y)
+        );
+        edit(&out, &back, request(driver, [0., -dy])).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        for e in before.entities() {
+            assert_eq!(restored.get_entity(e.common().handle), Some(e));
+        }
+    }
+}
+
+#[test]
+fn clipped_line_cannot_acquire_both_fixed_polyline_ends_on_reopen() {
+    // On reopening there is no way to tell a newly coincident pair
+    // from an original joined corner. The inverse would trim both ends.
+    let (doc, driver, _, _) = fixed_polyline_room();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("input.dwg");
+    let out = dir.path().join("out.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let original = std::fs::read(&src).unwrap();
+    assert!(edit(&src, &out, request(driver, [0., -10.])).is_err());
+    assert!(!out.exists());
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+}

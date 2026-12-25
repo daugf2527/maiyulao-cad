@@ -252,3 +252,142 @@ fn stationary_radius_refuses_stale_measurement_center_or_source_reactor() {
         assert_eq!(std::fs::read(&src).unwrap(), raw);
     }
 }
+
+fn picked_cap(clipped: bool) -> (CadDocument, [Handle; 4], Handle) {
+    use acadrust::LwPolyline;
+    let mut doc = CadDocument::new();
+    let bottom = if clipped {
+        Line::from_coords(14., 0., 0., -4., 0., 0.)
+    } else {
+        Line::from_coords(10., 0., 0., 0., 0., 0.)
+    };
+    let side = |x| {
+        if clipped {
+            EntityType::LwPolyline(LwPolyline::from_points(vec![
+                Vector2::new(x, 10.),
+                Vector2::new(x, 0.),
+            ]))
+        } else {
+            EntityType::Line(Line::from_coords(x, 10., 0., x, 0., 0.))
+        }
+    };
+    let mut cap = LwPolyline::from_points(vec![Vector2::new(0., 10.), Vector2::new(10., 10.)]);
+    cap.vertices[0].bulge = -0.5;
+    let ids = [
+        EntityType::Line(bottom),
+        side(10.),
+        EntityType::LwPolyline(cap),
+        side(0.),
+    ]
+    .map(|e| doc.add_entity(e).unwrap());
+    let mut path = BoundaryPath::external();
+    path.flags.set_polyline(true);
+    path.flags.set_derived(true);
+    path.boundary_handles = ids.to_vec();
+    path.boundary_handles.rotate_left(1);
+    let mut poly = PolylineEdge::new(vec![], true);
+    for (x, y, bulge) in [(0., 0., 0.), (10., 0., 0.), (10., 10., 0.5), (0., 10., 0.)] {
+        poly.add_vertex(Vector2::new(x, y), bulge);
+    }
+    path.add_edge(BoundaryEdge::Polyline(poly));
+    let mut fill = Hatch::solid();
+    fill.is_associative = true;
+    fill.paths.push(path);
+    fill.seed_points.push(Vector2::new(5., 5.));
+    let id = doc.add_entity(EntityType::Hatch(Box::new(fill))).unwrap();
+    for h in ids {
+        doc.get_entity_mut(h)
+            .unwrap()
+            .common_mut()
+            .reactors
+            .push(id);
+    }
+    (doc, ids, id)
+}
+
+#[test]
+fn picked_cap_keeps_reverse_bulge_and_finite_supports_over_reopens() {
+    for clipped in [false, true] {
+        let (doc, ids, id) = picked_cap(clipped);
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = dir.path().join("in.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let original = DwgReader::from_file(&src).unwrap().read().unwrap();
+        for (i, (dy, y)) in [(1., 1.), (1., 2.), (-2., 0.)].into_iter().enumerate() {
+            let out = dir.path().join(format!("step{i}.dwg"));
+            edit(&src, &out, op(ids[0], dy)).unwrap();
+            let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+            let Some(EntityType::Line(driver)) = saved.get_entity(ids[0]) else {
+                panic!()
+            };
+            let (x0, x1) = if clipped { (14., -4.) } else { (10., 0.) };
+            assert_eq!(driver.start, Vector3::new(x0, y, 0.));
+            assert_eq!(driver.end, Vector3::new(x1, y, 0.));
+            let mut expected = hatch(&original, id).paths.clone();
+            let BoundaryEdge::Polyline(poly) = &mut expected[0].edges[0] else {
+                panic!()
+            };
+            for v in &mut poly.vertices[..2] {
+                v.y = y;
+            }
+            assert_eq!(hatch(&saved, id).paths, expected);
+            for &h in &ids[1..] {
+                if clipped || h == ids[2] || y == 0. {
+                    assert_eq!(saved.get_entity(h), original.get_entity(h));
+                } else {
+                    let Some(EntityType::Line(side)) = saved.get_entity(h) else {
+                        panic!()
+                    };
+                    assert_eq!(side.end.y, y);
+                }
+            }
+            src = out;
+        }
+    }
+}
+
+#[test]
+fn picked_cap_refuses_stale_bulge_seed_crossing_and_out_of_range_contact() {
+    let dir = tempfile::tempdir().unwrap();
+    for (case, dy) in [
+        ("stale", 1.),
+        ("seed", 6.),
+        ("overrun", -1.),
+        ("wrong_arc", 1.),
+        ("acquire", -1.),
+    ] {
+        let (mut doc, ids, id) = picked_cap(true);
+        if case == "acquire" {
+            // The second move after reopening would now shorten these
+            // previously stationary supports, even for an inverse move.
+            for side in [ids[1], ids[3]] {
+                let Some(EntityType::LwPolyline(poly)) = doc.get_entity(side) else {
+                    panic!()
+                };
+                let x = poly.vertices[0].location.x;
+                let mut line = Line::from_coords(x, 10., 0., x, -1., 0.);
+                line.common = poly.common.clone();
+                *doc.get_entity_mut(side).unwrap() = EntityType::Line(line);
+            }
+        }
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(id) else {
+            panic!()
+        };
+        let BoundaryEdge::Polyline(poly) = &mut fill.paths[0].edges[0] else {
+            panic!()
+        };
+        if case == "stale" {
+            poly.vertices[2].z = 0.75;
+        }
+        if case == "wrong_arc" {
+            poly.vertices[2].z = -2.;
+        }
+        let src = dir.path().join(format!("{case}.dwg"));
+        let out = dir.path().join("unsafe.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = std::fs::read(&src).unwrap();
+        assert!(edit(&src, &out, op(ids[0], dy)).is_err(), "{case}");
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), before);
+    }
+}

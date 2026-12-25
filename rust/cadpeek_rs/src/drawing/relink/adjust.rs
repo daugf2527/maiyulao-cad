@@ -301,6 +301,31 @@ fn changed_support(
             }
             derive::segment(old, line)
         }
+        hatch_loop::SupportChange::PolylineEnds { first, last } => {
+            super::clean_support(doc, h)?;
+            // Preserve the original reactors and per-vertex data. The cleaned
+            // copy is only used for layer, owner and attachment validation.
+            let EntityType::LwPolyline(mut poly) = old.clone() else {
+                return Err("expected open LWPOLYLINE neighbour".into());
+            };
+            if poly.is_closed || !first.is_finite() || !last.is_finite()
+                || !matches!(poly.common.reactors.as_slice(), [id]
+                    if matches!(doc.get_entity(*id), Some(EntityType::Hatch(_))))
+            {
+                return Err("cannot change a constrained or invalid polyline".into());
+            }
+            let [a, _, .., b] = poly.vertices.as_mut_slice() else {
+                return Err("expected a polyline chain".into());
+            };
+            for (vertex, p) in [(a, first), (b, last)] {
+                let next = acadrust::Vector2::new(p.x, p.y);
+                if vertex.location == next {
+                    return Err("unchanged polyline endpoint".into());
+                }
+                vertex.location = next;
+            }
+            Ok(EntityType::LwPolyline(poly))
+        }
         hatch_loop::SupportChange::ArcEndpoint { start, angle } => {
             super::clean_support(doc, h)?;
             if old

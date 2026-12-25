@@ -143,13 +143,14 @@ pub(super) fn local_associative_hatch_boundaries(
     doc: &CadDocument,
     hatch_id: Handle,
 ) -> Option<BTreeSet<Handle>> {
-    checked_boundaries(doc, hatch_id, &HashSet::new())
+    checked_boundaries(doc, hatch_id, &HashSet::new(), 0.)
 }
 
 fn checked_boundaries(
     doc: &CadDocument,
     hatch_id: Handle,
     endpoints: &HashSet<(Handle, Handle)>,
+    elevation: f64,
 ) -> Option<BTreeSet<Handle>> {
     let model = doc.block_records.get("*Model_Space")?.handle;
     let EntityType::Hatch(hatch) = doc.get_entity(hatch_id)? else {
@@ -161,7 +162,8 @@ fn checked_boundaries(
         || hatch.is_mpolygon
         || !hatch.is_associative
         || hatch.normal != Vector3::UNIT_Z
-        || hatch.elevation != 0.
+        || !elevation.is_finite()
+        || hatch.elevation != elevation
         || hc.xdictionary_handle.is_some()
         || hc
             .reactors
@@ -405,10 +407,19 @@ impl AssociativeHatchIndex {
     }
 
     pub fn verified_boundaries(&self, doc: &CadDocument, hatch_id: Handle) -> Option<BTreeSet<Handle>> {
+        self.boundaries_at(doc, hatch_id, 0.)
+    }
+
+    pub(super) fn boundaries_at(
+        &self,
+        doc: &CadDocument,
+        hatch_id: Handle,
+        elevation: f64,
+    ) -> Option<BTreeSet<Handle>> {
         if self.externally_blocked.contains_key(&hatch_id) {
             return None;
         }
-        let boundaries = checked_boundaries(doc, hatch_id, &self.endpoints)?;
+        let boundaries = checked_boundaries(doc, hatch_id, &self.endpoints, elevation)?;
         if boundaries.iter().any(|bh| self.externally_blocked.contains_key(bh)) {
             return None;
         }

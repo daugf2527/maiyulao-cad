@@ -1,5 +1,6 @@
 //! A straight driver with line or circular neighbours in a single loop. Use native circular bulges only for topology checks. Never
 //! approximate the loop with chords or rewrite an untouched arc.
+mod picked;
 mod sectors;
 use super::{
     lines::pairs,
@@ -20,6 +21,10 @@ use cavalier_contours::{
 use kurbo::{Line, Point};
 pub(super) use sectors::{sector_paths, sectors_move, sectors_verify};
 use std::f64::consts::TAU;
+
+pub(super) fn picked(path: &BoundaryPath) -> bool {
+    matches!(path.edges.as_slice(), [BoundaryEdge::Polyline(p)] if p.vertices.iter().any(|v| v.z != 0.))
+}
 
 type Check<T> = Result<T, CadError>;
 fn invalid(reason: &'static str) -> CadError {
@@ -191,6 +196,9 @@ fn read(
 }
 
 pub(in crate::drawing) fn verify(doc: &CadDocument, id: Handle, target: Handle) -> Check<()> {
+    if picked::applies(doc, id) {
+        return picked::verify(doc, id, target);
+    }
     let (edges, _, seeds) = read(doc, id, target)?;
     signature(&edges, &seeds)?;
     Ok(())
@@ -288,6 +296,9 @@ pub(in crate::drawing) fn reconnect(
     target: Handle,
     delta: [f64; 2],
 ) -> Check<Vec<(Handle, SupportChange)>> {
+    if picked::applies(doc, id) {
+        return picked::reconnect(doc, id, target, delta);
+    }
     let (mut edges, indices, seeds) = read(doc, id, target)?;
     let before = signature(&edges, &seeds)?;
     let [i, prev, next] = indices;

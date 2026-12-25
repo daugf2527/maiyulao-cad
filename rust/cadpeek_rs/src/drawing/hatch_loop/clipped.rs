@@ -1,5 +1,6 @@
 //! A picked straight edge may end inside a longer support. Never shorten
 //! an overhang. Reconnect only a uniquely covered finite interval.
+pub(super) mod brace;
 mod fixed;
 use super::identity;
 use crate::{drawing::geometry, CadError};
