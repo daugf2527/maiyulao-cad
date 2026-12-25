@@ -29,7 +29,7 @@ pub(in crate::drawing) fn validate_path(path: &BoundaryPath) -> Result<(), CadEr
     Ok(())
 }
 
-fn shifted(p: Point, offset: Vec2) -> Result<Point, CadError> {
+pub(super) fn shifted(p: Point, offset: Vec2) -> Result<Point, CadError> {
     let q = p + offset;
     if !q.is_finite() || (offset.x != 0. && q.x == p.x) || (offset.y != 0. && q.y == p.y) {
         return Err(invalid("unrepresentable HATCH displacement"));
@@ -184,7 +184,7 @@ pub(in crate::drawing) fn reconnect(
     let mut edges = segments(path)?;
     let (handles, clipped) = match ordered(doc, path, &edges, None) {
         Ok(handles) => (handles, false),
-        Err(_) if fill.paths.len() == 1 && path.flags.is_derived() && path.is_polyline() => {
+        Err(_) if fill.paths.len() == 1 && path.is_polyline() => {
             (super::clipped::resolve(doc, path, &edges, target)?, true)
         }
         Err(e) => return Err(e),
@@ -202,14 +202,28 @@ pub(in crate::drawing) fn reconnect(
     let indices = [i, prev, next];
     let original = indices.map(|j| edges[j]);
     let straight = |chord| Span { chord, arc: None };
-    let [a, b] = corners(old, straight(edges[prev]), straight(edges[next]), delta)?;
+    let support = |j: usize| {
+        if clipped {
+            super::clipped::aligned(super::identity::support(doc, handles[j])?, edges[j])
+        } else {
+            Ok(edges[j])
+        }
+    };
+    let [a, b] = corners(
+        support(i)?,
+        straight(support(prev)?),
+        straight(support(next)?),
+        delta,
+    )?;
     edges[prev].p1 = a;
     edges[i] = Line::new(a, b);
     edges[next].p0 = b;
     let mut changes = Vec::new();
     for (j, previous) in indices.into_iter().zip(original) {
         let h = handles[j];
-        let line = if clipped && h != target {
+        let line = if clipped && h == target {
+            super::clipped::driver(super::identity::support(doc, h)?, previous, edges[j], delta)?
+        } else if clipped {
             let source = super::identity::support(doc, h)?;
             let Some(line) = super::clipped::neighbour(source, previous, edges[j])? else {
                 continue;

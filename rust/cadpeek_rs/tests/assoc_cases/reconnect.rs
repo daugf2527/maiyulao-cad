@@ -348,3 +348,59 @@ fn picked_line_extends_only_the_short_neighbour_and_keeps_the_other_overhang() {
     assert!(edit(&src, &bad, request(ids[1], [-120., 0.])).is_err());
     assert!(!bad.exists());
 }
+
+#[test]
+fn reconnect_preserves_reversed_driver_overhangs_without_derived_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, ids, hatch) = linked(&[(0., 0.), (100., 0.), (100., 100.)], true);
+    let Some(EntityType::Line(driver)) = doc.get_entity_mut(ids[2]) else {
+        panic!()
+    };
+    driver.start = Vector3::new(-20., -20., 0.);
+    driver.end = Vector3::new(120., 120., 0.);
+    let src = dir.path().join("in.dwg");
+    let out = dir.path().join("out.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    edit(&src, &out, request(ids[2], [0., 10.])).unwrap();
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let Some(EntityType::Line(driver)) = saved.get_entity(ids[2]) else {
+        panic!()
+    };
+    assert_eq!(driver.start, Vector3::new(-20., -10., 0.));
+    assert_eq!(driver.end, Vector3::new(120., 130., 0.));
+    assert_eq!(driver.common.reactors, [hatch]);
+    let Some(EntityType::Hatch(fill)) = saved.get_entity(hatch) else {
+        panic!()
+    };
+    let [BoundaryEdge::Polyline(poly)] = fill.paths[0].edges.as_slice() else {
+        panic!()
+    };
+    assert_eq!(poly.vertices[0], Vector3::new(-10., 0., 0.));
+    assert_eq!(poly.vertices[2], Vector3::new(100., 110., 0.));
+    let back = dir.path().join("back.dwg");
+    edit(&out, &back, request(ids[2], [0., -10.])).unwrap();
+    let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+    let original = DwgReader::from_file(&src).unwrap().read().unwrap();
+    for id in ids.into_iter().chain([hatch]) {
+        assert_eq!(restored.get_entity(id), original.get_entity(id));
+    }
+}
+
+#[test]
+fn reconnect_refuses_partial_coverage_or_a_parallel_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    for (start, end) in [(1., 120.), (-20., 99.), (-20., 120.)] {
+        let (mut doc, ids, _) = linked(&[(0., 0.), (100., 0.), (100., 100.)], true);
+        let Some(EntityType::Line(driver)) = doc.get_entity_mut(ids[2]) else {
+            panic!()
+        };
+        let offset = if start < 0. && end > 100. { 1. } else { 0. };
+        driver.start = Vector3::new(start, start + offset, 0.);
+        driver.end = Vector3::new(end, end + offset, 0.);
+        let src = dir.path().join("in.dwg");
+        let out = dir.path().join("unsafe.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        assert!(edit(&src, &out, request(ids[2], [0., 10.])).is_err());
+        assert!(!out.exists());
+    }
+}

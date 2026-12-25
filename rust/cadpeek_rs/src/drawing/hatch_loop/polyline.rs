@@ -38,7 +38,7 @@ fn spans(doc: &CadDocument, h: Handle) -> Result<Vec<Line>, CadError> {
     Ok(result)
 }
 
-fn on_segment(l: Line, p: Point) -> bool {
+pub(super) fn on_segment(l: Line, p: Point) -> bool {
     let within = |x: f64, a: f64, b: f64| (a.min(b).next_down()..=a.max(b).next_up()).contains(&x);
     geometry::incident(l, p) && within(p.x, l.p0.x, l.p1.x) && within(p.y, l.p0.y, l.p1.y)
 }

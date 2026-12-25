@@ -1,5 +1,5 @@
 //! A picked straight edge may end inside a longer support. Never shorten
-//! an overhang. Only an exact driver may move and its far corners stay fixed.
+//! an overhang. Reconnect only a uniquely covered finite interval.
 use super::identity::{self, support};
 use crate::{drawing::geometry, CadError};
 use acadrust::{entities::hatch::BoundaryPath, CadDocument, Handle};
@@ -10,14 +10,59 @@ fn invalid() -> CadError {
     CadError::invalid_args("ambiguous or stale picked LINE support")
 }
 
-fn covers(line: Line, p: Point) -> bool {
-    let between = |a: f64, b: f64, c: f64| a.min(b) <= c && c <= a.max(b);
-    between(line.p0.x, line.p1.x, p.x)
-        && between(line.p0.y, line.p1.y, p.y)
-        && geo::Intersects::intersects(
-            &geo::Line::new(geometry::coords(line.p0), geometry::coords(line.p1)),
-            &geo::Point::new(p.x, p.y),
-        )
+use super::polyline::on_segment as covers;
+
+pub(super) fn aligned(source: Line, edge: Line) -> Result<Line, CadError> {
+    let direction = (source.p1 - source.p0).dot(edge.p1 - edge.p0);
+    if !direction.is_finite() || direction == 0. {
+        return Err(invalid());
+    }
+    Ok(if direction > 0. {
+        source
+    } else {
+        source.reversed()
+    })
+}
+
+// The visible HATCH interval may occupy only part of the driving LINE.
+// Translate free ends with the line, extending them only when a new
+// intersection lies beyond the translated span.
+pub(super) fn driver(
+    source: Line,
+    old: Line,
+    new: Line,
+    delta: [f64; 2],
+) -> Result<Line, CadError> {
+    let directed = aligned(source, old)?;
+    let axis = new.p1 - new.p0;
+    let direction = axis.dot(old.p1 - old.p0);
+    if !direction.is_finite() || direction <= 0. {
+        return Err(invalid());
+    }
+    let offset = kurbo::Vec2::new(delta[0], delta[1]);
+    let end = |p: Point, prev: Point, next: Point, outward: kurbo::Vec2| {
+        if p == prev {
+            return Ok(next);
+        }
+        let moved = super::reconnect::shifted(p, offset)?;
+        let excess = (moved - next).dot(outward);
+        if !excess.is_finite() {
+            return Err(invalid());
+        }
+        Ok(if excess > 0. { moved } else { next })
+    };
+    let line = Line::new(
+        end(directed.p0, old.p0, new.p0, -axis)?,
+        end(directed.p1, old.p1, new.p1, axis)?,
+    );
+    if !covers(line, new.p0) || !covers(line, new.p1) || !line.length().is_finite() {
+        return Err(invalid());
+    }
+    Ok(if directed == source {
+        line
+    } else {
+        line.reversed()
+    })
 }
 
 pub(super) fn resolve(
@@ -26,7 +71,9 @@ pub(super) fn resolve(
     edges: &[Line],
     target: Handle,
 ) -> Result<Vec<Handle>, CadError> {
-    if !path.flags.is_derived() || !path.is_polyline() || edges.len() != path.boundary_handles.len()
+    if !path.is_polyline()
+        || !path.boundary_handles.contains(&target)
+        || edges.len() != path.boundary_handles.len()
     {
         return Err(invalid());
     }
@@ -43,11 +90,8 @@ pub(super) fn resolve(
         let mut hits = lines
             .iter()
             .filter(|(_, l)| covers(*l, edge.p0) && covers(*l, edge.p1));
-        let &(h, l) = hits.next().ok_or_else(invalid)?;
-        if hits.next().is_some()
-            || !used.insert(h)
-            || (h == target && l != *edge && l != edge.reversed())
-        {
+        let &(h, _) = hits.next().ok_or_else(invalid)?;
+        if hits.next().is_some() || !used.insert(h) {
             return Err(invalid());
         }
         ids.push(h);
