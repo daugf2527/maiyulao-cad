@@ -14,6 +14,8 @@ struct Movement {
     delta: [f64; 2],
     #[serde(default)]
     continuation_handles: Vec<String>,
+    #[serde(default)]
+    stretch_neighbors: bool,
 }
 
 pub(in crate::drawing) fn apply(
@@ -40,7 +42,15 @@ pub(in crate::drawing) fn apply(
         return Err("reconnect requires a nonzero LINE move".into());
     }
     let target = handle(&m.handle_hex)?;
-    let receipt = move_support(doc, batch, target, m.delta, &m.continuation_handles)?;
+    let mode = if m.stretch_neighbors {
+        if !m.continuation_handles.is_empty() {
+            return Err("stretch_neighbors requires a single driver".into());
+        }
+        Mode::Stretch
+    } else {
+        Mode::Intersect(&m.continuation_handles)
+    };
+    let receipt = apply_move(doc, batch, target, m.delta, mode)?;
     Ok((receipt, vec![target], 1))
 }
 
@@ -51,6 +61,28 @@ pub(in crate::drawing) fn move_support(
     delta: [f64; 2],
     continuation: &[String],
 ) -> Result<Value, String> {
+    apply_move(doc, batch, target, delta, Mode::Intersect(continuation))
+}
+
+enum Mode<'a> {
+    Intersect(&'a [String]),
+    Stretch,
+}
+
+fn apply_move(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    target: Handle,
+    delta: [f64; 2],
+    mode: Mode<'_>,
+) -> Result<Value, String> {
+    let (continuation, stretch_neighbors): (&[String], bool) = match mode {
+        Mode::Intersect(handles) => (handles, false),
+        Mode::Stretch if batch.endpoint_edit.is_some() => {
+            return Err("cannot stretch during an endpoint edit".into());
+        }
+        Mode::Stretch => (&[], true),
+    };
     let drivers = drivers(doc, target, continuation)?;
     let owners: BTreeSet<_> = drivers.keys().copied().collect();
     let mut connected = Connections::default();
@@ -60,8 +92,9 @@ pub(in crate::drawing) fn move_support(
     let mut proof = hatch_loop::Proof::default();
     for (&id, &target) in &drivers {
         crate::cache_version::check_cancelled().map_err(|e| e.to_string())?;
-        let changes = hatch_loop::reconnect(doc, id, target, delta, &mut proof)
-            .map_err(|e| e.to_string())?;
+        let changes =
+            hatch_loop::reconnect(doc, id, target, (delta, stretch_neighbors), &mut proof)
+                .map_err(|e| e.to_string())?;
         let mut local = BTreeSet::new();
         for (h, line) in changes {
             if !local.insert(h) || proposals.insert(h, line).is_some_and(|old| old != line) {
@@ -104,6 +137,9 @@ pub(in crate::drawing) fn move_support(
     let mut receipt = json!({"op":"move","on_association":"reconnect","handle_hex":hex(target),
         "delta":delta,"associations":owners.iter().copied().map(hex).collect::<Vec<_>>(),
         "changed_supports":links.lines.iter().copied().map(hex).collect::<Vec<_>>()});
+    if stretch_neighbors {
+        receipt["stretch_neighbors"] = json!(true);
+    }
     if !continuation.is_empty() {
         receipt["continuation_handles"] = json!(continuation);
     }

@@ -9,7 +9,7 @@ use acadrust::{
 
 // Reverse every LINE relative to the HATCH walk and rotate the support
 // list. The moved edge also spans the cyclic start of the walk.
-fn linked(points: &[(f64, f64)], poly: bool) -> (CadDocument, Vec<Handle>, Handle) {
+pub(super) fn linked(points: &[(f64, f64)], poly: bool) -> (CadDocument, Vec<Handle>, Handle) {
     let mut doc = CadDocument::new();
     let mut path = BoundaryPath::external();
     for (&(x, y), &(u, v)) in points.iter().zip(points.iter().cycle().skip(1)) {
@@ -407,7 +407,7 @@ fn reconnect_refuses_partial_coverage_or_a_parallel_offset() {
 
 // Preserve the same geometry and DIMASSOC graph as the two-HATCH control.
 // A support shared by two paths needs only one reactor to their common owner.
-fn paired_paths(skew: f64, swap: bool) -> (CadDocument, Handle, Handle, [Handle; 3]) {
+pub(super) fn paired_paths(skew: f64, swap: bool) -> (CadDocument, Handle, Handle, [Handle; 3]) {
     let (mut doc, wall, [owner, extra], dims) = super::shared::rooms(skew);
     let Some(EntityType::Hatch(other)) = doc.remove_entity(extra) else {
         panic!()
@@ -430,7 +430,7 @@ fn paired_paths(skew: f64, swap: bool) -> (CadDocument, Handle, Handle, [Handle;
     (doc, wall, owner, dims)
 }
 
-fn check_paired_paths(before: &CadDocument, saved: &CadDocument, owner: Handle, x: f64) {
+pub(super) fn check_paired_paths(before: &CadDocument, saved: &CadDocument, owner: Handle, x: f64) {
     let (Some(EntityType::Hatch(old)), Some(EntityType::Hatch(new))) =
         (before.get_entity(owner), saved.get_entity(owner))
     else {
@@ -1229,5 +1229,88 @@ fn clipped_picks_slide_between_a_nested_source_and_a_stationary_sibling() {
             assert_eq!(moved.get_entity(h), Some(e));
         }
         assert_eq!(restored.get_entity(h), Some(e));
+    }
+}
+
+#[test]
+fn nested_line_stretches_at_a_remote_or_common_endpoint_and_reverses() {
+    for (paired, reversed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut doc, ids, owner) = notched_ring(false);
+        let Some(EntityType::Line(long)) = doc.get_entity_mut(ids[0]) else {
+            panic!()
+        };
+        long.start.x = 100.;
+        let (a, b) = if paired { (75., 100.) } else { (60., 75.) };
+        let mut short = Line::from_coords(a, 0., 0., b, 0., 0.);
+        short.common.reactors.push(owner);
+        let short = doc.add_entity(EntityType::Line(short)).unwrap();
+        let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+            panic!()
+        };
+        let path = &mut fill.paths[0];
+        path.boundary_handles.push(short);
+        if reversed {
+            path.boundary_handles.reverse();
+        }
+        let [BoundaryEdge::Polyline(poly)] = path.edges.as_mut_slice() else {
+            panic!()
+        };
+        poly.vertices.insert(5, Vector3::new(75., 0., 0.));
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.dwg");
+        let out = dir.path().join("moved.dwg");
+        let back = dir.path().join("restored.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+        let driver = ids[5];
+        for (h, delta) in [
+            (driver, [-25., 0.]),
+            (driver, [-26., 0.]),
+            (short, [0., 1.]),
+            (ids[0], [0., 1.]),
+        ] {
+            assert!(edit(&src, &out, request(h, delta)).is_err());
+            assert!(!out.exists());
+        }
+        edit(&src, &out, request(driver, [2., 0.])).unwrap();
+        let moved = DwgReader::from_file(&out).unwrap().read().unwrap();
+        let Some(EntityType::Hatch(original)) = before.get_entity(owner) else {
+            panic!()
+        };
+        let Some(EntityType::Hatch(saved)) = moved.get_entity(owner) else {
+            panic!()
+        };
+        let mut paths = original.paths.clone();
+        let [BoundaryEdge::Polyline(poly)] = paths[0].edges.as_mut_slice() else {
+            panic!()
+        };
+        poly.vertices[6].x = 102.;
+        poly.vertices[7].x = 102.;
+        assert_eq!(saved.paths, paths);
+        assert_eq!(saved.seed_points, original.seed_points);
+        assert!(saved.is_associative);
+        let Some(EntityType::Line(long)) = moved.get_entity(ids[0]) else {
+            panic!()
+        };
+        assert_eq!(long.start, Vector3::new(102., 0., 0.));
+        assert_eq!(long.end, Vector3::new(-20., 0., 0.));
+        let Some(EntityType::Line(inner)) = moved.get_entity(short) else {
+            panic!()
+        };
+        assert_eq!(inner.start, Vector3::new(a, 0., 0.));
+        assert_eq!(
+            inner.end,
+            Vector3::new(if paired { 102. } else { b }, 0., 0.)
+        );
+        assert_eq!(inner.common.reactors, [owner]);
+        edit(&out, &back, request(driver, [-2., 0.])).unwrap();
+        let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+        for e in before.entities() {
+            let h = e.common().handle;
+            if ![owner, ids[0], driver, ids[6]].contains(&h) && !(paired && h == short) {
+                assert_eq!(moved.get_entity(h), Some(e));
+            }
+            assert_eq!(restored.get_entity(h), Some(e));
+        }
     }
 }

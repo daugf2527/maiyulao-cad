@@ -10,7 +10,7 @@ use std::f64::consts::{PI, TAU};
 
 // A concave semicircle. A moved base can cross the arc while remaining
 // well below its chord. LINE directions and source order are independent.
-fn linked() -> (CadDocument, [Handle; 4], Handle) {
+pub(super) fn linked() -> (CadDocument, [Handle; 4], Handle) {
     let mut d = CadDocument::new();
     let mut path = BoundaryPath::external();
     for (x, y, u, v) in [(10., 0., 0., 0.), (0., 0., 0., 10.), (10., 10., 10., 0.)] {

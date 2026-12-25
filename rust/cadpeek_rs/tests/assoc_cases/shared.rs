@@ -474,3 +474,108 @@ fn tilted_witness_keeps_centered_horizontal_text_and_closed_arrows() {
         }
     }
 }
+
+fn stretch(h: Handle, delta: [f64; 2]) -> Value {
+    let mut item = move_line(h, delta);
+    item["on_association"] = json!("reconnect");
+    item["stretch_neighbors"] = json!(true);
+    item
+}
+
+#[test]
+fn stretch_neighbors_preserves_skewed_shared_paths_and_dimensions_across_reopens() {
+    use super::reconnect::{check_paired_paths, paired_paths};
+    for swap in [false, true] {
+        let (doc, wall, owner, [bottom, top, fixed]) = paired_paths(20., swap);
+        let t = tempfile::tempdir().unwrap();
+        let mut src = t.path().join("original.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let read = |p: &Path| DwgReader::from_file(p).unwrap().read().unwrap();
+        let before = read(&src);
+        for (dx, x) in [(25., 25.), (-35., -10.), (10., 0.)] {
+            let out = t.path().join(format!("shift{x}.dwg"));
+            let result = edit(&src, &out, json!([stretch(wall, [dx, 0.])])).unwrap();
+            assert_eq!(result["readback_verified"], true);
+            assert_eq!(result["changes"][0]["stretch_neighbors"], true);
+            assert_eq!(
+                result["changes"][0]["changed_supports"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                5
+            );
+            let saved = read(&out);
+            check_paired_paths(&before, &saved, owner, x);
+            assert_eq!(saved.get_entity(fixed), before.get_entity(fixed));
+            for (h, y) in [(bottom, 0.), (top, 80.)] {
+                let Some(EntityType::Dimension(d)) = saved.get_entity(h) else {
+                    panic!()
+                };
+                let Dimension::Aligned(d) = d.as_ref() else {
+                    panic!()
+                };
+                assert_eq!(d.first_point, Vector3::new(x, y, 0.));
+                assert_eq!(d.second_point, Vector3::new(100., y, 0.));
+                assert_eq!(d.base.actual_measurement, 100. - x);
+            }
+            src = out;
+        }
+        let restored = read(&src);
+        for e in before.entities() {
+            assert_eq!(restored.get_entity(e.common().handle), Some(e));
+        }
+    }
+}
+
+#[test]
+fn stretch_neighbors_requires_opt_in_and_preserves_transaction_guards() {
+    let (doc, wall, rooms, _) = rooms(20.);
+    let [a, b] = upper_edges(&doc, rooms);
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("original.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let raw = std::fs::read(&src).unwrap();
+    let out = t.path().join("out.dwg");
+    let mut strict = shift(wall, 25.);
+    strict[0]["stretch_neighbors"] = json!(false);
+    let mut chain = along(a, &[b], -10.);
+    chain[0]["stretch_neighbors"] = json!(true);
+    let first = stretch(wall, [25., 0.]);
+    for (ops, reason) in [
+        (strict, "conflicting HATCH support positions"),
+        (chain, "requires a single driver"),
+        (json!([stretch(wall, [0., 5.])]), "transverse displacement"),
+        (json!([first, stretch(wall, [35., 0.])]), "seed crossed"),
+        (json!([stretch(wall, [110., 0.])]), "collapsed or reversed"),
+    ] {
+        let err = edit(&src, &out, ops).unwrap_err();
+        assert!(err.contains(reason), "{err}");
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), raw);
+    }
+    let result = edit(&src, &out, json!([first])).unwrap();
+    assert_eq!(result["impact"]["modified"].as_array().unwrap().len(), 9);
+}
+
+#[test]
+fn stretch_neighbors_refuses_clipped_and_curved_paths() {
+    let (mut clipped, ids, _) =
+        super::reconnect::linked(&[(0., 0.), (100., 0.), (100., 100.)], true);
+    let Some(EntityType::Line(driver)) = clipped.get_entity_mut(ids[2]) else {
+        panic!()
+    };
+    driver.start = Vector3::new(-20., -20., 0.);
+    driver.end = Vector3::new(120., 120., 0.);
+    let (curved, arc_ids, _) = super::arc_reconnect::linked();
+    for (doc, h) in [(clipped, ids[2]), (curved, arc_ids[0])] {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("original.dwg");
+        let out = t.path().join("out.dwg");
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let raw = std::fs::read(&src).unwrap();
+        let err = edit(&src, &out, json!([stretch(h, [0., 2.])])).unwrap_err();
+        assert!(err.contains("stretch_neighbors requires"), "{err}");
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), raw);
+    }
+}

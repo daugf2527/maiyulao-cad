@@ -1,6 +1,7 @@
-//! An explicit reconnect offsets one supporting line. Its two corners are
-//! intersections with the adjacent supports, not intersections with any
-//! nearby entity. The neighbours keep their opposite endpoints.
+//! Reconnect intersects the offset driver with its adjacent supports by
+//! default. Explicit stretch translates both shared vertices, allowing
+//! neighbours to rotate about their opposite endpoints.
+mod nested;
 use super::{
     clipped::Coverage,
     identity::{ordered, region, validate_region},
@@ -101,6 +102,14 @@ pub(super) fn corners(
     next: Span,
     delta: [f64; 2],
 ) -> Result<[Point; 2], CadError> {
+    displaced(old, delta, Some((prev, next)))
+}
+
+fn displaced(
+    old: Line,
+    delta: [f64; 2],
+    intersect: Option<(Span, Span)>,
+) -> Result<[Point; 2], CadError> {
     let offset = Vec2::new(delta[0], delta[1]);
     let moved = Line::new(shifted(old.p0, offset)?, shifted(old.p1, offset)?);
     let direction = old.p1 - old.p0;
@@ -112,8 +121,13 @@ pub(super) fn corners(
     if side == Orientation::Collinear {
         return Err(invalid("reconnect requires a transverse displacement"));
     }
-    let a = junction(old, moved, prev, true)?;
-    let b = junction(old, moved, next, false)?;
+    let (a, b) = match intersect {
+        Some((prev, next)) => (
+            junction(old, moved, prev, true)?,
+            junction(old, moved, next, false)?,
+        ),
+        None => (moved.p0, moved.p1),
+    };
     // A near-tangential offset can vanish on the original world grid.
     for p in [a, b] {
         if RobustKernel::orient2d(
@@ -220,7 +234,7 @@ fn solve(
     doc: &CadDocument,
     edges: Vec<Line>,
     target: Handle,
-    delta: [f64; 2],
+    (delta, stretch_neighbors): ([f64; 2], bool),
     (coverage, clipped): (&Coverage, bool),
 ) -> Result<Proposal, CadError> {
     let handles = coverage.handles.clone();
@@ -237,6 +251,13 @@ fn solve(
         let prev = (i + edges.len() - 1) % edges.len();
         let next = (i + 1) % edges.len();
 
+        if stretch_neighbors {
+            cuts.push(Cut {
+                indices: [i, prev, next],
+                corners: displaced(edges[i], delta, None)?,
+            });
+            continue;
+        }
         let straight = |chord| Span { chord, arc: None };
         let support = |j: usize| {
             if clipped {
@@ -563,7 +584,7 @@ pub(in crate::drawing) fn reconnect(
     doc: &mut CadDocument,
     id: Handle,
     target: Handle,
-    delta: [f64; 2],
+    (delta, stretch_neighbors): ([f64; 2], bool),
     proof: &mut Proof,
 ) -> Result<Vec<(Handle, SupportChange)>, CadError> {
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
@@ -571,6 +592,9 @@ pub(in crate::drawing) fn reconnect(
     };
     if let [path] = fill.paths.as_slice() {
         if mixed(path) {
+            if stretch_neighbors {
+                return Err(invalid("stretch_neighbors requires only LINE supports"));
+            }
             validate_path(path)?;
             return super::arc_reconnect::reconnect(doc, id, target, delta);
         }
@@ -597,38 +621,48 @@ pub(in crate::drawing) fn reconnect(
             ));
         }
         let (coverage, clipped) = resolve(doc, path, &edges, !active)?;
+        // A picked interval or even a one-ULP gap does not identify a
+        // pair of coincident physical endpoints that can move together.
+        if stretch_neighbors && (clipped || super::lines::pairs(&edges).any(|(a, b)| a.p1 != b.p0))
+        {
+            return Err(invalid(
+                "stretch_neighbors requires exact closed LINE paths",
+            ));
+        }
         proof
             .frozen
             .extend(coverage.fixed.iter().map(|&(i, _)| coverage.handles[i]));
-        for &(index, h, _) in &coverage.shared {
-            proof.frozen.extend([h, coverage.handles[index]]);
-        }
         if active {
-            let mut proposal = solve(doc, edges, target, delta, (&coverage, clipped))?;
+            let mut proposal = solve(
+                doc,
+                edges,
+                target,
+                (delta, stretch_neighbors),
+                (&coverage, clipped),
+            )?;
             if clipped {
-                let mut constrained = BTreeSet::new();
-                for &(index, _, _) in &coverage.shared {
-                    constrained.insert(coverage.handles[index]);
-                }
-                for (j, &h) in coverage.handles.iter().enumerate() {
-                    if h != target && (stationary.contains(&h) || constrained.contains(&h)) {
-                        if !matches!(doc.get_entity(h), Some(EntityType::Line(_))) {
-                            continue;
-                        }
-                        proposal.fixed.push((j, super::identity::support(doc, h)?));
-                        proof.frozen.insert(h);
-                    }
-                }
-                proposal.fixed.sort_unstable_by_key(|&(j, _)| j);
+                nested::constrain(
+                    doc,
+                    &mut proposal,
+                    &coverage,
+                    &stationary,
+                    &mut proof.frozen,
+                )?;
             }
             proposals.insert(i, proposal);
+        } else {
+            for &(index, h, _) in &coverage.shared {
+                proof.frozen.extend([h, coverage.handles[index]]);
+            }
         }
         proof.paths.insert((id, i), coverage);
     }
     crate::drawing::path::check_pairs(proposals.len(), fill.paths.len())
         .map_err(CadError::invalid_args)?;
     let source = super::identity::support(doc, target)?;
-    if proposals.len() > 1 {
+    // The two translated driver endpoints are already unique by exact
+    // source identity. Only intersection mode preserves adjacent axes.
+    if proposals.len() > 1 && !stretch_neighbors {
         let offset = Vec2::new(delta[0], delta[1]);
         let moved = Line::new(shifted(source.p0, offset)?, shifted(source.p1, offset)?);
         reconcile(doc, &mut proposals, source, moved)?;
@@ -646,6 +680,13 @@ pub(in crate::drawing) fn reconnect(
     }
     let line = driver(source, &plans, delta)?;
     changes.insert(target, line);
+    for (&index, plan) in &plans {
+        let coverage = proof
+            .paths
+            .get_mut(&(id, index))
+            .ok_or_else(|| invalid("missing HATCH support proof"))?;
+        nested::certify(doc, coverage, &plan.edges, &mut changes, &mut proof.frozen)?;
+    }
     check_regions(&fill.paths, &plans, &changes)?;
     let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(id) else {
         return Err(CadError::runtime("lost HATCH"));

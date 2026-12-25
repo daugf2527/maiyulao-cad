@@ -67,7 +67,7 @@ pub(super) fn driver(
     })
 }
 
-// A shared interval must retain both original handles and both corners.
+// A shared interval must retain both handles and its certified corners.
 // Keep the proof per edge so a different valid support cannot take over
 // silently after changing the neighbouring physical lines.
 #[derive(Default, PartialEq)]
@@ -85,7 +85,7 @@ fn contains(outer: Line, inner: Line) -> bool {
         .all(|p| l.intersects(&geo::Point::from(geometry::coords(p))))
 }
 
-fn nested_cut(a: Line, b: Line, edge: Line) -> bool {
+pub(super) fn nested_cut(a: Line, b: Line, edge: Line) -> bool {
     contains(a, b)
         && !contains(b, a)
         && contains(b, edge)
@@ -147,9 +147,8 @@ pub(super) fn resolve(
             {
                 return Err(invalid());
             }
-            // An unchanged cut can lie on a long support and on a shorter
-            // one ending exactly at that cut. Neither may be edited. Use
-            // the enclosing line for the common corner test only.
+            // Record both the enclosing LINE and the nested LINE. A shared
+            // cut may change only at a certified common endpoint.
             let (outer, inner) = if nested_cut(line, second, *edge) {
                 ((h, line), other)
             } else if nested_cut(second, line, *edge) {
