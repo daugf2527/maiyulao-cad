@@ -216,7 +216,9 @@ fn same_mtext(a: &MText, b: &MText) -> bool {
     const COLOR_FILL: i32 = 1;
     const WINDOW_FILL: i32 = 2;
     let flags = a.background_fill_flags;
-    a.background_fill_flags == b.background_fill_flags
+    a.is_annotative == b.is_annotative
+        && a.column_data == b.column_data
+        && a.background_fill_flags == b.background_fill_flags
         && (flags & (COLOR_FILL | WINDOW_FILL) == 0
             || (close(a.background_scale, b.background_scale)
                 && a.background_transparency == b.background_transparency
@@ -723,6 +725,27 @@ mod tests {
         assert!(same_payload(&before, &before));
         line.plinegen = !line.plinegen;
         assert!(!same_payload(&before, &EntityType::LwPolyline(line)));
+    }
+
+    #[test]
+    fn mtext_rejects_annotation_and_column_drift_independently() {
+        let mut text = MText::new();
+        text.background_fill_flags = 2;
+        text.column_data.column_type = 2;
+        text.column_data.column_count = 1;
+        text.column_data.width = 40.0;
+        text.column_data.heights = vec![30.0];
+        let original = EntityType::MText(Box::new(text.clone()));
+        let matches = |t| same_payload(&original, &EntityType::MText(Box::new(t)));
+        assert!(matches(text.clone()));
+        let mut annotated = text.clone();
+        annotated.is_annotative = !text.is_annotative;
+        assert!(!matches(annotated));
+        let mut resized = text.clone();
+        resized.column_data.heights[0] = 20.0;
+        assert!(!matches(resized));
+        text.column_data = MText::new().column_data;
+        assert!(!matches(text));
     }
 
     #[test]
