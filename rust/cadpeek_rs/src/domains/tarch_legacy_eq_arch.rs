@@ -546,6 +546,83 @@ fn decode_curtain_wall(
     crate::domains::tarch_legacy::wall_to_decoded(dxf_name, wall, "tch_legacy_curtain_wall")
 }
 
+fn decode_linestair(
+    dxf_name: &str,
+    raw: &[u8],
+    ps: i64,
+    ver: DxfVersion,
+) -> Option<TarchDecodedEntity> {
+    if !matches!(ver, DxfVersion::AC1015 | DxfVersion::AC1018 | DxfVersion::AC1021) {
+        return None;
+    }
+    let (mut r, tag, scale) = open_after_scale(raw, ps)?;
+    if r.read_bits(6)? != T6_BRANCH_OMIT_DATUM {
+        return None;
+    }
+    let is_t6 = if ver == DxfVersion::AC1018 && tag == LEGACY_TAG_T6 {
+        if r.read_bits(8)? != 0x34 {
+            return None;
+        }
+        let _fl6 = r.read_bits(6)?;
+        true
+    } else if tag == LEGACY_TAG_T8 {
+        if r.read_bits(24)? != 0x10_080d {
+            return None;
+        }
+        let _b104 = r.read_bits(8)?;
+        false
+    } else {
+        return None;
+    };
+    let d0 = read_bd_strict(&mut r)?;
+    let steps = r.read_bits(8)?;
+    let _d1 = read_bd_strict(&mut r)?;
+    let _d2 = read_bd_strict(&mut r)?;
+    if is_t6 {
+        let _fl10 = r.read_bits(10)?;
+    } else {
+        let _bs_fl = r.read_bit_short()?;
+    }
+    let rail_w = read_bd_strict(&mut r)?;
+    let _h1 = read_bd_strict(&mut r)?;
+    let _h2 = read_bd_strict(&mut r)?;
+    let pre48 = r.read_bits(48)?;
+    let h16 = r.read_bits(16)?;
+    let _b8 = r.read_bits(8)?;
+    let _b2 = r.read_bits(2)?;
+    let header_ok = if is_t6 {
+        pre48 == 0x0100_0000_0000 && matches!(h16, 0x101c | 0x201a)
+    } else {
+        pre48 == 0x0200_0000_0000 && matches!(h16, 0x101c | 0x201c | 0x381c)
+    };
+    if !header_ok {
+        return None;
+    }
+    let flight_w = read_bd_strict(&mut r)?;
+    let origin = read_bd3_bounded(&mut r)?;
+    let rot_rad = read_bd_strict(&mut r)?;
+    if !rot_rad.is_finite() || rot_rad.abs() > std::f64::consts::TAU + 0.05 {
+        return None;
+    }
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_legacy_linestair");
+    dec.center = Some([origin[0], origin[1]]);
+    dec.start = Some([origin[0], origin[1]]);
+    dec.width = (flight_w > 0.0).then_some(flight_w);
+    dec.rotation_deg = Some(rot_rad.to_degrees());
+    dec.object_scale = Some(scale);
+    dec.object_scale_source = Some("inline_object_scale".to_string());
+    dec.properties.insert("steps".to_string(), Some(steps.to_string()));
+    dec.properties
+        .insert("step_param_d0".to_string(), Some(format!("{d0:.2}")));
+    if rail_w > 0.0 {
+        dec.properties
+            .insert("rail_width".to_string(), Some(format!("{rail_w:.2}")));
+    }
+    dec.properties
+        .insert("origin_decoded".to_string(), Some("true".to_string()));
+    Some(dec)
+}
+
 fn decode_rect_or_linestair(
     dxf_name: &str,
     raw: &[u8],
@@ -582,44 +659,7 @@ fn decode_rect_or_linestair(
         return Some(dec);
     }
     if dxf_name.eq_ignore_ascii_case("TCH_LINESTAIR") {
-        let tag = TchBitReader::new(raw, ps).read_bits(8)?;
-        let mut r = if ver == DxfVersion::AC1018 && tag == LEGACY_TAG_T6 {
-            let mut lr = TchBitReader::new(raw, ps.checked_add(80)?);
-            if lr.read_bits(8)? != 0x34 {
-                return None;
-            }
-            let _fl6 = lr.read_bits(6)?;
-            lr
-        } else if tag == LEGACY_TAG_T8 {
-            let mut lr = TchBitReader::new(raw, ps.checked_add(80)?);
-            if lr.read_bits(24)? != 0x10_080d {
-                return None;
-            }
-            let _b104 = lr.read_bits(8)?;
-            lr
-        } else {
-            return None;
-        };
-        let d0 = read_bd_strict(&mut r)?;
-        let steps = r.read_bits(8)?;
-        let _d1 = read_bd_strict(&mut r)?;
-        let _d2 = read_bd_strict(&mut r)?;
-        if tag == LEGACY_TAG_T6 {
-            let _fl10 = r.read_bits(10)?;
-        } else {
-            let _f6 = r.read_bits(6)?;
-            let _bs_fl = r.read_bit_short()?;
-        }
-        let width = read_bd_strict(&mut r)?;
-        let _h1 = read_bd_strict(&mut r)?;
-        let _h2 = read_bd_strict(&mut r)?;
-        let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_legacy_linestair");
-        dec.width = (width > 0.0).then_some(width);
-        dec.properties.insert("steps".to_string(), Some(steps.to_string()));
-        dec.properties.insert("step_param_d0".to_string(), Some(format!("{d0:.2}")));
-        dec.properties
-            .insert("origin_decoded".to_string(), Some("false".to_string()));
-        return Some(dec);
+        return decode_linestair(dxf_name, raw, ps, ver);
     }
     None
 }
@@ -1096,5 +1136,72 @@ mod tests {
         wrs_bad.push_u8(0x00);
         wrs_bad.push_bits(0, 16);
         assert!(decode_legacy_eq_or_arch("TCH_RECTSTAIR", &wrs_bad.into_bytes(), ps, DxfVersion::AC1027).is_none());
+    }
+
+    #[test]
+    fn decodes_linestair_origin_and_flight_width_with_guards() {
+        let ps = 8i64;
+        // AC1018 tag=0x03 (T6) with pre48=0x0100_0000_0000, h16=0x101c.
+        let mut w6 = BitWriter::new();
+        w6.push_zeros(ps as usize);
+        w6.push_u8(LEGACY_TAG_T6 as u8);
+        w6.push_bit_double(50.0);
+        w6.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+        w6.push_u8(0x34);
+        w6.push_bits(0, 6);
+        w6.push_bit_double(350.0);
+        w6.push_u8(17);
+        w6.push_bit_double(0.4);
+        w6.push_bit_double(0.6);
+        w6.push_bits(0, 10);
+        w6.push_bit_double(200.0);
+        w6.push_bit_double(120.0);
+        w6.push_bit_double(120.0);
+        w6.push_bits(0x0100_0000_0000, 48);
+        w6.push_bits(0x101c, 16);
+        w6.push_u8(0x10);
+        w6.push_bits(0, 2);
+        w6.push_bit_double(1_290.0);
+        w6.push_bd3([10_700.0, 9_070.0, 0.0]);
+        w6.push_bit_double(0.0);
+        let ls6 = decode_legacy_eq_or_arch("TCH_LINESTAIR", &w6.into_bytes(), ps, DxfVersion::AC1018)
+            .expect("t6 linestair");
+        assert_eq!(ls6.center, Some([10_700.0, 9_070.0]));
+        assert_eq!(ls6.width, Some(1_290.0));
+        assert_eq!(ls6.properties.get("rail_width").and_then(|v| v.as_deref()), Some("200.00"));
+        assert_eq!(ls6.properties.get("origin_decoded").and_then(|v| v.as_deref()), Some("true"));
+
+        // AC1015 tag=0x05 (T8) without bogus 6-bit f6 skip; pre48=0x0200_0000_0000, h16=0x381c.
+        let build_t8 = |h16: u64| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.push_zeros(ps as usize);
+            w.push_u8(LEGACY_TAG_T8 as u8);
+            w.push_bit_double(100.0);
+            w.push_bits(T6_BRANCH_OMIT_DATUM, 6);
+            w.push_bits(0x10_080d, 24);
+            w.push_u8(0);
+            w.push_bit_double(253.85);
+            w.push_u8(17);
+            w.push_bit_double(0.4);
+            w.push_bit_double(0.6);
+            w.push_bit_short(5);
+            w.push_bit_double(200.0);
+            w.push_bit_double(120.0);
+            w.push_bit_double(120.0);
+            w.push_bits(0x0200_0000_0000, 48);
+            w.push_bits(h16, 16);
+            w.push_u8(0x10);
+            w.push_bits(0, 2);
+            w.push_bit_double(1_400.0);
+            w.push_bd3([664_533.6, 182_473.2, 0.0]);
+            w.push_bit_double(std::f64::consts::FRAC_PI_2);
+            w.into_bytes()
+        };
+        let ls8 = decode_legacy_eq_or_arch("TCH_LINESTAIR", &build_t8(0x381c), ps, DxfVersion::AC1021)
+            .expect("t8 linestair");
+        assert_eq!(ls8.center, Some([664_533.6, 182_473.2]));
+        assert_eq!(ls8.width, Some(1_400.0));
+        assert!(ls8.rotation_deg.is_some_and(|d| (d - 90.0).abs() < 1e-6));
+        assert!(decode_legacy_eq_or_arch("TCH_LINESTAIR", &build_t8(0x9999), ps, DxfVersion::AC1015).is_none());
     }
 }
