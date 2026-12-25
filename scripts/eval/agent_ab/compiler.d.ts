@@ -176,7 +176,7 @@ declare namespace cad {
     measure(opts?: Opts): Result;
     audit(opts?: Opts): Result;
     render(out: string, opts?: Opts): Result;
-    saveAs(out: string, opts?: { allowPartialHybrid?: boolean }): Result;
+    saveAs(out: string, opts?: { allowPartialHybrid?: boolean; reencode?: true }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
     close(): Result;
     dispose(): Result;
@@ -298,10 +298,12 @@ declare namespace cad {
     mirror(targets: TargetRef | TargetRef[], axis: [Pt, Pt], opts?: { keep_source?: boolean; id?: string }): this;
     array(target: TargetRef, rows: number, cols: number, spacing: Pt, opts?: { id?: string }): this;
     join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; id?: string }): this;
-    move(targets: TargetRef | TargetRef[], dx: number, dy: number): this;
+    move(targets: TargetRef | TargetRef[], dx: number, dy: number, options?: { on_association: "reject" | "detach" }): this;
     rotate(targets: TargetRef | TargetRef[], cx: number, cy: number, angleDeg: number): this;
     scale(targets: TargetRef | TargetRef[], cx: number, cy: number, factor: number): this;
-    delete(targets: TargetRef | TargetRef[]): this;
+    /** Default reject. Explicit detach freezes a supported hatch or singly driven
+     * dimension. Requires one delete in a strict DWG edit. */
+    delete(targets: TargetRef | TargetRef[], options?: { on_association: "reject" | "detach" }): this;
     set(target: TargetRef, patch: Opts): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
     commit(outPath: string, opts?: { allow_lossy?: boolean; dry_run?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): Result;

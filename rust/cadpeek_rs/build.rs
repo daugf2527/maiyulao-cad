@@ -221,7 +221,22 @@ fn read_git_head(manifest_dir: &Path) -> String {
     }
 }
 
+fn pack_stdlib() -> std::io::Result<()> {
+    use miniz_oxide::deflate::{compress_to_vec_zlib, CompressionLevel};
+    let path = "src/compiler_host/cad_stdlib.js";
+    println!("cargo:rerun-if-changed={path}");
+    let bytes = fs::read(path)?;
+    let packed = compress_to_vec_zlib(&bytes, CompressionLevel::BestCompression as u8);
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or_else(|| {
+        std::io::Error::other("missing build directory")
+    })?);
+    fs::write(out.join("cad_stdlib.zlib"), packed)
+}
+
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_AGENT_COMPILER").is_some() {
+        pack_stdlib().expect("pack embedded CAD standard library");
+    }
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for top in ["Cargo.toml", "Cargo.lock", "build.rs"] {

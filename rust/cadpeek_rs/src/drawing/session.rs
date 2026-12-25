@@ -1119,6 +1119,7 @@ impl NativeDrawingBuilder {
             &self.doc,
             |read| {
                 validation::verify(&self.doc, read)?;
+                self.batch.new_hatches.verify(&self.doc, read).map_err(String::from)?;
                 super::draw_order::verify(&self.doc, read, &self.batch)
             },
         )?;

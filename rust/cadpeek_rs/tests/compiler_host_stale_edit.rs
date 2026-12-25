@@ -70,3 +70,21 @@ return {
     );
     assert_eq!(got, json!({ "new_version": true, "outcome": "saved", "has_note": true }));
 }
+
+#[test]
+fn unchanged_native_dwg_distinguishes_copy_from_requested_reencoding() {
+    let (modes, ws) = eval(r#"
+const source = new cad.Drawing({units: "mm"});
+source.line(0, 0, 100, 0);
+source.save("source.dwg");
+const doc = cad.open("source.dwg");
+return [
+  doc.saveAs("copy.dwg", {reencode:false}).write_mode,
+  doc.saveAs("encoded.dwg", {reencode:true}).write_mode
+];
+"#);
+    assert_eq!(modes, json!(["byte_copy", "reencode"]));
+    let read = |file| std::fs::read(ws.path().join(file)).unwrap();
+    assert_eq!(read("source.dwg"), read("copy.dwg"));
+    assert!(!read("encoded.dwg").is_empty());
+}

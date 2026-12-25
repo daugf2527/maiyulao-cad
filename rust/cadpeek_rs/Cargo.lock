@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "acadrust"
 version = "0.6.9"
-source = "git+https://github.com/hakanaktt/acadrust.git?rev=6657f2f05e7cbaaf595f47c7543cb01738d2cfb8#6657f2f05e7cbaaf595f47c7543cb01738d2cfb8"
+source = "git+https://github.com/daugf2527/acadrust.git?rev=62aef9d1f633968c83075f94a5c67dd2256a10d4#62aef9d1f633968c83075f94a5c67dd2256a10d4"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -2111,6 +2111,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "mimalloc",
+ "miniz_oxide 0.9.1",
  "nalgebra",
  "petgraph",
  "proj4rs",

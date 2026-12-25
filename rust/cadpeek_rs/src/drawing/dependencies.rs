@@ -30,17 +30,7 @@ pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Resul
         .get_entity(h)
         .ok_or("InvalidArgs: unknown entity handle")?;
     let c = e.common();
-    let space = layout_space::of(doc, e)
-        .ok_or("InvalidArgs: dependencies requires a top-level entity of Model or a sheet")?;
-    let found = layout_space::name(doc, space);
-    if !layout.eq_ignore_ascii_case("auto") && layout.to_lowercase() != found.to_lowercase() {
-        return Err(format!("InvalidArgs: {key} is on layout {found}, not {layout}"));
-    }
-    let scope = if layout_space::model(doc) == Some(space) {
-        "direct_decoded_model_references"
-    } else {
-        "direct_decoded_layout_references"
-    };
+    let scope = reference_scope(doc, e, key, layout)?;
     let mut links = BTreeSet::new();
     references::visit(doc, &Default::default(), &[h].into(), |from, to, kind| {
         if (from == h || to == h) && !to.is_null() {
@@ -91,6 +81,7 @@ pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Resul
             row["target_type"] = json!(reactor_kind(doc, other));
         }
         if let Some(ObjectType::Associative(a)) = doc.objects.get(&other) {
+            describe_dimension(doc, h, other, &mut row);
             row["owner_hex"] = json!(hex(a.owner));
             row["owner_type"] = json!(reactor_kind(doc, a.owner));
             if let Some(d) = references::dependency(a) {
@@ -110,6 +101,9 @@ pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Resul
                 row["associative"] = json!(true);
                 row["boundary_handles"] =
                     json!(boundaries.iter().copied().map(hex).collect::<Vec<_>>());
+                if boundaries.len() == 4 && matches!(e, acadrust::EntityType::Line(_)) {
+                    row["move"] = json!("requires_batch_validation");
+                }
                 if boundaries.len() > 1 {
                     blocker.get_or_insert_with(|| {
                         format!(
@@ -166,4 +160,46 @@ pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Resul
         "layer":c.layer,"locked":doc.layers.get(&c.layer).map(|l|l.is_locked()),
         "incoming":incoming,"outgoing":outgoing,"source_incomplete":incomplete,
         "transform_blocker":blocker}))
+}
+
+fn describe_dimension(doc: &CadDocument, h: Handle, other: Handle, row: &mut Value) {
+    if let Some(d) = super::dim_links::data(doc, other) {
+        row["dimension_handle"] = json!(hex(d.dimension));
+        row["point_refs"] = json!(d
+            .references
+            .iter()
+            .enumerate()
+            .flat_map(|(slot, refs)| {
+                refs.iter().map(move |r| json!({
+                "slot": slot, "osnap": r.osnap_type,
+                "main": r.xrefs.iter().copied().map(hex).collect::<Vec<_>>(),
+                "intersection": r.intersection_objects.iter().copied().map(hex).collect::<Vec<_>>()
+            }))
+            })
+            .collect::<Vec<_>>());
+        if super::dim_links::references(doc, other, h)
+            && matches!(doc.get_entity(h), Some(acadrust::EntityType::Line(_)))
+        {
+            row["move"] = json!("requires_batch_validation");
+        }
+    }
+}
+
+fn reference_scope(
+    doc: &CadDocument,
+    e: &acadrust::EntityType,
+    key: &str,
+    layout: &str,
+) -> Result<&'static str, String> {
+    let space = layout_space::of(doc, e)
+        .ok_or("InvalidArgs: dependencies requires a top-level entity of Model or a sheet")?;
+    let found = layout_space::name(doc, space);
+    if !layout.eq_ignore_ascii_case("auto") && layout.to_lowercase() != found.to_lowercase() {
+        return Err(format!("InvalidArgs: {key} is on layout {found}, not {layout}"));
+    }
+    Ok(if layout_space::model(doc) == Some(space) {
+        "direct_decoded_model_references"
+    } else {
+        "direct_decoded_layout_references"
+    })
 }

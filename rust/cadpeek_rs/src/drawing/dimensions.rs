@@ -2,7 +2,7 @@ use super::{
     entities::{block_record, point},
     path::Path,
     schema::{Axis, DimensionMode, Point},
-    snap::coords,
+    geometry::coords,
 };
 use acadrust::{
     entities::{
@@ -500,6 +500,189 @@ pub(super) fn styles(
     Ok(())
 }
 
+// A DIMASSOC may point to an edited label's dimension, never to geometry
+// being changed. Require both links and the exact private dictionary entry.
+pub(super) fn label_association(doc: &CadDocument, h: Handle) -> Option<Handle> {
+    let id = association_entry(doc, h)?;
+    let c = doc.get_entity(h)?.common();
+    (c.reactors.is_empty() || c.reactors == [id]).then_some(id)
+}
+
+pub(super) fn association_entry(doc: &CadDocument, h: Handle) -> Option<Handle> {
+    use acadrust::objects::{AssociativeData, ObjectType};
+    let c = doc.get_entity(h)?.common();
+
+    let owner = c.xdictionary_handle?;
+    let ObjectType::Dictionary(dict) = doc.objects.get(&owner)? else {
+        return None;
+    };
+    let id = dict.get("ACAD_DIMASSOC")?;
+    let ObjectType::Associative(assoc) = doc.objects.get(&id)? else {
+        return None;
+    };
+    let AssociativeData::DimensionAssociation(data) = &assoc.data else {
+        return None;
+    };
+    (dict.owner == h
+        && dict.entries.len() == 1
+        && dict.handle == owner
+        && dict.reactors.is_empty()
+        && dict.xdictionary_handle.is_none()
+        && assoc.owner == owner
+        && assoc.handle == id
+        && data.dimension == h)
+        .then_some(id)
+}
+
+// Only these three complete MTEXT line alignment controls are transparent
+// for literal comparison. Preserve the control on replacement.
+pub(super) fn label_content(value: &str) -> &str {
+    [r"\A0;", r"\A1;", r"\A2;"]
+        .into_iter()
+        .find_map(|prefix| value.strip_prefix(prefix))
+        .unwrap_or(value)
+}
+
+fn set_label(doc: &mut CadDocument, id: Handle, value: &str) -> Result<(), String> {
+    let Some(EntityType::MText(label)) = doc.get_entity_mut(id) else {
+        return Err("lost dimension label".into());
+    };
+    let start = label.value.len() - label_content(&label.value).len();
+    label.value.replace_range(start.., value);
+    label.common.raw_record = None;
+    Ok(())
+}
+
+// A private dimension block can place its single centered MTEXT away from
+// the nominal midpoint (justification, text gap or an elevated dimension).
+// Identify it by ownership and uniqueness, never a distance threshold.
+// Leave the original linework, arrows, style, alignment and handles in place.
+fn display_label(
+    doc: &CadDocument,
+    d: &Dimension,
+    owner: Handle,
+    ids: &[Handle],
+) -> Result<Option<Handle>, String> {
+    let mut found = None;
+    for &id in ids {
+        let entity = doc.get_entity(id).ok_or("missing dimension graphics")?;
+        if entity.common().owner_handle != owner {
+            return Err("foreign dimension graphic".into());
+        }
+        match entity {
+            EntityType::Text(_) => return Ok(None),
+            EntityType::MText(t) => {
+                let explicit = d.base().text_override().filter(|s| *s != "<>");
+                if found.is_some()
+                    || (t.insertion_point != d.base().text_middle_point
+                        && (t.attachment_point
+                            != acadrust::entities::AttachmentPoint::MiddleCenter
+                            || t.normal != Vector3::UNIT_Z
+                            || t.column_data.column_type != 0))
+                    || explicit.is_some_and(|s| s != label_content(&t.value))
+                    || t.value.contains("%<")
+                    || t.common.xdictionary_handle.is_some()
+                    || !t.common.reactors.is_empty()
+                    || doc
+                        .layers
+                        .get(&t.common.layer)
+                        .is_none_or(|l| l.is_locked())
+                {
+                    return Ok(None);
+                }
+                found = Some(id);
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+fn scale_labels(
+    doc: &CadDocument,
+    d: &Dimension,
+    blocks: &[Handle],
+) -> Result<Vec<Handle>, String> {
+    let mut labels = Vec::new();
+    for &owner in blocks {
+        let block = doc
+            .block_records
+            .iter()
+            .find(|b| b.handle == owner)
+            .filter(|b| b.is_anonymous() && b.name.starts_with("*D"))
+            .ok_or("missing scale display block")?;
+        if doc.entities().any(|e| match e {
+            EntityType::Dimension(other) => {
+                other.base().common.handle != d.base().common.handle
+                    && other.base().block_name.eq_ignore_ascii_case(&block.name)
+            }
+            _ => cad_kernel::as_insert(e)
+                .is_some_and(|i| i.block_name.eq_ignore_ascii_case(&block.name)),
+        }) {
+            return Err("shared scale display block".into());
+        }
+        labels.push(
+            display_label(doc, d, owner, &block.entity_handles)?
+                .ok_or("ambiguous scale display label")?,
+        );
+    }
+    Ok(labels)
+}
+
+fn reposition(
+    doc: &CadDocument,
+    d: &mut DimensionLinear,
+    offset: Option<f64>,
+    from: Option<Point>,
+    to: Option<Point>,
+) -> Result<(), String> {
+    let old = d.definition_point - d.first_point;
+    if let Some(p) = from {
+        d.first_point = point(p);
+    }
+    if let Some(p) = to {
+        d.second_point = point(p);
+    }
+    d.refresh_measurement();
+    let (axis, f, t) = if d.rotation == 0. {
+        (Axis::X, d.first_point.y, d.second_point.y)
+    } else if (d.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-12 {
+        (Axis::Y, d.first_point.x, d.second_point.x)
+    } else {
+        return Err("offset requires X or Y dimension".into());
+    };
+    let v = offset.unwrap_or(match axis {
+        Axis::X => old.y,
+        Axis::Y => old.x,
+    });
+    let new = f + v;
+    if !new.is_finite() || new == f || new == t {
+        return Err("invalid dimension offset".into());
+    }
+    let height = text_height(doc.dim_styles.get(&d.base.style_name).ok_or("unknown dimension style")?);
+    match axis {
+        Axis::X => {
+            if d.first_point.x == d.second_point.x {
+                return Err("zero projection".into());
+            }
+            d.definition_point.x = d.second_point.x;
+            d.definition_point.y = new;
+            d.base.text_middle_point.x = (d.first_point.x + d.second_point.x) * 0.5;
+            d.base.text_middle_point.y = new + v.signum() * height;
+        }
+        Axis::Y => {
+            if d.first_point.y == d.second_point.y {
+                return Err("zero projection".into());
+            }
+            d.definition_point.y = d.second_point.y;
+            d.definition_point.x = new;
+            d.base.text_middle_point.y = (d.first_point.y + d.second_point.y) * 0.5;
+            d.base.text_middle_point.x = new + v.signum() * 2. * height;
+        }
+    }
+    Ok(())
+}
+
 /// The graphics of a DIMENSION name its layer themselves, so they have to change with it.
 /// Definition points stay on their own layer. Other objects have no such graphics.
 pub(super) fn move_graphics_to_layer(
@@ -571,21 +754,40 @@ pub(super) fn update(
     let EntityType::Dimension(dim) = &mut next else {
         return Err("expected DIMENSION".into());
     };
-    let Dimension::Linear(d) = dim.as_mut() else {
-        return Err("expected linear dimension".into());
+    let base = dim.base();
+    let c = &base.common;
+    let literal = text.as_deref().filter(|s| {
+        offset.is_none()
+            && from.is_none()
+            && to.is_none()
+            && !s.trim().is_empty()
+            && !s.contains("<>")
+            && !s.contains("%<")
+            && !s.contains(['{', '}', '\\'])
+    });
+    let (first, second) = match dim.as_ref() {
+        Dimension::Linear(d) => (d.first_point, d.second_point),
+        Dimension::Aligned(d) if literal.is_some() => (d.first_point, d.second_point),
+        Dimension::Angular2Ln(d) if literal.is_some() => (d.first_point, d.second_point),
+        _ => return Err("expected linear dimension or supported label edit".into()),
     };
-    let c = &d.base.common;
+    let association = label_association(doc, h);
+    let contexts = literal.and_then(|_| crate::writeback::context_blocks(doc, &src));
+    let annotated = literal.is_some() && crate::writeback::single_scale_label(doc, &src).is_some();
     if super::layout_space::of(doc, &src).is_none()
         || doc.layers.get(&c.layer).is_none_or(|l| l.is_locked())
-        || c.xdictionary_handle.is_some()
-        || !c.reactors.is_empty()
-        || d.base.normal != Vector3::UNIT_Z
-        || d.first_point.z != 0.
-        || d.second_point.z != 0.
+        || ((c.xdictionary_handle.is_some() || !c.reactors.is_empty())
+            && !annotated
+            && contexts.is_none()
+            && (literal.is_none() || association.is_none()))
+        || base.normal != Vector3::UNIT_Z
+        || !first.z.is_finite()
+        || first.z != second.z
+        || (first.z != 0. && literal.is_none())
     {
         return Err("expected an independent XY dimension of Model or a sheet".into());
     }
-    let name = &d.base.block_name;
+    let name = &base.block_name;
     let b = doc
         .block_records
         .get(name)
@@ -595,59 +797,48 @@ pub(super) fn update(
         return Err("shared dimension block".into());
     }
     let ids = b.entity_handles.clone();
+    if let Some(value) = literal {
+        super::properties::check_text(value)?;
+        if let Some(id) = display_label(doc, dim, b.handle, &ids)? {
+            let labels = match &contexts {
+                Some(blocks) => scale_labels(doc, dim, blocks)?,
+                None => vec![id],
+            };
+            for member in labels {
+                set_label(doc, member, value)?;
+                batch.modified.insert(member);
+            }
+            dim.base_mut().set_text_override(Some(value.to_owned()));
+            next.common_mut().raw_record = None;
+            *doc.get_entity_mut(h).ok_or("lost dimension")? = next;
+            if annotated {
+                batch.annotation_labels.insert(h);
+            }
+            if let Some(assoc) = association {
+                batch.dimension_edges.insert((assoc, h));
+            }
+            return Ok(());
+        }
+        if annotated || contexts.is_some() {
+            return Err("cannot identify annotated dimension label".into());
+        }
+        if association.is_some() {
+            return Err("cannot identify associated dimension label".into());
+        }
+    }
+    // Regeneration supports linear dimensions in the XY plane only.
+    let Dimension::Linear(d) = dim.as_mut() else {
+        return Err("cannot identify aligned dimension label".into());
+    };
+    if first.z != 0. {
+        return Err("cannot identify elevated dimension label".into());
+    }
     if let Some(s) = text {
         super::properties::check_text(&s)?;
         d.base.set_text_override(Some(s));
     }
     if offset.is_some() || from.is_some() || to.is_some() {
-        let old = d.definition_point - d.first_point;
-        if let Some(p) = from {
-            d.first_point = point(p);
-        }
-        if let Some(p) = to {
-            d.second_point = point(p);
-        }
-        d.refresh_measurement();
-        let (axis, f, t) = if d.rotation == 0. {
-            (Axis::X, d.first_point.y, d.second_point.y)
-        } else if (d.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-12 {
-            (Axis::Y, d.first_point.x, d.second_point.x)
-        } else {
-            return Err("offset requires X or Y dimension".into());
-        };
-        let v = offset.unwrap_or(match axis {
-            Axis::X => old.y,
-            Axis::Y => old.x,
-        });
-        let new = f + v;
-        if !new.is_finite() || new == f || new == t {
-            return Err("invalid dimension offset".into());
-        }
-        let height = text_height(
-            doc.dim_styles
-                .get(&d.base.style_name)
-                .ok_or("unknown dimension style")?,
-        );
-        match axis {
-            Axis::X => {
-                if d.first_point.x == d.second_point.x {
-                    return Err("zero projection".into());
-                }
-                d.definition_point.x = d.second_point.x;
-                d.definition_point.y = new;
-                d.base.text_middle_point.x = (d.first_point.x + d.second_point.x) * 0.5;
-                d.base.text_middle_point.y = new + v.signum() * height;
-            }
-            Axis::Y => {
-                if d.first_point.y == d.second_point.y {
-                    return Err("zero projection".into());
-                }
-                d.definition_point.y = d.second_point.y;
-                d.definition_point.x = new;
-                d.base.text_middle_point.y = (d.first_point.y + d.second_point.y) * 0.5;
-                d.base.text_middle_point.x = new + v.signum() * 2. * height;
-            }
-        }
+        reposition(doc, d, offset, from, to)?;
     }
     // acadrust explodes an existing *D block verbatim. Regenerate both
     // graphics sets from their witnesses and style, not that cached block.

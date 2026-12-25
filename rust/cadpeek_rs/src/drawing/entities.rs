@@ -428,7 +428,7 @@ pub(super) fn add_item(
             if let EntityType::Hatch(h) = &mut hatch {
                 super::properties::pattern(
                     h,
-                    doc.header.insertion_units,
+                    doc.header.measurement,
                     super::properties::HatchStyleOpts {
                         name: pattern.as_deref(),
                         scale: pattern_scale,

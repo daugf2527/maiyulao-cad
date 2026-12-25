@@ -61,7 +61,7 @@ MAIN_CRATE_SRC_ROOTS = (SRC_ROOT, JSON_PROJECTION_CRATE_ROOT / "src")
 SIDECAR_PROJECT_GRAPH = SIDECAR_SRC_ROOT / "project_graph.rs"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
-MAX_RELEASE_BYTES = int(50.0 * 1024 * 1024)  # 52,428,800 bytes (50.0 MiB; includes hayro-interpret + vello_cpu + cad-vm + ezpz solver)
+MAX_RELEASE_BYTES = 50 * 1024 * 1024
 MAX_PY_SHIM_LINES = 200
 
 # Pure kernel modules in `rust/cadpeek_rs/src` that MUST NEVER call `domains::`
@@ -1339,7 +1339,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/drawing/dimensions.rs", "dimension"): 182,
     ("rust/cadpeek_rs/src/drawing/document.rs", "build"): 271,
     ("rust/cadpeek_rs/src/drawing/entities.rs", "add_item"): 373,
-    ("rust/cadpeek_rs/src/drawing/snap.rs", "resolve"): 153,
     ("rust/cadpeek_rs/src/drawing/suggestions.rs", "match_geometry"): 173,
     ("rust/cadpeek_rs/src/drawing/transaction.rs", "edit_typed"): 185,
     ("rust/cadpeek_rs/src/elicitation_eval.rs", "build_scene_summary_from_scene"): 212,
@@ -1928,7 +1927,7 @@ def check_p2_standards_ratchets(
 def main() -> int:
     ap = argparse.ArgumentParser(description="R1 automated architecture & hygiene CI gate")
     ap.add_argument("--phase", choices=("p0", "p1", "p2"), default="p0")
-    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 50.0 MiB release binary size")
+    ap.add_argument("--check-binary", action="store_true", help=f"Also enforce <= {MAX_RELEASE_BYTES / (1024 * 1024):.1f} MiB release binary size")
     ap.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     args = ap.parse_args()
 

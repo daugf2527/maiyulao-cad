@@ -1,14 +1,22 @@
 //! Unified staging, preflight, fidelity validation, and atomic publication gate for all
 //! native CAD writers (`health_annotate`, `drawing::create`, `drawing::edit`, `batch_frames`).
+mod annotation_labels;
+mod annotation_storage;
+pub(crate) use annotation_labels::{context_blocks, single_scale_label, verify_contexts};
 mod conservation;
 mod default_styles;
+mod dwg;
+#[cfg(test)]
+mod dwg_tests;
 mod fidelity;
+pub(crate) mod inventory;
 mod preflight;
+pub(crate) mod r12;
 mod r12_handles;
 pub(crate) mod references;
 
 pub(crate) use conservation::{
-    same_attributes, same_common, same_entity_geometry, same_review, same_spline_shape,
+    close, near, same_attributes, same_block_identity, same_common, same_owned, same_entity_geometry, same_review, same_spline_shape,
 };
 pub(crate) use fidelity::{
     verify_doc_settings, writeback_differences, writeback_fidelity_report,
@@ -175,6 +183,7 @@ pub(crate) struct WritebackTransaction<'a> {
     mode: PublishMode,
     source: Option<SourceGuard<'a>>,
     staged: Option<tempfile::TempPath>,
+    edit_source: Option<(&'a CadDocument, &'a std::collections::HashSet<acadrust::Handle>)>,
 }
 
 impl<'a> WritebackTransaction<'a> {
@@ -185,6 +194,7 @@ impl<'a> WritebackTransaction<'a> {
             mode,
             source: None,
             staged: None,
+            edit_source: None,
         }
     }
 
@@ -195,6 +205,20 @@ impl<'a> WritebackTransaction<'a> {
     ) -> Self {
         self.source = Some(SourceGuard { path, version });
         self
+    }
+
+    pub(crate) fn with_edit_source(
+        mut self,
+        original: Option<&'a CadDocument>,
+        labels: &'a std::collections::HashSet<acadrust::Handle>,
+    ) -> Result<Self, crate::CadError> {
+        if !labels.is_empty() && (!self.is_dwg || original.is_none() || self.source.is_none()) {
+            return Err(crate::CadError::lossy_write_refused(
+                "annotation labels require strict DWG storage",
+            ));
+        }
+        self.edit_source = original.map(|doc| (doc, labels));
+        Ok(self)
     }
 
     pub(crate) fn staged_path(&self) -> Option<&Path> {
@@ -232,6 +256,7 @@ impl<'a> WritebackTransaction<'a> {
             allowed_invalid: None,
             encode_budget: None,
             expected: None,
+            storage: None,
         };
         self.stage_with_policy(write, policy, verify)
     }
@@ -279,16 +304,25 @@ impl<'a> WritebackTransaction<'a> {
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
         let is_dwg = self.is_dwg;
+        let storage = match (is_dwg, self.source, self.edit_source) {
+            (true, Some(src), Some((original, labels))) => {
+                self.verify_source_invariant()?;
+                annotation_storage::prepare(src.path, original, doc, labels)?
+            }
+            _ => None,
+        };
+        let encoded = storage.as_ref().map_or(doc, |s| &s.doc);
         let policy = StagePolicy {
             is_dwg,
             allowed_invalid,
             encode_budget,
             expected: Some(doc),
+            storage: storage.as_ref(),
         };
         self.stage_with_policy(
             |writer| {
                 if is_dwg {
-                    DwgWriter::write_to_writer(writer, doc)
+                    DwgWriter::write_to_writer(writer, encoded)
                         .map_err(|e| crate::CadError::runtime(format!("DWG writer: {e}")))
                 } else {
                     DxfWriter::new(doc)
@@ -297,8 +331,22 @@ impl<'a> WritebackTransaction<'a> {
                 }
             },
             policy,
-            verify,
-        )
+            |read| {
+                if is_dwg && doc.dwg_source_version == Some(doc.version) {
+                    dwg::verify(doc, read)?;
+                }
+                verify(read)
+            },
+        )?;
+        if is_dwg {
+            let staged = self.staged.take().ok_or_else(|| {
+                crate::CadError::runtime("No staged DWG for inventory check")
+            })?;
+            inventory::staged(&staged, encoded)?;
+            self.staged = Some(staged);
+        }
+        Ok(())
+
     }
 
     pub(crate) fn verify_source_and_abort(mut self) -> Result<(), crate::CadError> {
@@ -413,6 +461,14 @@ pub(crate) fn publish_annotation(
     tx.commit(|| Ok(())).map(|_| ()).map_err(String::from)
 }
 
+/// A decoded document cannot prove preservation of records absent from the IR.
+pub(crate) fn incomplete_source(probe: &crate::doc_loader::ProbeInfo) -> bool {
+    probe.skipped_records != 0
+        || probe.recovered_errors != 0
+        || probe.invalid_entities != 0
+        || probe.unknown_entities != 0
+}
+
 pub(crate) fn check_readback_invalid_policy(
     reread: &CadDocument,
     probe: &crate::doc_loader::ProbeInfo,
@@ -449,16 +505,46 @@ struct StagePolicy<'a> {
     is_dwg: bool,
     allowed_invalid: Option<&'a std::collections::HashSet<acadrust::Handle>>,
     encode_budget: Option<crate::memory_budget::Reservation<'a>>,
-    /// Document being written, used to undo handle renumbering in AC1009 readbacks.
+    /// Document being written, used to verify the DWG code page and restore synthesized R12 handles.
     expected: Option<&'a CadDocument>,
+    storage: Option<&'a annotation_storage::Storage>,
 }
 
-fn stage_drawing_inner(
+/// Only the immutable cad.open handle may publish an unchanged source snapshot.
+pub(crate) fn publish_dwg_snapshot(
+    source: &Path,
     target: &Path,
-    policy: StagePolicy<'_>,
+    version: crate::cache_version::FileVersion,
+    size: u64,
+) -> Result<String, crate::CadError> {
+    use std::io::{Read, Write};
+    let mut tx = WritebackTransaction::new(target, true, PublishMode::CreateNew)
+        .with_source(source, Some(version));
+    tx.verify_source_invariant()?;
+    let io_error = |e: std::io::Error| crate::CadError::runtime(format!("DWG snapshot: {e}"));
+    let tmp = stage_bytes(target, true, |writer| {
+        let mut input = fs::File::open(source).map_err(io_error)?.take(size.saturating_add(1));
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            crate::cache_version::check_cancelled_typed()?;
+            let n = input.read(&mut buf).map_err(io_error)?;
+            if n == 0 { break; }
+            writer.write_all(&buf[..n]).map_err(io_error)?;
+        }
+        Ok(())
+    })?;
+    if !version.same_content(crate::cache_version::FileVersion::read(tmp.path(), None)?) {
+        return Err(crate::CadError::input_changed("DWG snapshot differs from opened file"));
+    }
+    tx.staged = Some(tmp.into_temp_path());
+    tx.commit(|| Ok(()))
+}
+
+fn stage_bytes(
+    target: &Path,
+    is_dwg: bool,
     write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
-    verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
-) -> Result<tempfile::TempPath, crate::CadError> {
+) -> Result<tempfile::NamedTempFile, crate::CadError> {
     use crate::cache_version::check_cancelled;
     use std::io::Write;
     let parent = target
@@ -470,7 +556,7 @@ fn stage_drawing_inner(
     check_cancelled()?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".cad-review-")
-        .suffix(if policy.is_dwg { ".dwg" } else { ".dxf" })
+        .suffix(if is_dwg { ".dwg" } else { ".dxf" })
         .tempfile_in(parent)
         .map_err(|e| crate::CadError::runtime(format!("Annotation temporary file: {e}")))?;
     {
@@ -484,6 +570,17 @@ fn stage_drawing_inner(
     tmp.as_file()
         .sync_all()
         .map_err(|e| crate::CadError::runtime(format!("Annotation sync: {e}")))?;
+    Ok(tmp)
+}
+
+fn stage_drawing_inner(
+    target: &Path,
+    policy: StagePolicy<'_>,
+    write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), crate::CadError>,
+    verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
+) -> Result<tempfile::TempPath, crate::CadError> {
+    use crate::cache_version::check_cancelled;
+    let tmp = stage_bytes(target, policy.is_dwg, write)?;
     // Release the transient encoder reservation before parsing the staged file back into memory.
     drop(policy.encode_budget);
     let path = tmp.into_temp_path();
@@ -492,7 +589,11 @@ fn stage_drawing_inner(
             .map_err(|e| crate::CadError::runtime(format!("Annotation readback failed: {e}")))?;
         check_readback_invalid_policy(&reread, &probe, policy.allowed_invalid)?;
         if let (true, Some(expected)) = (policy.is_dwg, policy.expected) {
+            fidelity::verify_code_page(expected, &reread)?;
             r12_handles::restore_synthesized_handles(expected, &mut reread);
+            if let Some(storage) = policy.storage {
+                storage.align(expected, &mut reread)?;
+            }
         }
         verify(&reread)?;
     }
@@ -521,6 +622,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn code_page_drift_rejects_staging_before_publication() {
+        use acadrust::DxfVersion;
+        for (version, changed) in [
+            (DxfVersion::AC1015, "GB2312"),
+            (DxfVersion::AC1018, "GB2312"),
+            (DxfVersion::AC1021, "ANSI_1252"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("review.dwg");
+            fs::write(&target, b"previous contents").unwrap();
+            let mut expected = CadDocument::with_version(version);
+            expected.header.code_page = "ANSI_936".into();
+            let mut damaged = expected.clone();
+            damaged.header.code_page = changed.into();
+            assert!(verify_doc_settings(&expected, &damaged).is_err());
+            assert!(writeback_differences(&expected, &damaged)
+                .iter()
+                .any(|issue| issue.contains("code_page(")));
+            let policy = StagePolicy {
+                is_dwg: true,
+                allowed_invalid: None,
+                encode_budget: None,
+                storage: None,
+                expected: Some(&expected),
+            };
+            let err = stage_drawing_inner(
+                &target,
+                policy,
+                |writer| {
+                    DwgWriter::write_to_writer(writer, &damaged)
+                        .map_err(|e| crate::CadError::runtime(e.to_string()))
+                },
+                |_| panic!("caller verification must not run after a code page change"),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("code_page("), "{err}");
+            assert_eq!(fs::read(target).unwrap(), b"previous contents");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn stage_document_releases_encode_budget_before_readback() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("staged.dxf");
@@ -535,6 +678,7 @@ mod tests {
             allowed_invalid: None,
             encode_budget: Some(encode_budget),
             expected: None,
+            storage: None,
         };
         let _staged = stage_drawing_inner(
             &target,

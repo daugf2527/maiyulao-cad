@@ -7,10 +7,14 @@ mod curves;
 mod dependencies;
 mod derive;
 mod dimensions;
+mod dim_links;
+mod geometry;
+mod hatch_loop;
 mod document;
 mod draw_order;
 pub(crate) mod edit_lossy;
 mod entities;
+mod erase;
 mod evidence;
 mod expected;
 mod field_aliases;
@@ -19,6 +23,7 @@ mod layouts;
 mod parameters;
 mod path;
 mod properties;
+mod relink;
 mod schema;
 pub(crate) mod session;
 mod snap;
@@ -26,6 +31,7 @@ mod suggestions;
 mod transaction;
 mod transforms;
 pub(crate) mod validation;
+mod xref_guard;
 pub mod xref_overlay;
 use document::build;
 use schema::Drawing;
@@ -137,6 +143,7 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         &doc,
         |read| {
             validation::verify(&doc, read)?;
+            batch.new_hatches.verify(&doc, read).map_err(String::from)?;
             draw_order::verify(&doc, read, &batch)
         },
     )?;

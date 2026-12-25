@@ -33,7 +33,20 @@ use std::path::{Path, PathBuf};
 pub const COMPILER_DTS: &str = include_str!("../../../../scripts/eval/agent_ab/compiler.d.ts");
 
 /// Embedded JS standard library preloaded on the same VM Heap as user scripts.
-const CAD_STDLIB_JS: &str = include_str!("cad_stdlib.js");
+fn cad_stdlib() -> Result<&'static str, Value> {
+    static SOURCE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    const LENGTH: usize = include_bytes!("cad_stdlib.js").len();
+    let packed = include_bytes!(concat!(env!("OUT_DIR"), "/cad_stdlib.zlib"));
+    SOURCE.get_or_init(|| {
+        let bytes = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, LENGTH).ok()?;
+        if bytes.len() != LENGTH {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }).as_deref().ok_or_else(|| json!({
+        "ok": false, "error_code": "STDLIB_LOAD", "message": "Invalid embedded CAD standard library"
+    }))
+}
 
 const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "Drawing",
@@ -135,7 +148,7 @@ pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, V
     };
     let vm = CadVm::new(cfg);
     let mut host = CadCompilerHost::new(opts.workspace.clone(), opts.max_open_doc_bytes);
-    match vm.eval_with_module_bootstrap("cad", CAD_STDLIB_JS, source, &mut host) {
+    match vm.eval_with_module_bootstrap("cad", cad_stdlib()?, source, &mut host) {
         Ok(out) => {
             record_vm_phase_traces(Some(&out.telemetry), None);
             let compressed = compress_console_logs(&out.logs);
@@ -529,7 +542,7 @@ impl CadCompilerHost {
                 let preloaded = self
                     .docs
                     .values()
-                    .find(|d| d.path_str == src_path && snapshot.is_some_and(|s| s == d.version.token()))
+                    .find(|d| d.path_str == src_path && snapshot.is_some_and(|s| s == d.snapshot))
                     .map(|d| (std::sync::Arc::clone(&d.cached), d.version));
                 let res =
                     commit_edit_in_process(&src_path, tx_val, &out_path, protect, preloaded)?;
@@ -1519,8 +1532,10 @@ mod tests {
 
     #[test]
     fn exports_stay_in_sync_with_dts_and_stdlib_ast() {
+        let module = cad_stdlib().expect("embedded module");
+        assert_eq!(module, include_str!("cad_stdlib.js"));
         let report = cad_vm::preflight::inspect_module_contract(
-            CAD_STDLIB_JS,
+            module,
             COMPILER_DTS,
             "cad",
             "__native",

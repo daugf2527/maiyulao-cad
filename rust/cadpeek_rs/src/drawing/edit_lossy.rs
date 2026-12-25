@@ -124,9 +124,9 @@ fn add_new_layers(doc: &mut CadDocument, layers: Vec<LayerSpec>) -> Result<(), C
         if let Some(w) = layer.lineweight {
             l.line_weight = w.native().map_err(CadError::invalid_args)?;
         }
-        if let Some(name) = layer.linetype {
-            l.line_type = properties::line_type(doc, &name).map_err(CadError::invalid_args)?;
-        }
+        // Defaults must use the spelling stored in the source table too.
+        let name = layer.linetype.as_deref().unwrap_or(&l.line_type);
+        l.line_type = properties::line_type(doc, name).map_err(CadError::invalid_args)?;
         if let Some(plot) = layer.plot {
             l.is_plottable = plot;
         }
@@ -268,7 +268,7 @@ fn check_prewrite_protect(
         .filter(|s| !s.is_empty())
         .collect();
     let prot_handles = parse_protect_handles(protect)?;
-    for &h in batch.modified.iter().chain(&batch.deleted).chain(&batch.reordered) {
+    for &h in batch.modified.iter().chain(&batch.deleted).chain(&batch.detach.objects).chain(&batch.reordered) {
         if prot_handles.contains(&h) {
             return Err(CadError::invalid_args(format!(
                 "COACH_PROTECTED_GEOMETRY_MODIFIED: edit modifies protected handle {:X}",
@@ -412,7 +412,13 @@ fn describe_entity_diff(
     let a = expected.common();
     let b_cow = normalize_common_for_version(read.version, a, actual.common());
     let b = b_cow.as_ref();
-    if !writeback::same_common(a, b) {
+    let same = if writeback::r12::native(working, read) {
+        let owner = writeback::r12::Identities::new(working, read).block(a.owner_handle);
+        writeback::same_owned(a, b, owner)
+    } else {
+        writeback::same_common(a, b)
+    };
+    if !same {
         let mut diffs = Vec::new();
         if a.handle != b.handle { diffs.push(format!("handle({:?}->{:?})", a.handle, b.handle)); }
         if a.owner_handle != b.owner_handle { diffs.push(format!("owner({:?}->{:?})", a.owner_handle, b.owner_handle)); }
@@ -585,19 +591,9 @@ fn check_source_lossiness(
         }
         return Ok(());
     }
-    if probe.skipped_records
-        + probe.recovered_errors
-        + probe.invalid_entities
-        + probe.unknown_entities
-        != 0
-    {
+    if crate::writeback::incomplete_source(probe) {
         return Err(CadError::lossy_write_refused(
             "source drawing contains unknown/recovered records; pass allow_lossy: true to opt in",
-        ));
-    }
-    if !xref_status.is_empty() {
-        return Err(CadError::invalid_args(
-            "edits of drawings with external references require allow_lossy: true",
         ));
     }
     Ok(())
@@ -690,10 +686,8 @@ fn verify_stage_readback(
         writeback::verify_doc_settings(working, read)
             .map_err(|e| CadError::lossy_write_refused(e.to_string()))?;
     }
-    for op in &ctx.batch.actions {
-        op.verify(read).map_err(CadError::lossy_write_refused)?;
-    }
-    associative::verify_readback(original, read, ctx.batch)?;
+    super::transforms::verify_actions(&ctx.batch.actions, original, read)?;
+    associative::verify_readback(original, working, read, ctx.batch)?;
     evidence::verify(original, working, read, ctx.batch, ctx.assertions)
         .map_err(CadError::invalid_args)
 }
@@ -777,6 +771,7 @@ fn build_edit_response(
         "associations_updated": batch.associations_updated,
         "executed": true,
     });
+    super::erase::report(&batch, &mut response);
     if req.include_entities && batch.created_count() <= MAX_RETURN_ITEMS {
         response["entities"] = batch.entities(working);
     } else {
@@ -839,13 +834,6 @@ fn prepare_working_for_stage(
     args: StagePrepArgs<'_>,
     degraded_reasons: &mut Vec<String>,
 ) -> Result<writeback::PreflightOutcome, CadError> {
-    let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
-    writeback::check_references_typed(
-        original,
-        &batch.deleted,
-        &batch.geometry_modified(),
-        &propagated_hatches,
-    )?;
     // Prove the edit itself left unrelated entities and pre-existing blocks untouched BEFORE
     // `prepare_document_for_write` runs `purge_dangling_handles` (which detaches COW pointers).
     verify_untouched_cow(original, working, batch, args.added_blocks)?;
@@ -881,13 +869,15 @@ fn prepare_working_for_stage(
 }
 
 fn apply_batch_with_trace(
+    original: &CadDocument,
     working: &mut CadDocument,
     batch: &mut Batch,
     ops: Vec<Value>,
+    strict_dwg: bool,
 ) -> Result<usize, CadError> {
     let ops_count = ops.len();
     let t_apply = std::time::Instant::now();
-    batch.run(working, ops, true).map_err(CadError::invalid_args)?;
+    batch.apply_edit(original, working, ops, strict_dwg)?;
     if crate::cad_trace::is_enabled() {
         crate::cad_trace::emit(
             "edit.apply",
@@ -909,7 +899,13 @@ fn resolve_source_doc(
     preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
 ) -> Result<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion), CadError> {
     match preloaded {
-        Some((c, v)) => Ok((c, crate::cache_version::FileVersion::read(source, Some(v))?)),
+        Some((c, v)) => {
+            let fresh = crate::cache_version::FileVersion::read(source, Some(v))?;
+            if !v.same_content(fresh) {
+                return Err(CadError::input_changed("drawing changed since open, reopen before editing"));
+            }
+            Ok((c, fresh))
+        }
         None => {
             let (c, _, v) = crate::doc_loader::load_versioned_doc(file, None)?;
             Ok((c, v))
@@ -966,6 +962,38 @@ fn validate_edit_paths<'a>(file: &str, out: &'a str) -> Result<(&'a Path, String
     Ok((target, format))
 }
 
+struct SourceChecks {
+    refs: super::xref_guard::HostRefs,
+    xref_status: Vec<crate::fidelity_ext::XrefStatusItem>,
+    degraded_reasons: Vec<String>,
+}
+
+fn prepare_source(
+    req: &EditExtendedReq,
+    cached: &crate::doc_loader::CachedCadDoc,
+    (source, target): (&Path, &Path),
+    version: crate::cache_version::FileVersion,
+    dwg: bool,
+) -> Result<SourceChecks, CadError> {
+    let mut xref_status = crate::fidelity_ext::collect_xref_status_rs(&cached.doc, source);
+    let mut degraded_reasons = Vec::new();
+    check_source_lossiness(req.allow_lossy, &cached.probe, &xref_status, &mut degraded_reasons)?;
+    let refs = if req.allow_lossy {
+        if req.snapshot_version != version.token() {
+            crate::cache_version::verify_file_snapshot_version_typed(source, Some(&req.snapshot_version))?;
+        }
+        super::xref_guard::HostRefs::default()
+    } else {
+        let refs = super::xref_guard::HostRefs::capture(
+            &cached.doc, source, target, std::mem::take(&mut xref_status),
+        )?;
+        refs.check_snapshot(version, &req.snapshot_version)?;
+        writeback::inventory::before_edit(source, &cached.doc, dwg)?;
+        refs
+    };
+    Ok(SourceChecks { refs, xref_status, degraded_reasons })
+}
+
 pub(crate) fn edit_extended_with_cached(
     file: &str,
     spec: &Value,
@@ -982,18 +1010,9 @@ pub(crate) fn edit_extended_with_cached(
     let (cached, version) = resolve_source_doc(file, source, preloaded)?;
     let probe = &cached.probe;
     let original = &cached.doc;
-    let xref_status = crate::fidelity_ext::collect_xref_status_rs(original, source);
-    let mut degraded_reasons = Vec::new();
-    check_source_lossiness(req.allow_lossy, probe, &xref_status, &mut degraded_reasons)?;
-    if req.snapshot_version != version.token() {
-        return Err(CadError::input_changed(
-            "query --instances again before editing",
-        ));
-    }
     let dwg = format == "dwg";
-    if !req.allow_lossy {
-        writeback::check_encoding(original, dwg)?;
-    }
+    let SourceChecks { refs, xref_status, mut degraded_reasons } =
+        prepare_source(&req, &cached, (source, target), version, dwg)?;
     let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
     let _working_budget = crate::memory_budget::reserve(
         "edit working copy",
@@ -1011,9 +1030,13 @@ pub(crate) fn edit_extended_with_cached(
         std::mem::take(&mut req.blocks),
         (ent_cap, geom_budget),
     )?;
-    let ops_count =
-        apply_batch_with_trace(&mut working, &mut batch, std::mem::take(&mut req.operations))?;
-    associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
+    let ops_count = apply_batch_with_trace(
+        original,
+        &mut working,
+        &mut batch,
+        std::mem::take(&mut req.operations),
+        dwg && !req.allow_lossy,
+    )?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !req.allow_lossy {
         writeback::check_encoding(&working, dwg)?;
@@ -1031,7 +1054,8 @@ pub(crate) fn edit_extended_with_cached(
         &mut degraded_reasons,
     )?;
     check_protected_entities_survive_preflight(original, &working, protect)?;
-    let expected_changes = req
+    refs.verify(original, &working)?;
+    let mut expected_changes = req
         .expected_changes
         .as_ref()
         .map(|e| e.resolve(&batch))
@@ -1042,7 +1066,8 @@ pub(crate) fn edit_extended_with_cached(
     let mut impact = Value::Null;
     let mut tx =
         writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
-            .with_source(source, Some(version));
+            .with_source(source, Some(version))
+            .with_edit_source((!req.allow_lossy).then_some(original), &batch.annotation_labels)?;
     let allowed_invalid =
         collect_allowed_invalid_handles(original, &batch, req.allow_lossy, &mut degraded_reasons);
     let vctx = StageVerifyCtx {
@@ -1060,8 +1085,12 @@ pub(crate) fn edit_extended_with_cached(
         allowed_invalid.as_ref(),
         Some(encode_budget),
         |read| {
+            refs.verify(original, read)?;
             let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
             impact = verified;
+            if let Some(exp) = &mut expected_changes {
+                exp.observe(original, read, &batch)?;
+            }
             if let Some(facts) = &mut facts {
                 facts.read(read, modified);
             }
@@ -1071,12 +1100,7 @@ pub(crate) fn edit_extended_with_cached(
     let readback_lossy_entities = vctx.readback_lossy_entities.get();
     drop(vctx);
     let closed_world = finish_closed_world(file, &tx, facts.as_ref(), expected_changes.as_ref())?;
-    let output_version = if req.dry_run {
-        tx.verify_source_and_abort()?;
-        None
-    } else {
-        Some(tx.commit(|| Ok(()))?)
-    };
+    let output_version = refs.finish(tx, original, target, req.dry_run)?;
     emit_edit_commit_trace(EditTraceMeta {
         out,
         published: output_version.is_some(),
@@ -1089,7 +1113,7 @@ pub(crate) fn edit_extended_with_cached(
     });
     let scope =
         layout_space::scope(&working, &batch, &layout_space::touched(original, &working, &batch));
-    Ok(build_edit_response(
+    let mut response = build_edit_response(
         &req,
         &working,
         batch,
@@ -1106,7 +1130,9 @@ pub(crate) fn edit_extended_with_cached(
             closed_world,
             scope,
         },
-    ))
+    );
+    refs.report(&mut response);
+    Ok(response)
 }
 
 #[cfg(test)]
