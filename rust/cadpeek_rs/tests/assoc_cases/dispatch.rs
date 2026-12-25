@@ -99,8 +99,9 @@ fn hatch_on_existing_circle_registers_reactor_and_drives_after_reopen() {
     let before = std::fs::read(&input).unwrap();
     let op = json!({"op":"add","type":"hatch","id":"fill","refs":[key],"associative":true});
     let shift = json!({"op":"move","etype":"CIRCLE","handle_hex":key,"delta":[8.,2.]});
-    assert!(edit(&input, &filled, json!([op, shift])).is_err());
-    assert!(!filled.exists());
+    let together = dir.path().join("together.dwg");
+    let combined = edit(&input, &together, json!([op, shift])).unwrap();
+    assert_eq!(combined["associations_updated"], true);
     let spec = json!({"snapshot_version":_rust_core::scene_ir::drawing_snapshot_version(&input).unwrap(),
         "operations":[op],"expected_changes":{"modified":[key],"added":["fill"]}});
     let result =
@@ -126,6 +127,17 @@ fn hatch_on_existing_circle_registers_reactor_and_drives_after_reopen() {
         panic!()
     };
     assert_eq!(edge.center, acadrust::Vector2::new(8., 2.));
+    let single = DwgReader::from_file(&together).unwrap().read().unwrap();
+    let Some(EntityType::Circle(other)) = single.get_entity(h) else {
+        panic!()
+    };
+    assert_eq!(other.center, c.center);
+    assert_eq!(other.common.reactors, [id]);
+    let Some(EntityType::Hatch(other)) = single.get_entity(id) else {
+        panic!()
+    };
+    assert!(other.is_associative);
+    assert_eq!(other.paths, fill.paths);
     assert_eq!(std::fs::read(&input).unwrap(), before);
 }
 

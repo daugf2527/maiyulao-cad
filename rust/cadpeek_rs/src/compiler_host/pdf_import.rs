@@ -281,7 +281,11 @@ pub(super) fn save_doc_as_in_process(
     let doc = &cached.doc;
     let native_dwg = format == "dwg"
         && src_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dwg"));
-    if native_dwg && doc.dwg_source_version == Some(doc.version) && opts.is_none_or(Map::is_empty) {
+    let snapshot = opts.is_none_or(|options| {
+        options.is_empty()
+            || (options.len() == 1 && options.get("reencode") == Some(&Value::Bool(false)))
+    });
+    if native_dwg && doc.dwg_source_version == Some(doc.version) && snapshot {
         crate::writeback::publish_dwg_snapshot(
             src_path, target, opened.version, cached.probe.file_size_bytes,
         ).map_err(String::from)?;
