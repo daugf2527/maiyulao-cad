@@ -510,6 +510,7 @@ impl Batch {
                         raw["op"].as_str(),
                         Some(
                             "set"
+                                | "stretch_rect_edge"
                                 | "offset"
                                 | "trim"
                                 | "extend"
