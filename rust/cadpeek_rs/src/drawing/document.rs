@@ -1,39 +1,16 @@
 use super::{
     batch::Batch,
-    entities::{add_item, block_record, point, positive, valid_name},
+    entities::{add_item, block_record, point, valid_name},
     schema::{Drawing, Item, Shape},
+    settings,
 };
-use acadrust::{tables::TextStyle, CadDocument, Color, DxfVersion, Layer, Vector2};
+use acadrust::CadDocument;
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
     d.entities.iter_mut().for_each(super::field_aliases::normalize);
-    let mut doc = CadDocument::with_version(DxfVersion::AC1027);
-    doc.header.insertion_units = match d.units.as_str() {
-        "mm" => 4,
-        "cm" => 5,
-        "m" => 6,
-        "in" => 1,
-        "ft" => 2,
-        _ => return Err("units must be mm, cm, m, in or ft".into()),
-    };
-    doc.header.measurement = if matches!(d.units.as_str(), "in" | "ft") {
-        0
-    } else {
-        1
-    };
-    if let Some(mode) = d.point_display_mode {
-        if !matches!(mode, 0..=4 | 32..=36 | 64..=68 | 96..=100) {
-            return Err("invalid point_display_mode ($PDMODE)".into());
-        }
-        doc.header.point_display_mode = mode;
-    }
-    if let Some(size) = d.point_display_size {
-        if !size.is_finite() {
-            return Err("point_display_size ($PDSIZE) must be finite".into());
-        }
-        doc.header.point_display_size = size;
-    }
+    let mut doc = settings::new_document(&d.units, d.point_display_mode, d.point_display_size)
+        .map_err(|e| e.message().to_owned())?;
     if let Some(frame_mode) = d.wipeout_frame {
         if !matches!(frame_mode, 0..=2) {
             return Err("wipeout_frame must be 0 (hidden), 1 (show & plot), or 2 (show only)".into());
@@ -61,49 +38,8 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
             super::MAX_DRAWING_ENTITIES
         ));
     }
-    {
-        let h = d.dimension_height.unwrap_or_else(|| {
-            // Choose a legible default relative to the shortest dimension in the requested units.
-            d.entities
-                .iter()
-                .filter_map(|item| {
-                    if item["type"] != "dimension" {
-                        return None;
-                    }
-                    let fx = item["from"][0].as_f64()?;
-                    let fy = item["from"][1].as_f64()?;
-                    let tx = item["to"][0].as_f64()?;
-                    let ty = item["to"][1].as_f64()?;
-                    let span = if !item["axis"].is_null() {
-                        if item["axis"] == "y" {
-                            (fy - ty).abs()
-                        } else {
-                            (fx - tx).abs()
-                        }
-                    } else if let Some(deg) = item["rotation_deg"].as_f64() {
-                        let rad = deg.to_radians();
-                        ((tx - fx) * rad.cos() + (ty - fy) * rad.sin()).abs()
-                    } else {
-                        return None;
-                    };
-                    (span > 0.).then_some(span / 24.)
-                })
-                .reduce(f64::min)
-                .unwrap_or(2.5)
-        });
-        let style = doc
-            .dim_styles
-            .get_mut("Standard")
-            .ok_or("missing Standard dimension style")?;
-        style.dimtxt = positive(h, "dimension_height")?;
-        style.dimzin = 10;
-        style.dimdec = 3;
-        style.dimadec = style.dimdec;
-        style.dimasz = h * 0.7;
-        style.dimexe = h * 0.5;
-        style.dimexo = h * 0.25;
-        style.dimgap = 0.;
-    }
+    let height = d.dimension_height.unwrap_or_else(|| settings::infer_dimension_height(&d.entities));
+    settings::set_dimension_height(&mut doc, height).map_err(|e| e.message().to_owned())?;
     super::dimensions::styles(&mut doc, d.dimension_styles)?;
     let mut batch = Batch::new();
     super::properties::linetypes(&mut doc, d.linetypes)?;
@@ -114,18 +50,7 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
                 layer.name
             ));
         }
-        let mut l = Layer::with_color(layer.name, Color::from_index(layer.color.into()));
-        if let Some(w) = layer.lineweight {
-            l.line_weight = w.native()?;
-        }
-        if let Some(name) = layer.linetype {
-            l.line_type = super::properties::line_type(&doc, &name)?;
-        }
-        if let Some(plot) = layer.plot {
-            l.is_plottable = plot;
-        }
-        l.handle = doc.allocate_handle();
-        doc.layers.add(l).map_err(|e| e.to_string())?;
+        settings::add_layer(&mut doc, layer).map_err(|e| e.message().to_owned())?;
     }
     let mut depths = HashMap::<String, usize>::new();
     for block in d.blocks {
@@ -197,90 +122,15 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
             .map_err(|e| format!("entities[{i}]: {e}"))?;
     }
     batch.run(&mut doc, d.operations, false)?;
-    let mut standard_font_set = false;
-    if let Some(style) = doc.text_styles.get_mut("Standard") {
-        if let Some(ref f) = d.font_file {
-            let trimmed = f.trim();
-            if trimmed.is_empty() {
-                return Err("font_file must not be empty".into());
-            }
-            style.font_file = trimmed.into();
-            standard_font_set = true;
-        }
-        if let Some(ref bf) = d.bigfont_file {
-            style.big_font_file = bf.trim().into();
-            standard_font_set = true;
-        }
-    }
-    for ts in d.text_styles {
-        let name = ts.name.trim().to_string();
-        if !valid_name(&name) {
-            return Err(format!("invalid text style name '{name}'"));
-        }
-        if let Some(wf) = ts.width_factor {
-            positive(wf, "text style width_factor")?;
-        }
-        let is_standard = name.eq_ignore_ascii_case("Standard");
-        if let Some(existing) = doc.text_styles.get_mut(&name) {
-            if let Some(ref f) = ts.font_file {
-                let trimmed = f.trim();
-                if trimmed.is_empty() {
-                    return Err(format!("text style '{name}': font_file must not be empty"));
-                }
-                existing.font_file = trimmed.into();
-                if is_standard {
-                    standard_font_set = true;
-                }
-            }
-            if let Some(ref bf) = ts.bigfont_file {
-                existing.big_font_file = bf.trim().into();
-                if is_standard {
-                    standard_font_set = true;
-                }
-            }
-            if let Some(wf) = ts.width_factor {
-                existing.width_factor = wf;
-            }
-        } else {
-            let mut style = TextStyle::new(&name);
-            if let Some(ref f) = ts.font_file {
-                let trimmed = f.trim();
-                if trimmed.is_empty() {
-                    return Err(format!("text style '{name}': font_file must not be empty"));
-                }
-                style.font_file = trimmed.into();
-            }
-            if let Some(ref bf) = ts.bigfont_file {
-                style.big_font_file = bf.trim().into();
-            }
-            if let Some(wf) = ts.width_factor {
-                style.width_factor = wf;
-            }
-            doc.text_styles
-                .add(style)
-                .map_err(|e| format!("text style '{name}': {e}"))?;
-        }
-    }
-    if !standard_font_set {
-        if let Some(style) = doc.text_styles.get_mut("Standard") {
-            style.font_file = "simplex.shx".into();
-            style.big_font_file = "gbcbig.shx".into();
-        }
-    }
-    let [x0, y0, x1, y1] = model_extents(&doc)?;
-    if let Some(view) = doc.vports.get_mut("*Active") {
-        view.view_center = Vector2::new(x0 * 0.5 + x1 * 0.5, y0 * 0.5 + y1 * 0.5);
-        let span = (x1 - x0).max(y1 - y0);
-        // Keep the default view height when all native points coincide.
-        if span > 0. {
-            view.view_height = span * 1.12;
-        }
-    }
-    doc.header.model_space_extents_min = point([x0, y0]);
-    doc.header.model_space_extents_max = point([x1, y1]);
-    if let Some(frame_mode) = d.wipeout_frame {
-        doc.set_wipeout_frame(frame_mode);
-    }
+    settings::apply_text_styles(
+        &mut doc,
+        d.font_file.as_deref(),
+        d.bigfont_file.as_deref(),
+        d.text_styles,
+    )
+    .map_err(|e| e.message().to_owned())?;
+    let extents = model_extents(&doc)?;
+    settings::apply_model_view(&mut doc, extents, d.wipeout_frame);
     super::layouts::create(&mut doc, d.layouts)?;
     Ok((doc, batch))
 }
