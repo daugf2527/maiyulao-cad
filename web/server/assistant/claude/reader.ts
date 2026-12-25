@@ -4,6 +4,7 @@
 import type { AiTool } from '../../../shared/chat.ts'
 import type { Json } from '../../cli/run.ts'
 import { AiError } from '../adapter.ts'
+import { list, object } from '../json.ts'
 
 /** The name of our tools in Claude Code. A tool is then called `mcp__drawing__look`. */
 export const SERVER = 'drawing'
@@ -12,8 +13,6 @@ const PREFIX = `mcp__${SERVER}__`
 export const SEARCH = 'WebSearch'
 export const toolName = (tool: AiTool) => PREFIX + tool
 
-const object = (value: unknown): Json => (value && typeof value === 'object' ? (value as Json) : {})
-const list = (value: unknown): Json[] => (Array.isArray(value) ? value.map(object) : [])
 const text = (value: unknown) => (typeof value === 'string' ? value : '')
 
 const TOO_OLD = /requires? (?:a )?newer|or newer is required|unknown option/i
@@ -137,6 +136,6 @@ export function problemOf(said: string, problem?: string): AiError {
   if (/issue with the selected model/i.test(said)) return new AiError('AI_MODEL', 'This model cannot be used.')
   if (TOO_OLD.test(said)) return new AiError('AI_TOO_OLD', 'Claude Code is too old for this.')
   // The page has only general words for this, so the reason goes to the terminal.
-  console.error(`Claude Code: ${said.trim().slice(0, 500) || 'no answer'}`)
-  return new AiError('AI_FAILED', said.trim().slice(0, 500) || 'Claude Code stopped without an answer.')
+  console.error(`Claude Code: ${said.trim().slice(0, 500).replace(/\S+@\S+/g, '…') || 'no answer'}`)
+  return new AiError('AI_FAILED', 'Claude Code stopped without an answer.')
 }

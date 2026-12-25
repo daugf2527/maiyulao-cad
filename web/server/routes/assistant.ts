@@ -2,8 +2,8 @@ import { Hono } from 'hono'
 import { MAX_QUESTION, MAX_SELECTED, type ChatEvent, type Question } from '../../shared/chat.ts'
 import { aiStatus, askChat, endChat, restChat } from '../assistant/chats.ts'
 import { gather } from '../assistant/gather.ts'
-import { CliError, type Json } from '../cli/run.ts'
-import { bodyOf, docOf, nameOf } from './request.ts'
+import type { Json } from '../cli/run.ts'
+import { badRequest, bodyOf, docOf, nameOf, tooBig } from './request.ts'
 
 const CHAT = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const HANDLE = /^[0-9A-F]{1,16}$/i
@@ -14,9 +14,9 @@ const isName = (value: unknown): value is string | undefined => value === undefi
 
 function parseQuestion({ chat, question, layout, selected, model, effort, search }: Json): Question {
   if (typeof chat !== 'string' || !CHAT.test(chat) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || !isName(model) || !isName(effort)) {
-    throw new CliError('BAD_REQUEST', 'The helper could not read this request.')
+    throw badRequest()
   }
-  if (question.length > MAX_QUESTION || selected.length > MAX_SELECTED) throw new CliError('REQUEST_TOO_BIG', 'That is too much for one request.')
+  if (question.length > MAX_QUESTION || selected.length > MAX_SELECTED) throw tooBig()
   return { chat, model, effort, search: search === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
 }
 

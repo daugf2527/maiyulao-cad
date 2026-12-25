@@ -11,6 +11,8 @@ const say = (line) => process.stdout.write(`${JSON.stringify(line)}\n`)
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 if (args[0] === 'auth') {
+  log({ status: true, pid: process.pid })
+  if (process.env.STAND_IN_STATUS === 'slow') await new Promise(() => setInterval(() => {}, 1000))
   console.log(JSON.stringify({ loggedIn: process.env.STAND_IN_SIGNED_OUT !== '1' }))
   process.exit(0)
 }
@@ -57,7 +59,7 @@ const tools = async (method, params) => {
 }
 await tools('initialize', { protocolVersion: '2025-06-18' })
 const names = (await tools('tools/list')).tools.map(({ name }) => `mcp__drawing__${name}`)
-say({ type: 'system', subtype: 'init', session_id: id, tools: [...names, ...(after('--tools') ? [after('--tools')] : []), ...(question.includes('UNSEALED') ? ['Bash'] : [])] })
+if (!question.includes('NO START')) say({ type: 'system', subtype: 'init', session_id: id, tools: [...names, ...(after('--tools') ? [after('--tools')] : []), ...(question.includes('UNSEALED') ? ['Bash'] : [])] })
 
 const synthetic = (words, error) => say({ type: 'assistant', error, message: { id: 'x', model: '<synthetic>', content: [{ type: 'text', text: words }] } })
 if (question.includes('SIGNED OUT')) {

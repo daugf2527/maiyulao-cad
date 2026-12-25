@@ -3,10 +3,11 @@ import type { Entity } from '../../shared/types.ts'
 import { CliError, parseJson, type Json } from '../cli/run.ts'
 import { askOnce, type StoredDoc } from '../documents/store.ts'
 import { sceneOf } from '../drawing/scene.ts'
+import { list } from './json.ts'
 import type { Tool } from './toolDoor.ts'
 
 /** Enough for a few hundred rows. More would fill the AI's memory and use up the person's plan. */
-export const MAX_ANSWER = 20_000
+const MAX_ANSWER = 20_000
 const MAX_CODE = 20_000
 const MAX_LAYERS = 200
 const MAX_BLOCKS = 60
@@ -22,7 +23,6 @@ export type View = {
   signal: AbortSignal
 }
 
-const list = (value: unknown) => (Array.isArray(value) ? (value as Json[]) : [])
 /** Says so when the list goes on, so nobody takes a part for the whole. */
 const first = <T>(all: T[], max: number) => (all.length > max ? { shown: all.slice(0, max), notShown: all.length - max } : all)
 const short = (value: number) => Number(value.toPrecision(10))

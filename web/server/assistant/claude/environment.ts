@@ -20,7 +20,7 @@ const SERVICE = /^(?:ANTHROPIC_BASE_URL|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_MODEL|ANT
  * Claude Code starts without the person's settings, so the service they chose there has to come this way. Nothing else
  * of the file is used, and nothing of it is ever logged.
  */
-export function serviceFromSettings(source: NodeJS.ProcessEnv = process.env, home = os.homedir()): Names {
+function serviceFromSettings(source: NodeJS.ProcessEnv = process.env, home = os.homedir()): Names {
   const folder = source.CLAUDE_CONFIG_DIR?.trim() || path.join(home, '.claude')
   try {
     // Some editors on Windows put an invisible mark at the start.

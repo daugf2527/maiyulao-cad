@@ -1,14 +1,12 @@
 import os from 'node:os'
 import type { AiModel } from '../../../shared/chat.ts'
 import { parseJson, type Json } from '../../cli/run.ts'
+import { list, object } from '../json.ts'
 import { linesOf } from '../lines.ts'
 import { startProgram, stopProgram } from './program.ts'
 
 const ANSWER_MS = 5000
 const HELLO = { type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } }
-
-const object = (value: unknown): Json => (value && typeof value === 'object' ? (value as Json) : {})
-const list = (value: unknown): Json[] => (Array.isArray(value) ? value.map(object) : [])
 
 /**
  * The models of the person's account, with their effort levels. Claude Code tells them before the first question, so

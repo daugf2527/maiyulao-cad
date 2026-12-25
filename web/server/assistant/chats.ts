@@ -1,22 +1,21 @@
-import { realpathSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import type { ChatEvent, ChatProblem, Question } from '../../shared/chat.ts'
+import type { AiStatus, ChatEvent, ChatProblem, Question } from '../../shared/chat.ts'
 import { CliError, type Json } from '../cli/run.ts'
 import { createFolder, FORGOTTEN_MS, keepOnly, type Folder, type StoredDoc } from '../documents/store.ts'
-import { AiError, type Adapter, type Session } from './adapter.ts'
+import { AiError, type Session } from './adapter.ts'
 import { CadProgram, killCadPrograms } from './cadProgram.ts'
 import { claude } from './claude/run.ts'
 import { killPrograms } from './claude/program.ts'
 import { INSTRUCTIONS, wordsFor } from './prompt.ts'
-import { openDoor, type Tool } from './toolDoor.ts'
+import { openDoor } from './toolDoor.ts'
 import { shortTitle, toolsFor, type Begin } from './tools.ts'
+import { withoutPaths } from './withoutPaths.ts'
 
 /** Each chat has a copy of its drawing. Nobody needs this many at the same time. */
 const MAX_CHATS = 12
 
 type Chat = {
-  adapter: Adapter
   /** Holds only the copy of the drawing. The CAD program sees nothing else. */
   drawing: Folder
   /** Holds what belongs to the AI program. */
@@ -38,10 +37,10 @@ const open = new Set<Chat>()
 /** The end of a chat can arrive before its question. */
 const ended = new Set<string>()
 
-async function openChat(adapter: Adapter): Promise<Chat> {
+async function openChat(): Promise<Chat> {
   const [drawing, own] = await Promise.all([createFolder(), createFolder()])
   await mkdir(path.join(own.path, 'work'))
-  const chat: Chat = { adapter, drawing, own, program: new CadProgram(drawing.path), lastUsed: Date.now() }
+  const chat: Chat = { drawing, own, program: new CadProgram(drawing.path), lastUsed: Date.now() }
   open.add(chat)
   return chat
 }
@@ -57,10 +56,10 @@ async function removeOld() {
   await Promise.all(old.map(({ id }) => endChat(id)))
 }
 
-async function chatFor(id: string, adapter: Adapter): Promise<Chat> {
+async function chatFor(id: string): Promise<Chat> {
   const known = chats.get(id)
   if (known) return known
-  const opened = removeOld().then(() => openChat(adapter))
+  const opened = removeOld().then(openChat)
   chats.set(id, opened)
   opened.catch(() => chats.delete(id))
   return opened
@@ -76,7 +75,7 @@ export async function endChat(id: string) {
   chat.answer?.stop.abort()
   await chat.answer?.ended
   chat.program.stop()
-  chat.adapter.forget(workOf(chat))
+  claude.forget(workOf(chat))
   await Promise.all([chat.drawing.remove(), chat.own.remove()])
 }
 
@@ -90,7 +89,7 @@ export async function restChat(id: string) {
 export function stopChats() {
   killPrograms()
   killCadPrograms()
-  for (const chat of open) chat.adapter.forget(workOf(chat))
+  for (const chat of open) claude.forget(workOf(chat))
   open.clear()
   chats.clear()
 }
@@ -106,22 +105,6 @@ async function runScript({ program, drawing }: Chat, name: string, layout: strin
 }
 
 const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
-
-/** The AI has no use for where the files are, and on Windows that has the person's name in it. */
-function withoutPaths(tool: Tool, folder: string): Tool {
-  // In JSON, and in JSON inside JSON, Windows paths have more backslashes.
-  const forms = [realpathSync(folder), folder].flatMap((name) => {
-    const once = JSON.stringify(name).slice(1, -1)
-    return [JSON.stringify(once).slice(1, -1), once, name]
-  })
-  const hide = (text: string) => forms.reduce((left, form) => left.replaceAll(form, '.'), text)
-  return {
-    ...tool,
-    run: (input) => tool.run(input).then(hide, (error: unknown) => {
-      throw error instanceof CliError ? new CliError(error.code, hide(error.message)) : error
-    }),
-  }
-}
 
 async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, selected, model, effort, search = false }: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
   signal.throwIfAborted()
@@ -160,11 +143,11 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
         chat.seen = undefined
       },
     }
-    await chat.adapter.answer(turn).catch((error: unknown) => {
+    await claude.answer(turn).catch((error: unknown) => {
       if (!isLost(error)) throw error
       chat.session = undefined
       // Only a first answer that was stopped very early, so nothing is lost and the person need not know.
-      if (!chat.hasAnswered) return chat.adapter.answer({ ...turn, session: undefined })
+      if (!chat.hasAnswered) return claude.answer({ ...turn, session: undefined })
       chat.hasAnswered = false
       throw error
     })
@@ -187,17 +170,17 @@ function problemOf(error: unknown): ChatProblem {
 }
 
 /** Answers one question about one version of a drawing. `send` gets the answer piece by piece, and `end` as the last one. */
-export async function askChat(doc: StoredDoc, question: Question, signal: AbortSignal, send: (event: ChatEvent) => void, adapter: Adapter = claude) {
+export async function askChat(doc: StoredDoc, question: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
   let done: () => void = () => {}
   let chat: Chat | undefined
   // The page then offers to start the chat again. A page that is gone does not see it.
   const refuseEnded = () => {
-    if (ended.delete(question.chat)) throw new AiError('AI_CHAT_LOST', 'This chat has ended.')
+    if (ended.delete(question.chat) || (chat && !open.has(chat))) throw new AiError('AI_CHAT_LOST', 'This chat has ended.')
   }
   try {
     signal.throwIfAborted()
     refuseEnded()
-    chat = await chatFor(question.chat, adapter)
+    chat = await chatFor(question.chat)
     // One answer at a time. The page asks again only after a stop, which may still be on its way.
     while (chat.answer) {
       chat.answer.stop.abort()
@@ -218,4 +201,10 @@ export async function askChat(doc: StoredDoc, question: Question, signal: AbortS
   }
 }
 
-export const aiStatus = (adapter: Adapter = claude) => adapter.status()
+let asking: Promise<AiStatus> | undefined
+
+/** Two windows that ask at the same time get the same answer. */
+export function aiStatus(): Promise<AiStatus> {
+  asking ??= claude.status().finally(() => (asking = undefined))
+  return asking
+}

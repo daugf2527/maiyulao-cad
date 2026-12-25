@@ -90,6 +90,8 @@ async function answer(turn: Turn) {
       const message = parseJson(line)
       if (!message) continue
       const words = reader.read(message)
+      // It tells its tools first. Without that, nobody knows what it could do.
+      if ((words.length > 0 || reader.done) && !reader.session) throw new AiError('AI_NOT_SEALED', 'Claude Code did not say which tools it has.')
       if (message.subtype === 'init' && reader.session) turn.onSession({ id: reader.session })
       for (const said of words) {
         if (typeof said === 'string') turn.onText(said)

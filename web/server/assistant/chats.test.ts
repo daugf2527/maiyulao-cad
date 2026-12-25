@@ -16,7 +16,7 @@ Object.assign(process.env, {
 })
 // Read only now, because they look at the names above when they start.
 const { app } = await import('../app.ts')
-const { stopChats } = await import('./chats.ts')
+const { aiStatus, stopChats } = await import('./chats.ts')
 const { cleanUp, addUpload, getDoc } = await import('../documents/store.ts')
 
 after(() => {
@@ -304,4 +304,22 @@ test('a request that makes no sense never starts anything', async () => {
   assert.equal(await codeOf({ question: 'x'.repeat(8001) }), 'REQUEST_TOO_BIG')
   assert.equal((await request(`/docs/${doc}/ask`, { method: 'POST', headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status, 403)
   assert.equal(starts().length, before)
+})
+
+test('nothing is shown when Claude Code does not say which tools it has', async () => {
+  const events = await ask(await openPlan(), randomUUID(), 'NO START')
+  assert.deepEqual([textOf(events), problemOf(events)?.code], ['', 'AI_NOT_SEALED'])
+})
+
+test('a status that hangs is asked once, and ends with the helper', async () => {
+  process.env.STAND_IN_STATUS = 'slow'
+  const asked = () => logged().filter((entry) => entry.status) as { pid: number }[]
+  const count = asked().length
+  const both = [aiStatus(), aiStatus()]
+  await until(() => asked().length > count)
+  assert.equal(asked().length, count + 1)
+  stopChats()
+  await Promise.all(both)
+  assert.ok(!isRunning(asked().at(-1)!.pid))
+  delete process.env.STAND_IN_STATUS
 })
