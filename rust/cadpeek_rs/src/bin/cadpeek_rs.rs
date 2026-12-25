@@ -2468,6 +2468,9 @@ fn execute_pdf_cmd(
                         p.text_drawn
                     );
                 }
+                for name in &res.skipped_layouts {
+                    println!("  Skipped {name}: no visible content");
+                }
             }
         }
     }

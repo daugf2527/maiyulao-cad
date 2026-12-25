@@ -6,6 +6,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 - **Own Color, Linetype and Lineweight in `query` (`#452`)**: `query --include-properties` (MCP / Python / `cad_eval` `include_properties`) adds `own` to each entity or INSERT row with the values stored on the object: `"ByLayer"`, `"ByBlock"`, an ACI number, hundredths of a millimetre, as `annotate --edit` takes them, or an RGB color `[r, g, b]`, which it does not write. A color book color also has its `color_name`. It adds `drawing_properties` with the linetype names and `$LWDISPLAY`. The default output is unchanged.
 - **Hatch Pattern Scale (`#541`)**: `pattern_scale` now scales the lines of a new hatch once. Scale 10 placed them 10 times too far apart. Custom `pattern_lines` also had `pattern_angle` applied twice.
+- **PDF of Every Sheet**: `render --layout all` leaves out an unused sheet that only has its own viewport. It stopped the whole PDF with `EMPTY_DRAWING`. The new `skipped_layouts` names every sheet that was left out because it has no visible content.
 
 ## [12.3.0] - 2026-12-24
 
