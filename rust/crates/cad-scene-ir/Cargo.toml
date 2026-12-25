@@ -21,7 +21,7 @@ cad-kernel = { path = "../cad-kernel" }
 cad-plugin-api = { path = "../cad-plugin-api" }
 cad-runtime = { path = "../cad-runtime" }
 cad-shx = { path = "../cad-shx" }
-curvo = { version = "=0.3.3", default-features = false }
+curvo = { version = "=0.4.0", default-features = false }
 encoding_rs = "0.8"
 geo = { version = "0.34.0", default-features = false }
 geo-polygonize-core = { version = "=1.3.0", default-features = false }
