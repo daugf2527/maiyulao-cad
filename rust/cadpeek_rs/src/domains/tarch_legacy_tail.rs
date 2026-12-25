@@ -616,17 +616,17 @@ fn read_sheet_merged(
     Some((rects, texts, hts))
 }
 
-struct SheetLayoutSpec<'a> {
-    origin: [f64; 2],
-    scale: f64,
-    f2: u64,
-    dh: f64,
-    col_widths: &'a [f64],
-    row_heights: &'a [f64],
-    merged: &'a [[usize; 4]],
+pub(super) struct SheetLayoutSpec<'a> {
+    pub(super) origin: [f64; 2],
+    pub(super) scale: f64,
+    pub(super) f2: u64,
+    pub(super) dh: f64,
+    pub(super) col_widths: &'a [f64],
+    pub(super) row_heights: &'a [f64],
+    pub(super) merged: &'a [[usize; 4]],
 }
 
-struct SheetGrid {
+pub(super) struct SheetGrid {
     xs: Vec<f64>,
     ys: Vec<f64>,
     owner: Vec<Option<u16>>,
@@ -642,7 +642,7 @@ impl SheetGrid {
     }
 }
 
-fn build_sheet_grid(spec: &SheetLayoutSpec<'_>) -> Option<SheetGrid> {
+pub(super) fn build_sheet_grid(spec: &SheetLayoutSpec<'_>) -> Option<SheetGrid> {
     let n_cols = spec.col_widths.len();
     let n_rows = spec.row_heights.len();
     let total_cells = n_rows.checked_mul(n_cols)?;
@@ -697,7 +697,7 @@ fn build_sheet_grid(spec: &SheetLayoutSpec<'_>) -> Option<SheetGrid> {
     })
 }
 
-fn build_sheet_polylines(grid: &SheetGrid, f2: u64) -> Vec<CustomPolyline> {
+pub(super) fn build_sheet_polylines(grid: &SheetGrid, f2: u64) -> Vec<CustomPolyline> {
     let mut out = Vec::new();
     if f2 != 0 && grid.title_h > 0.0 && grid.n_cols > 0 {
         let (x0, x1) = (grid.xs[0], grid.xs[grid.n_cols]);
@@ -795,22 +795,22 @@ fn sheet_text_height(
     (band * scale * 0.45).max(1e-3)
 }
 
-struct SheetTextSpec<'a> {
-    f2: u64,
-    dh: f64,
-    scale: f64,
-    default_ht: Option<f64>,
-    title_ht: Option<f64>,
-    title: Option<&'a str>,
-    row_heights: &'a [f64],
-    merged: &'a [[usize; 4]],
-    merged_texts: &'a [Option<String>],
-    merged_hts: &'a [Option<f64>],
-    grid_texts: &'a [Option<String>],
-    unmerged_cells: &'a [(usize, usize, Option<f64>)],
+pub(super) struct SheetTextSpec<'a> {
+    pub(super) f2: u64,
+    pub(super) dh: f64,
+    pub(super) scale: f64,
+    pub(super) default_ht: Option<f64>,
+    pub(super) title_ht: Option<f64>,
+    pub(super) title: Option<&'a str>,
+    pub(super) row_heights: &'a [f64],
+    pub(super) merged: &'a [[usize; 4]],
+    pub(super) merged_texts: &'a [Option<String>],
+    pub(super) merged_hts: &'a [Option<f64>],
+    pub(super) grid_texts: &'a [Option<String>],
+    pub(super) unmerged_cells: &'a [(usize, usize, Option<f64>)],
 }
 
-fn build_sheet_extra_texts(grid: &SheetGrid, spec: &SheetTextSpec<'_>) -> Vec<CustomTextSpan> {
+pub(super) fn build_sheet_extra_texts(grid: &SheetGrid, spec: &SheetTextSpec<'_>) -> Vec<CustomTextSpan> {
     let mut out = Vec::new();
     let fallback_title_band = spec.row_heights.first().copied().unwrap_or(0.0);
     if spec.f2 != 0 && grid.n_cols > 0 {
