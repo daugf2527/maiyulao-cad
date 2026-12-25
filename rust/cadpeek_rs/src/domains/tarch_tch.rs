@@ -69,7 +69,12 @@ const T20_0C13_ARROW_ALT_PFX12: u64 = 0x0413;
 const T20_0C13_ARROW_TAG16: u64 = 0x0613;
 const T20_0C13_AXIS_HDR34: u64 = 0x304d_0141;
 const T20_0C13_AXIS_SINGLE_HDR34: u64 = 0x304e_0762;
+const T20_0C13_AXIS_STUB_HDR34: u64 = 0x304d_0180;
 const T20_0C13_AXIS_MARKER8: u64 = 0x13;
+const T20_0C13_INDEX_0240_HDR34: u64 = 0x304d_0240;
+const T20_0C13_INDEX_0372_HDR34: u64 = 0x304d_0372;
+const T20_0C13_INDEX_0413_HDR34: u64 = 0x304e_0413;
+const T20_0C13_INDEX_REM10: u64 = 0x2;
 const MAX_ARROW_POINTS: usize = 32;
 const MAX_AXIS_BUBBLES: usize = 128;
 const MAX_POST_STRINGS: usize = 512;
@@ -2595,8 +2600,141 @@ fn decode_0c13_axis_label(
             push_axis_bubble(&mut dec, center, radius, &bubbles[0].label);
             Some(dec)
         }
+        T20_0C13_AXIS_STUB_HDR34 => {
+            if span != 303
+                || TchBitReader::new(raw, stream_start - 264).read_bits(8)? != T20_0C13_AXIS_MARKER8
+            {
+                return None;
+            }
+            let mut r = TchBitReader::new(raw, stream_start - 256);
+            let (y0, x0, y1, x1) = (
+                r.read_raw_double()?,
+                r.read_raw_double()?,
+                r.read_raw_double()?,
+                r.read_raw_double()?,
+            );
+            if ![x0, y0, x1, y1].into_iter().all(is_valid_coord) {
+                return None;
+            }
+            dec.start = Some([x0, y0]);
+            dec.end = Some([x1, y1]);
+            dec.center = Some([x0, y0]);
+            dec.detail_polylines.push(crate::protocol::CustomPolyline {
+                points: vec![[x0, y0], [x1, y1]],
+                closed: false,
+            });
+            Some(dec)
+        }
         _ => None,
     }
+}
+
+fn push_index_span(
+    dec: &mut TarchDecodedEntity,
+    text: &str,
+    anchor: [f64; 2],
+    height: f64,
+    align_x: f32,
+    align_y: f32,
+) {
+    let clean = normalize_tarch_label_text(text).trim().to_string();
+    if clean.is_empty() {
+        return;
+    }
+    dec.text_items.push(clean.clone());
+    dec.extra_texts.push(crate::protocol::CustomTextSpan {
+        text: clean,
+        anchor,
+        height,
+        rotation_rad: 0.0,
+        align_x,
+        align_y,
+        wrap_width: None,
+        box_height: None,
+        line_step: None,
+        width_factor: None,
+    });
+}
+
+fn decode_0c13_indexpointer(
+    dxf_name: &str,
+    raw: &[u8],
+    stream: (i64, i64),
+    ps: i64,
+    key: (u32, u8),
+) -> Option<TarchDecodedEntity> {
+    let hdr34 = TchBitReader::new(raw, ps).read_bits(34)?;
+    if !matches!(
+        hdr34,
+        T20_0C13_INDEX_0240_HDR34 | T20_0C13_INDEX_0372_HDR34 | T20_0C13_INDEX_0413_HDR34
+    ) {
+        return None;
+    }
+    let stream_start = stream.0;
+    let span = stream_start.checked_sub(ps)?;
+    if span < 266 || TchBitReader::new(raw, stream_start - 10).read_bits(10)? != T20_0C13_INDEX_REM10
+    {
+        return None;
+    }
+    let mut r = TchBitReader::new(raw, stream_start - 266);
+    let (y0, x0, y1, x1) = (
+        r.read_raw_double()?,
+        r.read_raw_double()?,
+        r.read_raw_double()?,
+        r.read_raw_double()?,
+    );
+    if ![x0, y0, x1, y1].into_iter().all(is_valid_coord) {
+        return None;
+    }
+    let (scale, post) = read_0c13_scale_and_post(raw, stream, key)?;
+    if post.len() < 13 {
+        return None;
+    }
+    let ht_paper = parse_0c13_number_keyed(&post[2], key)?;
+    let r_paper = parse_0c13_number_keyed(&post[6], key)?;
+    let land_paper = parse_0c13_number_keyed(&post[7], key)?;
+    let (h, radius, land_len) = (ht_paper * scale, r_paper * scale, land_paper * scale);
+    if !(finite_pos(h) && finite_pos(radius) && land_len.is_finite()) {
+        return None;
+    }
+    let sign = if land_len >= 0.0 { 1.0 } else { -1.0 };
+    let land_end_x = x1 + land_len;
+    let cx = land_end_x + sign * radius;
+    if !finite_pt([cx, y1, 0.0]) {
+        return None;
+    }
+    // Keep `object_scale = None`, `label = None`, and `points` empty so `tarch.rs`
+    // emits only `detail_polylines` and `extra_texts` without duplicate circles.
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_indexpointer");
+    dec.start = Some([x0, y0]);
+    dec.end = Some([x1, y1]);
+    dec.center = Some([cx, y1]);
+    dec.height = Some(h);
+    dec.width = Some(2.0 * radius);
+    dec.properties = read_stream_properties(raw, stream_start);
+    dec.properties
+        .insert("object_scale".to_string(), Some(format!("{scale}")));
+    dec.detail_polylines.push(crate::protocol::CustomPolyline {
+        points: vec![[x0, y0], [x1, y1], [land_end_x, y1]],
+        closed: false,
+    });
+    if let Some(circle) = circle_polyline_deterministic([cx, y1], radius) {
+        dec.detail_polylines.push(circle);
+    }
+    dec.detail_polylines.push(crate::protocol::CustomPolyline {
+        points: vec![[cx - radius, y1], [cx + radius, y1]],
+        closed: false,
+    });
+    push_index_span(&mut dec, &post[9], [cx, y1 + 0.15 * h], h, 0.5, 0.0);
+    push_index_span(&mut dec, &post[10], [cx, y1 - 0.15 * h], h, 0.5, 1.0);
+    let (note_x, note_ax) = if land_len < 0.0 {
+        (land_end_x + 0.3 * h, 0.0_f32)
+    } else {
+        (land_end_x - 0.3 * h, 1.0_f32)
+    };
+    push_index_span(&mut dec, &post[11], [note_x, y1 + 0.3 * h], h, note_ax, 0.0);
+    push_index_span(&mut dec, &post[12], [note_x, y1 - 0.3 * h], h, note_ax, 1.0);
+    Some(dec)
 }
 
 fn decode_0c13_mtext(
@@ -2823,6 +2961,7 @@ fn decode_0c13_ext_class(
         "TCH_RECT" => decode_0c13_rect(dxf_name, raw, stream, ps, key),
         "TCH_ARROW" => decode_0c13_arrow(dxf_name, raw, stream, ps, key),
         "TCH_AXIS_LABEL" => decode_0c13_axis_label(dxf_name, raw, stream, ps, key),
+        "TCH_INDEXPOINTER" => decode_0c13_indexpointer(dxf_name, raw, stream, ps, key),
         _ => None,
     }
 }
@@ -3056,7 +3195,8 @@ pub fn decode_entity_with_stream(
         | "TCH_MULTILEADER"
         | "TCH_RECT"
         | "TCH_ARROW"
-        | "TCH_AXIS_LABEL" => {
+        | "TCH_AXIS_LABEL"
+        | "TCH_INDEXPOINTER" => {
             let key = resolve_0c13_key(raw, stream_start, ps)?;
             decode_0c13_ext_class(dxf_name, raw, (stream_start, stream_end), ps, key)
         }
@@ -4526,5 +4666,81 @@ mod tests {
         let (braw, bss, bend) = build(T20_0C13_DRAWINGNAME_HDR34 ^ 1, "X", "", "10", "7", "0.7");
         let k = resolve_0c13_key(&braw, bss, 0).expect("key");
         assert!(decode_0c13_drawingname("TCH_DRAWINGNAME", &braw, (bss, bend), 0, k).is_none());
+    }
+
+    #[test]
+    fn decode_0c13_indexpointer_and_axis_stub_decode_exact_and_reject_bad_tail() {
+        let build_idx = |hdr: u64, rem10: u64, land: &str| {
+            let mut bw = BW(Vec::new());
+            bw.push_bits(hdr, 34);
+            bw.push_bits(0, 52);
+            for v in [209_986.5_f64, 1_497_308.9, 210_883.3, 1_497_308.9] {
+                for b in v.to_le_bytes() {
+                    bw.push_bits(b as u64, 8);
+                }
+            }
+            bw.push_bits(rem10, 10);
+            let ss = bw.0.len() as i64;
+            assert_eq!(ss, 352);
+            bw.push_utf16(T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13_default("50.0"));
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            bw.push_utf16(BLOCK_END_MARKER);
+            bw.push_utf16("{209943AA-4212-4AFA-BB0C-AB88470D5E81}");
+            for n in ["0", "3.5", "0", "7.0", "0", "5.0", land, "281.0"] {
+                bw.push_utf16(&enc_0c13_default(n));
+            }
+            for s in ["-", "55", "L13J8", "栏杆防攀滑措施"] {
+                bw.push_utf16(s);
+            }
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+
+        let (iraw, iss, iend) = build_idx(T20_0C13_INDEX_0240_HDR34, T20_0C13_INDEX_REM10, "-20.67321599496063");
+        let idx = decode_entity_with_stream("TCH_INDEXPOINTER", &iraw, Some(0), Some((iss, iend)))
+            .expect("0c13 indexpointer");
+        assert_eq!(idx.decoded_from, "tch_0c13_indexpointer");
+        assert_eq!(idx.detail_polylines.len(), 3);
+        assert_eq!(idx.extra_texts.len(), 4);
+        assert!((idx.center.unwrap()[0] - 1_496_025.24).abs() < 0.05);
+        assert_eq!(idx.text_items, vec!["-", "55", "L13J8", "栏杆防攀滑措施"]);
+        // Verify no duplicate circle emitted by tarch::renderable.
+        assert_eq!(crate::domains::tarch::renderable(&idx, 50.0, false).strokes.len(), 3);
+
+        // Negative: bad rem10 fails closed.
+        let (braw, bss, bend) = build_idx(T20_0C13_INDEX_0240_HDR34, 0x3ff, "-20.0");
+        assert!(decode_entity_with_stream("TCH_INDEXPOINTER", &braw, Some(0), Some((bss, bend))).is_none());
+
+        // TCH_AXIS_LABEL stub variant 0x304d0180 (span == 303, pre8 == 0x13).
+        let mut bw2 = BW(Vec::new());
+        bw2.push_bits(T20_0C13_AXIS_STUB_HDR34, 34);
+        bw2.push_bits(0, 5);
+        bw2.push_bits(T20_0C13_AXIS_MARKER8, 8);
+        for v in [68_693.2_f64, 1_134_154.9, 62_453.2, 1_134_154.9] {
+            for b in v.to_le_bytes() {
+                bw2.push_bits(b as u64, 8);
+            }
+        }
+        let ss2 = bw2.0.len() as i64;
+        assert_eq!(ss2, 303);
+        bw2.push_utf16(T20_0C13_GUID);
+        bw2.push_utf16(&enc_0c13_default("50.0"));
+        bw2.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+        bw2.push_utf16(BLOCK_END_MARKER);
+        bw2.push_utf16(T20_0C13_GUID);
+        for n in ["0", "0.0", "1", "0"] {
+            bw2.push_utf16(&enc_0c13_default(n));
+        }
+        bw2.push_utf16("");
+        for n in ["0.0", "0.0", "24.0", "24.0", "4.0", "7.0", "101.0"] {
+            bw2.push_utf16(&enc_0c13_default(n));
+        }
+        let send2 = bw2.0.len() as i64;
+        let stub = decode_entity_with_stream("TCH_AXIS_LABEL", &bw2.into_bytes(), Some(0), Some((ss2, send2)))
+            .expect("0c13 axis stub 0x304d0180");
+        assert_eq!(stub.detail_polylines.len(), 1);
+        assert_eq!(stub.start, Some([1_134_154.9, 68_693.2]));
+        assert_eq!(stub.end, Some([1_134_154.9, 62_453.2]));
     }
 }
