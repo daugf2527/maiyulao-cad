@@ -121,6 +121,40 @@ export async function withTemp<T>(doc: StoredDoc, { ext, bytes, write, read }: T
   }
 }
 
+/** A folder that lives longer than one answer, such as that of a chat. What is in it counts towards the limit too. */
+export type Folder = { path: string; keepCopy: (doc: StoredDoc) => Promise<string>; remove: () => Promise<void> }
+
+export async function createFolder(): Promise<Folder> {
+  workDir ??= openWorkDir()
+  const folder = path.join(workDir, randomUUID())
+  await mkdir(folder)
+  let room: Room | undefined
+  const drop = () => room && rooms.delete(room)
+  return {
+    path: folder,
+    /** Makes this copy the only file in the folder, and gives its name. A new name for each, because programs remember a file by it. */
+    keepCopy: async (doc) => {
+      const name = `${randomUUID()}${path.extname(doc.file)}`
+      const target = path.join(folder, name)
+      const next = await writeInRoom(target, doc.bytes, () => copyFile(doc.file, target))
+      drop()
+      room = next
+      await keepOnly(folder, name)
+      return name
+    },
+    remove: async () => {
+      drop()
+      await rm(folder, { recursive: true, force: true })
+    },
+  }
+}
+
+/** Deletes every other file in the folder. */
+export async function keepOnly(folder: string, name: string) {
+  const others = (await readdir(folder)).filter((other) => other !== name)
+  await Promise.all(others.map((other) => rm(path.join(folder, other), { recursive: true, force: true })))
+}
+
 export const summary = ({ id, name, bytes }: StoredDoc): Doc => ({ id, name, bytes })
 
 export const addUpload = (name: string, bytes: number, data: AsyncIterable<Uint8Array>) => createDoc(name, { bytes }, (file) => writeFile(file, data))

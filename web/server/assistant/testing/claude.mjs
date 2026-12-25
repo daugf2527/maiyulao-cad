@@ -1,0 +1,106 @@
+#!/usr/bin/env node
+// Stands in for Claude Code in the tests, so they need no plan and no network. It prints the same kinds of lines as
+// Claude Code 2.1.357, and really uses the tools. The question says how to behave.
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { text } from 'node:stream/consumers'
+
+const args = process.argv.slice(2)
+const after = (name) => args[args.indexOf(name) + 1]
+const log = (entry) => appendFileSync(process.env.STAND_IN_LOG, `${JSON.stringify(entry)}\n`)
+const say = (line) => process.stdout.write(`${JSON.stringify(line)}\n`)
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+if (args[0] === 'auth') {
+  console.log(JSON.stringify({ loggedIn: process.env.STAND_IN_SIGNED_OUT !== '1' }))
+  process.exit(0)
+}
+if (args[0] === 'purge') {
+  log({ purge: args.at(-1) })
+  process.exit(0)
+}
+
+if (args.includes('--input-format')) {
+  process.stdin.once('data', (data) => {
+    const { request_id, request } = JSON.parse(data)
+    const efforts = ['low', 'high']
+    const models = [
+      { value: 'default', resolvedModel: 'claude-opus-5-6', displayName: 'Default (recommended)', supportsEffort: true, supportedEffortLevels: efforts },
+      { value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus 5.6', supportsEffort: true, supportedEffortLevels: efforts },
+      { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6', displayName: 'Sonnet 5.6', supportsEffort: true, supportedEffortLevels: efforts },
+      { value: 'claude-haiku-4-5', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku 4.5', overflow: true },
+    ]
+    log({ listed: request.subtype })
+    say({ type: 'control_response', response: { subtype: 'success', request_id, response: process.env.STAND_IN_NO_MODELS === '1' ? {} : { models } } })
+  })
+  // The real one waits for a question now.
+  await new Promise(() => setInterval(() => {}, 1000))
+}
+
+const question = await text(process.stdin)
+const resumed = args.includes('--resume')
+const id = resumed ? after('--resume') : after('--session-id')
+const sessions = `${process.env.STAND_IN_LOG}.sessions`
+const known = existsSync(sessions) ? readFileSync(sessions, 'utf8').split('\n') : []
+log({ args, question, cwd: process.cwd(), pid: process.pid, env: Object.keys(process.env), attachments: process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS })
+
+const fail = (result, more = {}) => {
+  say({ type: 'result', subtype: 'success', is_error: true, result, session_id: id, ...more })
+  process.exit(1)
+}
+if (resumed && !known.includes(id)) fail(undefined, { errors: [`No conversation found with session ID: ${id}`], startup_failure_reason: 'resume_target_not_found' })
+
+const { url, headers } = JSON.parse(readFileSync(after('--mcp-config'), 'utf8')).mcpServers.drawing
+let count = 0
+const tools = async (method, params) => {
+  const body = JSON.stringify({ jsonrpc: '2.0', id: ++count, method, params })
+  return (await (await fetch(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body })).json()).result
+}
+await tools('initialize', { protocolVersion: '2025-06-18' })
+const names = (await tools('tools/list')).tools.map(({ name }) => `mcp__drawing__${name}`)
+say({ type: 'system', subtype: 'init', session_id: id, tools: [...names, ...(after('--tools') ? [after('--tools')] : []), ...(question.includes('UNSEALED') ? ['Bash'] : [])] })
+
+const synthetic = (words, error) => say({ type: 'assistant', error, message: { id: 'x', model: '<synthetic>', content: [{ type: 'text', text: words }] } })
+if (question.includes('SIGNED OUT')) {
+  synthetic('Not logged in', 'authentication_failed')
+  fail('Not logged in · Please run /login')
+}
+if (question.includes('LIMIT')) {
+  say({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1_800_000_000 } })
+  synthetic('You have hit your limit', 'rate_limit')
+  fail('You have hit your limit')
+}
+if (question.includes('OLD PROGRAM')) {
+  process.stderr.write("error: unknown option '--strict-mcp-config'\n")
+  process.exit(1)
+}
+
+let messages = 0
+const start = () => say({ type: 'stream_event', event: { type: 'message_start', message: { id: `m${++messages}` } } })
+const write = async (words, whole = words) => {
+  say({ type: 'stream_event', event: { type: 'content_block_start' } })
+  for (const piece of words.match(/.{1,4}/gs) ?? []) {
+    say({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: piece } } })
+    await wait(2)
+  }
+  say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'text', text: whole }] } })
+}
+
+start()
+if (question.includes('FOREVER')) for (;;) await write('and on ')
+await write('Let me see.')
+// Some programs take this character for the end of a line.
+if (question.includes('ODD')) await write('one\u2028two')
+if (question.includes('SEARCH') && after('--tools') === 'WebSearch') {
+  say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', id: 'web', name: 'WebSearch', input: { query: 'usual door width' } }] } })
+  say({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'web', content: 'Links' }] } })
+}
+for (const [, name, code] of question.matchAll(/USE (look|ask)(?: `(.*?)`)?/gs)) {
+  say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', name: `mcp__drawing__${name}`, input: {} }] } })
+  const result = await tools('tools/call', { name, arguments: code ? { code, ...(code.includes('TITLE') && { kind: 'count', title: ' Count\nthe doors ' }) } : {} })
+  log({ tool: name, result })
+  start()
+}
+// The second half comes only with the whole message, as from a service that sends no pieces.
+await write('There are ', 'There are 12 doors.')
+writeFileSync(sessions, [...known, id].join('\n'))
+say({ type: 'result', subtype: 'success', is_error: false, result: 'There are 12 doors.', session_id: id })

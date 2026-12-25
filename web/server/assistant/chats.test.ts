@@ -1,0 +1,307 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { after, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import type { AiStatus, ChatEvent } from '../../shared/chat.ts'
+import type { Json } from '../cli/run.ts'
+
+const temp = mkdtempSync(path.join(tmpdir(), 'chat-test-'))
+const LOG = path.join(temp, 'log')
+const standIn = (name: string) => fileURLToPath(new URL(`testing/${name}.mjs`, import.meta.url))
+Object.assign(process.env, {
+  STAND_IN_LOG: LOG, MAIYULAO_CLAUDE_BIN: standIn('claude'), MAIYULAO_CAD_BIN: standIn('cad'), CLAUDE_CONFIG_DIR: temp, ANTHROPIC_API_KEY: 'stray',
+})
+// Read only now, because they look at the names above when they start.
+const { app } = await import('../app.ts')
+const { stopChats } = await import('./chats.ts')
+const { cleanUp, addUpload, getDoc } = await import('../documents/store.ts')
+
+after(() => {
+  stopChats()
+  cleanUp()
+  rmSync(temp, { recursive: true, force: true })
+})
+
+const headers = { host: 'localhost:5173', 'x-maiyulao-client': 'web', 'sec-fetch-site': 'same-origin' }
+const from = { incoming: { socket: { remoteAddress: '127.0.0.1' } } }
+const request = (url: string, init: RequestInit = {}) => app.request(`http://localhost:5173/api${url}`, { headers, ...init }, from)
+const openPlan = async () => (await addUpload('plan.dxf', 4, (async function* () { yield Buffer.from('0\nEO') })())).id
+const send = (id: string, chat: string, question: string, more: Json = {}) =>
+  request(`/docs/${id}/ask`, { method: 'POST', body: JSON.stringify({ chat, question, layout: 'Model', selected: [], ...more }) })
+const eventsOf = (text: string) => text.trim().split('\n').map((line) => JSON.parse(line) as ChatEvent)
+const ask = async (...args: Parameters<typeof send>) => eventsOf(await (await send(...args)).text())
+const textOf = (events: ChatEvent[]) => events.map((event) => (event.type === 'text' ? event.text : '')).join('')
+const problemOf = (events: ChatEvent[]) => {
+  const last = events.at(-1)
+  return last?.type === 'end' ? last.problem : assert.fail('no end')
+}
+const logged = () => readFileSync(LOG, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Json)
+const starts = () => logged().filter((entry) => entry.args) as { args: string[]; question: string; cwd: string; pid: number; env: string[]; attachments: string }[]
+const results = () => logged().filter((entry) => entry.tool).map(({ result }) => result as { content: { text: string }[]; isError?: boolean })
+const isRunning = (pid: number) => {
+  try {
+    return process.kill(pid, 0)
+  } catch {
+    return false
+  }
+}
+const until = async (check: () => boolean) => {
+  for (let i = 0; i < 100 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.ok(check())
+}
+
+test('an answer comes in pieces, in order, and nothing comes twice', async () => {
+  const events = await ask(await openPlan(), randomUUID(), 'How many doors? USE look USE ask `TITLE` USE ask `WRONG`')
+  assert.equal(textOf(events), 'Let me see.\n\nThere are 12 doors.')
+  assert.deepEqual(events.filter(({ type }) => type !== 'text'), [
+    { type: 'step', step: { id: 1, tool: 'look' } }, { type: 'step-end', id: 1, failed: false },
+    { type: 'step', step: { id: 2, tool: 'ask', kind: 'count', title: 'Count the doors' } }, { type: 'step-end', id: 2, failed: false },
+    { type: 'step', step: { id: 3, tool: 'ask' } }, { type: 'step-end', id: 3, failed: true },
+    { type: 'end' },
+  ])
+  // The words before a tool are shown before it.
+  assert.equal(events[0]?.type, 'text')
+  assert.ok(events.length <= 11, `${events.length} pieces is too many for the page`)
+})
+
+test('Claude Code starts sealed, and the question and the key are not in its arguments', async () => {
+  await ask(await openPlan(), randomUUID(), '/etc/passwd SECRET WORDS')
+  const { args, question, env, attachments } = starts().at(-1)!
+  const after = (name: string) => args[args.indexOf(name) + 1]
+  assert.equal(after('--tools'), '')
+  assert.equal(after('--setting-sources'), '')
+  assert.equal(after('--permission-mode'), 'dontAsk')
+  assert.equal(after('--allowedTools'), 'mcp__drawing__look,mcp__drawing__ask')
+  for (const flag of ['--strict-mcp-config', '--disable-slash-commands', '--no-chrome']) assert.ok(args.includes(flag), flag)
+  assert.equal(attachments, '1')
+  assert.ok(!env.includes('ANTHROPIC_API_KEY'))
+  assert.ok(!args.join(' ').includes('SECRET WORDS') && !args.join(' ').includes('Bearer'))
+  assert.ok(!question.startsWith('/'))
+})
+
+test('nothing goes on when Claude Code has a tool that it must not have', async () => {
+  const events = await ask(await openPlan(), randomUUID(), 'UNSEALED')
+  assert.equal(problemOf(events)?.code, 'AI_NOT_SEALED')
+  assert.equal(textOf(events), '')
+  await until(() => !isRunning(starts().at(-1)!.pid))
+})
+
+test('the models come from Claude Code, and the person chooses the model and the effort', async () => {
+  const status = async () => (await (await request('/assistant')).json()) as AiStatus
+  const efforts = ['low', 'high']
+  assert.deepEqual(await status(), {
+    state: 'ready', model: 'sonnet', models: [
+      { id: 'opus', name: 'Opus 5.6', efforts, isOlder: false },
+      { id: 'sonnet', name: 'Sonnet 5.6', efforts, isOlder: false },
+      { id: 'claude-haiku-4-5', name: 'Haiku 4.5', efforts: [], isOlder: true },
+    ],
+  })
+  process.env.STAND_IN_NO_MODELS = '1'
+  assert.deepEqual(await status(), { state: 'ready' }, 'an older Claude Code has no list')
+  delete process.env.STAND_IN_NO_MODELS
+
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const chosen = () => {
+    const { args } = starts().at(-1)!
+    return ['--model', '--effort'].map((name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null))
+  }
+  await ask(doc, chat, 'Hello')
+  assert.deepEqual(chosen(), ['sonnet', null])
+  await ask(doc, chat, 'Hello', { model: 'opus', effort: 'high' })
+  assert.deepEqual(chosen(), ['opus', 'high'])
+  assert.ok(starts().at(-1)!.args.includes('--resume'), 'the chat goes on with another model')
+})
+
+test('web search is only there when the person turned it on', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const allowed = () => {
+    const { args, question } = starts().at(-1)!
+    return [args[args.indexOf('--tools') + 1], args[args.indexOf('--allowedTools') + 1]!.includes('WebSearch'), /search is off/.test(question)]
+  }
+  const off = await ask(doc, chat, 'SEARCH')
+  assert.deepEqual(allowed(), ['', false, true])
+  assert.ok(!off.some(({ type }) => type === 'step'))
+  await ask(doc, chat, 'SEARCH', { search: 'yes' })
+  assert.deepEqual(allowed(), ['', false, true])
+  const on = await ask(doc, chat, 'SEARCH USE look', { search: true })
+  assert.deepEqual(allowed(), ['WebSearch', true, false])
+  assert.deepEqual(on.filter(({ type }) => type.startsWith('step')), [
+    { type: 'step', step: { id: 1, tool: 'search', title: 'usual door width' } }, { type: 'step-end', id: 1, failed: false },
+    { type: 'step', step: { id: 2, tool: 'look' } }, { type: 'step-end', id: 2, failed: false },
+  ])
+})
+
+test('look gives the real numbers, and ask says what is wrong with a script', async () => {
+  await ask(await openPlan(), randomUUID(), 'USE look USE ask `WRITE` USE ask `return 2` USE ask `LONG` USE ask `WRONG` USE ask `CRASH` USE ask `return 3`')
+  const [look, first, second, long, wrong, crash, again] = results().slice(-7)
+  const seen = JSON.parse(look!.content[0]!.text) as Json
+  assert.deepEqual(
+    [seen.file, seen.sheet, seen.otherSheets, seen.unit, seen.objects, seen.blocks],
+    ['plan.dxf', 'Model', ['A1'], 'Millimeters', 3, [{ name: 'DOOR', count: 12, layers: ['door'] }]],
+  )
+  const files = (result = first) => (JSON.parse(result!.content[0]!.text) as { files: string[] }).files
+  assert.equal(files().length, 2)
+  assert.equal(files(second).length, 1, 'a file that a script wrote must go')
+  assert.ok(long!.isError && /too long/.test(long!.content[0]!.text))
+  assert.deepEqual(wrong, { content: [{ type: 'text', text: 'x is not defined\n1 | x' }], isError: true })
+  assert.ok(crash!.isError)
+  assert.equal(files(again).length, 1, 'the CAD program starts again after a crash')
+})
+
+test('the next question goes on with the chat, and uses the new version after an edit', async () => {
+  const [one, two, chat] = [await openPlan(), await openPlan(), randomUUID()]
+  const copyNow = () => (JSON.parse(results().at(-1)!.content[0]!.text) as { files: string[] }).files
+  await ask(one, chat, 'USE ask `1`')
+  const [first] = copyNow()
+  await ask(one, chat, 'USE ask `2`')
+  assert.deepEqual(copyNow(), [first])
+  await ask(two, chat, 'USE ask `3`')
+  assert.equal(copyNow().length, 1)
+  assert.notEqual(copyNow()[0], first)
+
+  const [a, b, c] = starts().slice(-3)
+  const session = a!.args[a!.args.indexOf('--session-id') + 1]
+  for (const { args, cwd } of [b!, c!]) {
+    assert.equal(args[args.indexOf('--resume') + 1], session)
+    assert.equal(cwd, a!.cwd)
+  }
+  assert.ok(!/changed/.test(b!.question))
+  assert.match(c!.question, /changed/)
+})
+
+test('Stop ends the program, and the chat can go on', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const answer = await send(doc, chat, 'FOREVER')
+  const reader = answer.body!.getReader()
+  await reader.read()
+  const { pid } = starts().at(-1)!
+  assert.ok(isRunning(pid))
+  await reader.cancel()
+  await until(() => !isRunning(pid))
+  assert.equal(problemOf(await ask(doc, chat, 'Hello')), undefined)
+  // Nobody knows how much of the stopped answer the AI remembers.
+  assert.match(starts().at(-1)!.question, /may have changed/)
+  await ask(doc, chat, 'Hello')
+  assert.ok(!/changed/.test(starts().at(-1)!.question))
+
+  // A question while an answer still comes takes its place.
+  const old = send(doc, chat, 'FOREVER')
+  const oldText = (async () => (await old).text())()
+  await until(() => starts().at(-1)!.question.includes('FOREVER'))
+  assert.equal(problemOf(await ask(doc, chat, 'Hello again')), undefined)
+  assert.equal(problemOf(eventsOf(await oldText)), undefined)
+})
+
+test('a script that still runs at Stop does not touch the next version', async () => {
+  const [one, two, chat] = [await openPlan(), await openPlan(), randomUUID()]
+  const answer = await send(one, chat, 'USE ask `SLOW`')
+  const reader = answer.body!.getReader()
+  while (!new TextDecoder().decode((await reader.read()).value).includes('"step"'));
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  await reader.cancel()
+  await ask(two, chat, 'Hello')
+  await new Promise((resolve) => setTimeout(resolve, 700))
+  await ask(two, chat, 'USE ask `1`')
+  assert.equal((JSON.parse(results().at(-1)!.content[0]!.text) as { files: string[] }).files.length, 1)
+})
+
+test('a strange character in a drawing text is no end of a line', async () => {
+  const events = await ask(await openPlan(), randomUUID(), 'ODD USE ask `ODD`')
+  assert.equal(problemOf(events), undefined)
+  assert.match(textOf(events), /one\u2028two/)
+  assert.match(results().at(-1)!.content[0]!.text, /one\u2028two/)
+})
+
+test('the AI does not hear where the files are on this computer', async () => {
+  await ask(await openPlan(), randomUUID(), 'USE ask `1` USE ask `WHERE`')
+  const [fine, wrong] = results().slice(-2).map(({ content }) => content[0]!.text)
+  assert.ok(!fine!.includes(tmpdir()), fine)
+  assert.match(wrong!, /^No such file: \.\S*\/other\.dwg$/)
+})
+
+test('a chat that ends before its question arrives opens nothing', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const workDir = path.dirname(getDoc(doc).dir)
+  const before = [readdirSync(workDir).length, starts().length]
+  await request(`/chats/${chat}`, { method: 'DELETE' })
+  assert.equal(problemOf(await ask(doc, chat, 'Hello'))?.code, 'AI_CHAT_LOST')
+  const other = randomUUID()
+  const both = [ask(doc, other, 'Hello'), request(`/chats/${other}`, { method: 'DELETE' })]
+  await Promise.all(both)
+  const third = randomUUID()
+  await (await send(doc, third, 'Hello')).body!.cancel()
+  await request(`/chats/${third}`, { method: 'DELETE' })
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.deepEqual([readdirSync(workDir).length, starts().length], before)
+})
+
+test('the oldest of too many chats says that it is gone', async () => {
+  const [doc, oldest] = [await openPlan(), randomUUID()]
+  await ask(doc, oldest, 'Hello')
+  for (let i = 0; i < 13; i++) await ask(doc, randomUUID(), 'Hello')
+  assert.equal(problemOf(await ask(doc, oldest, 'Go on'))?.code, 'AI_CHAT_LOST')
+  assert.equal(problemOf(await ask(doc, oldest, 'Go on')), undefined)
+})
+
+test('every problem has its own code', async () => {
+  const doc = await openPlan()
+  const codeOf = async (question: string, chat = randomUUID()) => problemOf(await ask(doc, chat, question))
+  assert.equal((await codeOf('SIGNED OUT'))?.code, 'AI_SIGNED_OUT')
+  assert.deepEqual(await codeOf('LIMIT'), { code: 'AI_LIMIT', message: 'The limit of the plan is reached.', resetsAt: 1_800_000_000_000 })
+  assert.equal((await codeOf('OLD PROGRAM'))?.code, 'AI_TOO_OLD')
+
+  const chat = randomUUID()
+  await ask(doc, chat, 'Hello')
+  rmSync(`${LOG}.sessions`)
+  assert.equal((await codeOf('Go on', chat))?.code, 'AI_CHAT_LOST')
+  assert.equal(await codeOf('Hello', chat), undefined, 'after that the chat starts new')
+
+  process.env.MAIYULAO_CLAUDE_BIN = path.join(temp, 'nothing')
+  assert.equal((await codeOf('Hello'))?.code, 'AI_MISSING')
+  assert.deepEqual(await (await request('/assistant')).json(), { state: 'missing' } satisfies AiStatus)
+  process.env.MAIYULAO_CLAUDE_BIN = standIn('claude')
+  process.env.STAND_IN_SIGNED_OUT = '1'
+  assert.deepEqual(await (await request('/assistant')).json(), { state: 'signed-out' } satisfies AiStatus)
+  delete process.env.STAND_IN_SIGNED_OUT
+  assert.equal(((await (await request('/assistant')).json()) as AiStatus).state, 'ready')
+})
+
+test('an old CAD program is found out before anything goes to the AI', async () => {
+  process.env.STAND_IN_OLD_CAD = '1'
+  const before = starts().length
+  assert.equal(problemOf(await ask(await openPlan(), randomUUID(), 'Hello'))?.code, 'CLI_TOO_OLD')
+  delete process.env.STAND_IN_OLD_CAD
+  assert.equal(starts().length, before)
+})
+
+test('a chat that ends leaves nothing behind', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  await ask(doc, chat, 'USE ask `1`')
+  const pid = Number(logged().filter(({ cad }) => cad).at(-1)!.cad)
+  const { cwd } = starts().at(-1)!
+  const workDir = path.dirname(getDoc(doc).dir)
+  const before = readdirSync(workDir).length
+  assert.ok(isRunning(pid) && existsSync(cwd))
+
+  await request(`/chats/${chat}/rest`, { method: 'POST' })
+  await until(() => !isRunning(pid))
+  assert.ok(existsSync(cwd), 'a chat that rests can go on')
+
+  await request(`/chats/${chat}`, { method: 'DELETE' })
+  assert.ok(!existsSync(cwd))
+  assert.equal(readdirSync(workDir).length, before - 2)
+  await until(() => logged().some(({ purge }) => purge === cwd))
+})
+
+test('a request that makes no sense never starts anything', async () => {
+  const [doc, before] = [await openPlan(), starts().length]
+  const codeOf = async (more: Json) => ((await (await send(doc, randomUUID(), 'Hello', more)).json()) as { code: string }).code
+  for (const more of [{ chat: '../x' }, { chat: 5 }, { question: ' ' }, { question: null }, { selected: 'A' }, { model: '--tools' }, { model: 'a b' }, { effort: 5 }]) assert.equal(await codeOf(more), 'BAD_REQUEST', JSON.stringify(more))
+  assert.equal(await codeOf({ layout: '' }), 'BAD_NAME')
+  assert.equal(await codeOf({ question: 'x'.repeat(8001) }), 'REQUEST_TOO_BIG')
+  assert.equal((await request(`/docs/${doc}/ask`, { method: 'POST', headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status, 403)
+  assert.equal(starts().length, before)
+})

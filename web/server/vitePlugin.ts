@@ -1,10 +1,16 @@
 import { getRequestListener } from '@hono/node-server'
 import type { Plugin } from 'vite'
 import { app } from './app.ts'
-import { cleanUp } from './documents/store.ts'
+import { stopChats } from './assistant/chats.ts'
+import { cleanUp as deleteDrawings } from './documents/store.ts'
 
 /** Ctrl+C, a program that stops this one, and a closed terminal window. Without these, the copies of drawings would stay. */
 const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
+
+function cleanUp() {
+  stopChats()
+  deleteDrawings()
+}
 
 /** Runs the CAD helper inside the page's own dev server, so there is only one program and one port to start. */
 export function cadHelper(): Plugin {
