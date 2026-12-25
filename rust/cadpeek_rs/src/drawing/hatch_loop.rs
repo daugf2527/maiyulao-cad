@@ -1,9 +1,11 @@
 //! Rebuild only proven partial HATCH translations. Preserve path encoding,
 //! order, support references, valid seeds and pattern origin.
 mod circles;
+mod clipped;
 mod identity;
 pub(super) mod lines;
 mod mixed;
+mod polyline;
 
 mod arc_reconnect;
 mod reconnect;

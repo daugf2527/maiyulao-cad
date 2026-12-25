@@ -938,7 +938,7 @@ fn resolve_source_doc(
         Some((c, v)) => {
             let fresh = crate::cache_version::FileVersion::read(source, Some(v))?;
             if !v.same_content(fresh) {
-                return Err(CadError::input_changed("drawing changed since open"));
+                return Err(CadError::input_changed("drawing changed since open, reopen before editing"));
             }
             Ok((c, fresh))
         }

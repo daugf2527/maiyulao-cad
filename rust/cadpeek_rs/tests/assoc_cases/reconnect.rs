@@ -262,3 +262,89 @@ fn closed_world_checks_the_whole_changed_chain_when_adjacent_edges_are_short() {
         assert_eq!(input.get_entity(h), restored.get_entity(h));
     }
 }
+
+#[test]
+fn reconnect_one_of_two_rings_preserves_the_other_and_refuses_crossings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut d, ids, hatch) = linked(&[(0., 0.), (100., 0.), (100., 50.), (0., 50.)], false);
+    let mut inner = BoundaryPath::new();
+    let pts = [(20., 10.), (20., 15.), (30., 15.), (30., 10.)];
+    for (&(x, y), &(u, v)) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+        let mut line = Line::from_coords(x, y, 0., u, v, 0.);
+        line.common.reactors.push(hatch);
+        inner
+            .boundary_handles
+            .push(d.add_entity(EntityType::Line(line)).unwrap());
+        inner.add_edge(BoundaryEdge::Line(LineEdge {
+            start: Vector2::new(x, y),
+            end: Vector2::new(u, v),
+        }));
+    }
+    let Some(EntityType::Hatch(fill)) = d.get_entity_mut(hatch) else {
+        panic!()
+    };
+    fill.paths.push(inner.clone());
+    let src = dir.path().join("in.dwg");
+    let out = dir.path().join("out.dwg");
+    let bad = dir.path().join("bad.dwg");
+    DwgWriter::write_to_file(&src, &d).unwrap();
+    edit(&src, &out, request(ids[0], [0., 5.])).unwrap();
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let Some(EntityType::Hatch(fill)) = saved.get_entity(hatch) else {
+        panic!()
+    };
+    assert_eq!(fill.paths[1], inner);
+    assert!(edit(&src, &bad, request(ids[0], [0., 12.])).is_err());
+    assert!(!bad.exists());
+    let Some(EntityType::Hatch(fill)) = d.get_entity_mut(hatch) else {
+        panic!()
+    };
+    fill.paths[1].boundary_handles.push(ids[0]);
+    let duplicate = dir.path().join("duplicate.dwg");
+    DwgWriter::write_to_file(&duplicate, &d).unwrap();
+    assert!(edit(&duplicate, &bad, request(ids[0], [0., 5.]))
+        .unwrap_err()
+        .contains("multiple HATCH paths"));
+    assert!(!bad.exists());
+}
+
+#[test]
+fn picked_line_extends_only_the_short_neighbour_and_keeps_the_other_overhang() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, ids, hatch) = linked(&[(0., 0.), (100., 0.), (100., 50.), (0., 50.)], true);
+    let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(hatch) else {
+        panic!()
+    };
+    fill.paths[0].flags.set_derived(true);
+    let Some(EntityType::Line(bottom)) = doc.get_entity_mut(ids[0]) else {
+        panic!()
+    };
+    bottom.start.x = 150.;
+    let Some(EntityType::Line(top)) = doc.get_entity_mut(ids[2]) else {
+        panic!()
+    };
+    top.end.x = 110.;
+    let src = dir.path().join("picked.dwg");
+    let out = dir.path().join("out.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    edit(&src, &out, request(ids[1], [20., -5.])).unwrap();
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let line = |i: usize| {
+        let Some(EntityType::Line(line)) = saved.get_entity(ids[i]) else {
+            panic!()
+        };
+        (line.start, line.end)
+    };
+    assert_eq!(line(0), (Vector3::new(150., 0., 0.), Vector3::ZERO));
+    assert_eq!(
+        line(1),
+        (Vector3::new(120., 50., 0.), Vector3::new(120., 0., 0.))
+    );
+    assert_eq!(
+        line(2),
+        (Vector3::new(0., 50., 0.), Vector3::new(120., 50., 0.))
+    );
+    let bad = dir.path().join("bad.dwg");
+    assert!(edit(&src, &bad, request(ids[1], [-120., 0.])).is_err());
+    assert!(!bad.exists());
+}

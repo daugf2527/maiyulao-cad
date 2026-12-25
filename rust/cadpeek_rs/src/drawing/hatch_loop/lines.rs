@@ -159,7 +159,7 @@ fn write_vertices(path: &mut BoundaryPath, next: &[P]) -> Result<(), CadError> {
     Ok(())
 }
 
-fn nested(a: &Polygon, b: &Polygon) -> Result<(bool, bool), CadError> {
+pub(super) fn nested(a: &Polygon, b: &Polygon) -> Result<(bool, bool), CadError> {
     if a.exterior().intersects(b.exterior()) {
         return Err(invalid("intersecting hatch loops"));
     }
@@ -174,26 +174,53 @@ pub(super) fn update(
     seeds: &[Vector2],
 ) -> Result<(), CadError> {
     let require_pick = paths.len() == 1;
-    let mut rings = Vec::new();
+    let mut rings: Vec<(Polygon, Polygon, bool)> = Vec::new();
     for path in paths {
         let v = vertices(path)?;
-        let before = polygon(&v)?;
-        let after = if path
+        let stored = polygon(&v)?;
+        let open = path.boundary_handles.iter().any(
+            |&h| matches!(original.get_entity(h), Some(EntityType::LwPolyline(p)) if !p.is_closed),
+        );
+        let (before, after) = if open {
+            super::validate_path(path)?;
+            let (old, next) = super::polyline::resolve(original, doc, path, &v)?;
+            let before = polygon(&old)?;
+            let after = polygon(&next)?;
+            validate_seeds(Some(&stored), &before, seeds, require_pick)?;
+            if path
+                .boundary_handles
+                .iter()
+                .any(|h| batch.modified.contains(h))
+            {
+                write_vertices(path, &next)?;
+            }
+            (before, after)
+        } else if path
             .boundary_handles
             .iter()
             .any(|h| batch.modified.contains(h))
         {
-            polygon(&translated_or_clipped(original, doc, batch, path, &v)?)?
+            (
+                stored,
+                polygon(&translated_or_clipped(original, doc, batch, path, &v)?)?,
+            )
         } else {
-            before.clone()
+            (stored.clone(), stored)
         };
-        for (old, new) in &rings {
+        for (old, new, other_open) in &rings {
+            if open
+                && *other_open
+                && before.relate(old).is_touches()
+                && before.relate(old) == after.relate(new)
+            {
+                continue;
+            }
             if nested(&before, old)? != nested(&after, new)? {
                 return Err(invalid("hatch loop containment changed"));
             }
         }
         validate_seeds(Some(&before), &after, seeds, require_pick)?;
-        rings.push((before, after));
+        rings.push((before, after, open));
     }
     Ok(())
 }

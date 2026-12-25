@@ -33,7 +33,7 @@ pub(super) fn adjacent(x: Point, y: Point) -> bool {
     let near = |a: f64, b: f64| (a.next_down()..=a.next_up()).contains(&b);
     x.is_finite() && y.is_finite() && near(x.x, y.x) && near(x.y, y.y)
 }
-fn edge(a: Point, b: Point) -> [[u64; 2]; 2] {
+pub(super) fn edge(a: Point, b: Point) -> [[u64; 2]; 2] {
     let key = |v: f64| if v == 0. { 0 } else { v.to_bits() };
     let mut k = [[key(a.x), key(a.y)], [key(b.x), key(b.y)]];
     k.sort_unstable();

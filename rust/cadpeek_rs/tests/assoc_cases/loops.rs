@@ -410,3 +410,55 @@ fn stale_equal_area_support_blocks_partial_and_whole_moves() {
         assert!(!out.exists());
     }
 }
+
+#[test]
+fn open_polyline_retraces_drive_two_picked_regions_across_a_shared_edge() {
+    use acadrust::{entities::hatch::PolylineEdge, LwPolyline};
+    let mut doc = CadDocument::new();
+    let mut add = |points: &[(f64, f64)]| {
+        let p = LwPolyline::from_points(points.iter().map(|&(x, y)| Vector2::new(x, y)).collect());
+        doc.add_entity(EntityType::LwPolyline(p)).unwrap()
+    };
+    let rim = add(&[(0., 10.), (10., 10.), (10., 0.), (0., 0.)]);
+    let left = add(&[(0., 10.), (0., 0.), (0., 0.), (0., 10.)]);
+    let middle = add(&[(-5., 5.), (15., 5.)]);
+    let paths = [(0., 5.), (5., 10.)].map(|(y, z)| {
+        let mut p = BoundaryPath::external();
+        p.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            vec![
+                Vector2::new(0., y),
+                Vector2::new(10., y),
+                Vector2::new(10., z),
+                Vector2::new(0., z),
+            ],
+            true,
+        )));
+        p.boundary_handles = vec![middle, left, rim];
+        p
+    });
+    let id = link(
+        &mut doc,
+        paths.to_vec(),
+        vec![Vector2::new(3., 2.), Vector2::new(3., 8.)],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source.dwg");
+    let out = dir.path().join("out.dwg");
+    let bad = dir.path().join("bad.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let shift = |dy| json!([{"op":"move","etype":"LWPOLYLINE","handle_hex":format!("{:X}",middle.value()),"delta":[1.,dy]}]);
+    edit(&src, &out, shift(1.)).unwrap();
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let Some(EntityType::Hatch(fill)) = saved.get_entity(id) else {
+        panic!()
+    };
+    for (p, i) in fill.paths.iter().zip([2, 0]) {
+        assert_eq!(p.boundary_handles, [middle, left, rim]);
+        let [BoundaryEdge::Polyline(edge)] = p.edges.as_slice() else {
+            panic!()
+        };
+        assert_eq!(edge.vertices[i].y, 6.);
+    }
+    assert!(edit(&src, &bad, shift(4.)).is_err());
+    assert!(!bad.exists());
+}

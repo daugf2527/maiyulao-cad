@@ -140,9 +140,16 @@ pub(in crate::drawing) fn verify_reconnected(
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(invalid("missing HATCH"));
     };
-    if fill.paths.first().is_some_and(mixed) {
+    if fill.paths.len() == 1 && fill.paths.first().is_some_and(mixed) {
         super::arc_reconnect::verify(doc, id, target)
     } else {
+        if let [path] = fill.paths.as_slice() {
+            let edges = segments(path)?;
+            if ordered(doc, path, &edges, None).is_err() {
+                super::clipped::resolve(doc, path, &edges, target)?;
+                return Ok(());
+            }
+        }
         super::repartition::verify_line_paths(doc, id, target).map(|_| ())
     }
 }
@@ -156,15 +163,32 @@ pub(in crate::drawing) fn reconnect(
     let Some(EntityType::Hatch(fill)) = doc.get_entity(id) else {
         return Err(invalid("missing HATCH"));
     };
-    let [path] = fill.paths.as_slice() else {
-        return Err(invalid("reconnect requires a single HATCH loop"));
-    };
+    let mut owners = fill
+        .paths
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.boundary_handles.contains(&target));
+    let (index, path) = owners
+        .next()
+        .ok_or_else(|| invalid("missing HATCH support"))?;
+    if owners.next().is_some() {
+        return Err(invalid("reconnect target drives multiple HATCH paths"));
+    }
     validate_path(path)?;
     if mixed(path) {
+        if fill.paths.len() != 1 {
+            return Err(invalid("mixed reconnect requires one HATCH loop"));
+        }
         return super::arc_reconnect::reconnect(doc, id, target, delta);
     }
     let mut edges = segments(path)?;
-    let handles = ordered(doc, path, &edges, None)?;
+    let (handles, clipped) = match ordered(doc, path, &edges, None) {
+        Ok(handles) => (handles, false),
+        Err(_) if fill.paths.len() == 1 && path.flags.is_derived() && path.is_polyline() => {
+            (super::clipped::resolve(doc, path, &edges, target)?, true)
+        }
+        Err(e) => return Err(e),
+    };
     let i = handles
         .iter()
         .position(|&h| h == target)
@@ -185,16 +209,42 @@ pub(in crate::drawing) fn reconnect(
     let mut changes = Vec::new();
     for (j, previous) in indices.into_iter().zip(original) {
         let h = handles[j];
-        changes.push((
-            h,
-            SupportChange::Straight(oriented(doc, h, previous, edges[j])?),
-        ));
+        let line = if clipped && h != target {
+            let source = super::identity::support(doc, h)?;
+            let Some(line) = super::clipped::neighbour(source, previous, edges[j])? else {
+                continue;
+            };
+            line
+        } else {
+            oriented(doc, h, previous, edges[j])?
+        };
+        changes.push((h, SupportChange::Straight(line)));
     }
-    validate_region(&before, &region(&edges, edges[i])?, &fill.seed_points)?;
+    let after = region(&edges, edges[i])?;
+    validate_region(&before, &after, &fill.seed_points)?;
+    for (other, sibling) in fill.paths.iter().enumerate() {
+        if other == index {
+            continue;
+        }
+        validate_path(sibling)?;
+        if changes
+            .iter()
+            .any(|(h, _)| sibling.boundary_handles.contains(h))
+        {
+            return Err(invalid("changed neighbour drives another HATCH path"));
+        }
+        let ring = segments(sibling)?;
+        ordered(doc, sibling, &ring, None)?;
+        let first = *ring.first().ok_or_else(|| invalid("empty sibling loop"))?;
+        let island = region(&ring, first)?;
+        if super::lines::nested(&before, &island)? != super::lines::nested(&after, &island)? {
+            return Err(invalid("reconnect changes HATCH nesting"));
+        }
+    }
     let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(id) else {
         return Err(CadError::runtime("lost HATCH"));
     };
-    write(&mut fill.paths[0], &edges);
+    write(&mut fill.paths[index], &edges);
     fill.common.raw_record = None;
     Ok(changes)
 }
