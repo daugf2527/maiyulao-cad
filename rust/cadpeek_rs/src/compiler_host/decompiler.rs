@@ -760,7 +760,10 @@ fn emit_referenced_blocks(
         ctx.block_map.insert(key, safe.clone());
         ctx.emitted_blocks.insert(safe.clone());
         if let Some(out) = code.as_deref_mut() {
-            let _ = writeln!(out, "d.block({}, (b) => {{\n{body}}});", js_str(&safe));
+            let bp = cad_kernel::block_base_point(doc, &br.name);
+            let (bx, by) = (fmt_num(bp.x), fmt_num(bp.y));
+            let base_opt = if bx == "0" && by == "0" { String::new() } else { format!(", {{ base_point: [{bx}, {by}] }}") };
+            let _ = writeln!(out, "d.block({}, (b) => {{\n{body}}}{base_opt});", js_str(&safe));
         }
     }
     blocks_json
