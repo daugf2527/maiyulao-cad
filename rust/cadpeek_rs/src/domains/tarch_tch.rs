@@ -2670,6 +2670,100 @@ fn decode_0c13_mtext(
     Some(dec)
 }
 
+fn estimate_drawingname_advance(text: &str, height: f64, width_factor: f64) -> f64 {
+    text.chars()
+        .map(|ch| {
+            let em = if ch.is_ascii() { 0.55 } else { 1.0 };
+            em * height * width_factor
+        })
+        .sum()
+}
+
+fn decode_0c13_drawingname(
+    dxf_name: &str,
+    raw: &[u8],
+    stream: (i64, i64),
+    ps: i64,
+    key: (u32, u8),
+) -> Option<TarchDecodedEntity> {
+    let stream_start = stream.0;
+    let anchor = read_text_pos_0c13(dxf_name, raw, stream_start, ps)?;
+    let mut head = TchBitReader::new(raw, stream_start);
+    if !skip_string(&mut head) {
+        return None;
+    }
+    let scale = read_streamed_double_0c13(&mut head, key).filter(|s| finite_pos(*s))?;
+    let mut r = skip_property_block(raw, stream_start, 0)?;
+    if !skip_string(&mut r) || !skip_string(&mut r) {
+        return None;
+    }
+    let title = normalize_tarch_label_text(&r.read_utf16_string_strict()?);
+    let title_trimmed = title.trim().to_string();
+    let scale_label = r
+        .read_utf16_string_strict()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let _rot_rel = read_streamed_double_0c13(&mut r, key);
+    let title_ht_paper = read_streamed_double_0c13(&mut r, key).filter(|h| finite_pos(*h))?;
+    let scale_ht_paper = read_streamed_double_0c13(&mut r, key).filter(|h| finite_pos(*h));
+    let wf = read_streamed_double_0c13(&mut r, key)
+        .filter(|w| finite_pos(*w))
+        .unwrap_or(1.0);
+    let title_ht = title_ht_paper * scale;
+    if !finite_pos(title_ht) || title_trimmed.is_empty() {
+        return None;
+    }
+    let scale_ht = scale_ht_paper
+        .map(|h| h * scale)
+        .filter(|h| finite_pos(*h))
+        .unwrap_or(title_ht);
+    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_0c13_drawingname");
+    dec.center = Some(anchor);
+    dec.height = Some(title_ht);
+    dec.label = Some(title_trimmed.clone());
+    if let Some(ref sl) = scale_label {
+        dec.properties
+            .insert("scale_label".to_string(), Some(sl.clone()));
+    }
+    let title_w = estimate_drawingname_advance(&title_trimmed, title_ht, wf);
+    let (title_cx, scale_lx) = if let Some(ref sl) = scale_label {
+        let gap = 0.5 * title_ht;
+        let scale_w = estimate_drawingname_advance(sl, scale_ht, wf);
+        let shift = 0.5 * (gap + scale_w);
+        let cx = anchor[0] - shift;
+        (cx, Some(cx + 0.5 * title_w + gap))
+    } else {
+        (anchor[0], None)
+    };
+    dec.extra_texts.push(crate::protocol::CustomTextSpan {
+        text: title_trimmed,
+        anchor: [title_cx, anchor[1]],
+        height: title_ht,
+        rotation_rad: 0.0,
+        align_x: 0.5,
+        align_y: 0.0,
+        wrap_width: None,
+        box_height: None,
+        line_step: None,
+        width_factor: Some(wf),
+    });
+    if let (Some(sl), Some(sx)) = (scale_label, scale_lx) {
+        dec.extra_texts.push(crate::protocol::CustomTextSpan {
+            text: sl,
+            anchor: [sx, anchor[1]],
+            height: scale_ht,
+            rotation_rad: 0.0,
+            align_x: 0.0,
+            align_y: 0.0,
+            wrap_width: None,
+            box_height: None,
+            line_step: None,
+            width_factor: Some(wf),
+        });
+    }
+    Some(dec)
+}
+
 fn decode_text_like_entity(
     dxf_name: &str,
     upper_name: &str,
@@ -2680,6 +2774,12 @@ fn decode_text_like_entity(
     if upper_name == "TCH_MTEXT" {
         if let Some(key) = resolve_0c13_key(raw, stream.0, ps) {
             if let Some(dec) = decode_0c13_mtext(dxf_name, raw, stream, ps, key) {
+                return Some(dec);
+            }
+        }
+    } else if upper_name == "TCH_DRAWINGNAME" {
+        if let Some(key) = resolve_0c13_key(raw, stream.0, ps) {
+            if let Some(dec) = decode_0c13_drawingname(dxf_name, raw, stream, ps, key) {
                 return Some(dec);
             }
         }
@@ -4361,5 +4461,70 @@ mod tests {
         let (zraw, zss, zend) = build("100", "0", "X", "4.5", "0", "0", "2.475");
         let k = resolve_0c13_key(&zraw, zss, 0).expect("key");
         assert!(decode_0c13_mtext("TCH_MTEXT", &zraw, (zss, zend), 0, k).is_none());
+    }
+
+    #[test]
+    fn decode_0c13_drawingname_centers_title_and_emits_scale_label_with_width_factor() {
+        let build = |hdr: u64, title: &str, scale_label: &str, ht: &str, sht: &str, wf: &str| {
+            let mut bw = BW(Vec::new());
+            bw.push_bits(hdr, 34);
+            bw.push_bits(0, 8);
+            bw.push_bd(3000.0); // y
+            bw.push_bd(0.0); // z
+            bw.push_bd(10000.0); // x
+            let ss = bw.0.len() as i64;
+            // span == 176 required by read_text_pos_0c13
+            assert_eq!(ss, 176);
+            bw.push_utf16(T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13_default("100"));
+            bw.push_utf16(&enc_0c13_default("0"));
+            bw.push_utf16(&enc_0c13_default("0"));
+            bw.push_utf16("TDBXDATAMAP_BLOCK_BEGIN_");
+            bw.push_utf16(BLOCK_END_MARKER);
+            bw.push_utf16(T20_0C13_GUID);
+            bw.push_utf16(&enc_0c13_default("0"));
+            bw.push_utf16(title);
+            bw.push_utf16(scale_label);
+            bw.push_utf16(&enc_0c13_default("0"));
+            bw.push_utf16(&enc_0c13_default(ht));
+            bw.push_utf16(&enc_0c13_default(sht));
+            bw.push_utf16(&enc_0c13_default(wf));
+            let end = bw.0.len() as i64;
+            (bw.into_bytes(), ss, end)
+        };
+
+        let (raw, ss, end) = build(
+            T20_0C13_DRAWINGNAME_HDR34,
+            "地下一层平面图",
+            "1:100",
+            "10",
+            "7",
+            "0.7",
+        );
+        let dec = decode_entity_with_stream("TCH_DRAWINGNAME", &raw, Some(0), Some((ss, end)))
+            .expect("0c13 drawingname");
+        assert_eq!(dec.decoded_from, "tch_0c13_drawingname");
+        assert_eq!(dec.label.as_deref(), Some("地下一层平面图"));
+        assert_eq!(dec.properties.get("scale_label").and_then(|v| v.as_deref()), Some("1:100"));
+        assert_eq!(dec.extra_texts.len(), 2);
+        assert_eq!(dec.extra_texts[0].align_x, 0.5);
+        assert_eq!(dec.extra_texts[0].width_factor, Some(0.7));
+        assert!(dec.extra_texts[0].anchor[0] < 10000.0);
+        assert_eq!(dec.extra_texts[1].text, "1:100");
+        assert_eq!(dec.extra_texts[1].height, 700.0);
+        assert_eq!(dec.extra_texts[1].width_factor, Some(0.7));
+        assert!(dec.extra_texts[1].anchor[0] > dec.extra_texts[0].anchor[0]);
+
+        // No scale label => single centered title span at exact anchor x.
+        let (nraw, nss, nend) = build(T20_0C13_DRAWINGNAME_HDR34, "排烟参数示意图", "  ", "7", "5", "0.7");
+        let ndec = decode_entity_with_stream("TCH_DRAWINGNAME", &nraw, Some(0), Some((nss, nend)))
+            .expect("drawingname without scale");
+        assert_eq!(ndec.extra_texts.len(), 1);
+        assert_eq!(ndec.extra_texts[0].anchor, [10000.0, 3000.0]);
+
+        // Negative: bad header falls back to None inside decode_0c13_drawingname.
+        let (braw, bss, bend) = build(T20_0C13_DRAWINGNAME_HDR34 ^ 1, "X", "", "10", "7", "0.7");
+        let k = resolve_0c13_key(&braw, bss, 0).expect("key");
+        assert!(decode_0c13_drawingname("TCH_DRAWINGNAME", &braw, (bss, bend), 0, k).is_none());
     }
 }
