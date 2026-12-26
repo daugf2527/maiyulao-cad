@@ -1231,9 +1231,9 @@ pub(super) fn call_query_in_process(
     let expected_snapshot = opts
         .and_then(|o| o.get("snapshot_version"))
         .and_then(Value::as_str);
-    crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
     if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
         use crate::scene_ir::source::{from_options, Action};
+        crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
         return from_options(path, args, Action::Query { offset, limit }).map_err(String::from);
     }
     let group_hint = raw_group.and_then(canonical_query_group);
@@ -1256,6 +1256,8 @@ pub(super) fn call_query_in_process(
         has_type_filter: !etypes.is_empty(),
     }
     .validate()?;
+    // Reject incompatible query scopes before opening the path as a drawing.
+    crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
     if layout.eq_ignore_ascii_case("all") && !count_only && group_by.is_none() {
         let layout_names = crate::list_target_layouts_for_all_file(path)?;
         return crate::scene_ir::query_layouts_paged(
