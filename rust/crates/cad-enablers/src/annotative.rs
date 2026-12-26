@@ -329,23 +329,13 @@ fn collect_annotative_context_leaves<'a>(
     let mut leaf_handles = Vec::new();
 
     // Standard chain: xdict -> "AcDbContextDataManager" -> "ACDB_ANNOTATIONSCALES" -> "*An"
-    if let Some((_, mgr_handle)) = xdict
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("AcDbContextDataManager"))
-    {
-        match doc.objects.get(mgr_handle) {
+    if let Some(mgr_handle) = xdict.get("AcDbContextDataManager") {
+        match doc.objects.get(&mgr_handle) {
             Some(ObjectType::Dictionary(mgr_dict)) => {
-                if let Some((_, scales_handle)) = mgr_dict
-                    .entries
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("ACDB_ANNOTATIONSCALES"))
-                {
-                    if let Some(ObjectType::Dictionary(scales_dict)) = doc.objects.get(scales_handle)
+                if let Some(scales_handle) = mgr_dict.get("ACDB_ANNOTATIONSCALES") {
+                    if let Some(ObjectType::Dictionary(scales_dict)) = doc.objects.get(&scales_handle)
                     {
-                        for (_, leaf_h) in &scales_dict.entries {
-                            leaf_handles.push(*leaf_h);
-                        }
+                        leaf_handles.extend(scales_dict.values());
                     }
                 }
             }
@@ -365,15 +355,9 @@ fn collect_annotative_context_leaves<'a>(
 
     // Direct ACDB_ANNOTATIONSCALES shortcut if attached straight to xdict
     if leaf_handles.is_empty() {
-        if let Some((_, scales_handle)) = xdict
-            .entries
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("ACDB_ANNOTATIONSCALES"))
-        {
-            if let Some(ObjectType::Dictionary(scales_dict)) = doc.objects.get(scales_handle) {
-                for (_, leaf_h) in &scales_dict.entries {
-                    leaf_handles.push(*leaf_h);
-                }
+        if let Some(scales_handle) = xdict.get("ACDB_ANNOTATIONSCALES") {
+            if let Some(ObjectType::Dictionary(scales_dict)) = doc.objects.get(&scales_handle) {
+                leaf_handles.extend(scales_dict.values());
             }
         }
     }

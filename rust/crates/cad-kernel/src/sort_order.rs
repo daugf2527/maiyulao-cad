@@ -56,10 +56,8 @@ impl<'a> SortOrderIndex<'a> {
                 .values()
                 .filter_map(|obj| match obj {
                     ObjectType::Dictionary(dic) if !dic.owner.is_null() => dic
-                        .entries
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_SORTENTS"))
-                        .map(|(_, h)| (dic.owner.value(), dic.handle.value(), h.value())),
+                        .get(SortEntitiesTable::DICTIONARY_KEY)
+                        .map(|h| (dic.owner.value(), dic.handle.value(), h.value())),
                     _ => None,
                 })
                 .collect();
