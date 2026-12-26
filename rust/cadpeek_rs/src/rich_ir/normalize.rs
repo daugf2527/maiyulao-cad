@@ -1490,6 +1490,12 @@ impl<'a> RichBuildCtx<'a> {
         *self.hidden_by_layer.entry(canon).or_insert(0) += 1;
     }
 
+    fn note_walk_limit(&mut self) {
+        if let Some(pdf) = &mut self.pdf {
+            pdf.walk_limited = true;
+        }
+    }
+
     fn note_unsupported(&mut self, kind: &'static str) {
         self.unsupported_count += 1;
         if !self.unsupported_kinds.contains(&kind) {
@@ -3065,11 +3071,11 @@ impl<'a> RichBuildCtx<'a> {
         let start = self.primitives.len();
         self.dispatch_emit_ctx(&ctx, stack);
         if !matches!(self.origin_path, OriginPath::Off) && !cad_kernel::is_insert(e) {
-            self.record_origin(start, c, cad_kernel::dxftype_name(e));
+            self.record_origin(start, c, cad_kernel::dxftype_name(e), eff_layer);
         }
     }
 
-    fn record_origin(&mut self, start: usize, c: &acadrust::entities::EntityCommon, kind: &'static str) {
+    fn record_origin(&mut self, start: usize, c: &acadrust::entities::EntityCommon, kind: &'static str, layer: &str) {
         let span = start..self.primitives.len();
         if span.is_empty() {
             return;
@@ -3078,12 +3084,9 @@ impl<'a> RichBuildCtx<'a> {
         match self.origin_path {
             OriginPath::Off => {}
             OriginPath::Indexed(path) => self.origins.runs.record(span, (handle != 0).then_some((handle, path))),
-            OriginPath::Pdf { scope, source } => {
+            OriginPath::Pdf { .. } => {
                 if let Some(pdf) = &mut self.pdf {
-                    pdf.runs.record(span, (handle != 0).then(|| {
-                        let kind = cad_kernel::origin::saved(c).map_or(kind, |origin| origin.kind);
-                        (kind, self.sources.instance(scope, source, c.handle))
-                    }));
+                    self.origin_path.record(&mut self.sources, pdf, span, (c, kind, layer));
                 }
             }
         }
@@ -3236,7 +3239,7 @@ impl<'a> RichBuildCtx<'a> {
         let mat = visit.mat2d;
         let start = self.primitives.len();
         self.emit_attribute_label(label, mat, mat.scale_est().max(1e-9), style, clip_id);
-        self.record_origin(start, &att.common, "ATTRIB");
+        self.record_origin(start, &att.common, "ATTRIB", a_layer);
     }
 
     fn attached_attribute_style(
@@ -4973,6 +4976,7 @@ impl<'a> RichBuildCtx<'a> {
                     cad_kernel::MAX_MINSERT_DIM,
                 );
                 if truncated {
+                    self.note_walk_limit();
                     self.skip_entity(e, "array_limit");
                 }
                 let tracing = crate::cad_trace::is_enabled();
@@ -5000,7 +5004,7 @@ impl<'a> RichBuildCtx<'a> {
                     if tracing {
                         self.trace_path.push(cell.instance_key(ins));
                     }
-                    self.origin_path = parent.enter(&mut self.origins, ins, &cell, &self.sources);
+                    self.origin_path = parent.enter(&mut self.origins, ins, &cell, &mut self.sources);
                     if cell.row == 0 && cell.col == 0 {
                         attr_path = self.origin_path;
                     }
@@ -5074,7 +5078,7 @@ impl<'a> RichBuildCtx<'a> {
                         );
                         let start = self.primitives.len();
                         self.emit_attribute_label(label, mat, mat_scale, style, clip_id);
-                        self.record_origin(start, &att.common, "ATTRIB");
+                        self.record_origin(start, &att.common, "ATTRIB", a_layer);
                     } else {
                         self.skipped(att.common.handle.value(), "ATTRIB", "empty_text");
                     }
@@ -5479,6 +5483,29 @@ enum LayoutOutput {
     Indexed,
     Paint,
     Pdf,
+    OriginIndex(Option<u128>),
+}
+
+impl LayoutOutput {
+    fn origins(
+        self,
+        doc: &CadDocument,
+        path: &Path,
+        prepared: &PreparedLayout<'_>,
+    ) -> (Sources, OriginPath, Option<PdfPrimitives>) {
+        let mut sources = Sources::default();
+        match self {
+            Self::Paint => return (sources, OriginPath::Off, None),
+            Self::Indexed => return (sources, OriginPath::Indexed(0), None),
+            Self::OriginIndex(filter) => sources.collect(&prepared.resolved_xrefs, filter),
+            Self::Pdf if crate::cad_trace::is_enabled() && crate::cad_trace::is_recording_flow() => {
+                sources.collect(&prepared.resolved_xrefs, None);
+            }
+            Self::Pdf => {}
+        }
+        let origin = sources.host(doc, path, &prepared.raw_layout);
+        (sources, origin, Some(PdfPrimitives::default()))
+    }
 }
 
 pub(crate) fn build_for_pdf<'a>(
@@ -5488,7 +5515,23 @@ pub(crate) fn build_for_pdf<'a>(
     opts: &RichBuildOptions,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
 ) -> (RichSceneIR, PdfPrimitives) {
-    normalize_layout(doc, parent_path, prepared, opts, layout_font, LayoutOutput::Pdf)
+    let (scene, mut pdf) = normalize_layout(doc, parent_path, prepared, opts, layout_font, LayoutOutput::Pdf);
+    if let Some(rows) = pdf.instances.take() {
+        super::origins::log_placements(rows);
+    }
+    (scene, pdf)
+}
+
+pub(crate) fn build_for_index(
+    doc: &CadDocument,
+    path: &Path,
+    prepared: &PreparedLayout<'_>,
+    opts: &RichBuildOptions,
+    filter: Option<u128>,
+) -> (RichSceneIR, PdfPrimitives) {
+    let (face, _) = crate::render::load_font_with_source_checked(None);
+    let font = face.as_ref().map(|(font, _)| font.as_ref());
+    normalize_layout(doc, path, prepared, opts, font, LayoutOutput::OriginIndex(filter))
 }
 
 fn rich_walk_options() -> cad_kernel::expander::WalkOptions {
@@ -5540,7 +5583,7 @@ fn normalize_layout<'a>(
         None
     };
 
-    let mut sources = Sources::default();
+    let (sources, origin_path, pdf) = output.origins(doc, parent_path, prepared);
     let mut ctx = RichBuildCtx {
         curves: Default::default(),
         doc,
@@ -5590,12 +5633,8 @@ fn normalize_layout<'a>(
         styles: StyleTable::new(),
         clips: Vec::new(),
         origins: Default::default(),
-        pdf: matches!(output, LayoutOutput::Pdf).then(PdfPrimitives::default),
-        origin_path: match output {
-            LayoutOutput::Paint => OriginPath::Off,
-            LayoutOutput::Indexed => OriginPath::Indexed(0),
-            LayoutOutput::Pdf => sources.host(doc, parent_path, &prepared.raw_layout),
-        },
+        pdf,
+        origin_path,
         sources,
         trace_path: Vec::new(),
         primitives: Vec::with_capacity(if opts.text_only {
@@ -5864,7 +5903,7 @@ fn normalize_layout<'a>(
                 top_cull: None,
             };
             let layout_path = ctx.origin_path;
-            ctx.origin_path = layout_path.viewport(&ctx.sources, vpe);
+            ctx.origin_path = layout_path.viewport(&mut ctx.sources, vpe);
             let mut sink = RichWalkSink::new(
                 &mut ctx,
                 &xref_by_id,
@@ -5977,7 +6016,9 @@ fn normalize_layout<'a>(
         hidden_by_layer: ctx.hidden_by_layer,
         cached_canonical: Default::default(),
     };
-    (scene, ctx.pdf.unwrap_or_default())
+    let mut pdf = ctx.pdf.unwrap_or_default();
+    pdf.instances = ctx.sources.finish();
+    (scene, pdf)
 }
 
 #[inline]
@@ -6421,7 +6462,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
             self.ctx.trace_path.push(visit.cell.instance_key(visit.insert));
         }
         let prev_origin_path = self.ctx.origin_path;
-        self.ctx.origin_path = prev_origin_path.enter(&mut self.ctx.origins, visit.insert, visit.cell, &self.ctx.sources);
+        self.ctx.origin_path = prev_origin_path.enter(&mut self.ctx.origins, visit.insert, visit.cell, &mut self.ctx.sources);
         self.cell_frames.push(RichCellFrame {
             prev_origin_path,
             pushed_trace: tracing,
@@ -6468,6 +6509,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
     }
 
     fn on_minsert_truncated(&mut self, insert: &'a acadrust::entities::Insert, _depth: usize) {
+        self.ctx.note_walk_limit();
         self.ctx
             .skipped(insert.common.handle.value(), "INSERT", "array_limit");
     }
@@ -6530,7 +6572,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
             WalkSkipReason::UnresolvedBlock => "unresolved_block",
             WalkSkipReason::BlockEntityCapExceeded
             | WalkSkipReason::VisitBudgetExhausted
-            | WalkSkipReason::EntityBudgetExhausted => "budget_exhausted",
+            | WalkSkipReason::EntityBudgetExhausted => {
+                self.ctx.note_walk_limit();
+                "budget_exhausted"
+            }
         };
         self.ctx.skip_entity(entity, tag);
     }

@@ -229,16 +229,18 @@ pub(super) fn import_pdf_in_process(
 
     crate::drawing::lineage::initialize(&mut outcome.doc)?;
     let doc = outcome.doc;
-    let is_dwg = format == "dwg";
     publish_document_checked(
         target,
-        is_dwg,
+        format == "dwg",
         PublishMode::CreateNew,
         None,
         &doc,
         |read| crate::drawing::validation::verify(&doc, read),
     )?;
 
+    if use_source_identity && crate::cad_trace::is_enabled() {
+        crate::drawing::lineage::trace_import(&doc, page);
+    }
     Ok(json!({
         "ok": true,
         "out_path": out_str,

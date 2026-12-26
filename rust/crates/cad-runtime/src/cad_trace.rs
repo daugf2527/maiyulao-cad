@@ -12,6 +12,9 @@
 //! [`IdentityTrace`] installs an [`IdentityStats`] scope only while tracing is enabled and emits
 //! both `identity.summary` (exact 12-field contract) and `flow.trajectory` when the CLI command,
 //! MCP `tools/call`, or PyO3 call ends.
+//! Request-scoped records also carry a trace ID and a sequence in append order.
+//! `trace.begin`, `trace.step`, `trace.entity` and `trace.end` are replayable,
+//! bypass diagnostic sampling and never copy the legacy trajectory's arguments.
 
 pub use cad_kernel::request_ctx::{
     add_identity_elapsed, child_read_scope, count_identity, enter_identity_stats,
@@ -22,11 +25,12 @@ pub use cad_kernel::request_ctx::{
 use cad_kernel::request_ctx::elapsed_us;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct GlobalNodeWindow {
     started: Instant,
@@ -35,7 +39,12 @@ struct GlobalNodeWindow {
 
 static ENABLED_INIT: OnceLock<bool> = OnceLock::new();
 static ENABLED_FLAG: AtomicBool = AtomicBool::new(false);
-static TRACE_FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+static TRACE_FILE: OnceLock<io::Result<Mutex<File>>> = OnceLock::new();
+static TRACE_FAILURE: OnceLock<io::Error> = OnceLock::new();
+/// A single JSONL record, with its final newline. The reader enforces the same limit.
+pub const MAX_RECORD_BYTES: u64 = 64 * 1024;
+pub const MAX_JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
+pub const JOURNAL_VERSION: u32 = 1;
 static ACTIVE_FLOW_SCOPES: AtomicUsize = AtomicUsize::new(0);
 static FLOW_BY_STATS: OnceLock<Mutex<BTreeMap<usize, Weak<Mutex<FlowTracker>>>>> = OnceLock::new();
 static ACTIVE_FLOW: OnceLock<Mutex<Option<Weak<Mutex<FlowTracker>>>>> = OnceLock::new();
@@ -69,7 +78,16 @@ pub fn is_enabled() -> bool {
 }
 
 fn is_exempt_node(node: &str) -> bool {
-    matches!(node, "identity.summary" | "flow.trajectory" | "measure.disk")
+    matches!(
+        node,
+        "identity.summary"
+            | "flow.trajectory"
+            | "measure.disk"
+            | "trace.begin"
+            | "trace.step"
+            | "trace.entity"
+            | "trace.end"
+    )
 }
 
 fn node_emit_limit(node: &str) -> u64 {
@@ -221,8 +239,139 @@ pub fn compact_path(raw: &str) -> String {
     truncate_chars(base, 28)
 }
 
+// Never append to a drawing, an unrelated file or a partially written line.
+fn validate_destination(file: &mut File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() >= MAX_JOURNAL_BYTES {
+        return Err(io::Error::other(
+            "trace destination must be a regular file below 1 GiB",
+        ));
+    }
+    if meta.len() != 0 {
+        let mut line = Vec::new();
+        BufReader::new((&mut *file).take(MAX_RECORD_BYTES + 1)).read_until(b'\n', &mut line)?;
+        if line.len() as u64 > MAX_RECORD_BYTES {
+            return Err(io::Error::other("oversized trace file header"));
+        }
+        let record: Value = serde_json::from_slice(&line)
+            .map_err(|_| io::Error::other("invalid trace file header"))?;
+        if !record["ts_ms"].is_u64() || !record["node"].is_string() || !record["data"].is_object() {
+            return Err(io::Error::other("not a CAD JSONL trace file"));
+        }
+        file.seek(SeekFrom::End(-1))?;
+        let mut tail = [0];
+        file.read_exact(&mut tail)?;
+        if tail != [b'\n'] {
+            return Err(io::Error::other(
+                "incomplete trace file, select a new destination",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn trace_file() -> io::Result<&'static Mutex<File>> {
+    TRACE_FILE
+        .get_or_init(|| {
+            let path = crate::runtime_config::RuntimeConfig::from_env()
+                .trace_jsonl
+                .ok_or_else(|| io::Error::other("no trace path configured"))?;
+            let mut options = OpenOptions::new();
+            options.create(true).read(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(path.trim())?;
+            file.lock()?;
+            validate_destination(&mut file)?;
+            file.unlock()?;
+            Ok(Mutex::new(file))
+        })
+        .as_ref()
+        .map_err(|e| io::Error::new(e.kind(), e.to_string()))
+}
+
+/// Check before running an explicitly traced command and again after closing its request scope.
+/// A failed write stays visible for the lifetime of this process.
+pub fn check_sink() -> io::Result<()> {
+    if let Some(err) = TRACE_FAILURE.get() {
+        return Err(io::Error::new(err.kind(), err.to_string()));
+    }
+    if is_enabled() {
+        trace_file()?;
+    }
+    Ok(())
+}
+
+/// Correlate only with the request on this thread or propagated via RequestContext.
+/// A process-wide fallback can otherwise attribute an entity to another concurrent tool call.
+fn request_flow() -> Option<Arc<Mutex<FlowTracker>>> {
+    identity_stats_scope().and_then(|stats| flow_for_stats(&stats))
+}
+
+/// Add a structural entity event. Callers supply only IDs, controlled stage/type names,
+/// flags and counts. Never pass document text, file names or script input.
+pub fn emit_entity(stage: &str, source: &str, detail: Value) {
+    if is_enabled() && is_recording_flow() {
+        emit(
+            "trace.entity",
+            serde_json::json!({
+                "stage": stage, "source": source, "detail": detail
+            }),
+        );
+    }
+}
+
+fn append_record(node: &str, payload: Value) -> io::Result<()> {
+    let flow = request_flow();
+    if node.starts_with("trace.") && flow.is_none() {
+        return Ok(());
+    }
+    // Sequence numbers are assigned while holding the sink lock, in actual append order.
+    let mut file = trace_file()?
+        .lock()
+        .map_err(|_| io::Error::other("trace sink poisoned"))?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut rec = serde_json::json!({
+        "ts_ms": ts.as_millis() as u64,
+        "tid": format!("{:?}", std::thread::current().id()),
+        "node": node,
+        "data": payload,
+    });
+    if let Some(flow) = flow {
+        let mut scope = flow.lock().unwrap_or_else(|e| e.into_inner());
+        scope.event_seq += 1;
+        rec["version"] = JOURNAL_VERSION.into();
+        rec["trace_id"] = Value::String(scope.trace_id.clone());
+        rec["seq"] = scope.event_seq.into();
+    }
+    let mut bytes = serde_json::to_vec(&rec)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(io::Error::other(
+            "trace record exceeds the JSONL line limit",
+        ));
+    }
+    // Serialize cooperating processes around write_all as writes can be partial.
+    file.lock()?;
+    let result = file.metadata().and_then(|meta| {
+        if meta.len() > MAX_JOURNAL_BYTES - bytes.len() as u64 {
+            return Err(io::Error::other(
+                "trace journal full, select a new output file",
+            ));
+        }
+        file.write_all(&bytes)
+    });
+    let unlocked = file.unlock();
+    result.and(unlocked)
+}
+
 pub fn emit(node: &str, fields: Value) {
-    if !is_enabled() {
+    if !is_enabled() || TRACE_FAILURE.get().is_some() {
         return;
     }
     let exempt = is_exempt_node(node);
@@ -234,39 +383,8 @@ pub fn emit(node: &str, fields: Value) {
     } else {
         compress_trace_payload(fields)
     };
-    let handle = TRACE_FILE.get_or_init(|| {
-        let path = crate::runtime_config::RuntimeConfig::from_env().trace_jsonl?;
-        let p = path.trim();
-        if p.is_empty() {
-            return None;
-        }
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .ok()
-            .map(Mutex::new)
-    });
-    if let Some(mtx) = handle {
-        if let Ok(mut f) = mtx.lock() {
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let tid = format!("{:?}", std::thread::current().id());
-            let rec = serde_json::json!({
-                "ts_ms": ts_ms,
-                "tid": tid,
-                "node": node,
-                "data": payload,
-            });
-            // Serialize the entire JSONL record + newline into one buffer and issue a single
-            // `write_all` call so O_APPEND stays atomic across concurrent processes (#5.24).
-            if let Ok(mut buf) = serde_json::to_vec(&rec) {
-                buf.push(b'\n');
-                let _ = f.write_all(&buf);
-            }
-        }
+    if let Err(e) = append_record(node, payload) {
+        TRACE_FAILURE.get_or_init(|| e);
     }
 }
 
@@ -326,6 +444,8 @@ impl FlowStep {
 
 #[derive(Debug)]
 struct FlowTracker {
+    trace_id: String,
+    event_seq: u64,
     head: Vec<FlowStep>,
     tail: VecDeque<FlowStep>,
     next_seq: usize,
@@ -339,7 +459,19 @@ struct FlowTracker {
 
 impl Default for FlowTracker {
     fn default() -> Self {
+        // A local correlation key, never a credential. Include a per-process
+        // ordinal since wall-clock resolution varies across platforms.
+        static ORDINAL: AtomicUsize = AtomicUsize::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let ordinal = ORDINAL.fetch_add(1, Ordering::Relaxed);
+        let seed = format!("{nanos}-{}-{ordinal}", std::process::id());
+        let id = xxhash_rust::xxh3::xxh3_128(seed.as_bytes());
         Self {
+            trace_id: format!("{id:032x}"),
+            event_seq: 0,
             head: Vec::new(),
             tail: VecDeque::new(),
             next_seq: 0,
@@ -461,6 +593,8 @@ pub fn record_step(stage: &str, input_flow: &str, output_flow: &str) {
         let mut flow = flow_mtx.lock().unwrap_or_else(|e| e.into_inner());
         flow.record_step(stage, input_flow, output_flow);
     }
+    // The legacy trajectory may contain argument text. Replay only the operation.
+    emit("trace.step", serde_json::json!({"stage": stage}));
 }
 
 /// Mark final request outcome (`ok` + optional compact error/reply note) on the active scope.
@@ -515,6 +649,12 @@ impl IdentityTrace {
         ACTIVE_FLOW_SCOPES.fetch_add(1, Ordering::Relaxed);
         clear_global_node_emits();
         let scope = enter_identity_stats(Some(Arc::clone(&stats)));
+        emit(
+            "trace.begin",
+            serde_json::json!({
+                "transport": transport, "verb": verb, "build": env!("CARGO_PKG_VERSION")
+            }),
+        );
         Self {
             stats,
             flow,
@@ -566,11 +706,23 @@ impl Drop for IdentityTrace {
         traj.insert("verb".into(), Value::String(self.verb.clone()));
         traj.insert("transport".into(), Value::String(self.transport.to_owned()));
         traj.insert("ok".into(), Value::Bool(snap.ok));
+        let code = snap
+            .outcome_note
+            .as_deref()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
+            })
+            .map(str::to_owned);
         if let Some(note) = snap.outcome_note {
             traj.insert("outcome".into(), Value::String(note));
         }
         traj.insert("steps_total".into(), serde_json::json!(snap.steps_total));
-        traj.insert("steps_omitted".into(), serde_json::json!(snap.steps_omitted));
+        traj.insert(
+            "steps_omitted".into(),
+            serde_json::json!(snap.steps_omitted),
+        );
         traj.insert(
             "suppressed_events".into(),
             serde_json::json!(snap.suppressed_events),
@@ -583,6 +735,12 @@ impl Drop for IdentityTrace {
         }
         traj.insert("steps".into(), serde_json::json!(snap.steps));
         emit("flow.trajectory", Value::Object(traj));
+        emit(
+            "trace.end",
+            serde_json::json!({
+                "ok": snap.ok && !std::thread::panicking(), "total_us": total_us, "error_code": code
+            }),
+        );
         if let Some(map) = FLOW_BY_STATS.get() {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(&self.stats_key);
@@ -601,6 +759,36 @@ impl Drop for IdentityTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_destination_rejects_partial_lines_and_non_logs() -> io::Result<()> {
+        let mut file = tempfile::tempfile()?;
+        validate_destination(&mut file)?;
+        file.write_all(br#"{"ts_ms":0,"tid":"T","node":"identity.summary","data":{}}"#)?;
+        file.rewind()?;
+        assert!(validate_destination(&mut file).is_err());
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(b"\n")?;
+        file.rewind()?;
+        validate_destination(&mut file)?;
+        file.rewind()?;
+        file.write_all(b"AC1032")?;
+        file.rewind()?;
+        assert!(validate_destination(&mut file).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_nodes_bypass_compression_and_request_sampling() {
+        for node in ["trace.begin", "trace.step", "trace.entity", "trace.end"] {
+            assert!(is_exempt_node(node));
+        }
+        assert!(!is_exempt_node("render.visit"));
+        assert_ne!(
+            FlowTracker::default().trace_id,
+            FlowTracker::default().trace_id
+        );
+    }
 
     #[test]
     fn compress_trace_payload_truncates_multibyte_strings_and_caps_arrays() {
@@ -652,7 +840,10 @@ mod tests {
         assert!(!snap.ok);
         assert_eq!(snap.suppressed_events, 46);
         assert!(snap.steps.len() <= MAX_FLOW_HEAD_STEPS + MAX_FLOW_TAIL_STEPS + 1);
-        assert!(snap.steps.iter().all(|s| s.chars().count() <= MAX_FLOW_STEP_CHARS));
+        assert!(snap
+            .steps
+            .iter()
+            .all(|s| s.chars().count() <= MAX_FLOW_STEP_CHARS));
         assert!(snap.steps[0].starts_with("#1 doc.load(plan.dxf) -> parse,ents=100"));
         assert!(snap.steps[1].contains("query.filter [x40] -> matched=5"));
         assert!(snap.steps.iter().any(|s| s.contains("steps omitted")));

@@ -80,6 +80,8 @@ impl Batch {
         self.retired_links.extend(step.retired_links);
         self.reconnected.extend(step.reconnected);
         self.sequence_cuts.extend(step.endpoint_edit);
+        let base = self.lineage.len();
+        self.trace_ends.extend(step.trace_ends.into_iter().map(|n| base + n));
         self.lineage.extend(step.lineage);
         self.changes.extend(step.changes);
         self.associations_updated |= step.associations_updated;

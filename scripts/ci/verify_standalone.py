@@ -3,11 +3,11 @@ import argparse
 import json
 import math
 import os
-from pathlib import Path
 import platform
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 CIRCLE = FIXTURES / "synthetic_refactor" / "circle.dxf"
@@ -83,7 +83,7 @@ def verify(binary, work):
         env["SystemRoot"] = os.environ["SystemRoot"]
 
     def run(*args):
-        proc = subprocess.run([str(exe), *args, "--json"], cwd=work, env=env,
+        proc = subprocess.run([str(exe), *args, "--json"], check=False, cwd=work, env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         require(proc.returncode == 0, f"{args} exit {proc.returncode}: {proc.stderr[-512:]!r}")
         try:
@@ -126,6 +126,23 @@ def verify(binary, work):
         check_drawing(run, work, PARITY, [0, 0, 80, 65], 3200 - 208 * math.pi,
                       [("33", ()), ("34", ()), ("39", ("3A",)), ("39", ("3C",))]),
     ]
+    # Verify a copied binary with no interpreter or external tools on PATH.
+    log = work / "private trace.jsonl"
+    env["MAIYULAO_TRACE_JSONL"] = str(log)
+    index = run("query", PARITY.name, "--origin-index")
+    circles = [row for row in index["instances"] if row["handle"] == "39"]
+    require(len(circles) == 2 and circles[0]["instance"] != circles[1]["instance"],
+            "the two block placements must have distinct IDs")
+    selected = "instance:" + circles[0]["instance"]
+    measured = run("measure", PARITY.name, "--source", selected)
+    require(measured["entity"]["insert_handle_path"] == circles[0]["insert_handle_path"],
+            "measurement resolved a different placement")
+    before = log.read_bytes()
+    playback = run("doctor", "--replay", str(log), "--source", selected)
+    stages = [e["data"]["stage"] for e in playback["events"]]
+    require(before == log.read_bytes() and playback["complete"] and
+            stages == ["query.placement", "measure.source"], "invalid trace replay")
+    del env["MAIYULAO_TRACE_JSONL"]
     plan = FIXTURES.parents[1] / "examples" / "apartment.json"
     shutil.copyfile(plan, work / plan.name)
     for ext in ("dwg", "dxf"):
@@ -145,7 +162,7 @@ def verify(binary, work):
             all(change["layer"] == note["layer"] for change in diff["changes"]),
             "expected only additions on the review layer")
     return {"ok": True, "host": platform.system(), "machine": platform.machine(),
-            "build_id": version["build_id"], "drawings": drawings, "added": diff["added"]}
+            "trace_stages": stages, "build_id": version["build_id"], "drawings": drawings, "added": diff["added"]}
 
 
 def main():

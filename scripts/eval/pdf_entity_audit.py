@@ -45,7 +45,10 @@ def cli(binary, *args):
     if proc.returncode:
         raise ValueError((proc.stdout + proc.stderr)[-2000:])
     reply = json.loads(proc.stdout)
-    if not reply.get("ok"):
+    bare_index = (
+        args[0] == "query" and "--origin-index" in args and "instances" in reply
+    )
+    if not reply.get("ok", bare_index):
         raise ValueError(str(reply)[:1000])
     return reply.get("result", reply)
 
@@ -105,6 +108,29 @@ def query(binary, path):
             return result, rows
         if not result["entities"] or result.get("next_offset") != len(rows):
             raise ValueError("CAD query truncated without a continuation")
+
+
+def origin_index(binary, source, snapshot, required=False):
+    help_text = subprocess.run(
+        [binary, "query", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=True,
+    ).stdout
+    if "--origin-index" not in help_text.split():
+        if required:
+            raise ValueError("CLI does not advertise query --origin-index")
+        return {"mode": "top_level_only", "reason": "unsupported_origin_index"}, None
+    result = cli(binary, "query", source, "--layout", "Model", "--origin-index")
+    if result["snapshot_version"] != snapshot or result["layout"] != "Model":
+        raise ValueError("Origin index snapshot or layout mismatch")
+    if result.get("truncated") or result.get("total", len(result["instances"])) != len(
+        result["instances"]
+    ):
+        raise ValueError("Incomplete origin index")
+    runs = result.pop("instances")
+    return {**result, "mode": "origin_index", "runs": len(runs)}, runs
 
 
 def marker(attrs):
@@ -209,22 +235,78 @@ def compare(original, copies, scales, flags):
 
 
 def top_level(row):
-    return not row.get("block_path") and not row.get("source_document_id")
+    return not (
+        row.get("block_path")
+        or row.get("insert_handle_path")
+        or row.get("source_document_id")
+    )
 
 
-def reconcile(raw, src, marks, dest, scales):
-    by_handle = defaultdict(list)
+def location(handle, row):
+    return (
+        row.get("source_document_id", 0),
+        handle,
+        tuple(row.get("insert_handle_path", ())),
+        tuple(row.get("block_path", ())),
+    )
+
+
+def resolve_source(raw, uid, candidates):
+    """A unique render run proves placement. Geometry needs a separate query match."""
+    item = raw.get(uid)
+    if not candidates:
+        return ("top_level", item, None) if item else ("unresolved", None, None)
+    if len(candidates) != 1:
+        return "ambiguous", None, None
+    run = candidates[0]
+    path = run["placements"]
+    if len(path) != len(run["insert_handle_path"]) or len(path) != len(
+        run["block_path"]
+    ):
+        raise ValueError("Incomplete placement path")
+    if item:
+        if path or item["handle"] != run["handle"] or run["lineage_id"] != uid:
+            return "ambiguous", None, None
+        return "top_level", item, run
+    outer = raw.get(path[0]["lineage_id"]) if path else None
+    if (
+        not outer
+        or outer["type"] not in {"INSERT", "MINSERT"}
+        or outer["handle"] != path[0]["handle"]
+    ):
+        return "unresolved", None, None
+    return (
+        "nested",
+        {"type": run["source_type"], "handle": run["handle"], "layer": run["layer"]},
+        run,
+    )
+
+
+def attach_output_ids(rows, raw):
+    by_handle = {record["handle"]: uid for uid, record in raw.items()}
+    if len(by_handle) != len(raw):
+        raise ValueError("Ambiguous returned handle")
+    for row in rows:
+        if top_level(row):
+            row["lineage_id"] = by_handle.get(row["handle_hex"])
+
+
+def reconcile(raw, src, marks, dest, scales, index=None):
+    by_location, runs = defaultdict(list), defaultdict(list)
     by_source = defaultdict(lambda: defaultdict(list))
     unassigned = []
     for row in src:
-        if top_level(row):
-            by_handle[row["handle_hex"]].append(row)
+        if top_level(row) or row.get("insert_handle_path"):
+            by_location[location(row["handle_hex"], row)].append(row)
+    for run in index or ():
+        runs[run["instance"]].append(run)
     for row in dest:
         origin = row.get("pdf_origin")
         if not origin or not top_level(row):
             unassigned.append(
                 {
                     "handle": row["handle_hex"],
+                    "lineage_id": row.get("lineage_id"),
                     "kind": row["etype"],
                     "reason": "no_origin" if not origin else "nested_instance",
                 }
@@ -232,13 +314,17 @@ def reconcile(raw, src, marks, dest, scales):
         else:
             by_source[origin["instance"]][origin["part"]].append(row)
     rows = []
-    for uid in sorted(set(raw) | set(marks) | set(by_source)):
-        item = raw.get(uid)
+    for uid in sorted(set(raw) | set(marks) | set(by_source) | set(runs)):
+        candidates = runs.get(uid, [])
+        binding, item, run = resolve_source(raw, uid, candidates)
         parts, returned = marks.get(uid, {}), by_source.get(uid, {})
         flags = set()
         if item is None:
-            flags.add("unresolved_instance")
-        elif item["type"] == "INSERT":
+            flags.add(binding + "_instance")
+        elif binding == "nested":
+            if not parts:
+                flags.add("indexed_without_mark")
+        elif item["type"] in {"INSERT", "MINSERT"}:
             flags.add("placement_container")
         elif not parts:
             flags.add(
@@ -246,6 +332,14 @@ def reconcile(raw, src, marks, dest, scales):
                 if item["layer_hidden"] or item["layer_frozen"]
                 else "missing_pdf_mark"
             )
+        if index is not None and not candidates and (parts or returned):
+            flags.add("not_in_origin_index")
+        if (
+            run
+            and parts
+            and sum(0 <= p < run["part_count"] for p in parts) < run["part_count"]
+        ):
+            flags.add("partial_pdf_marks")
         kinds = {s["kind"] for s in parts.values()}
         fragments, copies = [], []
         for part in sorted(set(parts) | set(returned)):
@@ -254,6 +348,8 @@ def reconcile(raw, src, marks, dest, scales):
             copies.extend(group)
             kinds.update(row["pdf_origin"]["kind"] for row in group)
             issues = []
+            if run and not 0 <= part < run["part_count"]:
+                issues.append("part_out_of_range")
             if not stats:
                 issues.append("import_without_mark")
             else:
@@ -272,10 +368,22 @@ def reconcile(raw, src, marks, dest, scales):
                 {
                     "part": part,
                     "pdf": stats,
+                    "indexed_paint_match": bool(
+                        run
+                        and stats
+                        and stats["paint"]
+                        and stats["spans"] == 1
+                        and stats["kind"] == run["kind"]
+                        and 0 <= part < run["part_count"]
+                        and group
+                        and all(r["pdf_origin"]["kind"] == run["kind"] for r in group)
+                    ),
                     "issues": issues,
                     "outputs": [
                         {
                             "handle": r["handle_hex"],
+                            "lineage_id": r.get("lineage_id"),
+                            "origin_kind": r["pdf_origin"]["kind"],
                             "type": r["etype"],
                             "length": r.get("length"),
                             "area": r.get("area"),
@@ -287,7 +395,9 @@ def reconcile(raw, src, marks, dest, scales):
         if len(kinds) > 1:
             flags.add("conflicting_kinds")
         handle = item["handle"] if item else None
-        native = by_handle.get(handle, [])
+        native = by_location.get(location(handle, run or {}), [])
+        if run and kinds and kinds != {run["kind"]}:
+            flags.add("origin_kind_mismatch")
         if item and kinds and item["type"] not in kinds:
             flags.add("source_kind_changed")
         if len(copies) > 1 and any(r.get("closed") for r in copies):
@@ -295,6 +405,9 @@ def reconcile(raw, src, marks, dest, scales):
         rows.append(
             {
                 "id": uid,
+                "binding": binding,
+                **({"source_path": run} if run else {}),
+                **({"candidates": candidates} if candidates and not run else {}),
                 "handle": handle,
                 "layer": item and item["layer"],
                 "source_type": item and item["type"],
@@ -302,6 +415,7 @@ def reconcile(raw, src, marks, dest, scales):
                 "source_geometry": [
                     {
                         "type": n["etype"],
+                        "source_document_id": n.get("source_document_id"),
                         "length": n.get("length"),
                         "area": n.get("area"),
                     }
@@ -315,6 +429,23 @@ def reconcile(raw, src, marks, dest, scales):
     return rows, unassigned
 
 
+def binding_counts(rows):
+    counts = Counter()
+    for key in ("top_level", "nested", "ambiguous", "unresolved"):
+        counts[key + "_outputs"] = counts[key + "_pdf_instances"] = 0
+    counts["indexed_paint_outputs"] = 0
+    for row in rows:
+        binding = row["binding"]
+        if any(p["pdf"] for p in row["parts"]):
+            counts[binding + "_pdf_instances"] += 1
+        for part in row["parts"]:
+            n = len(part["outputs"])
+            counts[binding + "_outputs"] += n
+            if part["indexed_paint_match"]:
+                counts["indexed_paint_outputs"] += n
+    return counts
+
+
 def run(args):
     binary = args.binary
     source = args.source.resolve(strict=True)
@@ -325,6 +456,11 @@ def run(args):
     if any(out.iterdir()):
         raise ValueError("Use an empty output directory")
     src_meta, src = query(binary, source)
+    index_meta, index = origin_index(
+        binary, source, src_meta["snapshot_version"], args.require_index
+    )
+    if index is None:
+        print("CLI lacks --origin-index. Auditing top-level IDs only.", file=sys.stderr)
     raw = raw_entities(binary, source)
     render = imported = None
     if args.pdf:
@@ -341,16 +477,17 @@ def run(args):
             raise ValueError("Incomplete identity import")
     marks, untagged = read_marks(pdf)
     dst_meta, dest = query(binary, copy)
-    if (
-        src_meta["snapshot_version"]
-        != cli(binary, "query", source, "--layout", "Model", "--limit", "1")[
-            "snapshot_version"
-        ]
-    ):
-        raise ValueError("Source changed during audit")
+    attach_output_ids(dest, raw_entities(binary, copy))
+    for path, meta in ((source, src_meta), (copy, dst_meta)):
+        current = cli(binary, "query", path, "--layout", "Model", "--limit", "1")
+        if meta["snapshot_version"] != current["snapshot_version"]:
+            raise ValueError(f"Drawing changed during audit: {path.name}")
     units = [meta["units"] for meta in (src_meta, dst_meta)]
-    rows, unassigned = reconcile(raw, src, marks, dest, list(map(mm_factor, units)))
+    rows, unassigned = reconcile(
+        raw, src, marks, dest, list(map(mm_factor, units)), index
+    )
     counts = Counter(flag for row in rows for flag in row["flags"])
+    counts.update(binding_counts(rows))
     for flag in (
         "missing_pdf_mark",
         "empty_span",
@@ -358,12 +495,19 @@ def run(args):
         "paint_not_imported",
         "multiple_outputs_for_part",
         "unresolved_instance",
+        "ambiguous_instance",
+        "indexed_without_mark",
+        "not_in_origin_index",
+        "part_out_of_range",
+        "partial_pdf_marks",
+        "origin_kind_mismatch",
         "import_without_mark",
     ):
         counts.setdefault(flag, 0)
     counts["native_objects"] = len(raw)
     counts["pdf_instances"] = len(marks)
     counts["returned_entities"] = len(dest)
+    counts["returned_with_lineage"] = sum(bool(row.get("lineage_id")) for row in dest)
     counts["unassigned_outputs"] = len(unassigned)
     counts["unmarked_paint_ops"] = sum(untagged.values())
     counts["empty_spans_total"] = sum(
@@ -376,9 +520,12 @@ def run(args):
         "paint_not_imported" in p["issues"] for row in rows for p in row["parts"]
     )
     for metric in ["length", "area"]:
-        counts[metric + "_compared"] = sum(
-            "delta" in r["geometry"].get(metric, {}) for r in rows
+        matched = Counter(
+            r["binding"] for r in rows if "delta" in r["geometry"].get(metric, {})
         )
+        counts[metric + "_compared"] = sum(matched.values())
+        for scope in ("top_level", "nested"):
+            counts[f"{scope}_{metric}_compared"] = matched[scope]
     fields = (
         "snapshot_version",
         "degraded",
@@ -390,6 +537,7 @@ def run(args):
     )
     data = {
         "summary": counts,
+        "origin_index": index_meta,
         "source": source.name,
         "pdf": pdf.name,
         "copy": copy.name,
@@ -427,6 +575,11 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("--bin", dest="binary", default="maiyulao-cad")
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument(
+        "--require-index",
+        action="store_true",
+        help="Reject a legacy CLI without --origin-index",
+    )
     parser.add_argument("--pdf", type=Path, help="Existing one-page layered Model PDF")
     parser.add_argument(
         "--copy", type=Path, help="Existing Model copy imported with useSourceIdentity"
