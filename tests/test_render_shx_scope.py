@@ -35,3 +35,27 @@ def test_render_omits_unused_shx_and_keeps_block_font(tmp_path: Path, ext: str):
     block.add_text("tag", dxfattribs={"style": "Label"})
     doc.modelspace().add_blockref("Tag", (20, 20))
     assert warnings("block") == ["missing_shx_fonts(1)"]
+
+
+@pytest.mark.parametrize("kind", ["text", "attrib", "dimension", "linetype"])
+def test_render_keeps_referenced_shx(tmp_path: Path, kind: str):
+    doc = ezdxf.new("R2013")
+    doc.styles.add("Label", font="missing_indirect_label_2bdd.shx")
+    model = doc.modelspace()
+    line = model.add_line((0, 0), (100, 100))
+    if kind == "text":
+        model.add_text("tag", dxfattribs={"style": "Label"})
+    elif kind == "attrib":
+        doc.blocks.new("Tag").add_line((0, 0), (1, 1))
+        ref = model.add_blockref("Tag", (20, 20))
+        ref.add_attrib("NAME", "tag", dxfattribs={"style": "Label"})
+    elif kind == "dimension":
+        doc.dimstyles.new("Indirect", dxfattribs={"dimtxsty": "Label"})
+        model.add_linear_dim(base=(0, 1), p1=(0, 0), p2=(5, 0), dimstyle="Indirect")
+    else:
+        doc.linetypes.add("TextLine", pattern='A,0.5,-0.2,["TAG",Label,S=0.1],-0.2', length=0.9)
+        line.dxf.linetype = "TextLine"
+    path = tmp_path / f"{kind}.dxf"
+    doc.saveas(path)
+    out = _cli("render", path, "-o", path.with_suffix(".png"))
+    assert "missing_shx_fonts(1)" in out["degraded_reasons"]
