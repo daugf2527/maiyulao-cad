@@ -111,13 +111,11 @@ def verify(binary, work):
 
     version = run("--version")
     doctor = run("doctor")
-    schema = run("schema")
     require(doctor["runtime"] == "pure-rust-standalone" and
             doctor["python_required"] is False and doctor["oda_required"] is False,
             "standalone runtime required")
-    require(version["version"] == doctor["version"] == schema["version"] and
+    require(version["version"] == doctor["version"] and
             version["build_id"] == doctor["build_id"], "inconsistent build identity")
-    require(VERBS <= {entry["name"] for entry in schema["commands"]}, "missing core verbs")
 
     # The DWG has an 80 x 40 rectangle, two r=10 holes and two r=2 block instances.
     drawings = [

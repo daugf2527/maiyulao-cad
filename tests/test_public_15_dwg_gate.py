@@ -284,28 +284,12 @@ def test_local_blocks_and_paper_schedules_are_discoverable_from_model():
     assert health["paper_title_block_layouts"] == ["ISO A1"]
     assert not health["has_title_block"] and health["table_count"] == 0
 
-    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-               "params": {"name": "cad_inspect", "arguments": {
-                   "file": drawing, "layout": "Model", "fields": "paper_layouts_summary,other_layouts"}}}
-    out = subprocess.check_output([str(RUST_BIN), "mcp"], text=True, input=json.dumps(request) + "\n", timeout=60)
-    result = json.loads(json.loads(out)["result"]["content"][0]["text"])
-    assert result["paper_layouts_summary"] == [paper]
-    assert result["other_layouts"] == [hint]
-
 
 def test_each_layout_extracted_once(tmp_path, monkeypatch):
     drawing = str(PUBLIC_DIR / "sample_AC1018.dwg")
-    for transport in ("cli", "mcp"):
-        trace = tmp_path / transport
-        monkeypatch.setenv("CADPEEK_TRACE_JSONL", str(trace))
-        if transport == "cli":
-            report = _run_cli("inspect", drawing, "--layout", "all", "--json")["inspect"]
-        else:
-            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                       "params": {"name": "cad_inspect", "arguments": {"file": drawing, "layout": "all"}}}
-            out = subprocess.check_output([str(RUST_BIN), "mcp"], text=True,
-                                          input=json.dumps(request) + "\n", timeout=60)
-            report = json.loads(json.loads(out)["result"]["content"][0]["text"])
-        calls = sum(json.loads(line)["node"] == "inspect.extract"
-                    for line in trace.read_text(encoding="utf-8").splitlines())
-        assert calls == report["layout_count"] == 4
+    trace = tmp_path / "cli"
+    monkeypatch.setenv("CADPEEK_TRACE_JSONL", str(trace))
+    report = _run_cli("inspect", drawing, "--layout", "all", "--json")["inspect"]
+    calls = sum(json.loads(line)["node"] == "inspect.extract"
+                for line in trace.read_text(encoding="utf-8").splitlines())
+    assert calls == report["layout_count"] == 4

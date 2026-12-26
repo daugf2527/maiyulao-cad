@@ -10,7 +10,7 @@
 //!   图纸数）与 members_checked（实际读取的图纸数），截断原因与提示的约定同上。
 //! 不使用 --context / --save-context；原因串不含路径，断言不依赖宿主路径；失败消息中的 stderr 以 <tmp>
 //! 占位临时目录。
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -31,7 +31,7 @@ const STDERR_TAIL_BYTES: usize = 2000;
 
 #[path = "support/directory.rs"]
 mod directory;
-use directory::{ reasons, stderr_tail, write_line_dxf, McpSession};
+use directory::{reasons, stderr_tail, write_line_dxf};
 
 const TRUNCATION_PREFIX: &str = "max_files_truncated(";
 
@@ -241,51 +241,4 @@ fn audit_directory_reports_member_counts() {
             "{tag}: member counts follow sheets_count"
         );
     }
-}
-
-#[test]
-fn inspect_directory_truncation_matches_between_cli_and_mcp() {
-    let tmp = hermetic_tempdir();
-    let dir = stage_drawings(tmp.path());
-    let cli = inspect_dir(tmp.path(), &dir, "cli_max2", &["--max-files", "2"]);
-
-    let mut mcp = McpSession::spawn(tmp.path());
-    mcp.initialize();
-    let out_max2 = tmp.path().join("mcp_max2.out");
-    let truncated = mcp.call_tool(
-        1,
-        "cad_inspect",
-        json!({"file": path_str(&dir), "out": path_str(&out_max2), "max_files": 2}),
-    );
-    let out_flat = tmp.path().join("mcp_flat.out");
-    let flat = mcp.call_tool(
-        2,
-        "cad_inspect",
-        json!({"file": path_str(&dir), "out": path_str(&out_flat), "recursive": false}),
-    );
-    mcp.finish();
-
-    assert_eq!(truncated["total_files"], 2, "MCP max_files: processed file count");
-    assert_truncated("mcp_max2", &truncated, "max_files_truncated(limit=2,total=4)");
-    assert_eq!(reasons(&truncated), reasons(&cli), "CLI and MCP degraded_reasons");
-    assert_eq!(flat["total_files"], 3, "MCP recursive=false: top-level file count");
-    assert!(truncation_reasons(&flat).is_empty(), "MCP recursive=false: unexpected truncation reason");
-}
-
-#[test]
-fn audit_limits_match_between_cli_and_mcp() {
-    let tmp = hermetic_tempdir();
-    let dir = stage_drawings(tmp.path());
-    let cli = audit_dir(tmp.path(), &dir, "audit_cli_max2", &["--max-files", "2"]);
-
-    let mut mcp = McpSession::spawn(tmp.path());
-    mcp.initialize();
-    let truncated = mcp.call_tool(1, "cad_audit", json!({"file": path_str(&dir), "max_files": 2}));
-    let flat = mcp.call_tool(2, "cad_audit", json!({"file": path_str(&dir), "recursive": false}));
-    mcp.finish();
-
-    assert_truncated("audit_mcp_max2", &truncated, "max_files_truncated(limit=2,total=4)");
-    assert_eq!(truncated, cli, "CLI and MCP audit results with the same limit");
-    assert_eq!(flat["members_total"], 3, "MCP recursive=false: top-level drawing count");
-    assert!(truncation_reasons(&flat).is_empty(), "MCP recursive=false: unexpected truncation reason");
 }

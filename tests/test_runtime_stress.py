@@ -101,8 +101,8 @@ def test_thread_matrix_1_2_4_rayon_x_mcp_workers() -> None:
                     "id": i + 1,
                     "method": "tools/call",
                     "params": {
-                        "name": "cad_query",
-                        "arguments": {"file": sample, "limit": 5},
+                        "name": "cad_eval",
+                        "arguments": {"code": f"return cad.query({json.dumps(sample)}, {{ limit: 5 }});"},
                     },
                 })
                 for i in range(8)
@@ -166,7 +166,7 @@ def test_100_round_cold_warm_cancel_broken_pipe_and_concurrent_write_stress(tmp_
             next_id += 2
             proc.stdin.write(json.dumps({
                 "jsonrpc": "2.0", "id": cid, "method": "tools/call",
-                "params": {"name": "cad_measure", "arguments": {"file": target}},
+                "params": {"name": "cad_eval", "arguments": {"code": f"return cad.measure({json.dumps(target)});"}},
             }) + "\n")
             proc.stdin.write(json.dumps({
                 "jsonrpc": "2.0", "method": "notifications/cancelled",
@@ -185,7 +185,7 @@ def test_100_round_cold_warm_cancel_broken_pipe_and_concurrent_write_stress(tmp_
             next_id += 1
             proc.stdin.write(json.dumps({
                 "jsonrpc": "2.0", "id": qid, "method": "tools/call",
-                "params": {"name": "cad_query", "arguments": {"file": target, "limit": 3}},
+                "params": {"name": "cad_eval", "arguments": {"code": f"return cad.query({json.dumps(target)}, {{ limit: 3 }});"}},
             }) + "\n")
             proc.stdin.flush()
             while True:

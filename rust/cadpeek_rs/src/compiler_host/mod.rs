@@ -69,7 +69,6 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "audit",
     "diff",
     "render",
-    "schema",
     "create",
     "importPdf",
     "edit",
@@ -99,7 +98,6 @@ const NATIVE_METHODS: &[&str] = &[
     "audit",
     "diff",
     "render",
-    "schema",
     "compileDrawing",
     "importPdf",
     "drawingCreate",
@@ -513,16 +511,6 @@ impl CadCompilerHost {
                 let po = self.resolve_str(raw_out)?;
                 render_call::render_file(&pi, &po, args.get(2).and_then(Value::as_object))
                     .map(HostReturn::Json)
-            }
-            "schema" => {
-                let verb = args.first().and_then(Value::as_str);
-                let val = match verb {
-                    Some(v) if !v.trim().is_empty() => {
-                        cad_plugin_api::generate_command_cli_schema_json(v)?
-                    }
-                    _ => cad_plugin_api::generate_cli_schema_json(),
-                };
-                Ok(HostReturn::Json(val))
             }
             "compileDrawing" => self.handle_compile_drawing(args).map_err(String::from),
             "importPdf" => self.handle_import_pdf(args),
@@ -1317,6 +1305,18 @@ pub(super) fn call_query_in_process(
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(200);
+    let expected_snapshot = opts
+        .and_then(|o| o.get("snapshot_version"))
+        .and_then(Value::as_str);
+    if let Some(source) = opts.and_then(|o| o.get("source")).and_then(Value::as_str) {
+        return crate::scene_ir::source::run(
+            path,
+            layout,
+            auto_rotate,
+            source,
+            crate::scene_ir::source::Action::Query { offset, limit },
+        );
+    }
     let group_hint = raw_group.and_then(canonical_query_group);
     let instances = crate::scene_ir::instance_mode(&etypes, instances, group_hint)?;
     let group_by = QueryFlagSpec {
@@ -1337,6 +1337,25 @@ pub(super) fn call_query_in_process(
         has_type_filter: !etypes.is_empty(),
     }
     .validate()?;
+    crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
+    if layout.eq_ignore_ascii_case("all") && !count_only && group_by.is_none() {
+        let layout_names = crate::list_target_layouts_for_all_file(path)?;
+        return crate::scene_ir::query_layouts_paged(
+            path,
+            &layout_names,
+            auto_rotate,
+            &layers,
+            if instances { &[] } else { &etypes },
+            block,
+            text.map(|p| (p, regex)),
+            instances,
+            include_points,
+            include_occluded,
+            offset,
+            limit,
+            |_| Ok(bbox),
+        );
+    }
 
     let filter = crate::scene_ir::SceneQueryFilter {
         bbox,
@@ -1379,6 +1398,121 @@ pub(super) fn call_query_in_process(
     }
 }
 
+fn resolve_measure_priors_opt(
+    path: &str,
+    opts: Option<&Map<String, Value>>,
+) -> Result<(Option<String>, Option<f64>, bool), crate::CadError> {
+    let context_arg = match opts {
+        Some(o) => crate::rule_pack_ctx::extract_mcp_context_arg(&Value::Object(o.clone()))?,
+        None => None,
+    };
+    let (_source_file, pack) =
+        crate::rule_pack_ctx::resolve_rule_pack_readonly(Path::new(path), context_arg.as_deref())?;
+    let explicit_unit = opts.and_then(|o| o.get("unit")).and_then(Value::as_str);
+    let explicit_scale = opts.and_then(|o| o.get("scale")).and_then(Value::as_f64);
+    let (eff_unit, eff_scale, unit_from_context) =
+        crate::rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale, &pack);
+    Ok((eff_unit.map(str::to_string), eff_scale, unit_from_context))
+}
+
+fn measure_all_layouts_in_process(
+    path: &str,
+    opts: Option<&Map<String, Value>>,
+    layers: &[String],
+    priors: (Option<&str>, Option<f64>, bool),
+) -> Result<Value, crate::CadError> {
+    let auto_rotate = !opts
+        .and_then(|o| o.get("no_rotate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let loops_mode = opts
+        .and_then(|o| o.get("loops"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let instances = opts
+        .and_then(|o| o.get("instances"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox"))).map_err(crate::CadError::from)?;
+    let offset = opts
+        .and_then(|o| o.get("offset"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    let limit = opts
+        .and_then(|o| o.get("limit"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(200);
+    let layout_names =
+        crate::list_target_layouts_for_all_file(path).map_err(crate::CadError::from)?;
+    if instances && !loops_mode {
+        let block = opts
+            .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
+            .and_then(Value::as_str);
+        return crate::scene_ir::query_layouts_paged(
+            path,
+            &layout_names,
+            auto_rotate,
+            layers,
+            &[],
+            block,
+            None,
+            true,
+            false,
+            false,
+            offset,
+            limit,
+            |_| Ok(bbox),
+        )
+        .map_err(crate::CadError::from);
+    }
+    let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
+    let include_vertices = !opts
+        .and_then(|o| o.get("no_vertices"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let min_area = opts
+        .and_then(|o| o.get("min_area"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let include_nonplot = opts
+        .and_then(|o| o.get("include_nonplot_layers"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_occluded = opts
+        .and_then(|o| o.get("include_occluded"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
+    let mut agg = crate::command_dispatch::MultiLayoutMeasureAggregator::new(loops_mode);
+    let req = crate::command_dispatch::LayoutMeasureRequest {
+        file: path,
+        auto_rotate,
+        layers,
+        layer_csv: layer_csv.as_deref(),
+        min_area,
+        include_vertices,
+        limit,
+        unit: priors.0,
+        scale: priors.1,
+        include_nonplot_layers: include_nonplot,
+        gap_tol,
+        include_occluded,
+        unit_from_context: priors.2,
+    };
+    let bb_tuple = bbox.map(|[a, b, c, d]| (a, b, c, d));
+    let mut layouts_data = Vec::with_capacity(layout_names.len());
+    for lay in &layout_names {
+        let res = agg.measure_layout(&req, lay, bb_tuple)?;
+        layouts_data.push(
+            serde_json::to_value(res).map_err(|e| crate::CadError::runtime(e.to_string()))?,
+        );
+    }
+    serde_json::to_value(agg.into_body(layouts_data))
+        .map_err(|e| crate::CadError::runtime(e.to_string()))
+}
+
 pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
@@ -1391,14 +1525,32 @@ pub(super) fn call_measure_in_process(
         .and_then(|o| o.get("no_rotate"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if let Some(source) = opts.and_then(|o| o.get("source")).and_then(Value::as_str) {
+        return crate::scene_ir::source::run(
+            path,
+            layout,
+            auto_rotate,
+            source,
+            crate::scene_ir::source::Action::Measure,
+        );
+    }
     let loops_mode = opts
         .and_then(|o| o.get("loops"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
-    let unit = opts.and_then(|o| o.get("unit")).and_then(Value::as_str);
-    let scale = opts.and_then(|o| o.get("scale")).and_then(Value::as_f64);
+    let (eff_unit, eff_scale, unit_from_context) =
+        resolve_measure_priors_opt(path, opts).map_err(|e| e.to_string())?;
+    if layout.eq_ignore_ascii_case("all") {
+        return measure_all_layouts_in_process(
+            path,
+            opts,
+            &layers,
+            (eff_unit.as_deref(), eff_scale, unit_from_context),
+        )
+        .map_err(|e| e.to_string());
+    }
     let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
     let include_nonplot = opts
         .and_then(|o| o.get("include_nonplot_layers"))
@@ -1413,45 +1565,50 @@ pub(super) fn call_measure_in_process(
             .and_then(|o| o.get("min_area"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
+        let include_vertices = !opts
+            .and_then(|o| o.get("no_vertices"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let limit = opts
             .and_then(|o| o.get("limit"))
             .and_then(Value::as_u64)
             .map(|n| n as usize)
             .unwrap_or(200);
-        let out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
+        let mut out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
             path,
             layout,
             auto_rotate,
             &layers,
             bbox,
             min_area,
-            true,
+            include_vertices,
             limit,
-            unit,
-            scale,
+            eff_unit.as_deref(),
+            eff_scale,
             include_nonplot,
             gap_tol,
             include_occluded,
         )?;
+        crate::command_dispatch::apply_measure_context_verified_to_loops(
+            &mut out,
+            unit_from_context,
+        );
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
-    let layer_csv = if layers.is_empty() {
-        None
-    } else {
-        Some(layers.join(","))
-    };
-    let out = crate::stats_impl_with_all_opts(
+    let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
+    let mut out = crate::stats_impl_with_all_opts(
         path,
         layout,
         auto_rotate,
         layer_csv.as_deref(),
         bbox.map(|[a, b, c, d]| (a, b, c, d)),
-        unit,
-        scale,
+        eff_unit.as_deref(),
+        eff_scale,
         include_nonplot,
         gap_tol,
         include_occluded,
     )?;
+    crate::command_dispatch::apply_measure_context_verified_to_stats(&mut out, unit_from_context);
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 
@@ -1497,11 +1654,37 @@ pub(super) fn call_audit_in_process(
         &layers,
         gap_tol,
     )?;
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "audit": audit,
         "health": health,
-    }))
+    });
+    if let Some(expr) = opts
+        .and_then(|o| o.get("lisp").or_else(|| o.get("lisp_expr")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cached = crate::load_cad_doc_cached(path)?;
+        let probe = match cad_sidecar::eval_autolisp(&cached.doc, expr) {
+            Ok(rep) => crate::native_enablers_bridge::LispProbeOut::Ok {
+                ok: true,
+                value: rep.value.to_json(),
+                steps_used: rep.steps_used,
+            },
+            Err(err) => crate::native_enablers_bridge::LispProbeOut::Err {
+                ok: false,
+                error: err.to_string(),
+            },
+        };
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "lisp_probe".to_string(),
+                serde_json::to_value(probe).map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn call_diff_in_process(

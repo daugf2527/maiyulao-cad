@@ -41,18 +41,6 @@ def _stats(path, binary):
             [binary, name, SAMPLE, "--csv-dir", path / (name + "-text")],
             capture_output=True, check=True, timeout=30,
         )
-    calls = [
-        {"jsonrpc": "2.0", "method": "tools/call", "id": i,
-         "params": {"name": name, "arguments": {"file": str(SAMPLE), "csv_dir": str(path / name)}}}
-        for i, name in enumerate(("cad_measure", "cad_stats"))
-    ]
-    result = subprocess.run(
-        [binary, "mcp", "--workspace", str(path)], input=b"".join(json.dumps(c).encode() + b"\n" for c in calls),
-        capture_output=True, check=True, timeout=30,
-    )
-    frames = [json.loads(line) for line in result.stdout.splitlines()]
-    assert sorted(frame["id"] for frame in frames) == [0, 1]
-    assert all(not frame["result"]["isError"] for frame in frames)
     blocks = [["block", "count", "dynamic_count", "layers"]]
     layers = [["layer", "entity_count", "total_length", "closed_area"]]
     for row in stats["by_block"]:
@@ -62,7 +50,7 @@ def _stats(path, binary):
                        f'{row["closed_area"]:.3f}'])
     assert len(layers) > 1 and len(blocks) > 1
     for tab, rows in [("blocks.csv", blocks), ("layers.csv", layers)]:
-        for invocation in ("measure", "measure-text", "stats-text", "cad_measure", "cad_stats"):
+        for invocation in ("measure", "measure-text", "stats-text"):
             assert (path / invocation / tab).read_bytes() == _csv_bytes(rows, "\n")
 
 
@@ -151,49 +139,4 @@ def test_stats_csv_requires_full_statistics_for_one_layout(tmp_path):
     assert {row["active_layout"] for row in json.loads(ordinary.stdout)["layouts_data"]} == {
         "Model", "Layout1",
     }
-
-    mcp_cases = [
-        ("cad_measure", {"layout": "ALL"}, False),
-        ("cad_stats", {"layout": "all"}, False),
-        ("cad_measure", {"layout": "Model", "loops": True}, False),
-        ("cad_measure", {"layout": "Model", "instances": True}, False),
-        ("cad_stats", {"layout": "Model", "instances": True}, False),
-        ("cad_measure", {"layout": "Model"}, True),
-        ("cad_stats", {"layout": "Layout1"}, True),
-        ("cad_stats", {"layout": "auto"}, True),
-    ]
-    calls = [
-        {"jsonrpc": "2.0", "method": "tools/call", "id": i,
-         "params": {"name": name, "arguments": {
-             "file": str(drawing), "csv_dir": str(tmp_path / f"mcp-{i}"), **arguments,
-         }}}
-        for i, (name, arguments, _) in enumerate(mcp_cases)
-    ]
-    ordinary_index = len(calls)
-    calls.append({"jsonrpc": "2.0", "method": "tools/call", "id": ordinary_index,
-                  "params": {"name": "cad_stats", "arguments": {
-                      "file": str(drawing), "layout": "all",
-                  }}})
-    result = subprocess.run(
-        [bin_path, "mcp", "--workspace", str(tmp_path)],
-        input="".join(json.dumps(call) + "\n" for call in calls),
-        capture_output=True, check=True, timeout=30, text=True,
-    )
-    replies = {frame["id"]: frame["result"] for frame in map(json.loads, result.stdout.splitlines())}
-    assert sorted(replies) == list(range(len(calls)))
-    for i, (tool, arguments, supported) in enumerate(mcp_cases):
-        out = tmp_path / f"mcp-{i}"
-        reply = replies[i]
-        if supported:
-            assert not reply["isError"], (tool, arguments, reply)
-            assert (out / "blocks.csv").read_bytes().startswith(codecs.BOM_UTF8)
-            assert (out / "layers.csv").read_bytes().startswith(codecs.BOM_UTF8)
-        elif not reply["isError"] or reason not in reply["content"][0]["text"] or out.exists():
-            failed.append((tool, arguments, reply["isError"], out.exists()))
-    ordinary_reply = replies[ordinary_index]
-    assert not ordinary_reply["isError"]
-    assert {
-        row["active_layout"]
-        for row in json.loads(ordinary_reply["content"][0]["text"])["layouts_data"]
-    } == {"Model", "Layout1"}
     assert not failed, failed

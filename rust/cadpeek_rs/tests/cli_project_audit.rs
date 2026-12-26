@@ -35,7 +35,7 @@ const STDERR_TAIL_BYTES: usize = 2000;
 
 #[path = "support/directory.rs"]
 mod directory;
-use directory::{ reasons, stderr_tail, write_line_dxf, McpSession};
+use directory::{reasons, stderr_tail, write_line_dxf};
 
 /// 公开样本 xref_office 的三张图纸
 const XREF_OFFICE: [&str; 3] = [
@@ -180,12 +180,6 @@ fn audit_directory_reads_drawing_number_from_paper_layout() {
         "drawing number source"
     );
     assert!(office.get("drawing_no_reason").is_none(), "a numbered sheet has no drawing_no_reason");
-
-    let mut mcp = McpSession::spawn(tmp.path());
-    mcp.initialize();
-    let via_mcp = mcp.call_tool(1, "cad_audit", json!({"file": path_str(&dir)}));
-    mcp.finish();
-    assert_eq!(via_mcp["project_graph"], cli["project_graph"], "MCP and CLI project graphs agree");
 }
 
 #[test]
@@ -571,23 +565,15 @@ fn project_audit_rejects_explicit_region_filters() {
     assert!(db.set_layout_reference(&sheet, "Layout", &reference));
     db.write(path_str(&dst)).expect("write sheet set");
 
-    let mut mcp = McpSession::spawn(tmp.path());
-    mcp.initialize();
-    let mut id = 1;
     for (tag, path) in [("dir", &dir), ("dst", &dst)] {
         let file = path_str(path);
         let (_, unfiltered) = audit(tmp.path(), &format!("{tag}_unfiltered"), file, None);
         assert_eq!(unfiltered["mode"], "project_graph");
         assert_eq!(unfiltered["members_checked"], 1);
 
-        let mut args = json!({"file": file, "bbox": null, "norm": null});
-        let with_nulls = mcp.call_tool(id, "cad_audit", args.clone());
-        assert_eq!(with_nulls["project_graph"], unfiltered["project_graph"]);
-        id += 1;
-
-        for (key, cli_value, mcp_value) in [
-            ("bbox", "100,100,200,200", json!([100, 100, 200, 200])),
-            ("norm", "0.7,0.7,0.95,0.95", json!("0.7,0.7,0.95,0.95")),
+        for (key, cli_value) in [
+            ("bbox", "100,100,200,200"),
+            ("norm", "0.7,0.7,0.95,0.95"),
         ] {
             let flag = format!("--{key}");
             let (exit, stdout, stderr) = run_cli(
@@ -600,22 +586,6 @@ fn project_audit_rejects_explicit_region_filters() {
             assert_eq!(cli_error["error_code"], "INVALID_ARGS");
             let guidance = "directory and .dst audits do not support bbox or norm";
             assert!(cli_error["message"].as_str().unwrap_or_default().contains(guidance));
-
-            args[key] = mcp_value;
-            let reply = mcp.call(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": {"name": "cad_audit", "arguments": args}
-            }));
-            id += 1;
-            let result = &reply["result"];
-            assert_eq!(result["isError"], true, "{tag} audit silently ignored {key}: {result}");
-            let err_text = result["content"][0]["text"].as_str().expect("MCP error text");
-            let mcp_error: Value = serde_json::from_str(err_text).expect("JSON error text");
-            assert_eq!(mcp_error["error_code"], cli_error["error_code"]);
-            assert!(mcp_error["message"].as_str().unwrap_or_default().contains(guidance));
-            args[key] = Value::Null;
         }
     }
 
@@ -624,10 +594,4 @@ fn project_audit_rejects_explicit_region_filters() {
         &["audit", path_str(&drawing), "--bbox", "100,100,200,200", "--json"], None,
     );
     assert_eq!(single["ok"], true);
-    let single = mcp.call_tool(id, "cad_audit", json!({
-        "file": path_str(&drawing),
-        "norm": [0.7, 0.7, 0.95, 0.95],
-    }));
-    assert_eq!(single["active_layout"], "Model");
-    mcp.finish();
 }

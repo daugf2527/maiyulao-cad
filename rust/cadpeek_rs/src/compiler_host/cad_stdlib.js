@@ -2663,7 +2663,6 @@ return {
   audit: function (path, opts) { return __native.audit(path, opts || {}); },
   diff: function (a, b, opts) { return __native.diff(a, b, opts || {}); },
   render: function (path, out, opts) { return __native.render(path, out, opts || {}); },
-  schema: function (verb) { return __native.schema(verb === undefined ? null : verb); },
   create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },
   importPdf: function (pdfPath, outPath, opts) { return __native.importPdf(pdfPath, outPath, opts || {}); },
   edit: function (path, tx, out, opts) { return __native.commitEdit(path, tx, out, opts || null); },

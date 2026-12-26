@@ -476,7 +476,6 @@ declare namespace cad {
   function diff(a: string, b: string, opts?: Opts): Result;
   /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a source_ref) draws that item alone into a PNG. */
   function render(path: string, out: string, opts?: Opts): Result;
-  function schema(verb?: string): Result;
   function create(spec: object, out: string, opts?: Opts): Result;
   /** Materialize a single page of a CAD-exported vector PDF into `*Model_Space` of an `AC1027` DXF/DWG (fails closed on raster-only or high-coverage hybrid scans unless `allowPartialHybrid: true`). */
   function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; allowPartialHybrid?: boolean }): Result;

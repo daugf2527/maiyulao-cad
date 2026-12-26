@@ -1,13 +1,11 @@
 #![cfg(feature = "cli")]
 //! Derived outputs must never replace a drawing the command reads.
 
-use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
 use acadrust::{
     entities::{Face3D, Line},
     types::Vector3,
     CadDocument, DwgWriter, DxfWriter, EntityType, Preview, PreviewFormat,
 };
-use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub mod support;
@@ -140,35 +138,5 @@ fn render_does_not_write_through_a_link_to_the_source() {
 
         let plain = tmp.path().join(format!("plain.{ext}"));
         assert_written(&["render", file, "-o", path_str(&plain)], &plain);
-    }
-}
-
-#[test]
-fn mcp_render_keeps_the_source_drawing() {
-    let tmp = hermetic_tempdir();
-    let plan = write_dwg_with_preview(tmp.path());
-    let before = std::fs::read(&plan).unwrap();
-    let file = path_str(&plan);
-    let png = tmp.path().join("plan.png");
-    let cfg = McpServerConfig {
-        profile: "full".to_string(),
-        workspace: Some(tmp.path().to_path_buf()),
-        ..Default::default()
-    };
-
-    for arguments in [
-        json!({"file": file, "out": file, "preview": true}),
-        // `overwrite` allows replacing another file, not the drawing being rendered.
-        json!({"file": file, "out": path_str(&png), "labels_json": file, "overwrite": true}),
-    ] {
-        let request = json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "cad_render", "arguments": arguments}
-        });
-        let reply = handle_mcp_message_with_config(&request.to_string(), &cfg).unwrap();
-        assert!(std::fs::read(&plan).unwrap() == before, "drawing changed: {reply}");
-        let reply: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(reply["result"]["isError"], true, "{reply}");
-        assert!(reply.to_string().contains(REFUSED), "{reply}");
     }
 }

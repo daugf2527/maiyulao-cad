@@ -191,28 +191,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// An omitted `limit` / `max_anomalies` is narrowed from these fallbacks, so they must stay
-    /// equal to the defaults the tools declare; otherwise the hint starts from a count the call
-    /// never used and can suggest a value that is not narrower than the real default.
+    /// Fallback defaults must match the CLI's default query/measure/audit limits.
     #[test]
     fn fallback_defaults_match_declared_defaults() {
-        let declared = |tool: &str, key: &str| -> u64 {
-            let spec = cad_plugin_api::COMMAND_SPECS
-                .iter()
-                .find(|s| s.mcp_tool_name == tool)
-                .unwrap_or_else(|| panic!("{tool} is a core tool"));
-            let arg = spec
-                .args
-                .iter()
-                .find(|a| a.name == key)
-                .unwrap_or_else(|| panic!("{tool} declares {key}"));
-            arg.default_json
-                .and_then(|d| d.parse().ok())
-                .unwrap_or_else(|| panic!("{tool}.{key} has an integer default"))
-        };
-        assert_eq!(declared("cad_query", "limit"), DEFAULT_LIMIT);
-        assert_eq!(declared("cad_measure", "limit"), DEFAULT_LIMIT);
-        assert_eq!(declared("cad_audit", "max_anomalies"), DEFAULT_MAX_ANOMALIES);
+        assert_eq!(DEFAULT_LIMIT, 200);
+        assert_eq!(DEFAULT_MAX_ANOMALIES, 150);
     }
 
     fn keys(value: &Value) -> Vec<&str> {

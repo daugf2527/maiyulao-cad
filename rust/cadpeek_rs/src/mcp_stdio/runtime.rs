@@ -38,8 +38,6 @@ struct Job {
     request: Value,
     framing: WireFraming,
     bytes: usize,
-    /// Session revision at admission; a later `initialize` does not change it.
-    protocol: McpProtocol,
 }
 
 struct Reply {
@@ -205,7 +203,6 @@ impl State {
             request,
             framing,
             bytes,
-            protocol: self.protocol,
         });
         None
     }
@@ -239,7 +236,6 @@ impl State {
         ticket: Ticket,
         body: Option<(String, Option<output::Permit>)>,
         framing: WireFraming,
-        resource: bool,
     ) {
         if let Some((body, permit)) = body {
             let frame = Reply {
@@ -252,14 +248,8 @@ impl State {
                 return;
             }
         }
-        // A resource read has no effects, so it is safe to retry.
-        let body = if resource {
-            busy(ticket.id.clone())
-        } else {
-            output_exceeded(&ticket.id)
-        };
         self.control(Reply {
-            body,
+            body: output_exceeded(&ticket.id),
             _permit: None,
             framing,
             ticket: Some(ticket),
@@ -321,7 +311,7 @@ impl Server {
         self.ready.wait(state).unwrap_or_else(|e| e.into_inner())
     }
 
-    fn route(&self, msg: String, framing: WireFraming, profile: &str) -> Option<String> {
+    fn route(&self, msg: String, framing: WireFraming) -> Option<String> {
         let cleaned = strip_optional_utf8_bom(msg.trim_start());
         let req: Value = match serde_json::from_str(cleaned) {
             Ok(v) => v,
@@ -341,7 +331,7 @@ impl Server {
                 }
                 None
             }
-            Some(method @ ("tools/call" | "resources/read")) => {
+            Some("tools/call") => {
                 let id = req.get("id")?;
                 if !valid_id(id) {
                     return Some(jsonrpc_error(
@@ -350,20 +340,8 @@ impl Server {
                         "Invalid Request: invalid id",
                     ));
                 }
-                if method == "tools/call" {
-                    if let Err(message) = check_call(req.get("params")) {
-                        return Some(jsonrpc_error(id.clone(), -32602, message));
-                    }
-                } else {
-                    // Only the URI is checked here; the worker checks the target on disk.
-                    let uri = match resource_uri(req.get("params")) {
-                        Ok(uri) => uri,
-                        Err(message) => return Some(jsonrpc_error(id.clone(), -32602, message)),
-                    };
-                    if resources::parse_uri(uri).is_none() {
-                        let not_found = output::resource_not_found(id, &json!(uri));
-                        return Some(not_found.to_string());
-                    }
+                if let Err(message) = check_call(req.get("params")) {
+                    return Some(jsonrpc_error(id.clone(), -32602, message));
                 }
                 let bytes = heap_bytes(&req)
                     .saturating_add(size_of::<Job>())
@@ -381,20 +359,20 @@ impl Server {
                 if req.get("id").is_some_and(valid_id) {
                     self.state().protocol = protocol;
                 }
-                handle_request_with_config(&req, profile, &self.config, protocol)
+                handle_request_with_config(&req, &self.config, protocol)
             }
             _ => {
                 let protocol = self.state().protocol;
-                handle_request_with_config(&req, profile, &self.config, protocol)
+                handle_request_with_config(&req, &self.config, protocol)
             }
         }
     }
 
-    fn read(&self, reader: &mut impl BufRead, profile: &str) {
+    fn read(&self, reader: &mut impl BufRead) {
         while self.state().error.is_none() {
             let (body, framing, fatal_reason) = match read_next_mcp_message_ex(reader) {
                 Ok(None) => break,
-                Ok(Some((msg, framing))) => (self.route(msg, framing, profile), framing, None),
+                Ok(Some((msg, framing))) => (self.route(msg, framing), framing, None),
                 Err(e) => {
                     let fatal = (!e.recoverable).then(|| e.message.clone());
                     (
@@ -450,26 +428,19 @@ impl Server {
                 request,
                 framing,
                 bytes,
-                protocol,
             } = job;
-            let resource = request.get("method").and_then(Value::as_str) == Some("resources/read");
             let body = with_request(Some(ticket.flag.clone()), || {
                 debug_assert!(current_request().is_some());
                 if request_cancelled() {
                     return None;
                 }
-                let params = request.get("params");
-                if resource {
-                    handle_resources_read(&ticket.id, params, &self.output, protocol, &self.config)
-                } else {
-                    handle_tools_call(&ticket.id, params, &self.output, protocol, &self.config)
-                }
+                handle_tools_call(&ticket.id, request.get("params"), &self.output, &self.config)
             });
             drop(request);
             let mut state = self.state();
             state.job_bytes -= bytes;
             if !ticket.cancelled() && state.error.is_none() {
-                state.reply(ticket, body, framing, resource);
+                state.reply(ticket, body, framing);
             } else {
                 state.finish(&ticket);
             }
@@ -510,7 +481,6 @@ impl Server {
 pub(super) fn serve<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
-    profile: &str,
     server: Arc<Server>,
 ) -> Result<(), String> {
     let mut workers = Vec::new();
@@ -543,7 +513,7 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
                 service.stop("MCP writer panicked".into());
             }
         });
-        server.read(reader, profile);
+        server.read(reader);
         let start = Instant::now();
         while !output.is_finished() || workers.iter().any(|w| !w.is_finished()) {
             if server.state().error.is_some() || start.elapsed() >= DRAIN {
@@ -574,7 +544,6 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
 
 #[cfg(unix)]
 pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
-    let profile = config.profile.clone();
     let server = Arc::new(Server::with_config(config));
     let stopped = || {
         let signal = server.clone();
@@ -584,20 +553,15 @@ pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), S
         .map_err(|e| format!("MCP stdin setup failed: {e}"))?;
     let mut output = InterruptiblePipe::new(io::stdout(), stopped(), Some(WRITE_TIMEOUT))
         .map_err(|e| format!("MCP stdout setup failed: {e}"))?;
-    serve(&mut io::BufReader::new(input), &mut output, &profile, server)
+    serve(&mut io::BufReader::new(input), &mut output, server)
 }
 
 #[cfg(not(unix))]
 pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
-    let profile = config.profile.clone();
     let server = Arc::new(Server::with_config(config));
     let mut reader = io::BufReader::new(io::stdin());
     let mut writer = io::stdout();
-    serve(&mut reader, &mut writer, &profile, server)
-}
-
-pub(super) fn stdio(profile: &str) -> Result<(), String> {
-    stdio_with_config(policy::McpServerConfig::with_profile(profile))
+    serve(&mut reader, &mut writer, server)
 }
 
 #[cfg(test)]
@@ -667,17 +631,6 @@ mod tests {
     }
 
     #[test]
-    fn admission_snapshots_protocol_into_job() {
-        let mut state = State::default();
-        state.protocol = McpProtocol::V2025_06_18;
-        assert!(state.try_send(json!(1), Value::Null, Newline, 1).is_none());
-        state.protocol = McpProtocol::V2024_11_05;
-        assert_eq!(state.jobs[0].protocol, McpProtocol::V2025_06_18);
-        assert!(state.try_send(json!(2), Value::Null, Newline, 1).is_none());
-        assert_eq!(state.jobs[1].protocol, McpProtocol::V2024_11_05);
-    }
-
-    #[test]
     fn cancellation_reclaims_queued_frame_before_writer_resumes() {
         let budget = Arc::new(output::Budget::new(1024));
         let mut state = State::default();
@@ -694,7 +647,7 @@ mod tests {
         };
         let encode = || output::encode(&budget, &id, &call, Ok((json!({"text":"hello"}), None)));
         let (body, permit) = encode().unwrap();
-        state.reply(ticket, Some((body, Some(permit))), Newline, false);
+        state.reply(ticket, Some((body, Some(permit))), Newline);
         assert!(encode().is_none());
         drop(state.cancel(&id));
         assert_eq!(state.replies.bytes, 0);
@@ -707,22 +660,20 @@ mod tests {
         let service = Server::default();
         for i in 0..=MAX_JOBS {
             let msg =
-                json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"cad_query"},"id":i});
-            let response = service.route(msg.to_string(), Newline, "core");
+                json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"cad_eval"},"id":i});
+            let response = service.route(msg.to_string(), Newline);
             assert_eq!(response.is_some(), i == MAX_JOBS);
         }
         let ping = service
             .route(
                 r#"{"jsonrpc":"2.0","method":"ping","id":99}"#.into(),
                 ContentLength,
-                "core",
             )
             .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&ping).unwrap()["id"], 99);
         service.route(
             r#"{"method":"notifications/cancelled","params":{"requestId":3}}"#.into(),
             Newline,
-            "core",
         );
         assert_eq!(service.state().jobs.len(), MAX_JOBS - 1);
     }
@@ -763,8 +714,8 @@ mod tests {
             (Value::Null, json!({}), -32600),
             (json!(1), json!([]), -32602),
         ] {
-            let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"cad_query","arguments":args}});
-            let result = service.route(msg.to_string(), Newline, "core").unwrap();
+            let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"cad_eval","arguments":args}});
+            let result = service.route(msg.to_string(), Newline).unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&result).unwrap()["error"]["code"],
                 code
@@ -777,7 +728,7 @@ mod tests {
             ("2026-06-30", "2025-11-25", McpProtocol::V2025_11_25),
         ] {
             let msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":request}});
-            let result = service.route(msg.to_string(), Newline, "core").unwrap();
+            let result = service.route(msg.to_string(), Newline).unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&result).unwrap()["result"]["protocolVersion"],
                 expected
@@ -791,12 +742,12 @@ mod tests {
         let service = Server::default();
         let notification = json!({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18"}});
         assert!(service
-            .route(notification.to_string(), Newline, "core")
+            .route(notification.to_string(), Newline)
             .is_none());
         assert_eq!(service.state().protocol, McpProtocol::default());
 
         let invalid = json!({"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
-        let result = service.route(invalid.to_string(), Newline, "core").unwrap();
+        let result = service.route(invalid.to_string(), Newline).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&result).unwrap()["error"]["code"],
             -32600
@@ -805,27 +756,23 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_reads_negotiated_protocol() {
+    fn tools_list_exposes_only_cad_eval_and_negotiates_protocol() {
         let service = Server::default();
         let tools_list = || {
             service
                 .route(
                     r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.into(),
                     Newline,
-                    "core",
                 )
                 .unwrap()
         };
         assert!(!tools_list().contains("\"outputSchema\""));
+        assert!(tools_list().contains("\"cad_eval\""));
 
         let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
-        service.route(init.to_string(), Newline, "core").unwrap();
+        service.route(init.to_string(), Newline).unwrap();
         assert_eq!(service.state().protocol, McpProtocol::V2025_06_18);
-        // CADPEEK_MCP_STRUCTURED is only read here; its effect is covered by subprocess tests.
-        assert_eq!(
-            tools_list().contains("\"outputSchema\""),
-            structured_output_enabled()
-        );
+        assert!(!tools_list().contains("\"outputSchema\""));
     }
 
     #[test]
@@ -835,7 +782,7 @@ mod tests {
             id: json!(42),
             flag: Arc::new(AtomicBool::new(false)),
         };
-        state.reply(ticket, None, ContentLength, false);
+        state.reply(ticket, None, ContentLength);
         let frame = state.control.pop().unwrap();
         let result: Value = serde_json::from_str(&frame.body).unwrap();
         assert_eq!(result["id"], 42);
@@ -848,67 +795,22 @@ mod tests {
     }
 
     #[test]
-    fn saturated_reply_queue_answers_resource_read_busy() {
-        let mut state = State::default();
-        let ticket = Ticket {
-            id: json!(42),
-            flag: Arc::new(AtomicBool::new(false)),
-        };
-        state.reply(ticket, None, ContentLength, true);
-        let frame = state.control.pop().unwrap();
-        let result: Value = serde_json::from_str(&frame.body).unwrap();
-        assert_eq!(result["id"], 42);
-        assert_eq!(result["error"]["code"], -32001);
-        assert_eq!(result["error"]["data"], json!({"retryable":true}));
-        assert_eq!(frame.framing, ContentLength);
-    }
-
-    #[test]
-    fn resources_read_is_admitted_like_tools_call() {
+    fn resources_read_is_answered_not_found_without_queueing() {
         let service = Server::default();
         let read = |id: Value, uri: Value| {
             let msg = json!({"jsonrpc":"2.0","id":id,"method":"resources/read","params":{"uri":uri}});
-            service.route(msg.to_string(), Newline, "core")
+            service.route(msg.to_string(), Newline)
         };
-        assert!(read(json!(1), json!("maiyulao-cad://measure//tmp/a.dwg")).is_none());
-        assert_eq!(service.state().jobs.len(), 1);
-        assert!(service.state().active.contains_key(&json!(1)));
-        let duplicate: Value =
-            serde_json::from_str(&read(json!(1), json!("maiyulao-cad://measure//tmp/a.dwg")).unwrap())
-                .unwrap();
-        assert_eq!(duplicate["error"]["code"], -32600);
-
-        // An unknown or malformed URI is answered by the reader and never queued.
-        for (id, uri) in [
-            (2, json!("maiyulao-cad://measure/a.dwg")),
-            (3, json!("maiyulao-cad://render//tmp/a.dwg")),
-        ] {
-            let frame: Value = serde_json::from_str(&read(json!(id), uri.clone()).unwrap()).unwrap();
-            assert_eq!(
-                frame,
-                json!({"jsonrpc":"2.0","id":id,"error":{
-                    "code":-32002,"message":"Resource not found","data":{"uri":uri}
-                }})
-            );
-        }
-        // So are invalid params: a URI that is missing, null or not a string.
-        let invalid_params = |id: u64, message: &str| {
-            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message}})
-        };
-        let frame: Value = serde_json::from_str(&read(json!(4), json!(5)).unwrap()).unwrap();
-        assert_eq!(frame, invalid_params(4, "Invalid params: resource 'uri' must be a string"));
-        let frame: Value = serde_json::from_str(&read(json!(5), Value::Null).unwrap()).unwrap();
-        assert_eq!(frame, invalid_params(5, "Invalid params: missing resource 'uri'"));
-        let msg = json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{}});
-        let frame: Value =
-            serde_json::from_str(&service.route(msg.to_string(), Newline, "core").unwrap()).unwrap();
-        assert_eq!(frame, invalid_params(6, "Invalid params: missing resource 'uri'"));
-        let invalid: Value =
-            serde_json::from_str(&read(Value::Null, json!("maiyulao-cad://measure//tmp/a.dwg")).unwrap())
-                .unwrap();
-        assert_eq!(invalid["error"]["code"], -32600);
-        assert_eq!(service.state().jobs.len(), 1);
-        assert_eq!(service.state().active.len(), 1);
+        let uri = json!("maiyulao-cad://measure//tmp/a.dwg");
+        let frame: Value = serde_json::from_str(&read(json!(1), uri.clone()).unwrap()).unwrap();
+        assert_eq!(
+            frame,
+            json!({"jsonrpc":"2.0","id":1,"error":{
+                "code":-32002,"message":"Resource not found","data":{"uri":uri}
+            }})
+        );
+        assert!(service.state().jobs.is_empty());
+        assert!(service.state().active.is_empty());
     }
 
     #[test]

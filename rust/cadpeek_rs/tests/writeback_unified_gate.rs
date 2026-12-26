@@ -1024,7 +1024,6 @@ fn concurrent_create_same_target_allows_exactly_one_winner() {
 #[test]
 fn annotate_xref_overlay_preserves_base_for_dwg_dxf_and_mcp() {
     use _rust_core::fidelity_ext::{collect_xref_status_rs, resolve_xrefs_rs};
-    use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
     use acadrust::{DwgReader, DxfReader};
     use sha2::{Digest, Sha256};
 
@@ -1205,36 +1204,6 @@ fn annotate_xref_overlay_preserves_base_for_dwg_dxf_and_mcp() {
         EntityType::Text(t) if e.common().layer == "AI_REVIEW_NOTES" && t.value.contains("核对柱截面尺寸")
     )));
 
-    // 4. MCP `cad_annotate` with `overlay: true`
-    let mcp_out_dwg = dir.path().join("mcp_overlay.dwg");
-    let cfg = McpServerConfig {
-        profile: "full".to_string(),
-        workspace: Some(dir.path().to_path_buf()),
-        allow_external_output: false,
-        allow_external_xrefs: false,
-        ..Default::default()
-    };
-    let mcp_req = json!({
-        "jsonrpc": "2.0",
-        "id": 42,
-        "method": "tools/call",
-        "params": {
-            "name": "cad_annotate",
-            "arguments": {
-                "file": base_dwg.to_str().expect("utf8"),
-                "out": mcp_out_dwg.to_str().expect("utf8"),
-                "overlay": true,
-                "notes": [{"x": 120.0, "y": 240.0, "message": "MCP overlay check"}]
-            }
-        }
-    });
-    let mcp_raw = handle_mcp_message_with_config(&mcp_req.to_string(), &cfg)
-        .expect("mcp cad_annotate reply");
-    let mcp_resp: Value = serde_json::from_str(&mcp_raw).expect("parse mcp resp");
-    assert!(
-        !mcp_resp["result"]["isError"].as_bool().unwrap_or(false),
-        "MCP cad_annotate overlay returned error: {mcp_resp}"
-    );
     let overlay_dxf_size = fs::metadata(&out_dxf).expect("overlay dxf meta").len() as usize;
     eprintln!(
         "[XREF_OVERLAY_BENCH] source_ac1015={} B, overlay_dwg={} B ({:.2}%), overlay_dxf={} B ({:.2}%)",
@@ -1244,19 +1213,7 @@ fn annotate_xref_overlay_preserves_base_for_dwg_dxf_and_mcp() {
         overlay_dxf_size,
         (overlay_dxf_size as f64) * 100.0 / (orig_size as f64),
     );
-    let mcp_body: Value = serde_json::from_str(
-        mcp_resp["result"]["content"][0]["text"]
-            .as_str()
-            .expect("mcp text"),
-    )
-    .expect("parse mcp body");
-    assert_eq!(mcp_body["ok"], true);
-    assert_eq!(mcp_body["degraded"], false);
-    assert_eq!(mcp_body["overlay_mode"], true);
-    assert_eq!(mcp_body["xref_type"], "overlay");
-    assert_eq!(mcp_body["xref_base_path"], "sample_AC1015.dwg");
-
-    // Final SHA-256 guarantee: source file was never modified across all 3 runs.
+    // Final SHA-256 guarantee: source file was never modified across all runs.
     assert_eq!(
         Sha256::digest(fs::read(&base_dwg).expect("reread base final")),
         orig_sha256

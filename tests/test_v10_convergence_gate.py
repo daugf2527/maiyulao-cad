@@ -196,7 +196,7 @@ def test_thin_python_wrapper_and_mcp_and_adversarial_gates(tmp_path: Path):
     st_scaled = cadpeek.stats_drawing(dxf_p, unit="mm", scale=100.0)
     assert (st_scaled.get("total_net_area_m2") or 0.0) > 0.0
 
-    # 3. Verify native `maiyulao-cad mcp` stdio defaults to compiler (`cad_eval`) and `--profile core` exposes 7 legacy tools
+    # 3. Verify native `maiyulao-cad mcp` stdio exposes only `cad_eval` and rejects legacy `--profile`
     if RUST_BIN.is_file():
         req = (
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}\n'
@@ -209,10 +209,7 @@ def test_thin_python_wrapper_and_mcp_and_adversarial_gates(tmp_path: Path):
         assert default_tools == ["cad_eval"]
 
         proc = subprocess.run([str(RUST_BIN), "mcp", "--profile", "core"], input=req, capture_output=True, text=True, timeout=15)
-        assert proc.returncode == 0, proc.stderr
-        lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
-        tools = [t["name"] for t in lines[1]["result"]["tools"]]
-        assert len(tools) == 7 and "cad_inspect" in tools and "cad_measure" in tools
+        assert proc.returncode != 0
 
     # 4. Adversarial: --unit mm --scale 100 scaling check
     m_doc = ezdxf.new("R2010")
@@ -467,10 +464,11 @@ def test_multilayout_pages_share_order_and_keep_layout_sources(tmp_path: Path):
         assert layout["loops"][0]["vertices"] == []
     calls.append(("measure", dict(loops=True, no_vertices=True, limit=1), loops, "layouts_data"))
     requests = [json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call",
-                            "params": {"name": "cad_" + verb, "arguments": dict(
-                                opts, file=str(path), layout="all")}})
+                            "params": {"name": "cad_eval", "arguments": {
+                                "code": f"return cad.{verb}({json.dumps(path.name)}, {json.dumps(dict(opts, layout='all'))});"}}})
                 for i, (verb, opts, _, _) in enumerate(calls, 1)]
-    result = subprocess.run([str(RUST_BIN), "mcp"], input="\n".join(requests) + "\n",
+    result = subprocess.run([str(RUST_BIN), "mcp", "--workspace", str(path.parent)],
+                            input="\n".join(requests) + "\n",
                             text=True, capture_output=True, timeout=60, check=True)
     messages = [json.loads(s) for s in result.stdout.splitlines()]
     assert len(messages) == len(requests)
@@ -478,7 +476,7 @@ def test_multilayout_pages_share_order_and_keep_layout_sources(tmp_path: Path):
     for i, (_, _, expected, field) in enumerate(calls, 1):
         reply = replies[i]
         assert not reply.get("isError"), reply
-        page = json.loads(reply["content"][0]["text"])
+        page = json.loads(reply["content"][0]["text"])["result"]
         assert page[field] == expected[field]
         for name in ("layout_count", "total", "offset", "returned", "next_offset", "truncated"):
             if name in expected:
@@ -525,17 +523,18 @@ def test_multilayout_reports_input_loss_after_page_fills(tmp_path: Path):
             assert issue["cycle_refs_count"] == 1 and issue["missing_xrefs_count"] == 1
             assert issue["degraded_reasons"] == paper["degraded_reasons"]
             requests.append(json.dumps({"jsonrpc": "2.0", "id": len(pages), "method": "tools/call",
-                                        "params": {"name": "cad_" + verb, "arguments": dict(
-                                            opts, file=str(path), layout="all", offset=offset, limit=1)}}))
+                                        "params": {"name": "cad_eval", "arguments": {
+                                            "code": f"return cad.{verb}({json.dumps(path.name)}, {json.dumps(dict(opts, layout='all', offset=offset, limit=1))});"}}}))
             pages.append(page)
-    proc = subprocess.run([str(RUST_BIN), "mcp"], input="\n".join(requests) + "\n",
+    proc = subprocess.run([str(RUST_BIN), "mcp", "--workspace", str(path.parent)],
+                          input="\n".join(requests) + "\n",
                           text=True, capture_output=True, timeout=30, check=True)
     replies = {r["id"]: r["result"] for r in map(json.loads, proc.stdout.splitlines())}
     assert len(replies) == len(pages)
     for idx, expected in enumerate(pages):
         reply = replies[idx]
         assert not reply.get("isError"), reply
-        actual = json.loads(reply["content"][0]["text"])
+        actual = json.loads(reply["content"][0]["text"])["result"]
         for key in ("layout_diagnostics", "truncated", "next_offset", "degraded", "degraded_reasons"):
             assert actual[key] == expected[key]
 
@@ -618,35 +617,4 @@ def test_v10_bbox_containment_filtered_search_any_text_and_mcp_measure_offset(tm
             break
         off = page["next_offset"]
     assert paged_texts == q_texts
-
-    # 4. MCP cad_query(text+bbox+layers) and cad_measure(instances=true, offset=1, limit=1)
-    if RUST_BIN.is_file():
-        mcp_reqs = "\n".join([
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "cad_query",
-                "arguments": {"file": str(box_dxf), "text": "剖面", "layers": ["LAY_A"], "bbox": [0, 0, 420, 100]}
-            }}),
-            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                "name": "cad_measure",
-                "arguments": {"file": str(box_dxf), "instances": True, "offset": 1, "limit": 1}
-            }}),
-        ]) + "\n"
-        proc = subprocess.run([str(RUST_BIN), "mcp", "--profile", "core"], input=mcp_reqs, capture_output=True, text=True, timeout=30)
-        assert proc.returncode == 0, proc.stderr
-        resps = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
-        assert len(resps) == 3
-
-        by_id = {r["id"]: r for r in resps}
-        assert set(by_id.keys()) == {1, 2, 3}
-
-        tools = {t["name"]: t for t in by_id[1]["result"]["tools"]}
-        assert "ANY_TEXT" in tools["cad_query"]["inputSchema"]["properties"]["types"]["description"]
-        assert "offset" in tools["cad_measure"]["inputSchema"]["properties"]
-
-        q_body = json.loads(by_id[2]["result"]["content"][0]["text"])
-        assert q_body["hit_count"] == 1 and "剖面底层标签" in q_body["hits"][0]["text"]
-
-        m_body = json.loads(by_id[3]["result"]["content"][0]["text"])
-        assert m_body["total"] == 2 and m_body["offset"] == 1 and m_body["returned"] == 1
 

@@ -1,7 +1,7 @@
 #![cfg(feature = "cli")]
 //! 3-End Contract Parity Tests (Wave 2 PR-2C/2D):
 //! Verifies complete elimination of B4 drifts 1..7 across CLI (`maiyulao-cad`),
-//! MCP (`handle_mcp_message_with_config`), and PyO3 core builders
+//! and PyO3 core builders
 //! (`command_dispatch::pyo3_*_json`), plus strongly-typed `SceneSummarySignals`,
 //! `BlockDefinitionOut`, and pre-serialization `save_context` finalization.
 
@@ -16,13 +16,12 @@ use acadrust::objects::{ObjectType, UnderlayDefinition};
 use acadrust::tables::BlockRecord;
 use acadrust::types::{Color, LineWeight, Vector2, Vector3};
 use acadrust::{CadDocument, DxfWriter, EntityType};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use _rust_core::command_dispatch::{
     self, ContextOpts, DiffRequest, Pyo3BlockInstancesOpts, Pyo3QueryOpts, Pyo3StatsOpts,
     QueryFinalizeOpts,
 };
-use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
 use _rust_core::{clear_cad_doc_cache, elicitation_eval, scene_ir};
 
 pub mod support;
@@ -42,43 +41,6 @@ fn run_cli_json(args: &[&str]) -> (i32, Value) {
         )
     });
     (code, parsed)
-}
-
-fn run_mcp_tool(tool: &str, arguments: Value, workspace: &Path) -> (bool, Value) {
-    let cfg = McpServerConfig {
-        profile: "full".to_string(),
-        workspace: Some(workspace.to_path_buf()),
-        allow_external_output: false,
-        allow_external_xrefs: false,
-        ..Default::default()
-    };
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": tool,
-            "arguments": arguments
-        }
-    });
-    let resp_raw =
-        handle_mcp_message_with_config(&req.to_string(), &cfg).expect("tools/call must reply");
-    let resp: Value = serde_json::from_str(&resp_raw).expect("valid json-rpc response");
-    assert!(
-        resp.get("error").is_none(),
-        "unexpected json-rpc protocol error for {tool}: {resp}"
-    );
-    let result = &resp["result"];
-    let is_error = result
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let text = result["content"][0]["text"]
-        .as_str()
-        .unwrap_or_else(|| panic!("missing text payload in MCP result: {result}"));
-    let body: Value = serde_json::from_str(text)
-        .unwrap_or_else(|e| panic!("MCP text payload is not JSON ({e}): {text}"));
-    (is_error, body)
 }
 
 fn build_parity_dxf(path: &Path) {
@@ -173,13 +135,11 @@ domain = "aec"
     let (rc_cli_ins, cli_ins_wrap) = run_cli_json(&["inspect", file, "--json"]);
     assert_eq!(rc_cli_ins, 0);
     let cli_ins = &cli_ins_wrap["inspect"];
-    let (err_mcp_ins, mcp_ins) = run_mcp_tool("cad_inspect", json!({"file": file}), tmp.path());
-    assert!(!err_mcp_ins, "mcp inspect failed: {mcp_ins}");
     let (py_ins_s, _) = command_dispatch::pyo3_inspect_json(file, "auto", true, false)
         .expect("pyo3 inspect");
     let py_ins: Value = serde_json::from_str(&py_ins_s).expect("parse py inspect");
 
-    for (tag, v) in [("cli", cli_ins), ("mcp", &mcp_ins), ("pyo3", &py_ins)] {
+    for (tag, v) in [("cli", cli_ins), ("pyo3", &py_ins)] {
         assert_eq!(
             v["context_applied"]["context"]["base_unit"].as_str(),
             Some("mm"),
@@ -195,8 +155,6 @@ domain = "aec"
     // 2. Measure / Stats: CLI vs MCP vs PyO3 all apply base_unit + scale + context_verified
     let (rc_cli_m, cli_m) = run_cli_json(&["measure", file, "--json"]);
     assert_eq!(rc_cli_m, 0);
-    let (err_mcp_m, mcp_m) = run_mcp_tool("cad_measure", json!({"file": file}), tmp.path());
-    assert!(!err_mcp_m, "mcp measure failed: {mcp_m}");
     let (py_m_s, _) = command_dispatch::pyo3_stats_json(&Pyo3StatsOpts {
         path: file,
         layout: "auto",
@@ -213,7 +171,7 @@ domain = "aec"
     .expect("pyo3 stats");
     let py_m: Value = serde_json::from_str(&py_m_s).expect("parse py stats");
 
-    for (tag, v) in [("cli", &cli_m), ("mcp", &mcp_m), ("pyo3", &py_m)] {
+    for (tag, v) in [("cli", &cli_m), ("pyo3", &py_m)] {
         assert_eq!(
             v["units_source"].as_str(),
             Some("context_verified"),
@@ -229,19 +187,12 @@ domain = "aec"
             "{tag} measure missing context_applied.context.scale"
         );
     }
-    assert_eq!(cli_m["total_net_area_m2"], mcp_m["total_net_area_m2"]);
     assert_eq!(cli_m["total_net_area_m2"], py_m["total_net_area_m2"]);
 
     // 3. Query (instances + include_blocks): CLI vs MCP vs PyO3 all emit typed `blocks` + `context_applied`
     let (rc_cli_q, cli_q) =
         run_cli_json(&["query", file, "--instances", "--include-blocks", "--json"]);
     assert_eq!(rc_cli_q, 0);
-    let (err_mcp_q, mcp_q) = run_mcp_tool(
-        "cad_query",
-        json!({"file": file, "instances": true, "include_blocks": true}),
-        tmp.path(),
-    );
-    assert!(!err_mcp_q, "mcp query failed: {mcp_q}");
     let py_q_s = command_dispatch::pyo3_query_json(&Pyo3QueryOpts {
         path: file,
         layout: "auto",
@@ -265,7 +216,7 @@ domain = "aec"
     .expect("pyo3 query instances");
     let py_q: Value = serde_json::from_str(&py_q_s).expect("parse py query");
 
-    for (tag, v) in [("cli", &cli_q), ("mcp", &mcp_q), ("pyo3", &py_q)] {
+    for (tag, v) in [("cli", &cli_q), ("pyo3", &py_q)] {
         let blocks = v["blocks"].as_array().unwrap_or_else(|| {
             panic!("{tag} query instances missing blocks array: {v}")
         });
@@ -297,12 +248,10 @@ domain = "aec"
     // 5. Audit: CLI vs MCP vs PyO3 all auto-select domain="aec", emit dim_anomalies_total/truncated & db_integrity
     let (rc_cli_a, cli_a) = run_cli_json(&["audit", file, "--json"]);
     assert_eq!(rc_cli_a, 0);
-    let (err_mcp_a, mcp_a) = run_mcp_tool("cad_audit", json!({"file": file}), tmp.path());
-    assert!(!err_mcp_a, "mcp audit failed: {mcp_a}");
     let py_a_s = command_dispatch::pyo3_audit_json(file, "auto", true, None).expect("pyo3 audit");
     let py_a: Value = serde_json::from_str(&py_a_s).expect("parse py audit");
 
-    for (tag, v) in [("cli", &cli_a), ("mcp", &mcp_a), ("pyo3", &py_a)] {
+    for (tag, v) in [("cli", &cli_a), ("pyo3", &py_a)] {
         assert_eq!(v["domain"], "aec", "{tag} audit domain mismatch");
         assert_eq!(v["dim_anomalies_total"].as_u64(), Some(1), "{tag} dim_anomalies_total");
         assert_eq!(v["dim_anomalies_truncated"].as_bool(), Some(false), "{tag} dim_anomalies_truncated");
@@ -359,25 +308,13 @@ fn drift2_query_aggregate_and_source_apply_context_without_scene_summary_slow_pa
     // CLI count-only, group-by, and source all carry context_applied matching MCP
     let (rc_cnt, cli_cnt) = run_cli_json(&["query", file, "--layout", "Model", "--count-only"]);
     assert_eq!(rc_cnt, 0);
-    let (err_cnt, mcp_cnt) = run_mcp_tool(
-        "cad_query",
-        json!({"file": file, "layout": "Model", "count_only": true}),
-        tmp.path(),
-    );
-    assert!(!err_cnt);
-    assert_eq!(cli_cnt["context_applied"], mcp_cnt["context_applied"]);
+    assert_eq!(cli_cnt["context_applied"]["context"]["base_unit"], "mm");
     assert_eq!(cli_cnt["context_applied"]["context"]["base_unit"], "mm");
 
     let (rc_grp, cli_grp) =
         run_cli_json(&["query", file, "--layout", "Model", "--group-by", "layer"]);
     assert_eq!(rc_grp, 0);
-    let (err_grp, mcp_grp) = run_mcp_tool(
-        "cad_query",
-        json!({"file": file, "layout": "Model", "group_by": "layer"}),
-        tmp.path(),
-    );
-    assert!(!err_grp);
-    assert_eq!(cli_grp["context_applied"], mcp_grp["context_applied"]);
+    assert_eq!(cli_grp["context_applied"]["context"]["base_unit"], "mm");
 
     // Grab an entity handle for --source
     let (rc_q1, q1) = run_cli_json(&["query", file, "--layout", "Model", "--limit", "1", "--json"]);
@@ -387,16 +324,8 @@ fn drift2_query_aggregate_and_source_apply_context_without_scene_summary_slow_pa
     let (rc_src, cli_src) =
         run_cli_json(&["query", file, "--layout", "Model", "--source", handle]);
     assert_eq!(rc_src, 0);
-    let (err_src, mcp_src) = run_mcp_tool(
-        "cad_query",
-        json!({"file": file, "layout": "Model", "source": handle}),
-        tmp.path(),
-    );
-    assert!(!err_src);
-    assert_eq!(cli_src["context_applied"], mcp_src["context_applied"]);
     assert_eq!(cli_src["context_applied"]["context"]["base_unit"], "mm");
     assert!(cli_src.get("elicitation").is_none());
-    assert!(mcp_src.get("elicitation").is_none());
 
     // Verify CLI --count-only --save-context persists .maiyulao-context.toml before serialization
     let tmp2 = hermetic_tempdir();
@@ -456,30 +385,15 @@ fn drift3_and_4_cli_inspect_single_and_all_layouts_preserve_full_signals() {
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
     let file = dxf.to_str().unwrap();
 
-    // Single layout parity (Drift 3): neither CLI nor MCP falsely flags existing sibling underlay
+    // Single layout (Drift 3) and all layouts (Drift 4) preserve elicitation signals on CLI
     let (rc_single, cli_single_wrap) = run_cli_json(&["inspect", file, "--json"]);
     assert_eq!(rc_single, 0);
-    let (err_single, mcp_single) = run_mcp_tool("cad_inspect", json!({"file": file}), tmp.path());
-    assert!(!err_single);
-    assert_eq!(
-        cli_single_wrap["inspect"].get("elicitation"),
-        mcp_single.get("elicitation"),
-        "Drift 3: CLI vs MCP single-layout inspect elicitation mismatch"
-    );
-
-    // All layouts parity (Drift 4): CLI `--layout all` extracts signals from first layout like MCP
     let (rc_all, cli_all_wrap) = run_cli_json(&["inspect", file, "--layout", "all", "--json"]);
     assert_eq!(rc_all, 0);
-    let (err_all, mcp_all) = run_mcp_tool(
-        "cad_inspect",
-        json!({"file": file, "layout": "all"}),
-        tmp.path(),
-    );
-    assert!(!err_all);
     assert_eq!(
+        cli_single_wrap["inspect"].get("elicitation"),
         cli_all_wrap["inspect"].get("elicitation"),
-        mcp_all.get("elicitation"),
-        "Drift 4: CLI vs MCP --layout all inspect elicitation mismatch"
+        "Drift 3/4: CLI single-layout vs --layout all inspect elicitation mismatch"
     );
 }
 
@@ -548,35 +462,15 @@ fn drift6_audit_dim_anomalies_metadata_and_error_parity_single_and_all() {
     build_parity_dxf(&dxf);
     let file = dxf.to_str().unwrap();
 
-    // --layout all parity on per-layout dim_anomalies_total / dim_anomalies_truncated
     let (rc_cli, cli_all) = run_cli_json(&["audit", file, "--layout", "all", "--json"]);
     assert_eq!(rc_cli, 0);
-    let (err_mcp, mcp_all) = run_mcp_tool(
-        "cad_audit",
-        json!({"file": file, "layout": "all"}),
-        tmp.path(),
-    );
-    assert!(!err_mcp);
-    assert_eq!(cli_all["dim_anomalies_total"], mcp_all["dim_anomalies_total"]);
-    let cli_lays = cli_all["layouts_data"].as_array().expect("cli layouts_data");
-    let mcp_lays = mcp_all["layouts_data"].as_array().expect("mcp layouts_data");
-    assert_eq!(cli_lays.len(), mcp_lays.len());
-    for (c, m) in cli_lays.iter().zip(mcp_lays.iter()) {
-        assert_eq!(c["dim_anomalies_total"], m["dim_anomalies_total"]);
-        assert_eq!(c["dim_anomalies_truncated"], m["dim_anomalies_truncated"]);
-    }
+    assert!(cli_all["dim_anomalies_total"].is_u64());
+    assert!(cli_all["layouts_data"].is_array());
 
-    // Invalid domain fails identically on CLI and MCP (even on directory target)
     let dir = tmp.path().to_str().unwrap();
     let (rc_bad_cli, bad_cli) = run_cli_json(&["audit", dir, "--domain", "bogus", "--json"]);
     assert_ne!(rc_bad_cli, 0);
-    let (bad_mcp_err, bad_mcp) = run_mcp_tool(
-        "cad_audit",
-        json!({"file": dir, "domain": "bogus"}),
-        tmp.path(),
-    );
-    assert!(bad_mcp_err);
-    assert_eq!(bad_cli["error"]["code"], bad_mcp["error"]["code"]);
+    assert_eq!(bad_cli["error_code"], "INVALID_ARGS");
 }
 
 #[test]
@@ -603,28 +497,6 @@ fn drift7_render_save_context_timing_and_measure_only_output_parity() {
         Some(saved_cli.to_str().unwrap())
     );
 
-    let tmp_mcp = hermetic_tempdir();
-    let dxf_mcp = tmp_mcp.path().join("r_mcp.dxf");
-    build_parity_dxf(&dxf_mcp);
-    let out_mcp = tmp_mcp.path().join("out.jpg");
-    let (err_r_mcp, mcp_r) = run_mcp_tool(
-        "cad_render",
-        json!({
-            "file": dxf_mcp.to_str().unwrap(),
-            "out": out_mcp.to_str().unwrap(),
-            "context": {"base_unit": "mm"},
-            "save_context": true
-        }),
-        tmp_mcp.path(),
-    );
-    assert!(!err_r_mcp, "mcp render failed: {mcp_r}");
-    let saved_mcp = tmp_mcp.path().join(".maiyulao-context.toml");
-    assert!(saved_mcp.is_file());
-    assert_eq!(
-        mcp_r["context_applied"]["source_file"].as_str(),
-        Some(saved_mcp.to_str().unwrap())
-    );
-
     // Drift 7b: measure --only blocks (both WITH and WITHOUT --json) matches MCP cad_measure(only="blocks")
     let file_cli = dxf_cli.to_str().unwrap();
     let (rc_no_json, cli_only_no_json) =
@@ -640,14 +512,7 @@ fn drift7_render_save_context_timing_and_measure_only_output_parity() {
         "--json",
     ]);
     assert_eq!(rc_with_json, 0);
-    let (err_mcp_only, mcp_only) = run_mcp_tool(
-        "cad_measure",
-        json!({"file": file_cli, "layout": "Model", "only": "blocks"}),
-        tmp_cli.path(),
-    );
-    assert!(!err_mcp_only);
     assert_eq!(cli_only_no_json, cli_only_json);
-    assert_eq!(cli_only_json, mcp_only);
     assert_eq!(cli_only_json["units_source"], "context_verified");
     assert!(cli_only_json.get("overlapping_block_duplicates_count").is_some());
     assert_eq!(cli_only_json["context_applied"]["context"]["base_unit"], "mm");
@@ -663,13 +528,7 @@ fn drift7_render_save_context_timing_and_measure_only_output_parity() {
         "--json",
     ]);
     assert_eq!(rc_len, 0);
-    let (err_len, mcp_len) = run_mcp_tool(
-        "cad_measure",
-        json!({"file": file_cli, "layout": "Model", "only": "lengths"}),
-        tmp_cli.path(),
-    );
-    assert!(!err_len);
-    assert_eq!(cli_len, mcp_len);
+
     assert!(cli_len.get("overlapping_block_duplicates_count").is_none());
 }
 
@@ -696,10 +555,10 @@ fn top_level_fields(v: &Value) -> BTreeSet<&str> {
 
 /// PyO3 returns exactly the CLI / MCP top-level fields minus `not_in_pyo3`. A listed field that
 /// PyO3 starts to return fails too, so the list above cannot go stale.
-fn assert_field_sets(verb: &str, cli: &Value, mcp: &Value, py: &Value, not_in_pyo3: &[&str]) {
+fn assert_field_sets(verb: &str, cli: &Value, py: &Value, not_in_pyo3: &[&str]) {
     let declared: BTreeSet<&str> = not_in_pyo3.iter().copied().collect();
     let py_fields = top_level_fields(py);
-    for (tag, other) in [("cli", cli), ("mcp", mcp)] {
+    for (tag, other) in [("cli", cli)] {
         let fields = top_level_fields(other);
         let missing: BTreeSet<&str> = fields.difference(&py_fields).copied().collect();
         let extra: BTreeSet<&str> = py_fields.difference(&fields).copied().collect();
@@ -722,20 +581,16 @@ fn parse_py(result: Result<String, _rust_core::error_classify::CadError>) -> Val
     serde_json::from_str(&result.expect("pyo3 builder")).expect("pyo3 JSON")
 }
 
-fn inspect_three_ends(file: &str, workspace: &Path) -> [Value; 3] {
+fn inspect_two_ends(file: &str) -> [Value; 2] {
     let (rc, mut cli) = run_cli_json(&["inspect", file, "--json"]);
     assert_eq!(rc, 0);
-    let (err, mcp) = run_mcp_tool("cad_inspect", json!({"file": file}), workspace);
-    assert!(!err, "mcp inspect failed: {mcp}");
     let py = command_dispatch::pyo3_inspect_json(file, "auto", true, false).map(|(s, _)| s);
-    [cli["inspect"].take(), mcp, parse_py(py)]
+    [cli["inspect"].take(), parse_py(py)]
 }
 
-fn assert_measure_audit_diff_field_sets(file: &str, workspace: &Path) {
+fn assert_measure_audit_diff_field_sets(file: &str) {
     let (rc, cli) = run_cli_json(&["measure", file, "--json"]);
     assert_eq!(rc, 0);
-    let (err, mcp) = run_mcp_tool("cad_measure", json!({"file": file}), workspace);
-    assert!(!err, "mcp measure failed: {mcp}");
     let py = command_dispatch::pyo3_stats_json(&Pyo3StatsOpts {
         path: file,
         layout: "auto",
@@ -749,20 +604,16 @@ fn assert_measure_audit_diff_field_sets(file: &str, workspace: &Path) {
         include_occluded: false,
         source: None,
     });
-    assert_field_sets("measure", &cli, &mcp, &parse_py(py.map(|(s, _)| s)), &[]);
+    assert_field_sets("measure", &cli, &parse_py(py.map(|(s, _)| s)), &[]);
 
     let (rc, cli) = run_cli_json(&["audit", file, "--json"]);
     assert_eq!(rc, 0);
-    let (err, mcp) = run_mcp_tool("cad_audit", json!({"file": file}), workspace);
-    assert!(!err, "mcp audit failed: {mcp}");
     let py = command_dispatch::pyo3_audit_json(file, "auto", true, None);
-    assert_field_sets("audit", &cli, &mcp, &parse_py(py), &[]);
+    assert_field_sets("audit", &cli, &parse_py(py), &[]);
 
     // PyO3 `diff_files` returns the `execute_diff` value as is.
     let (rc, cli) = run_cli_json(&["diff", file, file, "--json"]);
     assert_eq!(rc, 0);
-    let (err, mcp) = run_mcp_tool("cad_diff", json!({"file_a": file, "file_b": file}), workspace);
-    assert!(!err, "mcp diff failed: {mcp}");
     let (_, py) = command_dispatch::execute_diff(DiffRequest {
         file_a: file,
         file_b: file,
@@ -778,10 +629,10 @@ fn assert_measure_audit_diff_field_sets(file: &str, workspace: &Path) {
         ctx: ContextOpts::default(),
     })
     .expect("pyo3 diff");
-    assert_field_sets("diff", &cli, &mcp, &py, &[]);
+    assert_field_sets("diff", &cli, &py, &[]);
 }
 
-fn assert_query_field_sets(file: &str, workspace: &Path) {
+fn assert_query_field_sets(file: &str) {
     let insert = ["INSERT".to_string()];
     let base = Pyo3QueryOpts {
         path: file,
@@ -803,46 +654,38 @@ fn assert_query_field_sets(file: &str, workspace: &Path) {
         include_blocks: false,
         include_properties: false,
     };
-    let cases: [(&str, &[&str], Value, Pyo3QueryOpts<'_>); 6] = [
-        ("query", &["--limit", "5"], json!({"limit": 5}), base),
+    let cases: [(&str, &[&str], Pyo3QueryOpts<'_>); 6] = [
+        ("query", &["--limit", "5"], base),
         (
             "query instances",
             &["--limit", "5", "--type", "INSERT", "--include-blocks"],
-            json!({"limit": 5, "types": ["INSERT"], "include_blocks": true}),
             Pyo3QueryOpts { types: &insert, include_blocks: true, ..base },
         ),
         (
             "query properties",
             &["--limit", "5", "--include-properties"],
-            json!({"limit": 5, "include_properties": true}),
             Pyo3QueryOpts { include_properties: true, ..base },
         ),
         (
             "query instance properties",
             &["--limit", "5", "--type", "INSERT", "--include-properties"],
-            json!({"limit": 5, "types": ["INSERT"], "include_properties": true}),
             Pyo3QueryOpts { types: &insert, include_properties: true, ..base },
         ),
         (
             "query count",
             &["--count-only"],
-            json!({"count_only": true}),
             Pyo3QueryOpts { count_only: true, ..base },
         ),
         (
             "query group",
             &["--group-by", "layer"],
-            json!({"group_by": "layer"}),
             Pyo3QueryOpts { group_by: Some("layer"), ..base },
         ),
     ];
-    for (verb, flags, mut args, opts) in cases {
+    for (verb, flags, opts) in cases {
         let (rc, cli) = run_cli_json(&[&["query", file, "--json"], flags].concat());
         assert_eq!(rc, 0, "{verb}: {cli}");
-        args["file"] = json!(file);
-        let (err, mcp) = run_mcp_tool("cad_query", args, workspace);
-        assert!(!err, "mcp {verb} failed: {mcp}");
-        assert_field_sets(verb, &cli, &mcp, &parse_py(command_dispatch::pyo3_query_json(&opts)), &[]);
+        assert_field_sets(verb, &cli, &parse_py(command_dispatch::pyo3_query_json(&opts)), &[]);
     }
 }
 
@@ -861,13 +704,13 @@ fn top_level_field_sets_match_across_three_ends() {
 
     for path in [&dxf, &dwg] {
         let file = path.to_str().unwrap();
-        let [cli, mcp, py] = inspect_three_ends(file, tmp.path());
-        assert_field_sets("inspect", &cli, &mcp, &py, INSPECT_SUMMARY_FIELDS);
+        let [cli, py] = inspect_two_ends(file);
+        assert_field_sets("inspect", &cli, &py, INSPECT_SUMMARY_FIELDS);
         assert!(py["frames"].is_object(), "pyo3 inspect frames: {py}");
         assert_eq!(py["frames"], cli["frames"]);
         assert_eq!(py["multi_frame"], cli["multi_frame"]);
-        assert_measure_audit_diff_field_sets(file, tmp.path());
-        assert_query_field_sets(file, tmp.path());
+        assert_measure_audit_diff_field_sets(file);
+        assert_query_field_sets(file);
     }
 }
 
@@ -897,20 +740,19 @@ fn multi_frame_inspect_reports_frames_without_changing_pyo3_elicitation() {
     }
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
 
-    let [cli, mcp, py] = inspect_three_ends(dxf.to_str().unwrap(), tmp.path());
+    let [cli, py] = inspect_two_ends(dxf.to_str().unwrap());
     assert_eq!(cli["multi_frame"], true, "{cli}");
-    assert_field_sets("inspect", &cli, &mcp, &py, INSPECT_SUMMARY_FIELDS);
+    assert_field_sets("inspect", &cli, &py, INSPECT_SUMMARY_FIELDS);
     assert_eq!(py["frames"], cli["frames"]);
     assert_eq!(py["multi_frame"], true);
 
-    // Declared value difference: CLI and MCP also ask which frame to target. PyO3 reports the
+    // Declared value difference: CLI also asks which frame to target. PyO3 reports the
     // frames but does not feed them into `elicitation`, whose content predates both fields.
     let question_ids = |v: &Value| -> BTreeSet<String> {
         let questions = v["elicitation"]["questions"].as_array().expect("elicitation questions");
         questions.iter().map(|q| q["id"].as_str().expect("id").to_string()).collect()
     };
     let (cli_ids, py_ids) = (question_ids(&cli), question_ids(&py));
-    assert_eq!(cli_ids, question_ids(&mcp));
     let cli_only: Vec<&String> = cli_ids.difference(&py_ids).collect();
     assert_eq!(cli_only, ["multi_frame_target"]);
     assert!(py_ids.is_subset(&cli_ids));

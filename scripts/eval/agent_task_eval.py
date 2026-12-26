@@ -518,7 +518,7 @@ def summarize(runs: list[dict], meta: dict) -> dict:
     return summary
 
 
-def live_tool_list(cli: str, *, profile: str | None = None) -> list:
+def live_tool_list(cli: str) -> list:
     """``result.tools`` from one ``maiyulao-cad mcp`` session (initialize + tools/list)."""
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -526,7 +526,7 @@ def live_tool_list(cli: str, *, profile: str | None = None) -> list:
             "clientInfo": {"name": "agent-task-eval", "version": "1"}}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     ]
-    cmd = [cli, "mcp", *(["--profile", profile] if profile else [])]
+    cmd = [cli, "mcp"]
     cp = subprocess.run(cmd, input="".join(json.dumps(r) + "\n" for r in requests),
                         capture_output=True, text=True, timeout=60, env=_clean_env())
     if cp.returncode != 0:
@@ -652,10 +652,7 @@ def run_pi(prompt: str, workspace: Path, cli: str, model: str, timeout: float,
             argv = [*common_flags, "--no-builtin-tools",
                     "--append-system-prompt", compiler_system_prompt("pi-cli", cli)]
         else:
-            (agent_dir / "mcp.json").write_text(json.dumps({"mcpServers": {SERVER: {
-                "command": resolved_cli, "args": ["mcp", "--profile", "core", "--workspace", str(workspace)],
-                "exposure": "direct"}}}), encoding="utf-8")
-            argv = [*common_flags, "--no-builtin-tools", "--append-system-prompt", SYSTEM_PROMPT]
+            raise ValueError("mcp_core arm is retired; legacy --profile core was removed")
         argv += ["--", prompt]
         try:
             cp = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=workspace, env=env)
@@ -678,7 +675,7 @@ def run_claude(prompt: str, workspace: Path, cli: str, model: str, timeout: floa
     """One live run; returns (parsed stream, error). A timeout yields an incomplete run."""
     config = Path(workspace) / "mcp.json"
     config.write_text(json.dumps({"mcpServers": {SERVER: {
-        "command": str(Path(cli).resolve()), "args": ["mcp", "--profile", "core", "--workspace", str(workspace)], "env": {},
+        "command": str(Path(cli).resolve()), "args": ["mcp", "--workspace", str(workspace)], "env": {},
     }}}, indent=2), encoding="utf-8")
     argv = [
         CLAUDE, "-p", prompt, "--output-format", "stream-json", "--verbose", "--model", model,
@@ -832,9 +829,9 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--append-history", action="store_true",
                     help="append the summary to scripts/eval/history.jsonl (live backend only)")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="bootstrap seed")
-    ap.add_argument("--arm", choices=(ARM, CODE_ARM, COMPILER_ARM), default=ARM,
-                    help="mcp_core: legacy 7-tool MCP profile (mcp --profile core); code_js: JS API via node; "
-                         "compiler: default in-binary Rust JS compiler (mcp / eval)")
+    ap.add_argument("--arm", choices=(ARM, CODE_ARM, COMPILER_ARM), default=COMPILER_ARM,
+                    help="compiler: default in-binary Rust JS compiler (mcp / eval); "
+                         "code_js: JS API via node; mcp_core: retired (replay backend only)")
     ap.add_argument("--bare", action="store_true",
                     help="claude --bare: skip user CLAUDE.md/hooks/plugins (needs ANTHROPIC_API_KEY or "
                          "ANTHROPIC_AUTH_TOKEN in the environment); required for A/B runs")
@@ -859,6 +856,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--arm code_js requires the claude-cli backend (no replay transcripts exist for it)")
     if compiler_arm and not live:
         ap.error("--arm compiler requires a live backend (no replay transcripts exist for it)")
+    if args.arm == ARM and live:
+        ap.error("--arm mcp_core is retired for live runs (legacy --profile core removed); use --arm compiler or --arm code_js")
     if args.bare and args.backend == "claude-cli" and not (
             os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")):
         ap.error("--bare needs ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in the environment")
@@ -876,10 +875,8 @@ def main(argv: list[str] | None = None) -> int:
     if live:
         if code_arm:
             tools = []
-        elif compiler_arm:
-            tools = live_tool_list(cli)
         else:
-            tools = live_tool_list(cli, profile="core")
+            tools = live_tool_list(cli)
         version = pi_version() if args.backend == "pi-cli" else claude_version()
         model, replay = args.model, {}
     else:

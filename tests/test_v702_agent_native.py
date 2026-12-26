@@ -168,33 +168,9 @@ def test_fix2_structured_json_error_envelope(tmp_path: Path):
     assert err_fmt["error_code"] == "UNSUPPORTED_FORMAT"
 
 
-def test_fix3_schema_and_skill_file():
-    res = subprocess.run([str(BIN), "schema"], capture_output=True, text=True, check=True)
-    top = json.loads(res.stdout)
-    assert top["ok"] is True
-    semver = tuple(int(x) for x in top["version"].split("-")[0].split("."))
-    assert semver >= (7, 0, 2)
-    names = {c["name"] for c in top["commands"]}
-    assert {
-        "inspect", "query", "measure", "render", "audit", "diff", "annotate",
-        "doctor", "schema", "mcp",
-    }.issubset(names)
-    aliases = set(top.get("legacy_aliases", []))
-    assert {
-        "search", "crop", "pdf", "svg", "tile",
-        "frames", "stats", "loops", "health", "batch", "catalog-search",
-    }.issubset(aliases)
-    assert top["agent_invariants"]
-    assert top["exit_codes"]["0"]
-
-    res_crop = subprocess.run([str(BIN), "schema", "crop"], capture_output=True, text=True, check=True)
-    crop_s = json.loads(res_crop.stdout)
-    assert crop_s["ok"] is True
-    assert crop_s["command"] == "crop"
-    flag_names = {f["name"] for f in crop_s["flags"]}
-    assert {"--out", "--bbox", "--norm", "--theme", "--max-px", "--max-kb", "--split-frames", "--json"}.issubset(flag_names)
-    assert crop_s["json_output_keys"]
-    assert crop_s["examples"]
+def test_fix3_skill_file_and_retired_schema():
+    res = subprocess.run([str(BIN), "schema"], capture_output=True, text=True)
+    assert res.returncode != 0
 
     assert SKILL_MD.exists(), f"Missing skill file: {SKILL_MD}"
     txt = SKILL_MD.read_text(encoding="utf-8")

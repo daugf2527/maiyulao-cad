@@ -49,23 +49,18 @@ def test_editable_plan_round_trip(tmp_path):
     assert not audit.errors and not audit.fixes
 
 
-def test_mcp_create_inline_and_conflicts(tmp_path):
-    def request(args):
-        return run("mcp", "--workspace", str(tmp_path), stdin=json.dumps({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "cad_annotate", "arguments": args},
-        }) + "\n")["result"]
-
-    schema = run("schema", "annotate")["drawing_schema"]
-    assert schema["required"] == ["units"]
-    assert schema["anyOf"] == [{"required": ["entities"]}, {"required": ["operations"]}]
+def test_cli_create_inline_and_conflicts(tmp_path):
     path = tmp_path / "new.dwg"
-    args = {"out": str(path), "create": {"units": "m", "entities": [
+    spec = json.dumps({"units": "m", "entities": [
         {"type": "circle", "center": [2, 2], "radius": 1.25},
-    ]}}
-    assert request(dict(args, file="old.dwg"))["isError"]
+    ]})
+    proc = subprocess.run(
+        [CLI, "annotate", "old.dwg", "--create", "-", "-o", str(path), "--json"],
+        input=spec, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode != 0
     assert not path.exists()
-    assert not request(args)["isError"]
+    run("annotate", "--create", "-", "-o", path, "--json", stdin=spec)
     assert cadpeek.extract_loops(path)["total_net_area"] == pytest.approx(4.90874, rel=1e-4)
 
 

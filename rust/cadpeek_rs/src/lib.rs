@@ -14,8 +14,6 @@ pub mod cad_protocol;
 pub(crate) mod cad_recover;
 pub use cad_runtime::cad_flow_step;
 pub use cad_runtime::cad_trace;
-#[cfg(feature = "cli")]
-pub mod cli_schema;
 #[cfg(feature = "agent-compiler")]
 pub mod compiler_host;
 pub use cad_render_assets::ctb;

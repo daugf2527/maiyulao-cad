@@ -136,11 +136,7 @@ fn native_point_round_trips_through_create_and_edit_in_both_formats() {
 }
 
 #[test]
-fn point_creation_schema_and_invalid_display_mode() {
-    let schema = run_json(&["schema", "annotate"]);
-    let types = &schema["drawing_schema"]["properties"]["entities"]["items"]["properties"]["type"]["enum"];
-    assert!(types.as_array().unwrap().contains(&json!("point")));
-
+fn point_creation_rejects_invalid_display_mode() {
     let dir = temp_dir();
     let path = dir.path().join("invalid.dxf");
     let spec = dir.path().join("create.json");

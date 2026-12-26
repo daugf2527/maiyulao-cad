@@ -1836,28 +1836,6 @@ def test_text_pagination_snapshot_version_detects_mid_pagination_edits(tmp_path:
     assert rc2 != 0
     assert p2 is not None and p2.get("error_code") == "INPUT_CHANGED", p2
 
-    # MCP cad_query with stale snapshot_version MUST also return isError + InputChanged
-    req = json.dumps({
-        "jsonrpc": "2.0",
-        "id": 7,
-        "method": "tools/call",
-        "params": {
-            "name": "cad_query",
-            "arguments": {
-                "file": str(dxf),
-                "types": ["ANY_TEXT"],
-                "offset": 4,
-                "limit": 2,
-                "snapshot_version": snap,
-            },
-        },
-    }) + "\n"
-    cp = subprocess.run([str(_cli_bin()), "mcp"], input=req, capture_output=True, text=True, timeout=30)
-    assert cp.returncode == 0, cp.stderr
-    resp = json.loads(cp.stdout.strip().splitlines()[0])
-    assert resp["result"]["isError"] is True
-    assert "InputChanged" in resp["result"]["content"][0]["text"]
-
 
 def test_bottom_left_text_anchor_inspect_and_query_order_parity(tmp_path: Path) -> None:
     """Regression: Left+Bottom TEXT with distinct insert/align Y must sort identically in inspect and query."""

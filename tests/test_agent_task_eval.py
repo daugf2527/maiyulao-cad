@@ -148,7 +148,7 @@ def test_replay_end_to_end(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     before = HISTORY.read_bytes()
     out = tmp_path / "out"
-    rc = ate.main(["--backend", "replay", "--replay-dir", str(REPLAY), "--task-ids", READ_ONLY_IDS,
+    rc = ate.main(["--backend", "replay", "--arm", "mcp_core", "--replay-dir", str(REPLAY), "--task-ids", READ_ONLY_IDS,
                    "--repeats", "1", "--out", str(out), "--cli", str(tmp_path / "absent-cli")])
     assert rc == 0
     summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
@@ -164,7 +164,7 @@ def test_replay_end_to_end(tmp_path, monkeypatch):
     assert [r["task_id"] for r in runs] == READ_ONLY_IDS.split(",")
 
     out2 = tmp_path / "out2"
-    assert ate.main(["--backend", "replay", "--replay-dir", str(REPLAY), "--task-ids", READ_ONLY_IDS,
+    assert ate.main(["--backend", "replay", "--arm", "mcp_core", "--replay-dir", str(REPLAY), "--task-ids", READ_ONLY_IDS,
                      "--repeats", "2", "--out", str(out2), "--cli", str(tmp_path / "absent-cli")]) == 0
     summary2 = json.loads((out2 / "summary.json").read_text(encoding="utf-8"))
     assert summary2["accuracy_mean"] == 0.5 and summary2["accuracy_median"] == 0.5
@@ -173,7 +173,7 @@ def test_replay_end_to_end(tmp_path, monkeypatch):
 
 
 def test_replay_missing_record_fails(tmp_path, capsys):
-    rc = ate.main(["--backend", "replay", "--replay-dir", str(REPLAY), "--task-ids", "L4-DEV-005",
+    rc = ate.main(["--backend", "replay", "--arm", "mcp_core", "--replay-dir", str(REPLAY), "--task-ids", "L4-DEV-005",
                    "--repeats", "1", "--out", str(tmp_path / "out")])
     assert rc == 1
     assert "L4-DEV-005" in capsys.readouterr().err
@@ -211,7 +211,7 @@ def test_claude_cli_backend_builds_command(tmp_path, monkeypatch):
     assert flag("--max-budget-usd") == "1.5"
     config = json.loads(Path(flag("--mcp-config")).read_text(encoding="utf-8"))
     assert config == {"mcpServers": {"maiyulao-cad": {
-        "command": "/opt/cad", "args": ["mcp", "--profile", "core", "--workspace", str(tmp_path)], "env": {}}}}
+        "command": "/opt/cad", "args": ["mcp", "--workspace", str(tmp_path)], "env": {}}}}
     assert kwargs["cwd"] == tmp_path and kwargs["timeout"] == 30
     assert not [k for k in kwargs["env"] if k.startswith(("CADPEEK_", "MAIYULAO_"))]
 
@@ -237,7 +237,7 @@ def test_append_history_requires_live_backend(tmp_path, capsys):
 
 def test_holdout_deferred(tmp_path, capsys):
     with pytest.raises(SystemExit):
-        ate.main(["--backend", "replay", "--replay-dir", str(REPLAY), "--split", "holdout",
+        ate.main(["--backend", "replay", "--arm", "mcp_core", "--replay-dir", str(REPLAY), "--split", "holdout",
                   "--out", str(tmp_path)])
     assert "holdout split is deferred" in capsys.readouterr().err
     with pytest.raises(ValueError, match="holdout split is deferred"):
@@ -363,19 +363,9 @@ def test_pi_backend_isolates_agent_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(ate.subprocess, "run", fake_run)
     ws = tmp_path / "ws"
     ws.mkdir()
-    parsed, error = ate.run_pi("提示", ws, "/opt/cad", "jet-hub/x", 30, None, pi_models=models)
-    assert error is None and parsed["tool_calls"] == ["cad_inspect"]
-    argv = seen["argv"]
-    assert argv[:2] == ["pi", "-p"] and argv[-2:] == ["--", "提示"]
-    for flag in ("--no-session", "--no-skills", "--no-context-files", "--no-builtin-tools"):
-        assert flag in argv
-    assert seen["files"] == ["mcp.json", "models.json", "settings.json"]
-    assert seen["mcp"]["mcpServers"]["maiyulao-cad"]["exposure"] == "direct"
-    assert seen["mcp"]["mcpServers"]["maiyulao-cad"]["args"] == ["mcp", "--profile", "core", "--workspace", str(ws)]
-    assert not seen["agent_dir"].exists()  # throwaway agent dir is removed
-
     ate.run_pi("提示", ws, "/opt/cad", "jet-hub/x", 30, None, pi_models=models, arm=ate.COMPILER_ARM)
     assert seen["mcp"]["mcpServers"]["maiyulao-cad"]["args"] == ["mcp", "--workspace", str(ws)]
+    assert not seen["agent_dir"].exists()  # throwaway agent dir is removed
 
     ate.run_pi("提示", ws, "/opt/cad", "jet-hub/x", 30, None, pi_models=models, arm=ate.CODE_ARM)
     argv = seen["argv"]
