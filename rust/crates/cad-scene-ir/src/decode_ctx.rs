@@ -295,20 +295,12 @@ impl DocDecodeCtx {
         let ObjectType::Dictionary(xd) = doc.objects.get(&xd_h)? else {
             return None;
         };
-        let field_h = xd
-            .entries
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
-            .map(|(_, h)| *h)?;
+        let field_h = xd.get("ACAD_FIELD")?;
         // O(1) live DIESEL/AcVar/AcExpr evaluation for this exact field handle (overrides stale "####" cache).
         let target_field_h = match doc.objects.get(&field_h) {
-            Some(ObjectType::Dictionary(fd)) => fd
-                .entries
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("TEXT"))
-                .or_else(|| fd.entries.first())
-                .map(|(_, h)| *h)
-                .unwrap_or(field_h),
+            Some(ObjectType::Dictionary(fd)) => {
+                fd.get("TEXT").or_else(|| fd.values().next()).unwrap_or(field_h)
+            }
             _ => field_h,
         };
         let raw = cad_enablers::evaluate_field_handle(doc, target_field_h, xd.owner)
@@ -428,12 +420,8 @@ fn resolve_field_handle_recursive_inner(
             crate::resolve_field_object_text(doc, handle, depth)
         }
         Some(ObjectType::Dictionary(d)) => {
-            if let Some((_, fh)) = d
-                .entries
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("TEXT"))
-            {
-                resolve_field_handle_recursive_inner(doc, *fh, depth + 1, visited)
+            if let Some(fh) = d.get("TEXT") {
+                resolve_field_handle_recursive_inner(doc, fh, depth + 1, visited)
             } else {
                 let mut found = String::new();
                 for (_, fh) in &d.entries {

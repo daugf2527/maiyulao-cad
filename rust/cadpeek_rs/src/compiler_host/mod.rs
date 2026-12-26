@@ -6,10 +6,12 @@ mod decompiler;
 mod decompiler_ext;
 mod doc_handle;
 mod drawing_session;
+mod edit_history;
 mod geometry_audit;
 mod geometry_ops;
 mod label_layout;
 mod log_guard;
+mod pdf_ai_handoff;
 mod pdf_import;
 mod render_call;
 mod sketch_dm;
@@ -51,6 +53,7 @@ fn cad_stdlib() -> Result<&'static str, Value> {
 const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "Drawing",
     "EditTransaction",
+    "EditHistory",
     "EntityRef",
     "Path",
     "CoachError",
@@ -58,6 +61,8 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "ConstructionIR",
     "snap",
     "open",
+    "createHistory",
+    "openHistory",
     "inspect",
     "query",
     "measure",
@@ -97,6 +102,7 @@ const NATIVE_METHODS: &[&str] = &[
     "importPdf",
     "drawingCreate",
     "commitEdit",
+    "historyOp",
     "note",
     "assertProtected",
     "solveSketch",
@@ -506,15 +512,7 @@ impl CadCompilerHost {
                 render_call::render_file(&pi, &po, args.get(2).and_then(Value::as_object))
                     .map(HostReturn::Json)
             }
-            "compileDrawing" => {
-                let spec = args
-                    .first()
-                    .ok_or_else(|| "InvalidArgs: create(spec, out) requires a spec object".to_owned())?;
-                let out_raw = req_arg_str(args, 1, "create(spec, out)")?;
-                let out_path = self.resolve_str(out_raw)?;
-                let res = crate::drawing::create(spec, &out_path)?;
-                Ok(HostReturn::Json(res))
-            }
+            "compileDrawing" => self.handle_compile_drawing(args).map_err(String::from),
             "importPdf" => self.handle_import_pdf(args),
             "commitEdit" => {
                 let src_raw = req_arg_str(args, 0, "edit(path, tx, out)")?;
@@ -568,6 +566,9 @@ impl CadCompilerHost {
                     .map(HostReturn::Json)
             }
             "drawingCreate" => self.handle_drawing_create(args),
+            "historyOp" => self
+                .handle_history_op(args)
+                .map_err(edit_history::HistoryOpError::into_host_json),
             "solveSketch" => {
                 let spec = args
                     .first()
@@ -593,6 +594,59 @@ impl CadCompilerHost {
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
             )),
         }
+    }
+
+    fn handle_compile_drawing(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let spec = args.first().ok_or_else(|| {
+            crate::CadError::invalid_args("create(spec, out) requires a spec object")
+        })?;
+        let out_raw = req_arg_str(args, 1, "create(spec, out)").map_err(crate::CadError::from)?;
+        let out_path = self.resolve_str(out_raw).map_err(crate::CadError::from)?;
+        let ver_override = args
+            .get(2)
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("version").or_else(|| o.get("dwg_version")))
+            .and_then(Value::as_str);
+        crate::drawing::create_with_version_typed(spec, &out_path, ver_override)
+            .map(HostReturn::Json)
+    }
+
+    fn handle_history_op(
+        &mut self,
+        args: &[Value],
+    ) -> Result<HostReturn, edit_history::HistoryOpError> {
+        let action = req_arg_str(args, 0, "historyOp(action, targetPath, opts?)")
+            .map_err(crate::CadError::from)?;
+        let target_raw = req_arg_str(args, 1, "historyOp(action, targetPath, opts?)")
+            .map_err(crate::CadError::from)?;
+        let target_path = self.resolve_path(target_raw).map_err(crate::CadError::from)?;
+        let opts = args.get(2).and_then(Value::as_object);
+        let journal_dir = match opts
+            .and_then(|o| o.get("journalDir").or_else(|| o.get("journal_dir")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_dir) => self.resolve_path(raw_dir).map_err(crate::CadError::from)?,
+            None => PathBuf::from(format!("{}.cad-history", target_path.to_string_lossy())),
+        };
+        let stage_path = match opts.and_then(|o| o.get("stageFile")).and_then(Value::as_str) {
+            Some(sf) => {
+                if sf.contains('/') || sf.contains('\\') || sf.contains("..") || sf.is_empty() {
+                    return Err(crate::CadError::invalid_args("invalid stageFile name").into());
+                }
+                Some(journal_dir.join(sf))
+            }
+            None => None,
+        };
+        edit_history::dispatch_history_op(edit_history::HistoryCall {
+            action,
+            target_path: &target_path,
+            journal_dir: &journal_dir,
+            stage_path: stage_path.as_deref(),
+            opts,
+        })
+        .map(HostReturn::Json)
     }
 
     fn handle_drawing_create(&mut self, args: &[Value]) -> Result<HostReturn, String> {
