@@ -2203,7 +2203,7 @@ mod tests {
     #[test]
     fn pdf_wide_polyline_roundtrip_keeps_the_inner_loop() {
         use crate::pdf_curves::PdfCurveMode;
-        use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode, PT_TO_MM};
+        use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
         use acadrust::{entities::LwPolyline, Vector2};
 
         let mut doc = CadDocument::new();
@@ -2231,7 +2231,15 @@ mod tests {
         ).unwrap();
         assert_eq!(exported.total_pages, 1);
         let viewport = PdfViewport::from_bbox((0., 0., 10000., 8000.), 0.);
-        let scale = 1.0 / (viewport.scale * PT_TO_MM);
+        let points_per_inch = 72.0;
+        let mm_per_inch = 25.4;
+        let scale = points_per_inch / (viewport.scale * mm_per_inch);
+        let parsed = lopdf::Document::load(&pdf).unwrap();
+        let page = parsed.get_pages()[&1];
+        let ops = parsed.get_and_decode_page_content(page).unwrap();
+        let widths: Vec<_> = ops.operations.iter().filter(|op| op.operator == "w")
+            .map(|op| op.operands[0].as_float().unwrap()).collect();
+        assert!(widths.contains(&((100.0 * viewport.scale) as f32)), "{widths:?}");
         let imported = load_single_pdf_page_for_export(
             &pdf, 1, PdfScaleMode::Fixed(scale), PdfCurveMode::Native,
         ).unwrap();
@@ -2243,7 +2251,7 @@ mod tests {
         assert_eq!(loops.rows.len(), 2);
         // Positions round to thousandths of a point. Bound area error by one
         // page grid step along both perimeters, in model millimetres.
-        let grid_step = scale * PT_TO_MM / 1000.0;
+        let grid_step = 1.0 / (viewport.scale * 1000.0);
         let perimeter = 2.0 * (10000.0 + 8000.0 + 8000.0 + 6000.0);
         let net = loops.total_net_area.unwrap();
         assert!((net - 32_000_000.0).abs() <= perimeter * grid_step, "{net}");
