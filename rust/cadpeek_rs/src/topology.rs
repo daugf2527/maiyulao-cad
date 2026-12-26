@@ -3610,6 +3610,38 @@ fn check_redline_outputs(
     Ok(())
 }
 
+/// Unjournaled files use the host snapshot as the root of their first edit.
+/// Only the target of a request resolves XREFs and publishes a document ID.
+fn load_diff_input(
+    path: &Path,
+    target: bool,
+) -> Result<(CadDocument, crate::ProbeInfo, crate::cache_version::FileVersion), crate::CadError> {
+    if !path.exists() {
+        return Err(crate::CadError::file_not_found(path.display().to_string()));
+    }
+    let version = crate::cache_version::FileVersion::read(path, None)?;
+    let (doc, probe) = crate::doc_loader::load_cad_doc_typed(path)?;
+    let key = path.to_string_lossy();
+    if target && crate::doc_loader::request_identity_pending(&key) {
+        if !version.unchanged(path) {
+            return Err(crate::CadError::input_changed("drawing changed during request"));
+        }
+        let host = crate::scene_ir::scene_host_path(path);
+        let policy = crate::fidelity_ext::current_xref_sandbox_policy(&host);
+        let mut deps = crate::fidelity_ext::XrefDependencies::default();
+        drop(crate::fidelity_ext::resolve_xrefs_tracked(
+            &doc,
+            &host,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+            &policy,
+            Some(&mut deps),
+            None,
+        ));
+        crate::doc_loader::derive_request_identity(&key, version, &deps, &policy, &host)?;
+    }
+    Ok((doc, probe, version))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn diff_impl_opts_with_theme(
     path_a: &str,
@@ -3626,51 +3658,10 @@ pub fn diff_impl_opts_with_theme(
     crate::error_classify::validate_theme(theme)?;
     let (pa_path, pb_path) = (Path::new(path_a), Path::new(path_b));
     check_redline_outputs(&[pa_path, pb_path], [redline_pdf, redline_jpg])?;
-    // The first edit of an unjournaled drawing freezes its host content token.
-    // No XREF traversal or request doc_id is derived for file_a.
-    let version_a = pa_path.is_file().then(|| crate::cache_version::FileVersion::read(pa_path, None)).transpose()?;
-    let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
+    let (doc_a, probe_a, version_a) = load_diff_input(pa_path, false)?;
     let doc_a_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_a.file_size_bytes, &doc_a);
     let _diff_doc_a_guard = crate::memory_budget::reserve("diff primary drawing", doc_a_bytes)?;
-    // The response identity is file_b's, derived only in file_b's request scope: its version
-    // is read before and after parsing, and XREFs are resolved only to record the closure.
-    // Outside that scope nothing reads the identity, so neither the version nor the closure
-    // is read. The resolved children are dropped at once and never merged into the compared
-    // document; file_a derives no identity.
-    let key_b = pb_path.to_string_lossy();
-    let version_b = if crate::doc_loader::request_identity_pending(&key_b) {
-        // A missing file_b is reported exactly as load_cad_doc reports file_a, without the
-        // OS error text that reading the version would add.
-        if !pb_path.exists() {
-            return Err(format!("FileNotFound: {}", pb_path.display()));
-        }
-        Some(crate::cache_version::FileVersion::read(pb_path, None)?)
-    } else {
-        None
-    };
-    let source_b = if version_b.is_none() && pb_path.is_file() {
-        Some(crate::cache_version::FileVersion::read(pb_path, None)?)
-    } else {
-        version_b
-    };
-    let (doc_b, probe_b) = crate::load_cad_doc(pb_path)?;
-    if let Some(version_b) = version_b {
-        if !version_b.unchanged(pb_path) {
-            return Err("InputChanged: drawing changed during request".into());
-        }
-        let host_b = crate::scene_ir::scene_host_path(pb_path);
-        let policy_b = crate::fidelity_ext::current_xref_sandbox_policy(&host_b);
-        let mut deps_b = crate::fidelity_ext::XrefDependencies::default();
-        drop(crate::fidelity_ext::resolve_xrefs_tracked(
-            &doc_b,
-            &host_b,
-            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
-            &policy_b,
-            Some(&mut deps_b),
-            None,
-        ));
-        crate::doc_loader::derive_request_identity(&key_b, version_b, &deps_b, &policy_b, &host_b)?;
-    }
+    let (doc_b, probe_b, source_b) = load_diff_input(pb_path, true)?;
     let doc_b_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_b.file_size_bytes, &doc_b);
     let _diff_workspace_guard = crate::memory_budget::reserve(
         "diff dual-doc workspace",

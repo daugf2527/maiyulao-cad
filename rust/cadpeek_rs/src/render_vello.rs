@@ -849,7 +849,7 @@ impl<'a> VelloDriver<'a> {
         let proj = emitter.canvas.proj;
         let img_w = f64::from(w16);
         let img_h = f64::from(h16);
-        let Some(matrix) = spec.placement(decoded, |x, y| proj.to_px_f64(x, y)) else {
+        let Some(m) = spec.placement(decoded, |x, y| proj.to_px_f64(x, y)) else {
             return Ok(());
         };
 
@@ -887,8 +887,7 @@ impl<'a> VelloDriver<'a> {
             },
         };
         let _ = ImageAlphaType::AlphaPremultiplied;
-        self.ctx
-            .set_transform(Affine::new(matrix));
+        self.ctx.set_transform(Affine::new([m.a, m.c, m.b, m.d, m.tx, m.ty]));
         self.ctx.set_paint(brush);
         self.ctx.fill_rect(&Rect::new(0.0, 0.0, img_w, img_h));
         self.ctx.reset_transform();

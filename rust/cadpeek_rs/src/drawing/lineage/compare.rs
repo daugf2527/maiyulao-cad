@@ -96,8 +96,8 @@ impl LineageDiff {
     }
 }
 
-fn original(path: &Path, before: Option<FileVersion>) -> Result<Journal, CadError> {
-    let version = before.ok_or_else(|| CadError::stale_source("missing comparison snapshot"))?;
+fn original(path: &Path, before: FileVersion) -> Result<Journal, CadError> {
+    let version = before;
     if !version.unchanged(path) {
         return Err(CadError::stale_source("drawing changed during comparison"));
     }
@@ -108,8 +108,8 @@ fn original(path: &Path, before: Option<FileVersion>) -> Result<Journal, CadErro
 }
 
 pub(crate) fn compare(
-    a: (&CadDocument, &Path, Option<FileVersion>),
-    b: (&CadDocument, &Path, Option<FileVersion>),
+    a: (&CadDocument, &Path, FileVersion),
+    b: (&CadDocument, &Path, FileVersion),
 ) -> Result<Option<LineageDiff>, CadError> {
     let (left, right) = match (storage::read(a.0)?, storage::read(b.0)?) {
         (None, None) => return Ok(None),

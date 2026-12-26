@@ -67,7 +67,7 @@ impl RasterQuadSpec {
         &self,
         image: &DecodedRasterImage,
         project: impl Fn(f64, f64) -> (f64, f64),
-    ) -> Option<[f64; 6]> {
+    ) -> Option<KernelMat2D> {
         let (w, h) = (f64::from(image.width), f64::from(image.height));
         if w == 0.0 || h == 0.0 {
             return None;
@@ -79,8 +79,15 @@ impl RasterQuadSpec {
         let (tx, ty) = project(u, v);
         let (rx, ry) = project(u + self.u_vec[0] * sx * w, v + self.u_vec[1] * sx * w);
         let (bx, by) = project(x, y);
-        let matrix = [(rx - tx) / w, (ry - ty) / w, (bx - tx) / h, (by - ty) / h, tx, ty];
-        all_finite(&matrix).then_some(matrix)
+        let matrix = KernelMat2D {
+            a: (rx - tx) / w,
+            b: (bx - tx) / h,
+            c: (ry - ty) / w,
+            d: (by - ty) / h,
+            tx,
+            ty,
+        };
+        all_finite(&matrix.to_array()).then_some(matrix)
     }
 
     pub(crate) fn placement_f32(
@@ -88,7 +95,8 @@ impl RasterQuadSpec {
         image: &DecodedRasterImage,
         project: impl Fn(f64, f64) -> (f64, f64),
     ) -> Option<[f32; 6]> {
-        let matrix = self.placement(image, project)?.map(|v| v as f32);
+        let m = self.placement(image, project)?;
+        let matrix = [m.a, m.c, m.b, m.d, m.tx, m.ty].map(|v| v as f32);
         matrix.iter().all(|v| v.is_finite()).then_some(matrix)
     }
 }
