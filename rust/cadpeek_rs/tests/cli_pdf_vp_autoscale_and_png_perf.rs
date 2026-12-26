@@ -1,0 +1,359 @@
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_maiyulao-cad")
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn eval_js(workspace: &Path, code: &str) -> Value {
+    let out = Command::new(bin())
+        .args([
+            "eval",
+            "--workspace",
+            &workspace.to_string_lossy(),
+            "--code",
+            code,
+        ])
+        .output()
+        .expect("run eval");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "eval failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    serde_json::from_str(&stdout).expect("parse eval json")
+}
+
+/// Build a minimal valid PDF 1.6 single-page file with custom `/VP` entries and a text line.
+fn write_synthetic_vp_pdf(out_path: &Path, vp_array_pdf: &str, text_line: &str) {
+    let stream = format!(
+        "0 0 0 RG 1 w 50 50 200 100 re S BT /F1 12 Tf 60 180 Td ({text_line}) Tj ET"
+    );
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /VP {vp_array_pdf} >>"
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", stream.len(), stream),
+    ];
+    let mut pdf = Vec::from(&b"%PDF-1.6\n"[..]);
+    let mut offsets = Vec::with_capacity(objs.len());
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, body).as_bytes());
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    fs::write(out_path, pdf).expect("write synthetic pdf");
+}
+
+#[test]
+fn model_pdf_embeds_iso32000_vp_and_auto_calibrates_metric_and_imperial_roundtrip() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let sample = repo_root().join("examples/apartment.json");
+    let apt_dwg = td.path().join("apartment.dwg");
+
+    let cp = Command::new(bin())
+        .args([
+            "annotate",
+            "--create",
+            &sample.to_string_lossy(),
+            "-o",
+            &apt_dwg.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .expect("create apartment.dwg");
+    assert!(cp.status.success());
+
+    let res = eval_js(
+        td.path(),
+        r#"
+        // 1) Metric apartment (72.000 m^2) -> PDF -> DWG with ZERO explicit scale argument
+        cad.render("apartment.dwg", "apartment.pdf");
+        const impApt = cad.importPdf("apartment.pdf", "apartment_back.dwg");
+        const areaApt = cad.measure("apartment_back.dwg", { layer: "AREA", loops: true });
+
+        // 2) Imperial drawing (200 in x 100 in = 5.08 m x 2.54 m = 12.9032 m^2)
+        const dIn = new cad.Drawing({ units: "in" });
+        dIn.layer("FOOTPRINT", { color: 3 });
+        dIn.rect(0, 0, 200, 100, { layer: "FOOTPRINT" });
+        dIn.save("imperial_box.dwg");
+        cad.render("imperial_box.dwg", "imperial_box.pdf");
+        const impIn = cad.importPdf("imperial_box.pdf", "imperial_back.dwg");
+        const areaIn = cad.measure("imperial_back.dwg", { layer: "FOOTPRINT", loops: true });
+
+        return {
+            apt_source: impApt.scale_source,
+            apt_units: impApt.insertion_units,
+            apt_area_m2: areaApt.total_net_area_m2,
+            in_source: impIn.scale_source,
+            in_units: impIn.insertion_units,
+            in_area_m2: areaIn.total_net_area_m2,
+        };
+        "#,
+    )["result"]
+        .clone();
+
+    assert_eq!(res["apt_source"], "pdf_vp_measure");
+    assert_eq!(res["apt_units"], 4);
+    let apt_area = res["apt_area_m2"].as_f64().expect("apt_area_m2");
+    assert!(
+        (apt_area - 72.0).abs() < 0.01,
+        "expected ~72.000 m^2, got {apt_area}"
+    );
+
+    assert_eq!(res["in_source"], "pdf_vp_measure");
+    assert_eq!(res["in_units"], 4);
+    let in_area = res["in_area_m2"].as_f64().expect("in_area_m2");
+    assert!(
+        (in_area - 12.9032).abs() < 0.01,
+        "expected ~12.9032 m^2, got {in_area}"
+    );
+}
+
+#[test]
+fn title_block_iso_wide_polylines_shadings_and_tiling_patterns_roundtrip_cleanly() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let tb_src = repo_root().join("tests/fixtures/public_dwgs/title_block-iso.dwg");
+    let ac1018_src = repo_root().join("tests/fixtures/public_dwgs/sample_AC1018.dwg");
+    let has_tb = tb_src.is_file();
+    let has_1018 = ac1018_src.is_file();
+    if has_tb {
+        fs::copy(&tb_src, td.path().join("tb.dwg")).expect("copy tb.dwg");
+    }
+    if has_1018 {
+        fs::copy(&ac1018_src, td.path().join("ac1018.dwg")).expect("copy ac1018.dwg");
+    }
+
+    let res = eval_js(
+        td.path(),
+        &format!(
+            r#"
+            // Synthetic gradient + crosshatch tiling pattern roundtrip
+            const dPat = new cad.Drawing({{ units: "mm" }});
+            dPat.layer("PAT", {{ color: 1 }});
+            dPat.hatch([[0, 0], [400, 0], [400, 300], [0, 300]], {{
+                layer: "PAT",
+                pattern: "ANSI37",
+                scale: 10
+            }});
+            dPat.hatch([[500, 0], [900, 0], [900, 300], [500, 300]], {{
+                layer: "PAT",
+                gradient: {{
+                    name: "LINEAR",
+                    angle_deg: 30,
+                    colors: [
+                        {{ pos: 0.0, rgb: [240, 40, 40] }},
+                        {{ pos: 1.0, rgb: [40, 80, 240] }}
+                    ]
+                }}
+            }});
+            dPat.save("pat_grad.dwg");
+            cad.render("pat_grad.dwg", "pat_grad.pdf");
+            const impPat = cad.importPdf("pat_grad.pdf", "pat_grad_back.dwg");
+            const qPat = cad.query("pat_grad_back.dwg", {{ type: "HATCH" }});
+
+            let tb = null;
+            if ({has_tb}) {{
+                const m0 = cad.measure("tb.dwg", {{ loops: true, scale: 1.0, to_m: 0.001 }});
+                const l0 = cad.measure("tb.dwg", {{ length: true, scale: 1.0, to_m: 0.001 }});
+                cad.render("tb.dwg", "tb.pdf");
+                const impTb = cad.importPdf("tb.pdf", "tb_back.dwg", {{ scale: 2.1334348046676813 }});
+                // Also verify automatic /VP import without passing scale!
+                const impTbAuto = cad.importPdf("tb.pdf", "tb_auto.dwg");
+                const m1 = cad.measure("tb_auto.dwg", {{ loops: true }});
+                const l1 = cad.measure("tb_auto.dwg", {{ length: true }});
+                tb = {{
+                    a0: m0.total_net_area_m2,
+                    a1: m1.total_net_area_m2,
+                    loops0: m0.loops.length,
+                    loops1: m1.loops.length,
+                    len0: l0.total_linear_length * l0.meters_per_scaled_unit,
+                    len1: l1.total_linear_length * l1.meters_per_scaled_unit,
+                    auto_src: impTbAuto.scale_source,
+                    imp_ok: impTb.ok,
+                }};
+            }}
+
+            let s1018 = null;
+            if ({has_1018}) {{
+                cad.render("ac1018.dwg", "ac1018.pdf");
+                s1018 = cad.importPdf("ac1018.pdf", "ac1018_back.dwg");
+            }}
+
+            return {{ impPat, hatch_count: qPat.entities.length, tb, s1018 }};
+            "#
+        ),
+    )["result"]
+        .clone();
+
+    assert_eq!(res["impPat"]["unsupported_shadings"], 0);
+    assert_eq!(res["impPat"]["unsupported_patterns"], 0);
+    assert_eq!(res["hatch_count"], 2, "expected 1 fused crosshatch + 1 gradient hatch");
+
+    if has_tb {
+        let a0 = res["tb"]["a0"].as_f64().expect("tb a0");
+        let a1 = res["tb"]["a1"].as_f64().expect("tb a1");
+        let rel_area = ((a1 - a0) / a0).abs();
+        assert!(
+            rel_area < 0.01,
+            "title_block-iso roundtrip area drifted > 1%: a0={a0}, a1={a1} (rel={rel_area})"
+        );
+        let len0 = res["tb"]["len0"].as_f64().expect("tb len0");
+        let len1 = res["tb"]["len1"].as_f64().expect("tb len1");
+        let rel_len = ((len1 - len0) / len0).abs();
+        assert!(
+            rel_len < 0.01,
+            "title_block-iso roundtrip length drifted > 1%: len0={len0}, len1={len1} (rel={rel_len})"
+        );
+        assert_eq!(res["tb"]["auto_src"], "pdf_vp_measure");
+    }
+
+    if has_1018 {
+        assert_eq!(
+            res["s1018"]["unsupported_shadings"], 0,
+            "sample_AC1018 gradient shadings should convert to native HATCH: {:?}",
+            res["s1018"]
+        );
+    }
+}
+
+#[test]
+fn negative_falsification_unitless_paperspace_and_conflicting_multi_vp_stay_uncalibrated() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // A) Unitless DXF ($INSUNITS = 0) must NOT fabricate /VP -> /Measure scale
+    let unitless_dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n0\n0\nENDSEC\n\
+        0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n500.0\n21\n300.0\n0\nENDSEC\n0\nEOF\n";
+    fs::write(td.path().join("unitless.dxf"), unitless_dxf).expect("write unitless.dxf");
+
+    // B) Third-party PDF with two conflicting /VP viewports (1:50 vs 1:200) + "SCALE 1:50" text
+    let multi_vp = "[ \
+        << /Type /Viewport /BBox [0 0 295 842] /Measure << /Type /Measure /Subtype /RL /R (1:50) /X [<< /Type /NumberFormat /U (mm) /C 17.638889 >>] >> >> \
+        << /Type /Viewport /BBox [300 0 595 842] /Measure << /Type /Measure /Subtype /RL /R (1:200) /X [<< /Type /NumberFormat /U (mm) /C 70.555556 >>] >> >> \
+    ]";
+    write_synthetic_vp_pdf(&td.path().join("multi_vp.pdf"), multi_vp, "SCALE 1:50");
+
+    let ps_fixture = repo_root()
+        .join("tests/fixtures/public_dwgs/blocks_and_tables_-_metric.dwg");
+    let has_ps = ps_fixture.is_file();
+    if has_ps {
+        fs::copy(&ps_fixture, td.path().join("ps_sheet.dwg")).expect("copy ps_sheet.dwg");
+    }
+
+    let res = eval_js(
+        td.path(),
+        &format!(
+            r#"
+            cad.render("unitless.dxf", "unitless.pdf");
+            const impUnitless = cad.importPdf("unitless.pdf", "unitless_back.dxf");
+            const impMulti = cad.importPdf("multi_vp.pdf", "multi_back.dxf");
+            let impPs = null;
+            if ({has_ps}) {{
+                cad.render("ps_sheet.dwg", "ps_sheet.pdf");
+                impPs = cad.importPdf("ps_sheet.pdf", "ps_back.dwg");
+            }}
+            return {{ impUnitless, impMulti, impPs }};
+            "#
+        ),
+    )["result"]
+        .clone();
+
+    assert!(res["impUnitless"]["scale_ratio"].is_null());
+    assert_eq!(res["impUnitless"]["insertion_units"], 0);
+
+    assert_eq!(res["impMulti"]["scale_source"], "multi_viewport_uncalibrated");
+    assert!(res["impMulti"]["scale_ratio"].is_null());
+    assert_eq!(res["impMulti"]["insertion_units"], 0);
+
+    if has_ps {
+        assert_ne!(res["impPs"]["scale_source"], "pdf_vp_measure");
+    }
+}
+
+#[test]
+fn pruned_3d_zbuf_and_vello_src_over_compositing_match_tiny_skia() {
+    // 1) Verify Vello native `SrcOver` compositing on a clean multi-entity drawing (zero fallback)
+    let td = tempfile::tempdir().expect("tempdir");
+    let sample = repo_root().join("examples/apartment.json");
+    let apt_dwg = td.path().join("apt.dwg");
+    let cp = Command::new(bin())
+        .args([
+            "annotate",
+            "--create",
+            &sample.to_string_lossy(),
+            "-o",
+            &apt_dwg.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .expect("create apt.dwg");
+    assert!(cp.status.success());
+
+    let run_render = |dwg: &Path, backend: &str, out: &Path| -> Value {
+        let cp = Command::new(bin())
+            .args([
+                "render",
+                &dwg.to_string_lossy(),
+                "-o",
+                &out.to_string_lossy(),
+                "--renderer",
+                backend,
+                "--json",
+            ])
+            .output()
+            .expect("run render");
+        assert!(
+            cp.status.success(),
+            "render {backend} failed: {}",
+            String::from_utf8_lossy(&cp.stderr)
+        );
+        serde_json::from_slice(&cp.stdout).expect("parse render json")
+    };
+
+    let sk_apt = run_render(&apt_dwg, "tiny-skia", &td.path().join("apt_skia.png"));
+    let ve_apt = run_render(&apt_dwg, "vello", &td.path().join("apt_vello.png"));
+    assert_eq!(sk_apt["render_backend"], "tiny-skia");
+    assert_eq!(ve_apt["render_backend"], "vello");
+    assert!(
+        ve_apt["render_backend_fallback"].is_null(),
+        "expected native vello render, got fallback: {:?}",
+        ve_apt["render_backend_fallback"]
+    );
+    assert_eq!(sk_apt["drawn_primitives"], ve_apt["drawn_primitives"]);
+
+    // 2) Verify pruned 3D ACIS solid document compilation on `canteen.dwg` (204 embedded 3DSOLIDs)
+    let canteen = repo_root().join("tests/fixtures/public_dwgs/canteen.dwg");
+    if canteen.is_file() {
+        let sk_canteen = run_render(&canteen, "tiny-skia", &td.path().join("canteen_skia.png"));
+        assert_eq!(sk_canteen["render_backend"], "tiny-skia");
+        assert!(
+            sk_canteen["drawn_primitives"].as_u64().unwrap_or(0) > 20_000,
+            "expected full 2D+3D primitive count on canteen.dwg"
+        );
+    }
+}

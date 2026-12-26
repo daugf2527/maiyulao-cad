@@ -381,7 +381,7 @@ fn resolve_length_units(
             None,
             &vote,
             if unscoped_samples { &[] } else { samples.as_ref() },
-            None,
+            scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
         );
     if reason.as_deref() == Some("no_calibrating_dimensions") {
@@ -735,7 +735,7 @@ pub fn stats_impl_with_opts(
             unit_mismatch_warning.as_ref(),
             &declared_unit_vote,
             &local_dim_samples,
-            None,
+            scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
         );
     let total_net_area_m2 = match (total_net_area_raw, resolved_to_m) {
