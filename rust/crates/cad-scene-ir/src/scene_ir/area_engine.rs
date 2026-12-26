@@ -2425,7 +2425,7 @@ struct CompletedSpace {
     scale: f64,
     deferred: Option<(stitch::Deferred, Vec<OpenSeg>)>,
     all_overlay_inputs: Vec<AreaContour>,
-    by_layer_inputs: HashMap<String, Vec<usize>>,
+    by_layer_inputs: BTreeMap<String, Vec<usize>>,
     bounds: FxHashMap<usize, CurveEvidence>,
     budget: spline_nodes::SamplingBudget,
     raw_loops: Vec<RawLoopWorld>,
@@ -2467,12 +2467,12 @@ impl AreaReportScope<'_> {
 
     fn record(
         &self, evidence: &mut FxHashMap<usize, CurveEvidence>, budget: &mut spline_nodes::SamplingBudget,
-        index: usize, cycle: &StitchedCycleLocal, curved: bool,
+        index: usize, cycle: &StitchedCycleLocal,
     ) {
         let origins = &cycle.origins;
-        if curved && (cycle.curve_segments.is_none() || origins.edges.iter().any(|(_, edge)| {
+        if cycle.curve_segments.is_none() || origins.edges.iter().any(|(_, edge)| {
             self.scene.entities[edge.chord[0]].etype == "SPLINE"
-        })) {
+        }) {
             let result = spline_nodes::sampled_ring_bound(self.scene, &cycle.pts, origins, budget);
             evidence.insert(index, CurveEvidence {
                 bound: result,
@@ -2590,7 +2590,6 @@ impl CompletedSpace {
             });
         }
     }
-
 }
 
 #[derive(Default)]
@@ -2637,8 +2636,8 @@ impl LayerTotals {
                     })).abs();
                     let curved = cycle_is_curved(&cycle, polygon_area);
                     let index = space.all_overlay_inputs.len();
-                    if crate::cad_trace::is_enabled() {
-                        scope.record(&mut space.bounds, &mut space.budget, index, &cycle, curved);
+                    if curved && crate::cad_trace::is_enabled() {
+                        scope.record(&mut space.bounds, &mut space.budget, index, &cycle);
                     }
                     entry.push(index);
                     space.all_overlay_inputs.push((
@@ -2654,7 +2653,7 @@ impl LayerTotals {
         }
         // An unordered work queue would change which layer receives the last units.
         let evidence = (!space.bounds.is_empty()).then_some(&space.bounds);
-        for (key, indices) in BTreeMap::from_iter(inputs) {
+        for (key, indices) in inputs {
             if self.failures.contains_key(&key) {
                 continue;
             }
@@ -2888,7 +2887,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         let stitched_world = whole.stitched;
         let mut all_overlay_inputs: Vec<AreaContour> =
             Vec::with_capacity(bucket.closed_contours.len() + stitched_world.len());
-        let mut by_layer_inputs: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_layer_inputs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
 
         let mut raw_loops: Vec<RawLoopWorld> =
             Vec::with_capacity(bucket.closed_contours.len() + stitched_world.len());
@@ -3074,7 +3073,9 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                 let cyc_curved = cycle_is_curved(&cyc, poly_a);
                 let area_space = cyc.exact_area.unwrap_or(poly_a);
                 let start = all_overlay_inputs.len();
-                scope.record(&mut bounds, &mut budget, start, &cyc, cyc_curved);
+                if cyc_curved {
+                    scope.record(&mut bounds, &mut budget, start, &cyc);
+                }
                 let pts_world = cyc.pts;
                 let ly = cyc.layer;
                 all_overlay_inputs.push((
@@ -3360,7 +3361,11 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         &overlay_budget.loop_work
     };
     let loop_work_used = work.is_active().then(|| work.work_used());
-    let loop_work_limit = work.work_limit();
+    let loop_work_limit = if layer_budget.loop_work.is_exceeded() {
+        layer_budget.loop_work.work_limit()
+    } else {
+        overlay_budget.loop_work.work_limit()
+    };
     let loop_elapsed_ms = work.virtual_elapsed_ms();
 
     LoopOverlaySummary {

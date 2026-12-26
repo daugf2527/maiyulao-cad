@@ -295,6 +295,19 @@ fn stitch_with_budget(
     prepared: Option<Prepared>,
     loop_budget: Option<&super::overlay_budget::LoopWorkBudget>,
 ) -> SpaceOpenStitchSummary {
+    if let Some(lb) = loop_budget.filter(|lb| lb.is_exceeded() && !open_segments.is_empty()) {
+        let mut summary = SpaceOpenStitchSummary::default();
+        if let Some(Prepared::Layers(plan)) = prepared {
+            for (_, job) in plan.jobs {
+                if let LayerJob::Isolated(key) = job {
+                    summary.failures.insert(key, "layer_loop_budget_exceeded");
+                }
+            }
+        } else {
+            summary.reasons.extend(lb.format_exceeded_reason());
+        }
+        return summary;
+    }
     let finite_segs: Vec<&OpenSeg> = open_segments
         .iter()
         .filter(|s| {
