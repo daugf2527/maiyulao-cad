@@ -160,11 +160,7 @@ pub fn evaluate_document_fields_with_context(
         std::collections::HashMap::new();
     for (&obj_h, obj) in &doc.objects {
         if let ObjectType::Dictionary(d) = obj {
-            if !d.owner.is_null()
-                && d.entries
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
-            {
+            if !d.owner.is_null() && d.contains_key("ACAD_FIELD") {
                 xdict_by_owner.entry(d.owner).or_insert(obj_h);
             }
         }
@@ -472,18 +468,9 @@ fn find_acad_field_handle_from_xdict(doc: &CadDocument, xdict_h: Handle) -> Opti
     let ObjectType::Dictionary(xdict) = doc.objects.get(&xdict_h)? else {
         return None;
     };
-    let field_dict_h = xdict
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
-        .map(|(_, h)| *h)?;
+    let field_dict_h = xdict.get("ACAD_FIELD")?;
     match doc.objects.get(&field_dict_h)? {
-        ObjectType::Dictionary(fd) => fd
-            .entries
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("TEXT"))
-            .or_else(|| fd.entries.first())
-            .map(|(_, h)| *h),
+        ObjectType::Dictionary(fd) => fd.get("TEXT").or_else(|| fd.values().next()),
         ObjectType::Field(_) => Some(field_dict_h),
         _ => None,
     }

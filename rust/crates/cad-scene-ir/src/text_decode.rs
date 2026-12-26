@@ -705,65 +705,7 @@ pub fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {
     cad_kernel::ocs_to_wcs_2d(t.normal, pt.x, pt.y, pt.z)
 }
 
-pub fn map_unicode_superscript(s: &str) -> Option<String> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(s.len() * 2);
-    for ch in s.chars() {
-        let mapped = match ch {
-            '0' => '⁰',
-            '1' => '¹',
-            '2' => '²',
-            '3' => '³',
-            '4' => '⁴',
-            '5' => '⁵',
-            '6' => '⁶',
-            '7' => '⁷',
-            '8' => '⁸',
-            '9' => '⁹',
-            '+' => '⁺',
-            '-' => '⁻',
-            '=' => '⁼',
-            '(' => '⁽',
-            ')' => '⁾',
-            'n' => 'ⁿ',
-            'i' => 'ⁱ',
-            _ => return None,
-        };
-        out.push(mapped);
-    }
-    Some(out)
-}
-
-pub fn map_unicode_subscript(s: &str) -> Option<String> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(s.len() * 2);
-    for ch in s.chars() {
-        let mapped = match ch {
-            '0' => '₀',
-            '1' => '₁',
-            '2' => '₂',
-            '3' => '₃',
-            '4' => '₄',
-            '5' => '₅',
-            '6' => '₆',
-            '7' => '₇',
-            '8' => '₈',
-            '9' => '₉',
-            '+' => '₊',
-            '-' => '₋',
-            '=' => '₌',
-            '(' => '₍',
-            ')' => '₎',
-            _ => return None,
-        };
-        out.push(mapped);
-    }
-    Some(out)
-}
+pub use cad_kernel::mtext::{map_unicode_subscript, map_unicode_superscript};
 
 /// Build lowercase TextStyle name -> (width_factor, fixed_height) lookup table.
 pub fn build_text_style_map(doc: &CadDocument) -> HashMap<String, (f64, f64)> {

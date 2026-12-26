@@ -33,15 +33,14 @@
 //!     `BD d0`, `BD paper_height`, 66-bit style header, `BD d1`, `BD d2`, `2b style_a`,
 //!     `2b has_opt_u8` (`0` -> none, `2` -> `u8`), `9b sentinel == 0b100000111`, `BD3 anchor`.
 
+use crate::domains::tarch::empty_tarch_entity;
 use crate::domains::tarch_binary::TchBitReader;
 use crate::domains::tarch_legacy_mleader::{
     consume_t6_prefix, open_after_scale, skip_inline_props_s4, skip_tdb_after_46, skip_tdb_empty,
     LEGACY_TAG_06, LEGACY_TAG_08, LEGACY_TAG_T5, LEGACY_TAG_T6, LEGACY_TAG_T8,
     MAX_ABS_SITE_COORD, POST_03, SLOT_EMPTY, SLOT_PROPS, T6_BRANCH_OMIT_DATUM, TDB_AFTER_46_TAG,
 };
-use crate::domains::tarch_legacy_symb::{
-    empty_tarch_entity, read_gb18030_optional_tv, read_raw_2d,
-};
+use crate::domains::tarch_legacy_symb::{read_gb18030_optional_tv, read_raw_2d};
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 
@@ -541,74 +540,7 @@ pub fn decode_legacy_annot(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct BitWriter {
-        bits: Vec<u8>,
-    }
-
-    impl BitWriter {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-        fn push_bits(&mut self, value: u64, count: usize) {
-            for i in (0..count).rev() {
-                self.bits.push(((value >> i) & 1) as u8);
-            }
-        }
-        fn push_zeros(&mut self, count: usize) {
-            self.bits.resize(self.bits.len() + count, 0);
-        }
-        fn push_u8(&mut self, b: u8) {
-            self.push_bits(b as u64, 8);
-        }
-        fn push_raw_double(&mut self, v: f64) {
-            for b in v.to_le_bytes() {
-                self.push_u8(b);
-            }
-        }
-        fn push_bit_double(&mut self, v: f64) {
-            if v == 0.0 {
-                self.push_bits(2, 2);
-            } else if v == 1.0 {
-                self.push_bits(1, 2);
-            } else {
-                self.push_bits(0, 2);
-                self.push_raw_double(v);
-            }
-        }
-        fn push_bit_short(&mut self, v: u16) {
-            if v == 0 {
-                self.push_bits(2, 2);
-            } else if v <= 255 {
-                self.push_bits(1, 2);
-                self.push_u8(v as u8);
-            } else {
-                self.push_bits(0, 2);
-                self.push_u8((v & 0xff) as u8);
-                self.push_u8((v >> 8) as u8);
-            }
-        }
-        fn push_tv(&mut self, bytes: &[u8]) {
-            self.push_bit_short(bytes.len() as u16);
-            for &b in bytes {
-                self.push_u8(b);
-            }
-        }
-        fn push_empty_tdb(&mut self) {
-            self.push_bits(0x02, 6);
-            self.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
-            self.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
-        }
-        fn into_bytes(self) -> Vec<u8> {
-            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
-            for (i, bit) in self.bits.iter().enumerate() {
-                if *bit != 0 {
-                    out[i >> 3] |= 1 << (7 - (i & 7));
-                }
-            }
-            out
-        }
-    }
+    use crate::domains::tarch_test::BitWriter;
 
     #[test]
     fn decodes_legacy_arrow_and_rejects_empty_vertex_list() {
@@ -631,7 +563,7 @@ mod tests {
                     w.push_u8(SLOT_EMPTY as u8);
                     w.push_bits(0x03, 6);
                 } else {
-                    w.push_empty_tdb();
+                    w.push_empty_tdb(0x02);
                     w.push_u8(POST_03 as u8);
                 }
                 w.push_bit_double(3.5);
@@ -749,7 +681,7 @@ mod tests {
                 wn.push_u8(DRAWINGNAME_T8_SLOT as u8);
                 wn.push_u8(DRAWINGNAME_T8_FL8 as u8);
             } else {
-                wn.push_empty_tdb();
+                wn.push_empty_tdb(0x02);
                 if tag == LEGACY_TAG_08 {
                     wn.push_tv(b"{00000000-0000-0000-0000-000000000000}\0");
                 }

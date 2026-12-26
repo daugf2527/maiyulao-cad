@@ -9,12 +9,10 @@
 //!   `AC1021 0x05|0x06` geometry-only).
 //! - `TCH_AXIS_LABEL` (`929 / 929` headers, `724 / 724` non-`AC1021` bubble-label arrays).
 
-use crate::domains::tarch::normalize_tarch_label_text;
+use crate::domains::tarch::{empty_tarch_entity, normalize_tarch_label_text};
 use crate::domains::tarch_binary::TchBitReader;
 use crate::domains::tarch_legacy::read_tdb_empty_markers;
-use crate::domains::tarch_legacy_symb::{
-    empty_tarch_entity, read_gb18030_optional_tv, read_raw_2d,
-};
+use crate::domains::tarch_legacy_symb::{read_gb18030_optional_tv, read_raw_2d};
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
@@ -601,70 +599,14 @@ pub fn decode_legacy_mleader_or_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct BitWriter {
-        bits: Vec<u8>,
-    }
+    use crate::domains::tarch_test::BitWriter;
 
     impl BitWriter {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-        fn push_bits(&mut self, value: u64, count: usize) {
-            for i in (0..count).rev() {
-                self.bits.push(((value >> i) & 1) as u8);
-            }
-        }
-        fn push_u8(&mut self, b: u8) {
-            self.push_bits(b as u64, 8);
-        }
-        fn push_raw_double(&mut self, v: f64) {
-            for b in v.to_le_bytes() {
-                self.push_u8(b);
-            }
-        }
-        fn push_bit_double(&mut self, v: f64) {
-            if v == 0.0 {
-                self.push_bits(2, 2);
-            } else if v == 1.0 {
-                self.push_bits(1, 2);
-            } else {
-                self.push_bits(0, 2);
-                self.push_raw_double(v);
-            }
-        }
-        fn push_bit_short(&mut self, v: u16) {
-            if v == 0 {
-                self.push_bits(2, 2);
-            } else if v <= 255 {
-                self.push_bits(1, 2);
-                self.push_u8(v as u8);
-            } else {
-                self.push_bits(0, 2);
-                self.push_u8((v & 0xff) as u8);
-                self.push_u8((v >> 8) as u8);
-            }
-        }
-        fn push_tv(&mut self, bytes: &[u8]) {
-            self.push_bit_short(bytes.len() as u16);
-            for &b in bytes {
-                self.push_u8(b);
-            }
-        }
         fn push_s4_single_double(&mut self, key: &[u8], val: f64) {
             self.push_bits(1, 6);
             self.push_tv(key);
             self.push_bit_short(200);
             self.push_bit_double(val);
-        }
-        fn into_bytes(self) -> Vec<u8> {
-            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
-            for (i, bit) in self.bits.iter().enumerate() {
-                if *bit != 0 {
-                    out[i >> 3] |= 1 << (7 - (i & 7));
-                }
-            }
-            out
         }
     }
 

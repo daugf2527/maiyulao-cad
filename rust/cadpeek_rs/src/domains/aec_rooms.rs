@@ -4601,33 +4601,8 @@ mod tests {
     ) -> TarchDecodedEntity {
         TarchDecodedEntity {
             handle: handle.to_string(),
-            dxf_class: dxf_class.to_string(),
-            kind,
             layer: layer.to_string(),
-            has_proxy_graphics: false,
-            decoded_from: "test",
-            experimental_heuristic: false,
-            start: None,
-            end: None,
-            center: None,
-            width: None,
-            height: None,
-            thickness: None,
-            rotation_deg: None,
-            label: None,
-            properties: std::collections::BTreeMap::new(),
-            text_items: Vec::new(),
-            points: Vec::new(),
-            direction_rad: None,
-            dimline_offset: None,
-            measurements: Vec::new(),
-            measurement_labels: Vec::new(),
-            object_scale: None,
-            object_scale_source: None,
-            dimline_offset_unavailable_reason: None,
-            detail_polylines: Vec::new(),
-            extra_texts: Vec::new(),
-            dimension_run_unavailable_reason: None,
+            ..crate::domains::tarch::empty_tarch_entity(dxf_class, kind, "test")
         }
     }
 

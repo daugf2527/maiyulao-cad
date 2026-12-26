@@ -719,14 +719,10 @@ fn inspect_entity_field_code_and_val(
     let Some(ObjectType::Dictionary(root)) = doc.objects.get(&xd_h) else {
         return (None, None);
     };
-    let Some((_, acad_field_h)) = root
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
-    else {
+    let Some(acad_field_h) = root.get("ACAD_FIELD") else {
         return (None, None);
     };
-    let Some(ObjectType::Dictionary(fdict)) = doc.objects.get(acad_field_h) else {
+    let Some(ObjectType::Dictionary(fdict)) = doc.objects.get(&acad_field_h) else {
         return (None, None);
     };
     for (_, fh) in &fdict.entries {

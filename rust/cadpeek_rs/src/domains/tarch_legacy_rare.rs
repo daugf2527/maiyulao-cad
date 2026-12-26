@@ -8,6 +8,7 @@
 //!
 //! Strictly anchored at `payload_start` (`O(1)`, zero bit-scans, zero heuristics).
 
+use crate::domains::tarch::empty_tarch_entity;
 use crate::domains::tarch_binary::TchBitReader;
 use crate::domains::tarch_legacy::read_tdb_empty_markers_masked;
 use crate::domains::tarch_legacy_mep::{
@@ -18,7 +19,7 @@ use crate::domains::tarch_legacy_mleader::{
     LEGACY_TAG_T6, LEGACY_TAG_T8, MAX_ABS_SITE_COORD, SLOT_EMPTY, SLOT_PROPS,
     T6_BRANCH_OMIT_DATUM,
 };
-use crate::domains::tarch_legacy_symb::{empty_tarch_entity, read_raw_2d};
+use crate::domains::tarch_legacy_symb::read_raw_2d;
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 
@@ -662,51 +663,7 @@ pub fn decode_legacy_rare(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct BitWriter {
-        bits: Vec<u8>,
-    }
-
-    impl BitWriter {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-        fn push_bits(&mut self, value: u64, count: usize) {
-            for i in (0..count).rev() {
-                self.bits.push(((value >> i) & 1) as u8);
-            }
-        }
-        fn push_zeros(&mut self, count: usize) {
-            self.bits.resize(self.bits.len() + count, 0);
-        }
-        fn push_u8(&mut self, b: u8) {
-            self.push_bits(b as u64, 8);
-        }
-        fn push_raw_double(&mut self, v: f64) {
-            for b in v.to_le_bytes() {
-                self.push_u8(b);
-            }
-        }
-        fn push_bit_double(&mut self, v: f64) {
-            if v == 0.0 {
-                self.push_bits(2, 2);
-            } else if v == 1.0 {
-                self.push_bits(1, 2);
-            } else {
-                self.push_bits(0, 2);
-                self.push_raw_double(v);
-            }
-        }
-        fn into_bytes(self) -> Vec<u8> {
-            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
-            for (i, bit) in self.bits.iter().enumerate() {
-                if *bit != 0 {
-                    out[i >> 3] |= 1 << (7 - (i & 7));
-                }
-            }
-            out
-        }
-    }
+    use crate::domains::tarch_test::BitWriter;
 
     #[test]
     fn decodes_norththumb_and_rejects_modern_versions() {
