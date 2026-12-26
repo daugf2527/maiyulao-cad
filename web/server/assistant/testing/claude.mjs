@@ -30,7 +30,7 @@ if (args.includes('--input-format')) {
       { value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus 5.6', supportsEffort: true, supportedEffortLevels: efforts },
       { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6', displayName: 'Sonnet 5.6', supportsEffort: true, supportedEffortLevels: efforts },
       { value: 'claude-haiku-4-5', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku 4.5', overflow: true },
-    ]
+    ].filter(({ value }) => value !== 'sonnet' || process.env.STAND_IN_FEW_MODELS !== '1')
     log({ listed: request.subtype })
     say({ type: 'control_response', response: { subtype: 'success', request_id, response: process.env.STAND_IN_NO_MODELS === '1' ? {} : { models } } })
   })
@@ -97,7 +97,11 @@ if (question.includes('SEARCH') && after('--tools') === 'WebSearch') {
   say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', id: 'web', name: 'WebSearch', input: { query: 'usual door width' } }] } })
   say({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'web', content: 'Links' }] } })
 }
-for (const [, name, code] of question.matchAll(/USE (look|ask)(?: `(.*?)`)?/gs)) {
+if (question.includes('AT ONCE')) {
+  const codes = [...question.matchAll(/`(.*?)`/gs)].map(([, code]) => code)
+  const all = await Promise.all(codes.map((code) => tools('tools/call', { name: 'ask', arguments: { code } })))
+  for (const result of all) log({ tool: 'ask', result })
+} else for (const [, name, code] of question.matchAll(/USE (look|ask)(?: `(.*?)`)?/gs)) {
   say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', name: `mcp__drawing__${name}`, input: {} }] } })
   const result = await tools('tools/call', { name, arguments: code ? { code, ...(code.includes('TITLE') && { kind: 'count', title: ' Count\nthe doors ' }) } : {} })
   log({ tool: name, result })

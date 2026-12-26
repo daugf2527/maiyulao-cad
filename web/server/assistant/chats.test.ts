@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { after, test } from 'node:test'
+import { after, afterEach, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { AiStatus, ChatEvent } from '../../shared/chat.ts'
 import type { Json } from '../cli/run.ts'
@@ -28,9 +28,17 @@ after(() => {
 const headers = { host: 'localhost:5173', 'x-maiyulao-client': 'web', 'sec-fetch-site': 'same-origin' }
 const from = { incoming: { socket: { remoteAddress: '127.0.0.1' } } }
 const request = (url: string, init: RequestInit = {}) => app.request(`http://localhost:5173/api${url}`, { headers, ...init }, from)
-const openPlan = async () => (await addUpload('plan.dxf', 4, (async function* () { yield Buffer.from('0\nEO') })())).id
-const send = (id: string, chat: string, question: string, more: Json = {}) =>
-  request(`/docs/${id}/ask`, { method: 'POST', body: JSON.stringify({ chat, question, layout: 'Model', selected: [], ...more }) })
+const openPlan = async () => (await addUpload('plan.dxf', 6, (async function* () { yield Buffer.from('0\nEOF\n') })())).id
+const used = new Set<string>()
+// Too many chats end the oldest ones, which must not be those of another test.
+afterEach(async () => {
+  await Promise.all([...used].map((chat) => request(`/chats/${chat}`, { method: 'DELETE' })))
+  used.clear()
+})
+const send = (id: string, chat: string, question: string, more: Json = {}) => {
+  used.add(chat)
+  return request(`/docs/${id}/ask`, { method: 'POST', body: JSON.stringify({ chat, question, layout: 'Model', selected: [], ...more }) })
+}
 const eventsOf = (text: string) => text.trim().split('\n').map((line) => JSON.parse(line) as ChatEvent)
 const ask = async (...args: Parameters<typeof send>) => eventsOf(await (await send(...args)).text())
 const textOf = (events: ChatEvent[]) => events.map((event) => (event.type === 'text' ? event.text : '')).join('')
@@ -51,6 +59,13 @@ const isRunning = (pid: number) => {
 const until = async (check: () => boolean) => {
   for (let i = 0; i < 100 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 20))
   assert.ok(check())
+}
+
+/** Reads until the answer has these words. */
+async function readUntil(answer: Response, words: string) {
+  const reader = answer.body!.getReader()
+  while (!new TextDecoder().decode((await reader.read()).value).includes(words));
+  return reader
 }
 
 test('an answer comes in pieces, in order, and nothing comes twice', async () => {
@@ -135,7 +150,7 @@ test('web search is only there when the person turned it on', async () => {
 })
 
 test('look gives the real numbers, and ask says what is wrong with a script', async () => {
-  await ask(await openPlan(), randomUUID(), 'USE look USE ask `WRITE` USE ask `return 2` USE ask `LONG` USE ask `WRONG` USE ask `CRASH` USE ask `return 3`')
+  await ask(await openPlan(), randomUUID(), 'USE look USE ask `EXTRA` USE ask `return 2` USE ask `LONG` USE ask `WRONG` USE ask `CRASH` USE ask `return 3`')
   const [look, first, second, long, wrong, crash, again] = results().slice(-7)
   const seen = JSON.parse(look!.content[0]!.text) as Json
   assert.deepEqual(
@@ -149,6 +164,43 @@ test('look gives the real numbers, and ask says what is wrong with a script', as
   assert.deepEqual(wrong, { content: [{ type: 'text', text: 'x is not defined\n1 | x' }], isError: true })
   assert.ok(crash!.isError)
   assert.equal(files(again).length, 1, 'the CAD program starts again after a crash')
+})
+
+/** What the last scripts found when they started. */
+const found = (count: number) => results().slice(-count).map(({ content }) => {
+  const { drawing, files } = JSON.parse(content[0]!.text) as { drawing: string; files: string[] }
+  return { drawing, files: files.length }
+})
+const GOOD = { drawing: '0\nEOF\n', files: 1 }
+
+test('every script gets the drawing as it is, whatever the one before did to it', async () => {
+  for (const harm of ['OVERWRITE', 'DELETE', 'RENAME', 'LINK', 'FOLDER', 'EXTRA', 'OVERWRITE CRASH', 'DELETE CRASH']) {
+    const [doc, chat] = [await openPlan(), randomUUID()]
+    await ask(doc, chat, `USE ask \`${harm}\` USE look USE ask \`1\``)
+    const [, look] = results().slice(-3)
+    assert.equal((JSON.parse(look!.content[0]!.text) as Json).objects, 3, harm)
+    assert.deepEqual(found(1), [GOOD], harm)
+    await ask(doc, chat, `USE ask \`${harm}\``)
+    await ask(doc, chat, 'USE ask `1`')
+    assert.deepEqual(found(1), [GOOD], `${harm}, in the next answer`)
+    assert.equal(readFileSync(getDoc(doc).file, 'utf8'), GOOD.drawing, harm)
+  }
+})
+
+test('scripts that are asked at once run one after the other, and share nothing', async () => {
+  await ask(await openPlan(), randomUUID(), 'AT ONCE `SLOW OVERWRITE` `SLOW EXTRA` `DELETE` `1`')
+  // The files are counted when a script ends, so the ones that write or delete see their own work.
+  assert.deepEqual(found(4), [GOOD, { ...GOOD, files: 2 }, { ...GOOD, files: 0 }, GOOD])
+})
+
+test('a script that is stopped after it changed the copy leaves no trace', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  const reader = await readUntil(await send(doc, chat, 'USE ask `OVERWRITE EXTRA HANG`'), '"step"')
+  const workDir = path.dirname(getDoc(doc).dir)
+  await until(() => readdirSync(workDir, { recursive: true }).some((name) => path.basename(String(name)) === 'extra.dxf'))
+  await reader.cancel()
+  await ask(doc, chat, 'USE ask `1`')
+  assert.deepEqual(found(1), [GOOD])
 })
 
 test('the next question goes on with the chat, and uses the new version after an edit', async () => {
@@ -296,12 +348,6 @@ test('a chat that ends leaves nothing behind', async () => {
   await until(() => logged().some(({ purge }) => purge === cwd))
 })
 
-/** Reads until the answer has these words. */
-async function readUntil(answer: Response, words: string) {
-  const reader = answer.body!.getReader()
-  while (!new TextDecoder().decode((await reader.read()).value).includes(words));
-  return reader
-}
 const lastCad = () => Number(logged().findLast(({ cad }) => cad)!.cad)
 
 test('a chat that ends in the middle of an answer leaves nothing behind either', async () => {

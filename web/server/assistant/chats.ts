@@ -1,13 +1,14 @@
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import type { AiStatus, ChatEvent, ChatProblem, Question } from '../../shared/chat.ts'
-import { CliError, type Json } from '../cli/run.ts'
-import { createFolder, FORGOTTEN_MS, keepOnly, type Folder, type StoredDoc } from '../documents/store.ts'
+import { CliError } from '../cli/run.ts'
+import { createFolder, FORGOTTEN_MS, type Folder, type StoredDoc } from '../documents/store.ts'
 import { AiError, type Session } from './adapter.ts'
 import { CadProgram, killCadPrograms } from './cadProgram.ts'
 import { claude } from './claude/run.ts'
 import { killPrograms } from './claude/program.ts'
 import { INSTRUCTIONS, wordsFor } from './prompt.ts'
+import { scriptsOf } from './scripts.ts'
 import { openDoor } from './toolDoor.ts'
 import { shortTitle, toolsFor, type Begin } from './tools.ts'
 import { withoutPaths } from './withoutPaths.ts'
@@ -78,7 +79,7 @@ export async function endChat(id: string) {
   open.delete(chat)
   chat.answer?.stop.abort()
   await chat.answer?.ended
-  chat.program.stop()
+  await chat.program.stop()
   claude.forget(workOf(chat))
   await Promise.all([chat.drawing.remove(), chat.own.remove()])
 }
@@ -86,7 +87,7 @@ export async function endChat(id: string) {
 /** Nobody looks at the chat now. The next question starts the CAD program again, which takes a moment. */
 export async function restChat(id: string) {
   const chat = await chats.get(id)?.catch(() => null)
-  if (chat && !chat.answer) chat.program.stop()
+  if (chat && !chat.answer) await chat.program.stop()
 }
 
 /** For when the helper stops, so nothing here may take time. The folders are inside the one that `cleanUp` deletes. */
@@ -96,16 +97,6 @@ export function stopChats() {
   for (const chat of open) claude.forget(workOf(chat))
   open.clear()
   chats.clear()
-}
-
-/** Runs a script on the copy, and removes any file that it wrote. */
-async function runScript({ program, drawing }: Chat, name: string, layout: string, code: string): Promise<Json> {
-  const start = `const doc = cad.open(${JSON.stringify(name)}, ${JSON.stringify({ layout, auto_rotate: false })}); { `
-  try {
-    return await program.run(`${start}${code}\n}`)
-  } finally {
-    await keepOnly(drawing.path, name)
-  }
 }
 
 const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
@@ -122,16 +113,9 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     send({ type: 'step', step: { id, ...about } })
     return (failed) => send({ type: 'step-end', id, failed })
   }
-  const scripts = new Set<Promise<Json>>()
-  let isOver = false
-  const run = async (code: string) => {
-    if (isOver) throw new CliError('STOPPED', 'The answer was stopped.')
-    const script = runScript(chat, name, layout, code)
-    scripts.add(script)
-    return script.finally(() => scripts.delete(script))
-  }
+  const scripts = scriptsOf(chat.program, chat.drawing, name, layout)
   const tools = await openDoor(
-    toolsFor({ doc, layout, selected, signal, run }, begin).map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
+    toolsFor({ doc, layout, selected, signal, run: scripts.run }, begin).map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
   )
   const seen = `${doc.id} ${layout}`
   try {
@@ -156,11 +140,8 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     chat.seen = seen
     chat.hasAnswered = true
   } finally {
-    isOver = true
     tools.close()
-    // It would hold up the next question, and then clean up the folder with the name of the old copy.
-    if (scripts.size > 0) chat.program.stop()
-    await Promise.allSettled(scripts)
+    await scripts.end()
   }
 }
 

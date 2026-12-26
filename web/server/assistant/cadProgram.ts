@@ -1,18 +1,19 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { Readable } from 'node:stream'
 import { CLI, CliError, parseJson, type Json } from '../cli/run.ts'
+import { killGroup, OWN_GROUP } from './killGroup.ts'
 import { linesOf } from './lines.ts'
 
 /** A program that nobody asks anything uses memory for nothing. */
 const REST_AFTER_MS = 5 * 60 * 1000
 const ANSWER_MS = 30_000
 
-type Running = { child: ChildProcess; ready: Promise<void>; waiting: Map<number, (answer: Json | CliError) => void> }
+type Running = { child: ChildProcess; ready: Promise<void>; gone: Promise<void>; waiting: Map<number, (answer: Json | CliError) => void> }
 
 const all = new Set<ChildProcess>()
 /** At once, for when the helper itself stops. */
 export function killCadPrograms() {
-  for (const child of all) child.kill('SIGKILL')
+  for (const child of all) killGroup(child, 'SIGKILL')
 }
 
 const tooOld = () => new CliError('CLI_TOO_OLD', 'This version of the CAD program cannot answer the AI. Please install a newer one.')
@@ -34,13 +35,17 @@ async function readAnswers(output: Readable, waiting: Running['waiting']) {
 export class CadProgram {
   private readonly folder: string
   private readonly restAfter: number
+  private readonly answerIn: number
   private running?: Running
   private count = 0
   private timer?: NodeJS.Timeout
+  /** Ends when the last program that was stopped is gone. */
+  private ending = Promise.resolve()
 
-  constructor(folder: string, restAfter = REST_AFTER_MS) {
+  constructor(folder: string, restAfter = REST_AFTER_MS, answerIn = ANSWER_MS) {
     this.folder = folder
     this.restAfter = restAfter
+    this.answerIn = answerIn
   }
 
   get pid() {
@@ -52,7 +57,7 @@ export class CadProgram {
     signal?.throwIfAborted()
     const { ready } = (this.running ??= this.open())
     this.stayAwake()
-    const stop = () => this.stop()
+    const stop = () => void this.stop()
     signal?.addEventListener('abort', stop, { once: true })
     try {
       await ready
@@ -72,24 +77,37 @@ export class CadProgram {
     return answer
   }
 
-  stop() {
+  /** Ends when the program is gone. Until then, it could still write into its folder. */
+  stop(): Promise<void> {
     clearTimeout(this.timer)
     const { running } = this
     this.running = undefined
-    running?.child.kill('SIGKILL')
+    if (running) {
+      // Installed with npm, it is a small program that starts the real one.
+      killGroup(running.child, 'SIGKILL')
+      this.ending = Promise.all([this.ending, running.gone]).then(() => {})
+    }
+    return this.ending
+  }
+
+  /** Ends when no program that was stopped earlier can write into the folder any more. */
+  stopped() {
+    return this.ending
   }
 
   private stayAwake() {
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => (this.running?.waiting.size ? this.stayAwake() : this.stop()), this.restAfter)
+    this.timer = setTimeout(() => (this.running?.waiting.size ? this.stayAwake() : void this.stop()), this.restAfter)
     this.timer.unref()
   }
 
   private open(): Running {
-    const child = spawn(CLI, ['mcp', '--workspace', this.folder], { cwd: this.folder, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+    const child = spawn(CLI, ['mcp', '--workspace', this.folder], { cwd: this.folder, stdio: ['pipe', 'pipe', 'ignore'], ...OWN_GROUP })
     const waiting: Running['waiting'] = new Map()
     all.add(child)
+    let leave = () => {}
     const gone = (error: CliError) => {
+      leave()
       all.delete(child)
       if (this.running?.child === child) this.running = undefined
       for (const answer of waiting.values()) answer(error)
@@ -102,7 +120,7 @@ export class CadProgram {
     // Before its first answer this means that it does not know `mcp`.
     child.once('close', () => gone(new CliError('CLI_FAILED', 'The CAD program stopped.')))
     void readAnswers(child.stdout, waiting)
-    const running: Running = { child, waiting, ready: Promise.resolve() }
+    const running: Running = { child, waiting, ready: Promise.resolve(), gone: new Promise((resolve) => (leave = resolve)) }
     running.ready = this.greet(running)
     // Who asked hears of it. Nobody may be waiting yet.
     running.ready.catch(() => {})
@@ -117,7 +135,7 @@ export class CadProgram {
       const { tools } = await this.request('tools/list', {}, running)
       if (!Array.isArray(tools) || !tools.some((tool: Json) => tool.name === 'cad_eval')) throw tooOld()
     } catch (error) {
-      if (this.running === running) this.stop()
+      if (this.running === running) void this.stop()
       throw error instanceof CliError && error.code === 'CLI_FAILED' ? tooOld() : error
     }
   }
@@ -130,9 +148,9 @@ export class CadProgram {
       const timer = setTimeout(() => {
         running.waiting.delete(id)
         // It would go on with the old question before it reads the next one.
-        if (this.running === running) this.stop()
+        if (this.running === running) void this.stop()
         reject(new CliError('TIMEOUT', 'This took too long, so it was stopped. Ask for less at once.', 504))
-      }, ANSWER_MS)
+      }, this.answerIn)
       running.waiting.set(id, (answer) => {
         clearTimeout(timer)
         if (answer instanceof CliError) reject(answer)

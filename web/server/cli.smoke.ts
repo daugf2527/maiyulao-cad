@@ -144,6 +144,14 @@ test('the AI gets real numbers, also after a change, and cannot leave its folder
   assert.ok(seen.objects > 0 && seen.layers.length > 0 && seen.unit !== 'unknown')
   assert.ok(outside!.isError, outside!.text)
 
+  // The real program can write files, also over the drawing it has open. The next script must not see that.
+  const one = JSON.stringify({ units: 'mm', entities: [{ type: 'line', start: [0, 0], end: [1, 1], layer: '0' }] })
+  const harm = `USE ask \`cad.create(${one}, "extra.dxf"); return cad.note("extra.dxf", doc.path, [{ x: 1, y: 1, message: "x" }]).ok\``
+  const [bad, afterBad, lookAgain] = (await answers(doc.id, `${harm} USE ask \`${count}\` USE look`)).slice(-3)
+  assert.equal(bad!.text, 'true', 'the script did write over it')
+  assert.equal(afterBad!.text, before!.text)
+  assert.equal(lookAgain!.text, look!.text)
+
   const { doc: next } = (await (await post(`/docs/${doc.id}/edit`, { action: { op: 'add', layer: '0', shapes: [line] }, targets: [] })).json()) as EditResult
   const after = (await answers(next.id, `USE ask \`${count}\``)).at(-1)
   assert.equal(Number(after!.text), Number(before!.text) + 1)
