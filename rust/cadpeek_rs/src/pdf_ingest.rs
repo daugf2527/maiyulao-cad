@@ -47,6 +47,17 @@ use crate::pdf_curves::{
 };
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
 
+pub(crate) const DIMENSION_TAG: &[u8] = b"MaiyulaoDimensionV1";
+// sanitize_layer_name removes control characters. This internal key can
+// never alias a PDF layer, even during overprint removal or glyph merging.
+const DIMENSION_KEY: &str = "\0dimension";
+
+#[derive(Default)]
+pub(crate) struct PdfMaterialization {
+    pub capture_images: bool,
+    pub separate_dimensions: bool,
+}
+
 pub(crate) const PT_TO_MM: f64 = 25.4 / 72.0;
 const UNITS_PER_EM_F64: f64 = 1000.0;
 const FLATTEN_TOL_PAPER_MM: f64 = 0.05;
@@ -100,6 +111,7 @@ pub(crate) struct PdfExportOutcome {
     pub coord_scale: f64,
     pub images: Vec<crate::pdf_images::RawRasterImage>,
     pub skipped_raster_images: usize,
+    pub dimension_layer: Option<String>,
     pub entity_stream_order: Vec<(acadrust::Handle, usize)>,
 }
 
@@ -312,6 +324,9 @@ struct PdfVectorCollector<'b> {
     shared_budget: Option<&'b AtomicUsize>,
     prop_ocg_names: HashMap<Vec<u8>, String>,
     ocg_stack: Vec<Option<String>>,
+    separate_dimensions: bool,
+    dimension_depth: Option<usize>,
+    unmatched_end: bool,
     clip_stack: Vec<Rect>,
     opacity_stack: Vec<f32>,
     paths: Vec<RawPathEntity>,
@@ -360,6 +375,9 @@ impl<'b> PdfVectorCollector<'b> {
             shared_budget,
             prop_ocg_names,
             ocg_stack: Vec::new(),
+            separate_dimensions: false,
+            dimension_depth: None,
+            unmatched_end: false,
             clip_stack: Vec::new(),
             opacity_stack: Vec::new(),
             paths: Vec::new(),
@@ -432,6 +450,9 @@ impl<'b> PdfVectorCollector<'b> {
     }
 
     fn current_layer(&self) -> String {
+        if self.dimension_depth.is_some() {
+            return DIMENSION_KEY.to_owned();
+        }
         for entry in self.ocg_stack.iter().rev() {
             if let Some(name) = entry {
                 return name.clone();
@@ -1356,10 +1377,16 @@ impl Device<'_> for PdfVectorCollector<'_> {
             }
         }
         self.ocg_stack.push(layer_name);
+        if self.separate_dimensions && tag == DIMENSION_TAG && properties.is_none() {
+            self.dimension_depth.get_or_insert(self.ocg_stack.len());
+        }
     }
 
     fn end_marked_content(&mut self) {
-        self.ocg_stack.pop();
+        if self.dimension_depth == Some(self.ocg_stack.len()) {
+            self.dimension_depth = None;
+        }
+        self.unmatched_end |= self.ocg_stack.pop().is_none();
     }
 }
 
@@ -1717,7 +1744,7 @@ struct PdfDecodeOpts<'a> {
     shared_budget: Option<&'a AtomicUsize>,
     settings: &'a InterpreterSettings,
     curve_mode: PdfCurveMode,
-    capture_images: bool,
+    materialization: PdfMaterialization,
 }
 
 /// Decode a single PDF page with a dedicated ephemeral `InterpreterCache`.
@@ -1749,8 +1776,12 @@ fn decode_single_pdf_page(
         opts.shared_budget,
     );
     collector.curve_mode = opts.curve_mode;
-    collector.capture_images = opts.capture_images;
+    collector.capture_images = opts.materialization.capture_images;
+    collector.separate_dimensions = opts.materialization.separate_dimensions;
     interpret_page(page, &mut context, &mut collector);
+    if collector.separate_dimensions && (!collector.ocg_stack.is_empty() || collector.unmatched_end) {
+        return Err(CadError::invalid_args("Unbalanced PDF marked content in dimension separation mode".to_owned()));
+    }
 
     let texts = merge_glyphs_into_texts(&collector.glyphs);
     let scale_inputs: Vec<PdfScaleText<'_>> = texts
@@ -2030,7 +2061,7 @@ fn decode_all_pdf_pages_parallel(
                                 shared_budget: Some(&shared_budget),
                                 settings,
                                 curve_mode: PdfCurveMode::Native,
-                                capture_images: false,
+                                materialization: PdfMaterialization::default(),
                             },
                         )
                     })
@@ -2125,7 +2156,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
                         shared_budget: None,
                         settings: &settings,
                         curve_mode: PdfCurveMode::Native,
-                        capture_images: false,
+                        materialization: PdfMaterialization::default(),
                     },
                 )?;
                 single.max_raster_coverage_ratio =
@@ -2201,7 +2232,32 @@ pub(crate) fn load_single_pdf_page_for_export(
     scale_mode: PdfScaleMode,
     curve_mode: PdfCurveMode,
 ) -> Result<PdfExportOutcome, CadError> {
-    load_single_pdf_page_for_export_with_mode(path, page_1based, scale_mode, curve_mode, false)
+    load_single_pdf_page_for_export_with_mode(path, page_1based, scale_mode, curve_mode, PdfMaterialization::default())
+}
+
+/// Keep the graphics editable, using the existing non-plot policy for
+/// default length, area and audit queries. Never reuse a source layer.
+fn isolate_dimension_layer(page: &mut DecodedPdfPage) -> Result<Option<String>, CadError> {
+    let layers = page.paths.iter().map(|p| &p.layer)
+        .chain(page.texts.iter().map(|t| &t.layer))
+        .chain(page.images.iter().map(|i| &i.layer));
+    let names: HashSet<_> = layers.map(|s| s.to_ascii_lowercase()).collect();
+    if !names.contains(DIMENSION_KEY) {
+        return Ok(None);
+    }
+    let name = (0..=names.len())
+        .map(|i| format!("PDF-DIM-{i}"))
+        .find(|s| !names.contains(&s.to_ascii_lowercase()))
+        .ok_or_else(|| CadError::invalid_args("Cannot allocate a PDF dimension layer".to_owned()))?;
+    for layer in page.paths.iter_mut().map(|p| &mut p.layer)
+        .chain(page.texts.iter_mut().map(|t| &mut t.layer))
+        .chain(page.images.iter_mut().map(|i| &mut i.layer))
+    {
+        if layer == DIMENSION_KEY {
+            layer.clone_from(&name);
+        }
+    }
+    Ok(Some(name))
 }
 
 /// Variant of [`load_single_pdf_page_for_export`] that also optionally captures decoded raster
@@ -2211,7 +2267,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     page_1based: usize,
     scale_mode: PdfScaleMode,
     curve_mode: PdfCurveMode,
-    capture_images: bool,
+    materialization: PdfMaterialization,
 ) -> Result<PdfExportOutcome, CadError> {
     let (pdf, _ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
     let pages = pdf.pages();
@@ -2230,6 +2286,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let entity_budget = pdf_entity_budget_from_repo();
     let settings = InterpreterSettings::default();
     crate::cache_version::check_cancelled_typed()?;
+    let separate_dimensions = materialization.separate_dimensions;
     let mut decoded = decode_single_pdf_page(
         &pdf,
         &pages[page_idx],
@@ -2239,7 +2296,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
             shared_budget: None,
             settings: &settings,
             curve_mode,
-            capture_images,
+            materialization,
         },
     )?;
 
@@ -2248,6 +2305,11 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let vector_entities = decoded.paths.len();
     let text_entities = decoded.texts.len();
     let raster_images = decoded.raster_images;
+    let dimension_layer = if separate_dimensions {
+        isolate_dimension_layer(&mut decoded)?
+    } else {
+        None
+    };
     let images = std::mem::take(&mut decoded.images);
     let skipped_raster_images = decoded.skipped_raster_images;
     let short_strokes = decoded.short_strokes;
@@ -2280,6 +2342,12 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let mut known_layers = HashSet::new();
     known_layers.insert("0".to_string());
     let mut has_dashed = false;
+    if let Some(name) = &dimension_layer {
+        let mut layer = Layer::new(name.clone());
+        layer.is_plottable = false;
+        doc.layers.add(layer).map_err(|e| CadError::invalid_args(e.to_string()))?;
+        known_layers.insert(name.clone());
+    }
     let entity_stream_order = append_decoded_page_to_doc(
         &mut doc,
         &mut known_layers,
@@ -2314,6 +2382,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         coord_scale,
         images,
         skipped_raster_images,
+        dimension_layer,
         entity_stream_order,
     })
 }
@@ -2411,8 +2480,36 @@ mod tests {
         let pdf = build_minimal_pdf(360.0, 180.0, rotation, stream, None, true);
         std::fs::write(&path, pdf).unwrap();
         load_single_pdf_page_for_export_with_mode(
-            &path, 1, PdfScaleMode::Fixed(1.0), PdfCurveMode::Native, true,
+            &path, 1, PdfScaleMode::Fixed(1.0), PdfCurveMode::Native,
+            PdfMaterialization { capture_images: true, ..Default::default() },
         ).unwrap()
+    }
+
+    #[test]
+    fn dimension_wrapper_splits_before_dedup_only_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roles.pdf");
+        let load = |stream: &str, separate_dimensions| {
+            std::fs::write(&path, build_minimal_pdf(360., 180., 0, stream, None, true)).unwrap();
+            load_single_pdf_page_for_export_with_mode(
+                &path, 1, PdfScaleMode::Paper, PdfCurveMode::Native,
+                PdfMaterialization { separate_dimensions, ..Default::default() },
+            )
+        };
+        let line = "10 10 m 50 10 l S";
+        let stream = format!("/MaiyulaoDimensionV1 BMC /Span BMC {line} EMC EMC {line}\n");
+        let plain = load(&stream, false).unwrap();
+        assert!(plain.dimension_layer.is_none());
+        assert_eq!(plain.vector_entities, 1);
+        let split = load(&stream, true).unwrap();
+        assert_eq!(split.vector_entities, 2);
+        let name = split.dimension_layer.unwrap();
+        assert!(!split.doc.layers.get(&name).unwrap().is_plottable);
+        assert!(split.doc.layers.get("0").unwrap().is_plottable);
+        let other = load(&stream.replace("DimensionV1", "DimensionV10"), true).unwrap();
+        assert!(other.dimension_layer.is_none());
+        assert_eq!(other.vector_entities, 1);
+        assert!(load(&format!("/MaiyulaoDimensionV1 BMC {line}\n"), true).is_err());
     }
 
     #[test]
@@ -3156,7 +3253,7 @@ BT /F1 0.25 Tf 0 Tr 1 0 0 1 100 100 Tm (A) Tj 1 0 0 1 102 100 Tm (B) Tj ET\n";
             1,
             PdfScaleMode::Paper,
             PdfCurveMode::Native,
-            true,
+            PdfMaterialization { capture_images: true, ..Default::default() },
         )
         .expect("export pdf with image capture");
         assert_eq!(out.images.len(), 1, "expected 1 captured raster image");

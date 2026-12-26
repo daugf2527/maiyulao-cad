@@ -1337,7 +1337,7 @@ struct RichBuildCtx<'a> {
     origins: super::Origins,
     track_origins: bool,
     // Only vector backends with geometric (butt/miter) pen support opt in.
-    geometric_strokes: Option<Vec<usize>>,
+    pdf: Option<PdfPrimitives>,
     origin_path: usize,
     trace_path: Vec<String>,
     next_label_group: u32,
@@ -3093,9 +3093,20 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Leader(_) | EntityType::MultiLeader(_) => {
                 self.emit_leader_or_multileader(ctx)
             }
-            EntityType::Dimension(_) | EntityType::Table(_) => {
-                self.emit_dimension_or_table(ctx, stack)
+            EntityType::Dimension(_) => {
+                let start = self.primitives.len();
+                let previous = self.pdf.as_ref().map_or(0, |pdf| pdf.dimensions.len());
+                self.emit_dimension_or_table(ctx, stack);
+                if let Some(pdf) = &mut self.pdf {
+                    // An anonymous block can itself contain dimensions. Keep
+                    // only the outer run so ranges stay sorted and disjoint.
+                    pdf.dimensions.truncate(previous);
+                    if self.primitives.len() > start {
+                        pdf.dimensions.push(start..self.primitives.len());
+                    }
+                }
             }
+            EntityType::Table(_) => self.emit_dimension_or_table(ctx, stack),
             EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
@@ -3344,7 +3355,7 @@ impl<'a> RichBuildCtx<'a> {
         closed: bool,
         ctx: &EmitCtx<'_>,
     ) -> bool {
-        let Some(indices) = self.geometric_strokes.as_mut() else {
+        let Some(pdf) = self.pdf.as_mut() else {
             return false;
         };
         let Some(&(_, _, width, _)) = vertices.first() else {
@@ -3367,7 +3378,7 @@ impl<'a> RichBuildCtx<'a> {
         {
             return false;
         }
-        indices.push(self.primitives.len());
+        pdf.geometric_strokes.push(self.primitives.len());
         self.primitives.push(RichPrimitive::StrokePolyline {
             pts: vertices.iter().map(|&(x, y, _, _)| [x, y]).collect(),
             closed,
@@ -3432,7 +3443,7 @@ impl<'a> RichBuildCtx<'a> {
                         let wverts =
                             tessellate_wide_lwpolyline_world(lp, &spec, mat_scale, px_scale);
                         if !is_dashed
-                            && self.geometric_strokes.is_some()
+                            && self.pdf.is_some()
                             && mat.is_conformal()
                             && SceneMat2D::projected(spec.plane).is_conformal()
                             && self.emit_geometric_stroke(&wverts, lp.is_closed, ctx)
@@ -5486,19 +5497,24 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
 enum LayoutOutput {
     Indexed,
     Paint,
-    GeometricStrokes,
+    Pdf,
 }
 
-/// The second result identifies the geometric pens in primitive order. Keep
-/// other constant-width strokes (e.g. custom graphics) on their existing pens.
-pub(crate) fn build_with_geometric_strokes<'a>(
+/// Sparse side data for the vector PDF backend, in final paint order.
+#[derive(Default)]
+pub(crate) struct PdfPrimitives {
+    pub geometric_strokes: Vec<usize>,
+    pub dimensions: Vec<std::ops::Range<usize>>,
+}
+
+pub(crate) fn build_for_pdf<'a>(
     doc: &'a CadDocument,
     parent_path: &'a Path,
     prepared: &'a PreparedLayout<'a>,
     opts: &RichBuildOptions,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
-) -> (RichSceneIR, Vec<usize>) {
-    normalize_layout(doc, parent_path, prepared, opts, layout_font, LayoutOutput::GeometricStrokes)
+) -> (RichSceneIR, PdfPrimitives) {
+    normalize_layout(doc, parent_path, prepared, opts, layout_font, LayoutOutput::Pdf)
 }
 
 fn normalize_layout<'a>(
@@ -5508,7 +5524,7 @@ fn normalize_layout<'a>(
     opts: &RichBuildOptions,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     output: LayoutOutput,
-) -> (RichSceneIR, Vec<usize>) {
+) -> (RichSceneIR, PdfPrimitives) {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (mut linetypes, lt_by_handle) = build_linetype_tables(doc);
@@ -5585,7 +5601,7 @@ fn normalize_layout<'a>(
         clips: Vec::new(),
         origins: Default::default(),
         track_origins: matches!(output, LayoutOutput::Indexed),
-        geometric_strokes: matches!(output, LayoutOutput::GeometricStrokes).then(Vec::new),
+        pdf: matches!(output, LayoutOutput::Pdf).then(PdfPrimitives::default),
         origin_path: 0,
         trace_path: Vec::new(),
         primitives: Vec::with_capacity(if opts.text_only {
@@ -5972,7 +5988,7 @@ fn normalize_layout<'a>(
         hidden_by_layer: ctx.hidden_by_layer,
         cached_canonical: Default::default(),
     };
-    (scene, ctx.geometric_strokes.unwrap_or_default())
+    (scene, ctx.pdf.unwrap_or_default())
 }
 
 #[inline]
@@ -6607,7 +6623,7 @@ mod tests {
             primitives: Vec::new(),
             origins: Default::default(),
             track_origins: false,
-            geometric_strokes: None,
+            pdf: None,
             origin_path: 0,
             trace_path: Vec::new(),
             next_label_group: 0,

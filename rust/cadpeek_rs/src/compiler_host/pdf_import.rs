@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::pdf_curves::PdfCurveMode;
 use crate::pdf_images::PdfImageMode;
-use crate::pdf_ingest::{load_single_pdf_page_for_export_with_mode, PdfScaleMode};
+use crate::pdf_ingest::{load_single_pdf_page_for_export_with_mode, PdfMaterialization, PdfScaleMode};
 use crate::writeback::{publish_document_checked, PublishMode};
 
 /// Hybrid scanned-underlay heuristic: refuse silent DXF creation when more than half the sheet
@@ -137,7 +137,14 @@ pub(super) fn import_pdf_in_process(
         page,
         scale_mode,
         curve_mode,
-        image_mode == PdfImageMode::Sidecar,
+        PdfMaterialization {
+            capture_images: image_mode == PdfImageMode::Sidecar,
+            separate_dimensions: match opts.and_then(|o| o.get("separateDimensions")) {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(enabled)) => *enabled,
+                _ => return Err("InvalidArgs: separateDimensions must be a boolean".to_owned()),
+            },
+        },
     )
     .map_err(|e| e.to_string())?;
     let is_hybrid_stamp_only =
@@ -244,6 +251,7 @@ pub(super) fn import_pdf_in_process(
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
         "stroked_text_rois": stroked_text_rois,
+        "dimension_nonplot_layer": outcome.dimension_layer,
         "recover_report": recover_report,
         "mode": if recover { "recover" } else { "visual" },
         "handoff_to_vlm": handoff,
