@@ -5,7 +5,7 @@ export type Block =
   | { kind: 'list'; numbered: boolean; start: number; items: string[] }
   | { kind: 'table'; head: string[]; rows: string[][] }
 
-export type Span = { text: string; style?: 'strong' | 'code' }
+type Span = { text: string; style?: 'strong' | 'code' }
 
 const ITEM = /^\s*(?:[-*•]|(\d{1,4})[.)])\s+(.*)$/
 const FENCE = /^\s*```/

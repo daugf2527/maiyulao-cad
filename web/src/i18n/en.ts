@@ -73,7 +73,7 @@ export const en = {
       missing: { title: 'Claude Code is not installed', detail: 'The chat uses the Claude Code on your computer. Install it, sign in, then try again.' },
       'signed-out': { title: 'Claude Code is not signed in', detail: 'Run this in a terminal, then try again.' },
     },
-    /** Behind `/`. The commands are the same in every language, like those of other AI programs. The questions are also the examples in the empty question. When the chat can draw, a request such as a layout belongs here too. */
+    /** Behind `/`. The commands are the same in every language, like those of other AI programs. The questions are also the examples in the empty question. */
     questions: {
       summary: 'Summarize this drawing: what it shows, its sheets and its notes',
       blocks: 'Make a schedule of all blocks with their quantities',
