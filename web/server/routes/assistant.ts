@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono'
-import { MAX_QUESTION, MAX_SELECTED, type ChatEvent, type Question } from '../../shared/chat.ts'
+import { MAX_QUESTION, MAX_SELECTED, type Question } from '../../shared/chat.ts'
 import { aiStatus, askChat, endChat, restChat } from '../assistant/chats.ts'
+import { eventStream } from '../assistant/eventStream.ts'
 import { gather } from '../assistant/gather.ts'
 import type { Json } from '../cli/run.ts'
 import { badRequest, bodyOf, docOf, nameOf, tooBig } from './request.ts'
@@ -32,17 +33,7 @@ export const assistantRoutes = new Hono()
   .post('/docs/:id/ask', async (c) => {
     const question = parseQuestion(await bodyOf(c))
     const doc = docOf(c)
-    const left = new AbortController()
-    const lines = new ReadableStream<Uint8Array>({
-      start: async (stream) => {
-        const encoder = new TextEncoder()
-        const write = (event: ChatEvent) => !left.signal.aborted && stream.enqueue(encoder.encode(`${JSON.stringify(event)}\n`))
-        await askChat(doc, question, AbortSignal.any([left.signal, c.req.raw.signal]), gather(write))
-        if (!left.signal.aborted) stream.close()
-      },
-      // The page pressed Stop, or is gone.
-      cancel: () => left.abort(),
-    })
+    const lines = eventStream((send, left) => askChat(doc, question, AbortSignal.any([left, c.req.raw.signal]), gather(send)))
     return new Response(lines, { headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' } })
   })
   .post('/chats/:chat/rest', async (c) => {
