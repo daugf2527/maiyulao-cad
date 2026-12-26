@@ -4,6 +4,7 @@ use super::{
 };
 use crate::expander::{insert_entity, resolve_block_record};
 use acadrust::{
+    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType},
     tables::BlockRecord, CadDocument, EntityType, Handle, LwPolyline, Vector2, Vector3,
 };
 
@@ -24,6 +25,30 @@ pub(super) fn non_negative(v: f64, field: &str) -> Result<f64, String> {
         Ok(v)
     } else {
         Err(format!("{field} must be finite and non-negative"))
+    }
+}
+
+/// The space between the lines of a leader and its text, in text heights.
+const TEXT_GAP: f64 = 0.4;
+
+/// Put the text of a leader whose lines end at its base point beside that point. It continues the
+/// lines, so it is on their left when every tip is on the right.
+fn text_beside_lines(ml: &mut MultiLeader, on_left: bool) {
+    let (corner, align, side) = if on_left {
+        (TextAttachmentPointType::TopRight, TextAlignmentType::Right, -1.)
+    } else {
+        (TextAttachmentPointType::TopLeft, TextAlignmentType::Left, 1.)
+    };
+    // AutoCAD draws the text from this corner. The builder leaves it at the center.
+    (ml.text_attachment_point, ml.text_alignment) = (corner, align);
+    let c = &mut ml.context;
+    (c.text_attachment_point, c.text_alignment) = (corner, align);
+    c.landing_gap = c.text_height * TEXT_GAP;
+    // Attached at its middle, so the top of the text is half its height above the lines.
+    let by = Vector3::new(side * c.landing_gap, c.text_height * 0.5, 0.);
+    c.text_location = c.content_base_point + by;
+    for root in &mut c.leader_roots {
+        root.direction = Vector3::new(side, 0., 0.);
     }
 }
 
@@ -495,8 +520,10 @@ pub(super) fn add_item(
             {
                 return Err("expected 1..32 tips and plain multileader text".into());
             }
+            // A line that ends inside the gap on the right does not reach a text on the right.
+            let on_left = points.iter().all(|tip| tip[0] - at[0] > height * TEXT_GAP);
             let mut builder = acadrust::entities::MultiLeaderBuilder::new()
-                .text(&value, point([at[0] + height * 0.4, at[1]]))
+                .text(&value, point(at))
                 .text_height(positive(height, "height")?)
                 .arrowhead_size(positive(arrow_size.unwrap_or(height), "arrow_size")?)
                 .landing(false)
@@ -509,9 +536,9 @@ pub(super) fn add_item(
             ml.style_handle = resolve_default_mleader_style_handle(doc);
             ml.text_style_handle = text_style_handle;
             ml.context.text_style_handle = text_style_handle;
-            ml.context.content_base_point = point(at);
             ml.context.leader_roots[0].connection_point = point(at);
             ml.context.leader_roots[0].landing_distance = 0.;
+            text_beside_lines(&mut ml, on_left);
             EntityType::MultiLeader(Box::new(ml))
         }
         Table {

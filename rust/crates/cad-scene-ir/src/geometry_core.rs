@@ -1145,6 +1145,11 @@ pub fn leaf_entity_bbox_mat4_scaled(
         EntityType::Unknown(_) | EntityType::Extended(_) => {
             leaf_custom_or_proxy_bbox(e, decode_ctx, dim_scale).and_then(transform_raw_box)
         }
+        // Its own bounds leave out the text. Without text, the text point can be an unused zero.
+        EntityType::MultiLeader(ml) if ml.text().is_some_and(|text| !text.is_empty()) => {
+            crate::entity_geom::leader::extract_multileader(ml, decode_ctx, 1.0, |x, y| world.apply_xy(x, y))
+                .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]))
+        }
         _ => {
             // Preserves existing `e.bounding_box()` + `is_zero` semantics (including `3DFACE`).
             let bb = e.bounding_box();

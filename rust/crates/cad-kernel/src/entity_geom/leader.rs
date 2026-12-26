@@ -57,6 +57,24 @@ pub struct ExtractedMultiLeader {
     pub geom: MultiLeaderGeometry,
 }
 
+/// Where the stored text point lies on the text: 0 is its left or bottom, 1 its right or top.
+///
+/// AutoCAD Web draws from this corner, also when the text alignment says something else.
+pub fn leader_text_align(ml: &MultiLeader) -> (f64, f64) {
+    use TextAttachmentPointType as Corner;
+    match ml.context.text_attachment_point {
+        Corner::TopLeft => (0.0, 1.0),
+        Corner::TopCenter => (0.5, 1.0),
+        Corner::TopRight => (1.0, 1.0),
+        Corner::MiddleLeft => (0.0, 0.5),
+        Corner::MiddleCenter => (0.5, 0.5),
+        Corner::MiddleRight => (1.0, 0.5),
+        Corner::BottomLeft => (0.0, 0.0),
+        Corner::BottomCenter => (0.5, 0.0),
+        Corner::BottomRight => (1.0, 0.0),
+    }
+}
+
 /// Visual bounding corners of a `MULTILEADER`'s displayed text in the leader's local coordinate frame.
 ///
 /// The native multi-leader bounds only include control points; this includes displayed text
@@ -72,13 +90,12 @@ pub fn leader_text_box(ml: &MultiLeader, text: &str) -> Option<[(f64, f64); 4]> 
         .map(|s| crate::mtext::estimate_cad_text_width(s, h, 1.0))
         .fold(h, f64::max)
         .max(ml.context.text_width);
-    let half = h * text.lines().count() as f64 * 0.85;
-    Some([
-        (p.x, p.y - half),
-        (p.x + w, p.y - half),
-        (p.x + w, p.y + half),
-        (p.x, p.y + half),
-    ])
+    let tall = h * text.lines().count() as f64 * 1.7;
+    let (ax, ay) = leader_text_align(ml);
+    let (x0, y0) = (p.x - ax * w, p.y - ay * tall);
+    // From the point itself, so that a point on the edge is not outside by rounding.
+    let (x1, y1) = (p.x + (1.0 - ax) * w, p.y + (1.0 - ay) * tall);
+    Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
 }
 
 fn bbox_from_pts(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
@@ -373,6 +390,22 @@ mod tests {
         // Text box extends bbox beyond leader points
         assert!(ex.bbox[2] > 60.0);
         assert!(ex.total_length > 0.0);
+    }
+
+    #[test]
+    fn leader_text_box_holds_the_text_point_at_every_corner() {
+        use TextAttachmentPointType as Corner;
+        let mut ml = MultiLeader::new();
+        ml.context.text_height = 8.0;
+        for i in 0..200 {
+            let p = Vector3::new(1784.445 + f64::from(i) * 0.1, -338.77 - f64::from(i) * 0.7, 0.0);
+            ml.context.text_location = p;
+            for corner in [Corner::TopLeft, Corner::TopRight, Corner::MiddleCenter, Corner::BottomRight] {
+                ml.context.text_attachment_point = corner;
+                let [(x0, y0), _, (x1, y1), _] = leader_text_box(&ml, "MULTILEADER").unwrap();
+                assert!(x0 <= p.x && p.x <= x1 && y0 <= p.y && p.y <= y1, "{corner:?} {p:?}");
+            }
+        }
     }
 
     #[test]
