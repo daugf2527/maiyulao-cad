@@ -128,6 +128,28 @@ test('the models come from Claude Code, and the person chooses the model and the
   await ask(doc, chat, 'Hello', { model: 'opus', effort: 'high' })
   assert.deepEqual(chosen(), ['opus', 'high'])
   assert.ok(starts().at(-1)!.args.includes('--resume'), 'the chat goes on with another model')
+
+  // The list is empty now, so Claude Code itself decides.
+  assert.equal(problemOf(await ask(doc, chat, 'Hello', { model: 'other' })), undefined)
+  await status()
+  await ask(doc, chat, 'Hello', { effort: 'low' })
+  assert.deepEqual(chosen(), ['sonnet', 'low'])
+  // The page has a newer list than the one we know.
+  process.env.STAND_IN_FEW_MODELS = '1'
+  await status()
+  delete process.env.STAND_IN_FEW_MODELS
+  assert.equal(problemOf(await ask(doc, chat, 'Hello', { model: 'sonnet' })), undefined)
+  const count = starts().length
+  for (const more of [{ model: 'other' }, { model: 'opus', effort: 'huge' }, { model: 'claude-haiku-4-5', effort: 'low' }, { effort: 'huge' }]) {
+    assert.equal(problemOf(await ask(doc, chat, 'Hello', more))?.code, 'AI_MODEL', JSON.stringify(more))
+  }
+  assert.equal(starts().length, count, 'nothing goes to the AI')
+  process.env.STAND_IN_FEW_MODELS = '1'
+  await status()
+  await ask(doc, chat, 'Hello', { effort: 'low' })
+  assert.deepEqual(chosen(), ['opus', 'low'], 'the model that the page shows is the one that answers')
+  delete process.env.STAND_IN_FEW_MODELS
+  await status()
 })
 
 test('web search is only there when the person turned it on', async () => {
@@ -296,6 +318,49 @@ test('the oldest of too many chats says that it is gone', async () => {
   for (let i = 0; i < 13; i++) await ask(doc, randomUUID(), 'Hello')
   assert.equal(problemOf(await ask(doc, oldest, 'Go on'))?.code, 'AI_CHAT_LOST')
   assert.equal(problemOf(await ask(doc, oldest, 'Go on')), undefined)
+})
+
+test('twelve chats that answer are never stopped for another one', async () => {
+  const doc = await openPlan()
+  const workDir = path.dirname(getDoc(doc).dir)
+  const busy = await Promise.all(Array.from({ length: 12 }, () => send(doc, randomUUID(), 'FOREVER')))
+  const readers = await Promise.all(busy.map((answer) => readUntil(answer, 'and on')))
+  const [folders, pids] = [readdirSync(workDir).length, starts().slice(-12).map(({ pid }) => pid)]
+  const both = await Promise.all([ask(doc, randomUUID(), 'Hello'), ask(doc, randomUUID(), 'Hello')])
+  assert.deepEqual(both.map((events) => problemOf(events)?.code), ['AI_TOO_MANY', 'AI_TOO_MANY'])
+  assert.equal(readdirSync(workDir).length, folders)
+  assert.ok(pids.every(isRunning), 'nobody was stopped')
+  await readers[0]!.cancel()
+  await until(() => pids.filter(isRunning).length === 11)
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(problemOf(await ask(doc, randomUUID(), 'Hello')), undefined, 'there is room again')
+  assert.equal(readdirSync(workDir).length, folders, 'the one that was stopped made way')
+})
+
+test('there are never more than twelve chats, also when many start at once', async () => {
+  const doc = await openPlan()
+  const workDir = path.dirname(getDoc(doc).dir)
+  const chatFolders = () => readdirSync(workDir).filter((name) => existsSync(path.join(workDir, name, 'work'))).length
+  for (let i = 0; i < 14; i++) await ask(doc, randomUUID(), 'Hello')
+  assert.equal(chatFolders(), 12)
+  await Promise.all(Array.from({ length: 6 }, () => ask(doc, randomUUID(), 'Hello')))
+  assert.equal(chatFolders(), 12)
+})
+
+test('a chat gives up its place only when nothing of it is left', async () => {
+  const doc = await openPlan()
+  const workDir = path.dirname(getDoc(doc).dir)
+  const chatFolders = () => readdirSync(workDir).filter((name) => existsSync(path.join(workDir, name, 'work'))).length
+  const old = Array.from({ length: 12 }, () => randomUUID())
+  await Promise.all(old.map(async (chat) => readUntil(await send(doc, chat, 'FOREVER STUBBORN'), 'and on')))
+  let most = 0
+  const watch = setInterval(() => (most = Math.max(most, chatFolders())), 10)
+  const ends = old.map((chat) => request(`/chats/${chat}`, { method: 'DELETE' }))
+  const events = await Promise.all(old.map(() => ask(doc, randomUUID(), 'Hello')))
+  await Promise.all(ends)
+  clearInterval(watch)
+  assert.ok(events.every((one) => problemOf(one) === undefined))
+  assert.ok(most <= 12, `${most} chats at once`)
 })
 
 test('every problem has its own code', async () => {

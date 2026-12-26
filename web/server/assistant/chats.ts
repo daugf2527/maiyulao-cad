@@ -13,10 +13,11 @@ import { openDoor } from './toolDoor.ts'
 import { shortTitle, toolsFor, type Begin } from './tools.ts'
 import { withoutPaths } from './withoutPaths.ts'
 
-/** Each chat has a copy of its drawing. Nobody needs this many at the same time. */
+/** Each chat has a copy of its drawing and two programs. Nobody needs this many at the same time. */
 const MAX_CHATS = 12
 
 type Chat = {
+  id: string
   /** Holds only the copy of the drawing. The CAD program sees nothing else. */
   drawing: Folder
   /** Holds what belongs to the AI program. */
@@ -35,46 +36,50 @@ type Chat = {
 const chats = new Map<string, Promise<Chat>>()
 /** The same chats, for when there is no time to wait. */
 const open = new Set<Chat>()
+/** The questions that somebody still waits for, from the first moment on. Their chats must stay. */
+const asked = new Set<Question>()
+/** Chats that are being deleted. They still use the computer. */
+const ending = new Set<Promise<void>>()
 /** The end of a chat can arrive before its question. Only the last ones matter. */
 const ended = new Set<string>()
 const MAX_ENDED = 1000
 
-async function openChat(): Promise<Chat> {
+async function openChat(id: string): Promise<Chat> {
   const [drawing, own] = await Promise.all([createFolder(), createFolder()])
   await mkdir(path.join(own.path, 'work'))
-  const chat: Chat = { drawing, own, program: new CadProgram(drawing.path), lastUsed: Date.now() }
+  const chat: Chat = { id, drawing, own, program: new CadProgram(drawing.path), lastUsed: Date.now() }
   open.add(chat)
   return chat
 }
 
 const workOf = (chat: Chat) => path.join(chat.own.path, 'work')
 
-/** The page that had it is gone, or crashed and could not say so. */
-async function removeOld() {
-  const all = await Promise.all([...chats].map(async ([id, chat]) => ({ id, chat: await chat.catch(() => null) })))
-  const idle = all.filter(({ chat }) => !chat?.answer).sort((a, b) => (a.chat?.lastUsed ?? 0) - (b.chat?.lastUsed ?? 0))
-  const tooMany = Math.max(0, chats.size - MAX_CHATS)
-  const old = idle.filter(({ chat }, i) => i < tooMany || !chat || chat.lastUsed < Date.now() - FORGOTTEN_MS)
-  // A folder that cannot be deleted now is no reason to refuse a new chat. It goes when the helper stops.
-  await Promise.allSettled(old.map(({ id }) => endChat(id)))
+/**
+ * Makes place for one more chat: ends the ones that nobody came back to, and the oldest ones when all places are taken.
+ * A chat with a question is never ended for another one. Must take the places before it waits for anything, so two chats
+ * that open at the same time do not count on the same place.
+ */
+async function makeRoom() {
+  const busy = new Set([...asked].map(({ chat }) => chat))
+  const idle = [...open].filter(({ id }) => chats.has(id) && !busy.has(id)).sort((a, b) => a.lastUsed - b.lastUsed)
+  const tooMany = chats.size + 1 - MAX_CHATS
+  if (tooMany > idle.length) throw new AiError('AI_TOO_MANY', `${MAX_CHATS} chats are answering now. Please wait until one is ready, or stop one.`)
+  for (const [i, { id, lastUsed }] of idle.entries()) if (i < tooMany || lastUsed < Date.now() - FORGOTTEN_MS) void endChat(id).catch(() => {})
+  // Also those that the page ended. A folder that cannot be deleted now is no reason to refuse a new chat. It goes when the helper stops.
+  await Promise.allSettled(ending)
 }
 
-async function chatFor(id: string): Promise<Chat> {
+function chatFor(id: string): Promise<Chat> {
   const known = chats.get(id)
   if (known) return known
-  const opened = removeOld().then(openChat)
+  const opened = makeRoom().then(() => openChat(id))
   chats.set(id, opened)
-  opened.catch(() => chats.delete(id))
+  opened.catch(() => chats.get(id) === opened && chats.delete(id))
   return opened
 }
 
-/** Stops the answer and the programs, and deletes everything the chat left on this computer. */
-export async function endChat(id: string) {
-  ended.add(id)
-  const [oldest] = ended
-  if (oldest && ended.size > MAX_ENDED) ended.delete(oldest)
-  const chat = await chats.get(id)?.catch(() => null)
-  chats.delete(id)
+async function close(opened: Promise<Chat>) {
+  const chat = await opened.catch(() => null)
   if (!chat) return
   open.delete(chat)
   chat.answer?.stop.abort()
@@ -82,6 +87,19 @@ export async function endChat(id: string) {
   await chat.program.stop()
   claude.forget(workOf(chat))
   await Promise.all([chat.drawing.remove(), chat.own.remove()])
+}
+
+/** Stops the answer and the programs, and deletes everything the chat left on this computer. */
+export async function endChat(id: string) {
+  ended.add(id)
+  const [oldest] = ended
+  if (oldest && ended.size > MAX_ENDED) ended.delete(oldest)
+  const opened = chats.get(id)
+  if (!opened) return
+  chats.delete(id)
+  const closing = close(opened)
+  ending.add(closing)
+  await closing.finally(() => ending.delete(closing))
 }
 
 /** Nobody looks at the chat now. The next question starts the CAD program again, which takes a moment. */
@@ -97,6 +115,31 @@ export function stopChats() {
   for (const chat of open) claude.forget(workOf(chat))
   open.clear()
   chats.clear()
+}
+
+let asking: Promise<AiStatus> | undefined
+/** What the AI program told last. The page shows the same list. */
+let known: AiStatus | undefined
+
+/** Two windows that ask at the same time get the same answer. */
+export function aiStatus(): Promise<AiStatus> {
+  asking ??= claude.status().then((status) => (known = status)).finally(() => (asking = undefined))
+  return asking
+}
+
+const isOffered = ({ model, effort }: Pick<Question, 'model' | 'effort'>) => {
+  const chosen = known?.models?.find(({ id }) => id === model)
+  return !known?.models || (chosen !== undefined && (!effort || chosen.efforts.includes(effort)))
+}
+
+/** Lets only through what the person can choose from. Without a list, the AI program itself says what is wrong. */
+async function withModel(question: Question): Promise<Question> {
+  const choose = () => ({ ...question, model: question.model ?? known?.model })
+  // The list may have changed since the page got it.
+  if (!isOffered(choose())) await aiStatus()
+  const chosen = choose()
+  if (!isOffered(chosen)) throw new AiError('AI_MODEL', 'This model cannot be used.')
+  return chosen
 }
 
 const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
@@ -163,6 +206,8 @@ export async function askChat(doc: StoredDoc, question: Question, signal: AbortS
   try {
     signal.throwIfAborted()
     refuseEnded()
+    asked.add(question)
+    const chosen = await withModel(question)
     chat = await chatFor(question.chat)
     // One answer at a time. The page asks again only after a stop, which may still be on its way.
     while (chat.answer) {
@@ -173,21 +218,14 @@ export async function askChat(doc: StoredDoc, question: Question, signal: AbortS
     const stop = new AbortController()
     chat.answer = { stop, ended: new Promise<void>((resolve) => (done = resolve)) }
     chat.lastUsed = Date.now()
-    await makeAnswer(chat, doc, question, AbortSignal.any([signal, stop.signal]), send)
+    await makeAnswer(chat, doc, chosen, AbortSignal.any([signal, stop.signal]), send)
     send({ type: 'end' })
   } catch (error) {
     // Who stopped it knows that.
     send(signal.aborted || (error as Error)?.name === 'AbortError' ? { type: 'end' } : { type: 'end', problem: problemOf(error) })
   } finally {
+    asked.delete(question)
     if (chat) chat.answer = undefined
     done()
   }
-}
-
-let asking: Promise<AiStatus> | undefined
-
-/** Two windows that ask at the same time get the same answer. */
-export function aiStatus(): Promise<AiStatus> {
-  asking ??= claude.status().finally(() => (asking = undefined))
-  return asking
 }
