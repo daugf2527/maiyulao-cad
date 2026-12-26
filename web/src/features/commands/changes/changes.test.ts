@@ -73,6 +73,7 @@ test('MIRROR keeps the originals unless told otherwise, and shows the result whi
 test('ARRAY in rows and columns, and around a point', () => {
   assert.deepEqual(change('array', ['', 2, 3, 40, 50], ['H']).action, { op: 'array', rows: 2, cols: 3, spacing: [50, 40] })
   assert.deepEqual(change('array', ['R', 2, 3, [0, 0], [50, -40]], ['H']).action, { op: 'array', rows: 2, cols: 3, spacing: [50, -40] })
+  assert.deepEqual(change('array', ['R', 2, 3, 33, [0, 0], [50, 4]], ['H']).action, { op: 'array', rows: 2, cols: 3, spacing: [50, 33] }, 'the row spacing that was typed stays')
   // The sizes that are offered leave room between the objects.
   assert.deepEqual(change('array', ['', 1, 3, ''], ['H']).action, { op: 'array', rows: 1, cols: 3, spacing: [150, 0] })
   assert.deepEqual(change('array', ['PO', [0, 0], 4, ''], ['H']).action, { op: 'polar', center: [0, 0], items: 4, step_deg: 90 })

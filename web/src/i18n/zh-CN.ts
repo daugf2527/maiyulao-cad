@@ -171,7 +171,7 @@ export const zhCN: Messages = {
     rows: '输入行数',
     columns: '输入列数',
     rowGap: '输入行间距，或点击一个单元的两个角点',
-    columnGap: '输入列间距，或点击一个单元的两个角点',
+    columnGap: '输入列间距，或点击两个点',
     arrayCenter: '指定阵列的中心点',
     items: '输入项目数',
     fillAngle: '输入填充角度',

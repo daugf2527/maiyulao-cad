@@ -178,7 +178,7 @@ export const en = {
     rows: 'Type the number of rows',
     columns: 'Type the number of columns',
     rowGap: 'Type the row spacing, or click two corners of a cell',
-    columnGap: 'Type the column spacing, or click two corners of a cell',
+    columnGap: 'Type the column spacing, or click two points',
     arrayCenter: 'Specify center of array',
     items: 'Type the number of items',
     fillAngle: 'Type the angle to fill',
