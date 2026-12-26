@@ -160,6 +160,16 @@ pub struct EnablerOutput {
     pub warnings: Vec<String>,
 }
 
+/// Result of an in-process zero-copy [`CustomObjectEnabler::decode_rich_entity`] call.
+pub enum RichDecodeOutcome {
+    /// Enabler does not implement the native in-process fast path; fall back to `decode_entity`.
+    Unsupported,
+    /// Enabler ran its native decoder and produced no structured record (do not re-decode).
+    Empty,
+    /// Native decoded record returned without JSON serialization or cloning.
+    Decoded(Box<dyn std::any::Any + Send + Sync>),
+}
+
 /// Compile-time zero-copy ObjectDBX-equivalent plugin trait for decoding custom CAD classes.
 pub trait CustomObjectEnabler: Send + Sync {
     /// Unique stable identifier for this enabler (e.g. `"enabler-tarch"`, `"enabler-aec"`).
@@ -170,6 +180,13 @@ pub trait CustomObjectEnabler: Send + Sync {
 
     /// Decode a raw custom entity into canonical 2D primitives and structured semantic properties.
     fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput;
+
+    /// Optional zero-copy in-process fast path returning the enabler's native decoded record
+    /// so in-process kernel callers avoid serializing, cloning, and deserializing it via JSON
+    /// inside [`EnablerOutput::semantic_props`].
+    fn decode_rich_entity(&self, _raw: &CustomEntityRawView) -> RichDecodeOutcome {
+        RichDecodeOutcome::Unsupported
+    }
 }
 
 /// Result record emitted for each item processed by [`EnablerRegistry::decode_batch`].
