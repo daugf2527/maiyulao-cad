@@ -297,7 +297,7 @@ def _eval_52check_controls_3areas_and_budget(
         if isinstance(raw_lbl, dict):
             by_layer = {k: float(v or 0.0) * mps_a for k, v in raw_lbl.items()}
         else:
-            by_layer = {row.get("layer"): float(row.get("length") or 0.0) * mps_a for row in raw_lbl if isinstance(row, dict)}
+            by_layer = {row.get("layer"): float(row.get("total_length", row.get("length")) or 0.0) * mps_a for row in raw_lbl if isinstance(row, dict)}
         wall_len_m = by_layer.get("WALL", 0.0)
         tot_blks = int(m_blks.get("total_inserts") or 0)
         three_areas = {

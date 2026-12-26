@@ -459,6 +459,51 @@ def _eval_corpus_strict_edits(
             tally.record(status, f"strict_edit::{rel_id}", oda_tag_audit=cmp_res)
 
 
+def _check_apartment_move(cli: Any, runner: Any, base: Path, tally: Tally) -> None:
+    case = "draw::single_entity_move_only_1_changed_and_restored"
+
+    def query(path: Path):
+        rc, data, error = runner(["query", str(path), "--limit", "500", "--json"])
+        if rc or data.get("truncated") or not data.get("entities"):
+            tally.record("fail", case, reason=error or "missing or incomplete apartment query")
+            return None
+        return data
+
+    current = query(base)
+    if not current:
+        return
+    original = current["entities"]
+    circle = next((e for e in original if e["etype"] == "CIRCLE" and not e.get("insert_handle_path")
+                   and not e.get("block_path")), None)
+    if not circle:
+        tally.record("fail", case, reason="no editable model circle")
+        return
+    handle = circle["handle_hex"]
+    moved = []
+    for step, delta in enumerate(([250, 100], [-250, -100]), 1):
+        target = base.with_name(f"apt_m{step}.dwg")
+        op = {"op": "move", "handle_hex": handle, "etype": "CIRCLE", "delta": delta}
+        ok, error = cli.edit(base, current["snapshot_version"], op, target, handle)
+        if not ok:
+            tally.record("fail", case, step=step, reason=error)
+            return
+        current = query(target)
+        if not current:
+            return
+        if step == 1:
+            moved = current["entities"]
+        base = target
+    def records(rows):
+        return collections.Counter(json.dumps(r, sort_keys=True) for r in rows)
+
+    before, after = records(original), records(moved)
+    translated = {**circle, "bbox": [v + d for v, d in zip(circle["bbox"], [250, 100] * 2)]}
+    verified = (before - after == records([circle]) and after - before == records([translated]))
+    restored = records(current["entities"]) == before
+    tally.record("strict_pass" if verified and restored else "diff", case, total_records=len(original),
+                 changed_cnt=sum((before - after).values()), translated=verified, restored=restored)
+
+
 def _eval_52check_block_attrs_text_xref(
     bin_path: str,
     runner: Any,
@@ -543,32 +588,7 @@ def _eval_52check_block_attrs_text_xref(
     # 3. Single-entity move (+250, +100) and move-back on apartment.json (only 1 record changes, 100% restored)
     apt_create = s_dir / "apt_move_base.dwg"
     runner(["annotate", "--create", str(repo_root / "examples" / "apartment.json"), "-o", str(apt_create), "--json"])
-    if apt_create.is_file():
-        _, q_all0, _ = runner(["query", str(apt_create), "--limit", "500", "--json"])
-        ents0 = q_all0.get("entities") or []
-        circs = [e for e in ents0 if e.get("etype") == "CIRCLE"]
-        if circs:
-            ch = circs[0]["handle_hex"]
-            snap0 = q_all0.get("snapshot_version")
-            m1_dwg, m2_dwg = s_dir / "apt_m1.dwg", s_dir / "apt_m2.dwg"
-            ok1, _ = cli.edit(apt_create, snap0, {"op": "move", "handle_hex": ch, "dx": 250.0, "dy": 100.0}, m1_dwg, ch)
-            _, q_all1, _ = runner(["query", str(m1_dwg), "--limit", "500", "--json"]) if ok1 else (1, {}, "")
-            ents1 = q_all1.get("entities") or []
-            changed_cnt = sum(1 for a, b in zip(ents0, ents1) if a != b)
-            ok2, _ = (
-                cli.edit(m1_dwg, q_all1.get("snapshot_version"), {"op": "move", "handle_hex": ch, "dx": -250.0, "dy": -100.0}, m2_dwg, ch)
-                if ok1
-                else (False, "")
-            )
-            _, q_all2, _ = runner(["query", str(m2_dwg), "--limit", "500", "--json"]) if ok2 else (1, {}, "")
-            restored = (q_all2.get("entities") or []) == ents0
-            tally.record(
-                "strict_pass" if (ok1 and ok2 and len(ents0) == len(ents1) and changed_cnt == 1 and restored) else "diff",
-                "draw::single_entity_move_only_1_changed_and_restored",
-                total_records=len(ents0),
-                changed_cnt=changed_cnt,
-                restored=restored,
-            )
+    _check_apartment_move(cli, runner, apt_create, tally)
 
     # 4. Mixed CJK/Greek/Latin top-level TEXT edit + relative Xref strict save + Xref overlay (Model vs Layout)
     pub_dir = repo_root / "tests" / "fixtures" / "public_dwgs"

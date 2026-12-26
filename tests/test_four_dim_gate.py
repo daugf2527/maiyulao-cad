@@ -5,12 +5,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from PIL import Image, ImageDraw
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
+from four_dim_draw_suite import _check_apartment_move
 from four_dim_gate import evaluate_ratchet, observed_limits, read_limits
 from four_dim_takeoff_pdf_suite import _check_canteen_dimensions
 from four_dim_metrics import (
@@ -57,6 +59,26 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 ok, rows = evaluate_ratchet({"draw": {"tally": extra.to_dict()}}, floors, limits)
                 self.assertFalse(ok)
                 self.assertEqual(rows["draw"]["excess"][bucket], 1)
+
+    def test_move_checks_target_delta_and_untouched_rows_in_any_order(self) -> None:
+        circle = {"etype": "CIRCLE", "handle_hex": "A", "bbox": [0, 0, 10, 10]}
+        line = {"etype": "LINE", "handle_hex": "B"}
+        original = [circle, line, line]
+        moved = {**circle, "bbox": [250, 100, 260, 110]}
+        for edited, status in (([line, moved, line], "strict_pass"), (original, "diff"),
+                               ([moved, line], "diff"), ([moved, line, circle], "diff")):
+            with self.subTest(edited=edited):
+                cli = Mock()
+                cli.edit.return_value = (True, None)
+                runner = Mock(side_effect=[
+                    (0, {"entities": rows, "snapshot_version": str(i)}, "")
+                    for i, rows in enumerate([original, edited, original[::-1]])
+                ])
+                tally = Tally()
+                _check_apartment_move(cli, runner, Path("base.dwg"), tally)
+                self.assertEqual(tally.records[0]["status"], status)
+                self.assertEqual([call.args[2]["delta"] for call in cli.edit.call_args_list],
+                                 [[250, 100], [-250, -100]])
 
     def test_canteen_reopen_requires_all_labels_with_multiplicity(self) -> None:
         before = ["3010"] * 27 + ["2600"]
