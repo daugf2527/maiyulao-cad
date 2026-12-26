@@ -6,22 +6,64 @@ use super::{
 use acadrust::{tables::TextStyle, CadDocument, Color, DxfVersion, Layer, Vector2};
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
-    d.entities.iter_mut().for_each(super::field_aliases::normalize);
-    let mut doc = CadDocument::with_version(DxfVersion::AC1027);
-    doc.header.insertion_units = match d.units.as_str() {
+pub(crate) fn parse_target_dwg_version(raw: Option<&str>) -> Result<DxfVersion, crate::CadError> {
+    let Some(raw_str) = raw else {
+        return Ok(DxfVersion::AC1027);
+    };
+    let norm = raw_str.trim().to_ascii_uppercase();
+    if norm.is_empty() {
+        return Ok(DxfVersion::AC1027);
+    }
+    match norm.as_str() {
+        "AC1032" | "2018" | "R2018" => Ok(DxfVersion::AC1032),
+        "AC1027" | "2013" | "R2013" => Ok(DxfVersion::AC1027),
+        "AC1024" | "2010" | "R2010" => Ok(DxfVersion::AC1024),
+        "AC1021" | "2007" | "R2007" => Ok(DxfVersion::AC1021),
+        _ => Err(crate::CadError::invalid_args(format!(
+            "version must be AC1021 (2007), AC1024 (2010), AC1027 (2013), or AC1032 (2018) (got '{raw_str}')"
+        ))),
+    }
+}
+
+pub(crate) fn format_dwg_version(v: DxfVersion) -> &'static str {
+    match v {
+        DxfVersion::AC1032 => "AC1032",
+        DxfVersion::AC1027 => "AC1027",
+        DxfVersion::AC1024 => "AC1024",
+        DxfVersion::AC1021 => "AC1021",
+        DxfVersion::AC1018 => "AC1018",
+        DxfVersion::AC1015 => "AC1015",
+        DxfVersion::AC1014 => "AC1014",
+        DxfVersion::AC1012 => "AC1012",
+        _ => "UNKNOWN",
+    }
+}
+
+pub(crate) fn init_created_doc(
+    version: Option<&str>,
+    units: &str,
+) -> Result<CadDocument, crate::CadError> {
+    let target_version = parse_target_dwg_version(version)?;
+    let mut doc = CadDocument::with_version(target_version);
+    doc.header.insertion_units = match units {
         "mm" => 4,
         "cm" => 5,
         "m" => 6,
         "in" => 1,
         "ft" => 2,
-        _ => return Err("units must be mm, cm, m, in or ft".into()),
+        _ => return Err(crate::CadError::invalid_args("units must be mm, cm, m, in or ft")),
     };
-    doc.header.measurement = if matches!(d.units.as_str(), "in" | "ft") {
-        0
-    } else {
-        1
-    };
+    doc.header.measurement = i16::from(!matches!(units, "in" | "ft"));
+    if doc.header.measurement == 0 && doc.header.template_description.is_empty() {
+        doc.header.template_description = "Imperial".to_owned();
+    }
+    Ok(doc)
+}
+
+pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
+    d.entities.iter_mut().for_each(super::field_aliases::normalize);
+    let mut doc =
+        init_created_doc(d.version.as_deref(), &d.units).map_err(|e| e.message().to_owned())?;
     if let Some(mode) = d.point_display_mode {
         if !matches!(mode, 0..=4 | 32..=36 | 64..=68 | 96..=100) {
             return Err("invalid point_display_mode ($PDMODE)".into());

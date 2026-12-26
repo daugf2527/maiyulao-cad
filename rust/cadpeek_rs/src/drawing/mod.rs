@@ -51,7 +51,16 @@ pub use transaction::edit;
 pub(crate) const MAX_DRAWING_ENTITIES: usize = 120_000;
 
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
-    create(&read_spec(input)?, out)
+    create_from_file_with_version_typed(input, out, None).map_err(String::from)
+}
+
+pub fn create_from_file_with_version_typed(
+    input: &str,
+    out: &str,
+    dwg_version: Option<&str>,
+) -> Result<Value, crate::CadError> {
+    let spec = read_spec(input).map_err(crate::CadError::from)?;
+    create_with_version_typed(&spec, out, dwg_version)
 }
 
 pub fn edit_from_file(file: &str, input: &str, out: &str) -> Result<Value, String> {
@@ -114,11 +123,25 @@ fn locate_spec_error(spec: &Value) -> Option<String> {
 }
 
 pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
-    let (target, format) = new_target(out)?;
-    let drawing = Drawing::deserialize(spec).map_err(|e| {
+    create_with_version_typed(spec, out, None).map_err(String::from)
+}
+
+pub fn create_with_version_typed(
+    spec: &Value,
+    out: &str,
+    dwg_version: Option<&str>,
+) -> Result<Value, crate::CadError> {
+    let (target, format) = new_target(out).map_err(crate::CadError::from)?;
+    let mut drawing = Drawing::deserialize(spec).map_err(|e| {
         let detail = locate_spec_error(spec).unwrap_or_else(|| format!("drawing: {e}"));
-        format!("InvalidArgs: {detail} (see drawing_schema in `maiyulao-cad schema annotate`)")
+        crate::CadError::invalid_args(format!(
+            "{detail} (see drawing_schema in `maiyulao-cad schema annotate`)"
+        ))
     })?;
+    if let Some(ver) = dwg_version {
+        document::parse_target_dwg_version(Some(ver))?;
+        drawing.version = Some(ver.to_owned());
+    }
     let mut result = json!({
         "ok":true, "mode":"create", "out_path":out, "format":format, "units":drawing.units,
         "entities_created":drawing.entities.len(), "blocks_created":drawing.blocks.len(),
@@ -126,7 +149,8 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         "viewports_created":drawing.layouts.iter().map(|l|l.viewports.len()).sum::<usize>(),
         "layers_created":drawing.layers.len()
     });
-    let (doc, batch) = build(drawing).map_err(|e| format!("InvalidArgs: {e}"))?;
+    let (doc, batch) = build(drawing).map_err(crate::CadError::invalid_args)?;
+    result["version"] = json!(document::format_dwg_version(doc.version));
     let dwg = format == "dwg";
     let write_diagnostics: Vec<String> = if dwg {
         acadrust::DwgWriter::write_diagnostics(&doc)
@@ -136,16 +160,19 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
     } else {
         Vec::new()
     };
-    let version = crate::writeback::publish_document_checked(
+    let version = crate::writeback::publish_document_checked_typed(
         target,
         dwg,
         crate::writeback::PublishMode::CreateNew,
         None,
         &doc,
         |read| {
-            validation::verify(&doc, read)?;
-            batch.new_hatches.verify(&doc, read).map_err(String::from)?;
-            draw_order::verify(&doc, read, &batch)
+            validation::verify(&doc, read).map_err(crate::CadError::from)?;
+            batch
+                .new_hatches
+                .verify(&doc, read)
+                .map_err(|e| crate::CadError::from(String::from(e)))?;
+            draw_order::verify(&doc, read, &batch).map_err(crate::CadError::from)
         },
     )?;
     let ext_min = doc.header.model_space_extents_min;

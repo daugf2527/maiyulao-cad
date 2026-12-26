@@ -2170,6 +2170,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     let settings = InterpreterSettings::default();
 
     let mut doc = CadDocument::new();
+    doc.header.measurement = 1;
     // PDFs carry embedded/standard PDF fonts rather than AutoCAD SHX files; clear the
     // default `txt` SHX filename on `Standard` so PDFs do not emit bogus `missing_shx_fonts`.
     if let Some(std_style) = doc.text_styles.get_mut("Standard") {
@@ -2365,6 +2366,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
 
     let mut doc = CadDocument::new();
     doc.version = acadrust::DxfVersion::AC1027;
+    doc.header.measurement = 1;
     if let Some(std_style) = doc.text_styles.get_mut("Standard") {
         std_style.font_file.clear();
         std_style.big_font_file.clear();
