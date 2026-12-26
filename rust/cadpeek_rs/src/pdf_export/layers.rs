@@ -9,13 +9,19 @@ use std::collections::HashMap;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Run {
+    pub layer: usize,
+    pub dimension: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Layers {
     enabled: bool,
     required: bool,
     names: Vec<String>,
     by_name: HashMap<String, usize>,
-    pages: Vec<Vec<usize>>,
+    pages: Vec<Vec<Run>>,
 }
 
 impl Layers {
@@ -53,7 +59,7 @@ impl Layers {
         idx
     }
 
-    pub fn record(&mut self, idx: usize) {
+    pub fn record(&mut self, idx: Run) {
         self.pages.last_mut().expect("PDF page started").push(idx);
     }
 
@@ -115,7 +121,7 @@ impl Layers {
     }
 }
 
-fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[usize], groups: &[Object]) -> Result<()> {
+fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[Run], groups: &[Object]) -> Result<()> {
     let (direct, inherited) = pdf.get_page_resources(page)?;
     let mut resources = match (direct, inherited.first()) {
         (Some(dict), _) => dict.clone(),
@@ -142,7 +148,14 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[usize], groups: &[Obje
     data.try_reserve_exact(END_CHECK.len())?;
     let mut markers = HashMap::new();
     let mut capacity = data.len();
-    for &idx in runs {
+    let dimension_marker = Content {
+        operations: [Operation::new("BMC", vec![Object::Name(crate::pdf_ingest::DIMENSION_TAG.to_vec())])],
+    }
+    .encode()?;
+    for &Run { layer: idx, dimension } in runs {
+        if dimension {
+            capacity = capacity.saturating_add(dimension_marker.len()).saturating_add(b"\n\nEMC".len());
+        }
         let entry = markers.entry(idx);
         let marker = match entry {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -173,7 +186,7 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[usize], groups: &[Obje
     )?;
     let mut output = Vec::new();
     output.try_reserve_exact(capacity)?;
-    rewrite_markers(&mut data, runs, &markers, &mut output)?;
+    rewrite_markers(&mut data, runs, &markers, &dimension_marker, &mut output)?;
     drop(data);
     let mut stream = Stream::new(Dictionary::new(), output);
     stream.compress()?;
@@ -191,8 +204,9 @@ const END_CHECK: &[u8] = b"\nQ";
 // from the input, so no other operands (including text and floats) need re-encoding.
 fn rewrite_markers(
     data: &mut Vec<u8>,
-    runs: &[usize],
+    runs: &[Run],
     markers: &HashMap<usize, Vec<u8>>,
+    dimension_marker: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
     use hayro_interpret::hayro_syntax::{content::UntypedIter, object::Object as Operand};
@@ -204,6 +218,7 @@ fn rewrite_markers(
     let mut iter = UntypedIter::new(data);
     let mut indices = runs.iter();
     let mut depth = 0usize;
+    let mut dimension_depth = None;
     let mut cursor = 0;
     while let Some(op) = iter.next() {
         let token: &[u8] = op.operator;
@@ -227,7 +242,8 @@ fn rewrite_markers(
                 if name.as_ref() != b"Artifact" {
                     continue;
                 }
-                let idx = indices.next().ok_or("Unexpected PDF layer marker")?;
+                let run = indices.next().ok_or("Unexpected PDF layer marker")?;
+                let idx = &run.layer;
                 let marker = markers.get(idx).ok_or("Missing PDF layer key")?;
                 // Validate both spans against this buffer. Escaped names or a
                 // future parser that copies these tokens must fail closed.
@@ -253,10 +269,30 @@ fn rewrite_markers(
                     out.push(b'\n');
                 }
                 out.extend_from_slice(marker);
+                if run.dimension {
+                    if dimension_depth.replace(depth).is_some() {
+                        return Err("Nested PDF dimension runs".into());
+                    }
+                    out.push(b'\n');
+                    out.extend_from_slice(dimension_marker);
+                }
                 cursor = next;
             }
             b"BDC" => depth += 1,
-            b"EMC" => depth = depth.checked_sub(1).ok_or("Unmatched PDF EMC")?,
+            b"EMC" => {
+                if dimension_depth == Some(depth) {
+                    // Close the extra wrapper only at this run's own EMC,
+                    // never at an inner text span or ReversedChars marker.
+                    let next = token.as_ptr_range().end.addr().checked_sub(data.as_ptr().addr())
+                        .filter(|n| *n >= cursor && *n <= end)
+                        .ok_or("Invalid PDF dimension end offset")?;
+                    out.extend_from_slice(&data[cursor..next]);
+                    out.extend_from_slice(b"\nEMC");
+                    cursor = next;
+                    dimension_depth = None;
+                }
+                depth = depth.checked_sub(1).ok_or("Unmatched PDF EMC")?;
+            }
             _ => {}
         }
     }
@@ -270,8 +306,20 @@ mod tests {
     fn rewrite(input: &[u8], runs: &[usize]) -> Result<Vec<u8>> {
         let markers = HashMap::from([(0, b"/OC /OC0 BDC".to_vec())]);
         let mut out = Vec::new();
-        rewrite_markers(&mut input.to_vec(), runs, &markers, &mut out)?;
+        let runs: Vec<_> = runs.iter().map(|&layer| Run { layer, dimension: false }).collect();
+        rewrite_markers(&mut input.to_vec(), &runs, &markers, b"/Dim BMC", &mut out)?;
         Ok(out)
+    }
+
+    #[test]
+    fn dimension_wrapper_respects_inner_text_and_same_layer_siblings() -> Result<()> {
+        let mut input = b"/Artifact BMC /Span BMC EMC EMC/Artifact BMC EMC".to_vec();
+        let runs = [Run { layer: 0, dimension: true }, Run { layer: 0, dimension: false }];
+        let markers = HashMap::from([(0, b"/OC /OC0 BDC".to_vec())]);
+        let mut out = Vec::new();
+        rewrite_markers(&mut input, &runs, &markers, b"/Dim BMC", &mut out)?;
+        assert_eq!(out, b"/OC /OC0 BDC\n/Dim BMC /Span BMC EMC EMC\nEMC\n/OC /OC0 BDC EMC");
+        Ok(())
     }
 
     #[test]

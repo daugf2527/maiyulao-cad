@@ -110,3 +110,16 @@
 1. **`acadrust#312` 风险面**：PR-2 大批量 `SOLID HATCH` + Clamped `Spline` + TrueColor 写出 `.dwg` 后，除 `validation::verify` 自写自读外，需用商业 CAD 无头裁判真机 `AUDIT` 核验。
 2. **`hayro#1690`（OCMD `/VE` 与内联字典）**：关注 `hayro-interpret` 后续版本发布（截至 2026-12-23 crates.io 最新仍为 `0.10.0`），发布含 `#1691`/`#1740`/`#1392` 修复的新版后按需升级（本地流预检护栏保留）。
 3. **真实语料图案填充炸碎占比**：后续用代表性建筑矢量 PDF 语料实测散线反演收益与楼梯/格栅误报率，再决定是否另立 `recoverPatternHatches` 实验 PR。
+
+### 自家分层 PDF 的算量副本
+
+从可信源图用新版默认分层导出，再用实际出图比例调用
+`cad.importPdf("model.pdf", "takeoff.dwg", {scale, separateDimensions: true})`。
+仅在显式开启时，导入器将带有 `MaiyulaoDimensionV1` 标记的尺寸图形放到新建的非打印层。
+返回的 `dimension_nonplot_layer` 是实际层名。默认算量和打印跳过该层，显式选该层或在算量时传入
+`include_nonplot_layers: true` 可复核。尺寸仍是线、填充和文字，不能联动。
+保留原 DWG 和完整 PDF 供编辑和打印。默认导入继续沿用原图层。
+
+标记只记录绘制来源，任何 PDF 作者都可以写入，不能据此认证来源。
+关闭 PDF 图层或图层写入失败时没有标记。旧文件、第三方重写和裁剪也可能丢失部分或全部标记。
+返回 null 代表没有分离，不能据此判定页面没有尺寸。算量前还要核对源图、比例和导入完整性。

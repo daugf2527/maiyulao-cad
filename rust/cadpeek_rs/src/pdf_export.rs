@@ -17,7 +17,7 @@ use crate::render::{
     LinetypeScaleCtx, MissingGlyphsReport, PaletteLut, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    normalize::build_with_geometric_strokes, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    normalize::{build_for_pdf, PdfPrimitives}, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
@@ -284,7 +284,7 @@ struct PdfEmitter<'a, 'b> {
     drawn: usize,
     text_drawn: usize,
     layers: &'b mut Layers,
-    current_ocg: Option<usize>,
+    current_ocg: Option<layers::Run>,
 }
 
 /// Strongly-typed options for vector PDF export ([`export_pdf`]).
@@ -566,9 +566,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
-    fn switch_ocg_layer(&mut self, layer_name: &str) {
+    fn switch_ocg_layer(&mut self, layer_name: &str, dimension: bool) {
         use krilla::tagging::{Artifact, ArtifactType, ContentTag};
-        let idx = self.layers.index(layer_name);
+        let idx = layers::Run { layer: self.layers.index(layer_name), dimension };
         if self.current_ocg != Some(idx) {
             self.close_ocg_layer();
             self.layers.record(idx);
@@ -982,7 +982,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
-    fn emit_all(&mut self, geometric_strokes: &[usize]) {
+    fn emit_all(&mut self, pdf: &PdfPrimitives) {
+        let mut dimensions = pdf.dimensions.iter().peekable();
         let bg_rgb = match self.lut.theme {
             ThemeMode::Dark => (20, 24, 30),
             ThemeMode::Light | ThemeMode::Bw => (255, 255, 255),
@@ -992,7 +993,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 continue;
             };
             if self.layers.enabled() {
-                self.switch_ocg_layer(&style.layer_name);
+                while dimensions.next_if(|range| range.end <= index).is_some() {}
+                let dimension = dimensions.peek().is_some_and(|range| range.contains(&index));
+                self.switch_ocg_layer(&style.layer_name, dimension);
             }
             let pen = self.pens.as_ref().map(|v| v[prim.style_id().0 as usize]);
             let rgb_col = pen.map_or_else(|| self.lut.resolve_resolved(style.color), |p| p.0);
@@ -1011,7 +1014,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     explicit_dash_px,
                     ..
                 } => {
-                    if *constant_width_world > 0.0 && geometric_strokes.binary_search(&index).is_ok() {
+                    if *constant_width_world > 0.0 && pdf.geometric_strokes.binary_search(&index).is_ok() {
                         let pen = self.geometric_pen(rgb_col, *constant_width_world, alpha_f);
                         self.emit_polyline(pts, *closed, pen);
                     } else {
@@ -1538,7 +1541,7 @@ fn render_prepared_into_pdf_doc(
         skip_acis_wireframe: false,
         shaded_3d_handles: None,
     };
-    let (ir, geometric_strokes) = build_with_geometric_strokes(
+    let (ir, pdf_primitives) = build_for_pdf(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
     ir.check_text_layout()?;
@@ -1607,7 +1610,7 @@ fn render_prepared_into_pdf_doc(
             layers,
             plot,
         );
-        emitter.emit_all(&geometric_strokes);
+        emitter.emit_all(&pdf_primitives);
 
         for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
             let (px0, py0) = emitter.vp.world_to_pt(rx0, ry0);
@@ -2279,8 +2282,8 @@ mod tests {
             let raster = crate::rich_ir::build_rich_scene_ir_prepared_with_font(
                 &doc, path, &prepared, &opts, None,
             );
-            let (vector, indices) = build_with_geometric_strokes(&doc, path, &prepared, &opts, None);
-            (raster.primitives, vector.primitives, indices)
+            let (vector, indices) = build_for_pdf(&doc, path, &prepared, &opts, None);
+            (raster.primitives, vector.primitives, indices.geometric_strokes)
         };
         let (raster, vector, indices) = build(poly.clone());
         assert!(matches!(raster.as_slice(), [RichPrimitive::FilledContours { .. }]));

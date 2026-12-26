@@ -1271,56 +1271,54 @@ pub fn dimension_bbox_points_2d(
     // 3. Anonymous `*D` block geometry (when present) OR blockless exploded geometry
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let bname = base.block_name.trim();
-    if !bname.is_empty() {
-        if let Some(dbr) = doc.block_records.get(bname) {
-            let dbp = cad_kernel::block_base_point(doc, bname);
-            let ox = base.insertion_point.x - dbp.x;
-            let oy = base.insertion_point.y - dbp.y;
-            let shift_x = if ox.is_finite() { ox } else { 0.0 };
-            let shift_y = if oy.is_finite() { oy } else { 0.0 };
-            for &bh in dbr.entity_handles.iter().take(256) {
-                let Some(be) = doc.get_entity(bh) else {
-                    continue;
-                };
-                if be.common().invisible {
-                    continue;
+    if let Some(dbr) = crate::explode::dimension_graphics_block(doc, bname) {
+        let dbp = cad_kernel::block_base_point(doc, bname);
+        let ox = base.insertion_point.x - dbp.x;
+        let oy = base.insertion_point.y - dbp.y;
+        let shift_x = if ox.is_finite() { ox } else { 0.0 };
+        let shift_y = if oy.is_finite() { oy } else { 0.0 };
+        for &bh in dbr.entity_handles.iter().take(256) {
+            let Some(be) = doc.get_entity(bh) else {
+                continue;
+            };
+            if be.common().invisible {
+                continue;
+            }
+            match be {
+                EntityType::Text(t) => {
+                    let font = doc_style_primary_font(doc, &t.style);
+                    if let Some(corners) =
+                        text_visual_corners_2d_with_font(t, &decode_ctx, font)
+                    {
+                        for (cx, cy) in corners {
+                            push_valid(cx + shift_x, cy + shift_y);
+                        }
+                    }
                 }
-                match be {
-                    EntityType::Text(t) => {
-                        let font = doc_style_primary_font(doc, &t.style);
-                        if let Some(corners) =
-                            text_visual_corners_2d_with_font(t, &decode_ctx, font)
-                        {
-                            for (cx, cy) in corners {
-                                push_valid(cx + shift_x, cy + shift_y);
-                            }
+                EntityType::MText(m) => {
+                    let font = doc_style_primary_font(doc, &m.style);
+                    if let Some(corners) =
+                        mtext_visual_corners_2d_with_font(m, &decode_ctx, font)
+                    {
+                        for (cx, cy) in corners {
+                            push_valid(cx + shift_x, cy + shift_y);
                         }
                     }
-                    EntityType::MText(m) => {
-                        let font = doc_style_primary_font(doc, &m.style);
-                        if let Some(corners) =
-                            mtext_visual_corners_2d_with_font(m, &decode_ctx, font)
-                        {
-                            for (cx, cy) in corners {
-                                push_valid(cx + shift_x, cy + shift_y);
-                            }
-                        }
-                    }
-                    EntityType::Point(_) => {
-                        // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools)
-                    }
-                    _ => {
-                        if let Some((bx0, by0, bx1, by1)) =
-                            entity_raw_bbox_2d_with_ctx_scaled(be, &decode_ctx, doc.header.dim_scale)
-                        {
-                            push_valid(bx0 + shift_x, by0 + shift_y);
-                            push_valid(bx1 + shift_x, by1 + shift_y);
-                        }
+                }
+                EntityType::Point(_) => {
+                    // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools)
+                }
+                _ => {
+                    if let Some((bx0, by0, bx1, by1)) =
+                        entity_raw_bbox_2d_with_ctx_scaled(be, &decode_ctx, doc.header.dim_scale)
+                    {
+                        push_valid(bx0 + shift_x, by0 + shift_y);
+                        push_valid(bx1 + shift_x, by1 + shift_y);
                     }
                 }
             }
         }
-    } else if crate::explode::is_blockless_dimension(doc, dim_ent) {
+    } else {
         for sub in crate::explode::explode_blockless_dimension(doc, dim_ent) {
             match sub {
                 EntityType::Line(ln) => {
