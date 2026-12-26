@@ -242,7 +242,7 @@ declare namespace cad {
     breakAt(target: TargetRef, at: Pt, opts?: { to?: Pt; id?: string }): this;
     mirror(targets: TargetRef | TargetRef[], axis: [Pt, Pt], opts?: { keep_source?: boolean; id?: string }): this;
     array(target: TargetRef, rows: number, cols: number, spacing: Pt, opts?: { id?: string }): this;
-    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; id?: string }): this;
+    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; result?: "line"; id?: string }): this;
     polarArray(count: number, radius: number, cb?: (i: number, x: number, y: number, angleDeg: number) => void, opts?: { center?: Pt; startDeg?: number; stepDeg?: number }): Array<{ index: number; x: number; y: number; angleDeg: number }>;
     axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
     raw(specEntity: object): this;
@@ -297,7 +297,7 @@ declare namespace cad {
     breakAt(target: TargetRef, at: Pt, opts?: { to?: Pt; id?: string }): this;
     mirror(targets: TargetRef | TargetRef[], axis: [Pt, Pt], opts?: { keep_source?: boolean; id?: string }): this;
     array(target: TargetRef, rows: number, cols: number, spacing: Pt, opts?: { id?: string }): this;
-    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; id?: string }): this;
+    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; result?: "line"; id?: string }): this;
     move(targets: TargetRef | TargetRef[], dx: number, dy: number, options?: { on_association: "reject" | "detach" }): this;
     rotate(targets: TargetRef | TargetRef[], cx: number, cy: number, angleDeg: number): this;
     scale(targets: TargetRef | TargetRef[], cx: number, cy: number, factor: number): this;

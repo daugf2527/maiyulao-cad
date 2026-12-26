@@ -17,6 +17,7 @@ use std::collections::HashSet;
 mod construction;
 pub(super) mod cut;
 mod endpoint;
+mod join;
 mod rect_edge;
 
 #[derive(Deserialize)]
@@ -74,6 +75,8 @@ enum Command {
         handles: Vec<String>,
         #[serde(default)]
         tolerance: f64,
+        #[serde(default, deserialize_with = "join::given")]
+        result: Option<join::JoinResult>,
     },
     Set {
         handle_hex: String,
@@ -266,6 +269,9 @@ pub(super) fn apply(
     let preserve = raw["on_association"] == "preserve";
     let mut driver = None;
     if preserve {
+        if raw.get("result").is_some() {
+            return Err("result cannot be used with on_association preserve, which already keeps the first LINE".into());
+        }
         if !single_edit {
             return Err("preserve requires a single edit".into());
         }
@@ -401,7 +407,7 @@ pub(super) fn apply(
             batch.modified.insert(h);
             vec![h]
         }
-        Command::Join { handles, tolerance } => {
+        Command::Join { handles, tolerance, result: kind } => {
             existing = 0;
             if !(2..=1024).contains(&handles.len()) || tolerance < 0. {
                 return Err("join needs 2..1024 ordered lines and nonnegative tolerance".into());
@@ -413,12 +419,17 @@ pub(super) fn apply(
             if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
                 return Err("duplicate join target".into());
             }
+            if let Some(join::JoinResult::Line) = kind {
+                join::into_line(doc, batch, &ids, tolerance).map_err(join::reason)?;
+                result["handle_hex"] = json!(hex(ids[0]));
+                result["removed_handles"] = json!(ids[1..].iter().copied().map(hex).collect::<Vec<_>>());
+                return Ok(Applied { receipt: result, handles: vec![ids[0]], existing: 1, appearance_only });
+            }
             let mut common = target(doc, ids[0])?.common().clone();
             let mut points: Vec<P> = Vec::new();
             let mut bulges = Vec::<f64>::new();
             for &id in &ids {
                 let e = target(doc, id)?;
-                let c = e.common();
                 let path = Path::new(e)?;
                 if path.closed {
                     return Err("join requires open paths".into());
@@ -444,18 +455,7 @@ pub(super) fn apply(
                     bs.push(span.arc.map_or(0., |a| (a.sweep_angle / 4.).tan()));
                 }
                 let l = Line::new(first_pt, last_pt);
-                if c.layer != common.layer
-                    || c.line_weight != common.line_weight
-                    || c.linetype != common.linetype
-                    || c.linetype_scale != common.linetype_scale
-                    || c.invisible != common.invisible
-                    || c.material_handle != common.material_handle
-                    || c.plotstyle_handle != common.plotstyle_handle
-                    || c.color != common.color
-                    || c.transparency != common.transparency
-                    || !c.extended_data.is_empty()
-                    || crate::geometry_core::extrusion_thickness(e) != 0.
-                {
+                if !join::compatible(&common, e) {
                     return Err("join requires compatible independent line properties".into());
                 }
                 if id == ids[1] {

@@ -143,7 +143,7 @@ not editable targets.
 | `chamfer` | Two LINE `refs` or `handles`, positive setbacks `distance` and optional `distance2` (defaults to the first). Creates a LINE. |
 | `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT and static INSERT. Text stays readable unless `MIRRTEXT` is 1 in the drawing. |
 | `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. Same types as `mirror`. |
-| `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. |
+| `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. With `"result": "line"`, LINEs on one straight line become the first LINE instead. |
 | `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
@@ -182,6 +182,19 @@ position (code 1011).
 {"op":"fillet","refs":["horizontal","vertical"],"radius":80,
  "picks":[[-200,0],[0,200]],"id":"round"}
 ```
+
+### Join LINEs into one LINE
+
+`{"op":"join","handles":["2F","30"],"result":"line"}` keeps the first LINE with its
+handle and direction and lets it end where the last one ends. The other LINEs are
+removed, so `expected_changes` is `{"modified":["2F"],"removed":["30"]}`. Give the
+LINEs in chain order; each may be drawn in any direction. A gap, an overlap, a
+chain that folds back, another object type, different properties and a bend are
+refused. A bend is measured relative to the length of each LINE and of the result,
+and rounding far from the origin is allowed. `tolerance` allows a gap or an overlap
+of that size between ends, but no bend.
+Without `result` a join gives an LWPOLYLINE. `result` cannot be used with
+`on_association: "preserve"`, which already keeps the first LINE.
 
 ### Split or rejoin an associated straight support
 

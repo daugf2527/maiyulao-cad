@@ -984,6 +984,7 @@ macro_rules! operations_schema {
             "distance":{"type":"number","exclusiveMinimum":0},"side":{"enum":["left","right","inside","outside"]},
             "against":{"type":"array","items":{"type":"string"}},"end":{"anyOf":[{"enum":["start","end"]},{"type":["array","object"]}],"description":"extend: the end to move. add/set: alias of to."},
             "handles":{"type":"array","items":{"type":"string"}},"refs":{"type":"array","items":{"type":"string"}},
+            "result":{"const":"line","description":"join: turn LINEs on one straight line into the first LINE. Default: a new LWPOLYLINE."},
             "tolerance":{"type":"number","minimum":0},"delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
             "angle_deg":{"type":"number"},"factor":{"type":"number","exclusiveMinimum":0}
         },
