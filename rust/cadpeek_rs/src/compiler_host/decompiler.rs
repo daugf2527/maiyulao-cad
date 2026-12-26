@@ -269,11 +269,16 @@ pub(super) fn normalize_polyline(
 /// for the usual +Z extrusion, `Some(true)` for a mirrored -Z extrusion (OCS x is
 /// WCS -x), `None` for a tilted plane that `cad.Drawing` cannot rebuild.
 pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
-    let n = cad_kernel::transform::normalize_ocs_normal(normal);
-    if n.x.abs() > 1e-9 || n.y.abs() > 1e-9 {
-        return None;
+    // Same 1e-12 tolerance as `Mat4::from_ocs_arbitrary_axis`, so a plane is
+    // tilted here exactly when the render path treats it as tilted.
+    use cad_kernel::transform::is_ocs_normal_standard_z;
+    if is_ocs_normal_standard_z(normal) {
+        Some(false)
+    } else if is_ocs_normal_standard_z(acadrust::types::Vector3::new(-normal.x, -normal.y, -normal.z)) {
+        Some(true)
+    } else {
+        None
     }
-    Some(n.z < 0.0)
 }
 
 pub(super) fn emit_curve_js(
@@ -827,10 +832,20 @@ fn emit_referenced_blocks(
         for &h in &br.entity_handles {
             let Some(ent) = doc.get_entity(h) else { continue };
             let layer = ctx.safe_layer(&ent.common().layer);
-            let emitted = emit_curve_js(ent, "b", &layer, &mut body).unwrap_or(false)
-                || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
+            // Keep a specific reason (e.g. "Circle(tilted_ocs)") when a member
+            // is refused, so loss_report says why it was dropped.
+            let mut refused: Option<&'static str> = None;
+            let emitted = match emit_curve_js(ent, "b", &layer, &mut body) {
+                Ok(done) => done,
+                Err(reason) => {
+                    refused = Some(reason);
+                    false
+                }
+            } || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
             if emitted {
                 count += 1;
+            } else if let Some(reason) = refused {
+                ctx.skip(reason);
             } else {
                 // Referenced blocks are decompiled separately from top-level entities.
                 // Keep unsupported members visible in loss_report instead of silently dropping them.
