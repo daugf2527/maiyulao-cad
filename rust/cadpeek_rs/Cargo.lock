@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "cad-enablers"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "cad-json-projection"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "cad-kernel"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "acadrust",
  "kurbo",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "cad-plugin-api"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "regex",
  "serde",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "cad-render-assets"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "acadrust",
  "adler2",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "cad-runtime"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "cad-scene-ir"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "acadrust",
  "cad-enablers",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "cad-shx"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "acadrust",
  "encoding_rs",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "cad-sidecar"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "cad-standards"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "acadrust",
  "encoding_rs",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "cad-vm"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "anyhow",
  "regex",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "maiyulao-cad"
-version = "12.5.0"
+version = "13.0.0"
 dependencies = [
  "acadrust",
  "base64",

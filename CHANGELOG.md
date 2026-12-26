@@ -4,6 +4,18 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+## [13.0.0] - 2026-12-26
+
+### 升级前请检查调用方式
+
+旧版 `schema`、`cad.schema()` 和 `mcp --profile` 已移除。启动命令改为 `maiyulao-cad mcp`，由 `cad_eval` 调用内置的 `cad` 接口。运行 `maiyulao-cad eval --dts` 查看类型与参数。请先迁移旧脚本再升级。
+
+- 画图、查询和回放可以关联来源记录、嵌套实例以及部分拆分、合并和保存操作。交付前仍需复开检查关联和未授权改动。
+- PNG 和 PDF 共用更多图像放置与几何计算。矢量 PDF 支持曲线、重复图形和可搜索 SHX 文字。带有可信来源与放置记录的 PDF 可按可见成员重建组块。缺少层级记录时，推断组块不代表原图结构。
+- 在 `cad.measure` 和文档的 `measure` 中传入 `{rooms:true}` 可取得房间候选、虚拟边、来源及降级原因。使用前应核对比例、边界和明细表。
+- 增加 Web 本地助手服务和阵列输入修正。改进镜像对象、线型和文字的转换。改图评测分别检查图纸产物和回答，并统计重复成功率。
+- 已知限制包括倾斜图块的编辑范围、文字边界与实际字形偏差、部分 DXF 写回的非目标记录差异。后续验收见[交付计划](https://github.com/daugf2527/maiyulao-cad/blob/main/docs/roadmap.md)。
+
 - **Breaking — Retire JSON Schema & Legacy MCP Profiles**: Removed `cad-plugin-api::command_spec` (2,701 lines), `cli_schema.rs`, the `maiyulao-cad schema` CLI subcommand, `cad.schema()`, the hidden `mcp --profile` flag (`core`/`full`/`aec`/`mcad`/`extended`), all legacy JSON MCP tool handlers, and legacy MCP resource templates. `maiyulao-cad mcp` now exposes only `cad_eval` and workflow prompts; `cad-plugin-api` keeps `reason_codes`, `rule_pack`, `analyzer`, `elicitation`, and `enabler`. `agent_task_eval.py` retires `--arm mcp_core` for live runs (use `compiler` or `code_js`).
 
 - **Edit Leaders (`#620`)**: `annotate --edit` and `cad.edit` accept `delete`, `move`, `copy` and `set` for LEADER and MULTILEADER in Model and on a sheet. A move takes every stored point along, and the saved file is checked for that. `set` changes the layer, color, linetype and lineweight, and `value` the text of a MULTILEADER. Deleting a LEADER also takes its link off its text. A LEADER with a linked text cannot move or be copied. Annotative MULTILEADERs, new geometry or text for those with block content, and text that would no longer meet its leader lines are refused. That includes text with a centered corner, as `add` stored it in 12.5.0 and before.
