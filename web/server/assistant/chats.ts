@@ -208,6 +208,9 @@ export async function askChat(doc: StoredDoc, question: Question, signal: AbortS
     refuseEnded()
     asked.add(question)
     const chosen = await withModel(question)
+    // Much can happen while the list is read again.
+    signal.throwIfAborted()
+    refuseEnded()
     chat = await chatFor(question.chat)
     // One answer at a time. The page asks again only after a stop, which may still be on its way.
     while (chat.answer) {

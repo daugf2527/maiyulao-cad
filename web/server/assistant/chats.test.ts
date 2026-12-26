@@ -64,8 +64,11 @@ const until = async (check: () => boolean) => {
 /** Reads until the answer has these words. */
 async function readUntil(answer: Response, words: string) {
   const reader = answer.body!.getReader()
-  while (!new TextDecoder().decode((await reader.read()).value).includes(words));
-  return reader
+  for (;;) {
+    const { done, value } = await reader.read()
+    assert.ok(!done, `The answer ended before "${words}"`)
+    if (new TextDecoder().decode(value).includes(words)) return reader
+  }
 }
 
 test('an answer comes in pieces, in order, and nothing comes twice', async () => {
@@ -150,6 +153,26 @@ test('the models come from Claude Code, and the person chooses the model and the
   assert.deepEqual(chosen(), ['opus', 'low'], 'the model that the page shows is the one that answers')
   delete process.env.STAND_IN_FEW_MODELS
   await status()
+})
+
+test('a question that is stopped while the list of models is read again does nothing later', async () => {
+  const [doc, chat, other] = [await openPlan(), randomUUID(), randomUUID()]
+  const workDir = path.dirname(getDoc(doc).dir)
+  process.env.STAND_IN_FEW_MODELS = '1'
+  await aiStatus()
+  delete process.env.STAND_IN_FEW_MODELS
+  process.env.STAND_IN_STATUS = 'late'
+  const folders = readdirSync(workDir).length
+  const stopped = [await send(doc, chat, 'Hello', { model: 'sonnet' }), await send(doc, other, 'Hello', { model: 'sonnet' })]
+  await stopped[0]!.body!.cancel()
+  await request(`/chats/${other}`, { method: 'DELETE' })
+  const reader = await readUntil(await send(doc, chat, 'FOREVER', { model: 'opus' }), 'and on')
+  assert.equal(problemOf(eventsOf(await stopped[1]!.text()))?.code, 'AI_CHAT_LOST')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  delete process.env.STAND_IN_STATUS
+  assert.ok(isRunning(starts().at(-1)!.pid), 'the next answer goes on')
+  assert.equal(readdirSync(workDir).length, folders + 2, 'only the chat that answers is open')
+  await reader.cancel()
 })
 
 test('web search is only there when the person turned it on', async () => {
@@ -272,8 +295,7 @@ test('Stop ends the program, and the chat can go on', async () => {
 test('a script that still runs at Stop does not touch the next version', async () => {
   const [one, two, chat] = [await openPlan(), await openPlan(), randomUUID()]
   const answer = await send(one, chat, 'USE ask `SLOW`')
-  const reader = answer.body!.getReader()
-  while (!new TextDecoder().decode((await reader.read()).value).includes('"step"'));
+  const reader = await readUntil(answer, '"step"')
   await new Promise((resolve) => setTimeout(resolve, 100))
   await reader.cancel()
   await ask(two, chat, 'Hello')

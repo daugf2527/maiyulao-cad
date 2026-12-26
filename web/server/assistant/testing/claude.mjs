@@ -13,6 +13,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 if (args[0] === 'auth') {
   log({ status: true, pid: process.pid })
   if (process.env.STAND_IN_STATUS === 'slow') await new Promise(() => setInterval(() => {}, 1000))
+  if (process.env.STAND_IN_STATUS === 'late') await wait(600)
   console.log(JSON.stringify({ loggedIn: process.env.STAND_IN_SIGNED_OUT !== '1' }))
   process.exit(0)
 }
