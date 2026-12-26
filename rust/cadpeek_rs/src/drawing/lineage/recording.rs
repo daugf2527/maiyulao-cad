@@ -99,7 +99,7 @@ pub(crate) fn trace_import(doc: &CadDocument, page: usize) {
         return;
     };
     for e in doc.model_space_entities() {
-        if let Some(origin) = cad_kernel::origin::saved(e.common()) {
+        for origin in ids.pdf_origins(e.common()) {
             let h = e.common().handle;
             cad_trace::emit_entity(
                 "pdf.import",

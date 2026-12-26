@@ -155,12 +155,8 @@ fn import_flag(opts: Option<&Map<String, Value>>, key: &str) -> Result<bool, cra
 fn materialization_options(
     opts: Option<&Map<String, Value>>,
     image_mode: PdfImageMode,
-    recover: bool,
 ) -> Result<PdfMaterialization, crate::CadError> {
     let use_source_identity = import_flag(opts, "useSourceIdentity")?;
-    if recover && use_source_identity {
-        return Err(crate::CadError::invalid_args("useSourceIdentity requires visual mode"));
-    }
     Ok(PdfMaterialization {
         capture_images: image_mode == PdfImageMode::Sidecar,
         separate_dimensions: import_flag(opts, "separateDimensions")?,
@@ -183,7 +179,7 @@ pub(super) fn import_pdf_in_process(
     let image_mode = parse_image_mode(opts)?;
     let allow_partial = parse_allow_partial_hybrid(opts);
 
-    let materialization = materialization_options(opts, image_mode, recover)?;
+    let materialization = materialization_options(opts, image_mode)?;
     let use_source_identity = materialization.use_source_identity;
     let preserve_coincident_lines = materialization.preserve_coincident_lines;
     let mut outcome = load_single_pdf_page_for_export_with_mode(
@@ -216,10 +212,13 @@ pub(super) fn import_pdf_in_process(
         ));
     }
 
+    let decoded_count = outcome.vector_entities + outcome.text_entities;
+    let mut recovery = crate::drawing::lineage::pdf::Recovery::default();
     let recover_report = if recover {
         Some(crate::cad_recover::run_full_pdf_recovery_for_export(
             &mut outcome,
             matches!(scale_mode, PdfScaleMode::Auto),
+            &mut recovery,
         ))
     } else {
         None
@@ -253,6 +252,7 @@ pub(super) fn import_pdf_in_process(
         .saturating_add(image_report.skipped_images);
 
     crate::drawing::lineage::initialize(&mut outcome.doc)?;
+    recovery.persist(&mut outcome.doc)?;
     let doc = outcome.doc;
     publish_document_checked(
         target,
@@ -307,7 +307,7 @@ pub(super) fn import_pdf_in_process(
         "preserve_coincident_lines": preserve_coincident_lines,
         "use_source_identity": use_source_identity,
         "source_entities": outcome.source_entities,
-        "unattributed_entities": (outcome.vector_entities + outcome.text_entities).saturating_sub(outcome.source_entities),
+        "unattributed_entities": decoded_count.saturating_sub(outcome.source_entities),
         "recover_report": recover_report,
         "ai_handoff": ai_handoff,
         "mode": if recover { "recover" } else { "visual" },

@@ -1474,6 +1474,9 @@ pub struct DiffOutcome {
     /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE).
     #[serde(default)]
     pub representation_only_changes: Vec<DiffItem>,
+    /// Document-wide derivations, independent of layout and geometric tolerance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<crate::drawing::lineage::LineageDiff>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alignment: Option<DiffAlignmentInfo>,
     #[serde(flatten)]
@@ -3623,6 +3626,9 @@ pub fn diff_impl_opts_with_theme(
     crate::error_classify::validate_theme(theme)?;
     let (pa_path, pb_path) = (Path::new(path_a), Path::new(path_b));
     check_redline_outputs(&[pa_path, pb_path], [redline_pdf, redline_jpg])?;
+    // The first edit of an unjournaled drawing freezes its host content token.
+    // No XREF traversal or request doc_id is derived for file_a.
+    let version_a = pa_path.is_file().then(|| crate::cache_version::FileVersion::read(pa_path, None)).transpose()?;
     let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
     let doc_a_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_a.file_size_bytes, &doc_a);
     let _diff_doc_a_guard = crate::memory_budget::reserve("diff primary drawing", doc_a_bytes)?;
@@ -3641,6 +3647,11 @@ pub fn diff_impl_opts_with_theme(
         Some(crate::cache_version::FileVersion::read(pb_path, None)?)
     } else {
         None
+    };
+    let source_b = if version_b.is_none() && pb_path.is_file() {
+        Some(crate::cache_version::FileVersion::read(pb_path, None)?)
+    } else {
+        version_b
     };
     let (doc_b, probe_b) = crate::load_cad_doc(pb_path)?;
     if let Some(version_b) = version_b {
@@ -3672,6 +3683,9 @@ pub fn diff_impl_opts_with_theme(
         ),
     )?;
     let mut diff_degraded_reasons: Vec<String> = Vec::new();
+    let lineage = crate::drawing::lineage::compare(
+        (&doc_a, pa_path, version_a), (&doc_b, pb_path, source_b),
+    )?;
     let xref_a = crate::fidelity_ext::collect_xref_status_rs(&doc_a, pa_path);
     let xref_b = crate::fidelity_ext::collect_xref_status_rs(&doc_b, pb_path);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_a, &xref_a);
@@ -4184,6 +4198,7 @@ pub fn diff_impl_opts_with_theme(
         revclouds_truncated,
         total_changes,
         representation_only_changes,
+        lineage,
         alignment,
         degradation,
     })

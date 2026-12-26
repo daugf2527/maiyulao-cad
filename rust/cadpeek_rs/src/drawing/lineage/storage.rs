@@ -8,12 +8,19 @@ const KEY: &str = "MAIYULAO_LINEAGE_V1";
 const TEXT_LIMIT: usize = 255;
 
 pub(super) fn record(doc: &CadDocument) -> Result<Option<&XRecord>, CadError> {
+    named_record(doc, KEY)
+}
+
+pub(super) fn named_record<'a>(
+    doc: &'a CadDocument,
+    key: &str,
+) -> Result<Option<&'a XRecord>, CadError> {
     let Some(root) = doc.named_objects_dictionary() else {
         return Ok(None);
     };
     let mut found = root
         .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case(KEY));
+        .filter(|(name, _)| name.eq_ignore_ascii_case(key));
     let Some((_, handle)) = found.next() else {
         return Ok(None);
     };
@@ -34,7 +41,14 @@ pub(super) fn record(doc: &CadDocument) -> Result<Option<&XRecord>, CadError> {
 }
 
 pub(super) fn read(doc: &CadDocument) -> Result<Option<Journal>, CadError> {
-    let Some(rec) = record(doc)? else {
+    read_named(doc, KEY)
+}
+
+pub(super) fn read_named<T: serde::de::DeserializeOwned>(
+    doc: &CadDocument,
+    key: &str,
+) -> Result<Option<T>, CadError> {
+    let Some(rec) = named_record(doc, key)? else {
         return Ok(None);
     };
     let Some((checksum, chunks)) = rec.entries.split_first() else {
@@ -67,26 +81,34 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 pub(super) fn write(doc: &mut CadDocument, journal: &Journal) -> Result<(), CadError> {
-    let bytes = serde_json::to_vec(journal).map_err(|e| bad(&e.to_string()))?;
+    write_named(doc, KEY, journal)
+}
+
+pub(super) fn write_named(
+    doc: &mut CadDocument,
+    key: &str,
+    data: &impl serde::Serialize,
+) -> Result<(), CadError> {
+    let bytes = serde_json::to_vec(data).map_err(|e| bad(&e.to_string()))?;
     if bytes.len() > super::super::MAX_SPEC_JSON_BYTES as usize {
         return Err(CadError::resource_limit(
             "entity lineage exceeds drawing JSON limit",
         ));
     }
-    let existing = record(doc)?.map(|r| r.handle);
+    let existing = named_record(doc, key)?.map(|r| r.handle);
     let owner = doc.ensure_named_objects_dictionary();
     let handle = existing.unwrap_or_else(|| doc.allocate_handle());
     if existing.is_none() {
         if doc.objects.contains_key(&handle) {
             return Err(bad("XRECORD handle collision"));
         }
-        let mut record = XRecord::named(KEY);
+        let mut record = XRecord::named(key);
         record.owner = owner;
         record.handle = handle;
         doc.objects.insert(handle, ObjectType::XRecord(record));
         doc.named_objects_dictionary_mut()
             .ok_or_else(|| bad("missing root"))?
-            .add_entry(KEY, handle);
+            .add_entry(key, handle);
     }
     let Some(ObjectType::XRecord(rec)) = doc.objects.get_mut(&handle) else {
         return Err(bad("missing XRECORD"));

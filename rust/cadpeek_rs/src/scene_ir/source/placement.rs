@@ -158,10 +158,12 @@ fn compare(index: &OriginIndex, file: &str, filter: Option<&str>) -> Result<Retu
     for e in copy.doc.model_space_entities() {
         crate::cache_version::check_cancelled_typed()?;
         result.scanned += 1;
-        let Some(origin) = cad_kernel::origin::saved(e.common()) else {
+        let mut origins = ids.pdf_origins(e.common()).peekable();
+        if origins.peek().is_none() {
             result.unmarked += 1;
             continue;
-        };
+        }
+        for origin in origins {
         let instance = format!("{:032x}", origin.instance);
         if filter.is_some_and(|id| !id.eq_ignore_ascii_case(&instance)) {
             continue;
@@ -194,6 +196,7 @@ fn compare(index: &OriginIndex, file: &str, filter: Option<&str>) -> Result<Retu
             );
         }
         result.outputs.push(output);
+        }
     }
     verify_file_snapshot_version_typed(Path::new(file), Some(&result.snapshot_version))?;
     Ok(result)

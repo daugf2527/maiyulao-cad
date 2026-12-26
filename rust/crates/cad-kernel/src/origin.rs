@@ -17,6 +17,24 @@ pub struct PaintOrigin {
     pub part: u32,
 }
 
+impl<'de> serde::Deserialize<'de> for PaintOrigin {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            kind: String,
+            instance: String,
+            part: u32,
+        }
+        let fields = Fields::deserialize(d)?;
+        Self::parse(
+            fields.kind.as_bytes(),
+            fields.instance.as_bytes(),
+            format!("{:08x}", fields.part).as_bytes(),
+        ).ok_or_else(|| serde::de::Error::custom("invalid PDF paint origin"))
+    }
+}
+
 fn serialize_instance<S: serde::Serializer>(value: &u128, s: S) -> Result<S::Ok, S::Error> {
     s.collect_str(&format_args!("{value:032x}"))
 }

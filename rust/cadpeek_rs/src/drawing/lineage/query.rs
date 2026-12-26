@@ -22,11 +22,16 @@ impl Index {
             .copied()
             .map(hex)
             .collect::<Vec<_>>();
-        json!({
+        let mut result = json!({
             "id":hex(id), "handle":format!("{:X}", h.value()),
             "op":op.map_or_else(|| json!("root"), |v|json!(v)),
             "parents":parents, "retired_by":node.and_then(|n|n.retired)
-        })
+        });
+        if let Some(sources) = self.sources.get(&id) {
+            result["pdf_origins"] = json!(sources.origins);
+            result["unmarked_inputs"] = json!(sources.unmarked_inputs);
+        }
+        result
     }
 
     pub(crate) fn lookup(

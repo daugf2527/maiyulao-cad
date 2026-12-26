@@ -9,7 +9,11 @@ use xxhash_rust::xxh3::xxh3_128;
 
 #[cfg(feature = "agent-compiler")]
 mod query;
+mod compare;
+pub(crate) use compare::compare;
+pub use compare::LineageDiff;
 mod resolve;
+pub(crate) mod pdf;
 mod storage;
 mod targets;
 mod recording;
@@ -18,7 +22,7 @@ pub(super) use recording::trace_edit;
 pub(crate) use recording::trace_import;
 pub(super) use targets::Targets;
 
-#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Op {
     Add,
@@ -36,7 +40,7 @@ pub(crate) enum Op {
     Delete,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Event {
     op: Op,
@@ -85,7 +89,7 @@ impl Event {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Revision {
     nonce: u128,
@@ -141,6 +145,7 @@ struct Node {
 pub(crate) struct Index {
     root: u128,
     // Untouched native entities are implicit roots, even on very large drawings.
+    sources: pdf::Sources,
     current: HashMap<u64, u128>,
     nodes: HashMap<u128, Node>,
     budget: Option<crate::memory_budget::Reservation<'static>>,
@@ -153,6 +158,7 @@ impl Index {
     fn new(root: u128) -> Self {
         Self {
             root,
+            sources: pdf::Sources::default(),
             current: HashMap::new(),
             nodes: HashMap::new(),
             budget: None,
@@ -171,6 +177,13 @@ impl Index {
     }
 
     fn replay(journal: &Journal) -> Result<Self, CadError> {
+        Self::replay_observed(journal, |_, _, _, _, _| {})
+    }
+
+    fn replay_observed(
+        journal: &Journal,
+        mut observe: impl FnMut(&Self, usize, u128, u64, &Event),
+    ) -> Result<Self, CadError> {
         let mut index = Self::new(journal.root);
         let mut count = 0usize;
         for revision in &journal.revisions {
@@ -189,11 +202,13 @@ impl Index {
         )?);
         let mut revisions = HashSet::from([journal.root]);
         for revision in &journal.revisions {
+            let number = revisions.len() - 1;
             if revision.events.is_empty() || !revisions.insert(revision.nonce) {
                 return Err(bad("empty or duplicate revision"));
             }
             for (n, event) in revision.events.iter().enumerate() {
                 crate::cache_version::check_cancelled_typed()?;
+                observe(&index, number, revision.nonce, n as u64 + 1, event);
                 index.apply(event, revision.nonce, n as u64 + 1)?;
             }
         }
@@ -264,7 +279,8 @@ impl Index {
         let Some(journal) = storage::read(doc)? else {
             return Ok(None);
         };
-        let index = Self::replay(&journal)?;
+        let mut index = Self::replay(&journal)?;
+        index.sources = pdf::read(doc)?;
         index.check_live(doc)?;
         Ok(Some(index))
     }
@@ -333,6 +349,7 @@ pub(crate) fn verify(expected: &CadDocument, saved: &CadDocument) -> Result<(), 
     if a.handle != b.handle || a.entries != b.entries {
         return Err(bad("record changed after saving"));
     }
+    pdf::verify(expected, saved)?;
     Index::persisted(saved)?;
     Ok(())
 }

@@ -1759,7 +1759,7 @@ fn populate_dim_graphics(doc: &mut CadDocument, dim_ent: &EntityType, owner: Han
 /// Reconstruct native `EntityType::Dimension` records + `*D{n}` anonymous display blocks from
 /// exploded PDF arrowheads/ticks, spines, witness lines, and measurement text, deleting only
 /// consumed dimension chaff while preserving through-walls.
-pub(crate) fn recover_exploded_dimensions(doc: &mut CadDocument) -> DimensionRecoverReport {
+pub(crate) fn recover_exploded_dimensions(doc: &mut CadDocument, recovery: &mut super::Recovery) -> DimensionRecoverReport {
     let prims = collect_scene_primitives(doc);
     let mut report = DimensionRecoverReport::default();
     if prims.terms.is_empty() || prims.texts.is_empty() {
@@ -1809,7 +1809,8 @@ pub(crate) fn recover_exploded_dimensions(doc: &mut CadDocument) -> DimensionRec
         dim.base_mut().block_name = bname;
         let ent = EntityType::Dimension(Box::new(dim));
         populate_dim_graphics(doc, &ent, owner, cand.arrow_size);
-        if doc.add_entity(ent).is_ok() {
+        if let Ok(h) = doc.add_entity(ent) {
+            recovery.derive(doc, h, cand.consumed.iter().copied());
             report.dimensions_recovered += 1;
             doomed.extend(cand.consumed.iter().copied());
         }

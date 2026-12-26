@@ -96,6 +96,13 @@ fn entity_lineage_survives_split_join_and_handle_reuse() {
         }
         let current = eval(dir, "joined.dwg", rows);
         let joined = &current[0]["lineage"];
+        let diff = run(dir, &["diff", "original.dwg", "joined.dwg"]);
+        let steps = &diff["lineage"]["transitions"];
+        assert_eq!(steps[0]["inputs"], json!([id]));
+        assert_eq!(steps[0]["operation"], "break");
+        assert_eq!(steps[0]["outputs"], steps[1]["inputs"]);
+        assert_eq!(steps[1]["operation"], "join");
+        assert_eq!(steps[1]["outputs"], json!([joined["id"]]));
         let root = eval(dir, "joined.dwg", &format!("lineage({{id:'{id}'}})"));
         assert_eq!(root["retired_by"], "break");
         let mut children = root["children"].as_array().unwrap().clone();
@@ -144,6 +151,12 @@ fn entity_lineage_branch_copies_do_not_alias() {
     });
     assert_eq!(branches[0]["handle"], branches[1]["handle"]);
     assert_ne!(branches[0]["lineage"]["id"], branches[1]["lineage"]["id"]);
+    let diff = run(dir, &["diff", "one.dxf", "two.dxf"]);
+    let steps = &diff["lineage"]["transitions"];
+    assert_eq!(steps[0]["side"], "a");
+    assert_eq!(steps[1]["side"], "b");
+    assert_eq!(steps[0]["inputs"], steps[1]["inputs"]);
+    assert_ne!(steps[0]["outputs"], steps[1]["outputs"]);
 }
 
 #[test]

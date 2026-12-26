@@ -924,6 +924,8 @@ fn translate_entity_to_block_local(e: &EntityType, origin: [f64; 2]) -> Option<E
     let oy = origin[1];
     let mut cloned = e.clone();
     cloned.common_mut().handle = Handle::NULL;
+    // Each INSERT has its own sources. Never copy the template placement onto all instances.
+    cloned.common_mut().extended_data.remove_record(cad_kernel::origin::APP);
     match &mut cloned {
         EntityType::Line(l) => {
             l.start.x -= ox;
@@ -1041,6 +1043,7 @@ struct MaterializeCtx<'a> {
     doomed: &'a mut Vec<Handle>,
     next_blk_num: &'a mut usize,
     report: &'a mut BlockifyReport,
+    recovery: &'a mut super::Recovery,
 }
 
 fn union_cand_bbox(cand: &SubgraphCand, prims: &[Prim2D]) -> [f64; 4] {
@@ -1163,6 +1166,11 @@ fn materialize_accepted_cluster(
             tc.handle
         });
         if let Ok(ins_h) = doc.add_entity(crate::expander::insert_entity(ins)) {
+            ctx.recovery.derive(
+                doc,
+                ins_h,
+                inst_cand.handles.iter().copied().chain(consumed_text),
+            );
             if sample_insert_handle.is_empty() {
                 sample_insert_handle = format!("{:X}", ins_h.value());
             }
@@ -1173,10 +1181,10 @@ fn materialize_accepted_cluster(
                 ctx.doomed.push(th);
                 ctx.report.attributes_recovered += 1;
             }
-        }
-        for &h in &inst_cand.handles {
-            ctx.claimed.insert(h);
-            ctx.doomed.push(h);
+            for &h in &inst_cand.handles {
+                ctx.claimed.insert(h);
+                ctx.doomed.push(h);
+            }
         }
     }
     ctx.report.recovered_blocks.push(RecoveredBlockSummary {
@@ -1251,7 +1259,7 @@ fn collect_singleton_symbols(
 
 /// Cluster congruent repeated 2D symbols and anchor-OBB subgraphs into `PDF_BLK_{n}` block
 /// definitions + `Insert` references.
-pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument) -> BlockifyReport {
+pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument, recovery: &mut super::Recovery) -> BlockifyReport {
     let mut report = BlockifyReport::default();
     let prims: Vec<Prim2D> = doc.entities().filter_map(sample_entity_2d).collect();
     if prims.len() < 3 {
@@ -1344,6 +1352,7 @@ pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument) -> BlockifyReport {
             doomed: &mut doomed,
             next_blk_num: &mut next_blk_num,
             report: &mut report,
+            recovery,
         };
         for cl in raw_clusters {
             materialize_accepted_cluster(doc, cl, &mut mctx);

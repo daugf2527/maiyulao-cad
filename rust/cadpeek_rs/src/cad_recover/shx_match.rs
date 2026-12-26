@@ -682,6 +682,7 @@ fn run_orientation_pass(
 pub(crate) fn recover_shx_stroked_text(
     doc: &mut CadDocument,
     scale_ratio: f64,
+    recovery: &mut super::Recovery,
 ) -> ShxRecoverReport {
     let mut report = ShxRecoverReport::default();
     let scale = if scale_ratio.is_finite() && scale_ratio > 0.0 {
@@ -701,7 +702,8 @@ pub(crate) fn recover_shx_stroked_text(
     }
     let mut doomed = Vec::new();
     for (text, handles) in found {
-        if doc.add_entity(EntityType::Text(text)).is_ok() {
+        if let Ok(h) = doc.add_entity(EntityType::Text(text)) {
+            recovery.derive(doc, h, handles.iter().copied());
             report.texts_recovered += 1;
             doomed.extend(handles);
         }
@@ -748,7 +750,7 @@ mod tests {
             )))
             .unwrap();
         }
-        let rep = recover_shx_stroked_text(&mut doc, 1.0);
+        let rep = recover_shx_stroked_text(&mut doc, 1.0, &mut crate::cad_recover::Recovery::default());
         let texts: Vec<String> = doc
             .entities()
             .filter_map(|e| match e {
