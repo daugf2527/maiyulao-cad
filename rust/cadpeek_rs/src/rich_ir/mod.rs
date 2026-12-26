@@ -357,6 +357,8 @@ pub enum RichPrimitive {
         force_solid: bool,
         /// Optional fixed screen-space dash `[on_px, off_px]` (e.g. placeholder dashed box).
         explicit_dash_px: Option<[f32; 2]>,
+        /// Optional analytical world-space cubic Béziers (`kurbo` / spline fit) for smooth PDF `"c"` curves.
+        bezier_cubics: Option<Box<Vec<[[f64; 2]; 4]>>>,
         clip_id: Option<u32>,
     },
     /// Batched line segments (3D mesh wireframes & clipped vector HATCH pattern lines).

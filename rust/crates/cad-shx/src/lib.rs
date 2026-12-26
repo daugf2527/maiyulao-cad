@@ -36,6 +36,30 @@ pub struct ShxTextLayout {
     pub missing_chars: Vec<char>,
 }
 
+/// Contiguous run of characters missing from SHX fonts, positioned for TTF fallback rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShxFallbackSpan {
+    pub x_offset: f64,
+    pub text: String,
+}
+
+/// Contiguous SHX-stroked span for exact baseline-aligned `PDFSHX = 2` searchable overlay text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShxTextSpan {
+    pub x_offset: f64,
+    pub width: f64,
+    pub text: String,
+}
+
+/// Hybrid SHX layout combining native single-stroke vector paths with positioned TTF fallback runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShxHybridLayout {
+    pub polylines: Vec<ShxStroke>,
+    pub shx_spans: Vec<ShxTextSpan>,
+    pub fallback_spans: Vec<ShxFallbackSpan>,
+    pub total_width: f64,
+}
+
 /// Decoded vector strokes and horizontal advance for a single glyph in target font units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShxGlyphStrokes {
@@ -706,6 +730,153 @@ impl ShxFontRegistry {
             total_width: cursor_x,
             missing_glyphs,
             missing_chars,
+        })
+    }
+
+    /// A bare default face name can come from an empty STYLE record.
+    /// Use a bundled stroke substitute only for explicit SHX file references.
+    pub fn supports_hybrid_face(&self, name: &str) -> bool {
+        self.get(name).is_some()
+            || (name.trim().rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("shx"))
+                && crate::builtin_shx::is_builtin_single_stroke_font(name))
+    }
+
+    /// Hybrid SHX layout emitting native strokes for covered glyphs and positioned TTF fallback
+    /// spans for missing characters. Returns `None` when zero SHX glyphs match at all.
+    pub fn layout_shx_hybrid<F>(
+        &self,
+        text: &str,
+        fonts: (&str, &str),
+        height_wf: (f64, f64),
+        mut fallback_adv: F,
+    ) -> Option<ShxHybridLayout>
+    where
+        F: FnMut(char, f64, f64) -> f64,
+    {
+        let (height, width_factor) = height_wf;
+        if text.is_empty() || !height.is_finite() || height <= 0.0 {
+            return None;
+        }
+        let wf = if width_factor.is_finite() && width_factor > 0.05 {
+            width_factor
+        } else {
+            1.0
+        };
+        let has_primary = self.supports_hybrid_face(fonts.0);
+        let has_big = self.supports_hybrid_face(fonts.1);
+        if !has_primary && !has_big {
+            return None;
+        }
+        let space_adv = has_primary
+            .then(|| self.decode_glyph_with_builtin(fonts.0, ' ', height, wf))
+            .flatten()
+            .or_else(|| {
+                has_big
+                    .then(|| self.decode_glyph_with_builtin(fonts.1, ' ', height, wf))
+                    .flatten()
+            })
+            .map(|g| g.advance)
+            .unwrap_or(0.5 * height * wf);
+
+        let mut polylines = Vec::new();
+        let mut shx_spans = Vec::new();
+        let mut fallback_spans = Vec::new();
+        let mut cur_shx: Option<(f64, f64, String)> = None;
+        let mut cur_span: Option<(f64, String)> = None;
+        let flush_shx = |cur: &mut Option<(f64, f64, String)>, out: &mut Vec<ShxTextSpan>| {
+            if let Some((x_offset, end_x, text)) = cur.take() {
+                if !text.trim().is_empty() && end_x > x_offset {
+                    out.push(ShxTextSpan {
+                        x_offset,
+                        width: end_x - x_offset,
+                        text,
+                    });
+                }
+            }
+        };
+        let flush_span = |cur: &mut Option<(f64, String)>, out: &mut Vec<ShxFallbackSpan>| {
+            if let Some((x_offset, text)) = cur.take() {
+                if !text.is_empty() {
+                    out.push(ShxFallbackSpan { x_offset, text });
+                }
+            }
+        };
+        let mut cursor_x = 0.0_f64;
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            if ch == ' ' || ch == '\t' {
+                let adv = space_adv * if ch == '\t' { 4.0 } else { 1.0 };
+                if let Some((_, ref mut end_x, ref mut s)) = cur_shx {
+                    if ch == '\t' {
+                        s.push_str("    ");
+                    } else {
+                        s.push(' ');
+                    }
+                    *end_x = cursor_x + adv;
+                } else {
+                    flush_span(&mut cur_span, &mut fallback_spans);
+                }
+                cursor_x += adv;
+                continue;
+            }
+            let glyph = if ch.is_ascii() {
+                has_primary
+                    .then(|| self.decode_glyph_with_builtin(fonts.0, ch, height, wf))
+                    .flatten()
+                    .or_else(|| {
+                        has_big
+                            .then(|| self.decode_glyph_with_builtin(fonts.1, ch, height, wf))
+                            .flatten()
+                    })
+            } else {
+                has_big
+                    .then(|| self.decode_glyph_with_builtin(fonts.1, ch, height, wf))
+                    .flatten()
+                    .or_else(|| {
+                        has_primary
+                            .then(|| self.decode_glyph_with_builtin(fonts.0, ch, height, wf))
+                            .flatten()
+                    })
+            };
+            if let Some(glyph) = glyph {
+                flush_span(&mut cur_span, &mut fallback_spans);
+                for pl in glyph.polylines {
+                    if pl.len() >= 2 {
+                        polylines.push(pl.into_iter().map(|(x, y)| (cursor_x + x, y)).collect());
+                    }
+                }
+                let entry = cur_shx.get_or_insert_with(|| (cursor_x, cursor_x, String::new()));
+                entry.2.push(ch);
+                cursor_x += glyph.advance;
+                entry.1 = cursor_x;
+            } else {
+                flush_shx(&mut cur_shx, &mut shx_spans);
+                cur_span
+                    .get_or_insert_with(|| (cursor_x, String::new()))
+                    .1
+                    .push(ch);
+                let adv = fallback_adv(ch, height, wf);
+                cursor_x += if adv.is_finite() && adv > 0.0 {
+                    adv
+                } else if ch.is_ascii() {
+                    0.6 * height * wf
+                } else {
+                    height * wf
+                };
+            }
+        }
+        flush_shx(&mut cur_shx, &mut shx_spans);
+        flush_span(&mut cur_span, &mut fallback_spans);
+        if polylines.is_empty() {
+            return None;
+        }
+        Some(ShxHybridLayout {
+            polylines,
+            shx_spans,
+            fallback_spans,
+            total_width: cursor_x,
         })
     }
 
@@ -1777,6 +1948,16 @@ mod tests {
         assert!(font.decode_glyph(1, 8.0, 1.0).is_none());
         let g = font.decode_glyph(3, 8.0, 1.0).expect("valid nested subshape decode");
         assert!(!g.polylines.is_empty());
+    }
+
+    #[test]
+    fn explicit_shx_and_implicit_default_use_distinct_layouts() {
+        let reg = ShxFontRegistry::default();
+        let layout = |name: &str| reg.layout_shx_hybrid("ABC", (name, ""), (2.0, 1.0), |_, h, _| h);
+        assert!(layout("txt").is_none());
+        assert!(layout("txt.ttf").is_none());
+        assert!(layout("unknown.shx").is_none());
+        assert!(layout("simplex.SHX").is_some());
     }
 
     #[test]

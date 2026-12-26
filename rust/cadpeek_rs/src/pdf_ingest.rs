@@ -220,6 +220,7 @@ struct RawGlyph {
     layer: String,
     rgb: Option<[u8; 3]>,
     alpha: u8,
+    invisible_overlay: bool,
     stream_seq: usize,
 }
 
@@ -566,19 +567,29 @@ impl<'b> PdfVectorCollector<'b> {
         &self,
         paint: &Paint<'_>,
         draw_mode: &DrawMode,
-    ) -> Option<(Option<[u8; 3]>, u8)> {
+    ) -> Option<(Option<[u8; 3]>, u8, bool)> {
         let rgba = paint_rgba(paint);
         let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
-        let eff_alpha = if matches!(draw_mode, DrawMode::Invisible) {
-            255
-        } else {
-            let eff = combine_opacity_u8(rgba.map_or(255, |c| c[3]), self.current_opacity());
-            if eff == 0 {
-                return None;
-            }
-            eff
-        };
-        Some((rgb, eff_alpha))
+        // 3 Tr is explicitly searchable even inside a transparent group. Its
+        // position gives no authority to erase overlapping drawing geometry.
+        if matches!(draw_mode, DrawMode::Invisible) {
+            return Some((rgb, 255, false));
+        }
+        let alpha = rgba.map_or(255, |c| c[3]);
+        let eff = combine_opacity_u8(alpha, self.current_opacity());
+        if eff != 0 {
+            return Some((rgb, eff, false));
+        }
+        // Our SHX exporter paints strokes followed by a transparent search
+        // layer in the same marked text primitive. A bare ca=0 is not SHX.
+        let source = self.source.as_ref()?;
+        let path = self.paths.last()?;
+        (alpha == 0 && self.current_opacity() > 0.0
+            && matches!(draw_mode, DrawMode::Fill(_))
+            && matches!(source.kind, "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF")
+            && !path.is_fill_only
+            && Arc::ptr_eq(source, path.source.as_ref()?))
+            .then_some((rgb, 255, true))
     }
 
     fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> String {
@@ -1430,7 +1441,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 self.last_fill_glyph_run = None;
             }
         }
-        let Some((rgb, eff_alpha)) = self.resolve_glyph_paint(&props.paint, draw_mode) else {
+        let Some((rgb, eff_alpha, invisible_overlay)) =
+            self.resolve_glyph_paint(&props.paint, draw_mode)
+        else {
             return;
         };
         let clip = self.current_clip();
@@ -1530,6 +1543,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 layer: layer.clone(),
                 rgb,
                 alpha: eff_alpha,
+                invisible_overlay,
                 stream_seq: seq,
             });
         }
@@ -2095,6 +2109,29 @@ fn open_pdf_zero_copy(path: &Path) -> Result<(Pdf, Option<String>), CadError> {
     Ok((pdf, ver))
 }
 
+fn strip_pdfshx2_overlay_strokes(
+    paths: &mut Vec<RawPathEntity>,
+    short_strokes: &mut usize,
+    glyphs: &[RawGlyph],
+) {
+    // Each BDC owns a fresh Arc, even for repeated identical origin records.
+    // The glyphs keep these allocations alive throughout this local lookup.
+    let spans: HashSet<_> = glyphs.iter()
+        .filter(|g| g.invisible_overlay)
+        .filter_map(|g| g.source.as_ref().map(Arc::as_ptr))
+        .collect();
+    if spans.is_empty() {
+        return;
+    }
+    paths.retain(|p| {
+        if p.is_fill_only || !p.source.as_ref().is_some_and(|s| spans.contains(&Arc::as_ptr(s))) {
+            return true;
+        }
+        *short_strokes = short_strokes.saturating_sub(count_glyph_sized_strokes(&p.geom));
+        false
+    });
+}
+
 struct PdfDecodeOpts<'a> {
     page_idx: usize,
     page_entity_budget: usize,
@@ -2148,6 +2185,11 @@ fn decode_single_pdf_page(
         return Err(CadError::invalid_args("Unbalanced PDF marked content in dimension separation mode".to_owned()));
     }
 
+    strip_pdfshx2_overlay_strokes(
+        &mut collector.paths,
+        &mut collector.short_strokes,
+        &collector.glyphs,
+    );
     let texts = merge_glyphs_into_texts(&collector.glyphs);
     let scale_inputs: Vec<PdfScaleText<'_>> = texts
         .iter()
@@ -3485,6 +3527,55 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), crate::CadErrorCode::UnsupportedFormat);
+    }
+
+    #[test]
+    fn pdf_ingest_searchable_overlay_preserves_unrelated_geometry() {
+        let line = begin_source("LINE", 11, 0);
+        let text = begin_source("TEXT", 12, 0);
+        let stream = format!(
+            "{line} 20 21 m 23 21 l S EMC {text} BT 3 Tr /F1 12 Tf 20 20 Td (A) Tj ET EMC"
+        );
+        for options in [PdfMaterialization::default(), source_options()] {
+            let result = import_source_page(&stream, options).unwrap();
+            assert_eq!((result.vector_entities, result.text_entities), (1, 1));
+        }
+    }
+
+    #[test]
+    fn pdf_ingest_shx_replacement_is_scoped_to_one_trusted_marked_run() {
+        let text = begin_source("TEXT", 7, 0);
+        let path = begin_source("LINE", 9, 0);
+        let stream = format!(
+            "{text} 21 21 m 22 21 l S EMC {path} 22 22 m 23 22 l S EMC \
+             {text} 20 20 m 22 24 l S q /Invisible gs BT /F1 12 Tf 20 20 Td (A) Tj ET Q EMC"
+        );
+        let mut pdf = lopdf::Document::load_mem(&build_minimal_pdf(
+            360., 180., 0, &stream, None, false,
+        )).unwrap();
+        let page = pdf.get_pages()[&1];
+        let resources = pdf.get_dictionary_mut(page).unwrap()
+            .get_mut(b"Resources").unwrap().as_dict_mut().unwrap();
+        use lopdf::dictionary;
+        resources.set("ExtGState", dictionary! { "Invisible" => dictionary! { "ca" => 0 } });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shx.pdf");
+        pdf.save(&file).unwrap();
+        let read = |options| load_single_pdf_page_for_export_with_mode(
+            &file, 1, PdfScaleMode::Paper, PdfCurveMode::Native, options,
+        ).unwrap();
+        let plain = read(PdfMaterialization::default());
+        assert_eq!((plain.vector_entities, plain.text_entities), (3, 0));
+        let trusted = read(source_options());
+        assert_eq!((trusted.vector_entities, trusted.text_entities), (2, 1));
+        let mut lines: Vec<_> = trusted.doc.entities()
+            .filter_map(|e| match e {
+                EntityType::Line(_) => cad_kernel::origin::saved(e.common()).map(|s| s.instance),
+                _ => None,
+            })
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [7, 9]);
     }
 
     #[test]
