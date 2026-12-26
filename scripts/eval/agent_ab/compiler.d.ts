@@ -432,7 +432,10 @@ declare namespace cad {
   function render(path: string, out: string, opts?: Opts): Result;
   function schema(verb?: string): Result;
   function create(spec: object, out: string, opts?: Opts): Result;
-  /** Materialize a single page of a CAD-exported vector PDF into `*Model_Space` of an `AC1027` DXF/DWG (fails closed on raster-only or high-coverage hybrid scans unless `allowPartialHybrid: true`). */
+  /** Materialize one vector PDF page into AC1027 Model space. Scans require allowPartialHybrid.
+   * For an unchanged Model export with trusted drawing units, pass the matching render result's
+   * pages[page - 1].model_mm_per_paper_mm as scale when present. This restores lengths in mm,
+   * subject to PDF precision. It cannot recover the original origin, blocks or constraints. */
   function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; allowPartialHybrid?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
   function note(path: string, out: string, notes: object[], opts?: Opts): Result;

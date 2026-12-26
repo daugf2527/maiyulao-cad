@@ -114,8 +114,26 @@ fn sheets_that_are_drawn_are_not_named() {
     let src = drawing(dir.path(), "dxf", &[]);
     let result = render(&src, &["--layout=all"]);
     assert_eq!(pages(&result), ["Model", "A", "B", "C"]);
+    for page in result["pages"].as_array().unwrap() {
+        assert_eq!(page["model_mm_per_paper_mm"].is_number(), page["layout"] == "Model");
+    }
     assert_eq!(result["skipped_layouts"], json!(["Layout1"]));
     assert_eq!(render(&src, &["--layout=A"]).get("skipped_layouts"), None);
+}
+
+#[test]
+fn model_export_scale_restores_the_drawn_length_in_mm() {
+    let dir = hermetic_tempdir();
+    let src = drawing(dir.path(), "dwg", &[]);
+    let result = render(&src, &["--layout=Model", "--bbox=-100,-100,1100,100"]);
+    let ratio = result["pages"][0]["model_mm_per_paper_mm"].as_f64().unwrap();
+    let code = format!(r#"return cad.importPdf("source.pdf","back.dwg",{{scale:{ratio}}})"#);
+    let imported = run(&["eval", "--workspace", path_str(dir.path()), "--code", &code]);
+    assert_eq!(imported["result"]["insertion_units"], 4, "{imported}");
+    let stats = run(&["measure", path_str(&dir.path().join("back.dwg"))]);
+    let mm = stats["total_linear_length"].as_f64().unwrap();
+    // Allow one 0.001 pt PDF coordinate step at each end.
+    assert!((mm - 1000.0).abs() <= 2.0 * 0.001 * 25.4 / 72.0 * ratio, "{stats}");
 }
 
 #[test]
