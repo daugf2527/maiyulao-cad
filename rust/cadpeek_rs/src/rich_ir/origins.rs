@@ -46,6 +46,7 @@ impl<T> Runs<T> {
 #[derive(Default)]
 pub(crate) struct PdfPrimitives {
     pub geometric_strokes: Vec<usize>,
+    pub arcs: Vec<(usize, cad_kernel::transform::ProjectedArc)>,
     pub(super) runs: Runs<(&'static str, u128)>,
 }
 

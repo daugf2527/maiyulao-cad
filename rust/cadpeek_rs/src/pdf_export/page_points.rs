@@ -4,7 +4,7 @@
 use super::PdfViewport;
 use krilla::geom::PathBuilder;
 
-const STEPS_PER_PT: f64 = 1000.0;
+pub(super) const STEPS_PER_PT: f64 = 1000.0;
 
 /// How to write the points of one shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3585,34 +3585,23 @@ impl<'a> RichBuildCtx<'a> {
     }
 
     fn emit_conic_entity(&mut self, ctx: &EmitCtx<'_>) {
-        let &EmitCtx {
-            e,
-            c,
-            world,
-            px_scale,
-            style_id,
-            clip_id,
-            ..
-        } = ctx;
+        let &EmitCtx { e, c, world, px_scale, style_id, clip_id, .. } = ctx;
         let lt_name = ctx.lt_name.as_str();
-        match e {
+        let Some(ex) = crate::entity_geom::conic::extract_conic(e, &world) else {
+            if !matches!(e, EntityType::Ellipse(_)) {
+                self.note_unsupported(cad_kernel::dxftype_name(e));
+            }
+            return self.skip_entity(e, "invalid_conic");
+        };
+        let (span_px, minimum) = match e {
             EntityType::Circle(ci) => {
-                let r = ci.radius.abs();
-                let r_px = r * px_scale;
+                let r_px = ci.radius.abs() * px_scale;
                 if self.pdf.is_none() && self.subpixel_cull && r_px < 0.25 {
                     return self.skip_entity(e, "subpixel");
                 }
-                let Some(ex) = crate::entity_geom::conic::extract_circle(ci, &world) else {
-                    self.note_unsupported("CIRCLE");
-                    return self.skip_entity(e, "invalid_conic");
-                };
-                let is_complex_lt = self.expand_complex_linetypes
-                    && self
-                        .complex_linetypes
-                        .get(&lt_name.to_ascii_lowercase())
-                        .map(|lt| linetype::is_complex_linetype(lt))
-                        .unwrap_or(false);
-                if ex.is_uniform_circle && !is_complex_lt {
+                let complex = self.expand_complex_linetypes
+                    && self.complex_linetypes.contains_key(&lt_name.to_ascii_lowercase());
+                if ex.is_uniform_circle && !complex {
                     self.primitives.push(RichPrimitive::Circle {
                         center: ex.arc.center.into(),
                         radius: ex.arc.u.0.hypot(ex.arc.u.1),
@@ -3621,49 +3610,35 @@ impl<'a> RichBuildCtx<'a> {
                         force_solid: false,
                         clip_id,
                     });
-                } else {
-                    let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
-                    let pts = self.curves.samples(ex.arc, steps, false);
-                    self.emit_polyline_with_linetype(
-                        pts,
-                        true,
-                        PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
-                    );
+                    return;
                 }
+                (r_px * TAU, 12)
             }
             EntityType::Arc(ar) => {
-                let Some(ex) = crate::entity_geom::conic::extract_arc(ar, &world) else {
-                    self.note_unsupported("ARC");
-                    return self.skip_entity(e, "invalid_conic");
-                };
                 let arc_px = ar.radius.abs() * ex.arc.sweep * px_scale;
                 if self.subpixel_cull && arc_px < 0.3 {
                     return self.skip_entity(e, "subpixel");
                 }
-                let steps =
-                    ((arc_px / 3.0).ceil() as usize).clamp(if ex.is_closed { 12 } else { 6 }, 72);
-                let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
-                self.emit_polyline_with_linetype(
-                    pts,
-                    ex.is_closed,
-                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
-                );
+                (arc_px, if ex.is_closed { 12 } else { 6 })
             }
-            EntityType::Ellipse(el) => {
-                let Some(ex) = crate::entity_geom::conic::extract_ellipse(el, &world) else {
-                    return self.skip_entity(e, "invalid_conic");
-                };
-                let steps =
-                    ((ex.major_radius * ex.arc.sweep * self.px_per_unit / 3.0).ceil() as usize)
-                        .clamp(12, 72);
-                let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
-                self.emit_polyline_with_linetype(
-                    pts,
-                    ex.is_closed,
-                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
-                );
+            EntityType::Ellipse(_) => (ex.major_radius * ex.arc.sweep * self.px_per_unit, 12),
+            _ => return,
+        };
+        let steps = ((span_px / 3.0).ceil() as usize).clamp(minimum, 72);
+        let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
+        let index = self.primitives.len();
+        self.emit_polyline_with_linetype(
+            pts,
+            ex.is_closed,
+            PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
+        );
+        // Complex linetypes expand into segments and text. Never replace those.
+        if let Some(pdf) = &mut self.pdf {
+            if matches!(e, EntityType::Arc(_)) && !ex.is_closed
+                && matches!(self.primitives.get(index), Some(RichPrimitive::StrokePolyline { .. }))
+            {
+                pdf.arcs.push((index, ex.arc));
             }
-            _ => {}
         }
     }
 

@@ -212,6 +212,29 @@ impl PdfViewport {
         (px.clamp(-5000.0, 15000.0) as f32, py.clamp(-5000.0, 15000.0) as f32)
     }
 
+    /// A PDF has cubic paths. Use the model arc directly at page precision,
+    /// keeping the sampled fallback for non-circular projections and clipping.
+    fn circular_path(&self, arc: crate::transform::ProjectedArc) -> Option<(krilla::geom::Path, f64)> {
+        let r = crate::scene_ir::projected_circle_radius(arc)? * self.scale;
+        let (cx, cy) = self.world_to_pt_f64(arc.center.0, arc.center.1);
+        let [l, t, right, bottom] = self.clip_rect();
+        if !(r > 0. && cx - r >= l && cy - r >= t && cx + r <= right && cy + r <= bottom) {
+            return None;
+        }
+        let (x, y) = arc.point(arc.start);
+        let (x, y) = self.world_to_pt_f64(x, y);
+        let start = (y - cy).atan2(x - cx);
+        // Page Y grows down. A reflected insertion reverses the sweep again.
+        let sweep = -arc.det().signum() * arc.sweep;
+        let curve = kurbo::Arc::new((cx, cy), (r, r), start, sweep, 0.);
+        let mut path = PathBuilder::new();
+        path.move_to(x as f32, y as f32);
+        curve.to_cubic_beziers(1. / page_points::STEPS_PER_PT, |a, b, end| {
+            path.cubic_to(a.x as f32, a.y as f32, b.x as f32, b.y as f32, end.x as f32, end.y as f32);
+        });
+        Some((path.finish()?, r * sweep.abs()))
+    }
+
     fn build_clip_path(&self, reg: &ClipRegion) -> Option<(krilla::geom::Path, FillRule)> {
         if reg.polygon_world.len() < 3 {
             return None;
@@ -1028,23 +1051,24 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         } else {
                             stroke(*width_mul)
                         };
-                        let mut path_len_world = 0.0_f64;
-                        for pair in pts.windows(2) {
-                            path_len_world += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
-                        }
-                        if *closed && pts.len() >= 2 {
-                            let a = pts[pts.len() - 1];
-                            let b = pts[0];
-                            path_len_world += (b[0] - a[0]).hypot(b[1] - a[1]);
-                        }
+                        let arc = pdf.arcs.binary_search_by_key(&index, |entry| entry.0).ok()
+                            .and_then(|i| self.vp.circular_path(pdf.arcs[i].1));
+                        let length = arc.as_ref().map_or_else(
+                            || cad_kernel::geom2d::polyline_perimeter(pts, *closed) * self.vp.scale,
+                            |(_, length)| *length,
+                        );
                         let dash = self.resolve_dash(
                             style,
                             *force_solid,
                             *explicit_dash_px,
                             w,
-                            path_len_world * self.vp.scale,
+                            length,
                         );
-                        self.emit_polyline(pts, *closed, self.pen(rgb_col, w, alpha_f, dash));
+                        if let Some((path, _)) = arc {
+                            self.stroke_path(&path, rgb_col, w, alpha_f, dash);
+                        } else {
+                            self.emit_polyline(pts, *closed, self.pen(rgb_col, w, alpha_f, dash));
+                        }
                     }
                 }
                 RichPrimitive::Circle {
@@ -2213,6 +2237,54 @@ mod tests {
     use std::fs;
     use acadrust::entities::Line;
     use acadrust::{DxfWriter, EntityType, Layer};
+
+    #[test]
+    fn model_semicircle_round_trips_as_an_arc_at_small_page_scale() {
+        use crate::pdf_curves::PdfCurveMode;
+        use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
+        use acadrust::{entities::Arc as CadArc, Vector3};
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let bounds = (0., 0., 90000., 60000.);
+        let radius = 400.;
+        let arc = CadArc::from_center_radius_angles(
+            Vector3::new(60000., 28000., 0.), radius, 0., std::f64::consts::PI,
+        );
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dxf = dir.path().join("semicircle.dxf");
+        let pdf = dir.path().join("semicircle.pdf");
+        DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+        export_pdf_impl(dxf.to_str().unwrap(), pdf.to_str().unwrap(), "Model", false,
+            "bw", Some(bounds), None, None, false).unwrap();
+        let page = PdfViewport::from_bbox(bounds, 0.);
+        let scale = page.model_mm_per_paper_mm("Model", 4).unwrap();
+        let imported = load_single_pdf_page_for_export(
+            &pdf, 1, PdfScaleMode::Fixed(scale), PdfCurveMode::Native,
+        ).unwrap();
+        let actual = imported.doc.entities().find_map(|e| match e {
+            EntityType::Arc(a) => Some(a),
+            _ => None,
+        }).expect("expected a native arc instead of six chords");
+        let step = 1. / (page.scale * page_points::STEPS_PER_PT);
+        assert!((actual.radius - radius).abs() <= step);
+        assert!(actual.start_angle.cos() > 0. && actual.end_angle.cos() < 0.);
+    }
+
+    #[test]
+    fn circular_path_rejects_shear_and_off_page_arcs() {
+        let page = PdfViewport::from_bbox((0., 0., 100., 100.), 0.);
+        let mut arc = crate::transform::ProjectedArc {
+            center: (50., 50.), u: (10., 0.), v: (0., -10.), start: 0., sweep: TAU / 2.,
+        };
+        let (_, length) = page.circular_path(arc).unwrap();
+        assert_eq!(length, 10. * page.scale * arc.sweep);
+        arc.v.0 = 1.;
+        assert!(page.circular_path(arc).is_none());
+        arc.v.0 = 0.;
+        arc.center = (500., 500.);
+        assert!(page.circular_path(arc).is_none());
+    }
 
     #[test]
     fn pdf_wide_polyline_roundtrip_keeps_the_inner_loop() {
