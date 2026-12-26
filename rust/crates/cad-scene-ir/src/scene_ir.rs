@@ -1953,6 +1953,8 @@ pub mod stitch;
 use stitch::stitch_open_segments_for_space;
 
 mod area_engine;
+mod area_scale;
+pub use area_scale::*;
 mod hidden_layers;
 mod paperspace_measure;
 pub use area_engine::*;
