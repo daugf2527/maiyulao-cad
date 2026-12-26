@@ -127,7 +127,9 @@ fn pdf_jpg_bytes_identical_across_runs() {
     }
 }
 
-const OCG_SAMPLES: [&str; 3] = [
+const OCG_SAMPLES: [&str; 5] = [
+    "architectural_example-imperial.dwg",
+    "mechanical_example-imperial.dwg",
     "canteen.dwg",
     "map-of-uae.dwg",
     "blocks_and_tables_-_metric.dwg",
@@ -289,7 +291,7 @@ fn check_page_operators(data: &[u8], rel: &str, page: u32) {
                 assert_eq!(graphics, 0, "{rel}: page {page}: unclosed q");
                 assert!(marks.is_empty(), "{rel}: page {page}: unclosed marked content");
                 assert!(layers > 0, "{rel}: page {page}: no OCG runs");
-                if rel == "canteen.dwg" {
+                if matches!(rel, "canteen.dwg" | "architectural_example-imperial.dwg" | "mechanical_example-imperial.dwg") {
                     assert!(dimensions > 0, "missing native dimension paint");
                 }
                 return;

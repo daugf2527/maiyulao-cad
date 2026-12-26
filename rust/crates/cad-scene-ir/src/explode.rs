@@ -31,8 +31,24 @@ pub fn register_acis_render_compile_hook(hook: AcisRenderCompileHook) {
     let _ = ACIS_RENDER_COMPILE_HOOK.set(hook);
 }
 
-/// Returns true if `dim_ent` is a `Dimension` whose anonymous `*D` block name is empty
-/// or missing, or the local anonymous graphics block has no members.
+/// Return an existing dimension block, except local anonymous blocks
+/// with no graphics. Visibility must never decide whether to synthesize.
+pub fn dimension_graphics_block<'a>(
+    doc: &'a CadDocument,
+    name: &str,
+) -> Option<&'a acadrust::tables::BlockRecord> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    doc.block_records.get(name).filter(|block| {
+        !block.entity_handles.is_empty() || !block.is_anonymous()
+            || block.flags.is_xref || block.flags.is_xref_overlay
+    })
+}
+
+/// A constraint without a block can still display its original label.
+/// Only ordinary dimensions are eligible for geometry synthesis.
 pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
     let EntityType::Dimension(dim) = dim_ent else {
         return false;
@@ -43,14 +59,7 @@ pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
     {
         return false;
     }
-    let bname = dim.base().block_name.trim();
-    if bname.is_empty() {
-        return true;
-    }
-    doc.block_records.get(bname).is_none_or(|block| {
-        block.is_anonymous() && block.entity_handles.is_empty()
-            && !block.flags.is_xref && !block.flags.is_xref_overlay
-    })
+    dimension_graphics_block(doc, &dim.base().block_name).is_none()
 }
 
 /// Synthesize primitive geometry (`Line`, `Solid`, `Arc`, `Text`, `MText`, etc.) for a block-less
