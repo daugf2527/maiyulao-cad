@@ -4,6 +4,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **Edit Leaders (`#620`)**: `annotate --edit` and `cad.edit` accept `delete`, `move`, `copy` and `set` for LEADER and MULTILEADER in Model and on a sheet. A move takes every stored point along, and the saved file is checked for that. `set` changes the layer, color, linetype and lineweight, and `value` the text of a MULTILEADER. Deleting a LEADER also takes its link off its text. A LEADER with a linked text cannot move or be copied. Annotative MULTILEADERs, new geometry or text for those with block content, and text that would no longer meet its leader lines are refused. That includes text with a centered corner, as `add` stored it in 12.5.0 and before.
+
 ## [12.5.0] - 2026-12-26
 
 本版整合关联编辑与 DWG/DXF 写回校验，支持移动共用边界、更新关联尺寸、拉伸矩形单边和编辑布局对象。复杂边界仍可能无法安全重接，交付前请在目标 CAD 中复开并核对填充和尺寸。
