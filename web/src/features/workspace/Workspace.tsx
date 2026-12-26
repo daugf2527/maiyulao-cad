@@ -494,9 +494,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                           preview: command.drawn,
                           color: newColor,
                           ruler: command.ruler,
-                          boxed: command.boxed,
                         }
                       : undefined,
+                    boxed: command.boxed,
                     inside: command.inside,
                     onPoint: command.point,
                   }}

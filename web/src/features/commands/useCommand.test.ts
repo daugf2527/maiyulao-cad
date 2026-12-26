@@ -152,6 +152,13 @@ test('only the second corner of a box is one, so ortho leaves it alone', () => {
   assert.equal(boxed()[1], true)
   act(() => command.start('line'))
   assert.deepEqual(boxed(), [false, false])
+  act(() => command.stop())
+  // One cell of ARRAY.
+  act(() => select([LINE]))
+  act(() => command.start('array'))
+  act(() => command.word('r'))
+  for (const count of [2, 3]) act(() => void command.word(String(count)))
+  assert.deepEqual(boxed(), [false, true])
 })
 
 test('a new text height counts for the next text, also when nothing was typed', () => {
