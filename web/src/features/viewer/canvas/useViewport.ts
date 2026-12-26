@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import type { Box, Drawing } from '../../../../shared/types'
+import { glideTo, type Glide } from './glide'
 import { boxToSheet, carryView, fitRect, zoomAt, type Sheet, type Size, type View } from './view'
 
 const padding = (screen: Size) => (screen.width < 640 ? 20 : 56)
@@ -14,7 +15,21 @@ type Seen = { sheet: Sheet; view: View }
 export function useViewport(drawing: Drawing) {
   const rootRef = useRef<HTMLDivElement>(null)
   const [screen, setScreen] = useState<Size>({ width: 0, height: 0 })
-  const [view, setView] = useState<View | null>(null)
+  /** A glide stays here after its end, until something else moves the view. */
+  const [{ view, way }, setNow] = useState<{ view: View | null; way?: Glide }>({ view: null })
+  /** Where the view is gliding to. */
+  const target = useRef<View | null>(null)
+  const frame = useRef(0)
+  const stopGlide = useCallback(() => {
+    cancelAnimationFrame(frame.current)
+    target.current = null
+  }, [])
+  useEffect(() => () => cancelAnimationFrame(frame.current), [])
+  /** At once, for the hand of the person. It also takes over from a glide. */
+  const setView = useCallback((next: SetStateAction<View | null>) => {
+    stopGlide()
+    setNow((now) => ({ view: typeof next === 'function' ? next(now.view) : next }))
+  }, [stopGlide])
   const shown = useRef<{ drawing: Drawing; fit: View } | null>(null)
 
   const fitView = useMemo<View | null>(
@@ -41,13 +56,18 @@ export function useViewport(drawing: Drawing) {
     if (!fitView) return
     const last = shown.current
     shown.current = { drawing, fit: fitView }
-    setView((v) => {
+    // On its way to another place, that place counts.
+    const to = target.current
+    stopGlide()
+    const settle = (now: View | null) => {
+      const v = to ?? now
       if (!v || !last) return fitView
       // Stay fitted when a panel or the theme changes. Another version can have another size, so that one keeps its place.
       if (v === last.fit && String(last.drawing.bbox) === String(drawing.bbox)) return fitView
       return last.drawing === drawing ? v : carryView(last.drawing, drawing, v, screen)
-    })
-  }, [fitView, drawing, screen])
+    }
+    setNow((now) => ({ view: settle(now.view) }))
+  }, [fitView, drawing, screen, stopGlide])
 
   // React listens to wheel passively, so the page would scroll or zoom too without this.
   useEffect(() => {
@@ -64,7 +84,7 @@ export function useViewport(drawing: Drawing) {
     }
     root.addEventListener('wheel', onWheel, { passive: false })
     return () => root.removeEventListener('wheel', onWheel)
-  }, [limits])
+  }, [limits, setView])
 
   // Remembers where the view came to rest, so ZOOM can go back to it.
   const seen = useRef<{ now: Seen | null; before: Seen[] }>({ now: null, before: [] })
@@ -72,29 +92,59 @@ export function useViewport(drawing: Drawing) {
   useEffect(() => {
     if (!view) return
     const timer = setTimeout(() => {
+      // The page stood still in the middle of a glide.
+      if (target.current) return
       const { now, before } = seen.current
       if (now?.view === view) return
       seen.current = { now: { sheet: { bbox, width, height }, view }, before: now ? [...before, now].slice(-MAX_VIEWS) : before }
     }, REST_MS)
     return () => clearTimeout(timer)
   }, [view, bbox, width, height])
+  /** The view, or on the way to another place that place. */
+  const heading = () => target.current ?? view
   const previous = () => {
     const { now, before } = seen.current
-    const moving = now !== null && now.view !== view
+    const moving = now !== null && now.view !== heading()
     const last = moving ? now : before.at(-1)
     if (!last) return
     const next = { sheet: drawing, view: carryView(last.sheet, drawing, last.view, screen) }
     seen.current = { now: next, before: moving ? before : before.slice(0, -1) }
-    setView(next.view)
+    glideThere(next.view)
   }
 
-  const fit = () => fitView && setView(fitView)
-  const zoomBy = (factor: number) =>
-    setView((v) => v && zoomAt(v, { x: screen.width / 2, y: screen.height / 2 }, factor, limits))
+  /** For a place that the person did not go to by hand, so they see where it is. */
+  const glideThere = (to: View) => {
+    if (!view || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setView(to)
+      return
+    }
+    cancelAnimationFrame(frame.current)
+    const next = glideTo(view, to, screen)
+    target.current = to
+    let start: number | undefined
+    const step = (time: number) => {
+      start ??= time
+      const done = time - start >= next.duration
+      setNow({ view: next.at(time - start), way: next })
+      if (done) target.current = null
+      else frame.current = requestAnimationFrame(step)
+    }
+    frame.current = requestAnimationFrame(step)
+  }
+
+  const fit = () => fitView && glideThere(fitView)
+  /** Counts from where a glide is going, so a button pressed on the way does not zoom from halfway. */
+  const zoom = (factorOf: (from: View) => number) => {
+    const from = heading()
+    if (from) setView(zoomAt(from, { x: screen.width / 2, y: screen.height / 2 }, factorOf(from), limits))
+  }
+  const zoomBy = (factor: number) => zoom(() => factor)
+  /** 1 is the whole drawing. */
+  const zoomTo = (scale: number) => fitView && zoom((from) => (fitView.k * scale) / from.k)
   const show = (box: Box, pad: number, closest: number) => {
     const rect = boxToSheet(drawing, box)
     const k = Math.min(fitRect(rect, screen, pad).k, closest)
-    setView({
+    glideThere({
       k,
       x: rect.x + rect.width / 2 - screen.width / 2 / k,
       y: rect.y + rect.height / 2 - screen.height / 2 / k,
@@ -106,5 +156,5 @@ export function useViewport(drawing: Drawing) {
   const zoomInto = (box: Box) => show(box, 0, limits[1])
   const percent = view && fitView ? Math.round((view.k / fitView.k) * 100) : 100
 
-  return { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus, zoomInto, previous }
+  return { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, zoomInto, previous }
 }
