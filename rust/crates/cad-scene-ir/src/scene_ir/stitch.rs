@@ -22,6 +22,8 @@ pub struct SpaceOpenStitchSummary {
     pub(super) approximate_layers: HashSet<String>,
     pub(super) isolated: BTreeMap<String, Vec<StitchedCycleLocal>>,
     pub(super) restitch_segs: usize,
+    pub(super) deferred: Option<Deferred>,
+    pub(super) failures: BTreeMap<String, &'static str>,
 }
 
 pub(super) enum LayerJob {
@@ -52,6 +54,35 @@ fn closed_walks(segs: &[&OpenSeg], comp: &[usize]) -> bool {
 
 type Ends = [(f64, f64); 2];
 type Jobs = Vec<(Vec<usize>, LayerJob)>;
+
+enum Prepared {
+    Lines(Jobs),
+    Layers(Deferred),
+}
+
+/// Keep the original indices and exact curve splits. Repartitioning the layer
+/// after the whole pass could change local tolerances and spline ownership.
+pub(super) struct Deferred {
+    jobs: Jobs,
+    replacements: BTreeMap<usize, Vec<OpenSeg>>,
+    previous_precision: bool,
+}
+
+impl Deferred {
+    pub(super) fn run(
+        self,
+        scene: &super::NormalizedScene,
+        segments: &[OpenSeg],
+        settings: (f64, f64, Option<f64>),
+        budget: &super::overlay_budget::LoopWorkBudget,
+    ) -> SpaceOpenStitchSummary {
+        let (scale, height, gap) = settings;
+        stitch_with_budget(
+            scene, segments, scale, height, gap, false, false, None,
+            Some(Prepared::Layers(self)), Some(budget),
+        )
+    }
+}
 
 fn components(
     ends: &impl Fn(usize) -> Ends, indices: &[usize], min_margin: f64, singles: bool,
@@ -161,7 +192,7 @@ pub(super) fn stitch_open_segments_for_space(
         per_layer,
         false,
         None,
-        jobs,
+        jobs.map(Prepared::Lines),
         loop_budget,
     )
 }
@@ -246,7 +277,7 @@ pub(super) fn stitch(
         per_layer,
         line_faces,
         skips,
-        prepared,
+        prepared.map(Prepared::Lines),
         env_budget.as_ref(),
     )
 }
@@ -261,18 +292,9 @@ fn stitch_with_budget(
     per_layer: bool,
     line_faces: bool,
     skips: Option<&Skips>,
-    prepared: Option<Jobs>,
+    prepared: Option<Prepared>,
     loop_budget: Option<&super::overlay_budget::LoopWorkBudget>,
 ) -> SpaceOpenStitchSummary {
-    if let Some(lb) = loop_budget {
-        if lb.is_exceeded() && !open_segments.is_empty() {
-            let mut summary = SpaceOpenStitchSummary::default();
-            if let Some(r) = lb.format_exceeded_reason() {
-                summary.reasons.push(r);
-            }
-            return summary;
-        }
-    }
     let finite_segs: Vec<&OpenSeg> = open_segments
         .iter()
         .filter(|s| {
@@ -283,40 +305,21 @@ fn stitch_with_budget(
                 && (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1) > 0.0
         })
         .collect();
-    let groups = spline_groups(scene, &finite_segs);
     let mut summary = SpaceOpenStitchSummary::default();
-    // An empty sampled graph does not prove disjointness or tangency.
-    // Preserve this evidence even if the solver declines the whole group.
-    summary.used_approx = !groups.is_empty();
-    if per_layer {
-        for group in &groups {
-            let mut seen = HashSet::new();
-            for &row in group {
-                let key = scene.entities[row].layer.to_ascii_lowercase();
-                if group.len() == 1 || !seen.insert(key.clone()) {
-                    summary.approximate_layers.insert(key);
-                }
+    let (prepared, replacements, previous_precision) = match prepared {
+        Some(Prepared::Layers(d)) => (Some(d.jobs), d.replacements, d.previous_precision),
+        other => {
+            let jobs = if let Some(Prepared::Lines(jobs)) = other { Some(jobs) } else { None };
+            let allow_splits = !line_faces && skips.is_none() && !gap_tol_opt.is_some_and(|g| g > 0.);
+            let (parts, precision) = prepare_splits(scene, &finite_segs, &mut summary, per_layer, allow_splits);
+            if finite_segs.len() < 3 && !summary.used_approx && jobs.is_none() {
+                summary.processed = finite_segs.len();
+                return summary;
             }
+            (jobs, parts, precision)
         }
-    }
-    if finite_segs.len() < 3 && groups.is_empty() && prepared.is_none() {
-        summary.processed = finite_segs.len();
-        return summary;
-    }
-    let margin = partition_margin(scale, med_text_h_world, gap_tol_opt);
-    // A pair of crossings can fall between adjacent samples, even in
-    // different chord components. Resolve them before partitioning.
-    let mut radial = std::collections::BTreeSet::new();
-    let mut replacements = if !line_faces && skips.is_none()
-        && !gap_tol_opt.is_some_and(|g| g > 0.) {
-        let mut parts = super::spline_nodes::line_contacts(scene, &finite_segs, &groups);
-        super::curve_nodes::recover_lenses(scene, &finite_segs, &mut parts, &mut radial);
-        parts
-    } else {
-        BTreeMap::new()
     };
-    let previous_precision = !replacements.is_empty();
-    super::radial::align(scene, &finite_segs, radial, &mut replacements);
+    let margin = partition_margin(scale, med_text_h_world, gap_tol_opt);
     let radial_keys: std::collections::BTreeSet<_> = replacements.keys()
         .filter_map(|&i| finite_segs[i].origin.map(|o| o.chord)).collect();
     let finite_segs = if replacements.is_empty() {
@@ -331,19 +334,15 @@ fn stitch_with_budget(
         }
         expanded
     };
-    let cluster_jobs = prepared.unwrap_or_else(|| plan(
+    let mut cluster_jobs = prepared.unwrap_or_else(|| plan(
         finite_segs.len(), |i| [finite_segs[i].a, finite_segs[i].b],
         |i| &finite_segs[i].layer, margin, per_layer, false,
     ));
-    struct ClusterStitchResult {
-        processed: usize,
-        gap_snapped: usize,
-        stitched: Vec<StitchedCycleLocal>,
-        reasons: Vec<String>,
-        step_trunc: bool,
-        used_approx: bool,
-        layer_job: LayerJob,
-    }
+    // The planner appends isolated jobs after all whole/reusable jobs.
+    let deferred = per_layer.then(|| {
+        let pivot = cluster_jobs.partition_point(|(_, job)| !matches!(job, LayerJob::Isolated(_)));
+        cluster_jobs.split_off(pivot)
+    }).filter(|jobs| !jobs.is_empty());
     let run_cluster = |(comp, layer_job): (Vec<usize>, LayerJob)| -> ClusterStitchResult {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -372,6 +371,7 @@ fn stitch_with_budget(
                 stitched: Vec::new(),
                 reasons: Vec::new(),
                 step_trunc: false,
+                work_exceeded: false,
                 used_approx: false,
                 layer_job,
             };
@@ -442,6 +442,7 @@ fn stitch_with_budget(
                 stitched: Vec::new(),
                 reasons: Vec::new(),
                 step_trunc: false,
+                work_exceeded: false,
                 used_approx: false,
                 layer_job,
             };
@@ -454,6 +455,7 @@ fn stitch_with_budget(
                     stitched: Vec::new(),
                     reasons: lb.format_exceeded_reason().into_iter().collect(),
                     step_trunc: false,
+                    work_exceeded: lb.is_exceeded(),
                     used_approx: false,
                     layer_job,
                 };
@@ -568,6 +570,7 @@ fn stitch_with_budget(
                         stitched: Vec::new(),
                         reasons: vec![r],
                         step_trunc: false,
+                        work_exceeded: true,
                         used_approx: false,
                         layer_job,
                     };
@@ -661,6 +664,7 @@ fn stitch_with_budget(
             stitched: stitched_local,
             reasons,
             step_trunc,
+            work_exceeded: false,
             used_approx,
             layer_job,
         }
@@ -671,15 +675,38 @@ fn stitch_with_budget(
             && cluster_jobs.len() >= 2
             && finite_segs.len() >= 256
         {
+            let request = cad_kernel::request_ctx::RequestContext::capture();
             cad_runtime::compute_pool::run_in_compute_pool(|| {
-                cluster_jobs.into_par_iter().map(run_cluster).collect()
+                cluster_jobs.into_par_iter().map(|job| request.run(|| run_cluster(job))).collect()
             })
         } else {
             cluster_jobs.into_iter().map(run_cluster).collect()
         };
 
+    summary.deferred = deferred.map(|jobs| Deferred { jobs, replacements, previous_precision });
+    collect_results(&mut summary, cluster_results);
+    summary
+}
+
+fn collect_results(
+    summary: &mut SpaceOpenStitchSummary,
+    results: Vec<ClusterStitchResult>,
+) {
     let mut seen_reasons = HashSet::new();
-    for res in cluster_results {
+    for res in results {
+        if let LayerJob::Isolated(key) = &res.layer_job {
+            let why = if res.work_exceeded {
+                Some("layer_loop_budget_exceeded")
+            } else if res.step_trunc || !res.reasons.is_empty() {
+                Some("layer_stitch_incomplete")
+            } else {
+                None
+            };
+            if let Some(reason) = why {
+                summary.failures.entry(key.clone()).or_insert(reason);
+                continue;
+            }
+        }
         for reason in res.reasons {
             if seen_reasons.insert(reason.clone()) {
                 summary.reasons.push(reason);
@@ -705,5 +732,53 @@ fn stitch_with_budget(
             summary.stitched.extend(res.stitched);
         }
     }
-    summary
+}
+
+struct ClusterStitchResult {
+    processed: usize,
+    gap_snapped: usize,
+    stitched: Vec<StitchedCycleLocal>,
+    reasons: Vec<String>,
+    step_trunc: bool,
+    work_exceeded: bool,
+    used_approx: bool,
+    layer_job: LayerJob,
+}
+
+fn prepare_splits(
+    scene: &super::NormalizedScene,
+    finite_segs: &[&OpenSeg],
+    summary: &mut SpaceOpenStitchSummary,
+    per_layer: bool,
+    allow_splits: bool,
+) -> (BTreeMap<usize, Vec<OpenSeg>>, bool) {
+    let groups = spline_groups(scene, finite_segs);
+    // An empty sampled graph does not prove disjointness or tangency.
+    // Preserve this evidence even if the solver declines the whole group.
+    summary.used_approx = !groups.is_empty();
+    if per_layer {
+        for group in &groups {
+            let mut seen = HashSet::new();
+            for &row in group {
+                let key = scene.entities[row].layer.to_ascii_lowercase();
+                if group.len() == 1 || !seen.insert(key.clone()) {
+                    summary.approximate_layers.insert(key);
+                }
+            }
+        }
+    }
+
+    // A pair of crossings can fall between adjacent samples, even in
+    // different chord components. Resolve them before partitioning.
+    let mut radial = std::collections::BTreeSet::new();
+    let mut replacements = if allow_splits {
+        let mut parts = super::spline_nodes::line_contacts(scene, finite_segs, &groups);
+        super::curve_nodes::recover_lenses(scene, finite_segs, &mut parts, &mut radial);
+        parts
+    } else {
+        BTreeMap::new()
+    };
+    let previous_precision = !replacements.is_empty();
+    super::radial::align(scene, finite_segs, radial, &mut replacements);
+    (replacements, previous_precision)
 }

@@ -3132,3 +3132,103 @@ fn planar_noding_and_containment_abort_promptly_on_cancel() {
         started2.elapsed()
     );
 }
+
+fn layer_budget_case(lines: bool) -> NormalizedScene {
+    let mut doc = CadDocument::new();
+    for (name, start) in [("B", 10.), ("A", 0.)] {
+        doc.layers.add(Layer::new(name)).unwrap();
+        let corners = [(start, 0.), (start + 10., 0.), (start + 10., 10.), (start, 10.)];
+        if lines {
+            // Adjacent squares share an edge. Each layer must be restitched
+            // separately, and neither plan is a whole-space component.
+            for i in 0..4 {
+                let (x, y) = corners[i];
+                let (u, v) = corners[(i + 1) % 4];
+                let mut line = Line::from_coords(x, y, 0., u, v, 0.);
+                line.common.layer = name.into();
+                doc.add_entity(EntityType::Line(line)).unwrap();
+            }
+        } else {
+            let mut ring = LwPolyline::new();
+            ring.common.layer = name.into();
+            for (x, y) in corners {
+                ring.vertices.push(acadrust::entities::LwVertex::from_coords(x, y));
+            }
+            ring.is_closed = true;
+            doc.add_entity(EntityType::LwPolyline(ring)).unwrap();
+        }
+    }
+    build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap()
+}
+
+#[test]
+fn layer_budget_preserves_complete_whole_and_rejects_incomplete_whole() {
+    for lines in [false, true] {
+        let scene = layer_budget_case(lines);
+        let run = |layers, limit| {
+            compute_closed_loops_with_all_opts_budgeted(
+                &scene, &[], None, None, false, false, LoopWork::Limited { layers, limit },
+            )
+        };
+        let whole = run(false, overlay_budget::DEFAULT_LOOP_WORK_BUDGET);
+        let full = run(true, overlay_budget::DEFAULT_LOOP_WORK_BUDGET);
+        let limit = whole.loop_work_used.unwrap();
+        assert_eq!(whole.total_net_area, Some(200.0));
+        assert_eq!(full.total_net_area, whole.total_net_area);
+        assert_eq!(full.by_layer_net_area["a"], 100.0);
+        assert_eq!(full.by_layer_net_area["b"], 100.0);
+        assert!(full.loop_work_used.unwrap() > limit);
+
+        let limited = run(true, limit);
+        assert_eq!(limited.total_net_area, whole.total_net_area);
+        assert_eq!(limited.total_gross_area, whole.total_gross_area);
+        assert_eq!(limited.rows.len(), whole.rows.len());
+        assert!(!limited.rows.is_empty());
+        assert!(!limited.loops_incomplete && limited.degraded);
+        assert!(limited.partial_reasons.is_empty());
+        assert_eq!(limited.degraded_reasons, ["layer_loop_budget_exceeded(2)"]);
+        for key in ["a", "b"] {
+            assert_eq!(limited.by_layer_certainty[key], AreaCertainty::Unavailable);
+            assert!(!limited.by_layer_net_area.contains_key(key));
+        }
+        let insufficient = run(true, limit - 1);
+        assert!(insufficient.total_net_area.is_none());
+        assert!(insufficient.loops_incomplete);
+        assert!(insufficient.partial_reasons.iter().any(|s| s.starts_with("loop_budget_exceeded(")));
+        assert!(!insufficient.degraded_reasons.iter().any(|s| s == "cancelled"));
+
+        // The partial result is never installed in either cache.
+        assert!(scene.cached_layer_loops.get().is_none() && scene.cached_all_loops.get().is_none());
+        assert_eq!(scene.try_closed_loops_all().unwrap().total_net_area, whole.total_net_area);
+    }
+}
+
+#[test]
+fn layer_budget_preserves_earlier_layers_in_key_order() {
+    let scene = layer_budget_case(false);
+    let run = |limit| {
+        compute_closed_loops_with_all_opts_budgeted(
+            &scene, &[], None, None, false, false, LoopWork::Limited { layers: true, limit },
+        )
+    };
+    let full = run(overlay_budget::DEFAULT_LOOP_WORK_BUDGET);
+    let partial = run(full.loop_work_used.unwrap() - 1);
+    assert_eq!(partial.total_net_area, full.total_net_area);
+    assert_eq!(partial.by_layer_net_area["a"], full.by_layer_net_area["a"]);
+    assert_eq!(partial.by_layer_certainty["b"], AreaCertainty::Unavailable);
+    assert_eq!(partial.degraded_reasons, ["layer_loop_budget_exceeded(1)"]);
+}
+
+#[test]
+fn layer_budget_request_cancellation_is_not_exhaustion() {
+    let scene = layer_budget_case(false);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancelled = cad_kernel::request_ctx::with_request(Some(flag), || {
+        compute_closed_loops_with_all_opts_budgeted(
+            &scene, &[], None, None, false, false, LoopWork::WithLayers,
+        )
+    });
+    assert!(cancelled.total_net_area.is_none());
+    assert!(cancelled.loops_incomplete);
+    assert_eq!(cancelled.degraded_reasons, ["cancelled"]);
+}

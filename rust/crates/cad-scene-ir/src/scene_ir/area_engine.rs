@@ -2378,6 +2378,8 @@ pub(super) enum LoopWork {
     Reserved { layers: bool, plan: Option<stitch::LinePlan> },
     WithLayers,
     NativePaper(Vec<usize>),
+    #[cfg(test)]
+    Limited { layers: bool, limit: u64 },
 }
 
 // Input-derived working-set estimate. Noding splits and curve refinement have
@@ -2403,6 +2405,301 @@ pub(super) fn estimate_loop_workspace<'a>(
     })
 }
 
+struct RawLoopWorld {
+    // Outer ring first, then any intrinsic holes. Only the outer ring becomes row vertices.
+    inputs: std::ops::Range<usize>,
+    origins: LoopOrigins,
+    layer: String,
+    is_mixed: bool,
+    source_layers: Vec<String>,
+    src: &'static str,
+    area_space: f64,
+    perim_space: f64,
+    stitched_center: Option<[f64; 2]>,
+    bbox_world: [f64; 4],
+}
+
+/// Own the working buffers until all spaces have had first call on the budget.
+/// The row pass takes each contour's points by move, never by clone.
+struct CompletedSpace {
+    scale: f64,
+    deferred: Option<(stitch::Deferred, Vec<OpenSeg>)>,
+    all_overlay_inputs: Vec<AreaContour>,
+    by_layer_inputs: HashMap<String, Vec<usize>>,
+    bounds: FxHashMap<usize, CurveEvidence>,
+    budget: spline_nodes::SamplingBudget,
+    raw_loops: Vec<RawLoopWorld>,
+    aliases: FxHashMap<usize, usize>,
+    net_space: f64,
+    overlay_curved: bool,
+}
+
+struct AreaReportScope<'a> {
+    scene: &'a NormalizedScene,
+    native_paper: bool,
+    include_occluded: bool,
+    med_text_h_world: f64,
+    gap_tol_opt: Option<f64>,
+    norm_bbox: Option<[f64; 4]>,
+    overlay_budget: &'a OverlayBudget,
+}
+
+fn cycle_is_curved(cycle: &StitchedCycleLocal, polygon_area: f64) -> bool {
+    cycle.used_approx || cycle.curve_segments.is_some() || cycle.exact_area.is_some_and(|area| {
+        polygon_area > 0.0 && (area - polygon_area).abs() / area.max(1e-12) > 1e-7
+    })
+}
+
+impl AreaReportScope<'_> {
+    fn cycle_bounds(&self, cycle: &StitchedCycleLocal) -> Option<[f64; 4]> {
+        if cycle.pts.len() < 3 {
+            return None;
+        }
+        let bounds = bbox_from_points(&cycle.pts)?;
+        if let Some(window) = self.norm_bbox {
+            let (ex, ey) = bbox_axis_eps(window);
+            if !bbox_contained_in_axes(bounds, window, ex, ey) {
+                return None;
+            }
+        }
+        Some(bounds)
+    }
+
+    fn record(
+        &self, evidence: &mut FxHashMap<usize, CurveEvidence>, budget: &mut spline_nodes::SamplingBudget,
+        index: usize, cycle: &StitchedCycleLocal, curved: bool,
+    ) {
+        let origins = &cycle.origins;
+        if curved && (cycle.curve_segments.is_none() || origins.edges.iter().any(|(_, edge)| {
+            self.scene.entities[edge.chord[0]].etype == "SPLINE"
+        })) {
+            let result = spline_nodes::sampled_ring_bound(self.scene, &cycle.pts, origins, budget);
+            evidence.insert(index, CurveEvidence {
+                bound: result,
+                spline_partition: origins.spline_partition,
+            });
+        }
+    }
+}
+
+impl CompletedSpace {
+    fn publish(
+        self,
+        scope: &AreaReportScope<'_>,
+        rows: &mut Vec<ClosedLoopRow>,
+        ring_buffer: &mut RingBuffer,
+        _space_idx: usize,
+    ) {
+        let Self { raw_loops, mut all_overlay_inputs, aliases, scale, .. } = self;
+        let scene = scope.scene;
+        let inv_scale = 1.0 / scale;
+        let inv_scale2 = inv_scale * inv_scale;
+        let m2_factor = scene.units.to_meters.map(|m| m * m);
+        crate::cad_trace!("area.before_rows", "rows" => raw_loops.len());
+        // Publish the same representatives as the overlay. Split contours
+        // must agree on intrinsic holes too, not just on the outer boundary.
+        let mut published: FxHashMap<(usize, usize), (usize, usize)> = FxHashMap::default();
+        for (rl_idx, mut rl) in raw_loops.into_iter().enumerate() {
+            if rl_idx.is_multiple_of(256)
+                && (scope.overlay_budget.loop_work.is_cancelled()
+                    || cad_kernel::request_ctx::request_cancelled())
+            {
+                scope.overlay_budget.loop_work.mark_cancelled();
+                break;
+            }
+            let outer = rl.inputs.start;
+            #[cfg(any(test, feature = "test-probes"))]
+            rl.origins.area_inputs.extend(rl.inputs.clone().map(|i| (_space_idx, i)));
+            let bb = rl.bbox_world;
+            let rl_diag = (bb[2] - bb[0]).hypot(bb[3] - bb[1]);
+            if !rl_diag.is_finite() || rl_diag <= 0.0 {
+                continue;
+            }
+            let rl_eps_len = local_length_tolerance(rl_diag);
+            let rl_eps_area = area_floor(&all_overlay_inputs[outer], rl_eps_len * rl_eps_len);
+            if rl.area_space <= rl_eps_area {
+                continue;
+            }
+            let identity = |i| std::iter::successors(Some(i), |i| aliases.get(i).copied()).fold(i, |_, i| i);
+            let key = (identity(outer), rl.inputs.len());
+            let prior = published.get(&key).copied().filter(|&(_, first)| {
+                (1..rl.inputs.len()).all(|j| identity(first + j) == identity(outer + j))
+            });
+            if let Some((prior, _)) = prior {
+                let kept = Arc::make_mut(&mut rows[prior].origins);
+                kept.merge_duplicate_evidence(&mut rl.origins);
+                #[cfg(any(test, feature = "test-probes"))]
+                kept.area_inputs.extend(rl.origins.area_inputs);
+                kept.duplicates.extend(rl.origins.contours);
+                kept.duplicates.extend(rl.origins.edges.iter().map(|(_, o)| o.chord[0]));
+                continue;
+            }
+            published.insert(key, (rows.len(), outer));
+            let area = rl.area_space * inv_scale2;
+            let perimeter = rl.perim_space * inv_scale;
+            let contour = &mut all_overlay_inputs[outer];
+            let support = contour_identity::support(contour.2, contour.3.as_deref());
+            rl.origins.support = support.map(Box::new);
+            let world_pts = std::mem::take(&mut contour.0);
+            let centroid = rl.stitched_center
+                .unwrap_or_else(|| ring_buffer.compute(&world_pts, [bb[0], bb[1]]));
+
+            let env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
+            let mut text_hits: Vec<usize> = scene
+                .text_rtree()
+                .locate_in_envelope_intersecting(env)
+                .filter(|hit| scope.include_occluded || !scene.entities[hit.data].occluded_by_wipeout)
+                .filter(|hit| !scope.native_paper || scene.entities[hit.data].space.eq_ignore_ascii_case(&scene.active_layout))
+                .filter_map(|cand| {
+                    let p = *cand.geom();
+                    if support.map_or_else(|| point_in_polygon(p[0], p[1], &world_pts),
+                        |arc| contour_identity::contains_point(arc, p)) {
+                        Some(cand.data)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            text_hits.sort_unstable();
+            let contained_texts: Vec<String> = text_hits
+                .into_iter()
+                .filter_map(|ti| scene.entities[ti].text.clone())
+                .collect();
+
+            rows.push(ClosedLoopRow {
+                measurement: None,
+                origins: Arc::new(rl.origins),
+                endpoint_cluster: None,
+                touching_hole_candidate: None,
+                id: 0,
+                layer: rl.layer,
+                layer_kind: if rl.is_mixed {
+                    "mixed".to_string()
+                } else {
+                    "single".to_string()
+                },
+                source_layers: rl.source_layers,
+                area,
+                area_m2: m2_factor.map(|f| area * f),
+                perimeter,
+                bbox: bb,
+                centroid,
+                vertices: world_pts,
+                contained_texts,
+                source: rl.src.to_string(),
+            });
+        }
+    }
+
+}
+
+#[derive(Default)]
+struct LayerTotals {
+    by_layer_net_area: HashMap<String, f64>,
+    approximate: HashMap<String, bool>,
+    failures: BTreeMap<String, &'static str>,
+    trace_per_layer_restitch_layers: usize,
+    trace_per_layer_restitch_segs: usize,
+    overlay_calls: usize,
+}
+
+impl LayerTotals {
+    fn accumulate(&mut self, key: String, net: f64, curved: bool) {
+        if curved {
+            self.approximate.insert(key.clone(), true);
+        }
+        if net > 0. {
+            *self.by_layer_net_area.entry(key).or_default() += net;
+        }
+    }
+
+    fn collect(&mut self, space: &mut CompletedSpace, scope: &AreaReportScope<'_>, budget: &OverlayBudget) {
+        let whole_len = space.all_overlay_inputs.len();
+        let inv_scale = 1.0 / space.scale;
+        let inv_scale2 = inv_scale * inv_scale;
+        let mut inputs = std::mem::take(&mut space.by_layer_inputs);
+        if let Some((plan, segments)) = space.deferred.take() {
+            let detail = plan.run(scope.scene, &segments,
+                (space.scale, scope.med_text_h_world, scope.gap_tol_opt), &budget.loop_work);
+            drop(segments);
+            self.trace_per_layer_restitch_layers += detail.isolated.len();
+            self.trace_per_layer_restitch_segs += detail.restitch_segs;
+            for key in detail.approximate_layers {
+                self.approximate.insert(key, true);
+            }
+            self.failures.extend(detail.failures);
+            for (key, cycles) in detail.isolated {
+                let entry = inputs.entry(key).or_default();
+                for cycle in cycles {
+                    let Some(bb) = scope.cycle_bounds(&cycle) else { continue };
+                    let polygon_area = signed_walk_area(cycle.pts.iter().map(|&[x, y]| {
+                        [x - bb[0], y - bb[1]]
+                    })).abs();
+                    let curved = cycle_is_curved(&cycle, polygon_area);
+                    let index = space.all_overlay_inputs.len();
+                    if crate::cad_trace::is_enabled() {
+                        scope.record(&mut space.bounds, &mut space.budget, index, &cycle, curved);
+                    }
+                    entry.push(index);
+                    space.all_overlay_inputs.push((
+                        cycle.pts, cycle.exact_area, None, cycle.curve_segments, curved, Default::default(),
+                    ));
+                }
+            }
+        } else if inputs.len() == 1 && inputs.values().next().is_some_and(|v| v.len() == whole_len) {
+            if let Some((key, _)) = inputs.into_iter().next() {
+                self.accumulate(key, space.net_space * inv_scale2, space.overlay_curved);
+            }
+            return;
+        }
+        // An unordered work queue would change which layer receives the last units.
+        let evidence = (!space.bounds.is_empty()).then_some(&space.bounds);
+        for (key, indices) in BTreeMap::from_iter(inputs) {
+            if self.failures.contains_key(&key) {
+                continue;
+            }
+            self.overlay_calls += 1;
+            let result = evaluate_layer(&space.all_overlay_inputs, indices, evidence, budget);
+            crate::cad_trace!("area.layer_overlay", "layer"=>key, "reason"=>result.as_ref().err(),
+                "work_used"=>budget.loop_work.work_used());
+            match result {
+                Err(reason) => { self.failures.insert(key, reason); }
+                Ok((net, curved)) => self.accumulate(key, net * inv_scale2, curved),
+            }
+        }
+        space.all_overlay_inputs.truncate(whole_len);
+    }
+}
+
+fn evaluate_layer(
+    contours: &[AreaContour],
+    indices: Vec<usize>,
+    evidence: Option<&FxHashMap<usize, CurveEvidence>>,
+    budget: &OverlayBudget,
+) -> Result<(f64, bool), &'static str> {
+    if budget.loop_work.is_cancelled() || cad_kernel::request_ctx::request_cancelled() {
+        budget.loop_work.mark_cancelled();
+        return Err("cancelled");
+    }
+    if budget.loop_work.is_exceeded() {
+        return Err("layer_loop_budget_exceeded");
+    }
+    let mut error = OverlayError::default();
+    let (net, _, _, partial, curved) = partitioned_area_indices(
+        contours, indices.into_iter(), evidence, &mut error, budget,
+        #[cfg(any(test, feature = "test-probes"))] None,
+    );
+    if budget.loop_work.is_exceeded() {
+        Err("layer_loop_budget_exceeded")
+    } else if error.unresolved_containment {
+        Err("layer_unresolved_curve_containment")
+    } else if partial {
+        Err("layer_conic_overlay_point_budget")
+    } else {
+        Ok((net, curved))
+    }
+}
+
 pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     scene: &NormalizedScene,
     layers: &[String],
@@ -2412,6 +2709,16 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     include_occluded: bool,
     work: LoopWork,
 ) -> LoopOverlaySummary {
+    #[cfg(test)]
+    let (work, overlay_budget) = match work {
+        LoopWork::Limited { layers, limit } => (
+            if layers { LoopWork::WithLayers } else { LoopWork::Whole },
+            OverlayBudget::with_work_limit(limit),
+        ),
+        work => (work, OverlayBudget::default()),
+    };
+    #[cfg(not(test))]
+    let overlay_budget = OverlayBudget::default();
     let native_paper = matches!(work, LoopWork::NativePaper(_));
     let compute_per_layer = native_paper || matches!(work, LoopWork::WithLayers | LoopWork::Reserved { layers: true, .. });
     let reserved = matches!(work, LoopWork::Reserved { .. });
@@ -2514,7 +2821,6 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     #[cfg(any(test, feature = "test-probes"))]
     let mut traces = Vec::new();
     let mut overlay_error = OverlayError::default();
-    let overlay_budget = OverlayBudget::default();
     let mut total_net_area = 0.0_f64;
     let mut total_gross_area = 0.0_f64;
     let mut total_hatch_area = 0.0_f64;
@@ -2522,24 +2828,24 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     let mut stitched_open_cycles = 0usize;
     let mut gap_snapped_count = 0usize;
     let gap_tol_applied = gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0);
-    let mut by_layer_net_area: HashMap<String, f64> = HashMap::new();
-    let mut by_layer_used_approx: HashMap<String, bool> = HashMap::new();
-    let mut incomplete_layers = HashSet::new();
-    let mut unresolved_layers = 0;
+    let mut layer_totals = LayerTotals::default();
+    let mut completed_spaces = Vec::new();
     let mut degraded_reasons = collect_scene_input_degradations(scene);
     degraded_reasons.extend(region_area::selection_reason(&omitted_regions));
     let mut any_incomplete = !degraded_reasons.is_empty();
     let mut any_area_degraded = any_incomplete;
     let mut used_curve_approx = false;
-    let mut trace_per_layer_restitch_layers = 0usize;
-    let mut trace_per_layer_restitch_segs = 0usize;
     let mut trace_overlay_calls = 0usize;
     let mut clip_area = None;
 
+    let scope = AreaReportScope {
+        scene, native_paper, include_occluded, med_text_h_world, gap_tol_opt, norm_bbox,
+        overlay_budget: &overlay_budget,
+    };
     let mut space_names: Vec<String> = by_space.keys().cloned().collect();
     space_names.sort();
 
-    for space_name in space_names {
+    for (_space_idx, space_name) in space_names.into_iter().enumerate() {
         let Some(bucket) = by_space.remove(&space_name) else {
             continue;
         };
@@ -2560,12 +2866,12 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
             prepared.take(),
             Some(&overlay_budget.loop_work),
         );
-        drop(bucket.open_segments);
+        let deferred = whole.deferred.map(|plan| (plan, bucket.open_segments));
         open_segments_processed += whole.processed;
         gap_snapped_count += whole.gap_snapped;
         used_curve_approx |= whole.used_approx;
         for key in whole.approximate_layers {
-            by_layer_used_approx.insert(key, true);
+            layer_totals.approximate.insert(key, true);
         }
         let mut reasons = whole.reasons;
         if whole.any_step_trunc {
@@ -2580,28 +2886,10 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         }
         stitched_open_cycles += whole.stitched.len();
         let stitched_world = whole.stitched;
-        let per_layer_stitched = whole.isolated;
-        let ran_per_layer_open_stitching = !per_layer_stitched.is_empty();
-        trace_per_layer_restitch_layers += per_layer_stitched.len();
-        trace_per_layer_restitch_segs += whole.restitch_segs;
-
         let mut all_overlay_inputs: Vec<AreaContour> =
             Vec::with_capacity(bucket.closed_contours.len() + stitched_world.len());
         let mut by_layer_inputs: HashMap<String, Vec<usize>> = HashMap::new();
 
-        struct RawLoopWorld {
-            // Outer ring first, then any intrinsic holes. Only the outer ring becomes row vertices.
-            inputs: std::ops::Range<usize>,
-            origins: LoopOrigins,
-            layer: String,
-            is_mixed: bool,
-            source_layers: Vec<String>,
-            src: &'static str,
-            area_space: f64,
-            perim_space: f64,
-            stitched_center: Option<[f64; 2]>,
-            bbox_world: [f64; 4],
-        }
         let mut raw_loops: Vec<RawLoopWorld> =
             Vec::with_capacity(bucket.closed_contours.len() + stitched_world.len());
 
@@ -2636,7 +2924,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
             }
             if ci.gap_bridged {
                 gap_snapped_count += 1;
-                *by_layer_used_approx
+                *layer_totals.approximate
                     .entry(ci.layer.to_ascii_lowercase())
                     .or_insert(false) = true;
             }
@@ -2647,7 +2935,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                 // Preserve outer ring AND ALL intrinsic hole rings (`shape[1..]`).
                 if ci.is_curved {
                     used_curve_approx = true;
-                    *by_layer_used_approx
+                    *layer_totals.approximate
                         .entry(ci.layer.to_ascii_lowercase())
                         .or_insert(false) = true;
                 }
@@ -2722,7 +3010,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                     .unwrap_or_else(|| polyline_perimeter(local.shifted, true));
                 if ci.approximate() {
                     used_curve_approx = true;
-                    *by_layer_used_approx
+                    *layer_totals.approximate
                         .entry(ci.layer.to_ascii_lowercase())
                         .or_insert(false) = true;
                 }
@@ -2763,17 +3051,6 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         }
 
         let mut budget = spline_nodes::SamplingBudget::new();
-        let mut record = |i, curved, segmented: bool, pts: &[[f64; 2]], origins: &LoopOrigins| {
-            if curved && (!segmented || origins.edges.iter().any(|(_, edge)| {
-                scene.entities[edge.chord[0]].etype == "SPLINE"
-            })) {
-                let result = spline_nodes::sampled_ring_bound(scene, pts, origins, &mut budget);
-                bounds.insert(i, CurveEvidence {
-                    bound: result,
-                    spline_partition: origins.spline_partition,
-                });
-            }
-        };
         for cyc in stitched_world {
             if !overlay_budget
                 .loop_work
@@ -2784,33 +3061,22 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
             {
                 break;
             }
-            let pts_world = cyc.pts;
-            let ly = cyc.layer;
-            if pts_world.len() >= 3 {
-                let Some(bb_world) = bbox_from_points(&pts_world) else {
-                    continue;
-                };
-                if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
-                    if !bbox_contained_in_axes(bb_world, nb, ex, ey) {
-                        continue;
-                    }
-                }
+            if let Some(bb_world) = scope.cycle_bounds(&cyc) {
+                let pts_world = &cyc.pts;
                 let origin = [bb_world[0], bb_world[1]];
-                let (poly_a, perim_space, center) = ring_buffer.with_ring(&pts_world, origin, |poly| {
+                let (poly_a, perim_space, center) = ring_buffer.with_ring(pts_world, origin, |poly| {
                     use geo::{Area, Euclidean, Length};
                     let area = poly.unsigned_area();
                     let perimeter = cyc.exact_perim.unwrap_or_else(|| Euclidean.length(poly.exterior()));
                     let center = RingBuffer::center(poly, pts_world.len(), area, origin);
                     (area, perimeter, center)
                 });
-                let cyc_curved = cyc.used_approx
-                    || cyc.curve_segments.is_some()
-                    || cyc
-                        .exact_area
-                        .is_some_and(|ea| poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7);
+                let cyc_curved = cycle_is_curved(&cyc, poly_a);
                 let area_space = cyc.exact_area.unwrap_or(poly_a);
                 let start = all_overlay_inputs.len();
-                record(start, cyc_curved, cyc.curve_segments.is_some(), &pts_world, &cyc.origins);
+                scope.record(&mut bounds, &mut budget, start, &cyc, cyc_curved);
+                let pts_world = cyc.pts;
+                let ly = cyc.layer;
                 all_overlay_inputs.push((
                     pts_world, cyc.exact_area, None, cyc.curve_segments, cyc_curved, Default::default(),
                 ));
@@ -2841,47 +3107,10 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         // Only the prefix belongs to the whole space. Independent layer reconstructions
         // may overlap it and must never contribute to the whole-space union or row IDs.
         let whole_len = all_overlay_inputs.len();
-        for (ly_key, ly_cycles) in per_layer_stitched {
-            let entry = by_layer_inputs.entry(ly_key).or_default();
-            for cyc in ly_cycles {
-                let pts_world = cyc.pts;
-                if pts_world.len() >= 3 {
-                    let Some(bb_world) = bbox_from_points(&pts_world) else {
-                        continue;
-                    };
-                    if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
-                        if !bbox_contained_in_axes(bb_world, nb, ex, ey) {
-                            continue;
-                        }
-                    }
-                    let poly_a = signed_walk_area(pts_world.iter().map(|&[x, y]| {
-                        [x - bb_world[0], y - bb_world[1]]
-                    })).abs();
-                    let cyc_curved = cyc.used_approx
-                        || cyc.curve_segments.is_some()
-                        || cyc.exact_area.is_some_and(|ea| {
-                            poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7
-                        });
-                    if crate::cad_trace::is_enabled() {
-                        record(all_overlay_inputs.len(), cyc_curved, cyc.curve_segments.is_some(), &pts_world, &cyc.origins);
-                    }
-                    entry.push(all_overlay_inputs.len());
-                    all_overlay_inputs.push((
-                        pts_world,
-                        cyc.exact_area,
-                        None,
-                        cyc.curve_segments,
-                        cyc_curved,
-                        Default::default(),
-                    ));
-                }
-            }
-        }
-
         crate::cad_trace!("area.before_overlay",
             "contours" => whole_len,
             "layers" => by_layer_inputs.len(),
-            "layer_only" => all_overlay_inputs.len() - whole_len,
+            "deferred_layers" => deferred.is_some(),
             "row_points" => raw_loops.iter().map(|r| all_overlay_inputs[r.inputs.start].0.len()).sum::<usize>(),
             "shared_layer_points" => by_layer_inputs.values().flatten().filter(|&&i| i < whole_len)
                 .map(|&i| all_overlay_inputs[i].0.len()).sum::<usize>(),
@@ -2935,18 +3164,6 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                 )
             };
         overlay_error.merge(space_error, inv_scale);
-        if compute_per_layer && !incomplete && !scene.model_clips.is_empty()
-            && scene.active_layout.eq_ignore_ascii_case("Model")
-        {
-            clip_area = Some(if clip_area.is_some() || scale != 1.0 {
-                Err("multiple_model_spaces")
-            } else {
-                source::clip_area(
-                    scene, &all_overlay_inputs[..whole_len],
-                    raw_loops.iter().map(|r| (r.inputs.clone(), &r.origins)), net_space, &overlay_budget,
-                )
-            });
-        }
         crate::cad_trace!("area.after_overlay", "incomplete" => incomplete);
         trace_overlay_calls += 1;
         used_curve_approx |= overlay_curved;
@@ -2959,66 +3176,6 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
             total_gross_area += world_gross;
         }
         overlay_shapes_count += shapes_cnt;
-
-        if compute_per_layer && !overlay_budget.loop_work.is_exceeded() {
-            if by_layer_inputs.len() == 1
-                && !ran_per_layer_open_stitching
-                && by_layer_inputs
-                    .values()
-                    .next()
-                    .is_some_and(|v| v.len() == whole_len)
-            {
-                if let Some((ly_key, _)) = by_layer_inputs.into_iter().next() {
-                    if overlay_curved {
-                        *by_layer_used_approx.entry(ly_key.clone()).or_insert(false) = true;
-                    }
-                    if world_net > 0.0 {
-                        *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_net;
-                    }
-                }
-            } else {
-                let mut entries: Vec<_> = by_layer_inputs.into_iter().collect();
-                entries.sort_by(|a, b| a.0.cmp(&b.0));
-                trace_overlay_calls += entries.len();
-                let evaluate = |(key, indices): (String, Vec<usize>)| {
-                    if overlay_budget.loop_work.is_exceeded()
-                        || overlay_budget.loop_work.is_cancelled()
-                        || cad_kernel::request_ctx::request_cancelled()
-                    {
-                        overlay_budget.loop_work.mark_cancelled();
-                        return (key, 0.0, true, false, false);
-                    }
-                    let mut error = OverlayError::default();
-                    let (net, _, _, partial, curved) =
-                        partitioned_area_indices(&all_overlay_inputs, indices.into_iter(), evidence,
-                            &mut error, &overlay_budget, #[cfg(any(test, feature = "test-probes"))] None);
-                    (key, net * inv_scale2, partial, curved, error.unresolved_containment)
-                };
-                let layer_nets: Vec<_> =
-                    if !overlay_budget.loop_work.is_active() && entries.len() >= 2 && whole_len >= 128 {
-                        let request = cad_kernel::request_ctx::RequestContext::capture();
-                        cad_runtime::compute_pool::run_in_compute_pool(|| {
-                            entries.into_par_iter().map(|entry| request.run(|| evaluate(entry))).collect()
-                        })
-                    } else {
-                        entries.into_iter().map(evaluate).collect()
-                    };
-                for (key, net, partial, curved, unresolved) in layer_nets {
-                    if partial {
-                        if incomplete_layers.insert(key) && unresolved {
-                            unresolved_layers += 1;
-                        }
-                        continue;
-                    }
-                    if curved {
-                        by_layer_used_approx.insert(key.clone(), true);
-                    }
-                    if net > 0.0 {
-                        *by_layer_net_area.entry(key).or_default() += net;
-                    }
-                }
-            }
-        }
 
         if incomplete {
             any_incomplete = true;
@@ -3041,101 +3198,45 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                 }.into());
             }
         }
-        all_overlay_inputs.truncate(whole_len);
-        crate::cad_trace!("area.before_rows", "rows" => raw_loops.len());
-        // Publish the same representatives as the overlay. Split contours
-        // must agree on intrinsic holes too, not just on the outer boundary.
-        let mut published: FxHashMap<(usize, usize), (usize, usize)> = FxHashMap::default();
-        for (rl_idx, mut rl) in raw_loops.into_iter().enumerate() {
-            if rl_idx.is_multiple_of(256)
-                && (overlay_budget.loop_work.is_cancelled()
-                    || cad_kernel::request_ctx::request_cancelled())
-            {
-                overlay_budget.loop_work.mark_cancelled();
-                break;
-            }
-            let outer = rl.inputs.start;
-            #[cfg(any(test, feature = "test-probes"))]
-            rl.origins.area_inputs.extend(rl.inputs.clone().map(|i| (traces.len() - 1, i)));
-            let bb = rl.bbox_world;
-            let rl_diag = (bb[2] - bb[0]).hypot(bb[3] - bb[1]);
-            if !rl_diag.is_finite() || rl_diag <= 0.0 {
-                continue;
-            }
-            let rl_eps_len = local_length_tolerance(rl_diag);
-            let rl_eps_area = area_floor(&all_overlay_inputs[outer], rl_eps_len * rl_eps_len);
-            if rl.area_space <= rl_eps_area {
-                continue;
-            }
-            let identity = |i| std::iter::successors(Some(i), |i| aliases.get(i).copied()).fold(i, |_, i| i);
-            let key = (identity(outer), rl.inputs.len());
-            let prior = published.get(&key).copied().filter(|&(_, first)| {
-                (1..rl.inputs.len()).all(|j| identity(first + j) == identity(outer + j))
-            });
-            if let Some((prior, _)) = prior {
-                let kept = Arc::make_mut(&mut rows[prior].origins);
-                kept.merge_duplicate_evidence(&mut rl.origins);
-                #[cfg(any(test, feature = "test-probes"))]
-                kept.area_inputs.extend(rl.origins.area_inputs);
-                kept.duplicates.extend(rl.origins.contours);
-                kept.duplicates.extend(rl.origins.edges.iter().map(|(_, o)| o.chord[0]));
-                continue;
-            }
-            published.insert(key, (rows.len(), outer));
-            let area = rl.area_space * inv_scale2;
-            let perimeter = rl.perim_space * inv_scale;
-            let contour = &mut all_overlay_inputs[outer];
-            let support = contour_identity::support(contour.2, contour.3.as_deref());
-            rl.origins.support = support.map(Box::new);
-            let world_pts = std::mem::take(&mut contour.0);
-            let centroid = rl.stitched_center
-                .unwrap_or_else(|| ring_buffer.compute(&world_pts, [bb[0], bb[1]]));
-
-            let env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
-            let mut text_hits: Vec<usize> = scene
-                .text_rtree()
-                .locate_in_envelope_intersecting(env)
-                .filter(|hit| include_occluded || !scene.entities[hit.data].occluded_by_wipeout)
-                .filter(|hit| !native_paper || scene.entities[hit.data].space.eq_ignore_ascii_case(&scene.active_layout))
-                .filter_map(|cand| {
-                    let p = *cand.geom();
-                    if support.map_or_else(|| point_in_polygon(p[0], p[1], &world_pts),
-                        |arc| contour_identity::contains_point(arc, p)) {
-                        Some(cand.data)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            text_hits.sort_unstable();
-            let contained_texts: Vec<String> = text_hits
-                .into_iter()
-                .filter_map(|ti| scene.entities[ti].text.clone())
-                .collect();
-
-            rows.push(ClosedLoopRow {
-                measurement: None,
-                origins: Arc::new(rl.origins),
-                endpoint_cluster: None,
-                touching_hole_candidate: None,
-                id: 0,
-                layer: rl.layer,
-                layer_kind: if rl.is_mixed {
-                    "mixed".to_string()
-                } else {
-                    "single".to_string()
-                },
-                source_layers: rl.source_layers,
-                area,
-                area_m2: m2_factor.map(|f| area * f),
-                perimeter,
-                bbox: bb,
-                centroid,
-                vertices: world_pts,
-                contained_texts,
-                source: rl.src.to_string(),
-            });
+        let space = CompletedSpace {
+            scale, deferred, all_overlay_inputs, by_layer_inputs,
+            bounds, budget, raw_loops, aliases, net_space, overlay_curved,
+        };
+        if compute_per_layer {
+            completed_spaces.push(space);
+        } else {
+            space.publish(&scope, &mut rows, &mut ring_buffer, _space_idx);
         }
+    }
+
+    // Finish every whole-space calculation before granting optional work the
+    // unspent balance. No whole-space calculation ever charges the layer budget.
+    let layer_budget = overlay_budget.for_layers();
+    if overlay_budget.loop_work.is_cancelled() || cad_kernel::request_ctx::request_cancelled() {
+        return CachedAllLoops::unavailable("cancelled".into());
+    }
+    for (_space_idx, mut space) in completed_spaces.into_iter().enumerate() {
+        if !any_area_degraded && !overlay_budget.loop_work.is_exceeded() {
+            if !scene.model_clips.is_empty() && scene.active_layout.eq_ignore_ascii_case("Model") {
+                clip_area = Some(if clip_area.is_some() || space.scale != 1.0 {
+                    Err("multiple_model_spaces")
+                } else {
+                    source::clip_area(
+                        scene, &space.all_overlay_inputs,
+                        space.raw_loops.iter().map(|r| (r.inputs.clone(), &r.origins)),
+                        space.net_space, &layer_budget,
+                    )
+                });
+            }
+            layer_totals.collect(&mut space, &scope, &layer_budget);
+        }
+        space.publish(&scope, &mut rows, &mut ring_buffer, _space_idx);
+    }
+
+    if overlay_budget.loop_work.is_cancelled() || layer_budget.loop_work.is_cancelled()
+        || cad_kernel::request_ctx::request_cancelled()
+    {
+        return CachedAllLoops::unavailable("cancelled".into());
     }
 
     rows.sort_by(|a, b| {
@@ -3148,6 +3249,11 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         row.id = i + 1;
     }
 
+    let LayerTotals {
+        mut by_layer_net_area, approximate: by_layer_used_approx, failures: incomplete_layers,
+        trace_per_layer_restitch_layers, trace_per_layer_restitch_segs, overlay_calls,
+    } = layer_totals;
+    trace_overlay_calls += overlay_calls;
     let mut partial_reasons = Vec::new();
     let loop_budget_tripped = overlay_budget.loop_work.is_exceeded();
     if let Some(lb_reason) = overlay_budget.loop_work.format_exceeded_reason() {
@@ -3212,16 +3318,14 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         (Some(total_net_area), Some(total_gross_area), None, None, certainty)
     };
     if !incomplete_layers.is_empty() && !any_area_degraded {
-        if unresolved_layers > 0 {
-            degraded_reasons.push(format!("layer_unresolved_curve_containment({unresolved_layers})"));
-        }
-        if incomplete_layers.len() > unresolved_layers {
-            degraded_reasons.push(format!("layer_conic_overlay_point_budget({})",
-                incomplete_layers.len() - unresolved_layers));
-        }
-        for layer in incomplete_layers {
+        let mut counts = std::collections::BTreeMap::new();
+        for (layer, reason) in incomplete_layers {
+            *counts.entry(reason).or_insert(0usize) += 1;
             by_layer_net_area.remove(&layer);
             by_layer_certainty.insert(layer, AreaCertainty::Unavailable);
+        }
+        for (reason, count) in counts {
+            degraded_reasons.push(format!("{reason}({count})"));
         }
     }
     degraded_reasons.extend_from_slice(&scene.projection_errors);
@@ -3248,11 +3352,16 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         "degraded" => degraded
     );
 
-    let report_budget_telemetry =
-        overlay_budget.loop_work.is_active() || overlay_budget.loop_work.is_exceeded();
-    let loop_work_used = report_budget_telemetry.then(|| overlay_budget.loop_work.work_used());
-    let loop_work_limit = overlay_budget.loop_work.work_limit();
-    let loop_elapsed_ms = overlay_budget.loop_work.virtual_elapsed_ms();
+    let work = if overlay_budget.loop_work.is_active() || overlay_budget.loop_work.is_exceeded()
+        || layer_budget.loop_work.is_exceeded()
+    {
+        &layer_budget.loop_work
+    } else {
+        &overlay_budget.loop_work
+    };
+    let loop_work_used = work.is_active().then(|| work.work_used());
+    let loop_work_limit = work.work_limit();
+    let loop_elapsed_ms = work.virtual_elapsed_ms();
 
     LoopOverlaySummary {
         overlay_error,
