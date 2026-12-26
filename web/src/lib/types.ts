@@ -96,7 +96,7 @@ export type ChangeTool =
   | 'move' | 'copy' | 'rotate' | 'scale' | 'mirror' | 'offset' | 'trim' | 'extend' | 'break' | 'join' | 'fillet' | 'chamfer' | 'array' | 'erase'
 /** These ask questions like a change, but add something new. DIMENSION is all five kinds of size in one. */
 export type AddTool =
-  | 'ellipse' | 'hatch' | 'leader' | 'dimension' | 'dimLinear' | 'dimAligned' | 'dimRadius' | 'dimDiameter' | 'dimAngular'
+  | 'ellipse' | 'hatch' | 'mtext' | 'leader' | 'dimension' | 'dimLinear' | 'dimAligned' | 'dimRadius' | 'dimDiameter' | 'dimAngular'
 export type ScriptTool = ChangeTool | AddTool
 /** The lines that a change takes away and adds, until the CLI's own picture is there. */
 export type Sketch = { gone: Edge[]; shown: Edge[] }

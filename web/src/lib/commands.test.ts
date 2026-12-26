@@ -8,6 +8,15 @@ test("knows AutoCAD's short names in any case", () => {
   assert.equal(findCommand(''), null)
 })
 
+test('each kind of text and leader has its own names', () => {
+  const ids = (...names: string[]) => [...new Set(names.map(findCommand))]
+  assert.deepEqual(ids('T', 'MT', 'MTEXT'), ['mtext'])
+  assert.deepEqual(ids('DT', 'TEXT', 'DTEXT'), ['text'])
+  // The CLI cannot change either kind of leader yet, but the text of a plain one is an object of its own that can be changed.
+  assert.deepEqual(ids('LE', 'QLEADER', 'LEAD', 'LEADER', 'MLD', 'MLEADER'), ['leader'])
+  assert.equal(suggest('ML')[0]?.id, 'leader')
+})
+
 test('no two commands share a name', () => {
   const names = COMMANDS.flatMap((command) => command.names)
   assert.equal(new Set(names).size, names.length)

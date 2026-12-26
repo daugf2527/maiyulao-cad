@@ -14,6 +14,7 @@ import { NotePins } from './notes/NotePins'
 import type { Notes } from './notes/useNotes'
 import { Measurement } from './points/Measurement'
 import { NewShapes } from './points/NewShapes'
+import { ParagraphEntry } from './points/ParagraphEntry'
 import { PointInput, type PointHandle, type PointRequest } from './points/PointInput'
 import { TextEntry, type Writing } from './points/TextEntry'
 import { ChangePreview } from './selection/ChangePreview'
@@ -216,7 +217,7 @@ export function Viewer(props: Props) {
               <NewShapes shapes={points.drawn.preview(null)} color={writing.color} dimStyles={dimStyles} place={place} />
             </svg>
           )}
-          {writing && <TextEntry {...writing} place={place} />}
+          {writing && (writing.width === undefined ? <TextEntry {...writing} place={place} /> : <ParagraphEntry {...writing} place={place} />)}
           <NotePins notes={notes.notes} place={place} onOpen={notes.show} />
         </>
       )}

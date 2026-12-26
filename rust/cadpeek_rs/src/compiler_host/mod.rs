@@ -1946,6 +1946,76 @@ return dec.code;
     }
 
     #[test]
+    fn decompiler_keeps_layer_linetypes() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_linetype_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("AXIS_DASH", [12, -6, 0, -6], { description: "Axis dash dot" });
+d.layer("AXIS", { color: 1, linetype: "AXIS_DASH" });
+d.layer("AXIS2", { color: 2, linetype: "AXIS_DASH", plot: false });
+d.layer("WALL", { color: 3 });
+d.line(0, 0, 100, 0, { layer: "AXIS" });
+d.line(0, 10, 100, 10, { layer: "WALL" });
+d.save("linetypes.dxf");
+const doc = cad.open("linetypes.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let def = r#"d.linetype("AXIS_DASH", [12, -6, 0, -6], { description: "Axis dash dot" });"#;
+        assert_eq!(code.matches(def).count(), 1, "linetype must be defined once: {code}");
+        for expected in [
+            r#"d.layer("AXIS", { color: 1, linetype: "AXIS_DASH" });"#,
+            r#"d.layer("AXIS2", { color: 2, linetype: "AXIS_DASH", plot: false });"#,
+            r#"d.layer("WALL", { color: 3 });"#,
+        ] {
+            assert!(code.contains(expected), "missing {expected}: {code}");
+        }
+        assert!(code.find(def) < code.find(r#"d.layer("AXIS""#), "linetype must come before its layer: {code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
+        let mut doc = acadrust::CadDocument::new();
+        let mut lt = acadrust::tables::LineType::new("TOO_LONG");
+        for _ in 0..13 {
+            lt.add_element(acadrust::tables::LineTypeElement { length: 1.0, complex: None });
+        }
+        doc.line_types.add(lt).expect("add linetype");
+        // Lengths that `d.linetype` rejects once written: all zero after
+        // rounding, or a total that overflows.
+        for (name, lengths) in [("TINY", vec![1e-20]), ("HUGE", vec![1e308, -1e308])] {
+            let mut lt = acadrust::tables::LineType::new(name);
+            for length in lengths {
+                lt.add_element(acadrust::tables::LineTypeElement { length, complex: None });
+            }
+            doc.line_types.add(lt).expect("add linetype");
+        }
+        let mut defs = Vec::new();
+        let mut lost = 0usize;
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "Continuous", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "TOO_LONG", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "too_long", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "MISSING", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "TINY", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "HUGE", &mut defs, &mut lost), "");
+        assert_eq!(lost, 5, "each layer that loses its linetype is counted");
+        assert!(defs.iter().all(|(_, def)| def.is_empty()));
+    }
+
+    #[test]
     fn decompile_radius_and_diameter_dimensions_round_trip_fields() {
         let rad = acadrust::entities::Dimension::Radius(
             acadrust::entities::DimensionRadius::new(
@@ -2760,6 +2830,36 @@ return dec.code;
         let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
         assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_places_mirrored_ocs_curves_in_plan_view() {
+        use acadrust::types::{Vector2, Vector3};
+        let down = Vector3::new(0.0, 0.0, -1.0);
+        let mut circle = acadrust::entities::Circle::from_coords(10.0, 0.0, 0.0, 5.0);
+        circle.normal = down;
+        let mut arc = acadrust::entities::Arc::from_coords(20.0, 0.0, 0.0, 5.0, 0.0, std::f64::consts::FRAC_PI_2);
+        arc.normal = down;
+        let mut pl = acadrust::entities::LwPolyline::from_points(vec![Vector2::new(1.0, 2.0), Vector2::new(3.0, 2.0)]);
+        pl.vertices[0].bulge = 0.5;
+        pl.normal = down;
+        let mut tilted = acadrust::entities::Circle::from_coords(0.0, 0.0, 0.0, 1.0);
+        tilted.normal = Vector3::new(1.0, 0.0, 0.0);
+        let mut code = String::new();
+        for e in [acadrust::EntityType::Circle(circle), acadrust::EntityType::Arc(arc), acadrust::EntityType::LwPolyline(pl)] {
+            assert_eq!(decompiler::emit_curve_js(&e, "d", "0", &mut code), Ok(true));
+        }
+        assert_eq!(
+            code,
+            concat!(
+                "d.circle(-10, 0, 5, { layer: \"0\" });\n",
+                "d.arc(-20, 0, 5, 90, 180, { layer: \"0\" });\n",
+                "d.polyline([[-1, 2], [-3, 2]], { layer: \"0\", closed: false, bulges: [-0.5, 0] });\n",
+            )
+        );
+        let mut skipped = String::new();
+        assert_eq!(decompiler::emit_curve_js(&acadrust::EntityType::Circle(tilted), "d", "0", &mut skipped), Err("Circle(tilted_ocs)"));
+        assert!(skipped.is_empty());
     }
 
     #[test]

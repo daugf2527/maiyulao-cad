@@ -265,7 +265,23 @@ pub(super) fn normalize_polyline(
     Some((out_pts, out_b, closed))
 }
 
-fn emit_curve_js(
+/// How a CIRCLE/ARC/LWPOLYLINE stored in its OCS maps to plan view: `Some(false)`
+/// for the usual +Z extrusion, `Some(true)` for a mirrored -Z extrusion (OCS x is
+/// WCS -x), `None` for a tilted plane that `cad.Drawing` cannot rebuild.
+pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
+    // Same 1e-12 tolerance as `Mat4::from_ocs_arbitrary_axis`, so a plane is
+    // tilted here exactly when the render path treats it as tilted.
+    use cad_kernel::transform::is_ocs_normal_standard_z;
+    if is_ocs_normal_standard_z(normal) {
+        Some(false)
+    } else if is_ocs_normal_standard_z(acadrust::types::Vector3::new(-normal.x, -normal.y, -normal.z)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+pub(super) fn emit_curve_js(
     e: &EntityType,
     target: &str,
     layer: &str,
@@ -297,8 +313,10 @@ fn emit_curve_js(
             Ok(true)
         }
         EntityType::Circle(ci) => {
+            let mirrored = ocs_mirrored(ci.normal).ok_or("Circle(tilted_ocs)")?;
+            let ocs_x = if mirrored { -ci.center.x } else { ci.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ci.center.x),
+                quantize_for_fmt(ocs_x),
                 quantize_for_fmt(ci.center.y),
                 quantize_for_fmt(ci.radius),
             ) else {
@@ -317,8 +335,10 @@ fn emit_curve_js(
             Ok(true)
         }
         EntityType::Arc(ar) => {
+            let mirrored = ocs_mirrored(ar.normal).ok_or("Arc(tilted_ocs)")?;
+            let ocs_x = if mirrored { -ar.center.x } else { ar.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ar.center.x),
+                quantize_for_fmt(ocs_x),
                 quantize_for_fmt(ar.center.y),
                 quantize_for_fmt(ar.radius),
             ) else {
@@ -327,9 +347,15 @@ fn emit_curve_js(
             if r <= 0.0 || !ar.start_angle.is_finite() || !ar.end_angle.is_finite() {
                 return Err("Arc(degenerate)");
             }
+            // Mirroring x maps an OCS angle a to 180 - a and reverses the sweep.
+            let (start, end) = if mirrored {
+                ((180.0 - ar.end_angle.to_degrees()).rem_euclid(360.0), (180.0 - ar.start_angle.to_degrees()).rem_euclid(360.0))
+            } else {
+                (ar.start_angle.to_degrees(), ar.end_angle.to_degrees())
+            };
             let (Some(sdeg), Some(edeg)) = (
-                quantize_for_fmt(ar.start_angle.to_degrees()),
-                quantize_for_fmt(ar.end_angle.to_degrees()),
+                quantize_for_fmt(start),
+                quantize_for_fmt(end),
             ) else {
                 return Err("Arc(degenerate)");
             };
@@ -348,12 +374,14 @@ fn emit_curve_js(
             Ok(true)
         }
         EntityType::LwPolyline(lp) => {
+            let mirrored = ocs_mirrored(lp.normal).ok_or("LwPolyline(tilted_ocs)")?;
+            let sign = if mirrored { -1.0 } else { 1.0 };
             let pts: Vec<[f64; 2]> = lp
                 .vertices
                 .iter()
-                .map(|v| [v.location.x, v.location.y])
+                .map(|v| [sign * v.location.x, v.location.y])
                 .collect();
-            let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
+            let bulges: Vec<f64> = lp.vertices.iter().map(|v| sign * v.bulge).collect();
             let Some((npts, nbulges, closed)) = normalize_polyline(&pts, &bulges, lp.is_closed)
             else {
                 return Err("LwPolyline(degenerate)");
@@ -716,8 +744,76 @@ pub(super) fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &st
         .collect()
 }
 
-fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, include_code: bool) -> (Vec<Value>, HashMap<String, String>) {
+/// Returns the `d.linetype(...)` call that recreates a layer's linetype, or
+/// `None` when `cad.Drawing` cannot rebuild it (shape/text elements, a name it
+/// rejects, or a pattern outside 1..12 plain lengths).
+fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
+    let lt = doc.line_types.get(name)?;
+    let name_ok = !lt.name.is_empty()
+        && lt.name.trim() == lt.name
+        && lt.name.encode_utf16().count() <= 255
+        && !lt.name.contains(is_forbidden_cad_char);
+    if !name_ok
+        || !(1..=12).contains(&lt.elements.len())
+        || lt.elements.iter().any(|e| e.complex.is_some())
+        || lt.description.chars().any(char::is_control)
+    {
+        return None;
+    }
+    // Validate the values the code will hold, the way `d.linetype` checks
+    // them on replay: at least one non-zero length and a finite total.
+    let pattern_q = lt.elements.iter().map(|e| quantize_for_fmt(e.length)).collect::<Option<Vec<f64>>>()?;
+    if !pattern_q.iter().any(|&v| v != 0.0) || !pattern_q.iter().map(|v| v.abs()).sum::<f64>().is_finite() {
+        return None;
+    }
+    let pattern: Vec<String> = pattern_q.iter().map(|&v| fmt_num(v)).collect();
+    let desc = if lt.description.is_empty() {
+        String::new()
+    } else {
+        format!(", {{ description: {} }}", js_str(&lt.description))
+    };
+    Some(format!("d.linetype({}, [{}]{desc});", js_str(&lt.name), pattern.join(", ")))
+}
+
+/// Layer linetype option for `d.layer(...)`. Continuous (the default) needs no
+/// option; a custom linetype is defined once in `defs`. A linetype that cannot
+/// be rebuilt is left out and counted in `lost`.
+pub(super) fn layer_linetype_opt(doc: &CadDocument, name: &str, defs: &mut Vec<(String, String)>, lost: &mut usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || ["continuous", "bylayer", "byblock"].iter().any(|s| trimmed.eq_ignore_ascii_case(s)) {
+        return String::new();
+    }
+    let key = trimmed.to_ascii_uppercase();
+    if let Some((_, def)) = defs.iter().find(|(k, _)| *k == key) {
+        return if def.is_empty() { lost_linetype(lost) } else { linetype_ref(doc, trimmed) };
+    }
+    match linetype_def_js(doc, trimmed) {
+        Some(def) => {
+            defs.push((key, def));
+            linetype_ref(doc, trimmed)
+        }
+        None => {
+            defs.push((key, String::new()));
+            lost_linetype(lost)
+        }
+    }
+}
+
+fn linetype_ref(doc: &CadDocument, name: &str) -> String {
+    let stored = doc.line_types.get(name).map_or(name, |lt| lt.name.as_str());
+    format!(", linetype: {}", js_str(stored))
+}
+
+fn lost_linetype(lost: &mut usize) -> String {
+    *lost += 1;
+    String::new()
+}
+
+fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, include_code: bool) -> (Vec<Value>, HashMap<String, String>, usize) {
     let mut layers_json = Vec::new();
+    let mut linetype_defs: Vec<(String, String)> = Vec::new();
+    let mut layer_code = String::new();
+    let mut lost_linetypes = 0usize;
     let mut layer_map: HashMap<String, String> = HashMap::new();
     let mut used_lower: HashSet<String> = HashSet::new();
     used_lower.insert("0".to_owned());
@@ -763,11 +859,17 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
                 acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
                 _ => String::new(),
             };
+            let linetype = layer_linetype_opt(doc, &ly.line_type, &mut linetype_defs, &mut lost_linetypes);
             let plot = if ly.is_plottable { "" } else { ", plot: false" };
-            let _ = writeln!(code, "d.layer({}, {{ color: {color}{weight}{plot} }});", js_str(&safe));
+            let _ = writeln!(layer_code, "d.layer({}, {{ color: {color}{weight}{linetype}{plot} }});", js_str(&safe));
         }
     }
-    (layers_json, layer_map)
+    // Linetypes must exist before the layers that use them.
+    for (_, def) in linetype_defs.iter().filter(|(_, def)| !def.is_empty()) {
+        let _ = writeln!(code, "{def}");
+    }
+    code.push_str(&layer_code);
+    (layers_json, layer_map, lost_linetypes)
 }
 
 fn emit_referenced_blocks(
@@ -804,10 +906,20 @@ fn emit_referenced_blocks(
         for &h in &br.entity_handles {
             let Some(ent) = doc.get_entity(h) else { continue };
             let layer = ctx.safe_layer(&ent.common().layer);
-            let emitted = emit_curve_js(ent, "b", &layer, &mut body).unwrap_or(false)
-                || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
+            // Keep a specific reason (e.g. "Circle(tilted_ocs)") when a member
+            // is refused, so loss_report says why it was dropped.
+            let mut refused: Option<&'static str> = None;
+            let emitted = match emit_curve_js(ent, "b", &layer, &mut body) {
+                Ok(done) => done,
+                Err(reason) => {
+                    refused = Some(reason);
+                    false
+                }
+            } || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
             if emitted {
                 count += 1;
+            } else if let Some(reason) = refused {
+                ctx.skip(reason);
             } else {
                 // Referenced blocks are decompiled separately from top-level entities.
                 // Keep unsupported members visible in loss_report instead of silently dropping them.
@@ -1230,7 +1342,7 @@ pub(super) fn decompile_document_with_opts(
     if opts.include_code {
         let _ = writeln!(code, "const d = new cad.Drawing({{ units: {} }});", js_str(&code_units));
     }
-    let (layers_json, layer_map) = emit_layers(doc, scene, &mut code, opts.include_code);
+    let (layers_json, layer_map, lost_linetypes) = emit_layers(doc, scene, &mut code, opts.include_code);
     let visible_entities: Vec<&EntityType> = collect_layout_entities(doc, &scene.active_layout)
         .into_iter()
         .filter(|e| {
@@ -1247,6 +1359,9 @@ pub(super) fn decompile_document_with_opts(
         skipped_count: 0,
         emitted_count: 0,
     };
+    for _ in 0..lost_linetypes {
+        ctx.skip("LAYER_LINETYPE");
+    }
     let blocks_json = emit_referenced_blocks(
         doc,
         &visible_entities,

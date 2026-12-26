@@ -1,4 +1,4 @@
-import { MAX_CELLS, MAX_TEXT, type Vec } from '../../shared/types.ts'
+import { MAX_CELLS, MAX_LONG_TEXT, MAX_TEXT, type Vec } from '../../shared/types.ts'
 
 /** What a request claims to be, before it is checked. */
 export type Raw = Record<string, unknown>
@@ -12,5 +12,8 @@ export const isHandle = (value: unknown): value is string => typeof value === 's
 export const isCount = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 1 && Number(value) <= MAX_CELLS
 /** One line of text, which may be empty. The CLI takes no tabs and no new lines in it (`check_text` in properties.rs). */
 export const isLine = (value: unknown): value is string => typeof value === 'string' && value.length <= MAX_TEXT && !/\p{Cc}/u.test(value)
+/** A text with several lines (`encode_mtext_content` in entities.rs). */
+export const isLongText = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim() !== '' && value.length <= MAX_LONG_TEXT && !/[^\P{Cc}\n]/u.test(value)
 export const isOneOf = <T extends string>(value: unknown, choices: readonly T[]): value is T => choices.some((choice) => choice === value)
 export const isList = <T>(value: unknown, fits: (item: unknown) => item is T): value is T[] => Array.isArray(value) && value.every(fits)

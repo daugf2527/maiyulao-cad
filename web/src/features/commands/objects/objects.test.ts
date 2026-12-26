@@ -82,3 +82,16 @@ test('HATCH takes another pattern, scale and angle, and a solid fill has neither
   assert.deepEqual(some(only('hatch', ['P', 'SOLID', [210, 50]]), 'pattern', 'pattern_scale', 'pattern_angle'), { pattern: 'SOLID' })
   assert.deepEqual(command('hatch', ['P', 'SOLID']).question?.options, ['pattern'])
 })
+
+test('MTEXT is one object with all its lines, as wide as its box', () => {
+  const text = { type: 'mtext', at: [0, 50], value: 'one\n二\n\n{b} \\', width: 100 }
+  // The corners may come in any order.
+  assert.deepEqual(some(only('mtext', [[0, 50], [100, 0], { text: text.value }]), 'type', 'at', 'value', 'width'), text)
+  assert.deepEqual(some(only('mtext', [[100, 0], [0, 50], { text: text.value }]), 'type', 'at', 'value', 'width'), text)
+  assert.deepEqual(some(only('mtext', [[0, 0], 'H', 7, [100, 50], { text: 'x' }]), 'height', 'width'), { height: 7, width: 100 })
+  assert.equal(command('mtext', [[0, 0], 'H', 7, [100, 50], { text: 'x' }]).settings.textHeight, 7)
+  assert.equal(command('mtext', [[0, 0], [100, 50], { text: ' \n ' }]).ending, null)
+  assert.equal(command('mtext', [[0, 0], 'H', 7, [100, 50], { text: '' }]).settings.textHeight, 7)
+  // Only the corner is one of a box. A height is a distance.
+  assert.deepEqual([[[0, 0]], [[0, 0], 'H'], [[0, 0], 'H', [5, 5]]].map((answers) => command('mtext', answers as Parameters<typeof command>[1]).question?.box), [true, undefined, undefined])
+})
