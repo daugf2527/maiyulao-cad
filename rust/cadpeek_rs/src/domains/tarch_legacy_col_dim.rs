@@ -23,6 +23,7 @@
 //!   - Run: 6 strict `BD`s `(x, y, z, dir_rad, paper_offset, f5)`, `u8 count ∈ 1..=128`,
 //!     `count` strict `BD` segment lengths `∈ [0, 1e6]`.
 
+use crate::domains::tarch::empty_tarch_entity;
 use crate::domains::tarch_binary::{
     tessellate_outline, TchBitReader, TchOutline, TchOutlineVertex,
 };
@@ -32,7 +33,6 @@ use crate::domains::tarch_legacy_mleader::{
 };
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
-use std::collections::BTreeMap;
 
 const LEGACY_TAG_T4: u64 = 0x04;
 const LEGACY_TAG_T5: u64 = 0x02;
@@ -82,43 +82,6 @@ pub struct TchLegacyDimension {
     pub paper_offset: f64,
     pub object_scale: f64,
     pub measurements: Vec<f64>,
-}
-
-fn empty_decoded(
-    dxf_name: &str,
-    kind: TarchEntityKind,
-    decoded_from: &'static str,
-) -> TarchDecodedEntity {
-    TarchDecodedEntity {
-        handle: String::new(),
-        dxf_class: dxf_name.to_string(),
-        kind,
-        layer: String::new(),
-        has_proxy_graphics: false,
-        decoded_from,
-        experimental_heuristic: false,
-        start: None,
-        end: None,
-        center: None,
-        width: None,
-        height: None,
-        thickness: None,
-        rotation_deg: None,
-        label: None,
-        properties: BTreeMap::new(),
-        text_items: Vec::new(),
-        points: Vec::new(),
-        direction_rad: None,
-        dimline_offset: None,
-        measurements: Vec::new(),
-        measurement_labels: Vec::new(),
-        object_scale: None,
-        object_scale_source: None,
-        dimline_offset_unavailable_reason: None,
-        detail_polylines: Vec::new(),
-        extra_texts: Vec::new(),
-        dimension_run_unavailable_reason: None,
-    }
 }
 
 fn read_column_polygon(raw: &[u8], base: i64, y_off: i64) -> Option<TchLegacyColumn> {
@@ -239,7 +202,7 @@ fn column_to_decoded(
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Column, source);
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Column, source);
     dec.center = Some([0.5 * (min_x + max_x), 0.5 * (min_y + max_y)]);
     dec.width = Some(max_x - min_x);
     dec.thickness = Some(max_y - min_y);
@@ -458,7 +421,7 @@ pub fn decode_legacy_col_or_dim(
     if !dimline_offset.is_finite() {
         return None;
     }
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Dimension, source);
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Dimension, source);
     dec.start = Some(dim.anchor);
     dec.center = Some(dim.anchor);
     dec.direction_rad = Some(dim.direction_rad);
@@ -472,69 +435,7 @@ pub fn decode_legacy_col_or_dim(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct BitWriter {
-        bits: Vec<u8>,
-    }
-
-    impl BitWriter {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-        fn push_bits(&mut self, value: u64, count: usize) {
-            for i in (0..count).rev() {
-                self.bits.push(((value >> i) & 1) as u8);
-            }
-        }
-        fn push_zeros(&mut self, count: usize) {
-            self.bits.resize(self.bits.len() + count, 0);
-        }
-        fn push_u8(&mut self, b: u8) {
-            self.push_bits(b as u64, 8);
-        }
-        fn push_raw_double(&mut self, v: f64) {
-            for b in v.to_le_bytes() {
-                self.push_u8(b);
-            }
-        }
-        fn push_bit_double(&mut self, v: f64) {
-            if v == 0.0 {
-                self.push_bits(2, 2);
-            } else if v == 1.0 {
-                self.push_bits(1, 2);
-            } else {
-                self.push_bits(0, 2);
-                self.push_raw_double(v);
-            }
-        }
-        fn push_bit_short(&mut self, v: u16) {
-            if v == 0 {
-                self.push_bits(2, 2);
-            } else if v <= 255 {
-                self.push_bits(1, 2);
-                self.push_u8(v as u8);
-            } else {
-                self.push_bits(0, 2);
-                self.push_u8((v & 0xff) as u8);
-                self.push_u8((v >> 8) as u8);
-            }
-        }
-        fn push_tv(&mut self, bytes: &[u8]) {
-            self.push_bit_short(bytes.len() as u16);
-            for &b in bytes {
-                self.push_u8(b);
-            }
-        }
-        fn into_bytes(self) -> Vec<u8> {
-            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
-            for (i, bit) in self.bits.iter().enumerate() {
-                if *bit != 0 {
-                    out[i >> 3] |= 1 << (7 - (i & 7));
-                }
-            }
-            out
-        }
-    }
+    use crate::domains::tarch_test::BitWriter;
 
     fn write_col_poly(w: &mut BitWriter, base: i64, y_off: i64, verts: &[(f64, f64, f64)], h: f64) {
         let target = (base + y_off + 64) as usize;
@@ -585,9 +486,7 @@ mod tests {
         w.push_bit_double(100.0);
         w.push_zeros(6);
         w.push_bits(0x3000, 16);
-        w.push_bits(b6, 6);
-        w.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
-        w.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
+        w.push_empty_tdb(b6);
         w.push_bits(subtype, 6);
         let base = w.bits.len() as i64;
         write_col_poly(&mut w, base, COL_TAG06_Y_OFF, verts, 3000.0);
@@ -610,9 +509,7 @@ mod tests {
             }
             _ => {
                 w.push_zeros((ps + DIM_T8_SLOT_OFFSET - w.bits.len() as i64) as usize);
-                w.push_bits(0x02, 6);
-                w.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
-                w.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
+                w.push_empty_tdb(0x02);
                 match sub.unwrap_or(0) {
                     0 => w.push_bits(0, 6),
                     v => w.push_u8(v),

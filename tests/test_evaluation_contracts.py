@@ -1,7 +1,6 @@
 """Negative controls for the verification harness, independent of the CAD core."""
 import copy
 import json
-from pathlib import Path
 import sys
 
 import pytest

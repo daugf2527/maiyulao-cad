@@ -28,6 +28,7 @@ mod properties;
 mod relink;
 mod schema;
 pub(crate) mod session;
+mod settings;
 mod snap;
 mod suggestions;
 mod transaction;

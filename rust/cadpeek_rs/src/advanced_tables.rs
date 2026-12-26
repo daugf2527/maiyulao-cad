@@ -1154,16 +1154,7 @@ fn extract_spreadsheets_with_merges_from_bytes_with_ctx(
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Vec<ExtractedSheet> {
     if data.starts_with(&ZIP_LOCAL_SIG) {
-        let mut sheets: Vec<ExtractedSheet> = parse_xlsx_sheets_with_merges(data)
-            .into_iter()
-            .map(|(sheet_name, grid, merges, truncated)| ExtractedSheet {
-                kind: "xlsx".to_string(),
-                sheet_name,
-                grid,
-                merges,
-                truncated,
-            })
-            .collect();
+        let mut sheets = parse_xlsx_sheets_with_merges(data);
         if sheets.is_empty() {
             for (name, grid) in parse_docx_zip(data) {
                 sheets.push(ExtractedSheet {
@@ -1200,17 +1191,10 @@ pub fn extract_spreadsheets_from_bytes(
 
 /// Parse the first non-empty worksheet in an in-memory `.xlsx` ZIP payload into `(sheet_name, grid)`.
 pub fn parse_xlsx_bytes(zip_bytes: &[u8]) -> Option<(Option<String>, Vec<Vec<String>>)> {
-    parse_xlsx_sheets(zip_bytes)
-        .into_iter()
-        .next()
-        .map(|(name, grid, _)| (name, grid))
-}
-
-fn parse_xlsx_sheets(zip_bytes: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>, bool)> {
     parse_xlsx_sheets_with_merges(zip_bytes)
         .into_iter()
-        .map(|(n, g, _, t)| (n, g, t))
-        .collect()
+        .next()
+        .map(|s| (s.sheet_name, s.grid))
 }
 
 fn format_excel_datetime(dt: &calamine::ExcelDateTime) -> String {
@@ -1455,143 +1439,101 @@ fn normalize_minimal_ooxml_zip(zip_bytes: &[u8], pf: &ZipPreflight) -> Option<Ve
     Some(out_buf.into_inner())
 }
 
+#[derive(Default)]
+struct WorksheetCells {
+    values: Vec<(usize, usize, String)>,
+    truncated: bool,
+}
+
+fn scan_worksheet<'a, E>(
+    mut next: impl FnMut() -> Result<Option<calamine::Cell<DataRef<'a>>>, E>,
+) -> WorksheetCells {
+    let mut cells = WorksheetCells::default();
+    let mut scanned = 0;
+    while let Ok(Some(cell)) = next() {
+        scanned += 1;
+        let (row, col) = cell.get_position();
+        let (row, col) = (row as usize, col as usize);
+        if scanned > MAX_CALAMINE_CELLS_SCANNED || row >= MAX_XLSX_ROWS {
+            cells.truncated = true;
+            break;
+        }
+        if col >= MAX_XLSX_COLS {
+            cells.truncated = true;
+            continue;
+        }
+        let text = format_calamine_dataref(cell.get_value());
+        if !text.is_empty() {
+            cells.values.push((row, col, text));
+        }
+    }
+    cells
+}
+
+fn read_ooxml_sheets(
+    sheets: Vec<calamine::Sheet>,
+    active_tab: Option<usize>,
+    mut read: impl FnMut(&str) -> Option<WorksheetCellsAndMerges>,
+) -> Vec<ExtractedSheet> {
+    let mut parsed = Vec::new();
+    for (idx, sheet) in sheets.into_iter().enumerate() {
+        let Some((cells, raw_merges)) = read(&sheet.name) else {
+            continue;
+        };
+        let (grid, merges, grid_trunc) = build_bounded_grid_with_merges(cells.values, &raw_merges);
+        if grid.is_empty() {
+            continue;
+        }
+        let hidden = sheet.visible != SheetVisible::Visible;
+        let active = active_tab == Some(idx) && !hidden;
+        let result = ExtractedSheet {
+            kind: "xlsx".to_string(),
+            sheet_name: Some(sheet.name),
+            grid,
+            merges,
+            truncated: cells.truncated || grid_trunc,
+        };
+        parsed.push(((!active, hidden, idx), result));
+    }
+    parsed.sort_by_key(|(order, _)| *order);
+    parsed.into_iter().map(|(_, sheet)| sheet).collect()
+}
+
+type WorksheetCellsAndMerges = (WorksheetCells, Vec<[usize; 4]>);
+
 fn parse_xlsx_workbook_with_calamine(
     zip_bytes: &[u8],
     active_tab: usize,
-) -> Option<Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)>> {
+) -> Option<Vec<ExtractedSheet>> {
     let mut wb: Xlsx<_> = Xlsx::new(Cursor::new(zip_bytes)).ok()?;
-    let sheets_meta: Vec<(String, bool)> = wb
-        .sheets_metadata()
-        .iter()
-        .map(|s| (s.name.clone(), !matches!(s.visible, SheetVisible::Visible)))
-        .collect();
-
-    let mut parsed: Vec<(usize, bool, bool, Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> =
-        Vec::new();
-
-    for (idx, (sheet_name, is_hidden)) in sheets_meta.into_iter().enumerate() {
-        let mut cells: Vec<(usize, usize, String)> = Vec::new();
-        let mut truncated = false;
-        {
-            let Ok(mut reader) = wb.worksheet_cells_reader(&sheet_name) else {
-                continue;
-            };
-            let mut scanned = 0usize;
-            while let Ok(Some(cell)) = reader.next_cell() {
-                scanned += 1;
-                if scanned > MAX_CALAMINE_CELLS_SCANNED {
-                    truncated = true;
-                    break;
-                }
-                let (r, c) = cell.get_position();
-                let ru = r as usize;
-                let cu = c as usize;
-                if ru >= MAX_XLSX_ROWS {
-                    truncated = true;
-                    break;
-                }
-                if cu >= MAX_XLSX_COLS {
-                    truncated = true;
-                    continue;
-                }
-                let txt = format_calamine_dataref(cell.get_value());
-                if !txt.is_empty() {
-                    cells.push((ru, cu, txt));
-                }
-            }
+    let sheets = wb.sheets_metadata().to_vec();
+    Some(read_ooxml_sheets(sheets, Some(active_tab), |name| {
+        let cells = {
+            let mut reader = wb.worksheet_cells_reader(name).ok()?;
+            scan_worksheet(|| reader.next_cell())
+        };
+        if cells.values.is_empty() {
+            return None;
         }
-        if cells.is_empty() {
-            continue;
-        }
-        let raw_merges = wb
-            .merge_cells_by_sheet_name(&sheet_name)
-            .map(|d| dims_to_merges(&d))
-            .unwrap_or_default();
-        let (grid, merges, grid_trunc) = build_bounded_grid_with_merges(cells, &raw_merges);
-        if !grid.is_empty() {
-            let is_active = idx == active_tab && !is_hidden;
-            parsed.push((
-                idx,
-                is_active,
-                is_hidden,
-                Some(sheet_name),
-                grid,
-                merges,
-                truncated || grid_trunc,
-            ));
-        }
-    }
-
-    parsed.sort_by_key(|(idx, is_active, is_hidden, _, _, _, _)| (!*is_active, *is_hidden, *idx));
-    Some(
-        parsed
-            .into_iter()
-            .map(|(_, _, _, name, grid, merges, trunc)| (name, grid, merges, trunc))
-            .collect(),
-    )
+        let merges = wb.merge_cells_by_sheet_name(name).map(|d| dims_to_merges(&d));
+        Some((cells, merges.unwrap_or_default()))
+    }))
 }
 
-fn parse_xlsb_workbook_with_calamine(
-    zip_bytes: &[u8],
-) -> Option<Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)>> {
+fn parse_xlsb_workbook_with_calamine(zip_bytes: &[u8]) -> Option<Vec<ExtractedSheet>> {
     let mut wb: Xlsb<_> = Xlsb::new(Cursor::new(zip_bytes)).ok()?;
-    let sheets_meta: Vec<(String, bool)> = wb
-        .sheets_metadata()
-        .iter()
-        .map(|s| (s.name.clone(), !matches!(s.visible, SheetVisible::Visible)))
-        .collect();
-    let mut parsed: Vec<(usize, bool, Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> =
-        Vec::new();
-    for (idx, (sheet_name, is_hidden)) in sheets_meta.into_iter().enumerate() {
-        let mut cells: Vec<(usize, usize, String)> = Vec::new();
-        let mut truncated = false;
-        {
-            let Ok(mut reader) = wb.worksheet_cells_reader(&sheet_name) else {
-                continue;
-            };
-            let mut scanned = 0usize;
-            while let Ok(Some(cell)) = reader.next_cell() {
-                scanned += 1;
-                if scanned > MAX_CALAMINE_CELLS_SCANNED {
-                    truncated = true;
-                    break;
-                }
-                let (r, c) = cell.get_position();
-                let ru = r as usize;
-                let cu = c as usize;
-                if ru >= MAX_XLSX_ROWS {
-                    truncated = true;
-                    break;
-                }
-                if cu >= MAX_XLSX_COLS {
-                    truncated = true;
-                    continue;
-                }
-                let txt = format_calamine_dataref(cell.get_value());
-                if !txt.is_empty() {
-                    cells.push((ru, cu, txt));
-                }
-            }
+    let sheets = wb.sheets_metadata().to_vec();
+    Some(read_ooxml_sheets(sheets, None, |name| {
+        let cells = {
+            let mut reader = wb.worksheet_cells_reader(name).ok()?;
+            scan_worksheet(|| reader.next_cell())
+        };
+        if cells.values.is_empty() {
+            return None;
         }
-        if cells.is_empty() {
-            continue;
-        }
-        let raw_merges = wb
-            .merge_cells_by_sheet_name(&sheet_name)
-            .map(|d| dims_to_merges(&d))
-            .unwrap_or_default();
-        let (grid, merges, grid_trunc) = build_bounded_grid_with_merges(cells, &raw_merges);
-        if !grid.is_empty() {
-            parsed.push((idx, is_hidden, Some(sheet_name), grid, merges, truncated || grid_trunc));
-        }
-    }
-    parsed.sort_by_key(|(idx, is_hidden, _, _, _, _)| (*is_hidden, *idx));
-    Some(
-        parsed
-            .into_iter()
-            .map(|(_, _, name, grid, merges, trunc)| (name, grid, merges, trunc))
-            .collect(),
-    )
+        let merges = wb.merge_cells_by_sheet_name(name).map(|d| dims_to_merges(&d));
+        Some((cells, merges.unwrap_or_default()))
+    }))
 }
 
 /// Workaround for `calamine #862/#865`: strip XML namespace prefixes (e.g. `<ns0:Relationship>`)
@@ -1668,9 +1610,7 @@ fn strip_xlsb_rels_namespace_prefix(zip_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_buf.into_inner())
 }
 
-fn parse_xlsx_sheets_with_merges(
-    zip_bytes: &[u8],
-) -> Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> {
+fn parse_xlsx_sheets_with_merges(zip_bytes: &[u8]) -> Vec<ExtractedSheet> {
     let Some(pf) = preflight_ooxml_zip(zip_bytes) else {
         return Vec::new();
     };
@@ -1930,16 +1870,7 @@ fn parse_cfb_excel_sheets_with_merges_with_ctx(
         if pkg.starts_with(&ZIP_LOCAL_SIG) {
             let sheets = parse_xlsx_sheets_with_merges(pkg);
             if !sheets.is_empty() {
-                return sheets
-                    .into_iter()
-                    .map(|(sheet, grid, merges, trunc)| ExtractedSheet {
-                        kind: "xlsx".to_string(),
-                        sheet_name: sheet,
-                        grid,
-                        merges,
-                        truncated: trunc,
-                    })
-                    .collect();
+                return sheets;
             }
             let docx_tables = parse_docx_zip(pkg);
             if !docx_tables.is_empty() {
@@ -3123,6 +3054,45 @@ mod tests {
     }
 
     #[test]
+    fn worksheet_limits_skip_columns_but_stop_at_row_boundary() {
+        let mut input = [(0, MAX_XLSX_COLS), (1, 0), (MAX_XLSX_ROWS, 0), (2, 0)]
+            .into_iter()
+            .map(|(r, c)| calamine::Cell::new((r as u32, c as u32), DataRef::Int(7)));
+        let cells = scan_worksheet(|| Ok::<_, ()>(input.next()));
+        assert!(cells.truncated);
+        assert_eq!(cells.values, vec![(1, 0, "7".to_string())]);
+        assert_eq!(input.count(), 1);
+    }
+
+    #[test]
+    fn only_a_visible_active_sheet_moves_ahead_of_visible_siblings() {
+        let order = |active| {
+            let sheets = [SheetVisible::Hidden, SheetVisible::Visible, SheetVisible::Visible]
+                .into_iter()
+                .enumerate()
+                .map(|(i, visible)| calamine::Sheet {
+                    name: i.to_string(),
+                    typ: calamine::SheetType::WorkSheet,
+                    visible,
+                })
+                .collect();
+            read_ooxml_sheets(sheets, active, |name| {
+                let cells = WorksheetCells {
+                    values: vec![(0, 0, name.to_owned())],
+                    truncated: false,
+                };
+                Some((cells, Vec::new()))
+            })
+            .into_iter()
+            .map(|sheet| sheet.sheet_name.unwrap())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(order(None), ["1", "2", "0"]);
+        assert_eq!(order(Some(0)), ["1", "2", "0"]);
+        assert_eq!(order(Some(2)), ["2", "1", "0"]);
+    }
+
+    #[test]
     fn test_ole_xlsx_workbook_rels_reordered_sheets_not_swapped() {
         let wb_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
@@ -3472,8 +3442,8 @@ mod tests {
         let xlsx = build_zip(&[("xl/worksheets/sheet1.xml", ws_xml.as_bytes())]);
         let parsed = parse_xlsx_sheets_with_merges(&xlsx);
         assert_eq!(parsed.len(), 1);
-        let (_, grid, merges, trunc) = &parsed[0];
-        assert!(!trunc);
+        let ExtractedSheet { grid, merges, truncated, .. } = &parsed[0];
+        assert!(!truncated);
         assert_eq!(grid.len(), 4);
         assert_eq!(grid[0], vec!["Header", "", "Val"]);
         assert_eq!(grid[3], vec!["", "", "99"]);
