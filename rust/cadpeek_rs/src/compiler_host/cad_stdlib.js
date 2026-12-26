@@ -1763,6 +1763,7 @@ class DrawingDoc {
   snapshotVersion() { return this._h.snapshotVersion(); }
   entities(opts) { return this._h.entities(opts || {}); }
   rawEntities(opts) { return this._h.rawEntities(opts || {}); }
+  lineage(opts) { return this._h.lineage(opts || {}); }
   texts(opts) { return this._h.texts(opts || {}); }
   dimensions(opts) { return this._h.dimensions(opts || {}); }
   inserts(opts) { return this._h.inserts(opts || {}); }

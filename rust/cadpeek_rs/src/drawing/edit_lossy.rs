@@ -1037,6 +1037,7 @@ pub(crate) fn edit_extended_with_cached(
         std::mem::take(&mut req.operations),
         dwg && !req.allow_lossy,
     )?;
+    super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !req.allow_lossy {
         writeback::check_encoding(&working, dwg)?;

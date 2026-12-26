@@ -1,9 +1,10 @@
-//! Ordered command scope. Only a native handle survives beyond a single request.
+//! Ordered command scope. Resolve request aliases to native handles before recording edits.
 use super::{
     derive, document, entities, layout_space,
+    lineage::{Event, Op},
     schema::{Item, Shape},
     snap,
-    transforms::{Change, Operation},
+    transforms::{Change, Operation, Outcome},
 };
 use acadrust::{CadDocument, EntityType, Handle};
 use serde_json::{json, Value};
@@ -107,6 +108,7 @@ pub(super) struct Batch {
     pub new_hatches: super::associative::Created,
     pub propagated_hatches: HashMap<Handle, super::associative::HatchUpdate>,
     pub changes: Vec<Value>,
+    pub(super) lineage: Vec<Event>,
     pub actions: Vec<Change>,
     pub associations_updated: bool,
     pub new_linetypes: Vec<String>,
@@ -148,6 +150,18 @@ pub(super) fn handle(s: &str) -> Result<Handle, String> {
 }
 
 impl Batch {
+    pub(super) fn record_lineage(&mut self, op: Op, inputs: &[Handle], outputs: &[Handle]) {
+        self.lineage.push(Event::new(op, inputs, outputs));
+    }
+
+    /// A single surviving interval keeps the original ID. When the curve
+    /// splits, both children are new even though the first reuses its handle.
+    pub(super) fn record_split(&mut self, op: Op, source: Handle, parts: &[Handle]) {
+        if parts.len() > 1 {
+            self.record_lineage(op, &[source], parts);
+        }
+    }
+
     fn check_entity_limit(&self, count: usize) -> Result<(), String> {
         let cap = if self.max_entities == 0 {
             super::MAX_DRAWING_ENTITIES
@@ -470,6 +484,7 @@ impl Batch {
         let base = self.created.len();
         for (i, mut raw) in (offset..).zip(ops) {
             crate::cache_version::check_cancelled()?;
+            let checkpoint = self.lineage.len();
             let run = || -> Result<Value, String> {
                 if editing
                     && raw
@@ -485,6 +500,7 @@ impl Batch {
                     raw.as_object_mut().ok_or("expected object")?.remove("op");
                     let id = raw.get("id").cloned();
                     let h = self.add(doc, raw, base + i)?;
+                    self.record_lineage(Op::Add, &[], &[h]);
                     return Ok(json!({"op":"add","handle_hex":hex(h),"id":id}));
                 }
                 if raw["op"] == "draw_order" {
@@ -568,7 +584,10 @@ impl Batch {
                 }
                 Ok(change)
             };
-            let change = run().map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?;
+            let change = run().map_err(|e| {
+                self.lineage.truncate(checkpoint);
+                format!("InvalidArgs: operations[{i}]: {e}")
+            })?;
             self.changes.push(change);
         }
         self.space = None;
@@ -593,9 +612,6 @@ impl Batch {
         if action.detach_target().is_some() && !single_edit {
             return Err("detach requires a single delete or move operation".into());
         }
-        if let Some(h) = action.deletion() {
-            self.deleted.insert(h);
-        }
         if let Some(h) = action.modifies_original() {
             self.modified.insert(h);
             *self.touch_counts.entry(h).or_insert(0) += 1;
@@ -605,15 +621,20 @@ impl Batch {
                 self.similarities.remove(&h);
             }
         }
-        let result = action.apply(doc)?;
-        let h = result.get("new_handle_hex").unwrap_or(&result["handle_hex"]);
-        let outputs = if action.deletion().is_some() {
-            vec![]
-        } else {
-            vec![handle(h.as_str().ok_or("missing handle")?)?]
+        let (result, outcome) = action.apply(doc)?;
+        let (outputs, existing) = match outcome {
+            Outcome::InPlace(h) => (vec![h], 1),
+            Outcome::Copied { source, new } => {
+                self.record_lineage(Op::Copy, &[source], &[new]);
+                (vec![new], 0)
+            }
+            Outcome::Deleted(h) => {
+                self.deleted.insert(h);
+                self.record_lineage(Op::Delete, &[h], &[]);
+                (vec![], 0)
+            }
         };
         self.actions.push(action);
-        let existing = usize::from(result.get("new_handle_hex").is_none());
         Ok((result, outputs, existing))
     }
 }
@@ -645,6 +666,57 @@ mod tests {
 
     fn entity(doc: &CadDocument, batch: &Batch, id: &str) -> EntityType {
         doc.get_entity(batch.reference(id).unwrap()).unwrap().clone()
+    }
+
+    #[test]
+    fn lineage_records_actual_outputs_and_keeps_retired_intermediate_handles() {
+        let (_, batch) = run(&[
+            json!({"op":"add","id":"wall","type":"line","layer":"0","from":[0,0],"to":[100,0]}),
+            json!({"op":"copy","id":"duplicate","ref":"wall","etype":"LINE","delta":[0,20]}),
+            json!({"op":"break","id":"halves","ref":"duplicate","at":[30,20]}),
+            json!({"op":"join","id":"merged","refs":["halves.0","halves.1"]}),
+            json!({"op":"array","id":"row","ref":"wall","rows":1,"cols":3,"spacing":[120,0]}),
+            json!({"op":"mirror","id":"images","refs":["row.1","row.2"],"axis":[[0,0],[0,1]]}),
+            json!({"op":"mirror","refs":["images.0"],"axis":[[0,0],[0,1]],"keep_source":false}),
+            shift("images.1", "LINE", 5.),
+            json!({"op":"delete","ref":"row.2","etype":"LINE"}),
+        ]).unwrap();
+        let h = |id| batch.reference(id).unwrap().value();
+        let (a, b, c) = (h("wall"), h("duplicate"), h("halves.1"));
+        let (d, e) = (h("row.1"), h("row.2"));
+        assert_eq!(b, h("halves.0"));
+        assert_eq!(serde_json::to_value(&batch.lineage).unwrap(), json!([
+            {"op":"add","inputs":[],"outputs":[a]},
+            {"op":"copy","inputs":[a],"outputs":[b]},
+            {"op":"break","inputs":[b],"outputs":[b,c]},
+            {"op":"join","inputs":[b,c],"outputs":[h("merged")]},
+            {"op":"array","inputs":[a],"outputs":[d,e]},
+            {"op":"mirror","inputs":[d],"outputs":[h("images.0")]},
+            {"op":"mirror","inputs":[e],"outputs":[h("images.1")]},
+            {"op":"delete","inputs":[e],"outputs":[]}
+        ]));
+    }
+
+    #[test]
+    fn lineage_trim_records_only_a_split_and_rollback_drops_failed_copy() {
+        let (mut doc, mut batch) = run(&[
+            json!({"op":"add","id":"wall","type":"line","layer":"0","from":[0,0],"to":[100,0]}),
+            json!({"op":"add","id":"left","type":"line","layer":"0","from":[20,-10],"to":[20,10]}),
+            json!({"op":"add","id":"right","type":"line","layer":"0","from":[80,-10],"to":[80,10]}),
+            json!({"op":"offset","id":"parallel","ref":"wall","distance":3,"side":"left"}),
+            json!({"op":"trim","ref":"wall","against":["left"],"pick":[5,0]}),
+            json!({"op":"trim","id":"pieces","ref":"parallel","against":["left","right"],"pick":[50,3]}),
+        ]).unwrap();
+        let h = |id| batch.reference(id).unwrap().value();
+        let (a, b, c) = (h("wall"), h("parallel"), h("pieces.1"));
+        assert_eq!(serde_json::to_value(&batch.lineage[3..]).unwrap(), json!([
+            {"op":"offset","inputs":[a],"outputs":[b]},
+            {"op":"trim","inputs":[b],"outputs":[b,c]}
+        ]));
+        let bad = json!({"op":"copy","id":"wall","ref":"right","etype":"LINE","delta":[10,0]});
+        let err = batch.run(&mut doc, vec![bad], false).unwrap_err();
+        assert!(err.contains("duplicate id"), "{err}");
+        assert_eq!(batch.lineage.len(), 5);
     }
 
     #[test]

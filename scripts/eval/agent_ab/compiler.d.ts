@@ -127,7 +127,11 @@ declare namespace cad {
     layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; rgb?: [number, number, number]; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
     blocks: Array<{ name: string; count: number }>; frame_count: number;
   }
+  interface EntityLineage {
+    id: string; handle: string; op: string; parents: string[]; retired_by: string | null;
+  }
   interface RawEntityInfo {
+    lineage?: EntityLineage;
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     block_name?: string; text?: string;
   }
@@ -159,7 +163,8 @@ declare namespace cad {
     snapshotVersion(): string;
     entities(opts?: { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; expand_blocks?: boolean; limit?: number }): EntityInfo[];
     /** Unexploded top-level space entities (counts each INSERT as 1; whereas entities() expands block children). */
-    rawEntities(opts?: { type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean; offset?: number; limit?: number }): RawEntityInfo[];
+    lineage(opts: { id: string } | { handle: string }): (EntityLineage & { children: string[] }) | null;
+    rawEntities(opts?: { lineage?: boolean; type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean; offset?: number; limit?: number }): RawEntityInfo[];
     texts(opts?: { layer?: string | string[]; regex?: string; include_hidden?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
     dimensions(opts?: { layer?: string | string[]; include_hidden?: boolean }): DimInfo[];
     inserts(opts?: { block?: string; layer?: string | string[]; include_hidden?: boolean }): InsertInfo[];

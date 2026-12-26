@@ -332,6 +332,7 @@ impl<'a> WritebackTransaction<'a> {
             },
             policy,
             |read| {
+                crate::drawing::lineage::verify(doc, read)?;
                 if is_dwg && doc.dwg_source_version == Some(doc.version) {
                     dwg::verify(doc, read)?;
                 }

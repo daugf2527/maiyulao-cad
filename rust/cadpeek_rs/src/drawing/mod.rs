@@ -20,6 +20,7 @@ mod expected;
 mod field_aliases;
 mod layout_space;
 mod layouts;
+pub(crate) mod lineage;
 mod parameters;
 mod path;
 mod properties;
@@ -58,6 +59,8 @@ pub fn edit_from_file(file: &str, input: &str, out: &str) -> Result<Value, Strin
     edit(file, &read_spec(input)?, out)
 }
 
+const MAX_SPEC_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
 fn read_spec(input: &str) -> Result<Value, String> {
     let reader: Box<dyn Read> = if input == "-" {
         Box::new(std::io::stdin())
@@ -65,7 +68,7 @@ fn read_spec(input: &str) -> Result<Value, String> {
         Box::new(std::fs::File::open(input).map_err(|e| format!("Read {input}: {e}"))?)
     };
     let mut data = Vec::new();
-    const MAX_SPEC_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
     reader
         .take(MAX_SPEC_JSON_BYTES + 1)
         .read_to_end(&mut data)
@@ -179,7 +182,8 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         "viewports_created":drawing.layouts.iter().map(|l|l.viewports.len()).sum::<usize>(),
         "layers_created":drawing.layers.len()
     });
-    let (doc, batch) = build(drawing).map_err(|e| format!("InvalidArgs: {e}"))?;
+    let (mut doc, mut batch) = build(drawing).map_err(|e| format!("InvalidArgs: {e}"))?;
+    lineage::created(&mut doc, &mut batch)?;
     let published = publish_created(target, &format, &doc, &batch)?;
     result["readback_verified"] = json!(true);
     result["snapshot_version"] = json!(published.version);

@@ -96,6 +96,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     let mut batch = Batch::new();
     super::properties::add_linetypes(&mut working, &mut batch, request.linetypes)?;
     batch.apply_edit(original, &mut working, request.operations, dwg)?;
+    super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;
     // Re-check encoding on the mutated working document so edits introducing non-ASCII
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.
     writeback::check_encoding(&working, dwg)?;

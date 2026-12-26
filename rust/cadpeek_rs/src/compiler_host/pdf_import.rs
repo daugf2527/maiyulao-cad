@@ -227,6 +227,7 @@ pub(super) fn import_pdf_in_process(
         .skipped_raster_images
         .saturating_add(image_report.skipped_images);
 
+    crate::drawing::lineage::initialize(&mut outcome.doc)?;
     let doc = outcome.doc;
     let is_dwg = format == "dwg";
     publish_document_checked(
@@ -331,6 +332,7 @@ pub(super) fn save_doc_as_in_process(
         crate::writeback::inventory::source(src_path, doc).map_err(String::from)?;
     }
     let mut doc: CadDocument = (*cached.doc).clone();
+    crate::drawing::lineage::append(&mut doc, Some(opened.version), Vec::new())?;
     if is_pdf {
         doc.version = DxfVersion::AC1027;
     }

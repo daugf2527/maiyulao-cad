@@ -16,7 +16,7 @@
 //! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
-use super::origins::OriginPath;
+use super::origins::{OriginPath, Sources};
 pub(crate) use super::origins::PdfPrimitives;
 use super::{
     explode_bridge, linetype, raster_vpclip, ClipRegion, GradientFillMeta, HatchTilingLine,
@@ -1337,6 +1337,7 @@ struct RichBuildCtx<'a> {
     clips: Vec<ClipRegion>,
     primitives: Vec<RichPrimitive>,
     origins: super::Origins,
+    sources: Sources,
     // Only vector backends with geometric (butt/miter) pen support opt in.
     pdf: Option<PdfPrimitives>,
     origin_path: OriginPath,
@@ -2773,7 +2774,7 @@ impl<'a> RichBuildCtx<'a> {
 
                 let old_doc = self.doc;
                 let old_origin = self.origin_path;
-                self.origin_path = old_origin.scoped(b"XREF", xref.raw_xref_path.as_bytes());
+                self.origin_path = self.sources.xref(old_origin, prep.prep_id, xref);
                 let old_path = std::mem::replace(&mut self.parent_path, &xref.resolved_path);
                 let prefix = format!("{}|", xref.block_name.to_ascii_lowercase());
                 let old_frozen = std::mem::take(&mut self.vp_frozen_layers);
@@ -3075,13 +3076,13 @@ impl<'a> RichBuildCtx<'a> {
         }
         let handle = c.handle.value();
         match self.origin_path {
-            OriginPath::Off | OriginPath::Pdf(0) => {}
+            OriginPath::Off => {}
             OriginPath::Indexed(path) => self.origins.runs.record(span, (handle != 0).then_some((handle, path))),
-            OriginPath::Pdf(parent) => {
+            OriginPath::Pdf { scope, source } => {
                 if let Some(pdf) = &mut self.pdf {
                     pdf.runs.record(span, (handle != 0).then(|| {
                         let kind = cad_kernel::origin::saved(c).map_or(kind, |origin| origin.kind);
-                        (kind, OriginPath::instance(parent, handle))
+                        (kind, self.sources.instance(scope, source, c.handle))
                     }));
                 }
             }
@@ -5024,7 +5025,7 @@ impl<'a> RichBuildCtx<'a> {
                     if tracing {
                         self.trace_path.push(cell.instance_key(ins));
                     }
-                    self.origin_path = parent.enter(&mut self.origins, ins, &cell);
+                    self.origin_path = parent.enter(&mut self.origins, ins, &cell, &self.sources);
                     if cell.row == 0 && cell.col == 0 {
                         attr_path = self.origin_path;
                     }
@@ -5564,6 +5565,7 @@ fn normalize_layout<'a>(
         None
     };
 
+    let mut sources = Sources::default();
     let mut ctx = RichBuildCtx {
         curves: Default::default(),
         doc,
@@ -5617,8 +5619,9 @@ fn normalize_layout<'a>(
         origin_path: match output {
             LayoutOutput::Paint => OriginPath::Off,
             LayoutOutput::Indexed => OriginPath::Indexed(0),
-            LayoutOutput::Pdf => OriginPath::pdf(doc, parent_path, &prepared.raw_layout),
+            LayoutOutput::Pdf => sources.host(doc, parent_path, &prepared.raw_layout),
         },
+        sources,
         trace_path: Vec::new(),
         primitives: Vec::with_capacity(if opts.text_only {
             prepared.visible_texts.min(4096)
@@ -5886,8 +5889,7 @@ fn normalize_layout<'a>(
                 top_cull: None,
             };
             let layout_path = ctx.origin_path;
-            ctx.origin_path = layout_path.scoped(b"VIEWPORT", &vpe.common.handle.value().to_le_bytes())
-                .scoped(b"VP_ID", &vpe.id.to_le_bytes());
+            ctx.origin_path = layout_path.viewport(&ctx.sources, vpe);
             let mut sink = RichWalkSink::new(
                 &mut ctx,
                 &xref_by_id,
@@ -5967,6 +5969,9 @@ fn normalize_layout<'a>(
         );
     }
 
+    if ctx.sources.invalid {
+        ctx.note_unsupported("INVALID_ENTITY_LINEAGE");
+    }
     let scene = RichSceneIR {
         raw_layout: prepared.raw_layout.clone(),
         active_layout: prepared.decoded_layout.clone(),
@@ -6308,7 +6313,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
             }
         }
         let origin_path = self.ctx.origin_path;
-        self.ctx.origin_path = origin_path.scoped(b"XREF", xref.raw_xref_path.as_bytes());
+        self.ctx.origin_path = self.ctx.sources.xref(origin_path, prep_id, xref);
         let saved = SavedRichXrefCtx {
             origin_path,
             prev_prep_id,
@@ -6441,7 +6446,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
             self.ctx.trace_path.push(visit.cell.instance_key(visit.insert));
         }
         let prev_origin_path = self.ctx.origin_path;
-        self.ctx.origin_path = prev_origin_path.enter(&mut self.ctx.origins, visit.insert, visit.cell);
+        self.ctx.origin_path = prev_origin_path.enter(&mut self.ctx.origins, visit.insert, visit.cell, &self.ctx.sources);
         self.cell_frames.push(RichCellFrame {
             prev_origin_path,
             pushed_trace: tracing,
@@ -6631,6 +6636,7 @@ mod tests {
             origins: Default::default(),
             pdf: None,
             origin_path: OriginPath::Off,
+            sources: Sources::default(),
             trace_path: Vec::new(),
             next_label_group: 0,
             viewport_rendered: false,
