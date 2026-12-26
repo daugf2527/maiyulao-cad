@@ -409,7 +409,7 @@ pub(super) fn apply(
         }
         Command::Join { handles, tolerance, result: kind } => {
             existing = 0;
-            if !(2..=1024).contains(&handles.len()) || tolerance < 0. {
+            if !(2..=1024).contains(&handles.len()) || !join::usable(tolerance) {
                 return Err("join needs 2..1024 ordered lines and nonnegative tolerance".into());
             }
             let ids = handles

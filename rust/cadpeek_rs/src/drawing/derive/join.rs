@@ -18,6 +18,11 @@ pub(super) fn given<'de, D: Deserializer<'de>>(raw: D) -> Result<Option<JoinResu
     JoinResult::deserialize(raw).map(Some)
 }
 
+/// JSON cannot hold NaN or infinity; this guards callers inside the program.
+pub(super) fn usable(tolerance: f64) -> bool {
+    tolerance.is_finite() && tolerance >= 0.
+}
+
 /// The caller adds the error code and the number of the operation.
 pub(super) fn reason(e: CadError) -> String {
     match e {
@@ -148,4 +153,19 @@ pub(super) fn into_line(
         batch.modified.insert(id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usable;
+
+    #[test]
+    fn join_tolerance_is_finite_and_not_negative() {
+        for good in [0., -0., 0.5, f64::MAX] {
+            assert!(usable(good), "{good}");
+        }
+        for bad in [-1., -f64::MIN_POSITIVE, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!usable(bad), "{bad}");
+        }
+    }
 }
