@@ -920,37 +920,12 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         spec: &crate::rich_ir::raster_vpclip::RasterQuadSpec,
         decoded: &crate::rich_ir::raster_vpclip::DecodedRasterImage,
     ) {
-        let img_w = decoded.width.max(1) as f64;
-        let img_h = decoded.height.max(1) as f64;
-        let spec_w = spec.pixel_size[0].max(1) as f64;
-        let spec_h = spec.pixel_size[1].max(1) as f64;
-        let sx = spec_w / img_w;
-        let sy = spec_h / img_h;
-        let u_wx = spec.u_vec[0] * sx;
-        let u_wy = spec.u_vec[1] * sx;
-        let v_wx = spec.v_vec[0] * sy;
-        let v_wy = spec.v_vec[1] * sy;
-
-        let tl_wx = spec.origin[0] + v_wx * img_h;
-        let tl_wy = spec.origin[1] + v_wy * img_h;
-        let tr_wx = tl_wx + u_wx * img_w;
-        let tr_wy = tl_wy + u_wy * img_w;
-        let bl_wx = spec.origin[0];
-        let bl_wy = spec.origin[1];
-
-        let (tl_px, tl_py) = self.vp.world_to_pt_f64(tl_wx, tl_wy);
-        let (tr_px, tr_py) = self.vp.world_to_pt_f64(tr_wx, tr_wy);
-        let (bl_px, bl_py) = self.vp.world_to_pt_f64(bl_wx, bl_wy);
-
-        let a = ((tr_px - tl_px) / img_w) as f32;
-        let ky = ((tr_py - tl_py) / img_w) as f32;
-        let kx = ((bl_px - tl_px) / img_h) as f32;
-        let d = ((bl_py - tl_py) / img_h) as f32;
-        let (tl_px, tl_py) = (tl_px as f32, tl_py as f32);
-        if !(tl_px.is_finite() && tl_py.is_finite() && a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
+        let Some([a, ky, kx, d, tl_px, tl_py]) =
+            spec.placement_f32(decoded, |x, y| self.vp.world_to_pt_f64(x, y))
+        else {
             return;
-        }
-        let Some(size) = Size::from_wh(img_w as f32, img_h as f32) else {
+        };
+        let Some(size) = Size::from_wh(decoded.width as f32, decoded.height as f32) else {
             return;
         };
 

@@ -440,21 +440,6 @@ pub(crate) fn extract_tiling_pattern_lines<'a>(
     (!out.is_empty()).then_some(out)
 }
 
-fn unsigned_polygon_area(pts: &[[f64; 2]]) -> f64 {
-    let n = pts.len();
-    if n < 3 {
-        return 0.0;
-    }
-    0.5 * (0..n)
-        .map(|i| {
-            let a = pts[i];
-            let b = pts[(i + 1) % n];
-            a[0] * b[1] - b[0] * a[1]
-        })
-        .sum::<f64>()
-        .abs()
-}
-
 fn median_of(vals: &mut [f64]) -> f64 {
     vals.sort_by(f64::total_cmp);
     vals[vals.len() / 2]
@@ -464,20 +449,6 @@ fn width_within_pen_bounds(w_paper: f64, coord_scale: f64) -> bool {
     w_paper.is_finite()
         && (MIN_RIBBON_PAPER_WIDTH_MM..=MAX_RIBBON_PAPER_WIDTH_MM).contains(&w_paper)
         && (w_paper * coord_scale) <= MAX_RIBBON_WORLD_WIDTH_MM
-}
-
-fn ring_perimeter(pts: &[[f64; 2]]) -> f64 {
-    let n = pts.len();
-    if n < 2 {
-        return 0.0;
-    }
-    (0..n)
-        .map(|i| {
-            let a = pts[i];
-            let b = pts[(i + 1) % n];
-            (b[0] - a[0]).hypot(b[1] - a[1])
-        })
-        .sum()
 }
 
 fn closest_point_on_closed_ring(pt: [f64; 2], ring: &[[f64; 2]]) -> ([f64; 2], f64) {
@@ -509,8 +480,8 @@ fn recover_closed_frame_ribbon(
     loops: &[Vec<[f64; 2]>],
     coord_scale: f64,
 ) -> Option<(Vec<[f64; 2]>, bool, f64)> {
-    let a0 = unsigned_polygon_area(&loops[0]);
-    let a1 = unsigned_polygon_area(&loops[1]);
+    let a0 = cad_kernel::geom2d::contour_signed_area(&loops[0]).abs();
+    let a1 = cad_kernel::geom2d::contour_signed_area(&loops[1]).abs();
     let (outer, inner) = if a0 >= a1 {
         (&loops[0], &loops[1])
     } else {
@@ -519,8 +490,8 @@ fn recover_closed_frame_ribbon(
     if !(3..=1024).contains(&outer.len()) || !(3..=1024).contains(&inner.len()) || a1.min(a0) <= 0.0 {
         return None;
     }
-    let p_out = ring_perimeter(outer);
-    let p_in = ring_perimeter(inner);
+    let p_out = cad_kernel::geom2d::polyline_perimeter(outer, true);
+    let p_in = cad_kernel::geom2d::polyline_perimeter(inner, true);
     let p_mid = 0.5 * (p_out + p_in);
     if p_mid <= 1e-3 {
         return None;

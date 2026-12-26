@@ -849,32 +849,9 @@ impl<'a> VelloDriver<'a> {
         let proj = emitter.canvas.proj;
         let img_w = f64::from(w16);
         let img_h = f64::from(h16);
-        let sx = f64::from(spec.pixel_size[0].max(1)) / img_w;
-        let sy = f64::from(spec.pixel_size[1].max(1)) / img_h;
-        let u_wx = spec.u_vec[0] * sx;
-        let u_wy = spec.u_vec[1] * sx;
-        let v_wx = spec.v_vec[0] * sy;
-        let v_wy = spec.v_vec[1] * sy;
-
-        let tl_wx = spec.origin[0] + v_wx * img_h;
-        let tl_wy = spec.origin[1] + v_wy * img_h;
-        let (tl_px, tl_py) = proj.to_px_f64(tl_wx, tl_wy);
-        let (tr_px, tr_py) = proj.to_px_f64(tl_wx + u_wx * img_w, tl_wy + u_wy * img_w);
-        let (bl_px, bl_py) = proj.to_px_f64(spec.origin[0], spec.origin[1]);
-
-        let a = (tr_px - tl_px) / img_w;
-        let ky = (tr_py - tl_py) / img_w;
-        let kx = (bl_px - tl_px) / img_h;
-        let d = (bl_py - tl_py) / img_h;
-        if !(tl_px.is_finite()
-            && tl_py.is_finite()
-            && a.is_finite()
-            && ky.is_finite()
-            && kx.is_finite()
-            && d.is_finite())
-        {
+        let Some(matrix) = spec.placement(decoded, |x, y| proj.to_px_f64(x, y)) else {
             return Ok(());
-        }
+        };
 
         let mut pushed_quad_clip = false;
         if let Some(ref poly) = spec.clip_polygon {
@@ -911,7 +888,7 @@ impl<'a> VelloDriver<'a> {
         };
         let _ = ImageAlphaType::AlphaPremultiplied;
         self.ctx
-            .set_transform(Affine::new([a, ky, kx, d, tl_px, tl_py]));
+            .set_transform(Affine::new(matrix));
         self.ctx.set_paint(brush);
         self.ctx.fill_rect(&Rect::new(0.0, 0.0, img_w, img_h));
         self.ctx.reset_transform();
