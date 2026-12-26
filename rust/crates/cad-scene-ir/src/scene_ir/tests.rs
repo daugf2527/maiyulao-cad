@@ -3224,12 +3224,20 @@ fn layer_budget_preserves_earlier_layers_in_key_order() {
 fn layer_budget_request_cancellation_is_not_exhaustion() {
     let scene = layer_budget_case(false);
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let cancelled = cad_kernel::request_ctx::with_request(Some(flag), || {
-        compute_closed_loops_with_all_opts_budgeted(
-            &scene, &[], None, None, false, false, LoopWork::WithLayers,
-        )
+    cad_kernel::request_ctx::with_request(Some(flag), || {
+        let run = |work| {
+            let result = compute_closed_loops_with_all_opts_budgeted(
+                &scene, &[], None, None, false, false, work,
+            );
+            assert!(result.total_net_area.is_none());
+            assert!(result.loops_incomplete);
+            assert!(result.partial_reasons.is_empty());
+            result.degraded_reasons
+        };
+        // Local reservation observes the request first and propagates the runtime error.
+        let reason = String::from(crate::CadError::cancelled("request cancelled"));
+        assert_eq!(run(LoopWork::WithLayers), [reason]);
+        // With the workspace already reserved, the area engine handles cancellation.
+        assert_eq!(run(LoopWork::Reserved { layers: true, plan: None }), ["cancelled"]);
     });
-    assert!(cancelled.total_net_area.is_none());
-    assert!(cancelled.loops_incomplete);
-    assert_eq!(cancelled.degraded_reasons, ["cancelled"]);
 }
