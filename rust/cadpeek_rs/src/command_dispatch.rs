@@ -2634,10 +2634,13 @@ pub fn execute_measure_rooms(
     )
     .ok();
     let cached_inspect = crate::inspect_impl(req.file, &active_layout, req.auto_rotate).ok();
-    let axis_grid_opt =
-        crate::domains::aec::extract_axis_grid_rs(req.file, &active_layout, req.auto_rotate)
-            .ok()
-            .filter(|g| g.has_grid());
+    // Both extractors inspect the same document. Keep the axis grid independent of the room pack.
+    let decoded = crate::domains::tarch::decode_tarch_entities(&cached.doc);
+    let axis_grid_opt = aec::extract_axis_grid_with_doc(
+        &cached.doc, Path::new(req.file), &active_layout, req.auto_rotate, Some(&decoded), None,
+    )
+    .ok()
+    .filter(|g| g.has_grid());
     let excluded_table_bboxes = cached_inspect
         .as_ref()
         .map(|ins| {
@@ -2659,7 +2662,7 @@ pub fn execute_measure_rooms(
             axis_grid: axis_grid_opt.as_ref(),
             excluded_table_bboxes: &excluded_table_bboxes,
             selected: &layer_set,
-            predecoded_tarch: None,
+            predecoded_tarch: Some(&decoded),
             pack: Some(req.pack),
             units,
         },
