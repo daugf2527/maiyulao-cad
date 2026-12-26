@@ -38,7 +38,7 @@ Verify installation and CJK font discovery:
 maiyulao-cad doctor --json
 ```
 
-> **MCP Server Registration (default JS/TS `compiler` profile)**: Generic MCP clients can use `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. **Codex CLI users should run `codex mcp add maiyulao-cad -- maiyulao-cad mcp` instead of pasting that JSON into `config.toml`.** Since `v12.0.0`, the default MCP profile exposes only **`cad_eval`**. See §4 for legacy JSON profiles (`--profile core|aec|mcad|full|extended`).
+> **MCP Server Registration (default JS/TS compiler)**: Generic MCP clients can use `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. **Codex CLI users should run `codex mcp add maiyulao-cad -- maiyulao-cad mcp` instead of pasting that JSON into `config.toml`.** The MCP server exposes only **`cad_eval`**; call `cad.dts()` (or run `maiyulao-cad eval --dts`) for the current TypeScript declarations.
 
 ## 1. Core Invariants
 1. **Default to `cad_eval` (MCP) / `maiyulao-cad eval` (CLI) for multi-step CAD workflows** — run `cad.open(path)` once to reuse the in-memory document cache, filter/compute in Rust, and return compact summaries (zero wasted round-trips or image tokens).
@@ -135,13 +135,11 @@ See `examples/apartment.js` and `examples/flange-sketch-ir.js` for complete runn
 | 6 | `maiyulao-cad diff <old> <new>` | **Compare revisions** | 3-tier diff with `--auto-align` (RANSAC + Umeyama), `--with-axes`, `-o redline.jpg|redline.pdf`. |
 | 7 | `maiyulao-cad annotate <file> -o <out>` | **Markup / CLI JSON create & edit** | Review notes/clouds, or legacy file-based `--create plan.json` / `--edit ops.json`. |
 
-> **System & Shortcuts**: `eval` (in-process JS/TS CLI), `doctor --json`, `schema [cmd]`, `mcp`. Hidden compatibility aliases (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) remain supported.
+> **System & Shortcuts**: `eval` (in-process JS/TS CLI; use `eval --dts` for declarations), `doctor --json`, `mcp`. Hidden compatibility aliases (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) remain supported.
 
 ## 4. MCP Profiles, Sandboxes & Context Persistence
-- **Default (`compiler` — 1 tool)**: `maiyulao-cad mcp` → **`cad_eval`** (call `{"code":"return cad.dts();"}` for full TypeScript declarations).
-- **Legacy JSON profiles** (explicit opt-in only):
-  - `maiyulao-cad mcp --profile core` → `cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`.
-  - `aec` (+`cad_axes`, `cad_cross_check`, `cad_overlay_check`), `mcad` (+`cad_pmi`), `full`, `extended`.
+- **Default compiler server (1 tool)**: `maiyulao-cad mcp` exposes only **`cad_eval`**. Call `{"code":"return cad.dts();"}` for the full TypeScript declarations, or run `maiyulao-cad eval --dts` in CLI mode.
+- **No MCP profile switch**: do not use the retired `--profile` variants; the current server contract is the single `cad_eval` tool.
 - **External XREF Sandbox**: defaults to `SameDirOrSubdir`; pass `--allow-external-xrefs` for `AllowLocal`.
 - **Enterprise Standards**: `--standards <.dws|.dwt|.toml>` checks layer names, ACI colors, lineweights, text/dim styles.
 - **Autodesk `.dst` Sheet Sets**: native pure-Rust `.dst` reading links sheet numbers, titles, layouts, and callouts into `ProjectIR`.
