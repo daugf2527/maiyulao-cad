@@ -6,6 +6,7 @@
 
 pub mod advanced_tables;
 pub mod batch_frames;
+mod bbox_overlap;
 pub use cad_scene_ir::cache_version;
 pub use cad_scene_ir::components;
 pub(crate) use cad_runtime::curve_cache;
