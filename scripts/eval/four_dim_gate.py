@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
 
 import common
 from four_dim_draw_suite import run_draw_suite
-from four_dim_metrics import CorpusItem, discover_tiered_corpus
+from four_dim_metrics import discover_tiered_corpus, load_mupdf, stride_slice
 from four_dim_perf_suite import run_perf_suite
 from four_dim_render_suite import run_render_suite
 from four_dim_takeoff_pdf_suite import run_pdf_dwg_suite, run_takeoff_suite
@@ -57,13 +58,6 @@ class GateConfig:
     bricscad_bin: str | None
     dwgread_bin: str | None
     shx_dir: str | None
-
-
-def _stride_slice(items: list[CorpusItem], limit: int) -> list[CorpusItem]:
-    if len(items) <= limit or limit <= 0:
-        return list(items)
-    step = len(items) / limit
-    return [items[min(int(i * step), len(items) - 1)] for i in range(limit)]
 
 
 def _make_cli_runner(cfg: GateConfig):
@@ -302,11 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         if shutil.which(cmd):
             referees.append(label)
     try:
-        try:
-            import pymupdf as _m
-        except ImportError:
-            import fitz as _m  # type: ignore[no-redef] # noqa: F401
-
+        load_mupdf()
         referees.append("MuPDF")
     except ImportError:
         pass
@@ -319,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="cad_reforged_4dim_") as tmp_str:
         work = Path(tmp_str)
         if "draw" in dims:
-            draw_sample = cad_items if cfg.mode == "full" else _stride_slice(cad_items, 14)
+            draw_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 14)
             results["draw"] = run_draw_suite(
                 bin_path=cfg.bin_path,
                 mode=cfg.mode,
@@ -332,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work / "draw",
             )
         if "render" in dims:
-            render_sample = cad_items if cfg.mode == "full" else _stride_slice(cad_items, 12)
+            render_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 12)
             results["render"] = run_render_suite(
                 runner=runner,
                 bricscad_runner=bc_runner,
@@ -340,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work / "render",
             )
         if "takeoff" in dims:
-            takeoff_sample = cad_items if cfg.mode == "full" else _stride_slice(cad_items, 14)
+            takeoff_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 14)
             results["takeoff"] = run_takeoff_suite(
                 bin_path=cfg.bin_path,
                 runner=runner,
@@ -350,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work / "takeoff",
             )
         if "pdf-dwg" in dims:
-            pdf_sample = (pdf_items + cad_items) if cfg.mode == "full" else (pdf_items[:10] + _stride_slice(cad_items, 8))
+            pdf_sample = (pdf_items + cad_items) if cfg.mode == "full" else (pdf_items[:10] + stride_slice(cad_items, 8))
             results["pdf-dwg"] = run_pdf_dwg_suite(
                 bin_path=cfg.bin_path,
                 runner=runner,
@@ -384,16 +374,12 @@ def main(argv: list[str] | None = None) -> int:
                     "ratchet_ceilings": new_limits}
         Path(ns.update_ratchet).write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
 
-    tier_counts: dict[str, int] = {}
-    for it in items:
-        tier_counts[it.tier] = tier_counts.get(it.tier, 0) + 1
-
     report = {
         "ok": overall_ok,
         "mode": cfg.mode,
         "elapsed_s": round(time.monotonic() - t0, 2),
         "corpus_selected": len(items),
-        "tier_breakdown": tier_counts,
+        "tier_breakdown": dict(Counter(it.tier for it in items)),
         "active_referees": referees,
         "ratchet_verdicts": verdicts,
         "dimensions": results,

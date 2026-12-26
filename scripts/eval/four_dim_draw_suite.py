@@ -33,6 +33,7 @@ from four_dim_metrics import (
     Tally,
     oda_batch_convert_to_dxf,
     oda_strict_compare_pair,
+    run_eval,
     sha256_file,
 )
 
@@ -42,9 +43,9 @@ def _eval_complex_and_decompile(runner: Any, repo_root: Path, work: Path, tally:
     apt_dir = work / "apartment"
     apt_dir.mkdir(parents=True, exist_ok=True)
     apt_js = (repo_root / "examples" / "apartment.js").read_text(encoding="utf-8")
-    rc1, res1, err1 = runner(["eval", "--workspace", str(apt_dir), "--json", "--code", apt_js])
+    rc1, res1, err1 = run_eval(runner, apt_dir, apt_js)
     apt_dwg = apt_dir / "apartment-js.dwg"
-    loops = (((res1.get("result") or {}).get("areaLoops") or {}).get("loops")) or []
+    loops = (res1.get("areaLoops") or {}).get("loops") or []
     area_ok = rc1 == 0 and apt_dwg.is_file() and len(loops) == 1 and math.isclose(float(loops[0].get("area") or 0.0), 72_000_000.0, rel_tol=1e-4)
     tally.record("strict_pass" if area_ok else "fail", "draw::complex_apartment_72m2", error=None if area_ok else err1)
     if not apt_dwg.is_file():
@@ -69,7 +70,7 @@ def _eval_complex_and_decompile(runner: Any, repo_root: Path, work: Path, tally:
     }
     return out;
     """
-    runner(["eval", "--workspace", str(apt_dir), "--json", "--code", tier1_ver_js])
+    run_eval(runner, apt_dir, tier1_ver_js)
     for ver in ("AC1032", "AC1021"):
         p_ver = apt_dir / f"blank_{ver}.dwg"
         got_ver = p_ver.read_bytes()[:6].decode("ascii", errors="replace") if p_ver.is_file() else "NONE"
@@ -83,9 +84,8 @@ def _eval_complex_and_decompile(runner: Any, repo_root: Path, work: Path, tally:
     # Transactional opening relocation (#538) with allow_lossy: false
     shutil.copy2(apt_dwg, apt_dir / "source.dwg")
     reloc_js = (repo_root / "examples" / "relocate-opening.js").read_text(encoding="utf-8")
-    rc2, res2, err2 = runner(["eval", "--workspace", str(apt_dir), "--json", "--code", reloc_js])
+    rc2, r2, err2 = run_eval(runner, apt_dir, reloc_js)
     moved_dwg = apt_dir / "moved.dwg"
-    r2 = res2.get("result") or {}
     reloc_ok = (
         rc2 == 0
         and moved_dwg.is_file()
@@ -97,7 +97,7 @@ def _eval_complex_and_decompile(runner: Any, repo_root: Path, work: Path, tally:
 
     # Parametric ConstructionIR patchParams (#558) + ezpz fully-constrained sketch (#323)
     flange_js = (repo_root / "examples" / "flange-sketch-ir.js").read_text(encoding="utf-8")
-    rc3, _res3, err3 = runner(["eval", "--workspace", str(apt_dir), "--json", "--code", flange_js])
+    rc3, _res3, err3 = run_eval(runner, apt_dir, flange_js)
     q_ir = runner(["query", str(apt_dir / "flange-ir.dxf"), "--type", "CIRCLE", "--json"])[1] if rc3 == 0 else {}
     # 1 outer + 1 bore + 1 seed_hole + 12 polar-patched bolt holes = 15 circles
     ir_ok = rc3 == 0 and int(q_ir.get("total") or 0) == 15
@@ -148,8 +148,7 @@ def _eval_complex_and_decompile(runner: Any, repo_root: Path, work: Path, tally:
       mtextOrig: cad.query("orig.dwg", { type: "MTEXT" }).entities[0].text
     };
     """
-    rc4, res4, err4 = runner(["eval", "--workspace", str(dec_dir), "--json", "--code", dec_js])
-    d4 = res4.get("result") or {}
+    rc4, d4, err4 = run_eval(runner, dec_dir, dec_js)
     if rc4 != 0 or not d4:
         tally.record("fail", "draw::decompile_6_pitfalls_and_copy_sha256", error=err4)
         return apt_dwg
@@ -173,8 +172,7 @@ def _eval_complex_and_decompile(runner: Any, repo_root: Path, work: Path, tally:
     const mt2 = cad.query("recompiled.dwg", { type: "MTEXT" }).entities[0].text;
     return { layers2: dec2.layers, ins2Bbox: ins2 ? ins2.bbox : null, hatches2, mt2, code2: dec2.code };
     """
-    rc6, res6, err6 = runner(["eval", "--workspace", str(dec_dir), "--json", "--code", verify_js])
-    d6 = res6.get("result") or {}
+    rc6, d6, err6 = run_eval(runner, dec_dir, verify_js)
     noplot_layer = next((ly for ly in (d6.get("layers2") or []) if ly.get("name") == "A-NOPLOT"), {})
     b0 = d4.get("insOrigBbox") or [0, 0, 0, 0]
     b1 = d6.get("ins2Bbox") or [999, 999, 999, 999]
@@ -222,8 +220,7 @@ def _eval_associative_and_layout_edits(runner: Any, work: Path, tally: Tally) ->
     const polyHex = cad.query("outline_base.dwg", { type: "LWPOLYLINE" }).entities[0].handle_hex;
     return { polyId: polyHex };
     """
-    rc0, res0, err0 = runner(["eval", "--workspace", str(a_dir), "--json", "--code", setup_js])
-    info = res0.get("result") or {}
+    rc0, info, err0 = run_eval(runner, a_dir, setup_js)
     if rc0 != 0 or not info:
         tally.record("fail", "draw::assoc_setup", error=err0)
         return a_dir / "outline_base.dwg"
@@ -244,7 +241,7 @@ def _eval_associative_and_layout_edits(runner: Any, work: Path, tally: Tally) ->
     hatch.associate(ep, lines)
     m_doc.saveas(a_dir / "multi_edge_base.dxf")
     # Convert to native binary DWG via saveAs so associative DWG engine is exercised directly
-    runner(["eval", "--workspace", str(a_dir), "--json", "--code", 'const d = cad.open("multi_edge_base.dxf"); d.saveAs("multi_edge_base.dwg", { reencode: true }); d.close(); return 1;'])
+    run_eval(runner, a_dir, 'const d = cad.open("multi_edge_base.dxf"); d.saveAs("multi_edge_base.dwg", { reencode: true }); d.close(); return 1;')
     edges = [ln.dxf.handle for ln in lines]
     poly_id = json.dumps(info["polyId"])
     e0_js = json.dumps(edges[0])
@@ -263,8 +260,7 @@ def _eval_associative_and_layout_edits(runner: Any, work: Path, tally: Tally) ->
     const hRev = cad.query("outline_rev.dwg", {{ type: "HATCH" }}).entities[0].bbox;
     return {{ hMoved, hRev }};
     """
-    rc_o, res_o, err_o = runner(["eval", "--workspace", str(a_dir), "--json", "--code", outline_js])
-    ro = res_o.get("result") or {}
+    rc_o, ro, err_o = run_eval(runner, a_dir, outline_js)
     hm = ro.get("hMoved") or [0, 0, 0, 0]
     hr = ro.get("hRev") or [999, 999, 999, 999]
     moved_ok = rc_o == 0 and math.isclose(hm[0], 120.0, abs_tol=1e-4) and math.isclose(hm[1], -70.0, abs_tol=1e-4)
@@ -283,8 +279,8 @@ def _eval_associative_and_layout_edits(runner: Any, work: Path, tally: Tally) ->
     doc.close();
     return {{ refused }};
     """
-    rc_d, res_d, _ = runner(["eval", "--workspace", str(a_dir), "--json", "--code", del_js])
-    guard_ok = rc_d == 0 and bool((res_d.get("result") or {}).get("refused")) and not (a_dir / "should_not_publish.dwg").exists()
+    rc_d, res_d, _ = run_eval(runner, a_dir, del_js)
+    guard_ok = rc_d == 0 and bool(res_d.get("refused")) and not (a_dir / "should_not_publish.dwg").exists()
     tally.record("strict_pass" if guard_ok else "fail", "draw::assoc_default_delete_protection")
 
     # (c) Joint move of all 4 connected boundary lines (+120, -70)
@@ -294,32 +290,25 @@ def _eval_associative_and_layout_edits(runner: Any, work: Path, tally: Tally) ->
     doc.close();
     return {{ h: cad.query("joint_moved.dwg", {{ type: "HATCH" }}).entities[0].bbox }};
     """
-    rc_j, res_j, err_j = runner(["eval", "--workspace", str(a_dir), "--json", "--code", joint_js])
+    rc_j, res_j, err_j = run_eval(runner, a_dir, joint_js)
     if rc_j == 0:
-        hj = ((res_j.get("result") or {}).get("h")) or [0, 0, 0, 0]
+        hj = res_j.get("h") or [0, 0, 0, 0]
         j_ok = math.isclose(hj[0], 120.0, abs_tol=1e-4) and math.isclose(hj[1], -70.0, abs_tol=1e-4)
         tally.record("strict_pass" if j_ok else "diff", "draw::assoc_joint_4edge_move")
     else:
         status_j = "refused" if not (a_dir / "joint_moved.dwg").exists() else "fail"
         tally.record(status_j, "draw::assoc_joint_4edge_move", reason=err_j[:180])
 
-    # (d) Partial single-edge move (moving 1 of 4 lines by dy=-50 to expand rectangle height)
+    # (d) Move only the bottom edge by (0, -80).
     partial_js = f"""
-    const doc = cad.open("multi_edge_base.dwg");
-    doc.beginEdit().move({e0_js}, 0, 0).commit("partial_probe.dwg", {{ allow_lossy: false }});
-    doc.close();
-    """
-    # Real non-zero single-edge orthogonal shift (0, -80) on bottom horizontal edge:
-    partial_real_js = f"""
     const doc = cad.open("multi_edge_base.dwg");
     doc.beginEdit().move({e0_js}, 0, -80).commit("partial_moved.dwg", {{ allow_lossy: false }});
     doc.close();
     return {{ h: cad.query("partial_moved.dwg", {{ type: "HATCH" }}).entities[0].bbox }};
     """
-    rc_p, res_p, err_p = runner(["eval", "--workspace", str(a_dir), "--json", "--code", partial_real_js])
-    _ = partial_js
+    rc_p, res_p, err_p = run_eval(runner, a_dir, partial_js)
     if rc_p == 0 and (a_dir / "partial_moved.dwg").is_file():
-        hp = ((res_p.get("result") or {}).get("h")) or [0, 0, 0, 0]
+        hp = res_p.get("h") or [0, 0, 0, 0]
         p_ok = math.isclose(hp[1], -80.0, abs_tol=1e-3)
         tally.record("strict_pass" if p_ok else "diff", "draw::assoc_partial_1of4_edge_move")
     else:
@@ -335,8 +324,8 @@ def _eval_associative_and_layout_edits(runner: Any, work: Path, tally: Tally) ->
     const qSheet = cad.query("sheet_edited.dwg", { layout: "Layout1", type: "ANY_TEXT" });
     return { count: qSheet.total, texts: qSheet.entities.map(e => e.text) };
     """
-    rc_s, res_s, err_s = runner(["eval", "--workspace", str(a_dir), "--json", "--code", sheet_js])
-    txts_s = ((res_s.get("result") or {}).get("texts")) or []
+    rc_s, res_s, err_s = run_eval(runner, a_dir, sheet_js)
+    txts_s = res_s.get("texts") or []
     s_ok = rc_s == 0 and any("SHEET-REV-A" in str(t) for t in txts_s)
     tally.record("strict_pass" if s_ok else "fail", "draw::paperspace_layout_sheet_edit_553", error=None if s_ok else err_s)
     return a_dir / "outline_moved.dwg"
@@ -733,8 +722,7 @@ def _eval_bricscad_reactor_and_pingpong(
     const rooms2 = cad.query("apt_r3_ours.dwg", { layer: "LABEL", type: "ANY_TEXT" }).total;
     return { c1, c2, rooms1, rooms2 };
     """
-    rc3, res3, err3 = runner(["eval", "--workspace", str(p_dir), "--json", "--code", r3_js])
-    d3 = res3.get("result") or {}
+    rc3, d3, err3 = run_eval(runner, p_dir, r3_js)
     kv = meta_out.read_text(encoding="utf-8", errors="replace") if meta_out.is_file() else ""
     assoc_71_ok = "HATCH_ASSOC_71=1" in kv
     ping_ok = rc3 == 0 and d3.get("c1") == 1 and d3.get("c2") == 2 and d3.get("rooms2") == 5
@@ -764,7 +752,7 @@ def _eval_bricscad_reactor_and_pingpong(
         doc.close();
         return { p0, p1: cad.query("r1_ours.dwg", { type: "POINT", layout: "Model" }).total };
         """
-        rc_s1, res_s1, err_s1 = runner(["eval", "--workspace", str(t_dir), "--json", "--code", step1_js])
+        rc_s1, res_s1, err_s1 = run_eval(runner, t_dir, step1_js)
         r1_p = t_dir / "r1_ours.dwg"
         r2_bc = t_dir / "r2_bc.dwg"
         if rc_s1 != 0 or not r1_p.is_file():
@@ -796,10 +784,9 @@ def _eval_bricscad_reactor_and_pingpong(
         doc.close();
         return { p2, p3: cad.query("r3_ours.dwg", { type: "POINT", layout: "Model" }).total, added: (rec.changes || []).flatMap(c => c.result_handles || []) };
         """
-        rc_s3, res_s3, err_s3 = runner(["eval", "--workspace", str(t_dir), "--json", "--code", step3_js])
+        rc_s3, s3_res, err_s3 = run_eval(runner, t_dir, step3_js)
         r3_p = t_dir / "r3_ours.dwg"
-        p0 = int(((res_s1.get("result") or {}).get("p0")) or 0)
-        s3_res = res_s3.get("result") or {}
+        p0 = int(res_s1.get("p0") or 0)
         p3 = int(s3_res.get("p3") or -1)
         added_handles = {str(h).upper() for h in (s3_res.get("added") or [])}
         hdr3 = r3_p.read_bytes()[:6].decode("ascii", errors="replace") if r3_p.is_file() else "NONE"

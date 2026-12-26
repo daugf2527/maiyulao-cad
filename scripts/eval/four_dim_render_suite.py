@@ -27,7 +27,9 @@ from four_dim_metrics import (
     CorpusItem,
     Tally,
     line_art_similarity,
+    load_mupdf,
     rasterize_pdf_multi_engine,
+    run_eval,
 )
 from PIL import Image
 
@@ -123,7 +125,7 @@ def _pitfall2_dense_hatch_nyquist_and_wide_wipeout(runner: Any, work: Path, tall
     cad.render("wipeout.dwg", "wipeout.png", { theme: "bw", bbox: [0, 0, 1000, 1000], max_px: 600 });
     return { ok: true };
     """
-    rc, _, err = runner(["eval", "--workspace", str(h_dir), "--json", "--code", js])
+    rc, _, err = run_eval(runner, h_dir, js)
     if rc != 0:
         tally.record("fail", "render::dense_hatch_nyquist_363", error=err)
         return
@@ -161,7 +163,7 @@ def _pitfall3_multipage_empty_sheet_and_five_channels(runner: Any, work: Path, t
     d.save("multi.dwg");
     return { ok: true };
     """
-    rc0, _, err0 = runner(["eval", "--workspace", str(c_dir), "--json", "--code", js])
+    rc0, _, err0 = run_eval(runner, c_dir, js)
     dwg = c_dir / "multi.dwg"
     if rc0 != 0 or not dwg.is_file():
         tally.record("fail", "render::five_channel_setup", error=err0)
@@ -216,10 +218,7 @@ def _pitfall3_multipage_empty_sheet_and_five_channels(runner: Any, work: Path, t
     plot_pdf = c_dir / "plot_a3.pdf"
     rc_all, _, _ = runner(["render", str(empty_sheet_dxf), "--layout", "all", "-o", str(all_pdf), "--json"])
     rc_plt, _, _ = runner(["render", str(dwg), "--layout", "Layout_Used", "--plot", "-o", str(plot_pdf), "--json"])
-    try:
-        import pymupdf as _mupdf
-    except ImportError:
-        import fitz as _mupdf  # type: ignore[no-redef]
+    _mupdf = load_mupdf()
 
     with _mupdf.open(all_pdf) as doc_all, _mupdf.open(plot_pdf) as doc_plt:
         # Only Model has geometry; both empty PaperSpace layouts MUST be omitted (#611) -> 1 page!

@@ -20,6 +20,7 @@ from four_dim_metrics import (
     classify_cad_file,
     discover_tiered_corpus,
     line_art_similarity,
+    run_eval,
 )
 
 
@@ -100,6 +101,22 @@ class TestReforgedFourDimGate(unittest.TestCase):
             path.write_text('{"schema":2,"ratchet_floors":{"draw":1}}')
             with self.assertRaises(ValueError):
                 read_limits(path)
+
+    def test_eval_preserves_error_code_and_diagnostics_without_result(self) -> None:
+        runner = Mock(return_value=(124, {}, "timeout"))
+        self.assertEqual(run_eval(runner, Path("work dir"), "return 0"), (124, {}, "timeout"))
+        runner.assert_called_once_with(["eval", "--workspace", "work dir", "--json", "--code", "return 0"])
+
+    def test_blank_image_parity_and_asymmetric_ink_ratios(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            blank, ink = Path(tmp) / "blank.png", Path(tmp) / "ink.png"
+            Image.new("L", (16, 16), 255).save(blank)
+            Image.new("L", (16, 16), 0).save(ink)
+            for cand, ref, ratio, score in ((blank, blank, 1, 1), (blank, ink, 0, 0), (ink, blank, float("inf"), 0)):
+                sim = line_art_similarity(cand, ref, canvas_px=16)
+                self.assertEqual(sim["ink_ratio"], ratio)
+                self.assertEqual([sim[k] for k in ("precision_tol", "recall_tol", "f1_tol")], [score] * 3)
+                self.assertEqual(sim["symmetric_chamfer_px"], 0 if score else 16)
 
     def test_8x8_grid_catches_nyquist_vanished_hatch_and_off_layer_leak(self) -> None:
         with tempfile.TemporaryDirectory() as td:
