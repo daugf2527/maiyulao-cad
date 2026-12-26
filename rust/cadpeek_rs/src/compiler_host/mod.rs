@@ -64,7 +64,6 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "audit",
     "diff",
     "render",
-    "schema",
     "create",
     "importPdf",
     "edit",
@@ -94,7 +93,6 @@ const NATIVE_METHODS: &[&str] = &[
     "audit",
     "diff",
     "render",
-    "schema",
     "compileDrawing",
     "importPdf",
     "drawingCreate",
@@ -507,16 +505,6 @@ impl CadCompilerHost {
                 let po = self.resolve_str(raw_out)?;
                 render_call::render_file(&pi, &po, args.get(2).and_then(Value::as_object))
                     .map(HostReturn::Json)
-            }
-            "schema" => {
-                let verb = args.first().and_then(Value::as_str);
-                let val = match verb {
-                    Some(v) if !v.trim().is_empty() => {
-                        cad_plugin_api::generate_command_cli_schema_json(v)?
-                    }
-                    _ => cad_plugin_api::generate_cli_schema_json(),
-                };
-                Ok(HostReturn::Json(val))
             }
             "compileDrawing" => {
                 let spec = args

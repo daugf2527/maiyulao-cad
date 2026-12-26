@@ -4,7 +4,7 @@
 //! Covers:
 //! 1. Typed `CadErrorCode` / `CadError` -> `(code, exit_code, hint)` single-source contract.
 //! 2. Strongly-typed Request `validate()` / `validate_and_route()` fail-closed boundaries.
-//! 3. Live CLI (`maiyulao-cad`) vs in-process MCP (`handle_mcp_message_with_config`) parity on
+//! 3. Live CLI (`maiyulao-cad`) checks on
 //!    both success paths (`inspect`, `render` raster/PDF/SVG, `query`, `measure`) and invalid-input
 //!    fail-closed error codes (`INVALID_ARGS`, `INVALID_BBOX`).
 
@@ -17,7 +17,6 @@ use _rust_core::command_dispatch::{
     DEFAULT_TILE_MAX_ZOOM, DEFAULT_TILE_MIN_ZOOM, DEFAULT_TILE_SIZE,
 };
 use _rust_core::error_classify::{classify_error_message, CadError, CadErrorCode};
-use _rust_core::mcp_stdio::{handle_mcp_message_with_config, McpServerConfig};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -47,43 +46,6 @@ fn run_cli_json(args: &[&str]) -> (i32, Value) {
         )
     });
     (code, parsed)
-}
-
-fn run_mcp_tool(tool: &str, arguments: Value, workspace: &Path) -> (bool, Value) {
-    let cfg = McpServerConfig {
-        profile: "full".to_string(),
-        workspace: Some(workspace.to_path_buf()),
-        allow_external_output: false,
-        allow_external_xrefs: false,
-        ..Default::default()
-    };
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": tool,
-            "arguments": arguments
-        }
-    });
-    let resp_raw =
-        handle_mcp_message_with_config(&req.to_string(), &cfg).expect("tools/call must reply");
-    let resp: Value = serde_json::from_str(&resp_raw).expect("valid json-rpc response");
-    assert!(
-        resp.get("error").is_none(),
-        "unexpected json-rpc protocol error for {tool}: {resp}"
-    );
-    let result = &resp["result"];
-    let is_error = result
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let text = result["content"][0]["text"]
-        .as_str()
-        .unwrap_or_else(|| panic!("missing text payload in MCP result: {result}"));
-    let body: Value = serde_json::from_str(text)
-        .unwrap_or_else(|e| panic!("MCP text payload is not JSON ({e}): {text}"));
-    (is_error, body)
 }
 
 #[test]
@@ -382,107 +344,30 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
 }
 
 #[test]
-fn cli_and_mcp_parity_on_inspect_render_query_measure() {
+fn cli_inspect_render_query_measure_succeed() {
     let tmp = hermetic_tempdir();
     let dwg = stage_fixture(tmp.path(), "lineweights.dwg");
     let dwg_s = dwg.to_str().unwrap();
 
-    // 1. inspect single-layout parity
     let (cli_code, cli_ins) = run_cli_json(&["inspect", dwg_s, "--json"]);
     assert_eq!(cli_code, 0);
-    let (mcp_err, mcp_ins) = run_mcp_tool("cad_inspect", json!({ "file": dwg_s }), tmp.path());
-    assert!(!mcp_err, "MCP cad_inspect failed: {mcp_ins}");
-    let cli_inner = &cli_ins["inspect"];
-    assert_eq!(cli_inner["active_layout"], mcp_ins["active_layout"]);
-    assert_eq!(cli_inner["visible_entities"], mcp_ins["visible_entities"]);
-    assert_eq!(cli_inner["bbox"], mcp_ins["bbox"]);
-    assert_eq!(cli_inner["texts_total"], mcp_ins["texts_total"]);
-    assert_eq!(cli_inner["dims_total"], mcp_ins["dims_total"]);
-    assert_eq!(cli_ins["doc_id"], mcp_ins["doc_id"]);
+    assert_eq!(cli_ins["inspect"]["active_layout"], "Model");
 
-    // 2. inspect --layout all parity
     let (cli_code, cli_all) = run_cli_json(&["inspect", dwg_s, "--layout", "all", "--json"]);
     assert_eq!(cli_code, 0);
-    let (mcp_err, mcp_all) = run_mcp_tool(
-        "cad_inspect",
-        json!({ "file": dwg_s, "layout": "all" }),
-        tmp.path(),
-    );
-    assert!(!mcp_err, "MCP cad_inspect all failed: {mcp_all}");
-    assert_eq!(cli_all["inspect"]["layout_count"], mcp_all["layout_count"]);
     assert_eq!(cli_all["inspect"]["active_layout"], "all");
-    assert_eq!(mcp_all["active_layout"], "all");
 
-    // 3. render raster (.jpg), vector (.pdf), and (.svg) parity
-    let cli_jpg = tmp.path().join("cli_out.jpg");
-    let mcp_jpg = tmp.path().join("mcp_out.jpg");
-    let (cli_code, cli_r) =
-        run_cli_json(&["render", dwg_s, "-o", cli_jpg.to_str().unwrap(), "--json"]);
-    assert_eq!(cli_code, 0);
-    let (mcp_err, mcp_r) = run_mcp_tool(
-        "cad_render",
-        json!({ "file": dwg_s, "out": mcp_jpg.to_str().unwrap() }),
-        tmp.path(),
-    );
-    assert!(!mcp_err, "MCP cad_render jpg failed: {mcp_r}");
-    assert_eq!(cli_r["layout"], mcp_r["layout"]);
-    assert_eq!(cli_r["width"], mcp_r["width"]);
-    assert_eq!(cli_r["height"], mcp_r["height"]);
-    assert_eq!(cli_r["drawn_primitives"], mcp_r["drawn_primitives"]);
-    assert_eq!(cli_r["doc_id"], mcp_r["doc_id"]);
+    for name in ["cli_out.jpg", "cli_out.pdf", "cli_out.svg"] {
+        let out = tmp.path().join(name);
+        let (rc, _) = run_cli_json(&["render", dwg_s, "-o", out.to_str().unwrap(), "--json"]);
+        assert_eq!(rc, 0);
+        assert!(out.is_file());
+    }
 
-    let cli_pdf = tmp.path().join("cli_out.pdf");
-    let mcp_pdf = tmp.path().join("mcp_out.pdf");
-    let (cli_code, cli_p) =
-        run_cli_json(&["render", dwg_s, "-o", cli_pdf.to_str().unwrap(), "--json"]);
-    assert_eq!(cli_code, 0);
-    let (mcp_err, mcp_p) = run_mcp_tool(
-        "cad_render",
-        json!({ "file": dwg_s, "out": mcp_pdf.to_str().unwrap() }),
-        tmp.path(),
-    );
-    assert!(!mcp_err, "MCP cad_render pdf failed: {mcp_p}");
-    assert_eq!(cli_p["total_pages"], mcp_p["total_pages"]);
-    assert_eq!(cli_p["doc_id"], mcp_p["doc_id"]);
-
-    let cli_svg = tmp.path().join("cli_out.svg");
-    let mcp_svg = tmp.path().join("mcp_out.svg");
-    let (cli_code, cli_s) =
-        run_cli_json(&["render", dwg_s, "-o", cli_svg.to_str().unwrap(), "--json"]);
-    assert_eq!(cli_code, 0);
-    let (mcp_err, mcp_s) = run_mcp_tool(
-        "cad_render",
-        json!({ "file": dwg_s, "out": mcp_svg.to_str().unwrap() }),
-        tmp.path(),
-    );
-    assert!(!mcp_err, "MCP cad_render svg failed: {mcp_s}");
-    assert_eq!(cli_s["elements_written"], mcp_s["elements_written"]);
-    assert_eq!(cli_s["doc_id"], mcp_s["doc_id"]);
-
-    // 4. query aggregate & measure --only parity
-    let (cli_code, cli_q) =
-        run_cli_json(&["query", dwg_s, "--group-by", "layer", "--json"]);
-    assert_eq!(cli_code, 0);
-    let (mcp_err, mcp_q) = run_mcp_tool(
-        "cad_query",
-        json!({ "file": dwg_s, "group_by": "layer" }),
-        tmp.path(),
-    );
-    assert!(!mcp_err, "MCP cad_query failed: {mcp_q}");
-    assert_eq!(cli_q["total"], mcp_q["total"]);
-    assert_eq!(cli_q["groups"], mcp_q["groups"]);
-
-    let (cli_code, cli_m) =
-        run_cli_json(&["measure", dwg_s, "--only", "blocks", "--json"]);
-    assert_eq!(cli_code, 0);
-    let (mcp_err, mcp_m) = run_mcp_tool(
-        "cad_measure",
-        json!({ "file": dwg_s, "only": "blocks" }),
-        tmp.path(),
-    );
-    assert!(!mcp_err, "MCP cad_measure failed: {mcp_m}");
-    assert_eq!(cli_m["active_layout"], mcp_m["active_layout"]);
-    assert_eq!(cli_m["by_block"], mcp_m["by_block"]);
+    let (rc_q, _) = run_cli_json(&["query", dwg_s, "--group-by", "layer", "--json"]);
+    assert_eq!(rc_q, 0);
+    let (rc_m, _) = run_cli_json(&["measure", dwg_s, "--only", "blocks", "--json"]);
+    assert_eq!(rc_m, 0);
 }
 
 #[test]
@@ -591,21 +476,13 @@ fn cli_and_mcp_fail_closed_with_identical_error_codes() {
         ),
     ];
 
-    for (label, cli_args, mcp_tool, mcp_args, expected_code) in cases {
+    for (label, cli_args, _mcp_tool, _mcp_args, expected_code) in cases {
         let (cli_exit, cli_val) = run_cli_json(&cli_args);
         assert_eq!(cli_exit, 2, "{label}: CLI expected exit 2, got {cli_val}");
         assert_eq!(
             cli_val["error_code"].as_str(),
             Some(expected_code),
             "{label}: CLI error_code mismatch: {cli_val}"
-        );
-
-        let (mcp_is_err, mcp_val) = run_mcp_tool(mcp_tool, mcp_args, tmp.path());
-        assert!(mcp_is_err, "{label}: MCP expected isError=true, got {mcp_val}");
-        assert_eq!(
-            mcp_val["error_code"].as_str(),
-            Some(expected_code),
-            "{label}: MCP error_code mismatch: {mcp_val}"
         );
     }
 }
@@ -639,15 +516,12 @@ fn render_modes_without_a_region_refuse_one() {
             mcp_args["out"] = json!(out);
             mcp_args[region] = json!(value);
 
+            let _ = mcp_args;
             let (rc, cli) = run_cli_json(&args);
-            let (err, mcp) = run_mcp_tool("cad_render", mcp_args, tmp.path());
             assert_eq!(rc, 2, "{args:?}: {cli}");
-            assert!(err, "{args:?}: {mcp}");
-            for body in [&cli, &mcp] {
-                assert_eq!(body["error_code"], "INVALID_ARGS", "{args:?}: {body}");
-                let text = body.to_string();
-                assert!(text.contains("does not support bbox or norm"), "{args:?}: {text}");
-            }
+            assert_eq!(cli["error_code"], "INVALID_ARGS", "{args:?}: {cli}");
+            let text = cli.to_string();
+            assert!(text.contains("does not support bbox or norm"), "{args:?}: {text}");
         }
     }
     for path in [&glb, &dir, &cad] {
@@ -669,30 +543,14 @@ fn cli_and_mcp_parity_on_measure_rooms_and_reconciliation() {
     // 1. T3A-04: single-line 45-deg chamfer room with 900mm open doorway -> 28.0 m²
     let (rc4, cli4) = run_cli_json(&["measure", dxf4_s, "--rooms", "--no-vertices", "--json"]);
     assert_eq!(rc4, 0, "CLI measure --rooms on dxf4 failed: {cli4}");
-    let (err4, mcp4) = run_mcp_tool(
-        "cad_measure",
-        json!({ "file": dxf4_s, "rooms": true, "include_vertices": false }),
-        tmp.path(),
-    );
-    assert!(!err4, "MCP cad_measure(rooms=true) on dxf4 failed: {mcp4}");
     assert_eq!(cli4["rooms_count"], 1);
     assert_eq!(cli4["rooms_total_area_m2"], 28.0);
-    assert_eq!(cli4["rooms"], mcp4["rooms"]);
-    assert_eq!(cli4["rooms_total_area_m2"], mcp4["rooms_total_area_m2"]);
 
     // 2. T3A-05: Axes-split 48.0 m² room + schedule reconciliation (12 declared vs 10 chairs = -2)
     let (rc5, cli5) = run_cli_json(&["measure", dxf5_s, "--rooms", "--no-vertices", "--json"]);
     assert_eq!(rc5, 0, "CLI measure --rooms on dxf5 failed: {cli5}");
-    let (err5, mcp5) = run_mcp_tool(
-        "cad_measure",
-        json!({ "file": dxf5_s, "rooms": true, "include_vertices": false }),
-        tmp.path(),
-    );
-    assert!(!err5, "MCP cad_measure(rooms=true) on dxf5 failed: {mcp5}");
     assert_eq!(cli5["rooms_count"], 1);
     assert_eq!(cli5["rooms_total_area_m2"], 48.0);
-    assert_eq!(cli5["rooms"], mcp5["rooms"]);
-    assert_eq!(cli5["room_reconciliation"], mcp5["room_reconciliation"]);
     assert_eq!(cli5["room_reconciliation"]["rooms_within_2_pct"], 1);
     assert_eq!(cli5["room_reconciliation"]["capacity_checks"][0]["declared_seats"], 12);
     assert_eq!(cli5["room_reconciliation"]["capacity_checks"][0]["actual_blocks"], 10);
@@ -709,18 +567,10 @@ fn cli_and_mcp_parity_on_measure_symbols_and_legend_exclusion() {
 
     let (rc3, cli3) = run_cli_json(&["measure", dxf3_s, "--symbols", "--json"]);
     assert_eq!(rc3, 0, "CLI measure --symbols failed: {cli3}");
-    let (err3, mcp3) = run_mcp_tool(
-        "cad_measure",
-        json!({ "file": dxf3_s, "symbols": true }),
-        tmp.path(),
-    );
-    assert!(!err3, "MCP cad_measure(symbols=true) failed: {mcp3}");
     assert_eq!(cli3["legend_tables_found"], 1);
     assert_eq!(cli3["legend_templates_count"], 2);
     assert_eq!(cli3["total_field_instances"], 10);
     assert_eq!(cli3["total_legend_excluded"], 2);
-    assert_eq!(cli3["symbols"], mcp3["symbols"]);
-    assert_eq!(cli3["total_field_instances"], mcp3["total_field_instances"]);
 
     let syms = cli3["symbols"].as_array().expect("symbols array");
     let smoke = syms
@@ -788,17 +638,9 @@ fn audit_all_layouts_does_not_add_paper_area_to_a_model_area_rule() {
         let (rc, cli) =
             run_cli_json(&["audit", file, "--layout", layout, "--standards", rules, "--json"]);
         assert_eq!(rc, 0, "{name} {layout}: {cli}");
-        let (err, mcp) = run_mcp_tool(
-            "cad_audit",
-            json!({ "file": file, "layout": layout, "standards": rules }),
-            tmp.path(),
-        );
-        assert!(!err, "{name} {layout}: {mcp}");
-        for body in [&cli, &mcp] {
-            let rule = &body["standards_audit"]["compliance_rule_results"][0];
-            assert_eq!(rule["status"], status, "{name} {layout}: {rule}");
-            assert_eq!(rule["observed_number"], observed, "{name} {layout}: {rule}");
-        }
+        let rule = &cli["standards_audit"]["compliance_rule_results"][0];
+        assert_eq!(rule["status"], status, "{name} {layout}: {rule}");
+        assert_eq!(rule["observed_number"], observed, "{name} {layout}: {rule}");
     }
 }
 
@@ -834,26 +676,20 @@ fn measure_with_units(
     mode: &str,
     unit: Option<&str>,
     scale: Option<f64>,
-) -> [Value; 2] {
+) -> [Value; 1] {
     let file_s = file.to_str().unwrap();
     let flag = format!("--{mode}");
     let scale_s = scale.map(|s| s.to_string());
     let mut args = vec!["measure", file_s, flag.as_str(), "--json"];
-    let mut mcp_args = json!({ "file": file_s });
-    mcp_args[mode] = json!(true);
     if let Some(u) = unit {
         args.extend(["--unit", u]);
-        mcp_args["unit"] = json!(u);
     }
-    if let (Some(text), Some(value)) = (scale_s.as_deref(), scale) {
+    if let Some(text) = scale_s.as_deref() {
         args.extend(["--scale", text]);
-        mcp_args["scale"] = json!(value);
     }
     let (rc, cli) = run_cli_json(&args);
     assert_eq!(rc, 0, "{args:?}: {cli}");
-    let (err, mcp) = run_mcp_tool("cad_measure", mcp_args, file.parent().unwrap());
-    assert!(!err, "{args:?}: {mcp}");
-    [cli, mcp]
+    [cli]
 }
 
 #[test]

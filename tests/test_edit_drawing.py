@@ -71,26 +71,22 @@ def test_move_one_of_three_same_name_inserts(tmp_path, ext):
     source, before, spec = prepare(tmp_path, ext)
     original = sha256(source.read_bytes()).digest()
     handle = spec["operations"][0]["handle_hex"]
-    # CLI, MCP and the Python API return the same query result, with doc_id right after ok.
-    for listed in (run("query", source, "--instances", "--layout", "Model", "--json"),
-                   mcp("cad_query", file=str(source), instances=True, layout="Model"), before):
+    # CLI and the Python API return the same query result, with doc_id right after ok.
+    for listed in (run("query", source, "--instances", "--layout", "Model", "--json"), before):
         keys = list(listed)
         assert "doc_id" in listed and keys.index("doc_id") == keys.index("ok") + 1
         assert listed["doc_id"] == before["snapshot_version"]
         assert listed == before
     # The Python diff runs the CLI diff command, so both return the same object.
     assert cadpeek.diff_drawings(source, source) == run("diff", source, source, "--json")
-    assert "operations" in run("schema", "annotate")["edit_schema"]["required"]
     info = run("inspect", source, "--json")["inspect"]
     assert len(info["dims"]) == 6
     instances = {i["handle_hex"]: i for i in before["instances"]}
     assert len(instances) == 13
-    for channel in ("cli", "mcp", "python"):
+    for channel in ("cli", "python"):
         target = tmp_path / f"{channel}.{ext}"
         if channel == "cli":
             result = run("annotate", source, "--edit", "-", "-o", target, "--json", stdin=json.dumps(spec))
-        elif channel == "mcp":
-            result = mcp("cad_annotate", file=str(source), edit=spec, out=str(target))
         else:
             result = cadpeek.edit_drawing(source, spec, target)
         assert result["readback_verified"] and result["input_snapshot_version"] == before["snapshot_version"]

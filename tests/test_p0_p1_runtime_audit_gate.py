@@ -180,12 +180,13 @@ def test_g02_mcp_cache_invalidates_on_in_place_edit_and_mtime_change(tmp_path: P
     raw = p.read_bytes()
 
     proc = subprocess.Popen(
-        [str(bin_path), "mcp", "--profile", "core"],
+        [str(bin_path), "mcp", "--workspace", str(tmp_path)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
+    code = f'const d = cad.open({json.dumps(p.name)}, {{layout: "Model", auto_rotate: false}}); return d.texts().map(t => t.text);'
     try:
         _rpc(
             proc,
@@ -197,18 +198,15 @@ def test_g02_mcp_cache_invalidates_on_in_place_edit_and_mtime_change(tmp_path: P
                 "clientInfo": {"name": "gate", "version": "1"},
             },
         )
-        _rpc(proc, 2, "tools/call", {"name": "cad_query", "arguments": {"file": str(p), "type": "TEXT"}})
+        _rpc(proc, 2, "tools/call", {"name": "cad_eval", "arguments": {"code": code}})
         p.write_bytes(raw.replace(b"TOKEN_OLD_1111", b"TOKEN_NEW_9999"))
         os.utime(p, (time.time() + 20.0, time.time() + 20.0))
-        resp = _rpc(
-            proc, 3, "tools/call", {"name": "cad_query", "arguments": {"file": str(p), "type": "TEXT"}}
-        )
+        resp = _rpc(proc, 3, "tools/call", {"name": "cad_eval", "arguments": {"code": code}})
     finally:
         proc.terminate()
         proc.wait(timeout=5)
     payload = json.loads(resp["result"]["content"][0]["text"])
-    texts = [e.get("text") for e in (payload.get("entities") or []) if e.get("text")]
-    assert texts == ["TOKEN_NEW_9999"]
+    assert payload["result"] == ["TOKEN_NEW_9999"]
 
 
 def test_g03_ole_xlsx_maps_sheet_names_via_workbook_rels(tmp_path: Path) -> None:
@@ -462,7 +460,7 @@ def test_g15_tri_surface_contract_parity(tmp_path: Path) -> None:
     )
 
     proc = subprocess.Popen(
-        [str(bin_path), "mcp", "--profile", "full"],
+        [str(bin_path), "mcp"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -484,15 +482,7 @@ def test_g15_tri_surface_contract_parity(tmp_path: Path) -> None:
         proc.terminate()
         proc.wait(timeout=5)
     names = {t["name"] for t in resp["result"]["tools"]}
-    assert {
-        "cad_inspect",
-        "cad_query",
-        "cad_measure",
-        "cad_render",
-        "cad_audit",
-        "cad_diff",
-        "cad_annotate",
-    }.issubset(names)
+    assert names == {"cad_eval"}
 
 
 def test_g16_query_text_and_block_predicate_intersection(tmp_path: Path) -> None:

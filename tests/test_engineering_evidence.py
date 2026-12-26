@@ -38,7 +38,7 @@ def submit(route, src, spec, out, reject=None):
 
 
 @pytest.mark.parametrize("ext", ["dwg", "dxf"])
-@pytest.mark.parametrize("route", ["cli", "python", "mcp"])
+@pytest.mark.parametrize("route", ["cli", "python"])
 @pytest.mark.parametrize("x", [0., 1e9, -1e9])
 def test_shifted_origin_preserves_changed_scope(tmp_path, ext, route, x):
     """A representable edit cannot disappear just because the drawing is georeferenced."""
@@ -102,7 +102,7 @@ def test_mixed_suffixes_are_not_averaged(tmp_path):
 
 def test_dimension_display_is_not_a_physical_scale():
     p = PUBLIC / "sample_AC1014.dwg"
-    for r in (run("measure", p, "--json"), mcp("cad_measure", file=str(p)),
+    for r in (run("measure", p, "--json"),
               cadpeek.stats_drawing(p), cadpeek.extract_loops(p)):
         assert r["total_net_area"] == pytest.approx(468115.984879)
         assert r.get("total_net_area_m2") is None
@@ -121,7 +121,6 @@ def test_dimension_display_is_not_a_physical_scale():
 def test_real_geometry_dependency(tmp_path):
     p = PUBLIC / "mechanical_example-imperial.dwg"
     r = run("query", p, "--dependencies", "362", "--json")
-    assert r == mcp("cad_query", file=str(p), dependencies="362")
     assert r == cadpeek.query_entities(p, dependencies="362")
     assert any(x["kind"] == "reactor" and x["handle_hex"] == "49C" for x in r["outgoing"])
     dep = next(x for x in r["incoming"] if x["handle_hex"] == "49C")
@@ -173,7 +172,7 @@ def test_real_lighting_readback_and_rejection(tmp_path):
         "assertions": [{"type": "changed_handles", "handles": [h]},
                        {"type": "position", "handle_hex": h, "expected": target, "tolerance": 1e-8}]}
     out = tmp_path / "light.dwg"
-    preview = mcp("cad_annotate", file=str(p), edit=dict(spec, dry_run=True), out=str(out))
+    preview = run("annotate", p, "--edit", "-", "-o", out, "--json", stdin=json.dumps(dict(spec, dry_run=True)))
     assert not out.exists() and not preview["published"]
     result = run("annotate", p, "--edit", "-", "-o", out, "--json", stdin=json.dumps(spec))
     assert result["published"] and result["readback_verified"]

@@ -488,31 +488,3 @@ def test_a6_measure_shares_doc_without_global_cache(tmp_path, monkeypatch, optio
     assert value["total_net_area"] == 100
     nodes = [json.loads(line)["node"] for line in trace.read_text().splitlines()]
     assert nodes.count("dwg.recover") == 1, nodes
-
-
-@pytest.mark.parametrize("verb,flag,scene_mb,reads", [
-    ("cad_measure", "loops", 0, 2),
-    ("cad_query", "instances", 0, 2),
-    # A warm scene carries query enrichment, so neither request needs a second decode.
-    ("cad_query", "instances", 128, 1),
-])
-def test_a6_mcp_reuses_document_only_within_request(tmp_path, verb, flag, scene_mb, reads):
-    path = _build_viewport_case(tmp_path, "RECT", "full")
-    trace = tmp_path / "reads.jsonl"
-    calls = [
-        {"jsonrpc": "2.0", "id": i, "method": "tools/call",
-         "params": {"name": verb, "arguments": {"file": str(path), flag: enabled}}}
-        for i, enabled in enumerate((False, True))
-    ]
-    proc = subprocess.run(
-        [_resolve_cli_bin(), "mcp"], text=True, capture_output=True, check=True, timeout=30,
-        input="".join(json.dumps(call) + "\n" for call in calls),
-        env=dict(os.environ, CADPEEK_DOC_CACHE_MB="0", CADPEEK_SCENE_CACHE_MB=str(scene_mb),
-                 CADPEEK_MCP_WORKERS="1",
-                 CADPEEK_TRACE_JSONL=str(trace)),
-    )
-    replies = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert sorted(r["id"] for r in replies) == [0, 1]
-    assert all(not r["result"]["isError"] for r in replies)
-    nodes = [json.loads(line)["node"] for line in trace.read_text().splitlines()]
-    assert nodes.count("dwg.recover") == reads, nodes

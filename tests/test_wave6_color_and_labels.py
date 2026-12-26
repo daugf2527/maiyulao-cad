@@ -176,28 +176,7 @@ def test_pr49_rejects_same_out_and_labels_path_and_nonfile_or_unwritable_targets
     assert cp_same.returncode != 0
     assert not (tmp_path / "same.jpg").exists()
 
-    # 2. MCP `overwrite: True` still rejects `out == labels_json`.
-    same_mcp = tmp_path / "same_mcp.jpg"
-    req_same = (
-        json.dumps(
-            _call_msg(
-                1,
-                "cad_render",
-                {
-                    "file": str(dxf),
-                    "out": str(same_mcp),
-                    "labels_json": str(same_mcp),
-                    "overwrite": True,
-                },
-            )
-        ).encode("utf-8")
-        + b"\n"
-    )
-    res_same = json.loads(_run_mcp_batch(req_same, cwd=tmp_path).stdout)["result"]
-    assert res_same["isError"] is True
-    assert json.loads(res_same["content"][0]["text"])["error_code"] == "INVALID_ARGS"
-
-    # 3. Directory and Unix socket targets fail fast before touching pre-existing image.
+    # 2. Directory and Unix socket targets fail fast before touching pre-existing image.
     guarded_img = tmp_path / "guarded.jpg"
     guarded_sentinel = b"PREEXISTING_IMAGE_SENTINEL"
     guarded_img.write_bytes(guarded_sentinel)
@@ -261,77 +240,6 @@ def test_pr49_rejects_same_out_and_labels_path_and_nonfile_or_unwritable_targets
             assert guarded_img.read_bytes() == guarded_sentinel
         finally:
             ro_dir.chmod(0o755)
-
-
-def test_pr49_mcp_idempotent_labels_json_and_explicit_overwrite_compat(tmp_path: Path) -> None:
-    (tmp_path / ".git").mkdir()
-    dxf = _make_simple_dxf(tmp_path / "plan.dxf")
-    out_img = tmp_path / "mcp_out.jpg"
-    labels_path = tmp_path / "mcp_labels.json"
-    victim = tmp_path / "mcp_victim.json"
-    victim_bytes = b'{"important":"mcp user data"}\n'
-    victim.write_bytes(victim_bytes)
-
-    reqs = b"".join(
-        [
-            # 1. Create fresh labels_json (overwrite omitted)
-            json.dumps(
-                _call_msg(
-                    1,
-                    "cad_render",
-                    {"file": str(dxf), "out": str(out_img), "labels_json": str(labels_path)},
-                )
-            ).encode("utf-8")
-            + b"\n",
-            # 2. Re-export onto existing valid labels_json without overwrite=True (idempotent)
-            json.dumps(
-                _call_msg(
-                    2,
-                    "cad_render",
-                    {"file": str(dxf), "out": str(out_img), "labels_json": str(labels_path)},
-                )
-            ).encode("utf-8")
-            + b"\n",
-            # 3. Refuse clobbering unrelated victim.json without overwrite=True
-            json.dumps(
-                _call_msg(
-                    3,
-                    "cad_render",
-                    {"file": str(dxf), "out": str(out_img), "labels_json": str(victim)},
-                )
-            ).encode("utf-8")
-            + b"\n",
-        ]
-    )
-    cp = _run_mcp_batch(reqs, cwd=tmp_path)
-    assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
-    by_id = {r["id"]: r["result"] for r in map(json.loads, cp.stdout.splitlines())}
-    assert by_id[1]["isError"] is False, by_id[1]
-    assert by_id[2]["isError"] is False, by_id[2]
-    assert by_id[3]["isError"] is True, by_id[3]
-    assert victim.read_bytes() == victim_bytes
-
-    # 4. Explicit overwrite=True permits overwriting unrelated regular file
-    req_ow = (
-        json.dumps(
-            _call_msg(
-                4,
-                "cad_crop",
-                {
-                    "file": str(dxf),
-                    "out": str(out_img),
-                    "labels_json": str(victim),
-                    "overwrite": True,
-                },
-            )
-        ).encode("utf-8")
-        + b"\n"
-    )
-    cp_ow = _run_mcp_batch(req_ow, cwd=tmp_path)
-    assert cp_ow.returncode == 0
-    res_ow = json.loads(cp_ow.stdout)["result"]
-    assert res_ow["isError"] is False, res_ow
-    assert json.loads(victim.read_text(encoding="utf-8"))["label_count"] >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -495,31 +403,3 @@ def test_issue45_inspect_and_query_preserve_24bit_rgb_across_inheritance_chains(
     assert len(lines) == 1
     assert lines[0].get("rgb") == [255, 128, 0]
     assert isinstance(lines[0]["aci"], int)
-
-    # 4. MCP `cad_inspect` and `cad_query` parity
-    mcp_reqs = b"".join(
-        [
-            json.dumps(_call_msg(1, "cad_inspect", {"file": str(dxf), "full": True})).encode("utf-8")
-            + b"\n",
-            json.dumps(
-                _call_msg(2, "cad_query", {"file": str(dxf), "types": "ANY_TEXT"})
-            ).encode("utf-8")
-            + b"\n",
-            json.dumps(
-                _call_msg(3, "cad_query", {"file": str(dxf), "text": "BLK_BYBLOCK_ON_ZERO"})
-            ).encode("utf-8")
-            + b"\n",
-        ]
-    )
-    cp_mcp = _run_mcp_batch(mcp_reqs, cwd=tmp_path)
-    assert cp_mcp.returncode == 0, cp_mcp.stderr.decode("utf-8", "replace")
-    mcp_res = {
-        r["id"]: json.loads(r["result"]["content"][0]["text"])
-        for r in map(json.loads, cp_mcp.stdout.splitlines())
-    }
-    mcp_ins_texts = {t["text"]: t for t in mcp_res[1]["texts"]}
-    mcp_q_texts = {e["text"]: e for e in mcp_res[2]["entities"] if e.get("text")}
-    for label in expected_orange_texts:
-        assert mcp_ins_texts[label]["rgb"] == [255, 128, 0]
-        assert mcp_q_texts[label]["rgb"] == [255, 128, 0]
-    assert mcp_res[3]["entities"][0]["rgb"] == [255, 128, 0]

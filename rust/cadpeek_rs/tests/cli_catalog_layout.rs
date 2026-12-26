@@ -1,9 +1,8 @@
 #![cfg(feature = "cli")]
 
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 const DRAWING: &str = concat!(
     "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
@@ -29,49 +28,6 @@ fn cli(args: &[&str]) -> (Output, Value) {
     let value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("invalid CLI JSON ({e}): {out:?}"));
     (out, value)
-}
-
-fn mcp_query(file: &Path, layout: &str) -> (bool, Value) {
-    mcp_query_with_protocol(file, layout, "2024-11-05")
-}
-
-fn mcp_query_with_protocol(file: &Path, layout: &str, protocol: &str) -> (bool, Value) {
-    let args = json!({"file": file, "layout": layout, "text": "ONLY",
-                      "offset": 1, "limit": 1});
-    mcp_query_args(args, protocol)
-}
-
-fn mcp_query_args(args: Value, protocol: &str) -> (bool, Value) {
-    let init = json!({
-        "jsonrpc": "2.0", "id": 0, "method": "initialize",
-        "params": {"protocolVersion": protocol, "capabilities": {},
-                   "clientInfo": {"name": "catalog-layout-test", "version": "0"}}
-    });
-    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                      "params": {"name": "cad_query", "arguments": args}});
-    let mut child = clean_command()
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{init}\n{call}").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let reply = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|response| response["id"] == 1)
-        .expect("MCP reply");
-    let result = &reply["result"];
-    let err = result["isError"].as_bool().unwrap_or(false);
-    let value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-    if protocol == "2025-06-18" && !err {
-        assert_eq!(result.get("structuredContent"), Some(&value));
-    } else {
-        assert!(result.get("structuredContent").is_none());
-    }
-    (err, value)
 }
 
 #[test]
@@ -109,17 +65,11 @@ fn directory_layout_search_does_not_use_catalog_built_for_another_layout() {
         let (out, value) = query(root_arg, layout);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(value, before_index);
-        assert_eq!(mcp_query(root, layout), (false, before_index.clone()));
     }
-    assert_eq!(
-        mcp_query_with_protocol(root, "Model", "2025-06-18"),
-        (false, before_index.clone()),
-    );
 
     let (out, paper) = query(root_arg, "Layout1");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(paper["results"][0]["matched_snippet"], "ONLY_PAPER_TOKEN");
-    assert_eq!(mcp_query(root, "Layout1"), (false, paper));
 
     let (out, default) = cli(&["query", root_arg, "--text", "ONLY", "--offset", "1", "--limit", "1", "--json"]);
     assert!(out.status.success(), "{out:?}");
@@ -130,7 +80,6 @@ fn directory_layout_search_does_not_use_catalog_built_for_another_layout() {
         let (out, value) = query(root_arg, layout);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(value, default);
-        assert_eq!(mcp_query(root, layout), (false, default.clone()));
     }
     let (out, standalone_auto) = query(standalone.to_str().unwrap(), "auto");
     assert!(out.status.success(), "{out:?}");
@@ -145,9 +94,6 @@ fn directory_layout_search_does_not_use_catalog_built_for_another_layout() {
         assert!(!out.status.success(), "{bad_layout}");
         assert_eq!(bad_layout["error_code"], "INVALID_ARGS", "{bad_layout}");
         assert!(bad_layout["message"].as_str().unwrap().contains(hint));
-        let (is_error, mcp_error) = mcp_query(path, layout);
-        assert!(is_error, "{mcp_error}");
-        assert_eq!(mcp_error["error_code"], "INVALID_ARGS", "{mcp_error}");
     }
 
     // A real drawing directory can also contain a catalog at its root.
@@ -159,12 +105,10 @@ fn directory_layout_search_does_not_use_catalog_built_for_another_layout() {
     let (out, colocated) = query(root_arg, "Model");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(colocated, before_index);
-    assert_eq!(mcp_query(root, "Model"), (false, before_index));
     let (out, colocated_auto) = query(root_arg, "auto");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(colocated_auto["catalog_dir"], root_arg);
     assert_eq!(colocated_auto["results"][0]["matched_snippet"], "ONLY_PAPER_TOKEN");
-    assert_eq!(mcp_query(root, "auto"), (false, colocated_auto));
 
     let first_drawing = root.join("a.dxf");
     let (out, both) = cli(&["query", first_drawing.to_str().unwrap(), "--layout", "all", "--text", "ONLY", "--json"]);
@@ -214,7 +158,6 @@ fn catalog_search_reports_drawings_that_failed_to_index() {
     check_failures(&live);
     assert_eq!(live["matched_drawings"], 2);
     assert_eq!(live["results"][0]["rel_path"], "good_b.dxf");
-    assert_eq!(mcp_query(root, "auto"), (false, live));
 
     let (out, built) = cli(&["inspect", root_arg, "--json"]);
     assert!(out.status.success(), "{out:?}");
@@ -225,11 +168,6 @@ fn catalog_search_reports_drawings_that_failed_to_index() {
     check_failures(&indexed);
     assert_eq!(indexed["matched_drawings"], 2);
     assert_eq!(indexed["results"][0]["rel_path"], "good_b.dxf");
-    assert_eq!(mcp_query(root, "auto"), (false, indexed.clone()));
-    assert_eq!(
-        mcp_query_with_protocol(root, "auto", "2025-06-18"),
-        (false, indexed)
-    );
 
     let standalone = root.join(".cadpeek_catalog");
     assert!(standalone.join("catalog_search.jsonl").is_file());
@@ -258,10 +196,6 @@ fn capped_index_keeps_coverage_warning_separate_from_search_pagination() {
     let search = |path: &Path, text: &str| {
         let (out, value) = cli(&["query", path.to_str().unwrap(), "--text", text, "--limit", "1", "--json"]);
         assert!(out.status.success(), "{out:?}");
-        let args = json!({"file": path, "text": text, "limit": 1});
-        for protocol in ["2024-11-05", "2025-06-18"] {
-            assert_eq!(mcp_query_args(args.clone(), protocol), (false, value.clone()));
-        }
         value
     };
     let live = search(dir, "BETA");

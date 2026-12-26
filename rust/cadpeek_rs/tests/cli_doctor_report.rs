@@ -471,21 +471,12 @@ fn doctor_never_prints_configured_paths() {
     assert!(!measure_dir.exists(), "doctor created the CADPEEK_MEASURE_CACHE_DIR directory");
 }
 
-/// `schema doctor --json` 的 json_output_keys 与 doctor --json 的顶层键序逐项相等，且都等于 DOCTOR_KEYS
+/// doctor --json 的顶层键序等于 DOCTOR_KEYS
 #[test]
 fn doctor_json_output_keys_match_payload() {
     let tmp = hermetic_tempdir();
     let doctor = run_json(tmp.path(), &["doctor", "--json"], &[]);
     assert_eq!(keys(&doctor), DOCTOR_KEYS);
-    let schema = run_json(tmp.path(), &["schema", "doctor", "--json"], &[]);
-    assert!(schema.contains_key("json_output_keys"), "schema doctor --json has no json_output_keys");
-    let listed: Vec<&str> = schema["json_output_keys"]
-        .as_array()
-        .expect("json_output_keys is an array")
-        .iter()
-        .map(|k| k.as_str().expect("json_output_keys entries are strings"))
-        .collect();
-    assert_eq!(listed, keys(&doctor));
 }
 
 /// 文本输出逐行带 TEXT_LABELS 标签：首行为 `cadpeek-rs <CORE_VERSION>`；Parser 行为锁文件中的完整版本；

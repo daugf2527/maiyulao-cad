@@ -23,7 +23,6 @@ def test_review_bind_reopen_and_plot(tmp_path, ext):
     original = p.read_bytes()
     proposal = cadpeek.query_entities(p, suggest_links=h)
     assert proposal == run("query", p, "--suggest-links", h, "--json")
-    assert proposal == mcp("cad_query", file=str(p), suggest_links=h)
     assert p.read_bytes() == original
     assert proposal["status"] == "review_required"
     assert proposal["witnesses"] == [[2000, 0], [2900, 0]]
@@ -41,7 +40,7 @@ def test_review_bind_reopen_and_plot(tmp_path, ext):
     with pytest.raises(ValueError, match="no persistent parameter"):
         cadpeek.edit_drawing(p, {**request, "operations": [update]}, changed)
     assert not changed.exists()
-    bind = mcp("cad_annotate", file=str(p), out=str(bound), edit=request)
+    bind = run("annotate", p, "--edit", "-", "-o", bound, "--json", stdin=json.dumps(request))
     assert (
         run("query", bound, "--suggest-links", h, "--json")["status"] == "already_bound"
     )
@@ -262,16 +261,8 @@ plot_style{{
     with pytest.raises(ValueError, match="supply"):
         cadpeek.export_pdf(p, out, layout="P50", plot=True)
     assert not out.exists()
-    args = {"stb_layers": json.dumps({"Ink": "Heavy"})} if named else {}
-    mcp(
-        "cad_render",
-        file=str(p),
-        out=str(out),
-        layout="P50",
-        plot=True,
-        ctb=str(style),
-        **args,
-    )
+    extra = ["--stb-layers", json.dumps({"Ink": "Heavy"})] if named else []
+    run("render", p, "-o", out, "--layout", "P50", "--plot", "--ctb", style, *extra, "--json")
     with pdf.open(out) as doc:
         (line,) = [d for d in doc[0].get_drawings() if d["type"] == "s"]
         assert line["width"] * MM == pytest.approx(1.2)

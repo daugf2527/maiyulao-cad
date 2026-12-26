@@ -179,7 +179,7 @@ def test_angular_seam_and_engineering_dimensions(tmp_path, ext):
             },
         ],
     }
-    r = mcp("cad_annotate", create=spec, out=str(p))
+    r = run("annotate", "--create", "-", "-o", p, "--json", stdin=json.dumps(spec))
     assert r["readback_verified"]
     info = run("inspect", p, "--json")["inspect"]
     assert sorted(d["measured_cad"] for d in info["dims"]) == pytest.approx(
@@ -252,7 +252,7 @@ def test_reopen_and_change_only_37_of_100(tmp_path, ext):
             }
         ],
     }
-    result = mcp("cad_annotate", file=str(src), edit=edit, out=str(out))
+    result = run("annotate", src, "--edit", "-", "-o", out, "--json", stdin=json.dumps(edit))
     assert result["associations_updated"] and not result["entities"]
     assert len(result["changes"][0]["target_handles"]) == 6
     instances = run("query", out, "--type", "INSERT", "--json")["instances"]

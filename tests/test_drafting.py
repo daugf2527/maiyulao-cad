@@ -27,7 +27,7 @@ def edit(path, receipt, out, *operations):
 @pytest.mark.parametrize("ext", ["dwg", "dxf"])
 def test_opening_without_requery(tmp_path, ext):
     src, dest, final = (tmp_path / f"{name}.{ext}" for name in ("src", "dest", "final"))
-    r = mcp("cad_annotate", create=json.loads(OPENING.read_text()), out=str(src))
+    r = run("annotate", "--create", "-", "-o", src, "--json", stdin=OPENING.read_text())
     rows = r["entities"]
     assert (
         r["entities_created"] == len(rows) == len({x["handle_hex"] for x in rows}) == 7
@@ -319,33 +319,25 @@ def test_instance_query_and_mcp_error(tmp_path):
     assert cadpeek.query_entities(p, count_only=True)["total"] == 410
     assert run("query", p, "--type", "INSERT", "--count-only", "--json")["total"] == 205
     for key in ("block_name", "layer"):
-        counts = mcp("cad_query", file=str(p), types=["INSERT"], group_by=key, limit=1)
+        counts = run("query", p, "--type", "INSERT", "--group-by", key, "--limit", "1", "--json")
         assert counts["total"] == 205 and "instances" not in counts
         assert counts["groups"] == [
             {key: "PAIR" if key == "block_name" else "0", "count": 205}
         ]
-    args = {
-        "create": {
-            "units": "mm",
-            "entities": [
-                {"type": "circle", "center": [0, 0], "radius": 1, "bogus": True}
-            ],
-        },
-        "out": str(tmp_path / "bad.dxf"),
+    bad_spec = {
+        "units": "mm",
+        "entities": [
+            {"type": "circle", "center": [0, 0], "radius": 1, "bogus": True}
+        ],
     }
-    request = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": "cad_annotate", "arguments": args},
-    }
-    result = json.loads(
-        subprocess.check_output(
-            [CLI, "mcp"], input=json.dumps(request) + "\n", text=True, timeout=30
-        )
-    )["result"]
-    assert (
-        result["isError"]
-        and json.loads(result["content"][0]["text"])["error_code"] == "INVALID_ARGS"
+    bad_out = tmp_path / "bad.dxf"
+    proc = subprocess.run(
+        [CLI, "annotate", "--create", "-", "-o", str(bad_out), "--json"],
+        input=json.dumps(bad_spec),
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
-    assert not Path(args["out"]).exists()
+    assert proc.returncode != 0
+    assert json.loads(proc.stdout)["error_code"] == "INVALID_ARGS"
+    assert not bad_out.exists()

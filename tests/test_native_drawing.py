@@ -38,7 +38,7 @@ def test_mixed_edit(tmp_path, ext):
     ]
     spec = {"snapshot_version": data["snapshot_version"],
             "operations": [dict(op=op, etype=t, handle_hex=handles[t], **args) for t, op, args in actions]}
-    result = mcp("cad_annotate", file=str(src), edit=spec, out=str(out))
+    result = run("annotate", src, "--edit", "-", "-o", out, "--json", stdin=json.dumps(spec))
     assert result["readback_verified"] and result["scope"] == "model_entities"
     assert src.read_bytes() == original
     copied = result["changes"][2]["new_handle_hex"]
@@ -134,7 +134,7 @@ def test_requery_copy_in_multiple_views(tmp_path, ext):
         {"center": [160, 70], "size": [80, 100], "view_center": [100, 20], "view_height": 80},
     ]})
     path = tmp_path / f"original.{ext}"
-    result = mcp("cad_annotate", create=spec, out=str(path))
+    result = run("annotate", "--create", "-", "-o", path, "--json", stdin=json.dumps(spec))
     assert result["layouts_created"] == 2 and result["viewports_created"] == 3
     projected = cadpeek.query_entities(path, layout="Layout1")["entities"]
     ellipse, = [i for i in projected if i["etype"] == "ELLIPSE"]

@@ -13,7 +13,6 @@
 mod measure_cache;
 
 use _rust_core::block_defs;
-use _rust_core::cli_schema as schema;
 use _rust_core::domains::{
     aec, attach_axis_locations_to_json_with_pack, locate_items_with_grid, AxisGridSummary,
 };
@@ -192,8 +191,6 @@ fn configure_global_rayon_pool() -> Result<(), String> {
     Ok(())
 }
 use serde_json::{json, Value};
-#[cfg(test)]
-use std::collections::HashSet;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -1263,18 +1260,6 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Machine-readable command & parameter schema introspection for AI Agents
-    #[command(after_long_help = "\
-EXAMPLES:
-  maiyulao-cad schema
-  maiyulao-cad schema render")]
-    Schema {
-        /// Optional subcommand name (core primitive or legacy alias)
-        command: Option<String>,
-        /// Compatibility flag (schema always outputs JSON)
-        #[arg(long)]
-        json: bool,
-    },
     /// Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (exposes embedded JS/TS compiler tool `cad_eval` by default)
     #[command(after_long_help = "\
 EXAMPLES:
@@ -1285,9 +1270,6 @@ AI AGENT NOTES:
   (protocolVersion 2024-11-05 / 2025-06-18 / 2025-11-25). Exposes the embedded Rust
   JS/TS CAD compiler tool `cad_eval` by default.")]
     Mcp {
-        /// Hidden test/legacy MCP tool exposure profile
-        #[arg(long, default_value = "compiler", hide = true, value_parser = ["compiler", "core", "full", "aec", "mcad", "extended"])]
-        profile: String,
         /// Optional workspace root directory permitted for MCP disk output paths
         #[arg(long)]
         workspace: Option<String>,
@@ -2638,7 +2620,7 @@ fn run() -> Result<(), CadError> {
     }
     if !matches!(
         cli.command,
-        Commands::Doctor { .. } | Commands::Schema { .. } | Commands::Eval { dts: true, .. }
+        Commands::Doctor { .. } | Commands::Eval { dts: true, .. }
     ) {
         configure_global_rayon_pool()?;
     }
@@ -4910,15 +4892,7 @@ fn run() -> Result<(), CadError> {
         } => {
             execute_catalog_search_cmd(&catalog_dir, &query, regex, limit, json)?;
         }
-        Commands::Schema { command, json: _ } => {
-            let val = match command {
-                Some(ref cmd) => schema::build_command_schema(cmd)?,
-                None => schema::build_top_schema(),
-            };
-            print_json_pretty(&val)?;
-        }
         Commands::Mcp {
-            profile,
             workspace,
             allow_external_output,
         } => {
@@ -4927,7 +4901,6 @@ fn run() -> Result<(), CadError> {
                 None => None,
             };
             let cfg = McpServerConfig {
-                profile,
                 workspace: ws,
                 allow_external_output,
                 allow_external_xrefs: cli.allow_external_xrefs,
@@ -5464,63 +5437,6 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_builders_cover_commands() {
-        let top = schema::build_top_schema();
-        let cmds = top["commands"].as_array().unwrap();
-        assert_eq!(cmds.len(), 11);
-        let top_names: Vec<&str> = cmds.iter().filter_map(|c| c["name"].as_str()).collect();
-        assert_eq!(
-            top_names,
-            vec![
-                "inspect", "query", "measure", "render", "audit", "diff", "annotate", "doctor",
-                "schema", "mcp", "eval",
-            ]
-        );
-        let legacy = top["legacy_aliases"].as_array().unwrap();
-        assert_eq!(legacy.len(), 16);
-
-        for name in [
-            "doctor",
-            "inspect",
-            "search",
-            "query",
-            "match-symbol",
-            "axes",
-            "cross-check",
-            "overlay-check",
-            "pmi",
-            "measure",
-            "render",
-            "loops",
-            "crop",
-            "pdf",
-            "frames",
-            "stats",
-            "audit",
-            "diff",
-            "tile",
-            "batch",
-            "catalog-search",
-            "schema",
-            "mcp",
-            "eval",
-            "svg",
-            "health",
-            "annotate",
-        ] {
-            let s = schema::build_command_schema(name).unwrap();
-            assert_eq!(s["command"], name);
-        }
-        let crop = schema::build_command_schema("crop").unwrap();
-        assert!(crop["flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["name"] == "--labels-json"));
-        assert!(schema::build_command_schema("unknown_cmd").is_err());
-    }
-
-    #[test]
     fn test_cli_flags_query_loops_stats_batch_and_negative_bbox() {
         let q = Cli::try_parse_from([
             "maiyulao-cad",
@@ -5802,9 +5718,6 @@ mod tests {
             "system"
         };
         assert_eq!(payload["allocator"], expected);
-        let doc_schema = schema::build_command_schema("doctor").unwrap();
-        let keys = doc_schema["json_output_keys"].as_array().unwrap();
-        assert!(keys.iter().any(|k| k == "allocator"));
     }
 
     #[test]
@@ -5875,7 +5788,7 @@ mod tests {
             visible,
             vec![
                 "annotate", "audit", "diff", "doctor", "eval", "inspect", "mcp", "measure",
-                "query", "render", "schema",
+                "query", "render",
             ]
         );
 
@@ -5992,37 +5905,10 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["maiyulao-cad", "mcp"]).unwrap().command,
             Commands::Mcp {
-                profile,
                 workspace: None,
                 allow_external_output: false
-            } if profile == "compiler"
+            }
         ));
-        assert!(matches!(
-            Cli::try_parse_from(["maiyulao-cad", "mcp", "--profile", "core"]).unwrap().command,
-            Commands::Mcp {
-                profile,
-                workspace: None,
-                allow_external_output: false
-            } if profile == "core"
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["maiyulao-cad", "mcp", "--profile", "full"]).unwrap().command,
-            Commands::Mcp {
-                profile,
-                workspace: None,
-                allow_external_output: false
-            } if profile == "full"
-        ));
-        {
-            use clap::CommandFactory;
-            let top_cmd = Cli::command();
-            let mcp_cmd = top_cmd.find_subcommand("mcp").expect("mcp subcommand");
-            let profile_arg = mcp_cmd
-                .get_arguments()
-                .find(|a| a.get_long() == Some("profile"))
-                .expect("mcp --profile argument");
-            assert!(profile_arg.is_hide_set(), "mcp --profile must be hidden from public --help");
-        }
         assert!(matches!(
             Cli::try_parse_from([
                 "maiyulao-cad",
@@ -6069,143 +5955,6 @@ mod tests {
     }
 
     #[test]
-    fn test_v6_schema_matches_all_clap_core_flags() {
-        use clap::CommandFactory;
-        let top_cmd = Cli::command();
-        let top_schema = schema::build_top_schema();
-        let top_text = top_schema.to_string();
-        assert!(top_text.contains("--allow-external-xrefs"));
-        assert!(top_text.contains("--include-nonplot-layers"));
-        assert!(top_text.contains("--allow-lossy-dwg"));
-        assert!(top_text.contains("--gap-tol"));
-        assert!(top_text.contains("--include-occluded"));
-
-        let clap_globals: HashSet<String> = top_cmd
-            .get_arguments()
-            .filter(|a| a.is_global_set())
-            .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
-            .collect();
-        let spec_globals: HashSet<String> = top_schema["global_flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-        assert_eq!(
-            clap_globals, spec_globals,
-            "Top-level global_flags drift between Clap AST and command_spec!"
-        );
-
-        let domain_hidden = ["axes", "cross-check", "overlay-check", "pmi"];
-        for sub in top_cmd.get_subcommands() {
-            let name = sub.get_name();
-            if sub.is_hide_set() && !domain_hidden.contains(&name) {
-                continue;
-            }
-            let sch = schema::build_command_schema(name)
-                .unwrap_or_else(|e| panic!("missing schema for subcommand '{name}': {e}"));
-            let sch_flags_map: std::collections::HashMap<String, &serde_json::Value> = sch["flags"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|f| f["name"].as_str().map(|s| (s.to_string(), f)))
-                .collect();
-            let sch_flags: HashSet<String> = sch_flags_map.keys().cloned().collect();
-            let mut clap_flags: HashSet<String> = clap_globals.clone();
-            for arg in sub.get_arguments() {
-                let Some(long_name) = arg.get_long() else {
-                    continue;
-                };
-                if matches!(long_name, "help" | "version" | "allow-external-xrefs") {
-                    continue;
-                }
-                let flag = format!("--{long_name}");
-                clap_flags.insert(flag.clone());
-                assert!(
-                    sch_flags.contains(&flag),
-                    "CLI/Schema drift on '{name}': Clap flag '{flag}' missing from command_spec! schema={sch_flags:?}"
-                );
-                // Short flag & boolean-vs-value type check
-                let spec_entry = sch_flags_map[&flag];
-                if let Some(sh) = arg.get_short() {
-                    let expected_short = format!("-{sh}");
-                    assert_eq!(
-                        spec_entry.get("short").and_then(|v| v.as_str()),
-                        Some(expected_short.as_str()),
-                        "Short flag mismatch on '{name} {flag}'"
-                    );
-                }
-                let clap_is_bool = matches!(
-                    arg.get_action(),
-                    clap::ArgAction::SetTrue | clap::ArgAction::SetFalse | clap::ArgAction::Count
-                );
-                let spec_is_bool = spec_entry.get("type").and_then(|v| v.as_str()) == Some("bool");
-                assert_eq!(
-                    clap_is_bool, spec_is_bool,
-                    "Bool type mismatch on '{name} {flag}': clap_is_bool={clap_is_bool}, spec={spec_entry}"
-                );
-                if let Some(enum_arr) = spec_entry.get("enum").and_then(|v| v.as_array()) {
-                    let clap_possible: Vec<String> = arg
-                        .get_possible_values()
-                        .into_iter()
-                        .map(|pv| pv.get_name().to_string())
-                        .collect();
-                    if !clap_possible.is_empty() {
-                        let spec_enum: Vec<String> = enum_arr
-                            .iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect();
-                        for expected_val in &spec_enum {
-                            assert!(
-                                clap_possible.contains(expected_val),
-                                "Enum value '{expected_val}' declared in schema for '{name} {flag}' is rejected by Clap value_parser={clap_possible:?}"
-                            );
-                        }
-                    }
-                }
-            }
-            // Reverse direction: every flag in command_spec MUST exist on the Clap subcommand!
-            for sflag in &sch_flags {
-                assert!(
-                    clap_flags.contains(sflag),
-                    "Reverse CLI/Schema drift on '{name}': command_spec flag '{sflag}' does NOT exist on Clap AST! clap={clap_flags:?}"
-                );
-            }
-            // Positional argument bidirectional check
-            let clap_pos: HashSet<String> = sub
-                .get_positionals()
-                .map(|a| a.get_id().as_str().to_string())
-                .collect();
-            let spec_pos: HashSet<String> = sch["args"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|a| a["name"].as_str().map(String::from))
-                .collect();
-            assert_eq!(
-                clap_pos.len(),
-                spec_pos.len(),
-                "Positional count mismatch on '{name}': clap={clap_pos:?}, spec={spec_pos:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_clap_ast_matches_command_spec_1_to_1() {
-        use clap::CommandFactory;
-        let top_cmd = Cli::command();
-        // Verify all 7 core verbs + 3 meta commands + 16 legacy aliases are registered in command_spec
-        for sub in top_cmd.get_subcommands() {
-            let name = sub.get_name();
-            let spec = cad_plugin_api::find_command_spec(name)
-                .unwrap_or_else(|| panic!("Clap subcommand '{name}' missing from cad_plugin_api::COMMAND_SPECS"));
-            assert_eq!(spec.name, name);
-        }
-        // Verify MCP <-> CLI parity self-check from cad-plugin-api
-        cad_plugin_api::verify_cli_mcp_flag_parity().expect("cad_plugin_api CLI<->MCP parity must pass");
-    }
-
-    #[test]
     fn budget_tokens_help_says_agent_fields_are_not_counted() {
         // The --help text and the schema/tools/list description are written separately and must
         // both say that the agent fields attached after pruning fall outside the budget.
@@ -6218,14 +5967,6 @@ mod tests {
             .expect("budget_tokens argument");
         let help = arg.get_help().expect("budget_tokens help").to_string();
         assert!(help.contains(PHRASE), "--help: {help}");
-        let spec = cad_plugin_api::find_command_spec("inspect").expect("inspect command spec");
-        let description = spec
-            .args
-            .iter()
-            .find(|a| a.name == "budget_tokens")
-            .expect("budget_tokens arg spec")
-            .description;
-        assert!(description.contains(PHRASE), "spec: {description}");
     }
 
     struct FailingWriter {

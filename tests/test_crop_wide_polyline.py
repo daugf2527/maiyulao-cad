@@ -32,22 +32,7 @@ def _crop_cli(binary, drawing, bbox, out):
     ))
 
 
-def _crop_mcp(binary, drawing, bbox, out):
-    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "cad_crop", "arguments": {
-                "file": str(drawing), "out": str(out), "layout": "Model", "no_rotate": True,
-                "max_px": 480, "bbox": bbox}}}
-    reply = json.loads(subprocess.check_output(
-        [binary, "mcp", "--profile", "full", "--workspace", str(drawing.parent)],
-        input=(json.dumps(call) + "\n").encode(),
-        timeout=30,
-    ))
-    result = reply["result"]
-    assert not result.get("isError"), result
-    return json.loads(result["content"][0]["text"])
-
-
-@pytest.mark.parametrize("transport", [_crop_cli, _crop_mcp], ids=["cli", "mcp"])
+@pytest.mark.parametrize("transport", [_crop_cli], ids=["cli"])
 @pytest.mark.parametrize(
     ("vertices", "painted_bbox", "blank_bbox"),
     [

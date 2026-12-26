@@ -19,7 +19,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
 
   --phase p1 (adds on top of p0):
-    6. `cli_schema.rs <= 80` lines & uses `cad_plugin_api::command_spec`.
+    6. Core crate boundaries enforced across workspace crates.
     7. Production `impl CustomObjectEnabler >= 4` and `impl DomainAnalyzer >= 3`.
     8. `Instant::now()` wall-clock cutoffs == 0 in kernel geometry/layout modules.
 
@@ -447,11 +447,6 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
 
 def check_p1() -> list[str]:
     errors: list[str] = []
-    cs = SRC_ROOT / "cli_schema.rs"
-    if cs.exists():
-        n = len(cs.read_text(encoding="utf-8").splitlines())
-        if n > 80:
-            errors.append(f"[P1-SCHEMA] cli_schema.rs has {n} lines > 80 (must delegate to command_spec)")
     enablers = 0
     analyzers = 0
     for p in sorted((REPO / "rust").rglob("*.rs")):
@@ -1143,7 +1138,6 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     mcp_allowed_l5 = {
         "rust/cadpeek_rs/src/lib.rs",
         "rust/cadpeek_rs/src/mcp_stdio.rs",
-        "rust/cadpeek_rs/src/cli_schema.rs",
         "rust/cadpeek_rs/src/runtime_report.rs",
         "rust/cadpeek_rs/src/command_dispatch.rs",
         "rust/cadpeek_rs/src/pyo3_bindings.rs",
@@ -1293,7 +1287,6 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/crates/cad-enablers/src/dynamic_blocks.rs": 1,
     "rust/crates/cad-kernel/src/canonical_scene.rs": 1,
     "rust/crates/cad-kernel/src/expander.rs": 4,
-    "rust/crates/cad-plugin-api/src/command_spec.rs": 3,
     "rust/crates/cad-scene-ir/src/fidelity_ext.rs": 1,
     "rust/crates/cad-scene-ir/src/geometry_core.rs": 6,
     "rust/crates/cad-scene-ir/src/scale_consensus.rs": 1,
@@ -1314,7 +1307,6 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/batch_frames/csv_export.rs": 4,
     "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 22,
     "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 1,
-    "rust/cadpeek_rs/src/cli_schema.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/construction_ir.rs": 58,
     "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 16,
     "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 3,
@@ -1379,10 +1371,10 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs": 2,
     "rust/cadpeek_rs/src/lib.rs": 13,
-    "rust/cadpeek_rs/src/mcp_stdio.rs": 9,
-    "rust/cadpeek_rs/src/mcp_stdio/policy.rs": 5,
+    "rust/cadpeek_rs/src/mcp_stdio.rs": 7,
+    "rust/cadpeek_rs/src/mcp_stdio/policy.rs": 3,
     "rust/cadpeek_rs/src/mcp_stdio/prompts.rs": 1,
-    "rust/cadpeek_rs/src/mcp_stdio/runtime.rs": 4,
+    "rust/cadpeek_rs/src/mcp_stdio/runtime.rs": 3,
     "rust/cadpeek_rs/src/measure_search.rs": 13,
     "rust/cadpeek_rs/src/native_enablers_bridge.rs": 1,
     "rust/cadpeek_rs/src/pdf_export.rs": 8,
@@ -1406,7 +1398,6 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/writeback/mod.rs": 2,
     "rust/cadpeek_rs/src/writeback/references.rs": 3,
     "rust/crates/cad-kernel/src/format_units.rs": 1,
-    "rust/crates/cad-plugin-api/src/command_spec.rs": 3,
     "rust/crates/cad-plugin-api/src/elicitation.rs": 1,
     "rust/crates/cad-plugin-api/src/rule_pack.rs": 10,
     "rust/crates/cad-render-assets/src/ctb.rs": 3,
@@ -1497,11 +1488,7 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs", "apply_wipeout_and_xref_texts"): 151,
     ("rust/cadpeek_rs/src/inspect_engine/table_extract.rs", "extract_table_entity"): 310,
     ("rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs", "on_entity"): 176,
-    ("rust/cadpeek_rs/src/mcp_stdio.rs", "measure_with_context"): 484,
-    ("rust/cadpeek_rs/src/mcp_stdio.rs", "query_with_context"): 466,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "read_next_mcp_message_ex"): 221,
-    ("rust/cadpeek_rs/src/mcp_stdio.rs", "tool_cad_audit"): 227,
-    ("rust/cadpeek_rs/src/mcp_stdio.rs", "tool_cad_render"): 198,
     ("rust/cadpeek_rs/src/measure_search.rs", "collect_quantities"): 162,
     ("rust/cadpeek_rs/src/measure_search.rs", "search_inspect_output_with_opts"): 341,
     ("rust/cadpeek_rs/src/measure_search.rs", "stats_impl_with_opts"): 429,
@@ -1557,8 +1544,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-kernel/src/expander.rs", "visit_entity_rec"): 158,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_insert_rec"): 320,
     ("rust/crates/cad-kernel/src/format_units.rs", "detect_declared_unit_vote_from_texts"): 232,
-    ("rust/crates/cad-plugin-api/src/command_spec.rs", "typed_output_properties"): 169,
-    ("rust/crates/cad-plugin-api/src/command_spec.rs", "verify_single_spec_parity"): 178,
     ("rust/crates/cad-plugin-api/src/elicitation.rs", "collect_scene_ambiguities_into"): 985,
     ("rust/crates/cad-runtime/src/block_defs.rs", "collect_block_def_postorder"): 234,
     ("rust/crates/cad-scene-ir/src/doc_loader.rs", "load_cad_doc_typed"): 258,

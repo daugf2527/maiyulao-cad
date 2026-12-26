@@ -106,37 +106,7 @@ def test_title_block_iso_xdata_1005_cli_mcp_pyo3_strict_contract(tmp_path: Path)
     assert "0x54B->0" in (js.get("error") or js.get("message") or "")
     assert existing_dxf.read_bytes() == b"KEEP_ME_INTACT_CLI"
 
-    # 4. MCP cad_annotate(strict_lossless=true) refuses DXF and preserves existing target
-    existing_mcp = tmp_path / "tb_mcp_strict.dxf"
-    existing_mcp.write_bytes(b"KEEP_ME_INTACT_MCP")
-    req = json.dumps({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "cad_annotate",
-            "arguments": {
-                "file": str(src),
-                "out": str(existing_mcp),
-                "notes": [{"x": 0.0, "y": 0.0, "message": "MCP_STRICT"}],
-                "strict_lossless": True,
-            },
-        },
-    }) + "\n"
-    cp = subprocess.run(
-        [str(_cli_bin()), "mcp", "--workspace", str(tmp_path)],
-        input=req,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert cp.returncode == 0, cp.stderr
-    resp = json.loads(cp.stdout.strip().splitlines()[0])
-    assert resp["result"]["isError"] is True
-    assert "LOSSY_WRITE_REFUSED" in resp["result"]["content"][0]["text"]
-    assert existing_mcp.read_bytes() == b"KEEP_ME_INTACT_MCP"
-
-    # 5. PyO3 annotate_review_dxf_json(strict_lossless=True) refuses DXF and preserves target
+    # 4. PyO3 annotate_review_dxf_json(strict_lossless=True) refuses DXF and preserves target
     existing_py = tmp_path / "tb_pyo3_strict.dxf"
     existing_py.write_bytes(b"KEEP_ME_INTACT_PYO3")
     with pytest.raises(Exception, match="LOSSY_WRITE_REFUSED"):

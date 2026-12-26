@@ -478,7 +478,7 @@ def test_v6_18_top_right_din_jis_three_line_table_and_2line_note(tmp_path: Path)
     assert len(insc.get("design_notes") or []) >= 1
 
 
-def test_v6_19_query_text_schema_invariant_and_schema_flags(tmp_path: Path):
+def test_v6_19_query_text_schema_invariant(tmp_path: Path):
     d = ezdxf.new("R2018")
     bk = d.blocks.new("PUMP")
     bk.add_text("VALVE_X", dxfattribs={"height": 5})
@@ -487,12 +487,8 @@ def test_v6_19_query_text_schema_invariant_and_schema_flags(tmp_path: Path):
     d.saveas(fp)
     _, _, _, qa = _run_cli("query", fp, "--text", "VALVE_X", "--json")
     _, _, _, qb = _run_cli("query", fp, "--text", "VALVE_X", "--block", "PUMP", "--json")
-    _, _, _, jsch = _run_cli("schema", "--json")
     assert "entities" in qa and "entities" in qb
     assert len(qa["entities"]) >= 1 and len(qb["entities"]) >= 1
-    sch_text = json.dumps(jsch)
-    for fl in ("--include-nonplot-layers", "--allow-lossy-dwg", "--gap-tol", "--include-occluded", "--allow-external-xrefs"):
-        assert fl in sch_text
 
 
 def test_inspect_only_reports_missing_font_when_geometry_needs_text(tmp_path: Path):

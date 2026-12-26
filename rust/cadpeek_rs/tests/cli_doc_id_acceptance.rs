@@ -13,23 +13,13 @@
 //! 全部 ASCII）；无外参公开样本 sample_AC1015.dwg 与 title_block-iso.dwg。项目图成员（目录与 .dst）不在本矩阵内。
 //! 子进程清除所有 CADPEEK_* / MAIYULAO_* 变量，临时目录根建空 .git 边界，不使用 --context / --save-context。
 //! 只用跨平台 API（不用 Unix 专有接口、符号链接或写死的临时目录），Windows 上同样以 debug 构建运行。
-use serde_json::{json, Map, Value};
-use std::io::{BufRead, BufReader, Write};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 pub mod support;
 use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
-/// MCP 读取与退出等待的存活性上限（存活性检查，非性能断言）
-const LIVENESS: Duration = Duration::from_secs(120);
-
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-
-/// 6 个读动词（CLI 子命令名 = MCP 工具名去掉 cad_ 前缀）
+/// 6 个读动词（CLI 子命令名）
 const VERBS: [&str; 6] = ["inspect", "query", "measure", "render", "audit", "diff"];
 
 /// 公开样本 xref_office：宿主图纸、宿主引用的外参子图、未被引用的替换件
@@ -45,23 +35,14 @@ const NO_XREF_SAMPLES: [&str; 2] = ["sample_AC1015.dwg", "title_block-iso.dwg"];
 /// 合成闭包的外参子图数 N：同目录 c1.dxf 与子目录 sub/c2.dxf
 const CLOSURE_CHILDREN: u64 = 2;
 
-/// query、measure、render、diff 的子图解析上限 N：每个子图至多解析 1 次；diff 的这 N 次是为求 file_b 的
-/// 闭包身份新增的解析（登记为显式偏离，接入前 diff 不解析子图）
+/// query、measure、render、diff 的子图解析上限 N
 const SINGLE_PARSE_CHILD_PARSES: u64 = CLOSURE_CHILDREN;
 
-/// inspect 的子图解析上限 2N，取自文档身份 spike 一节基线表，非身份引入：smart bbox 与场景构建各解析每个
-/// 子图 1 次（子图缓存只在单次外参解析内有效）
+/// inspect 的子图解析上限 2N
 const INSPECT_CHILD_PARSES: u64 = 2 * CLOSURE_CHILDREN;
 
-/// audit 的子图解析上限 3N，取自文档身份 spike 一节基线表，非身份引入：内嵌 inspect 每个子图解析 2 次；同一
-/// 场景键（宿主路径、解析后的具体布局名、旋转、外参策略）尚未在会话中由 measure 或 audit 构建过时（CLI 冷请求、
-/// 会话中首次加载该宿主、会话中之前只调用过 query），场景构建再解析 1 次。query 的场景键布局为 auto，audit 解析
-/// 为具体布局名，键不同，因此先 query 不会让 audit 命中场景缓存
+/// audit 的子图解析上限 3N（CLI 冷请求）
 const AUDIT_CHILD_PARSES_SCENE_BUILT: u64 = 3 * CLOSURE_CHILDREN;
-
-/// audit 的子图解析上限 2N，取自文档身份 spike 一节基线表，非身份引入：同一场景键已在会话中由 measure 或 audit
-/// 构建过时命中场景缓存，只剩内嵌 inspect 的 2 次
-const AUDIT_CHILD_PARSES_SCENE_CACHED: u64 = 2 * CLOSURE_CHILDREN;
 
 /// R3 原文的宿主全量哈希上限（每请求）
 const R3_HOST_HASHES: u64 = 2;
@@ -232,18 +213,6 @@ fn cli_args<'a>(verb: &'static str, sample: &'a Sample, png: &'a Path) -> Vec<&'
     }
 }
 
-/// 与 cli_args 等价的 MCP 工具名与参数
-fn mcp_call(verb: &str, sample: &Sample, png: &Path) -> (String, Value) {
-    let host = path_str(&sample.host);
-    let arguments = match verb {
-        "query" => json!({"file": host, "limit": 1}),
-        "render" => json!({"file": host, "out": path_str(png)}),
-        "diff" => json!({"file_a": path_str(&sample.other), "file_b": host}),
-        _ => json!({"file": host}),
-    };
-    (format!("cad_{verb}"), arguments)
-}
-
 fn parse_json(tag: &str, bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).unwrap_or_else(|e| panic!("{tag}: output is not JSON ({e})"))
 }
@@ -384,175 +353,25 @@ fn assert_single_derivation<'a>(
     obj
 }
 
-/// 合成闭包上一个动词请求的子图解析上限；scene_key_built 表示同一场景键已在会话中由 measure 或 audit 构建过
-fn child_parse_limit(verb: &str, scene_key_built: bool) -> u64 {
+/// 6 个读动词冷请求的子图解析上限
+fn child_parse_limit(verb: &str) -> u64 {
     match verb {
         "inspect" => INSPECT_CHILD_PARSES,
-        "audit" if scene_key_built => AUDIT_CHILD_PARSES_SCENE_CACHED,
         "audit" => AUDIT_CHILD_PARSES_SCENE_BUILT,
         _ => SINGLE_PARSE_CHILD_PARSES,
     }
 }
 
-/// `maiyulao-cad mcp` 子进程：stdin 逐行写 JSON-RPC，stdout 由读线程逐行送入 mpsc
-struct McpSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Receiver<std::io::Result<String>>,
-    reader: Option<JoinHandle<()>>,
-}
-
-impl McpSession {
-    /// trace 为 Some 时设置 CADPEEK_TRACE_JSONL 与 CADPEEK_VERIFY_CONTENT=1
-    fn spawn(trace: Option<&Path>) -> Self {
-        let mut cmd = hermetic_cmd();
-        // 输出写进各用例自己的临时目录，与 MCP 输出沙箱无关，故放开外部输出
-        cmd.args(["mcp", "--allow-external-output"]);
-        if let Some(trace) = trace {
-            cmd.env("CADPEEK_TRACE_JSONL", trace).env("CADPEEK_VERIFY_CONTENT", "1");
-        }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn maiyulao-cad mcp");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("piped stdout");
-        let (tx, lines) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let failed = line.is_err();
-                if tx.send(line).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        McpSession {
-            child,
-            stdin,
-            lines,
-            reader: Some(reader),
-        }
-    }
-
-    /// 一次只发一个请求：写一行纯 JSON，再读取输出直到出现同一 id 的响应（跳过不带该 id 的行，如通知）
-    fn call(&mut self, req: Value) -> Value {
-        let stdin = self.stdin.as_mut().expect("MCP stdin is open");
-        writeln!(stdin, "{req}").expect("write MCP request");
-        stdin.flush().expect("flush MCP request");
-        loop {
-            let line = match self.lines.recv_timeout(LIVENESS) {
-                Ok(line) => line.expect("MCP stdout line is UTF-8"),
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("MCP server sent no line within {LIVENESS:?} (存活性检查，非性能断言)")
-                }
-                Err(RecvTimeoutError::Disconnected) => panic!("MCP server closed stdout before responding"),
-            };
-            let resp: Value =
-                serde_json::from_str(&line).unwrap_or_else(|e| panic!("MCP output line is not JSON ({e}): {line}"));
-            if resp.get("id") == req.get("id") {
-                return resp;
-            }
-        }
-    }
-
-    fn initialize(&mut self) {
-        let resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "cli_doc_id_acceptance", "version": "0"}
-            }
-        }));
-        assert_eq!(resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION, "initialize: {resp}");
-    }
-
-    /// tools/call：断言 isError == false，返回 content[0].text 解析后的 JSON
-    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
-        let resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        }));
-        let content = &resp["result"]["content"][0];
-        assert_eq!(resp["result"]["isError"], false, "{name} failed: text={} error={}", content["text"], resp["error"]);
-        let text = content["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{name}: content[0].text is not a string"));
-        serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: content[0].text is not JSON ({e}): {text}"))
-    }
-
-    /// 一个动词经 MCP 得到的 doc_id
-    fn doc_id(&mut self, id: u64, verb: &str, sample: &Sample, png: &Path) -> String {
-        let (tool, arguments) = mcp_call(verb, sample, png);
-        let resp = self.call_tool(id, &tool, arguments);
-        response_doc_id(&format!("mcp {} {verb}", sample.name), verb, "mcp", &resp)
-    }
-
-    /// 关闭 stdin（EOF）→ 轮询等待退出（存活性上限 LIVENESS）→ 断言退出码 0 且没有多余的输出行
-    fn finish(mut self) {
-        drop(self.stdin.take());
-        let deadline = Instant::now() + LIVENESS;
-        let status = loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait maiyulao-cad mcp") {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "MCP server still running {LIVENESS:?} after stdin EOF (存活性检查，非性能断言)"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert!(status.success(), "MCP server exited with {status}");
-        let mut rest = Vec::new();
-        loop {
-            match self.lines.recv_timeout(LIVENESS) {
-                Ok(line) => rest.push(line.expect("MCP stdout line is UTF-8")),
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("MCP stdout still open {LIVENESS:?} after exit (存活性检查，非性能断言)")
-                }
-            }
-        }
-        self.reader.take().expect("reader thread handle").join().expect("MCP reader thread panicked");
-        assert!(rest.is_empty(), "{} unexpected extra MCP output lines: {rest:?}", rest.len());
-    }
-}
-
-/// 测试中途 panic 时也回收 MCP 子进程与读线程；drop 中不能再 panic，故忽略结果
-impl Drop for McpSession {
-    fn drop(&mut self) {
-        drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
-}
-
-/// 四个样本 × 6 个动词：同一图纸的 CLI 与 MCP doc_id 相等，且 6 个动词对同一宿主的 doc_id 全部相等
-/// （MCP 全部在同一会话中调用，含场景缓存命中的请求）
+/// 四个样本 × 6 个动词：6 个动词对同一宿主的 doc_id 全部相等
 #[test]
-fn six_verbs_cli_and_mcp_report_same_doc_id() {
+fn six_verbs_report_same_doc_id() {
     let tmp = hermetic_tempdir();
     let samples = stage_all(tmp.path());
     let cli_png = tmp.path().join("cli.png");
-    let mcp_png = tmp.path().join("mcp.png");
-    let mut session = McpSession::spawn(None);
-    session.initialize();
-    let mut ids = 1u64..;
     for sample in &samples {
         let mut first: Option<(&str, String)> = None;
         for verb in VERBS {
             let cli = cli_doc_id(verb, sample, &cli_png);
-            let mcp = session.doc_id(ids.next().expect("request id"), verb, sample, &mcp_png);
-            assert_eq!(mcp, cli, "{} {verb}: MCP doc_id differs from CLI", sample.name);
             match &first {
                 None => first = Some((verb, cli)),
                 Some((first_verb, expected)) => {
@@ -561,12 +380,9 @@ fn six_verbs_cli_and_mcp_report_same_doc_id() {
             }
         }
     }
-    session.finish();
 }
 
-/// 外参闭包（xref_office 副本与合成闭包）整体复制到 <tmp>/a/ 与 <tmp>/b/deeper/nested/：6 个动词在两处的
-/// doc_id 相等且以 `v2:` 开头（闭包身份只取相对宿主目录的路径，不含绝对路径）；同一个 MCP 会话先读原处、再读
-/// 副本，6 个动词的 doc_id 都等于 CLI 的值
+/// 外参闭包整体复制到 <tmp>/a/ 与 <tmp>/b/deeper/nested/：6 个动词在两处的 doc_id 相等且以 `v2:` 开头
 #[test]
 fn doc_id_is_relocation_invariant_for_six_verbs() {
     let stagers: [fn(&Path) -> Sample; 2] = [stage_xref_office, write_closure];
@@ -588,22 +404,10 @@ fn doc_id_is_relocation_invariant_for_six_verbs() {
             assert!(is_v2_doc_id(a), "{} {verb}: closure doc_id is not v2: {a}", near.name);
             assert_eq!(a, b, "{} {verb}: doc_id changed after relocating the closure", near.name);
         }
-        let mut session = McpSession::spawn(None);
-        session.initialize();
-        let mut ids = 1u64..;
-        for (place, sample, cli) in [("original", &near, &at_near), ("copy", &far, &at_far)] {
-            for (verb, cli) in VERBS.into_iter().zip(cli) {
-                let mcp = session.doc_id(ids.next().expect("request id"), verb, sample, &png);
-                assert_eq!(&mcp, cli, "{} {verb} ({place}): MCP doc_id differs from CLI", near.name);
-            }
-        }
-        session.finish();
     }
 }
 
-/// xref_office 副本中用 title-block.dwg 的字节覆盖被引用的 Landscaping_REV1.dwg、合成闭包中改写 sub/c2.dxf：
-/// 6 个动词的 doc_id 都与原值不同（仍为 v2）；写回原字节后全部恢复原值。每个样本另开一个 MCP 会话，跨越改写与
-/// 写回一直存活：三个状态下 6 个动词（含以宿主为 file_b 的 diff）的 doc_id 都等于同一状态下 CLI 的值
+/// 改写外参子文件后 6 个动词 doc_id 改变（仍为 v2），写回原字节后恢复原值
 #[test]
 fn child_edit_changes_doc_id_and_revert_restores() {
     let tmp = hermetic_tempdir();
@@ -614,32 +418,18 @@ fn child_edit_changes_doc_id_and_revert_restores() {
     let synthetic = write_closure(&synthetic_dir);
     let office_replacement = std::fs::read(office_dir.join(XREF_OFFICE[2])).expect("read title-block.dwg");
     let synthetic_replacement = r12_lines(&[["5", "5", "45", "45"]]).into_bytes();
-    // (样本, 被改写的外参子图, 替换字节)
     let cases = [
         (&office, office_dir.join(XREF_OFFICE[1]), office_replacement),
         (&synthetic, synthetic_dir.join("sub").join("c2.dxf"), synthetic_replacement),
     ];
     for (sample, child, replacement) in cases {
-        let mut session = McpSession::spawn(None);
-        session.initialize();
-        let mut ids = 1u64..;
-        // 当前状态下 6 个动词的 CLI doc_id；同一会话中的 MCP doc_id 必须逐个相等
-        let mut six_doc_ids = |state: &str| -> Vec<String> {
-            let cli = six_cli_doc_ids(sample, &png);
-            for (verb, cli) in VERBS.into_iter().zip(&cli) {
-                let mcp = session.doc_id(ids.next().expect("request id"), verb, sample, &png);
-                assert_eq!(&mcp, cli, "{} {verb} ({state}): MCP doc_id differs from CLI", sample.name);
-            }
-            cli
-        };
-        let original = six_doc_ids("original");
+        let original = six_cli_doc_ids(sample, &png);
         let original_bytes = std::fs::read(&child).expect("read child");
         assert!(replacement != original_bytes, "{}: replacement must differ from the child", sample.name);
         std::fs::write(&child, &replacement).expect("overwrite child");
-        let edited = six_doc_ids("child rewritten");
+        let edited = six_cli_doc_ids(sample, &png);
         std::fs::write(&child, &original_bytes).expect("restore child");
-        let restored = six_doc_ids("child restored");
-        session.finish();
+        let restored = six_cli_doc_ids(sample, &png);
         for (i, verb) in VERBS.iter().enumerate() {
             let tag = format!("{} {verb}", sample.name);
             assert!(is_v2_doc_id(&edited[i]), "{tag}: edited closure doc_id is not v2: {}", edited[i]);
@@ -649,26 +439,19 @@ fn child_edit_changes_doc_id_and_revert_restores() {
     }
 }
 
-/// 两张无外参公开样本 × 6 个动词 × CLI / MCP：doc_id 等于测试内独立计算的文件内容 token
+/// 两张无外参公开样本 × 6 个动词：doc_id 等于测试内独立计算的文件内容 token
 #[test]
 fn no_xref_doc_id_equals_independent_token() {
     let tmp = hermetic_tempdir();
     let cli_png = tmp.path().join("cli.png");
-    let mcp_png = tmp.path().join("mcp.png");
-    let mut session = McpSession::spawn(None);
-    session.initialize();
-    let mut ids = 1u64..;
     for (i, name) in NO_XREF_SAMPLES.into_iter().enumerate() {
         let sample = stage_no_xref(&tmp.path().join(format!("plain{i}")), name);
         let token = file_token(&sample.host);
         for verb in VERBS {
             let cli = cli_doc_id(verb, &sample, &cli_png);
-            let mcp = session.doc_id(ids.next().expect("request id"), verb, &sample, &mcp_png);
             assert_eq!(cli, token, "cli {name} {verb}: doc_id != file token");
-            assert_eq!(mcp, token, "mcp {name} {verb}: doc_id != file token");
         }
     }
-    session.finish();
 }
 
 /// 格式契约：外参闭包的 doc_id 为 `v2:` + 32 位小写十六进制；无闭包的 doc_id 为 32 位小写十六进制 + `-` +
@@ -717,48 +500,11 @@ fn r1_identity_computes_once_per_request() {
         let summaries = traced_cli(&cli_args(verb, &sample, &png), &trace);
         let tag = format!("cli synthetic {verb} (cold)");
         assert_eq!(summaries.len(), 1, "{tag}: expected exactly one identity.summary");
-        assert_single_derivation(&tag, &summaries[0], verb, "cli", child_parse_limit(verb, false));
-    }
-
-    for verb in VERBS {
-        let trace = tmp.path().join(format!("trace-mcp-{verb}.jsonl"));
-        let mut session = McpSession::spawn(Some(&trace));
-        session.initialize();
-        let (tool, arguments) = mcp_call(verb, &sample, &png);
-        for id in 1..=2 {
-            session.call_tool(id, &tool, arguments.clone());
-        }
-        session.finish();
-        let summaries = read_summaries(&trace);
-        assert_eq!(summaries.len(), 2, "mcp {verb}: one identity.summary per tools/call");
-        // 首次调用会话中尚无任何场景；热请求时同一场景键已由首次调用构建（只影响 audit 的上限）
-        for (data, (round, scene_key_built)) in summaries.iter().zip([("first", false), ("hot", true)]) {
-            let tag = format!("mcp synthetic {verb} ({round})");
-            assert_single_derivation(&tag, data, verb, "mcp", child_parse_limit(verb, scene_key_built));
-        }
-    }
-
-    // (会话中先调用的动词, 随后 cad_audit 的子图解析上限)
-    for (first, audit_limit) in [("measure", AUDIT_CHILD_PARSES_SCENE_CACHED), ("query", AUDIT_CHILD_PARSES_SCENE_BUILT)] {
-        let trace = tmp.path().join(format!("trace-mcp-{first}-audit.jsonl"));
-        let mut session = McpSession::spawn(Some(&trace));
-        session.initialize();
-        for (id, verb) in [(1, first), (2, "audit")] {
-            let (tool, arguments) = mcp_call(verb, &sample, &png);
-            session.call_tool(id, &tool, arguments);
-        }
-        session.finish();
-        let summaries = read_summaries(&trace);
-        assert_eq!(summaries.len(), 2, "mcp {first} then audit: one identity.summary per tools/call");
-        let tag = format!("mcp synthetic {first} (before audit)");
-        assert_single_derivation(&tag, &summaries[0], first, "mcp", child_parse_limit(first, false));
-        let tag = format!("mcp synthetic audit after {first}");
-        assert_single_derivation(&tag, &summaries[1], "audit", "mcp", audit_limit);
+        assert_single_derivation(&tag, &summaries[0], verb, "cli", child_parse_limit(verb));
     }
 }
 
-/// R3 计次（合成闭包，N = 2 个子图，CADPEEK_VERIFY_CONTENT=1）：同一 MCP 会话第二次 cad_query（热）按 R3 原文断言
-/// 宿主全量哈希 ≤ 2、每个子图 ≤ 1、子图不再解析；冷 CLI query 断言宿主 ≤ 2，子图哈希只设回归护栏
+/// R3 计次（合成闭包，N = 2 个子图，CADPEEK_VERIFY_CONTENT=1）：冷 CLI query 断言宿主 ≤ 2，子图哈希只设回归护栏
 #[test]
 fn r3_hash_bounds_for_query() {
     let tmp = hermetic_tempdir();
@@ -770,28 +516,7 @@ fn r3_hash_bounds_for_query() {
     assert_eq!(summaries.len(), 1, "{tag}: expected exactly one identity.summary");
     let cold = assert_single_derivation(tag, &summaries[0], "query", "cli", SINGLE_PARSE_CHILD_PARSES);
     assert!(counter(tag, cold, "host_hashes") <= R3_HOST_HASHES, "{tag}: host_hashes");
-    // 回归护栏，不是 R3 判定：冷 CLI 每个子图实测哈希 2 次（解析前读取版本 + 场景构建后 is_current 复核），
-    // R3 冷 CLI 子句的“子图 ≤ 1”未达成；这里只断言每个子图 ≤ 2，防止进一步退化
     assert!(counter(tag, cold, "child_hashes") <= 2 * CLOSURE_CHILDREN, "{tag}: child_hashes");
-
-    let trace = tmp.path().join("trace-mcp.jsonl");
-    let mut session = McpSession::spawn(Some(&trace));
-    session.initialize();
-    let (tool, arguments) = mcp_call("query", &sample, &png);
-    for id in 1..=2 {
-        session.call_tool(id, &tool, arguments.clone());
-    }
-    session.finish();
-    let summaries = read_summaries(&trace);
-    assert_eq!(summaries.len(), 2, "mcp: one identity.summary per tools/call");
-    checked_summary("mcp synthetic query (first)", &summaries[0], "query", "mcp");
-    let tag = "mcp synthetic query (hot)";
-    let hot = assert_single_derivation(tag, &summaries[1], "query", "mcp", SINGLE_PARSE_CHILD_PARSES);
-    // R3 原文：热 MCP query 宿主全量哈希 ≤ 2/请求、每个子图 ≤ 1。trace 只给出子图哈希总数，以总数 ≤ 子图数 N
-    // 作为“每个子图 ≤ 1”的判据；命中场景缓存，子图不再解析（child_parses == 0）
-    assert!(counter(tag, hot, "host_hashes") <= R3_HOST_HASHES, "{tag}: host_hashes");
-    assert!(counter(tag, hot, "child_hashes") <= CLOSURE_CHILDREN, "{tag}: child_hashes");
-    assert_eq!(counter(tag, hot, "child_parses"), 0, "{tag}: child_parses");
 }
 
 /// 合成闭包上 6 个动词各跑 CLI --json：不带 trace 连跑两次 stdout 逐字节相同（输出确定）；再设置

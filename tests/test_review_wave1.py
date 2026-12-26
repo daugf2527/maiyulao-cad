@@ -192,7 +192,7 @@ def test_tiles_viewer_sri_and_portable_paths(tmp_path):
 
 
 def test_mcp_query_pagination_avoids_doc_reparse():
-    """#16.1: Paginated MCP cad_query hits scene cache without reparsing doc under tiny doc cache."""
+    """#16.1: Paginated MCP cad_eval (cad.open/query) hits scene cache without reparsing doc under tiny doc cache."""
     xref_dwg = str(REPO / "tests/fixtures/public_dwgs/xref_office/new-office-layout-with-xref.dwg")
     env = os.environ.copy()
     env["CADPEEK_DOC_CACHE_MB"] = "1"
@@ -221,20 +221,18 @@ def test_mcp_query_pagination_avoids_doc_reparse():
 
         times = []
         for req_id, offset in enumerate((0, 50, 100, 150), start=2):
+            code = f"return cad.query({json.dumps(xref_dwg)}, {{ types: 'LINE', limit: 50, offset: {offset} }});"
             t0 = time.perf_counter()
             res = rpc({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "method": "tools/call",
-                "params": {
-                    "name": "cad_query",
-                    "arguments": {"file": xref_dwg, "types": "LINE", "limit": 50, "offset": offset},
-                },
+                "params": {"name": "cad_eval", "arguments": {"code": code}},
             })
             times.append(time.perf_counter() - t0)
             payload = json.loads(res["result"]["content"][0]["text"])
             assert payload["ok"] is True
-            assert len(payload["entities"]) == 50
+            assert len(payload["result"]["entities"]) == 50
 
         # Subsequent pages must be much faster than initial build (no full DWG reparse per page).
         assert max(times[1:]) < times[0] * 0.5, f"expected cached pagination speedup, got {times}"
