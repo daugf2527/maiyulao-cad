@@ -3179,34 +3179,6 @@ impl RasterEmitter<'_, '_> {
         }
     }
 
-    /// Overlay a single TTF text run using `RasterEmitter`'s exact clip mask cache,
-    /// label de-confliction grid, halo, and zero-copy `LazyFont` glyph cache.
-    pub(crate) fn emit_ttf_text(
-        &mut self,
-        pt_data: &crate::rich_ir::PositionedTextData,
-        paint: ((u8, u8, u8), u8),
-        clip_id: Option<u32>,
-    ) {
-        let (rgb, alpha) = paint;
-        let mut placement = TextPlacement::from_rich(pt_data);
-        placement.alpha = alpha;
-        if let Some(id) = clip_id {
-            let idx = self.resolve_clip_idx(id);
-            match &self.clip_lru[idx].1 {
-                CachedClipMask::Empty => {}
-                CachedClipMask::Unclipped => {
-                    self.canvas.draw_text_styled_u(&placement, rgb, None, None);
-                }
-                CachedClipMask::Masked(m, r) => {
-                    self.canvas
-                        .draw_text_styled_u(&placement, rgb, Some(m), (!self.tile).then_some(*r));
-                }
-            }
-        } else {
-            self.canvas.draw_text_styled_u(&placement, rgb, None, None);
-        }
-    }
-
     fn draw_coord_grid_ruler(&mut self, bbox: (f64, f64, f64, f64), divs: usize) {
         let w = self.canvas.pixmap.width() as f32;
         let h = self.canvas.pixmap.height() as f32;
