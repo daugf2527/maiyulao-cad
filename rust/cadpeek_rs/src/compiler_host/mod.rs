@@ -1907,6 +1907,50 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn decompiler_keeps_object_linetypes() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_obj_linetype_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("AXIS_DASH", [12, -6, 0, -6]);
+d.linetype("HIDDEN_X", [5, -2.5]);
+d.layer("AXIS", { color: 1, linetype: "AXIS_DASH" });
+d.layer("WALL", { color: 3 });
+d.block("PIN", (b) => { b.circle(0, 0, 2, { linetype: "HIDDEN_X" }); });
+d.line(0, 0, 100, 0, { layer: "WALL", linetype: "AXIS_DASH" });
+d.circle(50, 50, 10, { layer: "AXIS", linetype: "Continuous" });
+d.text(0, 20, "NOTE", { layer: "WALL", height: 2.5, linetype: "HIDDEN_X" });
+d.insert("PIN", 20, 20);
+d.save("objlinetypes.dxf");
+const doc = cad.open("objlinetypes.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        for expected in [
+            r#"d.linetype("HIDDEN_X", [5, -2.5]);"#,
+            r#"b.circle(0, 0, 2, { layer: "0", linetype: "HIDDEN_X" });"#,
+            r#"d.line(0, 0, 100, 0, { layer: "WALL", linetype: "AXIS_DASH" });"#,
+            r#"linetype: "Continuous""#,
+        ] {
+            assert!(code.contains(expected), "missing {expected}: {code}");
+        }
+        assert!(code.lines().any(|l| l.starts_with("d.text(") && l.contains(r#"linetype: "HIDDEN_X""#)), "text linetype: {code}");
+        assert_eq!(code.matches(r#"d.linetype("HIDDEN_X""#).count(), 1, "defined once: {code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();
         let mut lt = acadrust::tables::LineType::new("TOO_LONG");
@@ -2767,7 +2811,7 @@ return dec.code;
         tilted.normal = Vector3::new(1.0, 0.0, 0.0);
         let mut code = String::new();
         for e in [acadrust::EntityType::Circle(circle), acadrust::EntityType::Arc(arc), acadrust::EntityType::LwPolyline(pl)] {
-            assert_eq!(decompiler::emit_curve_js(&e, "d", "0", &mut code), Ok(true));
+            assert_eq!(decompiler::emit_curve_js(&e, "d", "0", "", &mut code), Ok(true));
         }
         assert_eq!(
             code,
@@ -2778,7 +2822,7 @@ return dec.code;
             )
         );
         let mut skipped = String::new();
-        assert_eq!(decompiler::emit_curve_js(&acadrust::EntityType::Circle(tilted), "d", "0", &mut skipped), Err("Circle(tilted_ocs)"));
+        assert_eq!(decompiler::emit_curve_js(&acadrust::EntityType::Circle(tilted), "d", "0", "", &mut skipped), Err("Circle(tilted_ocs)"));
         assert!(skipped.is_empty());
     }
 

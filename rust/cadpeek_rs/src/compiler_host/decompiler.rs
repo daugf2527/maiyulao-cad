@@ -85,9 +85,33 @@ struct EmitCtx {
     skipped_by_type: BTreeMap<String, usize>,
     skipped_count: usize,
     emitted_count: usize,
+    /// Upper-cased linetype name -> its `d.linetype(...)` call, empty when it
+    /// cannot be rebuilt (see `layer_linetype_opt`).
+    linetype_defs: Vec<(String, String)>,
 }
 
 impl EmitCtx {
+    /// `linetype` option for an object that sets its own linetype. ByLayer
+    /// needs none. A linetype that cannot be rebuilt is left out, so the object
+    /// falls back to its layer's linetype, and is counted in loss_report.
+    fn entity_linetype_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
+        let name = c.linetype.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
+            return String::new();
+        }
+        if let Some(fixed) = ["ByBlock", "Continuous"].iter().find(|s| name.eq_ignore_ascii_case(s)) {
+            return format!(", linetype: {}", js_str(fixed));
+        }
+        let key = name.to_ascii_uppercase();
+        match self.linetype_defs.iter().find(|(k, _)| *k == key) {
+            Some((_, def)) if !def.is_empty() => linetype_ref(doc, name),
+            _ => {
+                self.skip("ENTITY_LINETYPE");
+                String::new()
+            }
+        }
+    }
+
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
@@ -285,9 +309,10 @@ pub(super) fn emit_curve_js(
     e: &EntityType,
     target: &str,
     layer: &str,
+    linetype_opt: &str,
     code: &mut String,
 ) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + linetype_opt;
     let layer_opt = format!("{{ layer: {}{color_opt} }}", js_str(layer));
     match e {
         EntityType::Line(l) => {
@@ -485,8 +510,8 @@ pub(super) fn text_justify_opt(t: &acadrust::entities::Text) -> &'static str {
     }
 }
 
-fn emit_text_js(e: &EntityType, target: &str, layer: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str();
+fn emit_text_js(e: &EntityType, target: &str, layer: &str, linetype_opt: &str, code: &mut String) -> Result<bool, &'static str> {
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + linetype_opt;
     match e {
         EntityType::Text(t) => {
             let (x, y) = crate::text_anchor_ocs(t);
@@ -809,7 +834,14 @@ fn lost_linetype(lost: &mut usize) -> String {
     String::new()
 }
 
-fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, include_code: bool) -> (Vec<Value>, HashMap<String, String>, usize) {
+struct EmittedLayers {
+    json: Vec<Value>,
+    map: HashMap<String, String>,
+    lost_linetypes: usize,
+    linetype_defs: Vec<(String, String)>,
+}
+
+fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, include_code: bool, entity_linetypes: &[&str]) -> EmittedLayers {
     let mut layers_json = Vec::new();
     let mut linetype_defs: Vec<(String, String)> = Vec::new();
     let mut layer_code = String::new();
@@ -864,12 +896,34 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
             let _ = writeln!(layer_code, "d.layer({}, {{ color: {color}{weight}{linetype}{plot} }});", js_str(&safe));
         }
     }
+    // Linetypes that objects set for themselves. A loss is counted per object
+    // when it is emitted, not here.
+    let mut unused = 0usize;
+    for name in entity_linetypes {
+        let _ = layer_linetype_opt(doc, name, &mut linetype_defs, &mut unused);
+    }
     // Linetypes must exist before the layers that use them.
     for (_, def) in linetype_defs.iter().filter(|(_, def)| !def.is_empty()) {
         let _ = writeln!(code, "{def}");
     }
     code.push_str(&layer_code);
-    (layers_json, layer_map, lost_linetypes)
+    EmittedLayers { json: layers_json, map: layer_map, lost_linetypes, linetype_defs }
+}
+
+/// Linetype names set by the objects that will be emitted: the visible
+/// entities and the members of the blocks they insert.
+fn entity_linetype_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]) -> Vec<&'a str> {
+    let mut names: Vec<&str> = entities.iter().map(|e| e.common().linetype.as_str()).collect();
+    let referenced: HashSet<String> = entities
+        .iter()
+        .filter_map(|e| cad_kernel::as_insert(e).map(|ins| ins.block_name.to_ascii_lowercase()))
+        .collect();
+    for br in doc.block_records.iter().filter(|br| referenced.contains(&br.name.to_ascii_lowercase())) {
+        names.extend(br.entity_handles.iter().filter_map(|&h| doc.get_entity(h)).map(|e| e.common().linetype.as_str()));
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 fn emit_referenced_blocks(
@@ -906,16 +960,17 @@ fn emit_referenced_blocks(
         for &h in &br.entity_handles {
             let Some(ent) = doc.get_entity(h) else { continue };
             let layer = ctx.safe_layer(&ent.common().layer);
+            let lt = ctx.entity_linetype_opt(doc, ent.common());
             // Keep a specific reason (e.g. "Circle(tilted_ocs)") when a member
             // is refused, so loss_report says why it was dropped.
             let mut refused: Option<&'static str> = None;
-            let emitted = match emit_curve_js(ent, "b", &layer, &mut body) {
+            let emitted = match emit_curve_js(ent, "b", &layer, &lt, &mut body) {
                 Ok(done) => done,
                 Err(reason) => {
                     refused = Some(reason);
                     false
                 }
-            } || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
+            } || emit_text_js(ent, "b", &layer, &lt, &mut body).unwrap_or(false);
             if emitted {
                 count += 1;
             } else if let Some(reason) = refused {
@@ -943,6 +998,7 @@ fn emit_referenced_blocks(
 }
 
 fn emit_single_entity(
+    doc: &CadDocument,
     e: &EntityType,
     scene: &NormalizedScene,
     ctx: &mut EmitCtx,
@@ -964,7 +1020,8 @@ fn emit_single_entity(
         if let Some(list) = entities_json.as_mut() {
             list.push(j);
         }
-        match emit_curve_js(e, "d", &safe_layer, code) {
+        let lt = ctx.entity_linetype_opt(doc, c);
+        match emit_curve_js(e, "d", &safe_layer, &lt, code) {
             Ok(true) => ctx.emitted_count += 1,
             Ok(false) => ctx.skip(&entity_type_label(e)),
             Err(reason) => ctx.skip(reason),
@@ -984,7 +1041,8 @@ fn emit_single_entity(
                 apply_json_color(&mut rec, color);
                 list.push(rec);
             }
-            match emit_text_js(e, "d", &safe_layer, code) {
+            let lt = ctx.entity_linetype_opt(doc, c);
+            match emit_text_js(e, "d", &safe_layer, &lt, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("Text(invalid)"),
             }
@@ -1000,7 +1058,8 @@ fn emit_single_entity(
                 apply_json_color(&mut rec, color);
                 list.push(rec);
             }
-            match emit_text_js(e, "d", &safe_layer, code) {
+            let lt = ctx.entity_linetype_opt(doc, c);
+            match emit_text_js(e, "d", &safe_layer, &lt, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("MText(invalid)"),
             }
@@ -1342,7 +1401,6 @@ pub(super) fn decompile_document_with_opts(
     if opts.include_code {
         let _ = writeln!(code, "const d = new cad.Drawing({{ units: {} }});", js_str(&code_units));
     }
-    let (layers_json, layer_map, lost_linetypes) = emit_layers(doc, scene, &mut code, opts.include_code);
     let visible_entities: Vec<&EntityType> = collect_layout_entities(doc, &scene.active_layout)
         .into_iter()
         .filter(|e| {
@@ -1350,6 +1408,9 @@ pub(super) fn decompile_document_with_opts(
             !c.invisible && (opts.include_hidden || !scene.is_layer_hidden(&c.layer))
         })
         .collect();
+    let entity_linetypes = entity_linetype_names(doc, &visible_entities);
+    let layers = emit_layers(doc, scene, &mut code, opts.include_code, &entity_linetypes);
+    let (layers_json, layer_map, lost_linetypes) = (layers.json, layers.map, layers.lost_linetypes);
 
     let mut ctx = EmitCtx {
         layer_map,
@@ -1358,6 +1419,7 @@ pub(super) fn decompile_document_with_opts(
         skipped_by_type: BTreeMap::new(),
         skipped_count: 0,
         emitted_count: 0,
+        linetype_defs: layers.linetype_defs,
     };
     for _ in 0..lost_linetypes {
         ctx.skip("LAYER_LINETYPE");
@@ -1380,7 +1442,7 @@ pub(super) fn decompile_document_with_opts(
             entities_json: &mut entities_json,
             code: dst_code,
         };
-        emit_single_entity(e, scene, &mut ctx, &mut target);
+        emit_single_entity(doc, e, scene, &mut ctx, &mut target);
         if !opts.include_code {
             scratch_code.clear();
         }
