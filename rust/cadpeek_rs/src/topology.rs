@@ -2975,7 +2975,7 @@ fn hash_entity_local_content(
             }
         }
         EntityType::Tolerance(tol) => {
-            hash_str(&mut h, &decode_ctx.strip_mtext(&tol.text, ""));
+            hash_str(&mut h, &decode_ctx.strip_tolerance(&tol.text));
             hash_i64(&mut h, q(tol.insertion_point.x));
             hash_i64(&mut h, q(tol.insertion_point.y));
             hash_i64(&mut h, (tol.direction.x * 1000.0).round() as i64);
@@ -3242,7 +3242,7 @@ fn extract_diff_entities_aligned(
                     .map(|ex| ex.text.clone())
                     .unwrap_or_else(|| decode_ctx.strip_mtext(&ml.context.text_string, ""))
             }
-            EntityType::Tolerance(tol) => decode_ctx.strip_mtext(&tol.text, ""),
+            EntityType::Tolerance(tol) => decode_ctx.strip_tolerance(&tol.text),
             EntityType::Ole2Frame(ole) => {
                 let (summary, oh) =
                     crate::advanced_tables::ole_content_summary_and_hash_with_ctx(ole, &decode_ctx);
@@ -3465,7 +3465,7 @@ fn extract_diff_entities_aligned(
             }
             EntityType::Tolerance(tol) => {
                 let mut th = xxhash_rust::xxh3::Xxh3::new();
-                hash_str(&mut th, &decode_ctx.strip_mtext(&tol.text, ""));
+                hash_str(&mut th, &decode_ctx.strip_tolerance(&tol.text));
                 let ip = apply_r(tol.insertion_point.x, tol.insertion_point.y);
                 hash_i64(&mut th, q(ip.0));
                 hash_i64(&mut th, q(ip.1));
@@ -4941,6 +4941,29 @@ mod tests {
         );
         assert!(out.modified >= 3, "expected modified semantic/metric hits, got {:?}", out.changes.len());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_reads_a_stored_caret_j_as_the_row_break_of_a_tolerance() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |name: &str, text: &str| {
+            let mut doc = CadDocument::new();
+            let mut tol = acadrust::entities::Tolerance::default();
+            tol.text = text.to_string();
+            doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+            let path = dir.path().join(name);
+            DxfWriter::new(&doc).write_to_file(&path).unwrap();
+            path
+        };
+        let stored = save("stored.dxf", "%%v0.02%%vA^J%%v0.01%%vB");
+        let control = save("control.dxf", "%%v0.02%%vA\n%%v0.01%%vB");
+        let one_row = save("one_row.dxf", "%%v0.02%%vA %%v0.01%%vB");
+        let diff = |b: &std::path::Path| {
+            diff_impl_opts(stored.to_str().unwrap(), b.to_str().unwrap(), "Model", false, None, None, None, false)
+                .unwrap()
+        };
+        assert_eq!((diff(&control).unchanged, diff(&control).changes.len()), (1, 0));
+        assert_eq!(diff(&one_row).unchanged, 0);
     }
 
     #[test]

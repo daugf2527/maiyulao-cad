@@ -696,7 +696,7 @@ pub fn normalize_sheet_no(raw: &str) -> String {
 }
 
 fn strip_mtext_formatting(raw: &str) -> String {
-    acadrust::entities::mtext_format::parse_mtext(raw, false)
+    cad_kernel::parse_mtext_keeping_carets(raw)
         .to_plain_text()
         .replace('\u{00A0}', " ")
         .trim()
