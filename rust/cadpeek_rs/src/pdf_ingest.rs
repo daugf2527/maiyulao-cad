@@ -436,7 +436,12 @@ impl<'b> PdfVectorCollector<'b> {
     }
 
     fn current_clip(&self) -> Option<Rect> {
-        let mut acc: Option<Rect> = None;
+        // ISO 32000-1 §14.11.2: every PDF page is implicitly clipped by its CropBox ∩ MediaBox
+        // (`self.page_bbox_mm`). Inflate by 1 µm so page-border tangent curves pass `clipped_inside`
+        // without flattening while off-page construction rays (`RAY`/`XLINE`) are clipped cleanly.
+        let mut acc: Option<Rect> = (self.page_bbox_mm.width() > 0.0
+            && self.page_bbox_mm.height() > 0.0)
+            .then(|| self.page_bbox_mm.inflate(1e-3, 1e-3));
         for r in &self.clip_stack {
             acc = Some(match acc {
                 None => *r,
