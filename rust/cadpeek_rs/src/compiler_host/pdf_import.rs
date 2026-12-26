@@ -185,6 +185,7 @@ pub(super) fn import_pdf_in_process(
 
     let materialization = materialization_options(opts, image_mode, recover)?;
     let use_source_identity = materialization.use_source_identity;
+    let preserve_coincident_lines = materialization.preserve_coincident_lines;
     let mut outcome = load_single_pdf_page_for_export_with_mode(
         pdf_path, page, scale_mode, curve_mode, materialization,
     )
