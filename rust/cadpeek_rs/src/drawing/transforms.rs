@@ -70,6 +70,10 @@ impl Operation {
         )
     }
 
+    fn takes_leaders(&self) -> bool {
+        matches!(self, Self::Delete { .. } | Self::Move { .. } | Self::Copy { .. })
+    }
+
     fn target(&self) -> (&str, &str, Option<&str>) {
         use Operation::*;
         match self {
@@ -197,6 +201,11 @@ pub(super) fn validate_transform(doc: &CadDocument, e: &EntityType) -> Result<()
     if level_line(e) {
         return validate_owner(doc, e, true);
     }
+    if super::leaders::is_leader(e) {
+        super::leaders::scale_blocker(e).map_or(Ok(()), Err)?;
+        validate_owner(doc, e, true)?;
+        return super::leaders::move_blocker(doc, e).map_or(Ok(()), Err);
+    }
     let ins = cad_kernel::as_insert(e);
     validate_action(
         doc,
@@ -224,13 +233,15 @@ pub(super) fn validate_appearance(doc: &CadDocument, e: &EntityType) -> Result<(
         | EntityType::Ellipse(_)
         | EntityType::Spline(_)
         | EntityType::Text(_)
-        | EntityType::MText(_) => Ok(()),
+        | EntityType::MText(_)
+        | EntityType::Leader(_) => Ok(()),
+        EntityType::MultiLeader(_) => super::leaders::scale_blocker(e).map_or(Ok(()), Err),
         _ if cad_kernel::is_insert(e) => Ok(()),
         _ => Err(format!("unsupported entity {} for set", e.as_entity().entity_type())),
     }
 }
 
-fn unlocked_on_layout(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+pub(super) fn unlocked_on_layout(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
     let c = e.common();
     if super::layout_space::of(doc, e).is_none() {
         return Err("expected a top-level entity of Model or a sheet".into());
@@ -584,6 +595,20 @@ impl Change {
             if !super::associative::allows_boundary_reactor_locally(doc, handle, link.hatch) {
                 return Err("protected DIMASSOC or HATCH component".into());
             }
+        } else if super::leaders::is_leader(&before) && action.takes_leaders() {
+            if block.is_some() || etype != before.as_entity().entity_type() {
+                return Err("unsupported XY entity or incorrect etype".into());
+            }
+            super::leaders::scale_blocker(&before).map_or(Ok(()), Err)?;
+            validate_owner(doc, &before, in_place)?;
+            let blocker = if matches!(action, Operation::Delete { .. }) {
+                super::leaders::delete_blocker(doc, &before)
+            } else {
+                super::leaders::move_blocker(doc, &before)
+            };
+            if let Some(reason) = blocker {
+                return Err(reason);
+            }
         } else if ((translation || matches!(action, Operation::Delete { .. }))
             && block.is_none()
             && direct)
@@ -629,6 +654,10 @@ impl Change {
                 _ => None,
             };
             super::associative::apply_hatch_transform(old, &mut next, translation, &matrix);
+        } else if let (true, Move { delta, .. } | Copy { delta, .. }) =
+            (super::leaders::is_leader(old), &self.action)
+        {
+            next = super::leaders::translated(old, *delta).ok_or("unrepresentable displacement")?;
         } else {
             next.apply_transform(&matrix);
         }

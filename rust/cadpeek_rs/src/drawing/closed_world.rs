@@ -279,7 +279,8 @@ fn judge(
     {
         return Err(crate::CadError::closed_world_unverified("unexpected geometry change during rebind"));
     }
-    diff_modified.extend(links);
+    let released = &expected.supports.released;
+    diff_modified.extend(links.union(released));
     if diff_modified != *readback_modified {
         if diff.listed_changes < diff.total_changes {
             return Err(crate::CadError::closed_world_unverified(format!(
@@ -314,7 +315,7 @@ fn judge(
             .collect();
         return Err(crate::CadError::expected_changes_mismatch(parts.join("; ")));
     }
-    let basis = if links.is_empty() { "readback+diff" } else { "readback+diff+references" };
+    let basis = if links.is_empty() && released.is_empty() { "readback+diff" } else { "readback+diff+references" };
     Ok(json!({"basis":basis,"modified":listed(&actual.modified),
         "added":listed(&actual.added),"removed":listed(&actual.removed),
         "representation_only":diff.representation_only}))

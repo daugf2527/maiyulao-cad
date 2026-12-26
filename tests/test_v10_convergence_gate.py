@@ -3,14 +3,12 @@
 
 from __future__ import annotations
 
-import inspect as py_inspect
 import json
 import math
 import os
 import shutil
 import subprocess
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
@@ -507,7 +505,7 @@ def test_multilayout_reports_input_loss_after_page_fills(tmp_path: Path):
         ("query", ("--instances",), dict(instances=True)),
         ("measure", ("--instances",), dict(instances=True)),
     ]:
-        def read(layout, offset=0):
+        def read(layout, offset=0, *, verb=verb, flags=flags):
             return _run_cli(verb, str(path), "--json", "--layout", layout, *flags,
                             "--limit", "1", "--offset", str(offset))
 

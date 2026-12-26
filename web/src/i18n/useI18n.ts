@@ -1,7 +1,7 @@
 import { createContext, use } from 'react'
-import type { Format } from '../lib/format'
-import type { Messages } from './en'
-import type { Language } from './languages'
+import type { Format } from '../lib/format.ts'
+import type { Messages } from './en.ts'
+import type { Language } from './languages.ts'
 
 export type I18n = {
   language: Language

@@ -777,7 +777,7 @@ pub fn collect_scene_ambiguities_into(
         && pack.semantic_layers.is_empty()
     {
         let mut sorted_clusters = scene.zero_layer_style_histogram.clone();
-        sorted_clusters.sort_by(|a, b| b.entity_count.cmp(&a.entity_count));
+        sorted_clusters.sort_by_key(|cluster| std::cmp::Reverse(cluster.entity_count));
         sorted_clusters.truncate(3);
 
         let mut summary_parts = Vec::new();

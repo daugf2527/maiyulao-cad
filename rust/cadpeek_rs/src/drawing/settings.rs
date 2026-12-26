@@ -4,24 +4,16 @@ use super::{
     schema::{LayerSpec, TextStyleSpec},
 };
 use crate::CadError;
-use acadrust::{tables::TextStyle, CadDocument, Color, DxfVersion, Layer, Vector2};
+use acadrust::{tables::TextStyle, CadDocument, Color, Layer, Vector2};
 use serde_json::Value;
 
 pub(super) fn new_document(
+    version: Option<&str>,
     units: &str,
     point_display_mode: Option<i16>,
     point_display_size: Option<f64>,
 ) -> Result<CadDocument, CadError> {
-    let mut doc = CadDocument::with_version(DxfVersion::AC1027);
-    doc.header.insertion_units = match units {
-        "mm" => 4,
-        "cm" => 5,
-        "m" => 6,
-        "in" => 1,
-        "ft" => 2,
-        _ => return Err(CadError::invalid_args("units must be mm, cm, m, in or ft")),
-    };
-    doc.header.measurement = if matches!(units, "in" | "ft") { 0 } else { 1 };
+    let mut doc = super::document::init_created_doc(version, units)?;
     if let Some(mode) = point_display_mode {
         if !matches!(mode, 0..=4 | 32..=36 | 64..=68 | 96..=100) {
             return Err(CadError::invalid_args(
@@ -210,7 +202,7 @@ mod tests {
 
     #[test]
     fn standard_width_keeps_font_defaults_and_explicit_fonts_win() {
-        let mut doc = new_document("in", None, None).unwrap();
+        let mut doc = new_document(None, "in", None, None).unwrap();
         let styles = serde_json::from_value(json!([
             {"name": " Standard ", "width_factor": 0.8},
             {"name": "Notes", "font_file": " txt.shx "},

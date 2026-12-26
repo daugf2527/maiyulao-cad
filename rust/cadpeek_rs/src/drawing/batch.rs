@@ -87,6 +87,8 @@ pub(super) struct Batch {
     aliases: HashMap<String, Handle>,
     created: Vec<(usize, String, Option<String>, Handle)>,
     pub modified: HashSet<Handle>,
+    pub added_blocks: HashSet<String>,
+    pub renamed_blocks: HashMap<String, String>,
     pub annotation_labels: HashSet<Handle>,
     pub driven_dimensions: BTreeSet<Handle>,
     pub dimension_edges: HashSet<(Handle, Handle)>,
@@ -98,6 +100,8 @@ pub(super) struct Batch {
     pub endpoint_edit: Option<Handle>,
     pub sequence_cuts: BTreeSet<Handle>,
     pub geometry_kept: HashSet<Handle>,
+    /// Texts that lost the link to a deleted LEADER.
+    pub unlinked: BTreeSet<Handle>,
     /// The graphics that change layer with each DIMENSION, chosen at its first layer change.
     pub dimension_parts: HashMap<Handle, Vec<Handle>>,
     pub deleted: HashSet<Handle>,
@@ -243,6 +247,10 @@ impl Batch {
     /// Defer restyling until geometry and incoming links have been checked.
     pub(super) fn record_geometry_kept(&mut self, original: &CadDocument) {
         self.modified.extend(self.geometry_kept.iter().copied().filter(|h| original.get_entity(*h).is_some()));
+    }
+    pub(super) fn bump_touch(&mut self, h: Handle) {
+        *self.touch_counts.entry(h).or_insert(0) += 1;
+        self.similarities.remove(&h);
     }
     pub(super) fn touch_count(&self, h: Handle) -> usize {
         self.touch_counts.get(&h).copied().unwrap_or(0)
@@ -506,6 +514,9 @@ impl Batch {
                         let (receipt, h) = super::parameters::apply(doc, self, raw)?;
                         self.record_non_similarity_touches(&before_mod, &[h]);
                         (receipt, vec![h], 1)
+                    } else if matches!(raw["op"].as_str(), Some("rename_block" | "blockify")) {
+                        super::block_ops::apply(doc, self, raw)
+                            .map_err(|e| e.message().to_owned())?
                     } else if matches!(
                         raw["op"].as_str(),
                         Some(
@@ -594,6 +605,7 @@ impl Batch {
             return Err("detach requires a single delete or move operation".into());
         }
         if let Some(h) = action.deletion() {
+            super::leaders::unlink(doc, self, h);
             self.deleted.insert(h);
         }
         if let Some(h) = action.modifies_original() {

@@ -45,6 +45,7 @@ pub mod pdf_export;
 pub(crate) mod pdf_guard;
 pub(crate) mod pdf_images;
 pub(crate) mod pdf_ingest;
+pub(crate) mod pdf_patterns;
 pub mod project_audit;
 pub(crate) use cad_runtime::presentation;
 pub mod render;

@@ -137,6 +137,11 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     return why === null
   }
   const textHeight = usualHeight(sheet.info?.texts ?? [], sheet.drawing ? boxSize(sheet.drawing.bbox) : 0)
+  /** Also forgets a click that is still being looked up, so nothing gets selected once the command is over. */
+  const dropSelection = () => {
+    picking.forget()
+    clearSelection()
+  }
   const command = useCommand({
     selection,
     finder,
@@ -145,7 +150,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
       if (!edit.targets) lastChosen.current = selection.map((entity) => entity.handle_hex)
       editing.change(edit, edit.targets ? NONE : selection)
       // The copies are finished with Enter, so the same objects can be copied again.
-      if (edit.action.op !== 'copy') clearSelection()
+      if (edit.action.op !== 'copy') dropSelection()
     },
     onProblem: (problem) => notify(t.errors[problem], { bad: true }),
     onDraw: (shapes) => editing.change({ action: { op: 'add', layer: layer.name, ...newLook.own, shapes } }, NONE),
@@ -153,6 +158,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     dimStyle: newLook.dimStyle,
     patternUnit: inInches(sheet.units) ? 25.4 : 1,
     onClear: clearSelection,
+    onDrop: dropSelection,
     onZoom: (to) => {
       viewer.current?.dropArea()
       if (to === 'all') viewer.current?.fit()
@@ -197,6 +203,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     sheet.setLayout(name)
     layers.showAll()
     command.stop()
+    command.forgetMeasured()
     setFocus(null)
   }
   const lookAt = (next: Focus, box: Box) => {
@@ -475,7 +482,6 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   writing={command.writing && { ...command.writing, color: newColor }}
                   points={{
                     from: command.from,
-                    to: command.to,
                     typed: line.typed,
                     aids: aids.on,
                     polarStep: aids.polarStep,
@@ -501,6 +507,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                     onMiss: (why) => notify(why === 'changing' ? t.edit.stillChanging : t.edit.noLine),
                   }}
                   picked={command.picked}
+                  measured={command.measured}
                   onPickPoint={picking.pickPoint}
                   onPickArea={picking.pickArea}
                   onZoomArea={command.zoomTo}

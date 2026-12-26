@@ -1,12 +1,12 @@
-import type { Dispatch, SetStateAction } from 'react'
-import type { Box, Entity, Point } from '../../../../shared/types'
-import { boxAround, boxSize } from '../../../../shared/box'
-import { useI18n } from '../../../i18n/useI18n'
-import { api, errorText } from '../../../lib/api'
-import type { Notify, Picked } from '../../../lib/types'
-import type { Press } from '../canvas/useGestures'
-import { select, type Focus, type Take } from './focus'
-import { isInside, touches } from './hitTest'
+import { useRef, type Dispatch, type SetStateAction } from 'react'
+import type { Box, Entity, Point } from '../../../../shared/types.ts'
+import { boxAround, boxSize } from '../../../../shared/box.ts'
+import { useI18n } from '../../../i18n/useI18n.ts'
+import { api, errorText } from '../../../lib/api.ts'
+import type { Notify, Picked } from '../../../lib/types.ts'
+import type { Press } from '../canvas/useGestures.ts'
+import { select, type Focus, type Take } from './focus.ts'
+import { isInside, touches } from './hitTest.ts'
 
 type Options = {
   docId: string
@@ -19,22 +19,31 @@ type Options = {
 /** Selects as AutoCAD does: every click and box adds to the selection, and with Shift it takes away. */
 export function usePicking({ docId, sheet, hidden, onFocus, notify }: Options) {
   const { t } = useI18n()
+  /** Goes up when the picks so far no longer count, so an answer that comes later selects nothing. */
+  const round = useRef(0)
 
   const ask = async (question: Promise<Picked>, choose: (entities: Entity[]) => Entity[], take: Take) => {
+    const asked = round.current
     try {
       const { entities, units, truncated } = await question
+      if (asked !== round.current) return true
       const chosen = choose(entities)
       // A click on an empty place keeps the selection, as in AutoCAD. A tap has no Esc key, so it clears it.
       if (chosen.length > 0 || take === 'toggle') onFocus((focus) => (chosen.length > 0 ? select(focus, chosen, units, take) : null))
       if (truncated) notify(t.selection.truncated(entities.length))
       return chosen.length > 0
     } catch (error) {
+      if (asked !== round.current) return true
       notify(errorText(error, t), { bad: true })
       return true
     }
   }
 
   return {
+    /** Forgets every click and box that is still being looked up. */
+    forget: () => {
+      round.current += 1
+    },
     /** Returns false when there is nothing at that place. */
     pickPoint: async (at: Point, reach: number, { touch, shift }: Press) => {
       const area = boxAround(at, reach)

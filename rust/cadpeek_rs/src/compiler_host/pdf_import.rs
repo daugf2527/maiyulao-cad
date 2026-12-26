@@ -118,6 +118,32 @@ fn vlm_handoff_error(code: &str, message: &str, detail: Value) -> String {
     .to_string()
 }
 
+fn build_handoff_detail(
+    outcome: &crate::pdf_ingest::PdfExportOutcome,
+    handoff: bool,
+    raster_ai_handoff: Option<Value>,
+) -> Value {
+    json!({
+        "handoff_to_vlm": handoff,
+        "page": outcome.page_1based,
+        "page_count": outcome.page_count,
+        "vector_entities": outcome.vector_entities,
+        "text_entities": outcome.text_entities,
+        "raster_images": outcome.raster_images,
+        "raster_coverage_ratio": outcome.raster_coverage_ratio,
+        "has_raster_underlay": outcome.has_raster_underlay,
+        "is_raster_only": outcome.is_raster_only,
+        "stroked_text_suspected": outcome.stroked_text_suspected,
+        "unsupported_shadings": outcome.unsupported_shadings,
+        "unsupported_patterns": outcome.unsupported_patterns,
+        "scale_ratio": outcome.scale_ratio,
+        "scale_source": outcome.scale_source,
+        "is_nts": outcome.is_nts,
+        "truncated_entities": outcome.truncated_entities,
+        "ai_handoff": raster_ai_handoff,
+    })
+}
+
 pub(super) fn import_pdf_in_process(
     pdf_path: &Path,
     out_path: &Path,
@@ -143,24 +169,14 @@ pub(super) fn import_pdf_in_process(
     let is_hybrid_stamp_only =
         outcome.has_raster_underlay && outcome.vector_entities < HYBRID_STAMP_MAX_VECTORS;
     let handoff = outcome.is_raster_only || is_hybrid_stamp_only;
-    let detail = json!({
-        "handoff_to_vlm": handoff,
-        "page": outcome.page_1based,
-        "page_count": outcome.page_count,
-        "vector_entities": outcome.vector_entities,
-        "text_entities": outcome.text_entities,
-        "raster_images": outcome.raster_images,
-        "raster_coverage_ratio": outcome.raster_coverage_ratio,
-        "has_raster_underlay": outcome.has_raster_underlay,
-        "is_raster_only": outcome.is_raster_only,
-        "stroked_text_suspected": outcome.stroked_text_suspected,
-        "unsupported_shadings": outcome.unsupported_shadings,
-        "unsupported_patterns": outcome.unsupported_patterns,
-        "scale_ratio": outcome.scale_ratio,
-        "scale_source": outcome.scale_source,
-        "is_nts": outcome.is_nts,
-        "truncated_entities": outcome.truncated_entities,
+    let raster_ai_handoff = handoff.then(|| {
+        super::pdf_ai_handoff::build_raster_only_ai_handoff(
+            outcome.is_raster_only,
+            outcome.raster_images,
+            outcome.raster_coverage_ratio,
+        )
     });
+    let detail = build_handoff_detail(&outcome, handoff, raster_ai_handoff);
     if outcome.is_raster_only && !allow_partial {
         return Err(vlm_handoff_error(
             "RASTER_ONLY_HANDOFF_TO_VLM",
@@ -177,7 +193,7 @@ pub(super) fn import_pdf_in_process(
     }
 
     let recover_report = if recover {
-        Some(crate::cad_recover::merge_collinear_dashed_lines(&mut outcome.doc))
+        Some(crate::cad_recover::run_full_pdf_recovery(&mut outcome.doc))
     } else {
         None
     };
@@ -220,6 +236,19 @@ pub(super) fn import_pdf_in_process(
         |read| crate::drawing::validation::verify(&doc, read),
     )?;
 
+    let ai_handoff = super::pdf_ai_handoff::build_pdf_ai_handoff(
+        &super::pdf_ai_handoff::PdfHandoffCtx {
+            out_path: &out_str,
+            scale_source: &outcome.scale_source,
+            is_raster_only: outcome.is_raster_only,
+            has_raster_underlay: outcome.has_raster_underlay,
+            raster_images: outcome.raster_images,
+            raster_coverage_ratio: outcome.raster_coverage_ratio,
+            image_sidecar_dir: image_report.sidecar_dir.as_deref(),
+            recover_report: recover_report.as_ref(),
+            stroked_text_rois: &stroked_text_rois,
+        },
+    );
     Ok(json!({
         "ok": true,
         "out_path": out_str,
@@ -245,6 +274,7 @@ pub(super) fn import_pdf_in_process(
         "unsupported_patterns": outcome.unsupported_patterns,
         "stroked_text_rois": stroked_text_rois,
         "recover_report": recover_report,
+        "ai_handoff": ai_handoff,
         "mode": if recover { "recover" } else { "visual" },
         "handoff_to_vlm": handoff,
         "truncated_entities": outcome.truncated_entities,

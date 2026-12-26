@@ -3470,7 +3470,7 @@ pub(super) fn scaled_closed_loops(
             raw_unit_mismatch.as_ref(),
             &declared_unit_vote,
             &local_dim_samples,
-            None,
+            scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
         );
     // Guarantee by construction: every loop's `area_m2` uses the EXACT SAME `resolved_to_m`
