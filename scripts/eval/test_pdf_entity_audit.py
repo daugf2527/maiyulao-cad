@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pikepdf as pdf
+from cad_compare import diff_parts, geometry_errors
 from pdf_entity_audit import (
     attach_output_ids,
     binding_counts,
@@ -75,6 +76,22 @@ def parse(text):
 
 
 class AuditTests(unittest.TestCase):
+    def test_geometry_error_requires_the_same_original_and_keeps_units_separate(self):
+        old = {"a": {"length": [5, 6], "area": [4, 1]}, "b": {"length": [8, 7]},
+               "c": {"area": [4, 3]}, "d": {"length": [9, 8]}}
+        new = {"a": {"length": [5, 2], "area": [4, 5]}, "b": {"length": [8, 9]},
+               "c": {"area": [2, 2]}, "e": {"length": [9, 9]}}
+        delta = diff_parts(*({"parts": {}, "geometry": data} for data in (old, new)))
+        stats = geometry_errors(old, new, delta["geometry_changed"])
+        length = stats["length"]
+        self.assertEqual((length["unit"], length["largest_increase_id"]), ("mm", "a"))
+        self.assertEqual((length["increase_sum"], length["equal_error"]), (2, 1))
+        self.assertEqual(length["not_comparable"], ["d", "e"])
+        area = stats["area"]
+        self.assertEqual((area["unit"], area["improved"]), ("mm2", 1))
+        self.assertEqual(area["not_comparable"], ["c"])
+        self.assertIsNone(area["largest_increase_id"])
+
     @patch("pdf_entity_audit.subprocess.run")
     def test_compact_index_reply_is_not_a_generic_success(self, run):
         run.return_value.returncode = 0

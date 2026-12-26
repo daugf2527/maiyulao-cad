@@ -1,6 +1,7 @@
 """A fragment is recovered only when present in the export and in a verified copy."""
 
 import json
+import math
 import re
 
 from cad_repro import CODES
@@ -13,6 +14,36 @@ def load_run(folder):
     if any(not re.fullmatch("[a-f0-9]{64}", key) for key in run["files"]):
         raise ValueError("Invalid source digest")
     return run["files"]
+
+
+def geometry_errors(before, after, changed):
+    """Compare absolute errors only against identical source measurements."""
+    summary = {}
+    for metric, unit in (("length", "mm"), ("area", "mm2")):
+        deltas = {}
+        unavailable = []
+        for uid in changed:
+            a, b = (rows.get(uid, {}).get(metric) for rows in (before, after))
+            if a == b:
+                continue
+            if a is None or b is None or a[0] != b[0]:
+                unavailable.append(uid)
+                continue
+            deltas[uid] = abs(b[1] - b[0]) - abs(a[1] - a[0])
+        if not deltas and not unavailable:
+            continue
+        worse = {uid: value for uid, value in deltas.items() if value > 0}
+        summary[metric] = {
+            "unit": unit,
+            "improved": sum(d < 0 for d in deltas.values()),
+            "equal_error": sum(d == 0 for d in deltas.values()),
+            "worsened": len(worse),
+            "increase_sum": math.fsum(worse.values()),
+            "largest_increase_id": max(worse, key=worse.get, default=None),
+            "largest_increase": max(worse.values(), default=None),
+            "not_comparable": unavailable,
+        }
+    return summary
 
 
 def diff_parts(before, after):
@@ -35,7 +66,8 @@ def diff_parts(before, after):
             if k not in lost and k not in missing and a[k][1:] != b[k][1:]
         ),
         "geometry_changed": sorted(
-            k for k, v in before["geometry"].items() if after["geometry"].get(k) != v
+            k for k in before["geometry"].keys() | after["geometry"].keys()
+            if before["geometry"].get(k) != after["geometry"].get(k)
         ),
     }
 
@@ -77,7 +109,12 @@ def compare(previous, current, base, root):
         paths = [p / key / "parts.json" for p in (base, root)]
         if any(set(x["errors"]) & {"input", "audit", "import"} for x in (a, b)):
             continue
-        delta = diff_parts(*(json.loads(p.read_text(encoding="utf-8")) for p in paths))
+        left, right = (json.loads(p.read_text(encoding="utf-8")) for p in paths)
+        delta = diff_parts(left, right)
+        if delta["geometry_changed"]:
+            diff["geometry_errors"] = geometry_errors(
+                left["geometry"], right["geometry"], delta["geometry_changed"]
+            )
         diff.update(delta)
         review = diff["review"]
         review.extend(
