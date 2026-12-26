@@ -1757,13 +1757,24 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             lt.add_element(acadrust::tables::LineTypeElement { length: 1.0, complex: None });
         }
         doc.line_types.add(lt).expect("add linetype");
+        // Lengths that `d.linetype` rejects once written: all zero after
+        // rounding, or a total that overflows.
+        for (name, lengths) in [("TINY", vec![1e-20]), ("HUGE", vec![1e308, -1e308])] {
+            let mut lt = acadrust::tables::LineType::new(name);
+            for length in lengths {
+                lt.add_element(acadrust::tables::LineTypeElement { length, complex: None });
+            }
+            doc.line_types.add(lt).expect("add linetype");
+        }
         let mut defs = Vec::new();
         let mut lost = 0usize;
         assert_eq!(decompiler::layer_linetype_opt(&doc, "Continuous", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "TOO_LONG", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "too_long", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "MISSING", &mut defs, &mut lost), "");
-        assert_eq!(lost, 3, "each layer that loses its linetype is counted");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "TINY", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "HUGE", &mut defs, &mut lost), "");
+        assert_eq!(lost, 5, "each layer that loses its linetype is counted");
         assert!(defs.iter().all(|(_, def)| def.is_empty()));
     }
 

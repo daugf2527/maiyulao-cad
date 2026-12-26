@@ -725,13 +725,20 @@ fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
         && lt.name.trim() == lt.name
         && lt.name.encode_utf16().count() <= 255
         && !lt.name.contains(is_forbidden_cad_char);
-    let pattern_ok = (1..=12).contains(&lt.elements.len())
-        && lt.elements.iter().all(|e| e.complex.is_none() && e.length.is_finite())
-        && lt.elements.iter().any(|e| e.length != 0.);
-    if !name_ok || !pattern_ok || lt.description.chars().any(char::is_control) {
+    if !name_ok
+        || !(1..=12).contains(&lt.elements.len())
+        || lt.elements.iter().any(|e| e.complex.is_some())
+        || lt.description.chars().any(char::is_control)
+    {
         return None;
     }
-    let pattern: Vec<String> = lt.elements.iter().map(|e| fmt_num(e.length)).collect();
+    // Validate the values the code will hold, the way `d.linetype` checks
+    // them on replay: at least one non-zero length and a finite total.
+    let pattern_q = lt.elements.iter().map(|e| quantize_for_fmt(e.length)).collect::<Option<Vec<f64>>>()?;
+    if !pattern_q.iter().any(|&v| v != 0.0) || !pattern_q.iter().map(|v| v.abs()).sum::<f64>().is_finite() {
+        return None;
+    }
+    let pattern: Vec<String> = pattern_q.iter().map(|&v| fmt_num(v)).collect();
     let desc = if lt.description.is_empty() {
         String::new()
     } else {
