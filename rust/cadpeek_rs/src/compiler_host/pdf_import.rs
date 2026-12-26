@@ -118,6 +118,14 @@ fn vlm_handoff_error(code: &str, message: &str, detail: Value) -> String {
     .to_string()
 }
 
+fn import_flag(opts: Option<&Map<String, Value>>, key: &str) -> Result<bool, crate::error_classify::CadError> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(enabled)) => Ok(*enabled),
+        _ => Err(crate::error_classify::CadError::invalid_args(format!("{key} must be a boolean"))),
+    }
+}
+
 pub(super) fn import_pdf_in_process(
     pdf_path: &Path,
     out_path: &Path,
@@ -132,6 +140,7 @@ pub(super) fn import_pdf_in_process(
     let image_mode = parse_image_mode(opts)?;
     let allow_partial = parse_allow_partial_hybrid(opts);
 
+    let preserve_coincident_lines = import_flag(opts, "preserveCoincidentLines").map_err(|e| e.to_string())?;
     let mut outcome = load_single_pdf_page_for_export_with_mode(
         pdf_path,
         page,
@@ -139,11 +148,8 @@ pub(super) fn import_pdf_in_process(
         curve_mode,
         PdfMaterialization {
             capture_images: image_mode == PdfImageMode::Sidecar,
-            separate_dimensions: match opts.and_then(|o| o.get("separateDimensions")) {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(enabled)) => *enabled,
-                _ => return Err("InvalidArgs: separateDimensions must be a boolean".to_owned()),
-            },
+            separate_dimensions: import_flag(opts, "separateDimensions").map_err(|e| e.to_string())?,
+            preserve_coincident_lines,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -252,6 +258,7 @@ pub(super) fn import_pdf_in_process(
         "unsupported_patterns": outcome.unsupported_patterns,
         "stroked_text_rois": stroked_text_rois,
         "dimension_nonplot_layer": outcome.dimension_layer,
+        "preserve_coincident_lines": preserve_coincident_lines,
         "recover_report": recover_report,
         "mode": if recover { "recover" } else { "visual" },
         "handoff_to_vlm": handoff,
