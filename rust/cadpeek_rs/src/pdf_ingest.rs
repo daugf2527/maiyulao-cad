@@ -60,6 +60,7 @@ pub(crate) struct PdfMaterialization {
     pub separate_dimensions: bool,
     pub preserve_coincident_lines: bool,
     pub use_source_identity: bool,
+    pub recover_placements: bool,
 }
 
 pub(crate) const PT_TO_MM: f64 = 25.4 / 72.0;
@@ -97,6 +98,7 @@ pub(crate) fn valid_import_scale(scale: f64) -> bool {
 #[derive(Debug)]
 pub(crate) struct PdfExportOutcome {
     pub doc: CadDocument,
+    pub placement_paths: HashMap<u128, Vec<u128>>,
     pub page_1based: usize,
     pub page_count: usize,
     pub vector_entities: usize,
@@ -2716,6 +2718,11 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     crate::cache_version::check_cancelled_typed()?;
     let separate_dimensions = materialization.separate_dimensions;
     let use_source_identity = materialization.use_source_identity;
+    let placement_paths = if use_source_identity && materialization.recover_placements {
+        crate::pdf_origin::read_placements(&pages[page_idx], entity_budget)?
+    } else {
+        HashMap::new()
+    };
     let mut decoded = decode_single_pdf_page(
         &pdf,
         &pages[page_idx],
@@ -2815,6 +2822,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
 
     Ok(PdfExportOutcome {
         doc,
+        placement_paths,
         page_1based,
         page_count: total_pages,
         vector_entities,
@@ -2874,6 +2882,12 @@ pub(crate) fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64
             continue;
         };
         match ent {
+            EntityType::Insert(i) => {
+                i.insert_point.x *= factor;
+                i.insert_point.y *= factor;
+                i.set_x_scale(i.x_scale() * factor);
+                i.set_y_scale(i.y_scale() * factor);
+            }
             EntityType::Line(l) => {
                 l.start.x *= factor;
                 l.start.y *= factor;

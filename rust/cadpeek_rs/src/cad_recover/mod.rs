@@ -12,6 +12,7 @@
 pub(crate) mod block_attrib;
 pub(crate) mod blockify;
 pub(crate) mod dimensions;
+mod placed_blocks;
 pub(crate) mod shx_match;
 
 use std::collections::{BTreeMap, HashMap};
@@ -65,6 +66,9 @@ pub(crate) struct PdfRecoverReport {
     pub shx_strokes_removed: usize,
     pub dimensions_recovered: usize,
     pub dimension_primitives_removed: usize,
+    pub source_blocks_recovered: usize,
+    pub source_inserts_recovered: usize,
+    pub source_inserts_skipped: usize,
     pub blocks_recovered: usize,
     pub inserts_recovered: usize,
     pub block_attributes_recovered: usize,
@@ -86,6 +90,13 @@ pub(crate) fn run_full_pdf_recovery_for_export(
     allow_auto_scale: bool,
     recovery: &mut Recovery,
 ) -> PdfRecoverReport {
+    // Protect block members before any operation that can merge unrelated strokes.
+    let expected = outcome.placement_paths.values().filter_map(|p| p.first())
+        .collect::<std::collections::HashSet<_>>().len();
+    let (blocks, inserts) =
+        placed_blocks::restore(&mut outcome.doc, &outcome.placement_paths, recovery);
+    crate::cad_trace!("cad_recover.stage", "stage" => "placements",
+        "expected" => expected, "blocks" => blocks, "inserts" => inserts);
     let t_shx = std::time::Instant::now();
     let shx_rep =
         shx_match::recover_shx_stroked_text(&mut outcome.doc, outcome.scale_ratio.unwrap_or(1.0), recovery);
@@ -128,13 +139,20 @@ pub(crate) fn run_full_pdf_recovery_for_export(
             }
         }
     }
-    run_post_shx_recovery(&mut outcome.doc, shx_rep, recovery)
+    let mut report = run_post_shx_recovery(&mut outcome.doc, shx_rep, recovery, expected == 0);
+    report.source_blocks_recovered = blocks;
+    report.source_inserts_recovered = inserts;
+    report.source_inserts_skipped = expected.saturating_sub(inserts);
+    report.blocks_recovered += blocks;
+    report.inserts_recovered += inserts;
+    report
 }
 
 fn run_post_shx_recovery(
     doc: &mut CadDocument,
     shx_rep: shx_match::ShxRecoverReport,
     recovery: &mut Recovery,
+    infer_blocks: bool,
 ) -> PdfRecoverReport {
     let t_dim = std::time::Instant::now();
     let dim_rep = dimensions::recover_exploded_dimensions(doc, recovery);
@@ -153,7 +171,11 @@ fn run_post_shx_recovery(
         "merged" => dash_rep.groups_merged
     );
     let t_blk = std::time::Instant::now();
-    let blk_rep = blockify::recover_repeated_blocks(doc, recovery);
+    let blk_rep = if infer_blocks {
+        blockify::recover_repeated_blocks(doc, recovery)
+    } else {
+        blockify::BlockifyReport::default()
+    };
     crate::cad_trace!(
         "cad_recover.stage",
         "stage" => "blockify",
@@ -187,6 +209,7 @@ fn run_post_shx_recovery(
         recovered_blocks_truncated: blk_rep.recovered_blocks_truncated,
         singleton_symbols: blk_rep.singleton_symbols,
         clipped_border_rois,
+        ..Default::default()
     }
 }
 
@@ -255,7 +278,7 @@ fn is_continuous_linetype(lt: &str) -> bool {
 
 fn collect_model_lines(doc: &CadDocument) -> Vec<LineSeg> {
     let mut out = Vec::new();
-    for e in doc.entities() {
+    for e in doc.model_space_entities() {
         let EntityType::Line(l) = e else {
             continue;
         };

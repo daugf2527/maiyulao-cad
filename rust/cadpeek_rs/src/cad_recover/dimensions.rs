@@ -747,7 +747,7 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
     let mut tick_bars = Vec::new();
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
-    for e in doc.entities() {
+    for e in doc.model_space_entities() {
         if let Some(term) = classify_closed_arrow(e) {
             grow_bbox(&mut b, term.tip[0], term.tip[1]);
             closed_terms.push(term);

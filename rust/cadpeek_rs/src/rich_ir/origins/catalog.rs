@@ -179,6 +179,9 @@ impl OriginPath {
             let instance = sources.instance(scope, source, common.handle);
             (origin, instance)
         });
+        if let (Some((_, instance)), Some(prefix)) = (mark, sources.placements.get(&scope)) {
+            pdf.placements.insert(instance, prefix.clone());
+        }
         if sources.catalog.is_some() {
             let leaf = mark.map(|(origin, instance)| Leaf {
                 common,

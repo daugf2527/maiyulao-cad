@@ -155,6 +155,7 @@ fn import_flag(opts: Option<&Map<String, Value>>, key: &str) -> Result<bool, cra
 fn materialization_options(
     opts: Option<&Map<String, Value>>,
     image_mode: PdfImageMode,
+    recover_placements: bool,
 ) -> Result<PdfMaterialization, crate::CadError> {
     let use_source_identity = import_flag(opts, "useSourceIdentity")?;
     Ok(PdfMaterialization {
@@ -162,6 +163,7 @@ fn materialization_options(
         separate_dimensions: import_flag(opts, "separateDimensions")?,
         preserve_coincident_lines: import_flag(opts, "preserveCoincidentLines")?,
         use_source_identity,
+        recover_placements,
     })
 }
 
@@ -179,7 +181,7 @@ pub(super) fn import_pdf_in_process(
     let image_mode = parse_image_mode(opts)?;
     let allow_partial = parse_allow_partial_hybrid(opts);
 
-    let materialization = materialization_options(opts, image_mode)?;
+    let materialization = materialization_options(opts, image_mode, recover)?;
     let use_source_identity = materialization.use_source_identity;
     let preserve_coincident_lines = materialization.preserve_coincident_lines;
     let mut outcome = load_single_pdf_page_for_export_with_mode(

@@ -1564,7 +1564,7 @@ fn render_prepared_into_pdf_doc(
         PdfViewport::from_bbox(target_bbox, prepared.ucs_deg)
     };
     let opts = page_options(vp, target_bbox, plot.is_none(), shx_dir, layer_filter);
-    let (ir, pdf_primitives) = build_for_pdf(
+    let (ir, mut pdf_primitives) = build_for_pdf(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
     ir.check_text_layout()?;
@@ -1590,7 +1590,7 @@ fn render_prepared_into_pdf_doc(
         ));
     }
     crate::cache_version::check_cancelled()?;
-    layers.begin_page();
+    layers.begin_page(std::mem::take(&mut pdf_primitives.placements));
     let mut page = pdf_doc.start_page_with(page_settings);
     let mut surface = page.surface();
 

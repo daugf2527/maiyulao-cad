@@ -427,3 +427,87 @@ fn recovered_dash_keeps_each_parent_and_an_independent_line_after_reopen() {
         .iter()
         .all(|r| r["lineage"].get("pdf_origins").is_none()));
 }
+
+#[test]
+fn recover_uses_page_bound_placements_for_each_nested_array_cell() {
+    let temp = hermetic_tempdir();
+    let dir = temp.path();
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let mut part = BlockRecord::new("PART");
+    part.handle = doc.allocate_handle();
+    let mut holder = BlockRecord::new("HOLDER");
+    holder.handle = doc.allocate_handle();
+    let mut line = Line::from_coords(0., 0., 0., 10., 15., 0.);
+    line.common.owner_handle = part.handle;
+    let mut child = Insert::new("PART", Vector3::ZERO);
+    child.common.owner_handle = holder.handle;
+    doc.block_records.add(part).unwrap();
+    doc.block_records.add(holder).unwrap();
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    doc.add_entity(EntityType::Insert(child)).unwrap();
+    let mut array = Insert::new("HOLDER", Vector3::ZERO);
+    array.column_count = 2;
+    array.column_spacing = 40.;
+    doc.add_entity(EntityType::Insert(array)).unwrap();
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        5., 30., 0., 75., 30., 0.,
+    )))
+    .unwrap();
+    DxfWriter::new(&doc)
+        .write_to_file(dir.join("a.dxf"))
+        .unwrap();
+    call(
+        dir,
+        &["render", "a.dxf", "--layout", "Model", "-o", "a.pdf"],
+        true,
+    );
+    for name in ["back.dwg", "back.dxf"] {
+        let report = eval(
+            dir,
+            &format!(
+                "return cad.importPdf('a.pdf','{name}',{{mode:'recover',useSourceIdentity:true}})"
+            ),
+        );
+        let recovery = &report["recover_report"];
+        assert_eq!(recovery["source_inserts_recovered"], 2, "{report}");
+        assert_eq!(recovery["source_blocks_recovered"], 4);
+        assert_eq!(recovery["source_inserts_skipped"], 0);
+        let index = call(dir, &["query", name, "--origin-index"], true);
+        let mut depths: Vec<_> = index["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["placements"].as_array().unwrap().len())
+            .collect();
+        depths.sort();
+        assert_eq!(depths, [0, 2, 2]);
+        let result = call(
+            dir,
+            &["query", "a.dxf", "--origin-index", "--returned", name],
+            true,
+        );
+        assert_eq!(result["returned"]["matched"], 3);
+    }
+    let mut pdf = lopdf::Document::load(dir.join("a.pdf")).unwrap();
+    let page = pdf.get_pages()[&1];
+    let mut content = pdf.get_page_content(page).unwrap();
+    content.extend_from_slice(b"\n0 0 m 1 1 l S\n");
+    pdf.change_page_content(page, content).unwrap();
+    pdf.save(dir.join("edited.pdf")).unwrap();
+    call(dir, &["eval", "--workspace", path_str(dir), "--code",
+        "return cad.importPdf('edited.pdf','invalid.dwg',{mode:'recover',useSourceIdentity:true})"], false);
+    assert!(!dir.join("invalid.dwg").exists());
+    eval(
+        dir,
+        "return cad.importPdf('edited.pdf','flat.dwg',{useSourceIdentity:true})",
+    );
+    pdf.get_dictionary_mut(page)
+        .unwrap()
+        .remove(b"MaiyulaoPlacementsV1");
+    pdf.save(dir.join("old.pdf")).unwrap();
+    let old = eval(
+        dir,
+        "return cad.importPdf('old.pdf','old.dwg',{mode:'recover',useSourceIdentity:true})",
+    );
+    assert_eq!(old["recover_report"]["source_inserts_recovered"], 0);
+}

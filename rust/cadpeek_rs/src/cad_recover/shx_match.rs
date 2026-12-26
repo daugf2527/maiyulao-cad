@@ -310,7 +310,7 @@ fn collect_strokes(doc: &CadDocument, scale: f64) -> Vec<StrokePrim> {
     let long_thresh = max_len * 1.5;
     let mut cands = Vec::new();
     let mut long_items: Vec<GeomWithData<Rectangle<[f64; 2]>, ([f64; 2], [f64; 2])>> = Vec::new();
-    for e in doc.entities() {
+    for e in doc.model_space_entities() {
         let Some((segs, b)) = sample_entity_segs(e) else {
             continue;
         };

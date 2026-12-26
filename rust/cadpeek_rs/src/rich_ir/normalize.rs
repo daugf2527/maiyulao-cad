@@ -5513,6 +5513,7 @@ impl LayoutOutput {
         prepared: &PreparedLayout<'_>,
     ) -> (Sources, OriginPath, Option<PdfPrimitives>) {
         let mut sources = Sources::default();
+        sources.track_placements = matches!(self, Self::Pdf);
         match self {
             Self::Paint => return (sources, OriginPath::Off, None),
             Self::Indexed => return (sources, OriginPath::Indexed(0), None),

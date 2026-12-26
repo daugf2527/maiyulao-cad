@@ -46,6 +46,7 @@ impl<T> Runs<T> {
 
 #[derive(Default)]
 pub(crate) struct PdfPrimitives {
+    pub(crate) placements: crate::pdf_origin::Placements,
     pub geometric_strokes: Vec<usize>,
     pub(crate) instances: Option<Vec<crate::origin_index::OriginInstance>>,
     pub(crate) walk_limited: bool,
@@ -92,6 +93,8 @@ const HOST: usize = 0;
 
 #[derive(Default)]
 pub(super) struct Sources {
+    pub(super) track_placements: bool,
+    placements: crate::pdf_origin::Placements,
     host: Option<Index>,
     catalog: Option<Box<catalog::Catalog>>,
     xrefs: std::collections::HashMap<usize, Result<Option<Index>, crate::CadError>>,
@@ -258,6 +261,7 @@ impl OriginPath {
                 let id = sources.index(source).map(|i| i.id(handle));
                 let lineage = id.map(u128::to_le_bytes);
                 let native = handle.value().to_le_bytes();
+                let parent = scope;
                 let scope = digest(&[
                     &scope.to_le_bytes(),
                     b"INSERT",
@@ -268,6 +272,14 @@ impl OriginPath {
                     &cell.row.to_le_bytes(),
                     &cell.col.to_le_bytes(),
                 ]);
+                if sources.track_placements && source == HOST
+                    && (parent == 0 || sources.placements.contains_key(&parent))
+                {
+                    let mut ancestors = sources.placements.get(&parent)
+                        .map_or_else(Vec::new, |p| p.to_vec());
+                    ancestors.push(scope);
+                    sources.placements.insert(scope, ancestors.into());
+                }
                 let path = sources
                     .catalog
                     .as_mut()

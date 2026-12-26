@@ -955,7 +955,7 @@ fn translate_entity_to_block_local(e: &EntityType, origin: [f64; 2]) -> Option<E
     Some(cloned)
 }
 
-fn allocate_named_block(doc: &mut CadDocument, name: &str) -> Option<Handle> {
+pub(super) fn allocate_named_block(doc: &mut CadDocument, name: &str) -> Option<Handle> {
     let mut record = BlockRecord::new(name);
     record.handle = doc.allocate_handle();
     record.block_entity_handle = doc.allocate_handle();

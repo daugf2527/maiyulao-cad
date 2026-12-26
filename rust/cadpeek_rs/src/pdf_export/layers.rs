@@ -1,5 +1,6 @@
 //! krilla 0.8.2 can mark content but cannot define OCGs. Record the layer
 //! for each marked run at emission time. Only process our own krilla output.
+use crate::pdf_origin::Placements;
 use acadrust::CadDocument;
 use cad_kernel::origin::PaintOrigin;
 use lopdf::{
@@ -28,7 +29,7 @@ pub(super) struct Layers {
     required: bool,
     names: Vec<String>,
     by_name: HashMap<String, usize>,
-    pages: Vec<Vec<Run>>,
+    pages: Vec<(Vec<Run>, Placements)>,
 }
 
 impl Layers {
@@ -51,8 +52,8 @@ impl Layers {
         self.required
     }
 
-    pub fn begin_page(&mut self) {
-        self.pages.push(Vec::new());
+    pub fn begin_page(&mut self, placements: Placements) {
+        self.pages.push((Vec::new(), placements));
     }
 
     pub fn index(&mut self, name: &str) -> usize {
@@ -67,7 +68,7 @@ impl Layers {
     }
 
     pub fn record(&mut self, idx: Run) {
-        self.pages.last_mut().expect("PDF page started").push(idx);
+        self.pages.last_mut().expect("PDF page started").0.push(idx);
     }
 
     pub fn adapt(&self, mut pdf: Document, cad: &CadDocument) -> Result<Vec<u8>> {
@@ -110,10 +111,10 @@ impl Layers {
                 "OCGs" => groups.clone(), "D" => config,
             },
         );
-        for (page, runs) in pages.into_values().zip(&self.pages) {
+        for (page, (runs, placements)) in pages.into_values().zip(&self.pages) {
             crate::cache_version::check_cancelled()?;
             if !runs.is_empty() {
-                adapt_page(&mut pdf, page, runs, &groups)?;
+                adapt_page(&mut pdf, page, runs, &groups, placements)?;
             }
         }
         // Contents and Resources can be shared. Drop old objects only when
@@ -128,7 +129,7 @@ impl Layers {
     }
 }
 
-fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[Run], groups: &[Object]) -> Result<()> {
+fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[Run], groups: &[Object], placements: &Placements) -> Result<()> {
     let (direct, inherited) = pdf.get_page_resources(page)?;
     let mut resources = match (direct, inherited.first()) {
         (Some(dict), _) => dict.clone(),
@@ -204,6 +205,12 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[Run], groups: &[Object
     output.try_reserve_exact(capacity)?;
     rewrite_markers(&mut data, runs, &markers, &dimension_marker, &mut output)?;
     drop(data);
+    if !placements.is_empty() {
+        crate::pdf_origin::write_placements(
+            pdf.get_dictionary_mut(page)?, &output, placements,
+            runs.iter().filter_map(|r| r.origin.map(|o| o.instance)),
+        );
+    }
     let mut stream = Stream::new(Dictionary::new(), output);
     stream.compress()?;
     let contents = pdf.add_object(stream);
