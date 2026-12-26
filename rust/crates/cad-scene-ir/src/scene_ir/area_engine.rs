@@ -3268,20 +3268,6 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     }
 }
 
-pub(super) fn compute_closed_loops_for_entities_with_gap_tol(
-    scene: &NormalizedScene,
-    layers: &[String],
-    bbox_filter: Option<[f64; 4]>,
-    gap_tol_opt: Option<f64>,
-    include_nonplot_layers: bool,
-    include_occluded: bool,
-) -> CachedAllLoops {
-    compute_closed_loops_with_all_opts_budgeted(
-        scene, layers, bbox_filter, gap_tol_opt, include_nonplot_layers, include_occluded,
-        LoopWork::Whole,
-    )
-}
-
 /// Extract closed loops from an already-built `NormalizedScene` (default excludes non-plotting layers).
 pub fn extract_closed_loops_in_scene(
     scene: &NormalizedScene,
@@ -3384,32 +3370,9 @@ pub(super) fn scaled_closed_loops(
     scale_arg: Option<f64>,
 ) -> ClosedLoopsResult {
     let eff_gap = gap_tol_opt.filter(|g| g.is_finite() && *g >= 0.0);
-    let computed: CachedAllLoops;
-    let cached: &CachedAllLoops = if layers.is_empty()
-        && bbox.is_none()
-        && !include_nonplot_layers
-        && eff_gap.is_none()
-        && !include_occluded
-        && !overlay_budget::has_custom_loop_budget()
-    {
-        match scene.try_closed_loops_all() {
-            Ok(loops) => loops,
-            Err(reason) => {
-                computed = CachedAllLoops::unavailable(reason);
-                &computed
-            }
-        }
-    } else {
-        computed = compute_closed_loops_for_entities_with_gap_tol(
-            scene,
-            layers,
-            bbox,
-            eff_gap,
-            include_nonplot_layers,
-            include_occluded,
-        );
-        &computed
-    };
+    let cached = measure_geometry(
+        scene, layers, bbox, eff_gap, include_nonplot_layers, include_occluded, false,
+    );
 
     let norm_bbox = bbox.map(normalize_bbox);
     let cont_axes = norm_bbox.map(bbox_axis_eps);
@@ -3430,32 +3393,14 @@ pub(super) fn scaled_closed_loops(
             .iter()
             .filter_map(|e| e.text.as_deref()),
     );
-    let declared_unit_vote = crate::detect_declared_unit_vote_from_texts(
-        scene
-            .entities
-            .iter()
-            .filter_map(|e| e.text.as_deref()),
-        norm_bbox.is_some(),
-    );
-    let local_dim_samples = scene.dim_samples_view(norm_bbox);
-    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-        &scene.entities,
-        norm_bbox,
-        include_occluded,
-        false,
-    );
-    let (resolved_to_m, calibrated_scale, scale_source, mut area_m2_unavailable_reason, emit_unit_warn) =
-        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
-            explicit_to_m,
-            scale_arg,
-            scene.units.insunits_code,
-            scene.units.to_meters,
-            raw_unit_mismatch.as_ref(),
-            &declared_unit_vote,
-            &local_dim_samples,
-            None,
-            &scene_evidence,
-        );
+    let AreaCalibration {
+        resolved_to_m, calibrated_scale, scale_source, area_m2_unavailable_reason,
+        total_net_area_m2, header_insunits_area_m2, total_net_area_m2_declared,
+        area_m2_confidence, scale_zones, unit_mismatch_warning,
+    } = cached.calibrate_area(scene, AreaScaleOptions {
+        bbox: norm_bbox, include_occluded, explicit_to_m, scale_arg,
+        unit_mismatch: raw_unit_mismatch,
+    });
     // Guarantee by construction: every loop's `area_m2` uses the EXACT SAME `resolved_to_m`
     // as `total_net_area_m2` (so `loops[].area_m2` and `total_net_area_m2` can NEVER contradict).
     let mut total = 0;
@@ -3504,70 +3449,6 @@ pub(super) fn scaled_closed_loops(
         });
     }
     let returned = loops.len();
-    let total_net_area_m2 = match (net_raw, resolved_to_m) {
-        (Some(net), Some(m)) => Some(cad_kernel::round_sig12(net * m * m)),
-        _ => None,
-    };
-    if cached.total_net_area.is_none() {
-        let mut derived = crate::derive_area_m2_unavailable_reason(
-            &cached.degraded_reasons,
-            area_m2_unavailable_reason,
-        );
-        if !crate::has_doc_completeness_degradation(&cached.degraded_reasons)
-            && cached
-                .degraded_reasons
-                .iter()
-                .any(|r| r.starts_with("loop_budget_exceeded"))
-        {
-            derived = "loop_budget_exceeded".to_string();
-        }
-        area_m2_unavailable_reason = Some(derived);
-    }
-    let is_model_space = scene.active_layout.eq_ignore_ascii_case("Model");
-    let scale_zones: Vec<crate::ScaleZoneRow> =
-        if is_model_space && area_m2_unavailable_reason.as_deref() == Some("multi_scale_modelspace")
-        {
-            crate::compute_scale_zones_for_loops(
-                &local_dim_samples,
-                &cached.rows,
-                scene.units.insunits_code,
-                scene.units.to_meters,
-                &declared_unit_vote,
-                area_scale,
-            )
-        } else {
-            Vec::new()
-        };
-    let header_insunits_area_m2 = if is_model_space
-        && total_net_area_m2.is_none()
-        && explicit_to_m.is_none()
-        && scale_arg.is_none()
-        && scene.units.insunits_code != 0
-        && raw_unit_mismatch.is_none()
-        && area_m2_unavailable_reason.as_deref() == Some("no_calibrating_dimensions")
-    {
-        match (net_raw, scene.units.to_meters) {
-            (Some(net), Some(hm)) => Some(cad_kernel::round_sig12(net * hm * hm)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let area_m2_confidence =
-        crate::area_m2_confidence_label(total_net_area_m2, header_insunits_area_m2);
-    let total_net_area_m2_declared = if emit_unit_warn {
-        match (net_raw, raw_unit_mismatch.as_ref()) {
-            (Some(net), Some(w)) => Some(cad_kernel::round_sig12(net * w.suggested_area_scale_to_m2)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let unit_mismatch_warning = if emit_unit_warn {
-        raw_unit_mismatch
-    } else {
-        None
-    };
     ClosedLoopsResult {
         ok: true,
         active_layout: scene.active_layout.clone(),
