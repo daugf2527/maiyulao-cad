@@ -35,7 +35,7 @@ use hayro_interpret::hayro_syntax::Pdf;
 use hayro_interpret::kurbo::{self, Affine, BezPath, Cap, PathEl, Point, Rect, Shape};
 use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
-    ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask, StrokeProps,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask,
 };
 use rayon::prelude::*;
 
@@ -440,15 +440,10 @@ impl<'b> PdfVectorCollector<'b> {
         "0".to_string()
     }
 
-    fn current_clip(&self) -> Option<Rect> {
-        let mut acc: Option<Rect> = None;
-        for r in &self.clip_stack {
-            acc = Some(match acc {
-                None => *r,
-                Some(prev) => prev.intersect(*r),
-            });
-        }
-        acc
+    /// hayro's initial transform maps the rotated crop box to page space.
+    /// Each explicit clip narrows that page, including when the result is empty.
+    fn current_clip(&self) -> Rect {
+        self.clip_stack.last().copied().unwrap_or(self.page_bbox_mm)
     }
 
     #[inline]
@@ -794,7 +789,7 @@ fn affine_mean_scale(aff: Affine) -> f64 {
 
 struct SubpathCtx {
     transform: Affine,
-    clip: Option<Rect>,
+    clip: Rect,
     is_fill_only: bool,
     is_white_fill: bool,
     page_area_mm2: f64,
@@ -917,9 +912,7 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
             let bez = BezPath::from_vec(sp);
             let bb = bez.bounding_box();
-            if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
-                || bb.width().max(bb.height()) < 1e-7
-            {
+            if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
                 continue;
             }
             if ctx.is_white_fill && (bb.width() * bb.height()) >= ctx.page_area_mm2 * 0.70 {
@@ -935,11 +928,11 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
                     }
                 }
             }
-            if let Some(rect) = ctx.clip {
-                pts = crate::pdf_guard::clip_polygon_rect(&pts, rect);
+            pts = if ctx.clip.contains_rect(bb) {
+                crate::pdf_guard::dedup_closed_polygon(pts)
             } else {
-                pts = crate::pdf_guard::dedup_closed_polygon(pts);
-            }
+                crate::pdf_guard::clip_polygon_rect(&pts, ctx.clip)
+            };
             if pts.len() >= 3 {
                 let area2 = (0..pts.len())
                     .map(|i| {
@@ -972,10 +965,7 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             if ctx.line_cap == Cap::Round {
                 if let Some(d) = ctx.stroke_width_mm.filter(|d| d.is_finite() && *d > 0.0) {
                     let c_pt = ctx.transform * p0;
-                    let r = d * 0.5;
-                    let in_clip = ctx.clip.is_none_or(|c| {
-                        c_pt.x + r >= c.x0 && c_pt.x - r <= c.x1 && c_pt.y + r >= c.y0 && c_pt.y - r <= c.y1
-                    });
+                    let in_clip = ctx.clip.overlaps(Rect::from_center_size(c_pt, (d, d)));
                     if in_clip && c_pt.x.is_finite() && c_pt.y.is_finite() {
                         out.push(RawGeom::RoundDot {
                             center: [c_pt.x, c_pt.y],
@@ -988,54 +978,40 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
         }
         let bez = BezPath::from_vec(sp.clone());
         let bb = bez.bounding_box();
-        if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
-            || bb.width().max(bb.height()) < 1e-7
-        {
+        if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
             continue;
         }
-        if let Some(c) = ctx.clip {
-            if bb.x1 < c.x0 || bb.x0 > c.x1 || bb.y1 < c.y0 || bb.y0 > c.y1 {
-                continue;
-            }
-        }
-        let clipped_inside = ctx.clip.is_none_or(|c| {
-            bb.x0 >= c.x0 && bb.x1 <= c.x1 && bb.y0 >= c.y0 && bb.y1 <= c.y1
-        });
+        let clipped_inside = ctx.clip.contains_rect(bb);
         let has_curves = sp
             .iter()
             .any(|el| matches!(el, PathEl::CurveTo(..) | PathEl::QuadTo(..)));
         let explicit_closed = sp.iter().any(|el| matches!(el, PathEl::ClosePath));
 
-        if has_curves {
-            if clipped_inside {
-                if let Some(c) = fit_circle_or_arc_exact(&sp, &bez, explicit_closed)
-                    .or_else(|| fit_ellipse_exact(&sp, &bez, explicit_closed))
-                {
-                    out.push(fitted_to_raw(c));
-                    continue;
-                }
-                let general = match ctx.curve_mode {
-                    PdfCurveMode::Native => bez_to_clamped_cubic_spline(&sp, explicit_closed),
-                    PdfCurveMode::Biarc => {
-                        bez_to_biarc_polyline(&sp, explicit_closed, BIARC_MAX_ERROR_PAPER_MM)
-                    }
-                };
-                if let Some(c) = general {
-                    out.push(fitted_to_raw(c));
-                    continue;
-                }
+        if has_curves && clipped_inside {
+            if let Some(c) = fit_circle_or_arc_exact(&sp, &bez, explicit_closed)
+                .or_else(|| fit_ellipse_exact(&sp, &bez, explicit_closed))
+            {
+                out.push(fitted_to_raw(c));
+                continue;
             }
-            let pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
-            emit_points_clipped(&mut out, pts, explicit_closed, ctx.clip);
-        } else {
-            let pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
-            emit_points_clipped(&mut out, pts, explicit_closed, ctx.clip);
+            let general = match ctx.curve_mode {
+                PdfCurveMode::Native => bez_to_clamped_cubic_spline(&sp, explicit_closed),
+                PdfCurveMode::Biarc => {
+                    bez_to_biarc_polyline(&sp, explicit_closed, BIARC_MAX_ERROR_PAPER_MM)
+                }
+            };
+            if let Some(c) = general {
+                out.push(fitted_to_raw(c));
+                continue;
+            }
         }
+        let pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
+        emit_stroke(&mut out, pts, explicit_closed, (!clipped_inside).then_some(ctx.clip));
     }
     out
 }
 
-fn emit_points_clipped(
+fn emit_stroke(
     out: &mut Vec<RawGeom>,
     mut pts: Vec<[f64; 2]>,
     mut closed: bool,
@@ -1057,34 +1033,17 @@ fn emit_points_clipped(
         emit_points(out, pts, closed);
         return;
     };
+    // Clip the original edges, including the closing edge. Polygon clipping would
+    // create an extra stroke along the page border and change measured lengths.
     if closed && pts.len() >= 3 {
-        let clipped = crate::pdf_guard::clip_polygon_rect(&pts, rect);
-        if clipped.len() >= 3 {
-            out.push(RawGeom::Polyline {
-                pts: clipped,
-                closed: true,
-            });
-        }
-        return;
+        pts.push(pts[0]);
     }
     for run in crate::pdf_guard::clip_polyline_rect(&pts, rect) {
         emit_points(out, run, false);
     }
 }
 
-fn emit_points(out: &mut Vec<RawGeom>, mut pts: Vec<[f64; 2]>, mut closed: bool) {
-    if pts.len() < 2 {
-        return;
-    }
-    if pts.len() >= 3 {
-        let first = pts[0];
-        if let Some(&last) = pts.last() {
-            if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-3 {
-                pts.pop();
-                closed = true;
-            }
-        }
-    }
+fn emit_points(out: &mut Vec<RawGeom>, pts: Vec<[f64; 2]>, closed: bool) {
     if pts.len() == 2 {
         out.push(RawGeom::Line {
             p0: pts[0],
@@ -1098,6 +1057,10 @@ fn emit_points(out: &mut Vec<RawGeom>, mut pts: Vec<[f64; 2]>, mut closed: bool)
 impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
         self.last_fill_glyph_run = None;
+        let clip = self.current_clip();
+        if clip.is_zero_area() {
+            return;
+        }
         if self.is_budget_exhausted() {
             self.truncated_entities = true;
             return;
@@ -1120,121 +1083,66 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 return;
             }
         };
-        let is_white = rgb.is_some_and(crate::pdf_guard::is_near_white_rgb);
-        let clip = self.current_clip();
-
-        match draw_mode {
-            DrawMode::Invisible => {}
-            DrawMode::Fill(_) => {
-                let ctx = SubpathCtx {
-                    transform: props.transform,
-                    clip,
-                    is_fill_only: true,
-                    is_white_fill: is_white,
-                    page_area_mm2: self.page_area_mm2,
-                    curve_mode: self.curve_mode,
-                    line_cap: Cap::Butt,
-                    stroke_width_mm: None,
-                };
-                for g in convert_subpaths(path, &ctx) {
-                    self.push_geom(
-                        g,
-                        PathDrawStyle {
-                            rgb,
-                            alpha: eff_alpha,
-                            lineweight_mm: None,
-                            dashed: false,
-                            is_fill_only: true,
-                        },
-                    );
-                }
+        if matches!(draw_mode, DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _)) {
+            let ctx = SubpathCtx {
+                transform: props.transform,
+                clip,
+                is_fill_only: true,
+                is_white_fill: rgb.is_some_and(crate::pdf_guard::is_near_white_rgb),
+                page_area_mm2: self.page_area_mm2,
+                curve_mode: self.curve_mode,
+                line_cap: Cap::Butt,
+                stroke_width_mm: None,
+            };
+            for g in convert_subpaths(path, &ctx) {
+                self.push_geom(
+                    g,
+                    PathDrawStyle {
+                        rgb,
+                        alpha: eff_alpha,
+                        lineweight_mm: None,
+                        dashed: false,
+                        is_fill_only: true,
+                    },
+                );
             }
-            DrawMode::Stroke(StrokeProps { line_width, line_cap, dash_array, .. }) => {
-                let lw = (*line_width as f64) * affine_mean_scale(props.transform);
-                let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
-                let ctx = SubpathCtx {
-                    transform: props.transform,
-                    clip,
-                    is_fill_only: false,
-                    is_white_fill: false,
-                    page_area_mm2: self.page_area_mm2,
-                    curve_mode: self.curve_mode,
-                    line_cap: *line_cap,
-                    stroke_width_mm: lw_opt,
-                };
-                for g in convert_subpaths(path, &ctx) {
-                    let is_dot = matches!(g, RawGeom::RoundDot { .. });
-                    self.push_geom(
-                        g,
-                        PathDrawStyle {
-                            rgb,
-                            alpha: eff_alpha,
-                            lineweight_mm: if is_dot { None } else { lw_opt },
-                            dashed: !is_dot && !dash_array.is_empty(),
-                            is_fill_only: false,
-                        },
-                    );
-                }
-            }
-            DrawMode::FillAndStroke(_, StrokeProps { line_width, line_cap, dash_array, .. }) => {
-                let fill_ctx = SubpathCtx {
-                    transform: props.transform,
-                    clip,
-                    is_fill_only: true,
-                    is_white_fill: is_white,
-                    page_area_mm2: self.page_area_mm2,
-                    curve_mode: self.curve_mode,
-                    line_cap: Cap::Butt,
-                    stroke_width_mm: None,
-                };
-                for g in convert_subpaths(path, &fill_ctx) {
-                    self.push_geom(
-                        g,
-                        PathDrawStyle {
-                            rgb,
-                            alpha: eff_alpha,
-                            lineweight_mm: None,
-                            dashed: false,
-                            is_fill_only: true,
-                        },
-                    );
-                }
-                let lw = (*line_width as f64) * affine_mean_scale(props.transform);
-                let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
-                let stroke_ctx = SubpathCtx {
-                    transform: props.transform,
-                    clip,
-                    is_fill_only: false,
-                    is_white_fill: false,
-                    page_area_mm2: self.page_area_mm2,
-                    curve_mode: self.curve_mode,
-                    line_cap: *line_cap,
-                    stroke_width_mm: lw_opt,
-                };
-                for g in convert_subpaths(path, &stroke_ctx) {
-                    let is_dot = matches!(g, RawGeom::RoundDot { .. });
-                    self.push_geom(
-                        g,
-                        PathDrawStyle {
-                            rgb,
-                            alpha: eff_alpha,
-                            lineweight_mm: if is_dot { None } else { lw_opt },
-                            dashed: !is_dot && !dash_array.is_empty(),
-                            is_fill_only: false,
-                        },
-                    );
-                }
+        }
+        if let DrawMode::Stroke(stroke) | DrawMode::FillAndStroke(_, stroke) = draw_mode {
+            let lw = (stroke.line_width as f64) * affine_mean_scale(props.transform);
+            let lw_opt = (lw.is_finite() && lw > 0.0).then_some(lw);
+            let ctx = SubpathCtx {
+                transform: props.transform,
+                clip,
+                is_fill_only: false,
+                is_white_fill: false,
+                page_area_mm2: self.page_area_mm2,
+                curve_mode: self.curve_mode,
+                line_cap: stroke.line_cap,
+                stroke_width_mm: lw_opt,
+            };
+            for g in convert_subpaths(path, &ctx) {
+                let is_dot = matches!(g, RawGeom::RoundDot { .. });
+                self.push_geom(
+                    g,
+                    PathDrawStyle {
+                        rgb,
+                        alpha: eff_alpha,
+                        lineweight_mm: if is_dot { None } else { lw_opt },
+                        dashed: !is_dot && !stroke.dash_array.is_empty(),
+                        is_fill_only: false,
+                    },
+                );
             }
         }
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
-        let bb = clip_path.path.bounding_box();
-        if bb.x0.is_finite() && bb.y0.is_finite() && bb.x1.is_finite() && bb.y1.is_finite() {
-            self.clip_stack.push(bb);
-        } else {
-            self.clip_stack.push(self.page_bbox_mm);
-        }
+        self.push_clip_rect(&clip_path.path.bounding_box());
+    }
+
+    fn push_clip_rect(&mut self, rect: &Rect) {
+        let previous = self.current_clip();
+        self.clip_stack.push(if rect.is_finite() { previous.intersect(*rect) } else { previous });
     }
 
     fn pop_clip(&mut self) {
@@ -1290,9 +1198,11 @@ impl Device<'_> for PdfVectorCollector<'_> {
         let Some((rgb, eff_alpha)) = self.resolve_glyph_paint(&props.paint, draw_mode) else {
             return;
         };
-        let layer = self.current_layer();
         let clip = self.current_clip();
-
+        if clip.is_zero_area() {
+            return;
+        }
+        let layer = self.current_layer();
         for g in glyph_run.glyphs() {
             let text_str = self.resolve_glyph_text(g);
             if text_str.is_empty() || text_str.chars().all(|c| c.is_control()) {
@@ -1336,18 +1246,12 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 Some(w) => (w as f64) * (sx / UNITS_PER_EM_F64),
                 None => estimate_glyph_advance_mm(&text_str, height_mm) * width_factor,
             };
-            if let Some(rect) = clip {
-                let end_x = origin.x + ux * adv_mm;
-                let end_y = origin.y + uy * adv_mm;
-                let up_x = -uy * height_mm;
-                let up_y = ux * height_mm;
-                let gx0 = origin.x.min(end_x).min(origin.x + up_x).min(end_x + up_x);
-                let gx1 = origin.x.max(end_x).max(origin.x + up_x).max(end_x + up_x);
-                let gy0 = origin.y.min(end_y).min(origin.y + up_y).min(end_y + up_y);
-                let gy1 = origin.y.max(end_y).max(origin.y + up_y).max(end_y + up_y);
-                if gx1 < rect.x0 || gx0 > rect.x1 || gy1 < rect.y0 || gy0 > rect.y1 {
-                    continue;
-                }
+            let endpoint = origin + kurbo::Vec2::new(ux * adv_mm, uy * adv_mm);
+            let up = kurbo::Vec2::new(-uy * height_mm, ux * height_mm);
+            let glyph_bounds = Rect::from_points(origin, endpoint)
+                .union(Rect::from_points(origin + up, endpoint + up));
+            if !clip.overlaps(glyph_bounds) {
+                continue;
             }
             let cap_ratio = match &**g {
                 Glyph::Outline(og) => {
@@ -1397,16 +1301,20 @@ impl Device<'_> for PdfVectorCollector<'_> {
 
     fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
         self.last_fill_glyph_run = None;
-        self.raster_images = self.raster_images.saturating_add(1);
-        let clip_rect = self
-            .current_clip()
-            .map_or(self.page_bbox_mm, |c| c.intersect(self.page_bbox_mm));
+        let clip_rect = self.current_clip();
+        if clip_rect.is_zero_area() {
+            return;
+        }
         let area = crate::pdf_guard::image_rect_intersection_area(
             props.transform,
             image.width() as f64,
             image.height() as f64,
             clip_rect,
         );
+        if area <= 0.0 {
+            return;
+        }
+        self.raster_images = self.raster_images.saturating_add(1);
         self.raster_area_mm2 = (self.raster_area_mm2 + area).min(self.page_area_mm2);
         if self.capture_images {
             let seq = self.next_stream_seq;
@@ -1415,7 +1323,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             match crate::pdf_images::extract_raw_raster_image(
                 image,
                 props.transform,
-                self.current_clip(),
+                Some(clip_rect),
                 layer,
             ) {
                 Some(mut ri) => {
@@ -2495,6 +2403,82 @@ mod tests {
 
     fn mm_to_pt(mm: f64) -> f64 {
         mm / PT_TO_MM
+    }
+
+    fn import_clipped_page(stream: &str, rotation: i32) -> PdfExportOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.pdf");
+        let pdf = build_minimal_pdf(360.0, 180.0, rotation, stream, None, true);
+        std::fs::write(&path, pdf).unwrap();
+        load_single_pdf_page_for_export_with_mode(
+            &path, 1, PdfScaleMode::Fixed(1.0), PdfCurveMode::Native, true,
+        ).unwrap()
+    }
+
+    #[test]
+    fn page_clip_limits_length_before_scaling_and_respects_rotation() {
+        for angle in [0, 90, 180, 270] {
+            for stream in ["0 90 m 360 90 l S", "-360 90 m 720 90 l S"] {
+                let out = import_clipped_page(stream, angle);
+                assert_eq!(out.vector_entities, 1);
+                let line = out.doc.entities().find_map(|e| match e {
+                    EntityType::Line(l) => Some(l),
+                    _ => None,
+                }).unwrap();
+                let dx = line.end.x - line.start.x;
+                let dy = line.end.y - line.start.y;
+                assert!((dx.hypot(dy) - 127.0).abs() < 1e-6, "{angle}: {dx}, {dy}");
+            }
+        }
+    }
+
+    #[test]
+    fn page_clip_intersects_nested_clips_and_restores_graphics_state() {
+        let stream = "q -180 0 360 180 re W n
+            -360 15 m 720 15 l S
+            q 240 0 120 180 re W n 240 0 m 240 180 l S Q Q
+            q 400 0 100 180 re W n 400 0 m 400 180 l S Q
+            -360 45 m 720 45 l S
+            BT /F1 9 Tf 450 100 Td (OFFPAGE) Tj ET
+            BT /F1 9 Tf 30 100 Td (INSIDE) Tj ET
+            q 40 0 0 20 420 50 cm /Im0 Do Q
+            q 40 0 0 20 340 50 cm /Im0 Do Q";
+        let out = import_clipped_page(stream, 0);
+        let mut lengths: Vec<_> = out.doc.entities().filter_map(|e| match e {
+            EntityType::Line(l) => Some((l.end.x - l.start.x).abs()),
+            _ => None,
+        }).collect();
+        lengths.sort_by(f64::total_cmp);
+        assert_eq!(lengths.len(), 2);
+        assert!((lengths[0] - 63.5).abs() < 1e-6);
+        assert!((lengths[1] - 127.0).abs() < 1e-6);
+        assert_eq!(out.text_entities, 1);
+        assert!(out.doc.entities().any(|e| matches!(e, EntityType::Text(t) if t.value == "INSIDE")));
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.raster_images, 1);
+        assert!((out.images[0].clip_rect.unwrap().x1 - 127.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn page_clip_does_not_create_strokes_along_the_page_edge() {
+        let out = import_clipped_page("-30 10 60 40 re B", 0);
+        assert!(out.doc.entities().any(|e| matches!(e, EntityType::Hatch(_))));
+        let outline = out.doc.entities().find_map(|e| match e {
+            EntityType::LwPolyline(p) => Some(p),
+            _ => None,
+        }).unwrap();
+        assert!(!outline.is_closed);
+        assert_eq!(outline.vertices.len(), 4);
+        assert!(outline.vertices[0].location.x.abs() < 1e-6);
+        assert!(outline.vertices[3].location.x.abs() < 1e-6);
+
+        let curve = import_clipped_page("-90 30 m 30 100 120 80 180 30 c S", 0);
+        let clipped = curve.doc.entities().find_map(|e| match e {
+            EntityType::LwPolyline(p) => Some(p),
+            _ => None,
+        }).unwrap();
+        assert!(!clipped.is_closed);
+        assert!(clipped.vertices.iter().all(|v| v.location.x >= -1e-6));
     }
 
     #[test]
