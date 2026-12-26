@@ -688,6 +688,7 @@ export const en = {
     AI_CHAT_LOST: 'Claude Code no longer has the earlier part of this chat. Try again to go on without it.',
     AI_NOT_SEALED: 'Claude Code started with tools that it must not have here, so it was stopped. Update Claude Code, then try again.',
     AI_MODEL: 'This model cannot be used with your account. Choose another one, then try again.',
+    AI_TOO_MANY: 'Too many chats are answering now. Wait until one is ready or stop one, then try again.',
     AI_FAILED: 'Claude Code stopped without a complete answer. Try again. The terminal of this program may say why.',
     HELPER_DOWN: 'The app is not running. Start it with "npm run dev".',
     TIMEOUT: 'This took too long, so it was stopped.',

@@ -6,7 +6,7 @@ use super::{
     affected, propagate_hatches, touches_any_hatch, verify_hatches, AssociativeHatchIndex,
 };
 use crate::{
-    drawing::{batch::Batch, dim_links, erase},
+    drawing::{batch::Batch, dim_links, erase, leaders},
     writeback::{self, references::VerifiedLinks},
     CadError,
 };
@@ -86,6 +86,7 @@ pub(in crate::drawing) fn verify_readback(
         links.verify(original, working, read)?;
     }
     erase::verify(working, read, batch)?;
+    leaders::verify(working, read, batch)?;
     if batch.deleted.is_empty() && batch.detach.objects.is_empty() {
         return Ok(());
     }

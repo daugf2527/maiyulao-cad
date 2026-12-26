@@ -96,9 +96,9 @@ AI CAD drawing · DeepSeek CAD · text to CAD · floor plan from one sentence ·
 
 ## Acknowledgments
 
-Special thanks to our collaborator [@tqsJohn](https://github.com/tqsJohn) for his significant contributions and ongoing support to `maiyulao-cad`.
-
-Thanks also to the [LINUX DO](https://linux.do) community for feedback and support.
+- **[acadrust](https://github.com/hakanaktt/acadrust)** (by [@hakanaktt](https://github.com/hakanaktt) & [@HakanSeven12](https://github.com/HakanSeven12)) — Pure-Rust native DWG/DXF codec powering Maiyulao CAD's read/write pipeline, and **[Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio)** (by [@HakanSeven12](https://github.com/HakanSeven12)) — Open-source Rust 2D/3D desktop & web CAD application with GPU-accelerated rendering.
+- Special thanks to our collaborator [@tqsJohn](https://github.com/tqsJohn) for his significant contributions and ongoing support to `maiyulao-cad`.
+- Thanks also to the [LINUX DO](https://linux.do) community for feedback and support.
 
 ## License
 

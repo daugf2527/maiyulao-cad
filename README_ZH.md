@@ -94,9 +94,9 @@ AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 
 
 ## 致谢
 
-特别感谢项目协作者 [@tqsJohn](https://github.com/tqsJohn) 对 `maiyulao-cad` 的重要贡献与持续支持！
-
-同时感谢 [LINUX DO](https://linux.do) 社区的反馈与支持。
+- 感谢核心上游纯 Rust DWG/DXF 编解码库 **[acadrust](https://github.com/hakanaktt/acadrust)**（[@hakanaktt](https://github.com/hakanaktt) & [@HakanSeven12](https://github.com/HakanSeven12)）以及优秀的开源 Rust 桌面/网页 2D/3D GPU CAD 软件 **[Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio)**（[@HakanSeven12](https://github.com/HakanSeven12)）在底层格式生态上的深度协作与支持！
+- 特别感谢项目协作者 [@tqsJohn](https://github.com/tqsJohn) 对 `maiyulao-cad` 的重要贡献与持续支持！
+- 同时感谢 [LINUX DO](https://linux.do) 社区的反馈与支持。
 
 ## 许可证
 

@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Supports {
     pub references: BTreeSet<Handle>,
+    /// Texts whose only change is the link to a deleted LEADER. The batch may hold
+    /// other edits, which are checked as usual.
+    pub released: BTreeSet<Handle>,
     pub subdivided: BTreeSet<Handle>,
     pub merged: Option<Handle>,
     pub reconnected: BTreeSet<Handle>,
@@ -32,6 +35,7 @@ impl Resolved {
         self.supports
             .references
             .extend(&batch.new_hatches.references);
+        self.supports.released = crate::drawing::leaders::released(original, read, batch);
         for &h in batch.endpoint_edit.iter().chain(&batch.sequence_cuts) {
             if !batch.deleted.contains(&h) && original.get_entity(h).is_some() {
                 self.supports.observe_cut(original, read, h)?;

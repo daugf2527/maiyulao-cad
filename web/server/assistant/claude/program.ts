@@ -7,6 +7,7 @@ import { constants } from 'node:fs'
 import { access, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { killGroup, OWN_GROUP } from '../killGroup.ts'
 
 const GRACE_MS = 2000
 
@@ -53,35 +54,25 @@ export function askProgram(program: string, args: string[], env: Record<string, 
   })
 }
 
-/** Its own group on macOS and Linux, so everything that it starts ends with it. */
 export function startProgram(program: string, args: string[], options: { cwd: string; env: Record<string, string> }) {
-  const child = spawn(program, args, { ...options, stdio: 'pipe', detached: process.platform !== 'win32', windowsHide: true })
+  const child = spawn(program, args, { ...options, stdio: 'pipe', ...OWN_GROUP })
   remember(child)
   // Without this, a program that ends before it read the question would stop the helper.
   child.stdin.on('error', () => {})
   return child
 }
 
-function send(child: ChildProcess, signal: NodeJS.Signals) {
-  if (!child.pid) return
-  try {
-    process.kill(-child.pid, signal)
-  } catch {
-    child.kill(signal)
-  }
-}
-
 /** Asks the program to end, then makes it, and waits until it is gone. */
 export async function stopProgram(child: ChildProcess) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
   const gone = once(child, 'exit')
-  send(child, 'SIGTERM')
-  const timer = setTimeout(() => send(child, 'SIGKILL'), GRACE_MS)
+  killGroup(child, 'SIGTERM')
+  const timer = setTimeout(() => killGroup(child, 'SIGKILL'), GRACE_MS)
   await gone
   clearTimeout(timer)
 }
 
 /** At once, for when the helper itself stops. */
 export function killPrograms() {
-  for (const child of running) send(child, 'SIGKILL')
+  for (const child of running) killGroup(child, 'SIGKILL')
 }

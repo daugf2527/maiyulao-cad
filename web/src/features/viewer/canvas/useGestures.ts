@@ -1,6 +1,6 @@
 import { useRef, useState, type Dispatch, type PointerEvent, type SetStateAction } from 'react'
-import type { Box, Point } from '../../../../shared/types'
-import { zoomAt, type View } from './view'
+import type { Box, Point } from '../../../../shared/types.ts'
+import { zoomAt, type View } from './view.ts'
 
 const CLICK_SLOP = 4
 const DOUBLE_CLICK_MS = 400

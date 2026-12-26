@@ -660,6 +660,7 @@ export const zhCN: Messages = {
     AI_CHAT_LOST: 'Claude Code 已经没有这个对话之前的内容。重试将在没有这些内容的情况下继续。',
     AI_NOT_SEALED: 'Claude Code 启动时带有这里不允许的工具，因此已停止。请更新 Claude Code，然后重试。',
     AI_MODEL: '您的账户无法使用这个模型，请换一个模型，然后重试。',
+    AI_TOO_MANY: '现在同时回答的对话太多。请等其中一个完成或停止一个，然后重试。',
     AI_FAILED: 'Claude Code 没有给出完整回答就停止了。请重试，本程序的终端中可能有原因。',
     HELPER_DOWN: '应用没有运行，请用 "npm run dev" 启动。',
     TIMEOUT: '耗时太长，已停止。',

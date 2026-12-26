@@ -101,7 +101,14 @@ fn replace_value(entity: &mut EntityType, text: String) -> Result<(), String> {
             t.value = text;
         }
         EntityType::MText(m) => m.value = super::entities::encode_mtext_content(&text)?,
-        _ => return Err("value requires TEXT or MTEXT".into()),
+        EntityType::MultiLeader(m) => {
+            let next = super::entities::encode_mtext_content(&text)?;
+            if let Some(reason) = super::leaders::text_blocker(m, &next) {
+                return Err(reason);
+            }
+            m.set_text(&next);
+        }
+        _ => return Err("value requires TEXT, MTEXT or MULTILEADER".into()),
     }
     Ok(())
 }
@@ -113,6 +120,9 @@ fn text_target<'a>(
     batch: &mut super::batch::Batch,
 ) -> Result<&'a EntityType, String> {
     let e = doc.get_entity(h).ok_or("unknown edit target")?;
+    if let Some(reason) = super::leaders::scale_blocker(e) {
+        return Err(reason);
+    }
     if matches!(e, EntityType::MText(_)) && crate::writeback::single_scale_label(doc, e).is_some() {
         batch.annotation_labels.insert(h);
     } else if !matches!(e, EntityType::Text(_))
@@ -136,6 +146,7 @@ fn target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
 
 pub(super) fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), String> {
     e.common_mut().raw_record = None;
+    super::leaders::drop_stored_graphics(&mut e);
     if crate::text_decode::entity_has_invalid_coords(&e) {
         return Err("invalid derived coordinates".into());
     }
@@ -594,7 +605,8 @@ pub(super) fn apply(
                     let content_only = value.is_some() && from.is_none() && to.is_none()
                         && look.layer.is_none() && look.lineweight.is_none()
                         && look.color.is_none() && look.linetype.is_none();
-                    let mut e = if content_only {
+                    let leader = matches!(doc.get_entity(h), Some(EntityType::MultiLeader(_)));
+                    let mut e = if content_only || leader {
                         text_target(doc, h, batch)?.clone()
                     } else {
                         target(doc, h)?.clone()
