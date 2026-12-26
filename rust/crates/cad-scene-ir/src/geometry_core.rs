@@ -1180,6 +1180,17 @@ pub fn entity_raw_bbox_2d_with_ctx_scaled(
     leaf_entity_bbox_mat4_scaled(e, &crate::transform::Mat4::IDENTITY, true, decode_ctx, dim_scale)
 }
 
+/// Bounds of the same definition, text and anonymous-block points used by Scene IR.
+/// Project each point before taking extrema so a rotated dimension stays tight.
+pub fn dimension_bounds_2d(
+    doc: &CadDocument,
+    entity: &EntityType,
+    dim: &acadrust::entities::Dimension,
+    project: impl Fn(f64, f64) -> (f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    point_bounds(dimension_bbox_points_2d(doc, entity, dim).into_iter().map(|(x, y)| project(x, y)))
+}
+
 pub fn dimension_bbox_points_2d(
     doc: &CadDocument,
     dim_ent: &EntityType,
@@ -1611,28 +1622,7 @@ pub fn compute_block_bbox_rec(
                     }
                 }
                 EntityType::AttributeDefinition(_) => None,
-                EntityType::Dimension(d) => {
-                    let pts = dimension_bbox_points_2d(doc, e, d);
-                    if pts.is_empty() {
-                        None
-                    } else {
-                        let mut x0 = f64::INFINITY;
-                        let mut y0 = f64::INFINITY;
-                        let mut x1 = f64::NEG_INFINITY;
-                        let mut y1 = f64::NEG_INFINITY;
-                        for (px, py) in pts {
-                            x0 = x0.min(px);
-                            y0 = y0.min(py);
-                            x1 = x1.max(px);
-                            y1 = y1.max(py);
-                        }
-                        if is_finite_box((x0, y0, x1, y1)) {
-                            Some((x0, y0, x1, y1))
-                        } else {
-                            None
-                        }
-                    }
-                }
+                EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
                 _ => entity_raw_bbox_2d_with_ctx_scaled(e, decode_ctx, doc.header.dim_scale),
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
@@ -1800,28 +1790,7 @@ pub fn expand_insert_boxes_rec(
                 EntityType::AttributeDefinition(_) => {}
                 _ => {
                     let raw_bb = match be {
-                        EntityType::Dimension(d) => {
-                            let pts = dimension_bbox_points_2d(doc, be, d);
-                            if pts.is_empty() {
-                                None
-                            } else {
-                                let mut x0 = f64::INFINITY;
-                                let mut y0 = f64::INFINITY;
-                                let mut x1 = f64::NEG_INFINITY;
-                                let mut y1 = f64::NEG_INFINITY;
-                                for (px, py) in pts {
-                                    x0 = x0.min(px);
-                                    y0 = y0.min(py);
-                                    x1 = x1.max(px);
-                                    y1 = y1.max(py);
-                                }
-                                if is_finite_box((x0, y0, x1, y1)) {
-                                    Some((x0, y0, x1, y1))
-                                } else {
-                                    None
-                                }
-                            }
-                        }
+                        EntityType::Dimension(d) => dimension_bounds_2d(doc, be, d, |x, y| (x, y)),
                         _ => entity_raw_bbox_2d_with_ctx_scaled(be, decode_ctx, doc.header.dim_scale),
                     };
                     if let Some((bx0, by0, bx1, by1)) = raw_bb {
@@ -1995,10 +1964,6 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             (x, y)
         }
     };
-    let box_of_pts = |pts: &[(f64, f64)]| -> Option<(f64, f64, f64, f64)> {
-        point_bounds(pts.iter().map(|&(x, y)| apply_r(x, y)))
-    };
-
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let rot_mat = if do_rot {
         crate::transform::Mat4::from_affine2d([cos_a, -sin_a, sin_a, cos_a, 0.0, 0.0])
@@ -2010,10 +1975,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             crate::entity_geom::leader::extract_multileader(ml, &decode_ctx, 1.0, apply_r)
                 .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]))
         }
-        EntityType::Dimension(d) => {
-            let pts = dimension_bbox_points_2d(doc, e, d);
-            box_of_pts(&pts)
-        }
+        EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, apply_r),
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other)?;
             // Exact 3D Mat4 leaf-level traversal for small/moderate blocks (<= 2048 leaf entities)
