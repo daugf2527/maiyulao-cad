@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
 from four_dim_gate import evaluate_ratchet, observed_limits, read_limits
+from four_dim_takeoff_pdf_suite import _check_canteen_dimensions
 from four_dim_metrics import (
     Tally,
     classify_cad_file,
@@ -56,6 +57,18 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 ok, rows = evaluate_ratchet({"draw": {"tally": extra.to_dict()}}, floors, limits)
                 self.assertFalse(ok)
                 self.assertEqual(rows["draw"]["excess"][bucket], 1)
+
+    def test_canteen_reopen_requires_all_labels_with_multiplicity(self) -> None:
+        before = ["3010"] * 27 + ["2600"]
+        for after, expected in ((before[::-1], "strict_pass"), (before[:-2], "fail"),
+                                (["3010"] * 28, "fail")):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as tmp:
+                def runner(_args):
+                    return 0, {"result": {"before": before, "after": after, "recovered": len(after)}}, None
+
+                tally = Tally()
+                _check_canteen_dimensions(runner, REPO_ROOT, Path(tmp), tally)
+                self.assertEqual(tally.records[0]["status"], expected)
 
     def test_baseline_schema_compatibility(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -224,12 +224,9 @@ fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_e
         )["result"]
             .clone();
         assert_eq!(c_res["scale_source"], "dimension_consensus");
-        assert!(
-            c_res["recover_report"]["dimensions_recovered"]
-                .as_u64()
-                .unwrap_or(0)
-                >= 26,
-            "expected >=26 recovered _ArchTick dimensions on canteen.pdf: {:?}",
+        assert_eq!(
+            c_res["recover_report"]["dimensions_recovered"], 28,
+            "expected all _ArchTick dimensions on canteen.pdf: {:?}",
             c_res["recover_report"]
         );
         assert!(
@@ -677,7 +674,7 @@ fn all_14_public_corpus_dwgs_plus_apartment_roundtrip_via_pdf_cleanly() {
                 blocks_rec: imp.recover_report ? imp.recover_report.blocks_recovered : 0,
             };
             if (it.name === "canteen") {
-                const labels = path => cad.query(path, { type: "DIMENSION" }).entities.map(e => e.text);
+                const labels = path => cad.query(path, { type: "DIMENSION" }).entities.map(e => e.text).sort();
                 row.original_labels = labels(it.src);
                 row.restored_labels = labels(out);
             }
@@ -720,16 +717,11 @@ fn all_14_public_corpus_dwgs_plus_apartment_roundtrip_via_pdf_cleanly() {
             assert!(pct < 5.0, "title_block-iso area drift {pct:.2}% (src={src_a}, rt={rt_a})");
         }
         if name == "canteen" {
-            let mut originals = row["original_labels"].as_array().unwrap().clone();
-            let restored = row["restored_labels"].as_array().unwrap();
+            let originals = row["original_labels"].as_array().unwrap();
             assert_eq!(originals.len(), 28);
-            assert_eq!(row["dims_rec"], restored.len());
-            assert!(restored.len() >= 26, "canteen dims: {row}");
-            for label in restored {
-                let pos = originals.iter().position(|v| v == label)
-                    .unwrap_or_else(|| panic!("unexpected or duplicated dimension {label}"));
-                originals.swap_remove(pos);
-            }
+            assert!(originals.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())));
+            assert_eq!(row["dims_rec"], originals.len());
+            assert_eq!(row["restored_labels"], row["original_labels"]);
             assert!(row["inserts_rec"].as_u64().unwrap_or(0) >= 500, "canteen inserts: {row}");
         }
         if name == "apartment" {

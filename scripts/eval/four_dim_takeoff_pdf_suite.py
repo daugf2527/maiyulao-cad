@@ -803,11 +803,9 @@ def _check_canteen_dimensions(runner: Any, root: Path, work: Path, tally: Tally)
     rc, payload, error = runner(["eval", "--workspace", str(work), "--json", "--code", code])
     row = payload.get("result") or {}
     before, after = row.get("before", []), row.get("after", [])
-    # The public fixture contains 28 ticks-based dimensions. The reference
-    # recovery build round-tripped 26 of them before the centreline change.
-    good = (rc == 0 and len(before) == 28 and row.get("recovered") == len(after) >= 26
+    good = (rc == 0 and len(before) == 28 and row.get("recovered") == len(after)
             and all(isinstance(t, str) and t for t in before + after)
-            and not (Counter(after) - Counter(before)))
+            and Counter(after) == Counter(before))
     tally.record("strict_pass" if good else "fail", case, original=len(before),
                  readback=len(after), error=error if rc else None)
 
