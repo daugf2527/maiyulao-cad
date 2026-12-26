@@ -79,7 +79,7 @@ pub(crate) struct PdfRecoverReport {
     pub clipped_border_rois: Vec<ClippedBorderRoi>,
 }
 
-/// Export-aware four-stage structural CAD recovery pipeline in strict dependency order:
+/// Regroup verified placements first. Only ungrouped model entities enter these stages.
 /// 1. Match outlined SHX strokes back to native `TEXT` via `cad-shx`.
 /// 2. Re-run dimension consensus auto-scaling if SHX unlocked numeric dimension labels.
 /// 3. Reconstruct exploded `DIMENSION` entities before dashed-line merging or block clustering.
@@ -1096,6 +1096,7 @@ mod tests {
         }
 
         let mut outcome = crate::pdf_ingest::PdfExportOutcome {
+            placement_paths: Default::default(),
             doc,
             page_1based: 1,
             page_count: 1,

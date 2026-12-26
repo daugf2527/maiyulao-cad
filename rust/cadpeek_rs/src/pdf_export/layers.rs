@@ -7,7 +7,7 @@ use lopdf::{
     content::{Content, Operation},
     dictionary, text_string, Dictionary, Document, Object, ObjectId, Stream,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -203,12 +203,13 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[Run], groups: &[Object
     )?;
     let mut output = Vec::new();
     output.try_reserve_exact(capacity)?;
-    rewrite_markers(&mut data, runs, &markers, &dimension_marker, &mut output)?;
+    let empty = rewrite_markers(&mut data, runs, &markers, &dimension_marker, &mut output)?;
     drop(data);
     if !placements.is_empty() {
         crate::pdf_origin::write_placements(
             pdf.get_dictionary_mut(page)?, &output, placements,
-            runs.iter().filter_map(|r| r.origin.map(|o| o.instance)),
+            runs.iter().enumerate().filter(|(i, _)| !empty.contains(i))
+                .filter_map(|(_, r)| r.origin.map(|o| o.instance)),
         );
     }
     let mut stream = Stream::new(Dictionary::new(), output);
@@ -231,7 +232,7 @@ fn rewrite_markers(
     markers: &HashMap<usize, Vec<u8>>,
     dimension_marker: &[u8],
     out: &mut Vec<u8>,
-) -> Result<()> {
+) -> Result<HashSet<usize>> {
     use hayro_interpret::hayro_syntax::{content::UntypedIter, object::Object as Operand};
 
     // UntypedIter returns None on both EOF and parse failure. Require it to
@@ -239,11 +240,16 @@ fn rewrite_markers(
     let end = data.len();
     data.extend_from_slice(END_CHECK);
     let mut iter = UntypedIter::new(data);
-    let mut indices = runs.iter();
+    let mut indices = runs.iter().enumerate();
+    // A projected or clipped stroke may leave a marker with no operators.
+    // Keep its original BDC in the stream but do not promise a visible member.
+    let mut empty = HashSet::new();
+    let mut opened = None;
     let mut depth = 0usize;
     let mut wrappers = None;
     let mut cursor = 0;
     while let Some(op) = iter.next() {
+        let previous = opened.take();
         let token: &[u8] = op.operator;
         match token {
             b"Q" if std::ptr::eq(token, &data[end + 1..]) => {
@@ -251,7 +257,7 @@ fn rewrite_markers(
                     return Err("Missing or unbalanced PDF layer markers".into());
                 }
                 out.extend_from_slice(&data[cursor..end]);
-                return Ok(());
+                return Ok(empty);
             }
             b"BMC" => {
                 depth += 1;
@@ -265,7 +271,8 @@ fn rewrite_markers(
                 if name.as_ref() != b"Artifact" {
                     continue;
                 }
-                let run = indices.next().ok_or("Unexpected PDF layer marker")?;
+                let (slot, run) = indices.next().ok_or("Unexpected PDF layer marker")?;
+                opened = Some(slot);
                 let idx = &run.layer;
                 let marker = markers.get(idx).ok_or("Missing PDF layer key")?;
                 // Validate both spans against this buffer. Escaped names or a
@@ -311,6 +318,9 @@ fn rewrite_markers(
             }
             b"BDC" => depth += 1,
             b"EMC" => {
+                if let Some(slot) = previous {
+                    empty.insert(slot);
+                }
                 if let Some((_, dimension)) = wrappers.filter(|(level, _)| *level == depth) {
                     // Close the extra wrapper only at this run's own EMC,
                     // never at an inner text span or ReversedChars marker.
@@ -357,6 +367,19 @@ mod tests {
         expected.extend(crate::pdf_origin::encode(origin)?);
         expected.extend(b" /Span BMC EMC EMC\nEMC\nEMC\n/OC /OC0 BDC EMC");
         assert_eq!(out, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_markers_do_not_hide_visible_siblings_or_nested_paint() -> Result<()> {
+        let mut input = b"/Artifact BMC EMC /Artifact BMC /Span BMC (A) Tj EMC EMC /Artifact BMC EMC".to_vec();
+        let origin = PaintOrigin { kind: "TEXT", instance: 1, part: 0 };
+        let runs = [Run { layer: 0, origin: Some(origin) }; 3];
+        let markers = HashMap::from([(0, b"/OC /OC0 BDC".to_vec())]);
+        let mut out = Vec::new();
+        let empty = rewrite_markers(&mut input, &runs, &markers, b"/Dim BMC", &mut out)?;
+        assert_eq!(empty, HashSet::from([0, 2]));
+        assert_eq!(String::from_utf8(out)?.matches("/MaiyulaoOriginV1").count(), 3);
         Ok(())
     }
 

@@ -2722,11 +2722,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     crate::cache_version::check_cancelled_typed()?;
     let separate_dimensions = materialization.separate_dimensions;
     let use_source_identity = materialization.use_source_identity;
-    let placement_paths = if use_source_identity && materialization.recover_placements {
-        crate::pdf_origin::read_placements(&pages[page_idx], entity_budget)?
-    } else {
-        HashMap::new()
-    };
+    let recover_placements = use_source_identity && materialization.recover_placements;
     let mut decoded = decode_single_pdf_page(
         &pdf,
         &pages[page_idx],
@@ -2740,6 +2736,15 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         },
     )?;
 
+    let placement_paths = if recover_placements {
+        let paths = crate::pdf_origin::read_placements(&pages[page_idx], entity_budget)?;
+        if !paths.is_empty() && decoded.truncated_entities {
+            return Err(CadError::invalid_args("Cannot recover placements from truncated PDF geometry"));
+        }
+        paths
+    } else {
+        HashMap::new()
+    };
     let raster_coverage_ratio =
         (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
     let vector_entities = decoded.paths.len();
