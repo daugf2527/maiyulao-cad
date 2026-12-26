@@ -110,6 +110,38 @@ pub(crate) fn merge_missing_glyphs(
     })
 }
 
+pub(crate) fn load_fallback_fonts(exclude_source: Option<&str>) -> Vec<Arc<Font>> {
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuMathTeXGyre.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\arial.ttf",
+    ];
+    let mut out: Vec<Arc<Font>> = Vec::new();
+    for path in CANDIDATES {
+        if out.len() >= 4 {
+            break;
+        }
+        if exclude_source.is_some_and(|ex| ex == *path) {
+            continue;
+        }
+        if let Some((f, used)) = load_font_with_source(Some(path)) {
+            if exclude_source.is_some_and(|ex| ex == used) {
+                continue;
+            }
+            if !out.iter().any(|prev| Arc::ptr_eq(prev, &f)) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn scan_ir_missing_glyphs(
     ir: &RichSceneIR,
     font: Option<&Font>,
@@ -117,14 +149,16 @@ pub(crate) fn scan_ir_missing_glyphs(
     shx_reg: Option<&crate::shx_font::ShxFontRegistry>,
     raster_cull: Option<(f64, f64)>,
 ) -> Option<MissingGlyphsReport> {
+    let fallbacks = load_fallback_fonts(font_source);
+    let ttf_cov = |ch: char| {
+        font.is_some_and(|f| f.lookup_glyph_index(ch) != 0)
+            || fallbacks.iter().any(|f| f.lookup_glyph_index(ch) != 0)
+    };
     let mut total_missing = 0usize;
     let mut shx_dropped = false;
     let mut uniq: std::collections::BTreeSet<char> = std::collections::BTreeSet::new();
     for prim in &ir.primitives {
         if let RichPrimitive::PositionedText(d) = prim {
-            // Text below the rasterizer's pixel threshold is absent from the output by
-            // design (illegible at that scale), not because of font coverage — counting
-            // it would flag renders whose pixels are identical to a perfect-font render.
             if let Some((px_scale, min_px)) = raster_cull {
                 let px_h = d.height_world.abs()
                     * px_scale
@@ -133,38 +167,27 @@ pub(crate) fn scan_ir_missing_glyphs(
                     continue;
                 }
             }
-            let (primary, bigfont) = match shx_reg {
-                Some(reg) => (
-                    if d.primary_font.is_empty() { None } else { reg.get(&d.primary_font) },
-                    if d.big_font.is_empty() { None } else { reg.get(&d.big_font) },
-                ),
-                None => (None, None),
-            };
             let shx_cov = |ch: char| {
-                primary.and_then(|f| f.encode_char(ch)).is_some()
-                    || bigfont.and_then(|f| f.encode_char(ch)).is_some()
+                shx_reg.is_some_and(|reg| {
+                    (!d.primary_font.is_empty()
+                        && reg
+                            .decode_glyph_with_builtin(&d.primary_font, ch, 1.0, 1.0)
+                            .is_some())
+                        || (!d.big_font.is_empty()
+                            && reg
+                                .decode_glyph_with_builtin(&d.big_font, ch, 1.0, 1.0)
+                                .is_some())
+                })
             };
-            // Wholesale fallback: when no glyph of the string is SHX-covered, layout
-            // returns no strokes and the whole string falls through to the TTF path;
-            // otherwise covered chars stroke-render and uncovered chars are dropped
-            // even when the TTF could cover them.
-            let any_shx = (primary.is_some() || bigfont.is_some())
+            let any_shx = shx_reg.is_some()
                 && d.text
                     .chars()
                     .any(|ch| !ch.is_whitespace() && !ch.is_control() && shx_cov(ch));
-            let text = &d.text;
-            for ch in text.chars() {
+            for ch in d.text.chars() {
                 if ch.is_whitespace() || ch.is_control() {
                     continue;
                 }
-                let missing = if any_shx {
-                    !shx_cov(ch)
-                } else {
-                    match font {
-                        Some(f) => f.lookup_glyph_index(ch) == 0,
-                        None => true,
-                    }
-                };
+                let missing = !((any_shx && shx_cov(ch)) || ttf_cov(ch));
                 if missing {
                     total_missing += 1;
                     uniq.insert(ch);
@@ -369,11 +392,15 @@ fn rel_lum(r: u8, g: u8, b: u8) -> f64 {
 /// (ACI 8/9/250..254 & neutral RGB grays) and true chromatic hues, only gently toning
 /// unreadable near-white or neon yellow/cyan strokes so hairlines stay authentically light.
 fn light_stroke_adjust(rgb: (u8, u8, u8), aci_opt: Option<u8>) -> (u8, u8, u8) {
+    // WCAG 2.1 §1.4.11 non-text contrast (>= 3.0:1 against white paper L = 1.0).
+    const WCAG_LIGHT_CONTRAST: f64 = 3.0;
     if let Some(aci) = aci_opt {
         match aci {
+            // ACI 2 yellow -> warm CAD gold (3.04:1 on white) instead of muddy dark olive.
+            2 => return (184, 134, 11),
             7 | 255 => return (22, 27, 34),
-            8 => return (128, 128, 128),
-            9 => return (168, 168, 168),
+            8 => return (108, 108, 108),
+            9 => return (142, 142, 142),
             250 => return (58, 58, 58),
             251 => return (96, 96, 96),
             252 => return (136, 136, 136),
@@ -389,27 +416,27 @@ fn light_stroke_adjust(rgb: (u8, u8, u8), aci_opt: Option<u8>) -> (u8, u8, u8) {
         if min_c >= 242 {
             return (22, 27, 34);
         }
-        if lum > 0.72 {
-            let f = 0.82;
+        if lum > 0.55 {
+            let f = 0.72;
             return (
-                ((rgb.0 as f64) * f).round().clamp(0.0, 210.0) as u8,
-                ((rgb.1 as f64) * f).round().clamp(0.0, 210.0) as u8,
-                ((rgb.2 as f64) * f).round().clamp(0.0, 210.0) as u8,
+                ((rgb.0 as f64) * f).round().clamp(0.0, 175.0) as u8,
+                ((rgb.1 as f64) * f).round().clamp(0.0, 175.0) as u8,
+                ((rgb.2 as f64) * f).round().clamp(0.0, 175.0) as u8,
             );
         }
         return rgb;
     }
-    if lum <= 0.62 {
+    if (1.05 / (lum + 0.05)) >= WCAG_LIGHT_CONTRAST {
         return rgb;
     }
     let mut lo = 0.0f64;
     let mut hi = 1.0f64;
-    for _ in 0..8 {
+    for _ in 0..10 {
         let mid = 0.5 * (lo + hi);
         let r = ((rgb.0 as f64) * mid).round() as u8;
         let g = ((rgb.1 as f64) * mid).round() as u8;
         let b = ((rgb.2 as f64) * mid).round() as u8;
-        if rel_lum(r, g, b) <= 0.56 {
+        if (1.05 / (rel_lum(r, g, b) + 0.05)) >= WCAG_LIGHT_CONTRAST {
             lo = mid;
         } else {
             hi = mid;
@@ -1727,6 +1754,7 @@ pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
     pub(crate) shx_registry: &'a Arc<crate::shx_font::ShxFontRegistry>,
     pub(crate) pixmap: Pixmap,
     pub(crate) font: Option<&'a Arc<Font>>,
+    pub(crate) fallback_fonts: Vec<Arc<Font>>,
     pub(crate) glyph_cache: &'b mut HashMap<(char, u16), (Metrics, Vec<u8>)>,
     pub(crate) stroke_w: f32,
     pub(crate) min_stroke_w: f32,
@@ -2349,13 +2377,22 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         {
             self.glyph_cache.clear();
         }
+        let resolve_font = |ch: char| -> &Font {
+            if font.lookup_glyph_index(ch) != 0 {
+                return font.as_ref();
+            }
+            self.fallback_fonts
+                .iter()
+                .find(|fb| fb.lookup_glyph_index(ch) != 0)
+                .map_or(font.as_ref(), Arc::as_ref)
+        };
         let mut total_w = 0.0f32;
         let cad_adv = |i, adv| crate::rich_ir::text_layout::pixel_advance(&chars, i, adv, quant_h, wf);
         for (i, &ch) in chars.iter().enumerate() {
             let adv = if let Some((m, _)) = self.glyph_cache.get(&(ch, quant_h)) {
                 m.advance_width
             } else {
-                font.advance_width(ch, quant_h as f32)
+                resolve_font(ch).advance_width(ch, quant_h as f32)
             };
             total_w += cad_adv(i, adv);
         }
@@ -2398,7 +2435,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         for &ch in &chars {
             self.glyph_cache
                 .entry((ch, quant_h))
-                .or_insert_with(|| font.rasterize(ch, quant_h as f32));
+                .or_insert_with(|| resolve_font(ch).rasterize(ch, quant_h as f32));
         }
 
         let use_halo = self.label_occ.is_some();
@@ -2657,13 +2694,29 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             let expanded_owned: Option<String> = (text.contains('\t') || text.contains('\r'))
                 .then(|| expand_single_line_tabs(text, 512).into_iter().collect());
             let shx_text = expanded_owned.as_deref().unwrap_or(text);
-            if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
+            if let Some(hybrid) = self.shx_registry.layout_shx_hybrid(
                 shx_text,
-                primary_font,
-                big_font,
-                h_abs,
-                width_factor,
+                (primary_font, big_font),
+                (h_abs, width_factor),
+                |ch, h, wf| {
+                    let f = self.font.and_then(|pf| {
+                        if pf.lookup_glyph_index(ch) != 0 {
+                            Some(pf.as_ref())
+                        } else {
+                            self.fallback_fonts
+                                .iter()
+                                .find(|fb| fb.lookup_glyph_index(ch) != 0)
+                                .map(Arc::as_ref)
+                        }
+                    });
+                    f.map(|ff| {
+                        let em = (h * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+                        (ff.advance_width(ch, em) * (wf as f32)) as f64
+                    })
+                    .unwrap_or(if ch.is_ascii() { 0.6 * h * wf } else { h * wf })
+                },
             ) {
+                let total_w = hybrid.total_width;
                 let em_px = (h_abs
                     * self.proj.px_scale()
                     * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
@@ -2683,7 +2736,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     force_butt_cap: false,
                 };
                 let mut any = false;
-                for poly in &polylines {
+                for poly in &hybrid.polylines {
                     if poly.len() < 2 {
                         continue;
                     }
@@ -2696,6 +2749,22 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         })
                         .collect();
                     self.stroke_world_pts(&wpts, false, &shx_style, None, clip_mask);
+                    any = true;
+                }
+                for span in &hybrid.fallback_spans {
+                    let rx = dx + span.x_offset;
+                    let span_anchor = [wx + rx * cr - dy * sr, wy + rx * sr + dy * cr];
+                    let span_pl = TextPlacement {
+                        text: &span.text,
+                        anchor_world: span_anchor,
+                        align_x: 0.0,
+                        align_y: 0.0,
+                        primary_font: "",
+                        big_font: "",
+                        underlined: false,
+                        ..*placement
+                    };
+                    self.draw_text_styled_u(&span_pl, rgb, clip_mask, clip_rect_opt);
                     any = true;
                 }
                 if underlined && total_w > 1e-6 {
@@ -2977,6 +3046,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 shx_registry,
                 pixmap,
                 font,
+                fallback_fonts: load_fallback_fonts(None),
                 glyph_cache,
                 stroke_w: 0.95,
                 min_stroke_w: 0.55,

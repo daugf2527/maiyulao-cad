@@ -2242,6 +2242,7 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
         physical: req.plot,
         stb_layers: req.stb_layers,
         shx_dir: req.shx_dir,
+        lines_merge: false,
     })?;
     Ok(PdfRenderOutput::Document(res))
 }

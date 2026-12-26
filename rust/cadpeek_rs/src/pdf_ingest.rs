@@ -190,6 +190,7 @@ struct RawGlyph {
     layer: String,
     rgb: Option<[u8; 3]>,
     alpha: u8,
+    invisible_overlay: bool,
     stream_seq: usize,
 }
 
@@ -201,6 +202,7 @@ struct RawTextEntity {
     cx_mm: f64,
     cy_mm: f64,
     height_mm: f64,
+    run_width_mm: f64,
     width_factor: f64,
     angle_rad: f64,
     layer: String,
@@ -524,19 +526,20 @@ impl<'b> PdfVectorCollector<'b> {
         &self,
         paint: &Paint<'_>,
         draw_mode: &DrawMode,
-    ) -> Option<(Option<[u8; 3]>, u8)> {
+    ) -> Option<(Option<[u8; 3]>, u8, bool)> {
         let rgba = paint_rgba(paint);
         let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
-        let eff_alpha = if matches!(draw_mode, DrawMode::Invisible) {
-            255
+        let (eff_alpha, invisible_overlay) = if matches!(draw_mode, DrawMode::Invisible) {
+            (255, true)
         } else {
             let eff = combine_opacity_u8(rgba.map_or(255, |c| c[3]), self.current_opacity());
             if eff == 0 {
-                return None;
+                (255, true)
+            } else {
+                (eff, false)
             }
-            eff
         };
-        Some((rgb, eff_alpha))
+        Some((rgb, eff_alpha, invisible_overlay))
     }
 
     fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> String {
@@ -1472,7 +1475,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 self.last_fill_glyph_run = None;
             }
         }
-        let Some((rgb, eff_alpha)) = self.resolve_glyph_paint(&props.paint, draw_mode) else {
+        let Some((rgb, eff_alpha, invisible_overlay)) =
+            self.resolve_glyph_paint(&props.paint, draw_mode)
+        else {
             return;
         };
         let layer = self.current_layer();
@@ -1575,6 +1580,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 layer: layer.clone(),
                 rgb,
                 alpha: eff_alpha,
+                invisible_overlay,
                 stream_seq: seq,
             });
         }
@@ -1814,6 +1820,7 @@ impl TextRunAcc {
             cx_mm: cx,
             cy_mm: cy,
             height_mm: cad_height_mm,
+            run_width_mm: pdf_run_width.max(cad_height_mm * 0.4),
             width_factor: fitted_wf,
             angle_rad: self.angle,
             layer: self.layer,
@@ -2100,6 +2107,153 @@ fn open_pdf_zero_copy(path: &Path) -> Result<(Pdf, Option<String>), CadError> {
     Ok((pdf, ver))
 }
 
+fn raw_geom_overlay_points(geom: &RawGeom) -> Option<Vec<[f64; 2]>> {
+    match geom {
+        RawGeom::Line { p0, p1 } => Some(vec![*p0, *p1]),
+        RawGeom::Polyline { pts, .. } | RawGeom::BulgePolyline { pts, .. } => {
+            (!pts.is_empty()).then(|| pts.clone())
+        }
+        RawGeom::Spline { control_points, .. } => {
+            (!control_points.is_empty()).then(|| control_points.clone())
+        }
+        RawGeom::RoundDot { center, diameter } => {
+            let r = 0.5 * diameter.abs();
+            Some(vec![[center[0] - r, center[1] - r], [center[0] + r, center[1] + r]])
+        }
+        RawGeom::Circle { center, radius } => {
+            let r = radius.abs();
+            Some(vec![[center[0] - r, center[1] - r], [center[0] + r, center[1] + r]])
+        }
+        RawGeom::Arc {
+            center,
+            radius,
+            start_rad,
+            end_rad,
+        } => {
+            let mut pts = Vec::with_capacity(5);
+            for k in 0..=4 {
+                let t = start_rad + (end_rad - start_rad) * ((k as f64) / 4.0);
+                pts.push([center[0] + radius * t.cos(), center[1] + radius * t.sin()]);
+            }
+            Some(pts)
+        }
+        RawGeom::Ellipse {
+            center,
+            major_axis,
+            ratio,
+            ..
+        } => {
+            let r = major_axis[0].hypot(major_axis[1]) * ratio.abs().max(1.0);
+            Some(vec![[center[0] - r, center[1] - r], [center[0] + r, center[1] + r]])
+        }
+        RawGeom::SolidHatch { .. }
+        | RawGeom::GradientHatch { .. }
+        | RawGeom::PatternHatch { .. } => None,
+    }
+}
+
+fn strip_pdfshx2_overlay_strokes(
+    paths: &mut Vec<RawPathEntity>,
+    short_strokes: &mut usize,
+    glyphs: &[RawGlyph],
+) {
+    let inv_glyphs: Vec<RawGlyph> = glyphs
+        .iter()
+        .filter(|g| g.invisible_overlay)
+        .cloned()
+        .collect();
+    if inv_glyphs.is_empty() || paths.is_empty() {
+        return;
+    }
+    let inv_runs = merge_glyphs_into_texts(&inv_glyphs);
+    if inv_runs.is_empty() {
+        return;
+    }
+    let items: Vec<rstar::primitives::GeomWithData<rstar::primitives::Rectangle<[f64; 2]>, usize>> =
+        inv_runs
+            .iter()
+            .enumerate()
+            .map(|(idx, run)| {
+                let h = run.height_mm.max(1e-6);
+                let w = run.run_width_mm.max(0.4 * h);
+                let (uy, ux) = run.angle_rad.sin_cos();
+                let corners = [
+                    (-0.32 * h, -0.42 * h),
+                    (w + 0.36 * h, -0.42 * h),
+                    (w + 0.36 * h, 1.30 * h),
+                    (-0.32 * h, 1.30 * h),
+                ];
+                let (mut x0, mut y0, mut x1, mut y1) =
+                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for (u, v) in corners {
+                    let wx = run.x_mm + u * ux - v * uy;
+                    let wy = run.y_mm + u * uy + v * ux;
+                    x0 = x0.min(wx);
+                    y0 = y0.min(wy);
+                    x1 = x1.max(wx);
+                    y1 = y1.max(wy);
+                }
+                rstar::primitives::GeomWithData::new(
+                    rstar::primitives::Rectangle::from_corners([x0, y0], [x1, y1]),
+                    idx,
+                )
+            })
+            .collect();
+    let tree = rstar::RTree::bulk_load(items);
+    paths.retain(|p| {
+        if p.is_fill_only {
+            return true;
+        }
+        let Some(pts) = raw_geom_overlay_points(&p.geom) else {
+            return true;
+        };
+        let (mut x0, mut y0, mut x1, mut y1) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &[px, py] in &pts {
+            if !px.is_finite() || !py.is_finite() {
+                return true;
+            }
+            x0 = x0.min(px);
+            y0 = y0.min(py);
+            x1 = x1.max(px);
+            y1 = y1.max(py);
+        }
+        let env = rstar::AABB::from_corners([x0, y0], [x1, y1]);
+        let covered = tree.locate_in_envelope_intersecting(env).any(|hit| {
+            let run = &inv_runs[hit.data];
+            if p.layer != run.layer {
+                return false;
+            }
+            let h = run.height_mm.max(1e-6);
+            let w = run.run_width_mm.max(0.4 * h);
+            let (uy, ux) = run.angle_rad.sin_cos();
+            let (mut amin, mut amax, mut umin, mut umax) =
+                (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for &[px, py] in &pts {
+                let dx = px - run.x_mm;
+                let dy = py - run.y_mm;
+                let along = dx * ux + dy * uy;
+                let up = -dx * uy + dy * ux;
+                if along < -0.32 * h || along > w + 0.36 * h || up < -0.42 * h || up > 1.30 * h {
+                    return false;
+                }
+                amin = amin.min(along);
+                amax = amax.max(along);
+                umin = umin.min(up);
+                umax = umax.max(up);
+            }
+            (amax - amin) <= 1.45 * h * run.width_factor.clamp(1.0, 2.5)
+                && (umax - umin) <= 1.40 * h
+        });
+        if covered {
+            *short_strokes = short_strokes.saturating_sub(count_glyph_sized_strokes(&p.geom));
+            false
+        } else {
+            true
+        }
+    });
+}
+
 struct PdfDecodeOpts<'a> {
     page_idx: usize,
     page_entity_budget: usize,
@@ -2141,6 +2295,11 @@ fn decode_single_pdf_page(
     collector.capture_images = opts.capture_images;
     interpret_page(page, &mut context, &mut collector);
 
+    strip_pdfshx2_overlay_strokes(
+        &mut collector.paths,
+        &mut collector.short_strokes,
+        &collector.glyphs,
+    );
     let texts = merge_glyphs_into_texts(&collector.glyphs);
     let scale_inputs: Vec<PdfScaleText<'_>> = texts
         .iter()

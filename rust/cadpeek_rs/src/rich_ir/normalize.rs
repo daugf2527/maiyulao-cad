@@ -1464,6 +1464,49 @@ fn layout_custom_text_span(
     }
 }
 
+fn projected_arc_to_cubics(
+    arc: cad_kernel::transform::ProjectedArc,
+    major_px: f64,
+) -> Option<Vec<[[f64; 2]; 4]>> {
+    if !arc.sweep.is_finite() || arc.sweep.abs() <= 1e-6 {
+        return None;
+    }
+    let tol = (0.015 / major_px.max(1.0)).clamp(1e-5, 5e-3);
+    let unit_arc = kurbo::Arc::new(
+        kurbo::Point::ZERO,
+        kurbo::Vec2::new(1.0, 1.0),
+        arc.start,
+        arc.sweep,
+        0.0,
+    );
+    let map = |p: kurbo::Point| {
+        [
+            arc.center.0 + arc.u.0 * p.x + arc.v.0 * p.y,
+            arc.center.1 + arc.u.1 * p.x + arc.v.1 * p.y,
+        ]
+    };
+    let mut p0 = map(kurbo::Point::new(arc.start.cos(), arc.start.sin()));
+    let mut out = Vec::new();
+    unit_arc.to_cubic_beziers(tol, |p1, p2, p3| {
+        let q1 = map(p1);
+        let q2 = map(p2);
+        let q3 = map(p3);
+        if p0[0].is_finite()
+            && p0[1].is_finite()
+            && q1[0].is_finite()
+            && q1[1].is_finite()
+            && q2[0].is_finite()
+            && q2[1].is_finite()
+            && q3[0].is_finite()
+            && q3[1].is_finite()
+        {
+            out.push([p0, q1, q2, q3]);
+        }
+        p0 = q3;
+    });
+    (!out.is_empty()).then_some(out)
+}
+
 impl<'a> RichBuildCtx<'a> {
     fn skipped(&self, handle: u64, kind: &str, reason: &str) {
         crate::cad_trace!("render.skip", "path"=>self.trace_path,
@@ -1571,6 +1614,51 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
+    fn attach_last_bezier_cubics(&mut self, prev_len: usize, cubics: Option<Vec<[[f64; 2]; 4]>>) {
+        let Some(cubics) = cubics.filter(|c| !c.is_empty()) else {
+            return;
+        };
+        if self.primitives.len() == prev_len + 1 {
+            if let Some(RichPrimitive::StrokePolyline { bezier_cubics, .. }) =
+                self.primitives.last_mut()
+            {
+                *bezier_cubics = Some(Box::new(cubics));
+            }
+        }
+    }
+
+    fn emit_spline_cubics(&mut self, pts: &[[f64; 2]], closed: bool, px_scale: f64) -> Option<Vec<[[f64; 2]; 4]>> {
+        let n = pts.len();
+        if n < 4 || n > 2048 {
+            return None;
+        }
+        let segs = if closed { n } else { n - 1 };
+        let tol = (0.08 / px_scale.max(1e-6)).max(1e-5);
+        let mut cubics = Vec::with_capacity(segs);
+        for i in 0..segs {
+            let p0 = pts[if i == 0 { if closed { n - 1 } else { 0 } } else { i - 1 }];
+            let p1 = pts[i];
+            let p2 = pts[(i + 1) % n];
+            let p3 = pts[if i + 2 < n { i + 2 } else if closed { (i + 2) % n } else { n - 1 }];
+            let c1 = [p1[0] + (p2[0] - p0[0]) / 6.0, p1[1] + (p2[1] - p0[1]) / 6.0];
+            let c2 = [p2[0] - (p3[0] - p1[0]) / 6.0, p2[1] - (p3[1] - p1[1]) / 6.0];
+            if !c1[0].is_finite() || !c1[1].is_finite() || !c2[0].is_finite() || !c2[1].is_finite() {
+                return None;
+            }
+            let mid_bez = [
+                0.125 * p1[0] + 0.375 * c1[0] + 0.375 * c2[0] + 0.125 * p2[0],
+                0.125 * p1[1] + 0.375 * c1[1] + 0.375 * c2[1] + 0.125 * p2[1],
+            ];
+            let mid_lin = [0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1])];
+            let chord = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
+            if (mid_bez[0] - mid_lin[0]).hypot(mid_bez[1] - mid_lin[1]) > tol.max(0.25 * chord) {
+                return None;
+            }
+            cubics.push([p1, c1, c2, p2]);
+        }
+        Some(cubics)
+    }
+
     fn emit_polyline_with_linetype(
         &mut self,
         pts: Vec<[f64; 2]>,
@@ -1659,7 +1747,7 @@ impl<'a> RichBuildCtx<'a> {
             constant_width_world,
             force_solid: false,
             explicit_dash_px: None,
-            clip_id,
+            bezier_cubics: None, clip_id,
         });
     }
 
@@ -1740,7 +1828,7 @@ impl<'a> RichBuildCtx<'a> {
             constant_width_world: 0.0,
             force_solid: false,
             explicit_dash_px: Some([6.0, 4.0]),
-            clip_id,
+            bezier_cubics: None, clip_id,
         });
         self.primitives.push(RichPrimitive::StrokePolyline {
             pts: vec![[p0.0, p0.1], [p2.0, p2.1]],
@@ -1750,7 +1838,7 @@ impl<'a> RichBuildCtx<'a> {
             constant_width_world: 0.0,
             force_solid: true,
             explicit_dash_px: None,
-            clip_id,
+            bezier_cubics: None, clip_id,
         });
         self.primitives.push(RichPrimitive::StrokePolyline {
             pts: vec![[p1.0, p1.1], [p3.0, p3.1]],
@@ -1760,7 +1848,7 @@ impl<'a> RichBuildCtx<'a> {
             constant_width_world: 0.0,
             force_solid: true,
             explicit_dash_px: None,
-            clip_id,
+            bezier_cubics: None, clip_id,
         });
 
         let sw = ((p1.0 - p0.0).hypot(p1.1 - p0.1) * self.px_per_unit) as f32;
@@ -1878,7 +1966,7 @@ impl<'a> RichBuildCtx<'a> {
                         constant_width_world: 0.0,
                         force_solid: true,
                         explicit_dash_px: None,
-                        clip_id,
+                        bezier_cubics: None, clip_id,
                     });
                     return true;
                 }
@@ -1910,7 +1998,7 @@ impl<'a> RichBuildCtx<'a> {
                                 constant_width_world: 0.0,
                                 force_solid: true,
                                 explicit_dash_px: None,
-                                clip_id,
+                                bezier_cubics: None, clip_id,
                             });
                         }
                     }
@@ -2019,7 +2107,7 @@ impl<'a> RichBuildCtx<'a> {
                 constant_width_world: 0.0,
                 force_solid: true,
                 explicit_dash_px: None,
-                clip_id,
+                bezier_cubics: None, clip_id,
             });
 
             let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(n_rows * 2 + n_cols * 2);
@@ -2187,7 +2275,7 @@ impl<'a> RichBuildCtx<'a> {
                     constant_width_world: 0.0,
                     force_solid: false,
                     explicit_dash_px: None,
-                    clip_id,
+                    bezier_cubics: None, clip_id,
                 });
                 emitted = true;
             }
@@ -2274,7 +2362,7 @@ impl<'a> RichBuildCtx<'a> {
                     constant_width_world,
                     force_solid: stroke.force_solid,
                     explicit_dash_px: None,
-                    clip_id: ctx.clip_id,
+                    bezier_cubics: None, clip_id: ctx.clip_id,
                 });
                 emitted_strokes = true;
             }
@@ -2474,7 +2562,7 @@ impl<'a> RichBuildCtx<'a> {
                 constant_width_world: 0.0,
                 force_solid: false,
                 explicit_dash_px: None,
-                clip_id: ctx.clip_id,
+                bezier_cubics: None, clip_id: ctx.clip_id,
             });
             emitted_strokes = true;
         }
@@ -2507,7 +2595,7 @@ impl<'a> RichBuildCtx<'a> {
                     constant_width_world: 0.0,
                     force_solid: false,
                     explicit_dash_px: None,
-                    clip_id: ctx.clip_id,
+                    bezier_cubics: None, clip_id: ctx.clip_id,
                 });
             };
             push_line(chain.dimline[0], chain.dimline[n - 1]);
@@ -2577,7 +2665,7 @@ impl<'a> RichBuildCtx<'a> {
             constant_width_world: 0.,
             force_solid: false,
             explicit_dash_px: None,
-            clip_id,
+            bezier_cubics: None, clip_id,
         });
         true
     }
@@ -2612,7 +2700,7 @@ impl<'a> RichBuildCtx<'a> {
                         constant_width_world: 0.0,
                         force_solid: false,
                         explicit_dash_px: None,
-                        clip_id,
+                        bezier_cubics: None, clip_id,
                     });
                     emitted_strokes = true;
                 }
@@ -2682,7 +2770,7 @@ impl<'a> RichBuildCtx<'a> {
                     constant_width_world: 0.0,
                     force_solid: false,
                     explicit_dash_px: Some([5.0, 4.0]),
-                    clip_id,
+                    bezier_cubics: None, clip_id,
                 });
                 let sw = ((p1.0 - p0.0).hypot(p1.1 - p0.1) * self.px_per_unit) as f32;
                 let sh = ((p3.0 - p0.0).hypot(p3.1 - p0.1) * self.px_per_unit) as f32;
@@ -3451,11 +3539,14 @@ impl<'a> RichBuildCtx<'a> {
                         if points.len() >= 2 {
                             let wpts: Vec<[f64; 2]> =
                                 points.into_iter().map(|p| [p.x, p.y]).collect();
+                            let prev_len = self.primitives.len();
+                            let cubics = self.emit_spline_cubics(&wpts, closed, px_scale);
                             self.emit_polyline_with_linetype(
                                 wpts,
                                 closed,
                                 PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                             );
+                            self.attach_last_bezier_cubics(prev_len, cubics);
                         }
                     }
                 }
@@ -3537,11 +3628,14 @@ impl<'a> RichBuildCtx<'a> {
                 } else {
                     let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
                     let pts = self.curves.samples(ex.arc, steps, false);
+                    let prev_len = self.primitives.len();
+                    let cubics = (!is_complex_lt).then(|| projected_arc_to_cubics(ex.arc, r_px)).flatten();
                     self.emit_polyline_with_linetype(
                         pts,
                         true,
                         PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                     );
+                    self.attach_last_bezier_cubics(prev_len, cubics);
                 }
             }
             EntityType::Arc(ar) => {
@@ -3556,11 +3650,14 @@ impl<'a> RichBuildCtx<'a> {
                 let steps =
                     ((arc_px / 3.0).ceil() as usize).clamp(if ex.is_closed { 12 } else { 6 }, 72);
                 let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
+                let prev_len = self.primitives.len();
+                let cubics = projected_arc_to_cubics(ex.arc, ex.major_radius * px_scale);
                 self.emit_polyline_with_linetype(
                     pts,
                     ex.is_closed,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
+                self.attach_last_bezier_cubics(prev_len, cubics);
             }
             EntityType::Ellipse(el) => {
                 let Some(ex) = crate::entity_geom::conic::extract_ellipse(el, &world) else {
@@ -3570,11 +3667,14 @@ impl<'a> RichBuildCtx<'a> {
                     ((ex.major_radius * ex.arc.sweep * self.px_per_unit / 3.0).ceil() as usize)
                         .clamp(12, 72);
                 let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
+                let prev_len = self.primitives.len();
+                let cubics = projected_arc_to_cubics(ex.arc, ex.major_radius * px_scale);
                 self.emit_polyline_with_linetype(
                     pts,
                     ex.is_closed,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
+                self.attach_last_bezier_cubics(prev_len, cubics);
             }
             _ => {}
         }
@@ -3689,7 +3789,7 @@ impl<'a> RichBuildCtx<'a> {
                                     constant_width_world: 0.0,
                                     force_solid: false,
                                     explicit_dash_px: None,
-                                    clip_id,
+                                    bezier_cubics: None, clip_id,
                                 });
                             }
                         }
@@ -3737,7 +3837,7 @@ impl<'a> RichBuildCtx<'a> {
                             constant_width_world: 0.0,
                             force_solid: false,
                             explicit_dash_px: None,
-                            clip_id,
+                            bezier_cubics: None, clip_id,
                         });
                     }
                     if !h.mpolygon_invalid_loops.is_empty() {
@@ -3751,7 +3851,7 @@ impl<'a> RichBuildCtx<'a> {
                                     constant_width_world: 0.0,
                                     force_solid: false,
                                     explicit_dash_px: None,
-                                    clip_id,
+                                    bezier_cubics: None, clip_id,
                                 });
                             }
                         }
@@ -4024,7 +4124,7 @@ impl<'a> RichBuildCtx<'a> {
                         constant_width_world: 0.0,
                         force_solid: true,
                         explicit_dash_px: None,
-                        clip_id,
+                        bezier_cubics: None, clip_id,
                     });
                 }
             }
@@ -4047,7 +4147,7 @@ impl<'a> RichBuildCtx<'a> {
                                         constant_width_world: 0.0,
                                         force_solid: true,
                                         explicit_dash_px: None,
-                                        clip_id,
+                                        bezier_cubics: None, clip_id,
                                     });
                                 }
                             }
@@ -4060,7 +4160,7 @@ impl<'a> RichBuildCtx<'a> {
                                     constant_width_world: 0.0,
                                     force_solid: true,
                                     explicit_dash_px: None,
-                                    clip_id,
+                                    bezier_cubics: None, clip_id,
                                 });
                             }
                         }
@@ -4246,7 +4346,7 @@ impl<'a> RichBuildCtx<'a> {
                                 constant_width_world: 0.0,
                                 force_solid: true,
                                 explicit_dash_px: None,
-                                clip_id,
+                                bezier_cubics: None, clip_id,
                             });
                         }
                         for ((x0, y0), (x1, y1)) in layout.vert_segments_world() {
@@ -4260,7 +4360,7 @@ impl<'a> RichBuildCtx<'a> {
                                 constant_width_world: 0.0,
                                 force_solid: true,
                                 explicit_dash_px: None,
-                                clip_id,
+                                bezier_cubics: None, clip_id,
                             });
                         }
                     }
@@ -4747,7 +4847,7 @@ impl<'a> RichBuildCtx<'a> {
                                 constant_width_world: 0.0,
                                 force_solid: true,
                                 explicit_dash_px: None,
-                                clip_id,
+                                bezier_cubics: None, clip_id,
                             });
                             let mut dividers = Vec::with_capacity(xs.len());
                             for &vx in xs.iter().skip(1).take(xs.len().saturating_sub(2)) {
@@ -4927,7 +5027,7 @@ impl<'a> RichBuildCtx<'a> {
                                             constant_width_world: 0.0,
                                             force_solid: true,
                                             explicit_dash_px: None,
-                                            clip_id,
+                                            bezier_cubics: None, clip_id,
                                         });
                                     }
                                     continue;
@@ -5246,7 +5346,7 @@ impl<'a> RichBuildCtx<'a> {
                         constant_width_world: 0.0,
                         force_solid: false,
                         explicit_dash_px: None,
-                        clip_id,
+                        bezier_cubics: None, clip_id,
                     });
                 }
             }
@@ -5266,7 +5366,7 @@ impl<'a> RichBuildCtx<'a> {
                         constant_width_world: 0.0,
                         force_solid: false,
                         explicit_dash_px: None,
-                        clip_id,
+                        bezier_cubics: None, clip_id,
                     });
                 }
             }
@@ -5331,7 +5431,7 @@ impl<'a> RichBuildCtx<'a> {
                             constant_width_world: 0.0,
                             force_solid: true,
                             explicit_dash_px: None,
-                            clip_id,
+                            bezier_cubics: None, clip_id,
                         });
                     }
                 }
@@ -5423,7 +5523,7 @@ impl<'a> RichBuildCtx<'a> {
                                 constant_width_world: 0.0,
                                 force_solid: false,
                                 explicit_dash_px: None,
-                                clip_id,
+                                bezier_cubics: None, clip_id,
                             });
                         }
                     }
@@ -5444,7 +5544,7 @@ impl<'a> RichBuildCtx<'a> {
                         constant_width_world: 0.0,
                         force_solid: false,
                         explicit_dash_px: None,
-                        clip_id,
+                        bezier_cubics: None, clip_id,
                     });
                     if !shp.shape_name.trim().is_empty() {
                         let [wx, wy] = xf_shape(0.0, 0.0);

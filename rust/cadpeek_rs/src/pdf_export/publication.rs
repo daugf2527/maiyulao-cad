@@ -85,8 +85,8 @@ fn save_raw_with_optional_vp(
     Ok(out)
 }
 
-/// Attach ISO 32000-1 §12.9 `/VP` (`/Viewport` -> `/Measure` `/Subtype /RL`) dictionaries on
-/// uniformly calibrated Model-Space PDF pages so downstream CAD importers recover exact scale.
+/// Attach ISO 32000-1/2 §12.9 `/VP` dictionaries on calibrated Model-Space PDF pages:
+/// rectilinear scale (`/Subtype /RL`) plus optional geospatial (`/Subtype /GEO`) metadata.
 fn inject_iso32000_page_viewports(
     pdf: &mut lopdf::Document,
     pages: &[super::PdfPageInfo],
@@ -95,45 +95,94 @@ fn inject_iso32000_page_viewports(
     let page_ids: Vec<lopdf::ObjectId> = pdf.get_pages().into_values().collect();
     let mut any_injected = false;
     for (page_id, info) in page_ids.into_iter().zip(pages) {
-        let Some(mm_per_pt) = info.vp_mm_per_pt.filter(|v| v.is_finite() && *v > 0.0) else {
+        let mut vp_entries: Vec<Object> = Vec::new();
+        if let Some(mm_per_pt) = info.vp_mm_per_pt.filter(|v| v.is_finite() && *v > 0.0) {
+            let paper_ratio = mm_per_pt / (25.4 / 72.0);
+            let nf_linear = dictionary! {
+                "Type" => "NumberFormat",
+                "U" => text_string("mm"),
+                "C" => Object::from(mm_per_pt),
+                "D" => 100_000_i64,
+            };
+            let nf_area = dictionary! {
+                "Type" => "NumberFormat",
+                "U" => text_string("sq mm"),
+                "C" => Object::from(mm_per_pt * mm_per_pt),
+                "D" => 100_000_i64,
+            };
+            let measure_id = pdf.add_object(dictionary! {
+                "Type" => "Measure",
+                "Subtype" => "RL",
+                "R" => text_string(&format!("1 mm = {paper_ratio:.6} mm")),
+                "X" => vec![Object::Dictionary(nf_linear.clone())],
+                "D" => vec![Object::Dictionary(nf_linear)],
+                "A" => vec![Object::Dictionary(nf_area)],
+            });
+            vp_entries.push(Object::Dictionary(dictionary! {
+                "Type" => "Viewport",
+                "BBox" => vec![
+                    Object::from(0.0_f32),
+                    Object::from(0.0_f32),
+                    Object::from(info.width_pt),
+                    Object::from(info.height_pt),
+                ],
+                "Name" => text_string(&info.layout),
+                "Measure" => Object::Reference(measure_id),
+            }));
+        }
+        if let Some(geo) = &info.geo_measure {
+            let mut gcs_dict = dictionary! {
+                "Type" => "GEOGCS",
+                "WKT" => text_string(&geo.wkt),
+            };
+            if let Some(epsg) = geo.epsg {
+                gcs_dict.set("EPSG", Object::from(i64::from(epsg)));
+            }
+            let gcs_id = pdf.add_object(gcs_dict);
+            let gpts: Vec<Object> = geo
+                .gpts_lat_lon
+                .iter()
+                .flat_map(|&[lat, lon]| [Object::from(lat), Object::from(lon)])
+                .collect();
+            let norm_quad = || {
+                vec![
+                    Object::from(0.0_f64),
+                    Object::from(0.0_f64),
+                    Object::from(0.0_f64),
+                    Object::from(1.0_f64),
+                    Object::from(1.0_f64),
+                    Object::from(1.0_f64),
+                    Object::from(1.0_f64),
+                    Object::from(0.0_f64),
+                ]
+            };
+            let geo_measure_id = pdf.add_object(dictionary! {
+                "Type" => "Measure",
+                "Subtype" => "GEO",
+                "Bounds" => norm_quad(),
+                "GCS" => Object::Reference(gcs_id),
+                "LPTS" => norm_quad(),
+                "GPTS" => gpts,
+            });
+            vp_entries.push(Object::Dictionary(dictionary! {
+                "Type" => "Viewport",
+                "BBox" => vec![
+                    Object::from(0.0_f32),
+                    Object::from(0.0_f32),
+                    Object::from(info.width_pt),
+                    Object::from(info.height_pt),
+                ],
+                "Name" => text_string(&format!("{} GEO", info.layout)),
+                "Measure" => Object::Reference(geo_measure_id),
+            }));
+        }
+        if vp_entries.is_empty() {
             continue;
-        };
-        let paper_ratio = mm_per_pt / (25.4 / 72.0);
-        let nf_linear = dictionary! {
-            "Type" => "NumberFormat",
-            "U" => text_string("mm"),
-            "C" => Object::from(mm_per_pt),
-            "D" => 100_000_i64,
-        };
-        let nf_area = dictionary! {
-            "Type" => "NumberFormat",
-            "U" => text_string("sq mm"),
-            "C" => Object::from(mm_per_pt * mm_per_pt),
-            "D" => 100_000_i64,
-        };
-        let measure_id = pdf.add_object(dictionary! {
-            "Type" => "Measure",
-            "Subtype" => "RL",
-            "R" => text_string(&format!("1 mm = {paper_ratio:.6} mm")),
-            "X" => vec![Object::Dictionary(nf_linear.clone())],
-            "D" => vec![Object::Dictionary(nf_linear)],
-            "A" => vec![Object::Dictionary(nf_area)],
-        });
-        let vp_dict = dictionary! {
-            "Type" => "Viewport",
-            "BBox" => vec![
-                Object::from(0.0_f32),
-                Object::from(0.0_f32),
-                Object::from(info.width_pt),
-                Object::from(info.height_pt),
-            ],
-            "Name" => text_string(&info.layout),
-            "Measure" => Object::Reference(measure_id),
-        };
+        }
         let page_dict = pdf
             .get_dictionary_mut(page_id)
             .map_err(|e| crate::CadError::runtime(format!("PDF page dictionary: {e}")))?;
-        page_dict.set("VP", vec![Object::Dictionary(vp_dict)]);
+        page_dict.set("VP", vp_entries);
         any_injected = true;
     }
     Ok(any_injected)

@@ -2251,7 +2251,7 @@ pub fn synthesize_tarch_primitives(
         if let Some(shape) = outline(ent) {
             out.push(RichPrimitive::StrokePolyline {
                 pts: shape.points, closed: shape.closed, style: sid, width_mul: shape.width_mul,
-                constant_width_world: 0., force_solid: false, explicit_dash_px: None, clip_id: None,
+                constant_width_world: 0., force_solid: false, explicit_dash_px: None, bezier_cubics: None, clip_id: None,
             });
         }
     }
