@@ -2827,6 +2827,34 @@ return dec.code;
     }
 
     #[test]
+    fn decompiler_entities_json_puts_mirrored_curves_in_plan_view() {
+        use acadrust::types::{Vector2, Vector3};
+        let down = Vector3::new(0.0, 0.0, -1.0);
+        let mut circle = acadrust::entities::Circle::from_coords(10.0, 0.0, 0.0, 5.0);
+        circle.normal = down;
+        let mut arc = acadrust::entities::Arc::from_coords(20.0, 0.0, 0.0, 5.0, 0.0, std::f64::consts::FRAC_PI_2);
+        arc.normal = down;
+        let mut pl = acadrust::entities::LwPolyline::from_points(vec![Vector2::new(1.0, 2.0), Vector2::new(3.0, 2.0)]);
+        pl.vertices[0].bulge = 0.5;
+        pl.normal = down;
+        let mut tilted = acadrust::entities::Circle::from_coords(4.0, 0.0, 0.0, 1.0);
+        tilted.normal = Vector3::new(1.0, 0.0, 0.0);
+        let j = |e: acadrust::EntityType| decompiler::curve_to_json(&e, "1", "0").expect("curve record");
+        let c = j(acadrust::EntityType::Circle(circle));
+        assert_eq!(c["center"], json!([-10.0, 0.0]));
+        assert!(c.get("normal").is_none());
+        let a = j(acadrust::EntityType::Arc(arc));
+        assert_eq!(a["center"], json!([-20.0, 0.0]));
+        assert!((a["start_deg"].as_f64().unwrap() - 90.0).abs() < 1e-9 && (a["end_deg"].as_f64().unwrap() - 180.0).abs() < 1e-9, "{a}");
+        let p = j(acadrust::EntityType::LwPolyline(pl));
+        assert_eq!(p["points"], json!([[-1.0, 2.0], [-3.0, 2.0]]));
+        assert_eq!(p["bulges"], json!([-0.5, -0.0]));
+        let t = j(acadrust::EntityType::Circle(tilted));
+        assert_eq!(t["center"], json!([4.0, 0.0]), "a tilted curve keeps its OCS values");
+        assert_eq!(t["normal"], json!([1.0, 0.0, 0.0]));
+    }
+
+    #[test]
     fn decompiler_preserves_entity_level_aci_colors_across_types_and_blocks() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_color_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

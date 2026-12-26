@@ -439,38 +439,65 @@ pub(super) fn emit_curve_js(
     }
 }
 
-fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
-    let mut ent = match e {
-        EntityType::Line(l) => json!({
-            "handle": handle,
-            "type": "line",
-            "layer": layer,
-            "from": [l.start.x, l.start.y],
-            "to": [l.end.x, l.end.y],
-        }),
-        EntityType::Circle(ci) => json!({
-            "handle": handle,
-            "type": "circle",
-            "layer": layer,
-            "center": [ci.center.x, ci.center.y],
-            "radius": ci.radius,
-        }),
-        EntityType::Arc(ar) => json!({
-            "handle": handle,
-            "type": "arc",
-            "layer": layer,
-            "center": [ar.center.x, ar.center.y],
-            "radius": ar.radius,
-            "start_deg": ar.start_angle.to_degrees(),
-            "end_deg": ar.end_angle.to_degrees(),
-        }),
+/// Entity record for LINE, CIRCLE, ARC and LWPOLYLINE in plan view. A curve
+/// whose plane faces -Z is mirrored into world X like `emit_curve_js`; one on
+/// a tilted plane keeps its OCS values and carries its `normal`.
+pub(super) fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
+    let plane = |n: acadrust::types::Vector3| match ocs_mirrored(n) {
+        Some(true) => (-1.0, None),
+        Some(false) => (1.0, None),
+        None => (1.0, Some([n.x, n.y, n.z])),
+    };
+    let (mut ent, normal) = match e {
+        EntityType::Line(l) => (
+            json!({
+                "handle": handle,
+                "type": "line",
+                "layer": layer,
+                "from": [l.start.x, l.start.y],
+                "to": [l.end.x, l.end.y],
+            }),
+            None,
+        ),
+        EntityType::Circle(ci) => {
+            let (sx, normal) = plane(ci.normal);
+            (
+                json!({
+                    "handle": handle,
+                    "type": "circle",
+                    "layer": layer,
+                    "center": [sx * ci.center.x, ci.center.y],
+                    "radius": ci.radius,
+                }),
+                normal,
+            )
+        }
+        EntityType::Arc(ar) => {
+            let (sx, normal) = plane(ar.normal);
+            let (start, end) = (ar.start_angle.to_degrees(), ar.end_angle.to_degrees());
+            // Mirroring x maps an angle a to 180 - a and reverses the sweep.
+            let (start, end) = if sx < 0.0 { ((180.0 - end).rem_euclid(360.0), (180.0 - start).rem_euclid(360.0)) } else { (start, end) };
+            (
+                json!({
+                    "handle": handle,
+                    "type": "arc",
+                    "layer": layer,
+                    "center": [sx * ar.center.x, ar.center.y],
+                    "radius": ar.radius,
+                    "start_deg": start,
+                    "end_deg": end,
+                }),
+                normal,
+            )
+        }
         EntityType::LwPolyline(lp) => {
+            let (sx, normal) = plane(lp.normal);
             let pts: Vec<[f64; 2]> = lp
                 .vertices
                 .iter()
-                .map(|v| [v.location.x, v.location.y])
+                .map(|v| [sx * v.location.x, v.location.y])
                 .collect();
-            let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
+            let bulges: Vec<f64> = lp.vertices.iter().map(|v| sx * v.bulge).collect();
             let mut ent = json!({
                 "handle": handle,
                 "type": "polyline",
@@ -481,10 +508,13 @@ fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
             if bulges.iter().any(|b| b.abs() > 1e-12) {
                 ent["bulges"] = json!(bulges);
             }
-            ent
+            (ent, normal)
         }
         _ => return None,
     };
+    if let Some(n) = normal {
+        ent["normal"] = json!(n);
+    }
     apply_json_color(&mut ent, explicit_entity_aci(e.common()));
     Some(ent)
 }
