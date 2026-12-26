@@ -21,8 +21,8 @@
 use crate::dimensions_scale::{GridTableItem, NativeTableItem};
 use crate::scene_ir::NormalizedScene;
 use crate::symbol_match::{
-    match_template_from_geoms_with_budget, Circ2, MatchOptions, MatchWorkBudget, SceneGeomIndex,
-    Seg2, SymbolMatchItem,
+    bbox_iou, compute_geom_bbox, match_template_from_geoms_with_budget, Circ2, MatchOptions,
+    MatchWorkBudget, SceneGeomIndex, Seg2, SymbolMatchItem,
 };
 use cad_plugin_api::{RulePack, SymbolTakeoffRules};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -75,42 +75,8 @@ fn point_in_bbox_padded(pt: [f64; 2], bb: [f64; 4], frac: f64) -> bool {
     pt[0] >= bb[0] - pad && pt[0] <= bb[2] + pad && pt[1] >= bb[1] - pad && pt[1] <= bb[3] + pad
 }
 
-fn bbox_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
-    let ix0 = a[0].max(b[0]);
-    let iy0 = a[1].max(b[1]);
-    let ix1 = a[2].min(b[2]);
-    let iy1 = a[3].min(b[3]);
-    if ix1 <= ix0 || iy1 <= iy0 {
-        return 0.0;
-    }
-    let inter = (ix1 - ix0) * (iy1 - iy0);
-    let area_a = ((a[2] - a[0]) * (a[3] - a[1])).max(1e-9);
-    let area_b = ((b[2] - b[0]) * (b[3] - b[1])).max(1e-9);
-    inter / (area_a + area_b - inter).max(1e-9)
-}
-
 fn compute_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for s in segs {
-        x0 = x0.min(s.a[0]).min(s.b[0]);
-        y0 = y0.min(s.a[1]).min(s.b[1]);
-        x1 = x1.max(s.a[0]).max(s.b[0]);
-        y1 = y1.max(s.a[1]).max(s.b[1]);
-    }
-    for c in circs {
-        x0 = x0.min(c.c[0] - c.r);
-        y0 = y0.min(c.c[1] - c.r);
-        x1 = x1.max(c.c[0] + c.r);
-        y1 = y1.max(c.c[1] + c.r);
-    }
-    if x0.is_finite() && y0.is_finite() && x1 >= x0 && y1 >= y0 {
-        Some([x0, y0, x1, y1])
-    } else {
-        None
-    }
+    compute_geom_bbox(segs, circs).filter(|bb| bb[0].is_finite() && bb[1].is_finite())
 }
 
 fn estimate_scene_diag_and_unit_to_mm(

@@ -619,7 +619,7 @@ fn sample_geometry_points(segs: &[Seg2], circs: &[Circ2], max_pts: usize) -> Vec
     pts
 }
 
-fn compute_geom_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
+pub(crate) fn compute_geom_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
     let (mut x0, mut y0, mut x1, mut y1) =
         (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for s in segs {
@@ -641,18 +641,10 @@ fn compute_geom_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
     }
 }
 
-fn bbox_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
-    let ix0 = a[0].max(b[0]);
-    let iy0 = a[1].max(b[1]);
-    let ix1 = a[2].min(b[2]);
-    let iy1 = a[3].min(b[3]);
-    if ix1 <= ix0 || iy1 <= iy0 {
-        return 0.0;
-    }
-    let inter = (ix1 - ix0) * (iy1 - iy0);
-    let area_a = ((a[2] - a[0]) * (a[3] - a[1])).max(1e-9);
-    let area_b = ((b[2] - b[0]) * (b[3] - b[1])).max(1e-9);
-    inter / (area_a + area_b - inter).max(1e-9)
+pub(crate) fn bbox_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
+    const SYMBOL_AREA_FLOOR: f64 = 1e-9;
+    let (inter, union) = crate::bbox_overlap::intersection_union(a, b, SYMBOL_AREA_FLOOR);
+    inter / union.max(SYMBOL_AREA_FLOOR)
 }
 
 fn normalize_deg(rad: f64) -> f64 {
