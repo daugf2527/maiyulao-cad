@@ -1271,7 +1271,7 @@ pub fn dimension_bbox_points_2d(
     // 3. Anonymous `*D` block geometry (when present) OR blockless exploded geometry
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let bname = base.block_name.trim();
-    if !bname.is_empty() {
+    if !crate::explode::is_blockless_dimension(doc, dim_ent) {
         if let Some(dbr) = doc.block_records.get(bname) {
             let dbp = cad_kernel::block_base_point(doc, bname);
             let ox = base.insertion_point.x - dbp.x;
@@ -1320,7 +1320,7 @@ pub fn dimension_bbox_points_2d(
                 }
             }
         }
-    } else if crate::explode::is_blockless_dimension(doc, dim_ent) {
+    } else {
         for sub in crate::explode::explode_blockless_dimension(doc, dim_ent) {
             match sub {
                 EntityType::Line(ln) => {

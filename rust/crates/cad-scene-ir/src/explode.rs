@@ -32,7 +32,7 @@ pub fn register_acis_render_compile_hook(hook: AcisRenderCompileHook) {
 }
 
 /// Returns true if `dim_ent` is a `Dimension` whose anonymous `*D` block name is empty
-/// or absent from `doc.block_records`.
+/// or missing, or the local anonymous graphics block has no members.
 pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
     let EntityType::Dimension(dim) = dim_ent else {
         return false;
@@ -47,7 +47,10 @@ pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
     if bname.is_empty() {
         return true;
     }
-    doc.block_records.get(bname).is_none()
+    doc.block_records.get(bname).is_none_or(|block| {
+        block.is_anonymous() && block.entity_handles.is_empty()
+            && !block.flags.is_xref && !block.flags.is_xref_overlay
+    })
 }
 
 /// Synthesize primitive geometry (`Line`, `Solid`, `Arc`, `Text`, `MText`, etc.) for a block-less
@@ -748,6 +751,12 @@ mod tests {
         assert!(parts
             .iter()
             .any(|p| matches!(p, EntityType::MText(_) | EntityType::Text(_))));
+
+        doc.block_records.add(BlockRecord::new("*D_MISSING")).unwrap();
+        assert!(is_blockless_dimension(&doc, &dim_ent));
+        assert_eq!(explode_blockless_dimension(&doc, &dim_ent).len(), parts.len());
+        doc.block_records.get_mut("*D_MISSING").unwrap().flags.is_xref = true;
+        assert!(!is_blockless_dimension(&doc, &dim_ent));
 
         let line_h = doc
             .add_entity(EntityType::Line(Line::from_coords(

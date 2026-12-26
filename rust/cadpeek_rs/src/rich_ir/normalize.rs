@@ -4207,7 +4207,7 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Dimension(d) => {
                 let base = d.base();
                 let bname = base.block_name.trim();
-                if !bname.is_empty() && self.doc.block_records.get(bname).is_some() {
+                if !explode_bridge::is_blockless_dimension(self.doc, e) {
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
