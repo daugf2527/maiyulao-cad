@@ -1312,7 +1312,7 @@ LEGACY_TMA_FILES: dict[str, int] = {
 LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/batch_frames.rs": 33,
     "rust/cadpeek_rs/src/batch_frames/csv_export.rs": 4,
-    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 22,
+    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 18,
     "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 1,
     "rust/cadpeek_rs/src/cli_schema.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/construction_ir.rs": 58,
@@ -1497,7 +1497,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs", "apply_wipeout_and_xref_texts"): 151,
     ("rust/cadpeek_rs/src/inspect_engine/table_extract.rs", "extract_table_entity"): 310,
     ("rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs", "on_entity"): 176,
-    ("rust/cadpeek_rs/src/mcp_stdio.rs", "measure_with_context"): 484,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "query_with_context"): 466,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "read_next_mcp_message_ex"): 221,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "tool_cad_audit"): 227,
