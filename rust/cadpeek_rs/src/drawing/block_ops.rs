@@ -6,6 +6,7 @@ use super::{
     batch::{hex, Batch},
     entities::{block_record, valid_name},
     layout_space,
+    lineage::Op,
     schema::Point,
 };
 use crate::{
@@ -339,8 +340,11 @@ fn apply_blockify(
         local.common_mut().reactors.clear();
         local.common_mut().xdictionary_handle = None;
         translate_entity_local(&mut local, offset);
-        doc.add_entity(local)
+        let member = doc.add_entity(local)
             .map_err(|e| CadError::invalid_args(e.to_string()))?;
+        // Each definition member descends from one original. The new INSERT
+        // replaces the full selection only after all members have been copied.
+        batch.record_lineage(Op::Copy, &[h], &[member]);
         batch.deleted.insert(h);
         batch.modified.insert(h);
     }
@@ -352,6 +356,7 @@ fn apply_blockify(
     let ins_h = doc
         .add_entity(insert_entity(ins))
         .map_err(|e| CadError::invalid_args(e.to_string()))?;
+    batch.record_lineage(Op::Blockify, &resolved, &[ins_h]);
     let key = req.name.to_lowercase();
     batch.added_blocks.insert(key.clone());
     batch.costs.insert(key, resolved.len());

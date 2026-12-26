@@ -31,6 +31,7 @@ pub(crate) enum Op {
     Break,
     Trim,
     Join,
+    Blockify,
     MergeHatches,
     Delete,
 }
@@ -62,6 +63,7 @@ impl Event {
             | (Delete, [_], []) => true,
             (Break | Trim, [first], [a, _]) => first == a,
             (Join, [first, _, ..], [out]) => first == out || !self.inputs.contains(out),
+            (Blockify, [_, ..], [out]) => !self.inputs.contains(out),
             (MergeHatches, [keep, _], [out]) => keep == out,
             _ => false,
         };
@@ -78,7 +80,7 @@ impl Event {
     fn retires(&self) -> bool {
         matches!(
             self.op,
-            Op::Break | Op::Trim | Op::Join | Op::MergeHatches | Op::Delete
+            Op::Break | Op::Trim | Op::Join | Op::Blockify | Op::MergeHatches | Op::Delete
         )
     }
 }

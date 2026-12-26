@@ -216,3 +216,39 @@ fn id_targets_are_checked_before_publication() {
     let joined = eval(dir, "join.dwg", rows);
     assert_eq!(joined[0]["lineage"]["parents"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn blockify_retires_split_inputs_and_preserves_individual_members() {
+    let tmp = hermetic_tempdir();
+    let dir = tmp.path();
+    let spec = json!({
+        "version":"AC1032", "units":"mm",
+        "entities":[{"type":"line","from":[0,0],"to":[100,0]}]
+    });
+    std::fs::write(dir.join("draw.json"), spec.to_string()).unwrap();
+    let src = run(dir, &["annotate", "--create", "draw.json", "-o", "start.dwg"]);
+    edit(dir, "start.dwg", "cut.dwg", json!({
+        "op":"break","handle_hex":src["entities"][0]["handle_hex"],"at":[30,0]
+    }));
+    let rows = "rawEntities({lineage:true})";
+    let cut = eval(dir, "cut.dwg", rows);
+    let ids = json!([cut[0]["lineage"]["id"], cut[1]["lineage"]["id"]]);
+    edit(dir, "cut.dwg", "block.dwg", json!({
+        "op":"blockify","name":"PART","lineage_ids":ids
+    }));
+    let after = eval(dir, "block.dwg", rows);
+    let insert = &after[0]["lineage"];
+    assert_eq!(insert["op"], "blockify");
+    assert_eq!(insert["parents"], ids);
+    for id in ids.as_array().unwrap() {
+        let old = eval(dir, "block.dwg", &format!("lineage({{id:{id}}})"));
+        assert_eq!(old["retired_by"], "blockify");
+        let children = old["children"].as_array().unwrap();
+        assert_eq!(children.len(), 2);
+        assert!(children.contains(&insert["id"]));
+        let member = children.iter().find(|v| **v != insert["id"]).unwrap();
+        let info = eval(dir, "block.dwg", &format!("lineage({{id:{member}}})"));
+        assert_eq!(info["parents"], json!([id]));
+        assert_eq!(info["op"], "copy");
+    }
+}
