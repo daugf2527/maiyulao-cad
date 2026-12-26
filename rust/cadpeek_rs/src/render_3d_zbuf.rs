@@ -15,32 +15,111 @@ use tiny_skia::Pixmap;
 
 use crate::render::{PixelProjector, ThemeMode, Viewport};
 
+fn is_visible_plottable_entity(doc: &CadDocument, e: &EntityType) -> bool {
+    if e.common().invisible {
+        return false;
+    }
+    let layer_name = &e.common().layer;
+    !layer_name.eq_ignore_ascii_case("defpoints")
+        && doc
+            .layers
+            .get(layer_name)
+            .is_none_or(|l| l.is_plottable && !l.flags.frozen && !l.flags.off)
+}
+
+fn is_3d_solid_entity(e: &EntityType) -> bool {
+    matches!(
+        e,
+        EntityType::Solid3D(_) | EntityType::Surface(_) | EntityType::Body(_)
+    )
+}
+
+/// Collect lowercase block record names that directly or transitively contain at least one
+/// visible, plottable 3D ACIS solid/surface/body.
+fn collect_3d_bearing_blocks(doc: &CadDocument) -> HashSet<String> {
+    let mut blocks_with_3d = HashSet::new();
+    for br in doc.block_records.iter() {
+        let has_direct = br.entity_handles.iter().any(|h| {
+            doc.get_entity(*h)
+                .is_some_and(|e| is_3d_solid_entity(e) && is_visible_plottable_entity(doc, e))
+        });
+        if has_direct {
+            blocks_with_3d.insert(br.name.to_ascii_lowercase());
+        }
+    }
+    if blocks_with_3d.is_empty() {
+        return blocks_with_3d;
+    }
+    for _ in 0..cad_kernel::MAX_BLOCK_DEPTH {
+        let mut grew = false;
+        for br in doc.block_records.iter() {
+            let b_low = br.name.to_ascii_lowercase();
+            if blocks_with_3d.contains(&b_low) {
+                continue;
+            }
+            let reaches_3d = br.entity_handles.iter().any(|h| {
+                doc.get_entity(*h).is_some_and(|e| {
+                    is_visible_plottable_entity(doc, e)
+                        && cad_kernel::as_insert(e).is_some_and(|ins| {
+                            blocks_with_3d.contains(&ins.block_name.to_ascii_lowercase())
+                        })
+                })
+            });
+            if reaches_3d {
+                blocks_with_3d.insert(b_low);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    blocks_with_3d
+}
+
 /// Fast pre-check returning `true` when any visible, plottable 3D ACIS solid/surface/body
 /// exists in `*Model_Space` (or any non-layout block definition).
+#[allow(dead_code)]
 pub(crate) fn doc_has_3d_solids(doc: &CadDocument) -> bool {
-    let is_3d = |e: &EntityType| {
-        matches!(
-            e,
-            EntityType::Solid3D(_) | EntityType::Surface(_) | EntityType::Body(_)
-        )
-    };
-    let is_plottable_layer = |layer_name: &str| {
-        !layer_name.eq_ignore_ascii_case("defpoints")
-            && doc
-                .layers
-                .get(layer_name)
-                .is_none_or(|l| l.is_plottable && !l.flags.frozen && !l.flags.off)
-    };
-    doc.block_records.iter().any(|br| {
-        if br.name.starts_with("*Paper_Space") {
-            return false;
+    !collect_3d_bearing_blocks(doc).is_empty()
+}
+
+/// Build a shallow-cloned `CadDocument` (`Arc<EntityType>` refcount copy) retaining ONLY
+/// 3D ACIS solids, ancestor `INSERT` chains leading to 3D solids, and PaperSpace `VIEWPORT` /
+/// `ViewBorder` entities so `acadrust::render::compile` never spends seconds tessellating
+/// tens of thousands of 2D lines/hatches/texts that the 3D Z-buffer discards.
+fn prune_doc_for_3d_solids(doc: &CadDocument) -> Option<CadDocument> {
+    let blocks_with_3d = collect_3d_bearing_blocks(doc);
+    if blocks_with_3d.is_empty() {
+        return None;
+    }
+    let any_root = blocks_with_3d.contains("*model_space")
+        || blocks_with_3d.iter().any(|b| b.starts_with("*paper_space"));
+    if !any_root {
+        return None;
+    }
+    let mut pruned = doc.clone();
+    for br in pruned.block_records.iter_mut() {
+        let is_paper = br.name.starts_with("*Paper_Space");
+        if !is_paper && !blocks_with_3d.contains(&br.name.to_ascii_lowercase()) {
+            br.entity_handles.clear();
+            continue;
         }
-        br.entity_handles.iter().any(|h| {
-            doc.get_entity(*h).is_some_and(|e| {
-                is_3d(e) && !e.common().invisible && is_plottable_layer(&e.common().layer)
-            })
-        })
-    })
+        br.entity_handles.retain(|h| {
+            let Some(e) = doc.get_entity(*h) else {
+                return false;
+            };
+            if is_3d_solid_entity(e) {
+                return true;
+            }
+            if is_paper && matches!(e, EntityType::Viewport(_) | EntityType::ViewBorder(_)) {
+                return true;
+            }
+            cad_kernel::as_insert(e)
+                .is_some_and(|ins| blocks_with_3d.contains(&ins.block_name.to_ascii_lowercase()))
+        });
+    }
+    Some(pruned)
 }
 
 /// Derive a screen-density-adaptive ACIS chord tolerance (`~0.75 px` in model units)
@@ -92,15 +171,15 @@ pub(crate) fn composite_3d_solids_zbuf(
     theme: ThemeMode,
     pixmap: &mut Pixmap,
 ) -> Result<ZBuf3dOutput, String> {
-    if !doc_has_3d_solids(doc) {
+    let Some(pruned_doc) = prune_doc_for_3d_solids(doc) else {
         return Ok(ZBuf3dOutput::default());
-    }
+    };
     let space = if layout_name.is_empty() || layout_name.eq_ignore_ascii_case("Model") {
         DisplaySpace::Model
     } else {
         DisplaySpace::Layout(layout_name.to_string())
     };
-    let chord_tol = adaptive_chord_tolerance(doc, layout_name, vp);
+    let chord_tol = adaptive_chord_tolerance(&pruned_doc, layout_name, vp);
     let opts = CompileOptions {
         solid_style: SolidStyle::ShadedWithEdges,
         visual_style: VisualStyleRequest::Standard(StandardVisualStyle::ShadedWithEdges),
@@ -111,7 +190,7 @@ pub(crate) fn composite_3d_solids_zbuf(
         max_vertices: Some(16_000_000),
         ..CompileOptions::default()
     };
-    let scene = compile(doc, &opts);
+    let scene = compile(&pruned_doc, &opts);
     let budget_hit = scene
         .skipped
         .iter()

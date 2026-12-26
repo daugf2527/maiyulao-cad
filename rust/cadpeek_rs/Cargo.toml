@@ -77,7 +77,7 @@ source-audit = ["cli", "acadrust/serde"]
 default = ["python", "agent-compiler"]
 python = ["dep:pyo3"]
 cli = ["dep:clap", "dep:sha2", "agent-compiler"]
-agent-compiler = ["dep:miniz_oxide", "dep:cad-vm", "dep:ezpz", "dep:petgraph"]
+agent-compiler = ["dep:miniz_oxide", "dep:cad-vm", "dep:ezpz", "dep:petgraph", "dep:sha2"]
 engine-eval = ["cad-scene-ir/engine-eval"]
 polygonize-eval = ["engine-eval", "cad-scene-ir/polygonize-eval"]
 # Opt-in feature to embed a user-supplied OFL subset CJK font (<= 5 MiB) via
@@ -112,7 +112,7 @@ encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
 krilla = { version = "0.8.2", features = ["rayon"] }
 hayro-interpret = "0.10.0"
-lopdf = { version = "0.42", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 memchr = "2"
 memmap2 = "0.9"
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"], optional = true }

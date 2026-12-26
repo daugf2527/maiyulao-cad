@@ -1468,6 +1468,9 @@ AI AGENT NOTES:
         /// Create an editable Model drawing from JSON (units, layers, blocks, entities). Use - for stdin.
         #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
         create: Option<String>,
+        /// Target DWG/DXF format version for --create (AC1032/2018, AC1027/2013, AC1024/2010, AC1021/2007)
+        #[arg(long = "dwg-version", requires = "create")]
+        dwg_version: Option<String>,
         /// Apply a JSON transaction to Model or sheet entities. Use - for stdin. See schema annotate.
         #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
         edit: Option<String>,
@@ -5172,6 +5175,7 @@ fn run() -> Result<(), CadError> {
         Commands::Annotate {
             file,
             create,
+            dwg_version,
             edit,
             out,
             note,
@@ -5188,7 +5192,11 @@ fn run() -> Result<(), CadError> {
             json,
         } => {
             if let Some(spec) = create {
-                let result = _rust_core::drawing::create_from_file(&spec, &out)?;
+                let result = _rust_core::drawing::create_from_file_with_version_typed(
+                    &spec,
+                    &out,
+                    dwg_version.as_deref(),
+                )?;
                 if json {
                     print_json_pretty(&result)?;
                 } else {
