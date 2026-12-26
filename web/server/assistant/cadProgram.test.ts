@@ -61,5 +61,14 @@ test('the real program ends too when a small one started it', { skip: process.pl
   const script = assert.rejects(program.run('HANG'))
   await program.stop()
   await script
-  assert.throws(() => process.kill(cad, 0))
+  const isListed = () => {
+    try {
+      return process.kill(cad, 0)
+    } catch {
+      return false
+    }
+  }
+  // The system lists a program for a moment after its end.
+  for (let i = 0; i < 100 && isListed(); i++) await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.ok(!isListed())
 })
