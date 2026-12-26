@@ -162,7 +162,7 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[usize], groups: &[Obje
                 )
             }
         };
-        capacity = capacity.saturating_add(marker.len());
+        capacity = capacity.saturating_add(marker.len()).saturating_add(1);
     }
 
     // Only the input and output bytes coexist. The output bound even allows
@@ -247,6 +247,11 @@ fn rewrite_markers(
                     return Err("Invalid PDF layer span".into());
                 }
                 out.extend_from_slice(&data[cursor..start]);
+                // pdf-writer may concatenate Q/Artifact or EMC/Artifact.
+                // Keep layer runs whitespace-delimited for stream consumers.
+                if out.last().is_some_and(|b| !b.is_ascii_whitespace()) {
+                    out.push(b'\n');
+                }
                 out.extend_from_slice(marker);
                 cursor = next;
             }
@@ -276,6 +281,15 @@ mod tests {
         let input = [prefix.as_slice(), b"/Artifact\nBMC", suffix].concat();
         let expected = [prefix.as_slice(), b"/OC /OC0 BDC", suffix].concat();
         assert_eq!(rewrite(&input, &[0])?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_layer_runs_keep_distinct_operators() -> Result<()> {
+        assert_eq!(
+            rewrite(b"q Q/Artifact BMC EMC/Artifact BMC EMC", &[0, 0])?,
+            b"q Q\n/OC /OC0 BDC EMC\n/OC /OC0 BDC EMC"
+        );
         Ok(())
     }
 
