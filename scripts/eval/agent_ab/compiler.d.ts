@@ -184,6 +184,7 @@ declare namespace cad {
     /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances. */
     query(opts?: Opts): Result;
     /** source accepts a lineage ID or source_ref to measure one entity. */
+    /** With rooms:true returns room candidates, evidence and schedule comparisons. See cad.measure. */
     measure(opts?: Opts): Result;
     audit(opts?: Opts): Result;
     /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
@@ -484,6 +485,10 @@ declare namespace cad {
   /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances. */
   function query(path: string, opts?: Opts): Result;
   /** source accepts a lineage ID or source_ref to measure one entity. */
+  /** rooms:true selects candidates on one layout. Optional layer(s), bbox (centroid), unit,
+   * scale, context, limit (0 for all), no_vertices and no_rotate. Check truncated, degraded,
+   * rooms_meta, rooms[].source_handles and room_reconciliation before using area_m2.
+   * A candidate may contain several scheduled rooms. Do not assign its area to each label. */
   function measure(path: string, opts?: Opts): Result;
   /** Pass a directory path to run multi-sheet index, title-block & callout reference consistency audit. */
   function audit(fileOrProjectDir: string, opts?: Opts): Result;

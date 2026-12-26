@@ -14,6 +14,7 @@ mod log_guard;
 mod pdf_ai_handoff;
 mod pdf_import;
 mod render_call;
+mod room_measure;
 mod sketch_dm;
 mod sketch_solver;
 
@@ -1434,6 +1435,13 @@ pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    if let Some(args) = opts {
+        match args.get("rooms") {
+            Some(Value::Bool(true)) => return room_measure::measure(path, args).map_err(String::from),
+            None | Some(Value::Null | Value::Bool(false)) => {}
+            _ => return Err("InvalidArgs: rooms must be a boolean".to_owned()),
+        }
+    }
     if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
         use crate::scene_ir::source::{from_options, Action};
         return from_options(path, args, Action::Measure).map_err(String::from);
