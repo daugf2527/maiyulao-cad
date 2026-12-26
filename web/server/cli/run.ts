@@ -1,6 +1,7 @@
 import { execFile, type ChildProcess } from 'node:child_process'
 
-const BIN = process.env.MAIYULAO_CAD_BIN ?? 'maiyulao-cad'
+/** The person's own CLI. */
+export const CLI = process.env.MAIYULAO_CAD_BIN ?? 'maiyulao-cad'
 const TIMEOUT_MS = 180_000
 const MAX_OUTPUT = 512 * 1024 * 1024
 
@@ -42,7 +43,7 @@ export function parseJson(text: string): Json | null {
 export function runCli(args: string[], { signal, input }: RunOptions = {}): Promise<Json> {
   return new Promise((resolve, reject) => {
     const child = execFile(
-      BIN,
+      CLI,
       [...args, '--json'],
       { timeout: TIMEOUT_MS, maxBuffer: MAX_OUTPUT, windowsHide: true, signal },
       (error, stdout) => {

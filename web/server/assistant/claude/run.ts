@@ -1,0 +1,138 @@
+// The options follow Kinemate, packages/ai/src/claude/run.ts. Copyright 2026 Yi Xian and Kinemate contributors.
+// Licensed under the Apache License, Version 2.0. See LICENSE-APACHE in this folder. Changed: talks to the program
+// directly instead of through the Agent SDK.
+import { spawn } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import { rm, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import os from 'node:os'
+import type { AiStatus } from '../../../shared/chat.ts'
+import { parseJson } from '../../cli/run.ts'
+import { AiError, type Adapter, type Turn } from '../adapter.ts'
+import { linesOf } from '../lines.ts'
+import { cleanEnvironment, serviceHost } from './environment.ts'
+import { listModels } from './models.ts'
+import { askProgram, findClaude, startProgram, stopProgram } from './program.ts'
+import { problemOf, Reader, SEARCH, SERVER, toolName } from './reader.ts'
+
+/** When the person has not chosen: quick, good with numbers, and light on their plan. */
+const MODEL = 'sonnet'
+/** Long thinking still prints something now and then. After this long without a word, it hangs. */
+const QUIET_MS = 3 * 60 * 1000
+
+const missing = () => new AiError('AI_MISSING', 'Claude Code is not installed.')
+
+/**
+ * Sealed: none of the person's settings, hooks, plugins, skills or MCP servers, and none of Claude Code's own tools, except
+ * web search when the person turned it on.
+ * `CLAUDE_CODE_DISABLE_ATTACHMENTS` in `environment.ts` belongs to this too. The reader checks the list of tools again.
+ */
+const sealed = (search = false) => [
+  '--setting-sources', '', '--tools', search ? SEARCH : '', '--strict-mcp-config', '--disable-slash-commands', '--no-chrome', '--permission-mode', 'dontAsk',
+]
+
+async function status(): Promise<AiStatus> {
+  const program = await findClaude()
+  if (!program) return { state: 'missing' }
+  const env = cleanEnvironment()
+  const runsOn = serviceHost(env)
+  const [models, account] = await Promise.all([listModels(program, sealed(), env), runsOn ? null : askProgram(program, ['auth', 'status', '--json'], env)])
+  const choice = models.length > 0 ? { models, model: (models.find(({ id }) => id === MODEL) ?? models[0])?.id } : {}
+  // Another service has its own key, which `auth status` does not know about.
+  if (runsOn) return { state: 'ready', runsOn, ...choice }
+  // An older version may not know this question. The answer itself then says what is wrong.
+  return parseJson(account ?? '')?.loggedIn === false ? { state: 'signed-out' } : { state: 'ready', ...choice }
+}
+
+/** The key is in a file, because other people on the computer can read the arguments of a program. */
+const writeSecret = async ({ secretFile, tools }: Turn) => {
+  await rm(secretFile, { force: true })
+  const server = { type: 'http', url: tools.url, headers: { Authorization: `Bearer ${tools.key}` }, alwaysLoad: true }
+  await writeFile(secretFile, JSON.stringify({ mcpServers: { [SERVER]: server } }), { mode: 0o600 })
+}
+
+async function answer(turn: Turn) {
+  const { session, signal, tools } = turn
+  const program = await findClaude()
+  if (!program) throw missing()
+  used = program
+  await writeSecret(turn)
+  signal.throwIfAborted()
+
+  const args = [
+    '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', ...sealed(turn.search),
+    '--mcp-config', turn.secretFile, '--allowedTools', [...tools.names.map(toolName), ...(turn.search ? [SEARCH] : [])].join(','),
+    '--system-prompt', turn.instructions, '--model', turn.model ?? MODEL, ...(turn.effort ? ['--effort', turn.effort] : []),
+    ...(session ? ['--resume', session.id] : ['--session-id', randomUUID()]),
+  ]
+  const child = startProgram(program, args, { cwd: turn.folder, env: cleanEnvironment() })
+  const reader = new Reader(tools.names, turn.search)
+  const searches = new Map<string, (failed: boolean) => void>()
+  let stderr = ''
+  child.stderr.on('data', (piece: Buffer) => (stderr = (stderr + piece.toString()).slice(-4000)))
+  let failed: Error | undefined
+  child.once('error', (error) => (failed = error))
+  let quiet = false
+  const giveUp = () => {
+    quiet = true
+    void stopProgram(child)
+  }
+  let clock = setTimeout(giveUp, QUIET_MS)
+  const stop = () => void stopProgram(child)
+  signal.addEventListener('abort', stop, { once: true })
+  child.stdin.end(turn.question)
+
+  try {
+    for await (const line of linesOf(child.stdout)) {
+      clearTimeout(clock)
+      clock = setTimeout(giveUp, QUIET_MS)
+      if (signal.aborted) break
+      const message = parseJson(line)
+      if (!message) continue
+      const words = reader.read(message)
+      // It tells its tools first. Without that, nobody knows what it could do.
+      if ((words.length > 0 || reader.done) && !reader.session) throw new AiError('AI_NOT_SEALED', 'Claude Code did not say which tools it has.')
+      if (message.subtype === 'init' && reader.session) turn.onSession({ id: reader.session })
+      for (const said of words) {
+        if (typeof said === 'string') turn.onText(said)
+        else if ('words' in said) searches.set(said.search, turn.onSearch(said.words))
+        else searches.get(said.search)?.(said.failed)
+      }
+      if (reader.done) return
+    }
+  } finally {
+    clearTimeout(clock)
+    signal.removeEventListener('abort', stop)
+    // Without a reader, it could wait for one forever.
+    child.stdout.resume()
+    // After its answer it still saves the chat, and ends by itself. Everything else is stopped.
+    if (reader.done) await Promise.race([new Promise((resolve) => child.once('close', resolve)), new Promise((resolve) => setTimeout(resolve, 3000))])
+    await stopProgram(child)
+    await rm(turn.secretFile, { force: true })
+  }
+  signal.throwIfAborted()
+  if (quiet) throw new AiError('AI_QUIET', 'Claude Code did not say anything for three minutes.')
+  if ((failed as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') throw missing()
+  throw problemOf(failed?.message ?? stderr)
+}
+
+/** The program that answered. Without one, there is nothing to forget. */
+let used: string | undefined
+
+/** Claude Code has a command for this. An older version does not, and then keeps the chat like any other. */
+function forget(folder: string) {
+  if (!used) return
+  let place: string
+  try {
+    place = realpathSync(folder)
+  } catch {
+    // The folder is gone, and with it the name that Claude Code knows the chat by.
+    return
+  }
+  // On its own and started at once, because the helper may be stopping now. The folder may be gone before it reads the name.
+  spawn(used, ['purge', '--yes', place], { env: cleanEnvironment(), cwd: os.homedir(), stdio: 'ignore', detached: true, windowsHide: true })
+    .on('error', () => {})
+    .unref()
+}
+
+export const claude: Adapter = { status, answer, forget }
