@@ -31,7 +31,9 @@ export type PointRequest = {
   /** What the change to these objects would be with one more point. */
   changed?: { preview: (at: Point | null) => Edit | null; entities: Entity[] }
   /** The object that is being drawn, as it would be with one more point. */
-  drawn?: { preview: (at: Point | null) => Shape[]; color: string; ruler: boolean; boxed: boolean }
+  drawn?: { preview: (at: Point | null) => Shape[]; color: string; ruler: boolean }
+  /** The point is the opposite corner of a box. Ortho and polar tracking would make the box flat. */
+  boxed: boolean
   /** The point is anywhere inside a closed area. Nothing pulls it away, and the area shows when the pointer rests. */
   inside: boolean
   onPoint: (at: Point) => void
@@ -74,7 +76,7 @@ const same = (a: Point, b: Point) => a.x === b.x && a.y === b.y
  * so only this small part is drawn again when the pointer moves.
  */
 export function PointInput(props: Props) {
-  const { ref, from, typed, polarStep, gone, changed, drawn, inside, onPoint, sheet, view, hidden, units, dimStyles, place, dragging } = props
+  const { ref, from, typed, polarStep, gone, changed, drawn, boxed, inside, onPoint, sheet, view, hidden, units, dimStyles, place, dragging } = props
   const { aids, snap } = inside ? FREE : props
   const [hover, setHover] = useState<Hover | null>(null)
   const [remembered, setRemembered] = useState(NONE)
@@ -100,7 +102,7 @@ export function PointInput(props: Props) {
     if (found) return { at: found.at, snap: found, guides: [], jumps: true }
     const onGrid = aids.has('gridSnap')
     const free = onGrid ? toGrid(at, gridStep(worldPerPixel(sheet, view))) : at
-    const line = drawn?.boxed ? null : from
+    const line = boxed ? null : from
     const straight = aids.has('ortho') && line ? straighten(line, free) : null
     const guides = [
       ...(line && aids.has('polar') && !straight ? [polarGuide(line, at, polarStep)] : []),
@@ -162,7 +164,7 @@ export function PointInput(props: Props) {
             ) : (
               counted && (
                 <Tag x={pointer.x + 16} y={pointer.y - 34} look="plain">
-                  {drawn?.boxed && from ? sides(from, hover.at) : polar(counted, hover.at)}
+                  {boxed && from ? sides(from, hover.at) : polar(counted, hover.at)}
                 </Tag>
               )
             )}

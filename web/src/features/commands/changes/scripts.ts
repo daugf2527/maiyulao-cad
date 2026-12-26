@@ -125,7 +125,7 @@ function* askGap(question: Question): Asking<number | Vec> {
   const answer = yield { number: (value) => value !== 0, ...question, click: 'point' }
   if (answer.kind === 'number') return answer.value
   if (answer.kind !== 'point') throw wrongKind(answer)
-  return minus(yield* askPoint({ prompt: 'otherCorner', from: answer.at, shows: question.shows }), answer.at)
+  return minus(yield* askPoint({ prompt: 'otherCorner', from: answer.at, box: true, shows: question.shows }), answer.at)
 }
 
 function* offsetScript(_: Context, settings: Settings): Asking<Ending | null> {
