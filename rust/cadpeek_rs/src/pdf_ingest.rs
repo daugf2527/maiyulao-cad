@@ -50,7 +50,7 @@ use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfSca
 pub(crate) const DIMENSION_TAG: &[u8] = b"MaiyulaoDimensionV1";
 // sanitize_layer_name removes control characters. This internal key can
 // never alias a PDF layer, even during overprint removal or glyph merging.
-const DIMENSION_KEY: &str = "\0dimension";
+const DIMENSION_PREFIX: char = '\0';
 
 #[derive(Default)]
 pub(crate) struct PdfMaterialization {
@@ -450,15 +450,13 @@ impl<'b> PdfVectorCollector<'b> {
     }
 
     fn current_layer(&self) -> String {
+        let name = self.ocg_stack.iter().rev().find_map(Option::as_deref).unwrap_or("0");
         if self.dimension_depth.is_some() {
-            return DIMENSION_KEY.to_owned();
+            // Keep the original layer in all path and glyph deduplication keys.
+            format!("{DIMENSION_PREFIX}{name}")
+        } else {
+            name.to_owned()
         }
-        for entry in self.ocg_stack.iter().rev() {
-            if let Some(name) = entry {
-                return name.clone();
-            }
-        }
-        "0".to_string()
     }
 
     /// hayro's initial transform maps the rotated crop box to page space.
@@ -1378,12 +1376,14 @@ impl Device<'_> for PdfVectorCollector<'_> {
         }
         self.ocg_stack.push(layer_name);
         if self.separate_dimensions && tag == DIMENSION_TAG && properties.is_none() {
+            self.last_fill_glyph_run = None;
             self.dimension_depth.get_or_insert(self.ocg_stack.len());
         }
     }
 
     fn end_marked_content(&mut self) {
         if self.dimension_depth == Some(self.ocg_stack.len()) {
+            self.last_fill_glyph_run = None;
             self.dimension_depth = None;
         }
         self.unmatched_end |= self.ocg_stack.pop().is_none();
@@ -2241,8 +2241,12 @@ fn isolate_dimension_layer(page: &mut DecodedPdfPage) -> Result<Option<String>, 
     let layers = page.paths.iter().map(|p| &p.layer)
         .chain(page.texts.iter().map(|t| &t.layer))
         .chain(page.images.iter().map(|i| &i.layer));
-    let names: HashSet<_> = layers.map(|s| s.to_ascii_lowercase()).collect();
-    if !names.contains(DIMENSION_KEY) {
+    let mut marked = false;
+    let names: HashSet<_> = layers.map(|s| {
+        marked |= s.starts_with(DIMENSION_PREFIX);
+        s.trim_start_matches(DIMENSION_PREFIX).to_ascii_lowercase()
+    }).collect();
+    if !marked {
         return Ok(None);
     }
     let name = (0..=names.len())
@@ -2253,7 +2257,7 @@ fn isolate_dimension_layer(page: &mut DecodedPdfPage) -> Result<Option<String>, 
         .chain(page.texts.iter_mut().map(|t| &mut t.layer))
         .chain(page.images.iter_mut().map(|i| &mut i.layer))
     {
-        if layer == DIMENSION_KEY {
+        if layer.starts_with(DIMENSION_PREFIX) {
             layer.clone_from(&name);
         }
     }
@@ -2510,6 +2514,21 @@ mod tests {
         assert!(other.dimension_layer.is_none());
         assert_eq!(other.vector_entities, 1);
         assert!(load(&format!("/MaiyulaoDimensionV1 BMC {line}\n"), true).is_err());
+    }
+
+    #[test]
+    fn dimension_wrapper_preserves_coincident_strokes_on_distinct_source_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layers.pdf");
+        let run = "/MaiyulaoDimensionV1 BMC 10 10 m 50 10 l S EMC";
+        let stream = format!("{run} /OC /L1 BDC {run} EMC\n");
+        std::fs::write(&path, build_minimal_pdf(360., 180., 0, &stream, Some("pdf-dim-0"), false)).unwrap();
+        let split = load_single_pdf_page_for_export_with_mode(
+            &path, 1, PdfScaleMode::Paper, PdfCurveMode::Native,
+            PdfMaterialization { separate_dimensions: true, ..Default::default() },
+        ).unwrap();
+        assert_eq!(split.vector_entities, 2);
+        assert_eq!(split.dimension_layer.as_deref(), Some("PDF-DIM-1"));
     }
 
     #[test]

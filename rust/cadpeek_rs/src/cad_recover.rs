@@ -318,7 +318,10 @@ fn split_and_classify_run(
 /// Guards against merging parallel treads, two-segment doorway walls, or dashes crossing
 /// transverse T-junction walls.
 pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMergeReport {
-    let all_lines = collect_model_lines(doc);
+    // Imported dimension graphics share a nonplot layer after separation.
+    // They must neither supply dash fragments nor obstruct a real dash gap.
+    let mut all_lines = collect_model_lines(doc);
+    all_lines.retain(|s| doc.layers.get(&s.layer).is_none_or(|layer| layer.is_plottable));
     let mut report = DashedMergeReport::default();
     if all_lines.len() < MIN_DASHED_RUN_SEGMENTS {
         return report;
