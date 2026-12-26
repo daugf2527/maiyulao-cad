@@ -8,6 +8,9 @@ They are **not** part of the shipped `maiyulao-cad` release binary or Python whe
 | Script | Role | Used By |
 |---|---|---|
 | `ci_gate.py` | End-to-end refactor & regression gate runner | `.github/workflows/ci.yml` (`Python Eval & Refactor`) |
+| `four_dim_gate.py` | Unified 4-dimension referee gate (`draw`, `render`, `takeoff`, `pdf-dwg`) for PRs, Nightly 546-file corpus, and local commercial BricsCAD/ODA referees | `.github/workflows/ci.yml`, `nightly.yml`, `cad-check` |
+| `four_dim_pdf_exams.py` | Synthetic torture exams for 5 PDF<->DWG traps (`PDFSHX` `Tr 3`, Bezier circle compactness, dashes, NTS/multi-scale, nested clip/raster) | `four_dim_gate.py` |
+| `four_dim_metrics.py` | Sparse line-art similarity (Euclidean tolerance F1 + Chamfer + ink overdraw ratio), multi-engine PDF rasterization, tiered corpus sampler | `four_dim_gate.py` |
 | `takeoff_baseline.py` | Quantity takeoff benchmark harness (scale, area, symbols, PDF) | Takeoff roadmap & PR verification |
 | `make_takeoff_fixtures.py` | Synthetic zero-private-data takeoff fixture generator | `takeoff_baseline.py` |
 | `agent_task_eval.py` | Multi-step AI agent CAD task evaluation harness | Offline agent evals |
