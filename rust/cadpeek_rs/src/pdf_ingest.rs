@@ -47,7 +47,7 @@ use crate::pdf_curves::{
 };
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
 
-const PT_TO_MM: f64 = 25.4 / 72.0;
+pub(crate) const PT_TO_MM: f64 = 25.4 / 72.0;
 const UNITS_PER_EM_F64: f64 = 1000.0;
 const FLATTEN_TOL_PAPER_MM: f64 = 0.05;
 /// Physical paper-space stroke span (mm) characteristic of stroked CAD/SHX lettering.
@@ -71,6 +71,11 @@ pub(crate) enum PdfScaleMode {
     Paper,
     /// Apply an explicit caller-supplied scale multiplier (`$INSUNITS = 4`).
     Fixed(f64),
+}
+
+/// Keep exported scale hints inside the same range accepted by cad.importPdf.
+pub(crate) fn valid_import_scale(scale: f64) -> bool {
+    scale > 0.0 && scale <= 1_000_000.0
 }
 
 /// Result of decoding a single PDF page into a fresh `*Model_Space` `AC1027` `CadDocument`.

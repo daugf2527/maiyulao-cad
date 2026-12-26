@@ -33,7 +33,7 @@ fn parse_scale_mode(opts: Option<&Map<String, Value>>) -> Result<PdfScaleMode, S
         };
     }
     if let Some(n) = raw.as_f64() {
-        if n.is_finite() && n > 0.0 && n <= 1_000_000.0 {
+        if crate::pdf_ingest::valid_import_scale(n) {
             return Ok(PdfScaleMode::Fixed(n));
         }
     }

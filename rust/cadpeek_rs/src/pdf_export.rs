@@ -65,6 +65,10 @@ pub struct PdfPageInfo {
     pub label: String,
     pub width_pt: f32,
     pub height_pt: f32,
+    /// Model mm per paper mm from the export transform and declared $INSUNITS.
+    /// Pass as cad.importPdf's scale for this unchanged page. No survey calibration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_mm_per_paper_mm: Option<f64>,
     pub bbox: [f64; 4],
     pub visible_entities: usize,
     pub drawn_primitives: usize,
@@ -1623,6 +1627,7 @@ fn render_prepared_into_pdf_doc(
         label: label.to_string(),
         width_pt: vp.width_pt,
         height_pt: vp.height_pt,
+        model_mm_per_paper_mm: vp.model_mm_per_paper_mm(&prepared.raw_layout, doc.header.insertion_units),
         bbox: crate::round_bbox4_like_inspect([
             target_bbox.0,
             target_bbox.1,

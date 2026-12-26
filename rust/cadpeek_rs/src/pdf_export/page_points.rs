@@ -14,6 +14,16 @@ pub(super) enum PagePoints {
 }
 
 impl PdfViewport {
+    pub(super) fn model_mm_per_paper_mm(&self, layout: &str, insunits: i16) -> Option<f64> {
+        // Paper layouts can contain several viewports with unrelated scales.
+        if !layout.eq_ignore_ascii_case("Model") {
+            return None;
+        }
+        let mm = crate::text_decode::DrawingScaleContext::insunits_scale_to_mm(insunits)?;
+        let ratio = mm / (self.scale * crate::pdf_ingest::PT_TO_MM);
+        crate::pdf_ingest::valid_import_scale(ratio).then_some(ratio)
+    }
+
     /// krilla leaves out a stroke that has neither width nor height, so do not round to that.
     pub(super) fn stroke_points(&self, points: &[(f64, f64)]) -> PagePoints {
         let (flat_x, flat_y) = flat(points);
@@ -81,6 +91,15 @@ mod tests {
 
     fn page() -> PdfViewport {
         PdfViewport::from_bbox((0.0, 0.0, 420.0, 297.0), 0.0)
+    }
+
+    #[test]
+    fn model_scale_requires_known_units_and_an_importable_ratio() {
+        let vp = PdfViewport { scale: 72.0, ..page() };
+        assert_eq!(vp.model_mm_per_paper_mm("Model", 1), Some(1.0));
+        assert_eq!(vp.model_mm_per_paper_mm("Model", 0), None);
+        assert_eq!(vp.model_mm_per_paper_mm("Layout1", 4), None);
+        assert_eq!(vp.model_mm_per_paper_mm("Model", 17), None);
     }
 
     #[test]
