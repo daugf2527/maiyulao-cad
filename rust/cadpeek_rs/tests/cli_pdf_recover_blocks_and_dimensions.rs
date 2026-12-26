@@ -35,6 +35,46 @@ fn eval_js(workspace: &Path, code: &str) -> Value {
     serde_json::from_str(&stdout).expect("parse eval json")
 }
 
+fn strip_pdf_vp_key(path: &Path) {
+    let mut bytes = fs::read(path).expect("read pdf to strip /VP");
+    let mut replaced = 0usize;
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"/VP"
+            && bytes
+                .get(i + 3)
+                .is_some_and(|b| matches!(b, b' ' | b'[' | b'\n' | b'\r' | b'\t'))
+        {
+            bytes[i + 2] = b'X';
+            replaced += 1;
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    assert!(replaced > 0, "expected /VP key in {}", path.display());
+    fs::write(path, bytes).expect("write stripped pdf");
+}
+
+fn render_pdf_cli(dwg: &Path, pdf: &Path) {
+    let out = Command::new(bin())
+        .args([
+            "render",
+            &dwg.to_string_lossy(),
+            "-o",
+            &pdf.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .expect("run render cli");
+    assert!(
+        out.status.success(),
+        "render failed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_even_layerless() {
     let td = tempfile::tempdir().expect("tempdir");
@@ -94,14 +134,15 @@ fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_e
         .expect("create layerless_apt.dwg");
     assert!(cp2.status.success());
 
+    render_pdf_cli(&apt_dwg, &td.path().join("apartment_flat.pdf"));
+    render_pdf_cli(&layerless_dwg, &td.path().join("layerless_flat.pdf"));
+    strip_pdf_vp_key(&td.path().join("apartment_flat.pdf"));
+    strip_pdf_vp_key(&td.path().join("layerless_flat.pdf"));
+
     let res = eval_js(
         td.path(),
         r#"
-        // Export both to pure vector PDF (note: origin/main PDF has NO /VP and NO "1:100" text)
-        cad.render("apartment.dwg", "apartment_flat.pdf");
-        cad.render("layerless_apt.dwg", "layerless_flat.pdf");
-
-        // A) Layered flattened PDF -> DWG with `{ mode: "recover" }` and ZERO explicit scale!
+        // A) Third-party flattened PDF (/VP stripped) -> DWG with `{ mode: "recover" }` and ZERO explicit scale!
         const impLayered = cad.importPdf("apartment_flat.pdf", "recovered_layered.dwg", {
             mode: "recover"
         });
@@ -170,11 +211,14 @@ fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_e
     //    + hundreds of repeated blocks) recovers both native DIMENSIONs and repeated block INSERTs!
     let canteen_src = repo_root().join("tests/fixtures/public_dwgs/canteen.dwg");
     if canteen_src.is_file() {
-        fs::copy(&canteen_src, td.path().join("canteen.dwg")).expect("copy canteen.dwg");
+        let canteen_dwg = td.path().join("canteen.dwg");
+        let canteen_pdf = td.path().join("canteen_flat.pdf");
+        fs::copy(&canteen_src, &canteen_dwg).expect("copy canteen.dwg");
+        render_pdf_cli(&canteen_dwg, &canteen_pdf);
+        strip_pdf_vp_key(&canteen_pdf);
         let c_res = eval_js(
             td.path(),
             r#"
-            cad.render("canteen.dwg", "canteen_flat.pdf");
             return cad.importPdf("canteen_flat.pdf", "canteen_rec.dwg", { mode: "recover" });
             "#,
         )["result"]
@@ -239,10 +283,6 @@ fn negative_falsification_leaders_axis_bubbles_elevations_stairs_and_multiscale_
 
         d.save("traps_only.dwg");
         cad.render("traps_only.dwg", "traps_only.pdf");
-        const impTraps = cad.importPdf("traps_only.pdf", "traps_back.dwg", {
-            scale: "paper",
-            mode: "recover"
-        });
 
         // Trap 5: Bimodal multi-scale sheet (two 1:100 exploded dims + two 1:20 exploded dims)
         const ms = new cad.Drawing({ units: "mm" });
@@ -262,11 +302,26 @@ fn negative_falsification_leaders_axis_bubbles_elevations_stairs_and_multiscale_
         drawExplodedDim(80, 140, 80, "1200");
 
         ms.save("multiscale.dwg");
-        cad.render("multiscale.dwg", "multiscale.pdf");
+        return {};
+        "#,
+    );
+    let _ = res;
+    render_pdf_cli(
+        &td.path().join("multiscale.dwg"),
+        &td.path().join("multiscale.pdf"),
+    );
+    strip_pdf_vp_key(&td.path().join("multiscale.pdf"));
+
+    let res = eval_js(
+        td.path(),
+        r#"
+        const impTraps = cad.importPdf("traps_only.pdf", "traps_back.dwg", {
+            scale: "paper",
+            mode: "recover"
+        });
         const impMulti = cad.importPdf("multiscale.pdf", "multiscale_back.dwg", {
             mode: "recover"
         });
-
         return { impTraps, impMulti };
         "#,
     )["result"]
@@ -499,4 +554,138 @@ fn ai_handoff_closes_all_four_limits_via_edit_transaction_api() {
         res["remaining_lines"], 10,
         "expected 10 expanded lines (4 raw + 3 Door900 + 3 NorthArrow): {res}"
     );
+}
+
+#[test]
+fn all_14_public_corpus_dwgs_plus_apartment_roundtrip_via_pdf_cleanly() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let pub_dir = repo_root().join("tests/fixtures/public_dwgs");
+    let dst_pub = td.path().join("public_dwgs");
+    fs::create_dir_all(dst_pub.join("xref_office")).expect("mkdir xref_office");
+    for entry in [
+        "ACadSharp_geoloc.dwg",
+        "architectural_example-imperial.dwg",
+        "blocks_and_tables_-_metric.dwg",
+        "canteen.dwg",
+        "lineweights.dwg",
+        "map-of-uae.dwg",
+        "mechanical_example-imperial.dwg",
+        "plot_screening_and_fill_patterns.dwg",
+        "sample_AC1015.dwg",
+        "sample_AC1018.dwg",
+        "title_block-iso.dwg",
+        "xref_office/Landscaping_REV1.dwg",
+        "xref_office/new-office-layout-with-xref.dwg",
+        "xref_office/title-block.dwg",
+    ] {
+        fs::copy(pub_dir.join(entry), dst_pub.join(entry)).expect(entry);
+    }
+
+    let apt_dwg = td.path().join("apartment.dwg");
+    let cp = Command::new(bin())
+        .args([
+            "annotate",
+            "--create",
+            &repo_root().join("examples/apartment.json").to_string_lossy(),
+            "-o",
+            &apt_dwg.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .expect("create apartment.dwg");
+    assert!(cp.status.success());
+
+    let res = eval_js(
+        td.path(),
+        r#"
+        let emptyErr = null;
+        try {
+            cad.render("public_dwgs/ACadSharp_geoloc.dwg", "empty.pdf");
+        } catch (e) {
+            emptyErr = (e.code ? e.code + ": " : "") + String(e.message || e);
+        }
+
+        const items = [
+            { name: "apartment", src: "apartment.dwg", model: true },
+            { name: "architectural_example-imperial", src: "public_dwgs/architectural_example-imperial.dwg", model: true },
+            { name: "canteen", src: "public_dwgs/canteen.dwg", model: true },
+            { name: "map-of-uae", src: "public_dwgs/map-of-uae.dwg", model: true },
+            { name: "mechanical_example-imperial", src: "public_dwgs/mechanical_example-imperial.dwg", model: true },
+            { name: "sample_AC1015", src: "public_dwgs/sample_AC1015.dwg", model: true },
+            { name: "sample_AC1018", src: "public_dwgs/sample_AC1018.dwg", model: true },
+            { name: "title_block-iso", src: "public_dwgs/title_block-iso.dwg", model: true },
+            { name: "Landscaping_REV1", src: "public_dwgs/xref_office/Landscaping_REV1.dwg", model: true },
+            { name: "new-office-layout-with-xref", src: "public_dwgs/xref_office/new-office-layout-with-xref.dwg", model: true },
+            { name: "title-block", src: "public_dwgs/xref_office/title-block.dwg", model: true },
+            { name: "blocks_and_tables_-_metric", src: "public_dwgs/blocks_and_tables_-_metric.dwg", model: false },
+            { name: "lineweights", src: "public_dwgs/lineweights.dwg", model: false },
+            { name: "plot_screening_and_fill_patterns", src: "public_dwgs/plot_screening_and_fill_patterns.dwg", model: false },
+        ];
+
+        const rows = [];
+        for (const it of items) {
+            const pdf = it.name + ".pdf";
+            const out = it.name + "_rec.dwg";
+            cad.render(it.src, pdf);
+            const imp = cad.importPdf(pdf, out, { mode: "recover" });
+            const row = {
+                name: it.name,
+                model: it.model,
+                ok: imp.ok,
+                scale_source: imp.scale_source,
+                scale_ratio: imp.scale_ratio,
+                insertion_units: imp.insertion_units,
+                unsupported_shadings: imp.unsupported_shadings,
+                unsupported_patterns: imp.unsupported_patterns,
+                dims_rec: imp.recover_report ? imp.recover_report.dimensions_recovered : 0,
+                inserts_rec: imp.recover_report ? imp.recover_report.inserts_recovered : 0,
+                blocks_rec: imp.recover_report ? imp.recover_report.blocks_recovered : 0,
+            };
+            if (it.name === "title_block-iso") {
+                const srcM = cad.measure(it.src, { layout: "Model", unit: "mm" });
+                const rtM = cad.measure(out, { layout: "Model", unit: "mm" });
+                row.src_area_m2 = srcM.total_net_area_m2;
+                row.rt_area_m2 = rtM.total_net_area_m2;
+            }
+            rows.push(row);
+        }
+        return { emptyErr, rows };
+        "#,
+    )["result"]
+        .clone();
+
+    let empty_err = res["emptyErr"].as_str().unwrap_or("");
+    assert!(
+        empty_err.contains("EMPTY_DRAWING") || empty_err.contains("EmptyFile"),
+        "expected EMPTY_DRAWING for geoloc empty dwg, got: {empty_err}"
+    );
+    let rows = res["rows"].as_array().expect("rows array");
+    assert_eq!(rows.len(), 14);
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        assert_eq!(row["ok"], true, "{name}: {row}");
+        assert_eq!(row["unsupported_shadings"], 0, "unsupported shadings on {name}: {row}");
+        assert_eq!(row["unsupported_patterns"], 0, "unsupported patterns on {name}: {row}");
+        if row["model"].as_bool().unwrap() {
+            assert!(
+                row["scale_ratio"].as_f64().is_some(),
+                "expected auto-calibrated scale on model drawing {name}: {row}"
+            );
+            assert_eq!(row["insertion_units"], 4, "expected mm insunits on {name}: {row}");
+        }
+        if name == "title_block-iso" {
+            let src_a = row["src_area_m2"].as_f64().expect("src area");
+            let rt_a = row["rt_area_m2"].as_f64().expect("rt area");
+            let pct = ((rt_a / src_a) - 1.0).abs() * 100.0;
+            assert!(pct < 5.0, "title_block-iso area drift {pct:.2}% (src={src_a}, rt={rt_a})");
+        }
+        if name == "canteen" {
+            assert!(row["dims_rec"].as_u64().unwrap_or(0) >= 20, "canteen dims: {row}");
+            assert!(row["inserts_rec"].as_u64().unwrap_or(0) >= 500, "canteen inserts: {row}");
+        }
+        if name == "apartment" {
+            assert_eq!(row["dims_rec"], 6, "apartment dims: {row}");
+            assert_eq!(row["inserts_rec"], 13, "apartment inserts: {row}");
+        }
+    }
 }

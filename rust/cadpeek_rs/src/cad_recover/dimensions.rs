@@ -218,6 +218,30 @@ struct RawTickBar {
 }
 
 fn extract_filled_tick_bar(e: &EntityType) -> Option<RawTickBar> {
+    if let EntityType::LwPolyline(lp) = e {
+        if lp.is_closed || lp.constant_width <= 0.0 || lp.vertices.len() != 2 {
+            return None;
+        }
+        let a = [lp.vertices[0].location.x, lp.vertices[0].location.y];
+        let b = [lp.vertices[1].location.x, lp.vertices[1].location.y];
+        let long_len = dist2d(a, b);
+        let short_w = lp.constant_width;
+        if !long_len.is_finite()
+            || !short_w.is_finite()
+            || long_len <= 1e-5
+            || !(0.02..=0.45).contains(&(short_w / long_len))
+        {
+            return None;
+        }
+        return Some(RawTickBar {
+            handle: lp.common.handle,
+            mid: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+            len: long_len,
+            theta: (b[1] - a[1]).atan2(b[0] - a[0]).rem_euclid(PI),
+            layer: lp.common.layer.clone(),
+            color: lp.common.color,
+        });
+    }
     let (pts, handle) = match e {
         EntityType::Hatch(h) => {
             if !h.is_solid || h.gradient_color.enabled || h.paths.len() != 1 {
@@ -1513,10 +1537,6 @@ pub(crate) fn recover_exploded_dimensions(doc: &mut CadDocument) -> DimensionRec
         }
     }
 
-    for h in doomed {
-        if doc.remove_entity(h).is_some() {
-            report.primitives_removed += 1;
-        }
-    }
+    report.primitives_removed = doc.remove_entities(doomed).len();
     report
 }

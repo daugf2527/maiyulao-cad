@@ -36,6 +36,7 @@ const GLYPH_STROKE_MIN_PAPER_MM: f64 = 0.05;
 const GLYPH_STROKE_MAX_PAPER_MM: f64 = 8.0;
 const MIN_ROI_STROKES: usize = 12;
 const MAX_STROKED_TEXT_ROIS: usize = 64;
+const MAX_INLINE_ROI_HANDLES: usize = 512;
 
 /// Summary returned by [`merge_collinear_dashed_lines`].
 #[derive(Debug, Clone, Default, Serialize)]
@@ -63,6 +64,7 @@ pub(crate) struct PdfRecoverReport {
     pub inserts_recovered: usize,
     pub block_primitives_replaced: usize,
     pub recovered_blocks: Vec<blockify::RecoveredBlockSummary>,
+    pub recovered_blocks_truncated: bool,
     pub singleton_symbols: Vec<blockify::SingletonSymbolRoi>,
     pub clipped_border_rois: Vec<ClippedBorderRoi>,
 }
@@ -88,6 +90,7 @@ pub(crate) fn run_full_pdf_recovery(doc: &mut CadDocument) -> PdfRecoverReport {
         inserts_recovered: blk_rep.inserts_recovered,
         block_primitives_replaced: blk_rep.primitives_replaced,
         recovered_blocks: blk_rep.recovered_blocks,
+        recovered_blocks_truncated: blk_rep.recovered_blocks_truncated,
         singleton_symbols: blk_rep.singleton_symbols,
         clipped_border_rois,
     }
@@ -97,7 +100,9 @@ pub(crate) fn run_full_pdf_recovery(doc: &mut CadDocument) -> PdfRecoverReport {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ClippedBorderRoi {
     pub edge: String,
+    pub total_handles: usize,
     pub handles: Vec<String>,
+    pub handles_truncated: bool,
     pub bbox: [f64; 4],
     pub crop_bbox: [f64; 4],
 }
@@ -109,6 +114,7 @@ pub(crate) struct StrokedTextRoi {
     pub crop_bbox: [f64; 4],
     pub stroke_count: usize,
     pub handles: Vec<String>,
+    pub handles_truncated: bool,
     pub estimated_height: f64,
     pub layer: String,
 }
@@ -501,14 +507,9 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
     let perp_tol = (1e-3_f64).max(median_sorted(&mut lens) * 0.01);
     let merges = collect_pending_merges(&all_lines, &tree, perp_tol);
 
+    let mut doomed: Vec<Handle> = Vec::new();
     for m in merges {
         ensure_linetype(doc, m.ltype);
-        let mut removed = 0usize;
-        for h in m.handles {
-            if doc.remove_entity(h).is_some() {
-                removed += 1;
-            }
-        }
         let mut line = CadLine::from_points(
             Vector3::new(m.p0[0], m.p0[1], 0.0),
             Vector3::new(m.p1[0], m.p1[1], 0.0),
@@ -518,8 +519,8 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
         line.common.line_weight = m.line_weight;
         line.common.linetype = m.ltype.to_owned();
         if doc.add_entity(EntityType::Line(line)).is_ok() {
+            doomed.extend(m.handles);
             report.groups_merged += 1;
-            report.segments_removed += removed;
             report.lines_created += 1;
             if m.ltype == "CENTER" {
                 report.center_count += 1;
@@ -528,6 +529,7 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
             }
         }
     }
+    report.segments_removed = doc.remove_entities(doomed).len();
     report
 }
 
@@ -633,10 +635,17 @@ fn check_edge_clip(
     if hits.len() < 3 {
         return None;
     }
+    let total_handles = hits.len();
+    let handles_truncated = total_handles > MAX_INLINE_ROI_HANDLES;
+    if handles_truncated {
+        hits.clear();
+    }
     let pad = 0.04 * diag;
     Some(ClippedBorderRoi {
         edge: edge.to_owned(),
+        total_handles,
         handles: hits,
+        handles_truncated,
         bbox: b,
         crop_bbox: [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad],
     })
@@ -776,11 +785,17 @@ pub(crate) fn cluster_stroked_text_rois(
                 .unwrap_or_else(|| "0".to_owned());
             let estimated_height = (bbox[3] - bbox[1]).max(1e-3);
             let pad = (0.6 * estimated_height).max(1.0 * s);
+            let stroke_count = handles.len();
+            let handles_truncated = stroke_count > MAX_INLINE_ROI_HANDLES;
+            if handles_truncated {
+                handles.clear();
+            }
             StrokedTextRoi {
                 bbox,
                 crop_bbox: [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad],
-                stroke_count: handles.len(),
+                stroke_count,
                 handles,
+                handles_truncated,
                 estimated_height,
                 layer,
             }

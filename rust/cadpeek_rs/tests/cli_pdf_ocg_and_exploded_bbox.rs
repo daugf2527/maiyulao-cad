@@ -66,7 +66,7 @@ fn pdf_roundtrip_clips_offpage_rays_and_preserves_exploded_hatch_sheet_bbox() {
         "--workspace",
         tmp.path().to_str().unwrap(),
         "--code",
-        r#"return cad.importPdf("s15.pdf", "s15_back.dwg")"#,
+        r#"return cad.importPdf("s15.pdf", "s15_back.dwg", { scale: "paper" })"#,
         "--json",
     ]);
     assert_eq!(imp_res["ok"], serde_json::json!(true));

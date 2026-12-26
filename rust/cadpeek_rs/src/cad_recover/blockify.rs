@@ -30,6 +30,7 @@ use super::angle_diff_pi;
 const MIN_SUBGRAPH_PRIMS: usize = 2;
 const MAX_SUBGRAPH_PRIMS: usize = 48;
 const MAX_ANCHOR_SHEET_FRAC: f64 = 0.24;
+const MAX_INLINE_BLOCK_SUMMARIES: usize = 64;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct RecoveredBlockSummary {
@@ -58,6 +59,7 @@ pub(crate) struct BlockifyReport {
     pub inserts_recovered: usize,
     pub primitives_replaced: usize,
     pub recovered_blocks: Vec<RecoveredBlockSummary>,
+    pub recovered_blocks_truncated: bool,
     pub singleton_symbols: Vec<SingletonSymbolRoi>,
 }
 
@@ -80,6 +82,7 @@ struct Prim2D {
     length: f64,
     samples: Vec<[f64; 2]>,
     line_theta: Option<f64>,
+    arc_center_radius: Option<([f64; 2], f64)>,
     is_anchor: bool,
     is_curved_arc: bool,
 }
@@ -164,6 +167,7 @@ fn sample_lwpolyline_2d(lp: &acadrust::entities::LwPolyline) -> Option<Prim2D> {
         length: len,
         samples,
         line_theta: None,
+        arc_center_radius: None,
         is_anchor: lp.is_closed || is_curved_open,
         is_curved_arc: is_curved_open,
     })
@@ -202,6 +206,7 @@ fn sample_entity_2d(e: &EntityType) -> Option<Prim2D> {
                 length: len,
                 samples: vec![p0, mid, p1],
                 line_theta: Some(theta),
+                arc_center_radius: None,
                 is_anchor: false,
                 is_curved_arc: false,
             })
@@ -223,6 +228,7 @@ fn sample_entity_2d(e: &EntityType) -> Option<Prim2D> {
                 length: TAU * r,
                 samples,
                 line_theta: None,
+                arc_center_radius: None,
                 is_anchor: true,
                 is_curved_arc: false,
             })
@@ -245,6 +251,7 @@ fn sample_entity_2d(e: &EntityType) -> Option<Prim2D> {
                 length: r * eff_sweep,
                 samples,
                 line_theta: None,
+                arc_center_radius: Some(([a.center.x, a.center.y], r)),
                 is_anchor: true,
                 is_curved_arc: true,
             })
@@ -271,6 +278,7 @@ fn sample_entity_2d(e: &EntityType) -> Option<Prim2D> {
                 length: PI * (a_len + b_len),
                 samples,
                 line_theta: None,
+                arc_center_radius: None,
                 is_anchor: true,
                 is_curved_arc: false,
             })
@@ -391,7 +399,81 @@ fn passes_structural_gates(
             }
         }
     }
+    if idxs.len() == 2 && !passes_pair_boundary_gate(idxs, prims, tree, eps) {
+        return false;
+    }
     true
+}
+
+/// Gate G2c: Prevent 2-primitive boundary corners/fillets attached to external host contours
+/// from splitting closed host polygons into `PDF_BLK_{n}`. Isolated pairs, radial door swings,
+/// and strictly enclosed container marks remain eligible.
+fn passes_pair_boundary_gate(
+    idxs: &[usize],
+    prims: &[Prim2D],
+    tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    eps: f64,
+) -> bool {
+    let [i0, i1] = idxs else {
+        return true;
+    };
+    let (a, b) = (&prims[*i0], &prims[*i1]);
+    let pad = 3.0 * eps;
+    let env = AABB::from_corners(
+        [a.bbox[0].min(b.bbox[0]) - pad, a.bbox[1].min(b.bbox[1]) - pad],
+        [a.bbox[2].max(b.bbox[2]) + pad, a.bbox[3].max(b.bbox[3]) + pad],
+    );
+    let touches_external = tree.locate_in_envelope_intersecting(env).any(|it| {
+        let k = it.data;
+        k != *i0
+            && k != *i1
+            && (prim_touches_or_encloses(a, &prims[k], eps)
+                || prim_touches_or_encloses(b, &prims[k], eps))
+    });
+    if !touches_external {
+        return true;
+    }
+    if (matches!(a.kind, PrimKind::ClosedPoly | PrimKind::Circle) && bbox_contains(a.bbox, b.bbox, eps))
+        || (matches!(b.kind, PrimKind::ClosedPoly | PrimKind::Circle)
+            && bbox_contains(b.bbox, a.bbox, eps))
+    {
+        return true;
+    }
+    let (arc_p, line_p) = match (a.is_curved_arc, b.kind, b.is_curved_arc, a.kind) {
+        (true, PrimKind::Line, _, _) => (a, b),
+        (_, _, true, PrimKind::Line) => (b, a),
+        _ => return false,
+    };
+    let (Some(&l0), Some(&l1)) = (line_p.samples.first(), line_p.samples.last()) else {
+        return false;
+    };
+    if let Some((center, radius)) = arc_p.arc_center_radius {
+        let tol = (3.5 * eps).max(0.08 * radius);
+        let at_center = (l0[0] - center[0]).hypot(l0[1] - center[1]) <= tol
+            || (l1[0] - center[0]).hypot(l1[1] - center[1]) <= tol;
+        return at_center && (line_p.length - radius).abs() <= 0.25 * radius;
+    }
+    if arc_p.samples.len() >= 5 {
+        let p_a = arc_p.samples[0];
+        let p_b = arc_p.samples[arc_p.samples.len() - 1];
+        let touch_tol = (3.5 * eps).max(0.08 * line_p.length);
+        let hinge = if (l0[0] - p_a[0]).hypot(l0[1] - p_a[1]) <= touch_tol
+            || (l0[0] - p_b[0]).hypot(l0[1] - p_b[1]) <= touch_tol
+        {
+            l1
+        } else if (l1[0] - p_a[0]).hypot(l1[1] - p_a[1]) <= touch_tol
+            || (l1[0] - p_b[0]).hypot(l1[1] - p_b[1]) <= touch_tol
+        {
+            l0
+        } else {
+            return false;
+        };
+        let da = (hinge[0] - p_a[0]).hypot(hinge[1] - p_a[1]);
+        let db = (hinge[0] - p_b[0]).hypot(hinge[1] - p_b[1]);
+        return (da - line_p.length).abs() <= 0.15 * line_p.length
+            && (db - line_p.length).abs() <= 0.15 * line_p.length;
+    }
+    false
 }
 
 fn build_subgraph_cand(idxs: Vec<usize>, prims: &[Prim2D]) -> SubgraphCand {
@@ -779,13 +861,16 @@ fn cluster_bucket_subgraphs(
     eps: f64,
     out: &mut Vec<AcceptedCluster>,
 ) {
-    let mut assigned = vec![false; indices.len()];
-    for a_pos in 0..indices.len() {
+    let mut sorted = indices.to_vec();
+    sorted.sort_by(|&a, &b| cands[a].total_len.total_cmp(&cands[b].total_len));
+    let mut assigned = vec![false; sorted.len()];
+    for a_pos in 0..sorted.len() {
         if assigned[a_pos] {
             continue;
         }
-        let tmpl_ci = indices[a_pos];
+        let tmpl_ci = sorted[a_pos];
         let m = cands[tmpl_ci].prim_idxs.len();
+        let max_len_diff = (0.012 * cands[tmpl_ci].diag).max(3.0 * eps) * (m as f64) * 2.0;
         let mut insts = vec![(
             tmpl_ci,
             Pose2D {
@@ -796,11 +881,14 @@ fn cluster_bucket_subgraphs(
         let mut used_in_cluster: HashSet<Handle> =
             cands[tmpl_ci].handles.iter().copied().collect();
 
-        for b_pos in (a_pos + 1)..indices.len() {
+        for b_pos in (a_pos + 1)..sorted.len() {
+            let other_ci = sorted[b_pos];
+            if cands[other_ci].total_len - cands[tmpl_ci].total_len > max_len_diff {
+                break;
+            }
             if assigned[b_pos] {
                 continue;
             }
-            let other_ci = indices[b_pos];
             if cands[other_ci]
                 .handles
                 .iter()
@@ -833,6 +921,7 @@ struct MaterializeCtx<'a> {
     prims: &'a [Prim2D],
     eps: f64,
     claimed: &'a mut HashSet<Handle>,
+    doomed: &'a mut Vec<Handle>,
     next_blk_num: &'a mut usize,
     report: &'a mut BlockifyReport,
 }
@@ -934,9 +1023,7 @@ fn materialize_accepted_cluster(
         }
         for &h in &inst_cand.handles {
             ctx.claimed.insert(h);
-            if doc.remove_entity(h).is_some() {
-                ctx.report.primitives_replaced += 1;
-            }
+            ctx.doomed.push(h);
         }
     }
     ctx.report.recovered_blocks.push(RecoveredBlockSummary {
@@ -1063,17 +1150,29 @@ pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument) -> BlockifyReport {
         }
         raw_clusters.sort_by(|a, b| b.score.total_cmp(&a.score));
         let mut next_blk_num = 1usize;
+        let mut doomed: Vec<Handle> = Vec::new();
         let mut mctx = MaterializeCtx {
             cands: &cands,
             prims: &prims,
             eps,
             claimed: &mut claimed,
+            doomed: &mut doomed,
             next_blk_num: &mut next_blk_num,
             report: &mut report,
         };
         for cl in raw_clusters {
             materialize_accepted_cluster(doc, cl, &mut mctx);
         }
+        report.primitives_replaced = doc.remove_entities(doomed).len();
+    }
+    report.recovered_blocks.sort_by(|a, b| {
+        b.insert_count
+            .cmp(&a.insert_count)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    if report.recovered_blocks.len() > MAX_INLINE_BLOCK_SUMMARIES {
+        report.recovered_blocks_truncated = true;
+        report.recovered_blocks.truncate(MAX_INLINE_BLOCK_SUMMARIES);
     }
     report.singleton_symbols =
         collect_singleton_symbols(&cands, &prims, &claimed, sheet_diag, eps);

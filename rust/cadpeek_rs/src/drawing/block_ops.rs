@@ -341,10 +341,10 @@ fn apply_blockify(
         translate_entity_local(&mut local, offset);
         doc.add_entity(local)
             .map_err(|e| CadError::invalid_args(e.to_string()))?;
-        doc.remove_entity(h);
         batch.deleted.insert(h);
         batch.modified.insert(h);
     }
+    doc.remove_entities(resolved.iter().copied());
 
     let mut ins = Insert::new(req.name.clone(), Vector3::new(ox, oy, 0.0));
     ins.common.owner_handle = space;

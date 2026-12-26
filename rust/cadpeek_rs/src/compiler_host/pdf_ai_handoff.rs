@@ -81,7 +81,9 @@ fn push_clipped_and_scale_tasks(
                 "limit": "L2_clipped_or_parametric",
                 "kind": "complete_clipped_geometry",
                 "edge": roi.edge,
+                "total_handles": roi.total_handles,
                 "handles": roi.handles,
+                "handles_truncated": roi.handles_truncated,
                 "bbox": roi.bbox,
                 "crop_bbox": roi.crop_bbox,
                 "render_call": {
@@ -110,12 +112,21 @@ fn push_stroked_text_tasks(
 ) {
     for (idx, roi) in rois.iter().enumerate() {
         let insert_at = [roi.bbox[0], roi.bbox[1]];
+        let writeback_call = if roi.handles_truncated {
+            "Region exceeds 512 strokes; inspect crop_bbox with VLM and batch-query handles via doc.rawEntities({ bbox: task.bbox })".to_owned()
+        } else {
+            format!(
+                "tx.replaceStrokesWithText(task.handles, {:.3}, {:.3}, \"<OCR_TEXT>\", {{ height: {:.3}, layer: {:?} }})",
+                insert_at[0], insert_at[1], roi.estimated_height, roi.layer
+            )
+        };
         tasks.push(json!({
             "id": format!("ocr_stroked_text:{}", idx + 1),
             "limit": "L3_stroked_text_ocr",
             "kind": "ocr_stroked_text",
             "stroke_count": roi.stroke_count,
             "handles": roi.handles,
+            "handles_truncated": roi.handles_truncated,
             "layer": roi.layer,
             "estimated_height": roi.estimated_height,
             "insert_at": insert_at,
@@ -125,10 +136,7 @@ fn push_stroked_text_tasks(
                 "path": out_path,
                 "opts": { "bbox": roi.crop_bbox, "max_px": 800 }
             },
-            "writeback_call": format!(
-                "tx.replaceStrokesWithText(task.handles, {:.3}, {:.3}, \"<OCR_TEXT>\", {{ height: {:.3}, layer: {:?} }})",
-                insert_at[0], insert_at[1], roi.estimated_height, roi.layer
-            ),
+            "writeback_call": writeback_call,
         }));
     }
 }
