@@ -135,9 +135,7 @@ fn table(doc: &mut CadDocument, block: Handle) -> Result<Handle, String> {
     let dictionary = doc.extension_dictionary_handle(block);
     let linked = match dictionary.map(|h| doc.objects.get(&h)) {
         None => None,
-        Some(Some(ObjectType::Dictionary(d))) => {
-            d.entries.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).map(|(_, h)| *h)
-        }
+        Some(Some(ObjectType::Dictionary(d))) => d.get(key),
         Some(_) => return Err("unreadable extension dictionary of Model".into()),
     };
     let used = SortOrderIndex::build(doc).get(block).map(|t| t.handle);
