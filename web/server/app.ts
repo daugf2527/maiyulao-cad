@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { CliError } from './cli/run.ts'
 import { localOnly } from './guard.ts'
+import { assistantRoutes } from './routes/assistant.ts'
 import { documentRoutes } from './routes/documents.ts'
 import { editingRoutes } from './routes/editing.ts'
 import { fileRoutes } from './routes/files.ts'
@@ -24,6 +25,7 @@ app.onError((error, c) => {
   return c.json({ code: 'SERVER_ERROR', message: 'Something went wrong in the local helper.' }, 500)
 })
 
+app.route('/', assistantRoutes)
 app.route('/', documentRoutes)
 app.route('/', editingRoutes)
 app.route('/', fileRoutes)
