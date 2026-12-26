@@ -34,9 +34,9 @@ export function useTyping<T extends Box>({ earlier, onFinish, onRefused, ...kind
     const { target } = event
     const button = target instanceof Element ? target.closest('button') : null
     const beside = target !== boxRef.current && !button && target instanceof Node && boxRef.current?.parentElement?.contains(target) === true
-    // The second half of a double click on the last point belongs to that point.
+    // The second half of a double click on the last point belongs to that point. A finger may still move the drawing with it.
     if (beside && event.button === 0 && text === '' && performance.now() - opened.current < DOUBLE_CLICK_MS) {
-      event.stopPropagation()
+      if (event.pointerType !== 'touch') event.stopPropagation()
       return
     }
     pressed.current = true

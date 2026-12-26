@@ -39,8 +39,8 @@ function insert(text: string, at = box().value.length) {
   box().setSelectionRange(at + text.length, at + text.length)
   act(() => void box().dispatchEvent(new page.window.Event('input', { bubbles: true })))
 }
-function send(target: string, type: string) {
-  const event = new page.window.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 })
+function send(target: string, type: string, { button = 0, pointerType = 'mouse' } = {}) {
+  const event = Object.assign(new page.window.MouseEvent(type, { bubbles: true, cancelable: true, button }), { pointerType })
   act(() => void find(target).dispatchEvent(event))
   return event
 }
@@ -77,6 +77,22 @@ test('a double click that opened the box does not close it again', (t) => {
   t.mock.method(performance, 'now', () => late)
   send('#drawing', 'pointerdown')
   assert.deepEqual(finished, [''])
+})
+
+test('right after the box opened, a finger still moves the drawing, and other buttons still work', () => {
+  send('#drawing', 'pointerdown', { pointerType: 'touch' })
+  assert.deepEqual([finished, pressed], [[], 1])
+  assert.equal(send('#drawing', 'mousedown').defaultPrevented, true)
+  send('#drawing', 'pointerdown', { button: 2 })
+  assert.deepEqual([finished, pressed], [[], 2])
+  send('#line', 'pointerdown')
+  assert.deepEqual(finished, [''])
+})
+
+test('a finger beside the box does not end the text before it is up', () => {
+  insert('kept')
+  send('#drawing', 'pointerdown', { pointerType: 'touch' })
+  assert.deepEqual([finished, pressed], [[], 1])
 })
 
 test('a click beside the box keeps the text and does nothing else', () => {
