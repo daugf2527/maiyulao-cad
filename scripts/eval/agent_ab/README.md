@@ -1,68 +1,40 @@
-# exp/agent-compiler · Agent A/B 评测（阶段 0）
+# CAD Agent 任务评测
 
-本目录只放评测用的东西，不进发布包。它要回答的问题只有一个：
+以[四类任务的职责与验收标准](../../../docs/agent_requirements.md)为准。内核计算、接口传递和 AI 完成任务分开验收。这里的 L4 跑分只覆盖题库中有明确判分器的部分。报告要注明版本、构建类型、语料、后端、模型、预算和重复次数。独立盲测、带上下文的现场试验和脚本回放分开列出。
 
-> **让 AI 写 JS 代码调用 `cad` 接口，是否比现在调用 MCP 工具，在真实 2D 任务上更准、更省？**
+## 现有入口
 
-在这个问题有数据之前，不在二进制里内嵌任何 JS-VM（见 #244）。
+内嵌 JS 已可用。在线默认走 `--arm compiler`，由 `claude-cli` 或 `pi-cli` 调用 `cad_eval`。接口优先读取二进制的 `eval --dts`。`code_js` 是 Node 对照组。`mcp_core` 仅支持历史录制回放。当前回放不能重建编译器会话和改图产物。
 
-## 三层对比
-
-| 层 | 比什么 | 工具 | 通过条件 |
-| :--- | :--- | :--- | :--- |
-| 1. 不能退步 | 新分支（feature 关闭）对比 v11.6.0 的只读命令输出 | `json_parity.py`（严格逐键）+ `scripts/golden_parity_gate.py`（渲染 SSIM） | `json_parity` 全部 SAME |
-| 2. Agent A/B | 同一批任务：`mcp_core` 臂 vs `code_js` 臂 | `scripts/eval/agent_task_eval.py --arm ...` | 见下方「预先登记的判定规则」 |
-| 3. 资源 | 二进制体积、单次延迟、峰值内存 | `json_parity.py` 报告里的 `*_sec` / `*_rss_mb` | 只在阶段 2 才有意义 |
-
-### 为什么第 1 层不能只用 golden_parity_gate
-`golden_parity_gate.py` 只比实体/文字/标注计数和渲染 SSIM≥0.99。拿 v11.2.1 对 v11.6.0 基线去 verify，**同样 2/2 通过**，它证明不了“行为没变”。
-`json_parity.py` 逐键比较规范化后的 JSON，只剔除计时和构建身份字段：
-- 正对照：v11.6.0 vs v11.6.0 → 15/15 SAME（同时说明输出是确定的）
-- 负对照：v11.2.1 vs v11.6.0 → 15/15 DIFF
-
-## 基线（老程序）
+在仓库根目录运行以下离线检查。将 `CAD_BIN` 指向待测二进制，Python 环境需要 ezdxf 和 pytest。
 
 ```bash
-OLD=$(scripts/eval/agent_ab/fetch_baseline.sh)       # 下载 v11.6.0 并校验 SHA256SUMS + baseline.lock.json
-NEW=<GitHub Actions 产出的新分支二进制>
-python3 scripts/eval/agent_ab/json_parity.py --old "$OLD" --new "$NEW" --report .oracle_eval/parity/report.json
+PYTHONPATH=scripts/eval python3 -m pytest -q tests/test_agent_task_eval.py tests/test_eval_agent_tasks.py tests/test_agent_ab_tasks.py
+python3 scripts/eval/agent_ab/validate_tasks.py --cli "$CAD_BIN"
+python3 scripts/eval/agent_task_eval.py --backend replay --arm mcp_core \
+  --replay-dir tests/fixtures/agent_task_replay --task-ids L4-DEV-001,L4-DEV-002,L4-DEV-003 --repeats 2
 ```
 
-本机不编译；新分支的二进制从 CI artifact 下载（见仓库 AGENTS.md §3）。
-
-## Agent A/B
+回放数据为手工构造，只用于验证评测程序。在线运行会消耗模型额度，需手动触发。下例使用已配置的 Claude CLI、环境凭证和模型名。每轮从独立目录开始。对照实验固定二进制、模型、预算和任务集。
 
 ```bash
-COMMON="--cli $OLD --repeats 3 --max-tokens-per-run 2000000"
-# Claude（claude 命令行；--bare 需要环境里有 ANTHROPIC_API_KEY 或 ANTHROPIC_AUTH_TOKEN）
-python3 scripts/eval/agent_task_eval.py --backend claude-cli --model <m> --bare $COMMON                 # A 臂：MCP
-python3 scripts/eval/agent_task_eval.py --backend claude-cli --model <m> --bare $COMMON --arm code_js  # B 臂：JS
-# DeepSeek 等 OpenAI 兼容模型（pi 命令行；每次运行用一次性 agent 目录，不加载用户扩展/技能/上下文文件）
-python3 scripts/eval/agent_task_eval.py --backend pi-cli --model jet-hub/buddy/deepseek-v4.1-flash $COMMON
-python3 scripts/eval/agent_task_eval.py --backend pi-cli --model jet-hub/buddy/deepseek-v4.1-flash $COMMON --arm code_js
-# 新增 11 题：加 --tasks tests/fixtures/eval_agent_ab_tasks.jsonl
+python3 scripts/eval/agent_task_eval.py --backend claude-cli --arm compiler --bare \
+  --model "$MODEL" --cli "$CAD_BIN" --task-ids L4-DEV-023,L4-DEV-024,L4-DEV-025,L4-DEV-026 --repeats 3
 ```
 
-- pi 后端无法把 bash 限制为只能跑 `node`，绕过行为由 `bypass_calls` 检测并判失败；也没有预算参数，网关通常不报价格（`cost_usd` 为空）。
+## 怎么读结果
 
-- `cad.mjs` 是 CLI 的薄封装，`cad.d.ts` 是 AI 看到的全部接口说明。它们同时是未来内嵌 `require("cad")` 的契约草案：如果真要内嵌，必须实现同样的函数和语义，A/B 结果才可比。
-- 两个臂用同一个二进制、同一批任务、同一个判分器（ezdxf 真值）。B 臂多做的只有一件事：在脚本里过滤数据。
-- 在线跑会花 API 费用，不属于 CI，只能人工触发。
+- 默认题库 `tests/fixtures/eval_agent_tasks.jsonl` 共 30 题。T7 四道改图题先固定原文件摘要，再用 ezdxf 按指定替换构造预期。检查单位、模型空间、布局和块内的图元标签、所属块及重复次数。检查范围不含完整的表、字典和视觉等价性。重新编码也可能触发差异，需保留样本复核。
+- T7 的 `runs.jsonl` 分开记 `drawing_ok` 和 `answer_ok`，两项都对且满足运行约束才算成功。旧版只比文字集合，旧分数不能直接横比。其余题按各自的答案或产物规则判分。
+- `summary.json` 中 `accuracy_mean` 是各题平均正确率的均值。`pass_power_k` 是每题恰好运行 k 次且次次成功的题目占比，k 等于 `repeats`。出现缺次或重复序号时返回 null。失败与超预算不移出分母，基础设施错误另计 `infra_error_runs`。只跑一次无法说明稳定性。
+- 通过 `--tasks tests/fixtures/eval_agent_ab_tasks.jsonl` 选择另外 11 题，涵盖新建、受保护几何、审图与多步改图。`validate_tasks.py` 用正确和错误样本检查判分器。另有 5 道草案留在 `gap_tasks.draft.jsonl`，不进入正式统计。
+- 四态执行结果、是否应当拒绝、首轮纠正和歧义澄清仍需专项记录。当前 L4 汇总不能替代这些检查，也不能代表跨行业盲测。
 
-## 任务库
+## 历史实验
 
-- 已有 30 题：`tests/fixtures/eval_agent_tasks.jsonl`（T1–T8：元数据、标注、空间查询、标题栏、算量、审图、改图、套图一致性），都有 ezdxf 真值。
-- 新增 11 题：`tests/fixtures/eval_agent_ab_tasks.jsonl`，补现有题库测不到、而 #244 声称收益最大的场景：
-  - 参数化新建（C01–C04：法兰、柱网、双线墙房间、轴网+标注）
-  - 改参数后受保护几何不变（Z01–Z03，即 L2-Z）
-  - 几何废图审查（A01–A03：未闭合房间、重复线、假尺寸；图纸由 `gen_fixtures.py` 确定性生成）
-  - 多步改图（M02）
-  - 真值全部来自构造（题面写死了每个数），判分器 `dxf_checks.py` 用 ezdxf 读 AI 的输出图，不用本项目 CLI 自证。
-  - 运行：`agent_task_eval.py --tasks tests/fixtures/eval_agent_ab_tasks.jsonl ...`
-- **判分器对照**：`validate_tasks.py` 给每道题造一份正确答案和一份错误答案，正确的必须通过、错误的必须被拒。v11.6.0 上 11/11 正常。
-- 仍是草案的 5 题：`gap_tasks.draft.jsonl`（大图 L01–L04 需要不依赖本项目的独立真值；M01 需要房间面积真值），runner 不加载。
+以下保留 v11.6.0 的试跑和预登记规则，供追溯。旧的内嵌 VM 决策条件已结束。比较旧版 JSON 可使用 `fetch_baseline.sh` 和 `json_parity.py`，后者会排除计时和构建身份字段。渲染相似度另用 `scripts/golden_parity_gate.py`。
 
-## 试跑记录（2026-12-21，每格 1 次，只验证流程，不作结论）
+### 试跑记录（2026-12-21，每格 1 次，只验证流程，不作结论）
 
 | 题目 | Claude（claude-opus-5）MCP | Claude JS | DeepSeek v4.1 flash MCP | DeepSeek JS |
 | :--- | :--- | :--- | :--- | :--- |
@@ -72,7 +44,7 @@ python3 scripts/eval/agent_task_eval.py --backend pi-cli --model jet-hub/buddy/d
 - L4-DEV-003 在两个模型、两种方式下 **4/4 全错**，答案都是 24（真值 25，冻结图层上那条默认不返回）。这是产品的可发现性问题，不是方式差异，需要单独跟进。
 - 试跑同时暴露并修复了 5 个评测流程问题：个人配置污染、权限白名单失效、事件解析崩溃、缺原始记录、bypass 误判 `cd … && node -e …`。
 
-## 预先登记的判定规则（跑之前写死，跑完不改）
+### 预先登记的判定规则（跑之前写死，跑完不改）
 
 运行条件（试跑后补充）：
 - 必须加 `--bare`。不加时，用户全局的 CLAUDE.md 和钩子会被带进两组运行；实测一个字的回复，费用从 $0.0016 涨到 $0.124（约 76 倍），还会注入与评测无关的个人规则。
@@ -86,7 +58,7 @@ python3 scripts/eval/agent_task_eval.py --backend pi-cli --model jet-hub/buddy/d
 
 都不满足，就不内嵌，改为把收益直接做进现有 MCP（`--summary`、输出限额、多错误诊断）。
 
-## 阶段 0 顺手发现的事实（v11.6.0）
+### 阶段 0 顺手发现的事实（v11.6.0）
 
 - `query --type NOPE_TYPE` 返回 `ok: true` 且不报错：未知实体类型被静默接受。
 - `annotate --create` 的 layer 少写 `color` 时报 `drawing: missing field 'color'`：没说是哪个对象，hint 却是和此事无关的“互斥过滤参数”。
