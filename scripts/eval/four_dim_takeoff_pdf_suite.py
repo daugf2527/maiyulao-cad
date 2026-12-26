@@ -293,7 +293,11 @@ def _eval_52check_controls_3areas_and_budget(
         raw_net_m2 = float(m_raw.get("total_net_area_m2") or 0.0)
         mps_a = float(m_lens.get("meters_per_scaled_unit") or 0.001)
         tot_len_m = float(m_lens.get("total_linear_length") or 0.0) * mps_a
-        by_layer = {row.get("layer"): float(row.get("length") or 0.0) * mps_a for row in (m_lens.get("linear_by_layer") or []) if isinstance(row, dict)}
+        raw_lbl = m_lens.get("linear_by_layer") or m_lens.get("by_layer") or {}
+        if isinstance(raw_lbl, dict):
+            by_layer = {k: float(v or 0.0) * mps_a for k, v in raw_lbl.items()}
+        else:
+            by_layer = {row.get("layer"): float(row.get("length") or 0.0) * mps_a for row in raw_lbl if isinstance(row, dict)}
         wall_len_m = by_layer.get("WALL", 0.0)
         tot_blks = int(m_blks.get("total_inserts") or 0)
         three_areas = {

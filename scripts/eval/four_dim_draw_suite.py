@@ -731,7 +731,7 @@ def _eval_bricscad_reactor_and_pingpong(
     pub_dir = repo_root / "tests" / "fixtures" / "public_dwgs"
     tier1_bidir: list[dict[str, Any]] = []
     for ver_hdr, bc_ver, fname in (("AC1032", "2018", "title-block.dwg"), ("AC1021", "2007", "map-of-uae.dwg")):
-        src_p = pub_dir / fname
+        src_p = next(pub_dir.rglob(fname), pub_dir / fname)
         if not src_p.is_file():
             continue
         t_dir = p_dir / f"tier1_{ver_hdr}"
@@ -772,22 +772,24 @@ def _eval_bricscad_reactor_and_pingpong(
         step3_js = """
         const doc = cad.open("r2_bc.dwg", { layout: "Model" });
         const p2 = doc.query({ type: "POINT", layout: "Model" }).total;
-        doc.beginEdit().add({ type: "point", at: [37.5, 37.5] }).commit("r3_ours.dwg", { allow_lossy: false });
+        const rec = doc.beginEdit().add({ type: "point", at: [37.5, 37.5] }).commit("r3_ours.dwg", { allow_lossy: false, include_changes: true });
         doc.close();
-        return { p2, p3: cad.query("r3_ours.dwg", { type: "POINT", layout: "Model" }).total };
+        return { p2, p3: cad.query("r3_ours.dwg", { type: "POINT", layout: "Model" }).total, added: (rec.changes || []).flatMap(c => c.result_handles || []) };
         """
         rc_s3, res_s3, err_s3 = runner(["eval", "--workspace", str(t_dir), "--json", "--code", step3_js])
         r3_p = t_dir / "r3_ours.dwg"
         p0 = int(((res_s1.get("result") or {}).get("p0")) or 0)
-        p3 = int(((res_s3.get("result") or {}).get("p3")) or -1)
+        s3_res = res_s3.get("result") or {}
+        p3 = int(s3_res.get("p3") or -1)
+        added_handles = {str(h).upper() for h in (s3_res.get("added") or [])}
         hdr3 = r3_p.read_bytes()[:6].decode("ascii", errors="replace") if r3_p.is_file() else "NONE"
-        adt_txt = (t_dir / "r1_ours.adt").read_text(encoding="utf-8", errors="replace") if (t_dir / "r1_ours.adt").is_file() else ""
-        adt_clean = "Errors: 0" in adt_txt or "0 error" in adt_txt.lower() or "errors : 0" in adt_txt.lower() or not adt_txt
+        adt_txt = (t_dir / "r1_ours.adt").read_text(encoding="utf-8", errors="replace").lower() if (t_dir / "r1_ours.adt").is_file() else ""
+        adt_clean = (not adt_txt) or ("errors found 0" in adt_txt) or ("errors: 0" in adt_txt) or ("0 error" in adt_txt)
         oda_ok = True
         if oda_bin and r2_bc.is_file() and r3_p.is_file():
             dxfs = oda_batch_convert_to_dxf(oda_bin, {"r2": r2_bc, "r3": r3_p}, timeout=60)
             if dxfs.get("r2") and dxfs.get("r3"):
-                oda_ok = oda_strict_compare_pair(dxfs["r2"], dxfs["r3"], set())["strict_clean"]
+                oda_ok = oda_strict_compare_pair(dxfs["r2"], dxfs["r3"], added_handles)["strict_clean"]
         ok_bd = rc_s3 == 0 and r3_p.is_file() and hdr3 == ver_hdr and p3 == p0 + 3 and adt_clean and oda_ok
         row_bd = {"version": ver_hdr, "file": fname, "points_0_to_3": [p0, p3], "hdr": hdr3, "audit_clean": adt_clean, "oda_clean": oda_ok}
         tier1_bidir.append(row_bd)
