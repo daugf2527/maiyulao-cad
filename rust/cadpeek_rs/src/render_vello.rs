@@ -1432,8 +1432,9 @@ mod tests {
             "[vello-parity] synthetic: dims={da:?} cov_skia={cov_a:.4} cov_vello={cov_b:.4} mean_rgb_abs={mean_abs:.4}"
         );
 
-        // 2. Real public DWG fixture (`canteen.dwg` contains a 3DSOLID, so Vello delegates cleanly
-        //    to tiny-skia with explicit `zbuf_3d_solids` fallback disclosure and identical pixels.)
+        // 2. Real public DWG fixture (`canteen.dwg` contains 3DSOLIDs and >16 TTF-text/fill
+        //    z-order interleaves, so Vello either composites natively or delegates cleanly to
+        //    tiny-skia with explicit `complex_zorder_interleave` disclosure and identical pixels.)
         let canteen = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/public_dwgs/canteen.dwg");
         if canteen.is_file() {
@@ -1452,7 +1453,11 @@ mod tests {
             assert!(
                 matches!(
                     (c_ve.render_backend.as_deref(), c_ve.render_backend_fallback.as_deref()),
-                    (Some("vello"), None) | (Some("tiny-skia"), Some("zbuf_3d_solids"))
+                    (Some("vello"), None)
+                        | (
+                            Some("tiny-skia"),
+                            Some("zbuf_3d_solids" | "complex_zorder_interleave")
+                        )
                 ),
                 "unexpected backend fallback: {:?} / {:?}",
                 c_ve.render_backend,
