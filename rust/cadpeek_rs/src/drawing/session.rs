@@ -978,7 +978,6 @@ impl NativeDrawingBuilder {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let created_count = self.batch.created_count();
-        let [x0, y0, x1, y1] = extents;
         let mut result = json!({
             "ok": true,
             "mode": "create",
