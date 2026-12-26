@@ -1050,26 +1050,50 @@ pub fn find_missing_shx_fonts_with_registry(
     doc: &CadDocument,
     reg: &ShxFontRegistry,
 ) -> Vec<String> {
+    missing_shx_fonts(doc, reg, false)
+}
+
+/// Only omit unused styles from render warnings when all font references are direct.
+pub fn find_missing_render_shx_fonts_with_registry(
+    doc: &CadDocument,
+    reg: &ShxFontRegistry,
+) -> Vec<String> {
+    missing_shx_fonts(doc, reg, true)
+}
+
+fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool) -> Vec<String> {
+    // Even a LINE can draw SHX shapes or text via a complex LTYPE (DXF 340).
+    let mut direct_only = render_only && !doc.line_types.iter().any(|lt| lt.is_complex());
     let mut used_styles: HashSet<String> = HashSet::new();
     for e in doc.entities() {
-        match e {
+        let style = match e {
             EntityType::Text(t) => {
-                used_styles.insert(t.style.to_ascii_lowercase());
+                if direct_only {
+                    direct_only = doc
+                        .text_styles
+                        .get(&t.style)
+                        .is_some_and(|style| style.name.eq_ignore_ascii_case(&t.style));
+                }
+                &t.style
             }
-            EntityType::MText(m) => {
-                used_styles.insert(m.style.to_ascii_lowercase());
+            EntityType::Line(_) | EntityType::Arc(_) | EntityType::Circle(_)
+            | EntityType::Point(_) | EntityType::Ellipse(_) | EntityType::Spline(_)
+            | EntityType::LwPolyline(_) | EntityType::Polyline(_) | EntityType::Polyline2D(_)
+            | EntityType::Polyline3D(_) | EntityType::Solid(_) | EntityType::Face3D(_) => continue,
+            // DIMSTYLE overrides, embedded attributes, inline fonts and other indirect
+            // references require the original document-wide check.
+            other => {
+                direct_only = false;
+                match other {
+                    EntityType::MText(m) => &m.style,
+                    EntityType::Dimension(d) => &d.base().style_name,
+                    EntityType::AttributeEntity(a) => &a.text_style,
+                    EntityType::AttributeDefinition(a) => &a.text_style,
+                    _ => continue,
+                }
             }
-            EntityType::Dimension(d) => {
-                used_styles.insert(d.base().style_name.to_ascii_lowercase());
-            }
-            EntityType::AttributeEntity(a) => {
-                used_styles.insert(a.text_style.to_ascii_lowercase());
-            }
-            EntityType::AttributeDefinition(a) => {
-                used_styles.insert(a.text_style.to_ascii_lowercase());
-            }
-            _ => {}
-        }
+        };
+        used_styles.insert(style.to_ascii_lowercase());
     }
 
     let mut missing: BTreeMap<String, String> = BTreeMap::new();
@@ -1099,6 +1123,9 @@ pub fn find_missing_shx_fonts_with_registry(
     };
     for style in doc.text_styles.iter() {
         let style_used = used_styles.contains(&style.name.to_ascii_lowercase());
+        if direct_only && !style_used {
+            continue;
+        }
         let primary = style.font_file.trim();
         if !primary.is_empty() {
             let lower = primary.to_ascii_lowercase();
@@ -1684,6 +1711,35 @@ mod tests {
         let g = font.decode_glyph(0xC8AB, 10.0, 1.0).expect("decode glyph");
         assert!(!g.polylines.is_empty(), "leading NUL name must not swallow glyph strokes");
         assert!(g.advance > 0.0, "expected positive advance, got {}", g.advance);
+    }
+
+    #[test]
+    fn render_ignores_unused_style_but_preserves_complex_linetype_fonts() {
+        use acadrust::entities::Line;
+        use acadrust::tables::{LineType, LineTypeElement};
+
+        let mut doc = CadDocument::new();
+        let reg = ShxFontRegistry::default();
+        let mut style = TextStyle::new("Symbols");
+        let handle = doc.allocate_handle();
+        style.handle = handle;
+        style.font_file = "missing_symbols.shx".into();
+        style.big_font_file = "missing_symbols_big.shx".into();
+        doc.text_styles.add(style).unwrap();
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        doc.add_entity(EntityType::Line(line.clone())).unwrap();
+        let inventory = find_missing_shx_fonts_with_registry(&doc, &reg);
+        assert_eq!(inventory, ["missing_symbols.shx", "missing_symbols_big.shx"]);
+        assert!(find_missing_render_shx_fonts_with_registry(&doc, &reg).is_empty());
+
+        let mut pattern = LineType::new("SymbolsLine");
+        let mut element = LineTypeElement::dash(1.0);
+        element.complex_mut().style_handle = handle;
+        pattern.add_element(element);
+        doc.line_types.add(pattern).unwrap();
+        line.common.linetype = "SymbolsLine".into();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        assert_eq!(find_missing_render_shx_fonts_with_registry(&doc, &reg), inventory);
     }
 
     #[test]
