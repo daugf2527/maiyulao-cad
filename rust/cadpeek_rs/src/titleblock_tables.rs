@@ -13,6 +13,11 @@ use crate::geometry_core::{BBoxDict, TextItem};
 use crate::inspect_engine::build_text_rows_rs;
 use crate::{advanced_tables, LayerState, MAX_BLOCK_DEPTH};
 
+fn table_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let (inter, union) = crate::bbox_overlap::intersection_union(a, b, 0.0);
+    if union <= 0.0 { 0.0 } else { inter / union.max(f64::MIN_POSITIVE) }
+}
+
 /// Bound `val` into `[lo.min(cap), cap]` (with `cap = raw_cap.max(floor)`) so
 /// small components or narrow tables never violate `f64::clamp`'s `min <= max` invariant.
 #[inline]
@@ -1084,25 +1089,6 @@ pub(crate) fn extract_grid_tables_rs(
             }
         }
 
-        let iou_bboxes = |a: [f64; 4], b: [f64; 4]| -> f64 {
-            let ix0 = a[0].max(b[0]);
-            let iy0 = a[1].max(b[1]);
-            let ix1 = a[2].min(b[2]);
-            let iy1 = a[3].min(b[3]);
-            if ix1 <= ix0 || iy1 <= iy0 {
-                return 0.0;
-            }
-            let inter = (ix1 - ix0) * (iy1 - iy0);
-            let uni = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)
-                + (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
-                - inter;
-            if uni <= 0.0 {
-                0.0
-            } else {
-                inter / uni.max(f64::MIN_POSITIVE)
-            }
-        };
-
         for bin_d in picked_angles {
             let target_rad = (bin_d as f64 + 0.5).to_radians();
             let tol_rad = 2.0_f64.to_radians();
@@ -1207,8 +1193,8 @@ pub(crate) fn extract_grid_tables_rs(
                 gt.bbox = [wx0, wy0, wx1, wy1];
                 gt.angle_deg = Some(ang_deg);
 
-                let dup = native_tables.iter().any(|nt| iou_bboxes(gt.bbox, nt.bbox) > 0.45)
-                    || tables_out.iter().any(|ex| iou_bboxes(gt.bbox, ex.bbox) > 0.45);
+                let dup = native_tables.iter().any(|nt| table_iou(gt.bbox, nt.bbox) > 0.45)
+                    || tables_out.iter().any(|ex| table_iou(gt.bbox, ex.bbox) > 0.45);
                 if !dup {
                     tables_out.push(gt);
                 }
@@ -1221,24 +1207,6 @@ pub(crate) fn extract_grid_tables_rs(
     // borders) enclosing >= 2 visual text rows across >= 2 aligned text columns.
     {
         let r2 = cad_kernel::ScaleContext::round_sig12;
-        let iou_bb = |a: [f64; 4], b: [f64; 4]| -> f64 {
-            let ix0 = a[0].max(b[0]);
-            let iy0 = a[1].max(b[1]);
-            let ix1 = a[2].min(b[2]);
-            let iy1 = a[3].min(b[3]);
-            if ix1 <= ix0 || iy1 <= iy0 {
-                return 0.0;
-            }
-            let inter = (ix1 - ix0) * (iy1 - iy0);
-            let uni = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)
-                + (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
-                - inter;
-            if uni <= 0.0 {
-                0.0
-            } else {
-                inter / uni.max(f64::MIN_POSITIVE)
-            }
-        };
         let sctx_3l = if let Some(bb) = smart_bbox {
             cad_kernel::ScaleContext::from_span_and_text_h(bb.width, bb.height, med_th)
         } else {
@@ -1298,8 +1266,8 @@ pub(crate) fn extract_grid_tables_rs(
                 continue;
             }
             let cand_bb = [r2(gx0), r2(y_bot), r2(gx1), r2(y_top)];
-            if native_tables.iter().any(|nt| iou_bb(cand_bb, nt.bbox) > 0.30)
-                || tables_out.iter().any(|ex| iou_bb(cand_bb, ex.bbox) > 0.30)
+            if native_tables.iter().any(|nt| table_iou(cand_bb, nt.bbox) > 0.30)
+                || tables_out.iter().any(|ex| table_iou(cand_bb, ex.bbox) > 0.30)
             {
                 continue;
             }
@@ -3260,6 +3228,13 @@ mod tests {
     use crate::build_layer_states;
     use crate::cad_protocol::TitleBlockGridCell;
     use crate::geometry_core::resolve_active_layout;
+
+    #[test]
+    fn table_iou_clamps_only_the_union_for_subnormal_area() {
+        let tiny = [0.0, 0.0, f64::MIN_POSITIVE, 0.5];
+        assert_eq!(table_iou(tiny, tiny), 0.5);
+        assert_eq!(table_iou([1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]), 0.0);
+    }
 
     fn mk_text(x: f64, y: f64, h: f64, s: &str) -> TextItem {
         TextItem {
