@@ -169,14 +169,14 @@ pub(crate) fn scan_ir_missing_glyphs(
             }
             let shx_cov = |ch: char| {
                 shx_reg.is_some_and(|reg| {
-                    (!d.primary_font.is_empty()
-                        && reg
-                            .decode_glyph_with_builtin(&d.primary_font, ch, 1.0, 1.0)
-                            .is_some())
-                        || (!d.big_font.is_empty()
+                    let has_glyph = |name: &str| {
+                        !name.is_empty()
                             && reg
-                                .decode_glyph_with_builtin(&d.big_font, ch, 1.0, 1.0)
-                                .is_some())
+                                .get(name)
+                                .and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, 1.0, 1.0)))
+                                .is_some()
+                    };
+                    has_glyph(&d.primary_font) || has_glyph(&d.big_font)
                 })
             };
             let any_shx = shx_reg.is_some()
@@ -2666,6 +2666,49 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         self.text_greeked += 1;
     }
 
+    fn polyline_hits_clip_mask(&self, wpts: &[[f64; 2]], clip_mask: Option<&Mask>) -> bool {
+        if wpts.len() < 2 {
+            return false;
+        }
+        let (pw, ph) = self.proj.dims();
+        let w = pw as usize;
+        let h = ph as usize;
+        let Some(mask) = clip_mask else {
+            let mut hit = false;
+            let raw: Vec<(f64, f64)> = wpts
+                .iter()
+                .map(|p| self.proj.to_px_f64(p[0], p[1]))
+                .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            for_each_clipped_run(&raw, false, self.proj.clip_rect(), |run, _| {
+                if !run.is_empty() {
+                    hit = true;
+                }
+            });
+            return hit;
+        };
+        let mdata = mask.data();
+        for seg in wpts.windows(2) {
+            let (x0, y0) = self.proj.to_px_f64(seg[0][0], seg[0][1]);
+            let (x1, y1) = self.proj.to_px_f64(seg[1][0], seg[1][1]);
+            if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+                continue;
+            }
+            let steps = (((x1 - x0).hypot(y1 - y0) / 2.0).ceil() as usize).clamp(1, 64);
+            for s in 0..=steps {
+                let t = (s as f64) / (steps as f64);
+                let ix = (x0 + (x1 - x0) * t).round() as i32;
+                let iy = (y0 + (y1 - y0) * t).round() as i32;
+                if ix >= 0 && iy >= 0 && (ix as usize) < w && (iy as usize) < h {
+                    if mdata[(iy as usize) * w + (ix as usize)] >= 12 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn draw_text_with_shx(
         &mut self,
         placement: &TextPlacement<'_>,
@@ -2735,7 +2778,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     dash: None,
                     force_butt_cap: false,
                 };
-                let mut any = false;
+                let prev_drawn = self.drawn;
+                let prev_text_drawn = self.text_drawn;
+                let mut visible_stroke = false;
                 for poly in &hybrid.polylines {
                     if poly.len() < 2 {
                         continue;
@@ -2748,8 +2793,10 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                             [wx + rx * cr - ry * sr, wy + rx * sr + ry * cr]
                         })
                         .collect();
-                    self.stroke_world_pts(&wpts, false, &shx_style, None, clip_mask);
-                    any = true;
+                    if self.polyline_hits_clip_mask(&wpts, clip_mask) {
+                        visible_stroke = true;
+                        self.stroke_world_pts(&wpts, false, &shx_style, None, clip_mask);
+                    }
                 }
                 for span in &hybrid.fallback_spans {
                     let rx = dx + span.x_offset;
@@ -2765,17 +2812,21 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         ..*placement
                     };
                     self.draw_text_styled_u(&span_pl, rgb, clip_mask, clip_rect_opt);
-                    any = true;
                 }
                 if underlined && total_w > 1e-6 {
                     let uy = dy - h_abs * 0.14;
                     let u0 = [wx + dx * cr - uy * sr, wy + dx * sr + uy * cr];
                     let ux1 = dx + total_w;
                     let u1 = [wx + ux1 * cr - uy * sr, wy + ux1 * sr + uy * cr];
-                    self.stroke_world_pts(&[u0, u1], false, &shx_style, None, clip_mask);
-                    any = true;
+                    if self.polyline_hits_clip_mask(&[u0, u1], clip_mask) {
+                        visible_stroke = true;
+                        self.stroke_world_pts(&[u0, u1], false, &shx_style, None, clip_mask);
+                    }
                 }
-                if any {
+                let visible_fallback = self.text_drawn > prev_text_drawn;
+                self.drawn = prev_drawn;
+                self.text_drawn = prev_text_drawn;
+                if visible_stroke || visible_fallback {
                     self.text_drawn += 1;
                     self.drawn += 1;
                 }

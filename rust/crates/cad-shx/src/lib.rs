@@ -754,23 +754,16 @@ impl ShxFontRegistry {
         } else {
             1.0
         };
-        let has_primary = !fonts.0.is_empty()
-            && (self.get(fonts.0).is_some()
-                || crate::builtin_shx::is_builtin_single_stroke_font(fonts.0));
-        let has_big = !fonts.1.is_empty()
-            && (self.get(fonts.1).is_some()
-                || crate::builtin_shx::is_builtin_single_stroke_font(fonts.1));
-        if !has_primary && !has_big {
+        let primary = (!fonts.0.is_empty()).then(|| self.get(fonts.0)).flatten();
+        let bigfont = (!fonts.1.is_empty()).then(|| self.get(fonts.1)).flatten();
+        if primary.is_none() && bigfont.is_none() {
             return None;
         }
-        let space_adv = has_primary
-            .then(|| self.decode_glyph_with_builtin(fonts.0, ' ', height, wf))
-            .flatten()
-            .or_else(|| {
-                has_big
-                    .then(|| self.decode_glyph_with_builtin(fonts.1, ' ', height, wf))
-                    .flatten()
-            })
+        let decode_from = |font: Option<&ShxFont>, ch: char| {
+            font.and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf)))
+        };
+        let space_adv = decode_from(primary, ' ')
+            .or_else(|| decode_from(bigfont, ' '))
             .map(|g| g.advance)
             .unwrap_or(0.5 * height * wf);
 
@@ -818,23 +811,9 @@ impl ShxFontRegistry {
                 continue;
             }
             let glyph = if ch.is_ascii() {
-                has_primary
-                    .then(|| self.decode_glyph_with_builtin(fonts.0, ch, height, wf))
-                    .flatten()
-                    .or_else(|| {
-                        has_big
-                            .then(|| self.decode_glyph_with_builtin(fonts.1, ch, height, wf))
-                            .flatten()
-                    })
+                decode_from(primary, ch).or_else(|| decode_from(bigfont, ch))
             } else {
-                has_big
-                    .then(|| self.decode_glyph_with_builtin(fonts.1, ch, height, wf))
-                    .flatten()
-                    .or_else(|| {
-                        has_primary
-                            .then(|| self.decode_glyph_with_builtin(fonts.0, ch, height, wf))
-                            .flatten()
-                    })
+                decode_from(bigfont, ch).or_else(|| decode_from(primary, ch))
             };
             if let Some(glyph) = glyph {
                 flush_span(&mut cur_span, &mut fallback_spans);
