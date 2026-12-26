@@ -152,6 +152,23 @@ fn import_flag(opts: Option<&Map<String, Value>>, key: &str) -> Result<bool, cra
     }
 }
 
+fn materialization_options(
+    opts: Option<&Map<String, Value>>,
+    image_mode: PdfImageMode,
+    recover: bool,
+) -> Result<PdfMaterialization, crate::CadError> {
+    let use_source_identity = import_flag(opts, "useSourceIdentity")?;
+    if recover && use_source_identity {
+        return Err(crate::CadError::invalid_args("useSourceIdentity requires visual mode"));
+    }
+    Ok(PdfMaterialization {
+        capture_images: image_mode == PdfImageMode::Sidecar,
+        separate_dimensions: import_flag(opts, "separateDimensions")?,
+        preserve_coincident_lines: import_flag(opts, "preserveCoincidentLines")?,
+        use_source_identity,
+    })
+}
+
 pub(super) fn import_pdf_in_process(
     pdf_path: &Path,
     out_path: &Path,
@@ -166,22 +183,10 @@ pub(super) fn import_pdf_in_process(
     let image_mode = parse_image_mode(opts)?;
     let allow_partial = parse_allow_partial_hybrid(opts);
 
-    let preserve_coincident_lines = import_flag(opts, "preserveCoincidentLines").map_err(|e| e.to_string())?;
-    let use_source_identity = import_flag(opts, "useSourceIdentity").map_err(|e| e.to_string())?;
-    if recover && use_source_identity {
-        return Err("InvalidArgs: useSourceIdentity requires visual mode".into());
-    }
+    let materialization = materialization_options(opts, image_mode, recover)?;
+    let use_source_identity = materialization.use_source_identity;
     let mut outcome = load_single_pdf_page_for_export_with_mode(
-        pdf_path,
-        page,
-        scale_mode,
-        curve_mode,
-        PdfMaterialization {
-            capture_images: image_mode == PdfImageMode::Sidecar,
-            separate_dimensions: import_flag(opts, "separateDimensions").map_err(|e| e.to_string())?,
-            preserve_coincident_lines,
-            use_source_identity,
-        },
+        pdf_path, page, scale_mode, curve_mode, materialization,
     )
     .map_err(|e| e.to_string())?;
     let is_hybrid_stamp_only =

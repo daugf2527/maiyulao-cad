@@ -79,6 +79,21 @@ fn entity_lineage_survives_split_join_and_handle_reuse() {
             "joined.dwg",
             json!({"op":"join","handles":[key,other["handle"]]}),
         );
+        // The in-place LINE variant keeps the first handle, but both inputs
+        // must still be recorded as parents of the new live identity.
+        edit(
+            dir,
+            "cut.dwg",
+            "straight.dwg",
+            json!({"op":"join","result":"line","handles":[key,other["handle"]]}),
+        );
+        let line = eval(dir, "straight.dwg", rows);
+        assert_eq!(line[0]["handle"], key);
+        assert_eq!(line[0]["lineage"]["parents"].as_array().unwrap().len(), 2);
+        for part in parts {
+            assert_ne!(line[0]["lineage"]["id"], part["lineage"]["id"]);
+            assert!(line[0]["lineage"]["parents"].as_array().unwrap().contains(&part["lineage"]["id"]));
+        }
         let current = eval(dir, "joined.dwg", rows);
         let joined = &current[0]["lineage"];
         let root = eval(dir, "joined.dwg", &format!("lineage({{id:'{id}'}})"));

@@ -1230,6 +1230,7 @@ pub(super) fn call_query_in_process(
     let expected_snapshot = opts
         .and_then(|o| o.get("snapshot_version"))
         .and_then(Value::as_str);
+    crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
     if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
         use crate::scene_ir::source::{from_options, Action};
         return from_options(path, args, Action::Query { offset, limit }).map_err(String::from);
@@ -1254,7 +1255,6 @@ pub(super) fn call_query_in_process(
         has_type_filter: !etypes.is_empty(),
     }
     .validate()?;
-    crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
     if layout.eq_ignore_ascii_case("all") && !count_only && group_by.is_none() {
         let layout_names = crate::list_target_layouts_for_all_file(path)?;
         return crate::scene_ir::query_layouts_paged(
@@ -1446,15 +1446,6 @@ pub(super) fn call_measure_in_process(
         .and_then(|o| o.get("no_rotate"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if let Some(source) = opts.and_then(|o| o.get("source")).and_then(Value::as_str) {
-        return crate::scene_ir::source::run(
-            path,
-            layout,
-            auto_rotate,
-            source,
-            crate::scene_ir::source::Action::Measure,
-        );
-    }
     let loops_mode = opts
         .and_then(|o| o.get("loops"))
         .and_then(Value::as_bool)
