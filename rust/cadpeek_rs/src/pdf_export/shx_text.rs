@@ -38,6 +38,14 @@ impl<'a> PdfFontChain<'a> {
             .or_else(|| self.fallbacks.first().map(|(l, k)| (l.as_ref(), k)))
     }
 
+    pub(super) fn em_per_cap_height(&self) -> f64 {
+        self.primary
+            .and_then(|(lf, _)| lf.cap_height_ratio())
+            .or_else(|| self.fallbacks.iter().find_map(|(lf, _)| lf.cap_height_ratio()))
+            .map(|r| 1.0 / r)
+            .unwrap_or(text_layout::EM_PER_HEIGHT)
+    }
+
     pub(super) fn line_width_pt(&self, text: &str, font_pt: f32) -> f32 {
         let mut w = 0.0_f64;
         for ch in text.chars() {
@@ -67,7 +75,22 @@ impl<'a> PdfFontChain<'a> {
                 sp += 1;
             }
             if sp >= 2 {
-                cur_x += (sp as f32) * space_adv;
+                if let Some((lf, kf)) = self.pick(' ') {
+                    let step = (lf.advance_width(' ', 1.0).max(0.56)) * font_pt;
+                    for _ in 0..sp {
+                        surface.draw_text(
+                            Point::from_xy(cur_x, y),
+                            kf.clone(),
+                            font_pt,
+                            " ",
+                            false,
+                            TextDirection::Auto,
+                        );
+                        cur_x += step;
+                    }
+                } else {
+                    cur_x += (sp as f32) * space_adv;
+                }
                 idx += sp;
                 continue;
             }
@@ -215,12 +238,13 @@ pub(super) fn try_emit_pdfshx2(
         return false;
     }
     let h_abs = placement.height_world.abs();
+    let em_per_cap = ctx.chain.em_per_cap_height();
     let Some(hybrid) = ctx.shx_reg.layout_shx_hybrid(
         cleaned,
         (placement.primary_font, placement.big_font),
         (h_abs, placement.width_factor),
         |ch, h, wf| {
-            let em = (h * text_layout::EM_PER_HEIGHT) as f32;
+            let em = (h * em_per_cap) as f32;
             ctx.chain
                 .pick(ch)
                 .map(|(lf, _)| (lf.advance_width(ch, em) * (wf as f32)) as f64)
@@ -236,7 +260,7 @@ pub(super) fn try_emit_pdfshx2(
     let dx = -hybrid.total_width * f64::from(placement.align_x);
     let dy = -h_abs * f64::from(placement.align_y);
     let (sr, cr) = placement.rot_rad.sin_cos();
-    let font_pt = (h_abs * ctx.vp.scale * text_layout::EM_PER_HEIGHT) as f32;
+    let font_pt = (h_abs * ctx.vp.scale * em_per_cap) as f32;
     let total_rot = if ctx.vp.do_rot {
         placement.rot_rad + ctx.vp.sin_a.atan2(ctx.vp.cos_a)
     } else {

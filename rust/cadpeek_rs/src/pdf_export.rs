@@ -873,7 +873,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             if shx_text::try_emit_pdfshx2(self.surface, placement, cleaned, &ctx) {
                 let font_pt = (height_world.abs()
                     * self.vp.scale
-                    * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+                    * chain.em_per_cap_height()) as f32;
                 let w_pt = chain
                     .line_width_pt(cleaned, font_pt)
                     .max((height_world.abs() * self.vp.scale) as f32);
@@ -887,7 +887,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             return;
         }
         let wf = crate::rich_ir::text_layout::horizontal_scale(width_factor);
-        let font_pt = (height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+        let font_pt = (height_world.abs() * self.vp.scale * chain.em_per_cap_height()) as f32;
         if font_pt <= 0.0 || !font_pt.is_finite() {
             return;
         }
@@ -3046,6 +3046,8 @@ mod tests {
         let dxf1 = dir.path().join("sota_main.dxf");
         let pdf1 = dir.path().join("sota_main.pdf");
         let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // Millimeters for /VP roundtrip height check
+        fs::write(dir.path().join("simplex.shx"), acadrust::render::acadrust_shx()).unwrap();
         let mut ts = TextStyle::new("SHX_S");
         ts.font_file = "simplex.shx".to_string();
         let _ = doc.text_styles.add(ts);
@@ -3053,6 +3055,9 @@ mod tests {
         txt.height = 5.0;
         txt.style = "SHX_S".to_string();
         doc.add_entity(EntityType::Text(txt)).unwrap();
+        let mut multi_sp = Text::with_value("01   /   FLOOR PLAN", Vector3::new(10.0, 35.0, 0.0));
+        multi_sp.height = 5.0;
+        doc.add_entity(EntityType::Text(multi_sp)).unwrap();
         let mut arc = Arc::default();
         arc.center = Vector3::new(50.0, 50.0, 0.0);
         arc.radius = 20.0;
@@ -3119,15 +3124,62 @@ mod tests {
         assert!(find_subslice(&b1, b"/Subtype/GEO").is_some() || find_subslice(&b1, b"/Subtype /GEO").is_some(), "expected ISO 32000-2 /Subtype /GEO");
         assert!(find_subslice(&b1, b"/GPTS").is_some(), "expected /GPTS coordinates");
         assert!(find_subslice(&b1, b"/Annot").is_none(), "PDFSHX=2 must NOT emit comment popup annotations");
-        let has_zero_alpha = parsed.objects.values().any(|obj| {
-            obj.as_dict().ok().is_some_and(|d| {
-                d.get(b"ca")
-                    .ok()
-                    .and_then(|v| v.as_float().ok().or_else(|| v.as_i64().ok().map(|n| n as f32)))
-                    .is_some_and(|a| a.abs() <= 1e-4)
+        let mut in_3tr = false;
+        let mut saw_3tr = false;
+        let mut saw_3tr_text = false;
+        for op in &ops.operations {
+            match op.operator.as_str() {
+                "Tr" => match op.operands.first().and_then(|o| o.as_i64().ok()) {
+                    Some(3) => {
+                        in_3tr = true;
+                        saw_3tr = true;
+                    }
+                    Some(0) => in_3tr = false,
+                    _ => {}
+                },
+                "Tj" | "TJ" if in_3tr => saw_3tr_text = true,
+                _ => {}
+            }
+        }
+        assert!(saw_3tr && saw_3tr_text, "PDFSHX=2 must keep '3 Tr' active across text drawing ops (not clobbered by '0 Tr')");
+        let re_pdf = crate::pdf_ingest::load_single_pdf_page_for_export(
+            &pdf1,
+            1,
+            crate::pdf_ingest::PdfScaleMode::Auto,
+            crate::pdf_curves::PdfCurveMode::Native,
+        )
+        .unwrap();
+        let valve_texts: Vec<&Text> = re_pdf
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) if t.value.contains("VALVE") => Some(t),
+                _ => None,
             })
-        });
-        assert!(has_zero_alpha, "PDFSHX=2 must emit zero-opacity invisible text ExtGState (/ca 0)");
+            .collect();
+        assert_eq!(valve_texts.len(), 1, "expected PDFSHX=2 'VALVE-1234' as 1 TEXT, got {valve_texts:?}");
+        let valve_leftover_strokes = re_pdf
+            .doc
+            .entities()
+            .filter(|e| match e {
+                EntityType::Line(l) => {
+                    l.start.x >= 8.0 && l.start.x <= 60.0 && l.start.y >= 18.0 && l.start.y <= 28.0
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(valve_leftover_strokes, 0, "3 Tr overlay must strip 100% of SHX strokes under 'VALVE-1234'");
+        let floor_texts: Vec<&Text> = re_pdf
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) if t.value.contains("FLOOR") || t.value.contains("01") => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(floor_texts.len(), 1, "expected multi-space title as 1 TEXT entity, got {floor_texts:?}");
+        let h_err = (floor_texts[0].height - 5.0).abs() / 5.0;
+        assert!(h_err < 0.005, "expected <0.5% text height drift, got {:.4}% (h={})", h_err * 100.0, floor_texts[0].height);
 
         // 2. Rotated (90 deg), margined, centered Layout plot
         let mut pdoc = CadDocument::new();

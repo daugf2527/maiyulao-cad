@@ -733,14 +733,6 @@ impl ShxFontRegistry {
         })
     }
 
-    /// A bare default face name can come from an empty STYLE record.
-    /// Use a bundled stroke substitute only for explicit SHX file references.
-    pub fn supports_hybrid_face(&self, name: &str) -> bool {
-        self.get(name).is_some()
-            || (name.trim().rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("shx"))
-                && crate::builtin_shx::is_builtin_single_stroke_font(name))
-    }
-
     /// Hybrid SHX layout emitting native strokes for covered glyphs and positioned TTF fallback
     /// spans for missing characters. Returns `None` when zero SHX glyphs match at all.
     pub fn layout_shx_hybrid<F>(
@@ -762,19 +754,16 @@ impl ShxFontRegistry {
         } else {
             1.0
         };
-        let has_primary = self.supports_hybrid_face(fonts.0);
-        let has_big = self.supports_hybrid_face(fonts.1);
-        if !has_primary && !has_big {
+        let primary = (!fonts.0.is_empty()).then(|| self.get(fonts.0)).flatten();
+        let bigfont = (!fonts.1.is_empty()).then(|| self.get(fonts.1)).flatten();
+        if primary.is_none() && bigfont.is_none() {
             return None;
         }
-        let space_adv = has_primary
-            .then(|| self.decode_glyph_with_builtin(fonts.0, ' ', height, wf))
-            .flatten()
-            .or_else(|| {
-                has_big
-                    .then(|| self.decode_glyph_with_builtin(fonts.1, ' ', height, wf))
-                    .flatten()
-            })
+        let decode_from = |font: Option<&ShxFont>, ch: char| {
+            font.and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf)))
+        };
+        let space_adv = decode_from(primary, ' ')
+            .or_else(|| decode_from(bigfont, ' '))
             .map(|g| g.advance)
             .unwrap_or(0.5 * height * wf);
 
@@ -822,23 +811,9 @@ impl ShxFontRegistry {
                 continue;
             }
             let glyph = if ch.is_ascii() {
-                has_primary
-                    .then(|| self.decode_glyph_with_builtin(fonts.0, ch, height, wf))
-                    .flatten()
-                    .or_else(|| {
-                        has_big
-                            .then(|| self.decode_glyph_with_builtin(fonts.1, ch, height, wf))
-                            .flatten()
-                    })
+                decode_from(primary, ch).or_else(|| decode_from(bigfont, ch))
             } else {
-                has_big
-                    .then(|| self.decode_glyph_with_builtin(fonts.1, ch, height, wf))
-                    .flatten()
-                    .or_else(|| {
-                        has_primary
-                            .then(|| self.decode_glyph_with_builtin(fonts.0, ch, height, wf))
-                            .flatten()
-                    })
+                decode_from(bigfont, ch).or_else(|| decode_from(primary, ch))
             };
             if let Some(glyph) = glyph {
                 flush_span(&mut cur_span, &mut fallback_spans);
@@ -1951,13 +1926,13 @@ mod tests {
     }
 
     #[test]
-    fn explicit_shx_and_implicit_default_use_distinct_layouts() {
+    fn hybrid_layout_requires_a_loaded_shx_face() {
         let reg = ShxFontRegistry::default();
         let layout = |name: &str| reg.layout_shx_hybrid("ABC", (name, ""), (2.0, 1.0), |_, h, _| h);
         assert!(layout("txt").is_none());
         assert!(layout("txt.ttf").is_none());
         assert!(layout("unknown.shx").is_none());
-        assert!(layout("simplex.SHX").is_some());
+        assert!(layout("simplex.SHX").is_none());
     }
 
     #[test]
