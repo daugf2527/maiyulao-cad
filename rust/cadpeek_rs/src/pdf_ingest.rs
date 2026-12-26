@@ -47,7 +47,7 @@ use crate::pdf_curves::{
 };
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
 
-const PT_TO_MM: f64 = 25.4 / 72.0;
+pub(crate) const PT_TO_MM: f64 = 25.4 / 72.0;
 const UNITS_PER_EM_F64: f64 = 1000.0;
 const FLATTEN_TOL_PAPER_MM: f64 = 0.05;
 /// Physical paper-space stroke span (mm) characteristic of stroked CAD/SHX lettering.
