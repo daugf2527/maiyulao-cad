@@ -12,7 +12,8 @@ from PIL import Image, ImageDraw
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
-from four_dim_draw_suite import _check_apartment_move
+from edit_fidelity_spike import ATTR_VALUE
+from four_dim_draw_suite import _check_apartment_move, _check_block_attributes
 from four_dim_gate import evaluate_ratchet, observed_limits, read_limits
 from four_dim_takeoff_pdf_suite import _check_canteen_dimensions
 from four_dim_metrics import (
@@ -80,6 +81,45 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 self.assertEqual(tally.records[0]["status"], status)
                 self.assertEqual([call.args[2]["delta"] for call in cli.edit.call_args_list],
                                  [[250, 100], [-250, -100]])
+
+    def test_block_edit_requires_exactly_one_change_and_all_other_instances(self) -> None:
+        block = {"handle_hex": "A", "insert_handle_path": ["A"], "is_dynamic_block": True,
+                 "attribs": {"ID": "old", "NAME": "keep"}, "bbox": [0, 0, 2, 2]}
+        edited = {**block, "attribs": {"ID": ATTR_VALUE, "NAME": "keep"}, "bbox": [0, 0, 3, 2]}
+        other = {**block, "handle_hex": "B", "insert_handle_path": ["B"]}
+        nested = {**other, "insert_handle_path": ["A", "B"]}
+        original = [block, other, nested, nested]
+        second = {**other, "attribs": edited["attribs"]}
+        for rows, status in (
+            ([nested, edited, nested, other], "strict_pass"),
+            ([edited, nested, nested], "diff"),
+            ([edited, other, nested], "diff"),
+            ([edited, other, nested, other], "diff"),
+            ([edited, other, nested, nested, nested], "diff"),
+            ([edited, other, nested, {**nested, "insert_handle_path": ["C", "B"]}], "diff"),
+            ([{**edited, "attribs": {"ID": ATTR_VALUE}}, other, nested, nested], "diff"),
+            ([{**edited, "bbox": [3, 0, 0, 2]}, other, nested, nested], "diff"),
+            (None, "fail"),
+            ([], "diff"),
+            ("refused", "refused"),
+        ):
+            with self.subTest(rows=rows), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp) / "source.dwg"
+                base.touch()
+                cli = Mock()
+                cli.query.side_effect = [(original, "snap", None), (rows, None, None),
+                                         ([block, second, nested, nested], None, None)]
+
+                def edit(_source, _snap, _op, target, _handle):
+                    if rows == "refused":
+                        return False, "cannot edit"
+                    target.touch()
+                    return True, None
+
+                cli.edit.side_effect = edit
+                tally = Tally()
+                _check_block_attributes(cli, base, Path(tmp), tally, dynamic_mode="pr")
+                self.assertEqual(tally.records[0]["status"], status)
 
     def test_canteen_reopen_requires_all_labels_with_multiplicity(self) -> None:
         before = ["3010"] * 27 + ["2600"]

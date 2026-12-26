@@ -448,6 +448,10 @@ def _eval_corpus_strict_edits(
             tally.record(status, f"strict_edit::{rel_id}", oda_tag_audit=cmp_res)
 
 
+def _record_counts(rows: list[dict[str, Any]]) -> collections.Counter[str]:
+    return collections.Counter(json.dumps(r, sort_keys=True) for r in rows)
+
+
 def _check_apartment_move(cli: Any, runner: Any, base: Path, tally: Tally) -> None:
     case = "draw::single_entity_move_only_1_changed_and_restored"
 
@@ -482,15 +486,88 @@ def _check_apartment_move(cli: Any, runner: Any, base: Path, tally: Tally) -> No
         if step == 1:
             moved = current["entities"]
         base = target
-    def records(rows):
-        return collections.Counter(json.dumps(r, sort_keys=True) for r in rows)
 
-    before, after = records(original), records(moved)
+    before, after = _record_counts(original), _record_counts(moved)
     translated = {**circle, "bbox": [v + d for v, d in zip(circle["bbox"], [250, 100] * 2)]}
-    verified = (before - after == records([circle]) and after - before == records([translated]))
-    restored = records(current["entities"]) == before
+    verified = (before - after == _record_counts([circle]) and after - before == _record_counts([translated]))
+    restored = _record_counts(current["entities"]) == before
     tally.record("strict_pass" if verified and restored else "diff", case, total_records=len(original),
                  changed_cnt=sum((before - after).values()), translated=verified, restored=restored)
+
+
+def _attribute_edit_matches(before: collections.Counter[str], rows: list[dict[str, Any]],
+                            item: dict[str, Any], tag: str) -> bool:
+    """Require one edited INSERT. Preserve all other instances, including duplicates and nested rows."""
+    after = _record_counts(rows)
+    added = after - before
+    if added.total() != 1 or before - after != _record_counts([item]):
+        return False
+    actual = json.loads(next(iter(added)))
+    expected = {**item, "attribs": {**item["attribs"], tag: spike.ATTR_VALUE}}
+    # A longer attribute value can expand the edited INSERT's text bounds.
+    if "bbox" in item and actual.get("bbox") != item["bbox"]:
+        bbox = actual.get("bbox")
+        if not (isinstance(bbox, list) and len(bbox) == 4
+                and all(type(v) in (int, float) and math.isfinite(v) for v in bbox)
+                and bbox[0] <= bbox[2] and bbox[1] <= bbox[3]):
+            return False
+        expected["bbox"] = bbox
+    return actual == expected
+
+
+def _check_block_attributes(cli: spike.Cli, source: Path, work: Path, tally: Tally,
+                            *, dynamic_mode: str | None = None) -> dict[str, Any]:
+    dynamic = dynamic_mode is not None
+    prefix = "dyn" if dynamic else "door"
+    rows, snap, error = cli.query(source, "INSERT") if source.is_file() else (None, None, "missing fixture")
+    candidates = spike.attribute_candidates(rows or [])
+    if dynamic:
+        candidates = [c for c in candidates if c.get("is_dynamic_block")]
+    sample = candidates
+    if dynamic and dynamic_mode != "full" and len(candidates) > 8:
+        sample = candidates[:4] + candidates[-4:]
+
+    before = _record_counts(rows or [])
+    reasons: collections.Counter[str] = collections.Counter()
+    passed = 0
+    for idx, item in enumerate(sample):
+        handle, tag = item["handle_hex"], min(item["attribs"])
+        target = work / f"{prefix}_attr_{idx}.dwg"
+        op = {"op": "set", "handle_hex": handle, "attributes": {tag: spike.ATTR_VALUE}}
+        ok, message = cli.edit(source, snap, op, target, handle)
+        if not ok:
+            if dynamic and target.exists():
+                tally.record("fail", f"draw::dynamic_block_partial_file_{handle}")
+            reasons[spike.classify_refusal(message or "")] += 1
+            continue
+        if not target.is_file():
+            error = "successful edit produced no drawing"
+            continue
+        current, _, read_error = cli.query(target, "INSERT")
+        if current is None:
+            error = read_error or "cannot reopen edited drawing"
+        elif _attribute_edit_matches(before, current, item, tag):
+            passed += 1
+
+    if not dynamic:
+        stats: dict[str, Any] = {"ok": passed, "total": len(candidates)}
+        status = "strict_pass" if len(candidates) == passed == 6 else "fail"
+        tally.record(status, "draw::static_block_attributes_6of6", **stats)
+        return stats
+
+    stats = {"total_in_drawing": len(candidates), "tested": len(sample), "ok": passed,
+             "refused_reasons": dict(reasons)}
+    if error or not sample:
+        status = "fail"
+        stats["reason"] = error or "missing dynamic block candidates"
+    elif passed == len(sample):
+        status = "strict_pass"
+    elif reasons.total() == len(sample):
+        status = "refused"
+    else:
+        status = "diff"
+    tally.record(status, "draw::dynamic_block_attributes_ac1021", **stats)
+    return stats
 
 
 def _eval_52check_block_attrs_text_xref(
@@ -509,70 +586,11 @@ def _eval_52check_block_attrs_text_xref(
     # 1. Static block attributes (`examples/door-array.json`: 6/6 independent edits, other 5 unchanged)
     door_dwg = s_dir / "door.dwg"
     runner(["annotate", "--create", str(repo_root / "examples" / "door-array.json"), "-o", str(door_dwg), "--json"])
-    static_ok = 0
-    static_total = 0
-    if door_dwg.is_file():
-        ins_rows, snap, _ = cli.query(door_dwg, "INSERT")
-        cands = spike.attribute_candidates(ins_rows or [])
-        static_total = len(cands)
-        prev_map = {t["handle_hex"]: t["attribs"] for t in cands}
-        for idx, it in enumerate(cands):
-            h = it["handle_hex"]
-            tag = sorted(it["attribs"])[0]
-            target = s_dir / f"door_attr_{idx}.dwg"
-            ok, _ = cli.edit(door_dwg, snap, {"op": "set", "handle_hex": h, "attributes": {tag: spike.ATTR_VALUE}}, target, h)
-            if ok and target.is_file():
-                cur_rows, _, _ = cli.query(target, "INSERT")
-                cur_map = {t["handle_hex"]: t["attribs"] for t in spike.attribute_candidates(cur_rows or [])}
-                expected = {**prev_map, h: {**prev_map[h], tag: spike.ATTR_VALUE}}
-                if cur_map == expected:
-                    static_ok += 1
-    tally.record(
-        "strict_pass" if (static_total == 6 and static_ok == 6) else "fail",
-        "draw::static_block_attributes_6of6",
-        ok=static_ok,
-        total=static_total,
-    )
+    _check_block_attributes(cli, door_dwg, s_dir, tally)
 
-    # 2. Dynamic block attributes (`blocks_and_tables_-_metric.dwg`: 121 dynamic blocks in AC1021)
+    # 2. Dynamic block attributes (121 dynamic blocks in AC1021)
     dyn_fixture = repo_root / "tests" / "fixtures" / "public_dwgs" / "blocks_and_tables_-_metric.dwg"
-    dyn_stats: dict[str, Any] = {"total_candidates": 0, "ok": 0, "refused_reasons": {}}
-    if dyn_fixture.is_file():
-        ins_dyn, snap_dyn, _ = cli.query(dyn_fixture, "INSERT")
-        dyn_all = [c for c in spike.attribute_candidates(ins_dyn or []) if c.get("is_dynamic_block")]
-        dyn_slice = dyn_all if mode == "full" else (dyn_all[:4] + dyn_all[-4:] if len(dyn_all) > 8 else dyn_all)
-        prev_dyn = {t["handle_hex"]: t["attribs"] for t in dyn_all}
-        reasons: collections.Counter[str] = collections.Counter()
-        dyn_ok = 0
-        for idx, it in enumerate(dyn_slice):
-            h = it["handle_hex"]
-            tag = sorted(it["attribs"])[0]
-            target = s_dir / f"dyn_attr_{idx}.dwg"
-            ok, msg = cli.edit(dyn_fixture, snap_dyn, {"op": "set", "handle_hex": h, "attributes": {tag: spike.ATTR_VALUE}}, target, h)
-            if ok and target.is_file():
-                cur_rows, _, _ = cli.query(target, "INSERT")
-                cur_map = {t["handle_hex"]: t["attribs"] for t in (cur_rows or []) if t.get("is_dynamic_block") and t.get("attribs")}
-                expected_h = {**prev_dyn[h], tag: spike.ATTR_VALUE}
-                other_unchanged = all(cur_map.get(oh) == prev_dyn[oh] for oh in prev_dyn if oh != h and oh in cur_map)
-                if cur_map.get(h) == expected_h and other_unchanged:
-                    dyn_ok += 1
-            else:
-                if target.exists():
-                    tally.record("fail", f"draw::dynamic_block_partial_file_{h}")
-                reasons[spike.classify_refusal(msg or "")] += 1
-        dyn_stats = {
-            "total_in_drawing": len(dyn_all),
-            "tested": len(dyn_slice),
-            "ok": dyn_ok,
-            "refused_reasons": dict(reasons),
-        }
-        # Honest accounting: 0/N refused stays `refused`, partial N stays `diff`, 100% tested pass -> `strict_pass`!
-        dyn_status = (
-            "strict_pass"
-            if (len(dyn_slice) > 0 and dyn_ok == len(dyn_slice))
-            else ("diff" if dyn_ok > 0 else "refused")
-        )
-        tally.record(dyn_status, "draw::dynamic_block_attributes_ac1021", **dyn_stats)
+    dyn_stats = _check_block_attributes(cli, dyn_fixture, s_dir, tally, dynamic_mode=mode)
 
     # 3. Single-entity move (+250, +100) and move-back on apartment.json (only 1 record changes, 100% restored)
     apt_create = s_dir / "apt_move_base.dwg"
