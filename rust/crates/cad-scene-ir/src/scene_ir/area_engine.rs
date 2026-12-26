@@ -1,5 +1,6 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
 use super::*;
+pub(super) use cad_kernel::point_in_or_on_polygon;
 
 /// Share the solver between components while reusing a caller-owned `FloatOverlay` allocation
 /// across multiple entities (zero `thread_local!`, thread-safe).
@@ -400,24 +401,6 @@ pub(super) fn point_in_or_on_polygon_fast(
         Some(t) => indexed_point_test(p, outer, t, eps),
         None => point_in_or_on_polygon(p, &outer.pts, eps),
     }
-}
-
-/// True iff point `p` lies strictly inside `poly` OR within `eps` of its boundary (single pass).
-pub(super) fn point_in_or_on_polygon(p: [f64; 2], poly: &[[f64; 2]], eps: f64) -> bool {
-    let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut a = poly[n - 1];
-    for &b in poly {
-        let Some(crosses) = ring_edge_crosses(p, a, b, eps, false) else {
-            return true;
-        };
-        inside ^= crosses;
-        a = b;
-    }
-    inside
 }
 
 #[inline]
