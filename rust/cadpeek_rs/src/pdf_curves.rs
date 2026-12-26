@@ -5,7 +5,7 @@
 use std::f64::consts::{PI, TAU};
 
 use cad_kernel::curves::biarc::{cubic_to_bulge_segments, quad_to_bulge_segments};
-use hayro_interpret::kurbo::{self, BezPath, CubicBez, ParamCurve, PathEl, Point, QuadBez};
+use hayro_interpret::kurbo::{self, BezPath, CubicBez, PathEl, Point, QuadBez};
 use nalgebra::{DMatrix, Matrix3, Vector3};
 
 /// Tight radial tolerance for circle/arc fitting (0.1% of radius, >= 0.01 mm paper space).
@@ -297,14 +297,6 @@ fn fit_ellipse_halir_flusser(norm_uv: &[[f64; 2]]) -> Option<ConicCoeffs> {
 /// from kurbo. The comparison itself uses the existing relative fit tolerance.
 fn matches_circular_cubics(arc: kurbo::Arc, segments: &[PathEl]) -> bool {
     let tol = arc.radii.x * CIRCLE_REL_TOL;
-    if let [PathEl::CurveTo(a, b, end)] = segments {
-        // A rounded quarter arc can exceed 90 degrees by a fraction. kurbo
-        // would subdivide it, so check the two tangent arms directly.
-        let k = (4.0 / 3.0) * (arc.sweep_angle * 0.25).tan();
-        let start = arc.eval(0.0);
-        return a.distance(start + (start - arc.center).turn_90() * k) <= tol
-            && b.distance(*end - (*end - arc.center).turn_90() * k) <= tol;
-    }
     let mut expected = arc.append_iter(arc.radii.x);
     for segment in segments {
         let (PathEl::CurveTo(a, b, c), Some(PathEl::CurveTo(x, y, z))) = (segment, expected.next())
@@ -318,43 +310,28 @@ fn matches_circular_cubics(arc: kurbo::Arc, segments: &[PathEl]) -> bool {
     expected.next().is_none()
 }
 
-/// Cubic circle approximations bulge out between their exact anchors. Fitting
-/// flattened samples therefore inflates a circle and can bias an arc's length.
-fn circular_cubic_geometry(sp: &[PathEl], closed: bool) -> Option<kurbo::Arc> {
+/// Four quadrant anchors determine the center and radius without the
+/// approximation error between anchors. Open arcs have no opposite pairs.
+fn circular_cubic_geometry(sp: &[PathEl]) -> Option<kurbo::Arc> {
     let (PathEl::MoveTo(start), segments) = sp.split_first()? else {
         return None;
     };
-    let segments = segments
-        .strip_suffix(&[PathEl::ClosePath])
-        .unwrap_or(segments);
-    let arc = if closed {
-        let [PathEl::CurveTo(_, _, b), PathEl::CurveTo(_, _, c), PathEl::CurveTo(_, _, d), PathEl::CurveTo(_, _, end)] =
-            segments
-        else {
-            return None;
-        };
-        if start != end {
-            return None;
-        }
-        let center = start.midpoint(*c).midpoint(b.midpoint(*d));
-        let radius = (start.distance(*c) + b.distance(*d)) / 4.0;
-        if !radius.is_finite() || radius <= 0.0 {
-            return None;
-        }
-        let radial = *start - center;
-        let sweep = TAU.copysign(radial.cross(*b - center));
-        kurbo::Arc::new(center, (radius, radius), radial.atan2(), sweep, 0.0)
-    } else {
-        let [PathEl::CurveTo(a, b, end)] = segments else {
-            return None;
-        };
-        // At t=1/2 the standard cubic is on the arc. Project the sagitta
-        // perpendicular to the chord so tangential rounding does not bias it.
-        let midpoint = CubicBez::new(*start, *a, *b, *end).eval(0.5);
-        let chord = *end - *start;
-        let bulge = 2.0 * (midpoint - *start).cross(chord) / chord.hypot2();
-        cad_kernel::curves::bulge_arc([start.x, start.y], [end.x, end.y], bulge)?
+    let segments = segments.strip_suffix(&[PathEl::ClosePath]).unwrap_or(segments);
+    let [PathEl::CurveTo(_, _, b), PathEl::CurveTo(_, _, c),
+        PathEl::CurveTo(_, _, d), PathEl::CurveTo(_, _, end)] = segments else {
+        return None;
     };
+    if start != end {
+        return None;
+    }
+    let center = start.midpoint(*c).midpoint(b.midpoint(*d));
+    let radius = (start.distance(*c) + b.distance(*d)) / 4.0;
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let radial = *start - center;
+    let sweep = TAU.copysign(radial.cross(*b - center));
+    let arc = kurbo::Arc::new(center, (radius, radius), radial.atan2(), sweep, 0.0);
     matches_circular_cubics(arc, segments).then_some(arc)
 }
 
@@ -383,7 +360,7 @@ pub(crate) fn fit_circle_or_arc_exact(
     };
     let fit = fit_circle_taubin(&pts).or_else(|| circumcircle(p1, p2, p3))?;
     let accepted = checked_circular_fit(&pts, fit, is_closed, line_count)?;
-    let refined = circular_cubic_geometry(sp, is_closed).and_then(|arc| {
+    let refined = circular_cubic_geometry(sp).and_then(|arc| {
         let candidate = (arc.center.x, arc.center.y, arc.radii.x);
         checked_circular_fit(&pts, candidate, is_closed, line_count)
     });
@@ -796,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn circular_cubic_anchors_preserve_mirrored_radius_and_arc_sweep() {
+    fn circular_cubic_anchors_preserve_mirrored_radius() {
         let center = Point::new(123.0, -56.0);
         for scale in [1.0, -1.0] {
             let transform =
@@ -809,42 +786,30 @@ mod tests {
             };
             assert!(center.distance(Point::from((xy[0], xy[1]))) < 1e-10);
             assert!((radius - 25.0).abs() < 1e-10);
-            let arc = BezPath::from_vec(circle.elements()[..2].to_vec());
-            let Some(FittedCurve::Arc {
-                center: xy,
-                radius,
-                start_rad,
-                end_rad,
-            }) = fit_circle_or_arc_exact(arc.elements(), &arc, false)
-            else {
-                panic!("expected quarter arc");
-            };
-            assert!(center.distance(Point::from((xy[0], xy[1]))) < 1e-10);
-            assert!((radius - 25.0).abs() < 1e-10);
-            assert!(((end_rad - start_rad).rem_euclid(TAU) - PI / 2.0).abs() < 1e-10);
+            assert!(circular_cubic_geometry(&circle.elements()[..2]).is_none());
         }
     }
 
     #[test]
     fn circular_cubic_refinement_checks_controls_closure_and_anisotropic_scale() {
         let ellipse = kappa_ellipse_path(25.0, 24.5, 0.7);
-        assert!(circular_cubic_geometry(ellipse.elements(), true).is_none());
-        assert!(circular_cubic_geometry(&ellipse.elements()[..2], false).is_none());
+        assert!(circular_cubic_geometry(ellipse.elements()).is_none());
+        assert!(circular_cubic_geometry(&ellipse.elements()[..2]).is_none());
         let circle = kappa_ellipse_path(25.0, 25.0, 0.0);
         let mut path = circle.elements().to_vec();
-        assert!(circular_cubic_geometry(&path[..5], true).is_some());
+        assert!(circular_cubic_geometry(&path[..5]).is_some());
         if let PathEl::CurveTo(_, _, end) = &mut path[4] {
             end.x += 1.0;
         }
-        assert!(circular_cubic_geometry(&path, true).is_none());
+        assert!(circular_cubic_geometry(&path).is_none());
         path[4] = circle.elements()[4];
         if let PathEl::CurveTo(a, b, _) = &mut path[1] {
             // Keep both endpoints and the t=1/2 point unchanged.
             a.x += 1.0;
             b.x -= 1.0;
         }
-        assert!(circular_cubic_geometry(&path, true).is_none());
-        assert!(circular_cubic_geometry(&path[..2], false).is_none());
+        assert!(circular_cubic_geometry(&path).is_none());
+        assert!(circular_cubic_geometry(&path[..2]).is_none());
     }
 
     #[test]
