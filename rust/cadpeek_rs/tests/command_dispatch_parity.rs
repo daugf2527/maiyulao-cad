@@ -351,7 +351,7 @@ fn cli_inspect_render_query_measure_succeed() {
 
     let (cli_code, cli_ins) = run_cli_json(&["inspect", dwg_s, "--json"]);
     assert_eq!(cli_code, 0);
-    assert_eq!(cli_ins["inspect"]["active_layout"], "Model");
+    assert_eq!(cli_ins["inspect"]["active_layout"], "Letter Size");
 
     let (cli_code, cli_all) = run_cli_json(&["inspect", dwg_s, "--layout", "all", "--json"]);
     assert_eq!(cli_code, 0);

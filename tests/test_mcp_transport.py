@@ -187,7 +187,7 @@ def source_call():
         proc = subprocess.run(cmd, env=_server_env(env or {}), capture_output=True, text=True, timeout=60)
         if error:
             assert proc.returncode != 0, (cmd, proc.stdout, proc.stderr)
-            return proc.stdout + proc.stderr
+            return proc.stdout if proc.stdout.strip() else proc.stderr
         assert proc.returncode == 0, (cmd, proc.stdout, proc.stderr)
         data = json.loads(proc.stdout)
         if verb == "inspect" and "ok" not in data and "inspect" in data:
@@ -904,6 +904,7 @@ def test_translated_native_curve_metrics(source_call, tmp_path):
         rows = call("query", entity.dxf.handle)["entities"]
         assert len(rows) == 2
         assert len({r["source_ref"] for r in rows}) == 2
+        previous = None
         for i, row in enumerate(rows):
             result = call("measure", row["source_ref"])
             assert result["entity"] == row

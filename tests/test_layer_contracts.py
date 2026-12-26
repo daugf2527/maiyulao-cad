@@ -26,14 +26,19 @@ def _cli(verb, path, *args):
 
 
 def _mcp(verb, path, **options):
+    from pathlib import Path
+
+    target = Path(path).resolve()
+    args = {"layout": "Model", **options}
+    code = f"return cad.{verb}({json.dumps(target.name)}, {json.dumps(args)});"
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-               "params": {"name": "cad_" + verb, "arguments": {
-                   "file": str(path), "layout": "Model", **options}}}
+               "params": {"name": "cad_eval", "arguments": {"code": code}}}
     reply = json.loads(subprocess.check_output(
-        [common.cad_bin(), "mcp"], input=json.dumps(request) + "\n", text=True, timeout=30
+        [common.cad_bin(), "mcp", "--workspace", str(target.parent)],
+        input=json.dumps(request) + "\n", text=True, timeout=30
     ))
-    assert reply["id"] == 1 and reply["result"]["isError"] is False
-    return json.loads(reply["result"]["content"][0]["text"])
+    assert reply["id"] == 1 and reply["result"]["isError"] is False, reply
+    return json.loads(reply["result"]["content"][0]["text"])["result"]
 
 
 @pytest.mark.parametrize("missing", [False, True], ids=["complete", "missing-xref"])
