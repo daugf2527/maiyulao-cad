@@ -230,7 +230,7 @@ pub(super) fn validate_appearance(doc: &CadDocument, e: &EntityType) -> Result<(
     }
 }
 
-fn unlocked_on_layout(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+pub(super) fn unlocked_on_layout(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
     let c = e.common();
     if super::layout_space::of(doc, e).is_none() {
         return Err("expected a top-level entity of Model or a sheet".into());

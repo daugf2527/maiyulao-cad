@@ -564,7 +564,8 @@ pub(super) fn apply(
                 {
                     return Err("set attributes separately from other properties".into());
                 }
-                let next = super::attributes::updated(doc, h, attributes)?;
+                let next = super::attributes::updated_in_place(doc, h, attributes)
+                    .map_err(|e| e.message().to_owned())?;
                 replace(doc, h, next)?;
                 batch.modified.insert(h);
             } else {

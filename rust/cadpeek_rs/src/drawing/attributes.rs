@@ -4,6 +4,7 @@ use super::{properties::check_text, transforms::validate_placement};
 use crate::expander::{as_insert_mut, resolve_insert_block};
 use acadrust::{
     entities::{AttributeEntity, Insert},
+    objects::ObjectType,
     CadDocument, EntityType, Handle, Vector3,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -141,6 +142,155 @@ pub(super) fn updated(doc: &CadDocument, h: Handle, values: Values) -> Result<En
     complete(values)?;
     if !changed {
         return Err("set requires a changed attribute".into());
+    }
+    Ok(next)
+}
+
+fn is_attrib_referenced_by_field(
+    doc: &CadDocument,
+    ins_handle: Handle,
+    attr_handle: Handle,
+    tag_upper: &str,
+) -> bool {
+    doc.objects.values().any(|obj| {
+        let ObjectType::Field(f) = obj else {
+            return false;
+        };
+        if f.referenced_objects.contains(&attr_handle) {
+            return true;
+        }
+        f.referenced_objects.contains(&ins_handle)
+            && !tag_upper.is_empty()
+            && f.code.to_ascii_uppercase().contains(tag_upper)
+    })
+}
+
+fn validate_in_place_insert(doc: &CadDocument, h: Handle) -> Result<&EntityType, crate::CadError> {
+    let entity = doc
+        .get_entity(h)
+        .ok_or_else(|| crate::CadError::invalid_args("unknown edit target"))?;
+    super::transforms::unlocked_on_layout(doc, entity)
+        .map_err(crate::CadError::invalid_args)?;
+    let ins = cad_kernel::as_insert(entity)
+        .ok_or_else(|| crate::CadError::invalid_args("attributes require INSERT"))?;
+    if ins.is_minsert() {
+        return Err(crate::CadError::invalid_args(
+            "expected single INSERT, not MINSERT grid",
+        ));
+    }
+    let block = resolve_insert_block(doc, ins)
+        .ok_or_else(|| crate::CadError::invalid_args("missing block definition"))?;
+    if block.is_model_space()
+        || block.flags.is_external
+        || crate::fidelity_ext::is_xref_block(block)
+    {
+        return Err(crate::CadError::invalid_args(
+            "external reference INSERT attributes cannot be edited",
+        ));
+    }
+    if ins
+        .common
+        .layer_handle
+        .is_some_and(|lh| doc.recomposed_layer_handles().contains(&lh))
+    {
+        return Err(crate::CadError::invalid_args(
+            "annotative scale-layer INSERT attributes are protected",
+        ));
+    }
+    if let Some(xid) = ins.common.xdictionary_handle {
+        let ObjectType::Dictionary(dict) = doc.objects.get(&xid).ok_or_else(|| {
+            crate::CadError::invalid_args(format!("missing extension dictionary {xid}"))
+        })?
+        else {
+            return Err(crate::CadError::invalid_args(format!(
+                "invalid extension dictionary {xid}"
+            )));
+        };
+        if dict.handle != xid
+            || dict.owner != h
+            || dict.entries.iter().any(|(k, _)| k == "AcDbContextDataManager")
+        {
+            return Err(crate::CadError::invalid_args(format!(
+                "protected extension dictionary {xid}"
+            )));
+        }
+    }
+    Ok(entity)
+}
+
+fn check_editable_attrib(
+    doc: &CadDocument,
+    ins_handle: Handle,
+    ins_owner: Handle,
+    attr: &AttributeEntity,
+    new_value: &str,
+) -> Result<(), crate::CadError> {
+    if attr.is_constant() {
+        return Err(crate::CadError::invalid_args("constant attribute"));
+    }
+    let c = &attr.common;
+    if attr.is_multiline
+        || attr.embedded_mtext.is_some()
+        || (c.owner_handle != ins_handle && c.owner_handle != ins_owner)
+        || c.handle.is_null()
+        || !c.reactors.is_empty()
+        || doc.layers.get(&c.layer).is_none_or(|l| l.is_locked())
+    {
+        return Err(crate::CadError::invalid_args(
+            "expected independent unlocked single-line attributes",
+        ));
+    }
+    if let Some(xid) = c.xdictionary_handle {
+        return Err(crate::CadError::invalid_args(format!(
+            "protected extension dictionary {xid} on attribute {}",
+            attr.tag
+        )));
+    }
+    let tag_upper = attr.tag.to_ascii_uppercase();
+    if new_value.contains("%<")
+        || is_attrib_referenced_by_field(doc, ins_handle, c.handle, &tag_upper)
+    {
+        return Err(crate::CadError::invalid_args(format!(
+            "attribute {} is bound to or contains a dynamic field",
+            attr.tag
+        )));
+    }
+    Ok(())
+}
+
+/// Update existing single-line `ATTRIB` text values in place without moving the `INSERT`
+/// or altering dynamic block `AcDbBlockRepresentation` / `AcDbBlockRepETag` records.
+pub(super) fn updated_in_place(
+    doc: &CadDocument,
+    h: Handle,
+    values: Values,
+) -> Result<EntityType, crate::CadError> {
+    let mut values = checked(values).map_err(crate::CadError::invalid_args)?;
+    let mut next = validate_in_place_insert(doc, h)?.clone();
+    let ins = as_insert_mut(&mut next)
+        .ok_or_else(|| crate::CadError::invalid_args("attributes require INSERT"))?;
+    let ins_owner = ins.common.owner_handle;
+    let mut seen = HashSet::new();
+    let mut changed = false;
+    for a in &mut ins.attributes {
+        let tag = a.tag.to_uppercase();
+        if !seen.insert(tag.clone()) {
+            return Err(crate::CadError::invalid_args("ambiguous attribute tag"));
+        }
+        if let Some(value) = values.remove(&tag) {
+            check_editable_attrib(doc, h, ins_owner, a, &value)?;
+            if a.value != value {
+                a.set_value(value);
+                a.common.raw_record = None;
+                changed = true;
+            }
+        }
+    }
+    complete(values).map_err(crate::CadError::invalid_args)?;
+    if !changed {
+        return Err(crate::CadError::invalid_args(
+            "set requires a changed attribute",
+        ));
     }
     Ok(next)
 }
