@@ -1845,6 +1845,47 @@ class EditTransaction {
     });
   }
 
+  renameBlock(oldName, newName) {
+    if (typeof oldName !== "string" || !oldName.trim() || typeof newName !== "string" || !newName.trim()) {
+      throw new CoachError("COACH_INVALID_BLOCK", "renameBlock(oldName, newName) requires non-empty strings");
+    }
+    this._ops.push({ op: "rename_block", old_name: oldName, new_name: newName });
+    return this;
+  }
+
+  blockify(name, targets, opts) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new CoachError("COACH_INVALID_BLOCK", "blockify(name, targets, opts?) requires a non-empty block name");
+    }
+    const items = __normalizeTargets(targets);
+    if (items.length === 0) {
+      throw new CoachError("COACH_INVALID_TARGET", "blockify requires at least one entity handle");
+    }
+    const o = opts || {};
+    const op = {
+      op: "blockify",
+      name: name,
+      handles: items.map(function (it) { return it.handle_hex; }),
+    };
+    if (o.base_point) op.base_point = __checkPt(o.base_point, "blockify.base_point");
+    if (typeof o.layer === "string" && o.layer.trim()) op.layer = o.layer;
+    if (typeof o.id === "string" && o.id.trim()) op.id = o.id;
+    this._ops.push(op);
+    return this;
+  }
+
+  replaceStrokesWithText(targets, x, y, value, opts) {
+    const items = __normalizeTargets(targets);
+    if (items.length === 0) {
+      throw new CoachError("COACH_INVALID_TARGET", "replaceStrokesWithText requires at least one stroke handle");
+    }
+    const tmp = new Drawing({ units: this._units, _collector: true });
+    tmp.text(x, y, value, opts);
+    this.delete(items);
+    this.add(tmp._entities[0]);
+    return this;
+  }
+
   protect(opts) {
     const self = this;
     return this._withStep(function () {

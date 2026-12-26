@@ -2574,15 +2574,26 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         fold.total_texts,
         fold.total_short_strokes,
     );
+    let mut primary_scale = fold.primary_scale;
+    if !is_raster_only && !primary_scale.is_nts && primary_scale.ratio.is_none() {
+        let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(&doc);
+        if let Some(r) = probe.ratio {
+            rescale_model_entities_in_place(&mut doc, r);
+            primary_scale.ratio = Some(r);
+            primary_scale.source = probe.source;
+        } else if probe.source == "multi_scale_pdf_uncalibrated" {
+            primary_scale.source = probe.source;
+        }
+    }
     // Set `$INSUNITS = 4` (Millimeters) ONLY when scale calibration succeeded on vector content.
     // Uncalibrated, NTS, or raster-only PDFs stay `$INSUNITS = 0` (Unitless) so takeoff fails closed.
-    doc.header.insertion_units = if !is_raster_only && fold.primary_scale.ratio.is_some() {
+    doc.header.insertion_units = if !is_raster_only && primary_scale.ratio.is_some() {
         4 // Millimeters
     } else {
         0 // Unitless
     };
-    if let Some(ratio) = fold.primary_scale.ratio.filter(|_| doc.header.insertion_units != 0) {
-        write_pdf_scale_provenance_xrecord(&mut doc, ratio, fold.primary_scale.source);
+    if let Some(ratio) = primary_scale.ratio.filter(|_| doc.header.insertion_units != 0) {
+        write_pdf_scale_provenance_xrecord(&mut doc, ratio, primary_scale.source);
     }
 
     Ok(PdfIngestOutcome {
@@ -2596,9 +2607,9 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         has_raster_underlay,
         is_raster_only,
         stroked_text_suspected,
-        scale_ratio: fold.primary_scale.ratio,
-        scale_source: fold.primary_scale.source,
-        is_nts: fold.primary_scale.is_nts,
+        scale_ratio: primary_scale.ratio,
+        scale_source: primary_scale.source,
+        is_nts: primary_scale.is_nts,
         truncated_pages: fold.truncated_pages,
         truncated_entities: fold.truncated_entities,
     })
@@ -2667,7 +2678,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let unsupported_patterns = decoded.unsupported_patterns;
     let truncated_entities = decoded.truncated_entities;
     let is_nts = decoded.scale.is_nts;
-    let (scale_ratio, scale_source, coord_scale, insunits) = match scale_mode {
+    let (mut scale_ratio, mut scale_source, mut coord_scale, mut insunits) = match scale_mode {
         PdfScaleMode::Paper => (None, "paper_mm", 1.0, 0_i16),
         PdfScaleMode::Fixed(s) => (Some(s), "explicit", s, 4_i16),
         PdfScaleMode::Auto => {
@@ -2700,6 +2711,18 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         decoded,
         Some(coord_scale),
     );
+    if scale_mode == PdfScaleMode::Auto && scale_ratio.is_none() && !is_nts && !is_raster_only {
+        let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(&doc);
+        if let Some(r) = probe.ratio {
+            rescale_model_entities_in_place(&mut doc, r);
+            scale_ratio = Some(r);
+            scale_source = probe.source;
+            coord_scale = r;
+            insunits = 4_i16;
+        } else if probe.source == "multi_scale_pdf_uncalibrated" {
+            scale_source = probe.source;
+        }
+    }
     if has_dashed && !doc.line_types.contains("DASHED") {
         if let Err(err) = doc.line_types.add(LineType::dashed()) {
             crate::cad_trace!("pdf_ingest.add_linetype_failed", "error" => format!("{err}"));
@@ -2750,6 +2773,79 @@ fn write_pdf_scale_provenance_xrecord(doc: &mut CadDocument, ratio: f64, source:
     if let Some(root) = doc.named_objects_dictionary_mut() {
         root.remove("MAIYULAO_SCALE_PROVENANCE");
         root.add_entry("MAIYULAO_SCALE_PROVENANCE", xr_handle);
+    }
+}
+
+fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64) {
+    if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() <= 1e-12 {
+        return;
+    }
+    let ms_handle = doc.header.model_space_block_handle;
+    let handles: Vec<acadrust::Handle> = doc
+        .entities()
+        .filter(|e| e.common().owner_handle == ms_handle)
+        .map(|e| e.common().handle)
+        .collect();
+    let scale_xf = acadrust::types::Transform::from_scaling(Vector3::new(factor, factor, 1.0));
+    for h in handles {
+        let Some(ent) = doc.get_entity_mut(h) else {
+            continue;
+        };
+        match ent {
+            EntityType::Line(l) => {
+                l.start.x *= factor;
+                l.start.y *= factor;
+                l.end.x *= factor;
+                l.end.y *= factor;
+            }
+            EntityType::LwPolyline(lp) => {
+                for v in &mut lp.vertices {
+                    v.location = Vector2::new(v.location.x * factor, v.location.y * factor);
+                    v.start_width *= factor;
+                    v.end_width *= factor;
+                }
+                lp.constant_width *= factor;
+            }
+            EntityType::Circle(c) => {
+                c.center.x *= factor;
+                c.center.y *= factor;
+                c.radius *= factor;
+            }
+            EntityType::Arc(a) => {
+                a.center.x *= factor;
+                a.center.y *= factor;
+                a.radius *= factor;
+            }
+            EntityType::Ellipse(el) => {
+                el.center.x *= factor;
+                el.center.y *= factor;
+                el.major_axis.x *= factor;
+                el.major_axis.y *= factor;
+            }
+            EntityType::Spline(sp) => {
+                for pt in &mut sp.control_points {
+                    pt.x *= factor;
+                    pt.y *= factor;
+                }
+                for pt in &mut sp.fit_points {
+                    pt.x *= factor;
+                    pt.y *= factor;
+                }
+            }
+            EntityType::Hatch(_) => {
+                ent.apply_transform(&scale_xf);
+            }
+            EntityType::Text(t) => {
+                t.insertion_point.x *= factor;
+                t.insertion_point.y *= factor;
+                if let Some(ref mut ap) = t.alignment_point {
+                    ap.x *= factor;
+                    ap.y *= factor;
+                }
+                t.height = (t.height * factor).max(1e-7);
+            }
+            _ => {}
+        }
     }
 }
 
