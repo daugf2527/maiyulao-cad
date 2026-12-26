@@ -2757,7 +2757,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     })
 }
 
-fn write_pdf_scale_provenance_xrecord(doc: &mut CadDocument, ratio: f64, source: &str) {
+pub(crate) fn write_pdf_scale_provenance_xrecord(doc: &mut CadDocument, ratio: f64, source: &str) {
     if !ratio.is_finite() || ratio <= 0.0 || doc.header.insertion_units == 0 {
         return;
     }
@@ -2776,7 +2776,7 @@ fn write_pdf_scale_provenance_xrecord(doc: &mut CadDocument, ratio: f64, source:
     }
 }
 
-fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64) {
+pub(crate) fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64) {
     if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() <= 1e-12 {
         return;
     }
@@ -2834,6 +2834,17 @@ fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64) {
             }
             EntityType::Hatch(_) => {
                 ent.apply_transform(&scale_xf);
+            }
+            EntityType::Solid(s) => {
+                for corner in [
+                    &mut s.first_corner,
+                    &mut s.second_corner,
+                    &mut s.third_corner,
+                    &mut s.fourth_corner,
+                ] {
+                    corner.x *= factor;
+                    corner.y *= factor;
+                }
             }
             EntityType::Text(t) => {
                 t.insertion_point.x *= factor;

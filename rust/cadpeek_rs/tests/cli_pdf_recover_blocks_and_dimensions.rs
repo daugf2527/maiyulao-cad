@@ -689,3 +689,104 @@ fn all_14_public_corpus_dwgs_plus_apartment_roundtrip_via_pdf_cleanly() {
         }
     }
 }
+
+#[test]
+fn blind_valve_attrib_blocks_and_dimensions_recover_via_pdf_roundtrip() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let _ = eval_js(
+        td.path(),
+        r#"
+        const d = new cad.Drawing({ units: "mm", font_file: "simplex.shx" });
+        // Room rectangle: 3600 x 4800 mm = 17.28 m^2
+        d.layer("AREA", { color: 3 });
+        d.polyline([[0, 0], [3600, 0], [3600, 4800], [0, 4800]], { closed: true, layer: "AREA" });
+
+        // Exploded horizontal dimension "3600"
+        d.line(0, -100, 0, -720);
+        d.line(3600, -100, 3600, -720);
+        d.hatch([[0, -600], [220, -560], [220, -640]], { pattern: "SOLID" });
+        d.hatch([[3600, -600], [3380, -560], [3380, -640]], { pattern: "SOLID" });
+        d.line(220, -600, 3380, -600);
+        d.text(1450, -500, "3600", { height: 260 });
+
+        // Exploded vertical dimension "4800"
+        d.line(-100, 0, -720, 0);
+        d.line(-100, 4800, -720, 4800);
+        d.hatch([[-600, 0], [-560, 220], [-640, 220]], { pattern: "SOLID" });
+        d.hatch([[-600, 4800], [-560, 4580], [-640, 4580]], { pattern: "SOLID" });
+        d.line(-600, 220, -600, 4580);
+        d.text(-500, 2050, "4800", { height: 260, rotation: 90 });
+
+        // 4 repeated valve symbols enclosing varying tags "V-01".."V-04"
+        const valves = [
+            { x: 900, y: 1200, rot: 0, tag: "V-01" },
+            { x: 2700, y: 1200, rot: 90, tag: "V-02" },
+            { x: 900, y: 3600, rot: 180, tag: "V-03" },
+            { x: 2700, y: 3600, rot: 0, tag: "V-04" },
+        ];
+        for (const v of valves) {
+            const r = 420;
+            d.circle(v.x, v.y, r);
+            const a = (v.rot * Math.PI) / 180;
+            const c = Math.cos(a), s = Math.sin(a);
+            d.line(v.x - r * c, v.y - r * s, v.x - 0.65 * r * c, v.y - 0.65 * r * s);
+            d.line(v.x + r * c, v.y + r * s, v.x + 0.65 * r * c, v.y + 0.65 * r * s);
+            d.text(v.x - 210, v.y - 75, v.tag, { height: 150 });
+        }
+
+        // Negative trap: 20 parallel vertical hatch ticks must NOT become text
+        for (let i = 0; i < 20; i++) {
+            const x = 1400 + i * 50;
+            d.line(x, 2200, x, 2500);
+        }
+
+        d.save("blind_shx.dwg");
+        return {};
+        "#,
+    );
+    let pdf = td.path().join("blind_shx.pdf");
+    render_pdf_cli(&td.path().join("blind_shx.dwg"), &pdf);
+    strip_pdf_vp_key(&pdf);
+
+    let res = eval_js(
+        td.path(),
+        r#"
+        const imp = cad.importPdf("blind_shx.pdf", "blind_shx_rec.dwg", { mode: "recover" });
+        const area = cad.measure("blind_shx_rec.dwg", { layer: "AREA", loops: true });
+        const dec = cad.open("blind_shx_rec.dwg").decompile();
+        const raw = cad.query("blind_shx_rec.dwg", { type: "TEXT" });
+        return { imp, area_m2: area.total_net_area_m2, dec, raw };
+        "#,
+    )["result"]
+        .clone();
+
+    let rep = &res["imp"]["recover_report"];
+    assert_eq!(
+        res["imp"]["scale_source"], "dimension_consensus",
+        "expected dimension consensus scale: imp={}",
+        res["imp"]
+    );
+    assert_eq!(res["imp"]["insertion_units"], 4);
+    assert_eq!(rep["dimensions_recovered"], 2, "rep={rep}");
+    assert_eq!(rep["blocks_recovered"], 1, "rep={rep}");
+    assert_eq!(rep["inserts_recovered"], 4, "rep={rep}");
+    assert_eq!(rep["block_attributes_recovered"], 4, "rep={rep}");
+    let area_m2 = res["area_m2"].as_f64().expect("measured room area");
+    assert!((area_m2 - 17.28).abs() < 0.05, "expected ~17.28 m^2, got {area_m2}");
+    let dec_str = res["dec"].to_string();
+    for tag in ["V-01", "V-02", "V-03", "V-04"] {
+        assert!(dec_str.contains(tag), "missing recovered ATTRIB {tag} in reopened DWG: {dec_str}");
+    }
+    let all_texts: Vec<&str> = res["raw"]["entities"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e["text"].as_str())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    assert!(
+        !all_texts.iter().any(|t| t.contains("1111") || t.contains("IIII")),
+        "parallel hatch ticks misclassified as text: {all_texts:?}"
+    );
+}

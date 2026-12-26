@@ -122,11 +122,17 @@ struct ReconstructedCand {
     rel_tol: f64,
 }
 
+type IdxTree = RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>;
+
 struct ScenePrims {
     lines: Vec<RawLine>,
     circles: Vec<RawCircleArc>,
     texts: Vec<DimTextCand>,
     terms: Vec<Terminator>,
+    line_tree: IdxTree,
+    circle_tree: IdxTree,
+    term_tree: IdxTree,
+    sheet_bbox: [f64; 4],
     ref_size: f64,
     perp_tol: f64,
 }
@@ -171,6 +177,9 @@ fn extract_triangle_vertices(e: &EntityType) -> Option<([f64; 2], [f64; 2], [f64
             let bp = &h.paths[0];
             if bp.edges.len() == 1 {
                 if let BoundaryEdge::Polyline(pe) = &bp.edges[0] {
+                    if pe.vertices.len() > 12 {
+                        return None;
+                    }
                     let pts =
                         dedup_near_vertices(pe.vertices.iter().map(|v| [v.x, v.y]).collect());
                     if let [p0, p1, p2] = pts.as_slice() {
@@ -180,7 +189,9 @@ fn extract_triangle_vertices(e: &EntityType) -> Option<([f64; 2], [f64; 2], [f64
             }
             None
         }
-        EntityType::LwPolyline(lp) if lp.is_closed && lp.constant_width.abs() <= 1e-6 => {
+        EntityType::LwPolyline(lp)
+            if lp.is_closed && lp.constant_width.abs() <= 1e-6 && lp.vertices.len() <= 12 =>
+        {
             let pts = dedup_near_vertices(
                 lp.vertices
                     .iter()
@@ -251,6 +262,9 @@ fn extract_filled_tick_bar(e: &EntityType) -> Option<RawTickBar> {
             let [BoundaryEdge::Polyline(pe)] = bp.edges.as_slice() else {
                 return None;
             };
+            if pe.vertices.len() > 16 {
+                return None;
+            }
             (
                 dedup_near_vertices(pe.vertices.iter().map(|v| [v.x, v.y]).collect()),
                 h.common.handle,
@@ -509,8 +523,16 @@ fn parse_dim_text_value(raw: &str) -> Option<ParsedDimValue> {
     None
 }
 
-fn text_inside_axis_bubble(center: [f64; 2], h: f64, circles: &[RawCircleArc]) -> bool {
-    circles.iter().any(|c| {
+fn text_inside_axis_bubble(
+    center: [f64; 2],
+    h: f64,
+    circles: &[RawCircleArc],
+    circle_tree: &IdxTree,
+) -> bool {
+    let pad = 3.3 * h;
+    let env = AABB::from_corners([center[0] - pad, center[1] - pad], [center[0] + pad, center[1] + pad]);
+    circle_tree.locate_in_envelope_intersecting(env).any(|it| {
+        let c = &circles[it.data];
         c.is_full_circle
             && c.radius >= 0.35 * h
             && c.radius <= 3.2 * h
@@ -519,12 +541,13 @@ fn text_inside_axis_bubble(center: [f64; 2], h: f64, circles: &[RawCircleArc]) -
 }
 
 fn detect_open_arrows_and_ticks(
-    lines: &[RawLine],
-    ref_size: f64,
-    eps: f64,
+    ctx: (&[RawLine], &IdxTree),
+    ref_eps: (f64, f64),
     claimed: &HashSet<Handle>,
     out: &mut Vec<Terminator>,
 ) {
+    let (lines, line_tree) = ctx;
+    let (ref_size, eps) = ref_eps;
     let min_s = (0.15 * ref_size).max(eps * 4.0);
     let max_s = 4.5 * ref_size;
     let short_idxs: Vec<usize> = lines
@@ -576,7 +599,10 @@ fn detect_open_arrows_and_ticks(
             }
             let u = [bx / blen, by / blen];
             let u_theta = u[1].atan2(u[0]).rem_euclid(PI);
-            let has_spine = lines.iter().any(|sp| {
+            let r_sp = eps * 3.5;
+            let sp_env = AABB::from_corners([tip[0] - r_sp, tip[1] - r_sp], [tip[0] + r_sp, tip[1] + r_sp]);
+            let has_spine = line_tree.locate_in_envelope_intersecting(sp_env).any(|it| {
+                let sp = &lines[it.data];
                 sp.handle != la.handle
                     && sp.handle != lb.handle
                     && sp.len >= 1.6 * la.len
@@ -609,16 +635,23 @@ fn detect_open_arrows_and_ticks(
             continue;
         }
         let mid = [0.5 * (tk.p0[0] + tk.p1[0]), 0.5 * (tk.p0[1] + tk.p1[1])];
-        let Some(sp) = lines.iter().find(|l| {
-            l.handle != tk.handle
+        let r_sp = eps * 3.5;
+        let sp_env = AABB::from_corners([mid[0] - r_sp, mid[1] - r_sp], [mid[0] + r_sp, mid[1] + r_sp]);
+        let Some(sp) = line_tree.locate_in_envelope_intersecting(sp_env).find_map(|it| {
+            let l = &lines[it.data];
+            (l.handle != tk.handle
                 && l.len >= 2.2 * tk.len
                 && (30.0_f64.to_radians()..=60.0_f64.to_radians())
                     .contains(&angle_diff_pi(l.theta, tk.theta))
-                && point_to_seg_dist(mid, l.p0, l.p1) <= eps * 3.0
+                && point_to_seg_dist(mid, l.p0, l.p1) <= eps * 3.0)
+                .then_some(l)
         }) else {
             continue;
         };
-        let has_witness = lines.iter().any(|w| {
+        let r_w = eps * 4.0;
+        let w_env = AABB::from_corners([mid[0] - r_w, mid[1] - r_w], [mid[0] + r_w, mid[1] + r_w]);
+        let has_witness = line_tree.locate_in_envelope_intersecting(w_env).any(|it| {
+            let w = &lines[it.data];
             w.handle != tk.handle
                 && w.handle != sp.handle
                 && w.len >= 1.5 * tk.len
@@ -653,19 +686,70 @@ fn point_to_seg_dist(pt: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     dist2d(pt, [a[0] + t * dx, a[1] + t * dy])
 }
 
+fn build_circle_tree(circles: &[RawCircleArc]) -> IdxTree {
+    RTree::bulk_load(
+        circles
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                GeomWithData::new(
+                    Rectangle::from_corners(
+                        [c.center[0] - c.radius, c.center[1] - c.radius],
+                        [c.center[0] + c.radius, c.center[1] + c.radius],
+                    ),
+                    i,
+                )
+            })
+            .collect(),
+    )
+}
+
+fn build_line_tree(lines: &[RawLine]) -> IdxTree {
+    RTree::bulk_load(
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                GeomWithData::new(
+                    Rectangle::from_corners(
+                        [l.p0[0].min(l.p1[0]), l.p0[1].min(l.p1[1])],
+                        [l.p0[0].max(l.p1[0]), l.p0[1].max(l.p1[1])],
+                    ),
+                    i,
+                )
+            })
+            .collect(),
+    )
+}
+
+fn build_term_tree(terms: &[Terminator]) -> IdxTree {
+    RTree::bulk_load(
+        terms
+            .iter()
+            .enumerate()
+            .map(|(i, t)| GeomWithData::new(Rectangle::from_corners(t.tip, t.tip), i))
+            .collect(),
+    )
+}
+
+fn grow_bbox(b: &mut [f64; 4], x: f64, y: f64) {
+    b[0] = b[0].min(x);
+    b[1] = b[1].min(y);
+    b[2] = b[2].max(x);
+    b[3] = b[3].max(y);
+}
+
 fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
     let mut lines = Vec::new();
     let mut circles = Vec::new();
     let mut raw_texts = Vec::new();
     let mut closed_terms = Vec::new();
     let mut tick_bars = Vec::new();
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
     for e in doc.entities() {
         if let Some(term) = classify_closed_arrow(e) {
+            grow_bbox(&mut b, term.tip[0], term.tip[1]);
             closed_terms.push(term);
             continue;
         }
@@ -675,14 +759,11 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
         }
         match e {
             EntityType::Line(l) if l.start.z.abs() <= 1e-4 && l.end.z.abs() <= 1e-4 => {
-                let p0 = [l.start.x, l.start.y];
-                let p1 = [l.end.x, l.end.y];
+                let (p0, p1) = ([l.start.x, l.start.y], [l.end.x, l.end.y]);
                 let len = dist2d(p0, p1);
                 if len.is_finite() && len > 1e-5 {
-                    min_x = min_x.min(p0[0].min(p1[0]));
-                    min_y = min_y.min(p0[1].min(p1[1]));
-                    max_x = max_x.max(p0[0].max(p1[0]));
-                    max_y = max_y.max(p0[1].max(p1[1]));
+                    grow_bbox(&mut b, p0[0], p0[1]);
+                    grow_bbox(&mut b, p1[0], p1[1]);
                     let mut theta = (p1[1] - p0[1]).atan2(p1[0] - p0[0]).rem_euclid(PI);
                     if (PI - theta) < 0.25_f64.to_radians() {
                         theta = 0.0;
@@ -698,6 +779,8 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
                 }
             }
             EntityType::Circle(c) if c.radius.is_finite() && c.radius > 1e-5 => {
+                grow_bbox(&mut b, c.center.x - c.radius, c.center.y - c.radius);
+                grow_bbox(&mut b, c.center.x + c.radius, c.center.y + c.radius);
                 circles.push(RawCircleArc {
                     center: [c.center.x, c.center.y],
                     radius: c.radius,
@@ -705,54 +788,60 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
                 });
             }
             EntityType::Arc(a) if a.radius.is_finite() && a.radius > 1e-5 => {
+                grow_bbox(&mut b, a.center.x - a.radius, a.center.y - a.radius);
+                grow_bbox(&mut b, a.center.x + a.radius, a.center.y + a.radius);
                 circles.push(RawCircleArc {
                     center: [a.center.x, a.center.y],
                     radius: a.radius,
                     is_full_circle: false,
                 });
             }
-            EntityType::Text(t) => {
-                let h = t.height.abs();
-                if h.is_finite() && h > 1e-5 {
-                    let rot = t.rotation;
-                    let est_w = (t.value.chars().count() as f64) * h * 0.58 * t.width_factor.max(0.4);
-                    let cx = t.insertion_point.x + 0.5 * est_w * rot.cos() - 0.5 * h * rot.sin();
-                    let cy = t.insertion_point.y + 0.5 * est_w * rot.sin() + 0.5 * h * rot.cos();
-                    raw_texts.push((t.common.handle, t.value.clone(), [cx, cy], h, rot));
-                }
+            EntityType::Text(t) if t.height.abs().is_finite() && t.height.abs() > 1e-5 => {
+                let (h, rot) = (t.height.abs(), t.rotation);
+                let est_w = (t.value.chars().count() as f64) * h * 0.58 * t.width_factor.max(0.4);
+                let cx = t.insertion_point.x + 0.5 * est_w * rot.cos() - 0.5 * h * rot.sin();
+                let cy = t.insertion_point.y + 0.5 * est_w * rot.sin() + 0.5 * h * rot.cos();
+                raw_texts.push((t.common.handle, t.value.clone(), [cx, cy], h, rot));
             }
-            EntityType::MText(m) => {
-                let h = m.height.abs();
-                if h.is_finite() && h > 1e-5 {
-                    let clean = crate::text_decode::strip_mtext_formatting(&m.value);
-                    let rot = m.rotation;
-                    let cx = m.insertion_point.x;
-                    let cy = m.insertion_point.y;
-                    raw_texts.push((m.common.handle, clean, [cx, cy], h, rot));
-                }
+            EntityType::MText(m) if m.height.abs().is_finite() && m.height.abs() > 1e-5 => {
+                let clean = crate::text_decode::strip_mtext_formatting(&m.value);
+                raw_texts.push((
+                    m.common.handle,
+                    clean,
+                    [m.insertion_point.x, m.insertion_point.y],
+                    m.height.abs(),
+                    m.rotation,
+                ));
             }
             _ => {}
         }
     }
 
-    let mut texts = Vec::new();
-    for (handle, raw, center, height, rot) in raw_texts {
-        if text_inside_axis_bubble(center, height, &circles) {
-            continue;
-        }
-        if let Some(parsed) = parse_dim_text_value(&raw) {
-            texts.push(DimTextCand {
+    let circle_tree = build_circle_tree(&circles);
+    let texts: Vec<DimTextCand> = raw_texts
+        .into_iter()
+        .filter(|(_, _, center, height, _)| {
+            !text_inside_axis_bubble(*center, *height, &circles, &circle_tree)
+        })
+        .filter_map(|(handle, raw, center, height, rot)| {
+            parse_dim_text_value(&raw).map(|parsed| DimTextCand {
                 handle,
                 raw,
                 center,
                 height,
                 rot,
                 parsed,
-            });
-        }
-    }
-
-    let sheet_diag = ((max_x - min_x).hypot(max_y - min_y)).max(10.0);
+            })
+        })
+        .collect();
+    let sheet_bbox = if b.iter().all(|v| v.is_finite()) {
+        b
+    } else {
+        [0.0, 0.0, 10.0, 10.0]
+    };
+    let sheet_diag = (sheet_bbox[2] - sheet_bbox[0])
+        .hypot(sheet_bbox[3] - sheet_bbox[1])
+        .max(10.0);
     let mut arrow_sizes: Vec<f64> = closed_terms.iter().map(|t| t.size).collect();
     let mut text_hs: Vec<f64> = texts.iter().map(|t| t.height).collect();
     let ref_size = if !text_hs.is_empty() {
@@ -764,37 +853,30 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
     };
     let perp_tol = (0.04 * ref_size).max(sheet_diag * 1.5e-4).max(1e-3);
 
+    // Every linear or radial dimension candidate requires a parseable DimTextCand.
+    if texts.is_empty() {
+        return ScenePrims {
+            lines: Vec::new(),
+            circles,
+            texts,
+            terms: Vec::new(),
+            line_tree: RTree::new(),
+            circle_tree,
+            term_tree: RTree::new(),
+            sheet_bbox,
+            ref_size,
+            perp_tol,
+        };
+    }
+
     closed_terms.retain(|t| (0.12 * ref_size..=4.5 * ref_size).contains(&t.size));
-    let line_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            GeomWithData::new(
-                Rectangle::from_corners(
-                    [l.p0[0].min(l.p1[0]), l.p0[1].min(l.p1[1])],
-                    [l.p0[0].max(l.p1[0]), l.p0[1].max(l.p1[1])],
-                ),
-                i,
-            )
-        })
-        .collect();
-    let line_tree = RTree::bulk_load(line_items);
+    let line_tree = build_line_tree(&lines);
     let mut terms = closed_terms;
     resolve_filled_tick_bars(&tick_bars, &lines, &line_tree, (ref_size, perp_tol), &mut terms);
-    let claimed: HashSet<Handle> = terms
-        .iter()
-        .flat_map(|t| t.handles.iter().copied())
-        .collect();
-    detect_open_arrows_and_ticks(&lines, ref_size, perp_tol, &claimed, &mut terms);
-
-    ScenePrims {
-        lines,
-        circles,
-        texts,
-        terms,
-        ref_size,
-        perp_tol,
-    }
+    let claimed: HashSet<Handle> = terms.iter().flat_map(|t| t.handles.iter().copied()).collect();
+    detect_open_arrows_and_ticks((&lines, &line_tree), (ref_size, perp_tol), &claimed, &mut terms);
+    let term_tree = build_term_tree(&terms);
+    ScenePrims { lines, circles, texts, terms, line_tree, circle_tree, term_tree, sheet_bbox, ref_size, perp_tol }
 }
 
 fn find_witness_at_tip(
@@ -808,11 +890,15 @@ fn find_witness_at_tip(
     let tip_n = tip[0] * axis_n[0] + tip[1] * axis_n[1];
     let axis_theta = axis_u[1].atan2(axis_u[0]).rem_euclid(PI);
     let max_overshoot = 3.2 * arrow_size.max(prims.ref_size);
+    let reach_tol = (prims.perp_tol * 2.5).max(0.55 * arrow_size);
+    let r = reach_tol + prims.perp_tol * 3.0;
+    let env = AABB::from_corners([tip[0] - r, tip[1] - r], [tip[0] + r, tip[1] + r]);
     let mut owned_handles = Vec::new();
     let mut best_origin: Option<([f64; 2], f64)> = None;
     let mut saw_any = false;
 
-    for l in &prims.lines {
+    for it in prims.line_tree.locate_in_envelope_intersecting(env) {
+        let l = &prims.lines[it.data];
         if (angle_diff_pi(l.theta, axis_theta) - FRAC_PI_2).abs() > 5.0_f64.to_radians() {
             continue;
         }
@@ -828,7 +914,6 @@ fn find_witness_at_tip(
         } else {
             (n1, n0, l.p1, l.p0)
         };
-        let reach_tol = (prims.perp_tol * 2.5).max(0.55 * arrow_size);
         if n_min > reach_tol || n_max < -reach_tol {
             continue;
         }
@@ -850,6 +935,44 @@ fn find_witness_at_tip(
     (owned_handles, best_origin.map(|(p, _)| p), saw_any)
 }
 
+fn for_each_in_segment_tube(
+    tree: &IdxTree,
+    seg: ([f64; 2], [f64; 2]),
+    pad: f64,
+    mut stop_on: impl FnMut(usize) -> bool,
+) -> bool {
+    let (a, b) = seg;
+    let span = dist2d(a, b);
+    let step = (8.0 * pad).max(1e-3);
+    let steps = ((span / step).ceil() as usize).clamp(1, 64);
+    if steps == 1 {
+        let env = AABB::from_corners(
+            [a[0].min(b[0]) - pad, a[1].min(b[1]) - pad],
+            [a[0].max(b[0]) + pad, a[1].max(b[1]) + pad],
+        );
+        return tree
+            .locate_in_envelope_intersecting(env)
+            .any(|it| stop_on(it.data));
+    }
+    let mut seen = HashSet::new();
+    for s in 0..steps {
+        let t0 = (s as f64) / (steps as f64);
+        let t1 = ((s + 1) as f64) / (steps as f64);
+        let p0 = [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0];
+        let p1 = [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
+        let env = AABB::from_corners(
+            [p0[0].min(p1[0]) - pad, p0[1].min(p1[1]) - pad],
+            [p0[0].max(p1[0]) + pad, p0[1].max(p1[1]) + pad],
+        );
+        for it in tree.locate_in_envelope_intersecting(env) {
+            if seen.insert(it.data) && stop_on(it.data) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn verify_spine_lines(
     t1: &Terminator,
     t2: &Terminator,
@@ -868,6 +991,7 @@ fn verify_spine_lines(
             + (t2.tip[0] * axis_n[0] + t2.tip[1] * axis_n[1]));
     let axis_theta = axis_u[1].atan2(axis_u[0]).rem_euclid(PI);
     let pad = 3.5 * t1.size.max(t2.size);
+    let r = pad + prims.perp_tol * 3.0;
     let mut spine_handles = Vec::new();
     let mut covered = 0.0_f64;
     let mut touches_left = false;
@@ -875,25 +999,26 @@ fn verify_spine_lines(
     let b1_u = t1.base[0] * axis_u[0] + t1.base[1] * axis_u[1];
     let b2_u = t2.base[0] * axis_u[0] + t2.base[1] * axis_u[1];
 
-    for l in &prims.lines {
+    for_each_in_segment_tube(&prims.line_tree, (t1.tip, t2.tip), r, |line_idx| {
+        let l = &prims.lines[line_idx];
         if t1.handles.contains(&l.handle) || t2.handles.contains(&l.handle) {
-            continue;
+            return false;
         }
         if angle_diff_pi(l.theta, axis_theta) > 2.0_f64.to_radians() {
-            continue;
+            return false;
         }
         let ln0 = l.p0[0] * axis_n[0] + l.p0[1] * axis_n[1];
         let ln1 = l.p1[0] * axis_n[0] + l.p1[1] * axis_n[1];
         if (ln0 - spine_n).abs() > prims.perp_tol * 2.0
             || (ln1 - spine_n).abs() > prims.perp_tol * 2.0
         {
-            continue;
+            return false;
         }
         let lu0 = l.p0[0] * axis_u[0] + l.p0[1] * axis_u[1];
         let lu1 = l.p1[0] * axis_u[0] + l.p1[1] * axis_u[1];
         let (s0, s1) = if lu0 <= lu1 { (lu0, lu1) } else { (lu1, lu0) };
         if s0 < u1 - pad || s1 > u2 + pad {
-            continue;
+            return false;
         }
         let ov = (s1.min(u2) - s0.max(u1)).max(0.0);
         if ov > prims.perp_tol || (s1 - s0) >= 0.4 * t1.size {
@@ -916,7 +1041,8 @@ fn verify_spine_lines(
                 touches_right = true;
             }
         }
-    }
+        false
+    });
     if spine_handles.is_empty() || !(touches_left && touches_right) {
         return None;
     }
@@ -968,16 +1094,149 @@ fn match_linear_text(
     best.map(|(i, _)| i)
 }
 
+fn collect_left_spine_rays(ti: &Terminator, prims: &ScenePrims) -> Vec<[f64; 2]> {
+    let ti_th = ti.inward_u[1].atan2(ti.inward_u[0]).rem_euclid(PI);
+    let r_touch = 1.6 * ti.size + prims.perp_tol * 6.0;
+    let touch_env = AABB::from_corners(
+        [ti.tip[0] - r_touch, ti.tip[1] - r_touch],
+        [ti.tip[0] + r_touch, ti.tip[1] + r_touch],
+    );
+    let mut rays: Vec<[f64; 2]> = Vec::new();
+    for it in prims.line_tree.locate_in_envelope_intersecting(touch_env) {
+        let l = &prims.lines[it.data];
+        if ti.handles.contains(&l.handle) || point_to_seg_dist(ti.tip, l.p0, l.p1) > r_touch {
+            continue;
+        }
+        let d = angle_diff_pi(l.theta, ti_th);
+        let ok = if ti.kind == TermKind::Arrow {
+            d <= 14.0_f64.to_radians()
+        } else {
+            d <= 6.0_f64.to_radians() || (d - FRAC_PI_2).abs() <= 6.0_f64.to_radians()
+        };
+        if !ok {
+            continue;
+        }
+        let (s, c) = l.theta.sin_cos();
+        let u = if c > 0.0 || (c.abs() <= 1e-12 && s >= 0.0) {
+            [c, s]
+        } else {
+            [-c, -s]
+        };
+        if !rays
+            .iter()
+            .any(|p| (p[0] * u[0] + p[1] * u[1]).clamp(-1.0, 1.0).acos() <= 1.5_f64.to_radians())
+        {
+            rays.push(u);
+        }
+    }
+    rays
+}
+
+fn ray_has_linear_text(
+    origin: [f64; 2],
+    u_ray: [f64; 2],
+    prims: &ScenePrims,
+    used_texts: &HashSet<Handle>,
+) -> bool {
+    let n_ray = [-u_ray[1], u_ray[0]];
+    let ray_th = u_ray[1].atan2(u_ray[0]).rem_euclid(PI);
+    prims.texts.iter().any(|tc| {
+        if used_texts.contains(&tc.handle) || !matches!(tc.parsed, ParsedDimValue::Linear { .. }) {
+            return false;
+        }
+        let rot_pi = tc.rot.rem_euclid(PI);
+        if angle_diff_pi(rot_pi, ray_th) > 16.5_f64.to_radians()
+            && angle_diff_pi(rot_pi, 0.0) > 14.5_f64.to_radians()
+        {
+            return false;
+        }
+        let dx = tc.center[0] - origin[0];
+        let dy = tc.center[1] - origin[1];
+        let u_tc = dx * u_ray[0] + dy * u_ray[1];
+        let n_tc = dx * n_ray[0] + dy * n_ray[1];
+        u_tc >= -4.5 * tc.height - 3.0 * prims.perp_tol
+            && n_tc.abs() <= 3.8 * tc.height + u_tc.abs() * 0.045 + 4.0 * prims.perp_tol
+    })
+}
+
+fn ray_sheet_max_t(origin: [f64; 2], u_ray: [f64; 2], bbox: [f64; 4], pad: f64) -> f64 {
+    let min_x = bbox[0] - pad;
+    let min_y = bbox[1] - pad;
+    let max_x = bbox[2] + pad;
+    let max_y = bbox[3] + pad;
+    let tx = if u_ray[0] > 1e-12 {
+        (max_x - origin[0]) / u_ray[0]
+    } else if u_ray[0] < -1e-12 {
+        (min_x - origin[0]) / u_ray[0]
+    } else {
+        f64::INFINITY
+    };
+    let ty = if u_ray[1] > 1e-12 {
+        (max_y - origin[1]) / u_ray[1]
+    } else if u_ray[1] < -1e-12 {
+        (min_y - origin[1]) / u_ray[1]
+    } else {
+        f64::INFINITY
+    };
+    tx.min(ty).max(0.0)
+}
+
 fn find_best_forward_partner(
     i: usize,
     prims: &ScenePrims,
     used_as_end: &HashSet<usize>,
+    used_texts: &HashSet<Handle>,
 ) -> Option<(usize, f64, Vec<Handle>)> {
-    let n = prims.terms.len();
     let ti = &prims.terms[i];
-    let mut best: Option<(usize, f64, Vec<Handle>)> = None;
+    let rays = collect_left_spine_rays(ti, prims);
+    if rays.is_empty() {
+        return None;
+    }
+    let active_rays: Vec<[f64; 2]> = rays
+        .into_iter()
+        .filter(|&u| ray_has_linear_text(ti.tip, u, prims, used_texts))
+        .collect();
+    if active_rays.is_empty() {
+        return None;
+    }
+    let mut seen_j: HashSet<usize> = HashSet::new();
+    let mut cand_js: Vec<usize> = Vec::new();
+    let r_out = 8.5 * prims.ref_size + 2.0 * ti.size;
+    let out_env = AABB::from_corners(
+        [ti.tip[0] - r_out, ti.tip[1] - r_out],
+        [ti.tip[0] + r_out, ti.tip[1] + r_out],
+    );
+    for it in prims.term_tree.locate_in_envelope_intersecting(out_env) {
+        if seen_j.insert(it.data) {
+            cand_js.push(it.data);
+        }
+    }
+    let tile_len = (8.0 * prims.ref_size).max(1.0);
+    for u_ray in &active_rays {
+        let max_t = ray_sheet_max_t(ti.tip, *u_ray, prims.sheet_bbox, 4.0 * prims.ref_size);
+        let steps = ((max_t / tile_len).ceil() as usize).clamp(1, 64);
+        for s in 0..steps {
+            let t0 = max_t * (s as f64) / (steps as f64);
+            let t1 = max_t * ((s + 1) as f64) / (steps as f64);
+            let p0 = [ti.tip[0] + u_ray[0] * t0, ti.tip[1] + u_ray[1] * t0];
+            let p1 = [ti.tip[0] + u_ray[0] * t1, ti.tip[1] + u_ray[1] * t1];
+            let w = t1 * 0.042 + 2.0 * ti.size + 4.0 * prims.perp_tol;
+            let env = AABB::from_corners(
+                [p0[0].min(p1[0]) - w, p0[1].min(p1[1]) - w],
+                [p0[0].max(p1[0]) + w, p0[1].max(p1[1]) + w],
+            );
+            for it in prims.term_tree.locate_in_envelope_intersecting(env) {
+                if seen_j.insert(it.data) {
+                    cand_js.push(it.data);
+                }
+            }
+        }
+    }
+    cand_js.sort_by(|&a, &b| {
+        dist2d(ti.tip, prims.terms[a].tip).total_cmp(&dist2d(ti.tip, prims.terms[b].tip))
+    });
 
-    for j in 0..n {
+    for j in cand_js {
         if i == j || used_as_end.contains(&j) || ti.kind != prims.terms[j].kind {
             continue;
         }
@@ -990,9 +1249,7 @@ fn find_best_forward_partner(
             continue;
         }
         let span = dx.hypot(dy);
-        if span <= 1.2 * ti.size.max(tj.size)
-            || best.as_ref().is_some_and(|(_, prev_s, _)| span >= *prev_s)
-        {
+        if span <= 1.2 * ti.size.max(tj.size) {
             continue;
         }
         let axis_u = [dx / span, dy / span];
@@ -1016,7 +1273,8 @@ fn find_best_forward_partner(
         let ni = ti.tip[0] * axis_n[0] + ti.tip[1] * axis_n[1];
         let ui = ti.tip[0] * axis_u[0] + ti.tip[1] * axis_u[1];
         let uj = ui + span;
-        let blocked = (0..n).any(|k| {
+        let bpad = prims.perp_tol * 3.0;
+        let blocked = for_each_in_segment_tube(&prims.term_tree, (ti.tip, tj.tip), bpad, |k| {
             if k == i || k == j {
                 return false;
             }
@@ -1031,10 +1289,10 @@ fn find_best_forward_partner(
             continue;
         }
         if let Some(sp_handles) = verify_spine_lines(ti, tj, axis_u, axis_n, prims) {
-            best = Some((j, span, sp_handles));
+            return Some((j, span, sp_handles));
         }
     }
-    best
+    None
 }
 
 fn assemble_linear_candidates(
@@ -1051,7 +1309,8 @@ fn assemble_linear_candidates(
         if used_as_start.contains(&i) {
             continue;
         }
-        let Some((j, span, spine_handles)) = find_best_forward_partner(i, prims, &used_as_end)
+        let Some((j, span, spine_handles)) =
+            find_best_forward_partner(i, prims, &used_as_end, used_texts)
         else {
             continue;
         };
@@ -1170,25 +1429,44 @@ fn assemble_radial_candidates(
             if dist2d(tc.center, term.tip) > 18.0 * tc.height.max(term.size) {
                 continue;
             }
-            let Some(ca) = prims.circles.iter().find(|c| {
-                (dist2d(term.tip, c.center) - c.radius).abs() <= prims.perp_tol * 3.0
-                    && {
+            let r_rad = prims.perp_tol * 3.5;
+            let c_env = AABB::from_corners(
+                [term.tip[0] - r_rad, term.tip[1] - r_rad],
+                [term.tip[0] + r_rad, term.tip[1] + r_rad],
+            );
+            let Some(ca) = prims
+                .circle_tree
+                .locate_in_envelope_intersecting(c_env)
+                .find_map(|it| {
+                    let c = &prims.circles[it.data];
+                    ((dist2d(term.tip, c.center) - c.radius).abs() <= prims.perp_tol * 3.0 && {
                         let rx = term.tip[0] - c.center[0];
                         let ry = term.tip[1] - c.center[1];
                         let rlen = rx.hypot(ry).max(1e-9);
                         (rx / rlen * term.inward_u[0] + ry / rlen * term.inward_u[1]).abs() >= 0.96
-                    }
-            }) else {
+                    })
+                    .then_some(c)
+                })
+            else {
                 continue;
             };
-            let spine = prims.lines.iter().find(|l| {
-                !term.handles.contains(&l.handle)
-                    && (dist2d(l.p0, term.tip) <= prims.perp_tol * 3.0
-                        || dist2d(l.p0, term.base) <= prims.perp_tol * 3.0
-                        || dist2d(l.p1, term.tip) <= prims.perp_tol * 3.0
-                        || dist2d(l.p1, term.base) <= prims.perp_tol * 3.0)
-                    && point_to_seg_dist(tc.center, l.p0, l.p1) <= 3.5 * tc.height
-            });
+            let l_env = AABB::from_corners(
+                [term.tip[0].min(term.base[0]) - r_rad, term.tip[1].min(term.base[1]) - r_rad],
+                [term.tip[0].max(term.base[0]) + r_rad, term.tip[1].max(term.base[1]) + r_rad],
+            );
+            let spine = prims
+                .line_tree
+                .locate_in_envelope_intersecting(l_env)
+                .find_map(|it| {
+                    let l = &prims.lines[it.data];
+                    (!term.handles.contains(&l.handle)
+                        && (dist2d(l.p0, term.tip) <= prims.perp_tol * 3.0
+                            || dist2d(l.p0, term.base) <= prims.perp_tol * 3.0
+                            || dist2d(l.p1, term.tip) <= prims.perp_tol * 3.0
+                            || dist2d(l.p1, term.base) <= prims.perp_tol * 3.0)
+                        && point_to_seg_dist(tc.center, l.p0, l.p1) <= 3.5 * tc.height)
+                        .then_some(l)
+                });
             let Some(sp) = spine else {
                 continue;
             };

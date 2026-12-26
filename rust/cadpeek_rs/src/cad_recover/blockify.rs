@@ -57,6 +57,7 @@ pub(crate) struct SingletonSymbolRoi {
 pub(crate) struct BlockifyReport {
     pub blocks_recovered: usize,
     pub inserts_recovered: usize,
+    pub attributes_recovered: usize,
     pub primitives_replaced: usize,
     pub recovered_blocks: Vec<RecoveredBlockSummary>,
     pub recovered_blocks_truncated: bool,
@@ -94,6 +95,8 @@ struct SubgraphCand {
     centroid: [f64; 2],
     total_len: f64,
     diag: f64,
+    rho_diag: f64,
+    rho_shape: f64,
     type_sig: [u16; 6],
 }
 
@@ -287,7 +290,15 @@ fn sample_entity_2d(e: &EntityType) -> Option<Prim2D> {
     }
 }
 
+fn bboxes_overlap(a: [f64; 4], b: [f64; 4], pad: f64) -> bool {
+    a[0] <= b[2] + pad && a[2] >= b[0] - pad && a[1] <= b[3] + pad && a[3] >= b[1] - pad
+}
+
 fn prim_touches_or_encloses(a: &Prim2D, b: &Prim2D, eps: f64) -> bool {
+    let pad = eps * 2.5;
+    if !bboxes_overlap(a.bbox, b.bbox, pad) {
+        return false;
+    }
     if matches!(a.kind, PrimKind::ClosedPoly | PrimKind::Circle) && bbox_contains(a.bbox, b.bbox, eps)
     {
         return true;
@@ -298,12 +309,46 @@ fn prim_touches_or_encloses(a: &Prim2D, b: &Prim2D, eps: f64) -> bool {
     }
     for pa in &a.samples {
         for pb in &b.samples {
-            if (pa[0] - pb[0]).hypot(pa[1] - pb[1]) <= eps * 2.5 {
+            if (pa[0] - pb[0]).hypot(pa[1] - pb[1]) <= pad {
                 return true;
             }
         }
     }
     false
+}
+
+/// Probe R*-tree along segment AABBs for large/long primitives so 200m diagonal contour lines
+/// do not scan tens of thousands of unrelated entities inside their bounding rectangle.
+fn for_each_touch_candidate(
+    p: &Prim2D,
+    tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    eps: f64,
+    mut visit: impl FnMut(usize),
+) {
+    let pad = 2.5 * eps;
+    let max_dim = (p.bbox[2] - p.bbox[0]).max(p.bbox[3] - p.bbox[1]);
+    if max_dim <= 16.0 * eps || p.samples.len() < 2 {
+        let env = AABB::from_corners(
+            [p.bbox[0] - pad, p.bbox[1] - pad],
+            [p.bbox[2] + pad, p.bbox[3] + pad],
+        );
+        for it in tree.locate_in_envelope_intersecting(env) {
+            visit(it.data);
+        }
+        return;
+    }
+    let mut seen = HashSet::new();
+    for w in p.samples.windows(2) {
+        let env = AABB::from_corners(
+            [w[0][0].min(w[1][0]) - pad, w[0][1].min(w[1][1]) - pad],
+            [w[0][0].max(w[1][0]) + pad, w[0][1].max(w[1][1]) + pad],
+        );
+        for it in tree.locate_in_envelope_intersecting(env) {
+            if seen.insert(it.data) {
+                visit(it.data);
+            }
+        }
+    }
 }
 
 /// Reject 1D parallel-line bundles (stairs/hatch lines) and inline double/triple-line wall piers
@@ -418,18 +463,21 @@ fn passes_pair_boundary_gate(
         return true;
     };
     let (a, b) = (&prims[*i0], &prims[*i1]);
-    let pad = 3.0 * eps;
-    let env = AABB::from_corners(
-        [a.bbox[0].min(b.bbox[0]) - pad, a.bbox[1].min(b.bbox[1]) - pad],
-        [a.bbox[2].max(b.bbox[2]) + pad, a.bbox[3].max(b.bbox[3]) + pad],
-    );
-    let touches_external = tree.locate_in_envelope_intersecting(env).any(|it| {
-        let k = it.data;
-        k != *i0
-            && k != *i1
-            && (prim_touches_or_encloses(a, &prims[k], eps)
-                || prim_touches_or_encloses(b, &prims[k], eps))
-    });
+    let mut touches_external = false;
+    for p_ext in [a, b] {
+        for_each_touch_candidate(p_ext, tree, eps, |k| {
+            if !touches_external
+                && k != *i0
+                && k != *i1
+                && prim_touches_or_encloses(p_ext, &prims[k], eps)
+            {
+                touches_external = true;
+            }
+        });
+        if touches_external {
+            break;
+        }
+    }
     if !touches_external {
         return true;
     }
@@ -515,12 +563,39 @@ fn build_subgraph_cand(idxs: Vec<usize>, prims: &[Prim2D]) -> SubgraphCand {
     } else {
         [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)]
     };
+    let diag = (max_x - min_x).hypot(max_y - min_y);
+    let rho_diag = (diag / total_len.max(1e-9)).clamp(0.0, 2.0);
+    let (mut sx, mut sy, mut cnt) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &i in &sorted {
+        for p in &prims[i].samples {
+            sx += p[0];
+            sy += p[1];
+            cnt += 1.0;
+        }
+    }
+    let (mx, my) = (sx / cnt.max(1.0), sy / cnt.max(1.0));
+    let (mut cxx, mut cyy, mut cxy) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &i in &sorted {
+        for p in &prims[i].samples {
+            let (dx, dy) = (p[0] - mx, p[1] - my);
+            cxx += dx * dx;
+            cyy += dy * dy;
+            cxy += dx * dy;
+        }
+    }
+    let tr = (cxx + cyy) / cnt.max(1.0);
+    let disc = (((cxx - cyy) / cnt.max(1.0)).powi(2) + 4.0 * (cxy / cnt.max(1.0)).powi(2)).sqrt();
+    let max_std = (0.5 * (tr + disc)).max(1e-12).sqrt();
+    let min_std = (0.5 * (tr - disc)).max(0.0).sqrt();
+    let rho_shape = (min_std / max_std).clamp(0.0, 1.0);
     SubgraphCand {
         prim_idxs: sorted,
         handles,
         centroid,
         total_len,
-        diag: (max_x - min_x).hypot(max_y - min_y),
+        diag,
+        rho_diag,
+        rho_shape,
         type_sig,
     }
 }
@@ -575,10 +650,31 @@ fn anchor_sector_obb_members(
         v1 = v1.max(v);
     }
     let pad = 3.5 * eps;
-    let env = AABB::from_corners(
-        [a.bbox[0] - chord_len, a.bbox[1] - chord_len],
-        [a.bbox[2] + chord_len, a.bbox[3] + chord_len],
-    );
+    let u_lo = u0 - pad;
+    let u_hi = u1 + pad;
+    let v_lo = v0 - pad;
+    let v_hi = v1 + pad;
+    let det = e1[0] * e2[1] - e1[1] * e2[0];
+    let env = if det.abs() > 1e-6 {
+        let mut bx0 = f64::INFINITY;
+        let mut by0 = f64::INFINITY;
+        let mut bx1 = f64::NEG_INFINITY;
+        let mut by1 = f64::NEG_INFINITY;
+        for (u, v) in [(u_lo, v_lo), (u_lo, v_hi), (u_hi, v_lo), (u_hi, v_hi)] {
+            let x = (e2[1] * u - e1[1] * v) / det;
+            let y = (-e2[0] * u + e1[0] * v) / det;
+            bx0 = bx0.min(x);
+            by0 = by0.min(y);
+            bx1 = bx1.max(x);
+            by1 = by1.max(y);
+        }
+        AABB::from_corners([bx0, by0], [bx1, by1])
+    } else {
+        AABB::from_corners(
+            [a.bbox[0] - chord_len, a.bbox[1] - chord_len],
+            [a.bbox[2] + chord_len, a.bbox[3] + chord_len],
+        )
+    };
     let mut members = Vec::new();
     for it in tree.locate_in_envelope_intersecting(env) {
         let cand = &prims[it.data];
@@ -588,10 +684,13 @@ fn anchor_sector_obb_members(
         let inside = cand.samples.iter().all(|s| {
             let u = s[0] * e1[0] + s[1] * e1[1];
             let v = s[0] * e2[0] + s[1] * e2[1];
-            u >= u0 - pad && u <= u1 + pad && v >= v0 - pad && v <= v1 + pad
+            u >= u_lo && u <= u_hi && v >= v_lo && v <= v_hi
         });
         if inside {
             members.push(it.data);
+            if members.len() > MAX_SUBGRAPH_PRIMS {
+                return None;
+            }
         }
     }
     (members.len() >= MIN_SUBGRAPH_PRIMS && members.len() <= MAX_SUBGRAPH_PRIMS).then_some(members)
@@ -617,27 +716,50 @@ fn extract_candidate_subgraphs(
         }
     };
 
-    // Extractor A: Connected / strictly-enclosed local spatial islands.
+    // Extractor A: Connected / strictly-enclosed local spatial islands (segment-envelope pruned).
     let mut uf = UnionFind::new(prims.len());
     for (i, p) in prims.iter().enumerate() {
         let d_i = (p.bbox[2] - p.bbox[0]).hypot(p.bbox[3] - p.bbox[1]);
         if d_i > max_span {
             continue;
         }
-        let env = AABB::from_corners(
-            [p.bbox[0] - 2.5 * eps, p.bbox[1] - 2.5 * eps],
-            [p.bbox[2] + 2.5 * eps, p.bbox[3] + 2.5 * eps],
-        );
-        for other in tree.locate_in_envelope_intersecting(env) {
-            let j = other.data;
-            if j <= i {
-                continue;
+        let check_enclosure = matches!(p.kind, PrimKind::ClosedPoly | PrimKind::Circle) && {
+            let env = AABB::from_corners(
+                [p.bbox[0] - 2.5 * eps, p.bbox[1] - 2.5 * eps],
+                [p.bbox[2] + 2.5 * eps, p.bbox[3] + 2.5 * eps],
+            );
+            tree.locate_in_envelope_intersecting(env)
+                .take(MAX_SUBGRAPH_PRIMS * 2 + 1)
+                .count()
+                <= MAX_SUBGRAPH_PRIMS * 2
+        };
+        if check_enclosure {
+            let env = AABB::from_corners(
+                [p.bbox[0] - 2.5 * eps, p.bbox[1] - 2.5 * eps],
+                [p.bbox[2] + 2.5 * eps, p.bbox[3] + 2.5 * eps],
+            );
+            for other in tree.locate_in_envelope_intersecting(env) {
+                let j = other.data;
+                if j <= i {
+                    continue;
+                }
+                let q = &prims[j];
+                let d_j = (q.bbox[2] - q.bbox[0]).hypot(q.bbox[3] - q.bbox[1]);
+                if d_j <= max_span && p.layer == q.layer && prim_touches_or_encloses(p, q, eps) {
+                    uf.union(i, j);
+                }
             }
-            let q = &prims[j];
-            let d_j = (q.bbox[2] - q.bbox[0]).hypot(q.bbox[3] - q.bbox[1]);
-            if d_j <= max_span && p.layer == q.layer && prim_touches_or_encloses(p, q, eps) {
-                uf.union(i, j);
-            }
+        } else {
+            for_each_touch_candidate(p, tree, eps, |j| {
+                if j <= i {
+                    return;
+                }
+                let q = &prims[j];
+                let d_j = (q.bbox[2] - q.bbox[0]).hypot(q.bbox[3] - q.bbox[1]);
+                if d_j <= max_span && p.layer == q.layer && prim_touches_or_encloses(p, q, eps) {
+                    uf.union(i, j);
+                }
+            });
         }
     }
     let mut comp_map: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -667,6 +789,7 @@ fn extract_candidate_subgraphs(
         );
         let aabb_members: Vec<usize> = tree
             .locate_in_envelope_intersecting(env)
+            .take(MAX_SUBGRAPH_PRIMS * 12)
             .map(|it| it.data)
             .filter(|&j| prims[j].layer == a.layer && bbox_contains(a.bbox, prims[j].bbox, pad))
             .take(MAX_SUBGRAPH_PRIMS + 1)
@@ -691,17 +814,18 @@ fn transform_local_pt(local: [f64; 2], pose: Pose2D, target_c: [f64; 2]) -> [f64
     ]
 }
 
-fn prim_pair_matches(
+fn prim_pair_match_cost(
     p0: &Prim2D,
     c0: [f64; 2],
     p1: &Prim2D,
     c1: [f64; 2],
     pose_tol: (Pose2D, f64),
-) -> bool {
+) -> Option<f64> {
     let (pose, tol) = pose_tol;
     if p0.kind != p1.kind || p0.layer != p1.layer || (p0.length - p1.length).abs() > tol * 3.0 {
-        return false;
+        return None;
     }
+    let mut max_d = 0.0_f64;
     for &s0 in &p0.samples {
         let mapped = transform_local_pt([s0[0] - c0[0], s0[1] - c0[1]], pose, c1);
         let min_d = p1
@@ -710,10 +834,11 @@ fn prim_pair_matches(
             .map(|s1| (mapped[0] - s1[0]).hypot(mapped[1] - s1[1]))
             .fold(f64::INFINITY, f64::min);
         if min_d > tol * 2.2 {
-            return false;
+            return None;
         }
+        max_d = max_d.max(min_d);
     }
-    true
+    Some(max_d)
 }
 
 fn farthest_feature_angles(cand: &SubgraphCand, prims: &[Prim2D]) -> Vec<f64> {
@@ -777,23 +902,14 @@ fn find_isometry_pose(
                 rot_rad: (a1 - base_a0).rem_euclid(TAU),
                 sy,
             };
-            let mut matched = vec![false; m];
-            let all_ok = tmpl.prim_idxs.iter().all(|&pi| {
-                if let Some(pos) = (0..m).find(|&k| {
-                    !matched[k]
-                        && prim_pair_matches(
-                            &prims[pi],
-                            tmpl.centroid,
-                            &prims[inst.prim_idxs[k]],
-                            inst.centroid,
-                            (pose, tol),
-                        )
-                }) {
-                    matched[pos] = true;
-                    true
-                } else {
-                    false
-                }
+            let all_ok = super::block_attrib::exact_bipartite_prim_match(m, |ri, ci| {
+                prim_pair_match_cost(
+                    &prims[tmpl.prim_idxs[ri]],
+                    tmpl.centroid,
+                    &prims[inst.prim_idxs[ci]],
+                    inst.centroid,
+                    (pose, tol),
+                )
             });
             if all_ok {
                 return Some(pose);
@@ -919,6 +1035,7 @@ fn cluster_bucket_subgraphs(
 struct MaterializeCtx<'a> {
     cands: &'a [SubgraphCand],
     prims: &'a [Prim2D],
+    text_idx: &'a super::block_attrib::TextIndex,
     eps: f64,
     claimed: &'a mut HashSet<Handle>,
     doomed: &'a mut Vec<Handle>,
@@ -1003,9 +1120,35 @@ fn materialize_accepted_cluster(
     let sample_cand = &ctx.cands[valid_insts[0].0];
     let sample_bbox = union_cand_bbox(sample_cand, ctx.prims);
     let crop_bbox = pad_bbox(sample_bbox, (0.35 * sample_cand.diag).max(4.0 * ctx.eps));
+    let has_closed_outer = tmpl.prim_idxs.iter().any(|&pi| {
+        let p = &ctx.prims[pi];
+        matches!(p.kind, PrimKind::Circle | PrimKind::Ellipse | PrimKind::ClosedPoly)
+            && (p.bbox[2] - p.bbox[0]) >= 0.85 * (sample_bbox[2] - sample_bbox[0])
+            && (p.bbox[3] - p.bbox[1]) >= 0.85 * (sample_bbox[3] - sample_bbox[1])
+    });
+    let inst_geom_keys: Vec<([f64; 4], [f64; 2])> = valid_insts
+        .iter()
+        .map(|(ci, _)| (union_cand_bbox(&ctx.cands[*ci], ctx.prims), ctx.cands[*ci].centroid))
+        .collect();
+    let matched_texts = has_closed_outer
+        .then(|| {
+            super::block_attrib::match_cluster_varying_texts(
+                ctx.text_idx,
+                &inst_geom_keys,
+                tmpl.diag,
+                ctx.claimed,
+                ctx.eps,
+            )
+        })
+        .flatten();
+    let attdef_handle = matched_texts.as_ref().and_then(|t_idxs| {
+        let tmpl_text = &ctx.text_idx.items[t_idxs[0]].snapshot;
+        super::block_attrib::add_tag_attdef(doc, &blk_name, br_handle, tmpl_text, tmpl.centroid)
+    });
+
     let mut sample_insert_handle = String::new();
     let mut created_inserts = 0usize;
-    for (ci, pose) in &valid_insts {
+    for (idx_pos, (ci, pose)) in valid_insts.iter().enumerate() {
         let inst_cand = &ctx.cands[*ci];
         let mut ins = Insert::new(
             blk_name.clone(),
@@ -1014,12 +1157,22 @@ fn materialize_accepted_cluster(
         .with_scale(1.0, pose.sy, 1.0)
         .with_rotation(pose.rot_rad);
         ins.common.layer = common_layer.clone();
+        let consumed_text = attdef_handle.zip(matched_texts.as_ref()).map(|(ad_h, t_idxs)| {
+            let tc = &ctx.text_idx.items[t_idxs[idx_pos]];
+            super::block_attrib::attach_tag_attrib_to_insert(doc, &mut ins, ad_h, &tc.snapshot);
+            tc.handle
+        });
         if let Ok(ins_h) = doc.add_entity(crate::expander::insert_entity(ins)) {
             if sample_insert_handle.is_empty() {
                 sample_insert_handle = format!("{:X}", ins_h.value());
             }
             created_inserts += 1;
             ctx.report.inserts_recovered += 1;
+            if let Some(th) = consumed_text {
+                ctx.claimed.insert(th);
+                ctx.doomed.push(th);
+                ctx.report.attributes_recovered += 1;
+            }
         }
         for &h in &inst_cand.handles {
             ctx.claimed.insert(h);
@@ -1128,19 +1281,47 @@ pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument) -> BlockifyReport {
         })
         .collect();
     let tree = RTree::bulk_load(items);
+    let t_ext = std::time::Instant::now();
     let cands = extract_candidate_subgraphs(&prims, &tree, sheet_diag, eps);
+    let extract_ms = t_ext.elapsed().as_millis() as u64;
     if cands.is_empty() {
+        crate::cad_trace!(
+            "cad_recover.blockify_sub",
+            "cands" => 0usize,
+            "extract_ms" => extract_ms,
+            "cluster_ms" => 0u64,
+            "mat_ms" => 0u64
+        );
         return report;
     }
 
+    let mut cluster_ms = 0u64;
+    let mut mat_ms = 0u64;
     let mut claimed: HashSet<Handle> = HashSet::new();
     if cands.len() >= 2 {
-        let mut buckets: BTreeMap<(usize, [u16; 6]), Vec<usize>> = BTreeMap::new();
+        let t_cl = std::time::Instant::now();
+        const BIN_STEP: f64 = 0.05;
+        let probe_bins = |val: f64| -> Vec<i32> {
+            let q = (val / BIN_STEP).floor() as i32;
+            let frac = val - (q as f64) * BIN_STEP;
+            if frac < 0.02 {
+                vec![q, q - 1]
+            } else if frac > 0.03 {
+                vec![q, q + 1]
+            } else {
+                vec![q]
+            }
+        };
+        let mut buckets: BTreeMap<(usize, [u16; 6], i32, i32), Vec<usize>> = BTreeMap::new();
         for (ci, c) in cands.iter().enumerate() {
-            buckets
-                .entry((c.prim_idxs.len(), c.type_sig))
-                .or_default()
-                .push(ci);
+            for qd in probe_bins(c.rho_diag) {
+                for qs in probe_bins(c.rho_shape) {
+                    buckets
+                        .entry((c.prim_idxs.len(), c.type_sig, qd, qs))
+                        .or_default()
+                        .push(ci);
+                }
+            }
         }
         let mut raw_clusters: Vec<AcceptedCluster> = Vec::new();
         for indices in buckets.into_values() {
@@ -1149,11 +1330,15 @@ pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument) -> BlockifyReport {
             }
         }
         raw_clusters.sort_by(|a, b| b.score.total_cmp(&a.score));
+        cluster_ms = t_cl.elapsed().as_millis() as u64;
+        let t_mat = std::time::Instant::now();
+        let text_idx = super::block_attrib::TextIndex::build(doc);
         let mut next_blk_num = 1usize;
         let mut doomed: Vec<Handle> = Vec::new();
         let mut mctx = MaterializeCtx {
             cands: &cands,
             prims: &prims,
+            text_idx: &text_idx,
             eps,
             claimed: &mut claimed,
             doomed: &mut doomed,
@@ -1164,7 +1349,15 @@ pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument) -> BlockifyReport {
             materialize_accepted_cluster(doc, cl, &mut mctx);
         }
         report.primitives_replaced = doc.remove_entities(doomed).len();
+        mat_ms = t_mat.elapsed().as_millis() as u64;
     }
+    crate::cad_trace!(
+        "cad_recover.blockify_sub",
+        "cands" => cands.len(),
+        "extract_ms" => extract_ms,
+        "cluster_ms" => cluster_ms,
+        "mat_ms" => mat_ms
+    );
     report.recovered_blocks.sort_by(|a, b| {
         b.insert_count
             .cmp(&a.insert_count)
