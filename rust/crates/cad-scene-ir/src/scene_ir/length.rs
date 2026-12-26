@@ -95,17 +95,17 @@ impl LengthPolicy {
         if !layers.measure_entity(ent, self.include_nonplot, self.explicit_layer) {
             return excluded(Nonplot);
         }
-        let reason = match ent.etype.as_str() {
-            "DIMENSION" | "LEADER" | "MLEADER" | "MULTILEADER" | "ACAD_TABLE" | "HATCH"
-            | "SOLID" | "3DFACE" | "WIPEOUT" | "RAY" | "XLINE" | "TEXT" | "MTEXT" | "ATTRIB"
-            | "ATTDEF" | "POINT" | "STITCHED_TOKEN" => return excluded(ExcludedType),
-            "3DSOLID" | "BODY" | "REGION" | "SURFACE" | "MESH" | "POLYFACE" | "POLYGONMESH" => {
-                Projected
-            }
-            "MLINE" => Multiline,
-            "LINE" | "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE" | "LWPOLYLINE" | "POLYLINE" => Linear,
-            // Keep the pre-existing model-space contract for other IR types.
-            _ => OtherGeometry,
+        use cad_kernel::quantity::{classify, Class};
+        let native = classify(&ent.etype);
+        if native.excludes_strokes() {
+            return excluded(ExcludedType);
+        }
+        let reason = match ent.source_class().unwrap_or(native) {
+            Class::Excluded | Class::Hatch => return excluded(ExcludedType),
+            Class::Projected | Class::Region => Projected,
+            Class::Multiline => Multiline,
+            Class::Linear => Linear,
+            Class::OtherGeometry => OtherGeometry,
         };
         let length = self.bounds.map_or(ent.length, |bb| length_in_rect(ent, bb));
         if !(0.0..=crate::MAX_SAFE_COORD * 4.0).contains(&length) {

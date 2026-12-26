@@ -338,6 +338,7 @@ pub(super) fn run(
     for (i, e) in scene.entities.iter().enumerate() {
         if e.closed
             || !matches!(e.etype.as_str(), "LINE" | "ARC" | "ELLIPSE" | "SPLINE")
+            || !e.area_candidate()
             || (!opts.include_occluded && e.occluded_by_wipeout)
             || (!layers.is_empty() && !layers.iter().any(|l| l.eq_ignore_ascii_case(&e.layer)))
             || !scene.layers.measure_entity(

@@ -17,6 +17,8 @@ pub mod hatch_patterns;
 pub mod layer_table;
 pub mod mat2d;
 pub mod mtext;
+pub mod origin;
+pub mod quantity;
 pub mod request_ctx;
 pub mod scale_context;
 pub mod sort_order;

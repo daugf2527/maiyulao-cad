@@ -1,6 +1,7 @@
 //! krilla 0.8.2 can mark content but cannot define OCGs. Record the layer
 //! for each marked run at emission time. Only process our own krilla output.
 use acadrust::CadDocument;
+use cad_kernel::origin::PaintOrigin;
 use lopdf::{
     content::{Content, Operation},
     dictionary, text_string, Dictionary, Document, Object, ObjectId, Stream,
@@ -12,7 +13,13 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Run {
     pub layer: usize,
-    pub dimension: bool,
+    pub origin: Option<PaintOrigin>,
+}
+
+impl Run {
+    fn dimension(self) -> bool {
+        self.origin.is_some_and(|o| o.kind == "DIMENSION")
+    }
 }
 
 #[derive(Default)]
@@ -152,8 +159,17 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[Run], groups: &[Object
         operations: [Operation::new("BMC", vec![Object::Name(crate::pdf_ingest::DIMENSION_TAG.to_vec())])],
     }
     .encode()?;
-    for &Run { layer: idx, dimension } in runs {
-        if dimension {
+    // All V1 kind names are unescaped ASCII. Both hex fields have fixed
+    // widths. Measure the invariant overhead once, without caching page-sized
+    // copies of every BDC dictionary.
+    let sample = PaintOrigin { kind: "LINE", instance: 1, part: 0 };
+    let overhead = crate::pdf_origin::encode(sample)?.len() - sample.kind.len() + b"\n\nEMC".len();
+    for &run in runs {
+        let idx = run.layer;
+        if let Some(origin) = run.origin {
+            capacity = capacity.saturating_add(overhead).saturating_add(origin.kind.len());
+        }
+        if run.dimension() {
             capacity = capacity.saturating_add(dimension_marker.len()).saturating_add(b"\n\nEMC".len());
         }
         let entry = markers.entry(idx);
@@ -218,7 +234,7 @@ fn rewrite_markers(
     let mut iter = UntypedIter::new(data);
     let mut indices = runs.iter();
     let mut depth = 0usize;
-    let mut dimension_depth = None;
+    let mut wrappers = None;
     let mut cursor = 0;
     while let Some(op) = iter.next() {
         let token: &[u8] = op.operator;
@@ -269,27 +285,34 @@ fn rewrite_markers(
                     out.push(b'\n');
                 }
                 out.extend_from_slice(marker);
-                if run.dimension {
-                    if dimension_depth.replace(depth).is_some() {
-                        return Err("Nested PDF dimension runs".into());
+                if let Some(origin) = run.origin {
+                    if wrappers.replace((depth, run.dimension())).is_some() {
+                        return Err("Nested PDF origin runs".into());
+                    }
+                    if run.dimension() {
+                        out.push(b'\n');
+                        out.extend_from_slice(dimension_marker);
                     }
                     out.push(b'\n');
-                    out.extend_from_slice(dimension_marker);
+                    out.extend_from_slice(&crate::pdf_origin::encode(origin)?);
                 }
                 cursor = next;
             }
             b"BDC" => depth += 1,
             b"EMC" => {
-                if dimension_depth == Some(depth) {
+                if let Some((_, dimension)) = wrappers.filter(|(level, _)| *level == depth) {
                     // Close the extra wrapper only at this run's own EMC,
                     // never at an inner text span or ReversedChars marker.
                     let next = token.as_ptr_range().end.addr().checked_sub(data.as_ptr().addr())
                         .filter(|n| *n >= cursor && *n <= end)
-                        .ok_or("Invalid PDF dimension end offset")?;
+                        .ok_or("Invalid PDF origin end offset")?;
                     out.extend_from_slice(&data[cursor..next]);
                     out.extend_from_slice(b"\nEMC");
+                    if dimension {
+                        out.extend_from_slice(b"\nEMC");
+                    }
                     cursor = next;
-                    dimension_depth = None;
+                    wrappers = None;
                 }
                 depth = depth.checked_sub(1).ok_or("Unmatched PDF EMC")?;
             }
@@ -306,7 +329,7 @@ mod tests {
     fn rewrite(input: &[u8], runs: &[usize]) -> Result<Vec<u8>> {
         let markers = HashMap::from([(0, b"/OC /OC0 BDC".to_vec())]);
         let mut out = Vec::new();
-        let runs: Vec<_> = runs.iter().map(|&layer| Run { layer, dimension: false }).collect();
+        let runs: Vec<_> = runs.iter().map(|&layer| Run { layer, origin: None }).collect();
         rewrite_markers(&mut input.to_vec(), &runs, &markers, b"/Dim BMC", &mut out)?;
         Ok(out)
     }
@@ -314,11 +337,15 @@ mod tests {
     #[test]
     fn dimension_wrapper_respects_inner_text_and_same_layer_siblings() -> Result<()> {
         let mut input = b"/Artifact BMC /Span BMC EMC EMC/Artifact BMC EMC".to_vec();
-        let runs = [Run { layer: 0, dimension: true }, Run { layer: 0, dimension: false }];
+        let origin = PaintOrigin { kind: "DIMENSION", instance: 1, part: 0 };
+        let runs = [Run { layer: 0, origin: Some(origin) }, Run { layer: 0, origin: None }];
         let markers = HashMap::from([(0, b"/OC /OC0 BDC".to_vec())]);
         let mut out = Vec::new();
         rewrite_markers(&mut input, &runs, &markers, b"/Dim BMC", &mut out)?;
-        assert_eq!(out, b"/OC /OC0 BDC\n/Dim BMC /Span BMC EMC EMC\nEMC\n/OC /OC0 BDC EMC");
+        let mut expected = b"/OC /OC0 BDC\n/Dim BMC\n".to_vec();
+        expected.extend(crate::pdf_origin::encode(origin)?);
+        expected.extend(b" /Span BMC EMC EMC\nEMC\nEMC\n/OC /OC0 BDC EMC");
+        assert_eq!(out, expected);
         Ok(())
     }
 

@@ -566,9 +566,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
-    fn switch_ocg_layer(&mut self, layer_name: &str, dimension: bool) {
+    fn switch_ocg_layer(&mut self, layer_name: &str, origin: Option<cad_kernel::origin::PaintOrigin>) {
         use krilla::tagging::{Artifact, ArtifactType, ContentTag};
-        let idx = layers::Run { layer: self.layers.index(layer_name), dimension };
+        let idx = layers::Run { layer: self.layers.index(layer_name), origin };
         if self.current_ocg != Some(idx) {
             self.close_ocg_layer();
             self.layers.record(idx);
@@ -983,7 +983,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     }
 
     fn emit_all(&mut self, pdf: &PdfPrimitives) {
-        let mut dimensions = pdf.dimensions.iter().peekable();
         let bg_rgb = match self.lut.theme {
             ThemeMode::Dark => (20, 24, 30),
             ThemeMode::Light | ThemeMode::Bw => (255, 255, 255),
@@ -993,9 +992,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 continue;
             };
             if self.layers.enabled() {
-                while dimensions.next_if(|range| range.end <= index).is_some() {}
-                let dimension = dimensions.peek().is_some_and(|range| range.contains(&index));
-                self.switch_ocg_layer(&style.layer_name, dimension);
+                self.switch_ocg_layer(&style.layer_name, pdf.origin(index));
             }
             let pen = self.pens.as_ref().map(|v| v[prim.style_id().0 as usize]);
             let rgb_col = pen.map_or_else(|| self.lut.resolve_resolved(style.color), |p| p.0);

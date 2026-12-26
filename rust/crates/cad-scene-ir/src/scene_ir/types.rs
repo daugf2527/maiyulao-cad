@@ -132,6 +132,8 @@ pub struct SceneEntity {
     pub representation: Representation,
     /// Snapshot-local document identity. Host = 0, resolved XREFs = 1..N.
     pub source_document_id: usize,
+    /// The source of a marked PDF fragment, separate from its current CAD identity.
+    pub pdf_origin: Option<Box<cad_kernel::origin::PaintOrigin>>,
     pub handle: u64,
     pub handle_hex: String,
     pub etype: String,
@@ -197,6 +199,14 @@ pub struct SceneEntity {
 }
 
 impl SceneEntity {
+    pub(super) fn source_class(&self) -> Option<cad_kernel::quantity::Class> {
+        self.pdf_origin.as_ref().map(|o| cad_kernel::quantity::classify(o.kind))
+    }
+
+    pub(super) fn area_candidate(&self) -> bool {
+        cad_kernel::quantity::classify(&self.etype).area_candidate(self.source_class())
+    }
+
     pub fn hatch_rings(&self) -> impl Iterator<Item = &[[f64; 2]]> {
         self.hatch_paths.iter().flat_map(|p| p.ends.iter()).scan(0, |start, &end| {
             let ring = self.points.get(*start..end)?;
@@ -300,6 +310,8 @@ impl Serialize for QueryEntity<'_> {
         #[serde(rename = "SceneEntity")]
         struct Fields<'a> {
             source_document_id: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pdf_origin: Option<&'a cad_kernel::origin::PaintOrigin>,
             handle: u64,
             handle_hex: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -348,6 +360,7 @@ impl Serialize for QueryEntity<'_> {
         let Self { entity: e, include_points, viewport_ref, layer_hidden, layer_frozen, own } = *self;
         Fields {
             source_document_id: e.source_document_id,
+            pdf_origin: e.pdf_origin.as_deref(),
             handle: e.handle,
             handle_hex: &e.handle_hex,
             source_ref: viewport_ref.map(|(row, hash)| source::viewport_key(e.handle, row, hash)),

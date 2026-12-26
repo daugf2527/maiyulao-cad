@@ -781,6 +781,96 @@ fn closed_area_inputs_borrow_native_geometry_and_own_reconstructed_arcs() {
 }
 
 #[test]
+fn pdf_origin_controls_totals_without_changing_print_or_query_geometry() {
+    use cad_kernel::origin::{attach, register, PaintOrigin};
+    use length::{LengthPolicy, LengthReason};
+    let mut doc = CadDocument::new();
+    register(&mut doc).unwrap();
+    for kind in [Some("DIMENSION"), Some("HATCH"), Some("LINE"), None] {
+        let mut line = Line::new();
+        line.start = Vector3::ZERO;
+        line.end = Vector3::new(3., 4., 0.);
+        if let Some(kind) = kind {
+            attach(&mut line.common, PaintOrigin { kind, instance: 17, part: 0 });
+        }
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let opts = QueryExecOpts::default();
+    let page = query_entity_view(&scene, &opts.filter, opts.cursor, false).unwrap();
+    let owned = query_scene_entities_in_scene_with_opts(&scene, &opts.filter, opts.cursor, false).unwrap();
+    assert_eq!(serde_json::to_vec(&page).unwrap(), serde_json::to_vec(&owned).unwrap());
+    assert_eq!(page.entities.len(), 4);
+    let policy = LengthPolicy { explicit_layer: true, include_nonplot: true, ..Default::default() };
+    for row in page.entities {
+        let e = row.entity;
+        assert_eq!(e.etype, "LINE");
+        assert_eq!(e.length, 5.);
+        assert!(!e.nonplot_in_source);
+        let query = serde_json::to_value(row).unwrap();
+        let source = source::evidence(&scene, e, "test");
+        assert_eq!(query.get("pdf_origin"), source.get("pdf_origin"));
+        let c = policy.contribution(&scene.layers, e);
+        if let Some(origin) = &e.pdf_origin {
+            assert_eq!(query["pdf_origin"]["instance"], "00000000000000000000000000000011");
+            assert_eq!(query["pdf_origin"]["part"], 0);
+            assert_eq!(query["pdf_origin"]["kind"], origin.kind);
+            if origin.kind != "LINE" {
+                assert_eq!((c.reason, c.length), (LengthReason::ExcludedType, 0.));
+                continue;
+            }
+        } else {
+            assert!(query.get("pdf_origin").is_none());
+        }
+        assert_eq!((c.reason, c.length), (LengthReason::Linear, 5.));
+    }
+    let scope = AreaCollectScope {
+        layers: &["0".to_owned()], frozen_layers: None, norm_bbox: None,
+        include_nonplot_layers: true, include_occluded: true,
+    };
+    for rows in [None, Some(vec![0, 1, 2, 3])] {
+        let inputs = collect_scene_area_inputs(&scene, rows, &scope);
+        let bucket = inputs.by_space.values().next().unwrap();
+        assert_eq!(bucket.open_segments.len(), 2);
+        assert!(inputs.excluded_nonplot_map.is_empty());
+    }
+}
+
+#[test]
+fn pdf_origin_keeps_filled_hatch_area_but_excludes_text_outlines() {
+    use acadrust::entities::{BoundaryEdge, BoundaryPath, Hatch, LineEdge};
+    use cad_kernel::origin::{attach, register, PaintOrigin};
+    let mut doc = CadDocument::new();
+    register(&mut doc).unwrap();
+    for kind in [None, Some("HATCH"), Some("TEXT")] {
+        let mut h = Hatch::solid();
+        let mut path = BoundaryPath::external();
+        let corners = [(0., 0.), (2., 0.), (2., 3.), (0., 3.), (0., 0.)];
+        for edge in corners.windows(2) {
+            path.add_edge(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(edge[0].0, edge[0].1),
+                end: Vector2::new(edge[1].0, edge[1].1),
+            }));
+        }
+        h.paths.push(path);
+        if let Some(kind) = kind {
+            attach(&mut h.common, PaintOrigin { kind, instance: 1, part: 0 });
+        }
+        doc.add_entity(EntityType::Hatch(Box::new(h))).unwrap();
+    }
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let scope = AreaCollectScope {
+        layers: &[], frozen_layers: None, norm_bbox: None,
+        include_nonplot_layers: false, include_occluded: false,
+    };
+    let inputs = collect_scene_area_inputs(&scene, None, &scope);
+    let bucket = inputs.by_space.values().next().unwrap();
+    assert_eq!(scene.entities.len(), 3);
+    assert_eq!(bucket.hatch_area_space, 12.);
+    assert!(bucket.closed_contours.is_empty());
+}
+
+#[test]
 fn area_candidates_keep_scene_ids_and_distinguish_an_empty_selection() {
     let mut doc = CadDocument::new();
     for (i, layer) in ["A", "B", "A", "A"].into_iter().enumerate() {

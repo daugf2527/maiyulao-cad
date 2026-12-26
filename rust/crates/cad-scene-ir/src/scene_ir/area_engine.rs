@@ -2153,13 +2153,10 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
         // T5 non-plotting layer rule (v5 §5): `Defpoints` and `Layer.is_plottable == false`
         // do NOT participate in default area/loop calculations unless `--include-nonplot-layers`
         // is set or the caller explicitly filtered for that layer.
-        let is_geom_for_area = matches!(
-            ent.etype.as_str(),
-            "HATCH" | "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" | "LINE" | "ARC" | "REGION"
-        );
-        if is_geom_for_area
-            && !scene.layers.measure_entity(ent, scope.include_nonplot_layers, !layer_set.is_empty())
-        {
+        if !ent.area_candidate() {
+            return false;
+        }
+        if !scene.layers.measure_entity(ent, scope.include_nonplot_layers, !layer_set.is_empty()) {
             let canon = scene.layers.canonical_name(&ent.layer).to_string();
             let entry = excluded_nonplot_map
                 .entry(ent.layer.to_ascii_lowercase())
