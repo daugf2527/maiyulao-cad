@@ -2650,6 +2650,36 @@ return dec.code;
     }
 
     #[test]
+    fn decompiler_places_mirrored_ocs_curves_in_plan_view() {
+        use acadrust::types::{Vector2, Vector3};
+        let down = Vector3::new(0.0, 0.0, -1.0);
+        let mut circle = acadrust::entities::Circle::from_coords(10.0, 0.0, 0.0, 5.0);
+        circle.normal = down;
+        let mut arc = acadrust::entities::Arc::from_coords(20.0, 0.0, 0.0, 5.0, 0.0, std::f64::consts::FRAC_PI_2);
+        arc.normal = down;
+        let mut pl = acadrust::entities::LwPolyline::from_points(vec![Vector2::new(1.0, 2.0), Vector2::new(3.0, 2.0)]);
+        pl.vertices[0].bulge = 0.5;
+        pl.normal = down;
+        let mut tilted = acadrust::entities::Circle::from_coords(0.0, 0.0, 0.0, 1.0);
+        tilted.normal = Vector3::new(1.0, 0.0, 0.0);
+        let mut code = String::new();
+        for e in [acadrust::EntityType::Circle(circle), acadrust::EntityType::Arc(arc), acadrust::EntityType::LwPolyline(pl)] {
+            assert_eq!(decompiler::emit_curve_js(&e, "d", "0", &mut code), Ok(true));
+        }
+        assert_eq!(
+            code,
+            concat!(
+                "d.circle(-10, 0, 5, { layer: \"0\" });\n",
+                "d.arc(-20, 0, 5, 90, 180, { layer: \"0\" });\n",
+                "d.polyline([[-1, 2], [-3, 2]], { layer: \"0\", closed: false, bulges: [-0.5, 0] });\n",
+            )
+        );
+        let mut skipped = String::new();
+        assert_eq!(decompiler::emit_curve_js(&acadrust::EntityType::Circle(tilted), "d", "0", &mut skipped), Err("Circle(tilted_ocs)"));
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
     fn decompiler_preserves_entity_level_aci_colors_across_types_and_blocks() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_color_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

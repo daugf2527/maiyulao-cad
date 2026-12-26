@@ -265,7 +265,23 @@ pub(super) fn normalize_polyline(
     Some((out_pts, out_b, closed))
 }
 
-fn emit_curve_js(
+/// How a CIRCLE/ARC/LWPOLYLINE stored in its OCS maps to plan view: `Some(false)`
+/// for the usual +Z extrusion, `Some(true)` for a mirrored -Z extrusion (OCS x is
+/// WCS -x), `None` for a tilted plane that `cad.Drawing` cannot rebuild.
+pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
+    // Same 1e-12 tolerance as `Mat4::from_ocs_arbitrary_axis`, so a plane is
+    // tilted here exactly when the render path treats it as tilted.
+    use cad_kernel::transform::is_ocs_normal_standard_z;
+    if is_ocs_normal_standard_z(normal) {
+        Some(false)
+    } else if is_ocs_normal_standard_z(acadrust::types::Vector3::new(-normal.x, -normal.y, -normal.z)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+pub(super) fn emit_curve_js(
     e: &EntityType,
     target: &str,
     layer: &str,
@@ -297,8 +313,10 @@ fn emit_curve_js(
             Ok(true)
         }
         EntityType::Circle(ci) => {
+            let mirrored = ocs_mirrored(ci.normal).ok_or("Circle(tilted_ocs)")?;
+            let ocs_x = if mirrored { -ci.center.x } else { ci.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ci.center.x),
+                quantize_for_fmt(ocs_x),
                 quantize_for_fmt(ci.center.y),
                 quantize_for_fmt(ci.radius),
             ) else {
@@ -317,8 +335,10 @@ fn emit_curve_js(
             Ok(true)
         }
         EntityType::Arc(ar) => {
+            let mirrored = ocs_mirrored(ar.normal).ok_or("Arc(tilted_ocs)")?;
+            let ocs_x = if mirrored { -ar.center.x } else { ar.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ar.center.x),
+                quantize_for_fmt(ocs_x),
                 quantize_for_fmt(ar.center.y),
                 quantize_for_fmt(ar.radius),
             ) else {
@@ -327,9 +347,15 @@ fn emit_curve_js(
             if r <= 0.0 || !ar.start_angle.is_finite() || !ar.end_angle.is_finite() {
                 return Err("Arc(degenerate)");
             }
+            // Mirroring x maps an OCS angle a to 180 - a and reverses the sweep.
+            let (start, end) = if mirrored {
+                ((180.0 - ar.end_angle.to_degrees()).rem_euclid(360.0), (180.0 - ar.start_angle.to_degrees()).rem_euclid(360.0))
+            } else {
+                (ar.start_angle.to_degrees(), ar.end_angle.to_degrees())
+            };
             let (Some(sdeg), Some(edeg)) = (
-                quantize_for_fmt(ar.start_angle.to_degrees()),
-                quantize_for_fmt(ar.end_angle.to_degrees()),
+                quantize_for_fmt(start),
+                quantize_for_fmt(end),
             ) else {
                 return Err("Arc(degenerate)");
             };
@@ -348,12 +374,14 @@ fn emit_curve_js(
             Ok(true)
         }
         EntityType::LwPolyline(lp) => {
+            let mirrored = ocs_mirrored(lp.normal).ok_or("LwPolyline(tilted_ocs)")?;
+            let sign = if mirrored { -1.0 } else { 1.0 };
             let pts: Vec<[f64; 2]> = lp
                 .vertices
                 .iter()
-                .map(|v| [v.location.x, v.location.y])
+                .map(|v| [sign * v.location.x, v.location.y])
                 .collect();
-            let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
+            let bulges: Vec<f64> = lp.vertices.iter().map(|v| sign * v.bulge).collect();
             let Some((npts, nbulges, closed)) = normalize_polyline(&pts, &bulges, lp.is_closed)
             else {
                 return Err("LwPolyline(degenerate)");
@@ -878,10 +906,20 @@ fn emit_referenced_blocks(
         for &h in &br.entity_handles {
             let Some(ent) = doc.get_entity(h) else { continue };
             let layer = ctx.safe_layer(&ent.common().layer);
-            let emitted = emit_curve_js(ent, "b", &layer, &mut body).unwrap_or(false)
-                || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
+            // Keep a specific reason (e.g. "Circle(tilted_ocs)") when a member
+            // is refused, so loss_report says why it was dropped.
+            let mut refused: Option<&'static str> = None;
+            let emitted = match emit_curve_js(ent, "b", &layer, &mut body) {
+                Ok(done) => done,
+                Err(reason) => {
+                    refused = Some(reason);
+                    false
+                }
+            } || emit_text_js(ent, "b", &layer, &mut body).unwrap_or(false);
             if emitted {
                 count += 1;
+            } else if let Some(reason) = refused {
+                ctx.skip(reason);
             } else {
                 // Referenced blocks are decompiled separately from top-level entities.
                 // Keep unsupported members visible in loss_report instead of silently dropping them.
