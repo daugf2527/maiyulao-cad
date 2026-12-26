@@ -55,10 +55,12 @@ type Options = {
 export function useChat({ about, model, effort, search, changing, shown }: Options) {
   const [chat, setChat] = useState<string>(() => crypto.randomUUID())
   const [messages, setMessages] = useState<Message[]>([])
-  /** The answer that is being made. Without one, a running message still waits for its turn. */
+  /** The answer that is being made. */
   const answer = useRef<AbortController | null>(null)
-  /** The last question that went out. React can run an effect of an older render after the answer is over, and a question goes out only once. */
-  const begun = useRef<number>(undefined)
+  /** The question that has not gone out yet. React can run an effect of an older render after a stop, a new chat or the whole answer, and a question goes out only once. */
+  const waiting = useRef<number>(undefined)
+  /** Also counts over a new chat, so no two questions have the same number. */
+  const count = useRef(0)
   /** The helper knows a chat only after its first question. */
   const isKnown = useRef(false)
   const last = messages.at(-1)
@@ -67,7 +69,7 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
   const run = useEffectEvent(async ({ id, question, about: first }: Message) => {
     const stop = new AbortController()
     answer.current = stop
-    begun.current = id
+    waiting.current = undefined
     isKnown.current = true
     const change = (next: (message: Message) => Partial<Message>) =>
       setMessages((all) => all.map((message) => (message.id === id && message.state === 'running' ? { ...message, ...next(message) } : message)))
@@ -93,14 +95,17 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
     }
   })
   useEffect(() => {
-    if (last?.state === 'running' && !changing && !answer.current && begun.current !== last.id) void run(last)
+    if (last?.state === 'running' && !changing && waiting.current === last.id) void run(last)
   }, [changing, last])
 
   const send = (question: string) => {
-    if (running || !question.trim()) return
-    setMessages((all) => [...all, { id: (all.at(-1)?.id ?? 0) + 1, question: question.trim(), parts: [], state: 'running' }])
+    if (running || waiting.current !== undefined || !question.trim()) return
+    const id = ++count.current
+    waiting.current = id
+    setMessages((all) => [...all, { id, question: question.trim(), parts: [], state: 'running' }])
   }
   const stop = () => {
+    waiting.current = undefined
     answer.current?.abort()
     answer.current = null
     setMessages((all) => all.map((message) => (message.state === 'running' ? { ...message, state: 'stopped' } : message)))
@@ -156,12 +161,11 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
     stop,
     /** Sends the last question again, in place of the answer that failed. */
     again: () => {
-      begun.current = undefined
+      waiting.current = last?.id
       setMessages((all) => all.map((message) => (message === all.at(-1) ? { ...message, parts: [], state: 'running', problem: undefined, resetsAt: undefined } : message)))
     },
     startNew: () => {
       stop()
-      begun.current = undefined
       setMessages([])
       setChat(crypto.randomUUID())
     },

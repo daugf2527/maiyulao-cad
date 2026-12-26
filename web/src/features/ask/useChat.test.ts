@@ -6,7 +6,7 @@ import type { ChatEvent } from '../../../shared/chat.ts'
 // React looks for these when it loads, so everything with React in it is loaded after them.
 const { window } = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' })
 Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true })
-const { act, createElement } = await import('react')
+const { act, createElement, useLayoutEffect } = await import('react')
 const { createRoot } = await import('react-dom/client')
 const { useChat } = await import('./useChat.ts')
 
@@ -56,20 +56,28 @@ function open(first: Partial<Options> = {}) {
   const now: { chat: ReturnType<typeof useChat> } = { chat: undefined! }
   let options: Options = { about: { docId: 'one', layout: 'Model', selected: [] }, changing: false, shown: true, ...first }
   const root = createRoot(window.document.getElementById('root')!)
+  /** Runs once, between a new picture of the page and the effects of it. */
+  const next: { gap?: () => void } = {}
   const Page = () => {
     now.chat = useChat(options)
+    useLayoutEffect(() => {
+      const { gap } = next
+      next.gap = undefined
+      if (gap) queueMicrotask(gap)
+    })
     return null
   }
-  const draw = (more: Partial<Options> = {}) => act(async () => {
+  const drawLater = (more: Partial<Options> = {}) => {
     options = { ...options, ...more }
     root.render(createElement(Page))
-  })
+  }
+  const draw = (more?: Partial<Options>) => act(async () => drawLater(more))
   let isOpen = true
   leave = () => {
     if (isOpen) act(() => root.unmount())
     isOpen = false
   }
-  return { now, draw, ready: draw() }
+  return { now, draw, drawLater, next, ready: draw() }
 }
 const text = (words: string): ChatEvent => ({ type: 'text', text: words })
 
@@ -223,4 +231,27 @@ test('an answer that ends just after its last news is not asked for again', asyn
   await draw()
   assert.equal(now.chat.messages[0]?.state, 'done')
   assert.equal(asks().length, 1)
+})
+
+test('a stop or a new chat that comes just before the question goes out counts', async () => {
+  const { now, drawLater, next, ready } = open({ changing: true })
+  await ready
+  await act(async () => now.chat.send('How many?'))
+  // As in a browser: the effects of a render can come later than a click after it.
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false })
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 30))
+  try {
+    next.gap = () => now.chat.stop()
+    drawLater({ changing: false })
+    await settled()
+    assert.equal(asks().length, 0, 'stopped')
+    now.chat.send('And now?')
+    await settled()
+    next.gap = () => now.chat.startNew()
+    await asks()[0]!.sendLater(text('Twelve'))
+    await settled()
+    assert.equal(asks().length, 1, 'a new chat')
+  } finally {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  }
 })
