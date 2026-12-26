@@ -1274,20 +1274,22 @@ pub fn save_or_merge_context_toml(
     );
     let tmp_path = dir_path.join(tmp_name);
 
+    let cleanup = |message: String| match fs::remove_file(&tmp_path) {
+        Ok(()) => message,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => message,
+        Err(e) => format!("{message} (failed to remove '{}': {e})", tmp_path.display()),
+    };
     fs::write(&tmp_path, serialized.as_bytes()).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!(
+        cleanup(format!(
             "Failed writing temporary context file '{}': {e}",
             tmp_path.display()
-        )
+        ))
     })?;
-
     fs::rename(&tmp_path, &target_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!(
+        cleanup(format!(
             "Failed atomically replacing '{}': {e}",
             target_path.display()
-        )
+        ))
     })?;
 
     Ok(target_path)

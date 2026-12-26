@@ -13,7 +13,14 @@ delete process.env.MAIYULAO_CAD_BINARY_PATH;
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cad-node-"));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
-fs.copyFileSync(path.join(__dirname, "../npm/index.js"), path.join(dir, "index.js"));
+function copySdk(root) {
+  fs.mkdirSync(path.join(root, "scripts"), { recursive: true });
+  for (const file of ["index.js", "scripts/resolve-binary.js"]) {
+    fs.copyFileSync(path.join(__dirname, "../npm", file), path.join(root, file));
+  }
+}
+
+copySdk(dir);
 fs.mkdirSync(path.join(dir, "vendor"));
 const binary = path.join(dir, "vendor/maiyulao-cad");
 fs.writeFileSync(binary, `#!/usr/bin/env node
@@ -182,7 +189,7 @@ test("abort also cancels an output stream stalled after child exit", { timeout: 
 test("SDK Windows lookup honors mixed-case keys in a plain environment object", () => {
   const pkg = fs.mkdtempSync(path.join(dir, "win-lookup-"));
   const sdk = path.join(pkg, "index.js");
-  fs.copyFileSync(path.join(__dirname, "../npm/index.js"), sdk);
+  copySdk(pkg);
   const parent = path.join(pkg, "parent");
   const child = path.join(pkg, "child");
   const manual = path.join(pkg, "manual.exe");
@@ -252,6 +259,8 @@ test("CLI wrapper and SDK never self-recurse when vendor binary is missing and n
   const pkgBin = path.join(pkgNpm, "bin");
   const pathFront = path.join(iso, "node_modules_bin");
   const pnpmFront = path.join(iso, "pnpm_bin");
+  const copiedFront = path.join(iso, "copied_bin");
+  fs.mkdirSync(copiedFront);
   fs.mkdirSync(pkgBin, { recursive: true });
   fs.mkdirSync(pathFront, { recursive: true });
   fs.mkdirSync(pnpmFront, { recursive: true });
@@ -260,12 +269,14 @@ test("CLI wrapper and SDK never self-recurse when vendor binary is missing and n
   const wrapperCopy = path.join(pkgBin, "maiyulao-cad.js");
   fs.copyFileSync(wrapperSrc, wrapperCopy);
   fs.chmodSync(wrapperCopy, 0o755);
-  fs.copyFileSync(path.join(__dirname, "../npm/index.js"), path.join(pkgNpm, "index.js"));
+  copySdk(pkgNpm);
 
   const binName = process.platform === "win32" ? "maiyulao-cad.exe" : "maiyulao-cad";
   // Put both a direct copy in pkg/npm/bin and a symlink in node_modules/.bin ahead of PATH
   const inPkgBin = path.join(pkgBin, binName);
   fs.copyFileSync(wrapperCopy, inPkgBin);
+  // A renamed copy on PATH has neither the wrapper inode nor its .js extension.
+  fs.copyFileSync(wrapperCopy, path.join(copiedFront, binName));
   fs.chmodSync(inPkgBin, 0o755);
 
   const symInPath = path.join(pathFront, binName);
@@ -280,7 +291,7 @@ test("CLI wrapper and SDK never self-recurse when vendor binary is missing and n
   }
 
   const nodeDir = path.dirname(process.execPath);
-  const isolatedPath = [pathFront, pnpmFront, pkgBin, nodeDir].join(path.delimiter);
+  const isolatedPath = [pathFront, pnpmFront, copiedFront, pkgBin, nodeDir].join(path.delimiter);
 
   const t0 = Date.now();
   const res = spawnSync(process.execPath, [wrapperCopy, "--version"], {
@@ -333,7 +344,7 @@ test("CLI wrapper and SDK never self-recurse when vendor binary is missing and n
       encoding: "utf8",
       timeout: 2500,
       env: {
-        PATH: [pathFront, pnpmFront, pkgBin, fallbackBinDir, nodeDir].join(path.delimiter),
+        PATH: [pathFront, pnpmFront, copiedFront, pkgBin, fallbackBinDir, nodeDir].join(path.delimiter),
       },
     });
     assert.equal(okRes.status, 0, `expected fallback binary to run, stderr=${okRes.stderr}`);

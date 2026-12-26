@@ -9,7 +9,7 @@ export type ChangePrompt =
   | 'eraseSource' | 'arrayKind' | 'rows' | 'columns' | 'rowGap' | 'columnGap' | 'otherCorner' | 'arrayCenter' | 'items' | 'fillAngle'
   | 'offsetDistance' | 'offsetObject' | 'offsetSide' | 'offsetThrough' | 'trimObject' | 'extendObject' | 'breakObject' | 'breakFirst' | 'breakSecond'
   | 'ellipseFirst' | 'ellipseSecond' | 'ellipseEnd' | 'ellipseOther' | 'center' | 'sizeFirst' | 'sizeSecond' | 'sizeLine' | 'sizeRound' | 'sizeSide' | 'sizeSideOther'
-  | 'leaderFirst' | 'leaderNext' | 'textLine' | 'hatchInside' | 'hatchPattern' | 'hatchScale' | 'hatchAngle'
+  | 'leaderFirst' | 'leaderNext' | 'textLine' | 'paragraph' | 'corner' | 'textHeight' | 'hatchInside' | 'hatchPattern' | 'hatchScale' | 'hatchAngle'
   | 'filletRadius' | 'chamferFirst' | 'chamferSecond' | 'roundFirst' | 'roundSecond' | 'cutFirst' | 'cutSecond'
 
 /** One object that was clicked, and where. */
@@ -20,8 +20,8 @@ export type Answer =
   | { kind: 'option'; id: Option }
   | { kind: 'pick'; pick: Picked }
   | { kind: 'text'; value: string }
-/** A line of text that is typed in its own place. */
-export type Write = { at: Point; height: number; justify: Justify }
+/** A text that is typed in its own place. With a `width` it has several lines. */
+export type Write = { at: Point; height: number; justify: Justify; width?: number }
 
 export type Question = {
   prompt: ChangePrompt
@@ -43,6 +43,8 @@ export type Question = {
   write?: Write
   /** The point is anywhere inside an area, so nothing pulls it toward a line. */
   inside?: boolean
+  /** The point is the opposite corner of a box, so ortho does not hold it straight. */
+  box?: boolean
   /** No line from the last point to the pointer. */
   bare?: boolean
   /** Undo takes back the last answer. */
@@ -55,6 +57,8 @@ export type Question = {
 
 /** The sizes that were used last. The next command offers them again, as AutoCAD does. */
 export type Settings = {
+  /** Without one, new text suits the other text in the drawing. */
+  textHeight: number | null
   offset: number | null
   radius: number
   /** ROTATE and SCALE offer nothing the first time, because 0 and 1 change nothing. */
@@ -68,7 +72,7 @@ export type Settings = {
   hatch: { pattern: HatchPattern; scale: number | null; angle: number }
 }
 export const FIRST_SETTINGS: Settings = {
-  offset: null, radius: 0, angle: null, factor: null, distances: [0, 0], rows: 3, columns: 4, items: 6, hatch: { pattern: 'ANSI31', scale: null, angle: 0 },
+  textHeight: null, offset: null, radius: 0, angle: null, factor: null, distances: [0, 0], rows: 3, columns: 4, items: 6, hatch: { pattern: 'ANSI31', scale: null, angle: 0 },
 }
 
 export type Context = {

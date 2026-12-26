@@ -909,7 +909,7 @@ pub fn paperspace_measure_with_opts(
             model_unit_mismatch.as_ref(),
             &model_unit_vote,
             &model_scene.dim_samples,
-            None,
+            model_scene.pdf_scale_provenance.as_ref(),
             &model_scene_evidence,
         );
 

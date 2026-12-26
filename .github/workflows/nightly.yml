@@ -14,6 +14,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Checkout public cad-benchmark-corpus (546 clean fixtures, SHA-pinned)
+        uses: actions/checkout@v7
+        with:
+          repository: daugf2527/cad-benchmark-corpus
+          ref: b3687f526e1d51a689ef070fbde667e1e830ba38
+          path: _cad_benchmark_corpus
+      - name: Relocate benchmark corpus outside workspace tree
+        run: |
+          rm -rf "${RUNNER_TEMP}/cad-benchmark-corpus"
+          mv _cad_benchmark_corpus "${RUNNER_TEMP}/cad-benchmark-corpus"
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v7
         with:
@@ -23,9 +33,10 @@ jobs:
           workspaces: rust/cadpeek_rs
       - name: Install dependencies & build release CLI
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb poppler-utils time util-linux
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb poppler-utils ghostscript time util-linux
+          sudo apt-get install -y -qq libredwg-tools || true
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy
+          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --locked
           cd rust/cadpeek_rs && cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
       - name: Check 1008 paired geometry cases
@@ -107,6 +118,27 @@ jobs:
           name: edit-oracle-dwg
           path: verification/edit_oracle_dwg
           if-no-files-found: ignore
+      - name: Run 4-dimension full 546-file corpus referee matrix
+        timeout-minutes: 30
+        run: |
+          ODA_ARGS=()
+          if [ -x /tmp/oda/squashfs-root/usr/bin/ODAFileConverter ]; then
+            ODA_ARGS=(--oda-bin /tmp/oda/squashfs-root/usr/bin/ODAFileConverter)
+          fi
+          .venv/bin/python scripts/eval/four_dim_gate.py \
+            --bin rust/cadpeek_rs/target/release/maiyulao-cad \
+            --mode full \
+            --corpus-dir "${RUNNER_TEMP}/cad-benchmark-corpus/corpus" \
+            --jobs 4 \
+            "${ODA_ARGS[@]}" \
+            --out verification/four_dim_nightly_report.json
+      - name: Upload 4-dimension nightly corpus report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: four-dim-nightly-report
+          path: verification/four_dim_nightly_report.json
+          if-no-files-found: warn
 
   upstream-acadrust-main:
     name: Non-blocking acadrust main compatibility check

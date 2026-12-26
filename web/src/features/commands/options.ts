@@ -29,6 +29,7 @@ export const OPTION_KEYS = {
   extents: ['E', 'EXTENTS', 'A', 'ALL'],
   previous: ['P', 'PREVIOUS'],
   all: ['ALL'],
+  height: ['H', 'HEIGHT'],
   horizontal: ['H', 'HORIZONTAL'],
   vertical: ['V', 'VERTICAL'],
   aligned: ['G', 'ALIGNED'],

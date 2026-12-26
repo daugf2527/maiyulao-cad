@@ -20,6 +20,7 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
       title: words.annotate,
       items: [
         command('text'),
+        command('mtext'),
         command('dimension'),
         command('dimLinear'),
         command('dimAligned'),

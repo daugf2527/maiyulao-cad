@@ -8,6 +8,12 @@ They are **not** part of the shipped `maiyulao-cad` release binary or Python whe
 | Script | Role | Used By |
 |---|---|---|
 | `ci_gate.py` | End-to-end refactor & regression gate runner | `.github/workflows/ci.yml` (`Python Eval & Refactor`) |
+| `four_dim_gate.py` | Reforged 4-state honest referee ledger & anti-regression ratchet (`draw`, `render`, `takeoff`, `pdf-dwg`) | `.github/workflows/ci.yml`, `nightly.yml`, `cad-check` |
+| `four_dim_draw_suite.py` | Complex apartment + `#538` opening stretch + `decompile` 6 pitfalls + associative hatch 4-tier + strict zero-lossy edits + ODA tag diff + BricsCAD ping-pong | `four_dim_gate.py` |
+| `four_dim_render_suite.py` | OFF/FROZEN zero-leak, Nyquist dense hatch, WIPEOUT mask, empty-sheet filter, 5-channel GeoJSON/SHX conservation & 8x8 grid BricsCAD parity | `four_dim_gate.py` |
+| `four_dim_takeoff_pdf_suite.py` | `canteen.dwg` 36-room schedule + 6 dirty-CAD traps + historical takeoff/audit/diff regressions + ODA DXF equivalence + 4-ratio PDF<->DWG roundtrips | `four_dim_gate.py` |
+| `four_dim_pdf_exams.py` | `PR-1..PR-8` historical PDF<->DWG regression exams (`2 Tr`/`3 Tr` dedup, Bezier circle/holed hatch, `re B` & zero-len cap, hybrid scan block, sidecar) | `four_dim_takeoff_pdf_suite.py` |
+| `four_dim_metrics.py` | 4-state `Tally`, energy-preserving `BOX` 8x8 spatial grid line-art parity, multi-engine PDF rasterization, ODA `ACAD2018` DXF group-code tag auditor | `four_dim_gate.py` |
 | `takeoff_baseline.py` | Quantity takeoff benchmark harness (scale, area, symbols, PDF) | Takeoff roadmap & PR verification |
 | `make_takeoff_fixtures.py` | Synthetic zero-private-data takeoff fixture generator | `takeoff_baseline.py` |
 | `agent_task_eval.py` | Multi-step AI agent CAD task evaluation harness | Offline agent evals |

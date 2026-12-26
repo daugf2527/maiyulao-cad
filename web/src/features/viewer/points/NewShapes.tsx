@@ -1,8 +1,10 @@
 import type { DimStyle, Point, Shape, Vec } from '../../../../shared/types'
 import { dimensionText } from '../../../lib/dimensions'
 import { edgesOf, ringOf } from '../../../lib/shapes'
+import { LINE_SPACING } from '../../../lib/textSpacing'
 import { edgePath } from './edgePath'
-import { fontSize, placeOf } from './textSize'
+import { FONT_PER_HEIGHT, fontSize, placeOf } from './textSize'
+import { wrap } from './wrap'
 
 type Place = (p: Point) => Point
 type Props = {
@@ -20,6 +22,7 @@ export const NewShapes = ({ shapes, color, place, dimStyles }: Props) => (
   <g stroke={color} strokeWidth={1.5} fill="none" strokeLinecap="round" data-new-shapes={shapes.length}>
     {shapes.map((shape, i) => {
       if (shape.type === 'text') return <NewText key={i} text={shape} color={color} place={place} />
+      if (shape.type === 'mtext') return linesOf(shape).map((line, n) => <NewText key={`${i}-${n}`} text={line} color={color} place={place} />)
       if (shape.type === 'hatch') return <Fill key={i} fill={shape} color={color} place={place} />
       const style = shape.type === 'dimension' ? dimStyles.find(({ name }) => name === shape.style) : undefined
       return (
@@ -39,6 +42,17 @@ type TextShape = Extract<Shape, { type: 'text' }>
 function sizeText(size: Extract<Shape, { type: 'dimension' }>, style: DimStyle): TextShape {
   const { value, turn } = dimensionText(size, style)
   return { type: 'text', at: size.text_middle_point, value, height: style.height, rotation_deg: turn, justify: 'MC' }
+}
+
+type Paragraph = Extract<Shape, { type: 'mtext' }>
+/** The lines of a long text take a moment to work out, and it is drawn again with every zoom. */
+const known = new WeakMap<Paragraph, TextShape[]>()
+function linesOf(text: Paragraph): TextShape[] {
+  const { at: [x, y], value, height, width } = text
+  const lines = known.get(text) ?? wrap(value, height * FONT_PER_HEIGHT, width).map((line, i): TextShape =>
+    ({ type: 'text', at: [x, y - i * height * LINE_SPACING], value: line, height, rotation_deg: 0, justify: 'TL' }))
+  known.set(text, lines)
+  return lines
 }
 
 function NewText({ text, color, place }: { text: TextShape; color: string; place: Place }) {

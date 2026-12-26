@@ -1,6 +1,6 @@
 import { HATCH_PATTERNS, JUSTIFIES, MAX_FILL_HOLES, MAX_FILL_POINTS, MAX_LEADER_POINTS, MAX_POINTS, type Dimension, type Shape, type Vec } from '../../shared/types.ts'
 import { isName } from '../names.ts'
-import { isLine, isList, isNumber, isOneOf, isRaw, isSize, isVec, type Raw } from './checks.ts'
+import { isLine, isList, isLongText, isNumber, isOneOf, isRaw, isSize, isVec, type Raw } from './checks.ts'
 
 /** The points of a line and how it bends after each of them. */
 const isRing = (points: unknown, bulges: unknown): points is Vec[] =>
@@ -29,7 +29,7 @@ function parseHatch({ points, bulges, holes, hole_bulges, pattern, pattern_scale
 /** Copies only the known fields, so nothing else reaches the CLI. */
 export function parseShape(raw: unknown): Shape | null {
   if (!isRaw(raw)) return null
-  const { type, from, to, points, bulges, closed, center, radius, start_deg, end_deg, at, value, height, rotation_deg, justify, major_axis, ratio, style } = raw
+  const { type, from, to, points, bulges, closed, center, radius, start_deg, end_deg, at, value, height, rotation_deg, justify, major_axis, ratio, style, width } = raw
   switch (type) {
     case 'line':
       return isVec(from) && isVec(to) ? { type, from, to } : null
@@ -46,6 +46,8 @@ export function parseShape(raw: unknown): Shape | null {
       if (justify !== undefined && !isOneOf(justify, JUSTIFIES)) return null
       return { type, at, value, height, rotation_deg, ...(justify ? { justify } : {}) }
     }
+    case 'mtext':
+      return isVec(at) && isLongText(value) && isSize(height) && isNumber(width) && width >= 0 ? { type, at, value, height, width } : null
     case 'leader':
       return isList(points, isVec) && points.length > 1 && points.length <= MAX_LEADER_POINTS && isName(style) ? { type, points, style } : null
     case 'dimension':

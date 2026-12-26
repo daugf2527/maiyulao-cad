@@ -1,0 +1,100 @@
+"""Unit tests (with negative falsification cases) for the 4-state honest ledger, 8x8 grid parity & sampler."""
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
+
+from four_dim_gate import evaluate_ratchet
+from four_dim_metrics import (
+    Tally,
+    classify_cad_file,
+    discover_tiered_corpus,
+    line_art_similarity,
+)
+
+
+class TestReforgedFourDimGate(unittest.TestCase):
+    def test_honest_4state_ledger_never_counts_refused_or_diff_as_pass(self) -> None:
+        t = Tally()
+        t.record("strict_pass", "a")
+        t.record("strict_pass", "b")
+        t.record("diff", "c", drift="370_lineweight")
+        t.record("refused", "d", guard="ACAD_TABLESTYLE")
+        d = t.to_dict()
+        self.assertEqual(d["total"], 4)
+        self.assertEqual(d["strict_pass"], 2)
+        self.assertEqual(d["strict_rate"], 0.5)
+
+        # Ratchet passes at floor=2 with fail=0, fails if floor=3 or if any fail=1 occurs
+        ok_at_2, _ = evaluate_ratchet({"draw": {"tally": d}}, {"draw": 2})
+        self.assertTrue(ok_at_2)
+        ok_at_3, _ = evaluate_ratchet({"draw": {"tally": d}}, {"draw": 3})
+        self.assertFalse(ok_at_3)
+
+        t.record("fail", "e", reason="corrupt")
+        ok_with_fail, _ = evaluate_ratchet({"draw": {"tally": t.to_dict()}}, {"draw": 1})
+        self.assertFalse(ok_with_fail)
+
+    def test_8x8_grid_catches_nyquist_vanished_hatch_and_off_layer_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ref = Path(td) / "ref.png"
+            vanished = Path(td) / "vanished.png"
+            leaked = Path(td) / "leaked.png"
+
+            im_ref = Image.new("L", (400, 400), color=255)
+            dr = ImageDraw.Draw(im_ref)
+            dr.rectangle([20, 20, 180, 180], outline=0, width=2)
+            # Dense hatched region in top-left quadrant
+            for y in range(25, 175, 4):
+                dr.line([(25, y), (175, y)], fill=0, width=1)
+            im_ref.save(ref)
+
+            # Simulate Nyquist failure: top-left hatch completely vanishes (only empty border left)
+            im_van = Image.new("L", (400, 400), color=255)
+            ImageDraw.Draw(im_van).rectangle([20, 20, 180, 180], outline=0, width=2)
+            im_van.save(vanished)
+            sim_van = line_art_similarity(vanished, ref, tol_px=2.5, canvas_px=400)
+            self.assertGreater(sim_van["vanished_ink_cells"], 0)
+            self.assertLess(sim_van["recall_tol"], 0.60)
+
+            # Simulate OFF-layer leak: bottom-right quadrant (empty in ref) gets spurious leaked geometry
+            im_leak = im_ref.copy()
+            dl = ImageDraw.Draw(im_leak)
+            for y in range(250, 380, 4):
+                dl.line([(250, y), (380, y)], fill=0, width=2)
+            im_leak.save(leaked)
+            sim_leak = line_art_similarity(leaked, ref, tol_px=2.5, canvas_px=400)
+            self.assertGreater(sim_leak["leaked_ink_cells"], 0)
+
+    def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "clean").mkdir()
+            (root / "libredwg").mkdir()
+            (root / "clean" / "a2018.dwg").write_bytes(b"AC1032" + b"\x00" * 64)
+            (root / "clean" / "b2010.dwg").write_bytes(b"AC1024" + b"\x00" * 64)
+            (root / "clean" / "c2000.dwg").write_bytes(b"AC1015" + b"\x00" * 64)
+            (root / "libredwg" / "gpl.dwg").write_bytes(b"AC1032" + b"\x00" * 64)
+
+            self.assertIsNone(classify_cad_file(root / "libredwg" / "gpl.dwg", root))
+            items = discover_tiered_corpus([root], mode="full")
+            tiers = {it.rel_id: it.tier for it in items}
+            self.assertEqual(
+                tiers,
+                {
+                    "clean/a2018.dwg": "tier1_core",
+                    "clean/b2010.dwg": "tier2_compat",
+                    "clean/c2000.dwg": "tier3_legacy_import",
+                },
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

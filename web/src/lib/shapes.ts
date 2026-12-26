@@ -66,12 +66,13 @@ export function edgesOf(shape: Shape): Edge[] {
     case 'leader':
       return ringOf(shape.points, [], false)
     case 'text':
+    case 'mtext':
       return []
   }
 }
 
 /** The CLI cannot give exact lines for these either, so nothing should snap to them. */
-const NO_SNAP = new Set<Shape['type']>(['text', 'ellipse', 'hatch', 'dimension'])
+const NO_SNAP = new Set<Shape['type']>(['text', 'mtext', 'ellipse', 'hatch', 'dimension'])
 
 /** What object snap can find on new shapes, before the CLI has them. */
 export function snapOf(all: { layer: string; shapes: Shape[] }[]): SnapGeometry {

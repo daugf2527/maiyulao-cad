@@ -107,7 +107,7 @@ def draw(path, row, summary):
     canvas = ImageDraw.Draw(image)
     for side, faces in enumerate((row["walks"], geom["faces"])):
         left = 480 * side
-        def pixel(p):
+        def pixel(p, *, left=left):
             return (left + 240 + (p[0] - center[0]) * scale, 220 - (p[1] - center[1]) * scale)
         canvas.text((left + 22, 13), f"#{summary['index']}   {('Sampled', 'Native splits')[side]}   {len(faces)} faces",
                     fill="#1e354f", font_size=18)

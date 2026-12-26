@@ -8,6 +8,7 @@ import { dimension, radial, angular, straight } from '../objects/dimension.ts'
 import { ellipse } from '../objects/ellipse.ts'
 import { hatch } from '../objects/hatch.ts'
 import { leader } from '../objects/leader.ts'
+import { mtext } from '../objects/mtext.ts'
 import { askNumber, askOption, askPick, askPoint, askSize, isAny, isPositive, offering, optionOf, wrongKind, type Asking } from './ask.ts'
 import { corner } from './corner.ts'
 import { breakUp, extend, trim } from './cutting.ts'
@@ -221,6 +222,7 @@ export const SCRIPTS: Record<ScriptTool, Script> = {
   ellipse,
   hatch,
   leader,
+  mtext,
   dimension,
   dimLinear: (context) => straight('linear', context),
   dimAligned: (context) => straight('aligned', context),

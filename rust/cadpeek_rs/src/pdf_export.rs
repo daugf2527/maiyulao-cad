@@ -75,6 +75,8 @@ pub struct PdfPageInfo {
     pub(crate) cycle_refs_count: usize,
     #[serde(skip)]
     pub(crate) depth_truncated_count: usize,
+    #[serde(skip)]
+    pub(crate) vp_mm_per_pt: Option<f64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1613,6 +1615,7 @@ fn render_prepared_into_pdf_doc(
 
     surface.finish();
     page.finish();
+    let vp_mm_per_pt = compute_page_vp_mm_per_pt(doc, &prepared.raw_layout, vp.scale);
 
     Ok(PdfPageInfo {
         physical_plot: plot.is_some(),
@@ -1632,7 +1635,17 @@ fn render_prepared_into_pdf_doc(
         missing_glyphs,
         cycle_refs_count: ir.cycle_refs_count,
         depth_truncated_count: ir.depth_truncated_count,
+        vp_mm_per_pt,
     })
+}
+
+fn compute_page_vp_mm_per_pt(doc: &CadDocument, raw_layout: &str, pt_per_unit: f64) -> Option<f64> {
+    if !raw_layout.eq_ignore_ascii_case("Model") || !pt_per_unit.is_finite() || pt_per_unit <= 1e-12 {
+        return None;
+    }
+    let mm_per_unit = crate::scene_ir::resolve_drawing_units(doc).to_mm?;
+    let mm_per_pt = mm_per_unit / pt_per_unit;
+    (mm_per_pt.is_finite() && mm_per_pt > 0.0).then_some(mm_per_pt)
 }
 
 fn attach_page_outlines(pdf_doc: &mut Document, pages: &[PdfPageInfo]) {
@@ -1718,7 +1731,7 @@ fn finish_pdf(
         cycle_total,
         depth_total,
     );
-    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), pages.len(), pdf_layers, doc, &mut degraded_reasons)?;
+    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), &pages, pdf_layers, doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
     let missing_glyphs = merge_missing_glyphs(
         pages.iter().filter_map(|p| p.missing_glyphs.clone()),
@@ -2144,7 +2157,15 @@ pub fn export_diff_redline_pdf(
         info.cycle_refs_count,
         info.depth_truncated_count,
     );
-    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), 1, &pdf_layers, &doc, &mut degraded_reasons)?;
+    let size_kb = publication::finish(
+        pdf_doc,
+        path,
+        Path::new(out_path_str),
+        std::slice::from_ref(&info),
+        &pdf_layers,
+        &doc,
+        &mut degraded_reasons,
+    )?;
     let missing_glyphs = info.missing_glyphs.clone();
     let bbox = Some(info.bbox);
     let degraded = !degraded_reasons.is_empty();

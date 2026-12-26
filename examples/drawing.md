@@ -143,7 +143,7 @@ not editable targets.
 | `chamfer` | Two LINE `refs` or `handles`, positive setbacks `distance` and optional `distance2` (defaults to the first). Creates a LINE. |
 | `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT and static INSERT. Text stays readable unless `MIRRTEXT` is 1 in the drawing. |
 | `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. Same types as `mirror`. |
-| `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. |
+| `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. With `"result": "line"`, LINEs on one straight line become the first LINE instead. |
 | `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
@@ -182,6 +182,19 @@ position (code 1011).
 {"op":"fillet","refs":["horizontal","vertical"],"radius":80,
  "picks":[[-200,0],[0,200]],"id":"round"}
 ```
+
+### Join LINEs into one LINE
+
+`{"op":"join","handles":["2F","30"],"result":"line"}` keeps the first LINE with its
+handle and direction and lets it end where the last one ends. The other LINEs are
+removed, so `expected_changes` is `{"modified":["2F"],"removed":["30"]}`. Give the
+LINEs in chain order; each may be drawn in any direction. A gap, an overlap, a
+chain that folds back, another object type, different properties and a bend are
+refused. A bend is measured relative to the length of each LINE and of the result,
+and rounding far from the origin is allowed. `tolerance` allows a gap or an overlap
+of that size between ends, but no bend.
+Without `result` a join gives an LWPOLYLINE. `result` cannot be used with
+`on_association: "preserve"`, which already keeps the first LINE.
 
 ### Split or rejoin an associated straight support
 
@@ -871,7 +884,7 @@ Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in
 | dimension (angular) | mode:"angular", vertex, from, to, offset | Smaller sector between two non-collinear rays. Offset is the positive arc radius. Inspect reports degrees; raw actual measurement is radians |
 | dimension (baseline) | baseline_from, to, offset | Reuse the first witness, axis and default style of an earlier linear dimension by zero-based index. Not a persistent link |
 | leader | points | 2–4096 vertices starting at the tip. Optional dimension `style` and `arrow` boolean. Use a separate text entity for a note |
-| multileader | points, at, value, height | 1–32 tips sharing a junction at `at`; plain text to its right, optional `arrow_size`. Not an annotative style or block leader |
+| multileader | points, at, value, height | 1–32 tips sharing a junction at `at`; plain text to its right, or to its left when every tip is more than 0.4 × `height` to the right of `at`. Optional `arrow_size`. A drawing made with 12.5.0 or before has the text centered on the junction in AutoCAD: add the object again. Not an annotative style or block leader |
 | table | at, cells, row_height, column_width | Top-left insertion, rectangular array of nonempty plain strings, up to 4096 cells, uniform row height and column width |
 
 Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Local entities may include linear dimensions, `attdef` and nested INSERTs of **earlier** definitions. Self-references and forward references fail. Use literal local coordinates, not Model aliases. Dimensions have cached display geometry and no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.

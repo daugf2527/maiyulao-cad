@@ -166,7 +166,7 @@ fn estimate_scene_diag_and_unit_to_mm(
             raw_unit_mismatch.as_ref(),
             &declared_unit_vote,
             &local_dim_samples,
-            None,
+            scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
         );
 

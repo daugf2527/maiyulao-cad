@@ -1178,6 +1178,7 @@ pub struct NormalizedScene {
     pub hidden_layer_entity_count: usize,
     pub hidden_by_layer: BTreeMap<String, usize>,
     pub calibrated_scale: Option<crate::CalibratedScale>,
+    pub pdf_scale_provenance: Option<crate::CalibratedScale>,
     pub spline_errors: Vec<String>,
     pub(super) omitted_regions: region_area::OmittedRegions,
     // Other wire projections contribute length but never enter the planar loop solver.

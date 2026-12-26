@@ -581,10 +581,7 @@ fn attrib_has_acad_mlatt(attrib: &AttributeEntity, doc: &CadDocument) -> bool {
     let Some(ObjectType::Dictionary(xdict)) = doc.objects.get(&xdict_handle) else {
         return false;
     };
-    xdict
-        .entries
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("ACAD_MLATT"))
+    xdict.contains_key("ACAD_MLATT")
 }
 
 fn extract_single_attrib_text(attrib: &AttributeEntity, doc: &CadDocument) -> String {
@@ -649,11 +646,7 @@ fn extract_acad_mlatt_from_xdict(attrib: &AttributeEntity, doc: &CadDocument) ->
     let ObjectType::Dictionary(xdict) = doc.objects.get(&xdict_handle)? else {
         return None;
     };
-    let mlatt_handle = xdict
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_MLATT"))
-        .map(|(_, h)| *h)?;
+    let mlatt_handle = xdict.get("ACAD_MLATT")?;
 
     let mut lines = Vec::new();
     collect_mlatt_strings(doc, mlatt_handle, &mut lines, 0);
@@ -863,11 +856,7 @@ fn find_evaluation_graph(doc: &CadDocument, def_handle: Handle) -> Option<&Block
     let ObjectType::Dictionary(dict) = doc.objects.get(&xdict)? else {
         return None;
     };
-    let graph_handle = dict
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_ENHANCEDBLOCK"))
-        .map(|(_, h)| *h)?;
+    let graph_handle = dict.get("ACAD_ENHANCEDBLOCK")?;
     match doc.objects.get(&graph_handle)? {
         ObjectType::DynamicBlock(DynamicBlockObject {
             data: DynamicBlockData::EvaluationGraph(graph),
@@ -891,22 +880,13 @@ fn saved_parameter_xrecord(doc: &CadDocument, insert: Handle, node_id: i32) -> O
         let ObjectType::Dictionary(d) = doc.objects.get(&dict_handle)? else {
             return None;
         };
-        dict_handle = d
-            .entries
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, h)| *h)?;
+        dict_handle = d.get(key)?;
     }
 
     let ObjectType::Dictionary(data_dict) = doc.objects.get(&dict_handle)? else {
         return None;
     };
-    let target_key = node_id.to_string();
-    let rec_handle = data_dict
-        .entries
-        .iter()
-        .find(|(k, _)| k == &target_key)
-        .map(|(_, h)| *h)?;
+    let rec_handle = data_dict.get(&node_id.to_string())?;
     match doc.objects.get(&rec_handle)? {
         ObjectType::XRecord(xr) => Some(xr),
         _ => None,

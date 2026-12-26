@@ -644,8 +644,22 @@ pub fn decode_single_tarch_dxf_entity_scaled(
         _ => return None,
     };
     let enabler = reg.lookup(&dxf_name, "")?;
-    let out = enabler.decode_entity(&view);
-    let mut dec = hydrate_rich_decode(&out)?;
+    let mut dec = match enabler.decode_rich_entity(&view) {
+        cad_plugin_api::RichDecodeOutcome::Decoded(boxed) => {
+            *boxed.downcast::<TarchDecodedEntity>().ok()?
+        }
+        cad_plugin_api::RichDecodeOutcome::Empty => return None,
+        cad_plugin_api::RichDecodeOutcome::Unsupported => {
+            let out = enabler.decode_entity(&view);
+            let mut dec = hydrate_rich_decode(&out)?;
+            dec.decoded_from = intern_decoded_from(
+                out.semantic_props
+                    .get("decoded_from")
+                    .and_then(|v| v.as_str()),
+            );
+            dec
+        }
+    };
     dec.handle = handle;
     if let EntityType::Unknown(u) = ent {
         dec.has_proxy_graphics = u
@@ -654,11 +668,6 @@ pub fn decode_single_tarch_dxf_entity_scaled(
             .as_deref()
             .is_some_and(|b| !b.is_empty());
     }
-    dec.decoded_from = intern_decoded_from(
-        out.semantic_props
-            .get("decoded_from")
-            .and_then(|v| v.as_str()),
-    );
     Some(dec)
 }
 

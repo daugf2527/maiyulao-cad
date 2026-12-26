@@ -1849,7 +1849,9 @@ fn build_scene_with_diagnostics(
     // All retained definitions now belong to the emitted rows.
     drop(definitions);
     let global_dim_ratios: Vec<f64> = dim_samples.iter().map(|s| s.dimlfac).collect();
-    let calibrated_scale = crate::compute_calibrated_scale_from_ratios(&global_dim_ratios);
+    let pdf_scale_provenance = read_pdf_scale_provenance_xrecord(doc);
+    let calibrated_scale = crate::compute_calibrated_scale_from_ratios(&global_dim_ratios)
+        .or_else(|| pdf_scale_provenance.clone());
 
     let entity_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = entities
         .iter()
@@ -1909,6 +1911,7 @@ fn build_scene_with_diagnostics(
         hidden_layer_entity_count,
         hidden_by_layer,
         calibrated_scale,
+        pdf_scale_provenance,
         dim_samples,
         query_enrich: None,
         cached_all_loops: OnceLock::new(),
@@ -1918,6 +1921,29 @@ fn build_scene_with_diagnostics(
         loops_init_lock: Mutex::new(()),
         canonical_init_lock: Mutex::new(()),
         _mem_lease: crate::memory_budget::Lease::zero(),
+    })
+}
+
+/// Read authoritative PDF scale provenance (`MAIYULAO_SCALE_PROVENANCE`) persisted in the root
+/// named-objects dictionary when a vector PDF page was calibrated into metric millimetres.
+fn read_pdf_scale_provenance_xrecord(doc: &CadDocument) -> Option<crate::CalibratedScale> {
+    if doc.header.insertion_units == 0 {
+        return None;
+    }
+    let root = doc.named_objects_dictionary()?;
+    let xr_handle = root.get("MAIYULAO_SCALE_PROVENANCE")?;
+    let acadrust::objects::ObjectType::XRecord(xr) = doc.objects.get(&xr_handle)? else {
+        return None;
+    };
+    let has_valid_ratio = xr.entries.iter().any(|e| {
+        e.code == 40
+            && matches!(e.value, acadrust::objects::XRecordValue::Double(v) if v.is_finite() && v > 0.0)
+    });
+    has_valid_ratio.then_some(crate::CalibratedScale {
+        value: 1.0,
+        confidence: "high",
+        n_dims: 1,
+        spread: 0.0,
     })
 }
 

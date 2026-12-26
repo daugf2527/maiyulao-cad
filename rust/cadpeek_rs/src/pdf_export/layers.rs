@@ -3,6 +3,7 @@
 use acadrust::CadDocument;
 use lopdf::{
     content::Content, dictionary, text_string, Dictionary, Document, Object, ObjectId, Stream,
+    Writer,
 };
 use std::collections::HashMap;
 
@@ -133,19 +134,20 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[usize], groups: &[Obje
         let stream = pdf.get_object(id)?.as_stream()?;
         data.extend(stream.get_plain_content()?);
     }
-    // `lopdf::content::Content::decode` expands uncompressed PDF command streams ~80-100x into
-    // `Operation` + `Vec<Object>` heap nodes; reserve before decoding so mega drawings degrade
-    // cleanly to flat PDF (or fail with ResourceLimitExceeded when layers are required).
-    let _dom_budget = crate::memory_budget::reserve(
-        "PDF OCG layer DOM",
-        data.len().saturating_mul(96),
+    // Stream operations one at a time via `lopdf::content::Content::decode_iter` instead of
+    // collecting all operations into a giant `Vec<Operation>` AST (cuts mega-drawing peak RSS
+    // from ~645 MiB to ~205 MiB while using `lopdf`'s exact content-stream grammar).
+    let _stream_budget = crate::memory_budget::reserve(
+        "PDF OCG layer stream",
+        data.len().saturating_mul(3),
     )?;
-    let mut content = Content::decode(&data)?;
-    drop(data);
+    let mut encoded = Vec::with_capacity(data.len().saturating_add(1024));
+    let mut first_op = true;
     let mut indices = runs.iter();
     let mut depth = 0usize;
     let mut keys = HashMap::new();
-    for op in &mut content.operations {
+    for op_res in Content::decode_iter(&data) {
+        let mut op = op_res?;
         match op.operator.as_str() {
             "BMC" if matches!(op.operands.as_slice(), [Object::Name(n)] if n == b"Artifact") => {
                 let idx = *indices.next().ok_or("Unexpected PDF layer marker")?;
@@ -165,11 +167,30 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[usize], groups: &[Obje
             "EMC" => depth = depth.checked_sub(1).ok_or("Unmatched PDF EMC")?,
             _ => {}
         }
+        if first_op {
+            first_op = false;
+        } else {
+            encoded.push(b'\n');
+        }
+        if matches!((op.operator.as_str(), op.operands.as_slice()), ("BI", [Object::Stream(_)])) {
+            let inline_bytes = Content {
+                operations: std::slice::from_ref(&op),
+            }
+            .encode()?;
+            encoded.extend_from_slice(&inline_bytes);
+        } else {
+            for operand in &op.operands {
+                Writer::write_object(&mut encoded, operand)?;
+                encoded.push(b' ');
+            }
+            encoded.extend_from_slice(op.operator.as_bytes());
+        }
     }
+    drop(data);
     if indices.next().is_some() || depth != 0 {
         return Err("Missing or unbalanced PDF layer markers".into());
     }
-    let mut stream = Stream::new(Dictionary::new(), content.encode()?);
+    let mut stream = Stream::new(Dictionary::new(), encoded);
     stream.compress()?;
     let contents = pdf.add_object(stream);
     resources.set("Properties", properties);

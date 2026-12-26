@@ -353,7 +353,7 @@ def main():
             path = jobs.pop((case["group"], case["path_id"]))
             if path.suffix.lower() != ".dxf" or content_hash(path) != case["sha256"]:
                 raise ValueError("wrong drawing")
-            def export(action, option):
+            def export(action, option, *, path=path):
                 result = safe_run([str(cli), action, str(path), "--layout", "Model",
                                    option, "--limit", "0", "--json"], timeout=150, mem_mb=3072,
                                   env=dict(os.environ, RAYON_NUM_THREADS="1",

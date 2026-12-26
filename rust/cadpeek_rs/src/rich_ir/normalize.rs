@@ -4071,15 +4071,21 @@ impl<'a> RichBuildCtx<'a> {
                     }
                     if ex.has_text && !ex.text.is_empty() {
                         if let Some(anchor_world) = ex.geom.content_at {
+                            let (align_x, mut align_y) = cad_kernel::entity_geom::leader::leader_text_align(ml);
+                            // The text turns with its block. It is not drawn mirrored, but on the same side.
+                            let turned = effective_text_rot_wcs(0.0, ml.context.text_normal, &mat);
+                            if mat.a * mat.d - mat.b * mat.c < 0.0 {
+                                align_y = 1.0 - align_y;
+                            }
                             self.primitives.push(RichPrimitive::PositionedText(Box::new(
                                 crate::rich_ir::PositionedTextData {
                                     text: ex.text,
                                     anchor_world,
                                     height_world: ex.text_height,
                                     width_factor: 0.78,
-                                    rotation_rad: 0.0,
-                                    align_x: 0.0,
-                                    align_y: 0.5,
+                                    rotation_rad: turned,
+                                    align_x: align_x as f32,
+                                    align_y: align_y as f32,
                                     underlined: false,
                                     primary_font: String::new(),
                                     big_font: String::new(),

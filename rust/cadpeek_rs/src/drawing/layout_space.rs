@@ -145,7 +145,19 @@ pub(super) fn verify_blocks(
 ) -> Result<(), crate::CadError> {
     let created = batch.created_handles();
     for block in original.block_records.iter().filter(|b| !b.is_model_space()) {
-        if skip.contains(&block.name.to_lowercase()) {
+        let key = block.name.to_lowercase();
+        if skip.contains(&key) || batch.added_blocks.contains(&key) {
+            continue;
+        }
+        if let Some(new_name) = batch.renamed_blocks.get(&key) {
+            let mut expected = block.clone();
+            expected.name = new_name.clone();
+            if working.block_records.get(new_name) != Some(&expected) {
+                return Err(crate::CadError::lossy_write_refused(format!(
+                    "unintended block edit at {}",
+                    block.handle
+                )));
+            }
             continue;
         }
         let now = working.block_records.get(&block.name);

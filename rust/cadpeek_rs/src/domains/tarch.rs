@@ -2362,6 +2362,35 @@ fn decode_raw_view_binary(
     )
 }
 
+fn decode_tarch_raw_view(
+    raw: &cad_plugin_api::CustomEntityRawView,
+    dim_scale: f64,
+) -> Option<TarchDecodedEntity> {
+    let decoded = if !raw.dxf_codes.is_empty() {
+        classify_tarch_class(&raw.dxf_name).and_then(|kind| {
+            decode_from_dxf_codes(
+                format!("{:X}", raw.handle),
+                raw.dxf_name.clone(),
+                kind,
+                raw.layer.clone(),
+                !raw.raw_graphics_primitives.is_empty(),
+                &raw.dxf_codes,
+                1.0,
+            )
+        })
+    } else {
+        None
+    };
+    let mut decoded = decoded.or_else(|| decode_raw_view_binary(raw, dim_scale))?;
+    if decoded.handle.is_empty() {
+        decoded.handle = format!("{:X}", raw.handle);
+    }
+    if decoded.layer.is_empty() {
+        decoded.layer = raw.layer.clone();
+    }
+    Some(decoded)
+}
+
 impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
     fn id(&self) -> &'static str {
         "enabler-tarch"
@@ -2370,6 +2399,17 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
     fn matches_dxf_class(&self, dxf_name: &str, cpp_class_name: &str) -> bool {
         cad_enablers::is_tarch_class_name(dxf_name)
             || cad_enablers::is_tarch_class_name(cpp_class_name)
+    }
+
+    fn decode_rich_entity(
+        &self,
+        raw: &cad_plugin_api::CustomEntityRawView,
+    ) -> cad_plugin_api::RichDecodeOutcome {
+        let dim_scale = raw.dim_scale.unwrap_or(1.0);
+        match decode_tarch_raw_view(raw, dim_scale) {
+            Some(decoded) => cad_plugin_api::RichDecodeOutcome::Decoded(Box::new(decoded)),
+            None => cad_plugin_api::RichDecodeOutcome::Empty,
+        }
     }
 
     fn decode_entity(
@@ -2381,22 +2421,7 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
         };
         use cad_plugin_api::CanonicalPrimitiveDto;
         let dim_scale = raw.dim_scale.unwrap_or(1.0);
-        let decoded = if !raw.dxf_codes.is_empty() {
-            classify_tarch_class(&raw.dxf_name).and_then(|kind| {
-                decode_from_dxf_codes(
-                    format!("{:X}", raw.handle),
-                    raw.dxf_name.clone(),
-                    kind,
-                    raw.layer.clone(),
-                    !raw.raw_graphics_primitives.is_empty(),
-                    &raw.dxf_codes,
-                    1.0,
-                )
-            })
-        } else {
-            None
-        };
-        let decoded = decoded.or_else(|| decode_raw_view_binary(raw, dim_scale));
+        let decoded = decode_tarch_raw_view(raw, dim_scale);
 
         let d_up = raw.dxf_name.to_ascii_uppercase();
         let c_up = raw.cpp_class_name.to_ascii_uppercase();
@@ -2411,7 +2436,7 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
             serde_json::json!(raw.raw_bytes.len()),
         );
 
-        let Some(mut decoded) = decoded else {
+        let Some(decoded) = decoded else {
             let has_xdata_native = raw.xdata.contains_key("__tarch_decoded__");
             let mut out = build_enabler_output(
                 raw,
@@ -2437,12 +2462,6 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
             return out;
         };
 
-        if decoded.handle.is_empty() {
-            decoded.handle = format!("{:X}", raw.handle);
-        }
-        if decoded.layer.is_empty() {
-            decoded.layer = raw.layer.clone();
-        }
         let has_native_geom =
             decoded.start.is_some() || decoded.center.is_some() || !decoded.points.is_empty();
         extra.insert(
@@ -3892,6 +3911,65 @@ mod enabler_tests {
         assert_eq!(dec.end, Some([-227_088.2, -1_080_442.5]));
         // Negative: non-0x0c13 header must not be routed through the 0x0c13 priority path.
         assert!(!crate::domains::tarch_tch::is_t20_0c13_header(&[0u8; 4], 0));
+    }
+
+    #[test]
+    fn tarch_enabler_decode_rich_entity_matches_dto_and_marks_empty() {
+        use cad_plugin_api::{CustomObjectEnabler, RichDecodeOutcome, ENABLER_RICH_RECORD_KEY};
+        let enabler = TarchEnabler;
+        // 1. Positive: DXF-coded TCH_TEXT matches the JSON DTO record field-for-field.
+        let valid_raw = CustomEntityRawView {
+            handle: 0x42,
+            dxf_name: "TCH_TEXT".to_string(),
+            layer: "ANNO".to_string(),
+            dxf_codes: vec![
+                (10, "100.0".to_string()),
+                (20, "200.0".to_string()),
+                (40, "3.5".to_string()),
+                (1, "ROOM 101".to_string()),
+            ],
+            ..Default::default()
+        };
+        let fast = match enabler.decode_rich_entity(&valid_raw) {
+            RichDecodeOutcome::Decoded(boxed) => *boxed
+                .downcast::<TarchDecodedEntity>()
+                .expect("TarchDecodedEntity"),
+            _ => panic!("expected RichDecodeOutcome::Decoded for valid TCH_TEXT"),
+        };
+        let dto = enabler.decode_entity(&valid_raw);
+        let mut from_json: TarchDecodedEntity = serde_json::from_value(
+            dto.semantic_props
+                .get(ENABLER_RICH_RECORD_KEY)
+                .expect("decoded_record")
+                .clone(),
+        )
+        .expect("deserialize decoded_record");
+        // JSON round-trip drops the &'static str `decoded_from` field; hydrate it back like protocol.rs did.
+        assert_eq!(from_json.decoded_from, "");
+        assert_eq!(
+            dto.semantic_props
+                .get("decoded_from")
+                .and_then(|v| v.as_str()),
+            Some("dxf_group_codes")
+        );
+        from_json.decoded_from = fast.decoded_from;
+        assert_eq!(serde_json::to_value(&fast).unwrap(), serde_json::to_value(&from_json).unwrap());
+        assert_eq!(fast.decoded_from, "dxf_group_codes");
+        assert_eq!(fast.handle, "42");
+        assert_eq!(fast.layer, "ANNO");
+
+        // 2. Negative: undecodable payload returns Empty (not Unsupported) so callers don't re-decode.
+        let empty_raw = CustomEntityRawView {
+            handle: 0x43,
+            dxf_name: "TCH_WALL".to_string(),
+            layer: "WALL".to_string(),
+            raw_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            ..Default::default()
+        };
+        assert!(matches!(
+            enabler.decode_rich_entity(&empty_raw),
+            RichDecodeOutcome::Empty
+        ));
     }
 
     fn empty_decoded_for_test(dxf_class: &str, kind: TarchEntityKind) -> TarchDecodedEntity {

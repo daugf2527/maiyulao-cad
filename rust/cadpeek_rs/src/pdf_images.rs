@@ -4,7 +4,7 @@
 //! Pure kernel module (zero domain imports, deterministic `xxh3_128` content-addressed filenames,
 //! relative forward-slash `IMAGEDEF` paths, and `MAX_RASTER_PIXELS` decompression safety caps).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use acadrust::entities::raster_image::{ClipBoundary, ImageDisplayFlags, RasterImage};
@@ -273,10 +273,38 @@ fn attach_sort_order_by_stream_seq(doc: &mut CadDocument, mut entries: Vec<(Hand
     if entries.is_empty() {
         return;
     }
-    let Some(ms_handle) = doc.block_records.get("*Model_Space").map(|b| b.handle) else {
+    let Some((ms_handle, ms_entities)) = doc
+        .block_records
+        .get("*Model_Space")
+        .map(|b| (b.handle, b.entity_handles.clone()))
+    else {
         return;
     };
+    let live: HashSet<Handle> = ms_entities
+        .into_iter()
+        .filter(|&h| doc.get_entity(h).is_some())
+        .collect();
+    if live.is_empty() {
+        return;
+    }
     entries.sort_by_key(|&(_, seq)| seq);
+    let mut seen: HashSet<Handle> = HashSet::with_capacity(live.len());
+    let mut ordered_handles: Vec<Handle> = Vec::with_capacity(live.len());
+    for (h, _) in entries {
+        if live.contains(&h) && seen.insert(h) {
+            ordered_handles.push(h);
+        }
+    }
+    if let Some(ms) = doc.block_records.get("*Model_Space") {
+        for &h in &ms.entity_handles {
+            if live.contains(&h) && seen.insert(h) {
+                ordered_handles.push(h);
+            }
+        }
+    }
+    if ordered_handles.is_empty() {
+        return;
+    }
     let existing_xdict = doc.objects.iter().find_map(|(&h, obj)| match obj {
         ObjectType::Dictionary(d) if d.owner == ms_handle => Some(h),
         _ => None,
@@ -288,16 +316,19 @@ fn attach_sort_order_by_stream_seq(doc: &mut CadDocument, mut entries: Vec<(Hand
             let mut dic = Dictionary::new();
             dic.handle = h;
             dic.owner = ms_handle;
+            dic.hard_owner = true;
             doc.objects.insert(h, ObjectType::Dictionary(dic));
             h
         }
     };
+    let mut sort_keys = ordered_handles.clone();
+    sort_keys.sort_unstable();
     let st_h = doc.allocate_handle();
     let mut st = SortEntitiesTable::for_block(ms_handle);
     st.handle = st_h;
     st.owner_handle = dic_h;
-    for (idx, &(h, _)) in entries.iter().enumerate() {
-        st.add_entry(h, Handle::new((idx as u64) + 1));
+    for (&entity_h, sort_key) in ordered_handles.iter().zip(sort_keys) {
+        st.add_entry(entity_h, sort_key);
     }
     doc.objects
         .insert(st_h, ObjectType::SortEntitiesTable(st));
@@ -439,5 +470,58 @@ mod tests {
             stream_seq: 0,
         };
         assert!(compute_optional_clip_boundary(&full).is_none());
+    }
+
+    #[test]
+    fn sort_order_drops_stale_handles_appends_new_and_uses_unique_live_keys() {
+        use acadrust::entities::Line;
+
+        let mut doc = CadDocument::new();
+        let h_keep_late = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)))
+            .unwrap();
+        let h_deleted = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 1.0, 0.0, 1.0, 1.0, 0.0)))
+            .unwrap();
+        let h_keep_early = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 2.0, 0.0, 1.0, 2.0, 0.0)))
+            .unwrap();
+        let _ = doc.remove_entity(h_deleted);
+        let h_recovered_new = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 3.0, 0.0, 1.0, 3.0, 0.0)))
+            .unwrap();
+
+        attach_sort_order_by_stream_seq(
+            &mut doc,
+            vec![
+                (h_keep_late, 3),
+                (h_deleted, 2),
+                (h_keep_early, 1),
+                (h_keep_early, 4),
+            ],
+        );
+
+        let st = doc
+            .objects
+            .values()
+            .find_map(|obj| match obj {
+                ObjectType::SortEntitiesTable(t) => Some(t),
+                _ => None,
+            })
+            .expect("ACAD_SORTENTS table created");
+        let pairs: Vec<(Handle, Handle)> = st
+            .entries()
+            .map(|e| (e.entity_handle, e.sort_handle))
+            .collect();
+        let mut expected_keys = vec![h_keep_early, h_keep_late, h_recovered_new];
+        expected_keys.sort_unstable();
+        assert_eq!(
+            pairs.iter().map(|&(ent, _)| ent).collect::<Vec<_>>(),
+            vec![h_keep_early, h_keep_late, h_recovered_new]
+        );
+        assert_eq!(
+            pairs.iter().map(|&(_, key)| key).collect::<Vec<_>>(),
+            expected_keys
+        );
     }
 }

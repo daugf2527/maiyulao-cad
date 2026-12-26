@@ -67,7 +67,7 @@ export function CommandLine({ name, prompt, options, typed, offers, cursor, ente
             </button>
           )}
         </div>
-        <IconButton label={t.common.cancel} onClick={onCancel}>
+        <IconButton label={t.common.cancel} data-cancels onClick={onCancel}>
           <XIcon className="size-3.5" />
         </IconButton>
       </div>

@@ -6,6 +6,8 @@ pub(super) type Point = [f64; 2];
 #[serde(deny_unknown_fields)]
 pub(super) struct Drawing {
     pub(super) units: String,
+    #[serde(default, alias = "dwg_version")]
+    pub(super) version: Option<String>,
     #[serde(default)]
     pub(super) layers: Vec<LayerSpec>,
     #[serde(default)]

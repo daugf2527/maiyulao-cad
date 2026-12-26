@@ -69,7 +69,7 @@ def test_query_rejects_stuck_or_changed_cursor(monkeypatch):
     page = dict(total=2, offset=0, returned=1, truncated=True,
                 next_offset=1, entities=[{}], snapshot_version="a")
     for change in ({"next_offset": 0}, {"truncated": False}, {"returned": 2}):
-        monkeypatch.setattr(probes, "cad", lambda *args: {**page, **change})
+        monkeypatch.setattr(probes, "cad", lambda *args, change=change: {**page, **change})
         with pytest.raises(ValueError):
             probes.q_all("dummy")
     pages = iter([page, dict(page, offset=1, snapshot_version="b", truncated=False, next_offset=None)])

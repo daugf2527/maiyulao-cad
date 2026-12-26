@@ -645,6 +645,8 @@ pub(crate) fn audit_doc_filtered_with_source(
     let mut geom_metas: Vec<EntMeta> = Vec::new();
     let mut rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
     let mut text_items: Vec<(f64, f64, &str, bool)> = Vec::new();
+    // The text of a multileader belongs to its own lines, so it is no label for another leader.
+    let mut leader_texts: HashSet<usize> = HashSet::new();
     let mut raw_leaders: Vec<(&'static str, [f64; 2], [f64; 2], String)> = Vec::new();
     let mut total_dims = 0usize;
     let mut dim_ratios: Vec<f64> = Vec::new();
@@ -679,6 +681,9 @@ pub(crate) fn audit_doc_filtered_with_source(
             if !ent.occluded_by_wipeout && !txt.trim().is_empty() {
                 let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
                 let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
+                if ent.multileader.is_some() {
+                    leader_texts.insert(text_items.len());
+                }
                 text_items.push((cx, cy, txt.trim(), ent.space.eq_ignore_ascii_case(&raw_layout)));
             }
         }
@@ -996,6 +1001,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     let text_rtree_items: Vec<GeomWithData<[f64; 2], usize>> = text_items
         .iter()
         .enumerate()
+        .filter(|(idx, _)| !leader_texts.contains(idx))
         .map(|(idx, &(tx, ty, _, _))| GeomWithData::new([tx, ty], idx))
         .collect();
     let text_rtree = RTree::bulk_load(text_rtree_items);
@@ -1155,7 +1161,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             raw_unit_mismatch.as_ref(),
             &declared_unit_vote,
             &local_dim_samples,
-            None,
+            scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
         );
     let effective_unit_to_m2 = resolved_to_m.map(|m| m * m);

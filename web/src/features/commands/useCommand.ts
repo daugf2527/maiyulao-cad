@@ -70,13 +70,13 @@ const NO_VALUES: number[] = []
 export function useCommand(options: Options) {
   const { selection, finder, canEdit, onEdit, onProblem, onDraw, onClear, onDrop, onZoom, onUndo, dimStyle, patternUnit } = options
   const [{ tool, draft, answers, from, ...state }, setState] = useState(IDLE)
-  const [sizes, setSizes] = useState<Sizes>({ height: null, radius: null })
+  const [sizes, setSizes] = useState<Pick<Sizes, 'radius'>>({ radius: null })
   /** Where the last line ended. The next one can go on from there. */
   const [lastEnd, setLastEnd] = useState<Point | null>(null)
   const [settings, setSettings] = useState(FIRST_SETTINGS)
   /** The last distance. DIST has ended by then, but its answer stays on the drawing until the next command or Escape. */
   const [measured, setMeasured] = useState<Measured | null>(null)
-  const textHeight = sizes.height ?? options.textHeight
+  const textHeight = settings.textHeight ?? options.textHeight
   const context = { selection, finder, dimStyle, textHeight, patternUnit }
 
   const script = isScript(tool) ? tool : null
@@ -103,7 +103,7 @@ export function useCommand(options: Options) {
     if (shapes.length === 0) return
     onDraw(shapes)
     const [shape] = shapes
-    if (shape?.type === 'circle') setSizes((all) => ({ ...all, radius: shape.radius }))
+    if (shape?.type === 'circle') setSizes({ radius: shape.radius })
     if (finished.tool === 'line' || finished.tool === 'polyline') setLastEnd((finished.closed ? finished.points[0] : finished.points.at(-1)) ?? null)
   }
   const stop = () => {
@@ -121,7 +121,7 @@ export function useCommand(options: Options) {
   /** Goes on with the drawing. Returns false when the answer did not fit. */
   const advance = (next: Draft | null): boolean => {
     if (!next) return false
-    if (next.height !== null) setSizes((all) => ({ ...all, height: next.height }))
+    if (next.height !== null) setSettings((all) => ({ ...all, textHeight: next.height }))
     if (isDone(next)) keep(next)
     setState(isDone(next) ? IDLE : { ...IDLE, tool, draft: next })
     return true
@@ -147,8 +147,8 @@ export function useCommand(options: Options) {
     if (ending && 'edit' in ending) onEdit(ending.edit)
     else if (ending) onDraw(ending.draw)
     else if (state.own) onDrop()
-    // A new pattern counts for the next area too.
-    if (ending) setSettings(used)
+    // A new pattern counts for the next area too, and a new height also when no text was typed.
+    setSettings(used)
     if (ending?.again) setState({ ...IDLE, tool: next, chosen: true, own: state.own, answers: given.slice(0, kept), made: made + 1 })
     else setState(IDLE)
   }
@@ -208,6 +208,8 @@ export function useCommand(options: Options) {
       : previews && adds ? (at: Point | null) => previews.drawnBy(at && { kind: 'point', at }) : null,
     /** True while the next point is anywhere inside a closed area. */
     inside: question?.inside === true,
+    /** True while the next point is the opposite corner of a box. */
+    boxed: draft?.tool === 'rectangle' || question?.box === true,
     /** False when a line to the last point would only be in the way. */
     ruler: draft ? draft.tool === 'circle' || draft.tool === 'arc' || draft.tool === 'text' : !question?.bare,
     /** What the change would be with one more point, or as it is now. */
@@ -234,6 +236,7 @@ export function useCommand(options: Options) {
       ? {
           ...question.write,
           rotation: 0,
+          earlier: answers.some(({ kind }) => kind === 'text'),
           onLine: (value: string) => void answer({ kind: 'text', value }),
           // An empty line ends it.
           onFinish: (value: string) => proceed(script, [...answers, ...(value.trim() === '' ? [''] : [value, '']).map((line): Answer => ({ kind: 'text', value: line }))]),
@@ -244,6 +247,7 @@ export function useCommand(options: Options) {
           height: draft.height!,
           rotation: draft.rotation!,
           justify: draft.justify,
+          earlier: draft.lines.length > 0,
           onLine: (text: string) => void advance({ ...draft, lines: [...draft.lines, text] }),
           onFinish: (text: string) => {
             keep({ ...draft, lines: [...draft.lines, text] })
@@ -256,6 +260,7 @@ export function useCommand(options: Options) {
     forgetMeasured: () => setMeasured(null),
     start: (next: Tool) => {
       if (draft) keep(draft)
+      if (running) setSettings(running.settings)
       // Another button was pressed in the middle of a command, which cancels it. The new one asks for its own objects.
       if (state.own) onDrop()
       if (next !== 'pan' && next !== 'zoom') setMeasured(null)

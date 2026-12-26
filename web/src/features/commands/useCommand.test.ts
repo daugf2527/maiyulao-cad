@@ -139,3 +139,47 @@ test('a distance ends after two points, and its answer stays until Escape or the
   act(() => command.stop())
   assert.deepEqual([command.tool, command.measured], ['select', null])
 })
+
+test('only the second corner of a box is one, so ortho leaves it alone', () => {
+  const boxed = () => {
+    const before = command.boxed
+    act(() => command.point({ x: 0, y: 0 }))
+    return [before, command.boxed]
+  }
+  act(() => command.start('mtext'))
+  assert.deepEqual(boxed(), [false, true])
+  act(() => command.start('rectangle'))
+  assert.equal(boxed()[1], true)
+  act(() => command.start('line'))
+  assert.deepEqual(boxed(), [false, false])
+})
+
+test('a new text height counts for the next text, also when nothing was typed', () => {
+  const box = (height?: number) => {
+    act(() => command.start('mtext'))
+    act(() => command.point({ x: 0, y: 0 }))
+    if (height) {
+      act(() => void command.word('h'))
+      act(() => void command.word(String(height)))
+    }
+    act(() => command.point({ x: 10, y: 5 }))
+    return command.writing!
+  }
+  const empty = box(7)
+  act(() => empty.onFinish(''))
+  assert.equal(box().height, 7)
+  // Another button in the middle of it.
+  box(9)
+  act(() => command.start('line'))
+  assert.equal(box().height, 9)
+})
+
+test('a leader knows when earlier lines are not in the drawing yet', () => {
+  act(() => command.start('leader'))
+  act(() => command.point({ x: 0, y: 0 }))
+  act(() => command.point({ x: 5, y: 5 }))
+  act(() => command.enter())
+  assert.equal(command.writing?.earlier, false)
+  act(() => command.writing!.onLine('one'))
+  assert.equal(command.writing?.earlier, true)
+})

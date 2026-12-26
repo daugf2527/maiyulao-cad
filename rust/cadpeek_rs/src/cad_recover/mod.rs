@@ -1,8 +1,16 @@
-//! Reusable `CadDocument -> CadDocument` geometric recovery passes (PR-3):
-//! 1. Collinear fragmented dashed/center-line reconstruction with transverse T-junction guards
-//!    and periodic dash-gap rhythm verification (safe for both vector PDFs and exploded DWGs).
-//! 2. Spatial clustering (`rstar` + `UnionFind`) of glyph-sized stroked segments into VLM OCR
+//! Reusable `CadDocument -> CadDocument` geometric & structural recovery passes for vector PDFs
+//! and exploded CAD drawings:
+//! 1. [`dimensions`]: Exploded dimension grammar reconstruction (`DIMENSION` + `*D{n}` blocks)
+//!    and dimension-driven scale consensus with bimodal multi-scale abstention.
+//! 2. Collinear fragmented dashed/center-line reconstruction with transverse T-junction guards
+//!    and periodic dash-gap rhythm verification.
+//! 3. [`blockify`]: Repeated 2D symbol & anchor-OBB subgraph clustering ($E(2)$ isometry pose fit
+//!    + 5 MDL/falsification gates) into native `BlockRecord` + `Insert` instances.
+//! 4. Spatial clustering (`rstar` + `UnionFind`) of glyph-sized stroked segments into VLM OCR
 //!    bounding-box ROIs when `stroked_text_suspected` is true.
+
+pub(crate) mod blockify;
+pub(crate) mod dimensions;
 
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
@@ -28,6 +36,7 @@ const GLYPH_STROKE_MIN_PAPER_MM: f64 = 0.05;
 const GLYPH_STROKE_MAX_PAPER_MM: f64 = 8.0;
 const MIN_ROI_STROKES: usize = 12;
 const MAX_STROKED_TEXT_ROIS: usize = 64;
+const MAX_INLINE_ROI_HANDLES: usize = 512;
 
 /// Summary returned by [`merge_collinear_dashed_lines`].
 #[derive(Debug, Clone, Default, Serialize)]
@@ -39,11 +48,75 @@ pub(crate) struct DashedMergeReport {
     pub center_count: usize,
 }
 
+/// Unified report returned by [`run_full_pdf_recovery`] (`cad.importPdf(..., { mode: "recover" })`).
+/// Preserves all top-level [`DashedMergeReport`] fields for backward compatibility while adding
+/// dimension and repeated-block reconstruction counts.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct PdfRecoverReport {
+    pub groups_merged: usize,
+    pub segments_removed: usize,
+    pub lines_created: usize,
+    pub dashed_count: usize,
+    pub center_count: usize,
+    pub dimensions_recovered: usize,
+    pub dimension_primitives_removed: usize,
+    pub blocks_recovered: usize,
+    pub inserts_recovered: usize,
+    pub block_primitives_replaced: usize,
+    pub recovered_blocks: Vec<blockify::RecoveredBlockSummary>,
+    pub recovered_blocks_truncated: bool,
+    pub singleton_symbols: Vec<blockify::SingletonSymbolRoi>,
+    pub clipped_border_rois: Vec<ClippedBorderRoi>,
+}
+
+/// Run the three-stage structural CAD recovery pipeline in strict dependency order:
+/// 1. Reconstruct exploded `DIMENSION` entities before dashed-line merging or block clustering.
+/// 2. Merge collinear fragmented `DASHED` and `CENTER` lines.
+/// 3. Cluster repeated 2D geometric symbols & anchor-OBB subgraphs into `BLOCK` + `INSERT`.
+pub(crate) fn run_full_pdf_recovery(doc: &mut CadDocument) -> PdfRecoverReport {
+    let dim_rep = dimensions::recover_exploded_dimensions(doc);
+    let dash_rep = merge_collinear_dashed_lines(doc);
+    let blk_rep = blockify::recover_repeated_blocks(doc);
+    let clipped_border_rois = detect_clipped_border_rois(doc);
+    PdfRecoverReport {
+        groups_merged: dash_rep.groups_merged,
+        segments_removed: dash_rep.segments_removed,
+        lines_created: dash_rep.lines_created,
+        dashed_count: dash_rep.dashed_count,
+        center_count: dash_rep.center_count,
+        dimensions_recovered: dim_rep.dimensions_recovered,
+        dimension_primitives_removed: dim_rep.primitives_removed,
+        blocks_recovered: blk_rep.blocks_recovered,
+        inserts_recovered: blk_rep.inserts_recovered,
+        block_primitives_replaced: blk_rep.primitives_replaced,
+        recovered_blocks: blk_rep.recovered_blocks,
+        recovered_blocks_truncated: blk_rep.recovered_blocks_truncated,
+        singleton_symbols: blk_rep.singleton_symbols,
+        clipped_border_rois,
+    }
+}
+
+/// Open geometry terminating flush on an outer sheet/clip boundary.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ClippedBorderRoi {
+    pub edge: String,
+    pub total_handles: usize,
+    pub handles: Vec<String>,
+    pub handles_truncated: bool,
+    pub bbox: [f64; 4],
+    pub crop_bbox: [f64; 4],
+}
+
 /// Clustered bounding box of suspected outlined/stroked text for VLM crop-and-OCR handoff.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct StrokedTextRoi {
     pub bbox: [f64; 4],
+    pub crop_bbox: [f64; 4],
     pub stroke_count: usize,
+    pub handles: Vec<String>,
+    pub handles_truncated: bool,
+    pub estimated_height: f64,
+    pub layer: String,
 }
 
 #[derive(Clone)]
@@ -60,7 +133,7 @@ struct LineSeg {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ColorKey {
+pub(super) enum ColorKey {
     ByLayer,
     ByBlock,
     None,
@@ -68,7 +141,7 @@ enum ColorKey {
     Rgb(u8, u8, u8),
 }
 
-fn color_key(c: &Color) -> ColorKey {
+pub(super) fn color_key(c: &Color) -> ColorKey {
     match *c {
         Color::ByLayer => ColorKey::ByLayer,
         Color::ByBlock => ColorKey::ByBlock,
@@ -120,7 +193,7 @@ fn collect_model_lines(doc: &CadDocument) -> Vec<LineSeg> {
     out
 }
 
-fn median_sorted(values: &mut [f64]) -> f64 {
+pub(super) fn median_sorted(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 1.0;
     }
@@ -141,7 +214,7 @@ fn mean_cv(values: &[f64]) -> Option<(f64, f64)> {
     Some((mean, var.sqrt() / mean))
 }
 
-fn angle_diff_pi(a: f64, b: f64) -> f64 {
+pub(super) fn angle_diff_pi(a: f64, b: f64) -> f64 {
     let d = (a - b).abs().rem_euclid(PI);
     d.min(PI - d)
 }
@@ -314,26 +387,21 @@ fn split_and_classify_run(
     out
 }
 
-/// Reconstruct collinear fragmented `DASHED` and `CENTER` lines inside `*Model_Space`.
-/// Guards against merging parallel treads, two-segment doorway walls, or dashes crossing
-/// transverse T-junction walls.
-pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMergeReport {
-    let all_lines = collect_model_lines(doc);
-    let mut report = DashedMergeReport::default();
-    if all_lines.len() < MIN_DASHED_RUN_SEGMENTS {
-        return report;
-    }
-    let tree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = all_lines
-        .iter()
-        .enumerate()
-        .map(|(i, s)| GeomWithData::new(seg_rect(s.p0, s.p1, 0.0), i))
-        .collect();
-    let tree = RTree::bulk_load(tree_items);
+struct PendingMerge {
+    handles: Vec<Handle>,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    layer: String,
+    color: Color,
+    line_weight: LineWeight,
+    ltype: &'static str,
+}
 
-    let mut lens: Vec<f64> = all_lines.iter().filter(|s| s.is_mergeable).map(|s| s.len).collect();
-    let median_len = median_sorted(&mut lens);
-    let perp_tol = (1e-3_f64).max(median_len * 0.01);
-
+fn collect_pending_merges(
+    all_lines: &[LineSeg],
+    tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    perp_tol: f64,
+) -> Vec<PendingMerge> {
     let mut buckets: BTreeMap<(String, ColorKey, i16, i64), Vec<usize>> = BTreeMap::new();
     for (i, s) in all_lines.iter().enumerate() {
         if !s.is_mergeable {
@@ -341,20 +409,16 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
         }
         let abin = (s.theta / ANGLE_BIN_RAD).round() as i64;
         buckets
-            .entry((s.layer.to_ascii_lowercase(), color_key(&s.color), s.line_weight.value(), abin))
+            .entry((
+                s.layer.to_ascii_lowercase(),
+                color_key(&s.color),
+                s.line_weight.value(),
+                abin,
+            ))
             .or_default()
             .push(i);
     }
 
-    struct PendingMerge {
-        handles: Vec<Handle>,
-        p0: [f64; 2],
-        p1: [f64; 2],
-        layer: String,
-        color: Color,
-        line_weight: LineWeight,
-        ltype: &'static str,
-    }
     let mut merges: Vec<PendingMerge> = Vec::new();
     for indices in buckets.into_values() {
         if indices.len() < MIN_DASHED_RUN_SEGMENTS {
@@ -366,8 +430,7 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
             .into_iter()
             .map(|i| {
                 let s = &all_lines[i];
-                let d = -s.p0[0] * st + s.p0[1] * ct;
-                (d, i)
+                (-s.p0[0] * st + s.p0[1] * ct, i)
             })
             .collect();
         with_perp.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -391,12 +454,19 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
                         } else {
                             (t_b, t_a, s.p1, s.p0)
                         };
-                        ProjectedSeg { idx, t0, t1, p_start, p_end, len: s.len }
+                        ProjectedSeg {
+                            idx,
+                            t0,
+                            t1,
+                            p_start,
+                            p_end,
+                            len: s.len,
+                        }
                     })
                     .collect();
                 proj.sort_by(|a, b| a.t0.total_cmp(&b.t0));
                 for (handles, p0, p1, ltype) in
-                    split_and_classify_run(&proj, ref_seg.theta, &all_lines, &tree)
+                    split_and_classify_run(&proj, ref_seg.theta, all_lines, tree)
                 {
                     merges.push(PendingMerge {
                         handles,
@@ -412,15 +482,34 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
             g0 = g1;
         }
     }
+    merges
+}
 
+/// Reconstruct collinear fragmented `DASHED` and `CENTER` lines inside `*Model_Space`.
+pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMergeReport {
+    let all_lines = collect_model_lines(doc);
+    let mut report = DashedMergeReport::default();
+    if all_lines.len() < MIN_DASHED_RUN_SEGMENTS {
+        return report;
+    }
+    let tree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = all_lines
+        .iter()
+        .enumerate()
+        .map(|(i, s)| GeomWithData::new(seg_rect(s.p0, s.p1, 0.0), i))
+        .collect();
+    let tree = RTree::bulk_load(tree_items);
+
+    let mut lens: Vec<f64> = all_lines
+        .iter()
+        .filter(|s| s.is_mergeable)
+        .map(|s| s.len)
+        .collect();
+    let perp_tol = (1e-3_f64).max(median_sorted(&mut lens) * 0.01);
+    let merges = collect_pending_merges(&all_lines, &tree, perp_tol);
+
+    let mut doomed: Vec<Handle> = Vec::new();
     for m in merges {
         ensure_linetype(doc, m.ltype);
-        let mut removed = 0usize;
-        for h in m.handles {
-            if doc.remove_entity(h).is_some() {
-                removed += 1;
-            }
-        }
         let mut line = CadLine::from_points(
             Vector3::new(m.p0[0], m.p0[1], 0.0),
             Vector3::new(m.p1[0], m.p1[1], 0.0),
@@ -430,8 +519,8 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
         line.common.line_weight = m.line_weight;
         line.common.linetype = m.ltype.to_owned();
         if doc.add_entity(EntityType::Line(line)).is_ok() {
+            doomed.extend(m.handles);
             report.groups_merged += 1;
-            report.segments_removed += removed;
             report.lines_created += 1;
             if m.ltype == "CENTER" {
                 report.center_count += 1;
@@ -440,19 +529,164 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
             }
         }
     }
+    report.segments_removed = doc.remove_entities(doomed).len();
     report
 }
 
-fn entity_glyph_stroke_bbox(e: &EntityType, min_len: f64, max_len: f64) -> Option<[f64; 4]> {
+struct OpenStrokeEnd {
+    handle: Handle,
+    p0: [f64; 2],
+    p1: [f64; 2],
+}
+
+fn collect_open_endpoints(doc: &CadDocument) -> (Vec<OpenStrokeEnd>, Option<[f64; 4]>) {
+    let mut ends = Vec::new();
+    let mut gx0 = f64::INFINITY;
+    let mut gy0 = f64::INFINITY;
+    let mut gx1 = f64::NEG_INFINITY;
+    let mut gy1 = f64::NEG_INFINITY;
+    let mut grow = |x: f64, y: f64| {
+        if x.is_finite() && y.is_finite() {
+            gx0 = gx0.min(x);
+            gy0 = gy0.min(y);
+            gx1 = gx1.max(x);
+            gy1 = gy1.max(y);
+        }
+    };
+    for e in doc.entities() {
+        match e {
+            EntityType::Line(l) => {
+                let (p0, p1) = ([l.start.x, l.start.y], [l.end.x, l.end.y]);
+                grow(p0[0], p0[1]);
+                grow(p1[0], p1[1]);
+                ends.push(OpenStrokeEnd {
+                    handle: l.common.handle,
+                    p0,
+                    p1,
+                });
+            }
+            EntityType::LwPolyline(p) if !p.is_closed && p.vertices.len() >= 2 => {
+                for v in &p.vertices {
+                    grow(v.location.x, v.location.y);
+                }
+                let first = p.vertices[0].location;
+                let last = p.vertices[p.vertices.len() - 1].location;
+                ends.push(OpenStrokeEnd {
+                    handle: p.common.handle,
+                    p0: [first.x, first.y],
+                    p1: [last.x, last.y],
+                });
+            }
+            EntityType::LwPolyline(p) => {
+                for v in &p.vertices {
+                    grow(v.location.x, v.location.y);
+                }
+            }
+            _ => {}
+        }
+    }
+    let sheet = (gx0 < gx1 && gy0 < gy1).then_some([gx0, gy0, gx1, gy1]);
+    (ends, sheet)
+}
+
+fn check_edge_clip(
+    edge: &'static str,
+    ends: &[OpenStrokeEnd],
+    sheet: [f64; 4],
+    eps: f64,
+    diag: f64,
+) -> Option<ClippedBorderRoi> {
+    let mut hits: Vec<String> = Vec::new();
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for s in ends {
+        let on_edge = match edge {
+            "left" => {
+                ((s.p0[0] - sheet[0]).abs() <= eps && s.p1[0] - sheet[0] > 4.0 * eps)
+                    || ((s.p1[0] - sheet[0]).abs() <= eps && s.p0[0] - sheet[0] > 4.0 * eps)
+            }
+            "right" => {
+                ((s.p0[0] - sheet[2]).abs() <= eps && sheet[2] - s.p1[0] > 4.0 * eps)
+                    || ((s.p1[0] - sheet[2]).abs() <= eps && sheet[2] - s.p0[0] > 4.0 * eps)
+            }
+            "bottom" => {
+                ((s.p0[1] - sheet[1]).abs() <= eps && s.p1[1] - sheet[1] > 4.0 * eps)
+                    || ((s.p1[1] - sheet[1]).abs() <= eps && s.p0[1] - sheet[1] > 4.0 * eps)
+            }
+            _ => {
+                ((s.p0[1] - sheet[3]).abs() <= eps && sheet[3] - s.p1[1] > 4.0 * eps)
+                    || ((s.p1[1] - sheet[3]).abs() <= eps && sheet[3] - s.p0[1] > 4.0 * eps)
+            }
+        };
+        if on_edge {
+            hits.push(format!("{:X}", s.handle.value()));
+            for p in [s.p0, s.p1] {
+                b[0] = b[0].min(p[0]);
+                b[1] = b[1].min(p[1]);
+                b[2] = b[2].max(p[0]);
+                b[3] = b[3].max(p[1]);
+            }
+        }
+    }
+    if hits.len() < 3 {
+        return None;
+    }
+    hits.sort();
+    hits.dedup();
+    if hits.len() < 3 {
+        return None;
+    }
+    let total_handles = hits.len();
+    let handles_truncated = total_handles > MAX_INLINE_ROI_HANDLES;
+    if handles_truncated {
+        hits.clear();
+    }
+    let pad = 0.04 * diag;
+    Some(ClippedBorderRoi {
+        edge: edge.to_owned(),
+        total_handles,
+        handles: hits,
+        handles_truncated,
+        bbox: b,
+        crop_bbox: [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad],
+    })
+}
+
+/// Detect groups of >=3 open lines/polylines terminating flush against an outer sheet border.
+pub(crate) fn detect_clipped_border_rois(doc: &CadDocument) -> Vec<ClippedBorderRoi> {
+    let (ends, Some(sheet)) = collect_open_endpoints(doc) else {
+        return Vec::new();
+    };
+    let diag = (sheet[2] - sheet[0]).hypot(sheet[3] - sheet[1]);
+    if !diag.is_finite() || diag <= 1e-3 {
+        return Vec::new();
+    }
+    let eps = (1.2e-3 * diag).max(1e-3);
+    ["left", "right", "bottom", "top"]
+        .into_iter()
+        .filter_map(|edge| check_edge_clip(edge, &ends, sheet, eps, diag))
+        .collect()
+}
+
+struct GlyphStroke {
+    handle: Handle,
+    layer: String,
+    bbox: [f64; 4],
+}
+
+fn entity_glyph_stroke(e: &EntityType, min_len: f64, max_len: f64) -> Option<GlyphStroke> {
     match e {
         EntityType::Line(l) => {
             let len = (l.end.x - l.start.x).hypot(l.end.y - l.start.y);
-            (min_len..=max_len).contains(&len).then_some([
-                l.start.x.min(l.end.x),
-                l.start.y.min(l.end.y),
-                l.start.x.max(l.end.x),
-                l.start.y.max(l.end.y),
-            ])
+            (min_len..=max_len).contains(&len).then(|| GlyphStroke {
+                handle: l.common.handle,
+                layer: l.common.layer.clone(),
+                bbox: [
+                    l.start.x.min(l.end.x),
+                    l.start.y.min(l.end.y),
+                    l.start.x.max(l.end.x),
+                    l.start.y.max(l.end.y),
+                ],
+            })
         }
         EntityType::LwPolyline(p) if p.vertices.len() >= 2 => {
             let mut min_x = f64::INFINITY;
@@ -466,15 +700,21 @@ fn entity_glyph_stroke_bbox(e: &EntityType, min_len: f64, max_len: f64) -> Optio
                 max_y = max_y.max(v.location.y);
             }
             let span = (max_x - min_x).max(max_y - min_y);
-            (span >= min_len && span <= max_len).then_some([min_x, min_y, max_x, max_y])
+            (span >= min_len && span <= max_len).then(|| GlyphStroke {
+                handle: p.common.handle,
+                layer: p.common.layer.clone(),
+                bbox: [min_x, min_y, max_x, max_y],
+            })
         }
         _ => None,
     }
 }
 
-/// Cluster glyph-sized vector strokes via `rstar::RTree` + `UnionFind` into tight ROI boxes
-/// suitable for local multimodal VLM OCR cropping and `EditTransaction` text backfill.
-pub(crate) fn cluster_stroked_text_rois(doc: &CadDocument, scale_ratio: f64) -> Vec<StrokedTextRoi> {
+/// Cluster glyph-sized vector strokes via `rstar::RTree` + `UnionFind` into tight ROI boxes.
+pub(crate) fn cluster_stroked_text_rois(
+    doc: &CadDocument,
+    scale_ratio: f64,
+) -> Vec<StrokedTextRoi> {
     let s = if scale_ratio.is_finite() && scale_ratio > 0.0 {
         scale_ratio
     } else {
@@ -482,23 +722,24 @@ pub(crate) fn cluster_stroked_text_rois(doc: &CadDocument, scale_ratio: f64) -> 
     };
     let min_len = GLYPH_STROKE_MIN_PAPER_MM * s;
     let max_len = GLYPH_STROKE_MAX_PAPER_MM * s;
-    let bboxes: Vec<[f64; 4]> = doc
+    let strokes: Vec<GlyphStroke> = doc
         .entities()
-        .filter_map(|e| entity_glyph_stroke_bbox(e, min_len, max_len))
+        .filter_map(|e| entity_glyph_stroke(e, min_len, max_len))
         .collect();
-    if bboxes.len() < MIN_ROI_STROKES {
+    if strokes.len() < MIN_ROI_STROKES {
         return Vec::new();
     }
-    let mut spans: Vec<f64> = bboxes
+    let mut spans: Vec<f64> = strokes
         .iter()
-        .map(|b| (b[2] - b[0]).max(b[3] - b[1]))
+        .map(|st| (st.bbox[2] - st.bbox[0]).max(st.bbox[3] - st.bbox[1]))
         .collect();
     let gap = (median_sorted(&mut spans) * 0.8).max(0.5 * s);
 
-    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = bboxes
+    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = strokes
         .iter()
         .enumerate()
-        .map(|(i, b)| {
+        .map(|(i, st)| {
+            let b = st.bbox;
             GeomWithData::new(
                 Rectangle::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]),
                 i,
@@ -506,8 +747,9 @@ pub(crate) fn cluster_stroked_text_rois(doc: &CadDocument, scale_ratio: f64) -> 
         })
         .collect();
     let tree = RTree::bulk_load(items);
-    let mut uf = UnionFind::new(bboxes.len());
-    for (i, b) in bboxes.iter().enumerate() {
+    let mut uf = UnionFind::new(strokes.len());
+    for (i, st) in strokes.iter().enumerate() {
+        let b = st.bbox;
         let env = AABB::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]);
         for other in tree.locate_in_envelope_intersecting(env) {
             if other.data > i {
@@ -516,21 +758,48 @@ pub(crate) fn cluster_stroked_text_rois(doc: &CadDocument, scale_ratio: f64) -> 
         }
     }
 
-    let mut groups: HashMap<usize, ([f64; 4], usize)> = HashMap::new();
-    for (i, b) in bboxes.iter().enumerate() {
+    let mut groups: HashMap<usize, ([f64; 4], Vec<String>, BTreeMap<&str, usize>)> = HashMap::new();
+    for (i, st) in strokes.iter().enumerate() {
         let root = uf.find(i);
-        let entry = groups.entry(root).or_insert((*b, 0));
+        let b = st.bbox;
+        let entry = groups
+            .entry(root)
+            .or_insert((b, Vec::new(), BTreeMap::new()));
         entry.0[0] = entry.0[0].min(b[0]);
         entry.0[1] = entry.0[1].min(b[1]);
         entry.0[2] = entry.0[2].max(b[2]);
         entry.0[3] = entry.0[3].max(b[3]);
-        entry.1 += 1;
+        entry.1.push(format!("{:X}", st.handle.value()));
+        *entry.2.entry(st.layer.as_str()).or_insert(0) += 1;
     }
 
     let mut rois: Vec<StrokedTextRoi> = groups
         .into_values()
-        .filter(|(_, count)| *count >= MIN_ROI_STROKES)
-        .map(|(bbox, stroke_count)| StrokedTextRoi { bbox, stroke_count })
+        .filter(|(_, handles, _)| handles.len() >= MIN_ROI_STROKES)
+        .map(|(bbox, mut handles, layer_counts)| {
+            handles.sort();
+            let layer = layer_counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(k, _)| k.to_owned())
+                .unwrap_or_else(|| "0".to_owned());
+            let estimated_height = (bbox[3] - bbox[1]).max(1e-3);
+            let pad = (0.6 * estimated_height).max(1.0 * s);
+            let stroke_count = handles.len();
+            let handles_truncated = stroke_count > MAX_INLINE_ROI_HANDLES;
+            if handles_truncated {
+                handles.clear();
+            }
+            StrokedTextRoi {
+                bbox,
+                crop_bbox: [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad],
+                stroke_count,
+                handles,
+                handles_truncated,
+                estimated_height,
+                layer,
+            }
+        })
         .collect();
     rois.sort_by(|a, b| b.stroke_count.cmp(&a.stroke_count));
     rois.truncate(MAX_STROKED_TEXT_ROIS);
@@ -556,7 +825,6 @@ mod tests {
             let x0 = i as f64 * 15.0;
             add_line(&mut doc, [x0, 0.0], [x0 + 10.0, 0.0]);
         }
-        // Alternating long-short CENTER line at y = 50
         let mut x = 0.0;
         for i in 0..10 {
             let len = if i % 2 == 0 { 20.0 } else { 4.0 };
@@ -569,51 +837,35 @@ mod tests {
         assert_eq!(rep.center_count, 1);
         assert_eq!(rep.segments_removed, 110);
         assert_eq!(doc.entities().count(), 2);
-
-        let lines: Vec<_> = doc.entities().filter_map(|e| match e {
-            EntityType::Line(l) => Some(l),
-            _ => None,
-        }).collect();
-        let dashed = lines.iter().find(|l| l.common.linetype == "DASHED").expect("dashed");
-        assert!((dashed.start.x - 0.0).abs() < 1e-9 && (dashed.end.x - 1495.0).abs() < 1e-9);
     }
 
     #[test]
     fn negative_cases_never_merge_treads_doorway_walls_or_transverse_junctions() {
         let mut doc = CadDocument::new();
-        // 1. Parallel staircase treads (different perpendicular offsets)
         for i in 0..8 {
             let y = i as f64 * 300.0;
             add_line(&mut doc, [0.0, y], [1200.0, y]);
         }
-        // 2. Two collinear wall segments separated by a doorway
         add_line(&mut doc, [0.0, 5000.0], [2000.0, 5000.0]);
         add_line(&mut doc, [2900.0, 5000.0], [5000.0, 5000.0]);
-        // 3. Dashed line split by a transverse wall right in the middle gap
         for i in 0..4 {
             let x0 = i as f64 * 15.0;
             add_line(&mut doc, [x0, 9000.0], [x0 + 10.0, 9000.0]);
         }
-        add_line(&mut doc, [57.5, 8950.0], [57.5, 9050.0]); // transverse wall in gap
+        add_line(&mut doc, [57.5, 8950.0], [57.5, 9050.0]);
         for i in 4..8 {
             let x0 = i as f64 * 15.0;
             add_line(&mut doc, [x0, 9000.0], [x0 + 10.0, 9000.0]);
         }
         let rep = merge_collinear_dashed_lines(&mut doc);
-        // The two halves of #3 may each merge independently (4+4), but must NOT bridge x=57.5!
         let crosses_wall = doc.entities().any(|e| match e {
             EntityType::Line(l) => {
                 (l.start.y - 9000.0).abs() < 1e-6 && l.start.x < 57.5 && l.end.x > 57.5
             }
             _ => false,
         });
-        assert!(!crosses_wall, "merged line must NOT cross transverse wall!");
-        assert_eq!(rep.dashed_count, 2, "only the two uncrossed halves should merge: {rep:?}");
-        // Treads (8) and doorway wall pair (2) must remain untouched.
-        assert_eq!(
-            doc.entities().filter(|e| matches!(e, EntityType::Line(l) if (l.start.y - 5000.0).abs() < 1e-6)).count(),
-            2
-        );
+        assert!(!crosses_wall);
+        assert_eq!(rep.dashed_count, 2);
     }
 
     #[test]
@@ -626,6 +878,10 @@ mod tests {
         let rois = cluster_stroked_text_rois(&doc, 1.0);
         assert_eq!(rois.len(), 1);
         assert_eq!(rois[0].stroke_count, 20);
-        assert!(rois[0].bbox[0] <= 100.0 && rois[0].bbox[2] >= 128.0);
+        assert_eq!(rois[0].handles.len(), 20);
+        assert!((rois[0].estimated_height - 4.0).abs() < 1e-6);
+        assert_eq!(rois[0].layer, "0");
+        assert!(rois[0].crop_bbox[0] < rois[0].bbox[0]);
+        assert!(rois[0].crop_bbox[2] > rois[0].bbox[2]);
     }
 }

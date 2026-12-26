@@ -1,7 +1,7 @@
 "use strict";
 
 const { execFileSync, spawn } = require("child_process");
-const fs = require("fs");
+const { resolveBinary } = require("./scripts/resolve-binary");
 const path = require("path");
 const { Readable, Writable } = require("stream");
 const { pipeline } = require("stream/promises");
@@ -18,164 +18,15 @@ function parseConcurrency(raw) {
 const concurrency = parseConcurrency(process.env.CADPEEK_NODE_CONCURRENCY);
 let running = 0;
 
-function safeRealpath(target) {
-  if (!target) return null;
-  try {
-    return fs.realpathSync(target);
-  } catch (_err) {
-    return null;
-  }
-}
-
-function safeStat(target) {
-  if (!target) return null;
-  try {
-    return fs.statSync(target);
-  } catch (_err) {
-    return null;
-  }
-}
-
-function normPath(p) {
-  return process.platform === "win32" ? p.toLowerCase() : p;
-}
-
-function isExecutableFile(candidate) {
-  const st = safeStat(candidate);
-  if (!st || !st.isFile()) return false;
-  if (process.platform !== "win32") {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-    } catch (_err) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isWrapperCandidate(candidate) {
-  const rp = safeRealpath(candidate);
-  if (!rp) return true;
-  const nrp = normPath(rp);
-  if (/\.(c?m?js|cmd|bat|ps1)$/i.test(rp)) return true;
-
-  const selfIndex = safeRealpath(__filename);
-  const selfBinDir = safeRealpath(path.join(__dirname, "bin"));
-  const selfWrapper = safeRealpath(path.join(__dirname, "bin", "maiyulao-cad.js"));
-  for (const excluded of [selfIndex, selfWrapper]) {
-    if (excluded && nrp === normPath(excluded)) return true;
-  }
-  if (selfBinDir) {
-    const prefix = normPath(selfBinDir) + path.sep;
-    if (nrp === normPath(selfBinDir) || nrp.startsWith(prefix)) return true;
-  }
-
-  const st = safeStat(rp);
-  if (!st || !st.isFile()) return true;
-  if (selfWrapper) {
-    const wst = safeStat(selfWrapper);
-    if (wst && wst.ino && st.ino && wst.dev === st.dev && wst.ino === st.ino) return true;
-  }
-  if (st.size > 0 && st.size <= 32768) {
-    let fd;
-    try {
-      fd = fs.openSync(rp, "r");
-      const buf = Buffer.alloc(Math.min(st.size, 4096));
-      const n = fs.readSync(fd, buf, 0, buf.length, 0);
-      const slice = buf.subarray(0, n);
-      const isElf = n >= 4 && slice[0] === 0x7f && slice[1] === 0x45 && slice[2] === 0x4c && slice[3] === 0x46;
-      const isPe = n >= 2 && slice[0] === 0x4d && slice[1] === 0x5a;
-      const magic = n >= 4 ? slice.readUInt32BE(0) : 0;
-      const isMachO =
-        magic === 0xfeedface ||
-        magic === 0xcefaedfe ||
-        magic === 0xfeedfacf ||
-        magic === 0xcffaedfe ||
-        magic === 0xcafebabe;
-      if (!isElf && !isPe && !isMachO) {
-        const text = slice.toString("utf8");
-        if (text.includes("maiyulao-cad.js") || text.includes("npm/bin/maiyulao-cad")) {
-          return true;
-        }
-      }
-    } catch (_err) {
-      return true;
-    } finally {
-      if (fd !== undefined) {
-        try {
-          fs.closeSync(fd);
-        } catch (_err) {}
-      }
-    }
-  }
-  return false;
-}
-
-function getEnvironmentValue(env, name) {
-  if (!env || process.platform !== "win32") return env?.[name];
-  // Plain objects passed as opts.env do not behave like Windows process.env.
-  // Match Node's Windows child environment order for case-duplicate keys.
-  let first;
-  for (const key in env) {
-    if (key.toUpperCase() === name && (first === undefined || key < first)) first = key;
-  }
-  return first === undefined ? undefined : env[first];
-}
-
 function getBinaryPath(env = process.env) {
-  const isWin = process.platform === "win32";
-  const binName = isWin ? "maiyulao-cad.exe" : "maiyulao-cad";
-
-  const explicit = (getEnvironmentValue(env, "MAIYULAO_CAD_BINARY_PATH") || "").trim();
-  if (explicit) {
-    if (isExecutableFile(explicit) && !isWrapperCandidate(explicit)) {
-      return fs.realpathSync(explicit);
-    }
-    throw Object.assign(
-      new Error(`[maiyulao-cad] Invalid MAIYULAO_CAD_BINARY_PATH: ${explicit}`),
-      { code: "ENOENT" }
-    );
-  }
-
-  const vendored = path.join(__dirname, "vendor", binName);
-  if (isExecutableFile(vendored) && !isWrapperCandidate(vendored)) return vendored;
-
-  const localDev = path.join(
-    __dirname,
-    "..",
-    "rust",
-    "cadpeek_rs",
-    "target",
-    "release",
-    binName
-  );
-  if (
-    getEnvironmentValue(env, "MAIYULAO_CAD_USE_LOCAL_DEV") === "1" &&
-    isExecutableFile(localDev) &&
-    !isWrapperCandidate(localDev)
-  ) {
-    return localDev;
-  }
-
-  const envPath = getEnvironmentValue(env, "PATH");
-  const rawPath = (envPath === undefined ? process.env.PATH : envPath) || "";
-  for (const entry of rawPath.split(path.delimiter)) {
-    const dir = entry.trim();
-    if (!dir) continue;
-    const candidate = path.join(dir, binName);
-    if (isExecutableFile(candidate) && !isWrapperCandidate(candidate)) {
-      return fs.realpathSync(candidate);
-    }
-  }
-
-  if (isExecutableFile(localDev) && !isWrapperCandidate(localDev)) return localDev;
-
-  throw Object.assign(
-    new Error(
-      "[maiyulao-cad] Native binary not found. Run `npm rebuild maiyulao-cad`, set MAIYULAO_CAD_BINARY_PATH, or download from https://github.com/daugf2527/maiyulao-cad/releases"
-    ),
-    { code: "ENOENT" }
-  );
+  const { binary, invalidOverride } = resolveBinary(env, [
+    __filename, path.join(__dirname, "bin", "maiyulao-cad.js"),
+  ]);
+  if (binary) return binary;
+  const message = invalidOverride
+    ? `[maiyulao-cad] Invalid MAIYULAO_CAD_BINARY_PATH: ${invalidOverride}`
+    : "[maiyulao-cad] Native binary not found. Run `npm rebuild maiyulao-cad`, set MAIYULAO_CAD_BINARY_PATH, or download from https://github.com/daugf2527/maiyulao-cad/releases";
+  throw Object.assign(new Error(message), { code: "ENOENT" });
 }
 
 function run(args, opts = {}) {

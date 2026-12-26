@@ -179,9 +179,20 @@ pub const fn select_effective_backend(
 
 /// Render all `RichSceneIR` primitives into `emitter` using the requested backend,
 /// returning `(effective_backend_name, optional_fallback_reason)`.
+#[allow(dead_code)]
 pub(crate) fn render_ir_with_backend<'a>(
     emitter: &mut RasterEmitter<'a, '_>,
     requested: RenderBackend,
+) -> (&'static str, Option<String>) {
+    render_ir_with_backend_composited(emitter, requested, false)
+}
+
+/// Like [`render_ir_with_backend`], optionally compositing over an existing canvas
+/// (e.g. pre-rendered 3D Z-buffer triangles) via `TargetInit::SrcOver`.
+pub(crate) fn render_ir_with_backend_composited<'a>(
+    emitter: &mut RasterEmitter<'a, '_>,
+    requested: RenderBackend,
+    preserve_existing_canvas: bool,
 ) -> (&'static str, Option<String>) {
     let (w, h) = (emitter.canvas.pixmap.width(), emitter.canvas.pixmap.height());
     let prim_count = emitter.canvas.ir.primitives.len();
@@ -202,11 +213,14 @@ pub(crate) fn render_ir_with_backend<'a>(
         );
     }
 
-    let attempt = catch_unwind(AssertUnwindSafe(|| render_scene_vello_inner(emitter)));
+    let saved_bg = preserve_existing_canvas.then(|| emitter.canvas.pixmap.data().to_vec());
+    let attempt = catch_unwind(AssertUnwindSafe(|| {
+        render_scene_vello_inner(emitter, preserve_existing_canvas)
+    }));
     match attempt {
         Ok(Ok(())) => (RenderBackend::Vello.as_str(), None),
         Ok(Err(reason)) => {
-            reset_emitter_for_fallback(emitter);
+            reset_emitter_for_fallback(emitter, saved_bg.as_deref());
             emitter.emit_all();
             (
                 RenderBackend::TinySkia.as_str(),
@@ -214,7 +228,7 @@ pub(crate) fn render_ir_with_backend<'a>(
             )
         }
         Err(_) => {
-            reset_emitter_for_fallback(emitter);
+            reset_emitter_for_fallback(emitter, saved_bg.as_deref());
             emitter.emit_all();
             (
                 RenderBackend::TinySkia.as_str(),
@@ -224,13 +238,20 @@ pub(crate) fn render_ir_with_backend<'a>(
     }
 }
 
-fn reset_emitter_for_fallback(emitter: &mut RasterEmitter<'_, '_>) {
-    let bg = if emitter.canvas.lut.theme == ThemeMode::Dark {
-        SkColor::from_rgba8(0, 0, 0, 255)
+fn reset_emitter_for_fallback(emitter: &mut RasterEmitter<'_, '_>, saved_bg: Option<&[u8]>) {
+    if let Some(bytes) = saved_bg {
+        let dst = emitter.canvas.pixmap.data_mut();
+        if dst.len() == bytes.len() {
+            dst.copy_from_slice(bytes);
+        }
     } else {
-        SkColor::from_rgba8(255, 255, 255, 255)
-    };
-    emitter.canvas.pixmap.fill(bg);
+        let bg = if emitter.canvas.lut.theme == ThemeMode::Dark {
+            SkColor::from_rgba8(0, 0, 0, 255)
+        } else {
+            SkColor::from_rgba8(255, 255, 255, 255)
+        };
+        emitter.canvas.pixmap.fill(bg);
+    }
     emitter.canvas.drawn = 0;
     emitter.canvas.text_drawn = 0;
     emitter.canvas.text_greeked = 0;
@@ -348,7 +369,7 @@ struct VelloDriver<'a> {
 }
 
 impl<'a> VelloDriver<'a> {
-    fn new(width: u16, height: u16, theme: ThemeMode) -> Self {
+    fn new(width: u16, height: u16, theme: ThemeMode, preserve_existing_canvas: bool) -> Self {
         let settings = RenderSettings {
             level: Level::try_detect().unwrap_or(Level::baseline()),
             num_threads: vello_worker_threads(),
@@ -365,7 +386,7 @@ impl<'a> VelloDriver<'a> {
             active_clip_id: None,
             active_clip_depth: 0,
             active_clip_empty: false,
-            has_flushed_once: false,
+            has_flushed_once: preserve_existing_canvas,
             has_pending_draws: false,
             pending_ttf: Vec::new(),
         }
@@ -1234,13 +1255,14 @@ const fn to_vello_fill(rule: RichFillRule) -> Fill {
 
 fn render_scene_vello_inner<'a>(
     emitter: &mut RasterEmitter<'a, '_>,
+    preserve_existing_canvas: bool,
 ) -> Result<(), VelloFallbackReason> {
     let (w, h) = (emitter.canvas.pixmap.width(), emitter.canvas.pixmap.height());
     let (Ok(w16), Ok(h16)) = (u16::try_from(w), u16::try_from(h)) else {
         return Err(VelloFallbackReason::CanvasDimensionOutOfRange);
     };
     let primitives: &'a [RichPrimitive] = &emitter.canvas.ir.primitives;
-    let mut driver = VelloDriver::new(w16, h16, emitter.canvas.lut.theme);
+    let mut driver = VelloDriver::new(w16, h16, emitter.canvas.lut.theme, preserve_existing_canvas);
     for prim in primitives {
         driver.emit_primitive(emitter, prim)?;
     }
@@ -1410,8 +1432,9 @@ mod tests {
             "[vello-parity] synthetic: dims={da:?} cov_skia={cov_a:.4} cov_vello={cov_b:.4} mean_rgb_abs={mean_abs:.4}"
         );
 
-        // 2. Real public DWG fixture (`canteen.dwg` contains a 3DSOLID, so Vello delegates cleanly
-        //    to tiny-skia with explicit `zbuf_3d_solids` fallback disclosure and identical pixels.)
+        // 2. Real public DWG fixture (`canteen.dwg` contains 3DSOLIDs and >16 TTF-text/fill
+        //    z-order interleaves, so Vello either composites natively or delegates cleanly to
+        //    tiny-skia with explicit `complex_zorder_interleave` disclosure and identical pixels.)
         let canteen = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/public_dwgs/canteen.dwg");
         if canteen.is_file() {
@@ -1430,7 +1453,11 @@ mod tests {
             assert!(
                 matches!(
                     (c_ve.render_backend.as_deref(), c_ve.render_backend_fallback.as_deref()),
-                    (Some("vello"), None) | (Some("tiny-skia"), Some("zbuf_3d_solids"))
+                    (Some("vello"), None)
+                        | (
+                            Some("tiny-skia"),
+                            Some("zbuf_3d_solids" | "complex_zorder_interleave")
+                        )
                 ),
                 "unexpected backend fallback: {:?} / {:?}",
                 c_ve.render_backend,

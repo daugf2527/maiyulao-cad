@@ -864,7 +864,8 @@ def test_translated_native_curve_metrics(source_call, tmp_path):
         rows = call("query", entity.dxf.handle)["entities"]
         assert len(rows) == 2
         assert len({r["source_ref"] for r in rows}) == 2
-        for i, row in enumerate(rows):
+        previous = None
+        for row in rows:
             result = call("measure", row["source_ref"])
             assert result["entity"] == row
             if entity is spline:
@@ -878,7 +879,7 @@ def test_translated_native_curve_metrics(source_call, tmp_path):
                 expected = [29.091583174188045, 42.56774788442759]
             measured = [result["length_xy"], result["length_3d"]]
             assert measured == pytest.approx(expected, rel=1e-10, abs=1e-16)
-            if i:
+            if previous is not None:
                 assert measured == previous
             previous = measured
             total += measured[0]

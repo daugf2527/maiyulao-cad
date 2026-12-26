@@ -283,6 +283,9 @@ class Drawing {
   constructor(opts) {
     const o = opts || {};
     this.units = o.units || "mm";
+    this.version = typeof o.version === "string"
+      ? o.version
+      : (typeof o.dwg_version === "string" ? o.dwg_version : undefined);
     this._opts = o;
     this._collector = o._collector === true;
     this._layers = {};
@@ -323,6 +326,7 @@ class Drawing {
   _ensureSession() {
     if (!this._session) {
       const cfg = { units: this.units };
+      if (typeof this.version === "string" && this.version.length > 0) cfg.version = this.version;
       if (__isFiniteNum(this._opts.max_entities)) cfg.max_entities = this._opts.max_entities;
       if (__isFiniteNum(this._opts.max_geometry_budget)) {
         cfg.max_geometry_budget = this._opts.max_geometry_budget;
@@ -1261,6 +1265,7 @@ class Drawing {
     const list = Array.isArray(targets) ? targets : [targets];
     const op = { op: "join", refs: list.map(__refId) };
     if (__isFiniteNum(o.tolerance)) op.tolerance = o.tolerance;
+    if (o.result !== undefined) op.result = o.result;
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }
@@ -1427,6 +1432,7 @@ class Drawing {
       layers: layers,
       entities: this._entities,
     };
+    if (typeof this.version === "string" && this.version.length > 0) spec.version = this.version;
     if (this._blocks.length > 0) spec.blocks = this._blocks;
     if (this._operations.length > 0) spec.operations = this._operations;
     if (this._linetypes.length > 0) spec.linetypes = this._linetypes;
@@ -1522,68 +1528,172 @@ class EditTransaction {
     this._blocks = [];
     this._nextRefId = 1;
     this._protect = null;
+    this._undoStack = [];
+    this._redoStack = [];
+    this._recordingDepth = 0;
+  }
+
+  _cloneProtect() {
+    if (!this._protect) return null;
+    const out = {
+      layers: this._protect.layers.slice(),
+      handles: this._protect.handles.slice(),
+    };
+    if (this._protect.tol !== undefined) out.tol = this._protect.tol;
+    return out;
+  }
+
+  _snapshotState() {
+    return {
+      ops: this._ops.slice(),
+      layers: this._layers.slice(),
+      blocks: this._blocks.slice(),
+      nextRefId: this._nextRefId,
+      protect: this._cloneProtect(),
+    };
+  }
+
+  _restoreState(state) {
+    this._ops = state.ops.slice();
+    this._layers = state.layers.slice();
+    this._blocks = state.blocks.slice();
+    this._nextRefId = state.nextRefId;
+    this._protect = state.protect
+      ? {
+          layers: state.protect.layers.slice(),
+          handles: state.protect.handles.slice(),
+          tol: state.protect.tol,
+        }
+      : null;
+  }
+
+  _withStep(fn) {
+    if (this._recordingDepth > 0) {
+      return fn();
+    }
+    const before = this._snapshotState();
+    this._recordingDepth += 1;
+    try {
+      const res = fn();
+      this._undoStack.push(before);
+      this._redoStack.length = 0;
+      return res;
+    } finally {
+      this._recordingDepth -= 1;
+    }
+  }
+
+  canUndo() {
+    return this._undoStack.length > 0;
+  }
+
+  canRedo() {
+    return this._redoStack.length > 0;
+  }
+
+  historyDepth() {
+    return {
+      undo: this._undoStack.length,
+      redo: this._redoStack.length,
+      ops: this._ops.length,
+    };
+  }
+
+  undo() {
+    if (this._undoStack.length === 0) {
+      throw new CoachError("COACH_NOTHING_TO_UNDO", "EditTransaction has no staged step to undo");
+    }
+    const prev = this._undoStack.pop();
+    this._redoStack.push(this._snapshotState());
+    this._restoreState(prev);
+    return this;
+  }
+
+  redo() {
+    if (this._redoStack.length === 0) {
+      throw new CoachError("COACH_NOTHING_TO_REDO", "EditTransaction has no undone step to redo");
+    }
+    const next = this._redoStack.pop();
+    this._undoStack.push(this._snapshotState());
+    this._restoreState(next);
+    return this;
   }
 
   _collect(fn) {
-    const tmp = new Drawing({ units: this._units, _collector: true });
-    fn(tmp);
-    // stroke() and hatch({ polygons }) emit one entity per edge or polygon. add() rejects "none".
-    for (let i = 0; i < Math.max(tmp._entities.length, 1); i++) this.add(tmp._entities[i]);
-    return this;
+    const self = this;
+    return this._withStep(function () {
+      const tmp = new Drawing({ units: self._units, _collector: true });
+      fn(tmp);
+      // stroke() and hatch({ polygons }) emit one entity per edge or polygon. add() rejects "none".
+      for (let i = 0; i < Math.max(tmp._entities.length, 1); i++) self.add(tmp._entities[i]);
+      return self;
+    });
   }
 
   _collectRef(fn) {
-    const tmp = new Drawing({ units: this._units, _collector: true });
-    fn(tmp);
-    const ent = Object.assign({}, tmp._entities[0]);
-    if (!ent.id) {
-      ent.id = "t_" + this._nextRefId;
-      this._nextRefId += 1;
-    }
-    this.add(ent);
-    return new EntityRef(ent.id, ent.type);
+    const self = this;
+    return this._withStep(function () {
+      const tmp = new Drawing({ units: self._units, _collector: true });
+      fn(tmp);
+      const ent = Object.assign({}, tmp._entities[0]);
+      if (!ent.id) {
+        ent.id = "t_" + self._nextRefId;
+        self._nextRefId += 1;
+      }
+      self.add(ent);
+      return new EntityRef(ent.id, ent.type);
+    });
   }
 
   layer(name, opts) {
-    if (typeof name !== "string" || !name.trim()) {
-      throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string");
-    }
-    const o = opts || {};
-    const spec = { name: name, color: __isFiniteNum(o.color) ? o.color : 7 };
-    if (o.linetype) spec.linetype = o.linetype;
-    if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
-    if (typeof o.plot === "boolean") spec.plot = o.plot;
-    this._layers.push(spec);
-    return this;
+    const self = this;
+    return this._withStep(function () {
+      if (typeof name !== "string" || !name.trim()) {
+        throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string");
+      }
+      const o = opts || {};
+      const spec = { name: name, color: __isFiniteNum(o.color) ? o.color : 7 };
+      if (o.linetype) spec.linetype = o.linetype;
+      if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
+      if (typeof o.plot === "boolean") spec.plot = o.plot;
+      self._layers.push(spec);
+      return self;
+    });
   }
 
   block(name, builderOrEntities, opts) {
-    if (typeof name !== "string" || !name.trim()) {
-      throw new CoachError("COACH_INVALID_BLOCK", "block name must be a non-empty string");
-    }
-    const o = opts || {};
-    let ents;
-    if (typeof builderOrEntities === "function") {
-      const sub = new Drawing({ units: this._units, _collector: true });
-      builderOrEntities(sub);
-      ents = sub._entities;
-    } else if (Array.isArray(builderOrEntities)) {
-      ents = builderOrEntities;
-    } else {
-      throw new CoachError("COACH_INVALID_BLOCK", "block expects builder function or entity array");
-    }
-    const blk = { name: name, entities: ents };
-    if (o.base_point) blk.base_point = __checkPt(o.base_point, "block.base_point");
-    this._blocks.push(blk);
-    return this;
+    const self = this;
+    return this._withStep(function () {
+      if (typeof name !== "string" || !name.trim()) {
+        throw new CoachError("COACH_INVALID_BLOCK", "block name must be a non-empty string");
+      }
+      const o = opts || {};
+      let ents;
+      if (typeof builderOrEntities === "function") {
+        const sub = new Drawing({ units: self._units, _collector: true });
+        builderOrEntities(sub);
+        ents = sub._entities;
+      } else if (Array.isArray(builderOrEntities)) {
+        ents = builderOrEntities;
+      } else {
+        throw new CoachError("COACH_INVALID_BLOCK", "block expects builder function or entity array");
+      }
+      const blk = { name: name, entities: ents };
+      if (o.base_point) blk.base_point = __checkPt(o.base_point, "block.base_point");
+      self._blocks.push(blk);
+      return self;
+    });
   }
 
   add(entitySpec) {
-    if (!entitySpec || typeof entitySpec !== "object") {
-      throw new CoachError("COACH_INVALID_ENTITY", "add() expects an entity spec object");
-    }
-    this._ops.push(Object.assign({ op: "add" }, entitySpec));
-    return this;
+    const self = this;
+    return this._withStep(function () {
+      if (!entitySpec || typeof entitySpec !== "object") {
+        throw new CoachError("COACH_INVALID_ENTITY", "add() expects an entity spec object");
+      }
+      self._ops.push(Object.assign({ op: "add" }, entitySpec));
+      return self;
+    });
   }
 
   line(x1, y1, x2, y2, opts) { return this._collect(function (t) { t.line(x1, y1, x2, y2, opts); }); }
@@ -1622,8 +1732,11 @@ class EditTransaction {
   addInsert(blockName, x, y, opts) { return this._collectRef(function (t) { t.insert(blockName, x, y, opts); }); }
 
   _pushDeriveOp(op) {
-    this._ops.push(op);
-    return this;
+    const self = this;
+    return this._withStep(function () {
+      self._ops.push(op);
+      return self;
+    });
   }
 
   fillet(a, b, radius, opts) { return Drawing.prototype.fillet.call(this, a, b, radius, opts); }
@@ -1637,100 +1750,159 @@ class EditTransaction {
   join(targets, opts) { return Drawing.prototype.join.call(this, targets, opts); }
 
   move(targets, dx, dy, options) {
-    const policy = __associationPolicy("move", options);
-    if (!__isFiniteNum(dx) || !__isFiniteNum(dy)) {
-      throw new CoachError("COACH_INVALID_DELTA", "move(targets, dx, dy) requires finite dx, dy");
-    }
-    const items = __normalizeTargets(targets);
-    for (let i = 0; i < items.length; i++) {
-      const op = { op: "move", handle_hex: items[i].handle_hex, delta: [dx, dy] };
-      if (policy) op.on_association = policy;
-      if (items[i].etype) op.etype = items[i].etype;
-      if (items[i].block) op.block = items[i].block;
-      this._ops.push(op);
-    }
-    return this;
+    const self = this;
+    return this._withStep(function () {
+      const policy = __associationPolicy("move", options);
+      if (!__isFiniteNum(dx) || !__isFiniteNum(dy)) {
+        throw new CoachError("COACH_INVALID_DELTA", "move(targets, dx, dy) requires finite dx, dy");
+      }
+      const items = __normalizeTargets(targets);
+      for (let i = 0; i < items.length; i++) {
+        const op = { op: "move", handle_hex: items[i].handle_hex, delta: [dx, dy] };
+        if (policy) op.on_association = policy;
+        if (items[i].etype) op.etype = items[i].etype;
+        if (items[i].block) op.block = items[i].block;
+        self._ops.push(op);
+      }
+      return self;
+    });
   }
 
   rotate(targets, cx, cy, angleDeg) {
-    __checkPt([cx, cy], "rotate center");
-    if (!__isFiniteNum(angleDeg)) {
-      throw new CoachError("COACH_INVALID_ANGLE", "rotate angleDeg must be finite");
-    }
-    const items = __normalizeTargets(targets);
-    for (let i = 0; i < items.length; i++) {
-      const op = {
-        op: "rotate",
-        handle_hex: items[i].handle_hex,
-        center: [cx, cy],
-        angle_deg: angleDeg,
-      };
-      if (items[i].etype) op.etype = items[i].etype;
-      if (items[i].block) op.block = items[i].block;
-      this._ops.push(op);
-    }
-    return this;
+    const self = this;
+    return this._withStep(function () {
+      __checkPt([cx, cy], "rotate center");
+      if (!__isFiniteNum(angleDeg)) {
+        throw new CoachError("COACH_INVALID_ANGLE", "rotate angleDeg must be finite");
+      }
+      const items = __normalizeTargets(targets);
+      for (let i = 0; i < items.length; i++) {
+        const op = {
+          op: "rotate",
+          handle_hex: items[i].handle_hex,
+          center: [cx, cy],
+          angle_deg: angleDeg,
+        };
+        if (items[i].etype) op.etype = items[i].etype;
+        if (items[i].block) op.block = items[i].block;
+        self._ops.push(op);
+      }
+      return self;
+    });
   }
 
   scale(targets, cx, cy, factor) {
-    __checkPt([cx, cy], "scale center");
-    __checkPos(factor, "scale factor");
-    const items = __normalizeTargets(targets);
-    for (let i = 0; i < items.length; i++) {
-      const op = {
-        op: "scale",
-        handle_hex: items[i].handle_hex,
-        center: [cx, cy],
-        factor: factor,
-      };
-      if (items[i].etype) op.etype = items[i].etype;
-      if (items[i].block) op.block = items[i].block;
-      this._ops.push(op);
-    }
-    return this;
+    const self = this;
+    return this._withStep(function () {
+      __checkPt([cx, cy], "scale center");
+      __checkPos(factor, "scale factor");
+      const items = __normalizeTargets(targets);
+      for (let i = 0; i < items.length; i++) {
+        const op = {
+          op: "scale",
+          handle_hex: items[i].handle_hex,
+          center: [cx, cy],
+          factor: factor,
+        };
+        if (items[i].etype) op.etype = items[i].etype;
+        if (items[i].block) op.block = items[i].block;
+        self._ops.push(op);
+      }
+      return self;
+    });
   }
 
   delete(targets, options) {
-    const policy = __associationPolicy("delete", options);
-    const items = __normalizeTargets(targets);
-    for (let i = 0; i < items.length; i++) {
-      const op = { op: "delete", handle_hex: items[i].handle_hex };
-      if (policy) op.on_association = policy;
-      if (items[i].etype) op.etype = items[i].etype;
-      if (items[i].block) op.block = items[i].block;
-      this._ops.push(op);
-    }
-    return this;
+    const self = this;
+    return this._withStep(function () {
+      const policy = __associationPolicy("delete", options);
+      const items = __normalizeTargets(targets);
+      for (let i = 0; i < items.length; i++) {
+        const op = { op: "delete", handle_hex: items[i].handle_hex };
+        if (policy) op.on_association = policy;
+        if (items[i].etype) op.etype = items[i].etype;
+        if (items[i].block) op.block = items[i].block;
+        self._ops.push(op);
+      }
+      return self;
+    });
   }
 
   set(target, patch) {
-    const item = __normalizeTarget(target);
-    const p = patch || {};
-    const op = { op: "set", handle_hex: item.handle_hex };
-    const keys = Object.keys(p);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
-      if (k === "attrs") op.attributes = p[k];
-      else if (k === "text") op.value = p[k];
-      else op[k] = p[k];
+    const self = this;
+    return this._withStep(function () {
+      const item = __normalizeTarget(target);
+      const p = patch || {};
+      const op = { op: "set", handle_hex: item.handle_hex };
+      const keys = Object.keys(p);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k === "attrs") op.attributes = p[k];
+        else if (k === "text") op.value = p[k];
+        else op[k] = p[k];
+      }
+      self._ops.push(op);
+      return self;
+    });
+  }
+
+  renameBlock(oldName, newName) {
+    if (typeof oldName !== "string" || !oldName.trim() || typeof newName !== "string" || !newName.trim()) {
+      throw new CoachError("COACH_INVALID_BLOCK", "renameBlock(oldName, newName) requires non-empty strings");
     }
+    this._ops.push({ op: "rename_block", old_name: oldName, new_name: newName });
+    return this;
+  }
+
+  blockify(name, targets, opts) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new CoachError("COACH_INVALID_BLOCK", "blockify(name, targets, opts?) requires a non-empty block name");
+    }
+    const items = __normalizeTargets(targets);
+    if (items.length === 0) {
+      throw new CoachError("COACH_INVALID_TARGET", "blockify requires at least one entity handle");
+    }
+    const o = opts || {};
+    const op = {
+      op: "blockify",
+      name: name,
+      handles: items.map(function (it) { return it.handle_hex; }),
+    };
+    if (o.base_point) op.base_point = __checkPt(o.base_point, "blockify.base_point");
+    if (typeof o.layer === "string" && o.layer.trim()) op.layer = o.layer;
+    if (typeof o.id === "string" && o.id.trim()) op.id = o.id;
     this._ops.push(op);
     return this;
   }
 
-  protect(opts) {
-    const o = opts || {};
-    if (!this._protect) {
-      this._protect = { layers: [], handles: [] };
+  replaceStrokesWithText(targets, x, y, value, opts) {
+    const items = __normalizeTargets(targets);
+    if (items.length === 0) {
+      throw new CoachError("COACH_INVALID_TARGET", "replaceStrokesWithText requires at least one stroke handle");
     }
-    if (Array.isArray(o.layers)) {
-      for (let i = 0; i < o.layers.length; i++) this._protect.layers.push(String(o.layers[i]));
-    }
-    if (Array.isArray(o.handles)) {
-      for (let i = 0; i < o.handles.length; i++) this._protect.handles.push(String(o.handles[i]));
-    }
-    if (__isFiniteNum(o.tol)) this._protect.tol = o.tol;
+    const tmp = new Drawing({ units: this._units, _collector: true });
+    tmp.text(x, y, value, opts);
+    this.delete(items);
+    this.add(tmp._entities[0]);
     return this;
+  }
+
+  protect(opts) {
+    const self = this;
+    return this._withStep(function () {
+      const o = opts || {};
+      if (!self._protect) {
+        self._protect = { layers: [], handles: [] };
+      }
+      if (Array.isArray(o.layers)) {
+        for (let i = 0; i < o.layers.length; i++) self._protect.layers.push(String(o.layers[i]));
+      }
+      if (Array.isArray(o.handles)) {
+        for (let i = 0; i < o.handles.length; i++) self._protect.handles.push(String(o.handles[i]));
+      }
+      if (__isFiniteNum(o.tol)) self._protect.tol = o.tol;
+      return self;
+    });
   }
 
   commit(outPath, opts) {
@@ -2349,9 +2521,131 @@ function __isPath(v) {
   return v instanceof Path;
 }
 
+class EditHistory {
+  constructor(targetPath, journalDir, initialStatus) {
+    this.path = String(targetPath);
+    this.journalDir = journalDir ? String(journalDir) : undefined;
+    this._lastStatus = initialStatus || null;
+  }
+
+  _baseOpts(extra) {
+    const o = Object.assign({}, extra || {});
+    if (this.journalDir !== undefined) o.journalDir = this.journalDir;
+    return o;
+  }
+
+  status() {
+    this._lastStatus = __native.historyOp("status", this.path, this._baseOpts());
+    return this._lastStatus;
+  }
+
+  canUndo() {
+    return !!this.status().can_undo;
+  }
+
+  canRedo() {
+    return !!this.status().can_redo;
+  }
+
+  apply(labelOrFn, maybeFn, maybeOpts) {
+    let label = undefined;
+    let editFn;
+    let commitOpts;
+    if (typeof labelOrFn === "function") {
+      editFn = labelOrFn;
+      commitOpts = maybeFn || {};
+    } else if (typeof labelOrFn === "string" && typeof maybeFn === "function") {
+      label = labelOrFn;
+      editFn = maybeFn;
+      commitOpts = maybeOpts || {};
+    } else {
+      throw new CoachError(
+        "COACH_INVALID_ARGUMENT",
+        "EditHistory.apply expects (fn, opts?) or (label, fn, opts?)"
+      );
+    }
+    if (commitOpts && commitOpts.dry_run === true) {
+      throw new CoachError(
+        "COACH_INVALID_ARGUMENT",
+        "EditHistory.apply commits persistent checkpoints and does not accept dry_run: true"
+      );
+    }
+    const prep = __native.historyOp("prepareStep", this.path, this._baseOpts());
+    let committed = false;
+    try {
+      const doc = new DrawingDoc(__native.open(this.path, {}));
+      let tx;
+      try {
+        tx = doc.beginEdit();
+        editFn(tx, doc);
+      } finally {
+        doc.close();
+      }
+      const res = tx.commit(prep.stage_path, commitOpts);
+      if (!res || res.published === false) {
+        throw new CoachError(
+          "COACH_HISTORY_NOT_PUBLISHED",
+          "EditTransaction did not publish a stage checkpoint",
+          res
+        );
+      }
+      committed = true;
+      const st = __native.historyOp(
+        "finalizeStep",
+        this.path,
+        this._baseOpts({
+          stageFile: prep.stage_file,
+          baseRev: prep.base_rev,
+          label: label,
+        })
+      );
+      this._lastStatus = st;
+      return Object.assign({}, st, { edit: res });
+    } catch (err) {
+      if (!committed || prep.stage_file) {
+        try {
+          __native.historyOp("abortStep", this.path, this._baseOpts({ stageFile: prep.stage_file }));
+        } catch (_ignore) {}
+      }
+      throw err;
+    }
+  }
+
+  undo() {
+    this._lastStatus = __native.historyOp("undo", this.path, this._baseOpts());
+    return this._lastStatus;
+  }
+
+  redo() {
+    this._lastStatus = __native.historyOp("redo", this.path, this._baseOpts());
+    return this._lastStatus;
+  }
+}
+
+function createHistory(targetPath, opts) {
+  const o = opts || {};
+  const journalDir = o.journalDir || o.journal_dir;
+  const initOpts = {};
+  if (journalDir !== undefined) initOpts.journalDir = journalDir;
+  if (o.reset === true) initOpts.reset = true;
+  if (typeof o.label === "string") initOpts.label = o.label;
+  const st = __native.historyOp("init", targetPath, initOpts);
+  return new EditHistory(targetPath, journalDir, st);
+}
+
+function openHistory(targetPath, opts) {
+  const o = opts || {};
+  const journalDir = o.journalDir || o.journal_dir;
+  const openOpts = {};
+  if (journalDir !== undefined) openOpts.journalDir = journalDir;
+  const st = __native.historyOp("open", targetPath, openOpts);
+  return new EditHistory(targetPath, journalDir, st);
+}
+
 return {
   Drawing: Drawing,
   EditTransaction: EditTransaction,
+  EditHistory: EditHistory,
   EntityRef: EntityRef,
   Path: Path,
   CoachError: CoachError,
@@ -2361,6 +2655,8 @@ return {
   open: function (path, opts) {
     return new DrawingDoc(__native.open(path, opts || {}));
   },
+  createHistory: createHistory,
+  openHistory: openHistory,
   inspect: function (path, opts) { return __native.inspect(path, opts || {}); },
   query: function (path, opts) { return __native.query(path, opts || {}); },
   measure: function (path, opts) { return __native.measure(path, opts || {}); },

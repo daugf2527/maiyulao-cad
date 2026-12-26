@@ -485,11 +485,22 @@ jobs:
         run: |
           chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
           ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
-      - name: Install system CJK fonts & lightweight Python dependencies
+      - name: Checkout public cad-benchmark-corpus (SHA-pinned, zero-GPL)
+        uses: actions/checkout@v7
+        with:
+          repository: daugf2527/cad-benchmark-corpus
+          ref: b3687f526e1d51a689ef070fbde667e1e830ba38
+          path: _cad_benchmark_corpus
+      - name: Relocate benchmark corpus outside workspace tree
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
+          rm -rf "${RUNNER_TEMP}/cad-benchmark-corpus"
+          mv _cad_benchmark_corpus "${RUNNER_TEMP}/cad-benchmark-corpus"
+      - name: Install system CJK fonts, Ghostscript, Poppler & Python dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils ghostscript time util-linux
+          sudo apt-get install -y -qq libredwg-tools || true
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' pyyaml
+          .venv/bin/pip install --upgrade pip ezdxf pikepdf pymupdf Pillow numpy scipy 'shapely>=2' pyyaml
       - name: Run L1-L3 eval gates (hostile inputs, Even-Odd geometry, determinism, metamorphic)
         env:
           MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
@@ -498,6 +509,21 @@ jobs:
         run: .venv/bin/python scripts/eval/ci_gate.py
       - name: Check synthetic geometry, PDF, catalog and XREF regressions
         run: .venv/bin/python scripts/eval/refactor_gate.py rust/cadpeek_rs/target/ci/maiyulao-cad
+      - name: Run 4-dimension open referee gate (30 tiered corpus drawings + 5 PDF traps)
+        run: |
+          .venv/bin/python scripts/eval/four_dim_gate.py \
+            --bin rust/cadpeek_rs/target/ci/maiyulao-cad \
+            --mode pr \
+            --corpus-dir "${RUNNER_TEMP}/cad-benchmark-corpus/corpus" \
+            --jobs 4 \
+            --out "${RUNNER_TEMP}/four_dim_pr_report.json"
+      - name: Upload 4-dimension PR referee report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: four-dim-pr-report
+          path: ${{ runner.temp }}/four_dim_pr_report.json
+          if-no-files-found: warn
 
   web:
     name: Web UI Lint, Tests & Build
