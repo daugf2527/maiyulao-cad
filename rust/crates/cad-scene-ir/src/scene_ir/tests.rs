@@ -658,7 +658,8 @@ fn returning_spline_preserves_length_without_sliver_faces() {
     assert_eq!(e.area, 0.);
     assert!(e.points.iter().all(|p| p[0] == x));
     let compute = |s: &NormalizedScene| {
-        compute_closed_loops_for_entities_with_gap_tol(s, &[], None, None, false, false)
+        // Bypass the scene cache because this test mutates the same spline below.
+        compute_closed_loops_with_all_opts_budgeted(s, &[], None, None, false, false, LoopWork::Whole)
     };
     assert!(compute(&scene).rows.is_empty());
 
