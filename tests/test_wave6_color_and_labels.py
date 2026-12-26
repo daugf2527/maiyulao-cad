@@ -17,7 +17,6 @@ import subprocess
 from pathlib import Path
 
 import ezdxf
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 

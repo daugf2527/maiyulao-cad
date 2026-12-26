@@ -3,14 +3,12 @@
 
 from __future__ import annotations
 
-import inspect as py_inspect
 import json
 import math
 import os
 import shutil
 import subprocess
 from pathlib import Path
-from unittest import mock
 
 import pytest
 

@@ -6,7 +6,6 @@ import subprocess
 from pathlib import Path
 
 import ezdxf
-import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "public_dwgs"
@@ -320,8 +319,6 @@ def test_15_16_python_annotate_drawing_exposes_dwg_write_flags():
     assert "strict_lossless=strict_lossless" in src_init
     # Also verify runtime signature when cadpeek is importable
     try:
-        import importlib.util
-
         # Verify line count budget (AGENTS.md: <= 200 lines)
         assert len(src_init.splitlines()) <= 200
     except Exception:

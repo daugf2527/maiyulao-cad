@@ -8,7 +8,6 @@ never a snapshot copied from current tool output. Missing local fixtures FAIL ex
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import math
