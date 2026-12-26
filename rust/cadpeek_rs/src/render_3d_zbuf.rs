@@ -111,7 +111,11 @@ pub(crate) fn composite_3d_solids_zbuf(
         max_vertices: Some(16_000_000),
         ..CompileOptions::default()
     };
+    let timer = crate::cad_trace::is_enabled().then(std::time::Instant::now);
     let scene = compile(doc, &opts);
+    crate::cad_trace!("render.3d_compile", "us" => timer.map(|t| t.elapsed().as_micros()),
+        "fills" => scene.fills.len(), "strokes" => scene.strokes.len());
+    let raster_timer = timer.map(|_| std::time::Instant::now());
     let budget_hit = scene
         .skipped
         .iter()
@@ -174,6 +178,8 @@ pub(crate) fn composite_3d_solids_zbuf(
             rasterize_stroke_ztested(&mut fb, stroke, vp, depth_bias, edge_rgb);
         }
     }
+    crate::cad_trace!("render.3d_raster", "us" => raster_timer.map(|t| t.elapsed().as_micros()),
+        "triangles" => tris_drawn, "shaded_handles" => solid_handles.len());
     Ok(ZBuf3dOutput {
         tris: tris_drawn,
         shaded_handles: solid_handles,
