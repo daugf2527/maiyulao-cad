@@ -128,10 +128,12 @@ fn stays_attached(m: &MultiLeader, next: &str) -> bool {
         At::MiddleOfText | At::MiddleOfBottomLine | At::BottomOfBottomLine => plain && one_line,
         _ => false,
     };
-    // `add` stores a centered corner for left aligned text. Only a right corner hangs to the left.
-    let far = matches!(c.text_attachment_point, Corner::TopRight | Corner::MiddleRight | Corner::BottomRight);
-    let left = c.text_alignment == Align::Left && !far;
-    let right = c.text_alignment == Align::Right && far;
+    // AutoCAD draws the text from this corner, whatever the alignment says. From a centered one,
+    // as `add` stored it in 12.5.0 and before, a longer text grows over the lines.
+    let left = c.text_alignment == Align::Left
+        && matches!(c.text_attachment_point, Corner::TopLeft | Corner::MiddleLeft | Corner::BottomLeft);
+    let right = c.text_alignment == Align::Right
+        && matches!(c.text_attachment_point, Corner::TopRight | Corner::MiddleRight | Corner::BottomRight);
     let meets = |side: f64| {
         (side > 0. && left && holds(c.text_left_attachment))
             || (side < 0. && right && holds(c.text_right_attachment))

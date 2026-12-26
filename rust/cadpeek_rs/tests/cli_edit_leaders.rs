@@ -658,12 +658,25 @@ fn multileaders(doc: &CadDocument) -> Vec<EntityType> {
     leaders(doc).into_iter().filter(|e| matches!(e, EntityType::MultiLeader(_))).collect()
 }
 
+/// Store this corner in every MULTILEADER, so that no test depends on what `add` stores.
+fn set_corner(doc: &mut CadDocument, corner: TextAttachmentPointType) {
+    for e in multileaders(doc) {
+        let Some(EntityType::MultiLeader(m)) = doc.get_entity_mut(e.common().handle) else { unreachable!() };
+        m.common.raw_record = None;
+        m.text_attachment_point = corner;
+        m.context.text_attachment_point = corner;
+    }
+}
+
 /// `value` is plain text, as for an MTEXT: format codes are written as they read.
 #[test]
 fn set_value_replaces_only_the_text() {
     for ext in ["dwg", "dxf"] {
         let dir = hermetic_tempdir();
         let src = drawing(dir.path(), ext);
+        let mut doc = read(&src);
+        set_corner(&mut doc, TextAttachmentPointType::TopLeft);
+        write(&doc, &src);
         let before = read(&src);
         for e in multileaders(&before) {
             let h = hex(e.common().handle);
@@ -723,6 +736,33 @@ fn set_value_in_public_drawings() {
     assert_refused(&src, request("B27"), &["extension dictionary"]);
 }
 
+/// AutoCAD draws the text from its stored corner, also when the alignment says left. From a
+/// centered corner a longer text grows over its leader lines. `add` stored
+/// this in 12.5.0 and before.
+#[test]
+fn set_value_refuses_a_centered_corner() {
+    use TextAttachmentPointType as Corner;
+    for (ext, corner) in [("dwg", Corner::TopCenter), ("dxf", Corner::TopCenter), ("dwg", Corner::MiddleCenter), ("dwg", Corner::BottomCenter)] {
+        let dir = hermetic_tempdir();
+        let src = drawing(dir.path(), ext);
+        let mut doc = read(&src);
+        set_corner(&mut doc, corner);
+        write(&doc, &src);
+        let before = read(&src);
+        for e in multileaders(&before) {
+            let EntityType::MultiLeader(m) = &e else { unreachable!() };
+            assert_eq!((m.context.text_attachment_point, m.context.text_alignment), (corner, TextAlignmentType::Left));
+            for value in ["A MUCH LONGER NOTE", "X"] {
+                let request = json!({"operations": [set(&hex(m.common.handle), json!({"value": value}))]});
+                assert_refused(&src, request, &["operations[0]: the leader lines"]);
+            }
+            // Edits that keep the text are not affected.
+            check_all_three(&src, &before, &e);
+            check_appearance(&src, &before, &e);
+        }
+    }
+}
+
 /// Text attached at its middle or its last line may not change its height.
 #[test]
 fn set_value_keeps_the_text_at_its_leader_lines() {
@@ -771,7 +811,7 @@ fn set_value_keeps_the_text_at_its_leader_lines() {
 fn set_value_looks_at_the_stored_layout() {
     use TextAttachmentType as At;
     type Change = fn(&mut MultiLeader);
-    let cases: [(&str, At, Change, bool); 13] = [
+    let cases: [(&str, At, Change, bool); 14] = [
         ("tall first line", At::MiddleOfTopLine, |m| m.context.text_string = r"{\H3x;BIG}\PX".into(), false),
         ("stacked first line", At::MiddleOfTopLine, |m| m.context.text_string = r"\S1/2;".into(), false),
         ("tall second line", At::MiddleOfTopLine, |m| m.context.text_string = r"A\P{\H3x;BIG}".into(), true),
@@ -782,13 +822,15 @@ fn set_value_looks_at_the_stored_layout() {
         ("caret as line break", At::MiddleOfText, |m| m.context.text_string = "A^JB".into(), false),
         ("two lines", At::MiddleOfText, |m| m.context.text_string = r"A\PB".into(), false),
         ("far corner", At::MiddleOfText, |m| m.context.text_attachment_point = TextAttachmentPointType::TopRight, false),
+        ("centered corner", At::TopOfTopLine, |m| m.context.text_attachment_point = TextAttachmentPointType::TopCenter, false),
         ("text across", At::MiddleOfText, |m| turn(m, 90., 0.), false),
         ("only the angle turned", At::MiddleOfText, |m| m.context.text_rotation = 1., false),
         ("all turned", At::MiddleOfText, |m| turn(m, 15., 15.), true),
     ];
     let dir = hermetic_tempdir();
     let src = create(dir.path(), "source.dwg", &json!({"units": "mm", "entities": [multileader()]}));
-    let original = read(&src);
+    let mut original = read(&src);
+    set_corner(&mut original, TextAttachmentPointType::TopLeft);
     let h = multileaders(&original)[0].common().handle;
     for (case, at, change, accepted) in cases {
         let mut doc = original.clone();

@@ -719,7 +719,7 @@ The supported independent Model types are LINE, LWPOLYLINE (including rectangles
 - Every edit of an annotative MULTILEADER.
 - `delete`, `move`, `copy` and `value` of a MULTILEADER with block or tolerance content, or of a leader with an extension dictionary.
 - `move` and `copy` of a leader outside the XY plane.
-- `value` where the new text would not meet its leader lines. The text keeps its stored corner, so it has to start at the lines: left aligned to their right or right aligned to their left, in the same direction, without an underline. Text attached at its middle or last line has to stay one line. Old text with its own height (`\H`) or a stacked fraction in its first line is only replaced when it is attached at its top.
+- `value` where the new text would not meet its leader lines. The text keeps its stored corner, so it has to start at the lines: left aligned to their right or right aligned to their left, in the same direction, without an underline. A centered corner is refused, because the text would grow over the lines. `add` stored such a corner in 12.5.0 and before. Text attached at its middle or last line has to stay one line. Old text with its own height (`\H`) or a stacked fraction in its first line is only replaced when it is attached at its top.
 
 Some drawings store a picture of a leader for programs that do not know the type. An edit of the leader removes it, because it would show the old state.
 
