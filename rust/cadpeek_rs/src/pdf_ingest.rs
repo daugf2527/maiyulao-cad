@@ -339,6 +339,7 @@ struct PdfVectorCollector<'b> {
     curve_mode: PdfCurveMode,
     font_cap_ratios: HashMap<u128, f64>,
     descriptor_cap_ratios: HashMap<String, f64>,
+    exact_font_caps: HashSet<u128>,
     probed_font_caps: HashSet<u128>,
     font_gid_to_unicode: HashMap<u128, HashMap<u32, char>>,
 }
@@ -392,6 +393,7 @@ impl<'b> PdfVectorCollector<'b> {
             curve_mode: PdfCurveMode::Native,
             font_cap_ratios: HashMap::new(),
             descriptor_cap_ratios,
+            exact_font_caps: HashSet::new(),
             probed_font_caps: HashSet::new(),
             font_gid_to_unicode: HashMap::new(),
         }
@@ -557,18 +559,20 @@ impl<'b> PdfVectorCollector<'b> {
             if let Some(fd) = og.font_data() {
                 if let Some(r) =
                     crate::lazy_font::LazyFont::cap_height_ratio_from_bytes((*fd.data).as_ref())
-                        .or_else(|| {
-                            fd.postscript_name
-                                .as_deref()
-                                .map(normalize_ps_font_key)
-                                .and_then(|k| self.descriptor_cap_ratios.get(&k).copied())
-                        })
+                {
+                    self.font_cap_ratios.insert(fk, r);
+                    self.exact_font_caps.insert(fk);
+                } else if let Some(r) = fd
+                    .postscript_name
+                    .as_deref()
+                    .map(normalize_ps_font_key)
+                    .and_then(|k| self.descriptor_cap_ratios.get(&k).copied())
                 {
                     self.font_cap_ratios.insert(fk, r);
                 }
             }
         }
-        if !self.font_cap_ratios.contains_key(&fk) {
+        if !self.exact_font_caps.contains(&fk) {
             if let Some(ch) = text_str.chars().next().filter(|_| text_str.chars().count() == 1) {
                 if matches!(
                     ch,
@@ -579,6 +583,7 @@ impl<'b> PdfVectorCollector<'b> {
                     let ratio = bb.height() / UNITS_PER_EM_F64;
                     if ratio.is_finite() && (0.45..=0.95).contains(&ratio) {
                         self.font_cap_ratios.insert(fk, ratio);
+                        self.exact_font_caps.insert(fk);
                     }
                 }
             }
@@ -818,6 +823,11 @@ fn collect_font_descriptor_caps(fonts: &Dict<'_>, out: &mut HashMap<String, f64>
         let Some(cap_h) = fd.get::<f64>(b"CapHeight") else {
             continue;
         };
+        let ascent = fd.get::<f64>(b"Ascent");
+        if ascent.is_some_and(|a| cap_h >= a - 0.5) {
+            // Reject synthesized OS/2 v1 CapHeight values copied verbatim from Ascent.
+            continue;
+        }
         let bbox_top = fd
             .get::<Array<'_>>(b"FontBBox")
             .and_then(|arr| arr.iter::<f64>().nth(3))
