@@ -721,6 +721,130 @@ struct TileArgs {
     shx_dir: Option<String>,
 }
 
+#[derive(Args)]
+struct DoctorArgs {
+    /// Read an existing MAIYULAO_TRACE_JSONL timeline without executing recorded actions
+    #[arg(long, value_name = "LOG")]
+    replay: Option<std::path::PathBuf>,
+    /// Select one recorded request
+    #[arg(long, requires = "replay")]
+    trace_id: Option<String>,
+    /// Select events for a recorded entity or placement ID
+    #[arg(long, requires = "replay")]
+    source: Option<String>,
+    /// First matching event (zero based)
+    #[arg(long, requires = "replay")]
+    offset: Option<usize>,
+    /// Maximum events per page (1..1000, default 200)
+    #[arg(long, requires = "replay")]
+    limit: Option<usize>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct QueryArgs {
+    /// Path to .dwg/.dxf file (or catalog/drawing directory when --text is set)
+    #[arg(value_name = "PATH")]
+    file: String,
+    /// Emit the Model PDF instance index, optionally filtered by --source INSTANCE_ID
+    #[arg(long, conflicts_with_all = ["text","instances","include_blocks","include_properties","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes","no_rotate","regex","group_by","count_only","dependencies","suggest_links","include_hidden","include_occluded","context","save_context","allow_scale","allow_mirror","min_score","limit","offset"])]
+    origin_index: bool,
+    /// Match saved PDF origins in a returned DWG/DXF against the original index
+    #[arg(long, requires = "origin_index", value_name = "DWG_OR_DXF")]
+    returned: Option<String>,
+    /// Select by handle, lineage ID, source_ref or instance:ID from --origin-index
+    #[arg(long, conflicts_with_all = ["text","instances","include_blocks","include_properties","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes"])]
+    source: Option<String>,
+    /// Layout name (default: auto)
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Disable automatic UCS rotation normalization
+    #[arg(long)]
+    no_rotate: bool,
+    /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+    #[arg(long, allow_hyphen_values = true)]
+    bbox: Option<String>,
+    /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
+    #[arg(long, allow_hyphen_values = true)]
+    norm: Option<String>,
+    /// Comma-separated layer filter (e.g. A-WALL,A-DOOR)
+    #[arg(long)]
+    layer: Vec<String>,
+    /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text entities)
+    #[arg(long = "type")]
+    entity_type: Vec<String>,
+    /// Filter entities or block instances by block name
+    #[arg(long)]
+    block: Option<String>,
+    /// Include full vertex coordinates on each returned entity
+    #[arg(long)]
+    include_points: bool,
+    /// Include entities occluded behind higher-draw-order WIPEOUT masks
+    #[arg(long)]
+    include_occluded: bool,
+    /// Include entities on frozen, turned-off, or viewport-frozen layers
+    #[arg(long)]
+    include_hidden: bool,
+    /// Text substring or regex pattern to search (file or catalog directory)
+    #[arg(long)]
+    text: Option<String>,
+    /// Interpret --text pattern as a regular expression
+    #[arg(long)]
+    regex: bool,
+    /// Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs
+    #[arg(long)]
+    instances: bool,
+    #[command(flatten)]
+    rows: QueryRowArgs,
+    /// Count all matches before pagination without returning rows
+    #[arg(long)]
+    count_only: bool,
+    /// Count by layer, type or block_name (implies --count-only)
+    #[arg(long)]
+    group_by: Option<String>,
+    /// Preview a possible width binding for a Model linear dimension handle
+    #[arg(long)]
+    suggest_links: Option<String>,
+    /// Inspect incoming and outgoing native links for an entity handle of Model or a sheet
+    #[arg(long, conflicts_with = "suggest_links")]
+    dependencies: Option<String>,
+    /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
+    #[arg(long, allow_hyphen_values = true)]
+    like_bbox: Option<String>,
+    /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)
+    #[arg(long, default_value_t = 0.85)]
+    min_score: f64,
+    /// Allow scaled copies (0.25x..4.0x) when matching --like-bbox
+    #[arg(long)]
+    allow_scale: bool,
+    /// Allow mirrored copies when matching --like-bbox
+    #[arg(long)]
+    allow_mirror: bool,
+    /// Automatically attach human-readable structural axis grid coordinates (e.g. "2-3轴交B-C轴") to every result
+    #[arg(long)]
+    with_axes: bool,
+    /// Zero-based cursor offset for pagination
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Maximum number of items to return (0 = unlimited for geometry/instances)
+    #[arg(long, default_value_t = 200)]
+    limit: usize,
+    /// Optional snapshot_version token from a previous page; fails with INPUT_CHANGED if drawing changed between pages
+    #[arg(long)]
+    snapshot_version: Option<String>,
+    /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
+    #[arg(long)]
+    context: Option<String>,
+    /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
+    #[arg(long)]
+    save_context: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Environment & built-in pure-Rust engine self-check
@@ -731,26 +855,7 @@ EXAMPLES:
   maiyulao-cad doctor --replay run.jsonl --json
 JSON OUTPUT:
   { ok, version, build_id, git_head, src_hash, runtime, rayon_threads, allocator, python_required, oda_required, engines, cjk_font_detected, identity_fastpath, cache_budgets, xref_policy, mcp, ablation, fonts }")]
-    Doctor {
-        /// Read an existing MAIYULAO_TRACE_JSONL timeline without executing recorded actions
-        #[arg(long, value_name = "LOG")]
-        replay: Option<std::path::PathBuf>,
-        /// Select one recorded request
-        #[arg(long, requires = "replay")]
-        trace_id: Option<String>,
-        /// Select events for a recorded entity or placement ID
-        #[arg(long, requires = "replay")]
-        source: Option<String>,
-        /// First matching event (zero based)
-        #[arg(long, requires = "replay")]
-        offset: Option<usize>,
-        /// Maximum events per page (1..1000, default 200)
-        #[arg(long, requires = "replay")]
-        limit: Option<usize>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Doctor(DoctorArgs),
     /// Inspect CAD file (structure, title_block, tables, frames) OR batch-index a directory into a catalog
     #[command(after_long_help = "\
 EXAMPLES:
@@ -806,106 +911,7 @@ AI AGENT NOTES:
     individual drawings, not directory text search.
   * Pass --instances to expand INSERT/MINSERT block instances and ATTRIBs.
   * Otherwise queries the normalized 2D scene IR using an R*-Tree spatial index.")]
-    Query {
-        /// Path to .dwg/.dxf file (or catalog/drawing directory when --text is set)
-        #[arg(value_name = "PATH")]
-        file: String,
-        /// Emit the Model PDF instance index, optionally filtered by --source INSTANCE_ID
-        #[arg(long, conflicts_with_all = ["text","instances","include_blocks","include_properties","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes","no_rotate","regex","group_by","count_only","dependencies","suggest_links","include_hidden","include_occluded","context","save_context","allow_scale","allow_mirror","min_score","limit","offset"])]
-        origin_index: bool,
-        /// Match saved PDF origins in a returned DWG/DXF against the original index
-        #[arg(long, requires = "origin_index", value_name = "DWG_OR_DXF")]
-        returned: Option<String>,
-        /// Select by handle, lineage ID, source_ref or instance:ID from --origin-index
-        #[arg(long, conflicts_with_all = ["text","instances","include_blocks","include_properties","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes"])]
-        source: Option<String>,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-        #[arg(long, allow_hyphen_values = true)]
-        bbox: Option<String>,
-        /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
-        #[arg(long, allow_hyphen_values = true)]
-        norm: Option<String>,
-        /// Comma-separated layer filter (e.g. A-WALL,A-DOOR)
-        #[arg(long)]
-        layer: Vec<String>,
-        /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text entities)
-        #[arg(long = "type")]
-        entity_type: Vec<String>,
-        /// Filter entities or block instances by block name
-        #[arg(long)]
-        block: Option<String>,
-        /// Include full vertex coordinates on each returned entity
-        #[arg(long)]
-        include_points: bool,
-        /// Include entities occluded behind higher-draw-order WIPEOUT masks
-        #[arg(long)]
-        include_occluded: bool,
-        /// Include entities on frozen, turned-off, or viewport-frozen layers
-        #[arg(long)]
-        include_hidden: bool,
-        /// Text substring or regex pattern to search (file or catalog directory)
-        #[arg(long)]
-        text: Option<String>,
-        /// Interpret --text pattern as a regular expression
-        #[arg(long)]
-        regex: bool,
-        /// Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs
-        #[arg(long)]
-        instances: bool,
-        #[command(flatten)]
-        rows: QueryRowArgs,
-        /// Count all matches before pagination without returning rows
-        #[arg(long)]
-        count_only: bool,
-        /// Count by layer, type or block_name (implies --count-only)
-        #[arg(long)]
-        group_by: Option<String>,
-        /// Preview a possible width binding for a Model linear dimension handle
-        #[arg(long)]
-        suggest_links: Option<String>,
-        /// Inspect incoming and outgoing native links for an entity handle of Model or a sheet
-        #[arg(long, conflicts_with = "suggest_links")]
-        dependencies: Option<String>,
-        /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
-        #[arg(long, allow_hyphen_values = true)]
-        like_bbox: Option<String>,
-        /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)
-        #[arg(long, default_value_t = 0.85)]
-        min_score: f64,
-        /// Allow scaled copies (0.25x..4.0x) when matching --like-bbox
-        #[arg(long)]
-        allow_scale: bool,
-        /// Allow mirrored copies when matching --like-bbox
-        #[arg(long)]
-        allow_mirror: bool,
-        /// Automatically attach human-readable structural axis grid coordinates (e.g. "2-3轴交B-C轴") to every result
-        #[arg(long)]
-        with_axes: bool,
-        /// Zero-based cursor offset for pagination
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Maximum number of items to return (0 = unlimited for geometry/instances)
-        #[arg(long, default_value_t = 200)]
-        limit: usize,
-        /// Optional snapshot_version token from a previous page; fails with INPUT_CHANGED if drawing changed between pages
-        #[arg(long)]
-        snapshot_version: Option<String>,
-        /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
-        #[arg(long)]
-        context: Option<String>,
-        /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
-        #[arg(long)]
-        save_context: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Query(QueryArgs),
     /// Legacy alias for `query --like-bbox`: find all rotated/mirrored/scaled copies of an exploded symbol
     #[command(hide = true, name = "match-symbol")]
     MatchSymbol {
@@ -2541,7 +2547,7 @@ fn run_cli() -> Result<(), CadError> {
     }
     if !matches!(
         cli.command,
-        Commands::Doctor { .. } | Commands::Schema { .. } | Commands::Eval { dts: true, .. }
+        Commands::Doctor(DoctorArgs { .. }) | Commands::Schema { .. } | Commands::Eval { dts: true, .. }
     ) {
         configure_global_rayon_pool()?;
     }
@@ -2549,7 +2555,7 @@ fn run_cli() -> Result<(), CadError> {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
     }
     // Replay never opens a writer, even when the same log is configured for tracing.
-    if let Commands::Doctor { replay: Some(path), trace_id, source, offset, limit, .. } = &cli.command {
+    if let Commands::Doctor(DoctorArgs { replay: Some(path), trace_id, source, offset, limit, .. }) = &cli.command {
         let result = _rust_core::trace_journal::replay(
             path, trace_id.as_deref(), source.as_deref(), offset.unwrap_or(0), limit.unwrap_or(200),
         ).map_err(|e| CadError::invalid_args(format!("Cannot replay log: {e}")))?;
@@ -2592,7 +2598,7 @@ fn run_cli() -> Result<(), CadError> {
 
 fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadError> {
     match cli.command {
-        Commands::Doctor { json, .. } => {
+        Commands::Doctor(DoctorArgs { json, .. }) => {
             let obj = build_doctor_json();
             if json {
                 print_json_pretty(&obj)?;
@@ -3001,7 +3007,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 execute_search_file_cmd(&file, &pattern, regex, &layout, no_rotate, limit, json)?;
             }
         }
-        Commands::Query {
+        Commands::Query(QueryArgs {
             origin_index,
             returned,
             file,
@@ -3035,7 +3041,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             context,
             save_context,
             json,
-        } => _rust_core::with_request_layout_snapshot(&file, &layout, || -> Result<(), CadError> {
+        }) => _rust_core::with_request_layout_snapshot(&file, &layout, || -> Result<(), CadError> {
             if origin_index {
                 let output = _rust_core::scene_ir::source::origin_report(
                     &file, &layout, source.as_deref(), returned.as_deref(), snapshot_version.as_deref(),
@@ -5016,7 +5022,7 @@ mod tests {
         ])
         .unwrap();
         match q.command {
-            Commands::Query {
+            Commands::Query(QueryArgs {
                 bbox,
                 layer,
                 entity_type,
@@ -5024,7 +5030,7 @@ mod tests {
                 include_points,
                 limit,
                 ..
-            } => {
+            }) => {
                 assert_eq!(bbox.as_deref(), Some("-100,-200,300,400"));
                 assert_eq!(parse_csv_list(&layer), vec!["A-WALL", "A-DOOR"]);
                 assert_eq!(parse_csv_list(&entity_type), vec!["LINE", "ARC", "INSERT"]);
@@ -5304,7 +5310,7 @@ mod tests {
         assert!(matches!(
             q,
             Ok(Cli {
-                command: Commands::Query { no_rotate: true, .. },
+                command: Commands::Query(QueryArgs { no_rotate: true, .. }),
                 ..
             })
         ));
@@ -5388,7 +5394,7 @@ mod tests {
                 "maiyulao-cad", "query", "a.dwg", "--like-bbox", "-10,-20,30,40",
                 "--min-score", "0.88", "--allow-scale", "--allow-mirror", "--json",
             ]).unwrap().command,
-            Commands::Query { like_bbox: Some(_), allow_scale: true, allow_mirror: true, .. }
+            Commands::Query(QueryArgs { like_bbox: Some(_), allow_scale: true, allow_mirror: true, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["maiyulao-cad", "diff", "old.dwg", "new.dwg", "--auto-align", "--json"])
@@ -5449,7 +5455,7 @@ mod tests {
                 "maiyulao-cad", "query", "a.dwg", "--text", "M10|DN100",
                 "--regex", "--instances", "--norm", "0.0,0.0,1.0,1.0",
             ]).unwrap().command,
-            Commands::Query { text: Some(_), regex: true, instances: true, norm: Some(_), .. }
+            Commands::Query(QueryArgs { text: Some(_), regex: true, instances: true, norm: Some(_), .. })
         ));
         assert!(matches!(
             Cli::try_parse_from([
