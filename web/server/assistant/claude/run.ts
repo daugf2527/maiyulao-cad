@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE-APACHE in this folder. Changed: talks to the program
 // directly instead of through the Agent SDK.
 import { spawn } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
@@ -121,9 +121,16 @@ let used: string | undefined
 
 /** Claude Code has a command for this. An older version does not, and then keeps the chat like any other. */
 function forget(folder: string) {
-  if (!used || !existsSync(folder)) return
+  if (!used) return
+  let place: string
+  try {
+    place = realpathSync(folder)
+  } catch {
+    // The folder is gone, and with it the name that Claude Code knows the chat by.
+    return
+  }
   // On its own and started at once, because the helper may be stopping now. The folder may be gone before it reads the name.
-  spawn(used, ['purge', '--yes', realpathSync(folder)], { env: cleanEnvironment(), cwd: os.homedir(), stdio: 'ignore', detached: true, windowsHide: true })
+  spawn(used, ['purge', '--yes', place], { env: cleanEnvironment(), cwd: os.homedir(), stdio: 'ignore', detached: true, windowsHide: true })
     .on('error', () => {})
     .unref()
 }
