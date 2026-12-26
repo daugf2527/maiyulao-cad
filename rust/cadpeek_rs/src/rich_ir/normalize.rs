@@ -1340,6 +1340,7 @@ struct RichBuildCtx<'a> {
     sources: Sources,
     // Only vector backends with geometric (butt/miter) pen support opt in.
     pdf: Option<PdfPrimitives>,
+    in_dimension_graphics: bool,
     origin_path: OriginPath,
     trace_path: Vec<String>,
     next_label_group: u32,
@@ -3118,7 +3119,12 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Leader(_) | EntityType::MultiLeader(_) => {
                 self.emit_leader_or_multileader(ctx)
             }
-            EntityType::Dimension(_) | EntityType::Table(_) => self.emit_dimension_or_table(ctx, stack),
+            EntityType::Dimension(_) => {
+                let parent = std::mem::replace(&mut self.in_dimension_graphics, true);
+                self.emit_dimension_or_table(ctx, stack);
+                self.in_dimension_graphics = parent;
+            }
+            EntityType::Table(_) => self.emit_dimension_or_table(ctx, stack),
             EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
@@ -3362,6 +3368,13 @@ impl<'a> RichBuildCtx<'a> {
         let Some(pdf) = self.pdf.as_mut() else {
             return false;
         };
+        // A PDF pen becomes a plain LINE on import. Keep the filled outlines of
+        // dimension graphics, including ticks nested inside shared arrow blocks.
+        if self.in_dimension_graphics
+            || cad_kernel::origin::saved(ctx.c).is_some_and(|origin| origin.kind == "DIMENSION")
+        {
+            return false;
+        }
         let Some(&(_, _, width, _)) = vertices.first() else {
             return false;
         };
@@ -5640,6 +5653,7 @@ fn normalize_layout<'a>(
         clips: Vec::new(),
         origins: Default::default(),
         pdf,
+        in_dimension_graphics: false,
         origin_path,
         sources,
         trace_path: Vec::new(),
@@ -6661,6 +6675,7 @@ mod tests {
             primitives: Vec::new(),
             origins: Default::default(),
             pdf: None,
+            in_dimension_graphics: false,
             origin_path: OriginPath::Off,
             sources: Sources::default(),
             trace_path: Vec::new(),

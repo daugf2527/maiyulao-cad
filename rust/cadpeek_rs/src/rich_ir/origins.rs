@@ -542,6 +542,45 @@ mod tests {
     }
 
     #[test]
+    fn pdf_dimension_tick_keeps_its_outline_only_in_dimension_placements() {
+        use crate::rich_ir::RichPrimitive;
+        use acadrust::{entities::LwPolyline, Vector2};
+
+        let mut doc = CadDocument::new();
+        let arrow = block(&mut doc, "shared");
+        let graphics = block(&mut doc, "*D1");
+        let mut tick = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(20., 20.)]);
+        tick.constant_width = 4.;
+        tick.common.owner_handle = arrow;
+        doc.add_entity(EntityType::LwPolyline(tick)).unwrap();
+        let mut nested = Insert::new("shared", Vector3::ZERO);
+        nested.common.owner_handle = graphics;
+        doc.add_entity(EntityType::Insert(nested)).unwrap();
+        let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::UNIT_X);
+        dim.base.block_name = "*D1".into();
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+            .unwrap();
+        doc.add_entity(EntityType::Insert(Insert::new("shared", Vector3::UNIT_X)))
+            .unwrap();
+
+        let path = Path::new("ticks.dxf");
+        let prepared = PreparedLayout::prepare(&doc, path, "Model", false, false).unwrap();
+        let (scene, pdf) = build_for_pdf(&doc, path, &prepared, &RichBuildOptions::default(), None);
+        assert_eq!(scene.primitives.len(), 2);
+        assert_eq!(pdf.geometric_strokes.len(), 1);
+        for (i, primitive) in scene.primitives.iter().enumerate() {
+            match pdf.origin(i).unwrap().kind {
+                "DIMENSION" => assert!(matches!(primitive, RichPrimitive::FilledContours { .. })),
+                "LWPOLYLINE" => {
+                    assert!(matches!(primitive, RichPrimitive::StrokePolyline { .. }));
+                    assert_eq!(pdf.geometric_strokes, [i]);
+                }
+                kind => panic!("unexpected origin {kind}"),
+            }
+        }
+    }
+
+    #[test]
     fn pdf_origin_missing_parent_drops_nested_runs_without_stealing_neighbors() {
         let mut pdf = PdfPrimitives::default();
         pdf.runs.record(0..1, Some(("LINE", 1)));
