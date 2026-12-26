@@ -3180,6 +3180,44 @@ mod tests {
         assert_eq!(floor_texts.len(), 1, "expected multi-space title as 1 TEXT entity, got {floor_texts:?}");
         let h_err = (floor_texts[0].height - 5.0).abs() / 5.0;
         assert!(h_err < 0.005, "expected <0.5% text height drift, got {:.4}% (h={})", h_err * 100.0, floor_texts[0].height);
+        let dejavu = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+        if Path::new(dejavu).is_file() {
+            let pdf_dv = dir.path().join("sota_dejavu.pdf");
+            export_pdf(&PdfExportOpts {
+                path: dxf1.to_str().unwrap(),
+                out_path: pdf_dv.to_str().unwrap(),
+                layout: "Model",
+                auto_rotate: false,
+                theme: "light",
+                bbox_opt: None,
+                font_path: Some(dejavu),
+                ctb_path: None,
+                coord_grid: false,
+                layers: None,
+                physical: false,
+                stb_layers: None,
+                shx_dir: None,
+                lines_merge: true,
+            })
+            .unwrap();
+            let re_dv = crate::pdf_ingest::load_single_pdf_page_for_export(
+                &pdf_dv,
+                1,
+                crate::pdf_ingest::PdfScaleMode::Auto,
+                crate::pdf_curves::PdfCurveMode::Native,
+            )
+            .unwrap();
+            let dv_floor = re_dv
+                .doc
+                .entities()
+                .find_map(|e| match e {
+                    EntityType::Text(t) if t.value.contains("FLOOR") => Some(t),
+                    _ => None,
+                })
+                .expect("expected FLOOR text in DejaVuSans roundtrip");
+            let dv_err = (dv_floor.height - 5.0).abs() / 5.0;
+            assert!(dv_err < 0.005, "expected <0.5% DejaVuSans OS/2 v1 height drift, got {:.4}% (h={})", dv_err * 100.0, dv_floor.height);
+        }
 
         // 2. Rotated (90 deg), margined, centered Layout plot
         let mut pdoc = CadDocument::new();
