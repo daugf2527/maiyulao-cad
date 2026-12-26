@@ -2,7 +2,8 @@
 //! for each marked run at emission time. Only process our own krilla output.
 use acadrust::CadDocument;
 use lopdf::{
-    content::Content, dictionary, text_string, Dictionary, Document, Object, ObjectId, Stream,
+    content::{Content, Operation},
+    dictionary, text_string, Dictionary, Document, Object, ObjectId, Stream,
 };
 use std::collections::HashMap;
 
@@ -131,45 +132,50 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[usize], groups: &[Obje
     let mut data = Vec::new();
     for id in pdf.get_page_contents(page) {
         let stream = pdf.get_object(id)?.as_stream()?;
-        data.extend(stream.get_plain_content()?);
-    }
-    // `lopdf::content::Content::decode` expands uncompressed PDF command streams ~80-100x into
-    // `Operation` + `Vec<Object>` heap nodes; reserve before decoding so mega drawings degrade
-    // cleanly to flat PDF (or fail with ResourceLimitExceeded when layers are required).
-    let _dom_budget = crate::memory_budget::reserve(
-        "PDF OCG layer DOM",
-        data.len().saturating_mul(96),
-    )?;
-    let mut content = Content::decode(&data)?;
-    drop(data);
-    let mut indices = runs.iter();
-    let mut depth = 0usize;
-    let mut keys = HashMap::new();
-    for op in &mut content.operations {
-        match op.operator.as_str() {
-            "BMC" if matches!(op.operands.as_slice(), [Object::Name(n)] if n == b"Artifact") => {
-                let idx = *indices.next().ok_or("Unexpected PDF layer marker")?;
-                let key = keys.entry(idx).or_insert_with(|| {
-                    let mut key = format!("OC{idx}");
-                    while properties.has(key.as_bytes()) {
-                        key.push('_');
-                    }
-                    properties.set(key.as_bytes(), groups[idx].clone());
-                    Object::Name(key.into_bytes())
-                });
-                op.operator = "BDC".into();
-                op.operands = vec!["OC".into(), key.clone()];
-                depth += 1;
-            }
-            "BMC" | "BDC" => depth += 1,
-            "EMC" => depth = depth.checked_sub(1).ok_or("Unmatched PDF EMC")?,
-            _ => {}
+        let bytes = stream.get_plain_content()?;
+        if data.is_empty() {
+            data = bytes;
+        } else {
+            data.extend_from_slice(&bytes);
         }
     }
-    if indices.next().is_some() || depth != 0 {
-        return Err("Missing or unbalanced PDF layer markers".into());
+    data.try_reserve_exact(END_CHECK.len())?;
+    let mut markers = HashMap::new();
+    let mut capacity = data.len();
+    for &idx in runs {
+        let entry = markers.entry(idx);
+        let marker = match entry {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut key = format!("OC{idx}");
+                while properties.has(key.as_bytes()) {
+                    key.push('_');
+                }
+                let group = groups.get(idx).ok_or("Unknown PDF layer")?;
+                properties.set(key.as_bytes(), group.clone());
+                let operands = vec!["OC".into(), Object::Name(key.into_bytes())];
+                e.insert(
+                    Content {
+                        operations: [Operation::new("BDC", operands)],
+                    }
+                    .encode()?,
+                )
+            }
+        };
+        capacity = capacity.saturating_add(marker.len());
     }
-    let mut stream = Stream::new(Dictionary::new(), content.encode()?);
+
+    // Only the input and output bytes coexist. The output bound even allows
+    // for retaining all the old markers. Hold the reservation through compression.
+    let _budget = crate::memory_budget::reserve_typed(
+        "PDF OCG content streams",
+        data.capacity().saturating_add(capacity),
+    )?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(capacity)?;
+    rewrite_markers(&mut data, runs, &markers, &mut output)?;
+    drop(data);
+    let mut stream = Stream::new(Dictionary::new(), output);
     stream.compress()?;
     let contents = pdf.add_object(stream);
     resources.set("Properties", properties);
@@ -177,4 +183,109 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[usize], groups: &[Obje
     page.set("Resources", resources);
     page.set("Contents", contents);
     Ok(())
+}
+
+const END_CHECK: &[u8] = b"\nQ";
+
+// Walk krilla's instructions one at a time. Hayro borrows unescaped operators
+// from the input, so no other operands (including text and floats) need re-encoding.
+fn rewrite_markers(
+    data: &mut Vec<u8>,
+    runs: &[usize],
+    markers: &HashMap<usize, Vec<u8>>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    use hayro_interpret::hayro_syntax::{content::UntypedIter, object::Object as Operand};
+
+    // UntypedIter returns None on both EOF and parse failure. Require it to
+    // reach a final, borrowed sentinel instruction, never copied to the page.
+    let end = data.len();
+    data.extend_from_slice(END_CHECK);
+    let mut iter = UntypedIter::new(data);
+    let mut indices = runs.iter();
+    let mut depth = 0usize;
+    let mut cursor = 0;
+    while let Some(op) = iter.next() {
+        let token: &[u8] = op.operator;
+        match token {
+            b"Q" if std::ptr::eq(token, &data[end + 1..]) => {
+                if indices.next().is_some() || depth != 0 || op.operands().next().is_some() {
+                    return Err("Missing or unbalanced PDF layer markers".into());
+                }
+                out.extend_from_slice(&data[cursor..end]);
+                return Ok(());
+            }
+            b"BMC" => {
+                depth += 1;
+                let mut args = op.operands();
+                let Some(Operand::Name(name)) = args.next() else {
+                    return Err("Invalid PDF BMC operand".into());
+                };
+                if args.next().is_some() {
+                    return Err("Unexpected PDF BMC operands".into());
+                }
+                if name.as_ref() != b"Artifact" {
+                    continue;
+                }
+                let idx = indices.next().ok_or("Unexpected PDF layer marker")?;
+                let marker = markers.get(idx).ok_or("Missing PDF layer key")?;
+                // Validate both spans against this buffer. Escaped names or a
+                // future parser that copies these tokens must fail closed.
+                let start = name
+                    .as_ptr()
+                    .addr()
+                    .checked_sub(data.as_ptr().addr())
+                    .and_then(|i| i.checked_sub(1))
+                    .ok_or("Invalid PDF layer name offset")?;
+                let next = token
+                    .as_ptr_range()
+                    .end
+                    .addr()
+                    .checked_sub(data.as_ptr().addr())
+                    .ok_or("Invalid PDF layer operator offset")?;
+                if start < cursor || next > end || data.get(start) != Some(&b'/') || start >= next {
+                    return Err("Invalid PDF layer span".into());
+                }
+                out.extend_from_slice(&data[cursor..start]);
+                out.extend_from_slice(marker);
+                cursor = next;
+            }
+            b"BDC" => depth += 1,
+            b"EMC" => depth = depth.checked_sub(1).ok_or("Unmatched PDF EMC")?,
+            _ => {}
+        }
+    }
+    Err("Incomplete PDF layer content stream".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rewrite(input: &[u8], runs: &[usize]) -> Result<Vec<u8>> {
+        let markers = HashMap::from([(0, b"/OC /OC0 BDC".to_vec())]);
+        let mut out = Vec::new();
+        rewrite_markers(&mut input.to_vec(), runs, &markers, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn only_real_layer_instructions_change() -> Result<()> {
+        let prefix = b"% /Artifact BMC\n(/Artifact BMC) Tj\n0.123456789 28.0 m\n";
+        let suffix = b"\n/Span << /ActualText (EMC) >> BDC\n/ReversedChars BMC EMC EMC EMC";
+        let input = [prefix.as_slice(), b"/Artifact\nBMC", suffix].concat();
+        let expected = [prefix.as_slice(), b"/OC /OC0 BDC", suffix].concat();
+        assert_eq!(rewrite(&input, &[0])?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_mismatched_runs_nesting_and_early_parse_stop() {
+        let ok = b"/Artifact BMC EMC";
+        assert!(rewrite(ok, &[]).is_err());
+        assert!(rewrite(ok, &[0, 0]).is_err());
+        assert!(rewrite(b"/Artifact BMC", &[0]).is_err());
+        assert!(rewrite(b"EMC", &[]).is_err());
+        assert!(rewrite(b"/Artifact BMC EMC BI", &[0]).is_err());
+    }
 }
