@@ -1,5 +1,6 @@
 //! Source runs follow paint order. Indexed scenes retain the actual ancestry,
 //! PDFs retain just a digest of each placement, and plain paint tracks neither.
+mod catalog;
 use crate::drawing::lineage::{scoped, Index};
 use acadrust::{entities::Insert, CadDocument, Handle};
 use cad_kernel::{origin::PaintOrigin, InsertCellSe3};
@@ -46,6 +47,8 @@ impl<T> Runs<T> {
 #[derive(Default)]
 pub(crate) struct PdfPrimitives {
     pub geometric_strokes: Vec<usize>,
+    pub(crate) instances: Option<Vec<crate::origin_index::OriginInstance>>,
+    pub(crate) walk_limited: bool,
     pub arcs: Vec<(usize, cad_kernel::transform::ProjectedArc)>,
     pub(super) runs: Runs<(&'static str, u128)>,
 }
@@ -66,7 +69,11 @@ impl PdfPrimitives {
 pub(super) enum OriginPath {
     Off,
     Indexed(usize),
-    Pdf { scope: u128, source: usize },
+    Pdf {
+        scope: u128,
+        source: usize,
+        path: usize,
+    },
 }
 
 // Frame variable-length components explicitly. Zero is reserved for unplaced model entities.
@@ -86,6 +93,7 @@ const HOST: usize = 0;
 #[derive(Default)]
 pub(super) struct Sources {
     host: Option<Index>,
+    catalog: Option<Box<catalog::Catalog>>,
     xrefs: std::collections::HashMap<usize, Result<Option<Index>, crate::CadError>>,
     pub(super) invalid: bool,
 }
@@ -113,6 +121,7 @@ impl Sources {
             return OriginPath::Pdf {
                 scope,
                 source: HOST,
+                path: 0,
             };
         }
         // Unversioned in-memory documents keep the original V1 namespace.
@@ -127,6 +136,7 @@ impl Sources {
         OriginPath::Pdf {
             scope,
             source: HOST,
+            path: 0,
         }
     }
 
@@ -136,7 +146,12 @@ impl Sources {
         source: usize,
         xref: &crate::fidelity_ext::ResolvedXref,
     ) -> OriginPath {
-        let OriginPath::Pdf { scope, .. } = path else {
+        let OriginPath::Pdf {
+            scope,
+            path: parent,
+            ..
+        } = path
+        else {
             return path;
         };
         let index = self
@@ -154,7 +169,20 @@ impl Sources {
                 return OriginPath::Off;
             }
         };
-        OriginPath::Pdf { scope, source }
+        let path = if let Some(catalog) = &mut self.catalog {
+            let Some(slot) = catalog.external(parent, &xref.resolved_path) else {
+                self.invalid = true;
+                return OriginPath::Off;
+            };
+            slot
+        } else {
+            0
+        };
+        OriginPath::Pdf {
+            scope,
+            source,
+            path,
+        }
     }
 
     fn index(&self, source: usize) -> Option<&Index> {
@@ -173,8 +201,13 @@ impl Sources {
 }
 
 impl OriginPath {
-    pub(super) fn viewport(self, sources: &Sources, vp: &acadrust::entities::Viewport) -> Self {
-        let Self::Pdf { scope, source } = self else {
+    pub(super) fn viewport(self, sources: &mut Sources, vp: &acadrust::entities::Viewport) -> Self {
+        let Self::Pdf {
+            scope,
+            source,
+            path,
+        } = self
+        else {
             return self;
         };
         let h = vp.common.handle;
@@ -188,7 +221,14 @@ impl OriginPath {
             digest(&[&scope.to_le_bytes(), b"VIEWPORT", &h.value().to_le_bytes()])
         };
         let scope = digest(&[&placed.to_le_bytes(), b"VP_ID", &vp.id.to_le_bytes()]);
-        Self::Pdf { scope, source }
+        let path = sources.catalog.as_mut().map_or(0, |ledger| {
+            ledger.push(path, catalog::Step::Viewport(h.value(), vp.id))
+        });
+        Self::Pdf {
+            scope,
+            source,
+            path,
+        }
     }
 
     pub(super) fn enter(
@@ -196,7 +236,7 @@ impl OriginPath {
         index: &mut Origins,
         ins: &Insert,
         cell: &InsertCellSe3,
-        sources: &Sources,
+        sources: &mut Sources,
     ) -> Self {
         match self {
             Self::Off => Self::Off,
@@ -206,12 +246,17 @@ impl OriginPath {
                     .push((parent, ins.block_name.clone(), cell.instance_key(ins)));
                 Self::Indexed(index.paths.len())
             }
-            Self::Pdf { scope, source } => {
+            Self::Pdf {
+                scope,
+                source,
+                path,
+            } => {
                 let handle = ins.common.handle;
                 if handle.is_null() {
                     return Self::Off;
                 }
-                let lineage = sources.index(source).map(|i| i.id(handle).to_le_bytes());
+                let id = sources.index(source).map(|i| i.id(handle));
+                let lineage = id.map(u128::to_le_bytes);
                 let native = handle.value().to_le_bytes();
                 let scope = digest(&[
                     &scope.to_le_bytes(),
@@ -223,9 +268,33 @@ impl OriginPath {
                     &cell.row.to_le_bytes(),
                     &cell.col.to_le_bytes(),
                 ]);
-                Self::Pdf { scope, source }
+                let path = sources
+                    .catalog
+                    .as_mut()
+                    .map_or(0, |ledger| ledger.placement(path, ins, cell, id));
+                Self::Pdf {
+                    scope,
+                    source,
+                    path,
+                }
             }
         }
+    }
+}
+
+pub(super) fn log_placements(rows: Vec<crate::origin_index::OriginInstance>) {
+    for row in rows {
+        crate::cad_trace::emit_entity(
+            "render.placement",
+            &row.instance,
+            serde_json::json!({
+                "handle": row.handle,
+                "lineage_id": row.lineage_id,
+                "insert_handle_path": row.insert_handle_path,
+                "kind": row.kind,
+                "parent": row.placements.first().and_then(|p| p.lineage_id.as_deref()),
+            }),
+        );
     }
 }
 
@@ -300,7 +369,7 @@ mod tests {
         vp.id = 2;
         let ids = [doc.allocate_handle(), doc.allocate_handle()].map(|h| {
             vp.common.handle = h;
-            let OriginPath::Pdf { scope, source } = sheet.viewport(&sources, &vp) else {
+            let OriginPath::Pdf { scope, source, .. } = sheet.viewport(&mut sources, &vp) else {
                 panic!("missing viewport identity")
             };
             sources.instance(scope, source, handle)
@@ -330,12 +399,25 @@ mod tests {
             text_styles: Default::default(),
             children: Vec::new(),
         };
-        let OriginPath::Pdf { scope, source } = sources.xref(host, 1, &child) else {
+        sources.collect(std::slice::from_ref(&child), None);
+        let placed = sources.xref(host, 1, &child);
+        let OriginPath::Pdf { scope, source, .. } = placed else {
             panic!()
         };
         let id = sources.instance(scope, source, handle);
         let xref = Index::persisted(&child.doc).unwrap().unwrap();
         assert_eq!(sources.index(source).unwrap().id(handle), xref.id(handle));
+        let entity = child.doc.get_entity(handle).unwrap();
+        let mut pdf = PdfPrimitives::default();
+        placed.record(&mut sources, &mut pdf, 0..1, (entity.common(), "LINE", "0"));
+        let rows = sources.finish().unwrap();
+        assert_eq!(rows[0].xref_depth, 1);
+        assert_eq!(rows[0].source_document_id, 1);
+        assert_eq!(rows[0].instance, format!("{id:032x}"));
+        assert_eq!(
+            rows[0].lineage_id,
+            Some(format!("{:032x}", xref.id(handle)))
+        );
         assert_ne!(id, sources.instance(scope, HOST, handle));
         assert_ne!(id, sources.instance(0, HOST, handle));
     }
@@ -392,6 +474,40 @@ mod tests {
         assert_eq!(ids.len(), 8);
         assert!(!ids.contains(&0));
         assert_eq!(ids, build());
+
+        let options = RichBuildOptions::default();
+        let indexed = |source| {
+            crate::rich_ir::normalize::build_for_index(&doc, path, &prepared, &options, source)
+                .1
+                .instances
+                .unwrap()
+        };
+        let rows = indexed(None);
+        assert_eq!(rows.len(), 8);
+        for row in &rows {
+            let id = u128::from_str_radix(&row.instance, 16).unwrap();
+            assert!(ids.contains(&id));
+            assert_eq!(row.block_path, ["outer", "inner"]);
+            assert_eq!(row.insert_handle_path.len(), 2);
+            let cell = &row.placements[1];
+            assert_eq!(
+                row.insert_handle_path[1],
+                format!("{}[{},{}]", cell.handle, cell.row, cell.col)
+            );
+            assert_eq!(row.lineage_id, rows[0].lineage_id);
+            assert!(row.lineage_id.is_some());
+            assert_eq!(row.pdf_origin.unwrap().part, 7);
+            assert_eq!((row.kind, row.source_type), ("LEADER", "LINE"));
+        }
+        let roots = rows
+            .iter()
+            .map(|r| &r.placements[0].lineage_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(roots.len(), 2);
+        let selected = *ids.first().unwrap();
+        let filtered = indexed(Some(selected));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].instance, format!("{selected:032x}"));
     }
 
     #[test]
@@ -413,6 +529,15 @@ mod tests {
         let opts = RichBuildOptions::default();
         let (_, pdf) = build_for_pdf(&doc, path, &prepared, &opts, None);
         let first = pdf.origin(0).unwrap();
+        let indexed =
+            crate::rich_ir::normalize::build_for_index(&doc, path, &prepared, &opts, None)
+                .1
+                .instances
+                .unwrap();
+        assert_eq!(indexed.len(), 1);
+        assert_eq!(indexed[0].instance, format!("{:032x}", first.instance));
+        assert_eq!(indexed[0].part_count, 2);
+        assert!(indexed[0].placements.is_empty());
         assert_eq!((first.kind, first.part), ("DIMENSION", 0));
         assert_eq!(pdf.origin(1), Some(PaintOrigin { part: 1, ..first }));
         assert_eq!(pdf.origin(2), None);

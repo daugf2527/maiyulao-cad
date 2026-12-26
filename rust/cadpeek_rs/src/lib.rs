@@ -41,6 +41,9 @@ pub mod health_annotate;
 pub use cad_json_projection as json_projection;
 pub use cad_render_assets::lazy_font;
 pub mod mcp_stdio;
+pub mod origin_index;
+#[cfg(feature = "cli")]
+pub mod trace_journal;
 pub(crate) mod pdf_curves;
 pub mod pdf_export;
 pub(crate) mod pdf_guard;

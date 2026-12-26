@@ -204,3 +204,128 @@ fn a_repeated_block_child_requires_a_specific_source_ref() {
         assert_eq!(measured["length_xy"], 20.);
     }
 }
+
+#[test]
+fn trace_nested_placement_from_model_through_pdf_and_replay_without_writing() {
+    let temp = hermetic_tempdir();
+    let dir = temp.path();
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let mut part = BlockRecord::new("PART");
+    part.handle = doc.allocate_handle();
+    let mut holder = BlockRecord::new("HOLDER");
+    holder.handle = doc.allocate_handle();
+    let mut line = Line::from_coords(0., 0., 0., 20., 10., 0.);
+    line.common.owner_handle = part.handle;
+    let mut child = Insert::new("PART", Vector3::new(0., 0., 0.));
+    child.common.owner_handle = holder.handle;
+    doc.block_records.add(part).unwrap();
+    doc.block_records.add(holder).unwrap();
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    doc.add_entity(EntityType::Insert(child)).unwrap();
+    for x in [0., 100.] {
+        doc.add_entity(EntityType::Insert(Insert::new(
+            "HOLDER",
+            Vector3::new(x, 0., 0.),
+        )))
+        .unwrap();
+    }
+    DwgWriter::write_to_file(dir.join("in.dwg"), &doc).unwrap();
+    let log = dir.join("run.jsonl");
+    let traced = |args: &[&str], ok: bool| -> Value {
+        let out = hermetic_cmd()
+            .current_dir(dir)
+            .env("MAIYULAO_TRACE_JSONL", &log)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let origins = traced(&["query", "in.dwg", "--origin-index"], true);
+    let rows = origins["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["lineage_id"], rows[1]["lineage_id"]);
+    assert_ne!(rows[0]["instance"], rows[1]["instance"]);
+    assert_eq!(rows[0]["placements"].as_array().unwrap().len(), 2);
+    let id = rows[0]["instance"].as_str().unwrap();
+    let src = format!("instance:{id}");
+    let m = traced(&["measure", "in.dwg", "--source", &src], true);
+    assert_eq!(
+        m["entity"]["insert_handle_path"],
+        rows[0]["insert_handle_path"]
+    );
+    assert_eq!(m["length_xy"], 20.0_f64.hypot(10.));
+    traced(
+        &["render", "in.dwg", "--source", &src, "-o", "one.png"],
+        true,
+    );
+    traced(
+        &["render", "in.dwg", "--layout", "Model", "-o", "out.pdf"],
+        true,
+    );
+    traced(
+        &[
+            "eval",
+            "--workspace",
+            path_str(dir),
+            "--code",
+            "return cad.importPdf('out.pdf','copy.dwg',{useSourceIdentity:true})",
+        ],
+        true,
+    );
+    let matched = traced(
+        &[
+            "query",
+            "in.dwg",
+            "--origin-index",
+            "--returned",
+            "copy.dwg",
+        ],
+        true,
+    );
+    assert_eq!(matched["returned"]["matched"], 2);
+    assert_eq!(matched["returned"]["nested"], 2);
+    let failed = traced(
+        &[
+            "query",
+            "in.dwg",
+            "--source",
+            "instance:00000000000000000000000000000001",
+        ],
+        false,
+    );
+    assert_eq!(failed["error_code"], "STALE_SOURCE");
+    let before = std::fs::read(&log).unwrap();
+    let events = traced(&["doctor", "--replay", "run.jsonl", "--source", id], true);
+    assert_eq!(events["complete"], true);
+    for stage in [
+        "measure.source",
+        "render.source",
+        "render.placement",
+        "pdf.mark",
+        "pdf.import",
+        "query.returned",
+    ] {
+        assert!(
+            events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["data"]["stage"] == stage),
+            "{stage} {events}"
+        );
+    }
+    assert_eq!(std::fs::read(&log).unwrap(), before);
+    std::fs::write(dir.join("partial.jsonl"), &before[..before.len() - 1]).unwrap();
+    traced(
+        &["doctor", "--replay", "partial.jsonl", "--limit", "1"],
+        false,
+    );
+}

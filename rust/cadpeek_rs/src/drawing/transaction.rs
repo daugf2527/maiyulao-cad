@@ -181,6 +181,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         None => None,
     };
     let output_version = refs.finish(tx, original, target, request.dry_run)?;
+    super::lineage::trace_edit(&working, &batch, output_version.is_some(), true);
     let mut response =
         json!({"ok":true,"mode":"edit","out_path":output_version.as_ref().map(|_|out),"format":format,
         "published":output_version.is_some(),"impact":impact,"assertions_checked":request.assertions.len(),

@@ -1513,6 +1513,43 @@ fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
     }
 }
 
+pub(crate) fn origin_options(prepared: &PreparedLayout<'_>) -> Result<RichBuildOptions, crate::CadError> {
+    let bbox = prepared.smart_bbox
+        .ok_or_else(|| crate::CadError::empty_drawing("no drawable bounding box"))?;
+    Ok(page_options(PdfViewport::from_bbox(bbox, prepared.ucs_deg), bbox, true, None, None))
+}
+
+fn page_options(
+    vp: PdfViewport,
+    target_bbox: (f64, f64, f64, f64),
+    allow_subpixel_cull: bool,
+    shx_dir: Option<&str>,
+    layer_filter: Option<&std::collections::HashSet<String>>,
+) -> RichBuildOptions {
+    let margin = 8.0 / vp.scale.max(1e-9);
+    RichBuildOptions {
+        px_per_unit: vp.scale,
+        cull_bbox: Some([
+            target_bbox.0 - margin,
+            target_bbox.1 - margin,
+            target_bbox.2 + margin,
+            target_bbox.3 + margin,
+        ]),
+        view_span_world: ((vp.width_pt.max(vp.height_pt) as f64) / vp.scale.max(1e-9)) * 2.0,
+        allow_subpixel_cull,
+        allow_mega_guard: true,
+        text_only: false,
+        expand_complex_linetypes: true,
+        generate_hatch_patterns: true,
+        decode_rasters: true,
+        shx_dir: shx_dir.map(String::from),
+        layer_filter: layer_filter.cloned(),
+        include_nonplot: false,
+        skip_acis_wireframe: false,
+        shaded_3d_handles: None,
+    }
+}
+
 fn render_prepared_into_pdf_doc(
     pdf_doc: &mut Document,
     ctx: PdfPageRenderCtx<'_, '_>,
@@ -1550,28 +1587,7 @@ fn render_prepared_into_pdf_doc(
     } else {
         PdfViewport::from_bbox(target_bbox, prepared.ucs_deg)
     };
-    let margin = 8.0 / vp.scale.max(1e-9);
-    let opts = RichBuildOptions {
-        px_per_unit: vp.scale,
-        cull_bbox: Some([
-            target_bbox.0 - margin,
-            target_bbox.1 - margin,
-            target_bbox.2 + margin,
-            target_bbox.3 + margin,
-        ]),
-        view_span_world: ((vp.width_pt.max(vp.height_pt) as f64) / vp.scale.max(1e-9)) * 2.0,
-        allow_subpixel_cull: plot.is_none(),
-        allow_mega_guard: true,
-        text_only: false,
-        expand_complex_linetypes: true,
-        generate_hatch_patterns: true,
-        decode_rasters: true,
-        shx_dir: shx_dir.map(String::from),
-        layer_filter: layer_filter.cloned(),
-        include_nonplot: false,
-        skip_acis_wireframe: false,
-        shaded_3d_handles: None,
-    };
+    let opts = page_options(vp, target_bbox, plot.is_none(), shx_dir, layer_filter);
     let (ir, pdf_primitives) = build_for_pdf(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );

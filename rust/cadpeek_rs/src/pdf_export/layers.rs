@@ -295,6 +295,10 @@ fn rewrite_markers(
                     }
                     out.push(b'\n');
                     out.extend_from_slice(&crate::pdf_origin::encode(origin)?);
+                    if crate::cad_trace::is_enabled() {
+                        crate::cad_trace::emit_entity("pdf.mark", &format!("{:032x}", origin.instance),
+                            serde_json::json!({"kind":origin.kind,"part":origin.part}));
+                    }
                 }
                 cursor = next;
             }

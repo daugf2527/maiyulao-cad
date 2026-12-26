@@ -1130,6 +1130,7 @@ pub(crate) fn edit_extended_with_cached(
     drop(vctx);
     let closed_world = finish_closed_world(file, &tx, facts.as_ref(), expected_changes.as_ref())?;
     let output_version = refs.finish(tx, original, target, req.dry_run)?;
+    super::lineage::trace_edit(&working, &batch, output_version.is_some(), true);
     emit_edit_commit_trace(EditTraceMeta {
         out,
         published: output_version.is_some(),

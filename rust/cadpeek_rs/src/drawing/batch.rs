@@ -109,6 +109,7 @@ pub(super) struct Batch {
     pub propagated_hatches: HashMap<Handle, super::associative::HatchUpdate>,
     pub changes: Vec<Value>,
     pub(super) lineage: Vec<Event>,
+    pub(super) trace_ends: Vec<usize>,
     pub(super) targets: super::lineage::Targets,
     pub actions: Vec<Change>,
     pub associations_updated: bool,
@@ -590,6 +591,7 @@ impl Batch {
                 format!("InvalidArgs: operations[{i}]: {e}")
             })?;
             self.targets.check(i, &self.lineage[checkpoint..])?;
+            if crate::cad_trace::is_enabled() { self.trace_ends.push(self.lineage.len()); }
             self.changes.push(change);
         }
         self.space = None;

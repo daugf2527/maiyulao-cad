@@ -2,9 +2,53 @@
 //! scene is built from. The IR crate need not know about the edit journal.
 use crate::{drawing::lineage::Index, CadError};
 pub use cad_scene_ir::scene_ir::source::*;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+mod placement;
+pub use placement::{origin_report, OriginReport};
 
 pub fn run(
+    file: &str,
+    layout: &str,
+    rotate: bool,
+    selector: &str,
+    action: Action<'_>,
+) -> Result<Value, CadError> {
+    let stage = match &action {
+        Action::Query { .. } => "query.source",
+        Action::Measure => "measure.source",
+        Action::Render { .. } => "render.source",
+    };
+    let instance = selector.strip_prefix("instance:");
+    let result = match instance {
+        Some(id) => placement::select(file, layout, rotate, id, action),
+        None => native(file, layout, rotate, selector, action),
+    };
+    if crate::cad_trace::is_enabled() {
+        let id = instance.unwrap_or(selector);
+        let safe = !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b'v'));
+        if safe {
+            let entity = result.as_ref().map_or(&Value::Null, |v| &v["entity"]);
+            crate::cad_trace::emit_entity(
+                stage,
+                id,
+                json!({
+                    "ok":result.is_ok(),"error_code":result.as_ref().err().map(|e|e.classify().code),
+                    "handle":entity["handle_hex"], "kind":entity["etype"],
+                    "lineage_id":entity["lineage_id"], "source_ref":entity["source_ref"],
+                    "instance":entity["instance"].as_str().or_else(||entity["pdf_origin"]["instance"].as_str()),
+                    "insert_handle_path":entity["insert_handle_path"],
+                }),
+            );
+        }
+    }
+    result
+}
+
+fn native(
     file: &str,
     layout: &str,
     rotate: bool,

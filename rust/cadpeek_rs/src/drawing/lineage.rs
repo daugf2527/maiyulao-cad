@@ -12,6 +12,10 @@ mod query;
 mod resolve;
 mod storage;
 mod targets;
+mod recording;
+pub(super) use recording::trace_edit;
+#[cfg(feature = "agent-compiler")]
+pub(crate) use recording::trace_import;
 pub(super) use targets::Targets;
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]

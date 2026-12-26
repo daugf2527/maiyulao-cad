@@ -1,0 +1,37 @@
+# 图元追踪和只读回放
+
+发布包里的 maiyulao-cad 可以直接录制和回放。默认关闭记录。以下示例在同一工作目录运行，使用新日志和新的输出文件名。
+
+```sh
+export MAIYULAO_TRACE_JSONL="$PWD/session.jsonl"
+./maiyulao-cad query nested.dxf --origin-index --json > source.json
+./maiyulao-cad render nested.dxf --layout Model -o marked.pdf --json
+./maiyulao-cad eval --workspace "$PWD" --code 'return cad.importPdf("marked.pdf","restored.dwg",{useSourceIdentity:true})' --json
+./maiyulao-cad query nested.dxf --origin-index --returned restored.dwg --json > comparison.json
+unset MAIYULAO_TRACE_JSONL
+./maiyulao-cad doctor --replay session.jsonl --limit 1000 --json > replay.json
+```
+
+Windows PowerShell 可用 `$env:MAIYULAO_TRACE_JSONL = "$PWD\session.jsonl"` 开始记录，使用 `Remove-Item Env:MAIYULAO_TRACE_JSONL` 停止。原始日志也包含常规诊断，可能含本地路径和图纸信息，请保存在受保护的目录。
+
+## 跟一条线
+
+从 source.json 的 instances 选一行，将 instance 的 32 位十六进制值赋给 ID。需要记录下面的操作时保持环境变量开启。
+
+```sh
+./maiyulao-cad query nested.dxf --origin-index --source "$ID" --returned restored.dwg --json
+./maiyulao-cad measure nested.dxf --source "instance:$ID" --json
+./maiyulao-cad render nested.dxf --source "instance:$ID" -o selected.png --json
+./maiyulao-cad doctor --replay session.jsonl --source "instance:$ID" --json
+```
+
+- lineage_id 跟踪对象的编辑历史。复制或打断可能产生新编号。用事件的 trace_id 查同次请求中的输入和输出。handle 只在对应文档内有意义，可能被复用。
+- instance 区分一次出图中的实际放置。placements 从外到内列出块、句柄、阵列行列和所在文档。外部参照的叶节点可能没有持久编号。请同时保留出图时的源图、外参、布局和索引。PDF 只存短标记，单独拿到 PDF 无法还原整条路径。
+- returned.outputs 列出回转对象。回转后使用新编号，pdf_origin 保留出图实例、类型和片段。一个实例可以拆出多条记录。matched 只表示来源标记在索引内匹配。核对真实 PDF 标记与几何请另用 [离线审计](../scripts/eval/pdf_entity_audit.md)。按原比例导入时，把出图返回的 model_mm_per_paper_mm 作为毫米图纸的 scale 传给 importPdf。
+- 索引适用于默认未裁剪的单一布局。instance 选取单个图元目前支持 Model 的查询、渲染和算量。重叠实例按路径与阵列位置区分。没有唯一对应时返回错误。嵌套块定义不提供按此编号直接修改的接口。
+
+## 读日志
+
+`doctor --replay session.jsonl --trace-id REQUEST_ID --offset 0 --limit 1000 --json` 按请求查看。按 source 过滤时只返回匹配的图元事件。失败请求也可能有结束记录，检查每条的 outcome 和编辑事件的 published。complete 表示选中的请求都已结束。truncated 为真时，下一页 offset 增加本页 events 的实际条数。截断的 JSON 行、跳号和不支持的版本会报错。普通诊断计入 diagnostics_skipped，仍可在原始日志按 trace_id 与 seq 对照。
+
+回放按记录顺序展示操作和来源关系，不执行原脚本，也不会重建历史几何。整图操作只有已埋点的步骤或片段，按来源的算量可查到单个对象。日志单文件上限 1 GiB，回放最多读取十万次请求、单行 64 KiB，每页最多 1000 条和 8 MiB 输入记录。长任务请在请求之间轮换日志，保留原图和成果文件。

@@ -151,6 +151,7 @@ fn publish_created(
             draw_order::verify(doc, read, batch).map_err(crate::CadError::from)
         },
     )?;
+    lineage::trace_edit(doc, batch, true, false);
     let min = doc.header.model_space_extents_min;
     let max = doc.header.model_space_extents_max;
     Ok(PublishedDrawing {

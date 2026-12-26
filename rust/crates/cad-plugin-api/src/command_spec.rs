@@ -779,11 +779,13 @@ const INSPECT_ARGS: &[ArgSpec] = &[
 
 const ARG_SOURCE: ArgSpec = flg(
     "source", "--source", None, ArgType::String, false, None, &[],
-    "Use a live 32-digit lineage ID for a unique host entity, or a source_ref from query with the same layout. Hex handles discover native instances. Paper queries also return viewport paths. Resolve one to read model_entity. Measure reports native XY/3D lengths or the projected paper path only. Render isolates the path in PNG.",
+    "Use a live 32-digit lineage ID for a unique host entity, or a source_ref from query with the same layout. Hex handles discover native instances. Use instance:ID to resolve one exact host Model placement from the PDF origin index. Paper queries also return viewport paths. Resolve one to read model_entity. Measure reports native XY/3D lengths or the projected paper path only. Render isolates the path in PNG.",
 );
 
 const QUERY_ARGS: &[ArgSpec] = &[
     pos("file", ArgType::Path, true, "Path to .dwg/.dxf file (or catalog/drawing directory when text is set)"),
+    flg_cli_only("origin_index", "--origin-index", None, ArgType::Boolean, false, Some("false"), &[], "Index Model PDF placements, optionally select one instance ID with --source"),
+    flg_cli_only("returned", "--returned", None, ArgType::Path, false, None, &[], "Compare a returned drawing to --origin-index by instance and part"),
     ARG_SOURCE,
     ARG_LAYOUT,
     ARG_NO_ROTATE,
@@ -1272,7 +1274,14 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
 // 3 Top-Level CLI Meta-Commands (`doctor`, `schema`, `mcp`) -> Total 10 Top-Level
 // ---------------------------------------------------------------------------
 
-const DOCTOR_ARGS: &[ArgSpec] = &[ARG_JSON_CLI_ONLY];
+const DOCTOR_ARGS: &[ArgSpec] = &[
+    flg_cli_only("replay", "--replay", None, ArgType::Path, false, None, &[], "Read an existing MAIYULAO_TRACE_JSONL log without executing actions"),
+    flg_cli_only("trace_id", "--trace-id", None, ArgType::String, false, None, &[], "Select one request in --replay"),
+    flg_cli_only("source", "--source", None, ArgType::String, false, None, &[], "Select one recorded entity in --replay"),
+    flg_cli_only("offset", "--offset", None, ArgType::Integer, false, None, &[], "First matching event in --replay, default 0"),
+    flg_cli_only("limit", "--limit", None, ArgType::Integer, false, None, &[], "Maximum events in --replay, default 200, maximum 1000"),
+    ARG_JSON_CLI_ONLY,
+];
 
 const SCHEMA_ARGS: &[ArgSpec] = &[
     pos("command", ArgType::String, false, "Optional subcommand name (core primitive or legacy alias)"),
@@ -1382,7 +1391,7 @@ static CLI_META_SPECS: &[CommandSpec] = &[
             "allocator", "python_required", "oda_required", "engines", "cjk_font_detected",
             "identity_fastpath", "cache_budgets", "xref_policy", "mcp", "ablation", "fonts",
         ],
-        examples: &["maiyulao-cad doctor --json"],
+        examples: &["maiyulao-cad doctor --json", "maiyulao-cad doctor --replay run.jsonl --json"],
     },
     CommandSpec {
         name: "schema",
