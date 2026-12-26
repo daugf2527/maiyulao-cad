@@ -1265,6 +1265,7 @@ class Drawing {
     const list = Array.isArray(targets) ? targets : [targets];
     const op = { op: "join", refs: list.map(__refId) };
     if (__isFiniteNum(o.tolerance)) op.tolerance = o.tolerance;
+    if (o.result !== undefined) op.result = o.result;
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }
