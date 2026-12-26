@@ -63,8 +63,20 @@ test('the caret stays behind a pasted text with a tab', () => {
 test('the tap that opened the box does not take the focus away again', () => {
   // A touch screen sends the mouse events only after the finger is up.
   assert.equal(send('#drawing', 'mousedown').defaultPrevented, true)
+  insert('a')
   send('#drawing', 'pointerdown')
   assert.equal(send('#drawing', 'mousedown').defaultPrevented, false)
+})
+
+test('a double click that opened the box does not close it again', (t) => {
+  assert.equal(send('#drawing', 'pointerdown').defaultPrevented, false)
+  assert.equal(send('#drawing', 'mousedown').defaultPrevented, true)
+  assert.deepEqual([finished, pressed], [[], 0])
+  // Later it is a click beside the box, which ends it.
+  const late = performance.now() + 1000
+  t.mock.method(performance, 'now', () => late)
+  send('#drawing', 'pointerdown')
+  assert.deepEqual(finished, [''])
 })
 
 test('a click beside the box keeps the text and does nothing else', () => {

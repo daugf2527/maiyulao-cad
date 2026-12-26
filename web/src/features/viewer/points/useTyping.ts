@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState, type ChangeEvent, type CompositionEvent } from 'react'
+import { DOUBLE_CLICK_MS } from '../canvas/useGestures.ts'
 import { clean, limitOf, type Kind, type Refusal } from './typed.ts'
 
 type Options = Kind & { earlier?: boolean; onFinish: (text: string) => void; onRefused: (why: Refusal) => void }
@@ -28,15 +29,21 @@ export function useTyping<T extends Box>({ earlier, onFinish, onRefused, ...kind
   }
   /** True once something was pressed after the box opened. */
   const pressed = useRef(false)
+  const opened = useRef(0)
   const onPress = useEffectEvent((event: PointerEvent) => {
-    pressed.current = true
     const { target } = event
-    if (!(target instanceof Element) || target === boxRef.current) return
-    const button = target.closest('button')
+    const button = target instanceof Element ? target.closest('button') : null
+    const beside = target !== boxRef.current && !button && target instanceof Node && boxRef.current?.parentElement?.contains(target) === true
+    // The second half of a double click on the last point belongs to that point.
+    if (beside && event.button === 0 && text === '' && performance.now() - opened.current < DOUBLE_CLICK_MS) {
+      event.stopPropagation()
+      return
+    }
+    pressed.current = true
     // Buttons leave the focus in the box, so without this the next command would take the text away with it.
     if (button && !button.closest('[data-cancels]')) finish(text)
     // A click on the drawing only ends the text, and does not select anything. A finger may still move the drawing.
-    if (!button && event.button === 0 && event.pointerType !== 'touch' && boxRef.current?.parentElement?.contains(target)) {
+    if (beside && event.button === 0 && event.pointerType !== 'touch') {
       event.stopPropagation()
       finish(text)
     }
@@ -63,6 +70,7 @@ export function useTyping<T extends Box>({ earlier, onFinish, onRefused, ...kind
     if (earlier || text.trim() !== '') event.preventDefault()
   })
   useEffect(() => {
+    opened.current = performance.now()
     const listening = new AbortController()
     const early = { capture: true, signal: listening.signal }
     window.addEventListener('pointerdown', onPress, early)
