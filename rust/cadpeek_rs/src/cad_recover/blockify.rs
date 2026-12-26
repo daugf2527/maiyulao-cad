@@ -31,11 +31,34 @@ const MIN_SUBGRAPH_PRIMS: usize = 2;
 const MAX_SUBGRAPH_PRIMS: usize = 48;
 const MAX_ANCHOR_SHEET_FRAC: f64 = 0.24;
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct RecoveredBlockSummary {
+    pub name: String,
+    pub insert_count: usize,
+    pub entity_count: usize,
+    pub layer: String,
+    pub sample_insert_handle: String,
+    pub sample_bbox: [f64; 4],
+    pub crop_bbox: [f64; 4],
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct SingletonSymbolRoi {
+    pub handles: Vec<String>,
+    pub entity_count: usize,
+    pub layer: String,
+    pub centroid: [f64; 2],
+    pub bbox: [f64; 4],
+    pub crop_bbox: [f64; 4],
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BlockifyReport {
     pub blocks_recovered: usize,
     pub inserts_recovered: usize,
     pub primitives_replaced: usize,
+    pub recovered_blocks: Vec<RecoveredBlockSummary>,
+    pub singleton_symbols: Vec<SingletonSymbolRoi>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -808,9 +831,38 @@ fn cluster_bucket_subgraphs(
 struct MaterializeCtx<'a> {
     cands: &'a [SubgraphCand],
     prims: &'a [Prim2D],
+    eps: f64,
     claimed: &'a mut HashSet<Handle>,
     next_blk_num: &'a mut usize,
     report: &'a mut BlockifyReport,
+}
+
+fn union_cand_bbox(cand: &SubgraphCand, prims: &[Prim2D]) -> [f64; 4] {
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for &pi in &cand.prim_idxs {
+        let pb = prims[pi].bbox;
+        b[0] = b[0].min(pb[0]);
+        b[1] = b[1].min(pb[1]);
+        b[2] = b[2].max(pb[2]);
+        b[3] = b[3].max(pb[3]);
+    }
+    b
+}
+
+fn pad_bbox(b: [f64; 4], pad: f64) -> [f64; 4] {
+    [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
+}
+
+fn dominant_layer(cand: &SubgraphCand, prims: &[Prim2D]) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for &pi in &cand.prim_idxs {
+        *counts.entry(prims[pi].layer.as_str()).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(k, _)| k.to_owned())
+        .unwrap_or_else(|| "0".to_owned())
 }
 
 fn materialize_accepted_cluster(
@@ -859,6 +911,11 @@ fn materialize_accepted_cluster(
     }
 
     let common_layer = ctx.prims[tmpl.prim_idxs[0]].layer.clone();
+    let sample_cand = &ctx.cands[valid_insts[0].0];
+    let sample_bbox = union_cand_bbox(sample_cand, ctx.prims);
+    let crop_bbox = pad_bbox(sample_bbox, (0.35 * sample_cand.diag).max(4.0 * ctx.eps));
+    let mut sample_insert_handle = String::new();
+    let mut created_inserts = 0usize;
     for (ci, pose) in &valid_insts {
         let inst_cand = &ctx.cands[*ci];
         let mut ins = Insert::new(
@@ -868,7 +925,11 @@ fn materialize_accepted_cluster(
         .with_scale(1.0, pose.sy, 1.0)
         .with_rotation(pose.rot_rad);
         ins.common.layer = common_layer.clone();
-        if doc.add_entity(crate::expander::insert_entity(ins)).is_ok() {
+        if let Ok(ins_h) = doc.add_entity(crate::expander::insert_entity(ins)) {
+            if sample_insert_handle.is_empty() {
+                sample_insert_handle = format!("{:X}", ins_h.value());
+            }
+            created_inserts += 1;
             ctx.report.inserts_recovered += 1;
         }
         for &h in &inst_cand.handles {
@@ -878,7 +939,74 @@ fn materialize_accepted_cluster(
             }
         }
     }
+    ctx.report.recovered_blocks.push(RecoveredBlockSummary {
+        name: blk_name,
+        insert_count: created_inserts,
+        entity_count: m,
+        layer: common_layer,
+        sample_insert_handle,
+        sample_bbox,
+        crop_bbox,
+    });
     ctx.report.blocks_recovered += 1;
+}
+
+fn collect_singleton_symbols(
+    cands: &[SubgraphCand],
+    prims: &[Prim2D],
+    claimed: &HashSet<Handle>,
+    sheet_diag: f64,
+    eps: f64,
+) -> Vec<SingletonSymbolRoi> {
+    const MAX_SINGLETON_CANDIDATES: usize = 24;
+    let mut eligible: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            (3..=32).contains(&c.handles.len())
+                && c.diag <= 0.12 * sheet_diag
+                && !c.handles.iter().any(|h| claimed.contains(h))
+                && c.prim_idxs.iter().any(|&i| prims[i].is_anchor)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    eligible.sort_by(|&a, &b| {
+        cands[b]
+            .handles
+            .len()
+            .cmp(&cands[a].handles.len())
+            .then_with(|| cands[b].total_len.total_cmp(&cands[a].total_len))
+    });
+
+    let mut used: HashSet<Handle> = claimed.clone();
+    let mut out = Vec::new();
+    for ci in eligible {
+        if out.len() >= MAX_SINGLETON_CANDIDATES {
+            break;
+        }
+        let cand = &cands[ci];
+        if cand.handles.iter().any(|h| used.contains(h)) {
+            continue;
+        }
+        used.extend(cand.handles.iter().copied());
+        let mut handles: Vec<String> = cand
+            .handles
+            .iter()
+            .map(|h| format!("{:X}", h.value()))
+            .collect();
+        handles.sort();
+        let bbox = union_cand_bbox(cand, prims);
+        let crop_bbox = pad_bbox(bbox, (0.35 * cand.diag).max(4.0 * eps));
+        out.push(SingletonSymbolRoi {
+            entity_count: handles.len(),
+            handles,
+            layer: dominant_layer(cand, prims),
+            centroid: cand.centroid,
+            bbox,
+            crop_bbox,
+        });
+    }
+    out
 }
 
 /// Cluster congruent repeated 2D symbols and anchor-OBB subgraphs into `PDF_BLK_{n}` block
@@ -886,7 +1014,7 @@ fn materialize_accepted_cluster(
 pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument) -> BlockifyReport {
     let mut report = BlockifyReport::default();
     let prims: Vec<Prim2D> = doc.entities().filter_map(sample_entity_2d).collect();
-    if prims.len() < 4 {
+    if prims.len() < 3 {
         return report;
     }
     let mut min_x = f64::INFINITY;
@@ -914,37 +1042,40 @@ pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument) -> BlockifyReport {
         .collect();
     let tree = RTree::bulk_load(items);
     let cands = extract_candidate_subgraphs(&prims, &tree, sheet_diag, eps);
-    if cands.len() < 2 {
+    if cands.is_empty() {
         return report;
     }
 
-    let mut buckets: BTreeMap<(usize, [u16; 6]), Vec<usize>> = BTreeMap::new();
-    for (ci, c) in cands.iter().enumerate() {
-        buckets
-            .entry((c.prim_idxs.len(), c.type_sig))
-            .or_default()
-            .push(ci);
-    }
-
-    let mut raw_clusters: Vec<AcceptedCluster> = Vec::new();
-    for indices in buckets.into_values() {
-        if indices.len() >= 2 {
-            cluster_bucket_subgraphs(&indices, &cands, &prims, eps, &mut raw_clusters);
+    let mut claimed: HashSet<Handle> = HashSet::new();
+    if cands.len() >= 2 {
+        let mut buckets: BTreeMap<(usize, [u16; 6]), Vec<usize>> = BTreeMap::new();
+        for (ci, c) in cands.iter().enumerate() {
+            buckets
+                .entry((c.prim_idxs.len(), c.type_sig))
+                .or_default()
+                .push(ci);
+        }
+        let mut raw_clusters: Vec<AcceptedCluster> = Vec::new();
+        for indices in buckets.into_values() {
+            if indices.len() >= 2 {
+                cluster_bucket_subgraphs(&indices, &cands, &prims, eps, &mut raw_clusters);
+            }
+        }
+        raw_clusters.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut next_blk_num = 1usize;
+        let mut mctx = MaterializeCtx {
+            cands: &cands,
+            prims: &prims,
+            eps,
+            claimed: &mut claimed,
+            next_blk_num: &mut next_blk_num,
+            report: &mut report,
+        };
+        for cl in raw_clusters {
+            materialize_accepted_cluster(doc, cl, &mut mctx);
         }
     }
-
-    raw_clusters.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut claimed: HashSet<Handle> = HashSet::new();
-    let mut next_blk_num = 1usize;
-    let mut mctx = MaterializeCtx {
-        cands: &cands,
-        prims: &prims,
-        claimed: &mut claimed,
-        next_blk_num: &mut next_blk_num,
-        report: &mut report,
-    };
-    for cl in raw_clusters {
-        materialize_accepted_cluster(doc, cl, &mut mctx);
-    }
+    report.singleton_symbols =
+        collect_singleton_symbols(&cands, &prims, &claimed, sheet_diag, eps);
     report
 }

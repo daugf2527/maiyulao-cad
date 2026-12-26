@@ -293,3 +293,210 @@ fn negative_falsification_leaders_axis_bubbles_elevations_stairs_and_multiscale_
     assert!(res["impMulti"]["scale_ratio"].is_null());
     assert_eq!(res["impMulti"]["insertion_units"], 0);
 }
+
+fn write_minimal_raster_pdf(path: &Path) {
+    let objects: Vec<Vec<u8>> = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_vec(),
+        b"4 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n\xff\x00\x00\nendstream\nendobj\n".to_vec(),
+        b"5 0 obj\n<< /Length 26 >>\nstream\nq 200 0 0 200 0 0 cm /Im0 Do Q\nendstream\nendobj\n".to_vec(),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for obj in &objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj);
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    fs::write(path, pdf).expect("write minimal raster pdf");
+}
+
+#[test]
+fn ai_handoff_closes_all_four_limits_via_edit_transaction_api() {
+    let td = tempfile::tempdir().expect("tempdir");
+    write_minimal_raster_pdf(&td.path().join("scan_only.pdf"));
+
+    let res = eval_js(
+        td.path(),
+        r#"
+        // Build a zero-text flattened drawing containing all vector AI-handoff scenarios:
+        // L1a) 3 repeated doors (arc + leaf line -> recovered as PDF_BLK_1)
+        // L1b) 1 singleton North Arrow symbol (circle + 3 lines -> k=1 candidate)
+        // L2)  3 horizontal lines terminating flush on the right border (x = 280)
+        // L3)  200+ glyph-sized vertical strokes clustered together (zero text -> stroked_text_suspected)
+        const d = new cad.Drawing({ units: "mm" });
+
+        // L1a: 3 doors (r=10, outside glyph-stroke max length of 8mm)
+        for (let i = 0; i < 3; i++) {
+            const ox = 20 + i * 35;
+            d.arc(ox, 120, 10, 0, 90);
+            d.line(ox, 120, ox, 130);
+        }
+
+        // L1b: 1 singleton North Arrow (circle + cross + arrow lines, disjoint from doors/text)
+        d.circle(200, 120, 12);
+        d.line(200, 108, 200, 132);
+        d.line(200, 132, 194, 124);
+        d.line(200, 132, 206, 124);
+
+        // L2: 3 horizontal lines flush against the rightmost x = 280 boundary
+        d.line(230, 30, 280, 30);
+        d.line(230, 50, 280, 50);
+        d.line(230, 70, 280, 70);
+
+        // L3: 210 disjoint glyph-sized strokes at varied angles/lengths (non-collinear, non-repeated)
+        // clustered into 1 stroked-text ROI (zero text -> stroked_text_suspected)
+        for (let row = 0; row < 3; row++) {
+            for (let col = 0; col < 70; col++) {
+                const i = row * 70 + col;
+                const cx = 20 + col * 1.1;
+                const cy = 20 + row * 4.5;
+                const half = 1.1 + (i % 7) * 0.2;
+                const ang = ((i * 37) % 180) * Math.PI / 180;
+                const dx = Math.cos(ang) * half;
+                const dy = Math.sin(ang) * half;
+                d.line(cx - dx, cy - dy, cx + dx, cy + dy);
+            }
+        }
+
+        d.save("handoff_src.dwg");
+        cad.render("handoff_src.dwg", "handoff_flat.pdf");
+
+        const imp = cad.importPdf("handoff_flat.pdf", "handoff_rec.dwg", { mode: "recover" });
+        const tasks = imp.ai_handoff ? imp.ai_handoff.tasks : [];
+        const renameTask = tasks.find(t => t.kind === "rename_block");
+        const singletonTask = tasks.find(t => t.kind === "blockify_singleton");
+        const clippedTask = tasks.find(t => t.kind === "complete_clipped_geometry");
+        const ocrTask = tasks.find(t => t.kind === "ocr_stroked_text");
+
+        // Crop-render one ROI PNG exactly as a VLM agent would
+        if (renameTask) {
+            cad.render("handoff_rec.dwg", "crop_block.png", {
+                bbox: renameTask.crop_bbox,
+                max_px: 600
+            });
+        }
+
+        // L4: pure scanned raster PDF triggers structured ai_handoff inside CoachError.detail
+        let rasterErr = null;
+        try {
+            cad.importPdf("scan_only.pdf", "scan_out.dwg");
+        } catch (e) {
+            rasterErr = { code: e.code, detail: e.detail };
+        }
+
+        // Execute one atomic EditTransaction closing L1a, L1b, L2, and L3 back into DWG
+        const doc = cad.open("handoff_rec.dwg");
+        const tx = doc.beginEdit();
+        if (renameTask) {
+            tx.renameBlock(renameTask.block_name, "Door900");
+        }
+        if (singletonTask) {
+            tx.blockify("NorthArrow", singletonTask.handles, {
+                base_point: singletonTask.centroid
+            });
+        }
+        if (ocrTask) {
+            tx.replaceStrokesWithText(
+                ocrTask.handles,
+                ocrTask.insert_at[0],
+                ocrTask.insert_at[1],
+                "客厅",
+                { height: ocrTask.estimated_height, layer: ocrTask.layer }
+            );
+        }
+        if (clippedTask) {
+            tx.line(280, 30, 300, 30);
+        }
+        const editRes = tx.commit("handoff_final.dwg");
+
+        const insFinal = cad.query("handoff_final.dwg", { type: "INSERT" });
+        const txtFinal = cad.query("handoff_final.dwg", { type: "TEXT" });
+        const lineFinal = cad.query("handoff_final.dwg", { type: "LINE" });
+        const rawLineFinal = cad.open("handoff_final.dwg").rawEntities({ type: "LINE" });
+
+        return {
+            needs_ai: imp.ai_handoff ? imp.ai_handoff.needs_ai : false,
+            summary: imp.ai_handoff ? imp.ai_handoff.summary : {},
+            has_rename: !!renameTask,
+            has_singleton: !!singletonTask,
+            has_clipped: !!clippedTask,
+            has_ocr: !!ocrTask,
+            ocr_stroke_count: ocrTask ? ocrTask.stroke_count : 0,
+            rasterErr,
+            edit_ok: editRes.ok,
+            readback_verified: editRes.readback_verified,
+            door_inserts: insFinal.instances.filter(x => x.block_name === "Door900").length,
+            arrow_inserts: insFinal.instances.filter(x => x.block_name === "NorthArrow").length,
+            texts: txtFinal.entities.map(t => t.text),
+            remaining_lines: lineFinal.entities.length,
+            raw_remaining_lines: rawLineFinal.length,
+        };
+        "#,
+    )["result"]
+        .clone();
+
+    assert_eq!(res["needs_ai"], true, "res={res}");
+    assert_eq!(res["has_rename"], true, "missing rename_block task: {res}");
+    assert_eq!(
+        res["has_singleton"], true,
+        "missing blockify_singleton task: {res}"
+    );
+    assert_eq!(
+        res["has_clipped"], true,
+        "missing complete_clipped_geometry task: {res}"
+    );
+    assert_eq!(res["has_ocr"], true, "missing ocr_stroked_text task: {res}");
+    assert!(
+        res["ocr_stroke_count"].as_u64().unwrap_or(0) >= 200,
+        "expected >=200 strokes in OCR ROI: {res}"
+    );
+    assert_eq!(
+        res["rasterErr"]["code"], "RASTER_ONLY_HANDOFF_TO_VLM",
+        "raster error mismatch: {res}"
+    );
+    assert_eq!(
+        res["rasterErr"]["detail"]["ai_handoff"]["tasks"][0]["kind"],
+        "trace_raster_underlay",
+        "missing raster ai_handoff task: {res}"
+    );
+
+    let crop_meta = fs::metadata(td.path().join("crop_block.png")).expect("crop_block.png exists");
+    assert!(crop_meta.len() > 200, "crop PNG too small: {}", crop_meta.len());
+
+    assert_eq!(res["edit_ok"], true, "edit failed: {res}");
+    assert_eq!(res["readback_verified"], true, "readback failed: {res}");
+    assert_eq!(res["door_inserts"], 3, "expected 3 Door900 inserts: {res}");
+    assert_eq!(
+        res["arrow_inserts"], 1,
+        "expected 1 NorthArrow insert: {res}"
+    );
+    assert_eq!(
+        res["texts"],
+        serde_json::json!(["客厅"]),
+        "expected replaced Unicode text '客厅': {res}"
+    );
+    // ModelSpace keeps only the 3 right-border lines + 1 AI-extended line (all 210 strokes removed
+    // and all 3 NorthArrow lines absorbed into the NorthArrow block definition).
+    assert_eq!(
+        res["raw_remaining_lines"], 4,
+        "expected 210 strokes + arrow lines removed/absorbed from ModelSpace, leaving 4 raw lines: {res}"
+    );
+    // Expanded query sees 4 ModelSpace lines + 3 Door900 lines + 3 NorthArrow lines = 10.
+    assert_eq!(
+        res["remaining_lines"], 10,
+        "expected 10 expanded lines (4 raw + 3 Door900 + 3 NorthArrow): {res}"
+    );
+}

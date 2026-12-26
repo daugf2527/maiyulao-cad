@@ -304,6 +304,9 @@ declare namespace cad {
     /** Default reject. Explicit detach freezes a supported hatch or singly driven
      * dimension. Requires one delete in a strict DWG edit. */
     delete(targets: TargetRef | TargetRef[], options?: { on_association: "reject" | "detach" }): this;
+    renameBlock(oldName: string, newName: string): this;
+    blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
+    replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
     set(target: TargetRef, patch: Opts): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
     commit(outPath: string, opts?: { allow_lossy?: boolean; dry_run?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): Result;

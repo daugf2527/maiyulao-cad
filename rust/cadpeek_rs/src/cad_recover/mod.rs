@@ -62,6 +62,9 @@ pub(crate) struct PdfRecoverReport {
     pub blocks_recovered: usize,
     pub inserts_recovered: usize,
     pub block_primitives_replaced: usize,
+    pub recovered_blocks: Vec<blockify::RecoveredBlockSummary>,
+    pub singleton_symbols: Vec<blockify::SingletonSymbolRoi>,
+    pub clipped_border_rois: Vec<ClippedBorderRoi>,
 }
 
 /// Run the three-stage structural CAD recovery pipeline in strict dependency order:
@@ -72,6 +75,7 @@ pub(crate) fn run_full_pdf_recovery(doc: &mut CadDocument) -> PdfRecoverReport {
     let dim_rep = dimensions::recover_exploded_dimensions(doc);
     let dash_rep = merge_collinear_dashed_lines(doc);
     let blk_rep = blockify::recover_repeated_blocks(doc);
+    let clipped_border_rois = detect_clipped_border_rois(doc);
     PdfRecoverReport {
         groups_merged: dash_rep.groups_merged,
         segments_removed: dash_rep.segments_removed,
@@ -83,14 +87,30 @@ pub(crate) fn run_full_pdf_recovery(doc: &mut CadDocument) -> PdfRecoverReport {
         blocks_recovered: blk_rep.blocks_recovered,
         inserts_recovered: blk_rep.inserts_recovered,
         block_primitives_replaced: blk_rep.primitives_replaced,
+        recovered_blocks: blk_rep.recovered_blocks,
+        singleton_symbols: blk_rep.singleton_symbols,
+        clipped_border_rois,
     }
+}
+
+/// Open geometry terminating flush on an outer sheet/clip boundary.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ClippedBorderRoi {
+    pub edge: String,
+    pub handles: Vec<String>,
+    pub bbox: [f64; 4],
+    pub crop_bbox: [f64; 4],
 }
 
 /// Clustered bounding box of suspected outlined/stroked text for VLM crop-and-OCR handoff.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct StrokedTextRoi {
     pub bbox: [f64; 4],
+    pub crop_bbox: [f64; 4],
     pub stroke_count: usize,
+    pub handles: Vec<String>,
+    pub estimated_height: f64,
+    pub layer: String,
 }
 
 #[derive(Clone)]
@@ -511,16 +531,153 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
     report
 }
 
-fn entity_glyph_stroke_bbox(e: &EntityType, min_len: f64, max_len: f64) -> Option<[f64; 4]> {
+struct OpenStrokeEnd {
+    handle: Handle,
+    p0: [f64; 2],
+    p1: [f64; 2],
+}
+
+fn collect_open_endpoints(doc: &CadDocument) -> (Vec<OpenStrokeEnd>, Option<[f64; 4]>) {
+    let mut ends = Vec::new();
+    let mut gx0 = f64::INFINITY;
+    let mut gy0 = f64::INFINITY;
+    let mut gx1 = f64::NEG_INFINITY;
+    let mut gy1 = f64::NEG_INFINITY;
+    let mut grow = |x: f64, y: f64| {
+        if x.is_finite() && y.is_finite() {
+            gx0 = gx0.min(x);
+            gy0 = gy0.min(y);
+            gx1 = gx1.max(x);
+            gy1 = gy1.max(y);
+        }
+    };
+    for e in doc.entities() {
+        match e {
+            EntityType::Line(l) => {
+                let (p0, p1) = ([l.start.x, l.start.y], [l.end.x, l.end.y]);
+                grow(p0[0], p0[1]);
+                grow(p1[0], p1[1]);
+                ends.push(OpenStrokeEnd {
+                    handle: l.common.handle,
+                    p0,
+                    p1,
+                });
+            }
+            EntityType::LwPolyline(p) if !p.is_closed && p.vertices.len() >= 2 => {
+                for v in &p.vertices {
+                    grow(v.location.x, v.location.y);
+                }
+                let first = p.vertices[0].location;
+                let last = p.vertices[p.vertices.len() - 1].location;
+                ends.push(OpenStrokeEnd {
+                    handle: p.common.handle,
+                    p0: [first.x, first.y],
+                    p1: [last.x, last.y],
+                });
+            }
+            EntityType::LwPolyline(p) => {
+                for v in &p.vertices {
+                    grow(v.location.x, v.location.y);
+                }
+            }
+            _ => {}
+        }
+    }
+    let sheet = (gx0 < gx1 && gy0 < gy1).then_some([gx0, gy0, gx1, gy1]);
+    (ends, sheet)
+}
+
+fn check_edge_clip(
+    edge: &'static str,
+    ends: &[OpenStrokeEnd],
+    sheet: [f64; 4],
+    eps: f64,
+    diag: f64,
+) -> Option<ClippedBorderRoi> {
+    let mut hits: Vec<String> = Vec::new();
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for s in ends {
+        let on_edge = match edge {
+            "left" => {
+                ((s.p0[0] - sheet[0]).abs() <= eps && s.p1[0] - sheet[0] > 4.0 * eps)
+                    || ((s.p1[0] - sheet[0]).abs() <= eps && s.p0[0] - sheet[0] > 4.0 * eps)
+            }
+            "right" => {
+                ((s.p0[0] - sheet[2]).abs() <= eps && sheet[2] - s.p1[0] > 4.0 * eps)
+                    || ((s.p1[0] - sheet[2]).abs() <= eps && sheet[2] - s.p0[0] > 4.0 * eps)
+            }
+            "bottom" => {
+                ((s.p0[1] - sheet[1]).abs() <= eps && s.p1[1] - sheet[1] > 4.0 * eps)
+                    || ((s.p1[1] - sheet[1]).abs() <= eps && s.p0[1] - sheet[1] > 4.0 * eps)
+            }
+            _ => {
+                ((s.p0[1] - sheet[3]).abs() <= eps && sheet[3] - s.p1[1] > 4.0 * eps)
+                    || ((s.p1[1] - sheet[3]).abs() <= eps && sheet[3] - s.p0[1] > 4.0 * eps)
+            }
+        };
+        if on_edge {
+            hits.push(format!("{:X}", s.handle.value()));
+            for p in [s.p0, s.p1] {
+                b[0] = b[0].min(p[0]);
+                b[1] = b[1].min(p[1]);
+                b[2] = b[2].max(p[0]);
+                b[3] = b[3].max(p[1]);
+            }
+        }
+    }
+    if hits.len() < 3 {
+        return None;
+    }
+    hits.sort();
+    hits.dedup();
+    if hits.len() < 3 {
+        return None;
+    }
+    let pad = 0.04 * diag;
+    Some(ClippedBorderRoi {
+        edge: edge.to_owned(),
+        handles: hits,
+        bbox: b,
+        crop_bbox: [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad],
+    })
+}
+
+/// Detect groups of >=3 open lines/polylines terminating flush against an outer sheet border.
+pub(crate) fn detect_clipped_border_rois(doc: &CadDocument) -> Vec<ClippedBorderRoi> {
+    let (ends, Some(sheet)) = collect_open_endpoints(doc) else {
+        return Vec::new();
+    };
+    let diag = (sheet[2] - sheet[0]).hypot(sheet[3] - sheet[1]);
+    if !diag.is_finite() || diag <= 1e-3 {
+        return Vec::new();
+    }
+    let eps = (1.2e-3 * diag).max(1e-3);
+    ["left", "right", "bottom", "top"]
+        .into_iter()
+        .filter_map(|edge| check_edge_clip(edge, &ends, sheet, eps, diag))
+        .collect()
+}
+
+struct GlyphStroke {
+    handle: Handle,
+    layer: String,
+    bbox: [f64; 4],
+}
+
+fn entity_glyph_stroke(e: &EntityType, min_len: f64, max_len: f64) -> Option<GlyphStroke> {
     match e {
         EntityType::Line(l) => {
             let len = (l.end.x - l.start.x).hypot(l.end.y - l.start.y);
-            (min_len..=max_len).contains(&len).then_some([
-                l.start.x.min(l.end.x),
-                l.start.y.min(l.end.y),
-                l.start.x.max(l.end.x),
-                l.start.y.max(l.end.y),
-            ])
+            (min_len..=max_len).contains(&len).then(|| GlyphStroke {
+                handle: l.common.handle,
+                layer: l.common.layer.clone(),
+                bbox: [
+                    l.start.x.min(l.end.x),
+                    l.start.y.min(l.end.y),
+                    l.start.x.max(l.end.x),
+                    l.start.y.max(l.end.y),
+                ],
+            })
         }
         EntityType::LwPolyline(p) if p.vertices.len() >= 2 => {
             let mut min_x = f64::INFINITY;
@@ -534,7 +691,11 @@ fn entity_glyph_stroke_bbox(e: &EntityType, min_len: f64, max_len: f64) -> Optio
                 max_y = max_y.max(v.location.y);
             }
             let span = (max_x - min_x).max(max_y - min_y);
-            (span >= min_len && span <= max_len).then_some([min_x, min_y, max_x, max_y])
+            (span >= min_len && span <= max_len).then(|| GlyphStroke {
+                handle: p.common.handle,
+                layer: p.common.layer.clone(),
+                bbox: [min_x, min_y, max_x, max_y],
+            })
         }
         _ => None,
     }
@@ -552,23 +713,24 @@ pub(crate) fn cluster_stroked_text_rois(
     };
     let min_len = GLYPH_STROKE_MIN_PAPER_MM * s;
     let max_len = GLYPH_STROKE_MAX_PAPER_MM * s;
-    let bboxes: Vec<[f64; 4]> = doc
+    let strokes: Vec<GlyphStroke> = doc
         .entities()
-        .filter_map(|e| entity_glyph_stroke_bbox(e, min_len, max_len))
+        .filter_map(|e| entity_glyph_stroke(e, min_len, max_len))
         .collect();
-    if bboxes.len() < MIN_ROI_STROKES {
+    if strokes.len() < MIN_ROI_STROKES {
         return Vec::new();
     }
-    let mut spans: Vec<f64> = bboxes
+    let mut spans: Vec<f64> = strokes
         .iter()
-        .map(|b| (b[2] - b[0]).max(b[3] - b[1]))
+        .map(|st| (st.bbox[2] - st.bbox[0]).max(st.bbox[3] - st.bbox[1]))
         .collect();
     let gap = (median_sorted(&mut spans) * 0.8).max(0.5 * s);
 
-    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = bboxes
+    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = strokes
         .iter()
         .enumerate()
-        .map(|(i, b)| {
+        .map(|(i, st)| {
+            let b = st.bbox;
             GeomWithData::new(
                 Rectangle::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]),
                 i,
@@ -576,8 +738,9 @@ pub(crate) fn cluster_stroked_text_rois(
         })
         .collect();
     let tree = RTree::bulk_load(items);
-    let mut uf = UnionFind::new(bboxes.len());
-    for (i, b) in bboxes.iter().enumerate() {
+    let mut uf = UnionFind::new(strokes.len());
+    for (i, st) in strokes.iter().enumerate() {
+        let b = st.bbox;
         let env = AABB::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]);
         for other in tree.locate_in_envelope_intersecting(env) {
             if other.data > i {
@@ -586,21 +749,42 @@ pub(crate) fn cluster_stroked_text_rois(
         }
     }
 
-    let mut groups: HashMap<usize, ([f64; 4], usize)> = HashMap::new();
-    for (i, b) in bboxes.iter().enumerate() {
+    let mut groups: HashMap<usize, ([f64; 4], Vec<String>, BTreeMap<&str, usize>)> = HashMap::new();
+    for (i, st) in strokes.iter().enumerate() {
         let root = uf.find(i);
-        let entry = groups.entry(root).or_insert((*b, 0));
+        let b = st.bbox;
+        let entry = groups
+            .entry(root)
+            .or_insert((b, Vec::new(), BTreeMap::new()));
         entry.0[0] = entry.0[0].min(b[0]);
         entry.0[1] = entry.0[1].min(b[1]);
         entry.0[2] = entry.0[2].max(b[2]);
         entry.0[3] = entry.0[3].max(b[3]);
-        entry.1 += 1;
+        entry.1.push(format!("{:X}", st.handle.value()));
+        *entry.2.entry(st.layer.as_str()).or_insert(0) += 1;
     }
 
     let mut rois: Vec<StrokedTextRoi> = groups
         .into_values()
-        .filter(|(_, count)| *count >= MIN_ROI_STROKES)
-        .map(|(bbox, stroke_count)| StrokedTextRoi { bbox, stroke_count })
+        .filter(|(_, handles, _)| handles.len() >= MIN_ROI_STROKES)
+        .map(|(bbox, mut handles, layer_counts)| {
+            handles.sort();
+            let layer = layer_counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(k, _)| k.to_owned())
+                .unwrap_or_else(|| "0".to_owned());
+            let estimated_height = (bbox[3] - bbox[1]).max(1e-3);
+            let pad = (0.6 * estimated_height).max(1.0 * s);
+            StrokedTextRoi {
+                bbox,
+                crop_bbox: [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad],
+                stroke_count: handles.len(),
+                handles,
+                estimated_height,
+                layer,
+            }
+        })
         .collect();
     rois.sort_by(|a, b| b.stroke_count.cmp(&a.stroke_count));
     rois.truncate(MAX_STROKED_TEXT_ROIS);
@@ -679,5 +863,10 @@ mod tests {
         let rois = cluster_stroked_text_rois(&doc, 1.0);
         assert_eq!(rois.len(), 1);
         assert_eq!(rois[0].stroke_count, 20);
+        assert_eq!(rois[0].handles.len(), 20);
+        assert!((rois[0].estimated_height - 4.0).abs() < 1e-6);
+        assert_eq!(rois[0].layer, "0");
+        assert!(rois[0].crop_bbox[0] < rois[0].bbox[0]);
+        assert!(rois[0].crop_bbox[2] > rois[0].bbox[2]);
     }
 }

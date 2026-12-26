@@ -2,6 +2,7 @@
 mod associative;
 mod attributes;
 mod batch;
+mod block_ops;
 mod closed_world;
 mod curves;
 mod dependencies;

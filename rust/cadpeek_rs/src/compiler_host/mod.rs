@@ -10,6 +10,7 @@ mod geometry_audit;
 mod geometry_ops;
 mod label_layout;
 mod log_guard;
+mod pdf_ai_handoff;
 mod pdf_import;
 mod render_call;
 mod sketch_dm;
