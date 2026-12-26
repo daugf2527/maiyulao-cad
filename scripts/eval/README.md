@@ -8,6 +8,7 @@ They are **not** part of the shipped `maiyulao-cad` release binary or Python whe
 | Script | Role | Used By |
 |---|---|---|
 | `ci_gate.py` | End-to-end refactor & regression gate runner | `.github/workflows/ci.yml` (`Python Eval & Refactor`) |
+| [cad_regression.py](cad_regression.md) | Model-space trace reconciliation, paired PDF reproducers and DWG reduction | Offline batches and public pytest fixtures |
 | `takeoff_baseline.py` | Quantity takeoff benchmark harness (scale, area, symbols, PDF) | Takeoff roadmap & PR verification |
 | `make_takeoff_fixtures.py` | Synthetic zero-private-data takeoff fixture generator | `takeoff_baseline.py` |
 | `agent_task_eval.py` | Multi-step AI agent CAD task evaluation harness | Offline agent evals |

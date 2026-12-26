@@ -34,27 +34,38 @@ CURVES = {"LINE", "ARC", "CIRCLE", "ELLIPSE", "LWPOLYLINE", "POLYLINE", "SPLINE"
 PAGE_SIZE = 5000
 
 
-def cli(binary, *args):
+class CliFailure(ValueError):
+    def __init__(self, verb, reply):
+        self.verb = verb
+        self.code = reply.get("error_code", "CLI_ERROR")
+        super().__init__(f"{self.code}: {reply.get('message', str(reply))[:1000]}")
+
+
+def cli(binary, *args, env=None):
     proc = subprocess.run(
         [binary, *args, "--json"],
         capture_output=True,
         text=True,
         timeout=300,
         check=False,
+        env=env,
     )
-    if proc.returncode:
-        raise ValueError((proc.stdout + proc.stderr)[-2000:])
-    reply = json.loads(proc.stdout)
+    try:
+        reply = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError((proc.stdout + proc.stderr)[-2000:]) from exc
     bare_index = (
         args[0] == "query" and "--origin-index" in args and "instances" in reply
     )
-    if not reply.get("ok", bare_index):
-        raise ValueError(str(reply)[:1000])
+    if proc.returncode or not reply.get("ok", bare_index):
+        raise CliFailure(args[0], reply)
     return reply.get("result", reply)
 
 
-def evaluate(binary, folder, expression):
-    return cli(binary, "eval", "--workspace", folder, "--code", "return " + expression)
+def evaluate(binary, folder, expression, *, env=None):
+    return cli(
+        binary, "eval", "--workspace", folder, "--code", "return " + expression, env=env
+    )
 
 
 def raw_entities(binary, source):
@@ -446,7 +457,7 @@ def binding_counts(rows):
     return counts
 
 
-def run(args):
+def analyze(args, *, env=None):
     binary = args.binary
     source = args.source.resolve(strict=True)
     if bool(args.pdf) != bool(args.copy):
@@ -467,13 +478,18 @@ def run(args):
         pdf, copy = args.pdf.resolve(strict=True), args.copy.resolve(strict=True)
     else:
         pdf, copy = out / "model.pdf", out / "copy.dwg"
-        render = cli(binary, "render", source, "--layout", "Model", "-o", pdf)
+        render = cli(binary, "render", source, "--layout", "Model", "-o", pdf, env=env)
         scale = render["pages"][0].get("model_mm_per_paper_mm")
         options = {"useSourceIdentity": True, "scale": scale or "paper"}
         imported = evaluate(
-            binary, out, f'cad.importPdf("model.pdf","copy.dwg",{json.dumps(options)})'
+            binary,
+            out,
+            f'cad.importPdf("model.pdf","copy.dwg",{json.dumps(options)})',
+            env=env,
         )
-        if not imported["use_source_identity"] or imported["truncated_entities"]:
+        if imported["truncated_entities"]:
+            raise TruncatedImport("Truncated PDF import")
+        if not imported["use_source_identity"]:
             raise ValueError("Incomplete identity import")
     marks, untagged = read_marks(pdf)
     dst_meta, dest = query(binary, copy)
@@ -563,11 +579,24 @@ def run(args):
         "unassigned_outputs": unassigned,
         "entities": rows,
     }
-    report = out / "audit.json"
+    return data
+
+
+class TruncatedImport(ValueError):
+    """The importer exhausted its entity budget before finishing the page."""
+
+
+def run(args):
+    data = analyze(args)
+    report = args.out.resolve() / "audit.json"
     report.write_text(
         json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8"
     )
-    print(json.dumps({"report": str(report), "summary": counts}, ensure_ascii=False))
+    print(
+        json.dumps(
+            {"report": str(report), "summary": data["summary"]}, ensure_ascii=False
+        )
+    )
 
 
 def main():
