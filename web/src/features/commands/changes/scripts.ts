@@ -118,7 +118,8 @@ function* array(context: Context, settings: Settings): Asking<Ending | null> {
   }
   if (cols === 1) return grid(0, dy)
   const gap = yield* askGap({ prompt: 'columnGap', ...offering(roomy(width)), shows: grid(roomy(width), dy).edit })
-  return typeof gap === 'number' ? grid(gap, dy) : grid(gap[0] || roomy(width), gap[1] || dy)
+  // The row spacing is already answered.
+  return grid(typeof gap === 'number' ? gap : gap[0] || roomy(width), dy)
 }
 /** As in AutoCAD, two points can show the size of one cell, which is both distances at once. */
 function* askGap(question: Question): Asking<number | Vec> {
