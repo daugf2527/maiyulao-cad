@@ -39,6 +39,7 @@ impl Batch {
             let before = working.clone();
             let mut step = Self::with_limits(self.max_entities, self.budget);
             step.aliases = std::mem::take(&mut self.aliases);
+            step.targets = std::mem::take(&mut self.targets);
             step.run_at(working, vec![op], true, i)?;
             associative::reconcile_and_propagate(&before, working, &mut step, strict_dwg)?;
             self.absorb_linked(step)?;
@@ -69,6 +70,7 @@ impl Batch {
             .map_err(CadError::invalid_args)?;
         self.created.extend(step.created);
         self.aliases = step.aliases;
+        self.targets = step.targets;
         self.budget = step.budget;
         self.modified.extend(step.modified);
         self.deleted.extend(step.deleted);

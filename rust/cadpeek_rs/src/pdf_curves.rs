@@ -449,50 +449,11 @@ pub(crate) fn bez_to_biarc_polyline(
     Some(FittedCurve::BulgePolyline { pts, bulges, closed })
 }
 
-fn point_in_polygon(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = (poly[i][0], poly[i][1]);
-        let (xj, yj) = (poly[j][0], poly[j][1]);
-        let crosses = (yi > pt[1]) != (yj > pt[1]);
-        if crosses && pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
-fn polygon_abs_area(poly: &[[f64; 2]]) -> f64 {
-    let mut sum = 0.0_f64;
-    for i in 0..poly.len() {
-        let a = poly[i];
-        let b = poly[(i + 1) % poly.len()];
-        sum += a[0] * b[1] - b[0] * a[1];
-    }
-    (0.5 * sum).abs()
-}
-
-/// Classify compound fill loops into outer (`true`, `External`) vs hole (`false`, `Default`)
-/// via even-odd nesting parity over enclosing strictly larger loops.
+/// Convert the same nesting used for CAD hatch metadata to DWG external flags.
 pub(crate) fn classify_loop_external_flags(loops: &[Vec<[f64; 2]>]) -> Vec<bool> {
-    let areas: Vec<f64> = loops.iter().map(|l| polygon_abs_area(l)).collect();
-    (0..loops.len())
-        .map(|i| {
-            let sample = loops[i][0];
-            let mut depth = 0usize;
-            for j in 0..loops.len() {
-                if i != j && areas[j] > areas[i] + 1e-6 && point_in_polygon(sample, &loops[j]) {
-                    depth += 1;
-                }
-            }
-            depth % 2 == 0
-        })
+    cad_kernel::entity_geom::hatch::loop_nesting(loops)
+        .into_iter()
+        .map(|entry| entry.is_some_and(|ring| ring.is_external()))
         .collect()
 }
 
@@ -558,6 +519,13 @@ mod tests {
             }
             other => panic!("expected bulge polyline, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn compound_fill_flags_preserve_tiny_holes_and_empty_positions() {
+        let outer = vec![[0., 0.], [0.0008, 0.], [0.0008, 0.0008], [0., 0.0008]];
+        let hole = vec![[0.0001, 0.0001], [0.0006, 0.0001], [0.0006, 0.0006]];
+        assert_eq!(classify_loop_external_flags(&[hole, vec![], outer]), [false, false, true]);
     }
 
     #[test]

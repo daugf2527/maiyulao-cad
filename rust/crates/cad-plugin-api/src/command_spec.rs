@@ -779,7 +779,7 @@ const INSPECT_ARGS: &[ArgSpec] = &[
 
 const ARG_SOURCE: ArgSpec = flg(
     "source", "--source", None, ArgType::String, false, None, &[],
-    "Use a source_ref from query with the same layout. Hex handles discover native instances. Paper queries also return viewport paths. Resolve one to read model_entity. Measure reports native XY/3D lengths or the projected paper path only. Render isolates the path in PNG.",
+    "Use a live 32-digit lineage ID for a unique host entity, or a source_ref from query with the same layout. Hex handles discover native instances. Paper queries also return viewport paths. Resolve one to read model_entity. Measure reports native XY/3D lengths or the projected paper path only. Render isolates the path in PNG.",
 );
 
 const QUERY_ARGS: &[ArgSpec] = &[
@@ -964,7 +964,7 @@ macro_rules! linetypes_schema {
 macro_rules! operations_schema {
     () => { r#"{"type":"array","minItems":1,"maxItems":500000,"items":{
         "type":"object","required":["op"],
-        "description":"Ordered XY commands on Model or a sheet. One operation uses objects of one layout. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to; set expected_old guards the values it replaces. add and set also accept start/end for from/to and text for value. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
+        "description":"Ordered XY commands on Model or a sheet. One operation uses objects of one layout. For edits use lineage_id or handle_hex, and lineage_ids or handles for groups. Use ref for an earlier id in this transaction. add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to; set expected_old guards the values it replaces. add and set also accept start/end for from/to and text for value. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
         "properties":{
             "op":{"enum":["add","set","offset","trim","extend","join","break","fillet","chamfer","mirror","array","bind_parameter","set_parameter","move_insert","move","copy","rotate","scale","delete","draw_order"]},
             "targets":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["of","field"],"properties":{"of":{"type":"string"},"field":{"enum":["from","to","translate","radius","attribute"]},"direction":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tag":{"type":"string"}}},"description":"Explicit dependents of a linear dimension. LINE fields require direction per unit change; attribute requires tag. Radius or attribute must equal the driving value."},
@@ -977,6 +977,8 @@ macro_rules! operations_schema {
             "distance2":{"type":"number","exclusiveMinimum":0,"description":"Second chamfer setback; defaults to distance."},
             "picks":{"type":"array","minItems":2,"maxItems":2,"description":"One point on each retained side of crossing lines."},
             "id":{"type":"string"},"ref":{"type":"string"},"handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
+            "lineage_id":{"type":"string","pattern":"^[a-fA-F0-9]{32}$","description":"Live top-level object in the input snapshot. Edits only."},
+            "lineage_ids":{"type":"array","minItems":1,"items":{"type":"string","pattern":"^[a-fA-F0-9]{32}$"}},
             "type":{"type":"string"},"etype":{"type":"string"},"block":{"type":"string"},
             "layout":{"type":"string","description":"add in an edit only: name of an existing sheet for the new object. Default Model. Other operations stay on the layout of their source."},
             "layer":{"type":"string"},"color":{"type":["integer","string"],"description":"1..255, ByLayer or ByBlock"},"linetype":{"type":"string"},
@@ -990,8 +992,8 @@ macro_rules! operations_schema {
         "oneOf":[
             {"properties":{"op":{"const":"add"}},"required":["type"]},
             {"properties":{"op":{"const":"draw_order"},"handles":{"minItems":1},"refs":{"minItems":1},"to":{"enum":["back","front"]},"below":{"type":"array","minItems":1,"items":{"type":"string"},"description":"draw_order: place the objects just behind the lowest of these."}},
-             "allOf":[{"oneOf":[{"required":["handles"]},{"required":["refs"]}]},{"oneOf":[{"required":["to"]},{"required":["below"]}]}]},
-            {"properties":{"op":{"enum":["join","mirror","fillet","chamfer"]}},"oneOf":[{"required":["handles"]},{"required":["refs"]}],
+             "allOf":[{"oneOf":[{"required":["handles"]},{"required":["refs"]},{"required":["lineage_ids"]}]},{"oneOf":[{"required":["to"]},{"required":["below"]}]}]},
+            {"properties":{"op":{"enum":["join","mirror","fillet","chamfer"]}},"oneOf":[{"required":["handles"]},{"required":["refs"]},{"required":["lineage_ids"]}],
              "anyOf":[
                 {"properties":{"op":{"const":"join"}}},
                 {"properties":{"op":{"const":"mirror"},"axis":{"type":"array","minItems":2,"maxItems":2,"description":"Two distinct XY points."}},"required":["axis"]},
@@ -999,7 +1001,7 @@ macro_rules! operations_schema {
                 {"properties":{"op":{"const":"chamfer"}},"required":["distance"]}
              ]},
             {"properties":{"op":{"enum":["move_insert","move","copy","rotate","scale","delete","offset","set","trim","extend","array","break","bind_parameter","set_parameter"]}},
-             "oneOf":[{"required":["ref"]},{"required":["handle_hex"]}],
+             "oneOf":[{"required":["ref"]},{"required":["handle_hex"]},{"required":["lineage_id"]}],
              "anyOf":[
                 {"properties":{"op":{"const":"move_insert"}},"required":["block","delta"]},
                 {"properties":{"op":{"enum":["move","copy"]}},"required":["etype","delta"]},
@@ -1330,7 +1332,7 @@ API CONTRACT (`globalThis.cad`):
   - `doc.snapshotVersion()` -> string
   - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, text?, height?, rotation?, block_name?, scale?, measurement?`)
   - `doc.rawEntities({ type?, layer?, block?, include_hidden?, offset?, limit?, lineage? })` -> unexploded top-level space entities (counts each INSERT as 1)
-  - With lineage:true each row includes a stable ID and direct parents. doc.lineage({id}) or doc.lineage({handle}) returns the birth operation, parents, children and retirement. Use id for retired entities. Unknown IDs return null.
+  - With lineage:true each row includes a stable ID and direct parents. doc.lineage({id}) or doc.lineage({handle}) returns the birth operation, parents, children and retirement. Use id for retired entities. Unknown IDs return null. Pass a live lineage.id to beginEdit().move(id, dx, dy) or as source for query, measure or render.
   - `doc.texts({ layer?, regex?, include_hidden? })` -> `{ handle, type, layer, layer_hidden, layer_frozen, text, x, y, height, rotation, bbox }[]`
   - `doc.dimensions({ layer?, include_hidden? })` -> `{ handle, type, layer, display_text, numeric_text, actual_measurement, is_overridden, mismatch_delta, bbox }[]`
   - `doc.inserts({ block?, layer?, include_hidden? })` -> `{ handle, block, layer, x, y, scale, rotation, bbox, attrs }[]`

@@ -1,6 +1,6 @@
 //! Direct parent and child queries include retired nodes. Unknown IDs never
 //! fall back to matching geometry, and lookups do not modify the drawing.
-use super::{prefix, scoped, CadDocument, CadError, FileVersion, Handle, Index};
+use super::{CadDocument, CadError, Handle, Index};
 use serde_json::{json, Value};
 
 fn hex(id: u128) -> String {
@@ -8,10 +8,6 @@ fn hex(id: u128) -> String {
 }
 
 impl Index {
-    pub(crate) fn for_read(doc: &CadDocument, version: FileVersion) -> Result<Self, CadError> {
-        Ok(Self::persisted(doc)?.unwrap_or_else(|| Self::from_version(version)))
-    }
-
     pub(crate) fn summary(&self, h: Handle) -> Value {
         let id = self.id(h);
         self.info(id, h)
@@ -51,27 +47,11 @@ impl Index {
             let arg = args
                 .get("id")
                 .and_then(Value::as_str)
-                .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                 .ok_or_else(|| CadError::invalid_args("lineage requires a 32-digit hex id"))?;
-            let id = u128::from_str_radix(arg, 16)
-                .map_err(|_| CadError::invalid_args("invalid lineage id"))?;
-            let h = self
-                .nodes
-                .get(&id)
-                .map(|n| Handle::new(n.handle))
-                .or_else(|| {
-                    // The namespace mapping is its own inverse on nonzero IDs.
-                    // A retired handle must never resolve to an implicit root.
-                    let value = u64::try_from(scoped(prefix(self.root, 0), id)).ok()?;
-                    let h = Handle::new(value);
-                    (id != 0
-                        && !h.is_null()
-                        && !self.current.contains_key(&value)
-                        && doc.get_entity(h).is_some())
-                    .then_some(h)
-                });
-            let Some(h) = h else { return Ok(Value::Null) };
-            (id, h)
+            let Some(row) = self.resolve(doc, arg)? else {
+                return Ok(Value::Null);
+            };
+            row
         };
         let mut children = self
             .nodes

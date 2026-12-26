@@ -1500,17 +1500,9 @@ fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, C
 }
 
 fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value, CadError> {
-    for name in ["bbox","norm","layer","layers","types","type","entity_type","entity_types",
-        "instances","include_blocks","include_properties","loops","rooms","line_faces","mixed_faces","block","block_name","text","pattern",
-        "like_bbox","sample_bbox","include_points","with_axes","tiles","preview","split_frames",
-        "export_cad_dir","ctb","grid","labels_json","scale","unit","csv_dir"] {
-        if args.get(name).is_some_and(|v| !v.is_null() && v != false) {
-            return Err(CadError::invalid_args(format!("source conflicts with {name}")));
-        }
-    }
-    crate::scene_ir::source::run(req_str(args,"file")?, opt_str(args,"layout").unwrap_or("auto"),
-        !opt_bool(args,"no_rotate",false), req_str(args,"source")?,action)
-        .map_err(CadError::from)
+    let file = req_str(args, "file")?;
+    let opts = args.as_object().ok_or_else(|| CadError::invalid_args("expected source options"))?;
+    crate::scene_ir::source::from_options(file, opts, action)
 }
 
 #[cfg(feature = "agent-compiler")]
