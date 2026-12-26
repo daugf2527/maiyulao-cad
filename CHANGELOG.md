@@ -10,6 +10,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - **Text of a new MULTILEADER beside its leader lines (`#672`)**: `add` stored a centered text corner, so AutoCAD drew the leader line through the text. It now stores the left corner, or the right corner with the text to the left of `at`, when every tip is clearly to the right of `at`. The picture and the bounds of a MULTILEADER now follow its stored corner, and in a block its text turns with the block, as MTEXT does. `audit` no longer uses the text of a MULTILEADER as the label of another leader.
 - **Join LINEs into One LINE (`#610`)**: `join` in `annotate --edit` and `cad.edit` accepts `"result": "line"`. LINEs that lie end to end on one straight line become the first LINE, which keeps its handle, and the others are removed. Without `result` a join still gives an LWPOLYLINE.
 - **Typed Carets in MTEXT (`#696`)**: `^J`, `^I` and `^M` stored in the text of an MTEXT were read as a line break, a tab and nothing. They are plain text now in `query`, `inspect` and the picture, as in AutoCAD. A line break or tab that a DXF file writes as `^J` or `^I` still counts.
+- **Space before a Formatting Code in SVG (`#699`)**: An SVG viewer dropped the space of an MTEXT before or after a formatting code and stretched the word beside it. The space stays now.
 
 ## [12.5.0] - 2026-12-26
 
