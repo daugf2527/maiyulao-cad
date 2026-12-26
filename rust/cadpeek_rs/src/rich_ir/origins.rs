@@ -127,7 +127,15 @@ impl OriginPath {
     }
 
     pub(super) fn instance(parent: u128, handle: u64) -> u128 {
-        digest(&[&parent.to_le_bytes(), b"ENTITY", &handle.to_le_bytes()])
+        // Keep the shared placement prefix compressible. XOR is one-to-one
+        // within a placement. Zero is reserved, and the parent's own value
+        // cannot occur because a source handle is always nonzero.
+        let id = parent ^ u128::from(handle);
+        if id == 0 {
+            parent
+        } else {
+            id
+        }
     }
 }
 
@@ -150,6 +158,13 @@ mod tests {
         let handle = br.handle;
         doc.block_records.add(br).unwrap();
         handle
+    }
+
+    #[test]
+    fn pdf_origin_reserves_zero_and_keeps_sibling_handles_distinct() {
+        let values = [1, 2, 3, u64::MAX].map(|handle| OriginPath::instance(2, handle));
+        assert!(!values.contains(&0));
+        assert_eq!(std::collections::HashSet::from(values).len(), values.len());
     }
 
     #[test]

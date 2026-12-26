@@ -102,10 +102,10 @@ impl LengthPolicy {
         }
         let reason = match ent.source_class().unwrap_or(native) {
             Class::Excluded | Class::Hatch => return excluded(ExcludedType),
-            Class::Projected | Class::Region => Projected,
+            Class::Projected | Class::Region | Class::MeshExtent => Projected,
             Class::Multiline => Multiline,
             Class::Linear => Linear,
-            Class::OtherGeometry => OtherGeometry,
+            Class::OtherGeometry | Class::DisplayExtent => OtherGeometry,
         };
         let length = self.bounds.map_or(ent.length, |bb| length_in_rect(ent, bb));
         if !(0.0..=crate::MAX_SAFE_COORD * 4.0).contains(&length) {

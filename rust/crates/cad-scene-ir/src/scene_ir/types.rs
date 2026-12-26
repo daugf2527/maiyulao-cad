@@ -200,7 +200,7 @@ pub struct SceneEntity {
 
 impl SceneEntity {
     pub(super) fn source_class(&self) -> Option<cad_kernel::quantity::Class> {
-        self.pdf_origin.as_ref().map(|o| cad_kernel::quantity::classify(o.kind))
+        self.pdf_origin.as_ref().map(|o| cad_kernel::quantity::classify(o.kind).painted())
     }
 
     pub(super) fn area_candidate(&self) -> bool {

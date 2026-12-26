@@ -256,12 +256,12 @@ impl PdfViewport {
     }
 }
 
-/// Quantized Form XObject cache key for repeated vector symbols (`Circle` & `PointMarker`)
+/// Form XObject cache key for repeated vector symbols (`Circle` & `PointMarker`)
 /// emitted via `krilla::Graphic` so identical symbols are serialized ONCE in the PDF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PdfGraphicKey {
-    /// Solid circle centered at origin: `(radius_hundredths_pt, rgb, lw_hundredths_pt, alpha_u8)`
-    SolidCircle(u32, (u8, u8, u8), u16, u8),
+    /// Solid circle centered at origin: `(radius_f32_bits, rgb, lw_f32_bits, alpha_u8)`
+    SolidCircle(u32, (u8, u8, u8), u32, u8),
     /// Point crosshair marker centered at origin: `(rgb, alpha_u8)`
     PointCross((u8, u8, u8), u8),
 }
@@ -369,7 +369,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     ..
                 } => {
                     let r_pt = radius.abs() * vp.scale;
-                    if r_pt >= 0.12 {
+                    if r_pt.is_finite() && r_pt > 0.0 {
                         let (rgb_col, w) = pen.unwrap_or_else(|| {
                             (
                                 lut.resolve_resolved(style.color),
@@ -397,9 +397,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             && cy_f64 + r_pt <= cr[3]
                         {
                             let key = PdfGraphicKey::SolidCircle(
-                                (r_pt * 100.0).round().clamp(1.0, u32::MAX as f64) as u32,
+                                (r_pt as f32).to_bits(),
                                 rgb_col,
-                                (w * 100.0).round().clamp(1.0, u16::MAX as f32) as u16,
+                                w.to_bits(),
                                 alpha_u8,
                             );
                             *graphic_freq.entry(key).or_insert(0) += 1;
@@ -459,9 +459,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     ) {
         const MIN_FORM_XOBJECT_REUSE: usize = 3;
         let key = PdfGraphicKey::SolidCircle(
-            (r_pt * 100.0).round().clamp(1.0, u32::MAX as f64) as u32,
+            (r_pt as f32).to_bits(),
             rgb_col,
-            (w * 100.0).round().clamp(1.0, u16::MAX as f32) as u16,
+            w.to_bits(),
             (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8,
         );
         // Mitigate krilla #496: never allocate a 300KB ZlibEncoder Form XObject stream
@@ -1054,7 +1054,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 } => {
                     let r = radius.abs();
                     let r_pt = r * self.vp.scale;
-                    if r_pt >= 0.12 {
+                    if r_pt.is_finite() && r_pt > 0.0 {
                         let w = stroke(*width_mul);
                         let dash = self.resolve_dash(style, *force_solid, None, w, TAU * r_pt);
                         let (cx_f64, cy_f64) = self.vp.world_to_pt_f64(center[0], center[1]);
@@ -2489,6 +2489,33 @@ mod tests {
         let decimals = |v: &f32| v.to_string().split_once('.').map_or(0, |(_, d)| d.len());
         assert!(strokes[..2].iter().flatten().flatten().all(|v| decimals(v) <= 3), "{strokes:?}");
         assert_ne!(strokes[2][0], strokes[2][1], "the tiny line has no length left");
+    }
+
+    #[test]
+    fn pdf_origin_preserves_distinct_subpixel_circle_radii() {
+        use acadrust::entities::Circle;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("micro.dxf");
+        let dst = dir.path().join("micro.pdf");
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10000., 10000., 0.))).unwrap();
+        for x in [1000., 2000., 3000.] {
+            for (y, radius) in [(1000., 0.5), (2000., 0.51)] {
+                let c = Circle::from_center_radius(acadrust::Vector3::new(x, y, 0.), radius);
+                doc.add_entity(EntityType::Circle(c)).unwrap();
+            }
+        }
+        DxfWriter::new(&doc).write_to_file(&src).unwrap();
+        export_pdf_impl(src.to_str().unwrap(), dst.to_str().unwrap(),
+            "Model", false, "light", None, None, None, false).unwrap();
+        let parsed = lopdf::Document::load(&dst).unwrap();
+        let content = parsed.get_and_decode_page_content(parsed.get_pages()[&1]).unwrap();
+        let mut forms = std::collections::HashMap::new();
+        for op in content.operations.iter().filter(|op| op.operator == "Do") {
+            *forms.entry(op.operands[0].as_name().unwrap()).or_insert(0) += 1;
+        }
+        assert_eq!(forms.len(), 2);
+        assert!(forms.values().all(|&count| count == 3));
     }
 
     #[test]

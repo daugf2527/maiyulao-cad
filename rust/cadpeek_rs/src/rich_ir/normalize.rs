@@ -3598,7 +3598,7 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Circle(ci) => {
                 let r = ci.radius.abs();
                 let r_px = r * px_scale;
-                if self.subpixel_cull && r_px < 0.25 {
+                if self.pdf.is_none() && self.subpixel_cull && r_px < 0.25 {
                     return self.skip_entity(e, "subpixel");
                 }
                 let Some(ex) = crate::entity_geom::conic::extract_circle(ci, &world) else {
