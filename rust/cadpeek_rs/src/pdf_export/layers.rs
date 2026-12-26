@@ -207,10 +207,10 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[Run], groups: &[Object
     drop(data);
     if !placements.is_empty() {
         crate::pdf_origin::write_placements(
-            pdf.get_dictionary_mut(page)?, &output, placements,
+            pdf, page, &output, placements,
             runs.iter().enumerate().filter(|(i, _)| !empty.contains(i))
                 .filter_map(|(_, r)| r.origin.map(|o| o.instance)),
-        );
+        )?;
     }
     let mut stream = Stream::new(Dictionary::new(), output);
     stream.compress()?;
