@@ -227,11 +227,19 @@ impl PdfViewport {
         // Page Y grows down. A reflected insertion reverses the sweep again.
         let sweep = -arc.det().signum() * arc.sweep;
         let curve = kurbo::Arc::new((cx, cy), (r, r), start, sweep, 0.);
+        // Join adjacent strokes on the same page grid. Only the two CAD
+        // endpoints need to agree. Keep internal cubic controls at full precision.
+        let (ex, ey) = arc.point(arc.start + arc.sweep);
+        let end = self.world_to_pt_f64(ex, ey);
+        let grid = self.stroke_points(&[(x, y), end]);
+        let (sx, sy) = grid.at((x, y));
         let mut path = PathBuilder::new();
-        path.move_to(x as f32, y as f32);
-        curve.to_cubic_beziers(1. / page_points::STEPS_PER_PT, |a, b, end| {
-            path.cubic_to(a.x as f32, a.y as f32, b.x as f32, b.y as f32, end.x as f32, end.y as f32);
-        });
+        path.move_to(sx, sy);
+        let mut parts = curve.append_iter(1. / page_points::STEPS_PER_PT).peekable();
+        while let Some(kurbo::PathEl::CurveTo(a, b, p)) = parts.next() {
+            let (px, py) = if parts.peek().is_none() { grid.at(end) } else { (p.x as f32, p.y as f32) };
+            path.cubic_to(a.x as f32, a.y as f32, b.x as f32, b.y as f32, px, py);
+        }
         Some((path.finish()?, r * sweep.abs()))
     }
 
@@ -2251,12 +2259,32 @@ mod tests {
             Vector3::new(60000., 28000., 0.), radius, 0., std::f64::consts::PI,
         );
         doc.add_entity(EntityType::Arc(arc)).unwrap();
+        doc.add_entity(EntityType::Line(Line::from_coords(
+            60000. - radius, 28000., 0., 60000. + radius, 28000., 0.,
+        ))).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dxf = dir.path().join("semicircle.dxf");
         let pdf = dir.path().join("semicircle.pdf");
         DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
         export_pdf_impl(dxf.to_str().unwrap(), pdf.to_str().unwrap(), "Model", false,
             "bw", Some(bounds), None, None, false).unwrap();
+        let pdf_doc = lopdf::Document::load(&pdf).unwrap();
+        let ops = pdf_doc.get_and_decode_page_content(pdf_doc.get_pages()[&1]).unwrap();
+        let mut endpoints = Vec::new();
+        let mut start = None;
+        let mut end = None;
+        for op in &ops.operations {
+            let point = |i: usize| [i, i + 1].map(|j| op.operands[j].as_float().unwrap());
+            match op.operator.as_str() {
+                "m" => start = Some(point(0)),
+                "l" => end = Some(point(0)),
+                "c" => end = Some(point(4)),
+                "S" => endpoints.push((start.take().unwrap(), end.take().unwrap())),
+                _ => {}
+            }
+        }
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[0], (endpoints[1].1, endpoints[1].0));
         let page = PdfViewport::from_bbox(bounds, 0.);
         let scale = page.model_mm_per_paper_mm("Model", 4).unwrap();
         let imported = load_single_pdf_page_for_export(

@@ -46,7 +46,7 @@ impl PdfViewport {
 }
 
 impl PagePoints {
-    fn at(self, (x, y): (f64, f64)) -> (f32, f32) {
+    pub(super) fn at(self, (x, y): (f64, f64)) -> (f32, f32) {
         match self {
             Self::Rounded => (round(x), round(y)),
             Self::Exact => (x as f32, y as f32),
