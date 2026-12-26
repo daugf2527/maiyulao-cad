@@ -607,12 +607,23 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
             if ".world_polygon_for_insert(" in prod_text:
                 errors.append(f"[P2-PARITY-XCLIP] {rel} must not reuse cell (0, 0) for an array")
 
-    # XCLIP follows each cell's geometry transform. Block and paper annotations
-    # have separate root traversals and a shared nested traversal.
+    # Both inspect roots enter the same hook. Verify its wiring and the per-cell transform.
+    bridge = SRC_ROOT / "inspect_engine/walk_bridge.rs"
+    code = "".join(line for _, line in strip_tests_and_comments(bridge.read_text(encoding="utf-8")))
+    compact = "".join(code.split())
+    for kind in ("ActiveLayout", "PaperSummary"):
+        if f"InspectWalkHooks::new(ctx,InspectWalkRootKind::{kind}," not in compact:
+            errors.append(f"[P2-PARITY-XCLIP] {kind} must use the shared inspect hooks")
+    hook = compact.partition("fnresolve_xclip(")[2].partition("fnresolve_viewport(")[0]
+    if "ifis_root_identity{Some(super::place_root_xclip(clip,query.cell))}" not in hook:
+        errors.append("[P2-PARITY-XCLIP] both inspect roots must place the current cell")
+    if "super::place_nested_xclip(clip,next_mat)" not in hook:
+        errors.append("[P2-PARITY-XCLIP] nested inspect clips require the composed transform")
+
     for path, transforms in {
         SCENE_IR_SRC_ROOT / "scene_ir.rs": ("child_world.apply_xy",),
         SRC_ROOT / "rich_ir/normalize.rs": ("sub_mat.apply",),
-        SRC_ROOT / "inspect_engine.rs": ("affine_apply(next_mat", "cell.mat4.apply_xy", "cell.mat4.apply_xy"),
+        SRC_ROOT / "inspect_engine.rs": ("affine_apply(next_mat", "cell.mat4.apply_xy"),
     }.items():
         source = path.read_text(encoding="utf-8")
         rel = path.relative_to(REPO).as_posix()
