@@ -435,8 +435,10 @@ declare namespace cad {
   /** Materialize one vector PDF page into AC1027 Model space. Scans require allowPartialHybrid.
    * For an unchanged Model export with trusted drawing units, pass the matching render result's
    * pages[page - 1].model_mm_per_paper_mm as scale when present. This restores lengths in mm,
-   * subject to PDF precision. It cannot recover the original origin, blocks or constraints. */
-  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; allowPartialHybrid?: boolean }): Result;
+   * subject to PDF precision. It cannot recover the original origin, blocks or constraints.
+   * useSourceIdentity (visual mode only) trusts V1 marks from a known layered export.
+   * source_entities and unattributed_entities count resulting vector and text entities. */
+  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
   function note(path: string, out: string, notes: object[], opts?: Opts): Result;
   function assert(condition: boolean, message: string, detail?: object): void;

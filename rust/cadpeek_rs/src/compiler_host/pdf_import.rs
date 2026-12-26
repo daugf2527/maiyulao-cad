@@ -141,6 +141,10 @@ pub(super) fn import_pdf_in_process(
     let allow_partial = parse_allow_partial_hybrid(opts);
 
     let preserve_coincident_lines = import_flag(opts, "preserveCoincidentLines").map_err(|e| e.to_string())?;
+    let use_source_identity = import_flag(opts, "useSourceIdentity").map_err(|e| e.to_string())?;
+    if recover && use_source_identity {
+        return Err("InvalidArgs: useSourceIdentity requires visual mode".into());
+    }
     let mut outcome = load_single_pdf_page_for_export_with_mode(
         pdf_path,
         page,
@@ -150,6 +154,7 @@ pub(super) fn import_pdf_in_process(
             capture_images: image_mode == PdfImageMode::Sidecar,
             separate_dimensions: import_flag(opts, "separateDimensions").map_err(|e| e.to_string())?,
             preserve_coincident_lines,
+            use_source_identity,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -259,6 +264,9 @@ pub(super) fn import_pdf_in_process(
         "stroked_text_rois": stroked_text_rois,
         "dimension_nonplot_layer": outcome.dimension_layer,
         "preserve_coincident_lines": preserve_coincident_lines,
+        "use_source_identity": use_source_identity,
+        "source_entities": outcome.source_entities,
+        "unattributed_entities": (outcome.vector_entities + outcome.text_entities).saturating_sub(outcome.source_entities),
         "recover_report": recover_report,
         "mode": if recover { "recover" } else { "visual" },
         "handoff_to_vlm": handoff,

@@ -89,11 +89,15 @@ pub(super) fn viewport_ref(scene: &NormalizedScene, index: usize) -> Option<(usi
 }
 
 pub fn identity(e: &SceneEntity) -> Value {
-    json!({
+    let mut row = json!({
         "source_document_id":e.source_document_id, "space":e.space,
         "insert_handle_path":e.insert_handle_path, "handle_hex":e.handle_hex,
         "etype":e.etype, "sub_id":e.sub_id,
-    })
+    });
+    if let Some(origin) = &e.pdf_origin {
+        row["pdf_origin"] = json!(origin);
+    }
+    row
 }
 
 fn unit_evidence(units: &super::DrawingUnits) -> Value {

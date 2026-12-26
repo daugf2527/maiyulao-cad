@@ -283,6 +283,7 @@ fn check_page_operators(data: &[u8], rel: &str, page: u32) {
     let mut marks = Vec::new();
     let mut layers = 0usize;
     let mut dimensions = 0usize;
+    let mut origins = 0usize;
     while let Some(op) = iter.next() {
         let token: &[u8] = op.operator;
         match token {
@@ -290,6 +291,7 @@ fn check_page_operators(data: &[u8], rel: &str, page: u32) {
             b"Q" if std::ptr::eq(token, &bytes[data.len() + 1..]) => {
                 assert_eq!(graphics, 0, "{rel}: page {page}: unclosed q");
                 assert!(marks.is_empty(), "{rel}: page {page}: unclosed marked content");
+                assert!(origins > 0 && origins <= layers, "{rel}: page {page}: invalid origin count");
                 assert!(layers > 0, "{rel}: page {page}: no OCG runs");
                 if matches!(rel, "canteen.dwg" | "architectural_example-imperial.dwg" | "mechanical_example-imperial.dwg") {
                     assert!(dimensions > 0, "missing native dimension paint");
@@ -311,6 +313,16 @@ fn check_page_operators(data: &[u8], rel: &str, page: u32) {
                     assert_eq!(token, b"BMC");
                     assert_eq!(marks.last(), Some(&true), "dimension outside OCG");
                     dimensions += 1;
+                } else if tag.as_ref() == b"MaiyulaoOriginV1" {
+                    use hayro_interpret::hayro_syntax::object::Name;
+                    assert_eq!(token, b"BDC");
+                    let Some(Object::Dict(props)) = operands.next() else { panic!("missing origin"); };
+                    let kind = props.get::<Name<'_>>(b"K").unwrap();
+                    let id = props.get::<Name<'_>>(b"I").unwrap();
+                    let part = props.get::<Name<'_>>(b"P").unwrap();
+                    assert!(cad_kernel::origin::PaintOrigin::parse(kind.as_ref(), id.as_ref(), part.as_ref()).is_some());
+                    assert_eq!(marks.last(), Some(&(kind.as_ref() != b"DIMENSION")));
+                    origins += 1;
                 }
                 marks.push(layer);
             }

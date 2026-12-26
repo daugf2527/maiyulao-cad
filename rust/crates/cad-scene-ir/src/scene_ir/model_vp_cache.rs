@@ -1428,6 +1428,14 @@ impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
             .unwrap_or(&self.root_block_path)
     }
 
+    fn retain_origin(&mut self, first: usize, common: &acadrust::entities::EntityCommon) {
+        if let Some(origin) = cad_kernel::origin::saved(common) {
+            for row in &mut self.ctx.entities[first..] {
+                row.pdf_origin = Some(Box::new(origin));
+            }
+        }
+    }
+
     #[inline]
     fn note_child_bounds(&mut self, bb: [f64; 4]) {
         if let Some(cell) = self.cell_frames.last_mut() {
@@ -1680,7 +1688,9 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             handle_hex: format!("{ah:X}"),
             etype: "ATTRIB".to_string(),
         };
+        let first = self.ctx.entities.len();
         if let Some(abb) = self.ctx.visit_attrib(att, att_leaf) {
+            self.retain_origin(first, &att.common);
             self.note_child_bounds(abb);
         } else {
             self.ctx
@@ -1792,6 +1802,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             etype,
         };
         let bounds = self.ctx.visit_leaf_entity(e, leaf, &mut placed_parts);
+        self.retain_origin(first, e.common());
         self.ctx.parent_nonplot = prev_nonplot;
         self.ctx.current_entity_inherited_parent_layer = prev_inh;
         self.ctx.current_entity_linetype = prev_lt;

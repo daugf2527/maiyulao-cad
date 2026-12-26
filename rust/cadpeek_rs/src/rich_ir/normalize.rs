@@ -16,6 +16,8 @@
 //! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
+use super::origins::OriginPath;
+pub(crate) use super::origins::PdfPrimitives;
 use super::{
     explode_bridge, linetype, raster_vpclip, ClipRegion, GradientFillMeta, HatchTilingLine,
     ResolvedColor, RichBuildOptions,
@@ -1335,10 +1337,9 @@ struct RichBuildCtx<'a> {
     clips: Vec<ClipRegion>,
     primitives: Vec<RichPrimitive>,
     origins: super::Origins,
-    track_origins: bool,
     // Only vector backends with geometric (butt/miter) pen support opt in.
     pdf: Option<PdfPrimitives>,
-    origin_path: usize,
+    origin_path: OriginPath,
     trace_path: Vec<String>,
     next_label_group: u32,
     viewport_rendered: bool,
@@ -2771,6 +2772,8 @@ impl<'a> RichBuildCtx<'a> {
                 let eff_mat = eff_mat.mul(&Mat4::translation(-ib.x, -ib.y, -ib.z));
 
                 let old_doc = self.doc;
+                let old_origin = self.origin_path;
+                self.origin_path = old_origin.scoped(b"XREF", xref.raw_xref_path.as_bytes());
                 let old_path = std::mem::replace(&mut self.parent_path, &xref.resolved_path);
                 let prefix = format!("{}|", xref.block_name.to_ascii_lowercase());
                 let old_frozen = std::mem::take(&mut self.vp_frozen_layers);
@@ -2842,6 +2845,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
 
                 self.doc = old_doc;
+                self.origin_path = old_origin;
                 self.parent_path = old_path;
                 self.vp_frozen_layers = old_frozen;
                 self.vp_layer_overrides = old_overrides;
@@ -2903,17 +2907,10 @@ impl<'a> RichBuildCtx<'a> {
         stack: &mut Vec<String>,
     ) {
         let start = self.primitives.len();
-        let n = self.origins.ranges.len();
         self.emit_entity(e, ctx, stack);
         let end = self.primitives.len();
         crate::cad_trace!("render.visit", "handle"=>format!("{:X}", e.common().handle.value()),
             "type"=>crate::dxftype_name(e), "path"=>self.trace_path, "primitives"=>end-start);
-        // Never attribute nested emissions or synthetic null handles to their container.
-        if self.track_origins && start < end && n == self.origins.ranges.len() && !cad_kernel::is_insert(e)
-            && !e.common().handle.is_null()
-        {
-            self.origins.ranges.push((start..end, e.common().handle.value(), self.origin_path));
-        }
     }
 
     fn emit_entity(
@@ -3064,7 +3061,31 @@ impl<'a> RichBuildCtx<'a> {
             depth,
         };
 
+        let start = self.primitives.len();
         self.dispatch_emit_ctx(&ctx, stack);
+        if !matches!(self.origin_path, OriginPath::Off) && !cad_kernel::is_insert(e) {
+            self.record_origin(start, c, cad_kernel::dxftype_name(e));
+        }
+    }
+
+    fn record_origin(&mut self, start: usize, c: &acadrust::entities::EntityCommon, kind: &'static str) {
+        let span = start..self.primitives.len();
+        if span.is_empty() {
+            return;
+        }
+        let handle = c.handle.value();
+        match self.origin_path {
+            OriginPath::Off | OriginPath::Pdf(0) => {}
+            OriginPath::Indexed(path) => self.origins.runs.record(span, (handle != 0).then_some((handle, path))),
+            OriginPath::Pdf(parent) => {
+                if let Some(pdf) = &mut self.pdf {
+                    pdf.runs.record(span, (handle != 0).then(|| {
+                        let kind = cad_kernel::origin::saved(c).map_or(kind, |origin| origin.kind);
+                        (kind, OriginPath::instance(parent, handle))
+                    }));
+                }
+            }
+        }
     }
 
     fn dispatch_emit_ctx(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
@@ -3093,20 +3114,7 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Leader(_) | EntityType::MultiLeader(_) => {
                 self.emit_leader_or_multileader(ctx)
             }
-            EntityType::Dimension(_) => {
-                let start = self.primitives.len();
-                let previous = self.pdf.as_ref().map_or(0, |pdf| pdf.dimensions.len());
-                self.emit_dimension_or_table(ctx, stack);
-                if let Some(pdf) = &mut self.pdf {
-                    // An anonymous block can itself contain dimensions. Keep
-                    // only the outer run so ranges stay sorted and disjoint.
-                    pdf.dimensions.truncate(previous);
-                    if self.primitives.len() > start {
-                        pdf.dimensions.push(start..self.primitives.len());
-                    }
-                }
-            }
-            EntityType::Table(_) => self.emit_dimension_or_table(ctx, stack),
+            EntityType::Dimension(_) | EntityType::Table(_) => self.emit_dimension_or_table(ctx, stack),
             EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
@@ -3143,7 +3151,6 @@ impl<'a> RichBuildCtx<'a> {
         let e = visit.entity;
         let c = e.common();
         let start = self.primitives.len();
-        let n = self.origins.ranges.len();
         let eff_layer = visit.effective_layer;
         let eff_layer_lower = eff_layer.to_ascii_lowercase();
         if !self.include_nonplot && visit.nonplot_in_source {
@@ -3192,15 +3199,6 @@ impl<'a> RichBuildCtx<'a> {
         let end = self.primitives.len();
         crate::cad_trace!("render.visit", "handle"=>format!("{:X}", c.handle.value()),
             "type"=>crate::dxftype_name(e), "path"=>self.trace_path, "primitives"=>end-start);
-        if self.track_origins
-            && start < end
-            && n == self.origins.ranges.len()
-            && !c.handle.is_null()
-        {
-            self.origins
-                .ranges
-                .push((start..end, c.handle.value(), self.origin_path));
-        }
     }
 
     fn emit_walked_attrib(
@@ -3235,7 +3233,9 @@ impl<'a> RichBuildCtx<'a> {
         };
         let style = self.attached_attribute_style(att, a_layer, &a_layer_lower, a_color, parent_alpha);
         let mat = visit.mat2d;
+        let start = self.primitives.len();
         self.emit_attribute_label(label, mat, mat.scale_est().max(1e-9), style, clip_id);
+        self.record_origin(start, &att.common, "ATTRIB");
     }
 
     fn attached_attribute_style(
@@ -3598,7 +3598,7 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Circle(ci) => {
                 let r = ci.radius.abs();
                 let r_px = r * px_scale;
-                if self.subpixel_cull && r_px < 0.25 {
+                if self.pdf.is_none() && self.subpixel_cull && r_px < 0.25 {
                     return self.skip_entity(e, "subpixel");
                 }
                 let Some(ex) = crate::entity_geom::conic::extract_circle(ci, &world) else {
@@ -5002,6 +5002,7 @@ impl<'a> RichBuildCtx<'a> {
                 let tracing = crate::cad_trace::is_enabled();
                 let attr_cell = se3_cells.first().filter(|_| tracing && !ins.attributes.is_empty())
                     .map(|cell| cell.instance_key(ins));
+                let mut attr_path = self.origin_path;
                 for cell in se3_cells {
                     let sub_mat = world.mul(&cell.mat4);
                     let child_clip = if let Some((clip, base)) = clip_base
@@ -5023,9 +5024,9 @@ impl<'a> RichBuildCtx<'a> {
                     if tracing {
                         self.trace_path.push(cell.instance_key(ins));
                     }
-                    if self.track_origins {
-                        self.origins.paths.push((parent, ins.block_name.clone(), cell.instance_key(ins)));
-                        self.origin_path = self.origins.paths.len();
+                    self.origin_path = parent.enter(&mut self.origins, ins, &cell);
+                    if cell.row == 0 && cell.col == 0 {
+                        attr_path = self.origin_path;
                     }
                     self.visit_block(
                         &ins.block_name,
@@ -5051,6 +5052,7 @@ impl<'a> RichBuildCtx<'a> {
                 if let Some(cell) = attr_cell {
                     self.trace_path.push(cell);
                 }
+                let previous = std::mem::replace(&mut self.origin_path, attr_path);
                 for att in &ins.attributes {
                     if att.flags.invisible || att.common.invisible {
                         self.skipped(att.common.handle.value(), "ATTRIB", "attribute_hidden");
@@ -5094,11 +5096,14 @@ impl<'a> RichBuildCtx<'a> {
                         let style = self.attached_attribute_style(
                             att, a_layer, &a_layer_lower, a_color, alpha_u8,
                         );
+                        let start = self.primitives.len();
                         self.emit_attribute_label(label, mat, mat_scale, style, clip_id);
+                        self.record_origin(start, &att.common, "ATTRIB");
                     } else {
                         self.skipped(att.common.handle.value(), "ATTRIB", "empty_text");
                     }
                 }
+                self.origin_path = previous;
                 if trace_attr {
                     self.trace_path.pop();
                 }
@@ -5500,13 +5505,6 @@ enum LayoutOutput {
     Pdf,
 }
 
-/// Sparse side data for the vector PDF backend, in final paint order.
-#[derive(Default)]
-pub(crate) struct PdfPrimitives {
-    pub geometric_strokes: Vec<usize>,
-    pub dimensions: Vec<std::ops::Range<usize>>,
-}
-
 pub(crate) fn build_for_pdf<'a>(
     doc: &'a CadDocument,
     parent_path: &'a Path,
@@ -5515,6 +5513,21 @@ pub(crate) fn build_for_pdf<'a>(
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
 ) -> (RichSceneIR, PdfPrimitives) {
     normalize_layout(doc, parent_path, prepared, opts, layout_font, LayoutOutput::Pdf)
+}
+
+fn rich_walk_options() -> cad_kernel::expander::WalkOptions {
+    cad_kernel::expander::WalkOptions {
+        max_depth: crate::MAX_BLOCK_DEPTH,
+        max_entities: crate::doc_loader::walk_entity_cap(),
+        max_minsert_dim: cad_kernel::MAX_MINSERT_DIM,
+        max_minsert_cells: (cad_kernel::MAX_MINSERT_DIM as usize)
+            * (cad_kernel::MAX_MINSERT_DIM as usize),
+        max_block_entities: usize::MAX,
+        track_paths: false,
+        emit_attribs_on_skip_children: false,
+        attribs_after_children: true,
+        include_hidden_layers: false,
+    }
 }
 
 fn normalize_layout<'a>(
@@ -5600,9 +5613,12 @@ fn normalize_layout<'a>(
         styles: StyleTable::new(),
         clips: Vec::new(),
         origins: Default::default(),
-        track_origins: matches!(output, LayoutOutput::Indexed),
         pdf: matches!(output, LayoutOutput::Pdf).then(PdfPrimitives::default),
-        origin_path: 0,
+        origin_path: match output {
+            LayoutOutput::Paint => OriginPath::Off,
+            LayoutOutput::Indexed => OriginPath::Indexed(0),
+            LayoutOutput::Pdf => OriginPath::pdf(doc, parent_path, &prepared.raw_layout),
+        },
         trace_path: Vec::new(),
         primitives: Vec::with_capacity(if opts.text_only {
             prepared.visible_texts.min(4096)
@@ -5627,18 +5643,7 @@ fn normalize_layout<'a>(
 
     let mut stack = Vec::with_capacity(16);
 
-    let walk_opts = cad_kernel::expander::WalkOptions {
-        max_depth: crate::MAX_BLOCK_DEPTH,
-        max_entities: crate::doc_loader::walk_entity_cap(),
-        max_minsert_dim: cad_kernel::MAX_MINSERT_DIM,
-        max_minsert_cells: (cad_kernel::MAX_MINSERT_DIM as usize)
-            * (cad_kernel::MAX_MINSERT_DIM as usize),
-        max_block_entities: usize::MAX,
-        track_paths: false,
-        emit_attribs_on_skip_children: false,
-        attribs_after_children: true,
-        include_hidden_layers: false,
-    };
+    let walk_opts = rich_walk_options();
     let root_sort_index = Arc::clone(&ctx.sort_index);
     let root_xclip_index = Arc::clone(&ctx.xclip_index);
     let root_xref_map = Arc::clone(&ctx.xref_map);
@@ -5880,6 +5885,9 @@ fn normalize_layout<'a>(
                 cull_boxes: cull_boxes.as_ref(),
                 top_cull: None,
             };
+            let layout_path = ctx.origin_path;
+            ctx.origin_path = layout_path.scoped(b"VIEWPORT", &vpe.common.handle.value().to_le_bytes())
+                .scoped(b"VP_ID", &vpe.id.to_le_bytes());
             let mut sink = RichWalkSink::new(
                 &mut ctx,
                 &xref_by_id,
@@ -5901,6 +5909,7 @@ fn normalize_layout<'a>(
                 &mut hooks,
                 &mut sink,
             );
+            ctx.origin_path = layout_path;
             if ctx.primitives.len() > before {
                 ctx.viewport_rendered = true;
             }
@@ -6179,11 +6188,12 @@ struct RichInsertFrame {
 }
 
 struct RichCellFrame {
-    prev_origin_path: usize,
+    prev_origin_path: OriginPath,
     pushed_trace: bool,
 }
 
 struct SavedRichXrefCtx<'a> {
+    origin_path: OriginPath,
     prev_prep_id: usize,
     doc: &'a CadDocument,
     parent_path: &'a Path,
@@ -6297,7 +6307,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 }
             }
         }
+        let origin_path = self.ctx.origin_path;
+        self.ctx.origin_path = origin_path.scoped(b"XREF", xref.raw_xref_path.as_bytes());
         let saved = SavedRichXrefCtx {
+            origin_path,
             prev_prep_id,
             doc: std::mem::replace(&mut self.ctx.doc, &xref.doc),
             parent_path: std::mem::replace(&mut self.ctx.parent_path, &xref.resolved_path),
@@ -6356,6 +6369,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
             return;
         };
         self.ctx.doc = saved.doc;
+        self.ctx.origin_path = saved.origin_path;
         self.ctx.parent_path = saved.parent_path;
         self.ctx.vp_frozen_layers = saved.vp_frozen_layers;
         self.ctx.vp_layer_overrides = saved.vp_layer_overrides;
@@ -6423,18 +6437,11 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
         visit: &cad_kernel::expander::InsertCellVisit<'a, '_>,
     ) -> cad_kernel::expander::WalkControl {
         let tracing = crate::cad_trace::is_enabled();
-        let key = visit.cell.instance_key(visit.insert);
         if tracing {
-            self.ctx.trace_path.push(key.clone());
+            self.ctx.trace_path.push(visit.cell.instance_key(visit.insert));
         }
         let prev_origin_path = self.ctx.origin_path;
-        if self.ctx.track_origins {
-            self.ctx
-                .origins
-                .paths
-                .push((prev_origin_path, visit.insert.block_name.clone(), key));
-            self.ctx.origin_path = self.ctx.origins.paths.len();
-        }
+        self.ctx.origin_path = prev_origin_path.enter(&mut self.ctx.origins, visit.insert, visit.cell);
         self.cell_frames.push(RichCellFrame {
             prev_origin_path,
             pushed_trace: tracing,
@@ -6622,9 +6629,8 @@ mod tests {
             clips: Vec::new(),
             primitives: Vec::new(),
             origins: Default::default(),
-            track_origins: false,
             pdf: None,
-            origin_path: 0,
+            origin_path: OriginPath::Off,
             trace_path: Vec::new(),
             next_label_group: 0,
             viewport_rendered: false,

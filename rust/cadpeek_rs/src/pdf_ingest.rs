@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, PolylineEdge};
 use acadrust::entities::{
@@ -26,6 +27,7 @@ use acadrust::entities::{
 };
 use acadrust::tables::{Layer, LineType};
 use acadrust::{CadDocument, Color, EntityType, LineWeight, Vector2, Vector3};
+use cad_kernel::origin::PaintOrigin;
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::dict::keys::NAME;
@@ -57,6 +59,7 @@ pub(crate) struct PdfMaterialization {
     pub capture_images: bool,
     pub separate_dimensions: bool,
     pub preserve_coincident_lines: bool,
+    pub use_source_identity: bool,
 }
 
 pub(crate) const PT_TO_MM: f64 = 25.4 / 72.0;
@@ -98,6 +101,7 @@ pub(crate) struct PdfExportOutcome {
     pub page_count: usize,
     pub vector_entities: usize,
     pub text_entities: usize,
+    pub source_entities: usize,
     pub raster_images: usize,
     pub raster_coverage_ratio: f64,
     pub has_raster_underlay: bool,
@@ -164,8 +168,13 @@ enum RawGeom {
     },
 }
 
+// Keep one reference per path/glyph. Untagged pages need no origin allocations.
+// Arc equality and hashing compare values, including across repeated BDC spans.
+type Source = Option<Arc<PaintOrigin>>;
+
 #[derive(Debug, Clone)]
 struct RawPathEntity {
+    source: Source,
     geom: RawGeom,
     layer: String,
     rgb: Option<[u8; 3]>,
@@ -187,6 +196,7 @@ struct PathDrawStyle {
 
 #[derive(Debug, Clone)]
 struct RawGlyph {
+    source: Source,
     text: String,
     x_mm: f64,
     y_mm: f64,
@@ -205,6 +215,7 @@ struct RawGlyph {
 
 #[derive(Debug, Clone)]
 struct RawTextEntity {
+    source: Source,
     text: String,
     x_mm: f64,
     y_mm: f64,
@@ -327,13 +338,17 @@ struct PdfVectorCollector<'b> {
     ocg_stack: Vec<Option<String>>,
     separate_dimensions: bool,
     dimension_depth: Option<usize>,
+    use_source_identity: bool,
+    source: Source,
+    source_depth: Option<usize>,
+    source_error: Option<&'static str>,
     preserve_coincident_lines: bool,
     unmatched_end: bool,
     clip_stack: Vec<Rect>,
     opacity_stack: Vec<f32>,
     paths: Vec<RawPathEntity>,
-    seen_round_dots: HashMap<RoundDotKey, usize>,
-    seen_lines: HashMap<ExactLineKey, usize>,
+    seen_round_dots: HashMap<(Source, RoundDotKey), usize>,
+    seen_lines: HashMap<(Source, ExactLineKey), usize>,
     occluders: Vec<(usize, Rect)>,
     glyphs: Vec<RawGlyph>,
     images: Vec<crate::pdf_images::RawRasterImage>,
@@ -379,6 +394,10 @@ impl<'b> PdfVectorCollector<'b> {
             ocg_stack: Vec::new(),
             separate_dimensions: false,
             dimension_depth: None,
+            use_source_identity: false,
+            source: None,
+            source_depth: None,
+            source_error: None,
             preserve_coincident_lines: false,
             unmatched_end: false,
             clip_stack: Vec::new(),
@@ -478,7 +497,8 @@ impl<'b> PdfVectorCollector<'b> {
         let geom_bb = raw_geom_bbox(&geom);
         let dedup_key = match &geom {
             RawGeom::RoundDot { center, diameter } => {
-                let key = RoundDotKey::new(&layer, style.rgb, style.alpha, *center, *diameter);
+                let dot = RoundDotKey::new(&layer, style.rgb, style.alpha, *center, *diameter);
+                let key = (self.source.clone(), dot);
                 if let Some(&prev_seq) = self.seen_round_dots.get(&key) {
                     if !self.is_occluded_since(prev_seq, geom_bb) {
                         return;
@@ -489,7 +509,7 @@ impl<'b> PdfVectorCollector<'b> {
             // DWG projected edges can coincide in XY even when they belong
             // to different objects. Do not infer multiplicity from distance.
             RawGeom::Line { p0, p1 } if !self.preserve_coincident_lines => {
-                let key = ExactLineKey::new(&layer, style, *p0, *p1);
+                let key = (self.source.clone(), ExactLineKey::new(&layer, style, *p0, *p1));
                 if let Some(&prev_seq) = self.seen_lines.get(&key) {
                     if !self.is_occluded_since(prev_seq, geom_bb) {
                         return;
@@ -518,6 +538,7 @@ impl<'b> PdfVectorCollector<'b> {
         }
         self.short_strokes = self.short_strokes.saturating_add(count_glyph_sized_strokes(&geom));
         self.paths.push(RawPathEntity {
+            source: self.source.clone(),
             geom,
             layer,
             rgb: style.rgb,
@@ -1305,6 +1326,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let seq = self.next_stream_seq;
             self.next_stream_seq = self.next_stream_seq.saturating_add(1);
             self.glyphs.push(RawGlyph {
+                source: self.source.clone(),
                 text: text_str,
                 x_mm: origin.x,
                 y_mm: origin.y,
@@ -1363,6 +1385,23 @@ impl Device<'_> for PdfVectorCollector<'_> {
     }
 
     fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
+        if self.use_source_identity && self.source_error.is_none() {
+            match crate::pdf_origin::decode(tag, properties) {
+                Ok(Some(source)) => {
+                    self.ocg_stack.push(None);
+                    self.last_fill_glyph_run = None;
+                    if self.source.is_some() {
+                        self.source_error = Some("Nested PDF source identities");
+                    } else {
+                        self.source = Some(Arc::new(source));
+                        self.source_depth = Some(self.ocg_stack.len());
+                    }
+                    return;
+                }
+                Err(err) => self.source_error = Some(err),
+                Ok(None) => {}
+            }
+        }
         let mut layer_name: Option<String> = None;
         if tag == b"OC" {
             if let Some(d) = properties {
@@ -1387,6 +1426,11 @@ impl Device<'_> for PdfVectorCollector<'_> {
     }
 
     fn end_marked_content(&mut self) {
+        if self.source_depth == Some(self.ocg_stack.len()) {
+            self.last_fill_glyph_run = None;
+            self.source = None;
+            self.source_depth = None;
+        }
         if self.dimension_depth == Some(self.ocg_stack.len()) {
             self.last_fill_glyph_run = None;
             self.dimension_depth = None;
@@ -1422,10 +1466,12 @@ fn deduplicate_overlapping_glyphs(glyphs: &[RawGlyph]) -> Vec<RawGlyph> {
         return glyphs.to_vec();
     }
     let mut order: Vec<usize> = (0..glyphs.len()).collect();
+    let source_key = |g: &RawGlyph| g.source.as_ref().map(|s| (s.kind, s.instance, s.part));
     order.sort_by(|&a, &b| {
         glyphs[a]
             .layer
             .cmp(&glyphs[b].layer)
+            .then_with(|| source_key(&glyphs[a]).cmp(&source_key(&glyphs[b])))
             .then_with(|| glyphs[a].text.cmp(&glyphs[b].text))
             .then_with(|| glyphs[a].x_mm.total_cmp(&glyphs[b].x_mm))
             .then_with(|| glyphs[a].y_mm.total_cmp(&glyphs[b].y_mm))
@@ -1444,7 +1490,7 @@ fn deduplicate_overlapping_glyphs(glyphs: &[RawGlyph]) -> Vec<RawGlyph> {
         while j < order.len() {
             let idx_j = order[j];
             let gj = &glyphs[idx_j];
-            if gj.layer != gi.layer || gj.text != gi.text {
+            if gj.layer != gi.layer || gj.source != gi.source || gj.text != gi.text {
                 break;
             }
             let x_limit = tol_base * 1.25 * 0.35 + gi.height_mm * 1.25 * 0.25;
@@ -1501,6 +1547,7 @@ fn compute_run_width_factor(
 }
 
 struct TextRunAcc {
+    source: Source,
     text: String,
     start_x: f64,
     start_y: f64,
@@ -1522,6 +1569,7 @@ struct TextRunAcc {
 impl TextRunAcc {
     fn start(g: &RawGlyph) -> Self {
         Self {
+            source: g.source.clone(),
             text: g.text.clone(),
             start_x: g.x_mm,
             start_y: g.y_mm,
@@ -1563,6 +1611,7 @@ impl TextRunAcc {
             font_ref,
         );
         out.push(RawTextEntity {
+            source: self.source,
             text: trimmed.to_string(),
             x_mm: self.start_x,
             y_mm: self.start_y,
@@ -1609,6 +1658,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 && gap >= -adv_ref * 0.25
                 && gap <= acc.height * 1.1
                 && g.layer == acc.layer
+                && g.source == acc.source
                 && g.rgb == acc.rgb
                 && g.alpha == acc.alpha;
             if same_line {
@@ -1783,8 +1833,15 @@ fn decode_single_pdf_page(
     collector.curve_mode = opts.curve_mode;
     collector.capture_images = opts.materialization.capture_images;
     collector.separate_dimensions = opts.materialization.separate_dimensions;
+    collector.use_source_identity = opts.materialization.use_source_identity;
     collector.preserve_coincident_lines = opts.materialization.preserve_coincident_lines;
     interpret_page(page, &mut context, &mut collector);
+    if let Some(err) = collector.source_error {
+        return Err(CadError::invalid_args(err));
+    }
+    if collector.use_source_identity && (!collector.ocg_stack.is_empty() || collector.unmatched_end) {
+        return Err(CadError::invalid_args("Unbalanced PDF marked content in source identity mode"));
+    }
     if collector.separate_dimensions && (!collector.ocg_stack.is_empty() || collector.unmatched_end) {
         return Err(CadError::invalid_args("Unbalanced PDF marked content in dimension separation mode".to_owned()));
     }
@@ -1932,13 +1989,18 @@ fn build_cad_entity_from_raw(geom: RawGeom, coord_scale: f64) -> EntityType {
     }
 }
 
+struct MaterializedPage {
+    entity_stream_order: Vec<(acadrust::Handle, usize)>,
+    source_entities: usize,
+}
+
 fn append_decoded_page_to_doc(
     doc: &mut CadDocument,
     known_layers: &mut HashSet<String>,
     has_dashed: &mut bool,
     decoded: DecodedPdfPage,
     coord_scale_override: Option<f64>,
-) -> Vec<(acadrust::Handle, usize)> {
+) -> MaterializedPage {
     let force_model = coord_scale_override.is_some();
     let coord_scale = coord_scale_override.unwrap_or_else(|| {
         if decoded.page_idx == 0 {
@@ -1954,14 +2016,21 @@ fn append_decoded_page_to_doc(
     };
 
     let mut order = Vec::with_capacity(decoded.paths.len() + decoded.texts.len());
-    let mut add_ent = |doc: &mut CadDocument, ent: EntityType, seq: usize| {
+    let mut source_entities = 0;
+    let mut add_ent = |doc: &mut CadDocument, mut ent: EntityType, seq: usize, source: Source| {
+        if let Some(origin) = source.as_deref() {
+            cad_kernel::origin::attach(ent.common_mut(), *origin);
+        }
         let res = if let Some(ref lname) = layout_name {
             doc.add_entity_to_layout(ent, lname)
         } else {
             doc.add_entity(ent)
         };
         match res {
-            Ok(h) => order.push((h, seq)),
+            Ok(h) => {
+                order.push((h, seq));
+                source_entities += usize::from(source.is_some());
+            }
             Err(err) => {
                 crate::cad_trace!("pdf_ingest.add_entity_failed", "error" => format!("{err}"));
             }
@@ -1980,7 +2049,7 @@ fn append_decoded_page_to_doc(
         let seq = rp.stream_seq;
         let mut ent = build_cad_entity_from_raw(rp.geom.clone(), coord_scale);
         apply_path_style(&mut ent, &rp);
-        add_ent(doc, ent, seq);
+        add_ent(doc, ent, seq, rp.source);
     }
 
     for rt in decoded.texts {
@@ -2000,9 +2069,9 @@ fn append_decoded_page_to_doc(
         t.width_factor = rt.width_factor;
         let mut ent = EntityType::Text(t);
         apply_text_style(&mut ent, &rt.layer, rt.rgb, rt.alpha);
-        add_ent(doc, ent, seq);
+        add_ent(doc, ent, seq, rt.source);
     }
-    order
+    MaterializedPage { entity_stream_order: order, source_entities }
 }
 
 struct PdfParallelFoldResult {
@@ -2270,6 +2339,21 @@ fn isolate_dimension_layer(page: &mut DecodedPdfPage) -> Result<Option<String>, 
     Ok(Some(name))
 }
 
+fn register_origins(doc: &mut CadDocument, page: &DecodedPdfPage) -> Result<(), CadError> {
+    let mut kinds = HashMap::new();
+    let sources = page.paths.iter().filter_map(|p| p.source.as_deref())
+        .chain(page.texts.iter().filter_map(|t| t.source.as_deref()));
+    for origin in sources {
+        if kinds.insert(origin.instance, origin.kind).is_some_and(|kind| kind != origin.kind) {
+            return Err(CadError::invalid_args("Conflicting PDF origin types for one instance"));
+        }
+    }
+    if !kinds.is_empty() {
+        cad_kernel::origin::register(doc).map_err(|e| CadError::invalid_args(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// Variant of [`load_single_pdf_page_for_export`] that also optionally captures decoded raster
 /// images so the caller can run VLM handoff checks before writing any sidecar PNG files to disk.
 pub(crate) fn load_single_pdf_page_for_export_with_mode(
@@ -2297,6 +2381,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let settings = InterpreterSettings::default();
     crate::cache_version::check_cancelled_typed()?;
     let separate_dimensions = materialization.separate_dimensions;
+    let use_source_identity = materialization.use_source_identity;
     let mut decoded = decode_single_pdf_page(
         &pdf,
         &pages[page_idx],
@@ -2358,13 +2443,19 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         doc.layers.add(layer).map_err(|e| CadError::invalid_args(e.to_string()))?;
         known_layers.insert(name.clone());
     }
-    let entity_stream_order = append_decoded_page_to_doc(
+    if use_source_identity {
+        register_origins(&mut doc, &decoded)?;
+    }
+    let MaterializedPage { entity_stream_order, source_entities } = append_decoded_page_to_doc(
         &mut doc,
         &mut known_layers,
         &mut has_dashed,
         decoded,
         Some(coord_scale),
     );
+    if use_source_identity && entity_stream_order.len() != vector_entities + text_entities {
+        return Err(CadError::invalid_args("PDF materialization lost vector or text entities"));
+    }
     if has_dashed && !doc.line_types.contains("DASHED") {
         if let Err(err) = doc.line_types.add(LineType::dashed()) {
             crate::cad_trace!("pdf_ingest.add_linetype_failed", "error" => format!("{err}"));
@@ -2394,6 +2485,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         skipped_raster_images,
         dimension_layer,
         entity_stream_order,
+        source_entities,
     })
 }
 
@@ -2493,6 +2585,118 @@ mod tests {
             &path, 1, PdfScaleMode::Fixed(1.0), PdfCurveMode::Native,
             PdfMaterialization { capture_images: true, ..Default::default() },
         ).unwrap()
+    }
+
+    fn import_source_page(
+        stream: &str,
+        materialization: PdfMaterialization,
+    ) -> Result<PdfExportOutcome, CadError> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.pdf");
+        let pdf = build_minimal_pdf(360., 180., 0, stream, Some("A-WALL"), false);
+        std::fs::write(&path, pdf).unwrap();
+        load_single_pdf_page_for_export_with_mode(
+            &path, 1, PdfScaleMode::Paper, PdfCurveMode::Native, materialization,
+        )
+    }
+
+    fn source_options() -> PdfMaterialization {
+        PdfMaterialization { use_source_identity: true, ..Default::default() }
+    }
+
+    fn begin_source(kind: &'static str, instance: u128, part: u32) -> String {
+        let bytes = crate::pdf_origin::encode(PaintOrigin { kind, instance, part }).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn pdf_origin_line_dedup_respects_instance_part_and_untagged_boundaries() {
+        let first = begin_source("LINE", 1, 0);
+        let second = begin_source("LINE", 2, 0);
+        let part = begin_source("LINE", 1, 1);
+        let line = "10 10 m 50 10 l S";
+        let stream = format!(
+            "/OC /L1 BDC {first} /Span BMC {line} EMC EMC {first} {line} EMC \
+             {second} {line} EMC {part} {line} EMC {line} {line} EMC\n"
+        );
+        let legacy = import_source_page(&stream, Default::default()).unwrap();
+        assert_eq!((legacy.vector_entities, legacy.source_entities), (1, 0));
+        let out = import_source_page(&stream, source_options()).unwrap();
+        assert_eq!((out.vector_entities, out.source_entities), (4, 3));
+        assert!(out.doc.layers.get("A-WALL").unwrap().is_plottable);
+        assert!(out.doc.entities().all(|e| e.common().layer == "A-WALL"));
+        let saved: HashSet<_> = out.doc.entities()
+            .filter_map(|e| cad_kernel::origin::saved(e.common()))
+            .map(|s| (s.kind, s.instance, s.part))
+            .collect();
+        assert_eq!(saved, HashSet::from([("LINE", 1, 0), ("LINE", 2, 0), ("LINE", 1, 1)]));
+        let all = import_source_page(&stream, PdfMaterialization {
+            preserve_coincident_lines: true, ..source_options()
+        }).unwrap();
+        assert_eq!((all.vector_entities, all.source_entities), (6, 4));
+    }
+
+    #[test]
+    fn pdf_origin_isolates_overprinted_glyphs_adjacent_text_and_round_dots() {
+        let first = begin_source("TEXT", 1, 0);
+        let second = begin_source("TEXT", 2, 0);
+        let adjacent = begin_source("TEXT", 3, 0);
+        let glyph = "BT /F1 12 Tf 50 50 Td (A) Tj ET";
+        let dot = "1 J 4 w 40 10 m 40 10 l S";
+        let stream = format!(
+            "{first} {glyph} {glyph} {dot} {dot} EMC {second} {glyph} {dot} EMC \
+             {adjacent} BT /F1 12 Tf 58 50 Td (B) Tj ET EMC\n"
+        );
+        let out = import_source_page(&stream, source_options()).unwrap();
+        assert_eq!((out.vector_entities, out.text_entities, out.source_entities), (2, 3, 5));
+        for e in out.doc.entities() {
+            let saved = cad_kernel::origin::saved(e.common()).unwrap();
+            assert_eq!(saved.kind, "TEXT");
+            if let EntityType::Text(t) = e {
+                assert_eq!(t.value, if saved.instance == 3 { "B" } else { "A" });
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_origin_preserves_printing_unless_dimension_separation_is_requested() {
+        let dim = begin_source("DIMENSION", 7, 4);
+        let stream = format!(
+            "/OC /L1 BDC /MaiyulaoDimensionV1 BMC {dim} 10 10 m 50 10 l S EMC EMC EMC\n"
+        );
+        for separate_dimensions in [false, true] {
+            let out = import_source_page(&stream, PdfMaterialization {
+                separate_dimensions, ..source_options()
+            }).unwrap();
+            let entity = out.doc.entities().next().unwrap();
+            let layer = out.doc.layers.get(&entity.common().layer).unwrap();
+            assert_eq!(layer.is_plottable, !separate_dimensions);
+            assert_eq!(out.dimension_layer.is_some(), separate_dimensions);
+            assert_eq!(cad_kernel::origin::saved(entity.common()).unwrap().kind, "DIMENSION");
+        }
+    }
+
+    #[test]
+    fn pdf_origin_malformed_nested_and_unbalanced_tags_fail_only_in_strict_mode() {
+        let first = begin_source("LINE", 1, 0);
+        let second = begin_source("LINE", 2, 0);
+        let line = "10 10 m 50 10 l S";
+        let conflict = begin_source("DIMENSION", 1, 1);
+        for stream in [
+            format!("{first} {line} EMC {conflict} {line} EMC\n"),
+            format!("/MaiyulaoOriginV1 << /K /LINE >> BDC {line} EMC\n"),
+            format!("/MaiyulaoOriginV1 BMC {line} EMC\n"),
+            format!("{first} {second} {line} EMC EMC\n"),
+            format!("{first} {line}\n"),
+            format!("{line} EMC\n"),
+        ] {
+            assert!(import_source_page(&stream, source_options()).is_err(), "{stream}");
+            let plain = import_source_page(&stream, Default::default()).unwrap();
+            assert_eq!((plain.vector_entities, plain.source_entities), (1, 0));
+        }
+        let unknown = format!("/MaiyulaoOriginV10 BMC {line} EMC\n");
+        let out = import_source_page(&unknown, source_options()).unwrap();
+        assert_eq!((out.vector_entities, out.source_entities), (1, 0));
     }
 
     #[test]
