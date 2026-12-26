@@ -72,49 +72,47 @@ pub use transform::{
 /// Canonical DXF entity type label (`"LINE"`, `"LWPOLYLINE"`, `"INSERT"`, etc.).
 pub fn dxftype_name(e: &acadrust::EntityType) -> &'static str {
     use acadrust::EntityType;
+    // Preserve the query vocabulary where it differs from the native entity name.
     match e {
-        EntityType::Point(_) => "POINT",
-        EntityType::Line(_) => "LINE",
-        EntityType::Circle(_) => "CIRCLE",
-        EntityType::Arc(_) => "ARC",
-        EntityType::Ellipse(_) => "ELLIPSE",
-        EntityType::Polyline(_) | EntityType::Polyline2D(_) | EntityType::Polyline3D(_) => {
-            "POLYLINE"
-        }
-        EntityType::LwPolyline(_) => "LWPOLYLINE",
-        EntityType::Text(_) => "TEXT",
-        EntityType::MText(_) => "MTEXT",
-        EntityType::Spline(_) => "SPLINE",
-        EntityType::Helix(_) => "HELIX",
         EntityType::Dimension(_) => "DIMENSION",
-        EntityType::Hatch(_) => "HATCH",
-        EntityType::Solid(_) => "SOLID",
-        EntityType::Face3D(_) => "3DFACE",
-        other if expander::is_insert(other) => "INSERT",
-        EntityType::Ray(_) => "RAY",
-        EntityType::XLine(_) => "XLINE",
-        EntityType::Viewport(_) => "VIEWPORT",
-        EntityType::AttributeDefinition(_) => "ATTDEF",
-        EntityType::AttributeEntity(_) => "ATTRIB",
-        EntityType::Leader(_) => "LEADER",
-        EntityType::MultiLeader(_) => "MULTILEADER",
-        EntityType::MLine(_) => "MLINE",
-        EntityType::Mesh(_) => "MESH",
-        EntityType::RasterImage(_) => "IMAGE",
-        EntityType::Solid3D(_) => "3DSOLID",
-        EntityType::Region(_) => "REGION",
-        EntityType::Body(_) => "BODY",
-        EntityType::Surface(_) => "SURFACE",
-        EntityType::Table(_) => "ACAD_TABLE",
-        EntityType::Tolerance(_) => "TOLERANCE",
         EntityType::PolyfaceMesh(_) => "POLYFACE",
-        EntityType::Wipeout(_) => "WIPEOUT",
-        EntityType::Shape(_) => "SHAPE",
-        EntityType::Underlay(_) => "UNDERLAY",
-        EntityType::Ole2Frame(_) => "OLE2FRAME",
         EntityType::PolygonMesh(_) => "POLYGONMESH",
+        EntityType::Underlay(_) => "UNDERLAY",
         EntityType::Extended(_) => "ACAD_PROXY_ENTITY",
-        EntityType::Unknown(_) => "UNKNOWN",
-        _ => "OTHER",
+        EntityType::Block(_)
+        | EntityType::BlockEnd(_)
+        | EntityType::Seqend(_)
+        | EntityType::Light(_)
+        | EntityType::SectionSymbol(_)
+        | EntityType::ViewBorder(_) => "OTHER",
+        other if expander::is_insert(other) => "INSERT",
+        _ => e.as_entity().entity_type(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dxftype_name;
+    use acadrust::entities::{BlockEnd, Dimension, DimensionLinear, Insert, PolyfaceMesh, Underlay};
+    use acadrust::{EntityType, Vector3};
+
+    #[test]
+    fn query_labels_preserve_native_exceptions() {
+        let p = Vector3::ZERO;
+        let mut grid = Insert::new("grid", p);
+        grid.mark_as_minsert();
+        let line = EntityType::Line(acadrust::entities::Line::new());
+        assert_eq!(dxftype_name(&line), "LINE");
+        let dim = Dimension::Linear(DimensionLinear::new(p, Vector3::UNIT_X));
+        for (e, expected) in [
+            (EntityType::Insert(grid), "INSERT"),
+            (EntityType::Dimension(Box::new(dim)), "DIMENSION"),
+            (EntityType::PolyfaceMesh(PolyfaceMesh::new()), "POLYFACE"),
+            (EntityType::Underlay(Underlay::pdf()), "UNDERLAY"),
+            (EntityType::BlockEnd(BlockEnd::new()), "OTHER"),
+        ] {
+            assert_ne!(e.as_entity().entity_type(), expected);
+            assert_eq!(dxftype_name(&e), expected);
+        }
     }
 }

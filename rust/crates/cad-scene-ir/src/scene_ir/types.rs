@@ -92,42 +92,9 @@ pub struct HatchPaths {
     pub(super) traits: Box<[region_area::RingTraits]>,
 }
 
-/// Structured geometry for one `MULTILEADER` root (shared landing + 1..N leader lines).
-#[derive(Debug, Clone, Serialize)]
-pub struct MultiLeaderRootGeometry {
-    pub leader_index: i32,
-    pub connection_point: [f64; 2],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub landing_end: Option<[f64; 2]>,
-    pub landing_distance: f64,
-    /// Each leader line polyline in scene coordinates, ordered from arrowhead tip -> bends -> connection_point.
-    pub lines: Vec<Vec<[f64; 2]>>,
-}
-
-/// Resolved arrowhead tip, unit direction (tip -> next vertex), and scene-scaled size.
-#[derive(Debug, Clone, Serialize)]
-pub struct MultiLeaderArrowhead {
-    pub tip: [f64; 2],
-    pub direction: [f64; 2],
-    pub size: f64,
-}
-
-/// Structured geometry for `MULTILEADER` entities so query consumers can reconstruct
-/// leader polylines, landings, arrowheads, and content attachment without `[0, 0]` pollution.
-#[derive(Debug, Clone, Serialize)]
-pub struct MultiLeaderGeometry {
-    pub content_type: &'static str,
-    /// Full leader polylines (`tip -> bends -> connection_point [-> landing_end]`).
-    pub leaders: Vec<Vec<[f64; 2]>>,
-    pub roots: Vec<MultiLeaderRootGeometry>,
-    pub arrowheads: Vec<MultiLeaderArrowhead>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_at: Option<[f64; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attachment_point: Option<&'static str>,
-    pub text_height: f64,
-    pub arrowhead_size: f64,
-}
+pub use cad_kernel::entity_geom::leader::{
+    MultiLeaderArrowhead, MultiLeaderGeometry, MultiLeaderRootGeometry,
+};
 
 pub(super) fn serialize_hatch_style<S: serde::Serializer>(
     style: &acadrust::entities::HatchStyleType,
