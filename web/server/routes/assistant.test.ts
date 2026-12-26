@@ -49,7 +49,9 @@ test('a connection that breaks in the middle of an answer ends the answer, and n
     socket.on('error', () => {})
     await once(socket, 'connect')
     socket.write(`POST /api/docs/${id}/ask HTTP/1.1\r\nHost: localhost:${port}\r\nx-maiyulao-client: web\r\nsec-fetch-site: same-origin\r\nContent-Length: ${body.length}\r\n\r\n${body}`)
-    if (i > 1) await once(socket, 'data')
+    // The first two break at once, the others when the first words are there.
+    let seen = ''
+    if (i > 1) for await (const piece of socket.iterator({ destroyOnReturn: false })) if ((seen += piece).includes('"text"')) break
     await new Promise((resolve) => setTimeout(resolve, i * 35))
     socket.resetAndDestroy()
   })
