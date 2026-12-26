@@ -56,6 +56,7 @@ const DIMENSION_PREFIX: char = '\0';
 pub(crate) struct PdfMaterialization {
     pub capture_images: bool,
     pub separate_dimensions: bool,
+    pub preserve_coincident_lines: bool,
 }
 
 pub(crate) const PT_TO_MM: f64 = 25.4 / 72.0;
@@ -326,6 +327,7 @@ struct PdfVectorCollector<'b> {
     ocg_stack: Vec<Option<String>>,
     separate_dimensions: bool,
     dimension_depth: Option<usize>,
+    preserve_coincident_lines: bool,
     unmatched_end: bool,
     clip_stack: Vec<Rect>,
     opacity_stack: Vec<f32>,
@@ -377,6 +379,7 @@ impl<'b> PdfVectorCollector<'b> {
             ocg_stack: Vec::new(),
             separate_dimensions: false,
             dimension_depth: None,
+            preserve_coincident_lines: false,
             unmatched_end: false,
             clip_stack: Vec::new(),
             opacity_stack: Vec::new(),
@@ -483,7 +486,9 @@ impl<'b> PdfVectorCollector<'b> {
                 }
                 Some((Some(key), None))
             }
-            RawGeom::Line { p0, p1 } => {
+            // DWG projected edges can coincide in XY even when they belong
+            // to different objects. Do not infer multiplicity from distance.
+            RawGeom::Line { p0, p1 } if !self.preserve_coincident_lines => {
                 let key = ExactLineKey::new(&layer, style, *p0, *p1);
                 if let Some(&prev_seq) = self.seen_lines.get(&key) {
                     if !self.is_occluded_since(prev_seq, geom_bb) {
@@ -1778,6 +1783,7 @@ fn decode_single_pdf_page(
     collector.curve_mode = opts.curve_mode;
     collector.capture_images = opts.materialization.capture_images;
     collector.separate_dimensions = opts.materialization.separate_dimensions;
+    collector.preserve_coincident_lines = opts.materialization.preserve_coincident_lines;
     interpret_page(page, &mut context, &mut collector);
     if collector.separate_dimensions && (!collector.ocg_stack.is_empty() || collector.unmatched_end) {
         return Err(CadError::invalid_args("Unbalanced PDF marked content in dimension separation mode".to_owned()));
@@ -2514,6 +2520,23 @@ mod tests {
         assert!(other.dimension_layer.is_none());
         assert_eq!(other.vector_entities, 1);
         assert!(load(&format!("/MaiyulaoDimensionV1 BMC {line}\n"), true).is_err());
+    }
+
+    #[test]
+    fn coincident_lines_are_preserved_only_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repeated.pdf");
+        let stream = "10 10 m 50 10 l S 50 10 m 10 10 l S 10 11 m 50 11 l S\n";
+        std::fs::write(&path, build_minimal_pdf(360., 180., 0, stream, None, false)).unwrap();
+        for (preserve_coincident_lines, count) in [(false, 2), (true, 3)] {
+            let out = load_single_pdf_page_for_export_with_mode(
+                &path, 1, PdfScaleMode::Paper, PdfCurveMode::Native,
+                PdfMaterialization { preserve_coincident_lines, ..Default::default() },
+            ).unwrap();
+            assert_eq!(out.vector_entities, count);
+            assert_eq!(out.entity_stream_order.len(), count);
+            assert!(out.dimension_layer.is_none());
+        }
     }
 
     #[test]
