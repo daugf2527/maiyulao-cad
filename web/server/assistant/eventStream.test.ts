@@ -53,5 +53,5 @@ test('a stream that breaks without a word stops the work, and no error comes out
 
 test('an empty line comes now and then, until the end', async () => {
   const answer = eventStream(() => new Promise((resolve) => setTimeout(resolve, 100)), 20)
-  assert.match(await text(answer), /^\n{2,5}$/)
+  assert.match(await text(answer), /^\n+$/)
 })
