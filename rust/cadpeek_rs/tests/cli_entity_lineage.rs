@@ -130,3 +130,74 @@ fn entity_lineage_branch_copies_do_not_alias() {
     assert_eq!(branches[0]["handle"], branches[1]["handle"]);
     assert_ne!(branches[0]["lineage"]["id"], branches[1]["lineage"]["id"]);
 }
+
+#[test]
+fn id_targets_are_checked_before_publication() {
+    let tmp = hermetic_tempdir();
+    let dir = tmp.path();
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        0., 0., 0., 100., 0., 0.,
+    )))
+    .unwrap();
+    DwgWriter::write_to_file(dir.join("in.dwg"), &doc).unwrap();
+    let rows = "rawEntities({lineage:true})";
+    let original = eval(dir, "in.dwg", rows);
+    let id = &original[0]["lineage"]["id"];
+    let action = format!("beginEdit().move({id},0,5).commit('move.dwg')");
+    eval(dir, "in.dwg", &action);
+    let moved = eval(dir, "move.dwg", rows);
+    assert_eq!(&moved[0]["lineage"]["id"], id);
+    let version = eval(dir, "move.dwg", "snapshotVersion()");
+    let cut = json!({"op":"break","lineage_id":id,"at":[30,5]});
+    for (ops, code) in [
+        (
+            json!([cut,{"op":"move","lineage_id":id,"etype":"LINE","delta":[1,0]}]),
+            "STALE_SOURCE",
+        ),
+        (
+            json!([{"op":"delete","lineage_id":id,"handle_hex":moved[0]["handle"],"etype":"LINE"}]),
+            "INVALID_ARGS",
+        ),
+        (
+            json!([{"op":"delete","lineage_id":"00000000000000000000000000000000","etype":"LINE"}]),
+            "STALE_SOURCE",
+        ),
+    ] {
+        let body = json!({"snapshot_version":version,"operations":ops});
+        std::fs::write(dir.join("edit.json"), body.to_string()).unwrap();
+        let result = hermetic_cmd()
+            .current_dir(dir)
+            .args([
+                "annotate",
+                "move.dwg",
+                "--edit",
+                "edit.json",
+                "-o",
+                "bad.dwg",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let err: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(err["error_code"], code, "{err}");
+        assert!(!dir.join("bad.dwg").exists());
+    }
+    edit(dir, "move.dwg", "cut.dwg", cut);
+    let parts = eval(dir, "cut.dwg", rows);
+    let ids = parts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| &p["lineage"]["id"])
+        .collect::<Vec<_>>();
+    edit(
+        dir,
+        "cut.dwg",
+        "join.dwg",
+        json!({"op":"join","lineage_ids":ids}),
+    );
+    let joined = eval(dir, "join.dwg", rows);
+    assert_eq!(joined[0]["lineage"]["parents"].as_array().unwrap().len(), 2);
+}

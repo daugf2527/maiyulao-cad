@@ -2403,16 +2403,7 @@ fn filled_polygons(
     contours: &[Vec<[f64; 2]>],
     to_xy: impl Fn(f64, f64) -> Option<[f64; 2]>,
 ) -> Vec<Vec<Vec<[f64; 2]>>> {
-    use cad_kernel::entity_geom::hatch::{bbox_contains, interior_probe_point, loop_bbox};
-    struct Shape {
-        world: Vec<[f64; 2]>,
-        ring: Vec<[f64; 2]>,
-        bbox: [f64; 4],
-        probe: [f64; 2],
-        area: f64,
-    }
-    let shapes: Vec<Shape> = contours
-        .iter()
+    let (world, rings): (Vec<Vec<_>>, Vec<Vec<_>>) = contours.iter()
         .filter_map(|contour| {
             let (world, mut ring): (Vec<_>, Vec<_>) = contour
                 .iter()
@@ -2424,53 +2415,22 @@ fn filled_polygons(
             if ring.first() != ring.last() {
                 ring.push(ring[0]);
             }
-            Some(Shape {
-                bbox: loop_bbox(&world)?,
-                probe: interior_probe_point(&world)?,
-                area: cad_kernel::contour_signed_area(&world).abs(),
-                world,
-                ring,
-            })
+            Some((world, ring))
         })
-        .collect();
-    let boxes = RTree::bulk_load(
-        shapes
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let [x0, y0, x1, y1] = s.bbox;
-                GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i)
-            })
-            .collect(),
-    );
-    let mut hole_of: Vec<Option<usize>> = vec![None; shapes.len()];
-    for (i, shape) in shapes.iter().enumerate() {
-        let around: Vec<usize> = boxes
-            .locate_in_envelope_intersecting(AABB::from_point(shape.probe))
-            .map(|node| node.data)
-            .filter(|&j| {
-                let outer = &shapes[j];
-                j != i
-                    && outer.area > shape.area * (1.0 + 1e-6)
-                    && bbox_contains(outer.bbox, shape.bbox)
-                    && cad_kernel::point_in_polygon(shape.probe[0], shape.probe[1], &outer.world)
-            })
-            .collect();
-        if around.len() % 2 == 1 {
-            hole_of[i] = around
-                .into_iter()
-                .min_by(|&a, &b| shapes[a].area.total_cmp(&shapes[b].area));
-        }
-    }
+        .unzip();
+    let nesting = cad_kernel::entity_geom::hatch::loop_nesting(&world);
     let mut polygons: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-    let mut slot: Vec<Option<usize>> = vec![None; shapes.len()];
+    let mut slot = vec![None; rings.len()];
     let mut holes = Vec::new();
-    for (i, shape) in shapes.into_iter().enumerate() {
-        match hole_of[i].filter(|&outer| hole_of[outer].is_none()) {
-            Some(outer) => holes.push((outer, shape.ring)),
+    for (i, ring) in rings.into_iter().enumerate() {
+        let Some(info) = nesting[i] else { continue };
+        match info.parent.filter(|&outer| !info.is_external()
+            && nesting[outer].is_some_and(|m| m.is_external()))
+        {
+            Some(outer) => holes.push((outer, ring)),
             None => {
                 slot[i] = Some(polygons.len());
-                polygons.push(vec![shape.ring]);
+                polygons.push(vec![ring]);
             }
         }
     }

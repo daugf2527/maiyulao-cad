@@ -21,7 +21,8 @@ declare namespace cad {
     offset?: Pt;
   }
   type PtLike = Pt | SnapExpr;
-  type TargetRef = string | EntityRef | EntityInfo | { handle_hex?: string; handle?: string; id?: string };
+  /** Existing objects may be selected by their live 32-digit lineage ID. */
+  type TargetRef = string | EntityRef | EntityInfo | RawEntityInfo | { handle_hex?: string; handle?: string; id?: string; lineage_id?: string };
 
   class EntityRef {
     readonly id: string;
@@ -177,9 +178,12 @@ declare namespace cad {
     decompileIR(opts?: { include_hidden?: boolean }): ConstructionIR;
     beginEdit(): EditTransaction;
     inspect(opts?: Opts): Result;
+    /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances. */
     query(opts?: Opts): Result;
+    /** source accepts a lineage ID or source_ref to measure one entity. */
     measure(opts?: Opts): Result;
     audit(opts?: Opts): Result;
+    /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
     render(out: string, opts?: Opts): Result;
     saveAs(out: string, opts?: { allowPartialHybrid?: boolean; reencode?: true }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
@@ -428,12 +432,14 @@ declare namespace cad {
   function loadIR(json: object | string): ConstructionIR;
   /** Inspect a drawing file, `.dst` sheet set, or list `.dxf`/`.dwg` files in a directory (read-only). */
   function inspect(fileOrDir: string, opts?: Opts): Result;
+  /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances. */
   function query(path: string, opts?: Opts): Result;
+  /** source accepts a lineage ID or source_ref to measure one entity. */
   function measure(path: string, opts?: Opts): Result;
   /** Pass a directory path to run multi-sheet index, title-block & callout reference consistency audit. */
   function audit(fileOrProjectDir: string, opts?: Opts): Result;
   function diff(a: string, b: string, opts?: Opts): Result;
-  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a source_ref) draws that item alone into a PNG. */
+  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a lineage ID or source_ref) draws that item alone into a PNG. */
   function render(path: string, out: string, opts?: Opts): Result;
   function schema(verb?: string): Result;
   function create(spec: object, out: string, opts?: Opts): Result;

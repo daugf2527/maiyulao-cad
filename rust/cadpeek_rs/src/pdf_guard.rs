@@ -424,16 +424,7 @@ pub(crate) fn image_rect_intersection_area(
         return 0.0;
     }
     let clipped = clip_polygon_rect(&quad, clip_rect);
-    if clipped.len() < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0_f64;
-    for i in 0..clipped.len() {
-        let a = clipped[i];
-        let b = clipped[(i + 1) % clipped.len()];
-        sum += a[0] * b[1] - b[0] * a[1];
-    }
-    (0.5 * sum).abs()
+    cad_kernel::contour_signed_area(&clipped).abs()
 }
 
 /// True when an RGB ink color is near-black paper plotting ink (safe to remap to ACI 7 for
@@ -469,6 +460,13 @@ mod tests {
             "q ".repeat(600)
         );
         scan_content_stream_q_depth(benign.as_bytes()).expect("benign q text must pass");
+    }
+
+    #[test]
+    fn image_clip_area_survives_large_page_translation() {
+        let o = 1_000_000_000.;
+        let page = Rect::new(o, o, o + 3., o + 2.);
+        assert_eq!(image_rect_intersection_area(Affine::translate((o, o)), 4., 3., page), 6.);
     }
 
     #[test]

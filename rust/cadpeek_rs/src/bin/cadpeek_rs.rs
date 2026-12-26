@@ -463,7 +463,7 @@ struct SvgArgs {
 struct MeasureArgs {
     /// Path to .dwg or .dxf file
     file: String,
-    /// Measure a native source_ref or a viewport path in paper units
+    /// Measure by lineage ID or source_ref (viewport paths use paper units)
     #[arg(long, conflicts_with_all = ["instances","loops","rooms","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir"])]
     source: Option<String>,
     /// Layout name (default: auto)
@@ -558,7 +558,7 @@ struct RenderArgs {
     stb_layers: Option<String>,
     #[command(flatten)]
     common: RenderCommonArgs,
-    /// Highlight a native entity or viewport path by source_ref in an isolated PNG
+    /// Highlight a lineage ID or native/viewport source_ref in an isolated PNG
     #[arg(long, conflicts_with_all = ["preview","tiles","split_frames","export_cad_dir","grid","ctb","layer","bbox","norm","labels_json"])]
     source: Option<String>,
     /// Output path (.jpg/.png/.pdf/.svg/.glb, or directory when --split-frames or --tiles is set)
@@ -793,7 +793,7 @@ AI AGENT NOTES:
         /// Path to .dwg/.dxf file (or catalog/drawing directory when --text is set)
         #[arg(value_name = "PATH")]
         file: String,
-        /// List native instances by hex handle or resolve a native or viewport source_ref
+        /// List instances by hex handle or resolve a 32-digit lineage ID or source_ref
         #[arg(long, conflicts_with_all = ["text","instances","include_blocks","include_properties","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes"])]
         source: Option<String>,
         /// Layout name (default: auto)

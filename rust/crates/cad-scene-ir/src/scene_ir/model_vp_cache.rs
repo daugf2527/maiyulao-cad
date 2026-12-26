@@ -2090,10 +2090,8 @@ pub(super) fn finalize_viewport_suffix(
             let shapes = clip_polygon_shapes_by_contours(&ent.points, &masks);
             let fragments = shapes.into_iter().filter_map(|shape| {
                 let perimeter: f64 = shape.iter().map(|c| polyline_perimeter(c, true)).sum();
-                let mut rings = shape.into_iter();
-                let outer = rings.next()?;
-                let holes: f64 = rings.map(|h| contour_signed_area(&h).abs()).sum();
-                let area = (contour_signed_area(&outer).abs() - holes).max(0.0);
+                let area = cad_kernel::geom2d::shape_net_area(&shape);
+                let outer = shape.into_iter().next()?;
                 Some((outer, perimeter * inv_vp_scale, area * inv_vp_scale2))
             });
             append_viewport_fragments(extra, std::mem::take(ent), fragments);

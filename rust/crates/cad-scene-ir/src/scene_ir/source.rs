@@ -937,16 +937,37 @@ pub fn run(
     let handle = u64::from_str_radix(hex, 16)
         .ok()
         .filter(|h| *h != 0)
-        .ok_or("InvalidArgs: expected nonzero hex handle or source_ref")?;
+        .ok_or("InvalidArgs: expected nonzero hex handle, source_ref or 32-digit lineage ID")?;
     if !exact && !matches!(action, Action::Query { .. }) {
-        return Err("InvalidArgs: use the complete source_ref returned by query".into());
+        return Err("InvalidArgs: use the complete source_ref returned by query or a lineage ID".into());
     }
-    let file_path = Path::new(file);
     let scene = load_or_build_scene_with_rotate(file, layout, rotate)?;
+    let target = if exact {
+        Target::Reference(selector)
+    } else {
+        Target::List
+    };
+    run_in_scene(file, &scene, handle, target, action).map_err(String::from)
+}
+
+/// A drawing-local persistent ID addresses a native object. It can only
+/// select an instance when exactly one host row represents that object.
+pub enum Target<'a> {
+    List,
+    Reference(&'a str),
+    UniqueHost,
+}
+
+pub fn run_in_scene(
+    file: &str,
+    scene: &NormalizedScene,
+    handle: u64,
+    target: Target<'_>,
+    action: Action<'_>,
+) -> Result<Value, crate::CadError> {
     let version = scene.doc_id()
         .ok_or("InputChanged: missing drawing snapshot")?;
-    crate::verify_file_snapshot_version(file_path, Some(version))?;
-    let model = scene.active_layout.eq_ignore_ascii_case("Model");
+    crate::verify_file_snapshot_version(Path::new(file), Some(version))?;
     let mut result = json!({"ok":true,"active_layout":scene.active_layout,"ucs_deg":scene.ucs_deg,
         "units":scene.units,"snapshot_version":version,"truncated":scene.truncated,
         "missing_xref_blocks":scene.missing_xref_blocks});
@@ -954,21 +975,19 @@ pub fn run(
     if !scene.xref_issues.is_empty() {
         result["xref_issues"] = json!(scene.xref_issues);
     }
-    if let Some((_, suffix)) = selector.split_once(".v") {
-        let index = suffix.split_once('.').and_then(|(i, _)| usize::from_str_radix(i, 16).ok())
-            .ok_or("StaleSource: invalid viewport reference")?;
-        return viewport_action(file, &scene, selector, index, action, result);
-    }
     let hits = scene.entities.iter().filter(|e| {
         e.handle == handle && !scene.space_scales.contains_key(&e.space) && e.etype != "VIEWPORT"
     });
-    if let Action::Query { offset, limit } = action {
-        if !exact {
+    let e = match target {
+        Target::List => {
+            let Action::Query { offset, limit } = action else {
+                return Err(crate::CadError::invalid_args("a handle only lists instances in query"));
+            };
             let mut total = 0usize;
             let mut rows = Vec::new();
             for e in hits {
                 if total >= offset && (limit == 0 || rows.len() < limit) {
-                    rows.push(evidence(&scene, e, &key(version, &scene, e)));
+                    rows.push(evidence(scene, e, &key(version, scene, e)));
                 }
                 total += 1;
             }
@@ -981,15 +1000,49 @@ pub fn run(
             result["entities"] = Value::Array(rows);
             return Ok(result);
         }
-    }
-    let mut selected = hits.filter(|e| key(version, &scene, e) == selector);
-    let e = selected
-        .next()
-        .ok_or("StaleSource: check drawing, XREF, layout and rotation")?;
-    if selected.next().is_some() {
-        return Err("AmbiguousSource: multiple rows share this identity".into());
-    }
-    result["entity"] = evidence(&scene, e, selector);
+        Target::Reference(selector) => {
+            if let Some((_, suffix)) = selector.split_once(".v") {
+                let index = suffix.split_once('.').and_then(|(i, _)| usize::from_str_radix(i, 16).ok())
+                    .ok_or("StaleSource: invalid viewport reference")?;
+                return viewport_action(file, scene, selector, index, action, result).map_err(Into::into);
+            }
+            let mut selected = hits.filter(|e| key(version, scene, e) == selector);
+            let e = selected.next().ok_or("StaleSource: check drawing, XREF, layout and rotation")?;
+            if selected.next().is_some() {
+                return Err(crate::CadError::ambiguous_source("multiple rows share this identity"));
+            }
+            result["entity"] = evidence(scene, e, selector);
+            e
+        }
+        Target::UniqueHost => {
+            if scene.truncated {
+                return Err(crate::CadError::ambiguous_source("cannot prove uniqueness in a truncated scene"));
+            }
+            let mut selected = hits.filter(|e| e.source_document_id == 0);
+            let e = selected.next().ok_or_else(|| crate::CadError::stale_source(
+                "lineage ID has no native row in this layout; check layout or use a viewport source_ref",
+            ))?;
+            if selected.next().is_some() {
+                return Err(crate::CadError::ambiguous_source(format!(
+                    "multiple instances or parts; query --source {handle:X} and specify one source_ref"
+                )));
+            }
+            result["entity"] = evidence(scene, e, &key(version, scene, e));
+            e
+        }
+    };
+    entity_action(file, scene, e, action, result)
+}
+
+fn entity_action(
+    file: &str,
+    scene: &NormalizedScene,
+    e: &SceneEntity,
+    action: Action<'_>,
+    mut result: Value,
+) -> Result<Value, crate::CadError> {
+    let version = scene.doc_id().ok_or("InputChanged: missing drawing snapshot")?;
+    let model = scene.active_layout.eq_ignore_ascii_case("Model");
     if matches!(action, Action::Query { .. }) {
         use super::spatial::Representation::*;
         if matches!(e.representation, DecodedProxy | ProxyStroke | ProxyText | ProxyExtent) {
@@ -1004,7 +1057,7 @@ pub fn run(
             presentation_detail(file, version, e, &mut result)?;
         }
     }
-    let clips: Vec<_> = model_clips(&scene, e).collect();
+    let clips: Vec<_> = model_clips(scene, e).collect();
     let mut projection = None;
     if !clips.is_empty() {
         if matches!(action, Action::Query { .. }) {

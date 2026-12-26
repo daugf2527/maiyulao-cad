@@ -9,7 +9,10 @@ use xxhash_rust::xxh3::xxh3_128;
 
 #[cfg(feature = "agent-compiler")]
 mod query;
+mod resolve;
 mod storage;
+mod targets;
+pub(super) use targets::Targets;
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -109,6 +109,7 @@ pub(super) struct Batch {
     pub propagated_hatches: HashMap<Handle, super::associative::HatchUpdate>,
     pub changes: Vec<Value>,
     pub(super) lineage: Vec<Event>,
+    pub(super) targets: super::lineage::Targets,
     pub actions: Vec<Change>,
     pub associations_updated: bool,
     pub new_linetypes: Vec<String>,
@@ -588,6 +589,7 @@ impl Batch {
                 self.lineage.truncate(checkpoint);
                 format!("InvalidArgs: operations[{i}]: {e}")
             })?;
+            self.targets.check(i, &self.lineage[checkpoint..])?;
             self.changes.push(change);
         }
         self.space = None;

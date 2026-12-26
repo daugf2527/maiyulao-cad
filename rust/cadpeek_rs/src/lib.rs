@@ -72,6 +72,7 @@ pub use cad_kernel::transform;
 /// Unified L2 Scene IR facade re-exporting `cad_scene_ir::scene_ir` plus lazy domain-hook
 /// registration and test-only cross-layer/render probes kept in `maiyulao-cad`.
 pub mod scene_ir {
+    pub mod source;
     pub use cad_scene_ir::scene_ir::*;
 
     pub fn build_normalized_scene(
