@@ -1,6 +1,7 @@
 //! Source runs follow paint order. Indexed scenes retain the actual ancestry,
 //! PDFs retain just a digest of each placement, and plain paint tracks neither.
-use acadrust::{entities::Insert, CadDocument};
+use crate::drawing::lineage::{scoped, Index};
+use acadrust::{entities::Insert, CadDocument, Handle};
 use cad_kernel::{origin::PaintOrigin, InsertCellSe3};
 use std::{ops::Range, path::Path, sync::Arc};
 use xxhash_rust::xxh3::Xxh3;
@@ -64,10 +65,10 @@ impl PdfPrimitives {
 pub(super) enum OriginPath {
     Off,
     Indexed(usize),
-    Pdf(u128),
+    Pdf { scope: u128, source: usize },
 }
 
-// Frame variable-length components explicitly. Zero denotes a missing parent handle.
+// Frame variable-length components explicitly. Zero is reserved for unplaced model entities.
 fn digest(parts: &[&[u8]]) -> u128 {
     let mut h = Xxh3::new();
     for part in parts {
@@ -77,31 +78,125 @@ fn digest(parts: &[&[u8]]) -> u128 {
     h.digest128().max(1)
 }
 
-impl OriginPath {
-    pub(super) fn pdf(doc: &CadDocument, path: &Path, layout: &str) -> Self {
+// Prepared XREF IDs start at one and stay local to this normalization. They
+// only select the source document, and never enter a persisted identity.
+const HOST: usize = 0;
+
+#[derive(Default)]
+pub(super) struct Sources {
+    host: Option<Index>,
+    xrefs: std::collections::HashMap<usize, Result<Option<Index>, crate::CadError>>,
+    pub(super) invalid: bool,
+}
+
+impl Sources {
+    pub(super) fn host(&mut self, doc: &CadDocument, path: &Path, layout: &str) -> OriginPath {
         let key = path.to_string_lossy();
-        // Layout preparation already captured the request identity, including
-        // resolved XREF dependencies. In-memory documents may lack a snapshot.
+        self.host = match Index::persisted(doc) {
+            Ok(index) => index
+                .or_else(|| crate::doc_loader::request_host_version(&key).map(Index::from_version)),
+            Err(error) => {
+                self.invalid = true;
+                crate::cad_trace!("render.lineage", "reason"=>error.to_string());
+                return OriginPath::Off;
+            }
+        };
+        if let Some(index) = &self.host {
+            // For a native model entity, PDF instance == query lineage ID.
+            // Other spaces and placements have separate namespaces.
+            let scope = if layout.eq_ignore_ascii_case("Model") {
+                0
+            } else {
+                digest(&[b"LAYOUT", &index.root().to_le_bytes(), layout.as_bytes()])
+            };
+            return OriginPath::Pdf {
+                scope,
+                source: HOST,
+            };
+        }
+        // Unversioned in-memory documents keep the original V1 namespace.
         let snapshot = crate::doc_loader::request_doc_id(&key);
-        Self::Pdf(digest(&[
+        let scope = digest(&[
             b"cad.paint.v1",
             snapshot.as_deref().unwrap_or(&key).as_bytes(),
             doc.header.fingerprint_guid.as_bytes(),
             doc.header.version_guid.as_bytes(),
             layout.as_bytes(),
-        ]))
-    }
-
-    pub(super) fn scoped(self, scope: &[u8], key: &[u8]) -> Self {
-        match self {
-            Self::Pdf(parent) if parent != 0 => {
-                Self::Pdf(digest(&[&parent.to_le_bytes(), scope, key]))
-            }
-            _ => self,
+        ]);
+        OriginPath::Pdf {
+            scope,
+            source: HOST,
         }
     }
 
-    pub(super) fn enter(self, index: &mut Origins, ins: &Insert, cell: &InsertCellSe3) -> Self {
+    pub(super) fn xref(
+        &mut self,
+        path: OriginPath,
+        source: usize,
+        xref: &crate::fidelity_ext::ResolvedXref,
+    ) -> OriginPath {
+        let OriginPath::Pdf { scope, .. } = path else {
+            return path;
+        };
+        let index = self
+            .xrefs
+            .entry(source)
+            .or_insert_with(|| Index::persisted(&xref.doc));
+        let scope = match index {
+            Ok(Some(index)) => {
+                digest(&[&scope.to_le_bytes(), b"XREF", &index.root().to_le_bytes()])
+            }
+            Ok(None) => digest(&[&scope.to_le_bytes(), b"XREF", xref.raw_xref_path.as_bytes()]),
+            Err(error) => {
+                self.invalid = true;
+                crate::cad_trace!("render.lineage", "reason"=>error.to_string());
+                return OriginPath::Off;
+            }
+        };
+        OriginPath::Pdf { scope, source }
+    }
+
+    fn index(&self, source: usize) -> Option<&Index> {
+        if source == HOST {
+            return self.host.as_ref();
+        }
+        self.xrefs.get(&source)?.as_ref().ok()?.as_ref()
+    }
+
+    pub(super) fn instance(&self, scope: u128, source: usize, handle: Handle) -> u128 {
+        let id = self
+            .index(source)
+            .map_or_else(|| u128::from(handle.value()), |index| index.id(handle));
+        scoped(scope, id)
+    }
+}
+
+impl OriginPath {
+    pub(super) fn viewport(self, sources: &Sources, vp: &acadrust::entities::Viewport) -> Self {
+        let Self::Pdf { scope, source } = self else {
+            return self;
+        };
+        let h = vp.common.handle;
+        let placed = if let Some(index) = sources.index(source) {
+            digest(&[
+                &scope.to_le_bytes(),
+                b"VIEWPORT",
+                &index.id(h).to_le_bytes(),
+            ])
+        } else {
+            digest(&[&scope.to_le_bytes(), b"VIEWPORT", &h.value().to_le_bytes()])
+        };
+        let scope = digest(&[&placed.to_le_bytes(), b"VP_ID", &vp.id.to_le_bytes()]);
+        Self::Pdf { scope, source }
+    }
+
+    pub(super) fn enter(
+        self,
+        index: &mut Origins,
+        ins: &Insert,
+        cell: &InsertCellSe3,
+        sources: &Sources,
+    ) -> Self {
         match self {
             Self::Off => Self::Off,
             Self::Indexed(parent) => {
@@ -110,31 +205,25 @@ impl OriginPath {
                     .push((parent, ins.block_name.clone(), cell.instance_key(ins)));
                 Self::Indexed(index.paths.len())
             }
-            Self::Pdf(parent) => {
-                if parent == 0 || ins.common.handle.is_null() {
-                    return Self::Pdf(0);
+            Self::Pdf { scope, source } => {
+                let handle = ins.common.handle;
+                if handle.is_null() {
+                    return Self::Off;
                 }
-                Self::Pdf(digest(&[
-                    &parent.to_le_bytes(),
+                let lineage = sources.index(source).map(|i| i.id(handle).to_le_bytes());
+                let native = handle.value().to_le_bytes();
+                let scope = digest(&[
+                    &scope.to_le_bytes(),
                     b"INSERT",
                     ins.block_name.as_bytes(),
-                    &ins.common.handle.value().to_le_bytes(),
+                    lineage
+                        .as_ref()
+                        .map_or(native.as_slice(), |id| id.as_slice()),
                     &cell.row.to_le_bytes(),
                     &cell.col.to_le_bytes(),
-                ]))
+                ]);
+                Self::Pdf { scope, source }
             }
-        }
-    }
-
-    pub(super) fn instance(parent: u128, handle: u64) -> u128 {
-        // Keep the shared placement prefix compressible. XOR is one-to-one
-        // within a placement. Zero is reserved, and the parent's own value
-        // cannot occur because a source handle is always nonzero.
-        let id = parent ^ u128::from(handle);
-        if id == 0 {
-            parent
-        } else {
-            id
         }
     }
 }
@@ -142,6 +231,7 @@ impl OriginPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drawing::lineage::{append, initialize, Event, Op};
     use crate::rich_ir::{
         build_rich_scene_ir_prepared, normalize::build_for_pdf, PreparedLayout, RichBuildOptions,
     };
@@ -160,9 +250,98 @@ mod tests {
         handle
     }
 
+    fn first_instance(doc: &CadDocument, file: &str) -> u128 {
+        let path = Path::new(file);
+        let prepared = PreparedLayout::prepare(doc, path, "Model", false, false).unwrap();
+        let (_, pdf) = build_for_pdf(doc, path, &prepared, &RichBuildOptions::default(), None);
+        pdf.origin(0).unwrap().instance
+    }
+
+    fn add_line(doc: &mut CadDocument) -> Handle {
+        doc.add_entity(EntityType::Line(Line::from_points(
+            Vector3::ZERO,
+            Vector3::UNIT_X,
+        )))
+        .unwrap()
+    }
+
+    #[test]
+    fn lineage_model_identity_survives_movement_and_save_as_but_not_a_split() {
+        let mut doc = CadDocument::new();
+        let first = add_line(&mut doc);
+        initialize(&mut doc).unwrap();
+        let original = first_instance(&doc, "before.dwg");
+        assert_eq!(original, Index::persisted(&doc).unwrap().unwrap().id(first));
+        let Some(EntityType::Line(line)) = doc.get_entity_mut(first) else {
+            panic!("missing test line")
+        };
+        line.start.y += 4.;
+        line.end.y += 4.;
+        assert_eq!(first_instance(&doc, "after.dxf"), original);
+        let other = add_line(&mut doc);
+        let split = Event::new(Op::Break, &[first], &[first, other]);
+        append(&mut doc, None, vec![split]).unwrap();
+        let replacement = first_instance(&doc, "split.dwg");
+        let current = Index::persisted(&doc).unwrap().unwrap();
+        assert_ne!(replacement, original);
+        assert_eq!(replacement, current.id(first));
+        assert_ne!(replacement, current.id(other));
+    }
+
+    #[test]
+    fn lineage_viewport_placement_is_separate_from_the_model_and_sibling_viewports() {
+        let mut doc = CadDocument::new();
+        let handle = add_line(&mut doc);
+        initialize(&mut doc).unwrap();
+        let mut sources = Sources::default();
+        let sheet = sources.host(&doc, Path::new("host.dwg"), "Sheet1");
+        let mut vp = acadrust::entities::Viewport::new();
+        vp.id = 2;
+        let ids = [doc.allocate_handle(), doc.allocate_handle()].map(|h| {
+            vp.common.handle = h;
+            let OriginPath::Pdf { scope, source } = sheet.viewport(&sources, &vp) else {
+                panic!("missing viewport identity")
+            };
+            sources.instance(scope, source, handle)
+        });
+        assert_ne!(ids[0], ids[1]);
+        assert!(!ids.contains(&sources.instance(0, HOST, handle)));
+    }
+
+    #[test]
+    fn lineage_external_and_host_handles_use_different_documents() {
+        let mut doc = CadDocument::new();
+        let handle = add_line(&mut doc);
+        initialize(&mut doc).unwrap();
+        let mut external = CadDocument::new();
+        assert_eq!(handle, add_line(&mut external));
+        initialize(&mut external).unwrap();
+        let mut sources = Sources::default();
+        let host = sources.host(&doc, Path::new("host.dwg"), "Model");
+        let child = crate::fidelity_ext::ResolvedXref {
+            block_name: "outside".into(),
+            raw_xref_path: "external.dwg".into(),
+            resolved_path: "external.dwg".into(),
+            is_overlay: false,
+            decode_ctx: crate::decode_ctx::DocDecodeCtx::from_doc(&external, None),
+            doc: Arc::new(external),
+            layer_states: Default::default(),
+            text_styles: Default::default(),
+            children: Vec::new(),
+        };
+        let OriginPath::Pdf { scope, source } = sources.xref(host, 1, &child) else {
+            panic!()
+        };
+        let id = sources.instance(scope, source, handle);
+        let xref = Index::persisted(&child.doc).unwrap().unwrap();
+        assert_eq!(sources.index(source).unwrap().id(handle), xref.id(handle));
+        assert_ne!(id, sources.instance(scope, HOST, handle));
+        assert_ne!(id, sources.instance(0, HOST, handle));
+    }
+
     #[test]
     fn pdf_origin_reserves_zero_and_keeps_sibling_handles_distinct() {
-        let values = [1, 2, 3, u64::MAX].map(|handle| OriginPath::instance(2, handle));
+        let values = [1, 2, 3, u128::MAX].map(|handle| scoped(2, handle));
         assert!(!values.contains(&0));
         assert_eq!(std::collections::HashSet::from(values).len(), values.len());
     }
@@ -193,6 +372,7 @@ mod tests {
             doc.add_entity(EntityType::Insert(Insert::new("outer", Vector3::ZERO)))
                 .unwrap();
         }
+        initialize(&mut doc).unwrap();
         let path = Path::new("array.dxf");
         let prepared = PreparedLayout::prepare(&doc, path, "Model", false, false).unwrap();
         let build = || {

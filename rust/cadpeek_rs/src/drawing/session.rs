@@ -945,6 +945,7 @@ impl NativeDrawingBuilder {
         let viewports_created: usize = sheets.iter().map(|l| l.viewports.len()).sum();
         layouts::create(&mut self.doc, sheets)?;
 
+        super::lineage::created(&mut self.doc, &mut self.batch)?;
         let published = super::publish_created(target, &format, &self.doc, &self.batch)?;
         if crate::cad_trace::is_enabled() {
             let out_short = crate::cad_trace::compact_path(out);

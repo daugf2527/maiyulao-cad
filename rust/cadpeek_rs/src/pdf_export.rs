@@ -79,6 +79,8 @@ pub struct PdfPageInfo {
     pub(crate) cycle_refs_count: usize,
     #[serde(skip)]
     pub(crate) depth_truncated_count: usize,
+    #[serde(skip)]
+    invalid_lineage: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -1661,6 +1663,7 @@ fn render_prepared_into_pdf_doc(
         missing_glyphs,
         cycle_refs_count: ir.cycle_refs_count,
         depth_truncated_count: ir.depth_truncated_count,
+        invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
     })
 }
 
@@ -1735,6 +1738,9 @@ fn finish_pdf(
     } = source;
     let path = Path::new(path_str);
     attach_page_outlines(&mut pdf_doc, &pages);
+    if pages.iter().any(|p| p.invalid_lineage) {
+        degraded_reasons.push("invalid_entity_lineage".into());
+    }
     let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
     let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
@@ -2173,6 +2179,9 @@ pub fn export_diff_redline_pdf(
         info.cycle_refs_count,
         info.depth_truncated_count,
     );
+    if info.invalid_lineage {
+        degraded_reasons.push("invalid_entity_lineage".into());
+    }
     let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), 1, &pdf_layers, &doc, &mut degraded_reasons)?;
     let missing_glyphs = info.missing_glyphs.clone();
     let bbox = Some(info.bbox);

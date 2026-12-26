@@ -1329,7 +1329,8 @@ API CONTRACT (`globalThis.cad`):
   - `doc.hiddenLayers()` -> `{ hidden_layer_entity_count, hidden_by_layer }`
   - `doc.snapshotVersion()` -> string
   - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, text?, height?, rotation?, block_name?, scale?, measurement?`)
-  - `doc.rawEntities({ type?, layer?, block?, include_hidden?, offset?, limit? })` -> unexploded top-level space entities (counts each INSERT as 1)
+  - `doc.rawEntities({ type?, layer?, block?, include_hidden?, offset?, limit?, lineage? })` -> unexploded top-level space entities (counts each INSERT as 1)
+  - With lineage:true each row includes a stable ID and direct parents. doc.lineage({id}) or doc.lineage({handle}) returns the birth operation, parents, children and retirement. Use id for retired entities. Unknown IDs return null.
   - `doc.texts({ layer?, regex?, include_hidden? })` -> `{ handle, type, layer, layer_hidden, layer_frozen, text, x, y, height, rotation, bbox }[]`
   - `doc.dimensions({ layer?, include_hidden? })` -> `{ handle, type, layer, display_text, numeric_text, actual_measurement, is_overridden, mismatch_delta, bbox }[]`
   - `doc.inserts({ block?, layer?, include_hidden? })` -> `{ handle, block, layer, x, y, scale, rotation, bbox, attrs }[]`
