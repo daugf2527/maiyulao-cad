@@ -54,6 +54,7 @@ fn record(
                 );
             }
         } else if let Some(rev) = &revision {
+            let revision_id = format!("{:032x}", rev.nonce);
             while cursor < end {
                 let event = rev
                     .events
@@ -64,7 +65,7 @@ fn record(
                     cad_trace::emit_entity(
                         "edit.input",
                         &format!("{:032x}", ids.id(Handle::new(h))),
-                        json!({"index":i,"operation":event.op,"handle":format!("{h:X}"),"published":published,"transition":cursor}),
+                        json!({"index":i,"operation":event.op,"handle":format!("{h:X}"),"published":published,"transition":cursor,"revision_id":revision_id}),
                     );
                 }
                 ids.apply(event, rev.nonce, cursor as u64)?;
@@ -72,7 +73,7 @@ fn record(
                     cad_trace::emit_entity(
                         "edit.output",
                         &format!("{:032x}", ids.id(Handle::new(h))),
-                        json!({"index":i,"operation":event.op,"handle":format!("{h:X}"),"published":published,"transition":cursor}),
+                        json!({"index":i,"operation":event.op,"handle":format!("{h:X}"),"published":published,"transition":cursor,"revision_id":revision_id}),
                     );
                 }
             }

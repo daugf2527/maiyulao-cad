@@ -3,11 +3,11 @@ import argparse
 import json
 import math
 import os
-from pathlib import Path
 import platform
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 CIRCLE = FIXTURES / "synthetic_refactor" / "circle.dxf"
@@ -83,7 +83,7 @@ def verify(binary, work):
         env["SystemRoot"] = os.environ["SystemRoot"]
 
     def run(*args):
-        proc = subprocess.run([str(exe), *args, "--json"], cwd=work, env=env,
+        proc = subprocess.run([str(exe), *args, "--json"], check=False, cwd=work, env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         require(proc.returncode == 0, f"{args} exit {proc.returncode}: {proc.stderr[-512:]!r}")
         try:

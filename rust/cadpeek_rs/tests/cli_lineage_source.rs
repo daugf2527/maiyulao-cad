@@ -302,7 +302,30 @@ fn trace_nested_placement_from_model_through_pdf_and_replay_without_writing() {
         false,
     );
     assert_eq!(failed["error_code"], "STALE_SOURCE");
+    traced(&["measure", "in.dwg", "--layout", "Model"], true);
     let before = std::fs::read(&log).unwrap();
+    let inner = rows[0]["placements"][1]["lineage_id"].as_str().unwrap();
+    let parents = traced(
+        &["doctor", "--replay", "run.jsonl", "--source", inner],
+        true,
+    );
+    assert!(parents["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["data"]["stage"] == "render.placement"
+            && e["data"]["detail"]["placements"][1]["lineage_id"] == inner));
+    let reference = m["entity"]["source_ref"].as_str().unwrap();
+    let lengths = traced(
+        &["doctor", "--replay", "run.jsonl", "--source", reference],
+        true,
+    );
+    assert!(lengths["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["data"]["stage"] == "measure.contribution"
+            && e["data"]["detail"]["length_before_xclip"] == m["length_xy"]));
     let events = traced(&["doctor", "--replay", "run.jsonl", "--source", id], true);
     assert_eq!(events["complete"], true);
     for stage in [

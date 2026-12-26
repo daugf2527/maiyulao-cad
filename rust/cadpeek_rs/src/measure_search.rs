@@ -172,6 +172,20 @@ struct QuantityScope<'a> {
     include_occluded: bool,
 }
 
+fn trace_contribution(
+    scene: &scene_ir::NormalizedScene,
+    ent: &scene_ir::SceneEntity,
+    contribution: scene_ir::length::LengthContribution,
+) {
+    let Some(version) = scene.doc_id() else { return };
+    let source = scene_ir::source::key(version, scene, ent);
+    crate::cad_trace::emit_entity("measure.contribution", &source, serde_json::json!({
+        "handle":ent.handle_hex, "kind":ent.etype, "source_document_id":ent.source_document_id,
+        "insert_handle_path":ent.insert_handle_path, "pdf_origin":ent.pdf_origin,
+        "length_before_xclip":contribution.length, "reason":contribution.reason,
+    }));
+}
+
 fn collect_quantities<'a>(
     scene: &'a scene_ir::NormalizedScene,
     scope: &QuantityScope<'_>,
@@ -216,6 +230,7 @@ fn collect_quantities<'a>(
     };
     let mut xclip = scene_ir::source::ModelClipTotals::new(scene, length_policy);
     let entities = if only == Some("blocks") { &[][..] } else { &scene.entities[..] };
+    let tracing = crate::cad_trace::is_enabled() && crate::cad_trace::is_recording_flow();
     for ent in entities {
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             continue;
@@ -245,6 +260,9 @@ fn collect_quantities<'a>(
             0.0
         } else {
             let contribution = length_policy.contribution(&scene.layers, ent);
+            if tracing {
+                trace_contribution(scene, ent, contribution);
+            }
             breakdown.add(contribution);
             if let Some(totals) = &mut xclip {
                 totals.add(ent, contribution)?;

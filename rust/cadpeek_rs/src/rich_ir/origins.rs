@@ -284,17 +284,7 @@ impl OriginPath {
 
 pub(super) fn log_placements(rows: Vec<crate::origin_index::OriginInstance>) {
     for row in rows {
-        crate::cad_trace::emit_entity(
-            "render.placement",
-            &row.instance,
-            serde_json::json!({
-                "handle": row.handle,
-                "lineage_id": row.lineage_id,
-                "insert_handle_path": row.insert_handle_path,
-                "kind": row.kind,
-                "parent": row.placements.first().and_then(|p| p.lineage_id.as_deref()),
-            }),
-        );
+        row.trace("render.placement");
     }
 }
 

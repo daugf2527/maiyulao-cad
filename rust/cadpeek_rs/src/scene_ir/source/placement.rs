@@ -120,18 +120,14 @@ pub fn origin_report(
     verify_file_snapshot_version_typed(Path::new(file), Some(&index.snapshot_version))?;
     if crate::cad_trace::is_enabled() {
         for row in &index.instances {
-            crate::cad_trace::emit_entity(
-                "query.placement",
-                &row.instance,
-                json!({
-                    "handle":row.handle,"lineage_id":row.lineage_id,"kind":row.kind,
-                    "insert_handle_path":row.insert_handle_path,"count":row.part_count,
-                    "parent":row.placements.first().and_then(|p|p.lineage_id.as_deref())
-                }),
-            );
+            row.trace("query.placement");
         }
     }
-    Ok(OriginReport { ok: true, index, returned })
+    Ok(OriginReport {
+        ok: true,
+        index,
+        returned,
+    })
 }
 
 fn compare(index: &OriginIndex, file: &str, filter: Option<&str>) -> Result<Returned, CadError> {

@@ -35,6 +35,34 @@ pub struct OriginInstance {
     pub pdf_origin: Option<cad_kernel::origin::PaintOrigin>,
 }
 
+impl OriginInstance {
+    /// Keep the complete placement chain without copying user-provided block names.
+    pub(crate) fn trace(&self, stage: &str) {
+        let placements: Vec<_> = self
+            .placements
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "handle":p.handle, "lineage_id":p.lineage_id, "row":p.row, "col":p.col,
+                    "source_document_id":p.source_document_id
+                })
+            })
+            .collect();
+        crate::cad_trace::emit_entity(
+            stage,
+            &self.instance,
+            serde_json::json!({
+                "handle":self.handle, "lineage_id":self.lineage_id, "kind":self.kind,
+                "insert_handle_path":self.insert_handle_path, "count":self.part_count,
+                "parent":self.placements.first().and_then(|p|p.lineage_id.as_deref()),
+                "placements":placements, "source_document_id":self.source_document_id,
+                "xref_depth":self.xref_depth, "viewport_handle":self.viewport_handle,
+                "viewport_id":self.viewport_id, "pdf_origin":self.pdf_origin
+            }),
+        );
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct OriginIndex {
     pub snapshot_version: String,

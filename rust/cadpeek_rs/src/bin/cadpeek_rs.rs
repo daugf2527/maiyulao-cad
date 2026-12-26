@@ -2571,6 +2571,9 @@ fn run_cli() -> Result<(), CadError> {
     } else {
         None
     };
+    if _identity_trace.is_some() {
+        _rust_core::cad_trace::emit("trace.step", json!({"stage":"cli.build","build_id":BUILD_ID}));
+    }
     let mut eval_failed = false;
     let result = run(cli, &raw_args, &mut eval_failed);
     if let Err(error) = &result {

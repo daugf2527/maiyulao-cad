@@ -38,6 +38,8 @@ pub fn run(
                 json!({
                     "ok":result.is_ok(),"error_code":result.as_ref().err().map(|e|e.classify().code),
                     "handle":entity["handle_hex"], "kind":entity["etype"],
+                    "source_document_id":entity["source_document_id"],
+                    "length_xy":result.as_ref().ok().and_then(|v|v.get("length_xy")),
                     "lineage_id":entity["lineage_id"], "source_ref":entity["source_ref"],
                     "instance":entity["instance"].as_str().or_else(||entity["pdf_origin"]["instance"].as_str()),
                     "insert_handle_path":entity["insert_handle_path"],

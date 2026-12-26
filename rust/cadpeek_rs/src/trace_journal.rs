@@ -53,6 +53,10 @@ fn matches_source(data: &Value, selector: &str) -> bool {
         ]
         .iter()
         .any(|&k| same(&detail[k]))
+        || same(&detail["pdf_origin"]["instance"])
+        || detail["placements"].as_array().is_some_and(|chain| {
+            chain.iter().any(|p| same(&p["lineage_id"]) || same(&p["handle"]))
+        })
         || detail["insert_handle_path"]
             .as_array()
             .is_some_and(|p| p.iter().any(same))

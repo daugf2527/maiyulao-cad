@@ -28,10 +28,10 @@ Windows PowerShell 可用 `$env:MAIYULAO_TRACE_JSONL = "$PWD\session.jsonl"` 开
 - lineage_id 跟踪对象的编辑历史。复制或打断可能产生新编号。用事件的 trace_id 查同次请求中的输入和输出。handle 只在对应文档内有意义，可能被复用。
 - instance 区分一次出图中的实际放置。placements 从外到内列出块、句柄、阵列行列和所在文档。外部参照的叶节点可能没有持久编号。请同时保留出图时的源图、外参、布局和索引。PDF 只存短标记，单独拿到 PDF 无法还原整条路径。
 - returned.outputs 列出回转对象。回转后使用新编号，pdf_origin 保留出图实例、类型和片段。一个实例可以拆出多条记录。matched 只表示来源标记在索引内匹配。核对真实 PDF 标记与几何请另用 [离线审计](../scripts/eval/pdf_entity_audit.md)。按原比例导入时，把出图返回的 model_mm_per_paper_mm 作为毫米图纸的 scale 传给 importPdf。
-- 索引适用于默认未裁剪的单一布局。instance 选取单个图元目前支持 Model 的查询、渲染和算量。重叠实例按路径与阵列位置区分。没有唯一对应时返回错误。嵌套块定义不提供按此编号直接修改的接口。
+- 命令行索引适用于默认未裁剪的 Model 布局。instance 选取单个图元目前支持 Model 的查询、渲染和算量。重叠实例按路径与阵列位置区分。没有唯一对应时返回错误。嵌套块定义不提供按此编号直接修改的接口。
 
 ## 读日志
 
 `doctor --replay session.jsonl --trace-id REQUEST_ID --offset 0 --limit 1000 --json` 按请求查看。按 source 过滤时只返回匹配的图元事件。失败请求也可能有结束记录，检查每条的 outcome 和编辑事件的 published。complete 表示选中的请求都已结束。truncated 为真时，下一页 offset 增加本页 events 的实际条数。截断的 JSON 行、跳号和不支持的版本会报错。普通诊断计入 diagnostics_skipped，仍可在原始日志按 trace_id 与 seq 对照。
 
-回放按记录顺序展示操作和来源关系，不执行原脚本，也不会重建历史几何。整图操作只有已埋点的步骤或片段，按来源的算量可查到单个对象。日志单文件上限 1 GiB，回放最多读取十万次请求、单行 64 KiB，每页最多 1000 条和 8 MiB 输入记录。长任务请在请求之间轮换日志，保留原图和成果文件。
+回放按记录顺序展示操作和来源关系，不执行原脚本，也不会重建历史几何。整图 Model 长度统计用 measure.contribution 记录所选范围内每行的原始贡献和原因。用单体查询得到的 source_ref 过滤，length_before_xclip 是裁剪和单位换算前的长度。面积和布局算量未逐条记录。编辑的输入和输出用 revision_id 和 transition 配对。日志单文件上限 1 GiB，回放最多读取十万次请求、单行 64 KiB，每页最多 1000 条和 8 MiB 输入记录。长任务请在请求之间轮换日志，保留原图和成果文件。
