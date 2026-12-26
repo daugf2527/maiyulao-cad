@@ -125,15 +125,13 @@ def test_15_2_cli_diff_annotate_rule_pack(tmp_path):
 
 
 def test_15_3_measure_auto_layout_consistent_between_stats_and_instances(tmp_path):
-    """#15.3: measure --layout auto picks identical layout for stats and --instances (CLI & MCP)."""
+    """#15.3: measure --layout auto picks identical layout for stats and --instances."""
     dxf = _make_multilayout_dxf(tmp_path / "measure_auto.dxf")
 
     cli_stats = json.loads(run_cli("measure", str(dxf), "--layout", "auto", "--json").stdout)
     cli_inst = json.loads(run_cli("measure", str(dxf), "--layout", "auto", "--instances", "--json").stdout)
     assert cli_stats["active_layout"] == cli_inst["active_layout"] == "Model"
     assert cli_inst.get("layout_selection_reason")
-
-    assert mcp_inst.get("layout_selection_reason")
 
 
 def test_15_4_cli_argument_errors_return_exit_2_and_invalid_args(tmp_path):

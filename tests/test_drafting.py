@@ -6,7 +6,7 @@ from pathlib import Path
 
 import ezdxf
 import pytest
-from test_edit_drawing import CLI, mcp, run
+from test_edit_drawing import CLI, run
 
 import cadpeek
 

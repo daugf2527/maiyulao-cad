@@ -6,7 +6,7 @@ from copy import deepcopy
 
 import ezdxf
 import pytest
-from test_edit_drawing import ROOT, mcp, run
+from test_edit_drawing import ROOT, run
 
 import cadpeek
 

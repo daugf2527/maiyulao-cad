@@ -4,7 +4,7 @@ import subprocess
 
 import ezdxf
 import pytest
-from test_edit_drawing import CLI, ROOT, mcp, run
+from test_edit_drawing import CLI, ROOT, run
 
 import cadpeek
 

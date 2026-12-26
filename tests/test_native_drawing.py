@@ -6,7 +6,7 @@ import cadpeek
 import ezdxf
 import pytest
 
-from test_edit_drawing import mcp, run
+from test_edit_drawing import run
 
 DETAIL = Path(__file__).resolve().parents[1] / "examples/detail-sheet.json"
 
