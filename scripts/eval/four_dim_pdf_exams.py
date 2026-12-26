@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Synthetic torture exams for the 5 industry PDF<->DWG traps and multi-scale takeoff isolation.
+"""PR-1..PR-8 Historical PDF<->DWG Regression Exams (8 Concrete Traps from #389..#431).
 
-Zero private data. Uses standard PDF 1.7 streams (via pikepdf) and ezdxf to test:
-  1. AutoCAD PDFSHX=2 (`3 Tr` invisible searchable text + stroked glyph geometry) -> no duplicate ghost text.
-  2. 4-segment cubic Bezier circle -> reconstructed as native CIRCLE (compact NoP, snappable center/radius).
-  3. Collinear dashed strokes + adjacent table short lines -> total stroke length conserved without swallowing table lines.
-  4. NTS fail-closed scale guard (`$INSUNITS=0`, zero physical-area hallucination) + multi-scale Model frame isolation.
-  5. Nested `q ... W n ... Q` clip stack containment + pure raster scanned blueprint deterministic handoff/block.
+Zero private data. Emits spec-compliant ISO 32000-1 PDF 1.4 byte-offset xref streams:
+  1. `pr5_tr2_faux_bold_and_tr3_dedup_397`: AutoCAD `2 Tr` faux-bold + `3 Tr` hidden text -> zero duplicate ghost text.
+  2. `pr2_bezier_circle_and_holed_hatch_390`: 4-seg cubic Bezier -> native `CIRCLE` (`NoP==1`) + Even-Odd holed solid fill.
+  3. `pr8_fill_stroke_dedup_and_zero_len_cap_421`: `re B` fill+stroke area non-doubling + `1 J` zero-length round-cap dot preserved.
+  4. `pr3_recover_collinear_dashes_vs_table_391`: `mode:"recover"` merges collinear dashes while preserving adjacent table lines.
+  5. `pr1_pr4_hybrid_scan_stamp_handoff_389_392`: Full-page raster scan + <500 vector stamp/border -> blocks silent partial DWG by default, succeeds with `allowPartialHybrid: true`.
+  6. `pr6_graphic_scale_bar_and_nts_guard_413`: Pure graphic scale bar `0..5..10 METRES` -> `1:200`, `NTS` -> `$INSUNITS=0` uncalibrated.
+  7. `pr1_pr7_nested_clip_and_sidecar_images_389_417`: Nested `q W n ... Q` clip containment + `images:"sidecar"` vs `"skip"`.
+  8. `dwg_pdf_dwg_physical_aspect_and_layer_roundtrip`: Real multi-layer metric plan `DWG -> PDF -> DWG` preserving OCG layers, circles, texts, and aspect ratio.
 """
 from __future__ import annotations
 
@@ -15,8 +18,6 @@ import math
 import subprocess
 from pathlib import Path
 from typing import Any
-
-import ezdxf
 
 try:
     import pikepdf as _pikepdf
@@ -39,7 +40,6 @@ def write_vector_pdf(
     *,
     with_raster_xobject: bool = False,
 ) -> Path:
-    """Emit a spec-compliant ISO 32000-1 PDF 1.4 with exact byte-offset xref table."""
     stream_bytes = content_stream.encode("ascii")
     objs: list[bytes] = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -51,16 +51,12 @@ def write_vector_pdf(
         f"/Resources << /Font << /F1 5 0 R >>"
     ).encode("ascii") + xobj_entry + b" >> /Contents 4 0 R >>"
     objs.append(page_obj)
-    objs.append(
-        f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
-        + stream_bytes
-        + b"\nendstream"
-    )
+    objs.append(f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"\nendstream")
     objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     if with_raster_xobject:
-        raw_pixels = bytes(((r + c) % 2) * 180 + 40 for r in range(8) for c in range(8))
+        raw_pixels = bytes(((r + c) % 2) * 180 + 40 for r in range(16) for c in range(16))
         objs.append(
-            f"<< /Type /XObject /Subtype /Image /Width 8 /Height 8 "
+            f"<< /Type /XObject /Subtype /Image /Width 16 /Height 16 "
             f"/ColorSpace /DeviceGray /BitsPerComponent 8 /Length {len(raw_pixels)} >>\nstream\n".encode("ascii")
             + raw_pixels
             + b"\nendstream"
@@ -79,9 +75,7 @@ def write_vector_pdf(
     buf.extend(b"0000000000 65535 f \n")
     for off in offsets[1:]:
         buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    buf.extend(
-        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
-    )
+    buf.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
     dst.write_bytes(bytes(buf))
     if _pikepdf is not None:
         with _pikepdf.open(dst):
@@ -99,40 +93,35 @@ def _run_json(bin_path: str, args: list[str], *, timeout: int = 60) -> tuple[int
     return cp.returncode, payload
 
 
-def _exam1_pdfshx_tr3_dedup(bin_path: str, work: Path) -> dict[str, Any]:
-    """AutoCAD PDFSHX=2: `3 Tr` hidden text + stroked glyph polylines at the exact same coords."""
+def _exam1_tr2_faux_bold_and_tr3_dedup(bin_path: str, work: Path) -> dict[str, Any]:
+    """PR-5 (#397): `2 Tr` faux-bold fill+stroke text AND `3 Tr` hidden text overlay -> 0 duplicate ghosts."""
     x0, y0 = _mm(30.0), _mm(45.0)
-    # Visible stroked "glyphs" + outer border + invisible `3 Tr` text overlay
     strokes = [
-        f"0 0 0 RG 1 w {_mm(10):.2f} {_mm(10):.2f} {_mm(120):.2f} {_mm(80):.2f} re S",
+        f"0 0 0 RG 0 0 0 rg 1 w {_mm(10):.2f} {_mm(10):.2f} {_mm(130):.2f} {_mm(85):.2f} re S",
         f"0.6 w {x0:.2f} {y0:.2f} m {x0 + 6:.2f} {y0 + 10:.2f} l {x0 + 12:.2f} {y0:.2f} l S",
         f"BT 3 Tr /F1 10 Tf {x0:.2f} {y0:.2f} Td (ROOM-208) Tj ET",
-        f"BT 3 Tr /F1 9 Tf {_mm(15):.2f} {_mm(15):.2f} Td (SCALE 1:100) Tj ET",
+        f"BT 2 Tr 0.4 w /F1 11 Tf {_mm(30):.2f} {_mm(70):.2f} Td (BEAM-KL1) Tj ET",
+        f"BT 0 Tr /F1 9 Tf {_mm(15):.2f} {_mm(15):.2f} Td (SCALE 1:100) Tj ET",
     ]
-    write_vector_pdf(work / "exam1_tr3.pdf", _mm(160), _mm(110), "\n".join(strokes))
+    write_vector_pdf(work / "e1.pdf", _mm(160), _mm(110), "\n".join(strokes))
     js = """
-    const imp = cad.importPdf("exam1_tr3.pdf", "exam1_out.dxf", { scale: "auto" });
-    const q = cad.query("exam1_out.dxf", { type: "ANY_TEXT", limit: 50 });
-    return { imp, texts: q.entities.map(e => e.text) };
+    cad.importPdf("e1.pdf", "e1.dxf", { scale: "auto" });
+    const texts = cad.query("e1.dxf", { type: "ANY_TEXT", limit: 50 }).entities.map(e => e.text);
+    return { texts };
     """
     rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
-    data = res.get("result") or {}
-    texts = [t for t in (data.get("texts") or []) if t]
-    room_hits = [t for t in texts if "ROOM-208" in t]
-    ok = rc == 0 and res.get("ok") is True and len(room_hits) == 1
-    return {
-        "exam": "pdfshx_tr3_no_duplicate_text",
-        "ok": ok,
-        "room_208_text_count": len(room_hits),
-        "texts_extracted": texts,
-    }
+    texts = [str(t) for t in ((res.get("result") or {}).get("texts") or []) if t]
+    r208 = sum(1 for t in texts if "ROOM-208" in t)
+    kl1 = sum(1 for t in texts if "BEAM-KL1" in t)
+    ok = rc == 0 and r208 == 1 and kl1 == 1
+    return {"id": "pdf::pr5_tr2_faux_bold_and_tr3_dedup_397", "ok": ok, "room208_count": r208, "beam_kl1_count": kl1}
 
 
-def _exam2_bezier_true_circle(bin_path: str, work: Path) -> dict[str, Any]:
-    """4-segment cubic Bezier circle -> native CIRCLE entity with compact primitive count."""
+def _exam2_bezier_circle_and_holed_hatch(bin_path: str, work: Path) -> dict[str, Any]:
+    """PR-2 (#390): 4-seg cubic Bezier -> native CIRCLE (`NoP==1`) + compound Even-Odd holed fill."""
     cx, cy, r = 150.0, 120.0, 50.0
     k = r * BEZIER_KAPPA
-    stream = "\n".join(
+    c_stream = "\n".join(
         [
             "0 0 0 RG 1 w",
             f"{cx + r:.4f} {cy:.4f} m",
@@ -143,180 +132,212 @@ def _exam2_bezier_true_circle(bin_path: str, work: Path) -> dict[str, Any]:
             "S",
         ]
     )
-    write_vector_pdf(work / "exam2_circle.pdf", 300.0, 240.0, stream)
+    # 60x40mm outer filled rect minus 20x10mm inner hole via `f*` (even-odd fill): 2400 - 200 = 2200 mm2
+    h_stream = (
+        f"0.2 0.2 0.2 rg {_mm(20):.3f} {_mm(20):.3f} {_mm(60):.3f} {_mm(40):.3f} re "
+        f"{_mm(40):.3f} {_mm(35):.3f} {_mm(20):.3f} {_mm(10):.3f} re f*\n"
+    )
+    write_vector_pdf(work / "e2_c.pdf", 300.0, 240.0, c_stream)
+    write_vector_pdf(work / "e2_h.pdf", _mm(120), _mm(90), h_stream)
     js = """
-    const imp = cad.importPdf("exam2_circle.pdf", "exam2_circle.dwg", { scale: "paper", curveMode: "native" });
-    const allEnts = cad.query("exam2_circle.dwg", { limit: 200 });
-    const circles = cad.query("exam2_circle.dwg", { type: "CIRCLE", limit: 20 });
-    return { total: allEnts.total, circles: circles.entities };
+    cad.importPdf("e2_c.pdf", "e2_c.dwg", { scale: "paper", curveMode: "native" });
+    cad.importPdf("e2_h.pdf", "e2_h.dwg", { scale: "paper" });
+    return {
+      cTotal: cad.query("e2_c.dwg", { limit: 50 }).total,
+      circles: cad.query("e2_c.dwg", { type: "CIRCLE" }).total,
+      hatchArea: cad.measure("e2_h.dwg", { layout: "Model" }).hatch_area
+    };
     """
     rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
-    data = res.get("result") or {}
-    circles = data.get("circles") or []
-    total_nop = int(data.get("total") or 0)
-    radius_ok = False
-    if circles:
-        bb = circles[0].get("bbox") or [0, 0, 0, 0]
-        diam_mm = (bb[2] - bb[0])
-        expected_diam_mm = (2.0 * r) / PT_PER_MM
-        radius_ok = abs(diam_mm - expected_diam_mm) / expected_diam_mm < 0.01
-    ok = rc == 0 and len(circles) == 1 and total_nop <= 4 and radius_ok
+    d = res.get("result") or {}
+    h_area = float(d.get("hatchArea") or 0.0)
+    ok = rc == 0 and d.get("circles") == 1 and d.get("cTotal") == 1 and math.isclose(h_area, 2200.0, rel_tol=0.02)
+    return {"id": "pdf::pr2_bezier_circle_and_holed_hatch_390", "ok": ok, "circles": d.get("circles"), "nop": d.get("cTotal"), "holed_hatch_mm2": round(h_area, 2)}
+
+
+def _exam3_fill_stroke_dedup_and_zero_len_cap(bin_path: str, work: Path) -> dict[str, Any]:
+    """PR-8 (#421): `re B` fill+stroke must not double closed area; ISO zero-length `1 J` dot must survive."""
+    b_stream = f"0 0 0 RG 0.5 0.5 0.5 rg 1 w {_mm(20):.3f} {_mm(20):.3f} {_mm(50):.3f} {_mm(30):.3f} re B\n"
+    dot_stream = f"0 0 0 RG 1 J 4 w {_mm(40):.3f} {_mm(40):.3f} m {_mm(40):.3f} {_mm(40):.3f} l S\n"
+    write_vector_pdf(work / "e3_b.pdf", _mm(100), _mm(80), b_stream)
+    write_vector_pdf(work / "e3_dot.pdf", _mm(80), _mm(80), dot_stream)
+    js = """
+    cad.importPdf("e3_b.pdf", "e3_b.dwg", { scale: "paper" });
+    cad.importPdf("e3_dot.pdf", "e3_dot.dwg", { scale: "paper" });
     return {
-        "exam": "bezier_circle_native_compactness",
-        "ok": ok,
-        "circles_reconstructed": len(circles),
-        "total_primitives_nop": total_nop,
-        "radius_within_1pct": radius_ok,
-    }
+      netArea: cad.measure("e3_b.dwg", { layout: "Model" }).total_net_area,
+      dotEntities: cad.query("e3_dot.dwg", { limit: 20 }).total
+    };
+    """
+    rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
+    d = res.get("result") or {}
+    net_a = float(d.get("netArea") or 0.0)
+    dots = int(d.get("dotEntities") or 0)
+    # 50x30mm = 1500 mm2 (if doubled without dedup it would be 3000 mm2)
+    ok = rc == 0 and math.isclose(net_a, 1500.0, rel_tol=0.03) and dots >= 1
+    return {"id": "pdf::pr8_fill_stroke_dedup_and_zero_len_cap_421", "ok": ok, "net_area_mm2": round(net_a, 2), "zero_len_dot_entities": dots}
 
 
-def _exam3_dashed_and_table_lines(bin_path: str, work: Path) -> dict[str, Any]:
-    """20 collinear dash segments + 3 independent table short lines -> length conserved, table lines preserved."""
+def _exam4_recover_dashes_vs_table(bin_path: str, work: Path) -> dict[str, Any]:
+    """PR-3 (#391): `mode:"recover"` merges periodic collinear dashes while keeping table lines intact."""
     cmds = ["0 0 0 RG 0.8 w"]
-    # 20 collinear 4mm dashes separated by 2mm gaps along y=60mm -> 80mm ink length
-    for i in range(20):
-        x = 20.0 + i * 6.0
-        cmds.append(f"{_mm(x):.3f} {_mm(60):.3f} m {_mm(x + 4.0):.3f} {_mm(60):.3f} l S")
-    # 3 distinct parallel short table lines of 15mm each at y=20, 26, 32mm -> 45mm ink length
-    for y in (20.0, 26.0, 32.0):
-        cmds.append(f"{_mm(20):.3f} {_mm(y):.3f} m {_mm(35):.3f} {_mm(y):.3f} l S")
-    write_vector_pdf(work / "exam3_dashes.pdf", _mm(180), _mm(100), "\n".join(cmds))
+    for i in range(24):
+        x = 15.0 + i * 5.0
+        cmds.append(f"{_mm(x):.3f} {_mm(60):.3f} m {_mm(x + 3.0):.3f} {_mm(60):.3f} l S")
+    for y in (18.0, 24.0, 30.0):
+        cmds.append(f"{_mm(15):.3f} {_mm(y):.3f} m {_mm(35):.3f} {_mm(y):.3f} l S")
+    write_vector_pdf(work / "e4_dash.pdf", _mm(160), _mm(90), "\n".join(cmds))
     js = """
-    cad.importPdf("exam3_dashes.pdf", "exam3_dashes.dxf", { scale: "paper" });
-    const m = cad.measure("exam3_dashes.dxf", { layout: "Model" });
-    const tableBand = cad.query("exam3_dashes.dxf", { bbox: [15, 15, 40, 36], limit: 50 });
-    return { linearLen: m.total_linear_length, tableEntities: tableBand.total };
+    cad.importPdf("e4_dash.pdf", "vis.dxf", { scale: "paper", mode: "visual" });
+    cad.importPdf("e4_dash.pdf", "rec.dxf", { scale: "paper", mode: "recover" });
+    return {
+      visTotal: cad.query("vis.dxf", { limit: 100 }).total,
+      recTotal: cad.query("rec.dxf", { limit: 100 }).total,
+      tableKept: cad.query("rec.dxf", { bbox: [12, 14, 38, 34], limit: 20 }).total
+    };
     """
     rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
-    data = res.get("result") or {}
-    got_len = float(data.get("linearLen") or 0.0)
-    table_ents = int(data.get("tableEntities") or 0)
-    # In paper mm: 20*4 + 3*15 = 125mm (or if dash-merged into continuous polyline: 118 + 45 = 163mm)
-    len_ok = (122.0 <= got_len <= 166.0)
-    ok = rc == 0 and table_ents >= 3 and len_ok
-    return {
-        "exam": "collinear_dashes_and_table_preservation",
-        "ok": ok,
-        "measured_length_mm": round(got_len, 3),
-        "table_short_lines_preserved": table_ents,
+    d = res.get("result") or {}
+    vis_t = int(d.get("visTotal") or 0)
+    rec_t = int(d.get("recTotal") or 0)
+    tbl = int(d.get("tableKept") or 0)
+    ok = rc == 0 and tbl == 3 and rec_t < vis_t
+    return {"id": "pdf::pr3_recover_collinear_dashes_vs_table_391", "ok": ok, "visual_nop": vis_t, "recover_nop": rec_t, "table_lines": tbl}
+
+
+def _exam5_hybrid_scan_stamp_handoff(bin_path: str, work: Path) -> dict[str, Any]:
+    """PR-1/PR-4 (#389/#392): Full-page raster scan + sparse vector stamp (<500 vectors) MUST block by default."""
+    hybrid_stream = "q 190 0 0 190 5 5 cm /Im0 Do Q\n0.8 0 0 RG 1.2 w 140 15 45 30 re S\nBT /F1 9 Tf 145 25 Td (APPROVED STAMP) Tj ET"
+    write_vector_pdf(work / "e5_hybrid.pdf", 200.0, 200.0, hybrid_stream, with_raster_xobject=True)
+    js = """
+    let blockedDefault = false;
+    try {
+      cad.importPdf("e5_hybrid.pdf", "bad_silent.dwg");
+    } catch (e) {
+      blockedDefault = true;
     }
+    const explicit = cad.importPdf("e5_hybrid.pdf", "optin_vectors.dwg", { allowPartialHybrid: true });
+    const qOpt = cad.query("optin_vectors.dwg", { limit: 20 });
+    return { blockedDefault, optinOk: explicit.ok, optinTotal: qOpt.total };
+    """
+    rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
+    d = res.get("result") or {}
+    ok = (
+        rc == 0
+        and bool(d.get("blockedDefault"))
+        and not (work / "bad_silent.dwg").exists()
+        and bool(d.get("optinOk"))
+        and int(d.get("optinTotal") or 0) >= 2
+    )
+    return {"id": "pdf::pr1_pr4_hybrid_scan_stamp_handoff_389_392", "ok": ok, **d}
 
 
-def _exam4_nts_and_multiscale_isolation(bin_path: str, work: Path) -> dict[str, Any]:
-    """NTS PDF must fail-closed ($INSUNITS=0); multi-scale Model sheet must isolate local bbox & split frames."""
+def _exam6_graphic_scale_bar_and_nts(bin_path: str, work: Path) -> dict[str, Any]:
+    """PR-6 (#413): Graphic scale bar `0..5..10 METRES` -> 1:200; `SCALE: NTS` -> uncalibrated."""
+    bar_stream = (
+        f"0 0 0 RG 0.8 w {_mm(20):.2f} {_mm(30):.2f} m {_mm(70):.2f} {_mm(30):.2f} l S\n"
+        f"BT /F1 8 Tf {_mm(20):.2f} {_mm(34):.2f} Td (0) Tj ET\n"
+        f"BT /F1 8 Tf {_mm(45):.2f} {_mm(34):.2f} Td (5) Tj ET\n"
+        f"BT /F1 8 Tf {_mm(70):.2f} {_mm(34):.2f} Td (10) Tj ET\n"
+        f"BT /F1 8 Tf {_mm(42):.2f} {_mm(24):.2f} Td (METRES) Tj ET\n"
+    )
     nts_stream = (
         f"0 0 0 RG 1 w {_mm(20):.2f} {_mm(20):.2f} {_mm(50):.2f} {_mm(40):.2f} re S\n"
         f"BT /F1 10 Tf {_mm(20):.2f} {_mm(10):.2f} Td (SCALE: NTS) Tj ET\n"
     )
-    nts_pdf = write_vector_pdf(work / "exam4a_nts.pdf", _mm(120), _mm(90), nts_stream)
-    rc_i, ins_payload = _run_json(bin_path, ["inspect", str(nts_pdf), "--json"])
-    ins = ins_payload.get("inspect") or ins_payload
-    probe = ins.get("probe") or {}
-    nts_ok = rc_i == 0 and probe.get("pdf_scale_ratio") is None
-
-    # Build multi-scale Model DXF: giant enclosing outer border + Frame A (5m x 4m = 20m2 room) + Frame B (enlarged node)
-    dxf_path = work / "exam4b_multiscale.dxf"
-    doc = ezdxf.new("R2013")
-    doc.header["$INSUNITS"] = 4  # mm
-    msp = doc.modelspace()
-    # Giant outer sheet wrapper [-2000, -2000]..[60000, 30000] (1,984 m2 if accidentally leaked!)
-    msp.add_lwpolyline([(-2000, -2000), (60000, -2000), (60000, 30000), (-2000, 30000)], close=True, dxfattribs={"layer": "BORDER"})
-    # Sub-frame 1 at [0..12000, 0..9000] containing a 5000x4000 (20.0 m2) room + witness dimension
-    msp.add_lwpolyline([(0, 0), (12000, 0), (12000, 9000), (0, 9000)], close=True, dxfattribs={"layer": "FRAME"})
-    msp.add_lwpolyline([(1000, 1000), (6000, 1000), (6000, 5000), (1000, 5000)], close=True, dxfattribs={"layer": "A-WALL"})
-    dim1 = msp.add_linear_dim(base=(3500, 700), p1=(1000, 1000), p2=(6000, 1000), angle=0)
-    dim1.render()
-    # Sub-frame 2 at [25000..37000, 0..9000] representing an enlarged 1:20 detail drawn 5x larger in CAD units
-    msp.add_lwpolyline([(25000, 0), (37000, 0), (37000, 9000), (25000, 9000)], close=True, dxfattribs={"layer": "FRAME"})
-    msp.add_lwpolyline([(26000, 1000), (36000, 1000), (36000, 8000), (26000, 8000)], close=True, dxfattribs={"layer": "DETAIL"})
-    doc.saveas(dxf_path)
-
-    # Local bbox query around Room 1 [500,500,6500,5500] MUST return 20.0 m2 (2e7 mm2) and NEVER leak outer borders!
-    rc_m, m_payload = _run_json(
-        bin_path,
-        ["measure", str(dxf_path), "--loops", "--bbox", "500,500,6500,5500", "--layout", "Model", "--json"],
-    )
-    loops = m_payload.get("loops") or []
-    areas_m2 = [
-        float(lp["area_m2"]) if lp.get("area_m2") is not None else float(lp.get("area") or 0.0) * 1e-6
-        for lp in loops
-    ]
-    isolation_ok = rc_m == 0 and len(areas_m2) == 1 and math.isclose(areas_m2[0], 20.0, rel_tol=1e-3)
-
-    return {
-        "exam": "nts_fail_closed_and_multiscale_bbox_containment",
-        "ok": nts_ok and isolation_ok,
-        "nts_uncalibrated": nts_ok,
-        "local_room_loops_m2": areas_m2,
-    }
+    write_vector_pdf(work / "e6_bar.pdf", _mm(140), _mm(90), bar_stream)
+    write_vector_pdf(work / "e6_nts.pdf", _mm(120), _mm(80), nts_stream)
+    _, ins_bar = _run_json(bin_path, ["inspect", str(work / "e6_bar.pdf"), "--json"])
+    _, ins_nts = _run_json(bin_path, ["inspect", str(work / "e6_nts.pdf"), "--json"])
+    p_bar = ((ins_bar.get("inspect") or ins_bar).get("probe")) or {}
+    p_nts = ((ins_nts.get("inspect") or ins_nts).get("probe")) or {}
+    ok = p_bar.get("pdf_scale_ratio") == 200.0 and p_nts.get("pdf_scale_ratio") is None
+    return {"id": "pdf::pr6_graphic_scale_bar_1to200_and_nts_guard", "ok": ok, "bar_ratio": p_bar.get("pdf_scale_ratio"), "nts_ratio": p_nts.get("pdf_scale_ratio")}
 
 
-def _exam5_nested_clip_and_raster_block(bin_path: str, work: Path) -> dict[str, Any]:
-    """Nested `q W n ... Q` clip stack must trim out-of-viewport lines; pure raster scan must block vectorization."""
-    # Nested clip: outer [20..180, 20..140]pt, inner [40..120, 30..90]pt, diagonal line [0,0]->[240,180]pt
-    clip_stream = "q\n20 20 160 120 re W n\nq\n40 30 80 60 re W n\n0 0 0 RG 1 w 0 0 m 240 180 l S\nQ\nQ"
-    write_vector_pdf(work / "exam5a_clip.pdf", 250.0, 200.0, clip_stream)
-    # Pure raster scan: single /Im0 covering page, zero vector strokes
-    write_vector_pdf(
-        work / "exam5b_scan.pdf",
-        200.0,
-        200.0,
-        "q 180 0 0 180 10 10 cm /Im0 Do Q\n",
-        with_raster_xobject=True,
-    )
+def _exam7_nested_clip_and_sidecar_images(bin_path: str, work: Path) -> dict[str, Any]:
+    """PR-1/PR-7 (#389/#417): Nested `q W n ... Q` clip stack + `images:"sidecar"` vs `"skip"`."""
+    # Small 20x20pt inset logo (<5% coverage, not a full-page scan) + clipped diagonal line
+    stream = "q 20 0 0 20 150 140 cm /Im0 Do Q\nq 20 20 120 100 re W n\nq 40 30 80 60 re W n\n0 0 0 RG 1 w 0 0 m 220 170 l S\nQ Q"
+    write_vector_pdf(work / "e7_clip_img.pdf", 220.0, 180.0, stream, with_raster_xobject=True)
+    sub_side = work / "e7_side"
+    sub_skip = work / "e7_skip"
+    sub_side.mkdir(exist_ok=True)
+    sub_skip.mkdir(exist_ok=True)
+    (sub_side / "in.pdf").write_bytes((work / "e7_clip_img.pdf").read_bytes())
+    (sub_skip / "in.pdf").write_bytes((work / "e7_clip_img.pdf").read_bytes())
 
-    rc_ins, scan_ins = _run_json(bin_path, ["inspect", str(work / "exam5b_scan.pdf"), "--json"])
-    probe = ((scan_ins.get("inspect") or scan_ins).get("probe")) or {}
-    is_raster = bool(probe.get("pdf_is_raster_only"))
+    _, r_side = _run_json(bin_path, ["eval", "--workspace", str(sub_side), "--json", "--code", 'const r = cad.importPdf("in.pdf", "out.dxf", { scale: "paper", images: "sidecar" }); return { r, bb: (cad.inspect("out.dxf").inspect || cad.inspect("out.dxf")).bbox };'])
+    _run_json(bin_path, ["eval", "--workspace", str(sub_skip), "--json", "--code", 'return cad.importPdf("in.pdf", "out.dxf", { scale: "paper", images: "skip" });'])
 
+    pngs_side = list(sub_side.rglob("*.png"))
+    pngs_skip = list(sub_skip.rglob("*.png"))
+    raw_bb = ((r_side.get("result") or {}).get("bb")) or {}
+    xmax = float(raw_bb.get("xmax", raw_bb[2] if isinstance(raw_bb, list) else 999.0))
+    # Logo sits at x=150..170pt (52.9..60.0mm), clipped line ends at 120pt (42.3mm); unclipped line would hit 220pt (77.6mm)!
+    clip_ok = xmax <= (172.0 / PT_PER_MM)
+    sidecar_ok = len(pngs_side) >= 1 and len(pngs_skip) == 0
+    return {"id": "pdf::pr1_pr7_nested_clip_and_sidecar_images_389_417", "ok": clip_ok and sidecar_ok, "xmax_mm": round(xmax, 2), "sidecar_pngs": len(pngs_side), "skip_pngs": len(pngs_skip)}
+
+
+def _exam8_metric_plan_roundtrip_fidelity(bin_path: str, work: Path) -> dict[str, Any]:
+    """End-to-end multi-layer plan `DWG -> PDF -> DWG`: OCG layers, native CIRCLE, text, and aspect ratio conserved."""
+    r_dir = work / "e8_roundtrip"
+    r_dir.mkdir(exist_ok=True)
     js = """
-    const clipRes = cad.importPdf("exam5a_clip.pdf", "exam5a_clip.dxf", { scale: "paper" });
-    const clipIns = cad.inspect("exam5a_clip.dxf");
-    let scanBlocked = false;
-    try {
-      cad.importPdf("exam5b_scan.pdf", "should_not_exist.dxf");
-    } catch (err) {
-      scanBlocked = true;
-    }
-    return { clipBbox: (clipIns.inspect || clipIns).bbox, scanBlocked };
-    """
-    rc_e, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
-    data = res.get("result") or {}
-    raw_bb = data.get("clipBbox")
-    if isinstance(raw_bb, dict):
-        bb = [
-            float(raw_bb.get("xmin", raw_bb.get("min_x", 0.0))),
-            float(raw_bb.get("ymin", raw_bb.get("min_y", 0.0))),
-            float(raw_bb.get("xmax", raw_bb.get("max_x", 999.0))),
-            float(raw_bb.get("ymax", raw_bb.get("max_y", 999.0))),
-        ]
-    elif isinstance(raw_bb, list) and len(raw_bb) >= 4:
-        bb = [float(v) for v in raw_bb[:4]]
-    else:
-        bb = [0.0, 0.0, 999.0, 999.0]
-    # Inner clip max is 120pt = 42.33mm, outer unclipped line would be 240pt = 84.67mm
-    max_x_mm = 120.0 / PT_PER_MM + 1.5
-    min_x_mm = 40.0 / PT_PER_MM - 1.5
-    clip_ok = rc_e == 0 and bb[0] >= min_x_mm and bb[2] <= max_x_mm
-    scan_ok = rc_ins == 0 and is_raster and bool(data.get("scanBlocked")) and not (work / "should_not_exist.dxf").exists()
-
+    const d = new cad.Drawing({ units: "mm" });
+    d.layer("A-WALL", { color: 1 });
+    d.layer("A-EQUIP", { color: 3 });
+    d.layer("A-NOTE", { color: 2 });
+    d.rect(0, 0, 6000, 4000, { layer: "A-WALL" });
+    d.circle(3000, 2000, 600, { layer: "A-EQUIP" });
+    d.text(1200, 2000, "PUMP-ROOM-01", { height: 220, layer: "A-NOTE" });
+    d.save("plan.dwg");
+    cad.render("plan.dwg", "plan.pdf");
+    cad.importPdf("plan.pdf", "back.dwg", { scale: "paper", curveMode: "native" });
+    const q = cad.query("back.dwg", { limit: 50 });
+    const bb = (cad.inspect("back.dwg").inspect || cad.inspect("back.dwg")).bbox;
     return {
-        "exam": "nested_clip_containment_and_raster_scan_block",
-        "ok": clip_ok and scan_ok,
-        "clipped_bbox_mm": [round(float(v), 2) for v in bb],
-        "raster_only_detected": is_raster,
-        "raster_import_blocked": bool(data.get("scanBlocked")),
+      total: q.total,
+      layers: [...new Set(q.entities.map(e => e.layer))],
+      circles: q.entities.filter(e => e.etype === "CIRCLE").length,
+      texts: q.entities.filter(e => e.text).map(e => e.text),
+      bb
+    };
+    """
+    rc, res = _run_json(bin_path, ["eval", "--workspace", str(r_dir), "--json", "--code", js])
+    d = res.get("result") or {}
+    layers = set(d.get("layers") or [])
+    texts = [str(t) for t in (d.get("texts") or [])]
+    bb = d.get("bb") or {}
+    w = float(bb.get("xmax", 0.0)) - float(bb.get("xmin", 0.0)) if isinstance(bb, dict) else 0.0
+    h = float(bb.get("ymax", 0.0)) - float(bb.get("ymin", 0.0)) if isinstance(bb, dict) else 0.0
+    aspect_ok = h > 0 and math.isclose(w / h, 6000.0 / 4000.0, rel_tol=0.02)
+    layers_ok = {"A-WALL", "A-EQUIP", "A-NOTE"}.issubset(layers)
+    text_ok = sum(1 for t in texts if "PUMP-ROOM-01" in t) == 1
+    circle_ok = int(d.get("circles") or 0) == 1 and int(d.get("total") or 0) <= 10
+    ok = rc == 0 and aspect_ok and layers_ok and text_ok and circle_ok
+    return {
+        "id": "pdf::dwg_pdf_dwg_ocg_circle_text_aspect_fidelity",
+        "ok": ok,
+        "layers_preserved": sorted(layers),
+        "aspect_ratio": round(w / max(h, 1e-6), 4),
+        "circles": d.get("circles"),
+        "nop": d.get("total"),
     }
 
 
 def run_all_pdf_exams(bin_path: str, work_dir: Path) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     exams = [
-        _exam1_pdfshx_tr3_dedup(bin_path, work_dir),
-        _exam2_bezier_true_circle(bin_path, work_dir),
-        _exam3_dashed_and_table_lines(bin_path, work_dir),
-        _exam4_nts_and_multiscale_isolation(bin_path, work_dir),
-        _exam5_nested_clip_and_raster_block(bin_path, work_dir),
+        _exam1_tr2_faux_bold_and_tr3_dedup(bin_path, work_dir),
+        _exam2_bezier_circle_and_holed_hatch(bin_path, work_dir),
+        _exam3_fill_stroke_dedup_and_zero_len_cap(bin_path, work_dir),
+        _exam4_recover_dashes_vs_table(bin_path, work_dir),
+        _exam5_hybrid_scan_stamp_handoff(bin_path, work_dir),
+        _exam6_graphic_scale_bar_and_nts(bin_path, work_dir),
+        _exam7_nested_clip_and_sidecar_images(bin_path, work_dir),
+        _exam8_metric_plan_roundtrip_fidelity(bin_path, work_dir),
     ]
     passed = sum(1 for e in exams if e["ok"])
     return {

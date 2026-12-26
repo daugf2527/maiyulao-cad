@@ -1,79 +1,82 @@
 #!/usr/bin/env python3
-"""Sparse line-art visual metrics, multi-engine PDF rasterizers, and tiered corpus discovery.
+"""Core metrics, 4-state honest tallying, 8x8 spatial grid line-art parity, and ODA DXF tag diff.
 
-Designed for CAD engineering drawings where 95-99% of pixels are white background:
-  - Naive whole-image SSIM/MSE hides missing geometry and false-alarms on 1px anti-aliasing.
-  - Pure Chamfer distance misses duplicate overdraw (repeated strokes at identical coords).
-  - Therefore we pair tolerance-dilated foreground Precision/Recall/F1 + Symmetric Chamfer
-    (via exact Euclidean Distance Transform) WITH foreground ink-density ratio (`ink_ratio`).
+Enforces project scoring discipline (`TEST_PLAN.md` & `paired-edit-v2/METHOD.md`):
+  - 4-state honest ledger: `strict_pass`, `diff`, `refused`, `fail` (all kept in `total` denominator).
+  - Refusals (`refused`) and field drifts (`diff`) NEVER count as `strict_pass`.
+  - Ratchet check: `fail == 0` AND `strict_pass >= baseline_strict_pass`.
 """
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 import shutil
 import subprocess
+import tempfile
 import threading
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ezdxf.lldxf.tagger import ascii_tags_loader
+from ezdxf.lldxf.tags import group_tags
 from PIL import Image
-
-_MUPDF_LOCK = threading.Lock()
 
 try:
     from scipy.ndimage import distance_transform_edt as _scipy_edt
 except ImportError:
     _scipy_edt = None
 
-
-def _exact_disk_dilate(fg_mask: np.ndarray, radius_px: float) -> np.ndarray:
-    """Exact Euclidean disk dilation (`dx^2 + dy^2 <= r^2`) in O(K * H * W) (~1ms for r<=4 on 900x900)."""
-    r_int = math.ceil(radius_px)
-    r_sq = radius_px * radius_px
-    h, w = fg_mask.shape
-    padded = np.pad(fg_mask, r_int, mode="constant", constant_values=False)
-    out = np.zeros_like(fg_mask, dtype=bool)
-    for dy in range(-r_int, r_int + 1):
-        for dx in range(-r_int, r_int + 1):
-            if dx * dx + dy * dy <= r_sq:
-                out |= padded[r_int + dy : r_int + dy + h, r_int + dx : r_int + dx + w]
-    return out
-
-
-def _fast_edt_2d(bg_mask: np.ndarray) -> np.ndarray:
-    """2D Euclidean distance transform: uses C scipy EDT when installed, else O(HW) two-pass chamfer (~3ms)."""
-    if _scipy_edt is not None:
-        return _scipy_edt(bg_mask)
-    h, w = bg_mask.shape
-    inf = np.float32(h + w + 10.0)
-    d = np.where(bg_mask, inf, np.float32(0.0))
-    diag = np.float32(1.41421356)
-    one = np.float32(1.0)
-    # Forward pass (vectorized per row; 900 iterations in C-backed numpy slices = ~2ms)
-    for y in range(1, h):
-        prev = d[y - 1]
-        np.minimum(d[y], prev + one, out=d[y])
-        np.minimum(d[y, 1:], prev[:-1] + diag, out=d[y, 1:])
-        np.minimum(d[y, :-1], prev[1:] + diag, out=d[y, :-1])
-    for x in range(1, w):
-        np.minimum(d[:, x], d[:, x - 1] + one, out=d[:, x])
-    # Backward pass
-    for y in range(h - 2, -1, -1):
-        nxt = d[y + 1]
-        np.minimum(d[y], nxt + one, out=d[y])
-        np.minimum(d[y, 1:], nxt[:-1] + diag, out=d[y, 1:])
-        np.minimum(d[y, :-1], nxt[1:] + diag, out=d[y, :-1])
-    for x in range(w - 2, -1, -1):
-        np.minimum(d[:, x], d[:, x + 1] + one, out=d[:, x])
-    return d
-
+_MUPDF_LOCK = threading.Lock()
 TIER1_VERSIONS = frozenset({"AC1021", "AC1032"})
 TIER2_VERSIONS = frozenset({"AC1024", "AC1027"})
 TIER3_VERSIONS = frozenset({"AC1015", "AC1018"})
 FROZEN_DWG_VERSIONS = frozenset({"AC1009", "AC1012", "AC1014"})
 EXCLUDED_PATH_TOKENS = frozenset({"libredwg", "gpl_libredwg"})
+
+
+@dataclass
+class Tally:
+    """Honest 4-state ledger: refusals and field differences stay in the denominator."""
+
+    strict_pass: int = 0
+    diff: int = 0
+    refused: int = 0
+    fail: int = 0
+    records: list[dict[str, Any]] = field(default_factory=list)
+
+    def record(self, status: str, item_id: str, **detail: Any) -> None:
+        if status not in {"strict_pass", "diff", "refused", "fail"}:
+            raise ValueError(f"Invalid 4-state status: {status}")
+        setattr(self, status, getattr(self, status) + 1)
+        self.records.append({"id": item_id, "status": status, **detail})
+
+    @property
+    def total(self) -> int:
+        return self.strict_pass + self.diff + self.refused + self.fail
+
+    def to_dict(self, *, keep_non_pass_limit: int = 25) -> dict[str, Any]:
+        non_pass = [r for r in self.records if r["status"] != "strict_pass"]
+        return {
+            "strict_pass": self.strict_pass,
+            "diff": self.diff,
+            "refused": self.refused,
+            "fail": self.fail,
+            "total": self.total,
+            "strict_rate": round(self.strict_pass / max(self.total, 1), 4),
+            "non_pass_samples": non_pass[:keep_non_pass_limit],
+        }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -118,11 +121,9 @@ def _even_stride_pick(items: list[CorpusItem], quota: int) -> list[CorpusItem]:
         return []
     if len(items) <= quota:
         return list(items)
-    # Prioritize production drawings first, then deterministic stride across size-sorted items
     prod = [it for it in items if it.rel_id.startswith("client-production/")]
     rest = [it for it in items if not it.rel_id.startswith("client-production/")]
     rest_sorted = sorted(rest, key=lambda x: (x.size_bytes, x.rel_id))
-    # Filter out extreme multi-megabyte outliers in PR fast mode (> 4 MiB) when enough remain
     fast_pool = [it for it in rest_sorted if it.size_bytes <= 4_000_000]
     pool = fast_pool if len(fast_pool) >= quota else rest_sorted
     chosen = prod[:quota]
@@ -162,12 +163,14 @@ def discover_tiered_corpus(
     for it in all_items:
         by_tier.setdefault(it.tier, []).append(it)
 
-    # Balanced PR allocation aligned with AGENTS.md 3-tier priority (14 Tier-1, 8 Tier-2, 5 Tier-3, 3 Frozen/DXF)
     quotas = {
         "tier1_core": max(1, round(pr_budget * 14 / 30)),
         "tier2_compat": max(1, round(pr_budget * 8 / 30)),
         "tier3_legacy_import": max(1, round(pr_budget * 5 / 30)),
-        "frozen_compat": max(1, pr_budget - round(pr_budget * 14 / 30) - round(pr_budget * 8 / 30) - round(pr_budget * 5 / 30)),
+        "frozen_compat": max(
+            1,
+            pr_budget - round(pr_budget * 14 / 30) - round(pr_budget * 8 / 30) - round(pr_budget * 5 / 30),
+        ),
     }
     selected: list[CorpusItem] = []
     for tier_name, q in quotas.items():
@@ -177,15 +180,55 @@ def discover_tiered_corpus(
         leftovers = [x for x in all_items if x.path not in picked_ids and x.tier != "pdf_sheets"]
         selected.extend(_even_stride_pick(leftovers, pr_budget - len(selected)))
     selected = selected[:pr_budget]
-    # Also attach up to 10 real PDF corpus sheets (vector or scanned raster) when present
     pdf_pool = by_tier.get("pdf_sheets", [])
     if pdf_pool:
         selected.extend(_even_stride_pick(pdf_pool, min(10, len(pdf_pool))))
     return selected
 
 
-def _foreground_mask(image_path: Path, *, canvas_px: int = 900, crop_to_ink: bool = False) -> np.ndarray:
-    """Extract binary line-art mask using energy-preserving BOX downsampling so 1px CAD strokes never vanish."""
+# ---------------------------------------------------------------------------
+# Sparse Line-Art + 8x8 Spatial Grid Ink Parity (Catches Nyquist/OFF-layer/Flip/Flyaway)
+# ---------------------------------------------------------------------------
+def _exact_disk_dilate(fg_mask: np.ndarray, radius_px: float) -> np.ndarray:
+    r_int = math.ceil(radius_px)
+    r_sq = radius_px * radius_px
+    h, w = fg_mask.shape
+    padded = np.pad(fg_mask, r_int, mode="constant", constant_values=False)
+    out = np.zeros_like(fg_mask, dtype=bool)
+    for dy in range(-r_int, r_int + 1):
+        for dx in range(-r_int, r_int + 1):
+            if dx * dx + dy * dy <= r_sq:
+                out |= padded[r_int + dy : r_int + dy + h, r_int + dx : r_int + dx + w]
+    return out
+
+
+def _fast_edt_2d(bg_mask: np.ndarray) -> np.ndarray:
+    if _scipy_edt is not None:
+        return _scipy_edt(bg_mask)
+    h, w = bg_mask.shape
+    inf = np.float32(h + w + 10.0)
+    d = np.where(bg_mask, inf, np.float32(0.0))
+    diag = np.float32(1.41421356)
+    one = np.float32(1.0)
+    for y in range(1, h):
+        prev = d[y - 1]
+        np.minimum(d[y], prev + one, out=d[y])
+        np.minimum(d[y, 1:], prev[:-1] + diag, out=d[y, 1:])
+        np.minimum(d[y, :-1], prev[1:] + diag, out=d[y, :-1])
+    for x in range(1, w):
+        np.minimum(d[:, x], d[:, x - 1] + one, out=d[:, x])
+    for y in range(h - 2, -1, -1):
+        nxt = d[y + 1]
+        np.minimum(d[y], nxt + one, out=d[y])
+        np.minimum(d[y, 1:], nxt[:-1] + diag, out=d[y, 1:])
+        np.minimum(d[y, :-1], nxt[1:] + diag, out=d[y, :-1])
+    for x in range(w - 2, -1, -1):
+        np.minimum(d[:, x], d[:, x + 1] + one, out=d[:, x])
+    return d
+
+
+def _foreground_mask(image_path: Path, *, canvas_px: int = 896, crop_to_ink: bool = False) -> np.ndarray:
+    """Energy-preserving BOX downsampling so 1px CAD strokes never disappear during resize."""
     with Image.open(image_path) as im:
         gray = im.convert("L")
         arr_raw = np.asarray(gray, dtype=np.uint8)
@@ -199,7 +242,6 @@ def _foreground_mask(image_path: Path, *, canvas_px: int = 900, crop_to_ink: boo
                 x1 = min(int(xs.max()) + pad + 1, fg_raw.shape[1])
                 y1 = min(int(ys.max()) + pad + 1, fg_raw.shape[0])
                 fg_raw = fg_raw[y0:y1, x0:x1]
-        # Convert foreground to 255 ink energy on 0 background; BOX downsample preserves every 1px line!
         ink_img = Image.fromarray(np.where(fg_raw, np.uint8(255), np.uint8(0)), mode="L")
         w, h = ink_img.size
         scale = canvas_px / max(w, h, 1)
@@ -212,19 +254,48 @@ def _foreground_mask(image_path: Path, *, canvas_px: int = 900, crop_to_ink: boo
     return arr >= 16
 
 
+def _grid_8x8_stats(cand: np.ndarray, ref: np.ndarray) -> dict[str, Any]:
+    """Compare foreground occupancy across an 8x8 spatial grid (64 cells)."""
+    n = 8
+    ch, cw = cand.shape[0] // n, cand.shape[1] // n
+    c_grid = cand[: ch * n, : cw * n].reshape(n, ch, n, cw).mean(axis=(1, 3))
+    r_grid = ref[: ch * n, : cw * n].reshape(n, ch, n, cw).mean(axis=(1, 3))
+    active_ref = r_grid >= 0.003
+    active_cand = c_grid >= 0.003
+    ref_cells = int(np.count_nonzero(active_ref))
+    cand_cells = int(np.count_nonzero(active_cand))
+    if ref_cells == 0 and cand_cells == 0:
+        cell_jaccard = 1.0
+    else:
+        inter = int(np.count_nonzero(active_ref & active_cand))
+        union = int(np.count_nonzero(active_ref | active_cand))
+        cell_jaccard = inter / max(union, 1)
+    # Catch vanished hatch region (ref cell has >=3% ink, cand cell drops to 0)
+    vanished_cells = int(np.count_nonzero((r_grid >= 0.03) & (c_grid < 0.002)))
+    # Catch leaked OFF/FROZEN layer region (ref cell is empty, cand cell has >=3% ink)
+    leaked_cells = int(np.count_nonzero((r_grid < 0.002) & (c_grid >= 0.03)))
+    return {
+        "active_cells_cand": cand_cells,
+        "active_cells_ref": ref_cells,
+        "grid_8x8_jaccard": round(float(cell_jaccard), 4),
+        "vanished_ink_cells": vanished_cells,
+        "leaked_ink_cells": leaked_cells,
+    }
+
+
 def line_art_similarity(
     candidate_img: Path,
     reference_img: Path,
     *,
     tol_px: float = 2.5,
-    canvas_px: int = 900,
+    canvas_px: int = 896,
     crop_to_ink: bool = False,
 ) -> dict[str, Any]:
-    """Compute sparse line-art similarity via EDT Chamfer + tolerance F1 + ink ratio."""
     cand = _foreground_mask(candidate_img, canvas_px=canvas_px, crop_to_ink=crop_to_ink)
     ref = _foreground_mask(reference_img, canvas_px=canvas_px, crop_to_ink=crop_to_ink)
     cand_ink = int(np.count_nonzero(cand))
     ref_ink = int(np.count_nonzero(ref))
+    grid_info = _grid_8x8_stats(cand, ref)
 
     if cand_ink == 0 and ref_ink == 0:
         return {
@@ -235,6 +306,7 @@ def line_art_similarity(
             "recall_tol": 1.0,
             "f1_tol": 1.0,
             "symmetric_chamfer_px": 0.0,
+            **grid_info,
         }
     if cand_ink == 0 or ref_ink == 0:
         return {
@@ -245,6 +317,7 @@ def line_art_similarity(
             "recall_tol": 0.0,
             "f1_tol": 0.0,
             "symmetric_chamfer_px": float(canvas_px),
+            **grid_info,
         }
 
     ref_dilated = _exact_disk_dilate(ref, tol_px)
@@ -252,25 +325,22 @@ def line_art_similarity(
     precision = float(np.mean(ref_dilated[cand]))
     recall = float(np.mean(cand_dilated[ref]))
     f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
-
     dist_to_ref = _fast_edt_2d(~ref)
     dist_to_cand = _fast_edt_2d(~cand)
     sym_chamfer = float(0.5 * (np.mean(dist_to_ref[cand]) + np.mean(dist_to_cand[ref])))
-    ink_ratio = cand_ink / max(ref_ink, 1)
-
     return {
         "cand_ink_px": cand_ink,
         "ref_ink_px": ref_ink,
-        "ink_ratio": round(ink_ratio, 4),
+        "ink_ratio": round(cand_ink / max(ref_ink, 1), 4),
         "precision_tol": round(precision, 4),
         "recall_tol": round(recall, 4),
         "f1_tol": round(f1, 4),
         "symmetric_chamfer_px": round(sym_chamfer, 4),
+        **grid_info,
     }
 
 
 def rasterize_pdf_multi_engine(pdf_path: Path, work_dir: Path, *, dpi: int = 120) -> dict[str, Any]:
-    """Render page 1 of a PDF across independent external engines (Poppler, Ghostscript, MuPDF)."""
     work_dir.mkdir(parents=True, exist_ok=True)
     engines: dict[str, Path] = {}
     errors: dict[str, str] = {}
@@ -353,4 +423,111 @@ def rasterize_pdf_multi_engine(pdf_path: Path, work_dir: Path, *, dpi: int = 120
         "errors": errors,
         "min_pairwise_f1": round(min_f1, 4),
         "pairwise": pairwise,
+    }
+
+
+# ---------------------------------------------------------------------------
+# ODA DWG -> ACAD2018 DXF Strict Handle & Group-Code Tag Auditor
+# Specifically tracks historical bugs: 370 lineweight, 360 dict, SEQEND, XDATA 1001, DSTYLE
+# ---------------------------------------------------------------------------
+def _snapshot_dxf_tags(dxf_path: Path) -> dict[str, Any]:
+    layers: list[tuple[str | None, str | None]] = []
+    seqends: Counter[tuple[str | None, str | None]] = Counter()
+    per_handle: dict[str, dict[str, Any]] = {}
+    last = None
+    with dxf_path.open(encoding="utf-8", errors="surrogateescape") as stream:
+        for grp in group_tags(ascii_tags_loader(stream)):
+            last = grp[0].value
+            handle = str(grp.get_first_value(5, "") or "").upper()
+            if last == "LAYER":
+                layers.append((handle, str(grp.get_first_value(2, ""))))
+            elif last == "SEQEND":
+                seqends[(handle, str(grp.get_first_value(330, "")).upper())] += 1
+            if handle and last not in {"SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB"}:
+                lw_370 = tuple(t.value for t in grp if t.code == 370)
+                dict_360 = tuple(str(t.value).upper() for t in grp if t.code == 360)
+                xdata_apps = tuple(str(t.value).upper() for t in grp if t.code == 1001)
+                has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
+                per_handle[handle] = {
+                    "type": last,
+                    "layer": grp.get_first_value(8, None),
+                    "lw_370": lw_370,
+                    "dict_360": dict_360,
+                    "xdata_1001": xdata_apps,
+                    "has_dstyle": has_dstyle,
+                }
+    if last != "EOF" or not layers:
+        raise ValueError(f"Incomplete ODA DXF export: {dxf_path}")
+    return {"layers": layers, "seqends": seqends, "handles": per_handle}
+
+
+def oda_batch_convert_to_dxf(oda_bin: str, dwg_map: dict[str, Path], timeout: int = 90) -> dict[str, Path]:
+    """Batch-convert multiple DWGs to ACAD2018 DXF in a single ODAFileConverter invocation."""
+    td = Path(tempfile.mkdtemp(prefix="oda_batch_"))
+    in_dir = td / "in"
+    out_dir = td / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    for key, src in dwg_map.items():
+        shutil.copy2(src, in_dir / f"{key}.dwg")
+    cmd = [oda_bin, str(in_dir), str(out_dir), "ACAD2018", "DXF", "0", "1", "*.dwg"]
+    if shutil.which("xvfb-run"):
+        cmd = ["xvfb-run", "-a", *cmd]
+    env = {k: v for k, v in os.environ.items() if k not in {"WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"}}
+    subprocess.run(cmd, check=False, capture_output=True, timeout=timeout, env=env)
+    return {k: out_dir / f"{k}.dxf" for k in dwg_map if (out_dir / f"{k}.dxf").is_file()}
+
+
+def oda_strict_compare_pair(
+    before_dxf: Path,
+    after_dxf: Path,
+    excluded_handles: set[str],
+) -> dict[str, Any]:
+    """Compare untouched handles between two ODA-exported DXFs for silent collateral mutations."""
+    s0 = _snapshot_dxf_tags(before_dxf)
+    s1 = _snapshot_dxf_tags(after_dxf)
+    excl = {h.upper() for h in excluded_handles}
+    shared = (set(s0["handles"]) & set(s1["handles"])) - excl
+
+    lw_370_drift = 0
+    dict_360_drift = 0
+    xdata_drift = 0
+    dstyle_lost = 0
+    retyped_or_layer = 0
+    for h in shared:
+        a, b = s0["handles"][h], s1["handles"][h]
+        if a["type"] != b["type"] or a["layer"] != b["layer"]:
+            retyped_or_layer += 1
+        if a["lw_370"] != b["lw_370"]:
+            lw_370_drift += 1
+        if a["dict_360"] != b["dict_360"]:
+            dict_360_drift += 1
+        if a["xdata_1001"] != b["xdata_1001"]:
+            xdata_drift += 1
+        if a["has_dstyle"] and not b["has_dstyle"]:
+            dstyle_lost += 1
+
+    # Allow strictly newly added layers at the tail, but existing layer order/names must stay intact
+    n0 = len(s0["layers"])
+    layers_preserved = s1["layers"][:n0] == s0["layers"]
+    lost_seqends = sum((s0["seqends"] - s1["seqends"]).values())
+    clean = (
+        layers_preserved
+        and lost_seqends == 0
+        and retyped_or_layer == 0
+        and lw_370_drift == 0
+        and dict_360_drift == 0
+        and xdata_drift == 0
+        and dstyle_lost == 0
+    )
+    return {
+        "strict_clean": clean,
+        "layers_preserved": layers_preserved,
+        "lost_seqends": lost_seqends,
+        "untouched_retyped_or_layer_drift": retyped_or_layer,
+        "code_370_lineweight_drift": lw_370_drift,
+        "code_360_dict_drift": dict_360_drift,
+        "xdata_1001_drift": xdata_drift,
+        "dim_dstyle_lost": dstyle_lost,
+        "shared_handles_checked": len(shared),
     }

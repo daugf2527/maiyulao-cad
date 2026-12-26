@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "mode": "pr",
+  "ratchet_floors": {
+    "draw": 19,
+    "render": 17,
+    "takeoff": 68,
+    "pdf-dwg": 14
+  }
+}

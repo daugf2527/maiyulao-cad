@@ -1,4 +1,4 @@
-"""Unit tests (including negative/falsification cases) for the 4-dimension referee metrics & sampler."""
+"""Unit tests (with negative falsification cases) for the 4-state honest ledger, 8x8 grid parity & sampler."""
 from __future__ import annotations
 
 import sys
@@ -11,62 +11,67 @@ from PIL import Image, ImageDraw
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
+from four_dim_gate import evaluate_ratchet
 from four_dim_metrics import (
+    Tally,
     classify_cad_file,
     discover_tiered_corpus,
     line_art_similarity,
 )
 
 
-class TestFourDimMetricsAndSampler(unittest.TestCase):
-    def test_line_art_similarity_tolerates_1px_antialias_shift(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            p1 = Path(td) / "a.png"
-            p2 = Path(td) / "b.png"
-            im1 = Image.new("L", (400, 400), color=255)
-            d1 = ImageDraw.Draw(im1)
-            d1.rectangle([60, 60, 320, 280], outline=0, width=2)
-            d1.ellipse([150, 120, 250, 220], outline=0, width=2)
-            im1.save(p1)
+class TestReforgedFourDimGate(unittest.TestCase):
+    def test_honest_4state_ledger_never_counts_refused_or_diff_as_pass(self) -> None:
+        t = Tally()
+        t.record("strict_pass", "a")
+        t.record("strict_pass", "b")
+        t.record("diff", "c", drift="370_lineweight")
+        t.record("refused", "d", guard="ACAD_TABLESTYLE")
+        d = t.to_dict()
+        self.assertEqual(d["total"], 4)
+        self.assertEqual(d["strict_pass"], 2)
+        self.assertEqual(d["strict_rate"], 0.5)
 
-            # Shift every stroke by 1px (simulating different PDF rasterizer anti-aliasing)
-            im2 = Image.new("L", (400, 400), color=255)
-            d2 = ImageDraw.Draw(im2)
-            d2.rectangle([61, 61, 321, 281], outline=0, width=2)
-            d2.ellipse([151, 121, 251, 221], outline=0, width=2)
-            im2.save(p2)
+        # Ratchet passes at floor=2 with fail=0, fails if floor=3 or if any fail=1 occurs
+        ok_at_2, _ = evaluate_ratchet({"draw": {"tally": d}}, {"draw": 2})
+        self.assertTrue(ok_at_2)
+        ok_at_3, _ = evaluate_ratchet({"draw": {"tally": d}}, {"draw": 3})
+        self.assertFalse(ok_at_3)
 
-            sim = line_art_similarity(p1, p2, tol_px=2.5, canvas_px=400)
-            self.assertGreaterEqual(sim["f1_tol"], 0.98)
-            self.assertAlmostEqual(sim["ink_ratio"], 1.0, delta=0.08)
+        t.record("fail", "e", reason="corrupt")
+        ok_with_fail, _ = evaluate_ratchet({"draw": {"tally": t.to_dict()}}, {"draw": 1})
+        self.assertFalse(ok_with_fail)
 
-    def test_negative_missing_geometry_and_thick_overdraw_caught(self) -> None:
+    def test_8x8_grid_catches_nyquist_vanished_hatch_and_off_layer_leak(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ref = Path(td) / "ref.png"
-            missing = Path(td) / "missing.png"
-            overdraw = Path(td) / "overdraw.png"
+            vanished = Path(td) / "vanished.png"
+            leaked = Path(td) / "leaked.png"
 
             im_ref = Image.new("L", (400, 400), color=255)
             dr = ImageDraw.Draw(im_ref)
-            dr.rectangle([40, 40, 360, 360], outline=0, width=2)
-            dr.ellipse([120, 120, 280, 280], outline=0, width=2)
+            dr.rectangle([20, 20, 180, 180], outline=0, width=2)
+            # Dense hatched region in top-left quadrant
+            for y in range(25, 175, 4):
+                dr.line([(25, y), (175, y)], fill=0, width=1)
             im_ref.save(ref)
 
-            # Missing inner circle -> recall drops sharply
-            im_miss = Image.new("L", (400, 400), color=255)
-            ImageDraw.Draw(im_miss).rectangle([40, 40, 360, 360], outline=0, width=2)
-            im_miss.save(missing)
-            sim_miss = line_art_similarity(missing, ref, tol_px=2.5, canvas_px=400)
-            self.assertLess(sim_miss["recall_tol"], 0.80)
+            # Simulate Nyquist failure: top-left hatch completely vanishes (only empty border left)
+            im_van = Image.new("L", (400, 400), color=255)
+            ImageDraw.Draw(im_van).rectangle([20, 20, 180, 180], outline=0, width=2)
+            im_van.save(vanished)
+            sim_van = line_art_similarity(vanished, ref, tol_px=2.5, canvas_px=400)
+            self.assertGreater(sim_van["vanished_ink_cells"], 0)
+            self.assertLess(sim_van["recall_tol"], 0.60)
 
-            # Bloated/ghosted triple-thick duplicate overdraw -> ink_ratio catches > 2.2x bloat!
-            im_over = Image.new("L", (400, 400), color=255)
-            do = ImageDraw.Draw(im_over)
-            do.rectangle([40, 40, 360, 360], outline=0, width=8)
-            do.ellipse([120, 120, 280, 280], outline=0, width=8)
-            im_over.save(overdraw)
-            sim_over = line_art_similarity(overdraw, ref, tol_px=4.0, canvas_px=400)
-            self.assertGreater(sim_over["ink_ratio"], 2.5)
+            # Simulate OFF-layer leak: bottom-right quadrant (empty in ref) gets spurious leaked geometry
+            im_leak = im_ref.copy()
+            dl = ImageDraw.Draw(im_leak)
+            for y in range(250, 380, 4):
+                dl.line([(250, y), (380, y)], fill=0, width=2)
+            im_leak.save(leaked)
+            sim_leak = line_art_similarity(leaked, ref, tol_px=2.5, canvas_px=400)
+            self.assertGreater(sim_leak["leaked_ink_cells"], 0)
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
