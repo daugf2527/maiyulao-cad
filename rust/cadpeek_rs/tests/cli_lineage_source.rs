@@ -490,7 +490,7 @@ fn recover_uses_page_bound_placements_for_each_nested_array_cell() {
     }
     let mut pdf = lopdf::Document::load(dir.join("a.pdf")).unwrap();
     let page = pdf.get_pages()[&1];
-    let mut content = pdf.get_page_content(page).unwrap();
+    let mut content = pdf.get_page_content(page);
     content.extend_from_slice(b"\n0 0 m 1 1 l S\n");
     pdf.change_page_content(page, content).unwrap();
     pdf.save(dir.join("edited.pdf")).unwrap();

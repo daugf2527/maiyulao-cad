@@ -48,7 +48,10 @@ pub(crate) fn decode(
 }
 
 use crate::CadError;
-use hayro_interpret::hayro_syntax::{object::Array, page::Page};
+use hayro_interpret::hayro_syntax::{
+    object::{Array, MaybeRef, Object as PdfObject},
+    page::Page,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -132,11 +135,17 @@ pub(crate) fn read_placements(
     let check = read_id(table.get::<Name<'_>>(b"Content").ok_or_else(invalid)?)?;
     let mut hash = page_hash(page.page_stream().ok_or_else(invalid)?);
     let mut parents = HashMap::new();
-    for row in rows.iter::<Array<'_>>() {
+    for item in rows.raw_iter() {
+        let MaybeRef::NotRef(PdfObject::Array(row)) = item else {
+            return Err(invalid());
+        };
         if paths.len() >= budget {
             return Err(invalid());
         }
-        let mut ids = row.iter::<Name<'_>>().map(read_id);
+        let mut ids = row.raw_iter().map(|item| match item {
+            MaybeRef::NotRef(PdfObject::Name(n)) => read_id(n),
+            _ => Err(invalid()),
+        });
         let leaf = ids.next().ok_or_else(invalid)??;
         let mut path = Vec::new();
         let mut parent = 0;

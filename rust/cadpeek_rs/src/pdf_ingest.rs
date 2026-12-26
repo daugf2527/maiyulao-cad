@@ -2690,6 +2690,20 @@ fn register_origins(doc: &mut CadDocument, page: &DecodedPdfPage) -> Result<(), 
     Ok(())
 }
 
+fn checked_page_index(path: &Path, page_1based: usize, total_pages: usize) -> Result<usize, CadError> {
+    if total_pages == 0 {
+        return Err(CadError::empty_drawing(path.display().to_string()));
+    }
+    page_1based
+        .checked_sub(1)
+        .filter(|&idx| idx < total_pages)
+        .ok_or_else(|| {
+            CadError::invalid_args(format!(
+                "PDF page {page_1based} out of range (1..={total_pages})"
+            ))
+        })
+}
+
 /// Variant of [`load_single_pdf_page_for_export`] that also optionally captures decoded raster
 /// images so the caller can run VLM handoff checks before writing any sidecar PNG files to disk.
 pub(crate) fn load_single_pdf_page_for_export_with_mode(
@@ -2702,17 +2716,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let (pdf, _ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
     let pages = pdf.pages();
     let total_pages = pages.len();
-    if total_pages == 0 {
-        return Err(CadError::empty_drawing(path.display().to_string()));
-    }
-    let page_idx = page_1based
-        .checked_sub(1)
-        .filter(|&idx| idx < total_pages)
-        .ok_or_else(|| {
-            CadError::invalid_args(format!(
-                "PDF page {page_1based} out of range (1..={total_pages})"
-            ))
-        })?;
+    let page_idx = checked_page_index(path, page_1based, total_pages)?;
     let entity_budget = pdf_entity_budget_from_repo();
     let settings = InterpreterSettings::default();
     crate::cache_version::check_cancelled_typed()?;
@@ -2881,13 +2885,14 @@ pub(crate) fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64
         let Some(ent) = doc.get_entity_mut(h) else {
             continue;
         };
+        if let Some(i) = crate::expander::as_insert_mut(ent) {
+            i.insert_point.x *= factor;
+            i.insert_point.y *= factor;
+            i.set_x_scale(i.x_scale() * factor);
+            i.set_y_scale(i.y_scale() * factor);
+            continue;
+        }
         match ent {
-            EntityType::Insert(i) => {
-                i.insert_point.x *= factor;
-                i.insert_point.y *= factor;
-                i.set_x_scale(i.x_scale() * factor);
-                i.set_y_scale(i.y_scale() * factor);
-            }
             EntityType::Line(l) => {
                 l.start.x *= factor;
                 l.start.y *= factor;
