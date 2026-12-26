@@ -4963,7 +4963,7 @@ impl<'a> RichBuildCtx<'a> {
                 } else {
                     let txt = self
                         .decode_ctx
-                        .strip_mtext(&tol.text, "")
+                        .strip_tolerance(&tol.text)
                         .replace("%%v", " | ")
                         .replace("%%V", " | ");
                     if !txt.trim().is_empty() {

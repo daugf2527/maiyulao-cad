@@ -364,6 +364,52 @@ pub fn format_stacking_text(
     )
 }
 
+/// Stands for a caret that is text while `acadrust` parses. Unicode keeps it for internal use.
+const HELD_CARET: char = '\u{FDD0}';
+
+/// Parse MTEXT content and keep a stored `^I`, `^J` or `^M` as text.
+///
+/// Only a DXF file writes control characters with a caret, and its reader has decoded them.
+/// `acadrust` would decode the pair once more. In stacked text, `\S...^...;`, the caret separates
+/// the two parts, and a font name is not text.
+pub fn parse_mtext_keeping_carets(raw: &str) -> MTextDocument {
+    if !["^I", "^J", "^M"].iter().any(|pair| raw.contains(pair)) {
+        return parse_mtext(raw, false);
+    }
+    let mut held = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut in_value = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '^' if !in_value && matches!(chars.peek(), Some('I' | 'J' | 'M')) => held.push(HELD_CARET),
+            '\\' if !in_value => {
+                held.push(c);
+                let code = chars.next();
+                held.extend(code);
+                in_value = matches!(code, Some('S' | 's' | 'F' | 'f'));
+            }
+            _ => {
+                in_value &= c != ';';
+                held.push(c);
+            }
+        }
+    }
+    let restore = |text: &mut String| {
+        if text.contains(HELD_CARET) {
+            *text = text.replace(HELD_CARET, "^");
+        }
+    };
+    let mut doc = parse_mtext(&held, false);
+    for span in doc.paragraphs.iter_mut().flat_map(|p| &mut p.spans) {
+        restore(&mut span.text);
+        if let Some(stack) = &mut span.stacking {
+            restore(&mut stack.numerator);
+            restore(&mut stack.denominator);
+        }
+    }
+    doc
+}
+
 /// Parse AutoCAD MTEXT into structured paragraphs/spans, applying `decode_span(piece, effective_font)`
 /// to each text span and stacking numerator/denominator.
 pub fn parse_mtext_spans_with_mappers(
@@ -377,7 +423,7 @@ pub fn parse_mtext_spans_with_mappers(
         Some(enc) => preprocess_mtext_for_acadrust(raw, enc),
         None => preprocess_mtext_syntax(raw),
     };
-    let mut doc = parse_mtext(&pre, false);
+    let mut doc = parse_mtext_keeping_carets(&pre);
 
     for para in &mut doc.paragraphs {
         let mut previous_digit = false;
@@ -508,6 +554,26 @@ mod tests {
         assert_eq!(strip_mtext_codes(r"10\S1/2;"), "10 1/2");
         assert_eq!(strip_mtext_codes(r"\S3~4;"), "3.4");
         assert_eq!(strip_mtext_codes(r"\S+0.05^;"), "+0.05");
+    }
+
+    #[test]
+    fn strip_mtext_codes_keeps_carets_as_text() {
+        for text in ["A^JB C^ID", "X^M", "^J", "^^J", "2^16 and 10^12", "A^", "a^j"] {
+            assert_eq!(strip_mtext_codes(text), text);
+        }
+        assert_eq!(strip_mtext_codes(r"{\C1;A^}JB \\^J"), r"A^JB \^J");
+        // The control characters themselves still count.
+        assert_eq!(strip_mtext_codes("A\nB\tC"), "A\nB C");
+        // A caret in stacked text separates its parts, whatever follows.
+        assert_eq!(strip_mtext_codes(r"\SA^J;"), "A/J");
+        assert_eq!(strip_mtext_codes(r"\S1^M2; ^J"), "1/M2 ^J");
+        assert_eq!(strip_mtext_codes(r"\s1^2; \s3^J; ^J"), "1/2 3/J ^J");
+        assert_eq!(strip_mtext_codes(r"{\fA^J|b1;^J}"), "^J");
+        // `acadrust` finds a stack here, the characters say an escape. The caret must come back.
+        assert!(strip_mtext_codes(r"50%%\\S1^J;").ends_with("1^J"));
+        assert!(strip_mtext_codes(r"50%%\\S1^2;").ends_with("1/2"));
+        // The text stays in one piece.
+        assert_eq!(parse_mtext_keeping_carets("A^JB C^ID").paragraphs[0].spans.len(), 1);
     }
 
     #[test]

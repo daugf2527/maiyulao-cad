@@ -253,6 +253,11 @@ impl DocDecodeCtx {
         Self::plain_mtext(&self.decode_mtext_spans(raw, font_name))
     }
 
+    /// Plain text of a TOLERANCE. Unlike MTEXT it separates its rows with a stored `^J`.
+    pub fn strip_tolerance(&self, raw: &str) -> String {
+        self.strip_mtext(&raw.replace("^J", "\n"), "")
+    }
+
     /// Keep acadrust's paragraph and span properties while resolving the same
     /// legacy glyphs and engineering symbols used by inspect and query.
     pub fn decode_mtext_spans(
