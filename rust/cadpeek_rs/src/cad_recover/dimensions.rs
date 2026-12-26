@@ -155,7 +155,7 @@ fn dedup_near_vertices(raw: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
         max_x = max_x.max(p[0]);
         max_y = max_y.max(p[1]);
     }
-    let eps = ((max_x - min_x).hypot(max_y - min_y) * 2e-3).max(1e-3);
+    let eps = ((max_x - min_x).hypot(max_y - min_y) * 2e-3).max(1e-6);
     let mut out: Vec<[f64; 2]> = Vec::with_capacity(raw.len());
     for p in raw {
         if out.last().is_none_or(|prev| dist2d(*prev, p) > eps) {
@@ -556,18 +556,32 @@ fn detect_open_arrows_and_ticks(
         .filter(|(_, l)| !claimed.contains(&l.handle) && (min_s..=max_s).contains(&l.len))
         .map(|(i, _)| i)
         .collect();
-    if short_idxs.len() > 2_500 {
-        return;
+    let mut is_short = vec![false; lines.len()];
+    for &idx in &short_idxs {
+        is_short[idx] = true;
     }
     let mut used_short: HashSet<Handle> = HashSet::new();
+    let join_r = eps * 2.5;
 
     // 1) Open V-arrows: 2 equal-length short legs meeting at `tip` + collinear spine support.
-    for a_pos in 0..short_idxs.len() {
-        let la = &lines[short_idxs[a_pos]];
+    for &a_idx in &short_idxs {
+        let la = &lines[a_idx];
         if used_short.contains(&la.handle) {
             continue;
         }
-        for &b_idx in &short_idxs[(a_pos + 1)..] {
+        let mut cand_bs: Vec<usize> = Vec::new();
+        for p in [la.p0, la.p1] {
+            let env = AABB::from_corners([p[0] - join_r, p[1] - join_r], [p[0] + join_r, p[1] + join_r]);
+            for it in line_tree.locate_in_envelope_intersecting(env) {
+                let b_idx = it.data;
+                if b_idx > a_idx && is_short[b_idx] && !used_short.contains(&lines[b_idx].handle) {
+                    cand_bs.push(b_idx);
+                }
+            }
+        }
+        cand_bs.sort_unstable();
+        cand_bs.dedup();
+        for b_idx in cand_bs {
             let lb = &lines[b_idx];
             if used_short.contains(&lb.handle) || (la.len - lb.len).abs() / la.len.max(lb.len) > 0.16
             {
@@ -747,7 +761,7 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
     let mut tick_bars = Vec::new();
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
-    for e in doc.entities() {
+    for e in doc.model_space_entities() {
         if let Some(term) = classify_closed_arrow(e) {
             grow_bbox(&mut b, term.tip[0], term.tip[1]);
             closed_terms.push(term);
@@ -851,7 +865,7 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
     } else {
         (sheet_diag * 0.01).max(1.0)
     };
-    let perp_tol = (0.04 * ref_size).max(sheet_diag * 1.5e-4).max(1e-3);
+    let perp_tol = (0.04 * ref_size).max(1e-5);
 
     // Every linear or radial dimension candidate requires a parseable DimTextCand.
     if texts.is_empty() {
@@ -1186,7 +1200,7 @@ fn find_best_forward_partner(
     prims: &ScenePrims,
     used_as_end: &HashSet<usize>,
     used_texts: &HashSet<Handle>,
-) -> Option<(usize, f64, Vec<Handle>)> {
+) -> Option<(usize, f64, Vec<Handle>, usize)> {
     let ti = &prims.terms[i];
     let rays = collect_left_spine_rays(ti, prims);
     if rays.is_empty() {
@@ -1289,7 +1303,12 @@ fn find_best_forward_partner(
             continue;
         }
         if let Some(sp_handles) = verify_spine_lines(ti, tj, axis_u, axis_n, prims) {
-            return Some((j, span, sp_handles));
+            // A parallel dimension chain can also put a tick at the end of a
+            // witness line. Keep searching if that span has no measurement.
+            let axis = LinearSpanAxis { u1: ui, u2: uj, spine_n: ni, axis_u, axis_n };
+            if let Some(label) = match_linear_text(&axis, prims, used_texts) {
+                return Some((j, span, sp_handles, label));
+            }
         }
     }
     None
@@ -1309,7 +1328,7 @@ fn assemble_linear_candidates(
         if used_as_start.contains(&i) {
             continue;
         }
-        let Some((j, span, spine_handles)) =
+        let Some((j, span, spine_handles, txt_idx)) =
             find_best_forward_partner(i, prims, &used_as_end, used_texts)
         else {
             continue;
@@ -1318,19 +1337,6 @@ fn assemble_linear_candidates(
         let t2 = &prims.terms[j];
         let axis_u = [(t2.tip[0] - t1.tip[0]) / span, (t2.tip[1] - t1.tip[1]) / span];
         let axis_n = [-axis_u[1], axis_u[0]];
-        let u1 = t1.tip[0] * axis_u[0] + t1.tip[1] * axis_u[1];
-        let u2 = u1 + span;
-        let spine_n = t1.tip[0] * axis_n[0] + t1.tip[1] * axis_n[1];
-        let span_ax = LinearSpanAxis {
-            u1,
-            u2,
-            spine_n,
-            axis_u,
-            axis_n,
-        };
-        let Some(txt_idx) = match_linear_text(&span_ax, prims, used_texts) else {
-            continue;
-        };
         let (w1_h, orig1, saw1) = find_witness_at_tip(t1.tip, axis_u, axis_n, t1.size, prims);
         let (w2_h, orig2, saw2) = find_witness_at_tip(t2.tip, axis_u, axis_n, t2.size, prims);
         if !saw1 && !saw2 {
@@ -1759,7 +1765,7 @@ fn populate_dim_graphics(doc: &mut CadDocument, dim_ent: &EntityType, owner: Han
 /// Reconstruct native `EntityType::Dimension` records + `*D{n}` anonymous display blocks from
 /// exploded PDF arrowheads/ticks, spines, witness lines, and measurement text, deleting only
 /// consumed dimension chaff while preserving through-walls.
-pub(crate) fn recover_exploded_dimensions(doc: &mut CadDocument) -> DimensionRecoverReport {
+pub(crate) fn recover_exploded_dimensions(doc: &mut CadDocument, recovery: &mut super::Recovery) -> DimensionRecoverReport {
     let prims = collect_scene_primitives(doc);
     let mut report = DimensionRecoverReport::default();
     if prims.terms.is_empty() || prims.texts.is_empty() {
@@ -1809,9 +1815,11 @@ pub(crate) fn recover_exploded_dimensions(doc: &mut CadDocument) -> DimensionRec
         dim.base_mut().block_name = bname;
         let ent = EntityType::Dimension(Box::new(dim));
         populate_dim_graphics(doc, &ent, owner, cand.arrow_size);
-        if doc.add_entity(ent).is_ok() {
+        if let Ok(h) = doc.add_entity(ent) {
+            let inputs = recovery.dimension_inputs(doc, cand.text.handle, &cand.consumed);
+            recovery.derive(doc, h, inputs.iter().copied());
             report.dimensions_recovered += 1;
-            doomed.extend(cand.consumed.iter().copied());
+            doomed.extend(inputs);
         }
     }
 

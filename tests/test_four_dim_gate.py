@@ -5,18 +5,23 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from PIL import Image, ImageDraw
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
-from four_dim_gate import evaluate_ratchet
+from edit_fidelity_spike import ATTR_VALUE
+from four_dim_draw_suite import _check_apartment_move, _check_block_attributes
+from four_dim_gate import evaluate_ratchet, observed_limits, read_limits
+from four_dim_takeoff_pdf_suite import _check_canteen_dimensions
 from four_dim_metrics import (
     Tally,
     classify_cad_file,
     discover_tiered_corpus,
     line_art_similarity,
+    run_eval,
 )
 
 
@@ -41,6 +46,117 @@ class TestReforgedFourDimGate(unittest.TestCase):
         t.record("fail", "e", reason="corrupt")
         ok_with_fail, _ = evaluate_ratchet({"draw": {"tally": t.to_dict()}}, {"draw": 1})
         self.assertFalse(ok_with_fail)
+
+    def test_regression_cannot_hide_behind_a_new_strict_pass(self) -> None:
+        tally = Tally()
+        tally.record("strict_pass", "base")
+        dims = {"draw": {"tally": tally.to_dict()}}
+        floors, limits = observed_limits(dims)
+        for bucket in ("diff", "refused"):
+            with self.subTest(bucket=bucket):
+                extra = Tally()
+                extra.record("strict_pass", "base")
+                extra.record("strict_pass", "new")
+                extra.record(bucket, "regressed")
+                ok, rows = evaluate_ratchet({"draw": {"tally": extra.to_dict()}}, floors, limits)
+                self.assertFalse(ok)
+                self.assertEqual(rows["draw"]["excess"][bucket], 1)
+
+    def test_move_checks_target_delta_and_untouched_rows_in_any_order(self) -> None:
+        circle = {"etype": "CIRCLE", "handle_hex": "A", "bbox": [0, 0, 10, 10]}
+        line = {"etype": "LINE", "handle_hex": "B"}
+        original = [circle, line, line]
+        moved = {**circle, "bbox": [250, 100, 260, 110]}
+        for edited, status in (([line, moved, line], "strict_pass"), (original, "diff"),
+                               ([moved, line], "diff"), ([moved, line, circle], "diff")):
+            with self.subTest(edited=edited):
+                cli = Mock()
+                cli.edit.return_value = (True, None)
+                runner = Mock(side_effect=[
+                    (0, {"entities": rows, "snapshot_version": str(i)}, "")
+                    for i, rows in enumerate([original, edited, original[::-1]])
+                ])
+                tally = Tally()
+                _check_apartment_move(cli, runner, Path("base.dwg"), tally)
+                self.assertEqual(tally.records[0]["status"], status)
+                self.assertEqual([call.args[2]["delta"] for call in cli.edit.call_args_list],
+                                 [[250, 100], [-250, -100]])
+
+    def test_block_edit_requires_exactly_one_change_and_all_other_instances(self) -> None:
+        block = {"handle_hex": "A", "insert_handle_path": ["A"], "is_dynamic_block": True,
+                 "attribs": {"ID": "old", "NAME": "keep"}, "bbox": [0, 0, 2, 2]}
+        edited = {**block, "attribs": {"ID": ATTR_VALUE, "NAME": "keep"}, "bbox": [0, 0, 3, 2]}
+        other = {**block, "handle_hex": "B", "insert_handle_path": ["B"]}
+        nested = {**other, "insert_handle_path": ["A", "B"]}
+        original = [block, other, nested, nested]
+        second = {**other, "attribs": edited["attribs"]}
+        for rows, status in (
+            ([nested, edited, nested, other], "strict_pass"),
+            ([edited, nested, nested], "diff"),
+            ([edited, other, nested], "diff"),
+            ([edited, other, nested, other], "diff"),
+            ([edited, other, nested, nested, nested], "diff"),
+            ([edited, other, nested, {**nested, "insert_handle_path": ["C", "B"]}], "diff"),
+            ([{**edited, "attribs": {"ID": ATTR_VALUE}}, other, nested, nested], "diff"),
+            ([{**edited, "bbox": [3, 0, 0, 2]}, other, nested, nested], "diff"),
+            (None, "fail"),
+            ([], "diff"),
+            ("refused", "refused"),
+        ):
+            with self.subTest(rows=rows), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp) / "source.dwg"
+                base.touch()
+                cli = Mock()
+                cli.query.side_effect = [(original, "snap", None), (rows, None, None),
+                                         ([block, second, nested, nested], None, None)]
+
+                def edit(_source, _snap, _op, target, _handle):
+                    if rows == "refused":
+                        return False, "cannot edit"
+                    target.touch()
+                    return True, None
+
+                cli.edit.side_effect = edit
+                tally = Tally()
+                _check_block_attributes(cli, base, Path(tmp), tally, dynamic_mode="pr")
+                self.assertEqual(tally.records[0]["status"], status)
+
+    def test_canteen_reopen_requires_all_labels_with_multiplicity(self) -> None:
+        before = ["3010"] * 27 + ["2600"]
+        for after, expected in ((before[::-1], "strict_pass"), (before[:-2], "fail"),
+                                (["3010"] * 28, "fail")):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as tmp:
+                def runner(_args):
+                    return 0, {"result": {"before": before, "after": after, "recovered": len(after)}}, None
+
+                tally = Tally()
+                _check_canteen_dimensions(runner, REPO_ROOT, Path(tmp), tally)
+                self.assertEqual(tally.records[0]["status"], expected)
+
+    def test_baseline_schema_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "limits.json"
+            path.write_text('{"ratchet_floors":{"draw":1}}')
+            self.assertEqual(read_limits(path), ({"draw": 1}, {}))
+            path.write_text('{"schema":2,"ratchet_floors":{"draw":1}}')
+            with self.assertRaises(ValueError):
+                read_limits(path)
+
+    def test_eval_preserves_error_code_and_diagnostics_without_result(self) -> None:
+        runner = Mock(return_value=(124, {}, "timeout"))
+        self.assertEqual(run_eval(runner, Path("work dir"), "return 0"), (124, {}, "timeout"))
+        runner.assert_called_once_with(["eval", "--workspace", "work dir", "--json", "--code", "return 0"])
+
+    def test_blank_image_parity_and_asymmetric_ink_ratios(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            blank, ink = Path(tmp) / "blank.png", Path(tmp) / "ink.png"
+            Image.new("L", (16, 16), 255).save(blank)
+            Image.new("L", (16, 16), 0).save(ink)
+            for cand, ref, ratio, score in ((blank, blank, 1, 1), (blank, ink, 0, 0), (ink, blank, float("inf"), 0)):
+                sim = line_art_similarity(cand, ref, canvas_px=16)
+                self.assertEqual(sim["ink_ratio"], ratio)
+                self.assertEqual([sim[k] for k in ("precision_tol", "recall_tol", "f1_tol")], [score] * 3)
+                self.assertEqual(sim["symmetric_chamfer_px"], 0 if score else 16)
 
     def test_8x8_grid_catches_nyquist_vanished_hatch_and_off_layer_leak(self) -> None:
         with tempfile.TemporaryDirectory() as td:

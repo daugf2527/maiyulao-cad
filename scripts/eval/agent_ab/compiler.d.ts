@@ -21,7 +21,8 @@ declare namespace cad {
     offset?: Pt;
   }
   type PtLike = Pt | SnapExpr;
-  type TargetRef = string | EntityRef | EntityInfo | { handle_hex?: string; handle?: string; id?: string };
+  /** Existing objects may be selected by their live 32-digit lineage ID. */
+  type TargetRef = string | EntityRef | EntityInfo | RawEntityInfo | { handle_hex?: string; handle?: string; id?: string; lineage_id?: string };
 
   class EntityRef {
     readonly id: string;
@@ -127,7 +128,14 @@ declare namespace cad {
     layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; rgb?: [number, number, number]; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
     blocks: Array<{ name: string; count: number }>; frame_count: number;
   }
+  interface EntityLineage {
+    id: string; handle: string; op: string; parents: string[]; retired_by: string | null;
+    /** Contributing PDF marks per input primitive, separate from drawing-local parent IDs. */
+    pdf_origins?: {kind: string; instance: string; part: number}[];
+    unmarked_inputs?: number;
+  }
   interface RawEntityInfo {
+    lineage?: EntityLineage;
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     block_name?: string; text?: string;
   }
@@ -159,7 +167,8 @@ declare namespace cad {
     snapshotVersion(): string;
     entities(opts?: { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; expand_blocks?: boolean; limit?: number }): EntityInfo[];
     /** Unexploded top-level space entities (counts each INSERT as 1; whereas entities() expands block children). */
-    rawEntities(opts?: { type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean; offset?: number; limit?: number }): RawEntityInfo[];
+    lineage(opts: { id: string } | { handle: string }): (EntityLineage & { children: string[] }) | null;
+    rawEntities(opts?: { lineage?: boolean; type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean; offset?: number; limit?: number }): RawEntityInfo[];
     texts(opts?: { layer?: string | string[]; regex?: string; include_hidden?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
     dimensions(opts?: { layer?: string | string[]; include_hidden?: boolean }): DimInfo[];
     inserts(opts?: { block?: string; layer?: string | string[]; include_hidden?: boolean }): InsertInfo[];
@@ -172,9 +181,13 @@ declare namespace cad {
     decompileIR(opts?: { include_hidden?: boolean }): ConstructionIR;
     beginEdit(): EditTransaction;
     inspect(opts?: Opts): Result;
+    /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances. */
     query(opts?: Opts): Result;
+    /** source accepts a lineage ID or source_ref to measure one entity. */
+    /** With rooms:true returns room candidates, evidence and schedule comparisons. See cad.measure. */
     measure(opts?: Opts): Result;
     audit(opts?: Opts): Result;
+    /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
     render(out: string, opts?: Opts): Result;
     saveAs(out: string, opts?: { allowPartialHybrid?: boolean; reencode?: true }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
@@ -469,16 +482,30 @@ declare namespace cad {
   function loadIR(json: object | string): ConstructionIR;
   /** Inspect a drawing file, `.dst` sheet set, or list `.dxf`/`.dwg` files in a directory (read-only). */
   function inspect(fileOrDir: string, opts?: Opts): Result;
+  /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances. */
   function query(path: string, opts?: Opts): Result;
+  /** source accepts a lineage ID or source_ref to measure one entity. */
+  /** rooms:true selects candidates on one layout. Optional layer(s), bbox (centroid), unit,
+   * scale, context, limit (0 for all), no_vertices and no_rotate. Check truncated, degraded,
+   * rooms_meta, rooms[].source_handles and room_reconciliation before using area_m2.
+   * A candidate may contain several scheduled rooms. Do not assign its area to each label. */
   function measure(path: string, opts?: Opts): Result;
   /** Pass a directory path to run multi-sheet index, title-block & callout reference consistency audit. */
   function audit(fileOrProjectDir: string, opts?: Opts): Result;
   function diff(a: string, b: string, opts?: Opts): Result;
-  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a source_ref) draws that item alone into a PNG. */
+  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a lineage ID or source_ref) draws that item alone into a PNG. */
   function render(path: string, out: string, opts?: Opts): Result;
   function create(spec: object, out: string, opts?: Opts): Result;
-  /** Materialize a single page of a CAD-exported vector PDF into `*Model_Space` of an `AC1027` DXF/DWG (fails closed on raster-only or high-coverage hybrid scans unless `allowPartialHybrid: true`). */
-  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; allowPartialHybrid?: boolean }): Result;
+  /** Materialize one vector PDF page into AC1027 Model space. Scans require allowPartialHybrid.
+   * For an unchanged Model export with trusted drawing units, pass the matching render result's
+   * pages[page - 1].model_mm_per_paper_mm as scale when present. This restores lengths in mm,
+   * subject to PDF precision. It cannot recover the original origin, shared block definitions or constraints.
+   * useSourceIdentity trusts V1 marks from a known layered export in both modes.
+   * In recover mode the placement table groups visible Model members into nested INSERTs.
+   * recover_report.source_inserts_recovered and source_inserts_skipped count top-level instances.
+   * source_blocks_recovered includes nested definitions. Old exports use geometric recovery.
+   * source_entities and unattributed_entities count decoded vectors and text before recovery. */
+  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
   function note(path: string, out: string, notes: object[], opts?: Opts): Result;
   function assert(condition: boolean, message: string, detail?: object): void;

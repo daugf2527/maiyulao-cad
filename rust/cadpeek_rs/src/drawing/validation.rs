@@ -64,6 +64,9 @@ pub(crate) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
                     s
                 }
             }
+            if cad_kernel::origin::saved(a.common()) != cad_kernel::origin::saved(b.common()) {
+                return Err(format!("PDF origin changed at {h} in {}", block.name));
+            }
             if b.common().owner_handle != other.handle
                 || a.common().layer != b.common().layer
                 || a.common().line_weight != b.common().line_weight

@@ -1382,17 +1382,9 @@ pub(crate) fn audit_doc_filtered_with_source(
         area_m2_unavailable_reason: if is_paper_layout {
             Some("paperspace_sheet_units_not_building_m2".into())
         } else if net_raw.is_none() {
-            let mut derived =
-                crate::derive_area_m2_unavailable_reason(&loop_summary.degraded_reasons, m2_reason);
-            if !crate::has_doc_completeness_degradation(&loop_summary.degraded_reasons)
-                && loop_summary
-                    .degraded_reasons
-                    .iter()
-                    .any(|r| r.starts_with("loop_budget_exceeded"))
-            {
-                derived = "loop_budget_exceeded".to_string();
-            }
-            Some(derived)
+            Some(crate::scene_ir::loop_area_unavailable_reason(
+                &loop_summary.degraded_reasons, m2_reason,
+            ))
         } else { m2_reason },
         area_checks_unavailable_reason: is_paper_layout
             .then_some("paperspace_sheet_units_not_building_m2"),
@@ -1482,6 +1474,9 @@ pub struct DiffOutcome {
     /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE).
     #[serde(default)]
     pub representation_only_changes: Vec<DiffItem>,
+    /// Document-wide derivations, independent of layout and geometric tolerance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<crate::drawing::lineage::LineageDiff>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alignment: Option<DiffAlignmentInfo>,
     #[serde(flatten)]
@@ -2975,7 +2970,7 @@ fn hash_entity_local_content(
             }
         }
         EntityType::Tolerance(tol) => {
-            hash_str(&mut h, &decode_ctx.strip_mtext(&tol.text, ""));
+            hash_str(&mut h, &decode_ctx.strip_tolerance(&tol.text));
             hash_i64(&mut h, q(tol.insertion_point.x));
             hash_i64(&mut h, q(tol.insertion_point.y));
             hash_i64(&mut h, (tol.direction.x * 1000.0).round() as i64);
@@ -3242,7 +3237,7 @@ fn extract_diff_entities_aligned(
                     .map(|ex| ex.text.clone())
                     .unwrap_or_else(|| decode_ctx.strip_mtext(&ml.context.text_string, ""))
             }
-            EntityType::Tolerance(tol) => decode_ctx.strip_mtext(&tol.text, ""),
+            EntityType::Tolerance(tol) => decode_ctx.strip_tolerance(&tol.text),
             EntityType::Ole2Frame(ole) => {
                 let (summary, oh) =
                     crate::advanced_tables::ole_content_summary_and_hash_with_ctx(ole, &decode_ctx);
@@ -3465,7 +3460,7 @@ fn extract_diff_entities_aligned(
             }
             EntityType::Tolerance(tol) => {
                 let mut th = xxhash_rust::xxh3::Xxh3::new();
-                hash_str(&mut th, &decode_ctx.strip_mtext(&tol.text, ""));
+                hash_str(&mut th, &decode_ctx.strip_tolerance(&tol.text));
                 let ip = apply_r(tol.insertion_point.x, tol.insertion_point.y);
                 hash_i64(&mut th, q(ip.0));
                 hash_i64(&mut th, q(ip.1));
@@ -3615,6 +3610,38 @@ fn check_redline_outputs(
     Ok(())
 }
 
+/// Unjournaled files use the host snapshot as the root of their first edit.
+/// Only the target of a request resolves XREFs and publishes a document ID.
+fn load_diff_input(
+    path: &Path,
+    target: bool,
+) -> Result<(CadDocument, crate::ProbeInfo, crate::cache_version::FileVersion), crate::CadError> {
+    if !path.exists() {
+        return Err(crate::CadError::file_not_found(path.display().to_string()));
+    }
+    let version = crate::cache_version::FileVersion::read(path, None)?;
+    let (doc, probe) = crate::doc_loader::load_cad_doc_typed(path)?;
+    let key = path.to_string_lossy();
+    if target && crate::doc_loader::request_identity_pending(&key) {
+        if !version.unchanged(path) {
+            return Err(crate::CadError::input_changed("drawing changed during request"));
+        }
+        let host = crate::scene_ir::scene_host_path(path);
+        let policy = crate::fidelity_ext::current_xref_sandbox_policy(&host);
+        let mut deps = crate::fidelity_ext::XrefDependencies::default();
+        drop(crate::fidelity_ext::resolve_xrefs_tracked(
+            &doc,
+            &host,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+            &policy,
+            Some(&mut deps),
+            None,
+        ));
+        crate::doc_loader::derive_request_identity(&key, version, &deps, &policy, &host)?;
+    }
+    Ok((doc, probe, version))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn diff_impl_opts_with_theme(
     path_a: &str,
@@ -3631,43 +3658,10 @@ pub fn diff_impl_opts_with_theme(
     crate::error_classify::validate_theme(theme)?;
     let (pa_path, pb_path) = (Path::new(path_a), Path::new(path_b));
     check_redline_outputs(&[pa_path, pb_path], [redline_pdf, redline_jpg])?;
-    let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
+    let (doc_a, probe_a, version_a) = load_diff_input(pa_path, false)?;
     let doc_a_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_a.file_size_bytes, &doc_a);
     let _diff_doc_a_guard = crate::memory_budget::reserve("diff primary drawing", doc_a_bytes)?;
-    // The response identity is file_b's, derived only in file_b's request scope: its version
-    // is read before and after parsing, and XREFs are resolved only to record the closure.
-    // Outside that scope nothing reads the identity, so neither the version nor the closure
-    // is read. The resolved children are dropped at once and never merged into the compared
-    // document; file_a derives no identity.
-    let key_b = pb_path.to_string_lossy();
-    let version_b = if crate::doc_loader::request_identity_pending(&key_b) {
-        // A missing file_b is reported exactly as load_cad_doc reports file_a, without the
-        // OS error text that reading the version would add.
-        if !pb_path.exists() {
-            return Err(format!("FileNotFound: {}", pb_path.display()));
-        }
-        Some(crate::cache_version::FileVersion::read(pb_path, None)?)
-    } else {
-        None
-    };
-    let (doc_b, probe_b) = crate::load_cad_doc(pb_path)?;
-    if let Some(version_b) = version_b {
-        if !version_b.unchanged(pb_path) {
-            return Err("InputChanged: drawing changed during request".into());
-        }
-        let host_b = crate::scene_ir::scene_host_path(pb_path);
-        let policy_b = crate::fidelity_ext::current_xref_sandbox_policy(&host_b);
-        let mut deps_b = crate::fidelity_ext::XrefDependencies::default();
-        drop(crate::fidelity_ext::resolve_xrefs_tracked(
-            &doc_b,
-            &host_b,
-            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
-            &policy_b,
-            Some(&mut deps_b),
-            None,
-        ));
-        crate::doc_loader::derive_request_identity(&key_b, version_b, &deps_b, &policy_b, &host_b)?;
-    }
+    let (doc_b, probe_b, source_b) = load_diff_input(pb_path, true)?;
     let doc_b_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_b.file_size_bytes, &doc_b);
     let _diff_workspace_guard = crate::memory_budget::reserve(
         "diff dual-doc workspace",
@@ -3680,6 +3674,9 @@ pub fn diff_impl_opts_with_theme(
         ),
     )?;
     let mut diff_degraded_reasons: Vec<String> = Vec::new();
+    let lineage = crate::drawing::lineage::compare(
+        (&doc_a, pa_path, version_a), (&doc_b, pb_path, source_b),
+    )?;
     let xref_a = crate::fidelity_ext::collect_xref_status_rs(&doc_a, pa_path);
     let xref_b = crate::fidelity_ext::collect_xref_status_rs(&doc_b, pb_path);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_a, &xref_a);
@@ -4192,6 +4189,7 @@ pub fn diff_impl_opts_with_theme(
         revclouds_truncated,
         total_changes,
         representation_only_changes,
+        lineage,
         alignment,
         degradation,
     })
@@ -4941,6 +4939,29 @@ mod tests {
         );
         assert!(out.modified >= 3, "expected modified semantic/metric hits, got {:?}", out.changes.len());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_reads_a_stored_caret_j_as_the_row_break_of_a_tolerance() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |name: &str, text: &str| {
+            let mut doc = CadDocument::new();
+            let mut tol = acadrust::entities::Tolerance::default();
+            tol.text = text.to_string();
+            doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+            let path = dir.path().join(name);
+            DxfWriter::new(&doc).write_to_file(&path).unwrap();
+            path
+        };
+        let stored = save("stored.dxf", "%%v0.02%%vA^J%%v0.01%%vB");
+        let control = save("control.dxf", "%%v0.02%%vA\n%%v0.01%%vB");
+        let one_row = save("one_row.dxf", "%%v0.02%%vA %%v0.01%%vB");
+        let diff = |b: &std::path::Path| {
+            diff_impl_opts(stored.to_str().unwrap(), b.to_str().unwrap(), "Model", false, None, None, None, false)
+                .unwrap()
+        };
+        assert_eq!((diff(&control).unchanged, diff(&control).changes.len()), (1, 0));
+        assert_eq!(diff(&one_row).unchanged, 0);
     }
 
     #[test]

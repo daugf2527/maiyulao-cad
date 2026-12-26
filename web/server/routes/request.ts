@@ -14,11 +14,13 @@ export function nameOf(value: unknown): string {
   throw new CliError('BAD_NAME', 'That name is not valid.')
 }
 
+export const badRequest = () => new CliError('BAD_REQUEST', 'The helper could not read this request.')
+export const tooBig = () => new CliError('REQUEST_TOO_BIG', 'That is too much for one request.')
+
 /** The body of a request, which is always one JSON object. */
 export async function bodyOf(c: Context): Promise<Json> {
-  const tooBig = () => new CliError('REQUEST_TOO_BIG', 'That is too much for one request.')
   const body = parseJson(await text(limited(c.req.raw.body, MAX_BODY, tooBig)))
-  if (!body) throw new CliError('BAD_REQUEST', 'The helper could not read this request.')
+  if (!body) throw badRequest()
   return body
 }
 

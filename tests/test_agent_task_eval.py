@@ -127,7 +127,7 @@ def test_edit_grade_reads_ezdxf_output(tmp_path):
     assert task["grade"]["select"] == "ATTRIB:NUMBER"
     assert ate.grade(task, task["answer"]["value"], tmp_path) is False  # output missing
 
-    def write(numbers: list[str]) -> None:
+    def write(numbers: list[str], name=task["grade"]["output"]) -> None:
         doc = ezdxf.new("R2010")
         block = doc.blocks.new(name="DOOR")
         block.add_attdef("NUMBER", insert=(0, 0), text="")
@@ -135,12 +135,83 @@ def test_edit_grade_reads_ezdxf_output(tmp_path):
         for i, number in enumerate(numbers):
             msp.add_blockref("DOOR", (i * 1000, 0)).add_attrib("NUMBER", number, insert=(i * 1000, 0))
         msp.add_text("D-99", dxfattribs={"insert": (0, -500)})  # plain TEXT is not an ATTRIB
-        doc.saveas(tmp_path / task["grade"]["output"])
+        doc.saveas(tmp_path / name)
 
-    write(["D-01", "D-02", "D-13", "D-04", "D-05", "D-06"])
-    assert ate.grade(task, None, tmp_path) is True  # the answer is ignored for edit tasks
-    write(["D-01", "D-02", "D-03", "D-04", "D-05", "D-06"])
+    original = ["D-01", "D-02", "D-03", "D-04", "D-05", "D-06"]
+    expected = ["D-01", "D-02", "D-13", "D-04", "D-05", "D-06"]
+    write(original, "door-array.dxf")
+    write(expected)
+    assert ate.grade(task, None, tmp_path) is True  # the runner scores the report separately
+    for wrong in (expected + ["D-01"], ["D-13", "D-02", "D-01", *expected[3:]]):
+        write(wrong)
+        assert not ate.grade(task, None, tmp_path)
+    write(original + ["D-01"], "door-array.dxf")
+    write(expected + ["D-01"])
+    assert ate.grade(task, None, tmp_path)
+    write(expected)
+    assert not ate.grade(task, None, tmp_path)
+    write(original)
     assert ate.grade(task, task["answer"]["value"], tmp_path) is False
+
+
+def test_text_edit_protects_original_and_unrelated_entities(tmp_path):
+    task = _task("L4-DEV-026")
+    source = tmp_path / "torture_master.dxf"
+    output = tmp_path / task["grade"]["output"]
+    doc = ezdxf.readfile(ROOT / task["files"][0])
+    doc.saveas(source)
+    digest = ate._sha256_file(source)
+    target = next(e for e in doc.modelspace().query("TEXT") if e.dxf.text == "ROOM_101")
+    target.dxf.text = "ROOM_102"
+    doc.saveas(output)
+    assert ate.grade(task, None, tmp_path, source_hash=digest)
+    doc.modelspace().add_line((0, 0), (1, 2))
+    doc.saveas(output)
+    assert not ate.grade(task, None, tmp_path, source_hash=digest)
+    target.dxf.text = "ROOM_101"
+    doc.saveas(source)
+    assert ate.grade(task, None, tmp_path)
+    assert not ate.grade(task, None, tmp_path, source_hash=digest)
+
+
+def test_edit_runner_checks_drawing_and_report_separately(tmp_path, monkeypatch):
+    task = _task("L4-DEV-026")
+    attempts = iter([(True, False), (False, True), (True, True)])
+
+    def fake_runner(prompt, workspace, *args, **kwargs):
+        edit, report = next(attempts)
+        if edit:
+            doc = ezdxf.readfile(workspace / "torture_master.dxf")
+            target = next(e for e in doc.modelspace().query("TEXT") if e.dxf.text == "ROOM_101")
+            target.dxf.text = "ROOM_102"
+            doc.saveas(workspace / task["grade"]["output"])
+        parsed = ate.parse_stream(_transcript("L4-DEV-001", 0))
+        parsed["final_text"] = "ANSWER: " + json.dumps(task["answer"]["value"] if report else [])
+        return parsed, None
+
+    monkeypatch.setattr(ate, "run_claude_compiler", fake_runner)
+    monkeypatch.setattr(ate, "live_tool_list", lambda cli: [])
+    monkeypatch.setattr(ate, "compiler_system_prompt", lambda backend, cli: "test")
+    monkeypatch.setattr(ate, "claude_version", lambda: "test")
+    assert ate.main(["--backend", "claude-cli", "--model", "test", "--cli", __file__,
+                     "--task-ids", task["id"], "--repeats", "3", "--out", str(tmp_path)]) == 0
+    rows = [json.loads(line) for line in (tmp_path / "runs.jsonl").read_text().splitlines()]
+    assert [(r["drawing_ok"], r["answer_ok"], r["correct"]) for r in rows] == [
+        (True, False, False), (False, True, False), (True, True, True)]
+
+
+def test_reliability_needs_all_distinct_repeats():
+    parsed = ate.parse_stream(_transcript("L4-DEV-002", 0))
+    runs = [ate.score_run(_task(task), parsed, good, 200000, rep=rep)
+            for task in ("L4-DEV-001", "L4-DEV-002")
+            for rep, good in enumerate((True, task == "L4-DEV-001"))]
+    meta = {"repeats": 2}
+    runs[-1]["infra_error"] = True
+    summary = ate.summarize(runs, meta)
+    assert summary["accuracy_mean"] == 0.75 and summary["pass_power_k"] == 0.5
+    assert summary["infra_error_runs"] == 1
+    assert ate.summarize(runs[:-1], meta)["pass_power_k"] is None
+    assert ate.summarize(runs[:-1] + [runs[-2]], meta)["pass_power_k"] is None
 
 
 def test_replay_end_to_end(tmp_path, monkeypatch):
@@ -168,6 +239,7 @@ def test_replay_end_to_end(tmp_path, monkeypatch):
                      "--repeats", "2", "--out", str(out2), "--cli", str(tmp_path / "absent-cli")]) == 0
     summary2 = json.loads((out2 / "summary.json").read_text(encoding="utf-8"))
     assert summary2["accuracy_mean"] == 0.5 and summary2["accuracy_median"] == 0.5
+    assert summary2["pass_power_k"] == 0.0
     assert summary2["incomplete_runs"] == 2
     assert HISTORY.read_bytes() == before
 

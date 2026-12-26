@@ -44,7 +44,9 @@ from four_dim_metrics import (
     CorpusItem,
     Tally,
     line_art_similarity,
+    load_mupdf,
     oda_batch_convert_to_dxf,
+    run_eval,
 )
 from four_dim_pdf_exams import run_all_pdf_exams
 
@@ -170,8 +172,7 @@ def _eval_takeoff_historical_regressions(runner: Any, work: Path, tally: Tally) 
       netScl: saveRot("rscl.dwg", 17.3, -40000, 60000, 2.5)
     };
     """
-    rc, res, err = runner(["eval", "--workspace", str(h_dir), "--json", "--code", js])
-    d = res.get("result") or {}
+    rc, d, err = run_eval(runner, h_dir, js)
     if rc != 0 or not d:
         tally.record("fail", "takeoff::historical_suite_exec", error=err)
         return
@@ -297,7 +298,7 @@ def _eval_52check_controls_3areas_and_budget(
         if isinstance(raw_lbl, dict):
             by_layer = {k: float(v or 0.0) * mps_a for k, v in raw_lbl.items()}
         else:
-            by_layer = {row.get("layer"): float(row.get("length") or 0.0) * mps_a for row in raw_lbl if isinstance(row, dict)}
+            by_layer = {row.get("layer"): float(row.get("total_length", row.get("length")) or 0.0) * mps_a for row in raw_lbl if isinstance(row, dict)}
         wall_len_m = by_layer.get("WALL", 0.0)
         tot_blks = int(m_blks.get("total_inserts") or 0)
         three_areas = {
@@ -435,17 +436,11 @@ def _eval_corpus_pdf_roundtrip_fidelity(
             probe = ((ins_raw.get("inspect") or ins_raw).get("probe")) or {}
             if probe.get("pdf_is_raster_only"):
                 shutil.copy2(it.path, sub / "scan.pdf")
-                _, res_b, _ = runner(
-                    [
-                        "eval",
-                        "--workspace",
-                        str(sub),
-                        "--json",
-                        "--code",
-                        'try { cad.importPdf("scan.pdf", "bad.dwg"); return { blocked: false }; } catch (e) { return { blocked: true }; }',
-                    ]
+                _, res_b, _ = run_eval(
+                    runner, sub,
+                    'try { cad.importPdf("scan.pdf", "bad.dwg"); return { blocked: false }; } catch (e) { return { blocked: true }; }',
                 )
-                blocked = bool((res_b.get("result") or {}).get("blocked")) and not (sub / "bad.dwg").exists()
+                blocked = bool(res_b.get("blocked")) and not (sub / "bad.dwg").exists()
                 tally.record("strict_pass" if blocked else "fail", f"raster_pdf_block::{it.rel_id}")
             else:
                 tally.record("strict_pass", f"vector_pdf_triage::{it.rel_id}")
@@ -478,14 +473,13 @@ def _eval_corpus_pdf_roundtrip_fidelity(
           bb
         };
         """
-        rc_rt, res_rt, err_rt = runner(["eval", "--workspace", str(sub), "--json", "--code", rt_js])
+        rc_rt, d_rt, err_rt = run_eval(runner, sub, rt_js)
         back_dwg = sub / "back.dwg"
         back_png = sub / "back.png"
         if rc_rt != 0 or not back_dwg.is_file() or not back_png.is_file():
             tally.record("fail", f"pdf_roundtrip::{it.rel_id}", stage="import_pdf", error=err_rt[:180])
             continue
 
-        d_rt = res_rt.get("result") or {}
         dr_errs = dwgread_fn(back_dwg)
         dwg_healthy = dr_errs is None or dr_errs == 0
         no_mojibake = all("\ufffd" not in str(t) for t in (d_rt.get("texts") or []))
@@ -554,10 +548,7 @@ def _eval_52check_pdf_pages_rulers_and_template(
     """52-check PDF<->DWG matrix: 3-page selection & invalid rejection, 1000mm/in/m rulers, auto-scale & dwgread Template check."""
     p_dir = work / "pdf_52"
     p_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        import pymupdf as _mupdf
-    except ImportError:
-        import fitz as _mupdf  # type: ignore[no-redef]
+    _mupdf = load_mupdf()
 
     # 1. Three-page mixed PDF (page 1, page 2, hybrid page 3, and invalid page=0/4/scale=0 rejection)
     apt_png = p_dir / "bg.png"
@@ -600,8 +591,7 @@ def _eval_52check_pdf_pages_rulers_and_template(
       partTxt: cad.query("part.dwg", { text: "SHEET-3" }).total
     };
     """
-    rc_pg, res_pg, err_pg = runner(["eval", "--workspace", str(p_dir), "--json", "--code", pages_js])
-    dpg = res_pg.get("result") or {}
+    rc_pg, dpg, err_pg = run_eval(runner, p_dir, pages_js)
     pg_ok = (
         rc_pg == 0
         and dpg.get("h1") == 1
@@ -642,8 +632,7 @@ def _eval_52check_pdf_pages_rulers_and_template(
     out.autoScaleSource = autoImp.scale_source;
     return out;
     """
-    rc_rl, res_rl, err_rl = runner(["eval", "--workspace", str(p_dir), "--json", "--code", ruler_js])
-    drl = res_rl.get("result") or {}
+    rc_rl, drl, err_rl = run_eval(runner, p_dir, ruler_js)
     rulers_ok = (
         rc_rl == 0
         and all(
@@ -686,7 +675,7 @@ def _eval_bricscad_real_apartment_four_quadrants(
     q_dir = work / "bricscad_real_quadrants"
     q_dir.mkdir(parents=True, exist_ok=True)
     apt_js = (repo_root / "examples" / "apartment.js").read_text(encoding="utf-8")
-    rc0, _, err0 = runner(["eval", "--workspace", str(q_dir), "--json", "--code", apt_js])
+    rc0, _, err0 = run_eval(runner, q_dir, apt_js)
     apt_dwg = q_dir / "apartment-js.dwg"
     our_pdf = q_dir / "ours_apartment.pdf"
     rc_p, _, _ = runner(["render", str(apt_dwg), "-o", str(our_pdf), "--json"])
@@ -738,8 +727,7 @@ def _eval_bricscad_real_apartment_four_quadrants(
       q2Arcs: q2.entities.filter(e => e.etype === "ARC" || e.etype === "CIRCLE").length
     };
     """
-    rc_v, res_v, _ = runner(["eval", "--workspace", str(q_dir), "--json", "--code", verify_js])
-    dv = res_v.get("result") or {}
+    rc_v, dv, _ = run_eval(runner, q_dir, verify_js)
     ours_from_bc = q_dir / "ours_from_bc_apt.dwg"
 
     # Run BricsCAD `_.AUDIT` on `ours_from_bc_apt.dwg` to confirm 0 commercial database errors!
@@ -785,6 +773,30 @@ def _eval_bricscad_real_apartment_four_quadrants(
     return {"skipped": False, "ok": ok, "ocg_layers": sorted(q1_layers), "q1_entities": dv.get("q1Total"), "q2_entities": dv.get("q2Total")}
 
 
+def _check_canteen_dimensions(runner: Any, root: Path, work: Path, tally: Tally) -> None:
+    """Reopen the output and verify the multiset, including repeated dimension labels."""
+    case = "pdf::canteen_dimension_recovery"
+    source = root / "tests/fixtures/public_dwgs/canteen.dwg"
+    if not source.is_file():
+        tally.record("fail", case, reason="missing public fixture")
+        return
+    shutil.copyfile(source, work / "canteen.dwg")
+    code = """
+    const labels = f => cad.query(f, {type:"DIMENSION"}).entities.map(e => e.text);
+    cad.render("canteen.dwg", "canteen.pdf");
+    const imp = cad.importPdf("canteen.pdf", "canteen_rec.dwg", {mode:"recover"});
+    return {before:labels("canteen.dwg"), after:labels("canteen_rec.dwg"),
+            recovered:imp.recover_report.dimensions_recovered};
+    """
+    rc, row, error = run_eval(runner, work, code)
+    before, after = row.get("before", []), row.get("after", [])
+    good = (rc == 0 and len(before) == 28 and row.get("recovered") == len(after)
+            and all(isinstance(t, str) and t for t in before + after)
+            and Counter(after) == Counter(before))
+    tally.record("strict_pass" if good else "fail", case, original=len(before),
+                 readback=len(after), error=error if rc else None)
+
+
 def run_pdf_dwg_suite(
     *,
     bin_path: str,
@@ -797,6 +809,7 @@ def run_pdf_dwg_suite(
 ) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     tally = Tally()
+    _check_canteen_dimensions(runner, repo_root, work_dir, tally)
     exams_res = run_all_pdf_exams(bin_path, work_dir / "pr1_to_8_exams")
     for ex in exams_res["exams"]:
         tally.record("strict_pass" if ex["ok"] else "fail", ex["id"], **{k: v for k, v in ex.items() if k not in {"id", "ok"}})

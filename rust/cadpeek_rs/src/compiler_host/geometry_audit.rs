@@ -457,6 +457,9 @@ pub(super) fn entity_to_rich_json(
         (false, false)
     };
     let mut map = serde_json::Map::new();
+    if let Some(origin) = &e.pdf_origin {
+        map.insert("pdf_origin".into(), json!(origin));
+    }
     map.insert("handle".into(), json!(e.handle_hex));
     map.insert("type".into(), json!(e.etype));
     map.insert("layer".into(), json!(e.layer));

@@ -2,7 +2,7 @@
 use super::{
     associative::AssociativeHatchIndex,
     batch::{handle, hex, Batch},
-    derive, dim_links, hatch_loop, geometry, transforms,
+    derive, dim_links, hatch_loop, geometry, lineage::Op, transforms,
 };
 use crate::{writeback, CadError};
 use acadrust::{CadDocument, EntityType, Handle};
@@ -450,6 +450,7 @@ pub(super) fn apply(
         receipt["removed_handles"] = json!([hex(second)]);
     }
     let out = links.lines.clone();
+    batch.record_lineage(if split { Op::Break } else { Op::Join }, &inputs, &out);
     batch.relink = Some(links);
     batch.associations_updated = true;
     Ok((receipt, out, 1))

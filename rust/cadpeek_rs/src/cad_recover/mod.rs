@@ -12,11 +12,13 @@
 pub(crate) mod block_attrib;
 pub(crate) mod blockify;
 pub(crate) mod dimensions;
+mod placed_blocks;
 pub(crate) mod shx_match;
 
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 
+use crate::drawing::lineage::pdf::Recovery;
 use acadrust::entities::Line as CadLine;
 use acadrust::tables::{LineType, LineTypeElement};
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight, Vector3};
@@ -64,6 +66,9 @@ pub(crate) struct PdfRecoverReport {
     pub shx_strokes_removed: usize,
     pub dimensions_recovered: usize,
     pub dimension_primitives_removed: usize,
+    pub source_blocks_recovered: usize,
+    pub source_inserts_recovered: usize,
+    pub source_inserts_skipped: usize,
     pub blocks_recovered: usize,
     pub inserts_recovered: usize,
     pub block_attributes_recovered: usize,
@@ -74,7 +79,7 @@ pub(crate) struct PdfRecoverReport {
     pub clipped_border_rois: Vec<ClippedBorderRoi>,
 }
 
-/// Export-aware four-stage structural CAD recovery pipeline in strict dependency order:
+/// Regroup verified placements first. Only ungrouped model entities enter these stages.
 /// 1. Match outlined SHX strokes back to native `TEXT` via `cad-shx`.
 /// 2. Re-run dimension consensus auto-scaling if SHX unlocked numeric dimension labels.
 /// 3. Reconstruct exploded `DIMENSION` entities before dashed-line merging or block clustering.
@@ -83,10 +88,18 @@ pub(crate) struct PdfRecoverReport {
 pub(crate) fn run_full_pdf_recovery_for_export(
     outcome: &mut crate::pdf_ingest::PdfExportOutcome,
     allow_auto_scale: bool,
+    recovery: &mut Recovery,
 ) -> PdfRecoverReport {
+    // Protect block members before any operation that can merge unrelated strokes.
+    let expected = outcome.placement_paths.values().filter_map(|p| p.first())
+        .collect::<std::collections::HashSet<_>>().len();
+    let (blocks, inserts) =
+        placed_blocks::restore(&mut outcome.doc, &outcome.placement_paths, recovery);
+    crate::cad_trace!("cad_recover.stage", "stage" => "placements",
+        "expected" => expected, "blocks" => blocks, "inserts" => inserts);
     let t_shx = std::time::Instant::now();
     let shx_rep =
-        shx_match::recover_shx_stroked_text(&mut outcome.doc, outcome.scale_ratio.unwrap_or(1.0));
+        shx_match::recover_shx_stroked_text(&mut outcome.doc, outcome.scale_ratio.unwrap_or(1.0), recovery);
     crate::cad_trace!(
         "cad_recover.stage",
         "stage" => "shx_match",
@@ -126,15 +139,23 @@ pub(crate) fn run_full_pdf_recovery_for_export(
             }
         }
     }
-    run_post_shx_recovery(&mut outcome.doc, shx_rep)
+    let mut report = run_post_shx_recovery(&mut outcome.doc, shx_rep, recovery, expected == 0);
+    report.source_blocks_recovered = blocks;
+    report.source_inserts_recovered = inserts;
+    report.source_inserts_skipped = expected.saturating_sub(inserts);
+    report.blocks_recovered += blocks;
+    report.inserts_recovered += inserts;
+    report
 }
 
 fn run_post_shx_recovery(
     doc: &mut CadDocument,
     shx_rep: shx_match::ShxRecoverReport,
+    recovery: &mut Recovery,
+    infer_blocks: bool,
 ) -> PdfRecoverReport {
     let t_dim = std::time::Instant::now();
-    let dim_rep = dimensions::recover_exploded_dimensions(doc);
+    let dim_rep = dimensions::recover_exploded_dimensions(doc, recovery);
     crate::cad_trace!(
         "cad_recover.stage",
         "stage" => "dimensions",
@@ -142,7 +163,7 @@ fn run_post_shx_recovery(
         "recovered" => dim_rep.dimensions_recovered
     );
     let t_dash = std::time::Instant::now();
-    let dash_rep = merge_collinear_dashed_lines(doc);
+    let dash_rep = merge_collinear_dashed_lines(doc, recovery);
     crate::cad_trace!(
         "cad_recover.stage",
         "stage" => "dashed",
@@ -150,7 +171,11 @@ fn run_post_shx_recovery(
         "merged" => dash_rep.groups_merged
     );
     let t_blk = std::time::Instant::now();
-    let blk_rep = blockify::recover_repeated_blocks(doc);
+    let blk_rep = if infer_blocks {
+        blockify::recover_repeated_blocks(doc, recovery)
+    } else {
+        blockify::BlockifyReport::default()
+    };
     crate::cad_trace!(
         "cad_recover.stage",
         "stage" => "blockify",
@@ -184,6 +209,7 @@ fn run_post_shx_recovery(
         recovered_blocks_truncated: blk_rep.recovered_blocks_truncated,
         singleton_symbols: blk_rep.singleton_symbols,
         clipped_border_rois,
+        ..Default::default()
     }
 }
 
@@ -252,7 +278,7 @@ fn is_continuous_linetype(lt: &str) -> bool {
 
 fn collect_model_lines(doc: &CadDocument) -> Vec<LineSeg> {
     let mut out = Vec::new();
-    for e in doc.entities() {
+    for e in doc.model_space_entities() {
         let EntityType::Line(l) = e else {
             continue;
         };
@@ -577,8 +603,9 @@ fn collect_pending_merges(
 }
 
 /// Reconstruct collinear fragmented `DASHED` and `CENTER` lines inside `*Model_Space`.
-pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMergeReport {
-    let all_lines = collect_model_lines(doc);
+pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument, recovery: &mut Recovery) -> DashedMergeReport {
+    let mut all_lines = collect_model_lines(doc);
+    all_lines.retain(|s| doc.layers.get(&s.layer).is_none_or(|layer| layer.is_plottable));
     let mut report = DashedMergeReport::default();
     if all_lines.len() < MIN_DASHED_RUN_SEGMENTS {
         return report;
@@ -609,7 +636,8 @@ pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMerge
         line.common.color = m.color;
         line.common.line_weight = m.line_weight;
         line.common.linetype = m.ltype.to_owned();
-        if doc.add_entity(EntityType::Line(line)).is_ok() {
+        if let Ok(h) = doc.add_entity(EntityType::Line(line)) {
+            recovery.derive(doc, h, m.handles.iter().copied());
             doomed.extend(m.handles);
             report.groups_merged += 1;
             report.lines_created += 1;
@@ -922,7 +950,7 @@ mod tests {
             add_line(&mut doc, [x, 50.0], [x + len, 50.0]);
             x += len + 3.0;
         }
-        let rep = merge_collinear_dashed_lines(&mut doc);
+        let rep = merge_collinear_dashed_lines(&mut doc, &mut Recovery::default());
         assert_eq!(rep.groups_merged, 2, "{rep:?}");
         assert_eq!(rep.dashed_count, 1);
         assert_eq!(rep.center_count, 1);
@@ -948,7 +976,7 @@ mod tests {
             let x0 = i as f64 * 15.0;
             add_line(&mut doc, [x0, 9000.0], [x0 + 10.0, 9000.0]);
         }
-        let rep = merge_collinear_dashed_lines(&mut doc);
+        let rep = merge_collinear_dashed_lines(&mut doc, &mut Recovery::default());
         let crosses_wall = doc.entities().any(|e| match e {
             EntityType::Line(l) => {
                 (l.start.y - 9000.0).abs() < 1e-6 && l.start.x < 57.5 && l.end.x > 57.5
@@ -1068,6 +1096,7 @@ mod tests {
         }
 
         let mut outcome = crate::pdf_ingest::PdfExportOutcome {
+            placement_paths: Default::default(),
             doc,
             page_1based: 1,
             page_count: 1,
@@ -1087,9 +1116,11 @@ mod tests {
             coord_scale: 1.0,
             images: Vec::new(),
             skipped_raster_images: 0,
+            source_entities: 0,
+            dimension_layer: None,
             entity_stream_order: Vec::new(),
         };
-        let rep = run_full_pdf_recovery_for_export(&mut outcome, true);
+        let rep = run_full_pdf_recovery_for_export(&mut outcome, true, &mut Recovery::default());
         assert_eq!(rep.shx_texts_recovered, 6, "{rep:?}");
         assert_eq!(outcome.scale_source, "dimension_consensus");
         assert_eq!(outcome.doc.header.insertion_units, 4);

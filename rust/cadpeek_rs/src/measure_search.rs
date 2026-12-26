@@ -2,8 +2,8 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::dimensions_scale::{
-    compute_scale_zones_for_loops, detect_unit_mismatch_from_texts, round_sig12, BlockStatRow,
-    InspectOutput, LayerStatRow, ScaleZoneRow, StatsOutput,
+    detect_unit_mismatch_from_texts, round_sig12, BlockStatRow,
+    InspectOutput, LayerStatRow, StatsOutput,
 };
 use crate::geometry_core::resolve_measure_layout_with_reason;
 use crate::inspect_engine::inspect_impl;
@@ -172,6 +172,20 @@ struct QuantityScope<'a> {
     include_occluded: bool,
 }
 
+fn trace_contribution(
+    scene: &scene_ir::NormalizedScene,
+    ent: &scene_ir::SceneEntity,
+    contribution: scene_ir::length::LengthContribution,
+) {
+    let Some(version) = scene.doc_id() else { return };
+    let source = scene_ir::source::key(version, scene, ent);
+    crate::cad_trace::emit_entity("measure.contribution", &source, serde_json::json!({
+        "handle":ent.handle_hex, "kind":ent.etype, "source_document_id":ent.source_document_id,
+        "insert_handle_path":ent.insert_handle_path, "pdf_origin":ent.pdf_origin,
+        "length_before_xclip":contribution.length, "reason":contribution.reason,
+    }));
+}
+
 fn collect_quantities<'a>(
     scene: &'a scene_ir::NormalizedScene,
     scope: &QuantityScope<'_>,
@@ -216,6 +230,7 @@ fn collect_quantities<'a>(
     };
     let mut xclip = scene_ir::source::ModelClipTotals::new(scene, length_policy);
     let entities = if only == Some("blocks") { &[][..] } else { &scene.entities[..] };
+    let tracing = crate::cad_trace::is_enabled() && crate::cad_trace::is_recording_flow();
     for ent in entities {
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             continue;
@@ -245,6 +260,9 @@ fn collect_quantities<'a>(
             0.0
         } else {
             let contribution = length_policy.contribution(&scene.layers, ent);
+            if tracing {
+                trace_contribution(scene, ent, contribution);
+            }
             breakdown.add(contribution);
             if let Some(totals) = &mut xclip {
                 totals.add(ent, contribution)?;
@@ -715,83 +733,14 @@ pub fn stats_impl_with_opts(
     let total_net_area = total_net_area_raw.map(round_sig12);
     let total_gross_area = total_gross_area_raw.map(round_sig12);
     let hatch_area = round_sig12(hatch_area_raw);
-    let local_dim_samples = scene.dim_samples_view(norm_region);
-    let declared_unit_vote = detect_declared_unit_vote_from_texts(
-        scene.entities.iter().filter_map(|e| e.text.as_deref()),
-        norm_region.is_some(),
-    );
-    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-        &scene.entities,
-        norm_region,
-        include_occluded,
-        false,
-    );
-    let (resolved_to_m, calibrated_scale, scale_source, mut area_m2_unavailable_reason, emit_unit_warn) =
-        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
-            explicit_to_m,
-            scale_arg,
-            scene.units.insunits_code,
-            scene.units.to_meters,
-            unit_mismatch_warning.as_ref(),
-            &declared_unit_vote,
-            &local_dim_samples,
-            scene.pdf_scale_provenance.as_ref(),
-            &scene_evidence,
-        );
-    let total_net_area_m2 = match (total_net_area_raw, resolved_to_m) {
-        (Some(net), Some(m)) => Some(round_sig12(net * m * m)),
-        _ => None,
-    };
-    if total_net_area_raw.is_none() {
-        area_m2_unavailable_reason = Some(crate::derive_area_m2_unavailable_reason(
-            &loop_summary.degraded_reasons,
-            area_m2_unavailable_reason,
-        ));
-    }
-    let scale_zones: Vec<ScaleZoneRow> =
-        if !is_paperspace && area_m2_unavailable_reason.as_deref() == Some("multi_scale_modelspace")
-        {
-            compute_scale_zones_for_loops(
-                &local_dim_samples,
-                &loop_summary.rows,
-                scene.units.insunits_code,
-                scene.units.to_meters,
-                &declared_unit_vote,
-                area_scale,
-            )
-        } else {
-            Vec::new()
-        };
-    let header_insunits_area_m2 = if !is_paperspace
-        && total_net_area_m2.is_none()
-        && explicit_to_m.is_none()
-        && scale_arg.is_none()
-        && scene.units.insunits_code != 0
-        && unit_mismatch_warning.is_none()
-        && area_m2_unavailable_reason.as_deref() == Some("no_calibrating_dimensions")
-    {
-        match (total_net_area_raw, scene.units.to_meters) {
-            (Some(net), Some(hm)) => Some(round_sig12(net * hm * hm)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let area_m2_confidence =
-        crate::area_m2_confidence_label(total_net_area_m2, header_insunits_area_m2);
-    let total_net_area_m2_declared = if emit_unit_warn {
-        match (total_net_area_raw, unit_mismatch_warning.as_ref()) {
-            (Some(net), Some(w)) => Some(round_sig12(net * w.suggested_area_scale_to_m2)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let unit_mismatch_warning = if emit_unit_warn {
-        unit_mismatch_warning
-    } else {
-        None
-    };
+    let scene_ir::AreaCalibration {
+        resolved_to_m, calibrated_scale, scale_source, area_m2_unavailable_reason,
+        total_net_area_m2, header_insunits_area_m2, total_net_area_m2_declared,
+        area_m2_confidence, scale_zones, unit_mismatch_warning,
+    } = loop_summary.calibrate_area(&scene, scene_ir::AreaScaleOptions {
+        bbox: norm_region, include_occluded, explicit_to_m, scale_arg,
+        unit_mismatch: unit_mismatch_warning,
+    });
     let default_layer_certainty = if loop_summary.total_net_area.is_none() {
         loop_summary.area_certainty
     } else {
@@ -944,18 +893,9 @@ pub fn stats_impl_with_opts(
         out_area_m2_confidence = "unavailable".to_string();
         out_scale_zones.clear();
         if !is_paperspace {
-            let mut derived = crate::derive_area_m2_unavailable_reason(
-                &out_degraded_reasons,
-                out_m2_reason,
-            );
-            if !crate::has_doc_completeness_degradation(&out_degraded_reasons)
-                && out_degraded_reasons
-                    .iter()
-                    .any(|r| r.starts_with("loop_budget_exceeded"))
-            {
-                derived = "loop_budget_exceeded".to_string();
-            }
-            out_m2_reason = Some(derived);
+            out_m2_reason = Some(scene_ir::loop_area_unavailable_reason(
+                &out_degraded_reasons, out_m2_reason,
+            ));
         }
         for row in &mut by_layer {
             row.closed_area = None;

@@ -36,6 +36,30 @@ pub struct ShxTextLayout {
     pub missing_chars: Vec<char>,
 }
 
+/// Contiguous run of characters missing from SHX fonts, positioned for TTF fallback rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShxFallbackSpan {
+    pub x_offset: f64,
+    pub text: String,
+}
+
+/// Contiguous SHX-stroked span for exact baseline-aligned `PDFSHX = 2` searchable overlay text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShxTextSpan {
+    pub x_offset: f64,
+    pub width: f64,
+    pub text: String,
+}
+
+/// Hybrid SHX layout combining native single-stroke vector paths with positioned TTF fallback runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShxHybridLayout {
+    pub polylines: Vec<ShxStroke>,
+    pub shx_spans: Vec<ShxTextSpan>,
+    pub fallback_spans: Vec<ShxFallbackSpan>,
+    pub total_width: f64,
+}
+
 /// Decoded vector strokes and horizontal advance for a single glyph in target font units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShxGlyphStrokes {
@@ -709,6 +733,128 @@ impl ShxFontRegistry {
         })
     }
 
+    /// Hybrid SHX layout emitting native strokes for covered glyphs and positioned TTF fallback
+    /// spans for missing characters. Returns `None` when zero SHX glyphs match at all.
+    pub fn layout_shx_hybrid<F>(
+        &self,
+        text: &str,
+        fonts: (&str, &str),
+        height_wf: (f64, f64),
+        mut fallback_adv: F,
+    ) -> Option<ShxHybridLayout>
+    where
+        F: FnMut(char, f64, f64) -> f64,
+    {
+        let (height, width_factor) = height_wf;
+        if text.is_empty() || !height.is_finite() || height <= 0.0 {
+            return None;
+        }
+        let wf = if width_factor.is_finite() && width_factor > 0.05 {
+            width_factor
+        } else {
+            1.0
+        };
+        let primary = (!fonts.0.is_empty()).then(|| self.get(fonts.0)).flatten();
+        let bigfont = (!fonts.1.is_empty()).then(|| self.get(fonts.1)).flatten();
+        if primary.is_none() && bigfont.is_none() {
+            return None;
+        }
+        let decode_from = |font: Option<&ShxFont>, ch: char| {
+            font.and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf)))
+        };
+        let space_adv = decode_from(primary, ' ')
+            .or_else(|| decode_from(bigfont, ' '))
+            .map(|g| g.advance)
+            .unwrap_or(0.5 * height * wf);
+
+        let mut polylines = Vec::new();
+        let mut shx_spans = Vec::new();
+        let mut fallback_spans = Vec::new();
+        let mut cur_shx: Option<(f64, f64, String)> = None;
+        let mut cur_span: Option<(f64, String)> = None;
+        let flush_shx = |cur: &mut Option<(f64, f64, String)>, out: &mut Vec<ShxTextSpan>| {
+            if let Some((x_offset, end_x, text)) = cur.take() {
+                if !text.trim().is_empty() && end_x > x_offset {
+                    out.push(ShxTextSpan {
+                        x_offset,
+                        width: end_x - x_offset,
+                        text,
+                    });
+                }
+            }
+        };
+        let flush_span = |cur: &mut Option<(f64, String)>, out: &mut Vec<ShxFallbackSpan>| {
+            if let Some((x_offset, text)) = cur.take() {
+                if !text.is_empty() {
+                    out.push(ShxFallbackSpan { x_offset, text });
+                }
+            }
+        };
+        let mut cursor_x = 0.0_f64;
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            if ch == ' ' || ch == '\t' {
+                let adv = space_adv * if ch == '\t' { 4.0 } else { 1.0 };
+                if let Some((_, ref mut end_x, ref mut s)) = cur_shx {
+                    if ch == '\t' {
+                        s.push_str("    ");
+                    } else {
+                        s.push(' ');
+                    }
+                    *end_x = cursor_x + adv;
+                } else {
+                    flush_span(&mut cur_span, &mut fallback_spans);
+                }
+                cursor_x += adv;
+                continue;
+            }
+            let glyph = if ch.is_ascii() {
+                decode_from(primary, ch).or_else(|| decode_from(bigfont, ch))
+            } else {
+                decode_from(bigfont, ch).or_else(|| decode_from(primary, ch))
+            };
+            if let Some(glyph) = glyph {
+                flush_span(&mut cur_span, &mut fallback_spans);
+                for pl in glyph.polylines {
+                    if pl.len() >= 2 {
+                        polylines.push(pl.into_iter().map(|(x, y)| (cursor_x + x, y)).collect());
+                    }
+                }
+                let entry = cur_shx.get_or_insert_with(|| (cursor_x, cursor_x, String::new()));
+                entry.2.push(ch);
+                cursor_x += glyph.advance;
+                entry.1 = cursor_x;
+            } else {
+                flush_shx(&mut cur_shx, &mut shx_spans);
+                cur_span
+                    .get_or_insert_with(|| (cursor_x, String::new()))
+                    .1
+                    .push(ch);
+                let adv = fallback_adv(ch, height, wf);
+                cursor_x += if adv.is_finite() && adv > 0.0 {
+                    adv
+                } else if ch.is_ascii() {
+                    0.6 * height * wf
+                } else {
+                    height * wf
+                };
+            }
+        }
+        flush_shx(&mut cur_shx, &mut shx_spans);
+        flush_span(&mut cur_span, &mut fallback_spans);
+        if polylines.is_empty() {
+            return None;
+        }
+        Some(ShxHybridLayout {
+            polylines,
+            shx_spans,
+            fallback_spans,
+            total_width: cursor_x,
+        })
+    }
+
     /// Decode a glyph from a loaded `.shx` font if available, falling back to the built-in
     /// single-stroke engineering font when `font_name` is a known single-stroke SHX font.
     pub fn decode_glyph_with_builtin(
@@ -1050,26 +1196,50 @@ pub fn find_missing_shx_fonts_with_registry(
     doc: &CadDocument,
     reg: &ShxFontRegistry,
 ) -> Vec<String> {
+    missing_shx_fonts(doc, reg, false)
+}
+
+/// Only omit unused styles from render warnings when all font references are direct.
+pub fn find_missing_render_shx_fonts_with_registry(
+    doc: &CadDocument,
+    reg: &ShxFontRegistry,
+) -> Vec<String> {
+    missing_shx_fonts(doc, reg, true)
+}
+
+fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool) -> Vec<String> {
+    // Even a LINE can draw SHX shapes or text via a complex LTYPE (DXF 340).
+    let mut direct_only = render_only && !doc.line_types.iter().any(|lt| lt.is_complex());
     let mut used_styles: HashSet<String> = HashSet::new();
     for e in doc.entities() {
-        match e {
+        let style = match e {
             EntityType::Text(t) => {
-                used_styles.insert(t.style.to_ascii_lowercase());
+                if direct_only {
+                    direct_only = doc
+                        .text_styles
+                        .get(&t.style)
+                        .is_some_and(|style| style.name.eq_ignore_ascii_case(&t.style));
+                }
+                &t.style
             }
-            EntityType::MText(m) => {
-                used_styles.insert(m.style.to_ascii_lowercase());
+            EntityType::Line(_) | EntityType::Arc(_) | EntityType::Circle(_)
+            | EntityType::Point(_) | EntityType::Ellipse(_) | EntityType::Spline(_)
+            | EntityType::LwPolyline(_) | EntityType::Polyline(_) | EntityType::Polyline2D(_)
+            | EntityType::Polyline3D(_) | EntityType::Solid(_) | EntityType::Face3D(_) => continue,
+            // DIMSTYLE overrides, embedded attributes, inline fonts and other indirect
+            // references require the original document-wide check.
+            other => {
+                direct_only = false;
+                match other {
+                    EntityType::MText(m) => &m.style,
+                    EntityType::Dimension(d) => &d.base().style_name,
+                    EntityType::AttributeEntity(a) => &a.text_style,
+                    EntityType::AttributeDefinition(a) => &a.text_style,
+                    _ => continue,
+                }
             }
-            EntityType::Dimension(d) => {
-                used_styles.insert(d.base().style_name.to_ascii_lowercase());
-            }
-            EntityType::AttributeEntity(a) => {
-                used_styles.insert(a.text_style.to_ascii_lowercase());
-            }
-            EntityType::AttributeDefinition(a) => {
-                used_styles.insert(a.text_style.to_ascii_lowercase());
-            }
-            _ => {}
-        }
+        };
+        used_styles.insert(style.to_ascii_lowercase());
     }
 
     let mut missing: BTreeMap<String, String> = BTreeMap::new();
@@ -1099,6 +1269,9 @@ pub fn find_missing_shx_fonts_with_registry(
     };
     for style in doc.text_styles.iter() {
         let style_used = used_styles.contains(&style.name.to_ascii_lowercase());
+        if direct_only && !style_used {
+            continue;
+        }
         let primary = style.font_file.trim();
         if !primary.is_empty() {
             let lower = primary.to_ascii_lowercase();
@@ -1687,6 +1860,35 @@ mod tests {
     }
 
     #[test]
+    fn render_ignores_unused_style_but_preserves_complex_linetype_fonts() {
+        use acadrust::entities::Line;
+        use acadrust::tables::{LineType, LineTypeElement};
+
+        let mut doc = CadDocument::new();
+        let reg = ShxFontRegistry::default();
+        let mut style = TextStyle::new("Symbols");
+        let handle = doc.allocate_handle();
+        style.handle = handle;
+        style.font_file = "missing_symbols.shx".into();
+        style.big_font_file = "missing_symbols_big.shx".into();
+        doc.text_styles.add(style).unwrap();
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        doc.add_entity(EntityType::Line(line.clone())).unwrap();
+        let inventory = find_missing_shx_fonts_with_registry(&doc, &reg);
+        assert_eq!(inventory, ["missing_symbols.shx", "missing_symbols_big.shx"]);
+        assert!(find_missing_render_shx_fonts_with_registry(&doc, &reg).is_empty());
+
+        let mut pattern = LineType::new("SymbolsLine");
+        let mut element = LineTypeElement::dash(1.0);
+        element.complex_mut().style_handle = handle;
+        pattern.add_element(element);
+        doc.line_types.add(pattern).unwrap();
+        line.common.linetype = "SymbolsLine".into();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        assert_eq!(find_missing_render_shx_fonts_with_registry(&doc, &reg), inventory);
+    }
+
+    #[test]
     fn test_find_missing_shx_fonts_reports_missing_and_ignores_ttf() {
         let mut doc = CadDocument::new();
         let mut st_shx = TextStyle::new("MY_SHX");
@@ -1721,6 +1923,16 @@ mod tests {
         assert!(font.decode_glyph(1, 8.0, 1.0).is_none());
         let g = font.decode_glyph(3, 8.0, 1.0).expect("valid nested subshape decode");
         assert!(!g.polylines.is_empty());
+    }
+
+    #[test]
+    fn hybrid_layout_requires_a_loaded_shx_face() {
+        let reg = ShxFontRegistry::default();
+        let layout = |name: &str| reg.layout_shx_hybrid("ABC", (name, ""), (2.0, 1.0), |_, h, _| h);
+        assert!(layout("txt").is_none());
+        assert!(layout("txt.ttf").is_none());
+        assert!(layout("unknown.shx").is_none());
+        assert!(layout("simplex.SHX").is_none());
     }
 
     #[test]

@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto'
-import { rmSync } from 'node:fs'
-import { copyFile, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { createReadStream, rmSync } from 'node:fs'
+import { copyFile, lstat, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import type { Doc } from '../../shared/types.ts'
 import { CliError, runCli, stopAll } from '../cli/run.ts'
@@ -119,6 +120,69 @@ export async function withTemp<T>(doc: StoredDoc, { ext, bytes, write, read }: T
     await rm(target, { recursive: true, force: true })
     if (room) rooms.delete(room)
   }
+}
+
+/** A folder that lives longer than one answer, such as that of a chat. What is in it counts towards the limit too. */
+export type Folder = {
+  path: string
+  /** Makes a copy of this drawing the only file in the folder, and gives its name. */
+  keepCopy: (doc: StoredDoc) => Promise<string>
+  /** Makes the folder hold that copy and nothing else, as it was at first. Nothing may write into it meanwhile. */
+  restore: () => Promise<void>
+  remove: () => Promise<void>
+}
+
+async function digestOf(file: string) {
+  const hash = createHash('sha256')
+  await pipeline(createReadStream(file, { highWaterMark: 1024 ** 2 }), hash)
+  return hash.digest('hex')
+}
+
+/** A link is no copy, even when it leads to the right content. */
+const isCopy = async (file: string, digest: string) =>
+  lstat(file).then(async (info) => info.isFile() && (await digestOf(file)) === digest).catch(() => false)
+
+export async function createFolder(): Promise<Folder> {
+  workDir ??= openWorkDir()
+  const folder = path.join(workDir, randomUUID())
+  await mkdir(folder)
+  let room: Room | undefined
+  let copy: { of: string; file: string; digest: string } | undefined
+  const drop = () => room && rooms.delete(room)
+  return {
+    path: folder,
+    // A new name for each, because programs remember a file by it.
+    keepCopy: async (doc) => {
+      const name = `${randomUUID()}${path.extname(doc.file)}`
+      const target = path.join(folder, name)
+      const next = await writeInRoom(target, doc.bytes, () => copyFile(doc.file, target))
+      drop()
+      room = next
+      copy = { of: doc.file, file: target, digest: await digestOf(doc.file) }
+      await keepOnly(folder, name)
+      return name
+    },
+    restore: async () => {
+      if (!copy) return
+      const { of, file, digest } = copy
+      await keepOnly(folder, path.basename(file))
+      // The program keeps a file in memory for as long as it does not change, so a good copy stays.
+      if (await isCopy(file, digest)) return
+      await rm(file, { recursive: true, force: true })
+      await copyFile(of, file)
+    },
+    remove: async () => {
+      drop()
+      // Windows keeps the folder of a program for a moment after its end.
+      await rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+    },
+  }
+}
+
+/** Deletes every other file in the folder. */
+async function keepOnly(folder: string, name: string) {
+  const others = (await readdir(folder)).filter((other) => other !== name)
+  await Promise.all(others.map((other) => rm(path.join(folder, other), { recursive: true, force: true })))
 }
 
 export const summary = ({ id, name, bytes }: StoredDoc): Doc => ({ id, name, bytes })

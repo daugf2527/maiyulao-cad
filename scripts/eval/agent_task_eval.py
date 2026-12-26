@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
 """L4 agent-in-the-loop runner over the dev task bank (eval-only, never shipped).
 
-Each task in ``tests/fixtures/eval_agent_tasks.jsonl`` is run ``--repeats`` times by an
-agent that may only use the ``maiyulao-cad mcp`` core tools. Per run the runner records
-the tool calls (first tool, calls outside ``acceptable_tools``), tool results flagged
-``is_error``, input/output tokens and whether the graded answer is correct; the summary
-reports mean and median per-task accuracy with a per-task bootstrap 95% interval.
-
-Backends:
-  replay      feeds recorded stream-json events from ``--replay-dir`` (offline self-check)
-  claude-cli  runs ``claude -p`` with only the maiyulao-cad MCP server enabled (live, manual)
-
-This runner is not part of CI and never gates a release. It talks to a model only through
-the claude CLI in the live backend. Artifacts go to ``.oracle_eval/agent_tasks/<run_id>/``;
+Live runs use claude-cli or pi-cli with the embedded compiler by default.
+The retired mcp_core arm only replays legacy transcripts for offline self-checks.
+Report per-task accuracy, pass^k across all repeats, tool calls and token use.
+Artifacts go to ``.oracle_eval/agent_tasks/<run_id>/``.
 ``scripts/eval/history.jsonl`` is appended only for a live run with ``--append-history``.
 """
 from __future__ import annotations
@@ -31,11 +23,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
 import ezdxf
+from ezdxf.lldxf.tagwriter import TagCollector
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -385,16 +379,56 @@ def _number(value: object) -> float | None:
     return None
 
 
-def _edit_values(path: Path, select: str) -> list[str]:
-    msp = ezdxf.readfile(path).modelspace()
-    if select == "TEXT":
-        return [e.dxf.text for e in msp.query("TEXT")]
-    if select == "DIMENSION.text":
-        return [e.dxf.get("text", "") for e in msp.query("DIMENSION")]
+def _edit_targets(doc, select: str):
+    model = doc.modelspace()
+    if select in ("TEXT", "DIMENSION.text"):
+        return list(model.query(select.split(".")[0]))
     if select.startswith("ATTRIB:"):
         tag = select.removeprefix("ATTRIB:")
-        return [a.dxf.text for e in msp.query("INSERT") for a in e.attribs if a.dxf.tag == tag]
+        return [a for e in model.query("INSERT") for a in e.attribs if a.dxf.tag == tag]
     raise ValueError(f"unknown grade select: {select!r}")
+
+
+def _drawing_records(doc) -> Counter:
+    """Preserve placement, linked attributes and block membership, including repeats."""
+    records = Counter()
+    for block in doc.blocks:
+        for entity in block:
+            writer = TagCollector(optional=False)
+            entity.export_dxf(writer)
+            records[block.name, tuple((t.code, t.value) for t in writer.tags)] += 1
+    return records
+
+
+def _edit_matches(task: dict, workspace: Path, output: Path, source_hash: str | None) -> bool:
+    spec = task["grade"]
+    ref, = task["files"]
+    if ref.startswith("create:"):
+        name, fmt = ref.removeprefix("create:").split("#")
+        original = workspace / f"{Path(name).stem}.{fmt}"
+    else:
+        original = workspace / Path(ref).name
+    if source_hash is not None and _sha256_file(original) != source_hash:
+        return False
+    before = ezdxf.readfile(original)
+    after = ezdxf.readfile(output)
+    targets = _edit_targets(before, spec["select"])
+    changes = spec.get("replacements", {})
+    counts = Counter(e.dxf.get("text", "") for e in targets)
+    if not changes or any(counts[old] != 1 for old in changes):
+        return False
+    for entity in targets:
+        old = entity.dxf.get("text", "")
+        if old in changes:
+            entity.dxf.text = changes[old]
+    expected = Counter(e.dxf.get("text", "") for e in targets)
+    actual = Counter(e.dxf.get("text", "") for e in _edit_targets(after, spec["select"]))
+    return (
+        sorted(expected) == task["answer"]["value"]
+        and actual == expected
+        and before.units == after.units
+        and _drawing_records(before) == _drawing_records(after)
+    )
 
 
 def _gen_fixtures():
@@ -406,7 +440,7 @@ def _gen_fixtures():
     return gen_fixtures
 
 
-def grade(task: dict, answer: object, workspace: Path) -> bool:
+def grade(task: dict, answer: object, workspace: Path, *, source_hash: str | None = None) -> bool:
     expected = task["answer"]
     if "grade" in task and "checks" in task["grade"]:
         if str(AB_DIR) not in sys.path:
@@ -420,10 +454,13 @@ def grade(task: dict, answer: object, workspace: Path) -> bool:
         if not output.is_file():
             return False
         try:
-            values = _edit_values(output, task["grade"]["select"])
-        except (OSError, ezdxf.DXFError):
+            return _edit_matches(task, workspace, output, source_hash)
+        except (OSError, ezdxf.DXFError, ValueError, TypeError):
             return False  # an unreadable output drawing is a failed edit
-        return sorted(set(values)) == expected["value"]
+    return _answer_matches(expected, answer)
+
+
+def _answer_matches(expected: dict, answer: object) -> bool:
     kind, value = expected["kind"], expected["value"]
     if kind == "exact":
         if isinstance(value, str):
@@ -435,7 +472,7 @@ def grade(task: dict, answer: object, workspace: Path) -> bool:
         return number is not None and abs(number - value) <= expected["tol"]
     if kind == "set":
         return isinstance(answer, list) and sorted(set(map(str, answer))) == value
-    raise ValueError(f"{task['id']}: unknown answer kind {kind!r}")
+    raise ValueError(f"unknown answer kind {kind!r}")
 
 
 def score_run(task: dict, parsed: dict, answer_ok: bool, max_tokens: int, *, rep: int = 0,
@@ -488,9 +525,17 @@ def bootstrap_ci(per_task: dict[str, float], seed: int, n: int = 2000) -> list[f
 
 def summarize(runs: list[dict], meta: dict) -> dict:
     per_task: dict[str, list[float]] = {}
+    repetitions: dict[str, set[int]] = {}
     for run in runs:
         per_task.setdefault(run["task_id"], []).append(1.0 if run["correct"] else 0.0)
+        repetitions.setdefault(run["task_id"], set()).add(run["rep"])
     rates = {task: statistics.fmean(values) for task, values in per_task.items()}
+    # Empirical pass^k uses every scheduled attempt, including incomplete runs.
+    k = meta.get("repeats")
+    pass_power_k = None
+    if rates and k and all(len(values) == k and repetitions[t] == set(range(k))
+                           for t, values in per_task.items()):
+        pass_power_k = round(statistics.fmean(all(values) for values in per_task.values()), 4)
     measured = [r for r in runs if r["input_tokens"] is not None and r["output_tokens"] is not None]
     total_calls = sum(len(r["tool_calls"]) for r in runs)
     wrong_calls = sum(r["wrong_tool_calls"] for r in runs)
@@ -501,6 +546,8 @@ def summarize(runs: list[dict], meta: dict) -> dict:
         "repeats": meta.get("repeats"),
         "runs": len(runs),
         "accuracy_mean": round(statistics.fmean(rates.values()), 4) if rates else None,
+        "pass_power_k": pass_power_k,
+        "infra_error_runs": sum(bool(r.get("infra_error")) for r in runs),
         "accuracy_median": round(statistics.median(rates.values()), 4) if rates else None,
         "bootstrap95": ([round(x, 4) for x in bootstrap_ci(rates, meta.get("seed", DEFAULT_SEED))]
                         if rates else None),
@@ -913,6 +960,7 @@ def main(argv: list[str] | None = None) -> int:
                 with tempfile.TemporaryDirectory(prefix="l4-agent-") as tmp:
                     workspace = Path(tmp).resolve()
                     files = materialize(task, workspace, cli)
+                    source_hash = _sha256_file(files[0]) if "replacements" in task.get("grade", {}) else None
                     if live:
                         if args.backend == "pi-cli":
                             runner = functools.partial(run_pi, arm=args.arm, pi_models=args.pi_models)
@@ -937,12 +985,18 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         parsed = parse_stream(json.dumps(e, ensure_ascii=False) for e in replay[(task["id"], rep)])
                         error = None
-                    ok = grade(task, extract_answer(parsed["final_text"]), workspace)
+                    answer = extract_answer(parsed["final_text"])
+                    ok = grade(task, answer, workspace, source_hash=source_hash)
+                    edit_checks = {}
+                    if source_hash is not None:
+                        edit_checks = {"drawing_ok": ok, "answer_ok": _answer_matches(task["answer"], answer)}
+                        ok = all(edit_checks.values())
                     if live:  # keep what the agent produced (drawings, scripts) next to the transcript
                         keep = out / "artifacts" / f"{task['id']}#{rep}"
                         shutil.copytree(workspace, keep, dirs_exist_ok=True,
                                         ignore=shutil.ignore_patterns(".git", "mcp.json", *CODE_API_FILES))
                 run = score_run(task, parsed, ok, args.max_tokens_per_run, rep=rep, model=model, arm=args.arm)
+                run.update(edit_checks)
                 run["error"] = error
                 run["infra_error"] = bool(live and is_infra_failure(parsed, error))
                 runs.append(run)

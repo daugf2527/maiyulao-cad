@@ -92,42 +92,9 @@ pub struct HatchPaths {
     pub(super) traits: Box<[region_area::RingTraits]>,
 }
 
-/// Structured geometry for one `MULTILEADER` root (shared landing + 1..N leader lines).
-#[derive(Debug, Clone, Serialize)]
-pub struct MultiLeaderRootGeometry {
-    pub leader_index: i32,
-    pub connection_point: [f64; 2],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub landing_end: Option<[f64; 2]>,
-    pub landing_distance: f64,
-    /// Each leader line polyline in scene coordinates, ordered from arrowhead tip -> bends -> connection_point.
-    pub lines: Vec<Vec<[f64; 2]>>,
-}
-
-/// Resolved arrowhead tip, unit direction (tip -> next vertex), and scene-scaled size.
-#[derive(Debug, Clone, Serialize)]
-pub struct MultiLeaderArrowhead {
-    pub tip: [f64; 2],
-    pub direction: [f64; 2],
-    pub size: f64,
-}
-
-/// Structured geometry for `MULTILEADER` entities so query consumers can reconstruct
-/// leader polylines, landings, arrowheads, and content attachment without `[0, 0]` pollution.
-#[derive(Debug, Clone, Serialize)]
-pub struct MultiLeaderGeometry {
-    pub content_type: &'static str,
-    /// Full leader polylines (`tip -> bends -> connection_point [-> landing_end]`).
-    pub leaders: Vec<Vec<[f64; 2]>>,
-    pub roots: Vec<MultiLeaderRootGeometry>,
-    pub arrowheads: Vec<MultiLeaderArrowhead>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_at: Option<[f64; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attachment_point: Option<&'static str>,
-    pub text_height: f64,
-    pub arrowhead_size: f64,
-}
+pub use cad_kernel::entity_geom::leader::{
+    MultiLeaderArrowhead, MultiLeaderGeometry, MultiLeaderRootGeometry,
+};
 
 pub(super) fn serialize_hatch_style<S: serde::Serializer>(
     style: &acadrust::entities::HatchStyleType,
@@ -165,6 +132,8 @@ pub struct SceneEntity {
     pub representation: Representation,
     /// Snapshot-local document identity. Host = 0, resolved XREFs = 1..N.
     pub source_document_id: usize,
+    /// The source of a marked PDF fragment, separate from its current CAD identity.
+    pub pdf_origin: Option<Box<cad_kernel::origin::PaintOrigin>>,
     pub handle: u64,
     pub handle_hex: String,
     pub etype: String,
@@ -230,6 +199,14 @@ pub struct SceneEntity {
 }
 
 impl SceneEntity {
+    pub(super) fn source_class(&self) -> Option<cad_kernel::quantity::Class> {
+        self.pdf_origin.as_ref().map(|o| cad_kernel::quantity::classify(o.kind).painted())
+    }
+
+    pub(super) fn area_candidate(&self) -> bool {
+        cad_kernel::quantity::classify(&self.etype).area_candidate(self.source_class())
+    }
+
     pub fn hatch_rings(&self) -> impl Iterator<Item = &[[f64; 2]]> {
         self.hatch_paths.iter().flat_map(|p| p.ends.iter()).scan(0, |start, &end| {
             let ring = self.points.get(*start..end)?;
@@ -333,6 +310,8 @@ impl Serialize for QueryEntity<'_> {
         #[serde(rename = "SceneEntity")]
         struct Fields<'a> {
             source_document_id: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pdf_origin: Option<&'a cad_kernel::origin::PaintOrigin>,
             handle: u64,
             handle_hex: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -381,6 +360,7 @@ impl Serialize for QueryEntity<'_> {
         let Self { entity: e, include_points, viewport_ref, layer_hidden, layer_frozen, own } = *self;
         Fields {
             source_document_id: e.source_document_id,
+            pdf_origin: e.pdf_origin.as_deref(),
             handle: e.handle,
             handle_hex: &e.handle_hex,
             source_ref: viewport_ref.map(|(row, hash)| source::viewport_key(e.handle, row, hash)),

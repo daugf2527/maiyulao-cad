@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, test } from 'node:test'
@@ -14,10 +15,12 @@ import type { Doc, Drawing, EditResult, Entity, LayerInfo, Properties, SnapGeome
  */
 const root = fileURLToPath(new URL('..', import.meta.url))
 const temp = mkdtempSync(path.join(tmpdir(), 'web-smoke-'))
+const aiLog = path.join(temp, 'ai.log')
 // Vite allows one page for each folder. The person who runs this may have theirs open already.
 const vite = spawn(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), '--port=0', '--bypass-lock'], {
   cwd: root,
-  env: { ...process.env, TMPDIR: temp, NO_COLOR: '1' },
+  // The chat gets a stand-in for the AI program, so this needs no plan. The CAD program behind its tools is the real one.
+  env: { ...process.env, TMPDIR: temp, NO_COLOR: '1', STAND_IN_LOG: aiLog, MAIYULAO_CLAUDE_BIN: path.join(root, 'server/assistant/testing/claude.mjs') },
   stdio: ['pipe', 'pipe', 'inherit'],
 })
 let address = ''
@@ -125,6 +128,35 @@ test('a pattern has the lines it should have, and a corner is trimmed', { timeou
   assert.ok(rest.every(({ bbox }) => Math.abs(bbox[2] - meet[0]!) < 0.01))
 })
 
+test('the AI gets real numbers, also after a change, and cannot leave its folder', { timeout: 90_000 }, async () => {
+  const doc = await open('architectural_example-imperial.dwg')
+  const chat = randomUUID()
+  const count = 'return doc.rawEntities({ type: "LINE", layer: "0" }).length'
+  const answers = async (id: string, question: string) => {
+    const text = await (await post(`/docs/${id}/ask`, { chat, question, layout: 'Model', selected: [] })).text()
+    assert.match(text, /\{"type":"end"\}\n$/)
+    const log = readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { tool?: string; result: { content: { text: string }[]; isError?: boolean } })
+    return log.filter(({ tool }) => tool).map(({ result }) => ({ text: result.content[0]!.text, isError: result.isError === true }))
+  }
+  const [look, before, outside] = await answers(doc.id, `USE look USE ask \`${count}\` USE ask \`return cad.open(${JSON.stringify(path.join(root, '../tests/fixtures/public_dwgs/canteen.dwg'))})\``)
+  const seen = JSON.parse(look!.text) as { file: string; unit: string; objects: number; layers: object[] }
+  assert.equal(seen.file, doc.name)
+  assert.ok(seen.objects > 0 && seen.layers.length > 0 && seen.unit !== 'unknown')
+  assert.ok(outside!.isError, outside!.text)
+
+  // The real program can write files, also over the drawing it has open. The next script must not see that.
+  const one = JSON.stringify({ units: 'mm', entities: [{ type: 'line', start: [0, 0], end: [1, 1], layer: '0' }] })
+  const harm = `USE ask \`cad.create(${one}, "extra.dxf"); return cad.note("extra.dxf", doc.path, [{ x: 1, y: 1, message: "x" }]).ok\``
+  const [bad, afterBad, lookAgain] = (await answers(doc.id, `${harm} USE ask \`${count}\` USE look`)).slice(-3)
+  assert.equal(bad!.text, 'true', 'the script did write over it')
+  assert.equal(afterBad!.text, before!.text)
+  assert.equal(lookAgain!.text, look!.text)
+
+  const { doc: next } = (await (await post(`/docs/${doc.id}/edit`, { action: { op: 'add', layer: '0', shapes: [line] }, targets: [] })).json()) as EditResult
+  const after = (await answers(next.id, `USE ask \`${count}\``)).at(-1)
+  assert.equal(Number(after!.text), Number(before!.text) + 1)
+})
+
 test('a text with several lines is still there after saving and opening again', { timeout: 60_000 }, async () => {
   const doc = await open('title_block-iso.dwg')
   const value = 'First {line}\n第二行 \\P\n\n2^16 50%'
@@ -145,9 +177,26 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
   // Several commands are in the middle of their work, and would write into the folder again.
   const { id } = await open('canteen.dwg')
   const busy = ['pdf', 'svg', 'notes-dwg', 'notes-dxf'].map((kind) => post(`/docs/${id}/export`, { kind, layout: 'Model' }).catch(() => {}))
-  await new Promise((resolve) => setTimeout(resolve, 150))
+  const answer = await post(`/docs/${id}/ask`, { chat: randomUUID(), question: 'FOREVER', layout: 'Model', selected: [] })
+  await answer.body!.getReader().read()
+  const log = () => readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { pid?: number; cwd?: string; purge?: string })
+  const { pid, cwd } = log().findLast((entry) => entry.pid)!
   vite.kill('SIGTERM')
   await once(vite, 'exit')
   await Promise.all(busy)
   assert.deepEqual(readdirSync(temp).filter((name) => name.startsWith('maiyulao-web-')), [])
+  // Vite can exit before the OS has reaped its child. Wait for both cleanup events.
+  const gone = () => {
+    try {
+      process.kill(pid!, 0)
+      return false
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      return true
+    }
+  }
+  const purged = () => log().some(({ purge }) => purge === cwd)
+  for (let i = 0; i < 50 && !(gone() && purged()); i++) await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.ok(gone(), 'AI helper still running after shutdown')
+  assert.ok(purged(), 'chat purge missing after shutdown')
 })

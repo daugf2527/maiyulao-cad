@@ -60,6 +60,47 @@ pub struct RasterQuadSpec {
     pub alpha: u8,
 }
 
+impl RasterQuadSpec {
+    /// Project the three image corners in f64 before converting to a backend matrix.
+    /// The CAD pixel dimensions can differ from the decoded dimensions.
+    pub(crate) fn placement(
+        &self,
+        image: &DecodedRasterImage,
+        project: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Option<KernelMat2D> {
+        let (w, h) = (f64::from(image.width), f64::from(image.height));
+        if w == 0.0 || h == 0.0 {
+            return None;
+        }
+        let sx = f64::from(self.pixel_size[0].max(1)) / w;
+        let sy = f64::from(self.pixel_size[1].max(1)) / h;
+        let [x, y] = self.origin;
+        let [u, v] = [x + self.v_vec[0] * sy * h, y + self.v_vec[1] * sy * h];
+        let (tx, ty) = project(u, v);
+        let (rx, ry) = project(u + self.u_vec[0] * sx * w, v + self.u_vec[1] * sx * w);
+        let (bx, by) = project(x, y);
+        let matrix = KernelMat2D {
+            a: (rx - tx) / w,
+            b: (bx - tx) / h,
+            c: (ry - ty) / w,
+            d: (by - ty) / h,
+            tx,
+            ty,
+        };
+        all_finite(&matrix.to_array()).then_some(matrix)
+    }
+
+    pub(crate) fn placement_f32(
+        &self,
+        image: &DecodedRasterImage,
+        project: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Option<[f32; 6]> {
+        let m = self.placement(image, project)?;
+        let matrix = [m.a, m.c, m.b, m.d, m.tx, m.ty].map(|v| v as f32);
+        matrix.iter().all(|v| v.is_finite()).then_some(matrix)
+    }
+}
+
 #[inline]
 fn all_finite(vals: &[f64]) -> bool {
     vals.iter().all(|v| v.is_finite())

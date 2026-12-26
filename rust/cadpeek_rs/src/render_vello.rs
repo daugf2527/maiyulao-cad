@@ -4,7 +4,7 @@
 //! Consumes the exact same `RichSceneIR`, `PaletteLut`, `Viewport`, and
 //! `ShxFontRegistry` as `render.rs`, rendering vector geometry and raster quads
 //! directly into `tiny_skia::Pixmap`'s premultiplied RGBA8 buffer via
-//! `vello_cpu::PixmapMut`, while reusing `RasterEmitter`'s zero-copy TTF glyph
+//! `vello_cpu::PixmapMut`, while reusing `RasterEmitter`'s SHX and TTF glyph
 //! rasterizer (`LazyFont` + label de-confliction + halo + exact clip masks).
 
 use std::fmt;
@@ -26,11 +26,11 @@ use vello_cpu::{
 };
 
 use crate::render::{
-    clamp_wide_stroke_mul, clip_polygon_f64, clip_segment_f64, expand_single_line_tabs,
+    clamp_wide_stroke_mul, clip_polygon_f64, clip_segment_f64,
     for_each_clipped_run, resolve_ir_dash_vec, PixelProjector, RasterEmitter, ThemeMode,
 };
 use crate::rich_ir::{
-    clip_chain, GradientFillMeta, PositionedTextData, RichFillRule, RichPrimitive, StyleEntry,
+    clip_chain, GradientFillMeta, RichFillRule, RichPrimitive, StyleEntry,
 };
 
 /// Hard safety cap on canvas dimensions routed to `vello_cpu` (guards upstream `vello#2040`).
@@ -42,7 +42,7 @@ pub const VELLO_AUTO_MIN_PRIMITIVES: usize = 10_000;
 /// Maximum worker threads passed to `vello_cpu::RenderSettings` (guards upstream `vello#1798`).
 pub const VELLO_MAX_THREADS: usize = 8;
 
-/// Maximum TTF-text / occluder interleaving segments before falling back to `tiny-skia`.
+/// Maximum text / occluder interleaving segments before falling back to `tiny-skia`.
 const VELLO_MAX_INTERLEAVE_SEGMENTS: usize = 16;
 
 /// Selectable 2D raster backend for CAD rendering.
@@ -266,7 +266,7 @@ fn precheck_scene_for_vello(emitter: &RasterEmitter<'_, '_>) -> Result<(), Vello
         return Err(VelloFallbackReason::CanvasDimensionOutOfRange);
     }
     let ir = emitter.canvas.ir;
-    let mut has_pending_ttf = false;
+    let mut has_pending_text = false;
     let mut interleave_segments = 0usize;
 
     for prim in &ir.primitives {
@@ -287,20 +287,20 @@ fn precheck_scene_for_vello(emitter: &RasterEmitter<'_, '_>) -> Result<(), Vello
                 {
                     return Err(VelloFallbackReason::OversizedRasterImage);
                 }
-                if has_pending_ttf {
+                if has_pending_text {
                     interleave_segments += 1;
-                    has_pending_ttf = false;
+                    has_pending_text = false;
                 }
             }
             RichPrimitive::WipeoutMask { .. } | RichPrimitive::FilledContours { .. } => {
-                if has_pending_ttf {
+                if has_pending_text {
                     interleave_segments += 1;
-                    has_pending_ttf = false;
+                    has_pending_text = false;
                 }
             }
             RichPrimitive::PositionedText(pt) => {
-                if is_ttf_text_primitive(emitter, pt.as_ref()) {
-                    has_pending_ttf = true;
+                if !pt.text.is_empty() {
+                    has_pending_text = true;
                 }
             }
             _ => {}
@@ -310,42 +310,6 @@ fn precheck_scene_for_vello(emitter: &RasterEmitter<'_, '_>) -> Result<(), Vello
         }
     }
     Ok(())
-}
-
-fn is_ttf_text_primitive(emitter: &RasterEmitter<'_, '_>, pt: &PositionedTextData) -> bool {
-    if pt.text.is_empty() {
-        return false;
-    }
-    if !pt.primary_font.is_empty() || !pt.big_font.is_empty() {
-        let expanded: Option<String> = (pt.text.contains('\t') || pt.text.contains('\r'))
-            .then(|| expand_single_line_tabs(&pt.text, 512).into_iter().collect());
-        let shx_text = expanded.as_deref().unwrap_or(pt.text.as_str());
-        if emitter
-            .canvas
-            .shx_registry
-            .layout_shx_text(
-                shx_text,
-                &pt.primary_font,
-                &pt.big_font,
-                pt.height_world.abs(),
-                pt.width_factor,
-            )
-            .is_some()
-        {
-            return false;
-        }
-    }
-    let px_h = (pt.height_world.abs()
-        * emitter.canvas.proj.px_scale()
-        * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
-    px_h >= emitter.canvas.min_text_px_h && emitter.canvas.font.is_some()
-}
-
-struct PendingTtfText<'a> {
-    data: &'a PositionedTextData,
-    rgb: (u8, u8, u8),
-    alpha: u8,
-    clip_id: Option<u32>,
 }
 
 struct VelloStrokeOpts<'a> {
@@ -365,7 +329,7 @@ struct VelloDriver<'a> {
     active_clip_empty: bool,
     has_flushed_once: bool,
     has_pending_draws: bool,
-    pending_ttf: Vec<PendingTtfText<'a>>,
+    pending_text: Vec<&'a RichPrimitive>,
 }
 
 impl<'a> VelloDriver<'a> {
@@ -388,7 +352,7 @@ impl<'a> VelloDriver<'a> {
             active_clip_empty: false,
             has_flushed_once: preserve_existing_canvas,
             has_pending_draws: false,
-            pending_ttf: Vec::new(),
+            pending_text: Vec::new(),
         }
     }
 
@@ -500,16 +464,16 @@ impl<'a> VelloDriver<'a> {
         Ok(())
     }
 
-    fn flush_pending_ttf(
+    fn flush_pending_text(
         &mut self,
         emitter: &mut RasterEmitter<'_, '_>,
     ) -> Result<(), VelloFallbackReason> {
-        if self.pending_ttf.is_empty() {
+        if self.pending_text.is_empty() {
             return Ok(());
         }
         self.flush_vectors_to_pixmap(emitter)?;
-        for item in self.pending_ttf.drain(..) {
-            emitter.emit_ttf_text(item.data, (item.rgb, item.alpha), item.clip_id);
+        for item in self.pending_text.drain(..) {
+            emitter.emit_primitive(item);
         }
         Ok(())
     }
@@ -849,32 +813,9 @@ impl<'a> VelloDriver<'a> {
         let proj = emitter.canvas.proj;
         let img_w = f64::from(w16);
         let img_h = f64::from(h16);
-        let sx = f64::from(spec.pixel_size[0].max(1)) / img_w;
-        let sy = f64::from(spec.pixel_size[1].max(1)) / img_h;
-        let u_wx = spec.u_vec[0] * sx;
-        let u_wy = spec.u_vec[1] * sx;
-        let v_wx = spec.v_vec[0] * sy;
-        let v_wy = spec.v_vec[1] * sy;
-
-        let tl_wx = spec.origin[0] + v_wx * img_h;
-        let tl_wy = spec.origin[1] + v_wy * img_h;
-        let (tl_px, tl_py) = proj.to_px_f64(tl_wx, tl_wy);
-        let (tr_px, tr_py) = proj.to_px_f64(tl_wx + u_wx * img_w, tl_wy + u_wy * img_w);
-        let (bl_px, bl_py) = proj.to_px_f64(spec.origin[0], spec.origin[1]);
-
-        let a = (tr_px - tl_px) / img_w;
-        let ky = (tr_py - tl_py) / img_w;
-        let kx = (bl_px - tl_px) / img_h;
-        let d = (bl_py - tl_py) / img_h;
-        if !(tl_px.is_finite()
-            && tl_py.is_finite()
-            && a.is_finite()
-            && ky.is_finite()
-            && kx.is_finite()
-            && d.is_finite())
-        {
+        let Some(m) = spec.placement(decoded, |x, y| proj.to_px_f64(x, y)) else {
             return Ok(());
-        }
+        };
 
         let mut pushed_quad_clip = false;
         if let Some(ref poly) = spec.clip_polygon {
@@ -910,8 +851,7 @@ impl<'a> VelloDriver<'a> {
             },
         };
         let _ = ImageAlphaType::AlphaPremultiplied;
-        self.ctx
-            .set_transform(Affine::new([a, ky, kx, d, tl_px, tl_py]));
+        self.ctx.set_transform(Affine::new([m.a, m.c, m.b, m.d, m.tx, m.ty]));
         self.ctx.set_paint(brush);
         self.ctx.fill_rect(&Rect::new(0.0, 0.0, img_w, img_h));
         self.ctx.reset_transform();
@@ -921,149 +861,6 @@ impl<'a> VelloDriver<'a> {
         self.has_pending_draws = true;
         emitter.canvas.drawn += 1;
         Ok(())
-    }
-
-    fn emit_positioned_text(
-        &mut self,
-        emitter: &mut RasterEmitter<'_, '_>,
-        pt: &'a PositionedTextData,
-        style: &StyleEntry,
-        clip_id: Option<u32>,
-    ) {
-        if pt.text.is_empty() || style.alpha == 0 {
-            return;
-        }
-        let rgb = emitter.canvas.lut.resolve_resolved(style.color);
-        let h_abs = pt.height_world.abs();
-        if !pt.primary_font.is_empty() || !pt.big_font.is_empty() {
-            let expanded: Option<String> = (pt.text.contains('\t') || pt.text.contains('\r'))
-                .then(|| expand_single_line_tabs(&pt.text, 512).into_iter().collect());
-            let shx_text = expanded.as_deref().unwrap_or(pt.text.as_str());
-            if let Some((polylines, total_w)) = emitter.canvas.shx_registry.layout_shx_text(
-                shx_text,
-                &pt.primary_font,
-                &pt.big_font,
-                h_abs,
-                pt.width_factor,
-            ) {
-                let em_px = (h_abs
-                    * emitter.canvas.proj.px_scale()
-                    * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
-                if em_px < emitter.canvas.min_text_px_h {
-                    let mut placement = crate::render::TextPlacement::from_rich(pt);
-                    placement.alpha = style.alpha;
-                    if let Some((p0, p1, bar_w_px, alpha)) =
-                        crate::render::compute_text_greeking_bar(
-                            &placement,
-                            total_w,
-                            emitter.canvas.proj.px_scale(),
-                        )
-                    {
-                        self.stroke_world_pts(
-                            emitter,
-                            &[p0, p1],
-                            false,
-                            &VelloStrokeOpts {
-                                rgb,
-                                alpha,
-                                width: f64::from(bar_w_px),
-                                dash: None,
-                                force_butt_cap: true,
-                            },
-                        );
-                        emitter.canvas.text_greeked += 1;
-                    }
-                    return;
-                }
-                let [wx, wy] = pt.anchor_world;
-                let dx = -total_w * f64::from(pt.align_x);
-                let dy = -h_abs * f64::from(pt.align_y);
-                let cr = pt.rotation_rad.cos();
-                let sr = pt.rotation_rad.sin();
-                let width = f64::from(
-                    (emitter.canvas.stroke_w * emitter.canvas.shx_stroke_mul)
-                        .max(emitter.canvas.min_stroke_w),
-                );
-                let opts = VelloStrokeOpts {
-                    rgb,
-                    alpha: style.alpha,
-                    width,
-                    dash: None,
-                    force_butt_cap: false,
-                };
-                let mut any = false;
-                for poly in &polylines {
-                    if poly.len() < 2 {
-                        continue;
-                    }
-                    let wpts: Vec<[f64; 2]> = poly
-                        .iter()
-                        .map(|&(lx, ly)| {
-                            let rx = lx + dx;
-                            let ry = ly + dy;
-                            [wx + rx * cr - ry * sr, wy + rx * sr + ry * cr]
-                        })
-                        .collect();
-                    self.stroke_world_pts(emitter, &wpts, false, &opts);
-                    any = true;
-                }
-                if pt.underlined && total_w > 1e-6 {
-                    let uy = dy - h_abs * 0.14;
-                    let u0 = [wx + dx * cr - uy * sr, wy + dx * sr + uy * cr];
-                    let ux1 = dx + total_w;
-                    let u1 = [wx + ux1 * cr - uy * sr, wy + ux1 * sr + uy * cr];
-                    self.stroke_world_pts(emitter, &[u0, u1], false, &opts);
-                    any = true;
-                }
-                if any {
-                    emitter.canvas.text_drawn += 1;
-                    emitter.canvas.drawn += 1;
-                }
-                return;
-            }
-        }
-        let em_px = (h_abs
-            * emitter.canvas.proj.px_scale()
-            * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
-        if em_px < emitter.canvas.min_text_px_h {
-            if let Some(font) = emitter.canvas.font {
-                let est_w = h_abs
-                    * crate::rich_ir::text_layout::EM_PER_HEIGHT
-                    * f64::from(crate::rich_ir::text_layout::horizontal_scale(pt.width_factor))
-                    * pt.text
-                        .chars()
-                        .map(|ch| font.advance_width(ch, 1.0) as f64)
-                        .sum::<f64>();
-                let mut placement = crate::render::TextPlacement::from_rich(pt);
-                placement.alpha = style.alpha;
-                if let Some((p0, p1, bar_w_px, alpha)) = crate::render::compute_text_greeking_bar(
-                    &placement,
-                    est_w,
-                    emitter.canvas.proj.px_scale(),
-                ) {
-                    self.stroke_world_pts(
-                        emitter,
-                        &[p0, p1],
-                        false,
-                        &VelloStrokeOpts {
-                            rgb,
-                            alpha,
-                            width: f64::from(bar_w_px),
-                            dash: None,
-                            force_butt_cap: true,
-                        },
-                    );
-                    emitter.canvas.text_greeked += 1;
-                }
-            }
-            return;
-        }
-        self.pending_ttf.push(PendingTtfText {
-            data: pt,
-            rgb,
-            alpha: style.alpha,
-            clip_id,
-        });
     }
 
     fn emit_polyline_prim(
@@ -1158,8 +955,8 @@ impl<'a> VelloDriver<'a> {
                 | RichPrimitive::FilledContours { .. }
                 | RichPrimitive::RasterQuad(_)
         );
-        if is_occluder && !self.pending_ttf.is_empty() {
-            self.flush_pending_ttf(emitter)?;
+        if is_occluder && !self.pending_text.is_empty() {
+            self.flush_pending_text(emitter)?;
         }
         let clip_id = prim.clip_id();
         if !self.sync_clip(clip_id, emitter) {
@@ -1237,8 +1034,11 @@ impl<'a> VelloDriver<'a> {
             RichPrimitive::PointMarker { pos, .. } => {
                 self.emit_point_marker(emitter, *pos, style, stroke_alpha);
             }
-            RichPrimitive::PositionedText(pt_data) => {
-                self.emit_positioned_text(emitter, pt_data.as_ref(), style, clip_id);
+            RichPrimitive::PositionedText(pt) => {
+                // Keep SHX strokes and TTF fallback spans in the same clipped placement.
+                if !pt.text.is_empty() && style.alpha != 0 {
+                    self.pending_text.push(prim);
+                }
             }
         }
         Ok(())
@@ -1267,7 +1067,7 @@ fn render_scene_vello_inner<'a>(
         driver.emit_primitive(emitter, prim)?;
     }
     driver.flush_vectors_to_pixmap(emitter)?;
-    driver.flush_pending_ttf(emitter)?;
+    driver.flush_pending_text(emitter)?;
     Ok(())
 }
 
@@ -1432,7 +1232,7 @@ mod tests {
             "[vello-parity] synthetic: dims={da:?} cov_skia={cov_a:.4} cov_vello={cov_b:.4} mean_rgb_abs={mean_abs:.4}"
         );
 
-        // 2. Real public DWG fixture (`canteen.dwg` contains 3DSOLIDs and >16 TTF-text/fill
+        // 2. Real public DWG fixture (`canteen.dwg` contains 3DSOLIDs and >16 text/fill
         //    z-order interleaves, so Vello either composites natively or delegates cleanly to
         //    tiny-skia with explicit `complex_zorder_interleave` disclosure and identical pixels.)
         let canteen = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1499,6 +1299,8 @@ mod tests {
             let (mda, mdb, mcov_a, mcov_b, mmean_abs) = compare_png_pixels(&m_skia, &m_vello);
             assert_eq!(mda, mdb);
             assert!(mcov_a > 0.01 && mcov_b > 0.01);
+            assert_eq!(m_sk.text_drawn, m_ve.text_drawn);
+            eprintln!("[vello-parity] metric text={} mean_rgb_abs={mmean_abs:.4}", m_sk.text_drawn);
             assert!(mmean_abs < 3.0, "metric 2D mean_rgb_abs={mmean_abs:.3}");
         }
     }

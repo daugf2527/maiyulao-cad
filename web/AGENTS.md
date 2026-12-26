@@ -94,7 +94,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 - Every `/api` route stays behind `server/guard.ts`, which only answers this page on this computer. It is made for one person on one computer, and the README says so.
 - Read a JSON body with `bodyOf` in `server/routes/request.ts`, and give every list a limit.
 - Read the name of a layout or a block from a request with `nameOf` in `server/routes/request.ts`. Inside a body, use `isName` in `server/names.ts`.
-- Every copy of a drawing is made by `createDoc` in `server/documents/store.ts`, and every other file by `withTemp` beside it. They keep the total size under a limit.
+- Every copy of a drawing is made by `createDoc` in `server/documents/store.ts`, and every other file by `withTemp` beside it, or by `createFolder` when it lives longer than one answer. They keep the total size under a limit.
 - Pass the request's `signal` to every CLI command.
 - Text and SVG from a drawing are untrusted. SVG must pass through `prepareSvg`, which only keeps the elements and attributes that the CLI draws with. When the CLI draws with a new one, add it there.
 - Never commit private drawings or personal paths. Samples come from `tests/fixtures/public_dwgs/`.

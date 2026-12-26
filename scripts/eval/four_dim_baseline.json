@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "mode": "pr",
   "ratchet_floors": {
     "draw": 22,
@@ -7,5 +7,27 @@
     "takeoff": 76,
     "pdf-dwg": 16,
     "perf": 12
+  },
+  "ratchet_ceilings": {
+    "draw": {
+      "diff": 3,
+      "refused": 3
+    },
+    "render": {
+      "diff": 1,
+      "refused": 0
+    },
+    "takeoff": {
+      "diff": 6,
+      "refused": 0
+    },
+    "pdf-dwg": {
+      "diff": 7,
+      "refused": 0
+    },
+    "perf": {
+      "diff": 0,
+      "refused": 0
+    }
   }
 }

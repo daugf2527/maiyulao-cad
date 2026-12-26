@@ -14,6 +14,7 @@ mod log_guard;
 mod pdf_ai_handoff;
 mod pdf_import;
 mod render_call;
+mod room_measure;
 mod sketch_dm;
 mod sketch_solver;
 
@@ -1039,83 +1040,6 @@ fn req_arg_str<'a>(args: &'a [Value], idx: usize, sig: &str) -> Result<&'a str, 
         .ok_or_else(|| format!("InvalidArgs: {sig} requires non-empty string at argument {idx}"))
 }
 
-/// Auto-enrich edit transaction operations against the loaded source document so
-/// callers can pass `{ op: "move", handle_hex: "A1", delta: [100, 0] }` without
-/// manually guessing `etype` or `move_insert` vs `move`.
-fn enrich_edit_operations(
-    src_path: &str,
-    tx_val: &Value,
-    cached_opt: Option<&std::sync::Arc<crate::doc_loader::CachedCadDoc>>,
-) -> Result<Value, String> {
-    let mut tx = tx_val.clone();
-    let Some(obj) = tx.as_object_mut() else {
-        return Err("InvalidArgs: edit transaction must be a JSON object".to_owned());
-    };
-    let needs_lookup = obj
-        .get("operations")
-        .and_then(Value::as_array)
-        .is_some_and(|ops| {
-            ops.iter().any(|op| {
-                let Some(o) = op.as_object() else {
-                    return false;
-                };
-                let name = o.get("op").and_then(Value::as_str).unwrap_or("");
-                matches!(name, "move" | "copy" | "rotate" | "scale" | "delete")
-                    && o.get("handle_hex").and_then(Value::as_str).is_some()
-            })
-        });
-    if !needs_lookup {
-        return Ok(tx);
-    }
-    let loaded;
-    let doc = match cached_opt {
-        Some(c) => &c.doc,
-        None => {
-            loaded = crate::doc_loader::load_cad_doc_cached_typed(src_path)
-                .map_err(|e| e.to_string())?;
-            &loaded.doc
-        }
-    };
-    if let Some(ops) = obj.get_mut("operations").and_then(Value::as_array_mut) {
-        for op_val in ops.iter_mut() {
-            let Some(op_obj) = op_val.as_object_mut() else {
-                continue;
-            };
-            let op_name = op_obj
-                .get("op")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            if !matches!(op_name.as_str(), "move" | "copy" | "rotate" | "scale" | "delete") {
-                continue;
-            }
-            let Some(hex_str) = op_obj.get("handle_hex").and_then(Value::as_str).map(str::to_owned) else {
-                continue;
-            };
-            let Ok(raw_h) = u64::from_str_radix(hex_str.trim(), 16) else {
-                continue;
-            };
-            let Some(ent) = doc.get_entity(acadrust::Handle::new(raw_h)) else {
-                continue;
-            };
-            let etype = ent.as_entity().entity_type().to_owned();
-            if let Some(ins) = cad_kernel::as_insert(ent) {
-                if op_name == "move" {
-                    op_obj.insert("op".into(), Value::String("move_insert".to_owned()));
-                    op_obj.remove("etype");
-                    op_obj.insert("block".into(), Value::String(ins.block_name.clone()));
-                } else {
-                    op_obj.insert("etype".into(), Value::String(etype));
-                    op_obj.insert("block".into(), Value::String(ins.block_name.clone()));
-                }
-            } else {
-                op_obj.insert("etype".into(), Value::String(etype));
-            }
-        }
-    }
-    Ok(tx)
-}
-
 fn commit_edit_in_process(
     src_path: &str,
     tx_val: &Value,
@@ -1123,7 +1047,6 @@ fn commit_edit_in_process(
     protect: Option<&Map<String, Value>>,
     preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
 ) -> Result<Value, String> {
-    let enriched = enrich_edit_operations(src_path, tx_val, preloaded.as_ref().map(|(c, _)| c))?;
     let protect_spec = crate::drawing::edit_lossy::ProtectSpec {
         layers: protect
             .map(|p| parse_string_list(p.get("layers")))
@@ -1134,7 +1057,7 @@ fn commit_edit_in_process(
     };
     crate::drawing::edit_lossy::edit_extended_with_cached(
         src_path,
-        &enriched,
+        tx_val,
         out_path,
         &protect_spec,
         preloaded,
@@ -1308,14 +1231,10 @@ pub(super) fn call_query_in_process(
     let expected_snapshot = opts
         .and_then(|o| o.get("snapshot_version"))
         .and_then(Value::as_str);
-    if let Some(source) = opts.and_then(|o| o.get("source")).and_then(Value::as_str) {
-        return crate::scene_ir::source::run(
-            path,
-            layout,
-            auto_rotate,
-            source,
-            crate::scene_ir::source::Action::Query { offset, limit },
-        );
+    if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
+        use crate::scene_ir::source::{from_options, Action};
+        crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
+        return from_options(path, args, Action::Query { offset, limit }).map_err(String::from);
     }
     let group_hint = raw_group.and_then(canonical_query_group);
     let instances = crate::scene_ir::instance_mode(&etypes, instances, group_hint)?;
@@ -1337,6 +1256,7 @@ pub(super) fn call_query_in_process(
         has_type_filter: !etypes.is_empty(),
     }
     .validate()?;
+    // Reject incompatible query scopes before opening the path as a drawing.
     crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
     if layout.eq_ignore_ascii_case("all") && !count_only && group_by.is_none() {
         let layout_names = crate::list_target_layouts_for_all_file(path)?;
@@ -1517,6 +1437,17 @@ pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    if let Some(args) = opts {
+        match args.get("rooms") {
+            Some(Value::Bool(true)) => return room_measure::measure(path, args).map_err(String::from),
+            None | Some(Value::Null | Value::Bool(false)) => {}
+            _ => return Err("InvalidArgs: rooms must be a boolean".to_owned()),
+        }
+    }
+    if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
+        use crate::scene_ir::source::{from_options, Action};
+        return from_options(path, args, Action::Measure).map_err(String::from);
+    }
     let layout = opts
         .and_then(|o| o.get("layout"))
         .and_then(Value::as_str)
@@ -1525,15 +1456,6 @@ pub(super) fn call_measure_in_process(
         .and_then(|o| o.get("no_rotate"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if let Some(source) = opts.and_then(|o| o.get("source")).and_then(Value::as_str) {
-        return crate::scene_ir::source::run(
-            path,
-            layout,
-            auto_rotate,
-            source,
-            crate::scene_ir::source::Action::Measure,
-        );
-    }
     let loops_mode = opts
         .and_then(|o| o.get("loops"))
         .and_then(Value::as_bool)
@@ -1977,6 +1899,50 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             assert!(code.contains(expected), "missing {expected}: {code}");
         }
         assert!(code.find(def) < code.find(r#"d.layer("AXIS""#), "linetype must come before its layer: {code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_keeps_object_linetypes() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_obj_linetype_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("AXIS_DASH", [12, -6, 0, -6]);
+d.linetype("HIDDEN_X", [5, -2.5]);
+d.layer("AXIS", { color: 1, linetype: "AXIS_DASH" });
+d.layer("WALL", { color: 3 });
+d.block("PIN", (b) => { b.circle(0, 0, 2, { linetype: "HIDDEN_X" }); });
+d.line(0, 0, 100, 0, { layer: "WALL", linetype: "AXIS_DASH" });
+d.circle(50, 50, 10, { layer: "AXIS", linetype: "Continuous" });
+d.text(0, 20, "NOTE", { layer: "WALL", height: 2.5, linetype: "HIDDEN_X" });
+d.insert("PIN", 20, 20);
+d.save("objlinetypes.dxf");
+const doc = cad.open("objlinetypes.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        for expected in [
+            r#"d.linetype("HIDDEN_X", [5, -2.5]);"#,
+            r#"b.circle(0, 0, 2, { layer: "0", linetype: "HIDDEN_X" });"#,
+            r#"d.line(0, 0, 100, 0, { layer: "WALL", linetype: "AXIS_DASH" });"#,
+            r#"linetype: "Continuous""#,
+        ] {
+            assert!(code.contains(expected), "missing {expected}: {code}");
+        }
+        assert!(code.lines().any(|l| l.starts_with("d.text(") && l.contains(r#"linetype: "HIDDEN_X""#)), "text linetype: {code}");
+        assert_eq!(code.matches(r#"d.linetype("HIDDEN_X""#).count(), 1, "defined once: {code}");
         assert_eq!(out["result"]["lossy"], json!(false));
         let replay = format!(
             "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
@@ -2847,7 +2813,7 @@ return dec.code;
         tilted.normal = Vector3::new(1.0, 0.0, 0.0);
         let mut code = String::new();
         for e in [acadrust::EntityType::Circle(circle), acadrust::EntityType::Arc(arc), acadrust::EntityType::LwPolyline(pl)] {
-            assert_eq!(decompiler::emit_curve_js(&e, "d", "0", &mut code), Ok(true));
+            assert_eq!(decompiler::emit_curve_js(&e, "d", "0", "", &mut code), Ok(true));
         }
         assert_eq!(
             code,
@@ -2858,8 +2824,36 @@ return dec.code;
             )
         );
         let mut skipped = String::new();
-        assert_eq!(decompiler::emit_curve_js(&acadrust::EntityType::Circle(tilted), "d", "0", &mut skipped), Err("Circle(tilted_ocs)"));
+        assert_eq!(decompiler::emit_curve_js(&acadrust::EntityType::Circle(tilted), "d", "0", "", &mut skipped), Err("Circle(tilted_ocs)"));
         assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn decompiler_entities_json_puts_mirrored_curves_in_plan_view() {
+        use acadrust::types::{Vector2, Vector3};
+        let down = Vector3::new(0.0, 0.0, -1.0);
+        let mut circle = acadrust::entities::Circle::from_coords(10.0, 0.0, 0.0, 5.0);
+        circle.normal = down;
+        let mut arc = acadrust::entities::Arc::from_coords(20.0, 0.0, 0.0, 5.0, 0.0, std::f64::consts::FRAC_PI_2);
+        arc.normal = down;
+        let mut pl = acadrust::entities::LwPolyline::from_points(vec![Vector2::new(1.0, 2.0), Vector2::new(3.0, 2.0)]);
+        pl.vertices[0].bulge = 0.5;
+        pl.normal = down;
+        let mut tilted = acadrust::entities::Circle::from_coords(4.0, 0.0, 0.0, 1.0);
+        tilted.normal = Vector3::new(1.0, 0.0, 0.0);
+        let j = |e: acadrust::EntityType| decompiler::curve_to_json(&e, "1", "0").expect("curve record");
+        let c = j(acadrust::EntityType::Circle(circle));
+        assert_eq!(c["center"], json!([-10.0, 0.0]));
+        assert!(c.get("normal").is_none());
+        let a = j(acadrust::EntityType::Arc(arc));
+        assert_eq!(a["center"], json!([-20.0, 0.0]));
+        assert!((a["start_deg"].as_f64().unwrap() - 90.0).abs() < 1e-9 && (a["end_deg"].as_f64().unwrap() - 180.0).abs() < 1e-9, "{a}");
+        let p = j(acadrust::EntityType::LwPolyline(pl));
+        assert_eq!(p["points"], json!([[-1.0, 2.0], [-3.0, 2.0]]));
+        assert_eq!(p["bulges"], json!([-0.5, -0.0]));
+        let t = j(acadrust::EntityType::Circle(tilted));
+        assert_eq!(t["center"], json!([4.0, 0.0]), "a tilted curve keeps its OCS values");
+        assert_eq!(t["normal"], json!([1.0, 0.0, 0.0]));
     }
 
     #[test]

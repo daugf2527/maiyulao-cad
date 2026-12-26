@@ -14,11 +14,11 @@ use super::{
     entities::{block_record, point, valid_name},
     layouts, properties,
     schema::{Block, Item, LayerSpec, LineTypeSpec, Shape, Sheet, Style, TextStyleSpec},
-    settings, validation,
+    settings,
 };
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
-use cad_scene_ir::geometry_core::leaf_entity_bbox_mat4;
+use cad_scene_ir::geometry_core::{dimension_bounds_2d, leaf_entity_bbox_mat4};
 use cad_scene_ir::transform::Mat4;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -60,15 +60,8 @@ fn union_bbox(acc: &mut Option<[f64; 4]>, b: (f64, f64, f64, f64)) {
     if !b.0.is_finite() || !b.1.is_finite() || !b.2.is_finite() || !b.3.is_finite() {
         return;
     }
-    match acc {
-        Some(a) => {
-            a[0] = a[0].min(b.0);
-            a[1] = a[1].min(b.1);
-            a[2] = a[2].max(b.2);
-            a[3] = a[3].max(b.3);
-        }
-        None => *acc = Some([b.0, b.1, b.2, b.3]),
-    }
+    let bounds = [b.0, b.1, b.2, b.3];
+    *acc = Some(acc.map_or(bounds, |a| cad_kernel::geom2d::union_box(a, bounds)));
 }
 
 /// The scene walker's default ceiling: a drawing it accepts should not be refused here.
@@ -82,6 +75,7 @@ struct BlockExtent {
     max_subdepth: usize,
     any_entity: bool,
     any_non_point: bool,
+    has_dimension: bool,
 }
 
 struct ExtentsCtx<'a> {
@@ -130,13 +124,10 @@ fn layer_effect_for_extents(ent: &EntityType, ctx: &ExtentsCtx<'_>, depth: usize
     })
 }
 
-fn is_planar_xy(m: &Mat4) -> bool {
-    m.0[2] == 0.0 && m.0[6] == 0.0
-}
-
 fn merge_block_extent(dst: &mut BlockExtent, src: BlockExtent, world: &Mat4) {
     dst.any_entity |= src.any_entity;
     dst.any_non_point |= src.any_non_point;
+    dst.has_dimension |= src.has_dimension;
     let Some([x0, y0, x1, y1]) = src.bbox else {
         return;
     };
@@ -193,11 +184,12 @@ fn expand_insert_extents(
     if crate::fidelity_ext::is_xref_block(br) {
         return Ok(());
     }
-    let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, 256);
+    const EXTENTS_GRID_LIMIT: u16 = 256;
+    let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, EXTENTS_GRID_LIMIT);
     let cell_count = usize::from(rows).saturating_mul(usize::from(cols));
     let sample_m = world.child_insert_matrix(ins, br.base_point, 0, 0, None);
     let b_low = ins.block_name.to_ascii_lowercase();
-    if is_planar_xy(&sample_m) {
+    if !sample_m.projects_z() {
         let local = get_or_compute_block_extent(br, &b_low, ctx, depth)?;
         if depth.saturating_add(1).saturating_add(local.max_subdepth) > cad_kernel::MAX_BLOCK_DEPTH {
             return Err("nested block exceeds geometry budget or depth".into());
@@ -207,18 +199,32 @@ fn expand_insert_extents(
         if acc.visited > EXTENTS_MAX_EXPANDED {
             return Err(format!("extents walk exceeded {EXTENTS_MAX_EXPANDED} expanded entities"));
         }
-        merge_block_extent(acc, local, &sample_m);
-        if cols > 1 {
-            let m = world.child_insert_matrix(ins, br.base_point, 0, cols - 1, None);
-            merge_block_extent(acc, local, &m);
-        }
-        if rows > 1 {
-            let m = world.child_insert_matrix(ins, br.base_point, rows - 1, 0, None);
-            merge_block_extent(acc, local, &m);
-        }
-        if rows > 1 && cols > 1 {
-            let m = world.child_insert_matrix(ins, br.base_point, rows - 1, cols - 1, None);
-            merge_block_extent(acc, local, &m);
+        // A rotated local box includes empty corners beyond the dimension text.
+        // Project the original points in those cells, retaining full grid budget accounting.
+        let axis_aligned = (sample_m.0[1] == 0.0 && sample_m.0[4] == 0.0)
+            || (sample_m.0[0] == 0.0 && sample_m.0[5] == 0.0);
+        let mut merge_cell = |matrix: &Mat4| -> Result<(), crate::CadError> {
+            if local.has_dimension && !axis_aligned {
+                let mut projected = BlockExtent::default();
+                ctx.stack.push(b_low.clone());
+                let res = walk_extents_recursive(&br.entity_handles, matrix, ctx, &mut projected, depth + 1);
+                ctx.stack.pop();
+                res?;
+                merge_block_extent(acc, projected, &Mat4::IDENTITY);
+            } else {
+                merge_block_extent(acc, local, matrix);
+            }
+            Ok(())
+        };
+        if cell_count == 1 {
+            merge_cell(&sample_m)?;
+        } else {
+            let (cells, _) = cad_kernel::expand_insert_corner_cells_se3(
+                ins, br.base_point, None, EXTENTS_GRID_LIMIT,
+            );
+            for cell in cells {
+                merge_cell(&world.mul(&cell.mat4))?;
+            }
         }
         return Ok(());
     }
@@ -237,6 +243,19 @@ fn expand_insert_extents(
     })();
     ctx.stack.pop();
     res
+}
+
+fn leaf_extent(
+    doc: &CadDocument,
+    ent: &EntityType,
+    world: &Mat4,
+    is_identity: bool,
+    decode: &DocDecodeCtx,
+) -> Option<(f64, f64, f64, f64)> {
+    match ent {
+        EntityType::Dimension(d) => dimension_bounds_2d(doc, ent, d, |x, y| world.apply_xy(x, y)),
+        _ => leaf_entity_bbox_mat4(ent, world, is_identity, decode),
+    }
 }
 
 fn visit_extent_entity(
@@ -268,7 +287,8 @@ fn visit_extent_entity(
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
-    if let Some(b) = leaf_entity_bbox_mat4(ent, world, is_identity, ctx.decode) {
+    acc.has_dimension |= matches!(ent, EntityType::Dimension(_));
+    if let Some(b) = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode) {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
@@ -859,7 +879,7 @@ impl NativeDrawingBuilder {
             _ => {
                 if self.obstacles.len() < MAX_OBSTACLES {
                     if let Some((x0, y0, x1, y1)) =
-                        leaf_entity_bbox_mat4(ent, &Mat4::IDENTITY, true, &self.decode_ctx)
+                        leaf_extent(&self.doc, ent, &Mat4::IDENTITY, true, &self.decode_ctx)
                     {
                         self.obstacles.push([x0, y0, x1, y1]);
                     }
@@ -976,30 +996,9 @@ impl NativeDrawingBuilder {
         let viewports_created: usize = sheets.iter().map(|l| l.viewports.len()).sum();
         layouts::create(&mut self.doc, sheets)?;
 
-        let dwg = format == "dwg";
-        let write_diagnostics: Vec<String> = if dwg {
-            acadrust::DwgWriter::write_diagnostics(&self.doc)
-                .into_iter()
-                .map(|d| format!("{d:?}"))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let t_pub = std::time::Instant::now();
-        let version = crate::writeback::publish_document_checked(
-            target,
-            dwg,
-            crate::writeback::PublishMode::CreateNew,
-            None,
-            &self.doc,
-            |read| {
-                validation::verify(&self.doc, read)?;
-                self.batch.new_hatches.verify(&self.doc, read).map_err(String::from)?;
-                super::draw_order::verify(&self.doc, read, &self.batch)
-            },
-        )?;
-        let publish_us = t_pub.elapsed().as_micros() as u64;
-        self.emit_save_trace(out, &format, extents_us, publish_us, t_save.elapsed().as_micros() as u64);
+        super::lineage::created(&mut self.doc, &mut self.batch)?;
+        let published = super::publish_created(target, &format, &self.doc, &self.batch)?;
+        self.emit_save_trace(out, &format, extents_us, published.publish_us, t_save.elapsed().as_micros() as u64);
         let include_entities = opts
             .and_then(|o| o.get("include_entities"))
             .and_then(Value::as_bool)
@@ -1009,7 +1008,6 @@ impl NativeDrawingBuilder {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let created_count = self.batch.created_count();
-        let [x0, y0, x1, y1] = extents;
         let mut result = json!({
             "ok": true,
             "mode": "create",
@@ -1024,16 +1022,9 @@ impl NativeDrawingBuilder {
             "layouts_created": layouts_created,
             "viewports_created": viewports_created,
             "readback_verified": true,
-            "snapshot_version": version,
-            "bbox": {
-                "xmin": x0,
-                "ymin": y0,
-                "xmax": x1,
-                "ymax": y1,
-                "width": x1 - x0,
-                "height": y1 - y0,
-            },
-            "write_diagnostics": write_diagnostics,
+            "snapshot_version": published.version,
+            "bbox": published.bbox,
+            "write_diagnostics": published.diagnostics,
             "changes_count": self.batch.changes.len(),
             "executed": true,
         });
@@ -1069,6 +1060,53 @@ mod tests {
         assert!((ext[1] - 0.0).abs() < 1e-6);
         assert!((ext[2] - 225.0).abs() < 1e-6);
         assert!((ext[3] - 125.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn streamed_save_includes_dimension_graphics_in_header_and_view() {
+        let spec = json!({
+            "units": "mm", "dimension_height": 168,
+            "entities": [
+                {"type": "line", "id": "L", "from": [0, 0], "to": [10000, 0]},
+                {"type": "dimension", "id": "D", "axis": "x", "from": [0, 0], "to": [10000, 0], "offset": 740}
+            ]
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = dir.path().join("ordinary.dxf");
+        let streamed = dir.path().join("streamed.dxf");
+        let expected = super::super::create(&spec, &ordinary.to_string_lossy()).unwrap();
+        let mut b = NativeDrawingBuilder::new(spec.as_object().unwrap()).unwrap();
+        b.push_chunk(spec["entities"].as_array().unwrap().clone()).unwrap();
+        let actual = b.save(&streamed.to_string_lossy(), None).unwrap();
+        assert_eq!(actual["bbox"], expected["bbox"]);
+        let read = acadrust::DxfReader::from_file(&streamed).unwrap().read().unwrap();
+        let top = read.header.model_space_extents_max.y;
+        assert!(top > 740.0);
+        assert_eq!(top, document::model_extents(&read).unwrap()[3]);
+        assert_eq!(read.vports.get("*Active").unwrap().view_center.y, top * 0.5);
+    }
+
+    #[test]
+    fn nested_rotated_dimension_array_projects_points_before_extrema() {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        b.define_block(&json!({"name": "MEASURED", "entities": [
+            {"type": "dimension", "axis": "x", "from": [0, 0], "to": [100, 0],
+             "offset": 10, "text_middle_point": [50, 80]}
+        ]})).unwrap();
+        b.define_block(&json!({"name": "PARENT", "entities": [
+            {"type": "insert", "block": "MEASURED", "at": [10, 20]}
+        ]})).unwrap();
+        b.push_chunk(vec![json!({
+            "type": "insert", "block": "PARENT", "at": [100, 200], "rotation_deg": 35
+        })]).unwrap();
+        assert_eq!(b.obstacles(), &[document::model_extents(&b.doc).unwrap()]);
+        let h = b.doc.block_records.get("*Model_Space").unwrap().entity_handles[0];
+        let insert = cad_kernel::expander::as_insert_mut(b.doc.get_entity_mut(h).unwrap()).unwrap();
+        insert.row_count = 3;
+        insert.column_count = 4;
+        insert.row_spacing = -120.0;
+        insert.column_spacing = 200.0;
+        assert_eq!(fast_model_extents(&b.doc).unwrap(), document::model_extents(&b.doc).unwrap());
     }
 
     #[test]

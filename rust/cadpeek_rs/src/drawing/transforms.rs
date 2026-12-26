@@ -60,6 +60,13 @@ pub(super) struct Change {
     before: std::sync::Arc<EntityType>,
 }
 
+/// Actual native handles produced by the edit, independent of receipt formatting.
+pub(super) enum Outcome {
+    InPlace(Handle),
+    Copied { source: Handle, new: Handle },
+    Deleted(Handle),
+}
+
 impl Operation {
     fn detach(&self) -> bool {
         use super::erase::Policy::Detach;
@@ -629,14 +636,14 @@ impl Change {
             before,
         })
     }
-    pub(super) fn apply(&self, doc: &mut CadDocument) -> Result<Value, String> {
+    pub(super) fn apply(&self, doc: &mut CadDocument) -> Result<(Value, Outcome), String> {
         use Operation::*;
         let (_, etype, _) = self.action.target();
         let hex = format!("{:X}", self.handle.value());
         let Some(matrix) = self.action.matrix()? else {
             doc.remove_entity(self.handle)
                 .ok_or("missing delete target")?;
-            return Ok(json!({"op":"delete","handle_hex":hex,"etype":etype}));
+            return Ok((json!({"op":"delete","handle_hex":hex,"etype":etype}), Outcome::Deleted(self.handle)));
         };
         let old = doc.get_entity(self.handle).ok_or("missing source")?;
         let mut next = old.clone();
@@ -736,10 +743,11 @@ impl Change {
             next.common_mut().handle = Handle::NULL;
             let h = doc.add_entity(next).map_err(|e| e.to_string())?;
             result["new_handle_hex"] = json!(format!("{:X}", h.value()));
+            Ok((result, Outcome::Copied { source: self.handle, new: h }))
         } else {
             *doc.get_entity_mut(self.handle).ok_or("lost target")? = next;
+            Ok((result, Outcome::InPlace(self.handle)))
         }
-        Ok(result)
     }
     pub(super) fn verify(&self, read: &CadDocument) -> Result<(), String> {
         if let Operation::Scale { factor, .. } = self.action {

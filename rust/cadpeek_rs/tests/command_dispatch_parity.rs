@@ -759,3 +759,83 @@ fn measure_symbols_uses_the_given_unit_and_scale() {
         }
     }
 }
+
+// JS has one numeric type. Compare 0 and 0.0 as equal without rounding geometry.
+fn js_numbers(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.is_f64() => {
+            let v = n.as_f64().unwrap();
+            if v.fract() == 0.0 && v.abs() < (1_u64 << f64::MANTISSA_DIGITS) as f64 {
+                *value = json!(v as i64);
+            }
+        }
+        Value::Object(map) => map.values_mut().for_each(js_numbers),
+        Value::Array(items) => items.iter_mut().for_each(js_numbers),
+        _ => {}
+    }
+}
+
+#[test]
+fn shared_query_and_measure_fields_match_the_compiler_and_cli_extras_are_present() {
+    let tmp = hermetic_tempdir();
+    let path = stage_fixture(tmp.path(), "lineweights.dwg");
+    let file = path.to_str().unwrap();
+    for (verb, flags, mut params) in [
+        ("query", vec!["--include-hidden", "--include-properties", "--offset", "1"],
+            json!({"include_hidden":true,"include_properties":true,"offset":1})),
+        ("query", vec!["--instances", "--include-blocks", "--with-axes"],
+            json!({"instances":true,"include_blocks":true,"with_axes":true})),
+        ("query", vec!["--layout", "all", "--text", "[A-Z]", "--regex"],
+            json!({"layout":"all","text":"[A-Z]","regex":true})),
+        ("measure", vec!["--layout", "all", "--loops"], json!({"layout":"all","loops":true})),
+        ("measure", vec!["--only", "lengths", "--bbox", "0,0,10000,10000"],
+            json!({"only":"lengths","bbox":[0,0,10000,10000]})),
+        ("measure", vec!["--line-faces", "--mixed-faces", "--norm", "0,0,0.5,0.5"],
+            json!({"line_faces":true,"mixed_faces":true,"norm":[0,0,0.5,0.5]})),
+    ] {
+        let mut args = vec![verb, file, "--limit", "3", "--json"];
+        args.extend(flags);
+        let (code, cli) = run_cli_json(&args);
+        assert_eq!(code, 0, "{args:?}: {cli}");
+        let mut cli = cli;
+        js_numbers(&mut cli);
+        assert!(cli["doc_id"].is_string());
+        params["limit"] = json!(3);
+        // The compiler accepts world bounds. Normalized coordinates and face reports
+        // are CLI features, as are axis, block and length-only projections.
+        if params.get("norm").is_some() {
+            use _rust_core::command_dispatch::{resolve_bbox_or_norm_coords, resolve_measure_norm_layout};
+            let (layout, _) = resolve_measure_norm_layout(file, "auto").unwrap();
+            params = json!({"bbox": resolve_bbox_or_norm_coords(
+                file, &layout, true, None, Some((0.0, 0.0, 0.5, 0.5)), true
+            ).unwrap().unwrap(), "limit":3});
+            assert!(cli["line_faces"].is_object() && cli["mixed_faces"].is_object());
+        }
+        if params.get("instances").is_some() {
+            assert!(cli["blocks"].is_array() && cli["axis_grid_summary"].is_object());
+            params = json!({"instances":true, "limit":3});
+        }
+        let lengths = params.as_object_mut().unwrap().remove("only").is_some();
+        let script = format!("return cad.{verb}('lineweights.dwg', {params})");
+        let (rc, out) = run_cli_json(&["eval", "--workspace", tmp.path().to_str().unwrap(), "--code", &script]);
+        assert_eq!(rc, 0, "{script}: {out}");
+        let result = &out["result"];
+        assert!(result["active_layout"].is_string());
+        if lengths {
+            assert_eq!(cli["only"], "lengths");
+            assert_eq!(cli["total_linear_length"], result["total_linear_length"]);
+            let layers = cli["by_layer"].as_array().unwrap();
+            assert!(!layers.is_empty());
+            assert_eq!(layers.len(), result["by_layer"].as_array().unwrap().len());
+            for (i, layer) in layers.iter().enumerate() {
+                for (key, value) in layer.as_object().unwrap() {
+                    assert_eq!(value, &result["by_layer"][i][key], "{args:?}: {key}");
+                }
+            }
+        } else {
+            for (key, value) in result.as_object().unwrap() {
+                assert_eq!(cli.get(key), Some(value), "{args:?}: {key}");
+            }
+        }
+    }
+}

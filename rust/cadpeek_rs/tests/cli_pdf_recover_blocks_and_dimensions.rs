@@ -224,12 +224,9 @@ fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_e
         )["result"]
             .clone();
         assert_eq!(c_res["scale_source"], "dimension_consensus");
-        assert!(
-            c_res["recover_report"]["dimensions_recovered"]
-                .as_u64()
-                .unwrap_or(0)
-                >= 20,
-            "expected >=20 recovered _ArchTick dimensions on canteen.pdf: {:?}",
+        assert_eq!(
+            c_res["recover_report"]["dimensions_recovered"], 28,
+            "expected all _ArchTick dimensions on canteen.pdf: {:?}",
             c_res["recover_report"]
         );
         assert!(
@@ -241,6 +238,41 @@ fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_e
             c_res["recover_report"]
         );
     }
+}
+
+#[test]
+fn stacked_tick_chains_require_measurement_text_on_the_selected_span() {
+    let td = tempfile::tempdir().unwrap();
+    let results = eval_js(
+        td.path(),
+        r#"
+        function stacked(name, total) {
+            const d = new cad.Drawing({ units: "mm" });
+            function tick(x, y) {
+                d.hatch([[x-1.6,y-1.4], [x-1.4,y-1.6], [x+1.6,y+1.4], [x+1.4,y+1.6]],
+                        { pattern: "SOLID" });
+            }
+            function span(a, b, y, label) {
+                d.line(a-2, y, b+2, y);
+                d.line(a, y-2, a, y+12);
+                d.line(b, y-2, b, y+12);
+                tick(a, y);
+                tick(b, y);
+                if (label) d.text((a+b)/2-2, y+0.5, label, { height: 3 });
+            }
+            for (let x = 0; x < 120; x += 40) span(x, x+40, 10, "40");
+            span(0, 120, 0, total);
+            d.save(name + ".dwg");
+            cad.render(name + ".dwg", name + ".pdf");
+            const out = name + "_rec.dwg";
+            cad.importPdf(name + ".pdf", out, { mode: "recover" });
+            return cad.query(out, { type: "DIMENSION" }).entities.map(e => e.text).sort();
+        }
+        return [stacked("labeled", "120"), stacked("unlabeled", "")];
+        "#,
+    );
+    assert_eq!(results["result"][0], serde_json::json!(["120", "40", "40", "40"]));
+    assert_eq!(results["result"][1], serde_json::json!(["40", "40", "40"]));
 }
 
 #[test]
@@ -641,6 +673,11 @@ fn all_14_public_corpus_dwgs_plus_apartment_roundtrip_via_pdf_cleanly() {
                 inserts_rec: imp.recover_report ? imp.recover_report.inserts_recovered : 0,
                 blocks_rec: imp.recover_report ? imp.recover_report.blocks_recovered : 0,
             };
+            if (it.name === "canteen") {
+                const labels = path => cad.query(path, { type: "DIMENSION" }).entities.map(e => e.text).sort();
+                row.original_labels = labels(it.src);
+                row.restored_labels = labels(out);
+            }
             if (it.name === "title_block-iso") {
                 const srcM = cad.measure(it.src, { layout: "Model", unit: "mm" });
                 const rtM = cad.measure(out, { layout: "Model", unit: "mm" });
@@ -680,7 +717,11 @@ fn all_14_public_corpus_dwgs_plus_apartment_roundtrip_via_pdf_cleanly() {
             assert!(pct < 5.0, "title_block-iso area drift {pct:.2}% (src={src_a}, rt={rt_a})");
         }
         if name == "canteen" {
-            assert!(row["dims_rec"].as_u64().unwrap_or(0) >= 20, "canteen dims: {row}");
+            let originals = row["original_labels"].as_array().unwrap();
+            assert_eq!(originals.len(), 28);
+            assert!(originals.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())));
+            assert_eq!(row["dims_rec"], originals.len());
+            assert_eq!(row["restored_labels"], row["original_labels"]);
             assert!(row["inserts_rec"].as_u64().unwrap_or(0) >= 500, "canteen inserts: {row}");
         }
         if name == "apartment" {

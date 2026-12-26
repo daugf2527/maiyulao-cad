@@ -6,6 +6,7 @@
 
 pub mod advanced_tables;
 pub mod batch_frames;
+mod bbox_overlap;
 pub use cad_scene_ir::cache_version;
 pub use cad_scene_ir::components;
 pub(crate) use cad_runtime::curve_cache;
@@ -38,12 +39,16 @@ pub mod health_annotate;
 pub use cad_json_projection as json_projection;
 pub use cad_render_assets::lazy_font;
 pub mod mcp_stdio;
+pub mod origin_index;
+#[cfg(feature = "cli")]
+pub mod trace_journal;
 pub(crate) mod pdf_curves;
 pub mod pdf_export;
 pub(crate) mod pdf_guard;
 pub(crate) mod pdf_images;
 pub(crate) mod pdf_ingest;
 pub(crate) mod pdf_patterns;
+pub(crate) mod pdf_origin;
 pub mod project_audit;
 pub(crate) use cad_runtime::presentation;
 pub mod render;
@@ -69,6 +74,7 @@ pub use cad_kernel::transform;
 /// Unified L2 Scene IR facade re-exporting `cad_scene_ir::scene_ir` plus lazy domain-hook
 /// registration and test-only cross-layer/render probes kept in `maiyulao-cad`.
 pub mod scene_ir {
+    pub mod source;
     pub use cad_scene_ir::scene_ir::*;
 
     pub fn build_normalized_scene(

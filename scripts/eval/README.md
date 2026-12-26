@@ -14,6 +14,7 @@ They are **not** part of the shipped `maiyulao-cad` release binary or Python whe
 | `four_dim_takeoff_pdf_suite.py` | `canteen.dwg` 36-room schedule + 6 dirty-CAD traps + historical takeoff/audit/diff regressions + ODA DXF equivalence + 4-ratio PDF<->DWG roundtrips | `four_dim_gate.py` |
 | `four_dim_pdf_exams.py` | `PR-1..PR-8` historical PDF<->DWG regression exams (`2 Tr`/`3 Tr` dedup, Bezier circle/holed hatch, `re B` & zero-len cap, hybrid scan block, sidecar) | `four_dim_takeoff_pdf_suite.py` |
 | `four_dim_metrics.py` | 4-state `Tally`, energy-preserving `BOX` 8x8 spatial grid line-art parity, multi-engine PDF rasterization, ODA `ACAD2018` DXF group-code tag auditor | `four_dim_gate.py` |
+| [cad_regression.py](cad_regression.md) | Model-space trace reconciliation, paired PDF reproducers and DWG reduction | Offline batches and public pytest fixtures |
 | `takeoff_baseline.py` | Quantity takeoff benchmark harness (scale, area, symbols, PDF) | Takeoff roadmap & PR verification |
 | `make_takeoff_fixtures.py` | Synthetic zero-private-data takeoff fixture generator | `takeoff_baseline.py` |
 | `agent_task_eval.py` | Multi-step AI agent CAD task evaluation harness | Offline agent evals |
