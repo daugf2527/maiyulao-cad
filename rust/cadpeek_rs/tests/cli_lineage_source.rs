@@ -352,3 +352,78 @@ fn trace_nested_placement_from_model_through_pdf_and_replay_without_writing() {
         false,
     );
 }
+
+#[test]
+fn recovered_dash_keeps_each_parent_and_an_independent_line_after_reopen() {
+    let temp = hermetic_tempdir();
+    let dir = temp.path();
+    let mut entities: Vec<_> = (0..12)
+        .map(|i| json!({"type":"line","start":[i*15,0],"end":[i*15+10,0]}))
+        .collect();
+    entities.push(json!({"type":"line","start":[0,50],"end":[100,50]}));
+    let spec = json!({"units":"mm","entities":entities});
+    std::fs::write(dir.join("seed.json"), spec.to_string()).unwrap();
+    call(
+        dir,
+        &["annotate", "--create", "seed.json", "-o", "in.dwg"],
+        true,
+    );
+    call(
+        dir,
+        &["render", "in.dwg", "--layout", "Model", "-o", "in.pdf"],
+        true,
+    );
+    for name in ["out.dwg", "out.dxf"] {
+        let r = eval(
+            dir,
+            &format!(
+                "return cad.importPdf('in.pdf','{name}',{{mode:'recover',useSourceIdentity:true}})"
+            ),
+        );
+        assert_eq!(r["source_entities"], 13);
+        assert_eq!(r["unattributed_entities"], 0);
+        assert_eq!(r["recover_report"]["groups_merged"], 1);
+        let rows = eval(
+            dir,
+            &format!("return cad.open('{name}').rawEntities({{lineage:true}})"),
+        );
+        let mut counts = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert_eq!(row["lineage"]["unmarked_inputs"], 0);
+                row["lineage"]["pdf_origins"].as_array().unwrap().len()
+            })
+            .collect::<Vec<_>>();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 12]);
+        let checked = call(
+            dir,
+            &["query", "in.dwg", "--origin-index", "--returned", name],
+            true,
+        );
+        assert_eq!(checked["returned"]["scanned"], 2);
+        assert_eq!(checked["returned"]["matched"], 13);
+        let ids: std::collections::HashSet<_> = checked["returned"]["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["origin"]["instance"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 13);
+    }
+    eval(
+        dir,
+        "return cad.importPdf('in.pdf','plain.dwg',{mode:'recover'})",
+    );
+    let plain = eval(
+        dir,
+        "return cad.open('plain.dwg').rawEntities({lineage:true})",
+    );
+    assert!(plain
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["lineage"].get("pdf_origins").is_none()));
+}

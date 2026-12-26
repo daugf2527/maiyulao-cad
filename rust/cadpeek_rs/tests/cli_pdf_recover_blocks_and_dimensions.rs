@@ -244,6 +244,41 @@ fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_e
 }
 
 #[test]
+fn stacked_tick_chains_require_measurement_text_on_the_selected_span() {
+    let td = tempfile::tempdir().unwrap();
+    let results = eval_js(
+        td.path(),
+        r#"
+        function stacked(name, total) {
+            const d = new cad.Drawing({ units: "mm" });
+            function tick(x, y) {
+                d.hatch([[x-1.6,y-1.4], [x-1.4,y-1.6], [x+1.6,y+1.4], [x+1.4,y+1.6]],
+                        { pattern: "SOLID" });
+            }
+            function span(a, b, y, label) {
+                d.line(a-2, y, b+2, y);
+                d.line(a, y-2, a, y+12);
+                d.line(b, y-2, b, y+12);
+                tick(a, y);
+                tick(b, y);
+                if (label) d.text((a+b)/2-2, y+0.5, label, { height: 3 });
+            }
+            for (let x = 0; x < 120; x += 40) span(x, x+40, 10, "40");
+            span(0, 120, 0, total);
+            d.save(name + ".dwg");
+            cad.render(name + ".dwg", name + ".pdf");
+            const out = name + "_rec.dwg";
+            cad.importPdf(name + ".pdf", out, { mode: "recover" });
+            return cad.query(out, { type: "DIMENSION" }).entities.map(e => e.text).sort();
+        }
+        return [stacked("labeled", "120"), stacked("unlabeled", "")];
+        "#,
+    );
+    assert_eq!(results["result"][0], serde_json::json!(["120", "40", "40", "40"]));
+    assert_eq!(results["result"][1], serde_json::json!(["40", "40", "40"]));
+}
+
+#[test]
 fn negative_falsification_leaders_axis_bubbles_elevations_stairs_and_multiscale_abstain() {
     let td = tempfile::tempdir().expect("tempdir");
 

@@ -31,7 +31,8 @@ impl<'de> serde::Deserialize<'de> for PaintOrigin {
             fields.kind.as_bytes(),
             fields.instance.as_bytes(),
             format!("{:08x}", fields.part).as_bytes(),
-        ).ok_or_else(|| serde::de::Error::custom("invalid PDF paint origin"))
+        )
+        .ok_or_else(|| serde::de::Error::custom("invalid PDF paint origin"))
     }
 }
 

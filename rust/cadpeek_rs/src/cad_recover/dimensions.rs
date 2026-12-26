@@ -1186,7 +1186,7 @@ fn find_best_forward_partner(
     prims: &ScenePrims,
     used_as_end: &HashSet<usize>,
     used_texts: &HashSet<Handle>,
-) -> Option<(usize, f64, Vec<Handle>)> {
+) -> Option<(usize, f64, Vec<Handle>, usize)> {
     let ti = &prims.terms[i];
     let rays = collect_left_spine_rays(ti, prims);
     if rays.is_empty() {
@@ -1289,7 +1289,12 @@ fn find_best_forward_partner(
             continue;
         }
         if let Some(sp_handles) = verify_spine_lines(ti, tj, axis_u, axis_n, prims) {
-            return Some((j, span, sp_handles));
+            // A parallel dimension chain can also put a tick at the end of a
+            // witness line. Keep searching if that span has no measurement.
+            let axis = LinearSpanAxis { u1: ui, u2: uj, spine_n: ni, axis_u, axis_n };
+            if let Some(label) = match_linear_text(&axis, prims, used_texts) {
+                return Some((j, span, sp_handles, label));
+            }
         }
     }
     None
@@ -1309,7 +1314,7 @@ fn assemble_linear_candidates(
         if used_as_start.contains(&i) {
             continue;
         }
-        let Some((j, span, spine_handles)) =
+        let Some((j, span, spine_handles, txt_idx)) =
             find_best_forward_partner(i, prims, &used_as_end, used_texts)
         else {
             continue;
@@ -1318,19 +1323,6 @@ fn assemble_linear_candidates(
         let t2 = &prims.terms[j];
         let axis_u = [(t2.tip[0] - t1.tip[0]) / span, (t2.tip[1] - t1.tip[1]) / span];
         let axis_n = [-axis_u[1], axis_u[0]];
-        let u1 = t1.tip[0] * axis_u[0] + t1.tip[1] * axis_u[1];
-        let u2 = u1 + span;
-        let spine_n = t1.tip[0] * axis_n[0] + t1.tip[1] * axis_n[1];
-        let span_ax = LinearSpanAxis {
-            u1,
-            u2,
-            spine_n,
-            axis_u,
-            axis_n,
-        };
-        let Some(txt_idx) = match_linear_text(&span_ax, prims, used_texts) else {
-            continue;
-        };
         let (w1_h, orig1, saw1) = find_witness_at_tip(t1.tip, axis_u, axis_n, t1.size, prims);
         let (w2_h, orig2, saw2) = find_witness_at_tip(t2.tip, axis_u, axis_n, t2.size, prims);
         if !saw1 && !saw2 {
@@ -1810,9 +1802,10 @@ pub(crate) fn recover_exploded_dimensions(doc: &mut CadDocument, recovery: &mut 
         let ent = EntityType::Dimension(Box::new(dim));
         populate_dim_graphics(doc, &ent, owner, cand.arrow_size);
         if let Ok(h) = doc.add_entity(ent) {
-            recovery.derive(doc, h, cand.consumed.iter().copied());
+            let inputs = recovery.dimension_inputs(doc, cand.text.handle, &cand.consumed);
+            recovery.derive(doc, h, inputs.iter().copied());
             report.dimensions_recovered += 1;
-            doomed.extend(cand.consumed.iter().copied());
+            doomed.extend(inputs);
         }
     }
 

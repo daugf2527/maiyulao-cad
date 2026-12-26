@@ -150,9 +150,12 @@ return copy;
 `preserveCoincidentLines` 显式开启时优先保留每笔直线。旧的尺寸标记仍可单独使用。
 不启用 `separateDimensions` 时，来源标记不会把尺寸挪到非打印层。
 
-导入默认忽略来源。只对可信的本程序输出开启 `useSourceIdentity`，仅支持 visual 模式。
+导入默认忽略来源。只对可信的本程序输出开启 `useSourceIdentity`，支持 visual 和 recover 两种模式。
 已识别的非法字段、冲突类型及未配对标记会中止转换。缺标记的对象照常导入。
-`source_entities` 和 `unattributed_entities` 分别表示有、无来源的矢量和文字对象数，不含底图。
+`source_entities` 和 `unattributed_entities` 分别统计结构恢复前有、无来源的矢量和文字对象数，不含底图。
+recover 将 SHX 文字、尺寸、虚线和每个恢复图块实例所用的片段归到输出对象的持久 ID，写入独立的 `MAIYULAO_PDF_PARENTS_V1` XRECORD。
+用 `doc.rawEntities({lineage:true})` 或 `doc.lineage({id})` 查看 `pdf_origins`。混合输入的 `unmarked_inputs` 标明其中缺标记的数量。
+`query --origin-index --returned` 的 `scanned` 统计对象，`matched` 统计来源关系，一个对象可对应多个片段。
 来源可以伪造或被第三方工具删掉，计数无法证明精度、比例和文件真伪。
 无统一比例的布局和多视口可能重复展示同一构件，不用于全图算量。
 

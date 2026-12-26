@@ -8,12 +8,16 @@ fn hex(id: u128) -> String {
 }
 
 impl Index {
-    pub(crate) fn summary(&self, h: Handle) -> Value {
-        let id = self.id(h);
-        self.info(id, h)
+    pub(crate) fn summary(&self, common: &acadrust::entities::EntityCommon) -> Value {
+        self.info(self.id(common.handle), common.handle, Some(common))
     }
 
-    fn info(&self, id: u128, h: Handle) -> Value {
+    fn info(
+        &self,
+        id: u128,
+        h: Handle,
+        common: Option<&acadrust::entities::EntityCommon>,
+    ) -> Value {
         let node = self.nodes.get(&id);
         let op = node.and_then(|n| n.op);
         let parents = node
@@ -30,6 +34,9 @@ impl Index {
         if let Some(sources) = self.sources.get(&id) {
             result["pdf_origins"] = json!(sources.origins);
             result["unmarked_inputs"] = json!(sources.unmarked_inputs);
+        } else if let Some(origin) = common.and_then(cad_kernel::origin::saved) {
+            result["pdf_origins"] = json!([origin]);
+            result["unmarked_inputs"] = json!(0);
         }
         result
     }
@@ -65,7 +72,12 @@ impl Index {
             .map(|(&child, _)| hex(child))
             .collect::<Vec<_>>();
         children.sort_unstable();
-        let mut result = self.info(id, h);
+        // A retired ID cannot claim the marks of the next occupant of its handle.
+        let common = doc
+            .get_entity(h)
+            .filter(|_| self.id(h) == id)
+            .map(|e| e.common());
+        let mut result = self.info(id, h, common);
         result["children"] = json!(children);
         Ok(result)
     }

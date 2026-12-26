@@ -130,6 +130,9 @@ declare namespace cad {
   }
   interface EntityLineage {
     id: string; handle: string; op: string; parents: string[]; retired_by: string | null;
+    /** Contributing PDF marks per input primitive, separate from drawing-local parent IDs. */
+    pdf_origins?: {kind: string; instance: string; part: number}[];
+    unmarked_inputs?: number;
   }
   interface RawEntityInfo {
     lineage?: EntityLineage;
@@ -492,8 +495,8 @@ declare namespace cad {
    * For an unchanged Model export with trusted drawing units, pass the matching render result's
    * pages[page - 1].model_mm_per_paper_mm as scale when present. This restores lengths in mm,
    * subject to PDF precision. It cannot recover the original origin, blocks or constraints.
-   * useSourceIdentity (visual mode only) trusts V1 marks from a known layered export.
-   * source_entities and unattributed_entities count resulting vector and text entities. */
+   * useSourceIdentity trusts V1 marks from a known layered export in both modes.
+   * source_entities and unattributed_entities count decoded vectors and text before recovery. */
   function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
   function note(path: string, out: string, notes: object[], opts?: Opts): Result;

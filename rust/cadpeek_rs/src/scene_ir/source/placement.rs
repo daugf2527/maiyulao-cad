@@ -164,38 +164,38 @@ fn compare(index: &OriginIndex, file: &str, filter: Option<&str>) -> Result<Retu
             continue;
         }
         for origin in origins {
-        let instance = format!("{:032x}", origin.instance);
-        if filter.is_some_and(|id| !id.eq_ignore_ascii_case(&instance)) {
-            continue;
-        }
-        let status = match unique.get(instance.as_str()) {
-            None => "unknown_instance",
-            Some(None) => "ambiguous_instance",
-            Some(Some(row)) if row.kind != origin.kind => "kind_mismatch",
-            Some(Some(row)) if origin.part as usize >= row.part_count => "invalid_part",
-            Some(Some(row)) => {
-                result.matched += 1;
-                result.nested += usize::from(!row.placements.is_empty());
-                "matched"
+            let instance = format!("{:032x}", origin.instance);
+            if filter.is_some_and(|id| !id.eq_ignore_ascii_case(&instance)) {
+                continue;
             }
-        };
-        let h = e.common().handle;
-        let output = Output {
-            handle: format!("{:X}", h.value()),
-            lineage_id: format!("{:032x}", ids.id(h)),
-            origin,
-            status,
-        };
-        if crate::cad_trace::is_enabled() {
-            crate::cad_trace::emit_entity(
-                "query.returned",
-                &instance,
-                json!({
-                    "part":origin.part,"handle":output.handle,"lineage_id":output.lineage_id,"role":status
-                }),
-            );
-        }
-        result.outputs.push(output);
+            let status = match unique.get(instance.as_str()) {
+                None => "unknown_instance",
+                Some(None) => "ambiguous_instance",
+                Some(Some(row)) if row.kind != origin.kind => "kind_mismatch",
+                Some(Some(row)) if origin.part as usize >= row.part_count => "invalid_part",
+                Some(Some(row)) => {
+                    result.matched += 1;
+                    result.nested += usize::from(!row.placements.is_empty());
+                    "matched"
+                }
+            };
+            let h = e.common().handle;
+            let output = Output {
+                handle: format!("{:X}", h.value()),
+                lineage_id: format!("{:032x}", ids.id(h)),
+                origin,
+                status,
+            };
+            if crate::cad_trace::is_enabled() {
+                crate::cad_trace::emit_entity(
+                    "query.returned",
+                    &instance,
+                    json!({
+                        "part":origin.part,"handle":output.handle,"lineage_id":output.lineage_id,"role":status
+                    }),
+                );
+            }
+            result.outputs.push(output);
         }
     }
     verify_file_snapshot_version_typed(Path::new(file), Some(&result.snapshot_version))?;

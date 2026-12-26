@@ -45,9 +45,47 @@ impl Recovery {
                 row.unmarked_inputs += 1;
             }
         }
-        row.origins.sort_unstable_by_key(|o| (o.instance, o.part, o.kind));
-        row.origins.dedup();
+        row.origins
+            .sort_unstable_by_key(|o| (o.instance, o.part, o.kind));
         self.by_handle.insert(output, row);
+    }
+
+    /// Coincident ticks and witness lines can belong to different dimensions.
+    /// When the label identifies a dimension, leave other marked instances intact.
+    pub(crate) fn dimension_inputs(
+        &self,
+        doc: &CadDocument,
+        label: Handle,
+        inputs: &[Handle],
+    ) -> Vec<Handle> {
+        let source = |h: Handle| doc.get_entity(h).and_then(|e| saved(e.common()));
+        let known = |h: Handle| {
+            let mut ids = source(h).into_iter().chain(
+                self.by_handle
+                    .get(&h)
+                    .into_iter()
+                    .flat_map(|r| r.origins.iter().copied()),
+            );
+            let first = ids.next()?;
+            (first.kind == "DIMENSION" && ids.all(|o| o.instance == first.instance))
+                .then_some(first.instance)
+        };
+        let scope = known(label);
+        let mut retained = inputs.to_vec();
+        retained.sort_unstable_by_key(|h| h.value());
+        // One handle may play several geometric roles. Distinct handles from a
+        // single paint operation must still contribute once each.
+        retained.dedup();
+        if let Some(id) = scope {
+            retained.retain(|&h| {
+                source(h).is_none_or(|o| o.instance == id)
+                    && self
+                        .by_handle
+                        .get(&h)
+                        .is_none_or(|r| r.origins.iter().all(|o| o.instance == id))
+            });
+        }
+        retained
     }
 
     /// Discard consumed intermediate objects (e.g. SHX text converted to a dimension).
@@ -90,8 +128,50 @@ impl Index {
         common: &EntityCommon,
     ) -> impl Iterator<Item = PaintOrigin> + 'a {
         let recovered = self.sources.get(&self.id(common.handle));
-        saved(common)
-            .into_iter()
-            .chain(recovered.into_iter().flat_map(|r| r.origins.iter().copied()))
+        saved(common).into_iter().chain(
+            recovered
+                .into_iter()
+                .flat_map(|r| r.origins.iter().copied()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::{entities::Line, EntityType};
+
+    #[test]
+    fn dimension_ownership_separates_coincident_ticks_and_keeps_fragment_multiplicity() {
+        let mut doc = CadDocument::new();
+        cad_kernel::origin::register(&mut doc).unwrap();
+        let mut add = |instance: Option<u128>| {
+            let mut line = Line::from_coords(0., 0., 0., 1., 1., 0.);
+            if let Some(instance) = instance {
+                cad_kernel::origin::attach(
+                    &mut line.common,
+                    PaintOrigin {
+                        kind: "DIMENSION",
+                        instance,
+                        part: 0,
+                    },
+                );
+            }
+            doc.add_entity(EntityType::Line(line)).unwrap()
+        };
+        let (label, piece, adjacent, unmarked) =
+            (add(Some(1)), add(Some(1)), add(Some(2)), add(None));
+        let (text, output) = (add(None), add(None));
+        let mut recovery = Recovery::default();
+        recovery.derive(&doc, text, [label]);
+        let inputs =
+            recovery.dimension_inputs(&doc, text, &[piece, piece, adjacent, text, unmarked]);
+        assert_eq!(inputs.len(), 3);
+        assert!(!inputs.contains(&adjacent));
+        recovery.derive(&doc, output, inputs);
+        let parents = &recovery.by_handle[&output];
+        assert_eq!(parents.unmarked_inputs, 1);
+        assert_eq!(parents.origins.len(), 2);
+        assert!(parents.origins.iter().all(|p| p.instance == 1));
     }
 }

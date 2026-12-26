@@ -783,7 +783,7 @@ impl OpenDocHandle {
             let mut map = serde_json::Map::new();
             map.insert("handle".into(), json!(format!("{:X}", c.handle.value())));
             if let Some(index) = &lineage {
-                map.insert("lineage".into(), index.summary(c.handle));
+                map.insert("lineage".into(), index.summary(c));
             }
             map.insert("type".into(), json!(etype));
             map.insert("layer".into(), json!(canon_layer));
