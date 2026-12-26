@@ -4207,7 +4207,7 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Dimension(d) => {
                 let base = d.base();
                 let bname = base.block_name.trim();
-                if !explode_bridge::is_blockless_dimension(self.doc, e) {
+                if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
