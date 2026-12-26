@@ -184,12 +184,13 @@ struct RawGlyph {
     uy: f64,
     angle_rad: f64,
     height_mm: f64,
-    cap_ratio: Option<f64>,
+    font_key: Option<u128>,
     width_factor: f64,
     adv_mm: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
     alpha: u8,
+    invisible_overlay: bool,
     stream_seq: usize,
 }
 
@@ -201,6 +202,7 @@ struct RawTextEntity {
     cx_mm: f64,
     cy_mm: f64,
     height_mm: f64,
+    run_width_mm: f64,
     width_factor: f64,
     angle_rad: f64,
     layer: String,
@@ -336,6 +338,9 @@ struct PdfVectorCollector<'b> {
     truncated_entities: bool,
     curve_mode: PdfCurveMode,
     font_cap_ratios: HashMap<u128, f64>,
+    descriptor_cap_ratios: HashMap<String, f64>,
+    exact_font_caps: HashSet<u128>,
+    probed_font_caps: HashSet<u128>,
     font_gid_to_unicode: HashMap<u128, HashMap<u32, char>>,
 }
 
@@ -355,6 +360,8 @@ impl<'b> PdfVectorCollector<'b> {
                 }
             }
         }
+        let mut descriptor_cap_ratios = HashMap::new();
+        collect_font_descriptor_caps(&page.resources().fonts, &mut descriptor_cap_ratios);
         let area = (page_bbox_mm.width().abs() * page_bbox_mm.height().abs()).max(1.0);
         let initial_local = if shared_budget.is_some() { 0 } else { max_paths };
         Self {
@@ -385,6 +392,9 @@ impl<'b> PdfVectorCollector<'b> {
             truncated_entities: false,
             curve_mode: PdfCurveMode::Native,
             font_cap_ratios: HashMap::new(),
+            descriptor_cap_ratios,
+            exact_font_caps: HashSet::new(),
+            probed_font_caps: HashSet::new(),
             font_gid_to_unicode: HashMap::new(),
         }
     }
@@ -524,19 +534,61 @@ impl<'b> PdfVectorCollector<'b> {
         &self,
         paint: &Paint<'_>,
         draw_mode: &DrawMode,
-    ) -> Option<(Option<[u8; 3]>, u8)> {
+    ) -> Option<(Option<[u8; 3]>, u8, bool)> {
         let rgba = paint_rgba(paint);
         let rgb = rgba.map(|c| [c[0], c[1], c[2]]);
-        let eff_alpha = if matches!(draw_mode, DrawMode::Invisible) {
-            255
+        let (eff_alpha, invisible_overlay) = if matches!(draw_mode, DrawMode::Invisible) {
+            (255, true)
         } else {
             let eff = combine_opacity_u8(rgba.map_or(255, |c| c[3]), self.current_opacity());
             if eff == 0 {
                 return None;
             }
-            eff
+            (eff, false)
         };
-        Some((rgb, eff_alpha))
+        Some((rgb, eff_alpha, invisible_overlay))
+    }
+
+    fn observe_outline_font_cap(
+        &mut self,
+        og: &hayro_interpret::font::OutlineGlyph,
+        text_str: &str,
+    ) -> u128 {
+        let fk = og.identifier().font_key();
+        if self.probed_font_caps.insert(fk) {
+            if let Some(fd) = og.font_data() {
+                if let Some(r) =
+                    crate::lazy_font::LazyFont::cap_height_ratio_from_bytes((*fd.data).as_ref())
+                {
+                    self.font_cap_ratios.insert(fk, r);
+                    self.exact_font_caps.insert(fk);
+                } else if let Some(r) = fd
+                    .postscript_name
+                    .as_deref()
+                    .map(normalize_ps_font_key)
+                    .and_then(|k| self.descriptor_cap_ratios.get(&k).copied())
+                {
+                    self.font_cap_ratios.insert(fk, r);
+                }
+            }
+        }
+        if !self.exact_font_caps.contains(&fk) {
+            if let Some(ch) = text_str.chars().next().filter(|_| text_str.chars().count() == 1) {
+                if matches!(
+                    ch,
+                    'A' | 'B' | 'D' | 'E' | 'F' | 'H' | 'I' | 'K' | 'L' | 'M' | 'N' | 'P' | 'R'
+                        | 'T' | 'V' | 'W' | 'X' | 'Y' | 'Z'
+                ) {
+                    let bb = og.outline().bounding_box();
+                    let ratio = bb.height() / UNITS_PER_EM_F64;
+                    if ratio.is_finite() && (0.45..=0.95).contains(&ratio) {
+                        self.font_cap_ratios.insert(fk, ratio);
+                        self.exact_font_caps.insert(fk);
+                    }
+                }
+            }
+        }
+        fk
     }
 
     fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> String {
@@ -726,6 +778,68 @@ fn sanitize_layer_name(raw: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.chars().take(128).collect())
+    }
+}
+
+fn normalize_ps_font_key(raw: &str) -> String {
+    let s = raw.trim().trim_start_matches('/');
+    let s = if s.len() > 7
+        && s.as_bytes()[6] == b'+'
+        && s.as_bytes()[..6].iter().all(u8::is_ascii_uppercase)
+    {
+        &s[7..]
+    } else {
+        s
+    };
+    s.strip_suffix("-Identity-H")
+        .or_else(|| s.strip_suffix("-Identity-V"))
+        .unwrap_or(s)
+        .to_string()
+}
+
+fn collect_font_descriptor_caps(fonts: &Dict<'_>, out: &mut HashMap<String, f64>) {
+    let insert_name = |d: &Dict<'_>, key: &[u8], ratio: f64, map: &mut HashMap<String, f64>| {
+        if let Some(name) = d.get::<Name<'_>>(key) {
+            let norm = normalize_ps_font_key(&String::from_utf8_lossy(name.as_ref()));
+            if !norm.is_empty() {
+                map.insert(norm, ratio);
+            }
+        }
+    };
+    for key in fonts.keys() {
+        let Some(fdict) = fonts.get::<Dict<'_>>(key.clone()) else {
+            continue;
+        };
+        let desc_opt = fdict
+            .get::<Array<'_>>(b"DescendantFonts")
+            .and_then(|arr| arr.iter::<Dict<'_>>().next());
+        let fd_opt = desc_opt
+            .as_ref()
+            .and_then(|df| df.get::<Dict<'_>>(b"FontDescriptor"))
+            .or_else(|| fdict.get::<Dict<'_>>(b"FontDescriptor"));
+        let Some(fd) = fd_opt else {
+            continue;
+        };
+        let Some(cap_h) = fd.get::<f64>(b"CapHeight") else {
+            continue;
+        };
+        let ascent = fd.get::<f64>(b"Ascent");
+        if ascent.is_some_and(|a| cap_h >= a - 0.5) {
+            // Reject synthesized OS/2 v1 CapHeight values copied verbatim from Ascent.
+            continue;
+        }
+        let bbox_top = fd
+            .get::<Array<'_>>(b"FontBBox")
+            .and_then(|arr| arr.iter::<f64>().nth(3))
+            .unwrap_or(1000.0);
+        if bbox_top <= 1500.0 && cap_h.is_finite() && (450.0..=950.0).contains(&cap_h) {
+            let ratio = cap_h / 1000.0;
+            insert_name(&fdict, b"BaseFont", ratio, out);
+            if let Some(df) = desc_opt.as_ref() {
+                insert_name(df, b"BaseFont", ratio, out);
+            }
+            insert_name(&fd, b"FontName", ratio, out);
+        }
     }
 }
 
@@ -1472,7 +1586,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 self.last_fill_glyph_run = None;
             }
         }
-        let Some((rgb, eff_alpha)) = self.resolve_glyph_paint(&props.paint, draw_mode) else {
+        let Some((rgb, eff_alpha, invisible_overlay)) =
+            self.resolve_glyph_paint(&props.paint, draw_mode)
+        else {
             return;
         };
         let layer = self.current_layer();
@@ -1534,29 +1650,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     continue;
                 }
             }
-            let cap_ratio = match &**g {
-                Glyph::Outline(og) => {
-                    let fk = og.identifier().font_key();
-                    if let Some(&cached) = self.font_cap_ratios.get(&fk) {
-                        Some(cached)
-                    } else if let Some(ch) = text_str.chars().next().filter(|_| text_str.chars().count() == 1) {
-                        let is_cap_ref = matches!(ch, 'A'..='P' | 'R'..='Z' | '0'..='9') && ch != 'J';
-                        if is_cap_ref {
-                            let bb = og.outline().bounding_box();
-                            let ratio = bb.height() / UNITS_PER_EM_F64;
-                            if ratio.is_finite() && (0.45..=0.95).contains(&ratio) {
-                                self.font_cap_ratios.insert(fk, ratio);
-                                Some(ratio)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
+            let font_key = match &**g {
+                Glyph::Outline(og) => Some(self.observe_outline_font_cap(og, &text_str)),
                 Glyph::Type3(_) => None,
             };
             let seq = self.next_stream_seq;
@@ -1569,12 +1664,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 uy,
                 angle_rad,
                 height_mm,
-                cap_ratio,
+                font_key,
                 width_factor,
                 adv_mm,
                 layer: layer.clone(),
                 rgb,
                 alpha: eff_alpha,
+                invisible_overlay,
                 stream_seq: seq,
             });
         }
@@ -1732,12 +1828,13 @@ fn deduplicate_overlapping_glyphs(glyphs: &[RawGlyph]) -> Vec<RawGlyph> {
 fn compute_run_width_factor(
     trimmed: &str,
     cad_height_mm: f64,
+    em_per_cap: f64,
     pdf_run_width: f64,
     fallback_wf: f64,
     font: Option<&crate::lazy_font::LazyFont>,
 ) -> f64 {
     let em_units = crate::rich_ir::text_layout::line_advance_em(font, trimmed);
-    let natural_w = cad_height_mm * crate::rich_ir::text_layout::EM_PER_HEIGHT * em_units;
+    let natural_w = cad_height_mm * em_per_cap * em_units;
     if pdf_run_width.is_finite() && pdf_run_width > 0.0 && natural_w.is_finite() && natural_w > 0.0 {
         (pdf_run_width / natural_w).clamp(0.25, 2.0)
     } else {
@@ -1756,7 +1853,7 @@ struct TextRunAcc {
     uy: f64,
     angle: f64,
     height: f64,
-    cap_ratio: Option<f64>,
+    font_key: Option<u128>,
     width_factor: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
@@ -1777,7 +1874,7 @@ impl TextRunAcc {
             uy: g.uy,
             angle: g.angle_rad,
             height: g.height_mm,
-            cap_ratio: g.cap_ratio,
+            font_key: g.font_key,
             width_factor: g.width_factor,
             layer: g.layer.clone(),
             rgb: g.rgb,
@@ -1786,7 +1883,12 @@ impl TextRunAcc {
         }
     }
 
-    fn flush_into(self, out: &mut Vec<RawTextEntity>, font_ref: Option<&crate::lazy_font::LazyFont>) {
+    fn flush_into(
+        self,
+        out: &mut Vec<RawTextEntity>,
+        font_ref: Option<&crate::lazy_font::LazyFont>,
+        font_cap_ratios: &HashMap<u128, f64>,
+    ) {
         let trimmed = self.text.trim();
         if trimmed.is_empty() {
             return;
@@ -1796,13 +1898,20 @@ impl TextRunAcc {
         let cx = 0.5 * (self.start_x + end_x) - self.uy * (0.4 * self.height);
         let cy = 0.5 * (self.start_y + end_y) + self.ux * (0.4 * self.height);
         let cap_scale = self
-            .cap_ratio
+            .font_key
+            .and_then(|fk| font_cap_ratios.get(&fk).copied())
             .unwrap_or(1.0 / crate::rich_ir::text_layout::EM_PER_HEIGHT);
+        let em_per_cap = if cap_scale.is_finite() && cap_scale > 0.0 {
+            1.0 / cap_scale
+        } else {
+            crate::rich_ir::text_layout::EM_PER_HEIGHT
+        };
         let cad_height_mm = (self.height * cap_scale).max(1e-7);
         let pdf_run_width = (end_x - self.start_x) * self.ux + (end_y - self.start_y) * self.uy;
         let fitted_wf = compute_run_width_factor(
             trimmed,
             cad_height_mm,
+            em_per_cap,
             pdf_run_width,
             self.width_factor,
             font_ref,
@@ -1814,6 +1923,7 @@ impl TextRunAcc {
             cx_mm: cx,
             cy_mm: cy,
             height_mm: cad_height_mm,
+            run_width_mm: pdf_run_width.max(cad_height_mm * 0.4),
             width_factor: fitted_wf,
             angle_rad: self.angle,
             layer: self.layer,
@@ -1825,7 +1935,10 @@ impl TextRunAcc {
 }
 
 /// Merge sequential positioned glyphs on the same baseline/angle into clean CAD `Text` entities.
-fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
+fn merge_glyphs_into_texts(
+    glyphs: &[RawGlyph],
+    font_cap_ratios: &HashMap<u128, f64>,
+) -> Vec<RawTextEntity> {
     if glyphs.is_empty() {
         return Vec::new();
     }
@@ -1869,13 +1982,13 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
                 acc.prev_x = g.x_mm;
                 acc.prev_y = g.y_mm;
                 acc.prev_adv = g.adv_mm;
-                if acc.cap_ratio.is_none() {
-                    acc.cap_ratio = g.cap_ratio;
+                if acc.font_key.is_none() || !acc.font_key.is_some_and(|fk| font_cap_ratios.contains_key(&fk)) {
+                    acc.font_key = g.font_key;
                 }
                 continue;
             }
             if let Some(finished) = cur.take() {
-                finished.flush_into(&mut out, font_ref);
+                finished.flush_into(&mut out, font_ref, font_cap_ratios);
             }
         }
         if !g.text.chars().all(|c| c.is_whitespace()) {
@@ -1884,7 +1997,7 @@ fn merge_glyphs_into_texts(glyphs: &[RawGlyph]) -> Vec<RawTextEntity> {
     }
 
     if let Some(finished) = cur {
-        finished.flush_into(&mut out, font_ref);
+        finished.flush_into(&mut out, font_ref, font_cap_ratios);
     }
     out
 }
@@ -2100,6 +2213,154 @@ fn open_pdf_zero_copy(path: &Path) -> Result<(Pdf, Option<String>), CadError> {
     Ok((pdf, ver))
 }
 
+fn raw_geom_overlay_points(geom: &RawGeom) -> Option<Vec<[f64; 2]>> {
+    match geom {
+        RawGeom::Line { p0, p1 } => Some(vec![*p0, *p1]),
+        RawGeom::Polyline { pts, .. } | RawGeom::BulgePolyline { pts, .. } => {
+            (!pts.is_empty()).then(|| pts.clone())
+        }
+        RawGeom::Spline { control_points, .. } => {
+            (!control_points.is_empty()).then(|| control_points.clone())
+        }
+        RawGeom::RoundDot { center, diameter } => {
+            let r = 0.5 * diameter.abs();
+            Some(vec![[center[0] - r, center[1] - r], [center[0] + r, center[1] + r]])
+        }
+        RawGeom::Circle { center, radius } => {
+            let r = radius.abs();
+            Some(vec![[center[0] - r, center[1] - r], [center[0] + r, center[1] + r]])
+        }
+        RawGeom::Arc {
+            center,
+            radius,
+            start_rad,
+            end_rad,
+        } => {
+            let mut pts = Vec::with_capacity(5);
+            for k in 0..=4 {
+                let t = start_rad + (end_rad - start_rad) * ((k as f64) / 4.0);
+                pts.push([center[0] + radius * t.cos(), center[1] + radius * t.sin()]);
+            }
+            Some(pts)
+        }
+        RawGeom::Ellipse {
+            center,
+            major_axis,
+            ratio,
+            ..
+        } => {
+            let r = major_axis[0].hypot(major_axis[1]) * ratio.abs().max(1.0);
+            Some(vec![[center[0] - r, center[1] - r], [center[0] + r, center[1] + r]])
+        }
+        RawGeom::SolidHatch { .. }
+        | RawGeom::GradientHatch { .. }
+        | RawGeom::PatternHatch { .. } => None,
+    }
+}
+
+fn strip_pdfshx2_overlay_strokes(
+    paths: &mut Vec<RawPathEntity>,
+    short_strokes: &mut usize,
+    glyphs: &[RawGlyph],
+    font_cap_ratios: &HashMap<u128, f64>,
+) {
+    let inv_glyphs: Vec<RawGlyph> = glyphs
+        .iter()
+        .filter(|g| g.invisible_overlay)
+        .cloned()
+        .collect();
+    if inv_glyphs.is_empty() || paths.is_empty() {
+        return;
+    }
+    let inv_runs = merge_glyphs_into_texts(&inv_glyphs, font_cap_ratios);
+    if inv_runs.is_empty() {
+        return;
+    }
+    let items: Vec<rstar::primitives::GeomWithData<rstar::primitives::Rectangle<[f64; 2]>, usize>> =
+        inv_runs
+            .iter()
+            .enumerate()
+            .map(|(idx, run)| {
+                let h = run.height_mm.max(1e-6);
+                let w = run.run_width_mm.max(0.4 * h);
+                let (uy, ux) = run.angle_rad.sin_cos();
+                let corners = [
+                    (-0.32 * h, -0.42 * h),
+                    (w + 0.36 * h, -0.42 * h),
+                    (w + 0.36 * h, 1.30 * h),
+                    (-0.32 * h, 1.30 * h),
+                ];
+                let (mut x0, mut y0, mut x1, mut y1) =
+                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for (u, v) in corners {
+                    let wx = run.x_mm + u * ux - v * uy;
+                    let wy = run.y_mm + u * uy + v * ux;
+                    x0 = x0.min(wx);
+                    y0 = y0.min(wy);
+                    x1 = x1.max(wx);
+                    y1 = y1.max(wy);
+                }
+                rstar::primitives::GeomWithData::new(
+                    rstar::primitives::Rectangle::from_corners([x0, y0], [x1, y1]),
+                    idx,
+                )
+            })
+            .collect();
+    let tree = rstar::RTree::bulk_load(items);
+    paths.retain(|p| {
+        if p.is_fill_only {
+            return true;
+        }
+        let Some(pts) = raw_geom_overlay_points(&p.geom) else {
+            return true;
+        };
+        let (mut x0, mut y0, mut x1, mut y1) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &[px, py] in &pts {
+            if !px.is_finite() || !py.is_finite() {
+                return true;
+            }
+            x0 = x0.min(px);
+            y0 = y0.min(py);
+            x1 = x1.max(px);
+            y1 = y1.max(py);
+        }
+        let env = rstar::AABB::from_corners([x0, y0], [x1, y1]);
+        let covered = tree.locate_in_envelope_intersecting(env).any(|hit| {
+            let run = &inv_runs[hit.data];
+            if p.layer != run.layer {
+                return false;
+            }
+            let h = run.height_mm.max(1e-6);
+            let w = run.run_width_mm.max(0.4 * h);
+            let (uy, ux) = run.angle_rad.sin_cos();
+            let (mut amin, mut amax, mut umin, mut umax) =
+                (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for &[px, py] in &pts {
+                let dx = px - run.x_mm;
+                let dy = py - run.y_mm;
+                let along = dx * ux + dy * uy;
+                let up = -dx * uy + dy * ux;
+                if along < -0.32 * h || along > w + 0.36 * h || up < -0.42 * h || up > 1.30 * h {
+                    return false;
+                }
+                amin = amin.min(along);
+                amax = amax.max(along);
+                umin = umin.min(up);
+                umax = umax.max(up);
+            }
+            (amax - amin) <= 1.45 * h * run.width_factor.clamp(1.0, 2.5)
+                && (umax - umin) <= 1.40 * h
+        });
+        if covered {
+            *short_strokes = short_strokes.saturating_sub(count_glyph_sized_strokes(&p.geom));
+            false
+        } else {
+            true
+        }
+    });
+}
+
 struct PdfDecodeOpts<'a> {
     page_idx: usize,
     page_entity_budget: usize,
@@ -2141,7 +2402,13 @@ fn decode_single_pdf_page(
     collector.capture_images = opts.capture_images;
     interpret_page(page, &mut context, &mut collector);
 
-    let texts = merge_glyphs_into_texts(&collector.glyphs);
+    strip_pdfshx2_overlay_strokes(
+        &mut collector.paths,
+        &mut collector.short_strokes,
+        &collector.glyphs,
+        &collector.font_cap_ratios,
+    );
+    let texts = merge_glyphs_into_texts(&collector.glyphs, &collector.font_cap_ratios);
     let scale_inputs: Vec<PdfScaleText<'_>> = texts
         .iter()
         .map(|t| PdfScaleText {

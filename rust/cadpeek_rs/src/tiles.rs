@@ -996,6 +996,36 @@ pub(crate) fn normalize_underlays_geodata(
     !report.geodata.is_empty()
 }
 
+/// Extract explicit `AcDbGeoData` projection metadata for ISO 32000-2 PDF `/Measure /Subtype /GEO`.
+/// Returns `None` when the drawing has no explicit `AcDbGeoData` (never guesses from degree bbox).
+pub(crate) fn resolve_explicit_pdf_geodata(
+    doc: &CadDocument,
+    raw_path: Option<&Path>,
+    world_corners: [[f64; 2]; 4],
+) -> Option<(Option<u32>, String, [[f64; 2]; 4])> {
+    const WGS84_WKT: &str = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]";
+    let ext = extract_geodata_with_georss(doc, raw_path)?;
+    let tf = CadGeoMapper::from_inputs(&GeoMapperInputs {
+        raw_cad_bbox: (0.0, 0.0, 1.0, 1.0),
+        geodata: Some(&ext.info),
+        wkt_definition: ext.wkt_definition.as_deref(),
+        georss_fallback: ext.georss_pt,
+        epsg_override: None,
+        gcps: &[],
+        insunits: doc.header.insertion_units,
+    })
+    .ok()??;
+    let mut gpts = [[0.0_f64; 2]; 4];
+    for (i, &[wx, wy]) in world_corners.iter().enumerate() {
+        let (lon, lat) = tf.cad_to_wgs84(wx, wy);
+        if !lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            return None;
+        }
+        gpts[i] = [lat, lon];
+    }
+    Some((ext.info.epsg, WGS84_WKT.to_owned(), gpts))
+}
+
 /// Extract `AcDbGeoData` metadata natively from `CadDocument` (`ObjectType::GeoData`),
 /// falling back to a direct ASCII DXF group-code scan on `raw_path` when needed.
 pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<GeoDataInfo> {
@@ -3387,6 +3417,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             shx_registry: &shx_registry,
                             pixmap,
                             font: font.as_ref(),
+                            fallback_fonts: Vec::new(),
                             glyph_cache,
                             stroke_w: 1.0,
                             min_stroke_w: 0.65,

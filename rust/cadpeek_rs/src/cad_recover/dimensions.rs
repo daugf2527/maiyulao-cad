@@ -155,7 +155,7 @@ fn dedup_near_vertices(raw: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
         max_x = max_x.max(p[0]);
         max_y = max_y.max(p[1]);
     }
-    let eps = ((max_x - min_x).hypot(max_y - min_y) * 2e-3).max(1e-3);
+    let eps = ((max_x - min_x).hypot(max_y - min_y) * 2e-3).max(1e-6);
     let mut out: Vec<[f64; 2]> = Vec::with_capacity(raw.len());
     for p in raw {
         if out.last().is_none_or(|prev| dist2d(*prev, p) > eps) {
@@ -556,18 +556,32 @@ fn detect_open_arrows_and_ticks(
         .filter(|(_, l)| !claimed.contains(&l.handle) && (min_s..=max_s).contains(&l.len))
         .map(|(i, _)| i)
         .collect();
-    if short_idxs.len() > 2_500 {
-        return;
+    let mut is_short = vec![false; lines.len()];
+    for &idx in &short_idxs {
+        is_short[idx] = true;
     }
     let mut used_short: HashSet<Handle> = HashSet::new();
+    let join_r = eps * 2.5;
 
     // 1) Open V-arrows: 2 equal-length short legs meeting at `tip` + collinear spine support.
-    for a_pos in 0..short_idxs.len() {
-        let la = &lines[short_idxs[a_pos]];
+    for &a_idx in &short_idxs {
+        let la = &lines[a_idx];
         if used_short.contains(&la.handle) {
             continue;
         }
-        for &b_idx in &short_idxs[(a_pos + 1)..] {
+        let mut cand_bs: Vec<usize> = Vec::new();
+        for p in [la.p0, la.p1] {
+            let env = AABB::from_corners([p[0] - join_r, p[1] - join_r], [p[0] + join_r, p[1] + join_r]);
+            for it in line_tree.locate_in_envelope_intersecting(env) {
+                let b_idx = it.data;
+                if b_idx > a_idx && is_short[b_idx] && !used_short.contains(&lines[b_idx].handle) {
+                    cand_bs.push(b_idx);
+                }
+            }
+        }
+        cand_bs.sort_unstable();
+        cand_bs.dedup();
+        for b_idx in cand_bs {
             let lb = &lines[b_idx];
             if used_short.contains(&lb.handle) || (la.len - lb.len).abs() / la.len.max(lb.len) > 0.16
             {
@@ -851,7 +865,7 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
     } else {
         (sheet_diag * 0.01).max(1.0)
     };
-    let perp_tol = (0.04 * ref_size).max(sheet_diag * 1.5e-4).max(1e-3);
+    let perp_tol = (0.04 * ref_size).max(1e-5);
 
     // Every linear or radial dimension candidate requires a parseable DimTextCand.
     if texts.is_empty() {

@@ -46,10 +46,13 @@ use std::f64::consts::TAU;
 use std::path::Path;
 use std::sync::Arc;
 
+mod curves_xobj;
+mod geo_links;
 mod layers;
 mod page_points;
 mod plot;
 mod publication;
+mod shx_text;
 use layers::Layers;
 use plot::Plot;
 
@@ -77,6 +80,8 @@ pub struct PdfPageInfo {
     pub(crate) depth_truncated_count: usize,
     #[serde(skip)]
     pub(crate) vp_mm_per_pt: Option<f64>,
+    #[serde(skip)]
+    pub(crate) geo_measure: Option<geo_links::PdfGeoMeasure>,
 }
 
 #[derive(Serialize, Clone)]
@@ -262,6 +267,8 @@ enum PdfGraphicKey {
     SolidCircle(u32, (u8, u8, u8), u16, u8),
     /// Point crosshair marker centered at origin: `(rgb, alpha_u8)`
     PointCross((u8, u8, u8), u8),
+    /// Repeated small stroke/fill polygon hashed relative to vertex 0 (`0.01 pt` precision).
+    RepeatedShape(u128),
 }
 
 struct PdfEmitter<'a, 'b> {
@@ -272,6 +279,11 @@ struct PdfEmitter<'a, 'b> {
     surface: &'b mut Surface<'a>,
     font: Option<KrillaFont>,
     font_metrics: Option<&'a LazyFont>,
+    fallback_fonts: &'a [(Arc<LazyFont>, KrillaFont)],
+    shx_reg: Option<&'a cad_shx::ShxFontRegistry>,
+    sheet_targets: &'a HashMap<String, usize>,
+    current_page_idx: usize,
+    pending_links: Vec<(Rect, usize, String)>,
     base_lw: f32,
     clip_paths: Vec<Option<(krilla::geom::Path, FillRule)>>,
     /// Pre-counted primitive occurrence frequencies (mitigates krilla #496:
@@ -301,6 +313,7 @@ pub struct PdfExportOpts<'a> {
     pub physical: bool,
     pub stb_layers: Option<&'a str>,
     pub shx_dir: Option<&'a str>,
+    pub lines_merge: bool,
 }
 
 struct PdfEmitterInit<'a> {
@@ -309,6 +322,10 @@ struct PdfEmitterInit<'a> {
     vp: PdfViewport,
     font: Option<KrillaFont>,
     font_metrics: Option<&'a LazyFont>,
+    fallback_fonts: &'a [(Arc<LazyFont>, KrillaFont)],
+    shx_reg: Option<&'a cad_shx::ShxFontRegistry>,
+    sheet_targets: &'a HashMap<String, usize>,
+    current_page_idx: usize,
     base_lw: f32,
 }
 
@@ -322,14 +339,112 @@ struct PdfPageRenderCtx<'a, 'doc> {
     bbox_opt: Option<(f64, f64, f64, f64)>,
     font: Option<KrillaFont>,
     font_scan: Option<(&'a LazyFont, &'a str)>,
+    fallback_fonts: &'a [(Arc<LazyFont>, KrillaFont)],
     coord_grid: bool,
     revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
     layer_filter: Option<&'a std::collections::HashSet<String>>,
     plot: Option<&'a Plot>,
     shx_dir: Option<&'a str>,
+    lines_merge: bool,
+    sheet_targets: &'a HashMap<String, usize>,
+    current_page_idx: usize,
 }
 
 impl<'a, 'b> PdfEmitter<'a, 'b> {
+    fn count_graphic_freqs(
+        ir: &RichSceneIR,
+        lut: &PaletteLut,
+        vp: PdfViewport,
+        pens: Option<&[((u8, u8, u8), f32)]>,
+        base_lw: f32,
+    ) -> HashMap<PdfGraphicKey, usize> {
+        let mut graphic_freq: HashMap<PdfGraphicKey, usize> = HashMap::new();
+        let cr = vp.clip_rect();
+        for prim in &ir.primitives {
+            let Some(style) = ir.styles.get(prim.style_id()) else {
+                continue;
+            };
+            let pen = pens.map(|v| v[prim.style_id().0 as usize]);
+            let alpha_u8 = style.alpha;
+            match prim {
+                RichPrimitive::Circle { center, radius, width_mul, force_solid, .. } => {
+                    let r_pt = radius.abs() * vp.scale;
+                    if r_pt < 0.12 {
+                        continue;
+                    }
+                    let (rgb_col, w) = pen.unwrap_or_else(|| {
+                        (
+                            lut.resolve_resolved(style.color),
+                            (base_lw * lut.effective_lw_mul(style) * *width_mul).max(0.35),
+                        )
+                    });
+                    let (cx, cy) = vp.world_to_pt_f64(center[0], center[1]);
+                    let is_solid = *force_solid || resolve_linetype_dash_vector(&LinetypeScaleCtx {
+                        linetypes: &ir.linetypes, lt_lower: style.linetype_name.as_str(),
+                        world_lt_scale: style.world_lt_scale(), pt_per_world_unit: vp.scale,
+                        stroke_width_pt: w, path_len_pt: TAU * r_pt,
+                        paper_space_linetype_scaling: ir.paper_space_linetype_scaling,
+                        measurement_metric: ir.measurement_metric, fallback_scale: 0.68,
+                    }).is_none();
+                    if is_solid && cx - r_pt >= cr[0] && cx + r_pt <= cr[2] && cy - r_pt >= cr[1] && cy + r_pt <= cr[3] {
+                        let key = PdfGraphicKey::SolidCircle(
+                            (r_pt * 100.0).round().clamp(1.0, u32::MAX as f64) as u32,
+                            rgb_col,
+                            (w * 100.0).round().clamp(1.0, u16::MAX as f32) as u16,
+                            alpha_u8,
+                        );
+                        *graphic_freq.entry(key).or_insert(0) += 1;
+                    }
+                }
+                RichPrimitive::PointMarker { .. } => {
+                    let rgb_col = pen.map_or_else(|| lut.resolve_resolved(style.color), |p| p.0);
+                    *graphic_freq.entry(PdfGraphicKey::PointCross(rgb_col, alpha_u8)).or_insert(0) += 1;
+                }
+                RichPrimitive::StrokePolyline {
+                    pts, closed, width_mul, constant_width_world, force_solid, explicit_dash_px, bezier_cubics, ..
+                } if bezier_cubics.is_none() && explicit_dash_px.is_none() && *constant_width_world <= 1e-6 => {
+                    let eff_base = base_lw * lut.effective_lw_mul(style);
+                    let (rgb_col, w) = pen.unwrap_or_else(|| (lut.resolve_resolved(style.color), (eff_base * *width_mul).max(0.35)));
+                    let plen = pts.windows(2).map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1])).sum::<f64>() * vp.scale;
+                    let is_solid = *force_solid || resolve_linetype_dash_vector(&LinetypeScaleCtx {
+                        linetypes: &ir.linetypes, lt_lower: style.linetype_name.as_str(),
+                        world_lt_scale: style.world_lt_scale(), pt_per_world_unit: vp.scale,
+                        stroke_width_pt: w, path_len_pt: plen,
+                        paper_space_linetype_scaling: ir.paper_space_linetype_scaling,
+                        measurement_metric: ir.measurement_metric, fallback_scale: 0.68,
+                    }).is_none();
+                    if is_solid {
+                        let spec = curves_xobj::ShapeXObjSpec {
+                            is_fill: false, fill_rule: FillRule::NonZero, closed: *closed,
+                            rgb_col, width_pt: w, alpha_u8,
+                        };
+                        if let Some((key, _, _)) = curves_xobj::shape_xobject_key(&vp, pts, &spec) {
+                            *graphic_freq.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                }
+                RichPrimitive::FilledContours {
+                    contours, fill_rule, use_fill_palette, alpha_override, gradient, ..
+                } if gradient.is_none() && contours.len() == 1 => {
+                    let rgb_col = if *use_fill_palette {
+                        pen.map_or_else(|| lut.resolve_fill_resolved(style.color), |p| p.0)
+                    } else {
+                        pen.map_or_else(|| lut.resolve_resolved(style.color), |p| p.0)
+                    };
+                    let kr = match fill_rule { RichFillRule::EvenOdd => FillRule::EvenOdd, RichFillRule::Winding => FillRule::NonZero };
+                    let spec = curves_xobj::ShapeXObjSpec {
+                        is_fill: true, fill_rule: kr, closed: true, rgb_col, width_pt: 0.0, alpha_u8: alpha_override.unwrap_or(alpha_u8),
+                    };
+                    if let Some((key, _, _)) = curves_xobj::shape_xobject_key(&vp, &contours[0], &spec) {
+                        *graphic_freq.entry(key).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        graphic_freq
+    }
+
     fn new(
         init: PdfEmitterInit<'a>,
         surface: &'b mut Surface<'a>,
@@ -337,97 +452,15 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         plot: Option<&Plot>,
     ) -> Self {
         let PdfEmitterInit {
-            ir,
-            lut,
-            vp,
-            font,
-            font_metrics,
-            base_lw,
+            ir, lut, vp, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx, base_lw,
         } = init;
-        let pens=plot.map(|p|ir.styles.iter().map(|s|p.pen(s,vp.lineweights,lut.theme==ThemeMode::Bw)).collect::<Vec<_>>());
-        let clip_paths = ir
-            .clips
-            .iter()
-            .map(|reg| vp.build_clip_path(reg))
-            .collect();
-        let mut graphic_freq: HashMap<PdfGraphicKey, usize> = HashMap::new();
-        let cr = vp.clip_rect();
-        for prim in &ir.primitives {
-            let Some(style) = ir.styles.get(prim.style_id()) else {
-                continue;
-            };
-            let pen = pens.as_ref().map(|v| v[prim.style_id().0 as usize]);
-            let alpha_u8 = style.alpha;
-            match prim {
-                RichPrimitive::Circle {
-                    center,
-                    radius,
-                    width_mul,
-                    force_solid,
-                    ..
-                } => {
-                    let r_pt = radius.abs() * vp.scale;
-                    if r_pt >= 0.12 {
-                        let (rgb_col, w) = pen.unwrap_or_else(|| {
-                            (
-                                lut.resolve_resolved(style.color),
-                                (base_lw * lut.effective_lw_mul(style) * *width_mul).max(0.15),
-                            )
-                        });
-                        let (cx_f64, cy_f64) = vp.world_to_pt_f64(center[0], center[1]);
-                        let is_solid = *force_solid
-                            || resolve_linetype_dash_vector(&LinetypeScaleCtx {
-                                linetypes: &ir.linetypes,
-                                lt_lower: style.linetype_name.as_str(),
-                                world_lt_scale: style.world_lt_scale(),
-                                pt_per_world_unit: vp.scale,
-                                stroke_width_pt: w,
-                                path_len_pt: TAU * r_pt,
-                                paper_space_linetype_scaling: ir.paper_space_linetype_scaling,
-                                measurement_metric: ir.measurement_metric,
-                                fallback_scale: 0.68,
-                            })
-                            .is_none();
-                        if is_solid
-                            && cx_f64 - r_pt >= cr[0]
-                            && cx_f64 + r_pt <= cr[2]
-                            && cy_f64 - r_pt >= cr[1]
-                            && cy_f64 + r_pt <= cr[3]
-                        {
-                            let key = PdfGraphicKey::SolidCircle(
-                                (r_pt * 100.0).round().clamp(1.0, u32::MAX as f64) as u32,
-                                rgb_col,
-                                (w * 100.0).round().clamp(1.0, u16::MAX as f32) as u16,
-                                alpha_u8,
-                            );
-                            *graphic_freq.entry(key).or_insert(0) += 1;
-                        }
-                    }
-                }
-                RichPrimitive::PointMarker { .. } => {
-                    let rgb_col = pen.map_or_else(|| lut.resolve_resolved(style.color), |p| p.0);
-                    let key = PdfGraphicKey::PointCross(rgb_col, alpha_u8);
-                    *graphic_freq.entry(key).or_insert(0) += 1;
-                }
-                _ => {}
-            }
-        }
+        let pens = plot.map(|p| ir.styles.iter().map(|s| p.pen(s, vp.lineweights, lut.theme == ThemeMode::Bw)).collect::<Vec<_>>());
+        let clip_paths = ir.clips.iter().map(|reg| vp.build_clip_path(reg)).collect();
+        let graphic_freq = Self::count_graphic_freqs(ir, lut, vp, pens.as_deref(), base_lw);
         Self {
-            pens,
-            ir,
-            lut,
-            vp,
-            surface,
-            font,
-            font_metrics,
-            base_lw,
-            clip_paths,
-            graphic_freq,
-            graphic_cache: HashMap::new(),
-            drawn: 0,
-            text_drawn: 0,
-            layers,
-            current_ocg: None,
+            pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
+            pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
+            drawn: 0, text_drawn: 0, layers, current_ocg: None,
         }
     }
 
@@ -658,7 +691,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             width: if self.pens.is_some() {
                 width
             } else {
-                width.max(0.15)
+                width.max(0.35)
             },
             miter_limit: 4.0,
             line_cap: cap,
@@ -681,8 +714,62 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
-    fn estimate_line_width_pt(&self, s: &str, font_pt: f32) -> f32 {
-        (crate::rich_ir::text_layout::line_advance_em(self.font_metrics, s) * f64::from(font_pt)) as f32
+    fn record_callout_link(
+        &mut self,
+        placement: &TextPlacement<'_>,
+        cleaned: &str,
+        width_pt: f32,
+        font_pt: f32,
+    ) {
+        if self.sheet_targets.is_empty() || self.pending_links.len() >= geo_links::MAX_LINKS_PER_PAGE
+        {
+            return;
+        }
+        let total_rot = if self.vp.do_rot {
+            placement.rot_rad + self.vp.sin_a.atan2(self.vp.cos_a)
+        } else {
+            placement.rot_rad
+        };
+        if (total_rot.to_degrees() as f32).abs() > 0.5 || font_pt <= 0.0 || !font_pt.is_finite() {
+            return;
+        }
+        let Some((target_idx, tok_label)) =
+            geo_links::match_sheet_callout(cleaned, self.sheet_targets, self.current_page_idx)
+        else {
+            return;
+        };
+        let (x, y) = self
+            .vp
+            .world_to_pt_f64(placement.anchor_world[0], placement.anchor_world[1]);
+        let (x, y) = (x as f32, y as f32);
+        let wf = crate::rich_ir::text_layout::horizontal_scale(placement.width_factor);
+        let lx = x - width_pt * placement.align_x;
+        let ly = y + font_pt * 0.85 * placement.align_y;
+        let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.vp.width_pt, self.vp.height_pt)
+        else {
+            return;
+        };
+        if crate::rich_ir::text_layout::run_bounds(
+            (x, y),
+            width_pt * wf,
+            font_pt,
+            (placement.align_x, placement.align_y),
+            0.0,
+            font_pt * wf.max(1.0),
+        )
+        .and_then(|r| r.intersect(&page))
+        .is_none()
+        {
+            return;
+        }
+        if let Some(rect) = Rect::from_xywh(
+            lx.clamp(0.0, self.vp.width_pt - 1.0),
+            (ly - font_pt * 0.85).clamp(0.0, self.vp.height_pt - 1.0),
+            (width_pt * wf).max(4.0).min(self.vp.width_pt),
+            (font_pt * 1.05).max(4.0).min(self.vp.height_pt),
+        ) {
+            self.pending_links.push((rect, target_idx, tok_label));
+        }
     }
 
     fn draw_text_line(
@@ -701,9 +788,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             underlined,
             ..
         } = *placement;
-        let Some(ref font) = self.font else {
-            return;
-        };
         let expanded: String = crate::render::expand_single_line_tabs(text, 512)
             .into_iter()
             .collect();
@@ -711,8 +795,41 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         if cleaned.is_empty() {
             return;
         }
+        let chain = shx_text::PdfFontChain {
+            primary: self.font_metrics.zip(self.font.as_ref()),
+            fallbacks: self.fallback_fonts,
+        };
+        if let Some(shx_reg) = self.shx_reg {
+            let stroke_w_pt = if self.pens.is_some() {
+                (self.base_lw * 0.80).max(0.14)
+            } else {
+                (self.base_lw * 0.80).max(0.35)
+            };
+            let ctx = shx_text::ShxPdfCtx {
+                shx_reg,
+                chain: &chain,
+                vp: self.vp,
+                rgb_col,
+                stroke_w_pt,
+            };
+            if shx_text::try_emit_pdfshx2(self.surface, placement, cleaned, &ctx) {
+                let font_pt = (height_world.abs()
+                    * self.vp.scale
+                    * chain.em_per_cap_height()) as f32;
+                let w_pt = chain
+                    .line_width_pt(cleaned, font_pt)
+                    .max((height_world.abs() * self.vp.scale) as f32);
+                self.record_callout_link(placement, cleaned, w_pt, font_pt);
+                self.text_drawn += 1;
+                self.drawn += 1;
+                return;
+            }
+        }
+        if chain.primary.is_none() && chain.fallbacks.is_empty() {
+            return;
+        }
         let wf = crate::rich_ir::text_layout::horizontal_scale(width_factor);
-        let font_pt = (height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+        let font_pt = (height_world.abs() * self.vp.scale * chain.em_per_cap_height()) as f32;
         if font_pt <= 0.0 || !font_pt.is_finite() {
             return;
         }
@@ -726,7 +843,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let deg_y_down = -(total_rot.to_degrees() as f32);
         let needs_rot = deg_y_down.abs() > 0.5;
         let needs_scale = (wf - 1.0).abs() > f32::EPSILON;
-        let lw_est = self.estimate_line_width_pt(cleaned, font_pt);
+        let lw_est = chain.line_width_pt(cleaned, font_pt);
         let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.vp.width_pt, self.vp.height_pt) else {
             return;
         };
@@ -752,53 +869,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         }));
         let ly = y + font_pt * 0.85 * v_align;
         let lx = x - lw_est * h_align;
-        // Preserve multi-space SHX column padding in TTF PDFs by advancing across runs of >=2 spaces
-        if cleaned.contains("  ") {
-            let mut cur_x = lx;
-            let space_adv = font_pt * 0.56;
-            let mut idx = 0usize;
-            let bytes = cleaned.as_bytes();
-            while idx < bytes.len() {
-                let mut sp = 0usize;
-                while idx + sp < bytes.len() && bytes[idx + sp] == b' ' {
-                    sp += 1;
-                }
-                if sp >= 2 {
-                    cur_x += (sp as f32) * space_adv;
-                    idx += sp;
-                    continue;
-                }
-                let seg_start = idx;
-                while idx < bytes.len() {
-                    if bytes[idx] == b' ' && idx + 1 < bytes.len() && bytes[idx + 1] == b' ' {
-                        break;
-                    }
-                    let clen = cleaned[idx..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                    idx += clen;
-                }
-                let seg = &cleaned[seg_start..idx];
-                if !seg.is_empty() {
-                    self.surface.draw_text(
-                        Point::from_xy(cur_x, ly),
-                        font.clone(),
-                        font_pt,
-                        seg,
-                        false,
-                        TextDirection::Auto,
-                    );
-                    cur_x += self.estimate_line_width_pt(seg, font_pt);
-                }
-            }
-        } else {
-            self.surface.draw_text(
-                Point::from_xy(lx, ly),
-                font.clone(),
-                font_pt,
-                cleaned,
-                false,
-                TextDirection::Auto,
-            );
-        }
+        chain.draw_runs(self.surface, (lx, ly), font_pt, cleaned);
+        self.record_callout_link(placement, cleaned, lw_est, font_pt);
         if underlined && lw_est > 1.0 {
             let uy = ly + (font_pt * 0.14).max(0.8);
             let mut upb = PathBuilder::new();
@@ -961,6 +1033,20 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
+    fn try_emit_shape_xobj(&mut self, pts: &[[f64; 2]], spec: &curves_xobj::ShapeXObjSpec) -> bool {
+        let Some(ko) = curves_xobj::shape_xobject_key(&self.vp, pts, spec) else {
+            return false;
+        };
+        if self.graphic_freq.get(&ko.0).copied().unwrap_or(0) < curves_xobj::MIN_SHAPE_XOBJECT_REUSE {
+            return false;
+        }
+        if curves_xobj::emit_cached_shape(self.surface, &mut self.graphic_cache, ko, spec, self.pens.is_some()) {
+            self.drawn += 1;
+            return true;
+        }
+        false
+    }
+
     fn emit_all(&mut self) {
         let bg_rgb = match self.lut.theme {
             ThemeMode::Dark => (20, 24, 30),
@@ -976,7 +1062,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             let pen = self.pens.as_ref().map(|v| v[prim.style_id().0 as usize]);
             let rgb_col = pen.map_or_else(|| self.lut.resolve_resolved(style.color), |p| p.0);
             let base_lw = self.base_lw * self.lut.effective_lw_mul(style);
-            let stroke = |mul: f32| pen.map_or_else(|| (base_lw * mul).max(0.15), |p| p.1);
+            let stroke = |mul: f32| pen.map_or_else(|| (base_lw * mul).max(0.35), |p| p.1);
             let alpha_f = (style.alpha as f32) / 255.0;
             let clips_pushed = self.push_clip_chain(prim.clip_id());
 
@@ -988,6 +1074,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     constant_width_world,
                     force_solid,
                     explicit_dash_px,
+                    bezier_cubics,
                     ..
                 } => {
                     let w = if *constant_width_world > 1e-6 {
@@ -1010,14 +1097,20 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         let b = pts[0];
                         path_len_world += (b[0] - a[0]).hypot(b[1] - a[1]);
                     }
-                    let dash = self.resolve_dash(
-                        style,
-                        *force_solid,
-                        *explicit_dash_px,
-                        w,
-                        path_len_world * self.vp.scale,
-                    );
-                    self.emit_polyline(pts, *closed, rgb_col, w, alpha_f, dash);
+                    let dash = self.resolve_dash(style, *force_solid, *explicit_dash_px, w, path_len_world * self.vp.scale);
+                    if let Some(path) = bezier_cubics.as_deref().and_then(|c| curves_xobj::build_cubics_path(&self.vp, c)) {
+                        self.stroke_path(&path, rgb_col, w, alpha_f, dash);
+                    } else if !(dash.is_none()
+                        && explicit_dash_px.is_none()
+                        && *constant_width_world <= 1e-6
+                        && bezier_cubics.is_none()
+                        && self.try_emit_shape_xobj(pts, &curves_xobj::ShapeXObjSpec {
+                            is_fill: false, fill_rule: FillRule::NonZero, closed: *closed,
+                            rgb_col, width_pt: w, alpha_u8: style.alpha,
+                        }))
+                    {
+                        self.emit_polyline(pts, *closed, rgb_col, w, alpha_f, dash);
+                    }
                 }
                 RichPrimitive::Circle {
                     center,
@@ -1038,6 +1131,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             && cx_f64 + r_pt <= cr[2]
                             && cy_f64 - r_pt >= cr[1]
                             && cy_f64 + r_pt <= cr[3];
+                        let intersects_page = cx_f64 + r_pt >= cr[0]
+                            && cx_f64 - r_pt <= cr[2]
+                            && cy_f64 + r_pt >= cr[1]
+                            && cy_f64 - r_pt <= cr[3];
                         if fully_in_page {
                             self.emit_cached_solid_circle(
                                 cx_f64 as f32,
@@ -1047,14 +1144,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                                 w,
                                 alpha_f,
                             );
-                        } else {
-                            let steps = ((r_pt * TAU / 2.5).ceil() as usize).clamp(16, 72);
-                            let mut pts = Vec::with_capacity(steps);
-                            for s in 0..steps {
-                                let a = TAU * (s as f64) / (steps as f64);
-                                pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
+                        } else if intersects_page {
+                            if let Some(path) = Self::build_bezier_circle_path(cx_f64 as f32, cy_f64 as f32, r_pt as f32) {
+                                self.stroke_path(&path, rgb_col, w, alpha_f, dash);
                             }
-                            self.emit_polyline(&pts, true, rgb_col, w, alpha_f, dash);
                         }
                     }
                 }
@@ -1241,6 +1334,15 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         RichFillRule::EvenOdd => FillRule::EvenOdd,
                         RichFillRule::Winding => FillRule::NonZero,
                     };
+                    if gradient.is_none() && contours.len() == 1
+                        && self.try_emit_shape_xobj(&contours[0], &curves_xobj::ShapeXObjSpec {
+                            is_fill: true, fill_rule: kr, closed: true,
+                            rgb_col, width_pt: 0.0, alpha_u8: alpha_override.unwrap_or(style.alpha),
+                        })
+                    {
+                        self.pop_clips(clips_pushed);
+                        continue;
+                    }
                     let clip_rect = self.vp.clip_rect();
                     let mut pb = PathBuilder::new();
                     let mut any = false;
@@ -1453,43 +1555,43 @@ fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
     }
 }
 
+fn resolve_pdf_page_target(
+    ctx: &PdfPageRenderCtx<'_, '_>,
+) -> Result<((f64, f64, f64, f64), PdfViewport), crate::CadError> {
+    let target_bbox = if let Some((x0, y0, x1, y1)) = ctx.bbox_opt {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return Err(crate::CadError::InvalidBBox(
+                "InvalidBBox: bbox coordinates must be finite numbers".to_string(),
+            ));
+        }
+        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+    } else if let Some(sb) = ctx.prepared.smart_bbox {
+        sb
+    } else {
+        return Err(crate::CadError::EmptyDrawing(
+            "Empty drawing: no drawable bounding box".to_string(),
+        ));
+    };
+    let vp = if let Some(p) = ctx.plot {
+        p.viewport(ctx.doc, ctx.prepared)
+            .map_err(|e| crate::CadError::from_message(&e))?
+    } else {
+        PdfViewport::from_bbox(target_bbox, ctx.prepared.ucs_deg)
+    };
+    Ok((target_bbox, vp))
+}
+
 fn render_prepared_into_pdf_doc(
     pdf_doc: &mut Document,
     ctx: PdfPageRenderCtx<'_, '_>,
     layers: &mut Layers,
 ) -> Result<PdfPageInfo, String> {
+    let (target_bbox, vp) = resolve_pdf_page_target(&ctx).map_err(|e| e.message().to_string())?;
     let PdfPageRenderCtx {
-        doc,
-        parent_path,
-        prepared,
-        label,
-        theme,
-        ctb,
-        bbox_opt,
-        font,
-        font_scan,
-        coord_grid,
-        revcloud_boxes,
-        layer_filter,
-        plot,
-        shx_dir,
+        doc, parent_path, prepared, label, theme, ctb, font, font_scan, fallback_fonts,
+        coord_grid, revcloud_boxes, layer_filter, plot, shx_dir, lines_merge,
+        sheet_targets, current_page_idx, ..
     } = ctx;
-    let target_bbox = if let Some((x0, y0, x1, y1)) = bbox_opt {
-        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-            return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
-        }
-        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
-    } else if let Some(sb) = prepared.smart_bbox {
-        sb
-    } else {
-        return Err("Empty drawing: no drawable bounding box".to_string());
-    };
-
-    let vp = if let Some(p) = plot {
-        p.viewport(doc, prepared)?
-    } else {
-        PdfViewport::from_bbox(target_bbox, prepared.ucs_deg)
-    };
     let margin = 8.0 / vp.scale.max(1e-9);
     let opts = RichBuildOptions {
         px_per_unit: vp.scale,
@@ -1561,13 +1663,14 @@ fn render_prepared_into_pdf_doc(
     }
 
     let lut = PaletteLut::new_with_ctb(theme, ctb);
+    // ISO 128-20 default pen: 0.25 mm = 0.70 pt (0.18 mm = 0.50 pt for very dense >60k sheets).
     let base_lw = if prepared.visible_entities > 60_000 {
-        0.26
+        0.50
     } else {
-        0.36
+        0.70
     };
 
-    let (drawn, text_drawn) = {
+    let (drawn, text_drawn, pending_links) = {
         let mut emitter = PdfEmitter::new(
             PdfEmitterInit {
                 ir: &ir,
@@ -1575,13 +1678,24 @@ fn render_prepared_into_pdf_doc(
                 vp,
                 font,
                 font_metrics: font_scan.map(|(f, _)| f),
+                fallback_fonts,
+                shx_reg: Some(shx_reg.as_ref()),
+                sheet_targets,
+                current_page_idx,
                 base_lw,
             },
             &mut surface,
             layers,
             plot,
         );
+        let use_darken = lines_merge && theme != ThemeMode::Dark;
+        if use_darken {
+            emitter.surface.push_blend_mode(krilla::blend::BlendMode::Darken);
+        }
         emitter.emit_all();
+        if use_darken {
+            emitter.surface.pop();
+        }
 
         for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
             let (px0, py0) = emitter.vp.world_to_pt(rx0, ry0);
@@ -1610,12 +1724,14 @@ fn render_prepared_into_pdf_doc(
             emitter.draw_coord_grid(target_bbox, 4);
         }
 
-        (emitter.drawn, emitter.text_drawn)
+        (emitter.drawn, emitter.text_drawn, emitter.pending_links)
     };
 
     surface.finish();
+    geo_links::attach_page_links(&mut page, pending_links);
     page.finish();
     let vp_mm_per_pt = compute_page_vp_mm_per_pt(doc, &prepared.raw_layout, vp.scale);
+    let geo_measure = geo_links::compute_page_geo_measure(doc, Some(parent_path), &prepared.raw_layout, &vp);
 
     Ok(PdfPageInfo {
         physical_plot: plot.is_some(),
@@ -1636,6 +1752,7 @@ fn render_prepared_into_pdf_doc(
         cycle_refs_count: ir.cycle_refs_count,
         depth_truncated_count: ir.depth_truncated_count,
         vp_mm_per_pt,
+        geo_measure,
     })
 }
 
@@ -1796,6 +1913,7 @@ pub fn export_pdf_impl(
         physical: false,
         stb_layers: None,
         shx_dir: None,
+        lines_merge: false,
     })
 }
 
@@ -1828,6 +1946,7 @@ pub fn export_pdf_options(
         physical,
         stb_layers,
         shx_dir: None,
+        lines_merge: false,
     })
 }
 
@@ -1847,6 +1966,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
         physical,
         stb_layers,
         shx_dir,
+        lines_merge,
     } = *pdf_opts;
     crate::error_classify::validate_theme(theme_str)?;
     if physical
@@ -1899,6 +2019,11 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
+    let fallback_fonts: Vec<(Arc<LazyFont>, KrillaFont)> =
+        crate::render::load_fallback_fonts(font_source.as_deref())
+            .into_iter()
+            .filter_map(|lf| lf.pdf_font().map(|kf| (lf, kf)))
+            .collect();
     let mut pdf_doc = new_pdf_document(path);
     let mut pages = Vec::new();
     let mut skipped_layouts = Vec::new();
@@ -1911,6 +2036,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
             hide_unplottable(&mut layer_states)
         }
         let all_layouts = collect_layouts(&doc);
+        let mut candidates: Vec<(String, PreparedLayout<'_>)> = Vec::new();
         for (raw_name, br_h) in all_layouts {
             if physical && raw_name.eq_ignore_ascii_case("model") {
                 continue;
@@ -1946,23 +2072,32 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                 skipped_layouts.push(decoded);
                 continue;
             }
+            candidates.push((decoded, prepared));
+        }
+        let labels: Vec<String> = candidates.iter().map(|(l, _)| l.clone()).collect();
+        let sheet_targets = geo_links::build_sheet_targets(&labels);
+        for (page_idx, (decoded, prepared)) in candidates.iter().enumerate() {
             let info = render_prepared_into_pdf_doc(
                 &mut pdf_doc,
                 PdfPageRenderCtx {
                     doc: &doc,
                     parent_path: path,
-                    prepared: &prepared,
-                    label: &decoded,
+                    prepared,
+                    label: decoded,
                     theme,
                     ctb: ctb.as_ref(),
                     bbox_opt: None,
                     font: font.clone(),
                     font_scan,
+                    fallback_fonts: &fallback_fonts,
                     coord_grid,
                     revcloud_boxes: &[],
                     layer_filter: layer_filter.as_ref(),
                     plot: plot.as_ref(),
                     shx_dir,
+                    lines_merge,
+                    sheet_targets: &sheet_targets,
+                    current_page_idx: page_idx,
                 },
                 &mut pdf_layers,
             )
@@ -1979,6 +2114,7 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
             hide_unplottable(&mut prepared.layer_states)
         }
         let label = prepared.decoded_layout.clone();
+        let empty_targets = HashMap::new();
         let info = render_prepared_into_pdf_doc(
             &mut pdf_doc,
             PdfPageRenderCtx {
@@ -1991,11 +2127,15 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                 bbox_opt,
                 font,
                 font_scan,
+                fallback_fonts: &fallback_fonts,
                 coord_grid,
                 revcloud_boxes: &[],
                 layer_filter: layer_filter.as_ref(),
                 plot: plot.as_ref(),
                 shx_dir,
+                lines_merge,
+                sheet_targets: &empty_targets,
+                current_page_idx: 0,
             },
             &mut pdf_layers,
         )?;
@@ -2068,8 +2208,15 @@ pub fn export_pdf_frames(
     let mut pdf_doc = new_pdf_document(path);
     let mut pages = Vec::with_capacity(frames.len());
     let mut pdf_layers = Layers::new(false);
+    let fallback_fonts: Vec<(Arc<LazyFont>, KrillaFont)> =
+        crate::render::load_fallback_fonts(font_source.as_deref())
+            .into_iter()
+            .filter_map(|lf| lf.pdf_font().map(|kf| (lf, kf)))
+            .collect();
+    let frame_labels: Vec<String> = frames.iter().map(|(l, _)| l.clone()).collect();
+    let sheet_targets = geo_links::build_sheet_targets(&frame_labels);
 
-    for (label, bbox) in frames {
+    for (page_idx, (label, bbox)) in frames.iter().enumerate() {
         let info = render_prepared_into_pdf_doc(
             &mut pdf_doc,
             PdfPageRenderCtx {
@@ -2082,11 +2229,15 @@ pub fn export_pdf_frames(
                 bbox_opt: Some(*bbox),
                 font: font.clone(),
                 font_scan,
+                fallback_fonts: &fallback_fonts,
                 coord_grid: false,
                 revcloud_boxes: &[],
                 layer_filter: None,
                 plot: None,
                 shx_dir: None,
+                lines_merge: false,
+                sheet_targets: &sheet_targets,
+                current_page_idx: page_idx,
             },
             &mut pdf_layers,
         )?;
@@ -2127,6 +2278,12 @@ pub fn export_diff_redline_pdf(
         .map(|(f, s)| (f.as_ref(), s.as_str()));
     let mut pdf_doc = new_pdf_document(path);
     let mut pdf_layers = Layers::new(false);
+    let fallback_fonts: Vec<(Arc<LazyFont>, KrillaFont)> =
+        crate::render::load_fallback_fonts(font_source.as_deref())
+            .into_iter()
+            .filter_map(|lf| lf.pdf_font().map(|kf| (lf, kf)))
+            .collect();
+    let empty_targets = HashMap::new();
     let info = render_prepared_into_pdf_doc(
         &mut pdf_doc,
         PdfPageRenderCtx {
@@ -2139,11 +2296,15 @@ pub fn export_diff_redline_pdf(
             bbox_opt: None,
             font,
             font_scan,
+            fallback_fonts: &fallback_fonts,
             coord_grid: false,
             revcloud_boxes,
             layer_filter: None,
             plot: None,
             shx_dir: None,
+            lines_merge: false,
+            sheet_targets: &empty_targets,
+            current_page_idx: 0,
         },
         &mut pdf_layers,
     )?;
@@ -2234,6 +2395,7 @@ mod tests {
             physical: false,
             stb_layers: None,
             shx_dir: None,
+            lines_merge: false,
         })
         .unwrap();
         assert!(res.ok && res.total_pages == 1);
@@ -2601,5 +2763,264 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sota_dwg_to_pdf_pdfshx2_cubics_plot_xobj_links_geo() {
+        use acadrust::entities::{Arc, Ellipse, LwPolyline, LwVertex, Text};
+        use acadrust::objects::{GeoData, Layout, ObjectType};
+        use acadrust::tables::{BlockRecord, TextStyle};
+        use acadrust::types::{Vector2, Vector3};
+
+        let dir = tempfile::tempdir().unwrap();
+        // 1. PDFSHX=2 + kurbo cubic Béziers + repeated shape Form XObject + Lines Merge (/BM /Darken)
+        let dxf1 = dir.path().join("sota_main.dxf");
+        let pdf1 = dir.path().join("sota_main.pdf");
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // Millimeters for /VP roundtrip height check
+        fs::write(dir.path().join("simplex.shx"), acadrust::render::acadrust_shx()).unwrap();
+        let mut ts = TextStyle::new("SHX_S");
+        ts.font_file = "simplex.shx".to_string();
+        let _ = doc.text_styles.add(ts);
+        let mut txt = Text::with_value("VALVE-1234", Vector3::new(10.0, 20.0, 0.0));
+        txt.height = 5.0;
+        txt.style = "SHX_S".to_string();
+        doc.add_entity(EntityType::Text(txt)).unwrap();
+        let mut multi_sp = Text::with_value("01   /   FLOOR PLAN", Vector3::new(10.0, 35.0, 0.0));
+        multi_sp.height = 5.0;
+        doc.add_entity(EntityType::Text(multi_sp)).unwrap();
+        let mut arc = Arc::default();
+        arc.center = Vector3::new(50.0, 50.0, 0.0);
+        arc.radius = 20.0;
+        arc.start_angle = 0.0;
+        arc.end_angle = std::f64::consts::FRAC_PI_2;
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+        let mut el = Ellipse::default();
+        el.center = Vector3::new(90.0, 50.0, 0.0);
+        el.major_axis = Vector3::new(18.0, 0.0, 0.0);
+        el.minor_axis_ratio = 0.5;
+        el.start_parameter = 0.0;
+        el.end_parameter = std::f64::consts::TAU;
+        doc.add_entity(EntityType::Ellipse(el)).unwrap();
+        for i in 0..6 {
+            let ox = (i as f64) * 15.0;
+            let mut lp = LwPolyline::new();
+            lp.is_closed = true;
+            lp.vertices = vec![
+                LwVertex::new(Vector2::new(ox, 90.0)),
+                LwVertex::new(Vector2::new(ox + 6.0, 90.0)),
+                LwVertex::new(Vector2::new(ox + 3.0, 96.0)),
+            ];
+            doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+        }
+        // Explicit GeoData (CGCS2000 / EPSG:4547 CM 114E) for ISO 32000-2 /Subtype /GEO
+        let mut gd = GeoData::default();
+        gd.handle = doc.allocate_handle();
+        gd.version = 2;
+        gd.coordinate_type = 2;
+        gd.coordinate_system_definition = "PROJCS[\"CGCS2000 / 3-degree Gauss-Kruger CM 114E\",GEOGCS[\"China Geodetic Coordinate System 2000\",DATUM[\"China_2000\",SPHEROID[\"CGCS2000\",6378137,298.257222101]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"latitude_of_origin\",0],PARAMETER[\"central_meridian\",114],PARAMETER[\"scale_factor\",1],PARAMETER[\"false_easting\",500000],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1],AUTHORITY[\"EPSG\",\"4547\"]]".to_string();
+        gd.coordinate_system_wkt = gd.coordinate_system_definition.clone();
+        gd.reference_point = Vector3::new(500_000.0, 3_000_000.0, 0.0);
+        gd.design_point = Vector3::new(0.0, 0.0, 0.0);
+        gd.horizontal_unit_scale = 1.0;
+        gd.north_direction = Vector2::new(0.0, 1.0);
+        doc.objects.insert(gd.handle, ObjectType::GeoData(Box::new(gd)));
+        DxfWriter::new(&doc).write_to_file(&dxf1).unwrap();
+
+        let res1 = export_pdf(&PdfExportOpts {
+            path: dxf1.to_str().unwrap(),
+            out_path: pdf1.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            theme: "light",
+            bbox_opt: None,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            layers: None,
+            physical: false,
+            stb_layers: None,
+            shx_dir: None,
+            lines_merge: true,
+        })
+        .unwrap();
+        assert!(res1.ok && res1.total_pages == 1);
+        let b1 = fs::read(&pdf1).unwrap();
+        let parsed = lopdf::Document::load_mem(&b1).unwrap();
+        let ops = parsed.get_and_decode_page_content(parsed.get_pages()[&1]).unwrap();
+        let cubic_cnt = ops.operations.iter().filter(|op| op.operator == "c").count();
+        assert!(cubic_cnt >= 5, "expected smooth cubic Bezier 'c' ops for Arc/Ellipse, got {cubic_cnt}");
+        assert!(find_subslice(&b1, b"/Subtype/Form").is_some() || find_subslice(&b1, b"/Subtype /Form").is_some(), "expected Form XObject for 6 identical triangles");
+        assert!(find_subslice(&b1, b"/Darken").is_some(), "expected BlendMode::Darken for lines_merge");
+        assert!(find_subslice(&b1, b"/Subtype/GEO").is_some() || find_subslice(&b1, b"/Subtype /GEO").is_some(), "expected ISO 32000-2 /Subtype /GEO");
+        assert!(find_subslice(&b1, b"/GPTS").is_some(), "expected /GPTS coordinates");
+        assert!(find_subslice(&b1, b"/Annot").is_none(), "PDFSHX=2 must NOT emit comment popup annotations");
+        let mut in_3tr = false;
+        let mut saw_3tr = false;
+        let mut saw_3tr_text = false;
+        for op in &ops.operations {
+            match op.operator.as_str() {
+                "Tr" => match op.operands.first().and_then(|o| o.as_i64().ok()) {
+                    Some(3) => {
+                        in_3tr = true;
+                        saw_3tr = true;
+                    }
+                    Some(0) => in_3tr = false,
+                    _ => {}
+                },
+                "Tj" | "TJ" if in_3tr => saw_3tr_text = true,
+                _ => {}
+            }
+        }
+        assert!(saw_3tr && saw_3tr_text, "PDFSHX=2 must keep '3 Tr' active across text drawing ops (not clobbered by '0 Tr')");
+        let re_pdf = crate::pdf_ingest::load_single_pdf_page_for_export(
+            &pdf1,
+            1,
+            crate::pdf_ingest::PdfScaleMode::Auto,
+            crate::pdf_curves::PdfCurveMode::Native,
+        )
+        .unwrap();
+        let valve_texts: Vec<&Text> = re_pdf
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) if t.value.contains("VALVE") => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(valve_texts.len(), 1, "expected PDFSHX=2 'VALVE-1234' as 1 TEXT, got {valve_texts:?}");
+        let valve_leftover_strokes = re_pdf
+            .doc
+            .entities()
+            .filter(|e| match e {
+                EntityType::Line(l) => {
+                    l.start.x >= 8.0 && l.start.x <= 60.0 && l.start.y >= 18.0 && l.start.y <= 28.0
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(valve_leftover_strokes, 0, "3 Tr overlay must strip 100% of SHX strokes under 'VALVE-1234'");
+        let floor_texts: Vec<&Text> = re_pdf
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) if t.value.contains("FLOOR") || t.value.contains("01") => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(floor_texts.len(), 1, "expected multi-space title as 1 TEXT entity, got {floor_texts:?}");
+        let h_err = (floor_texts[0].height - 5.0).abs() / 5.0;
+        assert!(h_err < 0.005, "expected <0.5% text height drift, got {:.4}% (h={})", h_err * 100.0, floor_texts[0].height);
+        let dejavu = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+        if Path::new(dejavu).is_file() {
+            let pdf_dv = dir.path().join("sota_dejavu.pdf");
+            export_pdf(&PdfExportOpts {
+                path: dxf1.to_str().unwrap(),
+                out_path: pdf_dv.to_str().unwrap(),
+                layout: "Model",
+                auto_rotate: false,
+                theme: "light",
+                bbox_opt: None,
+                font_path: Some(dejavu),
+                ctb_path: None,
+                coord_grid: false,
+                layers: None,
+                physical: false,
+                stb_layers: None,
+                shx_dir: None,
+                lines_merge: true,
+            })
+            .unwrap();
+            let re_dv = crate::pdf_ingest::load_single_pdf_page_for_export(
+                &pdf_dv,
+                1,
+                crate::pdf_ingest::PdfScaleMode::Auto,
+                crate::pdf_curves::PdfCurveMode::Native,
+            )
+            .unwrap();
+            let dv_floor = re_dv
+                .doc
+                .entities()
+                .find_map(|e| match e {
+                    EntityType::Text(t) if t.value.contains("FLOOR") => Some(t),
+                    _ => None,
+                })
+                .expect("expected FLOOR text in DejaVuSans roundtrip");
+            let dv_err = (dv_floor.height - 5.0).abs() / 5.0;
+            assert!(dv_err < 0.005, "expected <0.5% DejaVuSans OS/2 v1 height drift, got {:.4}% (h={})", dv_err * 100.0, dv_floor.height);
+        }
+
+        // 2. Rotated (90 deg), margined, centered Layout plot
+        let mut pdoc = CadDocument::new();
+        let mut br = BlockRecord::new("*Paper_Space_Rot");
+        br.handle = pdoc.allocate_handle();
+        let br_h = br.handle;
+        let _ = pdoc.block_records.add(br);
+        let mut ly = Layout::new("A4_ROT");
+        ly.handle = pdoc.allocate_handle();
+        ly.block_record = br_h;
+        ly.paper_width = 210.0;
+        ly.paper_height = 297.0;
+        ly.plot_paper_units = 1;
+        ly.plot_rotation = 1;
+        ly.plot_margin_left = 10.0;
+        ly.plot_margin_right = 10.0;
+        ly.plot_margin_top = 10.0;
+        ly.plot_margin_bottom = 10.0;
+        ly.plot_flags.plot_centered = true;
+        ly.plot_type = 1;
+        pdoc.objects.insert(ly.handle, ObjectType::Layout(Box::new(ly)));
+        let pline = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+        let pl_h = pdoc.add_entity(EntityType::Line(pline)).unwrap();
+        if let Some(ms) = pdoc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|&eh| eh != pl_h);
+        }
+        if let Some(ps) = pdoc.block_records.iter_mut().find(|b| b.handle == br_h) {
+            ps.entity_handles.push(pl_h);
+        }
+        pdoc.get_entity_mut(pl_h).unwrap().common_mut().owner_handle = br_h;
+        let dxf2 = dir.path().join("rot_plot.dxf");
+        let pdf2 = dir.path().join("rot_plot.pdf");
+        DxfWriter::new(&pdoc).write_to_file(&dxf2).unwrap();
+        let res2 = export_pdf(&PdfExportOpts {
+            path: dxf2.to_str().unwrap(),
+            out_path: pdf2.to_str().unwrap(),
+            layout: "A4_ROT",
+            auto_rotate: false,
+            theme: "light",
+            bbox_opt: None,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            layers: None,
+            physical: true,
+            stb_layers: None,
+            shx_dir: None,
+            lines_merge: false,
+        })
+        .unwrap();
+        let w_mm = (res2.pages[0].width_pt as f64) * 25.4 / 72.0;
+        let h_mm = (res2.pages[0].height_pt as f64) * 25.4 / 72.0;
+        assert!((w_mm - 297.0).abs() < 0.5 && (h_mm - 210.0).abs() < 0.5, "expected 90-deg rotated 297x210mm, got {w_mm}x{h_mm}");
+
+        // 3. Multi-page sheet callout hyperlink (`2/A-103` -> page A-103)
+        let mut ldoc = CadDocument::new();
+        for i in 0..2 {
+            let l = Line::from_coords((i as f64) * 100.0, 0.0, 0.0, (i as f64) * 100.0 + 50.0, 50.0, 0.0);
+            ldoc.add_entity(EntityType::Line(l)).unwrap();
+        }
+        let callout = Text::with_value("DETAIL 2/A-103", Vector3::new(10.0, 10.0, 0.0));
+        ldoc.add_entity(EntityType::Text(callout)).unwrap();
+        let dxf3 = dir.path().join("links.dxf");
+        let pdf3 = dir.path().join("links.pdf");
+        DxfWriter::new(&ldoc).write_to_file(&dxf3).unwrap();
+        let frames = vec![
+            ("A-101".to_string(), (0.0, 0.0, 60.0, 60.0)),
+            ("A-103".to_string(), (100.0, 0.0, 160.0, 60.0)),
+        ];
+        let res3 = export_pdf_frames(dxf3.to_str().unwrap(), pdf3.to_str().unwrap(), "Model", false, "light", &frames, None, None).unwrap();
+        assert_eq!(res3.total_pages, 2);
+        let b3 = fs::read(&pdf3).unwrap();
+        assert!(find_subslice(&b3, b"/Subtype/Link").is_some() || find_subslice(&b3, b"/Subtype /Link").is_some(), "expected cross-sheet /Subtype /Link annotation");
     }
 }
