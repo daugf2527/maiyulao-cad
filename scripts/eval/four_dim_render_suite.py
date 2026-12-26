@@ -243,7 +243,9 @@ def _eval_corpus_and_bricscad_real_truth(
     work: Path,
     tally: Tally,
 ) -> dict[str, Any]:
-    """2.2 Real corpus layout/multi-engine audit + direct 8x8 comparison against BricsCAD on REAL drawings."""
+    """2.2 Real corpus layout/multi-engine/SHX audit + direct 8x8 comparison against BricsCAD (Model + PaperSpace Layouts)."""
+    shx_missing_drawings = 0
+    glyph_missing_drawings = 0
     for idx, item in enumerate(items):
         if item.ext not in {".dwg", ".dxf"}:
             continue
@@ -255,32 +257,50 @@ def _eval_corpus_and_bricscad_real_truth(
             continue
         ins = ins_raw.get("inspect") or ins_raw
         vis = int(ins.get("visible_entities") or 0)
+        active_layout = str(ins.get("active_layout") or "Model")
         png_p, lbl_p, pdf_p = sub / "v.png", sub / "lbl.json", sub / "v.pdf"
         if vis == 0:
-            rc_e, _, err_e = runner(["render", str(item.path), "-o", str(png_p), "--json"])
-            tally.record("strict_pass" if (rc_e != 0 and "EMPTY_DRAWING" in err_e) else "fail", f"render_corpus::{item.rel_id}", mode="empty_drawing")
+            rc_e1, _, err_e1 = runner(["render", str(item.path), "-o", str(png_p), "--json"])
+            rc_e2, _, err_e2 = runner(["render", str(item.path), "-o", str(pdf_p), "--json"])
+            empty_ok = rc_e1 != 0 and "EMPTY_DRAWING" in err_e1 and rc_e2 != 0 and "EMPTY_DRAWING" in err_e2
+            tally.record("strict_pass" if empty_ok else "fail", f"render_corpus::{item.rel_id}", mode="empty_drawing_2of2")
             continue
 
-        rc_p, png_m, err_p = runner(["render", "--allow-external-xrefs", str(item.path), "-o", str(png_p), "--labels-json", str(lbl_p), "--max-px", "1200", "--json"])
-        rc_d, pdf_m, err_d = runner(["render", "--allow-external-xrefs", str(item.path), "-o", str(pdf_p), "--json"])
+        rc_p, png_m, err_p = runner(["render", "--allow-external-xrefs", str(item.path), "--layout", active_layout, "-o", str(png_p), "--labels-json", str(lbl_p), "--max-px", "1200", "--json"])
+        rc_d, pdf_m, err_d = runner(["render", "--allow-external-xrefs", str(item.path), "--layout", active_layout, "-o", str(pdf_p), "--json"])
         if rc_p != 0 or rc_d != 0 or not png_p.is_file() or not pdf_p.is_file():
             tally.record("fail", f"render_corpus::{item.rel_id}", error=err_p or err_d)
             continue
-        bb_ok = _bbox_close(_norm_bbox(ins.get("bbox")), _norm_bbox(png_m.get("bbox")), 0.05) and _bbox_close(_norm_bbox(ins.get("bbox")), _norm_bbox(pdf_m.get("bbox")), 0.05)
+        deg_reasons = [str(r) for r in (png_m.get("degraded_reasons") or []) + (pdf_m.get("degraded_reasons") or [])]
+        has_missing_shx = bool(png_m.get("missing_shx_fonts")) or any("missing_shx" in r for r in deg_reasons)
+        has_missing_glyphs = bool(png_m.get("missing_glyphs") or pdf_m.get("missing_glyphs")) or any("missing_font_glyphs" in r for r in deg_reasons)
+        if has_missing_shx:
+            shx_missing_drawings += 1
+        if has_missing_glyphs:
+            glyph_missing_drawings += 1
+
+        bb_ok = _bbox_close(_norm_bbox(ins.get("bbox")), _norm_bbox(png_m.get("bbox")), 1e-5) and _bbox_close(_norm_bbox(ins.get("bbox")), _norm_bbox(pdf_m.get("bbox")), 1e-5)
         va = visual_audit.audit_labels_data(json.loads(lbl_p.read_text(encoding="utf-8"))) if lbl_p.is_file() else {}
         multi = rasterize_pdf_multi_engine(pdf_p, sub / "eng", dpi=115)
         if bb_ok and multi["ok"]:
-            tally.record("strict_pass", f"render_corpus::{item.rel_id}", min_engine_f1=multi["min_pairwise_f1"], dup_labels=va.get("duplicate_text_same_anchor", 0))
+            tally.record("strict_pass", f"render_corpus::{item.rel_id}", layout=active_layout, min_engine_f1=multi["min_pairwise_f1"], dup_labels=va.get("duplicate_text_same_anchor", 0), missing_shx=has_missing_shx, missing_glyphs=has_missing_glyphs)
         else:
             tally.record("diff", f"render_corpus::{item.rel_id}", bbox_ok=bb_ok, multi_pdf_ok=multi["ok"], min_f1=multi["min_pairwise_f1"])
 
-    # Direct comparison against BricsCAD _.EXPORTPDF on REAL engineering drawings (not a 4-line toy!)
+    tally.record(
+        "strict_pass" if (shx_missing_drawings == 0 and glyph_missing_drawings == 0) else "diff",
+        "render::corpus_zero_missing_shx_and_glyphs",
+        shx_missing_drawings=shx_missing_drawings,
+        glyph_missing_drawings=glyph_missing_drawings,
+    )
+
+    # Direct comparison against BricsCAD _.EXPORTPDF on REAL engineering drawings (BOTH Model AND PaperSpace Layout sheets!)
     if bricscad_runner is None or not shutil.which("pdftoppm"):
-        return {"skipped": True}
+        return {"skipped": True, "shx_missing_drawings": shx_missing_drawings, "glyph_missing_drawings": glyph_missing_drawings}
     real_candidates = [
         it for it in items
-        if it.ext == ".dwg" and it.tier in {"tier1_core", "tier2_compat"} and 15_000 <= it.size_bytes <= 3_000_000
-    ][:3]
+        if it.ext == ".dwg" and it.tier in {"tier1_core", "tier2_compat"} and 12_000 <= it.size_bytes <= 3_000_000
+    ][:5]
     bc_rows: list[dict[str, Any]] = []
     for idx, it in enumerate(real_candidates):
         b_dir = work / f"bc_real_{idx}"
@@ -289,14 +309,18 @@ def _eval_corpus_and_bricscad_real_truth(
         bc_pdf = b_dir / "bc.pdf"
         our_png = b_dir / "ours.png"
         shutil.copy2(it.path, in_dwg)
-        rc_our, _, _ = runner(["render", "--allow-external-xrefs", str(in_dwg), "--layout", "Model", "--theme", "bw", "--max-px", "1400", "-o", str(our_png), "--json"])
+        _, ins_it, _ = runner(["inspect", "--allow-external-xrefs", str(in_dwg), "--json"])
+        act_ly = str(((ins_it.get("inspect") or ins_it).get("active_layout")) or "Model")
+        is_paper = act_ly != "Model"
+        rc_our, _, _ = runner(["render", "--allow-external-xrefs", str(in_dwg), "--layout", act_ly, "--theme", "bw", "--max-px", "1400", "-o", str(our_png), "--json"])
         bricscad_runner(
             [
                 '(setvar "PROXYNOTICE" 0)',
                 '(setvar "FILEDIA" 0)',
                 '(setvar "SDI" 1)',
                 f'(command "_.OPEN" "{str(in_dwg).replace(chr(92), "/")}")',
-                '(setvar "TILEMODE" 1)',
+                f'(setvar "TILEMODE" {"0" if is_paper else "1"})',
+                *( [f'(setvar "CTAB" "{act_ly}")'] if is_paper else [] ),
                 '(setvar "PDFZOOMTOEXTENTSMODE" 1)',
                 '(command "_.ZOOM" "_E")',
                 f'(command "_.EXPORTPDF" "{str(bc_pdf).replace(chr(92), "/")}")',
@@ -305,7 +329,7 @@ def _eval_corpus_and_bricscad_real_truth(
             b_dir,
         )
         if rc_our != 0 or not our_png.is_file() or not bc_pdf.is_file():
-            tally.record("diff", f"bricscad_visual_truth::{it.rel_id}", reason="missing render or BricsCAD PDF")
+            tally.record("diff", f"bricscad_visual_truth::{it.rel_id}", layout=act_ly, reason="missing render or BricsCAD PDF")
             continue
         subprocess.run(["pdftoppm", "-png", "-r", "150", "-f", "1", "-l", "1", str(bc_pdf), str(b_dir / "bc_pg")], check=False, capture_output=True)
         pages = sorted(b_dir.glob("bc_pg-*.png"))
@@ -313,11 +337,10 @@ def _eval_corpus_and_bricscad_real_truth(
             tally.record("fail", f"bricscad_visual_truth::{it.rel_id}", reason="pdftoppm failed on BricsCAD PDF")
             continue
         sim = line_art_similarity(our_png, pages[0], tol_px=4.5, crop_to_ink=True)
-        bc_rows.append({"id": it.rel_id, **sim})
-        # Strict spatial grid & line-art parity on real engineering drawing:
+        bc_rows.append({"id": it.rel_id, "layout": act_ly, **sim})
         parity_ok = sim["grid_8x8_jaccard"] >= 0.72 and sim["f1_tol"] >= 0.70 and sim["vanished_ink_cells"] <= 3
-        tally.record("strict_pass" if parity_ok else "diff", f"bricscad_visual_truth::{it.rel_id}", metrics=sim)
-    return {"skipped": False, "compared": len(bc_rows), "rows": bc_rows}
+        tally.record("strict_pass" if parity_ok else "diff", f"bricscad_visual_truth::{it.rel_id}", layout=act_ly, metrics=sim)
+    return {"skipped": False, "compared": len(bc_rows), "rows": bc_rows, "shx_missing_drawings": shx_missing_drawings, "glyph_missing_drawings": glyph_missing_drawings}
 
 
 def run_render_suite(

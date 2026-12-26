@@ -27,9 +27,12 @@ Dimension 4 (`pdf-dwg`) covers:
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
 import shutil
+import subprocess
 import time
 from collections import Counter
 from pathlib import Path
@@ -207,6 +210,127 @@ def _eval_takeoff_historical_regressions(runner: Any, work: Path, tally: Tally) 
     tally.record("strict_pass" if bbox_iso_ok else "fail", "takeoff::local_bbox_outer_border_containment_325")
 
 
+def _eval_52check_controls_3areas_and_budget(
+    bin_path: str,
+    runner: Any,
+    repo_root: Path,
+    work: Path,
+    tally: Tally,
+) -> dict[str, Any]:
+    """52-check matrix: 7 hand-calculated closed-form controls + apartment 3-area disambiguation + loop_budget_exceeded."""
+    c_dir = work / "controls_52"
+    c_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Seven closed-form hand-calculated geometry controls
+    specs = [
+        ("open", "base", [], 5.0, 0.0, 0),
+        ("circle", "base", [], 2.0 * math.pi, math.pi, 1),
+        ("hole", "base", [], 46.0, 74.0, 2),
+        ("hole", "scaled_2_5x", ["--scale", "2.5"], 115.0, 462.5, 2),
+        ("hole", "roi_hole", ["--bbox=900,900,3100,4100"], 10.0, 6.0, 1),
+        ("overlap", "base", [], 72.0, 120.0, 2),
+        ("island", "base", [], 50.0, 75.0, 3),
+    ]
+    built_dxfs: dict[str, Path] = {}
+    for scenario in ("open", "circle", "hole", "overlap", "island"):
+        doc = ezdxf.new("R2013")
+        doc.units = 4
+        msp = doc.modelspace()
+
+        def _rect(x: float, y: float, w: float, h: float, _m: Any = msp) -> None:
+            _m.add_lwpolyline([(x, y), (x + w, y), (x + w, y + h), (x, y + h)], close=True)
+
+        if scenario == "open":
+            msp.add_line((0, 0), (3000, 4000))
+        elif scenario == "circle":
+            msp.add_circle((0, 0), 1000)
+        else:
+            _rect(0, 0, 10000, 8000)
+            if scenario == "overlap":
+                _rect(5000, 0, 10000, 8000)
+            else:
+                _rect(1000, 1000, 2000, 3000)
+            if scenario == "island":
+                _rect(1500, 1500, 1000, 1000)
+        p = c_dir / f"{scenario}.dxf"
+        doc.saveas(p)
+        built_dxfs[scenario] = p
+
+    controls_ok = 0
+    for scenario, tag, opts, exp_len_m, exp_area_m2, exp_loops in specs:
+        src = built_dxfs[scenario]
+        rc_s, ms, _ = runner(["measure", str(src), "--unit", "mm", *opts, "--json"])
+        rc_l, ml, _ = runner(["measure", str(src), "--unit", "mm", "--loops", "--no-vertices", *opts, "--json"])
+        mps = float(ms.get("meters_per_scaled_unit") or 0.001)
+        got_len_m = float(ms.get("total_linear_length") or 0.0) * mps
+        got_area_m2 = float(ms.get("total_net_area_m2") or 0.0)
+        got_loops = len(ml.get("loops") or [])
+        ok = (
+            rc_s == 0
+            and rc_l == 0
+            and math.isclose(got_len_m, exp_len_m, rel_tol=1e-5, abs_tol=1e-5)
+            and math.isclose(got_area_m2, exp_area_m2, rel_tol=1e-5, abs_tol=1e-5)
+            and got_loops == exp_loops
+            and math.isclose(got_area_m2, float(ml.get("total_net_area_m2") or 0.0), rel_tol=1e-6, abs_tol=1e-6)
+        )
+        if ok:
+            controls_ok += 1
+        tally.record("strict_pass" if ok else "fail", f"takeoff::hand_calc_{scenario}_{tag}", len_m=round(got_len_m, 6), area_m2=round(got_area_m2, 6), loops=got_loops)
+
+    # 2. Apartment 3-Area Semantic Disambiguation (Gross Footprint 72.000 m2 vs Rooms 64.331 m2 vs Raw Closed Net 55.201 m2)
+    apt_dwg = c_dir / "apt.dwg"
+    runner(["annotate", "--create", str(repo_root / "examples" / "apartment.json"), "-o", str(apt_dwg), "--json"])
+    three_areas: dict[str, Any] = {}
+    if apt_dwg.is_file():
+        _, m_foot, _ = runner(["measure", str(apt_dwg), "--layer", "AREA", "--json"])
+        _, m_rooms, _ = runner(["measure", str(apt_dwg), "--rooms", "--json"])
+        _, m_raw, _ = runner(["measure", str(apt_dwg), "--json"])
+        _, m_blks, _ = runner(["measure", str(apt_dwg), "--only", "blocks", "--json"])
+        _, m_lens, _ = runner(["measure", str(apt_dwg), "--only", "lengths", "--json"])
+        foot_m2 = float(m_foot.get("total_net_area_m2") or 0.0)
+        rooms_list = ((m_rooms.get("rooms") or {}).get("rooms")) if isinstance(m_rooms.get("rooms"), dict) else (m_rooms.get("rooms") or [])
+        room_sum_m2 = sum(float(r.get("area_m2") or 0.0) for r in rooms_list)
+        raw_net_m2 = float(m_raw.get("total_net_area_m2") or 0.0)
+        mps_a = float(m_lens.get("meters_per_scaled_unit") or 0.001)
+        tot_len_m = float(m_lens.get("total_linear_length") or 0.0) * mps_a
+        by_layer = {row.get("layer"): float(row.get("length") or 0.0) * mps_a for row in (m_lens.get("linear_by_layer") or []) if isinstance(row, dict)}
+        wall_len_m = by_layer.get("WALL", 0.0)
+        tot_blks = int(m_blks.get("total_inserts") or 0)
+        three_areas = {
+            "footprint_area_m2": round(foot_m2, 3),
+            "rooms_sum_m2": round(room_sum_m2, 3),
+            "raw_closed_net_m2": round(raw_net_m2, 3),
+            "wall_len_m": round(wall_len_m, 3),
+            "total_len_m": round(tot_len_m, 3),
+            "total_blocks": tot_blks,
+        }
+        disambig_ok = (
+            math.isclose(foot_m2, 72.0, abs_tol=0.02)
+            and math.isclose(room_sum_m2, 64.331, abs_tol=0.05)
+            and math.isclose(raw_net_m2, 55.201, abs_tol=0.05)
+            and math.isclose(wall_len_m, 126.65, abs_tol=0.05)
+            and tot_blks == 13
+        )
+        tally.record("strict_pass" if disambig_ok else "diff", "takeoff::apartment_three_distinct_areas_and_lengths", **three_areas)
+
+    # 3. Compute budget safe abstention (`MAIYULAO_CAD_LOOP_BUDGET_MS=1` on canteen -> null area + loop_budget_exceeded, NEVER fake 0!)
+    canteen_p = repo_root / "tests" / "fixtures" / "public_dwgs" / "canteen.dwg"
+    if canteen_p.is_file():
+        env_low = os.environ.copy()
+        env_low["MAIYULAO_CAD_LOOP_BUDGET_MS"] = "1"
+        budget_ok = True
+        for args_b in (["measure", str(canteen_p), "--json"], ["measure", str(canteen_p), "--loops", "--no-vertices", "--json"]):
+            cp_b = subprocess.run([bin_path, *args_b], check=False, capture_output=True, text=True, timeout=60, env=env_low)
+            jb = json.loads(cp_b.stdout) if cp_b.stdout.strip() else {}
+            reasons_b = [str(r) for r in (jb.get("degraded_reasons") or [])]
+            has_flag = any("loop_budget_exceeded" in r for r in reasons_b) or jb.get("area_m2_unavailable_reason") == "loop_budget_exceeded"
+            not_fake_zero = jb.get("total_net_area") is None and jb.get("total_net_area_m2") is None
+            budget_ok = budget_ok and has_flag and not_fake_zero
+        tally.record("strict_pass" if budget_ok else "fail", "takeoff::loop_budget_exceeded_never_fakes_zero")
+
+    return {"controls_passed": f"{controls_ok}/{len(specs)}", "apartment_three_areas": three_areas}
+
+
 def _eval_corpus_takeoff_and_oda_parity(
     runner: Any,
     items: list[CorpusItem],
@@ -276,10 +400,12 @@ def run_takeoff_suite(
     tally = Tally()
     gt_summary = _eval_takeoff_ground_truth(bin_path, repo_root, tally)
     _eval_takeoff_historical_regressions(runner, work_dir, tally)
+    ctrl_summary = _eval_52check_controls_3areas_and_budget(bin_path, runner, repo_root, work_dir, tally)
     _eval_corpus_takeoff_and_oda_parity(runner, corpus_sample, oda_bin, tally)
     return {
         "tally": tally.to_dict(),
         "ground_truth_benchmarks": gt_summary,
+        "hand_calc_and_three_areas": ctrl_summary,
     }
 
 
@@ -372,7 +498,8 @@ def _eval_corpus_pdf_roundtrip_fidelity(
                 aspect_ok = abs((w0 / h0) - (w1 / h1)) / max(w0 / h0, 1e-3) <= 0.08
 
         sim = line_art_similarity(back_png, orig_png, tol_px=4.0, crop_to_ink=True)
-        visual_conserved = sim["grid_8x8_jaccard"] >= 0.72 and sim["f1_tol"] >= 0.70
+        auto_sim = line_art_similarity(back_png, orig_png, tol_px=2.5, crop_to_ink=False)
+        visual_conserved = sim["grid_8x8_jaccard"] >= 0.72 and sim["f1_tol"] >= 0.70 and auto_sim["f1_tol"] >= 0.55
 
         if not dwg_healthy or not no_mojibake:
             tally.record("fail", f"pdf_roundtrip::{it.rel_id}", dwgread_errs=dr_errs, no_mojibake=no_mojibake)
@@ -382,7 +509,8 @@ def _eval_corpus_pdf_roundtrip_fidelity(
                 f"pdf_roundtrip::{it.rel_id}",
                 layers_kept=len(d_rt.get("layers") or []),
                 grid_jaccard=sim["grid_8x8_jaccard"],
-                f1=sim["f1_tol"],
+                crop_f1=sim["f1_tol"],
+                auto_fit_f1=auto_sim["f1_tol"],
             )
         else:
             tally.record(
@@ -390,8 +518,154 @@ def _eval_corpus_pdf_roundtrip_fidelity(
                 f"pdf_roundtrip::{it.rel_id}",
                 aspect_ok=aspect_ok,
                 grid_jaccard=sim["grid_8x8_jaccard"],
-                f1=sim["f1_tol"],
+                crop_f1=sim["f1_tol"],
+                auto_fit_f1=auto_sim["f1_tol"],
             )
+
+        # Honest separate check: Native object (`INSERT` & `DIMENSION`) survival across PDF roundtrip!
+        orig_types = ins0.get("entity_types") or {}
+        orig_inserts = int(orig_types.get("INSERT") or 0)
+        orig_dims = int(orig_types.get("DIMENSION") or 0)
+        if orig_inserts > 0 or orig_dims > 0:
+            _, ins_b_raw, _ = runner(["inspect", str(back_dwg), "--json"])
+            back_types = ((ins_b_raw.get("inspect") or ins_b_raw).get("entity_types")) or {}
+            back_inserts = int(back_types.get("INSERT") or 0)
+            back_dims = int(back_types.get("DIMENSION") or 0)
+            kept_native = (orig_inserts == 0 or back_inserts >= orig_inserts) and (orig_dims == 0 or back_dims >= orig_dims)
+            tally.record(
+                "strict_pass" if kept_native else "diff",
+                f"pdf_native_blocks_dims::{it.rel_id}",
+                inserts_before_after=[orig_inserts, back_inserts],
+                dims_before_after=[orig_dims, back_dims],
+            )
+
+
+def _eval_52check_pdf_pages_rulers_and_template(
+    runner: Any,
+    repo_root: Path,
+    dwgread_bin: str | None,
+    work: Path,
+    tally: Tally,
+) -> dict[str, Any]:
+    """52-check PDF<->DWG matrix: 3-page selection & invalid rejection, 1000mm/in/m rulers, auto-scale & dwgread Template check."""
+    p_dir = work / "pdf_52"
+    p_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        import pymupdf as _mupdf
+    except ImportError:
+        import fitz as _mupdf  # type: ignore[no-redef]
+
+    # 1. Three-page mixed PDF (page 1, page 2, hybrid page 3, and invalid page=0/4/scale=0 rejection)
+    apt_png = p_dir / "bg.png"
+    apt_dwg = p_dir / "apt.dwg"
+    runner(["annotate", "--create", str(repo_root / "examples" / "apartment.json"), "-o", str(apt_dwg), "--json"])
+    runner(["render", str(apt_dwg), "-o", str(apt_png), "--max-px", "600", "--json"])
+    with _mupdf.open() as doc:
+        for j in (1, 2):
+            pg = doc.new_page(width=400, height=200)
+            pg.draw_line((20, 100), (20 + 100 * j, 100))
+            pg.insert_text((25, 80), f"SHEET-{j}")
+        pg3 = doc.new_page(width=400, height=200)
+        if apt_png.is_file():
+            pg3.insert_image(pg3.rect, filename=str(apt_png), keep_proportion=False)
+        pg3.draw_line((20, 100), (220, 100))
+        pg3.insert_text((25, 80), "SHEET-3")
+        doc.save(p_dir / "pages.pdf")
+
+    pages_js = """
+    const p1 = cad.importPdf("pages.pdf", "p1.dwg", {});
+    const p2 = cad.importPdf("pages.pdf", "p2.dwg", { page: 2 });
+    let bads = 0;
+    for (const [fn, opts] of [["b4.dwg", { page: 4 }], ["b0.dwg", { page: 0 }], ["bs.dwg", { scale: 0 }]]) {
+      try { cad.importPdf("pages.pdf", fn, opts); } catch (e) { bads += 1; }
+    }
+    let hybHandoff = false;
+    try {
+      const hyb = cad.importPdf("pages.pdf", "hyb.dwg", { page: 3 });
+      hybHandoff = Boolean(hyb && hyb.handoff_to_vlm);
+    } catch (e) {
+      hybHandoff = String(e.message || e).includes("scanned raster underlay") || String(e.code || "").includes("HYBRID");
+    }
+    const part = cad.importPdf("pages.pdf", "part.dwg", { page: 3, allowPartialHybrid: true, images: "skip" });
+    return {
+      h1: cad.query("p1.dwg", { text: "SHEET-1" }).total,
+      h1_other: cad.query("p1.dwg", { text: "SHEET-2" }).total,
+      h2: cad.query("p2.dwg", { text: "SHEET-2" }).total,
+      bads,
+      hybHandoff,
+      partTxt: cad.query("part.dwg", { text: "SHEET-3" }).total
+    };
+    """
+    rc_pg, res_pg, err_pg = runner(["eval", "--workspace", str(p_dir), "--json", "--code", pages_js])
+    dpg = res_pg.get("result") or {}
+    pg_ok = (
+        rc_pg == 0
+        and dpg.get("h1") == 1
+        and dpg.get("h1_other") == 0
+        and dpg.get("h2") == 1
+        and dpg.get("bads") == 3
+        and not (p_dir / "b4.dwg").exists()
+        and not (p_dir / "b0.dwg").exists()
+        and not (p_dir / "bs.dwg").exists()
+        and bool(dpg.get("hybHandoff"))
+        and not (p_dir / "hyb.dwg").exists()
+        and dpg.get("partTxt") == 1
+    )
+    tally.record("strict_pass" if pg_ok else "fail", "pdf::multipage_select_invalid_reject_and_hybrid_triage", error=None if pg_ok else err_pg)
+
+    # 2. 1000 mm / 1000 in / 1000 m calibrated ruler roundtrip & strict dwgread `Template section not found` warning check
+    ruler_js = """
+    const out = {};
+    for (const [u, mmPerUnit] of [["mm", 1.0], ["in", 25.4], ["m", 1000.0]]) {
+      const d = new cad.Drawing({ units: u });
+      d.line(0, 0, 1000, 0);
+      const fn = "r_" + u + ".dwg";
+      const pdfFn = "r_" + u + ".pdf";
+      const backFn = "r_" + u + "_back.dwg";
+      d.save(fn);
+      const r = cad.render(fn, pdfFn, { layout: "Model" });
+      const paperSpanMm = (r.pages && r.pages[0]) ? (r.pages[0].width_pt * 25.4 / 72.0) : null;
+      // Measure imported paper line length, then compute exact export ratio = (1000 * mmPerUnit) / importedPaperLen
+      cad.importPdf(pdfFn, "probe_" + u + ".dwg", { scale: "paper" });
+      const paperLen = cad.measure("probe_" + u + ".dwg").total_linear_length;
+      const ratio = (1000.0 * mmPerUnit) / paperLen;
+      cad.importPdf(pdfFn, backFn, { scale: ratio });
+      out[u] = { len_mm: cad.measure(backFn).total_linear_length, expected_mm: 1000.0 * mmPerUnit, paperSpanMm };
+    }
+    // Also test default uncalibrated import on apartment PDF
+    cad.render("apt.dwg", "apt.pdf", { layout: "Model" });
+    const autoImp = cad.importPdf("apt.pdf", "apt_auto.dwg");
+    out.autoScaleSource = autoImp.scale_source;
+    return out;
+    """
+    rc_rl, res_rl, err_rl = runner(["eval", "--workspace", str(p_dir), "--json", "--code", ruler_js])
+    drl = res_rl.get("result") or {}
+    rulers_ok = (
+        rc_rl == 0
+        and all(
+            u in drl and abs(float(drl[u]["len_mm"]) - float(drl[u]["expected_mm"])) / float(drl[u]["expected_mm"]) < 1e-4
+            for u in ("mm", "in", "m")
+        )
+    )
+    tally.record("strict_pass" if rulers_ok else "fail", "pdf::calibrated_ruler_1000_mm_in_m_roundtrip", rulers=drl, error=None if rulers_ok else err_rl)
+
+    # Auto-scale status on unannotated PDF: honest `diff` when uncalibrated, `strict_pass` once embedded scale metadata works!
+    auto_calibrated = drl.get("autoScaleSource") not in {None, "uncalibrated"}
+    tally.record("strict_pass" if auto_calibrated else "diff", "pdf::auto_scale_from_exported_pdf", scale_source=drl.get("autoScaleSource"))
+
+    # Strict LibreDWG `Template section not found` notice audit on default PDF->DWG outputs
+    tmpl_warns = 0
+    if dwgread_bin and (p_dir / "apt_auto.dwg").is_file():
+        for fn in ("apt_auto.dwg", "r_in.dwg", "r_mm.dwg"):
+            fp = p_dir / fn
+            if not fp.is_file():
+                continue
+            cp_d = subprocess.run([dwgread_bin, "-v2", str(fp)], check=False, capture_output=True, text=True, errors="replace", timeout=30)
+            if "Template section not found" in ((cp_d.stdout or "") + "\n" + (cp_d.stderr or "")):
+                tmpl_warns += 1
+        tally.record("strict_pass" if tmpl_warns == 0 else "diff", "pdf::dwgread_zero_template_section_warnings", warnings=tmpl_warns)
+
+    return {"pages": dpg, "rulers": drl, "template_warnings": tmpl_warns}
 
 
 def _eval_bricscad_real_apartment_four_quadrants(
@@ -523,9 +797,11 @@ def run_pdf_dwg_suite(
     for ex in exams_res["exams"]:
         tally.record("strict_pass" if ex["ok"] else "fail", ex["id"], **{k: v for k, v in ex.items() if k not in {"id", "ok"}})
     _eval_corpus_pdf_roundtrip_fidelity(runner, corpus_sample, dwgread_fn, work_dir / "corpus_rt", tally)
+    pdf52 = _eval_52check_pdf_pages_rulers_and_template(runner, repo_root, shutil.which("dwgread"), work_dir, tally)
     bc_quad = _eval_bricscad_real_apartment_four_quadrants(runner, bricscad_runner, repo_root, dwgread_fn, work_dir, tally)
     return {
         "tally": tally.to_dict(),
         "pr1_to_8_exams_passed": f"{exams_res['passed']}/{exams_res['total']}",
+        "pdf_52_checks": pdf52,
         "bricscad_real_apartment_quadrants": bc_quad,
     }

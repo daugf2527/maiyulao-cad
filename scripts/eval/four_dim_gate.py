@@ -34,10 +34,11 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
 import common
 from four_dim_draw_suite import run_draw_suite
 from four_dim_metrics import CorpusItem, discover_tiered_corpus
+from four_dim_perf_suite import run_perf_suite
 from four_dim_render_suite import run_render_suite
 from four_dim_takeoff_pdf_suite import run_pdf_dwg_suite, run_takeoff_suite
 
-ALL_DIMS = ("draw", "render", "takeoff", "pdf-dwg")
+ALL_DIMS = ("draw", "render", "takeoff", "pdf-dwg", "perf")
 DEFAULT_REPO_RATCHET = HERE / "four_dim_baseline.json"
 _DWGREAD_ERR_RE = re.compile(r"^(?:ERROR|CRITICAL)\b")
 _KNOWN_UPSTREAM_DWGREAD_RE = re.compile(
@@ -183,10 +184,11 @@ def _print_ledger_table(report: dict[str, Any]) -> None:
     print(f"{'状态':6s} {'维度与核心防坑范围':40s} | {'严格相符':>8s} | {'有差异':>6s} | {'保护拒绝':>8s} | {'硬失败':>6s} | {'棘轮底线':>8s}")
     print("-" * 100)
     titles = {
-        "draw": "1. 画图编辑 (复杂公寓/反编译6坑/关联/无损写回)",
-        "render": "2. 渲染出图 (隐藏层/密填充/遮罩/五端/8x8真值)",
-        "takeoff": "3. 工程算量 (36房真值/6脏图/假尺寸/ODA等价)",
-        "pdf-dwg": "4. PDF↔DWG (PR1-8八大坑/往返四率/四象限互导)",
+        "draw": "1. 画图编辑 (动态块/版本/反编译6坑/关联/商业双向)",
+        "render": "2. 渲染出图 (SHX缺字/隐藏层/遮罩/三阅读器/布局对照)",
+        "takeoff": "3. 工程算量 (手算7项/三面积区分/36房/6脏图/预算拒绝)",
+        "pdf-dwg": "4. PDF↔DWG (选页/块与尺寸保留/带比例回量/模板段)",
+        "perf": "5. 耗时内存 (户型与食堂大图预热+中位耗时与峰值RSS)",
     }
     for dim, v in report["ratchet_verdicts"].items():
         tag = "PASS" if v["ok"] else "FAIL"
@@ -279,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
         if "draw" in dims:
             draw_sample = cad_items if cfg.mode == "full" else _stride_slice(cad_items, 14)
             results["draw"] = run_draw_suite(
+                bin_path=cfg.bin_path,
+                mode=cfg.mode,
                 runner=runner,
                 bricscad_runner=bc_runner,
                 oda_bin=cfg.oda_bin,
@@ -315,6 +319,14 @@ def main(argv: list[str] | None = None) -> int:
                 dwgread_fn=dwgread_fn,
                 corpus_sample=pdf_sample,
                 work_dir=work / "pdf_dwg",
+            )
+        if "perf" in dims:
+            results["perf"] = run_perf_suite(
+                bin_path=cfg.bin_path,
+                repo_root=REPO_ROOT,
+                mode=cfg.mode,
+                shx_dir=cfg.shx_dir,
+                work_dir=work / "perf",
             )
 
     ratchet_floors: dict[str, int] = {}

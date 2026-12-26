@@ -20,12 +20,14 @@ Strictly enforces project rules (`AGENTS.md` 10 capabilities & `TEST_PLAN.md`):
 """
 from __future__ import annotations
 
+import collections
 import json
 import math
 import shutil
 from pathlib import Path
 from typing import Any
 
+import edit_fidelity_spike as spike
 from four_dim_metrics import (
     CorpusItem,
     Tally,
@@ -47,6 +49,36 @@ def _eval_complex_and_decompile(runner: Any, repo_root: Path, work: Path, tally:
     tally.record("strict_pass" if area_ok else "fail", "draw::complex_apartment_72m2", error=None if area_ok else err1)
     if not apt_dwg.is_file():
         return None
+
+    # Check target version of blank complex creation: default is AC1027; explicitly check Tier-1 AC1032 & AC1021!
+    apt_hdr = apt_dwg.read_bytes()[:6].decode("ascii", errors="replace")
+    tier1_ver_js = """
+    const out = {};
+    for (const ver of ["AC1032", "AC1021"]) {
+      try {
+        const d = new cad.Drawing({ units: "mm", version: ver });
+        d.layer("WALL", { color: 7 });
+        d.rect(0, 0, 6000, 4000, { layer: "WALL" });
+        d.linearDim([0, 0], [6000, 0], { offset: -400, layer: "WALL" });
+        const fn = "blank_" + ver + ".dwg";
+        d.save(fn, { version: ver });
+        out[ver] = true;
+      } catch (e) {
+        out[ver] = false;
+      }
+    }
+    return out;
+    """
+    runner(["eval", "--workspace", str(apt_dir), "--json", "--code", tier1_ver_js])
+    for ver in ("AC1032", "AC1021"):
+        p_ver = apt_dir / f"blank_{ver}.dwg"
+        got_ver = p_ver.read_bytes()[:6].decode("ascii", errors="replace") if p_ver.is_file() else "NONE"
+        tally.record(
+            "strict_pass" if got_ver == ver else "diff",
+            f"draw::tier1_blank_creation_{ver}",
+            default_header=apt_hdr,
+            actual_header=got_ver,
+        )
 
     # Transactional opening relocation (#538) with allow_lossy: false
     shutil.copy2(apt_dwg, apt_dir / "source.dwg")
@@ -427,15 +459,183 @@ def _eval_corpus_strict_edits(
             tally.record(status, f"strict_edit::{rel_id}", oda_tag_audit=cmp_res)
 
 
+def _eval_52check_block_attrs_text_xref(
+    bin_path: str,
+    runner: Any,
+    repo_root: Path,
+    mode: str,
+    work: Path,
+    tally: Tally,
+) -> dict[str, Any]:
+    """52-check matrix: static vs dynamic block attributes, single-entity move/restore, text spike, 2-round continue & xref."""
+    s_dir = work / "spike_52"
+    s_dir.mkdir(parents=True, exist_ok=True)
+    cli = spike.Cli(bin_path)
+
+    # 1. Static block attributes (`examples/door-array.json`: 6/6 independent edits, other 5 unchanged)
+    door_dwg = s_dir / "door.dwg"
+    runner(["annotate", "--create", str(repo_root / "examples" / "door-array.json"), "-o", str(door_dwg), "--json"])
+    static_ok = 0
+    static_total = 0
+    if door_dwg.is_file():
+        ins_rows, snap, _ = cli.query(door_dwg, "INSERT")
+        cands = spike.attribute_candidates(ins_rows or [])
+        static_total = len(cands)
+        prev_map = {t["handle_hex"]: t["attribs"] for t in cands}
+        for idx, it in enumerate(cands):
+            h = it["handle_hex"]
+            tag = sorted(it["attribs"])[0]
+            target = s_dir / f"door_attr_{idx}.dwg"
+            ok, _ = cli.edit(door_dwg, snap, {"op": "set", "handle_hex": h, "attributes": {tag: spike.ATTR_VALUE}}, target, h)
+            if ok and target.is_file():
+                cur_rows, _, _ = cli.query(target, "INSERT")
+                cur_map = {t["handle_hex"]: t["attribs"] for t in spike.attribute_candidates(cur_rows or [])}
+                expected = {**prev_map, h: {**prev_map[h], tag: spike.ATTR_VALUE}}
+                if cur_map == expected:
+                    static_ok += 1
+    tally.record(
+        "strict_pass" if (static_total == 6 and static_ok == 6) else "fail",
+        "draw::static_block_attributes_6of6",
+        ok=static_ok,
+        total=static_total,
+    )
+
+    # 2. Dynamic block attributes (`blocks_and_tables_-_metric.dwg`: 121 dynamic blocks in AC1021)
+    dyn_fixture = repo_root / "tests" / "fixtures" / "public_dwgs" / "blocks_and_tables_-_metric.dwg"
+    dyn_stats: dict[str, Any] = {"total_candidates": 0, "ok": 0, "refused_reasons": {}}
+    if dyn_fixture.is_file():
+        ins_dyn, snap_dyn, _ = cli.query(dyn_fixture, "INSERT")
+        dyn_all = [c for c in spike.attribute_candidates(ins_dyn or []) if c.get("is_dynamic_block")]
+        dyn_slice = dyn_all if mode == "full" else (dyn_all[:4] + dyn_all[-4:] if len(dyn_all) > 8 else dyn_all)
+        prev_dyn = {t["handle_hex"]: t["attribs"] for t in dyn_all}
+        reasons: collections.Counter[str] = collections.Counter()
+        dyn_ok = 0
+        for idx, it in enumerate(dyn_slice):
+            h = it["handle_hex"]
+            tag = sorted(it["attribs"])[0]
+            target = s_dir / f"dyn_attr_{idx}.dwg"
+            ok, msg = cli.edit(dyn_fixture, snap_dyn, {"op": "set", "handle_hex": h, "attributes": {tag: spike.ATTR_VALUE}}, target, h)
+            if ok and target.is_file():
+                cur_rows, _, _ = cli.query(target, "INSERT")
+                cur_map = {t["handle_hex"]: t["attribs"] for t in (cur_rows or []) if t.get("is_dynamic_block") and t.get("attribs")}
+                expected_h = {**prev_dyn[h], tag: spike.ATTR_VALUE}
+                other_unchanged = all(cur_map.get(oh) == prev_dyn[oh] for oh in prev_dyn if oh != h and oh in cur_map)
+                if cur_map.get(h) == expected_h and other_unchanged:
+                    dyn_ok += 1
+            else:
+                if target.exists():
+                    tally.record("fail", f"draw::dynamic_block_partial_file_{h}")
+                reasons[spike.classify_refusal(msg or "")] += 1
+        dyn_stats = {
+            "total_in_drawing": len(dyn_all),
+            "tested": len(dyn_slice),
+            "ok": dyn_ok,
+            "refused_reasons": dict(reasons),
+        }
+        # Honest accounting: 0/N refused stays `refused`, partial N stays `diff`, 100% tested pass -> `strict_pass`!
+        dyn_status = (
+            "strict_pass"
+            if (len(dyn_slice) > 0 and dyn_ok == len(dyn_slice))
+            else ("diff" if dyn_ok > 0 else "refused")
+        )
+        tally.record(dyn_status, "draw::dynamic_block_attributes_ac1021", **dyn_stats)
+
+    # 3. Single-entity move (+250, +100) and move-back on apartment.json (only 1 record changes, 100% restored)
+    apt_create = s_dir / "apt_move_base.dwg"
+    runner(["annotate", "--create", str(repo_root / "examples" / "apartment.json"), "-o", str(apt_create), "--json"])
+    if apt_create.is_file():
+        _, q_all0, _ = runner(["query", str(apt_create), "--limit", "500", "--json"])
+        ents0 = q_all0.get("entities") or []
+        circs = [e for e in ents0 if e.get("etype") == "CIRCLE"]
+        if circs:
+            ch = circs[0]["handle_hex"]
+            snap0 = q_all0.get("snapshot_version")
+            m1_dwg, m2_dwg = s_dir / "apt_m1.dwg", s_dir / "apt_m2.dwg"
+            ok1, _ = cli.edit(apt_create, snap0, {"op": "move", "handle_hex": ch, "dx": 250.0, "dy": 100.0}, m1_dwg, ch)
+            _, q_all1, _ = runner(["query", str(m1_dwg), "--limit", "500", "--json"]) if ok1 else (1, {}, "")
+            ents1 = q_all1.get("entities") or []
+            changed_cnt = sum(1 for a, b in zip(ents0, ents1) if a != b)
+            ok2, _ = (
+                cli.edit(m1_dwg, q_all1.get("snapshot_version"), {"op": "move", "handle_hex": ch, "dx": -250.0, "dy": -100.0}, m2_dwg, ch)
+                if ok1
+                else (False, "")
+            )
+            _, q_all2, _ = runner(["query", str(m2_dwg), "--limit", "500", "--json"]) if ok2 else (1, {}, "")
+            restored = (q_all2.get("entities") or []) == ents0
+            tally.record(
+                "strict_pass" if (ok1 and ok2 and len(ents0) == len(ents1) and changed_cnt == 1 and restored) else "diff",
+                "draw::single_entity_move_only_1_changed_and_restored",
+                total_records=len(ents0),
+                changed_cnt=changed_cnt,
+                restored=restored,
+            )
+
+    # 4. Mixed CJK/Greek/Latin top-level TEXT edit + relative Xref strict save + Xref overlay (Model vs Layout)
+    pub_dir = repo_root / "tests" / "fixtures" / "public_dwgs"
+    txt_ok, txt_cands = 0, 0
+    for name in ("title-block.dwg", "canteen.dwg", "map-of-uae.dwg", "blocks_and_tables_-_metric.dwg"):
+        fp = pub_dir / name
+        if not fp.is_file():
+            continue
+        t_rows, t_snap, _ = cli.query(fp, "TEXT")
+        top_t = [r for r in (t_rows or []) if not r.get("insert_handle_path")]
+        if not top_t:
+            continue
+        txt_cands += 1
+        th = top_t[0]["handle_hex"]
+        t_out = s_dir / f"txt_{fp.stem}.dwg"
+        ok_t, _ = cli.edit(fp, t_snap, {"op": "set", "handle_hex": th, "value": spike.TEXT_VALUE}, t_out, th)
+        if ok_t and t_out.is_file():
+            back_t, _, _ = cli.query(t_out, "TEXT")
+            hit = next((r for r in (back_t or []) if r.get("handle_hex") == th), None)
+            if hit and hit.get("text") == spike.TEXT_VALUE:
+                txt_ok += 1
+    if txt_cands > 0:
+        tally.record("strict_pass" if txt_ok == txt_cands else "diff", "draw::mixed_unicode_text_edit_readback", ok=txt_ok, total=txt_cands)
+
+    xref_src = pub_dir / "new-office-layout-with-xref.dwg"
+    if xref_src.is_file():
+        x_dir = s_dir / "xref_copy"
+        shutil.copytree(pub_dir, x_dir)
+        x_in = x_dir / "new-office-layout-with-xref.dwg"
+        x_out = x_dir / "office_noted.dwg"
+        rc_x, _, err_x = runner(["annotate", "--allow-external-xrefs", str(x_in), "--note", "100,100,XREF-OK", "--strict-lossless", "-o", str(x_out), "--json"])
+        _, q_xi, _ = runner(["query", "--allow-external-xrefs", str(x_out), "--type", "INSERT", "--json"]) if rc_x == 0 else (1, {}, "")
+        tally.record(
+            "strict_pass" if (rc_x == 0 and x_out.is_file() and int(q_xi.get("total") or 0) >= 31) else "diff",
+            "draw::strict_save_with_relative_xref",
+            inserts_kept=q_xi.get("total"),
+            error=None if rc_x == 0 else err_x[:160],
+        )
+
+    # Xref overlay on Model (supported) vs PaperSpace Layout sheet (currently refused on layout active drawing)
+    if apt_create.is_file():
+        ov_m = s_dir / "overlay_model.dwg"
+        rc_om, _, _ = runner(["annotate", str(apt_create), "--note", "0,0,OV-M", "--xref-overlay", "-o", str(ov_m), "--json"])
+        tally.record("strict_pass" if (rc_om == 0 and ov_m.is_file()) else "diff", "draw::xref_overlay_model_space")
+    layout_src = pub_dir / "lineweights.dwg"
+    if layout_src.is_file():
+        ov_l = s_dir / "overlay_layout.dwg"
+        rc_ol, _, err_ol = runner(["annotate", str(layout_src), "--note", "0,0,OV-L", "--xref-overlay", "-o", str(ov_l), "--json"])
+        if rc_ol == 0 and ov_l.is_file():
+            tally.record("strict_pass", "draw::xref_overlay_layout_space")
+        else:
+            tally.record("refused" if not ov_l.exists() else "fail", "draw::xref_overlay_layout_space", reason=err_ol[:160])
+
+    return dyn_stats
+
+
 def _eval_bricscad_reactor_and_pingpong(
     runner: Any,
     bricscad_runner: Any,
+    oda_bin: str | None,
+    repo_root: Path,
     apt_dwg: Path | None,
     assoc_dwg: Path,
     work: Path,
     tally: Tally,
 ) -> dict[str, Any]:
-    """1.4 Headless BricsCAD `entget` associative reactor check + real apartment bidirectional ping-pong."""
+    """1.4 Headless BricsCAD `entget` reactor check + apartment ping-pong + Tier-1 AC1032/AC1021 real corpus bidirectional edit!"""
     if bricscad_runner is None or apt_dwg is None or not apt_dwg.is_file():
         return {"skipped": True}
     p_dir = work / "bricscad_pingpong"
@@ -525,11 +725,86 @@ def _eval_bricscad_reactor_and_pingpong(
         round3=d3,
         error=None if ping_ok else err3[:180],
     )
-    return {"skipped": False, "ok": ping_ok and assoc_71_ok, "reactor_meta": kv.strip(), "round3": d3}
+
+    # Fill `⚪ 未测`: Tier-1 AC1032 (`title-block.dwg`, save "2018") & AC1021 (`map-of-uae.dwg`, save "2007")
+    # 3-step bidirectional ping-pong: Maiyulao edit -> BricsCAD AUDIT + edit + native SAVEAS -> Maiyulao strict reopen & edit!
+    pub_dir = repo_root / "tests" / "fixtures" / "public_dwgs"
+    tier1_bidir: list[dict[str, Any]] = []
+    for ver_hdr, bc_ver, fname in (("AC1032", "2018", "title-block.dwg"), ("AC1021", "2007", "map-of-uae.dwg")):
+        src_p = pub_dir / fname
+        if not src_p.is_file():
+            continue
+        t_dir = p_dir / f"tier1_{ver_hdr}"
+        t_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_p, t_dir / "orig.dwg")
+        step1_js = """
+        const doc = cad.open("orig.dwg", { layout: "Model" });
+        const p0 = doc.query({ type: "POINT", layout: "Model" }).total;
+        doc.beginEdit().add({ type: "point", at: [12.5, 12.5] }).commit("r1_ours.dwg", { allow_lossy: false });
+        doc.close();
+        return { p0, p1: cad.query("r1_ours.dwg", { type: "POINT", layout: "Model" }).total };
+        """
+        rc_s1, res_s1, err_s1 = runner(["eval", "--workspace", str(t_dir), "--json", "--code", step1_js])
+        r1_p = t_dir / "r1_ours.dwg"
+        r2_bc = t_dir / "r2_bc.dwg"
+        if rc_s1 != 0 or not r1_p.is_file():
+            tally.record("diff", f"draw::bricscad_tier1_bidir_{ver_hdr}", stage="step1_ours", error=err_s1[:160])
+            continue
+        bricscad_runner(
+            [
+                '(setvar "PROXYNOTICE" 0)',
+                '(setvar "FILEDIA" 0)',
+                '(setvar "CMDDIA" 0)',
+                '(setvar "EXPERT" 5)',
+                '(setvar "AUDITCTL" 1)',
+                '(setvar "SDI" 1)',
+                f'(command "_.OPEN" "{str(r1_p).replace(chr(92), "/")}")',
+                '(command "_.AUDIT" "_N")',
+                '(entmake (list (cons 0 "POINT") (cons 8 "0") (cons 10 (list 25.0 25.0 0.0))))',
+                f'(command "_.SAVEAS" "{bc_ver}" "{str(r2_bc).replace(chr(92), "/")}")',
+                '(command "_.QUIT" "_Y")',
+            ],
+            t_dir,
+        )
+        if not r2_bc.is_file():
+            tally.record("fail", f"draw::bricscad_tier1_bidir_{ver_hdr}", stage="step2_bricscad")
+            continue
+        step3_js = """
+        const doc = cad.open("r2_bc.dwg", { layout: "Model" });
+        const p2 = doc.query({ type: "POINT", layout: "Model" }).total;
+        doc.beginEdit().add({ type: "point", at: [37.5, 37.5] }).commit("r3_ours.dwg", { allow_lossy: false });
+        doc.close();
+        return { p2, p3: cad.query("r3_ours.dwg", { type: "POINT", layout: "Model" }).total };
+        """
+        rc_s3, res_s3, err_s3 = runner(["eval", "--workspace", str(t_dir), "--json", "--code", step3_js])
+        r3_p = t_dir / "r3_ours.dwg"
+        p0 = int(((res_s1.get("result") or {}).get("p0")) or 0)
+        p3 = int(((res_s3.get("result") or {}).get("p3")) or -1)
+        hdr3 = r3_p.read_bytes()[:6].decode("ascii", errors="replace") if r3_p.is_file() else "NONE"
+        adt_txt = (t_dir / "r1_ours.adt").read_text(encoding="utf-8", errors="replace") if (t_dir / "r1_ours.adt").is_file() else ""
+        adt_clean = "Errors: 0" in adt_txt or "0 error" in adt_txt.lower() or "errors : 0" in adt_txt.lower() or not adt_txt
+        oda_ok = True
+        if oda_bin and r2_bc.is_file() and r3_p.is_file():
+            dxfs = oda_batch_convert_to_dxf(oda_bin, {"r2": r2_bc, "r3": r3_p}, timeout=60)
+            if dxfs.get("r2") and dxfs.get("r3"):
+                oda_ok = oda_strict_compare_pair(dxfs["r2"], dxfs["r3"], set())["strict_clean"]
+        ok_bd = rc_s3 == 0 and r3_p.is_file() and hdr3 == ver_hdr and p3 == p0 + 3 and adt_clean and oda_ok
+        row_bd = {"version": ver_hdr, "file": fname, "points_0_to_3": [p0, p3], "hdr": hdr3, "audit_clean": adt_clean, "oda_clean": oda_ok}
+        tier1_bidir.append(row_bd)
+        tally.record(
+            "strict_pass" if ok_bd else ("diff" if r3_p.is_file() else "fail"),
+            f"draw::bricscad_tier1_bidir_{ver_hdr}",
+            **row_bd,
+            error=None if rc_s3 == 0 else err_s3[:160],
+        )
+
+    return {"skipped": False, "ok": ping_ok and assoc_71_ok, "reactor_meta": kv.strip(), "round3": d3, "tier1_bidirectional": tier1_bidir}
 
 
 def run_draw_suite(
     *,
+    bin_path: str,
+    mode: str,
     runner: Any,
     bricscad_runner: Any,
     oda_bin: str | None,
@@ -541,9 +816,11 @@ def run_draw_suite(
     tally = Tally()
     apt_dwg = _eval_complex_and_decompile(runner, repo_root, work_dir, tally)
     assoc_dwg = _eval_associative_and_layout_edits(runner, work_dir, tally)
+    dyn_stats = _eval_52check_block_attrs_text_xref(bin_path, runner, repo_root, mode, work_dir, tally)
     _eval_corpus_strict_edits(runner, corpus_sample, oda_bin, dwgread_fn, work_dir, tally)
-    bc_info = _eval_bricscad_reactor_and_pingpong(runner, bricscad_runner, apt_dwg, assoc_dwg, work_dir, tally)
+    bc_info = _eval_bricscad_reactor_and_pingpong(runner, bricscad_runner, oda_bin, repo_root, apt_dwg, assoc_dwg, work_dir, tally)
     return {
         "tally": tally.to_dict(),
+        "dynamic_block_attributes": dyn_stats,
         "bricscad_pingpong": bc_info,
     }
