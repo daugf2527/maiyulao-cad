@@ -1,0 +1,293 @@
+//! Typed measurement requests shared by CLI and MCP after transport-specific validation.
+use super::{
+    apply_measure_context_verified_to_loops, apply_measure_context_verified_to_stats, execute_loops,
+    execute_measure_rooms, execute_measure_symbols, execute_stats, finalize_measure_enrichments, JsonOutput,
+    LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec, MeasureRoomsRequest,
+    MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
+};
+use crate::error_classify::CadError;
+use crate::request_doc_id_or_derive;
+use crate::response_envelope::{
+    BlockInstancesPageBody, Chain2, Chain3, MeasureFacesExtra, MeasureRoomsBody, MeasureSymbolsBody,
+    ResponseEnvelope, TypedAgentEnvelope,
+};
+use crate::scene_ir::{line_faces, load_or_build_scene_with_rotate, mixed_faces, QueryPage};
+
+type Bounds = Option<(f64, f64, f64, f64)>;
+
+pub struct MeasureRequest<'a> {
+    pub flags: MeasureFlagSpec<'a>,
+    pub options: LayoutMeasureRequest<'a>,
+    pub finalize: MeasureFinalizeOpts<'a>,
+    pub offset: usize,
+    pub block: Option<&'a str>,
+    pub csv_dir: Option<&'a str>,
+    pub only: Option<&'a str>,
+}
+
+pub struct MeasureRegion<'a> {
+    pub layout: &'a str,
+    pub reason: Option<&'a str>,
+    pub bbox: Bounds,
+}
+
+impl<'a> MeasureRequest<'a> {
+    pub fn rooms(&self, bbox: Bounds) -> Result<MeasureRoomsBody, CadError> {
+        let o = &self.options;
+        execute_measure_rooms(&MeasureRoomsRequest {
+            file: o.file,
+            layout: self.flags.layout,
+            auto_rotate: o.auto_rotate,
+            layers: o.layers,
+            bbox,
+            include_vertices: o.include_vertices,
+            limit: o.limit,
+            unit: self.flags.unit,
+            scale: o.scale,
+            pack: self.finalize.pack,
+        })
+    }
+
+    pub fn symbols(&self, bbox: Bounds) -> Result<MeasureSymbolsBody, CadError> {
+        let o = &self.options;
+        execute_measure_symbols(&MeasureSymbolsRequest {
+            file: o.file,
+            layout: self.flags.layout,
+            auto_rotate: o.auto_rotate,
+            layers: o.layers,
+            bbox,
+            limit: o.limit,
+            unit: self.flags.unit,
+            scale: o.scale,
+            pack: self.finalize.pack,
+        })
+    }
+
+    pub fn loops(&self, bbox: Bounds) -> LoopsRequest<'a> {
+        let o = &self.options;
+        LoopsRequest {
+            file: o.file,
+            layout: self.flags.layout,
+            auto_rotate: o.auto_rotate,
+            layers: o.layers,
+            bbox: bbox.map(Into::into),
+            min_area: o.min_area,
+            include_vertices: o.include_vertices,
+            limit: o.limit,
+            unit: o.unit,
+            scale: o.scale,
+            include_nonplot_layers: o.include_nonplot_layers,
+            gap_tol: o.gap_tol,
+            include_occluded: o.include_occluded,
+        }
+    }
+
+    pub fn stats(&self, bbox: Bounds) -> StatsRequest<'a> {
+        let o = &self.options;
+        StatsRequest {
+            file: o.file,
+            layout: self.flags.layout,
+            auto_rotate: o.auto_rotate,
+            layer_csv: o.layer_csv,
+            bbox,
+            unit: o.unit,
+            scale: o.scale,
+            csv_dir: self.csv_dir,
+            include_nonplot_layers: o.include_nonplot_layers,
+            gap_tol: o.gap_tol,
+            include_occluded: o.include_occluded,
+        }
+    }
+
+    pub fn instances(&self, region: &MeasureRegion<'_>) -> Result<QueryPage<'a>, CadError> {
+        let o = &self.options;
+        Ok(QueryPage::load(
+            o.file,
+            region.layout,
+            o.auto_rotate,
+            region.bbox.map(Into::into),
+            o.layers,
+            &[],
+            self.block,
+            None,
+            true,
+            self.offset,
+            o.limit,
+        )?)
+    }
+
+    fn faces(
+        &self,
+        layout: &str,
+        bounds: impl FnOnce(&str) -> Result<Bounds, CadError>,
+    ) -> Result<MeasureFacesExtra, CadError> {
+        if !self.flags.line_faces && !self.flags.mixed_faces {
+            return Ok(MeasureFacesExtra::default());
+        }
+        let o = &self.options;
+        let scene = load_or_build_scene_with_rotate(o.file, layout, o.auto_rotate)?;
+        let bbox = bounds(layout)?.map(Into::into);
+        let opts = line_faces::Options {
+            include_nonplot_layers: o.include_nonplot_layers,
+            include_occluded: o.include_occluded,
+            details: self.flags.loops,
+            no_vertices: !o.include_vertices,
+            offset: self.offset,
+            limit: o.limit,
+        };
+        Ok(MeasureFacesExtra {
+            line_faces: self
+                .flags
+                .line_faces
+                .then(|| line_faces::report(&scene, o.layers, bbox, &opts))
+                .transpose()?,
+            mixed_faces: self
+                .flags
+                .mixed_faces
+                .then(|| mixed_faces::report(&scene, o.layers, bbox, &opts))
+                .transpose()?,
+        })
+    }
+
+    pub fn write_single<O: JsonOutput>(
+        &self,
+        region: &MeasureRegion<'_>,
+        face_bounds: impl FnOnce(&str) -> Result<Bounds, CadError>,
+        output: O,
+    ) -> Result<O::Output, CadError> {
+        let o = &self.options;
+        let bbox = region.bbox;
+        let arr = bbox.map(Into::into);
+        let finish =
+            |layout: &str, unit: Option<&str>, skip| self.finalize.finish(Some(layout), unit, arr, skip);
+        let id = || request_doc_id_or_derive(o.file);
+        if self.flags.symbols {
+            let body = self.symbols(bbox)?;
+            let (_, context) = finish(&body.active_layout, None, true)?;
+            return output
+                .write("measure symbols result", &ResponseEnvelope::with_context(id(), body, context));
+        }
+        if self.flags.rooms {
+            let body = self.rooms(bbox)?;
+            let (_, context) = finish(&body.active_layout, None, true)?;
+            return output
+                .write("measure rooms result", &ResponseEnvelope::with_context(id(), body, context));
+        }
+        if let Some(mode) = self.only {
+            let result = crate::measure_only_typed(
+                o.file,
+                self.flags.layout,
+                &crate::measure_search::MeasureOnlyOpts {
+                    auto_rotate: o.auto_rotate,
+                    layers: o.layers,
+                    bbox,
+                    unit: o.unit,
+                    scale: o.scale,
+                    include_nonplot_layers: o.include_nonplot_layers,
+                    include_occluded: o.include_occluded,
+                    only: mode,
+                },
+            )?;
+            // Preserve the compatibility wrapper's JSON map order on the CLI.
+            let value = serde_json::to_value(&result).map_err(|e| CadError::runtime(e.to_string()))?;
+            let (a, b) = finish(&result.active_layout, Some(&result.units.name), mode == "lengths")?;
+            let doc_id = id();
+            return output.write(
+                "measure_only result",
+                &TypedAgentEnvelope::with_doc_id(&value, doc_id.as_deref(), Chain2 { a, b })
+                    .with_context_verified(o.unit_from_context),
+            );
+        }
+        if self.flags.instances && !self.flags.loops {
+            let page = self.instances(region)?;
+            let result = page.instances()?;
+            let (native, context) = finish(&result.active_layout, Some(&result.units.name), false)?;
+            let body = BlockInstancesPageBody::from_instances_result(&result, None, None).with_measure_meta(
+                region.reason,
+                o.unit_from_context,
+                Some(&native),
+            );
+            return output.write(
+                "measure instances result",
+                &ResponseEnvelope::with_snapshot(id(), result.snapshot_version.clone(), body, context),
+            );
+        }
+        if self.flags.loops {
+            let mut res = execute_loops(&self.loops(bbox))?;
+            apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
+            let (a, b) = finish(&res.active_layout, Some(&res.units.name), false)?;
+            let c = self.faces(&res.active_layout, face_bounds)?;
+            let doc_id = id();
+            let env = TypedAgentEnvelope::with_doc_id(&res, doc_id.as_deref(), Chain3 { a, b, c });
+            return output.write_measure(
+                "loops result",
+                &env,
+                !res.degraded && !res.loops_incomplete && res.total_net_area.is_some_and(f64::is_finite),
+            );
+        }
+        let mut res = execute_stats(&self.stats(bbox))?;
+        apply_measure_context_verified_to_stats(&mut res, o.unit_from_context);
+        let (a, b) = finish(&res.active_layout, Some(&res.units.name), false)?;
+        let c = self.faces(&res.active_layout, face_bounds)?;
+        let doc_id = id();
+        let env = TypedAgentEnvelope::with_doc_id(&res, doc_id.as_deref(), Chain3 { a, b, c });
+        output.write_measure(
+            "stats result",
+            &env,
+            !res.degraded && !res.loops_incomplete && res.total_net_area.is_some_and(f64::is_finite),
+        )
+    }
+
+    pub fn write_all<O: JsonOutput>(
+        &self,
+        layouts: &[String],
+        bounds: impl Fn(&str) -> Result<Bounds, CadError>,
+        output: O,
+    ) -> Result<O::Output, CadError> {
+        let o = &self.options;
+        if self.flags.instances && !self.flags.loops {
+            let val = self.all_instances(layouts, bounds)?;
+            let (a, b) = finalize_measure_enrichments(&self.finalize)?;
+            let doc_id = request_doc_id_or_derive(o.file);
+            return output.write(
+                "multi-layout instances",
+                &TypedAgentEnvelope::with_doc_id(&val, doc_id.as_deref(), Chain2 { a, b })
+                    .with_context_verified(o.unit_from_context),
+            );
+        }
+        let mut agg = MultiLayoutMeasureAggregator::new(self.flags.loops);
+        let mut data = Vec::with_capacity(layouts.len());
+        for layout in layouts {
+            data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
+        }
+        let (native, context) = finalize_measure_enrichments(&self.finalize)?;
+        let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));
+        output.write(
+            "multi-layout measure",
+            &ResponseEnvelope::with_context(request_doc_id_or_derive(o.file), body, context),
+        )
+    }
+
+    pub fn all_instances(
+        &self,
+        layouts: &[String],
+        bounds: impl Fn(&str) -> Result<Bounds, CadError>,
+    ) -> Result<serde_json::Value, CadError> {
+        let o = &self.options;
+        Ok(crate::scene_ir::query_layouts_paged(
+            o.file,
+            layouts,
+            o.auto_rotate,
+            o.layers,
+            &[],
+            self.block,
+            None,
+            true,
+            false,
+            false,
+            self.offset,
+            o.limit,
+            |lay| Ok(bounds(lay)?.map(Into::into)),
+        )?)
+    }
+}

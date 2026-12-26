@@ -578,7 +578,8 @@ fn collect_pending_merges(
 
 /// Reconstruct collinear fragmented `DASHED` and `CENTER` lines inside `*Model_Space`.
 pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument) -> DashedMergeReport {
-    let all_lines = collect_model_lines(doc);
+    let mut all_lines = collect_model_lines(doc);
+    all_lines.retain(|s| doc.layers.get(&s.layer).is_none_or(|layer| layer.is_plottable));
     let mut report = DashedMergeReport::default();
     if all_lines.len() < MIN_DASHED_RUN_SEGMENTS {
         return report;

@@ -2140,6 +2140,7 @@ dependencies = [
  "ezpz",
  "flate2",
  "geo 0.34.0",
+ "getrandom 0.4.4",
  "hayro-interpret",
  "image",
  "krilla",

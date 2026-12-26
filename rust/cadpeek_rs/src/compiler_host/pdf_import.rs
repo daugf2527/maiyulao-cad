@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::pdf_curves::PdfCurveMode;
 use crate::pdf_images::PdfImageMode;
-use crate::pdf_ingest::{load_single_pdf_page_for_export_with_mode, PdfScaleMode};
+use crate::pdf_ingest::{load_single_pdf_page_for_export_with_mode, PdfMaterialization, PdfScaleMode};
 use crate::writeback::{publish_document_checked, PublishMode};
 
 /// Hybrid scanned-underlay heuristic: refuse silent DXF creation when more than half the sheet
@@ -33,7 +33,7 @@ fn parse_scale_mode(opts: Option<&Map<String, Value>>) -> Result<PdfScaleMode, S
         };
     }
     if let Some(n) = raw.as_f64() {
-        if n.is_finite() && n > 0.0 && n <= 1_000_000.0 {
+        if crate::pdf_ingest::valid_import_scale(n) {
             return Ok(PdfScaleMode::Fixed(n));
         }
     }
@@ -144,6 +144,14 @@ fn build_handoff_detail(
     })
 }
 
+fn import_flag(opts: Option<&Map<String, Value>>, key: &str) -> Result<bool, crate::error_classify::CadError> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(enabled)) => Ok(*enabled),
+        _ => Err(crate::error_classify::CadError::invalid_args(format!("{key} must be a boolean"))),
+    }
+}
+
 pub(super) fn import_pdf_in_process(
     pdf_path: &Path,
     out_path: &Path,
@@ -158,12 +166,22 @@ pub(super) fn import_pdf_in_process(
     let image_mode = parse_image_mode(opts)?;
     let allow_partial = parse_allow_partial_hybrid(opts);
 
+    let preserve_coincident_lines = import_flag(opts, "preserveCoincidentLines").map_err(|e| e.to_string())?;
+    let use_source_identity = import_flag(opts, "useSourceIdentity").map_err(|e| e.to_string())?;
+    if recover && use_source_identity {
+        return Err("InvalidArgs: useSourceIdentity requires visual mode".into());
+    }
     let mut outcome = load_single_pdf_page_for_export_with_mode(
         pdf_path,
         page,
         scale_mode,
         curve_mode,
-        image_mode == PdfImageMode::Sidecar,
+        PdfMaterialization {
+            capture_images: image_mode == PdfImageMode::Sidecar,
+            separate_dimensions: import_flag(opts, "separateDimensions").map_err(|e| e.to_string())?,
+            preserve_coincident_lines,
+            use_source_identity,
+        },
     )
     .map_err(|e| e.to_string())?;
     let is_hybrid_stamp_only =
@@ -228,11 +246,11 @@ pub(super) fn import_pdf_in_process(
         .skipped_raster_images
         .saturating_add(image_report.skipped_images);
 
+    crate::drawing::lineage::initialize(&mut outcome.doc)?;
     let doc = outcome.doc;
-    let is_dwg = format == "dwg";
     publish_document_checked(
         target,
-        is_dwg,
+        format == "dwg",
         PublishMode::CreateNew,
         None,
         &doc,
@@ -252,6 +270,9 @@ pub(super) fn import_pdf_in_process(
             stroked_text_rois: &stroked_text_rois,
         },
     );
+    if use_source_identity && crate::cad_trace::is_enabled() {
+        crate::drawing::lineage::trace_import(&doc, page);
+    }
     Ok(json!({
         "ok": true,
         "out_path": out_str,
@@ -276,6 +297,11 @@ pub(super) fn import_pdf_in_process(
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
         "stroked_text_rois": stroked_text_rois,
+        "dimension_nonplot_layer": outcome.dimension_layer,
+        "preserve_coincident_lines": preserve_coincident_lines,
+        "use_source_identity": use_source_identity,
+        "source_entities": outcome.source_entities,
+        "unattributed_entities": (outcome.vector_entities + outcome.text_entities).saturating_sub(outcome.source_entities),
         "recover_report": recover_report,
         "ai_handoff": ai_handoff,
         "mode": if recover { "recover" } else { "visual" },
@@ -341,6 +367,7 @@ pub(super) fn save_doc_as_in_process(
         crate::writeback::inventory::source(src_path, doc).map_err(String::from)?;
     }
     let mut doc: CadDocument = (*cached.doc).clone();
+    crate::drawing::lineage::append(&mut doc, Some(opened.version), Vec::new())?;
     if is_pdf {
         doc.version = DxfVersion::AC1027;
     }

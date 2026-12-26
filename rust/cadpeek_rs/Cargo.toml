@@ -89,6 +89,7 @@ miniz_oxide = "0.9"
 sha2 = "0.10"
 
 [dependencies]
+getrandom = "0.4"
 miniz_oxide = { version = "0.9", optional = true }
 sha2 = { version = "0.10", optional = true }
 acadrust = { workspace = true, features = ["render", "export"] }

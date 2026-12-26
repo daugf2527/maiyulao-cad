@@ -1039,83 +1039,6 @@ fn req_arg_str<'a>(args: &'a [Value], idx: usize, sig: &str) -> Result<&'a str, 
         .ok_or_else(|| format!("InvalidArgs: {sig} requires non-empty string at argument {idx}"))
 }
 
-/// Auto-enrich edit transaction operations against the loaded source document so
-/// callers can pass `{ op: "move", handle_hex: "A1", delta: [100, 0] }` without
-/// manually guessing `etype` or `move_insert` vs `move`.
-fn enrich_edit_operations(
-    src_path: &str,
-    tx_val: &Value,
-    cached_opt: Option<&std::sync::Arc<crate::doc_loader::CachedCadDoc>>,
-) -> Result<Value, String> {
-    let mut tx = tx_val.clone();
-    let Some(obj) = tx.as_object_mut() else {
-        return Err("InvalidArgs: edit transaction must be a JSON object".to_owned());
-    };
-    let needs_lookup = obj
-        .get("operations")
-        .and_then(Value::as_array)
-        .is_some_and(|ops| {
-            ops.iter().any(|op| {
-                let Some(o) = op.as_object() else {
-                    return false;
-                };
-                let name = o.get("op").and_then(Value::as_str).unwrap_or("");
-                matches!(name, "move" | "copy" | "rotate" | "scale" | "delete")
-                    && o.get("handle_hex").and_then(Value::as_str).is_some()
-            })
-        });
-    if !needs_lookup {
-        return Ok(tx);
-    }
-    let loaded;
-    let doc = match cached_opt {
-        Some(c) => &c.doc,
-        None => {
-            loaded = crate::doc_loader::load_cad_doc_cached_typed(src_path)
-                .map_err(|e| e.to_string())?;
-            &loaded.doc
-        }
-    };
-    if let Some(ops) = obj.get_mut("operations").and_then(Value::as_array_mut) {
-        for op_val in ops.iter_mut() {
-            let Some(op_obj) = op_val.as_object_mut() else {
-                continue;
-            };
-            let op_name = op_obj
-                .get("op")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            if !matches!(op_name.as_str(), "move" | "copy" | "rotate" | "scale" | "delete") {
-                continue;
-            }
-            let Some(hex_str) = op_obj.get("handle_hex").and_then(Value::as_str).map(str::to_owned) else {
-                continue;
-            };
-            let Ok(raw_h) = u64::from_str_radix(hex_str.trim(), 16) else {
-                continue;
-            };
-            let Some(ent) = doc.get_entity(acadrust::Handle::new(raw_h)) else {
-                continue;
-            };
-            let etype = ent.as_entity().entity_type().to_owned();
-            if let Some(ins) = cad_kernel::as_insert(ent) {
-                if op_name == "move" {
-                    op_obj.insert("op".into(), Value::String("move_insert".to_owned()));
-                    op_obj.remove("etype");
-                    op_obj.insert("block".into(), Value::String(ins.block_name.clone()));
-                } else {
-                    op_obj.insert("etype".into(), Value::String(etype));
-                    op_obj.insert("block".into(), Value::String(ins.block_name.clone()));
-                }
-            } else {
-                op_obj.insert("etype".into(), Value::String(etype));
-            }
-        }
-    }
-    Ok(tx)
-}
-
 fn commit_edit_in_process(
     src_path: &str,
     tx_val: &Value,
@@ -1123,7 +1046,6 @@ fn commit_edit_in_process(
     protect: Option<&Map<String, Value>>,
     preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
 ) -> Result<Value, String> {
-    let enriched = enrich_edit_operations(src_path, tx_val, preloaded.as_ref().map(|(c, _)| c))?;
     let protect_spec = crate::drawing::edit_lossy::ProtectSpec {
         layers: protect
             .map(|p| parse_string_list(p.get("layers")))
@@ -1134,7 +1056,7 @@ fn commit_edit_in_process(
     };
     crate::drawing::edit_lossy::edit_extended_with_cached(
         src_path,
-        &enriched,
+        tx_val,
         out_path,
         &protect_spec,
         preloaded,
@@ -1308,14 +1230,9 @@ pub(super) fn call_query_in_process(
     let expected_snapshot = opts
         .and_then(|o| o.get("snapshot_version"))
         .and_then(Value::as_str);
-    if let Some(source) = opts.and_then(|o| o.get("source")).and_then(Value::as_str) {
-        return crate::scene_ir::source::run(
-            path,
-            layout,
-            auto_rotate,
-            source,
-            crate::scene_ir::source::Action::Query { offset, limit },
-        );
+    if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
+        use crate::scene_ir::source::{from_options, Action};
+        return from_options(path, args, Action::Query { offset, limit }).map_err(String::from);
     }
     let group_hint = raw_group.and_then(canonical_query_group);
     let instances = crate::scene_ir::instance_mode(&etypes, instances, group_hint)?;
@@ -1517,6 +1434,10 @@ pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
+        use crate::scene_ir::source::{from_options, Action};
+        return from_options(path, args, Action::Measure).map_err(String::from);
+    }
     let layout = opts
         .and_then(|o| o.get("layout"))
         .and_then(Value::as_str)

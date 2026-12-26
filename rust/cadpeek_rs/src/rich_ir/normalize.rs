@@ -16,6 +16,8 @@
 //! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
+use super::origins::{OriginPath, Sources};
+pub(crate) use super::origins::PdfPrimitives;
 use super::{
     explode_bridge, linetype, raster_vpclip, ClipRegion, GradientFillMeta, HatchTilingLine,
     ResolvedColor, RichBuildOptions,
@@ -49,7 +51,8 @@ use acadrust::entities::attribute_definition::{
 };
 use crate::transform::Mat4;
 use acadrust::entities::hatch::HatchStyleType;
-use acadrust::entities::LwPolyline;
+use acadrust::entities::{AttributeEntity, LwPolyline};
+use acadrust::types::Vector3;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
@@ -1334,8 +1337,10 @@ struct RichBuildCtx<'a> {
     clips: Vec<ClipRegion>,
     primitives: Vec<RichPrimitive>,
     origins: super::Origins,
-    track_origins: bool,
-    origin_path: usize,
+    sources: Sources,
+    // Only vector backends with geometric (butt/miter) pen support opt in.
+    pdf: Option<PdfPrimitives>,
+    origin_path: OriginPath,
     trace_path: Vec<String>,
     next_label_group: u32,
     viewport_rendered: bool,
@@ -1483,6 +1488,12 @@ impl<'a> RichBuildCtx<'a> {
             .unwrap_or_else(|| raw.to_string());
         self.hidden_layer_entity_count += 1;
         *self.hidden_by_layer.entry(canon).or_insert(0) += 1;
+    }
+
+    fn note_walk_limit(&mut self) {
+        if let Some(pdf) = &mut self.pdf {
+            pdf.walk_limited = true;
+        }
     }
 
     fn note_unsupported(&mut self, kind: &'static str) {
@@ -2768,6 +2779,8 @@ impl<'a> RichBuildCtx<'a> {
                 let eff_mat = eff_mat.mul(&Mat4::translation(-ib.x, -ib.y, -ib.z));
 
                 let old_doc = self.doc;
+                let old_origin = self.origin_path;
+                self.origin_path = self.sources.xref(old_origin, prep.prep_id, xref);
                 let old_path = std::mem::replace(&mut self.parent_path, &xref.resolved_path);
                 let prefix = format!("{}|", xref.block_name.to_ascii_lowercase());
                 let old_frozen = std::mem::take(&mut self.vp_frozen_layers);
@@ -2839,6 +2852,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
 
                 self.doc = old_doc;
+                self.origin_path = old_origin;
                 self.parent_path = old_path;
                 self.vp_frozen_layers = old_frozen;
                 self.vp_layer_overrides = old_overrides;
@@ -2900,17 +2914,10 @@ impl<'a> RichBuildCtx<'a> {
         stack: &mut Vec<String>,
     ) {
         let start = self.primitives.len();
-        let n = self.origins.ranges.len();
         self.emit_entity(e, ctx, stack);
         let end = self.primitives.len();
         crate::cad_trace!("render.visit", "handle"=>format!("{:X}", e.common().handle.value()),
             "type"=>crate::dxftype_name(e), "path"=>self.trace_path, "primitives"=>end-start);
-        // Never attribute nested emissions or synthetic null handles to their container.
-        if self.track_origins && start < end && n == self.origins.ranges.len() && !cad_kernel::is_insert(e)
-            && !e.common().handle.is_null()
-        {
-            self.origins.ranges.push((start..end, e.common().handle.value(), self.origin_path));
-        }
     }
 
     fn emit_entity(
@@ -2985,12 +2992,38 @@ impl<'a> RichBuildCtx<'a> {
             return self.skip_entity(e, "text_only");
         }
 
+        self.emit_placed_entity(e, EntityPlacement {
+            world,
+            mat,
+            eff_layer,
+            eff_layer_lower,
+            parent_color,
+            parent_lt,
+            walked_color: None,
+            clip_id,
+            depth,
+        }, stack);
+    }
+
+    fn emit_placed_entity(
+        &mut self,
+        e: &EntityType,
+        placement: EntityPlacement<'_>,
+        stack: &mut Vec<String>,
+    ) {
+        let EntityPlacement {
+            world, mat, eff_layer, eff_layer_lower, parent_color, parent_lt, walked_color,
+            clip_id, depth,
+        } = placement;
+        let c = e.common();
         let eff_layer_states: &HashMap<String, LayerState> = if self.vp_layer_overrides.is_empty() {
             &self.layer_states
         } else {
             &self.vp_layer_overrides
         };
-        let eff_color = resolve_entity_color(c.color, &eff_layer_lower, eff_layer_states, parent_color);
+        let eff_color = walked_color.unwrap_or_else(|| {
+            resolve_entity_color(c.color, &eff_layer_lower, eff_layer_states, parent_color)
+        });
         let lw_mm_x100 = resolve_lineweight_mm_x100(c.line_weight, &eff_layer_lower, eff_layer_states);
         let mat_scale = mat.scale_est().max(1e-9);
         let px_scale = self.px_per_unit * mat_scale;
@@ -3035,7 +3068,28 @@ impl<'a> RichBuildCtx<'a> {
             depth,
         };
 
+        let start = self.primitives.len();
         self.dispatch_emit_ctx(&ctx, stack);
+        if !matches!(self.origin_path, OriginPath::Off) && !cad_kernel::is_insert(e) {
+            self.record_origin(start, c, cad_kernel::dxftype_name(e), eff_layer);
+        }
+    }
+
+    fn record_origin(&mut self, start: usize, c: &acadrust::entities::EntityCommon, kind: &'static str, layer: &str) {
+        let span = start..self.primitives.len();
+        if span.is_empty() {
+            return;
+        }
+        let handle = c.handle.value();
+        match self.origin_path {
+            OriginPath::Off => {}
+            OriginPath::Indexed(path) => self.origins.runs.record(span, (handle != 0).then_some((handle, path))),
+            OriginPath::Pdf { .. } => {
+                if let Some(pdf) = &mut self.pdf {
+                    self.origin_path.record(&mut self.sources, pdf, span, (c, kind, layer));
+                }
+            }
+        }
     }
 
     fn dispatch_emit_ctx(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
@@ -3064,9 +3118,7 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Leader(_) | EntityType::MultiLeader(_) => {
                 self.emit_leader_or_multileader(ctx)
             }
-            EntityType::Dimension(_) | EntityType::Table(_) => {
-                self.emit_dimension_or_table(ctx, stack)
-            }
+            EntityType::Dimension(_) | EntityType::Table(_) => self.emit_dimension_or_table(ctx, stack),
             EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
@@ -3103,7 +3155,6 @@ impl<'a> RichBuildCtx<'a> {
         let e = visit.entity;
         let c = e.common();
         let start = self.primitives.len();
-        let n = self.origins.ranges.len();
         let eff_layer = visit.effective_layer;
         let eff_layer_lower = eff_layer.to_ascii_lowercase();
         if !self.include_nonplot && visit.nonplot_in_source {
@@ -3133,72 +3184,25 @@ impl<'a> RichBuildCtx<'a> {
             self.skip_entity(e, "text_only");
             return;
         }
-        let world = visit.world_mat;
-        let mat = visit.mat2d;
-        let eff_layer_states: &HashMap<String, LayerState> = if self.vp_layer_overrides.is_empty() {
-            &self.layer_states
+        let walked_color = if self.in_xref && !self.vp_layer_overrides.is_empty() {
+            None
         } else {
-            &self.vp_layer_overrides
+            Some(kernel_color_to_rich(visit.color))
         };
-        let eff_color = if self.in_xref && !self.vp_layer_overrides.is_empty() {
-            resolve_entity_color(c.color, &eff_layer_lower, eff_layer_states, parent_color)
-        } else {
-            kernel_color_to_rich(visit.color)
-        };
-        let lw_mm_x100 = resolve_lineweight_mm_x100(c.line_weight, &eff_layer_lower, eff_layer_states);
-        let mat_scale = mat.scale_est().max(1e-9);
-        let px_scale = self.px_per_unit * mat_scale;
-        let lt_name = self.resolve_entity_linetype_name(e, &eff_layer_lower, parent_lt);
-        let alpha_u8 = resolve_entity_alpha(
-            c.transparency,
-            &eff_layer_lower,
-            eff_layer_states,
-            self.parent_alpha,
-        );
-        let world_lt_scale = if c.linetype_scale.is_finite() && c.linetype_scale.abs() > 0.0 {
-            c.linetype_scale.abs() * self.global_lt_scale * self.vp_lt_scale
-        } else {
-            self.global_lt_scale * self.vp_lt_scale
-        };
-        let style_id = self.styles.intern_ref(
-            eff_layer,
-            eff_color,
-            alpha_u8,
-            lw_mm_x100,
-            &lt_name,
-            StyleEntry::encode_lt_scale(world_lt_scale),
-        );
-        let emit_ctx = EmitCtx {
-            e,
-            c,
-            world,
-            mat,
-            mat_scale,
-            px_scale,
+        self.emit_placed_entity(e, EntityPlacement {
+            world: visit.world_mat,
+            mat: visit.mat2d,
             eff_layer,
             eff_layer_lower,
             parent_color,
-            eff_color,
-            lw_mm_x100,
-            lt_name,
-            alpha_u8,
-            style_id,
+            parent_lt,
+            walked_color,
             clip_id,
             depth: visit.depth,
-        };
-        self.dispatch_emit_ctx(&emit_ctx, stack);
+        }, stack);
         let end = self.primitives.len();
         crate::cad_trace!("render.visit", "handle"=>format!("{:X}", c.handle.value()),
             "type"=>crate::dxftype_name(e), "path"=>self.trace_path, "primitives"=>end-start);
-        if self.track_origins
-            && start < end
-            && n == self.origins.ranges.len()
-            && !c.handle.is_null()
-        {
-            self.origins
-                .ranges
-                .push((start..end, c.handle.value(), self.origin_path));
-        }
     }
 
     fn emit_walked_attrib(
@@ -3217,48 +3221,10 @@ impl<'a> RichBuildCtx<'a> {
                 return;
             }
         }
-        let underlined = cad_text_has_underline(&att.value);
-        let txt = self.decode_ctx.extract_attrib_text(
-            self.doc,
-            att,
-            self.style_font_name(&att.text_style),
-        );
-        if txt.is_empty() {
+        let Some(label) = self.attribute_label(att) else {
             self.skipped(att.common.handle.value(), "ATTRIB", "empty_text");
             return;
-        }
-        let mat = visit.mat2d;
-        let mat_scale = mat.scale_est().max(1e-9);
-        let (wf, eff_h) = resolve_style_wf_h(
-            &self.text_styles,
-            &att.text_style,
-            Some(att.width_factor),
-            att.height,
-            0.88,
-        );
-        let v_align = match att.vertical_alignment {
-            AttVAlign::Top => 1.0f32,
-            AttVAlign::Middle => 0.5f32,
-            _ => 0.0f32,
         };
-        let (align_x, align_y, use_ap) = match att.horizontal_alignment {
-            AttHAlign::Center => (0.5f32, v_align, true),
-            AttHAlign::Middle => (0.5f32, 0.5f32, true),
-            AttHAlign::Right => (1.0f32, v_align, true),
-            _ => (
-                0.0f32,
-                v_align,
-                matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
-            ),
-        };
-        let ap_ok = use_ap
-            && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
-        let pt = if ap_ok {
-            att.alignment_point
-        } else {
-            att.insertion_point
-        };
-        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z);
         let a_color = if self.in_xref && !self.vp_layer_overrides.is_empty() {
             resolve_entity_color(
                 att.common.color,
@@ -3269,49 +3235,165 @@ impl<'a> RichBuildCtx<'a> {
         } else {
             kernel_color_to_rich(visit.color)
         };
-        let a_style = self.styles.intern(StyleEntry {
-            layer_name: a_layer.to_string(),
-            color: a_color,
-            alpha: resolve_entity_alpha(
-                att.common.transparency,
-                &a_layer_lower,
-                &self.layer_states,
-                parent_alpha,
-            ),
-            lineweight_mm_x100: None,
-            linetype_name: "continuous".to_string(),
-            linetype_scale_bits: StyleEntry::encode_lt_scale(1.0),
-        });
-        let (wx, wy) = mat.apply(ox, oy);
-        let arot = effective_text_rot_wcs(att.rotation, att.normal, &mat);
-        let (pf, bf) = self.style_font_pair(&att.text_style);
-        let a_handle = if att.common.handle.is_null() {
-            None
-        } else {
-            Some(format!("{:X}", att.common.handle.value()))
+        let style = self.attached_attribute_style(att, a_layer, &a_layer_lower, a_color, parent_alpha);
+        let mat = visit.mat2d;
+        let start = self.primitives.len();
+        self.emit_attribute_label(label, mat, mat.scale_est().max(1e-9), style, clip_id);
+        self.record_origin(start, &att.common, "ATTRIB", a_layer);
+    }
+
+    fn attached_attribute_style(
+        &mut self,
+        att: &AttributeEntity,
+        layer: &str,
+        layer_lower: &str,
+        color: ResolvedColor,
+        parent_alpha: u8,
+    ) -> StyleId {
+        let alpha = resolve_entity_alpha(
+            att.common.transparency,
+            layer_lower,
+            &self.layer_states,
+            parent_alpha,
+        );
+        self.styles.intern_ref(
+            layer, color, alpha, None, "continuous", StyleEntry::encode_lt_scale(1.0),
+        )
+    }
+
+    fn attribute_label<'b>(&self, att: &'b AttributeEntity) -> Option<AttributeLabel<'b>> {
+        let text = self.decode_ctx.extract_attrib_text(
+            self.doc,
+            att,
+            self.style_font_name(&att.text_style),
+        );
+        if text.is_empty() {
+            return None;
+        }
+        Some(AttributeLabel {
+            text,
+            underlined: cad_text_has_underline(&att.value),
+            text_style: &att.text_style,
+            width_factor: att.width_factor,
+            height: att.height,
+            horizontal_alignment: att.horizontal_alignment,
+            vertical_alignment: att.vertical_alignment,
+            alignment_point: att.alignment_point,
+            insertion_point: att.insertion_point,
+            normal: att.normal,
+            rotation: att.rotation,
+            handle: att.common.handle,
+            etype: "ATTRIB",
+        })
+    }
+
+    fn emit_attribute_label(
+        &mut self,
+        label: AttributeLabel<'_>,
+        mat: SceneMat2D,
+        mat_scale: f64,
+        style: StyleId,
+        clip_id: Option<u32>,
+    ) {
+        let (width_factor, height) = resolve_style_wf_h(
+            &self.text_styles,
+            label.text_style,
+            Some(label.width_factor),
+            label.height,
+            0.88,
+        );
+        let v_align = match label.vertical_alignment {
+            AttVAlign::Top => 1.0f32,
+            AttVAlign::Middle => 0.5f32,
+            _ => 0.0f32,
         };
+        let (align_x, align_y, use_ap) = match label.horizontal_alignment {
+            AttHAlign::Center => (0.5f32, v_align, true),
+            AttHAlign::Middle => (0.5f32, 0.5f32, true),
+            AttHAlign::Right => (1.0f32, v_align, true),
+            _ => (
+                0.0f32,
+                v_align,
+                matches!(label.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
+            ),
+        };
+        let ap_ok = use_ap
+            && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6);
+        let pt = if ap_ok {
+            label.alignment_point
+        } else {
+            label.insertion_point
+        };
+        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
+        let (wx, wy) = mat.apply(ox, oy);
+        let (primary_font, big_font) = self.style_font_pair(label.text_style);
         self.primitives.push(RichPrimitive::PositionedText(Box::new(
             crate::rich_ir::PositionedTextData {
-                text: txt,
+                text: label.text,
                 anchor_world: [wx, wy],
-                height_world: eff_h * mat_scale,
-                width_factor: wf,
-                rotation_rad: arot,
+                height_world: height * mat_scale,
+                width_factor,
+                rotation_rad: effective_text_rot_wcs(label.rotation, label.normal, &mat),
                 align_x,
                 align_y,
-                underlined,
-                primary_font: pf,
-                big_font: bf,
-                etype: "ATTRIB",
-                handle: a_handle,
+                underlined: label.underlined,
+                primary_font,
+                big_font,
+                etype: label.etype,
+                handle: (!label.handle.is_null()).then(|| format!("{:X}", label.handle.value())),
                 is_label: true,
                 label_group: None,
                 group_full_text: None,
                 group_anchor_world: None,
-                style: a_style,
+                style,
                 clip_id,
             },
         )));
+    }
+
+    /// Keep the sampled centerline when a single geometric pen can draw the
+    /// original outline. The final vertex of an open line has no outgoing segment.
+    fn emit_geometric_stroke(
+        &mut self,
+        vertices: &[(f64, f64, f64, f64)],
+        closed: bool,
+        ctx: &EmitCtx<'_>,
+    ) -> bool {
+        let Some(pdf) = self.pdf.as_mut() else {
+            return false;
+        };
+        let Some(&(_, _, width, _)) = vertices.first() else {
+            return false;
+        };
+        let page_width = (width * self.px_per_unit) as f32;
+        if vertices.len() < 2
+            || vertices.len() > crate::fidelity_ext::DEFAULT_POLYLINE_CHUNK_SIZE
+            || !width.is_finite()
+            || width <= 0.0
+            || !page_width.is_finite()
+            || page_width <= 0.0
+        {
+            return false;
+        }
+        let segments = vertices.len() - usize::from(!closed);
+        if vertices[..segments].iter().any(|&(_, _, start, end)| start != width || end != width)
+            || vertices.iter().any(|&(x, y, _, _)| !x.is_finite() || !y.is_finite())
+            || !vertices.windows(2).any(|p| p[0].0 != p[1].0 || p[0].1 != p[1].1)
+        {
+            return false;
+        }
+        pdf.geometric_strokes.push(self.primitives.len());
+        self.primitives.push(RichPrimitive::StrokePolyline {
+            pts: vertices.iter().map(|&(x, y, _, _)| [x, y]).collect(),
+            closed,
+            style: ctx.style_id,
+            width_mul: 1.0,
+            constant_width_world: width,
+            force_solid: true,
+            explicit_dash_px: None,
+            clip_id: ctx.clip_id,
+        });
+        true
     }
 
     fn emit_linear_or_polyline(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
@@ -3364,6 +3446,14 @@ impl<'a> RichBuildCtx<'a> {
                     if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w_px >= 0.75) {
                         let wverts =
                             tessellate_wide_lwpolyline_world(lp, &spec, mat_scale, px_scale);
+                        if !is_dashed
+                            && self.pdf.is_some()
+                            && mat.is_conformal()
+                            && SceneMat2D::projected(spec.plane).is_conformal()
+                            && self.emit_geometric_stroke(&wverts, lp.is_closed, ctx)
+                        {
+                            return;
+                        }
                         let quads = build_var_width_quads(&wverts, lp.is_closed);
                         if !quads.is_empty() {
                             let contours: Vec<Vec<[f64; 2]>> = quads
@@ -3498,34 +3588,23 @@ impl<'a> RichBuildCtx<'a> {
     }
 
     fn emit_conic_entity(&mut self, ctx: &EmitCtx<'_>) {
-        let &EmitCtx {
-            e,
-            c,
-            world,
-            px_scale,
-            style_id,
-            clip_id,
-            ..
-        } = ctx;
+        let &EmitCtx { e, c, world, px_scale, style_id, clip_id, .. } = ctx;
         let lt_name = ctx.lt_name.as_str();
-        match e {
+        let Some(ex) = crate::entity_geom::conic::extract_conic(e, &world) else {
+            if !matches!(e, EntityType::Ellipse(_)) {
+                self.note_unsupported(cad_kernel::dxftype_name(e));
+            }
+            return self.skip_entity(e, "invalid_conic");
+        };
+        let (span_px, minimum) = match e {
             EntityType::Circle(ci) => {
-                let r = ci.radius.abs();
-                let r_px = r * px_scale;
-                if self.subpixel_cull && r_px < 0.25 {
+                let r_px = ci.radius.abs() * px_scale;
+                if self.pdf.is_none() && self.subpixel_cull && r_px < 0.25 {
                     return self.skip_entity(e, "subpixel");
                 }
-                let Some(ex) = crate::entity_geom::conic::extract_circle(ci, &world) else {
-                    self.note_unsupported("CIRCLE");
-                    return self.skip_entity(e, "invalid_conic");
-                };
-                let is_complex_lt = self.expand_complex_linetypes
-                    && self
-                        .complex_linetypes
-                        .get(&lt_name.to_ascii_lowercase())
-                        .map(|lt| linetype::is_complex_linetype(lt))
-                        .unwrap_or(false);
-                if ex.is_uniform_circle && !is_complex_lt {
+                let complex = self.expand_complex_linetypes
+                    && self.complex_linetypes.contains_key(&lt_name.to_ascii_lowercase());
+                if ex.is_uniform_circle && !complex {
                     self.primitives.push(RichPrimitive::Circle {
                         center: ex.arc.center.into(),
                         radius: ex.arc.u.0.hypot(ex.arc.u.1),
@@ -3534,49 +3613,35 @@ impl<'a> RichBuildCtx<'a> {
                         force_solid: false,
                         clip_id,
                     });
-                } else {
-                    let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
-                    let pts = self.curves.samples(ex.arc, steps, false);
-                    self.emit_polyline_with_linetype(
-                        pts,
-                        true,
-                        PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
-                    );
+                    return;
                 }
+                (r_px * TAU, 12)
             }
             EntityType::Arc(ar) => {
-                let Some(ex) = crate::entity_geom::conic::extract_arc(ar, &world) else {
-                    self.note_unsupported("ARC");
-                    return self.skip_entity(e, "invalid_conic");
-                };
                 let arc_px = ar.radius.abs() * ex.arc.sweep * px_scale;
                 if self.subpixel_cull && arc_px < 0.3 {
                     return self.skip_entity(e, "subpixel");
                 }
-                let steps =
-                    ((arc_px / 3.0).ceil() as usize).clamp(if ex.is_closed { 12 } else { 6 }, 72);
-                let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
-                self.emit_polyline_with_linetype(
-                    pts,
-                    ex.is_closed,
-                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
-                );
+                (arc_px, if ex.is_closed { 12 } else { 6 })
             }
-            EntityType::Ellipse(el) => {
-                let Some(ex) = crate::entity_geom::conic::extract_ellipse(el, &world) else {
-                    return self.skip_entity(e, "invalid_conic");
-                };
-                let steps =
-                    ((ex.major_radius * ex.arc.sweep * self.px_per_unit / 3.0).ceil() as usize)
-                        .clamp(12, 72);
-                let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
-                self.emit_polyline_with_linetype(
-                    pts,
-                    ex.is_closed,
-                    PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
-                );
+            EntityType::Ellipse(_) => (ex.major_radius * ex.arc.sweep * self.px_per_unit, 12),
+            _ => return,
+        };
+        let steps = ((span_px / 3.0).ceil() as usize).clamp(minimum, 72);
+        let pts = self.curves.samples(ex.arc, steps, !ex.is_closed);
+        let index = self.primitives.len();
+        self.emit_polyline_with_linetype(
+            pts,
+            ex.is_closed,
+            PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
+        );
+        // Complex linetypes expand into segments and text. Never replace those.
+        if let Some(pdf) = &mut self.pdf {
+            if matches!(e, EntityType::Arc(_)) && !ex.is_closed
+                && matches!(self.primitives.get(index), Some(RichPrimitive::StrokePolyline { .. }))
+            {
+                pdf.arcs.push((index, ex.arc));
             }
-            _ => {}
         }
     }
 
@@ -4127,7 +4192,7 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Dimension(d) => {
                 let base = d.base();
                 let bname = base.block_name.trim();
-                if !bname.is_empty() && self.doc.block_records.get(bname).is_some() {
+                if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
@@ -4505,68 +4570,8 @@ impl<'a> RichBuildCtx<'a> {
                 if att.flags.invisible {
                     return self.skip_entity(e, "attribute_hidden");
                 }
-                let underlined = cad_text_has_underline(&att.value);
-                let txt = self.decode_ctx.extract_attrib_text(
-                    self.doc,
-                    att,
-                    self.style_font_name(&att.text_style),
-                );
-                if !txt.is_empty() {
-                    let (wf, eff_h) = resolve_style_wf_h(
-                        &self.text_styles,
-                        &att.text_style,
-                        Some(att.width_factor),
-                        att.height,
-                        0.88,
-                    );
-                    let v_align = match att.vertical_alignment {
-                        AttVAlign::Top => 1.0f32,
-                        AttVAlign::Middle => 0.5f32,
-                        _ => 0.0f32,
-                    };
-                    let (align_x, align_y, use_ap) = match att.horizontal_alignment {
-                        AttHAlign::Center => (0.5f32, v_align, true),
-                        AttHAlign::Middle => (0.5f32, 0.5f32, true),
-                        AttHAlign::Right => (1.0f32, v_align, true),
-                        _ => (
-                            0.0f32,
-                            v_align,
-                            matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
-                        ),
-                    };
-                    let ap_ok = use_ap
-                        && (att.alignment_point.x.abs() > 1e-6
-                            || att.alignment_point.y.abs() > 1e-6);
-                    let pt = if ap_ok {
-                        att.alignment_point
-                    } else {
-                        att.insertion_point
-                    };
-                    let (ox, oy) =
-                        cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z);
-                    let (wx, wy) = mat.apply(ox, oy);
-                    let arot = effective_text_rot_wcs(att.rotation, att.normal, &mat);
-                    let (pf, bf) = self.style_font_pair(&att.text_style);
-                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
-                        text: txt,
-                        anchor_world: [wx, wy],
-                        height_world: eff_h * mat_scale,
-                        width_factor: wf,
-                        rotation_rad: arot,
-                        align_x,
-                        align_y,
-                        underlined,
-                        primary_font: pf,
-                        big_font: bf,
-                        etype: "ATTRIB",
-                        handle: handle_hex(),
-                        is_label: true,
-                        label_group: None,
-                        group_full_text: None,
-                        group_anchor_world: None,
-                        style: style_id,
-                        clip_id,
-                    })));
+                if let Some(label) = self.attribute_label(att) {
+                    self.emit_attribute_label(label, mat, mat_scale, style_id, clip_id);
                 }
             }
             EntityType::AttributeDefinition(attdef) => {
@@ -4594,66 +4599,22 @@ impl<'a> RichBuildCtx<'a> {
                 if txt.is_empty() {
                     return self.skip_entity(e, "empty_text");
                 }
-                {
-                    let (wf, eff_h) = resolve_style_wf_h(
-                        &self.text_styles,
-                        &attdef.text_style,
-                        Some(attdef.width_factor),
-                        attdef.height,
-                        0.88,
-                    );
-                    let v_align = match attdef.vertical_alignment {
-                        AttVAlign::Top => 1.0f32,
-                        AttVAlign::Middle => 0.5f32,
-                        _ => 0.0f32,
-                    };
-                    let (align_x, align_y, use_ap) = match attdef.horizontal_alignment {
-                        AttHAlign::Center => (0.5f32, v_align, true),
-                        AttHAlign::Middle => (0.5f32, 0.5f32, true),
-                        AttHAlign::Right => (1.0f32, v_align, true),
-                        _ => (
-                            0.0f32,
-                            v_align,
-                            matches!(
-                                attdef.vertical_alignment,
-                                AttVAlign::Top | AttVAlign::Middle
-                            ),
-                        ),
-                    };
-                    let ap_ok = use_ap
-                        && (attdef.alignment_point.x.abs() > 1e-6
-                            || attdef.alignment_point.y.abs() > 1e-6);
-                    let pt = if ap_ok {
-                        attdef.alignment_point
-                    } else {
-                        attdef.insertion_point
-                    };
-                    let (ox, oy) =
-                        cad_kernel::transform::ocs_to_wcs_2d(attdef.normal, pt.x, pt.y, pt.z);
-                    let (wx, wy) = mat.apply(ox, oy);
-                    let arot = effective_text_rot_wcs(attdef.rotation, attdef.normal, &mat);
-                    let (pf, bf) = self.style_font_pair(&attdef.text_style);
-                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
-                        text: txt,
-                        anchor_world: [wx, wy],
-                        height_world: eff_h * mat_scale,
-                        width_factor: wf,
-                        rotation_rad: arot,
-                        align_x,
-                        align_y,
-                        underlined,
-                        primary_font: pf,
-                        big_font: bf,
-                        etype: "ATTDEF",
-                        handle: handle_hex(),
-                        is_label: true,
-                        label_group: None,
-                        group_full_text: None,
-                        group_anchor_world: None,
-                        style: style_id,
-                        clip_id,
-                    })));
-                }
+                let label = AttributeLabel {
+                    text: txt,
+                    underlined,
+                    text_style: &attdef.text_style,
+                    width_factor: attdef.width_factor,
+                    height: attdef.height,
+                    horizontal_alignment: attdef.horizontal_alignment,
+                    vertical_alignment: attdef.vertical_alignment,
+                    alignment_point: attdef.alignment_point,
+                    insertion_point: attdef.insertion_point,
+                    normal: attdef.normal,
+                    rotation: attdef.rotation,
+                    handle: attdef.common.handle,
+                    etype: "ATTDEF",
+                };
+                self.emit_attribute_label(label, mat, mat_scale, style_id, clip_id);
             }
             _ => {}
         }
@@ -5021,11 +4982,13 @@ impl<'a> RichBuildCtx<'a> {
                     cad_kernel::MAX_MINSERT_DIM,
                 );
                 if truncated {
+                    self.note_walk_limit();
                     self.skip_entity(e, "array_limit");
                 }
                 let tracing = crate::cad_trace::is_enabled();
                 let attr_cell = se3_cells.first().filter(|_| tracing && !ins.attributes.is_empty())
                     .map(|cell| cell.instance_key(ins));
+                let mut attr_path = self.origin_path;
                 for cell in se3_cells {
                     let sub_mat = world.mul(&cell.mat4);
                     let child_clip = if let Some((clip, base)) = clip_base
@@ -5047,9 +5010,9 @@ impl<'a> RichBuildCtx<'a> {
                     if tracing {
                         self.trace_path.push(cell.instance_key(ins));
                     }
-                    if self.track_origins {
-                        self.origins.paths.push((parent, ins.block_name.clone(), cell.instance_key(ins)));
-                        self.origin_path = self.origins.paths.len();
+                    self.origin_path = parent.enter(&mut self.origins, ins, &cell, &mut self.sources);
+                    if cell.row == 0 && cell.col == 0 {
+                        attr_path = self.origin_path;
                     }
                     self.visit_block(
                         &ins.block_name,
@@ -5075,18 +5038,13 @@ impl<'a> RichBuildCtx<'a> {
                 if let Some(cell) = attr_cell {
                     self.trace_path.push(cell);
                 }
+                let previous = std::mem::replace(&mut self.origin_path, attr_path);
                 for att in &ins.attributes {
                     if att.flags.invisible || att.common.invisible {
                         self.skipped(att.common.handle.value(), "ATTRIB", "attribute_hidden");
                         continue;
                     }
-                    let underlined = cad_text_has_underline(&att.value);
-                    let txt = self.decode_ctx.extract_attrib_text(
-                        self.doc,
-                        att,
-                        self.style_font_name(&att.text_style),
-                    );
-                    if !txt.is_empty() {
+                    if let Some(label) = self.attribute_label(att) {
                         let att_inherited = att.common.layer.is_empty() || att.common.layer == "0";
                         let a_layer = cad_kernel::effective_child_layer(&att.common.layer, eff_layer, depth + 1);
                         let a_layer_lower = a_layer.to_ascii_lowercase();
@@ -5115,89 +5073,23 @@ impl<'a> RichBuildCtx<'a> {
                                 continue;
                             }
                         }
-                        let (wf, eff_h) = resolve_style_wf_h(
-                            &self.text_styles,
-                            &att.text_style,
-                            Some(att.width_factor),
-                            att.height,
-                            0.88,
-                        );
-                        let v_align = match att.vertical_alignment {
-                            AttVAlign::Top => 1.0f32,
-                            AttVAlign::Middle => 0.5f32,
-                            _ => 0.0f32,
-                        };
-                        let (align_x, align_y, use_ap) = match att.horizontal_alignment {
-                            AttHAlign::Center => (0.5f32, v_align, true),
-                            AttHAlign::Middle => (0.5f32, 0.5f32, true),
-                            AttHAlign::Right => (1.0f32, v_align, true),
-                            _ => (
-                                0.0f32,
-                                v_align,
-                                matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
-                            ),
-                        };
-                        let ap_ok = use_ap
-                            && (att.alignment_point.x.abs() > 1e-6
-                                || att.alignment_point.y.abs() > 1e-6);
-                        let pt = if ap_ok {
-                            att.alignment_point
-                        } else {
-                            att.insertion_point
-                        };
-                        let (ox, oy) =
-                            cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z);
                         let a_color = resolve_entity_color(
                             att.common.color,
                             &a_layer_lower,
                             &self.layer_states,
                             eff_color,
                         );
-                        let a_style = self.styles.intern(StyleEntry {
-                            layer_name: a_layer.to_string(),
-                            color: a_color,
-                            alpha: resolve_entity_alpha(
-                                att.common.transparency,
-                                &a_layer_lower,
-                                &self.layer_states,
-                                alpha_u8,
-                            ),
-                            lineweight_mm_x100: None,
-                            linetype_name: "continuous".to_string(),
-                            linetype_scale_bits: StyleEntry::encode_lt_scale(1.0),
-                        });
-                        let (wx, wy) = mat.apply(ox, oy);
-                        let arot = effective_text_rot_wcs(att.rotation, att.normal, &mat);
-                        let (pf, bf) = self.style_font_pair(&att.text_style);
-                        let a_handle = if att.common.handle.is_null() {
-                            None
-                        } else {
-                            Some(format!("{:X}", att.common.handle.value()))
-                        };
-                        self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
-                            text: txt,
-                            anchor_world: [wx, wy],
-                            height_world: eff_h * mat_scale,
-                            width_factor: wf,
-                            rotation_rad: arot,
-                            align_x,
-                            align_y,
-                            underlined,
-                            primary_font: pf,
-                            big_font: bf,
-                            etype: "ATTRIB",
-                            handle: a_handle,
-                            is_label: true,
-                            label_group: None,
-                            group_full_text: None,
-                            group_anchor_world: None,
-                            style: a_style,
-                            clip_id,
-                        })));
+                        let style = self.attached_attribute_style(
+                            att, a_layer, &a_layer_lower, a_color, alpha_u8,
+                        );
+                        let start = self.primitives.len();
+                        self.emit_attribute_label(label, mat, mat_scale, style, clip_id);
+                        self.record_origin(start, &att.common, "ATTRIB", a_layer);
                     } else {
                         self.skipped(att.common.handle.value(), "ATTRIB", "empty_text");
                     }
                 }
+                self.origin_path = previous;
                 if trace_attr {
                     self.trace_path.pop();
                 }
@@ -5511,6 +5403,36 @@ struct CustomEmitCtx {
     skip_texts: bool,
 }
 
+/// Inputs already resolved by the scene walker or a synthetic child traversal.
+struct EntityPlacement<'b> {
+    world: Mat4,
+    mat: SceneMat2D,
+    eff_layer: &'b str,
+    eff_layer_lower: String,
+    parent_color: ResolvedColor,
+    parent_lt: &'b str,
+    walked_color: Option<ResolvedColor>,
+    clip_id: Option<u32>,
+    depth: usize,
+}
+
+/// Decoded ATTRIB or ATTDEF with its original anchor and identity.
+struct AttributeLabel<'b> {
+    text: String,
+    underlined: bool,
+    text_style: &'b str,
+    width_factor: f64,
+    height: f64,
+    horizontal_alignment: AttHAlign,
+    vertical_alignment: AttVAlign,
+    alignment_point: Vector3,
+    insertion_point: Vector3,
+    normal: Vector3,
+    rotation: f64,
+    handle: Handle,
+    etype: &'static str,
+}
+
 struct EmitCtx<'b> {
     e: &'b EntityType,
     c: &'b acadrust::entities::EntityCommon,
@@ -5549,7 +5471,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
     opts: &RichBuildOptions,
 ) -> RichSceneIR {
     let font = crate::render::load_font(None);
-    normalize_layout(doc, parent_path, prepared, opts, font.as_deref(), true)
+    normalize_layout(doc, parent_path, prepared, opts, font.as_deref(), LayoutOutput::Indexed).0
 }
 
 pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
@@ -5560,7 +5482,77 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
 ) -> RichSceneIR {
     // Direct paint/export consumers never build the canonical index.
-    normalize_layout(doc, parent_path, prepared, opts, layout_font, false)
+    normalize_layout(doc, parent_path, prepared, opts, layout_font, LayoutOutput::Paint).0
+}
+
+enum LayoutOutput {
+    Indexed,
+    Paint,
+    Pdf,
+    OriginIndex(Option<u128>),
+}
+
+impl LayoutOutput {
+    fn origins(
+        self,
+        doc: &CadDocument,
+        path: &Path,
+        prepared: &PreparedLayout<'_>,
+    ) -> (Sources, OriginPath, Option<PdfPrimitives>) {
+        let mut sources = Sources::default();
+        match self {
+            Self::Paint => return (sources, OriginPath::Off, None),
+            Self::Indexed => return (sources, OriginPath::Indexed(0), None),
+            Self::OriginIndex(filter) => sources.collect(&prepared.resolved_xrefs, filter),
+            Self::Pdf if crate::cad_trace::is_enabled() && crate::cad_trace::is_recording_flow() => {
+                sources.collect(&prepared.resolved_xrefs, None);
+            }
+            Self::Pdf => {}
+        }
+        let origin = sources.host(doc, path, &prepared.raw_layout);
+        (sources, origin, Some(PdfPrimitives::default()))
+    }
+}
+
+pub(crate) fn build_for_pdf<'a>(
+    doc: &'a CadDocument,
+    parent_path: &'a Path,
+    prepared: &'a PreparedLayout<'a>,
+    opts: &RichBuildOptions,
+    layout_font: Option<&'a crate::lazy_font::LazyFont>,
+) -> (RichSceneIR, PdfPrimitives) {
+    let (scene, mut pdf) = normalize_layout(doc, parent_path, prepared, opts, layout_font, LayoutOutput::Pdf);
+    if let Some(rows) = pdf.instances.take() {
+        super::origins::log_placements(rows);
+    }
+    (scene, pdf)
+}
+
+pub(crate) fn build_for_index(
+    doc: &CadDocument,
+    path: &Path,
+    prepared: &PreparedLayout<'_>,
+    opts: &RichBuildOptions,
+    filter: Option<u128>,
+) -> (RichSceneIR, PdfPrimitives) {
+    let (face, _) = crate::render::load_font_with_source_checked(None);
+    let font = face.as_ref().map(|(font, _)| font.as_ref());
+    normalize_layout(doc, path, prepared, opts, font, LayoutOutput::OriginIndex(filter))
+}
+
+fn rich_walk_options() -> cad_kernel::expander::WalkOptions {
+    cad_kernel::expander::WalkOptions {
+        max_depth: crate::MAX_BLOCK_DEPTH,
+        max_entities: crate::doc_loader::walk_entity_cap(),
+        max_minsert_dim: cad_kernel::MAX_MINSERT_DIM,
+        max_minsert_cells: (cad_kernel::MAX_MINSERT_DIM as usize)
+            * (cad_kernel::MAX_MINSERT_DIM as usize),
+        max_block_entities: usize::MAX,
+        track_paths: false,
+        emit_attribs_on_skip_children: false,
+        attribs_after_children: true,
+        include_hidden_layers: false,
+    }
 }
 
 fn normalize_layout<'a>(
@@ -5569,8 +5561,8 @@ fn normalize_layout<'a>(
     prepared: &'a PreparedLayout<'a>,
     opts: &RichBuildOptions,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
-    track_origins: bool,
-) -> RichSceneIR {
+    output: LayoutOutput,
+) -> (RichSceneIR, PdfPrimitives) {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (mut linetypes, lt_by_handle) = build_linetype_tables(doc);
@@ -5597,6 +5589,7 @@ fn normalize_layout<'a>(
         None
     };
 
+    let (sources, origin_path, pdf) = output.origins(doc, parent_path, prepared);
     let mut ctx = RichBuildCtx {
         curves: Default::default(),
         doc,
@@ -5646,8 +5639,9 @@ fn normalize_layout<'a>(
         styles: StyleTable::new(),
         clips: Vec::new(),
         origins: Default::default(),
-        track_origins,
-        origin_path: 0,
+        pdf,
+        origin_path,
+        sources,
         trace_path: Vec::new(),
         primitives: Vec::with_capacity(if opts.text_only {
             prepared.visible_texts.min(4096)
@@ -5672,18 +5666,7 @@ fn normalize_layout<'a>(
 
     let mut stack = Vec::with_capacity(16);
 
-    let walk_opts = cad_kernel::expander::WalkOptions {
-        max_depth: crate::MAX_BLOCK_DEPTH,
-        max_entities: crate::doc_loader::walk_entity_cap(),
-        max_minsert_dim: cad_kernel::MAX_MINSERT_DIM,
-        max_minsert_cells: (cad_kernel::MAX_MINSERT_DIM as usize)
-            * (cad_kernel::MAX_MINSERT_DIM as usize),
-        max_block_entities: usize::MAX,
-        track_paths: false,
-        emit_attribs_on_skip_children: false,
-        attribs_after_children: true,
-        include_hidden_layers: false,
-    };
+    let walk_opts = rich_walk_options();
     let root_sort_index = Arc::clone(&ctx.sort_index);
     let root_xclip_index = Arc::clone(&ctx.xclip_index);
     let root_xref_map = Arc::clone(&ctx.xref_map);
@@ -5925,6 +5908,8 @@ fn normalize_layout<'a>(
                 cull_boxes: cull_boxes.as_ref(),
                 top_cull: None,
             };
+            let layout_path = ctx.origin_path;
+            ctx.origin_path = layout_path.viewport(&mut ctx.sources, vpe);
             let mut sink = RichWalkSink::new(
                 &mut ctx,
                 &xref_by_id,
@@ -5946,6 +5931,7 @@ fn normalize_layout<'a>(
                 &mut hooks,
                 &mut sink,
             );
+            ctx.origin_path = layout_path;
             if ctx.primitives.len() > before {
                 ctx.viewport_rendered = true;
             }
@@ -6003,7 +5989,10 @@ fn normalize_layout<'a>(
         );
     }
 
-    RichSceneIR {
+    if ctx.sources.invalid {
+        ctx.note_unsupported("INVALID_ENTITY_LINEAGE");
+    }
+    let scene = RichSceneIR {
         raw_layout: prepared.raw_layout.clone(),
         active_layout: prepared.decoded_layout.clone(),
         ucs_deg: prepared.ucs_deg,
@@ -6032,7 +6021,10 @@ fn normalize_layout<'a>(
         hidden_layer_entity_count: ctx.hidden_layer_entity_count,
         hidden_by_layer: ctx.hidden_by_layer,
         cached_canonical: Default::default(),
-    }
+    };
+    let mut pdf = ctx.pdf.unwrap_or_default();
+    pdf.instances = ctx.sources.finish();
+    (scene, pdf)
 }
 
 #[inline]
@@ -6223,11 +6215,12 @@ struct RichInsertFrame {
 }
 
 struct RichCellFrame {
-    prev_origin_path: usize,
+    prev_origin_path: OriginPath,
     pushed_trace: bool,
 }
 
 struct SavedRichXrefCtx<'a> {
+    origin_path: OriginPath,
     prev_prep_id: usize,
     doc: &'a CadDocument,
     parent_path: &'a Path,
@@ -6341,7 +6334,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 }
             }
         }
+        let origin_path = self.ctx.origin_path;
+        self.ctx.origin_path = self.ctx.sources.xref(origin_path, prep_id, xref);
         let saved = SavedRichXrefCtx {
+            origin_path,
             prev_prep_id,
             doc: std::mem::replace(&mut self.ctx.doc, &xref.doc),
             parent_path: std::mem::replace(&mut self.ctx.parent_path, &xref.resolved_path),
@@ -6400,6 +6396,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
             return;
         };
         self.ctx.doc = saved.doc;
+        self.ctx.origin_path = saved.origin_path;
         self.ctx.parent_path = saved.parent_path;
         self.ctx.vp_frozen_layers = saved.vp_frozen_layers;
         self.ctx.vp_layer_overrides = saved.vp_layer_overrides;
@@ -6467,18 +6464,11 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
         visit: &cad_kernel::expander::InsertCellVisit<'a, '_>,
     ) -> cad_kernel::expander::WalkControl {
         let tracing = crate::cad_trace::is_enabled();
-        let key = visit.cell.instance_key(visit.insert);
         if tracing {
-            self.ctx.trace_path.push(key.clone());
+            self.ctx.trace_path.push(visit.cell.instance_key(visit.insert));
         }
         let prev_origin_path = self.ctx.origin_path;
-        if self.ctx.track_origins {
-            self.ctx
-                .origins
-                .paths
-                .push((prev_origin_path, visit.insert.block_name.clone(), key));
-            self.ctx.origin_path = self.ctx.origins.paths.len();
-        }
+        self.ctx.origin_path = prev_origin_path.enter(&mut self.ctx.origins, visit.insert, visit.cell, &mut self.ctx.sources);
         self.cell_frames.push(RichCellFrame {
             prev_origin_path,
             pushed_trace: tracing,
@@ -6525,6 +6515,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
     }
 
     fn on_minsert_truncated(&mut self, insert: &'a acadrust::entities::Insert, _depth: usize) {
+        self.ctx.note_walk_limit();
         self.ctx
             .skipped(insert.common.handle.value(), "INSERT", "array_limit");
     }
@@ -6587,7 +6578,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
             WalkSkipReason::UnresolvedBlock => "unresolved_block",
             WalkSkipReason::BlockEntityCapExceeded
             | WalkSkipReason::VisitBudgetExhausted
-            | WalkSkipReason::EntityBudgetExhausted => "budget_exhausted",
+            | WalkSkipReason::EntityBudgetExhausted => {
+                self.ctx.note_walk_limit();
+                "budget_exhausted"
+            }
         };
         self.ctx.skip_entity(entity, tag);
     }
@@ -6614,20 +6608,18 @@ mod tests {
         CustomStroke, CustomTextSpan, DecodedCustomRenderable, TarchDecodedEntity, TarchEntityKind,
     };
 
-    #[test]
-    fn dimension_chain_180_deg_text_emits_upright() {
-        let doc = CadDocument::new();
+    fn test_context(doc: &CadDocument) -> RichBuildCtx<'_> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
         let parent_path = Path::new("test.dxf");
-        let layer_states = Arc::new(build_layer_states(&doc));
-        let sort_index = Arc::new(SortOrderIndex::build(&doc));
-        let text_styles = Arc::new(build_text_style_map(&doc));
-        let text_style_fonts = Arc::new(build_text_style_font_map(&doc));
+        let layer_states = Arc::new(build_layer_states(doc));
+        let sort_index = Arc::new(SortOrderIndex::build(doc));
+        let text_styles = Arc::new(build_text_style_map(doc));
+        let text_style_fonts = Arc::new(build_text_style_font_map(doc));
         let xref_map = Arc::new(HashMap::new());
-        let xclip_index = Arc::new(crate::scene_ir::build_xclip_index(&doc));
-        let mut ctx = RichBuildCtx {
+        let xclip_index = Arc::new(crate::scene_ir::build_xclip_index(doc));
+        RichBuildCtx {
             curves: Default::default(),
-            doc: &doc,
+            doc,
             decode_ctx,
             parent_path,
             layer_states,
@@ -6652,7 +6644,7 @@ mod tests {
             parent_alpha: 255,
             layer_filter: None,
             raster_cache: HashMap::new(),
-            proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&doc),
+            proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(doc),
             px_per_unit: 1.0,
             view_span_world: 1000.0,
             subpixel_cull: false,
@@ -6668,8 +6660,9 @@ mod tests {
             clips: Vec::new(),
             primitives: Vec::new(),
             origins: Default::default(),
-            track_origins: false,
-            origin_path: 0,
+            pdf: None,
+            origin_path: OriginPath::Off,
+            sources: Sources::default(),
             trace_path: Vec::new(),
             next_label_group: 0,
             viewport_rendered: false,
@@ -6685,7 +6678,55 @@ mod tests {
             hidden_by_layer: std::collections::BTreeMap::new(),
             hatch_segments_total: 0,
             raster_decoded_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn attribute_definition_and_instance_share_placement_and_keep_visibility() {
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        let transform = Mat4::translation(100.0, 200.0, 0.0).mul(&Mat4::scale(-2.0, 3.0, 1.0));
+        let walk = WalkCtx {
+            mat: &transform,
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: Some(3),
+            depth: 1,
         };
+        let mut def = acadrust::entities::AttributeDefinition::constant("TAG", "DEFAULT");
+        def.insertion_point = Vector3::new(1.0, 2.0, 0.0);
+        def.alignment_point = Vector3::new(30.0, 40.0, 0.0);
+        def.set_alignment(AttHAlign::Right, AttVAlign::Top);
+        let mut att = AttributeEntity::from_definition(&def, Some("VALUE".into()));
+        let mut stack = Vec::new();
+        ctx.visit_entity(&EntityType::AttributeDefinition(def), walk, &mut stack);
+        ctx.visit_entity(&EntityType::AttributeEntity(att.clone()), walk, &mut stack);
+        att.alignment_point = Vector3::ZERO;
+        ctx.visit_entity(&EntityType::AttributeEntity(att.clone()), walk, &mut stack);
+        att.flags.invisible = true;
+        ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
+        assert_eq!(ctx.primitives.len(), 3);
+        let labels: Vec<_> = ctx.primitives.iter().filter_map(|primitive| {
+            if let RichPrimitive::PositionedText(label) = primitive {
+                assert_eq!((label.align_x, label.align_y), (1.0, 1.0));
+                assert_eq!(label.clip_id, Some(3));
+                Some((label.etype, label.text.as_str(), label.anchor_world))
+            } else {
+                None
+            }
+        }).collect();
+        assert_eq!(labels, [
+            ("ATTDEF", "DEFAULT", [40.0, 320.0]),
+            ("ATTRIB", "VALUE", [40.0, 320.0]),
+            ("ATTRIB", "VALUE", [98.0, 206.0]),
+        ]);
+    }
+
+    #[test]
+    fn dimension_chain_180_deg_text_emits_upright() {
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
         let dec = TarchDecodedEntity {
             handle: "2B".to_string(),
             dxf_class: "TCH_DIMENSION2".to_string(),

@@ -22,6 +22,7 @@ mod field_aliases;
 mod layout_space;
 mod layouts;
 mod leaders;
+pub(crate) mod lineage;
 mod parameters;
 mod path;
 mod properties;
@@ -69,6 +70,8 @@ pub fn edit_from_file(file: &str, input: &str, out: &str) -> Result<Value, Strin
     edit(file, &read_spec(input)?, out)
 }
 
+const MAX_SPEC_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
 fn read_spec(input: &str) -> Result<Value, String> {
     let reader: Box<dyn Read> = if input == "-" {
         Box::new(std::io::stdin())
@@ -76,7 +79,7 @@ fn read_spec(input: &str) -> Result<Value, String> {
         Box::new(std::fs::File::open(input).map_err(|e| format!("Read {input}: {e}"))?)
     };
     let mut data = Vec::new();
-    const MAX_SPEC_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
     reader
         .take(MAX_SPEC_JSON_BYTES + 1)
         .read_to_end(&mut data)
@@ -124,6 +127,60 @@ fn locate_spec_error(spec: &Value) -> Option<String> {
         .or_else(|| first_bad::<schema::Sheet>(spec, "layouts"))
 }
 
+struct PublishedDrawing {
+    version: String,
+    diagnostics: Vec<String>,
+    bbox: cad_scene_ir::BBoxDict,
+    publish_us: u64,
+}
+
+fn publish_created(
+    target: &Path,
+    format: &str,
+    doc: &acadrust::CadDocument,
+    batch: &batch::Batch,
+) -> Result<PublishedDrawing, crate::CadError> {
+    let dwg = format == "dwg";
+    let diagnostics = if dwg {
+        acadrust::DwgWriter::write_diagnostics(doc)
+            .into_iter()
+            .map(|d| format!("{d:?}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let start = std::time::Instant::now();
+    let version = crate::writeback::publish_document_checked_typed(
+        target,
+        dwg,
+        crate::writeback::PublishMode::CreateNew,
+        None,
+        doc,
+        |read| {
+            validation::verify(doc, read)?;
+            batch.new_hatches.verify(doc, read)?;
+            draw_order::verify(doc, read, batch).map_err(crate::CadError::from)
+        },
+    )?;
+    lineage::trace_edit(doc, batch, true, false);
+    let min = doc.header.model_space_extents_min;
+    let max = doc.header.model_space_extents_max;
+    Ok(PublishedDrawing {
+        version,
+        diagnostics,
+        publish_us: start.elapsed().as_micros() as u64,
+        // Report the exact header coordinates, without inspect's display rounding.
+        bbox: cad_scene_ir::BBoxDict {
+            xmin: min.x,
+            ymin: min.y,
+            xmax: max.x,
+            ymax: max.y,
+            width: max.x - min.x,
+            height: max.y - min.y,
+        },
+    })
+}
+
 pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
     create_with_version_typed(spec, out, None).map_err(String::from)
 }
@@ -151,45 +208,14 @@ pub fn create_with_version_typed(
         "viewports_created":drawing.layouts.iter().map(|l|l.viewports.len()).sum::<usize>(),
         "layers_created":drawing.layers.len()
     });
-    let (doc, batch) = build(drawing).map_err(crate::CadError::invalid_args)?;
+    let (mut doc, mut batch) = build(drawing).map_err(crate::CadError::invalid_args)?;
+    lineage::created(&mut doc, &mut batch)?;
+    let published = publish_created(target, &format, &doc, &batch)?;
     result["version"] = json!(document::format_dwg_version(doc.version));
-    let dwg = format == "dwg";
-    let write_diagnostics: Vec<String> = if dwg {
-        acadrust::DwgWriter::write_diagnostics(&doc)
-            .into_iter()
-            .map(|d| format!("{d:?}"))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let version = crate::writeback::publish_document_checked_typed(
-        target,
-        dwg,
-        crate::writeback::PublishMode::CreateNew,
-        None,
-        &doc,
-        |read| {
-            validation::verify(&doc, read).map_err(crate::CadError::from)?;
-            batch
-                .new_hatches
-                .verify(&doc, read)
-                .map_err(|e| crate::CadError::from(String::from(e)))?;
-            draw_order::verify(&doc, read, &batch).map_err(crate::CadError::from)
-        },
-    )?;
-    let ext_min = doc.header.model_space_extents_min;
-    let ext_max = doc.header.model_space_extents_max;
     result["readback_verified"] = json!(true);
-    result["snapshot_version"] = json!(version);
-    result["bbox"] = json!({
-        "xmin": ext_min.x,
-        "ymin": ext_min.y,
-        "xmax": ext_max.x,
-        "ymax": ext_max.y,
-        "width": ext_max.x - ext_min.x,
-        "height": ext_max.y - ext_min.y,
-    });
-    result["write_diagnostics"] = json!(write_diagnostics);
+    result["snapshot_version"] = json!(published.version);
+    result["bbox"] = json!(published.bbox);
+    result["write_diagnostics"] = json!(published.diagnostics);
     let entities = batch.entities(&doc);
     result["entities_created"] = json!(entities.as_array().map_or(0, Vec::len));
     result["entities"] = entities;

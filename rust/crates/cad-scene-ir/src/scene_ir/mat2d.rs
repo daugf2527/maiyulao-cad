@@ -186,10 +186,15 @@ pub(super) fn compute_hatch_area_by_style_with_buf(
     overlay_components_with_buf(rings, style, overlay_buf).0
 }
 
+/// Use the same circularity test for vector export and length measurement.
+pub fn projected_circle_radius(arc: crate::transform::ProjectedArc) -> Option<f64> {
+    ArcMetric::xy(arc.u, arc.v).circle
+}
+
 pub fn conic_geometry(arc: crate::transform::ProjectedArc, cache: &mut crate::curve_cache::CurveCache) -> Option<SceneEntity> {
     let (x0, y0, x1, y1) = arc.bbox()?;
     let bbox = [x0, y0, x1, y1];
-    let radius = arc.u.0.hypot(arc.u.1).max(arc.v.0.hypot(arc.v.1));
+    let radius = arc.radius_est();
     if !radius.is_finite() || radius <= 0.0 {
         return None;
     }

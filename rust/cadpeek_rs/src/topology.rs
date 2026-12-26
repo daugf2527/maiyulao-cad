@@ -1382,17 +1382,9 @@ pub(crate) fn audit_doc_filtered_with_source(
         area_m2_unavailable_reason: if is_paper_layout {
             Some("paperspace_sheet_units_not_building_m2".into())
         } else if net_raw.is_none() {
-            let mut derived =
-                crate::derive_area_m2_unavailable_reason(&loop_summary.degraded_reasons, m2_reason);
-            if !crate::has_doc_completeness_degradation(&loop_summary.degraded_reasons)
-                && loop_summary
-                    .degraded_reasons
-                    .iter()
-                    .any(|r| r.starts_with("loop_budget_exceeded"))
-            {
-                derived = "loop_budget_exceeded".to_string();
-            }
-            Some(derived)
+            Some(crate::scene_ir::loop_area_unavailable_reason(
+                &loop_summary.degraded_reasons, m2_reason,
+            ))
         } else { m2_reason },
         area_checks_unavailable_reason: is_paper_layout
             .then_some("paperspace_sheet_units_not_building_m2"),

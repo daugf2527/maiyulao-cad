@@ -9,6 +9,7 @@ Start here for active architecture standards, specifications, benchmarks, and re
 - [`scale_adaptive_tolerances.md`](./scale_adaptive_tolerances.md) — Scale-adaptive geometric tolerance design
 
 ## Active Specs, Evaluation & Planning
+- [`ENTITY_REPLAY.md`](./ENTITY_REPLAY.md) — 图元来源、转换核对和日志回放
 - [`roadmap.md`](./roadmap.md) — Product & engine roadmap
 - [`agent_requirements.md`](./agent_requirements.md) — Agent task contracts (`T4`/`T5`/`T6`)
 - [`benchmark_public_dwg_suite.md`](./benchmark_public_dwg_suite.md) — Public DWG regression suite

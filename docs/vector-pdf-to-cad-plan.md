@@ -110,3 +110,59 @@
 1. **`acadrust#312` 风险面**：PR-2 大批量 `SOLID HATCH` + Clamped `Spline` + TrueColor 写出 `.dwg` 后，除 `validation::verify` 自写自读外，需用商业 CAD 无头裁判真机 `AUDIT` 核验。
 2. **`hayro#1690`（OCMD `/VE` 与内联字典）**：关注 `hayro-interpret` 后续版本发布（截至 2026-12-23 crates.io 最新仍为 `0.10.0`），发布含 `#1691`/`#1740`/`#1392` 修复的新版后按需升级（本地流预检护栏保留）。
 3. **真实语料图案填充炸碎占比**：后续用代表性建筑矢量 PDF 语料实测散线反演收益与楼梯/格栅误报率，再决定是否另立 `recoverPatternHatches` 实验 PR。
+
+### 自家分层 PDF 的算量副本
+
+从可信源图用新版默认分层导出，再用实际出图比例调用
+`cad.importPdf("model.pdf", "takeoff.dwg", {scale, separateDimensions: true})`。
+仅在显式开启时，导入器将带有 `MaiyulaoDimensionV1` 标记的尺寸图形放到新建的非打印层。
+返回的 `dimension_nonplot_layer` 是实际层名。默认算量和打印跳过该层，显式选该层或在算量时传入
+`include_nonplot_layers: true` 可复核。尺寸仍是线、填充和文字，不能联动。
+保留原 DWG 和完整 PDF 供编辑和打印。默认导入继续沿用原图层。
+
+标记只记录绘制来源，任何 PDF 作者都可以写入，不能据此认证来源。
+关闭 PDF 图层或图层写入失败时没有标记。旧文件、第三方重写和裁剪也可能丢失部分或全部标记。
+返回 null 代表没有分离，不能据此判定页面没有尺寸。算量前还要核对源图、比例和导入完整性。
+
+### 复核原图中重合的直线
+
+同一位置可能有多条不同构件的投影边。需要逐笔核对时，可在上述导入选项中另加
+`preserveCoincidentLines: true`，按 PDF 中实际绘出的直线逐条导入。
+这个开关独立于尺寸分层，默认关闭。它只关闭直线去重，保留原来的页面裁剪、图元数量上限、
+圆点和文字去重。需要逐笔复核时使用默认 visual 模式，recover 仍可能合并虚线。
+若 PDF 作者在同一位置反复描画同一条线，逐笔导入也会重复计长。请与原 DWG 的分层长度比对。
+
+### 按原图元身份回读可信的分层 PDF
+
+```js
+const plot = cad.render("original.dwg", "model.pdf", {layout:"Model"});
+const scale = plot.pages[0].model_mm_per_paper_mm;
+if (!(scale > 0)) throw new Error("模型比例未知");
+const copy = cad.importPdf("model.pdf", "copy.dwg", {scale, useSourceIdentity:true});
+if (copy.truncated_entities || copy.unattributed_entities || !copy.source_entities) {
+  throw new Error("来源不完整，请核对原图");
+}
+return copy;
+```
+
+分层出图用 `MaiyulaoOriginV1` 标记原始类型、一次放置的实例编号和绘制片段。
+同层同位置的两个实例可以分别计长。同一来源同一片段再次画出相同直线时，仍沿用原有的图形去重规则。
+`preserveCoincidentLines` 显式开启时优先保留每笔直线。旧的尺寸标记仍可单独使用。
+不启用 `separateDimensions` 时，来源标记不会把尺寸挪到非打印层。
+
+导入默认忽略来源。只对可信的本程序输出开启 `useSourceIdentity`，仅支持 visual 模式。
+已识别的非法字段、冲突类型及未配对标记会中止转换。缺标记的对象照常导入。
+`source_entities` 和 `unattributed_entities` 分别表示有、无来源的矢量和文字对象数，不含底图。
+来源可以伪造或被第三方工具删掉，计数无法证明精度、比例和文件真伪。
+无统一比例的布局和多视口可能重复展示同一构件，不用于全图算量。
+
+输出的 DWG 和 DXF 通过 `MAIYULAO_ORIGIN_V1` 扩展数据保留来源。查询结果
+`pdf_origin` 的 `kind` 是原图元类型，`instance` 是本次导出的 32 位十六进制实例编号，
+`part` 从 0 开始。再次出图按当前对象和放置位置生成实例编号。它只用于区分本次导出的笔画，
+不能跨文件寻址。工程量按原始类型排除尺寸、引线、表格、构造线、射线、文字和填充图案的笔画。
+查询仍可查看实际几何长度。填充面积依赖可恢复的边界，散线不能恢复关联填充。
+保留原图用于编辑、联动和正式算量。
+
+对原图只记录范围或锚点的网格、图片、形状、公差等对象，回读后也不计显示线长度。
+仍能按原始类型区分可测量的三维实体投影。矢量 PDF 保留具有有效正半径的小圆，
+共享图形按实际写入的半径和线宽区分。与旧版对照时，细小圆和原先被合并的近似半径可能改变局部像素。

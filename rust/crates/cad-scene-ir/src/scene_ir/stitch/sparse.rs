@@ -64,7 +64,7 @@ impl LinePlan {
             if !length.is_finite() || length <= 0. {
                 return None;
             }
-            if scene.layers.measure_entity(e, false, false) {
+            if e.area_candidate() && scene.layers.measure_entity(e, false, false) {
                 lines.push(i);
             }
         }

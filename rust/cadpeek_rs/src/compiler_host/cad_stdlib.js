@@ -1188,7 +1188,7 @@ class Drawing {
 
   fillet(a, b, radius, opts) {
     const o = opts || {};
-    const op = { op: "fillet", refs: [__refId(a), __refId(b)], radius: radius };
+    const op = { op: "fillet", refs: [__deriveRef(a), __deriveRef(b)], radius: radius };
     if (Array.isArray(o.picks)) op.picks = o.picks.map(function (p, i) { return __checkPt(p, "fillet.picks[" + i + "]"); });
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
@@ -1196,7 +1196,7 @@ class Drawing {
 
   chamfer(a, b, distance, opts) {
     const o = opts || {};
-    const op = { op: "chamfer", refs: [__refId(a), __refId(b)], distance: distance };
+    const op = { op: "chamfer", refs: [__deriveRef(a), __deriveRef(b)], distance: distance };
     if (__isFiniteNum(o.distance2)) op.distance2 = o.distance2;
     if (Array.isArray(o.picks)) op.picks = o.picks.map(function (p, i) { return __checkPt(p, "chamfer.picks[" + i + "]"); });
     if (o.id) op.id = String(o.id);
@@ -1205,7 +1205,7 @@ class Drawing {
 
   offset(target, distance, side, opts) {
     const o = opts || {};
-    const op = { op: "offset", ref: __refId(target), distance: distance, side: String(side) };
+    const op = { op: "offset", ref: __deriveRef(target), distance: distance, side: String(side) };
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }
@@ -1213,14 +1213,14 @@ class Drawing {
   trim(target, against, pick, opts) {
     const o = opts || {};
     const list = Array.isArray(against) ? against : [against];
-    const op = { op: "trim", ref: __refId(target), against: list.map(__refId), pick: __checkPt(pick, "trim.pick") };
+    const op = { op: "trim", ref: __deriveRef(target), against: list.map(__refId), pick: __checkPt(pick, "trim.pick") };
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }
 
   extend(target, to, opts) {
     const o = opts || {};
-    const op = { op: "extend", ref: __refId(target), to: __refId(to) };
+    const op = { op: "extend", ref: __deriveRef(target), to: __refId(to) };
     if (typeof o.end === "string") op.end = o.end;
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
@@ -1228,7 +1228,7 @@ class Drawing {
 
   breakAt(target, at, opts) {
     const o = opts || {};
-    const op = { op: "break", ref: __refId(target), at: __checkPt(at, "breakAt.at") };
+    const op = { op: "break", ref: __deriveRef(target), at: __checkPt(at, "breakAt.at") };
     if (o.to !== undefined) op.to = __checkPt(o.to, "breakAt.to");
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
@@ -1239,7 +1239,7 @@ class Drawing {
     const list = Array.isArray(targets) ? targets : [targets];
     const op = {
       op: "mirror",
-      refs: list.map(__refId),
+      refs: list.map(__deriveRef),
       axis: [__checkPt(axis[0], "mirror.axis[0]"), __checkPt(axis[1], "mirror.axis[1]")],
     };
     if (typeof o.keep_source === "boolean") op.keep_source = o.keep_source;
@@ -1251,7 +1251,7 @@ class Drawing {
     const o = opts || {};
     const op = {
       op: "array",
-      ref: __refId(target),
+      ref: __deriveRef(target),
       rows: Math.floor(rows),
       cols: Math.floor(cols),
       spacing: __checkPt(spacing, "array.spacing"),
@@ -1263,7 +1263,7 @@ class Drawing {
   join(targets, opts) {
     const o = opts || {};
     const list = Array.isArray(targets) ? targets : [targets];
-    const op = { op: "join", refs: list.map(__refId) };
+    const op = { op: "join", refs: list.map(__deriveRef) };
     if (__isFiniteNum(o.tolerance)) op.tolerance = o.tolerance;
     if (o.result !== undefined) op.result = o.result;
     if (o.id) op.id = String(o.id);
@@ -1508,6 +1508,23 @@ function __normalizeTargets(targets) {
   return list.map(__normalizeTarget);
 }
 
+function __deriveRef(item) {
+  if (item && typeof item === "object" && (item.lineage || item.lineage_id !== undefined)) {
+    return __editTarget(item).lineage_id;
+  }
+  return __refId(item);
+}
+
+function __editTarget(item) {
+  const explicit = item && typeof item === "object" && (item.lineage || item.lineage_id !== undefined);
+  const id = explicit ? (item.lineage ? item.lineage.id : item.lineage_id)
+    : typeof item === "string" ? item : item && (item.handle_hex || item.handle);
+  if (typeof id !== "string" || !id.length) {
+    throw new CoachError("COACH_INVALID_TARGET", "Expected a lineage ID, handle or entity", { actual: item });
+  }
+  return explicit || id.length === 32 ? { lineage_id: id } : { handle_hex: id };
+}
+
 function __associationPolicy(verb, options) {
   if (options === undefined) return undefined;
   const policy = options && options.on_association;
@@ -1524,6 +1541,7 @@ class EditTransaction {
     this._snapshotVersion = snapshotVersion;
     this._units = typeof units === "string" && units.length > 0 ? units : "mm";
     this._ops = [];
+    this._aliases = new Set();
     this._layers = [];
     this._blocks = [];
     this._nextRefId = 1;
@@ -1546,6 +1564,7 @@ class EditTransaction {
   _snapshotState() {
     return {
       ops: this._ops.slice(),
+      aliases: Array.from(this._aliases),
       layers: this._layers.slice(),
       blocks: this._blocks.slice(),
       nextRefId: this._nextRefId,
@@ -1555,6 +1574,7 @@ class EditTransaction {
 
   _restoreState(state) {
     this._ops = state.ops.slice();
+    this._aliases = new Set(state.aliases);
     this._layers = state.layers.slice();
     this._blocks = state.blocks.slice();
     this._nextRefId = state.nextRefId;
@@ -1691,6 +1711,7 @@ class EditTransaction {
       if (!entitySpec || typeof entitySpec !== "object") {
         throw new CoachError("COACH_INVALID_ENTITY", "add() expects an entity spec object");
       }
+      if (entitySpec.id) self._aliases.add(entitySpec.id);
       self._ops.push(Object.assign({ op: "add" }, entitySpec));
       return self;
     });
@@ -1734,7 +1755,36 @@ class EditTransaction {
   _pushDeriveOp(op) {
     const self = this;
     return this._withStep(function () {
+      const aliases = self._aliases;
+      const persistent = id => typeof id === "string" && /^[0-9a-fA-F]{32}$/.test(id) && !aliases.has(id);
+      if (persistent(op.ref)) {
+        op.lineage_id = op.ref;
+        delete op.ref;
+      }
+      if (op.refs && op.refs.length && op.refs.every(persistent)) {
+        op.lineage_ids = op.refs;
+        delete op.refs;
+      }
+      if (op.id) aliases.add(op.id);
       self._ops.push(op);
+      return self;
+    });
+  }
+
+  _transform(targets, fields, policy) {
+    const self = this;
+    return this._withStep(function () {
+      const list = Array.isArray(targets) ? targets : [targets];
+      const operations = list.map(function (target) {
+        const op = Object.assign(__editTarget(target), fields);
+        if (target && typeof target === "object") {
+          if (target.etype || target.type) op.etype = target.etype || target.type;
+          if (target.block || target.block_name) op.block = target.block || target.block_name;
+        }
+        if (policy) op.on_association = policy;
+        return op;
+      });
+      for (let i = 0; i < operations.length; i++) self._ops.push(operations[i]);
       return self;
     });
   }
@@ -1750,93 +1800,44 @@ class EditTransaction {
   join(targets, opts) { return Drawing.prototype.join.call(this, targets, opts); }
 
   move(targets, dx, dy, options) {
-    const self = this;
-    return this._withStep(function () {
-      const policy = __associationPolicy("move", options);
-      if (!__isFiniteNum(dx) || !__isFiniteNum(dy)) {
-        throw new CoachError("COACH_INVALID_DELTA", "move(targets, dx, dy) requires finite dx, dy");
-      }
-      const items = __normalizeTargets(targets);
-      for (let i = 0; i < items.length; i++) {
-        const op = { op: "move", handle_hex: items[i].handle_hex, delta: [dx, dy] };
-        if (policy) op.on_association = policy;
-        if (items[i].etype) op.etype = items[i].etype;
-        if (items[i].block) op.block = items[i].block;
-        self._ops.push(op);
-      }
-      return self;
-    });
+    const policy = __associationPolicy("move", options);
+    if (!__isFiniteNum(dx) || !__isFiniteNum(dy)) {
+      throw new CoachError("COACH_INVALID_DELTA", "move(targets, dx, dy) requires finite dx, dy");
+    }
+    return this._transform(targets, { op: "move", delta: [dx, dy] }, policy);
   }
 
   rotate(targets, cx, cy, angleDeg) {
-    const self = this;
-    return this._withStep(function () {
-      __checkPt([cx, cy], "rotate center");
-      if (!__isFiniteNum(angleDeg)) {
-        throw new CoachError("COACH_INVALID_ANGLE", "rotate angleDeg must be finite");
-      }
-      const items = __normalizeTargets(targets);
-      for (let i = 0; i < items.length; i++) {
-        const op = {
-          op: "rotate",
-          handle_hex: items[i].handle_hex,
-          center: [cx, cy],
-          angle_deg: angleDeg,
-        };
-        if (items[i].etype) op.etype = items[i].etype;
-        if (items[i].block) op.block = items[i].block;
-        self._ops.push(op);
-      }
-      return self;
-    });
+    __checkPt([cx, cy], "rotate center");
+    if (!__isFiniteNum(angleDeg)) {
+      throw new CoachError("COACH_INVALID_ANGLE", "rotate angleDeg must be finite");
+    }
+    return this._transform(targets, { op: "rotate", center: [cx, cy], angle_deg: angleDeg });
   }
 
   scale(targets, cx, cy, factor) {
-    const self = this;
-    return this._withStep(function () {
-      __checkPt([cx, cy], "scale center");
-      __checkPos(factor, "scale factor");
-      const items = __normalizeTargets(targets);
-      for (let i = 0; i < items.length; i++) {
-        const op = {
-          op: "scale",
-          handle_hex: items[i].handle_hex,
-          center: [cx, cy],
-          factor: factor,
-        };
-        if (items[i].etype) op.etype = items[i].etype;
-        if (items[i].block) op.block = items[i].block;
-        self._ops.push(op);
-      }
-      return self;
-    });
+    __checkPt([cx, cy], "scale center");
+    __checkPos(factor, "scale factor");
+    return this._transform(targets, { op: "scale", center: [cx, cy], factor: factor });
   }
 
   delete(targets, options) {
-    const self = this;
-    return this._withStep(function () {
-      const policy = __associationPolicy("delete", options);
-      const items = __normalizeTargets(targets);
-      for (let i = 0; i < items.length; i++) {
-        const op = { op: "delete", handle_hex: items[i].handle_hex };
-        if (policy) op.on_association = policy;
-        if (items[i].etype) op.etype = items[i].etype;
-        if (items[i].block) op.block = items[i].block;
-        self._ops.push(op);
-      }
-      return self;
-    });
+    const policy = __associationPolicy("delete", options);
+    return this._transform(targets, { op: "delete" }, policy);
   }
 
   set(target, patch) {
     const self = this;
     return this._withStep(function () {
-      const item = __normalizeTarget(target);
+      const item = __editTarget(target);
       const p = patch || {};
-      const op = { op: "set", handle_hex: item.handle_hex };
+      const op = Object.assign({ op: "set" }, item);
       const keys = Object.keys(p);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
+        if (["op", "lineage_id", "lineage_ids", "ref", "refs", "handles", "handle_hex"].indexOf(k) >= 0) {
+          throw new CoachError("COACH_INVALID_TARGET", "set patch cannot change the edit target");
+        }
         if (k === "attrs") op.attributes = p[k];
         else if (k === "text") op.value = p[k];
         else op[k] = p[k];
@@ -1935,6 +1936,7 @@ class DrawingDoc {
   snapshotVersion() { return this._h.snapshotVersion(); }
   entities(opts) { return this._h.entities(opts || {}); }
   rawEntities(opts) { return this._h.rawEntities(opts || {}); }
+  lineage(opts) { return this._h.lineage(opts || {}); }
   texts(opts) { return this._h.texts(opts || {}); }
   dimensions(opts) { return this._h.dimensions(opts || {}); }
   inserts(opts) { return this._h.inserts(opts || {}); }

@@ -658,7 +658,8 @@ fn returning_spline_preserves_length_without_sliver_faces() {
     assert_eq!(e.area, 0.);
     assert!(e.points.iter().all(|p| p[0] == x));
     let compute = |s: &NormalizedScene| {
-        compute_closed_loops_for_entities_with_gap_tol(s, &[], None, None, false, false)
+        // Bypass the scene cache because this test mutates the same spline below.
+        compute_closed_loops_with_all_opts_budgeted(s, &[], None, None, false, false, LoopWork::Whole)
     };
     assert!(compute(&scene).rows.is_empty());
 
@@ -777,6 +778,96 @@ fn closed_area_inputs_borrow_native_geometry_and_own_reconstructed_arcs() {
     let mut contour = inputs.by_space.into_values().next().unwrap().closed_contours.pop().unwrap();
     contour.pts = std::borrow::Cow::Owned(vec![[0., 0.], [1., 0.], [0., 0.], [0., 1.]]);
     assert!(contour.prepare(&mut overlay, &mut RingBuffer::default(), &mut Vec::new()).unwrap().shapes.unwrap().is_empty());
+}
+
+#[test]
+fn pdf_origin_controls_totals_without_changing_print_or_query_geometry() {
+    use cad_kernel::origin::{attach, register, PaintOrigin};
+    use length::{LengthPolicy, LengthReason};
+    let mut doc = CadDocument::new();
+    register(&mut doc).unwrap();
+    for kind in [Some("DIMENSION"), Some("HATCH"), Some("LINE"), None] {
+        let mut line = Line::new();
+        line.start = Vector3::ZERO;
+        line.end = Vector3::new(3., 4., 0.);
+        if let Some(kind) = kind {
+            attach(&mut line.common, PaintOrigin { kind, instance: 17, part: 0 });
+        }
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let opts = QueryExecOpts::default();
+    let page = query_entity_view(&scene, &opts.filter, opts.cursor, false).unwrap();
+    let owned = query_scene_entities_in_scene_with_opts(&scene, &opts.filter, opts.cursor, false).unwrap();
+    assert_eq!(serde_json::to_vec(&page).unwrap(), serde_json::to_vec(&owned).unwrap());
+    assert_eq!(page.entities.len(), 4);
+    let policy = LengthPolicy { explicit_layer: true, include_nonplot: true, ..Default::default() };
+    for row in page.entities {
+        let e = row.entity;
+        assert_eq!(e.etype, "LINE");
+        assert_eq!(e.length, 5.);
+        assert!(!e.nonplot_in_source);
+        let query = serde_json::to_value(row).unwrap();
+        let source = source::evidence(&scene, e, "test");
+        assert_eq!(query.get("pdf_origin"), source.get("pdf_origin"));
+        let c = policy.contribution(&scene.layers, e);
+        if let Some(origin) = &e.pdf_origin {
+            assert_eq!(query["pdf_origin"]["instance"], "00000000000000000000000000000011");
+            assert_eq!(query["pdf_origin"]["part"], 0);
+            assert_eq!(query["pdf_origin"]["kind"], origin.kind);
+            if origin.kind != "LINE" {
+                assert_eq!((c.reason, c.length), (LengthReason::ExcludedType, 0.));
+                continue;
+            }
+        } else {
+            assert!(query.get("pdf_origin").is_none());
+        }
+        assert_eq!((c.reason, c.length), (LengthReason::Linear, 5.));
+    }
+    let scope = AreaCollectScope {
+        layers: &["0".to_owned()], frozen_layers: None, norm_bbox: None,
+        include_nonplot_layers: true, include_occluded: true,
+    };
+    for rows in [None, Some(vec![0, 1, 2, 3])] {
+        let inputs = collect_scene_area_inputs(&scene, rows, &scope);
+        let bucket = inputs.by_space.values().next().unwrap();
+        assert_eq!(bucket.open_segments.len(), 2);
+        assert!(inputs.excluded_nonplot_map.is_empty());
+    }
+}
+
+#[test]
+fn pdf_origin_keeps_filled_hatch_area_but_excludes_text_outlines() {
+    use acadrust::entities::{BoundaryEdge, BoundaryPath, Hatch, LineEdge};
+    use cad_kernel::origin::{attach, register, PaintOrigin};
+    let mut doc = CadDocument::new();
+    register(&mut doc).unwrap();
+    for kind in [None, Some("HATCH"), Some("TEXT")] {
+        let mut h = Hatch::solid();
+        let mut path = BoundaryPath::external();
+        let corners = [(0., 0.), (2., 0.), (2., 3.), (0., 3.), (0., 0.)];
+        for edge in corners.windows(2) {
+            path.add_edge(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(edge[0].0, edge[0].1),
+                end: Vector2::new(edge[1].0, edge[1].1),
+            }));
+        }
+        h.paths.push(path);
+        if let Some(kind) = kind {
+            attach(&mut h.common, PaintOrigin { kind, instance: 1, part: 0 });
+        }
+        doc.add_entity(EntityType::Hatch(Box::new(h))).unwrap();
+    }
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let scope = AreaCollectScope {
+        layers: &[], frozen_layers: None, norm_bbox: None,
+        include_nonplot_layers: false, include_occluded: false,
+    };
+    let inputs = collect_scene_area_inputs(&scene, None, &scope);
+    let bucket = inputs.by_space.values().next().unwrap();
+    assert_eq!(scene.entities.len(), 3);
+    assert_eq!(bucket.hatch_area_space, 12.);
+    assert!(bucket.closed_contours.is_empty());
 }
 
 #[test]
@@ -3131,4 +3222,112 @@ fn planar_noding_and_containment_abort_promptly_on_cancel() {
         "containment cancellation took {:?}",
         started2.elapsed()
     );
+}
+
+fn layer_budget_case(lines: bool) -> NormalizedScene {
+    let mut doc = CadDocument::new();
+    for (name, start) in [("B", 10.), ("A", 0.)] {
+        doc.layers.add(Layer::new(name)).unwrap();
+        let corners = [(start, 0.), (start + 10., 0.), (start + 10., 10.), (start, 10.)];
+        if lines {
+            // Adjacent squares share an edge. Each layer must be restitched
+            // separately, and neither plan is a whole-space component.
+            for i in 0..4 {
+                let (x, y) = corners[i];
+                let (u, v) = corners[(i + 1) % 4];
+                let mut line = Line::from_coords(x, y, 0., u, v, 0.);
+                line.common.layer = name.into();
+                doc.add_entity(EntityType::Line(line)).unwrap();
+            }
+        } else {
+            let mut ring = LwPolyline::new();
+            ring.common.layer = name.into();
+            for (x, y) in corners {
+                ring.vertices.push(acadrust::entities::LwVertex::from_coords(x, y));
+            }
+            ring.is_closed = true;
+            doc.add_entity(EntityType::LwPolyline(ring)).unwrap();
+        }
+    }
+    build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap()
+}
+
+#[test]
+fn layer_budget_preserves_complete_whole_and_rejects_incomplete_whole() {
+    for lines in [false, true] {
+        let scene = layer_budget_case(lines);
+        let run = |layers, limit| {
+            compute_closed_loops_with_all_opts_budgeted(
+                &scene, &[], None, None, false, false, LoopWork::Limited { layers, limit },
+            )
+        };
+        let whole = run(false, overlay_budget::DEFAULT_LOOP_WORK_BUDGET);
+        let full = run(true, overlay_budget::DEFAULT_LOOP_WORK_BUDGET);
+        let limit = whole.loop_work_used.unwrap();
+        assert_eq!(whole.total_net_area, Some(200.0));
+        assert_eq!(full.total_net_area, whole.total_net_area);
+        assert_eq!(full.by_layer_net_area["a"], 100.0);
+        assert_eq!(full.by_layer_net_area["b"], 100.0);
+        assert!(full.loop_work_used.unwrap() > limit);
+
+        let limited = run(true, limit);
+        assert_eq!(limited.total_net_area, whole.total_net_area);
+        assert_eq!(limited.total_gross_area, whole.total_gross_area);
+        assert_eq!(limited.rows.len(), whole.rows.len());
+        assert!(!limited.rows.is_empty());
+        assert!(!limited.loops_incomplete && limited.degraded);
+        assert!(limited.partial_reasons.is_empty());
+        assert_eq!(limited.degraded_reasons, ["layer_loop_budget_exceeded(2)"]);
+        for key in ["a", "b"] {
+            assert_eq!(limited.by_layer_certainty[key], AreaCertainty::Unavailable);
+            assert!(!limited.by_layer_net_area.contains_key(key));
+        }
+        let insufficient = run(true, limit - 1);
+        assert!(insufficient.total_net_area.is_none());
+        assert!(insufficient.loops_incomplete);
+        assert!(insufficient.partial_reasons.iter().any(|s| s.starts_with("loop_budget_exceeded(")));
+        assert!(!insufficient.degraded_reasons.iter().any(|s| s == "cancelled"));
+
+        // The partial result is never installed in either cache.
+        assert!(scene.cached_layer_loops.get().is_none() && scene.cached_all_loops.get().is_none());
+        assert_eq!(scene.try_closed_loops_all().unwrap().total_net_area, whole.total_net_area);
+    }
+}
+
+#[test]
+fn layer_budget_preserves_earlier_layers_in_key_order() {
+    let scene = layer_budget_case(false);
+    let run = |limit| {
+        compute_closed_loops_with_all_opts_budgeted(
+            &scene, &[], None, None, false, false, LoopWork::Limited { layers: true, limit },
+        )
+    };
+    let full = run(overlay_budget::DEFAULT_LOOP_WORK_BUDGET);
+    let partial = run(full.loop_work_used.unwrap() - 1);
+    assert_eq!(partial.total_net_area, full.total_net_area);
+    assert_eq!(partial.by_layer_net_area["a"], full.by_layer_net_area["a"]);
+    assert_eq!(partial.by_layer_certainty["b"], AreaCertainty::Unavailable);
+    assert_eq!(partial.degraded_reasons, ["layer_loop_budget_exceeded(1)"]);
+}
+
+#[test]
+fn layer_budget_request_cancellation_is_not_exhaustion() {
+    let scene = layer_budget_case(false);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    cad_kernel::request_ctx::with_request(Some(flag), || {
+        let run = |work| {
+            let result = compute_closed_loops_with_all_opts_budgeted(
+                &scene, &[], None, None, false, false, work,
+            );
+            assert!(result.total_net_area.is_none());
+            assert!(result.loops_incomplete);
+            assert!(result.partial_reasons.is_empty());
+            result.degraded_reasons
+        };
+        // Local reservation observes the request first and propagates the runtime error.
+        let reason = String::from(crate::CadError::cancelled("request cancelled"));
+        assert_eq!(run(LoopWork::WithLayers), [reason]);
+        // With the workspace already reserved, the area engine handles cancellation.
+        assert_eq!(run(LoopWork::Reserved { layers: true, plan: None }), ["cancelled"]);
+    });
 }
