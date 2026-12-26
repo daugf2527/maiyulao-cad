@@ -6,10 +6,12 @@ mod decompiler;
 mod decompiler_ext;
 mod doc_handle;
 mod drawing_session;
+mod edit_history;
 mod geometry_audit;
 mod geometry_ops;
 mod label_layout;
 mod log_guard;
+mod pdf_ai_handoff;
 mod pdf_import;
 mod render_call;
 mod sketch_dm;
@@ -51,6 +53,7 @@ fn cad_stdlib() -> Result<&'static str, Value> {
 const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "Drawing",
     "EditTransaction",
+    "EditHistory",
     "EntityRef",
     "Path",
     "CoachError",
@@ -58,6 +61,8 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "ConstructionIR",
     "snap",
     "open",
+    "createHistory",
+    "openHistory",
     "inspect",
     "query",
     "measure",
@@ -99,6 +104,7 @@ const NATIVE_METHODS: &[&str] = &[
     "importPdf",
     "drawingCreate",
     "commitEdit",
+    "historyOp",
     "note",
     "assertProtected",
     "solveSketch",
@@ -518,15 +524,7 @@ impl CadCompilerHost {
                 };
                 Ok(HostReturn::Json(val))
             }
-            "compileDrawing" => {
-                let spec = args
-                    .first()
-                    .ok_or_else(|| "InvalidArgs: create(spec, out) requires a spec object".to_owned())?;
-                let out_raw = req_arg_str(args, 1, "create(spec, out)")?;
-                let out_path = self.resolve_str(out_raw)?;
-                let res = crate::drawing::create(spec, &out_path)?;
-                Ok(HostReturn::Json(res))
-            }
+            "compileDrawing" => self.handle_compile_drawing(args).map_err(String::from),
             "importPdf" => self.handle_import_pdf(args),
             "commitEdit" => {
                 let src_raw = req_arg_str(args, 0, "edit(path, tx, out)")?;
@@ -580,6 +578,9 @@ impl CadCompilerHost {
                     .map(HostReturn::Json)
             }
             "drawingCreate" => self.handle_drawing_create(args),
+            "historyOp" => self
+                .handle_history_op(args)
+                .map_err(edit_history::HistoryOpError::into_host_json),
             "solveSketch" => {
                 let spec = args
                     .first()
@@ -605,6 +606,59 @@ impl CadCompilerHost {
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
             )),
         }
+    }
+
+    fn handle_compile_drawing(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let spec = args.first().ok_or_else(|| {
+            crate::CadError::invalid_args("create(spec, out) requires a spec object")
+        })?;
+        let out_raw = req_arg_str(args, 1, "create(spec, out)").map_err(crate::CadError::from)?;
+        let out_path = self.resolve_str(out_raw).map_err(crate::CadError::from)?;
+        let ver_override = args
+            .get(2)
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("version").or_else(|| o.get("dwg_version")))
+            .and_then(Value::as_str);
+        crate::drawing::create_with_version_typed(spec, &out_path, ver_override)
+            .map(HostReturn::Json)
+    }
+
+    fn handle_history_op(
+        &mut self,
+        args: &[Value],
+    ) -> Result<HostReturn, edit_history::HistoryOpError> {
+        let action = req_arg_str(args, 0, "historyOp(action, targetPath, opts?)")
+            .map_err(crate::CadError::from)?;
+        let target_raw = req_arg_str(args, 1, "historyOp(action, targetPath, opts?)")
+            .map_err(crate::CadError::from)?;
+        let target_path = self.resolve_path(target_raw).map_err(crate::CadError::from)?;
+        let opts = args.get(2).and_then(Value::as_object);
+        let journal_dir = match opts
+            .and_then(|o| o.get("journalDir").or_else(|| o.get("journal_dir")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_dir) => self.resolve_path(raw_dir).map_err(crate::CadError::from)?,
+            None => PathBuf::from(format!("{}.cad-history", target_path.to_string_lossy())),
+        };
+        let stage_path = match opts.and_then(|o| o.get("stageFile")).and_then(Value::as_str) {
+            Some(sf) => {
+                if sf.contains('/') || sf.contains('\\') || sf.contains("..") || sf.is_empty() {
+                    return Err(crate::CadError::invalid_args("invalid stageFile name").into());
+                }
+                Some(journal_dir.join(sf))
+            }
+            None => None,
+        };
+        edit_history::dispatch_history_op(edit_history::HistoryCall {
+            action,
+            target_path: &target_path,
+            journal_dir: &journal_dir,
+            stage_path: stage_path.as_deref(),
+            opts,
+        })
+        .map(HostReturn::Json)
     }
 
     fn handle_drawing_create(&mut self, args: &[Value]) -> Result<HostReturn, String> {
@@ -1709,6 +1763,76 @@ return dec.code;
     }
 
     #[test]
+    fn decompiler_keeps_layer_linetypes() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_linetype_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("AXIS_DASH", [12, -6, 0, -6], { description: "Axis dash dot" });
+d.layer("AXIS", { color: 1, linetype: "AXIS_DASH" });
+d.layer("AXIS2", { color: 2, linetype: "AXIS_DASH", plot: false });
+d.layer("WALL", { color: 3 });
+d.line(0, 0, 100, 0, { layer: "AXIS" });
+d.line(0, 10, 100, 10, { layer: "WALL" });
+d.save("linetypes.dxf");
+const doc = cad.open("linetypes.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let def = r#"d.linetype("AXIS_DASH", [12, -6, 0, -6], { description: "Axis dash dot" });"#;
+        assert_eq!(code.matches(def).count(), 1, "linetype must be defined once: {code}");
+        for expected in [
+            r#"d.layer("AXIS", { color: 1, linetype: "AXIS_DASH" });"#,
+            r#"d.layer("AXIS2", { color: 2, linetype: "AXIS_DASH", plot: false });"#,
+            r#"d.layer("WALL", { color: 3 });"#,
+        ] {
+            assert!(code.contains(expected), "missing {expected}: {code}");
+        }
+        assert!(code.find(def) < code.find(r#"d.layer("AXIS""#), "linetype must come before its layer: {code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
+        let mut doc = acadrust::CadDocument::new();
+        let mut lt = acadrust::tables::LineType::new("TOO_LONG");
+        for _ in 0..13 {
+            lt.add_element(acadrust::tables::LineTypeElement { length: 1.0, complex: None });
+        }
+        doc.line_types.add(lt).expect("add linetype");
+        // Lengths that `d.linetype` rejects once written: all zero after
+        // rounding, or a total that overflows.
+        for (name, lengths) in [("TINY", vec![1e-20]), ("HUGE", vec![1e308, -1e308])] {
+            let mut lt = acadrust::tables::LineType::new(name);
+            for length in lengths {
+                lt.add_element(acadrust::tables::LineTypeElement { length, complex: None });
+            }
+            doc.line_types.add(lt).expect("add linetype");
+        }
+        let mut defs = Vec::new();
+        let mut lost = 0usize;
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "Continuous", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "TOO_LONG", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "too_long", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "MISSING", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "TINY", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "HUGE", &mut defs, &mut lost), "");
+        assert_eq!(lost, 5, "each layer that loses its linetype is counted");
+        assert!(defs.iter().all(|(_, def)| def.is_empty()));
+    }
+
+    #[test]
     fn decompile_radius_and_diameter_dimensions_round_trip_fields() {
         let rad = acadrust::entities::Dimension::Radius(
             acadrust::entities::DimensionRadius::new(
@@ -2384,6 +2508,42 @@ return dec.code;
     }
 
     #[test]
+    fn decompiler_keeps_text_justification() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_justify_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.text(30, 0, "ABCD", { height: 2, justify: "MC" });
+d.text(30, 10, "ABCD", { height: 2, justify: "R" });
+d.text(30, 20, "ABCD", { height: 2, justify: "TL" });
+d.text(30, 30, "ABCD", { height: 2 });
+d.save("justify.dxf");
+const doc = cad.open("justify.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec.code;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"].as_str().expect("decompiled code").to_owned();
+        for expected in [
+            r#"d.text(30, 0, "ABCD", { layer: "0", height: 2, rotation: 0, justify: "MC" });"#,
+            r#"d.text(30, 10, "ABCD", { layer: "0", height: 2, rotation: 0, justify: "R" });"#,
+            r#"d.text(30, 20, "ABCD", { layer: "0", height: 2, rotation: 0, justify: "TL" });"#,
+            r#"d.text(30, 30, "ABCD", { layer: "0", height: 2, rotation: 0 });"#,
+        ] {
+            assert!(code.contains(expected), "missing {expected}: {code}");
+        }
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn decompiler_reports_unsupported_entities_inside_referenced_blocks() {
         let dir = std::env::temp_dir().join(format!(
             "cadpeek_decompile_block_loss_{}",
@@ -2426,6 +2586,40 @@ return dec;
 
 
     #[test]
+    fn decompiler_keeps_mtext_rotation() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_mtext_rot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.mtext(10, 10, "ROTATED", { height: 2.5, width: 30, rotation: 90 });
+d.mtext(50, 10, "TILTED", { height: 2.5, width: 30, rotation: -30 });
+d.mtext(90, 10, "FLAT", { height: 2.5, width: 30 });
+d.save("mtext_rot.dxf");
+const doc = cad.open("mtext_rot.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec.code;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"].as_str().expect("decompiled code").to_owned();
+        for expected in [
+            r#"d.mtext(10, 10, "ROTATED", { layer: "0", height: 2.5, width: 30, rotation: 90 });"#,
+            r#"d.mtext(50, 10, "TILTED", { layer: "0", height: 2.5, width: 30, rotation: 330 });"#,
+            r#"d.mtext(90, 10, "FLAT", { layer: "0", height: 2.5, width: 30 });"#,
+        ] {
+            assert!(code.contains(expected), "missing {expected}: {code}");
+        }
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn decompiler_keeps_the_base_point_of_referenced_blocks() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_block_base_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2453,6 +2647,36 @@ return dec.code;
         let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
         assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_places_mirrored_ocs_curves_in_plan_view() {
+        use acadrust::types::{Vector2, Vector3};
+        let down = Vector3::new(0.0, 0.0, -1.0);
+        let mut circle = acadrust::entities::Circle::from_coords(10.0, 0.0, 0.0, 5.0);
+        circle.normal = down;
+        let mut arc = acadrust::entities::Arc::from_coords(20.0, 0.0, 0.0, 5.0, 0.0, std::f64::consts::FRAC_PI_2);
+        arc.normal = down;
+        let mut pl = acadrust::entities::LwPolyline::from_points(vec![Vector2::new(1.0, 2.0), Vector2::new(3.0, 2.0)]);
+        pl.vertices[0].bulge = 0.5;
+        pl.normal = down;
+        let mut tilted = acadrust::entities::Circle::from_coords(0.0, 0.0, 0.0, 1.0);
+        tilted.normal = Vector3::new(1.0, 0.0, 0.0);
+        let mut code = String::new();
+        for e in [acadrust::EntityType::Circle(circle), acadrust::EntityType::Arc(arc), acadrust::EntityType::LwPolyline(pl)] {
+            assert_eq!(decompiler::emit_curve_js(&e, "d", "0", &mut code), Ok(true));
+        }
+        assert_eq!(
+            code,
+            concat!(
+                "d.circle(-10, 0, 5, { layer: \"0\" });\n",
+                "d.arc(-20, 0, 5, 90, 180, { layer: \"0\" });\n",
+                "d.polyline([[-1, 2], [-3, 2]], { layer: \"0\", closed: false, bulges: [-0.5, 0] });\n",
+            )
+        );
+        let mut skipped = String::new();
+        assert_eq!(decompiler::emit_curve_js(&acadrust::EntityType::Circle(tilted), "d", "0", &mut skipped), Err("Circle(tilted_ocs)"));
+        assert!(skipped.is_empty());
     }
 
     #[test]

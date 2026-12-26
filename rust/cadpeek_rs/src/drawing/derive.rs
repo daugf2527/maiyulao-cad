@@ -17,6 +17,7 @@ use std::collections::HashSet;
 mod construction;
 pub(super) mod cut;
 mod endpoint;
+mod join;
 mod rect_edge;
 
 #[derive(Deserialize)]
@@ -74,6 +75,8 @@ enum Command {
         handles: Vec<String>,
         #[serde(default)]
         tolerance: f64,
+        #[serde(default, deserialize_with = "join::given")]
+        result: Option<join::JoinResult>,
     },
     Set {
         handle_hex: String,
@@ -101,7 +104,14 @@ fn replace_value(entity: &mut EntityType, text: String) -> Result<(), String> {
             t.value = text;
         }
         EntityType::MText(m) => m.value = super::entities::encode_mtext_content(&text)?,
-        _ => return Err("value requires TEXT or MTEXT".into()),
+        EntityType::MultiLeader(m) => {
+            let next = super::entities::encode_mtext_content(&text)?;
+            if let Some(reason) = super::leaders::text_blocker(m, &next) {
+                return Err(reason);
+            }
+            m.set_text(&next);
+        }
+        _ => return Err("value requires TEXT, MTEXT or MULTILEADER".into()),
     }
     Ok(())
 }
@@ -113,6 +123,9 @@ fn text_target<'a>(
     batch: &mut super::batch::Batch,
 ) -> Result<&'a EntityType, String> {
     let e = doc.get_entity(h).ok_or("unknown edit target")?;
+    if let Some(reason) = super::leaders::scale_blocker(e) {
+        return Err(reason);
+    }
     if matches!(e, EntityType::MText(_)) && crate::writeback::single_scale_label(doc, e).is_some() {
         batch.annotation_labels.insert(h);
     } else if !matches!(e, EntityType::Text(_))
@@ -136,6 +149,7 @@ fn target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
 
 pub(super) fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), String> {
     e.common_mut().raw_record = None;
+    super::leaders::drop_stored_graphics(&mut e);
     if crate::text_decode::entity_has_invalid_coords(&e) {
         return Err("invalid derived coordinates".into());
     }
@@ -255,6 +269,9 @@ pub(super) fn apply(
     let preserve = raw["on_association"] == "preserve";
     let mut driver = None;
     if preserve {
+        if raw.get("result").is_some() {
+            return Err("result cannot be used with on_association preserve, which already keeps the first LINE".into());
+        }
         if !single_edit {
             return Err("preserve requires a single edit".into());
         }
@@ -390,9 +407,9 @@ pub(super) fn apply(
             batch.modified.insert(h);
             vec![h]
         }
-        Command::Join { handles, tolerance } => {
+        Command::Join { handles, tolerance, result: kind } => {
             existing = 0;
-            if !(2..=1024).contains(&handles.len()) || tolerance < 0. {
+            if !(2..=1024).contains(&handles.len()) || !join::usable(tolerance) {
                 return Err("join needs 2..1024 ordered lines and nonnegative tolerance".into());
             }
             let ids = handles
@@ -402,12 +419,17 @@ pub(super) fn apply(
             if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
                 return Err("duplicate join target".into());
             }
+            if let Some(join::JoinResult::Line) = kind {
+                join::into_line(doc, batch, &ids, tolerance).map_err(join::reason)?;
+                result["handle_hex"] = json!(hex(ids[0]));
+                result["removed_handles"] = json!(ids[1..].iter().copied().map(hex).collect::<Vec<_>>());
+                return Ok(Applied { receipt: result, handles: vec![ids[0]], existing: 1, appearance_only });
+            }
             let mut common = target(doc, ids[0])?.common().clone();
             let mut points: Vec<P> = Vec::new();
             let mut bulges = Vec::<f64>::new();
             for &id in &ids {
                 let e = target(doc, id)?;
-                let c = e.common();
                 let path = Path::new(e)?;
                 if path.closed {
                     return Err("join requires open paths".into());
@@ -433,18 +455,7 @@ pub(super) fn apply(
                     bs.push(span.arc.map_or(0., |a| (a.sweep_angle / 4.).tan()));
                 }
                 let l = Line::new(first_pt, last_pt);
-                if c.layer != common.layer
-                    || c.line_weight != common.line_weight
-                    || c.linetype != common.linetype
-                    || c.linetype_scale != common.linetype_scale
-                    || c.invisible != common.invisible
-                    || c.material_handle != common.material_handle
-                    || c.plotstyle_handle != common.plotstyle_handle
-                    || c.color != common.color
-                    || c.transparency != common.transparency
-                    || !c.extended_data.is_empty()
-                    || crate::geometry_core::extrusion_thickness(e) != 0.
-                {
+                if !join::compatible(&common, e) {
                     return Err("join requires compatible independent line properties".into());
                 }
                 if id == ids[1] {
@@ -564,7 +575,8 @@ pub(super) fn apply(
                 {
                     return Err("set attributes separately from other properties".into());
                 }
-                let next = super::attributes::updated(doc, h, attributes)?;
+                let next = super::attributes::updated_in_place(doc, h, attributes)
+                    .map_err(|e| e.message().to_owned())?;
                 replace(doc, h, next)?;
                 batch.modified.insert(h);
             } else {
@@ -594,7 +606,8 @@ pub(super) fn apply(
                     let content_only = value.is_some() && from.is_none() && to.is_none()
                         && look.layer.is_none() && look.lineweight.is_none()
                         && look.color.is_none() && look.linetype.is_none();
-                    let mut e = if content_only {
+                    let leader = matches!(doc.get_entity(h), Some(EntityType::MultiLeader(_)));
+                    let mut e = if content_only || leader {
                         text_target(doc, h, batch)?.clone()
                     } else {
                         target(doc, h)?.clone()

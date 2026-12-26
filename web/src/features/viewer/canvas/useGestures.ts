@@ -1,9 +1,9 @@
 import { useRef, useState, type Dispatch, type PointerEvent, type SetStateAction } from 'react'
-import type { Box, Point } from '../../../../shared/types'
-import { zoomAt, type View } from './view'
+import type { Box, Point } from '../../../../shared/types.ts'
+import { zoomAt, type View } from './view.ts'
 
 const CLICK_SLOP = 4
-const DOUBLE_CLICK_MS = 400
+export const DOUBLE_CLICK_MS = 400
 const WHEEL_BUTTON = 1
 const RIGHT_BUTTON = 2
 
@@ -60,7 +60,11 @@ export function useGestures(options: Options) {
     if (event.button === WHEEL_BUTTON) {
       const again = event.timeStamp - lastWheelClick.current < DOUBLE_CLICK_MS
       lastWheelClick.current = again ? 0 : event.timeStamp
-      if (again) onFit()
+      if (again) {
+        // Not a press to drag with, or a hand that shakes a little would stop it.
+        onFit()
+        return
+      }
     }
     event.currentTarget.setPointerCapture(event.pointerId)
     const at = pointOf(event)

@@ -290,12 +290,17 @@ pub(crate) fn extract_multileader_text(
     let est_w = estimate_cad_text_width(&ex.text, h_w.abs().max(1e-3), 0.78);
     let left_dir = ml.context.leader_roots.iter().any(|r| r.direction.x < -0.5);
     let right_dir = ml.context.leader_roots.iter().any(|r| r.direction.x > 0.5);
-    let pt = ml.context.text_location;
-    let cx_ocs = if left_dir && !right_dir {
-        pt.x - 0.5 * est_w / sc.max(1e-9)
+    let (align_x, _) = cad_kernel::entity_geom::leader::leader_text_align(ml);
+    // For a left corner this still goes by the leader direction: the table search depends on it.
+    let to_center = if align_x > 0.0 {
+        0.5 - align_x
+    } else if left_dir && !right_dir {
+        -0.5
     } else {
-        pt.x + 0.5 * est_w / sc.max(1e-9)
+        0.5
     };
+    let pt = ml.context.text_location;
+    let cx_ocs = pt.x + to_center * est_w / sc.max(1e-9);
     let (cwx, cwy) = placement.mat.apply(cx_ocs, pt.y);
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let (rcx, rcy) = placement.rotation.rotate_xy(cwx, cwy);

@@ -964,7 +964,7 @@ macro_rules! linetypes_schema {
 macro_rules! operations_schema {
     () => { r#"{"type":"array","minItems":1,"maxItems":500000,"items":{
         "type":"object","required":["op"],
-        "description":"Ordered XY commands on Model or a sheet. One operation uses objects of one layout. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to; set expected_old guards the values it replaces. add and set also accept start/end for from/to and text for value. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
+        "description":"Ordered XY commands on Model or a sheet. One operation uses objects of one layout. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT/MTEXT/MULTILEADER value, LINE from/to or linear dimension text_override/offset/from/to; set expected_old guards the values it replaces. add and set also accept start/end for from/to and text for value. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
         "properties":{
             "op":{"enum":["add","set","offset","trim","extend","join","break","fillet","chamfer","mirror","array","bind_parameter","set_parameter","move_insert","move","copy","rotate","scale","delete","draw_order"]},
             "targets":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["of","field"],"properties":{"of":{"type":"string"},"field":{"enum":["from","to","translate","radius","attribute"]},"direction":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tag":{"type":"string"}}},"description":"Explicit dependents of a linear dimension. LINE fields require direction per unit change; attribute requires tag. Radius or attribute must equal the driving value."},
@@ -977,13 +977,14 @@ macro_rules! operations_schema {
             "distance2":{"type":"number","exclusiveMinimum":0,"description":"Second chamfer setback; defaults to distance."},
             "picks":{"type":"array","minItems":2,"maxItems":2,"description":"One point on each retained side of crossing lines."},
             "id":{"type":"string"},"ref":{"type":"string"},"handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
-            "type":{"type":"string"},"etype":{"type":"string"},"block":{"type":"string"},
+            "type":{"type":"string"},"etype":{"type":"string","description":"DXF type of the source. LEADER and MULTILEADER: only delete, move and copy."},"block":{"type":"string"},
             "layout":{"type":"string","description":"add in an edit only: name of an existing sheet for the new object. Default Model. Other operations stay on the layout of their source."},
             "layer":{"type":"string"},"color":{"type":["integer","string"],"description":"1..255, ByLayer or ByBlock"},"linetype":{"type":"string"},
             "lineweight":{"type":["integer","string"],"description":"50, 0.50mm, ByLayer, ByBlock or Default"},"text_override":{"type":"string"},"offset":{"type":"number"},
             "distance":{"type":"number","exclusiveMinimum":0},"side":{"enum":["left","right","inside","outside"]},
             "against":{"type":"array","items":{"type":"string"}},"end":{"anyOf":[{"enum":["start","end"]},{"type":["array","object"]}],"description":"extend: the end to move. add/set: alias of to."},
             "handles":{"type":"array","items":{"type":"string"}},"refs":{"type":"array","items":{"type":"string"}},
+            "result":{"const":"line","description":"join: turn LINEs on one straight line into the first LINE. Default: a new LWPOLYLINE."},
             "tolerance":{"type":"number","minimum":0},"delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
             "angle_deg":{"type":"number"},"factor":{"type":"number","exclusiveMinimum":0}
         },
@@ -1024,6 +1025,7 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
     "anyOf":[{"required":["entities"]},{"required":["operations"]}],
     "properties":{
         "units":{"enum":["mm","cm","m","in","ft"]},
+        "version":{"enum":["AC1021","AC1024","AC1027","AC1032","2007","2010","2013","2018","R2007","R2010","R2013","R2018"],"default":"AC1027","description":"Target DWG/DXF format version for new drawings (Tier-1: AC1032/2018, AC1021/2007; Tier-2: AC1027/2013, AC1024/2010)."},
         "dimension_height":{"type":"number","exclusiveMinimum":0},
         "point_display_mode":{"enum":[0,1,2,3,4,32,33,34,35,36,64,65,66,67,68,96,97,98,99,100],"default":0,"description":"Drawing-wide $PDMODE marker shape for native POINT entities."},
         "point_display_size":{"type":"number","default":0,"description":"Drawing-wide $PDSIZE: positive = drawing units, zero = default, negative = viewport percentage in viewers that support it."},
@@ -1095,6 +1097,7 @@ const ANNOTATE_ARGS: &[ArgSpec] = &[
         mcp_schema_json: Some(DRAWING_SCHEMA),
         ..flg("create", "--create", None, ArgType::Path, false, None, &[], "Create a new Model drawing. CLI takes a JSON file or - for stdin. MCP takes the inline drawing object. Supply only create and out.")
     },
+    flg_cli_only("dwg_version", "--dwg-version", None, ArgType::String, false, None, &["AC1021", "AC1024", "AC1027", "AC1032", "2007", "2010", "2013", "2018", "R2007", "R2010", "R2013", "R2018"], "Target DWG/DXF format version for --create (defaults to spec.version or AC1027)"),
     flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output .dxf or .dwg file path (must differ from input file)"),
     flg_cli_only("note", "--note", None, ArgType::StringArray, false, None, &[], "Repeatable review callout: \"x,y,message\" (commas allowed in message)"),
     mcp_prop(

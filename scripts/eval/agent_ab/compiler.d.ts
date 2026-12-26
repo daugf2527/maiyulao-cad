@@ -182,8 +182,10 @@ declare namespace cad {
     dispose(): Result;
   }
 
+  type DwgFormatVersion = "AC1021" | "AC1024" | "AC1027" | "AC1032" | "2007" | "2010" | "2013" | "2018" | "R2007" | "R2010" | "R2013" | "R2018";
+
   class Drawing {
-    constructor(opts?: { units?: string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
+    constructor(opts?: { units?: string; version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
     layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
     linetype(name: string, pattern: number[], opts?: { description?: string }): this;
     dimStyle(name: string, opts: { text_height: number; arrow_size?: number; arrow_type?: string; extension_offset?: number; extension_length?: number; text_gap?: number; decimals?: number }): this;
@@ -242,12 +244,12 @@ declare namespace cad {
     breakAt(target: TargetRef, at: Pt, opts?: { to?: Pt; id?: string }): this;
     mirror(targets: TargetRef | TargetRef[], axis: [Pt, Pt], opts?: { keep_source?: boolean; id?: string }): this;
     array(target: TargetRef, rows: number, cols: number, spacing: Pt, opts?: { id?: string }): this;
-    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; id?: string }): this;
+    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; result?: "line"; id?: string }): this;
     polarArray(count: number, radius: number, cb?: (i: number, x: number, y: number, angleDeg: number) => void, opts?: { center?: Pt; startDeg?: number; stepDeg?: number }): Array<{ index: number; x: number; y: number; angleDeg: number }>;
     axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
     raw(specEntity: object): this;
     toSpec(): object;
-    save(outPath: string, opts?: { include_entities?: boolean; include_changes?: boolean }): Result;
+    save(outPath: string, opts?: { version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; include_entities?: boolean; include_changes?: boolean }): Result;
     close(): Result;
     dispose(): Result;
   }
@@ -297,16 +299,58 @@ declare namespace cad {
     breakAt(target: TargetRef, at: Pt, opts?: { to?: Pt; id?: string }): this;
     mirror(targets: TargetRef | TargetRef[], axis: [Pt, Pt], opts?: { keep_source?: boolean; id?: string }): this;
     array(target: TargetRef, rows: number, cols: number, spacing: Pt, opts?: { id?: string }): this;
-    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; id?: string }): this;
+    join(targets: TargetRef | TargetRef[], opts?: { tolerance?: number; result?: "line"; id?: string }): this;
     move(targets: TargetRef | TargetRef[], dx: number, dy: number, options?: { on_association: "reject" | "detach" }): this;
     rotate(targets: TargetRef | TargetRef[], cx: number, cy: number, angleDeg: number): this;
     scale(targets: TargetRef | TargetRef[], cx: number, cy: number, factor: number): this;
     /** Default reject. Explicit detach freezes a supported hatch or singly driven
      * dimension. Requires one delete in a strict DWG edit. */
     delete(targets: TargetRef | TargetRef[], options?: { on_association: "reject" | "detach" }): this;
+    renameBlock(oldName: string, newName: string): this;
+    blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
+    replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
     set(target: TargetRef, patch: Opts): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
+    canUndo(): boolean;
+    canRedo(): boolean;
+    historyDepth(): { undo: number; redo: number; ops: number };
+    undo(): this;
+    redo(): this;
     commit(outPath: string, opts?: { allow_lossy?: boolean; dry_run?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): Result;
+  }
+
+  interface HistoryEntry {
+    rev: number;
+    label: string;
+    file: string;
+    sha256: string;
+    bytes: number;
+    snapshot_version: string;
+  }
+  interface HistoryStatus {
+    ok: true;
+    cursor: number;
+    total_revisions: number;
+    can_undo: boolean;
+    can_redo: boolean;
+    undo_depth: number;
+    redo_depth: number;
+    current_rev: number;
+    current_label: string;
+    current_sha256: string;
+    snapshot_version: string;
+    entries: HistoryEntry[];
+  }
+  class EditHistory {
+    readonly path: string;
+    readonly journalDir?: string;
+    status(): HistoryStatus;
+    canUndo(): boolean;
+    canRedo(): boolean;
+    apply(editFn: (tx: EditTransaction, doc: DrawingDoc) => void, opts?: { allow_lossy?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): HistoryStatus & { edit: Result };
+    apply(label: string, editFn: (tx: EditTransaction, doc: DrawingDoc) => void, opts?: { allow_lossy?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): HistoryStatus & { edit: Result };
+    undo(): HistoryStatus;
+    redo(): HistoryStatus;
   }
 
   interface SketchConstraintOpts { priority?: number; weight?: number; label?: string; }
@@ -417,6 +461,8 @@ declare namespace cad {
 
   /** `layout` / `auto_rotate` set the view every DrawingDoc method reads; inspect/query/measure/audit/render/note take their own `layout` / `no_rotate` to override it. */
   function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; max_file_bytes?: number }): DrawingDoc;
+  function createHistory(targetPath: string, opts?: { journalDir?: string; reset?: boolean; label?: string }): EditHistory;
+  function openHistory(targetPath: string, opts?: { journalDir?: string }): EditHistory;
   function sketch(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number }): Sketch;
   function solveSketch(spec: object): SolveSketchResult;
   function ir(opts?: { units?: string }): ConstructionIR;

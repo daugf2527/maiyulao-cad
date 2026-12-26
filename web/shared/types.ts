@@ -57,6 +57,8 @@ export type Shape =
   | { type: 'hatch'; points: Vec[]; bulges: number[]; holes: Vec[][]; hole_bulges: number[][]; pattern: HatchPattern; pattern_scale?: number; pattern_angle?: number }
   /** An arrow at the first point. `style` is a dimension style, which has the size of the arrow. */
   | { type: 'leader'; points: Vec[]; style: string }
+  /** Several lines, from the top left corner of its box. A width of 0 never breaks a line. */
+  | { type: 'mtext'; at: Vec; value: string; height: number; width: number }
 
 /** Where a text sits around its point: top, middle, bottom or the line it stands on, and left, centre or right. */
 export const JUSTIFIES = ['L', 'C', 'R', 'TL', 'TC', 'TR', 'ML', 'MC', 'MR', 'BL', 'BC', 'BR'] as const

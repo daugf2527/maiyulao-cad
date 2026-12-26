@@ -14,6 +14,8 @@ const HatchIcon = createLucideIcon('hatch', [['rect', { x: 3, y: 3, width: 18, h
 const DimensionIcon = createLucideIcon('dimension', [['path', { d: 'M3 20V6M21 20V6M3 10h18M6 7l-3 3 3 3M18 7l3 3-3 3', key: 'size' }]])
 const LeaderIcon = createLucideIcon('leader', [['path', { d: 'M4 20 14 8h7M4 14v6h6', key: 'arrow' }]])
 
+const MultilineIcon = createLucideIcon('multiline', [['path', { d: 'M4 8V5h10v3M9 5v9M7 14h4M17 9h4M17 14h4M4 19h17', key: 'lines' }]])
+
 const MirrorIcon = createLucideIcon('mirror', [['path', { d: 'm3 7 5 5-5 5V7M21 7l-5 5 5 5V7M12 20v2M12 14v2M12 8v2M12 2v2', key: 'mirror' }]])
 const OffsetIcon = createLucideIcon('offset', [['path', { d: 'M4 20V10a6 6 0 0 1 6-6h10M11 20v-6a3 3 0 0 1 3-3h6', key: 'offset' }]])
 const ExtendIcon = createLucideIcon('extend', [['path', { d: 'M3 12h13M12 8l4 4-4 4M21 4v16', key: 'extend' }]])
@@ -47,6 +49,7 @@ export const TOOL_GROUPS: ToolGroup[] = [
     edits: true,
     tools: [
       { id: 'text', Icon: TypeIcon },
+      { id: 'mtext', Icon: MultilineIcon },
       { id: 'dimension', Icon: DimensionIcon },
       { id: 'leader', Icon: LeaderIcon },
     ],

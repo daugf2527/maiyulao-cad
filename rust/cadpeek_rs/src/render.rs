@@ -4028,13 +4028,12 @@ pub fn render_scene(
         &mut glyph_cache,
         prepared.visible_texts > 4_000,
     );
-    let (active_backend, mut backend_fallback) = crate::render_vello::render_ir_with_backend(
-        &mut emitter,
-        if zbuf_3d_tris > 0 { RenderBackend::TinySkia } else { renderer },
-    );
-    if zbuf_3d_tris > 0 && renderer == RenderBackend::Vello && backend_fallback.is_none() {
-        backend_fallback = Some("zbuf_3d_solids".to_string());
-    }
+    let (active_backend, backend_fallback) =
+        crate::render_vello::render_ir_with_backend_composited(
+            &mut emitter,
+            renderer,
+            zbuf_3d_tris > 0,
+        );
 
     // Draw wavy scalloped CAD revision clouds + tinted highlights for `diff --jpg`
     for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {

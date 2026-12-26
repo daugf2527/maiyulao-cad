@@ -1,6 +1,5 @@
 import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
 import type { DimStyle, Entity, Point, Shape, SnapGeometry } from '../../../../shared/types'
-import { useI18n } from '../../../i18n/useI18n'
 import { angle, distance, isDistance, readPoint, straighten } from '../../../lib/points'
 import { edgeIndexOf } from '../../../lib/edgeIndex'
 import type { Aid, Edit, Units } from '../../../lib/types'
@@ -8,6 +7,7 @@ import { worldPerPixel, type Sheet, type View } from '../canvas/view'
 import { ChangePreview } from '../selection/ChangePreview'
 import { gridStep, toGrid } from './gridStep'
 import { Guides } from './Guides'
+import { Measurement } from './Measurement'
 import { NewShapes } from './NewShapes'
 import { Ruler } from './Ruler'
 import { SnapMarker } from './SnapMarker'
@@ -19,8 +19,6 @@ import { useRested } from './useRested'
 /** What the running command wants to know about points. */
 export type PointRequest = {
   from: Point | null
-  /** The second point, once it is there. */
-  to: Point | null
   /** What is being typed. It takes the place of the distance beside the pointer. */
   typed: string
   aids: ReadonlySet<Aid>
@@ -76,14 +74,11 @@ const same = (a: Point, b: Point) => a.x === b.x && a.y === b.y
  * so only this small part is drawn again when the pointer moves.
  */
 export function PointInput(props: Props) {
-  const { ref, from, to, typed, polarStep, gone, changed, drawn, inside, onPoint, sheet, view, hidden, units, dimStyles, place, dragging } = props
+  const { ref, from, typed, polarStep, gone, changed, drawn, inside, onPoint, sheet, view, hidden, units, dimStyles, place, dragging } = props
   const { aids, snap } = inside ? FREE : props
-  const { fmt } = useI18n()
   const [hover, setHover] = useState<Hover | null>(null)
   const [remembered, setRemembered] = useState(NONE)
   const resting = useRef<{ at: Point; timer: number } | null>(null)
-  /** The point to count from. A finished measurement starts again with the next click. */
-  const start = to ? null : from
 
   const rest = (at: Point | null) => {
     if (resting.current && at && same(resting.current.at, at)) return
@@ -101,16 +96,17 @@ export function PointInput(props: Props) {
 
   /** Object snap comes first, then the guides, and the grid is last. */
   const resolve = (at: Point, reach: number): Hover => {
-    const found = snap.length > 0 ? findSnap({ indexes: snap.map(edgeIndexOf), at, reach, leftOut: { hidden, gone }, from: start ?? undefined }) : null
+    const found = snap.length > 0 ? findSnap({ indexes: snap.map(edgeIndexOf), at, reach, leftOut: { hidden, gone }, from: from ?? undefined }) : null
     if (found) return { at: found.at, snap: found, guides: [], jumps: true }
     const onGrid = aids.has('gridSnap')
     const free = onGrid ? toGrid(at, gridStep(worldPerPixel(sheet, view))) : at
-    const straight = aids.has('ortho') && start ? straighten(start, free) : null
+    const line = drawn?.boxed ? null : from
+    const straight = aids.has('ortho') && line ? straighten(line, free) : null
     const guides = [
-      ...(start && aids.has('polar') && !straight ? [polarGuide(start, at, polarStep)] : []),
+      ...(line && aids.has('polar') && !straight ? [polarGuide(line, at, polarStep)] : []),
       ...(aids.has('track') ? remembered.flatMap((p) => [{ from: p, angle: 0 }, { from: p, angle: Math.PI / 2 }]) : []),
     ]
-    const fixed = straight && start ? { from: start, angle: straight.y === start.y ? 0 : Math.PI / 2 } : undefined
+    const fixed = straight && line ? { from: line, angle: straight.y === line.y ? 0 : Math.PI / 2 } : undefined
     const held = guides.length > 0 ? track(guides, fixed ? free : at, reach, fixed) : null
     if (held && held.guides.length > 0) return { ...held, snap: null, jumps: false }
     return { at: straight ?? free, snap: null, guides: [], jumps: onGrid && !straight }
@@ -134,22 +130,20 @@ export function PointInput(props: Props) {
     click: (at, reach) => accept(resolve(at, reach).at),
     type: (text) => {
       // On a single guide, a distance counts from the point that the guide starts at.
-      const base = isDistance(text) && hover?.guides.length === 1 ? hover.guides[0]!.from : start
+      const base = isDistance(text) && hover?.guides.length === 1 ? hover.guides[0]!.from : from
       const point = readPoint(text, base, hover?.at ?? null)
       if (point) accept(point)
       return point !== null
     },
   }))
 
-  const end = to ?? (start && hover ? hover.at : null)
   const pointer = hover && place(hover.at)
   const measuring = !changed && !drawn
   const edit = changed?.preview(hover?.at ?? null)
   const at = useRested(hover?.at ?? null, inside ? AREA_MS : 0)
   const draw = drawn?.preview
   const shapes = useMemo(() => draw?.(at), [draw, at])
-  const middle = measuring && from && end && { x: (place(from).x + place(end).x) / 2, y: (place(from).y + place(end).y) / 2 }
-  const counted = start ?? hover?.guides[0]?.from
+  const counted = from ?? hover?.guides[0]?.from
   return (
     <>
       {changed && edit && (
@@ -158,10 +152,8 @@ export function PointInput(props: Props) {
       <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
         <Guides guides={hover?.guides ?? []} remembered={remembered} place={place} />
         {drawn && shapes && <NewShapes shapes={shapes} color={drawn.color} dimStyles={dimStyles} place={place} />}
-        {from && (!drawn || drawn.ruler) && <Ruler from={place(from)} to={end && place(end)} dashed={drawn !== undefined} />}
-        {middle && end && from && (
-          <Tag x={middle.x} y={middle.y - 28} look="accent" centred>{fmt.length(distance(from, end), units)}</Tag>
-        )}
+        {from && hover && measuring ? <Measurement from={from} to={hover.at} units={units} place={place} />
+          : from && (!drawn || drawn.ruler) && <Ruler from={place(from)} to={hover && place(hover.at)} dashed={drawn !== undefined} />}
         {pointer && !dragging && (
           <>
             {hover.snap && <SnapMarker kind={hover.snap.kind} at={pointer} />}
@@ -170,7 +162,7 @@ export function PointInput(props: Props) {
             ) : (
               counted && (
                 <Tag x={pointer.x + 16} y={pointer.y - 34} look="plain">
-                  {drawn?.boxed && start ? sides(start, hover.at) : polar(counted, hover.at)}
+                  {drawn?.boxed && from ? sides(from, hover.at) : polar(counted, hover.at)}
                 </Tag>
               )
             )}

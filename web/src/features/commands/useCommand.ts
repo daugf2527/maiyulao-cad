@@ -1,34 +1,38 @@
 import { useState } from 'react'
-import { MAX_TARGETS, type DimStyle, type Entity, type Point, type Shape } from '../../../shared/types'
-import type { CurveFinder } from '../../lib/curves'
-import { distance } from '../../lib/points'
-import type { DrawTool, Edit, Mode, ScriptTool, Tool } from '../../lib/types'
-import type { Problem } from './changes/ending'
-import { cutAll, type Crossed } from './changes/fence'
-import { previewsOf } from './changes/previews'
-import { FIRST_SETTINGS, fits, run, type Answer, type Picked } from './changes/script'
-import { isAdding, NEEDS_SELECTION, SCRIPTS } from './changes/scripts'
+import { MAX_TARGETS, type DimStyle, type Entity, type Point, type Shape } from '../../../shared/types.ts'
+import type { CurveFinder } from '../../lib/curves.ts'
+import { distance } from '../../lib/points.ts'
+import type { DrawTool, Edit, Mode, ScriptTool, Tool } from '../../lib/types.ts'
+import type { Problem } from './changes/ending.ts'
+import { cutAll, type Crossed } from './changes/fence.ts'
+import { previewsOf } from './changes/previews.ts'
+import { FIRST_SETTINGS, fits, run, type Answer, type Picked } from './changes/script.ts'
+import { isAdding, NEEDS_SELECTION, SCRIPTS } from './changes/scripts.ts'
 import {
   addNumber, addPoint, anchorOf, choose, isDone, lineStart, offerFor, optionsOf, promptFor, shapesOf, startDraft, type Draft, type Sizes,
-} from './draft'
-import { optionFor, type Option } from './options'
-import { readZoom, ZOOM_OPTIONS, type ZoomTo } from './zoom'
+} from './draft.ts'
+import { optionFor, type Option } from './options.ts'
+import { readZoom, ZOOM_OPTIONS, type ZoomTo } from './zoom.ts'
 
 type State = {
   tool: Tool
   /** True once the person has said which objects to change. */
   chosen: boolean
+  /** True when the objects were picked for this command, and not selected before it. They are let go when it is cancelled. */
+  own: boolean
   /** Everything that a command that asks questions was told so far. */
   answers: Answer[]
   /** How many changes this command has made. Undo takes back only those, and the command goes on. */
   made: number
-  /** The two points of DIST. */
+  /** The first point of DIST. */
   from: Point | null
-  to: Point | null
   /** The object that is being drawn. */
   draft: Draft | null
 }
-const IDLE: State = { tool: 'select', chosen: false, answers: [], made: 0, from: null, to: null, draft: null }
+const IDLE: State = { tool: 'select', chosen: false, own: false, answers: [], made: 0, from: null, draft: null }
+
+/** A finished measurement. */
+export type Measured = { from: Point; to: Point }
 
 type Options = {
   selection: Entity[]
@@ -40,6 +44,8 @@ type Options = {
   onProblem: (problem: Problem) => void
   onDraw: (shapes: Shape[]) => void
   onClear: () => void
+  /** Lets go of objects that were picked for a command which does not go on, also of a click that is still being looked up. */
+  onDrop: () => void
   onZoom: (to: ZoomTo) => void
   /** Returns false when there is nothing to take back yet. */
   onUndo: () => boolean
@@ -62,17 +68,21 @@ const NO_VALUES: number[] = []
 
 /** The running command: what it asks for next, and what it does with each answer. The steps are AutoCAD's. */
 export function useCommand(options: Options) {
-  const { selection, finder, canEdit, onEdit, onProblem, onDraw, onClear, onZoom, onUndo, dimStyle, patternUnit } = options
-  const [{ tool, draft, answers, from, to, ...state }, setState] = useState(IDLE)
-  const [sizes, setSizes] = useState<Sizes>({ height: null, radius: null })
+  const { selection, finder, canEdit, onEdit, onProblem, onDraw, onClear, onDrop, onZoom, onUndo, dimStyle, patternUnit } = options
+  const [{ tool, draft, answers, from, ...state }, setState] = useState(IDLE)
+  const [sizes, setSizes] = useState<Pick<Sizes, 'radius'>>({ radius: null })
   /** Where the last line ended. The next one can go on from there. */
   const [lastEnd, setLastEnd] = useState<Point | null>(null)
   const [settings, setSettings] = useState(FIRST_SETTINGS)
-  const textHeight = sizes.height ?? options.textHeight
+  /** The last distance. DIST has ended by then, but its answer stays on the drawing until the next command or Escape. */
+  const [measured, setMeasured] = useState<Measured | null>(null)
+  const textHeight = settings.textHeight ?? options.textHeight
   const context = { selection, finder, dimStyle, textHeight, patternUnit }
 
   const script = isScript(tool) ? tool : null
   const picking = script !== null && NEEDS_SELECTION.has(script) && !(state.chosen && selection.length > 0)
+  // Nothing is selected any more, such as after closing its card. The command asks again, and what is picked now is its own.
+  if (picking && !state.own) setState((now) => ({ ...now, chosen: false, own: true }))
   const running = script && !picking ? run(SCRIPTS[script], answers, context, settings) : null
   const question = running?.question ?? null
   const step = draft && promptFor(draft)
@@ -93,12 +103,15 @@ export function useCommand(options: Options) {
     if (shapes.length === 0) return
     onDraw(shapes)
     const [shape] = shapes
-    if (shape?.type === 'circle') setSizes((all) => ({ ...all, radius: shape.radius }))
+    if (shape?.type === 'circle') setSizes({ radius: shape.radius })
     if (finished.tool === 'line' || finished.tool === 'polyline') setLastEnd((finished.closed ? finished.points[0] : finished.points.at(-1)) ?? null)
   }
   const stop = () => {
     // The copied objects stay selected for the next copy, so they are let go here.
-    if (tool === 'copy' && answers.length > 0) onClear()
+    if (tool === 'copy' && state.made > 0) onClear()
+    if (state.own) onDrop()
+    // PAN and ZOOM are for looking at it.
+    if (tool === 'select') setMeasured(null)
     // What was drawn so far stays, as in AutoCAD.
     if (draft) keep(draft)
     // A new radius counts even when no corner was made with it.
@@ -108,7 +121,7 @@ export function useCommand(options: Options) {
   /** Goes on with the drawing. Returns false when the answer did not fit. */
   const advance = (next: Draft | null): boolean => {
     if (!next) return false
-    if (next.height !== null) setSizes((all) => ({ ...all, height: next.height }))
+    if (next.height !== null) setSettings((all) => ({ ...all, textHeight: next.height }))
     if (isDone(next)) keep(next)
     setState(isDone(next) ? IDLE : { ...IDLE, tool, draft: next })
     return true
@@ -119,20 +132,24 @@ export function useCommand(options: Options) {
     // A command that has just started has no answers yet.
     const made = given.length > 0 ? state.made : 0
     if (following) {
-      setState({ ...IDLE, tool: next, chosen: true, answers: given, made })
+      setState({ ...IDLE, tool: next, chosen: true, own: state.own, answers: given, made })
       return
     }
     if (ending && 'problem' in ending) {
       onProblem(ending.problem)
       // The person can try another object or point. A command without questions has nothing to go back to.
-      if (given.length === 0) setState(IDLE)
+      if (given.length === 0) {
+        if (state.own) onDrop()
+        setState(IDLE)
+      }
       return
     }
     if (ending && 'edit' in ending) onEdit(ending.edit)
     else if (ending) onDraw(ending.draw)
-    // A new pattern counts for the next area too.
-    if (ending) setSettings(used)
-    if (ending?.again) setState({ ...IDLE, tool: next, chosen: true, answers: given.slice(0, kept), made: made + 1 })
+    else if (state.own) onDrop()
+    // A new pattern counts for the next area too, and a new height also when no text was typed.
+    setSettings(used)
+    if (ending?.again) setState({ ...IDLE, tool: next, chosen: true, own: state.own, answers: given.slice(0, kept), made: made + 1 })
     else setState(IDLE)
   }
   /** Returns false when the question wants something else. */
@@ -174,8 +191,8 @@ export function useCommand(options: Options) {
     mode,
     /** The point that the next one counts from. */
     from: draft ? anchorOf(draft) : question ? (question.from ?? null) : from,
-    to,
-    prompt: picking ? ('objects' as const) : (step ?? question?.prompt ?? promptOf(tool, from !== null && to === null)),
+    measured,
+    prompt: picking ? ('objects' as const) : (step ?? question?.prompt ?? promptOf(tool, from !== null)),
     /** Numbers that belong in the prompt. */
     values: question?.values ?? NO_VALUES,
     /** What Enter answers. */
@@ -191,6 +208,8 @@ export function useCommand(options: Options) {
       : previews && adds ? (at: Point | null) => previews.drawnBy(at && { kind: 'point', at }) : null,
     /** True while the next point is anywhere inside a closed area. */
     inside: question?.inside === true,
+    /** True while the next point is the opposite corner of a box. */
+    boxed: draft?.tool === 'rectangle' || question?.box === true,
     /** False when a line to the last point would only be in the way. */
     ruler: draft ? draft.tool === 'circle' || draft.tool === 'arc' || draft.tool === 'text' : !question?.bare,
     /** What the change would be with one more point, or as it is now. */
@@ -217,6 +236,7 @@ export function useCommand(options: Options) {
       ? {
           ...question.write,
           rotation: 0,
+          earlier: answers.some(({ kind }) => kind === 'text'),
           onLine: (value: string) => void answer({ kind: 'text', value }),
           // An empty line ends it.
           onFinish: (value: string) => proceed(script, [...answers, ...(value.trim() === '' ? [''] : [value, '']).map((line): Answer => ({ kind: 'text', value: line }))]),
@@ -227,6 +247,7 @@ export function useCommand(options: Options) {
           height: draft.height!,
           rotation: draft.rotation!,
           justify: draft.justify,
+          earlier: draft.lines.length > 0,
           onLine: (text: string) => void advance({ ...draft, lines: [...draft.lines, text] }),
           onFinish: (text: string) => {
             keep({ ...draft, lines: [...draft.lines, text] })
@@ -235,19 +256,25 @@ export function useCommand(options: Options) {
         }
       : null,
     stop,
+    /** For another sheet, where the last distance means nothing. */
+    forgetMeasured: () => setMeasured(null),
     start: (next: Tool) => {
       if (draft) keep(draft)
+      if (running) setSettings(running.settings)
+      // Another button was pressed in the middle of a command, which cancels it. The new one asks for its own objects.
+      if (state.own) onDrop()
+      if (next !== 'pan' && next !== 'zoom') setMeasured(null)
       if ((isScript(next) || isDraw(next)) && !canEdit()) {
         setState(IDLE)
         return
       }
       const needsSelection = isScript(next) && NEEDS_SELECTION.has(next)
-      if (needsSelection && selection.length > 0) {
+      if (needsSelection && !state.own && selection.length > 0) {
         begin(next)
         return
       }
       if (next !== 'pan' && next !== 'zoom') onClear()
-      setState({ ...IDLE, tool: next, draft: isDraw(next) ? startDraft(next) : null })
+      setState({ ...IDLE, tool: next, own: needsSelection, draft: isDraw(next) ? startDraft(next) : null })
     },
     enter: () => {
       if (draft) {
@@ -264,8 +291,10 @@ export function useCommand(options: Options) {
     point: (at: Point) => {
       if (draft) advance(addPoint(draft, at))
       else if (question) answer({ kind: 'point', at })
-      else if (tool === 'distance') {
-        setState({ ...IDLE, tool, from: from && !to ? from : at, to: from && !to ? at : null })
+      else if (tool === 'distance' && !from) setState({ ...IDLE, tool, from: at })
+      else if (tool === 'distance' && from) {
+        setMeasured({ from, to: at })
+        setState(IDLE)
       }
     },
     /** An object that was clicked. */

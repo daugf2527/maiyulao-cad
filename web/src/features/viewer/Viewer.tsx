@@ -12,7 +12,9 @@ import { useViewport } from './canvas/useViewport'
 import { fromScreen, sheetToWorld, toScreen, worldPerPixel, worldToSheet } from './canvas/view'
 import { NotePins } from './notes/NotePins'
 import type { Notes } from './notes/useNotes'
+import { Measurement } from './points/Measurement'
 import { NewShapes } from './points/NewShapes'
+import { ParagraphEntry } from './points/ParagraphEntry'
 import { PointInput, type PointHandle, type PointRequest } from './points/PointInput'
 import { TextEntry, type Writing } from './points/TextEntry'
 import { ChangePreview } from './selection/ChangePreview'
@@ -57,6 +59,8 @@ type Props = {
   picks: PickRequest
   /** Lines that were already clicked for the running command. */
   picked: Curve[]
+  /** The last distance, for as long as it is of use. */
+  measured: { from: Point; to: Point } | null
   /** The text that is being typed on the drawing. */
   writing: Writing | null
   /** Returns false when there is nothing at that place. */
@@ -81,9 +85,9 @@ const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddActio
 /** The drawing with everything on top of it. It decides what the pointer does; each folder beside it does one job. */
 export function Viewer(props: Props) {
   const { t } = useI18n()
-  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, writing, onZoom, onRightClick } = props
-  const { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus, zoomInto, previous } = useViewport(drawing)
-  const hostRef = usePaint({ svg, elements: drawing.elements, view, screen, hidden })
+  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick } = props
+  const { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, zoomInto, previous } = useViewport(drawing)
+  const hostRef = usePaint({ svg, elements: drawing.elements, view, way, screen, hidden })
   const crossRef = useRef<SVGSVGElement>(null)
   const readoutRef = useRef<HTMLParagraphElement>(null)
   const pointRef = useRef<PointHandle>(null)
@@ -144,7 +148,7 @@ export function Viewer(props: Props) {
   useImperativeHandle(ref, () => ({
     fit,
     zoomBy,
-    zoomTo: (scale) => zoomBy((scale * 100) / percent),
+    zoomTo,
     focus,
     zoomInto,
     previous,
@@ -192,6 +196,7 @@ export function Viewer(props: Props) {
               isAdded(edit) ? <NewShapes key={i} shapes={edit.action.shapes} color={paint(edit.action)} dimStyles={dimStyles} place={place} /> : null,
             )}
             <Highlights marks={marks} room={room} place={place} />
+            {measured && <Measurement {...measured} units={units} place={place} />}
             {area && <SelectArea area={area} place={place} />}
           </svg>
           {mode === 'point' && (
@@ -212,7 +217,7 @@ export function Viewer(props: Props) {
               <NewShapes shapes={points.drawn.preview(null)} color={writing.color} dimStyles={dimStyles} place={place} />
             </svg>
           )}
-          {writing && <TextEntry {...writing} place={place} />}
+          {writing && (writing.width === undefined ? <TextEntry {...writing} place={place} /> : <ParagraphEntry {...writing} place={place} />)}
           <NotePins notes={notes.notes} place={place} onOpen={notes.show} />
         </>
       )}
