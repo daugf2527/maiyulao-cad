@@ -159,6 +159,29 @@ recover 将 SHX 文字、尺寸、虚线和每个恢复图块实例所用的片�
 来源可以伪造或被第三方工具删掉，计数无法证明精度、比例和文件真伪。
 无统一比例的布局和多视口可能重复展示同一构件，不用于全图算量。
 
+要按可见图元重建嵌套图块，使用本程序新导出的分层 Model 页面，明确开启两项选项。
+
+```js
+const result = cad.importPdf("model.pdf", "placed.dwg", {
+  mode: "recover",
+  useSourceIdentity: true
+});
+const report = result.recover_report;
+return [report.source_inserts_recovered, report.source_inserts_skipped, report.source_blocks_recovered];
+```
+
+页面的 `MaiyulaoPlacementsV1` 记录图元实例与每层放置编号。阵列中的不同格子各有编号。
+空标记仍可追踪，但不要求它产生图元。读取时核对解码后的页面指令和放置表摘要，拒绝内容不匹配、层级冲突或图元截断。
+摘要只帮助发现陈旧记录，无法认证文件，也不覆盖字体、外部资源或页面裁剪框的变化。
+缺少成员或含不支持对象时跳过整个顶层实例。其余可用图形仍会参与常规文字、标注和虚线处理。
+有放置表时不额外猜测重复块。旧 PDF 没有放置表，仍按原有路径处理。
+
+`source_inserts_recovered` 和 `source_inserts_skipped` 分别统计已组装和跳过的顶层实例。
+`source_blocks_recovered` 包括新建的嵌套定义。总计 `blocks_recovered`、`inserts_recovered` 包含这些结果。
+`recovered_blocks` 只列按重复图形推断的模板。每次放置独立建块，成员沿用页面上的位置。
+这保留了可见分组，原块名、共享定义、插入变换、动态属性和不可见对象仍需从原图获取。
+本规则只覆盖模型空间中属于主文档的放置，不合并跨视口或外参的对象。
+
 输出的 DWG 和 DXF 通过 `MAIYULAO_ORIGIN_V1` 扩展数据保留来源。查询结果
 `pdf_origin` 的 `kind` 是原图元类型，`instance` 是本次导出的 32 位十六进制实例编号，
 `part` 从 0 开始。再次出图按当前对象和放置位置生成实例编号。它只用于区分本次导出的笔画，
