@@ -1336,6 +1336,8 @@ struct RichBuildCtx<'a> {
     primitives: Vec<RichPrimitive>,
     origins: super::Origins,
     track_origins: bool,
+    // Only vector backends with geometric (butt/miter) pen support opt in.
+    geometric_strokes: Option<Vec<usize>>,
     origin_path: usize,
     trace_path: Vec<String>,
     next_label_group: u32,
@@ -3334,6 +3336,51 @@ impl<'a> RichBuildCtx<'a> {
         )));
     }
 
+    /// Keep the sampled centerline when a single geometric pen can draw the
+    /// original outline. The final vertex of an open line has no outgoing segment.
+    fn emit_geometric_stroke(
+        &mut self,
+        vertices: &[(f64, f64, f64, f64)],
+        closed: bool,
+        ctx: &EmitCtx<'_>,
+    ) -> bool {
+        let Some(indices) = self.geometric_strokes.as_mut() else {
+            return false;
+        };
+        let Some(&(_, _, width, _)) = vertices.first() else {
+            return false;
+        };
+        let page_width = (width * self.px_per_unit) as f32;
+        if vertices.len() < 2
+            || vertices.len() > crate::fidelity_ext::DEFAULT_POLYLINE_CHUNK_SIZE
+            || !width.is_finite()
+            || width <= 0.0
+            || !page_width.is_finite()
+            || page_width <= 0.0
+        {
+            return false;
+        }
+        let segments = vertices.len() - usize::from(!closed);
+        if vertices[..segments].iter().any(|&(_, _, start, end)| start != width || end != width)
+            || vertices.iter().any(|&(x, y, _, _)| !x.is_finite() || !y.is_finite())
+            || !vertices.windows(2).any(|p| p[0].0 != p[1].0 || p[0].1 != p[1].1)
+        {
+            return false;
+        }
+        indices.push(self.primitives.len());
+        self.primitives.push(RichPrimitive::StrokePolyline {
+            pts: vertices.iter().map(|&(x, y, _, _)| [x, y]).collect(),
+            closed,
+            style: ctx.style_id,
+            width_mul: 1.0,
+            constant_width_world: width,
+            force_solid: true,
+            explicit_dash_px: None,
+            clip_id: ctx.clip_id,
+        });
+        true
+    }
+
     fn emit_linear_or_polyline(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
         let &EmitCtx {
             e,
@@ -3384,6 +3431,14 @@ impl<'a> RichBuildCtx<'a> {
                     if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w_px >= 0.75) {
                         let wverts =
                             tessellate_wide_lwpolyline_world(lp, &spec, mat_scale, px_scale);
+                        if !is_dashed
+                            && self.geometric_strokes.is_some()
+                            && mat.is_conformal()
+                            && SceneMat2D::projected(spec.plane).is_conformal()
+                            && self.emit_geometric_stroke(&wverts, lp.is_closed, ctx)
+                        {
+                            return;
+                        }
                         let quads = build_var_width_quads(&wverts, lp.is_closed);
                         if !quads.is_empty() {
                             let contours: Vec<Vec<[f64; 2]>> = quads
@@ -5414,7 +5469,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
     opts: &RichBuildOptions,
 ) -> RichSceneIR {
     let font = crate::render::load_font(None);
-    normalize_layout(doc, parent_path, prepared, opts, font.as_deref(), true)
+    normalize_layout(doc, parent_path, prepared, opts, font.as_deref(), LayoutOutput::Indexed).0
 }
 
 pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
@@ -5425,7 +5480,25 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
 ) -> RichSceneIR {
     // Direct paint/export consumers never build the canonical index.
-    normalize_layout(doc, parent_path, prepared, opts, layout_font, false)
+    normalize_layout(doc, parent_path, prepared, opts, layout_font, LayoutOutput::Paint).0
+}
+
+enum LayoutOutput {
+    Indexed,
+    Paint,
+    GeometricStrokes,
+}
+
+/// The second result identifies the geometric pens in primitive order. Keep
+/// other constant-width strokes (e.g. custom graphics) on their existing pens.
+pub(crate) fn build_with_geometric_strokes<'a>(
+    doc: &'a CadDocument,
+    parent_path: &'a Path,
+    prepared: &'a PreparedLayout<'a>,
+    opts: &RichBuildOptions,
+    layout_font: Option<&'a crate::lazy_font::LazyFont>,
+) -> (RichSceneIR, Vec<usize>) {
+    normalize_layout(doc, parent_path, prepared, opts, layout_font, LayoutOutput::GeometricStrokes)
 }
 
 fn normalize_layout<'a>(
@@ -5434,8 +5507,8 @@ fn normalize_layout<'a>(
     prepared: &'a PreparedLayout<'a>,
     opts: &RichBuildOptions,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
-    track_origins: bool,
-) -> RichSceneIR {
+    output: LayoutOutput,
+) -> (RichSceneIR, Vec<usize>) {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (mut linetypes, lt_by_handle) = build_linetype_tables(doc);
@@ -5511,7 +5584,8 @@ fn normalize_layout<'a>(
         styles: StyleTable::new(),
         clips: Vec::new(),
         origins: Default::default(),
-        track_origins,
+        track_origins: matches!(output, LayoutOutput::Indexed),
+        geometric_strokes: matches!(output, LayoutOutput::GeometricStrokes).then(Vec::new),
         origin_path: 0,
         trace_path: Vec::new(),
         primitives: Vec::with_capacity(if opts.text_only {
@@ -5868,7 +5942,7 @@ fn normalize_layout<'a>(
         );
     }
 
-    RichSceneIR {
+    let scene = RichSceneIR {
         raw_layout: prepared.raw_layout.clone(),
         active_layout: prepared.decoded_layout.clone(),
         ucs_deg: prepared.ucs_deg,
@@ -5897,7 +5971,8 @@ fn normalize_layout<'a>(
         hidden_layer_entity_count: ctx.hidden_layer_entity_count,
         hidden_by_layer: ctx.hidden_by_layer,
         cached_canonical: Default::default(),
-    }
+    };
+    (scene, ctx.geometric_strokes.unwrap_or_default())
 }
 
 #[inline]
@@ -6532,6 +6607,7 @@ mod tests {
             primitives: Vec::new(),
             origins: Default::default(),
             track_origins: false,
+            geometric_strokes: None,
             origin_path: 0,
             trace_path: Vec::new(),
             next_label_group: 0,

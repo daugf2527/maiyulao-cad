@@ -17,7 +17,7 @@ use crate::render::{
     LinetypeScaleCtx, MissingGlyphsReport, PaletteLut, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    normalize::build_with_geometric_strokes, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
@@ -649,13 +649,24 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         alpha: f32,
         dash: Option<StrokeDash>,
     ) {
+        let stroke = self.pen(rgb_col, width, alpha, dash);
+        self.paint_stroke(path, stroke);
+    }
+
+    fn paint_stroke(&mut self, path: &krilla::geom::Path, stroke: Stroke) {
+        self.surface.set_fill(None);
+        self.surface.set_stroke(Some(stroke));
+        self.surface.draw_path(path);
+        self.drawn += 1;
+    }
+
+    fn pen(&self, rgb_col: (u8, u8, u8), width: f32, alpha: f32, dash: Option<StrokeDash>) -> Stroke {
         let cap = if dash.is_some() {
             LineCap::Butt
         } else {
             LineCap::Round
         };
-        self.surface.set_fill(None);
-        self.surface.set_stroke(Some(Stroke {
+        Stroke {
             paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
             width: if self.pens.is_some() {
                 width
@@ -667,9 +678,20 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             line_join: LineJoin::Round,
             opacity: NormalizedF32::new(alpha.clamp(0.02, 1.0)).unwrap_or(NormalizedF32::ONE),
             dash,
-        }));
-        self.surface.draw_path(path);
-        self.drawn += 1;
+        }
+    }
+
+    fn geometric_pen(&self, color: (u8, u8, u8), width_world: f64, alpha: f32) -> Stroke {
+        // CAD uses physical width, butt caps and an angle cutoff. ISO 32000-1
+        // section 8.4.3.5 specifies the equivalent miter ratio for PDF.
+        let width = (width_world * self.vp.scale) as f32;
+        Stroke {
+            width,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            miter_limit: (crate::hatch_table::VERTEX_WIDTH_MITER_ANGLE / 2.0).sin().recip() as f32,
+            ..self.pen(color, width, alpha, None)
+        }
     }
 
     fn fill_path(&mut self, path: &krilla::geom::Path, rgb_col: (u8, u8, u8), alpha: f32, rule: FillRule) {
@@ -833,16 +855,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         &mut self,
         pts: &[[f64; 2]],
         closed: bool,
-        rgb_col: (u8, u8, u8),
-        width: f32,
-        alpha: f32,
-        dash: Option<StrokeDash>,
+        pen: Stroke,
     ) {
         if pts.len() < 2 {
             return;
         }
         let clip_rect = self.vp.clip_rect();
-        crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
+        crate::fidelity_ext::for_each_polyline_chunk(pts, closed, crate::fidelity_ext::DEFAULT_POLYLINE_CHUNK_SIZE, |chunk, chunk_closed| {
             let raw: Vec<(f64, f64)> = chunk
                 .iter()
                 .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
@@ -857,7 +876,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 }
             });
             if let Some(path) = pb.finish() {
-                self.stroke_path(&path, rgb_col, width, alpha, dash.clone());
+                self.paint_stroke(&path, pen.clone());
             }
         });
     }
@@ -963,12 +982,12 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
-    fn emit_all(&mut self) {
+    fn emit_all(&mut self, geometric_strokes: &[usize]) {
         let bg_rgb = match self.lut.theme {
             ThemeMode::Dark => (20, 24, 30),
             ThemeMode::Light | ThemeMode::Bw => (255, 255, 255),
         };
-        for prim in &self.ir.primitives {
+        for (index, prim) in self.ir.primitives.iter().enumerate() {
             let Some(style) = self.ir.styles.get(prim.style_id()) else {
                 continue;
             };
@@ -992,34 +1011,39 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     explicit_dash_px,
                     ..
                 } => {
-                    let w = if *constant_width_world > 1e-6 {
-                        let world = (*constant_width_world * self.vp.scale) as f32;
-                        if pen.is_some() {
-                            world
-                        } else {
-                            let max_pt = self.vp.width_pt.max(self.vp.height_pt).max(4.0);
-                            world.clamp(base_lw, max_pt)
-                        }
+                    if *constant_width_world > 0.0 && geometric_strokes.binary_search(&index).is_ok() {
+                        let pen = self.geometric_pen(rgb_col, *constant_width_world, alpha_f);
+                        self.emit_polyline(pts, *closed, pen);
                     } else {
-                        stroke(*width_mul)
-                    };
-                    let mut path_len_world = 0.0_f64;
-                    for pair in pts.windows(2) {
-                        path_len_world += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+                        let w = if *constant_width_world > 1e-6 {
+                            let world = (*constant_width_world * self.vp.scale) as f32;
+                            if pen.is_some() {
+                                world
+                            } else {
+                                let max_pt = self.vp.width_pt.max(self.vp.height_pt).max(4.0);
+                                world.clamp(base_lw, max_pt)
+                            }
+                        } else {
+                            stroke(*width_mul)
+                        };
+                        let mut path_len_world = 0.0_f64;
+                        for pair in pts.windows(2) {
+                            path_len_world += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+                        }
+                        if *closed && pts.len() >= 2 {
+                            let a = pts[pts.len() - 1];
+                            let b = pts[0];
+                            path_len_world += (b[0] - a[0]).hypot(b[1] - a[1]);
+                        }
+                        let dash = self.resolve_dash(
+                            style,
+                            *force_solid,
+                            *explicit_dash_px,
+                            w,
+                            path_len_world * self.vp.scale,
+                        );
+                        self.emit_polyline(pts, *closed, self.pen(rgb_col, w, alpha_f, dash));
                     }
-                    if *closed && pts.len() >= 2 {
-                        let a = pts[pts.len() - 1];
-                        let b = pts[0];
-                        path_len_world += (b[0] - a[0]).hypot(b[1] - a[1]);
-                    }
-                    let dash = self.resolve_dash(
-                        style,
-                        *force_solid,
-                        *explicit_dash_px,
-                        w,
-                        path_len_world * self.vp.scale,
-                    );
-                    self.emit_polyline(pts, *closed, rgb_col, w, alpha_f, dash);
                 }
                 RichPrimitive::Circle {
                     center,
@@ -1056,7 +1080,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                                 let a = TAU * (s as f64) / (steps as f64);
                                 pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
                             }
-                            self.emit_polyline(&pts, true, rgb_col, w, alpha_f, dash);
+                            self.emit_polyline(&pts, true, self.pen(rgb_col, w, alpha_f, dash));
                         }
                     }
                 }
@@ -1514,7 +1538,7 @@ fn render_prepared_into_pdf_doc(
         skip_acis_wireframe: false,
         shaded_3d_handles: None,
     };
-    let ir = build_rich_scene_ir_prepared_with_font(
+    let (ir, geometric_strokes) = build_with_geometric_strokes(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
     ir.check_text_layout()?;
@@ -1583,7 +1607,7 @@ fn render_prepared_into_pdf_doc(
             layers,
             plot,
         );
-        emitter.emit_all();
+        emitter.emit_all(&geometric_strokes);
 
         for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
             let (px0, py0) = emitter.vp.world_to_pt(rx0, ry0);
@@ -2180,6 +2204,108 @@ mod tests {
     use std::fs;
     use acadrust::entities::Line;
     use acadrust::{DxfWriter, EntityType, Layer};
+
+    #[test]
+    fn pdf_wide_polyline_roundtrip_keeps_the_inner_loop() {
+        use crate::pdf_curves::PdfCurveMode;
+        use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
+        use acadrust::{entities::LwPolyline, Vector2};
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let corners = [(0., 0.), (10000., 0.), (10000., 8000.), (0., 8000.), (0., 0.)];
+        for edge in corners.windows(2) {
+            let [(x0, y0), (x1, y1)] = [edge[0], edge[1]];
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0., x1, y1, 0.))).unwrap();
+        }
+        let mut inner = LwPolyline::from_points(vec![
+            Vector2::new(1000., 1000.), Vector2::new(9000., 1000.),
+            Vector2::new(9000., 7000.), Vector2::new(1000., 7000.),
+        ]);
+        inner.is_closed = true;
+        inner.constant_width = 100.;
+        doc.add_entity(EntityType::LwPolyline(inner)).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let dxf = dir.path().join("inner.dxf");
+        let pdf = dir.path().join("inner.pdf");
+        DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+        let exported = export_pdf_impl(
+            dxf.to_str().unwrap(), pdf.to_str().unwrap(), "Model", false, "bw",
+            Some((0., 0., 10000., 8000.)), None, None, false,
+        ).unwrap();
+        assert_eq!(exported.total_pages, 1);
+        let viewport = PdfViewport::from_bbox((0., 0., 10000., 8000.), 0.);
+        let points_per_inch = 72.0;
+        let mm_per_inch = 25.4;
+        let scale = points_per_inch / (viewport.scale * mm_per_inch);
+        let parsed = lopdf::Document::load(&pdf).unwrap();
+        let page = parsed.get_pages()[&1];
+        let ops = parsed.get_and_decode_page_content(page).unwrap();
+        let widths: Vec<_> = ops.operations.iter().filter(|op| op.operator == "w")
+            .map(|op| op.operands[0].as_float().unwrap()).collect();
+        assert!(widths.contains(&((100.0 * viewport.scale) as f32)), "{widths:?}");
+        let imported = load_single_pdf_page_for_export(
+            &pdf, 1, PdfScaleMode::Fixed(scale), PdfCurveMode::Native,
+        ).unwrap();
+        assert!(imported.doc.entities().any(|e| matches!(e,
+            EntityType::LwPolyline(poly) if poly.is_closed && poly.vertices.len() == 4
+        )));
+        let scene = crate::scene_ir::build_normalized_scene(&imported.doc, "Model", &[]).unwrap();
+        let loops = crate::scene_ir::compute_closed_loops_with_gap_tol(&scene, &[], None, None);
+        assert_eq!(loops.rows.len(), 2);
+        // Positions round to thousandths of a point. Bound area error by one
+        // page grid step along both perimeters, in model millimetres.
+        let grid_step = 1.0 / (viewport.scale * 1000.0);
+        let perimeter = 2.0 * (10000.0 + 8000.0 + 8000.0 + 6000.0);
+        let net = loops.total_net_area.unwrap();
+        assert!((net - 32_000_000.0).abs() <= perimeter * grid_step, "{net}");
+    }
+
+    #[test]
+    fn pdf_wide_polyline_preserves_the_fallbacks_and_raster_geometry() {
+        use acadrust::{entities::LwPolyline, Vector2, Vector3};
+        let mut poly = LwPolyline::from_points(vec![
+            Vector2::new(0., 0.), Vector2::new(100., 0.), Vector2::new(100., 100.),
+        ]);
+        poly.constant_width = 4.;
+        poly.vertices[0].bulge = 1.;
+        let build = |poly: LwPolyline| {
+            let mut doc = CadDocument::new();
+            doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+            let path = Path::new("stroke.dxf");
+            let prepared = PreparedLayout::prepare(&doc, path, "Model", false, false).unwrap();
+            let opts = RichBuildOptions::default();
+            let raster = crate::rich_ir::build_rich_scene_ir_prepared_with_font(
+                &doc, path, &prepared, &opts, None,
+            );
+            let (vector, indices) = build_with_geometric_strokes(&doc, path, &prepared, &opts, None);
+            (raster.primitives, vector.primitives, indices)
+        };
+        let (raster, vector, indices) = build(poly.clone());
+        assert!(matches!(raster.as_slice(), [RichPrimitive::FilledContours { .. }]));
+        assert_eq!(indices, [0]);
+        assert!(matches!(vector.as_slice(),
+            [RichPrimitive::StrokePolyline { pts, constant_width_world, closed: false, .. }]
+            if *constant_width_world == 4.0 && pts.len() > 3
+        ));
+        let mut dashed = poly.clone();
+        dashed.common.linetype = "DASHED".into();
+        let (_, vector, indices) = build(dashed);
+        assert!(indices.is_empty());
+        assert!(matches!(vector.as_slice(), [RichPrimitive::StrokePolyline { force_solid: false, .. }]));
+        let mut tilted = poly.clone();
+        tilted.normal = Vector3::new(0., 1., 1.);
+        let mut tapered = poly;
+        tapered.constant_width = 0.;
+        tapered.vertices[0].start_width = 4.;
+        tapered.vertices[0].end_width = 2.;
+        for fallback in [tilted, tapered] {
+            let (_, vector, indices) = build(fallback);
+            assert!(indices.is_empty());
+            assert!(matches!(vector.as_slice(), [RichPrimitive::FilledContours { .. }]));
+        }
+    }
 
     #[test]
     fn test_pdf_export_injects_ocg_layer_tree() {
