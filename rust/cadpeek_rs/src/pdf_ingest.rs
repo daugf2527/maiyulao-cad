@@ -907,9 +907,7 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
             let bez = BezPath::from_vec(sp);
             let bb = bez.bounding_box();
-            if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
-                || bb.width().max(bb.height()) < 1e-7
-            {
+            if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
                 continue;
             }
             if ctx.is_white_fill && (bb.width() * bb.height()) >= ctx.page_area_mm2 * 0.70 {
@@ -975,12 +973,7 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
         }
         let bez = BezPath::from_vec(sp.clone());
         let bb = bez.bounding_box();
-        if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite()
-            || bb.width().max(bb.height()) < 1e-7
-        {
-            continue;
-        }
-        if !ctx.clip.overlaps(bb) {
+        if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
             continue;
         }
         let clipped_inside = ctx.clip.contains_rect(bb);
@@ -1139,9 +1132,12 @@ impl Device<'_> for PdfVectorCollector<'_> {
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
-        let bb = clip_path.path.bounding_box();
+        self.push_clip_rect(&clip_path.path.bounding_box());
+    }
+
+    fn push_clip_rect(&mut self, rect: &Rect) {
         let previous = self.current_clip();
-        self.clip_stack.push(if bb.is_finite() { previous.intersect(bb) } else { previous });
+        self.clip_stack.push(if rect.is_finite() { previous.intersect(*rect) } else { previous });
     }
 
     fn pop_clip(&mut self) {
