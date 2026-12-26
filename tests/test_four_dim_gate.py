@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
-from four_dim_gate import evaluate_ratchet
+from four_dim_gate import evaluate_ratchet, observed_limits, read_limits
 from four_dim_metrics import (
     Tally,
     classify_cad_file,
@@ -41,6 +41,30 @@ class TestReforgedFourDimGate(unittest.TestCase):
         t.record("fail", "e", reason="corrupt")
         ok_with_fail, _ = evaluate_ratchet({"draw": {"tally": t.to_dict()}}, {"draw": 1})
         self.assertFalse(ok_with_fail)
+
+    def test_regression_cannot_hide_behind_a_new_strict_pass(self) -> None:
+        tally = Tally()
+        tally.record("strict_pass", "base")
+        dims = {"draw": {"tally": tally.to_dict()}}
+        floors, limits = observed_limits(dims)
+        for bucket in ("diff", "refused"):
+            with self.subTest(bucket=bucket):
+                extra = Tally()
+                extra.record("strict_pass", "base")
+                extra.record("strict_pass", "new")
+                extra.record(bucket, "regressed")
+                ok, rows = evaluate_ratchet({"draw": {"tally": extra.to_dict()}}, floors, limits)
+                self.assertFalse(ok)
+                self.assertEqual(rows["draw"]["excess"][bucket], 1)
+
+    def test_baseline_schema_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "limits.json"
+            path.write_text('{"ratchet_floors":{"draw":1}}')
+            self.assertEqual(read_limits(path), ({"draw": 1}, {}))
+            path.write_text('{"schema":2,"ratchet_floors":{"draw":1}}')
+            with self.assertRaises(ValueError):
+                read_limits(path)
 
     def test_8x8_grid_catches_nyquist_vanished_hatch_and_off_layer_leak(self) -> None:
         with tempfile.TemporaryDirectory() as td:

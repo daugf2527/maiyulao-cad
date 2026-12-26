@@ -785,6 +785,33 @@ def _eval_bricscad_real_apartment_four_quadrants(
     return {"skipped": False, "ok": ok, "ocg_layers": sorted(q1_layers), "q1_entities": dv.get("q1Total"), "q2_entities": dv.get("q2Total")}
 
 
+def _check_canteen_dimensions(runner: Any, root: Path, work: Path, tally: Tally) -> None:
+    """Reopen the output and verify the multiset, including repeated dimension labels."""
+    case = "pdf::canteen_dimension_recovery"
+    source = root / "tests/fixtures/public_dwgs/canteen.dwg"
+    if not source.is_file():
+        tally.record("fail", case, reason="missing public fixture")
+        return
+    shutil.copyfile(source, work / "canteen.dwg")
+    code = """
+    const labels = f => cad.query(f, {type:"DIMENSION"}).entities.map(e => e.text);
+    cad.render("canteen.dwg", "canteen.pdf");
+    const imp = cad.importPdf("canteen.pdf", "canteen_rec.dwg", {mode:"recover"});
+    return {before:labels("canteen.dwg"), after:labels("canteen_rec.dwg"),
+            recovered:imp.recover_report.dimensions_recovered};
+    """
+    rc, payload, error = runner(["eval", "--workspace", str(work), "--json", "--code", code])
+    row = payload.get("result") or {}
+    before, after = row.get("before", []), row.get("after", [])
+    # The public fixture contains 28 ticks-based dimensions. The reference
+    # recovery build round-tripped 26 of them before the centreline change.
+    good = (rc == 0 and len(before) == 28 and row.get("recovered") == len(after) >= 26
+            and all(isinstance(t, str) and t for t in before + after)
+            and not (Counter(after) - Counter(before)))
+    tally.record("strict_pass" if good else "fail", case, original=len(before),
+                 readback=len(after), error=error if rc else None)
+
+
 def run_pdf_dwg_suite(
     *,
     bin_path: str,
@@ -797,6 +824,7 @@ def run_pdf_dwg_suite(
 ) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     tally = Tally()
+    _check_canteen_dimensions(runner, repo_root, work_dir, tally)
     exams_res = run_all_pdf_exams(bin_path, work_dir / "pr1_to_8_exams")
     for ex in exams_res["exams"]:
         tally.record("strict_pass" if ex["ok"] else "fail", ex["id"], **{k: v for k, v in ex.items() if k not in {"id", "ok"}})

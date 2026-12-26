@@ -7,6 +7,7 @@ Aligned strictly with project realities (`AGENTS.md` 10 capabilities, `TEST_PLAN
   - Anti-regression ratchet (`scripts/eval/four_dim_baseline.json` or `--baseline`):
       * Hard gate 1: `fail == 0` across every selected dimension (zero crashes, zero corrupt outputs,
         zero NTS hallucinations, zero historical regression trap failures).
+      * Enforce per-bucket ceilings on comparable runs, even if new checks pass.
       * Hard gate 2: `strict_pass >= baseline_min_strict_pass` (no silent regression on real capabilities).
 
 Zero private paths or customer identifiers exist in this script.
@@ -151,21 +152,58 @@ def _make_bricscad_runner(bricscad_bin: str | None):
     return _run_bc
 
 
+def observed_limits(dimensions: dict[str, Any]) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    return (
+        {d: row["tally"]["strict_pass"] for d, row in dimensions.items()},
+        {d: {k: row["tally"][k] for k in ("diff", "refused")} for d, row in dimensions.items()},
+    )
+
+
+def read_limits(path: Path) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("expected JSON object")
+    if "dimensions" in data:
+        floors, limits = observed_limits(data["dimensions"])
+    else:
+        floors = data["ratchet_floors"]
+        limits = data.get("ratchet_ceilings", {})
+    if not floors or not isinstance(floors, dict) or not isinstance(limits, dict):
+        raise ValueError("missing or invalid dimension limits")
+    if (limits or data.get("schema") == 2) and floors.keys() != limits.keys():
+        raise ValueError("ceilings must cover exactly the baseline dimensions")
+    for d, floor in floors.items():
+        if d not in ALL_DIMS or type(floor) is not int or floor < 0:
+            raise ValueError(f"invalid floor for {d}")
+        if d in limits:
+            row = limits[d]
+            if not isinstance(row, dict) or set(row) != {"diff", "refused"} or any(
+                type(n) is not int or n < 0 for n in row.values()
+            ):
+                raise ValueError(f"invalid bucket limits for {d}")
+    return floors, limits
+
+
 def evaluate_ratchet(
     dimensions: dict[str, dict[str, Any]],
     ratchet_floors: dict[str, int],
+    ceilings: dict[str, dict[str, int]] | None = None,
 ) -> tuple[bool, dict[str, dict[str, Any]]]:
     verdicts: dict[str, dict[str, Any]] = {}
     all_ok = True
     for dim, res in dimensions.items():
         t = res["tally"]
         floor = int(ratchet_floors.get(dim, 0))
-        dim_ok = (t["fail"] == 0) and (t["strict_pass"] >= floor)
+        limits = (ceilings or {}).get(dim, {})
+        excess = {k: t[k] - limit for k, limit in limits.items() if t[k] > limit}
+        dim_ok = (t["fail"] == 0) and (t["strict_pass"] >= floor) and not excess
         all_ok = all_ok and dim_ok
         verdicts[dim] = {
             "ok": dim_ok,
             "strict_pass": t["strict_pass"],
             "floor": floor,
+            "ceilings": limits,
+            "excess": excess,
             "diff": t["diff"],
             "refused": t["refused"],
             "fail": t["fail"],
@@ -198,6 +236,8 @@ def _print_ledger_table(report: dict[str, Any]) -> None:
             f"[{tag}] {titles.get(dim, dim):40s} | {sp_str:>8s} | {v['diff']:>6d} | "
             f"{v['refused']:>8d} | {v['fail']:>6d} | {fl_str:>8s}"
         )
+        if v["excess"]:
+            print(f"  * [{dim}] exceeded baseline by {v['excess']}")
     print("-" * 100)
     for dim, res in report["dimensions"].items():
         samples = res["tally"].get("non_pass_samples") or []
@@ -329,25 +369,20 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work / "perf",
             )
 
-    ratchet_floors: dict[str, int] = {}
-    ratchet_src = Path(ns.baseline) if ns.baseline else (DEFAULT_REPO_RATCHET if cfg.mode == "pr" and not cfg.bricscad_bin else None)
-    if ratchet_src and ratchet_src.is_file():
-        raw_base = json.loads(ratchet_src.read_text(encoding="utf-8"))
-        if "ratchet_floors" in raw_base:
-            ratchet_floors = {k: int(v) for k, v in raw_base["ratchet_floors"].items()}
-        elif "dimensions" in raw_base:
-            ratchet_floors = {
-                k: int((v.get("tally") or {}).get("strict_pass", 0))
-                for k, v in raw_base["dimensions"].items()
-            }
-
-    overall_ok, verdicts = evaluate_ratchet(results, ratchet_floors)
-    if ns.update_ratchet:
-        floors_out = {d: r["tally"]["strict_pass"] for d, r in results.items()}
-        Path(ns.update_ratchet).write_text(
-            json.dumps({"schema": 1, "mode": cfg.mode, "ratchet_floors": floors_out}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    baseline = Path(ns.baseline) if ns.baseline else (
+        DEFAULT_REPO_RATCHET if cfg.mode == "pr" and not cfg.bricscad_bin else None
+    )
+    try:
+        floors, ceilings = read_limits(baseline) if baseline else ({}, {})
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        print(f"ERROR: invalid baseline {baseline}: {exc}", file=sys.stderr)
+        return 2
+    overall_ok, verdicts = evaluate_ratchet(results, floors, ceilings)
+    if ns.update_ratchet and overall_ok:
+        new_floors, new_limits = observed_limits(results)
+        snapshot = {"schema": 2, "mode": cfg.mode, "ratchet_floors": new_floors,
+                    "ratchet_ceilings": new_limits}
+        Path(ns.update_ratchet).write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
 
     tier_counts: dict[str, int] = {}
     for it in items:
