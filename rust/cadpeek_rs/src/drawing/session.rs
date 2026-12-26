@@ -16,7 +16,7 @@ use super::{
     schema::{Block, Item, LayerSpec, LineTypeSpec, Shape, Sheet, Style, TextStyleSpec},
     validation,
 };
-use acadrust::{tables::TextStyle, CadDocument, Color, DxfVersion, EntityType, Handle, Layer, Vector2};
+use acadrust::{tables::TextStyle, CadDocument, Color, EntityType, Handle, Layer, Vector2};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::leaf_entity_bbox_mat4;
 use cad_scene_ir::transform::Mat4;
@@ -364,17 +364,6 @@ pub(crate) fn fast_visible_layout_extents(
     Ok([x0, y0, x1, y1])
 }
 
-fn insertion_units_code(units: &str) -> Result<i16, String> {
-    match units {
-        "mm" => Ok(4),
-        "cm" => Ok(5),
-        "m" => Ok(6),
-        "in" => Ok(1),
-        "ft" => Ok(2),
-        _ => Err("units must be mm, cm, m, in or ft".into()),
-    }
-}
-
 fn has_snap_expr(v: &Value) -> bool {
     match v {
         Value::Object(map) => map.contains_key("snap"),
@@ -587,13 +576,13 @@ impl NativeDrawingBuilder {
             .and_then(Value::as_u64)
             .map(|n| n as usize);
         let (ent_cap, geom_budget) = parse_drawing_limits(max_entities, max_budget)?;
-        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
-        doc.header.insertion_units = insertion_units_code(&units)?;
-        doc.header.measurement = if matches!(units.as_str(), "in" | "ft") {
-            0
-        } else {
-            1
+        let raw_version = match opts.get("version").or_else(|| opts.get("dwg_version")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err("version must be a string (AC1021, AC1024, AC1027, or AC1032)".into()),
         };
+        let mut doc = document::init_created_doc(raw_version, &units)
+            .map_err(|e| e.message().to_owned())?;
         if let Some(mode) = opts.get("point_display_mode").and_then(Value::as_i64) {
             let mode = mode as i16;
             if !matches!(mode, 0..=4 | 32..=36 | 64..=68 | 96..=100) {
@@ -1046,9 +1035,54 @@ impl NativeDrawingBuilder {
         Ok(())
     }
 
+    fn apply_save_version_override(
+        &mut self,
+        opts: Option<&Map<String, Value>>,
+    ) -> Result<(), crate::CadError> {
+        if let Some(v_val) = opts.and_then(|o| o.get("version").or_else(|| o.get("dwg_version"))) {
+            if !v_val.is_null() {
+                let s = v_val.as_str().ok_or_else(|| {
+                    crate::CadError::invalid_args(
+                        "version must be a string (AC1021, AC1024, AC1027, or AC1032)",
+                    )
+                })?;
+                self.doc.version = document::parse_target_dwg_version(Some(s))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_save_trace(&self, out: &str, format: &str, extents_us: u64, publish_us: u64, total_us: u64) {
+        if !crate::cad_trace::is_enabled() {
+            return;
+        }
+        let out_short = crate::cad_trace::compact_path(out);
+        crate::cad_trace::emit(
+            "draw.session.finalize",
+            json!({
+                "out": out_short,
+                "format": format,
+                "entities_created": self.batch.created_count(),
+                "blocks_created": self.block_count,
+                "layers_created": self.layer_count,
+                "max_entities": self.max_entities,
+                "max_geometry_budget": self.max_geometry_budget,
+                "extents_us": extents_us,
+                "publish_us": publish_us,
+                "total_us": total_us,
+            }),
+        );
+        crate::cad_trace::record_step(
+            "draw.save",
+            &format!("ents={},blk={}", self.batch.created_count(), self.block_count),
+            &format!("{out_short} rb=ok"),
+        );
+    }
+
     pub(crate) fn save(mut self, out: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
         let t_save = std::time::Instant::now();
         let (target, format) = super::new_target(out)?;
+        self.apply_save_version_override(opts).map_err(String::from)?;
         if self.entity_count() == 0 && self.operations.is_empty() {
             return Err("InvalidArgs: need at least one model entity".into());
         }
@@ -1124,29 +1158,7 @@ impl NativeDrawingBuilder {
             },
         )?;
         let publish_us = t_pub.elapsed().as_micros() as u64;
-        if crate::cad_trace::is_enabled() {
-            let out_short = crate::cad_trace::compact_path(out);
-            crate::cad_trace::emit(
-                "draw.session.finalize",
-                json!({
-                    "out": out_short,
-                    "format": format,
-                    "entities_created": self.batch.created_count(),
-                    "blocks_created": self.block_count,
-                    "layers_created": self.layer_count,
-                    "max_entities": self.max_entities,
-                    "max_geometry_budget": self.max_geometry_budget,
-                    "extents_us": extents_us,
-                    "publish_us": publish_us,
-                    "total_us": t_save.elapsed().as_micros() as u64,
-                }),
-            );
-            crate::cad_trace::record_step(
-                "draw.save",
-                &format!("ents={},blk={}", self.batch.created_count(), self.block_count),
-                &format!("{out_short} rb=ok"),
-            );
-        }
+        self.emit_save_trace(out, &format, extents_us, publish_us, t_save.elapsed().as_micros() as u64);
         let include_entities = opts
             .and_then(|o| o.get("include_entities"))
             .and_then(Value::as_bool)
@@ -1161,6 +1173,7 @@ impl NativeDrawingBuilder {
             "mode": "create",
             "out_path": out,
             "format": format,
+            "version": document::format_dwg_version(self.doc.version),
             "units": self.units,
             "entities_created": created_count,
             "blocks_created": self.block_count,

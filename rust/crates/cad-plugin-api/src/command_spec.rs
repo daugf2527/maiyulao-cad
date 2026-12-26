@@ -1024,6 +1024,7 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
     "anyOf":[{"required":["entities"]},{"required":["operations"]}],
     "properties":{
         "units":{"enum":["mm","cm","m","in","ft"]},
+        "version":{"enum":["AC1021","AC1024","AC1027","AC1032","2007","2010","2013","2018","R2007","R2010","R2013","R2018"],"default":"AC1027","description":"Target DWG/DXF format version for new drawings (Tier-1: AC1032/2018, AC1021/2007; Tier-2: AC1027/2013, AC1024/2010)."},
         "dimension_height":{"type":"number","exclusiveMinimum":0},
         "point_display_mode":{"enum":[0,1,2,3,4,32,33,34,35,36,64,65,66,67,68,96,97,98,99,100],"default":0,"description":"Drawing-wide $PDMODE marker shape for native POINT entities."},
         "point_display_size":{"type":"number","default":0,"description":"Drawing-wide $PDSIZE: positive = drawing units, zero = default, negative = viewport percentage in viewers that support it."},
@@ -1095,6 +1096,7 @@ const ANNOTATE_ARGS: &[ArgSpec] = &[
         mcp_schema_json: Some(DRAWING_SCHEMA),
         ..flg("create", "--create", None, ArgType::Path, false, None, &[], "Create a new Model drawing. CLI takes a JSON file or - for stdin. MCP takes the inline drawing object. Supply only create and out.")
     },
+    flg_cli_only("dwg_version", "--dwg-version", None, ArgType::String, false, None, &["AC1021", "AC1024", "AC1027", "AC1032", "2007", "2010", "2013", "2018", "R2007", "R2010", "R2013", "R2018"], "Target DWG/DXF format version for --create (defaults to spec.version or AC1027)"),
     flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output .dxf or .dwg file path (must differ from input file)"),
     flg_cli_only("note", "--note", None, ArgType::StringArray, false, None, &[], "Repeatable review callout: \"x,y,message\" (commas allowed in message)"),
     mcp_prop(
