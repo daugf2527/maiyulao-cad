@@ -857,3 +857,27 @@ fn turn(m: &mut MultiLeader, text: f64, landing: f64) {
     m.context.text_direction = direction(text);
     m.context.leader_roots[0].direction = direction(landing);
 }
+
+/// A new text works on a MULTILEADER from `add`: on both sides, for several tips, short or long.
+#[test]
+fn set_value_on_a_new_multileader() {
+    for ext in ["dwg", "dxf"] {
+        for tips in [json!([[0, 100]]), json!([[60, 100]]), json!([[0, 100], [10, 90]]), json!([[50, 90], [60, 100]]), json!([[0, 100], [60, 90]])] {
+            let dir = hermetic_tempdir();
+            let mut item = multileader();
+            item["points"] = tips.clone();
+            let src = create(dir.path(), &format!("new.{ext}"), &json!({"units": "mm", "entities": [item]}));
+            let before = read(&src);
+            let e = &multileaders(&before)[0];
+            for value in ["X", "A MUCH LONGER TEXT THAN BEFORE"] {
+                let (after, _) = edit(&src, json!([set(&hex(e.common().handle), json!({"value": value}))]));
+                let mut expected = e.clone();
+                let EntityType::MultiLeader(m) = &mut expected else { unreachable!() };
+                m.context.text_string = value.into();
+                assert_same(after.get_entity(e.common().handle).unwrap(), &expected, value);
+            }
+            let request = json!({"operations": [set(&hex(e.common().handle), json!({"value": "ONE\nTWO"}))]});
+            assert_refused(&src, request, &["leader lines"]);
+        }
+    }
+}

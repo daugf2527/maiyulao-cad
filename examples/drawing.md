@@ -871,7 +871,7 @@ Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in
 | dimension (angular) | mode:"angular", vertex, from, to, offset | Smaller sector between two non-collinear rays. Offset is the positive arc radius. Inspect reports degrees; raw actual measurement is radians |
 | dimension (baseline) | baseline_from, to, offset | Reuse the first witness, axis and default style of an earlier linear dimension by zero-based index. Not a persistent link |
 | leader | points | 2–4096 vertices starting at the tip. Optional dimension `style` and `arrow` boolean. Use a separate text entity for a note |
-| multileader | points, at, value, height | 1–32 tips sharing a junction at `at`; plain text to its right, optional `arrow_size`. Not an annotative style or block leader |
+| multileader | points, at, value, height | 1–32 tips sharing a junction at `at`; plain text to its right, or to its left when every tip is more than 0.4 × `height` to the right of `at`. Optional `arrow_size`. A drawing made with 12.5.0 or before has the text centered on the junction in AutoCAD: add the object again. Not an annotative style or block leader |
 | table | at, cells, row_height, column_width | Top-left insertion, rectangular array of nonempty plain strings, up to 4096 cells, uniform row height and column width |
 
 Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Local entities may include linear dimensions, `attdef` and nested INSERTs of **earlier** definitions. Self-references and forward references fail. Use literal local coordinates, not Model aliases. Dimensions have cached display geometry and no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.
