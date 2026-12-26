@@ -12,11 +12,8 @@
 #[path = "cadpeek_rs/measure_cache.rs"]
 mod measure_cache;
 
-use _rust_core::block_defs;
 use _rust_core::cli_schema as schema;
-use _rust_core::domains::{
-    aec, attach_axis_locations_to_json_with_pack, locate_items_with_grid, AxisGridSummary,
-};
+use _rust_core::domains::attach_axis_locations_to_json_with_pack;
 use _rust_core::elicitation_eval::{
     self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
 };
@@ -41,21 +38,21 @@ use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
 use _rust_core::mcp_stdio::{run_mcp_stdio_with_config, validate_workspace_arg, McpServerConfig};
 use _rust_core::render::{load_font_bytes, render_file_ex, RenderBackend, RenderOutcome};
 use _rust_core::scene_ir::{
-    clear_scene_cache, extract_closed_loops_rs_with_all_opts,
-    query_layouts_paged, QueryPage,
+    clear_scene_cache,
+    QueryPage,
 };
 use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
 use _rust_core::response_envelope::{
     format_inspect_typed_value, AuditLayoutBody, AuditLayoutBodyOpts,
-    BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, InspectBody, InspectCliEnvelope,
-    InspectFormatOpts, MeasureFacesExtra, QueryPageBody, RenderLabelsExtra,
+    Chain2, EmptyExtra, InspectBody, InspectCliEnvelope,
+    InspectFormatOpts, RenderLabelsExtra,
     ResponseEnvelope, TypedAgentEnvelope,
 };
 use _rust_core::{
     build_layer_states, clear_cad_doc_cache, inspect_for_output_with_aliases,
     list_target_layouts_for_all_file, load_cad_doc_cached, load_cad_doc_cached_with_hit,
     maybe_trim_heap, resolve_measure_layout_with_reason, search_file_rs_filtered_paged,
-    stats_impl_with_all_opts, InspectOutput, InspectOutputOpts, BUILD_GIT_HEAD, BUILD_ID,
+    InspectOutput, InspectOutputOpts, BUILD_GIT_HEAD, BUILD_ID,
     BUILD_SRC_HASH, CORE_VERSION,
 };
 use cad_plugin_api::VerbKind;
@@ -1791,136 +1788,19 @@ fn print_inspect_streaming(
     }
 }
 
-#[derive(serde::Serialize)]
-struct CliQueryMapExtra<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    blocks: Option<&'a [block_defs::BlockDefinitionOut]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dynamic_blocks: Option<&'a [cad_enablers::DynamicBlockInstanceInfo]>,
-    #[serde(flatten)]
-    context: &'a ContextEnvelope,
-}
+struct CliJson(Option<measure_cache::Entry>);
 
-/// Stream a JSON-shaped query result (`like_bbox` / `--layout all`) with verified
-/// `snapshot_version`, `doc_id`, live `degraded_hints`, optional `blocks`/`dynamic_blocks`,
-/// and persisted [`ContextEnvelope`] without mutating a `serde_json::Map`.
-fn print_finalized_query_value(
-    val: &Value,
-    blocks: Option<&[block_defs::BlockDefinitionOut]>,
-    opts: &QueryFinalizeOpts<'_>,
-    expected: Option<&str>,
-) -> Result<(), String> {
-    if Path::new(opts.file).is_dir() {
-        let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
-            target_path: Path::new(opts.file),
-            source_file: opts.source_file,
-            pack: opts.pack,
-            save_context: opts.save_context,
-            fields_filter: None,
-        })?;
-        return print_json_pretty(&TypedAgentEnvelope::with_doc_id(val, None, &envelope));
+impl command_dispatch::JsonOutput for CliJson {
+    type Output = ();
+    const DEGRADE_AXES: bool = false;
+
+    fn write(self, _label: &str, value: &impl serde::Serialize) -> Result<(), CadError> {
+        print_json_pretty(value).map_err(CadError::from)
     }
-    let doc_id = _rust_core::verify_request_snapshot_version(Path::new(opts.file), expected)?;
-    let missing_shx: Vec<String> = val
-        .get("missing_shx_fonts")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let (dyn_blocks, envelope) = command_dispatch::finalize_query_context_and_enrich(
-        &missing_shx,
-        opts,
-    )?;
-    print_json_pretty(
-        &TypedAgentEnvelope::with_doc_id(
-            val,
-            Some(doc_id.as_str()),
-            CliQueryMapExtra {
-                blocks,
-                dynamic_blocks: dyn_blocks.as_deref(),
-                context: &envelope,
-            },
-        )
-        .with_snapshot_version(Some(doc_id.as_str())),
-    )
-}
 
-struct QueryStreamOpts<'a> {
-    axes: Option<(&'a str, bool)>,
-    finalize: QueryFinalizeOpts<'a>,
-    expected: Option<&'a str>,
-}
-
-fn print_query_entities_page<Row: serde::Serialize + _rust_core::domains::HasAxisPoint>(
-    res: &_rust_core::scene_ir::QueryResult<Row>,
-    pattern: Option<&str>,
-    opts: QueryStreamOpts<'_>,
-) -> Result<(), String> {
-    let doc_id =
-        _rust_core::verify_request_snapshot_version(Path::new(opts.finalize.file), opts.expected)?;
-    let (_, envelope) = command_dispatch::finalize_query_context_and_enrich(
-        &res.missing_shx_fonts,
-        &QueryFinalizeOpts { instances: false, ..opts.finalize },
-    )?;
-    if let Some((ax_layout, ax_rotate)) = opts.axes {
-        let grid = aec::extract_axis_grid_rs_with_pack(
-            opts.finalize.file,
-            ax_layout,
-            ax_rotate,
-            Some(opts.finalize.pack),
-        )?;
-        let annotated = locate_items_with_grid(res.entities.as_slice(), &grid);
-        let body =
-            QueryPageBody::from_query_result_mapped(res, annotated.as_slice(), pattern)
-                .with_axis_grid_summary(Some(AxisGridSummary::from_grid(&grid)));
-        let env =
-            ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
-        return print_json_pretty(&env);
+    fn write_measure(self, _label: &str, value: &impl serde::Serialize, cacheable: bool) -> Result<(), CadError> {
+        measure_cache::output(self.0.filter(|_| cacheable), value).map_err(CadError::from)
     }
-    let body = QueryPageBody::from_query_result(res, pattern);
-    let env = ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
-    print_json_pretty(&env)
-}
-
-fn print_block_instances_page<Row: serde::Serialize + _rust_core::domains::HasAxisPoint>(
-    res: &_rust_core::scene_ir::BlockInstancesResult<Row>,
-    blocks: Option<&[block_defs::BlockDefinitionOut]>,
-    opts: QueryStreamOpts<'_>,
-) -> Result<(), String> {
-    let doc_id =
-        _rust_core::verify_request_snapshot_version(Path::new(opts.finalize.file), opts.expected)?;
-    let (dyn_blocks, envelope) = command_dispatch::finalize_query_context_and_enrich(
-        &[],
-        &QueryFinalizeOpts { instances: true, ..opts.finalize },
-    )?;
-    if let Some((ax_layout, ax_rotate)) = opts.axes {
-        let grid = aec::extract_axis_grid_rs_with_pack(
-            opts.finalize.file,
-            ax_layout,
-            ax_rotate,
-            Some(opts.finalize.pack),
-        )?;
-        let annotated = locate_items_with_grid(res.instances.as_slice(), &grid);
-        let body = BlockInstancesPageBody::from_instances_result_mapped(
-            res,
-            annotated.as_slice(),
-            blocks,
-            dyn_blocks.as_deref(),
-        )
-        .with_axis_grid_summary(Some(AxisGridSummary::from_grid(&grid)));
-        let env =
-            ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
-        return print_json_pretty(&env);
-    }
-    let body =
-        BlockInstancesPageBody::from_instances_result(res, blocks, dyn_blocks.as_deref());
-    let env = ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
-    print_json_pretty(&env)
 }
 
 /// Stream any strongly-typed render outcome directly to stdout with `doc_id`, live
@@ -3161,13 +3041,12 @@ fn run() -> Result<(), CadError> {
             .validate()?;
             let (source_file, pack) =
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let stream = QueryStreamOpts {
-                axes: with_axes.then_some((&layout, !no_rotate)),
+            let response = command_dispatch::query::QueryResponse {
                 finalize: QueryFinalizeOpts {
-                    file: &file, layout: &layout, auto_rotate: !no_rotate, instances: false,
+                    file: &file, layout: &layout, auto_rotate: !no_rotate, instances,
                     source_file: source_file.as_deref(), pack: &pack, save_context,
                 },
-                expected: snapshot_version.as_deref(),
+                expected: snapshot_version.as_deref(), with_axes, include_blocks,
             };
             if count_only || group_canon.is_some() {
                 let bb = resolve_bbox_or_norm_opts(&file,&layout,!no_rotate,bbox.as_deref(),norm.as_deref(),true)?
@@ -3242,125 +3121,103 @@ fn run() -> Result<(), CadError> {
                     if with_axes {
                         attach_axis_locations_to_json_with_pack(&mut val, &file, &layout, !no_rotate, Some(&pack))?;
                     }
-                    print_finalized_query_value(
-                        &val,
-                        None,
-                        &stream.finalize,
-                        snapshot_version.as_deref(),
-                    )?;
+                    command_dispatch::query::QueryResponse { with_axes: false, ..response }
+                        .write_map(val, CliJson(None))?;
                 } else {
                     execute_match_symbol_cmd(&req, false)?;
                     if save_context {
                         rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                     }
                 }
-            } else if let Some(ref pattern) = text {
-                let layers = parse_csv_list(&layer);
-                let etypes = parse_csv_list(&entity_type);
-                let eff_limit = if limit == 0 { 0 } else { limit.max(1) };
-                if Path::new(&file).is_dir() {
-                    let res = _rust_core::batch_frames::search_dir_or_catalog_paged_rs(
-                        &file,
-                        pattern,
-                        regex,
-                        &layout,
-                        !no_rotate,
-                        offset,
-                        eff_limit,
-                    )?;
-                    let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
-                        target_path: Path::new(&file),
-                        source_file: source_file.as_deref(),
-                        pack: &pack,
-                        save_context,
-                        fields_filter: None,
-                    })?;
-                    if json {
-                        print_json_pretty(&TypedAgentEnvelope::with_doc_id(&res, None, &envelope))?;
-                    } else {
+                return Ok(());
+            }
+            if let Some(pattern) = text.as_deref().filter(|_| Path::new(&file).is_dir()) {
+                let res = _rust_core::batch_frames::search_dir_or_catalog_paged_rs(
+                    &file,
+                    pattern,
+                    regex,
+                    &layout,
+                    !no_rotate,
+                    offset,
+                    limit,
+                )?;
+                let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+                    target_path: Path::new(&file),
+                    source_file: source_file.as_deref(),
+                    pack: &pack,
+                    save_context,
+                    fields_filter: None,
+                })?;
+                if json {
+                    print_json_pretty(&TypedAgentEnvelope::with_doc_id(&res, None, &envelope))?;
+                } else {
+                    println!(
+                        "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
+                        res.query,
+                        res.total_hits,
+                        res.matched_drawings,
+                        res.total_drawings_searched
+                    );
+                    for (i, h) in res.results.iter().enumerate() {
                         println!(
-                            "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
-                            res.query,
-                            res.total_hits,
-                            res.matched_drawings,
-                            res.total_drawings_searched
+                            "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
+                            i + 1,
+                            h.score,
+                            h.source,
+                            h.rel_path,
+                            h.drawing_no,
+                            h.drawing_title,
+                            h.matched_snippet
                         );
-                        for (i, h) in res.results.iter().enumerate() {
-                            println!(
-                                "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
-                                i + 1,
-                                h.score,
-                                h.source,
-                                h.rel_path,
-                                h.drawing_no,
-                                h.drawing_title,
-                                h.matched_snippet
-                            );
-                        }
                     }
-                } else if layout.eq_ignore_ascii_case("all") {
-                    // Unified NormalizedScene pipeline for ALL `query --text` calls (`P1-7`, `P1-10`, `BOMB-10`):
-                    // identical `SceneEntityOut` schema with or without `block`, honoring `--include-occluded` & `--include-hidden`.
-                    let (layout_names, mut val) = query_all_layouts_to_value(
-                        &file,
-                        &_rust_core::scene_ir::QueryExecOpts {
-                            auto_rotate: !no_rotate,
-                            filter: _rust_core::scene_ir::SceneQueryFilter {
-                                bbox: None, layers: &layers, etypes: &etypes,
-                                block_name: block.as_deref(), text_filter: Some((pattern.as_str(), regex)),
-                                include_occluded, include_hidden_layers: include_hidden,
-                            },
-                            cursor: _rust_core::scene_ir::PageCursor::new(offset, eff_limit),
-                            include_points, instances: false,
-                        },
-                        bbox.as_deref(),
-                        norm.as_deref(),
-                    )?;
-                    if with_axes {
-                        _rust_core::domains::attach_axis_locations_for_layout_or_all_with_pack(&mut val, &file, "all", !no_rotate, Some(&pack));
-                    }
-                    if json {
-                        print_finalized_query_value(
-                            &val, None,
-                            &QueryFinalizeOpts { layout: "all", instances: false, ..stream.finalize },
-                            snapshot_version.as_deref(),
-                        )?;
-                    } else {
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                        println!("Layout: all ({} layouts) | Matched entities: {}", layout_names.len(), val["total"]);
+                }
+                return Ok(());
+            }
+            let bounds = |lay: &str| -> Result<_, CadError> {
+                Ok(resolve_bbox_or_norm_opts(
+                    &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
+                )?.map(Into::into))
+            };
+            let mut opts = _rust_core::scene_ir::QueryExecOpts {
+                auto_rotate: !no_rotate,
+                filter: _rust_core::scene_ir::SceneQueryFilter {
+                    bbox: None, layers: &layers_parsed, etypes: if instances { &[] } else { &kinds },
+                    block_name: block.as_deref(), text_filter: text.as_deref().map(|p| (p, regex)),
+                    include_occluded, include_hidden_layers: include_hidden,
+                },
+                cursor: _rust_core::scene_ir::PageCursor::new(offset, limit),
+                include_points, instances,
+            };
+            if layout.eq_ignore_ascii_case("all") {
+                let (count, val) = command_dispatch::query::query_all_layouts(&file, &opts, bounds)?;
+                if json {
+                    return command_dispatch::query::QueryResponse {
+                        finalize: QueryFinalizeOpts { layout: "all", ..response.finalize },
+                        ..response
+                    }.write_map(val, CliJson(None));
+                }
+                if save_context {
+                    rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                }
+                let label = if text.is_some() { "Matched entities" } else { "Matched" };
+                println!("Layout: all ({count} layouts) | {label}: {}", val["total"]);
+            } else {
+                opts.filter.bbox = bounds(&layout)?;
+                let page = response.load_page(&opts, include_properties && json)?;
+                if json {
+                    return response.write_page(&page, &opts, CliJson(None));
+                }
+                if instances {
+                    print_instances_page(&page, false)?;
+                    if save_context {
+                        rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                     }
                 } else {
-                    let bb = resolve_bbox_or_norm_opts(
-                        &file,
-                        &layout,
-                        !no_rotate,
-                        bbox.as_deref(),
-                        norm.as_deref(),
-                        true,
-                    )?
-                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                    let page = QueryPage::load_with_opts(
-                        &file, &layout, !no_rotate,
-                        &_rust_core::scene_ir::SceneQueryFilter {
-                            bbox: bb, layers: &layers, etypes: &etypes, block_name: block.as_deref(),
-                            text_filter: Some((pattern.as_str(), regex)), include_occluded, include_hidden_layers: include_hidden,
-                        },
-                        _rust_core::scene_ir::PageCursor::new(offset, eff_limit), false,
-                    )?
-                    .with_properties(&file, &layout, include_properties && json)?;
                     let res = page.entities(include_points, include_occluded)?;
-                    if json {
-                        print_query_entities_page(
-                            &res,
-                            Some(pattern),
-                            stream,
-                        )?;
-                    } else {
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
+                    if save_context {
+                        rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                    }
+                    if text.is_some() {
                         println!(
                             "Layout: {} | Matched entities: {} (showing {})",
                             res.active_layout, res.total, res.returned
@@ -3372,118 +3229,7 @@ fn run() -> Result<(), CadError> {
                                 e.handle_hex, e.etype, e.layer, e.block_path, e.text
                             );
                         }
-                    }
-                }
-            } else if layout.eq_ignore_ascii_case("all") {
-                let layers = parse_csv_list(&layer);
-                let (layout_names, mut val) = query_all_layouts_to_value(
-                    &file,
-                    &_rust_core::scene_ir::QueryExecOpts {
-                        auto_rotate: !no_rotate,
-                        filter: _rust_core::scene_ir::SceneQueryFilter {
-                            bbox: None, layers: &layers, etypes: if instances { &[] } else { &kinds },
-                            block_name: block.as_deref(), text_filter: None,
-                            include_occluded, include_hidden_layers: include_hidden,
-                        },
-                        cursor: _rust_core::scene_ir::PageCursor::new(offset, limit),
-                        include_points, instances,
-                    },
-                    bbox.as_deref(),
-                    norm.as_deref(),
-                )?;
-                if with_axes {
-                    _rust_core::domains::attach_axis_locations_for_layout_or_all_with_pack(&mut val, &file, "all", !no_rotate, Some(&pack));
-                }
-                if json {
-                    let blocks = (instances && include_blocks).then(|| extract_blocks_for_instances_val(&file, &val)).flatten();
-                    print_finalized_query_value(
-                        &val, blocks.as_deref(),
-                        &QueryFinalizeOpts { layout: "all", instances, ..stream.finalize },
-                        snapshot_version.as_deref(),
-                    )?;
-                } else {
-                    if save_context {
-                        rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                    }
-                    println!("Layout: all ({} layouts) | Matched: {}", layout_names.len(), val["total"]);
-                }
-            } else {
-                let bb = resolve_bbox_or_norm_opts(
-                    &file,
-                    &layout,
-                    !no_rotate,
-                    bbox.as_deref(),
-                    norm.as_deref(),
-                    true,
-                )?
-                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let layers = parse_csv_list(&layer);
-                if instances {
-                    let page = QueryPage::load_with_opts(
-                        &file, &layout, !no_rotate,
-                        &_rust_core::scene_ir::SceneQueryFilter {
-                            bbox: bb, layers: &layers, etypes: &[], block_name: block.as_deref(),
-                            text_filter: None, include_occluded: false, include_hidden_layers: include_hidden,
-                        },
-                        _rust_core::scene_ir::PageCursor::new(offset, limit), true,
-                    )?
-                    .with_properties(&file, &layout, include_properties && json)?;
-                    if json {
-                        let res = page.instances()?;
-                        let blocks = if include_blocks {
-                            let ref_names: Vec<String> = res
-                                .instances
-                                .iter()
-                                .map(|r| {
-                                    if !r.raw_block_name.is_empty() {
-                                        r.raw_block_name.clone()
-                                    } else {
-                                        r.block_name.clone()
-                                    }
-                                })
-                                .collect();
-                            load_cad_doc_cached(&file).ok().map(|cached| {
-                                block_defs::extract_referenced_block_definitions(
-                                    &cached.doc,
-                                    &ref_names,
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        print_block_instances_page(
-                            &res,
-                            blocks.as_deref(),
-                            stream,
-                        )?;
                     } else {
-                        print_instances_page(&page, false)?;
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                    }
-                } else {
-                    let etypes = parse_csv_list(&entity_type);
-                    let page = QueryPage::load_with_opts(
-                        &file, &layout, !no_rotate,
-                        &_rust_core::scene_ir::SceneQueryFilter {
-                            bbox: bb, layers: &layers, etypes: &etypes, block_name: block.as_deref(),
-                            text_filter: None, include_occluded, include_hidden_layers: include_hidden,
-                        },
-                        _rust_core::scene_ir::PageCursor::new(offset, limit), false,
-                    )?
-                    .with_properties(&file, &layout, include_properties && json)?;
-                    let res = page.entities(include_points, include_occluded)?;
-                    if json {
-                        print_query_entities_page(
-                            &res,
-                            None,
-                            stream,
-                        )?;
-                    } else {
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
                         println!(
                             "Layout: {} | Units: {} | Matched: {} (returned={}, truncated={})",
                             res.active_layout, res.units.name, res.total, res.returned, res.truncated
@@ -3569,7 +3315,7 @@ fn run() -> Result<(), CadError> {
                 save_context,
                 json,
             } = *boxed;
-            let only_canon = MeasureFlagSpec {
+            let flags = MeasureFlagSpec {
                 layout: &layout,
                 only: only.as_deref(),
                 loops,
@@ -3586,8 +3332,8 @@ fn run() -> Result<(), CadError> {
                 scale,
                 gap_tol,
                 min_area: Some(min_area),
-            }
-            .validate()?;
+            };
+            let only_canon = flags.validate()?;
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 let val = run(&file, &layout, !no_rotate, &id, Action::Measure)?;
@@ -3608,100 +3354,56 @@ fn run() -> Result<(), CadError> {
                 skip_block_enrichments: false, unit_from_context,
                 source_file: source_file.as_deref(), pack: &pack, save_context,
             };
-            if layout.eq_ignore_ascii_case("all") {
-                let layout_names = list_target_layouts_for_all_file(&file)?;
-                let layers = parse_csv_list(&layer);
-                let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
-                let mut agg = _rust_core::command_dispatch::MultiLayoutMeasureAggregator::new(loops);
-                if instances && !loops {
-                    let val = query_layouts_paged(
-                        &file, &layout_names, !no_rotate, &layers, &[], block.as_deref(),
-                        None, true, false, false, offset, limit,
-                        |lay| {
-                            Ok(resolve_bbox_or_norm_opts(
-                                &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
-                            )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]))
-                        },
-                    )?;
-                    if json {
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        print_json_pretty(
-                            &TypedAgentEnvelope::with_doc_id(
-                                &val,
-                                doc_id.as_deref(),
-                                Chain2 {
-                                    a: &native,
-                                    b: &envelope,
-                                },
-                            )
-                            .with_context_verified(unit_from_context),
-                        )?;
-                    } else {
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                        println!(
-                            "Measure Instances Layout: all ({} layouts) | total={} offset={} returned={}",
-                            layout_names.len(), val["total"], val["offset"], val["returned"]
-                        );
-                    }
-                } else {
-                    let request = command_dispatch::LayoutMeasureRequest {
-                        file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
-                        min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
-                        include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
-                    };
-                    let mut layouts_data = Vec::with_capacity(layout_names.len());
-                    for lay in &layout_names {
-                        let bb = resolve_bbox_or_norm_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            bbox.as_deref(),
-                            norm.as_deref(),
-                            true,
-                        )?;
-                        let result = agg.measure_layout(&request, lay, bb)?;
-                        if json {
-                            layouts_data.push(result);
-                        }
-                    }
-                    let (summary_net_area, _) = agg.resolved_net_area();
-                    let (summary_linear_len, _) = agg.resolved_linear_length();
-                    if json {
-                        let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let body = agg
-                            .into_body(layouts_data)
-                            .with_measure_finalize(unit_from_context, Some(native));
-                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
-                        print_json_pretty(&env)?;
-                    } else {
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                        println!(
-                            "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
-                            layout_names.len(),
-                            summary_linear_len,
-                            summary_net_area
-                        );
-                    }
+            let layers = parse_csv_list(&layer);
+            let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
+            let request = command_dispatch::measure::MeasureRequest {
+                flags, only: only_canon, finalize, offset, block: block.as_deref(), csv_dir: csv_dir.as_deref(),
+                options: command_dispatch::LayoutMeasureRequest {
+                    file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
+                    min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
+                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
+                },
+            };
+            let bounds = |lay: &str| resolve_bbox_or_norm_opts(
+                &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
+            );
+            let persist = || -> Result<(), CadError> {
+                if save_context {
+                    rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                 }
-            } else {
-                let (norm_layout, layout_selection_reason) =
-                    command_dispatch::resolve_measure_norm_layout(&file, &layout)?;
-                let bb = resolve_bbox_or_norm_opts(
-                    &file,
-                    &norm_layout,
-                    !no_rotate,
-                    bbox.as_deref(),
-                    norm.as_deref(),
-                    true,
-                )?;
-                let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let layers = parse_csv_list(&layer);
+                Ok(())
+            };
+            if layout.eq_ignore_ascii_case("all") {
+                let layouts = list_target_layouts_for_all_file(&file)?;
+                if json {
+                    return request.write_all(&layouts, bounds, CliJson(None));
+                }
+                if instances && !loops {
+                    let val = request.all_instances(&layouts, bounds)?;
+                    persist()?;
+                    println!(
+                        "Measure Instances Layout: all ({} layouts) | total={} offset={} returned={}",
+                        layouts.len(), val["total"], val["offset"], val["returned"]
+                    );
+                } else {
+                    let mut agg = command_dispatch::MultiLayoutMeasureAggregator::new(loops);
+                    for lay in &layouts {
+                        agg.measure_layout(&request.options, lay, bounds(lay)?)?;
+                    }
+                    persist()?;
+                    println!(
+                        "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
+                        layouts.len(), agg.resolved_linear_length().0, agg.resolved_net_area().0
+                    );
+                }
+                return Ok(());
+            }
+            let (active, reason) = command_dispatch::resolve_measure_norm_layout(&file, &layout)?;
+            let bb = bounds(&active)?;
+            let region = command_dispatch::measure::MeasureRegion {
+                layout: &active, reason: reason.as_deref(), bbox: bb,
+            };
+            if json || only_canon.is_some() {
                 let cache = if json && !save_context && csv_dir.is_none() && !line_faces
                     && !mixed_faces && !instances && !rooms && only.is_none() && measure_cache::enabled()
                 {
@@ -3723,315 +3425,73 @@ fn run() -> Result<(), CadError> {
                     write_stdout_bytes(&bytes).map_err(CadError::runtime)?;
                     return Ok(());
                 }
-                if symbols {
-                    let body = command_dispatch::execute_measure_symbols(
-                        &command_dispatch::MeasureSymbolsRequest {
-                            file: &file,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            layers: &layers,
-                            bbox: bb,
-                            limit,
-                            unit: unit.as_deref(), scale: eff_scale, pack: &pack,
-                        },
-                    )?;
-                    if json {
-                        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bb_arr, true)?;
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
-                        print_json_pretty(&env)?;
-                    } else {
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
+                return request.write_single(&region, |_| Ok(bb), CliJson(cache));
+            }
+            if symbols {
+                let body = request.symbols(bb)?;
+                persist()?;
+                println!(
+                    "Symbols Layout: {} | groups={} (legend={}, auto={}) | field_instances={} | legend_excluded={}",
+                    body.active_layout,
+                    body.total_symbol_groups,
+                    body.legend_templates_count,
+                    body.unlabeled_clusters_count,
+                    body.total_field_instances,
+                    body.total_legend_excluded
+                );
+                for s in &body.symbols {
+                    println!(
+                        "  [{}] {} => count={} (legend_excluded={})",
+                        s.source, s.label, s.field_count, s.legend_excluded_count
+                    );
+                }
+            } else if rooms {
+                let body = request.rooms(bb)?;
+                persist()?;
+                println!(
+                    "Rooms Layout: {} | count={} | total_area_m2={:?} | wall_pairs={} | bridges={}",
+                    body.active_layout,
+                    body.rooms_count,
+                    body.rooms_total_area_m2,
+                    body.rooms_meta.wall_pairs_detected,
+                    body.rooms_meta.virtual_bridges_inserted,
+                );
+                for r in &body.rooms {
+                    println!(
+                        "  #{:2} area_m2={:<8} bridges={} name={:?} labels={:?}",
+                        r.id,
+                        r.area_m2.map(|v| format!("{v:.3}")).unwrap_or_else(|| "None".to_string()),
+                        r.virtual_bridges_used,
+                        r.name,
+                        r.labels
+                    );
+                }
+                if let Some(ref rec) = body.room_reconciliation {
+                    println!(
+                        "Schedule Reconciliation: tables={} | matched={}/{} | within_2%={} | within_5%={} | standalone_1to1={}",
+                        rec.schedule_tables_found,
+                        rec.rooms_matched,
+                        rec.scheduled_rooms_total,
+                        rec.rooms_within_2_pct,
+                        rec.rooms_within_5_pct,
+                        rec.standalone_one_to_one_matched,
+                    );
+                    for cap in &rec.capacity_checks {
                         println!(
-                            "Symbols Layout: {} | groups={} (legend={}, auto={}) | field_instances={} | legend_excluded={}",
-                            body.active_layout,
-                            body.total_symbol_groups,
-                            body.legend_templates_count,
-                            body.unlabeled_clusters_count,
-                            body.total_field_instances,
-                            body.total_legend_excluded
+                            "  Capacity [{}]: declared={} actual={} diff={} ({})",
+                            cap.room_label, cap.declared_seats, cap.actual_blocks, cap.diff, cap.status
                         );
-                        for s in &body.symbols {
-                            println!(
-                                "  [{}] {} => count={} (legend_excluded={})",
-                                s.source, s.label, s.field_count, s.legend_excluded_count
-                            );
-                        }
                     }
-                    return Ok(());
                 }
-                if rooms {
-                    let body = command_dispatch::execute_measure_rooms(
-                        &command_dispatch::MeasureRoomsRequest {
-                            file: &file,
-                            layout: &layout,
-                            auto_rotate: !no_rotate,
-                            layers: &layers,
-                            bbox: bb,
-                            include_vertices: !no_vertices,
-                            limit,
-                            unit: unit.as_deref(), scale: eff_scale, pack: &pack,
-                        },
-                    )?;
-                    if json {
-                        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bb_arr, true)?;
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
-                        print_json_pretty(&env)?;
-                    } else {
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                        println!(
-                            "Rooms Layout: {} | count={} | total_area_m2={:?} | wall_pairs={} | bridges={}",
-                            body.active_layout,
-                            body.rooms_count,
-                            body.rooms_total_area_m2,
-                            body.rooms_meta.wall_pairs_detected,
-                            body.rooms_meta.virtual_bridges_inserted,
-                        );
-                        for r in &body.rooms {
-                            println!(
-                                "  #{:2} area_m2={:<8} bridges={} name={:?} labels={:?}",
-                                r.id,
-                                r.area_m2.map(|v| format!("{v:.3}")).unwrap_or_else(|| "None".to_string()),
-                                r.virtual_bridges_used,
-                                r.name,
-                                r.labels
-                            );
-                        }
-                        if let Some(ref rec) = body.room_reconciliation {
-                            println!(
-                                "Schedule Reconciliation: tables={} | matched={}/{} | within_2%={} | within_5%={} | standalone_1to1={}",
-                                rec.schedule_tables_found,
-                                rec.rooms_matched,
-                                rec.scheduled_rooms_total,
-                                rec.rooms_within_2_pct,
-                                rec.rooms_within_5_pct,
-                                rec.standalone_one_to_one_matched,
-                            );
-                            for cap in &rec.capacity_checks {
-                                println!(
-                                    "  Capacity [{}]: declared={} actual={} diff={} ({})",
-                                    cap.room_label, cap.declared_seats, cap.actual_blocks, cap.diff, cap.status
-                                );
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-                if let Some(mode) = only_canon {
-                    let val = _rust_core::measure_only(
-                        &file, &layout, !no_rotate, &layers, bb, eff_unit, eff_scale,
-                        include_nonplot_layers, include_occluded, mode,
-                    )?;
-                    let active_lay = val
-                        .get("active_layout")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let unit_name = val
-                        .get("units")
-                        .and_then(|u| u.get("name"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let (native, envelope) = finalize.finish(active_lay.as_deref(), unit_name.as_deref(), bb_arr, mode == "lengths")?;
-                    let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                    print_json_pretty(
-                        &TypedAgentEnvelope::with_doc_id(
-                            &val,
-                            doc_id.as_deref(),
-                            Chain2 {
-                                a: &native,
-                                b: &envelope,
-                            },
-                        )
-                        .with_context_verified(unit_from_context),
-                    )?;
-                    return Ok(());
-                }
-                let build_faces = |active: &str| -> Result<MeasureFacesExtra, String> {
-                    if !line_faces && !mixed_faces {
-                        return Ok(MeasureFacesExtra::default());
-                    }
-                    use _rust_core::scene_ir::{
-                        line_faces as lf, load_or_build_scene_with_rotate, mixed_faces as mf,
-                    };
-                    let scene = load_or_build_scene_with_rotate(&file, active, !no_rotate)?;
-                    let opts = lf::Options {
-                        include_nonplot_layers,
-                        include_occluded,
-                        details: loops,
-                        no_vertices,
-                        offset,
-                        limit,
-                    };
-                    let lf_val = if line_faces {
-                        Some(lf::report(&scene, &layers, bb_arr, &opts)?)
-                    } else {
-                        None
-                    };
-                    let mf_val = if mixed_faces {
-                        Some(mf::report(&scene, &layers, bb_arr, &opts)?)
-                    } else {
-                        None
-                    };
-                    Ok(MeasureFacesExtra {
-                        line_faces: lf_val,
-                        mixed_faces: mf_val,
-                    })
-                };
+            } else {
                 if loops {
-                    if json {
-                        let mut res = extract_closed_loops_rs_with_all_opts(
-                            &file,
-                            &layout,
-                            !no_rotate,
-                            &layers,
-                            bb_arr,
-                            min_area,
-                            !no_vertices,
-                            limit,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                        )?;
-                        command_dispatch::apply_measure_context_verified_to_loops(
-                            &mut res,
-                            unit_from_context,
-                        );
-                        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
-                        let faces = build_faces(&res.active_layout)?;
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let cache_summary = json!({
-                            "degraded": res.degraded,
-                            "loops_incomplete": res.loops_incomplete,
-                            "total_net_area": res.total_net_area,
-                        });
-                        let env = TypedAgentEnvelope::with_doc_id(
-                            &res,
-                            doc_id.as_deref(),
-                            Chain3 {
-                                a: &native,
-                                b: &envelope,
-                                c: &faces,
-                            },
-                        );
-                        measure_cache::output(cache, &cache_summary, &env)?;
-                    } else {
-                        execute_loops_cmd(
-                            &LoopsRequest {
-                                file: &file,
-                                layout: &layout,
-                                auto_rotate: !no_rotate,
-                                layers: &layers,
-                                bbox: bb_arr,
-                                min_area,
-                                include_vertices: !no_vertices,
-                                limit,
-                                unit: eff_unit,
-                                scale: eff_scale,
-                                include_nonplot_layers,
-                                gap_tol,
-                                include_occluded,
-                            },
-                            false,
-                        )?;
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                    }
+                    execute_loops_cmd(&request.loops(bb), false)?;
                 } else if instances {
-                    let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
-                        block.as_deref(), None, true, offset, limit)?;
-                    if json {
-                        let res = page.instances()?;
-                        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let body = BlockInstancesPageBody::from_instances_result(&res, None, None)
-                            .with_measure_meta(
-                                layout_selection_reason.as_deref(),
-                                unit_from_context,
-                                Some(&native),
-                            );
-                        let env = ResponseEnvelope::with_snapshot(
-                            doc_id,
-                            res.snapshot_version.clone(),
-                            body,
-                            envelope,
-                        );
-                        print_json_pretty(&env)?;
-                    } else {
-                        print_instances_page(&page, false)?;
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                    }
+                    print_instances_page(&request.instances(&region)?, false)?;
                 } else {
-                    let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
-                    if json {
-                        let mut res = stats_impl_with_all_opts(
-                            &file,
-                            &layout,
-                            !no_rotate,
-                            layer_csv.as_deref(),
-                            bb,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                        )?;
-                        if let Some(dir) = csv_dir.as_deref() {
-                            _rust_core::batch_frames::write_stats_csv(Path::new(dir), &res)?;
-                        }
-                        command_dispatch::apply_measure_context_verified_to_stats(
-                            &mut res,
-                            unit_from_context,
-                        );
-                        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
-                        let faces = build_faces(&res.active_layout)?;
-                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
-                        let cache_summary = json!({
-                            "degraded": res.degraded,
-                            "loops_incomplete": res.loops_incomplete,
-                            "total_net_area": res.total_net_area,
-                        });
-                        let env = TypedAgentEnvelope::with_doc_id(
-                            &res,
-                            doc_id.as_deref(),
-                            Chain3 {
-                                a: &native,
-                                b: &envelope,
-                                c: &faces,
-                            },
-                        );
-                        measure_cache::output(cache, &cache_summary, &env)?;
-                    } else {
-                        execute_stats_cmd(
-                            &StatsRequest {
-                                file: &file,
-                                layout: &layout,
-                                auto_rotate: !no_rotate,
-                                layer_csv: layer_csv.as_deref(),
-                                bbox: bb,
-                                unit: eff_unit,
-                                scale: eff_scale,
-                                csv_dir: csv_dir.as_deref(),
-                                include_nonplot_layers,
-                                gap_tol,
-                                include_occluded,
-                            },
-                            false,
-                        )?;
-                        if save_context {
-                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
-                        }
-                    }
+                    execute_stats_cmd(&request.stats(bb), false)?;
                 }
+                persist()?;
             }
             Ok(())
         })?,
@@ -5261,53 +4721,6 @@ fn print_annotate_human_summary(res: &_rust_core::health_annotate::AnnotateRevie
             res.audit_anomalies_added
         );
     }
-}
-
-fn query_all_layouts_to_value(
-    file: &str,
-    opts: &_rust_core::scene_ir::QueryExecOpts<'_>,
-    bbox: Option<&str>,
-    norm: Option<&str>,
-) -> Result<(Vec<String>, Value), CadError> {
-    let layout_names = list_target_layouts_for_all_file(file)?;
-    let typed = _rust_core::scene_ir::query_layouts_paged_typed(
-        file,
-        &layout_names,
-        opts,
-        |lay| {
-            Ok(
-                resolve_bbox_or_norm_opts(file, lay, opts.auto_rotate, bbox, norm, true)?
-                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
-            )
-        },
-    )?;
-    let val = serde_json::to_value(typed)
-        .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout query: {e}")))?;
-    Ok((layout_names, val))
-}
-
-fn extract_blocks_for_instances_val(
-    file: &str,
-    val: &Value,
-) -> Option<Vec<block_defs::BlockDefinitionOut>> {
-    let ref_names: Vec<String> = val
-        .get("instances")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|row| {
-                    row.get("raw_block_name")
-                        .or_else(|| row.get("block_name"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    load_cad_doc_cached(file)
-        .ok()
-        .map(|cached| block_defs::extract_referenced_block_definitions(&cached.doc, &ref_names))
 }
 
 struct EvalCmdArgs {

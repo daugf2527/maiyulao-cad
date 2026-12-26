@@ -1297,9 +1297,6 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
         (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
 
     for ent in doc.entities() {
-        let handle = format!("{:X}", ent.common().handle.value());
-        let layer = ent.common().layer.clone();
-
         match ent {
             EntityType::Unknown(u) => {
                 let Some(kind) = classify_tarch_class(&u.dxf_name) else {
@@ -1317,10 +1314,10 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                 }
                 if let Some(ref codes) = u.raw_dxf_codes {
                     if let Some(dec) = decode_from_dxf_codes(
-                        handle.clone(),
+                        format!("{:X}", ent.common().handle.value()),
                         u.dxf_name.clone(),
                         kind,
-                        layer.clone(),
+                        ent.common().layer.clone(),
                         false,
                         codes,
                         unit_scale,
@@ -1341,6 +1338,8 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                 let Some(kind) = classify_tarch_class(class_name) else {
                     continue;
                 };
+                let handle = format!("{:X}", ent.common().handle.value());
+                let layer = ent.common().layer.clone();
                 total_tarch_entities += 1;
                 let has_gfx = !p.graphics.records.is_empty() && p.graphics.bit_count > 0;
                 if !has_gfx {

@@ -9,7 +9,6 @@ use crate::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
     search_dir_or_catalog_rs,
 };
-use crate::block_defs;
 use crate::command_dispatch::{
     self, canonical_measure_only, canonical_query_group, AuditLayoutBuildOpts, ContextOpts,
     InspectRequest, LoopsRequest, MatchSymbolRequest, MeasureFinalizeOpts, MeasureFlagSpec,
@@ -17,8 +16,7 @@ use crate::command_dispatch::{
     RasterRenderRequest, RenderRequest, RenderRoute, StatsRequest, SvgRenderRequest,
     TileRenderRequest,
 };
-use crate::domains::{aec, locate_items_with_grid, AxisGridSummary};
-use crate::elicitation_eval::{self, ContextEnvelope, EnvelopeFinalizeOpts};
+use crate::elicitation_eval::{self, EnvelopeFinalizeOpts};
 use crate::error_classify::{CadError, CadErrorCode};
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
 use crate::native_enablers_bridge::AuditNativeOpts;
@@ -26,8 +24,7 @@ use crate::project_audit;
 use crate::render::resolve_raster_out_path;
 use crate::response_envelope::{
     to_wire_value, AuditLayoutBody, AuditLayoutBodyOpts,
-    BlockInstancesPageBody, Chain2, Chain3, EmptyExtra, MeasureFacesExtra,
-    QueryPageBody, RenderLabelsExtra, ResponseEnvelope, TypedAgentEnvelope,
+    EmptyExtra, RenderLabelsExtra, ResponseEnvelope, TypedAgentEnvelope,
 };
 use crate::rule_pack_ctx;
 use crate::scene_ir::{
@@ -35,7 +32,7 @@ use crate::scene_ir::{
 };
 use crate::tiles::{parse_gcp_arg, GcpPoint};
 use crate::{
-    list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs, CORE_VERSION,
+    list_target_layouts_for_all_file, search_file_rs, CORE_VERSION,
 };
 use serde_json::{json, Value};
 #[cfg(test)]
@@ -1641,14 +1638,16 @@ fn tool_cad_query(args: &Value) -> Result<Value, CadError> {
     crate::with_request_layout_snapshot(file, layout, || query_with_context(args, file))
 }
 
-#[derive(serde::Serialize)]
-struct QueryMapExtra<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    blocks: Option<&'a [block_defs::BlockDefinitionOut]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dynamic_blocks: Option<&'a [cad_enablers::DynamicBlockInstanceInfo]>,
-    #[serde(flatten)]
-    context: &'a ContextEnvelope,
+struct McpJson;
+
+impl command_dispatch::JsonOutput for McpJson {
+    type Output = Value;
+    const DEGRADE_AXES: bool = true;
+
+    fn write(self, label: &str, value: &impl serde::Serialize) -> Result<Value, CadError> {
+        serde_json::to_value(value)
+            .map_err(|e| CadError::runtime(format!("Failed serializing {label}: {e}")))
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1842,16 +1841,6 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
     }
 
     let is_regex = opt_bool(args, "regex", false);
-    let eff_limit = if pattern_opt.is_some() {
-        if limit == 0 {
-            0
-        } else {
-            limit.max(1)
-        }
-    } else {
-        limit
-    };
-
     if Path::new(file).is_dir() {
         let pattern = pattern_opt.ok_or_else(|| {
             CadError::invalid_args("directory query requires `text` or `pattern`")
@@ -1871,7 +1860,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
             layout,
             !no_rotate,
             offset,
-            eff_limit,
+            limit,
         )?;
         let envelope = elicitation_eval::finalize_context_only(&env_opts)?;
         return serde_json::to_value(&TypedAgentEnvelope::with_doc_id(&out, None, &envelope))
@@ -1880,236 +1869,29 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, CadError> {
             });
     }
 
-    if layout.eq_ignore_ascii_case("all") {
-        let layout_names = list_target_layouts_for_all_file(file)?;
-        let text_filter = pattern_opt.map(|p| (p, is_regex));
-        let filter = crate::scene_ir::SceneQueryFilter {
-            bbox: None, layers: &layers, etypes: &types, block_name,
-            text_filter, include_occluded, include_hidden_layers: include_hidden,
-        };
-        let typed = crate::scene_ir::query_layouts_paged_typed(
-            file,
-            &layout_names,
-            &crate::scene_ir::QueryExecOpts {
-                auto_rotate: !no_rotate, filter,
-                cursor: crate::scene_ir::PageCursor::new(offset, eff_limit),
-                include_points, instances: has_instances && pattern_opt.is_none(),
-            },
-            |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
-        )?;
-        let mut val = serde_json::to_value(typed)
-            .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout query: {e}")))?;
-        let doc_id = crate::cache_version::verify_request_snapshot_version_typed(
-            Path::new(file),
-            snapshot_version,
-        )?;
-        if with_axes {
-            crate::domains::attach_axis_locations_for_layout_or_all_with_pack(
-                &mut val,
-                file,
-                "all",
-                !no_rotate,
-                Some(&pack),
-            );
-        }
-        let blocks = if has_instances && include_blocks {
-            let ref_names: Vec<String> = val
-                .get("instances")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|row| {
-                            row.get("raw_block_name")
-                                .or_else(|| row.get("block_name"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            load_cad_doc_cached(file)
-                .ok()
-                .map(|cached| block_defs::extract_referenced_block_definitions(&cached.doc, &ref_names))
-        } else {
-            None
-        };
-        let missing_shx: Vec<String> = val
-            .get("missing_shx_fonts")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (dyn_blocks, envelope) =
-            command_dispatch::finalize_query_context_and_enrich(&missing_shx, &query_finalize_opts)?;
-        return serde_json::to_value(
-            &TypedAgentEnvelope::with_doc_id(
-                &val,
-                Some(doc_id.as_str()),
-                QueryMapExtra {
-                    blocks: blocks.as_deref(),
-                    dynamic_blocks: dyn_blocks.as_deref(),
-                    context: &envelope,
-                },
-            )
-            .with_snapshot_version(Some(doc_id.as_str())),
-        )
-        .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout query: {e}")));
-    }
-
-    // Single-layout fast path: zero-DOM strongly-typed ResponseEnvelope<QueryPageBody / BlockInstancesPageBody>.
-    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
-        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-
-    if has_instances && pattern_opt.is_none() {
-        let filter = crate::scene_ir::SceneQueryFilter {
-            bbox, layers: &layers, etypes: &[], block_name,
-            text_filter: None, include_occluded: false, include_hidden_layers: include_hidden,
-        };
-        let page = QueryPage::load_with_opts(
-            file, layout, !no_rotate, &filter, crate::scene_ir::PageCursor::new(offset, limit), true,
-        )?
-        .with_properties(file, layout, include_properties)?;
-        let res = page.instances()?;
-        let blocks = if include_blocks {
-            let ref_names: Vec<String> = res
-                .instances
-                .iter()
-                .map(|r| {
-                    if !r.raw_block_name.is_empty() {
-                        r.raw_block_name.clone()
-                    } else {
-                        r.block_name.clone()
-                    }
-                })
-                .collect();
-            load_cad_doc_cached(file)
-                .ok()
-                .map(|cached| block_defs::extract_referenced_block_definitions(&cached.doc, &ref_names))
-        } else {
-            None
-        };
-        let doc_id = crate::cache_version::verify_request_snapshot_version_typed(
-            Path::new(file),
-            snapshot_version,
-        )?;
-        let (dyn_blocks, envelope) =
-            command_dispatch::finalize_query_context_and_enrich(&[], &query_finalize_opts)?;
-        if with_axes {
-            match aec::extract_axis_grid_rs_with_pack(file, layout, !no_rotate, Some(&pack)) {
-                Ok(grid) => {
-                    let annotated = locate_items_with_grid(res.instances.as_slice(), &grid);
-                    let body = BlockInstancesPageBody::from_instances_result_mapped(
-                        &res,
-                        annotated.as_slice(),
-                        blocks.as_deref(),
-                        dyn_blocks.as_deref(),
-                    )
-                    .with_axis_grid_summary(Some(AxisGridSummary::from_grid(&grid)));
-                    let env = ResponseEnvelope::with_snapshot(
-                        Some(doc_id.clone()),
-                        Some(doc_id),
-                        body,
-                        envelope,
-                    );
-                    return serde_json::to_value(&env).map_err(|e| {
-                        CadError::runtime(format!("Failed serializing block instances: {e}"))
-                    });
-                }
-                Err(err) => {
-                    let mut body = BlockInstancesPageBody::from_instances_result(
-                        &res,
-                        blocks.as_deref(),
-                        dyn_blocks.as_deref(),
-                    );
-                    body.push_degraded_reason(format!("with_axes_unavailable({err})"));
-                    let env = ResponseEnvelope::with_snapshot(
-                        Some(doc_id.clone()),
-                        Some(doc_id),
-                        body,
-                        envelope,
-                    );
-                    return serde_json::to_value(&env).map_err(|e| {
-                        CadError::runtime(format!("Failed serializing block instances: {e}"))
-                    });
-                }
-            }
-        }
-        let body = BlockInstancesPageBody::from_instances_result(
-            &res,
-            blocks.as_deref(),
-            dyn_blocks.as_deref(),
-        );
-        let env = ResponseEnvelope::with_snapshot(
-            Some(doc_id.clone()),
-            Some(doc_id),
-            body,
-            envelope,
-        );
-        return serde_json::to_value(&env)
-            .map_err(|e| CadError::runtime(format!("Failed serializing block instances: {e}")));
-    }
-
-    let text_filter = pattern_opt.map(|p| (p, is_regex));
-    let filter = crate::scene_ir::SceneQueryFilter {
-        bbox, layers: &layers, etypes: &types, block_name,
-        text_filter, include_occluded, include_hidden_layers: include_hidden,
+    let response = command_dispatch::query::QueryResponse {
+        finalize: query_finalize_opts, expected: snapshot_version, with_axes, include_blocks,
     };
-    let page = QueryPage::load_with_opts(
-        file, layout, !no_rotate, &filter, crate::scene_ir::PageCursor::new(offset, eff_limit), false,
-    )?
-    .with_properties(file, layout, include_properties)?;
-    let res = page.entities(include_points, include_occluded)?;
-    let doc_id = crate::cache_version::verify_request_snapshot_version_typed(
-        Path::new(file),
-        snapshot_version,
-    )?;
-    let (_, envelope) = command_dispatch::finalize_query_context_and_enrich(
-        &res.missing_shx_fonts,
-        &query_finalize_opts,
-    )?;
-    if with_axes {
-        match aec::extract_axis_grid_rs_with_pack(file, layout, !no_rotate, Some(&pack)) {
-            Ok(grid) => {
-                let annotated = locate_items_with_grid(res.entities.as_slice(), &grid);
-                let body = QueryPageBody::from_query_result_mapped(
-                    &res,
-                    annotated.as_slice(),
-                    pattern_opt,
-                )
-                .with_axis_grid_summary(Some(AxisGridSummary::from_grid(&grid)));
-                let env = ResponseEnvelope::with_snapshot(
-                    Some(doc_id.clone()),
-                    Some(doc_id),
-                    body,
-                    envelope,
-                );
-                return serde_json::to_value(&env)
-                    .map_err(|e| CadError::runtime(format!("Failed serializing query result: {e}")));
-            }
-            Err(err) => {
-                let mut body = QueryPageBody::from_query_result(&res, pattern_opt);
-                body.push_degraded_reason(format!("with_axes_unavailable({err})"));
-                let env = ResponseEnvelope::with_snapshot(
-                    Some(doc_id.clone()),
-                    Some(doc_id),
-                    body,
-                    envelope,
-                );
-                return serde_json::to_value(&env)
-                    .map_err(|e| CadError::runtime(format!("Failed serializing query result: {e}")));
-            }
-        }
+    let bounds = |lay: &str| -> Result<_, CadError> {
+        Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?.map(Into::into))
+    };
+    let mut opts = crate::scene_ir::QueryExecOpts {
+        auto_rotate: !no_rotate,
+        filter: crate::scene_ir::SceneQueryFilter {
+            bbox: None, layers: &layers, etypes: &types, block_name,
+            text_filter: pattern_opt.map(|p| (p, is_regex)),
+            include_occluded, include_hidden_layers: include_hidden,
+        },
+        cursor: crate::scene_ir::PageCursor::new(offset, limit),
+        include_points, instances: has_instances,
+    };
+    if layout.eq_ignore_ascii_case("all") {
+        let (_, val) = command_dispatch::query::query_all_layouts(file, &opts, bounds)?;
+        return response.write_map(val, McpJson);
     }
-    let body = QueryPageBody::from_query_result(&res, pattern_opt);
-    let env = ResponseEnvelope::with_snapshot(Some(doc_id.clone()), Some(doc_id), body, envelope);
-    serde_json::to_value(&env)
-        .map_err(|e| CadError::runtime(format!("Failed serializing query result: {e}")))
+    opts.filter.bbox = bounds(layout)?;
+    let page = response.load_page(&opts, include_properties)?;
+    response.write_page(&page, &opts, McpJson)
 }
 
 fn run_stats_or_instances_tool(
@@ -2298,48 +2080,6 @@ fn tool_cad_measure(args: &Value, config: &McpServerConfig) -> Result<Value, Cad
     crate::with_request_layout_snapshot(file, layout, || measure_with_context(args, file, config))
 }
 
-fn build_measure_faces_extra(
-    args: &Value,
-    file: &str,
-    active_layout: &str,
-    layers: &[String],
-    line_faces: bool,
-    mixed_faces: bool,
-) -> Result<MeasureFacesExtra, CadError> {
-    if !line_faces && !mixed_faces {
-        return Ok(MeasureFacesExtra::default());
-    }
-    use crate::scene_ir::{
-        line_faces as lf, load_or_build_scene_with_rotate, mixed_faces as mf,
-    };
-    let rotate = !opt_bool(args, "no_rotate", false);
-    let scene = load_or_build_scene_with_rotate(file, active_layout, rotate)?;
-    let bbox = resolve_bbox_or_norm_cached_opts(args, file, active_layout, rotate, true)?
-        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-    let opts = lf::Options {
-        include_nonplot_layers: opt_bool(args, "include_nonplot_layers", false),
-        include_occluded: opt_bool(args, "include_occluded", false),
-        details: opt_bool(args, "loops", false),
-        no_vertices: opt_bool(args, "no_vertices", !opt_bool(args, "include_vertices", true)),
-        offset: opt_usize(args, "offset", 0),
-        limit: opt_usize(args, "limit", 200),
-    };
-    let line_faces_val = if line_faces {
-        Some(lf::report(&scene, layers, bbox, &opts)?)
-    } else {
-        None
-    };
-    let mixed_faces_val = if mixed_faces {
-        Some(mf::report(&scene, layers, bbox, &opts)?)
-    } else {
-        None
-    };
-    Ok(MeasureFacesExtra {
-        line_faces: line_faces_val,
-        mixed_faces: mixed_faces_val,
-    })
-}
-
 fn measure_with_context(
     args: &Value,
     file: &str,
@@ -2353,7 +2093,7 @@ fn measure_with_context(
     let rooms = opt_bool(args, "rooms", false);
     let symbols = opt_bool(args, "symbols", false);
     let instances = opt_bool(args, "instances", false);
-    let only = MeasureFlagSpec {
+    let flags = MeasureFlagSpec {
         layout,
         only: opt_str(args, "only"),
         loops,
@@ -2372,8 +2112,8 @@ fn measure_with_context(
         scale: args.get("scale").and_then(|v| v.as_f64()),
         gap_tol: args.get("gap_tol").and_then(|v| v.as_f64()),
         min_area: args.get("min_area").and_then(|v| v.as_f64()),
-    }
-    .validate()?;
+    };
+    let only = flags.validate()?;
     if has_source {
         let val = source_action(args, crate::scene_ir::source::Action::Measure)?;
         let doc_id = crate::request_doc_id_or_derive(file);
@@ -2422,277 +2162,24 @@ fn measure_with_context(
         skip_block_enrichments: false, unit_from_context,
         source_file: source_file.as_deref(), pack: &pack, save_context,
     };
-    if symbols {
-        let (active, _) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
-        let bounds = resolve_bbox_or_norm_cached_opts(args, file, &active, !no_rotate, true)?;
-        let bounds_arr = bounds.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let body = command_dispatch::execute_measure_symbols(
-            &command_dispatch::MeasureSymbolsRequest {
-                file,
-                layout,
-                auto_rotate: !no_rotate,
-                layers: &layers,
-                bbox: bounds,
-                limit,
-                unit: explicit_unit,
-                scale: eff_scale,
-                pack: &pack,
-            },
-        )?;
-        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bounds_arr, true)?;
-        let doc_id = crate::request_doc_id_or_derive(file);
-        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
-        return serde_json::to_value(&env).map_err(|e| {
-            CadError::runtime(format!("Failed serializing measure symbols result: {e}"))
-        });
-    }
-
-    if rooms {
-        let (active, _) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
-        let bounds = resolve_bbox_or_norm_cached_opts(args, file, &active, !no_rotate, true)?;
-        let bounds_arr = bounds.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let body = command_dispatch::execute_measure_rooms(
-            &command_dispatch::MeasureRoomsRequest {
-                file,
-                layout,
-                auto_rotate: !no_rotate,
-                layers: &layers,
-                bbox: bounds,
-                include_vertices,
-                limit,
-                unit: explicit_unit,
-                scale: eff_scale,
-                pack: &pack,
-            },
-        )?;
-        let (_, envelope) = finalize.finish(Some(body.active_layout.as_str()), None, bounds_arr, true)?;
-        let doc_id = crate::request_doc_id_or_derive(file);
-        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
-        return serde_json::to_value(&env).map_err(|e| {
-            CadError::runtime(format!("Failed serializing measure rooms result: {e}"))
-        });
-    }
-
-    if let Some(mode) = only {
-        let (active, _) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
-        let bounds = resolve_bbox_or_norm_cached_opts(args, file, &active, !no_rotate, true)?;
-        let bounds_arr = bounds.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let val = crate::measure_only(
-            file,
-            layout,
-            !no_rotate,
-            &layers,
-            bounds,
-            eff_unit,
-            eff_scale,
-            include_nonplot_layers,
-            include_occluded,
-            mode,
-        )?;
-        let active_lay = val
-            .get("active_layout")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let unit_name = val
-            .get("units")
-            .and_then(|u| u.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let (native, envelope) = finalize.finish(active_lay.as_deref(), unit_name.as_deref(), bounds_arr, mode == "lengths")?;
-        let doc_id = crate::request_doc_id_or_derive(file);
-        return serde_json::to_value(
-            &TypedAgentEnvelope::with_doc_id(
-                &val,
-                doc_id.as_deref(),
-                Chain2 {
-                    a: &native,
-                    b: &envelope,
-                },
-            )
-            .with_context_verified(unit_from_context),
-        )
-        .map_err(|e| CadError::runtime(format!("Failed serializing measure_only result: {e}")));
-    }
-
-    if layout.eq_ignore_ascii_case("all") {
-        let layout_names = list_target_layouts_for_all_file(file)?;
-        if instances && !loops {
-            let val = query_layouts_paged(
-                file,
-                &layout_names,
-                !no_rotate,
-                &layers,
-                &[],
-                block_filter,
-                None,
-                true,
-                false,
-                false,
-                offset,
-                limit,
-                |lay| {
-                    Ok(
-                        resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
-                            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
-                    )
-                },
-            )?;
-            let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
-            let doc_id = crate::request_doc_id_or_derive(file);
-            return serde_json::to_value(
-                &TypedAgentEnvelope::with_doc_id(
-                    &val,
-                    doc_id.as_deref(),
-                    Chain2 {
-                        a: &native,
-                        b: &envelope,
-                    },
-                )
-                .with_context_verified(unit_from_context),
-            )
-            .map_err(|e| {
-                CadError::runtime(format!("Failed serializing multi-layout instances: {e}"))
-            });
-        }
-
-        let mut layouts_data = Vec::with_capacity(layout_names.len());
-        let mut agg = command_dispatch::MultiLayoutMeasureAggregator::new(loops);
-        let request = command_dispatch::LayoutMeasureRequest {
+    let request = command_dispatch::measure::MeasureRequest {
+        flags, only, finalize, offset, block: block_filter, csv_dir,
+        options: command_dispatch::LayoutMeasureRequest {
             file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
             min_area, include_vertices, limit, unit: eff_unit, scale: eff_scale,
             include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
-        };
-        for lay in &layout_names {
-            let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?;
-            let result = agg.measure_layout(&request, lay, bbox)?;
-            layouts_data.push(serde_json::to_value(result).map_err(|e| {
-                let kind = if loops { "loops" } else { "stats" };
-                CadError::runtime(format!("Failed serializing layout {kind}: {e}"))
-            })?);
-        }
-        let (native, envelope) = command_dispatch::finalize_measure_enrichments(&finalize)?;
-        let doc_id = crate::request_doc_id_or_derive(file);
-        let body = agg
-            .into_body(layouts_data)
-            .with_measure_finalize(unit_from_context, Some(native));
-        let env = ResponseEnvelope::with_context(doc_id, body, envelope);
-        return serde_json::to_value(&env).map_err(|e| {
-            CadError::runtime(format!("Failed serializing multi-layout measure: {e}"))
-        });
-    }
-
-    let (norm_layout, layout_selection_reason) =
-        command_dispatch::resolve_measure_norm_layout(file, layout)?;
-    let bbox = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?;
-    let bb_arr = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-
-    if loops {
-        let mut res = command_dispatch::execute_loops(&LoopsRequest {
-            file,
-            layout,
-            auto_rotate: !no_rotate,
-            layers: &layers,
-            bbox: bb_arr,
-            min_area,
-            include_vertices,
-            limit,
-            unit: eff_unit,
-            scale: eff_scale,
-            include_nonplot_layers,
-            gap_tol,
-            include_occluded,
-        })?;
-        command_dispatch::apply_measure_context_verified_to_loops(&mut res, unit_from_context);
-        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
-        let faces = build_measure_faces_extra(
-            args,
-            file,
-            &res.active_layout,
-            &layers,
-            line_faces,
-            mixed_faces,
-        )?;
-        let doc_id = crate::request_doc_id_or_derive(file);
-        return serde_json::to_value(&TypedAgentEnvelope::with_doc_id(
-            &res,
-            doc_id.as_deref(),
-            Chain3 {
-                a: &native,
-                b: &envelope,
-                c: &faces,
-            },
-        ))
-        .map_err(|e| CadError::runtime(format!("Failed serializing loops result: {e}")));
-    }
-
-    if instances {
-        let page = QueryPage::load(
-            file,
-            &norm_layout,
-            !no_rotate,
-            bb_arr,
-            &layers,
-            &[],
-            block_filter,
-            None,
-            true,
-            offset,
-            limit,
-        )?;
-        let res = page.instances()?;
-        let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
-        let doc_id = crate::request_doc_id_or_derive(file);
-        let body = BlockInstancesPageBody::from_instances_result(&res, None, None)
-            .with_measure_meta(
-                layout_selection_reason.as_deref(),
-                unit_from_context,
-                Some(&native),
-            );
-        let env = ResponseEnvelope::with_snapshot(
-            doc_id,
-            res.snapshot_version.clone(),
-            body,
-            envelope,
-        );
-        return serde_json::to_value(&env).map_err(|e| {
-            CadError::runtime(format!("Failed serializing measure instances result: {e}"))
-        });
-    }
-
-    let mut res = command_dispatch::execute_stats(&StatsRequest {
-        file,
-        layout,
-        auto_rotate: !no_rotate,
-        layer_csv: layer_csv.as_deref(),
-        bbox,
-        unit: eff_unit,
-        scale: eff_scale,
-        csv_dir,
-        include_nonplot_layers,
-        gap_tol,
-        include_occluded,
-    })?;
-    command_dispatch::apply_measure_context_verified_to_stats(&mut res, unit_from_context);
-    let (native, envelope) = finalize.finish(Some(&res.active_layout), Some(&res.units.name), bb_arr, false)?;
-    let faces = build_measure_faces_extra(
-        args,
-        file,
-        &res.active_layout,
-        &layers,
-        line_faces,
-        mixed_faces,
-    )?;
-    let doc_id = crate::request_doc_id_or_derive(file);
-    serde_json::to_value(&TypedAgentEnvelope::with_doc_id(
-        &res,
-        doc_id.as_deref(),
-        Chain3 {
-            a: &native,
-            b: &envelope,
-            c: &faces,
         },
-    ))
-    .map_err(|e| CadError::runtime(format!("Failed serializing stats result: {e}")))
+    };
+    let bounds = |lay: &str| resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true);
+    if layout.eq_ignore_ascii_case("all") {
+        let layouts = list_target_layouts_for_all_file(file)?;
+        return request.write_all(&layouts, bounds, McpJson);
+    }
+    let (active, reason) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
+    let region = command_dispatch::measure::MeasureRegion {
+        layout: &active, reason: reason.as_deref(), bbox: bounds(&active)?,
+    };
+    request.write_single(&region, bounds, McpJson)
 }
 
 fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 3])> {

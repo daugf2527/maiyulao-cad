@@ -307,15 +307,6 @@ fn canonical_dir(a: [f64; 2], b: [f64; 2]) -> Option<([f64; 2], [f64; 2], f64)> 
     Some(([ux, uy], [-uy, ux], len))
 }
 
-#[inline]
-fn eval_projected_arc(pa: &cad_kernel::transform::ProjectedArc, angle: f64) -> [f64; 2] {
-    let (s, c) = angle.sin_cos();
-    [
-        pa.center.0 + c * pa.u.0 + s * pa.v.0,
-        pa.center.1 + c * pa.u.1 + s * pa.v.1,
-    ]
-}
-
 fn sample_projected_arc(pa: &cad_kernel::transform::ProjectedArc, w_min: f64) -> Vec<[f64; 2]> {
     let sweep_abs = pa.sweep.abs();
     if !(sweep_abs.is_finite() && sweep_abs > 1e-9) {
@@ -325,7 +316,7 @@ fn sample_projected_arc(pa: &cad_kernel::transform::ProjectedArc, w_min: f64) ->
     let max_steps = (r * sweep_abs / w_min.max(1e-6)).floor().max(1.0) as usize;
     let steps = ((sweep_abs / 0.02).ceil() as usize).clamp(1, 320).min(max_steps);
     (0..=steps)
-        .map(|k| eval_projected_arc(pa, pa.start + pa.sweep * (k as f64 / steps as f64)))
+        .map(|k| pa.point(pa.start + pa.sweep * (k as f64 / steps as f64)).into())
         .collect()
 }
 
@@ -1620,8 +1611,8 @@ fn extract_rooms_on_layers_with_budget(
                         door_arcs.push(DoorArc {
                             center: [pa.center.0, pa.center.1],
                             radius: r,
-                            start_pt: eval_projected_arc(pa, pa.start),
-                            end_pt: eval_projected_arc(pa, pa.start + pa.sweep),
+                            start_pt: pa.point(pa.start).into(),
+                            end_pt: pa.point(pa.start + pa.sweep).into(),
                         });
                     }
                 }

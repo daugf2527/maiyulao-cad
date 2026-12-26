@@ -67,6 +67,19 @@ use crate::{
     stats_impl_with_all_opts, CachedCadDoc, InspectOutput, InspectOutputOpts,
 };
 
+pub mod query;
+pub mod measure;
+
+/// CLI streams borrowed rows directly. MCP needs an owned JSON result for its transport.
+pub trait JsonOutput: Sized {
+    type Output;
+    const DEGRADE_AXES: bool;
+    fn write(self, label: &str, value: &impl Serialize) -> Result<Self::Output, CadError>;
+    fn write_measure(self, label: &str, value: &impl Serialize, _cacheable: bool) -> Result<Self::Output, CadError> {
+        self.write(label, value)
+    }
+}
+
 pub const DEFAULT_INSPECT_MAX_TEXTS: usize = 80;
 pub const DEFAULT_RENDER_MAX_PX: u32 = 1200;
 pub const DEFAULT_RENDER_MAX_KB: usize = 100;
@@ -1665,23 +1678,7 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
     if instances {
         let mut res = query.instances()?;
         if opts.include_blocks {
-            let ref_names: Vec<String> = res
-                .instances
-                .iter()
-                .map(|r| {
-                    if !r.raw_block_name.is_empty() {
-                        r.raw_block_name.clone()
-                    } else {
-                        r.block_name.clone()
-                    }
-                })
-                .collect();
-            if let Ok(cached) = load_cad_doc_cached(opts.path) {
-                res.blocks = Some(crate::block_defs::extract_referenced_block_definitions(
-                    &cached.doc,
-                    &ref_names,
-                ));
-            }
+            res.blocks = query::instance_blocks(opts.path, &res.instances);
         }
         let (dyn_blocks, envelope) = finalize_query_context_and_enrich(
             &[],
@@ -2634,10 +2631,13 @@ pub fn execute_measure_rooms(
     )
     .ok();
     let cached_inspect = crate::inspect_impl(req.file, &active_layout, req.auto_rotate).ok();
-    let axis_grid_opt =
-        crate::domains::aec::extract_axis_grid_rs(req.file, &active_layout, req.auto_rotate)
-            .ok()
-            .filter(|g| g.has_grid());
+    // Both extractors inspect the same document. Keep the axis grid independent of the room pack.
+    let decoded = crate::domains::tarch::decode_tarch_entities(&cached.doc);
+    let axis_grid_opt = aec::extract_axis_grid_with_doc(
+        &cached.doc, Path::new(req.file), &active_layout, req.auto_rotate, Some(&decoded), None,
+    )
+    .ok()
+    .filter(|g| g.has_grid());
     let excluded_table_bboxes = cached_inspect
         .as_ref()
         .map(|ins| {
@@ -2659,7 +2659,7 @@ pub fn execute_measure_rooms(
             axis_grid: axis_grid_opt.as_ref(),
             excluded_table_bboxes: &excluded_table_bboxes,
             selected: &layer_set,
-            predecoded_tarch: None,
+            predecoded_tarch: Some(&decoded),
             pack: Some(req.pack),
             units,
         },

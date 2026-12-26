@@ -923,3 +923,33 @@ fn measure_symbols_uses_the_given_unit_and_scale() {
         }
     }
 }
+
+#[test]
+fn shared_pages_and_measurement_keep_the_full_response_on_both_transports() {
+    let tmp = hermetic_tempdir();
+    let path = stage_fixture(tmp.path(), "lineweights.dwg");
+    let file = path.to_str().unwrap();
+    for (verb, flags, mut params) in [
+        ("query", vec!["--include-hidden", "--include-properties", "--offset", "1"],
+            json!({"include_hidden":true,"include_properties":true,"offset":1})),
+        ("query", vec!["--instances", "--include-blocks", "--with-axes"],
+            json!({"instances":true,"include_blocks":true,"with_axes":true})),
+        ("query", vec!["--layout", "all", "--text", "[A-Z]", "--regex"],
+            json!({"layout":"all","text":"[A-Z]","regex":true})),
+        ("measure", vec!["--layout", "all", "--loops"], json!({"layout":"all","loops":true})),
+        ("measure", vec!["--only", "lengths", "--bbox", "0,0,10000,10000"],
+            json!({"only":"lengths","bbox":[0,0,10000,10000]})),
+        ("measure", vec!["--line-faces", "--mixed-faces", "--norm", "0,0,0.5,0.5"],
+            json!({"line_faces":true,"mixed_faces":true,"norm":[0,0,0.5,0.5]})),
+    ] {
+        let mut args = vec![verb, file, "--limit", "3", "--json"];
+        args.extend(flags);
+        let (code, cli) = run_cli_json(&args);
+        assert_eq!(code, 0, "{args:?}: {cli}");
+        params["file"] = json!(file);
+        params["limit"] = json!(3);
+        let (err, mcp) = run_mcp_tool(&format!("cad_{verb}"), params, tmp.path());
+        assert!(!err, "{args:?}: {mcp}");
+        assert_eq!(cli, mcp, "{args:?}");
+    }
+}
