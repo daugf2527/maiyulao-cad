@@ -41,6 +41,89 @@ pub(super) fn same_style(a: Option<&ObjectType>, b: Option<&ObjectType>, version
     &encoded == y
 }
 
+/// acadrust resolves an absent named-row text style on DWG output. Accept
+/// that materialization only when the same unique Standard definition survives.
+fn standard_text_handle(doc: &CadDocument, saved: &CadDocument) -> Option<Handle> {
+    let mut expected = doc.text_styles.get("Standard")?.clone();
+    if expected.handle.is_null()
+        || expected.is_shape_file
+        || expected.xref_dependent
+        || !expected.last_height.is_finite()
+        || expected.last_height < 0.0
+    {
+        return None;
+    }
+    for drawing in [doc, saved] {
+        let mut matches = drawing.text_styles.iter().filter(|s| {
+            s.handle == expected.handle || s.name.eq_ignore_ascii_case("Standard")
+        });
+        if matches.next()?.handle != expected.handle || matches.next().is_some() {
+            return None;
+        }
+    }
+    expected.last_height = expected.effective_last_height();
+    (saved.text_styles.get("Standard")? == &expected).then_some(expected.handle)
+}
+
+/// Keep the original object immutable. Model only the writer's named row
+/// references and their readback mirrors, then compare the entire record.
+pub(super) fn materialized_table_style(doc: &CadDocument, saved: &CadDocument, h: Handle) -> bool {
+    use acadrust::objects::{DATA_CELL_STYLE, HEADER_CELL_STYLE, TITLE_CELL_STYLE};
+    let (Some(ObjectType::TableStyle(style)), Some(ObjectType::TableStyle(_))) =
+        (doc.objects.get(&h), saved.objects.get(&h))
+    else {
+        return false;
+    };
+    if doc.version < acadrust::DxfVersion::AC1024
+        || doc.version != saved.version
+        || doc.dwg_source_version != Some(doc.version)
+        || saved.dwg_source_version != Some(doc.version)
+        || style.template().is_some()
+        || style.modern_style.as_ref().is_none_or(|base| {
+            !base.cell_style.content_format.text_style.is_null()
+        })
+    {
+        return false;
+    }
+    let Some(handle) = standard_text_handle(doc, saved) else {
+        return false;
+    };
+    let mut projected = style.clone();
+    let mut changed = false;
+    for (_, named) in &mut projected.modern_overrides {
+        let cell = &mut named.cell_style;
+        let format = &mut cell.content_format;
+        if !format.text_style.is_null() || cell.data_flags == 0 {
+            continue;
+        }
+        let row = match named.name.as_str() {
+            TITLE_CELL_STYLE => &mut projected.title_row_style,
+            HEADER_CELL_STYLE => &mut projected.header_row_style,
+            DATA_CELL_STYLE => &mut projected.data_row_style,
+            _ => return false,
+        };
+        if row.text_style_handle.is_some()
+            || row.text_style_name != "Standard"
+            || cell.property_override_flags != 0
+            || format.property_override_flags != 0
+            || format.property_flags != 0
+        {
+            return false;
+        }
+        row.text_style_handle = Some(handle);
+        format.text_style = handle;
+        changed = true;
+    }
+    let matches = changed && same_style(
+        Some(&ObjectType::TableStyle(projected)),
+        saved.objects.get(&h),
+        saved.version,
+    );
+    crate::cad_trace!("writeback.table_style", "style"=>h.value(),
+        "default_text_style"=>handle.value(), "verified"=>matches);
+    matches
+}
+
 // A down-saved DWG may retain this class as an opaque proxy. Keep
 // same_style_reference mandatory: every payload bit and reference must match.
 fn is_mleader_style(object: Option<&ObjectType>) -> bool {
