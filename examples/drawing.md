@@ -147,7 +147,7 @@ not editable targets.
 | `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
-| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. |
+| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. |
 
 To read the values a `set` changes, add `--include-properties` to `query`
 (MCP and Python: `include_properties`). Each row then has
@@ -712,6 +712,16 @@ Use `query --layout Model --no-rotate --json` for primitive handles or `--instan
 | delete | none | Remove the selected entity and its draw order entry from the new file |
 
 The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Use the output snapshot for further edits. Dimensions and viewport entities are excluded from these transforms.
+
+`delete`, `move` and `copy` also take LEADER and MULTILEADER (as `etype`). A move takes the tips, landing, breaks, text place and XDATA positions along. Rotate, scale, mirror and array do not take them, although `query --dependencies` reports no `transform_blocker`. `set` changes `layer`, `color`, `linetype` and `lineweight` of both. A line, arrow or text with its own color inside a MULTILEADER keeps it. `set` with `value` replaces the text of a MULTILEADER as plain text, as for MTEXT. These are refused with a reason:
+
+- `move` and `copy` of a LEADER with a linked text, because the text would not follow. The message names the text. `delete` removes only the LEADER, takes its link off the text and lists the text as modified.
+- Every edit of an annotative MULTILEADER.
+- `delete`, `move`, `copy` and `value` of a MULTILEADER with block or tolerance content, or of a leader with an extension dictionary.
+- `move` and `copy` of a leader outside the XY plane.
+- `value` where the new text would not meet its leader lines. The text keeps its stored corner, so it has to start at the lines: left aligned to their right or right aligned to their left, in the same direction, without an underline. Text attached at its middle or last line has to stay one line. Old text with its own height (`\H`) or a stacked fraction in its first line is only replaced when it is attached at its top.
+
+Some drawings store a picture of a leader for programs that do not know the type. An edit of the leader removes it, because it would show the old state.
 
 An edit can add dimension styles before its operations run. Give the same `dimension_styles` list as for a new drawing. Sizes are drawing sizes (`DIMSCALE` is 1); all other settings come from the drawing's `Standard` style. A name that already exists is refused.
 

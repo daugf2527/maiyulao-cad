@@ -98,6 +98,8 @@ pub(super) struct Batch {
     pub endpoint_edit: Option<Handle>,
     pub sequence_cuts: BTreeSet<Handle>,
     pub geometry_kept: HashSet<Handle>,
+    /// Texts that lost the link to a deleted LEADER.
+    pub unlinked: BTreeSet<Handle>,
     /// The graphics that change layer with each DIMENSION, chosen at its first layer change.
     pub dimension_parts: HashMap<Handle, Vec<Handle>>,
     pub deleted: HashSet<Handle>,
@@ -594,6 +596,7 @@ impl Batch {
             return Err("detach requires a single delete or move operation".into());
         }
         if let Some(h) = action.deletion() {
+            super::leaders::unlink(doc, self, h);
             self.deleted.insert(h);
         }
         if let Some(h) = action.modifies_original() {
