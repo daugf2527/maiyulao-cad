@@ -2179,7 +2179,7 @@ pub fn compute_smart_bbox_with_stats(
     compute_smart_bbox_with_stats_and_kinds(boxes, None)
 }
 
-fn estimate_dedup_core_spans(boxes: &[(f64, f64, f64, f64)]) -> (f64, f64) {
+fn estimate_dedup_core_spans(boxes: &[(f64, f64, f64, f64)]) -> (f64, f64, Vec<bool>, usize) {
     let mut raw_diags: Vec<f64> = boxes
         .iter()
         .map(|&(x0, y0, x1, y1)| (x1 - x0).hypot(y1 - y0))
@@ -2216,17 +2216,23 @@ fn estimate_dedup_core_spans(boxes: &[(f64, f64, f64, f64)]) -> (f64, f64) {
     let micro_cell = (ref_span * 0.1).max(1e-6);
     let q_micro = |v: f64| -> i64 { (v / micro_cell).floor().clamp(-1e12, 1e12) as i64 };
     let mut micro_boxes: HashMap<(i64, i64, i64, i64), (f64, f64, f64, f64)> = HashMap::new();
+    let mut is_unique_micro = Vec::with_capacity(boxes.len());
     for &(x0, y0, x1, y1) in boxes {
         let k = (q_micro(x0), q_micro(y0), q_micro(x1), q_micro(y1));
-        micro_boxes
-            .entry(k)
-            .and_modify(|bb| {
+        match micro_boxes.entry(k) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let bb = o.get_mut();
                 bb.0 = bb.0.min(x0);
                 bb.1 = bb.1.min(y0);
                 bb.2 = bb.2.max(x1);
                 bb.3 = bb.3.max(y1);
-            })
-            .or_insert((x0, y0, x1, y1));
+                is_unique_micro.push(false);
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((x0, y0, x1, y1));
+                is_unique_micro.push(true);
+            }
+        }
     }
     let u_len = micro_boxes.len();
     let mut diags: Vec<f64> = Vec::with_capacity(u_len);
@@ -2255,7 +2261,7 @@ fn estimate_dedup_core_spans(boxes: &[(f64, f64, f64, f64)]) -> (f64, f64) {
     let p25_y = pts_y[pts_y.len() / 4];
     let p75_y = pts_y[((pts_y.len() * 3) / 4).min(pts_y.len() - 1)];
     let core_diag = (p75_x - p25_x).hypot(p75_y - p25_y).max(median_entity_span);
-    (median_entity_span, core_diag)
+    (median_entity_span, core_diag, is_unique_micro, u_len)
 }
 
 pub fn compute_smart_bbox_with_stats_and_kinds(
@@ -2300,19 +2306,22 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
         // 3) Reject ONLY tiny isolated dots/slivers (`diag < median_entity_span * 0.05`) that lie
         //    `> 8 * main_cluster_diag` outside the main cluster. Any continuous geometry or rotated
         //    frame border (even rotated 35 deg or spanning 85% blank space) is 100% preserved.
-        let (median_entity_span, core_diag) = estimate_dedup_core_spans(boxes);
+        let (median_entity_span, core_diag, is_unique_micro, total_micro) =
+            estimate_dedup_core_spans(boxes);
 
         let cluster_tol = (core_diag * 0.25).max(median_entity_span * 10.0).max(1e-6);
         let cell_sz = (cluster_tol * 0.25).max(1e-6);
         struct SeedAcc {
             count: usize,
+            micro_count: usize,
             bb: (f64, f64, f64, f64),
         }
         let mut seed_map: HashMap<(u8, i64, i64, i64, i64), usize> = HashMap::new();
         let mut seeds: Vec<SeedAcc> = Vec::new();
         let mut box_to_seed: Vec<usize> = Vec::with_capacity(n);
         let q_cell = |v: f64| -> i64 { (v / cell_sz).floor().clamp(-1e12, 1e12) as i64 };
-        for &(x0, y0, x1, y1) in boxes {
+        for (bi, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
+            let m_vote = usize::from(is_unique_micro[bi]);
             let key = if (x1 - x0).max(y1 - y0) <= cell_sz {
                 let cx = 0.5 * (x0 + x1);
                 let cy = 0.5 * (y0 + y1);
@@ -2324,6 +2333,7 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
                 Some(&idx) => {
                     let s = &mut seeds[idx];
                     s.count += 1;
+                    s.micro_count += m_vote;
                     s.bb.0 = s.bb.0.min(x0);
                     s.bb.1 = s.bb.1.min(y0);
                     s.bb.2 = s.bb.2.max(x1);
@@ -2335,6 +2345,7 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
                     seed_map.insert(key, idx);
                     seeds.push(SeedAcc {
                         count: 1,
+                        micro_count: m_vote,
                         bb: (x0, y0, x1, y1),
                     });
                     idx
@@ -2376,7 +2387,7 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
                 bb: s.bb,
                 all_text: text_like.is_some(),
             });
-            ent.seed_count += 1;
+            ent.seed_count += s.micro_count;
             ent.raw_count += s.count;
             ent.bb.0 = ent.bb.0.min(s.bb.0);
             ent.bb.1 = ent.bb.1.min(s.bb.1);
@@ -2414,7 +2425,7 @@ pub fn compute_smart_bbox_with_stats_and_kinds(
             .max(core_diag)
             .max(1e-6);
 
-        let ejected_clusters = mark_outlier_clusters(&comps, main_root, m);
+        let ejected_clusters = mark_outlier_clusters(&comps, main_root, total_micro);
         excluded_outlier_clusters = ejected_clusters.len();
 
         let tiny_diag_thresh = median_entity_span * 0.05;
