@@ -1155,7 +1155,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             raw_unit_mismatch.as_ref(),
             &declared_unit_vote,
             &local_dim_samples,
-            None,
+            scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
         );
     let effective_unit_to_m2 = resolved_to_m.map(|m| m * m);
