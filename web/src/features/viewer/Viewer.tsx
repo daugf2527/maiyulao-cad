@@ -12,6 +12,7 @@ import { useViewport } from './canvas/useViewport'
 import { fromScreen, sheetToWorld, toScreen, worldPerPixel, worldToSheet } from './canvas/view'
 import { NotePins } from './notes/NotePins'
 import type { Notes } from './notes/useNotes'
+import { Measurement } from './points/Measurement'
 import { NewShapes } from './points/NewShapes'
 import { PointInput, type PointHandle, type PointRequest } from './points/PointInput'
 import { TextEntry, type Writing } from './points/TextEntry'
@@ -57,6 +58,8 @@ type Props = {
   picks: PickRequest
   /** Lines that were already clicked for the running command. */
   picked: Curve[]
+  /** The last distance, for as long as it is of use. */
+  measured: { from: Point; to: Point } | null
   /** The text that is being typed on the drawing. */
   writing: Writing | null
   /** Returns false when there is nothing at that place. */
@@ -81,7 +84,7 @@ const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddActio
 /** The drawing with everything on top of it. It decides what the pointer does; each folder beside it does one job. */
 export function Viewer(props: Props) {
   const { t } = useI18n()
-  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, writing, onZoom, onRightClick } = props
+  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick } = props
   const { rootRef, screen, view, setView, limits, percent, fit, zoomBy, focus, zoomInto, previous } = useViewport(drawing)
   const hostRef = usePaint({ svg, elements: drawing.elements, view, screen, hidden })
   const crossRef = useRef<SVGSVGElement>(null)
@@ -192,6 +195,7 @@ export function Viewer(props: Props) {
               isAdded(edit) ? <NewShapes key={i} shapes={edit.action.shapes} color={paint(edit.action)} dimStyles={dimStyles} place={place} /> : null,
             )}
             <Highlights marks={marks} room={room} place={place} />
+            {measured && <Measurement {...measured} units={units} place={place} />}
             {area && <SelectArea area={area} place={place} />}
           </svg>
           {mode === 'point' && (
