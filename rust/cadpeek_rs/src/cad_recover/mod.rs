@@ -9,8 +9,10 @@
 //! 4. Spatial clustering (`rstar` + `UnionFind`) of glyph-sized stroked segments into VLM OCR
 //!    bounding-box ROIs when `stroked_text_suspected` is true.
 
+pub(crate) mod block_attrib;
 pub(crate) mod blockify;
 pub(crate) mod dimensions;
+pub(crate) mod shx_match;
 
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
@@ -58,10 +60,13 @@ pub(crate) struct PdfRecoverReport {
     pub lines_created: usize,
     pub dashed_count: usize,
     pub center_count: usize,
+    pub shx_texts_recovered: usize,
+    pub shx_strokes_removed: usize,
     pub dimensions_recovered: usize,
     pub dimension_primitives_removed: usize,
     pub blocks_recovered: usize,
     pub inserts_recovered: usize,
+    pub block_attributes_recovered: usize,
     pub block_primitives_replaced: usize,
     pub recovered_blocks: Vec<blockify::RecoveredBlockSummary>,
     pub recovered_blocks_truncated: bool,
@@ -69,25 +74,111 @@ pub(crate) struct PdfRecoverReport {
     pub clipped_border_rois: Vec<ClippedBorderRoi>,
 }
 
-/// Run the three-stage structural CAD recovery pipeline in strict dependency order:
-/// 1. Reconstruct exploded `DIMENSION` entities before dashed-line merging or block clustering.
-/// 2. Merge collinear fragmented `DASHED` and `CENTER` lines.
-/// 3. Cluster repeated 2D geometric symbols & anchor-OBB subgraphs into `BLOCK` + `INSERT`.
-pub(crate) fn run_full_pdf_recovery(doc: &mut CadDocument) -> PdfRecoverReport {
+/// Export-aware four-stage structural CAD recovery pipeline in strict dependency order:
+/// 1. Match outlined SHX strokes back to native `TEXT` via `cad-shx`.
+/// 2. Re-run dimension consensus auto-scaling if SHX unlocked numeric dimension labels.
+/// 3. Reconstruct exploded `DIMENSION` entities before dashed-line merging or block clustering.
+/// 4. Merge collinear fragmented `DASHED` / `CENTER` lines and cluster repeated 2D symbols into
+///    `BLOCK` + `INSERT` (recovering enclosed varying tags as `ATTDEF` / `ATTRIB`).
+pub(crate) fn run_full_pdf_recovery_for_export(
+    outcome: &mut crate::pdf_ingest::PdfExportOutcome,
+    allow_auto_scale: bool,
+) -> PdfRecoverReport {
+    let t_shx = std::time::Instant::now();
+    let shx_rep =
+        shx_match::recover_shx_stroked_text(&mut outcome.doc, outcome.scale_ratio.unwrap_or(1.0));
+    crate::cad_trace!(
+        "cad_recover.stage",
+        "stage" => "shx_match",
+        "ms" => t_shx.elapsed().as_millis() as u64,
+        "texts" => shx_rep.texts_recovered,
+        "strokes_removed" => shx_rep.strokes_removed
+    );
+    if shx_rep.texts_recovered > 0 {
+        outcome.text_entities = outcome.text_entities.saturating_add(shx_rep.texts_recovered);
+        if allow_auto_scale
+            && outcome.scale_ratio.is_none()
+            && !outcome.is_nts
+            && !outcome.is_raster_only
+        {
+            let t_scale = std::time::Instant::now();
+            let probe = dimensions::probe_dimension_consensus_scale(&outcome.doc);
+            crate::cad_trace!(
+                "cad_recover.stage",
+                "stage" => "scale_reprobe",
+                "ms" => t_scale.elapsed().as_millis() as u64,
+                "source" => probe.source,
+                "matched_dims" => probe.matched_dims
+            );
+            if let Some(r) = probe.ratio {
+                crate::pdf_ingest::rescale_model_entities_in_place(&mut outcome.doc, r);
+                outcome.scale_ratio = Some(r);
+                outcome.scale_source = probe.source;
+                outcome.coord_scale = r;
+                outcome.doc.header.insertion_units = 4;
+                crate::pdf_ingest::write_pdf_scale_provenance_xrecord(
+                    &mut outcome.doc,
+                    r,
+                    probe.source,
+                );
+            } else if probe.source == "multi_scale_pdf_uncalibrated" {
+                outcome.scale_source = probe.source;
+            }
+        }
+    }
+    run_post_shx_recovery(&mut outcome.doc, shx_rep)
+}
+
+fn run_post_shx_recovery(
+    doc: &mut CadDocument,
+    shx_rep: shx_match::ShxRecoverReport,
+) -> PdfRecoverReport {
+    let t_dim = std::time::Instant::now();
     let dim_rep = dimensions::recover_exploded_dimensions(doc);
+    crate::cad_trace!(
+        "cad_recover.stage",
+        "stage" => "dimensions",
+        "ms" => t_dim.elapsed().as_millis() as u64,
+        "recovered" => dim_rep.dimensions_recovered
+    );
+    let t_dash = std::time::Instant::now();
     let dash_rep = merge_collinear_dashed_lines(doc);
+    crate::cad_trace!(
+        "cad_recover.stage",
+        "stage" => "dashed",
+        "ms" => t_dash.elapsed().as_millis() as u64,
+        "merged" => dash_rep.groups_merged
+    );
+    let t_blk = std::time::Instant::now();
     let blk_rep = blockify::recover_repeated_blocks(doc);
+    crate::cad_trace!(
+        "cad_recover.stage",
+        "stage" => "blockify",
+        "ms" => t_blk.elapsed().as_millis() as u64,
+        "blocks" => blk_rep.blocks_recovered,
+        "inserts" => blk_rep.inserts_recovered
+    );
+    let t_clip = std::time::Instant::now();
     let clipped_border_rois = detect_clipped_border_rois(doc);
+    crate::cad_trace!(
+        "cad_recover.stage",
+        "stage" => "clipped_border",
+        "ms" => t_clip.elapsed().as_millis() as u64,
+        "rois" => clipped_border_rois.len()
+    );
     PdfRecoverReport {
         groups_merged: dash_rep.groups_merged,
         segments_removed: dash_rep.segments_removed,
         lines_created: dash_rep.lines_created,
         dashed_count: dash_rep.dashed_count,
         center_count: dash_rep.center_count,
+        shx_texts_recovered: shx_rep.texts_recovered,
+        shx_strokes_removed: shx_rep.strokes_removed,
         dimensions_recovered: dim_rep.dimensions_recovered,
         dimension_primitives_removed: dim_rep.primitives_removed,
         blocks_recovered: blk_rep.blocks_recovered,
         inserts_recovered: blk_rep.inserts_recovered,
+        block_attributes_recovered: blk_rep.attributes_recovered,
         block_primitives_replaced: blk_rep.primitives_replaced,
         recovered_blocks: blk_rep.recovered_blocks,
         recovered_blocks_truncated: blk_rep.recovered_blocks_truncated,
@@ -883,5 +974,136 @@ mod tests {
         assert_eq!(rois[0].layer, "0");
         assert!(rois[0].crop_bbox[0] < rois[0].bbox[0]);
         assert!(rois[0].crop_bbox[2] > rois[0].bbox[2]);
+    }
+
+    #[test]
+    fn end_to_end_stroked_shx_unlocks_scale_dims_and_valve_attribs() {
+        use acadrust::entities::{Circle, LwPolyline, Solid};
+        use acadrust::types::Vector2;
+
+        let mut doc = CadDocument::new();
+        let s = 1.0_f64 / 20.0_f64; // 1:20 paper mm scale
+        let rect_pts = [[0.0, 0.0], [3600.0, 0.0], [3600.0, 4800.0], [0.0, 4800.0]];
+        let mut poly = LwPolyline::from_points(
+            rect_pts
+                .into_iter()
+                .map(|p| Vector2::new(p[0] * s, p[1] * s))
+                .collect(),
+        );
+        poly.is_closed = true;
+        poly.common.layer = "AREA".to_owned();
+        doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+
+        let add_arrow = |d: &mut CadDocument, pts: [[f64; 2]; 3]| {
+            let p0 = Vector3::new(pts[0][0] * s, pts[0][1] * s, 0.0);
+            let p1 = Vector3::new(pts[1][0] * s, pts[1][1] * s, 0.0);
+            let p2 = Vector3::new(pts[2][0] * s, pts[2][1] * s, 0.0);
+            d.add_entity(EntityType::Solid(Solid::new(p0, p1, p2, p2)))
+                .unwrap();
+        };
+        let add_word = |d: &mut CadDocument, word: &str, ox: f64, oy: f64, h: f64, rot: f64| {
+            let mut cx = 0.0;
+            let (sr, cr) = rot.sin_cos();
+            for ch in word.chars() {
+                let g = cad_shx::builtin_shx::decode_builtin_char(ch, h, 1.0).unwrap();
+                for pl in g.polylines {
+                    for w in pl.windows(2) {
+                        let p0 = [w[0].0 + cx, w[0].1];
+                        let p1 = [w[1].0 + cx, w[1].1];
+                        let a = [ox + p0[0] * cr - p0[1] * sr, oy + p0[0] * sr + p0[1] * cr];
+                        let b = [ox + p1[0] * cr - p1[1] * sr, oy + p1[0] * sr + p1[1] * cr];
+                        add_line(d, a, b);
+                    }
+                }
+                cx += g.advance + 0.12 * h;
+            }
+        };
+
+        // Exploded horizontal dimension "3600" (0 PDF text objects — pure SHX strokes!)
+        add_line(&mut doc, [0.0, -100.0 * s], [0.0, -720.0 * s]);
+        add_line(&mut doc, [3600.0 * s, -100.0 * s], [3600.0 * s, -720.0 * s]);
+        add_arrow(&mut doc, [[0.0, -600.0], [220.0, -560.0], [220.0, -640.0]]);
+        add_arrow(&mut doc, [[3600.0, -600.0], [3380.0, -560.0], [3380.0, -640.0]]);
+        add_line(&mut doc, [220.0 * s, -600.0 * s], [3380.0 * s, -600.0 * s]);
+        add_word(&mut doc, "3600", 1600.0 * s, -540.0 * s, 130.0 * s, 0.0);
+
+        // Exploded vertical dimension "4800"
+        add_line(&mut doc, [-100.0 * s, 0.0], [-720.0 * s, 0.0]);
+        add_line(&mut doc, [-100.0 * s, 4800.0 * s], [-720.0 * s, 4800.0 * s]);
+        add_arrow(&mut doc, [[-600.0, 0.0], [-560.0, 220.0], [-640.0, 220.0]]);
+        add_arrow(&mut doc, [[-600.0, 4800.0], [-560.0, 4580.0], [-640.0, 4580.0]]);
+        add_line(&mut doc, [-600.0 * s, 220.0 * s], [-600.0 * s, 4580.0 * s]);
+        add_word(&mut doc, "4800", -420.0 * s, 2100.0 * s, 130.0 * s, std::f64::consts::FRAC_PI_2);
+
+        // 4 repeated valves enclosing pure stroked SHX tags "V-01".."V-04"
+        for (vx, vy, rot, tag) in [
+            (900.0, 1200.0, 0.0_f64, "V-01"),
+            (2700.0, 1200.0, 90.0_f64, "V-02"),
+            (900.0, 3600.0, 180.0_f64, "V-03"),
+            (2700.0, 3600.0, 0.0_f64, "V-04"),
+        ] {
+            let r = 420.0;
+            let mut c = Circle::new();
+            c.center = Vector3::new(vx * s, vy * s, 0.0);
+            c.radius = r * s;
+            doc.add_entity(EntityType::Circle(c)).unwrap();
+            let (sr, cr) = rot.to_radians().sin_cos();
+            add_line(
+                &mut doc,
+                [(vx - r * cr) * s, (vy - r * sr) * s],
+                [(vx - 0.65 * r * cr) * s, (vy - 0.65 * r * sr) * s],
+            );
+            add_line(
+                &mut doc,
+                [(vx + r * cr) * s, (vy + r * sr) * s],
+                [(vx + 0.65 * r * cr) * s, (vy + 0.65 * r * sr) * s],
+            );
+            add_word(&mut doc, tag, (vx - 160.0) * s, (vy - 40.0) * s, 80.0 * s, 0.0);
+        }
+
+        // Negative trap: 16 parallel vertical hatch ticks
+        for i in 0..16 {
+            let x = (1400.0 + (i as f64) * 50.0) * s;
+            add_line(&mut doc, [x, 2200.0 * s], [x, 2500.0 * s]);
+        }
+
+        let mut outcome = crate::pdf_ingest::PdfExportOutcome {
+            doc,
+            page_1based: 1,
+            page_count: 1,
+            vector_entities: 0,
+            text_entities: 0,
+            raster_images: 0,
+            raster_coverage_ratio: 0.0,
+            has_raster_underlay: false,
+            is_raster_only: false,
+            stroked_text_suspected: true,
+            unsupported_shadings: 0,
+            unsupported_patterns: 0,
+            scale_ratio: None,
+            scale_source: "uncalibrated",
+            is_nts: false,
+            truncated_entities: false,
+            coord_scale: 1.0,
+            images: Vec::new(),
+            skipped_raster_images: 0,
+            entity_stream_order: Vec::new(),
+        };
+        let rep = run_full_pdf_recovery_for_export(&mut outcome, true);
+        assert_eq!(rep.shx_texts_recovered, 6, "{rep:?}");
+        assert_eq!(outcome.scale_source, "dimension_consensus");
+        assert_eq!(outcome.doc.header.insertion_units, 4);
+        assert_eq!(rep.dimensions_recovered, 2, "{rep:?}");
+        assert_eq!(rep.blocks_recovered, 1, "{rep:?}");
+        assert_eq!(rep.inserts_recovered, 4, "{rep:?}");
+        assert_eq!(rep.block_attributes_recovered, 4, "{rep:?}");
+        let mut tags: Vec<String> = outcome
+            .doc
+            .entities()
+            .filter_map(|e| cad_kernel::as_insert(e))
+            .flat_map(|ins| ins.attributes.iter().map(|a| a.value.clone()))
+            .collect();
+        tags.sort();
+        assert_eq!(tags, vec!["V-01", "V-02", "V-03", "V-04"]);
     }
 }

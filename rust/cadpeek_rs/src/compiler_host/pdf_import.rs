@@ -193,7 +193,10 @@ pub(super) fn import_pdf_in_process(
     }
 
     let recover_report = if recover {
-        Some(crate::cad_recover::run_full_pdf_recovery(&mut outcome.doc))
+        Some(crate::cad_recover::run_full_pdf_recovery_for_export(
+            &mut outcome,
+            matches!(scale_mode, PdfScaleMode::Auto),
+        ))
     } else {
         None
     };
