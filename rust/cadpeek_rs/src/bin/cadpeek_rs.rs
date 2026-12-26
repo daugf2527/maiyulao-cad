@@ -12,10 +12,7 @@
 #[path = "cadpeek_rs/measure_cache.rs"]
 mod measure_cache;
 
-use _rust_core::block_defs;
-use _rust_core::domains::{
-    aec, attach_axis_locations_to_json_with_pack, locate_items_with_grid, AxisGridSummary,
-};
+use _rust_core::domains::attach_axis_locations_to_json_with_pack;
 use _rust_core::elicitation_eval::{
     self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
 };
