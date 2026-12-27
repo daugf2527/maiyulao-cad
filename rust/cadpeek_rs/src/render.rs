@@ -2172,34 +2172,15 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             paint.blend_mode = blend_mode;
             let mut used_grad = false;
             if let Some(g) = gradient {
-                if gx0 < gx1 && gy0 < gy1 {
-                    let c0 = self.lut.resolve_fill_resolved(g.color0);
-                    let c1 = self.lut.resolve_fill_resolved(g.color1);
-                    let ang_px = -(g.angle_rad + self.proj.extra_rot_rad());
-                    let cx = (gx0 + gx1) * 0.5;
-                    let cy = (gy0 + gy1) * 0.5;
-                    let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
-                    let dx = (ang_px.cos() as f32) * half;
-                    let dy = (ang_px.sin() as f32) * half;
-                    if let Some(shader) = tiny_skia::LinearGradient::new(
-                        tiny_skia::Point::from_xy(cx - dx, cy - dy),
-                        tiny_skia::Point::from_xy(cx + dx, cy + dy),
-                        vec![
-                            tiny_skia::GradientStop::new(
-                                0.0,
-                                SkColor::from_rgba8(c0.0, c0.1, c0.2, alpha),
-                            ),
-                            tiny_skia::GradientStop::new(
-                                1.0,
-                                SkColor::from_rgba8(c1.0, c1.1, c1.2, alpha),
-                            ),
-                        ],
-                        tiny_skia::SpreadMode::Pad,
-                        Transform::identity(),
-                    ) {
-                        paint.shader = shader;
-                        used_grad = true;
-                    }
+                if let Some(shader) = Self::build_skia_gradient(
+                    g,
+                    self.lut,
+                    [gx0, gy0, gx1, gy1],
+                    self.proj.extra_rot_rad(),
+                    alpha,
+                ) {
+                    paint.shader = shader;
+                    used_grad = true;
                 }
             }
             if !used_grad {
@@ -2212,6 +2193,53 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             self.pixmap
                 .fill_path(&path, &paint, sk_rule, Transform::identity(), clip_mask);
             self.drawn += 1;
+        }
+    }
+
+    fn build_skia_gradient(
+        g: &crate::rich_ir::GradientFillMeta,
+        lut: &PaletteLut,
+        bounds: [f32; 4],
+        extra_rot_rad: f64,
+        alpha: u8,
+    ) -> Option<tiny_skia::Shader<'static>> {
+        let [gx0, gy0, gx1, gy1] = bounds;
+        if !(gx0 < gx1 && gy0 < gy1) {
+            return None;
+        }
+        let stops: Vec<tiny_skia::GradientStop> = g
+            .effective_stops()
+            .into_iter()
+            .map(|(pos, col)| {
+                let c = lut.resolve_fill_resolved(col);
+                tiny_skia::GradientStop::new(pos, SkColor::from_rgba8(c.0, c.1, c.2, alpha))
+            })
+            .collect();
+        let cx = (gx0 + gx1) * 0.5;
+        let cy = (gy0 + gy1) * 0.5;
+        let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
+        if g.kind.is_radial() {
+            let center = tiny_skia::Point::from_xy(cx, cy);
+            tiny_skia::RadialGradient::new(
+                center,
+                0.0,
+                center,
+                half,
+                stops,
+                tiny_skia::SpreadMode::Pad,
+                Transform::identity(),
+            )
+        } else {
+            let ang_px = -(g.angle_rad + extra_rot_rad);
+            let dx = (ang_px.cos() as f32) * half;
+            let dy = (ang_px.sin() as f32) * half;
+            tiny_skia::LinearGradient::new(
+                tiny_skia::Point::from_xy(cx - dx, cy - dy),
+                tiny_skia::Point::from_xy(cx + dx, cy + dy),
+                stops,
+                tiny_skia::SpreadMode::Pad,
+                Transform::identity(),
+            )
         }
     }
 
@@ -3977,6 +4005,7 @@ fn check_scene_outputs(
 pub fn render_scene(
     render_opts: &RenderSceneOpts<'_>,
 ) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
+    let render_started = std::time::Instant::now();
     crate::ensure_domain_hooks_registered();
     let RenderSceneOpts {
         path: path_str,
@@ -4216,7 +4245,7 @@ pub fn render_scene(
         format!("{}->{},{}x{}", crate::cad_trace::compact_path(path_str), crate::cad_trace::compact_path(out_path_str), final_w, final_h),
         format!("prims={drawn_primitives},kb={size_kb}")
     );
-    Ok((RenderOutcome {
+    let outcome = RenderOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
         layout: ir.active_layout.clone(),
@@ -4240,7 +4269,30 @@ pub fn render_scene(
         degraded_reasons,
         render_backend: Some(active_backend.to_string()),
         render_backend_fallback: backend_fallback,
-    }, labels))
+    };
+    emit_render_summary(&outcome, render_started.elapsed().as_millis() as u64);
+    Ok((outcome, labels))
+}
+
+fn emit_render_summary(outcome: &RenderOutcome, elapsed_ms: u64) {
+    if !crate::cad_trace::is_enabled() {
+        return;
+    }
+    crate::cad_trace::emit(
+        "render.summary",
+        serde_json::json!({
+            "backend": outcome.render_backend,
+            "layout": outcome.layout,
+            "visible_entities": outcome.visible_entities,
+            "drawn_primitives": outcome.drawn_primitives,
+            "text_drawn": outcome.text_drawn,
+            "text_greeked": outcome.text_greeked,
+            "unsupported_count": outcome.unsupported_count,
+            "degraded": outcome.degraded,
+            "degraded_reasons": outcome.degraded_reasons,
+            "elapsed_ms": elapsed_ms,
+        }),
+    );
 }
 
 /// Render a single isolated model/paper/viewport source entity highlight PNG for

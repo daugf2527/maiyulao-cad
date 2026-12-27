@@ -31,7 +31,7 @@ pub mod plugin_host;
 pub use cad_scene_ir::entity_geom;
 pub mod command_dispatch;
 pub use cad_runtime::error_classify;
-pub use cad_runtime::error_classify::{CadError, CadErrorCode};
+pub use cad_runtime::error_classify::{BlockedObject, CadError, CadErrorCode};
 pub use cad_kernel::expander;
 pub use cad_scene_ir::fidelity_ext;
 pub use cad_kernel::format_units;

@@ -448,39 +448,93 @@ pub(super) fn styles(
     styles: Vec<super::schema::Style>,
 ) -> Result<(), String> {
     use super::entities::{positive, valid_name};
+
     for s in styles {
+        let based_on = s.based_on.as_deref();
+        let has_source = based_on.is_some();
         if !valid_name(&s.name)
             || doc.dim_styles.contains(&s.name)
-            || !(0..=8).contains(&s.decimals.unwrap_or(3))
+            || s.decimals.is_some_and(|d| !(0..=8).contains(&d))
         {
             return Err("invalid dimension style name or decimals".into());
         }
+        if !has_source && s.text_height.is_none() {
+            return Err("text_height is required unless based_on is set".into());
+        }
+
+        let source_name = based_on.unwrap_or("Standard");
         let mut style = doc
             .dim_styles
-            .get("Standard")
-            .ok_or("missing Standard")?
+            .get(source_name)
+            .ok_or_else(|| {
+                if has_source {
+                    format!("unknown dimension style: {source_name}")
+                } else {
+                    "missing Standard".to_string()
+                }
+            })?
             .clone();
+
         style.handle = doc.allocate_handle();
         style.name = s.name;
-        // The sizes given are drawing sizes, whatever scale Standard has.
-        style.dimscale = 1.;
-        style.annotative = false;
-        let h = positive(s.text_height, "text_height")?;
-        style.dimtxt = h;
-        style.dimasz = positive(s.arrow_size.unwrap_or(h * 0.7), "arrow_size")?;
-        style.dimdec = s.decimals.unwrap_or(3);
-        style.dimadec = style.dimdec;
-        style.dimtsz = match s.arrow_type.as_deref() {
-            Some("architectural_tick") => style.dimasz,
-            None | Some("closed_filled") => 0.,
-            _ => return Err("invalid arrow_type".into()),
-        };
-        style.dimexe = s.extension_length.unwrap_or(h * 0.5);
-        style.dimexo = s.extension_offset.unwrap_or(h * 0.25);
-        style.dimgap = s.text_gap.unwrap_or(style.dimgap);
+
+        if !has_source {
+            // Preserve the established behavior for styles created from Standard:
+            // sizes are drawing sizes and the default DIMSCALE is one.
+            style.dimscale = 1.;
+            style.annotative = false;
+        }
+        if let Some(scale) = s.scale {
+            style.dimscale = positive(scale, "scale")?;
+            style.annotative = false;
+        }
+
+        if let Some(text_height) = s.text_height {
+            style.dimtxt = positive(text_height, "text_height")?;
+        }
+        let h = style.dimtxt;
+
+        if let Some(arrow_size) = s.arrow_size {
+            style.dimasz = positive(arrow_size, "arrow_size")?;
+        } else if !has_source {
+            style.dimasz = positive(h * 0.7, "arrow_size")?;
+        }
+
+        if let Some(decimals) = s.decimals {
+            style.dimdec = decimals;
+            style.dimadec = decimals;
+        } else if !has_source {
+            style.dimdec = 3;
+            style.dimadec = style.dimdec;
+        }
+
+        if let Some(arrow_type) = s.arrow_type.as_deref() {
+            style.dimtsz = match arrow_type {
+                "architectural_tick" => style.dimasz,
+                "closed_filled" => 0.,
+                _ => return Err("invalid arrow_type".into()),
+            };
+        } else if !has_source {
+            style.dimtsz = 0.;
+        }
+
+        if let Some(extension_length) = s.extension_length {
+            style.dimexe = extension_length;
+        } else if !has_source {
+            style.dimexe = h * 0.5;
+        }
+        if let Some(extension_offset) = s.extension_offset {
+            style.dimexo = extension_offset;
+        } else if !has_source {
+            style.dimexo = h * 0.25;
+        }
+        if let Some(text_gap) = s.text_gap {
+            style.dimgap = text_gap;
+        }
         if style.dimexe < 0. || style.dimexo < 0. || style.dimgap < 0. {
             return Err("negative dimension style spacing".into());
         }
+
         doc.dim_styles.add(style).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -1118,6 +1172,90 @@ mod tests {
             style.dimscale = raw;
             assert_eq!(dimension_scale(&style), expected, "DIMSCALE {raw:?}");
         }
+    }
+
+    #[test]
+    fn based_on_dimension_styles_inherit_explicit_fields_and_ordered_references() {
+        let mut doc = CadDocument::new();
+        let mut source = doc.dim_styles.get("Standard").unwrap().clone();
+        source.handle = doc.allocate_handle();
+        source.name = "Architectural".into();
+        source.dimscale = 80.0;
+        source.dimtxt = 0.125;
+        source.dimasz = 1.75;
+        source.dimexe = 0.5;
+        source.dimexo = 0.25;
+        source.dimgap = 0.125;
+        source.dimdec = 5;
+        source.dimadec = 4;
+        doc.dim_styles.add(source.clone()).unwrap();
+
+        let derived = super::super::schema::Style {
+            name: "Readable".into(),
+            based_on: Some("Architectural".into()),
+            scale: None,
+            text_height: Some(10.0),
+            arrow_size: None,
+            arrow_type: None,
+            extension_offset: None,
+            extension_length: None,
+            text_gap: None,
+            decimals: None,
+        };
+        styles(&mut doc, vec![derived]).unwrap();
+        let readable = doc.dim_styles.get("Readable").unwrap();
+        assert_eq!(readable.dimscale, 80.0);
+        assert_eq!(readable.dimtxt, 10.0);
+        assert_eq!(readable.dimasz, source.dimasz);
+        assert_eq!(readable.dimexe, source.dimexe);
+        assert_eq!(readable.dimexo, source.dimexo);
+        assert_eq!(readable.dimgap, source.dimgap);
+        assert_eq!(readable.dimadec, source.dimadec);
+
+        let ordered = super::super::schema::Style {
+            name: "Readable 2x".into(),
+            based_on: Some("Readable".into()),
+            scale: Some(2.0),
+            text_height: None,
+            arrow_size: None,
+            arrow_type: None,
+            extension_offset: None,
+            extension_length: None,
+            text_gap: None,
+            decimals: None,
+        };
+        styles(&mut doc, vec![ordered]).unwrap();
+        let doubled = doc.dim_styles.get("Readable 2x").unwrap();
+        assert_eq!(doubled.dimscale, 2.0);
+        assert_eq!(doubled.dimtxt, 10.0);
+
+        let missing = super::super::schema::Style {
+            name: "Missing".into(),
+            based_on: Some("DoesNotExist".into()),
+            scale: None,
+            text_height: None,
+            arrow_size: None,
+            arrow_type: None,
+            extension_offset: None,
+            extension_length: None,
+            text_gap: None,
+            decimals: None,
+        };
+        assert!(styles(&mut doc, vec![missing]).is_err());
+
+        let legacy_missing_height = super::super::schema::Style {
+            name: "Legacy Missing Height".into(),
+            based_on: None,
+            scale: None,
+            text_height: None,
+            arrow_size: None,
+            arrow_type: None,
+            extension_offset: None,
+            extension_length: None,
+            text_gap: None,
+            decimals: None,
+        };
+        assert!(styles(&mut doc, vec![legacy_missing_height]).is_err());
     }
 
 }

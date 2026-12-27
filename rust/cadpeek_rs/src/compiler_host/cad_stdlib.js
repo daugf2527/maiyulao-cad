@@ -1187,18 +1187,40 @@ class Drawing {
   }
 
   fillet(a, b, radius, opts) {
-    const o = opts || {};
-    const op = { op: "fillet", refs: [__deriveRef(a), __deriveRef(b)], radius: radius };
+    let refs, r, o;
+    if (typeof b === "number") {
+      refs = [__deriveRef(a)];
+      r = b;
+      o = radius || {};
+    } else {
+      refs = [__deriveRef(a), __deriveRef(b)];
+      r = radius;
+      o = opts || {};
+    }
+    const op = { op: "fillet", refs: refs, radius: r };
     if (Array.isArray(o.picks)) op.picks = o.picks.map(function (p, i) { return __checkPt(p, "fillet.picks[" + i + "]"); });
+    if (o.all === true) op.all = true;
+    if (typeof o.layer === "string") op.layer = o.layer;
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }
 
   chamfer(a, b, distance, opts) {
-    const o = opts || {};
-    const op = { op: "chamfer", refs: [__deriveRef(a), __deriveRef(b)], distance: distance };
+    let refs, d, o;
+    if (typeof b === "number") {
+      refs = [__deriveRef(a)];
+      d = b;
+      o = distance || {};
+    } else {
+      refs = [__deriveRef(a), __deriveRef(b)];
+      d = distance;
+      o = opts || {};
+    }
+    const op = { op: "chamfer", refs: refs, distance: d };
     if (__isFiniteNum(o.distance2)) op.distance2 = o.distance2;
     if (Array.isArray(o.picks)) op.picks = o.picks.map(function (p, i) { return __checkPt(p, "chamfer.picks[" + i + "]"); });
+    if (o.all === true) op.all = true;
+    if (typeof o.layer === "string") op.layer = o.layer;
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }
@@ -1206,6 +1228,7 @@ class Drawing {
   offset(target, distance, side, opts) {
     const o = opts || {};
     const op = { op: "offset", ref: __deriveRef(target), distance: distance, side: String(side) };
+    if (o.corners !== undefined) op.corners = String(o.corners);
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }

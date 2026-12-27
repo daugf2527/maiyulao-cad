@@ -346,7 +346,12 @@ pub(super) enum Axis {
 #[serde(deny_unknown_fields)]
 pub(super) struct Style {
     pub name: String,
-    pub text_height: f64,
+    /// Copy an existing dimension style, then override only explicit fields.
+    pub based_on: Option<String>,
+    /// Optional DIMSCALE override; omitted with based_on preserves the source scale.
+    pub scale: Option<f64>,
+    /// Required for new styles, optional when based_on is supplied.
+    pub text_height: Option<f64>,
     pub arrow_size: Option<f64>,
     pub arrow_type: Option<String>,
     pub extension_offset: Option<f64>,

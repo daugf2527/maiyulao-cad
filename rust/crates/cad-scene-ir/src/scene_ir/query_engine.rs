@@ -120,6 +120,7 @@ pub struct QueryExecOpts<'a> {
     pub filter: SceneQueryFilter<'a>,
     pub cursor: PageCursor,
     pub include_points: bool,
+    pub include_raw_text: bool,
     pub instances: bool,
 }
 
@@ -130,6 +131,7 @@ impl Default for QueryExecOpts<'_> {
             filter: SceneQueryFilter::default(),
             cursor: PageCursor::default(),
             include_points: false,
+            include_raw_text: false,
             instances: false,
         }
     }
@@ -163,6 +165,7 @@ impl Default for BlockInstanceQueryOpts<'_> {
 pub struct OwnedQueryEntity {
     pub entity: SceneEntity,
     pub include_points: bool,
+    pub include_raw_text: bool,
     pub viewport_ref: Option<(usize, u128)>,
     pub layer_hidden: bool,
     pub layer_frozen: bool,
@@ -173,6 +176,7 @@ impl Serialize for OwnedQueryEntity {
         QueryEntity {
             entity: &self.entity,
             include_points: self.include_points,
+            include_raw_text: self.include_raw_text,
             viewport_ref: self.viewport_ref,
             layer_hidden: self.layer_hidden,
             layer_frozen: self.layer_frozen,
@@ -335,6 +339,7 @@ pub fn query_entity_view<'a>(
             QueryEntity {
                 entity,
                 include_points,
+                include_raw_text: false,
                 viewport_ref: source::viewport_ref(scene, index),
                 layer_hidden,
                 layer_frozen,
@@ -564,6 +569,7 @@ pub fn query_scene_entities_rs(
             filter: *filter,
             cursor: PageCursor::new(0, limit),
             include_points,
+            include_raw_text: false,
             instances: false,
         },
     )
@@ -631,6 +637,7 @@ pub fn query_layouts_paged_typed(
                 OwnedQueryEntity {
                     entity: project_entity(index, entity),
                     include_points: opts.include_points,
+                    include_raw_text: opts.include_raw_text,
                     viewport_ref: source::viewport_ref(scene, index),
                     layer_hidden,
                     layer_frozen,
@@ -751,6 +758,7 @@ pub fn query_layouts_paged(
             },
             cursor: PageCursor::new(offset, limit),
             include_points,
+            include_raw_text: false,
             instances,
         },
         |lay| bounds(lay).map_err(crate::CadError::from),
