@@ -81,6 +81,13 @@ fn svg_and_png_render_radial_and_multistop_gradients_with_transparency() {
     let svg = std::fs::read_to_string(&svg_path).expect("read svg");
     assert!(svg.contains("<linearGradient"), "expected linearGradient in svg:\n{svg}");
     assert!(svg.contains("<radialGradient"), "expected radialGradient in svg:\n{svg}");
+    let rad_block = svg.split("<radialGradient").nth(1).expect("radialGradient block");
+    let blue_pos = rad_block.find("#1428b4").expect("stop 1.0 blue center in radialGradient");
+    let yellow_pos = rad_block.find("#ffff00").expect("stop 0.0 yellow edge in radialGradient");
+    assert!(
+        blue_pos < yellow_pos,
+        "SPHERICAL must place color1 (#1428b4) at center before color0 (#ffff00) at edge:\n{rad_block}"
+    );
     assert!(svg.contains("#00ff00"), "expected middle green stop preserved in svg:\n{svg}");
     assert!(svg.contains("stop-opacity=\""), "expected stop-opacity for 50% transparency in svg:\n{svg}");
     assert!(svg.contains("url(#ir_grad_"), "expected path fill referencing gradient def:\n{svg}");

@@ -341,8 +341,9 @@ impl GradientFillMeta {
         };
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         if matches!(self.kind, GradientKind::Cylinder | GradientKind::Curved) && out.len() == 2 {
-            let mid = if self.shift.is_finite() && self.shift > 0.0 && self.shift < 1.0 {
-                self.shift as f32
+            // AutoCAD GFSHIFT (group code 461): 0.0 = centered (0.5), 1.0 = shifted left (~0.25).
+            let mid = if self.shift.is_finite() && (0.0..=1.0).contains(&self.shift) {
+                0.5 - 0.25 * (self.shift as f32)
             } else {
                 0.5
             };
@@ -350,7 +351,10 @@ impl GradientFillMeta {
             let c1 = out[1].1;
             out = vec![(0.0, c0), (mid, c1), (1.0, c0)];
         }
-        if self.inverted {
+        // Per Autodesk AcDbHatch: SPHERICAL/HEMISPHERICAL evaluate t = 1 - r,
+        // placing stop 1.0 (color1) at the center (r = 0) and stop 0.0 (color0) at the edge (r = 1).
+        // INV* flips direction back via XOR so INVSPHERICAL/INVHEMISPHERICAL place color0 at center.
+        if self.kind.is_radial() ^ self.inverted {
             out = out
                 .into_iter()
                 .rev()
