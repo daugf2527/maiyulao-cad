@@ -176,14 +176,20 @@ fn ray(l: Line, vertex: P, pick: Option<Point>) -> Result<(Vec2, bool), String> 
     Ok(if side > 0. { (u, true) } else { (-u, false) })
 }
 
+pub(super) struct CornerOpts<'a> {
+    pub(super) picks: Option<[Point; 2]>,
+    pub(super) radius: f64,
+    pub(super) bevel: Option<f64>,
+    pub(super) layer: Option<&'a str>,
+}
+
 pub(super) fn corner(
     doc: &mut CadDocument,
     batch: &mut Batch,
     ids: [Handle; 2],
-    picks: Option<[Point; 2]>,
-    radius: f64,
-    bevel: Option<f64>,
+    opts: CornerOpts<'_>,
 ) -> Result<Option<Handle>, String> {
+    let CornerOpts { picks, radius, bevel, layer } = opts;
     let sources = [target(doc, ids[0])?, target(doc, ids[1])?];
     let lines = [line(sources[0])?, line(sources[1])?];
     let vertex = crossing(lines[0], lines[1]).ok_or("no unique corner")?;
@@ -199,7 +205,16 @@ pub(super) fn corner(
     let mut connector = None;
     let mut ends = [vertex; 2];
     if radius > 0. {
-        if sources[0].common().layer != sources[1].common().layer
+        let target_layer = if let Some(name) = layer {
+            let l = doc
+                .layers
+                .get(name)
+                .ok_or_else(|| format!("unknown layer {name}"))?;
+            Some(l.name.clone())
+        } else {
+            None
+        };
+        if (target_layer.is_none() && sources[0].common().layer != sources[1].common().layer)
             || sources
                 .iter()
                 .any(|e| crate::geometry_core::extrusion_thickness(e) != 0.)
@@ -231,6 +246,10 @@ pub(super) fn corner(
             ))
         };
         *shape.common_mut() = sources[0].common().clone();
+        if let Some(name) = target_layer {
+            shape.common_mut().layer = name;
+            shape.common_mut().layer_handle = None;
+        }
         // A connector is not a copy of either line, so it does not take the data of one of them.
         shape.common_mut().extended_data = Default::default();
         connector = Some(shape);

@@ -100,6 +100,13 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
     }
     let height = d.dimension_height.unwrap_or_else(|| settings::infer_dimension_height(&d.entities));
     settings::set_dimension_height(&mut doc, height).map_err(|e| e.message().to_owned())?;
+    settings::apply_text_styles(
+        &mut doc,
+        d.font_file.as_deref(),
+        d.bigfont_file.as_deref(),
+        d.text_styles,
+    )
+    .map_err(|e| e.message().to_owned())?;
     super::dimensions::styles(&mut doc, d.dimension_styles)?;
     let mut batch = Batch::new();
     super::properties::linetypes(&mut doc, d.linetypes)?;
@@ -185,13 +192,6 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
             .map_err(|e| format!("entities[{i}]: {e}"))?;
     }
     batch.run(&mut doc, d.operations, false)?;
-    settings::apply_text_styles(
-        &mut doc,
-        d.font_file.as_deref(),
-        d.bigfont_file.as_deref(),
-        d.text_styles,
-    )
-    .map_err(|e| e.message().to_owned())?;
     let extents = model_extents(&doc)?;
     settings::apply_model_view(&mut doc, extents, d.wipeout_frame);
     super::layouts::create(&mut doc, d.layouts)?;

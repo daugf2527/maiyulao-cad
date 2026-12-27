@@ -137,7 +137,7 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
     expected_dxf_loss = {
         "sample_AC1014.dwg": "entity_attributes(2:",
         "title_block-iso.dwg": "xdata_dangling_handle_zeroed",
-        "new-office-layout-with-xref.dwg": "objects(1)",
+        "new-office-layout-with-xref.dwg": "object_content(1:",
     }
     expected_dwg_loss = {
         "sample_AC1014.dwg": "entity_geometry(",

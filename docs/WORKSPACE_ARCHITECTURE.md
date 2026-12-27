@@ -21,7 +21,7 @@
 | `cad-standards` | `rust/crates/cad-standards` | 2,304 | `.dws`/`.dwt`/`.toml` CHECKSTANDARDS, `.dst` sheet sets, `.las` layer states |
 | `cad-render-assets` *(Step 2)* | `rust/crates/cad-render-assets` | 644 | Pure-Rust `.ctb`/`.stb` plot style table adapter + zero-copy `LazyFont` rasterizer (`ttf-parser` + `yoke` + `flate2` + `adler2` isolated here) |
 | `cad-json-projection` | `rust/crates/cad-json-projection` | 827 | `--fields` allowlist and `--budget-tokens` pruning of serialized responses (`serde` + `serde_json` only) |
-| `geo` (`geo-compat` / `geo-compat-033`) | `rust/crates/geo-compat{,-033}` | 6 | Patch facades aligning `geo-polygonize-core 1.3` (`0.32`) and `curvo 0.3.3` (`0.33`) with `geo 0.34.0` (single `i_overlay 9.4` stack) |
+| `geo` (`geo-compat`) | `rust/crates/geo-compat` | 6 | Patch facade aligning `geo-polygonize-core 1.3` (`0.32`) with `geo 0.34.0` (single `i_overlay 9.5` stack; `curvo 0.5.2` uses `geo 0.34` natively) |
 | **`maiyulao-cad`** *(monolith)* | `rust/cadpeek_rs` | **129,553** | Remaining `rich_ir`, `pdf_ingest`, inspection/tables, rendering/PDF/tiles, domains, drawing edit/writeback, CLI/MCP/PyO3 |
 
 The ten sibling crates now account for **93.4k LOC (41.9%)**, reducing `maiyulao-cad` from 183.3k LOC to **129.6k LOC** while isolating `i_overlay`, `geo-polygonize-core`, `robust`, `petgraph` (removed from `maiyulao-cad` `[dependencies]`) and demoting `curvo`/`nalgebra` to `[dev-dependencies]`.

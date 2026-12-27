@@ -14,7 +14,7 @@ use geo::line_intersection::{line_intersection, LineIntersection};
 use geo::{kernels::RobustKernel, Kernel, Orientation};
 use kurbo::{Arc, Line, ParamCurve, Point as P, Vec2};
 pub(crate) use offset::sanitize_bulge_polyline;
-pub(in crate::drawing) use offset::{offset_polyline, translated};
+pub(in crate::drawing) use offset::{offset_polyline, offset_polyline_sharp, translated};
 use std::f64::consts::TAU;
 
 pub(super) fn xy(p: Vector3) -> P {

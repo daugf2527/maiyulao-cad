@@ -51,9 +51,11 @@ pub use mat2d::{
 pub use mtext::{
     cad_char_em_advance, clamp_cad_width_factor, decode_mif_and_unicode_escapes,
     estimate_cad_text_width, estimate_cad_text_width_with_metrics, format_stacking_text,
-    map_unicode_subscript, map_unicode_superscript, parse_mtext_keeping_carets,
+    is_cjk_break_char, map_unicode_subscript, map_unicode_superscript,
+    mtext_lines_preserving_blanks, mtext_total_height, parse_mtext_keeping_carets,
     parse_mtext_spans_with_decoder, plain_mtext,
-    preprocess_mtext_for_acadrust, preprocess_mtext_syntax, strip_mtext_codes, MTextStackMappers,
+    preprocess_mtext_for_acadrust, preprocess_mtext_syntax, strip_mtext_codes, wrap_line_count,
+    MTextStackMappers,
 };
 pub use scale_context::{CadUnits, PhysicalMm, ScaleContext};
 pub use sort_order::{canonical_traversal, SortOrderIndex};

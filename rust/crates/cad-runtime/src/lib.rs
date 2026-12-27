@@ -20,4 +20,4 @@ pub mod memory_budget;
 pub mod presentation;
 pub mod rule_pack_ctx;
 
-pub use error_classify::{CadError, CadErrorCode};
+pub use error_classify::{BlockedObject, CadError, CadErrorCode};

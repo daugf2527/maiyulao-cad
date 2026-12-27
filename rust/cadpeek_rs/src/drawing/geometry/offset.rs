@@ -1,9 +1,12 @@
 //! Offsets keep circular spans native, including major-arc polyline segments.
 use super::{Span, EPS};
 use cad_kernel::curves::biarc::arc_sweep_to_bulge;
-use cavalier_contours::polyline::{PlineOffsetOptions, PlineSource, PlineSourceMut, Polyline};
-use kurbo::{Line, Vec2};
-use std::f64::consts::PI;
+use crate::CadError;
+use cavalier_contours::polyline::{
+    PlineOffsetOptions, PlineSelfIntersectOptions, PlineSource, PlineSourceMut, Polyline,
+};
+use kurbo::{Line, Point as P, Vec2};
+use std::f64::consts::{PI, TAU};
 
 pub(in crate::drawing) fn translated(l: Line, v: Vec2) -> Line {
     Line::new(l.p0 + v, l.p1 + v)
@@ -174,6 +177,186 @@ pub(in crate::drawing) fn offset_polyline(
         }
     }
 
+    Ok(out)
+}
+
+fn shift_span(span: Span, delta: f64, eps: f64) -> Result<Span, CadError> {
+    let Some(arc) = span.arc else {
+        let dir = span.chord.p1 - span.chord.p0;
+        let len = dir.hypot();
+        if !len.is_finite() || len <= eps {
+            return Err(CadError::invalid_args("degenerate polyline segment"));
+        }
+        let v = (dir / len).turn_90() * delta;
+        let chord = translated(span.chord, v);
+        return Ok(Span { chord, arc: None });
+    };
+    let next_r = arc.radii.x - delta * arc.sweep_angle.signum();
+    if !next_r.is_finite() || next_r <= eps * 16.0 {
+        return Err(CadError::invalid_args("offset collapsed an arc segment"));
+    }
+    let shifted = kurbo::Arc::new(arc.center, (next_r, next_r), arc.start_angle, arc.sweep_angle, 0.0);
+    let a = arc.center + Vec2::from_angle(arc.start_angle) * next_r;
+    let b = arc.center + Vec2::from_angle(arc.start_angle + arc.sweep_angle) * next_r;
+    Ok(Span {
+        chord: Line::new(a, b),
+        arc: Some(shifted),
+    })
+}
+
+fn sharp_corner(prev: Span, curr: Span, orig_corner: P, eps: f64) -> Result<P, CadError> {
+    let p_end = prev.at(1.0);
+    let c_start = curr.at(0.0);
+    if p_end.distance(c_start) <= eps {
+        return Ok(p_end);
+    }
+    let mut pts = prev
+        .support_intersections(curr, true)
+        .map_err(CadError::invalid_args)?;
+    pts.retain(|p| p.is_finite());
+    if pts.is_empty() {
+        return Err(CadError::invalid_args(
+            "offset segments do not intersect at a sharp corner",
+        ));
+    }
+    pts.sort_by(|a, b| a.distance(orig_corner).total_cmp(&b.distance(orig_corner)));
+    let chosen = pts[0];
+    let d0 = chosen.distance(orig_corner);
+    if pts.iter().skip(1).any(|b| {
+        b.distance(chosen) > eps && (b.distance(orig_corner) - d0).abs() <= eps * d0.max(1.0)
+    }) {
+        return Err(CadError::invalid_args(
+            "AMBIGUOUS_SNAP: offset corner has equidistant intersections",
+        ));
+    }
+    Ok(chosen)
+}
+
+fn retrim_span(orig: Span, shifted: Span, start: P, end: P, eps: f64) -> Result<Span, CadError> {
+    let Some(arc) = shifted.arc else {
+        let orig_dir = orig.chord.p1 - orig.chord.p0;
+        let new_dir = end - start;
+        if new_dir.hypot() <= eps || new_dir.dot(orig_dir) <= 0.0 {
+            return Err(CadError::invalid_args(
+                "offset collapsed or inverted a polyline segment",
+            ));
+        }
+        return Ok(Span {
+            chord: Line::new(start, end),
+            arc: None,
+        });
+    };
+    let sign = arc.sweep_angle.signum();
+    let start_angle = (start - arc.center).angle();
+    let raw_sweep = ((end - arc.center).angle() - start_angle) * sign;
+    let sweep = raw_sweep.rem_euclid(TAU) * sign;
+    if !sweep.is_finite() || sweep.abs() <= eps || sweep.abs() >= TAU - eps {
+        return Err(CadError::invalid_args(
+            "offset collapsed or wrapped an arc segment",
+        ));
+    }
+    Ok(Span {
+        chord: Line::new(start, end),
+        arc: Some(kurbo::Arc::new(
+            arc.center,
+            arc.radii,
+            start_angle,
+            sweep,
+            0.0,
+        )),
+    })
+}
+
+/// Exact per-span sharp-corner (`OFFSETGAPTYPE=0`) offset for open or closed
+/// `LWPOLYLINE` paths, preserving source circular arcs without rounding corners.
+pub(in crate::drawing) fn offset_polyline_sharp(
+    spans: &[Span],
+    closed: bool,
+    delta: f64,
+) -> Result<Polyline, CadError> {
+    if spans.is_empty() {
+        return Err(CadError::invalid_args("empty polyline path"));
+    }
+    if spans.len() == 1 {
+        return offset_polyline(spans, closed, delta).map_err(CadError::invalid_args);
+    }
+    let d = delta.abs();
+    let mut scale = d;
+    let mut input = Polyline::new();
+    input.set_is_closed(closed);
+    for s in spans {
+        scale = scale.max(s.length());
+        for (q, bulge) in s.bulge_vertices() {
+            input.add(q.x, q.y, bulge);
+        }
+    }
+    if !closed {
+        input.add(spans[spans.len() - 1].chord.p1.x, spans[spans.len() - 1].chord.p1.y, 0.0);
+    }
+    let eps = EPS * scale;
+    if d <= eps * 16.0 {
+        return Err(CadError::invalid_args("offset below coordinate resolution"));
+    }
+    let shifted: Vec<Span> = spans
+        .iter()
+        .map(|&s| shift_span(s, delta, eps))
+        .collect::<Result<_, _>>()?;
+    let n = shifted.len();
+    let mut starts = vec![P::ZERO; n];
+    let mut ends = vec![P::ZERO; n];
+    if closed {
+        for i in 0..n {
+            let prev = (i + n - 1) % n;
+            let c = sharp_corner(shifted[prev], shifted[i], spans[i].at(0.0), eps)?;
+            ends[prev] = c;
+            starts[i] = c;
+        }
+    } else {
+        starts[0] = shifted[0].at(0.0);
+        ends[n - 1] = shifted[n - 1].at(1.0);
+        for i in 1..n {
+            let c = sharp_corner(shifted[i - 1], shifted[i], spans[i].at(0.0), eps)?;
+            ends[i - 1] = c;
+            starts[i] = c;
+        }
+    }
+    let mut out = Polyline::new();
+    out.set_is_closed(closed);
+    let mut last_end = P::ZERO;
+    for i in 0..n {
+        let s = retrim_span(spans[i], shifted[i], starts[i], ends[i], eps)?;
+        last_end = s.chord.p1;
+        for (q, bulge) in s.bulge_vertices() {
+            out.add(q.x, q.y, bulge);
+        }
+    }
+    if !closed {
+        out.add(last_end.x, last_end.y, 0.0);
+    }
+    let out = sanitize_bulge_polyline(&out, eps);
+    if out.vertex_count() < if closed { 3 } else { 2 }
+        || out.scan_for_self_intersect_opt(&PlineSelfIntersectOptions {
+            pos_equal_eps: eps,
+            ..Default::default()
+        })
+    {
+        return Err(CadError::invalid_args(
+            "sharp offset collapsed or self-intersected",
+        ));
+    }
+    if closed {
+        let input_area = input.area();
+        let out_area = out.area();
+        if input_area.abs() > eps * eps
+            && (!out_area.is_finite()
+                || out_area.abs() <= eps * eps
+                || out_area.signum() != input_area.signum())
+        {
+            return Err(CadError::invalid_args(
+                "offset collapsed or inverted loop orientation",
+            ));
+        }
+    }
     Ok(out)
 }
 

@@ -196,6 +196,8 @@ declare namespace cad {
   }
 
   type DwgFormatVersion = "AC1021" | "AC1024" | "AC1027" | "AC1032" | "2007" | "2010" | "2013" | "2018" | "R2007" | "R2010" | "R2013" | "R2018";
+  type EntityColor = number | "ByLayer" | "ByBlock";
+  interface CommonOpts { layer?: string; color?: EntityColor; linetype?: string; lineweight?: number | string; id?: string; }
 
   class Drawing {
     constructor(opts?: { units?: string; version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
@@ -204,51 +206,51 @@ declare namespace cad {
     dimStyle(name: string, opts: { text_height: number; arrow_size?: number; arrow_type?: string; extension_offset?: number; extension_length?: number; text_gap?: number; decimals?: number }): this;
     textStyle(name: string, opts?: { font_file?: string; bigfont_file?: string; big_font_file?: string; width_factor?: number }): this;
     layout(name: string, paperMm: Pt, viewports: Array<{ locked?: boolean; center: Pt; size: Pt; view_center: Pt; view_height?: number; scale?: number }>, opts?: { plot_lineweights?: boolean; plot_scale?: string; plot_style?: string; plot_offset_mm?: Pt }): this;
-    line(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): this;
-    circle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): this;
-    arc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
-    ellipse(center: PtLike, rxOrMajor: number | Pt, ryOrRatio: number, opts?: { rotationDeg?: number; rotation_deg?: number; startAngleDeg?: number; endAngleDeg?: number; start_angle_deg?: number; end_angle_deg?: number; startParamRad?: number; endParamRad?: number; start_parameter?: number; end_parameter?: number; layer?: string; color?: number; linetype?: string }): this;
-    spline(points: PtLike[], opts?: { mode?: "fit" | "control"; degree?: number; knots?: number[]; weights?: number[]; startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
-    splineFit(fitPoints: PtLike[], opts?: { startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; layer?: string; color?: number; linetype?: string }): this;
-    splineControl(controlPoints: PtLike[], opts?: { degree?: number; knots?: number[]; weights?: number[]; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
-    hatch(boundary: Pt[] | Path | EntityRef | { refs: Array<EntityRef | string>; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string> } | { points: Pt[]; bulges?: number[]; holes?: Pt[][]; hole_bulges?: number[][] } | { edges: object[]; hole_edges?: object[][] } | BooleanPolygon | BooleanPolygonsResult | OffsetPolygonResult, opts?: { associative?: boolean; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string>; holes?: Pt[][]; bulges?: number[]; hole_bulges?: number[][]; holeBulges?: number[][]; hole_edges?: object[][]; holeEdges?: object[][]; pattern?: string; scale?: number; pattern_scale?: number; angleDeg?: number; pattern_angle?: number; origin?: Pt; style?: "normal" | "outer" | "ignore"; double?: boolean; customLines?: object[]; pattern_lines?: object[]; gradient?: { name: string; angle_deg?: number; shift?: number; colors: Array<{ pos: number; aci: number } | { pos: number; rgb: [number, number, number] }> }; layer?: string; color?: number }): this;
-    stroke(path: Path, opts?: { layer?: string; color?: number; linetype?: string; lineweight?: number | string }): this;
-    rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
-    centeredRect(cx: number, cy: number, w: number, h: number, opts?: Opts): this;
-    offsetRect(x: number, y: number, w: number, h: number, delta: number, opts?: Opts): this;
-    polyline(points: PtLike[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number; linetype?: string; lineweight?: number | string }): this;
+    line(x1: number | PtLike, y1: number | PtLike, x2?: number | CommonOpts, y2?: number, opts?: CommonOpts): this;
+    circle(cx: number | PtLike, cy: number, r?: number | CommonOpts, opts?: CommonOpts): this;
+    arc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | CommonOpts, opts?: CommonOpts): this;
+    ellipse(center: PtLike, rxOrMajor: number | Pt, ryOrRatio: number, opts?: CommonOpts & { rotationDeg?: number; rotation_deg?: number; startAngleDeg?: number; endAngleDeg?: number; start_angle_deg?: number; end_angle_deg?: number; startParamRad?: number; endParamRad?: number; start_parameter?: number; end_parameter?: number }): this;
+    spline(points: PtLike[], opts?: CommonOpts & { mode?: "fit" | "control"; degree?: number; knots?: number[]; weights?: number[]; startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; periodic?: boolean }): this;
+    splineFit(fitPoints: PtLike[], opts?: CommonOpts & { startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean }): this;
+    splineControl(controlPoints: PtLike[], opts?: CommonOpts & { degree?: number; knots?: number[]; weights?: number[]; closed?: boolean; periodic?: boolean }): this;
+    hatch(boundary: Pt[] | Path | EntityRef | { refs: Array<EntityRef | string>; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string> } | { points: Pt[]; bulges?: number[]; holes?: Pt[][]; hole_bulges?: number[][] } | { edges: object[]; hole_edges?: object[][] } | BooleanPolygon | BooleanPolygonsResult | OffsetPolygonResult, opts?: CommonOpts & { associative?: boolean; holeRefs?: Array<EntityRef | string>; hole_refs?: Array<EntityRef | string>; holes?: Pt[][]; bulges?: number[]; hole_bulges?: number[][]; holeBulges?: number[][]; hole_edges?: object[][]; holeEdges?: object[][]; pattern?: string; scale?: number; pattern_scale?: number; angleDeg?: number; pattern_angle?: number; origin?: Pt; style?: "normal" | "outer" | "ignore"; double?: boolean; customLines?: object[]; pattern_lines?: object[]; gradient?: { name: string; angle_deg?: number; shift?: number; colors: Array<{ pos: number; aci: number } | { pos: number; rgb: [number, number, number] }> } }): this;
+    stroke(path: Path, opts?: CommonOpts): this;
+    rect(x: number, y: number, w: number, h: number, opts?: CommonOpts): this;
+    centeredRect(cx: number, cy: number, w: number, h: number, opts?: CommonOpts): this;
+    offsetRect(x: number, y: number, w: number, h: number, delta: number, opts?: CommonOpts): this;
+    polyline(points: PtLike[], opts?: CommonOpts & { closed?: boolean; bulges?: number[] }): this;
     offsetPolyline(points: Pt[], delta: number, opts?: OffsetPolygonOpts): this;
     /** Native i_overlay 9.4 polygon offset (or cavalier_contours when closed=false); draws contours unless opts.draw === false. */
     offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
     /** Native i_overlay 9.4 polygon Boolean op; draws resulting rings when opts.draw === true or opts.layer is provided. */
-    booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput, opts?: { draw?: boolean; layer?: string; color?: number }): BooleanPolygonsResult;
+    booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput, opts?: CommonOpts & { draw?: boolean }): BooleanPolygonsResult;
     /** Two-stage pure-Rust 2D non-overlapping label layout (interior rstar+SA or boundary Bekos+PAVA) with optional auto-drawing. */
     autoLayoutLabels(labels: LabelLayoutInput[], opts?: LabelLayoutOpts): LabelLayoutResult;
-    point(x: number | PtLike, y?: number | Opts, opts?: Opts): this;
-    wipeout(points: PtLike[], opts?: { show_frame?: boolean; layer?: string; color?: number }): this;
-    attdef(tag: string, x: number | PtLike, y?: number | Opts, opts?: { height?: number; default?: string; prompt?: string; rotation_deg?: number; invisible?: boolean; style?: string; layer?: string }): this;
-    text(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; rotation_deg?: number; layer?: string; justify?: string; style?: string }): this;
-    mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; rotation_deg?: number; layer?: string; style?: string }): this;
-    leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
-    multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
-    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; layer?: string; color?: number }): this;
-    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: Opts | number, y2?: number, opts?: { offset?: number; layer?: string; text?: string; text_override?: string; axis?: "x" | "y"; style?: string; dim_line_point?: PtLike }): this;
-    alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
-    radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
-    diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
-    angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: { offset?: number; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    point(x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts): this;
+    wipeout(points: PtLike[], opts?: CommonOpts & { show_frame?: boolean }): this;
+    attdef(tag: string, x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts & { height?: number; default?: string; prompt?: string; rotation_deg?: number; rotation?: number; invisible?: boolean; style?: string }): this;
+    text(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string }), opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string }): this;
+    mtext(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }), opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }): this;
+    leader(points: PtLike[], opts?: CommonOpts & { style?: string; arrow?: boolean }): this;
+    multileader(points: PtLike[], at: PtLike, value: string, opts?: CommonOpts & { height?: number; arrow_size?: number }): this;
+    table(at: PtLike, cells: string[][], opts: CommonOpts & { row_height: number; column_width?: number; column_widths?: number[] }): this;
+    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
+    alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
+    diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
+    angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; style?: string }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
-    insert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string> }): this;
+    insert(blockName: string, x: number | PtLike, y?: number | (CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }), opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): this;
     add(specEntity: object): EntityRef;
-    addLine(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): EntityRef;
-    addCircle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): EntityRef;
-    addArc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): EntityRef;
-    addPolyline(points: PtLike[], opts?: Opts): EntityRef;
-    addRect(x: number, y: number, w: number, h: number, opts?: Opts): EntityRef;
-    addPoint(x: number | PtLike, y?: number | Opts, opts?: Opts): EntityRef;
-    addText(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
-    addMtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
-    addInsert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: Opts): EntityRef;
+    addLine(x1: number | PtLike, y1: number | PtLike, x2?: number | CommonOpts, y2?: number, opts?: CommonOpts): EntityRef;
+    addCircle(cx: number | PtLike, cy: number, r?: number | CommonOpts, opts?: CommonOpts): EntityRef;
+    addArc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | CommonOpts, opts?: CommonOpts): EntityRef;
+    addPolyline(points: PtLike[], opts?: CommonOpts & { closed?: boolean; bulges?: number[] }): EntityRef;
+    addRect(x: number, y: number, w: number, h: number, opts?: CommonOpts): EntityRef;
+    addPoint(x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts): EntityRef;
+    addText(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string }): EntityRef;
+    addMtext(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }): EntityRef;
+    addInsert(blockName: string, x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): EntityRef;
     fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; id?: string }): this;
     chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; id?: string }): this;
     offset(target: TargetRef, distance: number, side: string, opts?: { id?: string }): this;
@@ -503,6 +505,7 @@ declare namespace cad {
    * pages[page - 1].model_mm_per_paper_mm as scale when present. This restores lengths in mm,
    * subject to PDF precision. It cannot recover the original origin, shared block definitions or constraints.
    * useSourceIdentity trusts V1 marks from a known layered export in both modes.
+   * mode defaults to "visual" (CLI `render in.pdf -o out.dwg` defaults to mode "recover" with useSourceIdentity: true).
    * In recover mode the placement table groups visible Model members into nested INSERTs.
    * recover_report.source_inserts_recovered and source_inserts_skipped count top-level instances.
    * source_blocks_recovered includes nested definitions. Old exports use geometric recovery.

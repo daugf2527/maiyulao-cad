@@ -1235,16 +1235,18 @@ pub fn extract_proxy_fallback_with_ctx(
     // 2. Fallback to structured ExtendedEntityData fields or raw DXF group codes.
     match e {
         EntityType::Extended(ext) => match &ext.data {
-            ExtendedEntityData::Arch(arch) => {
-                if polylines.is_empty() {
-                    for prof in &arch.profiles {
-                        let pts: Vec<(f64, f64)> = prof
-                            .iter()
-                            .filter(|v| v.x.is_finite() && v.y.is_finite())
-                            .map(|v| (v.x, v.y))
-                            .collect();
-                        if pts.len() >= 2 {
-                            polylines.push(pts);
+            other if other.toolset_record().is_some() => {
+                if let Some((_, arch)) = other.toolset_record() {
+                    if polylines.is_empty() {
+                        for prof in &arch.profiles {
+                            let pts: Vec<(f64, f64)> = prof
+                                .iter()
+                                .filter(|v| v.x.is_finite() && v.y.is_finite())
+                                .map(|v| (v.x, v.y))
+                                .collect();
+                            if pts.len() >= 2 {
+                                polylines.push(pts);
+                            }
                         }
                     }
                 }

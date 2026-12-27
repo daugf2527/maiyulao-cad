@@ -10,7 +10,7 @@ static PROGRAM: OnceLock<std::result::Result<Program, String>> = OnceLock::new()
 static HASH: OnceLock<String> = OnceLock::new();
 
 pub(super) fn hash() -> String {
-    HASH.get_or_init(|| format!("{:x}", Sha256::digest(SOURCE.as_bytes())))
+    HASH.get_or_init(|| super::hex_lower(&Sha256::digest(SOURCE.as_bytes())))
         .clone()
 }
 

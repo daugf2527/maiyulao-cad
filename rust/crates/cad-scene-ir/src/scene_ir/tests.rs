@@ -3026,6 +3026,21 @@ fn wave5_ir_line_style_inheritance_raw_text_ole_and_doc_meta() {
         e_mt_fmt.raw_text.as_deref(),
         Some(r"{\fArial;50\S+0.02^-0.01;}")
     );
+    assert!(serde_json::to_value(e_mt_fmt).unwrap().get("raw_text").is_none());
+    let opt_in = serde_json::to_value(QueryEntity {
+        entity: e_mt_fmt,
+        include_points: false,
+        include_raw_text: true,
+        viewport_ref: None,
+        layer_hidden: false,
+        layer_frozen: false,
+        own: None,
+    })
+    .unwrap();
+    assert_eq!(
+        opt_in.get("raw_text").and_then(serde_json::Value::as_str),
+        Some(r"{\fArial;50\S+0.02^-0.01;}")
+    );
 
     let e_tol = scene
         .entities

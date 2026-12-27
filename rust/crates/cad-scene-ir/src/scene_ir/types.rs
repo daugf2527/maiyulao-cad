@@ -284,6 +284,7 @@ impl SceneEntity {
 pub struct QueryEntity<'a> {
     pub entity: &'a SceneEntity,
     pub(super) include_points: bool,
+    pub(super) include_raw_text: bool,
     pub(super) viewport_ref: Option<(usize, u128)>,
     pub(super) layer_hidden: bool,
     pub(super) layer_frozen: bool,
@@ -295,6 +296,7 @@ impl Serialize for SceneEntity {
         QueryEntity {
             entity: self,
             include_points: true,
+            include_raw_text: false,
             viewport_ref: None,
             layer_hidden: false,
             layer_frozen: false,
@@ -333,6 +335,8 @@ impl Serialize for QueryEntity<'_> {
             contributors: Option<&'a [TextContributor]>,
             bbox: [f64; 4],
             text: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            raw_text: Option<&'a str>,
             points: &'a [[f64; 2]],
             #[serde(skip_serializing_if = "Option::is_none")]
             hatch_paths: Option<&'a HatchPaths>,
@@ -357,7 +361,15 @@ impl Serialize for QueryEntity<'_> {
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             layer_frozen: bool,
         }
-        let Self { entity: e, include_points, viewport_ref, layer_hidden, layer_frozen, own } = *self;
+        let Self {
+            entity: e,
+            include_points,
+            include_raw_text,
+            viewport_ref,
+            layer_hidden,
+            layer_frozen,
+            own,
+        } = *self;
         Fields {
             source_document_id: e.source_document_id,
             pdf_origin: e.pdf_origin.as_deref(),
@@ -376,6 +388,7 @@ impl Serialize for QueryEntity<'_> {
             contributors: e.contributors.as_ref().map(|v| v.as_slice()),
             bbox: e.bbox,
             text: e.text.as_deref(),
+            raw_text: include_raw_text.then_some(e.raw_text.as_deref()).flatten(),
             points: if include_points { &e.points } else { &[] },
             hatch_paths: if include_points { e.hatch_paths.as_deref() } else { None },
             hatch: if include_points { e.hatch.as_deref() } else { None },

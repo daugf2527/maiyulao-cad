@@ -278,13 +278,91 @@ pub struct HatchTilingLine {
     pub origin_world: [f64; 2],
 }
 
-/// Analytical 2-stop linear gradient metadata for CAD Gradient HATCH entities (consumed by
-/// `krilla::paint::LinearGradient` in `pdf_export.rs` to emit native PDF `/ShadingType 2`).
-#[derive(Debug, Clone, Copy)]
+/// CAD HATCH gradient geometry family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientKind {
+    Linear,
+    Cylinder,
+    Spherical,
+    Hemispherical,
+    Curved,
+}
+
+impl GradientKind {
+    pub fn from_cad_name(name: &str) -> (Self, bool) {
+        let upper = name.trim().to_ascii_uppercase();
+        let (inverted, base) = match upper.strip_prefix("INV") {
+            Some(rest) => (true, rest),
+            None => (false, upper.as_str()),
+        };
+        let kind = match base {
+            "CYLINDER" => Self::Cylinder,
+            "SPHERICAL" => Self::Spherical,
+            "HEMISPHERICAL" => Self::Hemispherical,
+            "CURVED" => Self::Curved,
+            _ => Self::Linear,
+        };
+        (kind, inverted)
+    }
+
+    pub fn is_radial(self) -> bool {
+        matches!(self, Self::Spherical | Self::Hemispherical)
+    }
+}
+
+/// Analytical gradient metadata for CAD Gradient HATCH entities (consumed by
+/// `tiny-skia`, `vello`, `krilla`, and SVG export). Carries full stop lists so
+/// legacy 3+/4-stop files still preview accurately while creation enforces 2 stops.
+#[derive(Debug, Clone)]
 pub struct GradientFillMeta {
+    pub kind: GradientKind,
+    pub inverted: bool,
     pub color0: ResolvedColor,
     pub color1: ResolvedColor,
     pub angle_rad: f64,
+    pub shift: f64,
+    pub stops: Vec<(f32, ResolvedColor)>,
+}
+
+impl GradientFillMeta {
+    /// Returns sorted, clamped `[0.0, 1.0]` gradient stops with `>= 2` entries,
+    /// applying `inverted` reversal and symmetric expansion for `Cylinder`/`Curved`.
+    pub fn effective_stops(&self) -> Vec<(f32, ResolvedColor)> {
+        let mut out: Vec<(f32, ResolvedColor)> = if self.stops.len() >= 2 {
+            self.stops
+                .iter()
+                .map(|&(p, c)| {
+                    let pos = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+                    (pos, c)
+                })
+                .collect()
+        } else {
+            vec![(0.0, self.color0), (1.0, self.color1)]
+        };
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if matches!(self.kind, GradientKind::Cylinder | GradientKind::Curved) && out.len() == 2 {
+            // AutoCAD GFSHIFT (group code 461): 0.0 = centered (0.5), 1.0 = shifted left (~0.25).
+            let mid = if self.shift.is_finite() && (0.0..=1.0).contains(&self.shift) {
+                0.5 - 0.25 * (self.shift as f32)
+            } else {
+                0.5
+            };
+            let c0 = out[0].1;
+            let c1 = out[1].1;
+            out = vec![(0.0, c0), (mid, c1), (1.0, c0)];
+        }
+        // Per Autodesk AcDbHatch: SPHERICAL/HEMISPHERICAL evaluate t = 1 - r,
+        // placing stop 1.0 (color1) at the center (r = 0) and stop 0.0 (color0) at the edge (r = 1).
+        // INV* flips direction back via XOR so INVSPHERICAL/INVHEMISPHERICAL place color0 at center.
+        if self.kind.is_radial() ^ self.inverted {
+            out = out
+                .into_iter()
+                .rev()
+                .map(|(p, c)| ((1.0 - p).clamp(0.0, 1.0), c))
+                .collect();
+        }
+        out
+    }
 }
 
 /// Boxed payload for [`RichPrimitive::StrokeSegments`] to keep the enum inline size compact.

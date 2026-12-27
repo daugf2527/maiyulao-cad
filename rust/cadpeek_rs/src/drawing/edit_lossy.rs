@@ -1184,7 +1184,9 @@ fn apply_batch_with_fallback(
 ) -> Result<(usize, Vec<String>), CadError> {
     let (dwg, allow_lossy, ent_cap, geom_budget) = opts;
     if !allow_lossy || has_explicit_reject_policy(&ops) {
-        let n = apply_batch_with_trace(original, working, batch, ops, dwg)?;
+        let probe_ops = ops.clone();
+        let n = apply_batch_with_trace(original, working, batch, ops, dwg)
+            .map_err(|e| super::blocked::attach_if_any(original, &probe_ops, e))?;
         return Ok((n, Vec::new()));
     }
     let base_working = working.clone();
@@ -1207,11 +1209,13 @@ fn apply_batch_with_fallback(
     let mut w_clean = base_working;
     let detached = detach_associations_for_targets(&mut w_clean, &targets);
     if detached.count == 0 {
-        return Err(first_err);
+        return Err(super::blocked::attach_if_any(original, &ops, first_err));
     }
     let detached_base = w_clean.clone();
     let mut b_clean = Batch::with_limits(ent_cap, geom_budget);
-    let n = apply_batch_with_trace(&detached_base, &mut w_clean, &mut b_clean, ops, dwg)?;
+    let probe_ops = ops.clone();
+    let n = apply_batch_with_trace(&detached_base, &mut w_clean, &mut b_clean, ops, dwg)
+        .map_err(|e| super::blocked::attach_if_any(&detached_base, &probe_ops, e))?;
     b_clean.modified.extend(detached.modified);
     b_clean.detached_hatches.extend(detached.detached_hatches);
     b_clean.detach.objects.extend(detached.detached_objects);
