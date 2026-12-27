@@ -772,10 +772,24 @@ class Drawing {
     if (Array.isArray(rxOrMajor)) {
       majorAxis = __checkPt(rxOrMajor, "ellipse.major_axis");
       ratio = __checkPos(ryOrRatio, "ellipse.ratio");
+      if (ratio > 1) {
+        throw new CoachError(
+          "COACH_INVALID_ELLIPSE_RATIO",
+          "ellipse ratio must be in (0, 1] per DXF group code 40 (got " + ratio + "). Fix: pass ratio in (0, 1] with a major-axis vector e.g. d.ellipse([0, 0], [260, 0], 0.65), or pass numeric semi-axes e.g. d.ellipse([0, 0], 260, 169)",
+          { actual: ratio, how_to_fix: "Pass ratio in (0, 1] e.g. d.ellipse([0, 0], [rx, 0], 0.65)." }
+        );
+      }
       o = opts || {};
     } else {
-      let rx = __checkPos(rxOrMajor, "ellipse.rx");
-      let ry = __checkPos(ryOrRatio, "ellipse.ry");
+      let rx = __checkPos(rxOrMajor, "ellipse.rx (semi-axis radius)");
+      if (!__isFiniteNum(ryOrRatio) || ryOrRatio <= 0) {
+        throw new CoachError(
+          "COACH_INVALID_NUMBER",
+          "ellipse.ry must be a positive semi-axis radius in drawing units (NOT a ratio); for a ratio in (0, 1], pass a major-axis vector e.g. d.ellipse([0, 0], [260, 0], 0.65)",
+          { actual: ryOrRatio, how_to_fix: "Pass numeric semi-axes d.ellipse(center, rx, ry) or vector+ratio d.ellipse(center, [rx, 0], ratio)." }
+        );
+      }
+      let ry = ryOrRatio;
       o = opts || {};
       let rotDeg = __isFiniteNum(o.rotationDeg) ? o.rotationDeg : __isFiniteNum(o.rotation_deg) ? o.rotation_deg : 0;
       if (ry > rx) {

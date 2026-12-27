@@ -186,6 +186,7 @@ declare namespace cad {
     /** source accepts a lineage ID or source_ref to measure one entity. */
     /** With rooms:true returns room candidates, evidence and schedule comparisons. See cad.measure. */
     measure(opts?: Opts): Result;
+    /** Health findings live under `health.finding_count` / `health.findings` and `dim_anomalies_total` (not top-level `finding_count`). */
     audit(opts?: Opts): Result;
     /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
     render(out: string, opts?: Opts): Result;
@@ -201,13 +202,17 @@ declare namespace cad {
     constructor(opts?: { units?: string; version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
     layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
     linetype(name: string, pattern: number[], opts?: { description?: string }): this;
+    /** Default `decimals` is `3`; pass `decimals: 0` for integer annotations. Supports `based_on` inheritance when enabled. */
     dimStyle(name: string, opts: { text_height: number; arrow_size?: number; arrow_type?: string; extension_offset?: number; extension_length?: number; text_gap?: number; decimals?: number }): this;
     textStyle(name: string, opts?: { font_file?: string; bigfont_file?: string; big_font_file?: string; width_factor?: number }): this;
     layout(name: string, paperMm: Pt, viewports: Array<{ locked?: boolean; center: Pt; size: Pt; view_center: Pt; view_height?: number; scale?: number }>, opts?: { plot_lineweights?: boolean; plot_scale?: string; plot_style?: string; plot_offset_mm?: Pt }): this;
     line(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): this;
     arc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
-    ellipse(center: PtLike, rxOrMajor: number | Pt, ryOrRatio: number, opts?: { rotationDeg?: number; rotation_deg?: number; startAngleDeg?: number; endAngleDeg?: number; start_angle_deg?: number; end_angle_deg?: number; startParamRad?: number; endParamRad?: number; start_parameter?: number; end_parameter?: number; layer?: string; color?: number; linetype?: string }): this;
+    /** Numeric overload: `rx` and `ry` are both semi-axis radii in drawing units (NOT a ratio). For `color`, use ACI `1..255`, `"ByLayer"`, `"ByBlock"`, or `{ rgb: [r, g, b] }` (never bare `[r, g, b]`). */
+    ellipse(center: PtLike, rx: number, ry: number, opts?: { rotationDeg?: number; rotation_deg?: number; startAngleDeg?: number; endAngleDeg?: number; start_angle_deg?: number; end_angle_deg?: number; startParamRad?: number; endParamRad?: number; start_parameter?: number; end_parameter?: number; layer?: string; color?: number; linetype?: string }): this;
+    /** Vector overload: `majorAxis` is `[mx, my]` and `ratio` is minor/major in `(0, 1]` (e.g. `d.ellipse([0, 0], [260, 0], 0.65)`). */
+    ellipse(center: PtLike, majorAxis: Pt, ratio: number, opts?: { rotationDeg?: number; rotation_deg?: number; startAngleDeg?: number; endAngleDeg?: number; start_angle_deg?: number; end_angle_deg?: number; startParamRad?: number; endParamRad?: number; start_parameter?: number; end_parameter?: number; layer?: string; color?: number; linetype?: string }): this;
     spline(points: PtLike[], opts?: { mode?: "fit" | "control"; degree?: number; knots?: number[]; weights?: number[]; startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
     splineFit(fitPoints: PtLike[], opts?: { startTangent?: Pt; endTangent?: Pt; parameterization?: "chord" | "centripetal" | "sqrt" | "uniform"; closed?: boolean; layer?: string; color?: number; linetype?: string }): this;
     splineControl(controlPoints: PtLike[], opts?: { degree?: number; knots?: number[]; weights?: number[]; closed?: boolean; periodic?: boolean; layer?: string; color?: number; linetype?: string }): this;
@@ -262,6 +267,7 @@ declare namespace cad {
     axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
     raw(specEntity: object): this;
     toSpec(): object;
+    /** Never overwrites existing files: throws `HOST_ERROR: InvalidArgs: output already exists` if `outPath` exists. Delete your prior output or pick a new filename before redrawing. */
     save(outPath: string, opts?: { version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; include_entities?: boolean; include_changes?: boolean }): Result;
     close(): Result;
     dispose(): Result;
@@ -275,7 +281,10 @@ declare namespace cad {
     line(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): this;
     circle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): this;
     arc(cx: number | PtLike, cy: number, r: number, startDeg: number, endDeg?: number | Opts, opts?: Opts): this;
-    ellipse(center: PtLike, rxOrMajor: number | Pt, ryOrRatio: number, opts?: Opts): this;
+    /** Numeric overload: `rx` and `ry` are both semi-axis radii in drawing units (NOT a ratio). */
+    ellipse(center: PtLike, rx: number, ry: number, opts?: Opts): this;
+    /** Vector overload: `majorAxis` is `[mx, my]` and `ratio` is minor/major in `(0, 1]`. */
+    ellipse(center: PtLike, majorAxis: Pt, ratio: number, opts?: Opts): this;
     spline(points: PtLike[], opts?: Opts): this;
     splineFit(fitPoints: PtLike[], opts?: Opts): this;
     splineControl(controlPoints: PtLike[], opts?: Opts): this;
@@ -493,6 +502,7 @@ declare namespace cad {
    * A candidate may contain several scheduled rooms. Do not assign its area to each label. */
   function measure(path: string, opts?: Opts): Result;
   /** Pass a directory path to run multi-sheet index, title-block & callout reference consistency audit. */
+  /** Health findings live under `health.finding_count` / `health.findings` and `dim_anomalies_total` (not top-level `finding_count`). */
   function audit(fileOrProjectDir: string, opts?: Opts): Result;
   function diff(a: string, b: string, opts?: Opts): Result;
   /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a lineage ID or source_ref) draws that item alone into a PNG. */
