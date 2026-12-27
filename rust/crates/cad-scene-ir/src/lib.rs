@@ -17,6 +17,7 @@ pub mod explode;
 pub mod fidelity_ext;
 pub mod geometry_core;
 pub mod hatch_table;
+pub mod mtext_layout;
 pub mod protocol;
 pub mod scale_consensus;
 pub mod scale_metrics;

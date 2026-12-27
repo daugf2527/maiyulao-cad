@@ -1,11 +1,11 @@
-use acadrust::entities::{AttachmentPoint, TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::entities::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::{CadDocument, EntityType, Handle};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::doc_loader::{rot_xy, ProbeInfo};
 use crate::geometry_core::{round_bbox4_like_inspect, BBoxDict, LayoutSummary, TextItem};
-use crate::text_decode::{parse_mtext_leading_hw, resolve_style_wf_h};
+use crate::text_decode::resolve_style_wf_h;
 use crate::{
     advanced_tables, build_layer_states, fidelity_ext, tiles, LayerState, MAX_BLOCK_DEPTH,
 };
@@ -597,90 +597,6 @@ pub(crate) fn text_entity_visual_center_ocs(
     let ocs_cx = anchor.x + dx * cr - dy * sr;
     let ocs_cy = anchor.y + dx * sr + dy * cr;
     cad_kernel::ocs_to_wcs_2d(t.normal, ocs_cx, ocs_cy, anchor.z)
-}
-
-/// Only plain, unbreakable tokens may overflow a stale reference width
-/// without adding lines. Keep the existing estimator for all other layouts.
-fn plain_mtext_tokens(m: &acadrust::entities::MText, txt: &str) -> bool {
-    m.drawing_direction == acadrust::entities::mtext::DrawingDirection::LeftToRight
-        && !m.is_annotative
-        && m.common.xdictionary_handle.is_none()
-        && m.column_data.column_type == 0
-        && txt.lines().all(|line| {
-            !line.is_empty()
-                && line.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'{' | b'}'))
-        })
-        && m.value.split("\\P").eq(txt.lines())
-}
-
-pub(crate) fn mtext_entity_visual_center_wcs(
-    m: &acadrust::entities::MText,
-    txt: &str,
-    text_styles: &HashMap<String, (f64, f64)>,
-) -> (f64, f64) {
-    let (base_wf, base_h) = resolve_style_wf_h(text_styles, &m.style, None, m.height, 0.78);
-    let (h, eff_wf) = parse_mtext_leading_hw(&m.value, base_h, base_wf);
-    let (align_x, align_y) = match m.attachment_point {
-        AttachmentPoint::TopLeft => (0.0, 1.0),
-        AttachmentPoint::TopCenter => (0.5, 1.0),
-        AttachmentPoint::TopRight => (1.0, 1.0),
-        AttachmentPoint::MiddleLeft => (0.0, 0.5),
-        AttachmentPoint::MiddleCenter => (0.5, 0.5),
-        AttachmentPoint::MiddleRight => (1.0, 0.5),
-        AttachmentPoint::BottomLeft => (0.0, 0.0),
-        AttachmentPoint::BottomCenter => (0.5, 0.0),
-        AttachmentPoint::BottomRight => (1.0, 0.0),
-    };
-    let raw_w = estimate_cad_text_width(txt, h, eff_wf);
-    let vis_w = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
-        raw_w.min(m.rectangle_width)
-    } else {
-        raw_w
-    };
-    // An oversized single token (e.g. a date) does not wrap character by
-    // character. Inventing rows here moves the center into another cell (#55).
-    let clamped_wf = cad_kernel::clamp_cad_width_factor(eff_wf);
-    let preserved_lines = if m.common.xdictionary_handle.is_none() {
-        let parsed = cad_kernel::parse_mtext_spans_with_decoder(&m.value, "", None, |p, _| {
-            p.to_string()
-        });
-        cad_kernel::mtext_lines_preserving_blanks(&parsed)
-    } else {
-        Vec::new()
-    };
-    let owned_lines: Vec<&str> = if preserved_lines.is_empty() {
-        txt.lines().collect()
-    } else {
-        preserved_lines.iter().map(String::as_str).collect()
-    };
-    let explicit_lines = owned_lines.len().max(1);
-    let n_lines = if m.rectangle_width.is_finite()
-        && m.rectangle_width > h * 0.5
-        && raw_w > m.rectangle_width
-        && !plain_mtext_tokens(m, txt)
-    {
-        owned_lines
-            .iter()
-            .map(|l| {
-                cad_kernel::wrap_line_count(l.trim(), m.rectangle_width, |ch| {
-                    cad_kernel::cad_char_em_advance(ch) * h * clamped_wf
-                })
-            })
-            .sum::<usize>()
-            .max(explicit_lines)
-    } else {
-        explicit_lines
-    };
-    let total_h =
-        cad_kernel::mtext_total_height(h, n_lines, m.line_spacing_style, m.line_spacing_factor);
-    let dx = (0.5 - align_x) * vis_w;
-    let dy = (0.5 - align_y) * total_h;
-    let cr = m.rotation.cos();
-    let sr = m.rotation.sin();
-    (
-        m.insertion_point.x + dx * cr - dy * sr,
-        m.insertion_point.y + dx * sr + dy * cr,
-    )
 }
 
 pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64) -> Option<String> {
@@ -2059,68 +1975,6 @@ mod tests {
     use acadrust::entities::{Dimension, DimensionAngular3Pt, DimensionLinear};
     use acadrust::tables::DimStyle;
     use acadrust::types::Vector3;
-    use crate::text_decode::strip_mtext_formatting;
-
-    #[test]
-    fn inspect_mtext_center_preserves_explicit_paragraphs() {
-        let styles = HashMap::new();
-        for (raw, lines) in [("31-10-2026", 1), (r"31-10-2026\P1:1000", 2)] {
-            let mut m = acadrust::entities::MText::new();
-            m.value = raw.to_owned();
-            m.height = 2.63;
-            m.rectangle_width = 1.8;
-            let txt = strip_mtext_formatting(raw);
-            let (x, y) = mtext_entity_visual_center_wcs(&m, &txt, &styles);
-            assert_eq!(x, 0.9, "keep the existing horizontal estimate");
-            assert!(
-                (y + 0.5
-                    * cad_kernel::mtext_total_height(
-                        m.height,
-                        lines,
-                        m.line_spacing_style,
-                        m.line_spacing_factor
-                    ))
-                .abs()
-                    < 1e-9
-            );
-        }
-    }
-
-    #[test]
-    fn inspect_mtext_center_keeps_other_layouts_on_original_path() {
-        use acadrust::entities::mtext::DrawingDirection;
-        let mut m = acadrust::entities::MText::new();
-        m.height = 4.0;
-        m.rectangle_width = 5.0;
-        let check_wrapped = |m: &acadrust::entities::MText| {
-            let txt = strip_mtext_formatting(&m.value);
-            let (_, y) = mtext_entity_visual_center_wcs(m, &txt, &HashMap::new());
-            assert!(
-                y < -0.5
-                    * cad_kernel::mtext_total_height(
-                        m.height,
-                        1,
-                        m.line_spacing_style,
-                        m.line_spacing_factor
-                    ),
-                "unexpected single line: {}",
-                m.value
-            );
-        };
-        for raw in ["WW WW WW", "标题文字", r"{\C1;31-10-2026}"] {
-            m.value = raw.into();
-            check_wrapped(&m);
-        }
-        m.value = "31-10-2026".into();
-        m.drawing_direction = DrawingDirection::TopToBottom;
-        check_wrapped(&m);
-        m.drawing_direction = DrawingDirection::LeftToRight;
-        m.column_data.column_type = 1;
-        check_wrapped(&m);
-        m.column_data.column_type = 0;
-        m.is_annotative = true;
-        check_wrapped(&m);
-    }
 
     #[test]
     fn resolve_dimension_text_handles_placeholder_dimlfac_empty_and_angular() {

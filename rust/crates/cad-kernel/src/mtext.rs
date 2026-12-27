@@ -455,7 +455,7 @@ pub fn parse_mtext_spans_with_mappers(
                     cleaned
                 };
             } else {
-                span.text = decode_span(&span.text, eff_font).replace(['\u{00A0}', '\t'], " ");
+                span.text = decode_span(&span.text, eff_font).replace('\t', " ");
             }
             if let Some(ch) = span.text.chars().next_back() {
                 previous_digit = ch.is_ascii_digit();
@@ -512,106 +512,6 @@ pub fn plain_mtext(doc: &MTextDocument) -> String {
         }
     }
     lines.join("\n")
-}
-
-/// Flatten a decoded [`MTextDocument`] preserving empty paragraphs/lines as `""` so
-/// bounding-box and visual-center estimators account for blank lines faithfully.
-/// Returns an empty `Vec` when every line is blank.
-pub fn mtext_lines_preserving_blanks(doc: &MTextDocument) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::with_capacity(doc.paragraphs.len());
-    let mut any_non_empty = false;
-    for para in &doc.paragraphs {
-        let line_buf: String = para.spans.iter().map(|s| s.text.as_str()).collect();
-        for sub in line_buf.replace('\r', "").split('\n') {
-            let trimmed = normalize_mtext_line(sub);
-            if !trimmed.is_empty() {
-                any_non_empty = true;
-            }
-            lines.push(trimmed);
-        }
-    }
-    if any_non_empty {
-        lines
-    } else {
-        Vec::new()
-    }
-}
-
-/// Total local vertical span of `line_count` MTEXT lines using `acadrust::MTextLineSpacing`
-/// (default pitch `5/3 * line_spacing_factor * height`), matching `layout_paragraph`'s `cur.bottom`.
-pub fn mtext_total_height(
-    height: f64,
-    line_count: usize,
-    style: acadrust::entities::LineSpacingStyle,
-    factor: f64,
-) -> f64 {
-    use acadrust::entities::mtext_format::MTextLineSpacing;
-    use acadrust::entities::LineSpacingStyle;
-    let eff_factor = if factor.is_finite() && factor > 0.0 {
-        factor
-    } else {
-        1.0
-    };
-    let spacing = match style {
-        LineSpacingStyle::Exactly => MTextLineSpacing::Exact(eff_factor),
-        LineSpacingStyle::AtLeast => MTextLineSpacing::AtLeast(eff_factor),
-    };
-    let extra = line_count.saturating_sub(1) as f64;
-    spacing.baseline_offset(height) + extra * spacing.line_pitch(height, eff_factor)
-}
-
-/// Count visual lines after word-wrapping a single paragraph line to `max_width`.
-/// Contiguous non-whitespace, non-CJK characters stay together when they fit on a fresh line;
-/// CJK/fullwidth characters break per glyph; breaking spaces at wrap boundaries are dropped.
-pub fn wrap_line_count(line: &str, max_width: f64, char_advance: impl Fn(char) -> f64) -> usize {
-    if line.is_empty() || !max_width.is_finite() || max_width <= 0.0 {
-        return 1;
-    }
-    let chars: Vec<char> = line.chars().collect();
-    let mut lines = 1usize;
-    let mut pen = 0.0_f64;
-    let mut i = 0usize;
-    let is_word = |c: char| !c.is_whitespace() && !is_cjk_break_char(c);
-    while i < chars.len() {
-        let ch = chars[i];
-        if is_word(ch) {
-            let start = i;
-            let mut tok_w = 0.0_f64;
-            while i < chars.len() && is_word(chars[i]) {
-                tok_w += char_advance(chars[i]);
-                i += 1;
-            }
-            if pen > 0.0 && pen + tok_w > max_width {
-                lines += 1;
-                pen = 0.0;
-            }
-            if tok_w <= max_width {
-                pen += tok_w;
-            } else {
-                for &wc in &chars[start..i] {
-                    let cw = char_advance(wc);
-                    if pen > 0.0 && pen + cw > max_width {
-                        lines += 1;
-                        pen = 0.0;
-                    }
-                    pen += cw;
-                }
-            }
-            continue;
-        }
-        let cw = char_advance(ch);
-        if pen > 0.0 && pen + cw > max_width {
-            lines += 1;
-            pen = 0.0;
-            if ch.is_whitespace() {
-                i += 1;
-                continue;
-            }
-        }
-        pen += cw;
-        i += 1;
-    }
-    lines
 }
 
 /// Return `true` when raw MTEXT content contains formatting directives or unescaped braces.
@@ -790,39 +690,5 @@ mod tests {
         assert!(w_narrow < w_std && w_std < w_wide && w_wide < w_cjk);
         let w_multi = estimate_cad_text_width("AB\n\u{56FE}\u{53F7}", 5.0, f64::NAN);
         assert!((w_multi - 2.0 * 5.0 * 0.85).abs() < 1e-9);
-    }
-
-    #[test]
-    fn mtext_total_height_and_blank_lines_match_layout_pitch() {
-        use acadrust::entities::LineSpacingStyle;
-        let doc = parse_mtext_spans_with_decoder(
-            r"A\P\P\P\P\P\PB\P\P\P\P\P\PC",
-            "",
-            None,
-            |p, _| p.to_string(),
-        );
-        let lines = mtext_lines_preserving_blanks(&doc);
-        assert_eq!(lines.len(), 13);
-        assert_eq!(lines[0], "A");
-        assert_eq!(lines[6], "B");
-        assert_eq!(lines[12], "C");
-        assert!((mtext_total_height(10.0, 20, LineSpacingStyle::AtLeast, 1.0) - (10.0 + 19.0 * 50.0 / 3.0)).abs() < 1e-9);
-        assert!((mtext_total_height(10.0, 13, LineSpacingStyle::AtLeast, 1.0) - 210.0).abs() < 1e-9);
-        assert!((mtext_total_height(10.0, 4, LineSpacingStyle::AtLeast, 1.5) - (10.0 + 3.0 * 25.0)).abs() < 1e-9);
-        assert!((mtext_total_height(10.0, 2, LineSpacingStyle::Exactly, 2.0) - (20.0 + 2.0 * 50.0 / 3.0)).abs() < 1e-9);
-        let blank_only = parse_mtext_spans_with_decoder(r"\P \P", "", None, |p, _| p.to_string());
-        assert!(mtext_lines_preserving_blanks(&blank_only).is_empty());
-    }
-
-    #[test]
-    fn wrap_line_count_respects_words_and_cjk_breaks() {
-        let count_ascii = wrap_line_count("one two three four", 9.0, |_| 1.0);
-        assert_eq!(count_ascii, 3); // "one two" (7), "three" (5), "four" (4)
-        let count_punct = wrap_line_count("in it, and", 7.0, |_| 1.0);
-        assert_eq!(count_punct, 2); // "in it," (6), "and" (3)
-        let count_cjk = wrap_line_count("\u{4E2D}\u{6587}\u{6D4B}\u{8BD5}\u{6587}\u{672C}", 2.5, |_| 1.0);
-        assert_eq!(count_cjk, 3); // 2 CJK chars per line
-        let count_long_word = wrap_line_count("abcdefgh", 3.0, |_| 1.0);
-        assert_eq!(count_long_word, 3);
     }
 }

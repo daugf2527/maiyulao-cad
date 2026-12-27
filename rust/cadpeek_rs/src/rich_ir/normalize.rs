@@ -4610,7 +4610,7 @@ impl<'a> RichBuildCtx<'a> {
                 );
                 let raw = field_txt.as_deref().unwrap_or(&m.value);
                 let (base_wf, base_h) =
-                    resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
+                    resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, super::text_layout::MTEXT_DEFAULT_WIDTH);
                 let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
                 let opts = super::text_layout::LayoutOpts::new(
                     self.layout_font,
@@ -4621,9 +4621,7 @@ impl<'a> RichBuildCtx<'a> {
                     self.note_unsupported("MTEXT_RUN_LIMIT");
                     return self.skip_entity(e, "mtext_run_limit");
                 }
-                let rotation = m.dwg_x_direction
-                    .filter(|dir| dir.x.abs() + dir.y.abs() > 1e-12)
-                    .map_or(m.rotation, |dir| dir.y.atan2(dir.x));
+                let rotation = super::text_layout::mtext_rotation(m);
                 let (sr, cr) = rotation.sin_cos();
                 let mrot = effective_text_rot_wcs(rotation, m.normal, &mat);
                 let (pf, bf) = self.style_font_pair(&m.style);

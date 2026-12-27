@@ -18,6 +18,7 @@ use acadrust::io::dxf::code_page::{encoding_from_code_page, LegacyEncoding};
 use acadrust::objects::ObjectType;
 use acadrust::types::Handle;
 use acadrust::CadDocument;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -28,6 +29,8 @@ pub struct DocDecodeCtx {
     pub legacy_encoding: LegacyEncoding,
     pub doc_dir: Option<PathBuf>,
     pub shx_registry: Arc<ShxFontRegistry>,
+    /// Lowercase text style name -> (width factor, fixed height) of the document.
+    pub text_styles: HashMap<String, (f64, f64)>,
     undecodable_percent_codes: AtomicUsize,
     rebar_font_inferred_by_name: AtomicBool,
 }
@@ -103,6 +106,7 @@ impl DocDecodeCtx {
             legacy_encoding,
             doc_dir,
             shx_registry,
+            text_styles: crate::text_decode::build_text_style_map(doc),
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),
         })
@@ -118,6 +122,7 @@ impl DocDecodeCtx {
             legacy_encoding,
             doc_dir: None,
             shx_registry: ShxFontRegistry::global_snapshot(),
+            text_styles: HashMap::new(),
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),
         })
@@ -175,6 +180,7 @@ impl DocDecodeCtx {
             legacy_encoding: *enc,
             doc_dir: None,
             shx_registry: ShxFontRegistry::global_snapshot(),
+            text_styles: HashMap::new(),
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),
         })

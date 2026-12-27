@@ -1,4 +1,4 @@
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::entities::{Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
 use cad_kernel::geom2d::coord_is_valid;
@@ -7,7 +7,8 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
-use crate::text_decode::{iter_objects_deterministic, parse_mtext_leading_hw};
+use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, MTEXT_DEFAULT_WIDTH};
+use crate::text_decode::{iter_objects_deterministic, resolve_style_wf_h};
 use crate::{
     build_layer_states, check_block_expand, BlockExpandGuard, LayerState, MAX_BLOCK_DEPTH,
 };
@@ -709,15 +710,27 @@ pub fn mtext_visual_corners_2d_with_font(
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     font_name: &str,
 ) -> Option<[(f64, f64); 4]> {
-    if m.value.is_empty() {
+    mtext_value_corners_2d(m, &m.value, decode_ctx, font_name)
+}
+
+/// Corners of `m` when it shows `value`, which differs from `m.value` for an evaluated field.
+/// Laid out by the function that also places the drawn text.
+pub fn mtext_value_corners_2d(
+    m: &acadrust::entities::MText,
+    value: &str,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    font_name: &str,
+) -> Option<[(f64, f64); 4]> {
+    if value.is_empty() {
         return None;
     }
     let mappers = cad_kernel::mtext::MTextStackMappers {
         superscript: crate::map_unicode_superscript,
         subscript: crate::map_unicode_subscript,
     };
-    let parsed = cad_kernel::mtext::parse_mtext_spans_with_mappers(
-        &m.value,
+    // Not `decode_mtext_spans`: that one counts undecodable codes, and bounds run many times.
+    let decoded = cad_kernel::mtext::parse_mtext_spans_with_mappers(
+        value,
         font_name,
         Some(decode_ctx.legacy_encoding),
         mappers,
@@ -732,56 +745,14 @@ pub fn mtext_visual_corners_2d_with_font(
             .0
         },
     );
-    let raw_lines = cad_kernel::mtext::mtext_lines_preserving_blanks(&parsed);
-    if raw_lines.is_empty() {
-        return None;
-    }
-    let base_h = m.height.abs().max(1e-12);
-    let (raw_h, eff_wf) = parse_mtext_leading_hw(&m.value, base_h, 0.85);
-    let h = raw_h.abs().max(1e-12);
-    let (align_x, align_y) = match m.attachment_point {
-        AttachmentPoint::TopLeft => (0.0, 1.0),
-        AttachmentPoint::TopCenter => (0.5, 1.0),
-        AttachmentPoint::TopRight => (1.0, 1.0),
-        AttachmentPoint::MiddleLeft => (0.0, 0.5),
-        AttachmentPoint::MiddleCenter => (0.5, 0.5),
-        AttachmentPoint::MiddleRight => (1.0, 0.5),
-        AttachmentPoint::BottomLeft => (0.0, 0.0),
-        AttachmentPoint::BottomCenter => (0.5, 0.0),
-        AttachmentPoint::BottomRight => (1.0, 0.0),
-    };
-    let clamped_wf = cad_kernel::clamp_cad_width_factor(eff_wf);
-    let max_line_w = raw_lines
-        .iter()
-        .map(|l| estimate_cad_text_width(l.trim(), h, eff_wf))
-        .fold(0.0_f64, f64::max)
-        .max(h * 0.25);
-    let (vis_w, n_lines) = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
-        let mut wrapped = 0usize;
-        for l in &raw_lines {
-            wrapped += cad_kernel::wrap_line_count(l.trim(), m.rectangle_width, |ch| {
-                cad_kernel::cad_char_em_advance(ch) * h * clamped_wf
-            });
-        }
-        (max_line_w.min(m.rectangle_width), wrapped.max(1))
-    } else {
-        (max_line_w, raw_lines.len().max(1))
-    };
-    let total_h = cad_kernel::mtext_total_height(h, n_lines, m.line_spacing_style, m.line_spacing_factor);
-    let lx0 = -align_x * vis_w;
-    let lx1 = (1.0 - align_x) * vis_w;
-    let ly0 = -align_y * total_h;
-    let ly1 = (1.0 - align_y) * total_h;
-    let cr = m.rotation.cos();
-    let sr = m.rotation.sin();
+    let (base_wf, base_h) =
+        resolve_style_wf_h(&decode_ctx.text_styles, &m.style, None, m.height, MTEXT_DEFAULT_WIDTH);
+    let opts = LayoutOpts { font_advance: None, linked_column_width: None };
+    let [x0, y0, x1, y1] = layout_mtext(m, &decoded, base_h, base_wf, opts).extent?;
+    let (sr, cr) = mtext_rotation(m).sin_cos();
     // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
     let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
-    Some([
-        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
-        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
-    ])
+    Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr)))
 }
 
 pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
