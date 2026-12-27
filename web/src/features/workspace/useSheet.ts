@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { boxSize } from '../../../shared/box'
-import { queries } from '../../lib/queries'
-import type { Doc, Theme } from '../../lib/types'
-import { prepareSvg } from '../viewer/canvas/prepareSvg'
+import { boxSize } from '../../../shared/box.ts'
+import { queries } from '../../lib/queries.ts'
+import type { Doc, Theme } from '../../lib/types.ts'
+import { prepareSvg } from '../viewer/canvas/prepareSvg.ts'
 
 type Options = { doc: Doc; before: Doc | null; theme: Theme; showBefore: boolean }
 
@@ -28,9 +28,9 @@ export function useSheet({ doc, before, theme, showBefore }: Options) {
   const measure = useQuery({ ...queries.measure(detailsId, name), enabled })
   const audit = useQuery({ ...queries.audit(detailsId, name), enabled })
   const diff = useQuery({ ...queries.diff(before?.id ?? '', detailsId, name), enabled: enabled && before !== null })
-  // Asked for as soon as there is a picture. The helper then knows every object, so the first click is answered at once.
+  // The first click and snaps share one scene. Read it alongside the picture as soon as the sheet is known.
   const snapId = showBefore && before ? before.id : detailsId
-  const snap = useQuery({ ...queries.snap(snapId, name), enabled: enabled && drawing.data !== undefined })
+  const snap = useQuery({ ...queries.snap(snapId, name), enabled })
 
   const picture = useMemo(() => {
     try {

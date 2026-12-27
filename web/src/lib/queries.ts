@@ -1,6 +1,6 @@
-import { keepPreviousData, queryOptions, type Query } from '@tanstack/react-query'
-import { api } from './api'
-import type { Theme } from './types'
+import { keepPreviousData, queryOptions, type Query, type QueryClient } from '@tanstack/react-query'
+import { api } from './api.ts'
+import type { Theme } from './types.ts'
 
 /**
  * An edit makes a new version with a new id. Until its answer arrives, keep showing the answer for the
@@ -59,4 +59,27 @@ export const queries = {
     queryOptions({ queryKey: ['search', id, layout, text], queryFn: ({ signal }) => api.search(id, layout, text, signal) }),
   diff: (before: string, after: string, layout: string) =>
     queryOptions({ queryKey: ['diff', before, after, layout], queryFn: ({ signal }) => api.diff(before, after, layout, signal) }),
+}
+
+export async function inspectOpening(client: QueryClient, id: string, theme?: Theme) {
+  const inspect = client.fetchQuery(queries.inspect(id, 'auto'))
+  // A comparison uses the current drawing's sheet, so its automatic picture would be wasted.
+  if (!theme) return inspect
+
+  const auto = queries.drawing(id, 'auto', theme)
+  const picture = client.fetchQuery(auto).catch(() => null)
+  const info = await inspect.catch((error: unknown) => {
+    void client.cancelQueries({ queryKey: auto.queryKey })
+    throw error
+  })
+  // Let the sheet open immediately. It can share the pending render if both commands chose the same layout.
+  const layout = info.inspect.active_layout
+  void client.prefetchQuery({
+    ...queries.drawing(id, layout, theme),
+    queryFn: async (context) => {
+      const first = await picture
+      return first?.layout === layout ? first : api.drawing(id, layout, theme, context.signal)
+    },
+  })
+  return info
 }

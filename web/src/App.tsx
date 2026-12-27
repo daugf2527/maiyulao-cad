@@ -6,7 +6,7 @@ import { StartScreen } from './features/start/StartScreen'
 import { Workspace } from './features/workspace/Workspace'
 import { useI18n } from './i18n/useI18n'
 import { api, errorText } from './lib/api'
-import { queries } from './lib/queries'
+import { inspectOpening } from './lib/queries'
 import type { Doc, Notify, Theme, ToastMessage } from './lib/types'
 import { Toast } from './ui/Toast'
 import { Tooltip } from './ui/Tooltip'
@@ -53,7 +53,7 @@ export default function App() {
     mutationFn: async ({ source, as }: { source: File | string; as: Role }) => {
       const next = await (typeof source === 'string' ? api.openSample(source) : api.openFile(source))
       // Read it once now, so a broken file is reported before the current drawing is replaced.
-      await client.fetchQuery(queries.inspect(next.id, 'auto')).catch((error: unknown) => {
+      await inspectOpening(client, next.id, as === 'main' ? theme : undefined).catch((error: unknown) => {
         api.forget(next.id)
         throw error
       })
