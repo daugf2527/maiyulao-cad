@@ -53,5 +53,24 @@ fn drawing_rejects_unknown_options_and_accepts_bylayer_byblock_colors() {
             err.contains("COACH_UNKNOWN_OPTION") || err.contains("COACH_INVALID_COLOR"),
             "{label}: unexpected error {err}"
         );
+        assert!(
+            err.contains("Remove '") || err.contains("rgb: [255, 0, 0]"),
+            "{label}: error must tell AI how to fix it: {err}"
+        );
+    }
+
+    // `based_on` is accepted by JS strict option checks (merged with #730).
+    let ds_err = eval_js(
+        r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.dimStyle("CHILD", { based_on: "Standard" });
+        d.line(0, 0, 10, 0);
+        return d.save("child_ds.dwg");
+        "#,
+        dir.path(),
+    );
+    if let Err(err) = ds_err {
+        assert!(!err.contains("COACH_UNKNOWN_OPTION"), "dimStyle must accept based_on: {err}");
+        assert!(!err.contains("dimStyle.text_height"), "based_on must allow omitting text_height: {err}");
     }
 }

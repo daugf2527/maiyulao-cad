@@ -17,14 +17,16 @@ function __isFiniteNum(v) {
   return typeof v === "number" && Number.isFinite(v);
 }
 
-const __COMMON_OPT_KEYS = ["layer", "color", "linetype", "lineweight", "id"];
+const __COMMON_OPT_KEYS = ["layer", "color", "linetype", "lineweight", "transparency", "id"];
 
 function __checkColor(val, label) {
   if (__isFiniteNum(val)) {
     if (!Number.isInteger(val) || val < 1 || val > 255) {
-      throw new CoachError("COACH_INVALID_COLOR", label + " numeric color must be an ACI integer in 1..255", {
-        actual: val,
-      });
+      throw new CoachError(
+        "COACH_INVALID_COLOR",
+        label + " numeric color must be an ACI integer in 1..255 (e.g. color: 1, \"ByLayer\", \"ByBlock\", or { rgb: [255, 0, 0] })",
+        { actual: val, how_to_fix: "Pass an ACI integer 1..255, \"ByLayer\", \"ByBlock\", or { rgb: [r, g, b] } with 0..255 integers." }
+      );
     }
     return val;
   }
@@ -33,17 +35,28 @@ function __checkColor(val, label) {
     if (trimmed === "bylayer") return "ByLayer";
     if (trimmed === "byblock") return "ByBlock";
   }
-  throw new CoachError("COACH_INVALID_COLOR", label + " must be an ACI integer (1..255), 'ByLayer', or 'ByBlock'", {
-    actual: val,
-  });
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const keys = Object.keys(val);
+    if (keys.length === 1 && keys[0] === "rgb" && Array.isArray(val.rgb) && val.rgb.length === 3 &&
+        val.rgb.every(function (c) { return __isFiniteNum(c) && Number.isInteger(c) && c >= 0 && c <= 255; })) {
+      return { rgb: [val.rgb[0], val.rgb[1], val.rgb[2]] };
+    }
+  }
+  throw new CoachError(
+    "COACH_INVALID_COLOR",
+    label + " must be an ACI integer (1..255), \"ByLayer\", \"ByBlock\", or { rgb: [r, g, b] } (e.g. color: 1 or { rgb: [255, 0, 0] })",
+    { actual: val, how_to_fix: "Pass an ACI integer 1..255, \"ByLayer\", \"ByBlock\", or { rgb: [r, g, b] } with 0..255 integers." }
+  );
 }
 
 function __checkKeys(method, opts, allowed) {
   if (opts === undefined || opts === null) return;
   if (typeof opts !== "object" || Array.isArray(opts)) {
-    throw new CoachError("COACH_INVALID_OPTIONS", method + " options must be a plain object", {
-      actual: opts,
-    });
+    throw new CoachError(
+      "COACH_INVALID_OPTIONS",
+      method + "() options must be a plain object (allowed keys: " + allowed.join(", ") + ")",
+      { actual: opts, allowed: allowed, how_to_fix: "Pass an options object using only: " + allowed.join(", ") + "." }
+    );
   }
   const keys = Object.keys(opts);
   for (let i = 0; i < keys.length; i++) {
@@ -51,8 +64,8 @@ function __checkKeys(method, opts, allowed) {
     if (allowed.indexOf(k) === -1) {
       throw new CoachError(
         "COACH_UNKNOWN_OPTION",
-        method + "(): unknown option '" + k + "' (allowed: " + allowed.join(", ") + ")",
-        { method: method, option: k, allowed: allowed }
+        method + "(): unknown option '" + k + "'. Remove '" + k + "' or use allowed options: " + allowed.join(", "),
+        { method: method, option: k, allowed: allowed, how_to_fix: "Remove '" + k + "' or replace it with one of: " + allowed.join(", ") + "." }
       );
     }
   }
@@ -449,30 +462,37 @@ class Drawing {
     if (opts.color !== undefined) ent.color = __checkColor(opts.color, "color");
     if (opts.linetype !== undefined) ent.linetype = opts.linetype;
     if (opts.lineweight !== undefined) ent.lineweight = opts.lineweight;
+    if (opts.transparency !== undefined) ent.transparency = opts.transparency;
     if (opts.id !== undefined) ent.id = opts.id;
     return ent;
   }
 
   layer(name, opts) {
     if (typeof name !== "string" || !name.trim()) {
-      throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string", {
+      throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string (e.g. d.layer(\"WALL\", { color: 1 }))", {
         actual: name,
       });
     }
     const o = opts || {};
-    __checkKeys("layer", opts, ["color", "linetype", "lineweight", "plot"]);
+    __checkKeys("layer", opts, ["color", "rgb", "linetype", "lineweight", "transparency", "plot"]);
     const spec = this._layers[name] || { name: name, color: 7 };
     if (o.color !== undefined) {
       if (!__isFiniteNum(o.color) || !Number.isInteger(o.color) || o.color < 1 || o.color > 255) {
-        throw new CoachError("COACH_INVALID_COLOR", "layer color must be an ACI integer in 1..255", { actual: o.color });
+        throw new CoachError(
+          "COACH_INVALID_COLOR",
+          "layer color must be an ACI integer in 1..255 (or pass rgb: [r, g, b], e.g. { rgb: [255, 0, 0] })",
+          { actual: o.color, how_to_fix: "Pass color: 1..255 or rgb: [r, g, b] with 0..255 integers." }
+        );
       }
       spec.color = o.color;
     }
+    if (o.rgb !== undefined) spec.rgb = o.rgb;
     if (o.linetype !== undefined) spec.linetype = o.linetype;
     if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
+    if (o.transparency !== undefined) spec.transparency = o.transparency;
     if (o.plot !== undefined) {
       if (typeof o.plot !== "boolean") {
-        throw new CoachError("COACH_INVALID_OPTIONS", "layer.plot must be a boolean", { actual: o.plot });
+        throw new CoachError("COACH_INVALID_OPTIONS", "layer.plot must be a boolean (true or false)", { actual: o.plot });
       }
       spec.plot = o.plot;
     }
@@ -503,8 +523,12 @@ class Drawing {
       throw new CoachError("COACH_INVALID_STYLE", "dimStyle name must be a non-empty string");
     }
     const o = opts || {};
-    __checkKeys("dimStyle", opts, ["text_height", "arrow_size", "arrow_type", "extension_offset", "extension_length", "text_gap", "decimals"]);
-    const spec = { name: name, text_height: __checkPos(o.text_height, "dimStyle.text_height") };
+    __checkKeys("dimStyle", opts, ["based_on", "text_height", "arrow_size", "arrow_type", "extension_offset", "extension_length", "text_gap", "decimals"]);
+    const spec = { name: name };
+    if (typeof o.based_on === "string" && o.based_on.trim()) spec.based_on = o.based_on;
+    if (o.text_height !== undefined || !spec.based_on) {
+      spec.text_height = __checkPos(o.text_height, "dimStyle.text_height");
+    }
     if (__isFiniteNum(o.arrow_size)) spec.arrow_size = o.arrow_size;
     if (typeof o.arrow_type === "string") spec.arrow_type = o.arrow_type;
     if (__isFiniteNum(o.extension_offset)) spec.extension_offset = o.extension_offset;
