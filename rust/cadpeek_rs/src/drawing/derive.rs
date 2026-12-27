@@ -370,6 +370,48 @@ pub(super) struct Applied {
     pub appearance_only: bool,
 }
 
+fn apply_break(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    handle_hex: &str,
+    range: ([f64; 2], Option<[f64; 2]>),
+    result: &mut Value,
+) -> Result<Vec<Handle>, crate::CadError> {
+    let (at, to) = range;
+    let h = handle(handle_hex).map_err(crate::CadError::invalid_args)?;
+    let path = Path::new(target(doc, h).map_err(crate::CadError::invalid_args)?)
+        .map_err(crate::CadError::invalid_args)?;
+    let a = path
+        .nearest(P::new(at[0], at[1]))
+        .map_err(crate::CadError::invalid_args)?
+        .0;
+    let b = if let Some(q) = to {
+        path.nearest(P::new(q[0], q[1]))
+            .map_err(crate::CadError::invalid_args)?
+            .0
+    } else {
+        a
+    };
+    let n = path.spans.len() as f64;
+    if (to.is_some() && (a - b).abs() <= EPS)
+        || (path.closed && to.is_none())
+        || (!path.closed && (a.min(b) <= 0. || a.max(b) >= n))
+    {
+        return Err(crate::CadError::invalid_args(
+            "break requires distinct interior projections; omit to for a single cut",
+        ));
+    }
+    let interval = if path.closed {
+        (a, if b < a { b + n } else { b })
+    } else {
+        (a.min(b), a.max(b))
+    };
+    let parts = cut::split(doc, batch, h, &path, interval, result)
+        .map_err(crate::CadError::invalid_args)?;
+    batch.record_split(Op::Break, h, &parts);
+    Ok(parts)
+}
+
 pub(super) fn apply(
     doc: &mut CadDocument,
     batch: &mut Batch,
@@ -430,31 +472,8 @@ pub(super) fn apply(
             construction::mirror(doc, batch, ids, axis, keep)?
         }
         Command::Break { handle_hex, at, to } => {
-            let h = handle(&handle_hex)?;
-            let path = Path::new(target(doc, h)?)?;
-            let a = path.nearest(P::new(at[0], at[1]))?.0;
-            let b = if let Some(q) = to {
-                path.nearest(P::new(q[0], q[1]))?.0
-            } else {
-                a
-            };
-            let n = path.spans.len() as f64;
-            if (to.is_some() && (a - b).abs() <= EPS)
-                || (path.closed && to.is_none())
-                || (!path.closed && (a.min(b) <= 0. || a.max(b) >= n))
-            {
-                return Err(
-                    "break requires distinct interior projections; omit to for a single cut".into(),
-                );
-            }
-            let interval = if path.closed {
-                (a, if b < a { b + n } else { b })
-            } else {
-                (a.min(b), a.max(b))
-            };
-            let parts = cut::split(doc, batch, h, &path, interval, &mut result)?;
-            batch.record_split(Op::Break, h, &parts);
-            parts
+            apply_break(doc, batch, &handle_hex, (at, to), &mut result)
+                .map_err(|e| e.message().to_owned())?
         }
         Command::Fillet {
             handles,
