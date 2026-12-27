@@ -6,7 +6,7 @@ use _rust_core::scene_ir::build_normalized_scene_with_opts;
 use _rust_core::strip_mtext_formatting;
 use acadrust::entities::multileader::{LeaderLine, LeaderRoot};
 use acadrust::entities::{
-    Arc, Dimension, DimensionAngular2Ln, DimensionBase, DimensionLinear, LeaderContentType,
+    Arc, Dimension, DimensionAngular2Ln, DimensionLinear, LeaderContentType,
     LeaderLinePropertyOverrideFlags, Line, LwPolyline, LwVertex, MultiLeader, Solid,
     TextAttachmentPointType,
 };
@@ -244,10 +244,9 @@ fn dimension_kernel_extractor_matches_cadpeek_core_and_scene_ir() {
     dl.base.common.extended_data.add_record(rec);
 
     // Verify dimension_text_middle_wcs transforms flipped -Z OCS correctly
-    let base: &DimensionBase = &dl.base;
-    assert_eq!(dimension::dimension_text_middle_wcs(base), Some((-50.0, 12.0)));
-
     let dim = Dimension::Linear(dl);
+    assert_eq!(dimension::dimension_text_middle_wcs(&dim), Some((-50.0, 12.0)));
+
     assert_eq!(dimension::resolve_dimlfac(&doc, &dim), Some(3.5));
 
     let k_geom = dimension::extract_dimension_geometry(

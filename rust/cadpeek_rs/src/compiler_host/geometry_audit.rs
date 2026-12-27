@@ -156,12 +156,7 @@ pub(super) fn extract_dimensions(
             .get(&c.handle.value())
             .copied()
             .unwrap_or_else(|| {
-                let p = d.base().text_middle_point;
-                if p.x.is_finite() && p.y.is_finite() {
-                    [p.x, p.y, p.x, p.y]
-                } else {
-                    [0.0, 0.0, 0.0, 0.0]
-                }
+                crate::dimension_text_middle_wcs(d).map_or([0.0; 4], |(x, y)| [x, y, x, y])
             });
         out.push(json!({
             "handle": format!("{:X}", c.handle.value()),

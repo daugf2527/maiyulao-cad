@@ -96,12 +96,13 @@ fn default_text_point(d: &Dimension) -> Vector3 {
 }
 
 /// WCS XY of a DIMENSION entity's text middle point (DXF group 11/21/31, stored in OCS).
-/// A point that was never stored reads as the origin; the text is then at its default place.
+/// A point that was never stored reads as the origin, at any elevation (DWG keeps that apart);
+/// the text is then at its default place.
 /// Returns `None` when coordinates or extrusion normal are non-finite.
 pub fn dimension_text_middle_wcs(d: &Dimension) -> Option<(f64, f64)> {
     let base = d.base();
     let p = base.text_middle_point;
-    if !base.text_user_positioned && p == Vector3::ZERO {
+    if !base.text_user_positioned && p.x == 0.0 && p.y == 0.0 {
         let at = default_text_point(d);
         return (at.x.is_finite() && at.y.is_finite()).then_some((at.x, at.y));
     }
@@ -508,6 +509,9 @@ mod tests {
         );
         dl.definition_point = Vector3::new(512_400.0, 3_741_100.0, 0.0);
         let mut dim = Dimension::Linear(dl);
+        assert_eq!(dimension_text_middle_wcs(&dim), Some((512_350.0, 3_741_100.0)));
+
+        dim.base_mut().text_middle_point = Vector3::new(0.0, 0.0, 5.0);
         assert_eq!(dimension_text_middle_wcs(&dim), Some((512_350.0, 3_741_100.0)));
 
         // A stored point counts even when the text was not placed by hand.
