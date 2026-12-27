@@ -952,7 +952,7 @@ EXAMPLES:
   maiyulao-cad measure drawing.dwg --loops --layer A-AREA --min-area 10.0 --json
   maiyulao-cad measure drawing.dwg --instances --block DOOR --json
 AI AGENT NOTES:
-  * Default: computes block BOM counts and per-layer lengths/closed areas (optional --csv-dir).
+  * Default: computes block BOM counts and per-layer lengths/closed areas across ALL visible closed loops (including grids/frames; pass --rooms for room-only architectural areas).
   * With --loops: extracts individual closed planar polygon loops with area_m2 and contained_texts.
   * With --instances: emits per-INSERT/MINSERT coordinates, rotation, scale, handle & ATTRIBs.")]
     Measure(Box<MeasureArgs>),
@@ -966,10 +966,12 @@ EXAMPLES:
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --json
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --format pdf --json
   maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
+  maiyulao-cad render input.pdf -o recovered.dwg --layout \"Page 1\" --json
 AI AGENT NOTES:
   Routes automatically by --tiles, --split-frames, or -o file extension:
     * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
     * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default) or --format pdf (writes per-frame PDFs + <out>/frames_all.pdf)
+    * -o *.dwg/.dxf (from .pdf input) -> vector PDF->CAD import (defaults to mode='recover', useSourceIdentity=true; JS cad.importPdf defaults to mode='visual' — pass { mode: 'recover' } to match)
     * -o *.pdf       -> searchable vector PDF (supports --layout all)
     * -o *.svg       -> layer-grouped vector SVG
     * -o *.jpg/.png  -> VLM-optimized raster crop")]

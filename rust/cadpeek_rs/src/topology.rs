@@ -1263,6 +1263,32 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let mut area_checks: Vec<AreaCheckItem> = Vec::new();
     let mut area_checks_truncated = false;
+    let mut skipped_table_cells = 0usize;
+    let table_bboxes: Vec<[f64; 4]> = if !check_texts.is_empty()
+        && check_texts.iter().any(|(_, _, txt, _)| parse_claimed_area_m2(txt).is_some())
+    {
+        let t_items: Vec<crate::geometry_core::TextItem> = check_texts
+            .iter()
+            .map(|&(tx, ty, txt, _)| crate::geometry_core::TextItem {
+                x: tx,
+                y: ty,
+                cx: tx,
+                cy: ty,
+                text: txt.to_owned(),
+                height: scale_ctx.median_text_h,
+                ..Default::default()
+            })
+            .collect();
+        let (gt, _, _, _) = crate::titleblock_tables::extract_grid_tables_rs(
+            doc, &ents, &layer_states, &t_items, &[], None, false, 1.0, 0.0,
+        );
+        gt.into_iter()
+            .filter(|t| t.row_count >= 2 && t.col_count >= 2)
+            .map(|t| t.bbox)
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (tx, ty, txt, _) in check_texts {
         if let Some(claimed) = parse_claimed_area_m2(txt) {
             if claimed <= 0.0 {
@@ -1302,8 +1328,26 @@ pub(crate) fn audit_doc_filtered_with_source(
                     .collect()
             };
 
-            let best = candidate_faces.into_iter()
-                .min_by(|a,b| a.area.total_cmp(&b.area))
+            let best_row = candidate_faces
+                .into_iter()
+                .min_by(|a, b| a.area.total_cmp(&b.area));
+            if let Some(row) = best_row {
+                let is_table_cell = table_bboxes.iter().any(|&tb| {
+                    let pad = cad_kernel::ScaleContext::bbox_pad_rel(tb, 0.02);
+                    let tb_area = (tb[2] - tb[0]).max(0.0) * (tb[3] - tb[1]).max(0.0);
+                    let row_area = (row.bbox[2] - row.bbox[0]).max(0.0) * (row.bbox[3] - row.bbox[1]).max(0.0);
+                    row.bbox[0] >= tb[0] - pad
+                        && row.bbox[1] >= tb[1] - pad
+                        && row.bbox[2] <= tb[2] + pad
+                        && row.bbox[3] <= tb[3] + pad
+                        && row_area < tb_area * 0.9
+                });
+                if is_table_cell {
+                    skipped_table_cells += 1;
+                    continue;
+                }
+            }
+            let best = best_row
                 .and_then(|f| check_unit_to_m2.map(|factor| f.area * factor));
 
             let (matched, diff_pct, status) = if check_unit_to_m2.is_none() {
@@ -1378,6 +1422,13 @@ pub(crate) fn audit_doc_filtered_with_source(
         },
         excluded_nonplot_layers,
         top_loops,
+        area_checks_unavailable_reason: if is_paper_layout {
+            Some("paperspace_sheet_units_not_building_m2")
+        } else if area_checks.is_empty() && skipped_table_cells > 0 {
+            Some("claimed_areas_inside_table_use_measure_rooms")
+        } else {
+            None
+        },
         area_checks,
         area_m2_unavailable_reason: if is_paper_layout {
             Some("paperspace_sheet_units_not_building_m2".into())
@@ -1386,8 +1437,6 @@ pub(crate) fn audit_doc_filtered_with_source(
                 &loop_summary.degraded_reasons, m2_reason,
             ))
         } else { m2_reason },
-        area_checks_unavailable_reason: is_paper_layout
-            .then_some("paperspace_sheet_units_not_building_m2"),
         leaders_total,
         leaders_truncated,
         loops_total,
