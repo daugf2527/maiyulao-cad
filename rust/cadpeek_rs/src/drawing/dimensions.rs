@@ -462,39 +462,93 @@ pub(super) fn styles(
     styles: Vec<super::schema::Style>,
 ) -> Result<(), String> {
     use super::entities::{positive, valid_name};
+
     for s in styles {
+        let based_on = s.based_on.as_deref();
+        let has_source = based_on.is_some();
         if !valid_name(&s.name)
             || doc.dim_styles.contains(&s.name)
-            || !(0..=8).contains(&s.decimals.unwrap_or(3))
+            || s.decimals.is_some_and(|d| !(0..=8).contains(&d))
         {
             return Err("invalid dimension style name or decimals".into());
         }
+        if !has_source && s.text_height.is_none() {
+            return Err("text_height is required unless based_on is set".into());
+        }
+
+        let source_name = based_on.unwrap_or("Standard");
         let mut style = doc
             .dim_styles
-            .get("Standard")
-            .ok_or("missing Standard")?
+            .get(source_name)
+            .ok_or_else(|| {
+                if has_source {
+                    format!("unknown dimension style: {source_name}")
+                } else {
+                    "missing Standard".to_string()
+                }
+            })?
             .clone();
+
         style.handle = doc.allocate_handle();
         style.name = s.name;
-        // The sizes given are drawing sizes, whatever scale Standard has.
-        style.dimscale = 1.;
-        style.annotative = false;
-        let h = positive(s.text_height, "text_height")?;
-        style.dimtxt = h;
-        style.dimasz = positive(s.arrow_size.unwrap_or(h * 0.7), "arrow_size")?;
-        style.dimdec = s.decimals.unwrap_or(3);
-        style.dimadec = style.dimdec;
-        style.dimtsz = match s.arrow_type.as_deref() {
-            Some("architectural_tick") => style.dimasz,
-            None | Some("closed_filled") => 0.,
-            _ => return Err("invalid arrow_type".into()),
-        };
-        style.dimexe = s.extension_length.unwrap_or(h * 0.5);
-        style.dimexo = s.extension_offset.unwrap_or(h * 0.25);
-        style.dimgap = s.text_gap.unwrap_or(style.dimgap);
+
+        if !has_source {
+            // Preserve the established behavior for styles created from Standard:
+            // sizes are drawing sizes and the default DIMSCALE is one.
+            style.dimscale = 1.;
+            style.annotative = false;
+        }
+        if let Some(scale) = s.scale {
+            style.dimscale = positive(scale, "scale")?;
+            style.annotative = false;
+        }
+
+        if let Some(text_height) = s.text_height {
+            style.dimtxt = positive(text_height, "text_height")?;
+        }
+        let h = style.dimtxt;
+
+        if let Some(arrow_size) = s.arrow_size {
+            style.dimasz = positive(arrow_size, "arrow_size")?;
+        } else if !has_source {
+            style.dimasz = positive(h * 0.7, "arrow_size")?;
+        }
+
+        if let Some(decimals) = s.decimals {
+            style.dimdec = decimals;
+            style.dimadec = decimals;
+        } else if !has_source {
+            style.dimdec = 3;
+            style.dimadec = style.dimdec;
+        }
+
+        if let Some(arrow_type) = s.arrow_type.as_deref() {
+            style.dimtsz = match arrow_type {
+                "architectural_tick" => style.dimasz,
+                "closed_filled" => 0.,
+                _ => return Err("invalid arrow_type".into()),
+            };
+        } else if !has_source {
+            style.dimtsz = 0.;
+        }
+
+        if let Some(extension_length) = s.extension_length {
+            style.dimexe = extension_length;
+        } else if !has_source {
+            style.dimexe = h * 0.5;
+        }
+        if let Some(extension_offset) = s.extension_offset {
+            style.dimexo = extension_offset;
+        } else if !has_source {
+            style.dimexo = h * 0.25;
+        }
+        if let Some(text_gap) = s.text_gap {
+            style.dimgap = text_gap;
+        }
         if style.dimexe < 0. || style.dimexo < 0. || style.dimgap < 0. {
             return Err("negative dimension style spacing".into());
         }
+
         doc.dim_styles.add(style).map_err(|e| e.to_string())?;
     }
     Ok(())
