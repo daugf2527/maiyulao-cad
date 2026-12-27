@@ -772,6 +772,7 @@ fn inspect_with_rows_inner(
         entity_types: accum.entity_types,
         layers_counts: accum.layers_counts,
         aci_counts: accum.aci_counts,
+        linetype_counts: accum.linetype_counts,
         texts: lossless_texts,
         text_rows: sem.text_rows,
         vertical_labels: sem.vertical_labels,

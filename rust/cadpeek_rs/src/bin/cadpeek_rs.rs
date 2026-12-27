@@ -5099,6 +5099,7 @@ mod tests {
             entity_types: std::collections::BTreeMap::new(),
             layers_counts: std::collections::BTreeMap::new(),
             aci_counts: std::collections::BTreeMap::new(),
+            linetype_counts: std::collections::BTreeMap::new(),
             texts: Vec::new(),
             text_rows: Vec::new(),
             vertical_labels: Vec::new(),

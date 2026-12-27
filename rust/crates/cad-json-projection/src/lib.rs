@@ -420,7 +420,12 @@ pub fn apply_inspect_token_budget_map(
             pruned.push("elicitation_details".to_string());
         }
     }
-    for map_field in ["layers_counts", "aci_counts", "entity_types"] {
+    for map_field in [
+        "layers_counts",
+        "aci_counts",
+        "linetype_counts",
+        "entity_types",
+    ] {
         if cur_len(obj) <= max_bytes {
             break;
         }

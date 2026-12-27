@@ -221,6 +221,7 @@ pub struct InspectBody<'a> {
     pub entity_types: &'a BTreeMap<String, usize>,
     pub layers_counts: &'a BTreeMap<String, usize>,
     pub aci_counts: &'a BTreeMap<u16, usize>,
+    pub linetype_counts: &'a BTreeMap<String, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
     pub texts: &'a [TextItem],
@@ -358,6 +359,7 @@ impl<'a> InspectBody<'a> {
             entity_types: &res.entity_types,
             layers_counts: &res.layers_counts,
             aci_counts: &res.aci_counts,
+            linetype_counts: &res.linetype_counts,
             hint,
             texts: &res.texts[..texts_total.min(cap)],
             vertical_labels: res.vertical_labels.as_slice(),

@@ -413,6 +413,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         entity_types: BTreeMap::new(),
         layers_counts: BTreeMap::new(),
         aci_counts: BTreeMap::new(),
+        linetype_counts: BTreeMap::new(),
         texts: vec![TextItem {
             x: 10.0,
             y: 20.0,

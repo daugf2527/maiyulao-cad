@@ -1141,6 +1141,9 @@ pub struct InspectOutput {
     pub entity_types: BTreeMap<String, usize>,
     pub layers_counts: BTreeMap<String, usize>,
     pub aci_counts: BTreeMap<u16, usize>,
+    /// Visible top-level objects by the linetype they are drawn with, after ByLayer.
+    #[serde(default)]
+    pub linetype_counts: BTreeMap<String, usize>,
     pub texts: Vec<TextItem>,
     #[serde(skip_serializing)]
     pub text_rows: Vec<TextRowItem>,

@@ -4,6 +4,7 @@
 use super::*;
 use acadrust::types::LineWeight;
 use acadrust::{Color, DxfVersion};
+use cad_kernel::LayerState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -96,6 +97,24 @@ fn linetype<'a>(doc: &'a CadDocument, name: &'a str) -> &'a str {
         .into_iter()
         .find(|fixed| name.eq_ignore_ascii_case(fixed))
         .unwrap_or_else(|| doc.line_types.get(name).map_or(name, |l| l.name.as_str()))
+}
+
+/// The linetype that a top-level object is drawn with, spelled as in the linetype table.
+/// ByBlock has no block to follow there, and draws like Continuous.
+pub fn effective_linetype<'a>(
+    doc: &'a CadDocument,
+    common: &'a EntityCommon,
+    layer: Option<&'a LayerState>,
+) -> &'a str {
+    let own = linetype(doc, &common.linetype);
+    let name = match (own, layer) {
+        ("ByLayer", Some(layer)) => linetype(doc, &layer.linetype),
+        _ => own,
+    };
+    match name {
+        "ByLayer" | "ByBlock" => linetype(doc, "Continuous"),
+        name => name,
+    }
 }
 
 /// The values of the object with this handle. `path` is the row's INSERT path: attributes are

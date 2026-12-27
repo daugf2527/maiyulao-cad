@@ -19,6 +19,7 @@ export type Inspect = {
     design_notes: { header?: string; text: string }[]
     native_tables: { table_title?: string; grid: (string | null)[][] }[]
     missing_shx_fonts?: string[]
+    linetype_counts?: Record<string, number>
     xrefs?: unknown[]
     needs_oda_fallback: boolean
     oda_fallback_reason: string | null

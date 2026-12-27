@@ -188,3 +188,63 @@ fn inspect_and_render_agree_on_missing_shx_fonts() {
         assert_eq!(missing_font_reasons(&rendered), [&expected], "{name}");
     }
 }
+
+/// `linetype_counts` shows what each object is drawn with, like `aci_counts` for color (#741).
+#[test]
+fn inspect_counts_effective_linetypes() {
+    let ws = hermetic_tempdir();
+    let spec = ws.path().join("lines.json");
+    let line = |y: f64, props: Value| {
+        let mut item = json!({"type": "line", "from": [0, y], "to": [100, y]});
+        item.as_object_mut()
+            .unwrap()
+            .extend(props.as_object().unwrap().clone());
+        item
+    };
+    let drawing = json!({
+        "units": "mm",
+        "linetypes": [
+            {"name": "DASHED", "pattern": [6, -3]},
+            {"name": "CENTER", "pattern": [12, -3, 3, -3]},
+            {"name": "UNUSED", "pattern": [1, -1]},
+        ],
+        "layers": [{"name": "AXIS", "linetype": "CENTER"}],
+        "entities": [
+            line(0., json!({"layer": "AXIS"})),
+            line(10., json!({"layer": "AXIS"})),
+            line(20., json!({"layer": "AXIS", "linetype": "DASHED"})),
+            line(30., json!({})),
+            line(40., json!({"linetype": "ByBlock"})),
+        ],
+    });
+    std::fs::write(&spec, drawing.to_string()).unwrap();
+    for format in ["dxf", "dwg"] {
+        let out = ws.path().join(format!("lines.{format}"));
+        run(&[
+            "annotate",
+            "--create",
+            path_str(&spec),
+            "-o",
+            path_str(&out),
+            "--json",
+        ]);
+        let expected = json!({"CENTER": 2, "Continuous": 2, "DASHED": 1});
+        assert_eq!(inspect(&out)["linetype_counts"], expected, "{format}");
+        let only = run(&[
+            "inspect",
+            path_str(&out),
+            "--fields",
+            "linetype_counts",
+            "--json",
+        ]);
+        assert_eq!(only["inspect"]["linetype_counts"], expected, "{format}");
+        assert!(only["inspect"].get("layers_counts").is_none(), "{only}");
+    }
+
+    // The table of this R14 drawing has CONTINUOUS. ByLayer and ByBlock use that name too.
+    let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs/sample_AC1014.dwg");
+    let counts = inspect(&public)["linetype_counts"].take();
+    assert_eq!(counts["CONTINUOUS"], 148, "{counts}");
+    assert!(counts.get("Continuous").is_none(), "{counts}");
+}

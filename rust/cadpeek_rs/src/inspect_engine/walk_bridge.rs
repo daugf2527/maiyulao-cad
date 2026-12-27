@@ -156,6 +156,13 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         *self.accum.entity_types.entry(dt.to_string()).or_insert(0) += 1;
         *self.accum.layers_counts.entry(ly.to_string()).or_insert(0) += 1;
         *self.accum.aci_counts.entry(aci).or_insert(0) += 1;
+        let layer = cad_kernel::layer_table::get_ascii_ci(&self.ctx.layer_states, ly);
+        let linetype = crate::scene_ir::effective_linetype(self.ctx.doc, e.common(), layer);
+        *self
+            .accum
+            .linetype_counts
+            .entry(linetype.to_string())
+            .or_insert(0) += 1;
 
         if let Some(eb) = annotated_entity_bbox(
             self.ctx.doc,
