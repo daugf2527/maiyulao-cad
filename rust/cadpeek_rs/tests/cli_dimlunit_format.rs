@@ -1,0 +1,176 @@
+#![cfg(feature = "cli")]
+use acadrust::{DwgReader, EntityType};
+use serde_json::json;
+use std::path::Path;
+
+fn fixture(rel: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(rel)
+}
+
+#[test]
+fn new_dimension_formats_using_style_dimlunit_dimfrac_dimzin() {
+    let src = fixture("public_dwgs/architectural_example-imperial.dwg");
+    assert!(src.is_file(), "missing fixture: {}", src.display());
+    let orig = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let arch = orig.dim_styles.get("Architectural").expect("Architectural style");
+    assert_eq!(arch.dimlunit, 4, "expected Architectural DIMLUNIT=4");
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("arch_dim.dwg");
+    let ver = _rust_core::scene_ir::drawing_snapshot_version(&src).unwrap();
+    let req = json!({
+        "snapshot_version": ver,
+        "operations": [{
+            "op": "add",
+            "layer": "0",
+            "type": "dimension",
+            "mode": "linear",
+            "axis": "x",
+            "from": [1008, 212.5],
+            "to": [1128, 212.5],
+            "dim_line_point": [1128, 188],
+            "style": "Architectural"
+        }]
+    });
+    let res = _rust_core::drawing::edit(src.to_str().unwrap(), &req, out.to_str().unwrap())
+        .expect("add Architectural dimension");
+    assert_eq!(res["readback_verified"], true, "{res}");
+
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let dim_hex = res["impact"]["added"][0].as_str().expect("added handle");
+    let dim_handle = acadrust::Handle::new(u64::from_str_radix(dim_hex, 16).unwrap());
+    let EntityType::Dimension(dim) = saved.get_entity(dim_handle).unwrap() else {
+        panic!("expected DIMENSION");
+    };
+    let block = saved.block_records.get(&dim.base().block_name).expect("dim block");
+    let texts: Vec<String> = block
+        .entity_handles
+        .iter()
+        .filter_map(|&h| match saved.get_entity(h) {
+            Some(EntityType::MText(t)) => Some(t.value.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 1, "expected 1 MText in dim block: {texts:?}");
+    let expected = match arch.dimzin & 3 {
+        0 | 2 => "10'",
+        _ => "10'-0\"",
+    };
+    assert!(
+        texts[0].ends_with(expected),
+        "expected dimension text ending with {expected:?} (dimlunit={}, dimdec={}, dimzin={}, dimfrac={}), got {:?}",
+        arch.dimlunit, arch.dimdec, arch.dimzin, arch.dimfrac, texts[0]
+    );
+}
+
+#[test]
+fn diameter_dimension_with_architectural_units_keeps_u00d8_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("dia_arch_src.dwg");
+    let out = dir.path().join("dia_arch_out.dwg");
+    let mut doc = acadrust::CadDocument::new();
+    let mut style = acadrust::tables::DimStyle::new("ARCH_DIA");
+    style.dimlunit = 4;
+    style.dimdec = 4;
+    style.dimzin = 1;
+    style.dimfrac = 2;
+    doc.dim_styles.add(style).unwrap();
+    acadrust::DwgWriter::write_to_file(&src, &doc).unwrap();
+
+    let ver = _rust_core::scene_ir::drawing_snapshot_version(&src).unwrap();
+    let res = _rust_core::drawing::edit(
+        src.to_str().unwrap(),
+        &json!({
+            "snapshot_version": ver,
+            "operations": [{
+                "op": "add",
+                "type": "dimension",
+                "mode": "diameter",
+                "layer": "0",
+                "style": "ARCH_DIA",
+                "from": [0, 0],
+                "to": [120, 0]
+            }]
+        }),
+        out.to_str().unwrap(),
+    )
+    .expect("add diameter arch dim");
+    assert_eq!(res["readback_verified"], true, "{res}");
+
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let dim = saved
+        .entities()
+        .find_map(|e| match e {
+            EntityType::Dimension(d) => Some(d),
+            _ => None,
+        })
+        .expect("diameter dim");
+    let block = saved.block_records.get(&dim.base().block_name).expect("dim block");
+    let texts: Vec<String> = block
+        .entity_handles
+        .iter()
+        .filter_map(|&h| match saved.get_entity(h) {
+            Some(EntityType::MText(t)) => Some(t.value.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        !texts[0].contains('\u{2205}') && !texts[0].contains("\\U+2205"),
+        "must not leak U+2205: {:?}",
+        texts[0]
+    );
+    assert!(
+        texts[0].contains('\u{00d8}') || texts[0].contains("\\U+00D8"),
+        "must contain U+00D8: {:?}",
+        texts[0]
+    );
+    assert!(
+        texts[0].ends_with("20'-0\""),
+        "must format 240\" diameter as 20'-0\": {:?}",
+        texts[0]
+    );
+}
+
+#[test]
+fn matches_real_autodesk_architectural_annotation_fixture_style() {
+    let src = fixture("annotations/architectural_-_annotation_scaling_and_multileaders.dwg");
+    if !src.is_file() {
+        return;
+    }
+    let orig = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let sample: Vec<(f64, String, String)> = orig
+        .entities()
+        .filter_map(|e| {
+            let EntityType::Dimension(d) = e else { return None };
+            let block = orig.block_records.get(&d.base().block_name)?;
+            let text = block.entity_handles.iter().find_map(|&h| match orig.get_entity(h) {
+                Some(EntityType::MText(t)) => Some(t.value.clone()),
+                _ => None,
+            })?;
+            Some((d.measurement(), d.base().style_name.clone(), text))
+        })
+        .take(5)
+        .collect();
+    assert!(!sample.is_empty(), "expected dimensions in fixture");
+    let mut checked = 0usize;
+    for (m, style_name, autocad_text) in sample {
+        let style = orig.dim_styles.get(&style_name).expect("dim style");
+        if style.dimlunit == 4 && style.dimfrac == 2 && style.dimzin == 1 {
+            let feet = (m / 12.0).round() as i64;
+            let expected = if (m - 4.0).abs() < 1e-6 {
+                "0'-4\"".to_owned()
+            } else {
+                format!("{feet}'-0\"")
+            };
+            if (m - 4.0).abs() < 1e-6 || (m - 12.0).abs() < 1e-6 || (m - 108.0).abs() < 1e-6 {
+                assert!(
+                    autocad_text.contains(&expected),
+                    "fixture text {autocad_text:?} missing {expected:?} for m={m}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 3, "expected >=3 checked Architectural fixture dimensions, got {checked}");
+}
