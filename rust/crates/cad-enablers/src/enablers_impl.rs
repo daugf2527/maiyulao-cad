@@ -6,12 +6,19 @@
 //! 3. [`Civil3dEnabler`]: AutoCAD Civil 3D (`AECC_*`) TIN surfaces, alignments, profiles, pipes.
 //! 4. [`Map3dEnabler`]: AutoCAD Map 3D (`DMMAP*`, `ADE_OBJECTDATA`, `ACMAP*`) GIS feature entities.
 
-use acadrust::classes::arch::ArchKind;
-use acadrust::classes::civil::CivilKind;
-use acadrust::classes::{arch, civil, map3d};
+use acadrust::classes::aec;
+use acadrust::classes::aec::arch::ArchKind;
+use acadrust::classes::aec::civil::CivilKind;
+use acadrust::classes::aec::{arch, civil};
+use acadrust::classes::map3d;
 use acadrust::entities::proxy_graphics::{
     CheckedProxyGraphicRecord, CheckedProxyGraphics, ProxyGraphicCommand,
 };
+
+fn is_architecture_name(dxf_name: &str) -> bool {
+    let upper = dxf_name.trim().to_ascii_uppercase();
+    upper.starts_with("AEC") || upper.starts_with("AAEC") || upper.starts_with("ABST_")
+}
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::objects::ObjectDataValue;
 use acadrust::CadDocument;
@@ -508,7 +515,7 @@ impl CustomObjectEnabler for AcadArchEnabler {
         if civil::is_civil_name(d) || d_up.starts_with("AECC_") || c.starts_with("AECCDB") {
             return false;
         }
-        arch::is_architecture_name(d) || d_up.starts_with("AEC_") || c.starts_with("AECDB")
+        is_architecture_name(d) || d_up.starts_with("AEC_") || c.starts_with("AECDB")
     }
 
     fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput {
@@ -824,9 +831,9 @@ fn count_overflow_custom_entity(
     let has_od = !doc.object_data(ent.common().handle).is_empty();
     let lookup_names = match ent {
         EntityType::Extended(ex) => match &ex.data {
-            ExtendedEntityData::Arch(data) => {
-                Some((data.dxf_name.as_str(), data.cpp_class_name.as_str()))
-            }
+            other if other.toolset_record().is_some() => other
+                .toolset_record()
+                .map(|(_, data)| (data.dxf_name.as_str(), data.cpp_class_name.as_str())),
             ExtendedEntityData::Proxy(p) => {
                 let dxf_name = if !p.dxf_subclass.trim().is_empty() {
                     p.dxf_subclass.trim()
@@ -1070,7 +1077,10 @@ pub fn decode_document_custom_entities_with_registry(
 
         match ent {
             EntityType::Extended(ex) => match &ex.data {
-                ExtendedEntityData::Arch(data) => {
+                other if other.toolset_record().is_some() => {
+                    let Some((_, data)) = other.toolset_record() else {
+                        continue;
+                    };
                     if let Some(civil_kind) = data.civil_kind() {
                         let mut cobj = serde_json::Map::new();
                         cobj.insert("native_decoded".into(), json!(true));
@@ -1117,7 +1127,7 @@ pub fn decode_document_custom_entities_with_registry(
                     } else {
                         let mut aobj = serde_json::Map::new();
                         aobj.insert("native_decoded".into(), json!(true));
-                        aobj.insert("native_arch_kind".into(), json!(format!("{:?}", data.kind)));
+                        aobj.insert("native_arch_kind".into(), json!(format!("{:?}", arch::kind_of(&data.dxf_name).unwrap_or(ArchKind::Other))));
                         if !data.profiles.is_empty() {
                             aobj.insert("profile_count".into(), json!(data.profiles.len()));
                         }
@@ -1157,7 +1167,7 @@ pub fn decode_document_custom_entities_with_registry(
                                 json!({ "length": mb.length, "breadth": mb.breadth, "depth": mb.depth }),
                             );
                         }
-                        if let Some(mv) = arch::MvBlockRef::decode(data) {
+                        if let Some(mv) = aec::MvBlockRef::decode(data) {
                             aobj.insert(
                                 "mvblock".into(),
                                 json!({
@@ -1167,7 +1177,7 @@ pub fn decode_document_custom_entities_with_registry(
                                 }),
                             );
                         }
-                        let anchored = arch::entities_anchored_to(doc, ent.common().handle);
+                        let anchored = aec::entities_anchored_to(doc, ent.common().handle);
                         if !anchored.is_empty() {
                             let handles: Vec<String> =
                                 anchored.into_iter().map(|h| format!("{:X}", h.value())).collect();
