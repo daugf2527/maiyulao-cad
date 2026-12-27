@@ -10,7 +10,9 @@ There is one exception, because no CLI command tells these things. `server/drawi
 
 - an object's own colour, line type and line weight, and the codes inside a text
 - the texts that belong to a block
-- the line types and dimension styles in a drawing, and whether it shows line weights
+- the line types and dimension styles in a drawing, whether it shows line weights, and which size its patterns have (`$MEASUREMENT`)
+
+A new drawing also passes through a DXF copy once (`server/documents/newDrawing.ts`), only to turn the numbers of upright sizes along their line.
 
 Do not read anything else there. Remove it when `query` can answer this ([#452](https://github.com/daugf2527/maiyulao-cad/issues/452)).
 

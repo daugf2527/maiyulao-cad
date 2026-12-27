@@ -371,6 +371,10 @@ fn every_non_reserved_code_has_an_emitter() {
     for src in &crate_dirs {
         rust_sources(src, &mut files);
     }
+    let plugins = manifest.join("../plugins/domains");
+    if plugins.is_dir() {
+        rust_sources(&plugins, &mut files);
+    }
     let corpus: String = files
         .iter()
         .filter(|p| p.file_name().is_none_or(|name| name != "reason_codes.rs"))

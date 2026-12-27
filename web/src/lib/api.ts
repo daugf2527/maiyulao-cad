@@ -1,5 +1,6 @@
 import type { AiStatus, ChatEvent, Question, Reply } from '../../shared/chat.ts'
 import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, NoteText, Properties, SnapGeometry } from '../../shared/types.ts'
+import type { NewUnits } from '../../shared/blankSheet.ts'
 import type { Messages } from '../i18n/en.ts'
 import { lookUp } from './format.ts'
 import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types.ts'
@@ -77,6 +78,7 @@ export type ExportRequest = { kind: ExportKind; layout: string; notes: NoteText[
 export const api = {
   samples: () => get<string[]>('/samples'),
   openSample: (name: string) => post<Doc>(`/samples?${new URLSearchParams({ name })}`),
+  newDrawing: (units: NewUnits) => post<Doc>(`/docs/new?${new URLSearchParams({ units })}`),
   openFile: (file: File) => post<Doc>(`/docs?${new URLSearchParams({ name: file.name })}`, file),
   inspect: (id: string, layout: string, signal: AbortSignal) => get<Inspect>(`/docs/${id}/inspect`, { layout }, signal),
   drawing: (id: string, layout: string, theme: Theme, signal: AbortSignal) =>

@@ -1,10 +1,12 @@
 import path from 'node:path'
 import { MAX_TARGETS, type EachAction, type EditRequest, type EditTarget } from '../../shared/types.ts'
-import { CliError, runCli, type Json } from '../cli/run.ts'
+import { CliError, type Json } from '../cli/run.ts'
 import { createDoc, withTemp, type StoredDoc } from '../documents/store.ts'
 import { fingerprint, keepFingerprint } from '../documents/fingerprint.ts'
+import { canOrder } from '../cli/drawOrder.ts'
 import { leaveOut } from './leaveOut.ts'
 import { additions, curveOperation, eachOperation } from './operations.ts'
+import { runEdit } from './runEdit.ts'
 import { blamed, explain } from './refusal.ts'
 
 /** Finding what is protected in a large selection takes many runs. After this long, a smaller selection is the better answer. */
@@ -27,11 +29,11 @@ async function changeEach(doc: StoredDoc, action: EachAction, targets: EditTarge
   const write = async (out: string) => {
     const attempt = async (left: EditTarget[], last: boolean) => {
       const steps = eachOperation(action, left)
-      const input = JSON.stringify({ snapshot_version, operations: steps.map((step) => step.operation) })
+      const input = { snapshot_version, operations: steps.map((step) => step.operation) }
       // The person's selection alone gets all the time it needs. The limit is for looking for protected objects.
       const signal = AbortSignal.any(reason ? [asker, stop.signal, late] : [asker, stop.signal])
       try {
-        const edit = (file: string) => runCli(['annotate', doc.file, '--edit', '-', `--out=${file}`], { signal, input })
+        const edit = (file: string) => runEdit(doc.file, file, input, signal)
         if (last) written = await edit(out)
         else await withTemp(doc, { ext: path.extname(doc.file), bytes: doc.bytes, write: edit, read: async () => {} })
         return { handles: new Set<string>(), linked: false }
@@ -60,11 +62,17 @@ async function changeEach(doc: StoredDoc, action: EachAction, targets: EditTarge
 
 /** Makes a new version when everything in the edit belongs together, so the CLI does all of it or nothing. */
 async function changeTogether(doc: StoredDoc, operations: object[], signal: AbortSignal) {
-  const input = JSON.stringify({ snapshot_version: await fingerprint(doc, signal), operations })
+  const input = { snapshot_version: await fingerprint(doc, signal), operations }
   let written: Json = {}
   try {
     const next = await createDoc(doc.name, doc, async (out) => {
-      written = await runCli(['annotate', doc.file, '--edit', '-', `--out=${out}`], { signal, input })
+      written = await runEdit(doc.file, out, input, signal)
+      // Repeating Front on the top object must not take an Undo step. A hatch also
+      // reports a draw_order result, but the addition itself always counts.
+      const { changes } = written
+      if (Array.isArray(changes) && changes.length === 1 && changes[0]?.op === 'draw_order' && changes[0].changed === false) {
+        throw new CliError('EDIT_SAME_ORDER', 'These objects are already in that order.')
+      }
     })
     keepFingerprint(next, written)
     return { doc: next, skipped: [] }
@@ -73,10 +81,15 @@ async function changeTogether(doc: StoredDoc, operations: object[], signal: Abor
   }
 }
 
-export function editDoc(doc: StoredDoc, { action, targets }: EditRequest, asker: AbortSignal) {
+export async function editDoc(doc: StoredDoc, { action, targets }: EditRequest, asker: AbortSignal) {
   switch (action.op) {
-    case 'add':
-      return changeTogether(doc, additions(action), asker)
+    case 'add': {
+      const order = action.shapes.some((shape) => shape.type === 'hatch') && await canOrder(asker)
+      return changeTogether(doc, additions(action, order), asker)
+    }
+    case 'draw_order':
+      if (!(await canOrder(asker))) throw new CliError('EDIT_NEEDS_DRAW_ORDER', 'Draw order requires maiyulao-cad 12.5.0 or newer.')
+      return changeTogether(doc, [curveOperation(action, targets)], asker)
     case 'offset':
     case 'extend':
     case 'break':

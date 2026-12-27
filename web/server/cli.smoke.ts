@@ -55,7 +55,7 @@ const open = async (sample: string) => (await (await post(`/samples?name=${sampl
 
 const line = { type: 'line', from: [10, 10], to: [60, 10] }
 const FILES = {
-  pdf: '%PDF', 'pdf-all': '%PDF', svg: '<?xml', png: '\u0089PNG', 'csv-blocks': '', 'csv-layers': '', 'notes-dwg': 'AC10', 'notes-dxf': '  0', drawing: 'AC10',
+  pdf: '%PDF', 'pdf-all': '%PDF', svg: '<?xml', png: '\u0089PNG', 'csv-blocks': '', 'csv-layers': '', 'notes-dwg': 'AC10', 'notes-dxf': '  0', drawing: 'AC10', dxf: '  0',
 }
 
 test('a drawing is read, changed, compared and saved', { timeout: 90_000 }, async () => {
@@ -97,6 +97,18 @@ test('a drawing is read, changed, compared and saved', { timeout: 90_000 }, asyn
   assert.equal(left.length, 3, left.join(', '))
 })
 
+test('a partial move cannot detach the two outlines of a linked hatch', { timeout: 60_000 }, async () => {
+  const doc = await open('map-of-uae.dwg')
+  // HATCH 4DCF5 needs both boundaries, as in test_native_safe_edit_p0.py.
+  const move = (...handles: string[]) => post(`/docs/${doc.id}/edit`, {
+    action: { op: 'move', delta: [5, 0] },
+    targets: handles.map((handle_hex) => ({ handle_hex, etype: 'LWPOLYLINE' })),
+  })
+  await assert.rejects(move('4DCF6'), /EDIT_LINKED/)
+  const result = (await (await move('4DCF6', '4DD00')).json()) as EditResult
+  assert.deepEqual(result.skipped, [])
+})
+
 test('a pattern has the lines it should have, and a corner is trimmed', { timeout: 60_000 }, async () => {
   const doc = await open('title_block-iso.dwg')
   const edit = async (id: string, action: object, targets: object[] = []) => (await (await post(`/docs/${id}/edit`, { action, targets })).json()) as EditResult
@@ -126,6 +138,39 @@ test('a pattern has the lines it should have, and a corner is trimmed', { timeou
   // Both lines end at the crossing, and the helper lines are gone.
   assert.equal(rest.length, 2)
   assert.ok(rest.every(({ bbox }) => Math.abs(bbox[2] - meet[0]!) < 0.01))
+})
+
+test('a hatch starts behind a line and DR changes the actual drawing order', { timeout: 60_000 }, async () => {
+  const doc = await open('title_block-iso.dwg')
+  const edit = async (id: string, action: object, targets: object[] = []) => (await (await post(`/docs/${id}/edit`, { action, targets })).json()) as EditResult
+  const render = (id: string) => get<Drawing>(`/docs/${id}/drawing?layout=Model&theme=light`)
+  const order = ({ svg }: Drawing) => svg.match(/#ff0000|#0000ff/g)
+  const blue = '#0000ff'
+  const red = '#ff0000'
+  const stroke = { type: 'line', from: [1000, 50], to: [1100, 50] }
+  const fill = { type: 'hatch', points: [[1000, 0], [1100, 0], [1100, 100], [1000, 100]], bulges: [0, 0, 0, 0], holes: [], hole_bulges: [], pattern: 'SOLID' }
+  const first = await edit(doc.id, { op: 'add', layer: '0', color: 5, shapes: [stroke] })
+  const made = await edit(first.doc.id, { op: 'add', layer: '0', color: 1, shapes: [fill] })
+  const { entities } = await get<{ entities: Entity[] }>(`/docs/${made.doc.id}/at?layout=Model&bbox=990,-10,1110,110&many=1`)
+  const hatch = entities.find(({ etype }) => etype === 'HATCH')!
+  const line = entities.find(({ etype }) => etype === 'LINE')!
+  const drawing = await render(made.doc.id)
+  if (drawing.canOrder === false) {
+    assert.deepEqual(order(drawing), [blue, red])
+    await assert.rejects(edit(made.doc.id, { op: 'draw_order', to: 'back' }, [hatch]), /EDIT_NEEDS_DRAW_ORDER/)
+    return
+  }
+  assert.deepEqual(order(drawing), [red, blue])
+  // A no-op must leave Undo pointing at the hatch itself.
+  await assert.rejects(edit(made.doc.id, { op: 'draw_order', to: 'back' }, [hatch]), /EDIT_SAME_ORDER/)
+  const front = await edit(made.doc.id, { op: 'draw_order', to: 'front' }, [hatch])
+  assert.deepEqual(order(await render(front.doc.id)), [blue, red])
+  const under = await edit(front.doc.id, { op: 'draw_order', below: [line.handle_hex] }, [hatch])
+  assert.deepEqual(order(await render(under.doc.id)), [red, blue])
+  const back = await edit(under.doc.id, { op: 'draw_order', to: 'back' }, [line])
+  assert.deepEqual(order(await render(back.doc.id)), [blue, red])
+  const erased = await edit(back.doc.id, { op: 'delete' }, [line])
+  assert.deepEqual(order(await render(erased.doc.id)), [red])
 })
 
 test('the AI gets real numbers, also after a change, and cannot leave its folder', { timeout: 90_000 }, async () => {
@@ -170,6 +215,57 @@ test('a text with several lines is still there after saving and opening again', 
   assert.equal(entities[0]!.text, value.replace('\n\n', '\n'))
   const { own } = await get<Properties>(`/docs/${again.id}/properties`)
   assert.equal(own[entities[0]!.handle_hex]?.text, value)
+})
+
+test('a new drawing is an empty sheet that can be drawn on, emptied again and saved', { timeout: 90_000 }, async () => {
+  await Promise.all([['mm', 'Millimeters', [0, 0, 20_000, 12_000], 250], ['in', 'Inches', [0, 0, 720, 480], 9]].map(async ([units, name, box, height]) => {
+    const doc = (await (await post(`/docs/new?units=${units}`)).json()) as Doc
+    assert.equal(doc.name, 'Drawing1.dwg')
+    const about = <T>(id: string, what: string) => get<T>(`/docs/${id}/${what}?layout=Model`)
+    // Nothing asks for the empty sheet in a special way, so every panel has to work with it.
+    const [picture, measure, table, { dimStyle, dimStyles }] = await Promise.all([
+      about<Drawing>(doc.id, 'drawing'), about<{ units: { name: string }; total_visible_entities: number }>(doc.id, 'measure'),
+      about<LayerInfo[]>(doc.id, 'layer-table'), about<Properties>(doc.id, 'properties'),
+      ...['inspect', 'layers', 'rooms', 'audit', 'snap'].map((what) => about(doc.id, what)),
+    ])
+    assert.equal(picture.unseen, undefined)
+    assert.deepEqual([picture.bbox, picture.elements, measure.units.name, measure.total_visible_entities], [box, 0, name, 0])
+    assert.deepEqual(table.map((layer) => layer.name), ['0', 'Wall', 'Door', 'Window', 'Furniture', 'Dimension', 'Text'])
+    assert.equal(dimStyles.find((style) => style.name === dimStyle)?.height, height)
+
+    const drawn = ((await (await post(`/docs/${doc.id}/edit`, { action: { op: 'add', layer: 'Wall', shapes: [line] }, targets: [] })).json()) as EditResult).doc
+    assert.equal((await about<Drawing>(drawn.id, 'drawing')).elements, 1)
+    // The number of an upright size runs up along its line, as on the plan of an architect.
+    const upright = { type: 'dimension', mode: 'linear', axis: 'y', from: [0, 0], to: [0, 4000], dim_line_point: [-600, 4000], text_middle_point: [-850, 2000], style: dimStyle }
+    const sized = ((await (await post(`/docs/${doc.id}/edit`, { action: { op: 'add', layer: 'Dimension', shapes: [upright] }, targets: [] })).json()) as EditResult).doc
+    const number = (await (await post(`/docs/${sized.id}/export`, { kind: 'dxf', layout: 'Model', notes: [], includeAudit: false })).text()).split(/\r?\n/)
+    const direction = number.slice(number.indexOf('AcDbMText'))
+    assert.deepEqual(['11', '21'].map((code) => Math.round(Number(direction[direction.findIndex((one, i) => i % 2 === 1 && one.trim() === code) + 1]))), [0, 1])
+    const { entities } = await get<{ entities: Entity[] }>(`/docs/${drawn.id}/at?layout=Model&bbox=9,9,61,11`)
+    const targets = entities.map(({ handle_hex, etype }) => ({ handle_hex, etype }))
+    const emptied = ((await (await post(`/docs/${drawn.id}/edit`, { action: { op: 'delete' }, targets })).json()) as EditResult).doc
+    assert.deepEqual((await about<Drawing>(emptied.id, 'drawing')).bbox, box)
+
+    const save = async (kind: string) => post(`/docs/${drawn.id}/export`, { kind, layout: 'Model', notes: [], includeAudit: false })
+    const [dwg, dxf] = await Promise.all([save('drawing'), save('dxf')])
+    assert.match(dwg.headers.get('content-disposition')!, /Drawing1\.dwg/)
+    const text = await dxf.text()
+    assert.ok(text.includes('AcDbLine') && !text.includes('AI_REVIEW_NOTES'))
+  }))
+  await assert.rejects(post('/docs/new?units=km'), /BAD_REQUEST/)
+})
+
+test('a Model with objects that nobody can see is not taken for an empty one', { timeout: 60_000 }, async () => {
+  const dxf = (off: boolean) => ['0', 'SECTION', '2', 'HEADER', '9', '$ACADVER', '1', 'AC1015', '9', '$MEASUREMENT', '70', '0', '0', 'ENDSEC', '0', 'SECTION', '2', 'TABLES', '0', 'TABLE', '2', 'LAYER',
+    '0', 'LAYER', '2', 'Wall', '70', '0', '62', off ? '-7' : '7', '6', 'CONTINUOUS', '0', 'ENDTAB', '0', 'ENDSEC', '0', 'SECTION', '2', 'ENTITIES',
+    '0', 'LINE', '5', '1F', '8', 'Wall', '10', '0', '20', '0', '11', '50', '21', '10', '0', 'ENDSEC', '0', 'EOF', ''].join('\n')
+  const [hidden, shown] = await Promise.all([true, false].map(async (off) => {
+    const doc = (await (await ask('/docs?name=plan.dxf', { method: 'POST', body: dxf(off) })).json()) as Doc
+    const { inchPatterns } = await get<Properties>(`/docs/${doc.id}/properties?layout=Model`)
+    assert.equal(inchPatterns, true)
+    return get<Drawing>(`/docs/${doc.id}/drawing?layout=Model`)
+  }))
+  assert.deepEqual([hidden!.elements, hidden!.unseen, shown!.unseen], [0, true, undefined])
 })
 
 test('every drawing is deleted when the program is stopped', { timeout: 20_000, skip: process.platform === 'win32' && 'Windows has no SIGTERM' }, async () => {

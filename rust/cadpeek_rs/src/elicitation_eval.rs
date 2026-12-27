@@ -1151,7 +1151,7 @@ pub fn build_scene_summary_from_scene(
     let frames_brief = signals.frames_brief.clone();
     let detected_frame_count = frames_brief.len();
 
-    let enabler_reg = crate::domains::default_enabler_registry();
+    let enabler_reg = crate::plugin_host::default_enabler_registry();
     let custom_classes: Vec<String> = if let Some(d) = doc {
         d.classes
             .iter()
@@ -1252,7 +1252,7 @@ pub fn build_scene_summary_from_scene(
         degraded_reasons,
     };
     if need_domain {
-        view.domain_scores = crate::domains::default_domain_analyzer_registry().score_all(&view);
+        view.domain_scores = crate::plugin_host::default_domain_analyzer_registry().score_all(&view);
     }
     view
 }
@@ -1319,7 +1319,7 @@ pub fn build_scene_summary(
         ..SceneSummaryView::default()
     };
     if matches!(questions, None | Some(VerbKind::Measure | VerbKind::Audit)) {
-        view.domain_scores = crate::domains::default_domain_analyzer_registry().score_all(&view);
+        view.domain_scores = crate::plugin_host::default_domain_analyzer_registry().score_all(&view);
     }
     view
 }
@@ -1534,6 +1534,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "domain-packs")]
     #[test]
     fn test_p1_domain_analyzers_and_diesel_field_decode_ctx_wiring() {
         use acadrust::entities::Text;
@@ -1584,6 +1585,7 @@ mod tests {
             t.common.xdictionary_handle = Some(xdict_h);
         }
 
+        crate::ensure_domain_hooks_registered();
         let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
         let resolved = ctx.resolve_entity_field_text(&doc, Some(xdict_h), "");
         assert_eq!(

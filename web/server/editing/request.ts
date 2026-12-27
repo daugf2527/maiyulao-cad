@@ -64,6 +64,11 @@ function parseChange(raw: Raw): ChangeAction | null {
   const { distance, distance2, side, to, at, tolerance, radius, picks, cuts } = raw
   const copy = isVec(copy_at) ? { copy_at } : {}
   switch (op) {
+    case 'draw_order': {
+      const { below } = raw
+      if (below === undefined) return isOneOf(to, ['front', 'back'] as const) ? { op, to } : null
+      return to === undefined && isList(below, isHandle) && below.length > 0 ? { op, below } : null
+    }
     case 'delete':
       return { op }
     case 'set': {
@@ -112,10 +117,16 @@ const parseTargets = (value: unknown): EditTarget[] =>
 
 function countOf(action: EditAction, targets: EditTarget[]): number {
   if (action.op === 'add') return action.shapes.length
+  if (action.op === 'draw_order' && 'below' in action) return Math.max(targets.length, action.below.length)
   return action.op === 'cuts' ? Math.max(action.cuts.length, targets.length) : targets.length
 }
-/** A cut of an object that was not chosen would be left out without a word. */
+/** Check the two selections together. A cut can only name a target, a reference must be separate. */
 function isAboutTargets(action: ChangeAction, targets: EditTarget[]): boolean {
+  if (action.op === 'draw_order') {
+    // A different spelling of the same hex handle still refers to the same object.
+    const all = [...targets.map(({ handle_hex }) => handle_hex), ...('below' in action ? action.below : [])]
+    return new Set(all.map((id) => id.toUpperCase().replace(/^0+/, ''))).size === all.length
+  }
   const chosen = new Set(targets.map(({ handle_hex }) => handle_hex))
   return action.op !== 'cuts' || action.cuts.every(({ handle_hex }) => chosen.has(handle_hex))
 }

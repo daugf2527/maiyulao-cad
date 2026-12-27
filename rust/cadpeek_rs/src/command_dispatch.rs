@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use cad_enablers::DynamicBlockInstanceInfo;
+use cad_plugin_api::DynamicBlockInstanceInfo;
 use cad_plugin_api::{RulePack, VerbKind};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -27,12 +27,11 @@ use crate::batch_frames::{
     BatchCatalogOutcome, FramesOutput, SplitFramesOutcome,
 };
 use crate::dimensions_scale::StatsOutput;
-use crate::domains::aec::{self, AxisGrid, AxisLocation, CrossCheckReport, OverlayCheckReport};
-use crate::domains::{
-    attach_axis_locations_to_json_with_pack, attach_axis_locations_with_grid,
-    compute_audit_domain_payload, AxisGridSummary, DomainAuditFilter, DomainAuditResult,
+use crate::plugin_host::{
+    attach_axis_locations_to_json_with_pack, attach_axis_locations_with_locator,
+    compute_audit_domain_payload, extract_point_locator_with_pack, AxisGridSummary,
+    BoxedPointLocator, DomainAuditFilter, DomainAuditResult,
 };
-use crate::domains::mcad::{self, PmiReport};
 use crate::elicitation_eval::{
     self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
 };
@@ -1038,10 +1037,10 @@ pub struct PreparedAuditLayout {
 }
 
 /// Strongly-typed outputs from [`build_audit_layout_value`] preserving compliance metrics,
-/// elicitation signals, and optional [`AxisGrid`] without reverse-scraping audit JSON.
+/// elicitation signals, and optional [`BoxedPointLocator`] without reverse-scraping audit JSON.
 pub struct BuiltAuditLayout {
     pub val: Value,
-    pub axis_grid: Option<AxisGrid>,
+    pub axis_grid: Option<BoxedPointLocator>,
     pub metrics: AuditComplianceMetrics,
     pub signals: SceneSummarySignals,
 }
@@ -1097,7 +1096,7 @@ pub fn audit_all_layouts<'a>(
                 domain_payload: &prepared.domain_result.payload,
                 extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
                 max_anomalies: opts.max_anomalies,
-                item_axis_grid: grid.as_deref(),
+                item_axis_grid: grid.as_deref().map(|v| v.as_ref()),
                 axis_grid_summary: summary,
                 native: None,
                 context: None,
@@ -1178,9 +1177,9 @@ pub fn prepare_audit_layout_with_precomputed(
     })
 }
 
-/// Resolve the active [`AxisGrid`] and optional [`AxisGridSummary`] for an audit layout:
+/// Resolve the active [`BoxedPointLocator`] and optional [`AxisGridSummary`] for an audit layout:
 /// - When `with_axes == true`, reuses the unfiltered AEC `axis_grid` or extracts one with
-///   `pack`, returning both the item-tagging grid and `axis_grid_summary`.
+///   `pack`, returning both the item-tagging locator and `axis_grid_summary`.
 /// - When `with_axes == false`, reuses only the filtered AEC axis grid (when `domain == "aec"`)
 ///   for anomaly `axis_location` tagging, omitting `axis_grid_summary`.
 pub fn resolve_audit_axis_grid<'a>(
@@ -1190,18 +1189,18 @@ pub fn resolve_audit_axis_grid<'a>(
     layout: &str,
     auto_rotate: bool,
     pack: &RulePack,
-) -> Result<(Option<Cow<'a, AxisGrid>>, Option<AxisGridSummary>), CadError> {
+) -> Result<(Option<Cow<'a, BoxedPointLocator>>, Option<AxisGridSummary>), CadError> {
     if with_axes {
         let grid = match domain_result.axis_grid.as_ref() {
             Some(g) => Cow::Borrowed(g),
-            None => Cow::Owned(aec::extract_axis_grid_rs_with_pack(
+            None => Cow::Owned(extract_point_locator_with_pack(
                 file,
                 layout,
                 auto_rotate,
                 Some(pack),
             )?),
         };
-        let summary = AxisGridSummary::from_grid(grid.as_ref());
+        let summary = grid.summary();
         Ok((Some(grid), Some(summary)))
     } else {
         Ok((
@@ -1256,7 +1255,7 @@ pub fn build_audit_layout_value(
         domain_payload: &prepared.domain_result.payload,
         extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
         max_anomalies: opts.max_anomalies,
-        item_axis_grid: prepared.domain_result.filtered_axis_grid.as_ref(),
+        item_axis_grid: prepared.domain_result.filtered_axis_grid.as_deref(),
         axis_grid_summary: None,
         native: None,
         context: None,
@@ -1272,12 +1271,12 @@ pub fn build_audit_layout_value(
     })
 }
 
-/// Attach axis locations to a built audit JSON value using its precomputed [`AxisGrid`]
+/// Attach axis locations to a built audit JSON value using its precomputed [`BoxedPointLocator`]
 /// (when available) or extracting the grid with the active [`RulePack`].
 pub fn attach_audit_axes_if_requested(
     val: &mut Value,
     with_axes: bool,
-    axis_grid: Option<&AxisGrid>,
+    axis_grid: Option<&BoxedPointLocator>,
     file: &str,
     layout: &str,
     auto_rotate: bool,
@@ -1287,7 +1286,7 @@ pub fn attach_audit_axes_if_requested(
         return Ok(());
     }
     if let Some(grid) = axis_grid {
-        attach_axis_locations_with_grid(val, grid);
+        attach_axis_locations_with_locator(val, grid.as_ref());
     } else {
         attach_axis_locations_to_json_with_pack(val, file, layout, auto_rotate, Some(pack))?;
     }
@@ -1820,7 +1819,7 @@ pub fn pyo3_audit_json(
             domain_payload: &prepared.domain_result.payload,
             extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
             max_anomalies: None,
-            item_axis_grid: prepared.domain_result.filtered_axis_grid.as_ref(),
+            item_axis_grid: prepared.domain_result.filtered_axis_grid.as_deref(),
             axis_grid_summary: None,
             native: Some(&native),
             context: envelope.as_ref(),
@@ -2615,143 +2614,17 @@ pub struct MeasureRoomsRequest<'a> {
 pub fn execute_measure_rooms(
     req: &MeasureRoomsRequest<'_>,
 ) -> Result<crate::response_envelope::MeasureRoomsBody, CadError> {
-    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
-    let cached = load_cad_doc_cached(req.file)?;
-    let (active_layout, _, _) =
-        resolve_measure_layout_with_reason(&cached.doc, req.layout, cached.layer_states())?;
-    let layer_set: std::collections::HashSet<String> = req
-        .layers
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let cached_scene = crate::scene_ir::load_or_build_scene_with_rotate(
-        req.file,
-        &active_layout,
-        req.auto_rotate,
-    )
-    .ok();
-    let cached_inspect = crate::inspect_impl(req.file, &active_layout, req.auto_rotate).ok();
-    // Both extractors inspect the same document. Keep the axis grid independent of the room pack.
-    let decoded = crate::domains::tarch::decode_tarch_entities(&cached.doc);
-    let axis_grid_opt = aec::extract_axis_grid_with_doc(
-        &cached.doc, Path::new(req.file), &active_layout, req.auto_rotate, Some(&decoded), None,
-    )
-    .ok()
-    .filter(|g| g.has_grid());
-    let excluded_table_bboxes = cached_inspect
-        .as_ref()
-        .map(|ins| {
-            crate::domains::room_reconcile::collect_excluded_table_bboxes(
-                &ins.native_tables,
-                &ins.grid_tables,
-                Some(req.pack),
-            )
-        })
-        .unwrap_or_default();
-
-    let mut vr = crate::domains::aec_rooms::extract_rooms_on_layers_with_context(
-        &cached.doc,
-        req.file,
-        &active_layout,
-        req.auto_rotate,
-        &crate::domains::aec_rooms::RoomExtractContext {
-            scene: cached_scene.as_deref(),
-            axis_grid: axis_grid_opt.as_ref(),
-            excluded_table_bboxes: &excluded_table_bboxes,
-            selected: &layer_set,
-            predecoded_tarch: Some(&decoded),
-            pack: Some(req.pack),
-            units,
-        },
-    )
-    .map_err(CadError::runtime)?;
-
-    if let Some((x0, y0, x1, y1)) = req.bbox {
-        vr.virtual_rooms.retain(|r| {
-            r.centroid[0] >= x0
-                && r.centroid[0] <= x1
-                && r.centroid[1] >= y0
-                && r.centroid[1] <= y1
-        });
-        vr.door_openings.retain(|d| {
-            d.xy[0] >= x0 && d.xy[0] <= x1 && d.xy[1] >= y0 && d.xy[1] <= y1
-        });
-        vr.virtual_rooms_total_area_m2 = if vr.unit_inferred || vr.virtual_rooms.is_empty() {
-            None
-        } else {
-            Some(
-                (vr.virtual_rooms
-                    .iter()
-                    .filter_map(|r| r.area_m2)
-                    .sum::<f64>()
-                    * 1000.0)
-                    .round()
-                    / 1000.0,
-            )
-        };
-    }
-
-    // Reconcile BEFORE optional `--no-vertices` stripping or `--limit` truncation so
-    // polygon-scoped seat counts and full schedule checks stay exact (reusing cached scene/inspect).
-    let rec = match (cached_inspect.as_ref(), cached_scene.as_ref()) {
-        (Some(ins), Some(sc)) => {
-            let block_pts: Vec<crate::domains::room_reconcile::PlanBlockPoint<'_>> = sc
-                .block_instances
-                .iter()
-                .map(crate::domains::room_reconcile::PlanBlockPoint::from)
-                .collect();
-            crate::domains::room_reconcile::reconcile_rooms_with_pack(
-                &vr.virtual_rooms,
-                &ins.native_tables,
-                &ins.grid_tables,
-                &block_pts,
-                Some(req.pack),
-            )
-        }
-        _ => crate::domains::room_reconcile::reconcile_rooms_for_file(
-            req.file,
-            &active_layout,
-            req.auto_rotate,
-            &vr.virtual_rooms,
-            Some(req.pack),
-        ),
-    };
-    let room_reconciliation = (rec.schedule_tables_found > 0).then_some(rec);
-
-    let total = vr.virtual_rooms.len();
-    let truncated = req.limit > 0 && total > req.limit;
-    if truncated {
-        vr.virtual_rooms.truncate(req.limit);
-    }
-    if !req.include_vertices {
-        for r in &mut vr.virtual_rooms {
-            r.vertices.clear();
-            r.holes.clear();
-        }
-    }
-    let returned = vr.virtual_rooms.len();
-    let rooms_meta = crate::domains::VirtualRoomsMeta::from_report(&vr);
-    let mut degraded_reasons = vr.degradation.degraded_reasons.clone();
-    crate::dimensions_scale::append_pdf_degraded_reasons(&mut degraded_reasons, &cached.probe);
-    let degraded = vr.degradation.degraded || !degraded_reasons.is_empty();
-    let degraded_hints =
-        crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);
-
-    Ok(crate::response_envelope::MeasureRoomsBody {
-        active_layout,
-        total,
-        returned,
-        truncated,
-        rooms_count: total,
-        rooms_total_area_m2: vr.virtual_rooms_total_area_m2,
-        rooms_meta,
-        rooms: vr.virtual_rooms,
-        door_openings: vr.door_openings,
-        room_reconciliation,
-        degraded,
-        degraded_reasons,
-        degraded_hints,
+    crate::plugin_host::execute_measure_rooms(&crate::plugin_host::MeasureRoomsArgs {
+        file: req.file,
+        layout: req.layout,
+        auto_rotate: req.auto_rotate,
+        layers: req.layers,
+        bbox: req.bbox,
+        include_vertices: req.include_vertices,
+        limit: req.limit,
+        unit: req.unit,
+        scale: req.scale,
+        pack: req.pack,
     })
 }
 
@@ -2959,28 +2832,16 @@ pub struct AxesRequest<'a> {
     pub ctx: ContextOpts<'a>,
 }
 
-pub fn execute_axes(req: AxesRequest<'_>) -> Result<(AxisGrid, Option<AxisLocation>, Value), CadError> {
-    #[derive(Serialize)]
-    struct AxisGridWithLocated<'a> {
-        #[serde(flatten)]
-        grid: &'a AxisGrid,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        located: Option<&'a AxisLocation>,
-    }
-
-    let ((grid, located), val) =
-        with_command_context(Path::new(req.file), req.ctx, None, |pack| {
-            let grid =
-                aec::extract_axis_grid_rs_with_pack(req.file, req.layout, req.auto_rotate, Some(pack))?;
-            let located = req.locate.and_then(|(x, y)| grid.locate_point(x, y));
-            let val = serde_json::to_value(&AxisGridWithLocated {
-                grid: &grid,
-                located: located.as_ref(),
-            })
-            .map_err(|e| CadError::runtime(format!("Failed serializing axis grid: {e}")))?;
-            Ok(((grid, located), val))
-        })?;
-    Ok((grid, located, val))
+pub fn execute_axes(req: AxesRequest<'_>) -> Result<(String, Value), CadError> {
+    with_command_context(Path::new(req.file), req.ctx, None, |pack| {
+        crate::plugin_host::execute_axes(
+            req.file,
+            req.layout,
+            req.auto_rotate,
+            req.locate,
+            Some(pack),
+        )
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -2993,18 +2854,16 @@ pub struct CrossCheckRequest<'a> {
 
 pub fn execute_cross_check(
     req: CrossCheckRequest<'_>,
-) -> Result<(CrossCheckReport, Value), CadError> {
+) -> Result<(String, Value), CadError> {
     with_command_context(Path::new(req.file), req.ctx, None, |pack| {
-        let rep = aec::cross_check_schedule_rs_with_pack(
+        let res = crate::plugin_host::execute_cross_check(
             req.file,
             req.layout,
             req.auto_rotate,
             Some(pack),
         )?;
-        let val = serde_json::to_value(&rep).map_err(|e| {
-            CadError::runtime(format!("Failed serializing cross_check result: {e}"))
-        })?;
-        Ok((rep, val))
+        let val = res.1.clone();
+        Ok((res.0, val))
     })
 }
 
@@ -3022,7 +2881,7 @@ pub struct OverlayCheckRequest<'a> {
 
 pub fn execute_overlay_check(
     req: OverlayCheckRequest<'_>,
-) -> Result<(OverlayCheckReport, Value), CadError> {
+) -> Result<(String, Value), CadError> {
     if req.files.len() < 2 {
         return Err(CadError::invalid_args(
             "'files' must contain at least 2 CAD paths",
@@ -3030,9 +2889,9 @@ pub fn execute_overlay_check(
     }
     error_classify::validate_finite_nonneg_typed("--clash-tol", Some(req.clash_tol))?;
     with_command_context(Path::new(&req.files[0]), req.ctx, None, |pack| {
-        let rep = aec::overlay_check_rs_with_pack(&aec::OverlayCheckOpts {
+        let res = crate::plugin_host::execute_overlay_check(&crate::plugin_host::OverlayCheckArgs {
             files: req.files,
-            layout_arg: req.layout,
+            layout: req.layout,
             auto_rotate: req.auto_rotate,
             base_layers: req.base_layers,
             other_layers: req.other_layers,
@@ -3040,10 +2899,8 @@ pub fn execute_overlay_check(
             limit: req.limit,
             pack: Some(pack),
         })?;
-        let val = serde_json::to_value(&rep).map_err(|e| {
-            CadError::runtime(format!("Failed serializing overlay_check result: {e}"))
-        })?;
-        Ok((rep, val))
+        let val = res.1.clone();
+        Ok((res.0, val))
     })
 }
 
@@ -3055,13 +2912,16 @@ pub struct PmiRequest<'a> {
     pub ctx: ContextOpts<'a>,
 }
 
-pub fn execute_pmi(req: PmiRequest<'_>) -> Result<(PmiReport, Value), CadError> {
+pub fn execute_pmi(req: PmiRequest<'_>) -> Result<(String, Value), CadError> {
     with_command_context(Path::new(req.file), req.ctx, None, |pack| {
-        let rep =
-            mcad::extract_pmi_rs_with_pack(req.file, req.layout, req.auto_rotate, Some(pack))?;
-        let val = serde_json::to_value(&rep)
-            .map_err(|e| CadError::runtime(format!("Failed serializing pmi result: {e}")))?;
-        Ok((rep, val))
+        let res = crate::plugin_host::execute_pmi(
+            req.file,
+            req.layout,
+            req.auto_rotate,
+            Some(pack),
+        )?;
+        let val = res.1.clone();
+        Ok((res.0, val))
     })
 }
 

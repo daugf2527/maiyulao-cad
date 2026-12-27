@@ -396,6 +396,11 @@ fn checked_circular_fit(
         && sweep.abs() >= 10.0_f64.to_radians()
         && sweep.abs() < 355.0_f64.to_radians()
     {
+        let chord = (pts[0][0] - last[0]).hypot(pts[0][1] - last[1]);
+        let sagitta = r * (1.0 - (0.5 * sweep.abs().min(PI)).cos());
+        if sagitta <= CIRCLE_ABS_TOL_MM || r > 1e4 * chord.max(1.0) {
+            return None;
+        }
         let a0 = (pts[0][1] - cy).atan2(pts[0][0] - cx).rem_euclid(TAU);
         let a1 = (last[1] - cy).atan2(last[0] - cx).rem_euclid(TAU);
         let (start_rad, end_rad) = if sweep > 0.0 { (a0, a1) } else { (a1, a0) };
@@ -873,5 +878,14 @@ mod tests {
             }
             other => panic!("expected ellipse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn near_straight_long_cubic_rejects_giant_radius_arc_fit() {
+        let mut bez = BezPath::new();
+        bez.move_to((0.0, 0.0));
+        bez.curve_to((333.0, 1e-6), (666.0, 1e-6), (1000.0, 0.0));
+        let sp: Vec<PathEl> = bez.elements().iter().copied().collect();
+        assert!(fit_circle_or_arc_exact(&sp, &bez, false).is_none());
     }
 }

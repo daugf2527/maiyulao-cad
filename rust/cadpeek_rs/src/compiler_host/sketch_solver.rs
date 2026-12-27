@@ -90,6 +90,39 @@ struct ArcDef {
     layer: Option<String>,
 }
 
+struct EllipseDef {
+    id: String,
+    center: DatumPoint,
+    major_end: DatumPoint,
+    ratio_id: Id,
+    layer: Option<String>,
+}
+
+struct SplineDef {
+    id: String,
+    control_points: Vec<DatumPoint>,
+    degree: u32,
+    closed: bool,
+    layer: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Handedness {
+    Ccw,
+    Cw,
+    Preserve,
+}
+
+#[derive(Clone)]
+struct OrientationGuard {
+    index: usize,
+    label: Option<String>,
+    p0: DatumPoint,
+    p1: DatumPoint,
+    p2: DatumPoint,
+    expected_sign: i8,
+}
+
 #[derive(Clone)]
 struct ConstraintMeta {
     index: usize,
@@ -113,6 +146,8 @@ struct GeometryPayload {
     lines: Value,
     circles: Value,
     arcs: Value,
+    ellipses: Value,
+    splines: Value,
     primitives: Vec<Value>,
 }
 
@@ -128,6 +163,12 @@ struct SketchBuilder {
     circle_idx: HashMap<String, usize>,
     arcs: Vec<ArcDef>,
     arc_idx: HashMap<String, usize>,
+    ellipses: Vec<EllipseDef>,
+    ellipse_idx: HashMap<String, usize>,
+    splines: Vec<SplineDef>,
+    spline_idx: HashMap<String, usize>,
+    orientations: Vec<OrientationGuard>,
+    fixed_vars: HashSet<Id>,
     requests: Vec<ConstraintRequest>,
     meta: Vec<ConstraintMeta>,
 }
@@ -146,6 +187,12 @@ impl SketchBuilder {
             circle_idx: HashMap::new(),
             arcs: Vec::new(),
             arc_idx: HashMap::new(),
+            ellipses: Vec::new(),
+            ellipse_idx: HashMap::new(),
+            splines: Vec::new(),
+            spline_idx: HashMap::new(),
+            orientations: Vec::new(),
+            fixed_vars: HashSet::new(),
             requests: Vec::new(),
             meta: Vec::new(),
         }
@@ -237,6 +284,7 @@ impl SketchBuilder {
 
             let base_meta_idx = self.requests.len();
             if fixed || fixed_x {
+                self.fixed_vars.insert(datum.id_x());
                 self.push_request(
                     ConstraintRequest::highest_priority(Constraint::Fixed(datum.id_x(), x)),
                     ConstraintMeta {
@@ -247,6 +295,7 @@ impl SketchBuilder {
                 );
             }
             if fixed || fixed_y {
+                self.fixed_vars.insert(datum.id_y());
                 let my_idx = self.requests.len();
                 self.push_request(
                     ConstraintRequest::highest_priority(Constraint::Fixed(datum.id_y(), y)),
@@ -369,6 +418,158 @@ impl SketchBuilder {
         Ok(())
     }
 
+    fn parse_ellipses(&mut self, arr: &[Value]) -> Result<(), crate::CadError> {
+        let bad = |m: String| crate::CadError::invalid_args(m);
+        for (i, item) in arr.iter().enumerate() {
+            let ctx = format!("ellipses[{i}]");
+            let obj = item.as_object().ok_or_else(|| bad(format!("{ctx}: expected JSON object")))?;
+            let id = req_str(obj, "id", &ctx).map_err(bad)?.to_owned();
+            if self.ellipse_idx.contains_key(&id) {
+                return Err(bad(format!("{ctx}: duplicate ellipse id '{id}'")));
+            }
+            let center = self.point_def(req_str(obj, "center", &ctx).map_err(bad)?, &ctx).map_err(bad)?.datum;
+            let major_end = self.point_def(req_str(obj, "majorEnd", &ctx).map_err(bad)?, &ctx).map_err(bad)?.datum;
+            let ratio_val = req_pos_f64(obj, "ratio", &ctx).map_err(bad)?;
+            if ratio_val > 1.0 {
+                return Err(bad(format!("{ctx}: 'ratio' must be in (0, 1]")));
+            }
+            let fixed_ratio = opt_bool(obj, "fixedRatio", &ctx).map_err(bad)?;
+            let layer = opt_str(obj, "layer").map(str::to_owned);
+            let ratio_id = self.ids.next_id();
+            self.var_names.insert(ratio_id, format!("{id}.ratio"));
+            self.initial_guesses.push((ratio_id, ratio_val));
+            let idx = self.ellipses.len();
+            self.ellipse_idx.insert(id.clone(), idx);
+            self.ellipses.push(EllipseDef { id: id.clone(), center, major_end, ratio_id, layer });
+            if fixed_ratio {
+                self.fixed_vars.insert(ratio_id);
+                let req_idx = self.requests.len();
+                self.push_request(
+                    ConstraintRequest::highest_priority(Constraint::Fixed(ratio_id, ratio_val)),
+                    ConstraintMeta {
+                        index: req_idx,
+                        kind: "ellipseRatio".to_owned(),
+                        label: Some(format!("{id}.fixedRatio")),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_splines(&mut self, arr: &[Value]) -> Result<(), crate::CadError> {
+        let bad = |m: String| crate::CadError::invalid_args(m);
+        for (i, item) in arr.iter().enumerate() {
+            let ctx = format!("splines[{i}]");
+            let obj = item.as_object().ok_or_else(|| bad(format!("{ctx}: expected JSON object")))?;
+            let id = req_str(obj, "id", &ctx).map_err(bad)?.to_owned();
+            if self.spline_idx.contains_key(&id) {
+                return Err(bad(format!("{ctx}: duplicate spline id '{id}'")));
+            }
+            let cp_arr = obj
+                .get("controlPoints")
+                .and_then(Value::as_array)
+                .ok_or_else(|| bad(format!("{ctx}: missing array field 'controlPoints'")))?;
+            if cp_arr.len() < 2 {
+                return Err(bad(format!("{ctx}: 'controlPoints' requires at least 2 point ids")));
+            }
+            let mut control_points = Vec::with_capacity(cp_arr.len());
+            for cp in cp_arr {
+                let pid = cp.as_str().ok_or_else(|| bad(format!("{ctx}: controlPoint must be a string id")))?;
+                control_points.push(self.point_def(pid, &ctx).map_err(bad)?.datum);
+            }
+            let degree = opt_u32(obj, "degree", &ctx).map_err(bad)?.unwrap_or(3).clamp(1, 5);
+            let closed = opt_bool(obj, "closed", &ctx).map_err(bad)?;
+            let layer = opt_str(obj, "layer").map(str::to_owned);
+            let idx = self.splines.len();
+            self.spline_idx.insert(id.clone(), idx);
+            self.splines.push(SplineDef { id, control_points, degree, closed, layer });
+        }
+        Ok(())
+    }
+
+    fn add_orientation_guard(
+        &mut self,
+        user_idx: usize,
+        obj: &Map<String, Value>,
+        ctx: &str,
+        label: Option<String>,
+    ) -> Result<(), crate::CadError> {
+        let bad = |m: String| crate::CadError::invalid_args(m);
+        let p0 = self.point_def(req_str(obj, "p0", ctx).map_err(bad)?, ctx).map_err(bad)?;
+        let p1 = self.point_def(req_str(obj, "p1", ctx).map_err(bad)?, ctx).map_err(bad)?;
+        let p2 = self.point_def(req_str(obj, "p2", ctx).map_err(bad)?, ctx).map_err(bad)?;
+        let handed = match opt_str(obj, "handedness").unwrap_or("preserve") {
+            s if s.eq_ignore_ascii_case("ccw") => Handedness::Ccw,
+            s if s.eq_ignore_ascii_case("cw") => Handedness::Cw,
+            s if s.eq_ignore_ascii_case("preserve") => Handedness::Preserve,
+            other => return Err(bad(format!("{ctx}: invalid handedness '{other}'"))),
+        };
+        let init_sign = orient_sign([p0.init_x, p0.init_y], [p1.init_x, p1.init_y], [p2.init_x, p2.init_y]);
+        let expected_sign = match handed {
+            Handedness::Ccw => 1,
+            Handedness::Cw => -1,
+            Handedness::Preserve => {
+                if init_sign == 0 {
+                    return Err(bad(format!("{ctx}: 'preserve' requires non-collinear initial points")));
+                }
+                init_sign
+            }
+        };
+        self.orientations.push(OrientationGuard {
+            index: user_idx,
+            label,
+            p0: p0.datum,
+            p1: p1.datum,
+            p2: p2.datum,
+            expected_sign,
+        });
+        Ok(())
+    }
+
+    fn collect_auto_chirality(&mut self) {
+        let n = self.lines.len();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (la, lb) = (self.lines[i].datum, self.lines[j].datum);
+                let pair = if la.p0.id_x() == lb.p0.id_x() && la.p0.id_y() == lb.p0.id_y() {
+                    Some((la.p0, la.p1, lb.p1))
+                } else if la.p1.id_x() == lb.p0.id_x() && la.p1.id_y() == lb.p0.id_y() {
+                    Some((la.p1, la.p0, lb.p1))
+                } else if la.p0.id_x() == lb.p1.id_x() && la.p0.id_y() == lb.p1.id_y() {
+                    Some((la.p0, la.p1, lb.p0))
+                } else if la.p1.id_x() == lb.p1.id_x() && la.p1.id_y() == lb.p1.id_y() {
+                    Some((la.p1, la.p0, lb.p0))
+                } else {
+                    None
+                };
+                let Some((p0, p1, p2)) = pair else { continue };
+                let init = |p: DatumPoint| -> [f64; 2] {
+                    let x = self.initial_guesses.iter().find(|(id, _)| *id == p.id_x()).map_or(0.0, |v| v.1);
+                    let y = self.initial_guesses.iter().find(|(id, _)| *id == p.id_y()).map_or(0.0, |v| v.1);
+                    [x, y]
+                };
+                let (a, b, c) = (init(p0), init(p1), init(p2));
+                let l0 = (b[0] - a[0]).hypot(b[1] - a[1]);
+                let l1 = (c[0] - a[0]).hypot(c[1] - a[1]);
+                let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                if l0 > 1e-6 && l1 > 1e-6 && cross.abs() > 1e-6 * l0 * l1 {
+                    let sign = orient_sign(a, b, c);
+                    if sign != 0 {
+                        self.orientations.push(OrientationGuard {
+                            index: self.orientations.len(),
+                            label: Some(format!("auto_{}_{}", self.lines[i].id, self.lines[j].id)),
+                            p0,
+                            p1,
+                            p2,
+                            expected_sign: sign,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fn parse_constraints(&mut self, arr: &[Value]) -> Result<(), String> {
         for (i, item) in arr.iter().enumerate() {
             let ctx = format!("constraints[{i}]");
@@ -407,6 +608,26 @@ impl SketchBuilder {
         if kind == "fixed" {
             return self.add_fixed_constraint(obj, ctx, spec);
         }
+        if kind == "orientation" {
+            return self.add_orientation_guard(user_idx, obj, ctx, spec.meta.label).map_err(String::from);
+        }
+        if kind == "ellipseRatio" {
+            let eid = req_str(obj, "ellipse", ctx)?;
+            let ratio_id = self
+                .ellipse_idx
+                .get(eid)
+                .and_then(|&idx| self.ellipses.get(idx))
+                .map(|e| e.ratio_id)
+                .ok_or_else(|| format!("{ctx}: unknown ellipse id '{eid}'"))?;
+            let val = req_pos_f64(obj, "value", ctx)?;
+            if val > 1.0 {
+                return Err(format!("{ctx}: 'value' must be in (0, 1]"));
+            }
+            let req = ConstraintRequest::new(Constraint::Fixed(ratio_id, val), spec.priority)
+                .with_weight(spec.weight);
+            self.push_request(req, spec.meta);
+            return Ok(());
+        }
 
         let constraint = self.build_constraint(kind, obj, ctx)?;
         let req = ConstraintRequest::new(constraint, spec.priority).with_weight(spec.weight);
@@ -433,11 +654,13 @@ impl SketchBuilder {
             pair => pair,
         };
         if let Some(xv) = fx {
+            self.fixed_vars.insert(datum.id_x());
             let req = ConstraintRequest::new(Constraint::Fixed(datum.id_x(), xv), spec.priority)
                 .with_weight(spec.weight);
             self.push_request(req, spec.meta.clone());
         }
         if let Some(yv) = fy {
+            self.fixed_vars.insert(datum.id_y());
             let req = ConstraintRequest::new(Constraint::Fixed(datum.id_y(), yv), spec.priority)
                 .with_weight(spec.weight);
             self.push_request(req, spec.meta);
@@ -735,6 +958,8 @@ const MAX_SKETCH_CONSTRAINTS: usize = 3_000;
 struct SolveRequestPack {
     requests: Vec<ConstraintRequest>,
     initial_guesses: Vec<(Id, f64)>,
+    fixed_vars: HashSet<Id>,
+    orientations: Vec<OrientationGuard>,
     config: Config,
     skip_analysis: bool,
     deadline: Instant,
@@ -746,13 +971,248 @@ enum RawSolveResult {
         underconstrained: Vec<Id>,
         minimal_conflict_indices: Vec<usize>,
         conflict_timed_out: bool,
+        blt_cascaded_stages: usize,
     },
     SolveOnlyOk {
         outcome: SolveOutcome,
         minimal_conflict_indices: Vec<usize>,
         conflict_timed_out: bool,
+        blt_cascaded_stages: usize,
     },
     Failed(FailureOutcome),
+}
+
+fn orient_sign(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> i8 {
+    use geo::kernels::{Kernel, Orientation, RobustKernel};
+    match RobustKernel::orient2d(p0.into(), p1.into(), p2.into()) {
+        Orientation::CounterClockwise => 1,
+        Orientation::Clockwise => -1,
+        Orientation::Collinear => 0,
+    }
+}
+
+fn flipped_orientations<'a>(
+    guards: &'a [OrientationGuard],
+    values: &[f64],
+) -> Vec<&'a OrientationGuard> {
+    guards
+        .iter()
+        .filter(|g| {
+            let (a, b, c) = (
+                read_point(values, g.p0),
+                read_point(values, g.p1),
+                read_point(values, g.p2),
+            );
+            orient_sign(a, b, c) != g.expected_sign
+        })
+        .collect()
+}
+
+fn reflect_flipped_guesses(
+    guesses: &[(Id, f64)],
+    flipped: &[&OrientationGuard],
+    fixed: &HashSet<Id>,
+) -> Vec<(Id, f64)> {
+    let mut map: HashMap<Id, f64> = guesses.iter().copied().collect();
+    for g in flipped {
+        let get = |p: DatumPoint| -> [f64; 2] {
+            [map.get(&p.id_x()).copied().unwrap_or(0.0), map.get(&p.id_y()).copied().unwrap_or(0.0)]
+        };
+        let (a, b, c) = (get(g.p0), get(g.p1), get(g.p2));
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len2 = dx * dx + dy * dy;
+        if len2 <= 1e-18 {
+            continue;
+        }
+        let t = ((c[0] - a[0]) * dx + (c[1] - a[1]) * dy) / len2;
+        let proj = [a[0] + t * dx, a[1] + t * dy];
+        let rx = 2.0 * proj[0] - c[0];
+        let ry = 2.0 * proj[1] - c[1];
+        if !fixed.contains(&g.p2.id_x()) {
+            map.insert(g.p2.id_x(), rx);
+        }
+        if !fixed.contains(&g.p2.id_y()) {
+            map.insert(g.p2.id_y(), ry);
+        }
+    }
+    guesses.iter().map(|&(id, v)| (id, map.get(&id).copied().unwrap_or(v))).collect()
+}
+
+fn solve_blt_cascade(
+    requests: &[ConstraintRequest],
+    initial_guesses: &[(Id, f64)],
+    cfg: &Config,
+    deadline: Instant,
+) -> (Vec<(Id, f64)>, usize) {
+    let dm = compute_dm_decomposition(requests, initial_guesses);
+    if dm.has_structural_overconstraint()
+        || dm.underconstrained_rows > 0
+        || dm.blt_stages.len() < 2
+    {
+        return (initial_guesses.to_vec(), 0);
+    }
+    let mut vals: HashMap<Id, f64> = initial_guesses.iter().copied().collect();
+    let mut solved_ids: HashSet<Id> = HashSet::new();
+    let mut stages_ok = 0usize;
+    for stage in &dm.blt_stages {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut stage_reqs: Vec<ConstraintRequest> = stage
+            .constraint_indices
+            .iter()
+            .filter_map(|&idx| requests.get(idx).cloned())
+            .collect();
+        for &sid in &solved_ids {
+            if let Some(&v) = vals.get(&sid) {
+                stage_reqs.push(ConstraintRequest::highest_priority(Constraint::Fixed(sid, v)));
+            }
+        }
+        let stage_guesses: Vec<(Id, f64)> =
+            initial_guesses.iter().map(|&(id, v)| (id, vals.get(&id).copied().unwrap_or(v))).collect();
+        if let Ok(out) = solve(&stage_reqs, stage_guesses, cfg.clone()) {
+            if out.converged() && out.unsatisfied().is_empty() {
+                let fv = out.final_values();
+                for &vid in &stage.var_ids {
+                    if let Some(&v) = fv.get(vid as usize) {
+                        if v.is_finite() {
+                            vals.insert(vid, v);
+                            solved_ids.insert(vid);
+                        }
+                    }
+                }
+                stages_ok += 1;
+            }
+        }
+    }
+    let warmed = initial_guesses.iter().map(|&(id, v)| (id, vals.get(&id).copied().unwrap_or(v))).collect();
+    (warmed, stages_ok)
+}
+
+fn perturb_free_guesses(
+    guesses: &[(Id, f64)],
+    fixed: &HashSet<Id>,
+    attempt: usize,
+) -> Vec<(Id, f64)> {
+    let span = guesses
+        .iter()
+        .map(|(_, v)| v.abs())
+        .fold(1.0_f64, f64::max);
+    let factor = match attempt {
+        1 => 0.05,
+        2 => 0.15,
+        _ => 0.35,
+    };
+    guesses
+        .iter()
+        .enumerate()
+        .map(|(i, &(id, v))| {
+            if fixed.contains(&id) {
+                (id, v)
+            } else {
+                let sign = if ((i + attempt) % 2) == 0 { 1.0 } else { -1.0 };
+                let jitter = (((i * 7 + attempt * 13) % 5) as f64 + 1.0) * 0.2;
+                (id, v + sign * factor * jitter * span)
+            }
+        })
+        .collect()
+}
+
+fn execute_pack_once(
+    pack: &SolveRequestPack,
+    guesses: &[(Id, f64)],
+    cfg: &Config,
+) -> Result<(SolveOutcome, Vec<Id>), FailureOutcome> {
+    if pack.skip_analysis {
+        let out = solve(&pack.requests, guesses.to_vec(), cfg.clone())?;
+        Ok((out, Vec::new()))
+    } else {
+        let empty = pack.requests.is_empty();
+        let all_ids: Vec<Id> = guesses.iter().map(|(id, _)| *id).collect();
+        let solved = solve_analysis(&pack.requests, guesses.to_vec(), cfg.clone())?;
+        let under = if empty { all_ids } else { solved.analysis.underconstrained().to_vec() };
+        Ok((solved.outcome, under))
+    }
+}
+
+fn solve_pack_with_recovery(pack: &SolveRequestPack) -> RawSolveResult {
+    let (warmed, blt_cascaded_stages) =
+        solve_blt_cascade(&pack.requests, &pack.initial_guesses, &pack.config, pack.deadline);
+    let mut best = execute_pack_once(pack, &warmed, &pack.config);
+    let dm = compute_dm_decomposition(&pack.requests, &pack.initial_guesses);
+    // Multi-attempt perturbation fallback (PlaneGCS-style) for singular collinear starts.
+    if !dm.has_structural_overconstraint() {
+        for attempt in 1..=3 {
+            let need_retry = match &best {
+                Err(_) => true,
+                Ok((o, _)) => !o.converged() || !o.unsatisfied().is_empty(),
+            };
+            if !need_retry || Instant::now() >= pack.deadline {
+                break;
+            }
+            let trial_guesses = perturb_free_guesses(&warmed, &pack.fixed_vars, attempt);
+            let trial_cfg = if attempt == 3 {
+                pack.config.clone().with_step_tolerance(1e-10)
+            } else {
+                pack.config.clone()
+            };
+            if let Ok((o, u)) = execute_pack_once(pack, &trial_guesses, &trial_cfg) {
+                if o.converged() && o.unsatisfied().is_empty() {
+                    best = Ok((o, u));
+                    break;
+                }
+            }
+        }
+    }
+    // Chirality anti-flipping recovery: reflect flipped free points and re-solve once.
+    if !pack.orientations.is_empty() && Instant::now() < pack.deadline {
+        if let Ok((ref o, _)) = best {
+            let flipped = flipped_orientations(&pack.orientations, o.final_values());
+            if !flipped.is_empty() {
+                let refl_seed: Vec<(Id, f64)> = pack
+                    .initial_guesses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(id, _))| (id, o.final_values().get(i).copied().unwrap_or(0.0)))
+                    .collect();
+                let reflected = reflect_flipped_guesses(&refl_seed, &flipped, &pack.fixed_vars);
+                if let Ok((o2, u2)) = execute_pack_once(pack, &reflected, &pack.config) {
+                    if o2.converged()
+                        && o2.unsatisfied().is_empty()
+                        && flipped_orientations(&pack.orientations, o2.final_values()).is_empty()
+                    {
+                        best = Ok((o2, u2));
+                    }
+                }
+            }
+        }
+    }
+    match best {
+        Err(err) => RawSolveResult::Failed(err),
+        Ok((outcome, underconstrained)) => {
+            let (conflict, timed_out) = if !outcome.unsatisfied().is_empty() {
+                find_minimal_conflict_indices(&pack.requests, &pack.initial_guesses, &pack.config, pack.deadline)
+            } else {
+                (Vec::new(), false)
+            };
+            if pack.skip_analysis {
+                RawSolveResult::SolveOnlyOk {
+                    outcome,
+                    minimal_conflict_indices: conflict,
+                    conflict_timed_out: timed_out,
+                    blt_cascaded_stages,
+                }
+            } else {
+                RawSolveResult::AnalysisOk {
+                    outcome,
+                    underconstrained,
+                    minimal_conflict_indices: conflict,
+                    conflict_timed_out: timed_out,
+                    blt_cascaded_stages,
+                }
+            }
+        }
+    }
 }
 
 struct QuickXplainCtx<'a> {
@@ -851,6 +1311,7 @@ fn run_solver_with_timeout(
         )
     })?;
     let (tx, rx) = mpsc::channel();
+    let deadline = pack.deadline;
     let timeout_ms = timeout.as_millis();
     std::thread::Builder::new()
         .name("cad-ezpz-solve".to_owned())
@@ -858,66 +1319,12 @@ fn run_solver_with_timeout(
             // Keep slot guard alive inside the worker until it truly exits so timed-out
             // callers never leak unbounded background solver threads.
             let _slot_guard = slot;
-            let res = if pack.skip_analysis {
-                match solve(&pack.requests, pack.initial_guesses.clone(), pack.config.clone()) {
-                    Ok(outcome) => {
-                        let (conflict, timed_out) = if !outcome.unsatisfied().is_empty() {
-                            find_minimal_conflict_indices(
-                                &pack.requests,
-                                &pack.initial_guesses,
-                                &pack.config,
-                                pack.deadline,
-                            )
-                        } else {
-                            (Vec::new(), false)
-                        };
-                        RawSolveResult::SolveOnlyOk {
-                            outcome,
-                            minimal_conflict_indices: conflict,
-                            conflict_timed_out: timed_out,
-                        }
-                    }
-                    Err(err) => RawSolveResult::Failed(err),
-                }
-            } else {
-                let empty = pack.requests.is_empty();
-                let all_ids: Vec<Id> = pack.initial_guesses.iter().map(|(id, _)| *id).collect();
-                match solve_analysis(
-                    &pack.requests,
-                    pack.initial_guesses.clone(),
-                    pack.config.clone(),
-                ) {
-                    Ok(solved) => {
-                        let underconstrained = if empty {
-                            all_ids
-                        } else {
-                            solved.analysis.underconstrained().to_vec()
-                        };
-                        let (conflict, timed_out) = if !solved.outcome.unsatisfied().is_empty() {
-                            find_minimal_conflict_indices(
-                                &pack.requests,
-                                &pack.initial_guesses,
-                                &pack.config,
-                                pack.deadline,
-                            )
-                        } else {
-                            (Vec::new(), false)
-                        };
-                        RawSolveResult::AnalysisOk {
-                            outcome: solved.outcome,
-                            underconstrained,
-                            minimal_conflict_indices: conflict,
-                            conflict_timed_out: timed_out,
-                        }
-                    }
-                    Err(err) => RawSolveResult::Failed(err),
-                }
-            };
+            let res = solve_pack_with_recovery(&pack);
             let _ = tx.send(res);
         })
         .map_err(|e| format!("COACH_SKETCH_THREAD_FAILED: failed to spawn solver thread: {e}"))?;
 
-    let remaining = pack.deadline.saturating_duration_since(Instant::now());
+    let remaining = deadline.saturating_duration_since(Instant::now());
     rx.recv_timeout(remaining).map_err(|_| {
         format!(
             "COACH_SKETCH_TIMEOUT: constraint solver exceeded wall-clock timeout ({timeout_ms} ms); split or simplify the sketch"
@@ -961,8 +1368,23 @@ pub(super) fn solve_sketch_json(spec: &Value) -> Result<Value, String> {
     if let Some(arcs) = opt_array(root, "arcs")? {
         builder.parse_arcs(arcs)?;
     }
+    if let Some(ellipses) = opt_array(root, "ellipses")? {
+        builder.parse_ellipses(ellipses).map_err(String::from)?;
+    }
+    if let Some(splines) = opt_array(root, "splines")? {
+        builder.parse_splines(splines).map_err(String::from)?;
+    }
     if let Some(constraints) = opt_array(root, "constraints")? {
         builder.parse_constraints(constraints)?;
+    }
+    if root
+        .get("options")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("preserveChirality"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        builder.collect_auto_chirality();
     }
     if builder.initial_guesses.len() > MAX_SKETCH_VARIABLES {
         return Err(format!(
@@ -982,6 +1404,8 @@ pub(super) fn solve_sketch_json(spec: &Value) -> Result<Value, String> {
     let pack = SolveRequestPack {
         requests: builder.requests.clone(),
         initial_guesses: builder.initial_guesses.clone(),
+        fixed_vars: builder.fixed_vars.clone(),
+        orientations: builder.orientations.clone(),
         config,
         skip_analysis,
         deadline,
@@ -992,11 +1416,13 @@ pub(super) fn solve_sketch_json(spec: &Value) -> Result<Value, String> {
             underconstrained,
             minimal_conflict_indices,
             conflict_timed_out,
+            blt_cascaded_stages,
         } => {
             let ctx = SolveDiagCtx {
                 analysis_skipped: false,
                 minimal_conflict_indices: &minimal_conflict_indices,
                 conflict_timed_out,
+                blt_cascaded_stages,
             };
             Ok(build_solve_response(&builder, &outcome, &underconstrained, &ctx))
         }
@@ -1004,11 +1430,13 @@ pub(super) fn solve_sketch_json(spec: &Value) -> Result<Value, String> {
             outcome,
             minimal_conflict_indices,
             conflict_timed_out,
+            blt_cascaded_stages,
         } => {
             let ctx = SolveDiagCtx {
                 analysis_skipped: true,
                 minimal_conflict_indices: &minimal_conflict_indices,
                 conflict_timed_out,
+                blt_cascaded_stages,
             };
             Ok(build_solve_response(&builder, &outcome, &[], &ctx))
         }
@@ -1084,6 +1512,7 @@ struct SolveDiagCtx<'a> {
     analysis_skipped: bool,
     minimal_conflict_indices: &'a [usize],
     conflict_timed_out: bool,
+    blt_cascaded_stages: usize,
 }
 
 fn constraint_meta_json(meta: &[ConstraintMeta], idx: usize) -> Value {
@@ -1129,10 +1558,21 @@ fn build_solve_response(
     let arc_issues = validate_arc_solutions(builder, values, 1e-4);
     let geom = build_geometry_payload(builder, values);
     let underconstrained_vars = build_underconstrained(underconstrained_ids, &builder.var_names);
-    let unsatisfied_constraints = build_unsatisfied(outcome.unsatisfied(), &builder.meta);
+    let mut unsatisfied_constraints = build_unsatisfied(outcome.unsatisfied(), &builder.meta);
     let mut warnings = build_warnings(outcome.warnings(), &builder.meta);
     for msg in &arc_issues {
         warnings.push(json!({ "code": "ARC_GEOMETRY_INVALID", "message": msg }));
+    }
+    for g in flipped_orientations(&builder.orientations, values) {
+        unsatisfied_constraints.push(json!({
+            "index": g.index,
+            "kind": "orientation",
+            "label": g.label,
+        }));
+        warnings.push(json!({
+            "code": "CHIRALITY_FLIPPED",
+            "message": format!("orientation guard {:?} flipped handedness", g.label),
+        }));
     }
     let converged = outcome.converged();
     let ok = converged && unsatisfied_constraints.is_empty() && arc_issues.is_empty();
@@ -1143,10 +1583,13 @@ fn build_solve_response(
         .collect();
     let dm = compute_dm_decomposition(&builder.requests, &builder.initial_guesses);
     let redundant_possible = dm.has_structural_overconstraint();
-    let dm_json = dm.to_json(
+    let mut dm_json = dm.to_json(
         |idx| constraint_meta_json(&builder.meta, idx),
         &builder.var_names,
     );
+    if let Some(obj) = dm_json.as_object_mut() {
+        obj.insert("blt_cascaded_stages".to_owned(), json!(diag.blt_cascaded_stages));
+    }
     let status = if !ok {
         if !unsatisfied_constraints.is_empty() {
             "conflicting"
@@ -1176,6 +1619,8 @@ fn build_solve_response(
         "lines": geom.lines,
         "circles": geom.circles,
         "arcs": geom.arcs,
+        "ellipses": geom.ellipses,
+        "splines": geom.splines,
         "primitives": geom.primitives,
         "dof": {
             "status": status,
@@ -1210,6 +1655,8 @@ fn build_failure_response(builder: &SketchBuilder, failure: &FailureOutcome) -> 
         "lines": geom.lines,
         "circles": geom.circles,
         "arcs": geom.arcs,
+        "ellipses": geom.ellipses,
+        "splines": geom.splines,
         "primitives": geom.primitives,
         "dof": {
             "fully_constrained": false,
@@ -1229,13 +1676,76 @@ fn build_geometry_payload(builder: &SketchBuilder, values: &[f64]) -> GeometryPa
     let lines = build_lines_json(&builder.lines, values, &mut primitives);
     let circles = build_circles_json(&builder.circles, values, &mut primitives);
     let arcs = build_arcs_json(&builder.arcs, values, &mut primitives);
+    let ellipses = build_ellipses_json(&builder.ellipses, values, &mut primitives);
+    let splines = build_splines_json(&builder.splines, values, &mut primitives);
     GeometryPayload {
         points,
         lines,
         circles,
         arcs,
+        ellipses,
+        splines,
         primitives,
     }
+}
+
+fn build_ellipses_json(
+    ellipses: &[EllipseDef],
+    values: &[f64],
+    primitives: &mut Vec<Value>,
+) -> Value {
+    let mut out = Map::new();
+    for e in ellipses {
+        let center = read_point(values, e.center);
+        let major_end = read_point(values, e.major_end);
+        let major_axis = [clean_f64(major_end[0] - center[0]), clean_f64(major_end[1] - center[1])];
+        let ratio = clean_f64(read_scalar(values, e.ratio_id).abs().clamp(1e-4, 1.0));
+        out.insert(
+            e.id.clone(),
+            json!({ "center": center, "major_axis": major_axis, "ratio": ratio }),
+        );
+        let mut prim = Map::new();
+        prim.insert("type".into(), Value::String("ellipse".to_owned()));
+        prim.insert("id".into(), Value::String(e.id.clone()));
+        prim.insert("center".into(), json!(center));
+        prim.insert("major_axis".into(), json!(major_axis));
+        prim.insert("ratio".into(), json!(ratio));
+        if let Some(ref layer) = e.layer {
+            prim.insert("layer".into(), Value::String(layer.clone()));
+        }
+        primitives.push(Value::Object(prim));
+    }
+    Value::Object(out)
+}
+
+fn build_splines_json(
+    splines: &[SplineDef],
+    values: &[f64],
+    primitives: &mut Vec<Value>,
+) -> Value {
+    let mut out = Map::new();
+    for s in splines {
+        let control_points: Vec<[f64; 2]> = s
+            .control_points
+            .iter()
+            .map(|&p| read_point(values, p))
+            .collect();
+        out.insert(
+            s.id.clone(),
+            json!({ "control_points": control_points, "degree": s.degree, "closed": s.closed }),
+        );
+        let mut prim = Map::new();
+        prim.insert("type".into(), Value::String("spline".to_owned()));
+        prim.insert("id".into(), Value::String(s.id.clone()));
+        prim.insert("control_points".into(), json!(control_points));
+        prim.insert("degree".into(), json!(s.degree));
+        prim.insert("closed".into(), json!(s.closed));
+        if let Some(ref layer) = s.layer {
+            prim.insert("layer".into(), Value::String(layer.clone()));
+        }
+        primitives.push(Value::Object(prim));
+    }
+    Value::Object(out)
 }
 
 fn build_points_json(points: &[PointDef], values: &[f64]) -> Value {
@@ -1765,5 +2275,73 @@ mod tests {
             "constraints": [{ "kind": "distance", "p0": "p0", "p1": "missing", "value": 1.0 }]
         }))
         .is_err());
+    }
+
+    #[test]
+    fn blt_cascade_and_orientation_guard_and_ellipses_splines() {
+        // 1. Two chained right-angle blocks -> BLT cascaded solving.
+        let chained = json!({
+            "points": [
+                { "id": "a", "x": 0.0, "y": 0.0, "fixed": true },
+                { "id": "b", "x": 9.0, "y": 0.5 },
+                { "id": "c", "x": 9.5, "y": 4.2 }
+            ],
+            "lines": [
+                { "id": "ab", "p0": "a", "p1": "b" },
+                { "id": "bc", "p0": "b", "p1": "c" }
+            ],
+            "constraints": [
+                { "kind": "horizontal", "line": "ab" },
+                { "kind": "distance", "p0": "a", "p1": "b", "value": 10.0 },
+                { "kind": "vertical", "line": "bc" },
+                { "kind": "distance", "p0": "b", "p1": "c", "value": 5.0 },
+                { "kind": "orientation", "p0": "a", "p1": "b", "p2": "c", "handedness": "ccw" }
+            ]
+        });
+        let r1 = solve_sketch_json(&chained).expect("chained solve");
+        assert_eq!(r1["ok"], json!(true), "r1={r1}");
+        assert!(pt_xy(&r1, "c")[1] > 4.9);
+
+        // 2. Orientation guard catches inverted initial guess & recovers CCW solution.
+        let flipped = json!({
+            "points": [
+                { "id": "p0", "x": 0.0, "y": 0.0, "fixed": true },
+                { "id": "p1", "x": 3.0, "y": 0.0, "fixed": true },
+                { "id": "p2", "x": 1.0, "y": -3.5 }
+            ],
+            "constraints": [
+                { "kind": "distance", "p0": "p0", "p1": "p2", "value": 5.0 },
+                { "kind": "distance", "p0": "p1", "p1": "p2", "value": 4.0 },
+                { "kind": "orientation", "p0": "p0", "p1": "p1", "p2": "p2", "handedness": "ccw", "label": "tri_ccw" }
+            ]
+        });
+        let r2 = solve_sketch_json(&flipped).expect("chirality recover");
+        assert_eq!(r2["ok"], json!(true), "r2={r2}");
+        assert!(pt_xy(&r2, "p2")[1] > 3.9, "p2={:?}", pt_xy(&r2, "p2"));
+
+        // 3. Ellipse and spline primitives emit typed outputs.
+        let curves = json!({
+            "points": [
+                { "id": "c", "x": 0.0, "y": 0.0, "fixed": true },
+                { "id": "m", "x": 18.0, "y": 0.0 },
+                { "id": "s1", "x": 5.0, "y": 5.0, "fixed": true },
+                { "id": "s2", "x": 12.0, "y": 8.0, "fixed": true }
+            ],
+            "ellipses": [
+                { "id": "e0", "center": "c", "majorEnd": "m", "ratio": 0.5, "layer": "CURVE" }
+            ],
+            "splines": [
+                { "id": "sp0", "controlPoints": ["c", "s1", "s2", "m"], "degree": 3, "layer": "CURVE" }
+            ],
+            "constraints": [
+                { "kind": "distance", "p0": "c", "p1": "m", "value": 20.0 },
+                { "kind": "horizontalDistance", "p0": "c", "p1": "m", "value": 20.0 },
+                { "kind": "ellipseRatio", "ellipse": "e0", "value": 0.6 }
+            ]
+        });
+        let r3 = solve_sketch_json(&curves).expect("ellipse+spline");
+        assert_eq!(r3["ok"], json!(true), "r3={r3}");
+        assert_near(r3["ellipses"]["e0"]["ratio"].as_f64().unwrap(), 0.6, 1e-6);
+        assert_eq!(r3["splines"]["sp0"]["control_points"].as_array().unwrap().len(), 4);
     }
 }

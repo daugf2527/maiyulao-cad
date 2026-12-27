@@ -49,5 +49,5 @@ def test_layer_color_defaults_and_missing_field_names_the_element(tmp_path):
     rc, out = _run("annotate", "--create", "-", "-o", str(tmp_path / "bad.dxf"), stdin=json.dumps(spec))
     assert rc == 2 and out["error_code"] == "INVALID_ARGS"
     assert "layers[1]: missing field `name`" in out["message"]
-    assert "schema annotate" in out["message"]
+    assert "annotate --help" in out["message"] and "eval --dts" in out["message"]
     assert not (tmp_path / "bad.dxf").exists()

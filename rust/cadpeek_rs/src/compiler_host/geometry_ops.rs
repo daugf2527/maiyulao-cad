@@ -19,10 +19,28 @@ const DEFAULT_OPEN_ARC_STEP_RAD: f64 = std::f64::consts::PI / 16.0;
 
 /// Entry point for `__cad_native.offsetPolygon(points, delta, opts?)`.
 pub(super) fn eval_offset_polygon(args: &[Value]) -> Result<Value, CadError> {
-    let raw_pts = args.first().ok_or_else(|| {
-        CadError::invalid_args("offsetPolygon(points, delta, opts?) requires a points array")
+    let raw_input = args.first().ok_or_else(|| {
+        CadError::invalid_args("offsetPolygon(points, delta, opts?) requires a points array or {points, bulges}")
     })?;
-    let pts = parse_point_ring(raw_pts, "points")?;
+    let (pts, input_bulges) = if let Some(obj) = raw_input.as_object() {
+        let p = parse_point_ring(
+            obj.get("points").ok_or_else(|| {
+                CadError::invalid_args("offsetPolygon bulge object requires 'points'")
+            })?,
+            "points",
+        )?;
+        let bs = obj
+            .get("bulges")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0))
+                    .collect::<Vec<f64>>()
+            });
+        (p, bs)
+    } else {
+        (parse_point_ring(raw_input, "points")?, None)
+    };
     let delta = args
         .get(1)
         .and_then(Value::as_f64)
@@ -38,7 +56,7 @@ pub(super) fn eval_offset_polygon(args: &[Value]) -> Result<Value, CadError> {
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    if closed {
+    if closed && input_bulges.is_none() {
         if pts.len() < 3 {
             return Err(CadError::invalid_args(
                 "offsetPolygon with closed=true requires at least 3 points",
@@ -59,18 +77,20 @@ pub(super) fn eval_offset_polygon(args: &[Value]) -> Result<Value, CadError> {
         }));
     }
 
-    if pts.len() < 2 {
+    let min_pts = if closed { 3 } else { 2 };
+    if pts.len() < min_pts {
         return Err(CadError::invalid_args(
-            "offsetPolygon with closed=false requires at least 2 points",
+            "offsetPolygon requires at least 2 open points or 3 closed points",
         ));
     }
-    let (contours, bulge_contours) = offset_open_polyline(&pts, delta)?;
+    let (contours, bulge_contours) =
+        offset_bulge_polyline(&pts, input_bulges.as_deref(), closed, delta)?;
     Ok(json!({
         "contours": contours,
         "bulge_contours": bulge_contours,
         "polygons": [],
         "area": 0.0,
-        "closed": false,
+        "closed": closed,
     }))
 }
 
@@ -405,8 +425,10 @@ fn is_point_pair(val: &Value) -> bool {
 ///
 /// Sign convention matches closed CCW outer normals and legacy `Drawing.offsetPolyline`:
 /// `delta > 0` offsets to the right of travel direction `(dy, -dx)`; `delta < 0` to the left.
-fn offset_open_polyline(
+fn offset_bulge_polyline(
     pts: &[[f64; 2]],
+    bulges: Option<&[f64]>,
+    closed: bool,
     delta: f64,
 ) -> Result<(Vec<Vec<[f64; 2]>>, Vec<Value>), CadError> {
     let mut min_x = f64::INFINITY;
@@ -424,32 +446,30 @@ fn offset_open_polyline(
     let diag = (max_x - min_x).hypot(max_y - min_y).max(delta.abs());
     let eps = (diag * 1e-9).max(1e-9);
 
-    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
-    for &[x, y] in pts {
-        let lp = [x - ox, y - oy];
-        if let Some(prev) = clean.last() {
-            if (lp[0] - prev[0]).hypot(lp[1] - prev[1]) <= eps {
-                continue;
-            }
-        }
-        clean.push(lp);
+    let mut raw = Polyline::new();
+    raw.set_is_closed(closed);
+    for (i, &[x, y]) in pts.iter().enumerate() {
+        let b = bulges.and_then(|bs| bs.get(i)).copied().unwrap_or(0.0);
+        raw.add(x - ox, y - oy, b);
     }
-    if clean.len() < 2 {
+    let pline = crate::drawing::geometry::sanitize_bulge_polyline(&raw, eps);
+    let n_clean = pline.vertex_count();
+    if n_clean < if closed { 3 } else { 2 } {
         return Ok((Vec::new(), Vec::new()));
     }
     if delta.abs() <= eps {
-        let world: Vec<[f64; 2]> = clean.into_iter().map(|p| [p[0] + ox, p[1] + oy]).collect();
-        let bulges = vec![0.0; world.len()];
-        let bc = json!({ "points": world, "bulges": bulges, "closed": false });
+        let world: Vec<[f64; 2]> = (0..n_clean)
+            .map(|i| [pline.at(i).x + ox, pline.at(i).y + oy])
+            .collect();
+        let bvals: Vec<f64> = (0..n_clean)
+            .map(|i| if closed || i + 1 < n_clean { pline.at(i).bulge } else { 0.0 })
+            .collect();
+        let bc = json!({ "points": world, "bulges": bvals, "closed": closed });
         return Ok((vec![world], vec![bc]));
     }
 
-    let mut pline = Polyline::new();
-    pline.set_is_closed(false);
-    for &[x, y] in &clean {
-        pline.add(x, y, 0.0);
-    }
     // `cavalier_contours` uses positive = left of tangent; negate so positive = right of tangent.
+    let input_area = if closed { pline.area() } else { 0.0 };
     let offsets = pline.parallel_offset_opt(
         -delta,
         &PlineOffsetOptions {
@@ -461,7 +481,11 @@ fn offset_open_polyline(
     );
     let mut contours = Vec::with_capacity(offsets.len());
     let mut bulge_contours = Vec::with_capacity(offsets.len());
-    for off in offsets {
+    for raw_off in offsets {
+        let off = crate::drawing::geometry::sanitize_bulge_polyline(&raw_off, eps);
+        if closed && input_area.abs() > eps * eps && off.area().signum() != input_area.signum() {
+            continue;
+        }
         if off.vertex_count() >= 2 {
             let n = off.vertex_count();
             let mut bpts = Vec::with_capacity(n);
@@ -469,9 +493,9 @@ fn offset_open_polyline(
             for i in 0..n {
                 let v = off.at(i);
                 bpts.push([v.x + ox, v.y + oy]);
-                bvals.push(if i + 1 < n { v.bulge } else { 0.0 });
+                bvals.push(if closed || i + 1 < n { v.bulge } else { 0.0 });
             }
-            bulge_contours.push(json!({ "points": bpts, "bulges": bvals, "closed": false }));
+            bulge_contours.push(json!({ "points": bpts, "bulges": bvals, "closed": closed }));
         }
         let sampled = sample_cavalier_polyline(&off, [ox, oy]);
         if sampled.len() >= 2 {

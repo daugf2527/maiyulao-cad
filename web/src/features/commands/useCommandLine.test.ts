@@ -5,7 +5,7 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { useCommandLine } from './useCommandLine.ts'
 
-/** What the page was told to do, such as `run erase` or `other DR`. */
+/** What the page was told to do, such as `run erase` or `other DL`. */
 let told: string[] = []
 let root: Root
 let page: JSDOM
@@ -59,12 +59,12 @@ function press(...keys: string[]) {
 
 for (const [label, end] of [['Enter', 'Enter'], ['Space', ' ']] as const) {
   test(`${label} never starts the neighbour of a command that is not here`, () => {
-    for (const name of ['ARR', 'DL', 'DR', 'ER', 'MLE']) press(...name.toLowerCase(), end)
-    assert.deepEqual(told, ['other ARR', 'other DL', 'other DR', 'other ER', 'other MLE'])
+    for (const name of ['ARR', 'DL', 'ER', 'MLE']) press(...name.toLowerCase(), end)
+    assert.deepEqual(told, ['other ARR', 'other DL', 'other ER', 'other MLE'])
   })
 
   test(`${label} starts the commands with names close to those`, () => {
-    for (const name of ['AR', 'ARRAY', 'DLI', 'DAL', 'DRA', 'E', 'ERA', 'MLD', 'ML']) press(...name.toLowerCase(), end)
-    assert.deepEqual(told, ['run array', 'run array', 'run dimLinear', 'run dimAligned', 'run dimRadius', 'run erase', 'run erase', 'run leader', 'run leader'])
+    for (const name of ['AR', 'ARRAY', 'DLI', 'DAL', 'DR', 'DRAWORDER', 'DRA', 'E', 'ERA', 'MLD', 'ML']) press(...name.toLowerCase(), end)
+    assert.deepEqual(told, ['run array', 'run array', 'run dimLinear', 'run dimAligned', 'run drawOrder', 'run drawOrder', 'run dimRadius', 'run erase', 'run erase', 'run leader', 'run leader'])
   })
 }

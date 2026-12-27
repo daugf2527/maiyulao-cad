@@ -136,6 +136,7 @@ export function propertyReader() {
         else if (variable === '$ACADVER') version = value.trim()
         else if (variable === '$DWGCODEPAGE') page = value.trim().toUpperCase()
         else if (variable === '$LWDISPLAY') result.showWeights = value.trim() === '1'
+        else if (variable === '$MEASUREMENT') result.inchPatterns = value.trim() === '0'
         else if (variable === '$DIMSTYLE') result.dimStyle = decode(value)
       } else if (record === 'DIMSTYLE') {
         if (!style.has(code)) style.set(code, value)

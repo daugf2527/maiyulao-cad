@@ -19,112 +19,21 @@ use acadrust::objects::{
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
 use acadrust::CadDocument;
-use serde::{Deserialize, Serialize};
 
-/// Typed value for an extracted dynamic block parameter.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum DynamicParamValue {
-    Real(f64),
-    Bool(bool),
-    Integer(i64),
-    Text(String),
-    Point([f64; 2]),
-    Handle(String),
-    None,
-}
+pub use cad_plugin_api::{
+    DynamicBlockInstanceInfo, DynamicBomVariant, DynamicLookupMatch, DynamicParamValue,
+};
 
-impl DynamicParamValue {
-    fn from_eval_value(value: &BlockEvalValue) -> Self {
-        match value {
-            BlockEvalValue::None => Self::None,
-            BlockEvalValue::Real(v) => Self::Real(*v),
-            BlockEvalValue::Point(p) => Self::Point(*p),
-            BlockEvalValue::Text(s) => Self::Text(s.clone()),
-            BlockEvalValue::Long(v) => Self::Integer(i64::from(*v)),
-            BlockEvalValue::Short(v) => Self::Integer(i64::from(*v)),
-            BlockEvalValue::Handle(h) => Self::Handle(format!("{:X}", h.value())),
-        }
+fn param_value_from_eval(value: &BlockEvalValue) -> DynamicParamValue {
+    match value {
+        BlockEvalValue::None => DynamicParamValue::None,
+        BlockEvalValue::Real(v) => DynamicParamValue::Real(*v),
+        BlockEvalValue::Point(p) => DynamicParamValue::Point(*p),
+        BlockEvalValue::Text(s) => DynamicParamValue::Text(s.clone()),
+        BlockEvalValue::Long(v) => DynamicParamValue::Integer(i64::from(*v)),
+        BlockEvalValue::Short(v) => DynamicParamValue::Integer(i64::from(*v)),
+        BlockEvalValue::Handle(h) => DynamicParamValue::Handle(format!("{:X}", h.value())),
     }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Real(v) => Some(*v),
-            Self::Integer(v) => Some(*v as f64),
-            Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            Self::Text(s) => s.trim().parse::<f64>().ok(),
-            _ => None,
-        }
-    }
-
-    fn as_text(&self) -> Option<String> {
-        match self {
-            Self::Text(s) => Some(s.clone()),
-            Self::Real(v) => Some(format_canonical_float(*v)),
-            Self::Integer(v) => Some(v.to_string()),
-            Self::Bool(b) => Some(if *b { "1".to_string() } else { "0".to_string() }),
-            Self::Handle(h) => Some(h.clone()),
-            Self::Point([x, y]) => Some(format!(
-                "{},{}",
-                format_canonical_float(*x),
-                format_canonical_float(*y)
-            )),
-            Self::None => None,
-        }
-    }
-
-    fn canonical_key(&self) -> String {
-        match self {
-            Self::Real(v) => format_canonical_float(*v),
-            Self::Bool(b) => b.to_string(),
-            Self::Integer(v) => v.to_string(),
-            Self::Text(s) => s.clone(),
-            Self::Point([x, y]) => format!(
-                "[{},{}]",
-                format_canonical_float(*x),
-                format_canonical_float(*y)
-            ),
-            Self::Handle(h) => h.clone(),
-            Self::None => "none".to_string(),
-        }
-    }
-}
-
-/// Resolution record for a `BlockLookupParameter` or `BlockPropertiesTable` match.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DynamicLookupMatch {
-    pub parameter_name: String,
-    pub resolved_value: String,
-    pub matched_row_index: usize,
-    pub matched_from_table: bool,
-    pub source: String,
-}
-
-/// Full dynamic block metadata extracted for a single `INSERT` entity.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DynamicBlockInstanceInfo {
-    pub insert_handle: String,
-    pub raw_block_name: String,
-    pub canonical_block_name: String,
-    pub definition_handle: Option<String>,
-    pub is_dynamic: bool,
-    pub has_purge_preventer: bool,
-    pub visibility_state: Option<String>,
-    pub available_visibility_states: Vec<String>,
-    pub parameters: BTreeMap<String, DynamicParamValue>,
-    pub lookup_matches: Vec<DynamicLookupMatch>,
-    pub attributes: BTreeMap<String, String>,
-}
-
-/// BOM variant aggregated by `(canonical_block_name, visibility_state, key_dimensional_params)`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DynamicBomVariant {
-    pub canonical_block_name: String,
-    pub visibility_state: Option<String>,
-    pub key_dimensional_params: BTreeMap<String, DynamicParamValue>,
-    pub variant_signature: String,
-    pub count: usize,
-    pub insert_handles: Vec<String>,
 }
 
 /// Extract full dynamic block metadata, parameters, visibility state, evaluated
@@ -252,10 +161,10 @@ pub fn extract_dynamic_block_instance(
             match prop.value {
                 BlockEvalValue::Short(v) => DynamicParamValue::Bool(v != 0),
                 BlockEvalValue::Long(v) => DynamicParamValue::Bool(v != 0),
-                other => DynamicParamValue::from_eval_value(&other),
+                other => param_value_from_eval(&other),
             }
         } else {
-            DynamicParamValue::from_eval_value(&prop.value)
+            param_value_from_eval(&prop.value)
         };
         if vis_handles.contains(&prop.parameter_handle) {
             if let DynamicParamValue::Text(ref state_name) = typed {
@@ -1416,15 +1325,5 @@ fn consume_properties_table_value(
             Some(DynamicParamValue::Handle(format!("{:X}", h.value())))
         }
         BlockPropertiesTableValue::Binary(_) => None,
-    }
-}
-
-fn format_canonical_float(v: f64) -> String {
-    let rounded = (v * 10_000.0).round() / 10_000.0;
-    if (rounded - rounded.round()).abs() < 1e-9 {
-        format!("{}", rounded.round() as i64)
-    } else {
-        let s = format!("{rounded:.4}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }

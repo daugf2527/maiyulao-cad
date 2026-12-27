@@ -1470,6 +1470,17 @@ fn layout_custom_text_span(
     }
 }
 
+/// The exact spans of a spline. A closed spline with open ends also gets the line between them.
+fn spline_cubics(part: &cad_kernel::curves::SplinePart, closed: bool) -> Option<Vec<[[f64; 2]; 4]>> {
+    let mut curve = part.cubics()?;
+    let (first, last) = (curve.first()?.p0, curve.last()?.p3);
+    if closed && first != last {
+        let line = kurbo::Line::new(last, first);
+        curve.push(kurbo::PathSeg::from(line).to_cubic());
+    }
+    Some(curve.iter().map(|c| [c.p0, c.p1, c.p2, c.p3].map(|p| [p.x, p.y])).collect())
+}
+
 fn projected_arc_to_cubics(
     arc: cad_kernel::transform::ProjectedArc,
     major_px: f64,
@@ -1639,36 +1650,24 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
-    fn emit_spline_cubics(&mut self, pts: &[[f64; 2]], closed: bool, px_scale: f64) -> Option<Vec<[[f64; 2]; 4]>> {
-        let n = pts.len();
-        if n < 4 || n > 2048 {
-            return None;
+    /// Samples of the curve for the picture, and for a PDF the curve itself.
+    fn emit_spline(&mut self, sp: &acadrust::entities::Spline, world: &Mat4, style: PolylineStyle<'_>) {
+        let spans = self.pdf.is_some();
+        let Ok(parts) = self.curves.splines().display_parts(sp, spans, |p| {
+            let mut placed = world.transform_point(p);
+            placed.z = 0.;
+            placed
+        }) else {
+            return;
+        };
+        let closed = crate::curves::spline_closed(sp, parts.len());
+        for part in parts {
+            let cubics = if spans { spline_cubics(&part, closed) } else { None };
+            let index = self.primitives.len();
+            let points = part.points.into_iter().map(|p| [p.x, p.y]).collect();
+            self.emit_polyline_with_linetype(points, closed, style);
+            self.attach_last_bezier_cubics(index, cubics);
         }
-        let segs = if closed { n } else { n - 1 };
-        let tol = (0.08 / px_scale.max(1e-6)).max(1e-5);
-        let mut cubics = Vec::with_capacity(segs);
-        for i in 0..segs {
-            let p0 = pts[if i == 0 { if closed { n - 1 } else { 0 } } else { i - 1 }];
-            let p1 = pts[i];
-            let p2 = pts[(i + 1) % n];
-            let p3 = pts[if i + 2 < n { i + 2 } else if closed { (i + 2) % n } else { n - 1 }];
-            let c1 = [p1[0] + (p2[0] - p0[0]) / 6.0, p1[1] + (p2[1] - p0[1]) / 6.0];
-            let c2 = [p2[0] - (p3[0] - p1[0]) / 6.0, p2[1] - (p3[1] - p1[1]) / 6.0];
-            if !c1[0].is_finite() || !c1[1].is_finite() || !c2[0].is_finite() || !c2[1].is_finite() {
-                return None;
-            }
-            let mid_bez = [
-                0.125 * p1[0] + 0.375 * c1[0] + 0.375 * c2[0] + 0.125 * p2[0],
-                0.125 * p1[1] + 0.375 * c1[1] + 0.375 * c2[1] + 0.125 * p2[1],
-            ];
-            let mid_lin = [0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1])];
-            let chord = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
-            if (mid_bez[0] - mid_lin[0]).hypot(mid_bez[1] - mid_lin[1]) > tol.max(0.25 * chord) {
-                return None;
-            }
-            cubics.push([p1, c1, c2, p2]);
-        }
-        Some(cubics)
     }
 
     fn emit_polyline_with_linetype(
@@ -2300,8 +2299,8 @@ impl<'a> RichBuildCtx<'a> {
         e: &EntityType,
         ctx: &CustomEmitCtx,
     ) -> (bool, bool) {
-        use crate::protocol::decode_single_tarch_dxf_entity_scaled;
-        let Some(dec) = decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale) else {
+        use crate::protocol::decode_single_custom_dxf_entity_scaled;
+        let Some(dec) = decode_single_custom_dxf_entity_scaled(e, self.doc.header.dim_scale) else {
             return (false, false);
         };
         let renderable = dec.renderable(self.doc.header.dim_scale, self.is_paper_space);
@@ -2314,7 +2313,7 @@ impl<'a> RichBuildCtx<'a> {
                 return res;
             }
         }
-        if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+        if matches!(dec.kind, crate::protocol::CustomEntityKind::Text) {
             return self.emit_custom_text_fallback(e, &dec, ctx);
         }
         if self.text_only || ctx.skip_strokes {
@@ -2336,7 +2335,7 @@ impl<'a> RichBuildCtx<'a> {
 
     fn emit_renderable_tarch(
         &mut self,
-        dec: &crate::protocol::TarchDecodedEntity,
+        dec: &crate::protocol::DecodedCustomEntity,
         renderable: crate::protocol::DecodedCustomRenderable,
         ctx: &CustomEmitCtx,
     ) -> (bool, bool) {
@@ -2381,8 +2380,8 @@ impl<'a> RichBuildCtx<'a> {
         }
         if !ctx.skip_texts {
             let is_dim = dec.dimension_chain().is_some()
-                || matches!(dec.kind, crate::protocol::TarchEntityKind::Dimension);
-            let is_text_kind = matches!(dec.kind, crate::protocol::TarchEntityKind::Text);
+                || matches!(dec.kind, crate::protocol::CustomEntityKind::Dimension);
+            let is_text_kind = matches!(dec.kind, crate::protocol::CustomEntityKind::Text);
             let multi_grp = if is_text_kind && renderable.texts.len() > 1 {
                 self.next_label_group = self.next_label_group.wrapping_add(1);
                 Some(self.next_label_group)
@@ -2487,7 +2486,7 @@ impl<'a> RichBuildCtx<'a> {
     fn emit_custom_text_fallback(
         &mut self,
         e: &EntityType,
-        dec: &crate::protocol::TarchDecodedEntity,
+        dec: &crate::protocol::DecodedCustomEntity,
         ctx: &CustomEmitCtx,
     ) -> (bool, bool) {
         let mut emitted_texts = false;
@@ -2583,7 +2582,7 @@ impl<'a> RichBuildCtx<'a> {
 
     fn emit_custom_dim_chain(
         &mut self,
-        dec: &crate::protocol::TarchDecodedEntity,
+        dec: &crate::protocol::DecodedCustomEntity,
         chain: &crate::protocol::DimensionChainGeometry,
         ctx: &CustomEmitCtx,
     ) -> (bool, bool) {
@@ -2661,7 +2660,7 @@ impl<'a> RichBuildCtx<'a> {
 
     fn emit_custom_outline(
         &mut self,
-        dec: &crate::protocol::TarchDecodedEntity,
+        dec: &crate::protocol::DecodedCustomEntity,
         mat: &SceneMat2D,
         style_id: StyleId,
         clip_id: Option<u32>,
@@ -3633,31 +3632,7 @@ impl<'a> RichBuildCtx<'a> {
                 );
             }
             EntityType::Spline(sp) => {
-                if let Ok(parts) = self.curves.splines().display_parts(sp, |p| {
-                    let mut placed = world.transform_point(p);
-                    placed.z = 0.;
-                    placed
-                }) {
-                    let closed = crate::curves::spline_closed(sp, parts.len());
-                    for points in parts {
-                        if points.len() >= 2 {
-                            let wpts: Vec<[f64; 2]> =
-                                points.into_iter().map(|p| [p.x, p.y]).collect();
-                            let prev_len = self.primitives.len();
-                            let cubics = if self.pdf.is_some() {
-                                self.emit_spline_cubics(&wpts, closed, px_scale)
-                            } else {
-                                None
-                            };
-                            self.emit_polyline_with_linetype(
-                                wpts,
-                                closed,
-                                PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
-                            );
-                            self.attach_last_bezier_cubics(prev_len, cubics);
-                        }
-                    }
-                }
+                self.emit_spline(sp, &world, PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id));
             }
             EntityType::MLine(ml) => {
                 let exploded = explode_bridge::explode_acis_or_mline_with_doc(Some(self.doc), e);
@@ -6720,8 +6695,21 @@ pub fn build_rich_scene_ir(
 mod tests {
     use super::*;
     use crate::protocol::{
-        CustomStroke, CustomTextSpan, DecodedCustomRenderable, TarchDecodedEntity, TarchEntityKind,
+        CustomEntityKind, CustomStroke, CustomTextSpan, DecodedCustomEntity,
+        DecodedCustomRenderable,
     };
+
+    #[test]
+    fn a_closed_spline_with_open_ends_gets_a_closing_line() {
+        let points = [(0., 0.), (4., 6.), (9., 5.), (12., 0.), (15., 3.)].map(|(x, y)| Vector3::new(x, y, 0.));
+        let spline = acadrust::entities::Spline::from_control_points(3, points.to_vec());
+        let parts = cad_kernel::curves::SplinePlans::new(1 << 20).display_parts(&spline, true, |p| p).unwrap();
+        let open = spline_cubics(&parts[0], false).unwrap();
+        let closed = spline_cubics(&parts[0], true).unwrap();
+        assert_eq!((open.len(), closed.len()), (2, 3));
+        assert_eq!(closed[..2], open[..]);
+        assert_eq!([closed[2][0], closed[2][3]], [[15., 3.], [0., 0.]]);
+    }
 
     fn test_context(doc: &CadDocument) -> RichBuildCtx<'_> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
@@ -6843,10 +6831,10 @@ mod tests {
     fn dimension_chain_180_deg_text_emits_upright() {
         let doc = CadDocument::new();
         let mut ctx = test_context(&doc);
-        let dec = TarchDecodedEntity {
+        let dec = DecodedCustomEntity {
             handle: "2B".to_string(),
             dxf_class: "TCH_DIMENSION2".to_string(),
-            kind: TarchEntityKind::Dimension,
+            kind: CustomEntityKind::Dimension,
             layer: "0".to_string(),
             has_proxy_graphics: false,
             decoded_from: "test",

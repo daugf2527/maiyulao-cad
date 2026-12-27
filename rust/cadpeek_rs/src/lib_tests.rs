@@ -1762,6 +1762,7 @@ fn test_phase3_semantics_v11() {
     }
 
     // 3.3: Bilingual titleblock domain helpers + end-to-end structural title candidate
+    #[cfg(feature = "domain-packs")]
     {
         assert!(domains::titleblock::is_titleblock_label("DRAWN BY"));
         assert!(domains::titleblock::is_titleblock_label("校核"));
@@ -2697,12 +2698,15 @@ fn test_wave1_to_wave4_surgical_truth_regressions() {
     assert_eq!(env.questions[0].recommended_option.value, "二级");
 
     // 4. Wave 1: ISO 286 j/J transition fits & composite GD&T 2nd row preservation
-    let j6 = crate::domains::mcad::solve_iso286_zone(25.0, "j6").expect("25j6");
-    assert!((j6.lower_dev_mm - (-0.004)).abs() < 1e-6);
-    assert!((j6.upper_dev_mm - 0.009).abs() < 1e-6);
-    let big_j7 = crate::domains::mcad::solve_iso286_zone(25.0, "J7").expect("25J7");
-    assert!((big_j7.upper_dev_mm - 0.012).abs() < 1e-6);
-    assert!((big_j7.lower_dev_mm - (-0.009)).abs() < 1e-6);
+    #[cfg(feature = "domain-packs")]
+    {
+        let j6 = crate::domains::mcad::solve_iso286_zone(25.0, "j6").expect("25j6");
+        assert!((j6.lower_dev_mm - (-0.004)).abs() < 1e-6);
+        assert!((j6.upper_dev_mm - 0.009).abs() < 1e-6);
+        let big_j7 = crate::domains::mcad::solve_iso286_zone(25.0, "J7").expect("25J7");
+        assert!((big_j7.upper_dev_mm - 0.012).abs() < 1e-6);
+        assert!((big_j7.lower_dev_mm - (-0.009)).abs() < 1e-6);
+    }
     let gdt_rows =
         crate::protocol::parse_gdt_tolerance_text(r"{\Fgdt;j}%%v%%c0.2%%vA%%vB\P%%v%%c0.05%%vA");
     assert_eq!(gdt_rows.len(), 2, "composite GD&T second row must be preserved");

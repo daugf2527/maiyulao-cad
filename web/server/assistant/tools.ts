@@ -85,11 +85,13 @@ Lengths are in the drawing's unit and areas in that unit squared. "opts" are opt
 doc.texts({layer?, regex?, include_hidden?}) -> [{handle, type, layer, text, x, y, height, rotation}]
 doc.measure().by_block -> all blocks, also those inside other blocks [{block, count, layers}]
 doc.measure().by_layer -> totals of each layer, also inside blocks [{layer, entity_count, total_length, closed_area}]
+doc.measure({rooms: true}) -> enclosed room candidates, virtual door bridges, source_handles & schedule reconciliation
 doc.inserts({block?, layer?, include_hidden?}) -> only blocks placed directly on the sheet, not those inside other blocks [{handle, block, layer, x, y, scale, rotation, bbox, attrs}]
 doc.dimensions({layer?}) -> [{handle, layer, display_text, numeric_text, actual_measurement, is_overridden, mismatch_delta}]
 doc.loops({layer?, bbox?}) -> closed areas [{index, layer, area, area_m2, perimeter, bbox, centroid}]
 doc.pointInLoop(x, y, {layer?}) -> {inside, loop_index, area}
-doc.rawEntities({type?, layer?, block?, limit?}) -> objects as a person sees them, a block is one [{handle, type, layer, color, block_name?, text?}]
+doc.rawEntities({type?, layer?, block?, lineage?, limit?}) -> objects as a person sees them, a block is one [{handle, type, layer, color, block_name?, text?, lineage?}]
+doc.lineage({handle} | {id}) -> persistent 32-digit lineage record, parents, retired_by & children
 doc.entities({type?, layer?, block?, bbox?, text?, limit?}) -> every piece, also those inside blocks [{handle, type, layer, bbox, length, area, closed, center?, radius?, start?, end?, vertices?, text?, block_name?}]
 doc.segments({layer?}) -> straight pieces [{handle, layer, x1, y1, x2, y2, length}]
 doc.duplicateSegments({layer?}) -> lines on top of each other

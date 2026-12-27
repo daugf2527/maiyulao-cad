@@ -313,7 +313,7 @@ def test_15_14_mcp_jsonrpc_missing_method_and_unknown_tool():
 def test_15_16_python_annotate_drawing_exposes_dwg_write_flags():
     """#15.16: Python shim annotate_drawing exposes allow_lossy_dwg and strict_lossless."""
     src_init = (REPO / "src" / "cadpeek" / "__init__.py").read_text(encoding="utf-8")
-    assert "allow_lossy_dwg: bool = False" in src_init
+    assert "allow_lossy_dwg: bool = True" in src_init
     assert "strict_lossless: bool = False" in src_init
     assert "allow_lossy_dwg=allow_lossy_dwg" in src_init
     assert "strict_lossless=strict_lossless" in src_init

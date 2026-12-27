@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { CliError } from '../cli/run.ts'
 import { limited } from '../documents/files.ts'
+import { addNew, unitsOf } from '../documents/newDrawing.ts'
 import { addSample, addUpload, checkFileName, listSamples, summary } from '../documents/store.ts'
 
 const MAX_UPLOAD = 300 * 1024 * 1024
@@ -8,6 +9,7 @@ const MAX_UPLOAD = 300 * 1024 * 1024
 export const documentRoutes = new Hono()
   .get('/samples', async (c) => c.json(await listSamples()))
   .post('/samples', async (c) => c.json(summary(await addSample(c.req.query('name') ?? ''))))
+  .post('/docs/new', async (c) => c.json(summary(await addNew(unitsOf(c.req.query('units')), c.req.raw.signal))))
   .post('/docs', async (c) => {
     const name = c.req.query('name') ?? ''
     checkFileName(name)

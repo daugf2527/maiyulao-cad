@@ -149,14 +149,19 @@ def _make_room_doc(units: int, side: float, dims: dict, set_text: str | None = N
 def test_g01_annotate_lossless_or_explicit_refusal_code(tmp_path: Path) -> None:
     in_dwg = tmp_path / "g01_in.dwg"
     out_dwg = tmp_path / "g01_out.dwg"
+    strict_dwg = tmp_path / "g01_strict.dwg"
     shutil.copy2(PUB_DWGS / "sample_AC1015.dwg", in_dwg)
+    rc_s, _, _, s_js = _run_cli(
+        "annotate", in_dwg, "-o", strict_dwg, "--note", "10,10,GATE_NOTE", "--strict-lossless", "--json"
+    )
+    if rc_s != 0:
+        err_code = (s_js or {}).get("error_code") or (s_js or {}).get("code")
+        assert err_code == "LOSSY_WRITE_REFUSED", f"unexpected strict refusal payload: {s_js}"
     rc, _, _, a_js = _run_cli(
         "annotate", in_dwg, "-o", out_dwg, "--note", "10,10,GATE_NOTE", "--json"
     )
-    if rc != 0:
-        err_code = (a_js or {}).get("error_code") or (a_js or {}).get("code")
-        assert err_code == "LOSSY_DWG_WRITE_REFUSED", f"unexpected refusal payload: {a_js}"
-    else:
+    assert rc == 0 and out_dwg.is_file(), f"default non-strict annotate failed: {a_js}"
+    if (a_js or {}).get("degraded") is False:
         omitted = (a_js or {}).get("omitted_arch_records", -1)
         _, _, _, aft = _run_cli("inspect", out_dwg, "--json")
         ver_after = ((aft or {}).get("inspect", {}).get("probe") or {}).get("version_code")

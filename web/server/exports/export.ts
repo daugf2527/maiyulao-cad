@@ -19,6 +19,7 @@ const TYPES: Record<string, string> = {
 }
 
 const KINDS: Record<Exclude<ExportKind, 'drawing'>, { ext: string; suffix: string }> = {
+  dxf: { ext: '.dxf', suffix: '' },
   pdf: { ext: '.pdf', suffix: '' },
   'pdf-all': { ext: '.pdf', suffix: '-all-sheets' },
   svg: { ext: '.svg', suffix: '' },
@@ -37,7 +38,7 @@ async function take(file: string, fileName: string): Promise<Output> {
 
 export async function exportDoc(doc: StoredDoc, kind: ExportKind, options: Options, signal: AbortSignal): Promise<Output> {
   const { name } = path.parse(doc.name)
-  if (kind === 'drawing') return take(doc.file, `${name}-edited${path.extname(doc.file)}`)
+  if (kind === 'drawing') return take(doc.file, `${name}${doc.family.isNew ? '' : '-edited'}${path.extname(doc.file)}`)
   const { ext, suffix } = KINDS[kind]
   const fileName = `${name}${suffix}${ext}`
   const layout = `--layout=${options.layout}`
@@ -55,6 +56,8 @@ export async function exportDoc(doc: StoredDoc, kind: ExportKind, options: Optio
   const make = (args: string[]) =>
     withTemp(doc, { ext, bytes, write: (out) => runCli([...args, `--out=${out}`], { signal }), read: (out) => take(out, fileName) })
 
+  // On layer 0, because the CLI would make a layer for notes that nobody wrote.
+  if (kind === 'dxf') return make(['annotate', doc.file, '--no-rotate', '--layer=0'])
   if (kind === 'notes-dwg' || kind === 'notes-dxf') {
     const args = ['annotate', doc.file, layout, '--no-rotate', ...(options.includeAudit ? ['--include-audit'] : [])]
     if (options.notes.length === 0) return make(args)

@@ -6,6 +6,7 @@ import type { Addition, Outcome } from './ending.ts'
 
 export type ChangePrompt =
   | 'base' | 'second' | 'first' | 'angle' | 'refAngle' | 'newAngle' | 'factor' | 'refLength' | 'newLength' | 'mirrorFirst' | 'mirrorSecond'
+  | 'order' | 'references'
   | 'eraseSource' | 'arrayKind' | 'rows' | 'columns' | 'rowGap' | 'columnGap' | 'otherCorner' | 'arrayCenter' | 'items' | 'fillAngle'
   | 'offsetDistance' | 'offsetObject' | 'offsetSide' | 'offsetThrough' | 'trimObject' | 'extendObject' | 'breakObject' | 'breakFirst' | 'breakSecond'
   | 'ellipseFirst' | 'ellipseSecond' | 'ellipseEnd' | 'ellipseOther' | 'center' | 'sizeFirst' | 'sizeSecond' | 'sizeLine' | 'sizeRound' | 'sizeSide' | 'sizeSideOther'
@@ -18,6 +19,7 @@ export type Answer =
   | { kind: 'point'; at: Point }
   | { kind: 'number'; value: number }
   | { kind: 'option'; id: Option }
+  | { kind: 'select'; objects: Entity[] }
   | { kind: 'pick'; pick: Picked }
   | { kind: 'text'; value: string }
 /** A text that is typed in its own place. With a `width` it has several lines. */
@@ -26,7 +28,7 @@ export type Write = { at: Point; height: number; justify: Justify; width?: numbe
 export type Question = {
   prompt: ChangePrompt
   /** What a click on the drawing answers. */
-  click?: 'point' | 'pick'
+  click?: 'point' | 'pick' | 'select'
   /** Which typed numbers fit. */
   number?: (value: number) => boolean
   options?: Option[]

@@ -421,7 +421,7 @@ pub fn evaluate_entity_annotative_mat2d(
     if c.xdictionary_handle.is_none() {
         return Some(SceneMat2D::identity());
     }
-    let anno = cad_enablers::evaluate_annotative_visibility_and_transform(doc, c, active_scale_name);
+    let anno = crate::host_evaluate_annotative(doc, c, active_scale_name);
     if !anno.is_annotative {
         return Some(SceneMat2D::identity());
     }

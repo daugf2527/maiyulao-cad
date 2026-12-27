@@ -76,10 +76,21 @@ function forOne(action: EachAction, target: EditTarget, id: string): Operation[]
 export const eachOperation = (action: EachAction, targets: EditTarget[]) =>
   targets.flatMap((target, i) => forOne(action, target, `copy${i}`).map((operation) => ({ owner: target.handle_hex, operation })))
 
-const TOGETHER: CurveAction['op'][] = ['join', 'fillet', 'chamfer']
+const TOGETHER: CurveAction['op'][] = ['join', 'fillet', 'chamfer', 'draw_order']
 export function curveOperation(action: CurveAction, targets: EditTarget[]): Operation {
   const handles = targets.map((target) => target.handle_hex)
   return TOGETHER.includes(action.op) ? { ...action, handles } : { ...action, handle_hex: handles[0] }
 }
 
-export const additions = ({ shapes, ...common }: AddAction): Operation[] => shapes.map((shape) => ({ ...common, ...shape }))
+/** Place all new fills in a single step so they keep their relative order. */
+export function additions({ shapes, ...common }: AddAction, canOrder = true): Operation[] {
+  const refs: string[] = []
+  const operations: Operation[] = shapes.map((shape, i) => {
+    if (!canOrder || shape.type !== 'hatch') return { ...common, ...shape }
+    const id = `fill${i}`
+    refs.push(id)
+    return { ...common, ...shape, id }
+  })
+  if (refs.length) operations.push({ op: 'draw_order', refs, to: 'back' })
+  return operations
+}

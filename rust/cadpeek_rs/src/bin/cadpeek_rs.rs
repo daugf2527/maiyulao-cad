@@ -12,7 +12,7 @@
 #[path = "cadpeek_rs/measure_cache.rs"]
 mod measure_cache;
 
-use _rust_core::domains::attach_axis_locations_to_json_with_pack;
+use _rust_core::plugin_host::attach_axis_locations_to_json_with_pack;
 use _rust_core::elicitation_eval::{
     self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
 };
@@ -272,7 +272,7 @@ CRITICAL RULES FOR AI AGENTS:
     custom objects), inform the user that full 3D/proprietary geometry requires AutoCAD/ODA.
   * For VLM context efficiency, keep --max-kb <= 100 and --max-px <= 1200.
   * Set MAIYULAO_SHX_DIR (alias CADPEEK_SHX_DIR) or pass --shx-dir <DIR> to enable native AutoCAD .shx vector fonts.
-  * Run `maiyulao-cad schema` or `maiyulao-cad <SUBCOMMAND> --help` for exact flags and JSON fields.";
+  * Run `maiyulao-cad eval --dts` or `maiyulao-cad <SUBCOMMAND> --help` for exact flags and JSON fields.";
 
 #[derive(Parser)]
 #[command(
@@ -1464,7 +1464,7 @@ EXAMPLES:
   maiyulao-cad annotate drawing.dwg -o reviewed.dwg --notes-json notes.json --include-audit --json
   maiyulao-cad annotate drawing.dwg -o review_overlay.dwg --overlay --note \"1200,850,Check beam depth\" --json
 AI AGENT NOTES:
-  * --create takes JSON, see maiyulao-cad schema annotate for drawing_schema. The output must be new.
+  * --create takes JSON, see maiyulao-cad eval --dts or maiyulao-cad annotate --help. The output must be new.
   * --overlay creates a lightweight standalone XREF Overlay (.dwg/.dxf) referencing the untouched source file.
   * Supports both .dxf and .dwg output paths (via DxfWriter / DwgWriter).
   * Strictly refuses to overwrite the input CAD file (must specify a distinct -o .dxf/.dwg path).
@@ -1479,8 +1479,8 @@ AI AGENT NOTES:
         /// Target DWG/DXF format version for --create (AC1032/2018, AC1027/2013, AC1024/2010, AC1021/2007)
         #[arg(long = "dwg-version", requires = "create")]
         dwg_version: Option<String>,
-        /// Apply a JSON transaction to Model or sheet entities. Use - for stdin. See schema annotate.
-        #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
+        /// Apply a JSON transaction to Model or sheet entities. Use - for stdin. See maiyulao-cad eval --dts.
+        #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "overlay", "context", "save_context"])]
         edit: Option<String>,
         /// Output .dxf or .dwg file path (must differ from input file)
         #[arg(short = 'o', long = "out")]
@@ -3501,41 +3501,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             } else if rooms {
                 let body = request.rooms(bb)?;
                 persist()?;
-                println!(
-                    "Rooms Layout: {} | count={} | total_area_m2={:?} | wall_pairs={} | bridges={}",
-                    body.active_layout,
-                    body.rooms_count,
-                    body.rooms_total_area_m2,
-                    body.rooms_meta.wall_pairs_detected,
-                    body.rooms_meta.virtual_bridges_inserted,
-                );
-                for r in &body.rooms {
-                    println!(
-                        "  #{:2} area_m2={:<8} bridges={} name={:?} labels={:?}",
-                        r.id,
-                        r.area_m2.map(|v| format!("{v:.3}")).unwrap_or_else(|| "None".to_string()),
-                        r.virtual_bridges_used,
-                        r.name,
-                        r.labels
-                    );
-                }
-                if let Some(ref rec) = body.room_reconciliation {
-                    println!(
-                        "Schedule Reconciliation: tables={} | matched={}/{} | within_2%={} | within_5%={} | standalone_1to1={}",
-                        rec.schedule_tables_found,
-                        rec.rooms_matched,
-                        rec.scheduled_rooms_total,
-                        rec.rooms_within_2_pct,
-                        rec.rooms_within_5_pct,
-                        rec.standalone_one_to_one_matched,
-                    );
-                    for cap in &rec.capacity_checks {
-                        println!(
-                            "  Capacity [{}]: declared={} actual={} diff={} ({})",
-                            cap.room_label, cap.declared_seats, cap.actual_blocks, cap.diff, cap.status
-                        );
-                    }
-                }
+                print!("{}", body.human_summary);
             } else {
                 if loops {
                     execute_loops_cmd(&request.loops(bb), false)?;
@@ -3548,7 +3514,41 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             }
             Ok(())
         })?,
-        Commands::Render(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
+        Commands::Render(args) => {
+            let in_lower = args.common.file.to_ascii_lowercase();
+            let out_lower = args.out.to_ascii_lowercase();
+            if in_lower.ends_with(".pdf") && (out_lower.ends_with(".dwg") || out_lower.ends_with(".dxf")) {
+                let page = args
+                    .common
+                    .layout
+                    .trim()
+                    .trim_start_matches("Page ")
+                    .trim_start_matches("page ")
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&p| p >= 1)
+                    .unwrap_or(1);
+                let mut opts = serde_json::Map::new();
+                opts.insert("page".into(), serde_json::json!(page));
+                opts.insert("mode".into(), serde_json::json!("recover"));
+                opts.insert("useSourceIdentity".into(), serde_json::json!(true));
+                let val = _rust_core::compiler_host::pdf_import::import_pdf_in_process(
+                    Path::new(&args.common.file),
+                    Path::new(&args.out),
+                    Some(&opts),
+                )
+                .map_err(|e| CadError::from_message(&e))?;
+                if args.common.json {
+                    print_json_pretty(&val)?;
+                } else {
+                    println!(
+                        "Imported PDF page {} -> {} ({} vector, {} text entities)",
+                        val["page"], val["out_path"], val["vector_entities"], val["text_entities"]
+                    );
+                }
+                return Ok(());
+            }
+            _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
             let renderer_backend = args
                 .renderer
                 .parse::<RenderBackend>()
@@ -3810,7 +3810,8 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 rule_pack_ctx::persist_rule_pack_context(Path::new(req.file), &pack)?;
             }
             Ok(())
-        })?,
+        })?
+        }
         Commands::Loops {
             file,
             layout,
@@ -4213,7 +4214,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                                     .domain_result
                                     .extra_degraded_reasons,
                                 max_anomalies: None,
-                                item_axis_grid: item_grid.as_deref(),
+                                item_axis_grid: item_grid.as_deref().map(|v| v.as_ref()),
                                 axis_grid_summary: axis_summary,
                                 native: Some(&native),
                                 context: envelope.as_ref(),
@@ -4475,7 +4476,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 Some(pt_str) => Some(_rust_core::command_dispatch::parse_xy_str(pt_str)?),
                 None => None,
             };
-            let (grid, located, val) = _rust_core::command_dispatch::execute_axes(
+            let (summary, val) = _rust_core::command_dispatch::execute_axes(
                 _rust_core::command_dispatch::AxesRequest {
                     file: &file,
                     layout: &layout,
@@ -4490,16 +4491,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             if json {
                 print_json_pretty(&val)?;
             } else {
-                println!(
-                    "Axes [{}]: {} X-axes, {} Y-axes, {} intersections",
-                    grid.layout,
-                    grid.x_axes.len(),
-                    grid.y_axes.len(),
-                    grid.intersections.len()
-                );
-                if let Some(loc) = located {
-                    println!("Located: {}", loc.description);
-                }
+                print!("{summary}");
             }
         }
         Commands::CrossCheck {
@@ -4510,7 +4502,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             save_context,
             json,
         } => {
-            let (rep, val) = _rust_core::command_dispatch::execute_cross_check(
+            let (summary, val) = _rust_core::command_dispatch::execute_cross_check(
                 _rust_core::command_dispatch::CrossCheckRequest {
                     file: &file,
                     layout: &layout,
@@ -4524,21 +4516,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             if json {
                 print_json_pretty(&val)?;
             } else {
-                println!(
-                    "CrossCheck [{}]: tables={} items={} match={} missing={} extra={}",
-                    rep.layout,
-                    rep.schedule_tables_found,
-                    rep.items_checked,
-                    rep.matched,
-                    rep.plan_missing,
-                    rep.plan_extra
-                );
-                for it in rep.items.iter().take(30) {
-                    println!(
-                        "  [{}] {} table={} plan={} delta={:+}",
-                        it.status, it.code, it.table_qty, it.plan_qty, it.delta
-                    );
-                }
+                print!("{summary}");
             }
         }
         Commands::OverlayCheck {
@@ -4555,7 +4533,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
         } => {
             let bl = parse_csv_list(&base_layer);
             let ol = parse_csv_list(&other_layer);
-            let (rep, val) = _rust_core::command_dispatch::execute_overlay_check(
+            let (summary, val) = _rust_core::command_dispatch::execute_overlay_check(
                 _rust_core::command_dispatch::OverlayCheckRequest {
                     files: &files,
                     layout: &layout,
@@ -4573,16 +4551,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             if json {
                 print_json_pretty(&val)?;
             } else {
-                println!(
-                    "OverlayCheck base={} axes={}x{} clashes={}",
-                    rep.base_file, rep.base_axes[0], rep.base_axes[1], rep.total_clashes
-                );
-                for al in &rep.alignments {
-                    println!(
-                        "  Align {}: aligned={} matches={} scale={:?} rot={:?}deg rms={:?}",
-                        al.file, al.aligned, al.matched_intersections, al.scale, al.rotation_deg, al.rms_error
-                    );
-                }
+                print!("{summary}");
             }
         }
         Commands::Pmi {
@@ -4593,7 +4562,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             save_context,
             json,
         } => {
-            let (rep, val) = _rust_core::command_dispatch::execute_pmi(
+            let (summary, val) = _rust_core::command_dispatch::execute_pmi(
                 _rust_core::command_dispatch::PmiRequest {
                     file: &file,
                     layout: &layout,
@@ -4607,15 +4576,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             if json {
                 print_json_pretty(&val)?;
             } else {
-                println!(
-                    "PMI [{}]: GD&T={} ISO286={} Threads={} Chamfers={} Roughness={}",
-                    rep.layout,
-                    rep.gdt_count,
-                    rep.iso286_count,
-                    rep.thread_count,
-                    rep.chamfer_count,
-                    rep.roughness_count
-                );
+                print!("{summary}");
             }
         }
         Commands::Svg(args) => _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
@@ -4707,7 +4668,12 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             }
             let file = file.ok_or("InvalidArgs: provide a source drawing or --create <spec.json>")?;
             if let Some(spec) = edit {
-                let result = _rust_core::drawing::edit_from_file(&file, &spec, &out)?;
+                let result = _rust_core::drawing::edit_from_file_with_opts(
+                    &file,
+                    &spec,
+                    &out,
+                    strict_lossless,
+                )?;
                 if json || result["published"] != true {
                     print_json_pretty(&result)?;
                 } else {
@@ -4715,6 +4681,11 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 }
                 return Ok(());
             }
+            let effective_allow_lossy = if strict_lossless && !allow_lossy_dwg {
+                false
+            } else {
+                true
+            };
             let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
             if let Some(ref np) = notes_json {
                 all_notes.extend(parse_notes_json_file(np)?);
@@ -4731,7 +4702,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                     layer: Some(&layer),
                     layout: &layout,
                     auto_rotate: !no_rotate,
-                    allow_lossy_dwg,
+                    allow_lossy_dwg: effective_allow_lossy,
                     strict_lossless,
                     overlay,
                     ctx: _rust_core::command_dispatch::ContextOpts {

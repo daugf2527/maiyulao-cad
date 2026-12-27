@@ -4,6 +4,7 @@ import { UnsavedDialog } from './features/edit/UnsavedDialog'
 import { useHistory } from './features/edit/useHistory'
 import { StartScreen } from './features/start/StartScreen'
 import { Workspace } from './features/workspace/Workspace'
+import type { NewUnits } from '../shared/blankSheet'
 import { useI18n } from './i18n/useI18n'
 import { api, errorText } from './lib/api'
 import { queries } from './lib/queries'
@@ -12,6 +13,8 @@ import { Toast } from './ui/Toast'
 import { Tooltip } from './ui/Tooltip'
 
 type Role = 'main' | 'before'
+/** Where a drawing comes from. */
+type Source = { file: File } | { sample: string } | { units: NewUnits }
 
 const firstTheme = (): Theme => {
   const saved = localStorage.getItem('maiyulao-theme')
@@ -27,7 +30,7 @@ export default function App() {
   const { history, doc } = edits
   const [before, setBefore] = useState<Doc | null>(null)
   /** A drawing that waits until the person has decided about unsaved changes. */
-  const [waiting, setWaiting] = useState<File | null>(null)
+  const [waiting, setWaiting] = useState<Source | null>(null)
   const [toast, setToast] = useState<(ToastMessage & { id: number }) | null>(null)
   const [dropping, setDropping] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -50,16 +53,23 @@ export default function App() {
     setBefore(next)
   }
   const open = useMutation({
-    mutationFn: async ({ source, as }: { source: File | string; as: Role }) => {
-      const next = await (typeof source === 'string' ? api.openSample(source) : api.openFile(source))
+    mutationFn: async ({ source, as }: { source: Source; as: Role }) => {
+      const unchanged = edits.checkpoint()
+      const next = await ('file' in source ? api.openFile(source.file) : 'units' in source ? api.newDrawing(source.units) : api.openSample(source.sample))
       // Read it once now, so a broken file is reported before the current drawing is replaced.
       await client.fetchQuery(queries.inspect(next.id, 'auto')).catch((error: unknown) => {
         api.forget(next.id)
         throw error
       })
-      return { next, as }
+      return { next, as, source, unchanged }
     },
-    onSuccess: ({ next, as }) => {
+    onSuccess: ({ next, as, source, unchanged }) => {
+      // Loading a file can take long enough for another edit.
+      if (as === 'main' && !unchanged()) {
+        api.forget(next.id)
+        setWaiting(source)
+        return
+      }
       changeBefore(as === 'before' ? next : null)
       if (as === 'main') edits.open(next)
     },
@@ -67,14 +77,15 @@ export default function App() {
   })
 
   const saveFirst = useMutation({
-    mutationFn: edits.save,
+    mutationFn: () => edits.save(),
     onSuccess: () => openWaiting(),
     onError: (error) => notify(errorText(error, t), { bad: true }),
   })
-  const openFile = (file: File, as: Role) => {
-    if (as === 'main' && edits.unsaved) setWaiting(file)
-    else open.mutate({ source: file, as })
+  const openNext = (source: Source, as: Role = 'main') => {
+    if (as === 'main' && edits.unsaved) setWaiting(source)
+    else open.mutate({ source, as })
   }
+  const onNew = (units: NewUnits) => openNext({ units })
   const openWaiting = () => {
     if (waiting) open.mutate({ source: waiting, as: 'main' })
     setWaiting(null)
@@ -92,7 +103,7 @@ export default function App() {
     event.preventDefault()
     setDropping(false)
     const file = event.dataTransfer.files[0]
-    if (file) openFile(file, 'main')
+    if (file) openNext({ file })
   }
 
   return (
@@ -113,7 +124,7 @@ export default function App() {
         onChange={(event) => {
           const file = event.target.files?.[0]
           event.target.value = ''
-          if (file) openFile(file, role.current)
+          if (file) openNext({ file }, role.current)
         }}
       />
       {doc && history ? (
@@ -128,6 +139,7 @@ export default function App() {
           toast={toast && <Toast key={toast.id} {...toast} onClose={() => setToast(null)} />}
           onTheme={toggleTheme}
           onOpen={() => choose('main')}
+          onNew={onNew}
           onOpenBefore={() => choose('before')}
           onClearBefore={() => changeBefore(null)}
         />
@@ -138,7 +150,8 @@ export default function App() {
           error={open.error}
           onTheme={toggleTheme}
           onChoose={() => choose('main')}
-          onSample={(name) => open.mutate({ source: name, as: 'main' })}
+          onNew={onNew}
+          onSample={(sample) => openNext({ sample })}
         />
       )}
       {dropping && (
@@ -149,6 +162,7 @@ export default function App() {
       {waiting && doc && (
         <UnsavedDialog
           fileName={doc.name}
+          isNew={doc.isNew}
           saving={saveFirst.isPending}
           onSave={() => saveFirst.mutate()}
           onDiscard={openWaiting}

@@ -220,7 +220,7 @@ pub fn build_inspect_native_enrichments(
             cad_enablers::enablers_impl::DEFAULT_MAX_ENABLER_ENTITIES;
         const MAX_ENABLER_SAMPLES: usize =
             cad_enablers::enablers_impl::DEFAULT_MAX_ENABLER_SAMPLES;
-        let reg = crate::domains::default_enabler_registry();
+        let reg = crate::plugin_host::default_enabler_registry();
         let empty_extra = HashMap::new();
         let report = decode_document_custom_entities_with_registry(
             doc,

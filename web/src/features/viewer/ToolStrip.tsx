@@ -14,6 +14,7 @@ type Props = {
   tool: Tool
   /** False on a layout sheet and on the older version of a comparison. */
   editable: boolean
+  canOrder: boolean
   onSelect: () => void
   onRun: (id: CommandId) => void
   /** What stands at the right end. */
@@ -43,10 +44,12 @@ function useFitting(total: number) {
 }
 
 /** All tools in one row under the header, as in AutoCAD's ribbon. Those without room are in a menu at the end. */
-export function ToolStrip({ tool, editable, onSelect, onRun, children }: Props) {
+export function ToolStrip({ tool, editable, canOrder, onSelect, onRun, children }: Props) {
   const { t } = useI18n()
   const groups = TOOL_GROUPS.filter(({ edits }) => editable || !edits)
-  const tools = groups.flatMap(({ id: group, tools: list }) => list.map((button, i) => ({ ...button, starts: i === 0 && group !== 'view' })))
+  const tools = groups.flatMap(({ id: group, tools: list }) =>
+    list.filter(({ id }) => canOrder || id !== 'drawOrder').map((button, i) => ({ ...button, starts: i === 0 && group !== 'view' })),
+  )
   // Select stands in front of the tools and always fits.
   const { rowRef, fitting } = useFitting(tools.length + 1)
   const more = tools.slice(Math.max(0, fitting - 1))

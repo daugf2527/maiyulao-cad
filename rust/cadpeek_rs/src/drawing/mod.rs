@@ -9,10 +9,11 @@ mod dependencies;
 mod derive;
 mod dimensions;
 mod dim_links;
-mod geometry;
+pub(crate) mod geometry;
 mod hatch_loop;
 mod document;
 mod draw_order;
+mod dyn_block_eval;
 pub(crate) mod edit_lossy;
 mod entities;
 mod erase;
@@ -68,6 +69,16 @@ pub fn create_from_file_with_version_typed(
 
 pub fn edit_from_file(file: &str, input: &str, out: &str) -> Result<Value, String> {
     edit(file, &read_spec(input)?, out)
+}
+
+pub fn edit_from_file_with_opts(
+    file: &str,
+    input: &str,
+    out: &str,
+    strict: bool,
+) -> Result<Value, crate::CadError> {
+    let spec = read_spec(input).map_err(crate::CadError::from)?;
+    edit_lossy::edit_extended_cli_compat(file, &spec, out, strict)
 }
 
 const MAX_SPEC_JSON_BYTES: u64 = 64 * 1024 * 1024;
@@ -194,7 +205,7 @@ pub fn create_with_version_typed(
     let mut drawing = Drawing::deserialize(spec).map_err(|e| {
         let detail = locate_spec_error(spec).unwrap_or_else(|| format!("drawing: {e}"));
         crate::CadError::invalid_args(format!(
-            "{detail} (see drawing_schema in `maiyulao-cad schema annotate`)"
+            "{detail} (see `maiyulao-cad eval --dts` or `maiyulao-cad annotate --help`)"
         ))
     })?;
     if let Some(ver) = dwg_version {

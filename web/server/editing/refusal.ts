@@ -7,7 +7,7 @@ import { CliError } from '../cli/run.ts'
  */
 const REASONS: [pattern: RegExp, code: string][] = [
   [/external references are unsupported/, 'EDIT_XREF'],
-  [/reference from 0x[0-9A-F]+ to 0x[0-9A-F]+ would be invalidated/, 'EDIT_ORDER'],
+  [/draw order reference from 0x[0-9A-F]+ to 0x[0-9A-F]+ would be invalidated/, 'EDIT_NEEDS_ERASE'],
   [/protected reactor|associative HATCH|associative hatch/, 'EDIT_LINKED'],
   [/locked (or missing )?layer/, 'EDIT_LOCKED'],
   [/protected extension dictionary|expected a static XY INSERT|source XDATA|vertex identifiers or variable widths/, 'EDIT_PROTECTED'],

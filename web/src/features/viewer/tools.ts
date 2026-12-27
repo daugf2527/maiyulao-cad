@@ -1,5 +1,5 @@
 import {
-  CircleIcon, CopyIcon, createLucideIcon, Grid2x2Icon, HandIcon, MessageSquarePlusIcon, MoveIcon, RectangleHorizontalIcon, RotateCwIcon,
+  BringToFrontIcon, CircleIcon, CopyIcon, createLucideIcon, Grid2x2Icon, HandIcon, MessageSquarePlusIcon, MoveIcon, RectangleHorizontalIcon, RotateCwIcon,
   RulerIcon, ScalingIcon, ScissorsIcon, SlashIcon, Trash2Icon, TypeIcon, type LucideIcon,
 } from 'lucide-react'
 import type { CommandId } from '../../lib/commands'
@@ -67,6 +67,7 @@ export const TOOL_GROUPS: ToolGroup[] = [
       { id: 'trim', Icon: ScissorsIcon },
       { id: 'extend', Icon: ExtendIcon },
       { id: 'break', Icon: BreakIcon },
+      { id: 'drawOrder', Icon: BringToFrontIcon },
       { id: 'join', Icon: JoinIcon },
       { id: 'fillet', Icon: FilletIcon },
       { id: 'chamfer', Icon: ChamferIcon },

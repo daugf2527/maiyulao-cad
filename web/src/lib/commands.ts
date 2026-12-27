@@ -1,7 +1,7 @@
 import type { DrawTool, ScriptTool } from './types.ts'
 
 export type CommandId =
-  | DrawTool | ScriptTool | 'undo' | 'redo' | 'distance' | 'pan' | 'zoom' | 'note' | 'save' | 'open'
+  | DrawTool | ScriptTool | 'undo' | 'redo' | 'distance' | 'pan' | 'zoom' | 'note' | 'save' | 'open' | 'newDrawing'
   | 'grid' | 'gridSnap' | 'ortho' | 'lineWeights' | 'properties' | 'textEdit' | 'help'
 
 /** AutoCAD's names, the short one first. NOTE is the only one that AutoCAD does not have. */
@@ -31,6 +31,7 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
   { id: 'trim', names: ['TR', 'TRIM'] },
   { id: 'extend', names: ['EX', 'EXTEND'] },
   { id: 'break', names: ['BR', 'BREAK'] },
+  { id: 'drawOrder', names: ['DR', 'DRAWORDER'] },
   { id: 'join', names: ['J', 'JOIN'] },
   { id: 'fillet', names: ['F', 'FILLET'] },
   { id: 'chamfer', names: ['CHA', 'CHAMFER'] },
@@ -46,6 +47,7 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
   { id: 'note', names: ['NOTE'] },
   { id: 'save', names: ['SAVE', 'QSAVE', 'SAVEAS'] },
   { id: 'open', names: ['OPEN'] },
+  { id: 'newDrawing', names: ['NEW', 'QNEW'] },
   { id: 'grid', names: ['GRID'] },
   { id: 'gridSnap', names: ['SNAP', 'SN'] },
   { id: 'ortho', names: ['ORTHO'] },
@@ -54,7 +56,7 @@ export const COMMANDS: { id: CommandId; names: string[] }[] = [
 ]
 
 /** Short names of AutoCAD commands that are not here, such as S for STRETCH. They must not start another command instead. */
-const OTHERS = new Set(['ARR', 'B', 'D', 'DL', 'DR', 'ER', 'EXT', 'FI', 'G', 'GR', 'HE', 'LI', 'MLE', 'OP', 'PA', 'R', 'RE', 'S', 'UN'])
+const OTHERS = new Set(['ARR', 'B', 'D', 'DL', 'ER', 'EXT', 'FI', 'G', 'GR', 'HE', 'LI', 'MLE', 'OP', 'PA', 'R', 'RE', 'S', 'UN'])
 export const isOther = (typed: string) => OTHERS.has(typed.toUpperCase())
 
 /** What to type for a command, as short as it gets. */

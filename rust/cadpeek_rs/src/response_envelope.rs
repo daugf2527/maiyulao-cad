@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use cad_enablers::DynamicBlockInstanceInfo;
+use cad_plugin_api::DynamicBlockInstanceInfo;
 use serde::ser::{
     self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple,
     SerializeTupleStruct,
@@ -28,8 +28,9 @@ use crate::dimensions_scale::{
     TitleBlockInfo, UnitMismatchWarning, VerticalLabelItem,
 };
 use crate::doc_loader::ProbeInfo;
-use crate::domains::aec::AxisGrid;
-use crate::domains::{AuditDomainPayload, AxisAnnotatedSlice, AxisGridSummary};
+use crate::plugin_host::{
+    AuditDomainPayload, AxisAnnotatedSlice, AxisGridSummary, SpatialPointLocator,
+};
 use crate::elicitation_eval::ContextEnvelope;
 use crate::fidelity_ext::XrefStatusItem;
 use crate::geometry_core::{BBoxDict, LayoutSummary, TextItem};
@@ -659,7 +660,7 @@ impl<'a, Row: Serialize> QueryPageBody<'a, Row> {
     }
 
     /// Construct a [`QueryPageBody`] borrowing a transformed row slice (such as
-    /// [`crate::domains::WithAxisLocation`] items) so `--with-axes` and `--text` share the
+    /// [`crate::plugin_host::WithAxisLocation`] items) so `--with-axes` and `--text` share the
     /// exact same zero-DOM slice for both `entities` and `hits`.
     pub fn from_query_result_mapped<Src>(
         res: &'a QueryResult<Src>,
@@ -754,7 +755,7 @@ impl<'a, Row: Serialize> BlockInstancesPageBody<'a, Row> {
     }
 
     /// Construct a [`BlockInstancesPageBody`] borrowing a transformed row slice (such as
-    /// [`crate::domains::WithAxisLocation`] items) for zero-DOM `--with-axes` responses.
+    /// [`crate::plugin_host::WithAxisLocation`] items) for zero-DOM `--with-axes` responses.
     pub fn from_instances_result_mapped<Src>(
         res: &'a BlockInstancesResult<Src>,
         rows: &'a [Row],
@@ -823,7 +824,7 @@ pub struct AuditLayoutBodyOpts<'a> {
     pub domain_payload: &'a AuditDomainPayload,
     pub extra_degraded_reasons: &'a [String],
     pub max_anomalies: Option<usize>,
-    pub item_axis_grid: Option<&'a AxisGrid>,
+    pub item_axis_grid: Option<&'a dyn SpatialPointLocator>,
     pub axis_grid_summary: Option<AxisGridSummary>,
     pub native: Option<&'a AuditNativeEnrichments>,
     pub context: Option<&'a ContextEnvelope>,
@@ -1124,11 +1125,13 @@ pub struct MeasureRoomsBody {
     pub truncated: bool,
     pub rooms_count: usize,
     pub rooms_total_area_m2: Option<f64>,
-    pub rooms_meta: crate::domains::VirtualRoomsMeta,
-    pub rooms: Vec<crate::domains::aec_rooms::VirtualRoom>,
-    pub door_openings: Vec<crate::domains::aec_rooms::DoorOpeningItem>,
+    pub rooms_meta: Value,
+    pub rooms: Vec<Value>,
+    pub door_openings: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub room_reconciliation: Option<crate::domains::room_reconcile::RoomScheduleReconciliation>,
+    pub room_reconciliation: Option<Value>,
+    #[serde(skip)]
+    pub human_summary: String,
     pub degraded: bool,
     pub degraded_reasons: Vec<String>,
     pub degraded_hints: Vec<Value>,

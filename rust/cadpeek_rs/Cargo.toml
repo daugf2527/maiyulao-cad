@@ -42,7 +42,7 @@ unimplemented = "warn"
 
 [package]
 name = "maiyulao-cad"
-version = "13.0.0"
+version = "13.1.0"
 edition = "2021"
 rust-version = "1.92"
 license = "AGPL-3.0-only"
@@ -61,7 +61,7 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "maiyulao-cad"
 path = "src/bin/cadpeek_rs.rs"
-required-features = ["cli"]
+required-features = ["cli-core"]
 
 [[example]]
 name = "curve_compare"
@@ -74,9 +74,14 @@ required-features = ["engine-eval"]
 
 [features]
 source-audit = ["cli", "acadrust/serde"]
-default = ["python", "agent-compiler"]
-python = ["dep:pyo3"]
-cli = ["dep:clap", "dep:sha2", "agent-compiler"]
+default = ["python", "agent-compiler", "domain-packs"]
+python = ["dep:pyo3", "agent-compiler", "domain-packs"]
+cli = ["cli-core", "domain-packs"]
+cli-core = ["dep:clap", "dep:sha2", "agent-compiler"]
+domain-packs = ["domain-aec", "domain-tarch", "domain-mcad"]
+domain-aec = []
+domain-tarch = []
+domain-mcad = []
 agent-compiler = ["dep:miniz_oxide", "dep:cad-vm", "dep:ezpz", "dep:petgraph", "dep:sha2"]
 engine-eval = ["cad-scene-ir/engine-eval"]
 polygonize-eval = ["engine-eval", "cad-scene-ir/polygonize-eval"]

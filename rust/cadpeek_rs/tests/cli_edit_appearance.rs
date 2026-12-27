@@ -200,10 +200,14 @@ fn a_new_color_and_a_move_in_one_edit_both_reach_the_hatch() {
             assert_eq!(get(&doc, id).common().color, Color::Index(5));
         }
     }
-    // The rule for moving is the same as before: every outline has to move.
+    // Strict mode still refuses partial moves; default non-strict mode detaches and succeeds.
+    let half_strict = json!({"strict": true, "operations": [color(hole), shift(outer)]});
+    let (_, strict_result) = try_edit(tmp.path(), &src, half_strict);
+    assert!(strict_result["message"].as_str().unwrap().contains("requires co-transforming"), "{strict_result}");
     let half = json!({"operations": [color(hole), shift(outer)]});
     let (_, result) = try_edit(tmp.path(), &src, half);
-    assert!(result["message"].as_str().unwrap().contains("requires co-transforming"), "{result}");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["degraded"], true, "{result}");
 }
 
 #[test]

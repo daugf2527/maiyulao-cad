@@ -80,6 +80,7 @@ This comes before the AI, because the AI draws with the same commands.
 
 - [x] Dimension: linear, aligned, radius, diameter and angular
 - [x] Hatch, with a solid fill or a pattern
+- [x] Draw order in Model with CLI 12.5.0 or newer
 - [x] Ellipse
 - [x] Leader, with and without text
 - [x] Justify for new text
@@ -90,7 +91,8 @@ This comes before the AI, because the AI draws with the same commands.
 | Command | Type | What to know |
 |---|---|---|
 | Dimension | `DIM`, `DLI`, `DAL`, `DRA`, `DDI`, `DAN` | `DIM` measures between two points. Its options do the other kinds |
-| Hatch | `H` | Click inside a closed area. The options change the pattern, scale and angle |
+| Hatch | `H` | Click inside a closed area. The options change the pattern, scale and angle. New hatches go to the back with CLI 12.5.0 or newer |
+| Draw order | `DR`, `DRAWORDER` | Select objects and press Enter. Choose Front (`F`), Back (`B`) or Under objects (`U`). For Under, select the reference objects and press Enter again |
 | Ellipse | `EL` | |
 | Leader | `LE` | Press Enter after the last point to type the text |
 | New objects | `PR` with nothing selected | Also chooses the dimension style |
@@ -99,15 +101,15 @@ This comes before the AI, because the AI draws with the same commands.
 What does not work yet:
 
 - The edges of a hatch can be lines, polylines, arcs and circles, but not ellipses or splines.
-- A hatch lies on top of what is already there. The CLI cannot send it to the back yet. Asked for in [#509](https://github.com/daugf2527/maiyulao-cad/issues/509).
+- CLI 13.0.0 and 12.5.0 accept Under objects, Front and Back. Both reject Above objects ([#509](https://github.com/daugf2527/maiyulao-cad/issues/509)). With an older CLI new hatches still go on top.
 - A hatch does not follow its outline when that changes. The CLI can link the two since 12.3.0 ([#505](https://github.com/daugf2527/maiyulao-cad/issues/505)), and the page can follow. It still refuses to move only some of the outlines, which is asked for in [#542](https://github.com/daugf2527/maiyulao-cad/issues/542).
-- The text of a dimension is as high as its style says. Many drawings only have a style with very small text, and the CLI cannot add one yet. The page says so. Asked for in [#508](https://github.com/daugf2527/maiyulao-cad/issues/508).
-- The page works out where the text of a dimension goes, because the CLI puts it on the line when the style has a scale. Reported in [#507](https://github.com/daugf2527/maiyulao-cad/issues/507).
+- The page uses existing dimension styles, so text can be very small. CLI 13.0.0 added a style with a text height of 5 in `title_block-iso.dwg` ([#508](https://github.com/daugf2527/maiyulao-cad/issues/508)).
+- The page places dimension text itself. On a DXF copy of the title block with DIMSCALE set to 50, CLI 13.0.0 placed linear dimension text clear of its line without help ([#507](https://github.com/daugf2527/maiyulao-cad/issues/507)).
 - Version 12.3.0 of the CLI and older ones count the scale of a hatch pattern twice, so the lines are too far apart or too close together. Fixed after 12.3.0 ([#541](https://github.com/daugf2527/maiyulao-cad/issues/541)).
 - A fill can have up to 4,096 points and 256 holes. The page says so when an area has more, or when finding it takes too long.
 - A block text with several lines, or in a dynamic block, cannot be changed.
 
-**6b. The CLI must learn these first**
+**6b. Still to do**
 
 | Command | Asked for in |
 |---|---|
@@ -115,7 +117,7 @@ What does not work yet:
 | Explode | [#496](https://github.com/daugf2527/maiyulao-cad/issues/496) |
 | Fillet and chamfer for polylines and arcs | [#488](https://github.com/daugf2527/maiyulao-cad/issues/488) |
 | Offset with sharp corners | [#489](https://github.com/daugf2527/maiyulao-cad/issues/489) |
-| Changes on layout sheets | [#494](https://github.com/daugf2527/maiyulao-cad/issues/494) |
+| Changes on layout sheets | [#494](https://github.com/daugf2527/maiyulao-cad/issues/494), see Known limits |
 | Polylines with a width, and text inside tables | Not asked yet |
 
 ### 7. AI
@@ -218,26 +220,26 @@ These are left out because they have little use here: annotation scale, isometri
 
 ## Known limits
 
-Nearly all of these come from the CLI itself. Only the trouble with older files is partly in its library, `acadrust`. They were measured with version 12.0.0 on the 15 drawings in `tests/fixtures/public_dwgs/`, in December 2026.
+The original checks used CLI 12.0.0 on the 15 drawings in `tests/fixtures/public_dwgs/` in December 2026. Later checks below cover only the cases named.
 
 | Limit | Measured |
 |---|---|
 | Some files cannot be edited: those with external references, and some older versions | A new line was accepted in 12 of 15 drawings. Asked for in [#449](https://github.com/daugf2527/maiyulao-cad/issues/449) |
-| Some objects are protected, such as those linked to a dimension or a hatch | 129 of 209 objects could be moved, trying up to 25 in each drawing. Asked for in [#443](https://github.com/daugf2527/maiyulao-cad/issues/443). A change of only the layer or colour is refused too: [#486](https://github.com/daugf2527/maiyulao-cad/issues/486) |
-| Erasing is refused in many drawings, because their drawing order points to the object | All 497 objects in `blocks_and_tables_-_metric.dwg` were refused, and the lines tried in `canteen.dwg`. Fixed in the CLI after 12.2.0 ([#440](https://github.com/daugf2527/maiyulao-cad/issues/440)) |
-| One edit changes up to 1,024 objects | The CLI's own limit. Raised after 12.2.0 ([#442](https://github.com/daugf2527/maiyulao-cad/issues/442)). The page can follow when that version is out |
+| Some objects linked to dimensions or hatches are protected | 129 of 209 objects could be moved, trying up to 25 in each drawing ([#443](https://github.com/daugf2527/maiyulao-cad/issues/443)). CLI 13.0.0 changed both layer and colour of a circle linked to a hatch in `architectural_example-imperial.dwg` ([#486](https://github.com/daugf2527/maiyulao-cad/issues/486)) |
+| Older CLIs can refuse to erase objects in the draw order | CLI 12.2.0 refused line 357F in `blocks_and_tables_-_metric.dwg`. Versions 12.3.0 and 13.0.0 erased it. Version 13.0.0 also erased A4CEE in `canteen.dwg` ([#440](https://github.com/daugf2527/maiyulao-cad/issues/440)) |
+| The page limits one edit to 1,024 objects | CLI 13.0.0 moved 1,025 lines added to `title_block-iso.dwg` in one edit ([#442](https://github.com/daugf2527/maiyulao-cad/issues/442)) |
 | A refusal names only one protected object | The helper tries smaller groups to find the rest. Asked for in [#441](https://github.com/daugf2527/maiyulao-cad/issues/441) |
-| Other changes are refused for the same reasons, and for objects with extra data from other programs | Rotate worked for 31 of 64 objects, mirror 25 of 64, offset 23 of 64 and break 21 of 55, in 8 drawings. For mirror, extra data is the most common reason. Asked for in [#487](https://github.com/daugf2527/maiyulao-cad/issues/487) |
-| Text cannot be mirrored, and cannot be copied around a point | The CLI mirrors only lines, arcs, circles, polylines and plain blocks. Asked for in [#453](https://github.com/daugf2527/maiyulao-cad/issues/453) |
+| Some edits are refused on objects with extra data | Originally, rotate worked for 31 of 64 objects, mirror 25 of 64, offset 23 of 64 and break 21 of 55 in 8 drawings. CLI 13.0.0 mirrored, arrayed and offset line 31B in `xref_office/title-block.dwg` ([#487](https://github.com/daugf2527/maiyulao-cad/issues/487)) |
+| Text transforms depend on the CLI | CLI 13.0.0 mirrored and made rectangular arrays of both TEXT and MTEXT added to the title block ([#453](https://github.com/daugf2527/maiyulao-cad/issues/453)) |
 | Fillet and chamfer only take two straight lines on one layer | Polylines and arcs are refused. A fillet with radius 0 also joins lines on different layers. Asked for in [#488](https://github.com/daugf2527/maiyulao-cad/issues/488) |
 | Offsetting a polyline outwards makes round corners | AutoCAD makes sharp ones. Asked for in [#489](https://github.com/daugf2527/maiyulao-cad/issues/489) |
 | Lines inside a block cannot cut other lines, and cannot be cut | They belong to the block. Asked for in [#490](https://github.com/daugf2527/maiyulao-cad/issues/490), for cutting only |
-| The CLI gives a layer's colour only as one of AutoCAD's 255 numbers | A layer with its own RGB colour is white in the layer lists and in the preview. The finished object has the right colour. Asked for in [#491](https://github.com/daugf2527/maiyulao-cad/issues/491) |
-| A colour or line weight cannot go back to By layer | The CLI only takes a number for them. Undo does work, and a line type can go back. Asked for in [#450](https://github.com/daugf2527/maiyulao-cad/issues/450) |
-| Only line types that are already in the drawing can be chosen | The CLI does not load new ones. Asked for in [#492](https://github.com/daugf2527/maiyulao-cad/issues/492) |
+| Layer previews use indexed colours | CLI 13.0.0 returned RGB (17, 146, 238) for Layer_true_color in `sample_AC1018.dwg` ([#491](https://github.com/daugf2527/maiyulao-cad/issues/491)) |
+| The page cannot reset colour or line weight to By layer | CLI 13.0.0 reset colour, line type and line weight together ([#450](https://github.com/daugf2527/maiyulao-cad/issues/450)) |
+| Only existing line types can be chosen | CLI 13.0.0 added a dashed line type to the title block and applied it to a line ([#492](https://github.com/daugf2527/maiyulao-cad/issues/492)) |
 | Text with several lines needs CLI 12.2 | Version 12.0.0 only changes text of one line. It works in 12.2.0 |
 | Changing a text with several lines removes the fonts and colours inside it | The CLI writes plain text. The page says so first. Asked for in [#493](https://github.com/daugf2527/maiyulao-cad/issues/493) |
-| The CLI does not tell an object's own colour, line type and line weight | The helper reads them from the DXF copy that the CLI writes. That took 1.2 seconds for `canteen.dwg`, and nothing waits for it. Asked for in [#452](https://github.com/daugf2527/maiyulao-cad/issues/452) |
+| The helper still needs a DXF copy for properties | CLI 13.0.0 returned an object’s own colour, line type and line weight through `query --include-properties` ([#452](https://github.com/daugf2527/maiyulao-cad/issues/452)). The page also reads dimension styles and text codes from the copy |
 | Large drawings take longer | An edit and redraw took about 0.1 seconds for a 57 KB file, and 2 to 3 seconds for a 2.5 MB file |
 
-Only objects in Model can be edited. Layout sheets are for viewing. Asked for in [#494](https://github.com/daugf2527/maiyulao-cad/issues/494).
+The page edits Model only. CLI 13.0.0 added and moved a line on the Architectural Title Block layout in `title_block-iso.dwg` ([#494](https://github.com/daugf2527/maiyulao-cad/issues/494)).

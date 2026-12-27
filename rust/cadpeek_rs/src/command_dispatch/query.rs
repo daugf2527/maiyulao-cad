@@ -2,7 +2,7 @@
 use super::{finalize_query_context_and_enrich, JsonOutput, QueryFinalizeOpts};
 use crate::block_defs::{extract_referenced_block_definitions, BlockDefinitionOut};
 use crate::cache_version::verify_request_snapshot_version_typed;
-use crate::domains::{aec, locate_items_with_grid, AxisGridSummary};
+use crate::plugin_host::{extract_point_locator_with_pack, locate_items_with_locator};
 use crate::elicitation_eval::ContextEnvelope;
 use crate::error_classify::CadError;
 use crate::response_envelope::{BlockInstancesPageBody, QueryPageBody, ResponseEnvelope, TypedAgentEnvelope};
@@ -17,7 +17,7 @@ struct QueryMapExtra {
     #[serde(skip_serializing_if = "Option::is_none")]
     blocks: Option<Vec<BlockDefinitionOut>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    dynamic_blocks: Option<Vec<cad_enablers::DynamicBlockInstanceInfo>>,
+    dynamic_blocks: Option<Vec<cad_plugin_api::DynamicBlockInstanceInfo>>,
     #[serde(flatten)]
     context: ContextEnvelope,
 }
@@ -91,7 +91,7 @@ impl QueryResponse<'_> {
         }
         let id = self.identity()?;
         if self.with_axes && opts.layout.eq_ignore_ascii_case("all") {
-            crate::domains::attach_axis_locations_for_layout_or_all_with_pack(
+            crate::plugin_host::attach_axis_locations_for_layout_or_all_with_pack(
                 &mut val,
                 opts.file,
                 "all",
@@ -142,7 +142,7 @@ impl QueryResponse<'_> {
         let axes = || {
             self.with_axes
                 .then(|| {
-                    aec::extract_axis_grid_rs_with_pack(
+                    extract_point_locator_with_pack(
                         finalize.file,
                         finalize.layout,
                         finalize.auto_rotate,
@@ -160,14 +160,14 @@ impl QueryResponse<'_> {
             let grid = axes();
             let body = match grid {
                 Ok(Some(grid)) => {
-                    let rows = locate_items_with_grid(&res.instances, &grid);
+                    let rows = locate_items_with_locator(&res.instances, grid.as_ref());
                     let body = BlockInstancesPageBody::from_instances_result_mapped(
                         &res,
                         &rows,
                         blocks.as_deref(),
                         dynamic.as_deref(),
                     )
-                    .with_axis_grid_summary(Some(AxisGridSummary::from_grid(&grid)));
+                    .with_axis_grid_summary(Some(grid.summary()));
                     return output.write(
                         "block instances",
                         &ResponseEnvelope::with_snapshot(Some(id.clone()), Some(id), body, context),
@@ -201,9 +201,9 @@ impl QueryResponse<'_> {
         let mut body = QueryPageBody::from_query_result(&res, pattern);
         match grid {
             Ok(Some(grid)) => {
-                let rows = locate_items_with_grid(&res.entities, &grid);
+                let rows = locate_items_with_locator(&res.entities, grid.as_ref());
                 let body = QueryPageBody::from_query_result_mapped(&res, &rows, pattern)
-                    .with_axis_grid_summary(Some(AxisGridSummary::from_grid(&grid)));
+                    .with_axis_grid_summary(Some(grid.summary()));
                 return output.write(
                     "query result",
                     &ResponseEnvelope::with_snapshot(Some(id.clone()), Some(id), body, context),

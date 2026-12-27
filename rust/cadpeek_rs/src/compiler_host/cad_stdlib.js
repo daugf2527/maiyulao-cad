@@ -1847,6 +1847,18 @@ class EditTransaction {
     });
   }
 
+  setDynamicParams(target, params) {
+    const self = this;
+    return this._withStep(function () {
+      const item = __editTarget(target);
+      if (!params || typeof params !== "object" || Array.isArray(params)) {
+        throw new CoachError("COACH_INVALID_TARGET", "setDynamicParams(target, params) expects an object");
+      }
+      self._ops.push(Object.assign({ op: "set", dynamic_params: params }, item));
+      return self;
+    });
+  }
+
   renameBlock(oldName, newName) {
     if (typeof oldName !== "string" || !oldName.trim() || typeof newName !== "string" || !newName.trim()) {
       throw new CoachError("COACH_INVALID_BLOCK", "renameBlock(oldName, newName) requires non-empty strings");
@@ -1914,7 +1926,14 @@ class EditTransaction {
     };
     if (this._layers.length > 0) tx.layers = this._layers;
     if (this._blocks.length > 0) tx.blocks = this._blocks;
-    if (o.allow_lossy === true) tx.allow_lossy = true;
+    if (o.strict === true || o.strict_lossless === true) {
+      tx.strict = true;
+      tx.allow_lossy = false;
+    } else if (o.allow_lossy === false) {
+      tx.allow_lossy = false;
+    } else {
+      tx.allow_lossy = true;
+    }
     if (o.dry_run === true) tx.dry_run = true;
     if (__isFiniteNum(o.max_operations)) tx.max_operations = o.max_operations;
     if (__isFiniteNum(o.max_entities)) tx.max_entities = o.max_entities;

@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import { FileIcon, LockIcon, UploadIcon } from 'lucide-react'
+import { FileIcon, FilePlusIcon, LockIcon, UploadIcon } from 'lucide-react'
+import { NEW_UNITS, type NewUnits } from '../../../shared/blankSheet'
 import { useI18n } from '../../i18n/useI18n'
 import { queries } from '../../lib/queries'
 import type { Theme } from '../../lib/types'
@@ -16,10 +17,11 @@ type Props = {
   error: unknown
   onTheme: () => void
   onChoose: () => void
+  onNew: (units: NewUnits) => void
   onSample: (name: string) => void
 }
 
-export function StartScreen({ theme, opening, error, onTheme, onChoose, onSample }: Props) {
+export function StartScreen({ theme, opening, error, onTheme, onChoose, onNew, onSample }: Props) {
   const { t } = useI18n()
   const samples = useQuery(queries.samples())
   return (
@@ -52,6 +54,19 @@ export function StartScreen({ theme, opening, error, onTheme, onChoose, onSample
               <span className="font-semibold text-ink">{t.start.drop}</span>
               <span className="text-xs text-muted">{t.start.choose}</span>
             </button>
+            <div role="group" aria-labelledby="new-drawing" className="mt-4">
+              <h2 id="new-drawing" className="flex items-center gap-2 px-2.5 pb-1.5 font-semibold text-ink">
+                <FilePlusIcon className="size-3.5 text-accent-ink" aria-hidden="true" /> {t.start.new}
+              </h2>
+              <div className="grid grid-cols-2 gap-2">
+                {NEW_UNITS.map((units) => (
+                  <button key={units} type="button" className="control outlined h-auto flex-col gap-0 px-2 py-1.5" onClick={() => onNew(units)}>
+                    <span className="font-medium text-ink">{t.start.newIn[units]}</span>
+                    <span className="text-xs tabular-nums">{t.start.newSize[units]}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
             {samples.isError && <div className="-mx-4"><Problem error={samples.error} onRetry={() => void samples.refetch()} /></div>}
             {(samples.data?.length ?? 0) > 0 && (
               <div className="mt-4">

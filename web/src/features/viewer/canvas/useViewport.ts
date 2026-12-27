@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import type { Box, Drawing } from '../../../../shared/types'
+import { blankBox } from '../../../../shared/blankSheet'
+import type { Units } from '../../../lib/types'
 import { glideTo, type Glide } from './glide'
 import { boxToSheet, carryView, fitRect, zoomAt, type Sheet, type Size, type View } from './view'
 
@@ -12,7 +14,7 @@ const MAX_VIEWS = 10
 type Seen = { sheet: Sheet; view: View }
 
 /** Which part of the drawing is on screen, and every way to change it. Mount it again for another sheet. */
-export function useViewport(drawing: Drawing) {
+export function useViewport(drawing: Drawing, units?: Units) {
   const rootRef = useRef<HTMLDivElement>(null)
   const [screen, setScreen] = useState<Size>({ width: 0, height: 0 })
   /** A glide stays here after its end, until something else moves the view. */
@@ -39,7 +41,12 @@ export function useViewport(drawing: Drawing) {
         : null,
     [drawing, screen],
   )
-  const limits = useMemo<[number, number]>(() => [(fitView?.k ?? 1) / 5, (fitView?.k ?? 1) * 400], [fitView])
+  /** Always out to a whole empty sheet, because the first objects of a new drawing can be very small. */
+  const limits = useMemo<[number, number]>(() => {
+    const k = fitView?.k ?? 1
+    const blank = screen.width > 0 ? fitRect(boxToSheet(drawing, blankBox(units)), screen, padding(screen)).k : k
+    return [Math.min(k, blank) / 5, k * 400]
+  }, [fitView, drawing, screen, units])
 
   useLayoutEffect(() => {
     const root = rootRef.current

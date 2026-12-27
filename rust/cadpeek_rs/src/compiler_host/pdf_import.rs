@@ -167,7 +167,7 @@ fn materialization_options(
     })
 }
 
-pub(super) fn import_pdf_in_process(
+pub fn import_pdf_in_process(
     pdf_path: &Path,
     out_path: &Path,
     opts: Option<&Map<String, Value>>,

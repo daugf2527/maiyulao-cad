@@ -1,10 +1,10 @@
 import { useMemo, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
-import type { AddAction, EditTarget } from '../../../shared/types'
-import { useI18n } from '../../i18n/useI18n'
-import { errorText } from '../../lib/api'
-import type { Edit, Entity, Notify } from '../../lib/types'
-import type { Edits } from './useHistory'
+import type { AddAction, EditTarget } from '../../../shared/types.ts'
+import { useI18n } from '../../i18n/useI18n.ts'
+import { errorText } from '../../lib/api.ts'
+import type { Edit, Entity, Notify } from '../../lib/types.ts'
+import type { Edits } from './useHistory.ts'
 
 /** A change that is on its way. The page draws it at once, and the CLI's picture replaces it. */
 export type PendingEdit = { edit: Edit | { action: AddAction }; entities: Entity[]; targets: EditTarget[] }
@@ -26,9 +26,10 @@ export function useEditing({ edits, settling, notify }: Options) {
   const job = useMutation({
     // One at a time, because every edit starts from the version that the one before it made.
     scope: { id: 'edit' },
-    mutationFn: async (next: PendingEdit) => {
+    mutationFn: async (next: PendingEdit & { root: string }) => {
       if (withdrawn.current.has(next)) return []
-      const skipped = await edits.apply({ action: next.edit.action, targets: next.targets })
+      const skipped = await edits.apply({ action: next.edit.action, targets: next.targets }, next.root)
+      if (!skipped) return []
       // It steps back here, before the next edit starts from the wrong version.
       if (withdrawn.current.has(next)) edits.undo()
       return skipped
@@ -66,10 +67,10 @@ export function useEditing({ edits, settling, notify }: Options) {
     change: (edit: PendingEdit['edit'], entities: Entity[]) => {
       const chosen = ('targets' in edit && edit.targets) || entities
       const targets = chosen.map(({ handle_hex, etype, block }: EditTarget) => ({ handle_hex, etype, block }))
-      const next = { edit, entities, targets }
+      const next = { edit, entities, targets, root: edits.history!.root }
       if (!settling) setFinished([])
       setRunning((all) => [...all, next])
-      job.mutate(next)
+      edits.expect(job.mutateAsync(next))
     },
     undo,
     redo: () => void travel(edits.redo),

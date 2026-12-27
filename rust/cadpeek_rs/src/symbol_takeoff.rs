@@ -903,7 +903,7 @@ pub fn extract_exploded_symbols_from_scene(
     ctx: SymbolTakeoffContext<'_>,
 ) -> Result<SymbolTakeoffReport, String> {
     crate::cache_version::check_cancelled()?;
-    let rules: SymbolTakeoffRules = crate::domains::takeoff_defaults::effective_symbol_takeoff_rules(ctx.pack);
+    let rules: SymbolTakeoffRules = crate::plugin_host::effective_symbol_takeoff_rules(ctx.pack);
     let layer_filter: Option<HashSet<String>> = if layers.is_empty() {
         None
     } else {

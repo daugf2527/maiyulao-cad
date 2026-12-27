@@ -6,6 +6,8 @@ type Props = {
   /** What the button shows, and how it looks. */
   button: ReactNode
   buttonClass?: string
+  /** Where the button is in its row, such as whether it may shrink. */
+  className?: string
   menuClass?: string
   /** The side of the button that the list lines up with. */
   align?: 'left' | 'right'
@@ -25,7 +27,7 @@ const ORIGINS = {
 const ITEM = '[role^=menuitem]:not(:disabled)'
 
 /** A button that opens a small list. The arrow keys move in it. It closes on a choice, on Escape and when the focus leaves. */
-export function Menu({ label, button, buttonClass = 'control', menuClass = 'w-56', align = 'right', up, disabled, children }: Props) {
+export function Menu({ label, button, buttonClass = 'control', className = '', menuClass = 'w-56', align = 'right', up, disabled, children }: Props) {
   const [open, setOpen] = useState(false)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -59,7 +61,7 @@ export function Menu({ label, button, buttonClass = 'control', menuClass = 'w-56
 
   return (
     <div
-      className="relative"
+      className={`relative ${className}`}
       // Safari does not focus a clicked button. Without this and focus() below, the menu closes before the click arrives.
       onMouseDown={(e) => e.preventDefault()}
       onKeyDown={onKeyDown}

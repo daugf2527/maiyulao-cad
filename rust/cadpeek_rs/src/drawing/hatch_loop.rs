@@ -11,6 +11,7 @@ mod polyline_fixed;
 mod arc_reconnect;
 mod reconnect;
 mod repartition;
+mod spline_reconnect;
 pub(super) use identity::{ordered,validate_seeds};
 pub(super) use reconnect::{Proof, SupportChange, reconnect, validate_path, verify_reconnected};
 pub(super) use repartition::{repartition, replace_support, segments, store_region, verify_line_paths};

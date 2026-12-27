@@ -51,7 +51,7 @@ def _rel(a: float, b: float) -> float:
 
 
 def test_v6_static_zero_tls_decode_guard():
-    src_roots = (REPO / "rust/cadpeek_rs/src", REPO / "rust/crates/cad-json-projection/src")
+    src_roots = (REPO / "rust/cadpeek_rs/src", REPO / "rust/plugins/domains", REPO / "rust/crates/cad-json-projection/src")
     forbidden = ("ACTIVE_DECODE_SCOPE", "CURRENT_DOC_TEXT_CTX", "DocTextDecodeGuard")
     hits = []
     for rs in (p for root in src_roots for p in root.rglob("*.rs")):

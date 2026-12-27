@@ -1,6 +1,6 @@
 # Maiyulao CAD web UI
 
-A local page for opening, measuring, checking and comparing DWG and DXF drawings. It uses the `maiyulao-cad` CLI for all CAD work. Drawing files stay on your computer. Only the AI chat sends something out, and only after you agree: see [Chat with an agent](#chat-with-an-agent). The page is in English and Simplified Chinese.
+A local page for starting, opening, measuring, checking and comparing DWG and DXF drawings. It uses the `maiyulao-cad` CLI for all CAD work. Drawing files stay on your computer. Only the AI chat sends something out, and only after you agree: see [Chat with an agent](#chat-with-an-agent). The page is in English and Simplified Chinese.
 
 ## Start
 

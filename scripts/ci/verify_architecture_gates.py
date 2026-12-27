@@ -57,9 +57,10 @@ SCENE_IR_SRC_ROOT = SCENE_IR_CRATE_ROOT / "src"
 CAD_VM_SRC_ROOT = REPO / "rust/crates/cad-vm/src"
 SIDECAR_SRC_ROOT = REPO / "rust/crates/cad-sidecar/src"
 RUNTIME_SRC_ROOT = REPO / "rust/crates/cad-runtime/src"
+DOMAINS_PLUGIN_ROOT = REPO / "rust/plugins/domains"
 JSON_PROJECTION_CRATE_ROOT = REPO / "rust/crates/cad-json-projection"
 # Code moved out of the main crate stays under the rules written for the main crate.
-MAIN_CRATE_SRC_ROOTS = (SRC_ROOT, JSON_PROJECTION_CRATE_ROOT / "src")
+MAIN_CRATE_SRC_ROOTS = (SRC_ROOT, DOMAINS_PLUGIN_ROOT, JSON_PROJECTION_CRATE_ROOT / "src")
 SIDECAR_PROJECT_GRAPH = SIDECAR_SRC_ROOT / "project_graph.rs"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
@@ -83,6 +84,17 @@ PURE_KERNEL_NO_DOMAINS = [
     "batch_frames.rs",
     "inspect_engine.rs",
     "measure_search.rs",
+    "plugin_host.rs",
+    "response_envelope.rs",
+    "command_dispatch.rs",
+    "command_dispatch/query.rs",
+    "command_dispatch/measure.rs",
+    "project_audit.rs",
+    "symbol_takeoff.rs",
+    "elicitation_eval.rs",
+    "native_enablers_bridge.rs",
+    "pyo3_bindings.rs",
+    "bin/cadpeek_rs.rs",
 ]
 
 # Kernel modules in `rust/cadpeek_rs/src` that MUST have 0 production CJK string literals
@@ -297,7 +309,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                     errors.append(f"[SIDECAR-LEXICON] {rel}:{ln} contains CJK literal {lit!r}")
             if "Regex::new" in code:
                 errors.append(
-                    f"[SIDECAR-LEXICON] {rel}:{ln} builds a regex; project lexicons belong in rust/cadpeek_rs/src/domains/project_lexicon.rs"
+                    f"[SIDECAR-LEXICON] {rel}:{ln} builds a regex; project lexicons belong in rust/plugins/domains/project_lexicon.rs"
                 )
 
     # 2b. Format-standard CJK + English scope-cue allowlist cap
@@ -377,8 +389,8 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
     raw_ocs_re = re.compile(
         r"(\.insertion_point\b|\.alignment_point\b|\.text_middle_point\b|\.start_angle\b|\.end_angle\b|\.first_corner\b|\bocs_to_wcs_xy\b|\bocs_arc_)"
     )
-    for rel in ("domains/mcad.rs", "domains/aec_rooms.rs", "domains/arrow_attr.rs"):
-        p = SRC_ROOT / rel
+    for rel in ("mcad.rs", "aec_rooms.rs", "arrow_attr.rs"):
+        p = DOMAINS_PLUGIN_ROOT / rel
         if not p.exists():
             continue
         for ln, code in read_prod_lines(p):
@@ -416,7 +428,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                     errors.append(
                         f"[ABLATION-SPLIT] {rel}:{ln} reads ablation env directly instead of the cad_kernel ablation helpers"
                     )
-                if "lexicon_ablation_enabled" in code and rel.startswith("rust/cadpeek_rs/src/domains/"):
+                if "lexicon_ablation_enabled" in code and rel.startswith("rust/plugins/domains/"):
                     if '"lexicon_ablation_enabled"' not in code and "lexicon_ablation_enabled:" not in code:
                         errors.append(
                             f"[ABLATION-SCATTERED] {rel}:{ln} checks ablation inside domain provider instead of hook registry boundary"
@@ -475,7 +487,10 @@ def check_p1() -> list[str]:
     # 9. Heuristic rule_telemetry coverage (>= 25 distinct rule IDs)
     telemetry_ids: set[str] = set()
     telemetry_re = re.compile(r'rule_telemetry::record_hit\("([^"]+)"\)')
-    for p in sorted(SRC_ROOT.rglob("*.rs")):
+    for scan_root in (SRC_ROOT, DOMAINS_PLUGIN_ROOT):
+      if not scan_root.is_dir():
+          continue
+      for p in sorted(scan_root.rglob("*.rs")):
         if p.name == "lib_tests.rs":
             continue
         for _, code in read_prod_lines(p):
@@ -535,7 +550,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         errors.append("[P2-SCENE-IR-CRATE] rust/crates/cad-scene-ir/Cargo.toml does not exist")
     else:
         scene_toml_text = scene_toml.read_text(encoding="utf-8")
-        for forbidden in ("tiny-skia", "image", "krilla", "lopdf", "cad-render-assets", "cad-standards", "cad-sidecar", "maiyulao-cad"):
+        for forbidden in ("cad-enablers", "tiny-skia", "image", "krilla", "lopdf", "cad-render-assets", "cad-standards", "cad-sidecar", "maiyulao-cad"):
             if re.search(rf"(?m)^\s*{re.escape(forbidden)}\s*=", scene_toml_text):
                 errors.append(f"[P2-SCENE-IR-DEP] rust/crates/cad-scene-ir/Cargo.toml must not depend on `{forbidden}`")
         if re.search(r'(?m)^\s*acadrust\s*=.*\b(?:render|export)\b', scene_toml_text):
@@ -644,7 +659,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     # Anti-bypass plugin-wiring guard: all 6 core plugin capabilities must be invoked in production workspace
     prod_cadpeek_blob = "\n".join(
         "\n".join(code for _, code in read_prod_lines(p))
-        for scan_root in (SRC_ROOT, SCENE_IR_SRC_ROOT)
+        for scan_root in (SRC_ROOT, DOMAINS_PLUGIN_ROOT, SCENE_IR_SRC_ROOT)
         if scan_root.is_dir()
         for p in sorted(scan_root.rglob("*.rs"))
         if p.name not in ("lib_tests.rs", "tests.rs", "layer_probe.rs", "mixed_gap_tests.rs", "cross_layer_tests.rs")
@@ -666,7 +681,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         SCENE_IR_SRC_ROOT / "scene_ir.rs",
         SCENE_IR_SRC_ROOT / "geometry_core.rs",
         SRC_ROOT / "rich_ir/normalize.rs",
-        SRC_ROOT / "domains/arrow_attr.rs",
+        DOMAINS_PLUGIN_ROOT / "arrow_attr.rs",
     ):
         if p.exists():
             prod_text = "\n".join(code for _, code in read_prod_lines(p))
@@ -719,7 +734,9 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
                 )
     total_tma = sum(
         p.read_text(encoding="utf-8").count("clippy::too_many_arguments")
-        for p in sorted(SRC_ROOT.rglob("*.rs"))
+        for scan_root in (SRC_ROOT, DOMAINS_PLUGIN_ROOT)
+        if scan_root.is_dir()
+        for p in sorted(scan_root.rglob("*.rs"))
     )
     if total_tma > 146:
         errors.append(
@@ -858,7 +875,10 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
 
     # Global zero production .unwrap() gate across rust/cadpeek_rs/src (Nails 1-3):
     unwrap_test_only = {"lib_tests.rs", "tests.rs", "layer_probe.rs", "mixed_gap_tests.rs", "cross_layer_tests.rs"}
-    for p in sorted(SRC_ROOT.rglob("*.rs")):
+    for scan_root in (SRC_ROOT, DOMAINS_PLUGIN_ROOT):
+      if not scan_root.is_dir():
+          continue
+      for p in sorted(scan_root.rglob("*.rs")):
         if p.name in unwrap_test_only:
             continue
         hits = [
@@ -868,7 +888,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         ]
         if hits:
             errors.append(
-                f"[P2-ZERO-PROD-UNWRAP] {p.relative_to(SRC_ROOT).as_posix()} contains production .unwrap() at lines {hits[:5]}"
+                f"[P2-ZERO-PROD-UNWRAP] {p.relative_to(REPO).as_posix()} contains production .unwrap() at lines {hits[:5]}"
             )
 
     # Wave 1 permanent architecture ratchets (#189, #190, #192):
@@ -908,7 +928,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     if "cad_kernel::curves::shallow" not in shallow_src:
         errors.append("[P2-SINGLE-CURVE-KERNEL] scene_ir/shallow.rs must delegate to cad_kernel::curves::shallow")
     tarch_bin_prod = "\n".join(
-        code for _, code in strip_tests_and_comments((SRC_ROOT / "domains/tarch_binary.rs").read_text(encoding="utf-8"))
+        code for _, code in strip_tests_and_comments((DOMAINS_PLUGIN_ROOT / "tarch_binary.rs").read_text(encoding="utf-8"))
     )
     if "cad_kernel::curves::" not in tarch_bin_prod:
         errors.append("[P2-SINGLE-CURVE-KERNEL] domains/tarch_binary.rs must consume cad_kernel::curves")
@@ -938,7 +958,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
 
     # 4b) Domains must not import i_overlay directly (must route through scene_ir::overlay_ops):
     ioverlay_re = re.compile(r"\buse\s+i_overlay\b|\bi_overlay::")
-    for p in sorted((SRC_ROOT / "domains").rglob("*.rs")):
+    for p in sorted(DOMAINS_PLUGIN_ROOT.rglob("*.rs")):
         hits = [
             ln
             for ln, code in read_prod_lines(p)
@@ -996,8 +1016,8 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     # 5) Wave 4 Track 2B permanent ratchets:
     # 5a) Built-in DomainAnalyzer implementations must return typed DomainAnalysisReport (never raw Value):
     analyze_fn_re = re.compile(r"\bfn\s+analyze\s*\([^)]*\)\s*->\s*([^\{]+)\{", re.S)
-    for rel in ("domains/titleblock.rs", "domains/mcad.rs", "domains/aec.rs"):
-        p = SRC_ROOT / rel
+    for rel in ("titleblock.rs", "mcad.rs", "aec.rs"):
+        p = DOMAINS_PLUGIN_ROOT / rel
         if not p.exists():
             continue
         prod = "\n".join(code for _, code in read_prod_lines(p))
@@ -1015,7 +1035,10 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     # (Wave 4 T2B baseline: 120 -> 87; target <= 12 PyO3 FFI-only across follow-up T1B/T2C).
     max_tma_budget = 87
     tma_count = 0
-    for p in sorted(SRC_ROOT.rglob("*.rs")):
+    for scan_root in (SRC_ROOT, DOMAINS_PLUGIN_ROOT):
+      if not scan_root.is_dir():
+          continue
+      for p in sorted(scan_root.rglob("*.rs")):
         if p.name in unwrap_test_only:
             continue
         for _, code in read_prod_lines(p):
@@ -1048,7 +1071,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
                 f"[P2-ZERO-JSON-PATCHING] {rel} reintroduced post-hoc .as_object_mut( at lines {hits[:5]}"
             )
 
-    domains_mod = SRC_ROOT / "domains/mod.rs"
+    domains_mod = DOMAINS_PLUGIN_ROOT / "mod.rs"
     if domains_mod.exists():
         dom_hits = [
             ln
@@ -1127,7 +1150,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
     domain_raw_doc_re = re.compile(
         r"(?:\.entities\s*\(|\.model_space\s*\(|\.block_records\b|\.get_entity\s*\(|\bwalk_entity_dag\w*|\bSceneWalker::new\s*\()"
     )
-    domains_dir = SRC_ROOT / "domains"
+    domains_dir = DOMAINS_PLUGIN_ROOT
     if domains_dir.is_dir():
         for p in sorted(domains_dir.rglob("*.rs")):
             if p.name in domain_raw_doc_allowlist:
@@ -1155,7 +1178,7 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
         "rust/cadpeek_rs/src/lib_tests.rs",
     }
     mcp_tok_re = re.compile(r"\bmcp_stdio\b")
-    for scan_root in (SRC_ROOT, REPO / "rust/crates"):
+    for scan_root in (SRC_ROOT, DOMAINS_PLUGIN_ROOT, REPO / "rust/crates"):
         if not scan_root.is_dir():
             continue
         for p in sorted(scan_root.rglob("*.rs")):
@@ -1282,7 +1305,7 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/batch_frames.rs": 5,
     "rust/cadpeek_rs/src/cad_protocol.rs": 2,
     "rust/cadpeek_rs/src/dimensions_scale.rs": 1,
-    "rust/cadpeek_rs/src/domains/aec_rooms_bridges.rs": 1,
+    "rust/plugins/domains/aec_rooms_bridges.rs": 1,
     "rust/cadpeek_rs/src/drawing/dimensions.rs": 1,
     "rust/cadpeek_rs/src/health_annotate.rs": 1,
     "rust/cadpeek_rs/src/measure_search.rs": 3,
@@ -1326,11 +1349,11 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 7,
     "rust/cadpeek_rs/src/compiler_host/render_call.rs": 2,
     "rust/cadpeek_rs/src/compiler_host/sketch_solver.rs": 31,
-    "rust/cadpeek_rs/src/domains/aec.rs": 9,
-    "rust/cadpeek_rs/src/domains/aec_rooms.rs": 7,
-    "rust/cadpeek_rs/src/domains/arrow_attr.rs": 2,
-    "rust/cadpeek_rs/src/domains/mcad.rs": 5,
-    "rust/cadpeek_rs/src/domains/mod.rs": 8,
+    "rust/plugins/domains/aec.rs": 9,
+    "rust/plugins/domains/aec_rooms.rs": 7,
+    "rust/plugins/domains/arrow_attr.rs": 2,
+    "rust/plugins/domains/mcad.rs": 5,
+    "rust/plugins/domains/mod.rs": 8,
     "rust/cadpeek_rs/src/drawing/associative.rs": 5,
     "rust/cadpeek_rs/src/drawing/attributes.rs": 5,
     "rust/cadpeek_rs/src/drawing/batch.rs": 18,
@@ -1469,17 +1492,17 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/cad_protocol.rs", "parse_scale_bnf"): 155,
     ("rust/cadpeek_rs/src/dim_audit.rs", "audit_dim_chains"): 300,
     ("rust/cadpeek_rs/src/dimensions_scale.rs", "detect_dominant_text_angle_with_samples"): 243,
-    ("rust/cadpeek_rs/src/domains/aec.rs", "cross_check_schedule_with_context"): 222,
-    ("rust/cadpeek_rs/src/domains/aec.rs", "overlay_check_rs_with_pack"): 165,
-    ("rust/cadpeek_rs/src/domains/aec_rooms.rs", "extract_rooms_on_layers_with_budget"): 2701,
-    ("rust/cadpeek_rs/src/domains/arrow_attr.rs", "extract_arrow_attributions_from_scene"): 847,
-    ("rust/cadpeek_rs/src/domains/mcad.rs", "collect_mcad_space_from_scene"): 447,
-    ("rust/cadpeek_rs/src/domains/mcad.rs", "extract_pmi_from_scene_with_harvester"): 710,
-    ("rust/cadpeek_rs/src/domains/mod.rs", "compute_audit_domain_payload"): 445,
-    ("rust/cadpeek_rs/src/domains/project_consistency.rs", "check_with_coverage"): 232,
-    ("rust/cadpeek_rs/src/domains/room_reconcile.rs", "reconcile_rooms_with_pack"): 476,
-    ("rust/cadpeek_rs/src/domains/tarch.rs", "decode_entity"): 220,
-    ("rust/cadpeek_rs/src/domains/titleblock.rs", "classify_attrib_slot_lexicon"): 238,
+    ("rust/plugins/domains/aec.rs", "cross_check_schedule_with_context"): 222,
+    ("rust/plugins/domains/aec.rs", "overlay_check_rs_with_pack"): 165,
+    ("rust/plugins/domains/aec_rooms.rs", "extract_rooms_on_layers_with_budget"): 2701,
+    ("rust/plugins/domains/arrow_attr.rs", "extract_arrow_attributions_from_scene"): 847,
+    ("rust/plugins/domains/mcad.rs", "collect_mcad_space_from_scene"): 447,
+    ("rust/plugins/domains/mcad.rs", "extract_pmi_from_scene_with_harvester"): 710,
+    ("rust/plugins/domains/mod.rs", "compute_audit_domain_payload"): 445,
+    ("rust/plugins/domains/project_consistency.rs", "check_with_coverage"): 232,
+    ("rust/plugins/domains/room_reconcile.rs", "reconcile_rooms_with_pack"): 476,
+    ("rust/plugins/domains/tarch.rs", "decode_entity"): 220,
+    ("rust/plugins/domains/titleblock.rs", "classify_attrib_slot_lexicon"): 238,
     ("rust/cadpeek_rs/src/drawing/derive.rs", "apply"): 382,
     ("rust/cadpeek_rs/src/drawing/dimensions.rs", "dimension"): 182,
     ("rust/cadpeek_rs/src/drawing/entities.rs", "add_item"): 373,
@@ -1625,6 +1648,9 @@ def _iter_prod_rust_files(
     main_src = repo_root / "rust/cadpeek_rs/src"
     if include_main and main_src.is_dir():
         roots.append(main_src)
+    plugins_domains = repo_root / "rust/plugins/domains"
+    if include_main and plugins_domains.is_dir():
+        roots.append(plugins_domains)
     crates_dir = repo_root / "rust/crates"
     if include_crates and crates_dir.is_dir():
         for d in sorted(crates_dir.iterdir()):

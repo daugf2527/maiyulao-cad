@@ -82,6 +82,8 @@ enum Command {
     Set {
         handle_hex: String,
         attributes: Option<super::attributes::Values>,
+        #[serde(default)]
+        dynamic_params: Option<std::collections::BTreeMap<String, Value>>,
         layer: Option<String>,
         lineweight: Option<Weight>,
         color: Option<properties::EntityColor>,
@@ -547,18 +549,8 @@ pub(super) fn apply(
             vec![h]
         }
         Command::Set {
-            handle_hex,
-            attributes,
-            layer,
-            lineweight,
-            color,
-            linetype,
-            value,
-            text_override,
-            offset,
-            from,
-            to,
-            expected_old,
+            handle_hex, attributes, dynamic_params, layer, lineweight, color,
+            linetype, value, text_override, offset, from, to, expected_old,
         } => {
             let h = handle(&handle_hex)?;
             if let Some(expected) = &expected_old {
@@ -573,7 +565,10 @@ pub(super) fn apply(
                     },
                 )?;
             }
-            if let Some(attributes) = attributes {
+            if let Some(dyn_params) = dynamic_params {
+                if [attributes.is_some(), layer.is_some(), lineweight.is_some(), color.is_some(), linetype.is_some(), value.is_some(), text_override.is_some(), offset.is_some(), from.is_some(), to.is_some()].into_iter().any(|b| b) { return Err("set dynamic_params separately from other properties".into()); }
+                super::dyn_block_eval::apply_dynamic_params(doc, batch, h, &dyn_params).map_err(|e| e.message().to_owned())?;
+            } else if let Some(attributes) = attributes {
                 if layer.is_some()
                     || lineweight.is_some()
                     || color.is_some()

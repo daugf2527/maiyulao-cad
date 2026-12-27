@@ -323,13 +323,15 @@ declare namespace cad {
     blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
     replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
     set(target: TargetRef, patch: Opts): this;
+    setDynamicParams(target: TargetRef, params: Record<string, string | number | boolean>): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
     canUndo(): boolean;
     canRedo(): boolean;
     historyDepth(): { undo: number; redo: number; ops: number };
     undo(): this;
     redo(): this;
-    commit(outPath: string, opts?: { allow_lossy?: boolean; dry_run?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): Result;
+    /** Commits the edit. Non-strict fallback is enabled by default (`allow_lossy: true`); pass `strict: true` or `allow_lossy: false` to enforce lossless refusal. */
+    commit(outPath: string, opts?: { allow_lossy?: boolean; strict?: boolean; strict_lossless?: boolean; dry_run?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): Result;
   }
 
   interface HistoryEntry {

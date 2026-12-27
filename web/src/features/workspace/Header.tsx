@@ -1,13 +1,14 @@
 import type { ReactNode } from 'react'
-import { ChevronDownIcon, FolderOpenIcon, KeyboardIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PanelRightIcon } from 'lucide-react'
+import { ChevronDownIcon, KeyboardIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PanelRightIcon } from 'lucide-react'
 import { useI18n } from '../../i18n/useI18n'
 import { KEYS } from '../../lib/keys'
+import type { NewUnits } from '../../../shared/blankSheet'
 import type { Theme } from '../../lib/types'
 import { Logo, Wordmark } from '../../ui/Brand'
 import { IconButton, ThemeButton } from '../../ui/Buttons'
 import { ChoiceMenu } from '../../ui/ChoiceMenu'
 import { LanguageMenu } from '../../ui/LanguageMenu'
-import { tip } from '../../ui/tip'
+import { FileMenu } from '../start/FileMenu'
 
 type Props = {
   fileName: string
@@ -22,6 +23,7 @@ type Props = {
   search: ReactNode
   exportMenu: ReactNode
   onOpen: () => void
+  onNew: (units: NewUnits) => void
   onSheet: (name: string) => void
   onTheme: () => void
   onHelp: () => void
@@ -60,11 +62,7 @@ export function Header(props: Props) {
           <span className="mr-1 max-md:hidden"><Wordmark /></span>
         </span>
       </div>
-      <button type="button" className="control min-w-0 shrink px-2" {...tip(t.header.openAnother(fileName))} onClick={props.onOpen}>
-        <FolderOpenIcon className="size-3.5 shrink-0" aria-hidden="true" />
-        <span className="max-w-44 truncate text-ink">{fileName}</span>
-        {unsaved && <span role="img" aria-label={t.header.unsaved} {...tip(t.header.unsaved)} className="size-1.5 shrink-0 rounded-full bg-accent" />}
-      </button>
+      <FileMenu fileName={fileName} unsaved={unsaved} onOpen={props.onOpen} onNew={props.onNew} />
       {sheets.length > 1 && (
         <ChoiceMenu
           label={t.header.sheet}

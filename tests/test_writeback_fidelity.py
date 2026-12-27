@@ -174,24 +174,25 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
             assert js["degraded"] is False, f"{dwg.name} unexpected DXF degradation: {js}"
             assert js["write_warnings"] == [], f"{dwg.name} unexpected DXF warnings: {js}"
 
-        # DWG path (default strict)
+        # DWG path (default non-strict fallback; --strict-lossless refuses lossy writes)
         out_dwg = out_dir / f"{dwg.stem}_out.dwg"
         rc_w, js_w, err_w = _run_cli(
             "annotate", str(src), "-o", str(out_dwg), "--note", "0,0,MATRIX", "--json"
         )
         if dwg.name in expected_dwg_loss:
             token = expected_dwg_loss[dwg.name]
-            assert rc_w != 0, f"{dwg.name} expected DWG strict refusal, got {js_w}"
-            assert (js_w or {}).get("error_code") == "LOSSY_DWG_WRITE_REFUSED", js_w
-            assert token in ((js_w or {}).get("error") or (js_w or {}).get("message") or "")
-            assert not out_dwg.exists()
-            rc_opt, opt, _ = _run_cli(
-                "annotate", str(src), "-o", str(out_dwg), "--note", "0,0,MATRIX",
-                "--allow-lossy-dwg", "--json",
+            assert rc_w == 0 and out_dwg.is_file(), f"{dwg.name} default non-strict DWG failed: {err_w} {js_w}"
+            assert js_w is not None and js_w["degraded"] is True, js_w
+            assert any(token in warning for warning in js_w["write_warnings"]), js_w
+            out_dwg_s = out_dir / f"{dwg.stem}_strict.dwg"
+            out_dwg_s.write_bytes(b"PRE_DWG")
+            rc_s, js_s, _ = _run_cli(
+                "annotate", str(src), "-o", str(out_dwg_s), "--note", "0,0,MATRIX",
+                "--strict-lossless", "--json",
             )
-            assert rc_opt == 0 and out_dwg.is_file()
-            assert opt["degraded"] is True
-            assert any(token in warning for warning in opt["write_warnings"])
+            assert rc_s != 0, f"{dwg.name} expected DWG strict refusal, got {js_s}"
+            assert (js_s or {}).get("error_code") == "LOSSY_WRITE_REFUSED", js_s
+            assert out_dwg_s.read_bytes() == b"PRE_DWG"
         else:
             assert rc_w == 0, f"{dwg.name} DWG failed: {err_w} {js_w}"
             assert js_w is not None and js_w["degraded"] is False, f"{dwg.name}: {js_w}"
