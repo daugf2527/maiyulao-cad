@@ -213,8 +213,7 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
     ) {
         let sc = mat.scale_est();
         if check_clip {
-            let base = d.base();
-            let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) else {
+            let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d) else {
                 return;
             };
             let (wx, wy) = mat.apply(mw_x, mw_y);
@@ -658,8 +657,7 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
                 extract_tolerance_text(self.ctx, tol, meta, &placement, &mut target);
             }
             EntityType::Dimension(d) if !is_top => {
-                let base = d.base();
-                if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) {
+                if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d) {
                     let (wx, wy) = mat.apply(mw_x, mw_y);
                     if placement.in_clip(wx, wy) {
                         if let Some(item) = build_dim_item_rs(

@@ -4337,7 +4337,7 @@ impl<'a> RichBuildCtx<'a> {
                         let eff = crate::effective_dim(self.doc, d, mat_scale);
                         let shown = eff.shown_text;
                         if !shown.is_empty() {
-                            if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) {
+                            if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d) {
                                 let (wx, wy) = mat.apply(mw_x, mw_y);
                                 let trot = effective_text_rot_wcs(base.text_rotation, base.normal, &mat);
                                 let dim_h = if self.doc.header.text_height.is_finite()

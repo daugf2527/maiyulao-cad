@@ -55,10 +55,10 @@ pub fn proxy_text_etype(class_name: &str) -> &'static str {
     }
 }
 
-/// Convert a DIMENSION entity's OCS `text_middle_point` (DXF group 11/21/31) to WCS XY.
+/// WCS XY of a DIMENSION entity's text middle point, or its default place when none is stored.
 /// Returns `None` when coordinates or extrusion normal are non-finite.
-pub fn dimension_text_middle_wcs(base: &acadrust::entities::DimensionBase) -> Option<(f64, f64)> {
-    cad_kernel::entity_geom::dimension::dimension_text_middle_wcs(base)
+pub fn dimension_text_middle_wcs(d: &acadrust::entities::Dimension) -> Option<(f64, f64)> {
+    cad_kernel::entity_geom::dimension::dimension_text_middle_wcs(d)
 }
 
 /// Convert an ATTRIB entity's effective OCS anchor (alignment point when aligned, else
@@ -1210,14 +1210,10 @@ pub fn dimension_bbox_points_2d(
         }
     };
 
-    // 1. Text middle point (OCS -> WCS)
-    let (tx, ty) = cad_kernel::transform::ocs_to_wcs_2d(
-        base.normal,
-        base.text_middle_point.x,
-        base.text_middle_point.y,
-        base.text_middle_point.z,
-    );
-    push_valid(tx, ty);
+    // 1. Text middle point, where the label is drawn
+    if let Some((tx, ty)) = dimension_text_middle_wcs(d) {
+        push_valid(tx, ty);
+    }
 
     // 2. All subtype geometric definition points (DXF groups 10/13/14/15/16)
     let mut push_vec3 = |v: acadrust::types::Vector3| {
@@ -1263,8 +1259,10 @@ pub fn dimension_bbox_points_2d(
             push_vec3(da.first_extension_point);
             push_vec3(da.second_extension_point);
             push_vec3(da.definition_point);
-            push_vec3(da.first_leader_point);
-            push_vec3(da.second_leader_point);
+            if da.has_leader {
+                push_vec3(da.first_leader_point);
+                push_vec3(da.second_leader_point);
+            }
         }
         Dimension::LargeRadial(dlr) => {
             push_vec3(dlr.chord_point);
@@ -2908,6 +2906,36 @@ mod leaf_bbox_tests {
     use acadrust::entities::{Face3D, InvisibleEdgeFlags, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::types::Vector3;
+
+    #[test]
+    fn unset_dimension_points_do_not_reach_the_origin_373() {
+        use acadrust::entities::{Dimension, DimensionArc, DimensionLinear};
+        let bounds = |dim: Dimension| {
+            let ent = EntityType::Dimension(Box::new(dim.clone()));
+            dimension_bounds_2d(&CadDocument::new(), &ent, &dim, |x, y| (x, y)).unwrap()
+        };
+
+        let mut linear = DimensionLinear::new(
+            Vector3::new(500.0, 700.0, 0.0),
+            Vector3::new(540.0, 700.0, 0.0),
+        );
+        linear.definition_point = Vector3::new(540.0, 720.0, 0.0);
+        // A constraint label is drawn without a block, and so without synthesized lines.
+        linear.base.common.layer = "*LayerNameForDynamicConstraint".into();
+        assert_eq!(bounds(Dimension::Linear(linear)), (500.0, 700.0, 540.0, 720.0));
+
+        let mut arc = DimensionArc::default();
+        arc.base.common.layer = "*ADSK_CONSTRAINTS".into();
+        arc.first_extension_point = Vector3::new(510.0, 700.0, 0.0);
+        arc.second_extension_point = Vector3::new(500.0, 710.0, 0.0);
+        arc.definition_point = Vector3::new(508.0, 708.0, 0.0);
+        assert_eq!(bounds(Dimension::Arc(arc.clone())), (500.0, 700.0, 510.0, 710.0));
+
+        arc.has_leader = true;
+        arc.first_leader_point = Vector3::new(508.0, 708.0, 0.0);
+        arc.second_leader_point = Vector3::new(530.0, 730.0, 0.0);
+        assert_eq!(bounds(Dimension::Arc(arc)), (500.0, 700.0, 530.0, 730.0));
+    }
 
     #[test]
     fn degenerate_origin_line_filtered_in_large_coord_block() {

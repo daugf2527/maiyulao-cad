@@ -3,8 +3,9 @@
 //!
 //! Pure, `acadrust`-only implementation with zero domain or filesystem dependencies.
 
-use acadrust::entities::{Dimension, DimensionBase};
+use acadrust::entities::Dimension;
 use acadrust::tables::DimStyle;
+use acadrust::types::{Matrix3, Vector3};
 use acadrust::{CadDocument, EntityType};
 use serde::Serialize;
 
@@ -67,10 +68,43 @@ pub struct DimensionGeometry {
     pub graphics: Option<DimensionGraphics>,
 }
 
-/// Convert a DIMENSION entity's OCS `text_middle_point` (DXF group 11/21/31) to WCS XY.
+/// Where the text of a dimension sits by default, in WCS: on its dimension line or arc.
+fn default_text_point(d: &Dimension) -> Vector3 {
+    // Middle of the dimension line: the span `a`-`b` projected onto the line through `on`.
+    let on_line = |on: Vector3, a: Vector3, b: Vector3, dir: Vector3| {
+        let dir = dir.normalize();
+        on + dir * ((a + b) * 0.5 - on).dot(&dir)
+    };
+    match d {
+        Dimension::Linear(dl) => {
+            let axis = Vector3::new(dl.rotation.cos(), dl.rotation.sin(), 0.0);
+            let dir = Matrix3::arbitrary_axis(dl.base.normal) * axis;
+            on_line(dl.definition_point, dl.first_point, dl.second_point, dir)
+        }
+        Dimension::Aligned(da) => {
+            let dir = da.second_point - da.first_point;
+            on_line(da.definition_point, da.first_point, da.second_point, dir)
+        }
+        Dimension::Radius(dr) => (dr.angle_vertex + dr.definition_point) * 0.5,
+        Dimension::Diameter(dd) => (dd.angle_vertex + dd.definition_point) * 0.5,
+        Dimension::Angular2Ln(da2) => da2.dimension_arc,
+        Dimension::Angular3Pt(da3) => da3.definition_point,
+        Dimension::Ordinate(do_) => do_.leader_endpoint,
+        Dimension::Arc(da) => da.definition_point,
+        Dimension::LargeRadial(dlr) => (dlr.jog_point + dlr.chord_point) * 0.5,
+    }
+}
+
+/// WCS XY of a DIMENSION entity's text middle point (DXF group 11/21/31, stored in OCS).
+/// A point that was never stored reads as the origin; the text is then at its default place.
 /// Returns `None` when coordinates or extrusion normal are non-finite.
-pub fn dimension_text_middle_wcs(base: &DimensionBase) -> Option<(f64, f64)> {
+pub fn dimension_text_middle_wcs(d: &Dimension) -> Option<(f64, f64)> {
+    let base = d.base();
     let p = base.text_middle_point;
+    if !base.text_user_positioned && p == Vector3::ZERO {
+        let at = default_text_point(d);
+        return (at.x.is_finite() && at.y.is_finite()).then_some((at.x, at.y));
+    }
     let n = base.normal;
     if !(p.x.is_finite()
         && p.y.is_finite()
@@ -301,7 +335,7 @@ pub fn extract_dimension_geometry(
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     };
     let text_middle_point =
-        dimension_text_middle_wcs(base).and_then(|(mw_x, mw_y)| xform_pt(mw_x, mw_y));
+        dimension_text_middle_wcs(d).and_then(|(mw_x, mw_y)| xform_pt(mw_x, mw_y));
     let resolved_dimlfac = if is_angular {
         None
     } else {
@@ -447,7 +481,7 @@ fn extract_dimension_graphics(
 mod tests {
     use super::*;
     use acadrust::entities::{
-        DimensionAngular2Ln, DimensionAngular3Pt, DimensionLinear, DimensionType, Line, Solid,
+        DimensionAngular2Ln, DimensionAngular3Pt, DimensionLinear, Line, Solid,
     };
     use acadrust::tables::{BlockRecord, DimStyle};
     use acadrust::types::Vector3;
@@ -455,15 +489,35 @@ mod tests {
 
     #[test]
     fn dimension_text_middle_wcs_transforms_ocs_and_rejects_non_finite() {
-        let mut base = DimensionBase::new(DimensionType::Linear);
-        base.text_middle_point = Vector3::new(12.0, 34.0, 0.0);
-        base.normal = Vector3::new(0.0, 0.0, -1.0);
-        let (wx, wy) = dimension_text_middle_wcs(&base).expect("valid wcs");
+        let mut dim = Dimension::Linear(DimensionLinear::new(Vector3::ZERO, Vector3::ZERO));
+        dim.base_mut().text_middle_point = Vector3::new(12.0, 34.0, 0.0);
+        dim.base_mut().normal = Vector3::new(0.0, 0.0, -1.0);
+        let (wx, wy) = dimension_text_middle_wcs(&dim).expect("valid wcs");
         assert!((wx - (-12.0)).abs() < 1e-9);
         assert!((wy - 34.0).abs() < 1e-9);
 
-        base.text_middle_point = Vector3::new(f64::NAN, 0.0, 0.0);
-        assert!(dimension_text_middle_wcs(&base).is_none());
+        dim.base_mut().text_middle_point = Vector3::new(f64::NAN, 0.0, 0.0);
+        assert!(dimension_text_middle_wcs(&dim).is_none());
+    }
+
+    #[test]
+    fn unset_text_point_is_on_the_dimension_line_373() {
+        let mut dl = DimensionLinear::new(
+            Vector3::new(512_300.0, 3_741_000.0, 0.0),
+            Vector3::new(512_400.0, 3_741_040.0, 0.0),
+        );
+        dl.definition_point = Vector3::new(512_400.0, 3_741_100.0, 0.0);
+        let mut dim = Dimension::Linear(dl);
+        assert_eq!(dimension_text_middle_wcs(&dim), Some((512_350.0, 3_741_100.0)));
+
+        // A stored point counts even when the text was not placed by hand.
+        dim.base_mut().text_middle_point = Vector3::new(5.0, 0.0, 0.0);
+        assert_eq!(dimension_text_middle_wcs(&dim), Some((5.0, 0.0)));
+
+        // So does the origin when it was.
+        dim.base_mut().text_middle_point = Vector3::ZERO;
+        dim.base_mut().text_user_positioned = true;
+        assert_eq!(dimension_text_middle_wcs(&dim), Some((0.0, 0.0)));
     }
 
     #[test]
