@@ -252,7 +252,7 @@ fn model_space_area_conserved_across_audit_measure_loops() {
 /// (样本, 以 inspect.bbox 为基准的比例过滤框 [fx0, fy0, fx1, fy1])
 const BBOX_CASES: [(&str, [f64; 4]); 4] = [
     ("mechanical_example-imperial.dwg", [0.0, 0.0, 0.6, 0.6]),
-    ("mechanical_example-imperial.dwg", [0.4, 0.3, 1.0, 1.0]),
+    ("mechanical_example-imperial.dwg", [0.0, 0.07, 1.0, 1.0]),
     ("map-of-uae.dwg", [0.1, 0.1, 0.7, 0.8]),
     ("sample_AC1018.dwg", [0.0, 0.0, 0.5, 1.0]),
 ];
