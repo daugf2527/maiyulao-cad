@@ -91,6 +91,8 @@ return { saved, area };
 
 > **JS facade vs full declarative spec**: `Drawing` exposes first-class methods for `ellipse` (full ellipses and elliptical arcs via start/end angles or parameters), `spline` / `splineFit` / `splineControl` (with knots/weights/tangents), `hatch` (polyline/bulge/edge paths, islands, patterns & gradients), `leader`, `multileader`, `table`, `wipeout`, `attdef`, and `point`. Use `cad.create(fullSpec, out)` when passing a complete declarative writer spec directly (including `linetypes`, `dimension_styles`, `text_styles`, `layouts`, and `operations` such as `trim`/`extend`/`break`/`fillet`/`chamfer`/`offset`/`mirror`/`array`/`join`/`bind_parameter`/`set_parameter`). Call `cad.dts()` (or `maiyulao-cad eval --dts`) for exact signatures.
 
+**Dimension style inheritance**: each `dimension_styles` entry accepts `based_on` to copy an existing style and override only the fields explicitly supplied. The optional `scale` field sets `DIMSCALE`; when omitted with `based_on`, the source scale and all other omitted values are preserved. With `based_on`, `text_height` is optional; without it, the existing required `text_height` behavior remains. A missing `based_on` name is rejected.
+
 ### Safe transactional edit (`beginEdit`)
 ```js
 const doc = cad.open("apartment.dwg", { layout: "Model", auto_rotate: false });
