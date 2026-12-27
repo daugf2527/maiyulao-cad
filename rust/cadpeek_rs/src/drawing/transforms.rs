@@ -555,6 +555,53 @@ impl Change {
     pub(super) fn legacy(&self) -> bool {
         matches!(self.action, Operation::MoveInsert { .. })
     }
+    pub(super) fn move_entity(
+        doc: &mut CadDocument,
+        target_handle: Handle,
+        delta: Point,
+    ) -> Result<(), crate::CadError> {
+        let etype = doc
+            .get_entity(target_handle)
+            .ok_or_else(|| crate::CadError::invalid_args("unknown entity"))?
+            .as_entity()
+            .entity_type()
+            .to_owned();
+        let op = Operation::Move {
+            on_association: super::erase::Policy::Reject,
+            handle_hex: format!("{:X}", target_handle.value()),
+            etype,
+            block: None,
+            delta,
+        };
+        let mut seen = HashSet::new();
+        let change = Self::resolve(doc, op, &mut seen).map_err(crate::CadError::invalid_args)?;
+        change.apply(doc).map(|_| ()).map_err(crate::CadError::invalid_args)
+    }
+
+    pub(super) fn check_move_target(
+        doc: &CadDocument,
+        target_handle: Handle,
+        delta: Point,
+    ) -> Result<(), crate::CadError> {
+        let etype = doc
+            .get_entity(target_handle)
+            .ok_or_else(|| crate::CadError::invalid_args("unknown entity"))?
+            .as_entity()
+            .entity_type()
+            .to_owned();
+        let op = Operation::Move {
+            on_association: super::erase::Policy::Reject,
+            handle_hex: format!("{:X}", target_handle.value()),
+            etype,
+            block: None,
+            delta,
+        };
+        let mut seen = HashSet::new();
+        Self::resolve(doc, op, &mut seen)
+            .map(|_| ())
+            .map_err(crate::CadError::invalid_args)
+    }
+
     pub(super) fn resolve(
         doc: &CadDocument,
         action: Operation,

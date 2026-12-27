@@ -268,6 +268,10 @@ impl Batch {
         *self.touch_counts.entry(h).or_insert(0) += 1;
         self.similarities.remove(&h);
     }
+    pub(super) fn record_similarity_touch(&mut self, h: Handle, sim: super::associative::Similarity) {
+        *self.touch_counts.entry(h).or_insert(0) += 1;
+        self.similarities.insert(h, sim);
+    }
     pub(super) fn touch_count(&self, h: Handle) -> usize {
         self.touch_counts.get(&h).copied().unwrap_or(0)
     }
@@ -534,6 +538,9 @@ impl Batch {
                         (receipt, vec![h], 1)
                     } else if matches!(raw["op"].as_str(), Some("rename_block" | "blockify")) {
                         super::block_ops::apply(doc, self, raw)
+                            .map_err(|e| e.message().to_owned())?
+                    } else if raw["op"].as_str() == Some("stretch") {
+                        super::stretch::apply(doc, self, raw)
                             .map_err(|e| e.message().to_owned())?
                     } else if matches!(
                         raw["op"].as_str(),

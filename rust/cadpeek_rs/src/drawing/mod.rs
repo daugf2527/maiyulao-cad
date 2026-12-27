@@ -32,6 +32,7 @@ mod schema;
 pub(crate) mod session;
 mod settings;
 mod snap;
+mod stretch;
 mod suggestions;
 mod transaction;
 mod transforms;
