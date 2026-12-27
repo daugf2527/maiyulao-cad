@@ -83,6 +83,7 @@ pub(in crate::drawing) enum SupportChange {
     Straight(Line),
     PolylineEnds { first: Point, last: Point },
     ArcEndpoint { start: bool, angle: f64 },
+    SplineControlDelta { start_delta: Option<[f64; 2]>, end_delta: Option<[f64; 2]> },
 }
 
 fn junction(old: Line, moved: Line, other: Span, first: bool) -> Result<Point, CadError> {
@@ -219,6 +220,8 @@ pub(in crate::drawing) fn verify_reconnected(
         super::arc_reconnect::sectors_verify(doc, id, target)
     } else if super::arc_reconnect::shared::matches(doc, &fill.paths, target) {
         super::arc_reconnect::shared::verify(doc, id, target)
+    } else if fill.paths.len() == 1 && fill.paths.first().is_some_and(super::spline_reconnect::matches) {
+        super::spline_reconnect::verify(doc, id, target)
     } else if fill.paths.len() == 1 && fill.paths.first().is_some_and(mixed) {
         super::arc_reconnect::verify(doc, id, target)
     } else {
@@ -723,6 +726,20 @@ pub(in crate::drawing) fn reconnect(
         return super::arc_reconnect::shared::reconnect(doc, id, target, delta);
     }
     if let [path] = fill.paths.as_slice() {
+        if super::spline_reconnect::matches(path) {
+            if stretch_neighbors {
+                return Err(invalid("stretch_neighbors requires only LINE supports"));
+            }
+            proof.mixed_drivers.insert(target);
+            let sources = path.boundary_handles.clone();
+            let changes = super::spline_reconnect::reconnect(doc, id, target, delta)?;
+            proof.frozen.extend(
+                sources
+                    .into_iter()
+                    .filter(|h| !changes.iter().any(|(changed, _)| h == changed)),
+            );
+            return Ok(changes);
+        }
         if mixed(path) {
             if stretch_neighbors {
                 return Err(invalid("stretch_neighbors requires only LINE supports"));

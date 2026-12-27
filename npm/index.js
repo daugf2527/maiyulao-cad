@@ -191,6 +191,34 @@ function diff(oldFile, newFile, extraArgs = []) {
   return JSON.parse(run(["diff", drawingPathArg(oldFile), drawingPathArg(newFile), "--json", ...extraArgs]));
 }
 
+function annotate(file, outputPath, extraArgs = []) {
+  return JSON.parse(run(["annotate", drawingPathArg(file), "-o", drawingPathArg(outputPath), "--json", ...extraArgs]));
+}
+
+function query(file, extraArgs = []) {
+  return JSON.parse(run(["query", drawingPathArg(file), "--json", ...extraArgs]));
+}
+
+function measure(file, extraArgs = []) {
+  return JSON.parse(run(["measure", drawingPathArg(file), "--json", ...extraArgs]));
+}
+
+function render(file, outputPath, extraArgs = []) {
+  return run(["render", drawingPathArg(file), "-o", drawingPathArg(outputPath), ...extraArgs]);
+}
+
+function dts(opts = {}) {
+  return run(["eval", "--dts"], opts);
+}
+
+function evalCad(code, extraArgs = [], opts = {}) {
+  return JSON.parse(run(["eval", "--code", code, "--json", ...extraArgs], opts));
+}
+
+function evalCadAsync(code, extraArgs = [], opts = {}) {
+  return runJsonAsync(["eval", "--code", code, "--json", ...extraArgs], opts);
+}
+
 function doctor() {
   return JSON.parse(run(["doctor", "--json"]));
 }
@@ -203,10 +231,17 @@ module.exports = {
   inspectAsync,
   inspect,
   search,
+  query,
+  measure,
+  render,
+  annotate,
   crop,
   exportPdf,
   audit,
   stats,
   diff,
+  dts,
+  evalCad,
+  evalCadAsync,
   doctor,
 };

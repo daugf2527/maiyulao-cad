@@ -356,7 +356,7 @@ pub(crate) fn extract_tolerance_text(
 
 fn emit_decoded_tarch_texts(
     ctx: &DocViewContext<'_>,
-    dec: &crate::protocol::TarchDecodedEntity,
+    dec: &crate::protocol::DecodedCustomEntity,
     meta: &EntityStyleMeta,
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
@@ -419,7 +419,7 @@ pub(crate) fn extract_block_proxy_or_tarch(
 ) {
     let sc = placement.mat.scale_est();
     let decoded_tarch =
-        crate::protocol::decode_single_tarch_dxf_entity_scaled(be, ctx.doc.header.dim_scale);
+        crate::protocol::decode_single_custom_dxf_entity_scaled(be, ctx.doc.header.dim_scale);
     let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(be, &ctx.decode_ctx);
     let has_real_proxy_texts = pf.as_ref().is_some_and(|p| {
         !p.is_placeholder
@@ -555,7 +555,7 @@ pub(crate) fn extract_top_proxy_or_tarch(
                 if matches!(ext.data, acadrust::entities::ExtendedEntityData::Proxy(_))
         );
     let decoded_tarch =
-        crate::protocol::decode_single_tarch_dxf_entity_scaled(e, ctx.doc.header.dim_scale);
+        crate::protocol::decode_single_custom_dxf_entity_scaled(e, ctx.doc.header.dim_scale);
     let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &ctx.decode_ctx);
     let has_real_proxy_texts = pf.as_ref().is_some_and(|p| {
         !p.is_placeholder

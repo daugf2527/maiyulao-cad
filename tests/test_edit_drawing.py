@@ -162,8 +162,10 @@ def test_public_dwg_publication_gate(tmp_path, sample, block, refusal):
     spec = {"snapshot_version": query["snapshot_version"], "operations": [move(selected, (1, 0))]}
     if refusal:
         with pytest.raises((ValueError, RuntimeError), match=refusal):
-            cadpeek.edit_drawing(source, spec, target)
+            cadpeek.edit_drawing(source, dict(spec, strict=True), target)
         assert not list(tmp_path.iterdir())
+        res = cadpeek.edit_drawing(source, spec, target)
+        assert res["readback_verified"] is True and res["degraded"] is True
     else:
         assert cadpeek.edit_drawing(source, spec, target)["readback_verified"]
         after = cadpeek.block_instances(target, layout="Model", limit=10000)

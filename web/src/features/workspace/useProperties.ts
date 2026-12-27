@@ -57,6 +57,7 @@ export function useProperties({ docId, ready, selection, history, pending }: Opt
     /** True until the values are known, or could not be read. */
     loading: isPending,
     showWeights: first?.showWeights ?? false,
+    inchPatterns: first?.inchPatterns,
     lineTypes: useMemo(() => {
       const names = first?.lineTypes.filter((name) => name.toLowerCase() !== BY_BLOCK.lineType.toLowerCase()) ?? []
       return names.length > 0 ? names : FIRST

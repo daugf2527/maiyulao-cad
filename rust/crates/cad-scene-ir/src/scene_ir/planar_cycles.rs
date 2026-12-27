@@ -2063,16 +2063,20 @@ pub fn snap_open_segments_with_tol_local(
         }
     }
 
+    let mut ray_ctx = TangentRayCtx { segments, eps: &eps, connected: &connected, snapped_to_conn: &snapped_to_conn, ep_tree: &ep_tree, seg_tree: &seg_tree, gap_tol, eps_len, conn_tol, step_budget };
+    let mut matched_open = vec![false; n * 2];
+    if let Some(r) = extend_dangling_tangent_rays(&mut ray_ctx, &mut new_eps, &mut matched_open, &mut snap_steps) { return (segments.to_vec(), 0, Some(r)); }
+
     let mut uf = UnionFind::new(n * 2);
     for (ei, &p) in eps.iter().enumerate() {
-        if connected[ei] || snapped_to_conn[ei] {
+        if connected[ei] || snapped_to_conn[ei] || matched_open[ei] {
             continue;
         }
         let si = ei / 2;
         let env = AABB::from_corners([p.0 - gap_tol, p.1 - gap_tol], [p.0 + gap_tol, p.1 + gap_tol]);
         for cand in ep_tree.locate_in_envelope_intersecting(env) {
             let oj = cand.data;
-            if oj <= ei || oj / 2 == si || connected[oj] || snapped_to_conn[oj] {
+            if oj <= ei || oj / 2 == si || connected[oj] || snapped_to_conn[oj] || matched_open[oj] {
                 continue;
             }
             let q = eps[oj];
@@ -2085,13 +2089,12 @@ pub fn snap_open_segments_with_tol_local(
     }
     let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
     for ei in 0..(n * 2) {
-        if connected[ei] || snapped_to_conn[ei] {
+        if connected[ei] || snapped_to_conn[ei] || matched_open[ei] {
             continue;
         }
         let r = uf.find(ei);
         clusters.entry(r).or_default().push(ei);
     }
-    let mut matched_open = vec![false; n * 2];
     for (_root, members) in clusters {
         if members.len() < 2 {
             continue;
@@ -2595,5 +2598,196 @@ pub fn bounds_components(
     }
 
     sets
+}
+
+struct TangentRayCtx<'a> {
+    segments: &'a [OpenSeg],
+    eps: &'a [(f64, f64)],
+    connected: &'a [bool],
+    snapped_to_conn: &'a [bool],
+    ep_tree: &'a RTree<GeomWithData<[f64; 2], usize>>,
+    seg_tree: &'a RTree<GeomWithData<rstar::primitives::Line<[f64; 2]>, usize>>,
+    gap_tol: f64,
+    eps_len: f64,
+    conn_tol: f64,
+    step_budget: u64,
+}
+
+fn outward_unit_tangent(seg: &OpenSeg, ei: usize, min_len: f64) -> Option<(f64, f64)> {
+    let (dx, dy) = if ei.is_multiple_of(2) {
+        (seg.a.0 - seg.b.0, seg.a.1 - seg.b.1)
+    } else {
+        (seg.b.0 - seg.a.0, seg.b.1 - seg.a.1)
+    };
+    let len = dx.hypot(dy);
+    (len.is_finite() && len > min_len).then_some((dx / len, dy / len))
+}
+
+fn parallel_foldback_check(
+    ctx: &TangentRayCtx<'_>,
+    si: usize,
+    sj: usize,
+    p: (f64, f64),
+    q: (f64, f64),
+) -> bool {
+    let (sa, sb) = (&ctx.segments[si], &ctx.segments[sj]);
+    let (ux, uy) = (sa.b.0 - sa.a.0, sa.b.1 - sa.a.1);
+    let (vx, vy) = (sb.b.0 - sb.a.0, sb.b.1 - sb.a.1);
+    let (lu, lv) = (ux.hypot(uy), vx.hypot(vy));
+    let (bx, by) = (q.0 - p.0, q.1 - p.1);
+    let lb = bx.hypot(by);
+    if lu <= ctx.eps_len || lv <= ctx.eps_len || lb <= ctx.conn_tol {
+        return false;
+    }
+    (ux * vy - uy * vx).abs() / (lu * lv) < 0.15
+        && (ux * bx + uy * by).abs() / (lu * lb) < 0.35
+}
+
+/// Extend dangling endpoints along their outward tangent rays to close L-corners
+/// (ray-ray) and T-junction undershoots (ray-segment) without distorting small features.
+fn extend_dangling_tangent_rays(
+    ctx: &mut TangentRayCtx<'_>,
+    new_eps: &mut [(f64, f64)],
+    matched_open: &mut [bool],
+    snap_steps: &mut u64,
+) -> Option<String> {
+    const SIN_15_DEG: f64 = 0.258819;
+    let min_len = (ctx.gap_tol * 0.25).max(ctx.eps_len * 4.0);
+    let n_eps = ctx.eps.len();
+    // Pass 2a: L-corner ray-ray extend between dangling pairs.
+    for ei in 0..n_eps {
+        if ctx.connected[ei] || ctx.snapped_to_conn[ei] || matched_open[ei] {
+            continue;
+        }
+        *snap_steps += 1;
+        if *snap_steps > ctx.step_budget {
+            return Some(format!(
+                "loop_noding_budget_exceeded(n_segments={}, processed={})",
+                ctx.segments.len(),
+                ei / 2
+            ));
+        }
+        let si = ei / 2;
+        let Some(u) = outward_unit_tangent(&ctx.segments[si], ei, min_len) else {
+            continue;
+        };
+        let p = ctx.eps[ei];
+        let search = 2.0 * ctx.gap_tol;
+        let env = AABB::from_corners([p.0 - search, p.1 - search], [p.0 + search, p.1 + search]);
+        let mut best: Option<(f64, usize, (f64, f64))> = None;
+        for cand in ctx.ep_tree.locate_in_envelope_intersecting(env) {
+            let oj = cand.data;
+            let sj = oj / 2;
+            if oj <= ei || sj == si || ctx.connected[oj] || ctx.snapped_to_conn[oj] || matched_open[oj] {
+                continue;
+            }
+            let Some(v) = outward_unit_tangent(&ctx.segments[sj], oj, min_len) else {
+                continue;
+            };
+            let denom = u.0 * v.1 - u.1 * v.0;
+            if denom.abs() < SIN_15_DEG {
+                continue;
+            }
+            let q = ctx.eps[oj];
+            if parallel_foldback_check(ctx, si, sj, p, q) {
+                continue;
+            }
+            let (wx, wy) = (q.0 - p.0, q.1 - p.1);
+            let t = (wx * v.1 - wy * v.0) / denom;
+            let s = (wx * u.1 - wy * u.0) / denom;
+            if t > 0.0 && t <= ctx.gap_tol && s > 0.0 && s <= ctx.gap_tol {
+                let score = t + s;
+                if best.is_none_or(|(b, _, _)| score < b) {
+                    best = Some((score, oj, (p.0 + t * u.0, p.1 + t * u.1)));
+                }
+            }
+        }
+        if let Some((_, oj, hit)) = best {
+            new_eps[ei] = hit;
+            new_eps[oj] = hit;
+            matched_open[ei] = true;
+            matched_open[oj] = true;
+        }
+    }
+    // Pass 2b: T-junction ray-segment extend onto existing segments.
+    for ei in 0..n_eps {
+        if ctx.connected[ei] || ctx.snapped_to_conn[ei] || matched_open[ei] {
+            continue;
+        }
+        let si = ei / 2;
+        let Some(u) = outward_unit_tangent(&ctx.segments[si], ei, min_len) else {
+            continue;
+        };
+        let p = ctx.eps[ei];
+        let env = AABB::from_corners(
+            [p.0 - ctx.gap_tol, p.1 - ctx.gap_tol],
+            [p.0 + ctx.gap_tol, p.1 + ctx.gap_tol],
+        );
+        let mut best: Option<(f64, (f64, f64))> = None;
+        for cand in ctx.seg_tree.locate_in_envelope_intersecting(env) {
+            let sj = cand.data;
+            if sj == si {
+                continue;
+            }
+            let (a, b) = (new_eps[2 * sj], new_eps[2 * sj + 1]);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len_j = dx.hypot(dy);
+            if len_j <= ctx.eps_len {
+                continue;
+            }
+            let denom = u.0 * dy - u.1 * dx;
+            if denom.abs() / len_j < SIN_15_DEG {
+                continue;
+            }
+            let (wx, wy) = (a.0 - p.0, a.1 - p.1);
+            let t = (wx * dy - wy * dx) / denom;
+            let u_seg = (wx * u.1 - wy * u.0) / denom;
+            if t > 0.0 && t <= ctx.gap_tol && (0.0..=1.0).contains(&u_seg) {
+                let hit = (p.0 + t * u.0, p.1 + t * u.1);
+                if !parallel_foldback_check(ctx, si, sj, p, hit)
+                    && best.is_none_or(|(bt, _)| t < bt)
+                {
+                    best = Some((t, hit));
+                }
+            }
+        }
+        if let Some((_, hit)) = best {
+            new_eps[ei] = hit;
+            matched_open[ei] = true;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tangent_ray_tests {
+    use super::*;
+
+    #[test]
+    fn l_corner_two_leg_undershoot_closes_to_exact_corner() {
+        let segs = vec![
+            OpenSeg::straight((0.0, 0.0), (92.0, 0.0), "W"),
+            OpenSeg::straight((100.0, 8.0), (100.0, 50.0), "W"),
+            OpenSeg::straight((100.0, 50.0), (0.0, 50.0), "W"),
+            OpenSeg::straight((0.0, 50.0), (0.0, 0.0), "W"),
+        ];
+        let (snapped, count, err) = snap_open_segments_with_tol_local(&segs, 10.0, 1e-6);
+        assert!(err.is_none());
+        assert_eq!(count, 2);
+        assert!((snapped[0].b.0 - 100.0).hypot(snapped[0].b.1 - 0.0) < 1e-9);
+        assert!((snapped[1].a.0 - 100.0).hypot(snapped[1].a.1 - 0.0) < 1e-9);
+    }
+
+    #[test]
+    fn diagonal_t_junction_extends_along_exact_45_degree_ray() {
+        let segs = vec![
+            OpenSeg::straight((0.0, 0.0), (100.0, 0.0), "W"),
+            OpenSeg::straight((50.0, 50.0), (10.0, 10.0), "W"),
+        ];
+        let (snapped, count, err) = snap_open_segments_with_tol_local(&segs, 20.0, 1e-6);
+        assert!(err.is_none());
+        assert_eq!(count, 1);
+        assert!((snapped[1].b.0 - 0.0).hypot(snapped[1].b.1 - 0.0) < 1e-9);
+    }
 }
 

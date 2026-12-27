@@ -24,7 +24,10 @@ pub use cad_scene_ir::decode_ctx;
 pub use cad_runtime::doc_identity;
 pub use cad_runtime::agent_hints;
 pub mod dim_audit;
+#[cfg(feature = "domain-packs")]
+#[path = "../../plugins/domains/mod.rs"]
 pub mod domains;
+pub mod plugin_host;
 pub use cad_scene_ir::entity_geom;
 pub mod command_dispatch;
 pub use cad_runtime::error_classify;
@@ -40,7 +43,7 @@ pub use cad_json_projection as json_projection;
 pub use cad_render_assets::lazy_font;
 pub mod mcp_stdio;
 pub mod origin_index;
-#[cfg(feature = "cli")]
+#[cfg(feature = "cli-core")]
 pub mod trace_journal;
 pub(crate) mod pdf_curves;
 pub mod pdf_export;
@@ -202,19 +205,32 @@ pub mod scene_ir {
 pub mod protocol {
     pub use cad_scene_ir::protocol::*;
 
+    pub fn decode_single_custom_dxf_entity(
+        ent: &acadrust::EntityType,
+    ) -> Option<cad_scene_ir::protocol::DecodedCustomEntity> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::protocol::decode_single_custom_dxf_entity(ent)
+    }
+
     pub fn decode_single_tarch_dxf_entity(
         ent: &acadrust::EntityType,
-    ) -> Option<cad_scene_ir::protocol::TarchDecodedEntity> {
+    ) -> Option<cad_scene_ir::protocol::DecodedCustomEntity> {
+        decode_single_custom_dxf_entity(ent)
+    }
+
+    pub fn decode_single_custom_dxf_entity_scaled(
+        ent: &acadrust::EntityType,
+        dim_scale: f64,
+    ) -> Option<cad_scene_ir::protocol::DecodedCustomEntity> {
         crate::ensure_domain_hooks_registered();
-        cad_scene_ir::protocol::decode_single_tarch_dxf_entity(ent)
+        cad_scene_ir::protocol::decode_single_custom_dxf_entity_scaled(ent, dim_scale)
     }
 
     pub fn decode_single_tarch_dxf_entity_scaled(
         ent: &acadrust::EntityType,
         dim_scale: f64,
-    ) -> Option<cad_scene_ir::protocol::TarchDecodedEntity> {
-        crate::ensure_domain_hooks_registered();
-        cad_scene_ir::protocol::decode_single_tarch_dxf_entity_scaled(ent, dim_scale)
+    ) -> Option<cad_scene_ir::protocol::DecodedCustomEntity> {
+        decode_single_custom_dxf_entity_scaled(ent, dim_scale)
     }
 }
 
@@ -369,43 +385,84 @@ pub(crate) fn ensure_cache_eviction_hooks_registered() {
     });
 }
 
+fn scene_active_annotation_scale_name(doc: &acadrust::CadDocument) -> String {
+    cad_enablers::document_annotation_scale(doc).name
+}
+
+fn scene_evaluate_annotative(
+    doc: &acadrust::CadDocument,
+    common: &acadrust::entities::EntityCommon,
+    active_scale_name: &str,
+) -> cad_scene_ir::SceneAnnotativeEval {
+    let ev = cad_enablers::evaluate_annotative_visibility_and_transform(doc, common, active_scale_name);
+    cad_scene_ir::SceneAnnotativeEval {
+        is_annotative: ev.is_annotative,
+        visible: ev.visible,
+        override_location: ev.override_location,
+        override_rotation: ev.override_rotation,
+        override_scale_factor: ev.override_scale_factor,
+    }
+}
+
+fn scene_merge_legacy_multiline_attribs(
+    attribs: &[acadrust::entities::AttributeEntity],
+    doc: &acadrust::CadDocument,
+) -> Vec<(String, String)> {
+    cad_enablers::merge_legacy_multiline_attribs(attribs, doc)
+        .into_iter()
+        .collect()
+}
+
 /// Register all domain-layer & L2b/L5 hooks once into pure-kernel modules (`cad-scene-ir`,
-/// `render`, `batch_frames`, `cad_protocol`) so kernel modules hold zero `domains::*` imports.
+/// `render`, `batch_frames`, `cad_protocol`, `plugin_host`) so kernel modules hold zero
+/// `domains::*` or `cad-enablers` imports.
 pub fn ensure_domain_hooks_registered() {
     ensure_cache_eviction_hooks_registered();
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         cad_scene_ir::register_domain_hooks_bootstrap(ensure_domain_hooks_registered);
+        cad_scene_ir::register_scene_enabler_hooks(cad_scene_ir::SceneEnablerHooks {
+            active_annotation_scale_name: scene_active_annotation_scale_name,
+            evaluate_field_handle: cad_enablers::evaluate_field_handle,
+            evaluate_annotative: scene_evaluate_annotative,
+            merge_legacy_multiline_attribs: scene_merge_legacy_multiline_attribs,
+        });
         cad_scene_ir::explode::register_acis_render_compile_hook(
             crate::rich_ir::explode_bridge::acis_render_compile_stage3,
         );
         cad_scene_ir::doc_loader::register_pdf_ingest_hook(
             crate::pdf_ingest::load_pdf_as_cad_document_scoped,
         );
-        crate::decode_ctx::register_private_pua_decoder(
-            crate::domains::aec::decode_rebar_private_codes_hook,
-        );
-        crate::protocol::register_custom_outline(crate::domains::tarch::outline);
-        crate::protocol::register_custom_renderable(crate::domains::tarch::renderable);
-        crate::protocol::register_enabler_registry(crate::domains::default_enabler_registry());
-        crate::render::register_linetype_name_fallback(
-            crate::domains::titleblock::cjk_linetype_fallback,
-        );
-        crate::batch_frames::register_frame_domain_hooks(
-            crate::domains::titleblock::is_cjk_border_name_hint,
-            crate::domains::titleblock::extract_frame_tb_csv_roles,
-        );
-        crate::cad_protocol::register_titleblock_hooks_with_grid(
-            crate::domains::titleblock::titleblock_domain_hooks(),
-            crate::domains::titleblock::match_grid_tb_label,
-        );
-        crate::doc_loader::register_doc_probe_domain_hooks(
-            crate::doc_loader::DocProbeDomainHooks {
-                scan_header_markers: crate::domains::tarch::scan_tarch_header_markers,
-                is_proprietary_class_name: crate::domains::tarch::is_tarch_class_name,
-            },
-        );
-        crate::domains::project_lexicon::install_hooks();
+        #[cfg(feature = "domain-packs")]
+        {
+            crate::decode_ctx::register_private_pua_decoder(
+                crate::domains::aec::decode_rebar_private_codes_hook,
+            );
+            crate::protocol::register_custom_outline(crate::domains::tarch::outline);
+            crate::protocol::register_custom_renderable(crate::domains::tarch::renderable);
+            crate::protocol::register_enabler_registry(crate::domains::default_enabler_registry());
+            crate::render::register_linetype_name_fallback(
+                crate::domains::titleblock::cjk_linetype_fallback,
+            );
+            crate::batch_frames::register_frame_domain_hooks(
+                crate::domains::titleblock::is_cjk_border_name_hint,
+                crate::domains::titleblock::extract_frame_tb_csv_roles,
+            );
+            crate::cad_protocol::register_titleblock_hooks_with_grid(
+                crate::domains::titleblock::titleblock_domain_hooks(),
+                crate::domains::titleblock::match_grid_tb_label,
+            );
+            crate::doc_loader::register_doc_probe_domain_hooks(
+                crate::doc_loader::DocProbeDomainHooks {
+                    scan_header_markers: crate::domains::tarch::scan_tarch_header_markers,
+                    is_proprietary_class_name: crate::domains::tarch::is_tarch_class_name,
+                },
+            );
+            crate::domains::project_lexicon::install_hooks();
+            crate::domains::install_plugin_host();
+        }
+        #[cfg(not(feature = "domain-packs"))]
+        crate::protocol::register_enabler_registry(cad_enablers::default_enabler_registry());
     });
 }
 

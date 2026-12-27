@@ -38,6 +38,12 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
+/// One irreducible Block-Lower-Triangular (BLT) solve stage in topological dependency order.
+pub(super) struct BltStage {
+    pub(super) constraint_indices: Vec<usize>,
+    pub(super) var_ids: Vec<Id>,
+}
+
 /// Result of structural Dulmage–Mendelsohn decomposition on a sketch constraint system.
 pub(super) struct DmDecomposition {
     pub(super) rows: usize,
@@ -52,6 +58,7 @@ pub(super) struct DmDecomposition {
     pub(super) well_constrained_size: usize,
     pub(super) well_constrained_blocks: usize,
     pub(super) max_blt_block: usize,
+    pub(super) blt_stages: Vec<BltStage>,
 }
 
 impl DmDecomposition {
@@ -344,10 +351,13 @@ fn blt_scc_summary(
     adj: &[Vec<usize>],
     row_match: &[Option<usize>],
     r_excl: (&[bool], &[bool]),
-) -> (usize, usize, usize) {
+    maps: (&[usize], &[Id]),
+) -> (usize, usize, usize, Vec<BltStage>) {
     let (r_plus, r_minus) = r_excl;
+    let (row_constraint_idx, id_of_col) = maps;
     let mut col_to_node: HashMap<usize, NodeIndex> = HashMap::new();
     let mut well_rows: Vec<(usize, usize, NodeIndex)> = Vec::new();
+    let mut node_info: HashMap<NodeIndex, (usize, usize)> = HashMap::new();
     let mut graph: DiGraph<(), ()> = DiGraph::new();
     for (r, &mc) in row_match.iter().enumerate() {
         if r_plus[r] || r_minus[r] {
@@ -356,6 +366,7 @@ fn blt_scc_summary(
         if let Some(c) = mc {
             let idx = graph.add_node(());
             col_to_node.insert(c, idx);
+            node_info.insert(idx, (r, c));
             well_rows.push((r, c, idx));
         }
     }
@@ -369,9 +380,52 @@ fn blt_scc_summary(
             }
         }
     }
+    // `petgraph::algo::tarjan_scc` yields SCCs in reverse topological (sink-first) order.
     let sccs = tarjan_scc(&graph);
     let max_block = sccs.iter().map(Vec::len).max().unwrap_or(0);
-    (well_rows.len(), sccs.len(), max_block)
+    let mut solved_cols: BTreeSet<usize> = BTreeSet::new();
+    let mut emitted_reqs: BTreeSet<usize> = BTreeSet::new();
+    let mut stages = Vec::with_capacity(sccs.len());
+    for scc in &sccs {
+        let mut stage_cols: BTreeSet<usize> = BTreeSet::new();
+        let mut stage_reqs: BTreeSet<usize> = BTreeSet::new();
+        for &node in scc {
+            if let Some(&(r, c)) = node_info.get(&node) {
+                stage_cols.insert(c);
+                if let Some(&req_idx) = row_constraint_idx.get(r) {
+                    stage_reqs.insert(req_idx);
+                }
+            }
+        }
+        let mut allowed_cols = solved_cols.clone();
+        allowed_cols.extend(&stage_cols);
+        let ready_reqs: Vec<usize> = stage_reqs
+            .into_iter()
+            .filter(|&req_idx| {
+                !emitted_reqs.contains(&req_idx)
+                    && row_constraint_idx
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &ri)| ri == req_idx)
+                        .all(|(r, _)| adj[r].iter().all(|c| allowed_cols.contains(c)))
+            })
+            .collect();
+        for &req_idx in &ready_reqs {
+            emitted_reqs.insert(req_idx);
+        }
+        let var_ids: Vec<Id> = stage_cols
+            .iter()
+            .filter_map(|&c| id_of_col.get(c).copied())
+            .collect();
+        solved_cols.extend(stage_cols);
+        if !ready_reqs.is_empty() && !var_ids.is_empty() {
+            stages.push(BltStage {
+                constraint_indices: ready_reqs,
+                var_ids,
+            });
+        }
+    }
+    (well_rows.len(), sccs.len(), max_block, stages)
 }
 
 /// Compute the structural Dulmage–Mendelsohn decomposition of `(requests, initial_guesses)`.
@@ -411,8 +465,12 @@ pub(super) fn compute_dm_decomposition(
     let matched = row_match.iter().filter(|m| m.is_some()).count();
     let (r_plus, c_plus) = alternating_from_unmatched_rows(&adj, &row_match, &col_match);
     let (r_minus, c_minus) = alternating_from_unmatched_cols(&col_adj, &row_match, &col_match);
-    let (well_size, well_blocks, max_blt_block) =
-        blt_scc_summary(&adj, &row_match, (&r_plus, &r_minus));
+    let (well_size, well_blocks, max_blt_block, blt_stages) = blt_scc_summary(
+        &adj,
+        &row_match,
+        (&r_plus, &r_minus),
+        (&row_constraint_idx, &id_of_col),
+    );
 
     let over_indices: BTreeSet<usize> = r_plus
         .iter()
@@ -440,5 +498,6 @@ pub(super) fn compute_dm_decomposition(
         well_constrained_size: well_size,
         well_constrained_blocks: well_blocks,
         max_blt_block,
+        blt_stages,
     }
 }

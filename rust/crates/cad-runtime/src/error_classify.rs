@@ -785,7 +785,7 @@ fn has_parse_error_prefix(trimmed: &str) -> bool {
 const HINT_FILE_NOT_FOUND: &str =
     "Verify the input file or directory path exists and is readable.";
 const HINT_INVALID_ARGS: &str =
-    "Fix the argument named in the message; run `maiyulao-cad schema <command>` to list valid options, values and JSON fields.";
+    "Fix the argument named in the message; run `maiyulao-cad <command> --help` or `maiyulao-cad eval --dts` to list valid options, values and types.";
 const HINT_INVALID_BBOX: &str =
     "Pass --bbox xmin,ymin,xmax,ymax or --norm u0,v0,u1,v1 in [0..1]";
 const HINT_RULE_PACK_ERROR: &str =
@@ -817,7 +817,7 @@ const HINT_STALE_SOURCE: &str =
 const HINT_AMBIGUOUS_SOURCE: &str =
     "Check the source document and insert path for duplicate identities.";
 const HINT_RUNTIME: &str =
-    "Inspect the error message or run `maiyulao-cad schema` / `maiyulao-cad doctor --json` for valid options.";
+    "Inspect the error message or run `maiyulao-cad --help` / `maiyulao-cad doctor --json` for valid options.";
 
 /// Classify any error string produced by core, CLI, MCP, or PyO3 into a canonical
 /// `(error_code, exit_code, hint)` tuple via [`CadError`] / [`CadErrorCode`].

@@ -1596,7 +1596,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         }
         if ins.attributes.len() >= 2 {
             for (merged_tag, merged_val) in
-                cad_enablers::merge_legacy_multiline_attribs(&ins.attributes, visit.doc)
+                crate::host_merge_legacy_multiline_attribs(&ins.attributes, visit.doc)
             {
                 if !merged_tag.is_empty() && !attribs_map.contains_key(&merged_tag) {
                     let decoded = self.ctx.decode_ctx.decode_text(&merged_val, "");

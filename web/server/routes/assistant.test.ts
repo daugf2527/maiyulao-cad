@@ -44,7 +44,7 @@ test('a connection that breaks in the middle of an answer ends the answer, and n
   const { id } = await addUpload('plan.dxf', 6, (async function* () { yield Buffer.from('0\nEOF\n') })())
   // At many different moments: before the first word, between words, and near the end.
   const broken = Array.from({ length: 10 }, async (_, i) => {
-    const body = JSON.stringify({ chat: randomUUID(), question: i % 2 ? 'FOREVER' : 'USE ask `1`', layout: 'Model', selected: [] })
+    const body = JSON.stringify({ chat: randomUUID(), question: i % 2 ? 'FOREVER' : 'USE ask `1`', layout: 'Model', selected: [], service: 'Anthropic' })
     const socket = connect(port, '127.0.0.1')
     socket.on('error', () => {})
     await once(socket, 'connect')

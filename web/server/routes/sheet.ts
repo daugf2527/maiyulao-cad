@@ -1,5 +1,6 @@
 import { Hono, type Context } from 'hono'
 import type { Box } from '../../shared/types.ts'
+import { canOrder } from '../cli/drawOrder.ts'
 import { CliError } from '../cli/run.ts'
 import { askOnce } from '../documents/store.ts'
 import { layerTable } from '../drawing/layerTable.ts'
@@ -52,6 +53,11 @@ export const sheetRoutes = new Hono()
     return c.json({ units, entities: handles.flatMap((handle) => objects.get(handle) ?? []), truncated: false })
   })
   .get('/snap', async (c) => c.json((await sceneOf(docOf(c), sheetArgs(c), c.req.raw.signal)).snap))
-  .get('/drawing', async (c) =>
-    c.json(await renderDrawing(docOf(c), sheetArgs(c), c.req.query('theme') === 'light' ? 'color' : 'dark', c.req.raw.signal)),
-  )
+  .get('/drawing', async (c) => {
+    const { signal } = c.req.raw
+    const [drawing, supported] = await Promise.all([
+      renderDrawing(docOf(c), sheetArgs(c), c.req.query('theme') === 'light' ? 'color' : 'dark', signal),
+      canOrder(signal),
+    ])
+    return c.json({ ...drawing, canOrder: supported })
+  })

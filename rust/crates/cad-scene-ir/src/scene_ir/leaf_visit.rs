@@ -907,7 +907,7 @@ impl<'a> BuildCtx<'a> {
         skip_texts: bool,
     ) -> Option<[f64; 4]> {
         let dec =
-            crate::protocol::decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale)?;
+            crate::protocol::decode_single_custom_dxf_entity_scaled(e, self.doc.header.dim_scale)?;
         let is_paper = !leaf.space.eq_ignore_ascii_case("Model");
         let mut renderable = dec.renderable(self.doc.header.dim_scale, is_paper);
         if renderable.strokes.is_empty() && renderable.texts.is_empty() {
@@ -922,7 +922,7 @@ impl<'a> BuildCtx<'a> {
 
     fn emit_decoded_renderable(
         &mut self,
-        dec: &crate::protocol::TarchDecodedEntity,
+        dec: &crate::protocol::DecodedCustomEntity,
         renderable: crate::protocol::DecodedCustomRenderable,
         leaf: &LeafVisitCtx<'_>,
         skip: (bool, bool),
@@ -989,10 +989,10 @@ impl<'a> BuildCtx<'a> {
             }
         }
         if !skip_texts && has_texts {
-            let single_text_kind = matches!(dec.kind, crate::protocol::TarchEntityKind::Text)
+            let single_text_kind = matches!(dec.kind, crate::protocol::CustomEntityKind::Text)
                 && renderable.texts.len() == 1;
             let is_dim = dec.dimension_chain().is_some()
-                || matches!(dec.kind, crate::protocol::TarchEntityKind::Dimension);
+                || matches!(dec.kind, crate::protocol::CustomEntityKind::Dimension);
             let scale_est = leaf.mat.scale_est().max(1e-9);
             for (t_idx, span) in renderable.texts.iter().enumerate() {
                 let txt = span.text.trim();
@@ -1362,14 +1362,14 @@ fn custom_span_bbox_and_anchors(
 }
 
 fn fallback_decoded_renderable(
-    dec: &crate::protocol::TarchDecodedEntity,
+    dec: &crate::protocol::DecodedCustomEntity,
     doc_dim_scale: f64,
     leaf: &LeafVisitCtx<'_>,
 ) -> crate::protocol::DecodedCustomRenderable {
     let mut out = crate::protocol::DecodedCustomRenderable::default();
     let is_paper = !leaf.space.eq_ignore_ascii_case("Model");
     let scale_est = leaf.mat.scale_est().max(1e-9);
-    if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+    if matches!(dec.kind, crate::protocol::CustomEntityKind::Text) {
         if let (Some(center), Some(txt), Some(base_h)) = (
             dec.center,
             dec.label.clone().filter(|s| !s.trim().is_empty()),
@@ -1489,11 +1489,12 @@ fn fallback_decoded_renderable(
 mod tests {
     use super::*;
     use crate::protocol::{
-        CustomStroke, CustomTextSpan, DecodedCustomRenderable, TarchDecodedEntity, TarchEntityKind,
+        CustomEntityKind, CustomStroke, CustomTextSpan, DecodedCustomEntity,
+        DecodedCustomRenderable,
     };
 
-    fn make_decoded(dxf_class: &str, kind: TarchEntityKind, label: Option<&str>) -> TarchDecodedEntity {
-        TarchDecodedEntity {
+    fn make_decoded(dxf_class: &str, kind: CustomEntityKind, label: Option<&str>) -> DecodedCustomEntity {
+        DecodedCustomEntity {
             handle: "1A".to_string(),
             dxf_class: dxf_class.to_string(),
             kind,
@@ -1540,7 +1541,7 @@ mod tests {
     }
 
     fn run_emit(
-        dec: &TarchDecodedEntity,
+        dec: &DecodedCustomEntity,
         renderable: DecodedCustomRenderable,
         skip: (bool, bool),
     ) -> (Option<[f64; 4]>, Vec<SceneEntity>) {
@@ -1607,7 +1608,7 @@ mod tests {
 
     #[test]
     fn decoded_pipevalve_lands_in_scene_entities_with_all_stroke_points() {
-        let dec = make_decoded("TCH_PIPEVALVE", TarchEntityKind::PipeFitting, None);
+        let dec = make_decoded("TCH_PIPEVALVE", CustomEntityKind::PipeFitting, None);
         let renderable = DecodedCustomRenderable {
             strokes: vec![
                 CustomStroke {
@@ -1638,7 +1639,7 @@ mod tests {
 
     #[test]
     fn decoded_elevation_label_lands_in_any_text_without_duplicate_proxy_text() {
-        let dec = make_decoded("TCH_ELEVATION", TarchEntityKind::Elevation, Some("±0.000"));
+        let dec = make_decoded("TCH_ELEVATION", CustomEntityKind::Elevation, Some("±0.000"));
         let make_renderable = || DecodedCustomRenderable {
             strokes: vec![CustomStroke {
                 points: vec![[0.0, 0.0], [150.0, 150.0], [-150.0, 150.0]],

@@ -1,4 +1,6 @@
+import type { AiStatus, ChatEvent, Question } from '../../shared/chat.ts'
 import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, NoteText, Properties, SnapGeometry } from '../../shared/types.ts'
+import type { NewUnits } from '../../shared/blankSheet.ts'
 import type { Messages } from '../i18n/en.ts'
 import { lookUp } from './format.ts'
 import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types.ts'
@@ -50,11 +52,32 @@ const asJson = (body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 })
 
+/** Reads an answer that comes line by line. */
+async function* linesOf<T>(response: Response): AsyncGenerator<T> {
+  let open = ''
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      const lines = (open + value).split('\n')
+      open = lines.pop()!
+      for (const line of lines) yield JSON.parse(line) as T
+    }
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
+    throw helperDown()
+  } finally {
+    void reader.cancel().catch(() => {})
+  }
+}
+
 export type ExportRequest = { kind: ExportKind; layout: string; notes: NoteText[]; includeAudit: boolean }
 
 export const api = {
   samples: () => get<string[]>('/samples'),
   openSample: (name: string) => post<Doc>(`/samples?${new URLSearchParams({ name })}`),
+  newDrawing: (units: NewUnits) => post<Doc>(`/docs/new?${new URLSearchParams({ units })}`),
   openFile: (file: File) => post<Doc>(`/docs?${new URLSearchParams({ name: file.name })}`, file),
   inspect: (id: string, layout: string, signal: AbortSignal) => get<Inspect>(`/docs/${id}/inspect`, { layout }, signal),
   drawing: (id: string, layout: string, theme: Theme, signal: AbortSignal) =>
@@ -83,6 +106,15 @@ export const api = {
     download(`/docs/${id}/export`, asJson(body)),
   edit: async (id: string, body: EditRequest) =>
     (await call(`/docs/${id}/edit`, asJson(body))).json() as Promise<EditResult>,
+  assistant: () => get<AiStatus>('/assistant'),
+  /** Asks the AI. Stopping the signal stops the AI too. */
+  ask: async function* (id: string, question: Question, signal: AbortSignal) {
+    yield* linesOf<ChatEvent>(await call(`/docs/${id}/ask`, { ...asJson(question), signal }))
+  },
+  /** Nobody looks at the chat now, so the helper can stop its programs. */
+  restChat: (chat: string) => void call(`/chats/${chat}/rest`, { method: 'POST' }).catch(() => {}),
+  /** The page may be closing, so the browser has to finish this on its own. */
+  endChat: (chat: string) => void call(`/chats/${chat}`, { method: 'DELETE', keepalive: true }).catch(() => {}),
   /** Throws a version away. It does not matter when this fails, because closing the helper removes everything. */
   forget: (id: string) => void call(`/docs/${id}`, { method: 'DELETE' }).catch(() => {}),
 }

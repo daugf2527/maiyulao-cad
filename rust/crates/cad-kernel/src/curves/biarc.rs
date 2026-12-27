@@ -141,15 +141,33 @@ fn single_arc_from_tangent(a: Point, b: Point, tangent: Vec2) -> Option<ArcFit> 
     }
     let sweep = 2.0 * half;
     let signed_r = len2 / (2.0 * cross);
+    let bulge = arc_sweep_to_bulge(sweep);
     let center = a + Vec2::new(-tangent.y, tangent.x) * signed_r;
-    if !center.x.is_finite() || !center.y.is_finite() || !signed_r.is_finite() {
+    if !center.x.is_finite()
+        || !center.y.is_finite()
+        || !signed_r.is_finite()
+        || !bulge.is_finite()
+    {
         return None;
     }
+    let radius = signed_r.abs();
+    // Guard against giant-radius near-straight arcs that explode drawing EXTMIN/EXTMAX.
+    if bulge.abs() <= 1e-9 || radius > 1e5 * chord_len.max(1.0) {
+        if tangent.dot(chord) <= 0.0 {
+            return None;
+        }
+        return Some(ArcFit {
+            bulge: 0.0,
+            sweep: 0.0,
+            center: None,
+            radius: f64::INFINITY,
+        });
+    }
     Some(ArcFit {
-        bulge: arc_sweep_to_bulge(sweep),
+        bulge,
         sweep,
         center: Some(center),
-        radius: signed_r.abs(),
+        radius,
     })
 }
 
@@ -219,14 +237,28 @@ fn try_biarc(c: CubicBez, max_error: f64) -> Option<[BulgeSegment; 2]> {
     if e1 > max_error || e2 > max_error {
         return None;
     }
+    let mut b1 = arc1.bulge;
+    let mut b2 = arc2.bulge;
+    if 0.5 * (g - p0).hypot() * b1.abs() <= 0.15 * max_error {
+        let straight = ArcFit { bulge: 0.0, sweep: 0.0, center: None, radius: f64::INFINITY };
+        if max_arc_radial_error(c, 0.0, best_u, p0, g, &straight) <= max_error {
+            b1 = 0.0;
+        }
+    }
+    if 0.5 * (p3 - g).hypot() * b2.abs() <= 0.15 * max_error {
+        let straight = ArcFit { bulge: 0.0, sweep: 0.0, center: None, radius: f64::INFINITY };
+        if max_arc_radial_error(c, best_u, 1.0, g, p3, &straight) <= max_error {
+            b2 = 0.0;
+        }
+    }
     Some([
         BulgeSegment {
             end: [g.x, g.y],
-            bulge: arc1.bulge,
+            bulge: b1,
         },
         BulgeSegment {
             end: [p3.x, p3.y],
-            bulge: arc2.bulge,
+            bulge: b2,
         },
     ])
 }
@@ -308,5 +340,17 @@ mod tests {
         assert!(cubic_to_bulge_segments(c, 0.0).is_err());
         assert!(cubic_to_bulge_segments(c, -1.0).is_err());
         assert!(cubic_to_bulge_segments(c, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn near_collinear_long_cubic_never_emits_giant_radius_arc() {
+        let c = CubicBez::new(
+            Point::new(0.0, 0.0),
+            Point::new(333.0, 1e-6),
+            Point::new(666.0, 1e-6),
+            Point::new(1000.0, 0.0),
+        );
+        let segs = cubic_to_bulge_segments(c, 1e-2).expect("near-collinear");
+        assert!(segs.iter().all(|s| s.bulge == 0.0), "segs={segs:?}");
     }
 }

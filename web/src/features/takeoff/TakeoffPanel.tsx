@@ -75,7 +75,7 @@ export function TakeoffPanel({ docId, layout, block, room, onBlock, onRoom }: Pr
             <Fact mono name={t.takeoff.allLines} value={fmt.length(data.total_linear_length, data.units)} />
             <Fact mono name={t.takeoff.closedArea} value={fmt.area(data.total_net_area, data.units)} />
             {!data.units.to_meters && <Caution>{t.takeoff.noUnit}</Caution>}
-            {data.units.to_meters && data.scale_source === 'uncalibrated' && (
+            {data.units.to_meters && data.scale_source === 'uncalibrated' && data.total_visible_entities > 0 && (
               <Caution>{t.takeoff.checkScale}</Caution>
             )}
             {(data.loops_incomplete || data.degraded) && <Caution>{t.takeoff.incomplete}</Caution>}

@@ -1,7 +1,7 @@
 //! Controlled round trip. Split verified sections into plan, front and side
 //! projections. Compare matching without and with a known base, never giving
 //! the plan matcher an identifier, a top level or a component height.
-#[path = "../../../../../rust/cadpeek_rs/src/domains/component.rs"]
+#[path = "../../../../../rust/plugins/domains/component.rs"]
 mod component;
 use component::Component;
 use geo::{BoundingRect, LineString};

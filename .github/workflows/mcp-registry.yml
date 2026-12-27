@@ -2,6 +2,10 @@ name: Publish to Official MCP Registry
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "server.json"
 
 permissions:
   contents: read
@@ -16,7 +20,27 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Check server.json version matches MCPB URL
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          VER="$(jq -r '.version' server.json)"
+          ID="$(jq -r '.packages[0].identifier' server.json)"
+          EXPECTED="https://github.com/daugf2527/maiyulao-cad/releases/download/v${VER}/maiyulao-cad-${VER}.mcpb"
+          if [ "$ID" != "$EXPECTED" ]; then
+            if [ "$EVENT_NAME" = "push" ]; then
+              echo "::notice::Skipping MCP Registry publish until server.json packages[0].identifier matches v${VER} (got ${ID})."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::server.json version (${VER}) does not match packages[0].identifier (${ID})."
+            exit 1
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
       - name: Install and verify mcp-publisher (SHA-256 pinned)
+        if: steps.check.outputs.skip != 'true'
         run: |
           ARCHIVE="/tmp/mcp-publisher_linux_amd64.tar.gz"
           EXPECTED_SHA256="6755b59d59dd0504b130b5d77bbbd7f21ba00f403d6cad035d478b64548a5bad"
@@ -28,9 +52,11 @@ jobs:
           mcp-publisher --version
 
       - name: Validate server.json
+        if: steps.check.outputs.skip != 'true'
         run: mcp-publisher validate
 
       - name: Login via GitHub OIDC and publish
+        if: steps.check.outputs.skip != 'true'
         run: |
           mcp-publisher login github-oidc
           mcp-publisher publish

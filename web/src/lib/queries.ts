@@ -26,6 +26,8 @@ const aboutSheet = <T>(name: string, ask: (id: string, layout: string, signal: A
  * The signal stops the CLI when nobody waits for the answer any more.
  */
 export const queries = {
+  /** Whether there is an AI that can answer. It may change while the page is open, such as after signing in. */
+  assistant: () => queryOptions({ queryKey: ['assistant'], queryFn: api.assistant, staleTime: 0 }),
   samples: () => queryOptions({ queryKey: ['samples'], queryFn: api.samples }),
   inspect: aboutSheet('inspect', api.inspect),
   layers: aboutSheet('layers', api.layers),

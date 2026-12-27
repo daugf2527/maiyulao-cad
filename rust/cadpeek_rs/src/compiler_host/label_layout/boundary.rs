@@ -162,6 +162,7 @@ fn assign_staircase_elbows(
 struct BoundarySideCtx<'a> {
     labels: &'a [LabelInput],
     bounds: [f64; 4],
+    obstacles: &'a [[f64; 4]],
     margin: f64,
     inner_pad: f64,
     channel_depth: f64,
@@ -191,6 +192,7 @@ pub(super) fn solve_boundary_layout(
     let ctx = BoundarySideCtx {
         labels,
         bounds,
+        obstacles,
         margin,
         inner_pad: margin.max(med_h * 0.25),
         channel_depth: (margin * 3.0).max(med_h * 1.2),
@@ -258,69 +260,117 @@ fn place_boundary_side(
         .iter()
         .map(|&i| if is_horizontal { labels[i].width } else { labels[i].height })
         .collect();
+    let depths: Vec<f64> = group
+        .iter()
+        .map(|&i| if is_horizontal { labels[i].height } else { labels[i].width })
+        .collect();
     let span = if is_horizontal { [bx0, bx1] } else { [by0, by1] };
-    let centers = pack_1d_isotonic(&targets, &sizes, margin, span);
+    let avail = (span[1] - span[0]).max(1.0);
+    let req = sizes.iter().sum::<f64>() + margin * (group.len().saturating_sub(1) as f64);
+    let num_tiers = if group.len() >= 4 && req > avail {
+        ((req / avail).ceil() as usize).clamp(1, 3)
+    } else {
+        1
+    };
 
-    let (ch_start, ch_end, label_edge) = match side {
+    let tier_depth = depths.iter().copied().fold(0.0_f64, f64::max).max(margin);
+    let mut tier_centers = vec![0.0_f64; group.len()];
+    let mut tier_of = vec![0usize; group.len()];
+    for t in 0..num_tiers {
+        let idxs: Vec<usize> = (0..group.len()).filter(|p| p % num_tiers == t).collect();
+        let sub_targets: Vec<f64> = idxs.iter().map(|&p| targets[p]).collect();
+        let sub_sizes: Vec<f64> = idxs.iter().map(|&p| sizes[p]).collect();
+        let sub_gap = margin * (num_tiers as f64);
+        let sub_centers = pack_1d_isotonic(&sub_targets, &sub_sizes, sub_gap, span);
+        for (slot, &p) in idxs.iter().enumerate() {
+            tier_centers[p] = sub_centers[slot];
+            tier_of[p] = t;
+        }
+    }
+
+    let (ch_start, ch_end, base_label_edge, out_sign) = match side {
         FrameSide::Top => (
             by1 + inner_pad,
             by1 + inner_pad + channel_depth,
             by1 + inner_pad + channel_depth + inner_pad,
+            1.0,
         ),
         FrameSide::Bottom => (
             by0 - inner_pad,
             by0 - inner_pad - channel_depth,
             by0 - inner_pad - channel_depth - inner_pad,
+            -1.0,
         ),
         FrameSide::Right => (
             bx1 + inner_pad,
             bx1 + inner_pad + channel_depth,
             bx1 + inner_pad + channel_depth + inner_pad,
+            1.0,
         ),
         FrameSide::Left => (
             bx0 - inner_pad,
             bx0 - inner_pad - channel_depth,
             bx0 - inner_pad - channel_depth - inner_pad,
+            -1.0,
         ),
     };
-    let elbows = assign_staircase_elbows(&targets, &centers, ch_start, ch_end);
+    let elbows = assign_staircase_elbows(&targets, &tier_centers, ch_start, ch_end);
 
     for (pos_idx, &orig_idx) in group.iter().enumerate() {
         let lbl = &labels[orig_idx];
-        let c = centers[pos_idx];
+        let c = tier_centers[pos_idx];
         let elbow = elbows[pos_idx];
+        let tier_offset = (tier_of[pos_idx] as f64) * (tier_depth + inner_pad) * out_sign;
+        let label_edge = base_label_edge + tier_offset;
+        let prev_x = pos_idx.checked_sub(1).map(|p| targets[p]);
+        let next_x = (pos_idx + 1 < group.len()).then(|| targets[pos_idx + 1]);
+        let corridor = (prev_x, next_x);
         let (x0, y0, leader) = match side {
             FrameSide::Top => {
                 let x0 = c - 0.5 * lbl.width;
                 let y0 = label_edge;
-                let pts = build_ortho_leader(lbl.anchor, [lbl.anchor[0], elbow], [c, elbow], [c, y0]);
+                let pts = build_boundary_leader(
+                    lbl.anchor,
+                    [lbl.anchor[0], elbow],
+                    [c, elbow],
+                    [c, y0],
+                    (ctx.obstacles, corridor, true),
+                );
                 (x0, y0, pts)
             }
             FrameSide::Bottom => {
                 let x0 = c - 0.5 * lbl.width;
                 let y0 = label_edge - lbl.height;
-                let pts = build_ortho_leader(
+                let pts = build_boundary_leader(
                     lbl.anchor,
                     [lbl.anchor[0], elbow],
                     [c, elbow],
                     [c, label_edge],
+                    (ctx.obstacles, corridor, true),
                 );
                 (x0, y0, pts)
             }
             FrameSide::Right => {
                 let x0 = label_edge;
                 let y0 = c - 0.5 * lbl.height;
-                let pts = build_ortho_leader(lbl.anchor, [elbow, lbl.anchor[1]], [elbow, c], [x0, c]);
+                let pts = build_boundary_leader(
+                    lbl.anchor,
+                    [elbow, lbl.anchor[1]],
+                    [elbow, c],
+                    [x0, c],
+                    (ctx.obstacles, corridor, false),
+                );
                 (x0, y0, pts)
             }
             FrameSide::Left => {
                 let x0 = label_edge - lbl.width;
                 let y0 = c - 0.5 * lbl.height;
-                let pts = build_ortho_leader(
+                let pts = build_boundary_leader(
                     lbl.anchor,
                     [elbow, lbl.anchor[1]],
                     [elbow, c],
                     [label_edge, c],
+                    (ctx.obstacles, corridor, false),
                 );
                 (x0, y0, pts)
             }
@@ -338,6 +388,115 @@ fn place_boundary_side(
             leader: Some(leader),
         });
     }
+}
+
+fn seg_intersects_aabb(a: [f64; 2], b: [f64; 2], box4: [f64; 4]) -> bool {
+    let [x0, y0, x1, y1] = box4;
+    let (mut tmin, mut tmax) = (0.0_f64, 1.0_f64);
+    for (p, q, lo, hi) in [(a[0], b[0], x0, x1), (a[1], b[1], y0, y1)] {
+        let d = q - p;
+        if d.abs() <= 1e-12 {
+            if p < lo || p > hi {
+                return false;
+            }
+        } else {
+            let mut t1 = (lo - p) / d;
+            let mut t2 = (hi - p) / d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    tmax > tmin + 1e-9
+}
+
+fn path_hits_any_obstacle(pts: &[[f64; 2]], anchor: [f64; 2], obstacles: &[[f64; 4]]) -> bool {
+    for w in pts.windows(2) {
+        for &obs in obstacles {
+            let contains_anchor = anchor[0] >= obs[0] - 1e-9
+                && anchor[0] <= obs[2] + 1e-9
+                && anchor[1] >= obs[1] - 1e-9
+                && anchor[1] <= obs[3] + 1e-9;
+            if !contains_anchor && seg_intersects_aabb(w[0], w[1], obs) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_boundary_leader(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    p2: [f64; 2],
+    p3: [f64; 2],
+    avoid: (&[[f64; 4]], (Option<f64>, Option<f64>), bool),
+) -> Vec<[f64; 2]> {
+    let (obstacles, (prev_s, next_s), is_horiz) = avoid;
+    let ortho = build_ortho_leader(p0, p1, p2, p3);
+    // Try a clean 45-degree octilinear chamfer at the channel bend when obstacle-free.
+    let dx = p2[0] - p1[0];
+    let dy = p2[1] - p1[1];
+    let diag_len = if is_horiz {
+        dx.abs().min((p1[1] - p0[1]).abs() * 0.5)
+    } else {
+        dy.abs().min((p1[0] - p0[0]).abs() * 0.5)
+    };
+    if diag_len > 1e-3 && !obstacles.is_empty() {
+        let chamfer = if is_horiz {
+            let y_dir = (p1[1] - p0[1]).signum();
+            let x_dir = dx.signum();
+            build_ortho_leader(p0, [p1[0], p1[1] - y_dir * diag_len], [p1[0] + x_dir * diag_len, p1[1]], p3)
+        } else {
+            let x_dir = (p1[0] - p0[0]).signum();
+            let y_dir = dy.signum();
+            build_ortho_leader(p0, [p1[0] - x_dir * diag_len, p1[1]], [p1[0], p1[1] + y_dir * diag_len], p3)
+        };
+        if !path_hits_any_obstacle(&chamfer, p0, obstacles) {
+            return chamfer;
+        }
+    }
+    if !path_hits_any_obstacle(&ortho, p0, obstacles) {
+        return ortho;
+    }
+    // Stem intersects an interior obstacle: try skirting within adjacent sibling corridor.
+    let blockers: Vec<[f64; 4]> = obstacles
+        .iter()
+        .copied()
+        .filter(|&o| {
+            let contains = p0[0] >= o[0] - 1e-9 && p0[0] <= o[2] + 1e-9 && p0[1] >= o[1] - 1e-9 && p0[1] <= o[3] + 1e-9;
+            !contains && seg_intersects_aabb(p0, p1, o)
+        })
+        .collect();
+    if let Some(first) = blockers.first() {
+        let pad = 0.5;
+        let candidates = if is_horiz {
+            [first[0] - pad, first[2] + pad]
+        } else {
+            [first[1] - pad, first[3] + pad]
+        };
+        for cand in candidates {
+            let in_lo = prev_s.is_none_or(|lo| cand > lo + 1e-6);
+            let in_hi = next_s.is_none_or(|hi| cand < hi - 1e-6);
+            if !in_lo || !in_hi {
+                continue;
+            }
+            let detour = if is_horiz {
+                vec![p0, [cand, p0[1]], [cand, p1[1]], p2, p3]
+            } else {
+                vec![p0, [p0[0], cand], [p1[0], cand], p2, p3]
+            };
+            if !path_hits_any_obstacle(&detour, p0, obstacles) {
+                return detour;
+            }
+        }
+    }
+    ortho
 }
 
 fn build_ortho_leader(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Vec<[f64; 2]> {
@@ -360,5 +519,58 @@ fn build_ortho_leader(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) ->
         }
     }
     pts
+}
+
+#[cfg(test)]
+mod boundary_upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn dense_boundary_side_stacks_into_multiple_conflict_free_tiers() {
+        let labels: Vec<LabelInput> = (0..24)
+            .map(|i| LabelInput {
+                id: format!("L{i}"),
+                anchor: [10.0 + (i as f64) * 3.0, 45.0],
+                width: 14.0,
+                height: 4.0,
+                priority: 1.0,
+                preferred_side: PreferredSide::Top,
+            })
+            .collect();
+        let opts = LayoutOptions {
+            mode: LayoutMode::Boundary,
+            bounds: Some([0.0, 0.0, 100.0, 50.0]),
+            margin: Some(1.0),
+            ..LayoutOptions::default()
+        };
+        let res = solve_boundary_layout(&labels, &[], &opts, 1.0).expect("multi-tier layout");
+        assert_eq!(res.remaining_label_overlaps, 0, "overlaps: {:?}", res.remaining_label_overlaps);
+        let mut distinct_ys: Vec<f64> = res.placements.iter().map(|p| p.pos[1]).collect();
+        distinct_ys.sort_by(f64::total_cmp);
+        distinct_ys.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        assert!(distinct_ys.len() >= 2, "expected multi-tier stacking, ys={distinct_ys:?}");
+    }
+
+    #[test]
+    fn obstacle_between_anchor_and_channel_triggers_detour_leader() {
+        let labels = vec![LabelInput {
+            id: "A".into(),
+            anchor: [50.0, 10.0],
+            width: 10.0,
+            height: 4.0,
+            priority: 1.0,
+            preferred_side: PreferredSide::Top,
+        }];
+        let obstacles = [[46.0, 20.0, 54.0, 30.0]];
+        let opts = LayoutOptions {
+            mode: LayoutMode::Boundary,
+            bounds: Some([0.0, 0.0, 100.0, 50.0]),
+            margin: Some(1.0),
+            ..LayoutOptions::default()
+        };
+        let res = solve_boundary_layout(&labels, &obstacles, &opts, 1.0).expect("detour layout");
+        let leader = res.placements[0].leader.as_ref().expect("leader");
+        assert!(!path_hits_any_obstacle(leader, [50.0, 10.0], &obstacles), "leader={leader:?}");
+    }
 }
 

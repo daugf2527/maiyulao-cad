@@ -1,6 +1,6 @@
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import type { AiStatus, ChatEvent, ChatProblem, Question } from '../../shared/chat.ts'
+import { ANTHROPIC, type AiStatus, type ChatEvent, type ChatProblem, type Question } from '../../shared/chat.ts'
 import { CliError } from '../cli/run.ts'
 import { createFolder, FORGOTTEN_MS, type Folder, type StoredDoc } from '../documents/store.ts'
 import { AiError, type Session } from './adapter.ts'
@@ -136,7 +136,11 @@ const isOffered = ({ model, effort }: Pick<Question, 'model' | 'effort'>) => {
 async function withModel(question: Question): Promise<Question> {
   const choose = () => ({ ...question, model: question.model ?? known?.model })
   // The list may have changed since the page got it.
-  if (!isOffered(choose())) await aiStatus()
+  if (!isOffered(choose())) {
+    const status = await aiStatus()
+    // A different service can offer different models. Ask for agreement before asking for another model.
+    if ((status.runsOn ?? ANTHROPIC) !== question.service) throw new AiError('AI_OTHER_SERVICE', 'Claude Code now uses another service.')
+  }
   const chosen = choose()
   if (!isOffered(chosen)) throw new AiError('AI_MODEL', 'This model cannot be used.')
   return chosen
@@ -144,7 +148,7 @@ async function withModel(question: Question): Promise<Question> {
 
 const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
 
-async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, selected, model, effort, search = false }: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
+async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, selected, service, model, effort, search = false }: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
   signal.throwIfAborted()
   if (chat.copy?.of !== doc.id) chat.copy = { of: doc.id, name: await chat.drawing.keepCopy(doc) }
   const { name } = chat.copy
@@ -164,7 +168,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
   try {
     const turn = {
       question: wordsFor(question, { changed: chat.session !== undefined && chat.seen !== seen, selected: selected.length, search }),
-      instructions: INSTRUCTIONS, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
+      instructions: INSTRUCTIONS, service, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
       onSearch: (words: string) => begin({ tool: 'search', title: shortTitle(words) }),
       onText: (text: string) => send({ type: 'text', text }),
       onSession: (session: Session) => {

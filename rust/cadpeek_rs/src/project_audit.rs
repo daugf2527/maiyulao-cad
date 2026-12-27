@@ -101,7 +101,7 @@ pub(crate) struct ProjectAuditResult {
     /// Member drawings actually read, whether they loaded or failed.
     pub members_checked: usize,
     /// Consistency facts of the loaded members; `None` when the checks are not run.
-    pub facts: Option<crate::domains::project_consistency::ProjectFacts>,
+    pub facts: Option<crate::plugin_host::OpaqueProjectFacts>,
 }
 
 /// Size limits of a project audit, named and defaulted like `inspect <dir>`.
@@ -341,7 +341,7 @@ fn reduce_member(
 pub(crate) struct ReducedMember {
     pub summary: SheetSummary,
     pub member: ProjectMember,
-    pub facts: Option<crate::domains::project_consistency::ProjectFacts>,
+    pub facts: Option<crate::plugin_host::OpaqueProjectFacts>,
 }
 
 /// Inspect a loaded member with the project layout and rotation. It opens no request scope:
@@ -371,9 +371,9 @@ pub(crate) fn reduce_loaded_member(
     let candidates = member_title_candidates(rel, file_str, doc, inspect, frames)?;
     crate::cache_version::check_cancelled()?;
     let summary = reduce_member(rel, doc, &inspect.active_layout, &candidates, dst);
-    let facts = collect_facts.then(|| {
-        crate::domains::project_consistency::collect_member_facts(rel, doc, inspect, &candidates)
-    });
+    let facts = collect_facts
+        .then(|| crate::plugin_host::collect_member_facts(rel, doc, inspect, &candidates))
+        .flatten();
     let member = ProjectMember { rel_path: rel.to_owned(), doc_id: inspect.doc_id.clone() };
     Ok(ReducedMember { summary, member, facts })
 }
@@ -492,10 +492,10 @@ fn audit_root_value(result: &ProjectAuditResult) -> Value {
     let graph = &result.graph;
     let (consistency, unavailable_reason) = match &result.facts {
         Some(facts) if result.members_checked < result.members_total => (
-            json!(crate::domains::project_consistency::check_truncated_members(facts)),
+            facts.check_json(true),
             Value::Null,
         ),
-        Some(facts) => (json!(crate::domains::project_consistency::check(facts)), Value::Null),
+        Some(facts) => (facts.check_json(false), Value::Null),
         None => (Value::Null, json!("disabled")),
     };
     json!({
@@ -624,7 +624,11 @@ fn assemble_project(
     let mut loaded = Vec::with_capacity(members.len());
     let mut failed = Vec::new();
     let mut frame_errors = 0usize;
-    let mut facts = collect_facts.then(crate::domains::project_consistency::ProjectFacts::default);
+    let mut facts = if collect_facts {
+        crate::plugin_host::new_project_facts()
+    } else {
+        None
+    };
 
     let request = cad_kernel::request_ctx::RequestContext::capture();
     let pool = if members.len() >= 2 {
@@ -677,7 +681,7 @@ fn assemble_project(
                     loaded.push(reduced.member);
                     frame_errors += usize::from(frame_failed);
                     if let (Some(all), Some(one)) = (facts.as_mut(), reduced.facts) {
-                        all.extend(one);
+                        all.extend_box(one.as_any_box());
                     }
                 }
                 Err(member) => failed.push(member),

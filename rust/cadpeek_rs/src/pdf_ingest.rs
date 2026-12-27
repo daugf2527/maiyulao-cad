@@ -3498,17 +3498,20 @@ mod tests {
         assert_eq!(out.scale_source, "printed_scale");
         assert_eq!(out.doc.header.insertion_units, 4);
 
-        let rooms = crate::domains::aec_rooms::extract_virtual_rooms_rs(
-            path.to_str().unwrap(),
-            "Model",
-            false,
-            None,
-        )
-        .expect("extract rooms");
-        assert_eq!(rooms.virtual_rooms.len(), 1, "rooms={:?}", rooms.virtual_rooms);
-        let area = rooms.virtual_rooms[0].area_m2.expect("area_m2");
-        assert!((area - 20.0).abs() < 0.05, "expected 20.0 m2, got {area}");
-        assert!(rooms.virtual_rooms[0].labels.iter().any(|l| l == "OFFICE"));
+        #[cfg(feature = "domain-packs")]
+        {
+            let rooms = crate::domains::aec_rooms::extract_virtual_rooms_rs(
+                path.to_str().unwrap(),
+                "Model",
+                false,
+                None,
+            )
+            .expect("extract rooms");
+            assert_eq!(rooms.virtual_rooms.len(), 1, "rooms={:?}", rooms.virtual_rooms);
+            let area = rooms.virtual_rooms[0].area_m2.expect("area_m2");
+            assert!((area - 20.0).abs() < 0.05, "expected 20.0 m2, got {area}");
+            assert!(rooms.virtual_rooms[0].labels.iter().any(|l| l == "OFFICE"));
+        }
     }
 
     #[test]

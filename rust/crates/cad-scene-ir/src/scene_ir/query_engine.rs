@@ -103,7 +103,7 @@ pub fn validate_entity_types(scene: &NormalizedScene, etypes: &[String]) -> Resu
     Err(format!(
         "InvalidArgs: unknown entity type {listed}{did_you_mean}; valid --type values include LINE, \
          LWPOLYLINE, POLYLINE, CIRCLE, ARC, TEXT, MTEXT, INSERT, DIMENSION, HATCH, LEADER, MULTILEADER, \
-         and ANY_TEXT for every text entity; run `maiyulao-cad schema query` for the full list"
+         and ANY_TEXT for every text entity; run `maiyulao-cad query --help` for the full list"
     ))
 }
 

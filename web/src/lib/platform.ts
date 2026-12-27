@@ -8,6 +8,9 @@ export function osFrom(userAgent: string): Os {
 const command = (os: Os, key: string) => [os === 'mac' ? '⌘' : 'Ctrl', key]
 const functionKey = (os: Os, key: string) => (os === 'mac' ? ['fn', key] : [key])
 
+/** Goes to the chat. AutoCAD has no command that starts with it. */
+export const ASK_KEY = '/'
+
 /** Keys with another name, or another combination, on each system. */
 export const keysFor = (os: Os) => ({
   search: command(os, 'K'),

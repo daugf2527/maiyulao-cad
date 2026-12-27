@@ -61,6 +61,17 @@ pub struct SplinePart {
     pub parameters: SplineMap,
 }
 
+impl SplinePart {
+    /// The curve itself instead of samples on it, one cubic for each span. `None` if a span is
+    /// rational, has a degree above 3 or no length. Lines gain nothing as cubics.
+    pub fn cubics(&self) -> Option<Vec<CubicBez>> {
+        self.parameters.spans.iter().map(|span| match span.polynomial()? {
+            PathSeg::Line(_) => None,
+            curve => Some(curve.to_cubic()),
+        }).collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SplineBasis {
@@ -224,6 +235,8 @@ pub struct SplineTrace {
     project_xy: bool,
     metric_only: bool,
     display_only: bool,
+    /// Keep the spans although only vertices are displayed.
+    display_spans: bool,
     contour_tol: f64,
     basis: SplineBasis,
     integral_origin: Point,
@@ -503,7 +516,8 @@ impl SplineTrace {
             map.integral = None;
         }
         self.integral_end = b;
-        if !self.metric_only && !self.display_only {
+        let keep_span = !self.metric_only && (!self.display_only || self.display_spans);
+        if keep_span {
             map.spans.push(SplineSpan {
                 index,
                 domain,
@@ -564,7 +578,7 @@ impl SplineTrace {
         if self.metric_only {
             return self.polynomial(seg, first.0.z, scale);
         }
-        if !self.display_only {
+        if keep_span {
             map.spans.last_mut().ok_or("spline_missing_span")?.geometry = SpanGeometry::Polynomial(seg);
         }
         let start = self.parts.last().ok_or("spline_missing_part")?.points.len();

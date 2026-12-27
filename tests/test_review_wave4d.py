@@ -195,7 +195,7 @@ def test_6_20_diagonal_disjoint_circles_exact_analytic_area(tmp_path: Path) -> N
 
 
 def test_6_21_gap_snap_prefers_closer_dangling_partner_over_farther_branch(tmp_path: Path) -> None:
-    """#6.21: Nearby unrelated branch at dist=2.83 does not steal gap snap from closer dangling partner at dist=2.0."""
+    """#6.21: Tangent-ray L-corner extension recovers exact 5000.0 corner and unrelated branch at dist=2.83 does not steal snap."""
     def make_dxf(path: Path, with_branch: bool) -> None:
         doc = ezdxf.new("R12")
         msp = doc.modelspace()
@@ -214,7 +214,7 @@ def test_6_21_gap_snap_prefers_closer_dangling_partner_over_farther_branch(tmp_p
 
     r1 = _run_json("measure", str(p1), "--loops", "--gap-tol", "3", "--json")
     r2 = _run_json("measure", str(p2), "--loops", "--gap-tol", "3", "--json")
-    assert abs(r1["total_net_area"] - 4975.0) < 1e-3
+    assert abs(r1["total_net_area"] - 5000.0) < 1e-3
     assert abs(r2["total_net_area"] - r1["total_net_area"]) < 1e-3
 
 

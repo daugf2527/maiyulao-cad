@@ -25,6 +25,7 @@ pub use elicitation::{
 };
 pub use enabler::{
     BatchDecodeRecord, CanonicalPrimitiveDto, CustomEntityRawView, CustomObjectEnabler,
+    DynamicBlockInstanceInfo, DynamicBomVariant, DynamicLookupMatch, DynamicParamValue,
     EnablerOutput, EnablerRegistry, RichDecodeOutcome, ENABLER_RICH_RECORD_KEY,
 };
 pub use reason_codes::{classify, ReasonCode, ReasonFamily};

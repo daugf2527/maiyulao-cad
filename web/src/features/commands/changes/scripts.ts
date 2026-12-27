@@ -213,6 +213,14 @@ export const SCRIPTS: Record<ScriptTool, Script> = {
   mirror,
   array,
   erase: atOnce(() => make({ op: 'delete' })),
+  drawOrder: function* ({ selection }) {
+    const to = yield* askOption({ prompt: 'order', options: ['under', 'front', 'back'] })
+    if (to === 'front' || to === 'back') return make({ op: 'draw_order', to })
+    const answer = yield { prompt: 'references', click: 'select' }
+    if (answer.kind !== 'select') throw wrongKind(answer)
+    const below = answer.objects.map(({ handle_hex }) => handle_hex)
+    return { edit: { action: { op: 'draw_order', below }, targets: selection } }
+  },
   join: atOnce(({ selection }) => join(selection)),
   offset: offsetScript,
   trim: cutting('trim'),
@@ -232,7 +240,7 @@ export const SCRIPTS: Record<ScriptTool, Script> = {
   dimAngular: angular,
 }
 /** These work on the objects that are chosen first. The others ask for one object after another. */
-export const NEEDS_SELECTION: ReadonlySet<ScriptTool> = new Set(['move', 'copy', 'rotate', 'scale', 'mirror', 'array', 'erase', 'join'])
+export const NEEDS_SELECTION: ReadonlySet<ScriptTool> = new Set(['move', 'copy', 'rotate', 'scale', 'mirror', 'array', 'erase', 'drawOrder', 'join'])
 const CHANGES_ONE: ReadonlySet<ScriptTool> = new Set(['offset', 'trim', 'extend', 'break', 'fillet', 'chamfer'])
 /** These add something new, and leave everything else as it is. */
 export const isAdding = (tool: ScriptTool) => !NEEDS_SELECTION.has(tool) && !CHANGES_ONE.has(tool)

@@ -146,7 +146,7 @@ impl<'a> PreparedSceneXref<'a> {
                     sort_index,
                     style_fonts: build_style_font_map(&xr.doc),
                     proxy_banners: ProxyBannerRegistry::from_doc(&xr.doc),
-                    anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
+                    anno_active_scale_name: crate::host_active_annotation_scale_name(&xr.doc),
                     children,
                 },
             );
@@ -1383,7 +1383,7 @@ fn build_scene_with_diagnostics(
     let mut definitions = spatial::Definitions::default();
     let mut model_clips = BTreeMap::new();
     let mut xref_issues = Vec::new();
-    let root_anno_scale = cad_enablers::document_annotation_scale(doc).name;
+    let root_anno_scale = crate::host_active_annotation_scale_name(doc);
     let mut ctx = BuildCtx {
         window,
         native_space: &raw_layout,

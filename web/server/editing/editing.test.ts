@@ -22,7 +22,7 @@ test('finds the object the CLI complains about', () => {
 
 test('turns each refusal into a code the page can explain', () => {
   assert.equal(codeFor('InvalidArgs: edits of drawings with external references are unsupported'), 'EDIT_XREF')
-  assert.equal(codeFor('draw order reference from 0x6C3A to 0x357F would be invalidated', 'LOSSY_WRITE_REFUSED'), 'EDIT_ORDER')
+  assert.equal(codeFor('draw order reference from 0x6C3A to 0x357F would be invalidated', 'LOSSY_WRITE_REFUSED'), 'EDIT_NEEDS_ERASE')
   assert.equal(codeFor('objects(14), xdata(2)', 'LOSSY_WRITE_REFUSED'), 'EDIT_FILE')
   assert.equal(codeFor('operations[0]: locked layer Walls'), 'EDIT_LOCKED')
   assert.equal(codeFor('operations[0]: locked or missing layer Walls'), 'EDIT_LOCKED')
@@ -236,4 +236,31 @@ test('new objects have the same checks for names and texts as everything else', 
     assert.throws(() => add({ ...leader, style: bad }), { code: 'BAD_EDIT' }, JSON.stringify(bad))
   }
   assert.throws(() => add({ type: 'line', from: [0, 0], to: [1, 1] }, { linetype: 'a\nb' }), { code: 'BAD_EDIT' })
+})
+
+test('one draw order operation keeps the selected objects together and separate from the references', () => {
+  const targets = [{ handle_hex: 'A1', etype: 'TEXT' }, { handle_hex: 'B2', etype: 'INSERT' }]
+  const parse = (fields: object) => parseEdit({ targets, action: { op: 'draw_order', ...fields } }).action
+  for (const fields of [{ to: 'front' }, { to: 'back' }, { below: ['C3', 'D4'] }]) {
+    const action = parse({ ...fields, handles: ['DEAD'] })
+    assert.deepEqual(action, { op: 'draw_order', ...fields })
+    assert.ok(action.op === 'draw_order')
+    assert.deepEqual(curveOperation(action, targets), { ...action, handles: ['A1', 'B2'] })
+  }
+  for (const fields of [{}, { to: 'above' }, { below: [] }, { below: ['C3'], to: 'back' }, { below: ['a1'] },
+    { below: ['0B2'] }, { below: ['C', 'c'] }, { below: ['foo'] }, { below: Array(MAX_TARGETS + 1).fill('C') }]) {
+    assert.throws(() => parse(fields), CliError)
+  }
+  assert.throws(() => parseEdit({ targets: [targets[0], targets[0]], action: { op: 'draw_order', to: 'front' } }), CliError)
+})
+
+test('new hatches go to the back together in the edit that adds them', () => {
+  const fill = { type: 'hatch', points: [[0, 0], [9, 0], [9, 9]], bulges: [0, 0, 0], holes: [], hole_bulges: [], pattern: 'SOLID' }
+  const action = add(fill)
+  const ops = additions({ ...action, shapes: [...action.shapes, ...action.shapes] })
+  assert.equal(ops.length, 3)
+  const refs = ops.slice(0, 2).map((step) => step.id)
+  assert.ok(refs.every((id) => typeof id === 'string'))
+  assert.equal(new Set(refs).size, 2)
+  assert.deepEqual(ops[2], { op: 'draw_order', refs, to: 'back' })
 })

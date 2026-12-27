@@ -6,7 +6,7 @@ use i_overlay::{
     float::overlay::FloatOverlay,
 };
 use sha2::{Digest, Sha256};
-#[path = "../../../../rust/cadpeek_rs/src/domains/component.rs"]
+#[path = "../../../../rust/plugins/domains/component.rs"]
 mod component;
 use parry3d_f64::{
     math::{Pose, Vector},

@@ -1,5 +1,5 @@
 import type { Messages } from '../../i18n/en'
-import { keysFor, type Os } from '../../lib/platform'
+import { ASK_KEY, keysFor, type Os } from '../../lib/platform'
 import { shortName, type CommandId } from '../../lib/commands'
 
 /** `typed` is a command name, `keys` are pressed together, and `then` is what to do with the mouse or after the keys. */
@@ -42,6 +42,7 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
         command('trim'),
         command('extend'),
         command('break'),
+        command('drawOrder'),
         command('join'),
         command('fillet'),
         command('chamfer'),
@@ -73,6 +74,7 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
         command('note'),
         command('save', keys.save),
         command('open', keys.open),
+        command('newDrawing'),
         { action: words.repeat, keys: keys.finish },
         { action: words.cancel, keys: keys.cancel },
       ],
@@ -113,6 +115,7 @@ export function shortcutsFor(os: Os, { shortcuts: words, commands }: Messages): 
       title: words.page,
       items: [
         { action: words.search, keys: keys.search },
+        { action: words.ask, keys: [ASK_KEY] },
         { action: words.resize, then: words.dragEdge },
         { action: words.reset, then: words.doubleClickEdge },
         { action: words.help, keys: keys.help },

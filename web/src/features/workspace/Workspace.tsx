@@ -3,23 +3,25 @@ import { flushSync } from 'react-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { SlidersHorizontalIcon } from 'lucide-react'
 import type { Box, Entity, ExportKind, HatchPattern, Settings } from '../../../shared/types'
+import { inInches, type NewUnits } from '../../../shared/blankSheet'
 import type { Messages } from '../../i18n/en'
 import { useI18n } from '../../i18n/useI18n'
-import { api, errorText } from '../../lib/api'
+import { api, ApiError, errorText } from '../../lib/api'
 import { boxAround, boxSize } from '../../../shared/box'
 import { shortName, type CommandId } from '../../lib/commands'
 import { aciColor, softenColor } from '../../lib/colors'
 import { changeKey } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import { snapOf } from '../../lib/shapes'
-import type { AddTool, Doc, Notify, Side, Tab, Theme, Units } from '../../lib/types'
+import type { AddTool, Doc, Notify, Side, Tab, Theme } from '../../lib/types'
 import { IconButton } from '../../ui/Buttons'
 import { Segments } from '../../ui/Segments'
 import { Problem, Working } from '../../ui/Status'
+import { RestBar } from '../ask/RestBar'
 import { CheckPanel } from '../check/CheckPanel'
 import { CommandLine } from '../commands/CommandLine'
 import { OPTION_KEYS } from '../commands/options'
-import { usualHeight } from '../commands/textHeight'
+import { isTiny, usualHeight } from '../commands/textHeight'
 import { useCommand } from '../commands/useCommand'
 import { useCommandLine } from '../commands/useCommandLine'
 import { ComparePanel } from '../compare/ComparePanel'
@@ -31,6 +33,7 @@ import { InfoPanel } from '../info/InfoPanel'
 import { LayerMenu } from '../layers/LayerMenu'
 import { LayersPanel } from '../layers/LayersPanel'
 import { useCurrentLayer } from '../layers/useCurrentLayer'
+import { withEmpty } from '../layers/withEmpty'
 import { BlockTexts } from '../properties/BlockTexts'
 import { BY_LAYER, shared, type Look } from '../properties/look'
 import { NewLookCard } from '../properties/NewLookCard'
@@ -58,6 +61,9 @@ import { useProperties } from './useProperties'
 import { useLayerVisibility } from './useLayerVisibility'
 import { useSheet } from './useSheet'
 
+/** Most drawings are opened without it, so it loads when the pointer comes to its bar. The browser loads it only once. */
+const loadAsk = () => import('../ask/Ask')
+
 type Props = {
   doc: Doc
   edits: Edits
@@ -69,15 +75,12 @@ type Props = {
   toast: ReactNode
   onTheme: () => void
   onOpen: () => void
+  onNew: (units: NewUnits) => void
   onOpenBefore: () => void
   onClearBefore: () => void
 }
 
 const NONE: Entity[] = []
-/** Text this many times smaller than the other text in a drawing is hard to see. */
-const MUCH_SMALLER = 4
-/** The CLI takes such a drawing for one in inches when it scales a pattern (`pattern` in properties.rs). */
-const inInches = (units?: Units) => units?.name === 'inches' || units?.name === 'feet'
 const isWide = () => window.matchMedia('(min-width: 1024px)').matches
 
 /** Without the last digits, which are only rounding. */
@@ -100,25 +103,42 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const [layersOpen, setLayersOpen] = useState(isWide)
   const [helpOpen, setHelpOpen] = useState(false)
   const [panelOpen, setPanelOpen] = useState(isWide)
+  /** The code of the chat, after the first click on its bar. From then on the chat stays, also behind another tab, so an answer can go on. */
+  const [askCode, setAskCode] = useState<Awaited<ReturnType<typeof loadAsk>>>()
+  /** The chat's bar on the drawing is in use. */
+  const [askWide, setAskWide] = useState(false)
+  const [askPanel, setAskPanel] = useState<HTMLElement | null>(null)
+  /** Where the bar was at the first click. */
+  const [askFirst, setAskFirst] = useState<DOMRect>()
+  const barsRef = useRef<HTMLDivElement>(null)
+  /** What to go back to when the chat closes. */
+  const [beforeAsk, setBeforeAsk] = useState<{ tab: Tab; open: boolean }>({ tab: 'takeoff', open: true })
   /** The card for new objects. */
   const [newOpen, setNewOpen] = useState(false)
 
-  const shownSide = tab === 'compare' && before ? side : 'after'
+  const askShown = panelOpen && tab === 'ask'
+  const sideOf = (tab: Tab) => tab === 'compare' && before ? side : 'after'
+  const shownSide = sideOf(tab)
   const sheet = useSheet({ doc, before, theme, showBefore: shownSide === 'before' })
-  const layers = useLayerVisibility(sheet.layers)
   const layer = useCurrentLayer(edits.history?.root ?? doc.id)
+  const allLayers = useMemo(() => withEmpty(sheet.layers, layer.choices), [sheet.layers, layer.choices])
+  const layers = useLayerVisibility(allLayers)
   const paint = (name: string) => aciColor(layer.colorOf(name), theme)
   const notes = useNotes()
   const layout = sheet.sheet ?? ''
   const ready = sheet.sheet !== undefined
   const editable = layout === 'Model' && shownSide === 'after'
   const selection = selectionOf(focus)
+  /** What a question can be about. An object of the older version can be another one in this version. */
+  const asked = shownSide === 'after' ? selection : NONE
   const block = focus?.kind === 'block' ? focus.name : null
   const instances = useQuery({ ...queries.instances(sheet.detailsId, layout, block ?? ''), enabled: ready && block !== null })
   const picking = usePicking({ docId: sheet.shownDoc.id, sheet: layout, hidden: layers.hidden, onFocus: setFocus, notify })
   const editing = useEditing({ edits, settling: sheet.settling, notify })
+  /** What goes on a layer must be visible there. */
+  const showLayer = (name: string) => layers.hidden.has(name) && layers.toggle(name)
 
-  const clearSelection = useCallback(() => setFocus((now) => (now?.kind === 'entities' ? null : now)), [])
+  const clearSelection = useCallback(() => setFocus((now) => (now?.kind === 'entities' ? null : now)), [setFocus])
   const { lines, gone, finder, added } = useLines({
     known: sheet.snap.data, before: shownSide === 'before' ? sheet.snapId : null, history: edits.history, pending: editing.pending, hidden: layers.hidden,
   })
@@ -139,7 +159,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     if (why) notify(why, { bad: true })
     return why === null
   }
-  const textHeight = usualHeight(sheet.info?.texts ?? [], sheet.drawing ? boxSize(sheet.drawing.bbox) : 0)
+  const textHeight = usualHeight(sheet.info?.texts ?? [], sheet.drawing ? boxSize(sheet.drawing.bbox) : 0, newLook.dimStyle.height, doc.isNew)
   /** Also forgets a click that is still being looked up, so nothing gets selected once the command is over. */
   const dropSelection = () => {
     picking.forget()
@@ -147,19 +167,24 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   }
   const command = useCommand({
     selection,
+    picks: picking.status,
     finder,
     canEdit,
     onEdit: (edit) => {
-      if (!edit.targets) lastChosen.current = selection.map((entity) => entity.handle_hex)
+      if (!edit.targets || edit.action.op === 'draw_order') lastChosen.current = (edit.targets ?? selection).map((entity) => entity.handle_hex)
       editing.change(edit, edit.targets ? NONE : selection)
       // The copies are finished with Enter, so the same objects can be copied again.
       if (edit.action.op !== 'copy') dropSelection()
     },
     onProblem: (problem) => notify(t.errors[problem], { bad: true }),
-    onDraw: (shapes) => editing.change({ action: { op: 'add', layer: layer.name, ...newLook.own, shapes } }, NONE),
+    onDraw: (shapes) => {
+      showLayer(layer.name)
+      editing.change({ action: { op: 'add', layer: layer.name, ...newLook.own, shapes } }, NONE)
+    },
     textHeight,
     dimStyle: newLook.dimStyle,
-    patternUnit: inInches(sheet.units) ? 25.4 : 1,
+    // The CLI scales a pattern in such a drawing by itself (`set_hatch_pattern` in properties.rs).
+    patternUnit: (properties.inchPatterns ?? inInches(sheet.units)) ? 25.4 : 1,
     onClear: clearSelection,
     onDrop: dropSelection,
     onZoom: (to) => {
@@ -176,6 +201,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
       if (!found) notify(t.edit.noPrevious)
     },
   })
+  const subjects = useMemo(() => new Set(command.subjects?.map(({ handle_hex }) => handle_hex)), [command.subjects])
   const needsLines = command.mode === 'pick' || (command.mode === 'point' && (command.inside || aids.on.has('snap')))
   const fresh = useMemo(() => {
     const drawing = editing.pending.flatMap(({ edit: { action } }) => (action.op === 'add' && !added.includes(action) ? [action] : []))
@@ -188,19 +214,41 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     onError: (error) => notify(errorText(error, t), { bad: true }),
   })
   const exportFile = (kind: ExportKind) =>
-    save.mutate(kind === 'drawing' ? edits.save : () => api.export(doc.id, { kind, layout, notes: notes.written, includeAudit: false }))
+    save.mutate(() => kind === 'drawing' || kind === 'dxf'
+      ? edits.save(kind)
+      : api.export(doc.id, { kind, layout, notes: notes.written, includeAudit: false }))
   const saveChecked = () =>
     save.mutate(() => api.export(doc.id, { kind: 'notes-dwg', layout, notes: [], includeAudit: true }))
 
   const changeTab = (next: Tab) => {
+    if (sideOf(next) !== shownSide) picking.forget()
     setTab(next)
-    setFocus(null)
+    if (next === 'ask' && tab !== 'ask') setBeforeAsk({ tab, open: panelOpen })
+    // A question can be about the selected objects, but only about those in the version that it is sent with.
+    setFocus((now) => (next === 'ask' && shownSide === 'after' && now?.kind === 'entities' ? now : null))
     setPanelOpen(true)
+  }
+  const openAskBar = () => {
+    if (askShown) {
+      askPanel?.querySelector('textarea')?.focus()
+      return
+    }
+    // It stays open while there is text in it.
+    if (askWide) barsRef.current?.querySelector('textarea')?.focus()
+    if (!askCode) setAskFirst(barsRef.current?.querySelector('[data-rest]')?.getBoundingClientRect())
+    setAskWide(true)
+    // Not `lazy`: React shows its replacement for a while, and the bar would stand still.
+    if (!askCode) loadAsk().then(setAskCode, (error: unknown) => notify(errorText(error, t), { bad: true }))
+  }
+  const closeAsk = () => {
+    if (sideOf(beforeAsk.tab) !== shownSide) dropSelection()
+    setTab(beforeAsk.tab)
+    setPanelOpen(beforeAsk.open)
   }
   const changeSide = (next: Side) => {
     setSide(next)
     // The two versions are different files, so an object of one is not in the other.
-    clearSelection()
+    dropSelection()
   }
   const changeSheet = (name: string) => {
     sheet.setLayout(name)
@@ -223,8 +271,10 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     rewritten.current = []
   })
   useEffect(() => refreshFrames(), [sheet.detailsId])
-  /** What goes on a layer must be visible there. */
-  const showLayer = (name: string) => layers.hidden.has(name) && layers.toggle(name)
+  // After the drawing is there, so it is ready before the first letter of a question.
+  useEffect(() => {
+    if (ready) void loadAsk().catch(() => {})
+  }, [ready])
   const change = (settings: Settings) => {
     const targets = properties.changedBy(settings)
     if (targets.length === 0) return
@@ -265,13 +315,18 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     viewer.current?.dropArea()
     // The first edit must stay on this sheet, even when the CLI would now pick another one.
     if (ready) sheet.setLayout(layout)
+    if (editable && (tool === 'drawOrder' || tool === 'hatch') && !sheet.drawing) return notify(t.errors.EDIT_WAIT)
+    if (editable && sheet.drawing?.canOrder === false) {
+      if (tool === 'drawOrder') return notify(t.errors.EDIT_NEEDS_DRAW_ORDER, { bad: true })
+      if (tool === 'hatch') notify(t.edit.hatchOnTop)
+    }
     command.start(tool)
   }
   const startSize = (tool: AddTool) => () => {
     start(tool)()
     const { name, height } = newLook.dimStyle
     // Many drawings only have a style for paper size, and the CLI cannot make a new one yet.
-    if (editable && height * MUCH_SMALLER < textHeight) notify(t.edit.smallSize(name, numberText(height)))
+    if (editable && isTiny(height, textHeight)) notify(t.edit.smallSize(name, numberText(height)))
   }
   const commands: Record<CommandId, () => void> = {
     line: start('line'),
@@ -299,6 +354,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     trim: start('trim'),
     extend: start('extend'),
     break: start('break'),
+    drawOrder: start('drawOrder'),
     join: start('join'),
     fillet: start('fillet'),
     chamfer: start('chamfer'),
@@ -311,8 +367,10 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     // TRIM and the like go on, so one wrong click does not end them.
     undo: () => command.undoStep() || travel(editing.undo),
     redo: () => travel(editing.redo),
-    save: () => (edits.edited ? exportFile('drawing') : notify(t.edit.nothingToSave)),
+    save: () => (edits.canSave ? exportFile('drawing') : notify(t.edit.nothingToSave)),
     open: actions.onOpen,
+    // Without a question, so in the unit that the person works in now.
+    newDrawing: () => actions.onNew(inInches(sheet.units) ? 'in' : 'mm'),
     grid: () => aids.toggle('grid'),
     gridSnap: () => aids.toggle('gridSnap'),
     ortho: () => aids.toggle('ortho'),
@@ -341,6 +399,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     onDelete: () => selection.length > 0 && commands.erase(),
     onSelectAll: () => command.mode === 'select' && selectAll(),
     onAid: aids.toggle,
+    onAsk: () => ready && openAskBar(),
   })
 
   const select = () => {
@@ -353,6 +412,21 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     onUndo: () => line.run('undo'),
     onRedo: () => line.run('redo'),
   }
+
+  // A switch through either the tabs or the comparison buttons invalidates both selections.
+  const lastSide = useRef(shownSide)
+  const leaveSide = useEffectEvent(() => {
+    dropSelection()
+    if (command.tool === 'drawOrder') {
+      command.stop()
+      line.clear()
+      viewer.current?.dropArea()
+    }
+  })
+  useEffect(() => {
+    if (lastSide.current !== shownSide) leaveSide()
+    lastSide.current = shownSide
+  }, [shownSide])
 
   // A comparison starts with the whole sheet in view, so no change is off screen.
   const beforeId = before?.id
@@ -390,7 +464,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     <div className="relative flex h-full bg-shell">
       <Sidebar open={layersOpen} onCollapse={() => setLayersOpen(false)}>
         <LayersPanel
-          layers={sheet.layers}
+          layers={allLayers}
           paint={paint}
           hidden={layers.hidden}
           onToggle={layers.toggle}
@@ -416,7 +490,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
             <SearchBox
               docId={sheet.detailsId}
               layout={layout}
-              layers={sheet.layers}
+              layers={allLayers}
               blocks={sheet.blocks}
               onText={(hit) => {
                 void picking.pickHandles([hit.insert_handle_path?.[0] ?? hit.handle_hex])
@@ -429,8 +503,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
               onLayer={layers.showOnly}
             />
           )}
-          exportMenu={<ExportMenu edited={edits.edited} notes={notes.written.length} saving={save.isPending} onExport={exportFile} />}
+          exportMenu={<ExportMenu edited={edits.canSave} isNew={doc.isNew} notes={notes.written.length} saving={save.isPending} onExport={exportFile} />}
           onOpen={actions.onOpen}
+          onNew={actions.onNew}
           onSheet={changeSheet}
           onTheme={actions.onTheme}
           onHelp={() => setHelpOpen(true)}
@@ -440,7 +515,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
 
         <div className="relative flex min-h-0 flex-1 max-lg:flex-col">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <ToolStrip tool={command.tool} editable={editable} onSelect={select} onRun={line.run}>
+            <ToolStrip tool={command.tool} editable={editable} canOrder={sheet.drawing?.canOrder === true} onSelect={select} onRun={line.run}>
               {editable && (
                 <div className="flex items-center gap-1">
                   <IconButton
@@ -512,7 +587,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   }}
                   picked={command.picked}
                   measured={command.measured}
-                  onPickPoint={picking.pickPoint}
+                  onPickPoint={(at, reach, press) => picking.pickPoint(at, reach, press, subjects)}
                   onPickArea={picking.pickArea}
                   onZoomArea={command.zoomTo}
                   onDoubleClick={() => (properties.text || properties.fields.length > 0) && editText()}
@@ -523,8 +598,11 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                 <div className="grid size-full place-items-center bg-canvas">
                   {!sheet.error ? (
                     <Working title={t.viewer.drawingSheet} />
-                  ) : edits.canUndo ? (
-                    // For example, everything was erased.
+                  ) : layout !== 'Model' && sheet.error instanceof ApiError && sheet.error.code === 'EMPTY_DRAWING' ? (
+                    // A new drawing has a sheet like this, and trying again would not fill it.
+                    <Problem error={sheet.error} action={t.viewer.toModel} onRetry={() => changeSheet('Model')} />
+                  ) : edits.canUndo && layout === 'Model' ? (
+                    // The last change may be the reason. On another sheet, nobody would see what Undo takes back.
                     <Problem error={sheet.error} action={t.commands.undo} onRetry={commands.undo} />
                   ) : (
                     <Problem error={sheet.error} onRetry={sheet.retry} />
@@ -577,30 +655,48 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
               </div>
               {/* The gaps let the pointer through to the drawing. */}
               <div className="pointer-events-none absolute inset-x-3 bottom-3 flex flex-col items-center gap-2 [&_.floating]:pointer-events-auto">
-                {toast}
-                <div className="flex w-full flex-wrap items-end justify-between gap-2 @min-[52rem]:grid @min-[52rem]:grid-cols-[1fr_auto_1fr]">
+                {/* Above the two bars below. The chat's bar goes down between them when there is room, and grows from there. */}
+                <div
+                  ref={barsRef}
+                  className="flex w-full flex-col items-center gap-2 transition-[margin] duration-300 ease-fluid motion-reduce:transition-none @min-[60rem]:has-data-bar:-mb-[calc(var(--control)+1rem)]"
+                >
+                  {sheet.drawing?.unseen && <p role="status" className="floating rise max-w-lg rounded-[10px] px-3 py-2 text-xs text-ink">{t.viewer.unseen}</p>}
+                  {toast}
+                  <CommandLine
+                    name={command.tool === 'select' || command.tool === 'pan' ? null : t.commands[command.tool]}
+                    prompt={command.prompt === 'objects' ? t.prompts.objects(selection.length) : command.prompt && promptText(t, command.prompt, command.values)}
+                    options={command.options.map((id) => ({ keys: OPTION_KEYS[id][0]!, name: t.options[id], isOffer: id === command.offer }))}
+                    typed={line.typed}
+                    offers={line.offers}
+                    cursor={line.cursor}
+                    enter={typeof command.offer === 'number' ? t.commandLine.use(numberText(command.offer)) : command.canFinish ? t.common.done : null}
+                    onRun={line.run}
+                    onOption={line.answer}
+                    onEnter={command.enter}
+                    onCancel={() => {
+                      line.clear()
+                      command.stop()
+                    }}
+                  />
+                  {ready && (askCode ? (
+                    <askCode.default
+                      about={{ docId: doc.id, layout, selected: asked.map((entity) => entity.handle_hex) }}
+                      changing={editing.pending.length > 0}
+                      inPanel={askShown && askPanel !== null}
+                      panel={askPanel}
+                      wide={askWide}
+                      first={askFirst}
+                      onWide={setAskWide}
+                      onOpen={() => changeTab('ask')}
+                      onClose={closeAsk}
+                    />
+                  ) : <RestBar selected={asked.length} onOpen={openAskBar} />)}
+                </div>
+                <div className="flex w-full flex-wrap items-end justify-between gap-2">
                   <div className="flex justify-start">
                     <ZoomBar zoom={zoom} onZoom={(factor) => viewer.current?.zoomBy(factor)} onFit={() => viewer.current?.fit()}>
                       <div className="md:hidden"><HistoryButtons {...history} /></div>
                     </ZoomBar>
-                  </div>
-                  <div className="flex min-w-0 justify-center @max-[52rem]:order-first @max-[52rem]:w-full @max-[52rem]:empty:hidden">
-                    <CommandLine
-                      name={command.tool === 'select' || command.tool === 'pan' ? null : t.commands[command.tool]}
-                      prompt={command.prompt === 'objects' ? t.prompts.objects(selection.length) : command.prompt && promptText(t, command.prompt, command.values)}
-                      options={command.options.map((id) => ({ keys: OPTION_KEYS[id][0]!, name: t.options[id], isOffer: id === command.offer }))}
-                      typed={line.typed}
-                      offers={line.offers}
-                      cursor={line.cursor}
-                      enter={typeof command.offer === 'number' ? t.commandLine.use(numberText(command.offer)) : command.canFinish ? t.common.done : null}
-                      onRun={line.run}
-                      onOption={line.answer}
-                      onEnter={command.enter}
-                      onCancel={() => {
-                        line.clear()
-                        command.stop()
-                      }}
-                    />
                   </div>
                   <div className="flex justify-end"><AidsBar aids={aids} /></div>
                 </div>
@@ -609,8 +705,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
           </div>
 
           <DetailsPanel open={panelOpen}>
-            {tabs('mx-2 mt-2 shrink-0 lg:hidden')}
-            <div key={tab} className="swap flex min-h-0 flex-1 flex-col">
+            {tab !== 'ask' && tabs('mx-2 mt-2 shrink-0 lg:hidden')}
+            <div ref={setAskPanel} className={tab === 'ask' && ready ? 'swap flex min-h-0 flex-1 flex-col' : 'hidden'} />
+            <div key={tab} className={tab === 'ask' && ready ? 'hidden' : 'swap flex min-h-0 flex-1 flex-col'}>
               {!ready && !sheet.error && <Working title={t.start.reading} />}
               {ready && tab === 'takeoff' && (
                 <TakeoffPanel

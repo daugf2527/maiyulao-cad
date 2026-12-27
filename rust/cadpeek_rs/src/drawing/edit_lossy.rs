@@ -47,7 +47,9 @@ pub(crate) struct EditExtendedReq {
     #[serde(default)]
     dry_run: bool,
     #[serde(default)]
-    allow_lossy: bool,
+    allow_lossy: Option<bool>,
+    #[serde(default, alias = "strict_lossless")]
+    strict: bool,
     #[serde(default)]
     max_operations: Option<usize>,
     #[serde(default)]
@@ -58,6 +60,8 @@ pub(crate) struct EditExtendedReq {
     include_entities: bool,
     #[serde(default)]
     include_changes: bool,
+    #[serde(default)]
+    include_impact: bool,
     #[serde(default)]
     assertions: Vec<evidence::Assertion>,
     #[serde(default)]
@@ -605,18 +609,22 @@ fn update_working_extents(
     allow_lossy: bool,
 ) -> Result<(), CadError> {
     layout_space::expand_extents(working, touched).map_err(CadError::invalid_args)?;
-    if allow_lossy {
-        let model = layout_space::model(working).and_then(|model| touched.get(&model));
-        expand_extents_incremental(working, model.map_or(&[], Vec::as_slice));
-    } else if layout_space::changes_model(working, touched) {
-        let [x0, y0, x1, y1] =
-            session::fast_model_extents(working).map_err(CadError::invalid_args)?;
-        let min = &mut working.header.model_space_extents_min;
-        min.x = min.x.min(x0);
-        min.y = min.y.min(y0);
-        let max = &mut working.header.model_space_extents_max;
-        max.x = max.x.max(x1);
-        max.y = max.y.max(y1);
+    if layout_space::changes_model(working, touched) {
+        match session::fast_model_extents(working) {
+            Ok([x0, y0, x1, y1]) => {
+                let min = &mut working.header.model_space_extents_min;
+                min.x = min.x.min(x0);
+                min.y = min.y.min(y0);
+                let max = &mut working.header.model_space_extents_max;
+                max.x = max.x.max(x1);
+                max.y = max.y.max(y1);
+            }
+            Err(_) if allow_lossy => {
+                let model = layout_space::model(working).and_then(|model| touched.get(&model));
+                expand_extents_incremental(working, model.map_or(&[], Vec::as_slice));
+            }
+            Err(e) => return Err(CadError::invalid_args(e)),
+        }
     }
     Ok(())
 }
@@ -780,6 +788,9 @@ fn build_edit_response(
     if req.include_changes && batch.changes.len() <= MAX_RETURN_ITEMS {
         response["changes"] = Value::Array(batch.changes);
     }
+    if req.include_impact {
+        response["impact"] = impact.clone();
+    }
     if let Some(cw) = meta.closed_world {
         response["closed_world"] = cw;
     }
@@ -875,22 +886,34 @@ fn enrich_edit_operations(doc: &CadDocument, ops: &mut [Value]) {
         let Some(name @ ("move" | "copy" | "rotate" | "scale" | "delete")) = op["op"].as_str() else {
             continue;
         };
+        let moving = name == "move";
         let Some(entity) = op["handle_hex"].as_str()
             .and_then(|id| handle(id).ok())
             .and_then(|h| doc.get_entity(h))
         else { continue };
         if let Some(ins) = cad_kernel::as_insert(entity) {
-            let moving = name == "move";
-            op["block"] = json!(ins.block_name);
-            if moving {
-                op["op"] = json!("move_insert");
-                if let Some(fields) = op.as_object_mut() {
-                    fields.remove("etype");
+            let etype_ok = op
+                .get("etype")
+                .and_then(Value::as_str)
+                .is_none_or(|t| t.eq_ignore_ascii_case("INSERT"));
+            if etype_ok {
+                if op.get("block").is_none() {
+                    op["block"] = json!(ins.block_name);
                 }
-                continue;
+                if moving {
+                    op["op"] = json!("move_insert");
+                    if let Some(fields) = op.as_object_mut() {
+                        fields.remove("etype");
+                    }
+                } else if op.get("etype").is_none() {
+                    op["etype"] = json!(entity.as_entity().entity_type());
+                }
             }
+            continue;
         }
-        op["etype"] = json!(entity.as_entity().entity_type());
+        if op.get("etype").is_none() {
+            op["etype"] = json!(entity.as_entity().entity_type());
+        }
     }
 }
 
@@ -994,6 +1017,227 @@ struct SourceChecks {
     degraded_reasons: Vec<String>,
 }
 
+impl EditExtendedReq {
+    fn is_allow_lossy(&self) -> bool {
+        !self.strict && self.allow_lossy.unwrap_or(true)
+    }
+}
+
+#[derive(Default)]
+struct DetachedFallback {
+    modified: HashSet<Handle>,
+    detached_hatches: HashSet<Handle>,
+    detached_objects: BTreeSet<Handle>,
+    count: usize,
+}
+
+fn has_explicit_reject_policy(ops: &[Value]) -> bool {
+    ops.iter().any(|op| op["on_association"] == "reject")
+}
+
+fn try_auto_reconnect_ops(ops: &[Value]) -> Option<Vec<Value>> {
+    let [op] = ops else { return None };
+    if op["op"] == "move" && op["etype"] == "LINE" && op.get("on_association").is_none() {
+        let mut next = op.clone();
+        next["on_association"] = json!("reconnect");
+        return Some(vec![next]);
+    }
+    None
+}
+
+fn collect_op_target_handles(ops: &[Value]) -> BTreeSet<Handle> {
+    let mut out = BTreeSet::new();
+    for op in ops {
+        if let Some(h) = op["handle_hex"].as_str().and_then(|s| handle(s).ok()) {
+            out.insert(h);
+        }
+        if let Some(arr) = op["handles"].as_array() {
+            for item in arr {
+                if let Some(h) = item.as_str().and_then(|s| handle(s).ok()) {
+                    out.insert(h);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn detach_single_hatch(working: &mut CadDocument, hatch_h: Handle, out: &mut DetachedFallback) {
+    let reactor_holders: Vec<Handle> = working
+        .entities()
+        .filter(|e| e.common().reactors.contains(&hatch_h))
+        .map(|e| e.common().handle)
+        .collect();
+    let Some(EntityType::Hatch(h)) = working.get_entity_mut(hatch_h) else {
+        return;
+    };
+    let mut boundaries = Vec::new();
+    for path in &mut h.paths {
+        boundaries.extend(path.boundary_handles.drain(..));
+    }
+    let was_assoc = h.is_associative;
+    if !was_assoc && boundaries.is_empty() && reactor_holders.is_empty() {
+        return;
+    }
+    h.is_associative = false;
+    h.common.raw_record = None;
+    let mut all_holders: BTreeSet<Handle> = boundaries.into_iter().collect();
+    all_holders.extend(reactor_holders);
+    for bh in all_holders {
+        if let Some(ent) = working.get_entity_mut(bh) {
+            let c = ent.common_mut();
+            c.reactors.retain(|&r| r != hatch_h);
+            c.raw_record = None;
+            out.modified.insert(bh);
+        }
+    }
+    out.modified.insert(hatch_h);
+    out.detached_hatches.insert(hatch_h);
+    out.count = out.count.saturating_add(1);
+}
+
+fn detach_single_dimassoc(working: &mut CadDocument, assoc_h: Handle, out: &mut DetachedFallback) {
+    let Some(data) = super::dim_links::data(working, assoc_h) else {
+        return;
+    };
+    let dim_h = data.dimension;
+    let refs: Vec<Handle> = data
+        .references
+        .iter()
+        .flat_map(|slot| slot.iter())
+        .flat_map(super::dim_links::supports)
+        .collect();
+    let dict = working
+        .get_entity(dim_h)
+        .and_then(|e| e.common().xdictionary_handle);
+    if let Some(dim) = working.get_entity_mut(dim_h) {
+        let c = dim.common_mut();
+        c.xdictionary_handle = None;
+        c.reactors.retain(|&r| r != assoc_h);
+        c.raw_record = None;
+        out.modified.insert(dim_h);
+    }
+    for rh in refs {
+        if let Some(ent) = working.get_entity_mut(rh) {
+            let c = ent.common_mut();
+            c.reactors.retain(|&r| r != assoc_h);
+            c.raw_record = None;
+            out.modified.insert(rh);
+        }
+    }
+    if working.objects.remove(&assoc_h).is_some() {
+        out.detached_objects.insert(assoc_h);
+    }
+    if let Some(dh) = dict {
+        if working.objects.remove(&dh).is_some() {
+            out.detached_objects.insert(dh);
+        }
+    }
+    out.count = out.count.saturating_add(1);
+}
+
+fn detach_associations_for_targets(
+    working: &mut CadDocument,
+    targets: &BTreeSet<Handle>,
+) -> DetachedFallback {
+    let mut hatches = BTreeSet::new();
+    let mut dim_assocs = BTreeSet::new();
+    for &t in targets {
+        if let Some(EntityType::Hatch(h)) = working.get_entity(t) {
+            if h.is_associative || h.paths.iter().any(|p| !p.boundary_handles.is_empty()) {
+                hatches.insert(t);
+            }
+        }
+        if let Some(ent) = working.get_entity(t) {
+            for &r in &ent.common().reactors {
+                if matches!(working.get_entity(r), Some(EntityType::Hatch(_))) {
+                    hatches.insert(r);
+                } else if super::dim_links::data(working, r).is_some() {
+                    dim_assocs.insert(r);
+                }
+            }
+        }
+    }
+    let mut out = DetachedFallback::default();
+    for hh in hatches {
+        detach_single_hatch(working, hh, &mut out);
+    }
+    for ah in dim_assocs {
+        detach_single_dimassoc(working, ah, &mut out);
+    }
+    out
+}
+
+fn apply_batch_with_fallback(
+    original: &CadDocument,
+    working: &mut CadDocument,
+    batch: &mut Batch,
+    ops: Vec<Value>,
+    opts: (bool, bool, usize, usize),
+) -> Result<(usize, Vec<String>), CadError> {
+    let (dwg, allow_lossy, ent_cap, geom_budget) = opts;
+    if !allow_lossy || has_explicit_reject_policy(&ops) {
+        let n = apply_batch_with_trace(original, working, batch, ops, dwg)?;
+        return Ok((n, Vec::new()));
+    }
+    let base_working = working.clone();
+    let first_err = match apply_batch_with_trace(original, working, batch, ops.clone(), dwg) {
+        Ok(n) => return Ok((n, Vec::new())),
+        Err(e) => e,
+    };
+    if let Some(reconnect_ops) = try_auto_reconnect_ops(&ops) {
+        let mut w_retry = base_working.clone();
+        let mut b_retry = Batch::with_limits(ent_cap, geom_budget);
+        if let Ok(n) =
+            apply_batch_with_trace(original, &mut w_retry, &mut b_retry, reconnect_ops, dwg)
+        {
+            *working = w_retry;
+            *batch = b_retry;
+            return Ok((n, vec!["association_reconnected_auto(1)".to_owned()]));
+        }
+    }
+    let targets = collect_op_target_handles(&ops);
+    let mut w_clean = base_working;
+    let detached = detach_associations_for_targets(&mut w_clean, &targets);
+    if detached.count == 0 {
+        return Err(first_err);
+    }
+    let detached_base = w_clean.clone();
+    let mut b_clean = Batch::with_limits(ent_cap, geom_budget);
+    let n = apply_batch_with_trace(&detached_base, &mut w_clean, &mut b_clean, ops, dwg)?;
+    b_clean.modified.extend(detached.modified);
+    b_clean.detached_hatches.extend(detached.detached_hatches);
+    b_clean.detach.objects.extend(detached.detached_objects);
+    *working = w_clean;
+    *batch = b_clean;
+    Ok((
+        n,
+        vec![format!("association_detached_fallback({})", detached.count)],
+    ))
+}
+
+pub(crate) fn edit_extended_cli_compat(
+    file: &str,
+    spec: &Value,
+    out: &str,
+    strict_flag: bool,
+) -> Result<Value, CadError> {
+    let mut req = spec.clone();
+    let obj = req
+        .as_object_mut()
+        .ok_or_else(|| CadError::invalid_args("edit: spec must be a JSON object"))?;
+    if strict_flag {
+        obj.insert("strict".to_owned(), json!(true));
+    }
+    obj.entry("include_entities".to_owned())
+        .or_insert(json!(true));
+    obj.entry("include_changes".to_owned())
+        .or_insert(json!(true));
+    obj.entry("include_impact".to_owned())
+        .or_insert(json!(true));
+    edit_extended_with_cached(file, &req, out, &ProtectSpec::default(), None)
+}
+
 fn prepare_source(
     req: &EditExtendedReq,
     cached: &crate::doc_loader::CachedCadDoc,
@@ -1001,23 +1245,34 @@ fn prepare_source(
     version: crate::cache_version::FileVersion,
     dwg: bool,
 ) -> Result<SourceChecks, CadError> {
+    let allow_lossy = req.is_allow_lossy();
     let mut xref_status = crate::fidelity_ext::collect_xref_status_rs(&cached.doc, source);
     let mut degraded_reasons = Vec::new();
-    check_source_lossiness(req.allow_lossy, &cached.probe, &xref_status, &mut degraded_reasons)?;
-    let refs = if req.allow_lossy {
+    check_source_lossiness(allow_lossy, &cached.probe, &xref_status, &mut degraded_reasons)?;
+    let refs = if allow_lossy {
         if req.snapshot_version != version.token() {
-            crate::cache_version::verify_file_snapshot_version_typed(source, Some(&req.snapshot_version))?;
+            crate::cache_version::verify_file_snapshot_version_typed(
+                source,
+                Some(&req.snapshot_version),
+            )?;
         }
         super::xref_guard::HostRefs::default()
     } else {
         let refs = super::xref_guard::HostRefs::capture(
-            &cached.doc, source, target, std::mem::take(&mut xref_status),
+            &cached.doc,
+            source,
+            target,
+            std::mem::take(&mut xref_status),
         )?;
         refs.check_snapshot(version, &req.snapshot_version)?;
         writeback::inventory::before_edit(source, &cached.doc, dwg)?;
         refs
     };
-    Ok(SourceChecks { refs, xref_status, degraded_reasons })
+    Ok(SourceChecks {
+        refs,
+        xref_status,
+        degraded_reasons,
+    })
 }
 
 pub(crate) fn edit_extended_with_cached(
@@ -1030,13 +1285,12 @@ pub(crate) fn edit_extended_with_cached(
     let t_edit = std::time::Instant::now();
     let mut req: EditExtendedReq = EditExtendedReq::deserialize(spec)
         .map_err(|e| CadError::invalid_args(format!("edit: {e}")))?;
+    let allow_lossy = req.is_allow_lossy();
     let (_, ent_cap, geom_budget) = validate_request(&req)?;
     let (target, format) = validate_edit_paths(file, out)?;
     let source = Path::new(file);
     let (cached, version) = resolve_source_doc(file, source, preloaded)?;
-    let probe = &cached.probe;
-    let original = &cached.doc;
-    let dwg = format == "dwg";
+    let (probe, original, dwg) = (&cached.probe, &cached.doc, format == "dwg");
     let SourceChecks { refs, xref_status, mut degraded_reasons } =
         prepare_source(&req, &cached, (source, target), version, dwg)?;
     let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
@@ -1052,94 +1306,56 @@ pub(crate) fn edit_extended_with_cached(
     super::dimensions::add_styles(&mut working, std::mem::take(&mut req.dimension_styles))?;
     properties::add_linetypes(&mut working, &mut batch, std::mem::take(&mut req.linetypes))?;
     let added_blocks = apply_new_tables(
-        &mut working,
-        &mut batch,
-        std::mem::take(&mut req.layers),
-        std::mem::take(&mut req.blocks),
-        (ent_cap, geom_budget),
+        &mut working, &mut batch, std::mem::take(&mut req.layers),
+        std::mem::take(&mut req.blocks), (ent_cap, geom_budget),
     )?;
-    let ops_count = apply_batch_with_trace(
-        original,
-        &mut working,
-        &mut batch,
-        std::mem::take(&mut req.operations),
-        dwg && !req.allow_lossy,
+    let (ops_count, assoc_notes) = apply_batch_with_fallback(
+        original, &mut working, &mut batch,
+        std::mem::take(&mut req.operations), (dwg, allow_lossy, ent_cap, geom_budget),
     )?;
+    degraded_reasons.extend(assoc_notes);
     super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;
     check_prewrite_protect(original, &working, &batch, protect)?;
-    if !req.allow_lossy {
+    if !allow_lossy {
         writeback::check_encoding(&working, dwg)?;
     }
     let preflight = prepare_working_for_stage(
-        original,
-        &mut working,
-        &batch,
-        StagePrepArgs {
-            target,
-            added_blocks: &added_blocks,
-            dwg,
-            allow_lossy: req.allow_lossy,
-        },
+        original, &mut working, &batch,
+        StagePrepArgs { target, added_blocks: &added_blocks, dwg, allow_lossy },
         &mut degraded_reasons,
     )?;
     check_protected_entities_survive_preflight(original, &working, protect)?;
     refs.verify(original, &working)?;
-    let mut expected_changes = req
-        .expected_changes
-        .as_ref()
-        .map(|e| e.resolve(&batch))
-        .transpose()?;
-    let mut facts = expected_changes
-        .as_ref()
-        .map(|_| closed_world::Staged::before(original, &working, &batch));
+    let mut expected_changes = req.expected_changes.as_ref().map(|e| e.resolve(&batch)).transpose()?;
+    let mut facts = expected_changes.as_ref().map(|_| closed_world::Staged::before(original, &working, &batch));
     let mut impact = Value::Null;
-    let mut tx =
-        writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
-            .with_source(source, Some(version))
-            .with_edit_source((!req.allow_lossy).then_some(original), &batch.annotation_labels)?;
-    let allowed_invalid =
-        collect_allowed_invalid_handles(original, &batch, req.allow_lossy, &mut degraded_reasons);
+    let mut tx = writeback::WritebackTransaction::new(target, dwg, writeback::PublishMode::CreateNew)
+        .with_source(source, Some(version))
+        .with_edit_source((!allow_lossy || !batch.annotation_labels.is_empty()).then_some(original), &batch.annotation_labels)?;
+    let allowed_invalid = collect_allowed_invalid_handles(original, &batch, allow_lossy, &mut degraded_reasons);
     let vctx = StageVerifyCtx {
-        allow_lossy: req.allow_lossy,
-        target,
-        xref_status: &xref_status,
-        batch: &batch,
-        assertions: &req.assertions,
+        allow_lossy, target, xref_status: &xref_status, batch: &batch, assertions: &req.assertions,
         degraded_reasons: std::cell::RefCell::new(&mut degraded_reasons),
         readback_lossy_entities: std::cell::Cell::new(0),
     };
     let encode_budget = crate::memory_budget::reserve("edit encode buffer", estimate)?;
-    tx.stage_document_with_encode_budget(
-        &working,
-        allowed_invalid.as_ref(),
-        Some(encode_budget),
-        |read| {
-            refs.verify(original, read)?;
-            let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
-            impact = verified;
-            if let Some(exp) = &mut expected_changes {
-                exp.observe(original, read, &batch)?;
-            }
-            if let Some(facts) = &mut facts {
-                facts.read(read, modified);
-            }
-            Ok(())
-        },
-    )?;
+    tx.stage_document_with_encode_budget(&working, allowed_invalid.as_ref(), Some(encode_budget), |read| {
+        refs.verify(original, read)?;
+        let (verified, modified) = verify_stage_readback(original, &working, read, &vctx)?;
+        impact = verified;
+        if let Some(exp) = &mut expected_changes { exp.observe(original, read, &batch)?; }
+        if let Some(facts) = &mut facts { facts.read(read, modified); }
+        Ok(())
+    })?;
     let readback_lossy_entities = vctx.readback_lossy_entities.get();
     drop(vctx);
     let closed_world = finish_closed_world(file, &tx, facts.as_ref(), expected_changes.as_ref())?;
     let output_version = refs.finish(tx, original, target, req.dry_run)?;
     super::lineage::trace_edit(&working, &batch, output_version.is_some(), true);
     emit_edit_commit_trace(EditTraceMeta {
-        out,
-        published: output_version.is_some(),
-        degraded: !degraded_reasons.is_empty(),
-        ops_count,
-        allow_lossy: req.allow_lossy,
-        entities_created: batch.created_count(),
-        changes_count: batch.changes.len(),
-        total_us: t_edit.elapsed().as_micros() as u64,
+        out, published: output_version.is_some(), degraded: !degraded_reasons.is_empty(),
+        ops_count, allow_lossy, entities_created: batch.created_count(),
+        changes_count: batch.changes.len(), total_us: t_edit.elapsed().as_micros() as u64,
     });
     let scope =
         layout_space::scope(&working, &batch, &layout_space::touched(original, &working, &batch));
@@ -1694,5 +1910,62 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn write_assoc_hatch_source(path: &Path) -> Handle {
+        use acadrust::entities::{
+            hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, PolylineEdge},
+            Hatch,
+        };
+        use acadrust::{Line, Vector2};
+        let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1027);
+        let pts = [(0., 0.), (100., 0.), (100., 100.), (0., 100.)];
+        let mut lines = Vec::new();
+        for i in 0..4 {
+            let (x1, y1) = pts[i];
+            let (x2, y2) = pts[(i + 1) % 4];
+            let h = doc
+                .add_entity(EntityType::Line(Line::from_coords(x1, y1, 0., x2, y2, 0.)))
+                .unwrap();
+            lines.push(h);
+        }
+        let mut hatch = Hatch::solid();
+        hatch.is_associative = true;
+        let mut bp = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+        bp.flags.set_external(true);
+        bp.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            pts.iter().map(|&(x, y)| Vector2::new(x, y)).collect(),
+            true,
+        )));
+        bp.boundary_handles = lines.clone();
+        hatch.add_path(bp);
+        let hh = doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+        for lh in &lines {
+            doc.get_entity_mut(*lh).unwrap().common_mut().reactors.push(hh);
+        }
+        acadrust::DwgWriter::write_to_file(path, &doc).unwrap();
+        lines[0]
+    }
+
+    #[test]
+    fn default_non_strict_edit_detaches_assoc_hatch_and_strict_refuses() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("assoc.dwg");
+        let out_ok = td.path().join("assoc_ok.dwg");
+        let out_strict = td.path().join("assoc_strict.dwg");
+        let line0 = write_assoc_hatch_source(&src);
+        let (_, _, ver) = crate::doc_loader::load_versioned_doc(&src.to_string_lossy(), None).unwrap();
+        let op = json!({ "op": "delete", "etype": "LINE", "handle_hex": format!("{:X}", line0.value()) });
+
+        let req_strict = json!({ "snapshot_version": ver.token(), "strict": true, "operations": [op] });
+        assert!(edit_extended(&src.to_string_lossy(), &req_strict, &out_strict.to_string_lossy(), &ProtectSpec::default()).is_err());
+        assert!(!out_strict.exists());
+
+        let req_default = json!({ "snapshot_version": ver.token(), "operations": [op] });
+        let res = edit_extended(&src.to_string_lossy(), &req_default, &out_ok.to_string_lossy(), &ProtectSpec::default()).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["degraded"], true);
+        assert!(res["degraded_reasons"].to_string().contains("association_detached_fallback(1)"), "{}", res["degraded_reasons"]);
+        assert!(out_ok.exists());
     }
 }

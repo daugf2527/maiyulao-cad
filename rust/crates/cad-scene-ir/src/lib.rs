@@ -2,7 +2,7 @@
 //! and planar topology engine for `maiyulao-cad`.
 //!
 //! Strictly unidirectional: depends only on L0 (`cad-kernel`, `cad-plugin-api`, `cad-shx`) and
-//! L1 (`cad-enablers`, `cad-runtime`). Carries zero `acadrust/render`, `acadrust/export`,
+//! L1 (`cad-runtime`). Carries zero `cad-enablers`, `acadrust/render`, `acadrust/export`,
 //! `tiny-skia`, `image`, `domains`, `render`, or `mcp_stdio` dependencies.
 
 use std::sync::OnceLock;
@@ -76,4 +76,83 @@ pub fn ensure_domain_hooks_bootstrapped() {
     if let Some(f) = DOMAIN_HOOKS_BOOTSTRAP.get() {
         f();
     }
+}
+
+/// Pure-data annotative visibility and placement-override result supplied via host hooks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneAnnotativeEval {
+    pub is_annotative: bool,
+    pub visible: bool,
+    pub override_location: Option<[f64; 3]>,
+    pub override_rotation: Option<f64>,
+    pub override_scale_factor: Option<[f64; 3]>,
+}
+
+impl Default for SceneAnnotativeEval {
+    fn default() -> Self {
+        Self {
+            is_annotative: false,
+            visible: true,
+            override_location: None,
+            override_rotation: None,
+            override_scale_factor: None,
+        }
+    }
+}
+
+/// Host-registered L1 enabler hooks keeping `cad-scene-ir` free of `cad-enablers` coupling.
+#[derive(Clone, Copy)]
+pub struct SceneEnablerHooks {
+    pub active_annotation_scale_name: fn(&acadrust::CadDocument) -> String,
+    pub evaluate_field_handle:
+        fn(&acadrust::CadDocument, acadrust::types::Handle, acadrust::types::Handle) -> Option<String>,
+    pub evaluate_annotative:
+        fn(&acadrust::CadDocument, &acadrust::entities::EntityCommon, &str) -> SceneAnnotativeEval,
+    pub merge_legacy_multiline_attribs:
+        fn(&[acadrust::entities::AttributeEntity], &acadrust::CadDocument) -> Vec<(String, String)>,
+}
+
+static SCENE_ENABLER_HOOKS: OnceLock<SceneEnablerHooks> = OnceLock::new();
+
+/// Register host enabler hooks once during process bootstrap.
+pub fn register_scene_enabler_hooks(hooks: SceneEnablerHooks) {
+    let _ = SCENE_ENABLER_HOOKS.set(hooks);
+}
+
+fn scene_enabler_hooks() -> Option<&'static SceneEnablerHooks> {
+    ensure_domain_hooks_bootstrapped();
+    SCENE_ENABLER_HOOKS.get()
+}
+
+pub(crate) fn host_active_annotation_scale_name(doc: &acadrust::CadDocument) -> String {
+    scene_enabler_hooks()
+        .map(|h| (h.active_annotation_scale_name)(doc))
+        .unwrap_or_else(|| "1:1".to_string())
+}
+
+pub(crate) fn host_evaluate_field_handle(
+    doc: &acadrust::CadDocument,
+    field_handle: acadrust::types::Handle,
+    owner_handle: acadrust::types::Handle,
+) -> Option<String> {
+    scene_enabler_hooks().and_then(|h| (h.evaluate_field_handle)(doc, field_handle, owner_handle))
+}
+
+pub(crate) fn host_evaluate_annotative(
+    doc: &acadrust::CadDocument,
+    common: &acadrust::entities::EntityCommon,
+    active_scale_name: &str,
+) -> SceneAnnotativeEval {
+    scene_enabler_hooks()
+        .map(|h| (h.evaluate_annotative)(doc, common, active_scale_name))
+        .unwrap_or_default()
+}
+
+pub(crate) fn host_merge_legacy_multiline_attribs(
+    attribs: &[acadrust::entities::AttributeEntity],
+    doc: &acadrust::CadDocument,
+) -> Vec<(String, String)> {
+    scene_enabler_hooks()
+        .map(|h| (h.merge_legacy_multiline_attribs)(attribs, doc))
+        .unwrap_or_default()
 }

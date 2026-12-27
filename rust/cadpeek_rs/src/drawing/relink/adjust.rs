@@ -354,5 +354,49 @@ fn changed_support(
             *field = angle;
             Ok(EntityType::Arc(arc))
         }
+        hatch_loop::SupportChange::SplineControlDelta { start_delta, end_delta } => {
+            super::clean_support(doc, h)?;
+            if old
+                .common()
+                .reactors
+                .iter()
+                .any(|&id| !matches!(doc.get_entity(id), Some(EntityType::Hatch(_))))
+            {
+                return Err("cannot change a constrained SPLINE".into());
+            }
+            let EntityType::Spline(mut sp) = old.clone() else {
+                return Err("expected SPLINE neighbour".into());
+            };
+            let n = sp.control_points.len();
+            if let Some([dx, dy]) = start_delta {
+                if let Some(p0) = sp.control_points.first_mut() {
+                    p0.x += dx;
+                    p0.y += dy;
+                }
+                if n >= 4 {
+                    sp.control_points[1].x += dx;
+                    sp.control_points[1].y += dy;
+                }
+                if let Some(fp) = sp.fit_points.first_mut() {
+                    fp.x += dx;
+                    fp.y += dy;
+                }
+            }
+            if let Some([dx, dy]) = end_delta {
+                if let Some(pl) = sp.control_points.last_mut() {
+                    pl.x += dx;
+                    pl.y += dy;
+                }
+                if n >= 4 {
+                    sp.control_points[n - 2].x += dx;
+                    sp.control_points[n - 2].y += dy;
+                }
+                if let Some(fp) = sp.fit_points.last_mut() {
+                    fp.x += dx;
+                    fp.y += dy;
+                }
+            }
+            Ok(EntityType::Spline(sp))
+        }
     }
 }

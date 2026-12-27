@@ -113,23 +113,27 @@ def _submit_edit(
     spec: dict,
     out: Path,
     reject: str | None = None,
+    *,
+    strict: bool = False,
 ) -> dict | None:
     _ensure_route_ready(route)
+    payload = dict(spec, strict=True) if strict else spec
     if route == "python":
         if reject:
             with pytest.raises((ValueError, RuntimeError), match=reject):
-                cadpeek.edit_drawing(src, spec, out)
+                cadpeek.edit_drawing(src, payload, out)
             return None
-        return cadpeek.edit_drawing(src, spec, out)
+        return cadpeek.edit_drawing(src, payload, out)
     if route == "mcp":
         res = _mcp_call(
             "cad_annotate",
             expect_error=bool(reject),
             file=str(src),
-            edit=spec,
+            edit=payload,
             out=str(out),
         )
     else:
+        extra_args = ("--strict-lossless",) if strict else ()
         res = _cli_json(
             "annotate",
             src,
@@ -137,6 +141,7 @@ def _submit_edit(
             "-",
             "-o",
             out,
+            *extra_args,
             "--json",
             stdin=json.dumps(spec),
             expect_error=bool(reject),
@@ -347,7 +352,7 @@ def test_multi_boundary_associative_hatch_cotransform_and_partial_refusal(
     snap = deps0["snapshot_version"]
 
     bad_out = tmp_path / f"refused.{ext}"
-    # Negative 1: moving only 1 of 5 boundary entities
+    # Negative 1: moving only 1 of 5 boundary entities (refused in strict mode)
     _submit_edit(
         route,
         src,
@@ -357,8 +362,23 @@ def test_multi_boundary_associative_hatch_cotransform_and_partial_refusal(
         },
         bad_out,
         reject="associative HATCH",
+        strict=True,
     )
-    # Negative 2: moving 4 outer lines but omitting the inner CIRCLE island
+    # Default non-strict mode auto-detaches the associative HATCH and succeeds
+    detached_out = tmp_path / f"detached_fallback.{ext}"
+    detached_res = _submit_edit(
+        route,
+        src,
+        {
+            "snapshot_version": snap,
+            "operations": [{"op": "move", "handle_hex": line_hs[0], "etype": "LINE", "delta": [50, 30]}],
+        },
+        detached_out,
+    )
+    assert detached_res is not None and detached_res["ok"] and detached_res["degraded"]
+    assert any("association_detached_fallback" in r for r in detached_res["degraded_reasons"])
+    detached_out.unlink()
+    # Negative 2: moving 4 outer lines but omitting the inner CIRCLE island (refused in strict mode)
     _submit_edit(
         route,
         src,
@@ -371,8 +391,9 @@ def test_multi_boundary_associative_hatch_cotransform_and_partial_refusal(
         },
         bad_out,
         reject=hole_h,
+        strict=True,
     )
-    # Negative 3: mismatched delta on the inner CIRCLE island
+    # Negative 3: mismatched delta on the inner CIRCLE island (refused in strict mode)
     _submit_edit(
         route,
         src,
@@ -388,8 +409,9 @@ def test_multi_boundary_associative_hatch_cotransform_and_partial_refusal(
         },
         bad_out,
         reject="does not match sibling",
+        strict=True,
     )
-    # Negative 4: endpoint `set` / `delete` / `copy` on an associative boundary line
+    # Negative 4: endpoint `set` / `delete` / `copy` on an associative boundary line (refused in strict mode)
     for bad_op in (
         {"op": "set", "handle_hex": line_hs[0], "to": [210, 0]},
         {"op": "delete", "handle_hex": line_hs[0], "etype": "LINE"},
@@ -402,6 +424,7 @@ def test_multi_boundary_associative_hatch_cotransform_and_partial_refusal(
             {"snapshot_version": snap, "operations": [bad_op]},
             bad_out,
             reject="(protected reactor|associative HATCH)",
+            strict=True,
         )
     assert set(tmp_path.iterdir()) == {src}
     assert _digest(src) == orig_hash
@@ -492,7 +515,7 @@ def test_public_dwg_associative_hatch_and_guard_regressions(tmp_path: Path, rout
     assert pub1 is not None and pub1["published"] and pub1["associations_updated"]
     assert pub1["impact"]["modified"] == ["4DCEB", "4DCEC"]
 
-    # Partial move of 4DCF6 without 4DD00 must fail; co-moving 4DCF6 + 4DD00 must succeed
+    # Partial move of 4DCF6 without 4DD00 must fail in strict mode; co-moving 4DCF6 + 4DD00 must succeed
     _submit_edit(
         route,
         uae,
@@ -502,6 +525,7 @@ def test_public_dwg_associative_hatch_and_guard_regressions(tmp_path: Path, rout
         },
         tmp_path / "uae_partial_bad.dwg",
         reject="4DD00",
+        strict=True,
     )
     uae_out2 = tmp_path / "uae_multi.dwg"
     pub2 = _submit_edit(
@@ -538,6 +562,7 @@ def test_public_dwg_associative_hatch_and_guard_regressions(tmp_path: Path, rout
         },
         tmp_path / "ac18_asym_bad.dwg",
         reject=r"protected reactor .* \(HATCH\) on 372",
+        strict=True,
     )
     _submit_edit(
         route,
@@ -551,7 +576,21 @@ def test_public_dwg_associative_hatch_and_guard_regressions(tmp_path: Path, rout
         },
         tmp_path / "ac18_asym_pair_bad.dwg",
         reject="protected reactor",
+        strict=True,
     )
+    # Default non-strict mode detaches the asymmetric HATCH reactor cleanly and publishes
+    ac18_ok = _submit_edit(
+        route,
+        ac18,
+        {
+            "snapshot_version": d_asym["snapshot_version"],
+            "operations": [
+                {"op": "move", "handle_hex": "372", "etype": "LWPOLYLINE", "delta": [1.0, 0.0]},
+            ],
+        },
+        tmp_path / "ac18_detached_ok.dwg",
+    )
+    assert ac18_ok is not None and ac18_ok["published"] and ac18_ok["degraded"] is True
     assert _digest(ac18) == ac18_sha
 
     # 3. Public fixture `mechanical_example-imperial.dwg`: 2D constraint group 362 -> 49C -> 42B stays refused

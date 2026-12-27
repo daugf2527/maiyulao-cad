@@ -672,7 +672,7 @@ pub struct BlockInstancesResult<Row = BlockInstanceRow> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<crate::block_defs::BlockDefinitionOut>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dynamic_blocks: Option<Vec<cad_enablers::DynamicBlockInstanceInfo>>,
+    pub dynamic_blocks: Option<Vec<cad_plugin_api::DynamicBlockInstanceInfo>>,
 }
 
 /// Native PaperSpace geometry metrics (sheet border, title block, paper annotations — NEVER mixed with viewports).

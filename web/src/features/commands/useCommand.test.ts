@@ -4,7 +4,7 @@ import { JSDOM } from 'jsdom'
 import { act, createElement, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type { DimStyle, Entity } from '../../../shared/types.ts'
-import type { Edit } from '../../lib/types.ts'
+import type { Edit, PickStatus } from '../../lib/types.ts'
 import { NEEDS_SELECTION } from './changes/scripts.ts'
 import { useCommand } from './useCommand.ts'
 
@@ -15,12 +15,14 @@ let command: ReturnType<typeof useCommand>
 let selection: Entity[]
 let select: (entities: Entity[]) => void
 let edits: Edit[]
+let editable: boolean
+let picks: PickStatus
 
 type Seen = { command: typeof command; selection: Entity[]; select: typeof select }
 function Page({ onRender }: { onRender: (seen: Seen) => void }) {
   const [chosen, setChosen] = useState<Entity[]>([])
   const running = useCommand({
-    selection: chosen, finder: null, canEdit: () => true, textHeight: 1, patternUnit: 1, dimStyle: { name: 'A', height: 1 } as DimStyle,
+    selection: chosen, picks, finder: null, canEdit: () => editable, textHeight: 1, patternUnit: 1, dimStyle: { name: 'A', height: 1 } as DimStyle,
     onEdit: (edit) => {
       edits.push(edit)
       if (edit.action.op !== 'copy') setChosen([])
@@ -37,6 +39,8 @@ beforeEach(() => {
   page = new JSDOM('<div id="root"></div>')
   Object.assign(globalThis, { window: page.window, document: page.window.document, IS_REACT_ACT_ENVIRONMENT: true })
   edits = []
+  editable = true
+  picks = 'ready'
   root = createRoot(page.window.document.querySelector('#root')!)
   act(() => root.render(createElement(Page, { onRender: (seen) => ({ command, selection, select } = seen) })))
 })
@@ -189,4 +193,82 @@ test('a leader knows when earlier lines are not in the drawing yet', () => {
   assert.equal(command.writing?.earlier, false)
   act(() => command.writing!.onLine('one'))
   assert.equal(command.writing?.earlier, true)
+})
+
+test('DRAWORDER accepts a preselection or a new selection and only offers supported options', () => {
+  act(() => select([LINE]))
+  act(() => command.start('drawOrder'))
+  assert.deepEqual(command.options, ['under', 'front', 'back'])
+  assert.equal(command.word('A'), false)
+  act(() => { assert.equal(command.word('F'), true) })
+  act(() => command.start('drawOrder'))
+  assert.equal(command.prompt, 'objects')
+  act(() => select([LINE]))
+  act(() => command.enter())
+  act(() => { assert.equal(command.word('back'), true) })
+  assert.deepEqual(edits.map((e) => e.action), [{ op: 'draw_order', to: 'front' }, { op: 'draw_order', to: 'back' }])
+})
+
+test('Under takes a second selection, never moves its references and cancels cleanly', () => {
+  const subjects = [LINE, { ...LINE, handle_hex: 'B2' }]
+  const references = [{ ...LINE, handle_hex: 'D4' }, { ...LINE, handle_hex: 'E5' }]
+  for (const cancel of [true, false]) {
+    act(() => select(subjects))
+    act(() => command.start('drawOrder'))
+    act(() => { assert.ok(command.word('U')) })
+    assert.equal(command.mode, 'select')
+    assert.equal(command.prompt, 'references')
+    assert.deepEqual(selection, [])
+    act(() => select(references))
+    assert.ok(command.canFinish)
+    act(() => cancel ? command.stop() : command.enter())
+    assert.deepEqual(selection, [])
+    assert.equal(command.tool, 'select')
+    assert.equal(edits.length, cancel ? 0 : 1)
+  }
+  assert.deepEqual(edits[0], { action: { op: 'draw_order', below: ['D4', 'E5'] }, targets: subjects })
+})
+
+test('Under ignores a self-reference and lets the person try again', () => {
+  act(() => select([LINE]))
+  act(() => command.start('drawOrder'))
+  act(() => { command.word('under') })
+  act(() => select([LINE]))
+  act(() => command.enter())
+  assert.equal(command.prompt, 'references')
+  assert.equal(edits.length, 0)
+  act(() => select([LINE, { ...LINE, handle_hex: 'B2' }]))
+  act(() => command.enter())
+  assert.deepEqual(edits[0]?.action, { op: 'draw_order', below: ['B2'] })
+})
+
+test('a reference on the read-only comparison cannot reorder the current drawing', () => {
+  act(() => select([LINE]))
+  act(() => command.start('drawOrder'))
+  act(() => { command.word('under') })
+  editable = false
+  act(() => select([{ ...LINE, handle_hex: 'B2' }]))
+  act(() => command.enter())
+  assert.deepEqual(edits, [])
+  assert.equal(command.tool, 'select')
+})
+
+test('Under waits for a delayed reference and Escape cancels a pending confirmation', () => {
+  const first = { ...LINE, handle_hex: 'B2' }
+  const last = { ...LINE, handle_hex: 'C3' }
+  for (const outcome of ['cancel', 'failed', 'ready']) {
+    act(() => select([LINE]))
+    act(() => command.start('drawOrder'))
+    act(() => { command.word('U') })
+    picks = 'pending'
+    act(() => select([first]))
+    act(() => command.enter())
+    assert.equal(edits.length, 0)
+    if (outcome === 'cancel') act(() => command.stop())
+    picks = outcome === 'failed' ? 'failed' : 'ready'
+    act(() => select(outcome === 'failed' ? [first] : [first, last]))
+    assert.equal(edits.length, outcome === 'ready' ? 1 : 0)
+    if (outcome === 'failed') act(() => command.stop())
+  }
+  assert.deepEqual(edits[0]?.action, { op: 'draw_order', below: ['B2', 'C3'] })
 })

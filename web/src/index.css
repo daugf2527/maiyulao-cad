@@ -376,6 +376,209 @@
     background: radial-gradient(closest-side, var(--accent), transparent);
   }
 
+  /* The bar of the chat (src/features/ask/). */
+  /* The corners of the buttons run beside those of the bar: its radius (rounded-xl) less the gap between them (p-1). */
+  .prompt-tools > button {
+    border-radius: calc(var(--radius-xl) - var(--spacing));
+  }
+  .prompt-pick {
+    flex-shrink: 1;
+    min-width: 0;
+    gap: 4px;
+    padding-inline: 8px;
+    color: var(--body);
+  }
+  .turns > svg {
+    transition: rotate 200ms var(--ease-fluid);
+  }
+  .turns[aria-expanded='true'] > .lucide-plus {
+    rotate: 45deg;
+  }
+  .turns[aria-expanded='true'] > .lucide-chevron-down {
+    rotate: 180deg;
+  }
+  /* Both icons are in the same place. The one that is off is small and turned away. */
+  .turning {
+    display: inline-grid;
+  }
+  .turning > svg {
+    grid-area: 1 / 1;
+    transition: scale 260ms var(--ease-fluid), rotate 260ms var(--ease-fluid), opacity 160ms ease-out;
+  }
+  .turning > [data-off] {
+    scale: 0.3;
+    rotate: 90deg;
+    opacity: 0;
+  }
+
+  /* `--menu` is its width and `--x` where it wants to begin. It never leaves the bar, which may be narrow. */
+  .prompt-menu {
+    position: absolute;
+    z-index: 30;
+    left: clamp(0px, var(--x), max(0px, 100% - var(--menu)));
+    width: min(var(--menu), 100%);
+    max-height: min(50dvh, 17rem);
+    transform-origin: bottom left;
+  }
+  .pick-light {
+    position: absolute;
+    inset-inline: 0;
+    top: 0;
+    height: var(--row);
+    border-radius: 6px;
+    background: var(--press);
+    transition: translate 200ms var(--ease-fluid);
+  }
+
+  .effort {
+    --thumb: 8px;
+    /* From the end of the track to the middle of the handle there. */
+    --reach: calc(3px + var(--thumb) / 2);
+    position: relative;
+    height: var(--control);
+    border-radius: 6px;
+    background: var(--press);
+  }
+  .effort:has(:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .effort-fill {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: color-mix(in srgb, var(--ink) 20%, transparent);
+    clip-path: inset(0 calc((1 - var(--at)) * (100% - 2 * var(--reach))) 0 0 round 6px);
+    transition: clip-path 200ms var(--ease-fluid), background-color 300ms ease-out;
+  }
+  /* At the highest level: deep orange that gets lighter towards the handle. */
+  .effort-fill::before {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 78%, #7a2400), var(--accent) 55%, color-mix(in srgb, var(--accent) 78%, #fff));
+    opacity: 0;
+    transition: opacity 300ms ease-out;
+    content: '';
+  }
+  .effort[data-max] .effort-fill::before {
+    opacity: 1;
+  }
+  /* A light that crosses the filled part: once and quietly at a new level, and again and again at the highest. */
+  .effort-glare {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: 38%;
+    background: linear-gradient(100deg, transparent 10%, rgb(255 255 255 / 0.28) 50%, transparent 90%);
+    translate: -110%;
+    animation: glare 700ms ease-out;
+  }
+  .effort[data-max] .effort-glare {
+    background: linear-gradient(100deg, transparent 5%, rgb(255 255 255 / 0.25) 35%, rgb(255 255 255 / 0.8) 52%, rgb(255 255 255 / 0.25) 66%, transparent 95%);
+    animation: glare-again 2.6s ease-in-out infinite;
+  }
+  @keyframes glare {
+    to {
+      translate: 270%;
+    }
+  }
+  /* The rest at the end is the time between two lights. */
+  @keyframes glare-again {
+    62%,
+    to {
+      translate: 270%;
+    }
+  }
+  .effort[data-auto] .effort-fill {
+    opacity: 0;
+  }
+  .effort-ticks {
+    position: absolute;
+    inset: 0 calc(var(--reach) - 2px);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .effort-ticks > i {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--ink) 35%, transparent);
+  }
+  .effort-thumb {
+    position: absolute;
+    top: 3px;
+    left: calc(var(--reach) + var(--at) * (100% - 2 * var(--reach)) - var(--thumb) / 2);
+    width: var(--thumb);
+    height: calc(100% - 6px);
+    border-radius: 3px;
+    background: #fff;
+    box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.12), 0 1px 4px rgb(0 0 0 / 0.25);
+    transition: left 200ms var(--ease-fluid), opacity 200ms ease-out;
+  }
+  .effort[data-auto] .effort-thumb {
+    opacity: 0.45;
+  }
+  /* The handle lights up when the light arrives. */
+  .effort[data-max] .effort-thumb::after {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: 0 0 10px 3px rgb(255 255 255 / 0.85);
+    opacity: 0;
+    animation: arrive 2.6s ease-in-out infinite;
+    content: '';
+  }
+  @keyframes arrive {
+    32% {
+      opacity: 0;
+    }
+    46% {
+      opacity: 1;
+    }
+    80%,
+    to {
+      opacity: 0;
+    }
+  }
+  /* The real slider lies on top and cannot be seen. It brings the keys and the pointer. */
+  .effort > input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+    touch-action: none;
+  }
+
+  .prompt-glow {
+    --bright: 0.35;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+    color: var(--accent);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 340ms ease-out;
+  }
+  .prompt-glow[data-on] {
+    opacity: 1;
+  }
+  :root[data-theme='dark'] .prompt-glow {
+    --bright: 0.75;
+  }
+  /* Keeps the words readable where the light is brightest. */
+  .prompt-glow[data-on] ~ .prompt-tools > .control {
+    background: color-mix(in srgb, var(--raised) 74%, transparent);
+    color: var(--ink);
+  }
+  .prompt-glow[data-on] ~ .prompt-tools > .control:is(:hover, [aria-expanded='true']) {
+    background: var(--raised);
+  }
+
   .card {
     border-radius: 8px;
     box-shadow: inset 0 0 0 1px var(--line);
@@ -452,7 +655,9 @@
   .rise,
   .swap,
   .pop,
-  .tooltip {
-    animation: none;
+  .tooltip,
+  .effort-glare,
+  .effort .effort-thumb::after {
+    animation: none !important;
   }
 }

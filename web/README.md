@@ -1,6 +1,6 @@
 # Maiyulao CAD web UI
 
-A local page for opening, measuring, checking and comparing DWG and DXF drawings. It uses the `maiyulao-cad` CLI for all CAD work. Drawings stay on your computer. The page is in English and Simplified Chinese.
+A local page for starting, opening, measuring, checking and comparing DWG and DXF drawings. It uses the `maiyulao-cad` CLI for all CAD work. Drawing files stay on your computer. Only the AI chat sends something out, and only after you agree: see [Chat with an agent](#chat-with-an-agent). The page is in English and Simplified Chinese.
 
 ## Start
 
@@ -17,6 +17,22 @@ If the CLI is somewhere else, set `MAIYULAO_CAD_BIN` to its full path.
 
 On Windows, use the CLI from `install.ps1`, or set `MAIYULAO_CAD_BIN` to the full path of `maiyulao-cad.exe`. The `.cmd` file that `npm install -g` makes does not work here, because it needs a shell and the page never uses one. Windows is not tested yet.
 
+## Chat with an agent
+
+The bar at the bottom of the drawing opens a chat, also with the key `/`. It answers questions about the open drawing, such as "How many doors are there?". It uses the [Claude Code](https://code.claude.com/docs/en/setup) that is installed on your computer, with your own sign-in. The page never asks for an API key, and never stores one.
+
+- **What goes out:** your questions, and the file name, layer and block names, texts and numbers from the drawing that an answer needs. They go to Anthropic, or to the service that Claude Code is set to use, such as a company's own. The drawing file itself is not sent. Claude Code also adds the email address of your Claude account. Before the first question, the page says where they go and asks if you agree.
+- **What the AI can do:** look at the open drawing and measure it with the CLI, in a folder with only a copy of it. It cannot change the drawing, open your files, run commands or open web pages.
+- **Web search:** off until you turn it on with the plus button under the question. While it is on, the question shows it. The AI then searches with words of its own. It is told never to search for names, numbers or texts from the drawing.
+- **Model and effort:** choose them under the question. The list comes from your Claude Code, so it shows what your version and account offer. The choice counts from the next question, also in the middle of a chat.
+- **Layers, blocks and ready questions:** write `@` to put a layer or a block on the question, and `/` at the start for a list of questions.
+- **Cost:** each question counts towards your Claude plan, or your own service.
+- **What stays on your computer:** Claude Code keeps the chat while the drawing is open. It is deleted when you open another drawing, start a new chat, or close the page or the program. After a crash it can stay in Claude Code's own folder.
+
+Texts in a drawing can try to give the AI orders. It is told to ignore them, and it has nothing to do harm with, but its answer can still be wrong. Check a number that matters.
+
+If Claude Code is somewhere else, set `MAIYULAO_CLAUDE_BIN` to its full path.
+
 ## Who can use it
 
 The page is for one person on their own computer. It only answers this computer, and only this page in the browser. Other computers and other websites get nothing.
@@ -30,8 +46,9 @@ npm run lint
 npm test
 npm run build
 npm run test:cli
+npm run test:ai
 ```
 
-The last one starts the page and asks the real CLI, so it needs the CLI too.
+`test:cli` starts the page and asks the real CLI, so it needs the CLI too. `test:ai` sends one short question to the real Claude Code, which counts towards your plan. It checks that the AI cannot read files or run commands. You only need it after a change in `server/assistant/`.
 
 The folders and code rules are in [AGENTS.md](AGENTS.md). The plan is in [docs/roadmap.md](docs/roadmap.md).

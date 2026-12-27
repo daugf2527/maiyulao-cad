@@ -6,7 +6,7 @@ import { realpathSync } from 'node:fs'
 import { rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
-import type { AiStatus } from '../../../shared/chat.ts'
+import { ANTHROPIC, type AiStatus } from '../../../shared/chat.ts'
 import { parseJson } from '../../cli/run.ts'
 import { AiError, type Adapter, type Turn } from '../adapter.ts'
 import { linesOf } from '../lines.ts'
@@ -55,6 +55,9 @@ async function answer(turn: Turn) {
   const { session, signal, tools } = turn
   const program = await findClaude()
   if (!program) throw missing()
+  const env = cleanEnvironment()
+  // Check the same environment that starts the program. Settings can change after consent.
+  if ((serviceHost(env) ?? ANTHROPIC) !== (turn.service ?? ANTHROPIC)) throw new AiError('AI_OTHER_SERVICE', 'Claude Code now uses another service.')
   used = program
   await writeSecret(turn)
   signal.throwIfAborted()
@@ -65,7 +68,7 @@ async function answer(turn: Turn) {
     '--system-prompt', turn.instructions, '--model', turn.model ?? MODEL, ...(turn.effort ? ['--effort', turn.effort] : []),
     ...(session ? ['--resume', session.id] : ['--session-id', randomUUID()]),
   ]
-  const child = startProgram(program, args, { cwd: turn.folder, env: cleanEnvironment() })
+  const child = startProgram(program, args, { cwd: turn.folder, env })
   const reader = new Reader(tools.names, turn.search)
   const searches = new Map<string, (failed: boolean) => void>()
   let stderr = ''

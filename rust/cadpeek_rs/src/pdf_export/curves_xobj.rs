@@ -8,72 +8,76 @@ use krilla::graphic::Graphic;
 use krilla::num::NormalizedF32;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke};
 use krilla::surface::Surface;
+use kurbo::{CubicBez, ParamCurve};
 use xxhash_rust::xxh3::xxh3_128;
 
-use super::page_points::PagePoints;
 use super::{PdfGraphicKey, PdfViewport};
 
 pub(super) const MIN_SHAPE_XOBJECT_REUSE: usize = 4;
 
-/// Transform world-space cubic Béziers into PDF `Path` segments (`"c"` operator),
-/// culling sub-cubics completely outside `clip_rect` and applying `PagePoints` rounding.
+/// Transform world-space cubic Béziers into PDF `Path` segments (`"c"` operator). Like the points
+/// of a polyline, parts outside `clip_rect` are left out and the rest has `PagePoints` rounding.
 pub(super) fn build_cubics_path(
     vp: &PdfViewport,
     cubics: &[[[f64; 2]; 4]],
 ) -> Option<Path> {
-    let cr = vp.clip_rect();
+    let page: Vec<[(f64, f64); 4]> = cubics
+        .iter()
+        .map(|c| c.map(|p| vp.world_to_pt_f64(p[0], p[1])))
+        .collect();
+    let points = vp.stroke_points(page.as_flattened());
     let mut pb = PathBuilder::new();
     let mut last_end: Option<(f64, f64)> = None;
     let mut any = false;
-    for c in cubics {
-        let p0 = vp.world_to_pt_f64(c[0][0], c[0][1]);
-        let p1 = vp.world_to_pt_f64(c[1][0], c[1][1]);
-        let p2 = vp.world_to_pt_f64(c[2][0], c[2][1]);
-        let p3 = vp.world_to_pt_f64(c[3][0], c[3][1]);
-        if !p0.0.is_finite()
-            || !p0.1.is_finite()
-            || !p1.0.is_finite()
-            || !p1.1.is_finite()
-            || !p2.0.is_finite()
-            || !p2.1.is_finite()
-            || !p3.0.is_finite()
-            || !p3.1.is_finite()
-        {
-            last_end = None;
-            continue;
-        }
-        let bx0 = p0.0.min(p1.0).min(p2.0).min(p3.0);
-        let by0 = p0.1.min(p1.1).min(p2.1).min(p3.1);
-        let bx1 = p0.0.max(p1.0).max(p2.0).max(p3.0);
-        let by1 = p0.1.max(p1.1).max(p2.1).max(p3.1);
-        if bx1 < cr[0] || bx0 > cr[2] || by1 < cr[1] || by0 > cr[3] {
-            last_end = None;
-            continue;
-        }
-        let pts_arr = [p0, p1, p2, p3];
-        let mode = vp.stroke_points(&pts_arr);
-        let q = |pt: (f64, f64)| -> (f32, f32) {
-            match mode {
-                PagePoints::Rounded => (
-                    ((pt.0 * 1000.0).round() / 1000.0) as f32,
-                    ((pt.1 * 1000.0).round() / 1000.0) as f32,
-                ),
-                PagePoints::Exact => (pt.0 as f32, pt.1 as f32),
+    let mut todo = Vec::new();
+    for &c in &page {
+        todo.push(CubicBez::new(c[0], c[1], c[2], c[3]));
+        while let Some(part) = todo.pop() {
+            match place(&part, vp.clip_rect()) {
+                Place::Outside => last_end = None,
+                Place::Halve => {
+                    let (first, second) = part.subdivide();
+                    todo.extend([second, first]);
+                }
+                Place::Draw => {
+                    let [p0, p1, p2, p3] = [part.p0, part.p1, part.p2, part.p3].map(|p| (p.x, p.y));
+                    if last_end.is_none_or(|prev| (prev.0 - p0.0).hypot(prev.1 - p0.1) > 1e-3) {
+                        let (x, y) = points.at(p0);
+                        pb.move_to(x, y);
+                    }
+                    let [a, b, end] = [p1, p2, p3].map(|p| points.at(p));
+                    pb.cubic_to(a.0, a.1, b.0, b.1, end.0, end.1);
+                    last_end = Some(p3);
+                    any = true;
+                }
             }
-        };
-        let qp0 = q(p0);
-        let qp1 = q(p1);
-        let qp2 = q(p2);
-        let qp3 = q(p3);
-        let need_move = last_end.is_none_or(|prev| (prev.0 - p0.0).hypot(prev.1 - p0.1) > 1e-3);
-        if need_move {
-            pb.move_to(qp0.0, qp0.1);
         }
-        pb.cubic_to(qp1.0, qp1.1, qp2.0, qp2.1, qp3.0, qp3.1);
-        last_end = Some(p3);
-        any = true;
     }
     any.then(|| pb.finish()).flatten()
+}
+
+enum Place {
+    Outside,
+    Halve,
+    Draw,
+}
+
+/// One span of a spline can be much longer than the page. Halve it until a part is outside or
+/// not larger than the page, so that no far point gets into the PDF.
+fn place(part: &CubicBez, [x0, y0, x1, y1]: [f64; 4]) -> Place {
+    let xs = [part.p0.x, part.p1.x, part.p2.x, part.p3.x];
+    let ys = [part.p0.y, part.p1.y, part.p2.y, part.p3.y];
+    let min = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+    let max = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    let (left, top, right, bottom) = (min(xs), min(ys), max(xs), max(ys));
+    let finite = xs.iter().chain(&ys).all(|v| v.is_finite());
+    if !finite || right < x0 || left > x1 || bottom < y0 || top > y1 {
+        Place::Outside
+    } else if right - left > x1 - x0 || bottom - top > y1 - y0 {
+        Place::Halve
+    } else {
+        Place::Draw
+    }
 }
 
 pub(super) struct ShapeXObjSpec {
@@ -212,4 +216,86 @@ pub(super) fn emit_cached_shape(
     surface.draw_graphic(graphic);
     surface.pop();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{export_pdf_impl, PdfViewport};
+    use acadrust::{entities::Spline, types::Vector3, CadDocument, DxfWriter, EntityType};
+    use cad_kernel::curves::SplinePlans;
+    use kurbo::{Affine, CubicBez, ParamCurveNearest, Point};
+
+    const VIEW: (f64, f64, f64, f64) = (0., 0., 100., 80.);
+
+    /// The curves in the PDF of one spline, with y up.
+    fn exported(spline: Spline) -> Vec<CubicBez> {
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Spline(spline)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let [dxf, pdf] = ["a.dxf", "a.pdf"].map(|name| dir.path().join(name));
+        DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+        export_pdf_impl(
+            dxf.to_str().unwrap(), pdf.to_str().unwrap(), "Model", false, "bw", Some(VIEW), None, None, false,
+        )
+        .unwrap();
+        let pdf = lopdf::Document::load(&pdf).unwrap();
+        let ops = pdf.get_and_decode_page_content(pdf.get_pages()[&1]).unwrap().operations;
+        let (mut at, mut saved) = (Affine::IDENTITY, Vec::new());
+        let (mut curves, mut pen) = (Vec::new(), Point::ZERO);
+        for op in ops {
+            let v: Vec<f64> = op.operands.iter().filter_map(|o| o.as_float().ok()).map(f64::from).collect();
+            let p = |i: usize| at * Point::new(v[i], v[i + 1]);
+            match op.operator.as_str() {
+                "q" => saved.push(at),
+                "Q" => at = saved.pop().unwrap(),
+                "cm" => at *= Affine::new([v[0], v[1], v[2], v[3], v[4], v[5]]),
+                "m" | "l" => pen = p(0),
+                "c" => {
+                    curves.push(CubicBez::new(pen, p(0), p(2), p(4)));
+                    pen = p(4);
+                }
+                _ => {}
+            }
+        }
+        curves
+    }
+
+    fn on_page(p: Point) -> Point {
+        let page = PdfViewport::from_bbox(VIEW, 0.);
+        let (x, y) = page.world_to_pt_f64(p.x, p.y);
+        Point::new(x, f64::from(page.height_pt) - y)
+    }
+
+    fn vectors(points: &[(f64, f64)]) -> Vec<Vector3> {
+        points.iter().map(|&(x, y)| Vector3::new(x, y, 0.)).collect()
+    }
+
+    #[test]
+    fn a_spline_has_one_curve_for_each_span() {
+        let points = [(5., 5.), (15., 70.), (30., 60.), (55., 5.), (70., 75.), (85., 40.), (95., 10.)];
+        let spline = Spline::from_control_points(3, vectors(&points));
+        let parts = SplinePlans::new(1 << 20).display_parts(&spline, true, |p| p).unwrap();
+        let exact = parts[0].cubics().unwrap();
+        let curves = exported(spline);
+        assert_eq!((curves.len(), exact.len()), (4, 4));
+        for (c, e) in curves.iter().zip(exact) {
+            for (shown, p) in [(c.p0, e.p0), (c.p1, e.p1), (c.p2, e.p2), (c.p3, e.p3)] {
+                assert!(shown.distance(on_page(p)) < 0.001, "{shown:?} is not {p:?}");
+            }
+        }
+        // At a knot between equal intervals, a cubic B-spline is at (a + 4b + c) / 6.
+        let middle = Point::new((30. + 4. * 55. + 70.) / 6., (60. + 4. * 5. + 75.) / 6.);
+        assert!(curves[1].p3.distance(on_page(middle)) < 0.001);
+    }
+
+    #[test]
+    fn a_long_span_leaves_no_far_points_in_the_pdf() {
+        let curves = exported(Spline::from_fit_points(vectors(&[(10., 10.), (50., 40.), (2e7, 3e7)])));
+        for p in curves.iter().flat_map(|c| [c.p0, c.p1, c.p2, c.p3]) {
+            assert!(p.x.abs() < 4000. && p.y.abs() < 4000., "{p:?}");
+        }
+        for p in [(10., 10.), (50., 40.)].map(|p| on_page(p.into())) {
+            assert!(curves.iter().any(|c| c.nearest(p, 1e-9).distance_sq.sqrt() < 0.01), "{p:?}");
+        }
+    }
 }

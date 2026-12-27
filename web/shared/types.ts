@@ -10,16 +10,19 @@ export type NoteText = Point & { message: string }
 /** Far more than a person writes on one drawing. */
 export const MAX_NOTES = 1000
 
-export const EXPORT_KINDS = ['drawing', 'pdf', 'pdf-all', 'svg', 'png', 'csv-blocks', 'csv-layers', 'notes-dwg', 'notes-dxf'] as const
+export const EXPORT_KINDS = ['drawing', 'dxf', 'pdf', 'pdf-all', 'svg', 'png', 'csv-blocks', 'csv-layers', 'notes-dwg', 'notes-dxf'] as const
 export type ExportKind = (typeof EXPORT_KINDS)[number]
 
 export type Drawing = {
+  canOrder?: boolean
   layout: string
   width: number
   height: number
   /** The world area the whole picture covers, including its margins. */
   bbox: Box
   elements: number
+  /** It looks empty, but there are objects that cannot be shown. */
+  unseen?: true
   svg: string
 }
 
@@ -98,7 +101,7 @@ export type Own = { color?: number | string; lineType?: string; weight?: number;
 /** A text that belongs to a block, such as the date in a title block. */
 export type BlockText = { tag: string; value: string }
 /** `styled` text has fonts or colours inside it, which are lost when it changes. `dimStyle` is the one in use. */
-export type Properties = { showWeights: boolean; lineTypes: string[]; dimStyles: DimStyle[]; dimStyle: string; own: Record<string, Own> }
+export type Properties = { showWeights: boolean; /** Patterns get the lines of the inch library. The unit of the drawing says nothing about it. */ inchPatterns?: boolean; lineTypes: string[]; dimStyles: DimStyle[]; dimStyle: string; own: Record<string, Own> }
 
 /** Changes where every chosen object goes its own way, so one that the CLI refuses can be left out. */
 export type EachAction =
@@ -128,6 +131,8 @@ export type CurveAction =
   | { op: 'offset'; distance: number; side: 'left' | 'right' | 'inside' | 'outside' }
   | ExtendAction
   | { op: 'break'; at: Vec; to?: Vec }
+  | { op: 'draw_order'; to: 'front' | 'back' }
+  | { op: 'draw_order'; below: string[] }
   | { op: 'join'; tolerance: number }
   | { op: 'fillet'; radius: number; picks: [Vec, Vec] }
   | { op: 'chamfer'; distance: number; distance2: number; picks: [Vec, Vec] }
@@ -158,7 +163,7 @@ export const MAX_CELLS = 10_000
 export type LayerInfo = { name: string; color: number; hidden: boolean }
 
 /** `bytes` is the size of this version, so the page knows how much undo history costs. */
-export type Doc = { id: string; name: string; bytes: number }
+export type Doc = { id: string; name: string; bytes: number; /** It was started here, so there is no file that it came from. */ isNew?: boolean }
 /** The new version, and the handles of objects the CLI would not change. */
 export type EditResult = { doc: Doc; skipped: string[] }
 

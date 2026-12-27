@@ -86,7 +86,7 @@ const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddActio
 export function Viewer(props: Props) {
   const { t } = useI18n()
   const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick } = props
-  const { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, zoomInto, previous } = useViewport(drawing)
+  const { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, zoomInto, previous } = useViewport(drawing, units)
   const hostRef = usePaint({ svg, elements: drawing.elements, view, way, screen, hidden })
   const crossRef = useRef<SVGSVGElement>(null)
   const readoutRef = useRef<HTMLParagraphElement>(null)
@@ -179,6 +179,7 @@ export function Viewer(props: Props) {
         onRightClick()
       }}
       role="img"
+      data-viewer
       aria-label={t.viewer.label}
     >
       {view && points.aids.has('grid') && <Grid sheet={drawing} view={view} screen={screen} />}

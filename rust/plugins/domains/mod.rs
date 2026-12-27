@@ -14,6 +14,8 @@ pub mod aec_rooms;
 pub mod aec_rooms_bridges;
 pub mod arrow_attr;
 pub mod mcad;
+mod plugin_adapter;
+pub use plugin_adapter::install_plugin_host;
 pub mod project_consistency;
 pub mod project_lexicon;
 pub mod room_reconcile;

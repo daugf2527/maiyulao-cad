@@ -5,8 +5,10 @@ import { Menu } from '../../ui/Menu'
 
 type Item = { kind: ExportKind; name: string; detail: string; disabled?: boolean }
 
-export function ExportMenu({ edited, notes, saving, onExport }: {
+export function ExportMenu({ edited, isNew = false, notes, saving, onExport }: {
   edited: boolean
+  /** There is no original that stays as it was. */
+  isNew?: boolean
   notes: number
   saving: boolean
   onExport: (kind: ExportKind) => void
@@ -25,7 +27,8 @@ export function ExportMenu({ edited, notes, saving, onExport }: {
   ]
   const why = notes > 0 ? words.withNotes(notes) : words.needsNote
   const copies: Item[] = [
-    { kind: 'drawing', name: words.edited, detail: edited ? words.editedDetail : words.notEdited, disabled: !edited },
+    { kind: 'drawing', name: words.edited, detail: !edited ? words.notEdited : isNew ? words.newDetail : words.editedDetail, disabled: !edited },
+    { kind: 'dxf', name: words.asDxf, detail: words.asDxfDetail },
     { kind: 'notes-dwg', name: words.dwg, detail: why, disabled: notes === 0 },
     { kind: 'notes-dxf', name: words.dxf, detail: why, disabled: notes === 0 },
   ]

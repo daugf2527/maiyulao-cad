@@ -30,6 +30,7 @@ export type Layers = { groups: LayerGroup[] }
 
 export type Measure = {
   units: Units
+  total_visible_entities: number
   total_linear_length: number
   total_net_area: number
   loops_incomplete: boolean
@@ -92,8 +93,11 @@ export type Diff = {
   changes: Change[]
 }
 
+/** Enter waits until the last object lookup finishes. */
+export type PickStatus = 'pending' | 'failed' | 'ready'
+
 export type ChangeTool =
-  | 'move' | 'copy' | 'rotate' | 'scale' | 'mirror' | 'offset' | 'trim' | 'extend' | 'break' | 'join' | 'fillet' | 'chamfer' | 'array' | 'erase'
+  | 'move' | 'copy' | 'rotate' | 'scale' | 'mirror' | 'offset' | 'trim' | 'extend' | 'break' | 'drawOrder' | 'join' | 'fillet' | 'chamfer' | 'array' | 'erase'
 /** These ask questions like a change, but add something new. DIMENSION is all five kinds of size in one. */
 export type AddTool =
   | 'ellipse' | 'hatch' | 'mtext' | 'leader' | 'dimension' | 'dimLinear' | 'dimAligned' | 'dimRadius' | 'dimDiameter' | 'dimAngular'
@@ -119,5 +123,5 @@ export type Aid = 'grid' | 'gridSnap' | 'ortho' | 'polar' | 'snap' | 'track' | '
 export type ToastMessage = { message: string; bad?: boolean; action?: { label: string; run: () => void } }
 /** Shows a short message above the command line. */
 export type Notify = (message: string, options?: Omit<ToastMessage, 'message'>) => void
-export type Tab = 'takeoff' | 'check' | 'compare' | 'info'
+export type Tab = 'takeoff' | 'check' | 'compare' | 'info' | 'ask'
 export type Side = 'before' | 'after'

@@ -308,7 +308,7 @@ impl DocDecodeCtx {
             }
             _ => field_h,
         };
-        let raw = cad_enablers::evaluate_field_handle(doc, target_field_h, xd.owner)
+        let raw = crate::host_evaluate_field_handle(doc, target_field_h, xd.owner)
             .filter(|s| {
                 let t = s.trim();
                 !t.is_empty() && t != "####"

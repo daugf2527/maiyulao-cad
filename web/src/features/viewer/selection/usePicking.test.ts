@@ -24,17 +24,61 @@ test('a click that is answered after Escape selects nothing', async () => {
   const click = () => picking.pickPoint({ x: 0.5, y: 0.5 }, 0.1, { touch: false, shift: false })
   const chosen = () => (focus?.kind === 'entities' ? focus.entities.length : 0)
 
-  const late = click()
-  picking.forget()
-  answer()
-  // True, so the page does not start a selection box there either.
-  assert.equal(await late, true)
+  await act(async () => {
+    const late = click()
+    picking.forget()
+    answer()
+    // True, so the page does not start a selection box there either.
+    assert.equal(await late, true)
+  })
+  assert.equal(picking.status, 'ready')
   assert.equal(chosen(), 0)
 
-  const next = click()
-  answer()
-  assert.equal(await next, true)
+  let next!: Promise<boolean>
+  act(() => { next = click() })
+  assert.equal(picking.status, 'pending')
+  await act(async () => {
+    answer()
+    assert.equal(await next, true)
+  })
+  assert.equal(picking.status, 'ready')
+  for (const pick of [() => picking.pickArea([0, 0, 1, 1], false, { touch: false, shift: false }), () => picking.pickAll([0, 0, 1, 1])]) {
+    act(pick)
+    assert.equal(picking.status, 'pending')
+    await act(async () => answer())
+    assert.equal(picking.status, 'ready')
+  }
   assert.equal(chosen(), 1)
   act(() => root.unmount())
   page.window.close()
+})
+
+test('a reference click reaches the object behind the selection', async () => {
+  const page = new JSDOM('<div id="root"></div>')
+  Object.assign(globalThis, { window: page.window, document: page.window.document, IS_REACT_ACT_ENVIRONMENT: true })
+  const object = (handle_hex: string, size: number) => {
+    const bbox = [0, 0, size, size]
+    return { handle_hex, bbox, parts: [{ etype: 'HATCH', layer: '0', bbox, points: [], closed: true }] }
+  }
+  globalThis.fetch = async () => Response.json({ entities: [object('A1', 1), object('B2', 2)], truncated: false })
+  let chosen = ''
+  let picking!: ReturnType<typeof usePicking>
+  function Page() {
+    picking = usePicking({
+      docId: 'a', sheet: 'Model', hidden: new Set(), notify: () => {},
+      onFocus: (next) => {
+        const focus = typeof next === 'function' ? next(null) : next
+        if (focus?.kind === 'entities') chosen = focus.entities[0]!.handle_hex
+      },
+    })
+    return null
+  }
+  const root = createRoot(page.window.document.querySelector('#root')!)
+  act(() => root.render(createElement(I18nContext, { value: {} as I18n }, createElement(Page))))
+  await act(async () => {
+    await picking.pickPoint({ x: 0.5, y: 0.5 }, 0.1, { touch: false, shift: false }, new Set(['A1']))
+  })
+  act(() => root.unmount())
+  page.window.close()
+  assert.equal(chosen, 'B2')
 })

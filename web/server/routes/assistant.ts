@@ -13,12 +13,12 @@ const HANDLE = /^[0-9A-F]{1,16}$/i
 const NAME = /^[A-Za-z0-9][\w.:/@[\]-]{0,199}$/
 const isName = (value: unknown): value is string | undefined => value === undefined || (typeof value === 'string' && NAME.test(value))
 
-function parseQuestion({ chat, question, layout, selected, model, effort, search }: Json): Question {
-  if (typeof chat !== 'string' || !CHAT.test(chat) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || !isName(model) || !isName(effort)) {
+function parseQuestion({ chat, question, layout, selected, service, model, effort, search }: Json): Question {
+  if (typeof chat !== 'string' || !CHAT.test(chat) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || typeof service !== 'string' || !service || !isName(model) || !isName(effort)) {
     throw badRequest()
   }
   if (question.length > MAX_QUESTION || selected.length > MAX_SELECTED) throw tooBig()
-  return { chat, model, effort, search: search === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
+  return { chat, service, model, effort, search: search === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
 }
 
 function chatOf(c: Context): string {

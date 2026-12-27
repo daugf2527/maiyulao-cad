@@ -1,0 +1,190 @@
+import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { SparklesIcon, XIcon } from 'lucide-react'
+import { ANTHROPIC } from '../../../shared/chat'
+import { useI18n } from '../../i18n/useI18n'
+import { ApiError } from '../../lib/api'
+import { IconButton } from '../../ui/Buttons'
+import { fluidHeight } from '../../ui/fluidHeight'
+import { ScrollArea } from '../../ui/ScrollArea'
+import { Problem } from '../../ui/Status'
+import { BarMotion } from './BarMotion'
+import { Composer } from './Composer'
+import { Conversation } from './Conversation'
+import { RestBar } from './RestBar'
+import { keepPress } from './keepPress'
+import { withMentions, type Mention } from './mentions'
+import { Notice, SetUp } from './SetUp'
+import { useChat, type About } from './useChat'
+import { useModel } from './useModel'
+import { useStatus } from './useStatus'
+
+type Props = {
+  about: About
+  changing: boolean
+  /** The chat is open in the panel. Without it, only the bar on the drawing is there. */
+  inPanel: boolean
+  /** The place for the chat in the panel. The bar on the drawing is where this component is. */
+  panel: HTMLElement | null
+  /** The bar on the drawing is in use. */
+  wide: boolean
+  first?: DOMRect
+  onWide: (wide: boolean) => void
+  onOpen: () => void
+  onClose: () => void
+}
+
+/** Remembers where the person said yes to. Another service is another question. */
+const AGREED = 'maiyulao-ai-agreed'
+
+/** The chat with an AI about the open drawing. It starts in the bar on the drawing, and goes on in the panel. Loaded with the first click on the bar. */
+export default function Ask({ about, changing, inPanel, panel, wide, first, onWide, onOpen, onClose }: Props) {
+  const { t } = useI18n()
+  const { ask } = t
+  const status = useStatus()
+  const [agreed, setAgreed] = useState(() => localStorage.getItem(AGREED))
+  const [draft, setDraft] = useState('')
+  const [mentions, setMentions] = useState<Mention[]>([])
+  const choice = useModel(status.data ?? { state: 'missing' })
+  const service = status.data?.runsOn ?? ANTHROPIC
+  const isReady = status.data?.state === 'ready' && agreed === service
+  const canSend = isReady && !status.isPlaceholderData && !status.isError
+  const chat = useChat({
+    service: canSend ? service : undefined,
+    about, changing, shown: inPanel || wide, model: choice.model?.id, effort: choice.effort, search: choice.search,
+  })
+  const { messages, running } = chat
+  const bar = useRef<HTMLDivElement>(null)
+  const question = useRef<HTMLParagraphElement>(null)
+  const dock = useRef<HTMLDivElement>(null)
+
+  const last = messages.at(-1)
+  const [before, setBefore] = useState({ running, inPanel })
+  const [unseen, setUnseen] = useState(false)
+  if (before.running !== running || before.inPanel !== inPanel) {
+    setBefore({ running, inPanel })
+    setUnseen(!inPanel && (unseen || (before.running && last?.state !== 'stopped')) && !running)
+  }
+
+  const isDockOpen = wide && !inPanel
+  /** What is written stays in sight. Only an empty bar gets small by itself. */
+  const isEmpty = draft.trim() === '' && mentions.length === 0
+  const leave = useEffectEvent((event: Event) => {
+    const { target } = event
+    if (!(target instanceof Element) || !target.isConnected || dock.current?.contains(target)) return
+    // The first click on the drawing only leaves the question. It must not select or draw something by accident.
+    const isInUse = isEmpty || dock.current?.contains(document.activeElement)
+    if (event instanceof PointerEvent && event.button === 0 && isInUse && target.closest('[data-viewer]')) keepPress(event)
+    if (isEmpty) onWide(false)
+  })
+  useEffect(() => {
+    if (!isDockOpen) return
+    const elsewhere = (event: Event) => leave(event)
+    document.addEventListener('pointerdown', elsewhere, true)
+    document.addEventListener('focusin', elsewhere)
+    return () => {
+      document.removeEventListener('pointerdown', elsewhere, true)
+      document.removeEventListener('focusin', elsewhere)
+    }
+  }, [isDockOpen])
+
+  const retry = () => void status.refetch()
+  /** What has to be done before the first question. */
+  const todo: ReactNode =
+    status.isError ? <Problem error={status.error} onRetry={retry} />
+    : !status.data || status.isPlaceholderData || isReady ? null
+    : status.data.state !== 'ready' ? <SetUp state={status.data.state} checking={status.isFetching} onRetry={retry} />
+    : (
+      <Notice
+        service={service}
+        onAgree={() => {
+          localStorage.setItem(AGREED, service)
+          setAgreed(service)
+          bar.current?.querySelector('textarea')?.focus()
+        }}
+      />
+    )
+
+  // The account or service can change while the page is open.
+  const code = last?.problem instanceof ApiError ? last.problem.code : undefined
+  const { refetch } = status
+  useEffect(() => {
+    if (code === 'AI_SIGNED_OUT' || code === 'AI_OTHER_SERVICE') void refetch()
+  }, [code, refetch])
+
+  const send = () => {
+    chat.send(withMentions(draft, mentions, ask))
+    setDraft('')
+    setMentions([])
+    onWide(false)
+    onOpen()
+  }
+  const exampleButtons = Object.values(ask.questions).slice(0, 3).map((example) => (
+    <button key={example} type="button" className="card px-2.5 py-1.5 text-left" onClick={() => chat.send(example)}>{example}</button>
+  ))
+  const composer = (
+    <Composer
+      ref={bar}
+      floats={!inPanel}
+      docId={about.docId}
+      layout={about.layout}
+      draft={draft}
+      onDraft={setDraft}
+      mentions={mentions}
+      onMentions={setMentions}
+      choice={choice}
+      running={running}
+      ready={isReady}
+      canSend={canSend}
+      asked={messages.length > 0}
+      selected={about.selected.length}
+      onSend={send}
+      onStop={chat.stop}
+      onNew={messages.length > 0 ? chat.startNew : undefined}
+      onLeave={inPanel ? onClose : () => onWide(false)}
+    />
+  )
+  const step = last?.parts.at(-1)
+  const doing = running ? (step?.type === 'step' && step.state === 'running' ? (step.step.title ?? ask.steps[step.step.tool]) : ask.thinking) : null
+
+  return (
+    <>
+      {!inPanel && (wide ? (
+        <div ref={dock} className="flex max-w-full flex-col items-center gap-2">
+          {todo && <div ref={fluidHeight} data-keeps-keys onKeyDown={({ key }) => key === 'Escape' && onWide(false)} className="floating pop flex max-h-80 w-120 max-w-full flex-col items-start gap-2 overflow-y-auto rounded-xl p-3">{todo}</div>}
+          {composer}
+        </div>
+      ) : (
+        <RestBar
+          ref={bar}
+          selected={about.selected.length}
+          draft={draft}
+          doing={doing}
+          unseen={unseen ? (last?.state === 'failed' ? 'failed' : 'ready') : undefined}
+          onOpen={() => onWide(true)}
+          onStop={chat.stop}
+          onChat={messages.length > 0 ? onOpen : undefined}
+        />
+      ))}
+      {panel && createPortal(
+        <>
+          <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line pr-2 pl-4">
+            <SparklesIcon className="size-3.5 text-accent-ink" aria-hidden="true" />
+            <h2 className="flex-1 font-semibold text-ink">{ask.open}</h2>
+            <IconButton label={ask.close} onClick={onClose}><XIcon className="size-3.5" /></IconButton>
+          </div>
+          {todo || messages.length === 0 ? (
+            <ScrollArea className="flex min-h-0 flex-1 flex-col items-start gap-2 p-4">
+              {todo ?? <><p className="mb-1 text-muted">{ask.intro}</p>{exampleButtons}</>}
+            </ScrollArea>
+          ) : (
+            <Conversation messages={messages} lastQuestion={question} onAgain={chat.again} />
+          )}
+          {inPanel && <div className="shrink-0 p-2 pt-1">{composer}</div>}
+        </>,
+        panel,
+      )}
+      <BarMotion bar={bar} question={question} place={inPanel ? 'panel' : 'dock'} wide={wide} asked={messages.length} first={first} />
+    </>
+  )
+}

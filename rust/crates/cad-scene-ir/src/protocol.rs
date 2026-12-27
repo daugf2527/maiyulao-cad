@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TarchEntityKind {
+pub enum CustomEntityKind {
     Axis,
     Wall,
     Opening,
@@ -30,11 +30,14 @@ pub enum TarchEntityKind {
     Other,
 }
 
+/// Backward-compatible alias for [`CustomEntityKind`].
+pub type TarchEntityKind = CustomEntityKind;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TarchDecodedEntity {
+pub struct DecodedCustomEntity {
     pub handle: String,
     pub dxf_class: String,
-    pub kind: TarchEntityKind,
+    pub kind: CustomEntityKind,
     pub layer: String,
     pub has_proxy_graphics: bool,
     #[serde(skip_deserializing, default)]
@@ -154,7 +157,10 @@ pub fn format_dimension_label(value: f64) -> String {
     s
 }
 
-impl TarchDecodedEntity {
+/// Backward-compatible alias for [`DecodedCustomEntity`].
+pub type TarchDecodedEntity = DecodedCustomEntity;
+
+impl DecodedCustomEntity {
     pub fn outline(&self) -> Option<CustomOutline> {
         crate::ensure_domain_hooks_bootstrapped();
         CUSTOM_OUTLINE.get()?(self)
@@ -291,7 +297,7 @@ impl TarchDecodedEntity {
     }
 }
 
-/// Domain-agnostic 2D polyline stroke attached to a [`TarchDecodedEntity`].
+/// Domain-agnostic 2D polyline stroke attached to a [`DecodedCustomEntity`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CustomPolyline {
     pub points: Vec<[f64; 2]>,
@@ -308,7 +314,7 @@ pub struct CustomStroke {
     pub force_solid: bool,
 }
 
-/// Positioned text span emitted by a [`TarchDecodedEntity`] or its renderable hook.
+/// Positioned text span emitted by a [`DecodedCustomEntity`] or its renderable hook.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CustomTextSpan {
     pub text: String,
@@ -344,13 +350,13 @@ pub struct CustomOutline {
     pub closed: bool,
     pub width_mul: f32,
 }
-pub type OutlineFn = fn(&TarchDecodedEntity) -> Option<CustomOutline>;
+pub type OutlineFn = fn(&DecodedCustomEntity) -> Option<CustomOutline>;
 static CUSTOM_OUTLINE: std::sync::OnceLock<OutlineFn> = std::sync::OnceLock::new();
 pub fn register_custom_outline(f: OutlineFn) {
     let _ = CUSTOM_OUTLINE.set(f);
 }
 
-pub type RenderableFn = fn(&TarchDecodedEntity, f64, bool) -> DecodedCustomRenderable;
+pub type RenderableFn = fn(&DecodedCustomEntity, f64, bool) -> DecodedCustomRenderable;
 static CUSTOM_RENDERABLE: std::sync::OnceLock<RenderableFn> = std::sync::OnceLock::new();
 pub fn register_custom_renderable(f: RenderableFn) {
     let _ = CUSTOM_RENDERABLE.set(f);
@@ -374,7 +380,7 @@ fn enabler_registry() -> Option<&'static cad_plugin_api::EnablerRegistry> {
 
 /// Hydrate the rich kernel decode record an enabler embeds in its output under
 /// the domain-agnostic [`cad_plugin_api::ENABLER_RICH_RECORD_KEY`] semantic key.
-fn hydrate_rich_decode(out: &cad_plugin_api::EnablerOutput) -> Option<TarchDecodedEntity> {
+fn hydrate_rich_decode(out: &cad_plugin_api::EnablerOutput) -> Option<DecodedCustomEntity> {
     let v = out.semantic_props.get(cad_plugin_api::ENABLER_RICH_RECORD_KEY)?;
     serde_json::from_value(v.clone()).ok()
 }
@@ -589,18 +595,23 @@ fn intern_decoded_from(source: Option<&str>) -> &'static str {
 
 /// Deterministically decode a single custom entity via the registered [`cad_plugin_api::EnablerRegistry`]
 /// for kernel SceneIR/normalize use.
-pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
-    decode_single_tarch_dxf_entity_scaled(ent, 1.0)
+pub fn decode_single_custom_dxf_entity(ent: &EntityType) -> Option<DecodedCustomEntity> {
+    decode_single_custom_dxf_entity_scaled(ent, 1.0)
+}
+
+/// Backward-compatible alias for [`decode_single_custom_dxf_entity`].
+pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<DecodedCustomEntity> {
+    decode_single_custom_dxf_entity(ent)
 }
 
 /// Scale-aware variant: `dim_scale` is the drawing's own $DIMSCALE. Raw-family
 /// multileader heights are stored as paper millimetres and must be scaled by it;
 /// every other decode path is scale-independent, so passing 1.0 only affects
 /// those raw-family multileaders.
-pub fn decode_single_tarch_dxf_entity_scaled(
+pub fn decode_single_custom_dxf_entity_scaled(
     ent: &EntityType,
     dim_scale: f64,
-) -> Option<TarchDecodedEntity> {
+) -> Option<DecodedCustomEntity> {
     let reg = enabler_registry()?;
     let handle = format!("{:X}", ent.common().handle.value());
     let layer = ent.common().layer.clone();
@@ -646,7 +657,7 @@ pub fn decode_single_tarch_dxf_entity_scaled(
     let enabler = reg.lookup(&dxf_name, "")?;
     let mut dec = match enabler.decode_rich_entity(&view) {
         cad_plugin_api::RichDecodeOutcome::Decoded(boxed) => {
-            *boxed.downcast::<TarchDecodedEntity>().ok()?
+            *boxed.downcast::<DecodedCustomEntity>().ok()?
         }
         cad_plugin_api::RichDecodeOutcome::Empty => return None,
         cad_plugin_api::RichDecodeOutcome::Unsupported => {
@@ -669,6 +680,14 @@ pub fn decode_single_tarch_dxf_entity_scaled(
             .is_some_and(|b| !b.is_empty());
     }
     Some(dec)
+}
+
+/// Backward-compatible alias for [`decode_single_custom_dxf_entity_scaled`].
+pub fn decode_single_tarch_dxf_entity_scaled(
+    ent: &EntityType,
+    dim_scale: f64,
+) -> Option<DecodedCustomEntity> {
+    decode_single_custom_dxf_entity_scaled(ent, dim_scale)
 }
 
 // ===========================================================================
@@ -947,11 +966,11 @@ pub fn tolerance_display(ctx: &crate::decode_ctx::DocDecodeCtx, raw: &str) -> St
 mod dimension_chain_tests {
     use super::*;
 
-    fn dimension_entity() -> TarchDecodedEntity {
-        TarchDecodedEntity {
+    fn dimension_entity() -> DecodedCustomEntity {
+        DecodedCustomEntity {
             handle: "1".to_string(),
             dxf_class: "TCH_DIMENSION2".to_string(),
-            kind: TarchEntityKind::Dimension,
+            kind: CustomEntityKind::Dimension,
             layer: "DIM".to_string(),
             has_proxy_graphics: false,
             decoded_from: "test",

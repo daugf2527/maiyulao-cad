@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useState } from 'react'
-import { osFrom } from '../../lib/platform.ts'
+import { ASK_KEY, osFrom } from '../../lib/platform.ts'
 import { findCommand, isOther, suggest, type CommandId } from '../../lib/commands.ts'
 import type { Aid } from '../../lib/types.ts'
 
@@ -18,6 +18,8 @@ type Options = {
   onDelete: () => void
   onSelectAll: () => void
   onAid: (aid: Aid) => void
+  /** Goes to the chat with the AI. */
+  onAsk: () => void
 }
 
 const TYPED = /^[a-z0-9.,@#<+-]$/i
@@ -79,6 +81,7 @@ export function useCommandLine(options: Options) {
       return () => setCursor(next % offers.length)
     }
     if (key === '?' || key === 'F1') return () => onRun('help')
+    if (key === ASK_KEY) return options.onAsk
     const aid = AIDS[key]
     if (aid) return () => options.onAid(aid)
     return TYPED.test(key) ? () => write(typed + key.toUpperCase()) : undefined
@@ -97,7 +100,7 @@ export function useCommandLine(options: Options) {
     if (event.defaultPrevented || event.altKey || event.isComposing) return
     // An open dialog, menu or text box keeps the keyboard to itself.
     if (document.querySelector('dialog[open], [role=menu]')) return
-    if (event.target instanceof Element && event.target.closest('input, textarea')) return
+    if (event.target instanceof Element && event.target.closest('input, textarea, [data-keeps-keys]')) return
     const action = event.metaKey || event.ctrlKey ? onCommandKey(event) : onPlainKey(event)
     if (!action) return
     event.preventDefault()
