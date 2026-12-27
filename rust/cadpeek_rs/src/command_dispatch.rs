@@ -1101,6 +1101,7 @@ pub fn audit_all_layouts<'a>(
                 native: None,
                 context: None,
                 line_faces: None,
+                spec_audit: None,
             });
             body.layouts_data.push(
                 serde_json::to_value(AuditLayoutItemEnvelope { ok: true, body: item })
@@ -1260,6 +1261,7 @@ pub fn build_audit_layout_value(
         native: None,
         context: None,
         line_faces: None,
+        spec_audit: None,
     });
     let val = serde_json::to_value(&AuditLayoutItemEnvelope { ok: true, body })
         .map_err(|e| CadError::runtime(format!("Failed serializing audit result: {e}")))?;
@@ -1824,6 +1826,7 @@ pub fn pyo3_audit_json(
             native: Some(&native),
             context: envelope.as_ref(),
             line_faces: None,
+            spec_audit: None,
         });
         serde_json::to_string(&ResponseEnvelope::new(
             crate::request_doc_id_or_derive(path),

@@ -38,6 +38,9 @@ pub use cad_kernel::format_units;
 pub use cad_scene_ir::hatch_table;
 pub mod drawing;
 mod writeback;
+pub use writeback::spec_audit::{
+    audit_dxf_spec, audit_dxf_spec_path, SpecAuditReport, SpecFinding, SpecSeverity,
+};
 pub mod health_annotate;
 pub use cad_json_projection as json_projection;
 pub use cad_render_assets::lazy_font;

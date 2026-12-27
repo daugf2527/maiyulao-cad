@@ -829,6 +829,7 @@ pub struct AuditLayoutBodyOpts<'a> {
     pub native: Option<&'a AuditNativeEnrichments>,
     pub context: Option<&'a ContextEnvelope>,
     pub line_faces: Option<Value>,
+    pub spec_audit: Option<Value>,
 }
 
 /// Zero-copy strongly-typed single-layout `audit` body preserving exact wire key order:
@@ -923,6 +924,8 @@ pub struct AuditLayoutBody<'a> {
     pub axis_grid_summary: Option<AxisGridSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_faces: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_audit: Option<Value>,
 }
 
 impl<'a> AuditLayoutBody<'a> {
@@ -1038,6 +1041,7 @@ impl<'a> AuditLayoutBody<'a> {
             context: opts.context,
             axis_grid_summary: opts.axis_grid_summary,
             line_faces: opts.line_faces,
+            spec_audit: opts.spec_audit,
         }
     }
 }
@@ -2708,6 +2712,7 @@ mod tests {
             native: None,
             context: None,
             line_faces: None,
+            spec_audit: None,
         });
         let env = ResponseEnvelope::new(Some("audit-tok-1".to_string()), body);
         let mut val = serde_json::to_value(&env).expect("serialize AuditLayoutBody");

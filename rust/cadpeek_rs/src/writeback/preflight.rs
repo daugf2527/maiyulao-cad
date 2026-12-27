@@ -821,6 +821,18 @@ pub(crate) fn prepare_document_for_write(
             );
         }
     }
+    let spec_report = super::spec_audit::audit_dxf_spec(doc);
+    if spec_report.error_count > 0 {
+        degraded_reasons.push(format!("dxf_spec_violations({})", spec_report.error_count));
+        write_warnings.extend(
+            spec_report
+                .findings
+                .iter()
+                .filter(|f| f.severity == super::spec_audit::SpecSeverity::Error)
+                .take(10)
+                .map(|f| format!("{} ({} {} DXF {}): {}", f.code, f.section, f.handle, f.group_code, f.message)),
+        );
+    }
     if opts.strict_lossless && !degraded_reasons.is_empty() {
         return Err(crate::CadError::lossy_write_refused(format!(
             "refusing to publish '{}' under --strict-lossless ({}).",

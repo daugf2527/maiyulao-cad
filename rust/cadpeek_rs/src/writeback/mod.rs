@@ -14,6 +14,7 @@ mod preflight;
 pub(crate) mod r12;
 mod r12_handles;
 pub(crate) mod references;
+pub mod spec_audit;
 
 pub(crate) use conservation::{
     close, near, same_attributes, same_block_identity, same_common, same_owned, same_entity_geometry, same_review, same_spline_shape,

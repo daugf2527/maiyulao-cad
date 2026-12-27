@@ -1142,6 +1142,9 @@ AI AGENT NOTES:
         /// Report LINE-only faces before gap repair, hole deduction and area filters.
         #[arg(long, requires = "json")]
         line_faces: bool,
+        /// Check Autodesk DXF/DWG specification invariants (HATCH 453/SplineEdge, APPID, symbol names, MTEXT/ELLIPSE/SPLINE, orphan dictionaries)
+        #[arg(long)]
+        spec: bool,
         /// Audit rule domain profile: core | auto | aec | mcad
         #[arg(long, default_value = "core", value_parser = ["core", "auto", "aec", "mcad"])]
         domain: String,
@@ -4045,6 +4048,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             no_rotate,
             domain,
             line_faces,
+            spec,
             standards,
             layer_state,
             lisp,
@@ -4210,6 +4214,12 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             } else {
                                 None
                             };
+                            let spec_audit_val = if spec {
+                                let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
+                                Some(serde_json::to_value(&report).map_err(|e| CadError::runtime(e.to_string()))?)
+                            } else {
+                                None
+                            };
                             let doc_id = _rust_core::request_doc_id_or_derive(&file);
                             let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
                                 res: &res,
@@ -4225,6 +4235,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                                 native: Some(&native),
                                 context: envelope.as_ref(),
                                 line_faces: line_faces_val,
+                                spec_audit: spec_audit_val,
                             });
                             let env = ResponseEnvelope::new(doc_id, body);
                             print_json_pretty(&env)?;
@@ -4249,6 +4260,15 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                                 res.total_net_area_cad
                             );
                             print_audit_native(&native);
+                            if spec {
+                                let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
+                                println!(
+                                    "DXF Spec    : {} errors, {} warnings{}",
+                                    report.error_count,
+                                    report.warning_count,
+                                    if report.truncated { " (truncated)" } else { "" }
+                                );
+                            }
                         }
                     } else {
                         if save_context {
@@ -4273,6 +4293,15 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             res.overlay_shapes_count,
                             res.total_net_area_cad
                         );
+                        if spec {
+                            let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
+                            println!(
+                                "DXF Spec    : {} errors, {} warnings{}",
+                                report.error_count,
+                                report.warning_count,
+                                if report.truncated { " (truncated)" } else { "" }
+                            );
+                        }
                         for a in res.dim_anomalies.iter().take(15) {
                             println!(
                                 "  [DIM {}] handle={} shown=\"{}\" measured={:.2} ratio={:?}",
