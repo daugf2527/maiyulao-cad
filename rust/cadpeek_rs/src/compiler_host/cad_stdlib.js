@@ -577,9 +577,9 @@ class Drawing {
       o = x2;
       __checkKeys("line", o, __COMMON_OPT_KEYS);
     } else if (x1 && typeof x1 === "object") {
-      __checkKeys("line", x1, ["from", "to"].concat(__COMMON_OPT_KEYS));
       fromPt = __checkPt(x1.from, "line.from");
       toPt = __checkPt(x1.to, "line.to");
+      __checkKeys("line", x1, ["from", "to"].concat(__COMMON_OPT_KEYS));
       o = x1;
     } else {
       fromPt = __checkPt([x1, y1], "line.from");
@@ -601,9 +601,9 @@ class Drawing {
       o = r;
       __checkKeys("circle", o, __COMMON_OPT_KEYS);
     } else if (cx && typeof cx === "object") {
-      __checkKeys("circle", cx, ["center", "radius"].concat(__COMMON_OPT_KEYS));
       center = __checkPt(cx.center, "circle.center");
       radius = __checkPos(cx.radius, "circle.radius");
+      __checkKeys("circle", cx, ["center", "radius"].concat(__COMMON_OPT_KEYS));
       o = cx;
     } else {
       center = __checkPt([cx, cy], "circle.center");
