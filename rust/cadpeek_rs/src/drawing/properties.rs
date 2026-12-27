@@ -152,7 +152,7 @@ pub(super) enum EntityTransparency {
 fn parse_transparency_percent(p: f64) -> Result<Transparency, crate::CadError> {
     if !p.is_finite() || !(0.0..=90.0).contains(&p) || (p - p.round()).abs() > 1e-8 {
         return Err(crate::CadError::invalid_args(
-            "transparency must be an integer percent 0..90",
+            "transparency must be an integer percent 0..90 (0 = opaque, 90 = most transparent). Fix: pass e.g. transparency: 50 or \"50%\"",
         ));
     }
     Ok(Transparency::from_percent_points(p.round()))
@@ -168,14 +168,14 @@ impl EntityTransparency {
                     .strip_suffix('%')
                     .ok_or_else(|| {
                         crate::CadError::invalid_args(
-                            "layer transparency must be an integer percent 0..90",
+                            "layer transparency must be an integer percent 0..90 (layers cannot use \"ByLayer\"/\"ByBlock\"). Fix: pass e.g. transparency: 50 or \"50%\"",
                         )
                     })?
                     .trim()
                     .parse::<f64>()
                     .map_err(|_| {
                         crate::CadError::invalid_args(
-                            "layer transparency must be an integer percent 0..90",
+                            "layer transparency must be an integer percent 0..90 (layers cannot use \"ByLayer\"/\"ByBlock\"). Fix: pass e.g. transparency: 50 or \"50%\"",
                         )
                     })?;
                 parse_transparency_percent(num)
@@ -198,14 +198,14 @@ impl EntityTransparency {
                     .strip_suffix('%')
                     .ok_or_else(|| {
                         crate::CadError::invalid_args(
-                            "transparency must be 0..90, \"ByLayer\" or \"ByBlock\"",
+                            "transparency must be 0..90, \"0%\"..\"90%\", \"ByLayer\", or \"ByBlock\". Fix: pass e.g. transparency: 50 or transparency: \"ByLayer\"",
                         )
                     })?
                     .trim()
                     .parse::<f64>()
                     .map_err(|_| {
                         crate::CadError::invalid_args(
-                            "transparency must be 0..90, \"ByLayer\" or \"ByBlock\"",
+                            "transparency must be 0..90, \"0%\"..\"90%\", \"ByLayer\", or \"ByBlock\". Fix: pass e.g. transparency: 50 or transparency: \"ByLayer\"",
                         )
                     })?;
                 parse_transparency_percent(num)
@@ -231,7 +231,7 @@ pub(super) fn layer_color(aci: u8, rgb: Option<[u8; 3]>) -> Result<Color, crate:
     }
     if aci == 0 {
         return Err(crate::CadError::invalid_args(
-            "layer color must be 1..255 or rgb [r, g, b]",
+            "layer color must be 1..255 or rgb [r, g, b]. Fix: pass e.g. color: 1 or rgb: [255, 0, 0]",
         ));
     }
     Ok(Color::from_index(aci.into()))
@@ -312,7 +312,7 @@ pub(super) fn apply(
     if let Some(color) = props.color {
         c.color = color
             .native()
-            .ok_or("color must be 1..255, \"ByLayer\", \"ByBlock\", or { rgb: [r, g, b] }")?;
+            .ok_or("color must be 1..255, \"ByLayer\", \"ByBlock\", or { rgb: [r, g, b] } (e.g. color: 1, \"ByLayer\", or { rgb: [255, 0, 0] })")?;
         // The DWG writer would otherwise store the color book entry again.
         c.color_name = None;
         c.color_book_handle = None;
@@ -403,7 +403,7 @@ pub(super) fn pattern(
         }
         if grad.colors.len() != 2 {
             return Err(format!(
-                "hatch gradient requires exactly 2 colors per DXF/DWG group code 453 specification (got {}); commercial CAD drops gradients with 3+ colors",
+                "hatch gradient requires exactly 2 colors per DXF/DWG group code 453 specification (got {}); commercial CAD drops gradients with 3+ colors. Fix: pass 2 stops e.g. colors: [{{ pos: 0, rgb: [r0, g0, b0] }}, {{ pos: 1, rgb: [r1, g1, b1] }}] (for 3+ color effects, split into adjacent 2-stop gradient hatches)",
                 grad.colors.len()
             ));
         }

@@ -772,6 +772,21 @@ pub(crate) fn append_render_doc_degraded_reasons(
     if !missing_shx.is_empty() {
         push_unique(format!("missing_shx_fonts({})", missing_shx.len()));
     }
+    let multi_stop_gradients = doc
+        .entities()
+        .filter(|e| {
+            matches!(
+                e,
+                acadrust::EntityType::Hatch(h)
+                    if h.gradient_color.enabled && h.gradient_color.colors.len() > 2
+            )
+        })
+        .count();
+    if multi_stop_gradients > 0 {
+        push_unique(format!(
+            "hatch_gradient_exceeds_2_colors({multi_stop_gradients}):reduce_to_2_stops_for_strict_cad_compatibility"
+        ));
+    }
 }
 
 /// Infer the owning layout name (`"Model"` or a PaperSpace layout) for a slice of layout entities.

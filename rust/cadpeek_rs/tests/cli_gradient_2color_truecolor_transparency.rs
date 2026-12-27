@@ -51,7 +51,12 @@ d.hatch([[0, 0], [100, 0], [100, 100], [0, 100]], {
 return d.save("bad3.dwg");
 "#,
     );
-    assert!(err3.contains("exactly 2 colors") && err3.contains("453"), "{err3}");
+    assert!(
+        err3.contains("exactly 2 colors")
+            && err3.contains("453")
+            && err3.contains("Fix: pass 2 stops"),
+        "{err3}"
+    );
 
     let err1 = eval_err(
         ws.path(),
@@ -185,7 +190,11 @@ d.line([0, 0], [10, 0], { layer: "BAD" });
 return d.save("bad.dxf");
 "#,
     );
-    assert!(bad_layer_tr.contains("layer transparency"), "{bad_layer_tr}");
+    assert!(
+        bad_layer_tr.contains("layer transparency")
+            && bad_layer_tr.contains("Fix: pass e.g. transparency: 50"),
+        "{bad_layer_tr}"
+    );
 
     let bad_pct = eval_err(
         ws.path(),
@@ -195,5 +204,68 @@ d.line([0, 0], [10, 0], { transparency: 95 });
 return d.save("bad_pct.dxf");
 "#,
     );
-    assert!(bad_pct.contains("0..90"), "{bad_pct}");
+    assert!(
+        bad_pct.contains("0..90") && bad_pct.contains("Fix: pass e.g. transparency: 50"),
+        "{bad_pct}"
+    );
+}
+
+#[test]
+fn render_warns_when_legacy_drawing_has_gradient_exceeding_two_colors() {
+    use acadrust::entities::hatch::{
+        BoundaryEdge, BoundaryPath, BoundaryPathFlags, Hatch, HatchGradientPattern, PolylineEdge,
+    };
+    use acadrust::{CadDocument, DxfWriter, Vector3};
+
+    let ws = hermetic_tempdir();
+    let dxf = ws.path().join("legacy3.dxf");
+    let png = ws.path().join("legacy3.png");
+    let mut doc = CadDocument::new();
+    let mut h = Hatch::solid();
+    let mut flags = BoundaryPathFlags::POLYLINE;
+    flags.set_external(true);
+    let mut bp = BoundaryPath::with_flags(flags);
+    bp.add_edge(BoundaryEdge::Polyline(PolylineEdge {
+        vertices: vec![
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(100.0, 0.0, 0.0),
+            Vector3::new(100.0, 100.0, 0.0),
+            Vector3::new(0.0, 100.0, 0.0),
+        ],
+        is_closed: true,
+    }));
+    h.add_path(bp);
+    let mut gp = HatchGradientPattern::new();
+    gp.enabled = true;
+    gp.name = "LINEAR".to_owned();
+    gp.add_color(0.0, Color::from_rgb(255, 0, 0));
+    gp.add_color(0.5, Color::from_rgb(0, 255, 0));
+    gp.add_color(1.0, Color::from_rgb(0, 0, 255));
+    h.gradient_color = gp;
+    doc.add_entity(EntityType::Hatch(Box::new(h))).expect("add hatch");
+    DxfWriter::new(&doc).write_to_file(&dxf).expect("write legacy3.dxf");
+
+    let out = _rust_core::render::render_file_with_options(
+        dxf.to_str().unwrap(),
+        png.to_str().unwrap(),
+        "Model",
+        false,
+        "light",
+        None,
+        400,
+        256,
+        None,
+        None,
+        false,
+        &[],
+        None,
+    )
+    .expect("render legacy3.dxf");
+    assert!(
+        out.degraded_reasons
+            .iter()
+            .any(|r| r.starts_with("hatch_gradient_exceeds_2_colors(1):")),
+        "expected 453>2 compatibility warning: {:?}",
+        out.degraded_reasons
+    );
 }
