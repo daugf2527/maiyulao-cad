@@ -5,7 +5,7 @@
 //! - **Unifont 1.0** (`AutoCAD-86 unifont 1.0\r\n\x1a`)
 //! - **BigFont 1.0** (`AutoCAD-86 bigfont 1.0\r\n\x1a` — GB2312/GBK/GB18030 CJK double-byte fonts)
 
-use acadrust::{CadDocument, EntityType, TextStyle};
+use acadrust::{CadDocument, EntityType, Handle, TextStyle};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
@@ -1211,6 +1211,8 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
     // Even a LINE can draw SHX shapes or text via a complex LTYPE (DXF 340).
     let mut direct_only = render_only && !doc.line_types.iter().any(|lt| lt.is_complex());
     let mut used_styles: HashSet<String> = HashSet::new();
+    let style_names: HashMap<Handle, &String> =
+        doc.text_styles.iter().map(|style| (style.handle, &style.name)).collect();
     for e in doc.entities() {
         let style = match e {
             EntityType::Text(t) => {
@@ -1232,7 +1234,14 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
                 direct_only = false;
                 match other {
                     EntityType::MText(m) => &m.style,
-                    EntityType::Dimension(d) => &d.base().style_name,
+                    EntityType::Dimension(d) => {
+                        let name = doc
+                            .dim_styles
+                            .get(&d.base().style_name)
+                            .and_then(|dim_style| style_names.get(&dim_style.dimtxsty_handle));
+                        let Some(name) = name else { continue };
+                        name
+                    }
                     EntityType::AttributeEntity(a) => &a.text_style,
                     EntityType::AttributeDefinition(a) => &a.text_style,
                     _ => continue,
@@ -1279,10 +1288,10 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
             if !is_ttf {
                 let stem = normalize_shx_key(primary);
                 let explicit_shx = lower.ends_with(".shx");
+                // A bare name means an SHX file. An unused style often holds a leftover one.
                 let check_primary = explicit_shx
-                    || (!stem.is_empty()
-                        && is_known_shx_stem(&stem)
-                        && (stem != "txt" || style_used));
+                    || (style_used && !lower.contains('.'))
+                    || (stem != "txt" && is_known_shx_stem(&stem));
                 if check_primary && !shx_ref_exists_on_disk(primary, reg) {
                     record_missing(primary);
                 }
@@ -1886,6 +1895,41 @@ mod tests {
         line.common.linetype = "SymbolsLine".into();
         doc.add_entity(EntityType::Line(line)).unwrap();
         assert_eq!(find_missing_render_shx_fonts_with_registry(&doc, &reg), inventory);
+    }
+
+    #[test]
+    fn used_style_with_a_bare_font_name_is_checked() {
+        use acadrust::entities::{Dimension, DimensionLinear, Text};
+        use acadrust::tables::DimStyle;
+        use acadrust::types::Vector3;
+
+        let reg = ShxFontRegistry::default();
+        let missing_with = |entity: Option<EntityType>| {
+            let mut doc = CadDocument::new();
+            let mut style = TextStyle::new("NOTE");
+            style.handle = doc.allocate_handle();
+            style.font_file = "absent_bare".into();
+            let mut dim_style = DimStyle::new("D1");
+            dim_style.dimtxsty_handle = style.handle;
+            doc.text_styles.add(style).unwrap();
+            doc.dim_styles.add(dim_style).unwrap();
+            if let Some(entity) = entity {
+                doc.add_entity(entity).unwrap();
+            }
+            find_missing_render_shx_fonts_with_registry(&doc, &reg)
+        };
+
+        let mut text = Text::default();
+        text.style = "NOTE".into();
+        let mut dimension = DimensionLinear::new(Vector3::ZERO, Vector3::ZERO);
+        dimension.base.style_name = "D1".into();
+        for entity in [
+            EntityType::Text(text),
+            EntityType::Dimension(Box::new(Dimension::Linear(dimension))),
+        ] {
+            assert_eq!(missing_with(Some(entity.clone())), ["absent_bare"], "{entity:?}");
+        }
+        assert!(missing_with(None).is_empty());
     }
 
     #[test]
