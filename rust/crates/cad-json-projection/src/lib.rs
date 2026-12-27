@@ -155,6 +155,11 @@ pub fn apply_inspect_token_budget_map(
     let mut pruned: Vec<String> = Vec::new();
     let mut hints: BTreeMap<String, String> = BTreeMap::new();
 
+    // First, so that every older field keeps the space it had under the same budget.
+    if obj.shift_remove("linetype_counts").is_some() {
+        pruned.push("linetype_counts".to_string());
+    }
+
     // Step 1: Drop redundant copies inside frames[] (preserving design_note_indices & compact frame meta)
     // and dynamic_fields.
     if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
@@ -420,12 +425,7 @@ pub fn apply_inspect_token_budget_map(
             pruned.push("elicitation_details".to_string());
         }
     }
-    for map_field in [
-        "layers_counts",
-        "aci_counts",
-        "linetype_counts",
-        "entity_types",
-    ] {
+    for map_field in ["layers_counts", "aci_counts", "entity_types"] {
         if cur_len(obj) <= max_bytes {
             break;
         }
@@ -788,6 +788,26 @@ mod tests {
         assert!(obj.contains_key("degraded_hints"));
         assert!(!obj.contains_key("layers_counts"));
         assert!(!obj.contains_key("active_layout"));
+    }
+
+    #[test]
+    fn linetype_counts_takes_no_budget_from_other_fields() {
+        for entries in [35, 40, 45, 60] {
+            let texts: Vec<Value> = (0..entries).map(|i| json!({"text": format!("T{i:030}")})).collect();
+            let older = json!({"texts": texts, "layers_counts": {"0": entries}, "entity_types": {"TEXT": entries}});
+            let mut newer = older.clone();
+            newer["linetype_counts"] = json!({"Continuous": entries});
+            let pruned = |mut v: Value| {
+                apply_inspect_token_budget_map(v.as_object_mut().unwrap(), 400, "a.dxf");
+                v
+            };
+            let (older, newer) = (pruned(older), pruned(newer));
+            for field in ["texts", "layers_counts", "entity_types"] {
+                assert_eq!(newer[field], older[field], "{field}, {entries} texts");
+            }
+            let hint = |v: &Value| v["retrieval_hints"]["texts"].clone();
+            assert_eq!(hint(&newer), hint(&older), "{entries} texts");
+        }
     }
 
     #[test]
