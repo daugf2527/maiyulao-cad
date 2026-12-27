@@ -57,8 +57,6 @@ include = [
     "README.md", "README_ZH.md", "LICENSE",
     { path = "rust/crates/geo-compat/Cargo.toml", format = "sdist" },
     { path = "rust/crates/geo-compat/src/*.rs", format = "sdist" },
-    { path = "rust/crates/geo-compat-033/Cargo.toml", format = "sdist" },
-    { path = "rust/crates/geo-compat-033/src/*.rs", format = "sdist" },
     { path = "rust/crates/rstar-compat/Cargo.toml", format = "sdist" },
     { path = "rust/crates/rstar-compat/src/*.rs", format = "sdist" },
     { path = "scripts/eval/agent_ab/compiler.d.ts", format = "sdist" },
