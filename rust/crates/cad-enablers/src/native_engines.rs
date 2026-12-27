@@ -351,8 +351,7 @@ fn field_owner_of(doc: &CadDocument, h: Handle) -> Option<Handle> {
         ObjectType::Dictionary(d) => Some(d.owner),
         ObjectType::Field(f) => Some(f.owner),
         ObjectType::Unknown { owner, .. } => Some(*owner),
-        ObjectType::Arch(object) => Some(object.owner),
-        _ => None,
+        other => other.toolset_record().map(|(_, object)| object.owner),
     }
 }
 

@@ -1605,13 +1605,13 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                         matches!(e, EntityType::Unknown(_) | EntityType::Extended(_))
                     })
                     && !doc.objects.values().any(|obj| {
-                        matches!(
-                            obj,
-                            ObjectType::ProxyObject(_)
-                                | ObjectType::Unknown { .. }
-                                | ObjectType::Arch(_)
-                                | ObjectType::ClassObject(_)
-                        )
+                        obj.toolset_record().is_some()
+                            || matches!(
+                                obj,
+                                ObjectType::ProxyObject(_)
+                                    | ObjectType::Unknown { .. }
+                                    | ObjectType::ClassObject(_)
+                            )
                     })
                 {
                     for range in &pf.unused_class_name_spans {
@@ -1826,7 +1826,7 @@ fn estimate_doc_bytes_inner(file_size_bytes: u64, doc: &CadDocument, is_pdf: boo
                 structural = structural.saturating_add(u.raw_dwg_data.as_ref().map_or(0, Vec::len));
             }
             EntityType::Extended(ex) => {
-                if let acadrust::entities::ExtendedEntityData::Arch(a) = &ex.data {
+                if let Some((_, a)) = ex.data.toolset_record() {
                     structural =
                         structural.saturating_add(a.raw_dwg_data.as_ref().map_or(0, Vec::len));
                 }
@@ -1839,10 +1839,12 @@ fn estimate_doc_bytes_inner(file_size_bytes: u64, doc: &CadDocument, is_pdf: boo
             acadrust::objects::ObjectType::Unknown { raw_dwg_data, .. } => {
                 structural = structural.saturating_add(raw_dwg_data.as_ref().map_or(0, Vec::len));
             }
-            acadrust::objects::ObjectType::Arch(a) => {
-                structural = structural.saturating_add(a.raw_dwg_data.as_ref().map_or(0, Vec::len));
+            other => {
+                if let Some((_, a)) = other.toolset_record() {
+                    structural =
+                        structural.saturating_add(a.raw_dwg_data.as_ref().map_or(0, Vec::len));
+                }
             }
-            _ => {}
         }
     }
     by_file_floor.max(structural)

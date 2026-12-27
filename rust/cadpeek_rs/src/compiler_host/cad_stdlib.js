@@ -1331,28 +1331,53 @@ class Drawing {
   }
 
   fillet(a, b, radius, opts) {
-    const o = opts || {};
-    __checkKeys("fillet", opts, ["picks", "id"]);
-    const op = { op: "fillet", refs: [__deriveRef(a), __deriveRef(b)], radius: radius };
+    let refs, r, rawOpts;
+    if (typeof b === "number") {
+      refs = [__deriveRef(a)];
+      r = b;
+      rawOpts = radius;
+    } else {
+      refs = [__deriveRef(a), __deriveRef(b)];
+      r = radius;
+      rawOpts = opts;
+    }
+    const o = rawOpts || {};
+    __checkKeys("fillet", rawOpts, ["picks", "all", "layer", "id"]);
+    const op = { op: "fillet", refs: refs, radius: r };
     if (Array.isArray(o.picks)) op.picks = o.picks.map(function (p, i) { return __checkPt(p, "fillet.picks[" + i + "]"); });
+    if (o.all === true) op.all = true;
+    if (typeof o.layer === "string") op.layer = o.layer;
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }
 
   chamfer(a, b, distance, opts) {
-    const o = opts || {};
-    __checkKeys("chamfer", opts, ["distance2", "picks", "id"]);
-    const op = { op: "chamfer", refs: [__deriveRef(a), __deriveRef(b)], distance: distance };
+    let refs, d, rawOpts;
+    if (typeof b === "number") {
+      refs = [__deriveRef(a)];
+      d = b;
+      rawOpts = distance;
+    } else {
+      refs = [__deriveRef(a), __deriveRef(b)];
+      d = distance;
+      rawOpts = opts;
+    }
+    const o = rawOpts || {};
+    __checkKeys("chamfer", rawOpts, ["distance2", "picks", "all", "layer", "id"]);
+    const op = { op: "chamfer", refs: refs, distance: d };
     if (__isFiniteNum(o.distance2)) op.distance2 = o.distance2;
     if (Array.isArray(o.picks)) op.picks = o.picks.map(function (p, i) { return __checkPt(p, "chamfer.picks[" + i + "]"); });
+    if (o.all === true) op.all = true;
+    if (typeof o.layer === "string") op.layer = o.layer;
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }
 
   offset(target, distance, side, opts) {
     const o = opts || {};
-    __checkKeys("offset", opts, ["id"]);
+    __checkKeys("offset", opts, ["corners", "id"]);
     const op = { op: "offset", ref: __deriveRef(target), distance: distance, side: String(side) };
+    if (o.corners !== undefined) op.corners = String(o.corners);
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }

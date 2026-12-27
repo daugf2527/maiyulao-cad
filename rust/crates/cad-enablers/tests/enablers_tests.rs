@@ -1,4 +1,5 @@
-use acadrust::classes::{arch, civil, DxfClass};
+use acadrust::classes::aec::{arch, civil};
+use acadrust::classes::DxfClass;
 use acadrust::document::FieldDef;
 use acadrust::entities::{
     AttributeEntity, EntityType, Insert, Line, MText, Underlay, UnderlayDisplayFlags,

@@ -4,6 +4,7 @@
 use super::{storage, CadDocument, CadError, Handle, Index};
 use crate::{cad_trace, drawing::batch::Batch};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 pub(in crate::drawing) fn trace_edit(
     doc: &CadDocument,
@@ -79,16 +80,46 @@ fn record(
             }
         }
     }
+    let mut by_etype: BTreeMap<String, usize> = BTreeMap::new();
+    let mut model_entities = 0usize;
     if !editing {
         for e in doc.model_space_entities() {
             let h = e.common().handle;
+            let etype = e.as_entity().entity_type();
+            let layer: String = e
+                .common()
+                .layer
+                .chars()
+                .filter(|c| *c != '\n' && *c != '\r')
+                .take(64)
+                .collect();
+            model_entities += 1;
+            *by_etype.entry(etype.to_owned()).or_insert(0) += 1;
             cad_trace::emit_entity(
                 "draw.saved",
                 &format!("{:032x}", ids.id(h)),
-                json!({"handle":format!("{:X}", h.value()),"published":published}),
+                json!({
+                    "handle": format!("{:X}", h.value()),
+                    "published": published,
+                    "etype": etype,
+                    "layer": layer,
+                }),
             );
         }
     }
+    cad_trace::emit(
+        "draw.summary",
+        json!({
+            "published": published,
+            "editing": editing,
+            "changes": batch.changes.len(),
+            "created": batch.created_count(),
+            "modified": batch.modified.len(),
+            "deleted": batch.deleted.len(),
+            "model_entities": model_entities,
+            "by_etype": by_etype,
+        }),
+    );
     Ok(())
 }
 

@@ -15,12 +15,12 @@ enum Nesting {
 }
 
 #[derive(Clone, Copy)]
-struct Ring {
+pub(super) struct Ring {
     center: Vector2,
     radius: f64,
 }
 
-fn circle(doc: &CadDocument, h: Handle) -> Result<Ring, CadError> {
+pub(super) fn circle(doc: &CadDocument, h: Handle) -> Result<Ring, CadError> {
     let Some(EntityType::Circle(c)) = doc.get_entity(h) else {
         return Err(CadError::invalid_args("expected a circular support"));
     };
@@ -86,7 +86,7 @@ fn translate_extremum(x: f64, sign: f64, a: Ring, b: Ring, picked: bool) -> Resu
     Ok(moved)
 }
 
-fn relocate(path: &mut BoundaryPath, a: Ring, b: Ring) -> Result<(), CadError> {
+pub(super) fn relocate(path: &mut BoundaryPath, a: Ring, b: Ring) -> Result<(), CadError> {
     match path.edges.as_mut_slice() {
         [BoundaryEdge::CircularArc(arc)]
             if arc.center == a.center
