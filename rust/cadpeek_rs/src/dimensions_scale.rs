@@ -639,17 +639,40 @@ pub(crate) fn mtext_entity_visual_center_wcs(
     };
     // An oversized single token (e.g. a date) does not wrap character by
     // character. Inventing rows here moves the center into another cell (#55).
-    let explicit_lines = txt.lines().count().max(1);
+    let clamped_wf = cad_kernel::clamp_cad_width_factor(eff_wf);
+    let preserved_lines = if m.common.xdictionary_handle.is_none() {
+        let parsed = cad_kernel::parse_mtext_spans_with_decoder(&m.value, "", None, |p, _| {
+            p.to_string()
+        });
+        cad_kernel::mtext_lines_preserving_blanks(&parsed)
+    } else {
+        Vec::new()
+    };
+    let owned_lines: Vec<&str> = if preserved_lines.is_empty() {
+        txt.lines().collect()
+    } else {
+        preserved_lines.iter().map(String::as_str).collect()
+    };
+    let explicit_lines = owned_lines.len().max(1);
     let n_lines = if m.rectangle_width.is_finite()
         && m.rectangle_width > h * 0.5
         && raw_w > m.rectangle_width
         && !plain_mtext_tokens(m, txt)
     {
-        ((raw_w / m.rectangle_width).ceil() as usize).max(explicit_lines)
+        owned_lines
+            .iter()
+            .map(|l| {
+                cad_kernel::wrap_line_count(l.trim(), m.rectangle_width, |ch| {
+                    cad_kernel::cad_char_em_advance(ch) * h * clamped_wf
+                })
+            })
+            .sum::<usize>()
+            .max(explicit_lines)
     } else {
         explicit_lines
     };
-    let total_h = (n_lines as f64) * h * 1.25;
+    let total_h =
+        cad_kernel::mtext_total_height(h, n_lines, m.line_spacing_style, m.line_spacing_factor);
     let dx = (0.5 - align_x) * vis_w;
     let dy = (0.5 - align_y) * total_h;
     let cr = m.rotation.cos();
@@ -2027,7 +2050,17 @@ mod tests {
             let txt = strip_mtext_formatting(raw);
             let (x, y) = mtext_entity_visual_center_wcs(&m, &txt, &styles);
             assert_eq!(x, 0.9, "keep the existing horizontal estimate");
-            assert!((y + 0.5 * lines as f64 * m.height * 1.25).abs() < 1e-9);
+            assert!(
+                (y + 0.5
+                    * cad_kernel::mtext_total_height(
+                        m.height,
+                        lines,
+                        m.line_spacing_style,
+                        m.line_spacing_factor
+                    ))
+                .abs()
+                    < 1e-9
+            );
         }
     }
 
@@ -2040,7 +2073,17 @@ mod tests {
         let check_wrapped = |m: &acadrust::entities::MText| {
             let txt = strip_mtext_formatting(&m.value);
             let (_, y) = mtext_entity_visual_center_wcs(m, &txt, &HashMap::new());
-            assert!(y < -0.5 * m.height * 1.25, "unexpected single line: {}", m.value);
+            assert!(
+                y < -0.5
+                    * cad_kernel::mtext_total_height(
+                        m.height,
+                        1,
+                        m.line_spacing_style,
+                        m.line_spacing_factor
+                    ),
+                "unexpected single line: {}",
+                m.value
+            );
         };
         for raw in ["WW WW WW", "标题文字", r"{\C1;31-10-2026}"] {
             m.value = raw.into();
