@@ -563,7 +563,16 @@ pub(super) fn add_item(
             text_override,
         )?,
     };
-    super::properties::apply(doc, &mut e, item.lineweight, item.color, item.linetype)?;
+    super::properties::apply(
+        doc,
+        &mut e,
+        super::properties::EntityProps {
+            lineweight: item.lineweight,
+            color: item.color,
+            linetype: item.linetype,
+            transparency: item.transparency,
+        },
+    )?;
     e.common_mut().layer = layer;
     if let Some(h) = owner {
         e.common_mut().owner_handle = h;

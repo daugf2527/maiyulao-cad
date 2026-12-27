@@ -17,7 +17,7 @@ use super::{
     session::{self, parse_drawing_limits},
 };
 use crate::{cache_version::check_cancelled, writeback, CadError};
-use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
+use acadrust::{CadDocument, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::leaf_entity_bbox_mat4;
 use cad_scene_ir::transform::Mat4;
@@ -112,9 +112,9 @@ fn validate_request(req: &EditExtendedReq) -> Result<(usize, usize, usize), CadE
 
 fn add_new_layers(doc: &mut CadDocument, layers: Vec<LayerSpec>) -> Result<(), CadError> {
     for layer in layers {
-        if !valid_name(&layer.name) || layer.color == 0 {
+        if !valid_name(&layer.name) || (layer.rgb.is_none() && layer.color == 0) {
             return Err(CadError::invalid_args(format!(
-                "invalid layer '{}' (color must be 1..255)",
+                "invalid layer '{}' (color must be 1..255 or rgb [r, g, b])",
                 layer.name
             )));
         }
@@ -124,7 +124,8 @@ fn add_new_layers(doc: &mut CadDocument, layers: Vec<LayerSpec>) -> Result<(), C
                 layer.name
             )));
         }
-        let mut l = Layer::with_color(layer.name, Color::from_index(layer.color.into()));
+        let color = properties::layer_color(layer.color, layer.rgb)?;
+        let mut l = Layer::with_color(layer.name, color);
         if let Some(w) = layer.lineweight {
             l.line_weight = w.native().map_err(CadError::invalid_args)?;
         }
@@ -133,6 +134,12 @@ fn add_new_layers(doc: &mut CadDocument, layers: Vec<LayerSpec>) -> Result<(), C
         l.line_type = properties::line_type(doc, name).map_err(CadError::invalid_args)?;
         if let Some(plot) = layer.plot {
             l.is_plottable = plot;
+        }
+        if let Some(tr) = layer.transparency {
+            l.transparency = tr.native_layer()?;
+            if !l.transparency.is_opaque() {
+                properties::ensure_transparency_app_id(doc)?;
+            }
         }
         l.handle = doc.allocate_handle();
         doc.layers

@@ -4,7 +4,7 @@ use super::{
     schema::{LayerSpec, TextStyleSpec},
 };
 use crate::CadError;
-use acadrust::{tables::TextStyle, CadDocument, Color, Layer, Vector2};
+use acadrust::{tables::TextStyle, CadDocument, Layer, Vector2};
 use serde_json::Value;
 
 pub(super) fn new_document(
@@ -80,7 +80,8 @@ pub(super) fn set_dimension_height(doc: &mut CadDocument, h: f64) -> Result<(), 
 }
 
 pub(super) fn add_layer(doc: &mut CadDocument, layer: LayerSpec) -> Result<(), CadError> {
-    let mut l = Layer::with_color(layer.name, Color::from_index(layer.color.into()));
+    let color = super::properties::layer_color(layer.color, layer.rgb)?;
+    let mut l = Layer::with_color(layer.name, color);
     if let Some(w) = layer.lineweight {
         l.line_weight = w.native().map_err(CadError::invalid_args)?;
     }
@@ -89,6 +90,12 @@ pub(super) fn add_layer(doc: &mut CadDocument, layer: LayerSpec) -> Result<(), C
     }
     if let Some(plot) = layer.plot {
         l.is_plottable = plot;
+    }
+    if let Some(tr) = layer.transparency {
+        l.transparency = tr.native_layer()?;
+        if !l.transparency.is_opaque() {
+            super::properties::ensure_transparency_app_id(doc)?;
+        }
     }
     l.handle = doc.allocate_handle();
     doc.layers

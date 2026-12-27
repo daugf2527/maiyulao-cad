@@ -389,9 +389,12 @@ class Drawing {
       this._ensureLayer(opts.layer);
       ent.layer = opts.layer;
     }
-    if (__isFiniteNum(opts.color)) ent.color = opts.color;
+    if (__isFiniteNum(opts.color) || typeof opts.color === "string" || (opts.color && typeof opts.color === "object")) {
+      ent.color = opts.color;
+    }
     if (opts.linetype) ent.linetype = opts.linetype;
     if (opts.lineweight !== undefined) ent.lineweight = opts.lineweight;
+    if (opts.transparency !== undefined) ent.transparency = opts.transparency;
     if (opts.id) ent.id = opts.id;
     return ent;
   }
@@ -405,8 +408,10 @@ class Drawing {
     const o = opts || {};
     const spec = this._layers[name] || { name: name, color: 7 };
     if (__isFiniteNum(o.color)) spec.color = o.color;
+    if (Array.isArray(o.rgb)) spec.rgb = o.rgb;
     if (o.linetype) spec.linetype = o.linetype;
     if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
+    if (o.transparency !== undefined) spec.transparency = o.transparency;
     if (typeof o.plot === "boolean") spec.plot = o.plot;
     if (this._layerOrder.indexOf(name) === -1) {
       this._layerOrder.push(name);

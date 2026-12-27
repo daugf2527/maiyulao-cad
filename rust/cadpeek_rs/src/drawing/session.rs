@@ -605,20 +605,34 @@ impl NativeDrawingBuilder {
     pub(crate) fn define_layer(&mut self, spec: &Value) -> Result<(), String> {
         let layer: LayerSpec =
             Deserialize::deserialize(spec).map_err(|e| format!("layer: {e}"))?;
-        if !valid_name(&layer.name) || layer.color == 0 {
+        if !valid_name(&layer.name) || (layer.rgb.is_none() && layer.color == 0) {
             return Err(format!(
-                "invalid layer '{}' (color must be 1..255)",
+                "invalid layer '{}' (color must be 1..255 or rgb [r, g, b])",
                 layer.name
             ));
         }
         if self.doc.layers.contains(&layer.name) {
+            let color =
+                properties::layer_color(layer.color, layer.rgb).map_err(|e| e.message().to_owned())?;
+            let tr = layer
+                .transparency
+                .map(properties::EntityTransparency::native_layer)
+                .transpose()
+                .map_err(|e| e.message().to_owned())?;
+            if tr.is_some_and(|t| !t.is_opaque()) {
+                properties::ensure_transparency_app_id(&mut self.doc)
+                    .map_err(|e| e.message().to_owned())?;
+            }
             if let Some(existing) = self.doc.layers.get_mut(&layer.name) {
-                existing.color = Color::from_index(layer.color.into());
+                existing.color = color;
                 if let Some(w) = layer.lineweight {
                     existing.line_weight = w.native()?;
                 }
                 if let Some(plot) = layer.plot {
                     existing.is_plottable = plot;
+                }
+                if let Some(t) = tr {
+                    existing.transparency = t;
                 }
             }
             if let Some(name) = layer.linetype {

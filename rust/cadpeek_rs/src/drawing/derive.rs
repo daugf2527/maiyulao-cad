@@ -88,6 +88,7 @@ enum Command {
         lineweight: Option<Weight>,
         color: Option<properties::EntityColor>,
         linetype: Option<String>,
+        transparency: Option<properties::EntityTransparency>,
         value: Option<String>,
         text_override: Option<String>,
         offset: Option<f64>,
@@ -166,6 +167,7 @@ struct Appearance {
     lineweight: Option<Weight>,
     color: Option<properties::EntityColor>,
     linetype: Option<String>,
+    transparency: Option<properties::EntityTransparency>,
 }
 
 impl Appearance {
@@ -179,7 +181,16 @@ impl Appearance {
             e.common_mut().layer = layer.name.clone();
             e.common_mut().layer_handle = Some(layer.handle);
         }
-        properties::apply(doc, e, self.lineweight, self.color, self.linetype)
+        properties::apply(
+            doc,
+            e,
+            properties::EntityProps {
+                lineweight: self.lineweight,
+                color: self.color,
+                linetype: self.linetype,
+                transparency: self.transparency,
+            },
+        )
     }
 
     /// Change only the appearance of `h`. Its geometry and links stay as they are, so the edit
@@ -550,7 +561,7 @@ pub(super) fn apply(
         }
         Command::Set {
             handle_hex, attributes, dynamic_params, layer, lineweight, color,
-            linetype, value, text_override, offset, from, to, expected_old,
+            linetype, transparency, value, text_override, offset, from, to, expected_old,
         } => {
             let h = handle(&handle_hex)?;
             if let Some(expected) = &expected_old {
@@ -566,13 +577,14 @@ pub(super) fn apply(
                 )?;
             }
             if let Some(dyn_params) = dynamic_params {
-                if [attributes.is_some(), layer.is_some(), lineweight.is_some(), color.is_some(), linetype.is_some(), value.is_some(), text_override.is_some(), offset.is_some(), from.is_some(), to.is_some()].into_iter().any(|b| b) { return Err("set dynamic_params separately from other properties".into()); }
+                if [attributes.is_some(), layer.is_some(), lineweight.is_some(), color.is_some(), linetype.is_some(), transparency.is_some(), value.is_some(), text_override.is_some(), offset.is_some(), from.is_some(), to.is_some()].into_iter().any(|b| b) { return Err("set dynamic_params separately from other properties".into()); }
                 super::dyn_block_eval::apply_dynamic_params(doc, batch, h, &dyn_params).map_err(|e| e.message().to_owned())?;
             } else if let Some(attributes) = attributes {
                 if layer.is_some()
                     || lineweight.is_some()
                     || color.is_some()
                     || linetype.is_some()
+                    || transparency.is_some()
                     || value.is_some()
                     || text_override.is_some()
                     || offset.is_some()
@@ -586,7 +598,7 @@ pub(super) fn apply(
                 replace(doc, h, next)?;
                 batch.modified.insert(h);
             } else {
-                let look = Appearance { layer, lineweight, color, linetype };
+                let look = Appearance { layer, lineweight, color, linetype, transparency };
                 let dimension = matches!(doc.get_entity(h), Some(EntityType::Dimension(_)));
                 if dimension && value.is_some() {
                     return Err("value requires TEXT or MTEXT".into());

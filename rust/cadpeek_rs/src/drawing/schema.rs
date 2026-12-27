@@ -50,9 +50,11 @@ pub(super) struct LayerSpec {
     /// ACI color; defaults to 7 (white/black) so a layer only needs a name (#259).
     #[serde(default = "default_layer_color")]
     pub(super) color: u8,
-    pub lineweight: Option<super::properties::Weight>,
-    pub linetype: Option<String>,
-    pub plot: Option<bool>,
+    pub(super) rgb: Option<[u8; 3]>,
+    pub(super) lineweight: Option<super::properties::Weight>,
+    pub(super) linetype: Option<String>,
+    pub(super) plot: Option<bool>,
+    pub(super) transparency: Option<super::properties::EntityTransparency>,
 }
 
 const fn default_layer_color() -> u8 {
@@ -84,6 +86,7 @@ pub(super) struct Item {
     pub lineweight: Option<super::properties::Weight>,
     pub color: Option<super::properties::EntityColor>,
     pub linetype: Option<String>,
+    pub transparency: Option<super::properties::EntityTransparency>,
     #[serde(flatten)]
     pub(super) shape: Shape,
 }

@@ -7,8 +7,8 @@ use acadrust::{
         hatch::{Hatch, HatchGradientPattern, HatchPattern, HatchPatternLine, HatchStyleType},
         TextHorizontalAlignment as H, TextVerticalAlignment as V,
     },
-    tables::{LineType, LineTypeElement},
-    types::LineWeight,
+    tables::{AppId, LineType, LineTypeElement},
+    types::{LineWeight, Transparency},
     CadDocument, Color, EntityType, Text, Vector2,
 };
 use serde::Deserialize;
@@ -110,12 +110,19 @@ impl Weight {
     }
 }
 
-/// Color of an entity: an ACI number, or a name to follow its layer or block.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RgbColor {
+    rgb: [u8; 3],
+}
+
+/// Color of an entity: an ACI number, a name to follow its layer or block, or TrueColor RGB.
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(super) enum EntityColor {
     Index(serde_json::Number),
     Name(String),
+    Rgb(RgbColor),
 }
 
 impl EntityColor {
@@ -128,8 +135,114 @@ impl EntityColor {
             Self::Name(s) if s.trim().eq_ignore_ascii_case("ByLayer") => Some(Color::ByLayer),
             Self::Name(s) if s.trim().eq_ignore_ascii_case("ByBlock") => Some(Color::ByBlock),
             Self::Name(_) => None,
+            Self::Rgb(RgbColor { rgb: [r, g, b] }) => Some(Color::from_rgb(*r, *g, *b)),
         }
     }
+}
+
+/// Transparency of an entity or layer: AutoCAD percentage 0..=90 (or "0%".."90%"),
+/// plus "ByLayer"/"ByBlock" for entities only.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum EntityTransparency {
+    Percent(f64),
+    Name(String),
+}
+
+fn parse_transparency_percent(p: f64) -> Result<Transparency, crate::CadError> {
+    if !p.is_finite() || !(0.0..=90.0).contains(&p) || (p - p.round()).abs() > 1e-8 {
+        return Err(crate::CadError::invalid_args(
+            "transparency must be an integer percent 0..90",
+        ));
+    }
+    Ok(Transparency::from_percent_points(p.round()))
+}
+
+impl EntityTransparency {
+    pub(super) fn native_layer(self) -> Result<Transparency, crate::CadError> {
+        match self {
+            Self::Percent(p) => parse_transparency_percent(p),
+            Self::Name(s) => {
+                let trimmed = s.trim();
+                let num = trimmed
+                    .strip_suffix('%')
+                    .ok_or_else(|| {
+                        crate::CadError::invalid_args(
+                            "layer transparency must be an integer percent 0..90",
+                        )
+                    })?
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| {
+                        crate::CadError::invalid_args(
+                            "layer transparency must be an integer percent 0..90",
+                        )
+                    })?;
+                parse_transparency_percent(num)
+            }
+        }
+    }
+
+    fn native_entity(self) -> Result<Transparency, crate::CadError> {
+        match self {
+            Self::Percent(p) => parse_transparency_percent(p),
+            Self::Name(s) => {
+                let trimmed = s.trim();
+                if trimmed.eq_ignore_ascii_case("ByLayer") {
+                    return Ok(Transparency::ByLayer);
+                }
+                if trimmed.eq_ignore_ascii_case("ByBlock") {
+                    return Ok(Transparency::ByBlock);
+                }
+                let num = trimmed
+                    .strip_suffix('%')
+                    .ok_or_else(|| {
+                        crate::CadError::invalid_args(
+                            "transparency must be 0..90, \"ByLayer\" or \"ByBlock\"",
+                        )
+                    })?
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| {
+                        crate::CadError::invalid_args(
+                            "transparency must be 0..90, \"ByLayer\" or \"ByBlock\"",
+                        )
+                    })?;
+                parse_transparency_percent(num)
+            }
+        }
+    }
+}
+
+pub(super) fn ensure_transparency_app_id(doc: &mut CadDocument) -> Result<(), crate::CadError> {
+    if doc.app_ids.contains("AcCmTransparency") {
+        return Ok(());
+    }
+    let mut app = AppId::new("AcCmTransparency");
+    app.handle = doc.allocate_handle();
+    doc.app_ids
+        .add(app)
+        .map_err(|e| crate::CadError::invalid_args(e.to_string()))
+}
+
+pub(super) fn layer_color(aci: u8, rgb: Option<[u8; 3]>) -> Result<Color, crate::CadError> {
+    if let Some([r, g, b]) = rgb {
+        return Ok(Color::from_rgb(r, g, b));
+    }
+    if aci == 0 {
+        return Err(crate::CadError::invalid_args(
+            "layer color must be 1..255 or rgb [r, g, b]",
+        ));
+    }
+    Ok(Color::from_index(aci.into()))
+}
+
+#[derive(Default)]
+pub(super) struct EntityProps {
+    pub(super) lineweight: Option<Weight>,
+    pub(super) color: Option<EntityColor>,
+    pub(super) linetype: Option<String>,
+    pub(super) transparency: Option<EntityTransparency>,
 }
 
 /// Add the linetypes of an edit. A name the drawing already has keeps its
@@ -187,26 +300,24 @@ pub(super) fn line_type(doc: &CadDocument, name: &str) -> Result<String, String>
 pub(super) fn apply(
     doc: &CadDocument,
     e: &mut EntityType,
-    w: Option<Weight>,
-    color: Option<EntityColor>,
-    lt: Option<String>,
+    props: EntityProps,
 ) -> Result<(), String> {
     let c = e.common_mut();
-    if let Some(w) = w {
+    if let Some(w) = props.lineweight {
         c.line_weight = match w.named() {
             Some(named) => named,
             None => w.native()?,
         };
     }
-    if let Some(color) = color {
+    if let Some(color) = props.color {
         c.color = color
             .native()
-            .ok_or("color must be 1..255, \"ByLayer\" or \"ByBlock\"")?;
+            .ok_or("color must be 1..255, \"ByLayer\", \"ByBlock\", or { rgb: [r, g, b] }")?;
         // The DWG writer would otherwise store the color book entry again.
         c.color_name = None;
         c.color_book_handle = None;
     }
-    if let Some(name) = lt {
+    if let Some(name) = props.linetype {
         let resolved = line_type(doc, &name)?;
         c.linetype = if resolved == "ByLayer" {
             String::new()
@@ -214,6 +325,9 @@ pub(super) fn apply(
             resolved
         };
         c.linetype_handle = None;
+    }
+    if let Some(tr) = props.transparency {
+        c.transparency = tr.native_entity().map_err(|e| e.message().to_owned())?;
     }
     Ok(())
 }
@@ -284,8 +398,14 @@ pub(super) fn pattern(
         if opts.custom_lines.is_some() || opts.name.is_some_and(|n| !n.eq_ignore_ascii_case("SOLID")) {
             return Err("gradient hatch cannot be combined with a line pattern".into());
         }
-        if !grad.angle_deg.is_finite() || !grad.shift.is_finite() || !(0.0..=1.0).contains(&grad.shift) || grad.colors.is_empty() || grad.colors.len() > 8 {
+        if !grad.angle_deg.is_finite() || !grad.shift.is_finite() || !(0.0..=1.0).contains(&grad.shift) {
             return Err("invalid hatch gradient parameters".into());
+        }
+        if grad.colors.len() != 2 {
+            return Err(format!(
+                "hatch gradient requires exactly 2 colors per DXF/DWG group code 453 specification (got {}); commercial CAD drops gradients with 3+ colors",
+                grad.colors.len()
+            ));
         }
         let grad_name = grad.name.trim().to_ascii_uppercase();
         if !matches!(grad_name.as_str(), "LINEAR" | "CYLINDER" | "SPHERICAL" | "HEMISPHERICAL" | "INVSPHERICAL" | "CURVED" | "INVCURVED" | "INVCYLINDER" | "INVHEMISPHERICAL") {
@@ -296,7 +416,7 @@ pub(super) fn pattern(
         gp.name = grad_name;
         gp.angle = grad.angle_deg.rem_euclid(360.0).to_radians();
         gp.shift = grad.shift;
-        gp.is_single_color = grad.colors.len() == 1;
+        gp.is_single_color = false;
         for entry in &grad.colors {
             let color = match (entry.aci, entry.rgb) {
                 (Some(aci @ 1..), None) => Color::from_index(aci.into()),

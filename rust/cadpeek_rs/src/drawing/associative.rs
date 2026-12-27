@@ -724,6 +724,7 @@ struct AssocHatchPayload {
     color: Option<super::properties::EntityColor>,
     linetype: Option<String>,
     lineweight: Option<super::properties::Weight>,
+    transparency: Option<super::properties::EntityTransparency>,
     pattern: Option<String>,
     pattern_scale: Option<f64>,
     pattern_angle: Option<f64>,
@@ -903,7 +904,16 @@ pub(super) fn create_from_refs(
         },
     )?;
     let mut entity = EntityType::Hatch(Box::new(hatch));
-    super::properties::apply(doc, &mut entity, payload.lineweight, payload.color, payload.linetype)?;
+    super::properties::apply(
+        doc,
+        &mut entity,
+        super::properties::EntityProps {
+            lineweight: payload.lineweight,
+            color: payload.color,
+            linetype: payload.linetype,
+            transparency: payload.transparency,
+        },
+    )?;
     entity.common_mut().layer = layer;
     if let Some(space) = batch.space() {
         entity.common_mut().owner_handle = space;

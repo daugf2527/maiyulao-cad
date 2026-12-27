@@ -1,0 +1,199 @@
+#![cfg(all(feature = "cli", feature = "agent-compiler"))]
+
+use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
+use acadrust::{types::Transparency, Color, DwgReader, DxfReader, EntityType};
+use serde_json::Value;
+use std::path::Path;
+
+fn hermetic_tempdir() -> tempfile::TempDir {
+    let ws = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(ws.path().join(".git")).expect("create .git boundary");
+    ws
+}
+
+fn eval(ws: &Path, code: &str) -> Value {
+    let opts = CompilerEvalOpts {
+        workspace: Some(ws.to_path_buf()),
+        filename: "color_tr_grad.js".to_owned(),
+        ..CompilerEvalOpts::default()
+    };
+    eval_cad_script(code, &opts).expect("eval script")["result"].clone()
+}
+
+fn eval_err(ws: &Path, code: &str) -> String {
+    let opts = CompilerEvalOpts {
+        workspace: Some(ws.to_path_buf()),
+        filename: "color_tr_grad_err.js".to_owned(),
+        ..CompilerEvalOpts::default()
+    };
+    eval_cad_script(code, &opts)
+        .expect_err("expected script error")
+        .to_string()
+}
+
+#[test]
+fn gradient_enforces_two_colors_for_dxf_453_compatibility() {
+    let ws = hermetic_tempdir();
+    let err3 = eval_err(
+        ws.path(),
+        r#"
+const d = new cad.Drawing({ units: "mm" });
+d.hatch([[0, 0], [100, 0], [100, 100], [0, 100]], {
+  gradient: {
+    name: "LINEAR",
+    colors: [
+      { pos: 0.0, rgb: [10, 20, 30] },
+      { pos: 0.5, rgb: [100, 120, 140] },
+      { pos: 1.0, rgb: [240, 250, 255] },
+    ],
+  },
+});
+return d.save("bad3.dwg");
+"#,
+    );
+    assert!(err3.contains("exactly 2 colors") && err3.contains("453"), "{err3}");
+
+    let err1 = eval_err(
+        ws.path(),
+        r#"
+const d = new cad.Drawing({ units: "mm" });
+d.hatch([[0, 0], [100, 0], [100, 100], [0, 100]], {
+  gradient: {
+    name: "LINEAR",
+    colors: [{ pos: 0.0, rgb: [10, 20, 30] }],
+  },
+});
+return d.save("bad1.dwg");
+"#,
+    );
+    assert!(err1.contains("exactly 2 colors") && err1.contains("453"), "{err1}");
+
+    let ok = eval(
+        ws.path(),
+        r#"
+const make = () => {
+  const d = new cad.Drawing({ units: "mm" });
+  d.hatch([[0, 0], [100, 0], [100, 100], [0, 100]], {
+    gradient: {
+      name: "SPHERICAL",
+      colors: [
+        { pos: 0.0, rgb: [255, 220, 80] },
+        { pos: 1.0, rgb: [40, 80, 200] },
+      ],
+    },
+  });
+  return d;
+};
+return { dxf: make().save("ok2.dxf").ok, dwg: make().save("ok2.dwg").ok };
+"#,
+    );
+    assert_eq!(ok["dxf"], true);
+    assert_eq!(ok["dwg"], true);
+
+    let dxf_text = std::fs::read_to_string(ws.path().join("ok2.dxf")).expect("read dxf");
+    let lines: Vec<&str> = dxf_text.lines().map(str::trim).collect();
+    let code_453: Vec<&str> = lines
+        .windows(2)
+        .filter(|w| w[0] == "453")
+        .map(|w| w[1])
+        .collect();
+    assert_eq!(code_453, vec!["2"], "DXF must encode group code 453 = 2");
+    let doc = DwgReader::from_file(ws.path().join("ok2.dwg"))
+        .expect("open dwg")
+        .read()
+        .expect("read dwg");
+    let hatch_count = doc
+        .entities()
+        .filter_map(|e| match e {
+            EntityType::Hatch(h) if h.gradient_color.enabled => Some(h.gradient_color.colors.len()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(hatch_count, vec![2]);
+}
+
+#[test]
+fn truecolor_and_transparency_roundtrip_in_dxf_and_dwg() {
+    let ws = hermetic_tempdir();
+    let res = eval(
+        ws.path(),
+        r#"
+const make = () => {
+  const d = new cad.Drawing({ units: "mm" });
+  d.layer("GLASS", { rgb: [12, 180, 240], transparency: 50 });
+  d.line([0, 0], [100, 0], { layer: "GLASS" });
+  d.line([0, 20], [100, 20], { layer: "GLASS", color: { rgb: [255, 80, 12] }, transparency: 20 });
+  d.line([0, 40], [100, 40], { layer: "GLASS", color: "ByBlock", transparency: "ByBlock" });
+  return d;
+};
+return { dxf: make().save("tc_tr.dxf").ok, dwg: make().save("tc_tr.dwg").ok };
+"#,
+    );
+    assert_eq!(res["dxf"], true);
+    assert_eq!(res["dwg"], true);
+
+    for (label, doc) in [
+        (
+            "dxf",
+            DxfReader::from_file(ws.path().join("tc_tr.dxf"))
+                .expect("open dxf")
+                .read()
+                .expect("read dxf"),
+        ),
+        (
+            "dwg",
+            DwgReader::from_file(ws.path().join("tc_tr.dwg"))
+                .expect("open dwg")
+                .read()
+                .expect("read dwg"),
+        ),
+    ] {
+        let glass = doc.layers.get("GLASS").expect("GLASS layer");
+        assert_eq!(glass.color, Color::from_rgb(12, 180, 240), "{label} layer rgb");
+        assert_eq!(
+            glass.transparency,
+            Transparency::from_percent_points(50.0),
+            "{label} layer transparency"
+        );
+        let mut lines: Vec<_> = doc
+            .model_space_entities()
+            .filter_map(|e| match e {
+                EntityType::Line(l) => Some(l),
+                _ => None,
+            })
+            .collect();
+        lines.sort_by(|a, b| a.start.y.total_cmp(&b.start.y));
+        assert_eq!(lines.len(), 3, "{label}");
+        assert_eq!(lines[0].common.color, Color::ByLayer, "{label}");
+        assert_eq!(lines[0].common.transparency, Transparency::ByLayer, "{label}");
+        assert_eq!(lines[1].common.color, Color::from_rgb(255, 80, 12), "{label}");
+        assert_eq!(
+            lines[1].common.transparency,
+            Transparency::from_percent_points(20.0),
+            "{label}"
+        );
+        assert_eq!(lines[2].common.color, Color::ByBlock, "{label}");
+        assert_eq!(lines[2].common.transparency, Transparency::ByBlock, "{label}");
+    }
+
+    let bad_layer_tr = eval_err(
+        ws.path(),
+        r#"
+const d = new cad.Drawing({ units: "mm" });
+d.layer("BAD", { transparency: "ByLayer" });
+d.line([0, 0], [10, 0], { layer: "BAD" });
+return d.save("bad.dxf");
+"#,
+    );
+    assert!(bad_layer_tr.contains("layer transparency"), "{bad_layer_tr}");
+
+    let bad_pct = eval_err(
+        ws.path(),
+        r#"
+const d = new cad.Drawing({ units: "mm" });
+d.line([0, 0], [10, 0], { transparency: 95 });
+return d.save("bad_pct.dxf");
+"#,
+    );
+    assert!(bad_pct.contains("0..90"), "{bad_pct}");
+}

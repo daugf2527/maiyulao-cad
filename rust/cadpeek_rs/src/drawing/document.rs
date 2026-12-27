@@ -104,9 +104,12 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
     let mut batch = Batch::new();
     super::properties::linetypes(&mut doc, d.linetypes)?;
     for layer in d.layers {
-        if !valid_name(&layer.name) || doc.layers.contains(&layer.name) || layer.color == 0 {
+        if !valid_name(&layer.name)
+            || doc.layers.contains(&layer.name)
+            || (layer.rgb.is_none() && layer.color == 0)
+        {
             return Err(format!(
-                "invalid or duplicate layer '{}' (color must be 1..255)",
+                "invalid or duplicate layer '{}' (color must be 1..255 or rgb [r, g, b])",
                 layer.name
             ));
         }
