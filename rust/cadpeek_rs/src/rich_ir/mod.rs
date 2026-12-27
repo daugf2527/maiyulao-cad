@@ -340,6 +340,17 @@ impl GradientFillMeta {
             vec![(0.0, self.color0), (1.0, self.color1)]
         };
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Per Autodesk AcDbHatch: SPHERICAL/HEMISPHERICAL evaluate t = 1 - r,
+        // placing stop 1.0 (color1) at the center (r = 0) and stop 0.0 (color0) at the edge (r = 1).
+        // INV* flips direction back via XOR so INVSPHERICAL/INVHEMISPHERICAL place color0 at center.
+        // Before the mirroring below: reversing its c0, c1, c0 would leave INVCYLINDER like CYLINDER.
+        if self.kind.is_radial() ^ self.inverted {
+            out = out
+                .into_iter()
+                .rev()
+                .map(|(p, c)| ((1.0 - p).clamp(0.0, 1.0), c))
+                .collect();
+        }
         if matches!(self.kind, GradientKind::Cylinder | GradientKind::Curved) && out.len() == 2 {
             // AutoCAD GFSHIFT (group code 461): 0.0 = centered (0.5), 1.0 = shifted left (~0.25).
             let mid = if self.shift.is_finite() && (0.0..=1.0).contains(&self.shift) {
@@ -350,16 +361,6 @@ impl GradientFillMeta {
             let c0 = out[0].1;
             let c1 = out[1].1;
             out = vec![(0.0, c0), (mid, c1), (1.0, c0)];
-        }
-        // Per Autodesk AcDbHatch: SPHERICAL/HEMISPHERICAL evaluate t = 1 - r,
-        // placing stop 1.0 (color1) at the center (r = 0) and stop 0.0 (color0) at the edge (r = 1).
-        // INV* flips direction back via XOR so INVSPHERICAL/INVHEMISPHERICAL place color0 at center.
-        if self.kind.is_radial() ^ self.inverted {
-            out = out
-                .into_iter()
-                .rev()
-                .map(|(p, c)| ((1.0 - p).clamp(0.0, 1.0), c))
-                .collect();
         }
         out
     }

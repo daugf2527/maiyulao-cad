@@ -3,7 +3,7 @@
 //!
 //! Eliminates lossy degradation across three high-frequency CAD PDF constructs:
 //! 1. Axial & radial PDF shadings (`/ShadingType 2` & `3`) -> native `HatchGradientPattern`
-//!    (`LINEAR`, `CYLINDER`, `SPHERICAL`), while mesh/patch shadings still fail closed.
+//!    (`LINEAR`, `CYLINDER`, `SPHERICAL`, `INVSPHERICAL`), while mesh/patch shadings still fail closed.
 //! 2. Linear/crosshatch PDF tiling patterns (`/PatternType 1`) -> native `HatchPatternLine`
 //!    families via unimodular $GL_2(\mathbb{Z})$ Bravais lattice reduction, while pictorial or
 //!    filled wallpaper tiles fail closed.
@@ -116,14 +116,16 @@ pub(crate) fn extract_pdf_gradient_spec(sp: &ShadingPattern) -> Option<PdfGradie
                 color1,
             })
         }
-        SvgGradientKind::Radial { .. } => {
+        SvgGradientKind::Radial { start_radius, end_radius, .. } => {
+            // SPHERICAL has color1 in the center, a PDF shading that grows has its first color there.
+            let name = if start_radius <= end_radius { "INVSPHERICAL" } else { "SPHERICAL" };
             let color1 = if rgb_max_diff(c_first, c_last) <= 4 && visible.len() >= 3 {
                 c_mid
             } else {
                 c_last
             };
             Some(PdfGradientSpec {
-                name: "SPHERICAL".to_string(),
+                name: name.to_string(),
                 angle_rad: 0.0,
                 color0: c_first,
                 color1,
