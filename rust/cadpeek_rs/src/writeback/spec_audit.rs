@@ -548,6 +548,10 @@ fn required_entity_version(e: &EntityType) -> Option<(&'static str, DxfVersion)>
     }
 }
 
+fn is_non_default_transparency(t: Transparency) -> bool {
+    matches!(t, Transparency::Explicit(v) if v != 0)
+}
+
 fn check_legacy_version_compat(doc: &CadDocument, report: &mut SpecAuditReport) {
     let ver = doc.version;
     if ver == DxfVersion::Unknown {
@@ -588,7 +592,7 @@ fn check_legacy_version_compat(doc: &CadDocument, report: &mut SpecAuditReport) 
                 message: format!("LAYER '{}' TrueColor requires AC1018+ (found {ver:?})", l.name),
             });
         }
-        if ver < DxfVersion::AC1024 && matches!(l.transparency, Transparency::Explicit(_)) {
+        if ver < DxfVersion::AC1024 && is_non_default_transparency(l.transparency) {
             report.push(SpecFinding {
                 code: "version_unsupported_transparency",
                 severity: SpecSeverity::Error,
@@ -650,7 +654,7 @@ fn check_legacy_version_compat(doc: &CadDocument, report: &mut SpecAuditReport) 
                 }
             }
         }
-        if ver < DxfVersion::AC1024 && matches!(c.transparency, Transparency::Explicit(_)) {
+        if ver < DxfVersion::AC1024 && is_non_default_transparency(c.transparency) {
             report.push(SpecFinding {
                 code: "version_unsupported_transparency",
                 severity: SpecSeverity::Error,
@@ -706,6 +710,11 @@ mod tests {
         doc.layers.add(xref_layer).expect("add REF|WALL");
         let report = audit_dxf_spec(&doc);
         assert!(report.is_clean(), "{report:?}");
+
+        // Default opaque transparency (Explicit(0)) is valid on pre-AC1024 layers/entities.
+        let ac2007 = CadDocument::with_version(DxfVersion::AC1021);
+        let ac2007_report = audit_dxf_spec(&ac2007);
+        assert!(ac2007_report.is_clean(), "{ac2007_report:?}");
     }
 
     #[test]
