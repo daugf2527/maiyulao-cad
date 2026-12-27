@@ -517,12 +517,21 @@ jobs:
             --corpus-dir "${RUNNER_TEMP}/cad-benchmark-corpus/corpus" \
             --jobs 4 \
             --out "${RUNNER_TEMP}/four_dim_pr_report.json"
+      - name: Run Autodesk DXF/DWG spec compliance gate (0 errors on generated + corpus report)
+        run: |
+          .venv/bin/python scripts/eval/dxf_spec_gate.py \
+            rust/cadpeek_rs/target/ci/maiyulao-cad \
+            --corpus-dir "${RUNNER_TEMP}/cad-benchmark-corpus/corpus" \
+            --max-corpus 30 \
+            --out "${RUNNER_TEMP}/dxf_spec_report.json"
       - name: Upload 4-dimension PR referee report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: four-dim-pr-report
-          path: ${{ runner.temp }}/four_dim_pr_report.json
+          path: |
+            ${{ runner.temp }}/four_dim_pr_report.json
+            ${{ runner.temp }}/dxf_spec_report.json
           if-no-files-found: warn
 
   web:
