@@ -738,7 +738,7 @@ const fn default_true_flag() -> bool {
     true
 }
 
-fn boundary_path_from_entity(
+pub(super) fn boundary_path_from_entity(
     ent: &EntityType,
     is_external: bool,
 ) -> Result<acadrust::entities::hatch::BoundaryPath, String> {
