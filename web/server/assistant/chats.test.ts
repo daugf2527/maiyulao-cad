@@ -628,7 +628,9 @@ test('a changed AI service gets no question before the person agrees to it', asy
   const doc = await openPlan()
   await aiStatus()
   const before = starts().length
-  const events = await ask(doc, randomUUID(), 'How many?', { service: 'other.example.com' })
-  assert.equal(problemOf(events)?.code, 'AI_OTHER_SERVICE')
+  for (const model of [undefined, 'previous-model']) {
+    const events = await ask(doc, randomUUID(), 'How many?', { service: 'other.example.com', model })
+    assert.equal(problemOf(events)?.code, 'AI_OTHER_SERVICE')
+  }
   assert.equal(starts().length, before)
 })

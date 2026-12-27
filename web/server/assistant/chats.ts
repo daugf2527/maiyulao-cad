@@ -1,6 +1,6 @@
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import type { AiStatus, ChatEvent, ChatProblem, Question, Reply } from '../../shared/chat.ts'
+import { ANTHROPIC, type AiStatus, type ChatEvent, type ChatProblem, type Question, type Reply } from '../../shared/chat.ts'
 import { CliError } from '../cli/run.ts'
 import { createFolder, FORGOTTEN_MS, type Folder, type StoredDoc } from '../documents/store.ts'
 import { AiError, type Session } from './adapter.ts'
@@ -145,7 +145,11 @@ const isOffered = ({ model, effort }: Pick<Question, 'model' | 'effort'>) => {
 async function withModel(question: Question): Promise<Question> {
   const choose = () => ({ ...question, model: question.model ?? known?.model })
   // The list may have changed since the page got it.
-  if (!isOffered(choose())) await aiStatus()
+  if (!isOffered(choose())) {
+    const status = await aiStatus()
+    // A different service can offer different models. Ask for agreement before asking for another model.
+    if ((status.runsOn ?? ANTHROPIC) !== question.service) throw new AiError('AI_OTHER_SERVICE', 'Claude Code now uses another service.')
+  }
   const chosen = choose()
   if (!isOffered(chosen)) throw new AiError('AI_MODEL', 'This model cannot be used.')
   return chosen
