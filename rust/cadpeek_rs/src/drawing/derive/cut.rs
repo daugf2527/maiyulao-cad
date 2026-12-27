@@ -1,5 +1,5 @@
 //! Retain native segments, including the seam of closed paths.
-use super::super::geometry::{offset_polyline, translated};
+use super::super::geometry::{offset_polyline, offset_polyline_sharp, translated};
 use super::{coords, insert, point, replace, segment, Batch, Path, EPS};
 use acadrust::{entities::Arc, xdata::XDataValue, CadDocument, EntityType, Handle, LwPolyline, Vector2};
 use cad_kernel::curves::biarc::arc_sweep_to_bulge;
@@ -219,7 +219,17 @@ pub(super) fn extend(
     Ok(next)
 }
 
-pub(super) fn offset(source: &EntityType, d: f64, side: &str) -> Result<EntityType, String> {
+pub(super) fn offset(
+    source: &EntityType,
+    d: f64,
+    side: &str,
+    corners: Option<&str>,
+) -> Result<EntityType, String> {
+    let sharp = match corners.unwrap_or("round") {
+        "round" => false,
+        "sharp" => true,
+        other => return Err(format!("unknown offset corners '{other}', expected 'sharp' or 'round'")),
+    };
     let path = Path::new(source)?;
     let records = source.common().extended_data.records();
     let placed = |v: &XDataValue| matches!(v, XDataValue::Position3D(_));
@@ -240,7 +250,11 @@ pub(super) fn offset(source: &EntityType, d: f64, side: &str) -> Result<EntityTy
         EntityType::Arc(a) => a.radius -= delta,
         EntityType::LwPolyline(p) => {
             simple(p)?;
-            let out = offset_polyline(&path.spans, path.closed, delta)?;
+            let out = if sharp {
+                offset_polyline_sharp(&path.spans, path.closed, delta).map_err(String::from)?
+            } else {
+                offset_polyline(&path.spans, path.closed, delta)?
+            };
             p.vertices.clear();
             for v in out.iter_vertexes() {
                 p.add_point_with_bulge(Vector2::new(v.x, v.y), v.bulge)

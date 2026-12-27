@@ -60,6 +60,8 @@ enum Command {
         handle_hex: String,
         distance: f64,
         side: String,
+        #[serde(default)]
+        corners: Option<String>,
     },
     Trim {
         handle_hex: String,
@@ -378,11 +380,12 @@ pub(super) fn apply(
             handle_hex,
             distance,
             side,
+            corners,
         } => {
             existing = 0;
             let parent = handle(&handle_hex)?;
             let source = target(doc, parent)?;
-            let shifted = cut::offset(source, positive(distance, "distance")?, &side)?;
+            let shifted = cut::offset(source, positive(distance, "distance")?, &side, corners.as_deref())?;
             batch.reserve(1, Path::new(&shifted)?.spans.len())?;
             let h = insert(doc, shifted)?;
             batch.record_lineage(Op::Offset, &[parent], &[h]);

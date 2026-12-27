@@ -1206,6 +1206,7 @@ class Drawing {
   offset(target, distance, side, opts) {
     const o = opts || {};
     const op = { op: "offset", ref: __deriveRef(target), distance: distance, side: String(side) };
+    if (o.corners !== undefined) op.corners = String(o.corners);
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
   }
