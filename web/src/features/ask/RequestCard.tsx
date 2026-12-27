@@ -186,14 +186,20 @@ function Card({ ref, icon, title, question, step = 0, onKey, onStop, children }:
   useEffect(waitForCalm, [step])
   useEffect(() => (wasInUse && box.current ? takeKeyboard(box.current) : undefined), [wasInUse])
   // The button that was pressed may be gone with the question before.
+  const previousStep = useRef(step)
   useEffect(() => {
-    if (step > 0) box.current?.focus({ preventScroll: true })
+    if (step !== previousStep.current) box.current?.focus({ preventScroll: true })
+    previousStep.current = step
   }, [step])
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
     // Letters would start a command on the drawing.
     event.stopPropagation()
+    if (event.key === 'Escape') {
+      onStop()
+      return
+    }
     const isWriting = event.target instanceof HTMLInputElement
     const isOnButton = event.target instanceof HTMLButtonElement
     // The browser presses the button. On a choice that is picked already, Enter goes on.

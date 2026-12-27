@@ -63,10 +63,10 @@ export type Question = {
 export type ChatEvent =
   | { type: 'text'; text: string }
   | { type: 'step'; step: Step }
-  | { type: 'step-end'; id: number; failed: boolean; refused?: boolean }
+  | { type: 'step-end'; id: number; failed: boolean }
   | { type: 'request'; request: Request }
   /** The AI does not wait for a reply any more, with or without one. */
-  | { type: 'request-end'; id: string }
+  | { type: 'request-end'; id: string; reply?: Reply }
   | { type: 'end'; problem?: ChatProblem }
 
 /** `code` has its words in the page's languages. `message` is the English one. `resetsAt` is in milliseconds. */

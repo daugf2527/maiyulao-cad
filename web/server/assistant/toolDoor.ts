@@ -56,6 +56,7 @@ export async function openDoor(tools: Tool[]): Promise<ToolDoor & { close: () =>
     }
   }
 
+  const waiting = new Map<string | number, AbortController>()
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
     const send = (status: number, body?: Json) =>
       response.writeHead(status, body && { 'content-type': 'application/json' }).end(body && JSON.stringify(body))
@@ -65,12 +66,20 @@ export async function openDoor(tools: Tool[]): Promise<ToolDoor & { close: () =>
     const body = parseJson(await text(limited(request, MAX_REQUEST, () => new CliError('REQUEST_TOO_BIG', 'Too much.'))))
     if (!body) return send(400)
     // A message without a number is only news, such as "initialized".
-    if (body.id === undefined) return send(202)
+    if (body.id === undefined) {
+      if (body.method === 'notifications/cancelled') {
+        const id = (body.params as Json | undefined)?.requestId
+        if (typeof id === 'number' || typeof id === 'string') waiting.get(id)?.abort()
+      }
+      return send(202)
+    }
     const { id } = body
     const gone = new AbortController()
     response.once('close', () => gone.abort())
     const isLong = body.method === 'tools/call' && tools.some(({ name, waits }) => waits && name === (body.params as Json | undefined)?.name)
     if (isLong) {
+      if ((typeof id !== 'string' && typeof id !== 'number') || waiting.has(id)) return send(400)
+      waiting.set(id, gone)
       const say = (message: Json) => response.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', ...message })}\n\n`)
       const { progressToken } = ((body.params as Json)._meta ?? {}) as Json
       let progress = 0
@@ -80,7 +89,8 @@ export async function openDoor(tools: Tool[]): Promise<ToolDoor & { close: () =>
       }, ALIVE_MS)
       response.once('close', () => clearInterval(alive))
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }).flushHeaders()
-      say({ id, result: await answer(body, gone.signal) })
+      const result = await answer(body, gone.signal).finally(() => waiting.delete(id))
+      if (!gone.signal.aborted) say({ id, result })
       response.end()
       return
     }

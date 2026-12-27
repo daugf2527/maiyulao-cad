@@ -169,14 +169,8 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     send({ type: 'step', step: { id, ...about } })
     return (failed) => send({ type: 'step-end', id, failed })
   }
-  const refused = new Set<string>()
-  const onSearch = (words: string) => {
-    const id = ++steps
-    send({ type: 'step', step: { id, tool: 'search', title: shortTitle(words) } })
-    return (failed: boolean) => send({ type: 'step-end', id, failed, ...(refused.delete(words) && { refused: true }) })
-  }
   const over = new AbortController()
-  const person = personFor(chat, search, AbortSignal.any([signal, over.signal]), send, (words) => refused.add(words))
+  const person = personFor(chat, search, AbortSignal.any([signal, over.signal]), send)
   const scripts = scriptsOf(chat.program, chat.drawing, name, layout)
   const tools = await openDoor(
     toolsFor({ doc, layout, selected, signal, run: scripts.run }, begin, person).map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
@@ -186,7 +180,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     const turn = {
       question: wordsFor(question, { changed: chat.session !== undefined && chat.seen !== seen, selected: selected.length, search }),
       askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: INSTRUCTIONS, service, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
-      onSearch,
+      onSearch: (words: string) => begin({ tool: 'search', title: shortTitle(words) }),
       onText: (text: string) => send({ type: 'text', text }),
       onSession: (session: Session) => {
         chat.session = session

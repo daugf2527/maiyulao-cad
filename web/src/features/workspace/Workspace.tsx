@@ -227,7 +227,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   }
   const openAskBar = () => {
     if (askShown) {
-      askPanel?.querySelector('textarea')?.focus()
+      askPanel?.querySelector<HTMLElement>('textarea, [data-ask][role="group"]')?.focus()
       return
     }
     // It stays open while there is text in it.

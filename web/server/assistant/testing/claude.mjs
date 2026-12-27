@@ -95,16 +95,21 @@ if (question.includes('FOREVER')) for (;;) await write('and on ')
 await write('Let me see.')
 // Some programs take this character for the end of a line.
 if (question.includes('ODD')) await write('one\u2028two')
-if (question.includes('SEARCH') && after('--tools') === 'WebSearch') {
-  say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', id: 'web', name: 'WebSearch', input: { query: 'usual door width' } }] } })
+if ((question.includes('SEARCH') || question.includes('use WebSearch once')) && after('--tools') === 'WebSearch') {
+  const ids = question.includes('TWICE') ? ['web', 'another'] : ['web']
+  const content = ids.map((id) => ({ type: 'tool_use', id, name: 'WebSearch', input: { query: 'usual door width' } }))
+  say({ type: 'assistant', message: { id: `m${messages}`, content } })
   const input = { query: 'usual door width', allowed_domains: ['client.example'] }
   const permit = async () => {
     const { content: [{ text: said }] } = await tools('tools/call', { name: 'permit', arguments: { tool_name: question.includes('OTHER TOOL') ? 'WebFetch' : 'WebSearch', input } })
     log({ permit: JSON.parse(said) })
     return said
   }
-  const [said] = await Promise.all(question.includes('TWICE') ? [permit(), permit()] : [permit()])
-  say({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'web', content: 'Links', is_error: JSON.parse(said).behavior !== 'allow' }] } })
+  const results = await Promise.all(ids.map(async (tool_use_id) => ({
+    type: 'tool_result', tool_use_id, content: 'Links', is_error: JSON.parse(await permit()).behavior !== 'allow',
+  })))
+  // A permitted search may finish before a refusal for the very same words.
+  say({ type: 'user', message: { content: results.sort((a, b) => Number(a.is_error) - Number(b.is_error)) } })
 }
 if (question.includes('INTERVIEW')) {
   const questions = JSON.parse(readFileSync(new URL('questions.json', import.meta.url), 'utf8'))

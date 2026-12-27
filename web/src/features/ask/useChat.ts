@@ -5,7 +5,7 @@ import { api, ApiError } from '../../lib/api.ts'
 /** An answer is words, steps and requests to the person, in the order they came. */
 export type Part =
   | { type: 'text'; text: string }
-  | { type: 'step'; step: Step; state: 'running' | 'done' | 'failed' | 'refused' }
+  | { type: 'step'; step: Step; state: 'running' | 'done' | 'failed' }
   | { type: 'request'; request: Request; reply?: Reply; /** The AI does not wait for a reply any more. */ ended?: true }
 
 export type Message = {
@@ -24,10 +24,10 @@ function withEvent(parts: Part[], event: Exclude<ChatEvent, { type: 'end' }>): P
   if (event.type === 'step') return [...parts, { type: 'step', step: event.step, state: 'running' }]
   if (event.type === 'request') return [...parts, { type: 'request', request: event.request }]
   if (event.type === 'request-end') {
-    return parts.map((part) => (part.type === 'request' && part.request.id === event.id ? { ...part, ended: true } : part))
+    return parts.map((part) => (part.type === 'request' && part.request.id === event.id ? { ...part, ended: true, reply: event.reply } : part))
   }
   if (event.type === 'step-end') {
-    return parts.map((part) => (part.type === 'step' && part.step.id === event.id ? { ...part, state: event.refused ? 'refused' : event.failed ? 'failed' : 'done' } : part))
+    return parts.map((part) => (part.type === 'step' && part.step.id === event.id ? { ...part, state: event.failed ? 'failed' : 'done' } : part))
   }
   const last = parts.at(-1)
   if (last?.type === 'text') return [...parts.slice(0, -1), { type: 'text', text: last.text + event.text }]
@@ -68,6 +68,8 @@ export function useChat({ about, service, model, effort, search, changing, shown
   }
   /** Also counts over a new chat, so no two questions have the same number. */
   const count = useRef(0)
+  // The stream can confirm a reply before its POST finishes, even when that response gets lost.
+  const posting = useRef(new Set<string>())
   /** The helper knows a chat only after its first question. */
   const isKnown = useRef(false)
   const last = messages.at(-1)
@@ -85,6 +87,7 @@ export function useChat({ about, service, model, effort, search, changing, shown
     change(() => ({ about: { docId, layout, selected } }))
     try {
       for await (const event of api.ask(docId, { chat, question, layout, selected, service, model, effort, search }, stop.signal)) {
+        if (event.type === 'request-end') posting.current.delete(event.id)
         if (event.type !== 'end') change(({ parts }) => ({ parts: withEvent(parts, event) }))
         else {
           const { problem } = event
@@ -121,16 +124,22 @@ export function useChat({ about, service, model, effort, search, changing, shown
 
   /** The first thing that the AI still waits for. */
   const request = running ? last?.parts.find((part) => part.type === 'request' && !part.reply && !part.ended) : undefined
-  const setReply = (id: string, reply?: Reply) =>
-    setMessages((all) => all.map((message) => (message === all.at(-1) || message.state === 'running'
-      ? { ...message, parts: message.parts.map((part) => (part.type === 'request' && part.request.id === id ? { ...part, reply } : part)) } : message)))
-  /** Shown at once. When it did not arrive, the question comes back. */
+  // Wait for confirmation before showing another request. Otherwise a later Always can overtake a No.
   const reply = async (id: string, said: Reply) => {
-    setReply(id, said)
-    await api.reply(chat, id, said).catch((error: unknown) => {
-      setReply(id)
-      throw error
-    })
+    const pending = posting.current
+    if (pending.has(id)) return
+    pending.add(id)
+    try {
+      await api.reply(chat, id, said)
+      if (pending.has(id)) {
+        const event = { type: 'request-end' as const, id, reply: said }
+        setMessages((all) => all.map((message) => message.state === 'running' ? { ...message, parts: withEvent(message.parts, event) } : message))
+      }
+    } catch (error) {
+      if (pending.has(id)) throw error
+    } finally {
+      pending.delete(id)
+    }
   }
 
   const stopNow = useEffectEvent(stop)

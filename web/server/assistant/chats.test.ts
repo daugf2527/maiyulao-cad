@@ -545,7 +545,7 @@ test('every search asks first, until the person always allows it in this chat', 
   const before = permits().length
   const no = await askAndReply(doc, chat, 'SEARCH', [{ permission: 'no' }], { search: true })
   assert.deepEqual(no.find((event) => event.type === 'request'), { type: 'request', request: { id: idOf(no), kind: 'search', words: 'usual door width' } })
-  assert.deepEqual(no.find((event) => event.type === 'step-end'), { type: 'step-end', id: 1, failed: true, refused: true })
+  assert.deepEqual(no.find((event) => event.type === 'step-end'), { type: 'step-end', id: 1, failed: true })
   await askAndReply(doc, chat, 'SEARCH', [{ permission: 'always' }], { search: true })
   const free = await askAndReply(doc, chat, 'SEARCH', [], { search: true })
   assert.ok(!free.some((event) => event.type === 'request'))
@@ -633,4 +633,28 @@ test('a changed AI service gets no question before the person agrees to it', asy
     assert.equal(problemOf(events)?.code, 'AI_OTHER_SERVICE')
   }
   assert.equal(starts().length, before)
+})
+
+test('only explicit skips and the right number of answers can finish an interview', async () => {
+  const check = async (path: string) => {
+    const reply = (answers: unknown[]) => request(path, { method: 'POST', body: JSON.stringify({ answers }) })
+    const malformed = [[], [null], [null, null, null, null], [['one', 'two'], null, null], [null, null, ['yes', 'no']]]
+    for (const answers of malformed) assert.equal((await reply(answers)).status, 422)
+    assert.equal((await reply([null, null, null])).status, 200)
+  }
+  const events = await askAndReply(await openPlan(), randomUUID(), 'INTERVIEW', [check])
+  assert.equal(problemOf(events), undefined)
+})
+
+test('identical searches that finish out of order keep separate decisions', async () => {
+  for (const second of ['once', 'no']) {
+    const replies = [{ permission: 'no' }, { permission: second }]
+    const events = await askAndReply(await openPlan(), randomUUID(), 'SEARCH TWICE', [...replies], { search: true })
+    const results = events.filter((event) => event.type === 'step-end')
+    assert.equal(results.length, 2)
+    assert.deepEqual(results.map(({ failed }) => failed), [second === 'no', true])
+    const requests = events.filter((event) => event.type === 'request')
+    assert.deepEqual(events.filter((event) => event.type === 'request-end'),
+      requests.map(({ request }, i) => ({ type: 'request-end', id: request.id, reply: replies[i] })))
+  }
 })

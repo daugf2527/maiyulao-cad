@@ -21,3 +21,23 @@ test('only a program with the key gets in, and only while the door is open', asy
   door.close()
   await assert.rejects(call(key))
 })
+
+test('cancelling a pending permission withdraws only that request even with the stream open', async (t) => {
+  const waiting: AbortSignal[] = []
+  const door = await openDoor([{
+    name: 'permit', waits: true, description: '', inputSchema: {},
+    run: (_, gone) => new Promise((resolve) => {
+      waiting.push(gone)
+      gone.addEventListener('abort', () => resolve('cancelled'))
+    }),
+  }])
+  t.after(door.close)
+  const post = (body: object) => fetch(door.url, { method: 'POST', headers: { authorization: `Bearer ${door.key}` }, body: JSON.stringify(body) })
+  const call = (id: string | number) => post({ id, method: 'tools/call', params: { name: 'permit' } })
+  const first = await call(1)
+  await call('1')
+  const cancelled = await post({ method: 'notifications/cancelled', params: { requestId: 1 } })
+  assert.equal(cancelled.status, 202)
+  assert.deepEqual(waiting.map((signal) => signal.aborted), [true, false])
+  await first.text()
+})

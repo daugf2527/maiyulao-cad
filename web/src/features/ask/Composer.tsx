@@ -61,6 +61,11 @@ export function Composer({
   const listId = useId()
   const root = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLTextAreaElement>(null)
+  // When a question goes away by itself, leave the keyboard with whoever was using it.
+  const [takeFocus] = useState(() => {
+    const card = document.querySelector('[data-ask][role="group"]')
+    return !card || card.contains(document.activeElement)
+  })
   const [focused, setFocused] = useState(false)
   const [cursor, setCursor] = useState(draft.length)
   /** The list of a button, and how far to the right that button is. */
@@ -81,11 +86,11 @@ export function Composer({
   }, [draft])
   useEffect(() => {
     // In the chat, a finger would only bring up the keyboard over the answer.
-    if (!floats && !window.matchMedia('(pointer: fine)').matches) return
+    if (!takeFocus || (!floats && !window.matchMedia('(pointer: fine)').matches)) return
     const field = box.current
     if (!field) return
     return takeKeyboard(field, () => field.setSelectionRange(field.value.length, field.value.length))
-  }, [floats])
+  }, [floats, takeFocus])
   useEffect(() => {
     if (!opened) return
     const elsewhere = ({ target }: Event) => target instanceof Node && !root.current?.contains(target) && setOpened(null)
