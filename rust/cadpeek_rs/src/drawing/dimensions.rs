@@ -1188,4 +1188,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn based_on_dimension_styles_inherit_explicit_fields_and_ordered_references() {
+        let mut doc = CadDocument::new();
+        let mut source = doc.dim_styles.get("Standard").unwrap().clone();
+        source.handle = doc.allocate_handle();
+        source.name = "Architectural".into();
+        source.dimscale = 80.0;
+        source.dimtxt = 0.125;
+        source.dimasz = 1.75;
+        source.dimexe = 0.5;
+        source.dimexo = 0.25;
+        source.dimgap = 0.125;
+        source.dimdec = 5;
+        source.dimadec = 4;
+        doc.dim_styles.add(source.clone()).unwrap();
+
+        let derived = super::super::schema::Style {
+            name: "Readable".into(),
+            based_on: Some("Architectural".into()),
+            scale: None,
+            text_height: Some(10.0),
+            arrow_size: None,
+            arrow_type: None,
+            extension_offset: None,
+            extension_length: None,
+            text_gap: None,
+            decimals: None,
+        };
+        styles(&mut doc, vec![derived]).unwrap();
+        let readable = doc.dim_styles.get("Readable").unwrap();
+        assert_eq!(readable.dimscale, 80.0);
+        assert_eq!(readable.dimtxt, 10.0);
+        assert_eq!(readable.dimasz, source.dimasz);
+        assert_eq!(readable.dimexe, source.dimexe);
+        assert_eq!(readable.dimexo, source.dimexo);
+        assert_eq!(readable.dimgap, source.dimgap);
+        assert_eq!(readable.dimadec, source.dimadec);
+
+        let ordered = super::super::schema::Style {
+            name: "Readable 2x".into(),
+            based_on: Some("Readable".into()),
+            scale: Some(2.0),
+            text_height: None,
+            arrow_size: None,
+            arrow_type: None,
+            extension_offset: None,
+            extension_length: None,
+            text_gap: None,
+            decimals: None,
+        };
+        styles(&mut doc, vec![ordered]).unwrap();
+        let doubled = doc.dim_styles.get("Readable 2x").unwrap();
+        assert_eq!(doubled.dimscale, 2.0);
+        assert_eq!(doubled.dimtxt, 10.0);
+
+        let missing = super::super::schema::Style {
+            name: "Missing".into(),
+            based_on: Some("DoesNotExist".into()),
+            scale: None,
+            text_height: None,
+            arrow_size: None,
+            arrow_type: None,
+            extension_offset: None,
+            extension_length: None,
+            text_gap: None,
+            decimals: None,
+        };
+        assert!(styles(&mut doc, vec![missing]).is_err());
+
+        let legacy_missing_height = super::super::schema::Style {
+            name: "Legacy Missing Height".into(),
+            based_on: None,
+            scale: None,
+            text_height: None,
+            arrow_size: None,
+            arrow_type: None,
+            extension_offset: None,
+            extension_length: None,
+            text_gap: None,
+            decimals: None,
+        };
+        assert!(styles(&mut doc, vec![legacy_missing_height]).is_err());
+    }
+
 }
