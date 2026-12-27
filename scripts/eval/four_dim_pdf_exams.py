@@ -93,6 +93,11 @@ def _run_json(bin_path: str, args: list[str], *, timeout: int = 60) -> tuple[int
     return cp.returncode, payload
 
 
+def _eval_result(bin_path: str, work: Path, code: str) -> tuple[int, dict[str, Any]]:
+    rc, payload = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", code])
+    return rc, payload.get("result") or {}
+
+
 def _exam1_tr2_faux_bold_and_tr3_dedup(bin_path: str, work: Path) -> dict[str, Any]:
     """PR-5 (#397): `2 Tr` faux-bold fill+stroke text AND `3 Tr` hidden text overlay -> 0 duplicate ghosts."""
     x0, y0 = _mm(30.0), _mm(45.0)
@@ -109,8 +114,8 @@ def _exam1_tr2_faux_bold_and_tr3_dedup(bin_path: str, work: Path) -> dict[str, A
     const texts = cad.query("e1.dxf", { type: "ANY_TEXT", limit: 50 }).entities.map(e => e.text);
     return { texts };
     """
-    rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
-    texts = [str(t) for t in ((res.get("result") or {}).get("texts") or []) if t]
+    rc, res = _eval_result(bin_path, work, js)
+    texts = [str(t) for t in (res.get("texts") or []) if t]
     r208 = sum(1 for t in texts if "ROOM-208" in t)
     kl1 = sum(1 for t in texts if "BEAM-KL1" in t)
     ok = rc == 0 and r208 == 1 and kl1 == 1
@@ -148,8 +153,7 @@ def _exam2_bezier_circle_and_holed_hatch(bin_path: str, work: Path) -> dict[str,
       hatchArea: cad.measure("e2_h.dwg", { layout: "Model" }).hatch_area
     };
     """
-    rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
-    d = res.get("result") or {}
+    rc, d = _eval_result(bin_path, work, js)
     h_area = float(d.get("hatchArea") or 0.0)
     ok = rc == 0 and d.get("circles") == 1 and d.get("cTotal") == 1 and math.isclose(h_area, 2200.0, rel_tol=0.02)
     return {"id": "pdf::pr2_bezier_circle_and_holed_hatch_390", "ok": ok, "circles": d.get("circles"), "nop": d.get("cTotal"), "holed_hatch_mm2": round(h_area, 2)}
@@ -169,8 +173,7 @@ def _exam3_fill_stroke_dedup_and_zero_len_cap(bin_path: str, work: Path) -> dict
       dotEntities: cad.query("e3_dot.dwg", { limit: 20 }).total
     };
     """
-    rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
-    d = res.get("result") or {}
+    rc, d = _eval_result(bin_path, work, js)
     net_a = float(d.get("netArea") or 0.0)
     dots = int(d.get("dotEntities") or 0)
     # 50x30mm = 1500 mm2 (if doubled without dedup it would be 3000 mm2)
@@ -196,8 +199,7 @@ def _exam4_recover_dashes_vs_table(bin_path: str, work: Path) -> dict[str, Any]:
       tableKept: cad.query("rec.dxf", { bbox: [12, 14, 38, 34], limit: 20 }).total
     };
     """
-    rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
-    d = res.get("result") or {}
+    rc, d = _eval_result(bin_path, work, js)
     vis_t = int(d.get("visTotal") or 0)
     rec_t = int(d.get("recTotal") or 0)
     tbl = int(d.get("tableKept") or 0)
@@ -220,8 +222,7 @@ def _exam5_hybrid_scan_stamp_handoff(bin_path: str, work: Path) -> dict[str, Any
     const qOpt = cad.query("optin_vectors.dwg", { limit: 20 });
     return { blockedDefault, optinOk: explicit.ok, optinTotal: qOpt.total };
     """
-    rc, res = _run_json(bin_path, ["eval", "--workspace", str(work), "--json", "--code", js])
-    d = res.get("result") or {}
+    rc, d = _eval_result(bin_path, work, js)
     ok = (
         rc == 0
         and bool(d.get("blockedDefault"))
@@ -267,12 +268,12 @@ def _exam7_nested_clip_and_sidecar_images(bin_path: str, work: Path) -> dict[str
     (sub_side / "in.pdf").write_bytes((work / "e7_clip_img.pdf").read_bytes())
     (sub_skip / "in.pdf").write_bytes((work / "e7_clip_img.pdf").read_bytes())
 
-    _, r_side = _run_json(bin_path, ["eval", "--workspace", str(sub_side), "--json", "--code", 'const r = cad.importPdf("in.pdf", "out.dxf", { scale: "paper", images: "sidecar" }); return { r, bb: (cad.inspect("out.dxf").inspect || cad.inspect("out.dxf")).bbox };'])
-    _run_json(bin_path, ["eval", "--workspace", str(sub_skip), "--json", "--code", 'return cad.importPdf("in.pdf", "out.dxf", { scale: "paper", images: "skip" });'])
+    _, r_side = _eval_result(bin_path, sub_side, 'const r = cad.importPdf("in.pdf", "out.dxf", { scale: "paper", images: "sidecar" }); return { r, bb: (cad.inspect("out.dxf").inspect || cad.inspect("out.dxf")).bbox };')
+    _eval_result(bin_path, sub_skip, 'return cad.importPdf("in.pdf", "out.dxf", { scale: "paper", images: "skip" });')
 
     pngs_side = list(sub_side.rglob("*.png"))
     pngs_skip = list(sub_skip.rglob("*.png"))
-    raw_bb = ((r_side.get("result") or {}).get("bb")) or {}
+    raw_bb = r_side.get("bb") or {}
     xmax = float(raw_bb.get("xmax", raw_bb[2] if isinstance(raw_bb, list) else 999.0))
     # Logo sits at x=150..170pt (52.9..60.0mm), clipped line ends at 120pt (42.3mm); unclipped line would hit 220pt (77.6mm)!
     clip_ok = xmax <= (172.0 / PT_PER_MM)
@@ -305,8 +306,7 @@ def _exam8_metric_plan_roundtrip_fidelity(bin_path: str, work: Path) -> dict[str
       bb
     };
     """
-    rc, res = _run_json(bin_path, ["eval", "--workspace", str(r_dir), "--json", "--code", js])
-    d = res.get("result") or {}
+    rc, d = _eval_result(bin_path, r_dir, js)
     layers = set(d.get("layers") or [])
     texts = [str(t) for t in (d.get("texts") or [])]
     bb = d.get("bb") or {}

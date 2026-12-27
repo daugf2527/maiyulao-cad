@@ -270,6 +270,7 @@ pub fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> 
             SceneEntity {
                 representation: src.representation,
                 source_document_id: src.source_document_id,
+                pdf_origin: src.pdf_origin.clone(),
                 handle: src.handle,
                 handle_hex: src.handle_hex.clone(),
                 etype: src.etype.clone(),

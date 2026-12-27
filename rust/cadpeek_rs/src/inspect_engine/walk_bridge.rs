@@ -78,14 +78,7 @@ impl<'doc> WalkHooks<'doc> for InspectWalkHooks<'_, 'doc> {
             && query.parent_mat == Mat4::IDENTITY
             && query.anno_mat.is_identity();
         if is_root_identity {
-            match self.root_kind {
-                InspectWalkRootKind::ActiveLayout => {
-                    Some(super::place_active_root_xclip(clip, query.cell))
-                }
-                InspectWalkRootKind::PaperSummary => {
-                    Some(super::place_paper_root_xclip(clip, query.cell))
-                }
-            }
+            Some(super::place_root_xclip(clip, query.cell))
         } else {
             let next_mat = SceneMat2D::projected(query.next_mat);
             Some(super::place_nested_xclip(clip, next_mat))

@@ -492,54 +492,21 @@ fn sample_cavalier_polyline(pline: &Polyline<f64>, origin: [f64; 2]) -> Vec<[f64
         let v0 = pline.at(i);
         let v1 = pline.at(i + 1);
         out.push([v0.x + ox, v0.y + oy]);
-        if v0.bulge.abs() > 1e-6 {
-            append_bulge_arc_points(&mut out, [v0.x, v0.y], [v1.x, v1.y], v0.bulge, origin);
+        let (a, b) = ([v0.x, v0.y], [v1.x, v1.y]);
+        if let Some(arc) = cad_kernel::curves::bulge_arc(a, b, v0.bulge) {
+            let policy = cad_kernel::ArcStepPolicy::MaxAngle {
+                rad: DEFAULT_OPEN_ARC_STEP_RAD,
+                min: 1,
+                max: usize::MAX,
+            };
+            cad_kernel::curves::emit_bulge_arc_interior(a, b, arc, policy, true, |[x, y]| {
+                out.push([x + ox, y + oy]);
+            });
         }
     }
     let last = pline.at(n - 1);
     out.push([last.x + ox, last.y + oy]);
     out
-}
-
-fn append_bulge_arc_points(
-    out: &mut Vec<[f64; 2]>,
-    p0: [f64; 2],
-    p1: [f64; 2],
-    bulge: f64,
-    origin: [f64; 2],
-) {
-    let dx = p1[0] - p0[0];
-    let dy = p1[1] - p0[1];
-    let chord = dx.hypot(dy);
-    if chord <= 1e-12 {
-        return;
-    }
-    let sweep = 4.0 * bulge.atan();
-    let steps = (sweep.abs() / DEFAULT_OPEN_ARC_STEP_RAD).ceil() as usize;
-    if steps <= 1 {
-        return;
-    }
-    let half_sweep = 0.5 * sweep;
-    let sin_half = half_sweep.sin();
-    if sin_half.abs() <= 1e-12 {
-        return;
-    }
-    let radius = (0.5 * chord) / sin_half.abs();
-    let apothem = (0.5 * chord) / half_sweep.tan();
-    let mx = 0.5 * (p0[0] + p1[0]);
-    let my = 0.5 * (p0[1] + p1[1]);
-    // Unit left normal of chord p0 -> p1.
-    let nx = -dy / chord;
-    let ny = dx / chord;
-    let cx = mx + nx * apothem;
-    let cy = my + ny * apothem;
-    let start_angle = (p0[1] - cy).atan2(p0[0] - cx);
-    let [ox, oy] = origin;
-    for s in 1..steps {
-        let t = (s as f64) / (steps as f64);
-        let ang = start_angle + sweep * t;
-        out.push([cx + radius * ang.cos() + ox, cy + radius * ang.sin() + oy]);
-    }
 }
 
 #[cfg(test)]

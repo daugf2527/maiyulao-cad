@@ -11,7 +11,7 @@
 //! reader in this module runs in linear bounded time with strict finiteness
 //! validation on every decoded float.
 
-use crate::domains::tarch::normalize_tarch_label_text;
+use crate::domains::tarch::{empty_tarch_entity, normalize_tarch_label_text};
 use crate::domains::tarch_binary::{
     decode_cipher, decode_cipher_0c13_keyed, find_string_stream, is_ciphertext,
     is_ciphertext_0c13_keyed, is_text_content, lookup_0c13_key, parse_properties, TchBitReader,
@@ -1173,43 +1173,6 @@ pub fn common_payload_start(
     (pos > 0 && pos < total_bits).then_some(pos)
 }
 
-fn empty_decoded(
-    dxf_name: &str,
-    kind: TarchEntityKind,
-    decoded_from: &'static str,
-) -> TarchDecodedEntity {
-    TarchDecodedEntity {
-        handle: String::new(),
-        dxf_class: dxf_name.to_string(),
-        kind,
-        layer: String::new(),
-        has_proxy_graphics: false,
-        decoded_from,
-        experimental_heuristic: false,
-        start: None,
-        end: None,
-        center: None,
-        width: None,
-        height: None,
-        thickness: None,
-        rotation_deg: None,
-        label: None,
-        properties: BTreeMap::new(),
-        text_items: Vec::new(),
-        points: Vec::new(),
-        direction_rad: None,
-        dimline_offset: None,
-        measurements: Vec::new(),
-        measurement_labels: Vec::new(),
-        object_scale: None,
-        object_scale_source: None,
-        dimline_offset_unavailable_reason: None,
-        detail_polylines: Vec::new(),
-        extra_texts: Vec::new(),
-        dimension_run_unavailable_reason: None,
-    }
-}
-
 /// Compute the closed 4-corner roof outline polygon following MIT ACadSharp PR #1310
 /// (`TchMountRoof.ToStandardEntities`). Returns `None` if derived dimensions are non-finite.
 pub fn mount_roof_outline(roof: &TchMountRoof) -> Option<Vec<[f64; 2]>> {
@@ -1424,7 +1387,7 @@ fn decode_0c13_hvacdim(
         .unwrap_or_default();
     let clean = normalize_tarch_label_text(label_raw.trim_end_matches('|')).trim().to_string();
     let [p0, p1] = [pts[0], pts[1]];
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Dimension, "tch_0c13_hvacdim");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Dimension, "tch_0c13_hvacdim");
     dec.start = Some(p0);
     dec.end = Some(p1);
     dec.center = Some(p0);
@@ -1470,7 +1433,7 @@ fn decode_0c13_rupture(
     {
         return None;
     }
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_rupture");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_0c13_rupture");
     dec.start = Some([x0, y0]);
     dec.end = Some([x1, y1]);
     dec.center = Some([0.5 * (x0 + x1), 0.5 * (y0 + y1)]);
@@ -1509,7 +1472,7 @@ fn decode_0c13_hvacduct(
             }
             if ok && r.position + 30 == stream_start && r.read_bits(30) == Some(T20_0C13_HVACDUCT_TAIL30) {
                 let [p0, p1, dir] = pts;
-                let mut dec = empty_decoded(dxf_name, TarchEntityKind::Pipe, "tch_0c13_hvacduct");
+                let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Pipe, "tch_0c13_hvacduct");
                 dec.start = Some([p0[0], p0[1]]);
                 dec.end = Some([p1[0], p1[1]]);
                 dec.center = Some([0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])]);
@@ -1630,7 +1593,7 @@ fn decode_0c13_dimension2(
             ) {
                 let rem = stream_start - r.position;
                 if finite_pt([x, y, z]) && rem >= 0 && rem % 128 == 0 {
-                    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Dimension, "tch_0c13_dimension2");
+                    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Dimension, "tch_0c13_dimension2");
                     dec.center = Some([x, y]);
                     dec.start = Some([x, y]);
                     if let Some(run) = read_0c13_dim2_stream(raw, stream, key) {
@@ -1822,7 +1785,7 @@ fn decode_0c13_multileader(
                         && valid_len == k_all
                         && r.position + 12 == stream_start
                     {
-                        let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_0c13_multileader");
+                        let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, "tch_0c13_multileader");
                         dec.start = pts.first().copied();
                         dec.end = pts.last().copied();
                         dec.center = pts.last().copied();
@@ -1840,7 +1803,7 @@ fn decode_0c13_multileader(
                         {
                             if r2.position == stream_start {
                                 pts.truncate(k);
-                                let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_0c13_multileader_bd3");
+                                let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, "tch_0c13_multileader_bd3");
                                 dec.start = pts.first().copied();
                                 dec.end = pts.last().copied();
                                 dec.center = pts.last().copied();
@@ -2198,7 +2161,7 @@ fn decode_0c13_sheet_full(
     );
     let mut text_items: Vec<String> = merged_texts.into_iter().flatten().collect();
     text_items.extend(grid_texts.into_iter().flatten());
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_sheet_table");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_0c13_sheet_table");
     dec.center = Some([origin[0], origin[1]]);
     dec.start = Some([origin[0], origin[1]]);
     dec.label = title;
@@ -2295,7 +2258,7 @@ fn decode_0c13_rect(
     if !(rot_rad.is_finite() && finite_pos(width) && finite_pos(height)) {
         return None;
     }
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_rect");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_0c13_rect");
     dec.center = Some([center3[0], center3[1]]);
     dec.start = Some([center3[0], center3[1]]);
     dec.width = Some(width);
@@ -2384,7 +2347,7 @@ fn decode_0c13_arrow(
         return None;
     }
     let label = normalize_tarch_label_text(&post[6]).trim().to_string();
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Symbol, "tch_0c13_arrow");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Symbol, "tch_0c13_arrow");
     dec.start = pts.first().copied();
     dec.end = pts.last().copied();
     dec.center = pts.last().copied();
@@ -2529,7 +2492,7 @@ fn decode_0c13_axis_label(
     }
     // Leave `dec.object_scale = None` and `dec.label = None` so `tarch.rs` does not draw a
     // second bubble circle or label on top of bubble 0 from `detail_polylines`/`extra_texts`.
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Axis, "tch_0c13_axis_label");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Axis, "tch_0c13_axis_label");
     dec.properties = read_stream_properties(raw, stream_start);
     dec.properties.insert("object_scale".to_string(), Some(format!("{scale}")));
     dec.properties.insert("bubble_count".to_string(), Some(bubbles.len().to_string()));
@@ -2705,7 +2668,7 @@ fn decode_0c13_indexpointer(
     }
     // Keep `object_scale = None`, `label = None`, and `points` empty so `tarch.rs`
     // emits only `detail_polylines` and `extra_texts` without duplicate circles.
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_indexpointer");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_0c13_indexpointer");
     dec.start = Some([x0, y0]);
     dec.end = Some([x1, y1]);
     dec.center = Some([cx, y1]);
@@ -2785,7 +2748,7 @@ fn decode_0c13_mtext(
     } else {
         raw_rot
     };
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_0c13_mtext");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, "tch_0c13_mtext");
     dec.center = Some(anchor);
     dec.height = Some(height);
     dec.width = Some(wrap_width);
@@ -2855,7 +2818,7 @@ fn decode_0c13_drawingname(
         .map(|h| h * scale)
         .filter(|h| finite_pos(*h))
         .unwrap_or(title_ht);
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_0c13_drawingname");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, "tch_0c13_drawingname");
     dec.center = Some(anchor);
     dec.height = Some(title_ht);
     dec.label = Some(title_trimmed.clone());
@@ -2926,7 +2889,7 @@ fn decode_text_like_entity(
     if t.value.is_none() && t.insertion_point.is_none() {
         return None;
     }
-    let mut dec = empty_decoded(dxf_name, TarchEntityKind::Text, "tch_acadsharp_text");
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Text, "tch_acadsharp_text");
     dec.center = t.insertion_point;
     dec.label = t.value.map(|s| normalize_tarch_label_text(&s));
     dec.height = t.height;
@@ -2948,7 +2911,7 @@ fn decode_0c13_ext_class(
             if let Some(full) = decode_0c13_sheet_full(dxf_name, raw, stream, pt, key) {
                 return Some(full);
             }
-            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_sheet");
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_0c13_sheet");
             dec.center = Some([pt[0], pt[1]]);
             dec.start = Some([pt[0], pt[1]]);
             dec.properties = read_stream_properties(raw, stream_start);
@@ -2984,7 +2947,7 @@ fn decode_0c13_mep_or_col(
             } else {
                 None
             };
-            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Column, "tch_0c13_column");
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Column, "tch_0c13_column");
             dec.center = Some([pt[0], pt[1]]);
             dec.height = height;
             dec.properties = read_stream_properties(raw, stream_start);
@@ -2998,7 +2961,7 @@ fn decode_0c13_mep_or_col(
             } else {
                 None
             };
-            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Equipment, "tch_0c13_equipment");
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Equipment, "tch_0c13_equipment");
             dec.center = Some([pt[0], pt[1]]);
             dec.start = Some([pt[0], pt[1]]);
             dec.label = label.map(|s| normalize_tarch_label_text(&s));
@@ -3008,7 +2971,7 @@ fn decode_0c13_mep_or_col(
         "TCH_PIPEFITTING" => {
             let [pt] = find_0c13_bd3_exact::<1>(raw, ps, stream_start, 0x0213, None)?;
             let mut dec =
-                empty_decoded(dxf_name, TarchEntityKind::PipeFitting, "tch_0c13_pipefitting");
+                empty_tarch_entity(dxf_name, TarchEntityKind::PipeFitting, "tch_0c13_pipefitting");
             dec.center = Some([pt[0], pt[1]]);
             dec.start = Some([pt[0], pt[1]]);
             dec.properties = read_stream_properties(raw, stream_start);
@@ -3017,7 +2980,7 @@ fn decode_0c13_mep_or_col(
         "TCH_PIPEVALVE" => {
             let [pt, _] = find_0c13_bd3_exact::<2>(raw, ps, stream_start, 0x0213, Some(0x0313))?;
             let mut dec =
-                empty_decoded(dxf_name, TarchEntityKind::PipeFitting, "tch_0c13_pipevalve");
+                empty_tarch_entity(dxf_name, TarchEntityKind::PipeFitting, "tch_0c13_pipevalve");
             dec.center = Some([pt[0], pt[1]]);
             dec.start = Some([pt[0], pt[1]]);
             dec.properties = read_stream_properties(raw, stream_start);
@@ -3026,7 +2989,7 @@ fn decode_0c13_mep_or_col(
         "TCH_PIPE" => {
             let [p0, p1, _] =
                 find_0c13_bd3_exact::<3>(raw, ps, stream_start, 0x0213, Some(0x0413))?;
-            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Pipe, "tch_0c13_pipe");
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Pipe, "tch_0c13_pipe");
             dec.start = Some([p0[0], p0[1]]);
             dec.end = Some([p1[0], p1[1]]);
             dec.center = Some([(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5]);
@@ -3039,7 +3002,7 @@ fn decode_0c13_mep_or_col(
         }
         "TCH_VPIPEDIM" => {
             let [p0, p1, _] = find_0c13_bd3_exact::<3>(raw, ps, stream_start, 0x0213, None)?;
-            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Dimension, "tch_0c13_vpipedim");
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Dimension, "tch_0c13_vpipedim");
             dec.start = Some([p0[0], p0[1]]);
             dec.end = Some([p1[0], p1[1]]);
             dec.center = Some([(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5]);
@@ -3054,7 +3017,7 @@ fn decode_0c13_mep_or_col(
         }
         "TCH_LINESTAIR" => {
             let [pt] = find_0c13_bd3_exact::<1>(raw, ps, stream_start, 0x0313, None)?;
-            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, "tch_0c13_linestair");
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_0c13_linestair");
             dec.center = Some([pt[0], pt[1]]);
             dec.start = Some([pt[0], pt[1]]);
             dec.properties = read_stream_properties(raw, stream_start);
@@ -3078,7 +3041,7 @@ pub fn decode_entity_with_stream(
     match name.as_str() {
         "TCH_WALL" => {
             let wall = read_tch_wall(raw, stream_start, ps)?;
-            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Wall, "tch_acadsharp_wall");
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Wall, "tch_acadsharp_wall");
             dec.start = Some([wall.start[0], wall.start[1]]);
             dec.end = Some([wall.end[0], wall.end[1]]);
             dec.center = Some([
@@ -3094,7 +3057,7 @@ pub fn decode_entity_with_stream(
         "TCH_OPENING" => {
             let op = read_tch_opening(raw, stream_start, ps)?;
             let mut dec =
-                empty_decoded(dxf_name, TarchEntityKind::Opening, "tch_acadsharp_opening");
+                empty_tarch_entity(dxf_name, TarchEntityKind::Opening, "tch_acadsharp_opening");
             dec.center = Some([op.position[0], op.position[1]]);
             dec.width = Some(op.width);
             dec.height = Some(op.height);
@@ -3106,7 +3069,7 @@ pub fn decode_entity_with_stream(
         "TCH_ELEVATION" => {
             let el = read_tch_elevation(raw, stream_start, ps)?;
             let mut dec =
-                empty_decoded(dxf_name, TarchEntityKind::Elevation, "tch_acadsharp_elevation");
+                empty_tarch_entity(dxf_name, TarchEntityKind::Elevation, "tch_acadsharp_elevation");
             dec.center = Some([el.position[0], el.position[1]]);
             dec.label = el.level.map(|s| normalize_tarch_label_text(&s));
             dec.properties = read_stream_properties(raw, stream_start);
@@ -3118,7 +3081,7 @@ pub fn decode_entity_with_stream(
         "TCH_RADIUSDIM" => {
             let rd = read_tch_radius_dim(raw, stream_start, ps)?;
             let mut dec =
-                empty_decoded(dxf_name, TarchEntityKind::Dimension, "tch_acadsharp_radiusdim");
+                empty_tarch_entity(dxf_name, TarchEntityKind::Dimension, "tch_acadsharp_radiusdim");
             dec.center = Some([rd.center[0], rd.center[1]]);
             dec.start = Some([rd.center[0], rd.center[1]]);
             dec.end = Some([rd.circle_point[0], rd.circle_point[1]]);
@@ -3137,7 +3100,7 @@ pub fn decode_entity_with_stream(
             } else {
                 "tch_acadsharp_parallelstair"
             };
-            let mut dec = empty_decoded(dxf_name, TarchEntityKind::Other, source);
+            let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Other, source);
             dec.start = Some([st.position[0], st.position[1]]);
             dec.center = Some([st.position[0], st.position[1]]);
             dec.width = Some(st.width);
@@ -3151,7 +3114,7 @@ pub fn decode_entity_with_stream(
         "TCH_MOUNTROOF" => {
             let roof = read_tch_mount_roof(raw, stream_start, ps)?;
             let mut dec =
-                empty_decoded(dxf_name, TarchEntityKind::Other, "tch_acadsharp_mountroof");
+                empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_acadsharp_mountroof");
             dec.start = Some([roof.position[0], roof.position[1]]);
             dec.center = Some([roof.position[0], roof.position[1]]);
             dec.width = Some(roof.span);
@@ -3166,7 +3129,7 @@ pub fn decode_entity_with_stream(
             let key_0c13 = resolve_0c13_key(raw, stream_start, ps);
             let di = read_tch_drawing_index_mode(raw, stream_start, key_0c13)?;
             let mut dec =
-                empty_decoded(dxf_name, TarchEntityKind::Other, "tch_acadsharp_drawingindex");
+                empty_tarch_entity(dxf_name, TarchEntityKind::Other, "tch_acadsharp_drawingindex");
             dec.start = Some([di.center[0], di.center[1]]);
             dec.center = Some([di.center[0], di.center[1]]);
             dec.width = Some(di.radius);

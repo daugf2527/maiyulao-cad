@@ -1,6 +1,6 @@
 //! Group placements and two-line corners, working only on native XY sources.
 use super::super::geometry::{crossing, translated};
-use super::{coords, insert, line, point, replace, segment, target, Batch, Point};
+use super::{coords, insert, line, point, replace, segment, target, Batch, Op, Point};
 use crate::{decode_ctx::DocDecodeCtx, expander::as_insert_mut};
 use acadrust::{
     entities::{Arc, MirrorOptions, TextHorizontalAlignment, TextVerticalAlignment},
@@ -80,6 +80,7 @@ pub(super) fn array(
         }
         out.push(insert(doc, copy)?);
     }
+    batch.record_lineage(Op::Array, &[h], &out[1..]);
     Ok(out)
 }
 
@@ -130,7 +131,7 @@ pub(super) fn mirror(
     let ctx = DocDecodeCtx::from_doc(doc, None);
     let mirror_text = doc.header.mirror_text;
     let mut out = Vec::with_capacity(ids.len());
-    for h in ids {
+    for &h in &ids {
         let source = super::super::attributes::placement(doc, h)?;
         let cost = weight(doc, batch, source)?;
         let mut image = source.clone();
@@ -148,6 +149,11 @@ pub(super) fn mirror(
             replace(doc, h, image)?;
             batch.modified.insert(h);
             out.push(h);
+        }
+    }
+    if keep {
+        for (source, &image) in ids.into_iter().zip(&out) {
+            batch.record_lineage(Op::Mirror, &[source], &[image]);
         }
     }
     Ok(out)

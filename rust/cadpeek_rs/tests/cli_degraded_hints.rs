@@ -12,14 +12,9 @@
 //! 不变量（不要求非空）。
 //! 不使用 --context / --save-context；原因串可能内嵌临时目录路径，断言消息只输出原因串 '(' 之前的部分，
 //! CLI 与 MCP 的错误文本以 <tmp> 占位临时目录后再输出。
-use cad_plugin_api::reason_codes::{classify, ReasonCode, ALL, REASON_CODES_VERSION};
-use serde_json::{json, Map, Value};
-use std::io::{BufRead, BufReader, Write};
+use cad_plugin_api::reason_codes::{classify, ReasonCode};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 pub mod support;
 use support::{hermetic_cmd, hermetic_tempdir, path_str};
@@ -39,12 +34,6 @@ const XREF_OFFICE: [&str; 3] = [
     "Landscaping_REV1.dwg",
     "title-block.dwg",
 ];
-
-/// MCP 读取与退出等待的存活性上限（存活性检查，非性能断言）：
-/// 实测最慢 tools/call 约 2.7 s（xref_office cad_measure，debug 构建），120 s ≥ 40×
-const LIVENESS: Duration = Duration::from_secs(120);
-
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 fn public_fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -165,15 +154,6 @@ fn cli_args<'a>(verb: &'a str, file: &'a str, out: &'a str) -> Vec<&'a str> {
     }
 }
 
-/// 同一用例的 MCP 参数：cad_render 输出到 out，cad_diff 为宿主自比较
-fn mcp_args(verb: &str, file: &str, out: &str) -> Value {
-    match verb {
-        "render" => json!({"file": file, "out": out}),
-        "diff" => json!({"file_a": file, "file_b": file}),
-        _ => json!({"file": file}),
-    }
-}
-
 /// 运行 CLI 并断言成功退出，stdout 解析为 JSON（失败时 stderr 以 <tmp> 占位后输出）
 fn cli_json(tag: &str, args: &[&str], tmp: &Path) -> Value {
     let out = hermetic_cmd().args(args).output().expect("spawn maiyulao-cad");
@@ -184,143 +164,6 @@ fn cli_json(tag: &str, args: &[&str], tmp: &Path) -> Value {
         mask_tmp(&String::from_utf8_lossy(&out.stderr), tmp)
     );
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{tag}: CLI stdout is not JSON: {e}"))
-}
-
-/// `maiyulao-cad mcp --profile core` 子进程：stdin 逐行写 JSON-RPC，stdout 由读线程逐行送入 mpsc；
-/// 一次只发一个请求，下一行响应的 id 必须与之相同
-struct McpSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Receiver<std::io::Result<String>>,
-    reader: Option<JoinHandle<()>>,
-    tmp: PathBuf,
-}
-
-impl McpSession {
-    fn spawn(tmp: &Path) -> Self {
-        // 输出写在临时目录而图纸来自 fixtures，用 --workspace 放行该临时目录
-        let mut child = hermetic_cmd()
-            .args(["mcp", "--profile", "core", "--workspace"])
-            .arg(tmp)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn maiyulao-cad mcp");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("piped stdout");
-        let (tx, lines) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let failed = line.is_err();
-                if tx.send(line).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        McpSession {
-            child,
-            stdin,
-            lines,
-            reader: Some(reader),
-            tmp: tmp.to_path_buf(),
-        }
-    }
-
-    /// 读取下一行输出并解析为 JSON；recv_timeout 只作存活性守卫
-    fn recv(&self) -> Value {
-        let line = match self.lines.recv_timeout(LIVENESS) {
-            Ok(line) => line.expect("MCP stdout line is UTF-8"),
-            Err(RecvTimeoutError::Timeout) => {
-                panic!("MCP server sent no line within {LIVENESS:?} (存活性检查，非性能断言)")
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                panic!("MCP server closed stdout before responding")
-            }
-        };
-        serde_json::from_str(&line).unwrap_or_else(|e| panic!("MCP output line is not JSON: {e}"))
-    }
-
-    /// 发送一行纯 JSON 请求并读取响应，响应 id 必须与请求一致
-    fn call(&mut self, req: Value) -> Value {
-        let stdin = self.stdin.as_mut().expect("MCP stdin is open");
-        writeln!(stdin, "{req}").expect("write MCP request");
-        stdin.flush().expect("flush MCP request");
-        let resp = self.recv();
-        assert_eq!(resp["id"], req["id"], "MCP response id does not match {} request", req["method"]);
-        resp
-    }
-
-    fn initialize(&mut self) {
-        let resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "cli_degraded_hints", "version": "0"}
-            }
-        }));
-        assert_eq!(resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION, "negotiated protocol version");
-    }
-
-    /// tools/call：断言 isError == false，content[0].text 解析为 JSON 返回
-    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
-        let resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        }));
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or_else(|| {
-            panic!("{name}: no content[0].text: {}", mask_tmp(&resp.to_string(), &self.tmp))
-        });
-        assert_eq!(resp["result"]["isError"], false, "{name} failed: {}", mask_tmp(text, &self.tmp));
-        serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: content[0].text is not JSON: {e}"))
-    }
-
-    /// 关闭 stdin（EOF）→ 轮询等待退出（存活性上限 LIVENESS）→ 断言退出码 0 且没有多余输出行
-    fn finish(mut self) {
-        drop(self.stdin.take());
-        let deadline = Instant::now() + LIVENESS;
-        let status = loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait maiyulao-cad mcp") {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "MCP server still running {LIVENESS:?} after stdin EOF (存活性检查，非性能断言)"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert!(status.success(), "MCP server exited with {status}");
-        let mut extra = 0usize;
-        loop {
-            match self.lines.recv_timeout(LIVENESS) {
-                Ok(_) => extra += 1,
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("MCP stdout still open {LIVENESS:?} after exit (存活性检查，非性能断言)")
-                }
-            }
-        }
-        assert_eq!(extra, 0, "unexpected extra MCP output lines");
-        self.reader
-            .take()
-            .expect("reader thread handle")
-            .join()
-            .expect("MCP reader thread panicked");
-    }
-}
-
-/// 测试中途 panic 时也回收 MCP 子进程（不留僵尸 / 后台进程）。drop 中不能再 panic，故忽略结果；
-/// finish() 之后子进程已回收，此时 kill / wait 均为无操作
-impl Drop for McpSession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 /// 原因串在第一个 '(' 之前的部分（括号内的参数可能含临时目录路径，不进入断言消息）
@@ -458,111 +301,69 @@ fn hint_codes(v: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// blocked 与 missing 两个合成宿主上，6 个动词在 CLI 与 MCP 各跑一次，另加 render 的 ctb 用例：
-/// 每个结果满足 check_hints 不变量，同一用例 CLI 与 MCP 的 degraded_hints 相等；每个动词两侧合计
-/// 检查到的原因 ≥ 1（非空前置）；blocked 产生 xref_blocked_by_sandbox、missing 产生 missing_xrefs、
-/// 不可读 ctb 产生 ctb_unreadable（样本确实触发了所述原因）
 #[test]
 fn degraded_hints_mirror_reasons_for_six_verbs() {
     let tmp = hermetic_tempdir();
     let root = tmp.path();
     let hosts = stage_synthetic(root);
-    let mut session = McpSession::spawn(root);
-    session.initialize();
     let mut checked = [0usize; VERBS.len()];
-    let mut id = 0u64;
     for ((name, host), trigger) in hosts.iter().zip(["xref_blocked_by_sandbox", "missing_xrefs"]) {
         let file = path_str(host);
         let mut host_codes: Vec<String> = Vec::new();
         for (slot, verb) in checked.iter_mut().zip(VERBS) {
             let tag = format!("{name} {verb}");
             let cli_out = root.join(format!("{name}-{verb}-cli.jpg"));
-            let mcp_out = root.join(format!("{name}-{verb}-mcp.jpg"));
             let cli = cli_json(&format!("cli {tag}"), &cli_args(verb, file, path_str(&cli_out)), root);
-            id += 1;
-            let mcp = session.call_tool(id, &format!("cad_{verb}"), mcp_args(verb, file, path_str(&mcp_out)));
-            *slot += check_hints(&format!("cli {tag}"), &cli) + check_hints(&format!("mcp {tag}"), &mcp);
-            assert_eq!(hint_arrays(&cli), hint_arrays(&mcp), "{tag}: CLI and MCP degraded_hints differ");
+            *slot += check_hints(&format!("cli {tag}"), &cli);
             host_codes.extend(hint_codes(&cli).into_iter().map(str::to_owned));
         }
         assert!(host_codes.iter().any(|c| c == trigger), "{name}: no {trigger} hint from any verb");
     }
 
-    // render 的 ctb 指向不存在的文件：原因串内嵌该路径，提示只给码与静态文本
     let (_, blocked) = &hosts[0];
     let file = path_str(blocked);
     let ctb = root.join("nope.ctb");
     let cli_out = root.join("ctb-cli.jpg");
-    let mcp_out = root.join("ctb-mcp.jpg");
     let cli = cli_json(
         "cli render ctb",
         &["render", file, "-o", path_str(&cli_out), "--ctb", path_str(&ctb), "--json"],
         root,
     );
-    id += 1;
-    let mcp = session.call_tool(
-        id,
-        "cad_render",
-        json!({"file": file, "out": path_str(&mcp_out), "ctb": path_str(&ctb)}),
-    );
     let render = VERBS.iter().position(|v| *v == "render").expect("render is a read verb");
-    checked[render] += check_hints("cli render ctb", &cli) + check_hints("mcp render ctb", &mcp);
-    assert_eq!(hint_arrays(&cli), hint_arrays(&mcp), "render ctb: CLI and MCP degraded_hints differ");
-    for (transport, v) in [("cli", &cli), ("mcp", &mcp)] {
-        assert!(hint_codes(v).contains(&"ctb_unreadable"), "{transport} render ctb: no ctb_unreadable hint");
-    }
+    checked[render] += check_hints("cli render ctb", &cli);
+    assert!(hint_codes(&cli).contains(&"ctb_unreadable"), "cli render ctb: no ctb_unreadable hint");
 
     for (verb, n) in VERBS.iter().zip(checked) {
         assert!(n >= 1, "{verb}: no degraded_reasons checked on either synthetic host");
     }
-    session.finish();
 }
 
-/// inspect 的 --fields 投影与 budget 裁剪下 degraded_hints 与 degraded_reasons 同进同出（blocked 宿主）：
-/// --fields bbox 两者都不出现；只请求其中一个时两者都在（且未请求的 active_layout 不在）；
-/// --budget-tokens 300 实际裁剪（budget_pruned 存在）后两者都在；--layout all 时 audit / measure 的
-/// layouts_data 与 inspect 的 layouts_inspected 条目带提示。CLI 与 MCP 两侧一致
 #[test]
 fn degraded_hints_follow_projection_and_budget() {
     let tmp = hermetic_tempdir();
     let root = tmp.path();
     let [(_, blocked), _] = stage_synthetic(root);
     let file = path_str(&blocked);
-    let mut session = McpSession::spawn(root);
-    session.initialize();
 
     let cli = cli_json("cli inspect --fields bbox", &["inspect", file, "--fields", "bbox", "--json"], root);
-    let mcp = session.call_tool(1, "cad_inspect", json!({"file": file, "fields": "bbox"}));
-    for (tag, v) in [("cli inspect --fields bbox", &cli), ("mcp inspect fields bbox", &mcp)] {
-        assert_eq!(check_hints(tag, v), 0, "{tag}: degraded_reasons checked");
-        let obj = result_object(v)
-            .as_object()
-            .unwrap_or_else(|| panic!("{tag}: result is not an object"));
-        assert!(obj.contains_key("bbox"), "{tag}: requested bbox missing");
-        assert!(!obj.contains_key("degraded_reasons"), "{tag}: unrequested degraded_reasons kept");
-        assert!(!obj.contains_key("degraded_hints"), "{tag}: unrequested degraded_hints kept");
-    }
+    assert_eq!(check_hints("cli inspect --fields bbox", &cli), 0, "degraded_reasons checked");
+    let obj = result_object(&cli).as_object().expect("result is an object");
+    assert!(obj.contains_key("bbox"), "requested bbox missing");
+    assert!(!obj.contains_key("degraded_reasons"), "unrequested degraded_reasons kept");
+    assert!(!obj.contains_key("degraded_hints"), "unrequested degraded_hints kept");
 
-    let mut id = 1u64;
     for field in ["degraded_reasons", "degraded_hints"] {
         let cli = cli_json(
             &format!("cli inspect --fields {field}"),
             &["inspect", file, "--fields", field, "--json"],
             root,
         );
-        id += 1;
-        let mcp = session.call_tool(id, "cad_inspect", json!({"file": file, "fields": field}));
-        for (transport, v) in [("cli", &cli), ("mcp", &mcp)] {
-            let tag = format!("{transport} inspect --fields {field}");
-            assert!(check_hints(&tag, v) >= 1, "{tag}: no degraded_reasons checked");
-            let obj = result_object(v)
-                .as_object()
-                .unwrap_or_else(|| panic!("{tag}: result is not an object"));
-            assert!(obj.contains_key("degraded_reasons"), "{tag}: degraded_reasons missing");
-            assert!(obj.contains_key("degraded_hints"), "{tag}: degraded_hints missing");
-            assert!(!obj.contains_key("active_layout"), "{tag}: unrequested active_layout kept");
-        }
-        assert_eq!(hint_arrays(&cli), hint_arrays(&mcp), "--fields {field}: CLI and MCP degraded_hints differ");
+        let tag = format!("cli inspect --fields {field}");
+        assert!(check_hints(&tag, &cli) >= 1, "{tag}: no degraded_reasons checked");
+        let obj = result_object(&cli).as_object().expect("result is an object");
+        assert!(obj.contains_key("degraded_reasons"), "{tag}: degraded_reasons missing");
+        assert!(obj.contains_key("degraded_hints"), "{tag}: degraded_hints missing");
+        assert!(!obj.contains_key("active_layout"), "{tag}: unrequested active_layout kept");
     }
 
     let cli = cli_json(
@@ -570,18 +371,11 @@ fn degraded_hints_follow_projection_and_budget() {
         &["inspect", file, "--budget-tokens", "300", "--json"],
         root,
     );
-    id += 1;
-    let mcp = session.call_tool(id, "cad_inspect", json!({"file": file, "budget_tokens": 300}));
-    for (tag, v) in [("cli inspect --budget-tokens 300", &cli), ("mcp inspect budget_tokens 300", &mcp)] {
-        assert!(check_hints(tag, v) >= 1, "{tag}: no degraded_reasons checked");
-        let obj = result_object(v)
-            .as_object()
-            .unwrap_or_else(|| panic!("{tag}: result is not an object"));
-        assert!(obj.contains_key("budget_pruned"), "{tag}: the budget pruned nothing");
-        assert!(obj.contains_key("degraded_reasons"), "{tag}: degraded_reasons pruned");
-        assert!(obj.contains_key("degraded_hints"), "{tag}: degraded_hints pruned");
-    }
-    assert_eq!(hint_arrays(&cli), hint_arrays(&mcp), "budget: CLI and MCP degraded_hints differ");
+    assert!(check_hints("cli inspect --budget-tokens 300", &cli) >= 1, "no degraded_reasons checked");
+    let obj = result_object(&cli).as_object().expect("result is an object");
+    assert!(obj.contains_key("budget_pruned"), "the budget pruned nothing");
+    assert!(obj.contains_key("degraded_reasons"), "degraded_reasons pruned");
+    assert!(obj.contains_key("degraded_hints"), "degraded_hints pruned");
 
     for (verb, container) in [
         ("audit", "layouts_data"),
@@ -593,49 +387,33 @@ fn degraded_hints_follow_projection_and_budget() {
             &[verb, file, "--layout", "all", "--json"],
             root,
         );
-        id += 1;
-        let mcp = session.call_tool(id, &format!("cad_{verb}"), json!({"file": file, "layout": "all"}));
-        for (transport, v) in [("cli", &cli), ("mcp", &mcp)] {
-            let tag = format!("{transport} {verb} --layout all");
-            assert!(check_hints(&tag, v) >= 1, "{tag}: no degraded_reasons checked");
-            let entries = result_object(v)
-                .get(container)
-                .and_then(Value::as_array)
-                .unwrap_or_else(|| panic!("{tag}: {container} is not an array"));
-            assert!(
-                entries.iter().any(|e| e.get("degraded_hints").is_some()),
-                "{tag}: no {container} entry carries degraded_hints"
-            );
-        }
-        assert_eq!(hint_arrays(&cli), hint_arrays(&mcp), "{verb} --layout all: CLI and MCP degraded_hints differ");
+        let tag = format!("cli {verb} --layout all");
+        assert!(check_hints(&tag, &cli) >= 1, "{tag}: no degraded_reasons checked");
+        let entries = result_object(&cli)
+            .get(container)
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("{tag}: {container} is not an array"));
+        assert!(
+            entries.iter().any(|e| e.get("degraded_hints").is_some()),
+            "{tag}: no {container} entry carries degraded_hints"
+        );
     }
-    session.finish();
 }
 
-/// 公开样本（title_block-iso、lineweights、map-of-uae 与 xref_office 宿主）上 6 个动词 CLI 与 MCP 各一次
-/// （diff 为样本对自身）：只校验 check_hints 不变量，不要求存在降级原因
 #[test]
 fn public_samples_keep_hint_invariants() {
     let tmp = hermetic_tempdir();
     let root = tmp.path();
     let samples = stage_public(root);
-    let mut session = McpSession::spawn(root);
-    session.initialize();
-    let mut id = 0u64;
     for (index, (name, host)) in samples.iter().enumerate() {
         let file = path_str(host);
         for verb in VERBS {
             let tag = format!("{name} {verb}");
             let cli_out = root.join(format!("public-{index}-{verb}-cli.jpg"));
-            let mcp_out = root.join(format!("public-{index}-{verb}-mcp.jpg"));
             let cli = cli_json(&format!("cli {tag}"), &cli_args(verb, file, path_str(&cli_out)), root);
-            id += 1;
-            let mcp = session.call_tool(id, &format!("cad_{verb}"), mcp_args(verb, file, path_str(&mcp_out)));
             check_hints(&format!("cli {tag}"), &cli);
-            check_hints(&format!("mcp {tag}"), &mcp);
         }
     }
-    session.finish();
 }
 
 /// 隐藏 CLI 旧别名 loops / stats 在 blocked 与 missing 合成宿主上：结果根对象带 degraded_reasons，
@@ -697,99 +475,20 @@ fn inspect_full_streaming_carries_hints() {
     assert!(after == before, "{tag}: attach_agent_fields is not a fixed point of the streaming output");
 
     let plain = cli_json("cli inspect", &["inspect", file, "--json"], root);
-    let mut session = McpSession::spawn(root);
-    session.initialize();
-    let mcp = session.call_tool(1, "cad_inspect", json!({"file": file}));
-    session.finish();
-    for (other_tag, other) in [("cli inspect --json .inspect", &plain["inspect"]), ("mcp cad_inspect", &mcp)] {
-        let obj = other
-            .as_object()
-            .unwrap_or_else(|| panic!("{other_tag}: result is not an object"));
-        for key in ["degraded_reasons", "degraded_hints"] {
-            assert!(obj.contains_key(key), "{other_tag}: no {key}");
-        }
-        assert!(
-            obj["degraded_reasons"] == inner["degraded_reasons"],
-            "{other_tag}: degraded_reasons {:?} differ from the streaming output {:?}",
-            reason_stems(&obj["degraded_reasons"]),
-            reason_stems(&inner["degraded_reasons"])
-        );
-        assert_eq!(
-            obj["degraded_hints"], inner["degraded_hints"],
-            "{other_tag}: degraded_hints differ from the streaming output"
-        );
+    let obj = plain["inspect"].as_object().expect("cli inspect --json .inspect is an object");
+    for key in ["degraded_reasons", "degraded_hints"] {
+        assert!(obj.contains_key(key), "cli inspect --json .inspect: no {key}");
     }
-}
-
-/// 对象的键（按输出顺序）
-fn object_keys<'a>(tag: &str, v: &'a Value) -> Vec<&'a str> {
-    v.as_object()
-        .unwrap_or_else(|| panic!("{tag}: not a JSON object"))
-        .keys()
-        .map(String::as_str)
-        .collect()
-}
-
-/// `schema --json`：顶层键序中 reason_codes 紧跟 agent_invariants（其余键名与顺序不变，v11.4 的 mcp_contract 在末尾）；reason_codes 只有
-/// version 与 codes，version 等于注册表版本，codes 与注册表 ALL 等长且逐项相等（键序 code, family, message）；
-/// `schema query|inspect --json` 的 json_output_keys 含 degraded_hints，`schema annotate --json` 含 executed，
-/// `schema schema --json` 含 reason_codes
-#[test]
-fn schema_lists_reason_codes() {
-    let tmp = hermetic_tempdir();
-    let root = tmp.path();
-    let top = cli_json("cli schema --json", &["schema", "--json"], root);
-    assert_eq!(
-        object_keys("schema --json", &top),
-        [
-            "ok",
-            "tool",
-            "version",
-            "runtime",
-            "single_source_of_truth",
-            "global_flags",
-            "commands",
-            "legacy_aliases",
-            "agent_invariants",
-            "reason_codes",
-            "exit_codes",
-            "mcp_contract",
-        ],
-        "schema --json top-level keys"
+    assert!(
+        obj["degraded_reasons"] == inner["degraded_reasons"],
+        "cli inspect --json .inspect: degraded_reasons {:?} differ from the streaming output {:?}",
+        reason_stems(&obj["degraded_reasons"]),
+        reason_stems(&inner["degraded_reasons"])
     );
-    let section = &top["reason_codes"];
-    assert_eq!(object_keys("reason_codes", section), ["version", "codes"], "reason_codes keys");
-    assert_eq!(section["version"], REASON_CODES_VERSION, "reason_codes.version");
-    let codes = section["codes"].as_array().expect("reason_codes.codes is an array");
-    assert_eq!(codes.len(), ALL.len(), "one entry per registry code");
-    for (i, (entry, code)) in codes.iter().zip(ALL).enumerate() {
-        let tag = format!("reason_codes.codes[{i}]");
-        assert_eq!(object_keys(&tag, entry), ["code", "family", "message"], "{tag} keys");
-        let expected = json!({
-            "code": code.as_str(),
-            "family": code.family().as_str(),
-            "message": code.message(),
-        });
-        assert_eq!(entry, &expected, "{tag}");
-    }
-
-    for (command, key) in [
-        ("query", "degraded_hints"),
-        ("inspect", "degraded_hints"),
-        ("annotate", "executed"),
-        ("schema", "reason_codes"),
-    ] {
-        let tag = format!("schema {command} --json");
-        let detail = cli_json(&tag, &["schema", command, "--json"], root);
-        assert!(
-            detail.as_object().is_some_and(|obj| obj.contains_key("json_output_keys")),
-            "{tag}: no json_output_keys"
-        );
-        let keys = detail["json_output_keys"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{tag}: json_output_keys is not an array"));
-        assert!(keys.contains(&json!(key)), "{tag}: json_output_keys lacks {key}");
-    }
+    assert_eq!(
+        obj["degraded_hints"], inner["degraded_hints"],
+        "cli inspect --json .inspect: degraded_hints differ from the streaming output"
+    );
 }
 
 /// 循环外参 a↔b：inspect / query / measure 的 degraded_reasons 必须含 xref_cycle_truncated(n)，

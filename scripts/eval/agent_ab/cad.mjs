@@ -58,9 +58,8 @@ export const measure = (path, opts) => run("measure", [path], opts);
 export const audit = (path, opts) => run("audit", [path], opts);
 export const diff = (a, b, opts) => run("diff", [a, b], opts);
 export const render = (path, out, opts = {}) => run("render", [path], { ...opts, out });
-export const schema = (verb) => run("schema", verb ? [verb] : []);
 
-/** Create a new drawing from a JSON spec object (see `schema("annotate")`). `out` must be a new .dxf/.dwg path. */
+/** Create a new drawing from a JSON spec object. `out` must be a new .dxf/.dwg path. */
 export const create = (spec, out, opts = {}) =>
   run("annotate", [], { ...opts, create: "-", out }, { input: JSON.stringify(spec) });
 

@@ -19,7 +19,7 @@
 //!   - Body: `BD paper_height`, `BD d3`, `26b sym_flags`, `u8 justify ∈ 0..=3`,
 //!     `(p0=anchor, p1=WCS survey coord [Y, X], p2=label_pt)` (`tag == 0x02` omits `p2`).
 
-use crate::domains::tarch::normalize_tarch_label_text;
+use crate::domains::tarch::{empty_tarch_entity, normalize_tarch_label_text};
 use crate::domains::tarch_binary::TchBitReader;
 use crate::domains::tarch_legacy::read_tdb_empty_markers;
 use crate::domains::tarch_legacy_mleader::{
@@ -30,7 +30,6 @@ use crate::domains::tarch_legacy_mleader::{
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
-use std::collections::BTreeMap;
 
 const LEGACY_TAG_07: u64 = 0x07;
 
@@ -121,43 +120,6 @@ pub(crate) fn read_gb18030_optional_tv(r: &mut TchBitReader<'_>) -> Option<Optio
     let normalized = normalize_tarch_label_text(&decoded);
     let clean = normalized.trim();
     Some((!clean.is_empty()).then(|| clean.to_string()))
-}
-
-pub(crate) fn empty_tarch_entity(
-    dxf_name: &str,
-    kind: TarchEntityKind,
-    decoded_from: &'static str,
-) -> TarchDecodedEntity {
-    TarchDecodedEntity {
-        handle: String::new(),
-        dxf_class: dxf_name.to_string(),
-        kind,
-        layer: String::new(),
-        has_proxy_graphics: false,
-        decoded_from,
-        experimental_heuristic: false,
-        start: None,
-        end: None,
-        center: None,
-        width: None,
-        height: None,
-        thickness: None,
-        rotation_deg: None,
-        label: None,
-        properties: BTreeMap::new(),
-        text_items: Vec::new(),
-        points: Vec::new(),
-        direction_rad: None,
-        dimline_offset: None,
-        measurements: Vec::new(),
-        measurement_labels: Vec::new(),
-        object_scale: None,
-        object_scale_source: None,
-        dimline_offset_unavailable_reason: None,
-        detail_polylines: Vec::new(),
-        extra_texts: Vec::new(),
-        dimension_run_unavailable_reason: None,
-    }
 }
 
 fn empty_symbol(dxf_name: &str, decoded_from: &'static str) -> TarchDecodedEntity {
@@ -548,69 +510,7 @@ pub fn decode_legacy_symbol(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct BitWriter {
-        bits: Vec<u8>,
-    }
-
-    impl BitWriter {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-        fn push_bits(&mut self, value: u64, count: usize) {
-            for i in (0..count).rev() {
-                self.bits.push(((value >> i) & 1) as u8);
-            }
-        }
-        fn push_zeros(&mut self, count: usize) {
-            self.bits.resize(self.bits.len() + count, 0);
-        }
-        fn push_u8(&mut self, b: u8) {
-            self.push_bits(b as u64, 8);
-        }
-        fn push_raw_double(&mut self, v: f64) {
-            for b in v.to_le_bytes() {
-                self.push_u8(b);
-            }
-        }
-        fn push_bit_double(&mut self, v: f64) {
-            if v == 0.0 {
-                self.push_bits(2, 2);
-            } else if v == 1.0 {
-                self.push_bits(1, 2);
-            } else {
-                self.push_bits(0, 2);
-                self.push_raw_double(v);
-            }
-        }
-        fn push_bit_short(&mut self, v: u16) {
-            if v == 0 {
-                self.push_bits(2, 2);
-            } else if v <= 255 {
-                self.push_bits(1, 2);
-                self.push_u8(v as u8);
-            } else {
-                self.push_bits(0, 2);
-                self.push_u8((v & 0xff) as u8);
-                self.push_u8((v >> 8) as u8);
-            }
-        }
-        fn push_tv(&mut self, bytes: &[u8]) {
-            self.push_bit_short(bytes.len() as u16);
-            for &b in bytes {
-                self.push_u8(b);
-            }
-        }
-        fn into_bytes(self) -> Vec<u8> {
-            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
-            for (i, bit) in self.bits.iter().enumerate() {
-                if *bit != 0 {
-                    out[i >> 3] |= 1 << (7 - (i & 7));
-                }
-            }
-            out
-        }
-    }
+    use crate::domains::tarch_test::BitWriter;
 
     #[test]
     fn decodes_legacy_rupture_across_tags_and_rejects_degenerate_line() {
@@ -649,9 +549,7 @@ mod tests {
         w6.push_u8(LEGACY_TAG_06 as u8);
         w6.push_bit_double(50.0);
         w6.push_zeros((ps + SYMB_SLOT_OFFSET - w6.bits.len() as i64) as usize);
-        w6.push_bits(0x02, 6);
-        w6.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
-        w6.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
+        w6.push_empty_tdb(0x02);
         w6.push_u8(RUPTURE_TAG06_POST as u8);
         for v in [100.0, 200.0, 100.0, 200.0] {
             w6.push_raw_double(v);
@@ -699,9 +597,7 @@ mod tests {
                 wc.push_u8(SYMB_EMPTY_SLOT as u8);
                 wc.push_bits(0x03, 6);
             } else {
-                wc.push_bits(0x02, 6);
-                wc.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
-                wc.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
+                wc.push_empty_tdb(0x02);
                 wc.push_u8(COORD_TAG06_POST as u8);
             }
             wc.push_bit_double(3.5);

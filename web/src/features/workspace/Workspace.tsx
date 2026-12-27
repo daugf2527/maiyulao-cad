@@ -118,7 +118,8 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const [newOpen, setNewOpen] = useState(false)
 
   const askShown = panelOpen && tab === 'ask'
-  const shownSide = tab === 'compare' && before ? side : 'after'
+  const sideOf = (tab: Tab) => tab === 'compare' && before ? side : 'after'
+  const shownSide = sideOf(tab)
   const sheet = useSheet({ doc, before, theme, showBefore: shownSide === 'before' })
   const layers = useLayerVisibility(sheet.layers)
   const layer = useCurrentLayer(edits.history?.root ?? doc.id)
@@ -207,6 +208,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     save.mutate(() => api.export(doc.id, { kind: 'notes-dwg', layout, notes: [], includeAudit: true }))
 
   const changeTab = (next: Tab) => {
+    if (sideOf(next) !== shownSide) picking.forget()
     setTab(next)
     if (next === 'ask' && tab !== 'ask') setBeforeAsk({ tab, open: panelOpen })
     // A question can be about the selected objects, but only about those in the version that it is sent with.
@@ -226,13 +228,14 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     if (!askCode) loadAsk().then(setAskCode, (error: unknown) => notify(errorText(error, t), { bad: true }))
   }
   const closeAsk = () => {
+    if (sideOf(beforeAsk.tab) !== shownSide) dropSelection()
     setTab(beforeAsk.tab)
     setPanelOpen(beforeAsk.open)
   }
   const changeSide = (next: Side) => {
     setSide(next)
     // The two versions are different files, so an object of one is not in the other.
-    clearSelection()
+    dropSelection()
   }
   const changeSheet = (name: string) => {
     sheet.setLayout(name)
@@ -534,9 +537,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                           preview: command.drawn,
                           color: newColor,
                           ruler: command.ruler,
-                          boxed: command.boxed,
                         }
                       : undefined,
+                    boxed: command.boxed,
                     inside: command.inside,
                     onPoint: command.point,
                   }}

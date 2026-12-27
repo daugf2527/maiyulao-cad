@@ -17,7 +17,7 @@
 use crate::domains::arrow_attr::{extract_arrow_attributions_from_scene, AnnotationAttribution};
 use crate::scene_ir::spatial::Representation;
 use crate::scene_ir::NormalizedScene;
-use crate::{collect_layouts, compute_smart_bbox_rs};
+use crate::collect_layouts;
 use acadrust::CadDocument;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
@@ -1246,36 +1246,6 @@ struct McadLayoutSpace {
     extracted_dims: Vec<ExtractedDimInfo>,
 }
 
-fn scale_context_from_scene(scene: &NormalizedScene) -> cad_kernel::ScaleContext {
-    let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(scene.entities.len().min(4096));
-    let mut text_hs: Vec<f64> = Vec::with_capacity(256);
-    for ent in &scene.entities {
-        if ent.occluded_by_wipeout {
-            continue;
-        }
-        if ent.bbox.iter().all(|v| v.is_finite()) {
-            boxes.push((ent.bbox[0], ent.bbox[1], ent.bbox[2], ent.bbox[3]));
-        }
-        if text_hs.len() < 2048
-            && matches!(ent.etype.as_str(), "TEXT" | "MTEXT" | "ATTRIB")
-            && ent.height.is_finite()
-            && ent.height.abs() > 1e-6
-        {
-            text_hs.push(ent.height.abs());
-        }
-    }
-    let (sw, sh) = compute_smart_bbox_rs(&boxes)
-        .map(|b| ((b.xmax - b.xmin).abs(), (b.ymax - b.ymin).abs()))
-        .unwrap_or((100.0, 100.0));
-    cad_kernel::ScaleContext::new(
-        sw,
-        sh,
-        &text_hs,
-        scene.units.insunits_code,
-        scene.units.to_mm,
-    )
-}
-
 fn scene_has_top_level_pmi_entities(scene: &NormalizedScene) -> bool {
     scene.entities.iter().any(|ent| {
         !ent.occluded_by_wipeout
@@ -1803,7 +1773,7 @@ fn extract_pmi_from_scene_with_harvester(
         }
     }
 
-    let scale_ctx = scale_context_from_scene(primary_scene);
+    let scale_ctx = super::arrow_attr::scale_context_from_scene(primary_scene);
     let leader_bind_r = (scale_ctx.median_text_h * 15.0)
         .max(scale_ctx.sheet_diag * 0.05)
         .max(1e-3);
@@ -2964,37 +2934,6 @@ mod tests {
         );
     }
 
-    fn attach_xclip(doc: &mut CadDocument, ins_handle: acadrust::Handle, pts: Vec<acadrust::Vector2>) {
-        use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
-
-        let sf_h = doc.allocate_handle();
-        let mut sf = SpatialFilter::new();
-        sf.handle = sf_h;
-        sf.boundary_points = pts;
-        sf.display_enabled = true;
-
-        let filter_h = doc.allocate_handle();
-        let mut filter_dic = Dictionary::new();
-        filter_dic.handle = filter_h;
-        filter_dic.add_entry("SPATIAL", sf_h);
-
-        let root_h = doc.allocate_handle();
-        let mut root_dic = Dictionary::new();
-        root_dic.handle = root_h;
-        root_dic.owner = ins_handle;
-        root_dic.add_entry("ACAD_FILTER", filter_h);
-
-        sf.owner = filter_h;
-        filter_dic.owner = root_h;
-
-        doc.objects
-            .insert(sf_h, ObjectType::SpatialFilter(Box::new(sf)));
-        doc.objects
-            .insert(filter_h, ObjectType::Dictionary(filter_dic));
-        doc.objects
-            .insert(root_h, ObjectType::Dictionary(root_dic));
-    }
-
     #[test]
     fn test_wipeout_occluded_m20_pmi_not_extracted() {
         use acadrust::Vector2;
@@ -3088,10 +3027,11 @@ mod tests {
 
         let ins = acadrust::entities::Insert::new("PMI_CLIP_BLK", Vector3::new(0.0, 0.0, 0.0));
         let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
-        attach_xclip(
+        crate::scene_ir::add_xclip_to_insert(
             &mut doc,
             ins_h,
             vec![Vector2::new(0.0, 0.0), Vector2::new(50.0, 50.0)],
+            false,
         );
 
         let pmi = extract_pmi_from_doc(&doc, "xclip_pmi.dxf", "Model", false).unwrap();

@@ -153,7 +153,7 @@ async function withModel(question: Question): Promise<Question> {
 
 const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
 
-async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, selected, model, effort, search = false }: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
+async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, selected, service, model, effort, search = false }: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
   signal.throwIfAborted()
   if (chat.copy?.of !== doc.id) chat.copy = { of: doc.id, name: await chat.drawing.keepCopy(doc) }
   const { name } = chat.copy
@@ -181,7 +181,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
   try {
     const turn = {
       question: wordsFor(question, { changed: chat.session !== undefined && chat.seen !== seen, selected: selected.length, search }),
-      askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: INSTRUCTIONS, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
+      askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: INSTRUCTIONS, service, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
       onSearch,
       onText: (text: string) => send({ type: 'text', text }),
       onSession: (session: Session) => {

@@ -31,6 +31,8 @@ export type AiModel = {
   isOlder: boolean
 }
 
+export const ANTHROPIC = 'Anthropic'
+
 export type AiStatus = {
   state: 'ready' | 'missing' | 'signed-out'
   /** Where the AI runs when the person's own settings send it to another service, such as a company's gateway. */
@@ -44,6 +46,8 @@ export type AiStatus = {
 export type Question = {
   /** Made by the page, one for each chat. */
   chat: string
+  /** The service the person agreed to use for this question. */
+  service: string
   question: string
   layout: string
   /** Handles of the selected objects. */

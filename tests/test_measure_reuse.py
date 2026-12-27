@@ -52,38 +52,6 @@ def test_projections_match_full_without_solving_faces(tmp_path, scope):
     assert "area.loops_summary" not in trace.read_text()
 
 
-def test_reuse_and_edit_on_one_mcp_connection(tmp_path):
-    path = tmp_path / "model.dxf"
-    trace = tmp_path / "trace"
-    draw(path, 12)
-    with subprocess.Popen(
-        [cad_bin(), "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        env={**os.environ, "CADPEEK_TRACE_JSONL": str(trace)},
-    ) as proc:
-        def call(i, **args):
-            request = {"jsonrpc": "2.0", "id": i, "method": "tools/call",
-                       "params": {"name": "cad_measure", "arguments": {
-                           "file": str(path), "layout": "Model", **args}}}
-            proc.stdin.write(json.dumps(request).encode() + b"\n")
-            proc.stdin.flush()
-            response = json.loads(proc.stdout.readline())["result"]
-            assert not response.get("isError"), response
-            return response.get("structuredContent") or json.loads(response["content"][0]["text"])
-
-        first = call(1)
-        assert call(2) == first
-        assert call(3, loops=True, limit=1)["total_net_area"] == first["total_net_area"]
-        assert call(4, scale=2)["total_net_area"] == pytest.approx(first["total_net_area"] * 4)
-        assert call(5, only="blocks")["by_block"] == first["by_block"]
-        assert call(6, only="lengths")["total_linear_length"] == first["total_linear_length"]
-        assert trace.read_text().count("area.loops_summary") == 1
-        draw(path, 15)
-        assert call(7)["total_net_area"] == pytest.approx(first["total_net_area"] + 30)
-        assert trace.read_text().count("area.loops_summary") == 2
-        proc.stdin.close()
-        proc.wait(timeout=5)
-
-
 @pytest.mark.parametrize("args", [(), ("--loops", "--limit", "1")])
 def test_disk_replays_bytes_and_invalidates_host_xref_and_corruption(tmp_path, args):
     child = tmp_path / "child.dxf"

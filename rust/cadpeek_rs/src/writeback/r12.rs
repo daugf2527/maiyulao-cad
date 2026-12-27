@@ -95,4 +95,5 @@ pub(super) fn same_style_reference(a: &CadDocument, b: &CadDocument, h: Handle) 
         }
     }
     super::dwg::same_style(left, right, b.version)
+        || super::dwg::materialized_table_style(a, b, h)
 }

@@ -71,6 +71,21 @@ class Tally:
         }
 
 
+def run_eval(runner: Any, workspace: Path, code: str) -> tuple[int, Any, str]:
+    """Unwrap the eval response while preserving the runner's status and diagnostics."""
+    rc, payload, error = runner(["eval", "--workspace", str(workspace), "--json", "--code", code])
+    return rc, payload.get("result") or {}, error
+
+
+def load_mupdf():
+    """Keep MuPDF optional and support installations predating the pymupdf import."""
+    try:
+        import pymupdf
+    except ImportError:
+        import fitz as pymupdf  # type: ignore[no-redef]
+    return pymupdf
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fp:
@@ -116,6 +131,13 @@ def classify_cad_file(path: Path, root: Path) -> CorpusItem | None:
     return CorpusItem(path, rel_id, ext, header, tier, size_bytes)
 
 
+def stride_slice(items: list[CorpusItem], limit: int) -> list[CorpusItem]:
+    if len(items) <= limit or limit <= 0:
+        return list(items)
+    step = len(items) / limit
+    return [items[min(int(i * step), len(items) - 1)] for i in range(limit)]
+
+
 def _even_stride_pick(items: list[CorpusItem], quota: int) -> list[CorpusItem]:
     if quota <= 0 or not items:
         return []
@@ -128,10 +150,8 @@ def _even_stride_pick(items: list[CorpusItem], quota: int) -> list[CorpusItem]:
     pool = fast_pool if len(fast_pool) >= quota else rest_sorted
     chosen = prod[:quota]
     rem = quota - len(chosen)
-    if rem > 0 and pool:
-        step = len(pool) / rem
-        for idx in range(rem):
-            chosen.append(pool[min(int(idx * step), len(pool) - 1)])
+    if rem > 0:
+        chosen.extend(stride_slice(pool, rem))
     return chosen
 
 
@@ -297,26 +317,17 @@ def line_art_similarity(
     ref_ink = int(np.count_nonzero(ref))
     grid_info = _grid_8x8_stats(cand, ref)
 
-    if cand_ink == 0 and ref_ink == 0:
-        return {
-            "cand_ink_px": 0,
-            "ref_ink_px": 0,
-            "ink_ratio": 1.0,
-            "precision_tol": 1.0,
-            "recall_tol": 1.0,
-            "f1_tol": 1.0,
-            "symmetric_chamfer_px": 0.0,
-            **grid_info,
-        }
     if cand_ink == 0 or ref_ink == 0:
+        both_blank = cand_ink == ref_ink
+        score = float(both_blank)
         return {
             "cand_ink_px": cand_ink,
             "ref_ink_px": ref_ink,
-            "ink_ratio": 0.0 if ref_ink > 0 else float("inf"),
-            "precision_tol": 0.0,
-            "recall_tol": 0.0,
-            "f1_tol": 0.0,
-            "symmetric_chamfer_px": float(canvas_px),
+            "ink_ratio": float("inf") if cand_ink else score,
+            "precision_tol": score,
+            "recall_tol": score,
+            "f1_tol": score,
+            "symmetric_chamfer_px": 0.0 if both_blank else float(canvas_px),
             **grid_info,
         }
 
@@ -386,20 +397,10 @@ def rasterize_pdf_multi_engine(pdf_path: Path, work_dir: Path, *, dpi: int = 120
             errors["ghostscript"] = (cp.stderr or cp.stdout or f"rc={cp.returncode}")[:240]
 
     try:
-        try:
-            import pymupdf as _mupdf
-        except ImportError:
-            import fitz as _mupdf  # type: ignore[no-redef]
-
-        with _MUPDF_LOCK:
-            doc = _mupdf.open(pdf_path)
-            try:
-                mupdf_out = work_dir / "mupdf.png"
-                pix = doc[0].get_pixmap(dpi=dpi, alpha=False)
-                pix.save(mupdf_out)
-                engines["mupdf"] = mupdf_out
-            finally:
-                doc.close()
+        with _MUPDF_LOCK, load_mupdf().open(pdf_path) as doc:
+            mupdf_out = work_dir / "mupdf.png"
+            doc[0].get_pixmap(dpi=dpi, alpha=False).save(mupdf_out)
+            engines["mupdf"] = mupdf_out
     except ImportError:
         pass
     except (RuntimeError, ValueError, OSError) as exc:

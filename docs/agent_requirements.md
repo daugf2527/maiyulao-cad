@@ -1,7 +1,37 @@
 # Agent-Facing Requirements & Correctness Contract
 
-> Status: draft v0 (2026-12-10). Primary consumer: **AI agents** calling `maiyulao-cad` via CLI `--json` or MCP.
-> Human-facing rendering is secondary and only matters insofar as agents use images for visual grounding.
+> Revised 2026-12-26. The primary consumer is an AI agent using `cad_eval` or the CLI.
+> Images support selection and review. A print is also a deliverable when requested.
+
+## 0. What the agent decides and what the kernel must prove
+
+Keep four things distinct in every task record. Source facts identify the document version, layout,
+instance path and entity. Derived values include the units, coordinate frame and calculation inputs.
+Proposals identify assumptions, conflicts and missing evidence. Authorized intent defines the change
+and its protected surroundings. A plausible proposal never establishes source provenance.
+
+| Task | Agent decision | Kernel responsibility | Acceptance evidence |
+|---|---|---|---|
+| Draw or edit | Plan steps, disambiguate repeated objects and select the intended instance | Resolve stable identity, transforms and dependencies, preflight edits, apply atomically | Reopen the copy, verify target values and geometry, protected entities and associations. Check the original separately. |
+| Render or plot | Pick view, layout, annotation and extent to answer the request | Supply coordinates, text extents, clipping, font substitutions and output | Check the requested content in the actual print or crop, along with extents and missing glyphs. |
+| Take off quantities | Relate room labels, schedule rows and candidate boundaries. Flag conflicting readings. | Return source handles, virtual closures, units, exclusions and calculated quantities | Check one-to-one attribution separately from grouped sums. Keep observed labels and computed values separate. |
+| DWG ↔ PDF | Choose between source recovery and creating an editable group for a new purpose | Preserve available provenance, instance membership, transforms and geometry | Check visual output, source membership and behavior after editing separately. Label inferred groups as new. |
+
+Use small, reversible steps. Inspect ambiguous selections before writing. When the operation requires
+extra objects, request a scope decision unless the task already authorizes it. If units, identity or
+authority remain unresolved, return the conflicting evidence and the smallest question that resolves it.
+A refusal must leave the input intact. An agent may retry with better evidence without overriding a guard.
+
+### Three independent results per task
+
+1. **Kernel** — supply the selection explicitly. Compare geometry, writes and associations with an independent reader, analytic fixture or labelled reference.
+2. **Interface** — hold the version, input, layout and options fixed. Compare CLI and agent results including provenance, pagination and degradation. Reject unsupported combinations. Shared code parity alone cannot establish accuracy.
+3. **Agent task** — start from the user request in a fresh context. Grade the reopened deliverable and the agent's report. Record first attempt, correction, clarification, unapproved changes, costs and repeated success. Separate scripted replay, guided trials and independent model runs.
+
+Keep strict passes, differences, refusals and failures in the execution counts. Score whether a refusal
+was appropriate separately. Record requested scope, reference, evidence, action and final state so that
+a failed selection can be distinguished from a failed write. Never average these three results into a
+single product score. The [evaluation guide](../scripts/eval/agent_ab/README.md) lists current coverage.
 
 ## 1. Primary user
 

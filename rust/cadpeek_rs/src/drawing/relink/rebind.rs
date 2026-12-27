@@ -195,6 +195,7 @@ pub(super) fn apply(
     links.replacement = Some(old);
     batch.relink = Some(links);
     batch.associations_updated = true;
+    batch.record_lineage(super::Op::Delete, &[old], &[]);
     Ok((receipt, vec![], 0))
 }
 

@@ -34,20 +34,7 @@ pub(super) fn format_viewport_scale_ratio(ratio: f64) -> String {
 }
 
 pub(super) fn shapes_net_area_local(shapes: &[Vec<Vec<[f64; 2]>>]) -> f64 {
-    let mut total = 0.0_f64;
-    for shape in shapes {
-        if shape.is_empty() {
-            continue;
-        }
-        let mut net = contour_signed_area(&shape[0]).abs();
-        for hole in &shape[1..] {
-            net -= contour_signed_area(hole).abs();
-        }
-        if net > 0.0 {
-            total += net;
-        }
-    }
-    total
+    shapes.iter().map(|shape| cad_kernel::geom2d::shape_net_area(shape)).sum()
 }
 
 /// Flatten `i_overlay` shapes into oriented contours (CCW outer rings `+1`, CW holes `-1`)

@@ -2,7 +2,6 @@
 //   import * as cad from "./cad.mjs";
 // Every function runs the maiyulao-cad engine and returns its parsed JSON result (an object with ok: true).
 // Option keys are passed through as CLI flags: { layer: "A-WALL", loops: true } -> --layer A-WALL --loops.
-// Use cad.schema("<verb>") to list a verb's exact options and output fields when unsure.
 // Results can be large (hundreds of KB on real drawings): filter in your script, print only what you need.
 
 export class CadError extends Error {
@@ -33,10 +32,8 @@ export function audit(path: string, opts?: Opts): Result;
 export function diff(a: string, b: string, opts?: Opts): Result;
 /** Render to .png/.jpg/.pdf/.svg at `out`. */
 export function render(path: string, out: string, opts?: Opts): Result;
-/** Machine-readable schema of a verb (options, JSON shapes), e.g. schema("annotate") for drawing specs. */
-export function schema(verb?: string): Result;
 
-/** Create a NEW drawing (.dxf/.dwg) from a spec { units, layers, blocks, entities } — see schema("annotate").
+/** Create a NEW drawing (.dxf/.dwg) from a spec { units, layers, blocks, entities }.
  *  Entity types are lowercase: line, polyline, rect, circle, arc, text, mtext, insert, dimension, hatch, ... */
 export function create(spec: object, out: string, opts?: Opts): Result;
 /** Apply an edit transaction to `path` and write the result to a NEW file `out` (input is never overwritten). */

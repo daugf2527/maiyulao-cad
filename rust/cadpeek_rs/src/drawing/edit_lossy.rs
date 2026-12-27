@@ -868,6 +868,32 @@ fn prepare_working_for_stage(
     Ok(preflight)
 }
 
+/// The JS editor can omit the type. Use the exact snapshot already checked
+/// for this transaction, after resolving persistent targets.
+fn enrich_edit_operations(doc: &CadDocument, ops: &mut [Value]) {
+    for op in ops {
+        let Some(name @ ("move" | "copy" | "rotate" | "scale" | "delete")) = op["op"].as_str() else {
+            continue;
+        };
+        let Some(entity) = op["handle_hex"].as_str()
+            .and_then(|id| handle(id).ok())
+            .and_then(|h| doc.get_entity(h))
+        else { continue };
+        if let Some(ins) = cad_kernel::as_insert(entity) {
+            let moving = name == "move";
+            op["block"] = json!(ins.block_name);
+            if moving {
+                op["op"] = json!("move_insert");
+                if let Some(fields) = op.as_object_mut() {
+                    fields.remove("etype");
+                }
+                continue;
+            }
+        }
+        op["etype"] = json!(entity.as_entity().entity_type());
+    }
+}
+
 fn apply_batch_with_trace(
     original: &CadDocument,
     working: &mut CadDocument,
@@ -1021,6 +1047,8 @@ pub(crate) fn edit_extended_with_cached(
     let mut working = (**original).clone();
     check_cancelled()?;
     let mut batch = Batch::with_limits(ent_cap, geom_budget);
+    batch.targets = super::lineage::Targets::prepare(original, version, &mut req.operations)?;
+    enrich_edit_operations(original, &mut req.operations);
     super::dimensions::add_styles(&mut working, std::mem::take(&mut req.dimension_styles))?;
     properties::add_linetypes(&mut working, &mut batch, std::mem::take(&mut req.linetypes))?;
     let added_blocks = apply_new_tables(
@@ -1037,6 +1065,7 @@ pub(crate) fn edit_extended_with_cached(
         std::mem::take(&mut req.operations),
         dwg && !req.allow_lossy,
     )?;
+    super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !req.allow_lossy {
         writeback::check_encoding(&working, dwg)?;
@@ -1101,6 +1130,7 @@ pub(crate) fn edit_extended_with_cached(
     drop(vctx);
     let closed_world = finish_closed_world(file, &tx, facts.as_ref(), expected_changes.as_ref())?;
     let output_version = refs.finish(tx, original, target, req.dry_run)?;
+    super::lineage::trace_edit(&working, &batch, output_version.is_some(), true);
     emit_edit_commit_trace(EditTraceMeta {
         out,
         published: output_version.is_some(),

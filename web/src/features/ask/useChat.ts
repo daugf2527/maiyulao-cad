@@ -40,6 +40,8 @@ function withEvent(parts: Part[], event: Exclude<ChatEvent, { type: 'end' }>): P
 export type About = { docId: string; layout: string; selected: string[] }
 
 type Options = {
+  /** Absent until the person agrees. */
+  service?: string
   about: About
   /** What the person chose. It counts for the next question, also in the middle of a chat. */
   model?: string
@@ -51,14 +53,19 @@ type Options = {
   shown: boolean
 }
 
+type Pending = { id: number; service: string } & Pick<Options, 'model' | 'effort' | 'search'>
+
 /** One chat about one drawing. It lives as long as the drawing is open, or until the person starts a new one. */
-export function useChat({ about, model, effort, search, changing, shown }: Options) {
+export function useChat({ about, service, model, effort, search, changing, shown }: Options) {
   const [chat, setChat] = useState<string>(() => crypto.randomUUID())
   const [messages, setMessages] = useState<Message[]>([])
   /** The answer that is being made. */
   const answer = useRef<AbortController | null>(null)
   /** The question that has not gone out yet. React can run an effect of an older render after a stop, a new chat or the whole answer, and a question goes out only once. */
-  const waiting = useRef<number>(undefined)
+  const waiting = useRef<Pending>(undefined)
+  const queue = (id: number, agreed: string) => {
+    waiting.current = { id, service: agreed, model, effort, search }
+  }
   /** Also counts over a new chat, so no two questions have the same number. */
   const count = useRef(0)
   /** The helper knows a chat only after its first question. */
@@ -66,7 +73,7 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
   const last = messages.at(-1)
   const running = last?.state === 'running'
 
-  const run = useEffectEvent(async ({ id, question, about: first }: Message) => {
+  const run = useEffectEvent(async ({ id, question, about: first }: Message, { service, model, effort, search }: Pending) => {
     const stop = new AbortController()
     answer.current = stop
     waiting.current = undefined
@@ -77,7 +84,7 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
     const { docId, layout, selected } = first?.docId === about.docId ? first : about
     change(() => ({ about: { docId, layout, selected } }))
     try {
-      for await (const event of api.ask(docId, { chat, question, layout, selected, model, effort, search }, stop.signal)) {
+      for await (const event of api.ask(docId, { chat, question, layout, selected, service, model, effort, search }, stop.signal)) {
         if (event.type !== 'end') change(({ parts }) => ({ parts: withEvent(parts, event) }))
         else {
           const { problem } = event
@@ -95,13 +102,14 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
     }
   })
   useEffect(() => {
-    if (last?.state === 'running' && !changing && waiting.current === last.id) void run(last)
+    const pending = waiting.current
+    if (last?.state === 'running' && !changing && pending?.id === last.id) void run(last, pending)
   }, [changing, last])
 
   const send = (question: string) => {
-    if (running || waiting.current !== undefined || !question.trim()) return
+    if (!service || running || waiting.current !== undefined || !question.trim()) return
     const id = ++count.current
-    waiting.current = id
+    queue(id, service)
     setMessages((all) => [...all, { id, question: question.trim(), parts: [], state: 'running' }])
   }
   const stop = () => {
@@ -161,7 +169,8 @@ export function useChat({ about, model, effort, search, changing, shown }: Optio
     stop,
     /** Sends the last question again, in place of the answer that failed. */
     again: () => {
-      waiting.current = last?.id
+      if (!service || last?.state !== 'failed' || waiting.current !== undefined) return
+      queue(last.id, service)
       setMessages((all) => all.map((message) => (message === all.at(-1) ? { ...message, parts: [], state: 'running', problem: undefined, resetsAt: undefined } : message)))
     },
     startNew: () => {

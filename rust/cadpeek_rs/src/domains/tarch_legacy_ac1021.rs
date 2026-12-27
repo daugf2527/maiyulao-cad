@@ -12,13 +12,13 @@
 //! - `TCH_DRAWINGINDEX` (`59 / 59` `rem == 0`)
 //! - `TCH_AXIS_LABEL` (`205 / 205` `rem == 0`, strict `slot=4` descriptor checks)
 
-use crate::domains::tarch::normalize_tarch_label_text;
+use crate::domains::tarch::{empty_tarch_entity, normalize_tarch_label_text};
 use crate::domains::tarch_binary::TchBitReader;
 use crate::domains::tarch_legacy_mleader::{
     open_after_scale, LEGACY_TAG_06, LEGACY_TAG_T8, MAX_ABS_SITE_COORD, SLOT_EMPTY, SLOT_PROPS,
     T6_BRANCH_OMIT_DATUM,
 };
-use crate::domains::tarch_legacy_symb::{empty_tarch_entity, read_raw_2d};
+use crate::domains::tarch_legacy_symb::read_raw_2d;
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 
@@ -1130,23 +1130,9 @@ pub fn decode_ac1021_entity(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct BitWriter {
-        bits: Vec<u8>,
-    }
+    use crate::domains::tarch_test::BitWriter;
 
     impl BitWriter {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-        fn push_bits(&mut self, value: u64, count: usize) {
-            for i in (0..count).rev() {
-                self.bits.push(((value >> i) & 1) as u8);
-            }
-        }
-        fn push_u8(&mut self, b: u8) {
-            self.push_bits(b as u64, 8);
-        }
         fn push_u16_le(&mut self, v: u16) {
             self.push_u8((v & 0xff) as u8);
             self.push_u8((v >> 8) as u8);
@@ -1154,32 +1140,6 @@ mod tests {
         fn push_u32_le(&mut self, v: u32) {
             for b in v.to_le_bytes() {
                 self.push_u8(b);
-            }
-        }
-        fn push_raw_double(&mut self, v: f64) {
-            for b in v.to_le_bytes() {
-                self.push_u8(b);
-            }
-        }
-        fn push_bit_double(&mut self, v: f64) {
-            if v == 0.0 {
-                self.push_bits(2, 2);
-            } else if v == 1.0 {
-                self.push_bits(1, 2);
-            } else {
-                self.push_bits(0, 2);
-                self.push_raw_double(v);
-            }
-        }
-        fn push_bit_short(&mut self, v: u16) {
-            if v == 0 {
-                self.push_bits(2, 2);
-            } else if v <= 255 {
-                self.push_bits(1, 2);
-                self.push_u8(v as u8);
-            } else {
-                self.push_bits(0, 2);
-                self.push_u16_le(v);
             }
         }
         fn push_tu(&mut self, s: &str) {
@@ -1214,13 +1174,7 @@ mod tests {
                     rec.bits[rl_pos + i * 8 + bit] = (b >> (7 - bit)) & 1;
                 }
             }
-            let mut out = vec![0u8; rec.bits.len().div_ceil(8)];
-            for (i, bit) in rec.bits.iter().enumerate() {
-                if *bit != 0 {
-                    out[i >> 3] |= 1 << (7 - (i & 7));
-                }
-            }
-            (out, ps)
+            (rec.into_bytes(), ps)
         }
     }
 
@@ -1316,15 +1270,10 @@ mod tests {
     #[test]
     fn decodes_ac1027_split_string_annot_and_text_geometry_with_guards() {
         let wrap = |body: BitWriter| -> (Vec<u8>, i64) {
-            let mut bits = vec![0u8; 8];
-            bits.extend(body.bits);
-            let mut out = vec![0u8; bits.len().div_ceil(8)];
-            for (i, bit) in bits.iter().enumerate() {
-                if *bit != 0 {
-                    out[i >> 3] |= 1 << (7 - (i & 7));
-                }
-            }
-            (out, 8)
+            let mut rec = BitWriter::new();
+            rec.push_zeros(8);
+            rec.bits.extend(body.bits);
+            (rec.into_bytes(), 8)
         };
 
         // TCH_TEXT (tag=0x06 and tag=0x07)

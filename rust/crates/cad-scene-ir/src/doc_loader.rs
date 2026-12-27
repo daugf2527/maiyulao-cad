@@ -2568,23 +2568,7 @@ pub fn load_cad_doc_cached(path: &str) -> Result<Arc<CachedCadDoc>, String> {
 // (LayerState & build_layer_states live in `cad_kernel::expander`.)
 // ---------------------------------------------------------------------------
 
-/// Zero-alloc stack-buffer ASCII case-insensitive lookup in a lowercase-keyed `HashMap`.
-#[inline]
-pub fn get_ascii_ci<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
-    if key.len() <= 128 && key.is_ascii() {
-        let mut buf = [0u8; 128];
-        for (dst, &src) in buf.iter_mut().zip(key.as_bytes()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        // SAFETY: ASCII lowercase transformation preserves valid UTF-8.
-        let low = unsafe { std::str::from_utf8_unchecked(&buf[..key.len()]) };
-        map.get(low)
-    } else if !key.bytes().any(|b| b.is_ascii_uppercase()) {
-        map.get(key)
-    } else {
-        map.get(&key.to_ascii_lowercase())
-    }
-}
+pub use cad_kernel::get_ascii_ci;
 
 pub fn entity_is_visible(e: &EntityType, layer_states: &HashMap<String, LayerState>) -> bool {
     let c = e.common();

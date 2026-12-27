@@ -227,7 +227,7 @@ def _build_multi_boundary_island_fixture(
 
 
 @pytest.mark.parametrize("ext", ["dxf", "dwg"])
-@pytest.mark.parametrize("route", ["cli", "mcp", "python"])
+@pytest.mark.parametrize("route", ["cli", "python"])
 @pytest.mark.parametrize("op_kind", ["move", "rotate", "scale"])
 def test_single_boundary_associative_hatch_propagate_and_reread(
     tmp_path: Path, ext: str, route: str, op_kind: str
@@ -332,7 +332,7 @@ def test_single_boundary_associative_hatch_propagate_and_reread(
 
 
 @pytest.mark.parametrize("ext", ["dxf", "dwg"])
-@pytest.mark.parametrize("route", ["cli", "mcp", "python"])
+@pytest.mark.parametrize("route", ["cli", "python"])
 def test_multi_boundary_associative_hatch_cotransform_and_partial_refusal(
     tmp_path: Path, ext: str, route: str
 ) -> None:
@@ -470,7 +470,7 @@ def test_multi_boundary_associative_hatch_cotransform_and_partial_refusal(
     assert _digest(src) == orig_hash
 
 
-@pytest.mark.parametrize("route", ["cli", "mcp", "python"])
+@pytest.mark.parametrize("route", ["cli", "python"])
 def test_public_dwg_associative_hatch_and_guard_regressions(tmp_path: Path, route: str) -> None:
     _ensure_route_ready(route)
 
@@ -597,7 +597,7 @@ def test_public_dwg_associative_hatch_and_guard_regressions(tmp_path: Path, rout
     assert not list(tmp_path.glob(".cad-review-*"))
 
 
-@pytest.mark.parametrize("route", ["cli", "mcp", "python"])
+@pytest.mark.parametrize("route", ["cli", "python"])
 def test_explicit_bylayer_linetype_lossless_edit_and_set_roundtrip(
     tmp_path: Path, route: str
 ) -> None:

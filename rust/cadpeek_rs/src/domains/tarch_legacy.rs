@@ -47,6 +47,7 @@
 //! Layout cross-checked against `DomCR/ACadSharp#1131` (Meatballovsky, 2026-10-25)
 //! and validated against ground-truth `native <-> _t3.dwg` pairs.
 
+use crate::domains::tarch::empty_tarch_entity;
 use crate::domains::tarch_binary::TchBitReader;
 use crate::domains::tarch_tch::{tch_wall_outline, TchWall};
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
@@ -158,43 +159,6 @@ fn decode_gb18030_cstr(raw: &[u8]) -> Option<String> {
     let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
     let decoded = GB18030.decode_without_bom_handling_and_without_replacement(trimmed)?;
     Some(decoded.into_owned())
-}
-
-fn empty_legacy_decoded(
-    dxf_name: &str,
-    kind: TarchEntityKind,
-    decoded_from: &'static str,
-) -> TarchDecodedEntity {
-    TarchDecodedEntity {
-        handle: String::new(),
-        dxf_class: dxf_name.to_string(),
-        kind,
-        layer: String::new(),
-        has_proxy_graphics: false,
-        decoded_from,
-        experimental_heuristic: false,
-        start: None,
-        end: None,
-        center: None,
-        width: None,
-        height: None,
-        thickness: None,
-        rotation_deg: None,
-        label: None,
-        properties: BTreeMap::new(),
-        text_items: Vec::new(),
-        points: Vec::new(),
-        direction_rad: None,
-        dimline_offset: None,
-        measurements: Vec::new(),
-        measurement_labels: Vec::new(),
-        object_scale: None,
-        object_scale_source: None,
-        dimline_offset_unavailable_reason: None,
-        detail_polylines: Vec::new(),
-        extra_texts: Vec::new(),
-        dimension_run_unavailable_reason: None,
-    }
 }
 
 fn validate_wall(
@@ -486,7 +450,7 @@ fn curved_wall_to_decoded(
     }
     let r_mid = 0.5 * (r_left + r_right);
     let a_mid = 0.5 * (a0 + a1);
-    let mut dec = empty_legacy_decoded(dxf_name, TarchEntityKind::Wall, source);
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Wall, source);
     dec.start = Some(pt(r_mid, a0));
     dec.end = Some(pt(r_mid, a1));
     dec.center = Some(pt(r_mid, a_mid));
@@ -811,7 +775,7 @@ pub(crate) fn wall_to_decoded(
     let offset = 0.5 * (wall.left - wall.right);
     let start = [wall.start[0] + offset * nx, wall.start[1] + offset * ny];
     let end = [wall.end[0] + offset * nx, wall.end[1] + offset * ny];
-    let mut dec = empty_legacy_decoded(dxf_name, TarchEntityKind::Wall, source);
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Wall, source);
     dec.start = Some(start);
     dec.end = Some(end);
     dec.center = Some([0.5 * (start[0] + end[0]), 0.5 * (start[1] + end[1])]);
@@ -831,7 +795,7 @@ fn opening_to_decoded(
     source: &'static str,
     extra_props: BTreeMap<String, Option<String>>,
 ) -> TarchDecodedEntity {
-    let mut dec = empty_legacy_decoded(dxf_name, TarchEntityKind::Opening, source);
+    let mut dec = empty_tarch_entity(dxf_name, TarchEntityKind::Opening, source);
     dec.center = Some([op.position[0], op.position[1]]);
     dec.width = Some(op.width);
     dec.height = Some(op.height);
@@ -995,57 +959,9 @@ pub fn decode_legacy_entity(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct BitWriter {
-        bits: Vec<u8>,
-    }
+    use crate::domains::tarch_test::BitWriter;
 
     impl BitWriter {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-        fn push_bits(&mut self, value: u64, count: usize) {
-            for i in (0..count).rev() {
-                self.bits.push(((value >> i) & 1) as u8);
-            }
-        }
-        fn push_zeros(&mut self, count: usize) {
-            self.bits.resize(self.bits.len() + count, 0);
-        }
-        fn push_u8(&mut self, b: u8) {
-            self.push_bits(b as u64, 8);
-        }
-        fn push_bytes(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.push_u8(b);
-            }
-        }
-        fn push_bit_double(&mut self, v: f64) {
-            if v == 0.0 {
-                self.push_bits(2, 2);
-            } else if v == 1.0 {
-                self.push_bits(1, 2);
-            } else {
-                self.push_bits(0, 2);
-                self.push_bytes(&v.to_le_bytes());
-            }
-        }
-        fn push_bit_short(&mut self, v: u16) {
-            if v == 0 {
-                self.push_bits(2, 2);
-            } else if v <= 255 {
-                self.push_bits(1, 2);
-                self.push_u8(v as u8);
-            } else {
-                self.push_bits(0, 2);
-                self.push_u8((v & 0xff) as u8);
-                self.push_u8((v >> 8) as u8);
-            }
-        }
-        fn push_tv(&mut self, bytes: &[u8]) {
-            self.push_bit_short(bytes.len() as u16);
-            self.push_bytes(bytes);
-        }
         fn write_f64_le_at(&mut self, bit_pos: usize, v: f64) {
             let need = bit_pos + 64;
             if self.bits.len() < need {
@@ -1056,15 +972,6 @@ mod tests {
                     self.bits[bit_pos + i * 8 + b] = (byte >> (7 - b)) & 1;
                 }
             }
-        }
-        fn into_bytes(self) -> Vec<u8> {
-            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
-            for (i, bit) in self.bits.iter().enumerate() {
-                if *bit != 0 {
-                    out[i >> 3] |= 1 << (7 - (i & 7));
-                }
-            }
-            out
         }
     }
 

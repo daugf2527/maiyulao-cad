@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { SparklesIcon, XIcon } from 'lucide-react'
+import { ANTHROPIC } from '../../../shared/chat'
 import { useI18n } from '../../i18n/useI18n'
 import { ApiError } from '../../lib/api'
 import { IconButton } from '../../ui/Buttons'
@@ -49,7 +50,11 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
   const [mentions, setMentions] = useState<Mention[]>([])
   const [progress, setProgress] = useState<Progress>()
   const choice = useModel(status.data ?? { state: 'missing' })
+  const service = status.data?.runsOn ?? ANTHROPIC
+  const isReady = status.data?.state === 'ready' && agreed === service
+  const canSend = isReady && !status.isPlaceholderData && !status.isError
   const chat = useChat({
+    service: canSend ? service : undefined,
     about, changing, shown: inPanel || wide, model: choice.model?.id, effort: choice.effort, search: choice.search,
   })
   const { messages, running, request } = chat
@@ -87,8 +92,6 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
     }
   }, [isDockOpen])
 
-  const service = status.data?.runsOn ?? 'Anthropic'
-  const isReady = status.data?.state === 'ready' && agreed === service
   const retry = () => void status.refetch()
   /** What has to be done before the first question. */
   const todo: ReactNode =
@@ -106,12 +109,12 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
       />
     )
 
-  // The sign-in can end in the middle of a chat, and then the page says so.
-  const isSignedOut = last?.problem instanceof ApiError && last.problem.code === 'AI_SIGNED_OUT'
+  // The account or service can change while the page is open.
+  const code = last?.problem instanceof ApiError ? last.problem.code : undefined
   const { refetch } = status
   useEffect(() => {
-    if (isSignedOut) void refetch()
-  }, [isSignedOut, refetch])
+    if (code === 'AI_SIGNED_OUT' || code === 'AI_OTHER_SERVICE') void refetch()
+  }, [code, refetch])
 
   const send = () => {
     chat.send(withMentions(draft, mentions, ask))
@@ -136,7 +139,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
       choice={choice}
       running={running}
       ready={isReady}
-      canSend={isReady && !status.isPlaceholderData}
+      canSend={canSend}
       asked={messages.length > 0}
       selected={about.selected.length}
       onSend={send}

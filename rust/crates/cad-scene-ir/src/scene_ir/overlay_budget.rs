@@ -215,6 +215,34 @@ impl Default for OverlayBudget {
 }
 
 impl OverlayBudget {
+    /// Called once, after all whole-space work. Continue charging the same limits
+    /// in stable layer order, with independent failure state for the supplement.
+    pub(super) fn for_layers(&self) -> Self {
+        let whole = &self.loop_work;
+        Self {
+            limit: self.limit,
+            used: AtomicUsize::new(self.used.load(Relaxed)),
+            loop_work: LoopWorkBudget {
+                custom_active: true,
+                work_limit: Some(whole.effective_work_limit()),
+                budget_ms: whole.budget_ms,
+                max_contours: whole.max_contours,
+                used: AtomicU64::new(whole.work_used()),
+                exceeded: AtomicBool::new(false),
+                cancelled: AtomicBool::new(whole.is_cancelled()),
+                first_stage: OnceLock::new(),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_work_limit(limit: u64) -> Self {
+        let mut budget = Self::default();
+        budget.loop_work.work_limit = Some(limit);
+        budget.loop_work.custom_active = true;
+        budget
+    }
+
     pub(super) fn exhausted(&self) -> bool {
         self.used.load(Relaxed) > self.limit
     }

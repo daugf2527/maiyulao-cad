@@ -40,34 +40,17 @@ def directory(tmp_path):
     return tmp_path
 
 
-def search_both(directory, query, regex):
+def search_cli(directory, query, regex):
     flags = ["--regex"] if regex else []
     cli = json.loads(run_cli(directory, "query", str(directory), "--text", query, *flags, "--json"))
-    requests = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "catalog-snippets", "version": "1"},
-        }},
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "cad_query", "arguments": {
-                "file": str(directory), "text": query, "regex": regex,
-            },
-        }},
-    ]
-    reply = run_cli(directory, "mcp", input="".join(json.dumps(r) + "\n" for r in requests))
-    result = next(r["result"] for line in reply.splitlines() if (r := json.loads(line)).get("id") == 2)
-    assert not result.get("isError"), result
-    mcp = json.loads(result["content"][0]["text"])
-    assert cli["results"] == mcp["results"]
-    assert cli["matched_drawings"] == mcp["matched_drawings"] == 1
-    assert cli["total_hits"] == mcp["total_hits"] > 0
+    assert cli["matched_drawings"] == 1
+    assert cli["total_hits"] > 0
     return cli["results"][0]
 
 
 @pytest.mark.parametrize(("query", "regex"), [("late-rev-419", False), (r"late-rev-\d+$", True)])
 def test_late_match_remains_visible(directory, query, regex):
-    result = search_both(directory, query, regex)
+    result = search_cli(directory, query, regex)
     assert result["matched_snippet"] == result["matches"][0]["snippet"]
     snippet = result["matched_snippet"]
     assert snippet.startswith("…")
@@ -76,5 +59,5 @@ def test_late_match_remains_visible(directory, query, regex):
 
 
 def test_early_match_keeps_existing_preview(directory):
-    result = search_both(directory, "early-tag", False)
+    result = search_cli(directory, "early-tag", False)
     assert result["matched_snippet"] == BODY[:200]

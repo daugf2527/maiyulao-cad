@@ -94,30 +94,41 @@ impl Plot {
                 _ => None,
             })
             .ok_or("InvalidArgs: missing paper layout")?;
-        if l.name.eq_ignore_ascii_case("model")
-            || l.plot_type != 5
-            || l.plot_paper_units != 1
-            || l.plot_rotation != 0
-            || l.plot_scale_numerator != l.plot_scale_denominator
-            || l.plot_scale_numerator <= 0.
-            || (l.plot_flags.use_standard_scale && l.plot_scale_type != 16)
+        if l.name.eq_ignore_ascii_case("model") {
+            return Err(format!("InvalidArgs: {} requires a named paper layout", l.name));
+        }
+        let paper_unit_mm = match l.plot_paper_units {
+            0 => 25.4,
+            1 => 1.0,
+            other => {
+                return Err(format!(
+                    "InvalidArgs: {} uses unsupported plot paper units ({other})",
+                    l.name
+                ));
+            }
+        };
+        let margins = [
+            l.plot_margin_left,
+            l.plot_margin_right,
+            l.plot_margin_top,
+            l.plot_margin_bottom,
+        ];
+        if l.plot_scale_numerator <= 0.0
+            || l.plot_scale_denominator <= 0.0
+            || !l.plot_scale_numerator.is_finite()
+            || !l.plot_scale_denominator.is_finite()
             || ![l.paper_width, l.paper_height]
                 .iter()
-                .all(|n| (10. ..=5000.).contains(n))
-            || [
-                l.plot_margin_left,
-                l.plot_margin_right,
-                l.plot_margin_top,
-                l.plot_margin_bottom,
-            ]
-            .iter()
-            .any(|n| *n != 0.)
-            || l.plot_flags.plot_centered
+                .all(|n| n.is_finite() && (10.0..=5000.0).contains(n))
+            || margins.iter().any(|n| !n.is_finite() || *n < 0.0)
+            || (l.paper_width - l.plot_margin_left - l.plot_margin_right) <= 1.0
+            || (l.paper_height - l.plot_margin_bottom - l.plot_margin_top) <= 1.0
             || !l.plot_origin_x.is_finite()
             || !l.plot_origin_y.is_finite()
+            || !(0..=3).contains(&l.plot_rotation)
         {
             return Err(format!(
-                "InvalidArgs: {} requires an unrotated, full-bleed mm Layout at 1:1",
+                "InvalidArgs: {} has invalid paper size, margins, scale, or rotation",
                 l.name
             ));
         }
@@ -133,16 +144,80 @@ impl Plot {
                 l.plot_style_sheet
             ));
         }
+
+        let mm_per_unit = paper_unit_mm * (l.plot_scale_numerator / l.plot_scale_denominator);
+        let scale = PT * mm_per_unit;
+        let (ml, mr, mt, mb) = (
+            l.plot_margin_left,
+            l.plot_margin_right,
+            l.plot_margin_top,
+            l.plot_margin_bottom,
+        );
+        let print_w_mm = l.paper_width - ml - mr;
+        let print_h_mm = l.paper_height - mb - mt;
+
+        let src = match l.plot_type {
+            4 if l.plot_window_max_x > l.plot_window_min_x
+                && l.plot_window_max_y > l.plot_window_min_y =>
+            {
+                [
+                    l.plot_window_min_x,
+                    l.plot_window_min_y,
+                    l.plot_window_max_x,
+                    l.plot_window_max_y,
+                ]
+            }
+            2 if l.max_limits.0 > l.min_limits.0 && l.max_limits.1 > l.min_limits.1 => [
+                l.min_limits.0,
+                l.min_limits.1,
+                l.max_limits.0,
+                l.max_limits.1,
+            ],
+            1 => {
+                if let Some(sb) = prepared.smart_bbox {
+                    [sb.0, sb.1, sb.2, sb.3]
+                } else {
+                    [0.0, 0.0, print_w_mm / mm_per_unit, print_h_mm / mm_per_unit]
+                }
+            }
+            _ => [0.0, 0.0, print_w_mm / mm_per_unit, print_h_mm / mm_per_unit],
+        };
+
+        let (do_rot, cos_a, sin_a, out_w_mm, out_h_mm) = match l.plot_rotation {
+            1 => (true, 0.0, 1.0, l.paper_height, l.paper_width),
+            2 => (true, -1.0, 0.0, l.paper_width, l.paper_height),
+            3 => (true, 0.0, -1.0, l.paper_height, l.paper_width),
+            _ => (false, 1.0, 0.0, l.paper_width, l.paper_height),
+        };
+        let rot = |x: f64, y: f64| (x * cos_a - y * sin_a, x * sin_a + y * cos_a);
+        let (rx0, ry0) = rot(src[0], src[1]);
+        let (rx1, ry1) = rot(src[2], src[3]);
+        let (rmin_x, rmin_y, rmax_x, rmax_y) = (rx0.min(rx1), ry0.min(ry1), rx0.max(rx1), ry0.max(ry1));
+        let (out_ml, out_mb, out_pw, out_ph) = match l.plot_rotation {
+            1 => (mt, ml, print_h_mm, print_w_mm),
+            2 => (mr, mt, print_w_mm, print_h_mm),
+            3 => (mb, mr, print_h_mm, print_w_mm),
+            _ => (ml, mb, print_w_mm, print_h_mm),
+        };
+        let (xmin, ymin) = if l.plot_flags.plot_centered {
+            let off_x_mm = out_ml + 0.5 * (out_pw - (rmax_x - rmin_x) * mm_per_unit);
+            let off_y_mm = out_mb + 0.5 * (out_ph - (rmax_y - rmin_y) * mm_per_unit);
+            (rmin_x - off_x_mm / mm_per_unit, rmin_y - off_y_mm / mm_per_unit)
+        } else {
+            let (ox, oy) = (l.plot_origin_x, l.plot_origin_y);
+            let (off_x_mm, off_y_mm) = (out_ml + ox, out_mb + oy);
+            (rmin_x - off_x_mm / mm_per_unit, rmin_y - off_y_mm / mm_per_unit)
+        };
         Ok(PdfViewport {
-            xmin: -l.plot_origin_x,
-            ymin: -l.plot_origin_y,
-            scale: PT,
-            pad: 0.,
-            width_pt: (l.paper_width * PT) as f32,
-            height_pt: (l.paper_height * PT) as f32,
-            do_rot: false,
-            cos_a: 1.,
-            sin_a: 0.,
+            xmin,
+            ymin,
+            scale,
+            pad: 0.0,
+            width_pt: (out_w_mm * PT) as f32,
+            height_pt: (out_h_mm * PT) as f32,
+            do_rot,
+            cos_a,
+            sin_a,
             lineweights: l.plot_flags.print_lineweights,
             to_scale: true,
         })

@@ -6,7 +6,6 @@ import subprocess
 from pathlib import Path
 
 import ezdxf
-import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "public_dwgs"
@@ -34,10 +33,10 @@ def run_cli(*args, cwd=None, env=None):
     )
 
 
-def run_mcp(messages: list[dict], profile: str = "extended") -> list[dict]:
+def run_mcp(messages: list[dict]) -> list[dict]:
     payload = "\n".join(json.dumps(m) for m in messages) + "\n"
     proc = subprocess.run(
-        [cad_bin(), "mcp", "--profile", profile],
+        [cad_bin(), "mcp"],
         input=payload,
         capture_output=True,
         text=True,
@@ -45,23 +44,6 @@ def run_mcp(messages: list[dict], profile: str = "extended") -> list[dict]:
     )
     assert proc.returncode == 0, proc.stderr
     return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-
-
-def mcp_call(tool_name: str, arguments: dict, profile: str = "extended") -> dict:
-    resps = run_mcp(
-        [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": arguments},
-            },
-        ],
-        profile=profile,
-    )
-    assert len(resps) == 2
-    return resps[1]
 
 
 def _make_multilayout_dxf(path: Path) -> Path:
@@ -113,36 +95,11 @@ def test_15_1_multi_layout_budget_tokens_enforced_cli_and_mcp(tmp_path):
     assert isinstance(ins.get("budget_pruned"), list) and len(ins["budget_pruned"]) > 0
     assert len(cli_bud.stdout.encode()) < len(cli_full.stdout.encode())
 
-    mcp_full = mcp_call("cad_inspect", {"file": str(dxf), "layout": "all"})
-    mcp_bud = mcp_call("cad_inspect", {"file": str(dxf), "layout": "all", "budget_tokens": 250})
-    full_txt = mcp_full["result"]["content"][0]["text"]
-    bud_txt = mcp_bud["result"]["content"][0]["text"]
-    bud_obj = json.loads(bud_txt)
-    assert bud_obj["multi_layout"] is True
-    assert bud_obj["budget_tokens"] == 250
-    assert len(bud_txt.encode()) < len(full_txt.encode())
-    # Document-level enrichments live once at top-level rather than duplicated per layout
-    for lay_item in bud_obj["layouts_inspected"]:
-        assert "elicitation" not in lay_item
 
 
-def test_15_2_mcp_render_export_cad_dir_and_cli_diff_annotate_rule_pack(tmp_path):
-    """#15.2: MCP cad_render export_cad_dir honors out PDF; CLI diff/annotate enter rule pack."""
+def test_15_2_cli_diff_annotate_rule_pack(tmp_path):
+    """#15.2: CLI diff/annotate enter rule pack."""
     dxf = _make_framed_dxf(tmp_path / "framed.dxf")
-    out_pdf = tmp_path / "frames.pdf"
-    cad_dir = tmp_path / "cad_frames"
-    resp = mcp_call(
-        "cad_render",
-        {
-            "file": str(dxf),
-            "out": str(out_pdf),
-            "export_cad_dir": str(cad_dir),
-            "cad_format": "dxf",
-        },
-    )
-    assert resp["result"].get("isError") is not True, resp
-    assert out_pdf.exists() and out_pdf.stat().st_size > 0
-    assert any(p.suffix == ".dxf" for p in cad_dir.iterdir())
 
     # CLI diff & annotate accept --context and emit context_applied with active rule pack
     ctx = json.dumps({"domain": "aec", "base_unit": "mm"})
@@ -167,22 +124,13 @@ def test_15_2_mcp_render_export_cad_dir_and_cli_diff_annotate_rule_pack(tmp_path
 
 
 def test_15_3_measure_auto_layout_consistent_between_stats_and_instances(tmp_path):
-    """#15.3: measure --layout auto picks identical layout for stats and --instances (CLI & MCP)."""
+    """#15.3: measure --layout auto picks identical layout for stats and --instances."""
     dxf = _make_multilayout_dxf(tmp_path / "measure_auto.dxf")
 
     cli_stats = json.loads(run_cli("measure", str(dxf), "--layout", "auto", "--json").stdout)
     cli_inst = json.loads(run_cli("measure", str(dxf), "--layout", "auto", "--instances", "--json").stdout)
     assert cli_stats["active_layout"] == cli_inst["active_layout"] == "Model"
     assert cli_inst.get("layout_selection_reason")
-
-    mcp_stats = json.loads(
-        mcp_call("cad_measure", {"file": str(dxf), "layout": "auto"})["result"]["content"][0]["text"]
-    )
-    mcp_inst = json.loads(
-        mcp_call("cad_measure", {"file": str(dxf), "layout": "auto", "instances": True})["result"]["content"][0]["text"]
-    )
-    assert mcp_stats["active_layout"] == mcp_inst["active_layout"] == "Model"
-    assert mcp_inst.get("layout_selection_reason")
 
 
 def test_15_4_cli_argument_errors_return_exit_2_and_invalid_args(tmp_path):
@@ -197,9 +145,6 @@ def test_15_4_cli_argument_errors_return_exit_2_and_invalid_args(tmp_path):
     assert p_ctx.returncode == 2
     assert json.loads(p_ctx.stdout)["error_code"] == "INVALID_ARGS"
 
-    p_sch = run_cli("schema", "no_such_command", "--json")
-    assert p_sch.returncode == 2
-    assert json.loads(p_sch.stdout)["error_code"] == "INVALID_ARGS"
 
 
 def test_15_5_reject_invalid_domain_theme_and_nonfinite_numeric_params(tmp_path):
@@ -219,17 +164,6 @@ def test_15_5_reject_invalid_domain_theme_and_nonfinite_numeric_params(tmp_path)
         proc = run_cli(*argv)
         assert proc.returncode == 2, f"expected exit 2 for {argv}, got {proc.returncode}: {proc.stdout} {proc.stderr}"
 
-    # MCP checks too
-    for tool, args in [
-        ("cad_audit", {"file": str(dxf), "domain": "bogus"}),
-        ("cad_audit", {"file": str(dxf), "gap_tol": -1.0}),
-        ("cad_render", {"file": str(dxf), "out": str(tmp_path / "m.png"), "theme": "bogus"}),
-        ("cad_overlay_check", {"files": [str(dxf), str(dxf)], "clash_tol": -1.0}),
-    ]:
-        r = mcp_call(tool, args)
-        assert r["result"].get("isError") is True, f"expected MCP error for {tool} {args}: {r}"
-        err = json.loads(r["result"]["content"][0]["text"])
-        assert err["error_code"] == "INVALID_ARGS"
 
 
 def test_15_6_unified_error_classification_and_echoed_path_immunity(tmp_path):
@@ -240,10 +174,7 @@ def test_15_6_unified_error_classification_and_echoed_path_immunity(tmp_path):
     assert cli_p.returncode == 2
     cli_code = json.loads(cli_p.stdout)["error_code"]
 
-    mcp_r = mcp_call("cad_measure", {"file": str(dxf), "unit": "furlong"})
-    assert mcp_r["result"]["isError"] is True
-    mcp_code = json.loads(mcp_r["result"]["content"][0]["text"])["error_code"]
-    assert cli_code == mcp_code == "INVALID_ARGS"
+    assert cli_code == "INVALID_ARGS"
 
     # Missing file whose path contains "unsupported" and "parse" must still be FILE_NOT_FOUND
     tricky = tmp_path / "unsupported_parse_missing.dwg"
@@ -251,8 +182,6 @@ def test_15_6_unified_error_classification_and_echoed_path_immunity(tmp_path):
     assert p_missing.returncode == 1
     assert json.loads(p_missing.stdout)["error_code"] == "FILE_NOT_FOUND"
 
-    m_missing = mcp_call("cad_inspect", {"file": str(tricky)})
-    assert json.loads(m_missing["result"]["content"][0]["text"])["error_code"] == "FILE_NOT_FOUND"
 
 
 def test_15_7_query_layout_all_with_axes_cli_and_mcp(tmp_path):
@@ -269,26 +198,6 @@ def test_15_7_query_layout_all_with_axes_cli_and_mcp(tmp_path):
     assert cli_qt.returncode == 0, cli_qt.stderr
     assert "axis_grid_summary" in json.loads(cli_qt.stdout)
 
-    mcp_q = mcp_call("cad_query", {"file": str(dxf), "layout": "all", "with_axes": True})
-    assert mcp_q["result"].get("isError") is not True, mcp_q
-    mcp_data = json.loads(mcp_q["result"]["content"][0]["text"])
-    assert mcp_data["multi_layout"] is True
-    assert "axis_grid_summary" in mcp_data
-
-
-def test_15_8_mcp_rejects_mistyped_arguments(tmp_path):
-    """#15.8: MCP rejects wrong JSON types instead of silently falling back to defaults."""
-    dxf = _make_framed_dxf(tmp_path / "types.dxf")
-    for tool, args in [
-        ("cad_measure", {"file": str(dxf), "loops": "true"}),
-        ("cad_measure", {"file": str(dxf), "limit": -5}),
-        ("cad_query", {"file": str(dxf), "offset": "10"}),
-        ("cad_inspect", {"file": str(dxf), "full": 1}),
-    ]:
-        resp = mcp_call(tool, args)
-        assert resp["result"].get("isError") is True, f"expected type error for {tool} {args}"
-        body = json.loads(resp["result"]["content"][0]["text"])
-        assert body["error_code"] == "INVALID_ARGS"
 
 
 def test_15_9_context_applied_distinguishes_effective_vs_saved_only(tmp_path):
@@ -304,11 +213,8 @@ def test_15_9_context_applied_distinguishes_effective_vs_saved_only(tmp_path):
     assert "closure_policy" not in ca["effective_fields"]
 
 
-def test_15_10_schema_global_flags_and_hidden_domain_context_flags(tmp_path):
-    """#15.10: global_flags matches Clap AST; domain subcommands accept --context/--save-context; mcp accepts extended."""
-    sch = json.loads(run_cli("schema", "--json").stdout)
-    assert sch["global_flags"] == ["--allow-external-xrefs"]
-
+def test_15_10_hidden_domain_context_flags(tmp_path):
+    """#15.10: domain subcommands accept --context/--save-context; retired --profile rejected."""
     dxf = _make_framed_dxf(tmp_path / "dom.dxf")
     ctx = json.dumps({"domain": "aec"})
     for sub, extra in [
@@ -321,10 +227,7 @@ def test_15_10_schema_global_flags_and_hidden_domain_context_flags(tmp_path):
         assert p.returncode == 0, f"{sub} failed: {p.stderr}"
         assert json.loads(p.stdout)["context_applied"]["context"]["domain"] == "aec"
 
-    # mcp --profile extended works
-    resps = run_mcp([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}], profile="extended")
-    tools = {t["name"] for t in resps[0]["result"]["tools"]}
-    assert {"cad_inspect", "cad_axes", "cad_pmi", "cad_overlay_check"}.issubset(tools)
+    assert run_cli("mcp", "--profile", "extended").returncode != 0
 
 
 def test_15_11_nonfinite_bbox_rejected(tmp_path):
@@ -334,9 +237,6 @@ def test_15_11_nonfinite_bbox_rejected(tmp_path):
     assert p.returncode == 2
     assert json.loads(p.stdout)["error_code"] == "INVALID_BBOX"
 
-    m = mcp_call("cad_measure", {"file": str(dxf), "bbox": [0, 0, "NaN", 10]})
-    assert m["result"]["isError"] is True
-    assert json.loads(m["result"]["content"][0]["text"])["error_code"] == "INVALID_BBOX"
 
 
 def test_15_12_save_context_only_persists_on_success(tmp_path):
@@ -352,14 +252,6 @@ def test_15_12_save_context_only_persists_on_success(tmp_path):
         "query", str(dxf), "--instances", "--text", "A", "--context", ctx, "--save-context", "--json"
     )
     assert bad_cli.returncode == 2
-    assert not toml_path.exists()
-
-    # Failing MCP audit (invalid domain)
-    bad_mcp = mcp_call(
-        "cad_audit",
-        {"file": str(dxf), "domain": "bogus", "context": {"base_unit": "mm"}, "save_context": True},
-    )
-    assert bad_mcp["result"]["isError"] is True
     assert not toml_path.exists()
 
     # Succeeding CLI inspect writes the file and reports source_file
@@ -396,11 +288,6 @@ def test_15_13_directory_query_honors_offset_and_unlimited_limit_zero(tmp_path):
     assert page_data["truncated"] is True
     assert page_data["next_offset"] == 2
 
-    m_page = mcp_call("cad_query", {"file": str(cat), "text": "BEAM", "offset": 1, "limit": 1})
-    m_data = json.loads(m_page["result"]["content"][0]["text"])
-    assert len(m_data["results"]) == 1
-    assert m_data["offset"] == 1
-    assert m_data["next_offset"] == 2
 
 
 def test_15_14_mcp_jsonrpc_missing_method_and_unknown_tool():
@@ -415,24 +302,12 @@ def test_15_14_mcp_jsonrpc_missing_method_and_unknown_tool():
                 "params": {"name": "cad_does_not_exist", "arguments": {}},
             },
         ],
-        profile="core",
     )
     assert len(resps) == 2
     assert resps[0]["id"] is None
     assert resps[0]["error"]["code"] == -32600
     assert resps[1]["id"] == 9
     assert resps[1]["error"]["code"] == -32602
-
-
-def test_15_15_mcp_overlay_check_preserves_commas_in_filenames(tmp_path):
-    """#15.15: MCP cad_overlay_check does not split array filenames containing commas."""
-    f1 = _make_framed_dxf(tmp_path / "plan, rev A.dxf")
-    f2 = _make_framed_dxf(tmp_path / "plan, rev B.dxf")
-    resp = mcp_call("cad_overlay_check", {"files": [str(f1), str(f2)]})
-    assert resp["result"].get("isError") is not True, resp
-    data = json.loads(resp["result"]["content"][0]["text"])
-    assert data["ok"] is True
-    assert data["base_file"].endswith("plan, rev A.dxf")
 
 
 def test_15_16_python_annotate_drawing_exposes_dwg_write_flags():
@@ -444,8 +319,6 @@ def test_15_16_python_annotate_drawing_exposes_dwg_write_flags():
     assert "strict_lossless=strict_lossless" in src_init
     # Also verify runtime signature when cadpeek is importable
     try:
-        import importlib.util
-
         # Verify line count budget (AGENTS.md: <= 200 lines)
         assert len(src_init.splitlines()) <= 200
     except Exception:
@@ -462,12 +335,6 @@ def test_symbol_query_validates_min_score_on_empty_drawing(tmp_path):
     text = run_cli(*args, *bad)
     assert text.returncode == 2, (text.stdout, text.stderr)
     assert "--min-score" in text.stderr
-    mcp = mcp_call("cad_query", {
-        "file": str(dxf), "layout": "Model", "like_bbox": [0, 0, 10, 10],
-        "min_score": 1.5,
-    })["result"]
-    assert mcp["isError"] is True
-    assert json.loads(mcp["content"][0]["text"])["error_code"] == "INVALID_ARGS"
 
     valid = run_cli(*args, "--min-score", "1", "--json")
     assert valid.returncode == 0, (valid.stdout, valid.stderr)

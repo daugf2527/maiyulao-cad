@@ -255,25 +255,9 @@ pub(super) fn add_item(
             {
                 return Err("wipeout requires 3..4096 distinct finite boundary vertices".into());
             }
-            let mut min_x = f64::INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            let mut twice_area = 0.0_f64;
-            // A local origin keeps large drawing coordinates out of the
-            // products: e.g. georeferenced vertices can be far from (0, 0)
-            // even though the mask's extent is only a few drawing units.
-            let [origin_x, origin_y] = points[0];
-            for i in 0..points.len() {
-                let a = points[i];
-                let b = points[(i + 1) % points.len()];
-                min_x = min_x.min(a[0]);
-                min_y = min_y.min(a[1]);
-                max_x = max_x.max(a[0]);
-                max_y = max_y.max(a[1]);
-                twice_area += (a[0] - origin_x) * (b[1] - origin_y)
-                    - (b[0] - origin_x) * (a[1] - origin_y);
-            }
+            let [min_x, min_y, max_x, max_y] = cad_kernel::entity_geom::hatch::loop_bbox(&points)
+                .ok_or("wipeout boundary must enclose non-zero area")?;
+            let twice_area = 2.0 * cad_kernel::contour_signed_area(&points);
             let width = max_x - min_x;
             let height = max_y - min_y;
             if !width.is_finite()

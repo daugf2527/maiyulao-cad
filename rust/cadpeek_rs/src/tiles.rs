@@ -507,7 +507,13 @@ fn normalize_geographic_ref_point(
     ref_pt
 }
 
-fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
+struct ParsedGeoData {
+    info: GeoDataInfo,
+    georss_pt: Option<(f64, f64)>,
+    canonical_def: String,
+}
+
+fn parse_geodata(raw: &RawGeoFields, source: &'static str) -> ParsedGeoData {
     let (epsg, crs_name, mut is_geographic_deg, canonical_def) =
         resolve_geodata_crs(&raw.definition, &raw.wkt_304, &raw.datum_303);
     if raw.coordinate_type == 3 {
@@ -536,7 +542,7 @@ fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
     let georss_pt = parse_georss_point(&raw.geo_rss_tag);
     let reference_point =
         normalize_geographic_ref_point(raw.reference_point, is_geographic_deg, georss_pt);
-    GeoDataInfo {
+    let info = GeoDataInfo {
         epsg,
         crs_name,
         crs_xml_snippet: clean_snippet,
@@ -546,7 +552,8 @@ fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
         scale_factor: scale,
         is_geographic_deg,
         source,
-    }
+    };
+    ParsedGeoData { info, georss_pt, canonical_def }
 }
 
 fn scan_dxf_geodata_reader<R: BufRead>(mut reader: R) -> Option<RawGeoFields> {
@@ -832,6 +839,14 @@ fn extract_geodata_with_georss(
         }
     }
 
+    let extract = |raw: RawGeoFields, source| {
+        let ParsedGeoData { info, georss_pt, .. } = parse_geodata(&raw, source);
+        ExtractedGeoData {
+            info,
+            georss_pt,
+            wkt_definition: extract_wkt_candidate(&raw.definition, &raw.wkt_304, &raw.datum_303),
+        }
+    };
     if let Some((g, score)) = best_obj {
         let has_any_def = !g.coordinate_system_definition.is_empty()
             || !g.coordinate_system_wkt.is_empty()
@@ -843,32 +858,10 @@ fn extract_geodata_with_georss(
                 None
             };
             let raw = raw_fields_from_geodata_obj(g, v1_dxf.as_ref());
-            let georss_pt = parse_georss_point(&raw.geo_rss_tag);
-            let wkt_definition =
-                extract_wkt_candidate(&raw.definition, &raw.wkt_304, &raw.datum_303);
-            let info = build_geodata_info(raw, "acadrust_geodata");
-            return Some(ExtractedGeoData {
-                info,
-                georss_pt,
-                wkt_definition,
-            });
+            return Some(extract(raw, "acadrust_geodata"));
         }
     }
-
-    if let Some(p) = raw_path {
-        if let Some(raw) = scan_dxf_geodata_file(p) {
-            let georss_pt = parse_georss_point(&raw.geo_rss_tag);
-            let wkt_definition =
-                extract_wkt_candidate(&raw.definition, &raw.wkt_304, &raw.datum_303);
-            return Some(ExtractedGeoData {
-                info: build_geodata_info(raw, "dxf_raw_scan"),
-                georss_pt,
-                wkt_definition,
-            });
-        }
-    }
-
-    None
+    raw_path.and_then(scan_dxf_geodata_file).map(|raw| extract(raw, "dxf_raw_scan"))
 }
 
 /// Normalize `underlays_and_gis.geodata` summaries across `AcDbGeoData` v1/v2/v3
@@ -898,9 +891,7 @@ pub(crate) fn normalize_underlays_geodata(
 
     if report.geodata.is_empty() {
         if let Some(raw) = raw_dxf_scan {
-            let info = build_geodata_info(raw.clone(), "dxf_raw_scan");
-            let (_, _, _, canonical_def) =
-                resolve_geodata_crs(&raw.definition, &raw.wkt_304, &raw.datum_303);
+            let ParsedGeoData { info, canonical_def, .. } = parse_geodata(&raw, "dxf_raw_scan");
             let coord_type_name = match raw.coordinate_type {
                 1 => "local_grid",
                 2 => "projected_grid",
@@ -945,9 +936,7 @@ pub(crate) fn normalize_underlays_geodata(
             continue;
         };
         let raw = raw_fields_from_geodata_obj(g, raw_dxf_scan.as_ref());
-        let info = build_geodata_info(raw.clone(), "acadrust_geodata");
-        let (_, _, _, canonical_def) =
-            resolve_geodata_crs(&raw.definition, &raw.wkt_304, &raw.datum_303);
+        let ParsedGeoData { info, canonical_def, .. } = parse_geodata(&raw, "acadrust_geodata");
         let north_angle_deg = info.north_direction[0]
             .atan2(info.north_direction[1])
             .to_degrees()
@@ -994,6 +983,36 @@ pub(crate) fn normalize_underlays_geodata(
         }
     }
     !report.geodata.is_empty()
+}
+
+/// Extract explicit `AcDbGeoData` projection metadata for ISO 32000-2 PDF `/Measure /Subtype /GEO`.
+/// Returns `None` when the drawing has no explicit `AcDbGeoData` (never guesses from degree bbox).
+pub(crate) fn resolve_explicit_pdf_geodata(
+    doc: &CadDocument,
+    raw_path: Option<&Path>,
+    world_corners: [[f64; 2]; 4],
+) -> Option<(Option<u32>, String, [[f64; 2]; 4])> {
+    const WGS84_WKT: &str = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]";
+    let ext = extract_geodata_with_georss(doc, raw_path)?;
+    let tf = CadGeoMapper::from_inputs(&GeoMapperInputs {
+        raw_cad_bbox: (0.0, 0.0, 1.0, 1.0),
+        geodata: Some(&ext.info),
+        wkt_definition: ext.wkt_definition.as_deref(),
+        georss_fallback: ext.georss_pt,
+        epsg_override: None,
+        gcps: &[],
+        insunits: doc.header.insertion_units,
+    })
+    .ok()??;
+    let mut gpts = [[0.0_f64; 2]; 4];
+    for (i, &[wx, wy]) in world_corners.iter().enumerate() {
+        let (lon, lat) = tf.cad_to_wgs84(wx, wy);
+        if !lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            return None;
+        }
+        gpts[i] = [lat, lon];
+    }
+    Some((ext.info.epsg, WGS84_WKT.to_owned(), gpts))
 }
 
 /// Extract `AcDbGeoData` metadata natively from `CadDocument` (`ObjectType::GeoData`),
@@ -2414,16 +2433,7 @@ fn filled_polygons(
     contours: &[Vec<[f64; 2]>],
     to_xy: impl Fn(f64, f64) -> Option<[f64; 2]>,
 ) -> Vec<Vec<Vec<[f64; 2]>>> {
-    use cad_kernel::entity_geom::hatch::{bbox_contains, interior_probe_point, loop_bbox};
-    struct Shape {
-        world: Vec<[f64; 2]>,
-        ring: Vec<[f64; 2]>,
-        bbox: [f64; 4],
-        probe: [f64; 2],
-        area: f64,
-    }
-    let shapes: Vec<Shape> = contours
-        .iter()
+    let (world, rings): (Vec<Vec<_>>, Vec<Vec<_>>) = contours.iter()
         .filter_map(|contour| {
             let (world, mut ring): (Vec<_>, Vec<_>) = contour
                 .iter()
@@ -2435,53 +2445,22 @@ fn filled_polygons(
             if ring.first() != ring.last() {
                 ring.push(ring[0]);
             }
-            Some(Shape {
-                bbox: loop_bbox(&world)?,
-                probe: interior_probe_point(&world)?,
-                area: cad_kernel::contour_signed_area(&world).abs(),
-                world,
-                ring,
-            })
+            Some((world, ring))
         })
-        .collect();
-    let boxes = RTree::bulk_load(
-        shapes
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let [x0, y0, x1, y1] = s.bbox;
-                GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i)
-            })
-            .collect(),
-    );
-    let mut hole_of: Vec<Option<usize>> = vec![None; shapes.len()];
-    for (i, shape) in shapes.iter().enumerate() {
-        let around: Vec<usize> = boxes
-            .locate_in_envelope_intersecting(AABB::from_point(shape.probe))
-            .map(|node| node.data)
-            .filter(|&j| {
-                let outer = &shapes[j];
-                j != i
-                    && outer.area > shape.area * (1.0 + 1e-6)
-                    && bbox_contains(outer.bbox, shape.bbox)
-                    && cad_kernel::point_in_polygon(shape.probe[0], shape.probe[1], &outer.world)
-            })
-            .collect();
-        if around.len() % 2 == 1 {
-            hole_of[i] = around
-                .into_iter()
-                .min_by(|&a, &b| shapes[a].area.total_cmp(&shapes[b].area));
-        }
-    }
+        .unzip();
+    let nesting = cad_kernel::entity_geom::hatch::loop_nesting(&world);
     let mut polygons: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-    let mut slot: Vec<Option<usize>> = vec![None; shapes.len()];
+    let mut slot = vec![None; rings.len()];
     let mut holes = Vec::new();
-    for (i, shape) in shapes.into_iter().enumerate() {
-        match hole_of[i].filter(|&outer| hole_of[outer].is_none()) {
-            Some(outer) => holes.push((outer, shape.ring)),
+    for (i, ring) in rings.into_iter().enumerate() {
+        let Some(info) = nesting[i] else { continue };
+        match info.parent.filter(|&outer| !info.is_external()
+            && nesting[outer].is_some_and(|m| m.is_external()))
+        {
+            Some(outer) => holes.push((outer, ring)),
             None => {
                 slot[i] = Some(polygons.len());
-                polygons.push(vec![shape.ring]);
+                polygons.push(vec![ring]);
             }
         }
     }
@@ -3006,6 +2985,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         shaded_3d_handles: None,
     };
     let font = load_tile_font(font_path);
+    let fallback_fonts = crate::render::load_fallback_fonts(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
     ir.check_text_layout()?;
 
@@ -3387,6 +3367,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             shx_registry: &shx_registry,
                             pixmap,
                             font: font.as_ref(),
+                            fallback_fonts: fallback_fonts.clone(),
                             glyph_cache,
                             stroke_w: 1.0,
                             min_stroke_w: 0.65,
@@ -3700,7 +3681,9 @@ mod tests {
         // Raw DXF GEODATA group code scan
         let dxf = "  0\nSECTION\n  2\nOBJECTS\n  0\nGEODATA\n 70\n1\n 10\n100.5\n 20\n200.5\n 30\n0.0\n 11\n500000.0\n 21\n2500000.0\n 31\n0.0\n 40\n1.0\n 12\n0.0\n 22\n1.0\n301\n<ProjectedCRS id=\"CGCS2000\">EPSG:4547</ProjectedCRS>\n302\n<georss:point>22.6 114.0</georss:point>\n  0\nENDSEC\n";
         let raw = scan_dxf_geodata_reader(Cursor::new(dxf)).unwrap();
-        let info = build_geodata_info(raw, "dxf_raw_scan");
+        let parsed = parse_geodata(&raw, "dxf_raw_scan");
+        assert_eq!(parsed.georss_pt, Some((114.0, 22.6)));
+        let info = parsed.info;
         assert_eq!(info.epsg, Some(4547));
         assert_eq!(info.design_point, [100.5, 200.5, 0.0]);
         assert_eq!(info.reference_point, [500_000.0, 2_500_000.0, 0.0]);
@@ -3726,7 +3709,7 @@ mod tests {
             "  0\nENDSEC\n"
         );
         let raw_v1 = scan_dxf_geodata_reader(Cursor::new(dxf_v1)).unwrap();
-        let info_v1 = build_geodata_info(raw_v1, "dxf_raw_scan");
+        let info_v1 = parse_geodata(&raw_v1, "dxf_raw_scan").info;
         assert_eq!(info_v1.epsg, Some(32650));
         assert_eq!(info_v1.crs_name.as_deref(), Some("WGS 84 / UTM zone 50N"));
         assert!((info_v1.scale_factor - 0.001).abs() < 1e-12);
@@ -4068,7 +4051,7 @@ mod tests {
         );
         let raw = scan_dxf_geodata_reader(Cursor::new(dxf)).unwrap();
         let wkt_cand = extract_wkt_candidate(&raw.definition, &raw.wkt_304, &raw.datum_303);
-        let info = build_geodata_info(raw, "dxf_raw_scan");
+        let info = parse_geodata(&raw, "dxf_raw_scan").info;
         assert_eq!(info.epsg, None);
         let mapper = CadGeoMapper::from_inputs(&GeoMapperInputs {
             geodata: Some(&info),
@@ -4098,7 +4081,7 @@ mod tests {
             ..Default::default()
         };
         let wkt_cand2 = extract_wkt_candidate(&raw2.definition, &raw2.wkt_304, &raw2.datum_303);
-        let info2 = build_geodata_info(raw2, "dxf_raw_scan");
+        let info2 = parse_geodata(&raw2, "dxf_raw_scan").info;
         assert_eq!(info2.epsg, Some(26986));
         assert!(epsg_to_proj4(26986, None).is_none());
         let mapper2 = CadGeoMapper::from_inputs(&GeoMapperInputs {

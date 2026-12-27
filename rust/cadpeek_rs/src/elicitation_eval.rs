@@ -1330,11 +1330,6 @@ mod tests {
     use acadrust::EntityType;
 
     #[test]
-    fn test_cli_mcp_flag_parity_from_bridge() {
-        cad_plugin_api::verify_cli_mcp_flag_parity().expect("CLI/MCP CommandSpec parity");
-    }
-
-    #[test]
     fn question_summaries_match_full_plugin_view_for_all_verbs() {
         use acadrust::entities::Line;
         use acadrust::types::Color;

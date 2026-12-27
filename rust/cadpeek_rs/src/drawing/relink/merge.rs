@@ -240,5 +240,7 @@ pub(super) fn apply(
         "removed_handles":[hex(wall),hex(remove)],"transferred_handles":links.lines.iter().copied().map(hex).collect::<Vec<_>>()});
     batch.relink = Some(links);
     batch.associations_updated = true;
+    batch.record_lineage(super::Op::MergeHatches, &[keep, remove], &[keep]);
+    batch.record_lineage(super::Op::Delete, &[wall], &[]);
     Ok((receipt, vec![], 0))
 }

@@ -12,21 +12,11 @@
 //! 不使用 --context / --save-context。
 //! diff 缺 file_a 或 file_b 时消息都为 `FileNotFound: <path>`，不带系统错误文本，error_code 相同
 //! （FILE_NOT_FOUND）；两者都缺时报 file_a。
-use serde_json::{json, Map, Value};
-use std::io::{BufRead, BufReader, Write};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread::JoinHandle;
-use std::time::Duration;
 
 pub mod support;
 use support::{hermetic_cmd, hermetic_tempdir, path_str};
-
-/// MCP 读取的存活性上限（存活性检查，非性能断言）
-const LIVENESS: Duration = Duration::from_secs(120);
-
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// 组码与值各占一行的 DXF 片段
 fn dxf(items: &[&str]) -> String {
@@ -154,7 +144,7 @@ fn traced_cli(args: &[&str], trace: &Path) -> Vec<Value> {
 }
 
 /// summary 中一个计数字段的值（先确认键存在且为非负整数）
-fn counter(tag: &str, obj: &Map<String, Value>, field: &str) -> u64 {
+fn counter(tag: &str, obj: &serde_json::Map<String, Value>, field: &str) -> u64 {
     assert!(obj.contains_key(field), "{tag}: summary has no {field}");
     obj[field]
         .as_u64()
@@ -237,132 +227,6 @@ fn masked(resp: &Value, root: &Path) -> String {
     serde_json::to_string(resp).expect("serialize response").replace(root, "<tmp>")
 }
 
-/// `maiyulao-cad mcp` 子进程：stdin 逐行写 JSON-RPC，stdout 由读线程逐行送入 mpsc
-struct McpSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Receiver<std::io::Result<String>>,
-    reader: Option<JoinHandle<()>>,
-}
-
-impl McpSession {
-    /// trace 为 Some 时设置 CADPEEK_TRACE_JSONL 与 CADPEEK_VERIFY_CONTENT=1
-    fn spawn(trace: Option<&Path>) -> Self {
-        let mut cmd = hermetic_cmd();
-        cmd.arg("mcp");
-        if let Some(trace) = trace {
-            cmd.env("CADPEEK_TRACE_JSONL", trace).env("CADPEEK_VERIFY_CONTENT", "1");
-        }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn maiyulao-cad mcp");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("piped stdout");
-        let (tx, lines) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let failed = line.is_err();
-                if tx.send(line).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        McpSession {
-            child,
-            stdin,
-            lines,
-            reader: Some(reader),
-        }
-    }
-
-    /// 一次只发一个请求：写一行纯 JSON，再读取输出直到出现同一 id 的响应（跳过不带该 id 的行，如通知）
-    fn call(&mut self, req: Value) -> Value {
-        let stdin = self.stdin.as_mut().expect("MCP stdin is open");
-        writeln!(stdin, "{req}").expect("write MCP request");
-        stdin.flush().expect("flush MCP request");
-        loop {
-            let line = match self.lines.recv_timeout(LIVENESS) {
-                Ok(line) => line.expect("MCP stdout line is UTF-8"),
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("MCP server sent no line within {LIVENESS:?} (存活性检查，非性能断言)")
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    panic!("MCP server closed stdout before responding")
-                }
-            };
-            let resp: Value = serde_json::from_str(&line)
-                .unwrap_or_else(|e| panic!("MCP output line is not JSON ({e}): {line}"));
-            if resp.get("id") == req.get("id") {
-                return resp;
-            }
-        }
-    }
-
-    fn initialize(&mut self) {
-        let resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "cli_diff_doc_id", "version": "0"}
-            }
-        }));
-        assert_eq!(resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION, "initialize: {resp}");
-    }
-
-    /// tools/call：断言 isError == false，返回 content[0].text 解析后的 JSON
-    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
-        let resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        }));
-        let content = &resp["result"]["content"][0];
-        assert_eq!(
-            resp["result"]["isError"], false,
-            "{name} failed: text={} error={}",
-            content["text"], resp["error"]
-        );
-        let text = content["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{name}: content[0].text is not a string"));
-        serde_json::from_str(text)
-            .unwrap_or_else(|e| panic!("{name}: content[0].text is not JSON ({e}): {text}"))
-    }
-
-    /// tools/call：不断言 isError，返回响应的 result 对象（断言消息不输出响应，其中可能有临时路径）
-    fn call_tool_result(&mut self, id: u64, name: &str, arguments: Value) -> Value {
-        let mut resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        }));
-        let obj = resp.as_object_mut().expect("MCP response is an object");
-        assert!(obj.contains_key("result"), "{name}: MCP response has no result");
-        obj.shift_remove("result").expect("result is present")
-    }
-}
-
-/// 测试结束或中途 panic 时回收 MCP 子进程与读线程（子进程退出后 stdout 关闭，读线程随之结束）；
-/// drop 中不能再 panic，故忽略结果
-impl Drop for McpSession {
-    fn drop(&mut self) {
-        drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
-}
-
 /// diff 的 doc_id 是 file_b 的身份：file_b 为外参闭包时等于同一图纸 query 的 doc_id（`v2:` 形式），
 /// file_b 以含 `.` 路径段的非规范拼写传入时也是同一个值（身份按调用方传入的原始路径串登记与读取）；
 /// file_b 无外参时等于测试内独立计算的文件内容 token（此时 file_a 是外参闭包，其身份不输出）
@@ -383,18 +247,14 @@ fn diff_doc_id_is_file_b_identity() {
     assert_eq!(doc_id_string("cli diff host other", &reverse), file_token(&other), "diff doc_id != file token of file_b");
 }
 
-/// doc_id 紧跟 ok；同一对图纸经 CLI 与 MCP cad_diff 得到同一个 doc_id（两个方向各比一次）
+/// doc_id 紧跟 ok（两个方向各比一次）
 #[test]
-fn diff_doc_id_follows_ok_cli_and_mcp_agree() {
+fn diff_doc_id_follows_ok() {
     let tmp = hermetic_tempdir();
     let (other, host) = stage(tmp.path());
     let (o, h) = (path_str(&other), path_str(&host));
-    let mut session = McpSession::spawn(None);
-    session.initialize();
-    for (id, (case, a, b)) in (1u64..).zip([("diff other host", o, h), ("diff host other", h, o)]) {
-        let cli = doc_id_string(&format!("cli {case}"), &cli_json(&["diff", a, b, "--json"]));
-        let mcp = session.call_tool(id, "cad_diff", json!({"file_a": a, "file_b": b}));
-        assert_eq!(doc_id_string(&format!("mcp {case}"), &mcp), cli, "{case}: MCP doc_id differs from CLI");
+    for (case, a, b) in [("diff other host", o, h), ("diff host other", h, o)] {
+        let _ = doc_id_string(&format!("cli {case}"), &cli_json(&["diff", a, b, "--json"]));
     }
 }
 
@@ -453,53 +313,30 @@ fn diff_identity_counts() {
         assert_eq!(summaries.len(), 1, "cli {case}: expected exactly one identity.summary: {summaries:?}");
         assert_single_derivation(&format!("cli {case}"), &summaries[0], "cli", children);
     }
-
-    let trace = tmp.path().join("trace-mcp.jsonl");
-    let mut session = McpSession::spawn(Some(&trace));
-    session.initialize();
-    for (n, (case, a, b, children)) in cases.into_iter().enumerate() {
-        let id = u64::try_from(n).expect("request index") + 1;
-        session.call_tool(id, "cad_diff", json!({"file_a": a, "file_b": b}));
-        // summary 在 tools/call 响应写出之前落盘，收到响应后读取 trace 文件不存在竞态
-        let summaries = read_summaries(&trace);
-        assert_eq!(summaries.len(), n + 1, "mcp {case}: one identity.summary per tools/call: {summaries:?}");
-        assert_single_derivation(&format!("mcp {case}"), &summaries[n], "mcp", children);
-    }
 }
 
-/// 不动点：CLI `diff --json` 与 MCP cad_diff 的最终响应（两个方向，另含 with_axes 一例）各复制一份，
+/// 不动点：CLI `diff --json` 最终响应（两个方向，另含 with_axes 一例）各复制一份，
 /// 以响应自身的 doc_id 再调用一次 attach_agent_fields，序列化逐字节不变，且 doc_id 紧跟 ok
 #[test]
 fn diff_attach_is_final() {
     let tmp = hermetic_tempdir();
     let (other, host) = stage(tmp.path());
     let (o, h) = (path_str(&other), path_str(&host));
-    // (用例, CLI 参数, MCP 参数)
-    let cases: [(&str, Vec<&str>, Value); 3] = [
-        ("diff other host", vec!["diff", o, h, "--json"], json!({"file_a": o, "file_b": h})),
-        ("diff host other", vec!["diff", h, o, "--json"], json!({"file_a": h, "file_b": o})),
-        (
-            "diff other host with_axes",
-            vec!["diff", o, h, "--with-axes", "--json"],
-            json!({"file_a": o, "file_b": h, "with_axes": true}),
-        ),
+    let cases: [(&str, Vec<&str>); 3] = [
+        ("diff other host", vec!["diff", o, h, "--json"]),
+        ("diff host other", vec!["diff", h, o, "--json"]),
+        ("diff other host with_axes", vec!["diff", o, h, "--with-axes", "--json"]),
     ];
-    let mut session = McpSession::spawn(None);
-    session.initialize();
-    for (id, (case, cli_args, arguments)) in (1u64..).zip(&cases) {
-        let cli = cli_json(cli_args);
-        let mcp = session.call_tool(id, "cad_diff", arguments.clone());
-        for (transport, resp) in [("cli", &cli), ("mcp", &mcp)] {
-            let tag = format!("{transport} {case}");
-            assert_attach_is_final(&tag, resp);
-            assert!(resp["doc_id"].is_string(), "{tag}: doc_id is not a string");
-            if case.ends_with("with_axes") {
-                // with_axes 的增强在写入 doc_id 之前完成
-                assert!(
-                    resp.as_object().is_some_and(|obj| obj.contains_key("axis_grid_summary")),
-                    "{tag}: with_axes enrichment missing"
-                );
-            }
+    for (case, cli_args) in &cases {
+        let resp = cli_json(cli_args);
+        let tag = format!("cli {case}");
+        assert_attach_is_final(&tag, &resp);
+        assert!(resp["doc_id"].is_string(), "{tag}: doc_id is not a string");
+        if case.ends_with("with_axes") {
+            assert!(
+                resp.as_object().is_some_and(|obj| obj.contains_key("axis_grid_summary")),
+                "{tag}: with_axes enrichment missing"
+            );
         }
     }
 }
@@ -540,24 +377,9 @@ fn diff_missing_file_reports_path_without_os_text() {
         ("file_a missing", m, h, m),
         ("both missing", m, m2, m),
     ];
-    let mut session = McpSession::spawn(None);
-    session.initialize();
-    for (id, (case, a, b, reported)) in (1u64..).zip(cases) {
+    for (case, a, b, reported) in cases {
         let tag = format!("cli {case}");
         let cli = cli_error_json(&tag, &["diff", a, b, "--json"]);
         assert_file_not_found(&tag, &cli, reported, tmp.path());
-
-        let tag = format!("mcp {case}");
-        let result = session.call_tool_result(id, "cad_diff", json!({"file_a": a, "file_b": b}));
-        let obj = result.as_object().unwrap_or_else(|| panic!("{tag}: result is not an object"));
-        assert!(obj.contains_key("isError"), "{tag}: result has no isError");
-        assert_eq!(obj["isError"], true, "{tag}: isError");
-        let text = result
-            .pointer("/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("{tag}: content[0].text is not a string"));
-        let body: Value =
-            serde_json::from_str(text).unwrap_or_else(|e| panic!("{tag}: content[0].text is not JSON: {e}"));
-        assert_file_not_found(&tag, &body, reported, tmp.path());
     }
 }

@@ -9,6 +9,7 @@
 //!   `catalog_summary.csv`, `catalog_search.jsonl`).
 //! - [`search_catalog_rs`]: Instant offline cross-drawing search over `catalog_search.jsonl`.
 
+use crate::bbox_overlap::{envelope, intersection_union};
 use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
 use crate::doc_loader::load_cached_doc;
 use crate::{
@@ -22,7 +23,7 @@ use acadrust::{CadDocument, DxfVersion, EntityType, Handle, Vector3};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use rstar::primitives::{GeomWithData, Rectangle};
-use rstar::{RTree, AABB};
+use rstar::{Envelope, RTree, AABB};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -355,42 +356,24 @@ fn round_coord(v: f64, span: f64) -> f64 {
 }
 
 fn round_bbox_array(bb: (f64, f64, f64, f64)) -> [f64; 4] {
-    let span = (bb.2 - bb.0).abs().max((bb.3 - bb.1).abs());
-    [
-        round_coord(bb.0, span),
-        round_coord(bb.1, span),
-        round_coord(bb.2, span),
-        round_coord(bb.3, span),
-    ]
+    crate::geometry_core::round_bbox4_like_inspect(bb.into())
 }
 
 fn bbox_area(b: (f64, f64, f64, f64)) -> f64 {
-    (b.2 - b.0).max(0.0) * (b.3 - b.1).max(0.0)
+    envelope(b).area()
 }
 
 fn intersection_area(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> f64 {
-    let ix0 = a.0.max(b.0);
-    let iy0 = a.1.max(b.1);
-    let ix1 = a.2.min(b.2);
-    let iy1 = a.3.min(b.3);
-    if ix1 <= ix0 || iy1 <= iy0 {
-        0.0
-    } else {
-        (ix1 - ix0) * (iy1 - iy0)
-    }
+    envelope(a).intersection_area(&envelope(b))
 }
 
-fn box_iou(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> f64 {
-    let inter = intersection_area(a, b);
-    if inter <= 0.0 {
-        return 0.0;
-    }
-    let uni = bbox_area(a) + bbox_area(b) - inter;
-    if uni <= f64::MIN_POSITIVE {
-        0.0
-    } else {
-        inter / uni
-    }
+fn box_iou(inter: f64, union: f64, min_union: f64) -> f64 {
+    if inter <= 0.0 || union <= min_union { 0.0 } else { inter / union }
+}
+
+fn coincident_table_iou(frame: [f64; 4], table: [f64; 4]) -> f64 {
+    let (inter, union) = intersection_union(frame, table, 0.0);
+    box_iou(inter, union, 0.0)
 }
 
 fn is_rect_vertices(pts: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
@@ -988,7 +971,7 @@ fn deduplicate_nested_frames_with_stats(
                 return false;
             }
             let inter = intersection_area(outer.bbox, cand.bbox);
-            let iou = box_iou(outer.bbox, cand.bbox);
+            let iou = box_iou(inter, oa + ca - inter, f64::MIN_POSITIVE);
             let contain_ratio = inter / ca;
             let area_ratio = ca / oa;
             // Double-border concentric frames (inner/outer > 0.72) or near-identical overlap
@@ -2233,29 +2216,14 @@ pub fn detect_frames_from_loaded(
         let f_area = ((fx1 - fx0).abs() * (fy1 - fy0).abs()).max(0.0);
         let area_ratio = f_area / smart_area;
         if area_ratio < 0.35 && f.title_block.is_none() {
-            let bbox_iou = |a: [f64; 4], b: [f64; 4]| -> f64 {
-                let ix0 = a[0].max(b[0]);
-                let iy0 = a[1].max(b[1]);
-                let ix1 = a[2].min(b[2]);
-                let iy1 = a[3].min(b[3]);
-                let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
-                let aa = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
-                let ba = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
-                let union = aa + ba - inter;
-                if union <= 0.0 {
-                    0.0
-                } else {
-                    inter / union
-                }
-            };
             let coincides_with_table = inspect
                 .grid_tables
                 .iter()
-                .any(|gt| bbox_iou(f.bbox, gt.bbox) >= 0.80)
+                .any(|gt| coincident_table_iou(f.bbox, gt.bbox) >= 0.80)
                 || inspect
                     .native_tables
                     .iter()
-                    .any(|nt| bbox_iou(f.bbox, nt.bbox) >= 0.80);
+                    .any(|nt| coincident_table_iou(f.bbox, nt.bbox) >= 0.80);
             let fw = (fx1 - fx0).abs();
             let fh = (fy1 - fy0).abs();
             let is_border_or_paper = {
@@ -4937,6 +4905,79 @@ pub fn verify_catalog_integrity(
 // 4. Cross-Drawing Catalog Search
 // ===========================================================================
 
+impl CatalogSearchHit {
+    fn ranked(
+        file: String,
+        rel_path: String,
+        hit_count: usize,
+        mut matches: Vec<CatalogFieldMatch>,
+    ) -> Option<Self> {
+        matches.sort_by(|a, b| b.score.cmp(&a.score));
+        matches.truncate(12);
+        let top = matches.first()?;
+        Some(Self {
+            file,
+            rel_path,
+            drawing_no: None,
+            drawing_title: None,
+            source: top.source.clone(),
+            score: top.score + hit_count.min(20) as u32,
+            hit_count,
+            matched_snippet: top.snippet.clone(),
+            matches,
+        })
+    }
+}
+
+impl CatalogSearchOutput {
+    fn empty(dir: &str, query: &str, is_regex: bool, offset: usize, limit: usize) -> Self {
+        Self {
+            ok: true,
+            catalog_dir: dir.to_string(),
+            query: query.to_string(),
+            is_regex,
+            total_drawings_searched: 0,
+            matched_drawings: 0,
+            total_hits: 0,
+            offset,
+            limit,
+            truncated: false,
+            next_offset: None,
+            failed_drawings: 0,
+            failed_files: Vec::new(),
+            skipped_dirs: Vec::new(),
+            degradation: cad_kernel::DegradationMeta::default(),
+            results: Vec::new(),
+        }
+    }
+
+    fn finish(mut self) -> Self {
+        self.results.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.hit_count.cmp(&a.hit_count))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+        self.matched_drawings = self.results.len();
+        self.total_hits = self.results.iter().map(|hit| hit.hit_count).sum();
+        let limit = if self.limit == 0 { self.matched_drawings } else { self.limit };
+        self.results = self.results.into_iter().skip(self.offset).take(limit).collect();
+        let end = self.offset.saturating_add(self.results.len());
+        self.truncated = end < self.matched_drawings;
+        self.next_offset = self.truncated.then_some(end);
+
+        self.failed_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        self.failed_drawings = self.failed_files.len();
+        if !self.skipped_dirs.is_empty() {
+            self.degradation.push(format!("skipped_unreadable_dirs({})", self.skipped_dirs.len()));
+        }
+        if self.failed_drawings > 0 {
+            self.degradation.push(format!("search_failed_files({})", self.failed_drawings));
+        }
+        self
+    }
+}
+
 enum QueryMatcher {
     Substring(String),
     Regex(Regex),
@@ -5095,7 +5136,7 @@ pub fn search_catalog_paged_rs(
     };
 
     let cat_path = Path::new(catalog_dir);
-    let (jsonl_path, source, mut degradation) = if cat_path.is_file() {
+    let (jsonl_path, source, degradation) = if cat_path.is_file() {
         let f = File::open(cat_path)
             .map_err(|e| format!("Failed opening {}: {e}", cat_path.display()))?;
         (
@@ -5111,11 +5152,8 @@ pub fn search_catalog_paged_rs(
         (cat_path.join("catalog_search.jsonl"), src, coverage)
     };
 
-    let mut total_drawings_searched = 0usize;
-    let mut total_hits = 0usize;
-    let mut results: Vec<CatalogSearchHit> = Vec::new();
-    let mut failed_files: Vec<FailedSearchFile> = Vec::new();
-
+    let mut output = CatalogSearchOutput::empty(catalog_dir, query, is_regex, offset, limit);
+    output.degradation = degradation;
     let mut scan_reader = |reader: &mut dyn std::io::BufRead| -> Result<(), String> {
         let mut line = String::new();
         loop {
@@ -5131,14 +5169,14 @@ pub fn search_catalog_paged_rs(
             if !rec.ok {
                 // Legacy and current search records carry the build status, not
                 // the original parser error. Don't count failed builds as searched.
-                failed_files.push(FailedSearchFile {
+                output.failed_files.push(FailedSearchFile {
                     rel_path: rec.rel_path,
                     file: rec.file,
                     error: "Drawing failed to index when this catalog was built".to_string(),
                 });
                 continue;
             }
-            total_drawings_searched += 1;
+            output.total_drawings_searched += 1;
 
             let mut matches: Vec<CatalogFieldMatch> = Vec::new();
             let mut seen_snippets: HashSet<String> = HashSet::new();
@@ -5223,30 +5261,12 @@ pub fn search_catalog_paged_rs(
                 }
             }
 
-            if matches.is_empty() {
-                continue;
+            // Catalog hit counts refer to the deduplicated snippets before the display cap.
+            if let Some(mut hit) = CatalogSearchHit::ranked(rec.file, rec.rel_path, matches.len(), matches) {
+                hit.drawing_no = rec.drawing_no;
+                hit.drawing_title = rec.drawing_title;
+                output.results.push(hit);
             }
-
-            matches.sort_by(|a, b| b.score.cmp(&a.score));
-            let hit_count = matches.len();
-            total_hits += hit_count;
-            let top = &matches[0];
-            let best_score = top.score + (hit_count.min(20) as u32);
-            let best_source = top.source.clone();
-            let matched_snippet = top.snippet.clone();
-            matches.truncate(12);
-
-            results.push(CatalogSearchHit {
-                file: rec.file,
-                rel_path: rec.rel_path,
-                drawing_no: rec.drawing_no,
-                drawing_title: rec.drawing_title,
-                source: best_source,
-                score: best_score,
-                hit_count,
-                matched_snippet,
-                matches,
-            });
         }
         Ok(())
     };
@@ -5277,48 +5297,7 @@ pub fn search_catalog_paged_rs(
         }
     }
 
-    results.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| b.hit_count.cmp(&a.hit_count))
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
-    });
-    let matched_drawings = results.len();
-    let sliced: Vec<CatalogSearchHit> = if offset >= matched_drawings {
-        Vec::new()
-    } else if limit == 0 {
-        results.into_iter().skip(offset).collect()
-    } else {
-        results.into_iter().skip(offset).take(limit).collect()
-    };
-    let end = offset.saturating_add(sliced.len());
-    let truncated = end < matched_drawings;
-    let next_offset = truncated.then_some(end);
-
-    failed_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    let failed_drawings = failed_files.len();
-    if failed_drawings > 0 {
-        degradation.push(format!("search_failed_files({failed_drawings})"));
-    }
-
-    Ok(CatalogSearchOutput {
-        ok: true,
-        catalog_dir: catalog_dir.to_string(),
-        query: query.to_string(),
-        is_regex,
-        total_drawings_searched,
-        matched_drawings,
-        total_hits,
-        offset,
-        limit,
-        truncated,
-        next_offset,
-        failed_drawings,
-        failed_files,
-        skipped_dirs: Vec::new(),
-        degradation,
-        results: sliced,
-    })
+    Ok(output.finish())
 }
 
 /// Search either a prebuilt catalog index (`catalog_search.jsonl`) or, when absent, walk a
@@ -5414,6 +5393,8 @@ pub fn search_dir_or_catalog_paged_rs(
         &mut ProjectWalk::default(),
     )?;
     skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut output = CatalogSearchOutput::empty(&dir_or_catalog, q_trimmed, is_regex, offset, limit);
+    output.skipped_dirs = skipped_dirs;
     if files.is_empty() {
         if explicit_layout && direct_index {
             return Err(
@@ -5421,28 +5402,7 @@ pub fn search_dir_or_catalog_paged_rs(
                     .to_string(),
             );
         }
-        let mut degradation = cad_kernel::DegradationMeta::default();
-        if !skipped_dirs.is_empty() {
-            degradation.push(format!("skipped_unreadable_dirs({})", skipped_dirs.len()));
-        }
-        return Ok(CatalogSearchOutput {
-            ok: true,
-            catalog_dir: dir_or_catalog.to_string(),
-            query: q_trimmed.to_string(),
-            is_regex,
-            total_drawings_searched: 0,
-            matched_drawings: 0,
-            total_hits: 0,
-            offset,
-            limit,
-            truncated: false,
-            next_offset: None,
-            failed_drawings: 0,
-            failed_files: Vec::new(),
-            skipped_dirs,
-            degradation,
-            results: Vec::new(),
-        });
+        return Ok(output.finish());
     }
     const MEGA_FILE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
     let (mega_files, small_files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, p)| {
@@ -5497,29 +5457,17 @@ pub fn search_dir_or_catalog_paged_rs(
         raw_outcomes.push(search_one(item));
     }
 
-    let mut total_drawings_searched = 0usize;
-    let mut per_file_outcomes: Vec<(String, PathBuf, crate::SearchOutput)> = Vec::new();
-    let mut failed_files: Vec<FailedSearchFile> = Vec::new();
-    for out in raw_outcomes {
-        match out {
-            Ok(Some(hit)) => {
-                total_drawings_searched += 1;
-                per_file_outcomes.push(hit);
-            }
-            Ok(None) => {
-                total_drawings_searched += 1;
-            }
-            Err(fail) => {
-                failed_files.push(fail);
-            }
-        }
-    }
-    failed_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-
-    let mut total_hits = 0usize;
     crate::cache_version::check_cancelled()?;
-    let mut results: Vec<CatalogSearchHit> = Vec::with_capacity(per_file_outcomes.len());
-    for (rel_path, p, sr) in per_file_outcomes {
+    for outcome in raw_outcomes {
+        let hit = match outcome {
+            Ok(hit) => hit,
+            Err(fail) => {
+                output.failed_files.push(fail);
+                continue;
+            }
+        };
+        output.total_drawings_searched += 1;
+        let Some((rel_path, p, sr)) = hit else { continue };
         let mut seen_snippets: HashSet<String> = HashSet::new();
         let mut matches: Vec<CatalogFieldMatch> = Vec::new();
         for h in &sr.hits {
@@ -5553,72 +5501,14 @@ pub fn search_dir_or_catalog_paged_rs(
                 });
             }
         }
-        if matches.is_empty() {
-            continue;
+        // Live scans count every source hit, including duplicates and undisplayed snippets.
+        if let Some(hit) = CatalogSearchHit::ranked(
+            p.to_string_lossy().into_owned(), rel_path, sr.hit_count, matches,
+        ) {
+            output.results.push(hit);
         }
-        matches.sort_by(|a, b| b.score.cmp(&a.score));
-        let hit_count = sr.hit_count;
-        total_hits += hit_count;
-        let top = &matches[0];
-        let best_score = top.score + (hit_count.min(20) as u32);
-        let best_source = top.source.clone();
-        let matched_snippet = top.snippet.clone();
-        matches.truncate(12);
-        results.push(CatalogSearchHit {
-            file: p.to_string_lossy().into_owned(),
-            rel_path,
-            drawing_no: None,
-            drawing_title: None,
-            source: best_source,
-            score: best_score,
-            hit_count,
-            matched_snippet,
-            matches,
-        });
     }
-    results.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| b.hit_count.cmp(&a.hit_count))
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
-    });
-    let matched_drawings = results.len();
-    let sliced: Vec<CatalogSearchHit> = if offset >= matched_drawings {
-        Vec::new()
-    } else if limit == 0 {
-        results.into_iter().skip(offset).collect()
-    } else {
-        results.into_iter().skip(offset).take(limit).collect()
-    };
-    let end = offset.saturating_add(sliced.len());
-    let truncated = end < matched_drawings;
-    let next_offset = truncated.then_some(end);
-    let mut degradation = cad_kernel::DegradationMeta::default();
-    if !skipped_dirs.is_empty() {
-        degradation.push(format!("skipped_unreadable_dirs({})", skipped_dirs.len()));
-    }
-    if !failed_files.is_empty() {
-        degradation.push(format!("search_failed_files({})", failed_files.len()));
-    }
-    let failed_drawings = failed_files.len();
-    Ok(CatalogSearchOutput {
-        ok: true,
-        catalog_dir: dir_or_catalog.to_string(),
-        query: q_trimmed.to_string(),
-        is_regex,
-        total_drawings_searched,
-        matched_drawings,
-        total_hits,
-        offset,
-        limit,
-        truncated,
-        next_offset,
-        failed_drawings,
-        failed_files,
-        skipped_dirs,
-        degradation,
-        results: sliced,
-    })
+    Ok(output.finish())
 }
 
 // ===========================================================================
@@ -5628,6 +5518,22 @@ pub fn search_dir_or_catalog_paged_rs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bbox_overlap_preserves_inverted_and_tiny_frame_rules() {
+        let unit = [0.0, 0.0, 1.0, 1.0];
+        for invalid in [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 1.0, 0.0], [1.0, 0.0, 2.0, 1.0]] {
+            assert_eq!(coincident_table_iou(invalid, unit), 0.0);
+            assert_eq!(crate::symbol_match::bbox_iou(invalid, unit), 0.0);
+        }
+        let tiny = [0.0, 0.0, f64::MIN_POSITIVE, 0.5];
+        let (inter, union) = intersection_union(tiny, tiny, 0.0);
+        assert_eq!(box_iou(inter, union, f64::MIN_POSITIVE), 0.0);
+        assert_eq!(coincident_table_iou(tiny, tiny), 1.0);
+        let symbol = [0.0, 0.0, 1e-7, 1e-7];
+        let area = 1e-7 * 1e-7;
+        assert_eq!(crate::symbol_match::bbox_iou(symbol, symbol), area / (2e-9 - area));
+    }
 
     fn text_at(x: f64, y: f64, height: f64) -> TextItem {
         let mut text = TextItem::default();
@@ -6131,6 +6037,20 @@ mod tests {
         assert_eq!(out.results[2].source, "design_note");
         assert_eq!(out.results[3].rel_path, "a.dwg");
         assert_eq!(out.results[3].source, "text");
+
+        let page = |offset, limit| {
+            search_catalog_paged_rs(tmp_dir.to_str().unwrap(), "c35", false, offset, limit).unwrap()
+        };
+        let second = page(1, 1);
+        assert_eq!(second.next_offset, Some(2));
+        assert_eq!(second.results[0].rel_path, "c.dwg");
+        assert_eq!(second.total_hits, out.total_hits);
+        let rest = page(2, 0);
+        assert_eq!(rest.results.len(), 2);
+        assert_eq!(rest.next_offset, None);
+        let past = page(usize::MAX, 1);
+        assert!(past.results.is_empty() && !past.truncated);
+        assert_eq!(past.matched_drawings, 4);
 
         let re_out = search_catalog_rs(tmp_dir.to_str().unwrap(), r"C3\d.*表", true, 2).unwrap();
         assert_eq!(re_out.matched_drawings, 1);
@@ -6801,7 +6721,8 @@ mod tests {
             let bb = cands[0].bbox;
             assert!(((bb.2 - bb.0) / (10.0 * k) - 1.0).abs() < 1e-9, "width drift at k={k}");
             assert!(((bb.3 - bb.1) / (7.0 * k) - 1.0).abs() < 1e-9, "height drift at k={k}");
-            assert!((box_iou(bb, bb) - 1.0).abs() < 1e-9, "box_iou drift at k={k}");
+            let (inter, union) = intersection_union(bb.into(), bb.into(), 0.0);
+            assert!((box_iou(inter, union, f64::MIN_POSITIVE) - 1.0).abs() < 1e-9, "box_iou drift at k={k}");
         }
     }
 }

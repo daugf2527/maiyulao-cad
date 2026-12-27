@@ -1286,7 +1286,8 @@ pub fn build_scene_with_references(
     build_scene_with_diagnostics(doc, parent_path, layout_arg, auto_rotate, shx_dirs, resolved_xrefs, None, None, false)
 }
 
-fn ordered_xref_documents(
+/// Stable ordering shared by SceneIR query rows and the PDF instance index.
+pub fn ordered_xref_documents(
     refs: &[crate::fidelity_ext::ResolvedXref],
 ) -> BTreeMap<&Path, &Arc<CadDocument>> {
     fn collect<'a>(
@@ -1979,6 +1980,8 @@ pub mod stitch;
 use stitch::stitch_open_segments_for_space;
 
 mod area_engine;
+mod area_scale;
+pub use area_scale::*;
 mod hidden_layers;
 mod paperspace_measure;
 pub use area_engine::*;

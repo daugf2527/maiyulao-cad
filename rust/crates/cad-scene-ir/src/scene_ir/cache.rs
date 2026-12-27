@@ -65,6 +65,7 @@ pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
                         + p.sub_id.as_ref().map_or(0, String::capacity)).sum::<usize>()
             })
             + e.projected_arc.as_deref().map_or(0, std::mem::size_of_val)
+            + e.pdf_origin.as_deref().map_or(0, std::mem::size_of_val)
             + e.spatial.as_ref().map_or(0, |s| s.bytes(&mut spatial_bytes))
             + e.spline_map.as_deref().map_or(0, |m| std::mem::size_of_val(m) + m.heap_bytes())
             + e.curve_segments.as_deref().map_or(0, |v| {

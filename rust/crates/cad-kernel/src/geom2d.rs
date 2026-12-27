@@ -84,6 +84,15 @@ pub fn contour_signed_area(pts: &[[f64; 2]]) -> f64 {
     signed_walk_area(pts.iter().copied())
 }
 
+/// Net area of a resolved polygon (first ring is the shell, others are holes).
+/// Winding is immaterial. Multiple independent shells must be measured separately.
+pub fn shape_net_area(shape: &[Vec<[f64; 2]>]) -> f64 {
+    let Some((outer, holes)) = shape.split_first() else { return 0.0 };
+    holes.iter()
+        .fold(contour_signed_area(outer).abs(), |net, hole| net - contour_signed_area(hole).abs())
+        .max(0.0)
+}
+
 /// Signed shoelace area over any iterator of 2D vertices, anchored at the first vertex for
 /// numerical stability on large world coordinates.
 pub fn signed_walk_area(mut vertices: impl Iterator<Item = [f64; 2]>) -> f64 {
@@ -330,6 +339,15 @@ mod tests {
             bbox_from_points(&[[3.0, -2.0], [-1.0, 5.0], [2.0, 0.0]]),
             Some([-1.0, -2.0, 3.0, 5.0])
         );
+    }
+
+    #[test]
+    fn shape_net_area_handles_reversed_holes_and_empty_rings() {
+        let outer = vec![[0., 0.], [10., 0.], [10., 5.], [0., 5.]];
+        let a = vec![[1., 1.], [2., 1.], [2., 3.], [1., 3.]];
+        let b = vec![[3., 1.], [3., 2.], [6., 2.], [6., 1.]];
+        assert_eq!(shape_net_area(&[]), 0.);
+        assert_eq!(shape_net_area(&[outer, a, vec![], b]), 45.);
     }
 
     #[test]

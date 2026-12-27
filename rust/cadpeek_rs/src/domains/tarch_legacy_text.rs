@@ -23,7 +23,6 @@ use crate::domains::tarch_legacy::read_tdb_empty_markers;
 use crate::protocol::{TarchDecodedEntity, TarchEntityKind};
 use acadrust::types::DxfVersion;
 use encoding_rs::GB18030;
-use std::collections::BTreeMap;
 
 const LEGACY_TAG_T7: u64 = 0x04;
 const LEGACY_TAG_T5: u64 = 0x02;
@@ -223,34 +222,13 @@ fn text_to_decoded(
         return None;
     }
     Some(TarchDecodedEntity {
-        handle: String::new(),
-        dxf_class: dxf_name.to_string(),
-        kind: TarchEntityKind::Text,
-        layer: String::new(),
-        has_proxy_graphics: false,
-        decoded_from: source,
-        experimental_heuristic: false,
-        start: None,
-        end: None,
         center: Some([parsed.position[0], parsed.position[1]]),
-        width: None,
         height: Some(model_height),
-        thickness: None,
         rotation_deg: parsed.rotation_rad.map(f64::to_degrees),
         label: Some(label),
-        properties: BTreeMap::new(),
-        text_items: Vec::new(),
-        points: Vec::new(),
-        direction_rad: None,
-        dimline_offset: None,
-        measurements: Vec::new(),
-        measurement_labels: Vec::new(),
         object_scale: Some(parsed.object_scale),
         object_scale_source: Some("inline_object_scale".to_string()),
-        dimline_offset_unavailable_reason: None,
-        detail_polylines: Vec::new(),
-        extra_texts: Vec::new(),
-        dimension_run_unavailable_reason: None,
+        ..crate::domains::tarch::empty_tarch_entity(dxf_name, TarchEntityKind::Text, source)
     })
 }
 
@@ -293,66 +271,7 @@ pub fn decode_legacy_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct BitWriter {
-        bits: Vec<u8>,
-    }
-
-    impl BitWriter {
-        fn new() -> Self {
-            Self { bits: Vec::new() }
-        }
-        fn push_bits(&mut self, value: u64, count: usize) {
-            for i in (0..count).rev() {
-                self.bits.push(((value >> i) & 1) as u8);
-            }
-        }
-        fn push_zeros(&mut self, count: usize) {
-            self.bits.resize(self.bits.len() + count, 0);
-        }
-        fn push_u8(&mut self, b: u8) {
-            self.push_bits(b as u64, 8);
-        }
-        fn push_bit_short(&mut self, v: u16) {
-            if v == 0 {
-                self.push_bits(2, 2);
-            } else if v <= 255 {
-                self.push_bits(1, 2);
-                self.push_u8(v as u8);
-            } else {
-                self.push_bits(0, 2);
-                self.push_u8((v & 0xff) as u8);
-                self.push_u8((v >> 8) as u8);
-            }
-        }
-        fn push_tv(&mut self, bytes: &[u8]) {
-            self.push_bit_short(bytes.len() as u16);
-            for &b in bytes {
-                self.push_u8(b);
-            }
-        }
-        fn push_bit_double(&mut self, v: f64) {
-            if v == 0.0 {
-                self.push_bits(2, 2);
-            } else if v == 1.0 {
-                self.push_bits(1, 2);
-            } else {
-                self.push_bits(0, 2);
-                for b in v.to_le_bytes() {
-                    self.push_u8(b);
-                }
-            }
-        }
-        fn into_bytes(self) -> Vec<u8> {
-            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
-            for (i, bit) in self.bits.iter().enumerate() {
-                if *bit != 0 {
-                    out[i >> 3] |= 1 << (7 - (i & 7));
-                }
-            }
-            out
-        }
-    }
+    use crate::domains::tarch_test::BitWriter;
 
     fn build_text(
         tag: u8,
@@ -510,9 +429,7 @@ mod tests {
             w.push_u8(LEGACY_TAG_06 as u8);
             w.push_bit_double(100.0);
             w.push_zeros((ps + TAG06_TDB_OFFSET - w.bits.len() as i64) as usize);
-            w.push_bits(0x02, 6);
-            w.push_tv(b"TDBXDATAMAP_BLOCK_BEGIN_\0");
-            w.push_tv(b"TDBXDATAMAP_BLOCK_END_\0");
+            w.push_empty_tdb(0x02);
             w.push_u8(subtype);
             w.push_tv(payload);
             w.push_bit_double(13_381.5);

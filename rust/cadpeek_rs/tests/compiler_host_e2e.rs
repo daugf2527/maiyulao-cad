@@ -443,8 +443,8 @@ fn e2e_cli_eval_and_mcp_compiler_profile() {
     assert_eq!(stdin_json["ok"], true);
     assert_eq!(stdin_json["result"], 1);
 
-    // 3. Both default `mcp` (no --profile) and explicit `--profile compiler` expose strictly 1 tool (`cad_eval`),
-    //    include self-contained instructions & API description, support `cad.dts()`/`cad.help()`, and attach
+    // 3. Default `mcp` exposes strictly 1 tool (`cad_eval`),
+    //    includes self-contained instructions & API description, supports `cad.dts()`/`cad.help()`, and attaches
     //    inline MCP image content blocks when returning a raster render result.
     let reqs = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
@@ -456,14 +456,10 @@ fn e2e_cli_eval_and_mcp_compiler_profile() {
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cad_eval","arguments":{"code":"const w = new cad.Drawing({ units: 'mm' }); w.rect(0, 0, 100, 60, { layer: 'WALL' }); w.save('preview.dxf'); return cad.open('preview.dxf').render('preview.jpg', { max_px: 320, max_kb: 80 });"}}}"#,
         "\n",
     );
-    for explicit_compiler in [false, true] {
+    {
         let mcp_ws = temp_ws();
         let ws_str = mcp_ws.path().to_str().expect("utf8");
-        let mcp_args: Vec<&str> = if explicit_compiler {
-            vec!["mcp", "--profile", "compiler", "--workspace", ws_str]
-        } else {
-            vec!["mcp", "--workspace", ws_str]
-        };
+        let mcp_args = vec!["mcp", "--workspace", ws_str];
         let mut mcp = Command::new(BIN)
             .args(&mcp_args)
             .stdin(Stdio::piped())

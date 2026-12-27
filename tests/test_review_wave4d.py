@@ -47,36 +47,6 @@ def _run_json(*args: str) -> dict:
     return json.loads(proc.stdout)
 
 
-def _run_mcp(tool_name: str, arguments: dict) -> dict:
-    req = [
-        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-        json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": arguments},
-            }
-        ),
-    ]
-    proc = subprocess.run(
-        [_cad_bin(), "mcp", "--profile", "core"],
-        input="\n".join(req) + "\n",
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        if msg.get("id") == 2:
-            content = msg["result"]["content"][0]["text"]
-            return json.loads(content)
-    raise AssertionError(f"MCP response for id=2 not found: {proc.stdout}")
-
-
 def test_6_3_ucs_rotated_lwpolyline_bulge_bbox(tmp_path: Path) -> None:
     """#6.3: UCS 30° rotated closed LWPOLYLINE with bulge=1 circle preserves full circular bbox."""
     dxf = tmp_path / "ucs_bulge.dxf"
@@ -285,19 +255,6 @@ def test_6_23_and_6_24_multi_layout_measure_no_mixed_sum_and_no_fake_zero_length
     assert cli_loops["total_net_area_unavailable_reason"] == "mixed_layout_coordinate_systems"
     assert cli_loops["total_linear_length"] is None
     assert cli_loops["total_linear_length_unavailable_reason"] == "not_computed_in_loops_mode"
-
-    # MCP parity check via shared MultiLayoutMeasureAggregator
-    mcp_stats = _run_mcp("cad_measure", {"file": str(dwg), "layout": "all"})
-    assert mcp_stats["total_net_area"] is None
-    assert mcp_stats["total_net_area_unavailable_reason"] == "mixed_layout_coordinate_systems"
-    assert mcp_stats["total_linear_length"] is None
-    assert mcp_stats["total_linear_length_unavailable_reason"] == "mixed_layout_coordinate_systems"
-
-    mcp_loops = _run_mcp("cad_measure", {"file": str(dwg), "layout": "all", "loops": True, "limit": 1, "no_vertices": True})
-    assert mcp_loops["total_net_area"] is None
-    assert mcp_loops["total_net_area_unavailable_reason"] == "mixed_layout_coordinate_systems"
-    assert mcp_loops["total_linear_length"] is None
-    assert mcp_loops["total_linear_length_unavailable_reason"] == "not_computed_in_loops_mode"
 
 
 def test_6_27_loops_scale_exact_parity_and_measure_scale_field() -> None:

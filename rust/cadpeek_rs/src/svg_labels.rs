@@ -1546,7 +1546,11 @@ impl<'a> SvgEmitter<'a> {
         if expanded_text.is_empty() {
             return;
         }
-        let space_attr = if expanded_text.contains("  ") {
+        // A viewer drops spaces at both ends and all but one in between; `textLength` counts them.
+        let space_attr = if expanded_text.starts_with(' ')
+            || expanded_text.ends_with(' ')
+            || expanded_text.contains("  ")
+        {
             " xml:space=\"preserve\""
         } else {
             ""

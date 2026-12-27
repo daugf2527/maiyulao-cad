@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn add_xclip_to_insert(
+pub(crate) fn add_xclip_to_insert(
     doc: &mut CadDocument,
     ins_handle: Handle,
     pts: Vec<Vector2>,

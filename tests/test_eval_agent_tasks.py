@@ -126,7 +126,11 @@ def test_edit_grades():
         if "grade" not in r:
             continue
         grade = r["grade"]
-        assert set(grade) == {"reader", "output", "select"}, r["id"]
+        assert set(grade) == {"reader", "output", "select", "replacements"}, r["id"]
+        assert grade["replacements"] and len(r["files"]) == 1
+        for old, new in grade["replacements"].items():
+            assert old != new and old in r["prompt"] and new in r["prompt"]
+            assert new in r["answer"]["value"]
         assert grade["reader"] == "ezdxf", r["id"]
         assert OUTPUT_NAME.fullmatch(grade["output"]), (r["id"], grade["output"])
         assert grade["output"] in r["prompt"], r["id"]

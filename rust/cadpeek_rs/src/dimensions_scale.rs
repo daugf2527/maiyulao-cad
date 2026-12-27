@@ -726,9 +726,8 @@ pub(crate) fn compute_calibrated_scale_from_dims(dims: &[DimItem]) -> Option<Cal
     compute_calibrated_scale_from_ratios(&ratios)
 }
 
-/// Append full document & render-fidelity degradation reasons shared across `render`, `pdf`, and `svg`
-/// so render verbs report the same missing SHX fonts, invalid coordinates, and block-expansion
-/// limits as `inspect` (#7.7).
+/// Share document and rendering warnings across raster, PDF, and SVG outputs.
+/// Unused SHX styles remain in the document inventory but need not degrade a render.
 pub(crate) fn append_render_doc_degraded_reasons(
     reasons: &mut Vec<String>,
     doc: &CadDocument,
@@ -769,7 +768,7 @@ pub(crate) fn append_render_doc_degraded_reasons(
         shx_dir.filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
         drawing_path,
     );
-    let missing_shx = crate::shx_font::find_missing_shx_fonts_with_registry(doc, &shx_reg);
+    let missing_shx = crate::shx_font::find_missing_render_shx_fonts_with_registry(doc, &shx_reg);
     if !missing_shx.is_empty() {
         push_unique(format!("missing_shx_fonts({})", missing_shx.len()));
     }

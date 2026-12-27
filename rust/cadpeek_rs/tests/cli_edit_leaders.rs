@@ -819,7 +819,7 @@ fn set_value_looks_at_the_stored_layout() {
         ("escaped H", At::MiddleOfTopLine, |m| m.context.text_string = r"\\H3x".into(), true),
         ("font", At::MiddleOfText, |m| m.context.text_string = r"{\fArial|b0|i0;NOTE}".into(), true),
         ("caret as text", At::MiddleOfText, |m| m.context.text_string = "2^16".into(), true),
-        ("caret as line break", At::MiddleOfText, |m| m.context.text_string = "A^JB".into(), false),
+        ("caret and J as text", At::MiddleOfText, |m| m.context.text_string = "A^JB".into(), true),
         ("two lines", At::MiddleOfText, |m| m.context.text_string = r"A\PB".into(), false),
         ("far corner", At::MiddleOfText, |m| m.context.text_attachment_point = TextAttachmentPointType::TopRight, false),
         ("centered corner", At::TopOfTopLine, |m| m.context.text_attachment_point = TextAttachmentPointType::TopCenter, false),

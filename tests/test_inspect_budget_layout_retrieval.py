@@ -67,24 +67,7 @@ def test_pruned_text_hints_recover_same_layout(drawing):
 
     flags = ["--layout", "all", "--max-texts", "40", "--budget-tokens", "300"]
     cli_layouts = inspect(*flags)["layouts_inspected"]
-    requests = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "test", "version": "1"},
-        }},
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "cad_inspect", "arguments": {
-                "file": str(drawing), "layout": "all", "max_texts": 40, "budget_tokens": 300,
-            },
-        }},
-    ]
-    reply = run_cli(directory, "mcp", input="".join(json.dumps(r) + "\n" for r in requests))
-    result = next(r["result"] for line in reply.splitlines() if (r := json.loads(line)).get("id") == 2)
-    assert not result.get("isError"), result
-    mcp_layouts = json.loads(result["content"][0]["text"])["layouts_inspected"]
     cli_hints = {row["active_layout"]: row["retrieval_hints"] for row in cli_layouts}
-    assert cli_hints == {row["active_layout"]: row["retrieval_hints"] for row in mcp_layouts}
 
     for layout, tag, expected in [("Model", "MODEL_", 120), (PAPER, "PAPER_", 95)]:
         compact = shlex.split(cli_hints[layout]["reload"])

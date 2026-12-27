@@ -99,8 +99,6 @@ fn first_line(text: &str) -> (bool, bool) {
                 Some('H' | 'S') => plain = false,
                 _ => {}
             },
-            // Other uses of a caret, as in 2^16, are text.
-            '^' if chars.as_str().starts_with(['J', 'M']) => return (plain, true),
             _ => {}
         }
     }

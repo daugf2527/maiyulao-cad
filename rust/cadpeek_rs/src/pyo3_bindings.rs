@@ -322,6 +322,7 @@ fn export_pdf_file(
                 physical: plot,
                 stb_layers: stb_layers.as_deref(),
                 shx_dir: None,
+                lines_merge: false,
             })
         }));
         match res {

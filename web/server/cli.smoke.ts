@@ -133,7 +133,7 @@ test('the AI gets real numbers, also after a change, and cannot leave its folder
   const chat = randomUUID()
   const count = 'return doc.rawEntities({ type: "LINE", layer: "0" }).length'
   const answers = async (id: string, question: string) => {
-    const text = await (await post(`/docs/${id}/ask`, { chat, question, layout: 'Model', selected: [] })).text()
+    const text = await (await post(`/docs/${id}/ask`, { chat, question, layout: 'Model', selected: [], service: 'Anthropic' })).text()
     assert.match(text, /\{"type":"end"\}\n$/)
     const log = readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { tool?: string; result: { content: { text: string }[]; isError?: boolean } })
     return log.filter(({ tool }) => tool).map(({ result }) => ({ text: result.content[0]!.text, isError: result.isError === true }))
@@ -177,7 +177,7 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
   // Several commands are in the middle of their work, and would write into the folder again.
   const { id } = await open('canteen.dwg')
   const busy = ['pdf', 'svg', 'notes-dwg', 'notes-dxf'].map((kind) => post(`/docs/${id}/export`, { kind, layout: 'Model' }).catch(() => {}))
-  const answer = await post(`/docs/${id}/ask`, { chat: randomUUID(), question: 'FOREVER', layout: 'Model', selected: [] })
+  const answer = await post(`/docs/${id}/ask`, { chat: randomUUID(), question: 'FOREVER', layout: 'Model', selected: [], service: 'Anthropic' })
   await answer.body!.getReader().read()
   const log = () => readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { pid?: number; cwd?: string; purge?: string })
   const { pid, cwd } = log().findLast((entry) => entry.pid)!
@@ -185,8 +185,18 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
   await once(vite, 'exit')
   await Promise.all(busy)
   assert.deepEqual(readdirSync(temp).filter((name) => name.startsWith('maiyulao-web-')), [])
-  // The AI is gone too, and is told to forget the chat.
-  assert.throws(() => process.kill(pid!, 0))
-  for (let i = 0; i < 50 && !log().some(({ purge }) => purge === cwd); i++) await new Promise((resolve) => setTimeout(resolve, 50))
-  assert.ok(log().some(({ purge }) => purge === cwd))
+  // Vite can exit before the OS has reaped its child. Wait for both cleanup events.
+  const gone = () => {
+    try {
+      process.kill(pid!, 0)
+      return false
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      return true
+    }
+  }
+  const purged = () => log().some(({ purge }) => purge === cwd)
+  for (let i = 0; i < 50 && !(gone() && purged()); i++) await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.ok(gone(), 'AI helper still running after shutdown')
+  assert.ok(purged(), 'chat purge missing after shutdown')
 })

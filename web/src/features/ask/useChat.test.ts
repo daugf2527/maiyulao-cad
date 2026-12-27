@@ -54,7 +54,7 @@ afterEach(() => {
 })
 function open(first: Partial<Options> = {}) {
   const now: { chat: ReturnType<typeof useChat> } = { chat: undefined! }
-  let options: Options = { about: { docId: 'one', layout: 'Model', selected: [] }, changing: false, shown: true, ...first }
+  let options: Options = { service: 'Anthropic', about: { docId: 'one', layout: 'Model', selected: [] }, changing: false, shown: true, ...first }
   const root = createRoot(window.document.getElementById('root')!)
   /** Runs once, between a new picture of the page and the effects of it. */
   const next: { gap?: () => void } = {}
@@ -254,4 +254,32 @@ test('a stop or a new chat that comes just before the question goes out counts',
   } finally {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   }
+})
+
+test('a queued question keeps the search permission, model and effort chosen at Send', async () => {
+  const { now, draw, ready } = open({ changing: true, search: false, model: 'a', effort: 'low' })
+  await ready
+  await act(async () => now.chat.send('How many?'))
+  await draw({ search: true, model: 'b', effort: 'high', service: 'other.example.com' })
+  await draw({ changing: false })
+  const { service, search, model, effort } = asks()[0]!.body
+  assert.equal(service, 'Anthropic')
+  assert.deepEqual([search, model, effort], [false, 'a', 'low'])
+  await asks()[0]!.send({ type: 'end' })
+  await act(async () => now.chat.send('What else?'))
+  assert.equal(asks()[1]!.body.search, true)
+  assert.equal(asks()[1]!.body.service, 'other.example.com')
+})
+
+test('neither Send nor Try again works without an agreed service', async () => {
+  const { now, draw, ready } = open({ service: undefined })
+  await ready
+  await act(async () => now.chat.send('How many?'))
+  assert.equal(asks().length, 0)
+  await draw({ service: 'Anthropic' })
+  await act(async () => now.chat.send('How many?'))
+  await asks()[0]!.send({ type: 'end', problem: { code: 'AI_OTHER_SERVICE', message: 'Changed' } })
+  await draw({ service: undefined })
+  await act(async () => now.chat.again())
+  assert.equal(asks().length, 1)
 })

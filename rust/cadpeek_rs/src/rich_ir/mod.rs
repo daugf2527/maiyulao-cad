@@ -14,9 +14,11 @@ pub use cad_shx::builtin_shx;
 pub mod explode_bridge;
 pub mod linetype;
 pub mod normalize;
+mod origins;
 pub mod raster_vpclip;
 pub(crate) mod text_layout;
 
+use origins::Origins;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -355,6 +357,8 @@ pub enum RichPrimitive {
         force_solid: bool,
         /// Optional fixed screen-space dash `[on_px, off_px]` (e.g. placeholder dashed box).
         explicit_dash_px: Option<[f32; 2]>,
+        /// Optional analytical world-space cubic Béziers (`kurbo` / spline fit) for smooth PDF `"c"` curves.
+        bezier_cubics: Option<Box<Vec<[[f64; 2]; 4]>>>,
         clip_id: Option<u32>,
     },
     /// Batched line segments (3D mesh wireframes & clipped vector HATCH pattern lines).
@@ -565,28 +569,6 @@ impl Default for RichBuildOptions {
     }
 }
 
-// Append-only ranges. A complex linetype can emit many strokes and labels.
-#[derive(Debug, Clone, Default)]
-struct Origins {
-    paths: Vec<(usize, String, String)>,
-    ranges: Vec<(std::ops::Range<usize>, u64, usize)>,
-}
-
-impl Origins {
-    fn path(&self, mut id: usize) -> (Arc<[String]>, Arc<[String]>) {
-        let (mut blocks, mut inserts) = (Vec::new(), Vec::new());
-        while id != 0 {
-            let (parent, name, key) = &self.paths[id - 1];
-            blocks.push(name.clone());
-            inserts.push(key.clone());
-            id = *parent;
-        }
-        blocks.reverse();
-        inserts.reverse();
-        (blocks.into(), inserts.into())
-    }
-}
-
 #[derive(Clone, Default)]
 struct CachedCanonicalCell(std::sync::Arc<std::sync::OnceLock<cad_kernel::CanonicalScene>>);
 
@@ -686,7 +668,7 @@ impl RichSceneIR {
         let mut invalid_clips = 0usize;
         let mut entities: Vec<cad_kernel::CanonicalEntity> =
             Vec::with_capacity(self.primitives.len());
-        let mut ranges = self.origins.ranges.iter().peekable();
+        let mut ranges = self.origins.runs.0.iter().peekable();
         let mut paths = rustc_hash::FxHashMap::default();
         for (index, prim) in self.primitives.iter().enumerate() {
             let Some(bbox) = prim.world_bbox() else {
@@ -748,10 +730,10 @@ impl RichSceneIR {
             while ranges.peek().is_some_and(|r| r.0.end <= index) {
                 ranges.next();
             }
-            let source = ranges.peek().filter(|r| r.0.contains(&index));
-            let handle = source.map(|r| r.1)
+            let source = ranges.peek().filter(|r| r.0.contains(&index)).map(|(_, source)| source);
+            let handle = source.map(|r| r.0)
                 .or_else(|| u64::from_str_radix(&handle_hex, 16).ok()).unwrap_or(0);
-            let path_id = source.map_or(0, |r| r.2);
+            let path_id = source.map_or(0, |r| r.1);
             let (block_path, insert_handle_path) =
                 paths.entry(path_id).or_insert_with(|| self.origins.path(path_id)).clone();
             entities.push(cad_kernel::CanonicalEntity {

@@ -37,7 +37,7 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
 pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::CadError> {
     let (target, format) = new_target(out)?;
     let source = Path::new(file);
-    let request = Edit::deserialize(spec)
+    let mut request = Edit::deserialize(spec)
         .map_err(|e| crate::CadError::invalid_args(format!("edit: {e}")))?;
     if request.assertions.len() > 1024 {
         return Err(crate::CadError::invalid_args(
@@ -95,7 +95,9 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
     super::dimensions::add_styles(&mut working, request.dimension_styles)?;
     let mut batch = Batch::new();
     super::properties::add_linetypes(&mut working, &mut batch, request.linetypes)?;
+    batch.targets = super::lineage::Targets::prepare(original, version, &mut request.operations)?;
     batch.apply_edit(original, &mut working, request.operations, dwg)?;
+    super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;
     // Re-check encoding on the mutated working document so edits introducing non-ASCII
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.
     writeback::check_encoding(&working, dwg)?;
@@ -179,6 +181,7 @@ pub fn edit_typed(file: &str, spec: &Value, out: &str) -> Result<Value, crate::C
         None => None,
     };
     let output_version = refs.finish(tx, original, target, request.dry_run)?;
+    super::lineage::trace_edit(&working, &batch, output_version.is_some(), true);
     let mut response =
         json!({"ok":true,"mode":"edit","out_path":output_version.as_ref().map(|_|out),"format":format,
         "published":output_version.is_some(),"impact":impact,"assertions_checked":request.assertions.len(),

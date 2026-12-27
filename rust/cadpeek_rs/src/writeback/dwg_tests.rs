@@ -91,6 +91,78 @@ fn dwg_table_style_only_allows_removal_of_stale_bit() {
 }
 
 #[test]
+fn named_table_rows_resolve_only_the_unchanged_default_text_style() {
+    use acadrust::{objects::TableStyle, DwgReader, DxfVersion, Handle};
+    fn style(doc: &mut CadDocument, h: Handle) -> &mut TableStyle {
+        let Some(ObjectType::TableStyle(s)) = doc.objects.get_mut(&h) else {
+            panic!()
+        };
+        s
+    }
+    for version in [DxfVersion::AC1027, DxfVersion::AC1032] {
+        let sample = CadDocument::with_version(version);
+        let roundtrip = |doc: &CadDocument| {
+            DwgReader::from_stream(std::io::Cursor::new(DwgWriter::write_to_vec(doc).unwrap()))
+                .read()
+                .unwrap()
+        };
+        let mut doc = roundtrip(&sample);
+        let h = doc
+            .objects
+            .values()
+            .find_map(|o| match o {
+                ObjectType::TableStyle(s) if s.name == "Standard" => Some(s.handle),
+                _ => None,
+            })
+            .unwrap();
+        let src = style(&mut doc, h);
+        for (_, cell) in &mut src.modern_overrides {
+            cell.cell_style.content_format.text_style = Handle::NULL;
+        }
+        src.set_all_text_styles("Standard", None);
+        doc.text_styles.get_mut("Standard").unwrap().last_height = 0.0;
+        let out = roundtrip(&doc);
+        assert!(r12::same_style_reference(&doc, &out, h));
+        assert!(!r12::same_style_reference(&out, &doc, h));
+
+        let mut changed = out.clone();
+        style(&mut changed, h).data_row_style.text_style_handle = None;
+        assert!(!r12::same_style_reference(&doc, &changed, h));
+        let mut changed = out.clone();
+        style(&mut changed, h).modern_overrides[0]
+            .1
+            .cell_style
+            .content_format
+            .text_style = h;
+        assert!(!r12::same_style_reference(&doc, &changed, h));
+        let mut changed = out.clone();
+        style(&mut changed, h).horizontal_margin += 1.0;
+        assert!(!r12::same_style_reference(&doc, &changed, h));
+        let mut changed = out.clone();
+        changed.text_styles.get_mut("Standard").unwrap().font_file = "other.shx".into();
+        assert!(!r12::same_style_reference(&doc, &changed, h));
+        let mut explicit = doc.clone();
+        style(&mut explicit, h).modern_overrides[0]
+            .1
+            .cell_style
+            .content_format
+            .property_override_flags =
+            acadrust::objects::TableCellStylePropertyFlags::TEXT_STYLE.bits();
+        assert!(!r12::same_style_reference(
+            &explicit,
+            &roundtrip(&explicit),
+            h
+        ));
+        style(&mut doc, h).modern_overrides[0]
+            .1
+            .cell_style
+            .content_format
+            .text_style = h;
+        assert!(!r12::same_style_reference(&doc, &out, h));
+    }
+}
+
+#[test]
 fn incomplete_dwg_source_blocks_reencoding_even_when_readback_would_match() {
     use crate::doc_loader::ProbeInfo;
     assert!(!incomplete_source(&ProbeInfo::default()));

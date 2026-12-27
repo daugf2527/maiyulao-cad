@@ -6,7 +6,7 @@ use std::f64::consts::{PI, TAU};
 
 use cad_kernel::curves::biarc::{cubic_to_bulge_segments, quad_to_bulge_segments};
 use hayro_interpret::kurbo::{self, BezPath, CubicBez, PathEl, Point, QuadBez};
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, Matrix3, Vector3};
 
 /// Tight radial tolerance for circle/arc fitting (0.1% of radius, >= 0.01 mm paper space).
 /// Standard kappa-4 cubic Bézier circular arcs have max deviation ~0.027% of radius, so this
@@ -124,8 +124,218 @@ fn cumulative_sweep(pts: &[[f64; 2]], center: [f64; 2]) -> f64 {
     sweep
 }
 
-/// Fit an exact circle or circular arc from cubic/quadratic Bézier segments with tight tolerance
-/// (`0.1%` radial error) so ellipses are never misclassified as circles.
+/// Taubin algebraic circle fit using all sampled points (zero short-arc bias).
+fn fit_circle_taubin(pts: &[[f64; 2]]) -> Option<(f64, f64, f64)> {
+    let n = pts.len() as f64;
+    let mx = pts.iter().map(|p| p[0]).sum::<f64>() / n;
+    let my = pts.iter().map(|p| p[1]).sum::<f64>() / n;
+    let s = (pts
+        .iter()
+        .map(|p| (p[0] - mx).powi(2) + (p[1] - my).powi(2))
+        .sum::<f64>()
+        / n)
+        .sqrt();
+    if !s.is_finite() || s < 1e-6 {
+        return None;
+    }
+    let (mut m_uu, mut m_vv, mut m_uv, mut m_uz, mut m_vz, mut m_zz) =
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for p in pts {
+        let u = (p[0] - mx) / s;
+        let v = (p[1] - my) / s;
+        let z = u * u + v * v;
+        m_uu += u * u;
+        m_vv += v * v;
+        m_uv += u * v;
+        m_uz += u * z;
+        m_vz += v * z;
+        m_zz += z * z;
+    }
+    m_uu /= n;
+    m_vv /= n;
+    m_uv /= n;
+    m_uz /= n;
+    m_vz /= n;
+    m_zz /= n;
+
+    let m_z = m_uu + m_vv;
+    let cov_xy = m_uu * m_vv - m_uv * m_uv;
+    let var_z = m_zz - m_z * m_z;
+    let a3 = 4.0 * m_z;
+    let a2 = -3.0 * m_z * m_z - m_zz;
+    let a1 = var_z * m_z + 4.0 * cov_xy * m_z - m_uz * m_uz - m_vz * m_vz;
+    let a0 = m_uz * (m_uz * m_vv - m_vz * m_uv) + m_vz * (m_vz * m_uu - m_uz * m_uv) - var_z * cov_xy;
+
+    let mut eta = 0.0_f64;
+    for _ in 0..20 {
+        let y = ((a3 * eta + a2) * eta + a1) * eta + a0;
+        if y.abs() <= 1e-12 {
+            break;
+        }
+        let dy = (3.0 * a3 * eta + 2.0 * a2) * eta + a1;
+        if !dy.is_finite() || dy.abs() <= 1e-14 {
+            break;
+        }
+        let delta = y / dy;
+        let next = (eta - delta).max(0.0);
+        if (next - eta).abs() <= 1e-12 || delta.abs() <= 1e-12 {
+            eta = next;
+            break;
+        }
+        eta = next;
+    }
+    let det = (m_uu - eta) * (m_vv - eta) - m_uv * m_uv;
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return None;
+    }
+    let uc = (m_uz * (m_vv - eta) - m_vz * m_uv) / (2.0 * det);
+    let vc = (m_vz * (m_uu - eta) - m_uz * m_uv) / (2.0 * det);
+    let r = s * (uc * uc + vc * vc + m_z).max(0.0).sqrt();
+    if !uc.is_finite() || !vc.is_finite() || !r.is_finite() {
+        return None;
+    }
+    Some((mx + uc * s, my + vc * s, r))
+}
+
+fn solve_cubic_real_roots(c2: f64, c1: f64, c0: f64) -> Vec<f64> {
+    let p = c1 - c2 * c2 / 3.0;
+    let q = (-2.0 * c2 * c2 * c2 + 9.0 * c2 * c1 - 27.0 * c0) / 27.0;
+    let disc = (q * 0.5).powi(2) + (p / 3.0).powi(3);
+    let shift = c2 / 3.0;
+    let mut roots = if disc > 0.0 {
+        let sd = disc.sqrt();
+        vec![(-0.5 * q + sd).cbrt() + (-0.5 * q - sd).cbrt() + shift]
+    } else {
+        let r = (-p / 3.0).max(0.0).sqrt();
+        if r <= 1e-15 {
+            vec![shift]
+        } else {
+            let phi = ((-q * 0.5) / (r * r * r)).clamp(-1.0, 1.0).acos();
+            (0..3)
+                .map(|k| 2.0 * r * ((phi + TAU * (k as f64)) / 3.0).cos() + shift)
+                .collect()
+        }
+    };
+    for root in &mut roots {
+        for _ in 0..4 {
+            let f = ((*root - c2) * *root + c1) * *root - c0;
+            let df = (3.0 * *root - 2.0 * c2) * *root + c1;
+            if df.abs() <= 1e-14 {
+                break;
+            }
+            *root -= f / df;
+        }
+    }
+    roots
+}
+
+struct ConicCoeffs {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+/// Halir & Flusser (1998) constrained direct least-squares ellipse fit guaranteeing `b^2 - 4ac < 0`.
+fn fit_ellipse_halir_flusser(norm_uv: &[[f64; 2]]) -> Option<ConicCoeffs> {
+    let mut s1 = Matrix3::<f64>::zeros();
+    let mut s2 = Matrix3::<f64>::zeros();
+    let mut s3 = Matrix3::<f64>::zeros();
+    for &[u, v] in norm_uv {
+        let d1 = Vector3::new(u * u, u * v, v * v);
+        let d2 = Vector3::new(u, v, 1.0);
+        s1 += d1 * d1.transpose();
+        s2 += d1 * d2.transpose();
+        s3 += d2 * d2.transpose();
+    }
+    let s3_inv = s3.try_inverse()?;
+    let t = -(s3_inv * s2.transpose());
+    let m_raw = s1 + s2 * t;
+    let m = Matrix3::from_rows(&[
+        m_raw.row(2) * 0.5,
+        -m_raw.row(1),
+        m_raw.row(0) * 0.5,
+    ]);
+    let c2 = m.trace();
+    let c1 = (m[(0, 0)] * m[(1, 1)] - m[(0, 1)] * m[(1, 0)])
+        + (m[(0, 0)] * m[(2, 2)] - m[(0, 2)] * m[(2, 0)])
+        + (m[(1, 1)] * m[(2, 2)] - m[(1, 2)] * m[(2, 1)]);
+    let c0 = m.determinant();
+    let mut best: Option<(f64, Vector3<f64>)> = None;
+    for lam in solve_cubic_real_roots(c2, c1, c0) {
+        let shifted = m - Matrix3::identity() * lam;
+        let Some(v_t) = shifted.svd(false, true).v_t else {
+            continue;
+        };
+        let row = v_t.row(2);
+        let a1 = Vector3::new(row[0], row[1], row[2]);
+        let cond = 4.0 * a1.x * a1.z - a1.y * a1.y;
+        if cond <= 1e-12 || !cond.is_finite() {
+            continue;
+        }
+        let residual = (shifted * a1).norm();
+        if best.is_none_or(|(r, _)| residual < r) {
+            best = Some((residual, a1 / cond.sqrt()));
+        }
+    }
+    let (_, a1) = best?;
+    let a2 = t * a1;
+    Some(ConicCoeffs {
+        a: a1.x,
+        b: a1.y,
+        c: a1.z,
+        d: a2.x,
+        e: a2.y,
+        f: a2.z,
+    })
+}
+
+/// Only refine paths which match kurbo's circular cubic construction, including
+/// every control point. A tolerance of one radius requests one cubic per quadrant
+/// from kurbo. The comparison itself uses the existing relative fit tolerance.
+fn matches_circular_cubics(arc: kurbo::Arc, segments: &[PathEl]) -> bool {
+    let tol = arc.radii.x * CIRCLE_REL_TOL;
+    let mut expected = arc.append_iter(arc.radii.x);
+    for segment in segments {
+        let (PathEl::CurveTo(a, b, c), Some(PathEl::CurveTo(x, y, z))) = (segment, expected.next())
+        else {
+            return false;
+        };
+        if !(a.distance(x) <= tol && b.distance(y) <= tol && c.distance(z) <= tol) {
+            return false;
+        }
+    }
+    expected.next().is_none()
+}
+
+/// Four quadrant anchors determine the center and radius without the
+/// approximation error between anchors. Open arcs have no opposite pairs.
+fn circular_cubic_geometry(sp: &[PathEl]) -> Option<kurbo::Arc> {
+    let (PathEl::MoveTo(start), segments) = sp.split_first()? else {
+        return None;
+    };
+    let segments = segments.strip_suffix(&[PathEl::ClosePath]).unwrap_or(segments);
+    let [PathEl::CurveTo(_, _, b), PathEl::CurveTo(_, _, c),
+        PathEl::CurveTo(_, _, d), PathEl::CurveTo(_, _, end)] = segments else {
+        return None;
+    };
+    if start != end {
+        return None;
+    }
+    let center = start.midpoint(*c).midpoint(b.midpoint(*d));
+    let radius = (start.distance(*c) + b.distance(*d)) / 4.0;
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let radial = *start - center;
+    let sweep = TAU.copysign(radial.cross(*b - center));
+    let arc = kurbo::Arc::new(center, (radius, radius), radial.atan2(), sweep, 0.0);
+    matches_circular_cubics(arc, segments).then_some(arc)
+}
+
+/// Keep the sampled fit as the acceptance gate for all circle and arc candidates.
 pub(crate) fn fit_circle_or_arc_exact(
     sp: &[PathEl],
     bez: &BezPath,
@@ -148,7 +358,22 @@ pub(crate) fn fit_circle_or_arc_exact(
     } else {
         (pts[0], pts[pts.len() / 2], last)
     };
-    let (cx, cy, r) = circumcircle(p1, p2, p3)?;
+    let fit = fit_circle_taubin(&pts).or_else(|| circumcircle(p1, p2, p3))?;
+    let accepted = checked_circular_fit(&pts, fit, is_closed, line_count)?;
+    let refined = circular_cubic_geometry(sp).and_then(|arc| {
+        let candidate = (arc.center.x, arc.center.y, arc.radii.x);
+        checked_circular_fit(&pts, candidate, is_closed, line_count)
+    });
+    Some(refined.unwrap_or(accepted))
+}
+
+fn checked_circular_fit(
+    pts: &[[f64; 2]],
+    (cx, cy, r): (f64, f64, f64),
+    is_closed: bool,
+    line_count: usize,
+) -> Option<FittedCurve> {
+    let last = *pts.last()?;
     if !r.is_finite() || r < 0.05 || r > 1e6 {
         return None;
     }
@@ -159,7 +384,7 @@ pub(crate) fn fit_circle_or_arc_exact(
     if max_dev > (r * CIRCLE_REL_TOL).max(CIRCLE_ABS_TOL_MM) {
         return None;
     }
-    let sweep = cumulative_sweep(&pts, [cx, cy]);
+    let sweep = cumulative_sweep(pts, [cx, cy]);
     if is_closed && sweep.abs() >= 340.0_f64.to_radians() {
         return Some(FittedCurve::Circle {
             center: [cx, cy],
@@ -209,19 +434,31 @@ pub(crate) fn fit_ellipse_exact(
         return None;
     }
 
-    let mut data = Vec::with_capacity(pts.len() * 6);
-    for p in &pts {
-        let u = (p[0] - mx) / scale;
-        let v = (p[1] - my) / scale;
-        data.extend_from_slice(&[u * u, u * v, v * v, u, v, 1.0]);
-    }
-    let mat = DMatrix::from_row_slice(pts.len(), 6, &data);
-    let svd = mat.svd(false, true);
-    let v_t = svd.v_t?;
-    let coeffs = v_t.row(5);
-    let (a, b, c, d, e, f) = (
-        coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5],
-    );
+    let norm_uv: Vec<[f64; 2]> = pts
+        .iter()
+        .map(|p| [(p[0] - mx) / scale, (p[1] - my) / scale])
+        .collect();
+    let ConicCoeffs { a, b, c, d, e, f } = match fit_ellipse_halir_flusser(&norm_uv) {
+        Some(coeffs) => coeffs,
+        None => {
+            let mut data = Vec::with_capacity(norm_uv.len() * 6);
+            for &[u, v] in &norm_uv {
+                data.extend_from_slice(&[u * u, u * v, v * v, u, v, 1.0]);
+            }
+            let mat = DMatrix::from_row_slice(norm_uv.len(), 6, &data);
+            let svd = mat.svd(false, true);
+            let v_t = svd.v_t?;
+            let coeffs = v_t.row(5);
+            ConicCoeffs {
+                a: coeffs[0],
+                b: coeffs[1],
+                c: coeffs[2],
+                d: coeffs[3],
+                e: coeffs[4],
+                f: coeffs[5],
+            }
+        }
+    };
     let disc = b * b - 4.0 * a * c;
     if !disc.is_finite() || disc >= -1e-8 {
         return None;
@@ -449,50 +686,11 @@ pub(crate) fn bez_to_biarc_polyline(
     Some(FittedCurve::BulgePolyline { pts, bulges, closed })
 }
 
-fn point_in_polygon(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = (poly[i][0], poly[i][1]);
-        let (xj, yj) = (poly[j][0], poly[j][1]);
-        let crosses = (yi > pt[1]) != (yj > pt[1]);
-        if crosses && pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
-fn polygon_abs_area(poly: &[[f64; 2]]) -> f64 {
-    let mut sum = 0.0_f64;
-    for i in 0..poly.len() {
-        let a = poly[i];
-        let b = poly[(i + 1) % poly.len()];
-        sum += a[0] * b[1] - b[0] * a[1];
-    }
-    (0.5 * sum).abs()
-}
-
-/// Classify compound fill loops into outer (`true`, `External`) vs hole (`false`, `Default`)
-/// via even-odd nesting parity over enclosing strictly larger loops.
+/// Convert the same nesting used for CAD hatch metadata to DWG external flags.
 pub(crate) fn classify_loop_external_flags(loops: &[Vec<[f64; 2]>]) -> Vec<bool> {
-    let areas: Vec<f64> = loops.iter().map(|l| polygon_abs_area(l)).collect();
-    (0..loops.len())
-        .map(|i| {
-            let sample = loops[i][0];
-            let mut depth = 0usize;
-            for j in 0..loops.len() {
-                if i != j && areas[j] > areas[i] + 1e-6 && point_in_polygon(sample, &loops[j]) {
-                    depth += 1;
-                }
-            }
-            depth % 2 == 0
-        })
+    cad_kernel::entity_geom::hatch::loop_nesting(loops)
+        .into_iter()
+        .map(|entry| entry.is_some_and(|ring| ring.is_external()))
         .collect()
 }
 
@@ -561,9 +759,119 @@ mod tests {
     }
 
     #[test]
+    fn compound_fill_flags_preserve_tiny_holes_and_empty_positions() {
+        let outer = vec![[0., 0.], [0.0008, 0.], [0.0008, 0.0008], [0., 0.0008]];
+        let hole = vec![[0.0001, 0.0001], [0.0006, 0.0001], [0.0006, 0.0006]];
+        assert_eq!(classify_loop_external_flags(&[hole, vec![], outer]), [false, false, true]);
+    }
+
+    #[test]
     fn compound_fill_flags_distinguish_outer_and_hole() {
         let outer = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
         let hole = vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]];
         assert_eq!(classify_loop_external_flags(&[outer, hole]), vec![true, false]);
+    }
+
+    #[test]
+    fn circular_cubic_anchors_preserve_mirrored_radius() {
+        let center = Point::new(123.0, -56.0);
+        for scale in [1.0, -1.0] {
+            let transform =
+                Affine::translate(center.to_vec2()) * Affine::scale_non_uniform(scale, 1.0);
+            let circle = transform * kappa_ellipse_path(25.0, 25.0, 0.7);
+            let Some(FittedCurve::Circle { center: xy, radius }) =
+                fit_circle_or_arc_exact(circle.elements(), &circle, true)
+            else {
+                panic!("expected circle");
+            };
+            assert!(center.distance(Point::from((xy[0], xy[1]))) < 1e-10);
+            assert!((radius - 25.0).abs() < 1e-10);
+            assert!(circular_cubic_geometry(&circle.elements()[..2]).is_none());
+        }
+    }
+
+    #[test]
+    fn circular_cubic_refinement_checks_controls_closure_and_anisotropic_scale() {
+        let ellipse = kappa_ellipse_path(25.0, 24.5, 0.7);
+        assert!(circular_cubic_geometry(ellipse.elements()).is_none());
+        assert!(circular_cubic_geometry(&ellipse.elements()[..2]).is_none());
+        let circle = kappa_ellipse_path(25.0, 25.0, 0.0);
+        let mut path = circle.elements().to_vec();
+        assert!(circular_cubic_geometry(&path[..5]).is_some());
+        if let PathEl::CurveTo(_, _, end) = &mut path[4] {
+            end.x += 1.0;
+        }
+        assert!(circular_cubic_geometry(&path).is_none());
+        path[4] = circle.elements()[4];
+        if let PathEl::CurveTo(a, b, _) = &mut path[1] {
+            // Keep both endpoints and the t=1/2 point unchanged.
+            a.x += 1.0;
+            b.x -= 1.0;
+        }
+        assert!(circular_cubic_geometry(&path).is_none());
+        assert!(circular_cubic_geometry(&path[..2]).is_none());
+    }
+
+    #[test]
+    fn taubin_recovers_quantized_short_arc() {
+        let r = 80.0_f64;
+        let sweep = 35.0_f64.to_radians();
+        let half = sweep * 0.5;
+        let mut bez = BezPath::new();
+        let k = (4.0 / 3.0) * (half * 0.5).tan();
+        let p0 = (r * (-half).cos(), r * (-half).sin());
+        let p3 = (r * half.cos(), r * half.sin());
+        let q = |v: f64| (v * 500.0).round() / 500.0; // simulate 0.002 mm quantization jitter
+        bez.move_to((q(p0.0), q(p0.1)));
+        bez.curve_to(
+            (q(p0.0 - k * p0.1), q(p0.1 + k * p0.0)),
+            (q(p3.0 + k * p3.1), q(p3.1 - k * p3.0)),
+            (q(p3.0), q(p3.1)),
+        );
+        let sp: Vec<PathEl> = bez.elements().iter().copied().collect();
+        match fit_circle_or_arc_exact(&sp, &bez, false).expect("fit quantized 35deg arc") {
+            FittedCurve::Arc { center, radius, .. } => {
+                assert!((radius - r).abs() < 0.25, "r={radius}");
+                assert!(center[0].hypot(center[1]) < 0.25, "center={center:?}");
+            }
+            other => panic!("expected arc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn halir_flusser_recovers_short_elliptic_arc() {
+        let (rx, ry) = (60.0_f64, 24.0_f64);
+        let rot = 0.4_f64;
+        let (t0, t1) = (0.3_f64, 0.3_f64 + 25.0_f64.to_radians());
+        let (sr, cr) = rot.sin_cos();
+        let pt = |t: f64| {
+            let (lx, ly) = (rx * t.cos(), ry * t.sin());
+            (lx * cr - ly * sr + 10.0, lx * sr + ly * cr - 5.0)
+        };
+        let dpt = |t: f64| {
+            let (lx, ly) = (-rx * t.sin(), ry * t.cos());
+            (lx * cr - ly * sr, lx * sr + ly * cr)
+        };
+        let k = (4.0 / 3.0) * ((t1 - t0) * 0.25).tan();
+        let mut bez = BezPath::new();
+        let p0 = pt(t0);
+        let d0 = dpt(t0);
+        let p3 = pt(t1);
+        let d3 = dpt(t1);
+        bez.move_to(p0);
+        bez.curve_to(
+            (p0.0 + k * d0.0, p0.1 + k * d0.1),
+            (p3.0 - k * d3.0, p3.1 - k * d3.1),
+            p3,
+        );
+        let sp: Vec<PathEl> = bez.elements().iter().copied().collect();
+        match fit_ellipse_exact(&sp, &bez, false).expect("fit 25deg elliptic arc") {
+            FittedCurve::Ellipse { center, major_axis, ratio, .. } => {
+                assert!((center[0] - 10.0).hypot(center[1] + 5.0) < 1.0, "center={center:?}");
+                assert!((major_axis[0].hypot(major_axis[1]) - rx).abs() < 1.0, "major={major_axis:?}");
+                assert!((ratio - ry / rx).abs() < 0.03, "ratio={ratio}");
+            }
+            other => panic!("expected ellipse, got {other:?}"),
+        }
     }
 }

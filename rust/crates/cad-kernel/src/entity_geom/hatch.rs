@@ -256,6 +256,68 @@ pub fn interior_probe_point(pts: &[[f64; 2]]) -> Option<[f64; 2]> {
     pts.first().copied()
 }
 
+/// Nesting of a projected fill loop. Parent indices refer to the original input,
+/// including any empty rings which have no geometry of their own.
+#[derive(Debug, Clone, Copy)]
+pub struct LoopNesting {
+    pub bbox: [f64; 4],
+    pub area: f64,
+    pub depth: usize,
+    pub parent: Option<usize>,
+}
+
+impl LoopNesting {
+    pub fn is_external(self) -> bool {
+        self.depth % 2 == 0
+    }
+}
+
+/// Classify non-crossing rings once in world coordinates, before any export rounding.
+/// Disjoint loops are pruned with the spatial index. Strict area ordering prevents
+/// coincident loops from parenting each other without imposing a drawing-unit cutoff.
+pub fn loop_nesting(rings: &[Vec<[f64; 2]>]) -> Vec<Option<LoopNesting>> {
+    use rstar::primitives::{GeomWithData, Rectangle};
+    use rstar::{RTree, AABB};
+    let mut loops: Vec<_> = rings.iter().map(|ring| {
+        let bbox = loop_bbox(ring)?;
+        let area = contour_signed_area(ring).abs();
+        Some(LoopNesting {
+            bbox,
+            area: if area.is_finite() { area } else { 0.0 },
+            depth: 0,
+            parent: None,
+        })
+    }).collect();
+    if loops.len() < 2 {
+        return loops;
+    }
+    let boxes = RTree::bulk_load(loops.iter().enumerate().filter_map(|(i, entry)| {
+        let ring = entry.as_ref()?;
+        let [x0, y0, x1, y1] = ring.bbox;
+        (ring.area > 0.0).then(|| GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i))
+    }).collect());
+    for (i, ring) in rings.iter().enumerate() {
+        let Some(mut inner) = loops[i].filter(|m| m.area > 0.0) else { continue };
+        let Some(probe) = interior_probe_point(ring) else { continue };
+        let mut best_area = f64::INFINITY;
+        for node in boxes.locate_in_envelope_intersecting(AABB::from_point(probe)) {
+            let j = node.data;
+            let Some(outer) = loops[j] else { continue };
+            if outer.area > inner.area && bbox_contains(outer.bbox, inner.bbox)
+                && point_in_polygon(probe[0], probe[1], &rings[j])
+            {
+                inner.depth += 1;
+                if outer.area < best_area || (outer.area == best_area && Some(j) < inner.parent) {
+                    best_area = outer.area;
+                    inner.parent = Some(j);
+                }
+            }
+        }
+        loops[i] = Some(inner);
+    }
+    loops
+}
+
 /// Build structured [`HatchGeometry`] from a `Hatch` entity and its already-projected
 /// boundary rings (zero redundant curve tessellation).
 pub fn extract_hatch_geometry(
@@ -315,23 +377,15 @@ pub fn extract_hatch_geometry(
         origin,
     };
 
-    // Collect basic per-ring metrics first.
-    struct RingMeta {
-        path_idx: usize,
-        closed: bool,
-        edge_types: Vec<&'static str>,
-        bulges: Option<Vec<f64>>,
-        points: Vec<[f64; 2]>,
-        area: f64,
-        bbox: [f64; 4],
-        probe: Option<[f64; 2]>,
-    }
-
-    let mut metas: Vec<RingMeta> = Vec::with_capacity(rings.len());
-    for (ring, &path_idx) in rings.iter().zip(path_indices.iter()) {
-        let Some(bb) = loop_bbox(ring) else {
-            continue;
-        };
+    let rings = &rings[..rings.len().min(path_indices.len())];
+    let nesting = loop_nesting(rings);
+    let primary = nesting.iter().enumerate()
+        .filter_map(|(i, m)| m.filter(|n| n.depth == 0).map(|n| (i, n.area)))
+        .max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
+    let mut boundary_loops = Vec::with_capacity(rings.len());
+    for (i, (ring, info)) in rings.iter().zip(nesting).enumerate() {
+        let Some(info) = info else { continue };
+        let path_idx = path_indices[i];
         let path_opt = h.paths.get(path_idx);
         let mut edge_types: Vec<&'static str> = Vec::new();
         let mut bulges: Option<Vec<f64>> = None;
@@ -361,89 +415,24 @@ pub fn extract_hatch_geometry(
                 }
             }
         }
-        let area = if ring.len() >= 3 {
-            let a = contour_signed_area(ring).abs();
-            if a.is_finite() { a } else { 0.0 }
-        } else {
-            0.0
+        let role = match info.depth {
+            0 if Some(i) == primary => "outer",
+            0 => "disjoint",
+            _ if info.is_external() => "island",
+            _ => "hole",
         };
-        metas.push(RingMeta {
-            path_idx,
+        boundary_loops.push(HatchBoundaryLoop {
+            index: path_idx,
+            role,
+            parent_index: info.parent.map(|j| path_indices[j]),
             closed,
             edge_types,
-            bulges,
             points: ring.clone(),
-            area,
-            bbox: bb,
-            probe: interior_probe_point(ring),
+            bulges,
+            area: info.area,
+            bbox: info.bbox,
         });
     }
-
-    // Classify nesting depth and immediate enclosing parent for each loop.
-    let n = metas.len();
-    let mut depths = vec![0usize; n];
-    let mut parents: Vec<Option<usize>> = vec![None; n];
-    for i in 0..n {
-        let Some(probe) = metas[i].probe else {
-            continue;
-        };
-        let mut best_parent: Option<(usize, f64)> = None;
-        for j in 0..n {
-            if i == j || metas[j].points.len() < 3 {
-                continue;
-            }
-            if metas[j].area <= metas[i].area * (1.0 + 1e-6) {
-                continue;
-            }
-            if !bbox_contains(metas[j].bbox, metas[i].bbox) {
-                continue;
-            }
-            if point_in_polygon(probe[0], probe[1], &metas[j].points) {
-                depths[i] += 1;
-                if best_parent.is_none_or(|(_, best_area)| metas[j].area < best_area) {
-                    best_parent = Some((metas[j].path_idx, metas[j].area));
-                }
-            }
-        }
-        parents[i] = best_parent.map(|(p_idx, _)| p_idx);
-    }
-
-    // Among top-level (depth == 0) finite-area loops, mark the primary largest loop as "outer"
-    // and any additional non-nested regions as "disjoint". Filtering `is_finite()` up front
-    // prevents `+NaN` (which `f64::total_cmp` orders above `+inf`) from hijacking `primary_outer`.
-    let primary_outer = (0..n)
-        .filter(|&i| depths[i] == 0 && metas[i].area.is_finite())
-        .max_by(|&a, &b| metas[a].area.total_cmp(&metas[b].area));
-
-    let boundary_loops = metas
-        .into_iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let role = if depths[i] == 0 {
-                if Some(i) == primary_outer {
-                    "outer"
-                } else {
-                    "disjoint"
-                }
-            } else if depths[i] % 2 == 1 {
-                "hole"
-            } else {
-                "island"
-            };
-            HatchBoundaryLoop {
-                index: m.path_idx,
-                role,
-                parent_index: parents[i],
-                closed: m.closed,
-                edge_types: m.edge_types,
-                points: m.points,
-                bulges: m.bulges,
-                area: m.area,
-                bbox: m.bbox,
-            }
-        })
-        .collect();
-
     HatchGeometry {
         pattern,
         boundary_loops,
@@ -478,6 +467,19 @@ mod tests {
         assert_eq!(geom.boundary_loops[2].parent_index, Some(1));
         assert_eq!(geom.boundary_loops[3].role, "disjoint");
         assert_eq!(geom.boundary_loops[3].parent_index, None);
+    }
+
+    #[test]
+    fn nesting_preserves_sparse_path_ids_and_rejects_partial_overlap() {
+        let o = 1_000_000_000.;
+        let rect = |l, r| vec![[o+l, o+l], [o+r, o+l], [o+r, o+r], [o+l, o+r]];
+        let rings = [rect(2., 5.), vec![], rect(0., 8.), rect(7., 9.)];
+        let geom = extract_hatch_geometry(&Hatch::new(), &Mat4::IDENTITY, &rings, &[3, 10, 21, 23]);
+        assert_eq!(geom.boundary_loops[0].parent_index, Some(21));
+        assert_eq!(geom.boundary_loops[0].area, 9.);
+        assert_eq!(geom.boundary_loops[2].role, "disjoint");
+        assert!(loop_nesting(&[rect(0., 8.), rect(0., 8.)]).into_iter()
+            .all(|info| info.is_some_and(|m| m.parent.is_none())));
     }
 
     #[test]

@@ -173,11 +173,7 @@ pub fn polygon_difference_net_and_largest_shell(
         if sh.is_empty() {
             continue;
         }
-        let mut a = contour_signed_area(&sh[0]).abs();
-        for hole in &sh[1..] {
-            a -= contour_signed_area(hole).abs();
-        }
-        let a_pos = a.max(0.0);
+        let a_pos = cad_kernel::geom2d::shape_net_area(&sh);
         sum_net += a_pos;
         if a_pos > best_shell.as_ref().map_or(0.0, |(area, _)| *area) && sh[0].len() >= 3 {
             best_shell = Some((a_pos, sh));
@@ -282,13 +278,7 @@ fn shapes_to_overlay_polygons(
         if first_ring.len() < 3 {
             continue;
         }
-        let mut net = contour_signed_area(first_ring).abs();
-        for hole in &shape[1..] {
-            if hole.len() >= 3 {
-                net -= contour_signed_area(hole).abs();
-            }
-        }
-        let net_pos = net.max(0.0);
+        let net_pos = cad_kernel::geom2d::shape_net_area(&shape);
         if net_pos <= 0.0 || !net_pos.is_finite() {
             continue;
         }

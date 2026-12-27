@@ -21,19 +21,24 @@ def _server_env(params):
     return {**env, "CADPEEK_MCP_WORKERS": "1", **params}
 
 
-@pytest.fixture
-def server(request, tmp_path):
+def _cli_bin():
     target = ROOT / "rust" / "cadpeek_rs" / "target"
     binary = os.environ.get("MAIYULAO_CAD_BIN")
     if not binary:
         binary = next(
-            (path for path in (target / "debug" / "maiyulao-cad",
-                               target / "release" / "maiyulao-cad") if path.is_file()),
+            (str(path) for path in (target / "debug" / "maiyulao-cad",
+                                    target / "release" / "maiyulao-cad") if path.is_file()),
             None,
         )
     assert binary, "Build the CLI or set MAIYULAO_CAD_BIN"
+    return binary
+
+
+@pytest.fixture
+def server(request, tmp_path):
+    binary = _cli_bin()
     proc = subprocess.Popen(
-        [binary, "mcp", "--workspace", str(tmp_path)],
+        [binary, "mcp", "--workspace", str(DRAWINGS)],
         env=_server_env(getattr(request, "param", {})),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
@@ -50,10 +55,14 @@ def server(request, tmp_path):
 
 def _call(i, heavy=False):
     filename = "canteen.dwg" if heavy else "sample_AC1018.dwg"
-    args = {"file": str(DRAWINGS / filename)}
-    args.update({"fields": "bbox"} if heavy else {"limit": 1})
+    path = json.dumps(str(DRAWINGS / filename))
+    code = (
+        f"return cad.inspect({path}, {{ fields: 'bbox' }});"
+        if heavy
+        else f"return cad.query({path}, {{ limit: 1 }});"
+    )
     return {"jsonrpc": "2.0", "id": i, "method": "tools/call",
-            "params": {"name": "cad_inspect" if heavy else "cad_query", "arguments": args}}
+            "params": {"name": "cad_eval", "arguments": {"code": code}}}
 
 
 def _cancel(i):
@@ -134,25 +143,56 @@ def _check_source_pixels(path, view, samples):
 
 
 @pytest.fixture
-def source_call(server):
-    from itertools import count
+def source_call():
+    binary = _cli_bin()
+    bool_flags = {
+        "include_points": "--include-points",
+        "instances": "--instances",
+        "loops": "--loops",
+        "no_vertices": "--no-vertices",
+    }
+    value_flags = {
+        "fields": "--fields",
+        "limit": "--limit",
+        "max_kb": "--max-kb",
+        "max_px": "--max-px",
+        "min_area": "--min-area",
+        "offset": "--offset",
+        "out": "-o",
+        "snapshot_version": "--snapshot-version",
+    }
+    list_flags = {
+        "bbox": "--bbox",
+        "layers": "--layer",
+        "type": "--type",
+    }
 
-    ids = count(1)
-
-    def call(verb, source, drawing="canteen.dwg", error=False, layout="Model", **options):
-        request_id = next(ids)
-        args = dict(file=str(DRAWINGS / drawing), layout=layout, no_rotate=True, **options)
+    def call(verb, source, drawing="canteen.dwg", error=False, layout="Model", env=None, **options):
+        cmd = [binary, verb, str(DRAWINGS / drawing), "--layout", str(layout), "--no-rotate", "--json"]
         if source is not None:
-            args["source"] = source
-        server.stdin.write(_encode([dict(jsonrpc="2.0", id=request_id, method="tools/call",
-            params=dict(name="cad_" + verb, arguments=args))]))
-        server.stdin.flush()
-        reply = json.loads(server.stdout.readline())
-        assert reply["id"] == request_id and "result" in reply, reply
-        result = reply["result"]
-        assert result["isError"] is error, result
-        text = result["content"][0]["text"]
-        return text if error else json.loads(text)
+            cmd.extend(["--source", str(source)])
+        for key, value in options.items():
+            if value is None:
+                continue
+            if key in bool_flags:
+                if value:
+                    cmd.append(bool_flags[key])
+            elif key in value_flags:
+                cmd.extend([value_flags[key], str(value)])
+            elif key in list_flags:
+                joined = ",".join(str(v) for v in value) if isinstance(value, (list, tuple)) else str(value)
+                cmd.extend([list_flags[key], joined])
+            else:
+                raise ValueError(f"unsupported source_call option: {key}={value!r}")
+        proc = subprocess.run(cmd, env=_server_env(env or {}), capture_output=True, text=True, timeout=60)
+        if error:
+            assert proc.returncode != 0, (cmd, proc.stdout, proc.stderr)
+            return proc.stdout if proc.stdout.strip() else proc.stderr
+        assert proc.returncode == 0, (cmd, proc.stdout, proc.stderr)
+        data = json.loads(proc.stdout)
+        if verb == "inspect" and "ok" not in data and "inspect" in data:
+            return data["inspect"]
+        return data
     return call
 
 
@@ -1226,14 +1266,14 @@ def test_nested_xref_failure_scope(source_call, tmp_path):
     assert "xref_blocked_by_sandbox" not in str(audit["degraded_reasons"])
 
 
-@pytest.mark.parametrize("server,expected", [
+@pytest.mark.parametrize("env_params,expected", [
     ({"CADPEEK_XREF_SANDBOX": "disabled", "CADPEEK_XREF_ROOT": ""}, {"ref": "disabled"}),
     ({"CADPEEK_XREF_SANDBOX": "strict", "CADPEEK_XREF_ROOT": ""}, {
         "escape": "sandbox_traversal", "broken": "load_failed", "overlay": "nested_overlay",
         "deep5": "depth_limit", "empty": "empty_decoded_path",
     }),
-], indirect=["server"])
-def test_nested_xref_reasons(source_call, tmp_path, expected):
+])
+def test_nested_xref_reasons(source_call, tmp_path, env_params, expected):
     import ezdxf
 
     host = ezdxf.new("R2010", units=4)
@@ -1255,12 +1295,12 @@ def test_nested_xref_reasons(source_call, tmp_path, expected):
         doc.add_xref_def(filename=f"level{i+1}.dxf", name=f"DEEP{i+1}")
         doc.modelspace().add_blockref(f"DEEP{i+1}", (0, 0))
         doc.saveas(tmp_path / f"level{i}.dxf")
-    result = source_call("query", line.dxf.handle, drawing=path)
+    result = source_call("query", line.dxf.handle, drawing=path, env=env_params)
     assert {i["block_name"]: i["reason"] for i in result["xref_issues"]} == expected
     assert all(i["count"] == 1 for i in result["xref_issues"])
     assert str(tmp_path) not in json.dumps(result["xref_issues"])
     for verb in ("measure", "audit"):
-        report = source_call(verb, None, drawing=path)
+        report = source_call(verb, None, drawing=path, env=env_params)
         assert "xref_blocked_by_sandbox(1)" in report["degraded_reasons"]
 
 
@@ -1860,94 +1900,24 @@ def test_queued_cancellation_and_eof_drain(server):
 
 
 @pytest.mark.parametrize("server", [
-    {"CADPEEK_MCP_INPUT_MB": "1", "CADPEEK_MCP_OUTPUT_MB": "1"},
+    {"CADPEEK_MCP_INPUT_MB": "1"},
 ], indirect=True)
-def test_input_and_output_overflow_leave_control_and_next_tool_usable(server):
+def test_input_overflow_leaves_control_and_next_tool_usable(server):
     dense = _call(1)
     dense["params"]["arguments"]["sample"] = [0] * 50_000
     assert len(_encode([dense])) < 1 << 20
-    large = _call(2, heavy=True)
-    args = large["params"]["arguments"]
-    del args["fields"]
-    args.update(full=True, include_entities=True)
     data, err = server.communicate(
-        _encode([dense, large, _call(3), {"jsonrpc": "2.0", "method": "ping", "id": 4}]),
+        _encode([dense, _call(2), {"jsonrpc": "2.0", "method": "ping", "id": 3}]),
         timeout=20,
     )
     assert server.returncode == 0, err
     frames = [json.loads(line) for line in data.splitlines()]
-    assert sorted(frame["id"] for frame in frames) == [1, 2, 3, 4]
+    assert sorted(frame["id"] for frame in frames) == [1, 2, 3]
     results = {r["id"]: r for r in frames}
     assert results[1]["error"]["code"] == -32003
     assert results[1]["error"]["data"] == {"retryable": False, "executed": False}
-    # The 1 MiB output capacity also caps a single result: a read-only result that does
-    # not fit is a tool error, not a protocol error.
-    result = results[2]["result"]
-    assert result["isError"] is True
-    assert "structuredContent" not in result
-    error = json.loads(result["content"][0]["text"])
-    for key in ("error_code", "limit_bytes", "result_bytes", "executed", "side_effects"):
-        assert key in error
-    assert error["error_code"] == "OUTPUT_TOO_LARGE"
-    assert error["limit_bytes"] == 1 << 20
-    assert error["result_bytes"] > 1 << 20
-    assert error["executed"] is True
-    assert error["side_effects"] is False
-    assert results[3]["result"]["isError"] is False
-    assert results[4]["result"] == {}
-
-
-def _query_everything(server):
-    """cad_query {file: canteen.dwg, limit: 0} and a ping, then EOF; returns the tools/call
-    result and its raw response line."""
-    query = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-             "params": {"name": "cad_query",
-                        "arguments": {"file": str(DRAWINGS / "canteen.dwg"), "limit": 0}}}
-    # timeout is a liveness bound, not a performance assertion
-    data, err = server.communicate(
-        _encode([query, {"jsonrpc": "2.0", "method": "ping", "id": 2}]),
-        timeout=30,
-    )
-    assert server.returncode == 0, err
-    lines = {json.loads(line)["id"]: line for line in data.splitlines()}
-    assert sorted(lines) == [1, 2]
-    assert json.loads(lines[2])["result"] == {}
-    return json.loads(lines[1])["result"], lines[1]
-
-
-def _assert_default_limit(result):
-    # Default CADPEEK_MCP_RESULT_MB is 6 MiB; the full result is about 18 MB.
-    assert result["isError"] is True
-    error = json.loads(result["content"][0]["text"])
-    for key in ("error_code", "limit_bytes"):
-        assert key in error
-    assert error["error_code"] == "OUTPUT_TOO_LARGE"
-    assert error["limit_bytes"] == 6291456
-
-
-@pytest.mark.parametrize("server,limited", [
-    ({}, True),
-    ({"CADPEEK_MCP_RESULT_MB": "64"}, False),
-], indirect=["server"])
-def test_result_limit_default_and_env_override(server, limited):
-    result, line = _query_everything(server)
-    if limited:
-        _assert_default_limit(result)
-    else:
-        assert result["isError"] is False
-        assert len(line) > 6291456
-
-
-@pytest.mark.parametrize("inherited", [
-    {"CADPEEK_MCP_RESULT_MB": "64"},
-    {"CADPEEK_MCP_OUTPUT_MB": "1"},
-])
-def test_server_ignores_inherited_mcp_limits(request, monkeypatch, inherited):
-    # MCP limits in the environment that runs pytest do not reach the server: the default applies.
-    for key, value in inherited.items():
-        monkeypatch.setenv(key, value)
-    result, _ = _query_everything(request.getfixturevalue("server"))
-    _assert_default_limit(result)
+    assert results[2]["result"]["isError"] is False
+    assert results[3]["result"] == {}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pipe sizing and select")

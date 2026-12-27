@@ -416,21 +416,9 @@ pub(super) fn place_nested_xclip(
     }
 }
 
-/// Per-cell root `XCLIP` placement for active-layout `INSERT`/`MINSERT` cells.
+/// Per-cell root `XCLIP` placement for active-layout and PaperSpace `INSERT`/`MINSERT` cells.
 #[inline]
-pub(super) fn place_active_root_xclip(
-    clip: &crate::scene_ir::XClipPoly,
-    cell: &cad_kernel::InsertCellSe3,
-) -> cad_kernel::expander::WalkXClip {
-    cad_kernel::expander::WalkXClip {
-        polygon: clip.placed(|x, y| cell.mat4.apply_xy(x, y)),
-        inverted: clip.inverted,
-    }
-}
-
-/// Per-cell root `XCLIP` placement for PaperSpace summary `INSERT`/`MINSERT` cells.
-#[inline]
-pub(super) fn place_paper_root_xclip(
+pub(super) fn place_root_xclip(
     clip: &crate::scene_ir::XClipPoly,
     cell: &cad_kernel::InsertCellSe3,
 ) -> cad_kernel::expander::WalkXClip {

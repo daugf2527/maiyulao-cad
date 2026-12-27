@@ -11,14 +11,14 @@
 use super::{
     batch::Batch,
     dimensions, document, entities,
-    entities::{block_record, point, positive, valid_name},
+    entities::{block_record, point, valid_name},
     layouts, properties,
     schema::{Block, Item, LayerSpec, LineTypeSpec, Shape, Sheet, Style, TextStyleSpec},
-    validation,
+    settings,
 };
-use acadrust::{tables::TextStyle, CadDocument, Color, EntityType, Handle, Layer, Vector2};
+use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
-use cad_scene_ir::geometry_core::leaf_entity_bbox_mat4;
+use cad_scene_ir::geometry_core::{dimension_bounds_2d, leaf_entity_bbox_mat4};
 use cad_scene_ir::transform::Mat4;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -60,15 +60,8 @@ fn union_bbox(acc: &mut Option<[f64; 4]>, b: (f64, f64, f64, f64)) {
     if !b.0.is_finite() || !b.1.is_finite() || !b.2.is_finite() || !b.3.is_finite() {
         return;
     }
-    match acc {
-        Some(a) => {
-            a[0] = a[0].min(b.0);
-            a[1] = a[1].min(b.1);
-            a[2] = a[2].max(b.2);
-            a[3] = a[3].max(b.3);
-        }
-        None => *acc = Some([b.0, b.1, b.2, b.3]),
-    }
+    let bounds = [b.0, b.1, b.2, b.3];
+    *acc = Some(acc.map_or(bounds, |a| cad_kernel::geom2d::union_box(a, bounds)));
 }
 
 /// The scene walker's default ceiling: a drawing it accepts should not be refused here.
@@ -82,6 +75,7 @@ struct BlockExtent {
     max_subdepth: usize,
     any_entity: bool,
     any_non_point: bool,
+    has_dimension: bool,
 }
 
 struct ExtentsCtx<'a> {
@@ -130,13 +124,10 @@ fn layer_effect_for_extents(ent: &EntityType, ctx: &ExtentsCtx<'_>, depth: usize
     })
 }
 
-fn is_planar_xy(m: &Mat4) -> bool {
-    m.0[2] == 0.0 && m.0[6] == 0.0
-}
-
 fn merge_block_extent(dst: &mut BlockExtent, src: BlockExtent, world: &Mat4) {
     dst.any_entity |= src.any_entity;
     dst.any_non_point |= src.any_non_point;
+    dst.has_dimension |= src.has_dimension;
     let Some([x0, y0, x1, y1]) = src.bbox else {
         return;
     };
@@ -193,11 +184,12 @@ fn expand_insert_extents(
     if crate::fidelity_ext::is_xref_block(br) {
         return Ok(());
     }
-    let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, 256);
+    const EXTENTS_GRID_LIMIT: u16 = 256;
+    let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, EXTENTS_GRID_LIMIT);
     let cell_count = usize::from(rows).saturating_mul(usize::from(cols));
     let sample_m = world.child_insert_matrix(ins, br.base_point, 0, 0, None);
     let b_low = ins.block_name.to_ascii_lowercase();
-    if is_planar_xy(&sample_m) {
+    if !sample_m.projects_z() {
         let local = get_or_compute_block_extent(br, &b_low, ctx, depth)?;
         if depth.saturating_add(1).saturating_add(local.max_subdepth) > cad_kernel::MAX_BLOCK_DEPTH {
             return Err("nested block exceeds geometry budget or depth".into());
@@ -207,18 +199,32 @@ fn expand_insert_extents(
         if acc.visited > EXTENTS_MAX_EXPANDED {
             return Err(format!("extents walk exceeded {EXTENTS_MAX_EXPANDED} expanded entities"));
         }
-        merge_block_extent(acc, local, &sample_m);
-        if cols > 1 {
-            let m = world.child_insert_matrix(ins, br.base_point, 0, cols - 1, None);
-            merge_block_extent(acc, local, &m);
-        }
-        if rows > 1 {
-            let m = world.child_insert_matrix(ins, br.base_point, rows - 1, 0, None);
-            merge_block_extent(acc, local, &m);
-        }
-        if rows > 1 && cols > 1 {
-            let m = world.child_insert_matrix(ins, br.base_point, rows - 1, cols - 1, None);
-            merge_block_extent(acc, local, &m);
+        // A rotated local box includes empty corners beyond the dimension text.
+        // Project the original points in those cells, retaining full grid budget accounting.
+        let axis_aligned = (sample_m.0[1] == 0.0 && sample_m.0[4] == 0.0)
+            || (sample_m.0[0] == 0.0 && sample_m.0[5] == 0.0);
+        let mut merge_cell = |matrix: &Mat4| -> Result<(), crate::CadError> {
+            if local.has_dimension && !axis_aligned {
+                let mut projected = BlockExtent::default();
+                ctx.stack.push(b_low.clone());
+                let res = walk_extents_recursive(&br.entity_handles, matrix, ctx, &mut projected, depth + 1);
+                ctx.stack.pop();
+                res?;
+                merge_block_extent(acc, projected, &Mat4::IDENTITY);
+            } else {
+                merge_block_extent(acc, local, matrix);
+            }
+            Ok(())
+        };
+        if cell_count == 1 {
+            merge_cell(&sample_m)?;
+        } else {
+            let (cells, _) = cad_kernel::expand_insert_corner_cells_se3(
+                ins, br.base_point, None, EXTENTS_GRID_LIMIT,
+            );
+            for cell in cells {
+                merge_cell(&world.mul(&cell.mat4))?;
+            }
         }
         return Ok(());
     }
@@ -237,6 +243,19 @@ fn expand_insert_extents(
     })();
     ctx.stack.pop();
     res
+}
+
+fn leaf_extent(
+    doc: &CadDocument,
+    ent: &EntityType,
+    world: &Mat4,
+    is_identity: bool,
+    decode: &DocDecodeCtx,
+) -> Option<(f64, f64, f64, f64)> {
+    match ent {
+        EntityType::Dimension(d) => dimension_bounds_2d(doc, ent, d, |x, y| world.apply_xy(x, y)),
+        _ => leaf_entity_bbox_mat4(ent, world, is_identity, decode),
+    }
 }
 
 fn visit_extent_entity(
@@ -268,7 +287,8 @@ fn visit_extent_entity(
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
-    if let Some(b) = leaf_entity_bbox_mat4(ent, world, is_identity, ctx.decode) {
+    acc.has_dimension |= matches!(ent, EntityType::Dimension(_));
+    if let Some(b) = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode) {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
@@ -393,35 +413,6 @@ fn is_deferred_raw(raw: &Value) -> bool {
     )
 }
 
-fn infer_dimension_height(deferred: &[Value]) -> f64 {
-    deferred
-        .iter()
-        .filter_map(|item| {
-            if item["type"] != "dimension" {
-                return None;
-            }
-            let fx = item["from"][0].as_f64()?;
-            let fy = item["from"][1].as_f64()?;
-            let tx = item["to"][0].as_f64()?;
-            let ty = item["to"][1].as_f64()?;
-            let span = if !item["axis"].is_null() {
-                if item["axis"] == "y" {
-                    (fy - ty).abs()
-                } else {
-                    (fx - tx).abs()
-                }
-            } else if let Some(deg) = item["rotation_deg"].as_f64() {
-                let rad = deg.to_radians();
-                ((tx - fx) * rad.cos() + (ty - fy) * rad.sin()).abs()
-            } else {
-                return None;
-            };
-            (span > 0.0).then_some(span / 24.0)
-        })
-        .reduce(f64::min)
-        .unwrap_or(2.5)
-}
-
 fn item_kind_label(item: &Item) -> &'static str {
     match &item.shape {
         Shape::Point { .. } => "point",
@@ -443,94 +434,6 @@ fn item_kind_label(item: &Item) -> &'static str {
         Shape::Table { .. } => "table",
         Shape::Dimension { .. } => "dimension",
     }
-}
-
-fn register_text_styles(
-    doc: &mut CadDocument,
-    text_styles: &[TextStyleSpec],
-) -> Result<bool, String> {
-    let mut standard_font_set = false;
-    for ts in text_styles {
-        let name = ts.name.trim().to_string();
-        if !valid_name(&name) {
-            return Err(format!("invalid text style name '{name}'"));
-        }
-        if let Some(wf) = ts.width_factor {
-            positive(wf, "text style width_factor")?;
-        }
-        let is_standard = name.eq_ignore_ascii_case("Standard");
-        if let Some(existing) = doc.text_styles.get_mut(&name) {
-            if let Some(ref f) = ts.font_file {
-                let trimmed = f.trim();
-                if trimmed.is_empty() {
-                    return Err(format!("text style '{name}': font_file must not be empty"));
-                }
-                existing.font_file = trimmed.into();
-                if is_standard {
-                    standard_font_set = true;
-                }
-            }
-            if let Some(ref bf) = ts.bigfont_file {
-                existing.big_font_file = bf.trim().into();
-                if is_standard {
-                    standard_font_set = true;
-                }
-            }
-            if let Some(wf) = ts.width_factor {
-                existing.width_factor = wf;
-            }
-        } else {
-            let mut style = TextStyle::new(&name);
-            if let Some(ref f) = ts.font_file {
-                let trimmed = f.trim();
-                if trimmed.is_empty() {
-                    return Err(format!("text style '{name}': font_file must not be empty"));
-                }
-                style.font_file = trimmed.into();
-            }
-            if let Some(ref bf) = ts.bigfont_file {
-                style.big_font_file = bf.trim().into();
-            }
-            if let Some(wf) = ts.width_factor {
-                style.width_factor = wf;
-            }
-            doc.text_styles
-                .add(style)
-                .map_err(|e| format!("text style '{name}': {e}"))?;
-        }
-    }
-    Ok(standard_font_set)
-}
-
-fn apply_text_styles(
-    doc: &mut CadDocument,
-    font_file: Option<&str>,
-    bigfont_file: Option<&str>,
-    text_styles: Vec<TextStyleSpec>,
-) -> Result<(), String> {
-    let mut standard_font_set = false;
-    if let Some(style) = doc.text_styles.get_mut("Standard") {
-        if let Some(f) = font_file {
-            let trimmed = f.trim();
-            if trimmed.is_empty() {
-                return Err("font_file must not be empty".into());
-            }
-            style.font_file = trimmed.into();
-            standard_font_set = true;
-        }
-        if let Some(bf) = bigfont_file {
-            style.big_font_file = bf.trim().into();
-            standard_font_set = true;
-        }
-    }
-    standard_font_set |= register_text_styles(doc, &text_styles)?;
-    if !standard_font_set {
-        if let Some(style) = doc.text_styles.get_mut("Standard") {
-            style.font_file = "simplex.shx".into();
-            style.big_font_file = "gbcbig.shx".into();
-        }
-    }
-    Ok(())
 }
 
 /// Incremental native `CadDocument` builder backing `DrawingSession` handles.
@@ -581,21 +484,13 @@ impl NativeDrawingBuilder {
             Some(Value::String(s)) => Some(s.as_str()),
             Some(_) => return Err("version must be a string (AC1021, AC1024, AC1027, or AC1032)".into()),
         };
-        let mut doc = document::init_created_doc(raw_version, &units)
-            .map_err(|e| e.message().to_owned())?;
-        if let Some(mode) = opts.get("point_display_mode").and_then(Value::as_i64) {
-            let mode = mode as i16;
-            if !matches!(mode, 0..=4 | 32..=36 | 64..=68 | 96..=100) {
-                return Err("invalid point_display_mode ($PDMODE)".into());
-            }
-            doc.header.point_display_mode = mode;
-        }
-        if let Some(size) = opts.get("point_display_size").and_then(Value::as_f64) {
-            if !size.is_finite() {
-                return Err("point_display_size ($PDSIZE) must be finite".into());
-            }
-            doc.header.point_display_size = size;
-        }
+        let doc = settings::new_document(
+            raw_version,
+            &units,
+            opts.get("point_display_mode").and_then(Value::as_i64).map(|v| v as i16),
+            opts.get("point_display_size").and_then(Value::as_f64),
+        )
+        .map_err(|e| e.message().to_owned())?;
         let wipeout_frame = match opts.get("wipeout_frame").and_then(Value::as_i64) {
             Some(m) if matches!(m, 0..=2) => Some(m as i16),
             Some(_) => {
@@ -657,7 +552,7 @@ impl NativeDrawingBuilder {
             if self.text_styles.len().saturating_add(specs.len()) > 128 {
                 return Err("maximum 128 text styles".into());
             }
-            register_text_styles(&mut self.doc, &specs)?;
+            settings::register_text_styles(&mut self.doc, &specs).map_err(|e| e.message().to_owned())?;
             self.text_styles.extend(specs);
         }
         if let Some(arr) = opts.get("layouts") {
@@ -737,18 +632,7 @@ impl NativeDrawingBuilder {
         if self.layer_count >= 1024 {
             return Err("maximum 1024 layers".into());
         }
-        let mut l = Layer::with_color(layer.name, Color::from_index(layer.color.into()));
-        if let Some(w) = layer.lineweight {
-            l.line_weight = w.native()?;
-        }
-        if let Some(name) = layer.linetype {
-            l.line_type = properties::line_type(&self.doc, &name)?;
-        }
-        if let Some(plot) = layer.plot {
-            l.is_plottable = plot;
-        }
-        l.handle = self.doc.allocate_handle();
-        self.doc.layers.add(l).map_err(|e| e.to_string())?;
+        settings::add_layer(&mut self.doc, layer).map_err(|e| e.message().to_owned())?;
         self.layer_count += 1;
         Ok(())
     }
@@ -995,7 +879,7 @@ impl NativeDrawingBuilder {
             _ => {
                 if self.obstacles.len() < MAX_OBSTACLES {
                     if let Some((x0, y0, x1, y1)) =
-                        leaf_entity_bbox_mat4(ent, &Mat4::IDENTITY, true, &self.decode_ctx)
+                        leaf_extent(&self.doc, ent, &Mat4::IDENTITY, true, &self.decode_ctx)
                     {
                         self.obstacles.push([x0, y0, x1, y1]);
                     }
@@ -1008,7 +892,7 @@ impl NativeDrawingBuilder {
         let explicit = self.dimension_height.is_some();
         let h = self
             .dimension_height
-            .unwrap_or_else(|| infer_dimension_height(&self.deferred));
+            .unwrap_or_else(|| settings::infer_dimension_height(&self.deferred));
         if crate::cad_trace::is_enabled() {
             crate::cad_trace::emit(
                 "draw.session.dim_style",
@@ -1019,20 +903,7 @@ impl NativeDrawingBuilder {
                 }),
             );
         }
-        let style = self
-            .doc
-            .dim_styles
-            .get_mut("Standard")
-            .ok_or("missing Standard dimension style")?;
-        style.dimtxt = positive(h, "dimension_height")?;
-        style.dimzin = 10;
-        style.dimdec = 3;
-        style.dimadec = style.dimdec;
-        style.dimasz = h * 0.7;
-        style.dimexe = h * 0.5;
-        style.dimexo = h * 0.25;
-        style.dimgap = 0.0;
-        Ok(())
+        settings::set_dimension_height(&mut self.doc, h).map_err(|e| e.message().to_owned())
     }
 
     fn apply_save_version_override(
@@ -1109,56 +980,25 @@ impl NativeDrawingBuilder {
             self.batch.run(&mut self.doc, ops, false)?;
         }
         let text_styles = std::mem::take(&mut self.text_styles);
-        apply_text_styles(
+        settings::apply_text_styles(
             &mut self.doc,
             self.font_file.as_deref(),
             self.bigfont_file.as_deref(),
             text_styles,
-        )?;
+        )
+        .map_err(|e| e.message().to_owned())?;
         let t_ext = std::time::Instant::now();
-        let [x0, y0, x1, y1] = fast_model_extents(&self.doc)?;
+        let extents = fast_model_extents(&self.doc)?;
         let extents_us = t_ext.elapsed().as_micros() as u64;
-        if let Some(view) = self.doc.vports.get_mut("*Active") {
-            view.view_center = Vector2::new(x0 * 0.5 + x1 * 0.5, y0 * 0.5 + y1 * 0.5);
-            let span = (x1 - x0).max(y1 - y0);
-            if span > 0.0 {
-                view.view_height = span * 1.12;
-            }
-        }
-        self.doc.header.model_space_extents_min = point([x0, y0]);
-        self.doc.header.model_space_extents_max = point([x1, y1]);
-        if let Some(frame_mode) = self.wipeout_frame {
-            self.doc.set_wipeout_frame(frame_mode);
-        }
+        settings::apply_model_view(&mut self.doc, extents, self.wipeout_frame);
         let sheets = std::mem::take(&mut self.layouts);
         let layouts_created = sheets.len();
         let viewports_created: usize = sheets.iter().map(|l| l.viewports.len()).sum();
         layouts::create(&mut self.doc, sheets)?;
 
-        let dwg = format == "dwg";
-        let write_diagnostics: Vec<String> = if dwg {
-            acadrust::DwgWriter::write_diagnostics(&self.doc)
-                .into_iter()
-                .map(|d| format!("{d:?}"))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let t_pub = std::time::Instant::now();
-        let version = crate::writeback::publish_document_checked(
-            target,
-            dwg,
-            crate::writeback::PublishMode::CreateNew,
-            None,
-            &self.doc,
-            |read| {
-                validation::verify(&self.doc, read)?;
-                self.batch.new_hatches.verify(&self.doc, read).map_err(String::from)?;
-                super::draw_order::verify(&self.doc, read, &self.batch)
-            },
-        )?;
-        let publish_us = t_pub.elapsed().as_micros() as u64;
-        self.emit_save_trace(out, &format, extents_us, publish_us, t_save.elapsed().as_micros() as u64);
+        super::lineage::created(&mut self.doc, &mut self.batch)?;
+        let published = super::publish_created(target, &format, &self.doc, &self.batch)?;
+        self.emit_save_trace(out, &format, extents_us, published.publish_us, t_save.elapsed().as_micros() as u64);
         let include_entities = opts
             .and_then(|o| o.get("include_entities"))
             .and_then(Value::as_bool)
@@ -1182,16 +1022,9 @@ impl NativeDrawingBuilder {
             "layouts_created": layouts_created,
             "viewports_created": viewports_created,
             "readback_verified": true,
-            "snapshot_version": version,
-            "bbox": {
-                "xmin": x0,
-                "ymin": y0,
-                "xmax": x1,
-                "ymax": y1,
-                "width": x1 - x0,
-                "height": y1 - y0,
-            },
-            "write_diagnostics": write_diagnostics,
+            "snapshot_version": published.version,
+            "bbox": published.bbox,
+            "write_diagnostics": published.diagnostics,
             "changes_count": self.batch.changes.len(),
             "executed": true,
         });
@@ -1230,6 +1063,53 @@ mod tests {
     }
 
     #[test]
+    fn streamed_save_includes_dimension_graphics_in_header_and_view() {
+        let spec = json!({
+            "units": "mm", "dimension_height": 168,
+            "entities": [
+                {"type": "line", "id": "L", "from": [0, 0], "to": [10000, 0]},
+                {"type": "dimension", "id": "D", "axis": "x", "from": [0, 0], "to": [10000, 0], "offset": 740}
+            ]
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = dir.path().join("ordinary.dxf");
+        let streamed = dir.path().join("streamed.dxf");
+        let expected = super::super::create(&spec, &ordinary.to_string_lossy()).unwrap();
+        let mut b = NativeDrawingBuilder::new(spec.as_object().unwrap()).unwrap();
+        b.push_chunk(spec["entities"].as_array().unwrap().clone()).unwrap();
+        let actual = b.save(&streamed.to_string_lossy(), None).unwrap();
+        assert_eq!(actual["bbox"], expected["bbox"]);
+        let read = acadrust::DxfReader::from_file(&streamed).unwrap().read().unwrap();
+        let top = read.header.model_space_extents_max.y;
+        assert!(top > 740.0);
+        assert_eq!(top, document::model_extents(&read).unwrap()[3]);
+        assert_eq!(read.vports.get("*Active").unwrap().view_center.y, top * 0.5);
+    }
+
+    #[test]
+    fn nested_rotated_dimension_array_projects_points_before_extrema() {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        b.define_block(&json!({"name": "MEASURED", "entities": [
+            {"type": "dimension", "axis": "x", "from": [0, 0], "to": [100, 0],
+             "offset": 10, "text_middle_point": [50, 80]}
+        ]})).unwrap();
+        b.define_block(&json!({"name": "PARENT", "entities": [
+            {"type": "insert", "block": "MEASURED", "at": [10, 20]}
+        ]})).unwrap();
+        b.push_chunk(vec![json!({
+            "type": "insert", "block": "PARENT", "at": [100, 200], "rotation_deg": 35
+        })]).unwrap();
+        assert_eq!(b.obstacles(), &[document::model_extents(&b.doc).unwrap()]);
+        let h = b.doc.block_records.get("*Model_Space").unwrap().entity_handles[0];
+        let insert = cad_kernel::expander::as_insert_mut(b.doc.get_entity_mut(h).unwrap()).unwrap();
+        insert.row_count = 3;
+        insert.column_count = 4;
+        insert.row_spacing = -120.0;
+        insert.column_spacing = 200.0;
+        assert_eq!(fast_model_extents(&b.doc).unwrap(), document::model_extents(&b.doc).unwrap());
+    }
+
+    #[test]
     fn push_chunk_accepts_field_aliases() {
         let mut opts = Map::new();
         opts.insert("units".into(), json!("mm"));
@@ -1241,7 +1121,7 @@ mod tests {
         .unwrap();
         // The line is written at once; the dimension is deferred and sets the default height.
         assert_eq!((b.immediate_count, b.deferred.len()), (1, 1));
-        assert_eq!(infer_dimension_height(&b.deferred), 10.0);
+        assert_eq!(settings::infer_dimension_height(&b.deferred), 10.0);
     }
 
     #[test]

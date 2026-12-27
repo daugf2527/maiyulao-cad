@@ -1,7 +1,6 @@
 //! Opt-in, private, bounded CLI cache. Store the original JSON bytes so a
 //! hit never round-trips floating point values or changes field ordering.
 use serde::Serialize;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -135,14 +134,9 @@ impl Entry {
 
 pub(super) fn output(
     cache: Option<Entry>,
-    summary: &Value,
     value: &impl Serialize,
 ) -> Result<(), String> {
-    if let Some(entry) = cache.filter(|_| {
-        summary["degraded"] == false
-            && summary["loops_incomplete"] == false
-            && summary["total_net_area"].is_number()
-    }) {
+    if let Some(entry) = cache {
         let mut bytes = Vec::new();
         if serde_json::to_writer_pretty(Limited(&mut bytes), value).is_ok()
             && bytes.len() < MAX_BYTES

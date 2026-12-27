@@ -4,9 +4,7 @@
 //! across CLI and MCP transports when `CADPEEK_TRACE_JSONL` is enabled.
 
 use serde_json::Value;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 pub mod support;
 use support::hermetic_cmd;
@@ -182,58 +180,5 @@ fn cli_flow_trajectory_tracks_pipeline_steps_and_rate_limits_hot_nodes() {
                 "expected suppressed render.visit events >= 16, got {suppressed} (traj={traj})"
             );
         }
-    }
-}
-
-#[test]
-fn mcp_flow_trajectory_tracks_tool_calls_and_preserves_identity_summary() {
-    let ws = temp_ws();
-    let dxf = write_sample_dxf(ws.path());
-    let trace = ws.path().join("trace-mcp.jsonl");
-    let ws_str = ws.path().to_string_lossy().into_owned();
-    let file_json = match serde_json::to_string(&dxf.to_string_lossy()) {
-        Ok(s) => s,
-        Err(err) => panic!("serialize path failed: {err}"),
-    };
-    let reqs = format!(
-        "{}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"cad_query\",\"arguments\":{{\"file\":{file_json},\"limit\":5}}}}}}\n",
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
-    );
-
-    let mut mcp = match hermetic_cmd()
-        .args(["mcp", "--profile", "core", "--workspace", &ws_str])
-        .env("CADPEEK_TRACE_JSONL", &trace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(err) => panic!("spawn mcp failed: {err}"),
-    };
-    if let Some(mut stdin) = mcp.stdin.take() {
-        if let Err(err) = stdin.write_all(reqs.as_bytes()) {
-            panic!("write mcp stdin failed: {err}");
-        }
-    }
-    let out = match mcp.wait_with_output() {
-        Ok(o) => o,
-        Err(err) => panic!("wait mcp failed: {err}"),
-    };
-    assert!(out.status.success(), "mcp failed: {}", String::from_utf8_lossy(&out.stderr));
-
-    let records = read_trace_records(&trace);
-    assert_identity_summary_contract(&records, "query", "mcp");
-    let trajs = nodes_of(&records, "flow.trajectory");
-    assert_eq!(trajs.len(), 1, "expected 1 flow.trajectory for mcp cad_query");
-    let traj = &trajs[0];
-    assert_eq!(traj["verb"], "query");
-    assert_eq!(traj["transport"], "mcp");
-    assert_eq!(traj["ok"], true);
-    let steps = step_list(traj);
-    for stage in ["doc.load", "scene.build", "query.filter", "mcp.reply"] {
-        assert!(
-            steps.iter().any(|s| s.contains(stage)),
-            "expected stage '{stage}' in mcp trajectory: {steps:?}"
-        );
     }
 }

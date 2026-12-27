@@ -71,3 +71,41 @@ fn filters_that_a_query_cannot_apply_are_refused() {
         assert!(err.contains(want), "{call}: {err}");
     }
 }
+
+#[test]
+fn room_mode_returns_evidence_on_both_measure_entry_points() {
+    let result = eval_plan(
+        r#"
+const a = cad.measure("plan.dxf", {rooms:true});
+const b = doc.measure({rooms:true});
+const ordinary = doc.measure({rooms:false});
+return [a.ok, a.rooms.length, a.total, a.doc_id, b.doc_id, b.rooms, b.rooms_meta,
+        b.degraded, typeof ordinary.rooms];
+"#,
+    )
+    .expect("measure rooms");
+    assert_eq!(result[0], true);
+    assert_eq!(result[1], result[2]);
+    assert!(result[3].is_string());
+    assert_eq!(result[3], result[4]);
+    assert_eq!(result[5].as_array().unwrap().len() as u64, result[2]);
+    assert!(result[6].is_object());
+    assert!(result[7].is_boolean());
+    assert_eq!(result[8], "undefined");
+}
+
+#[test]
+fn room_measurement_rejects_ignored_filters_and_mixed_modes() {
+    for opts in [
+        "{rooms:'true'}",
+        "{rooms:true,loops:true}",
+        "{rooms:true,layout:'all'}",
+        "{rooms:true,source:'1'}",
+        "{rooms:true,layer:[5]}",
+        "{rooms:true,offset:4}",
+        "{rooms:true,limit:-1}",
+        "{rooms:true,include_hidden:true}",
+    ] {
+        eval_plan(&format!("return doc.measure({opts});")).expect_err(opts);
+    }
+}

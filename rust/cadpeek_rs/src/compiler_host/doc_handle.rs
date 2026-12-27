@@ -6,6 +6,7 @@ use super::geometry_audit::{
     find_duplicate_segments, point_in_polygon, scene_bbox,
 };
 use crate::doc_loader::CachedCadDoc;
+use crate::drawing::lineage::Index;
 use crate::scene_ir::{
     extract_closed_loops_in_scene_with_all_opts, load_scene_snapshot_with_hidden, NormalizedScene,
     PageCursor, SceneQueryFilter,
@@ -24,6 +25,7 @@ pub(super) struct OpenDocHandle {
     pub cached: Arc<CachedCadDoc>,
     pub snapshot: String,
     pub version: crate::cache_version::FileVersion,
+    lineage: std::sync::OnceLock<Result<Index, crate::CadError>>,
 }
 
 pub(super) fn parse_string_list(v: Option<&Value>) -> Vec<String> {
@@ -363,6 +365,7 @@ impl OpenDocHandle {
             default_include_hidden: include_hidden,
             cached,
             version,
+            lineage: Default::default(),
         })
     }
 
@@ -456,6 +459,8 @@ impl OpenDocHandle {
                 }
             }
             "rawEntities" => self.method_raw_entities(opts, include_hidden),
+            "lineage" => self.lineage()?
+                .lookup(&self.cached.doc, opts).map_err(String::from),
             "texts" => self.method_texts(opts, include_hidden),
             "dimensions" => {
                 let sc = self.scene(include_hidden)?;
@@ -560,7 +565,7 @@ impl OpenDocHandle {
                 })
             }
             _ => Err(format!(
-                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, saveAs, note (call cad.dts() for signatures)"
+                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, lineage, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, saveAs, note (call cad.dts() for signatures)"
             )),
         }
     }
@@ -685,12 +690,22 @@ impl OpenDocHandle {
         }))
     }
 
+    fn lineage(&self) -> Result<&Index, crate::CadError> {
+        self.lineage.get_or_init(|| Index::for_read(&self.cached.doc, self.version))
+            .as_ref().map_err(Clone::clone)
+    }
+
     fn method_raw_entities(
         &self,
         opts: Option<&serde_json::Map<String, Value>>,
         include_hidden: bool,
     ) -> Result<Value, String> {
         let layer_states = self.cached.layer_states();
+        let lineage = match opts.and_then(|o| o.get("lineage")) {
+            None | Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => Some(self.lineage()?),
+            _ => return Err("InvalidArgs: lineage must be boolean".into()),
+        };
         let decode_ctx =
             crate::decode_ctx::DocDecodeCtx::from_doc(&self.cached.doc, Some(self.path.as_path()));
         let layers: HashSet<String> = parse_string_list(
@@ -767,6 +782,9 @@ impl OpenDocHandle {
 
             let mut map = serde_json::Map::new();
             map.insert("handle".into(), json!(format!("{:X}", c.handle.value())));
+            if let Some(index) = &lineage {
+                map.insert("lineage".into(), index.summary(c));
+            }
             map.insert("type".into(), json!(etype));
             map.insert("layer".into(), json!(canon_layer));
             map.insert("layer_hidden".into(), json!(layer_hidden));

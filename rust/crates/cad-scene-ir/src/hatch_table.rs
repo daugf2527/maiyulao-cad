@@ -682,7 +682,8 @@ pub fn generate_hatch_pattern_segments(
 // 3. Variable-width LwPolyline stroke/offset engine powered by `i_overlay 9.3`
 // ============================================================================
 
-const VERTEX_WIDTH_MITER_ANGLE: f64 = 0.2;
+/// Minimum interior angle in radians shared by CAD outlines and PDF strokes.
+pub const VERTEX_WIDTH_MITER_ANGLE: f64 = 0.2;
 
 /// Conservative radial bound for the filled vertex-width stroke, including
 /// the longest join allowed by the same miter setting as the stroke builder.

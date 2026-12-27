@@ -2,6 +2,7 @@
 use super::{
     batch::{handle, hex, Batch},
     entities::{point, positive},
+    lineage::Op,
     path::{Path, EPS},
     properties::{self, Weight},
     schema::Point,
@@ -342,7 +343,9 @@ pub(super) fn apply(
             } else {
                 (a.min(b), a.max(b))
             };
-            cut::split(doc, batch, h, &path, interval, &mut result)?
+            let parts = cut::split(doc, batch, h, &path, interval, &mut result)?;
+            batch.record_split(Op::Break, h, &parts);
+            parts
         }
         Command::Fillet {
             handles,
@@ -359,6 +362,8 @@ pub(super) fn apply(
             result["source_handles"] = json!(ids.map(hex));
             let connector = construction::corner(doc, batch, ids, picks, radius, bevel)?;
             if let Some(h) = connector {
+                let op = if bevel.is_some() { Op::Chamfer } else { Op::Fillet };
+                batch.record_lineage(op, &ids, &[h]);
                 existing = 0;
                 result["new_handle_hex"] = json!(hex(h));
                 vec![h]
@@ -373,10 +378,12 @@ pub(super) fn apply(
             side,
         } => {
             existing = 0;
-            let source = target(doc, handle(&handle_hex)?)?;
+            let parent = handle(&handle_hex)?;
+            let source = target(doc, parent)?;
             let shifted = cut::offset(source, positive(distance, "distance")?, &side)?;
             batch.reserve(1, Path::new(&shifted)?.spans.len())?;
             let h = insert(doc, shifted)?;
+            batch.record_lineage(Op::Offset, &[parent], &[h]);
             result["new_handle_hex"] = json!(hex(h));
             vec![h]
         }
@@ -393,7 +400,9 @@ pub(super) fn apply(
             if preserve && interval.0 > 0. && interval.1 < 1. {
                 return Err("preserve cannot remove an interior interval".into());
             }
-            cut::split(doc, batch, h, &path, interval, &mut result)?
+            let parts = cut::split(doc, batch, h, &path, interval, &mut result)?;
+            batch.record_split(Op::Trim, h, &parts);
+            parts
         }
         Command::Extend {
             handle_hex,
@@ -421,6 +430,7 @@ pub(super) fn apply(
             }
             if let Some(join::JoinResult::Line) = kind {
                 join::into_line(doc, batch, &ids, tolerance).map_err(join::reason)?;
+                batch.record_lineage(Op::Join, &ids, &[ids[0]]);
                 result["handle_hex"] = json!(hex(ids[0]));
                 result["removed_handles"] = json!(ids[1..].iter().copied().map(hex).collect::<Vec<_>>());
                 return Ok(Applied { receipt: result, handles: vec![ids[0]], existing: 1, appearance_only });
@@ -531,6 +541,7 @@ pub(super) fn apply(
                 batch.deleted.insert(id);
                 batch.modified.insert(id);
             }
+            batch.record_lineage(Op::Join, &ids, &[h]);
             result["removed_handles"] = json!(ids.into_iter().map(hex).collect::<Vec<_>>());
             result["new_handle_hex"] = json!(hex(h));
             vec![h]

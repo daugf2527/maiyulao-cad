@@ -261,10 +261,11 @@ class McpClient:
     server's stdout lines so that every reply wait is bounded by CHILD_TIMEOUT_S; the server's
     stderr goes to stderr_path and error() quotes its tail."""
 
-    def __init__(self, binary: str, env: dict, stderr_path: Path):
+    def __init__(self, binary: str, env: dict, stderr_path: Path, workspace: Path):
         self.stderr_path = stderr_path
         self.stderr = open(stderr_path, "wb")
-        self.proc = subprocess.Popen([binary, "mcp"], env=env, stdin=subprocess.PIPE,
+        self.proc = subprocess.Popen([binary, "mcp", "--workspace", str(workspace)],
+                                     env=env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=self.stderr)
         self.lines = queue.Queue()
         self.reader = threading.Thread(target=self._pump, daemon=True)
@@ -326,7 +327,7 @@ class McpClient:
 
 def _run_mcp(binary, host, verb, total, verify_content, workdir):
     trace = workdir / "trace-mcp.jsonl"
-    client = McpClient(binary, _child_env(trace, verify_content), workdir / "mcp-stderr.log")
+    client = McpClient(binary, _child_env(trace, verify_content), workdir / "mcp-stderr.log", host.parent)
     walls = []
     try:
         init = client.request("initialize", {
@@ -337,14 +338,15 @@ def _run_mcp(binary, host, verb, total, verify_content, workdir):
         if "result" not in init:
             raise client.error(f"initialize failed: {init.get('error')}")
         client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        arguments = {"file": str(host), **({"limit": 1} if verb == "query" else {})}
+        opts = {"limit": 1} if verb == "query" else {}
+        code = f"return cad.{verb}({json.dumps(host.name)}, {json.dumps(opts)});"
         for _ in range(total):
             start = time.perf_counter()
-            response = client.request("tools/call", {"name": f"cad_{verb}", "arguments": arguments})
+            response = client.request("tools/call", {"name": "cad_eval", "arguments": {"code": code}})
             walls.append((time.perf_counter() - start) * 1000.0)
             result = response.get("result")
             if not isinstance(result, dict) or result.get("isError") is not False:
-                raise client.error(f"cad_{verb} failed: {response.get('error') or result}")
+                raise client.error(f"cad_eval({verb}) failed: {response.get('error') or result}")
     finally:
         client.close()
     records = _summary_records(trace.read_text(encoding="utf-8")) if trace.is_file() else []

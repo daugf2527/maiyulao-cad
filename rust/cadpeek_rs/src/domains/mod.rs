@@ -34,6 +34,8 @@ pub mod tarch_legacy_tail;
 pub mod tarch_legacy_text;
 pub mod tarch_space;
 pub mod tarch_tch;
+#[cfg(test)]
+mod tarch_test;
 pub(crate) mod text_lex;
 pub mod titleblock;
 

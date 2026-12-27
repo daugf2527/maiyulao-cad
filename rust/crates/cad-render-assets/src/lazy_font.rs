@@ -204,6 +204,46 @@ impl LazyFont {
         &self.yoked.get().0
     }
 
+    /// Font cap-height divided by `unitsPerEm`, from `OS/2.sCapHeight` or flat-top uppercase
+    /// glyphs (`H`, `E`, `F`, `I`, `L`, `T`) with zero vertical overshoot.
+    pub fn cap_height_ratio(&self) -> Option<f64> {
+        Self::face_cap_height_ratio(self.face())
+    }
+
+    /// Parse raw OpenType/TrueType font bytes and compute cap-height / `unitsPerEm`.
+    pub fn cap_height_ratio_from_bytes(data: &[u8]) -> Option<f64> {
+        let face = Face::parse(data, 0).ok()?;
+        Self::face_cap_height_ratio(&face)
+    }
+
+    fn face_cap_height_ratio(face: &Face<'_>) -> Option<f64> {
+        let upem = f64::from(face.units_per_em());
+        if !upem.is_finite() || upem <= 0.0 {
+            return None;
+        }
+        if let Some(r) = face
+            .capital_height()
+            .filter(|&h| h > 0)
+            .map(|h| f64::from(h) / upem)
+            .filter(|r| (0.45..=0.95).contains(r))
+        {
+            return Some(r);
+        }
+        for ch in ['H', 'E', 'F', 'I', 'L', 'T'] {
+            let Some(gid) = face.glyph_index(ch).filter(|g| g.0 != 0) else {
+                continue;
+            };
+            let Some(bb) = face.glyph_bounding_box(gid) else {
+                continue;
+            };
+            let r = f64::from(bb.y_max) / upem;
+            if r.is_finite() && (0.45..=0.95).contains(&r) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
     /// Look up the glyph index for `ch` (`0` means missing / `.notdef`).
     #[inline]
     pub fn lookup_glyph_index(&self, ch: char) -> u16 {

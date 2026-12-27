@@ -37,7 +37,7 @@ afterEach(async () => {
 })
 const send = (id: string, chat: string, question: string, more: Json = {}) => {
   used.add(chat)
-  return request(`/docs/${id}/ask`, { method: 'POST', body: JSON.stringify({ chat, question, layout: 'Model', selected: [], ...more }) })
+  return request(`/docs/${id}/ask`, { method: 'POST', body: JSON.stringify({ chat, question, layout: 'Model', selected: [], service: 'Anthropic', ...more }) })
 }
 const eventsOf = (text: string) => text.trim().split('\n').map((line) => JSON.parse(line) as ChatEvent)
 const ask = async (...args: Parameters<typeof send>) => eventsOf(await (await send(...args)).text())
@@ -490,7 +490,7 @@ test('a request that makes no sense never starts anything', async () => {
   const [doc, before] = [await openPlan(), starts().length]
   assert.equal((await request('/chats/anything', { method: 'DELETE' })).status, 422)
   const codeOf = async (more: Json) => ((await (await send(doc, randomUUID(), 'Hello', more)).json()) as { code: string }).code
-  for (const more of [{ chat: '../x' }, { chat: 5 }, { question: ' ' }, { question: null }, { selected: 'A' }, { model: '--tools' }, { model: 'a b' }, { effort: 5 }]) assert.equal(await codeOf(more), 'BAD_REQUEST', JSON.stringify(more))
+  for (const more of [{ service: undefined }, { service: '' }, { chat: '../x' }, { chat: 5 }, { question: ' ' }, { question: null }, { selected: 'A' }, { model: '--tools' }, { model: 'a b' }, { effort: 5 }]) assert.equal(await codeOf(more), 'BAD_REQUEST', JSON.stringify(more))
   assert.equal(await codeOf({ layout: '' }), 'BAD_NAME')
   assert.equal(await codeOf({ question: 'x'.repeat(8001) }), 'REQUEST_TOO_BIG')
   assert.equal((await request(`/docs/${doc}/ask`, { method: 'POST', headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status, 403)
@@ -622,4 +622,13 @@ test('a status that hangs is asked once, and ends with the helper', async () => 
   await Promise.all(both)
   assert.ok(!isRunning(asked().at(-1)!.pid))
   delete process.env.STAND_IN_STATUS
+})
+
+test('a changed AI service gets no question before the person agrees to it', async () => {
+  const doc = await openPlan()
+  await aiStatus()
+  const before = starts().length
+  const events = await ask(doc, randomUUID(), 'How many?', { service: 'other.example.com' })
+  assert.equal(problemOf(events)?.code, 'AI_OTHER_SERVICE')
+  assert.equal(starts().length, before)
 })

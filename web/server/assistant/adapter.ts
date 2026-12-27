@@ -19,6 +19,8 @@ export type Session = { id: string }
 
 export type Turn = {
   question: string
+  /** Without a named service only Anthropic is allowed. */
+  service?: string
   instructions: string
   model?: string
   effort?: string

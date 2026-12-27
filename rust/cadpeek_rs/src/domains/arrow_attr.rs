@@ -243,7 +243,7 @@ fn text_approx_width(txt: &str, h: f64) -> f64 {
     crate::estimate_cad_text_width(txt, h, 1.0).max(h.abs())
 }
 
-fn scale_context_from_scene(scene: &NormalizedScene) -> cad_kernel::ScaleContext {
+pub(super) fn scale_context_from_scene(scene: &NormalizedScene) -> cad_kernel::ScaleContext {
     let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(scene.entities.len().min(4096));
     let mut text_hs: Vec<f64> = Vec::with_capacity(256);
     for ent in &scene.entities {
@@ -1368,37 +1368,6 @@ mod tests {
         );
     }
 
-    fn attach_xclip(doc: &mut CadDocument, ins_handle: acadrust::Handle, pts: Vec<Vector2>) {
-        use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
-
-        let sf_h = doc.allocate_handle();
-        let mut sf = SpatialFilter::new();
-        sf.handle = sf_h;
-        sf.boundary_points = pts;
-        sf.display_enabled = true;
-
-        let filter_h = doc.allocate_handle();
-        let mut filter_dic = Dictionary::new();
-        filter_dic.handle = filter_h;
-        filter_dic.add_entry("SPATIAL", sf_h);
-
-        let root_h = doc.allocate_handle();
-        let mut root_dic = Dictionary::new();
-        root_dic.handle = root_h;
-        root_dic.owner = ins_handle;
-        root_dic.add_entry("ACAD_FILTER", filter_h);
-
-        sf.owner = filter_h;
-        filter_dic.owner = root_h;
-
-        doc.objects
-            .insert(sf_h, ObjectType::SpatialFilter(Box::new(sf)));
-        doc.objects
-            .insert(filter_h, ObjectType::Dictionary(filter_dic));
-        doc.objects
-            .insert(root_h, ObjectType::Dictionary(root_dic));
-    }
-
     #[test]
     fn test_minsert_400_cells_zero_truncation_via_normalized_scene() {
         let mut doc = CadDocument::new();
@@ -1473,10 +1442,11 @@ mod tests {
         let ins = acadrust::entities::Insert::new("CLIP_BLK", Vector3::new(0.0, 0.0, 0.0));
         let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
         let ins_hex = format!("{:X}", ins_h.value());
-        attach_xclip(
+        crate::scene_ir::add_xclip_to_insert(
             &mut doc,
             ins_h,
             vec![Vector2::new(0.0, 0.0), Vector2::new(30.0, 30.0)],
+            false,
         );
 
         // Leader pointing at clipped-out circle rim (103, 10) must NOT bind to CLIP_BLK.

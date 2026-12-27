@@ -7,7 +7,7 @@ use crate::command_dispatch::{
     execute_pdf_render, execute_raster_render, execute_svg_render, PdfRenderOutput,
     PdfRenderRequest, RasterRenderOutput, RasterRenderRequest, SvgRenderRequest,
 };
-use crate::scene_ir::source::{run as run_source, Action};
+use crate::scene_ir::source::{from_options, Action};
 use serde_json::{Map, Value};
 use std::path::Path;
 
@@ -66,21 +66,13 @@ pub(super) fn call_render_in_process(
     let grid = flag("grid");
     let max_px = get("max_px").and_then(Value::as_u64).map(|n| n as u32);
 
-    if let Some(source) = get("source") {
-        if grid || bbox.is_some() || norm.is_some() || layers.is_some() {
-            return Err(
-                "InvalidArgs: source draws one item alone; omit bbox, norm, layer and grid".to_owned()
-            );
-        }
-        let source = source
-            .as_str()
-            .ok_or("InvalidArgs: source must be the source_ref of an item")?;
+    if let Some(args) = opts.filter(|_| get("source").is_some()) {
         let action = Action::Render {
             out: out_path,
             max_px: max_px.unwrap_or(1200),
             render: crate::render::render_source_entity_highlight,
         };
-        return run_source(path, layout, auto_rotate, source, action);
+        return from_options(path, args, action).map_err(String::from);
     }
 
     let ext = Path::new(out_path)

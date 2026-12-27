@@ -4,7 +4,7 @@ import json
 
 import ezdxf
 import pytest
-from test_edit_drawing import ROOT, mcp, run
+from test_edit_drawing import ROOT, run
 
 import cadpeek
 
@@ -83,11 +83,15 @@ def test_independent_door_numbers(tmp_path, ext):
     assert ids == [e["handle_hex"] for e in r["entities"]]
     before = src.read_bytes()
     op = {"op": "set", "handle_hex": ids[4], "attributes": {"number": "D-15"}}
-    edited = mcp(
-        "cad_annotate",
-        file=str(src),
-        out=str(out),
-        edit={"snapshot_version": r["snapshot_version"], "operations": [op]},
+    edited = run(
+        "annotate",
+        src,
+        "--edit",
+        "-",
+        "-o",
+        out,
+        "--json",
+        stdin=json.dumps({"snapshot_version": r["snapshot_version"], "operations": [op]}),
     )
     assert src.read_bytes() == before
     assert edited["readback_verified"] and not edited["entities"]
@@ -215,11 +219,15 @@ def test_corner_break_mirror_chain(tmp_path, ext):
         },
         {"op": "set", "ref": "grid.1", "color": 5},
     ]
-    result = mcp(
-        "cad_annotate",
-        file=str(src),
-        out=str(out),
-        edit={"snapshot_version": r["snapshot_version"], "operations": ops},
+    result = run(
+        "annotate",
+        src,
+        "--edit",
+        "-",
+        "-o",
+        out,
+        "--json",
+        stdin=json.dumps({"snapshot_version": r["snapshot_version"], "operations": ops}),
     )
     assert len(result["entities"]) == 5
     assert result["changes"][1]["removed_length"] == pytest.approx(2)
