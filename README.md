@@ -45,7 +45,7 @@ Both run locally, driven by a Chinese model (DeepSeek).
 
 - **TianZheng drawing will not open** — it shows proxy objects and the walls, doors, windows and columns are missing. Read it without TianZheng: the 5 main component types (walls, doors, windows, columns, dimensions) decode and can be counted and measured. Honestly, complex TianZheng objects are not all covered; anything it cannot decode is reported, not faked.
 - **Batch DWG to PDF** — hundreds of DWG files to convert one by one? Batch-convert them to searchable vector PDFs, split by sheet frame, with drawing numbers and titles listed.
-- **How to draw a weld map** — marking every weld on a pressure-piping weld map by hand? Hand the isometric or piping drawing to your AI and let AI CAD drawing generate the weld map, weld numbers and counts included.
+- **How to draw a weld map** — marking every weld on a pressure-piping weld map by hand? Give your AI the isometric or piping drawing and your weld list: AI CAD drawing puts the symbols, leaders and weld numbers where you say, and saves a real DWG/DXF. Honestly, there is no weld recognition: it does not find, number or count the welds by itself. Weld marks that are already blocks can be counted like any other block.
 - **DeepSeek drawing CAD** — can DeepSeek draw CAD? Yes. DeepSeek CAD drawing and AI CAD drawing in one sentence: a floor plan from one sentence, as a real DWG/DXF you can open, not an image. Text to CAD, fully local, drawings never upload.
 - **View DWG on a Mac** — no DWG viewer on your Mac without a virtual machine? It runs on Mac, Windows, Linux and Android: read, measure and check DWG with no AutoCAD, quantity takeoff, AI drawing review and fake dimension audit included.
 
