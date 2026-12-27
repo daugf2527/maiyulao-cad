@@ -443,7 +443,8 @@ impl SpatialSource {
                 location: xyz(a.location),
                 normal: xyz(a.normal),
                 thickness: a.thickness,
-                x_axis_angle: a.x_axis_angle,
+                // acadrust stores DXF 50 in radians; inventory contract exposes DXF degrees.
+                x_axis_angle: a.x_axis_angle.to_degrees(),
             },
             EntityType::Circle(a) => Geometry::Circular {
                 center: xyz(a.center),

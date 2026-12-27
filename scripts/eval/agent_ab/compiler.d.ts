@@ -513,6 +513,7 @@ declare namespace cad {
    * pages[page - 1].model_mm_per_paper_mm as scale when present. This restores lengths in mm,
    * subject to PDF precision. It cannot recover the original origin, shared block definitions or constraints.
    * useSourceIdentity trusts V1 marks from a known layered export in both modes.
+   * mode defaults to "visual" (CLI `render in.pdf -o out.dwg` defaults to mode "recover" with useSourceIdentity: true).
    * In recover mode the placement table groups visible Model members into nested INSERTs.
    * recover_report.source_inserts_recovered and source_inserts_skipped count top-level instances.
    * source_blocks_recovered includes nested definitions. Old exports use geometric recovery.

@@ -113,7 +113,7 @@ fn sha256_and_size_bounded(path: &Path, max_bytes: u64) -> Result<(String, u64),
         }
         hasher.update(&buf[..n]);
     }
-    Ok((format!("{:x}", hasher.finalize()), total))
+    Ok((hex_lower(&hasher.finalize()), total))
 }
 
 fn atomic_copy_file(src: &Path, dst: &Path, max_bytes: u64) -> Result<(String, u64), CadError> {
@@ -157,7 +157,16 @@ fn atomic_copy_file(src: &Path, dst: &Path, max_bytes: u64) -> Result<(String, u
         .map_err(|e| CadError::runtime(format!("Failed flushing staged copy: {e}")))?;
     crate::cache_version::persist_temp_path_with_umask(tmp.into_temp_path(), dst)
         .map_err(|e| CadError::runtime(format!("Failed persisting '{}': {}", dst.display(), e.error)))?;
-    Ok((format!("{:x}", hasher.finalize()), total))
+    Ok((hex_lower(&hasher.finalize()), total))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 fn manifest_path(journal_dir: &Path) -> PathBuf {

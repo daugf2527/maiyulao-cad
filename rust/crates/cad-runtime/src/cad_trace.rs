@@ -52,6 +52,7 @@ static GLOBAL_NODE_EMITS: OnceLock<Mutex<GlobalNodeWindow>> = OnceLock::new();
 
 const MAX_HOT_NODE_EMITS: u64 = 4;
 const MAX_DECISION_NODE_EMITS: u64 = 256;
+const MAX_TRACE_ENTITY_PER_STAGE: u64 = 256;
 const GLOBAL_WINDOW_SECS: u64 = 1;
 const MAX_TRACE_STR_CHARS: usize = 200;
 const TRACE_STR_HEAD_CHARS: usize = 140;
@@ -82,6 +83,8 @@ fn is_exempt_node(node: &str) -> bool {
         node,
         "identity.summary"
             | "flow.trajectory"
+            | "draw.summary"
+            | "render.summary"
             | "measure.disk"
             | "trace.begin"
             | "trace.step"
@@ -311,10 +314,18 @@ fn request_flow() -> Option<Arc<Mutex<FlowTracker>>> {
     identity_stats_scope().and_then(|stats| flow_for_stats(&stats))
 }
 
+fn allow_or_suppress_entity(stage: &str) -> bool {
+    let Some(flow_mtx) = request_flow() else {
+        return false;
+    };
+    let mut flow = flow_mtx.lock().unwrap_or_else(|e| e.into_inner());
+    flow.allow_or_suppress_entity(stage)
+}
+
 /// Add a structural entity event. Callers supply only IDs, controlled stage/type names,
 /// flags and counts. Never pass document text, file names or script input.
 pub fn emit_entity(stage: &str, source: &str, detail: Value) {
-    if is_enabled() && is_recording_flow() {
+    if is_enabled() && is_recording_flow() && allow_or_suppress_entity(stage) {
         emit(
             "trace.entity",
             serde_json::json!({
@@ -453,6 +464,8 @@ struct FlowTracker {
     steps_omitted: u64,
     emits_by_node: BTreeMap<String, u64>,
     suppressed_by_node: BTreeMap<String, u64>,
+    entity_emits_by_stage: BTreeMap<String, u64>,
+    suppressed_entities_by_stage: BTreeMap<String, u64>,
     ok: bool,
     outcome_note: Option<String>,
 }
@@ -479,6 +492,8 @@ impl Default for FlowTracker {
             steps_omitted: 0,
             emits_by_node: BTreeMap::new(),
             suppressed_by_node: BTreeMap::new(),
+            entity_emits_by_stage: BTreeMap::new(),
+            suppressed_entities_by_stage: BTreeMap::new(),
             ok: true,
             outcome_note: None,
         }
@@ -492,6 +507,8 @@ struct FlowSnapshot {
     steps_omitted: u64,
     suppressed_events: u64,
     suppressed_by_node: BTreeMap<String, u64>,
+    suppressed_entities: u64,
+    suppressed_entities_by_stage: BTreeMap<String, u64>,
     steps: Vec<String>,
 }
 
@@ -504,6 +521,21 @@ impl FlowTracker {
             true
         } else {
             let sup = self.suppressed_by_node.entry(node.to_owned()).or_insert(0);
+            *sup = sup.saturating_add(1);
+            false
+        }
+    }
+
+    fn allow_or_suppress_entity(&mut self, stage: &str) -> bool {
+        let count = self.entity_emits_by_stage.entry(stage.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count <= MAX_TRACE_ENTITY_PER_STAGE {
+            true
+        } else {
+            let sup = self
+                .suppressed_entities_by_stage
+                .entry(stage.to_owned())
+                .or_insert(0);
             *sup = sup.saturating_add(1);
             false
         }
@@ -564,14 +596,21 @@ impl FlowTracker {
         for s in &self.tail {
             steps.push(s.format_line());
         }
-        let suppressed_events: u64 = self.suppressed_by_node.values().copied().sum();
+        let suppressed_entities: u64 = self.suppressed_entities_by_stage.values().copied().sum();
+        let mut suppressed_by_node = self.suppressed_by_node.clone();
+        for (stage, count) in &self.suppressed_entities_by_stage {
+            suppressed_by_node.insert(format!("trace.entity:{stage}"), *count);
+        }
+        let suppressed_events: u64 = suppressed_by_node.values().copied().sum();
         FlowSnapshot {
             ok: self.ok,
             outcome_note: self.outcome_note.clone(),
             steps_total: self.steps_total,
             steps_omitted: self.steps_omitted,
             suppressed_events,
-            suppressed_by_node: self.suppressed_by_node.clone(),
+            suppressed_by_node,
+            suppressed_entities,
+            suppressed_entities_by_stage: self.suppressed_entities_by_stage.clone(),
             steps,
         }
     }
@@ -735,12 +774,24 @@ impl Drop for IdentityTrace {
         }
         traj.insert("steps".into(), serde_json::json!(snap.steps));
         emit("flow.trajectory", Value::Object(traj));
-        emit(
-            "trace.end",
-            serde_json::json!({
-                "ok": snap.ok && !std::thread::panicking(), "total_us": total_us, "error_code": code
-            }),
+        let mut end_data = Map::new();
+        end_data.insert(
+            "ok".into(),
+            Value::Bool(snap.ok && !std::thread::panicking()),
         );
+        end_data.insert("total_us".into(), serde_json::json!(total_us));
+        end_data.insert("error_code".into(), serde_json::json!(code));
+        if snap.suppressed_entities > 0 {
+            end_data.insert(
+                "trace_entity_suppressed".into(),
+                serde_json::json!(snap.suppressed_entities),
+            );
+            end_data.insert(
+                "trace_entity_suppressed_by_stage".into(),
+                serde_json::json!(snap.suppressed_entities_by_stage),
+            );
+        }
+        emit("trace.end", Value::Object(end_data));
         if let Some(map) = FLOW_BY_STATS.get() {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(&self.stats_key);
@@ -780,7 +831,14 @@ mod tests {
 
     #[test]
     fn replay_nodes_bypass_compression_and_request_sampling() {
-        for node in ["trace.begin", "trace.step", "trace.entity", "trace.end"] {
+        for node in [
+            "trace.begin",
+            "trace.step",
+            "trace.entity",
+            "trace.end",
+            "draw.summary",
+            "render.summary",
+        ] {
             assert!(is_exempt_node(node));
         }
         assert!(!is_exempt_node("render.visit"));
@@ -788,6 +846,36 @@ mod tests {
             FlowTracker::default().trace_id,
             FlowTracker::default().trace_id
         );
+    }
+
+    #[test]
+    fn trace_entity_is_bounded_per_stage_and_counts_suppressed() {
+        let mut tracker = FlowTracker::default();
+        let mut saved_allowed = 0u64;
+        for _ in 0..(MAX_TRACE_ENTITY_PER_STAGE + 40) {
+            if tracker.allow_or_suppress_entity("draw.saved") {
+                saved_allowed += 1;
+            }
+        }
+        let mut pdf_allowed = 0u64;
+        for _ in 0..5 {
+            if tracker.allow_or_suppress_entity("pdf.import") {
+                pdf_allowed += 1;
+            }
+        }
+        assert_eq!(saved_allowed, MAX_TRACE_ENTITY_PER_STAGE);
+        assert_eq!(pdf_allowed, 5);
+        let snap = tracker.snapshot();
+        assert_eq!(snap.suppressed_entities, 40);
+        assert_eq!(
+            snap.suppressed_entities_by_stage.get("draw.saved"),
+            Some(&40)
+        );
+        assert_eq!(
+            snap.suppressed_by_node.get("trace.entity:draw.saved"),
+            Some(&40)
+        );
+        assert_eq!(snap.suppressed_events, 40);
     }
 
     #[test]

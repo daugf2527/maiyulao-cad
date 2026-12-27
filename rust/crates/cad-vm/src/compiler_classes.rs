@@ -158,7 +158,7 @@ impl Compiler {
                 body: c
                     .body
                     .as_ref()
-                    .map(FunctionBody::Block)
+                    .map(|b| FunctionBody::Block { span: b.span, stmts: &b.stmts })
                     .unwrap_or(FunctionBody::Missing),
                 is_async: false,
                 lexical_this: false,
@@ -330,7 +330,7 @@ impl Compiler {
                         name: Some(format!("static-block:{index}")),
                         self_name: None,
                         params: vec![],
-                        body: FunctionBody::Block(&block.body),
+                        body: FunctionBody::Block { span: block.body.span, stmts: &block.body.stmts },
                         is_async: false,
                         lexical_this: false,
                         constructable: false,

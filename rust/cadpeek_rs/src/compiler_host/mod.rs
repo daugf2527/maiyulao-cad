@@ -2857,6 +2857,50 @@ return dec.code;
     }
 
     #[test]
+    fn decompiler_draws_mirrored_ellipse_arcs_on_the_same_side() {
+        use acadrust::types::Vector3;
+        let mut el = acadrust::entities::Ellipse::new();
+        el.center = Vector3::new(5.0, 1.0, 0.0);
+        el.major_axis = Vector3::new(10.0, 0.0, 0.0);
+        el.minor_axis_ratio = 0.5;
+        el.start_parameter = 0.0;
+        el.end_parameter = std::f64::consts::FRAC_PI_2;
+        el.normal = Vector3::new(0.0, 0.0, -1.0);
+        let emit = |el: &acadrust::entities::Ellipse| {
+            let mut list = Some(Vec::new());
+            let mut code = String::new();
+            let e = acadrust::EntityType::Ellipse(el.clone());
+            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", None, &mut list, &mut code);
+            (done, list.unwrap_or_default(), code)
+        };
+        let (done, list, code) = emit(&el);
+        assert_eq!(done, Ok(true), "{code}");
+        let rec = &list[0];
+        let (sp, ep) = (rec["start_parameter"].as_f64().unwrap(), rec["end_parameter"].as_f64().unwrap());
+        assert!((sp + std::f64::consts::FRAC_PI_2).abs() < 1e-12 && ep.abs() < 1e-12, "{rec}");
+        assert!(code.contains("endParamRad: 0 "), "{code}");
+        // The rewritten +Z ellipse must trace the same points as the mirrored one.
+        let mut flat = el.clone();
+        flat.normal = Vector3::new(0.0, 0.0, 1.0);
+        (flat.start_parameter, flat.end_parameter) = (sp, ep);
+        let m = cad_kernel::transform::Mat4::IDENTITY;
+        let (a, b) = (m.project_ellipse(&el).expect("mirrored"), m.project_ellipse(&flat).expect("flat"));
+        let at = |p: &cad_kernel::transform::ProjectedArc, k: f64| {
+            let t = p.start + p.sweep * k;
+            (p.center.0 + p.u.0 * t.cos() + p.v.0 * t.sin(), p.center.1 + p.u.1 * t.cos() + p.v.1 * t.sin())
+        };
+        for k in [0.0, 0.5, 1.0] {
+            let (pa, pb) = (at(&a, k), at(&b, 1.0 - k));
+            assert!((pa.0 - pb.0).abs() < 1e-9 && (pa.1 - pb.1).abs() < 1e-9, "k={k}: {pa:?} vs {pb:?}");
+        }
+        let mut tilted = el.clone();
+        tilted.normal = Vector3::new(1.0, 0.0, 0.0);
+        let (done, list, code) = emit(&tilted);
+        assert_eq!(done, Err("Ellipse(tilted_ocs)"));
+        assert!(list.is_empty() && code.is_empty());
+    }
+
+    #[test]
     fn decompiler_preserves_entity_level_aci_colors_across_types_and_blocks() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_color_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

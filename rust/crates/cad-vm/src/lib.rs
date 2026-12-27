@@ -587,6 +587,15 @@ impl CadVm {
     }
 }
 
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 fn cached_bootstrap_program(
     bootstrap_js: &str,
     libs: &libraries::Libraries,
@@ -607,7 +616,7 @@ fn cached_bootstrap_program(
             hasher.update(v.as_bytes());
         }
     }
-    let key = format!("{:x}", hasher.finalize());
+    let key = hex_lower(&hasher.finalize());
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some(prog) = guard.get(&key) {

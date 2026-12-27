@@ -1777,6 +1777,7 @@ pub struct AreaSpaceBucket<'a> {
     pub closed_contours: Vec<ClosedContourInput<'a>>,
     pub open_segments: Vec<OpenSeg>,
     pub hatch_area_space: f64,
+    pub zero_area_hatches: usize,
 }
 
 pub struct AreaCollectScope<'a> {
@@ -2211,6 +2212,11 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
                         .entry(ent.space.clone())
                         .or_default()
                         .hatch_area_space += ent.area;
+                } else {
+                    by_space
+                        .entry(ent.space.clone())
+                        .or_default()
+                        .zero_area_hatches += 1;
                 }
             }
             "REGION" => region_area::collect_row(scene, idx, scope.norm_bbox, &mut by_space, &mut omitted),
@@ -2803,6 +2809,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     let mut total_net_area = 0.0_f64;
     let mut total_gross_area = 0.0_f64;
     let mut total_hatch_area = 0.0_f64;
+    let mut total_zero_area_hatches = 0usize;
     let mut overlay_shapes_count = 0usize;
     let mut stitched_open_cycles = 0usize;
     let mut gap_snapped_count = 0usize;
@@ -2834,6 +2841,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         if bucket.hatch_area_space.is_finite() && bucket.hatch_area_space > 0.0 {
             total_hatch_area += bucket.hatch_area_space * inv_scale2;
         }
+        total_zero_area_hatches = total_zero_area_hatches.saturating_add(bucket.zero_area_hatches);
 
         let whole = stitch_open_segments_for_space(
             scene,
@@ -3308,6 +3316,9 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         for (reason, count) in counts {
             degraded_reasons.push(format!("{reason}({count})"));
         }
+    }
+    if total_zero_area_hatches > 0 {
+        degraded_reasons.push(format!("hatch_area_zero_or_invalid({total_zero_area_hatches})"));
     }
     degraded_reasons.extend_from_slice(&scene.projection_errors);
     let degraded = !degraded_reasons.is_empty();

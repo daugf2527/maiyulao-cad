@@ -18,8 +18,13 @@ fn repo_root() -> PathBuf {
 }
 
 fn sha256_file(path: &Path) -> String {
+    use std::fmt::Write as _;
     let bytes = fs::read(path).expect("read file for sha256");
-    format!("{:x}", Sha256::digest(&bytes))
+    let mut out = String::with_capacity(64);
+    for b in Sha256::digest(&bytes) {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 fn eval_js(workspace: &Path, code: &str) -> Value {

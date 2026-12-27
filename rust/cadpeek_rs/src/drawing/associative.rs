@@ -490,13 +490,14 @@ fn implicit_transform(
     Ok((next, update))
 }
 
-fn affected(
+pub(super) fn affected_handles(
     original: &CadDocument,
-    batch: &Batch,
+    deleted: &HashSet<Handle>,
+    modified: &HashSet<Handle>,
     index: &AssociativeHatchIndex,
 ) -> BTreeSet<Handle> {
     let mut affected_hatches = BTreeSet::new();
-    for &h in batch.modified.iter().chain(&batch.deleted) {
+    for &h in modified.iter().chain(deleted) {
         if let Some(EntityType::Hatch(hatch)) = original.get_entity(h) {
             if hatch.is_associative || hatch.paths.iter().any(|p| !p.boundary_handles.is_empty()) {
                 affected_hatches.insert(h);
@@ -514,6 +515,14 @@ fn affected(
         }
     }
     affected_hatches
+}
+
+fn affected(
+    original: &CadDocument,
+    batch: &Batch,
+    index: &AssociativeHatchIndex,
+) -> BTreeSet<Handle> {
+    affected_handles(original, &batch.deleted, &batch.modified, index)
 }
 
 fn propagate_hatches(
@@ -738,7 +747,7 @@ const fn default_true_flag() -> bool {
     true
 }
 
-fn boundary_path_from_entity(
+pub(super) fn boundary_path_from_entity(
     ent: &EntityType,
     is_external: bool,
 ) -> Result<acadrust::entities::hatch::BoundaryPath, String> {
