@@ -201,6 +201,25 @@ impl<'a> DocViewContext<'a> {
     }
 }
 
+/// Class banners such as "AecDbWall (AecArchBase70)" removed from the texts of proxies.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ProxyBanners {
+    pub total: usize,
+    /// The banners of objects that no decoder reads: their real geometry is missing.
+    pub undecoded: usize,
+}
+
+impl ProxyBanners {
+    pub(crate) fn record(&mut self, decoded: bool) {
+        self.total += 1;
+        self.undecoded += usize::from(!decoded);
+    }
+    pub(crate) fn add(&mut self, other: Self) {
+        self.total += other.total;
+        self.undecoded += other.undecoded;
+    }
+}
+
 /// Mutable accumulator collected during the active layout entity pass.
 pub(crate) struct ExtractionAccum {
     pub visible_entities: usize,
@@ -208,7 +227,7 @@ pub(crate) struct ExtractionAccum {
     pub unknown_decoded_count: usize,
     pub proxy_fallback_extracted_count: usize,
     pub unextracted_proxy_count: usize,
-    pub proxy_banners_filtered: usize,
+    pub proxy_banners_filtered: ProxyBanners,
     pub unexploded_acis_count: usize,
     pub entity_types: BTreeMap<String, usize>,
     pub layers_counts: BTreeMap<String, usize>,
@@ -238,7 +257,7 @@ impl ExtractionAccum {
             unknown_decoded_count: 0,
             proxy_fallback_extracted_count: 0,
             unextracted_proxy_count: 0,
-            proxy_banners_filtered: 0,
+            proxy_banners_filtered: ProxyBanners::default(),
             unexploded_acis_count: 0,
             entity_types: BTreeMap::new(),
             layers_counts: BTreeMap::new(),

@@ -1,0 +1,136 @@
+#![cfg(feature = "cli")]
+//! Signals of `inspect` that a reader uses to judge whether a drawing was read in full.
+mod support;
+
+use serde_json::{json, Value};
+use std::path::Path;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
+
+fn run(args: &[&str]) -> Value {
+    let out = hermetic_cmd()
+        .args(args)
+        .output()
+        .expect("spawn maiyulao-cad");
+    assert!(
+        out.status.success(),
+        "{args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("JSON stdout")
+}
+
+fn inspect(path: &Path) -> Value {
+    run(&["inspect", path_str(path), "--json"])["inspect"].take()
+}
+
+/// An AcGi stream with a rectangle (record 6) and one Unicode text (record 36).
+fn proxy_graphics(text: &str) -> Vec<u8> {
+    let corners = [
+        [0.0, 0.0],
+        [240.0, 0.0],
+        [240.0, 5000.0],
+        [0.0, 5000.0],
+        [0.0, 0.0],
+    ];
+    let mut outline = (corners.len() as u32).to_le_bytes().to_vec();
+    for [x, y] in corners {
+        outline.extend([x, y, 0.0_f64].iter().flat_map(|v| v.to_le_bytes()));
+    }
+    let mut label: Vec<u8> = [120.0_f64, 2500.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    label.extend([0; 48]); // normal and direction
+    label.extend(100.0_f64.to_le_bytes()); // height
+    label.extend([0; 16]); // width factor and oblique angle
+    label.extend(text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    label.resize(label.len().next_multiple_of(4), 0);
+
+    let mut records = Vec::new();
+    for (kind, data) in [(6_u32, outline), (36, label)] {
+        records.extend((8 + data.len() as u32).to_le_bytes());
+        records.extend(kind.to_le_bytes());
+        records.extend(data);
+    }
+    let mut stream = (8 + records.len() as u32).to_le_bytes().to_vec();
+    stream.extend(2_u32.to_le_bytes());
+    stream.extend(records);
+    stream
+}
+
+/// The group codes 92 and 310 of saved proxy graphics.
+fn graphics_codes(text: &str) -> String {
+    let graphics = proxy_graphics(text);
+    let hex: String = graphics.iter().map(|b| format!("{b:02X}")).collect();
+    let chunks: String = hex
+        .as_bytes()
+        .chunks(254)
+        .map(|c| format!("310\n{}\n", std::str::from_utf8(c).unwrap()))
+        .collect();
+    format!("92\n{}\n{chunks}", graphics.len())
+}
+
+fn write_wall_proxy(path: &Path, text: &str) {
+    let graphics = graphics_codes(text);
+    let dxf = format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n\
+         0\nSECTION\n2\nCLASSES\n0\nCLASS\n1\nAEC_WALL\n2\nAecDbWall\n3\nAecArchBase70\n\
+         90\n0\n91\n1\n280\n1\n281\n1\n0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n\
+         0\nACAD_PROXY_ENTITY\n5\n101\n100\nAcDbEntity\n8\n0\n100\nAcDbProxyEntity\n\
+         90\n498\n91\n500\n95\n25\n70\n0\n{graphics}93\n0\n94\n0\n\
+         0\nENDSEC\n0\nEOF\n"
+    );
+    std::fs::write(path, dxf).expect("write dxf");
+}
+
+/// The class banner means that the application drew a box in place of its object (#741).
+#[test]
+fn proxy_drawn_as_a_class_banner_needs_the_oda_fallback() {
+    let ws = hermetic_tempdir();
+    let stand_in = ws.path().join("stand_in.dxf");
+    write_wall_proxy(&stand_in, "AecDbWall (AecArchBase70)");
+    let out = inspect(&stand_in);
+    assert_eq!(
+        out["entity_types"],
+        json!({"ACAD_PROXY_ENTITY": 1}),
+        "{out}"
+    );
+    assert_eq!(out["needs_oda_fallback"], true, "{out}");
+    assert_eq!(
+        out["oda_fallback_reason"], "proxy_class_banners_filtered(1)",
+        "{out}"
+    );
+
+    // Saved graphics with their own annotation are complete, and stay without the flag.
+    let drawn = ws.path().join("drawn.dxf");
+    write_wall_proxy(&drawn, "Wall W1");
+    let out = inspect(&drawn);
+    assert_eq!(out["texts"][0]["text"], "Wall W1", "{out}");
+    assert_eq!(out["warning_counts"]["ACAD_PROXY_FALLBACK"], 1, "{out}");
+    assert_eq!(out["needs_oda_fallback"], false, "{out}");
+}
+
+/// A banner on an object that a decoder reads does not hide its geometry (#741).
+#[test]
+fn decoded_object_with_a_class_banner_needs_no_oda_fallback() {
+    let ws = hermetic_tempdir();
+    let path = ws.path().join("tch_wall.dxf");
+    let graphics = graphics_codes("TCH_WALL");
+    let dxf = format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n\
+         0\nSECTION\n2\nCLASSES\n0\nCLASS\n1\nTCH_WALL\n2\nTDbWall\n3\nTArch\n\
+         90\n0\n91\n1\n280\n1\n281\n1\n0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n\
+         0\nTCH_WALL\n5\n101\n100\nAcDbEntity\n8\nWALL\n{graphics}\
+         10\n0.0\n20\n0.0\n11\n1000.0\n21\n0.0\n40\n200.0\n\
+         0\nENDSEC\n0\nEOF\n"
+    );
+    std::fs::write(&path, dxf).expect("write dxf");
+    let out = inspect(&path);
+    assert_eq!(
+        out["warning_counts"]["proxy_class_banners_filtered"], 1,
+        "{out}"
+    );
+    assert_eq!(out["needs_oda_fallback"], false, "{out}");
+}

@@ -206,32 +206,51 @@ pub(crate) fn unresolved_custom_flags(
     (unresolved_tianzheng, unresolved_unknown)
 }
 
+/// Custom objects that this layout shows without their real geometry.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct UnresolvedCounts {
+    pub unrendered_ole: usize,
+    pub unknown_entities: usize,
+    pub unextracted_proxy: usize,
+    /// Proxies that show a class banner and a box, which an application writes when it cannot
+    /// draw its object.
+    pub proxy_banners: usize,
+}
+
+impl UnresolvedCounts {
+    fn new(unrendered_ole: usize, unknown_entities: usize, accum: &ExtractionAccum) -> Self {
+        Self {
+            unrendered_ole,
+            unknown_entities,
+            unextracted_proxy: accum.unextracted_proxy_count,
+            proxy_banners: accum.proxy_banners_filtered.undecoded,
+        }
+    }
+}
+
 /// Pure priority decision for ODA fallback recommendation.
 pub(crate) fn resolve_oda_fallback(
     solid_3d: &Solid3DDominance,
-    unrendered_ole: usize,
     tianzheng_suspected: bool,
-    unknown_entities: usize,
-    unextracted_proxy_count: usize,
+    counts: UnresolvedCounts,
 ) -> (bool, Option<String>) {
     if solid_3d.dominant {
-        (true, solid_3d.reason.clone())
-    } else if unrendered_ole > 0 {
-        (true, Some(format!("ole2frame_unrendered({unrendered_ole})")))
-    } else if tianzheng_suspected {
-        (true, Some("tianzheng_suspected".to_string()))
-    } else if unknown_entities > 0 {
-        (true, Some(format!("unknown_entities({unknown_entities})")))
-    } else if unextracted_proxy_count > 0 {
-        (
-            true,
-            Some(format!(
-                "unextracted_proxy_entities({unextracted_proxy_count})"
-            )),
-        )
-    } else {
-        (false, None)
+        return (true, solid_3d.reason.clone());
     }
+    let reason = if counts.unrendered_ole > 0 {
+        format!("ole2frame_unrendered({})", counts.unrendered_ole)
+    } else if tianzheng_suspected {
+        "tianzheng_suspected".to_string()
+    } else if counts.unknown_entities > 0 {
+        format!("unknown_entities({})", counts.unknown_entities)
+    } else if counts.unextracted_proxy > 0 {
+        format!("unextracted_proxy_entities({})", counts.unextracted_proxy)
+    } else if counts.proxy_banners > 0 {
+        format!("proxy_class_banners_filtered({})", counts.proxy_banners)
+    } else {
+        return (false, None);
+    };
+    (true, Some(reason))
 }
 
 /// Aggregated diagnostics, warnings, telemetry, and fallback recommendations for `InspectOutput`.
@@ -336,10 +355,8 @@ pub(crate) fn collect_inspect_diagnostics(
     );
     let (needs_oda_fallback, oda_fallback_reason) = resolve_oda_fallback(
         &solid_3d,
-        unrendered_ole,
         unresolved_tianzheng,
-        unresolved_unknown,
-        accum.unextracted_proxy_count,
+        UnresolvedCounts::new(unrendered_ole, unresolved_unknown, accum),
     );
     let xref_status = fidelity_ext::collect_xref_status_rs(ctx.doc, input.path);
 
@@ -485,14 +502,14 @@ pub(crate) fn collect_inspect_diagnostics(
             accum.unextracted_proxy_count
         ));
     }
-    if accum.proxy_banners_filtered > 0 {
+    if accum.proxy_banners_filtered.total > 0 {
         accum.warning_counts.insert(
             "proxy_class_banners_filtered".to_string(),
-            accum.proxy_banners_filtered,
+            accum.proxy_banners_filtered.total,
         );
         degraded_reasons.push(format!(
             "proxy_class_banners_filtered({})",
-            accum.proxy_banners_filtered
+            accum.proxy_banners_filtered.total
         ));
     }
     if accum.unexploded_acis_count > 0 {

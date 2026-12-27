@@ -2,7 +2,7 @@ use acadrust::objects::ObjectType;
 use acadrust::EntityType;
 use std::collections::HashSet;
 
-use super::context::{DocViewContext, ExtractionAccum, Rotation2D};
+use super::context::{DocViewContext, ExtractionAccum, ProxyBanners, Rotation2D};
 use super::norm_coord;
 use crate::dimensions_scale::{
     estimate_cad_text_width, mtext_entity_visual_center_wcs, text_entity_visual_center_ocs,
@@ -46,7 +46,7 @@ impl EntityPlacement<'_> {
 pub(crate) struct TextExtractTarget<'a> {
     pub referenced_styles: &'a mut HashSet<String>,
     pub texts: &'a mut Vec<TextItem>,
-    pub proxy_banners_filtered: &'a mut usize,
+    pub proxy_banners_filtered: &'a mut ProxyBanners,
 }
 
 pub(crate) fn extract_text_entity(
@@ -445,7 +445,7 @@ pub(crate) fn extract_block_proxy_or_tarch(
                     continue;
                 }
                 if ctx.proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                    *target.proxy_banners_filtered += 1;
+                    target.proxy_banners_filtered.record(decoded_tarch.is_some());
                     continue;
                 }
                 let (wx, wy) = placement.mat.apply(tx, ty);
@@ -612,7 +612,7 @@ pub(crate) fn extract_top_proxy_or_tarch(
                     continue;
                 }
                 if ctx.proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                    accum.proxy_banners_filtered += 1;
+                    accum.proxy_banners_filtered.record(decoded_tarch.is_some());
                     continue;
                 }
                 let (wx, wy) = placement.mat.apply(tx, ty);

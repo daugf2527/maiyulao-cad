@@ -484,7 +484,7 @@ fn collect_paper_layouts_summary(
         let ps_boxes = ps.boxes;
         if hybrid {
             accum.referenced_styles.extend(ps_styles);
-            accum.proxy_banners_filtered += ps_banners_filtered;
+            accum.proxy_banners_filtered.add(ps_banners_filtered);
         }
         if ps_texts.is_empty() && ps_native_tables.is_empty() {
             continue;
@@ -1563,7 +1563,7 @@ mod tests {
     use std::collections::BTreeMap;
     use diagnostics::{
         build_other_layout_hints, collect_missing_shx_fonts, compute_3d_solid_dominance,
-        resolve_oda_fallback, Solid3DDominance,
+        resolve_oda_fallback, Solid3DDominance, UnresolvedCounts,
     };
 
     #[test]
@@ -1661,13 +1661,21 @@ mod tests {
             dominant: false,
             reason: None,
         };
-        assert_eq!(resolve_oda_fallback(&non_dom, 0, false, 0, 0), (false, None));
+        let none = UnresolvedCounts::default();
+        assert_eq!(resolve_oda_fallback(&non_dom, false, none), (false, None));
+        let banners = UnresolvedCounts { proxy_banners: 4, ..none };
         assert_eq!(
-            resolve_oda_fallback(&non_dom, 0, false, 0, 3),
+            resolve_oda_fallback(&non_dom, false, banners),
+            (true, Some("proxy_class_banners_filtered(4)".to_string()))
+        );
+        let proxies = UnresolvedCounts { unextracted_proxy: 3, ..banners };
+        assert_eq!(
+            resolve_oda_fallback(&non_dom, false, proxies),
             (true, Some("unextracted_proxy_entities(3)".to_string()))
         );
+        let all = UnresolvedCounts { unrendered_ole: 2, unknown_entities: 5, ..proxies };
         assert_eq!(
-            resolve_oda_fallback(&non_dom, 2, true, 5, 3),
+            resolve_oda_fallback(&non_dom, true, all),
             (true, Some("ole2frame_unrendered(2)".to_string()))
         );
 
@@ -1678,7 +1686,7 @@ mod tests {
             reason: Some("3d_solid_dominant(10/12)".to_string()),
         };
         assert_eq!(
-            resolve_oda_fallback(&dom, 2, true, 5, 3),
+            resolve_oda_fallback(&dom, true, all),
             (true, Some("3d_solid_dominant(10/12)".to_string()))
         );
 

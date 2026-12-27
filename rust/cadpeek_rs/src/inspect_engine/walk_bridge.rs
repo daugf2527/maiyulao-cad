@@ -9,7 +9,7 @@ use cad_kernel::expander::{
 use cad_kernel::transform::Mat4;
 use std::collections::HashSet;
 
-use super::context::{DocViewContext, EntityRow, ExtractionAccum, Rotation2D};
+use super::context::{DocViewContext, EntityRow, ExtractionAccum, ProxyBanners, Rotation2D};
 use super::entity_extract::{
     extract_attrib_entity, extract_block_const_attdef, extract_block_proxy_or_tarch,
     extract_mtext_entity, extract_multileader_text, extract_text_entity, extract_tolerance_text,
@@ -477,7 +477,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
 /// Output accumulator collected by [`walk_paper_summary`] for one PaperSpace layout.
 pub(crate) struct PaperSummaryAccum {
     pub styles: HashSet<String>,
-    pub banners_filtered: usize,
+    pub banners_filtered: ProxyBanners,
     pub texts: Vec<TextItem>,
     pub dims: Vec<DimItem>,
     pub native_tables: Vec<NativeTableItem>,
@@ -488,7 +488,7 @@ impl PaperSummaryAccum {
     pub(crate) fn new() -> Self {
         Self {
             styles: HashSet::new(),
-            banners_filtered: 0,
+            banners_filtered: ProxyBanners::default(),
             texts: Vec::new(),
             dims: Vec::new(),
             native_tables: Vec::new(),
