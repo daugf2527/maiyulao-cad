@@ -633,7 +633,8 @@ pub(crate) fn same_block_identity(
     if a.handle != b.handle || a.flags.anonymous != b.flags.anonymous {
         return false;
     }
-    if a.name == b.name {
+    // R14 drawings call the layout blocks `*MODEL_SPACE`, DXF files call them `*Model_Space`.
+    if a.name.eq_ignore_ascii_case(&b.name) {
         return true;
     }
     a.flags.anonymous && !a.handle.is_null()
