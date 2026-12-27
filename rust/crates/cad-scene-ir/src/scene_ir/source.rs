@@ -761,8 +761,13 @@ fn proxy_definition(entity: &acadrust::EntityType) -> Result<Value, String> {
                         "vertical_direction":xyz(s.vertical_direction),
                         "top_height":s.top_height, "bottom_height":s.bottom_height,
                     }),
-                    ExtendedEntityData::Arch(a) => json!({
-                        "profiles":Value::Array(a.profiles.iter().map(|p| points(p)).collect()),
+                    other if other.toolset_record().is_some() => json!({
+                        "profiles": Value::Array(
+                            other
+                                .toolset_record()
+                                .map(|(_, a)| a.profiles.iter().map(|p| points(p)).collect())
+                                .unwrap_or_default()
+                        ),
                     }),
                     ExtendedEntityData::RemoteText(t) => json!({
                         "position":xyz(t.position), "normal":xyz(t.normal), "rotation":t.rotation,

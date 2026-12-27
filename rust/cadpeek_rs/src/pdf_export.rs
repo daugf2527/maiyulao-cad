@@ -33,7 +33,8 @@ use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
 use krilla::paint::{
-    Fill, FillRule, LineCap, LineJoin, LinearGradient, Pattern, SpreadMethod, Stop, Stroke,
+    Fill, FillRule, LineCap, LineJoin, LinearGradient, Pattern, RadialGradient, SpreadMethod, Stop,
+    Stroke,
     StrokeDash,
 };
 use krilla::surface::Surface;
@@ -1423,43 +1424,60 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         if let Some(path) = pb.finish() {
                             if let Some(g) = gradient {
                                 if gx0 < gx1 && gy0 < gy1 {
-                                    let c0 = self.lut.resolve_fill_resolved(g.color0);
-                                    let c1 = self.lut.resolve_fill_resolved(g.color1);
                                     let rot_extra = if self.vp.do_rot {
                                         self.vp.sin_a.atan2(self.vp.cos_a)
                                     } else {
                                         0.0
                                     };
-                                    let ang_pdf = -(g.angle_rad + rot_extra);
+                                    let stops: Vec<Stop> = g
+                                        .effective_stops()
+                                        .into_iter()
+                                        .map(|(pos, col)| {
+                                            let c = self.lut.resolve_fill_resolved(col);
+                                            Stop {
+                                                offset: NormalizedF32::new(pos)
+                                                    .unwrap_or(NormalizedF32::ZERO),
+                                                color: rgb::Color::new(c.0, c.1, c.2).into(),
+                                                opacity: NormalizedF32::ONE,
+                                            }
+                                        })
+                                        .collect();
                                     let cx = (gx0 + gx1) * 0.5;
                                     let cy = (gy0 + gy1) * 0.5;
                                     let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
-                                    let dx = (ang_pdf.cos() as f32) * half;
-                                    let dy = (ang_pdf.sin() as f32) * half;
-                                    let grad = LinearGradient {
-                                        x1: cx - dx,
-                                        y1: cy - dy,
-                                        x2: cx + dx,
-                                        y2: cy + dy,
-                                        transform: Transform::identity(),
-                                        spread_method: SpreadMethod::Pad,
-                                        stops: vec![
-                                            Stop {
-                                                offset: NormalizedF32::ZERO,
-                                                color: rgb::Color::new(c0.0, c0.1, c0.2).into(),
-                                                opacity: NormalizedF32::ONE,
-                                            },
-                                            Stop {
-                                                offset: NormalizedF32::ONE,
-                                                color: rgb::Color::new(c1.0, c1.1, c1.2).into(),
-                                                opacity: NormalizedF32::ONE,
-                                            },
-                                        ],
-                                        anti_alias: true,
+                                    let paint = if g.kind.is_radial() {
+                                        RadialGradient {
+                                            fx: cx,
+                                            fy: cy,
+                                            fr: 0.0,
+                                            cx,
+                                            cy,
+                                            cr: half,
+                                            transform: Transform::identity(),
+                                            spread_method: SpreadMethod::Pad,
+                                            stops,
+                                            anti_alias: true,
+                                        }
+                                        .into()
+                                    } else {
+                                        let ang_pdf = -(g.angle_rad + rot_extra);
+                                        let dx = (ang_pdf.cos() as f32) * half;
+                                        let dy = (ang_pdf.sin() as f32) * half;
+                                        LinearGradient {
+                                            x1: cx - dx,
+                                            y1: cy - dy,
+                                            x2: cx + dx,
+                                            y2: cy + dy,
+                                            transform: Transform::identity(),
+                                            spread_method: SpreadMethod::Pad,
+                                            stops,
+                                            anti_alias: true,
+                                        }
+                                        .into()
                                     };
                                     self.surface.set_stroke(None);
                                     self.surface.set_fill(Some(Fill {
-                                        paint: grad.into(),
+                                        paint,
                                         opacity: NormalizedF32::new(eff_alpha.clamp(0.02, 1.0))
                                             .unwrap_or(NormalizedF32::ONE),
                                         rule: kr,

@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 
 pub(super) const MAX_EMITTED_LAYERS: usize = 1024;
 pub(super) const MAX_EMITTED_BLOCKS: usize = 1024;
+pub(super) const MAX_EMITTED_TEXT_STYLES: usize = 128;
 pub(super) const MAX_EMITTED_ENTITIES: usize = crate::drawing::MAX_DRAWING_ENTITIES;
 pub(super) const MIN_WRITER_SCALE: f64 = 1e-12;
 
@@ -88,9 +89,36 @@ struct EmitCtx {
     /// Upper-cased linetype name -> its `d.linetype(...)` call, empty when it
     /// cannot be rebuilt (see `layer_linetype_opt`).
     linetype_defs: Vec<(String, String)>,
+    /// Upper-cased text style name -> its `d.textStyle(...)` call, empty when it
+    /// cannot be rebuilt (TrueType, oblique, fixed height, vertical, mirrored, etc.).
+    text_style_defs: Vec<(String, String)>,
 }
 
 impl EmitCtx {
+    /// `style` option for TEXT/MTEXT. Standard needs none. A style that cannot
+    /// be rebuilt losslessly by `cad.Drawing.textStyle` is left out and counted
+    /// in `loss_report`.
+    fn entity_text_style_opt(&mut self, doc: &CadDocument, e: &EntityType) -> String {
+        let raw = match e {
+            EntityType::Text(t) => t.style.trim(),
+            EntityType::MText(m) => m.style.trim(),
+            _ => return String::new(),
+        };
+        if raw.is_empty() || raw.eq_ignore_ascii_case("standard") {
+            return String::new();
+        }
+        let key = raw.to_ascii_uppercase();
+        match self.text_style_defs.iter().find(|(k, _)| *k == key) {
+            Some((_, def)) if !def.is_empty() => {
+                let stored = doc.text_styles.get(raw).map_or(raw, |ts| ts.name.as_str());
+                format!(", style: {}", js_str(stored))
+            }
+            _ => {
+                self.skip("TEXT_STYLE");
+                String::new()
+            }
+        }
+    }
     /// `linetype` option for an object that sets its own linetype. ByLayer
     /// needs none. A linetype that cannot be rebuilt is left out, so the object
     /// falls back to its layer's linetype, and is counted in loss_report.
@@ -540,8 +568,8 @@ pub(super) fn text_justify_opt(t: &acadrust::entities::Text) -> &'static str {
     }
 }
 
-fn emit_text_js(e: &EntityType, target: &str, layer: &str, linetype_opt: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + linetype_opt;
+fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code: &mut String) -> Result<bool, &'static str> {
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt;
     match e {
         EntityType::Text(t) => {
             let (x, y) = crate::text_anchor_ocs(t);
@@ -956,6 +984,109 @@ fn entity_linetype_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]) 
     names
 }
 
+/// `d.textStyle(name, { ... })` when `cad.Drawing` can rebuild the style
+/// losslessly. Returns `None` for TrueType, empty font, fixed height, oblique,
+/// vertical, mirrored, shape, annotative, xref-dependent, or invalid styles.
+fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
+    let ts = doc.text_styles.get(name)?;
+    if !crate::drawing::valid_name(&ts.name)
+        || ts.is_shape_file
+        || ts.xref_dependent
+        || ts.is_vertical
+        || ts.flags.backward
+        || ts.flags.upside_down
+        || ts.annotative
+        || !ts.true_type_font.trim().is_empty()
+        || !ts.height.is_finite()
+        || ts.height != 0.0
+        || !ts.oblique_angle.is_finite()
+        || ts.oblique_angle != 0.0
+    {
+        return None;
+    }
+    let font_file = ts.font_file.trim();
+    if font_file.is_empty() {
+        return None;
+    }
+    let wf = quantize_for_fmt(ts.width_factor)?;
+    if wf <= 0.0 {
+        return None;
+    }
+    let mut fields = vec![format!("font_file: {}", js_str(font_file))];
+    let bigfont = ts.big_font_file.trim();
+    if !bigfont.is_empty() {
+        fields.push(format!("bigfont_file: {}", js_str(bigfont)));
+    }
+    if (wf - 1.0).abs() > 0.0 {
+        fields.push(format!("width_factor: {}", fmt_num(wf)));
+    }
+    Some(format!(
+        "d.textStyle({}, {{ {} }});",
+        js_str(&ts.name),
+        fields.join(", ")
+    ))
+}
+
+fn entity_text_style_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]) -> Vec<&'a str> {
+    let style_of = |e: &'a EntityType| -> Option<&'a str> {
+        match e {
+            EntityType::Text(t) => Some(t.style.trim()),
+            EntityType::MText(m) => Some(m.style.trim()),
+            _ => None,
+        }
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("standard"))
+    };
+    let mut names: Vec<&str> = entities.iter().filter_map(|e| style_of(e)).collect();
+    let referenced: HashSet<String> = entities
+        .iter()
+        .filter_map(|e| cad_kernel::as_insert(e).map(|ins| ins.block_name.to_ascii_lowercase()))
+        .collect();
+    for br in doc
+        .block_records
+        .iter()
+        .filter(|br| referenced.contains(&br.name.to_ascii_lowercase()))
+    {
+        names.extend(
+            br.entity_handles
+                .iter()
+                .filter_map(|&h| doc.get_entity(h))
+                .filter_map(style_of),
+        );
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn emit_text_styles(
+    doc: &CadDocument,
+    entities: &[&EntityType],
+    code: &mut String,
+    include_code: bool,
+) -> Vec<(String, String)> {
+    let mut defs: Vec<(String, String)> = Vec::new();
+    let mut emitted = 0usize;
+    for name in entity_text_style_names(doc, entities) {
+        let key = name.to_ascii_uppercase();
+        if defs.iter().any(|(k, _)| *k == key) {
+            continue;
+        }
+        let def = if emitted < MAX_EMITTED_TEXT_STYLES {
+            text_style_def_js(doc, name).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !def.is_empty() {
+            emitted += 1;
+            if include_code {
+                let _ = writeln!(code, "{def}");
+            }
+        }
+        defs.push((key, def));
+    }
+    defs
+}
+
 fn emit_referenced_blocks(
     doc: &CadDocument,
     entities: &[&EntityType],
@@ -1000,7 +1131,10 @@ fn emit_referenced_blocks(
                     refused = Some(reason);
                     false
                 }
-            } || emit_text_js(ent, "b", &layer, &lt, &mut body).unwrap_or(false);
+            } || {
+                let extra = format!("{}{}", ctx.entity_text_style_opt(doc, ent), lt);
+                emit_text_js(ent, "b", &layer, &extra, &mut body).unwrap_or(false)
+            };
             if emitted {
                 count += 1;
             } else if let Some(reason) = refused {
@@ -1068,11 +1202,15 @@ fn emit_single_entity(
                     "at": [x, y], "value": t.value, "height": t.height,
                     "rotation_deg": t.rotation.to_degrees(),
                 });
+                let st = t.style.trim();
+                if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
+                    rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
+                }
                 apply_json_color(&mut rec, color);
                 list.push(rec);
             }
-            let lt = ctx.entity_linetype_opt(doc, c);
-            match emit_text_js(e, "d", &safe_layer, &lt, code) {
+            let extra = format!("{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c));
+            match emit_text_js(e, "d", &safe_layer, &extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("Text(invalid)"),
             }
@@ -1085,11 +1223,15 @@ fn emit_single_entity(
                     "value": m.value, "height": m.height, "width": m.rectangle_width,
                     "rotation_deg": m.rotation.to_degrees(),
                 });
+                let st = m.style.trim();
+                if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
+                    rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
+                }
                 apply_json_color(&mut rec, color);
                 list.push(rec);
             }
-            let lt = ctx.entity_linetype_opt(doc, c);
-            match emit_text_js(e, "d", &safe_layer, &lt, code) {
+            let extra = format!("{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c));
+            match emit_text_js(e, "d", &safe_layer, &extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("MText(invalid)"),
             }
@@ -1441,6 +1583,7 @@ pub(super) fn decompile_document_with_opts(
     let entity_linetypes = entity_linetype_names(doc, &visible_entities);
     let layers = emit_layers(doc, scene, &mut code, opts.include_code, &entity_linetypes);
     let (layers_json, layer_map, lost_linetypes) = (layers.json, layers.map, layers.lost_linetypes);
+    let text_style_defs = emit_text_styles(doc, &visible_entities, &mut code, opts.include_code);
 
     let mut ctx = EmitCtx {
         layer_map,
@@ -1450,6 +1593,7 @@ pub(super) fn decompile_document_with_opts(
         skipped_count: 0,
         emitted_count: 0,
         linetype_defs: layers.linetype_defs,
+        text_style_defs,
     };
     for _ in 0..lost_linetypes {
         ctx.skip("LAYER_LINETYPE");

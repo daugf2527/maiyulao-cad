@@ -138,8 +138,16 @@ def test_angle_across_zero_and_invalid_notes(tmp_path):
     cadpeek.create_drawing({"units": "mm", "entities": [spec]}, p)
     dim = ezdxf.readfile(p).modelspace().query("DIMENSION").first
     assert dim.get_measurement() == pytest.approx(90)
-    (arc,) = [e for e in dim.virtual_entities() if e.dxftype() == "ARC"]
-    assert (arc.dxf.start_angle, arc.dxf.end_angle) == pytest.approx((315, 45))
+    arcs = [e for e in dim.virtual_entities() if e.dxftype() == "ARC"]
+    # acadrust's AutoCAD-faithful angular block breaks the arc around DIMTAD=0
+    # text and sets the ends back by the closed arrowheads, wrapping across 0 deg.
+    assert len(arcs) == 2
+    first, second = sorted(arcs, key=lambda a: 0 if a.dxf.start_angle > 180 else 1)
+    assert (first.dxf.radius, second.dxf.radius) == pytest.approx((8, 8))
+    assert 315 < first.dxf.start_angle < first.dxf.end_angle < 360
+    assert 0 < second.dxf.start_angle < second.dxf.end_angle < 45
+    assert first.dxf.start_angle - 315 == pytest.approx(45 - second.dxf.end_angle)
+    assert 360 - first.dxf.end_angle == pytest.approx(second.dxf.start_angle)
     out = tmp_path / "bad.dxf"
     for item in [
         {**spec, "to": [-10, -10]},

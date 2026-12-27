@@ -245,21 +245,32 @@ fn hatch_gradient(h: &acadrust::entities::Hatch, pattern: &str) -> Option<Value>
     accepts_hatch_gradient(pattern, &gradient).then_some(gradient)
 }
 
+/// An ELLIPSE keeps its center and major axis in WCS, but a mirrored -Z normal
+/// runs its parameters clockwise in plan view: the point at `t` is the +Z
+/// point at `-t`. Such an ellipse is written as the +Z one over `[-end, -start]`.
+/// A tilted ellipse is refused, since `cad.Drawing` only draws in plan view.
 fn emit_ellipse(
     el: &acadrust::entities::Ellipse,
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
     color: Option<u8>,
-) -> Option<(Value, String)> {
-    let center = fmt_pt(el.center.x, el.center.y)?;
-    let major = fmt_pt(el.major_axis.x, el.major_axis.y)?;
-    let ratio = quantize_for_fmt(el.minor_axis_ratio)?;
+) -> Result<(Value, String), &'static str> {
+    let mirrored = super::decompiler::ocs_mirrored(el.normal).ok_or("Ellipse(tilted_ocs)")?;
+    let (start, end) = if mirrored {
+        (-el.end_parameter, -el.start_parameter)
+    } else {
+        (el.start_parameter, el.end_parameter)
+    };
+    let invalid = "Ellipse(invalid)";
+    let center = fmt_pt(el.center.x, el.center.y).ok_or(invalid)?;
+    let major = fmt_pt(el.major_axis.x, el.major_axis.y).ok_or(invalid)?;
+    let ratio = quantize_for_fmt(el.minor_axis_ratio).ok_or(invalid)?;
     if ratio <= 0.0 || ratio > 1.0 {
-        return None;
+        return Err(invalid);
     }
-    let sp = quantize_for_fmt(el.start_parameter)?;
-    let ep = quantize_for_fmt(el.end_parameter)?;
+    let sp = quantize_for_fmt(start).ok_or(invalid)?;
+    let ep = quantize_for_fmt(end).ok_or(invalid)?;
     let rec = json!({
         "handle": handle,
         "type": "ellipse",
@@ -267,8 +278,8 @@ fn emit_ellipse(
         "center": [el.center.x, el.center.y],
         "axis": [el.major_axis.x, el.major_axis.y],
         "ratio": el.minor_axis_ratio,
-        "start_parameter": el.start_parameter,
-        "end_parameter": el.end_parameter,
+        "start_parameter": start,
+        "end_parameter": end,
     });
     let line = format!(
         "d.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {}{} }});",
@@ -278,7 +289,7 @@ fn emit_ellipse(
         fmt_num(ep),
         fmt_color_opt(color)
     );
-    Some((rec, line))
+    Ok((rec, line))
 }
 
 fn emit_spline(
@@ -378,7 +389,7 @@ pub(super) fn try_emit_extended(
                 format!("d.wipeout({pts_js}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
             ))
         }
-        EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer, color).ok_or("Ellipse(invalid)")?),
+        EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer, color)?),
         EntityType::Spline(sp) => Some(emit_spline(sp, handle, raw_layer, safe_layer, color).ok_or("Spline(unsupported)")?),
         EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer, color).ok_or("Hatch(unsupported)")?),
         EntityType::Leader(l) => {

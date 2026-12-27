@@ -503,6 +503,56 @@ pub fn plain_mtext(doc: &MTextDocument) -> String {
     lines.join("\n")
 }
 
+/// Return `true` when raw MTEXT content contains formatting directives or unescaped braces.
+/// Literal escapes (`\\`, `\{`, `\}`) and paragraph breaks (`\P`) are treated as plain content.
+pub fn has_mtext_formatting(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('P' | '\\' | '{' | '}') => {}
+                _ => return true,
+            },
+            '{' | '}' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Validate a caller-supplied raw MTEXT string: bounded UTF-16 length, no illegal control chars,
+/// no dangling trailing escape, and balanced unescaped `{` / `}` braces.
+pub fn validate_mtext_raw_value(raw: &str) -> Result<(), &'static str> {
+    if raw.trim().is_empty()
+        || raw.encode_utf16().count() > 16_384
+        || raw.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err("invalid raw multiline text");
+    }
+    let mut depth = 0usize;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if chars.next().is_none() {
+                    return Err("dangling escape in raw_value");
+                }
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("unbalanced closing brace in raw_value")?;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("unbalanced opening brace in raw_value");
+    }
+    Ok(())
+}
+
 /// Pure, stateless syntax-level MTEXT control-code stripper (zero filesystem, SHX, or PUA hooks).
 ///
 /// Strips formatting directives (`\P`, `\N`, `\X`, `\L`/`\l`, `\O`/`\o`, `\K`/`\k`, `\f...|`,
@@ -598,6 +648,25 @@ mod tests {
         );
         assert_eq!(strip_mtext_codes(r"\U+00B1 5\u+00b0"), "± 5°");
         assert_eq!(strip_mtext_codes(r"%%d %%p %%c"), "° ± Ø");
+    }
+
+    #[test]
+    fn has_mtext_formatting_and_validate_raw_value_handle_escapes_and_braces() {
+        assert!(!has_mtext_formatting("Plain text"));
+        assert!(!has_mtext_formatting(r"Line 1\PLine 2 \{literal\} \\slash\\"));
+        assert!(has_mtext_formatting(r"{\C1;Red} and {\fArial|b1;Bold}"));
+        assert!(has_mtext_formatting(r"\C1;Red"));
+        assert!(has_mtext_formatting(r"50\S+0.02^-0.01;"));
+        assert!(has_mtext_formatting(r"unmatched {brace"));
+        assert!(has_mtext_formatting(r"trailing\"));
+
+        assert!(validate_mtext_raw_value(r"{\C1;Red} and {\fArial|b1;Bold}").is_ok());
+        assert!(validate_mtext_raw_value(r"\{ok\} \\ \P").is_ok());
+        assert!(validate_mtext_raw_value(r"{\C1;Red").is_err());
+        assert!(validate_mtext_raw_value(r"Red}").is_err());
+        assert!(validate_mtext_raw_value(r"oops\").is_err());
+        assert!(validate_mtext_raw_value("   ").is_err());
+        assert!(validate_mtext_raw_value("bad\x07bell").is_err());
     }
 
     #[test]
