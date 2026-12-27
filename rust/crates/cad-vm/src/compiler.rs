@@ -302,7 +302,7 @@ struct FunctionSource<'a> {
     span: Span,
 }
 enum FunctionBody<'a> {
-    Block(&'a ast::BlockStmt),
+    Block { span: Span, stmts: &'a [ast::Stmt] },
     Expr(&'a ast::Expr),
     Missing,
     ClassElements(Vec<ClassElement<'a>>),
@@ -320,7 +320,7 @@ impl<'a> FunctionSource<'a> {
             self_name,
             params: f.params.iter().map(|p| &p.pat).collect(),
             body: match &f.body {
-                Some(body) => FunctionBody::Block(body),
+                Some(body) => FunctionBody::Block { span: body.span, stmts: &body.stmts },
                 None => FunctionBody::Missing,
             },
             is_async: f.is_async,
@@ -335,8 +335,10 @@ impl<'a> FunctionSource<'a> {
             self_name: None,
             params: a.params.iter().collect(),
             body: match &*a.body {
-                ast::BlockStmtOrExpr::BlockStmt(body) => FunctionBody::Block(body),
-                ast::BlockStmtOrExpr::Expr(body) => FunctionBody::Expr(body),
+                ast::ArrowFunctionBody::FunctionBody(body) => {
+                    FunctionBody::Block { span: body.span, stmts: &body.stmts }
+                }
+                ast::ArrowFunctionBody::Expr(body) => FunctionBody::Expr(body),
             },
             is_async: a.is_async,
             lexical_this: true,
@@ -1880,7 +1882,7 @@ fn compile_inner(
         for name in &vars { c.declare(name, true, body.span)?; }
         for (name, mutable) in &lexical { c.declare(name, *mutable, body.span)?; }
         if patterned { c.emit(body.span, Op::EnterFunctionBody); }
-        let (empty, error_placeholder) = block_is_virtual_placeholder(&body);
+        let (empty, error_placeholder) = block_is_virtual_placeholder(&body.stmts);
         let partial_virtual = virtual_task && !module_task && !empty && !error_placeholder;
         let uses = if virtual_task {
             if description.is_empty() {
@@ -1989,11 +1991,11 @@ pub(super) fn compile_prelude() -> Result<Program> {
     compile_inner(super::prelude::SOURCE, "$$map", false, super::libraries::Libraries::new(), BTreeSet::new(), true, false, BTreeSet::new())
 }
 
-fn block_is_virtual_placeholder(body: &ast::BlockStmt) -> (bool, bool) {
-    let empty = body.stmts.iter().all(|s| matches!(s, ast::Stmt::Empty(_)));
+fn block_is_virtual_placeholder(stmts: &[ast::Stmt]) -> (bool, bool) {
+    let empty = stmts.iter().all(|s| matches!(s, ast::Stmt::Empty(_)));
     // A sole `throw new Error("literal")` is a conventional unavailable-implementation
     // sentinel for empty stubs.
-    let executable: Vec<_> = body.stmts.iter().filter(|s| !matches!(s, ast::Stmt::Empty(_))).collect();
+    let executable: Vec<_> = stmts.iter().filter(|s| !matches!(s, ast::Stmt::Empty(_))).collect();
     let error_placeholder = matches!(executable.as_slice(), [ast::Stmt::Throw(t)]
         if matches!(&*t.arg, ast::Expr::New(n)
             if matches!(&*n.callee, ast::Expr::Ident(i) if i.sym == *"Error")
