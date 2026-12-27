@@ -123,7 +123,10 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     known: sheet.snap.data, before: shownSide === 'before' ? sheet.snapId : null, history: edits.history, pending: editing.pending, hidden: layers.hidden,
   })
   const properties = useProperties({
-    docId: sheet.detailsId, ready: sheet.snap.data !== undefined, selection: editable ? selection : NONE, history: edits.history, pending: editing.pending,
+    docId: sheet.detailsId,
+    // The temporary DXF can be large. Wait for the render to release its space first.
+    ready: sheet.drawing !== undefined && sheet.snap.data !== undefined,
+    selection: editable ? selection : NONE, history: edits.history, pending: editing.pending,
   })
   const newLook = useNewLook({ layer: layer.name, dimStyles: properties.dimStyles, dimStyle: properties.dimStyle })
   const aids = useAids(properties.showWeights)

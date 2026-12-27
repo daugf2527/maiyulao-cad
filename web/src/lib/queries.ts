@@ -35,7 +35,22 @@ export const queries = {
   drawing: (id: string, layout: string, theme: Theme) =>
     queryOptions({
       queryKey: ['drawing', id, layout, theme],
-      queryFn: ({ signal }) => api.drawing(id, layout, theme, signal),
+      queryFn: async ({ client, queryKey, signal }) => {
+        const auto = firstPicture(id, theme)
+        const opening = client.getQueryData(queries.inspect(id, 'auto').queryKey)
+        // The theme can change even before the first sheet mounts.
+        void client.cancelQueries({ queryKey: ['first-picture', id], predicate: (q) => q.queryKey[2] !== theme })
+        if (layout === opening?.inspect.active_layout && client.getQueryState(auto.queryKey)?.fetchStatus === 'fetching') {
+          // Strict Mode immediately resubscribes. Only stop the render if the sheet really went away.
+          signal.addEventListener('abort', () => queueMicrotask(() => {
+            if (!client.isFetching({ queryKey })) void client.cancelQueries({ queryKey: auto.queryKey })
+          }), { once: true })
+          await client.prefetchQuery(auto)
+          signal.throwIfAborted()
+        }
+        const cached = client.getQueryData(auto.queryKey)
+        return cached?.layout === layout ? cached : api.drawing(id, layout, theme, signal)
+      },
       placeholderData: keepSheet(layout),
       gcTime: HEAVY_MS,
     }),
@@ -61,25 +76,17 @@ export const queries = {
     queryOptions({ queryKey: ['diff', before, after, layout], queryFn: ({ signal }) => api.diff(before, after, layout, signal) }),
 }
 
-export async function inspectOpening(client: QueryClient, id: string, theme?: Theme) {
-  const inspect = client.fetchQuery(queries.inspect(id, 'auto'))
-  // A comparison uses the current drawing's sheet, so its automatic picture would be wasted.
-  if (!theme) return inspect
+/** Render while checking the file. Only the main drawing opens on the CLI's automatic sheet. */
+const firstPicture = (id: string, theme: Theme) => queryOptions({
+  queryKey: ['first-picture', id, theme],
+  queryFn: ({ signal }) => api.drawing(id, 'auto', theme, signal),
+  gcTime: HEAVY_MS,
+})
 
-  const auto = queries.drawing(id, 'auto', theme)
-  const picture = client.fetchQuery(auto).catch(() => null)
-  const info = await inspect.catch((error: unknown) => {
-    void client.cancelQueries({ queryKey: auto.queryKey })
+export async function inspectOpening(client: QueryClient, id: string, theme?: Theme) {
+  if (theme) void client.prefetchQuery(firstPicture(id, theme))
+  return client.fetchQuery(queries.inspect(id, 'auto')).catch((error: unknown) => {
+    if (theme) void client.cancelQueries({ queryKey: firstPicture(id, theme).queryKey })
     throw error
   })
-  // Let the sheet open immediately. It can share the pending render if both commands chose the same layout.
-  const layout = info.inspect.active_layout
-  void client.prefetchQuery({
-    ...queries.drawing(id, layout, theme),
-    queryFn: async (context) => {
-      const first = await picture
-      return first?.layout === layout ? first : api.drawing(id, layout, theme, context.signal)
-    },
-  })
-  return info
 }

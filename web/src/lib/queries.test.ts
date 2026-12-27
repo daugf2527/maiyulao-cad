@@ -41,3 +41,28 @@ test('a failed inspection stops the pending picture', async (t) => {
   await assert.rejects(inspectOpening(client, 'broken', 'light'), { code: 'BAD_FILE' })
   assert.equal(render?.aborted, true)
 })
+
+for (const change of ['leave', 'switch theme before mounting']) {
+  test(`cancel the pending automatic picture when we ${change}`, async (t) => {
+    const client = new QueryClient()
+    t.after(() => client.clear())
+    const renders: AbortSignal[] = []
+    t.mock.method(globalThis, 'fetch', (url: string, init: RequestInit) => {
+      if (url.includes('/inspect')) return Promise.resolve(Response.json({ inspect: { active_layout: 'Model' } }))
+      if (url.includes('theme=dark')) return Promise.resolve(Response.json({ layout: 'Model' }))
+      renders.push(init.signal!)
+      return new Promise(() => {})
+    })
+    await inspectOpening(client, 'large', 'light')
+    if (change === 'leave') {
+      const sheet = queries.drawing('large', 'Model', 'light')
+      const pending = client.prefetchQuery(sheet)
+      await client.cancelQueries({ queryKey: sheet.queryKey })
+      await pending
+    } else {
+      await client.fetchQuery(queries.drawing('large', 'Model', 'dark'))
+    }
+    assert.equal(renders[0]?.aborted, true)
+    assert.equal(renders.length, 1)
+  })
+}
