@@ -19,6 +19,7 @@ mod construction;
 pub(super) mod cut;
 mod endpoint;
 mod join;
+mod poly_corner;
 mod rect_edge;
 
 #[derive(Deserialize)]
@@ -33,16 +34,20 @@ enum Command {
     },
     Fillet {
         #[serde(alias = "refs")]
-        handles: [String; 2],
+        handles: Vec<String>,
         radius: f64,
         picks: Option<[Point; 2]>,
+        all: Option<bool>,
+        layer: Option<String>,
     },
     Chamfer {
         #[serde(alias = "refs")]
-        handles: [String; 2],
+        handles: Vec<String>,
         distance: f64,
         distance2: Option<f64>,
         picks: Option<[Point; 2]>,
+        all: Option<bool>,
+        layer: Option<String>,
     },
     Mirror {
         #[serde(alias = "refs")]
@@ -254,6 +259,76 @@ impl Command {
     }
 }
 
+struct CornerRequest {
+    handles: Vec<String>,
+    radius: f64,
+    bevel: Option<f64>,
+    picks: Option<[Point; 2]>,
+    all: bool,
+    layer: Option<String>,
+}
+
+fn dispatch_corner(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    req: CornerRequest,
+    result: &mut Value,
+) -> Result<(usize, Vec<Handle>), crate::CadError> {
+    match req.handles.as_slice() {
+        [only] => {
+            let h = batch.reference(only).map_err(crate::CadError::invalid_args)?;
+            result["source_handles"] = json!([hex(h)]);
+            poly_corner::apply_polyline_corner(
+                doc,
+                batch,
+                h,
+                &poly_corner::PolyCornerOpts {
+                    picks: req.picks,
+                    radius: req.radius,
+                    bevel: req.bevel,
+                    all: req.all,
+                },
+            )?;
+            Ok((1, vec![h]))
+        }
+        [first, second] => {
+            if req.all {
+                return Err(crate::CadError::invalid_args(
+                    "all=true applies only to a single LWPOLYLINE",
+                ));
+            }
+            let ids = [
+                batch.reference(first).map_err(crate::CadError::invalid_args)?,
+                batch.reference(second).map_err(crate::CadError::invalid_args)?,
+            ];
+            result["source_handles"] = json!(ids.map(hex));
+            let connector = construction::corner(
+                doc,
+                batch,
+                ids,
+                construction::CornerOpts {
+                    picks: req.picks,
+                    radius: req.radius,
+                    bevel: req.bevel,
+                    layer: req.layer.as_deref(),
+                },
+            )
+            .map_err(crate::CadError::invalid_args)?;
+            if let Some(h) = connector {
+                let op = if req.bevel.is_some() { Op::Chamfer } else { Op::Fillet };
+                batch.record_lineage(op, &ids, &[h]);
+                result["new_handle_hex"] = json!(hex(h));
+                Ok((0, vec![h]))
+            } else {
+                Ok((2, ids.to_vec()))
+            }
+        }
+        _ => Err(crate::CadError::invalid_args(
+            "fillet/chamfer expects 1 LWPOLYLINE handle or 2 LINE handles",
+        )),
+    }
+}
+
 pub(super) struct Applied {
     pub receipt: Value,
     pub handles: Vec<Handle>,
@@ -353,26 +428,33 @@ pub(super) fn apply(
             handles,
             radius,
             picks,
+            all,
+            layer,
         }
         | Command::Chamfer {
             handles,
             distance: radius,
             distance2: _,
             picks,
+            all,
+            layer,
         } => {
-            let ids = [batch.reference(&handles[0])?, batch.reference(&handles[1])?];
-            result["source_handles"] = json!(ids.map(hex));
-            let connector = construction::corner(doc, batch, ids, picks, radius, bevel)?;
-            if let Some(h) = connector {
-                let op = if bevel.is_some() { Op::Chamfer } else { Op::Fillet };
-                batch.record_lineage(op, &ids, &[h]);
-                existing = 0;
-                result["new_handle_hex"] = json!(hex(h));
-                vec![h]
-            } else {
-                existing = 2;
-                ids.to_vec()
-            }
+            let (count, list) = dispatch_corner(
+                doc,
+                batch,
+                CornerRequest {
+                    handles,
+                    radius,
+                    bevel,
+                    picks,
+                    all: all.unwrap_or(false),
+                    layer,
+                },
+                &mut result,
+            )
+            .map_err(|e| e.message().to_owned())?;
+            existing = count;
+            list
         }
         Command::Offset {
             handle_hex,
