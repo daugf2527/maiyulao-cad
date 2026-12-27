@@ -19,7 +19,7 @@ use super::{
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
-use cad_scene_ir::geometry_core::{dimension_bounds_2d, leaf_entity_bbox_mat4};
+use cad_scene_ir::geometry_core::{dimension_bounds_2d, leaf_entity_bbox_mat4, TextSource};
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
 use serde::Deserialize;
@@ -295,7 +295,7 @@ fn leaf_extent(
 ) -> Option<(f64, f64, f64, f64)> {
     match ent {
         EntityType::Dimension(d) => dimension_bounds_2d(doc, ent, d, |x, y| world.apply_xy(x, y)),
-        _ => leaf_entity_bbox_mat4(ent, world, is_identity, decode),
+        _ => leaf_entity_bbox_mat4(ent, world, is_identity, TextSource { doc, decode }),
     }
 }
 

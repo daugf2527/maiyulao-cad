@@ -711,19 +711,24 @@ pub use cad_kernel::mtext::{map_unicode_subscript, map_unicode_superscript};
 pub fn build_text_style_map(doc: &CadDocument) -> HashMap<String, (f64, f64)> {
     let mut map = HashMap::with_capacity(doc.text_styles.len());
     for st in doc.text_styles.iter() {
-        let wf = if st.width_factor.is_finite() && st.width_factor > 0.1 {
-            st.width_factor
-        } else {
-            1.0
-        };
-        let fh = if st.height.is_finite() && st.height > 0.0 {
-            st.height
-        } else {
-            0.0
-        };
-        map.insert(st.name.to_ascii_lowercase(), (wf, fh));
+        map.insert(st.name.to_ascii_lowercase(), text_style_wf_h(st));
     }
     map
+}
+
+/// (width factor, fixed height) of a text style. The height is 0 when it is not fixed.
+pub fn text_style_wf_h(st: &acadrust::tables::TextStyle) -> (f64, f64) {
+    let wf = if st.width_factor.is_finite() && st.width_factor > 0.1 {
+        st.width_factor
+    } else {
+        1.0
+    };
+    let fh = if st.height.is_finite() && st.height > 0.0 {
+        st.height
+    } else {
+        0.0
+    };
+    (wf, fh)
 }
 
 /// Resolve effective (width_factor, height) inheriting from TextStyle when entity uses default/zero.
@@ -734,20 +739,32 @@ pub fn resolve_style_wf_h(
     ent_h: f64,
     default_wf: f64,
 ) -> (f64, f64) {
-    let (st_wf, st_h) = styles
-        .get(&style_name.to_ascii_lowercase())
-        .copied()
-        .unwrap_or((1.0, 0.0));
+    let style = styles.get(&style_name.to_ascii_lowercase()).copied();
+    let (wf, h) = resolve_wf_h(style, ent_wf, ent_h, default_wf);
+    if h > 0.0 {
+        return (wf, h);
+    }
+    let doc_h = styles
+        .get("__doc_textsize__")
+        .map(|&(_, dh)| dh)
+        .filter(|&dh| dh.is_finite() && dh > 1e-12);
+    (wf, doc_h.unwrap_or(0.0))
+}
+
+/// [`resolve_style_wf_h`] for a style that is already looked up with [`text_style_wf_h`].
+pub fn resolve_wf_h(
+    style: Option<(f64, f64)>,
+    ent_wf: Option<f64>,
+    ent_h: f64,
+    default_wf: f64,
+) -> (f64, f64) {
+    let (st_wf, st_h) = style.unwrap_or((1.0, 0.0));
     let h = if ent_h.is_finite() && ent_h.abs() > 1e-12 {
         ent_h.abs()
     } else if st_h.is_finite() && st_h > 1e-12 {
         st_h
     } else {
-        styles
-            .get("__doc_textsize__")
-            .map(|&(_, dh)| dh)
-            .filter(|&dh| dh.is_finite() && dh > 1e-12)
-            .unwrap_or(0.0)
+        0.0
     };
     let wf = match ent_wf {
         Some(w) if w.is_finite() && w > 0.1 => {

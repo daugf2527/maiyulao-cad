@@ -18,7 +18,7 @@ use acadrust::{
     entities::Insert, types::Transform, CadDocument, EntityType, Handle, Vector3,
 };
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
-use cad_scene_ir::geometry_core::leaf_entity_bbox_mat4;
+use cad_scene_ir::geometry_core::{leaf_entity_bbox_mat4, TextSource};
 use cad_scene_ir::transform::Mat4;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -256,7 +256,7 @@ fn resolve_base_point(
         let Some(ent) = doc.get_entity(h) else {
             continue;
         };
-        if let Some(b) = leaf_entity_bbox_mat4(ent, &Mat4::IDENTITY, true, &decode) {
+        if let Some(b) = leaf_entity_bbox_mat4(ent, &Mat4::IDENTITY, true, TextSource { doc, decode: &decode }) {
             if b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite() {
                 min_x = min_x.min(b.0);
                 min_y = min_y.min(b.1);

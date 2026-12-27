@@ -378,7 +378,8 @@ impl<'a> BuildCtx<'a> {
             .resolve_entity_field_text(self.doc, m.common.xdictionary_handle, font)
             .filter(|s| s != "####");
         let value = field.as_deref().unwrap_or(&m.value);
-        let bounds = crate::mtext_value_corners_2d(m, value, &self.decode_ctx, font);
+        let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
+        let bounds = crate::mtext_value_corners_2d(m, value, source, font);
         let txt = field.unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
         if txt.is_empty() {
             return None;

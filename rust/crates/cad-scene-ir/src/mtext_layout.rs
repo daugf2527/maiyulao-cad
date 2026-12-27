@@ -1,8 +1,9 @@
 //! Place decoded MTEXT spans in local CAD coordinates, once for drawing and for bounds.
 //!
 //! Line breaks use [`cad_char_em_advance`], never the advances of the font found on this
-//! machine. The number of lines, and with it the height of the text, is therefore the same
-//! for the picture, `inspect` and `query`. The font only places the runs within a line.
+//! machine, so the same call gives the same lines and the same box for every font. The font
+//! only places the runs along a line. A caller that knows the width of linked columns must
+//! pass it for the bounds too.
 use acadrust::entities::mtext::DrawingDirection;
 use acadrust::entities::mtext_format::{
     MTextColor, MTextDocument, MTextLineAlignment, MTextLineSpacing, MTextParagraph,
@@ -80,8 +81,8 @@ pub struct Layout<'a> {
     pub runs: Vec<Run<'a>>,
     pub incomplete: bool,
     /// Box of the visible text relative to the insertion point, before rotation, as
-    /// `[left, bottom, right, top]`. Blank lines count for the height. The same on every
-    /// machine, because it does not use the font.
+    /// `[left, bottom, right, top]`. Descenders are left out and blank lines count for the
+    /// height. `None` when there is nothing to see. It does not use the font.
     pub extent: Option<[f64; 4]>,
 }
 
@@ -217,11 +218,11 @@ struct LayoutParams<'a> {
 struct LayoutCursor {
     down: f64,
     bottom: f64,
-    /// Highest point above the insertion point, for lines pitched below their height.
-    top: f64,
     column: f64,
-    right: f64,
+    right: Advance,
+    /// Horizontal and vertical range of the visible text.
     ink: Option<(f64, f64)>,
+    rise: Option<(f64, f64)>,
 }
 
 fn include(range: &mut Option<(f64, f64)>, lo: f64, hi: f64) {
@@ -259,8 +260,10 @@ fn flatten_paragraph_units<'a>(params: &LayoutParams<'_>, para: &'a MTextParagra
             units.push(ParaUnit::Stack { st, height, width, properties });
             continue;
         }
-        for (i, ch) in span.text.char_indices() {
-            let em = params.opts.char_advance(&span.text, i, glyph(ch));
+        // Measured as it is drawn, so that neighbouring spaces get the same advance there.
+        let drawn: String = span.text.chars().map(glyph).collect();
+        for (ch, (i, drawn_ch)) in span.text.chars().zip(drawn.char_indices()) {
+            let em = params.opts.char_advance(&drawn, i, drawn_ch);
             let advance = Advance { pen: em.pen * scale, metric: em.metric * scale };
             units.push(ParaUnit::Char { ch, advance, height, width, span_idx, properties });
         }
@@ -318,6 +321,7 @@ impl<'a> LineState<'a, '_> {
         true
     }
 
+    /// The next line starts with a word, so the spaces before it are not drawn.
     fn trim_trailing_spaces(&mut self) {
         for run in self.runs[self.line_begin..].iter_mut().rev() {
             let kept = run.text.trim_end_matches(is_breaking_space).len();
@@ -326,7 +330,6 @@ impl<'a> LineState<'a, '_> {
                 break;
             }
         }
-        self.pos = self.ink_end;
     }
 
     fn finish(&mut self, params: &LayoutParams<'_>, rules: &LineRules, cur: &mut LayoutCursor) {
@@ -334,7 +337,8 @@ impl<'a> LineState<'a, '_> {
         let spacing_h = if matches!(rules.spacing, MTextLineSpacing::Exact(_)) { params.base } else { h };
         let baseline = cur.down + rules.spacing.baseline_offset(spacing_h);
         let origin = cur.column + (rules.align - params.ax) * params.wrap_width.max(0.0);
-        let left = origin - rules.align * self.pos.pen;
+        // Trailing spaces hang past the text and do not move it.
+        let left = origin - rules.align * self.ink_end.pen;
         for run in &mut self.runs[self.line_begin..] {
             let shift = match run.properties.line_align.unwrap_or_default() {
                 MTextLineAlignment::Bottom => 0.0,
@@ -343,11 +347,13 @@ impl<'a> LineState<'a, '_> {
             };
             run.x += left;
             run.y = shift - baseline + run.y_offset;
+            if !run.text.trim().is_empty() {
+                include(&mut cur.rise, run.y, run.y + run.height);
+            }
         }
         if let Some(start) = self.ink_start.take() {
-            let left = origin - rules.align * self.pos.metric;
+            let left = origin - rules.align * self.ink_end.metric;
             include(&mut cur.ink, left + start, left + self.ink_end.metric);
-            cur.top = cur.top.max(h - baseline);
         }
         cur.bottom = cur.bottom.max(baseline);
         cur.down += rules.spacing.line_pitch(spacing_h, params.factor);
@@ -384,7 +390,7 @@ impl<'a> LineState<'a, '_> {
         }
         self.in_run += 1;
         self.tallest = self.tallest.max(height);
-        self.advance_by(params, advance, (height, !is_breaking_space(ch)), cur);
+        self.advance_by(params, advance, (height, !ch.is_whitespace()), cur);
         true
     }
 
@@ -396,7 +402,8 @@ impl<'a> LineState<'a, '_> {
         cur: &mut LayoutCursor,
     ) {
         if params.vertical {
-            cur.right = cur.right.max(cur.column + advance.metric);
+            cur.right.pen = cur.right.pen.max(cur.column + advance.pen);
+            cur.right.metric = cur.right.metric.max(cur.column + advance.metric);
             cur.bottom = cur.bottom.max(cur.down + height);
             if visible {
                 include(&mut cur.ink, cur.column, cur.column + advance.metric);
@@ -434,10 +441,14 @@ impl<'a> LineState<'a, '_> {
             if text.is_empty() {
                 continue;
             }
+            let y = if params.vertical { -cur.down - sub_h + off } else { 0.0 };
+            if params.vertical {
+                include(&mut cur.rise, y, y + sub_h);
+            }
             let run = Run {
                 text: text.clone(),
                 x: x_base + 0.5 * (slot.pen - own),
-                y: if params.vertical { -cur.down - sub_h + off } else { 0.0 },
+                y,
                 y_offset: if params.vertical { 0.0 } else { off },
                 height: sub_h,
                 width,
@@ -507,8 +518,11 @@ fn layout_paragraph<'a>(
         let word_len = units[i..].iter().take_while(|u| is_word_unit(u)).count();
         let token = &units[i..i + word_len.max(1)];
         i += token.len();
-        let overflows = token_width(token).is_some_and(|w| line.pos.metric + w > params.wrap_width);
-        if wraps && overflows && line.ink_start.is_some() {
+        let fits = |start: f64, w: f64| start + w <= params.wrap_width;
+        let moves_down = token_width(token).is_some_and(|w| {
+            !fits(line.pos.metric, w) && (line.ink_start.is_some() || fits(0.0, w))
+        });
+        if wraps && moves_down {
             line.trim_trailing_spaces();
             line.finish(params, &rules, cur);
         }
@@ -526,6 +540,9 @@ fn layout_paragraph<'a>(
                 }
             };
             if !placed {
+                if !params.vertical {
+                    line.finish(params, &rules, cur);
+                }
                 return false;
             }
         }
@@ -549,11 +566,12 @@ pub fn layout_mtext<'a>(
 ) -> Layout<'a> {
     let attachment = m.attachment_point as i32 - 1;
     let ax = (attachment % 3) as f64 * 0.5;
+    let wrap_width = effective_wrap_width(m, opts.linked_column_width);
     let ay = (attachment / 3) as f64 * 0.5;
     let params = LayoutParams {
         base,
         base_width,
-        wrap_width: effective_wrap_width(m, opts.linked_column_width),
+        wrap_width: if wrap_width.is_finite() { wrap_width } else { 0.0 },
         opts,
         gutter: if m.column_data.gutter.is_finite() {
             m.column_data.gutter.max(0.0)
@@ -579,13 +597,16 @@ pub fn layout_mtext<'a>(
         }
     }
     let up = ay * cur.bottom;
-    let back = if params.vertical { ax * cur.right } else { 0.0 };
+    let back = |right: f64| if params.vertical { ax * right } else { 0.0 };
     runs.retain_mut(|run| {
         run.y += up;
-        run.x -= back;
+        run.x -= back(cur.right.pen);
         !run.text.trim().is_empty()
     });
-    let extent = cur.ink.map(|(lo, hi)| [lo - back, up - cur.bottom, hi - back, up + cur.top]);
+    // Blank lines before and after the text count for the height.
+    include(&mut cur.rise, -cur.bottom, 0.0);
+    let back = back(cur.right.metric);
+    let extent = cur.ink.zip(cur.rise).map(|((x0, x1), (y0, y1))| [x0 - back, up + y0, x1 - back, up + y1]);
     Layout { runs, incomplete, extent }
 }
 
@@ -694,5 +715,58 @@ mod tests {
         assert_eq!(lines(&m, None).1, [-width, 0.0, 0.0, 10.0]);
         m.value = r"\pql;AB".into();
         assert_eq!(lines(&m, None).1, [-100.0, 0.0, width - 100.0, 10.0]);
+    }
+
+    #[test]
+    fn trailing_spaces_do_not_move_aligned_text() {
+        for attachment in [AttachmentPoint::TopCenter, AttachmentPoint::TopRight] {
+            let mut m = mtext("one two AAAA", 20.0, 120.0);
+            m.attachment_point = attachment;
+            let plain = lines(&m, Some(0.5));
+            m.value.push_str(&" ".repeat(12));
+            assert_eq!(lines(&m, Some(0.5)).1, plain.1);
+        }
+    }
+
+    #[test]
+    fn non_breaking_spaces_are_as_wide_as_drawn_and_not_visible() {
+        let layout_of = |value: &str| {
+            let m = mtext(value, 10.0, 0.0);
+            let doc = DocDecodeCtx::default_western().decode_mtext_spans(value, "");
+            let opts = LayoutOpts { font_advance: None, linked_column_width: None };
+            let out = layout_mtext(&m, &doc, m.height, 1.0, opts);
+            (out.runs.iter().map(|run| (run.text.clone(), run.x)).collect::<Vec<_>>(), out.extent)
+        };
+        let nbsp = "A\u{A0}\u{A0}\u{A0}X{\\C1;B}";
+        assert_eq!(layout_of(nbsp), layout_of(&nbsp.replace('\u{A0}', " ")));
+        assert_eq!(layout_of(r"\~").1, None);
+    }
+
+    #[test]
+    fn a_word_that_fits_moves_below_leading_spaces() {
+        let m = mtext(&format!("{}one two", " ".repeat(12)), 20.0, 60.0);
+        let (text, [_, bottom, right, _]) = lines(&m, None);
+        assert_eq!(text, ["one", "two"]);
+        assert!(right <= m.rectangle_width && (bottom + single_line_height(&m, 3)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vertical_text_is_aligned_by_its_drawn_width() {
+        let mut m = mtext("mmm", 10.0, 0.0);
+        m.drawing_direction = DrawingDirection::TopToBottom;
+        m.attachment_point = AttachmentPoint::TopRight;
+        let doc = DocDecodeCtx::default_western().decode_mtext_spans(&m.value, "");
+        let opts = LayoutOpts { font_advance: Some(&|_| 0.9), linked_column_width: None };
+        let out = layout_mtext(&m, &doc, m.height, 1.0, opts);
+        assert!((out.runs[0].x + 0.9 * 10.0 * EM_PER_HEIGHT).abs() < 1e-5);
+        assert_eq!(out.extent.map(|e| e[2]), Some(0.0));
+    }
+
+    #[test]
+    fn box_holds_stacks_and_survives_an_infinite_width() {
+        let (_, stack) = lines(&mtext(r"12\S1/2;", 10.0, 0.0), None);
+        assert!((stack[3] - 1.0).abs() < 1e-9 && (stack[1] + 11.0).abs() < 1e-9, "{stack:?}");
+        let finite = lines(&mtext("ABC def", 10.0, 0.0), None);
+        assert_eq!(lines(&mtext("ABC def", 10.0, f64::INFINITY), None), finite);
     }
 }

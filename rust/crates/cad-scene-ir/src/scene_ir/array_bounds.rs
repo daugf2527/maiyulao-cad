@@ -152,7 +152,7 @@ impl Envelope {
                 EntityType::Point(p) => self.add(p.location.x, p.location.y)?,
                 EntityType::AttributeDefinition(t) if !t.flags.constant => continue,
                 EntityType::Text(t) => self.text(crate::text_visual_corners_2d(t, decode)?)?,
-                EntityType::MText(t) => self.text(crate::mtext_visual_corners_2d(t, decode)?)?,
+                EntityType::MText(t) => self.text(crate::mtext_visual_corners_2d(t, crate::TextSource { doc, decode })?)?,
                 EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
                     let m = Mat4::IDENTITY;
                     let arc = match e {

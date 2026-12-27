@@ -9,7 +9,7 @@ use crate::dimensions_scale::{
 use crate::geometry_core::{
     attrib_anchor_xy, attrib_visual_corners_2d_with_font, entity_bbox_rotated_indexed,
     mtext_value_corners_2d, ocs_xy, proxy_text_etype, text_visual_corners_2d_with_font,
-    visual_corners_aabb_xf, TextItem,
+    visual_corners_aabb_xf, TextItem, TextSource,
 };
 use crate::scene_ir::SceneMat2D;
 use crate::text_decode::text_anchor_ocs;
@@ -107,7 +107,8 @@ pub(crate) fn extract_mtext_entity(
     let sc = placement.mat.scale_est();
     let sfont = ctx.primary_decode_font(&m.style);
     let field = ctx.decode_ctx.resolve_entity_field_text(ctx.doc, m.common.xdictionary_handle, sfont);
-    let corners = mtext_value_corners_2d(m, field.as_deref().unwrap_or(&m.value), &ctx.decode_ctx, sfont);
+    let source = TextSource { doc: ctx.doc, decode: &ctx.decode_ctx };
+    let corners = mtext_value_corners_2d(m, field.as_deref().unwrap_or(&m.value), source, sfont);
     let txt = field.unwrap_or_else(|| ctx.decode_ctx.strip_mtext(&m.value, sfont));
     if txt.is_empty() {
         return;
