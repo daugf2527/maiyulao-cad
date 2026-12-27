@@ -649,18 +649,18 @@ impl Compiler {
             c.bind_value(pattern, Expr::Variable(argument), true)?;
         }
         let (vars, lexical) = match &source.body {
-            FunctionBody::Block(body) => {
-                let vars: Vec<String> = var_names(&body.stmts).into_iter()
+            FunctionBody::Block { span: body_span, stmts } => {
+                let vars: Vec<String> = var_names(stmts).into_iter()
                     .filter(|name| patterned || !parameter_names.contains(name)).collect();
-                let lexical = lexical_names(&body.stmts);
-                let lexical_only = body.stmts.iter().filter(|stmt| matches!(stmt, ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind != ast::VarDeclKind::Var)).cloned().collect::<Vec<_>>();
+                let lexical = lexical_names(stmts);
+                let lexical_only = stmts.iter().filter(|stmt| matches!(stmt, ast::Stmt::Decl(ast::Decl::Var(v)) if v.kind != ast::VarDeclKind::Var)).cloned().collect::<Vec<_>>();
                 if let Some((name, _)) = lexical_names(&lexical_only).iter().find(|(name, _)| parameter_names.contains(name)) {
-                    return c.error(c.binding_span(name, body.span, 0), &format!("duplicate parameter and lexical binding {name}"));
+                    return c.error(c.binding_span(name, *body_span, 0), &format!("duplicate parameter and lexical binding {name}"));
                 }
                 if patterned { c.scopes.push(BTreeMap::new()); }
-                for name in &vars { c.declare(name, true, body.span)?; }
-                for (name, mutable) in &lexical { c.declare(name, *mutable, body.span)?; }
-                if patterned { c.emit(body.span, Op::EnterFunctionBody); }
+                for name in &vars { c.declare(name, true, *body_span)?; }
+                for (name, mutable) in &lexical { c.declare(name, *mutable, *body_span)?; }
+                if patterned { c.emit(*body_span, Op::EnterFunctionBody); }
                 (vars, lexical)
             }
             _ => (Vec::new(), Vec::new()),
@@ -671,17 +671,17 @@ impl Compiler {
         let mut uses = Vec::new();
         let mut partial_virtual = false;
         match source.body {
-            FunctionBody::Block(body) if contract.is_some() => {
+            FunctionBody::Block { span: body_span, stmts } if contract.is_some() => {
                 let description = contract
                     .as_ref()
                     .map(|(_, _, d)| d.clone())
                     .unwrap_or_default();
-                let (empty, error_placeholder) = block_is_virtual_placeholder(&body);
+                let (empty, error_placeholder) = block_is_virtual_placeholder(stmts);
                 if description.is_empty() {
-                    return c.error(body.span, "@virtual and @module need a task description and return contract");
+                    return c.error(body_span, "@virtual and @module need a task description and return contract");
                 }
                 if module_task && !empty && !error_placeholder {
-                    return c.error(body.span, "@module declares reusable AI work: use an empty body or a sole throw new Error with a literal message");
+                    return c.error(body_span, "@module declares reusable AI work: use an empty body or a sole throw new Error with a literal message");
                 }
                 uses = if module_task {
                     self.no_uses(&description, source.span)?;
@@ -691,19 +691,19 @@ impl Compiler {
                 };
                 partial_virtual = !module_task && !empty && !error_placeholder;
                 if partial_virtual {
-                    c.hoist_functions(&body.stmts)?;
-                    for s in &body.stmts {
+                    c.hoist_functions(stmts)?;
+                    for s in stmts {
                         c.stmt(s)?;
                     }
                 }
-                emit_virtual_task_tail(&mut c, body.span, &id, description, &params, &uses);
+                emit_virtual_task_tail(&mut c, body_span, &id, description, &params, &uses);
             }
-            FunctionBody::Block(body) => {
-                c.hoist_functions(&body.stmts)?;
-                for s in &body.stmts {
+            FunctionBody::Block { span: body_span, stmts } => {
+                c.hoist_functions(stmts)?;
+                for s in stmts {
                     c.stmt(s)?;
                 }
-                c.emit(body.span, Op::Return(Expr::Undefined));
+                c.emit(body_span, Op::Return(Expr::Undefined));
             }
             FunctionBody::Expr(body) => {
                 let value = c.lower(body)?;

@@ -16,11 +16,10 @@ members = [
 ]
 default-members = ["."]
 
-# geo-polygonize-core 1.3 requests geo 0.32 and curvo 0.3.3 requests geo 0.33,
-# both of which depend on legacy i_overlay 4.x. Bridge both to geo 0.34 (i_overlay 9.4).
+# geo-polygonize-core 1.3 requests geo 0.32 (legacy i_overlay 4.x).
+# Bridge it to geo 0.34 (i_overlay 9.5); curvo 0.5.2 uses geo 0.34 natively.
 [patch.crates-io]
 geo = { path = "../crates/geo-compat" }
-geo-033 = { package = "geo", path = "../crates/geo-compat-033" }
 rstar = { path = "../crates/rstar-compat" }
 
 [workspace.dependencies]
@@ -91,12 +90,12 @@ embedded-cjk-font = []
 
 [build-dependencies]
 miniz_oxide = "0.9"
-sha2 = "0.10"
+sha2 = "0.11.3"
 
 [dependencies]
 getrandom = "0.4"
 miniz_oxide = { version = "0.9", optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = { version = "0.11.3", optional = true }
 acadrust = { workspace = true, features = ["render", "export"] }
 cad-enablers = { path = "../crates/cad-enablers" }
 cad-json-projection = { path = "../crates/cad-json-projection" }
@@ -111,8 +110,8 @@ cad-standards = { path = "../crates/cad-standards" }
 cad-vm = { path = "../crates/cad-vm", optional = true }
 ezpz = { version = "0.2.29", optional = true }
 petgraph = { version = "0.8", optional = true }
-base64 = "0.22"
-calamine = { version = "0.40", default-features = false }
+base64 = "0.23.1"
+calamine = { version = "0.41.0", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
@@ -121,11 +120,11 @@ hayro-interpret = "0.10.0"
 lopdf = { version = "0.48", default-features = false }
 memchr = "2"
 memmap2 = "0.9"
-pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"], optional = true }
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py310"], optional = true }
 proj4rs = "0.3.1"
 proj4wkt = "0.2.0"
-quick-xml = { version = "0.42", features = ["encoding"] }
-rayon = "1.10"
+quick-xml = { version = "0.43.0", features = ["encoding"] }
+rayon = "1.12"
 regex = { workspace = true }
 rstar = "0.14"
 geo = { version = "0.34.0", default-features = false }
@@ -136,19 +135,19 @@ serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 tempfile = { workspace = true }
 tiny-skia = "0.12"
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
-kurbo = "0.13.1"
+kurbo = "0.13.2"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 cavalier_contours = "0.9.0"
 xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
-zip = { version = "9.1", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 cad-scene-ir = { path = "../crates/cad-scene-ir", features = ["test-probes"] }
-curvo = { version = "=0.3.3", default-features = false }
+curvo = { version = "=0.5.2", default-features = false }
 flate2 = "1"
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
-mimalloc = { version = "0.1", default-features = false, features = ["extended"] }
+mimalloc = { version = "3.7.3", default-features = false, features = ["extended"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
