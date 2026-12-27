@@ -16,6 +16,7 @@ mod draw_order;
 mod dyn_block_eval;
 pub(crate) mod edit_lossy;
 mod entities;
+pub(crate) use entities::valid_name;
 mod erase;
 mod evidence;
 mod expected;
