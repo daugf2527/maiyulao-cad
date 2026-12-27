@@ -1,5 +1,5 @@
-use acadrust::{CadDocument, EntityType};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use acadrust::EntityType;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use super::context::{DocViewContext, ExtractionAccum};
@@ -124,62 +124,6 @@ pub(crate) fn build_other_layout_hints(
         })
         .collect();
     (rich_other_layouts, other_layouts)
-}
-
-/// Collect missing referenced `.shx` font filenames against the document's `ShxFontRegistry`.
-pub(crate) fn collect_missing_shx_fonts(
-    doc: &CadDocument,
-    shx_reg: &crate::shx_font::ShxFontRegistry,
-    referenced_styles: &HashSet<String>,
-    entity_types: &BTreeMap<String, usize>,
-) -> Vec<String> {
-    let mut missing_shx_seen: HashSet<String> = HashSet::new();
-    let mut missing_shx_fonts: Vec<String> = Vec::new();
-    // With no direct text, dimensions, inserts and viewports can still reference styles.
-    let check_all_styles = referenced_styles.is_empty()
-        && entity_types.keys().any(|kind| {
-            !matches!(
-                kind.as_str(),
-                "LINE"
-                    | "ARC"
-                    | "CIRCLE"
-                    | "ELLIPSE"
-                    | "SPLINE"
-                    | "POINT"
-                    | "LWPOLYLINE"
-                    | "POLYLINE"
-                    | "SOLID"
-                    | "3DFACE"
-            )
-        });
-    for ts in doc.text_styles.iter().filter(|ts| {
-        check_all_styles || referenced_styles.contains(&ts.name.to_ascii_lowercase())
-    }) {
-        for (fname, is_big) in [(&ts.font_file, false), (&ts.big_font_file, true)] {
-            let trimmed = fname.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            let is_ttf =
-                lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf");
-            if is_ttf {
-                continue;
-            }
-            if lower.ends_with(".shx") || is_big || !lower.contains('.') {
-                if shx_reg.get(trimmed).is_none() && missing_shx_seen.insert(lower) {
-                    let base = trimmed
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(trimmed)
-                        .to_string();
-                    missing_shx_fonts.push(base);
-                }
-            }
-        }
-    }
-    missing_shx_fonts.sort();
-    missing_shx_fonts
 }
 
 /// Counts of custom/proxy entities actually resolved during active layout extraction.
@@ -360,11 +304,10 @@ pub(crate) fn collect_inspect_diagnostics(
     );
     let xref_status = fidelity_ext::collect_xref_status_rs(ctx.doc, input.path);
 
-    let missing_shx_fonts = collect_missing_shx_fonts(
+    // The same rule as the `missing_shx_fonts(N)` reason of `render`.
+    let missing_shx_fonts = crate::shx_font::find_missing_render_shx_fonts_with_registry(
         ctx.doc,
         &ctx.decode_ctx.shx_registry,
-        &accum.referenced_styles,
-        &accum.entity_types,
     );
     let calibrated_scale = compute_calibrated_scale_from_dims(&accum.dims);
     let raw_unit_mismatch = detect_unit_mismatch_from_texts(

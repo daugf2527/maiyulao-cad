@@ -23,6 +23,16 @@ fn inspect(path: &Path) -> Value {
     run(&["inspect", path_str(path), "--json"])["inspect"].take()
 }
 
+fn missing_font_reasons(output: &Value) -> Vec<&str> {
+    output["degraded_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|r| r.starts_with("missing_shx_fonts("))
+        .collect()
+}
+
 /// An AcGi stream with a rectangle (record 6) and one Unicode text (record 36).
 fn proxy_graphics(text: &str) -> Vec<u8> {
     let corners = [
@@ -133,4 +143,48 @@ fn decoded_object_with_a_class_banner_needs_no_oda_fallback() {
         "{out}"
     );
     assert_eq!(out["needs_oda_fallback"], false, "{out}");
+}
+
+const TWO_FONTS_DXF: &str = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n\
+    0\nSECTION\n2\nTABLES\n\
+    0\nTABLE\n2\nSTYLE\n5\n3\n70\n2\n\
+    0\nSTYLE\n5\n51\n2\nNOTE\n70\n0\n40\n0\n41\n1\n50\n0\n71\n0\n42\n3\n3\nabsent_note_741.shx\n4\n\n\
+    0\nSTYLE\n5\n52\n2\nDIMTXT\n70\n0\n40\n0\n41\n1\n50\n0\n71\n0\n42\n3\n3\nabsent_dim_741.shx\n4\n\n\
+    0\nENDTAB\n\
+    0\nTABLE\n2\nDIMSTYLE\n5\nA\n70\n1\n\
+    0\nDIMSTYLE\n105\n53\n2\nD1\n70\n0\n140\n3\n340\n52\n\
+    0\nENDTAB\n0\nENDSEC\n\
+    0\nSECTION\n2\nENTITIES\n\
+    0\nTEXT\n5\n61\n8\n0\n7\nNOTE\n10\n0\n20\n20\n30\n0\n40\n3\n1\nA\n";
+const DIMENSION_DXF: &str = "0\nDIMENSION\n5\n62\n100\nAcDbEntity\n8\n0\n100\nAcDbDimension\n\
+    10\n100\n20\n10\n30\n0\n11\n50\n21\n10\n31\n0\n70\n32\n3\nD1\n\
+    100\nAcDbAlignedDimension\n13\n0\n23\n0\n33\n0\n14\n100\n24\n0\n34\n0\n50\n0\n\
+    100\nAcDbRotatedDimension\n";
+
+/// `inspect` and `render` count the missing fonts by one rule (#741).
+#[test]
+fn inspect_and_render_agree_on_missing_shx_fonts() {
+    let ws = hermetic_tempdir();
+    for (name, dimension, fonts) in [
+        ("text_only", "", json!(["absent_note_741.shx"])),
+        (
+            "with_dimension",
+            DIMENSION_DXF,
+            json!(["absent_dim_741.shx", "absent_note_741.shx"]),
+        ),
+    ] {
+        let dxf = ws.path().join(format!("{name}.dxf"));
+        std::fs::write(
+            &dxf,
+            format!("{TWO_FONTS_DXF}{dimension}0\nENDSEC\n0\nEOF\n"),
+        )
+        .unwrap();
+        let png = ws.path().join(format!("{name}.png"));
+        let inspected = inspect(&dxf);
+        let rendered = run(&["render", path_str(&dxf), "-o", path_str(&png), "--json"]);
+        assert_eq!(inspected["missing_shx_fonts"], fonts, "{name}");
+        let expected = format!("missing_shx_fonts({})", fonts.as_array().unwrap().len());
+        assert_eq!(missing_font_reasons(&inspected), [&expected], "{name}");
+        assert_eq!(missing_font_reasons(&rendered), [&expected], "{name}");
+    }
 }

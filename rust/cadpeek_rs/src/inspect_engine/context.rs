@@ -1,5 +1,5 @@
 use acadrust::{CadDocument, Handle};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -245,7 +245,6 @@ pub(crate) struct ExtractionAccum {
     pub entity_rows: Vec<EntityRow>,
     pub entity_rows_total: usize,
     pub geom_anchors: Vec<GeomAnchorEntry>,
-    pub referenced_styles: HashSet<String>,
     pub spline_error_counts: BTreeMap<&'static str, usize>,
 }
 
@@ -275,7 +274,6 @@ impl ExtractionAccum {
             entity_rows: Vec::with_capacity(if retain_rows { ent_count } else { 0 }),
             entity_rows_total: 0,
             geom_anchors: Vec::with_capacity(ent_count.min(8192)),
-            referenced_styles: HashSet::new(),
             spline_error_counts: BTreeMap::new(),
         }
     }

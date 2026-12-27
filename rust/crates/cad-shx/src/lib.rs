@@ -1199,7 +1199,7 @@ pub fn find_missing_shx_fonts_with_registry(
     missing_shx_fonts(doc, reg, false)
 }
 
-/// Only omit unused styles from render warnings when all font references are direct.
+/// Only omit unused styles from `inspect` and `render` warnings when all font references are direct.
 pub fn find_missing_render_shx_fonts_with_registry(
     doc: &CadDocument,
     reg: &ShxFontRegistry,
