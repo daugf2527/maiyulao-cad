@@ -732,9 +732,8 @@ pub fn mtext_visual_corners_2d_with_font(
             .0
         },
     );
-    let txt = cad_kernel::mtext::plain_mtext(&parsed);
-    let trimmed = txt.trim();
-    if trimmed.is_empty() {
+    let raw_lines = cad_kernel::mtext::mtext_lines_preserving_blanks(&parsed);
+    if raw_lines.is_empty() {
         return None;
     }
     let base_h = m.height.abs().max(1e-12);
@@ -751,7 +750,7 @@ pub fn mtext_visual_corners_2d_with_font(
         AttachmentPoint::BottomCenter => (0.5, 0.0),
         AttachmentPoint::BottomRight => (1.0, 0.0),
     };
-    let raw_lines: Vec<&str> = trimmed.lines().collect();
+    let clamped_wf = cad_kernel::clamp_cad_width_factor(eff_wf);
     let max_line_w = raw_lines
         .iter()
         .map(|l| estimate_cad_text_width(l.trim(), h, eff_wf))
@@ -760,14 +759,15 @@ pub fn mtext_visual_corners_2d_with_font(
     let (vis_w, n_lines) = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
         let mut wrapped = 0usize;
         for l in &raw_lines {
-            let lw = estimate_cad_text_width(l.trim(), h, eff_wf);
-            wrapped += ((lw / m.rectangle_width).ceil() as usize).max(1);
+            wrapped += cad_kernel::wrap_line_count(l.trim(), m.rectangle_width, |ch| {
+                cad_kernel::cad_char_em_advance(ch) * h * clamped_wf
+            });
         }
         (max_line_w.min(m.rectangle_width), wrapped.max(1))
     } else {
         (max_line_w, raw_lines.len().max(1))
     };
-    let total_h = (n_lines as f64) * h * 1.25;
+    let total_h = cad_kernel::mtext_total_height(h, n_lines, m.line_spacing_style, m.line_spacing_factor);
     let lx0 = -align_x * vis_w;
     let lx1 = (1.0 - align_x) * vis_w;
     let ly0 = -align_y * total_h;
