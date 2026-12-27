@@ -647,6 +647,9 @@ struct QueryRowArgs {
     /// With --json: add the color, linetype and lineweight stored on each object (`own`), before ByLayer and ByBlock are resolved
     #[arg(long)]
     include_properties: bool,
+    /// With --json: include raw unstripped `raw_text` on formatted MTEXT, TOLERANCE and ProxyText rows
+    #[arg(long)]
+    include_raw_text: bool,
 }
 
 #[derive(Args)]
@@ -3010,7 +3013,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             text,
             regex,
             instances,
-            rows: QueryRowArgs { include_blocks, include_properties },
+            rows: QueryRowArgs { include_blocks, include_properties, include_raw_text },
             count_only,
             group_by,
             suggest_links,
@@ -3050,6 +3053,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                     || instances
                     || include_blocks
                     || include_properties
+                    || include_raw_text
                     || count_only
                     || group_by.is_some()
                     || like_bbox.is_some()
@@ -3239,7 +3243,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                     include_occluded, include_hidden_layers: include_hidden,
                 },
                 cursor: _rust_core::scene_ir::PageCursor::new(offset, limit),
-                include_points, instances,
+                include_points, include_raw_text, instances,
             };
             if layout.eq_ignore_ascii_case("all") {
                 let (count, val) = command_dispatch::query::query_all_layouts(&file, &opts, bounds)?;

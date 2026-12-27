@@ -251,6 +251,7 @@ pub struct QueryPage<'a> {
     text: Option<(&'a str, bool)>,
     /// The drawing of the scene, kept to report the values stored on its objects.
     properties: Option<Arc<crate::doc_loader::CachedCadDoc>>,
+    include_raw_text: bool,
 }
 
 impl<'a> QueryPage<'a> {
@@ -308,7 +309,13 @@ impl<'a> QueryPage<'a> {
             block,
             text,
             properties: None,
+            include_raw_text: false,
         })
+    }
+
+    pub fn with_raw_text(mut self, include: bool) -> Self {
+        self.include_raw_text = include;
+        self
     }
 
     /// Report the color, linetype and lineweight stored on the object of each row. `file` and
@@ -397,6 +404,7 @@ impl<'a> QueryPage<'a> {
             QueryEntity {
                 entity,
                 include_points: points,
+                include_raw_text: self.include_raw_text,
                 viewport_ref: source::viewport_ref(&self.scene, index),
                 layer_hidden,
                 layer_frozen,
