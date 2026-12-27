@@ -470,11 +470,8 @@ impl Batch {
             if raw.get("handle_hex").is_some() {
                 return Err("use ref or handle_hex".into());
             }
-            let h = self
-                .aliases
-                .get(key.as_str().ok_or("invalid ref")?)
-                .ok_or("unknown or forward ref")?;
-            raw["handle_hex"] = json!(hex(*h));
+            let h = self.reference(key.as_str().ok_or("invalid ref")?)?;
+            raw["handle_hex"] = json!(hex(h));
         } else if !self.editing && raw.get("handle_hex").is_some() {
             return Err("create requires a previous id".into());
         }
