@@ -303,7 +303,7 @@ impl ActiveClip {
         self.boundary_meets_box(bbox) || self.passes(bbox[0], bbox[1])
     }
 
-    pub(super) fn contains_box(&self, bbox: [f64; 4]) -> bool {
+    pub fn contains_box(&self, bbox: [f64; 4]) -> bool {
         // A box disjoint from the ring has a constant inside/outside classification.
         !self.boundary_meets_box(bbox) && self.passes(bbox[0], bbox[1])
     }
