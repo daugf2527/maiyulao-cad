@@ -185,7 +185,7 @@ fn other_values_are_still_refused() {
     let dir = hermetic_tempdir();
     let (src, line) = red_line(dir.path(), "dxf");
     let out = dir.path().join("out.dxf");
-    let color = "color must be 1..255, \"ByLayer\" or \"ByBlock\"";
+    let color = "color must be 1..255, \"ByLayer\", \"ByBlock\", or { rgb: [r, g, b] }";
     for (values, reason) in [
         (json!({"color": 0}), color),
         (json!({"color": 256}), color),
