@@ -17,6 +17,59 @@ function __isFiniteNum(v) {
   return typeof v === "number" && Number.isFinite(v);
 }
 
+const __COMMON_OPT_KEYS = ["layer", "color", "linetype", "lineweight", "id"];
+
+function __checkColor(val, label) {
+  if (__isFiniteNum(val)) {
+    if (!Number.isInteger(val) || val < 1 || val > 255) {
+      throw new CoachError("COACH_INVALID_COLOR", label + " numeric color must be an ACI integer in 1..255", {
+        actual: val,
+      });
+    }
+    return val;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim().toLowerCase();
+    if (trimmed === "bylayer") return "ByLayer";
+    if (trimmed === "byblock") return "ByBlock";
+  }
+  throw new CoachError("COACH_INVALID_COLOR", label + " must be an ACI integer (1..255), 'ByLayer', or 'ByBlock'", {
+    actual: val,
+  });
+}
+
+function __checkKeys(method, opts, allowed) {
+  if (opts === undefined || opts === null) return;
+  if (typeof opts !== "object" || Array.isArray(opts)) {
+    throw new CoachError("COACH_INVALID_OPTIONS", method + " options must be a plain object", {
+      actual: opts,
+    });
+  }
+  const keys = Object.keys(opts);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (allowed.indexOf(k) === -1) {
+      throw new CoachError(
+        "COACH_UNKNOWN_OPTION",
+        method + "(): unknown option '" + k + "' (allowed: " + allowed.join(", ") + ")",
+        { method: method, option: k, allowed: allowed }
+      );
+    }
+  }
+}
+
+function __commonOptsOnly(opts, extra) {
+  const out = {};
+  if (opts && typeof opts === "object") {
+    for (let i = 0; i < __COMMON_OPT_KEYS.length; i++) {
+      const k = __COMMON_OPT_KEYS[i];
+      if (opts[k] !== undefined) out[k] = opts[k];
+    }
+  }
+  if (extra && typeof extra === "object") Object.assign(out, extra);
+  return out;
+}
+
 function __isSnapExpr(pt) {
   return !!(pt && typeof pt === "object" && !Array.isArray(pt) && typeof pt.snap === "string");
 }
@@ -385,14 +438,18 @@ class Drawing {
 
   _applyCommon(ent, opts) {
     if (!opts) return ent;
-    if (opts.layer) {
-      this._ensureLayer(opts.layer);
-      ent.layer = opts.layer;
+    if (opts.layer !== undefined) {
+      if (typeof opts.layer === "string" && opts.layer.length > 0) {
+        this._ensureLayer(opts.layer);
+        ent.layer = opts.layer;
+      } else {
+        throw new CoachError("COACH_INVALID_LAYER", "layer must be a non-empty string", { actual: opts.layer });
+      }
     }
-    if (__isFiniteNum(opts.color)) ent.color = opts.color;
-    if (opts.linetype) ent.linetype = opts.linetype;
+    if (opts.color !== undefined) ent.color = __checkColor(opts.color, "color");
+    if (opts.linetype !== undefined) ent.linetype = opts.linetype;
     if (opts.lineweight !== undefined) ent.lineweight = opts.lineweight;
-    if (opts.id) ent.id = opts.id;
+    if (opts.id !== undefined) ent.id = opts.id;
     return ent;
   }
 
@@ -403,11 +460,22 @@ class Drawing {
       });
     }
     const o = opts || {};
+    __checkKeys("layer", opts, ["color", "linetype", "lineweight", "plot"]);
     const spec = this._layers[name] || { name: name, color: 7 };
-    if (__isFiniteNum(o.color)) spec.color = o.color;
-    if (o.linetype) spec.linetype = o.linetype;
+    if (o.color !== undefined) {
+      if (!__isFiniteNum(o.color) || !Number.isInteger(o.color) || o.color < 1 || o.color > 255) {
+        throw new CoachError("COACH_INVALID_COLOR", "layer color must be an ACI integer in 1..255", { actual: o.color });
+      }
+      spec.color = o.color;
+    }
+    if (o.linetype !== undefined) spec.linetype = o.linetype;
     if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
-    if (typeof o.plot === "boolean") spec.plot = o.plot;
+    if (o.plot !== undefined) {
+      if (typeof o.plot !== "boolean") {
+        throw new CoachError("COACH_INVALID_OPTIONS", "layer.plot must be a boolean", { actual: o.plot });
+      }
+      spec.plot = o.plot;
+    }
     if (this._layerOrder.indexOf(name) === -1) {
       this._layerOrder.push(name);
     }
@@ -423,6 +491,7 @@ class Drawing {
       throw new CoachError("COACH_INVALID_LINETYPE", "linetype pattern must be a non-empty number array");
     }
     const o = opts || {};
+    __checkKeys("linetype", opts, ["description"]);
     const spec = { name: name, pattern: pattern };
     if (typeof o.description === "string") spec.description = o.description;
     this._linetypes.push(spec);
@@ -434,6 +503,7 @@ class Drawing {
       throw new CoachError("COACH_INVALID_STYLE", "dimStyle name must be a non-empty string");
     }
     const o = opts || {};
+    __checkKeys("dimStyle", opts, ["text_height", "arrow_size", "arrow_type", "extension_offset", "extension_length", "text_gap", "decimals"]);
     const spec = { name: name, text_height: __checkPos(o.text_height, "dimStyle.text_height") };
     if (__isFiniteNum(o.arrow_size)) spec.arrow_size = o.arrow_size;
     if (typeof o.arrow_type === "string") spec.arrow_type = o.arrow_type;
@@ -450,6 +520,7 @@ class Drawing {
       throw new CoachError("COACH_INVALID_STYLE", "textStyle name must be a non-empty string");
     }
     const o = opts || {};
+    __checkKeys("textStyle", opts, ["font_file", "bigfont_file", "big_font_file", "width_factor"]);
     const spec = { name: name };
     if (typeof o.font_file === "string") spec.font_file = o.font_file;
     if (typeof o.bigfont_file === "string") spec.bigfont_file = o.bigfont_file;
@@ -464,6 +535,7 @@ class Drawing {
       throw new CoachError("COACH_INVALID_LAYOUT", "layout name must be a non-empty string");
     }
     const o = opts || {};
+    __checkKeys("layout", opts, ["plot_lineweights", "plot_scale", "plot_style", "plot_offset_mm"]);
     const spec = {
       name: name,
       paper_mm: __checkPt(paperMm, "layout.paperMm"),
@@ -487,6 +559,7 @@ class Drawing {
       if (x1 - x1 !== 0 || y1 - y1 !== 0 || x2 - x2 !== 0 || y2 - y2 !== 0) {
         throw new CoachError("COACH_INVALID_POINT", "line coordinates must be finite numbers");
       }
+      __checkKeys("line", opts, __COMMON_OPT_KEYS);
       const ent = { type: "line", from: [x1, y1], to: [x2, y2] };
       if (opts) this._applyCommon(ent, opts);
       this._entities.push(ent);
@@ -502,7 +575,9 @@ class Drawing {
       fromPt = __checkPt(x1, "line.from");
       toPt = __checkPt(y1, "line.to");
       o = x2;
+      __checkKeys("line", o, __COMMON_OPT_KEYS);
     } else if (x1 && typeof x1 === "object") {
+      __checkKeys("line", x1, ["from", "to"].concat(__COMMON_OPT_KEYS));
       fromPt = __checkPt(x1.from, "line.from");
       toPt = __checkPt(x1.to, "line.to");
       o = x1;
@@ -510,6 +585,7 @@ class Drawing {
       fromPt = __checkPt([x1, y1], "line.from");
       toPt = __checkPt([x2, y2], "line.to");
       o = opts;
+      __checkKeys("line", o, __COMMON_OPT_KEYS);
     }
     this._pushEntity(this._applyCommon({ type: "line", from: fromPt, to: toPt }, o));
     return this;
@@ -523,7 +599,9 @@ class Drawing {
       center = __checkPt(cx, "circle.center");
       radius = __checkPos(cy, "circle.radius");
       o = r;
+      __checkKeys("circle", o, __COMMON_OPT_KEYS);
     } else if (cx && typeof cx === "object") {
+      __checkKeys("circle", cx, ["center", "radius"].concat(__COMMON_OPT_KEYS));
       center = __checkPt(cx.center, "circle.center");
       radius = __checkPos(cx.radius, "circle.radius");
       o = cx;
@@ -531,6 +609,7 @@ class Drawing {
       center = __checkPt([cx, cy], "circle.center");
       radius = __checkPos(r, "circle.radius");
       o = opts;
+      __checkKeys("circle", o, __COMMON_OPT_KEYS);
     }
     this._pushEntity(this._applyCommon({ type: "circle", center: center, radius: radius }, o));
     return this;
@@ -555,6 +634,7 @@ class Drawing {
       eDeg = endDeg;
       o = opts;
     }
+    __checkKeys("arc", o, __COMMON_OPT_KEYS);
     if (!__isFiniteNum(sDeg) || !__isFiniteNum(eDeg)) {
       throw new CoachError("COACH_INVALID_ARC", "arc startDeg and endDeg must be finite numbers");
     }
@@ -608,6 +688,7 @@ class Drawing {
 
   polyline(points, opts) {
     const o = opts || {};
+    __checkKeys("polyline", opts, ["closed", "bulges"].concat(__COMMON_OPT_KEYS));
     if (!Array.isArray(points) || points.length < 2) {
       throw new CoachError("COACH_INVALID_POLYLINE", "polyline requires at least 2 points", {
         actual: points ? points.length : 0,
@@ -625,21 +706,25 @@ class Drawing {
 
   offsetPolyline(points, delta, opts) {
     const o = opts || {};
+    __checkKeys("offsetPolyline", opts, ["closed", "join", "miter_limit", "round_step_deg", "draw"].concat(__COMMON_OPT_KEYS));
     const closed = o.closed !== undefined ? !!o.closed : true;
     const res = offsetPolygon(points, delta, Object.assign({}, o, { closed: closed }));
+    const drawOpts = __commonOptsOnly(o, { closed: closed });
     for (let i = 0; i < res.contours.length; i++) {
-      this.polyline(res.contours[i], Object.assign({}, o, { closed: closed }));
+      this.polyline(res.contours[i], drawOpts);
     }
     return this;
   }
 
   offsetPolygon(points, delta, opts) {
     const o = opts || {};
+    __checkKeys("offsetPolygon", opts, ["closed", "join", "miter_limit", "round_step_deg", "draw"].concat(__COMMON_OPT_KEYS));
     const closed = o.closed !== undefined ? !!o.closed : true;
     const res = offsetPolygon(points, delta, Object.assign({}, o, { closed: closed }));
     if (o.draw !== false) {
+      const drawOpts = __commonOptsOnly(o, { closed: closed });
       for (let i = 0; i < res.contours.length; i++) {
-        this.polyline(res.contours[i], Object.assign({}, o, { closed: closed }));
+        this.polyline(res.contours[i], drawOpts);
       }
     }
     return res;
@@ -647,13 +732,15 @@ class Drawing {
 
   booleanPolygons(op, subject, clip, opts) {
     const o = opts || {};
+    __checkKeys("booleanPolygons", opts, ["draw"].concat(__COMMON_OPT_KEYS));
     const res = booleanPolygons(op, subject, clip);
     if (o.draw !== false && (o.draw === true || o.layer !== undefined || o.color !== undefined)) {
+      const drawOpts = __commonOptsOnly(o, { closed: true });
       for (let i = 0; i < res.polygons.length; i++) {
         const poly = res.polygons[i];
-        this.polyline(poly.exterior, Object.assign({}, o, { closed: true }));
+        this.polyline(poly.exterior, drawOpts);
         for (let h = 0; h < poly.holes.length; h++) {
-          this.polyline(poly.holes[h], Object.assign({}, o, { closed: true }));
+          this.polyline(poly.holes[h], drawOpts);
         }
       }
     }
@@ -662,6 +749,11 @@ class Drawing {
 
   autoLayoutLabels(labels, opts) {
     const o = opts || {};
+    __checkKeys("autoLayoutLabels", opts, [
+      "mode", "bounds", "margin", "seed", "max_iterations", "leader_threshold",
+      "obstacles", "include_entities", "draw", "draw_leaders", "layer",
+      "leader_layer", "leaderLayer", "color", "leader_color", "text_height",
+    ]);
     let res;
     if (o.include_entities !== false) {
       this._flushChunk();
@@ -713,6 +805,7 @@ class Drawing {
       val = String(value);
       o = opts || {};
     }
+    __checkKeys("text", o, ["height", "rotation_deg", "rotation", "justify", "align", "style"].concat(__COMMON_OPT_KEYS));
     const height = __isFiniteNum(o.height) && o.height > 0 ? o.height : 2.5;
     const ent = {
       type: "text",
@@ -744,6 +837,7 @@ class Drawing {
       val = String(value);
       o = opts || {};
     }
+    __checkKeys("mtext", o, ["height", "width", "rotation_deg", "rotation", "style"].concat(__COMMON_OPT_KEYS));
     const height = __isFiniteNum(o.height) && o.height > 0 ? o.height : 2.5;
     const width = __isFiniteNum(o.width) && o.width >= 0 ? o.width : 0;
     const ent = {
@@ -788,6 +882,11 @@ class Drawing {
       ratio = ry / rx;
     }
     const ent = { type: "ellipse", center: c, major_axis: majorAxis, ratio: ratio };
+    __checkKeys("ellipse", o, [
+      "rotationDeg", "rotation_deg", "startAngleDeg", "start_angle_deg",
+      "endAngleDeg", "end_angle_deg", "startParamRad", "start_parameter",
+      "endParamRad", "end_parameter",
+    ].concat(__COMMON_OPT_KEYS));
     const sDeg = o.startAngleDeg !== undefined ? o.startAngleDeg : o.start_angle_deg;
     const eDeg = o.endAngleDeg !== undefined ? o.endAngleDeg : o.end_angle_deg;
     const sRad = o.startParamRad !== undefined ? o.startParamRad : o.start_parameter;
@@ -809,6 +908,9 @@ class Drawing {
 
   splineFit(fitPoints, opts) {
     const o = opts || {};
+    __checkKeys("splineFit", opts, [
+      "mode", "closed", "startTangent", "start_tangent", "endTangent", "end_tangent", "parameterization",
+    ].concat(__COMMON_OPT_KEYS));
     if (!Array.isArray(fitPoints) || fitPoints.length < 2) {
       throw new CoachError("COACH_INVALID_SPLINE", "splineFit requires at least 2 fit points");
     }
@@ -823,6 +925,9 @@ class Drawing {
 
   splineControl(controlPoints, opts) {
     const o = opts || {};
+    __checkKeys("splineControl", opts, [
+      "mode", "degree", "closed", "periodic", "knots", "weights",
+    ].concat(__COMMON_OPT_KEYS));
     if (!Array.isArray(controlPoints) || controlPoints.length < 2) {
       throw new CoachError("COACH_INVALID_SPLINE", "splineControl requires at least 2 control points");
     }
@@ -886,6 +991,12 @@ class Drawing {
 
   hatch(boundary, opts) {
     const o = opts || {};
+    __checkKeys("hatch", opts, [
+      "associative", "holeRefs", "hole_refs", "holes", "bulges",
+      "hole_bulges", "holeBulges", "hole_edges", "holeEdges",
+      "pattern", "scale", "pattern_scale", "angleDeg", "pattern_angle",
+      "origin", "style", "double", "customLines", "pattern_lines", "gradient",
+    ].concat(__COMMON_OPT_KEYS));
     const self = this;
     if (boundary && __isPath(boundary)) {
       if (!boundary.isClosed()) {
@@ -995,12 +1106,14 @@ class Drawing {
       at = __checkPt([x, y], "point.at");
       o = opts || {};
     }
+    __checkKeys("point", o, __COMMON_OPT_KEYS);
     this._pushEntity(this._applyCommon({ type: "point", at: at }, o));
     return this;
   }
 
   wipeout(points, opts) {
     const o = opts || {};
+    __checkKeys("wipeout", opts, ["show_frame"].concat(__COMMON_OPT_KEYS));
     if (!Array.isArray(points) || points.length < 3) {
       throw new CoachError("COACH_INVALID_WIPEOUT", "wipeout requires at least 3 boundary points");
     }
@@ -1023,6 +1136,7 @@ class Drawing {
       at = __checkPt([x, y], "attdef.at");
       o = opts || {};
     }
+    __checkKeys("attdef", o, ["height", "default", "rotation_deg", "rotation", "invisible", "prompt", "style"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "attdef",
       tag: String(tag),
@@ -1040,6 +1154,7 @@ class Drawing {
 
   leader(points, opts) {
     const o = opts || {};
+    __checkKeys("leader", opts, ["style", "arrow"].concat(__COMMON_OPT_KEYS));
     if (!Array.isArray(points) || points.length < 2) {
       throw new CoachError("COACH_INVALID_LEADER", "leader requires at least 2 points");
     }
@@ -1055,6 +1170,7 @@ class Drawing {
 
   multileader(points, at, value, opts) {
     const o = opts || {};
+    __checkKeys("multileader", opts, ["height", "arrow_size"].concat(__COMMON_OPT_KEYS));
     if (!Array.isArray(points) || points.length < 1) {
       throw new CoachError("COACH_INVALID_MULTILEADER", "multileader requires at least 1 tip point");
     }
@@ -1075,6 +1191,7 @@ class Drawing {
 
   table(at, cells, opts) {
     const o = opts || {};
+    __checkKeys("table", opts, ["row_height", "column_width", "column_widths"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "table",
       at: __checkPt(at, "table.at"),
@@ -1089,6 +1206,7 @@ class Drawing {
 
   alignedDim(p1, p2, opts) {
     const o = opts || {};
+    __checkKeys("alignedDim", opts, ["of", "offset", "dim_line_point", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
     const ent = { type: "dimension", mode: "aligned" };
     if (o.of !== undefined) {
       ent.of = __refId(o.of);
@@ -1124,6 +1242,7 @@ class Drawing {
       ent.of = __refId(targetOrCenter);
       o = optsOrRim || {};
     }
+    __checkKeys(mode + "Dim", o, ["parameter", "offset", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
     if (__isFiniteNum(o.parameter)) ent.parameter = o.parameter;
     if (__isFiniteNum(o.offset)) ent.offset = o.offset;
     if (o.text !== undefined) ent.text_override = String(o.text);
@@ -1135,6 +1254,7 @@ class Drawing {
 
   angularDim(vertex, p1, p2, opts) {
     const o = opts || {};
+    __checkKeys("angularDim", opts, ["offset", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "dimension",
       mode: "angular",
@@ -1188,6 +1308,7 @@ class Drawing {
 
   fillet(a, b, radius, opts) {
     const o = opts || {};
+    __checkKeys("fillet", opts, ["picks", "id"]);
     const op = { op: "fillet", refs: [__deriveRef(a), __deriveRef(b)], radius: radius };
     if (Array.isArray(o.picks)) op.picks = o.picks.map(function (p, i) { return __checkPt(p, "fillet.picks[" + i + "]"); });
     if (o.id) op.id = String(o.id);
@@ -1196,6 +1317,7 @@ class Drawing {
 
   chamfer(a, b, distance, opts) {
     const o = opts || {};
+    __checkKeys("chamfer", opts, ["distance2", "picks", "id"]);
     const op = { op: "chamfer", refs: [__deriveRef(a), __deriveRef(b)], distance: distance };
     if (__isFiniteNum(o.distance2)) op.distance2 = o.distance2;
     if (Array.isArray(o.picks)) op.picks = o.picks.map(function (p, i) { return __checkPt(p, "chamfer.picks[" + i + "]"); });
@@ -1205,6 +1327,7 @@ class Drawing {
 
   offset(target, distance, side, opts) {
     const o = opts || {};
+    __checkKeys("offset", opts, ["id"]);
     const op = { op: "offset", ref: __deriveRef(target), distance: distance, side: String(side) };
     if (o.id) op.id = String(o.id);
     return this._pushDeriveOp(op);
@@ -1212,6 +1335,7 @@ class Drawing {
 
   trim(target, against, pick, opts) {
     const o = opts || {};
+    __checkKeys("trim", opts, ["id"]);
     const list = Array.isArray(against) ? against : [against];
     const op = { op: "trim", ref: __deriveRef(target), against: list.map(__refId), pick: __checkPt(pick, "trim.pick") };
     if (o.id) op.id = String(o.id);
@@ -1220,6 +1344,7 @@ class Drawing {
 
   extend(target, to, opts) {
     const o = opts || {};
+    __checkKeys("extend", opts, ["end", "id"]);
     const op = { op: "extend", ref: __deriveRef(target), to: __refId(to) };
     if (typeof o.end === "string") op.end = o.end;
     if (o.id) op.id = String(o.id);
@@ -1228,6 +1353,7 @@ class Drawing {
 
   breakAt(target, at, opts) {
     const o = opts || {};
+    __checkKeys("breakAt", opts, ["to", "id"]);
     const op = { op: "break", ref: __deriveRef(target), at: __checkPt(at, "breakAt.at") };
     if (o.to !== undefined) op.to = __checkPt(o.to, "breakAt.to");
     if (o.id) op.id = String(o.id);
@@ -1236,6 +1362,7 @@ class Drawing {
 
   mirror(targets, axis, opts) {
     const o = opts || {};
+    __checkKeys("mirror", opts, ["keep_source", "id"]);
     const list = Array.isArray(targets) ? targets : [targets];
     const op = {
       op: "mirror",
@@ -1249,6 +1376,7 @@ class Drawing {
 
   array(target, rows, cols, spacing, opts) {
     const o = opts || {};
+    __checkKeys("array", opts, ["id"]);
     const op = {
       op: "array",
       ref: __deriveRef(target),
@@ -1262,6 +1390,7 @@ class Drawing {
 
   join(targets, opts) {
     const o = opts || {};
+    __checkKeys("join", opts, ["tolerance", "result", "id"]);
     const list = Array.isArray(targets) ? targets : [targets];
     const op = { op: "join", refs: list.map(__deriveRef) };
     if (__isFiniteNum(o.tolerance)) op.tolerance = o.tolerance;
@@ -1283,6 +1412,7 @@ class Drawing {
       toPt = __checkPt([optsOrX2, y2], "linearDim.to");
       o = opts || {};
     }
+    __checkKeys("linearDim", o, ["offset", "axis", "mode", "dim_line_point", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "dimension",
       from: fromPt,
@@ -1342,6 +1472,7 @@ class Drawing {
       throw new CoachError("COACH_INVALID_BLOCK", "block name must be a non-empty string");
     }
     const o = opts || {};
+    __checkKeys("block", opts, ["base_point"]);
     let ents;
     if (typeof builderOrEntities === "function") {
       const sub = new Drawing({ units: this.units, _collector: true });
@@ -1374,6 +1505,7 @@ class Drawing {
       at = __checkPt([x, y], "insert.at");
       o = opts || {};
     }
+    __checkKeys("insert", o, ["rotation_deg", "rotation", "scale", "scale_x", "scale_y", "attrs", "attributes"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "insert",
       block: blockName,
