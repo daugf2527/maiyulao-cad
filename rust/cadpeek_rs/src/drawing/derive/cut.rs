@@ -3,10 +3,15 @@ use super::super::geometry::{offset_polyline, translated};
 use super::{coords, insert, point, replace, segment, Batch, Path, EPS};
 use acadrust::{entities::Arc, xdata::XDataValue, CadDocument, EntityType, Handle, LwPolyline, Vector2};
 use cad_kernel::curves::biarc::arc_sweep_to_bulge;
+use cad_kernel::transform::Mat4;
 use cavalier_contours::polyline::PlineSource;
-use kurbo::{Line, Point};
+use kurbo::{Line, Point, Vec2};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::f64::consts::TAU;
+
+const MAX_EDGE_CELLS: usize = 1024;
+const MAX_EDGE_SPANS: usize = 10_000;
 
 pub(in crate::drawing) fn simple(p: &LwPolyline) -> Result<(), String> {
     if p.vertices
@@ -71,6 +76,184 @@ pub(super) fn check_cutters(against: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+struct EdgeCollectCtx {
+    stack: Vec<String>,
+    paths: Vec<Path>,
+    total_spans: usize,
+    skipped_ellipse: bool,
+}
+
+fn mat_is_planar(m: &Mat4) -> bool {
+    let a = &m.0;
+    a[2].abs() <= EPS
+        && a[6].abs() <= EPS
+        && a[8].abs() <= EPS
+        && a[9].abs() <= EPS
+        && a[11].abs() <= EPS
+}
+
+fn transform_path(
+    local: &Path,
+    mat: &Mat4,
+    ctx: &mut EdgeCollectCtx,
+) -> Result<(), crate::CadError> {
+    if !mat_is_planar(mat) {
+        return Ok(());
+    }
+    let pt = |(x, y): (f64, f64)| Point::new(x, y);
+    let o = pt(mat.apply_xy(0.0, 0.0));
+    let px = pt(mat.apply_xy(1.0, 0.0));
+    let py = pt(mat.apply_xy(0.0, 1.0));
+    let col_x = px - o;
+    let col_y = py - o;
+    let (lx, ly) = (col_x.hypot(), col_y.hypot());
+    let tol = EPS * lx.max(ly).max(1.0);
+    let is_sim = lx > EPS && ly > EPS && (lx - ly).abs() <= tol && col_x.dot(col_y).abs() <= EPS * lx * ly;
+    let det = col_x.cross(col_y);
+    for span in &local.spans {
+        let a = pt(mat.apply_xy(span.chord.p0.x, span.chord.p0.y));
+        let b = pt(mat.apply_xy(span.chord.p1.x, span.chord.p1.y));
+        let xformed = match span.arc {
+            None => span_new_line(a, b),
+            Some(arc) => {
+                if !is_sim {
+                    ctx.skipped_ellipse = true;
+                    continue;
+                }
+                let center = pt(mat.apply_xy(arc.center.x, arc.center.y));
+                let s_local = arc.center + Vec2::from_angle(arc.start_angle) * arc.radii.x;
+                let s_world = pt(mat.apply_xy(s_local.x, s_local.y));
+                let start = (s_world - center).atan2();
+                let (norm_start, norm_sweep, chord) = if det >= 0.0 {
+                    (start, arc.sweep_angle, Line::new(a, b))
+                } else {
+                    (start - arc.sweep_angle, arc.sweep_angle, Line::new(b, a))
+                };
+                let r = arc.radii.x * lx;
+                let xarc = kurbo::Arc::new(center, (r, r), norm_start, norm_sweep, 0.0);
+                super::super::geometry::Span { chord, arc: Some(xarc) }
+            }
+        };
+        if !xformed.valid(false) {
+            continue;
+        }
+        ctx.total_spans = ctx.total_spans.saturating_add(1);
+        if ctx.total_spans > MAX_EDGE_SPANS {
+            return Err(crate::CadError::invalid_args(
+                "block reference exceeds cutting-edge span budget",
+            ));
+        }
+        ctx.paths.push(Path { spans: vec![xformed], closed: false });
+    }
+    Ok(())
+}
+
+fn span_new_line(a: Point, b: Point) -> super::super::geometry::Span {
+    super::super::geometry::Span { chord: Line::new(a, b), arc: None }
+}
+
+fn collect_insert_paths(
+    doc: &CadDocument,
+    entity: &EntityType,
+    parent_mat: &Mat4,
+    depth: usize,
+    ctx: &mut EdgeCollectCtx,
+) -> Result<(), crate::CadError> {
+    let Some(ins) = cad_kernel::as_insert(entity) else {
+        return Ok(());
+    };
+    match cad_kernel::check_block_expand(depth, &ins.block_name, &ctx.stack) {
+        cad_kernel::BlockExpandGuard::Allow => {}
+        cad_kernel::BlockExpandGuard::EmptyName => {
+            return Err(crate::CadError::invalid_args("empty block name"))
+        }
+        cad_kernel::BlockExpandGuard::DepthExceeded => {
+            return Err(crate::CadError::invalid_args(
+                "nested block exceeds geometry budget or depth",
+            ))
+        }
+        cad_kernel::BlockExpandGuard::CycleDetected => {
+            return Err(crate::CadError::invalid_args(format!(
+                "cyclic block reference {}",
+                ins.block_name
+            )))
+        }
+    }
+    let Some(blk) = cad_kernel::resolve_insert_block(doc, ins) else {
+        return Err(crate::CadError::invalid_args(format!(
+            "unknown block {}",
+            ins.block_name
+        )));
+    };
+    let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
+        ins,
+        blk.base_point,
+        None,
+        cad_kernel::MAX_MINSERT_DIM,
+        MAX_EDGE_CELLS,
+    );
+    if truncated {
+        return Err(crate::CadError::invalid_args(
+            "block reference exceeds cutting-edge expansion budget",
+        ));
+    }
+    ctx.stack.push(ins.block_name.to_lowercase());
+    let res = (|| -> Result<(), crate::CadError> {
+        for cell in &cells {
+            let mat = parent_mat.mul(&cell.mat4);
+            for &h in &blk.entity_handles {
+                let Some(member) = doc.get_entity(h) else {
+                    continue;
+                };
+                if cad_kernel::is_insert(member) {
+                    collect_insert_paths(doc, member, &mat, depth + 1, ctx)?;
+                } else if let Ok(local) = Path::new(member) {
+                    transform_path(&local, &mat, ctx)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    ctx.stack.pop();
+    res
+}
+
+pub(super) fn edge_paths(
+    doc: &CadDocument,
+    batch: &Batch,
+    key: &str,
+) -> Result<Vec<Path>, crate::CadError> {
+    let source = batch.source(doc, key).map_err(crate::CadError::invalid_args)?;
+    if let Some(ins) = cad_kernel::as_insert(source) {
+        let (mut memo, mut depths, mut stack) = (HashMap::new(), HashMap::new(), Vec::new());
+        super::super::batch::expanded_block_cost(
+            doc,
+            &ins.block_name,
+            &mut memo,
+            &mut depths,
+            &mut stack,
+            0,
+        )
+        .map_err(crate::CadError::invalid_args)?;
+        let mut ctx = EdgeCollectCtx {
+            stack: Vec::new(),
+            paths: Vec::new(),
+            total_spans: 0,
+            skipped_ellipse: false,
+        };
+        collect_insert_paths(doc, source, &Mat4::IDENTITY, 0, &mut ctx)?;
+        if ctx.paths.is_empty() {
+            return Err(crate::CadError::invalid_args(if ctx.skipped_ellipse {
+                format!("block {key} has no usable XY curve edges (curved edges under non-uniform scale become ellipses)")
+            } else {
+                format!("block {key} has no usable XY curve edges")
+            }));
+        }
+        return Ok(ctx.paths);
+    }
+    Ok(vec![Path::new(source).map_err(crate::CadError::invalid_args)?])
+}
+
 pub(super) fn trim_interval(
     doc: &CadDocument,
     batch: &Batch,
@@ -82,11 +265,18 @@ pub(super) fn trim_interval(
     let n = path.spans.len() as f64;
     let mut cuts = if path.closed { vec![] } else { vec![0., n] };
     for key in against {
-        let hits = path.hits(&Path::new(batch.source(doc, &key)?)?)?;
-        if hits.is_empty() {
+        let edges = edge_paths(doc, batch, &key).map_err(|e| e.message().to_owned())?;
+        let mut hit_any = false;
+        for edge in &edges {
+            let hits = path.hits(edge)?;
+            if !hits.is_empty() {
+                hit_any = true;
+                cuts.extend(hits.into_iter().map(|hit| hit.first));
+            }
+        }
+        if !hit_any {
             return Err(format!("cutting edge {key} misses target"));
         }
-        cuts.extend(hits.into_iter().map(|hit| hit.first));
     }
     cuts.sort_by(f64::total_cmp);
     cuts.dedup_by(|a, b| (*a - *b).abs() <= EPS);
@@ -156,11 +346,10 @@ pub(super) fn split(
 
 pub(super) fn extend(
     source: &EntityType,
-    bound: &EntityType,
+    bounds: &[Path],
     end: Option<&str>,
 ) -> Result<EntityType, String> {
     let path = Path::new(source)?;
-    let boundary = Path::new(bound)?;
     if path.closed {
         return Err("closed curves have no extendable end".into());
     }
@@ -172,20 +361,22 @@ pub(super) fn extend(
         }
         let s = path.spans[i];
         let mut best = None;
-        for other in &boundary.spans {
-            for p in s.intersections(*other, true)? {
-                let mut t = s.parameter(p);
-                if let Some(arc) = s.arc {
-                    if t <= 1. {
-                        continue;
+        for boundary in bounds {
+            for other in &boundary.spans {
+                for p in s.intersections(*other, true)? {
+                    let mut t = s.parameter(p);
+                    if let Some(arc) = s.arc {
+                        if t <= 1. {
+                            continue;
+                        }
+                        if start {
+                            t -= TAU / arc.sweep_angle.abs()
+                        }
                     }
-                    if start {
-                        t -= TAU / arc.sweep_angle.abs()
+                    let extra = if start { -t } else { t - 1. };
+                    if extra > EPS && best.is_none_or(|(d, _)| extra < d) {
+                        best = Some((extra, t))
                     }
-                }
-                let extra = if start { -t } else { t - 1. };
-                if extra > EPS && best.is_none_or(|(d, _)| extra < d) {
-                    best = Some((extra, t))
                 }
             }
         }

@@ -413,7 +413,8 @@ pub(super) fn apply(
         } => {
             let h = handle(&handle_hex)?;
             let source = endpoint::target(doc, batch, h)?;
-            let extended = cut::extend(source, batch.source(doc, &to)?, end.as_deref())?;
+            let bounds = cut::edge_paths(doc, batch, &to).map_err(|e| e.message().to_owned())?;
+            let extended = cut::extend(source, &bounds, end.as_deref())?;
             replace(doc, h, extended)?;
             batch.modified.insert(h);
             vec![h]

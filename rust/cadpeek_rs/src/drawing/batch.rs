@@ -18,7 +18,7 @@ mod sequence;
 
 const MAX_EXPANDED_BLOCK_COST: usize = 500_000;
 
-fn expanded_block_cost(
+pub(super) fn expanded_block_cost(
     doc: &CadDocument,
     block_name: &str,
     memo: &mut HashMap<String, usize>,
