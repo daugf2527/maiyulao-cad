@@ -107,7 +107,7 @@ return d.save("ell.dxf");
         {
             let msg = shx["message"].as_str().unwrap_or("");
             assert!(
-                msg.contains("Noto Sans CJK") && msg.contains("does not block viewing"),
+                msg.contains("system CJK fonts") && msg.contains("--shx-dir"),
                 "unexpected missing_shx_fonts hint: {msg}"
             );
         }
@@ -144,7 +144,7 @@ return d.save("txt.dxf");
             .and_then(|h| h["message"].as_str())
             .expect("expected missing_shx_fonts entry in degraded_hints");
         assert!(
-            shx_msg.contains("Noto Sans CJK") && shx_msg.contains("does not block viewing"),
+            shx_msg.contains("system CJK fonts") && shx_msg.contains("--shx-dir"),
             "unexpected txt missing_shx_fonts hint: {shx_msg}"
         );
     }
