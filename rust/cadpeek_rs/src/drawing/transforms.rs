@@ -555,6 +555,14 @@ impl Change {
     pub(super) fn legacy(&self) -> bool {
         matches!(self.action, Operation::MoveInsert { .. })
     }
+    pub(super) fn resolve_readonly(doc: &CadDocument, raw: Value) -> Result<Handle, crate::CadError> {
+        let op: Operation = serde_json::from_value(raw).map_err(|e| crate::CadError::invalid_args(e.to_string()))?;
+        let mut seen = HashSet::new();
+        Self::resolve(doc, op, &mut seen)
+            .map(|c| c.handle)
+            .map_err(crate::CadError::invalid_args)
+    }
+
     pub(super) fn resolve(
         doc: &CadDocument,
         action: Operation,

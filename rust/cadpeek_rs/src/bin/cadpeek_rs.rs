@@ -4854,12 +4854,16 @@ fn main() -> ExitCode {
             let error_code = classified.code;
             let hint = classified.hint;
             if want_json {
-                let envelope = json!({
+                let mut envelope = json!({
                     "ok": false,
                     "error_code": error_code,
                     "message": message,
                     "hint": hint,
                 });
+                if let Some((blocked, total)) = err.blocked_report() {
+                    envelope["blocked"] = json!(blocked);
+                    envelope["blocked_total"] = json!(total);
+                }
                 match serde_json::to_string_pretty(&envelope) {
                     Ok(s) => {
                         let _ = writeln!(std::io::stdout().lock(), "{s}");
