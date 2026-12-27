@@ -1271,6 +1271,10 @@ pub struct StatsOutput {
     #[serde(default)]
     pub area_certainty: crate::scene_ir::AreaCertainty,
     #[serde(default)]
+    pub area_scope: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_scope_note: Option<&'static str>,
+    #[serde(default)]
     pub excluded_nonplot_layers: Vec<crate::scene_ir::ExcludedNonplotLayer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_net_area_m2: Option<f64>,

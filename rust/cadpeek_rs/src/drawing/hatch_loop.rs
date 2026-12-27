@@ -2,6 +2,7 @@
 //! order, support references, valid seeds and pattern origin.
 mod circles;
 mod clipped;
+mod closed;
 mod identity;
 pub(super) mod lines;
 mod mixed;
@@ -54,6 +55,8 @@ pub(super) fn rebuild(
         .all(|h| matches!(original.get_entity(*h), Some(EntityType::Circle(_))))
     {
         circles::update(original, doc, &mut paths, &mut seeds)?;
+    } else if closed::applies(original, old, handles) {
+        closed::update(original, doc, batch, &mut paths, &old.seed_points)?;
     } else if handles
         .iter()
         .any(|h| matches!(original.get_entity(*h), Some(EntityType::Circle(_))))

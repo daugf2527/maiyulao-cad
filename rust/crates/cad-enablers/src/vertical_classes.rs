@@ -6,10 +6,17 @@
 //! - Civil 3D (`AECC_*` TIN surfaces, alignments, profiles, corridors, pipe networks, parcels)
 //! - AutoCAD Map 3D (`DMMAP*` / `MAP*` display management and feature-source schemas)
 
-use acadrust::classes::{arch, civil, map3d};
+use acadrust::classes::aec;
+use acadrust::classes::aec::{arch, civil};
+use acadrust::classes::map3d;
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
+
+fn is_architecture_name(dxf_name: &str) -> bool {
+    let upper = dxf_name.trim().to_ascii_uppercase();
+    upper.starts_with("AEC") || upper.starts_with("AAEC") || upper.starts_with("ABST_")
+}
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -188,8 +195,52 @@ pub struct VerticalClassesReport {
     pub vertical_objects: Vec<VerticalObjectSummary>,
 }
 
+fn classify_toolset_object(
+    handle: String,
+    arch_obj: &acadrust::classes::ToolsetObject,
+) -> VerticalObjectSummary {
+    let cogo_point_count = arch_obj.cogo_points().len();
+    let point_group_count = arch_obj.point_group_numbers().len();
+    if let Some(ck) = civil::object_kind_of(&arch_obj.dxf_name) {
+        VerticalObjectSummary {
+            handle,
+            domain: "civil3d".to_string(),
+            dxf_name: arch_obj.dxf_name.clone(),
+            cpp_class_name: arch_obj.cpp_class_name.clone(),
+            kind: format!("{ck:?}"),
+            cogo_point_count,
+            point_group_count,
+        }
+    } else if let Some(cpp) = map3d::cpp_class_name(&arch_obj.dxf_name) {
+        VerticalObjectSummary {
+            handle,
+            domain: "map3d".to_string(),
+            dxf_name: arch_obj.dxf_name.clone(),
+            cpp_class_name: if arch_obj.cpp_class_name.is_empty() {
+                cpp.to_string()
+            } else {
+                arch_obj.cpp_class_name.clone()
+            },
+            kind: "Map3dObject".to_string(),
+            cogo_point_count,
+            point_group_count,
+        }
+    } else {
+        let ak = arch::kind_of(&arch_obj.dxf_name).unwrap_or(arch::ArchKind::Other);
+        VerticalObjectSummary {
+            handle,
+            domain: "arch".to_string(),
+            dxf_name: arch_obj.dxf_name.clone(),
+            cpp_class_name: arch_obj.cpp_class_name.clone(),
+            kind: format!("{ak:?}"),
+            cogo_point_count,
+            point_group_count,
+        }
+    }
+}
+
 /// Inspect `doc.classes`, `doc.entities()`, and `doc.objects` using
-/// `acadrust::classes::{arch, civil, map3d}` to summarize all vertical
+/// `acadrust::classes::{aec::{arch, civil}, map3d}` to summarize all vertical
 /// AutoCAD Architecture, Civil 3D, and Map 3D schemas and instances.
 pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
     let mut registered_arch_classes = Vec::new();
@@ -221,7 +272,7 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
                 is_an_entity: cls.is_an_entity,
                 was_zombie: cls.was_zombie,
             });
-        } else if arch::is_architecture_name(dxf) {
+        } else if is_architecture_name(dxf) {
             registered_arch_classes.push(RegisteredVerticalClass {
                 domain: "arch".to_string(),
                 dxf_name: cls.dxf_name.clone(),
@@ -278,7 +329,7 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
             _ => None,
         };
         if let Some(name) = opaque_class.map(str::trim).filter(|name| {
-            arch::is_architecture_name(name) && !civil::is_civil_name(name)
+            is_architecture_name(name) && !civil::is_civil_name(name)
         }) {
             *opaque_arch_entities_by_class
                 .entry(name.to_string())
@@ -290,7 +341,7 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
 
         match entity {
             EntityType::Extended(ext) => {
-                if let ExtendedEntityData::Arch(data) = &ext.data {
+                if let Some((_, data)) = ext.data.toolset_record() {
                     if let Some(civil_kind) = data.civil_kind() {
                         let decoded = data.decode();
                         let tin = data.tin_surface().or_else(|| data.tin_snapshot());
@@ -386,14 +437,14 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
                             breadth: mb.breadth,
                             depth: mb.depth,
                         });
-                        let mvblock = arch::MvBlockRef::decode(data).map(|mv| MvBlockRefSummary {
+                        let mvblock = aec::MvBlockRef::decode(data).map(|mv| MvBlockRefSummary {
                             name: mv.name,
                             guid: mv.guid,
                             definition_handle: format!("{:X}", mv.definition.value()),
                             view_block_count: mv.view_blocks.len(),
                         });
                         let anchored_entity_handles: Vec<String> =
-                            arch::entities_anchored_to(doc, entity.common().handle)
+                            aec::entities_anchored_to(doc, entity.common().handle)
                                 .into_iter()
                                 .map(|ah| format!("{:X}", ah.value()))
                                 .collect();
@@ -411,7 +462,7 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
                             } else {
                                 data.cpp_class_name.clone()
                             },
-                            kind: format!("{:?}", data.kind),
+                            kind: format!("{:?}", arch::kind_of(&data.dxf_name).unwrap_or(arch::ArchKind::Other)),
                             layer,
                             schema: decoded.schema,
                             origin,
@@ -495,30 +546,9 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
         };
         let handle = format!("{:X}", h.value());
         match obj {
-            ObjectType::Arch(arch_obj) => {
-                let cogo_point_count = arch_obj.cogo_points().len();
-                let point_group_count = arch_obj.point_group_numbers().len();
-                if let Some(ck) = civil::object_kind_of(&arch_obj.dxf_name) {
-                    vertical_objects.push(VerticalObjectSummary {
-                        handle,
-                        domain: "civil3d".to_string(),
-                        dxf_name: arch_obj.dxf_name.clone(),
-                        cpp_class_name: arch_obj.cpp_class_name.clone(),
-                        kind: format!("{ck:?}"),
-                        cogo_point_count,
-                        point_group_count,
-                    });
-                } else {
-                    let ak = arch::kind_of(&arch_obj.dxf_name).unwrap_or(arch::ArchKind::Other);
-                    vertical_objects.push(VerticalObjectSummary {
-                        handle,
-                        domain: "arch".to_string(),
-                        dxf_name: arch_obj.dxf_name.clone(),
-                        cpp_class_name: arch_obj.cpp_class_name.clone(),
-                        kind: format!("{ak:?}"),
-                        cogo_point_count,
-                        point_group_count,
-                    });
+            other if other.toolset_record().is_some() => {
+                if let Some((_, arch_obj)) = other.toolset_record() {
+                    vertical_objects.push(classify_toolset_object(handle, arch_obj));
                 }
             }
             ObjectType::Unknown { type_name, .. } => {
@@ -620,7 +650,7 @@ mod tests {
     #[test]
     fn test_stage3_arch_continuous_wall() {
         // Native Arch wall creation + `continuous_walls` + `continuous_wall_outline`
-        let doc = acadrust::classes::arch::wall(
+        let doc = acadrust::classes::aec::arch::wall(
             acadrust::types::Vector3::new(0.0, 0.0, 0.0),
             acadrust::types::Vector3::new(5000.0, 0.0, 0.0),
             240.0,

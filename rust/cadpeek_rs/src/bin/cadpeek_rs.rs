@@ -647,6 +647,9 @@ struct QueryRowArgs {
     /// With --json: add the color, linetype and lineweight stored on each object (`own`), before ByLayer and ByBlock are resolved
     #[arg(long)]
     include_properties: bool,
+    /// With --json: include raw unstripped `raw_text` on formatted MTEXT, TOLERANCE and ProxyText rows
+    #[arg(long)]
+    include_raw_text: bool,
 }
 
 #[derive(Args)]
@@ -952,7 +955,7 @@ EXAMPLES:
   maiyulao-cad measure drawing.dwg --loops --layer A-AREA --min-area 10.0 --json
   maiyulao-cad measure drawing.dwg --instances --block DOOR --json
 AI AGENT NOTES:
-  * Default: computes block BOM counts and per-layer lengths/closed areas (optional --csv-dir).
+  * Default: computes block BOM counts and per-layer lengths/closed areas across ALL visible closed loops (including grids/frames; pass --rooms for room-only architectural areas).
   * With --loops: extracts individual closed planar polygon loops with area_m2 and contained_texts.
   * With --instances: emits per-INSERT/MINSERT coordinates, rotation, scale, handle & ATTRIBs.")]
     Measure(Box<MeasureArgs>),
@@ -966,10 +969,12 @@ EXAMPLES:
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --json
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --format pdf --json
   maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
+  maiyulao-cad render input.pdf -o recovered.dwg --layout \"Page 1\" --json
 AI AGENT NOTES:
   Routes automatically by --tiles, --split-frames, or -o file extension:
     * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
     * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default) or --format pdf (writes per-frame PDFs + <out>/frames_all.pdf)
+    * -o *.dwg/.dxf (from .pdf input) -> vector PDF->CAD import (defaults to mode='recover', useSourceIdentity=true; JS cad.importPdf defaults to mode='visual' — pass { mode: 'recover' } to match)
     * -o *.pdf       -> searchable vector PDF (supports --layout all)
     * -o *.svg       -> layer-grouped vector SVG
     * -o *.jpg/.png  -> VLM-optimized raster crop")]
@@ -3010,7 +3015,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             text,
             regex,
             instances,
-            rows: QueryRowArgs { include_blocks, include_properties },
+            rows: QueryRowArgs { include_blocks, include_properties, include_raw_text },
             count_only,
             group_by,
             suggest_links,
@@ -3050,6 +3055,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                     || instances
                     || include_blocks
                     || include_properties
+                    || include_raw_text
                     || count_only
                     || group_by.is_some()
                     || like_bbox.is_some()
@@ -3239,7 +3245,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                     include_occluded, include_hidden_layers: include_hidden,
                 },
                 cursor: _rust_core::scene_ir::PageCursor::new(offset, limit),
-                include_points, instances,
+                include_points, include_raw_text, instances,
             };
             if layout.eq_ignore_ascii_case("all") {
                 let (count, val) = command_dispatch::query::query_all_layouts(&file, &opts, bounds)?;
@@ -4854,12 +4860,16 @@ fn main() -> ExitCode {
             let error_code = classified.code;
             let hint = classified.hint;
             if want_json {
-                let envelope = json!({
+                let mut envelope = json!({
                     "ok": false,
                     "error_code": error_code,
                     "message": message,
                     "hint": hint,
                 });
+                if let Some((blocked, total)) = err.blocked_report() {
+                    envelope["blocked"] = json!(blocked);
+                    envelope["blocked_total"] = json!(total);
+                }
                 match serde_json::to_string_pretty(&envelope) {
                     Ok(s) => {
                         let _ = writeln!(std::io::stdout().lock(), "{s}");

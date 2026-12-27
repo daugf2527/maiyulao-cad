@@ -68,6 +68,7 @@ impl QueryResponse<'_> {
             opts.cursor,
             opts.instances,
         )?
+        .with_raw_text(opts.include_raw_text)
         .with_properties(req.file, req.layout, properties)?)
     }
 

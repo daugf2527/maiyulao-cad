@@ -3937,20 +3937,39 @@ impl<'a> RichBuildCtx<'a> {
                                     parent_color,
                                 );
                                 if h.gradient_color.colors.len() >= 2 {
-                                    let gc1 = resolve_entity_color(
-                                        h.gradient_color.colors[h.gradient_color.colors.len() - 1]
-                                            .color,
-                                        &eff_layer_lower,
-                                        &self.layer_states,
-                                        parent_color,
-                                    );
+                                    let stops: Vec<(f32, ResolvedColor)> = h
+                                        .gradient_color
+                                        .colors
+                                        .iter()
+                                        .map(|entry| {
+                                            let pos = if entry.value.is_finite() {
+                                                entry.value.clamp(0.0, 1.0) as f32
+                                            } else {
+                                                0.0
+                                            };
+                                            let col = resolve_entity_color(
+                                                entry.color,
+                                                &eff_layer_lower,
+                                                &self.layer_states,
+                                                parent_color,
+                                            );
+                                            (pos, col)
+                                        })
+                                        .collect();
+                                    let gc1 = stops[stops.len() - 1].1;
                                     let w0 = plane.apply_xy(0., 0.);
                                     let w1 = plane.apply_xy(h.gradient_color.angle.cos(), h.gradient_color.angle.sin());
                                     let world_ang = (w1.1 - w0.1).atan2(w1.0 - w0.0);
+                                    let (kind, inverted) =
+                                        super::GradientKind::from_cad_name(&h.gradient_color.name);
                                     gradient_meta = Some(GradientFillMeta {
+                                        kind,
+                                        inverted,
                                         color0: gc0,
                                         color1: gc1,
                                         angle_rad: world_ang,
+                                        shift: h.gradient_color.shift,
+                                        stops,
                                     });
                                 }
                                 self.styles.intern(StyleEntry {

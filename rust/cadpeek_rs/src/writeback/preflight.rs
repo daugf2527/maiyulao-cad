@@ -181,7 +181,7 @@ pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), crate::
             || !DwgWriter::write_diagnostics(doc).is_empty()
     } else {
         let writer = DxfWriter::new(doc);
-        !writer.omitted_architecture_records().is_empty()
+        !writer.omitted_aec_records().is_empty()
             || !writer.proxy_format_substitutions().is_empty()
     };
     if loss {
@@ -221,16 +221,20 @@ pub(crate) fn inspect_dwg_write_losses(
                 }
             }
             EntityType::Extended(ext) => match &ext.data {
-                ExtendedEntityData::Arch(d) => {
-                    if d.raw_dwg_data.is_none()
-                        || d.dwg_source_version.is_some_and(|v| v != ver)
-                        || ver == DxfVersion::AC1009
-                    {
-                        Some(format!(
-                            "Arch entity {} (handle {:X})",
-                            d.dxf_name,
-                            h.value()
-                        ))
+                other if other.toolset_record().is_some() => {
+                    if let Some((ts, d)) = other.toolset_record() {
+                        if d.raw_dwg_data.is_none()
+                            || d.dwg_source_version.is_some_and(|v| v != ver)
+                            || ver == DxfVersion::AC1009
+                        {
+                            Some(format!(
+                                "{ts:?} entity {} (handle {:X})",
+                                d.dxf_name,
+                                h.value()
+                            ))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -276,16 +280,20 @@ pub(crate) fn inspect_dwg_write_losses(
                     None
                 }
             }
-            ObjectType::Arch(a) => {
-                if a.raw_dwg_data.is_none()
-                    || a.raw_dwg_version.is_some_and(|v| v != ver)
-                    || ver == DxfVersion::AC1009
-                {
-                    Some(format!(
-                        "Arch object {} (handle {:X})",
-                        a.dxf_name,
-                        h.value()
-                    ))
+            other if other.toolset_record().is_some() => {
+                if let Some((ts, a)) = other.toolset_record() {
+                    if a.raw_dwg_data.is_none()
+                        || a.raw_dwg_version.is_some_and(|v| v != ver)
+                        || ver == DxfVersion::AC1009
+                    {
+                        Some(format!(
+                            "{ts:?} object {} (handle {:X})",
+                            a.dxf_name,
+                            h.value()
+                        ))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -650,7 +658,7 @@ fn preflight_dwg_write(
     }
     if !loss_reasons.is_empty() && (!opts.allow_lossy_dwg || opts.strict_lossless) {
         let dxf_probe = DxfWriter::new(doc);
-        let dxf_omitted = dxf_probe.omitted_architecture_records().len();
+        let dxf_omitted = dxf_probe.omitted_aec_records().len();
         let dxf_proxy_subs = dxf_probe.proxy_format_substitutions().len();
         let detail =
             format_dwg_lossy_refusal(out_p, &loss_reasons, dxf_omitted, dxf_proxy_subs);
@@ -704,7 +712,7 @@ fn preflight_dxf_write(
         doc.version = DxfVersion::AC1027;
     }
     let writer = DxfWriter::new(doc);
-    let omissions = writer.omitted_architecture_records();
+    let omissions = writer.omitted_aec_records();
     let proxy_subs = writer.proxy_format_substitutions();
     let omitted_count = omissions.len();
     if (omitted_count > 0 || !proxy_subs.is_empty())
@@ -776,7 +784,7 @@ fn preflight_dxf_write(
 
 /// Centralized pre-write flight check shared by native CAD writers.
 /// Handles legacy version upgrade detection, DWG non-encodable record sanitization,
-/// `DwgWriter::write_diagnostics`, `DxfWriter::omitted_architecture_records` /
+/// `DwgWriter::write_diagnostics`, `DxfWriter::omitted_aec_records` /
 /// `proxy_format_substitutions`, and unified `--strict-lossless` / `--allow-lossy` refusal.
 pub(crate) fn prepare_document_for_write(
     doc: &mut CadDocument,
@@ -830,12 +838,12 @@ pub(crate) fn prepare_document_for_write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::classes::arch::ArchObject;
+    use acadrust::classes::ToolsetObject;
     use std::path::Path;
 
     fn doc_with_unsupported_arch_object() -> CadDocument {
         let mut doc = CadDocument::with_version(DxfVersion::AC1027);
-        let arch = ArchObject::new("AEC_WALL_STYLE", Handle::new(0x900), Handle::new(0x0C));
+        let arch = ToolsetObject::new("AEC_WALL_STYLE", Handle::new(0x900), Handle::new(0x0C));
         doc.objects.insert(arch.handle, ObjectType::Arch(arch));
         doc
     }

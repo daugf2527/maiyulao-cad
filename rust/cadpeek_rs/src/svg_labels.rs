@@ -319,11 +319,11 @@ struct LabelCandidate<'a> {
     clip_id: Option<u32>,
 }
 
-#[derive(Clone, Copy)]
-struct SvgFillStyle {
+struct SvgFillStyle<'a> {
     rgb: (u8, u8, u8),
     alpha_u8: u8,
     fill_rule: RichFillRule,
+    gradient: Option<&'a crate::rich_ir::GradientFillMeta>,
 }
 
 struct LabelMeasurer<'a> {
@@ -1046,6 +1046,7 @@ struct SvgEmitter<'a> {
     mega_guard: bool,
     defs_buf: String,
     clip_seq: usize,
+    grad_seq: usize,
     clip_ids: Vec<Option<String>>,
     layers: Vec<(String, String)>,
     open_stroke: Option<(String, String)>,
@@ -1119,6 +1120,7 @@ impl<'a> SvgEmitter<'a> {
             mega_guard,
             defs_buf,
             clip_seq: 0,
+            grad_seq: 0,
             clip_ids,
             layers: Vec::new(),
             open_stroke: None,
@@ -1398,17 +1400,74 @@ impl<'a> SvgEmitter<'a> {
         self.elements_written += 1;
     }
 
+    fn emit_svg_gradient_def(
+        &mut self,
+        g: &crate::rich_ir::GradientFillMeta,
+        bounds: [f64; 4],
+        alpha_u8: u8,
+    ) -> Option<String> {
+        let [gx0, gy0, gx1, gy1] = bounds;
+        if !(gx0 < gx1 && gy0 < gy1) {
+            return None;
+        }
+        let gid = format!("ir_grad_{}", self.grad_seq);
+        self.grad_seq += 1;
+        let cx = (gx0 + gx1) * 0.5;
+        let cy = (gy0 + gy1) * 0.5;
+        let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
+        let tag = if g.kind.is_radial() {
+            let _ = writeln!(
+                self.defs_buf,
+                "  <radialGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">",
+                fmt_coord(cx),
+                fmt_coord(cy),
+                fmt_coord(half),
+            );
+            "radialGradient"
+        } else {
+            let ang_px = -(g.angle_rad + self.vp.extra_rot_rad());
+            let dx = ang_px.cos() * half;
+            let dy = ang_px.sin() * half;
+            let _ = writeln!(
+                self.defs_buf,
+                "  <linearGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">",
+                fmt_coord(cx - dx),
+                fmt_coord(cy - dy),
+                fmt_coord(cx + dx),
+                fmt_coord(cy + dy),
+            );
+            "linearGradient"
+        };
+        let stop_op = if alpha_u8 < 255 {
+            format!(" stop-opacity=\"{:.2}\"", (alpha_u8 as f32) / 255.0)
+        } else {
+            String::new()
+        };
+        for (pos, col) in g.effective_stops() {
+            let c = self.lut.resolve_fill_resolved(col);
+            let _ = writeln!(
+                self.defs_buf,
+                "    <stop offset=\"{:.1}%\" stop-color=\"{}\"{stop_op}/>",
+                pos * 100.0,
+                fmt_hex(c),
+            );
+        }
+        let _ = writeln!(self.defs_buf, "  </{tag}>");
+        Some(gid)
+    }
+
     fn emit_filled_contours(
         &mut self,
         layer: &str,
         contours: &[Vec<[f64; 2]>],
-        fill: SvgFillStyle,
+        fill: SvgFillStyle<'_>,
         clip_id: Option<u32>,
     ) {
         let SvgFillStyle {
             rgb,
             alpha_u8,
             fill_rule,
+            gradient,
         } = fill;
         let mut d = String::new();
         let mut any = false;
@@ -1457,20 +1516,27 @@ impl<'a> SvgEmitter<'a> {
         if g_max_x < -32.0 || g_min_x > wf + 32.0 || g_max_y < -32.0 || g_min_y > hf + 32.0 {
             return;
         }
-        let hex = fmt_hex(rgb);
         let rule = if fill_rule == RichFillRule::EvenOdd {
             " fill-rule=\"evenodd\""
         } else {
             ""
         };
-        let op_attr = if alpha_u8 < 255 {
-            format!(" fill-opacity=\"{:.2}\"", (alpha_u8 as f32) / 255.0)
+        let grad_id = gradient.and_then(|g| {
+            self.emit_svg_gradient_def(g, [g_min_x, g_min_y, g_max_x, g_max_y], alpha_u8)
+        });
+        let (fill_attr, op_attr) = if let Some(gid) = grad_id {
+            (format!("url(#{gid})"), String::new())
         } else {
-            String::new()
+            let op = if alpha_u8 < 255 {
+                format!(" fill-opacity=\"{:.2}\"", (alpha_u8 as f32) / 255.0)
+            } else {
+                String::new()
+            };
+            (fmt_hex(rgb), op)
         };
         let clip_attr = self.clip_attr(clip_id, None);
         let elem = format!(
-            "  <path d=\"{}\" fill=\"{hex}\" stroke=\"none\"{rule}{op_attr}{clip_attr}/>\n",
+            "  <path d=\"{}\" fill=\"{fill_attr}\" stroke=\"none\"{rule}{op_attr}{clip_attr}/>\n",
             d.trim_end()
         );
         self.layer_buf_mut(layer).push_str(&elem);
@@ -1757,43 +1823,26 @@ impl<'a> SvgEmitter<'a> {
                     );
                 }
                 RichPrimitive::FilledContours {
-                    contours,
-                    fill_rule,
-                    use_fill_palette,
-                    alpha_override,
-                    clip_id,
-                    ..
+                    contours, fill_rule, use_fill_palette, alpha_override, gradient, clip_id, ..
                 } => {
                     let rgb = if *use_fill_palette {
                         self.lut.resolve_fill_resolved(style.color)
                     } else {
                         self.lut.resolve_resolved(style.color)
                     };
-                    let alpha = alpha_override.unwrap_or(style.alpha);
-                    self.emit_filled_contours(
-                        layer,
-                        contours,
-                        SvgFillStyle {
-                            rgb,
-                            alpha_u8: alpha,
-                            fill_rule: *fill_rule,
-                        },
-                        *clip_id,
-                    );
+                    let fill = SvgFillStyle {
+                        rgb,
+                        alpha_u8: alpha_override.unwrap_or(style.alpha),
+                        fill_rule: *fill_rule,
+                        gradient: gradient.as_deref(),
+                    };
+                    self.emit_filled_contours(layer, contours, fill, *clip_id);
                 }
-                RichPrimitive::WipeoutMask {
-                    polygon, clip_id, ..
-                } => {
-                    self.emit_filled_contours(
-                        layer,
-                        std::slice::from_ref(polygon),
-                        SvgFillStyle {
-                            rgb: bg_rgb,
-                            alpha_u8: 255,
-                            fill_rule: RichFillRule::EvenOdd,
-                        },
-                        *clip_id,
-                    );
+                RichPrimitive::WipeoutMask { polygon, clip_id, .. } => {
+                    let fill = SvgFillStyle {
+                        rgb: bg_rgb, alpha_u8: 255, fill_rule: RichFillRule::EvenOdd, gradient: None,
+                    };
+                    self.emit_filled_contours(layer, std::slice::from_ref(polygon), fill, *clip_id);
                 }
                 RichPrimitive::PointMarker { pos, clip_id, .. } => {
                     let rgb = self.lut.resolve_resolved(style.color);

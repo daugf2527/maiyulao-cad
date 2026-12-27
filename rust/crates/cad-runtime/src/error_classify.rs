@@ -223,6 +223,12 @@ impl fmt::Display for CadErrorCode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BlockedObject {
+    pub handle_hex: String,
+    pub reason: String,
+}
+
 /// Strongly-typed error enum backing [`classify_error_message`].
 ///
 /// New dispatch/validation code can construct typed variants directly, while legacy
@@ -255,6 +261,12 @@ pub enum CadError {
     StaleSource(String),
     AmbiguousSource(String),
     RuntimeError(String),
+    BlockedBatch {
+        code: CadErrorCode,
+        message: String,
+        blocked: Vec<BlockedObject>,
+        total: usize,
+    },
 }
 
 impl CadError {
@@ -468,6 +480,27 @@ impl CadError {
         Self::RuntimeError(msg.into())
     }
 
+    pub fn with_blocked(self, blocked: Vec<BlockedObject>, total: usize) -> Self {
+        if blocked.is_empty() {
+            return self;
+        }
+        let code = self.code();
+        let message = self.to_string();
+        Self::BlockedBatch {
+            code,
+            message,
+            blocked,
+            total,
+        }
+    }
+
+    pub fn blocked_report(&self) -> Option<(&[BlockedObject], usize)> {
+        match self {
+            Self::BlockedBatch { blocked, total, .. } => Some((blocked, *total)),
+            _ => None,
+        }
+    }
+
     /// Canonical [`CadErrorCode`] for this error.
     pub const fn code(&self) -> CadErrorCode {
         match self {
@@ -490,6 +523,7 @@ impl CadError {
             Self::StaleSource(_) => CadErrorCode::StaleSource,
             Self::AmbiguousSource(_) => CadErrorCode::AmbiguousSource,
             Self::RuntimeError(_) => CadErrorCode::RuntimeError,
+            Self::BlockedBatch { code, .. } => *code,
         }
     }
 
@@ -544,7 +578,8 @@ impl CadError {
             | Self::InputChanged(m)
             | Self::StaleSource(m)
             | Self::AmbiguousSource(m)
-            | Self::RuntimeError(m) => m,
+            | Self::RuntimeError(m)
+            | Self::BlockedBatch { message: m, .. } => m,
         }
     }
 
@@ -694,7 +729,7 @@ impl fmt::Display for CadError {
             Self::InputChanged(_) => trimmed.starts_with("InputChanged:"),
             Self::StaleSource(_) => trimmed.starts_with("StaleSource:"),
             Self::AmbiguousSource(_) => trimmed.starts_with("AmbiguousSource:"),
-            Self::RuntimeError(_) => true,
+            Self::RuntimeError(_) | Self::BlockedBatch { .. } => true,
         };
         if already_prefixed {
             return f.write_str(msg);
