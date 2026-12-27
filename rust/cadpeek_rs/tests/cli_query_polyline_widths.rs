@@ -41,8 +41,9 @@ fn classic_dwg_widths_use_stored_segment_endpoints() {
         .collect();
     DwgWriter::write_to_file(&path, &doc).expect("write fixture");
 
-    // Check that the generated DWG preserves both the parent defaults and
-    // vertex values, rather than a writer pre-applying the defaults.
+    // Upstream acadrust (7d58b0df) clears parent default widths to 0 on read
+    // whenever any vertex specifies its own width (matching the DXF reader),
+    // while keeping each vertex's stored width endpoints verbatim.
     let decoded = DwgReader::from_file(&path)
         .expect("open fixture")
         .read_with_stats()
@@ -52,7 +53,7 @@ fn classic_dwg_widths_use_stored_segment_endpoints() {
         let Some(EntityType::Polyline2D(polyline)) = decoded.get_entity(handle) else {
             panic!("missing classic polyline {handle}");
         };
-        assert_eq!([polyline.start_width, polyline.end_width], [70., 70.]);
+        assert_eq!([polyline.start_width, polyline.end_width], [0., 0.]);
         let decoded_widths: Vec<_> = polyline
             .vertices
             .iter()
