@@ -49,7 +49,9 @@ export const queries = {
           signal.throwIfAborted()
         }
         const cached = client.getQueryData(auto.queryKey)
-        return cached?.layout === layout ? cached : api.drawing(id, layout, theme, signal)
+        // Retry after a bad SVG must ask for a new picture.
+        if (cached?.layout === layout && !client.getQueryData(queryKey)) return cached
+        return api.drawing(id, layout, theme, signal)
       },
       placeholderData: keepSheet(layout),
       gcTime: HEAVY_MS,

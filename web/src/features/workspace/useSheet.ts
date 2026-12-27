@@ -66,6 +66,10 @@ export function useSheet({ doc, before, theme, showBefore }: Options) {
     /** A small distance that suits the size of this drawing, in world units. */
     small: drawing.data ? boxSize(drawing.data.bbox) * 0.03 : 1,
     error: inspect.error ?? drawing.error ?? picture.error,
-    retry: () => void (inspect.isError ? inspect.refetch() : drawing.refetch()),
+    retry: () => {
+      if (inspect.isError) return void inspect.refetch()
+      void drawing.refetch()
+      if (snap.isError) void snap.refetch()
+    },
   }
 }

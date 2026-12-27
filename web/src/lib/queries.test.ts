@@ -18,6 +18,9 @@ test('open starts both reads together and only reuses a picture of the right she
   await opening
   await client.fetchQuery(queries.drawing('first', 'ISO A1', 'light'))
   assert.equal(asked.length, 2)
+  // Retry after SVG validation failed must read a new picture.
+  await client.fetchQuery({ ...queries.drawing('first', 'ISO A1', 'light'), staleTime: 0 })
+  assert.equal(asked.at(-1), '/api/docs/first/drawing?layout=ISO+A1&theme=light')
   await client.fetchQuery(queries.drawing('first', 'ISO A1', 'dark'))
   assert.equal(asked.at(-1), '/api/docs/first/drawing?layout=ISO+A1&theme=dark')
 
