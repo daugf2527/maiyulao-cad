@@ -943,6 +943,14 @@ pub fn stats_impl_with_opts(
         degraded: out_degraded,
         degraded_reasons: out_degraded_reasons,
         area_certainty: out_area_certainty,
+        area_scope: if is_paperspace {
+            "paper_space"
+        } else {
+            "all_visible_closed_loops"
+        },
+        area_scope_note: (!is_paperspace).then_some(
+            "Includes all visible closed loops across plotted layers (e.g. grids/frames); pass --rooms for room-only architectural area.",
+        ),
         excluded_nonplot_layers: out_excluded_nonplot,
         total_net_area_m2: out_net_area_m2,
         header_insunits_area_m2: out_header_insunits_area_m2,

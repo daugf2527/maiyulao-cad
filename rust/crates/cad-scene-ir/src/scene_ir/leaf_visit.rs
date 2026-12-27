@@ -8,14 +8,7 @@ use crate::explode::LocalGeometry;
 
 #[inline]
 fn raw_text_if_formatted(raw: &str, display: &str) -> Option<Box<str>> {
-    if raw != display
-        && (raw.contains("{\\")
-            || raw.contains("\\S")
-            || raw.contains("\\s")
-            || raw.contains("%%")
-            || raw.contains("^J")
-            || raw.contains("^j"))
-    {
+    if raw != display && (cad_kernel::mtext::has_mtext_formatting(raw) || raw.contains("%%")) {
         Some(raw.into())
     } else {
         None

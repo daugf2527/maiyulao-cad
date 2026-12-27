@@ -158,7 +158,7 @@ pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
         .replace('\n', "\\P"))
 }
 
-pub(super) fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
         && name.encode_utf16().count() <= 255

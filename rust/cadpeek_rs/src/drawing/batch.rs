@@ -18,7 +18,7 @@ mod sequence;
 
 const MAX_EXPANDED_BLOCK_COST: usize = 500_000;
 
-fn expanded_block_cost(
+pub(super) fn expanded_block_cost(
     doc: &CadDocument,
     block_name: &str,
     memo: &mut HashMap<String, usize>,
@@ -470,11 +470,8 @@ impl Batch {
             if raw.get("handle_hex").is_some() {
                 return Err("use ref or handle_hex".into());
             }
-            let h = self
-                .aliases
-                .get(key.as_str().ok_or("invalid ref")?)
-                .ok_or("unknown or forward ref")?;
-            raw["handle_hex"] = json!(hex(*h));
+            let h = self.reference(key.as_str().ok_or("invalid ref")?)?;
+            raw["handle_hex"] = json!(hex(h));
         } else if !self.editing && raw.get("handle_hex").is_some() {
             return Err("create requires a previous id".into());
         }
@@ -534,6 +531,9 @@ impl Batch {
                         (receipt, vec![h], 1)
                     } else if matches!(raw["op"].as_str(), Some("rename_block" | "blockify")) {
                         super::block_ops::apply(doc, self, raw)
+                            .map_err(|e| e.message().to_owned())?
+                    } else if raw["op"].as_str() == Some("explode") {
+                        super::explode::apply(doc, self, raw)
                             .map_err(|e| e.message().to_owned())?
                     } else if matches!(
                         raw["op"].as_str(),
