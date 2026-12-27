@@ -79,7 +79,7 @@ impl DrawingSessionHandle {
                     .and_then(Value::as_array)
                     .cloned()
                     .ok_or_else(|| "InvalidArgs: pushChunk(items) expects array".to_owned())?;
-                let count = b.push_chunk(items)?;
+                let count = b.push_chunk_from(items, args.get(1))?;
                 Ok(json!({ "ok": true, "entity_count": count }))
             }
             "pushOps" => {
@@ -88,7 +88,7 @@ impl DrawingSessionHandle {
                     .and_then(Value::as_array)
                     .cloned()
                     .ok_or_else(|| "InvalidArgs: pushOps(ops) expects array".to_owned())?;
-                let count = b.push_ops(ops)?;
+                let count = b.push_ops(ops, args.get(1))?;
                 Ok(json!({ "ok": true, "ops_count": count }))
             }
             "layoutLabels" => {

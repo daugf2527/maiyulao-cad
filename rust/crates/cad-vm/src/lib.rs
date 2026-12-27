@@ -199,6 +199,9 @@ pub trait CadVmHost {
     /// (e.g. `"cad"` -> `["inspect", "query", "measure", "audit", "diff", "create", "edit", "open", "Drawing"]`).
     fn modules(&self) -> BTreeMap<String, Vec<String>>;
 
+    /// Told before each `call_module` which line of the user program the call comes from.
+    fn at_user_line(&mut self, _line: Option<usize>) {}
+
     /// Invoke a module function synchronously (e.g. `cad.inspect(args)` or `require("cad").open(path)`).
     fn call_module(
         &mut self,
@@ -326,6 +329,7 @@ impl CadVm {
                             Some((m, f)) => (m, f),
                             None => ("", name.as_str()),
                         };
+                        host.at_user_line(rt.user_line());
                         match host.call_module(module, method, args) {
                             Ok(ret) => {
                                 state = rt.resume_and_next(ret.into_json(), false);

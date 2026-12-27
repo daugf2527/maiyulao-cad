@@ -453,6 +453,9 @@ pub(crate) struct NativeDrawingBuilder {
     layouts: Vec<Sheet>,
     deferred: Vec<Value>,
     operations: Vec<Value>,
+    /// The script lines of `deferred` and `operations`, by position.
+    deferred_lines: Vec<(usize, u64)>,
+    operation_lines: Vec<(usize, u64)>,
     font_file: Option<String>,
     bigfont_file: Option<String>,
     dimension_height: Option<f64>,
@@ -461,6 +464,10 @@ pub(crate) struct NativeDrawingBuilder {
     obstacle_segments: Vec<[f64; 4]>,
     decode_ctx: std::sync::Arc<DocDecodeCtx>,
     pub(crate) immediate_count: usize,
+}
+
+fn source_line(lines: Option<&Value>, n: usize) -> Option<u64> {
+    lines?.get(n)?.as_u64()
 }
 
 impl NativeDrawingBuilder {
@@ -517,6 +524,8 @@ impl NativeDrawingBuilder {
             layouts: Vec::new(),
             deferred: Vec::new(),
             operations: Vec::new(),
+            deferred_lines: Vec::new(),
+            operation_lines: Vec::new(),
             font_file: opts.get("font_file").and_then(Value::as_str).map(str::to_owned),
             bigfont_file: opts
                 .get("bigfont_file")
@@ -743,10 +752,21 @@ impl NativeDrawingBuilder {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn push_chunk(&mut self, items: Vec<Value>) -> Result<usize, String> {
+        self.push_chunk_from(items, None)
+    }
+
+    /// `lines` has the script line of each item, or nothing when the run is not traced.
+    pub(crate) fn push_chunk_from(
+        &mut self,
+        items: Vec<Value>,
+        lines: Option<&Value>,
+    ) -> Result<usize, String> {
         let t0 = std::time::Instant::now();
         let chunk_len = items.len();
-        for mut raw in items {
+        for (n, mut raw) in items.into_iter().enumerate() {
+            let line = source_line(lines, n);
             super::field_aliases::normalize(&mut raw);
             if let Some(ly) = raw
                 .as_object()
@@ -776,6 +796,8 @@ impl NativeDrawingBuilder {
                         self.max_entities
                     ));
                 }
+                self.deferred_lines
+                    .extend(line.map(|line| (self.deferred.len(), line)));
                 self.deferred.push(raw);
                 continue;
             }
@@ -808,6 +830,7 @@ impl NativeDrawingBuilder {
                 .map_err(|e| format!("entities[{idx}]: {e}"))?;
             self.record_entity_obstacles(h);
             self.batch.record_immediate(idx, kind, h);
+            self.batch.source_lines.extend(line.map(|line| (idx, line)));
             self.immediate_count += 1;
         }
         if crate::cad_trace::is_enabled() {
@@ -825,10 +848,17 @@ impl NativeDrawingBuilder {
         Ok(self.entity_count())
     }
 
-    pub(crate) fn push_ops(&mut self, ops: Vec<Value>) -> Result<usize, String> {
+    pub(crate) fn push_ops(
+        &mut self,
+        ops: Vec<Value>,
+        lines: Option<&Value>,
+    ) -> Result<usize, String> {
         if self.operations.len().saturating_add(ops.len()) > 10_000 {
             return Err("maximum 10000 drawing operations".into());
         }
+        let first = self.operations.len();
+        self.operation_lines
+            .extend((0..ops.len()).filter_map(|n| Some((first + n, source_line(lines, n)?))));
         self.operations.extend(ops);
         Ok(self.operations.len())
     }
@@ -989,6 +1019,16 @@ impl NativeDrawingBuilder {
                 .add(&mut self.doc, item, base_idx + i)
                 .map_err(|e| format!("entities[{}]: {e}", base_idx + i))?;
         }
+        // `index` of a created entity counts the deferred entities, then the operations.
+        let deferred_lines = std::mem::take(&mut self.deferred_lines);
+        let operation_lines = std::mem::take(&mut self.operation_lines);
+        let base_op = self.batch.created_count();
+        self.batch
+            .source_lines
+            .extend(deferred_lines.into_iter().map(|(i, line)| (base_idx + i, line)));
+        self.batch
+            .source_lines
+            .extend(operation_lines.into_iter().map(|(i, line)| (base_op + i, line)));
         let ops = std::mem::take(&mut self.operations);
         if !ops.is_empty() {
             self.batch.run(&mut self.doc, ops, false)?;

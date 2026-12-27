@@ -1,4 +1,13 @@
 impl Runtime {
+    /// The line that runs in the innermost function of the user program, below the bootstrap.
+    pub(crate) fn user_line(&self) -> Option<usize> {
+        let frame = self
+            .frames
+            .iter()
+            .rfind(|f| !f.function.starts_with("$$") && !f.function.starts_with("__boot$"))?;
+        let func = self.program.functions.get(&frame.function)?;
+        Some(func.code.get(frame.pc.saturating_sub(1))?.at.line)
+    }
     fn stack(&self) -> Value {
         let mut frames = Vec::new();
         for f in self.frames.iter().rev() {

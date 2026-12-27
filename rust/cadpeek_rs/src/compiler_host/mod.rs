@@ -114,6 +114,7 @@ const NATIVE_METHODS: &[&str] = &[
     "cubicToBulges",
     "layoutLabels",
     "dts",
+    "sourceLine",
 ];
 
 /// Execution options for `maiyulao-cad eval` and MCP `cad_eval`.
@@ -295,6 +296,8 @@ struct CadCompilerHost {
     sessions: HashMap<String, drawing_session::DrawingSessionHandle>,
     next_session_id: u64,
     checkpoints: CheckpointTracker,
+    /// The script line of the current native call, only in a traced run.
+    traced_line: Option<usize>,
 }
 
 impl CadCompilerHost {
@@ -318,6 +321,7 @@ impl CadCompilerHost {
             sessions: HashMap::new(),
             next_session_id: 1,
             checkpoints: CheckpointTracker::new(),
+            traced_line: None,
         }
     }
 
@@ -591,6 +595,7 @@ impl CadCompilerHost {
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
+            "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
             _ => Err(format!(
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
             )),
@@ -868,6 +873,10 @@ impl CadVmHost for CadCompilerHost {
         map
     }
 
+    fn at_user_line(&mut self, line: Option<usize>) {
+        self.traced_line = line.filter(|_| crate::cad_trace::is_enabled());
+    }
+
     fn call_module(
         &mut self,
         module: &str,
@@ -887,7 +896,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if method != "drawingCreate" {
+        if !matches!(method, "drawingCreate" | "sourceLine") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }

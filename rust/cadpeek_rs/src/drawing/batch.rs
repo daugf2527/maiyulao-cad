@@ -87,6 +87,8 @@ pub(super) struct Batch {
     max_entities: usize,
     aliases: HashMap<String, Handle>,
     created: Vec<(usize, String, Option<String>, Handle)>,
+    /// The script line that drew the entity with this index in `created`, in a traced run.
+    pub source_lines: HashMap<usize, u64>,
     pub modified: HashSet<Handle>,
     pub added_blocks: HashSet<String>,
     pub renamed_blocks: HashMap<String, String>,

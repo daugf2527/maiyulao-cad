@@ -108,3 +108,102 @@ return d.save("many.dxf");
     );
     assert!(render_summary["data"]["elapsed_ms"].is_u64(), "{render_summary}");
 }
+
+/// `draw.saved` names the spec entry or operation that drew each object (#741).
+#[test]
+fn draw_saved_reports_the_source_of_each_entity() {
+    let ws = hermetic_tempdir();
+    let log = ws.path().join("create.jsonl");
+    let spec = ws.path().join("spec.json");
+    let drawing = serde_json::json!({
+        "units": "mm",
+        "entities": [
+            {"type": "circle", "center": [0, 0], "radius": 5},
+            {"type": "line", "from": [0, 0], "to": [100, 0], "id": "axis"},
+        ],
+        "operations": [
+            {"op": "offset", "ref": "axis", "distance": 10, "side": "left"},
+        ],
+    });
+    std::fs::write(&spec, drawing.to_string()).unwrap();
+    let out = hermetic_cmd()
+        .env("CADPEEK_TRACE_JSONL", &log)
+        .args([
+            "annotate",
+            "--create",
+            path_str(&spec),
+            "-o",
+            path_str(&ws.path().join("out.dxf")),
+            "--json",
+        ])
+        .output()
+        .expect("spawn create");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let sources: Vec<Value> = read_jsonl(&log)
+        .iter()
+        .filter(|e| e["data"]["stage"] == "draw.saved")
+        .map(|e| {
+            let d = &e["data"]["detail"];
+            serde_json::json!([d["index"], d["type"], d["id"]])
+        })
+        .collect();
+    assert_eq!(
+        serde_json::json!(sources),
+        serde_json::json!([[0, "circle", null], [1, "line", "axis"], [2, "line", null]])
+    );
+}
+
+/// In a script, `line` leads to the call that drew the object, whatever its `index` (#741).
+#[test]
+fn draw_saved_reports_the_script_line_of_each_entity() {
+    let ws = hermetic_tempdir();
+    let log = ws.path().join("eval.jsonl");
+    let script = r#"const d = new cad.Drawing({ units: "mm" });
+function post(x) {
+  d.line([x, 0], [x, 100]);
+}
+d.alignedDim([0, 0], [50, 0], { offset: 20 });
+post(10);
+const axis = d.addLine(0, 0, 100, 0);
+d.circle(0, 0, 5)
+  .rect(0, 0, 30, 40);
+d.offset(axis, 10, "left");
+return d.save("sources.dxf");
+"#;
+    let out = hermetic_cmd()
+        .current_dir(ws.path())
+        .env("CADPEEK_TRACE_JSONL", &log)
+        .args(["eval", "--workspace", path_str(ws.path()), "--code", script, "--json"])
+        .output()
+        .expect("spawn eval");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let mut sources: Vec<(u64, String)> = read_jsonl(&log)
+        .iter()
+        .filter(|e| e["data"]["stage"] == "draw.saved")
+        .map(|e| {
+            let d = &e["data"]["detail"];
+            (d["line"].as_u64().unwrap_or(0), d["type"].to_string())
+        })
+        .collect();
+    sources.sort();
+    let expected = [
+        (3, "line"),
+        (5, "dimension"),
+        (7, "line"),
+        (8, "circle"),
+        (8, "polyline"), // a chain is one statement, and starts at line 8
+        (10, "line"),
+    ];
+    let expected: Vec<(u64, String)> =
+        expected.iter().map(|(n, kind)| (*n, format!("{kind:?}"))).collect();
+    assert_eq!(sources, expected);
+}

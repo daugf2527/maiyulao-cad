@@ -1,6 +1,8 @@
 // Embedded CAD Compiler Standard Library (`globalThis.cad` & `import * as cad from "cad"`).
 // Loaded once per VM execution on the same Heap via `CadVm::eval_with_module_bootstrap`.
 const __native = require("__cad_native");
+// Only a traced run asks which line of the script draws each entity.
+const __TRACE_LINES = __native.sourceLine() !== null;
 
 class CoachError {
   constructor(code, message, detail) {
@@ -359,6 +361,8 @@ class Drawing {
     this._blocks = [];
     this._entities = [];
     this._operations = [];
+    this._entityLines = [];
+    this._operationLines = [];
     this._linetypes = [];
     this._dimensionStyles = [];
     this._textStyles = [];
@@ -429,13 +433,15 @@ class Drawing {
       sess.defineBlock(this._blocks[i]);
     }
     this._blocks.length = 0;
-    sess.pushChunk(this._entities);
+    sess.pushChunk(this._entities, this._entityLines);
     this._entities.length = 0;
+    this._entityLines.length = 0;
     this._streamed = true;
   }
 
   _pushEntity(ent) {
     this._entities.push(ent);
+    if (__TRACE_LINES) this._entityLines.push(__native.sourceLine());
     if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
       this._flushChunk();
     }
@@ -587,6 +593,7 @@ class Drawing {
       const ent = { type: "line", from: [x1, y1], to: [x2, y2] };
       if (opts) this._applyCommon(ent, opts);
       this._entities.push(ent);
+      if (__TRACE_LINES) this._entityLines.push(__native.sourceLine());
       if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
         this._flushChunk();
       }
@@ -1341,6 +1348,7 @@ class Drawing {
 
   _pushDeriveOp(op) {
     this._operations.push(op);
+    if (__TRACE_LINES) this._operationLines.push(__native.sourceLine());
     return this;
   }
 
@@ -1652,12 +1660,14 @@ class Drawing {
     }
     this._blocks.length = 0;
     if (this._entities.length > 0) {
-      sess.pushChunk(this._entities);
+      sess.pushChunk(this._entities, this._entityLines);
       this._entities.length = 0;
+      this._entityLines.length = 0;
     }
     if (this._operations.length > 0) {
-      sess.pushOps(this._operations);
+      sess.pushOps(this._operations, this._operationLines);
       this._operations.length = 0;
+      this._operationLines.length = 0;
     }
     this._session = null;
     this._streamed = true;

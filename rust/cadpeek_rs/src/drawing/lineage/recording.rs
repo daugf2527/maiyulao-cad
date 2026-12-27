@@ -3,8 +3,8 @@
 //! temporary children are not mistaken for the final occupant of a handle.
 use super::{storage, CadDocument, CadError, Handle, Index};
 use crate::{cad_trace, drawing::batch::Batch};
-use serde_json::json;
-use std::collections::BTreeMap;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
 
 pub(in crate::drawing) fn trace_edit(
     doc: &CadDocument,
@@ -83,6 +83,13 @@ fn record(
     let mut by_etype: BTreeMap<String, usize> = BTreeMap::new();
     let mut model_entities = 0usize;
     if !editing {
+        let created = batch.entities(doc);
+        let sources: HashMap<&str, &Value> = created
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| Some((row["handle_hex"].as_str()?, row)))
+            .collect();
         for e in doc.model_space_entities() {
             let h = e.common().handle;
             let etype = e.as_entity().entity_type();
@@ -95,16 +102,30 @@ fn record(
                 .collect();
             model_entities += 1;
             *by_etype.entry(etype.to_owned()).or_insert(0) += 1;
-            cad_trace::emit_entity(
-                "draw.saved",
-                &format!("{:032x}", ids.id(h)),
-                json!({
-                    "handle": format!("{:X}", h.value()),
-                    "published": published,
-                    "etype": etype,
-                    "layer": layer,
-                }),
-            );
+            let handle = format!("{:X}", h.value());
+            let mut detail = json!({
+                "handle": handle,
+                "published": published,
+                "etype": etype,
+                "layer": layer,
+            });
+            // Where the object comes from, as in the `entities` of the receipt. In a drawing
+            // spec, `index` counts its entities first and its operations after them. A script
+            // session draws some entities late, so there `line` leads to the call instead.
+            if let Some(row) = sources.get(handle.as_str()) {
+                for key in ["index", "type", "id"] {
+                    if !row[key].is_null() {
+                        detail[key] = row[key].clone();
+                    }
+                }
+                let line = row["index"]
+                    .as_u64()
+                    .and_then(|i| batch.source_lines.get(&(i as usize)));
+                if let Some(line) = line {
+                    detail["line"] = json!(line);
+                }
+            }
+            cad_trace::emit_entity("draw.saved", &format!("{:032x}", ids.id(h)), detail);
         }
     }
     cad_trace::emit(
