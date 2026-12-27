@@ -3977,6 +3977,7 @@ fn check_scene_outputs(
 pub fn render_scene(
     render_opts: &RenderSceneOpts<'_>,
 ) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
+    let render_started = std::time::Instant::now();
     crate::ensure_domain_hooks_registered();
     let RenderSceneOpts {
         path: path_str,
@@ -4216,7 +4217,7 @@ pub fn render_scene(
         format!("{}->{},{}x{}", crate::cad_trace::compact_path(path_str), crate::cad_trace::compact_path(out_path_str), final_w, final_h),
         format!("prims={drawn_primitives},kb={size_kb}")
     );
-    Ok((RenderOutcome {
+    let outcome = RenderOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
         layout: ir.active_layout.clone(),
@@ -4240,7 +4241,30 @@ pub fn render_scene(
         degraded_reasons,
         render_backend: Some(active_backend.to_string()),
         render_backend_fallback: backend_fallback,
-    }, labels))
+    };
+    emit_render_summary(&outcome, render_started.elapsed().as_millis() as u64);
+    Ok((outcome, labels))
+}
+
+fn emit_render_summary(outcome: &RenderOutcome, elapsed_ms: u64) {
+    if !crate::cad_trace::is_enabled() {
+        return;
+    }
+    crate::cad_trace::emit(
+        "render.summary",
+        serde_json::json!({
+            "backend": outcome.render_backend,
+            "layout": outcome.layout,
+            "visible_entities": outcome.visible_entities,
+            "drawn_primitives": outcome.drawn_primitives,
+            "text_drawn": outcome.text_drawn,
+            "text_greeked": outcome.text_greeked,
+            "unsupported_count": outcome.unsupported_count,
+            "degraded": outcome.degraded,
+            "degraded_reasons": outcome.degraded_reasons,
+            "elapsed_ms": elapsed_ms,
+        }),
+    );
 }
 
 /// Render a single isolated model/paper/viewport source entity highlight PNG for
