@@ -278,25 +278,28 @@ fn rotated_linear_dimension_and_explicit_text_position_round_trip() {
     let deg150 = 150.0_f64;
     let rad30 = deg30.to_radians();
     let rad150 = deg150.to_radians();
-    for (label, ext) in [("rot_dxf", "dxf"), ("rot_dwg", "dwg")] {
+    for (label, ext, include_oblique) in [("rot_dxf", "dxf", false), ("rot_dwg", "dwg", true)] {
         let path = dir.path().join(format!("{label}.{ext}"));
         let spec = dir.path().join(format!("{label}.json"));
+        let mut first_dim = json!({
+            "type": "dimension",
+            "layer": "DIM",
+            "mode": "linear",
+            "from": [0.0, 0.0],
+            "to": [100.0, 50.0],
+            "rotation_deg": deg30,
+            "offset": 25.0,
+            "text_middle_point": [42.0, 55.0]
+        });
+        if include_oblique {
+            first_dim["ext_line_rotation_deg"] = json!(15.0);
+        }
         let drawing = json!({
             "units": "mm",
             "layers": [{"name": "DIM", "color": 2}],
             "entities": [
                 {"type": "line", "layer": "DIM", "from": [0.0, 0.0], "to": [100.0, 50.0]},
-                {
-                    "type": "dimension",
-                    "layer": "DIM",
-                    "mode": "linear",
-                    "from": [0.0, 0.0],
-                    "to": [100.0, 50.0],
-                    "rotation_deg": deg30,
-                    "offset": 25.0,
-                    "text_middle_point": [42.0, 55.0],
-                    "ext_line_rotation_deg": 15.0
-                },
+                first_dim,
                 {
                     "type": "dimension",
                     "layer": "DIM",
@@ -358,7 +361,11 @@ fn rotated_linear_dimension_and_explicit_text_position_round_trip() {
         );
         assert!((d30.base.text_middle_point.x - 42.0).abs() < 1e-6);
         assert!((d30.base.text_middle_point.y - 55.0).abs() < 1e-6);
-        assert!((d30.ext_line_rotation - 15.0_f64.to_radians()).abs() < 1e-6);
+        if include_oblique {
+            assert!((d30.ext_line_rotation - 15.0_f64.to_radians()).abs() < 1e-6);
+        } else {
+            assert!(d30.ext_line_rotation.abs() < 1e-9);
+        }
 
         let d150 = linear_dims
             .iter()
@@ -414,5 +421,39 @@ fn rotated_linear_dimension_and_explicit_text_position_round_trip() {
     assert!(
         !bad.status.success(),
         "axis + rotation_deg together must be rejected"
+    );
+
+    // Modern DXF omits group 52 (oblique angle, AutoCAD 2025 / acadrust #1831);
+    // verify readback gate refuses silent loss rather than dropping it quietly.
+    let oblique_spec = dir.path().join("oblique_dxf.json");
+    let oblique_out = dir.path().join("oblique_dxf.dxf");
+    std::fs::write(
+        &oblique_spec,
+        json!({
+            "units": "mm",
+            "entities": [{
+                "type": "dimension",
+                "mode": "linear",
+                "from": [0.0, 0.0],
+                "to": [100.0, 50.0],
+                "rotation_deg": deg30,
+                "offset": 25.0,
+                "ext_line_rotation_deg": 15.0
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let oblique_res = cli(&[
+        "annotate",
+        "--create",
+        path_str(&oblique_spec),
+        "-o",
+        path_str(&oblique_out),
+        "--json",
+    ]);
+    assert!(
+        !oblique_res.status.success(),
+        "modern DXF write must refuse silent loss of ext_line_rotation_deg"
     );
 }

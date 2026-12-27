@@ -107,6 +107,87 @@ pub(super) fn collect_known_handles(doc: &CadDocument) -> std::collections::Hash
     handles
 }
 
+// Newer AutoCAD/acadrust DXF/DWG records drop the legacy `AcDbSavedByObjectVersion`
+// ACAD XDATA pair at or above the record's version threshold (matching `mark_object_version`).
+fn version_marker_threshold_for_object(
+    obj: &acadrust::objects::ObjectType,
+) -> Option<acadrust::DxfVersion> {
+    use acadrust::{objects::ObjectType, DxfVersion};
+    match obj {
+        ObjectType::VisualStyle(_) => Some(DxfVersion::AC1024),
+        ObjectType::DynamicBlock(node)
+            if matches!(
+                node.dxf_name.as_str(),
+                "ACSH_EXTRUSION_CLASS" | "ACSH_SWEEP_CLASS"
+            ) =>
+        {
+            Some(DxfVersion::AC1021)
+        }
+        _ => None,
+    }
+}
+
+fn version_marker_threshold_for_entity(entity: &EntityType) -> Option<acadrust::DxfVersion> {
+    use acadrust::{entities::SurfaceKind, DxfVersion};
+    match entity {
+        EntityType::Light(_) => Some(DxfVersion::AC1024),
+        EntityType::Surface(surface)
+            if matches!(surface.kind, SurfaceKind::Extruded | SurfaceKind::Swept) =>
+        {
+            Some(DxfVersion::AC1021)
+        }
+        _ => None,
+    }
+}
+
+fn stripped_version_marker_xdata(
+    saved_version: acadrust::DxfVersion,
+    threshold: Option<acadrust::DxfVersion>,
+    expected: &acadrust::xdata::ExtendedData,
+    actual: &acadrust::xdata::ExtendedData,
+) -> bool {
+    use acadrust::xdata::XDataValue;
+    let Some(min_ver) = threshold else {
+        return false;
+    };
+    if saved_version < min_ver {
+        return false;
+    }
+    let Some(acad) = expected.get_record("ACAD") else {
+        return false;
+    };
+    let marker = XDataValue::String("AcDbSavedByObjectVersion".into());
+    let Some(idx) = acad
+        .values
+        .windows(2)
+        .position(|pair| pair[0] == marker && matches!(pair[1], XDataValue::Integer16(_)))
+    else {
+        return false;
+    };
+    let mut cleaned = expected.clone();
+    let mut rec = acad.clone();
+    rec.values.drain(idx..idx + 2);
+    if rec.values.is_empty() {
+        cleaned.remove_record("ACAD");
+    } else {
+        cleaned.upsert_record(rec);
+    }
+    cleaned.records() == actual.records()
+}
+
+fn entity_version_marker_stripped(
+    saved: &EntityType,
+    saved_version: acadrust::DxfVersion,
+    expected: &acadrust::xdata::ExtendedData,
+) -> bool {
+    stripped_version_marker_xdata(
+        saved_version,
+        version_marker_threshold_for_entity(saved),
+        expected,
+        &saved.common().extended_data,
+    )
+}
+
 // R2007 VISUALSTYLE uses a mandatory ACAD version pair. Only accept an
 // insertion at the front, with the entire original payload still present.
 fn legacy_style_xdata(
@@ -117,6 +198,16 @@ fn legacy_style_xdata(
     actual: &acadrust::xdata::ExtendedData,
 ) -> bool {
     use acadrust::{objects::ObjectType, xdata::XDataValue, DxfVersion};
+    if let Some(obj) = saved.objects.get(&h) {
+        if stripped_version_marker_xdata(
+            saved.version,
+            version_marker_threshold_for_object(obj),
+            expected,
+            actual,
+        ) {
+            return true;
+        }
+    }
     if ![source, saved].iter().all(|doc| {
         doc.version == DxfVersion::AC1021
             && doc.dwg_source_version == Some(doc.version)
@@ -429,15 +520,9 @@ pub(crate) fn writeback_fidelity_report(
         }
         let before_live = live_xdata_lost.len();
         let before_other = other_xdata;
-        classify_xdata_diff(
-            &format!("entity {:X}", handle.value()),
-            &e.common().extended_data,
-            &saved.common().extended_data,
-            &known_handles,
-            &mut dangling_xdata,
-            &mut live_xdata_lost,
-            &mut other_xdata,
-        );
+        if !entity_version_marker_stripped(saved, actual.version, &e.common().extended_data) {
+            classify_xdata_diff(&format!("entity {:X}", handle.value()), &e.common().extended_data, &saved.common().extended_data, &known_handles, &mut dangling_xdata, &mut live_xdata_lost, &mut other_xdata);
+        }
         if let (Some(a), Some(b)) = (cad_kernel::as_insert(e), cad_kernel::as_insert(saved)) {
             for attr_a in &a.attributes {
                 if attr_a.common.extended_data.is_empty() {

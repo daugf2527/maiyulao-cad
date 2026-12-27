@@ -6,7 +6,7 @@ use super::{
 };
 use acadrust::{
     entities::{
-        Arc, Dimension, DimensionAligned, DimensionAngular3Pt, DimensionDiameter, DimensionLinear,
+        Dimension, DimensionAligned, DimensionAngular3Pt, DimensionDiameter, DimensionLinear,
         DimensionRadius, Solid,
     },
     tables::DimStyle,
@@ -370,30 +370,6 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
         let v = Vector3::new(-u.y, u.x, 0.) * (1. / 6.);
         EntityType::Solid(Solid::triangle(tip, tip + u + v, tip + u - v))
     };
-    if let Dimension::Angular3Pt(d) = dim.as_ref() {
-        // The upstream exploder emits both rays but not the measured arc.
-        let v = d.angle_vertex;
-        let radius = (d.definition_point - v).length();
-        let u = (d.first_point - v).normalize();
-        let w = (d.second_point - v).normalize();
-        let angle = |a: Vector3| a.y.atan2(a.x).rem_euclid(std::f64::consts::TAU);
-        parts.push(EntityType::Arc(Arc::from_center_radius_angles(
-            v,
-            radius,
-            angle(u),
-            angle(w),
-        )));
-        for (dir, sign, ray) in [(u, 1., d.first_point), (w, -1., d.second_point)] {
-            let tip = v + dir * radius;
-            if (ray - v).length() < radius {
-                parts.push(EntityType::Line(acadrust::Line::from_points(ray, tip)))
-            }
-            parts.push(head(
-                tip,
-                tip + Vector3::new(-dir.y, dir.x, 0.) * (sign * radius),
-            ));
-        }
-    }
     let radial = match dim.as_ref() {
         Dimension::Radius(d) => Some((d.angle_vertex, d.definition_point, d.leader_length)),
         Dimension::Diameter(d) => Some((d.definition_point, d.angle_vertex, d.leader_length)),
@@ -442,6 +418,16 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
                 *p = EntityType::Line(l);
             }
         }
+    }
+    if parts
+        .iter()
+        .any(|p| p.common().layer.eq_ignore_ascii_case("Defpoints"))
+        && !doc.layers.contains("Defpoints")
+    {
+        let mut layer = acadrust::tables::Layer::new("Defpoints");
+        layer.handle = doc.allocate_handle();
+        layer.is_plottable = false;
+        doc.layers.add_or_replace(layer);
     }
     parts
 }
