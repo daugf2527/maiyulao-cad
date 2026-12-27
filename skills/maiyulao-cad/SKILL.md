@@ -1,9 +1,9 @@
 ---
 name: maiyulao-cad
-description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v13.1.0 (zero AutoCAD/ODA/Python required).
+description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v13.2.0 (zero AutoCAD/ODA/Python required).
 ---
 
-# `maiyulao-cad` v13.1.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
+# `maiyulao-cad` v13.2.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
 
 > **Unified `CanonicalScene` / `RichSceneIR` Architecture + Default JS/TS Compiler MCP (`cad_eval`) + 7 Orthogonal CLI Primitives**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf` / `.dst` / `.dws` / `.dwt`) with in-process JS/TS execution (zero Node.js), `ezpz` 2D constraint solver (`cad.sketch()`), `petgraph` parametric dependency graph (`cad.ir()`), `i_overlay` polygon offset/booleans, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI / Standards** vertical semantic packs.
 
@@ -89,7 +89,7 @@ const area = cad.measure("room.dwg", { loops: true, layer: "AREA" });
 return { saved, area };
 ```
 
-> **JS facade vs full declarative spec**: `Drawing` exposes first-class methods for `ellipse` (full ellipses and elliptical arcs via start/end angles or parameters), `spline` / `splineFit` / `splineControl` (with knots/weights/tangents), `hatch` (polyline/bulge/edge paths, islands, patterns & gradients), `leader`, `multileader`, `table`, `wipeout`, `attdef`, and `point`. Use `cad.create(fullSpec, out)` when passing a complete declarative writer spec directly (including `linetypes`, `dimension_styles`, `text_styles`, `layouts`, and `operations` such as `trim`/`extend`/`break`/`fillet`/`chamfer`/`offset`/`mirror`/`array`/`join`/`bind_parameter`/`set_parameter`). Call `cad.dts()` (or `maiyulao-cad eval --dts`) for exact signatures.
+> **JS facade vs full declarative spec**: `Drawing` exposes first-class methods for `ellipse` (two overloads: numeric radii `(center, rx, ry, opts)` or vector+ratio `(center, [mx, my], ratio, opts)` with `0 < ratio <= 1`), `spline` / `splineFit` / `splineControl` (with knots/weights/tangents), `hatch` (polyline/bulge/edge paths, islands, patterns & 2-color DXF `453=2` gradients), `leader`, `multileader`, `table`, `wipeout`, `attdef`, and `point`. Use `{ rgb: [r, g, b] }` (never bare `[r, g, b]`) for TrueColor, optional `transparency`, and expect `d.save()` to throw on existing paths (always write to a new filename). Unknown option keys are rejected strictly with actionable `how_to_fix` guidance. Use `cad.create(fullSpec, out)` when passing a complete declarative writer spec directly (including `linetypes`, `dimension_styles`, `text_styles`, `layouts`, and `operations` such as `trim`/`extend`/`break`/`fillet`/`chamfer`/`offset` (`corners: "sharp" | "round"`)/`stretch`/`explode`/`mirror`/`array`/`join`/`bind_parameter`/`set_parameter`). Dimension text respects `DIMLUNIT`/`DIMFRAC`/`DIMZIN`; MTEXT formatting can be preserved via `set.raw_value` and `query --include-raw-text`. Call `cad.dts()` (or `maiyulao-cad eval --dts`) for exact signatures.
 
 **Dimension style inheritance**: each `dimension_styles` entry accepts `based_on` to copy an existing style and override only the fields explicitly supplied. The optional `scale` field sets `DIMSCALE`; when omitted with `based_on`, the source scale and all other omitted values are preserved. With `based_on`, `text_height` is optional; without it, the existing required `text_height` behavior remains. A missing `based_on` name is rejected.
 

@@ -197,15 +197,15 @@ declare namespace cad {
   }
 
   type DwgFormatVersion = "AC1021" | "AC1024" | "AC1027" | "AC1032" | "2007" | "2010" | "2013" | "2018" | "R2007" | "R2010" | "R2013" | "R2018";
-  type EntityColor = number | "ByLayer" | "ByBlock";
-  interface CommonOpts { layer?: string; color?: EntityColor; linetype?: string; lineweight?: number | string; id?: string; }
+  type EntityColor = number | "ByLayer" | "ByBlock" | { rgb: [number, number, number] };
+  interface CommonOpts { layer?: string; color?: EntityColor; linetype?: string; lineweight?: number | string; transparency?: number | string; id?: string; }
 
   class Drawing {
     constructor(opts?: { units?: string; version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
     layer(name: string, opts?: { color?: number; rgb?: [number, number, number]; linetype?: string; lineweight?: number | string; transparency?: number | string; plot?: boolean }): this;
     linetype(name: string, pattern: number[], opts?: { description?: string }): this;
     /** Default `decimals` is `3`; pass `decimals: 0` for integer annotations. Supports `based_on` inheritance when enabled. */
-    dimStyle(name: string, opts: { text_height: number; arrow_size?: number; arrow_type?: string; extension_offset?: number; extension_length?: number; text_gap?: number; decimals?: number }): this;
+    dimStyle(name: string, opts: { based_on?: string; text_height?: number; arrow_size?: number; arrow_type?: string; extension_offset?: number; extension_length?: number; text_gap?: number; decimals?: number }): this;
     textStyle(name: string, opts?: { font_file?: string; bigfont_file?: string; big_font_file?: string; width_factor?: number }): this;
     layout(name: string, paperMm: Pt, viewports: Array<{ locked?: boolean; center: Pt; size: Pt; view_center: Pt; view_height?: number; scale?: number }>, opts?: { plot_lineweights?: boolean; plot_scale?: string; plot_style?: string; plot_offset_mm?: Pt }): this;
     line(x1: number | PtLike, y1: number | PtLike, x2?: number | CommonOpts, y2?: number, opts?: CommonOpts): this;
