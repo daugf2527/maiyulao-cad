@@ -230,7 +230,7 @@ test('a new drawing is an empty sheet that can be drawn on, emptied again and sa
     ])
     assert.equal(picture.unseen, undefined)
     assert.deepEqual([picture.bbox, picture.elements, measure.units.name, measure.total_visible_entities], [box, 0, name, 0])
-    assert.deepEqual(table.map((layer) => layer.name), ['0', 'Wall', 'Door', 'Window', 'Furniture', 'Dimension', 'Text'])
+    assert.deepEqual(table.map((layer) => layer.name), ['0', 'Dimension', 'Door', 'Furniture', 'Text', 'Wall', 'Window'])
     assert.equal(dimStyles.find((style) => style.name === dimStyle)?.height, height)
 
     const drawn = ((await (await post(`/docs/${doc.id}/edit`, { action: { op: 'add', layer: 'Wall', shapes: [line] }, targets: [] })).json()) as EditResult).doc
