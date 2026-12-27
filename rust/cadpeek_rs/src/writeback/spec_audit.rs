@@ -210,6 +210,9 @@ fn check_symbol_tables(doc: &CadDocument, report: &mut SpecAuditReport) {
         }
     }
     for l in doc.layers.iter() {
+        if l.name.eq_ignore_ascii_case("*LayerNameForDynamicConstraint") {
+            continue;
+        }
         check_symbol_name("LAYER", &l.name, l.handle, NameRule { legacy, allow_pipe: l.flags.xref_dependent }, report);
         if !is_valid_lineweight(l.line_weight) {
             report.push(SpecFinding {
@@ -708,6 +711,9 @@ mod tests {
         xref_layer.handle = doc.allocate_handle();
         xref_layer.flags.xref_dependent = true;
         doc.layers.add(xref_layer).expect("add REF|WALL");
+        let mut sys_layer = Layer::new("*LayerNameForDynamicConstraint");
+        sys_layer.handle = doc.allocate_handle();
+        doc.layers.add(sys_layer).expect("add AutoCAD system layer");
         let report = audit_dxf_spec(&doc);
         assert!(report.is_clean(), "{report:?}");
 

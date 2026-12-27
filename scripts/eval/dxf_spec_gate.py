@@ -226,7 +226,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, help="Optional path to write JSON report")
     args = parser.parse_args()
 
-    gen_results, gen_failures = _check_generated(args.bin)
+    bin_abs = str(Path(args.bin).resolve())
+    gen_results, gen_failures = _check_generated(bin_abs)
     report: dict = {"generated": gen_results, "generated_failures": gen_failures}
     print(f"[dxf-spec-gate] generated: {len(gen_results)} cases, {gen_failures} failures")
     for item in gen_results:
@@ -234,7 +235,7 @@ def main() -> int:
 
     regressions: list[str] = []
     if args.corpus_dir and args.corpus_dir.is_dir():
-        corpus_report = _scan_corpus(args.bin, args.corpus_dir, args.max_corpus)
+        corpus_report = _scan_corpus(bin_abs, args.corpus_dir, args.max_corpus)
         report["corpus"] = corpus_report
         print(
             f"[dxf-spec-gate] corpus: scanned={corpus_report['scanned']} "

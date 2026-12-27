@@ -821,9 +821,10 @@ pub(crate) fn prepare_document_for_write(
             );
         }
     }
+    // Surface pre-existing Autodesk DXF/DWG spec findings in warnings without conflating
+    // them with writeback loss introduced by the current edit (`degraded_reasons`).
     let spec_report = super::spec_audit::audit_dxf_spec(doc);
     if spec_report.error_count > 0 {
-        degraded_reasons.push(format!("dxf_spec_violations({})", spec_report.error_count));
         write_warnings.extend(
             spec_report
                 .findings
