@@ -245,6 +245,23 @@ fn hatch_gradient(h: &acadrust::entities::Hatch, pattern: &str) -> Option<Value>
     accepts_hatch_gradient(pattern, &gradient).then_some(gradient)
 }
 
+/// What an extended entity carries besides its geometry: its explicit ACI
+/// color, and `stroke`, the `lineweight` / `linetype` options it sets itself
+/// (empty when both are ByLayer), as a JS option suffix.
+pub(super) struct ExtStyle<'a> {
+    pub color: Option<u8>,
+    pub stroke: &'a str,
+}
+
+/// A JSON options object written as a JS literal, followed by `stroke`.
+fn js_opts(opts: &Value, stroke: &str) -> String {
+    let literal = opts.to_string();
+    match literal.strip_suffix('}') {
+        Some(head) if !stroke.is_empty() => format!("{head}{stroke}}}"),
+        _ => literal,
+    }
+}
+
 /// An ELLIPSE keeps its center and major axis in WCS, but a mirrored -Z normal
 /// runs its parameters clockwise in plan view: the point at `t` is the +Z
 /// point at `-t`. Such an ellipse is written as the +Z one over `[-end, -start]`.
@@ -254,7 +271,7 @@ fn emit_ellipse(
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
-    color: Option<u8>,
+    style: &ExtStyle<'_>,
 ) -> Result<(Value, String), &'static str> {
     let mirrored = super::decompiler::ocs_mirrored(el.normal).ok_or("Ellipse(tilted_ocs)")?;
     let (start, end) = if mirrored {
@@ -282,12 +299,13 @@ fn emit_ellipse(
         "end_parameter": end,
     });
     let line = format!(
-        "d.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {}{} }});",
+        "d.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {}{}{} }});",
         fmt_num(ratio),
         js_str(safe_layer),
         fmt_num(sp),
         fmt_num(ep),
-        fmt_color_opt(color)
+        fmt_color_opt(style.color),
+        style.stroke
     );
     Ok((rec, line))
 }
@@ -297,7 +315,7 @@ fn emit_spline(
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
-    color: Option<u8>,
+    style: &ExtStyle<'_>,
 ) -> Option<(Value, String)> {
     if !sp.control_points.is_empty()
         && sp.degree >= 1
@@ -312,7 +330,7 @@ fn emit_spline(
             "periodic": sp.flags.periodic,
             "layer": safe_layer,
         });
-        if let Some(c) = color {
+        if let Some(c) = style.color {
             opts["color"] = json!(c);
         }
         let mut rec = json!({
@@ -329,7 +347,7 @@ fn emit_spline(
             opts["weights"] = json!(sp.weights);
             rec["weights"] = json!(sp.weights);
         }
-        let line = format!("d.splineControl({cps_js}, {opts});");
+        let line = format!("d.splineControl({cps_js}, {});", js_opts(&opts, style.stroke));
         return Some((rec, line));
     }
     if sp.fit_points.len() >= 2 {
@@ -343,10 +361,10 @@ fn emit_spline(
             "closed": sp.flags.closed,
         });
         let mut opts = json!({ "closed": sp.flags.closed, "layer": safe_layer });
-        if let Some(c) = color {
+        if let Some(c) = style.color {
             opts["color"] = json!(c);
         }
-        return Some((rec, format!("d.splineFit({fps_js}, {opts});")));
+        return Some((rec, format!("d.splineFit({fps_js}, {});", js_opts(&opts, style.stroke))));
     }
     None
 }
@@ -358,10 +376,11 @@ pub(super) fn try_emit_extended(
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
-    color: Option<u8>,
+    style: &ExtStyle<'_>,
     entities_json: &mut Option<Vec<Value>>,
     code: &mut String,
 ) -> Result<bool, &'static str> {
+    let color = style.color;
     let color_opt = fmt_color_opt(color);
     let emitted: Option<(Value, String)> = match e {
         EntityType::Point(p) => {
@@ -389,8 +408,8 @@ pub(super) fn try_emit_extended(
                 format!("d.wipeout({pts_js}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
             ))
         }
-        EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer, color)?),
-        EntityType::Spline(sp) => Some(emit_spline(sp, handle, raw_layer, safe_layer, color).ok_or("Spline(unsupported)")?),
+        EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer, style)?),
+        EntityType::Spline(sp) => Some(emit_spline(sp, handle, raw_layer, safe_layer, style).ok_or("Spline(unsupported)")?),
         EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer, color).ok_or("Hatch(unsupported)")?),
         EntityType::Leader(l) => {
             if l.vertices.len() < 2 {
@@ -401,9 +420,10 @@ pub(super) fn try_emit_extended(
             Some((
                 json!({ "handle": handle, "type": "leader", "layer": raw_layer, "points": pts, "arrow": l.arrow_enabled }),
                 format!(
-                    "d.leader({pts_js}, {{ layer: {}, arrow: {}{color_opt} }});",
+                    "d.leader({pts_js}, {{ layer: {}, arrow: {}{color_opt}{} }});",
                     js_str(safe_layer),
-                    l.arrow_enabled
+                    l.arrow_enabled,
+                    style.stroke
                 ),
             ))
         }

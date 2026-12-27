@@ -140,6 +140,17 @@ impl EmitCtx {
         }
     }
 
+    /// `lineweight` and `linetype` options for an ELLIPSE, SPLINE or LEADER,
+    /// the extended entities whose stroke `cad.Drawing` draws.
+    fn extended_stroke_opt(&mut self, doc: &CadDocument, e: &EntityType) -> String {
+        if !matches!(e, EntityType::Ellipse(_) | EntityType::Spline(_) | EntityType::Leader(_)) {
+            return String::new();
+        }
+        let c = e.common();
+        let linetype = self.entity_linetype_opt(doc, c);
+        fmt_lineweight_opt(c.line_weight) + linetype.as_str()
+    }
+
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
@@ -1260,7 +1271,7 @@ fn emit_single_entity(
             &handle,
             raw_layer,
             &safe_layer,
-            color,
+            &super::decompiler_ext::ExtStyle { color, stroke: &ctx.extended_stroke_opt(doc, other) },
             entities_json,
             code,
         ) {
