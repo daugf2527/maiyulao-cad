@@ -535,6 +535,9 @@ impl Batch {
                     } else if matches!(raw["op"].as_str(), Some("rename_block" | "blockify")) {
                         super::block_ops::apply(doc, self, raw)
                             .map_err(|e| e.message().to_owned())?
+                    } else if raw["op"].as_str() == Some("explode") {
+                        super::explode::apply(doc, self, raw)
+                            .map_err(|e| e.message().to_owned())?
                     } else if matches!(
                         raw["op"].as_str(),
                         Some(
