@@ -2945,7 +2945,10 @@ mod tests {
         for wide in [heavy(10., 0.), heavy(0., 10.)] {
             let (raster, vector) = build(wide);
             assert!(matches!(raster.as_slice(), [RichPrimitive::FilledContours { .. }]), "{raster:?}");
-            assert!(matches!(vector.as_slice(), [RichPrimitive::FilledContours { .. }]), "{vector:?}");
+            assert!(
+                matches!(vector.as_slice(), [RichPrimitive::StrokePolyline { constant_width_world, .. }] if *constant_width_world == 10.0),
+                "{vector:?}"
+            );
         }
         let (raster, _) = build(heavy(0., 0.));
         assert!(matches!(raster.as_slice(), [RichPrimitive::StrokePolyline { constant_width_world, .. }] if *constant_width_world == 0.0), "{raster:?}");
