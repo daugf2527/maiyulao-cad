@@ -808,3 +808,130 @@ fn falsification_invalid_transforms_deletes_and_composite_loops_refuse_safely() 
     );
     assert!(!comp_out.exists());
 }
+
+#[test]
+fn stored_line_edges_on_lwpolyline_verify_stored_geometry_and_reject_stale_or_disconnected() {
+    use acadrust::entities::hatch::{CircularArcEdge, LineEdge};
+
+    let dir = tempfile::tempdir().unwrap();
+    let build_doc = |stored_edges: Vec<BoundaryEdge>, file: &Path| -> (Handle, Handle, Handle) {
+        let mut doc = CadDocument::new();
+        let sq = doc
+            .add_entity(EntityType::LwPolyline(LwPolyline {
+                is_closed: true,
+                vertices: [(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)]
+                    .into_iter()
+                    .map(|(x, y)| LwVertex::from_coords(x, y))
+                    .collect(),
+                ..Default::default()
+            }))
+            .unwrap();
+        let c = doc
+            .add_entity(EntityType::Circle(Circle::from_center_radius(
+                Vector3::new(100.0, 100.0, 0.0),
+                30.0,
+            )))
+            .unwrap();
+        let mut hatch = Hatch::solid();
+        hatch.is_associative = true;
+        let mut p0 = BoundaryPath::external();
+        for edge in stored_edges {
+            p0.add_edge(edge);
+        }
+        p0.boundary_handles.push(sq);
+        hatch.add_path(p0);
+        let mut p1 = BoundaryPath::with_flags(BoundaryPathFlags::DEFAULT);
+        p1.add_edge(BoundaryEdge::CircularArc(CircularArcEdge {
+            center: Vector2::new(100.0, 100.0),
+            radius: 30.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+            counter_clockwise: true,
+        }));
+        p1.boundary_handles.push(c);
+        hatch.add_path(p1);
+        let hh = doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+        doc.get_entity_mut(sq).unwrap().common_mut().reactors.push(hh);
+        doc.get_entity_mut(c).unwrap().common_mut().reactors.push(hh);
+        DwgWriter::write_to_file(file, &doc).unwrap();
+        (sq, c, hh)
+    };
+    let line_edge = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        BoundaryEdge::Line(LineEdge {
+            start: Vector2::new(x0, y0),
+            end: Vector2::new(x1, y1),
+        })
+    };
+
+    // 1. Positive case: exact closed 4-LINE chain matching outer LWPOLYLINE rotates cleanly.
+    let valid_src = dir.path().join("line_edges_valid.dwg");
+    let (sq, _, hh) = build_doc(
+        vec![
+            line_edge(0.0, 0.0, 200.0, 0.0),
+            line_edge(200.0, 0.0, 200.0, 200.0),
+            line_edge(200.0, 200.0, 0.0, 200.0),
+            line_edge(0.0, 200.0, 0.0, 0.0),
+        ],
+        &valid_src,
+    );
+    let valid_out = dir.path().join("line_edges_valid_rot.dwg");
+    let res = edit_with_mode(
+        &valid_src,
+        &valid_out,
+        json!([{"op":"rotate","handle_hex":format!("{:X}", sq.value()),"etype":"LWPOLYLINE","center":[100,100],"angle_deg":15}]),
+        true,
+    )
+    .expect("valid LINE-encoded LWPOLYLINE outer rotation must succeed");
+    assert_eq!(res["associations_updated"], true, "{res}");
+    let saved = read_cad(&valid_out);
+    let EntityType::Hatch(h) = saved.get_entity(hh).unwrap() else { panic!() };
+    assert_eq!(h.paths[0].edges.len(), 4);
+    assert!(h.paths[0].edges.iter().all(|e| matches!(e, BoundaryEdge::Line(_))));
+
+    // 2. Negative falsification: stale/trimmed stored LINE edges do NOT match LWPOLYLINE -> refused.
+    let stale_src = dir.path().join("line_edges_stale.dwg");
+    let (stale_sq, stale_c, _) = build_doc(
+        vec![
+            line_edge(0.0, 0.0, 180.0, 0.0),
+            line_edge(180.0, 0.0, 180.0, 200.0),
+            line_edge(180.0, 200.0, 0.0, 200.0),
+            line_edge(0.0, 200.0, 0.0, 0.0),
+        ],
+        &stale_src,
+    );
+    for (tag, ops) in [
+        ("stale_rotate_outer", json!([{"op":"rotate","handle_hex":format!("{:X}", stale_sq.value()),"etype":"LWPOLYLINE","center":[100,100],"angle_deg":15}])),
+        ("stale_scale_hole", json!([{"op":"scale","handle_hex":format!("{:X}", stale_c.value()),"etype":"CIRCLE","center":[100,100],"factor":0.5}])),
+    ] {
+        let out = dir.path().join(format!("{tag}.dwg"));
+        assert!(
+            edit_with_mode(&stale_src, &out, ops, true).is_err(),
+            "{tag}: stale LINE edges must be refused in strict mode"
+        );
+        assert!(!out.exists(), "{tag}: must not publish output");
+    }
+
+    // 3. Negative falsification: disconnected LINE chain -> refused.
+    let broken_src = dir.path().join("line_edges_broken.dwg");
+    let (broken_sq, _, _) = build_doc(
+        vec![
+            line_edge(0.0, 0.0, 200.0, 0.0),
+            line_edge(200.0, 0.0, 200.0, 200.0),
+            line_edge(200.0, 200.0, 10.0, 200.0),
+            line_edge(0.0, 200.0, 0.0, 0.0),
+        ],
+        &broken_src,
+    );
+    let broken_out = dir.path().join("line_edges_broken_out.dwg");
+    assert!(
+        edit_with_mode(
+            &broken_src,
+            &broken_out,
+            json!([{"op":"rotate","handle_hex":format!("{:X}", broken_sq.value()),"etype":"LWPOLYLINE","center":[100,100],"angle_deg":15}]),
+            true,
+        )
+        .is_err(),
+        "disconnected LINE edge chain must be refused in strict mode"
+    );
+    assert!(!broken_out.exists());
+}

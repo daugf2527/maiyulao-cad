@@ -157,6 +157,98 @@ fn verify_stored_lwpoly(stored: &[Vector3], ent: &EntityType) -> Result<(), CadE
     Ok(())
 }
 
+fn verify_stored_line_edges(edges: &[BoundaryEdge], ent: &EntityType) -> Result<(), CadError> {
+    if edges.len() < 3 {
+        return Err(invalid("expected >= 3 LINE edges for closed HATCH loop"));
+    }
+    let mut lines = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let BoundaryEdge::Line(l) = edge else {
+            return Err(invalid("expected LINE boundary edge"));
+        };
+        if !(l.start.x.is_finite()
+            && l.start.y.is_finite()
+            && l.end.x.is_finite()
+            && l.end.y.is_finite())
+        {
+            return Err(invalid("non-finite HATCH LINE boundary edge"));
+        }
+        lines.push(l);
+    }
+    let origin = lines[0].start;
+    let mut scale = 1.0_f64;
+    for l in &lines {
+        scale = scale
+            .max((l.start.x - origin.x).abs())
+            .max((l.start.y - origin.y).abs())
+            .max((l.end.x - origin.x).abs())
+            .max((l.end.y - origin.y).abs());
+    }
+    let tol = EPS * scale;
+    let mut verts = Vec::with_capacity(lines.len());
+    for i in 0..lines.len() {
+        let cur = lines[i];
+        let next = lines[(i + 1) % lines.len()];
+        if (cur.end.x - cur.start.x).hypot(cur.end.y - cur.start.y) <= tol {
+            return Err(invalid("zero-length HATCH LINE boundary edge"));
+        }
+        if (cur.end.x - next.start.x).hypot(cur.end.y - next.start.y) > tol {
+            return Err(invalid("disconnected HATCH LINE boundary chain"));
+        }
+        verts.push(Vector3::new(cur.start.x, cur.start.y, 0.0));
+    }
+    verify_stored_lwpoly(&verts, ent)
+}
+
+fn rebuild_line_edges(ent: &EntityType) -> Result<Vec<BoundaryEdge>, CadError> {
+    let EntityType::LwPolyline(lp) = ent else {
+        return Err(invalid("expected LWPOLYLINE boundary entity"));
+    };
+    if lp.vertices.iter().any(|v| v.bulge != 0.0) {
+        return Err(invalid("expected straight LWPOLYLINE for LINE edges"));
+    }
+    let Some(first) = lp.vertices.first().map(|v| v.location) else {
+        return Err(invalid("empty LWPOLYLINE boundary entity"));
+    };
+    let mut scale = 1.0_f64;
+    for v in &lp.vertices {
+        if !v.location.x.is_finite() || !v.location.y.is_finite() {
+            return Err(invalid("non-finite LWPOLYLINE vertex"));
+        }
+        scale = scale
+            .max((v.location.x - first.x).abs())
+            .max((v.location.y - first.y).abs());
+    }
+    let tol = EPS * scale;
+    let mut ring: Vec<Vector2> = Vec::with_capacity(lp.vertices.len());
+    for v in &lp.vertices {
+        let p = Vector2::new(v.location.x, v.location.y);
+        if ring
+            .last()
+            .is_some_and(|prev| (p.x - prev.x).hypot(p.y - prev.y) <= tol)
+        {
+            continue;
+        }
+        ring.push(p);
+    }
+    while ring.len() > 1
+        && (ring[0].x - ring[ring.len() - 1].x).hypot(ring[0].y - ring[ring.len() - 1].y) <= tol
+    {
+        ring.pop();
+    }
+    if ring.len() < 3 {
+        return Err(invalid("expected >= 3 distinct vertices for LINE edges"));
+    }
+    Ok((0..ring.len())
+        .map(|i| {
+            BoundaryEdge::Line(acadrust::entities::hatch::LineEdge {
+                start: ring[i],
+                end: ring[(i + 1) % ring.len()],
+            })
+        })
+        .collect())
+}
+
 fn compute_origin_and_tol(paths: &[Path], seeds: &[Vector2]) -> Result<(P, f64), CadError> {
     let first = paths
         .first()
@@ -366,24 +458,9 @@ pub(super) fn update(
                     edges if edges.len() >= 3
                         && edges.iter().all(|e| matches!(e, BoundaryEdge::Line(_))) =>
                     {
+                        verify_stored_line_edges(edges, old_ent)?;
                         if batch.modified.contains(&h) {
-                            let EntityType::LwPolyline(lp) = new_ent else {
-                                return Err(invalid("expected LWPOLYLINE boundary entity"));
-                            };
-                            if lp.vertices.iter().any(|v| v.bulge != 0.0) {
-                                return Err(invalid("expected straight LWPOLYLINE for LINE edges"));
-                            }
-                            let n = lp.vertices.len();
-                            path.edges = (0..n)
-                                .map(|i| {
-                                    let a = lp.vertices[i].location;
-                                    let b = lp.vertices[(i + 1) % n].location;
-                                    BoundaryEdge::Line(acadrust::entities::hatch::LineEdge {
-                                        start: Vector2::new(a.x, a.y),
-                                        end: Vector2::new(b.x, b.y),
-                                    })
-                                })
-                                .collect();
+                            path.edges = rebuild_line_edges(new_ent)?;
                         }
                     }
                     _ => return Err(invalid("expected polyline boundary edge")),
