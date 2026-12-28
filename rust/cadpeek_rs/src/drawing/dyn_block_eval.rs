@@ -7,6 +7,7 @@
 use super::{batch::Batch, entities::block_record};
 use crate::CadError;
 use acadrust::{
+    document::DynamicBlockProperty,
     objects::{
         BlockEvalValue, BlockEvaluationGraph, Dictionary, DynamicBlockData, DynamicBlockObject,
         ObjectType, XRecord, XRecordEntry, XRecordValue,
@@ -17,7 +18,7 @@ use acadrust::{
     CadDocument, EntityType, Handle, Vector2, Vector3,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn invalid(msg: impl Into<String>) -> CadError {
     CadError::invalid_args(msg.into())
@@ -144,6 +145,11 @@ fn stretch_entity_vertices(ent: &mut EntityType, poly: &[Vector2], delta: Vector
                 c.center = c.center + delta;
             }
         }
+        EntityType::Arc(a) => {
+            if point_in_poly_2d([a.center.x, a.center.y], poly) {
+                a.center = a.center + delta;
+            }
+        }
         _ => {}
     }
 }
@@ -176,6 +182,14 @@ fn reflect_entity_across_line(ent: &mut EntityType, a: Vector3, b: Vector3) {
             }
         }
         EntityType::Circle(c) => c.center = reflect_pt(c.center),
+        EntityType::Arc(a) => {
+            a.center = reflect_pt(a.center);
+            let axis2 = 2.0 * uy.atan2(ux);
+            let start = (axis2 - a.end_angle).rem_euclid(std::f64::consts::TAU);
+            let end = (axis2 - a.start_angle).rem_euclid(std::f64::consts::TAU);
+            a.start_angle = start;
+            a.end_angle = end;
+        }
         EntityType::Point(p) => p.location = reflect_pt(p.location),
         _ => {}
     }
@@ -464,6 +478,160 @@ fn validate_dyn_target(doc: &CadDocument, insert_h: Handle) -> Result<(String, f
     Ok((ins.block_name.clone(), sx))
 }
 
+fn saved_enhanced_node_ids(doc: &CadDocument, insert_h: Handle) -> HashSet<i32> {
+    let mut ids = HashSet::new();
+    let Some(xdic_h) = doc.extension_dictionary_handle(insert_h) else {
+        return ids;
+    };
+    let child = |parent: Handle, key: &str| match doc.objects.get(&parent) {
+        Some(ObjectType::Dictionary(d)) => d.get(key),
+        _ => None,
+    };
+    let Some(rep_h) = child(xdic_h, "AcDbBlockRepresentation") else {
+        return ids;
+    };
+    let Some(app_h) = child(rep_h, "AppDataCache") else {
+        return ids;
+    };
+    let Some(enh_h) = child(app_h, "ACAD_ENHANCEDBLOCKDATA") else {
+        return ids;
+    };
+    if let Some(ObjectType::Dictionary(dict)) = doc.objects.get(&enh_h) {
+        for (k, _) in &dict.entries {
+            if let Ok(id) = k.parse::<i32>() {
+                ids.insert(id);
+            }
+        }
+    }
+    ids
+}
+
+fn param_node_id(doc: &CadDocument, handle: Handle) -> Option<i32> {
+    match doc.objects.get(&handle)? {
+        ObjectType::BlockVisibilityParameter(vp) => Some(vp.eval_node_id),
+        ObjectType::DynamicBlock(db) => match &db.data {
+            DynamicBlockData::VisibilityParameter(vp) => Some(vp.eval_node_id),
+            DynamicBlockData::LinearParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::PolarParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::RotationParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::XYParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::PointParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::FlipParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::LookupParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::AlignedConstraintParameter(p)
+            | DynamicBlockData::LinearConstraintParameter(p)
+            | DynamicBlockData::HorizontalConstraintParameter(p)
+            | DynamicBlockData::VerticalConstraintParameter(p) => {
+                Some(p.constraint.parameter.parameter.element.eval.node_id)
+            }
+            DynamicBlockData::RadialConstraintParameter(p)
+            | DynamicBlockData::DiametricConstraintParameter(p) => {
+                Some(p.constraint.parameter.parameter.element.eval.node_id)
+            }
+            DynamicBlockData::AngularConstraintParameter(p) => {
+                Some(p.constraint.parameter.parameter.element.eval.node_id)
+            }
+            DynamicBlockData::UserParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn block_eval_to_json(val: &BlockEvalValue) -> Option<Value> {
+    match val {
+        BlockEvalValue::Text(s) => Some(Value::String(s.clone())),
+        BlockEvalValue::Real(v) if v.is_finite() => Some(serde_json::json!(*v)),
+        BlockEvalValue::Short(i) => Some(serde_json::json!(*i)),
+        BlockEvalValue::Long(i) => Some(serde_json::json!(*i)),
+        _ => None,
+    }
+}
+
+struct DynEvalState<'a> {
+    doc: &'a CadDocument,
+    graph: &'a BlockEvaluationGraph,
+    scale_x: f64,
+    cloned: BTreeMap<Handle, EntityType>,
+    hidden: HashSet<Handle>,
+    pending_xrecords: Vec<(i32, Vec<XRecordEntry>)>,
+}
+
+fn apply_single_param(
+    state: &mut DynEvalState<'_>,
+    prop: &DynamicBlockProperty,
+    val: &Value,
+) -> Result<(), CadError> {
+    let Some(obj) = state.doc.objects.get(&prop.parameter_handle) else {
+        return Err(invalid(format!("missing object for dynamic parameter '{}'", prop.name)));
+    };
+    match obj {
+        ObjectType::BlockVisibilityParameter(vp) => {
+            let target_name = val
+                .as_str()
+                .ok_or_else(|| invalid(format!("visibility parameter '{}' expects string", prop.name)))?;
+            let st = vp
+                .states
+                .iter()
+                .find(|s| s.name == target_name)
+                .ok_or_else(|| invalid(format!("unknown visibility state '{target_name}'")))?;
+            for &bh in &vp.all_blocks {
+                if !st.visible_blocks.contains(&bh) {
+                    state.hidden.insert(bh);
+                }
+            }
+            state.pending_xrecords.push((
+                vp.eval_node_id,
+                vec![XRecordEntry::new(1, XRecordValue::String(target_name.to_owned()))],
+            ));
+        }
+        ObjectType::DynamicBlock(db) => match &db.data {
+            DynamicBlockData::LinearParameter(_) => {
+                let dist = val
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| invalid(format!("linear parameter '{}' expects positive finite number", prop.name)))?;
+                if let Some(rec) = eval_linear_param(
+                    state.doc,
+                    state.graph,
+                    &mut state.cloned,
+                    prop.parameter_handle,
+                    dist / state.scale_x.max(1e-12),
+                ) {
+                    state.pending_xrecords.push(rec);
+                }
+            }
+            DynamicBlockData::FlipParameter(_) => {
+                state.pending_xrecords.push(eval_flip_param(
+                    state.doc,
+                    state.graph,
+                    &mut state.cloned,
+                    prop.parameter_handle,
+                    val,
+                )?);
+            }
+            DynamicBlockData::RotationParameter(_) => {
+                let rad = val
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("rotation parameter '{}' expects finite radians", prop.name)))?;
+                if let Some(rec) = eval_rotation_param(
+                    state.doc,
+                    state.graph,
+                    &mut state.cloned,
+                    prop.parameter_handle,
+                    rad,
+                ) {
+                    state.pending_xrecords.push(rec);
+                }
+            }
+            _ => return Err(invalid(format!("unsupported dynamic parameter type for '{}'", prop.name))),
+        },
+        _ => return Err(invalid(format!("unsupported object for dynamic parameter '{}'", prop.name))),
+    }
+    Ok(())
+}
+
 pub(super) fn apply_dynamic_params(
     doc: &mut CadDocument,
     batch: &mut Batch,
@@ -493,13 +661,7 @@ pub(super) fn apply_dynamic_params(
         .dynamic_block_properties(def_h, Some(insert_h))
         .map_err(|e| invalid(e.to_string()))?;
 
-    let mut cloned: BTreeMap<Handle, EntityType> = def_record
-        .entity_handles
-        .iter()
-        .filter_map(|&eh| doc.get_entity(eh).map(|e| (eh, e.clone())))
-        .collect();
-    let mut hidden_handles: HashSet<Handle> = HashSet::new();
-    let mut pending_xrecords: Vec<(i32, Vec<XRecordEntry>)> = Vec::new();
+    let mut overrides: HashMap<Handle, &Value> = HashMap::new();
     for (key, val) in params {
         let prop = props
             .iter()
@@ -509,56 +671,46 @@ pub(super) fn apply_dynamic_params(
             return Err(invalid(format!("dynamic parameter '{key}' is read-only")));
         }
         check_allowed(&prop.allowed_values, val, &prop.name)?;
-        let Some(obj) = doc.objects.get(&prop.parameter_handle) else {
-            return Err(invalid(format!("missing object for dynamic parameter '{}'", prop.name)));
-        };
-        match obj {
-            ObjectType::BlockVisibilityParameter(vp) => {
-                let target_name = val
-                    .as_str()
-                    .ok_or_else(|| invalid(format!("visibility parameter '{}' expects string", prop.name)))?;
-                let st = vp
-                    .states
-                    .iter()
-                    .find(|s| s.name == target_name)
-                    .ok_or_else(|| invalid(format!("unknown visibility state '{target_name}'")))?;
-                for &bh in &vp.all_blocks {
-                    if !st.visible_blocks.contains(&bh) {
-                        hidden_handles.insert(bh);
-                    }
-                }
-                pending_xrecords.push((
-                    vp.eval_node_id,
-                    vec![XRecordEntry::new(1, XRecordValue::String(target_name.to_owned()))],
-                ));
-            }
-            ObjectType::DynamicBlock(db) => match &db.data {
-                DynamicBlockData::LinearParameter(_) => {
-                    let dist = val
-                        .as_f64()
-                        .ok_or_else(|| invalid(format!("linear parameter '{}' expects number", prop.name)))?;
-                    if let Some(rec) = eval_linear_param(doc, &graph, &mut cloned, prop.parameter_handle, dist / scale_x.max(1e-12)) {
-                        pending_xrecords.push(rec);
-                    }
-                }
-                DynamicBlockData::FlipParameter(_) => {
-                    pending_xrecords.push(eval_flip_param(doc, &graph, &mut cloned, prop.parameter_handle, val)?);
-                }
-                DynamicBlockData::RotationParameter(_) => {
-                    let rad = val
-                        .as_f64()
-                        .ok_or_else(|| invalid(format!("rotation parameter '{}' expects radians", prop.name)))?;
-                    if let Some(rec) = eval_rotation_param(doc, &graph, &mut cloned, prop.parameter_handle, rad) {
-                        pending_xrecords.push(rec);
-                    }
-                }
-                _ => return Err(invalid(format!("unsupported dynamic parameter type for '{}'", prop.name))),
-            },
-            _ => return Err(invalid(format!("unsupported object for dynamic parameter '{}'", prop.name))),
+        if overrides.insert(prop.parameter_handle, val).is_some() {
+            return Err(invalid(format!("duplicate dynamic parameter '{}'", prop.name)));
         }
     }
 
-    let (anon_name, member_count) = clone_anon_block_with_tag(doc, def_h, &cloned, &hidden_handles)?;
+    // Re-apply previously customized ACAD_ENHANCEDBLOCKDATA parameters alongside overrides so
+    // editing one parameter on a *U<N> instance never silently resets earlier parameters.
+    let saved_ids = saved_enhanced_node_ids(doc, insert_h);
+    let cloned: BTreeMap<Handle, EntityType> = def_record
+        .entity_handles
+        .iter()
+        .filter_map(|&eh| doc.get_entity(eh).map(|e| (eh, e.clone())))
+        .collect();
+    let mut state = DynEvalState {
+        doc,
+        graph: &graph,
+        scale_x,
+        cloned,
+        hidden: HashSet::new(),
+        pending_xrecords: Vec::new(),
+    };
+    for prop in &props {
+        if let Some(&val) = overrides.get(&prop.parameter_handle) {
+            apply_single_param(&mut state, prop, val)?;
+        } else if !prop.read_only
+            && param_node_id(doc, prop.parameter_handle).is_some_and(|id| saved_ids.contains(&id))
+        {
+            if let Some(preserved) = block_eval_to_json(&prop.value) {
+                apply_single_param(&mut state, prop, &preserved)?;
+            }
+        }
+    }
+
+    let DynEvalState {
+        cloned,
+        hidden,
+        pending_xrecords,
+        ..
+    } = state;
+    let (anon_name, member_count) = clone_anon_block_with_tag(doc, def_h, &cloned, &hidden)?;
     let xdic_h = doc.ensure_extension_dictionary(insert_h);
     let rep_h = ensure_subdict(doc, xdic_h, "AcDbBlockRepresentation");
     let app_h = ensure_subdict(doc, rep_h, "AppDataCache");
@@ -581,8 +733,12 @@ pub(super) fn apply_dynamic_params(
 mod tests {
     use super::*;
     use acadrust::{
-        entities::{Insert, Line},
-        objects::{BlockElement, BlockEvalExpression, BlockLinearParameter, BlockParameter, BlockTwoPointParameter, BlockVisibilityParameter, BlockVisibilityState},
+        entities::{Arc, Insert, Line},
+        objects::{
+            BlockElement, BlockEvalExpression, BlockFlipAction, BlockFlipParameter,
+            BlockLinearParameter, BlockParameter, BlockTwoPointParameter, BlockVisibilityParameter,
+            BlockVisibilityState,
+        },
         tables::BlockRecord,
     };
 
@@ -683,5 +839,148 @@ mod tests {
             BlockEvalValue::Real(v) => assert!((v - 1200.0).abs() < 1e-6, "width={v}"),
             ref other => panic!("unexpected width {other:?}"),
         }
+    }
+
+    #[test]
+    fn sequential_dynamic_param_updates_preserve_prior_flip_visibility_and_reflect_arc() {
+        let mut doc = CadDocument::new();
+        let def_h = block_record(&mut doc, "DYN_MIX", false).expect("block");
+        let l1_h = doc
+            .add_entity({
+                let mut l = Line::from_coords(0.0, 0.0, 0.0, 800.0, 0.0, 0.0);
+                l.common.owner_handle = def_h;
+                EntityType::Line(l)
+            })
+            .expect("l1");
+        let arc_h = doc
+            .add_entity({
+                let mut a = Arc::from_coords(800.0, 0.0, 0.0, 100.0, 0.0, std::f64::consts::FRAC_PI_2);
+                a.common.owner_handle = def_h;
+                EntityType::Arc(a)
+            })
+            .expect("arc");
+        let l2_h = doc
+            .add_entity({
+                let mut l = Line::from_coords(0.0, 0.0, 0.0, 0.0, 800.0, 0.0);
+                l.common.owner_handle = def_h;
+                EntityType::Line(l)
+            })
+            .expect("l2");
+
+        let vis_h = doc.allocate_handle();
+        let mut vp = BlockVisibilityParameter::default();
+        vp.handle = vis_h;
+        vp.eval_node_id = 1;
+        vp.name = "Swing".to_owned();
+        vp.all_blocks = vec![l1_h, arc_h, l2_h];
+        vp.states = vec![
+            BlockVisibilityState { name: "Single".into(), visible_blocks: vec![l1_h, arc_h], visible_params: vec![] },
+            BlockVisibilityState { name: "Double".into(), visible_blocks: vec![l1_h, arc_h, l2_h], visible_params: vec![] },
+        ];
+        doc.objects.insert(vis_h, ObjectType::BlockVisibilityParameter(Box::new(vp)));
+
+        let lin_h = doc.allocate_handle();
+        let mut lp = BlockLinearParameter::default();
+        lp.distance_name = "Width".to_owned();
+        lp.parameter = BlockTwoPointParameter {
+            parameter: BlockParameter {
+                element: BlockElement {
+                    eval: BlockEvalExpression { node_id: 2, ..Default::default() },
+                    ..Default::default()
+                },
+                show_properties: true,
+                ..Default::default()
+            },
+            definition_base_point: Vector3::new(0.0, 0.0, 0.0),
+            definition_end_point: Vector3::new(800.0, 0.0, 0.0),
+            ..Default::default()
+        };
+        let mut lin_obj = DynamicBlockObject::new("BLOCKLINEARPARAMETER", "AcDbBlockLinearParameter");
+        lin_obj.handle = lin_h;
+        lin_obj.data = DynamicBlockData::LinearParameter(Box::new(lp));
+        doc.objects.insert(lin_h, ObjectType::DynamicBlock(lin_obj));
+
+        let flip_p_h = doc.allocate_handle();
+        let mut fp = BlockFlipParameter::default();
+        fp.flip_label = "Hand".to_owned();
+        fp.base_state_label = "Left".to_owned();
+        fp.flipped_state_label = "Right".to_owned();
+        fp.parameter = BlockTwoPointParameter {
+            parameter: BlockParameter {
+                element: BlockElement {
+                    eval: BlockEvalExpression { node_id: 3, ..Default::default() },
+                    ..Default::default()
+                },
+                show_properties: true,
+                ..Default::default()
+            },
+            definition_base_point: Vector3::new(0.0, 0.0, 0.0),
+            definition_end_point: Vector3::new(0.0, 100.0, 0.0),
+            ..Default::default()
+        };
+        let mut fp_obj = DynamicBlockObject::new("BLOCKFLIPPARAMETER", "AcDbBlockFlipParameter");
+        fp_obj.handle = flip_p_h;
+        fp_obj.data = DynamicBlockData::FlipParameter(Box::new(fp));
+        doc.objects.insert(flip_p_h, ObjectType::DynamicBlock(fp_obj));
+
+        let flip_a_h = doc.allocate_handle();
+        let mut fa = BlockFlipAction::default();
+        fa.action.dependencies = vec![arc_h];
+        fa.connections[0] = acadrust::objects::BlockConnection { code: 3, name: String::new() };
+        let mut fa_obj = DynamicBlockObject::new("BLOCKFLIPACTION", "AcDbBlockFlipAction");
+        fa_obj.handle = flip_a_h;
+        fa_obj.data = DynamicBlockData::FlipAction(Box::new(fa));
+        doc.objects.insert(flip_a_h, ObjectType::DynamicBlock(fa_obj));
+
+        let graph_h = doc.allocate_handle();
+        let mut graph = BlockEvaluationGraph::default();
+        for (id, expression) in [(1, vis_h), (2, lin_h), (3, flip_p_h), (4, flip_a_h)] {
+            graph.nodes.push(acadrust::objects::BlockEvaluationNode { id, expression, ..Default::default() });
+        }
+        let mut gobj = DynamicBlockObject::new("ACAD_EVALUATION_GRAPH", "AcDbEvalGraph");
+        gobj.handle = graph_h;
+        gobj.data = DynamicBlockData::EvaluationGraph(graph);
+        doc.objects.insert(graph_h, ObjectType::DynamicBlock(gobj));
+
+        let xdic_h = doc.ensure_extension_dictionary(def_h);
+        if let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&xdic_h) {
+            d.set("ACAD_ENHANCEDBLOCK".to_owned(), graph_h);
+        }
+
+        let model_h = doc.block_records.get("*Model_Space").expect("model").handle;
+        let ins_h = doc
+            .add_entity({
+                let mut i = Insert::new("DYN_MIX", Vector3::ZERO);
+                i.common.owner_handle = model_h;
+                EntityType::Insert(i)
+            })
+            .expect("insert");
+
+        let mut batch = Batch::new();
+        let first = BTreeMap::from([
+            ("Swing".to_owned(), Value::String("Single".to_owned())),
+            ("Hand".to_owned(), serde_json::json!(1)),
+        ]);
+        apply_dynamic_params(&mut doc, &mut batch, ins_h, &first).expect("first update");
+
+        // Now update only Width: Swing="Single" and Hand="Right" (1) MUST persist, and Arc must stay mirrored.
+        let second = BTreeMap::from([("Width".to_owned(), serde_json::json!(1200.0))]);
+        apply_dynamic_params(&mut doc, &mut batch, ins_h, &second).expect("second update");
+
+        let props = doc.dynamic_block_properties(def_h, Some(ins_h)).expect("props");
+        assert_eq!(props.iter().find(|p| p.name == "Swing").unwrap().value, BlockEvalValue::Text("Single".into()));
+        assert_eq!(props.iter().find(|p| p.name == "Hand").unwrap().value, BlockEvalValue::Short(1));
+        assert!(matches!(props.iter().find(|p| p.name == "Width").unwrap().value, BlockEvalValue::Real(v) if (v - 1200.0).abs() < 1e-6));
+
+        let blk_name = cad_kernel::as_insert(doc.get_entity(ins_h).unwrap()).unwrap().block_name.clone();
+        let anon = doc.block_records.get(&blk_name).unwrap();
+        assert_eq!(anon.entity_handles.len(), 2, "Double arm line l2 stays hidden");
+        let reflected_arc = anon.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).find_map(|e| match e {
+            EntityType::Arc(a) => Some(a),
+            _ => None,
+        }).expect("reflected arc");
+        assert!((reflected_arc.center.x + 800.0).abs() < 1e-6, "arc center mirrored to -800");
+        assert!((reflected_arc.start_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((reflected_arc.end_angle - std::f64::consts::PI).abs() < 1e-6);
     }
 }

@@ -5,7 +5,13 @@
 //! - **Unifont 1.0** (`AutoCAD-86 unifont 1.0\r\n\x1a`)
 //! - **BigFont 1.0** (`AutoCAD-86 bigfont 1.0\r\n\x1a` — GB2312/GBK/GB18030 CJK double-byte fonts)
 
-use acadrust::{CadDocument, EntityType, Handle, TextStyle};
+use acadrust::{
+    entities::{CellStyle, Dimension, Table},
+    objects::{ObjectType, RowCellStyle, TableStyle},
+    tables::DimStyle,
+    xdata::ExtendedData,
+    CadDocument, EntityType, Handle, TextStyle,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
@@ -1211,8 +1217,12 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
     // Even a LINE can draw SHX shapes or text via a complex LTYPE (DXF 340).
     let mut direct_only = render_only && !doc.line_types.iter().any(|lt| lt.is_complex());
     let mut used_styles: HashSet<String> = HashSet::new();
-    let style_names: HashMap<Handle, &String> =
-        doc.text_styles.iter().map(|style| (style.handle, &style.name)).collect();
+    let style_names: HashMap<Handle, &String> = doc
+        .text_styles
+        .iter()
+        .filter(|style| !style.handle.is_null())
+        .map(|style| (style.handle, &style.name))
+        .collect();
     for e in doc.entities() {
         let style = match e {
             EntityType::Text(t) => {
@@ -1232,20 +1242,8 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
             // references require the original document-wide check.
             other => {
                 direct_only = false;
-                match other {
-                    EntityType::MText(m) => &m.style,
-                    EntityType::Dimension(d) => {
-                        let name = doc
-                            .dim_styles
-                            .get(&d.base().style_name)
-                            .and_then(|dim_style| style_names.get(&dim_style.dimtxsty_handle));
-                        let Some(name) = name else { continue };
-                        name
-                    }
-                    EntityType::AttributeEntity(a) => &a.text_style,
-                    EntityType::AttributeDefinition(a) => &a.text_style,
-                    _ => continue,
-                }
+                record_indirect_styles(doc, other, &style_names, &mut used_styles);
+                continue;
             }
         };
         used_styles.insert(style.to_ascii_lowercase());
@@ -1313,6 +1311,173 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
 }
 
 /// Report referenced `.shx` / BigFont files in `doc.text_styles` that cannot be found on disk.
+struct IndirectStyleRecorder<'a> {
+    doc: &'a CadDocument,
+    style_names: &'a std::collections::HashMap<Handle, &'a String>,
+    used_styles: &'a mut std::collections::HashSet<String>,
+}
+
+impl IndirectStyleRecorder<'_> {
+    fn record_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            self.used_styles.insert(trimmed.to_ascii_lowercase());
+        }
+    }
+
+    fn record_handle(&mut self, handle: Option<Handle>) -> bool {
+        if let Some(h) = handle.filter(|h| !h.is_null()) {
+            if let Some(name) = self.style_names.get(&h) {
+                self.record_name(name);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_dim_style(
+        &mut self,
+        style_name: &str,
+        child_suffix: Option<&str>,
+        xdata: &ExtendedData,
+    ) {
+        let base = child_suffix
+            .filter(|_| !style_name.is_empty() && !style_name.contains('$'))
+            .and_then(|suffix| self.doc.dim_styles.get(&format!("{style_name}{suffix}")))
+            .or_else(|| self.doc.dim_styles.get(style_name));
+        if let Some(dim_style) = base {
+            let effective = dim_style
+                .with_overrides(xdata)
+                .unwrap_or_else(|| dim_style.clone());
+            if let Some(name) = self.style_names.get(&effective.dimtxsty_handle) {
+                self.record_name(name);
+            } else if !effective.dimtxsty.trim().is_empty() {
+                self.record_name(&effective.dimtxsty);
+            }
+        } else if let Some(overridden) = DimStyle::standard().with_overrides(xdata) {
+            self.record_handle(Some(overridden.dimtxsty_handle));
+        }
+    }
+
+    fn record_cell_style(&mut self, style: &CellStyle) {
+        if !self.record_handle(style.text_style_handle) {
+            self.record_name(&style.text_style_name);
+        }
+    }
+
+    fn record_row_cell_style(&mut self, style: &RowCellStyle) {
+        if !self.record_handle(style.text_style_handle) {
+            self.record_name(&style.text_style_name);
+        }
+    }
+
+    fn record_table_style(&mut self, table_style: &TableStyle) {
+        self.record_row_cell_style(&table_style.data_row_style);
+        if !table_style.header_suppressed {
+            self.record_row_cell_style(&table_style.header_row_style);
+        }
+        if !table_style.title_suppressed {
+            self.record_row_cell_style(&table_style.title_row_style);
+        }
+        if let Some(modern) = &table_style.modern_style {
+            self.record_handle(Some(modern.cell_style.content_format.text_style));
+        }
+        for (_, ov) in &table_style.modern_overrides {
+            self.record_handle(Some(ov.cell_style.content_format.text_style));
+        }
+    }
+
+    fn record_table(&mut self, table: &Table) {
+        if let Some(handle) = table.table_style_handle.filter(|h| !h.is_null()) {
+            if let Some(ObjectType::TableStyle(ts)) = self.doc.objects.get(&handle) {
+                self.record_table_style(ts);
+            }
+        }
+        if let Some(ov) = &table.legacy_style_override {
+            for handle in &ov.text_style_handles {
+                self.record_handle(Some(*handle));
+            }
+            for name in &ov.text_style_names {
+                self.record_name(name);
+            }
+        }
+        if let Some(base_style) = &table.base_style {
+            self.record_cell_style(base_style);
+        }
+        for row in &table.rows {
+            if let Some(style) = &row.style {
+                self.record_cell_style(style);
+            }
+            for cell in &row.cells {
+                if let Some(style) = &cell.style {
+                    self.record_cell_style(style);
+                }
+                for content in &cell.contents {
+                    if !self.record_handle(content.text_style_handle) {
+                        self.record_name(&content.text_style_name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dim_family_suffix(dimension: &Dimension) -> Option<&'static str> {
+    match dimension {
+        Dimension::Linear(_) | Dimension::Aligned(_) => Some("$0"),
+        Dimension::Angular2Ln(_) | Dimension::Angular3Pt(_) => Some("$2"),
+        Dimension::Diameter(_) => Some("$3"),
+        Dimension::Radius(_) | Dimension::LargeRadial(_) => Some("$4"),
+        Dimension::Ordinate(_) => Some("$6"),
+        Dimension::Arc(_) => None,
+    }
+}
+
+/// Record text style names used indirectly via annotation styles, overrides, and tables.
+fn record_indirect_styles<'a>(
+    doc: &'a CadDocument,
+    entity: &EntityType,
+    style_names: &std::collections::HashMap<Handle, &'a String>,
+    used_styles: &mut std::collections::HashSet<String>,
+) {
+    let mut recorder = IndirectStyleRecorder {
+        doc,
+        style_names,
+        used_styles,
+    };
+    match entity {
+        EntityType::MText(m) => recorder.record_name(&m.style),
+        EntityType::Dimension(d) => {
+            let base = d.base();
+            recorder.record_dim_style(
+                &base.style_name,
+                dim_family_suffix(d),
+                &base.common.extended_data,
+            );
+        }
+        EntityType::Leader(leader) => {
+            recorder.record_dim_style(
+                &leader.dimension_style,
+                Some("$7"),
+                &leader.common.extended_data,
+            );
+        }
+        EntityType::MultiLeader(ml) => {
+            if let Some(handle) = ml.style_handle.filter(|h| !h.is_null()) {
+                if let Some(ObjectType::MultiLeaderStyle(mls)) = doc.objects.get(&handle) {
+                    recorder.record_handle(mls.text_style_handle);
+                }
+            }
+            recorder.record_handle(ml.text_style_handle);
+            recorder.record_handle(ml.context.text_style_handle);
+        }
+        EntityType::Table(table) => recorder.record_table(table),
+        EntityType::AttributeEntity(a) => recorder.record_name(&a.text_style),
+        EntityType::AttributeDefinition(a) => recorder.record_name(&a.text_style),
+        _ => {}
+    }
+}
+
 pub fn find_missing_shx_fonts(doc: &CadDocument, extra_dirs: &[PathBuf]) -> Vec<String> {
     let reg = ShxFontRegistry::with_dirs(extra_dirs);
     find_missing_shx_fonts_with_registry(doc, &reg)
@@ -1930,6 +2095,240 @@ mod tests {
             assert_eq!(missing_with(Some(entity.clone())), ["absent_bare"], "{entity:?}");
         }
         assert!(missing_with(None).is_empty());
+    }
+
+    #[test]
+    fn indirect_annotations_and_dimstyle_overrides_check_missing_shx_fonts() {
+        use acadrust::entities::{
+            CellContent, CellStyle, Dimension, DimensionLinear, DimensionRadius, Leader,
+            MultiLeader, Table, TableCell, TableRow,
+        };
+        use acadrust::objects::{MultiLeaderStyle, ObjectType, TableStyle};
+        use acadrust::tables::DimStyle;
+        use acadrust::types::Vector3;
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+        let make_doc = || {
+            let mut doc = CadDocument::new();
+            let ok_h = doc.allocate_handle();
+            let mut ok_ts = TextStyle::new("OK_STYLE");
+            ok_ts.handle = ok_h;
+            ok_ts.font_file = "arial.ttf".into();
+            doc.text_styles.add(ok_ts).unwrap();
+
+            let missing_h = doc.allocate_handle();
+            let mut missing_ts = TextStyle::new("NOTE");
+            missing_ts.handle = missing_h;
+            missing_ts.font_file = "absent_bare".into();
+            doc.text_styles.add(missing_ts).unwrap();
+
+            // Unallocated Handle::NULL text style must not hijack Handle::NULL lookups.
+            let mut unallocated_ts = TextStyle::new("NULL_UNUSED");
+            unallocated_ts.font_file = "null_unused_bare".into();
+            doc.text_styles.add(unallocated_ts).unwrap();
+
+            let mut ok_dim = DimStyle::new("OK_DIM");
+            ok_dim.dimtxsty_handle = ok_h;
+            ok_dim.dimtxsty = "OK_STYLE".into();
+            doc.dim_styles.add(ok_dim).unwrap();
+
+            let mut name_only_dim = DimStyle::new("NAME_ONLY_MISSING");
+            name_only_dim.dimtxsty_handle = Handle::NULL;
+            name_only_dim.dimtxsty = "NOTE".into();
+            doc.dim_styles.add(name_only_dim).unwrap();
+
+            let mut child_dim = DimStyle::new("CHILD_MISSING$0");
+            child_dim.dimtxsty_handle = missing_h;
+            child_dim.dimtxsty = "NOTE".into();
+            doc.dim_styles.add(child_dim).unwrap();
+
+            let mut parent_ok_dim = DimStyle::new("CHILD_MISSING");
+            parent_ok_dim.dimtxsty_handle = ok_h;
+            parent_ok_dim.dimtxsty = "OK_STYLE".into();
+            doc.dim_styles.add(parent_ok_dim).unwrap();
+
+            (doc, ok_h, missing_h)
+        };
+
+        let missing_for = |doc: &CadDocument| {
+            find_missing_shx_fonts_with_registry(doc, &ShxFontRegistry::new())
+        };
+        let add_and_check = |doc: &mut CadDocument, entity: EntityType| -> Vec<String> {
+            doc.add_entity(entity).unwrap();
+            missing_for(doc)
+        };
+
+        // 1. DimStyle fallback by dimtxsty name when handle is NULL.
+        let (mut doc, ok_h, missing_h) = make_doc();
+        let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::ZERO);
+        dim.base.style_name = "NAME_ONLY_MISSING".into();
+        assert_eq!(
+            add_and_check(&mut doc, EntityType::Dimension(Box::new(Dimension::Linear(dim)))),
+            ["absent_bare"]
+        );
+
+        // 2. XDATA ACAD/DSTYLE 340 override: OK -> missing triggers; missing -> OK suppresses.
+        let dstyle_rec = |txsty_h| {
+            let mut rec = ExtendedDataRecord::new("ACAD");
+            rec.add_value(XDataValue::String("DSTYLE".into()));
+            rec.add_value(XDataValue::ControlString("{".into()));
+            rec.add_value(XDataValue::Integer16(340));
+            rec.add_value(XDataValue::Handle(txsty_h));
+            rec.add_value(XDataValue::ControlString("}".into()));
+            rec
+        };
+        let (mut doc, _, _) = make_doc();
+        let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::ZERO);
+        dim.base.style_name = "OK_DIM".into();
+        dim.base.common.extended_data.add_record(dstyle_rec(missing_h));
+        assert_eq!(
+            add_and_check(&mut doc, EntityType::Dimension(Box::new(Dimension::Linear(dim)))),
+            ["absent_bare"]
+        );
+
+        let (mut doc, _, _) = make_doc();
+        let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::ZERO);
+        dim.base.style_name = "NAME_ONLY_MISSING".into();
+        dim.base.common.extended_data.add_record(dstyle_rec(ok_h));
+        assert!(
+            add_and_check(&mut doc, EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+                .is_empty()
+        );
+
+        // 3. Child DimStyle <style>$0 for linear vs base style for radial.
+        let (mut doc, _, _) = make_doc();
+        let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::ZERO);
+        dim.base.style_name = "CHILD_MISSING".into();
+        assert_eq!(
+            add_and_check(&mut doc, EntityType::Dimension(Box::new(Dimension::Linear(dim)))),
+            ["absent_bare"]
+        );
+
+        let (mut doc, _, _) = make_doc();
+        let mut dim = DimensionRadius::default();
+        dim.base.style_name = "CHILD_MISSING".into();
+        assert!(
+            add_and_check(&mut doc, EntityType::Dimension(Box::new(Dimension::Radius(dim))))
+                .is_empty()
+        );
+
+        // 4. Leader child DimStyle $7 and negative baseline.
+        let (mut doc, _, _) = make_doc();
+        let mut leader_child = DimStyle::new("OK_DIM$7");
+        leader_child.dimtxsty_handle = missing_h;
+        doc.dim_styles.add(leader_child).unwrap();
+        let mut leader = Leader::new();
+        leader.dimension_style = "OK_DIM".into();
+        assert_eq!(add_and_check(&mut doc, EntityType::Leader(leader)), ["absent_bare"]);
+
+        let (mut doc, _, _) = make_doc();
+        let mut leader = Leader::new();
+        leader.dimension_style = "OK_DIM".into();
+        assert!(add_and_check(&mut doc, EntityType::Leader(leader)).is_empty());
+
+        // 5. MultiLeader via text_style_handle, context.text_style_handle, and MultiLeaderStyle.
+        for (apply_missing, expected) in [
+            (true, vec!["absent_bare".to_string()]),
+            (false, Vec::new()),
+        ] {
+            let target_h = if apply_missing { missing_h } else { ok_h };
+
+            let (mut doc, _, _) = make_doc();
+            let mut ml = MultiLeader::new();
+            ml.text_style_handle = Some(target_h);
+            assert_eq!(
+                add_and_check(&mut doc, EntityType::MultiLeader(Box::new(ml))),
+                expected
+            );
+
+            let (mut doc, _, _) = make_doc();
+            let mut ml = MultiLeader::new();
+            ml.context.text_style_handle = Some(target_h);
+            assert_eq!(
+                add_and_check(&mut doc, EntityType::MultiLeader(Box::new(ml))),
+                expected
+            );
+
+            let (mut doc, _, _) = make_doc();
+            let mls_h = doc.allocate_handle();
+            let mut mls = MultiLeaderStyle::standard();
+            mls.handle = mls_h;
+            mls.text_style_handle = Some(target_h);
+            doc.objects
+                .insert(mls_h, ObjectType::MultiLeaderStyle(Box::new(mls)));
+            let mut ml = MultiLeader::new();
+            ml.style_handle = Some(mls_h);
+            assert_eq!(
+                add_and_check(&mut doc, EntityType::MultiLeader(Box::new(ml))),
+                expected
+            );
+        }
+
+        // 6. Table via TableStyle (ignoring suppressed rows), cell contents, and styles.
+        let (mut doc, _, _) = make_doc();
+        let ts_h = doc.allocate_handle();
+        let mut ts = TableStyle::new("Custom");
+        ts.handle = ts_h;
+        ts.data_row_style.text_style_name = "OK_STYLE".into();
+        ts.header_row_style.text_style_name = "OK_STYLE".into();
+        ts.title_row_style.text_style_name = "NOTE".into();
+        ts.title_suppressed = true;
+        doc.objects.insert(ts_h, ObjectType::TableStyle(Box::new(ts)));
+        let mut tbl = Table::default();
+        tbl.table_style_handle = Some(ts_h);
+        assert!(add_and_check(&mut doc, EntityType::Table(Box::new(tbl))).is_empty());
+
+        let (mut doc, _, _) = make_doc();
+        let ts_h = doc.allocate_handle();
+        let mut ts = TableStyle::new("MissingDataStyle");
+        ts.handle = ts_h;
+        ts.header_suppressed = true;
+        ts.title_suppressed = true;
+        ts.data_row_style.text_style_handle = Some(missing_h);
+        doc.objects.insert(ts_h, ObjectType::TableStyle(Box::new(ts)));
+        let mut tbl = Table::default();
+        tbl.table_style_handle = Some(ts_h);
+        assert_eq!(
+            add_and_check(&mut doc, EntityType::Table(Box::new(tbl))),
+            ["absent_bare"]
+        );
+
+        // Handle takes precedence over default/stale text_style_name ("Standard").
+        let (mut doc, _, _) = make_doc();
+        let ts_h = doc.allocate_handle();
+        let mut ts = TableStyle::new("OkHandleOverridesDefaultName");
+        ts.handle = ts_h;
+        ts.header_suppressed = true;
+        ts.title_suppressed = true;
+        ts.data_row_style.text_style_handle = Some(ok_h);
+        doc.objects.insert(ts_h, ObjectType::TableStyle(Box::new(ts)));
+        let mut tbl = Table::default();
+        tbl.table_style_handle = Some(ts_h);
+        assert!(add_and_check(&mut doc, EntityType::Table(Box::new(tbl))).is_empty());
+
+        let (mut doc, _, _) = make_doc();
+        let mut content = CellContent::default();
+        content.text_style_name = "NOTE".into();
+        let mut cell = TableCell::default();
+        cell.contents.push(content);
+        let mut row = TableRow::default();
+        row.cells.push(cell);
+        let mut tbl = Table::default();
+        tbl.rows.push(row);
+        assert_eq!(
+            add_and_check(&mut doc, EntityType::Table(Box::new(tbl))),
+            ["absent_bare"]
+        );
+
+        let (mut doc, _, _) = make_doc();
+        let mut cs = CellStyle::default();
+        cs.text_style_handle = Some(missing_h);
+        let mut tbl = Table::default();
+        tbl.base_style = Some(cs);
+        assert_eq!(
+            add_and_check(&mut doc, EntityType::Table(Box::new(tbl))),
+            ["absent_bare"]
+        );
     }
 
     #[test]

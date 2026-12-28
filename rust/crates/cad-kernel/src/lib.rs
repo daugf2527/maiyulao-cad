@@ -67,8 +67,8 @@ pub use expander::{
     InsertCellSe3, InsertCellTransform, LayerState, WalkControl, MAX_BLOCK_DEPTH, MAX_MINSERT_DIM,
 };
 pub use format_units::{
-    detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m, parse_explicit_unit_to_meters,
-    DeclaredUnitVote,
+    contains_ascii_alpha_token, detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m,
+    parse_explicit_unit_to_meters, DeclaredUnitVote,
 };
 pub use transform::{
     is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_to_wcs_2d, OrthoCamera3D,

@@ -364,7 +364,7 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
         return parts;
     };
     let size = style.dimasz * dimension_scale(style);
-    let tick = style.dimtsz * style.dimscale;
+    let tick = style.dimtsz * dimension_scale(style);
     let head = |tip: Vector3, toward: Vector3| {
         let u = (toward - tip).normalize() * size;
         let v = Vector3::new(-u.y, u.x, 0.) * (1. / 6.);
@@ -516,6 +516,9 @@ pub(super) fn styles(
             };
         } else if !has_source {
             style.dimtsz = 0.;
+        } else if s.arrow_size.is_some() && style.dimtsz > 0. {
+            // Preserve inherited architectural ticks while syncing tick size to the overridden arrow_size.
+            style.dimtsz = style.dimasz;
         }
 
         if let Some(extension_length) = s.extension_length {
@@ -1256,6 +1259,29 @@ mod tests {
             decimals: None,
         };
         assert!(styles(&mut doc, vec![legacy_missing_height]).is_err());
+
+        let mut tick_parent = doc.dim_styles.get("Standard").unwrap().clone();
+        tick_parent.handle = doc.allocate_handle();
+        tick_parent.name = "TickBase".into();
+        tick_parent.dimasz = 2.0;
+        tick_parent.dimtsz = 2.0;
+        doc.dim_styles.add(tick_parent).unwrap();
+        let tick_child = super::super::schema::Style {
+            name: "TickChild".into(),
+            based_on: Some("TickBase".into()),
+            scale: None,
+            text_height: None,
+            arrow_size: Some(4.5),
+            arrow_type: None,
+            extension_offset: None,
+            extension_length: None,
+            text_gap: None,
+            decimals: None,
+        };
+        styles(&mut doc, vec![tick_child]).unwrap();
+        let child = doc.dim_styles.get("TickChild").unwrap();
+        assert_eq!(child.dimasz, 4.5);
+        assert_eq!(child.dimtsz, 4.5);
     }
 
 }

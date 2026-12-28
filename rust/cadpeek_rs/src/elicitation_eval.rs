@@ -776,8 +776,8 @@ fn dim_text_has_tolerance(raw: &str) -> bool {
         || up.contains("+/-")
         || up.contains("+0.")
         || up.contains("-0.")
-        || up.contains("MIN")
-        || up.contains("MAX")
+        || cad_kernel::contains_ascii_alpha_token(&up, "MIN")
+        || cad_kernel::contains_ascii_alpha_token(&up, "MAX")
     {
         return true;
     }
@@ -1780,5 +1780,15 @@ mod tests {
             !view.calibrating_dim_stats.has_concrete_grade_note,
             "occluded C30 note must not pollute concrete grade detection"
         );
+    }
+
+    #[test]
+    fn dim_text_has_tolerance_requires_word_boundaries_for_min_max() {
+        for pos in ["10 ± 0.1", "20%%P0.05", "10 MIN", "10.5 MAX.", "MIN/MAX 50", "10MIN", "H7/g6 20H7"] {
+            assert!(dim_text_has_tolerance(pos), "expected tolerance match for {pos:?}");
+        }
+        for neg in ["", "ALUMINUM", "ADMIN", "NOMINAL", "MINERAL WOOL", "CLIMAX", "MAXIMUM 20", "100"] {
+            assert!(!dim_text_has_tolerance(neg), "unexpected false positive for {neg:?}");
+        }
     }
 }

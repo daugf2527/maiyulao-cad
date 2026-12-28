@@ -43,6 +43,48 @@ const UNIT_CM_ZH: &str = "厘米";
 const UNIT_M_ZH: &str = "米";
 const UNIT_IMPERIAL_ZH: &str = "英寸|英尺";
 
+/// Match `token` case-insensitively where adjacent ASCII bytes (if any) are not alphabetic,
+/// preventing substring false positives like `"ALUMINUM"` matching `"MIN"`.
+pub fn contains_ascii_alpha_token(haystack: &str, token: &str) -> bool {
+    contains_ascii_token(haystack, token, false, true)
+}
+
+fn contains_ascii_token(
+    haystack: &str,
+    token: &str,
+    non_alnum_left: bool,
+    non_alpha_right: bool,
+) -> bool {
+    let hb = haystack.as_bytes();
+    let tb = token.as_bytes();
+    if tb.is_empty() || !tb.is_ascii() || hb.len() < tb.len() {
+        return false;
+    }
+    for i in 0..=hb.len() - tb.len() {
+        if !hb[i..i + tb.len()].eq_ignore_ascii_case(tb) {
+            continue;
+        }
+        let left_ok = i == 0
+            || if non_alnum_left {
+                !hb[i - 1].is_ascii_alphanumeric()
+            } else {
+                !hb[i - 1].is_ascii_alphabetic()
+            };
+        let end = i + tb.len();
+        let right_ok = !non_alpha_right || end == hb.len() || !hb[end].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_planar_ascii_subject(core: &str) -> bool {
+    ["EL.", "ELEV", "COORD", "STATION", "SLOPE"]
+        .iter()
+        .any(|tok| contains_ascii_token(core, tok, true, false))
+}
+
 /// Parse an explicit length-unit suffix from AutoCAD `DIMPOST` (e.g. `"<>mm"`, `"<> cm"`, `"<>米"`).
 pub fn parse_dimpost_unit_to_m(dimpost: &str) -> Option<f64> {
     let raw = dimpost.trim();
@@ -202,11 +244,7 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
         }
         let up = core.to_ascii_uppercase();
         let has_non_planar = NON_PLANAR_SUBJECTS.iter().any(|k| core.contains(k))
-            || up.contains("ELEV")
-            || up.contains("EL.")
-            || up.contains("COORD")
-            || up.contains("STATION")
-            || up.contains("SLOPE");
+            || has_non_planar_ascii_subject(core);
         if !has_non_planar {
             return false;
         }
@@ -797,5 +835,39 @@ mod tests {
         assert_eq!(parse_explicit_unit_to_meters(Some("英寸")), Ok(Some(0.0254)));
         assert_eq!(parse_explicit_unit_to_meters(Some("英尺")), Ok(Some(0.3048)));
         assert!(parse_explicit_unit_to_meters(Some("lightyear")).is_err());
+    }
+
+    #[test]
+    fn non_planar_ascii_subject_tokens_reject_glued_words() {
+        for pos in [
+            "ELEV. UNITS: M",
+            "ELEVATION UNITS: M",
+            "EL. UNITS: M",
+            "COORDINATES UNITS: M",
+            "STATION UNITS: M",
+            "SLOPES UNITS: M",
+        ] {
+            assert_eq!(
+                detect_declared_unit_vote_from_texts([pos], false),
+                DeclaredUnitVote::Unspecified,
+                "non-planar subject must be excluded from planar vote: {pos:?}"
+            );
+        }
+        // Glued identifiers containing "ELEV", "EL.", "COORD", "STATION", or "SLOPE"
+        // must NOT falsely suppress valid global unit declarations.
+        for neg in [
+            "WORKSTATION: ALL DIMENSIONS IN MM",
+            "RELEVANT PANEL. ALL DIMENSIONS IN MM",
+            "SUBCOORD ALL DIMENSIONS IN MM",
+            "UPSLOPE ALL DIMENSIONS IN MM",
+        ] {
+            assert!(
+                matches!(
+                    detect_declared_unit_vote_from_texts([neg], false),
+                    DeclaredUnitVote::Verified { code: 4, .. }
+                ),
+                "glued token must not trigger non-planar exclusion: {neg:?}"
+            );
+        }
     }
 }

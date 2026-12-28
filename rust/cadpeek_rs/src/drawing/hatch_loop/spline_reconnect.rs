@@ -11,7 +11,7 @@ use super::super::{
 use super::reconnect::{oriented, shifted, SupportChange};
 use crate::CadError;
 use acadrust::{
-    entities::hatch::{BoundaryEdge, BoundaryPath},
+    entities::hatch::{BoundaryEdge, BoundaryPath, SplineEdge},
     CadDocument, EntityType, Handle, Vector2, Vector3,
 };
 use cavalier_contours::{
@@ -48,34 +48,18 @@ fn edge_endpoints(edge: &BoundaryEdge) -> Check<(Point, Point)> {
     }
 }
 
-fn flatten_spline_edge(cps: &[Vector3], degree: i32, out: &mut Vec<Point>) {
-    if cps.len() < 2 {
-        return;
+fn flatten_spline_edge(sp: &SplineEdge, out: &mut Vec<Point>) -> Check<()> {
+    // Evaluate true piecewise B-spline / NURBS geometry (knots, weights, degree)
+    // instead of a single-span control-polygon Bezier so multi-span loops verify accurately.
+    let pts = cad_kernel::curves::eval_hatch_spline_edge_2d_checked(sp)
+        .map_err(|_| invalid("invalid or unsupported spline HATCH edge"))?;
+    if pts.len() < 2 {
+        return Err(invalid("collapsed spline HATCH edge"));
     }
-    if degree <= 1 || cps.len() == 2 {
-        for p in cps.iter().skip(1) {
-            out.push(Point::new(p.x, p.y));
-        }
-        return;
+    for (x, y) in pts {
+        out.push(Point::new(x, y));
     }
-    // Sample smooth control-polygon polyline via de Boor / quadratic subdivision approximation
-    // strictly for topology (self-intersection + winding) verification.
-    let n = cps.len();
-    let samples = (n * 8).clamp(16, 128);
-    let mut pts = Vec::with_capacity(n);
-    for p in cps {
-        pts.push(Point::new(p.x, p.y));
-    }
-    for s in 1..=samples {
-        let u = (s as f64) / (samples as f64);
-        let mut work = pts.clone();
-        for r in 1..work.len() {
-            for i in 0..(work.len() - r) {
-                work[i] = work[i].lerp(work[i + 1], u);
-            }
-        }
-        out.push(work[0]);
-    }
+    Ok(())
 }
 
 fn loop_signature(edges: &[BoundaryEdge], seeds: &[Vector2]) -> Check<Vec<i32>> {
@@ -89,7 +73,7 @@ fn loop_signature(edges: &[BoundaryEdge], seeds: &[Vector2]) -> Check<Vec<i32>> 
         }
         match edge {
             BoundaryEdge::Line(_) => ring.push(b),
-            BoundaryEdge::Spline(sp) => flatten_spline_edge(&sp.control_points, sp.degree, &mut ring),
+            BoundaryEdge::Spline(sp) => flatten_spline_edge(sp, &mut ring)?,
             _ => return Err(invalid("unsupported edge in LINE+SPLINE HATCH loop")),
         }
     }
@@ -432,5 +416,43 @@ mod tests {
         assert!((t_before.0 - t_after.0).abs() < 1e-9);
         assert!((t_before.1 - t_after.1).abs() < 1e-9);
         assert!((sp.control_points[0].x - 115.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn multispan_cubic_spline_uses_knots_not_global_bezier() {
+        let make_loop = |mid_y: f64| {
+            let cps = vec![
+                Vector3::new(0.0, 60.0, 0.0),
+                Vector3::new(20.0, 200.0, 0.0),
+                Vector3::new(40.0, mid_y, 0.0),
+                Vector3::new(60.0, mid_y, 0.0),
+                Vector3::new(80.0, 200.0, 0.0),
+                Vector3::new(100.0, 60.0, 0.0),
+            ];
+            vec![
+                BoundaryEdge::Spline(SplineEdge {
+                    degree: 3,
+                    rational: false,
+                    periodic: false,
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0],
+                    control_points: cps,
+                    fit_points: Vec::new(),
+                    start_tangent: Vector2::ZERO,
+                    end_tangent: Vector2::ZERO,
+                }),
+                BoundaryEdge::Line(LineEdge { start: Vector2::new(100.0, 60.0), end: Vector2::new(100.0, 0.0) }),
+                BoundaryEdge::Line(LineEdge { start: Vector2::new(100.0, 0.0), end: Vector2::new(0.0, 0.0) }),
+                BoundaryEdge::Line(LineEdge { start: Vector2::new(0.0, 0.0), end: Vector2::new(0.0, 60.0) }),
+            ]
+        };
+
+        // Clamped B-spline midpoint y = (200 + 23*(-10) + 23*(-10) + 200) / 48 = -1.25, crossing y=0.
+        // Global Bezier would instead evaluate y = 60 and miss the self-intersection.
+        assert!(loop_signature(&make_loop(-10.0), &[Vector2::new(50.0, 20.0)]).is_err());
+
+        // With mid_y = 20, B-spline dips to y = 27.5 while global Bezier stays at y = 78.75.
+        let non_crossing = make_loop(20.0);
+        assert!(loop_signature(&non_crossing, &[Vector2::new(50.0, 15.0)]).is_ok());
+        assert!(loop_signature(&non_crossing, &[Vector2::new(50.0, 40.0)]).is_err());
     }
 }
