@@ -18,7 +18,10 @@ use std::fs;
 pub mod builtin_shx;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex, OnceLock,
+};
 
 const ARC_CIRCLE_SPAN: f64 = PI / 18.0; // 10-degree tessellation step
 
@@ -445,11 +448,64 @@ fn parse_shx_header(bytes: &[u8]) -> Result<(ShxFontKind, usize), String> {
 // SHX Font Registry & Text Layout
 // ---------------------------------------------------------------------------
 
+/// Lazily materialized `.shx` entry keyed by lowercase font basename.
+///
+/// Indexing stores only candidate file paths; disk reads and binary parsing occur at most once
+/// per entry on the first [`Self::get`] call, caching both parsed fonts and negative misses.
+#[derive(Debug, Default)]
+struct LazyShxSlot {
+    paths: Vec<PathBuf>,
+    loaded: OnceLock<Option<ShxFont>>,
+}
+
+impl LazyShxSlot {
+    fn from_path(path: PathBuf) -> Self {
+        Self {
+            paths: vec![path],
+            loaded: OnceLock::new(),
+        }
+    }
+
+    fn from_loaded(font: ShxFont) -> Self {
+        Self {
+            paths: Vec::new(),
+            loaded: OnceLock::from(Some(font)),
+        }
+    }
+
+    fn push_fallback_path(&mut self, path: PathBuf) {
+        if !self.paths.contains(&path) {
+            self.paths.push(path);
+        }
+    }
+
+    fn get(&self, loaded_bytes: &AtomicUsize) -> Option<&ShxFont> {
+        let mut added_bytes = 0usize;
+        let opt = self.loaded.get_or_init(|| {
+            for path in &self.paths {
+                if let Ok(font) = ShxFont::from_file(path) {
+                    added_bytes = font.estimated_bytes();
+                    return Some(font);
+                }
+            }
+            None
+        });
+        if added_bytes > 0 {
+            loaded_bytes.fetch_add(added_bytes, Ordering::Relaxed);
+        }
+        opt.as_ref()
+    }
+}
+
 /// Registry and cache of `.shx` vector fonts keyed by lowercase basename.
 #[derive(Debug, Default)]
 pub struct ShxFontRegistry {
-    fonts: HashMap<String, ShxFont>,
+    slots: HashMap<String, LazyShxSlot>,
     search_dirs: Vec<PathBuf>,
+    /// Optional shared base registry (configured + standard dirs) so per-drawing overlays
+    /// index only local drawing folders instead of duplicating global `.shx` tables.
+    parent: Option<Arc<ShxFontRegistry>>,
+    loaded_bytes: AtomicUsize,
 }
 
 impl ShxFontRegistry {
@@ -481,7 +537,24 @@ impl ShxFontRegistry {
         reg
     }
 
-    /// Register and eagerly index all `.shx` files inside `dir`.
+    /// Create a lightweight overlay registry indexing only `overlay_dirs` and delegating misses
+    /// to `parent`.
+    fn with_dirs_under<I, P>(parent: Arc<ShxFontRegistry>, overlay_dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut reg = Self {
+            parent: Some(parent),
+            ..Self::default()
+        };
+        for d in overlay_dirs {
+            reg.add_dir(d);
+        }
+        reg
+    }
+
+    /// Register and lazily index all `.shx` files inside `dir` (no disk reads until queried).
     pub fn add_dir(&mut self, dir: impl AsRef<Path>) {
         let p = dir.as_ref().to_path_buf();
         if !p.is_dir() || self.search_dirs.contains(&p) {
@@ -494,38 +567,75 @@ impl ShxFontRegistry {
         let mut candidates: Vec<PathBuf> = entries
             .take(MAX_SHX_DIR_ENTRIES)
             .flatten()
-            .map(|e| e.path())
-            .filter(|fp| {
-                fp.extension()
+            .filter_map(|e| {
+                let fp = e.path();
+                let is_shx = fp
+                    .extension()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("shx"))
-                    && fp.is_file()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("shx"));
+                if !is_shx {
+                    return None;
+                }
+                let is_file = e.file_type().map_or_else(
+                    |_| fp.is_file(),
+                    |ft| ft.is_file() || (ft.is_symlink() && fp.is_file()),
+                );
+                is_file.then_some(fp)
             })
             .collect();
         candidates.sort();
         for fp in candidates {
-            if let Some(stem) = fp.file_stem().and_then(|s| s.to_str()) {
-                let key = stem.to_ascii_lowercase();
-                if self.fonts.contains_key(&key) {
-                    continue;
+            let Some(stem) = fp.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let key = stem.to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(slot) = self.slots.get_mut(&key) {
+                if slot.loaded.get().is_none() {
+                    slot.push_fallback_path(fp);
                 }
-                if let Ok(font) = ShxFont::from_file(&fp) {
-                    self.fonts.insert(key, font);
-                }
+            } else {
+                self.slots.insert(key, LazyShxSlot::from_path(fp));
             }
         }
     }
 
     fn estimated_bytes(&self) -> usize {
-        self.fonts.values().map(ShxFont::estimated_bytes).sum()
+        let slot_overhead = self.slots.len() * std::mem::size_of::<(String, LazyShxSlot)>();
+        self.loaded_bytes.load(Ordering::Relaxed) + slot_overhead
+    }
+
+    /// Number of unique `.shx` stems indexed directly in this registry layer (before querying).
+    pub fn indexed_font_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Number of `.shx` fonts currently materialized into memory in this registry layer.
+    pub fn loaded_font_count(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|slot| matches!(slot.loaded.get(), Some(Some(_))))
+            .count()
     }
 
     /// Insert a pre-parsed `ShxFont` directly (keyed by lowercase basename without `.shx`).
     pub fn register_font(&mut self, font: ShxFont) {
         let key = normalize_shx_key(&font.name);
-        if !key.is_empty() {
-            self.fonts.insert(key, font);
+        if key.is_empty() {
+            return;
         }
+        let added = font.estimated_bytes();
+        let prev = self
+            .slots
+            .get(&key)
+            .and_then(|s| s.loaded.get().and_then(Option::as_ref))
+            .map_or(0, ShxFont::estimated_bytes);
+        let cur = self.loaded_bytes.load(Ordering::Relaxed);
+        self.loaded_bytes
+            .store(cur.saturating_sub(prev).saturating_add(added), Ordering::Relaxed);
+        self.slots.insert(key, LazyShxSlot::from_loaded(font));
     }
 
     /// Look up a cached `ShxFont` by filename or basename (case-insensitive, strips Windows/POSIX dirs and `.shx`).
@@ -534,7 +644,18 @@ impl ShxFontRegistry {
         if key.is_empty() {
             return None;
         }
-        self.fonts.get(&key)
+        self.get_by_normalized_key(&key)
+    }
+
+    fn get_by_normalized_key(&self, key: &str) -> Option<&ShxFont> {
+        if let Some(slot) = self.slots.get(key) {
+            if let Some(font) = slot.get(&self.loaded_bytes) {
+                return Some(font);
+            }
+        }
+        self.parent
+            .as_deref()
+            .and_then(|parent| parent.get_by_normalized_key(key))
     }
 
     /// Resolve `(primary_font, big_font)` from an `acadrust::TextStyle`.
@@ -945,6 +1066,44 @@ fn configured_shx_dir_key() -> String {
     configured_shx_dir().map_or_else(String::new, |(_, dirs)| dirs.to_string_lossy().into_owned())
 }
 
+fn touch_parent_in_cache(cache: &mut Vec<CachedRegistry>, reg: &ShxFontRegistry) {
+    let Some(parent) = reg.parent.as_ref() else {
+        return;
+    };
+    if let Some(pos) = cache.iter().position(|e| Arc::ptr_eq(&e.registry, parent)) {
+        let entry = cache.remove(pos);
+        cache.push(entry);
+    }
+}
+
+fn cached_shx_registry_hit(cache_key: &str) -> Option<Arc<ShxFontRegistry>> {
+    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = lock_shx_cache(map);
+    let pos = guard.iter().position(|e| e.key == cache_key)?;
+    let entry = guard.remove(pos);
+    let out = Arc::clone(&entry.registry);
+    touch_parent_in_cache(&mut guard, &out);
+    guard.push(entry);
+    Some(out)
+}
+
+fn cached_shx_registry_store(cache_key: String, reg: Arc<ShxFontRegistry>) -> Arc<ShxFontRegistry> {
+    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let entry = CachedRegistry {
+        key: cache_key,
+        bytes: reg.estimated_bytes(),
+        registry: Arc::clone(&reg),
+    };
+    let limits = SHX_CACHE_LIMITS.get().unwrap_or(&DEFAULT_SHX_CACHE_LIMITS);
+    let evicted = {
+        let mut guard = lock_shx_cache(map);
+        touch_parent_in_cache(&mut guard, &entry.registry);
+        insert_registry(&mut guard, entry, limits)
+    };
+    drop(evicted);
+    reg
+}
+
 /// Return a process-cached [`ShxFontRegistry`] keyed by `(configured SHX dirs, extra_dir)`.
 pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
     let env_key = configured_shx_dir_key();
@@ -952,29 +1111,17 @@ pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let cache_key = format!("{env_key}|{extra_key}");
-    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut guard = lock_shx_cache(map);
-        if let Some(pos) = guard.iter().position(|e| e.key == cache_key) {
-            let entry = guard.remove(pos);
-            let out = Arc::clone(&entry.registry);
-            guard.push(entry);
-            return out;
-        }
+    if let Some(hit) = cached_shx_registry_hit(&cache_key) {
+        return hit;
     }
     let reg = Arc::new(match extra_dir {
-        Some(dir) => ShxFontRegistry::with_dirs([dir]),
+        Some(dir) => {
+            let parent = cached_shx_registry(None);
+            ShxFontRegistry::with_dirs_under(parent, [dir])
+        }
         None => ShxFontRegistry::new(),
     });
-    let entry = CachedRegistry {
-        key: cache_key,
-        bytes: reg.estimated_bytes(),
-        registry: Arc::clone(&reg),
-    };
-    let limits = SHX_CACHE_LIMITS.get().unwrap_or(&DEFAULT_SHX_CACHE_LIMITS);
-    let evicted = insert_registry(&mut lock_shx_cache(map), entry, limits);
-    drop(evicted);
-    reg
+    cached_shx_registry_store(cache_key, reg)
 }
 
 /// Insert `entry` as the newest one, returning the entries it replaced or pushed out.
@@ -985,7 +1132,7 @@ fn insert_registry(
 ) -> Vec<CachedRegistry> {
     let replaced = cache.iter().position(|e| e.key == entry.key).map(|pos| cache.remove(pos));
     cache.push(entry);
-    let mut evicted = limits.evict_oldest(cache, |e| e.bytes);
+    let mut evicted = limits.evict_oldest(cache, |e| e.registry.estimated_bytes().max(e.bytes));
     evicted.extend(replaced);
     evicted
 }
@@ -1097,31 +1244,17 @@ fn cached_shx_registry_for_doc_dir(
         .collect::<Vec<_>>()
         .join("\u{1}");
     let cache_key = format!("{env_key}|{extra_key}|doc:{local_key}");
-    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut guard = lock_shx_cache(map);
-        if let Some(pos) = guard.iter().position(|e| e.key == cache_key) {
-            let entry = guard.remove(pos);
-            let out = Arc::clone(&entry.registry);
-            guard.push(entry);
-            return out;
-        }
+    if let Some(hit) = cached_shx_registry_hit(&cache_key) {
+        return hit;
     }
-    let mut dirs: Vec<&Path> = Vec::with_capacity(local_dirs.len() + 1);
+    let parent = cached_shx_registry(None);
+    let mut overlay_dirs: Vec<&Path> = Vec::with_capacity(local_dirs.len() + 1);
     if let Some(dir) = extra_dir {
-        dirs.push(dir);
+        overlay_dirs.push(dir);
     }
-    dirs.extend(local_dirs.iter().map(PathBuf::as_path));
-    let reg = Arc::new(ShxFontRegistry::with_dirs(dirs));
-    let entry = CachedRegistry {
-        key: cache_key,
-        bytes: reg.estimated_bytes(),
-        registry: Arc::clone(&reg),
-    };
-    let limits = SHX_CACHE_LIMITS.get().unwrap_or(&DEFAULT_SHX_CACHE_LIMITS);
-    let evicted = insert_registry(&mut lock_shx_cache(map), entry, limits);
-    drop(evicted);
-    reg
+    overlay_dirs.extend(local_dirs.iter().map(PathBuf::as_path));
+    let reg = Arc::new(ShxFontRegistry::with_dirs_under(parent, overlay_dirs));
+    cached_shx_registry_store(cache_key, reg)
 }
 
 /// Drop all cached [`ShxFontRegistry`] snapshots (used by memory-pressure trimmers).
@@ -2599,5 +2732,68 @@ mod drawing_dir_registry_tests {
         let reg_ax = cached_shx_registry_for_drawing(Some(&explicit), Some(&doc_a));
         assert!(reg_ax.get("explicit_only").is_some());
         assert!(reg_ax.get("beside_a_only").is_some());
+
+        // Overlay registries share the process base registry instead of duplicating all global entries.
+        let global_reg = cached_shx_registry(None);
+        assert!(Arc::ptr_eq(
+            reg_a.parent.as_ref().expect("doc A overlay shares global parent"),
+            &global_reg
+        ));
+        assert!(Arc::ptr_eq(
+            reg_b.parent.as_ref().expect("doc B overlay shares global parent"),
+            &global_reg
+        ));
+        assert!(Arc::ptr_eq(
+            reg_ax.parent.as_ref().expect("explicit overlay shares global parent"),
+            &global_reg
+        ));
+    }
+
+    #[test]
+    fn registry_indexes_paths_lazily_and_handles_corrupt_shadow_and_concurrency() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hi = tmp.path().join("hi");
+        let lo = tmp.path().join("lo");
+        write_font(&hi, "used.shx");
+        write_font(&hi, "untouched.shx");
+        fs::write(hi.join("corrupt_only.shx"), b"not an shx binary").unwrap();
+        fs::write(hi.join("shadowed.shx"), b"corrupt higher priority").unwrap();
+        write_font(&lo, "shadowed.shx");
+        write_font(&lo, "shared.shx");
+
+        let reg = Arc::new(ShxFontRegistry::with_dirs([&hi, &lo]));
+        assert!(reg.indexed_font_count() >= 5);
+        assert_eq!(reg.loaded_font_count(), 0, "add_dir must not parse any SHX file eagerly");
+        let cold_bytes = reg.estimated_bytes();
+
+        // Only queried valid fonts materialize; untouched and corrupt entries stay unloaded.
+        assert!(reg.get("used.shx").is_some());
+        assert_eq!(reg.loaded_font_count(), 1);
+        assert!(reg.estimated_bytes() > cold_bytes);
+        assert!(reg.get("corrupt_only.shx").is_none());
+        assert_eq!(reg.loaded_font_count(), 1);
+
+        // Corrupt higher-priority file falls back cleanly to valid lower-priority file.
+        assert!(reg.get("shadowed.shx").is_some());
+        assert_eq!(reg.loaded_font_count(), 2);
+
+        // Concurrent queries load shared.shx and account loaded_bytes exactly once.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let ptrs: Vec<usize> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let r = Arc::clone(&reg);
+                    let b = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        b.wait();
+                        let font = r.get("shared.shx").expect("shared font loads");
+                        font as *const ShxFont as usize
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(ptrs.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(reg.loaded_font_count(), 3);
     }
 }
