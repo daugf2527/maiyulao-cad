@@ -448,6 +448,29 @@ function __appendTextStyle(list, name, opts) {
   list.push(spec);
 }
 
+// A TEXT's own width factor, oblique angle and mirroring (DXF 41 / 51 / 71).
+function __textFormat(ent, o) {
+  if (o.width_factor !== undefined) {
+    if (!__isFiniteNum(o.width_factor) || o.width_factor <= 0 || o.width_factor > 100) {
+      throw new CoachError("COACH_INVALID_TEXT_FORMAT", "text width_factor must be a finite number in (0, 100]", { actual: o.width_factor });
+    }
+    ent.width_factor = o.width_factor;
+  }
+  if (o.oblique_deg !== undefined) {
+    if (!__isFiniteNum(o.oblique_deg) || Math.abs(o.oblique_deg) > 85) {
+      throw new CoachError("COACH_INVALID_TEXT_FORMAT", "text oblique_deg must be a finite number in [-85, 85]", { actual: o.oblique_deg });
+    }
+    ent.oblique_deg = o.oblique_deg;
+  }
+  for (const key of ["backward", "upside_down"]) {
+    if (o[key] === undefined) continue;
+    if (typeof o[key] !== "boolean") {
+      throw new CoachError("COACH_INVALID_TEXT_FORMAT", `text ${key} must be true or false`, { actual: o[key] });
+    }
+    if (o[key]) ent[key] = true;
+  }
+}
+
 class Drawing {
   constructor(opts) {
     __checkKeys("Drawing", opts, [
@@ -929,7 +952,7 @@ class Drawing {
       val = String(value);
       o = opts || {};
     }
-    __checkKeys("text", o, ["height", "rotation_deg", "rotation", "justify", "align", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("text", o, ["height", "rotation_deg", "rotation", "justify", "align", "style", "width_factor", "oblique_deg", "backward", "upside_down"].concat(__COMMON_OPT_KEYS));
     const height = __isFiniteNum(o.height) && o.height > 0 ? o.height : 2.5;
     const ent = {
       type: "text",
@@ -944,6 +967,7 @@ class Drawing {
     };
     if (o.justify || o.align) ent.justify = o.justify || o.align;
     if (o.style) ent.style = String(o.style);
+    __textFormat(ent, o);
     this._pushEntity(this._applyCommon(ent, o));
     return this;
   }

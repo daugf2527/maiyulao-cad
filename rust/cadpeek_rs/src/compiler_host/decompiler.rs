@@ -278,6 +278,38 @@ impl EmitCtx {
         })
     }
 
+    /// `width_factor`, `oblique_deg`, `backward` and `upside_down` options for a
+    /// TEXT that sets its own (DXF 41 / 51 / 71). A width factor of 1 defers to
+    /// the style and writes nothing. A value `d.text` would refuse is left off and
+    /// counted as `TEXT_FORMAT`.
+    fn text_format_opt(&mut self, e: &EntityType) -> String {
+        let EntityType::Text(t) = e else {
+            return String::new();
+        };
+        let mut opt = String::new();
+        let mut lost = false;
+        match quantize_for_fmt(t.width_factor) {
+            Some(w) if w == 1.0 => {}
+            Some(w) if w > 0.0 && w <= 100.0 => opt += &format!(", width_factor: {}", fmt_num(w)),
+            _ => lost = true,
+        }
+        match quantize_for_fmt(t.oblique_angle.to_degrees()) {
+            Some(deg) if deg == 0.0 => {}
+            Some(deg) if deg.abs() <= 85.0 => opt += &format!(", oblique_deg: {}", fmt_num(deg)),
+            _ => lost = true,
+        }
+        if t.generation_flags & 2 != 0 {
+            opt += ", backward: true";
+        }
+        if t.generation_flags & 4 != 0 {
+            opt += ", upside_down: true";
+        }
+        if lost {
+            self.skip("TEXT_FORMAT");
+        }
+        opt
+    }
+
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
@@ -1475,7 +1507,7 @@ fn emit_block_member(
             false
         }
     } || {
-        let extra = format!("{}{}", ctx.entity_text_style_opt(doc, ent), lt);
+        let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent));
         match emit_text_js(ent, "b", &layer, &extra, body) {
             Ok(done) => done,
             Err(reason) => {
@@ -1656,7 +1688,7 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c));
+            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.text_format_opt(e));
             match emit_text_js(e, "d", &safe_layer, &extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("Text(invalid)"),

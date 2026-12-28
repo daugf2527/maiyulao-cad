@@ -2313,6 +2313,100 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert_eq!(e.common().linetype_scale, 0.25);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn text_width_factor_oblique_and_mirroring_are_written_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_text_format_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.text(0, 0, "WIDE", { height: 5, width_factor: 0.5, oblique_deg: 15 });
+d.text(0, 20, "MIRR", { height: 5, backward: true, upside_down: true });
+d.text(0, 40, "PLAIN", { height: 5 });
+d.block("TAG", (b) => { b.text(0, 0, "IN", { height: 2, width_factor: 0.8, oblique_deg: -10 }); });
+d.insert("TAG", 50, 0);
+d.save("textfmt.dxf");
+const doc = cad.open("textfmt.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let path = dir.join("textfmt.dxf");
+        let doc = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
+        let texts: Vec<&acadrust::Text> = doc
+            .entities()
+            .filter_map(|e| match e {
+                acadrust::EntityType::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let wide = texts.iter().find(|t| t.value == "WIDE").expect("WIDE");
+        assert_eq!(wide.width_factor, 0.5);
+        assert!((wide.oblique_angle.to_degrees() - 15.0).abs() < 1e-9);
+        let mirr = texts.iter().find(|t| t.value == "MIRR").expect("MIRR");
+        assert_eq!(mirr.generation_flags & 6, 6);
+        let plain = texts.iter().find(|t| t.value == "PLAIN").expect("PLAIN");
+        assert_eq!((plain.width_factor, plain.oblique_angle, plain.generation_flags & 6), (1.0, 0.0, 0));
+
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let line = |needle: &str| code.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}: {code}"));
+        assert!(line("\"WIDE\"").contains("width_factor: 0.5, oblique_deg: 15"), "{code}");
+        assert!(line("\"MIRR\"").contains("backward: true, upside_down: true"), "{code}");
+        let plain = line("\"PLAIN\"");
+        assert!(!plain.contains("width_factor") && !plain.contains("oblique_deg") && !plain.contains("backward"), "{code}");
+        assert!(line("b.text(").contains("width_factor: 0.8, oblique_deg: -10"), "{code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_format_rejects_bad_values_and_counts_what_it_cannot_write() {
+        let opts = CompilerEvalOpts::default();
+        for (bad, msg) in [
+            ("width_factor: 0", "width_factor must be a finite number in (0, 100]"),
+            ("width_factor: -1", "width_factor must be a finite number in (0, 100]"),
+            ("oblique_deg: 90", "oblique_deg must be a finite number in [-85, 85]"),
+            ("backward: 1", "backward must be true or false"),
+        ] {
+            let script = format!("const d = new cad.Drawing({{ units: \"mm\" }});\nd.text(0, 0, \"A\", {{ {bad} }});\nreturn true;\n");
+            let err = eval_cad_script(&script, &opts).expect_err(bad).to_string();
+            assert!(err.contains(msg), "{bad}: {err}");
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_text_format_json_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ok = json!({"units": "mm", "entities": [{"type": "text", "at": [0, 0], "value": "A", "height": 2.5, "width_factor": 0.7, "oblique_deg": 12, "backward": true}]});
+        crate::drawing::create(&ok, dir.join("ok.dxf").to_str().expect("utf-8 path")).expect("create with text format");
+        let bad = json!({"units": "mm", "entities": [{"type": "text", "at": [0, 0], "value": "A", "height": 2.5, "oblique_deg": -86}]});
+        let err = crate::drawing::create(&bad, dir.join("bad.dxf").to_str().expect("utf-8 path")).expect_err("oblique out of range");
+        assert!(err.contains("oblique_deg must be a finite number in [-85, 85]"), "{err}");
+
+        // A width factor `d.text` refuses is left off and counted, not dropped silently.
+        let mut doc = acadrust::CadDocument::new();
+        let mut t = acadrust::Text::with_value("Z", acadrust::types::Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
+        t.width_factor = 250.0;
+        doc.add_entity(acadrust::EntityType::Text(t)).expect("add text");
+        let src = dir.join("wide.dxf");
+        acadrust::DxfWriter::new(&doc).write_to_file(&src).expect("write dxf");
+        let script = format!(
+            "const doc = cad.open({}, {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn {{ code: dec.code, loss: dec.loss_report }};\n",
+            serde_json::to_string(src.to_str().expect("utf-8 path")).expect("quote path")
+        );
+        let out = eval_cad_script(&script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code");
+        assert!(code.contains("\"Z\"") && !code.contains("width_factor"), "{code}");
+        assert_eq!(out["result"]["loss"]["skipped_by_type"]["TEXT_FORMAT"], json!(1), "{}", out["result"]["loss"]);
+        assert_eq!(out["result"]["loss"]["lossy"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();

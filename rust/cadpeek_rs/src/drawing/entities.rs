@@ -434,6 +434,10 @@ pub(super) fn add_item(
             rotation_deg,
             justify,
             style,
+            width_factor,
+            oblique_deg,
+            backward,
+            upside_down,
         } => {
             if value.trim().is_empty()
                 || value.contains(char::is_control)
@@ -448,6 +452,7 @@ pub(super) fn add_item(
             if let Some(j) = justify {
                 super::properties::justify(&mut t, &j)?;
             }
+            TextFormat { width_factor, oblique_deg, backward, upside_down }.apply(&mut t).map_err(|e| e.message().to_owned())?;
             EntityType::Text(t)
         }
         Attdef {
@@ -702,4 +707,43 @@ pub(super) fn add_item(
     let handle = doc.add_entity(e).map_err(|e| e.to_string())?;
     finalize_added_table(doc, handle).map_err(|e| e.message().to_owned())?;
     Ok(handle)
+}
+
+/// A TEXT's own width factor, oblique angle and mirroring (DXF 41 / 51 / 71).
+struct TextFormat {
+    width_factor: Option<f64>,
+    oblique_deg: Option<f64>,
+    backward: bool,
+    upside_down: bool,
+}
+
+impl TextFormat {
+    /// Bits of DXF 71 for a text mirrored in X and in Y.
+    const BACKWARD: i16 = 2;
+    const UPSIDE_DOWN: i16 = 4;
+
+    fn apply(self, t: &mut acadrust::Text) -> Result<(), crate::CadError> {
+        use crate::CadError;
+        if let Some(w) = self.width_factor {
+            if !w.is_finite() || w <= 0. || w > 100. {
+                return Err(CadError::invalid_args("text width_factor must be a finite number in (0, 100]"));
+            }
+            t.width_factor = w;
+        }
+        if let Some(deg) = self.oblique_deg {
+            if !deg.is_finite() || deg.abs() > 85. {
+                return Err(CadError::invalid_args("text oblique_deg must be a finite number in [-85, 85]"));
+            }
+            t.oblique_angle = deg.to_radians();
+        }
+        let mut flags = t.generation_flags & !(Self::BACKWARD | Self::UPSIDE_DOWN);
+        if self.backward {
+            flags |= Self::BACKWARD;
+        }
+        if self.upside_down {
+            flags |= Self::UPSIDE_DOWN;
+        }
+        t.generation_flags = flags;
+        Ok(())
+    }
 }

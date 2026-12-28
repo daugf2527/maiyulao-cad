@@ -140,6 +140,16 @@ pub(super) enum Shape {
         #[serde(alias = "align")]
         justify: Option<String>,
         style: Option<String>,
+        /// The text's own width factor (DXF 41); `None` keeps 1, which defers to the style.
+        width_factor: Option<f64>,
+        /// Oblique angle in degrees (DXF 51).
+        oblique_deg: Option<f64>,
+        /// Mirrored in X (DXF 71 bit 2).
+        #[serde(default)]
+        backward: bool,
+        /// Mirrored in Y (DXF 71 bit 4).
+        #[serde(default)]
+        upside_down: bool,
     },
     Attdef {
         tag: String,
