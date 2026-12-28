@@ -292,6 +292,8 @@ impl<'a> BuildCtx<'a> {
         let plane = crate::hatch_plane(h, &leaf.world);
         let (all_pts, paths, hatch_geom, area) = measure_hatch(h, &plane, &mut self.hatch_overlay);
         let bbox = bbox_from_points(&all_pts)?;
+        let perimeter =
+            hatch_perimeter(h, &SceneMat2D::projected(plane), &hatch_geom.boundary_loops, &paths);
         self.push_entity(
             SceneEntity {
                 representation: Representation::HatchBoundary,
@@ -308,6 +310,7 @@ impl<'a> BuildCtx<'a> {
                 hatch: Some(hatch_geom),
                 length: 0.0,
                 area,
+                perimeter: Some(Box::new(Ok(perimeter))),
                 closed: true,
                 height: 0.0,
                 rotation_deg: 0.0,

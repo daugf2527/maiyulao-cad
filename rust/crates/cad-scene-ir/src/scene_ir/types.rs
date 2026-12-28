@@ -1,6 +1,10 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
 use super::*;
 
+mod hatch_perimeter;
+pub use hatch_perimeter::HatchPerimeter;
+pub(super) use hatch_perimeter::hatch_perimeter;
+
 /// The enclosing token supplies the document, layout and insertion path.
 #[derive(Debug, Clone, Serialize)]
 pub struct TextContributor {
@@ -181,6 +185,8 @@ pub struct SceneEntity {
     pub dimension: Option<Box<crate::entity_geom::dimension::DimensionGeometry>>,
     pub length: f64,
     pub area: f64,
+    /// Boundary length of a HATCH, or why it is not known. `None` for any other entity.
+    pub perimeter: Option<Box<Result<HatchPerimeter, &'static str>>>,
     pub closed: bool,
     pub height: f64,
     pub rotation_deg: f64,
@@ -225,6 +231,14 @@ impl SceneEntity {
             *start = end;
             Some(ring)
         })
+    }
+
+    pub(super) fn scale_perimeter(&mut self, s: f64) {
+        if let Some(Ok(p)) = self.perimeter.as_deref_mut() {
+            p.outer *= s;
+            p.holes *= s;
+            p.total *= s;
+        }
     }
 
     /// The loops of a HATCH in `points`, `None` for any other entity.
@@ -382,6 +396,10 @@ impl Serialize for QueryEntity<'_> {
             polyline_width: Option<spatial::PolylineWidthSummary>,
             length: f64,
             area: f64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            perimeter: Option<Option<HatchPerimeter>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            perimeter_unavailable_reason: Option<&'static str>,
             closed: bool,
             #[serde(default)]
             height: f64,
@@ -429,6 +447,8 @@ impl Serialize for QueryEntity<'_> {
             polyline_width: e.spatial.as_ref().and_then(spatial::SpatialSource::polyline_width_summary),
             length: e.length,
             area: e.area,
+            perimeter: e.perimeter.as_deref().map(|p| p.ok()),
+            perimeter_unavailable_reason: e.perimeter.as_deref().and_then(|p| p.err()),
             closed: e.closed,
             height: e.height,
             rotation_deg: e.rotation_deg,

@@ -299,6 +299,7 @@ pub fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> 
                 dimension: None,
                 length: src.length,
                 area: src.area,
+                perimeter: src.perimeter.clone(),
                 closed: src.closed,
                 height: src.height,
                 rotation_deg: src.rotation_deg,
