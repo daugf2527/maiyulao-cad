@@ -94,6 +94,25 @@ pub struct HatchPaths {
     /// One entry per ring of a REGION face, empty for a hatch.
     #[serde(skip)]
     pub(super) traits: Box<[region_area::RingTraits]>,
+    /// Boundary length of a HATCH, or why it is not known. `None` for a REGION.
+    ///
+    /// Kept here rather than on `SceneEntity`: only filled rows carry paths, so the
+    /// per-row size of every other entity, and the scene workspace budget, stay as they were.
+    #[serde(skip)]
+    pub(super) perimeter: Option<Result<HatchPerimeter, &'static str>>,
+}
+
+impl HatchPaths {
+    /// The paths of a row that drops its points: no rings, the same style and perimeter.
+    pub(super) fn without_rings(&self) -> Box<Self> {
+        Box::new(Self {
+            ends: Box::default(),
+            style: self.style,
+            metric: None,
+            traits: Box::default(),
+            perimeter: self.perimeter,
+        })
+    }
 }
 
 /// One loop of a hatch inside the joined points of its row.
@@ -139,7 +158,7 @@ pub(super) fn pack_hatch(
     for ring in iter {
         points.extend(ring);
     }
-    (points, Box::new(HatchPaths { ends, style, metric: None, traits: Box::default() }))
+    (points, Box::new(HatchPaths { ends, style, metric: None, traits: Box::default(), perimeter: None }))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -185,8 +204,6 @@ pub struct SceneEntity {
     pub dimension: Option<Box<crate::entity_geom::dimension::DimensionGeometry>>,
     pub length: f64,
     pub area: f64,
-    /// Boundary length of a HATCH, or why it is not known. `None` for any other entity.
-    pub perimeter: Option<Box<Result<HatchPerimeter, &'static str>>>,
     pub closed: bool,
     pub height: f64,
     pub rotation_deg: f64,
@@ -233,8 +250,13 @@ impl SceneEntity {
         })
     }
 
+    /// Boundary length of a HATCH, or why it is not known. `None` for any other entity.
+    pub fn perimeter(&self) -> Option<Result<HatchPerimeter, &'static str>> {
+        self.hatch_paths.as_deref()?.perimeter
+    }
+
     pub(super) fn scale_perimeter(&mut self, s: f64) {
-        if let Some(Ok(p)) = self.perimeter.as_deref_mut() {
+        if let Some(Ok(p)) = self.hatch_paths.as_deref_mut().and_then(|paths| paths.perimeter.as_mut()) {
             p.outer *= s;
             p.holes *= s;
             p.total *= s;
@@ -440,15 +462,16 @@ impl Serialize for QueryEntity<'_> {
             text: e.text.as_deref(),
             raw_text: include_raw_text.then_some(e.raw_text.as_deref()).flatten(),
             points: if include_points { &e.points } else { &[] },
-            hatch_paths: if include_points { e.hatch_paths.as_deref() } else { None },
+            // A row that dropped its points keeps paths only for the perimeter; it has no rings.
+            hatch_paths: e.hatch_paths.as_deref().filter(|p| include_points && !p.ends.is_empty()),
             hatch: if include_points { e.hatch.as_deref() } else { None },
             multileader: if include_points { e.multileader.as_deref() } else { None },
             dimension: if include_points { e.dimension.as_deref() } else { None },
             polyline_width: e.spatial.as_ref().and_then(spatial::SpatialSource::polyline_width_summary),
             length: e.length,
             area: e.area,
-            perimeter: e.perimeter.as_deref().map(|p| p.ok()),
-            perimeter_unavailable_reason: e.perimeter.as_deref().and_then(|p| p.err()),
+            perimeter: e.perimeter().map(|p| p.ok()),
+            perimeter_unavailable_reason: e.perimeter().and_then(|p| p.err()),
             closed: e.closed,
             height: e.height,
             rotation_deg: e.rotation_deg,
