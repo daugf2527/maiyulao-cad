@@ -72,10 +72,10 @@ fn translate_extremum(x: f64, sign: f64, a: Ring, b: Ring, picked: bool) -> Resu
     if !valid(x, a) {
         return Err(CadError::invalid_args("unverified semicircle support"));
     }
-    if a.center.x == b.center.x {
+    if a.center.x == b.center.x && a.radius == b.radius {
         return Ok(x);
     }
-    let moved = if x == a.center.x + sign * a.radius {
+    let moved = if x == a.center.x + sign * a.radius || a.radius != b.radius {
         b.center.x + sign * b.radius
     } else {
         b.center.x + (x - a.center.x)
@@ -94,6 +94,7 @@ pub(super) fn relocate(path: &mut BoundaryPath, a: Ring, b: Ring) -> Result<(), 
                 && (arc.end_angle - arc.start_angle).abs() == TAU =>
         {
             arc.center = b.center;
+            arc.radius = b.radius;
         }
         [BoundaryEdge::Polyline(p)] if p.is_closed => {
             let [u, v] = p.vertices.as_mut_slice() else {
@@ -106,7 +107,7 @@ pub(super) fn relocate(path: &mut BoundaryPath, a: Ring, b: Ring) -> Result<(), 
             let picked = path.flags.is_derived() && path.flags.is_external();
             let ux = translate_extremum(u.x, sign, a, b, picked)?;
             let vx = translate_extremum(v.x, -sign, a, b, picked)?;
-            if a.center != b.center {
+            if a.center != b.center || a.radius != b.radius {
                 u.x = ux;
                 v.x = vx;
                 u.y = b.center.y;

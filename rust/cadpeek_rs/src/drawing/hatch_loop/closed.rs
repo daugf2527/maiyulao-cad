@@ -66,16 +66,28 @@ fn is_supported_entity(ent: &EntityType) -> bool {
 fn path_matches_entity_kind(path: &BoundaryPath, ent: &EntityType) -> bool {
     match (ent, path.edges.as_slice()) {
         (EntityType::LwPolyline(_), [BoundaryEdge::Polyline(p)]) => p.is_closed,
+        (EntityType::LwPolyline(lp), edges)
+            if lp.vertices.iter().all(|v| v.bulge == 0.0)
+                && edges.len() >= 3
+                && edges.iter().all(|e| matches!(e, BoundaryEdge::Line(_))) =>
+        {
+            true
+        }
         (EntityType::Circle(_), [BoundaryEdge::CircularArc(_)]) => true,
         (EntityType::Circle(_), [BoundaryEdge::Polyline(p)]) => p.is_closed && p.vertices.len() == 2,
         _ => false,
     }
 }
 
-/// Returns `true` when every path is a single closed `LWPOLYLINE` or `CIRCLE`
-/// and at least one loop is a `CIRCLE` or a bulged `LWPOLYLINE` (pure-circle
-/// and pure-straight-polyline hatches stay on their existing specialized paths).
-pub(super) fn applies(doc: &CadDocument, hatch: &Hatch, handles: &BTreeSet<Handle>) -> bool {
+/// Returns `true` when every path references one independent closed `LWPOLYLINE`
+/// or `CIRCLE`. For pure-translation edits on pure straight-polyline hatches,
+/// returns `false` so they stay on their specialized `lines` path.
+pub(super) fn applies(
+    doc: &CadDocument,
+    hatch: &Hatch,
+    handles: &BTreeSet<Handle>,
+    only_translations: bool,
+) -> bool {
     if hatch.paths.is_empty() || hatch.paths.len() != handles.len() {
         return false;
     }
@@ -106,7 +118,7 @@ pub(super) fn applies(doc: &CadDocument, hatch: &Hatch, handles: &BTreeSet<Handl
             _ => return false,
         }
     }
-    has_circle || has_bulge
+    !only_translations || has_circle || has_bulge
 }
 
 fn verify_stored_lwpoly(stored: &[Vector3], ent: &EntityType) -> Result<(), CadError> {
@@ -132,7 +144,14 @@ fn verify_stored_lwpoly(stored: &[Vector3], ent: &EntityType) -> Result<(), CadE
             .enumerate()
             .all(|(i, v)| *v == want[(i + shift) % want.len()])
     });
-    if !matches_shift {
+    let all_straight = got.iter().all(|v| v[2] == 0) && want.iter().all(|v| v[2] == 0);
+    let matches_reversed = all_straight
+        && (0..want.len()).any(|shift| {
+            got.iter()
+                .enumerate()
+                .all(|(i, v)| *v == want[(want.len() + shift - i) % want.len()])
+        });
+    if !matches_shift && !matches_reversed {
         return Err(invalid("HATCH polyline loop differs from source entity"));
     }
     Ok(())
@@ -194,8 +213,17 @@ fn build_cavalier_loop(path: &Path, origin: P, tol: f64) -> Result<Polyline<f64>
             pl.add(p.x - origin.x, p.y - origin.y, bulge);
         }
     }
+    let area = pl.area().abs();
+    let loop_scale = pl
+        .extents()
+        .map(|e| (e.max_x - e.min_x).max(e.max_y - e.min_y))
+        .unwrap_or(0.0);
     if pl.vertex_count() < 2
         || (pl.vertex_count() == 2 && pl.at(0).bulge == 0.0 && pl.at(1).bulge == 0.0)
+        || !area.is_finite()
+        || !loop_scale.is_finite()
+        || loop_scale <= tol
+        || area <= EPS * loop_scale * loop_scale
         || pl.scan_for_self_intersect_opt(&PlineSelfIntersectOptions {
             pos_equal_eps: tol,
             ..Default::default()
@@ -210,6 +238,9 @@ fn build_loops(doc: &CadDocument, handles: &[Handle], seeds: &[Vector2]) -> Resu
     let mut paths = Vec::with_capacity(handles.len());
     for &h in handles {
         let ent = doc.get_entity(h).ok_or_else(|| invalid("missing HATCH boundary entity"))?;
+        if !is_supported_entity(ent) {
+            return Err(invalid("expected closed planar HATCH boundary entity"));
+        }
         let path = Path::new(ent).map_err(CadError::invalid_args)?;
         if !path.closed || path.spans.is_empty() {
             return Err(invalid("expected closed planar HATCH boundary entity"));
@@ -320,16 +351,42 @@ pub(super) fn update(
                 circles::relocate(path, a, if batch.modified.contains(&h) { b } else { a })?;
             }
             EntityType::LwPolyline(_) => {
-                let [BoundaryEdge::Polyline(poly)] = path.edges.as_slice() else {
-                    return Err(invalid("expected polyline boundary edge"));
-                };
-                verify_stored_lwpoly(&poly.vertices, old_ent)?;
-                if batch.modified.contains(&h) {
-                    let mut rebuilt = boundary_path_from_entity(new_ent, path.flags.is_external())
-                        .map_err(CadError::invalid_args)?;
-                    rebuilt.flags = path.flags;
-                    rebuilt.boundary_handles.clone_from(&path.boundary_handles);
-                    *path = rebuilt;
+                match path.edges.as_slice() {
+                    [BoundaryEdge::Polyline(poly)] => {
+                        verify_stored_lwpoly(&poly.vertices, old_ent)?;
+                        if batch.modified.contains(&h) {
+                            let mut rebuilt =
+                                boundary_path_from_entity(new_ent, path.flags.is_external())
+                                    .map_err(CadError::invalid_args)?;
+                            rebuilt.flags = path.flags;
+                            rebuilt.boundary_handles.clone_from(&path.boundary_handles);
+                            *path = rebuilt;
+                        }
+                    }
+                    edges if edges.len() >= 3
+                        && edges.iter().all(|e| matches!(e, BoundaryEdge::Line(_))) =>
+                    {
+                        if batch.modified.contains(&h) {
+                            let EntityType::LwPolyline(lp) = new_ent else {
+                                return Err(invalid("expected LWPOLYLINE boundary entity"));
+                            };
+                            if lp.vertices.iter().any(|v| v.bulge != 0.0) {
+                                return Err(invalid("expected straight LWPOLYLINE for LINE edges"));
+                            }
+                            let n = lp.vertices.len();
+                            path.edges = (0..n)
+                                .map(|i| {
+                                    let a = lp.vertices[i].location;
+                                    let b = lp.vertices[(i + 1) % n].location;
+                                    BoundaryEdge::Line(acadrust::entities::hatch::LineEdge {
+                                        start: Vector2::new(a.x, a.y),
+                                        end: Vector2::new(b.x, b.y),
+                                    })
+                                })
+                                .collect();
+                        }
+                    }
+                    _ => return Err(invalid("expected polyline boundary edge")),
                 }
             }
             _ => return Err(invalid("unsupported closed HATCH boundary entity")),
