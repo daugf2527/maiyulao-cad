@@ -4,6 +4,11 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### Web UI 算量复核
+
+- **清单条目 ↔ 图元证据契约与覆盖层重放引擎 (`#867`)**: 新增 `web/shared/takeoffLedger.ts`（`takeoff-ledger/v1` / `takeoff-review/v1`）：每行算量强制携带构成图元（`handle + bbox + contrib`），`checkLedger` 校验 `Σcontrib == quantity`、句柄重复计入与非法外包盒；人工增补 / 剔除 / 改归属 / 新建行以不改 DWG 的覆盖层记录，结果一律由基线 + 操作纯函数重放得出（重算即重放、撤销即弹出），重复归属与跨类型改归属被拒绝且不入覆盖层，图纸版本变化后引用已删除句柄的操作标记为待确认而非静默丢弃，未标定比例时拒绝凭空生成面积/长度；`rowsOf` 支持图元反查归属行。
+- **高亮不再静默截断 (`#867`)**: 移除 `Highlights.tsx` 的 `MAX_MARKS = 1500` 硬顶，改为按样式合并为单一路径全部绘制；Node 与内嵌 Rust Web 后端的 `/instances` 取消 2000 条上限；算量面板在块行高亮数少于计数时明确提示人工核对。
+
 ## [13.4.0] - 2026-12-28
 
 本版汇总 `v13.3.0` 之后的全部 47 项合入更新（含内嵌纯 Rust Web UI 演进、原生 Excel 算量与 QTO 桥接、RTree/HLOD 渲染加速、编译器/反编译器属性保真与多画图保存重构）：

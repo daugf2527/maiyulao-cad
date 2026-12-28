@@ -259,7 +259,8 @@ fn measure_in_request(
     let (rooms, instances, block_opt, limit) = match mode {
         WebMeasureMode::Stats => (false, false, None, DEFAULT_QUERY_LIMIT),
         WebMeasureMode::Rooms => (true, false, None, 0),
-        WebMeasureMode::Instances(blk) => (false, true, (!blk.is_empty()).then_some(blk), 2000),
+        // Every placed block of a takeoff row: a capped page would highlight fewer than the row counts (#867).
+        WebMeasureMode::Instances(blk) => (false, true, (!blk.is_empty()).then_some(blk), 0),
     };
     let request = MeasureRequest {
         flags: MeasureFlagSpec {

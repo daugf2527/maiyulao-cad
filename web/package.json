@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "tsx --test \"{server,src}/**/*.test.ts\"",
+    "test": "tsx --test \"{server,src,shared}/**/*.test.ts\"",
     "test:cli": "tsx --test server/cli.smoke.ts",
     "test:ai": "tsx --test server/assistant/claude/seal.real.ts",
     "test:rust-web": "tsx --test tests/rust_web_smoke.ts"
