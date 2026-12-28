@@ -167,6 +167,17 @@ fn materialization_options(
     })
 }
 
+/// Prepares a freshly materialized PDF document for publishing: restores the default
+/// SHX + BigFont on `Standard` (#850), then initializes lineage and persists recovery.
+fn finalize_pdf_export_doc(
+    doc: &mut CadDocument,
+    recovery: crate::drawing::lineage::pdf::Recovery,
+) -> Result<(), crate::CadError> {
+    crate::pdf_ingest::restore_pdf_export_standard_fonts(doc);
+    crate::drawing::lineage::initialize(doc)?;
+    recovery.persist(doc)
+}
+
 pub fn import_pdf_in_process(
     pdf_path: &Path,
     out_path: &Path,
@@ -253,10 +264,7 @@ pub fn import_pdf_in_process(
         .skipped_raster_images
         .saturating_add(image_report.skipped_images);
 
-    // Materialized CAD output must carry the default SHX + BigFont on `Standard` (#850).
-    crate::pdf_ingest::restore_pdf_export_standard_fonts(&mut outcome.doc);
-    crate::drawing::lineage::initialize(&mut outcome.doc)?;
-    recovery.persist(&mut outcome.doc)?;
+    finalize_pdf_export_doc(&mut outcome.doc, recovery)?;
     let doc = outcome.doc;
     publish_document_checked(
         target,

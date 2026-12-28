@@ -2787,30 +2787,26 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
 }
 
 /// Default SHX font restored on `Standard` when a PDF-derived document is materialized to
-/// DWG/DXF (matches `drawing::settings::apply_text_styles`).
-pub(crate) const PDF_EXPORT_STANDARD_FONT: &str = "simplex.shx";
+/// DWG/DXF (matches `drawing::settings::apply_default_standard_text_style`).
+#[cfg(test)]
+pub(crate) const PDF_EXPORT_STANDARD_FONT: &str =
+    crate::drawing::settings::DEFAULT_STANDARD_FONT_FILE;
 /// Default SHX BigFont (CJK) restored on `Standard` alongside [`PDF_EXPORT_STANDARD_FONT`].
-pub(crate) const PDF_EXPORT_STANDARD_BIGFONT: &str = "gbcbig.shx";
+#[cfg(test)]
+pub(crate) const PDF_EXPORT_STANDARD_BIGFONT: &str =
+    crate::drawing::settings::DEFAULT_STANDARD_BIGFONT_FILE;
 
 /// Restore the default `Standard` SHX + BigFont before a PDF-derived document is written to
 /// DWG/DXF (issue #850).
 ///
 /// PDF ingest clears `Standard.font_file` / `big_font_file` so read-only inspection does not
 /// report bogus `missing_shx_fonts`. A materialized CAD file with an empty `Standard` font,
-/// however, renders CJK annotations as `???` in AutoCAD/BricsCAD. Only empty fields are filled,
-/// so an explicitly configured font is never overwritten; the BigFont default is attached only
-/// when the SHX default is applied too, so a configured TrueType/primary font keeps no BigFont.
+/// however, renders CJK annotations as `???` in AutoCAD/BricsCAD. Delegates to
+/// `drawing::settings::restore_default_standard_text_style_if_empty` so explicit primary,
+/// TrueType, or BigFont settings are preserved while missing SHX+BigFont defaults are filled.
 #[cfg_attr(not(feature = "agent-compiler"), allow(dead_code))]
 pub(crate) fn restore_pdf_export_standard_fonts(doc: &mut CadDocument) {
-    let Some(style) = doc.text_styles.get_mut("Standard") else {
-        return;
-    };
-    if style.font_file.trim().is_empty() {
-        style.font_file = PDF_EXPORT_STANDARD_FONT.into();
-        if style.big_font_file.trim().is_empty() {
-            style.big_font_file = PDF_EXPORT_STANDARD_BIGFONT.into();
-        }
-    }
+    crate::drawing::settings::restore_default_standard_text_style_if_empty(doc);
 }
 
 /// Decode one target PDF page (`1`-based) directly into `*Model_Space` of a fresh `AC1027`

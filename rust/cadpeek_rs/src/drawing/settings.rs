@@ -113,12 +113,11 @@ pub(crate) fn apply_default_standard_text_style(doc: &mut CadDocument) {
 
 pub(crate) fn restore_default_standard_text_style_if_empty(doc: &mut CadDocument) {
     if let Some(style) = doc.text_styles.get_mut("Standard") {
-        if style.font_file.trim().is_empty()
-            && style.big_font_file.trim().is_empty()
-            && style.true_type_font.trim().is_empty()
-        {
+        if style.font_file.trim().is_empty() && style.true_type_font.trim().is_empty() {
             style.font_file = DEFAULT_STANDARD_FONT_FILE.into();
-            style.big_font_file = DEFAULT_STANDARD_BIGFONT_FILE.into();
+            if style.big_font_file.trim().is_empty() {
+                style.big_font_file = DEFAULT_STANDARD_BIGFONT_FILE.into();
+            }
         }
     }
 }
