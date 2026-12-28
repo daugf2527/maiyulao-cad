@@ -1003,7 +1003,7 @@ EXAMPLES:
 AI AGENT NOTES:
   Routes automatically by --tiles, --split-frames, or -o file extension:
     * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
-    * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default) or --format pdf (writes per-frame PDFs + <out>/frames_all.pdf)
+    * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default), png, or pdf (writes per-frame PDFs + <out>/frames_all.pdf)
     * -o *.dwg/.dxf (from .pdf input) -> vector PDF->CAD import (defaults to mode='recover', useSourceIdentity=true; JS cad.importPdf defaults to mode='visual' — pass { mode: 'recover' } to match)
     * -o *.pdf       -> searchable vector PDF (supports --layout all)
     * -o *.svg       -> layer-grouped vector SVG
@@ -2298,17 +2298,19 @@ fn execute_crop_cmd(
                     );
                 }
             } else {
+                let kind = if req.split_frames_png { "PNG" } else { "JPG" };
                 println!(
-                    "Split Frames JPG -> {} ({} frames, layout={}, manifest={})",
+                    "Split Frames {kind} -> {} ({} frames, layout={}, manifest={})",
                     res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
                 );
                 for it in &res.items {
+                    let img = it.png_path.as_ref().or(it.jpg_path.as_ref());
                     println!(
                         "  #{:>2} {} {} -> {:?}",
                         it.index,
                         it.drawing_no.as_deref().unwrap_or("-"),
                         it.drawing_title.as_deref().unwrap_or(""),
-                        it.jpg_path
+                        img
                     );
                 }
             }
@@ -3834,7 +3836,18 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             grid: req.grid,
                             font: req.font,
                             split_frames: req.split_frames,
-                            split_frames_pdf: matches!(route, RenderRoute::SplitFrames { export_pdf: true }),
+                            split_frames_pdf: matches!(
+                                route,
+                                RenderRoute::SplitFrames {
+                                    format: command_dispatch::SplitFramesFormat::Pdf
+                                }
+                            ),
+                            split_frames_png: matches!(
+                                route,
+                                RenderRoute::SplitFrames {
+                                    format: command_dispatch::SplitFramesFormat::Png
+                                }
+                            ),
                             shx_dir: req.shx_dir,
                             labels_json: if req.split_frames { None } else { req.labels_json },
                             allow_labels_overwrite: false,
@@ -3909,6 +3922,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                     font: args.font.as_deref(),
                     split_frames: args.split_frames,
                     split_frames_pdf: false,
+                    split_frames_png: false,
                     shx_dir: args.shx_dir.as_deref(),
                     labels_json: args.labels_json.as_deref(),
                     allow_labels_overwrite: false,

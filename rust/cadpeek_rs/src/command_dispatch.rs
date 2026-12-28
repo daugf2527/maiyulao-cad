@@ -23,8 +23,8 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::batch_frames::{
-    inspect_directory_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
-    BatchCatalogOutcome, FramesOutput, SplitFramesOutcome,
+    inspect_directory_rs, split_frames_export_rs, split_frames_export_with_opts,
+    BatchCatalogOutcome, FramesOutput, SplitFramesExportOpts, SplitFramesOutcome,
 };
 use crate::dimensions_scale::StatsOutput;
 use crate::plugin_host::{
@@ -1725,13 +1725,21 @@ pub fn pyo3_audit_json(
 // Render / PDF / SVG / Tiles: strongly-typed requests & shared validation/routing
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SplitFramesFormat {
+    #[default]
+    Jpg,
+    Png,
+    Pdf,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderRoute {
     Source,
     Preview,
     Tiles,
     ExportCad,
-    SplitFrames { export_pdf: bool },
+    SplitFrames { format: SplitFramesFormat },
     Glb,
     Pdf,
     Svg,
@@ -1785,13 +1793,12 @@ fn refuse_region(has_region: bool, mode: &str) -> Result<(), CadError> {
     Ok(())
 }
 
-/// Validate `split_frames` output directory path, format (`jpg|jpeg|pdf`), and crop rejection.
-/// Returns `Ok(true)` for PDF split frames and `Ok(false)` for JPEG split frames.
+/// Validate `split_frames` output directory path, format (`jpg|jpeg|png|pdf`), and crop rejection.
 pub fn validate_split_frames_out_and_format(
     out: &str,
     format: Option<&str>,
     has_crop: bool,
-) -> Result<bool, CadError> {
+) -> Result<SplitFramesFormat, CadError> {
     let ext = Path::new(out)
         .extension()
         .and_then(|e| e.to_str())
@@ -1804,20 +1811,21 @@ pub fn validate_split_frames_out_and_format(
             "--split-frames expects --out (-o) to be an output directory, not a file path '{out}'; use '-o <dir> --split-frames --format pdf' for per-frame PDFs and <dir>/frames_all.pdf"
         )));
     }
-    let export_pdf = match format.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("jpg") | Some("jpeg") => false,
-        Some("pdf") => true,
+    let fmt = match format.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("jpg") | Some("jpeg") => SplitFramesFormat::Jpg,
+        Some("png") => SplitFramesFormat::Png,
+        Some("pdf") => SplitFramesFormat::Pdf,
         Some(other) => {
             return Err(CadError::invalid_format(format!(
-                "--split-frames supports --format jpg|jpeg|pdf (got '{other}')"
+                "--split-frames supports --format jpg|jpeg|png|pdf (got '{other}')"
             )));
         }
     };
-    if export_pdf {
+    if fmt == SplitFramesFormat::Pdf {
         validate_split_frame_pdf_crop(has_crop)?;
     }
     refuse_region(has_crop, "split_frames")?;
-    Ok(export_pdf)
+    Ok(fmt)
 }
 
 /// Validate `format` against non-split, non-tile output extension routing.
@@ -1907,12 +1915,12 @@ impl<'a> RenderRequest<'a> {
             return Ok(RenderRoute::ExportCad);
         }
         if self.split_frames {
-            let export_pdf = validate_split_frames_out_and_format(
+            let format = validate_split_frames_out_and_format(
                 self.out,
                 self.format,
                 has_region,
             )?;
-            return Ok(RenderRoute::SplitFrames { export_pdf });
+            return Ok(RenderRoute::SplitFrames { format });
         }
         let ext = Path::new(self.out)
             .extension()
@@ -1948,6 +1956,7 @@ pub struct RasterRenderRequest<'a> {
     pub font: Option<&'a str>,
     pub split_frames: bool,
     pub split_frames_pdf: bool,
+    pub split_frames_png: bool,
     pub shx_dir: Option<&'a str>,
     pub labels_json: Option<&'a str>,
     pub allow_labels_overwrite: bool,
@@ -1989,20 +1998,22 @@ impl<'a> RasterRenderRequest<'a> {
 pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRenderOutput, CadError> {
     req.validate()?;
     if req.split_frames {
-        let res = split_frames_export_with_shx_rs(
-            req.file,
-            req.out,
-            req.layout,
-            req.auto_rotate,
-            req.theme,
-            req.max_px,
-            req.max_kb,
-            req.split_frames_pdf,
-            req.ctb,
-            req.font,
-            req.grid,
-            req.shx_dir,
-        )?;
+        let res = split_frames_export_with_opts(&SplitFramesExportOpts {
+            path_str: req.file,
+            out_dir: req.out,
+            layout_arg: req.layout,
+            auto_rotate: req.auto_rotate,
+            theme: req.theme,
+            max_px: req.max_px,
+            max_kb: req.max_kb,
+            export_pdf: req.split_frames_pdf,
+            raster_ext: if req.split_frames_png { "png" } else { "jpg" },
+            ctb_path: req.ctb,
+            font_path: req.font,
+            grid: req.grid,
+            shx_dir: req.shx_dir,
+            require_default_combined_pdf: true,
+        })?;
         return Ok(RasterRenderOutput::SplitFrames(res));
     }
     let resolved_bbox = resolve_bbox_or_norm_coords(
@@ -3270,7 +3281,9 @@ mod tests {
         sf.format = Some("pdf");
         assert_eq!(
             sf.validate_and_route().unwrap(),
-            RenderRoute::SplitFrames { export_pdf: true }
+            RenderRoute::SplitFrames {
+                format: SplitFramesFormat::Pdf
+            }
         );
         // Split-frames PDF rejects bbox/norm crop
         sf.bbox = Some((0.0, 0.0, 10.0, 10.0));
@@ -3278,6 +3291,14 @@ mod tests {
 
         sf.bbox = None;
         sf.format = Some("png");
+        assert_eq!(
+            sf.validate_and_route().unwrap(),
+            RenderRoute::SplitFrames {
+                format: SplitFramesFormat::Png
+            }
+        );
+
+        sf.format = Some("webp");
         let err = sf.validate_and_route().unwrap_err();
         assert_eq!(err.code(), CadErrorCode::InvalidArgs);
         assert!(err.to_string().starts_with("InvalidFormat:"));

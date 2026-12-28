@@ -12,7 +12,8 @@ use _rust_core::render::RenderBackend;
 use _rust_core::command_dispatch::{
     validate_audit_line_faces, ContextOpts, InspectPreviewOpts, InspectRequest, InspectTarget,
     LoopsRequest, MatchSymbolRequest, MeasureFlagSpec, PdfRenderRequest, QueryFlagSpec,
-    RasterRenderRequest, RenderRequest, RenderRoute, StatsRequest, SvgRenderRequest,
+    RasterRenderRequest, RenderRequest, RenderRoute, SplitFramesFormat, StatsRequest,
+    SvgRenderRequest,
     TileRenderRequest, DEFAULT_INSPECT_MAX_TEXTS, DEFAULT_RENDER_MAX_KB, DEFAULT_RENDER_MAX_PX,
     DEFAULT_TILE_MAX_ZOOM, DEFAULT_TILE_MIN_ZOOM, DEFAULT_TILE_SIZE,
 };
@@ -193,7 +194,9 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
     r_sf_jpg.out = "./frames_out";
     assert_eq!(
         r_sf_jpg.validate_and_route().unwrap(),
-        RenderRoute::SplitFrames { export_pdf: false }
+        RenderRoute::SplitFrames {
+            format: SplitFramesFormat::Jpg
+        }
     );
 
     // 3. Sub-request validators fail closed
@@ -232,6 +235,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         font: None,
         split_frames: false,
         split_frames_pdf: false,
+        split_frames_png: false,
         shx_dir: None,
         labels_json: None,
         allow_labels_overwrite: false,

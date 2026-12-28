@@ -131,8 +131,39 @@ fn split_frames_uses_dir_and_format_pdf_and_rejects_pdf_file_as_out() {
         "expected clear hint in error: {err_text}"
     );
 
-    // 4. Unsupported --format png with --split-frames returns InvalidFormat.
-    let bad_fmt_dir = dir.path().join("sheets_png");
+    // 4. --split-frames --format png writes lossless PNGs per frame with png_path set in manifest.
+    let png_dir = dir.path().join("sheets_png");
+    let out_png = run_raw(&[
+        "render",
+        dxf_str,
+        "-o",
+        png_dir.to_str().unwrap(),
+        "--split-frames",
+        "--format",
+        "png",
+        "--json",
+    ]);
+    assert!(
+        out_png.status.success(),
+        "png split-frames failed: {}",
+        String::from_utf8_lossy(&out_png.stderr)
+    );
+    let val_png: Value = serde_json::from_slice(&out_png.stdout).expect("png json");
+    assert!(val_png["combined_pdf_path"].is_null());
+    let png_items = val_png["items"].as_array().expect("png items array");
+    assert!(!png_items.is_empty());
+    for item in png_items {
+        assert!(item["jpg_path"].is_null(), "jpg_path should be null for --format png");
+        let p = Path::new(item["png_path"].as_str().expect("png_path string"));
+        assert!(p.extension().is_some_and(|e| e == "png"), "{p:?}");
+        let bytes = std::fs::read(p).expect("read split-frame png");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG header for {p:?}");
+    }
+    assert!(png_dir.join("frames.json").is_file());
+    assert!(!png_dir.join("frames_all.pdf").exists());
+
+    // 5. Unsupported --format webp with --split-frames returns InvalidFormat.
+    let bad_fmt_dir = dir.path().join("sheets_webp");
     let out_bad_fmt = run_raw(&[
         "render",
         dxf_str,
@@ -140,7 +171,7 @@ fn split_frames_uses_dir_and_format_pdf_and_rejects_pdf_file_as_out() {
         bad_fmt_dir.to_str().unwrap(),
         "--split-frames",
         "--format",
-        "png",
+        "webp",
         "--json",
     ]);
     assert!(!out_bad_fmt.status.success());
@@ -179,6 +210,7 @@ fn split_frames_rejects_directory_at_expected_file_before_writing_artifacts() {
 
     for (out_name, target_name, format) in [
         ("blocked_jpg", "frames.json", "jpg"),
+        ("blocked_png", "frames.json", "png"),
         ("blocked_pdf_manifest", "frames.json", "pdf"),
         ("blocked_pdf_combined", "frames_all.pdf", "pdf"),
     ] {

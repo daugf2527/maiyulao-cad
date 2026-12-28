@@ -127,6 +127,8 @@ pub struct SplitFrameExportItem {
     pub text_count: usize,
     pub table_count: usize,
     pub jpg_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub png_path: Option<String>,
     pub pdf_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cad_path: Option<String>,
@@ -2804,6 +2806,206 @@ pub fn split_frames_export_with_shx_rs(
     )
 }
 
+/// Options for splitting detected drawing frames into per-frame JPG/PNG/PDF files.
+pub struct SplitFramesExportOpts<'a> {
+    pub path_str: &'a str,
+    pub out_dir: &'a str,
+    pub layout_arg: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub max_px: u32,
+    pub max_kb: usize,
+    pub export_pdf: bool,
+    pub raster_ext: &'a str,
+    pub ctb_path: Option<&'a str>,
+    pub font_path: Option<&'a str>,
+    pub grid: bool,
+    pub shx_dir: Option<&'a str>,
+    pub require_default_combined_pdf: bool,
+}
+
+/// Export each detected drawing frame to JPG or PNG (plus optional per-frame/combined PDF).
+pub fn split_frames_export_with_opts(
+    opts: &SplitFramesExportOpts<'_>,
+) -> Result<SplitFramesOutcome, crate::CadError> {
+    let detected = detect_frames_rs(opts.path_str, opts.layout_arg, opts.auto_rotate)?;
+    let fallback_frames: Vec<FrameInfo>;
+    let export_frames: &[FrameInfo] = if detected.frames.is_empty() {
+        let inspect = inspect_impl(opts.path_str, opts.layout_arg, opts.auto_rotate)?;
+        fallback_frames = build_smart_bbox_fallback_frame(&inspect)
+            .map(|(f, _)| f)
+            .into_iter()
+            .collect();
+        &fallback_frames
+    } else {
+        &detected.frames
+    };
+    let out_root = Path::new(opts.out_dir);
+    fs::create_dir_all(out_root)
+        .map_err(|e| crate::CadError::from(format!("Failed creating output dir {}: {e}", opts.out_dir)))?;
+
+    let frames_json = out_root.join("frames.json");
+    let all_pdf = out_root.join("frames_all.pdf");
+    let combined_pdf_expected =
+        opts.require_default_combined_pdf && opts.export_pdf && !export_frames.is_empty();
+    for target in std::iter::once(&frames_json).chain(combined_pdf_expected.then_some(&all_pdf)) {
+        if target.is_dir() {
+            return Err(crate::CadError::invalid_args(format!(
+                "split-frame output '{}' must be a file, but is a directory",
+                target.display()
+            )));
+        }
+    }
+
+    let is_png = opts.raster_ext.eq_ignore_ascii_case("png");
+    let raster_ext = if is_png { "png" } else { "jpg" };
+    let raster_results = render_split_frame_jpgs_shared(
+        &SplitFrameJpgBatchOpts {
+            path_str: opts.path_str,
+            out_root,
+            layout_arg: opts.layout_arg,
+            auto_rotate: opts.auto_rotate,
+            theme: opts.theme,
+            max_px: opts.max_px,
+            max_kb: opts.max_kb,
+            raster_ext,
+            font_path: opts.font_path,
+            ctb_path: opts.ctb_path,
+            grid: opts.grid,
+            shx_dir: opts.shx_dir,
+        },
+        export_frames,
+    );
+
+    let (items, pdf_frame_args) = assemble_split_frame_items(opts, out_root, export_frames, raster_results, is_png);
+    finalize_split_frames_manifest(opts, detected, out_root, items, &pdf_frame_args)
+}
+
+fn assemble_split_frame_items(
+    opts: &SplitFramesExportOpts<'_>,
+    out_root: &Path,
+    export_frames: &[FrameInfo],
+    raster_results: Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)>,
+    is_png: bool,
+) -> (Vec<SplitFrameExportItem>, Vec<(String, (f64, f64, f64, f64))>) {
+    let mut items = Vec::with_capacity(export_frames.len());
+    let mut pdf_frame_args = Vec::with_capacity(export_frames.len());
+    for (frame, (padded, stem, raster_res)) in export_frames.iter().zip(raster_results) {
+        let mut errs: Vec<String> = Vec::new();
+        let (jpg_path, png_path) = match raster_res {
+            Ok(p) if is_png => (None, Some(p)),
+            Ok(p) => (Some(p), None),
+            Err(e) => {
+                errs.push(format!("{}: {e}", if is_png { "png" } else { "jpg" }));
+                (None, None)
+            }
+        };
+        let pdf_path = if opts.export_pdf {
+            let pdf_target_str = out_root.join(format!("{stem}.pdf")).to_string_lossy().into_owned();
+            match export_pdf_impl(
+                opts.path_str,
+                &pdf_target_str,
+                opts.layout_arg,
+                opts.auto_rotate,
+                opts.theme,
+                Some(padded),
+                opts.font_path,
+                opts.ctb_path,
+                opts.grid,
+            ) {
+                Ok(_) => Some(pdf_target_str),
+                Err(e) => {
+                    errs.push(format!("pdf: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let label = frame
+            .drawing_title
+            .clone()
+            .or_else(|| frame.drawing_no.clone())
+            .unwrap_or_else(|| format!("Frame_{}", frame.index));
+        pdf_frame_args.push((label, padded));
+        items.push(SplitFrameExportItem {
+            index: frame.index,
+            bbox: frame.bbox,
+            padded_bbox: round_bbox_array(padded),
+            drawing_no: frame.drawing_no.clone(),
+            drawing_title: frame.drawing_title.clone(),
+            text_count: frame.text_count,
+            table_count: frame.table_count,
+            jpg_path,
+            png_path,
+            pdf_path,
+            cad_path: None,
+            error: (!errs.is_empty()).then(|| errs.join("; ")),
+            frame: frame.clone(),
+        });
+    }
+    (items, pdf_frame_args)
+}
+
+fn finalize_split_frames_manifest(
+    opts: &SplitFramesExportOpts<'_>,
+    detected: FramesOutput,
+    out_root: &Path,
+    items: Vec<SplitFrameExportItem>,
+    pdf_frame_args: &[(String, (f64, f64, f64, f64))],
+) -> Result<SplitFramesOutcome, crate::CadError> {
+    let all_pdf = out_root.join("frames_all.pdf");
+    let frames_json = out_root.join("frames.json");
+    let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
+    let mut pdf_degraded_reasons: Vec<String> = Vec::new();
+    let combined_pdf_path = if opts.export_pdf && !pdf_frame_args.is_empty() {
+        let all_pdf_str = all_pdf.to_string_lossy().into_owned();
+        match export_pdf_frames(
+            opts.path_str,
+            &all_pdf_str,
+            opts.layout_arg,
+            opts.auto_rotate,
+            opts.theme,
+            pdf_frame_args,
+            opts.font_path,
+            opts.ctb_path,
+        ) {
+            Ok(outcome) => {
+                pdf_missing_glyphs = outcome.missing_glyphs.clone();
+                pdf_degraded_reasons = outcome.degraded_reasons.clone();
+                Some(all_pdf_str)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let frames_json_str = frames_json.to_string_lossy().into_owned();
+    let outcome = SplitFramesOutcome {
+        ok: true,
+        file: opts.path_str.to_string(),
+        out_dir: opts.out_dir.to_string(),
+        active_layout: detected.active_layout,
+        ucs_deg: detected.ucs_deg,
+        frame_count: items.len(),
+        total_frames_detected: detected.total_frames_detected,
+        frames_truncated: detected.frames_truncated,
+        frames_json_path: frames_json_str,
+        combined_pdf_path,
+        pdf_missing_glyphs,
+        pdf_degraded_reasons,
+        items,
+    };
+
+    let json_text = serde_json::to_string_pretty(&outcome)
+        .map_err(|e| crate::CadError::from(format!("Failed serializing frames.json: {e}")))?;
+    fs::write(&frames_json, json_text)
+        .map_err(|e| crate::CadError::from(format!("Failed writing frames.json: {e}")))?;
+
+    Ok(outcome)
+}
+
 struct SplitFrameJpgBatchOpts<'a> {
     path_str: &'a str,
     out_root: &'a Path,
@@ -2812,6 +3014,7 @@ struct SplitFrameJpgBatchOpts<'a> {
     theme: &'a str,
     max_px: u32,
     max_kb: usize,
+    raster_ext: &'a str,
     font_path: Option<&'a str>,
     ctb_path: Option<&'a str>,
     grid: bool,
@@ -2838,14 +3041,14 @@ fn frame_padded_and_stem(frame: &FrameInfo) -> ((f64, f64, f64, f64), String) {
 fn render_split_frame_jpgs_shared(
     opts: &SplitFrameJpgBatchOpts<'_>,
     export_frames: &[FrameInfo],
-) -> Vec<((f64, f64, f64, f64), String, Result<String, String>)> {
+) -> Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)> {
     let planned: Vec<((f64, f64, f64, f64), String, String)> = export_frames
         .iter()
         .map(|frame| {
             let (padded, stem) = frame_padded_and_stem(frame);
             let target = opts
                 .out_root
-                .join(format!("{stem}.jpg"))
+                .join(format!("{stem}.{}", opts.raster_ext))
                 .to_string_lossy()
                 .into_owned();
             (padded, stem, target)
@@ -2859,7 +3062,7 @@ fn render_split_frame_jpgs_shared(
         Err(e) => {
             return planned
                 .into_iter()
-                .map(|(padded, stem, _)| (padded, stem, Err(e.clone())))
+                .map(|(padded, stem, _)| (padded, stem, Err(crate::CadError::from(e.clone()))))
                 .collect();
         }
     };
@@ -2882,7 +3085,7 @@ fn render_split_frame_jpgs_shared(
         Err(e) => {
             return planned
                 .into_iter()
-                .map(|(padded, stem, _)| (padded, stem, Err(e.clone())))
+                .map(|(padded, stem, _)| (padded, stem, Err(crate::CadError::from(e.clone()))))
                 .collect();
         }
     };
@@ -2895,7 +3098,8 @@ fn render_split_frame_jpgs_shared(
     let run_one = |(padded, stem, target): &((f64, f64, f64, f64), String, String)| {
         let res = request
             .run(|| batch.render_frame_jpg(target, *padded))
-            .map(|()| target.clone());
+            .map(|()| target.clone())
+            .map_err(crate::CadError::from);
         (*padded, stem.clone(), res)
     };
     let out = if let Some(pool) = pool.as_ref() {
@@ -2925,164 +3129,23 @@ fn split_frames_export_impl(
     shx_dir: Option<&str>,
     require_default_combined_pdf: bool,
 ) -> Result<SplitFramesOutcome, String> {
-    let detected = detect_frames_rs(path_str, layout_arg, auto_rotate)?;
-    let fallback_frames: Vec<FrameInfo>;
-    let export_frames: &[FrameInfo] = if detected.frames.is_empty() {
-        let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
-        fallback_frames = build_smart_bbox_fallback_frame(&inspect)
-            .map(|(f, _)| f)
-            .into_iter()
-            .collect();
-        &fallback_frames
-    } else {
-        &detected.frames
-    };
-    let out_root = Path::new(out_dir);
-    fs::create_dir_all(out_root)
-        .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
-
-    // A directory at either mandatory file destination makes the requested
-    // output impossible. Reject it before rendering any per-frame artifacts.
-    let frames_json = out_root.join("frames.json");
-    let all_pdf = out_root.join("frames_all.pdf");
-    let combined_pdf_expected = require_default_combined_pdf && export_pdf && !export_frames.is_empty();
-    for target in std::iter::once(&frames_json).chain(combined_pdf_expected.then_some(&all_pdf)) {
-        if target.is_dir() {
-            return Err(format!(
-                "InvalidArgs: split-frame output '{}' must be a file, but is a directory",
-                target.display()
-            ));
-        }
-    }
-
-    let mut items: Vec<SplitFrameExportItem> = Vec::with_capacity(export_frames.len());
-    let mut pdf_frame_args: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
-    let jpg_results = render_split_frame_jpgs_shared(
-        &SplitFrameJpgBatchOpts {
-            path_str,
-            out_root,
-            layout_arg,
-            auto_rotate,
-            theme,
-            max_px,
-            max_kb,
-            font_path,
-            ctb_path,
-            grid,
-            shx_dir,
-        },
-        export_frames,
-    );
-
-    for (frame, (padded, stem, jpg_res)) in export_frames.iter().zip(jpg_results) {
-        let mut errs: Vec<String> = Vec::new();
-        let jpg_path = match jpg_res {
-            Ok(p) => Some(p),
-            Err(e) => {
-                errs.push(format!("jpg: {e}"));
-                None
-            }
-        };
-
-        let pdf_path = if export_pdf {
-            let pdf_target = out_root.join(format!("{stem}.pdf"));
-            let pdf_target_str = pdf_target.to_string_lossy().into_owned();
-            match export_pdf_impl(
-                path_str,
-                &pdf_target_str,
-                layout_arg,
-                auto_rotate,
-                theme,
-                Some(padded),
-                font_path,
-                ctb_path,
-                grid,
-            ) {
-                Ok(_) => Some(pdf_target_str),
-                Err(e) => {
-                    errs.push(format!("pdf: {e}"));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let label = frame
-            .drawing_title
-            .clone()
-            .or_else(|| frame.drawing_no.clone())
-            .unwrap_or_else(|| format!("Frame_{}", frame.index));
-        pdf_frame_args.push((label, padded));
-
-        items.push(SplitFrameExportItem {
-            index: frame.index,
-            bbox: frame.bbox,
-            padded_bbox: round_bbox_array(padded),
-            drawing_no: frame.drawing_no.clone(),
-            drawing_title: frame.drawing_title.clone(),
-            text_count: frame.text_count,
-            table_count: frame.table_count,
-            jpg_path,
-            pdf_path,
-            cad_path: None,
-            error: if errs.is_empty() {
-                None
-            } else {
-                Some(errs.join("; "))
-            },
-            frame: frame.clone(),
-        });
-    }
-
-    let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
-    let mut pdf_degraded_reasons: Vec<String> = Vec::new();
-    let combined_pdf_path = if export_pdf && !pdf_frame_args.is_empty() {
-        let all_pdf_str = all_pdf.to_string_lossy().into_owned();
-        match export_pdf_frames(
-            path_str,
-            &all_pdf_str,
-            layout_arg,
-            auto_rotate,
-            theme,
-            &pdf_frame_args,
-            font_path,
-            ctb_path,
-        ) {
-            Ok(outcome) => {
-                pdf_missing_glyphs = outcome.missing_glyphs.clone();
-                pdf_degraded_reasons = outcome.degraded_reasons.clone();
-                Some(all_pdf_str)
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-
-    let frames_json_str = frames_json.to_string_lossy().into_owned();
-    let outcome = SplitFramesOutcome {
-        ok: true,
-        file: path_str.to_string(),
-        out_dir: out_dir.to_string(),
-        active_layout: detected.active_layout,
-        ucs_deg: detected.ucs_deg,
-        frame_count: items.len(),
-        total_frames_detected: detected.total_frames_detected,
-        frames_truncated: detected.frames_truncated,
-        frames_json_path: frames_json_str.clone(),
-        combined_pdf_path,
-        pdf_missing_glyphs,
-        pdf_degraded_reasons,
-        items,
-    };
-
-    let json_text = serde_json::to_string_pretty(&outcome)
-        .map_err(|e| format!("Failed serializing frames.json: {e}"))?;
-    fs::write(&frames_json, json_text)
-        .map_err(|e| format!("Failed writing frames.json: {e}"))?;
-
-    Ok(outcome)
+    split_frames_export_with_opts(&SplitFramesExportOpts {
+        path_str,
+        out_dir,
+        layout_arg,
+        auto_rotate,
+        theme,
+        max_px,
+        max_kb,
+        export_pdf,
+        raster_ext: "jpg",
+        ctb_path,
+        font_path,
+        grid,
+        shx_dir,
+        require_default_combined_pdf,
+    })
+    .map_err(String::from)
 }
 
 /// Unified sheet-frame detection + optional JPEG/PDF export backed by `detect_frames_rs`.
@@ -3445,6 +3508,7 @@ pub fn export_frames_unified_with_cad_rs(
                 text_count: frame.text_count,
                 table_count: frame.table_count,
                 jpg_path: None,
+                png_path: None,
                 pdf_path: None,
                 cad_path,
                 error: err_opt,
