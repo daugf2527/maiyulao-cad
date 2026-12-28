@@ -105,6 +105,7 @@ const NATIVE_METHODS: &[&str] = &[
     "importPdf",
     "drawingCreate",
     "drawingUsage",
+    "checkSavePath",
     "commitEdit",
     "historyOp",
     "note",
@@ -388,6 +389,23 @@ impl CadCompilerHost {
         resolve_relative(self.workspace.as_deref(), raw)
     }
 
+    /// Trace a drawing save like `compileDrawing`, with its output path as the argument.
+    fn record_save_step(
+        &mut self,
+        args: &[Value],
+        json_out: Option<&Value>,
+        err_str: Option<&str>,
+    ) {
+        let synthetic_args = vec![json!({}), args.first().cloned().unwrap_or(Value::Null)];
+        self.checkpoints.record_step(build_module_trace(
+            "compileDrawing",
+            &synthetic_args,
+            json_out,
+            None,
+            err_str,
+        ));
+    }
+
     fn resolve_str(&self, raw: &str) -> Result<String, String> {
         self.resolve_path(raw)
             .map(|p| p.to_string_lossy().into_owned())
@@ -577,6 +595,15 @@ impl CadCompilerHost {
             "drawingCreate" => self.handle_drawing_create(args),
             "drawingUsage" => {
                 Ok(HostReturn::Json(drawing_session::Usage::of(self.sessions.values()).to_json()))
+            }
+            // The same check as `beginSave` on a session, for a drawing that has no session yet.
+            "checkSavePath" => {
+                let raw = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or("InvalidArgs: save(out, opts?) requires output path")?;
+                crate::drawing::new_target(&self.resolve_str(raw)?)?;
+                Ok(HostReturn::Json(json!({ "ok": true })))
             }
             "historyOp" => self
                 .handle_history_op(args)
@@ -907,6 +934,13 @@ impl CadVmHost for CadCompilerHost {
             return Err(format!("ReferenceError: unsupported native module '{module}'"));
         }
         let res = self.dispatch_module_call(method, &args);
+        if method == "checkSavePath" {
+            // A good path is no step of its own. A wrong one is traced like the save it stopped.
+            if let Err(e) = &res {
+                self.record_save_step(&args, None, Some(e.as_str()));
+            }
+            return res;
+        }
         let (json_out, open_summary, err_str) = match &res {
             Ok(HostReturn::Json(v)) => (Some(v), None, None),
             Ok(HostReturn::Handle { handle_id, .. }) => (
@@ -946,19 +980,11 @@ impl CadVmHost for CadCompilerHost {
                 ))
             };
             if method == "save" || (method == "beginSave" && res.is_err()) {
-                let (json_out, err_str) = match &res {
-                    Ok(HostReturn::Json(v)) => (Some(v), None),
-                    Ok(HostReturn::Handle { .. }) => (None, None),
-                    Err(e) => (None, Some(e.as_str())),
+                let json_out = match &res {
+                    Ok(HostReturn::Json(v)) => Some(v),
+                    _ => None,
                 };
-                let synthetic_args = vec![json!({}), args.first().cloned().unwrap_or(Value::Null)];
-                self.checkpoints.record_step(build_module_trace(
-                    "compileDrawing",
-                    &synthetic_args,
-                    json_out,
-                    None,
-                    err_str,
-                ));
+                self.record_save_step(&args, json_out, res.as_ref().err().map(String::as_str));
             }
             return res;
         }

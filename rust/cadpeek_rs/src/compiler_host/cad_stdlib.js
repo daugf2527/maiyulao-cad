@@ -1837,6 +1837,9 @@ class Drawing {
     if (this._collector) {
       return __native.compileDrawing(this.toSpec(), outPath, opts || {});
     }
+    // Without a session, check the path before one is opened. Opening a session can release saved
+    // drawings to make room, and a wrong or occupied path must not cost them.
+    if (!this._session) __native.checkSavePath(outPath);
     const sess = this._ensureSession();
     // Check the path before anything moves. A draft then needs no session, and toSpec() still works.
     let accepted = false;

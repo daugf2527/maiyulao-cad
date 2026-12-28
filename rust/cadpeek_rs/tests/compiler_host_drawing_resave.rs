@@ -497,6 +497,43 @@ fn the_ninth_drawing_releases_the_oldest_saved_one() {
     assert!(!ws.path().join("late.dxf").exists());
 }
 
+/// A wrong or occupied path is refused before a session is opened, so it releases no saved drawing.
+/// The same drawing saved under a free path afterwards does release the oldest one (control).
+#[test]
+fn a_refused_path_releases_no_saved_drawing() {
+    let ws = workspace();
+    let got = run(
+        ws.path(),
+        r#"const all = [];
+        for (let i = 0; i < 8; i++) {
+          all.push(new cad.Drawing({ units: "mm" }));
+          all[i].line(0, 0, 10, i);
+          all[i].save("d" + i + ".dxf");
+        }
+        const code = (d) => err(() => d.toSpec()).split(" ")[0];
+        const ninth = new cad.Drawing({ units: "mm" });
+        ninth.circle(0, 0, 1);
+        const refused = [
+          err(() => ninth.save("ninth.txt")), err(() => ninth.save("d3.dxf")), err(() => ninth.save()),
+        ];
+        const kept = all.map(code);
+        const draft = ninth.toSpec().entities.length;
+        ninth.save("ninth.dxf");
+        return [refused, kept, draft, all.map(code), kinds("ninth.dxf"), kinds("d3.dxf")];"#,
+    );
+    assert_has(&got[0][0], ".dwg or .dxf");
+    assert_has(&got[0][1], "already exists");
+    assert_has(&got[0][2], "requires output path");
+    assert_eq!(got[1], json!(vec!["COACH_SPEC_SAVED"; 8]));
+    assert_eq!(got[2], json!(1));
+    let mut after = vec!["COACH_SPEC_SAVED"; 8];
+    after[0] = "COACH_DRAWING_RELEASED";
+    assert_eq!(got[3], json!(after));
+    assert_eq!(got[4], json!({"CIRCLE": 1}));
+    assert_eq!(got[5], json!({"LINE": 1}), "an occupied path is never overwritten");
+    assert!(!ws.path().join("ninth.txt").exists());
+}
+
 #[test]
 fn a_drawing_changed_after_its_save_is_not_released() {
     let ws = workspace();
