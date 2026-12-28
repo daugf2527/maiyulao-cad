@@ -266,3 +266,40 @@ fn segment_relations_bbox_clip_keeps_long_line_out_of_short_caps() {
     assert!((num(band, "short_cap_isolated_len") - 60.0).abs() < 1e-6, "{band}");
     assert!((num(band, "unique_len") - 2000.0).abs() < 1e-6, "{band}");
 }
+
+#[test]
+fn segment_relations_against_match_ignores_partner_distance_outside_overlap() {
+    // #875: the cross-layer distance must be measured inside the actual overlap, not averaged
+    // over the whole reference line (which may extend far past the measured segment).
+    let ws = hermetic_tempdir();
+    let got = eval(
+        ws.path(),
+        r#"
+        function probe(file, line) {
+          const d = new cad.Drawing();
+          d.line(0, 0, 1000, 0, { layer: "MAIN" });
+          d.line(...line, { layer: "REF" });
+          d.save(file);
+          d.close();
+          return cad.open(file).segmentRelations({
+            layer: "MAIN", against_layer: "REF", against_max_gap: 20,
+          }).against_matched_len;
+        }
+        return [
+          probe("a.dxf", [0, 1, 1000, 11]),
+          probe("b.dxf", [0, 1, 10000, 101]),
+          probe("c.dxf", [0, 35, 2000, 5]),
+          probe("d.dxf", [0, 5, 1000, 5]),
+          probe("e.dxf", [10000, 101, 0, 1]),
+          probe("f.dxf", [0, 25, 1000, 25]),
+        ];
+        "#,
+    );
+    let want = [1000.0, 1000.0, 0.0, 1000.0, 1000.0, 0.0];
+    let arr = got.as_array().unwrap_or_else(|| panic!("{got}"));
+    assert_eq!(arr.len(), want.len(), "{got}");
+    for (i, (g, w)) in arr.iter().zip(want).enumerate() {
+        let g = g.as_f64().unwrap_or_else(|| panic!("probe {i}: {got}"));
+        assert!((g - w).abs() < 1e-6, "probe {i}: got {g}, want {w} ({got})");
+    }
+}

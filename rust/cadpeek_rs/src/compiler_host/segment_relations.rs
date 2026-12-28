@@ -13,6 +13,10 @@
 //! - Opposite-face parallel pairing across an explicit distance band (`[min_gap, max_gap]`),
 //! - Cross-layer proximity matching (`against_layers`, within `against_max_gap`).
 //!
+//! Pairing and cross-layer matching measure the perpendicular distance pointwise inside the
+//! projected overlap of two near-parallel segments and credit only the length where that
+//! distance stays inside the band, never an endpoint average of the whole partner segment.
+//!
 //! Completely domain-agnostic: zero hardcoded layer names or physical thickness heuristics.
 
 use super::doc_handle::{parse_bbox_opt, parse_string_list};
@@ -516,40 +520,84 @@ fn deduplicate_collinear(main: &[SegVec], cfg: &RelationsCfg) -> Vec<SegVec> {
     unique
 }
 
+/// Signed perpendicular offset of `p` from the support line through `origin` with unit
+/// direction `(ux, uy)`, measured along the left normal `(-uy, ux)`.
+fn signed_offset(p: [f64; 2], origin: [f64; 2], ux: f64, uy: f64) -> f64 {
+    -(p[0] - origin[0]) * uy + (p[1] - origin[1]) * ux
+}
+
+/// Shortest along-axis length credited as a real overlap or band match; shorter spans are
+/// single-point contacts produced by floating-point rounding.
+const MIN_MATCH_LEN: f64 = 1e-9;
+/// Relative slope below which an offset function is treated as constant (exactly parallel).
+const FLAT_SLOPE_REL: f64 = 1e-12;
+
+/// Sub-interval of `span = [t0, t1]` on which the affine offset `s(t)` (with
+/// `offsets = [s(t0), s(t1)]`) stays inside the closed `band = [lo, hi]`. Touching the band at
+/// a single point is not a match.
+fn affine_band_interval(span: [f64; 2], offsets: [f64; 2], band: [f64; 2]) -> Option<(f64, f64)> {
+    let ([t0, t1], [s0, s1], [lo, hi]) = (span, offsets, band);
+    let ds = s1 - s0;
+    let scale = s0.abs().max(s1.abs()).max(1.0);
+    let (a, b) = if ds.abs() <= FLAT_SLOPE_REL * scale {
+        let s = 0.5 * (s0 + s1);
+        if !(lo..=hi).contains(&s) {
+            return None;
+        }
+        (t0, t1)
+    } else {
+        let dt = t1 - t0;
+        let ta = t0 + (lo - s0) / ds * dt;
+        let tb = t0 + (hi - s0) / ds * dt;
+        (t0.max(ta.min(tb)), t1.min(ta.max(tb)))
+    };
+    (b - a > MIN_MATCH_LEN).then_some((a, b))
+}
+
+/// Portions of `u` (as `[start, end]` offsets from `u`'s lower end along `u`) whose
+/// perpendicular distance to the near-parallel segment `v` lies within `[min_gap, max_gap]`.
+///
+/// The distance is evaluated pointwise inside the actual projected overlap of the two
+/// segments: `v`'s signed offset from `u`'s support line is affine in the along-axis
+/// parameter, so the matching set is the intersection of that affine function with the
+/// two-sided band `min_gap <= |s| <= max_gap` (at most two intervals, e.g. when `v` crosses
+/// `u` with a non-zero `min_gap`). Distances at `v`'s endpoints outside the overlap never
+/// influence the result.
 fn interval_overlap_with_band(
     u: &SegVec,
     v: &SegVec,
     min_gap: f64,
     max_gap: f64,
     cos_tol: f64,
-) -> Option<(f64, f64)> {
+) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
     if (u.ux * v.ux + u.uy * v.uy).abs() < cos_tol {
-        return None;
+        return out;
     }
     let (u0, _) = project_to_line(u.a, u.a, u.ux, u.uy);
     let (u1, _) = project_to_line(u.b, u.a, u.ux, u.uy);
     let (ulo, uhi) = (u0.min(u1), u0.max(u1));
-    let (v0, p0) = project_to_line(v.a, u.a, u.ux, u.uy);
-    let (v1, p1) = project_to_line(v.b, u.a, u.ux, u.uy);
-    let vlo = v0.min(v1);
-    let vhi = v0.max(v1);
-    let o0 = ulo.max(vlo);
-    let o1 = uhi.min(vhi);
-    if o1 - o0 <= 1e-9 {
-        return None;
+    let (tv0, _) = project_to_line(v.a, u.a, u.ux, u.uy);
+    let (tv1, _) = project_to_line(v.b, u.a, u.ux, u.uy);
+    let dtv = tv1 - tv0;
+    if dtv.abs() <= MIN_MATCH_LEN {
+        return out;
     }
-    let p_mid = 0.5 * (p0 + p1);
-    if p_mid < min_gap || p_mid > max_gap || p0.max(p1) > max_gap + 1e-6 && p0.min(p1) < min_gap - 1e-6 {
-        return None;
+    let o0 = ulo.max(tv0.min(tv1));
+    let o1 = uhi.min(tv0.max(tv1));
+    if o1 - o0 <= MIN_MATCH_LEN {
+        return out;
     }
-    if p0 > max_gap + (o1 - o0) * 0.05 && p1 > max_gap + (o1 - o0) * 0.05 {
-        return None;
+    let sv0 = signed_offset(v.a, u.a, u.ux, u.uy);
+    let sv1 = signed_offset(v.b, u.a, u.ux, u.uy);
+    let offset_at = |t: f64| sv0 + (sv1 - sv0) * ((t - tv0) / dtv);
+    let (s_lo, s_hi) = (offset_at(o0), offset_at(o1));
+    for band in [[min_gap, max_gap], [-max_gap, -min_gap]] {
+        if let Some((a, b)) = affine_band_interval([o0, o1], [s_lo, s_hi], band) {
+            out.push((a - ulo, b - ulo));
+        }
     }
-    if p_mid >= min_gap && p_mid <= max_gap {
-        Some((o0 - ulo, o1 - ulo))
-    } else {
-        None
-    }
+    out
 }
 
 fn evaluate_relations(
@@ -578,11 +626,13 @@ fn evaluate_relations(
                 if j == i || (cfg.same_layer_only && unique[j].layer_low != u.layer_low) {
                     continue;
                 }
-                if let Some(iv) =
-                    interval_overlap_with_band(u, &unique[j], min_gap, max_gap, cfg.cos_tol)
-                {
-                    ivs.push(iv);
-                }
+                ivs.extend(interval_overlap_with_band(
+                    u,
+                    &unique[j],
+                    min_gap,
+                    max_gap,
+                    cfg.cos_tol,
+                ));
             }
             acc.paired_face_len += sum_intervals(ivs).min(u.len);
         }
@@ -601,11 +651,13 @@ fn evaluate_relations(
             let mut ivs = Vec::new();
             for entry in against_tree.locate_in_envelope_intersecting(env) {
                 let a_seg = &against[entry.data];
-                if let Some(iv) =
-                    interval_overlap_with_band(u, a_seg, 0.0, cfg.against_max_gap, cfg.cos_tol)
-                {
-                    ivs.push(iv);
-                }
+                ivs.extend(interval_overlap_with_band(
+                    u,
+                    a_seg,
+                    0.0,
+                    cfg.against_max_gap,
+                    cfg.cos_tol,
+                ));
             }
             acc.against_matched_len += sum_intervals(ivs).min(u.len);
         }
@@ -1053,6 +1105,25 @@ mod tests {
         approx(&res, "against_unmatched_len", 0.0);
     }
 
+    #[test]
+    fn clipped_duplicate_matches_only_the_in_band_part() {
+        let mut target = [
+            mock_flat(1, "T", [0.0, 0.0], [1000.0, 0.0]),
+            mock_flat(2, "T", [1000.0, 0.0], [0.0, 0.0]),
+        ];
+        let against = [mock_flat(3, "R", [0.0, 0.0], [1000.0, 10.0])];
+        let mut cfg = cfg_with(Some([0.0, -1.0, 80.0, 1.0]), 100.0);
+        cfg.against_max_gap = 0.4;
+        for _ in 0..2 {
+            let res = relations(&target, &against, &cfg);
+            approx(&res, "short_cap_len", 0.0);
+            approx(&res, "main_len", 160.0);
+            approx(&res, "unique_len", 80.0);
+            approx(&res, "against_matched_len", 40.0);
+            target.reverse();
+        }
+    }
+
     /// Default-parameter run over a bare line set, mirroring `doc.segmentRelations({})`.
     fn run_default(lines: &[[f64; 4]]) -> Value {
         let flat: Vec<FlatSegment> = lines
@@ -1080,7 +1151,7 @@ mod tests {
             same_layer_only: false,
         };
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(&flat, cfg.bbox, cfg.max_cap_len, Some(&mut by_layer));
+        let main = collect_seg_vecs(&flat, &cfg, Some(&mut by_layer));
         summarize_relations_output(&main, &[], &cfg, by_layer)
     }
 
@@ -1271,5 +1342,92 @@ mod tests {
         assert!(unique <= main, "{fwd}");
         assert!((main - unique - dup).abs() < 1e-9, "{fwd}");
         assert!(unique > 0.0, "{fwd}");
+    }
+
+    fn seg(a: [f64; 2], b: [f64; 2]) -> SegVec {
+        make_seg_vec(&mock_flat(0, "L", a, b), None).expect("non-degenerate test segment")
+    }
+
+    /// Length of `u` matched by `v` within `gap`, with the default 2 degree angle tolerance.
+    fn band_len(u: &SegVec, v: &SegVec, gap: [f64; 2]) -> f64 {
+        let cos_tol = 2.0_f64.to_radians().cos();
+        sum_intervals(interval_overlap_with_band(u, v, gap[0], gap[1], cos_tol))
+    }
+
+    /// `against_matched_len` of MAIN (0,0)-(1000,0) against one REF line within `max_gap`.
+    fn against_matched(reference: [f64; 4], max_gap: f64) -> f64 {
+        let target_flat = vec![mock_flat(1, "MAIN", [0.0, 0.0], [1000.0, 0.0])];
+        let against_flat = vec![mock_flat(
+            2,
+            "REF",
+            [reference[0], reference[1]],
+            [reference[2], reference[3]],
+        )];
+        let cfg = RelationsCfg {
+            target_layers: HashSet::from(["main".to_owned()]),
+            against_layers: HashSet::from(["ref".to_owned()]),
+            bbox: None,
+            parallel_gap: None,
+            max_cap_len: 0.0,
+            collinear_tol: 1e-3,
+            cos_tol: 2.0_f64.to_radians().cos(),
+            against_max_gap: max_gap,
+            same_layer_only: false,
+        };
+        let mut by_layer = BTreeMap::new();
+        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
+        let against = collect_seg_vecs(&against_flat, &cfg, None);
+        let res = summarize_relations_output(&main, &against, &cfg, by_layer);
+        res["against_matched_len"].as_f64().expect("against_matched_len")
+    }
+
+    fn assert_close(got: f64, want: f64, label: &str) {
+        assert!((got - want).abs() < 1e-6, "{label}: got {got}, want {want}");
+    }
+
+    #[test]
+    fn against_match_uses_distance_inside_overlap_not_whole_partner_average() {
+        // #875: partner extended far beyond the overlap stays within 1..11 over x in [0, 1000].
+        assert_close(against_matched([0.0, 1.0, 1000.0, 11.0], 20.0), 1000.0, "same span");
+        assert_close(against_matched([0.0, 1.0, 10000.0, 101.0], 20.0), 1000.0, "extended");
+        // Distance falls from 35 to exactly 20 over the overlap: only an endpoint touches the band.
+        assert_close(against_matched([0.0, 35.0, 2000.0, 5.0], 20.0), 0.0, "endpoint touch");
+        assert_close(against_matched([0.0, 5.0, 1000.0, 5.0], 20.0), 1000.0, "parallel");
+        // Reversed drawing direction of the reference must not change the result.
+        assert_close(against_matched([10000.0, 101.0, 0.0, 1.0], 20.0), 1000.0, "reversed");
+        assert_close(against_matched([2000.0, 5.0, 0.0, 35.0], 20.0), 0.0, "reversed touch");
+        // Partner extending past both ends of MAIN only credits MAIN's own length.
+        assert_close(against_matched([-5000.0, 3.0, 6000.0, 3.0], 20.0), 1000.0, "covering");
+    }
+
+    #[test]
+    fn band_match_counts_partial_reverse_zero_crossing_and_min_gap() {
+        let u = seg([0.0, 0.0], [1000.0, 0.0]);
+        let u_rev = seg([1000.0, 0.0], [0.0, 0.0]);
+        // Partial: offset rises 0 -> 30, within 20 for x in [0, 666.67].
+        let rising = seg([0.0, 0.0], [1000.0, 30.0]);
+        let rising_rev = seg([1000.0, 30.0], [0.0, 0.0]);
+        assert_close(band_len(&u, &rising, [0.0, 20.0]), 2000.0 / 3.0, "partial");
+        assert_close(band_len(&u_rev, &rising_rev, [0.0, 20.0]), 2000.0 / 3.0, "partial rev");
+        // Crossing zero distance: offset -15 -> 15.
+        let cross = seg([0.0, -15.0], [1000.0, 15.0]);
+        let cross_rev = seg([1000.0, 15.0], [0.0, -15.0]);
+        assert_close(band_len(&u, &cross, [0.0, 10.0]), 2000.0 / 3.0, "cross zero");
+        // Non-zero min gap splits the crossing into [166.67, 333.33] and [666.67, 833.33].
+        assert_close(band_len(&u, &cross, [5.0, 10.0]), 1000.0 / 3.0, "cross min gap");
+        assert_close(band_len(&u_rev, &cross_rev, [5.0, 10.0]), 1000.0 / 3.0, "cross min rev");
+        let cross_ivs = interval_overlap_with_band(&u, &cross, 5.0, 10.0, 0.99);
+        assert_eq!(cross_ivs.len(), 2, "{cross_ivs:?}");
+        // Non-zero min gap on exact parallels, on both sides of `u`.
+        let parallel = |y: f64| seg([0.0, y], [1000.0, y]);
+        assert_close(band_len(&u, &parallel(5.0), [10.0, 20.0]), 0.0, "too close");
+        assert_close(band_len(&u, &parallel(15.0), [10.0, 20.0]), 1000.0, "above");
+        assert_close(band_len(&u, &parallel(-15.0), [10.0, 20.0]), 1000.0, "below");
+        // Controls: too far, no along-axis overlap, and beyond the angle tolerance.
+        assert_close(band_len(&u, &parallel(25.0), [0.0, 20.0]), 0.0, "too far");
+        let disjoint = seg([2000.0, 5.0], [3000.0, 5.0]);
+        let angled = seg([0.0, 0.0], [1000.0, 60.0]);
+        assert_close(band_len(&u, &disjoint, [0.0, 20.0]), 0.0, "disjoint");
+        assert_close(band_len(&u, &angled, [0.0, 20.0]), 0.0, "angled");
     }
 }
