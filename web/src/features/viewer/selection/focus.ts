@@ -13,6 +13,8 @@ export type Focus =
   | { kind: 'room'; room: Room }
   | { kind: 'issue'; issue: DimIssue }
   | { kind: 'change'; change: Change }
+  /** A part of the drawing, without any object of its own. */
+  | { kind: 'area'; box: Box }
   | { kind: 'entities'; entities: Entity[]; units?: Units }
 
 type Shown = {
@@ -39,7 +41,9 @@ function changeMarks(diff: Diff, side: Side, active: string | null): Mark[] {
 
 /** Everything to point out on the drawing for the open tab and the current focus. */
 export function marksFor({ focus, tab, side, diff, issues, instances, issueSize }: Shown): Mark[] {
-  if (tab === 'compare' && diff) return changeMarks(diff, side, focus?.kind === 'change' ? changeKey(focus.change) : null)
+  const area: Mark[] = focus?.kind === 'area' ? [{ key: 'area', box: focus.box, tone: 'accent', dashed: true }] : []
+  if (tab === 'compare' && diff) return [...changeMarks(diff, side, focus?.kind === 'change' ? changeKey(focus.change) : null), ...area]
+  if (area.length > 0) return area
   if (focus?.kind === 'block') {
     return (instances?.instances ?? []).flatMap((item, i) =>
       item.bbox && (item.canonical_block === focus.name || item.block_name === focus.name)

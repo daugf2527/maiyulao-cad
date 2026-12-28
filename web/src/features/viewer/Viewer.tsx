@@ -31,6 +31,12 @@ export type ViewerHandle = {
   /** Zooms to a multiple of the size that fits the whole drawing. */
   zoomTo: (scale: number) => void
   focus: (box: Box) => void
+  /** The same as `focus`, but it is the AI that goes there. */
+  follow: (box: Box) => void
+  /** How often the person moved the view. */
+  moves: () => number
+  /** The person drags something now, or a selection box waits for its second click. */
+  isBusy: () => boolean
   zoomInto: (box: Box) => void
   /** Goes back to the view before this one. */
   previous: () => void
@@ -92,7 +98,7 @@ const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddActio
 export function Viewer(props: Props) {
   const { t } = useI18n()
   const { ref, drawing, svg, rawSvg = null, drawBin = null, theme, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick, onRenderError } = props
-  const { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, zoomInto, previous } = useViewport(drawing, units)
+  const { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, follow, zoomInto, previous, moves } = useViewport(drawing, units)
   const hostRef = usePaint({ svg, rawSvg, drawBin, theme, showWeights: points.aids.has('lineWeights'), elements: drawing.elements, view, way, screen, hidden, onWorkerError: onRenderError })
   const crossRef = useRef<SVGSVGElement>(null)
   const readoutRef = useRef<HTMLParagraphElement>(null)
@@ -158,6 +164,9 @@ export function Viewer(props: Props) {
     zoomBy,
     zoomTo,
     focus,
+    follow,
+    moves,
+    isBusy: () => dragging || areaRef.current !== null,
     zoomInto,
     previous,
     typePoint: (text) => pointRef.current?.type(text) ?? false,
