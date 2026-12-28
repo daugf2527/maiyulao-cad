@@ -5,7 +5,7 @@ use crate::drawing::{batch::hex, layout_space};
 use serde_json::Value;
 use std::collections::HashMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::drawing) struct Targets {
     last_use: HashMap<u64, usize>,
 }

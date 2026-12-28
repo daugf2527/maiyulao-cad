@@ -5,7 +5,7 @@ use crate::{drawing::batch::Batch, writeback, CadError};
 use acadrust::{CadDocument, EntityType, Handle};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::drawing) struct Created {
     paths: BTreeMap<Handle, Vec<Handle>>,
     pub(in crate::drawing) references: BTreeSet<Handle>,

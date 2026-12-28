@@ -1,13 +1,61 @@
 //! Host handle wrapping `crate::drawing::session::NativeDrawingBuilder` for chunked JS draws.
 
 use super::label_layout;
-use crate::drawing::session::NativeDrawingBuilder;
+use crate::drawing::session::{NativeDrawingBuilder, HARD_MAX_DRAWING_ENTITIES};
 use serde_json::{json, Value};
 
+/// Limit for sessions on which `save()` was never called.
 pub(super) const MAX_OPEN_SESSIONS: usize = 8;
+/// Limit for the objects of all other sessions together.
+pub(super) const MAX_KEPT_OBJECTS: usize = HARD_MAX_DRAWING_ENTITIES;
 
 pub(super) struct DrawingSessionHandle {
     builder: Option<NativeDrawingBuilder>,
+    /// The script called `save()`, with or without success.
+    save_called: bool,
+}
+
+/// What the open sessions of one script hold.
+pub(super) struct Usage {
+    open: usize,
+    never_saved: usize,
+    kept_objects: usize,
+}
+
+impl Usage {
+    pub(super) fn of<'a>(sessions: impl Iterator<Item = &'a DrawingSessionHandle>) -> Self {
+        let mut usage = Self { open: 0, never_saved: 0, kept_objects: 0 };
+        for session in sessions {
+            usage.open += 1;
+            if session.save_called {
+                usage.kept_objects += session.builder.as_ref().map_or(0, |b| b.retained_entities());
+            } else {
+                usage.never_saved += 1;
+            }
+        }
+        usage
+    }
+
+    pub(super) fn to_json(&self) -> Value {
+        json!({
+            "too_many_open": self.open >= MAX_OPEN_SESSIONS,
+            "too_many_objects": self.kept_objects > MAX_KEPT_OBJECTS,
+        })
+    }
+
+    /// Why no other session can be opened. The script releases its saved drawings first.
+    pub(super) fn limit_message(&self) -> Option<String> {
+        if self.never_saved >= MAX_OPEN_SESSIONS {
+            return Some(format!(
+                "too many open drawings that were never saved (max {MAX_OPEN_SESSIONS}); call save() or close() on one of them"
+            ));
+        }
+        (self.kept_objects > MAX_KEPT_OBJECTS).then(|| {
+            format!(
+                "drawings with a failed save or with changes after a save hold more than {MAX_KEPT_OBJECTS} objects together; save them again under a new name, or call close() on those you do not need"
+            )
+        })
+    }
 }
 
 impl DrawingSessionHandle {
@@ -20,6 +68,7 @@ impl DrawingSessionHandle {
         let builder = NativeDrawingBuilder::new(&opts)?;
         Ok(Self {
             builder: Some(builder),
+            save_called: false,
         })
     }
 
@@ -33,23 +82,29 @@ impl DrawingSessionHandle {
             let had = self.builder.take().is_some();
             return Ok(json!({ "ok": true, "closed": had }));
         }
-        if method == "save" {
+        if method == "beginSave" || method == "save" {
+            self.save_called = true;
             let out_raw = args
                 .first()
                 .and_then(Value::as_str)
                 .ok_or_else(|| "InvalidArgs: save(out, opts?) requires output path".to_owned())?;
             let out_path = resolve_path(out_raw)?;
+            if method == "beginSave" {
+                crate::drawing::new_target(&out_path.to_string_lossy())?;
+                return Ok(json!({ "ok": true }));
+            }
             let opts = args.get(1).and_then(Value::as_object);
             let builder = self
                 .builder
-                .take()
-                .ok_or_else(|| "InvalidState: DrawingSession already saved or closed".to_owned())?;
-            return builder.save(&out_path.to_string_lossy(), opts);
+                .as_ref()
+                .ok_or_else(|| "InvalidState: DrawingSession is closed".to_owned())?;
+            // Saving finishes the builder, so finish a copy: the script can go on or try again.
+            return builder.clone().save(&out_path.to_string_lossy(), opts);
         }
         let b = self
             .builder
             .as_mut()
-            .ok_or_else(|| "InvalidState: DrawingSession already saved or closed".to_owned())?;
+            .ok_or_else(|| "InvalidState: DrawingSession is closed".to_owned())?;
         match method {
             "configure" => {
                 let opts = args

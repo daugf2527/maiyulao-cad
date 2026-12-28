@@ -56,6 +56,7 @@ pub(super) enum Similarity {
     Scale { center: Point, factor: f64 },
 }
 
+#[derive(Clone)]
 pub(super) enum HatchUpdate {
     Whole(Similarity),
     Loops {
@@ -276,6 +277,7 @@ fn transformed_hatch(old: &EntityType, sim: Similarity) -> Result<EntityType, St
 
 /// An associative HATCH created by the batch, with the touch count each
 /// boundary had at that moment.
+#[derive(Clone)]
 pub(super) struct NewHatch {
     hatch: Handle,
     boundaries: Vec<(Handle, usize)>,

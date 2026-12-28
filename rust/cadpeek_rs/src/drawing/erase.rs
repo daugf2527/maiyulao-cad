@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Policy {
     #[default]
@@ -22,7 +22,7 @@ pub(super) enum Policy {
     Detach,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Detachment {
     frozen: Option<Handle>,
     pub objects: BTreeSet<Handle>,

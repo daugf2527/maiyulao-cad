@@ -79,7 +79,7 @@ pub(super) fn expanded_block_cost(
     Ok((total, sub_depth))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Batch {
     pub costs: HashMap<String, usize>,
     pub subtree_depths: HashMap<String, usize>,
@@ -189,6 +189,10 @@ impl Batch {
             .checked_sub(count.saturating_mul(weight.max(1)))
             .ok_or("expanded drawing exceeds geometry budget")?;
         Ok(())
+    }
+    /// Undo `reserve` for objects that were not added.
+    pub fn give_back(&mut self, count: usize, weight: usize) {
+        self.budget = self.budget.saturating_add(count.saturating_mul(weight.max(1)));
     }
     pub fn new() -> Self {
         Self {

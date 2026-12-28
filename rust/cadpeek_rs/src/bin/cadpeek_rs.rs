@@ -1342,6 +1342,17 @@ AI AGENT NOTES:
         allow_external_output: bool,
     },
     /// Execute JavaScript/TypeScript in-process against the pure-Rust CAD compiler & geometry coach
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad eval --dts
+  maiyulao-cad eval --code \"const d = new cad.Drawing(); d.circle(0, 0, 50); d.save('disc.dxf'); return d.save('disc.dwg');\"
+  maiyulao-cad eval --file draw.js --workspace out
+AI AGENT NOTES:
+  * save() writes the whole drawing. Call it again on the same object for another file or format.
+  * Output files must be new. If the path exists, call save() again with a new path; do not delete the old file.
+  * If save() reports invalid content, correct the script and draw the drawing again.
+  * Call toSpec() before the first save().
+  * If a documented method is missing, run 'type -a maiyulao-cad' (Windows: 'where.exe maiyulao-cad') and check --version of each copy.")]
     Eval {
         /// Optional '-' to read JavaScript/TypeScript source from stdin
         input: Option<String>,
