@@ -2409,6 +2409,101 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
+    fn mtext_attachment_and_line_spacing_are_written_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_mtext_layout_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.mtext(50, 0, "BOTTOMRIGHT", { height: 5, width: 40, attach: "bottom_right" });
+d.mtext(50, 30, "TWO\nLINES", { height: 5, width: 40, line_spacing: 2 });
+d.mtext(50, 60, "MID", { height: 5, width: 40, attach: "middle_center", line_spacing: 0.5 });
+d.mtext(50, 90, "PLAIN", { height: 5, width: 40, attach: "top_left" });
+d.block("TAG", (b) => { b.mtext(0, 0, "IN", { height: 2, width: 10, attach: "top_right" }); });
+d.insert("TAG", 0, 0);
+d.save("mtextlayout.dxf");
+const doc = cad.open("mtextlayout.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let path = dir.join("mtextlayout.dxf");
+        let doc = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
+        let layout = |value: &str| {
+            doc.entities()
+                .find_map(|e| match e {
+                    acadrust::EntityType::MText(m) if m.value.starts_with(value) => {
+                        Some((m.attachment_point as i16, m.line_spacing_factor))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no MTEXT {value}"))
+        };
+        assert_eq!(layout("BOTTOMRIGHT"), (9, 1.0));
+        assert_eq!(layout("TWO"), (1, 2.0));
+        assert_eq!(layout("MID"), (5, 0.5));
+        assert_eq!(layout("PLAIN"), (1, 1.0));
+
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let line = |needle: &str| code.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}: {code}"));
+        assert!(line("\"BOTTOMRIGHT\"").contains(r#"attach: "bottom_right""#), "{code}");
+        assert!(line("LINES").contains("line_spacing: 2"), "{code}");
+        assert!(line("\"MID\"").contains(r#"attach: "middle_center", line_spacing: 0.5"#), "{code}");
+        let plain = line("\"PLAIN\"");
+        assert!(!plain.contains("attach") && !plain.contains("line_spacing"), "{code}");
+        assert!(line("b.mtext(").contains(r#"attach: "top_right""#), "{code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mtext_layout_rejects_bad_values_and_counts_what_it_cannot_write() {
+        let opts = CompilerEvalOpts::default();
+        for (bad, msg) in [
+            ("attach: \"left\"", "mtext attach must be one of top_left"),
+            ("attach: 7", "mtext attach must be one of top_left"),
+            ("line_spacing: 0.1", "mtext line_spacing must be a finite number in [0.25, 4]"),
+            ("line_spacing: 5", "mtext line_spacing must be a finite number in [0.25, 4]"),
+        ] {
+            let script = format!("const d = new cad.Drawing({{ units: \"mm\" }});\nd.mtext(0, 0, \"A\", {{ {bad} }});\nreturn true;\n");
+            let err = eval_cad_script(&script, &opts).expect_err(bad).to_string();
+            assert!(err.contains(msg), "{bad}: {err}");
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_mtext_layout_json_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ok = json!({"units": "mm", "entities": [{"type": "mtext", "at": [0, 0], "value": "A", "height": 2.5, "width": 10, "attach": "bottom_center", "line_spacing": 1.5}]});
+        crate::drawing::create(&ok, dir.join("ok.dxf").to_str().expect("utf-8 path")).expect("create with mtext layout");
+        let bad = json!({"units": "mm", "entities": [{"type": "mtext", "at": [0, 0], "value": "A", "height": 2.5, "width": 10, "attach": "centre"}]});
+        let err = crate::drawing::create(&bad, dir.join("bad.dxf").to_str().expect("utf-8 path")).expect_err("unknown attach");
+        assert!(err.contains("mtext attach must be one of"), "{err}");
+
+        // A line spacing `d.mtext` refuses is left off and counted, not dropped silently.
+        let mut doc = acadrust::CadDocument::new();
+        let mut m = acadrust::entities::MText::with_value("Z", acadrust::types::Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
+        m.line_spacing_factor = 9.0;
+        doc.add_entity(acadrust::EntityType::MText(Box::new(m))).expect("add mtext");
+        let src = dir.join("spaced.dxf");
+        acadrust::DxfWriter::new(&doc).write_to_file(&src).expect("write dxf");
+        let script = format!(
+            "const doc = cad.open({}, {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn {{ code: dec.code, loss: dec.loss_report }};\n",
+            serde_json::to_string(src.to_str().expect("utf-8 path")).expect("quote path")
+        );
+        let out = eval_cad_script(&script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code");
+        assert!(code.contains("\"Z\"") && !code.contains("line_spacing"), "{code}");
+        assert_eq!(out["result"]["loss"]["skipped_by_type"]["MTEXT_LAYOUT"], json!(1), "{}", out["result"]["loss"]);
+        assert_eq!(out["result"]["loss"]["lossy"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();
         let mut lt = acadrust::tables::LineType::new("TOO_LONG");

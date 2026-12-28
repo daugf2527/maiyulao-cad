@@ -470,6 +470,12 @@ function __textFormat(ent, o) {
     if (o[key]) ent[key] = true;
   }
 }
+// The nine MTEXT attachment points (DXF 71 order) that mtext({ attach }) takes.
+const __MTEXT_ATTACH = [
+  "top_left", "top_center", "top_right",
+  "middle_left", "middle_center", "middle_right",
+  "bottom_left", "bottom_center", "bottom_right",
+];
 
 class Drawing {
   constructor(opts) {
@@ -985,7 +991,7 @@ class Drawing {
       val = String(value);
       o = opts || {};
     }
-    __checkKeys("mtext", o, ["height", "width", "rotation_deg", "rotation", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("mtext", o, ["height", "width", "rotation_deg", "rotation", "style", "attach", "line_spacing"].concat(__COMMON_OPT_KEYS));
     const height = __isFiniteNum(o.height) && o.height > 0 ? o.height : 2.5;
     const width = __isFiniteNum(o.width) && o.width >= 0 ? o.width : 0;
     const ent = {
@@ -1001,6 +1007,18 @@ class Drawing {
           : 0,
     };
     if (o.style) ent.style = String(o.style);
+    if (o.attach !== undefined) {
+      if (typeof o.attach !== "string" || !__MTEXT_ATTACH.includes(o.attach)) {
+        throw new CoachError("COACH_INVALID_MTEXT_LAYOUT", "mtext attach must be one of " + __MTEXT_ATTACH.join(", "), { actual: o.attach });
+      }
+      if (o.attach !== "top_left") ent.attach = o.attach;
+    }
+    if (o.line_spacing !== undefined) {
+      if (!__isFiniteNum(o.line_spacing) || o.line_spacing < 0.25 || o.line_spacing > 4) {
+        throw new CoachError("COACH_INVALID_MTEXT_LAYOUT", "mtext line_spacing must be a finite number in [0.25, 4]", { actual: o.line_spacing });
+      }
+      ent.line_spacing = o.line_spacing;
+    }
     this._pushEntity(this._applyCommon(ent, o));
     return this;
   }

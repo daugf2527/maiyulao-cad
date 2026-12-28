@@ -295,7 +295,7 @@ declare namespace cad {
     wipeout(points: PtLike[], opts?: CommonOpts & { show_frame?: boolean }): this;
     attdef(tag: string, x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts & { height?: number; default?: string; prompt?: string; rotation_deg?: number; rotation?: number; invisible?: boolean; style?: string }): this;
     text(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }), opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }): this;
-    mtext(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }), opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }): this;
+    mtext(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }), opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: CommonOpts & { style?: string; arrow?: boolean }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: CommonOpts & { height?: number; arrow_size?: number }): this;
     table(at: PtLike, cells: string[][], opts: CommonOpts & { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
@@ -314,7 +314,7 @@ declare namespace cad {
     addRect(x: number, y: number, w: number, h: number, opts?: CommonOpts): EntityRef;
     addPoint(x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts): EntityRef;
     addText(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }): EntityRef;
-    addMtext(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }): EntityRef;
+    addMtext(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): EntityRef;
     addInsert(blockName: string, x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): EntityRef;
     fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; id?: string }): this;
     chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; id?: string }): this;
@@ -358,7 +358,7 @@ declare namespace cad {
     point(x: number | PtLike, y?: number | Opts, opts?: Opts): this;
     wipeout(points: PtLike[], opts?: { show_frame?: boolean; layer?: string; color?: number }): this;
     text(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; rotation_deg?: number; layer?: string; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }): this;
-    mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; layer?: string; style?: string }): this;
+    mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; rotation_deg?: number; layer?: string; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
     table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;

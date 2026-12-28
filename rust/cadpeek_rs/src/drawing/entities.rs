@@ -567,8 +567,7 @@ pub(super) fn add_item(
             value,
             height,
             width,
-            rotation_deg,
-            style,
+            rotation_deg, style, attach, line_spacing,
         } => {
             let content = encode_mtext_content(&value)?;
             // AutoCAD allows rectangle_width == 0.0 to denote unbounded (no-wrap) MText.
@@ -577,6 +576,7 @@ pub(super) fn add_item(
                 .with_width(non_negative(width, "width")?);
             m.style = resolve_text_style_name(doc, style.as_deref())?;
             m.rotation = rotation_deg.rem_euclid(360.).to_radians();
+            MtextLayout { attach, line_spacing }.apply(&mut m).map_err(|e| e.message().to_owned())?;
             EntityType::MText(Box::new(m))
         }
         Leader {
@@ -744,6 +744,45 @@ impl TextFormat {
             flags |= Self::UPSIDE_DOWN;
         }
         t.generation_flags = flags;
+        Ok(())
+    }
+}
+
+/// The nine MTEXT attachment points as `d.mtext` names them, in DXF 71 order.
+pub(crate) const MTEXT_ATTACH: [&str; 9] = [
+    "top_left",
+    "top_center",
+    "top_right",
+    "middle_left",
+    "middle_center",
+    "middle_right",
+    "bottom_left",
+    "bottom_center",
+    "bottom_right",
+];
+
+/// An MTEXT's attachment point and line spacing factor (DXF 71 / 44).
+struct MtextLayout {
+    attach: Option<String>,
+    line_spacing: Option<f64>,
+}
+
+impl MtextLayout {
+    fn apply(self, m: &mut acadrust::entities::MText) -> Result<(), crate::CadError> {
+        use crate::CadError;
+        if let Some(name) = self.attach {
+            let code = MTEXT_ATTACH
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| CadError::invalid_args(format!("mtext attach must be one of {}", MTEXT_ATTACH.join(", "))))?;
+            m.attachment_point = acadrust::entities::AttachmentPoint::from(code as i16 + 1);
+        }
+        if let Some(f) = self.line_spacing {
+            if !f.is_finite() || !(0.25..=4.0).contains(&f) {
+                return Err(CadError::invalid_args("mtext line_spacing must be a finite number in [0.25, 4]"));
+            }
+            m.line_spacing_factor = f;
+        }
         Ok(())
     }
 }

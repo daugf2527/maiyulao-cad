@@ -310,6 +310,28 @@ impl EmitCtx {
         opt
     }
 
+    /// `attach` and `line_spacing` options for an MTEXT that is not top-left or
+    /// single-spaced (DXF 71 / 44). A line spacing `d.mtext` would refuse is left
+    /// off and counted as `MTEXT_LAYOUT`.
+    fn mtext_layout_opt(&mut self, e: &EntityType) -> String {
+        let EntityType::MText(m) = e else {
+            return String::new();
+        };
+        let mut opt = String::new();
+        let code = m.attachment_point as usize;
+        if code > 1 {
+            if let Some(name) = crate::drawing::MTEXT_ATTACH.get(code - 1) {
+                opt += &format!(", attach: {}", js_str(name));
+            }
+        }
+        match quantize_for_fmt(m.line_spacing_factor) {
+            Some(f) if f == 1.0 => {}
+            Some(f) if (0.25..=4.0).contains(&f) => opt += &format!(", line_spacing: {}", fmt_num(f)),
+            _ => self.skip("MTEXT_LAYOUT"),
+        }
+        opt
+    }
+
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
@@ -1507,7 +1529,7 @@ fn emit_block_member(
             false
         }
     } || {
-        let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent));
+        let extra = format!("{}{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent), ctx.mtext_layout_opt(ent));
         match emit_text_js(ent, "b", &layer, &extra, body) {
             Ok(done) => done,
             Err(reason) => {
@@ -1709,7 +1731,7 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c));
+            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.mtext_layout_opt(e));
             match emit_text_js(e, "d", &safe_layer, &extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("MText(invalid)"),

@@ -226,6 +226,10 @@ pub(super) enum Shape {
         #[serde(default)]
         rotation_deg: f64,
         style: Option<String>,
+        /// Attachment point (DXF 71): `top_left` (default) .. `bottom_right`.
+        attach: Option<String>,
+        /// Line spacing factor (DXF 44), 0.25..4.
+        line_spacing: Option<f64>,
     },
     Leader {
         points: Vec<Point>,
