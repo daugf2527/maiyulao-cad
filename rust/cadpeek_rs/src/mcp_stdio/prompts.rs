@@ -173,7 +173,23 @@ const PROMPTS: [Prompt; 6] = [
                 )),
             },
             Step {
-                text: "Report units and degraded_hints, and mark key quantities that need independent confirmation.",
+                text: "Check doc.summary() layouts and doc.viewports({ layout: 'all' }) before scanning entities: pin clip_model_bbox and frozen_layers_in_vp per sheet, prune far-origin outliers, and avoid layout:'all' full-loop measure on huge multi-sheet files.",
+                call: None,
+            },
+            Step {
+                text: "Verify units, scale_source, area_m2_unavailable_reason, degraded_hints, and doc.dimensions() overrides (mismatch_delta); flag uncalibrated metrics rather than assuming missing units or heights.",
+                call: None,
+            },
+            Step {
+                text: "For HATCH fill zones, group by (layer, hatch.pattern.name, color) instead of flattening whole layers together, merge each group via cad.booleanPolygons('union', hatches, []) for net area and perimeter, intersect against zone-boundary polygons if splitting areas, and cross-check unhatched loops via doc.loops().",
+                call: None,
+            },
+            Step {
+                text: "For linear bands and overlay strips, run doc.segmentRelations({ layer, against_layer, parallel_gap, max_cap_len, bbox }) to separate short caps, collinear duplicates, paired opposite faces (half of paired_face_len for centerlines), unpaired single runs, and cross-layer overlaps.",
+                call: None,
+            },
+            Step {
+                text: "Bind heights, opening exclusions, and regional standard rules from schedule/note texts (doc.texts() / inspect tables), visually spot-check via cad.render({ max_px: 1200, max_kb: 100, grid: true }), and list unverified assumptions separately.",
                 call: None,
             },
         ],

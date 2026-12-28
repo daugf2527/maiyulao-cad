@@ -77,6 +77,23 @@ pub struct BooleanPolygonsResult {
     pub polygons: Vec<OverlayPolygon>,
     /// Total net positive area in CAD drawing units squared.
     pub area: f64,
+    /// Total closed perimeter across all exterior and hole rings in CAD drawing units.
+    pub perimeter: f64,
+}
+
+fn overlay_polygons_perimeter(polys: &[OverlayPolygon]) -> f64 {
+    polys
+        .iter()
+        .map(|p| {
+            let ext = super::polyline_perimeter(&p.exterior, true);
+            let holes: f64 = p
+                .holes
+                .iter()
+                .map(|h| super::polyline_perimeter(h, true))
+                .sum();
+            ext + holes
+        })
+        .sum()
 }
 
 /// Outcome of a 2D polygon Boolean difference `subject \ (⋃ clips)`.
@@ -441,6 +458,7 @@ pub fn boolean_polygons_i_overlay(
         return Ok(BooleanPolygonsResult {
             polygons: Vec::new(),
             area: 0.0,
+            perimeter: 0.0,
         });
     };
     let eps = (diag * 1e-11).max(1e-12);
@@ -481,6 +499,7 @@ pub fn boolean_polygons_i_overlay(
         return Ok(BooleanPolygonsResult {
             polygons: Vec::new(),
             area: 0.0,
+            perimeter: 0.0,
         });
     }
 
@@ -498,7 +517,12 @@ pub fn boolean_polygons_i_overlay(
     overlay.reinit_with_subj_and_clip(&subj_rings, &clip_rings);
     let shapes = overlay.overlay(rule, FillRule::NonZero);
     let (polygons, area) = shapes_to_overlay_polygons(shapes, origin);
-    Ok(BooleanPolygonsResult { polygons, area })
+    let perimeter = overlay_polygons_perimeter(&polygons);
+    Ok(BooleanPolygonsResult {
+        polygons,
+        area,
+        perimeter,
+    })
 }
 
 #[cfg(test)]
@@ -574,9 +598,11 @@ mod tests {
         let u = boolean_polygons_i_overlay(PolygonBoolOp::Union, &[a.clone()], &[b.clone()])
             .expect("union");
         assert!((u.area - 150.0 * 60.0).abs() < 1e-2);
+        assert!((u.perimeter - 420.0).abs() < 1e-2, "perim={}", u.perimeter);
         let inter = boolean_polygons_i_overlay(PolygonBoolOp::Intersection, &[a], &[b])
             .expect("intersection");
         assert!((inter.area - 50.0 * 60.0).abs() < 1e-2);
+        assert!((inter.perimeter - 220.0).abs() < 1e-2, "inter perim={}", inter.perimeter);
     }
 
     #[test]

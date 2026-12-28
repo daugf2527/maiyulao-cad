@@ -477,6 +477,21 @@ pub(super) fn entity_to_rich_json(
     if !e.points.is_empty() && e.points.len() <= 512 {
         map.insert("vertices".into(), json!(e.points));
     }
+    if let Some(ref hg) = e.hatch {
+        let total_pts: usize = hg.boundary_loops.iter().map(|l| l.points.len()).sum();
+        if total_pts <= 16_384 {
+            map.insert("hatch".into(), json!(&**hg));
+        } else {
+            map.insert(
+                "hatch".into(),
+                json!({
+                    "pattern": &hg.pattern,
+                    "boundary_loops_omitted": true,
+                    "loop_count": hg.boundary_loops.len(),
+                }),
+            );
+        }
+    }
     let is_expanded_child = !e.block_path.is_empty() || e.source_document_id != 0;
     if is_expanded_child {
         // Expanded INSERT / XREF children reference block-local definition handles in

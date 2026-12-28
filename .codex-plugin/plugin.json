@@ -38,7 +38,8 @@
     "defaultPrompt": [
       "Draw a 4 m by 3 m room with dimensions, save it as room.dwg, render a preview and verify its area.",
       "Audit revised.dwg for tampered dimensions (DIMOVERRIDE) and run an auto-aligned diff against old.dwg.",
-      "Convert all ModelSpace frames in drawing.dwg into searchable CJK vector PDFs and a 98 KB overview JPG."
+      "Convert all ModelSpace frames in drawing.dwg into searchable CJK vector PDFs and a 98 KB overview JPG.",
+      "Run a viewport-scoped QTO on plan.dwg: union HATCHes via cad.booleanPolygons, decompose walls with doc.segmentRelations, check fake dimensions, and cross-check missing rooms."
     ]
   }
 }

@@ -929,7 +929,7 @@ Execute JavaScript/TypeScript in-process against the pure-Rust CAD kernel via gl
 
 API CONTRACT (`globalThis.cad`):
 - Open & cache drawing: `const doc = cad.open(path, { layout?, auto_rotate?, include_hidden?, max_file_bytes? })` -> `DrawingDoc`:
-  - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, bbox_unavailable_reason, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
+  - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, bbox_unavailable_reason, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], layouts: [{ name, raw_name, entities, annotations, direct_native_tables }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
   - `doc.hiddenLayers()` -> `{ hidden_layer_entity_count, hidden_by_layer }`
   - `doc.snapshotVersion()` -> string
   - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, text?, height?, rotation?, block_name?, scale?, measurement?`)
@@ -939,7 +939,7 @@ API CONTRACT (`globalThis.cad`):
   - `doc.inserts({ block?, layer?, include_hidden? })` -> `{ handle, block, layer, x, y, scale, rotation, bbox, attrs }[]`
   - `doc.loops({ layer?, bbox? })` -> `{ index, layer, area, area_m2, perimeter, bbox, centroid, vertices }[]`
   - `doc.pointInLoop(x, y, { layer? })` -> `{ inside, loop_index, area }`
-  - `doc.segments({ layer?, include_hidden? })` / `doc.duplicateSegments({ layer?, tol? })`
+  - `doc.segments({ layer?, include_hidden? })` / `doc.duplicateSegments({ layer?, tol? })` / `doc.segmentRelations({ layer?, against_layer?, parallel_gap?, max_cap_len?, bbox? })` / `doc.viewports({ layout? })`
   - `doc.decompile({ include_hidden? })` -> `{ snapshot_version, units, layers, blocks, entities, code }`
   - `doc.decompileIR({ include_hidden? })` -> `ConstructionIR` dependency graph lifted from doc entities
   - `doc.beginEdit()` -> `EditTransaction`: `.move(targets, dx, dy)`, `.rotate(targets, cx, cy, angleDeg)`, `.scale(targets, cx, cy, factor)`, `.delete(targets)`, `.set(target, patch)`, `.protect({ layers?, handles?, tol? })`, `.commit(outPath)`

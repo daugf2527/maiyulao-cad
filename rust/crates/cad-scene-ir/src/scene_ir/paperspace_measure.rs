@@ -1521,3 +1521,128 @@ pub fn extract_closed_loops_rs(
     )
 }
 
+/// Lightweight PaperSpace viewport scope descriptor computed directly from layout entities
+/// without stitching ModelSpace closed loops.
+#[derive(Debug, Clone, Serialize)]
+pub struct PaperViewportDescriptor {
+    pub layout: String,
+    pub handle: String,
+    pub id: i16,
+    pub scale_ratio: String,
+    pub lambda: f64,
+    pub twist_deg: f64,
+    pub non_plan: bool,
+    pub perspective: bool,
+    pub paper_bbox: [f64; 4],
+    pub clip_model_polygon: Vec<[f64; 2]>,
+    pub clip_model_bbox: Option<[f64; 4]>,
+    pub frozen_layers_in_vp: Vec<String>,
+}
+
+fn build_layer_canon_map(doc: &CadDocument) -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(doc.layers.len());
+    for l in doc.layers.iter() {
+        map.entry(l.name.to_ascii_lowercase())
+            .or_insert_with(|| l.name.clone());
+    }
+    map
+}
+
+fn collect_layout_viewports(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, crate::LayerState>,
+    canon_layers: &HashMap<String, String>,
+    raw_layout: &str,
+) -> Result<Vec<PaperViewportDescriptor>, crate::CadError> {
+    if raw_layout.eq_ignore_ascii_case("Model") {
+        return Ok(Vec::new());
+    }
+    let (_, _, raw_ents, _) =
+        crate::resolve_active_layout(doc, raw_layout, layer_states).map_err(crate::CadError::runtime)?;
+    let mut out = Vec::new();
+    for e in raw_ents {
+        let EntityType::Viewport(vp_box) = e else {
+            continue;
+        };
+        let vp: &Viewport = vp_box.as_ref();
+        if !is_renderable_ps_viewport(vp) {
+            continue;
+        }
+        let clip_paper = extract_vp_clip_polygon_paper(doc, vp).unwrap_or_else(|| {
+            let x0 = vp.center.x - 0.5 * vp.width;
+            let y0 = vp.center.y - 0.5 * vp.height;
+            let x1 = vp.center.x + 0.5 * vp.width;
+            let y1 = vp.center.y + 0.5 * vp.height;
+            vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+        });
+        let paper_bbox = bbox_from_points(&clip_paper).unwrap_or([0.0; 4]);
+        let lambda = if vp.view_height.abs() > 1e-9 {
+            (vp.height / vp.view_height).abs()
+        } else {
+            1.0
+        };
+        let twist_deg = cad_kernel::round_sig12(vp.twist_angle.to_degrees());
+        let non_plan = !cad_kernel::transform::OrthoCamera3D::from_viewport(vp).is_top_down;
+        let perspective = vp.status.perspective;
+        let clip_model_polygon = if non_plan || perspective {
+            Vec::new()
+        } else {
+            viewport_model_clip(vp, &clip_paper).unwrap_or_default()
+        };
+        let clip_model_bbox = if clip_model_polygon.len() >= 3 {
+            bbox_from_points(&clip_model_polygon)
+        } else {
+            None
+        };
+        let mut frozen_layers_in_vp: Vec<String> = build_vp_frozen_set(doc, vp)
+            .into_iter()
+            .map(|low| canon_layers.get(&low).cloned().unwrap_or(low))
+            .collect();
+        frozen_layers_in_vp.sort();
+        out.push(PaperViewportDescriptor {
+            layout: raw_layout.to_owned(),
+            handle: format!("{:X}", vp.common.handle.value()),
+            id: vp.id,
+            scale_ratio: format_viewport_scale_ratio(lambda),
+            lambda: cad_kernel::round_sig12(lambda),
+            twist_deg,
+            non_plan,
+            perspective,
+            paper_bbox,
+            clip_model_polygon,
+            clip_model_bbox,
+            frozen_layers_in_vp,
+        });
+    }
+    Ok(out)
+}
+
+/// Extract PaperSpace viewport clip polygons and frozen layer lists for `layout`
+/// (or across all non-Model layouts when `layout` equals `"all"`).
+pub fn extract_paperspace_viewports(
+    doc: &CadDocument,
+    layout: &str,
+) -> Result<Vec<PaperViewportDescriptor>, crate::CadError> {
+    let layer_states = crate::build_layer_states(doc);
+    let canon_layers = build_layer_canon_map(doc);
+    if layout.eq_ignore_ascii_case("all") {
+        let (_, _, _, summaries) =
+            crate::resolve_active_layout(doc, "Model", &layer_states).map_err(crate::CadError::runtime)?;
+        let mut all = Vec::new();
+        for s in summaries {
+            if !s.name.eq_ignore_ascii_case("Model") {
+                all.extend(collect_layout_viewports(
+                    doc,
+                    &layer_states,
+                    &canon_layers,
+                    &s.name,
+                )?);
+            }
+        }
+        return Ok(all);
+    }
+    let (active_layout, _, _, _) =
+        crate::resolve_active_layout(doc, layout, &layer_states).map_err(crate::CadError::runtime)?;
+    collect_layout_viewports(doc, &layer_states, &canon_layers, &active_layout)
+}
+

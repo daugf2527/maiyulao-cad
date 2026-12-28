@@ -2227,6 +2227,8 @@ class DrawingDoc {
   pointInLoop(x, y, opts) { return this._h.pointInLoop(x, y, opts || {}); }
   segments(opts) { return this._h.segments(opts || {}); }
   duplicateSegments(opts) { return this._h.duplicateSegments(opts || {}); }
+  segmentRelations(opts) { return this._h.segmentRelations(opts || {}); }
+  viewports(opts) { return this._h.viewports(opts || {}); }
   decompile(opts) {
     __checkKeys("decompile", opts, ["include_hidden", "include_hidden_layers", "include_entities", "include_code"]);
     return this._h.decompile(opts || {});

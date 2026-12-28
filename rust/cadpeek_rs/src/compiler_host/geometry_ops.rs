@@ -250,6 +250,7 @@ pub(super) fn eval_boolean_polygons(args: &[Value]) -> Result<Value, CadError> {
     Ok(json!({
         "polygons": polys,
         "area": out.area,
+        "perimeter": out.perimeter,
     }))
 }
 
@@ -371,18 +372,93 @@ fn parse_polygon_object(
     Ok(OverlayPolygon { exterior, holes })
 }
 
+fn polygons_from_hatch_obj(
+    hatch_obj: &serde_json::Map<String, Value>,
+    label: &str,
+) -> Result<Vec<OverlayPolygon>, CadError> {
+    let loops_arr = hatch_obj
+        .get("boundary_loops")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CadError::invalid_args(format!("{label}.hatch must contain a 'boundary_loops' array"))
+        })?;
+    let mut holes_by_parent: std::collections::HashMap<u64, Vec<Vec<[f64; 2]>>> =
+        std::collections::HashMap::new();
+    let mut positive: Vec<(Option<u64>, Vec<[f64; 2]>)> = Vec::new();
+    for (i, item) in loops_arr.iter().enumerate() {
+        let Some(lp) = item.as_object() else {
+            continue;
+        };
+        let Some(pts_val) = lp.get("points") else {
+            continue;
+        };
+        let ring = parse_point_ring(pts_val, &format!("{label}.boundary_loops[{i}].points"))?;
+        if ring.len() < 3 {
+            continue;
+        }
+        let role = lp.get("role").and_then(Value::as_str).unwrap_or("outer");
+        if role == "hole" {
+            if let Some(pid) = lp.get("parent_index").and_then(Value::as_u64) {
+                holes_by_parent.entry(pid).or_default().push(ring);
+            }
+        } else {
+            let idx = lp.get("index").and_then(Value::as_u64);
+            positive.push((idx, ring));
+        }
+    }
+    Ok(positive
+        .into_iter()
+        .map(|(idx, exterior)| {
+            let holes = idx
+                .and_then(|k| holes_by_parent.remove(&k))
+                .unwrap_or_default();
+            OverlayPolygon { exterior, holes }
+        })
+        .collect())
+}
+
+fn polygons_from_object(
+    obj: &serde_json::Map<String, Value>,
+    label: &str,
+) -> Result<Vec<OverlayPolygon>, CadError> {
+    if obj.contains_key("exterior") {
+        return Ok(vec![parse_polygon_object(obj, label)?]);
+    }
+    if let Some(hatch_val) = obj.get("hatch").and_then(Value::as_object) {
+        return polygons_from_hatch_obj(hatch_val, label);
+    }
+    if obj.contains_key("boundary_loops") {
+        return polygons_from_hatch_obj(obj, label);
+    }
+    if obj.get("closed").and_then(Value::as_bool) == Some(true) {
+        if let Some(verts) = obj.get("vertices") {
+            let exterior = parse_point_ring(verts, &format!("{label}.vertices"))?;
+            if exterior.len() >= 3 {
+                return Ok(vec![OverlayPolygon {
+                    exterior,
+                    holes: Vec::new(),
+                }]);
+            }
+        }
+    }
+    Err(CadError::invalid_args(format!(
+        "{label} object must contain 'exterior', 'hatch.boundary_loops', or closed 'vertices'"
+    )))
+}
+
 /// Accepts:
 /// - `[[x, y], ...]` (single ring)
 /// - `[[[x, y], ...], ...]` (list of rings)
 /// - `{ exterior: [[x, y], ...], holes?: [...] }` (single polygon with holes)
 /// - `[{ exterior, holes? }, ...]` (list of polygons with holes)
+/// - `EntityInfo` objects with `hatch.boundary_loops` or closed `vertices`
 /// - `{ polygons: [...] }` (direct chaining from a prior `booleanPolygons` result)
 fn parse_polygon_collection(val: &Value, label: &str) -> Result<Vec<OverlayPolygon>, CadError> {
     if let Some(obj) = val.as_object() {
         if let Some(polys_val) = obj.get("polygons") {
             return parse_polygon_collection(polys_val, &format!("{label}.polygons"));
         }
-        return Ok(vec![parse_polygon_object(obj, label)?]);
+        return polygons_from_object(obj, label);
     }
     let Some(arr) = val.as_array() else {
         return Err(CadError::invalid_args(format!(
@@ -403,7 +479,7 @@ fn parse_polygon_collection(val: &Value, label: &str) -> Result<Vec<OverlayPolyg
     for (idx, item) in arr.iter().enumerate() {
         let item_label = format!("{label}[{idx}]");
         if let Some(obj) = item.as_object() {
-            out.push(parse_polygon_object(obj, &item_label)?);
+            out.extend(polygons_from_object(obj, &item_label)?);
         } else {
             let ring = parse_point_ring(item, &item_label)?;
             out.push(OverlayPolygon {

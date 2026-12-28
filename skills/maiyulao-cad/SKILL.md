@@ -61,10 +61,33 @@ All examples below work directly in MCP `cad_eval` (`{"code":"..."}`) or on the 
 ```js
 const doc = cad.open("plan.dwg", { layout: "Model" });
 const summary = doc.summary();
+const vps = doc.viewports({ layout: "all" }); // Fast PaperSpace clip_model_bbox & frozen layers without full loop stitching
 const hiddenTexts = doc.texts({ include_hidden: true }).filter((t) => t.layer_hidden);
 const fakeDims = doc.dimensions().filter((d) => d.is_overridden && Math.abs(d.mismatch_delta) > 1);
 const dups = doc.duplicateSegments();
-return { summary, hiddenCount: hiddenTexts.length, fakeDims, dupCount: dups.length };
+return { summary, vps: vps.length, hiddenCount: hiddenTexts.length, fakeDims, dupCount: dups.length };
+```
+
+### AI × CAD Quantity Takeoff Workflow (天地墙算量互补清单)
+For architectural / interior quantity takeoff (QTO), let Rust handle **exact geometry & viewport isolation** while the AI applies **domain semantics, schedule heights, and regional deduction rules (`GB/T 50854-2024` / `RICS NRM2` / `DIN 18350`)** — see [references/qto-workflow.md](./references/qto-workflow.md) (bundled inside the skill) and the full playbook [docs/ai-qto-playbook.md](../../docs/ai-qto-playbook.md):
+
+1. **Scope & Outliers first (先锁视口再量几何)**: Inspect `doc.summary().layouts` and `doc.viewports({ layout: "all" })` to pin each sheet's `clip_model_bbox` and `frozen_layers_in_vp`. Never run `cad.measure(file, { layout: "all" })` on huge 20+ layout files. Check `scale_source`, `total_net_area_m2` (`null` means uncalibrated), and `doc.dimensions()` `is_overridden` tamper deltas before quoting meters/m².
+2. **HATCH Union Deduplication & Zone Clipping (地面/天棚按图纹分组布尔去重 + 范围裁剪)**: Never sum raw `HATCH` entity areas blindly, and never aggregate a whole layer without grouping by `(layer, hatch.pattern.name, color)` first (mixed patterns on one layer often represent different materials!). Pass each `(layer, pattern, color)` group into `cad.booleanPolygons("union", groupHatches, [])` for deduplicated net `area` and `perimeter`, intersect with closed zone boundary polylines when splitting sub-areas, distinguish whether skirting is priced inside the unit rate vs measured from `perimeter`, and flag unhatched rooms in `doc.loops()` / room labels.
+3. **Line-Network Wall / Finish Decomposition (墙体线网几何拆解)**: Instead of `rawLength / 2`, run `doc.segmentRelations({ layer, against_layer, parallel_gap: [minGap, maxGap], max_cap_len, bbox })` to separate short end-caps (`short_cap_len`), merge collinear duplicates (`collinear_dup_len`), pair double-line opposite faces (`paired_centerline_approx_len`), isolate single-face runs (`unpaired_len`), and measure cross-layer overlaps (`against_matched_len`). Visually spot-check partitions vs full-height masonry walls via `cad.render(..., { max_px: 1200, max_kb: 100, grid: true })`, and explicitly list any missing schedule heights or opening rules rather than guessing.
+
+> **Ready-to-paste QTO prompt (`直接发给 AI 的标准算量提示词`)**: Full Chinese + English templates live in [`references/qto-workflow.md`](./references/qto-workflow.md) (or invoke MCP prompt `measure-quantities`).
+> Example: *"Use `cad_eval` on `plan.dwg`: pin target scope with `doc.viewports({ layout: 'all' })`, verify units/fake dims, union all HATCHes via `cad.booleanPolygons('union', ...)` (report area + perimeter + unhatched rooms), decompose double/single walls & cross-layer finish overlaps via `doc.segmentRelations(...)`, bind heights from schedule texts/notes using GB/T 50854-2024, spot-check via `cad.render()`, and list unverified assumptions explicitly."*
+
+```js
+// Quick QTO recipe: deduplicate ceiling hatches + decompose double-line partition & finish runs inside a viewport bbox
+const doc = cad.open("plan.dwg");
+const vp = doc.viewports({ layout: "all" })[0];
+const bbox = vp?.clip_model_bbox || doc.summary().bbox;
+const hatches = doc.entities({ type: "HATCH", layer: ["CEIL"], bbox });
+const ceilNet = cad.booleanPolygons("union", hatches, []);
+const wallRel = doc.segmentRelations({ layer: ["WALL"], parallel_gap: [40, 350], max_cap_len: 350, bbox });
+const finishRel = doc.segmentRelations({ layer: ["TILE"], against_layer: ["WALL"], against_max_gap: 350, bbox });
+return { ceilArea: ceilNet.area, ceilPerim: ceilNet.perimeter, wallRel, finishRel };
 ```
 
 Return a render result (`out_path` ending in `.jpg`/`.jpeg`/`.png`) from `cad_eval` to inspect geometry visually:

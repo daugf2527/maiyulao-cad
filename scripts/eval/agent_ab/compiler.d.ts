@@ -3,6 +3,11 @@
 // Ex1: const d = new cad.Drawing({ units: "mm" }); d.circle(0,0,100,{layer:"OUTER"});
 //      d.polarArray(8, 80, (i,x,y) => d.circle(x,y,9,{layer:"HOLES"})); return d.save("flange.dxf");
 // Ex2: const doc = cad.open("plan.dxf"); return { h: doc.hiddenLayers(), t: doc.texts({ include_hidden: true }).length };
+// Ex3 (QTO workflow): const doc = cad.open("plan.dwg"); const vp = doc.viewports({ layout: "all" })[0];
+//      const bbox = vp?.clip_model_bbox || doc.summary().bbox;
+//      const hatchNet = cad.booleanPolygons("union", doc.entities({ type: "HATCH", layer: ["SLAB"], bbox }), []);
+//      const segRel = doc.segmentRelations({ layer: ["WALL"], parallel_gap: [40, 350], max_cap_len: 350, bbox });
+//      return { area: hatchNet.area, perim: hatchNet.perimeter, segRel, fakeDims: doc.dimensions().filter(d => d.is_overridden) };
 
 declare namespace cad {
   type Pt = [number, number];
@@ -63,9 +68,9 @@ declare namespace cad {
     draw?: boolean;
   }
   interface BooleanPolygon { exterior: Pt[]; holes: Pt[][]; }
-  type PolygonInput = Pt[] | Pt[][] | BooleanPolygon | BooleanPolygon[] | { polygons: BooleanPolygon[] };
+  type PolygonInput = Pt[] | Pt[][] | BooleanPolygon | BooleanPolygon[] | EntityInfo | EntityInfo[] | { polygons: BooleanPolygon[] };
   interface OffsetPolygonResult { contours: Pt[][]; bulge_contours?: Array<{ points: Pt[]; bulges: number[]; closed: boolean }>; polygons: BooleanPolygon[]; area: number; closed: boolean; }
-  interface BooleanPolygonsResult { polygons: BooleanPolygon[]; area: number; }
+  interface BooleanPolygonsResult { polygons: BooleanPolygon[]; area: number; perimeter: number; }
 
   interface LabelLayoutInput {
     id?: string;
@@ -119,6 +124,9 @@ declare namespace cad {
   }
 
   interface HiddenLayerSummary { hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>; }
+  interface DocSummaryLayout {
+    name: string; raw_name: string; entities: number; annotations: number; direct_native_tables: number;
+  }
   interface DocSummary {
     path: string; layout: string; units: string; insunits_code: number;
     /** `null` when no extent could be computed; `bbox_unavailable_reason` then says why. */
@@ -126,7 +134,9 @@ declare namespace cad {
     visible_entity_count: number; hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>;
     raw_top_level_entity_count: number; raw_top_level_hidden_count: number;
     layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; rgb?: [number, number, number]; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
-    blocks: Array<{ name: string; count: number }>; frame_count: number;
+    blocks: Array<{ name: string; count: number }>;
+    layouts: DocSummaryLayout[];
+    frame_count: number;
   }
   interface EntityLineage {
     id: string; handle: string; op: string; parents: string[]; retired_by: string | null;
@@ -139,11 +149,21 @@ declare namespace cad {
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     block_name?: string; text?: string;
   }
+  interface HatchLoopInfo {
+    index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number;
+    closed: boolean; edge_types: string[]; points: Pt[]; bulges?: number[]; area: number; bbox: BBox4;
+  }
+  interface HatchInfo {
+    pattern: Record<string, any>;
+    boundary_loops?: HatchLoopInfo[];
+    boundary_loops_omitted?: boolean;
+    loop_count?: number;
+  }
   interface EntityInfo {
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     bbox: [number, number, number, number]; center?: Pt; start?: Pt; end?: Pt; radius?: number;
     start_angle?: number; end_angle?: number; length: number; area: number; closed: boolean;
-    vertices?: Pt[]; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
+    vertices?: Pt[]; hatch?: HatchInfo; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
   }
   interface DimInfo {
     handle: string; type: string; layer: string; display_text: string; numeric_text: number | null;
@@ -158,6 +178,32 @@ declare namespace cad {
     perimeter: number; bbox: [number, number, number, number]; centroid: Pt; vertices: Pt[];
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
+  interface SegmentRelationMetrics {
+    raw_count: number; raw_len: number; short_cap_count: number; short_cap_len: number;
+    main_count: number; main_len: number; unique_count: number; unique_len: number;
+    collinear_dup_len: number; paired_face_len: number; paired_centerline_approx_len: number;
+    unpaired_len: number; against_matched_len: number; against_unmatched_len: number;
+  }
+  interface SegmentRelationsOpts {
+    layer?: string | string[]; layers?: string | string[];
+    against_layer?: string | string[]; against_layers?: string | string[];
+    bbox?: BBox4 | string; parallel_gap?: [number, number];
+    max_cap_len?: number; collinear_tol?: number; angle_tol_deg?: number;
+    against_max_gap?: number; same_layer_only?: boolean; include_hidden?: boolean;
+  }
+  interface SegmentRelationsResult extends SegmentRelationMetrics {
+    parallel_gap_applied: [number, number] | null;
+    max_cap_len: number;
+    collinear_tol: number;
+    against_max_gap: number;
+    by_layer: Record<string, SegmentRelationMetrics>;
+  }
+  interface ViewportInfo {
+    layout: string; handle: string; id: number; scale_ratio: string; lambda: number;
+    twist_deg: number; non_plan: boolean; perspective: boolean;
+    paper_bbox: BBox4; clip_model_polygon: Pt[]; clip_model_bbox: BBox4 | null;
+    frozen_layers_in_vp: string[];
+  }
 
   interface DocPageOptions {
     /** Skip this many matching rows after filtering (default 0). */
@@ -184,6 +230,10 @@ declare namespace cad {
     pointInLoop(x: number, y: number, opts?: { layer?: string | string[] }): { inside: boolean; loop_index: number | null; area: number | null };
     segments(opts?: { layer?: string | string[]; include_hidden?: boolean }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
     duplicateSegments(opts?: { layer?: string | string[]; tol?: number }): DuplicateSegmentGroup[];
+    /** Pure-geometric separation of short caps, collinear overlaps, parallel-paired bands, and cross-layer overlaps (no domain constants). */
+    segmentRelations(opts?: SegmentRelationsOpts): SegmentRelationsResult;
+    /** Fast PaperSpace viewport clip polygons (`clip_model_bbox`), scale ratios, and `frozen_layers_in_vp` (pass `{ layout: 'all' }` across all sheets). */
+    viewports(opts?: { layout?: string }): ViewportInfo[];
     decompile(opts?: { include_hidden?: boolean; include_hidden_layers?: boolean; include_entities?: boolean; include_code?: boolean }): { snapshot_version: string; layout: string; units: string; layers: any[]; blocks: any[]; entities: any[]; code: string; structure: Record<string, any>; loss_report: { lossy: boolean; replayable: boolean; emitted_entity_count: number; emitted_block_count: number; skipped_count: number; skipped_by_type: Record<string, number> } };
     /** Lift drawing entities into a live parametric ConstructionIR dependency graph. */
     decompileIR(opts?: { include_hidden?: boolean }): ConstructionIR;

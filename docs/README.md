@@ -13,6 +13,7 @@ Start here for active architecture standards, specifications, benchmarks, and re
 - [`roadmap.md`](./roadmap.md) — Product & engine roadmap
 - [`agent_requirements.md`](./agent_requirements.md) — Agent task contracts (`T4`/`T5`/`T6`)
 - [`benchmark_public_dwg_suite.md`](./benchmark_public_dwg_suite.md) — Public DWG regression suite
+- [`ai-qto-playbook.md`](./ai-qto-playbook.md) — AI × CAD 工程算量标准清单与避坑工作流（天地墙 / 视口 / 去重 / 计价口径互补）
 - [`takeoff-architecture-and-benchmark.md`](./takeoff-architecture-and-benchmark.md) — Quantity takeoff architecture & benchmark
 - [`engine_eval.md`](./engine_eval.md) — Dual-engine comparison guide
 - [`layer_review.md`](./layer_review.md) — Layer-level audit notes

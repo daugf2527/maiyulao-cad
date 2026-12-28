@@ -665,7 +665,8 @@ pub(super) fn build_handle_trace(
             }
         }
         "entities" | "rawEntities" | "texts" | "dimensions" | "inserts" | "loops" | "segments"
-        | "duplicateSegments" | "query" | "measure" | "inspect" => {
+        | "duplicateSegments" | "segmentRelations" | "viewports" | "query" | "measure"
+        | "inspect" => {
             let flt = format_query_filters(args.first().and_then(Value::as_object));
             format!("{method}({flt})")
         }
@@ -677,8 +678,15 @@ pub(super) fn build_handle_trace(
     } else if let Some(val) = json_out {
         match method {
             "summary" => summarize_summary_output(val),
-            "entities" | "rawEntities" | "texts" | "inserts" | "segments" | "duplicateSegments" => {
+            "entities" | "rawEntities" | "texts" | "inserts" | "segments" | "duplicateSegments"
+            | "viewports" => {
                 summarize_rows_output(val, "rows", false)
+            }
+            "segmentRelations" => {
+                let raw = val.get("raw_len").and_then(Value::as_f64).unwrap_or(0.0);
+                let uniq = val.get("unique_len").and_then(Value::as_f64).unwrap_or(0.0);
+                let paired = val.get("paired_face_len").and_then(Value::as_f64).unwrap_or(0.0);
+                TraceOutput::Text(format!("raw={raw:.1},uniq={uniq:.1},paired={paired:.1}"))
             }
             "dimensions" => summarize_rows_output(val, "rows", true),
             "loops" => summarize_rows_output(val, "loops", false),

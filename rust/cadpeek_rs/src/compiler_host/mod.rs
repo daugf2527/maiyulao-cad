@@ -15,6 +15,7 @@ mod pdf_ai_handoff;
 pub mod pdf_import;
 mod render_call;
 mod room_measure;
+mod segment_relations;
 mod sketch_dm;
 mod sketch_solver;
 
