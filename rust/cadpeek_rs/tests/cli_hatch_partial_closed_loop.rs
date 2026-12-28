@@ -807,6 +807,31 @@ fn falsification_invalid_transforms_deletes_and_composite_loops_refuse_safely() 
         "rotating one edge of a 4-LINE composite boundary must be refused in strict mode"
     );
     assert!(!comp_out.exists());
+
+    // Every edge is translated, but by different deltas that push opposite edges
+    // past each other (bottom above top, right left of left), so no valid loop can
+    // be rebuilt. The partial recompute is tried first and must fail; the strict
+    // refusal must still name the root cause (the mismatched sibling transform)
+    // instead of only the internal loop-rebuild reason.
+    let skew_out = dir.path().join("composite_skew.dwg");
+    let skew_deltas = [[0.0, 150.0], [-150.0, 0.0], [0.0, -60.0], [10.0, 0.0]];
+    let skew_ops: Vec<Value> = line_handles
+        .iter()
+        .zip(skew_deltas)
+        .map(|(h, delta)| {
+            json!({
+                "op": "move",
+                "handle_hex": format!("{:X}", h.value()),
+                "etype": "LINE",
+                "delta": delta,
+            })
+        })
+        .collect();
+    let err = edit_with_mode(&comp_src, &skew_out, Value::Array(skew_ops), true)
+        .expect_err("non-uniform translation of every composite edge must be refused in strict mode");
+    assert!(err.contains("does not match sibling boundary transform"), "{err}");
+    assert!(err.contains("partial recompute"), "{err}");
+    assert!(!skew_out.exists());
 }
 
 #[test]

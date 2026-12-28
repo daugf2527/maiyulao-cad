@@ -543,6 +543,64 @@ fn uniform_boundary_similarity(
         .then_some(sim)
 }
 
+/// Names the root cause when *every* boundary of an associative HATCH was edited
+/// but not by one shared in-place similarity transform.
+///
+/// Such batches are first offered to the partial recompute (`hatch_loop::rebuild`),
+/// which can prove some non-uniform edits (e.g. independent closed loops). When that
+/// proof fails, the refusal must still report the user-facing cause, namely the
+/// missing or mismatched sibling transform, rather than only the internal reason
+/// of whichever loop rebuilder was tried. Returns `None` when some boundary is
+/// untouched (a genuine partial edit) or when the transforms are uniform.
+fn non_uniform_boundary_reason(
+    batch: &Batch,
+    h_hatch: Handle,
+    boundaries: &BTreeSet<Handle>,
+) -> Option<String> {
+    if !boundaries.iter().all(|h| batch.modified.contains(h)) {
+        return None;
+    }
+    let single = |bh: Handle| {
+        batch
+            .similarities
+            .get(&bh)
+            .copied()
+            .filter(|_| batch.touch_count(bh) == 1)
+    };
+    let &first_bh = boundaries.iter().next()?;
+    let Some(sim) = single(first_bh) else {
+        return Some(format!(
+            "associative HATCH {:X} requires co-transforming all {} boundary handles [{}]; missing in-place similarity transform on {:X}",
+            h_hatch.value(),
+            boundaries.len(),
+            format_handles(boundaries),
+            first_bh.value(),
+        ));
+    };
+    for &bh in boundaries {
+        match single(bh) {
+            Some(s) if s == sim => {}
+            None => {
+                return Some(format!(
+                    "associative HATCH {:X} requires co-transforming all {} boundary handles [{}]; missing in-place similarity transform on {:X}",
+                    h_hatch.value(),
+                    boundaries.len(),
+                    format_handles(boundaries),
+                    bh.value(),
+                ));
+            }
+            Some(_) => {
+                return Some(format!(
+                    "associative HATCH {:X} boundary {:X} transform does not match sibling boundary transform",
+                    h_hatch.value(),
+                    bh.value(),
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn propagate_hatches(
     original: &CadDocument,
     working: &mut CadDocument,
@@ -558,10 +616,21 @@ fn propagate_hatches(
             }
             let update = super::hatch_loop::rebuild(original, working, batch, h_hatch, &boundaries)
                 .map_err(|err| match err {
-                    crate::CadError::InvalidArgs(why) => crate::CadError::invalid_args(format!(
-                        "associative HATCH {:X} requires co-transforming all {} boundary handles [{}]: {why}",
-                        h_hatch.value(), boundaries.len(), format_handles(&boundaries)
-                    )),
+                    crate::CadError::InvalidArgs(why) => {
+                        match non_uniform_boundary_reason(batch, h_hatch, &boundaries) {
+                            Some(cause) => crate::CadError::invalid_args(format!(
+                                "{cause}; partial recompute of all {} boundary handles [{}] refused: {why}",
+                                boundaries.len(),
+                                format_handles(&boundaries),
+                            )),
+                            None => crate::CadError::invalid_args(format!(
+                                "associative HATCH {:X} requires co-transforming all {} boundary handles [{}]: {why}",
+                                h_hatch.value(),
+                                boundaries.len(),
+                                format_handles(&boundaries),
+                            )),
+                        }
+                    }
                     other => other,
                 })?;
             if original.get_entity(h_hatch) != working.get_entity(h_hatch) {
