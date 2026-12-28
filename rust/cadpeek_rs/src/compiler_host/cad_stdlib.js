@@ -1773,10 +1773,18 @@ class Drawing {
 
   toSpec() {
     this._assertUsable();
-    if (this._state !== "draft") {
+    if (this._state === "saved") {
+      throw new CoachError(
+        "COACH_SPEC_SAVED",
+        "toSpec() is unavailable after save(); call toSpec() before the first save(), or open the saved file"
+      );
+    }
+    if (this._state === "streamed") {
       throw new CoachError(
         "COACH_SPEC_STREAMED",
-        "toSpec() is unavailable after save() or after >2048 entities were streamed to the native session"
+        "toSpec() is unavailable because content already moved to the native session. This happens at " +
+          __DRAWING_CHUNK_SIZE + " queued entities, in autoLayoutLabels(), and in a save() that failed for another reason than its path. To write the drawing, call save(). If save() reports an invalid object, block, style or operation, close this drawing and draw it again",
+        { chunk_size: __DRAWING_CHUNK_SIZE }
       );
     }
     const layersMap = this._layers;

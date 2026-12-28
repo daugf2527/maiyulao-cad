@@ -280,6 +280,12 @@ declare namespace cad {
     polarArray(count: number, radius: number, cb?: (i: number, x: number, y: number, angleDeg: number) => void, opts?: { center?: Pt; startDeg?: number; stepDeg?: number }): Array<{ index: number; x: number; y: number; angleDeg: number }>;
     axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
     raw(specEntity: object): this;
+    /**
+     * The drawing as a JSON spec for `cad.create()`. Call it before the first `save()`; after that it throws `COACH_SPEC_SAVED`.
+     * It throws `COACH_SPEC_STREAMED` when content already moved to the native session: at 2048 queued entities, in
+     * `autoLayoutLabels()`, or in a `save()` that failed for another reason than its path. A closed drawing throws
+     * `COACH_DRAWING_CLOSED`, a released one `COACH_DRAWING_RELEASED`.
+     */
     toSpec(): object;
     /**
      * Writes the whole drawing to a new file. Draw more and save again, or save the same drawing as DXF and as DWG.

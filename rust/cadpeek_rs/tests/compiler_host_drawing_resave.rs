@@ -595,7 +595,111 @@ fn unsaved_objects_over_the_budget_are_an_error_after_all_saved_drawings_are_rel
     assert!(failed.contains("500000 objects") && failed.contains("close()"), "{failed}");
     assert!(ws.path().join("next.dxf").exists() && !ws.path().join("last.dxf").exists());
     let codes = dump(&ws.path().join("codes.dxf")).into_iter().find(|e| e.contains("COACH_")).expect("codes");
-    let (saved, released) = ("COACH_SPEC_STREAMED", "COACH_DRAWING_RELEASED");
+    let (saved, released) = ("COACH_SPEC_SAVED", "COACH_DRAWING_RELEASED");
     let expected = [saved, released, saved, released, released, "COACH_SPEC_STREAMED"].join(" ");
     assert!(codes.contains(&expected), "{codes}");
+}
+
+// ---- toSpec() ----
+
+#[test]
+fn to_spec_works_below_the_chunk_size_only() {
+    let ws = workspace();
+    let got = run(
+        ws.path(),
+        r#"const spec = (n) => {
+          const d = new cad.Drawing({ units: "mm" });
+          for (let i = 0; i < n; i++) d.line(0, i, 10, i);
+          try { return d.toSpec().entities.length; } catch (e) { return [e.code, e.message, e.detail.chunk_size]; }
+        };
+        return [spec(2047), spec(2048), spec(2049)];"#,
+    );
+    assert_eq!(got[0], 2047);
+    for streamed in [&got[1], &got[2]] {
+        assert_eq!((&streamed[0], &streamed[2]), (&json!("COACH_SPEC_STREAMED"), &json!(2048)));
+        assert_has(&streamed[1], "2048");
+        assert!(!streamed[1].as_str().unwrap().contains(">2048"), "{streamed}");
+    }
+}
+
+#[test]
+fn to_spec_names_auto_layout_labels_as_a_reason() {
+    let ws = workspace();
+    let got = run(
+        ws.path(),
+        r#"const d = new cad.Drawing({ units: "mm" });
+        d.line(0, 0, 10, 0);
+        d.autoLayoutLabels([{ id: "a", anchor: [0, 0], width: 4, height: 2 }]);
+        return err(() => d.toSpec());"#,
+    );
+    assert_has(&got, "COACH_SPEC_STREAMED");
+    assert_has(&got, "autoLayoutLabels()");
+}
+
+#[test]
+fn to_spec_still_works_after_the_path_of_a_small_drawing_was_occupied() {
+    let ws = workspace();
+    std::fs::write(ws.path().join("taken.dxf"), b"keep me").expect("write");
+    let got = run(
+        ws.path(),
+        r#"const d = new cad.Drawing({ units: "mm" });
+        d.layer("A").line(0, 0, 10, 0, { layer: "A" });
+        const failed = [err(() => d.save("taken.dxf")), err(() => d.save("a.png")), err(() => d.save())];
+        const spec = d.toSpec();
+        d.save("free.dxf");
+        return [failed, spec.entities.length, spec.layers.length, err(() => d.toSpec()), kinds("free.dxf")];"#,
+    );
+    for (n, text) in ["output already exists", ".dwg or .dxf", "requires output path"].iter().enumerate() {
+        assert_has(&got[0][n], text);
+    }
+    assert_eq!((&got[1], &got[2]), (&json!(1), &json!(1)));
+    assert_has(&got[3], "COACH_SPEC_SAVED");
+    assert_eq!(got[4], json!({"LINE": 1}));
+}
+
+#[test]
+fn to_spec_reports_a_save_only_after_a_file_was_written() {
+    let ws = workspace();
+    let got = run(
+        ws.path(),
+        r#"const d = new cad.Drawing({ units: "mm" });
+        d.line(0, 0, 10, 0);
+        const failed = err(() => d.save("free.dxf", { version: "AC9999" }));
+        const before = err(() => d.toSpec());
+        d.save("free.dxf");
+        return [failed, before, err(() => d.toSpec()), kinds("free.dxf")];"#,
+    );
+    assert_has(&got[0], "AC9999");
+    assert_has(&got[1], "COACH_SPEC_STREAMED");
+    assert_has(&got[1], "save()");
+    assert_has(&got[2], "COACH_SPEC_SAVED");
+    assert_eq!(got[3], json!({"LINE": 1}));
+}
+
+#[test]
+fn to_spec_never_returns_a_part_of_a_saved_drawing() {
+    let ws = workspace();
+    std::fs::write(ws.path().join("taken.dxf"), b"keep me").expect("write");
+    let got = run(
+        ws.path(),
+        r#"const seen = [];
+        for (const count of [1, 2100]) {
+          const d = new cad.Drawing({ units: "mm" });
+          for (let i = 0; i < count; i++) d.line(0, i, 10, i);
+          d.save("a" + count + ".dxf");
+          seen.push(err(() => d.toSpec()));
+          d.circle(5, 5, 2);
+          seen.push(err(() => d.toSpec()));
+          for (let i = 0; i < 2048; i++) d.circle(i, 5, 2);
+          seen.push(err(() => d.toSpec()));
+          err(() => d.save("taken.dxf"));
+          seen.push(err(() => d.toSpec()));
+        }
+        return seen;"#,
+    );
+    let seen = got.as_array().expect("codes");
+    assert_eq!(seen.len(), 8);
+    for text in seen {
+        assert_has(text, "COACH_SPEC_SAVED");
+    }
 }
