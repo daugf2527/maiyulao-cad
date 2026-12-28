@@ -1,49 +1,74 @@
-# 官方 AI 算量标准化 Workflow & 复制即用 Prompt 模板
+# 官方全专业 AI 算量标准 Workflow（1 份通用母版 + 4 张可插拔场景规则卡）
 
-> 本文档跟随 `skills/maiyulao-cad` 随 Claude Code / Codex / Cursor / Gemini CLI 插件一同分发。完整技术细则与标准对照表另见仓库 [`docs/ai-qto-playbook.md`](../../../docs/ai-qto-playbook.md)。
-
----
-
-## 一、直接复制使用的官方算量 Prompt（发给任意 AI 助手）
-
-### 中文通用版（适合装饰 / 建筑 / 天地墙 / 暖通水电工程算量）
-
-```text
-请使用 maiyulao-cad（优先通过 cad_eval）对图纸 `<图纸路径>` 进行可溯源工程算量。务必严格按以下 7 步接口顺序执行，严禁直接累加 HATCH 面积或把线段总长直接除以 2：
-
-1. 【定范围·防超载】先调 `const doc = cad.open(file)`、`doc.summary()` 与 `doc.viewports({ layout: "all" })`；确认图纸单位、所有布局及 PaperSpace 视口的 `clip_model_bbox` 与 `frozen_layers_in_vp`。若有 20+ 个布局，禁止直接跑 `cad.measure(file, { layout: "all" })`；若模型空间存在远距飞点图块，必须用目标视口 `clip_model_bbox` 作为后续 `bbox` 隔离过滤。
-2. 【验尺子·抓假标】调用 `cad.measure(file, { layout })` 与 `cad.audit(file, { layout })` 查看 `scale_source`、`total_net_area_m2`（若为 `null` 则必须停止猜测直接报错或改用可信标注反算）、`xref_status` 与 `degraded_hints`；再调 `doc.dimensions()` 列出所有 `is_overridden && Math.abs(mismatch_delta) > 1` 的篡改假标注。
-3. 【算天地·按图纹分组并集+范围裁剪】对地面/天棚等 `HATCH` 图层，先按 `(layer, hatch.pattern.name, color)` 分组（严禁同一图层多种图纹/材质直接混算），再对每组调用 `cad.booleanPolygons("union", groupHatches, [])` 得到去重净面积 `area` 与净周长 `perimeter`；若有科室/分区范围线图层，再用 `cad.booleanPolygons("intersection", hatches, scopePoly)` 精确空间裁剪。同时用 `doc.loops({ bbox })` 或房间名称检查"有房名却 0 填充"的漏算房间。
-4. 【拆线网·墙面/踢脚/饰面】对墙体与饰面线条图层，调用 `doc.segmentRelations({ layer, against_layer, parallel_gap, max_cap_len, against_max_gap, bbox })`，显式区分：短端封口线 `short_cap_len`、同层共线重叠 `collinear_dup_len`、双线平行成对墙中心线 `paired_centerline_approx_len`、单侧未配对长线 `unpaired_len` 与跨层紧贴重合量 `against_matched_len`。结合语义判断双面抹灰/单面贴砖，并将成品卫生间隔断、矮墙从全层高扣除。
-5. 【读做法·绑高差洞口】用 `doc.texts({ bbox })` 与 `cad.inspect(file)` 的表格提取层高、吊顶标高（含灯槽/窗帘盒展开）、墙裙高度及门窗表（如 `M/FM/C` 编号对应宽高与数量）。
-6. 【套口径·核对踢脚口径、不静默编造】明确依据当前项目适用的计价规则（例如 `GB/T 50854-2024` / `RICS NRM2` / `DIN 18350 VOB/C`）计算门窗洞扣减与侧壁处理；注意区分 `"（含踢脚）"`（多为单价含上卷踢脚、面积按水平投影计）与 `"单列踢脚线"`（使用 `perimeter` 另算）；任何未指定口径、缺少大样/净高、或未标定比例的数据，一律置入「待确认假设清单」，禁止自行脑补默认值。
-7. 【出截图·交闭环账】用 `cad.render(file, "qto-check.jpg", { layout, max_px: 1200, max_kb: 100, grid: true })` 抽检视口范围与图层，最后按「①已锁定口径与待确认清单 ②天地墙分项工程量表（含图层/句柄/计算式） ③漏填及假标注异常清单」三段格式输出。
-```
-
-### English / International Template (`cad_eval` Workflow Prompt)
-
-```text
-Perform an auditable quantity takeoff on `<drawing_path>` using `maiyulao-cad` (`cad_eval`). Follow this strict 7-step API call order and never sum raw `HATCH` areas or blindly divide raw line length by 2:
-
-1. Scope & Viewport Pinning: Call `cad.open(file)`, `doc.summary()`, and `doc.viewports({ layout: "all" })` first. Pin `clip_model_bbox` and `frozen_layers_in_vp` to isolate the target sheet zone from far-origin outliers, and avoid running `cad.measure(..., { layout: "all" })` on huge multi-layout files.
-2. Calibration & Anomaly Audit: Run `cad.measure` / `cad.audit` on the target layout (`scale_source`, `total_net_area_m2 === null` means uncalibrated — do NOT invent mm multipliers) and check `doc.dimensions()` for `is_overridden && Math.abs(mismatch_delta) > 1`.
-3. Slab / Ceiling Fill Deduplication: Query `doc.entities({ type: "HATCH", layer, bbox })`, group by `(layer, hatch.pattern.name, color)` before calling `cad.booleanPolygons("union", groupHatches, [])` (never mix distinct materials sharing one layer name!), intersect with zone boundary polylines via `cad.booleanPolygons("intersection", ...)` when splitting departments, report net `area`, `perimeter`, and overlap ratio, and cross-check unhatched rooms using `doc.loops({ bbox })` and room text labels.
-4. Wall / Finish Line Decomposition: Run `doc.segmentRelations({ layer, against_layer, parallel_gap, max_cap_len, against_max_gap, bbox })` to separate end-caps (`short_cap_len`), collinear duplicates (`collinear_dup_len`), double-line pairs (`paired_centerline_approx_len`), single-face runs (`unpaired_len`), and cross-layer overlaps (`against_matched_len`). Distinguish full-height walls vs single-face finishes vs partial-height partitions.
-5. Schedule & Height Binding: Read elevation/finish notes and door/window schedules from `doc.texts({ bbox })` and `cad.inspect()` tables.
-6. Explicit Standard Rules: Apply the requested measurement standard (`GB/T 50854-2024`, `RICS NRM2`, or `DIN 18350`) for openings/reveals, listing all missing heights or unconfirmed rules explicitly under "Assumptions & Unverified Items".
-7. Visual Spot-Check & Output: Inspect `cad.render(file, "qto-check.jpg", { max_px: 1200, max_kb: 100, grid: true })` and deliver quantities with `{ layer, sample_handles, formula, evidence_status }`.
-```
+> 本文档跟随 `skills/maiyulao-cad` 随 Claude Code / Codex / Cursor / Gemini CLI 插件一同分发。深度装饰/土建计价细节另见 [`docs/ai-qto-playbook.md`](../../../docs/ai-qto-playbook.md)。
+>
+> **设计原则**：AI 拿到任意 CAD 图纸后，先用 **通用母版**（Step 1~6）把视口、比例、点/线/面纯几何与表账核准；再根据图纸图层/图签**自动识别所属专业，按需只挂载下方 1~2 张场景规则卡**，避免拿建筑踢脚线逻辑去套水电、或拿水电逻辑漏掉建筑叠画填充。
 
 ---
 
-## 二、7 步接口调用决策流（防踩坑对照表）
+## 一、可直接复制使用的「全专业通用算量母版 Prompt」
 
-| 步骤 | 推荐接口调用 | 常见 AI 踩坑行为（禁止） | 正确判据与容错动作 |
+### 中文通用版（粘贴给 DeepSeek / Claude / Codex / Cursor 等任意 AI）
+
+```text
+请使用 maiyulao-cad（优先通过 cad_eval）对图纸 `<图纸路径>` 进行可溯源工程算量，并先识别专业、再挂载对应算量规则。严格遵守以下 6 步接口顺序，严禁把未核对的数据脑补成确定数值：
+
+1. 【定专业·锁视口·防超载】先调用 `const doc = cad.open(file)`、`doc.summary()` 与 `doc.viewports({ layout: "all" })`；根据 `layers`、`blocks` 和图签识别本图专业（建筑装修 / 机电安装 / 土建结构 / 市政园林 / 机械钢结构），仅激活对应规则卡（见下文卡片 A~D）。若有 20+ 布局，严禁直接跑 `cad.measure(file, { layout: "all" })`；必须以目标图纸所属 PaperSpace 视口的 `clip_model_bbox`（及排除 `frozen_layers_in_vp`）作为后续所有查询和算量的 `bbox` 边界，隔离备份图与远距飞点。
+2. 【验尺子·抓假标·查完整度】调用 `cad.measure(file, { layout })` 与 `cad.audit(file, { layout })` 检查 `scale_source`、`total_net_area_m2`（若为 `null` 禁止乱乘默认换算系数）、`xref_status` 与 `degraded_hints`；再调 `doc.dimensions()` 排查所有 `is_overridden && Math.abs(mismatch_delta) > 1` 的手工篡改假标注。
+3. 【点状构件·块计数与炸开巡检】调用 `doc.inserts({ bbox })` 与 `cad.measure(file, { only: "blocks", layout, bbox })` 统计设备/阀门/风口/门窗/紧固件等图块；核对是否存在图例模板自身被重复计入，或大量构件被炸开到 `0` 层未成块。
+4. 【线状通道·几何关系拆解】对墙线、风管双线、管线桥架、道路边线或结构梁线，调用 `doc.segmentRelations({ layer, against_layer, parallel_gap, max_cap_len, against_max_gap, bbox })`：剥离端头短封口线 `short_cap_len`、合并同层共线重画 `collinear_dup_len`、识别平行双线中心线长 `paired_centerline_approx_len` 与单线 `unpaired_len`，并核对跨层贴合重合量 `against_matched_len`。
+5. 【面状区域·按图纹分组并集与范围裁剪】对 `HATCH` 填充层（地面/吊顶/防水/铺装/绿化/截面），严禁直接 `sum(h.area)` 或盲目按整层合并；必须先按 `(layer, hatch.pattern.name, color)` 分组，再分别调用 `cad.booleanPolygons("union", groupHatches, [])` 拿去重净面积 `area` 与外环+洞口净周长 `perimeter`。若图内存在分区/科室范围闭合多段线，用 `cad.booleanPolygons("intersection", hatches, scopePoly)` 精确裁剪分区；再用 `doc.loops({ bbox })` 与房间/区域文字做未填充漏算交叉巡检。
+6. 【补隐藏维度·对表账·视觉抽检收口】用 `doc.texts({ bbox })` 和 `cad.inspect(file)` 原生表格提取 2D 平面未表达的维度（层高、立管高差、板厚/壁厚、密度单重、材料做法表、门窗/BOM 明细），按项目指定计价/算量口径核算；最后用 `cad.render(file, "qto-check.jpg", { layout, max_px: 1200, max_kb: 100, grid: true })` 抽检视口与图层。输出按「①识别专业与已锁定口径 ②分项工程量表（附图层/图纹/样本句柄/计算式） ③待确认假设与异常清单（假标注/未填充区/缺失高度或炸开符号）」三段呈现。
+```
+
+### Universal English Template (`cad_eval` Cross-Discipline Master Prompt)
+
+```text
+Perform an auditable, cross-discipline quantity takeoff on `<drawing_path>` via `maiyulao-cad` (`cad_eval`). Auto-detect the discipline first, apply the matching discipline rule card, and follow this strict 6-step API sequence without fabricating unverified defaults:
+
+1. Discipline, Layout & Viewport Pinning: Call `cad.open(file)`, `doc.summary()`, and `doc.viewports({ layout: "all" })`. Identify the discipline (`AEC/Interior`, `MEP`, `Structural/Civil/Landscape`, or `MCAD/Steel BOM`) from `layers`/`blocks`, avoid running `cad.measure(..., { layout: "all" })` on huge 20+ layout files, and use each target PaperSpace viewport's `clip_model_bbox` and `frozen_layers_in_vp` to isolate the working zone from far-origin outliers and backup copies.
+2. Calibration, Health & Fake-Dim Audit: Run `cad.measure` / `cad.audit` on the target layout (`scale_source`, `total_net_area_m2 === null` means uncalibrated — do NOT invent mm/scale multipliers) and inspect `doc.dimensions()` for `is_overridden && Math.abs(mismatch_delta) > 1`.
+3. Point Objects & Block Reconciliation: Query `doc.inserts({ bbox })` and `cad.measure(..., { only: "blocks" })`; exclude legend template frames and warn if symbols appear exploded onto layer `"0"`.
+4. Linear Runs & Double-Line Bands: Run `doc.segmentRelations({ layer, against_layer, parallel_gap, max_cap_len, against_max_gap, bbox })` to separate end-caps (`short_cap_len`), collinear duplicates (`collinear_dup_len`), double-line paired centerlines (`paired_centerline_approx_len`), unpaired runs (`unpaired_len`), and cross-layer overlaps (`against_matched_len`).
+5. Surface Fills & Zone Clipping: Query `doc.entities({ type: "HATCH", layer, bbox })`, group by `(layer, hatch.pattern.name, color)` (never mix distinct materials sharing one layer name or sum raw `h.area`), merge each group with `cad.booleanPolygons("union", groupHatches, [])` for net `area` and `perimeter`, intersect against closed zone boundary polylines when splitting sub-areas, and cross-check unhatched loops via `doc.loops({ bbox })`.
+6. Hidden Dimensions, Schedule Binding & Visual Check: Extract heights, riser/vertical drops, thicknesses, unit weights, and opening/BOM schedules from `doc.texts({ bbox })` and `cad.inspect()` tables, inspect `cad.render(..., { max_px: 1200, max_kb: 100, grid: true })`, and report outputs in three sections: (a) Locked Scope & Unverified Assumptions, (b) Itemized Quantities with `{ layer, pattern, sample_handles, formula }`, and (c) Anomalies (fake dims, missing hatches, missing schedule metadata).
+```
+
+---
+
+## 二、4 张可插拔场景规则卡（AI 根据图纸特征自动择卡挂载）
+
+### 卡片 A · 建筑装饰 / 室内天地墙（识别特征：`天棚/吊顶/地面/填充/墙/门窗/踢脚/饰面`）
+1. **混层图纹必拆**：同一「地面/天棚填充」图层内常靠 `hatch.pattern.name` + `color` 区分不同材料（如 PVC 拼花带 vs 橡胶卷材 vs 防滑地砖）；必须先分组算并集，再对照渲染图和图例把跨层同材质（如走廊拼花+主区铺装）合并。
+2. **用范围线多边形精确分科室/分区**：发现「范围线/分区框」闭合多段线时，务必用 `cad.booleanPolygons("intersection", hatches, scopePoly)` 算各区面积。
+3. **分清 `"含踢脚"` 口径**：清单注明「某材料（含踢脚，上卷 100mm）」且未单列踢脚线项时，上卷踢脚通常包含在综合单价中、面积按净地坪投影计（**勿擅自再加 `周长 × 0.12m`**）；仅单列踢脚项时用 `perimeter`。
+4. **双面墙 vs 单面贴砖 & 成品隔断**：用 `doc.segmentRelations()` 区分砌体/双面粉刷（`2 × 中心线 - 门窗洞`）与单侧内皮贴砖（仅计单侧）；**成品卫生间隔断、矮墙**严禁按全层高 `3.0m+` 计算，必须单列大样高度或标待确认。
+5. **计价规范三选一明示**：执行 `GB/T 50854-2024`（小孔 `≤0.3m²` 常见规则、块料按图示尺寸与侧壁口径）、`RICS NRM2`（`>0.5m²` 扣减分界）或 `DIN 18350 VOB/C`（`≤2.5m²` 门限），必须与用户锁定口径。
+
+### 卡片 B · 机电安装 MEP（识别特征：`风管/DUCT/送风/排风/水管/给水/排水/消火栓/桥架/照明/配电`）
+1. **点状计数防炸开 & 扣图例**：先看 `doc.inserts()` 是否命中目标风口/阀门/灯具/开关/消火栓；若 `0` 层实体极多且关键图块为 `0`，**明确预警存在炸开图元盲区**，不可把 `0` 个块直接报成「工程量 = 0」；统计全图时扣减图例表自带的模板块实例。
+2. **线状管网按系统图层 + 规格分组**：用 `doc.segmentRelations({ layer, parallel_gap, collinear_tol, bbox })` 对给排水管/电气线管/桥架去除同层重画；对**双线矩形通风管道**配 `parallel_gap` 提取 `paired_centerline_approx_len` 作中心线长度，结合附近 `doc.texts()` 里的尺寸标注（如 `800×320`）换算风管展开铁皮面积，并用 `against_layer` 核对保温/套管重叠。
+3. **强制补齐 2D 缺失的第三维（防系统性漏算 20%~40%）**：2D 平面图看不到**立管垂直高差、过梁上翻/下弯、配电箱半周长预留、卫生洁具支管短竖管**——必须从 `doc.texts()` 的楼层标高/设计说明/系统图提取立管高度并单列计算式，无系统图支撑时在「待确认清单」按管井/立管标记。
+
+### 卡片 C · 土建结构 / 市政园林与总图（识别特征：`AXIS/Column/Beam/Slab/排水沟/绿化/铺装/路沿石/检查井`）
+1. **大坐标与斜交地形防丢精度**：`maiyulao-cad` 底层布尔引擎与线段分析均带局部原点平移，可直接输入坐标较大的测绘/总图；但必须先通过 `doc.summary()` 与 `doc.viewports()` 排查图幅外坐标图框飞点。
+2. **面域与线性收边**：广场铺装、绿化种植土、屋面防水用 `cad.booleanPolygons("union", ...)` 算严格去重净面积；**路沿石 / 花池压顶 / 散水外边线 / 路面标线长度**可直接读取同组并集结果的 `perimeter`（无内部分块接缝冗余）。
+3. **土建构件扣减核对**：核查 `Column` 柱占位、`Shaft` 井道洞口是否已从现浇板/垫层填充中镂空（查 `hatch.boundary_loops` 中 `hole` 数量）；结合结构总说明里的板厚/梁高与配筋表（`KL/KZ`），缺失截面或标高时显式标为待确认。
+
+### 卡片 D · 机械零件 / 钢结构详图 BOM（识别特征：`PART/BOLT/WELD/H1..Hn/剖面/明细栏/PMI/件号`）
+1. **单件与截面净面积/理论重**：优先提取闭合轮廓与内孔（`HATCH` `outer - holes` 或 `doc.loops()`/`cad.measure`），得到净截面积、外周长（切割路径长度基准）及孔径分布（`doc.entities({ type: "CIRCLE" })` 分半径聚合）。
+2. **图块 BOM 与明细表自动对账**：先调 `cad.measure(file, { only: "blocks" })` 和 `doc.inserts()` 核对标准件/螺栓/焊点符号实例数，并与 `cad.inspect()` 抽取出的图内标题栏/明细表（`tables`）逐项交叉比对件数与规格；存在多视图（主/俯/左/剖面）同时画同一零件时，**必须按视图区域 `bbox` 隔离后再数孔或测边长**，严防三视图重复统计 3 倍。
+3. **精度与加工要求体检**：用 `cad.audit(file, { domain: "mcad" })` 和 `doc.dimensions()` 检查是否存在被人为篡改的假公差标注；表面粗糙度、焊缝脚高、材料密度/板厚未从明细表识别到时明示列出。
+
+---
+
+## 三、通用 6 步接口调用防踩坑速查
+
+| 步骤 | 首选 `cad_eval` 调用 | 高频踩坑（严禁） | 正确做法 |
 |---|---|---|---|
-| **Step 1** | `doc.summary()` + `doc.viewports({ layout: "all" })` | 看到有 PaperSpace 就直接 `cad.measure(f, { layout: "all" })`，或直接信 `Model` 超大 `bbox` | 多布局先用 `doc.viewports({ layout: "all" })` 毫秒取视口边界 `clip_model_bbox`，再逐区裁剪扫描 |
-| **Step 2** | `cad.audit()` + `doc.dimensions()` | 无视 `total_net_area_m2: null`，自己按 `1:100` 或 `mm` 乱乘 | 先核 `scale_source` 和 `is_overridden`；假标注超限立即警告并暂停采信尺寸文字 |
-| **Step 3** | `doc.entities({ type: "HATCH", bbox })` 按 `(layer, pattern, color)` 分组 → `cad.booleanPolygons("union")` + 范围框 `intersection` | 只按层名汇总 `sum(h.area)`，把同层不同图纹的多种材质混算，或没用范围线多边形精确分科室 | 并集给出精确净 `area` 与外框/内洞 `perimeter`；跨层同材质（结合渲染图和图例）后再合并，并用闭合范围线交集裁剪 |
-| **Step 4** | `doc.segmentRelations({ layer, against_layer, parallel_gap, max_cap_len, bbox })` | 全图线长 `rawLen / 2`，误把 200mm 封口线/重画线/单侧瓷砖当双面墙 | 按 `paired_centerline_approx_len`、`unpaired_len`、`short_cap_len`、`against_matched_len` 分列核算 |
-| **Step 5** | `doc.loops({ bbox })` + `doc.texts({ bbox })` | 只算已有 `HATCH`，漏掉没画填充的卫生间/井道/走廊 | 用 `doc.pointInLoop()` 或 bbox 相交反查房间文字是否落在已有 HATCH 内，列出漏填清单 |
-| **Step 6** | `cad.inspect()` 原生表格 + `doc.texts()` 关键字检索 | 硬套 `3.0m` 层高或把 `1.9m` 厕所隔断当砌体墙 | 按做法表/门窗表分房间绑定高度与洞口尺寸；缺做法表标 `待核实` |
-| **Step 7** | `cad.render(..., { max_px: 1200, max_kb: 100, grid: true })` | 不看图只吐 JSON，视口冻结层/天正未转 T3 实体全部算漏却不自知 | 一图一查 `frozen_layers_in_vp` + 网格截图标尺确认几何与文字完整可见 |
+| **1** | `doc.summary()` + `doc.viewports({ layout: "all" })` | 看到有 PaperSpace 就直接 `cad.measure(f, { layout: "all" })`，或忽视备份图框/多视图重复投影 | 多布局秒取视口 `clip_model_bbox` 与 `frozen_layers_in_vp`；单零件多视图或分科室用 `bbox` 隔离 |
+| **2** | `cad.audit()` + `doc.dimensions()` | `total_net_area_m2: null` 时脑补毫米换算；盲信文字改写的假标注 | 查 `scale_source` 和 `is_overridden && Math.abs(mismatch_delta) > 1` |
+| **3** | `doc.inserts({ bbox })` + `cad.measure({ only: "blocks" })` | 漏扣图例表里的示例块；`0` 层炸开图元直接当成数量 0 | 对账 `inspect` 图例表；炸开风险显式告警 |
+| **4** | `doc.segmentRelations({ layer, against_layer, parallel_gap, max_cap_len, bbox })` | 整层线长粗暴 `÷ 2`；双线风管/双线墙/单面线混算 | 按 `paired_centerline_approx_len`、`unpaired_len`、`short_cap_len`、`against_matched_len` 分列 |
+| **5** | `doc.entities({ type: "HATCH", bbox })` 按 `(layer, pattern, color)` 分组 → `booleanPolygons("union")` | 只按层名汇总 `sum(h.area)`，或同一层混装多种材料图纹直接加和 | 按图纹+颜色拆组去重；有范围线多边形时再用 `intersection` 裁剪；再用 `doc.loops()` 查漏填 |
+| **6** | `doc.texts({ bbox })` + `cad.inspect()` 表格 + `cad.render(..., { max_px: 1200, max_kb: 100, grid: true })` | 不看图、不补立管/层高/板厚等 2D 缺失第三维直接吐总价 | 补齐表账与三维系数；无表支撑参数一律入「待确认清单」并附图验证 |

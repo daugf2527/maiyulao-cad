@@ -185,7 +185,7 @@ const PROMPTS: [Prompt; 6] = [
                 call: None,
             },
             Step {
-                text: "For linear bands and overlay strips, run doc.segmentRelations({ layer, against_layer, parallel_gap, max_cap_len, bbox }) to separate short caps, collinear duplicates, paired opposite faces (half of paired_face_len for centerlines), unpaired single runs, and cross-layer overlaps.",
+                text: "For linear bands and point blocks, run doc.segmentRelations({ layer, against_layer, parallel_gap, max_cap_len, bbox }) to separate short caps, collinear duplicates, paired opposite faces (half of paired_face_len for centerlines), unpaired runs, and cross-layer overlaps, alongside doc.inserts({ bbox }) for symbol counts (excluding legend templates and warning on layer 0 explosions).",
                 call: None,
             },
             Step {

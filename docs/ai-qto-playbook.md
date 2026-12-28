@@ -1,6 +1,6 @@
-# AI × Maiyulao CAD 工程算量标准清单（天地墙 / 装饰 / 平面核量互补指南）
+# AI × Maiyulao CAD 工程算量标准清单（全专业通用底座 + 装饰/MEP/市政/机械扩展）
 
-> **给使用本工具的 AI Agent 与造价/设计工程师**：本清单把国际/国内计价标准（`GB/T 50854-2024`、`RICS NRM2`、`DIN 18350 VOB/C`、`buildingSMART IFC`）、工程造价实战（广联达/CAD 算量）以及近期 CAD 理解论文中的核心避坑思路，拆解为 **可直接用 `cad_eval` 执行的 8 步核对流**。
+> **给使用本工具的 AI Agent 与造价/设计工程师**：如果只需要复制即用的 **「1 份全专业通用母版 Prompt + 4 张可插拔场景规则卡」**，请直接看随 Skill 分发的 [`skills/maiyulao-cad/references/qto-workflow.md`](../skills/maiyulao-cad/references/qto-workflow.md)。本文档重点展开建筑装饰天地墙的计价规范与实图核对细节，并在文末附带跨专业规则卡索引。
 >
 > 核心原则：**Rust 内核只提供"绝对保真的纯几何算子与视口/图层元数据"，绝不把行业定额或硬编码毫米阈值塞进内核；AI 负责识别业务语义、选视口、绑做法、套口径、并把无法从图纸闭环的缺口显式标为"待确认"。**
 
@@ -188,7 +188,20 @@ return {
 
 ---
 
-## 四、参考依据与规范来源
+## 四、跨专业可插拔规则卡索引（换场景用哪一套？）
+
+除上述建筑装饰天地墙明细流程外，其他常见专业可按 [`skills/maiyulao-cad/references/qto-workflow.md`](../skills/maiyulao-cad/references/qto-workflow.md) 的对应卡片切换口径：
+
+| 专业场景 | 核心调用原语 | 关键避坑重点 |
+|---|---|---|
+| **建筑装饰 / 天地墙**（卡片 A） | `(layer, pattern, color)` 分组 `booleanPolygons` + 范围线交集 + `segmentRelations()` | 同层混装多图纹材质拆组、含踢脚单价 vs 面积区分、卫生间隔断不按全层高、明确国标/RICS/DIN 扣洞规则 |
+| **机电安装 MEP**（卡片 B） | `doc.inserts()` + `cad.measure({ only: "blocks" })` + `segmentRelations()` 管道/双线矩形风管中心线 | 扣减图例示例块、预警 `0` 层炸开图元漏数、**从系统图/标高说明补算平面图缺失的立管/上翻/预留长度** |
+| **土建结构 / 市政园林**（卡片 C） | `doc.viewports()` + `cad.booleanPolygons("union")`（含 `hole` 镂空与 `perimeter`） | 利用 `perimeter` 算路沿石/散水压顶、核验柱/井道在板面中是否镂空、`KL/KZ` 明细表高差对接 |
+| **机械 / 钢构 BOM**（卡片 D） | `cad.audit({ domain: "mcad" })` + `doc.inserts()` + `entities({ type: "CIRCLE" })` + 明细栏 | **多视图（主/俯/左）必须按视图框 `bbox` 隔离后再计数与测边长**，与图内 BOM 明细表逐项对账 |
+
+---
+
+## 五、参考依据与规范来源
 
 - **国家标准与计价规范**：`GB/T 50854-2024`（房屋建筑与装饰工程工程量计算标准）、`GB/T 50500-2024`（建设工程工程量清单计价标准）
 - **国际算量与 BIM 准则**：`buildingSMART IFC 4.3`（`IfcRelSpaceBoundary` 1st/2nd-level 空间边界定义）、`RICS NRM2`（New Rules of Measurement 2）、`DIN 18350 VOB/C`
