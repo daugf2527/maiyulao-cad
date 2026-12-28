@@ -169,7 +169,11 @@ impl Runtime {
     /// The JSON report of an uncaught throw, for the host and the AI.
     fn error_report(&self, value: &VmValue, at: &Location) -> Value {
         let message = super::js_value::to_string(&self.heap, value).unwrap_or_else(|_| "uncaught exception".into());
-        let mut report = match self.heap.to_json(value) {
+        let exported = self
+            .heap
+            .to_json(value)
+            .or_else(|_| self.heap.to_diagnostic_json(value));
+        let mut report = match exported {
             Ok(Value::Object(object)) => Value::Object(object),
             Ok(other) => json!({"message":message.clone(),"thrown":other}),
             Err(_) => json!({"message":message.clone()}),

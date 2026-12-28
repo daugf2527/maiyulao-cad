@@ -59,7 +59,7 @@ d.hatch(
   }}
 );
 d.text([100, 3100], "DXF SPEC GATE", {{ layer: "ANNO", height: 120, justify: "center" }});
-d.mtext([100, 2700], "Line one\\\\PLine two", {{ layer: "ANNO", height: 100, width: 1200 }});
+d.mtext([100, 2700], "Line one\\nLine two", {{ layer: "ANNO", height: 100, width: 1200 }});
 d.linearDim([0, 0], [4000, 0], {{ layer: "ANNO", offset: -400, style: "CHILD_SPEC" }});
 d.leader([[1000, 1000], [1400, 1400]], {{ layer: "ANNO" }});
 d.wipeout([[500, 500], [700, 500], [700, 700], [500, 700]], {{ layer: "GEOM" }});

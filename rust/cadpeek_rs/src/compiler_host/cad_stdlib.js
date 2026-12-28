@@ -4,15 +4,33 @@ const __native = require("__cad_native");
 // Only a traced run asks which line of the script draws each entity.
 const __TRACE_LINES = __native.sourceLine() !== null;
 
-class CoachError {
+class CoachError extends Error {
   constructor(code, message, detail) {
+    const msg = message || "CAD coach error";
+    super(msg);
     this.name = "CoachError";
     this.code = code || "COACH_ERROR";
-    this.message = message || "CAD coach error";
+    this.message = msg;
     if (detail !== undefined) {
       this.detail = detail;
     }
   }
+}
+
+function __cloneSpecValue(v) {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) {
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = __cloneSpecValue(v[i]);
+    return out;
+  }
+  const out = {};
+  const keys = Object.keys(v);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    out[k] = __cloneSpecValue(v[k]);
+  }
+  return out;
 }
 
 function __isFiniteNum(v) {
@@ -396,7 +414,28 @@ const __DRAWING_CHUNK_SIZE = 2048;
 
 class Drawing {
   constructor(opts) {
+    __checkKeys("Drawing", opts, [
+      "units", "version", "dwg_version", "max_entities", "max_geometry_budget",
+      "font_file", "bigfont_file", "big_font_file", "dimension_height",
+      "point_display_mode", "point_display_size", "wipeout_frame", "_collector",
+    ]);
     const o = opts || {};
+    if (o.max_entities !== undefined && o.max_entities !== null) {
+      if (!__isFiniteNum(o.max_entities) || !Number.isInteger(o.max_entities) || o.max_entities <= 0 || o.max_entities > 500000) {
+        throw new CoachError("COACH_INVALID_OPTIONS", "Drawing.max_entities must be an integer in 1..=500000", {
+          actual: o.max_entities,
+          allowed: "1..=500000",
+        });
+      }
+    }
+    if (o.max_geometry_budget !== undefined && o.max_geometry_budget !== null) {
+      if (!__isFiniteNum(o.max_geometry_budget) || !Number.isInteger(o.max_geometry_budget) || o.max_geometry_budget <= 0 || o.max_geometry_budget > 5000000) {
+        throw new CoachError("COACH_INVALID_OPTIONS", "Drawing.max_geometry_budget must be an integer in 1..=5000000", {
+          actual: o.max_geometry_budget,
+          allowed: "1..=5000000",
+        });
+      }
+    }
     this.units = o.units || "mm";
     this.version = typeof o.version === "string"
       ? o.version
@@ -549,9 +588,10 @@ class Drawing {
       throw new CoachError("COACH_INVALID_STYLE", "dimStyle name must be a non-empty string");
     }
     const o = opts || {};
-    __checkKeys("dimStyle", opts, ["based_on", "text_height", "arrow_size", "arrow_type", "extension_offset", "extension_length", "text_gap", "decimals"]);
+    __checkKeys("dimStyle", opts, ["based_on", "scale", "text_height", "arrow_size", "arrow_type", "extension_offset", "extension_length", "text_gap", "decimals"]);
     const spec = { name: name };
     if (typeof o.based_on === "string" && o.based_on.trim()) spec.based_on = o.based_on;
+    if (o.scale !== undefined) spec.scale = __checkPos(o.scale, "dimStyle.scale");
     if (o.text_height !== undefined || !spec.based_on) {
       spec.text_height = __checkPos(o.text_height, "dimStyle.text_height");
     }
@@ -1643,29 +1683,32 @@ class Drawing {
     if (this._streamed) {
       throw new CoachError(
         "COACH_SPEC_STREAMED",
-        "toSpec() is unavailable after entities were flushed to the native session (>2048 entities)"
+        "toSpec() is unavailable after save() or after >2048 entities were streamed to the native session"
       );
     }
     const layersMap = this._layers;
     const layers = this._layerOrder.map(function (name) {
-      return layersMap[name];
+      return __cloneSpecValue(layersMap[name]);
     });
     const spec = {
       units: this.units,
       layers: layers,
-      entities: this._entities,
+      entities: __cloneSpecValue(this._entities),
     };
     if (typeof this.version === "string" && this.version.length > 0) spec.version = this.version;
-    if (this._blocks.length > 0) spec.blocks = this._blocks;
-    if (this._operations.length > 0) spec.operations = this._operations;
-    if (this._linetypes.length > 0) spec.linetypes = this._linetypes;
-    if (this._dimensionStyles.length > 0) spec.dimension_styles = this._dimensionStyles;
-    if (this._textStyles.length > 0) spec.text_styles = this._textStyles;
-    if (this._layouts.length > 0) spec.layouts = this._layouts;
+    if (this._blocks.length > 0) spec.blocks = __cloneSpecValue(this._blocks);
+    if (this._operations.length > 0) spec.operations = __cloneSpecValue(this._operations);
+    if (this._linetypes.length > 0) spec.linetypes = __cloneSpecValue(this._linetypes);
+    if (this._dimensionStyles.length > 0) {
+      spec.dimension_styles = __cloneSpecValue(this._dimensionStyles);
+    }
+    if (this._textStyles.length > 0) spec.text_styles = __cloneSpecValue(this._textStyles);
+    if (this._layouts.length > 0) spec.layouts = __cloneSpecValue(this._layouts);
     return spec;
   }
 
   save(outPath, opts) {
+    __checkKeys("save", opts, ["version", "dwg_version", "include_entities", "include_changes"]);
     if (this._collector) {
       return __native.compileDrawing(this.toSpec(), outPath, opts || {});
     }
@@ -1953,6 +1996,7 @@ class EditTransaction {
   leader(points, opts) { return this._collect(function (t) { t.leader(points, opts); }); }
   multileader(points, at, value, opts) { return this._collect(function (t) { t.multileader(points, at, value, opts); }); }
   table(at, cells, opts) { return this._collect(function (t) { t.table(at, cells, opts); }); }
+  linearDim(p1, p2, optsOrX2, y2, opts) { return this._collect(function (t) { t.linearDim(p1, p2, optsOrX2, y2, opts); }); }
   alignedDim(p1, p2, opts) { return this._collect(function (t) { t.alignedDim(p1, p2, opts); }); }
   radialDim(targetOrCenter, optsOrRim, opts) { return this._collect(function (t) { t.radialDim(targetOrCenter, optsOrRim, opts); }); }
   diameterDim(targetOrCenter, optsOrRim, opts) { return this._collect(function (t) { t.diameterDim(targetOrCenter, optsOrRim, opts); }); }
@@ -2196,7 +2240,10 @@ class DrawingDoc {
   pointInLoop(x, y, opts) { return this._h.pointInLoop(x, y, opts || {}); }
   segments(opts) { return this._h.segments(opts || {}); }
   duplicateSegments(opts) { return this._h.duplicateSegments(opts || {}); }
-  decompile(opts) { return this._h.decompile(opts || {}); }
+  decompile(opts) {
+    __checkKeys("decompile", opts, ["include_hidden", "include_hidden_layers", "include_entities", "include_code"]);
+    return this._h.decompile(opts || {});
+  }
   decompileIR(opts) { return new ConstructionIR(__native.irLoad(this._h.decompileIR(opts || {}))); }
   beginEdit() {
     if (typeof this.path === "string" && /\.pdf$/i.test(this.path)) {
@@ -2290,6 +2337,13 @@ class Sketch {
   }
 
   point(id, x, y, opts) {
+    __checkKeys("Sketch.point", opts, ["fixed", "fixedX", "fixedY"]);
+    if (!__isFiniteNum(x) || !__isFiniteNum(y)) {
+      throw new CoachError("COACH_INVALID_POINT", "Sketch.point coordinates must be finite numbers", {
+        id: String(id),
+        actual: [x, y],
+      });
+    }
     const o = opts || {};
     const p = { id: String(id), x: x, y: y };
     if (o.fixed) p.fixed = true;
@@ -2310,6 +2364,8 @@ class Sketch {
   }
 
   circle(id, center, radius, opts) {
+    __checkKeys("Sketch.circle", opts, ["fixedRadius", "layer"]);
+    __checkPos(radius, "Sketch.circle radius");
     const o = opts || {};
     const c = { id: String(id), center: String(center), radius: radius };
     if (o.fixedRadius) c.fixedRadius = true;
@@ -2907,6 +2963,7 @@ return {
   ConstructionIR: ConstructionIR,
   snap: snap,
   open: function (path, opts) {
+    __checkKeys("open", opts, ["layout", "auto_rotate", "include_hidden", "include_hidden_layers", "max_file_bytes"]);
     return new DrawingDoc(__native.open(path, opts || {}));
   },
   createHistory: createHistory,

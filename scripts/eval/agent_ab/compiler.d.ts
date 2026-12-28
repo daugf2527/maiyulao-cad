@@ -184,7 +184,7 @@ declare namespace cad {
     pointInLoop(x: number, y: number, opts?: { layer?: string | string[] }): { inside: boolean; loop_index: number | null; area: number | null };
     segments(opts?: { layer?: string | string[]; include_hidden?: boolean }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
     duplicateSegments(opts?: { layer?: string | string[]; tol?: number }): DuplicateSegmentGroup[];
-    decompile(opts?: { include_hidden?: boolean }): { snapshot_version: string; units: string; layers: any[]; blocks: any[]; entities: any[]; code: string };
+    decompile(opts?: { include_hidden?: boolean; include_hidden_layers?: boolean; include_entities?: boolean; include_code?: boolean }): { snapshot_version: string; layout: string; units: string; layers: any[]; blocks: any[]; entities: any[]; code: string; structure: Record<string, any>; loss_report: { lossy: boolean; replayable: boolean; emitted_entity_count: number; emitted_block_count: number; skipped_count: number; skipped_by_type: Record<string, number> } };
     /** Lift drawing entities into a live parametric ConstructionIR dependency graph. */
     decompileIR(opts?: { include_hidden?: boolean }): ConstructionIR;
     beginEdit(): EditTransaction;
@@ -213,7 +213,7 @@ declare namespace cad {
     layer(name: string, opts?: { color?: number; rgb?: [number, number, number]; linetype?: string; lineweight?: number | string; transparency?: number | string; plot?: boolean }): this;
     linetype(name: string, pattern: number[], opts?: { description?: string }): this;
     /** Default `decimals` is `3`; pass `decimals: 0` for integer annotations. Supports `based_on` inheritance when enabled. */
-    dimStyle(name: string, opts: { based_on?: string; text_height?: number; arrow_size?: number; arrow_type?: string; extension_offset?: number; extension_length?: number; text_gap?: number; decimals?: number }): this;
+    dimStyle(name: string, opts: { based_on?: string; scale?: number; text_height?: number; arrow_size?: number; arrow_type?: string; extension_offset?: number; extension_length?: number; text_gap?: number; decimals?: number }): this;
     textStyle(name: string, opts?: { font_file?: string; bigfont_file?: string; big_font_file?: string; width_factor?: number }): this;
     layout(name: string, paperMm: Pt, viewports: Array<{ locked?: boolean; center: Pt; size: Pt; view_center: Pt; view_height?: number; scale?: number }>, opts?: { plot_lineweights?: boolean; plot_scale?: string; plot_style?: string; plot_offset_mm?: Pt }): this;
     line(x1: number | PtLike, y1: number | PtLike, x2?: number | CommonOpts, y2?: number, opts?: CommonOpts): this;
@@ -309,6 +309,7 @@ declare namespace cad {
     leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
     table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; layer?: string; color?: number }): this;
+    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
     alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
     diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
@@ -394,6 +395,8 @@ declare namespace cad {
     lines: Record<string, { p0: Pt; p1: Pt; length: number }>;
     circles: Record<string, { center: Pt; radius: number }>;
     arcs: Record<string, { center: Pt; start: Pt; end: Pt; radius: number; start_deg: number; end_deg: number }>;
+    ellipses: Record<string, { center: Pt; major_axis: Pt; ratio: number }>;
+    splines: Record<string, { control_points: Pt[]; degree: number; closed: boolean }>;
     primitives: Array<Record<string, any>>;
     dof: {
       status?: "fully_constrained" | "underconstrained" | "redundant" | "mixed_over_and_under" | "conflicting" | "failed" | "solved_no_dof_analysis";
@@ -439,8 +442,8 @@ declare namespace cad {
     midpoint(line: string, point: string, opts?: SketchConstraintOpts): this;
     pointLineDistance(point: string, line: string, value: number, opts?: SketchConstraintOpts): this;
     symmetric(axis: string, p0: string, p1: string, opts?: SketchConstraintOpts): this;
-    tangent(line: string, circle: string, opts?: string | (SketchConstraintOpts & { side?: "any" | "left" | "right" })): this;
-    circleTangent(c0: string, c1: string, opts?: string | (SketchConstraintOpts & { side?: "any" | "external" | "internal" })): this;
+    tangent(line: string, circle: string, opts?: string | (SketchConstraintOpts & { side?: "auto" | "left" | "right" })): this;
+    circleTangent(c0: string, c1: string, opts?: string | (SketchConstraintOpts & { side?: "auto" | "exterior" | "interior" })): this;
     pointOnArc(arc: string, point: string, opts?: SketchConstraintOpts): this;
     arcLength(arc: string, value: number, opts?: SketchConstraintOpts): this;
     arcAngle(arc: string, degrees: number, opts?: SketchConstraintOpts): this;
@@ -494,7 +497,7 @@ declare namespace cad {
   class CoachError extends Error { code: string; detail?: any; }
 
   /** `layout` / `auto_rotate` set the view every DrawingDoc method reads; inspect/query/measure/audit/render/note take their own `layout` / `no_rotate` to override it. */
-  function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; max_file_bytes?: number }): DrawingDoc;
+  function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; include_hidden_layers?: boolean; max_file_bytes?: number }): DrawingDoc;
   function createHistory(targetPath: string, opts?: { journalDir?: string; reset?: boolean; label?: string }): EditHistory;
   function openHistory(targetPath: string, opts?: { journalDir?: string }): EditHistory;
   function sketch(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number }): Sketch;

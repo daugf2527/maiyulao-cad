@@ -14,6 +14,12 @@ mod symbols;
 #[path="js_classes.rs"]
 mod class_support;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsonExportMode {
+    Strict,
+    Diagnostic,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(super) struct HeapId(u64);
 
@@ -387,7 +393,14 @@ impl Heap {
     /// objects and become null in arrays. A cycle, a non-finite number or a
     /// top-level value without a JSON form is an error.
     pub(super) fn to_json(&self, value: &VmValue) -> Result<Value> {
-        self.export_json(value, &mut BTreeSet::new(), 0)
+        self.export_json(value, &mut BTreeSet::new(), 0, JsonExportMode::Strict)
+    }
+
+    /// Best-effort diagnostic JSON export for uncaught VM error reporting:
+    /// preserves object fields (e.g. CoachError `code`/`message`/`detail`) even
+    /// when nested values contain non-finite numbers (`NaN`/`Infinity`) or cycles.
+    pub(super) fn to_diagnostic_json(&self, value: &VmValue) -> Result<Value> {
+        self.export_json(value, &mut BTreeSet::new(), 0, JsonExportMode::Diagnostic)
     }
 
     /// Values that JSON.stringify leaves out of objects and writes as null in
@@ -490,87 +503,149 @@ impl Heap {
         value: &VmValue,
         active: &mut BTreeSet<HeapId>,
         depth: usize,
+        mode: JsonExportMode,
     ) -> Result<Value> {
         if depth > 128 {
-            bail!("value exceeds maximum JSON nesting depth");
+            return match mode {
+                JsonExportMode::Strict => bail!("value exceeds maximum JSON nesting depth"),
+                JsonExportMode::Diagnostic => Ok(Value::String("[MaxDepth]".into())),
+            };
         }
         Ok(match value {
-            VmValue::Symbol(_) => bail!("symbol cannot cross the JSON host boundary; use String or a data representation"),
-            VmValue::Undefined => bail!("undefined cannot cross the JSON host boundary"),
+            VmValue::Symbol(_) => match mode {
+                JsonExportMode::Strict => {
+                    bail!("symbol cannot cross the JSON host boundary; use String or a data representation")
+                }
+                JsonExportMode::Diagnostic => Value::String("Symbol".into()),
+            },
+            VmValue::Undefined => match mode {
+                JsonExportMode::Strict => bail!("undefined cannot cross the JSON host boundary"),
+                JsonExportMode::Diagnostic => Value::Null,
+            },
             VmValue::Null => Value::Null,
             VmValue::Boolean(value) => Value::Bool(*value),
             VmValue::Number(value) => {
                 let number = value.get();
                 if !number.is_finite() {
-                    bail!("non-finite number cannot cross the JSON host boundary");
+                    return match mode {
+                        JsonExportMode::Strict => bail!("non-finite number cannot cross the JSON host boundary"),
+                        JsonExportMode::Diagnostic => {
+                            Ok(Value::String(super::js_value::number_to_string(number)))
+                        }
+                    };
                 }
                 super::number_value(number)
             }
             VmValue::String(value) => Value::String(value.clone()),
-            VmValue::Utf16(_) => bail!("unpaired UTF-16 surrogate cannot cross the Unicode JSON host boundary; use JSON.stringify to preserve escaped code units"),
-            VmValue::Promise(_) => bail!("promise cannot cross the JSON host boundary"),
-            VmValue::Reference(id) => {
-                if let Some((pattern, flags)) = self.regex_parts(*id) {
-                    return Ok(json!({"$flow_regex": {"pattern": pattern, "flags": flags}}));
-                }
-                if let Some(value)=self.boxed_value(*id).filter(|v|!matches!(v,VmValue::Symbol(_))){return self.export_json(value,active,depth+1);}
-                if let Some(ms) = self.date_value(*id) {
-                    return Ok(if ms.is_finite() { Value::String(super::js_date::iso(ms)?) } else { Value::Null });
-                }
-                for key in self.own_names(*id)?.into_iter().filter(|k|!Self::is_symbol_key(k)&&self.enumerable(*id,k)) {
-                    ensure!(self.own_descriptor(*id,&key)?.is_none_or(|d|d.accessor.is_none()),"TypeError: accessor cannot cross the JSON host boundary; read its value or use JSON.stringify first");
-                }
-                if let HeapNode::Array(items)=self.get(*id)?{for i in 0..items.len(){ensure!(self.descriptor_owner(*id,&i.to_string())?.is_none_or(|(_,d)|d.accessor.is_none()),"TypeError: accessor cannot cross the JSON host boundary; materialize with Array.from or JSON.stringify first");}}
-                if !active.insert(*id) {
-                    bail!("cyclic value cannot cross the JSON host boundary");
-                }
-                let result = match self.get(*id)? {
-                    HeapNode::Object(properties) => {
-                        let mut output = serde_json::Map::new();
-                        for (key, item) in properties {
-                            if !Self::is_symbol_key(key) && !Self::is_private_key(key) && self.enumerable(*id,key) && !self.json_absent(item) {
-                                let VmValue::String(key)=self.key_value(key) else{unreachable!()};
-                                output.insert(key, self.export_json(item, active, depth + 1)?);
-                            }
-                        }
-                        Value::Object(output)
-                    }
-                    HeapNode::Collection(_) | HeapNode::Iterator(_)=>{
-                        let mut output=serde_json::Map::new();
-                        for (key,item) in self.array_properties(*id) {
-                            if !Self::is_symbol_key(key) && !Self::is_private_key(key) && self.enumerable(*id,key) && !self.json_absent(item){let VmValue::String(key)=self.key_value(key) else{unreachable!()};output.insert(key,self.export_json(item,active,depth+1)?);}
-                        }
-                        Value::Object(output)
-                    }
-                    HeapNode::Array(items) => Value::Array(
-                        items
-                            .iter()
-                            .enumerate()
-                            .map(|(index, item)| {
-                                let inherited=if self.array_holes.get(id).is_some_and(|holes|holes.contains(&index)){self.lookup_property(*id,&index.to_string())?}else{None};
-                                let item=inherited.as_ref().unwrap_or(item);
-                                if self.json_absent(item)
-                                    || self
-                                        .array_holes
-                                        .get(id)
-                                        .is_some_and(|holes| holes.contains(&index)) && inherited.is_none()
-                                {
-                                    Ok(Value::Null)
-                                } else {
-                                    self.export_json(item, active, depth + 1)
-                                }
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                    ),
-                    HeapNode::Promise { .. } => bail!("promise cannot cross the JSON host boundary"),
-                    HeapNode::Environment { .. } | HeapNode::Closure { .. } | HeapNode::BoundFunction { .. } | HeapNode::Native(_) | HeapNode::PromiseCapability { .. } | HeapNode::PromiseResolver { .. } => {
-                        bail!("function or environment cannot cross the JSON host boundary")
-                    }
-                };
-                active.remove(id);
-                result
-            }
+            VmValue::Utf16(units) => match mode {
+                JsonExportMode::Strict => bail!("unpaired UTF-16 surrogate cannot cross the Unicode JSON host boundary; use JSON.stringify to preserve escaped code units"),
+                JsonExportMode::Diagnostic => Value::String(String::from_utf16_lossy(units)),
+            },
+            VmValue::Promise(_) => match mode {
+                JsonExportMode::Strict => bail!("promise cannot cross the JSON host boundary"),
+                JsonExportMode::Diagnostic => Value::String("[Promise]".into()),
+            },
+            VmValue::Reference(id) => self.export_json_ref(*id, active, depth, mode)?,
         })
+    }
+
+    fn export_json_ref(
+        &self,
+        id: HeapId,
+        active: &mut BTreeSet<HeapId>,
+        depth: usize,
+        mode: JsonExportMode,
+    ) -> Result<Value> {
+        if let Some((pattern, flags)) = self.regex_parts(id) {
+            return Ok(json!({"$flow_regex": {"pattern": pattern, "flags": flags}}));
+        }
+        if let Some(value) = self.boxed_value(id).filter(|v| !matches!(v, VmValue::Symbol(_))) {
+            return self.export_json(value, active, depth + 1, mode);
+        }
+        if let Some(ms) = self.date_value(id) {
+            return Ok(if ms.is_finite() { Value::String(super::js_date::iso(ms)?) } else { Value::Null });
+        }
+        if mode == JsonExportMode::Strict {
+            for key in self.own_names(id)?.into_iter().filter(|k| !Self::is_symbol_key(k) && self.enumerable(id, k)) {
+                ensure!(self.own_descriptor(id, &key)?.is_none_or(|d| d.accessor.is_none()), "TypeError: accessor cannot cross the JSON host boundary; read its value or use JSON.stringify first");
+            }
+            if let HeapNode::Array(items) = self.get(id)? {
+                for i in 0..items.len() {
+                    ensure!(self.descriptor_owner(id, &i.to_string())?.is_none_or(|(_, d)| d.accessor.is_none()), "TypeError: accessor cannot cross the JSON host boundary; materialize with Array.from or JSON.stringify first");
+                }
+            }
+        }
+        if !active.insert(id) {
+            return match mode {
+                JsonExportMode::Strict => bail!("cyclic value cannot cross the JSON host boundary"),
+                JsonExportMode::Diagnostic => Ok(Value::String("[Circular]".into())),
+            };
+        }
+        let result = match self.get(id)? {
+            HeapNode::Object(properties) => {
+                let mut output = serde_json::Map::new();
+                for (key, item) in properties {
+                    if !Self::is_symbol_key(key) && !Self::is_private_key(key) && self.enumerable(id, key) && !self.json_absent(item) {
+                        let VmValue::String(key) = self.key_value(key) else { unreachable!() };
+                        let exported = if mode == JsonExportMode::Diagnostic
+                            && self.own_descriptor(id, &key)?.is_some_and(|d| d.accessor.is_some())
+                        {
+                            Value::String("[Accessor]".into())
+                        } else {
+                            self.export_json(item, active, depth + 1, mode)?
+                        };
+                        output.insert(key, exported);
+                    }
+                }
+                Value::Object(output)
+            }
+            HeapNode::Collection(_) | HeapNode::Iterator(_) => {
+                let mut output = serde_json::Map::new();
+                for (key, item) in self.array_properties(id) {
+                    if !Self::is_symbol_key(key) && !Self::is_private_key(key) && self.enumerable(id, key) && !self.json_absent(item) {
+                        let VmValue::String(key) = self.key_value(key) else { unreachable!() };
+                        output.insert(key, self.export_json(item, active, depth + 1, mode)?);
+                    }
+                }
+                Value::Object(output)
+            }
+            HeapNode::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        if mode == JsonExportMode::Diagnostic
+                            && self.descriptor_owner(id, &index.to_string())?.is_some_and(|(_, d)| d.accessor.is_some())
+                        {
+                            return Ok(Value::String("[Accessor]".into()));
+                        }
+                        let inherited = if self.array_holes.get(&id).is_some_and(|holes| holes.contains(&index)) {
+                            self.lookup_property(id, &index.to_string())?
+                        } else {
+                            None
+                        };
+                        let item = inherited.as_ref().unwrap_or(item);
+                        if self.json_absent(item)
+                            || self.array_holes.get(&id).is_some_and(|holes| holes.contains(&index)) && inherited.is_none()
+                        {
+                            Ok(Value::Null)
+                        } else {
+                            self.export_json(item, active, depth + 1, mode)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            HeapNode::Promise { .. } => match mode {
+                JsonExportMode::Strict => bail!("promise cannot cross the JSON host boundary"),
+                JsonExportMode::Diagnostic => Value::String("[Promise]".into()),
+            },
+            HeapNode::Environment { .. } | HeapNode::Closure { .. } | HeapNode::BoundFunction { .. } | HeapNode::Native(_) | HeapNode::PromiseCapability { .. } | HeapNode::PromiseResolver { .. } => match mode {
+                JsonExportMode::Strict => bail!("function or environment cannot cross the JSON host boundary"),
+                JsonExportMode::Diagnostic => Value::String("[Function]".into()),
+            },
+        };
+        active.remove(&id);
+        Ok(result)
     }
 
     pub(super) fn allocate(&mut self, node: HeapNode) -> Result<HeapId> {

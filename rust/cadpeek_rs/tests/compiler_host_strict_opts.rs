@@ -63,14 +63,141 @@ fn drawing_rejects_unknown_options_and_accepts_bylayer_byblock_colors() {
     let ds_err = eval_js(
         r#"
         const d = new cad.Drawing({ units: "mm" });
-        d.dimStyle("CHILD", { based_on: "Standard" });
+        d.dimStyle("CHILD", { based_on: "Standard", scale: 50 });
         d.line(0, 0, 10, 0);
         return d.save("child_ds.dwg");
         "#,
         dir.path(),
     );
-    if let Err(err) = ds_err {
-        assert!(!err.contains("COACH_UNKNOWN_OPTION"), "dimStyle must accept based_on: {err}");
-        assert!(!err.contains("dimStyle.text_height"), "based_on must allow omitting text_height: {err}");
+    let saved_ds = ds_err.expect("dimStyle must accept based_on + scale");
+    assert_eq!(saved_ds["ok"], true);
+    let child_ds_doc = DwgReader::from_file(dir.path().join("child_ds.dwg")).unwrap().read().unwrap();
+    assert_eq!(child_ds_doc.dim_styles.get("CHILD").unwrap().dimscale, 50.0);
+
+    // 1. CoachError extends Error and preserves code/message/detail even when detail has Infinity/NaN.
+    for (label, snippet, code, num_text) in [
+        ("inf", "d.circle(0, 0, Infinity);", "COACH_INVALID_DIMENSION", "Infinity"),
+        ("nan", "d.circle(0, 0, NaN);", "COACH_INVALID_DIMENSION", "NaN"),
+        (
+            "sketch_nan",
+            "cad.sketch().point(\"p0\", NaN, 0);",
+            "COACH_INVALID_POINT",
+            "NaN",
+        ),
+    ] {
+        let raw_err = eval_cad_script(
+            &format!("const d = new cad.Drawing({{ units: \"mm\" }}); {snippet}"),
+            &CompilerEvalOpts {
+                workspace: Some(dir.path().to_path_buf()),
+                max_instructions: 5_000_000,
+                filename: format!("{label}.js"),
+                ..Default::default()
+            },
+        )
+        .expect_err(label);
+        assert_eq!(raw_err["error_code"], code, "{label}: {raw_err}");
+        assert_eq!(raw_err["name"], "CoachError", "{label}: {raw_err}");
+        assert_ne!(raw_err["message"], "[object Object]", "{label}: {raw_err}");
+        let detail_str = raw_err["detail"].to_string();
+        assert!(detail_str.contains(num_text), "{label}: expected {num_text} in detail: {detail_str}");
     }
+    let catch_res = eval_js(
+        r#"
+        try {
+          new cad.Drawing().circle(0, 0, Infinity);
+        } catch (e) {
+          return {
+            isError: e instanceof Error,
+            isCoach: e instanceof cad.CoachError,
+            code: e.code,
+            str: String(e),
+            inf: e.detail.actual === Infinity,
+          };
+        }
+        "#,
+        dir.path(),
+    )
+    .expect("CoachError try/catch check");
+    assert_eq!(catch_res["result"]["isError"], true);
+    assert_eq!(catch_res["result"]["isCoach"], true);
+    assert_eq!(catch_res["result"]["code"], "COACH_INVALID_DIMENSION");
+    assert_eq!(catch_res["result"]["inf"], true);
+    assert!(
+        catch_res["result"]["str"].as_str().unwrap_or("").starts_with("CoachError: "),
+        "{}",
+        catch_res["result"]["str"]
+    );
+
+    // 2. toSpec() returns isolated copy that survives d.save() internal buffer draining.
+    let tospec_res = eval_js(
+        r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.layer("L1", { color: 3 });
+        d.block("B1", b => b.rect(0, 0, 10, 10));
+        d.insert("B1", 0, 0, { layer: "L1" });
+        const spec = d.toSpec();
+        d.save("tospec_keep.dwg");
+        return {
+          ents: spec.entities.length,
+          blocks: spec.blocks.length,
+          layers: spec.layers.length,
+        };
+        "#,
+        dir.path(),
+    )
+    .expect("toSpec isolation check");
+    assert_eq!(tospec_res["result"]["ents"], 1);
+    assert_eq!(tospec_res["result"]["blocks"], 1);
+    assert_eq!(tospec_res["result"]["layers"], 1);
+
+    // 3. EditTransaction.linearDim + strict option validation on Drawing / save / open / decompile + Sketch side enum.
+    let tx_res = eval_js(
+        r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.line(0, 0, 100, 0);
+        d.save("tx_dim_src.dwg");
+        const doc = cad.open("tx_dim_src.dwg", { layout: "Model", auto_rotate: false });
+        const commit = doc.beginEdit().linearDim([0, 0], [100, 0], { offset: 20 }).commit("tx_dim_out.dwg");
+        doc.close();
+        return { ok: commit.ok };
+        "#,
+        dir.path(),
+    )
+    .expect("EditTransaction.linearDim");
+    assert_eq!(tx_res["result"]["ok"], true);
+
+    for (label, snippet) in [
+        ("drawing_unknown", r#"new cad.Drawing({ verison_typo: "AC1027" });"#),
+        ("drawing_cap", r#"new cad.Drawing({ max_entities: 500001 });"#),
+        ("save_unknown", r#"const d = new cad.Drawing(); d.line(0,0,1,0); d.save("x.dwg", { includeEntities_typo: true });"#),
+        ("open_unknown", r#"cad.open("tx_dim_src.dwg", { layuot_typo: "Model" });"#),
+        ("decompile_unknown", r#"cad.open("tx_dim_src.dwg").decompile({ includeHidden_typo: true });"#),
+    ] {
+        let err = eval_js(snippet, dir.path()).expect_err(label);
+        assert!(
+            err.contains("COACH_UNKNOWN_OPTION") || err.contains("COACH_INVALID_OPTIONS"),
+            "{label}: unexpected {err}"
+        );
+    }
+
+    // 4. Sketch .d.ts tangent / circleTangent documented side enums all work without HOST_ERROR.
+    let sk_res = eval_js(
+        r#"
+        const sk = cad.sketch()
+          .point("c0", 0, 0, { fixed: true })
+          .point("c1", 25, 0)
+          .point("l0", -10, 5, { fixed: true })
+          .point("l1", 10, 5)
+          .line("tan", "l0", "l1")
+          .circle("k0", "c0", 5, { fixedRadius: true })
+          .circle("k1", "c1", 5, { fixedRadius: true })
+          .tangent("tan", "k0", { side: "auto" })
+          .circleTangent("k0", "k1", { side: "exterior" })
+          .solve();
+        return { ok: sk.ok };
+        "#,
+        dir.path(),
+    )
+    .expect("Sketch documented side enums must work");
+    assert_eq!(sk_res["result"]["ok"], true);
 }

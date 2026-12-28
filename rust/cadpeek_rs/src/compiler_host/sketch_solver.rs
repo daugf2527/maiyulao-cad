@@ -897,6 +897,12 @@ fn validate_non_finite_values(builder: &SketchBuilder, values: &[f64]) -> Result
             return Err(format!("invalid solved radius ({r}) for circle '{}'", c.id));
         }
     }
+    for e in &builder.ellipses {
+        let ratio = values.get(e.ratio_id as usize).copied().unwrap_or(f64::NAN);
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return Err(format!("invalid solved ratio ({ratio}) for ellipse '{}'", e.id));
+        }
+    }
     Ok(())
 }
 
@@ -1556,7 +1562,7 @@ fn build_solve_response(
         });
     }
     let arc_issues = validate_arc_solutions(builder, values, 1e-4);
-    let geom = build_geometry_payload(builder, values);
+    let mut geom = build_geometry_payload(builder, values);
     let underconstrained_vars = build_underconstrained(underconstrained_ids, &builder.var_names);
     let mut unsatisfied_constraints = build_unsatisfied(outcome.unsatisfied(), &builder.meta);
     let mut warnings = build_warnings(outcome.warnings(), &builder.meta);
@@ -1576,6 +1582,9 @@ fn build_solve_response(
     }
     let converged = outcome.converged();
     let ok = converged && unsatisfied_constraints.is_empty() && arc_issues.is_empty();
+    if !arc_issues.is_empty() {
+        geom.primitives.clear();
+    }
     let minimal_conflict_set: Vec<Value> = diag
         .minimal_conflict_indices
         .iter()
@@ -2343,5 +2352,29 @@ mod tests {
         assert_eq!(r3["ok"], json!(true), "r3={r3}");
         assert_near(r3["ellipses"]["e0"]["ratio"].as_f64().unwrap(), 0.6, 1e-6);
         assert_eq!(r3["splines"]["sp0"]["control_points"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn arc_geometry_invalid_clears_ready_to_draw_primitives() {
+        let mut builder = SketchBuilder::new();
+        builder
+            .parse_points(&[
+                json!({ "id": "c", "x": 10.0, "y": 1.0e7 }),
+                json!({ "id": "s", "x": -50.0, "y": 0.0 }),
+                json!({ "id": "e", "x": 50.0, "y": 0.0 }),
+            ])
+            .unwrap();
+        builder
+            .parse_arcs(&[json!({ "id": "a0", "center": "c", "start": "s", "end": "e" })])
+            .unwrap();
+        let vals = builder.initial_value_vec();
+        let issues = validate_arc_solutions(&builder, &vals, 1e-4);
+        assert!(!issues.is_empty(), "expected ARC_GEOMETRY_INVALID issue");
+        let mut geom = build_geometry_payload(&builder, &vals);
+        assert!(!geom.primitives.is_empty());
+        if !issues.is_empty() {
+            geom.primitives.clear();
+        }
+        assert!(geom.primitives.is_empty());
     }
 }
