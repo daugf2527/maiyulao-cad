@@ -293,7 +293,7 @@ pub fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> 
                 text: src.text.clone(),
                 raw_text: src.raw_text.clone(),
                 points: Vec::new(),
-                hatch_paths: None,
+                hatch_paths: src.hatch_paths.as_deref().and_then(HatchPaths::perimeter_only),
                 hatch: None,
                 multileader: None,
                 dimension: None,

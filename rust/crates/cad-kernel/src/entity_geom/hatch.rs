@@ -194,6 +194,9 @@ pub struct HatchBoundaryLoop {
     /// For `"hole"` or `"island"`, the `index` of the immediately enclosing loop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_index: Option<usize>,
+    /// Number of loops around this one.
+    #[serde(skip)]
+    pub depth: usize,
     pub closed: bool,
     pub edge_types: Vec<&'static str>,
     pub points: Vec<[f64; 2]>,
@@ -430,6 +433,7 @@ pub fn extract_hatch_geometry(
             index: path_idx,
             role,
             parent_index: info.parent.map(|j| path_indices[j]),
+            depth: info.depth,
             closed,
             edge_types,
             points: ring.clone(),

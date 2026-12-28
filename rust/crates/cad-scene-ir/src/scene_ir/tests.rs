@@ -781,6 +781,30 @@ fn closed_area_inputs_borrow_native_geometry_and_own_reconstructed_arcs() {
 }
 
 #[test]
+fn an_owned_hatch_row_without_points_keeps_its_perimeter() {
+    let mut doc = CadDocument::new();
+    let mut edge = acadrust::entities::hatch::PolylineEdge::new(Vec::new(), true);
+    for (x, y) in [(0., 0.), (10., 0.), (10., 10.), (0., 10.)] {
+        edge.add_vertex(acadrust::types::Vector2::new(x, y), 0.);
+    }
+    let mut path = acadrust::entities::BoundaryPath::new();
+    path.add_edge(acadrust::entities::BoundaryEdge::Polyline(edge));
+    let mut hatch = acadrust::entities::Hatch::solid();
+    hatch.paths.push(path);
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let opts = QueryExecOpts::default();
+    for points in [false, true] {
+        let page = query_entity_view(&scene, &opts.filter, opts.cursor, points).unwrap();
+        let owned = query_scene_entities_in_scene_with_opts(&scene, &opts.filter, opts.cursor, points).unwrap();
+        assert_eq!(serde_json::to_vec(&page).unwrap(), serde_json::to_vec(&owned).unwrap());
+        let row = serde_json::to_value(&owned.entities[0]).unwrap();
+        assert_eq!(row["perimeter"]["total"], 40.);
+        assert_eq!(row.get("hatch_paths").is_some(), points);
+    }
+}
+
+#[test]
 fn pdf_origin_controls_totals_without_changing_print_or_query_geometry() {
     use cad_kernel::origin::{attach, register, PaintOrigin};
     use length::{LengthPolicy, LengthReason};

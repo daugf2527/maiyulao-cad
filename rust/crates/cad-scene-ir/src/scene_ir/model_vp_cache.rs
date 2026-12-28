@@ -1353,6 +1353,7 @@ pub fn transform_scene_entity_similarity(
             ent.length *= s;
         }
         ent.area *= s2;
+        ent.scale_perimeter(s);
         ent.height *= s;
         for (delta, len) in &mut ent.seg_curvatures {
             *delta *= s2;
@@ -2285,6 +2286,7 @@ pub(super) fn finalize_viewport_suffix(
             ent.length *= inv_vp_scale;
         }
         ent.area *= inv_vp_scale2;
+        ent.scale_perimeter(inv_vp_scale);
     };
     let visible = |bbox| bbox_passes_vp_clip(bbox, vp_box, vp_clip.as_ref());
     ctx.block_instances
@@ -2385,6 +2387,7 @@ pub(super) fn finalize_viewport_suffix(
                 * inv_vp_scale;
             let (points, mut paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
             paths.traits = traits;
+            paths.perimeter = ent.perimeter().map(|_| Err("viewport_clipped"));
             let Some(bounds) = bbox_from_points(&points) else {
                 return false;
             };
