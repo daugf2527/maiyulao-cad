@@ -49,7 +49,7 @@ maiyulao-cad --version
 ## 1. Core Invariants
 1. **Default to `cad_eval` (MCP) / `maiyulao-cad eval` (CLI) for multi-step CAD workflows** — run `cad.open(path)` once to reuse the in-memory document cache, filter/compute in Rust, and return compact summaries (zero wasted round-trips or image tokens).
 2. **Call `cad.dts()` first when unsure of the JS/TS API** (`{"code":"return cad.dts();"}` or `maiyulao-cad eval --dts`).
-3. **Always inspect/query structured data before rendering pixels** — `doc.summary()`, `doc.entities()`, `doc.texts()`, `doc.dimensions()`, `doc.inserts()`, `doc.loops()` return exact CAD world coordinates.
+3. **Always inspect/query structured data before rendering pixels** — `doc.summary()`, `doc.entities()`, `doc.texts()`, `doc.dimensions()`, `doc.inserts()`, `doc.loops()` return exact CAD world coordinates. A HATCH row joins its loops in `vertices`; draw each entry of `loops` (`vertices.slice(start, start + count)`) separately.
 4. **Never dump full drawings raw into context**:
    - In CLI mode, `inspect <file> --json` defaults to `summary_mode: true` (`entity_rows` omitted, `texts`/`text_rows`/`dims` capped at 80). Use `--fields` or `--budget-tokens`.
    - **Check layout scope before reporting missing content.** Inspect `active_layout`, `layouts`, `other_layouts`, `paper_layouts_summary`, and `direct_native_tables` (`--layout "<sheet>"` or `--layout all`).

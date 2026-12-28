@@ -318,6 +318,19 @@ pub fn loop_nesting(rings: &[Vec<[f64; 2]>]) -> Vec<Option<LoopNesting>> {
     loops
 }
 
+/// Role of each loop, `None` where the nesting has none. The largest top-level loop is `"outer"`.
+pub fn loop_roles(nesting: &[Option<LoopNesting>]) -> Vec<Option<&'static str>> {
+    let primary = nesting.iter().enumerate()
+        .filter_map(|(i, m)| m.filter(|n| n.depth == 0).map(|n| (i, n.area)))
+        .max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
+    nesting.iter().enumerate().map(|(i, info)| info.map(|info| match info.depth {
+        0 if Some(i) == primary => "outer",
+        0 => "disjoint",
+        _ if info.is_external() => "island",
+        _ => "hole",
+    })).collect()
+}
+
 /// Build structured [`HatchGeometry`] from a `Hatch` entity and its already-projected
 /// boundary rings (zero redundant curve tessellation).
 pub fn extract_hatch_geometry(
@@ -379,12 +392,10 @@ pub fn extract_hatch_geometry(
 
     let rings = &rings[..rings.len().min(path_indices.len())];
     let nesting = loop_nesting(rings);
-    let primary = nesting.iter().enumerate()
-        .filter_map(|(i, m)| m.filter(|n| n.depth == 0).map(|n| (i, n.area)))
-        .max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
+    let roles = loop_roles(&nesting);
     let mut boundary_loops = Vec::with_capacity(rings.len());
-    for (i, (ring, info)) in rings.iter().zip(nesting).enumerate() {
-        let Some(info) = info else { continue };
+    for (i, (ring, entry)) in rings.iter().zip(nesting.into_iter().zip(roles)).enumerate() {
+        let (Some(info), Some(role)) = entry else { continue };
         let path_idx = path_indices[i];
         let path_opt = h.paths.get(path_idx);
         let mut edge_types: Vec<&'static str> = Vec::new();
@@ -415,12 +426,6 @@ pub fn extract_hatch_geometry(
                 }
             }
         }
-        let role = match info.depth {
-            0 if Some(i) == primary => "outer",
-            0 => "disjoint",
-            _ if info.is_external() => "island",
-            _ => "hole",
-        };
         boundary_loops.push(HatchBoundaryLoop {
             index: path_idx,
             role,
@@ -467,6 +472,23 @@ mod tests {
         assert_eq!(geom.boundary_loops[2].parent_index, Some(1));
         assert_eq!(geom.boundary_loops[3].role, "disjoint");
         assert_eq!(geom.boundary_loops[3].parent_index, None);
+    }
+
+    #[test]
+    fn roles_follow_depth_and_the_largest_top_level_loop() {
+        let square = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+        let rings = [
+            square(200.0, 0.0, 20.0),
+            square(30.0, 30.0, 40.0),
+            square(10.0, 10.0, 80.0),
+            Vec::new(),
+            square(0.0, 0.0, 100.0),
+        ];
+        assert_eq!(
+            loop_roles(&loop_nesting(&rings)),
+            [Some("disjoint"), Some("island"), Some("hole"), None, Some("outer")]
+        );
+        assert!(loop_roles(&[]).is_empty());
     }
 
     #[test]
