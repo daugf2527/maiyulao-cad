@@ -159,6 +159,9 @@ struct EmitCtx {
     /// Upper-cased text style name -> its `d.textStyle(...)` call, empty when it
     /// cannot be rebuilt (TrueType, oblique, fixed height, vertical, mirrored, etc.).
     text_style_defs: Vec<(String, String)>,
+    /// Lower-cased block name -> the upper-cased tags of the ATTDEFs written
+    /// in its `d.block(...)`, the only tags an INSERT of it can set.
+    block_attdef_tags: HashMap<String, HashSet<String>>,
 }
 
 impl EmitCtx {
@@ -169,6 +172,7 @@ impl EmitCtx {
         let raw = match e {
             EntityType::Text(t) => t.style.trim(),
             EntityType::MText(m) => m.style.trim(),
+            EntityType::AttributeDefinition(a) => a.text_style.trim(),
             _ => return String::new(),
         };
         if raw.is_empty() || raw.eq_ignore_ascii_case("standard") {
@@ -1130,6 +1134,7 @@ fn entity_text_style_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]
         match e {
             EntityType::Text(t) => Some(t.style.trim()),
             EntityType::MText(m) => Some(m.style.trim()),
+            EntityType::AttributeDefinition(a) => Some(a.text_style.trim()),
             _ => None,
         }
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("standard"))
@@ -1216,6 +1221,7 @@ fn emit_referenced_blocks(
         }
         let mut body = String::new();
         let mut count = 0usize;
+        let mut attdef_tags: HashSet<String> = HashSet::new();
         for &h in &br.entity_handles {
             let Some(ent) = doc.get_entity(h) else { continue };
             let layer = ctx.safe_layer(&ent.common().layer);
@@ -1223,15 +1229,27 @@ fn emit_referenced_blocks(
             // Keep a specific reason (e.g. "Circle(tilted_ocs)") when a member
             // is refused, so loss_report says why it was dropped.
             let mut refused: Option<&'static str> = None;
-            let emitted = match emit_curve_js(ent, "b", &layer, &lt, &mut body) {
-                Ok(done) => done,
-                Err(reason) => {
-                    refused = Some(reason);
-                    false
-                }
-            } || {
+            let emitted = if let EntityType::AttributeDefinition(a) = ent {
                 let extra = format!("{}{}", ctx.entity_text_style_opt(doc, ent), lt);
-                emit_text_js(ent, "b", &layer, &extra, &mut body).unwrap_or(false)
+                match emit_attdef_js(a, &layer, &extra, &mut attdef_tags, &mut body) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        refused = Some(reason);
+                        false
+                    }
+                }
+            } else {
+                let curve = match emit_curve_js(ent, "b", &layer, &lt, &mut body) {
+                    Ok(done) => done,
+                    Err(reason) => {
+                        refused = Some(reason);
+                        false
+                    }
+                };
+                curve || {
+                    let extra = format!("{}{}", ctx.entity_text_style_opt(doc, ent), lt);
+                    emit_text_js(ent, "b", &layer, &extra, &mut body).unwrap_or(false)
+                }
             };
             if emitted {
                 if loses_transparency(ent.common().transparency) {
@@ -1250,6 +1268,7 @@ fn emit_referenced_blocks(
             continue;
         }
         let safe = sanitize_cad_name(&br.name, &mut used_lower, "BLK");
+        ctx.block_attdef_tags.insert(key.clone(), attdef_tags);
         ctx.block_map.insert(key, safe.clone());
         ctx.emitted_blocks.insert(safe.clone());
         if let Some(out) = code.as_deref_mut() {
@@ -1432,9 +1451,10 @@ fn emit_insert_or_skip(
         return;
     }
     let safe_layer = ctx.safe_layer(raw_layer);
+    let (attrs_opt, lost_attrs) = insert_attrs_opt(ins, ctx.block_attdef_tags.get(&ins.block_name.to_ascii_lowercase()));
     let _ = writeln!(
         code,
-        "d.insert({}, {}, {}, {{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{color_opt} }});",
+        "d.insert({}, {}, {}, {{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }});",
         js_str(safe_blk),
         fmt_num(ins.insert_point.x),
         fmt_num(ins.insert_point.y),
@@ -1444,6 +1464,87 @@ fn emit_insert_or_skip(
         fmt_num(sy),
     );
     ctx.emitted_count += 1;
+    for _ in 0..lost_attrs {
+        ctx.skip("Attribute(unsupported)");
+    }
+}
+
+/// Text `d.attdef` / `attrs` accept as stored: 1..255 printable UTF-16 units.
+fn is_plain_attr_text(s: &str) -> bool {
+    s.encode_utf16().count() <= 255 && !s.chars().any(char::is_control)
+}
+
+/// `b.attdef(...)` for an ATTDEF in a referenced block, adding its upper-cased
+/// tag to `tags`. Refused when `d.attdef` cannot rebuild it as stored: a
+/// constant, multiline, justified, stretched or oblique definition, one off
+/// the +Z plane, a tag it rejects, or a second definition of the same tag.
+fn emit_attdef_js(
+    a: &acadrust::entities::AttributeDefinition,
+    layer: &str,
+    extra_opt: &str,
+    tags: &mut HashSet<String>,
+    code: &mut String,
+) -> Result<(), &'static str> {
+    let refused = "AttributeDefinition(unsupported)";
+    let p = a.insertion_point;
+    let plain = !a.is_constant()
+        && !a.is_multiline
+        && a.embedded_mtext.is_none()
+        && ocs_mirrored(a.normal) == Some(false)
+        && a.horizontal_alignment.to_value() == 0
+        && a.vertical_alignment.to_value() == 0
+        && quantize_for_fmt(a.width_factor) == Some(1.0)
+        && quantize_for_fmt(a.oblique_angle) == Some(0.0)
+        && crate::drawing::valid_name(&a.tag)
+        && !a.tag.contains(char::is_whitespace)
+        && p.x.is_finite()
+        && p.y.is_finite()
+        && a.rotation.is_finite()
+        && quantize_for_fmt(a.height).is_some_and(|h| h > 0.0)
+        && is_plain_attr_text(&a.default_value)
+        && is_plain_attr_text(&a.prompt);
+    if !plain || !tags.insert(a.tag.to_uppercase()) {
+        return Err(refused);
+    }
+    let mut opts = format!("layer: {}, height: {}", js_str(layer), fmt_num(a.height));
+    if !a.default_value.is_empty() {
+        let _ = write!(opts, ", default: {}", js_str(&a.default_value));
+    }
+    // `d.attdef` prompts with the tag when no prompt is given.
+    if !a.prompt.is_empty() && a.prompt != a.tag {
+        let _ = write!(opts, ", prompt: {}", js_str(&a.prompt));
+    }
+    let rot = fmt_num(a.rotation.to_degrees().rem_euclid(360.0));
+    if rot != "0" && rot != "360" {
+        let _ = write!(opts, ", rotation_deg: {rot}");
+    }
+    if !a.is_visible() {
+        opts.push_str(", invisible: true");
+    }
+    let color_opt = Appearance::new(&a.common, None).js() + fmt_lineweight_opt(a.common.line_weight).as_str() + extra_opt;
+    let _ = writeln!(code, "b.attdef({}, {}, {}, {{ {opts}{color_opt} }});", js_str(&a.tag), fmt_num(p.x), fmt_num(p.y));
+    Ok(())
+}
+
+/// `attrs` option for an INSERT, with the values of the attributes whose
+/// definitions its replayed block has, and how many other values are lost.
+pub(super) fn insert_attrs_opt(ins: &acadrust::entities::Insert, tags: Option<&HashSet<String>>) -> (String, usize) {
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut lost = 0usize;
+    for a in &ins.attributes {
+        let key = a.tag.to_uppercase();
+        let known = tags.is_some_and(|t| t.contains(&key));
+        if !known || a.is_multiline || !is_plain_attr_text(&a.value) || values.contains_key(&key) {
+            lost += 1;
+            continue;
+        }
+        values.insert(key, format!("{}: {}", js_str(&a.tag), js_str(&a.value)));
+    }
+    if values.is_empty() {
+        return (String::new(), lost);
+    }
+    let pairs: Vec<String> = values.into_values().collect();
+    (format!(", attrs: {{ {} }}", pairs.join(", ")), lost)
 }
 
 /// O(n log n) spatial point clustering using `rstar::RTree` and `petgraph::unionfind::UnionFind`.
@@ -1699,6 +1800,7 @@ pub(super) fn decompile_document_with_opts(
         emitted_count: 0,
         linetype_defs: layers.linetype_defs,
         text_style_defs,
+        block_attdef_tags: HashMap::new(),
     };
     for _ in 0..layers.lost_transparency {
         ctx.skip("LAYER_TRANSPARENCY");

@@ -2000,6 +2000,59 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn decompiler_keeps_block_attributes_and_their_values() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_attrs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.block("TAG", (b) => {
+  b.circle(0, 0, 5);
+  b.attdef("NO", 0, -8, { height: 2, default: "X" });
+  b.attdef("NOTE", 6, 0, { height: 1.5, prompt: "Note?", rotation_deg: 90, invisible: true, color: 3 });
+});
+d.insert("TAG", 50, 0, { attrs: { NO: "A-101", NOTE: "fire door" } });
+d.insert("TAG", 80, 0);
+d.save("attrs.dxf");
+const doc = cad.open("attrs.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, loss: dec.loss_report };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        assert!(code.contains(r#"b.attdef("NO", 0, -8, { layer: "0", height: 2, default: "X" });"#), "{code}");
+        assert!(
+            code.contains(r#"b.attdef("NOTE", 6, 0, { layer: "0", height: 1.5, prompt: "Note?", rotation_deg: 90, invisible: true, color: 3 });"#),
+            "{code}"
+        );
+        let inserts: Vec<&str> = code.lines().filter(|l| l.starts_with("d.insert(")).collect();
+        assert!(inserts[0].contains(r#"attrs: { "NO": "A-101", "NOTE": "fire door" }"#), "{code}");
+        assert!(inserts[1].contains(r#"attrs: { "NO": "X", "NOTE": "" }"#), "defaults are values too: {code}");
+        assert_eq!(out["result"]["loss"]["lossy"], json!(false), "{}", out["result"]["loss"]);
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_counts_attribute_values_without_a_written_definition() {
+        let mut ins = acadrust::entities::Insert::new("TAG", acadrust::types::Vector3::ZERO);
+        for (tag, value) in [("NO", "A-101"), ("OLD", "gone"), ("NO", "twice"), ("BAD", "a\tb")] {
+            ins.attributes.push(acadrust::entities::AttributeEntity::new(tag.to_owned(), value.to_owned()));
+        }
+        let tags: std::collections::HashSet<String> = ["NO".to_owned(), "BAD".to_owned()].into_iter().collect();
+        let (opt, lost) = decompiler::insert_attrs_opt(&ins, Some(&tags));
+        assert_eq!(opt, r#", attrs: { "NO": "A-101" }"#);
+        assert_eq!(lost, 3, "OLD has no definition, the second NO repeats it, BAD holds a control character");
+        assert_eq!(decompiler::insert_attrs_opt(&ins, None), (String::new(), 4));
+    }
+
+    #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();
         let mut lt = acadrust::tables::LineType::new("TOO_LONG");
