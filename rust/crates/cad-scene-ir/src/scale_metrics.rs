@@ -135,6 +135,30 @@ pub fn resolve_dimension_text(
     effective_dim(doc, d, insert_scale).shown_text
 }
 
+/// Plain text of the `Text`/`MText` the renderer draws for a block-less dimension.
+///
+/// `explode_blockless_dimension` hands the dimension to `acadrust` with its resolved `DimStyle`,
+/// so the text already reflects `DIMLUNIT`/`DIMFRAC`/`DIMZIN`/`DIMDEC`/`DIMPOST`/`DIMLFAC`
+/// formatting instead of the generic decimal fallback in `resolve_dimension_override_text` (#776).
+fn exploded_blockless_dimension_text(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> Option<String> {
+    let ent = EntityType::Dimension(Box::new(d.clone()));
+    crate::explode::explode_blockless_dimension(doc, &ent)
+        .into_iter()
+        .find_map(|part| {
+            let text = match part {
+                EntityType::MText(m) => decode_ctx.strip_mtext(&m.value, ""),
+                EntityType::Text(t) => decode_ctx.decode_text(&t.value, ""),
+                _ => return None,
+            };
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+}
+
 pub fn effective_dim(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
@@ -153,7 +177,7 @@ pub fn effective_dim(
         raw_meas
     };
 
-    let (dimlfac_opt, dimpost_eff, _dimlunit_eff, dimpost_from_header) =
+    let (dimlfac_opt, dimpost_eff, dimlunit_eff, dimpost_from_header) =
         resolve_dim_style_overrides_with_source(doc, d);
     let dimlfac_eff = if angular {
         1.0
@@ -203,12 +227,28 @@ pub fn effective_dim(
     let formatted_from_formula =
         resolve_dimension_override_text(&override_clean, shown_numeric, &dimpost_eff);
 
+    // The renderer draws a block-less dimension by exploding it with its resolved `DimStyle`
+    // (DIMLUNIT/DIMFRAC/DIMZIN/DIMDEC/DIMPOST); reuse that text when the style selects a
+    // non-decimal unit family (scientific/engineering/architectural/fractional), where the
+    // generic decimal formatter disagrees with the shown value (#776). The default decimal
+    // mode (2) keeps its long-standing trimmed-decimal behavior.
+    let exploded_shown = if blk_shown.is_empty()
+        && !is_explicit_override
+        && matches!(dimlunit_eff, 1 | 3 | 4 | 5)
+    {
+        exploded_blockless_dimension_text(doc, d, &decode_ctx)
+    } else {
+        None
+    };
+
     let shown_text = if is_explicit_override {
         override_clean.clone()
     } else if !blk_shown.is_empty() && !blk_shown.contains("<>") {
         blk_shown.clone()
     } else if blk_shown.contains("<>") {
         resolve_dimension_override_text(&blk_shown, shown_numeric, &dimpost_eff)
+    } else if let Some(exploded) = exploded_shown {
+        exploded
     } else {
         formatted_from_formula
     };

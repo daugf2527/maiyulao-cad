@@ -2060,4 +2060,39 @@ mod tests {
         let w_multi = estimate_cad_text_width("AB\n\u{56FE}\u{53F7}", 5.0, f64::NAN);
         assert!((w_multi - 2.0 * 5.0 * 0.85).abs() < 1e-9);
     }
+
+    /// #776: a block-less dimension must report the same text the renderer draws from its
+    /// resolved DimStyle (DIMLUNIT=4 feet-and-inches + stacked fraction), not a decimal number.
+    #[test]
+    fn blockless_dimension_text_uses_resolved_style_dimlunit() {
+        let mut doc = CadDocument::new();
+        let mut ds = DimStyle::new("E4".to_string());
+        ds.dimlunit = 4;
+        ds.dimdec = 4;
+        ds.dimfrac = 0;
+        doc.dim_styles.add(ds).unwrap();
+        let mut d = DimensionLinear::horizontal(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(102.53, 0.0, 0.0),
+        );
+        d.base.style_name = "E4".to_string();
+        let dim = Dimension::Linear(d);
+        assert_eq!(
+            resolve_dimension_text(&doc, &dim, 1.0),
+            "8'-6 1/2\"",
+            "block-less dimension must use the same feet-and-inches formatter as render"
+        );
+
+        // An explicit text override still wins over the resolved style formatter.
+        let mut over = DimensionLinear::horizontal(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(102.53, 0.0, 0.0),
+        );
+        over.base.style_name = "E4".to_string();
+        over.base.text = "SEE PLAN".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(over), 1.0),
+            "SEE PLAN"
+        );
+    }
 }

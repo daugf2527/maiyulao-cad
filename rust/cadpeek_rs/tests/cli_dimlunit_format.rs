@@ -174,3 +174,72 @@ fn matches_real_autodesk_architectural_annotation_fixture_style() {
     }
     assert!(checked >= 3, "expected >=3 checked Architectural fixture dimensions, got {checked}");
 }
+
+/// #776: a block-less feet-and-inches dimension must report the same text through `query`
+/// as `render` draws from its resolved DimStyle, instead of the raw decimal measurement.
+#[test]
+fn blockless_feet_inches_dimension_query_text_matches_render() {
+    use acadrust::entities::{Dimension, DimensionLinear};
+    use acadrust::tables::DimStyle;
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let src = dir.path().join("blockless_dim.dxf");
+    let mut doc = CadDocument::new();
+    let mut style = DimStyle::new("E4");
+    style.dimlunit = 4;
+    style.dimdec = 4;
+    style.dimfrac = 0;
+    doc.dim_styles.add(style).unwrap();
+    let mut d = DimensionLinear::horizontal(
+        Vector3::new(0.0, 0.0, 0.0),
+        Vector3::new(102.53, 0.0, 0.0),
+    );
+    d.definition_point = Vector3::new(102.53, 10.0, 0.0);
+    d.base.style_name = "E4".to_string();
+    doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(d))))
+        .unwrap();
+    DxfWriter::new(&doc).write_to_file(&src).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"))
+            .args(args)
+            .output()
+            .expect("spawn maiyulao-cad");
+        assert!(
+            out.status.success(),
+            "maiyulao-cad {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    let out = run(&[
+        "query",
+        src.to_str().unwrap(),
+        "--type",
+        "DIMENSION",
+        "--json",
+    ]);
+    let q: serde_json::Value = serde_json::from_slice(&out.stdout).expect("query json");
+    let rows = q["entities"].as_array().expect("entities");
+    assert_eq!(rows.len(), 1, "{q}");
+    assert_eq!(rows[0]["text"], "8'-6 1/2\"", "query text: {q}");
+
+    // The SVG renderer draws glyphs as paths, so the text itself cannot be grepped there;
+    // assert the render succeeds on the same file to keep the render/query pair exercised.
+    let svg = dir.path().join("dim.svg");
+    run(&[
+        "render",
+        src.to_str().unwrap(),
+        "-o",
+        svg.to_str().unwrap(),
+    ]);
+    let svg_text = std::fs::read_to_string(&svg).expect("read svg");
+    assert!(
+        svg_text.contains("<path"),
+        "render must produce vector geometry: {svg_text:.400}"
+    );
+}
