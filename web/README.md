@@ -4,6 +4,18 @@ A local page for starting, opening, measuring, checking and comparing DWG and DX
 
 ## Start
 
+### Embedded single-binary mode (recommended, no Node.js required)
+
+```bash
+maiyulao-cad web
+maiyulao-cad web path/to/drawing.dwg --open
+```
+
+The web UI assets and HTTP backend are embedded directly inside `maiyulao-cad`.
+Run `maiyulao-cad web --help` for host/port, `--samples-dir`, and `--json` options.
+
+### Node.js + Vite development mode (includes Claude Code AI chat)
+
 You need Node.js 22.12 or newer, and the `maiyulao-cad` CLI on your `PATH`. Version 12.2 or newer is best, because older ones cannot change text with several lines.
 
 ```bash
@@ -12,6 +24,19 @@ npm run dev
 ```
 
 Open http://localhost:5173. This one command starts both the page and the helper that runs the CLI.
+
+To proxy Vite dev requests to the pure-Rust backend instead:
+
+```bash
+maiyulao-cad web --dev-proxy --port 7788 --no-open
+MAIYULAO_WEB_API=http://127.0.0.1:7788 npm run dev
+```
+
+When rebuilding embedded frontend assets for release builds, refresh the offline asset pack with:
+
+```bash
+npm run build && python3 ../scripts/ci/pack_web_ui.py --write
+```
 
 If the CLI is somewhere else, set `MAIYULAO_CAD_BIN` to its full path.
 
@@ -48,6 +73,7 @@ npm test
 npm run build
 npm run test:cli
 npm run test:ai
+npm run test:rust-web
 ```
 
 `test:cli` starts the page and asks the real CLI, so it needs the CLI too. `test:ai` sends one short question to the real Claude Code, which counts towards your plan. It checks that the AI cannot read files or run commands. You only need it after a change in `server/assistant/`.

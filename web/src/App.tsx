@@ -14,7 +14,7 @@ import { Tooltip } from './ui/Tooltip'
 
 type Role = 'main' | 'before'
 /** Where a drawing comes from. */
-type Source = { file: File } | { sample: string } | { units: NewUnits }
+type Source = { file: File } | { sample: string } | { units: NewUnits } | { preloaded: Doc }
 
 const firstTheme = (): Theme => {
   const saved = localStorage.getItem('maiyulao-theme')
@@ -55,11 +55,14 @@ export default function App() {
   const open = useMutation({
     mutationFn: async ({ source, as }: { source: Source; as: Role }) => {
       const unchanged = edits.checkpoint()
-      const next = await ('file' in source ? api.openFile(source.file) : 'units' in source ? api.newDrawing(source.units) : api.openSample(source.sample))
+      const preloaded = 'preloaded' in source
+      const next = preloaded
+        ? source.preloaded
+        : await ('file' in source ? api.openFile(source.file) : 'units' in source ? api.newDrawing(source.units) : api.openSample(source.sample))
       // Read it once now, so a broken file is reported before the current drawing is replaced.
       // No early picture of a new drawing: the render has none for an empty sheet unless it is asked for Model by name.
       await inspectOpening(client, next.id, as === 'main' && !('units' in source) ? theme : undefined).catch((error: unknown) => {
-        api.forget(next.id)
+        if (!preloaded) api.forget(next.id)
         throw error
       })
       return { next, as, source, unchanged }
@@ -68,7 +71,7 @@ export default function App() {
       // Loading a file can take long enough for another edit.
       if (as === 'main' && !unchanged()) {
         void client.cancelQueries({ queryKey: ['first-picture', next.id] })
-        api.forget(next.id)
+        if (!('preloaded' in source)) api.forget(next.id)
         setWaiting(source)
         return
       }
@@ -77,6 +80,24 @@ export default function App() {
     },
     onError: (error) => doc && notify(errorText(error, t), { bad: true }),
   })
+
+  const sessionChecked = useRef(false)
+  const canRestore = useRef(true)
+  const openDoc = open.mutate
+
+  useEffect(() => {
+    canRestore.current = doc === null && !open.isPending
+  }, [doc, open.isPending])
+
+  useEffect(() => {
+    if (sessionChecked.current || doc !== null || open.isPending) return
+    sessionChecked.current = true
+    void api.session().then((preloaded) => {
+      if (preloaded && canRestore.current) {
+        openDoc({ source: { preloaded }, as: 'main' })
+      }
+    }).catch(() => {})
+  }, [doc, open.isPending, openDoc])
 
   const saveFirst = useMutation({
     mutationFn: () => edits.save(),

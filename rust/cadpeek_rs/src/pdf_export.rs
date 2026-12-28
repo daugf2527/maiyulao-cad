@@ -353,6 +353,54 @@ pub struct PdfExportOpts<'a> {
     pub lines_merge: bool,
 }
 
+/// Strongly-typed options for pure-memory vector PDF export ([`export_pdf_to_vec`]).
+#[derive(Clone, Copy)]
+pub struct PdfExportMemOpts<'a> {
+    pub path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_opt: Option<(f64, f64, f64, f64)>,
+    pub font_path: Option<&'a str>,
+    pub ctb_path: Option<&'a str>,
+    pub coord_grid: bool,
+    pub layers: Option<&'a [String]>,
+    pub physical: bool,
+    pub stb_layers: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
+}
+
+impl<'a> From<&PdfExportOpts<'a>> for PdfExportMemOpts<'a> {
+    fn from(opts: &PdfExportOpts<'a>) -> Self {
+        Self {
+            path: opts.path,
+            layout: opts.layout,
+            auto_rotate: opts.auto_rotate,
+            theme: opts.theme,
+            bbox_opt: opts.bbox_opt,
+            font_path: opts.font_path,
+            ctb_path: opts.ctb_path,
+            coord_grid: opts.coord_grid,
+            layers: opts.layers,
+            physical: opts.physical,
+            stb_layers: opts.stb_layers,
+            shx_dir: opts.shx_dir,
+        }
+    }
+}
+
+/// Strongly-typed options for pure-memory revision-diff redline PDF export
+/// ([`export_diff_redline_pdf_to_vec`]).
+#[derive(Clone, Copy)]
+pub struct RedlinePdfMemOpts<'a> {
+    pub path_b: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
+    pub font_path: Option<&'a str>,
+}
+
 struct PdfEmitterInit<'a> {
     ir: &'a RichSceneIR,
     lut: &'a PaletteLut,
@@ -2037,67 +2085,185 @@ pub fn export_pdf_options(
     })
 }
 
-/// Unified vector PDF exporter backed by [`PdfExportOpts`].
-pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, String> {
-    let PdfExportOpts {
-        path: path_str,
-        out_path: out_path_str,
-        layout: layout_arg,
-        auto_rotate,
-        theme: theme_str,
-        bbox_opt,
-        font_path,
-        ctb_path,
-        coord_grid,
-        layers,
-        physical,
-        stb_layers,
-        shx_dir,
-        lines_merge,
-    } = *pdf_opts;
-    crate::error_classify::validate_theme(theme_str)?;
-    if physical
-        && (bbox_opt.is_some()
-            || coord_grid
-            || layout_arg.eq_ignore_ascii_case("auto")
-            || layout_arg.eq_ignore_ascii_case("model")
-            || theme_str.eq_ignore_ascii_case("dark"))
-    {
-        return Err("InvalidArgs: plot requires a named paper layout or all, without cropping, grid or dark theme".into());
-    }
-    if !physical && stb_layers.is_some() {
-        return Err("InvalidArgs: stb_layers requires plot".into());
-    }
-    let auto_rotate = auto_rotate && !physical;
-    if layout_arg.eq_ignore_ascii_case("all") && bbox_opt.is_some() {
-        return Err(
-            "InvalidArgs: --bbox cannot be combined with --layout all (each layout has distinct coordinate extents)"
-                .to_string(),
-        );
-    }
-    let layer_filter = layers.and_then(|ls| {
+struct BuiltPdfDocument {
+    doc: Arc<CadDocument>,
+    probe: crate::ProbeInfo,
+    xref_status: Vec<crate::fidelity_ext::XrefStatusItem>,
+    doc_hit: bool,
+    font_source: Option<String>,
+    degraded_reasons: Vec<String>,
+    pdf_doc: Document,
+    pages: Vec<PdfPageInfo>,
+    skipped_layouts: Vec<String>,
+    pdf_layers: Layers,
+    _pdf_budget: crate::memory_budget::Reservation<'static>,
+}
+
+struct AllLayoutsRenderCtx<'a> {
+    doc: &'a CadDocument,
+    path: &'a Path,
+    auto_rotate: bool,
+    physical: bool,
+    theme: ThemeMode,
+    ctb: Option<&'a CtbMap>,
+    font: Option<KrillaFont>,
+    font_scan: Option<(&'a LazyFont, &'a str)>,
+    fallback_fonts: &'a [(Arc<LazyFont>, KrillaFont)],
+    coord_grid: bool,
+    layer_filter: Option<&'a std::collections::HashSet<String>>,
+    plot: Option<&'a Plot>,
+    shx_dir: Option<&'a str>,
+    lines_merge: bool,
+}
+
+fn parse_layer_filter(layers: Option<&[String]>) -> Option<std::collections::HashSet<String>> {
+    layers.and_then(|ls| {
         let s: std::collections::HashSet<String> = ls
             .iter()
             .map(|l| l.trim().to_ascii_lowercase())
             .filter(|l| !l.is_empty())
             .collect();
         if s.is_empty() { None } else { Some(s) }
-    });
-    let path = Path::new(path_str);
+    })
+}
+
+fn render_all_layouts_into_pdf(
+    pdf_doc: &mut Document,
+    pdf_layers: &mut Layers,
+    ctx: &AllLayoutsRenderCtx<'_>,
+) -> Result<(Vec<PdfPageInfo>, Vec<String>), crate::CadError> {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(ctx.doc, Some(ctx.path));
+    let mut layer_states = build_layer_states(ctx.doc);
+    if ctx.physical {
+        hide_unplottable(&mut layer_states);
+    }
+    let all_layouts = collect_layouts(ctx.doc);
+    let mut candidates: Vec<(String, PreparedLayout<'_>)> = Vec::new();
+    let mut skipped_layouts = Vec::new();
+    for (raw_name, br_h) in all_layouts {
+        if ctx.physical && raw_name.eq_ignore_ascii_case("model") {
+            continue;
+        }
+        let decoded = decode_ctx.decode_text(&raw_name, "");
+        let ents = layout_entities(ctx.doc, br_h);
+        if ctx.physical
+            && !ents
+                .iter()
+                .any(|e| !matches!(e, acadrust::EntityType::Viewport(v) if v.id == 1))
+        {
+            skipped_layouts.push(decoded);
+            continue;
+        }
+        if !ents.iter().any(|e| entity_is_visible(e, &layer_states)) {
+            skipped_layouts.push(decoded);
+            continue;
+        }
+        let unused = shows_only_viewports(&ents, &layer_states);
+        let prepared = PreparedLayout::prepare_for_block(
+            ctx.doc,
+            ctx.path,
+            raw_name,
+            br_h,
+            ents,
+            layer_states.clone(),
+            ctx.auto_rotate,
+            true,
+        )?;
+        // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
+        if unused && prepared.smart_bbox.is_none() {
+            skipped_layouts.push(decoded);
+            continue;
+        }
+        candidates.push((decoded, prepared));
+    }
+    let labels: Vec<String> = candidates.iter().map(|(l, _)| l.clone()).collect();
+    let sheet_targets = geo_links::build_sheet_targets(&labels);
+    let mut pages = Vec::with_capacity(candidates.len());
+    for (page_idx, (decoded, prepared)) in candidates.iter().enumerate() {
+        let info = render_prepared_into_pdf_doc(
+            pdf_doc,
+            PdfPageRenderCtx {
+                doc: ctx.doc,
+                parent_path: ctx.path,
+                prepared,
+                label: decoded,
+                theme: ctx.theme,
+                ctb: ctx.ctb,
+                bbox_opt: None,
+                font: ctx.font.clone(),
+                font_scan: ctx.font_scan,
+                fallback_fonts: ctx.fallback_fonts,
+                coord_grid: ctx.coord_grid,
+                revcloud_boxes: &[],
+                layer_filter: ctx.layer_filter,
+                plot: ctx.plot,
+                shx_dir: ctx.shx_dir,
+                lines_merge: ctx.lines_merge,
+                sheet_targets: &sheet_targets,
+                current_page_idx: page_idx,
+            },
+            pdf_layers,
+        )
+        .map_err(|e| crate::CadError::from_message(&format!("PDF layout {decoded:?}: {e}")))?;
+        pages.push(info);
+    }
+    if pages.is_empty() {
+        return Err(crate::CadError::empty_drawing(
+            "No non-empty layouts found for --layout all",
+        ));
+    }
+    Ok((pages, skipped_layouts))
+}
+
+fn validate_pdf_export_mem_opts(opts: &PdfExportMemOpts<'_>) -> Result<(), crate::CadError> {
+    crate::error_classify::validate_theme_typed(opts.theme)?;
+    if opts.physical
+        && (opts.bbox_opt.is_some()
+            || opts.coord_grid
+            || opts.layout.eq_ignore_ascii_case("auto")
+            || opts.layout.eq_ignore_ascii_case("model")
+            || opts.theme.eq_ignore_ascii_case("dark"))
+    {
+        return Err(crate::CadError::invalid_args(
+            "InvalidArgs: plot requires a named paper layout or all, without cropping, grid or dark theme",
+        ));
+    }
+    if !opts.physical && opts.stb_layers.is_some() {
+        return Err(crate::CadError::invalid_args(
+            "InvalidArgs: stb_layers requires plot",
+        ));
+    }
+    if opts.layout.eq_ignore_ascii_case("all") && opts.bbox_opt.is_some() {
+        return Err(crate::CadError::invalid_args(
+            "InvalidArgs: --bbox cannot be combined with --layout all (each layout has distinct coordinate extents)",
+        ));
+    }
+    Ok(())
+}
+
+fn build_pdf_document(
+    opts: &PdfExportMemOpts<'_>,
+    lines_merge: bool,
+) -> Result<BuiltPdfDocument, crate::CadError> {
+    validate_pdf_export_mem_opts(opts)?;
+    let auto_rotate = opts.auto_rotate && !opts.physical;
+    let layer_filter = parse_layer_filter(opts.layers);
+    let path = Path::new(opts.path);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
-    let plot = physical
-        .then(|| Plot::new(&doc, ctb_path, stb_layers))
+    let plot = opts
+        .physical
+        .then(|| Plot::new(&doc, opts.ctb_path, opts.stb_layers))
         .transpose()?;
-    let ctb_path = ctb_path.filter(|_| !physical);
-    let _pdf_budget = crate::memory_budget::reserve(
+    let ctb_path = opts.ctb_path.filter(|_| !opts.physical);
+    let pdf_budget = crate::memory_budget::reserve_typed(
         "PDF scene & stream",
         doc.entities().count().saturating_mul(768).max(4 << 20),
     )?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    let theme = parse_theme(theme_str);
+    let theme = parse_theme(opts.theme);
     let ctb = load_pdf_ctb(ctb_path, &mut degraded_reasons);
-    let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
+    let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(opts.font_path);
     if let Some(w) = font_warn {
         degraded_reasons.push(w);
     }
@@ -2112,93 +2278,39 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
             .filter_map(|lf| lf.pdf_font().map(|kf| (lf, kf)))
             .collect();
     let mut pdf_doc = new_pdf_document(path);
-    let mut pages = Vec::new();
-    let mut skipped_layouts = Vec::new();
     let mut pdf_layers = Layers::new(layer_filter.is_some());
 
-    if layout_arg.eq_ignore_ascii_case("all") {
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
-        let mut layer_states = build_layer_states(&doc);
-        if physical {
-            hide_unplottable(&mut layer_states)
-        }
-        let all_layouts = collect_layouts(&doc);
-        let mut candidates: Vec<(String, PreparedLayout<'_>)> = Vec::new();
-        for (raw_name, br_h) in all_layouts {
-            if physical && raw_name.eq_ignore_ascii_case("model") {
-                continue;
-            }
-            let decoded = decode_ctx.decode_text(&raw_name, "");
-            let ents = layout_entities(&doc, br_h);
-            if physical
-                && !ents
-                    .iter()
-                    .any(|e| !matches!(e,acadrust::EntityType::Viewport(v) if v.id==1))
-            {
-                skipped_layouts.push(decoded);
-                continue;
-            }
-            let has_vis = ents.iter().any(|e| entity_is_visible(e, &layer_states));
-            if !has_vis {
-                skipped_layouts.push(decoded);
-                continue;
-            }
-            let unused = shows_only_viewports(&ents, &layer_states);
-            let prepared = PreparedLayout::prepare_for_block(
-                &doc,
+    let (pages, skipped_layouts) = if opts.layout.eq_ignore_ascii_case("all") {
+        render_all_layouts_into_pdf(
+            &mut pdf_doc,
+            &mut pdf_layers,
+            &AllLayoutsRenderCtx {
+                doc: &doc,
                 path,
-                raw_name,
-                br_h,
-                ents,
-                layer_states.clone(),
                 auto_rotate,
-                true,
-            )?;
-            // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
-            if unused && prepared.smart_bbox.is_none() {
-                skipped_layouts.push(decoded);
-                continue;
-            }
-            candidates.push((decoded, prepared));
-        }
-        let labels: Vec<String> = candidates.iter().map(|(l, _)| l.clone()).collect();
-        let sheet_targets = geo_links::build_sheet_targets(&labels);
-        for (page_idx, (decoded, prepared)) in candidates.iter().enumerate() {
-            let info = render_prepared_into_pdf_doc(
-                &mut pdf_doc,
-                PdfPageRenderCtx {
-                    doc: &doc,
-                    parent_path: path,
-                    prepared,
-                    label: decoded,
-                    theme,
-                    ctb: ctb.as_ref(),
-                    bbox_opt: None,
-                    font: font.clone(),
-                    font_scan,
-                    fallback_fonts: &fallback_fonts,
-                    coord_grid,
-                    revcloud_boxes: &[],
-                    layer_filter: layer_filter.as_ref(),
-                    plot: plot.as_ref(),
-                    shx_dir,
-                    lines_merge,
-                    sheet_targets: &sheet_targets,
-                    current_page_idx: page_idx,
-                },
-                &mut pdf_layers,
-            )
-            .map_err(|e| format!("PDF layout {decoded:?}: {e}"))?;
-            pages.push(info);
-        }
-        if pages.is_empty() {
-            return Err("No non-empty layouts found for --layout all".to_string());
-        }
+                physical: opts.physical,
+                theme,
+                ctb: ctb.as_ref(),
+                font,
+                font_scan,
+                fallback_fonts: &fallback_fonts,
+                coord_grid: opts.coord_grid,
+                layer_filter: layer_filter.as_ref(),
+                plot: plot.as_ref(),
+                shx_dir: opts.shx_dir,
+                lines_merge,
+            },
+        )?
     } else {
-        let mut prepared =
-            PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_opt.is_none())?;
-        if physical {
-            hide_unplottable(&mut prepared.layer_states)
+        let mut prepared = PreparedLayout::prepare(
+            &doc,
+            path,
+            opts.layout,
+            auto_rotate,
+            opts.bbox_opt.is_none(),
+        )?;
+        if opts.physical {
+            hide_unplottable(&mut prepared.layer_states);
         }
         let label = prepared.decoded_layout.clone();
         let empty_targets = HashMap::new();
@@ -2211,29 +2323,155 @@ pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, Stri
                 label: &label,
                 theme,
                 ctb: ctb.as_ref(),
-                bbox_opt,
+                bbox_opt: opts.bbox_opt,
                 font,
                 font_scan,
                 fallback_fonts: &fallback_fonts,
-                coord_grid,
+                coord_grid: opts.coord_grid,
                 revcloud_boxes: &[],
                 layer_filter: layer_filter.as_ref(),
                 plot: plot.as_ref(),
-                shx_dir,
+                shx_dir: opts.shx_dir,
                 lines_merge,
                 sheet_targets: &empty_targets,
                 current_page_idx: 0,
             },
             &mut pdf_layers,
         )?;
-        pages.push(info);
-    }
+        (vec![info], Vec::new())
+    };
 
-    let outcome = finish_pdf(PdfSource {
-        path_str, out_path_str, doc: &doc, probe: &probe, xref_status: &xref_status,
-        doc_hit, font_source, degraded_reasons,
-    }, pdf_doc, pages, &pdf_layers)?;
-    Ok(PdfExportOutcome { skipped_layouts, ..outcome })
+    Ok(BuiltPdfDocument {
+        doc,
+        probe,
+        xref_status,
+        doc_hit,
+        font_source,
+        degraded_reasons,
+        pdf_doc,
+        pages,
+        skipped_layouts,
+        pdf_layers,
+        _pdf_budget: pdf_budget,
+    })
+}
+
+fn finalize_pdf_outcome(
+    built: BuiltPdfDocument,
+    path_str: &str,
+    out_path_opt: Option<&str>,
+) -> Result<(PdfExportOutcome, Option<Vec<u8>>), crate::CadError> {
+    let BuiltPdfDocument {
+        doc,
+        probe,
+        xref_status,
+        doc_hit,
+        font_source,
+        mut degraded_reasons,
+        mut pdf_doc,
+        pages,
+        skipped_layouts,
+        pdf_layers,
+        _pdf_budget,
+    } = built;
+    let path = Path::new(path_str);
+    attach_page_outlines(&mut pdf_doc, &pages);
+    if pages.iter().any(|p| p.invalid_lineage) {
+        degraded_reasons.push("invalid_entity_lineage".into());
+    }
+    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
+    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
+    crate::append_render_doc_degraded_reasons(
+        &mut degraded_reasons,
+        &doc,
+        &probe,
+        &xref_status,
+        None,
+        Some(path),
+        cycle_total,
+        depth_total,
+    );
+    let (size_kb, bytes_opt) = match out_path_opt {
+        Some(out_path_str) => {
+            let kb = publication::finish(
+                pdf_doc,
+                path,
+                Path::new(out_path_str),
+                &pages,
+                &pdf_layers,
+                &doc,
+                &mut degraded_reasons,
+            )?;
+            (kb, None)
+        }
+        None => {
+            let bytes = publication::finalize_bytes(
+                pdf_doc,
+                &pages,
+                &pdf_layers,
+                &doc,
+                &mut degraded_reasons,
+            )?;
+            let kb = (bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
+            (kb, Some(bytes))
+        }
+    };
+    let total_pages = pages.len();
+    let missing_glyphs = merge_missing_glyphs(
+        pages.iter().filter_map(|p| p.missing_glyphs.clone()),
+    );
+    if let Some(mg) = &missing_glyphs {
+        degraded_reasons.push(crate::render::missing_glyphs_degraded_reason(mg));
+    }
+    let bbox = summary_pdf_bbox(&pages);
+    let degraded = !degraded_reasons.is_empty();
+    if let Some(out_path_str) = out_path_opt {
+        crate::cad_flow_step!(
+            "render.out",
+            format!(
+                "{}->{},pdf",
+                crate::cad_trace::compact_path(path_str),
+                crate::cad_trace::compact_path(out_path_str)
+            ),
+            format!("pages={total_pages},kb={size_kb}")
+        );
+    }
+    Ok((
+        PdfExportOutcome {
+            ok: true,
+            out_path: out_path_opt.unwrap_or("").to_string(),
+            bbox,
+            pages,
+            total_pages,
+            skipped_layouts,
+            size_kb,
+            doc_cache_hit: doc_hit,
+            missing_glyphs,
+            font_source,
+            degraded,
+            degraded_reasons,
+        },
+        bytes_opt,
+    ))
+}
+
+/// Pure-memory vector PDF exporter backed by [`PdfExportMemOpts`].
+pub fn export_pdf_to_vec(
+    opts: &PdfExportMemOpts<'_>,
+) -> Result<(PdfExportOutcome, Vec<u8>), crate::CadError> {
+    let built = build_pdf_document(opts, false)?;
+    let (outcome, bytes) = finalize_pdf_outcome(built, opts.path, None)?;
+    let bytes = bytes.ok_or_else(|| crate::CadError::runtime("PDF bytes missing"))?;
+    Ok((outcome, bytes))
+}
+
+/// Unified vector PDF exporter backed by [`PdfExportOpts`].
+pub fn export_pdf(pdf_opts: &PdfExportOpts<'_>) -> Result<PdfExportOutcome, String> {
+    let mem_opts = PdfExportMemOpts::from(pdf_opts);
+    let built = build_pdf_document(&mem_opts, pdf_opts.lines_merge).map_err(String::from)?;
+    let (outcome, _) = finalize_pdf_outcome(built, pdf_opts.path, Some(pdf_opts.out_path))
+        .map_err(String::from)?;
+    Ok(outcome)
 }
 
 /// Split-frame PDFs use the bounds of each detected sheet, not a single crop.
@@ -2337,24 +2575,28 @@ pub fn export_pdf_frames(
     }, pdf_doc, pages, &pdf_layers)
 }
 
-/// Export a revision-diff redline vector PDF (drawing B + highlighted revcloud boxes).
-#[allow(clippy::too_many_arguments)]
-pub fn export_diff_redline_pdf(
-    path_b: &str,
-    out_path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme_str: &str,
-    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
-    font_path: Option<&str>,
-) -> Result<PdfExportOutcome, String> {
-    let path = Path::new(path_b);
+struct BuiltDiffRedlinePdf {
+    doc: Arc<CadDocument>,
+    probe: crate::ProbeInfo,
+    xref_status: Vec<crate::fidelity_ext::XrefStatusItem>,
+    doc_hit: bool,
+    font_source: Option<String>,
+    degraded_reasons: Vec<String>,
+    pdf_doc: Document,
+    info: PdfPageInfo,
+    pdf_layers: Layers,
+}
+
+fn build_diff_redline_pdf(
+    opts: &RedlinePdfMemOpts<'_>,
+) -> Result<BuiltDiffRedlinePdf, crate::CadError> {
+    let path = Path::new(opts.path_b);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
-    let theme = parse_theme(theme_str);
-    let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
+    let prepared = PreparedLayout::prepare(&doc, path, opts.layout, opts.auto_rotate, true)?;
+    let theme = parse_theme(opts.theme);
+    let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(opts.font_path);
     if let Some(w) = font_warn {
         degraded_reasons.push(w);
     }
@@ -2385,7 +2627,7 @@ pub fn export_diff_redline_pdf(
             font_scan,
             fallback_fonts: &fallback_fonts,
             coord_grid: false,
-            revcloud_boxes,
+            revcloud_boxes: opts.revcloud_boxes,
             layer_filter: None,
             plot: None,
             shx_dir: None,
@@ -2395,6 +2637,35 @@ pub fn export_diff_redline_pdf(
         },
         &mut pdf_layers,
     )?;
+    Ok(BuiltDiffRedlinePdf {
+        doc,
+        probe,
+        xref_status,
+        doc_hit,
+        font_source,
+        degraded_reasons,
+        pdf_doc,
+        info,
+        pdf_layers,
+    })
+}
+
+fn finalize_diff_redline_pdf(
+    built: BuiltDiffRedlinePdf,
+    path: &Path,
+    out_path_opt: Option<&str>,
+) -> Result<(PdfExportOutcome, Option<Vec<u8>>), crate::CadError> {
+    let BuiltDiffRedlinePdf {
+        doc,
+        probe,
+        xref_status,
+        doc_hit,
+        font_source,
+        mut degraded_reasons,
+        pdf_doc,
+        info,
+        pdf_layers,
+    } = built;
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
@@ -2408,32 +2679,86 @@ pub fn export_diff_redline_pdf(
     if info.invalid_lineage {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    let size_kb = publication::finish(
-        pdf_doc,
-        path,
-        Path::new(out_path_str),
-        std::slice::from_ref(&info),
-        &pdf_layers,
-        &doc,
-        &mut degraded_reasons,
-    )?;
+    let (size_kb, bytes_opt) = match out_path_opt {
+        Some(out_path_str) => {
+            let kb = publication::finish(
+                pdf_doc,
+                path,
+                Path::new(out_path_str),
+                std::slice::from_ref(&info),
+                &pdf_layers,
+                &doc,
+                &mut degraded_reasons,
+            )?;
+            (kb, None)
+        }
+        None => {
+            let bytes = publication::finalize_bytes(
+                pdf_doc,
+                std::slice::from_ref(&info),
+                &pdf_layers,
+                &doc,
+                &mut degraded_reasons,
+            )?;
+            let kb = (bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
+            (kb, Some(bytes))
+        }
+    };
     let missing_glyphs = info.missing_glyphs.clone();
     let bbox = Some(info.bbox);
     let degraded = !degraded_reasons.is_empty();
-    Ok(PdfExportOutcome {
-        ok: true,
-        out_path: out_path_str.to_string(),
-        bbox,
-        pages: vec![info],
-        total_pages: 1,
-        skipped_layouts: Vec::new(),
-        size_kb,
-        doc_cache_hit: doc_hit,
-        missing_glyphs,
-        font_source,
-        degraded,
-        degraded_reasons,
-    })
+    Ok((
+        PdfExportOutcome {
+            ok: true,
+            out_path: out_path_opt.unwrap_or("").to_string(),
+            bbox,
+            pages: vec![info],
+            total_pages: 1,
+            skipped_layouts: Vec::new(),
+            size_kb,
+            doc_cache_hit: doc_hit,
+            missing_glyphs,
+            font_source,
+            degraded,
+            degraded_reasons,
+        },
+        bytes_opt,
+    ))
+}
+
+/// Export a revision-diff redline vector PDF directly into memory.
+pub fn export_diff_redline_pdf_to_vec(
+    opts: &RedlinePdfMemOpts<'_>,
+) -> Result<(PdfExportOutcome, Vec<u8>), crate::CadError> {
+    let built = build_diff_redline_pdf(opts)?;
+    let (outcome, bytes) = finalize_diff_redline_pdf(built, Path::new(opts.path_b), None)?;
+    let bytes = bytes.ok_or_else(|| crate::CadError::runtime("PDF bytes missing"))?;
+    Ok((outcome, bytes))
+}
+
+/// Export a revision-diff redline vector PDF (drawing B + highlighted revcloud boxes).
+#[allow(clippy::too_many_arguments)]
+pub fn export_diff_redline_pdf(
+    path_b: &str,
+    out_path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme_str: &str,
+    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+    font_path: Option<&str>,
+) -> Result<PdfExportOutcome, String> {
+    let opts = RedlinePdfMemOpts {
+        path_b,
+        layout: layout_arg,
+        auto_rotate,
+        theme: theme_str,
+        revcloud_boxes,
+        font_path,
+    };
+    let built = build_diff_redline_pdf(&opts).map_err(String::from)?;
+    let (outcome, _) = finalize_diff_redline_pdf(built, Path::new(path_b), Some(out_path_str))
+        .map_err(String::from)?;
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -3309,5 +3634,50 @@ mod tests {
         assert_eq!(res3.total_pages, 2);
         let b3 = fs::read(&pdf3).unwrap();
         assert!(find_subslice(&b3, b"/Subtype/Link").is_some() || find_subslice(&b3, b"/Subtype /Link").is_some(), "expected cross-sheet /Subtype /Link annotation");
+    }
+
+    #[test]
+    fn export_pdf_to_vec_and_redline_to_vec_produce_valid_pdfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let dxf = dir.path().join("mem_sample.dxf");
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 200., 100., 0.))).unwrap();
+        DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+        let dxf_s = dxf.to_string_lossy();
+
+        let (pdf_out, pdf_bytes) = export_pdf_to_vec(&PdfExportMemOpts {
+            path: &dxf_s,
+            layout: "Model",
+            auto_rotate: false,
+            theme: "light",
+            bbox_opt: None,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            layers: None,
+            physical: false,
+            stb_layers: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        assert!(pdf_out.ok && pdf_out.out_path.is_empty() && pdf_out.total_pages == 1);
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        let parsed = lopdf::Document::load_mem(&pdf_bytes).unwrap();
+        assert_eq!(parsed.get_pages().len(), 1);
+
+        let revcloud = [(20.0, 20.0, 80.0, 60.0, [220, 40, 40])];
+        let (red_out, red_bytes) = export_diff_redline_pdf_to_vec(&RedlinePdfMemOpts {
+            path_b: &dxf_s,
+            layout: "Model",
+            auto_rotate: false,
+            theme: "light",
+            revcloud_boxes: &revcloud,
+            font_path: None,
+        })
+        .unwrap();
+        assert!(red_out.ok && red_out.out_path.is_empty() && red_out.total_pages == 1);
+        assert!(red_bytes.starts_with(b"%PDF-"));
+        let red_parsed = lopdf::Document::load_mem(&red_bytes).unwrap();
+        assert_eq!(red_parsed.get_pages().len(), 1);
     }
 }

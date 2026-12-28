@@ -119,18 +119,42 @@ fn stage_stats(
     Ok(path)
 }
 
+/// Kind of statistics CSV table to encode in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsCsvKind {
+    Blocks,
+    Layers,
+}
+
+/// Encode either `blocks.csv` or `layers.csv` directly into UTF-8 BOM CSV bytes.
+pub fn export_stats_csv_bytes(
+    stats: &StatsOutput,
+    kind: StatsCsvKind,
+) -> Result<Vec<u8>, crate::CadError> {
+    crate::cache_version::check_cancelled_typed()?;
+    let mut out = Vec::new();
+    let res = match kind {
+        StatsCsvKind::Blocks => blocks(&mut out, &stats.by_block),
+        StatsCsvKind::Layers => layers(&mut out, &stats.by_layer),
+    };
+    res.map_err(|e| crate::CadError::runtime(format!("Failed encoding stats CSV: {e}")))?;
+    Ok(out)
+}
+
 /// Export the block and layer tables returned by a single statistics pass.
 pub fn write_stats_csv(dir: &Path, stats: &StatsOutput) -> Result<(), String> {
     crate::cache_version::check_cancelled()?;
     fs::create_dir_all(dir).map_err(|e| format!("Failed creating csv-dir: {e}"))?;
+    let blocks_bytes = export_stats_csv_bytes(stats, StatsCsvKind::Blocks).map_err(String::from)?;
+    let layers_bytes = export_stats_csv_bytes(stats, StatsCsvKind::Layers).map_err(String::from)?;
     let staged = [
         (
             "blocks.csv",
-            stage_stats(dir, "blocks.csv", |out| blocks(out, &stats.by_block))?,
+            stage_stats(dir, "blocks.csv", |out| out.write_all(&blocks_bytes))?,
         ),
         (
             "layers.csv",
-            stage_stats(dir, "layers.csv", |out| layers(out, &stats.by_layer))?,
+            stage_stats(dir, "layers.csv", |out| out.write_all(&layers_bytes))?,
         ),
     ];
     crate::cache_version::check_cancelled()?;
@@ -229,5 +253,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "\u{feff}layer,entity_count,total_length,closed_area\n\"A,\"\"B\"\"\nC\",3,1.235,0.250\n".as_bytes());
+    }
+
+    #[test]
+    fn export_stats_csv_bytes_matches_write_stats_csv() {
+        let dir = tempfile::tempdir().unwrap();
+        let dxf = dir.path().join("sample.dxf");
+        let mut doc = acadrust::CadDocument::new();
+        let _ = doc.layers.add(acadrust::Layer::new("EQUIP"));
+        let mut blk = acadrust::tables::BlockRecord::new("VALVE-1");
+        let blk_h = doc.allocate_handle();
+        blk.handle = blk_h;
+        blk.block_entity_handle = doc.allocate_handle();
+        blk.block_end_handle = doc.allocate_handle();
+        doc.block_records.add(blk).unwrap();
+        let mut blk_line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 2.0, 0.0, 0.0);
+        blk_line.common.owner_handle = blk_h;
+        doc.add_entity(acadrust::EntityType::Line(blk_line)).unwrap();
+
+        let mut line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 12.5, 0.0, 0.0);
+        line.common.layer = "EQUIP".into();
+        doc.add_entity(acadrust::EntityType::Line(line)).unwrap();
+        let mut ins =
+            acadrust::entities::Insert::new("VALVE-1", acadrust::Vector3::new(5.0, 5.0, 0.0));
+        ins.common.layer = "EQUIP".into();
+        doc.add_entity(acadrust::EntityType::Insert(ins)).unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+        let stats = crate::stats_impl(dxf.to_str().unwrap(), "Model", false, None, None).unwrap();
+        let blocks_bytes = export_stats_csv_bytes(&stats, StatsCsvKind::Blocks).unwrap();
+        let layers_bytes = export_stats_csv_bytes(&stats, StatsCsvKind::Layers).unwrap();
+        write_stats_csv(dir.path(), &stats).unwrap();
+        assert_eq!(blocks_bytes, fs::read(dir.path().join("blocks.csv")).unwrap());
+        assert_eq!(layers_bytes, fs::read(dir.path().join("layers.csv")).unwrap());
     }
 }

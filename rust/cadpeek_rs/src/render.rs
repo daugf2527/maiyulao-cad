@@ -3646,6 +3646,44 @@ pub struct RenderSceneOpts<'a> {
     pub renderer: RenderBackend,
 }
 
+/// Strongly-typed options for pure-memory PNG raster rendering ([`render_scene_to_png_bytes`]).
+#[derive(Clone, Copy)]
+pub struct RenderMemOpts<'a> {
+    pub path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub max_px: u32,
+    pub font_path: Option<&'a str>,
+    pub ctb_path: Option<&'a str>,
+    pub coord_grid: bool,
+    pub revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
+    pub shx_dir: Option<&'a str>,
+    pub layers: Option<&'a [String]>,
+    pub renderer: RenderBackend,
+}
+
+impl<'a> From<&RenderSceneOpts<'a>> for RenderMemOpts<'a> {
+    fn from(opts: &RenderSceneOpts<'a>) -> Self {
+        Self {
+            path: opts.path,
+            layout: opts.layout,
+            auto_rotate: opts.auto_rotate,
+            theme: opts.theme,
+            bbox_override: opts.bbox_override,
+            max_px: opts.max_px,
+            font_path: opts.font_path,
+            ctb_path: opts.ctb_path,
+            coord_grid: opts.coord_grid,
+            revcloud_boxes: opts.revcloud_boxes,
+            shx_dir: opts.shx_dir,
+            layers: opts.layers,
+            renderer: opts.renderer,
+        }
+    }
+}
+
 pub fn render_file_impl(
     path_str: &str,
     out_path_str: &str,
@@ -4001,64 +4039,140 @@ fn check_scene_outputs(
     Ok(())
 }
 
-/// Unified raster scene renderer (with optional synchronized label sidecar export).
-pub fn render_scene(
-    render_opts: &RenderSceneOpts<'_>,
-) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
-    let render_started = std::time::Instant::now();
-    crate::ensure_domain_hooks_registered();
-    let RenderSceneOpts {
-        path: path_str,
-        out_path: out_path_str,
-        layout: layout_arg,
-        auto_rotate,
-        theme,
-        bbox_override,
-        max_px,
-        max_kb,
-        font_path,
-        ctb_path,
-        coord_grid,
-        revcloud_boxes,
-        shx_dir,
-        layers,
-        labels_path,
-        allow_labels_overwrite,
-        renderer,
-    } = *render_opts;
-    if let Some(b) = bbox_override {
-        if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
-            return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
+struct RenderedSceneResult {
+    pixmap: Pixmap,
+    vp: Viewport,
+    ir: RichSceneIR,
+    font: Option<Arc<Font>>,
+    shx_reg: Arc<crate::shx_font::ShxFontRegistry>,
+    out_bb: [f64; 4],
+    doc_cache_hit: bool,
+    visible_entities: usize,
+    drawn_primitives: usize,
+    text_drawn: usize,
+    text_greeked: usize,
+    fallback_reason: Option<String>,
+    missing_glyphs: Option<MissingGlyphsReport>,
+    font_source: Option<String>,
+    degraded: bool,
+    degraded_reasons: Vec<String>,
+    active_backend: &'static str,
+    backend_fallback: Option<String>,
+    _canvas: crate::memory_budget::Reservation<'static>,
+}
+
+impl RenderedSceneResult {
+    fn into_outcome(self, out_path: String, width: u32, height: u32, size_kb: f64) -> RenderOutcome {
+        RenderOutcome {
+            ok: true,
+            out_path,
+            layout: self.ir.active_layout,
+            width,
+            height,
+            size_kb,
+            bbox: self.out_bb,
+            mapping: self.vp.pixel_mapping(width, height),
+            doc_cache_hit: self.doc_cache_hit,
+            visible_entities: self.visible_entities,
+            drawn_primitives: self.drawn_primitives,
+            text_drawn: self.text_drawn,
+            text_greeked: self.text_greeked,
+            unsupported_count: self.ir.unsupported_count,
+            unsupported_kinds: self.ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
+            recommend_fallback: self.fallback_reason.is_some(),
+            fallback_reason: self.fallback_reason,
+            missing_glyphs: self.missing_glyphs,
+            font_source: self.font_source,
+            degraded: self.degraded,
+            degraded_reasons: self.degraded_reasons,
+            render_backend: Some(self.active_backend.to_string()),
+            render_backend_fallback: self.backend_fallback,
         }
     }
-    let path = Path::new(path_str);
-    check_scene_outputs(path, out_path_str, labels_path, allow_labels_overwrite)?;
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+}
+
+fn validate_bbox_override(bbox_override: Option<(f64, f64, f64, f64)>) -> Result<(), crate::CadError> {
+    if let Some(b) = bbox_override {
+        if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
+            return Err(crate::CadError::invalid_bbox(
+                "InvalidBBox: bbox coordinates must be finite numbers",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn compute_scene_and_target_bboxes(
+    prepared: &PreparedLayout<'_>,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+) -> Result<((f64, f64, f64, f64), (f64, f64, f64, f64)), crate::CadError> {
     let scene_bbox = if let Some(b) = bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
     } else {
         prepared.smart_bbox.ok_or_else(|| {
-            "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+            crate::CadError::empty_drawing(
+                "EmptyFile: no drawable entities or non-empty bounding box in layout",
+            )
         })?
     };
     let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
-        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+        crate::CadError::empty_drawing(
+            "EmptyFile: no drawable entities or non-empty bounding box in layout",
+        )
     })?;
+    Ok((scene_bbox, target_bbox))
+}
 
-    let mut fallback_reason: Option<String> = None;
+fn resolve_initial_fallback_reason(
+    probe: &crate::ProbeInfo,
+    has_underlay: bool,
+) -> Option<String> {
     if probe.tianzheng_suspected {
-        fallback_reason = Some("tianzheng_suspected".to_string());
+        Some("tianzheng_suspected".to_string())
     } else if probe.unknown_entities > 0 {
-        fallback_reason = Some(format!("unknown_entities={}", probe.unknown_entities));
-    } else if prepared.has_underlay {
-        fallback_reason = Some("unsupported_UNDERLAY".to_string());
+        Some(format!("unknown_entities={}", probe.unknown_entities))
+    } else if has_underlay {
+        Some("unsupported_UNDERLAY".to_string())
+    } else {
+        None
     }
+}
 
-    crate::error_classify::validate_theme(theme)?;
-    let theme_mode = ThemeMode::parse(theme);
-    let mut degraded_reasons: Vec<String> = Vec::new();
-    let ctb_map = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+fn resolve_post_render_fallback_reason(
+    mut fallback_reason: Option<String>,
+    ir: &RichSceneIR,
+    drawn_no_3d: usize,
+    zbuf_3d_tris: usize,
+    visible_entities: usize,
+) -> Option<String> {
+    if fallback_reason.is_none() && ir.unsupported_count > 0 {
+        for &k in &ir.unsupported_kinds {
+            if matches!(k, "IMAGE" | "UNDERLAY" | "UNKNOWN") {
+                fallback_reason = Some(format!("unsupported_{k}"));
+                break;
+            }
+            if k == "3DSOLID"
+                && ((ir.unsupported_count >= 5
+                    && ir.unsupported_count * 2 >= visible_entities.max(1))
+                    || (ir.unsupported_count >= 10 && drawn_no_3d < ir.unsupported_count))
+            {
+                fallback_reason = Some("unsupported_3DSOLID".to_string());
+                break;
+            }
+        }
+    }
+    if fallback_reason.is_none()
+        && drawn_no_3d == 0
+        && zbuf_3d_tris == 0
+        && visible_entities > 0
+    {
+        fallback_reason = Some("zero_drawn_primitives".to_string());
+    }
+    fallback_reason
+}
+
+fn load_raster_ctb(ctb_path: Option<&str>, degraded_reasons: &mut Vec<String>) -> Option<CtbMap> {
+    match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
             Ok(m) => Some(m),
             Err(err) => {
@@ -4067,71 +4181,36 @@ pub fn render_scene(
             }
         },
         None => None,
-    };
-    let vp = Viewport::new(target_bbox, max_px, prepared.ucs_deg);
-    let _canvas = crate::memory_budget::reserve("raster canvas", (vp.width as usize).saturating_mul(vp.height as usize).saturating_mul(12))?;
-    let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
-    let mut pixmap =
-        Pixmap::new(vp.width, vp.height).ok_or_else(|| "Failed to allocate Pixmap".to_string())?;
+    }
+}
+
+fn alloc_bg_pixmap(width: u32, height: u32, theme_mode: ThemeMode) -> Result<Pixmap, crate::CadError> {
+    let mut pixmap = Pixmap::new(width, height)
+        .ok_or_else(|| crate::CadError::runtime("Failed to allocate Pixmap"))?;
     let bg = if theme_mode == ThemeMode::Dark {
         SkColor::from_rgba8(0, 0, 0, 255)
     } else {
         SkColor::from_rgba8(255, 255, 255, 255)
     };
     pixmap.fill(bg);
+    Ok(pixmap)
+}
 
-    let layer_filter = layers.and_then(|ls| {
+fn parse_layer_filter_set(layers: Option<&[String]>) -> Option<std::collections::HashSet<String>> {
+    layers.and_then(|ls| {
         let s: std::collections::HashSet<String> = ls
             .iter()
             .map(|l| l.trim().to_ascii_lowercase())
             .filter(|l| !l.is_empty())
             .collect();
         if s.is_empty() { None } else { Some(s) }
-    });
-    let (zbuf_3d_tris, shaded_3d_handles) = if layers.is_none() {
-        composite_3d_layer(&doc, &prepared.raw_layout, &vp, theme_mode, &mut pixmap)?
-    } else {
-        (0, None)
-    };
-    let opts = RichBuildOptions { px_per_unit: vp.scale, cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]), view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0, allow_subpixel_cull: true, shx_dir: shx_dir.map(String::from), layer_filter, skip_acis_wireframe: zbuf_3d_tris > 0, shaded_3d_handles, ..RichBuildOptions::default() };
-    let (font_pair, font_warn) = load_font_with_source_checked(font_path);
-    if let Some(w) = font_warn {
-        degraded_reasons.push(w);
-    }
-    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
-    let ir = build_rich_scene_ir_prepared_with_font(
-        &doc, path, &prepared, &opts, font_pair.as_ref().map(|(f, _)| f.as_ref()),
-    );
-    ir.check_text_layout()?;
-    let font = font_pair.map(|(f, _)| f);
-    let shx_reg = shx_registry_for_render(shx_dir, path);
-    let missing_glyphs = scan_ir_missing_glyphs(
-        &ir,
-        font.as_ref().map(|f| f.as_ref()),
-        font_source.as_deref(),
-        Some(shx_reg.as_ref()),
-        Some((vp.scale, RASTER_MIN_TEXT_PX_H)),
-    );
-    let mut glyph_cache = HashMap::with_capacity(256);
-    let mut emitter = RasterEmitter::new(
-        RenderResources {
-            ir: &ir,
-            lut: &lut,
-            shx_registry: &shx_reg,
-            font: font.as_ref(),
-        },
-        &vp,
-        pixmap,
-        &mut glyph_cache,
-        prepared.visible_texts > 4_000,
-    );
-    let (active_backend, backend_fallback) =
-        crate::render_vello::render_ir_with_backend_composited(
-            &mut emitter,
-            renderer,
-            zbuf_3d_tris > 0,
-        );
+    })
+}
 
+fn paint_revcloud_boxes(
+    emitter: &mut RasterEmitter<'_, '_>,
+    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+) {
     // Draw wavy scalloped CAD revision clouds + tinted highlights for `diff --jpg`
     for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
         let (px0, py0) = emitter.canvas.proj.to_px(rx0, ry0);
@@ -4152,10 +4231,13 @@ pub fn render_scene(
                 let mut fpaint = Paint::default();
                 fpaint.set_color(SkColor::from_rgba8(rgb_col[0], rgb_col[1], rgb_col[2], 36));
                 fpaint.anti_alias = true;
-                emitter
-                    .canvas
-                    .pixmap
-                    .fill_path(&p, &fpaint, FillRule::Winding, Transform::identity(), None);
+                emitter.canvas.pixmap.fill_path(
+                    &p,
+                    &fpaint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
                 let mut spaint = Paint::default();
                 spaint.set_color(SkColor::from_rgba8(rgb_col[0], rgb_col[1], rgb_col[2], 235));
                 spaint.anti_alias = true;
@@ -4165,45 +4247,159 @@ pub fn render_scene(
                     line_join: LineJoin::Round,
                     ..Stroke::default()
                 };
-                emitter
-                    .canvas
-                    .pixmap
-                    .stroke_path(&p, &spaint, &st, Transform::identity(), None);
+                emitter.canvas.pixmap.stroke_path(
+                    &p,
+                    &spaint,
+                    &st,
+                    Transform::identity(),
+                    None,
+                );
             }
         }
     }
+}
 
-    if coord_grid {
-        emitter.draw_coord_grid_ruler(target_bbox, 4);
-    }
+struct RasterEmitInput<'a> {
+    resources: RenderResources<'a>,
+    vp: &'a Viewport,
+    target_bbox: (f64, f64, f64, f64),
+    dense_labels: bool,
+    has_zbuf_3d: bool,
+    renderer: RenderBackend,
+    revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
+    coord_grid: bool,
+}
 
-    if fallback_reason.is_none() && ir.unsupported_count > 0 {
-        for &k in &ir.unsupported_kinds {
-            if matches!(k, "IMAGE" | "UNDERLAY" | "UNKNOWN") {
-                fallback_reason = Some(format!("unsupported_{k}"));
-                break;
-            }
-            if k == "3DSOLID"
-                && ((ir.unsupported_count >= 5
-                    && ir.unsupported_count * 2 >= prepared.visible_entities.max(1))
-                    || (ir.unsupported_count >= 10 && emitter.canvas.drawn < ir.unsupported_count))
-            {
-                fallback_reason = Some("unsupported_3DSOLID".to_string());
-                break;
-            }
-        }
-    }
-    if fallback_reason.is_none() && emitter.canvas.drawn == 0 && zbuf_3d_tris == 0 && prepared.visible_entities > 0 {
-        fallback_reason = Some("zero_drawn_primitives".to_string());
-    }
+struct RasterEmitOutput {
+    pixmap: Pixmap,
+    drawn_no_3d: usize,
+    text_drawn: usize,
+    text_greeked: usize,
+    active_backend: &'static str,
+    backend_fallback: Option<String>,
+}
 
-    let (size_kb, final_w, final_h) =
-        encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), max_kb)?;
-    let drawn_primitives = emitter.canvas.drawn.saturating_add(zbuf_3d_tris);
-    let text_drawn = emitter.canvas.text_drawn;
-    let text_greeked = emitter.canvas.text_greeked;
-    drop(emitter);
-    drop(glyph_cache);
+fn execute_raster_emit(pixmap: Pixmap, input: &RasterEmitInput<'_>) -> RasterEmitOutput {
+    let mut glyph_cache = HashMap::with_capacity(256);
+    let mut emitter = RasterEmitter::new(
+        input.resources,
+        input.vp,
+        pixmap,
+        &mut glyph_cache,
+        input.dense_labels,
+    );
+    let (active_backend, backend_fallback) =
+        crate::render_vello::render_ir_with_backend_composited(
+            &mut emitter,
+            input.renderer,
+            input.has_zbuf_3d,
+        );
+    paint_revcloud_boxes(&mut emitter, input.revcloud_boxes);
+    if input.coord_grid {
+        emitter.draw_coord_grid_ruler(input.target_bbox, 4);
+    }
+    RasterEmitOutput {
+        pixmap: emitter.canvas.pixmap,
+        drawn_no_3d: emitter.canvas.drawn,
+        text_drawn: emitter.canvas.text_drawn,
+        text_greeked: emitter.canvas.text_greeked,
+        active_backend,
+        backend_fallback,
+    }
+}
+
+fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, crate::CadError> {
+    validate_bbox_override(opts.bbox_override)?;
+    let path = Path::new(opts.path);
+    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let prepared = PreparedLayout::prepare(
+        &doc,
+        path,
+        opts.layout,
+        opts.auto_rotate,
+        opts.bbox_override.is_none(),
+    )?;
+    let (scene_bbox, target_bbox) =
+        compute_scene_and_target_bboxes(&prepared, opts.bbox_override)?;
+    let initial_fallback = resolve_initial_fallback_reason(&probe, prepared.has_underlay);
+
+    crate::error_classify::validate_theme_typed(opts.theme)?;
+    let theme_mode = ThemeMode::parse(opts.theme);
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let ctb_map = load_raster_ctb(opts.ctb_path, &mut degraded_reasons);
+    let vp = Viewport::new(target_bbox, opts.max_px, prepared.ucs_deg);
+    let canvas_budget = crate::memory_budget::reserve_typed(
+        "raster canvas",
+        (vp.width as usize).saturating_mul(vp.height as usize).saturating_mul(12),
+    )?;
+    let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
+    let mut pixmap = alloc_bg_pixmap(vp.width, vp.height, theme_mode)?;
+
+    let layer_filter = parse_layer_filter_set(opts.layers);
+    let (zbuf_3d_tris, shaded_3d_handles) = if opts.layers.is_none() {
+        composite_3d_layer(&doc, &prepared.raw_layout, &vp, theme_mode, &mut pixmap)?
+    } else {
+        (0, None)
+    };
+    let ir_opts = RichBuildOptions {
+        px_per_unit: vp.scale,
+        cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
+        view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
+        allow_subpixel_cull: true,
+        shx_dir: opts.shx_dir.map(String::from),
+        layer_filter,
+        skip_acis_wireframe: zbuf_3d_tris > 0,
+        shaded_3d_handles,
+        ..RichBuildOptions::default()
+    };
+    let (font_pair, font_warn) = load_font_with_source_checked(opts.font_path);
+    if let Some(w) = font_warn {
+        degraded_reasons.push(w);
+    }
+    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
+    let ir = build_rich_scene_ir_prepared_with_font(
+        &doc,
+        path,
+        &prepared,
+        &ir_opts,
+        font_pair.as_ref().map(|(f, _)| f.as_ref()),
+    );
+    ir.check_text_layout()?;
+    let font = font_pair.map(|(f, _)| f);
+    let shx_reg = shx_registry_for_render(opts.shx_dir, path);
+    let missing_glyphs = scan_ir_missing_glyphs(
+        &ir,
+        font.as_ref().map(|f| f.as_ref()),
+        font_source.as_deref(),
+        Some(shx_reg.as_ref()),
+        Some((vp.scale, RASTER_MIN_TEXT_PX_H)),
+    );
+    let emit_out = execute_raster_emit(
+        pixmap,
+        &RasterEmitInput {
+            resources: RenderResources {
+                ir: &ir,
+                lut: &lut,
+                shx_registry: &shx_reg,
+                font: font.as_ref(),
+            },
+            vp: &vp,
+            target_bbox,
+            dense_labels: prepared.visible_texts > 4_000,
+            has_zbuf_3d: zbuf_3d_tris > 0,
+            renderer: opts.renderer,
+            revcloud_boxes: opts.revcloud_boxes,
+            coord_grid: opts.coord_grid,
+        },
+    );
+    let fallback_reason = resolve_post_render_fallback_reason(
+        initial_fallback,
+        &ir,
+        emit_out.drawn_no_3d,
+        zbuf_3d_tris,
+        prepared.visible_entities,
+    );
+    let drawn_primitives = emit_out.drawn_no_3d.saturating_add(zbuf_3d_tris);
     let out_bb = crate::round_bbox4_like_inspect([
         scene_bbox.0,
         scene_bbox.1,
@@ -4216,60 +4412,106 @@ pub fn render_scene(
         &doc,
         &probe,
         &xref_status,
-        shx_dir, Some(path),
+        opts.shx_dir,
+        Some(path),
         ir.cycle_refs_count,
         ir.depth_truncated_count,
     );
     if let Some(mg) = &missing_glyphs {
         degraded_reasons.push(missing_glyphs_degraded_reason(mg));
     }
-    let degraded = !degraded_reasons.is_empty();
-    let labels = labels_path
-        .map(|path| {
+    Ok(RenderedSceneResult {
+        pixmap: emit_out.pixmap,
+        vp,
+        ir,
+        font,
+        shx_reg,
+        out_bb,
+        doc_cache_hit: doc_hit,
+        visible_entities: prepared.visible_entities,
+        drawn_primitives,
+        text_drawn: emit_out.text_drawn,
+        text_greeked: emit_out.text_greeked,
+        fallback_reason,
+        missing_glyphs,
+        font_source,
+        degraded: !degraded_reasons.is_empty(),
+        degraded_reasons,
+        active_backend: emit_out.active_backend,
+        backend_fallback: emit_out.backend_fallback,
+        _canvas: canvas_budget,
+    })
+}
+
+/// Pure-memory PNG scene renderer encoding RGBA pixels via [`encode_rgba_png`] with zero temp files.
+pub fn render_scene_to_png_bytes(
+    opts: &RenderMemOpts<'_>,
+) -> Result<(RenderOutcome, Vec<u8>), crate::CadError> {
+    crate::ensure_domain_hooks_registered();
+    let rendered = render_scene_pixmap(opts)?;
+    let bytes = encode_rgba_png(&rendered.pixmap)?;
+    let final_w = rendered.pixmap.width();
+    let final_h = rendered.pixmap.height();
+    let size_kb = (bytes.len() as f64 / 1024.0 * 10.0).round() / 10.0;
+    let outcome = rendered.into_outcome(String::new(), final_w, final_h, size_kb);
+    Ok((outcome, bytes))
+}
+
+/// Unified raster scene renderer (with optional synchronized label sidecar export).
+pub fn render_scene(
+    render_opts: &RenderSceneOpts<'_>,
+) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
+    let render_started = std::time::Instant::now();
+    crate::ensure_domain_hooks_registered();
+    validate_bbox_override(render_opts.bbox_override).map_err(String::from)?;
+    let path = Path::new(render_opts.path);
+    check_scene_outputs(
+        path,
+        render_opts.out_path,
+        render_opts.labels_path,
+        render_opts.allow_labels_overwrite,
+    )?;
+    let mem_opts = RenderMemOpts::from(render_opts);
+    let rendered = render_scene_pixmap(&mem_opts).map_err(String::from)?;
+    let (size_kb, final_w, final_h) = encode_pixmap(
+        &rendered.pixmap,
+        Path::new(render_opts.out_path),
+        render_opts.max_kb,
+    )?;
+    let labels = render_opts
+        .labels_path
+        .map(|lp| {
             crate::svg_labels::export_labels_from_scene_opts(
                 crate::svg_labels::LabelSceneExportOpts {
-                    out_json_path: path,
-                    ir: &ir,
-                    vp,
+                    out_json_path: lp,
+                    ir: &rendered.ir,
+                    vp: rendered.vp,
                     rendered_dims: (final_w, final_h),
-                    rendered_bbox: out_bb,
-                    font,
-                    shx_registry: shx_reg,
-                    allow_overwrite: allow_labels_overwrite,
+                    rendered_bbox: rendered.out_bb,
+                    font: rendered.font.clone(),
+                    shx_registry: rendered.shx_reg.clone(),
+                    allow_overwrite: render_opts.allow_labels_overwrite,
                 },
             )
         })
         .transpose()?;
     crate::cad_flow_step!(
         "render.out",
-        format!("{}->{},{}x{}", crate::cad_trace::compact_path(path_str), crate::cad_trace::compact_path(out_path_str), final_w, final_h),
-        format!("prims={drawn_primitives},kb={size_kb}")
+        format!(
+            "{}->{},{}x{}",
+            crate::cad_trace::compact_path(render_opts.path),
+            crate::cad_trace::compact_path(render_opts.out_path),
+            final_w,
+            final_h
+        ),
+        format!("prims={},kb={size_kb}", rendered.drawn_primitives)
     );
-    let outcome = RenderOutcome {
-        ok: true,
-        out_path: out_path_str.to_string(),
-        layout: ir.active_layout.clone(),
-        width: final_w,
-        height: final_h,
+    let outcome = rendered.into_outcome(
+        render_opts.out_path.to_string(),
+        final_w,
+        final_h,
         size_kb,
-        bbox: out_bb,
-        mapping: vp.pixel_mapping(final_w, final_h),
-        doc_cache_hit: doc_hit,
-        visible_entities: prepared.visible_entities,
-        drawn_primitives,
-        text_drawn,
-        text_greeked,
-        unsupported_count: ir.unsupported_count,
-        unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
-        recommend_fallback: fallback_reason.is_some(),
-        fallback_reason,
-        missing_glyphs,
-        font_source,
-        degraded,
-        degraded_reasons,
-        render_backend: Some(active_backend.to_string()),
-        render_backend_fallback: backend_fallback,
-    };
+    );
     emit_render_summary(&outcome, render_started.elapsed().as_millis() as u64);
     Ok((outcome, labels))
 }
@@ -5216,5 +5458,61 @@ mod tests {
         assert_eq!(clamp_wide_stroke_mul(f32::NAN, 8.44, 6.0), 6.0);
         assert_eq!(clamp_wide_stroke_mul(5.0, f32::NAN, 6.0), 5.0);
         assert_eq!(clamp_wide_stroke_mul(5.0, 2.0, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn render_scene_to_png_bytes_matches_png_file_and_writes_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dxf = dir.path().join("scene.dxf");
+        let png = dir.path().join("scene.png");
+        let mut doc = acadrust::CadDocument::new();
+        doc.add_entity(acadrust::EntityType::Line(
+            acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 120.0, 60.0, 0.0),
+        ))
+        .unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+        let dxf_s = dxf.to_string_lossy();
+        let png_s = png.to_string_lossy();
+        let (mem_out, mem_bytes) = render_scene_to_png_bytes(&RenderMemOpts {
+            path: &dxf_s,
+            layout: "Model",
+            auto_rotate: false,
+            theme: "light",
+            bbox_override: None,
+            max_px: 300,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            revcloud_boxes: &[],
+            shx_dir: None,
+            layers: None,
+            renderer: RenderBackend::TinySkia,
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let (file_out, _) = render_scene(&RenderSceneOpts {
+            path: &dxf_s,
+            out_path: &png_s,
+            layout: "Model",
+            auto_rotate: false,
+            theme: "light",
+            bbox_override: None,
+            max_px: 300,
+            max_kb: 0,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            revcloud_boxes: &[],
+            shx_dir: None,
+            layers: None,
+            labels_path: None,
+            allow_labels_overwrite: false,
+            renderer: RenderBackend::TinySkia,
+        })
+        .unwrap();
+        assert_eq!(mem_bytes, std::fs::read(&png).unwrap());
+        assert_eq!(mem_out.width, file_out.width);
+        assert_eq!(mem_out.height, file_out.height);
+        assert_eq!(mem_out.bbox, file_out.bbox);
     }
 }

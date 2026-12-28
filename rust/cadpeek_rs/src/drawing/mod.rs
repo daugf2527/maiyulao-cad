@@ -52,7 +52,7 @@ pub use dependencies::dependencies;
 pub(crate) use curves::accepts_hatch_boundary;
 pub(crate) use properties::accepts_hatch_gradient;
 pub(crate) use parameters::APP as PARAM_APP;
-pub use transaction::edit;
+pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed};
 
 /// Shared cap on model + operation + block-definition entities when creating or exporting a drawing.
 /// Nested block expansion remains independently bounded by `Batch::budget` (500,000) and `MAX_BLOCK_DEPTH`.

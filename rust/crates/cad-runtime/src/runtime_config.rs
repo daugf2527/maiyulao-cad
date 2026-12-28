@@ -28,6 +28,7 @@ pub const DEFAULT_MCP_INPUT_MB: usize = 64;
 pub const DEFAULT_MCP_OUTPUT_MB: usize = 64;
 pub const DEFAULT_MCP_RESULT_MB: usize = 6;
 pub const DEFAULT_NODING_BUDGET_MS: u64 = 30_000;
+pub const DEFAULT_WEB_MAX_STORED_MB: usize = 4096;
 
 /// Machine-readable descriptor for every supported runtime environment variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,13 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_DISABLE_DOMAIN_LEXICONS", legacy_alias: Some("MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN"), description: "Turn off all domain lexicons when any of its names is 1/true/yes/on (ablation)" },
     EnvVarSpec { primary: "MAIYULAO_NO_TITLEBLOCK_LEXICON", legacy_alias: None, description: "Second legacy name of MAIYULAO_DISABLE_DOMAIN_LEXICONS" },
     EnvVarSpec { primary: "MAIYULAO_DISABLE_PROJECT_CONSISTENCY", legacy_alias: None, description: "Turn off the project consistency checks of directory and sheet-set audits when 1/true/yes/on" },
+    EnvVarSpec { primary: "MAIYULAO_WEB_HOST", legacy_alias: None, description: "Bind host address override for the embedded web viewer server" },
+    EnvVarSpec { primary: "MAIYULAO_WEB_PORT", legacy_alias: None, description: "Bind TCP port override for the embedded web viewer server" },
+    EnvVarSpec { primary: "MAIYULAO_WEB_UI_DIR", legacy_alias: None, description: "Override directory containing built web UI assets" },
+    EnvVarSpec { primary: "MAIYULAO_WEB_WORK_DIR", legacy_alias: None, description: "Working directory override for web viewer session storage" },
+    EnvVarSpec { primary: "MAIYULAO_WEB_SAMPLES_DIR", legacy_alias: None, description: "Sample CAD drawings directory override for the web viewer" },
+    EnvVarSpec { primary: "MAIYULAO_WEB_MAX_STORED_MB", legacy_alias: None, description: "Max stored web session/upload disk budget in MiB (default 4096)" },
+    EnvVarSpec { primary: "MAIYULAO_WEB_DEV_PROXY", legacy_alias: None, description: "Enable frontend dev-server proxy mode when set to 1/true/yes/on" },
 ];
 
 /// Immutable, strongly-typed snapshot of all `L1..L5` runtime configuration knobs.
@@ -133,6 +141,13 @@ pub struct RuntimeConfig {
     pub ocr_sidecar: Option<String>,
     pub domain_lexicons_disabled: bool,
     pub project_consistency_disabled: bool,
+    pub web_host: Option<String>,
+    pub web_port: Option<u16>,
+    pub web_ui_dir: Option<String>,
+    pub web_work_dir: Option<String>,
+    pub web_samples_dir: Option<String>,
+    pub web_max_stored_mb: usize,
+    pub web_dev_proxy: bool,
 }
 
 struct EnvLookup<F> {
@@ -148,11 +163,21 @@ impl<F: FnMut(&str) -> Option<OsString>> EnvLookup<F> {
         self.os(primary, alias).and_then(|v| v.into_string().ok())
     }
 
+    fn non_blank_text(&mut self, primary: &str, alias: Option<&str>) -> Option<String> {
+        self.text(primary, alias)
+            .filter(|v| !v.trim().is_empty())
+    }
+
     fn result(&mut self, primary: &str, alias: Option<&str>) -> Result<String, std::env::VarError> {
         match self.os(primary, alias) {
             None => Err(std::env::VarError::NotPresent),
             Some(v) => v.into_string().map_err(std::env::VarError::NotUnicode),
         }
+    }
+
+    fn u16_opt(&mut self, primary: &str, alias: Option<&str>) -> Option<u16> {
+        self.text(primary, alias)
+            .and_then(|v| v.trim().parse::<u16>().ok())
     }
 
     fn usize_opt(&mut self, primary: &str, alias: Option<&str>) -> Option<usize> {
@@ -278,6 +303,17 @@ impl RuntimeConfig {
                 .into_iter()
                 .any(|key| env.flag(key)),
             project_consistency_disabled: env.flag("MAIYULAO_DISABLE_PROJECT_CONSISTENCY"),
+            web_host: env
+                .non_blank_text("MAIYULAO_WEB_HOST", None)
+                .map(|v| v.trim().to_owned()),
+            web_port: env.u16_opt("MAIYULAO_WEB_PORT", None),
+            web_ui_dir: env.non_blank_text("MAIYULAO_WEB_UI_DIR", None),
+            web_work_dir: env.non_blank_text("MAIYULAO_WEB_WORK_DIR", None),
+            web_samples_dir: env.non_blank_text("MAIYULAO_WEB_SAMPLES_DIR", None),
+            web_max_stored_mb: env
+                .usize_opt("MAIYULAO_WEB_MAX_STORED_MB", None)
+                .unwrap_or(DEFAULT_WEB_MAX_STORED_MB),
+            web_dev_proxy: env.flag("MAIYULAO_WEB_DEV_PROXY"),
         }
     }
 
@@ -479,6 +515,58 @@ mod tests {
         assert!(!cfg.polygonizer_legacy);
         assert_eq!((&cfg.shx_dir, &cfg.ocr_sidecar), (&None, &None));
         assert!(!cfg.domain_lexicons_disabled && !cfg.project_consistency_disabled);
+        assert_eq!(cfg.web_host, None);
+        assert_eq!(cfg.web_port, None);
+        assert_eq!(cfg.web_ui_dir, None);
+        assert_eq!(cfg.web_work_dir, None);
+        assert_eq!(cfg.web_samples_dir, None);
+        assert_eq!(cfg.web_max_stored_mb, DEFAULT_WEB_MAX_STORED_MB);
+        assert_eq!(cfg.web_max_stored_mb, 4096);
+        assert!(!cfg.web_dev_proxy);
         assert!(ENV_VAR_SPECS.len() >= 30);
+    }
+
+    #[test]
+    fn web_config_fields_default_and_parse_from_lookup() {
+        let defaults = RuntimeConfig::from_lookup(|_| None);
+        assert_eq!(defaults.web_host, None);
+        assert_eq!(defaults.web_port, None);
+        assert_eq!(defaults.web_ui_dir, None);
+        assert_eq!(defaults.web_work_dir, None);
+        assert_eq!(defaults.web_samples_dir, None);
+        assert_eq!(defaults.web_max_stored_mb, 4096);
+        assert!(!defaults.web_dev_proxy);
+
+        let configured = RuntimeConfig::from_lookup(|k| match k {
+            "MAIYULAO_WEB_HOST" => Some(" 0.0.0.0 "),
+            "MAIYULAO_WEB_PORT" => Some("8080"),
+            "MAIYULAO_WEB_UI_DIR" => Some("/srv/cad-ui"),
+            "MAIYULAO_WEB_WORK_DIR" => Some("/var/tmp/cad-work"),
+            "MAIYULAO_WEB_SAMPLES_DIR" => Some("/srv/cad-samples"),
+            "MAIYULAO_WEB_MAX_STORED_MB" => Some("1024"),
+            "MAIYULAO_WEB_DEV_PROXY" => Some(" TRUE "),
+            _ => None,
+        });
+        assert_eq!(configured.web_host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(configured.web_port, Some(8080));
+        assert_eq!(configured.web_ui_dir.as_deref(), Some("/srv/cad-ui"));
+        assert_eq!(configured.web_work_dir.as_deref(), Some("/var/tmp/cad-work"));
+        assert_eq!(configured.web_samples_dir.as_deref(), Some("/srv/cad-samples"));
+        assert_eq!(configured.web_max_stored_mb, 1024);
+        assert!(configured.web_dev_proxy);
+
+        let invalid = RuntimeConfig::from_lookup(|k| match k {
+            "MAIYULAO_WEB_HOST" => Some("   "),
+            "MAIYULAO_WEB_PORT" => Some("70000"),
+            "MAIYULAO_WEB_UI_DIR" => Some(""),
+            "MAIYULAO_WEB_MAX_STORED_MB" => Some("not-a-number"),
+            "MAIYULAO_WEB_DEV_PROXY" => Some("0"),
+            _ => None,
+        });
+        assert_eq!(invalid.web_host, None);
+        assert_eq!(invalid.web_port, None);
+        assert_eq!(invalid.web_ui_dir, None);
+        assert_eq!(invalid.web_max_stored_mb, DEFAULT_WEB_MAX_STORED_MB);
+        assert!(!invalid.web_dev_proxy);
     }
 }

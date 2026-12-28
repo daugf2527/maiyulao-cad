@@ -1,0 +1,308 @@
+//! Sheet-scoped endpoints under `/api/docs/:id/*` (`web/server/routes/sheet.ts`,
+//! plus `/snap.bin` and `/drawing.svg` zero-copy binary/SVG extensions).
+
+use super::{box_of, layout_of, name_of, query_opt, AppState, QueryPairs};
+use crate::backend::{WebDrawingSvg, WebError};
+use crate::edit_ops::{remember_fingerprint, MAX_NAME};
+use crate::frame::picture_box;
+use crate::http::codec::{percent_encode_rfc5987, HttpResponse};
+use crate::jobs::CancelToken;
+use crate::store::StoredDoc;
+use cad_kernel::request_ctx::with_request;
+use cad_runtime::error_classify::CadError;
+use serde_json::{json, Value};
+
+const ONE_POINT_LIMIT: usize = 200;
+const WHOLE_AREA_LIMIT: usize = 100_000;
+const MAX_HANDLES: usize = 4096;
+
+pub fn dispatch_sheet(
+    app: &AppState,
+    id: &str,
+    endpoint: &str,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let doc = app.store.get_doc(id)?;
+    match endpoint {
+        "inspect" => {
+            let layout = layout_of(query)?;
+            run_json_job(&doc, &format!("inspect:{layout}"), cancel, |l| {
+                app.backend.inspect(&doc.file, &l)
+            }, layout)
+        }
+        "layers" => {
+            let layout = layout_of(query)?;
+            run_json_job(&doc, &format!("layers:{layout}"), cancel, |l| {
+                app.backend.layers(&doc.file, &l)
+            }, layout)
+        }
+        "layer-table" => {
+            let layout = layout_of(query)?;
+            run_json_job(&doc, "layer-table", cancel, |l| {
+                app.backend.layer_table(&doc.file, &l)
+            }, layout)
+        }
+        "properties" => {
+            let layout = layout_of(query)?;
+            run_json_job(&doc, "properties", cancel, |l| {
+                app.backend.properties(&doc.file, &l)
+            }, layout)
+        }
+        "measure" => {
+            let layout = layout_of(query)?;
+            run_json_job(&doc, &format!("measure:{layout}"), cancel, |l| {
+                app.backend.measure(&doc.file, &l)
+            }, layout)
+        }
+        "rooms" => {
+            let layout = layout_of(query)?;
+            run_json_job(&doc, &format!("rooms:{layout}"), cancel, |l| {
+                app.backend.rooms(&doc.file, &l)
+            }, layout)
+        }
+        "audit" => {
+            let layout = layout_of(query)?;
+            run_json_job(&doc, &format!("audit:{layout}"), cancel, |l| {
+                app.backend.audit(&doc.file, &l)
+            }, layout)
+        }
+        "instances" => get_instances(app, &doc, query, cancel),
+        "search" => get_search(app, &doc, query, cancel),
+        "at" => get_at(app, &doc, query, cancel),
+        "objects" => get_objects(app, &doc, query, cancel),
+        "snap" => {
+            let layout = layout_of(query)?;
+            run_json_job(&doc, &format!("snap:{layout}"), cancel, |l| {
+                app.backend.snap_json(&doc.file, &l)
+            }, layout)
+        }
+        "snap.bin" => get_snap_binary(app, &doc, query, cancel),
+        "drawing" => get_drawing_json(app, &doc, query, cancel),
+        "drawing.svg" => get_drawing_svg(app, &doc, query, cancel),
+        _ => Err(WebError::not_found("Route not found.")),
+    }
+}
+
+fn run_json_job<F>(
+    doc: &StoredDoc,
+    key: &str,
+    cancel: &CancelToken,
+    make: F,
+    layout: String,
+) -> Result<HttpResponse, WebError>
+where
+    F: FnOnce(String) -> Result<Value, CadError>,
+{
+    let val = doc.jobs.share(key, cancel, || make(layout))?;
+    remember_fingerprint(doc, &val);
+    HttpResponse::json(200, &val)
+}
+
+fn get_instances(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let layout = layout_of(query)?;
+    let block = name_of(query_opt(query, "block"))?;
+    let key = format!("instances:{layout}:{block}");
+    let val = doc
+        .jobs
+        .share(&key, cancel, || app.backend.instances(&doc.file, &layout, &block))?;
+    remember_fingerprint(doc, &val);
+    HttpResponse::json(200, &val)
+}
+
+fn get_search(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let layout = layout_of(query)?;
+    let raw = query_opt(query, "text").unwrap_or("");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    let text: String = trimmed.chars().take(MAX_NAME).collect();
+    if text.is_empty() {
+        return HttpResponse::json(200, &json!({ "total": 0, "hits": [] }));
+    }
+    let key = format!("search:{layout}:{text}");
+    let val = doc
+        .jobs
+        .share(&key, cancel, || app.backend.search(&doc.file, &layout, &text))?;
+    remember_fingerprint(doc, &val);
+    HttpResponse::json(200, &val)
+}
+
+fn get_at(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let layout = layout_of(query)?;
+    let bbox = box_of(query)?;
+    let many = query_opt(query, "many").is_some_and(|s| !s.is_empty());
+    let limit = if many { WHOLE_AREA_LIMIT } else { ONE_POINT_LIMIT };
+    let val = with_request(Some(cancel.flag()), || {
+        app.backend.pick_at(&doc.file, &layout, bbox, limit)
+    })?;
+    HttpResponse::json(200, &val)
+}
+
+fn get_objects(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let layout = layout_of(query)?;
+    let handles: Vec<String> = query_opt(query, "handles")
+        .unwrap_or("")
+        .split(',')
+        .take(MAX_HANDLES)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let val = with_request(Some(cancel.flag()), || {
+        app.backend.pick_handles(&doc.file, &layout, &handles)
+    })?;
+    HttpResponse::json(200, &val)
+}
+
+fn get_snap_binary(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let layout = layout_of(query)?;
+    let key = format!("snap.bin:{layout}");
+    let bytes = doc
+        .jobs
+        .share(&key, cancel, || app.backend.snap_binary(&doc.file, &layout))?;
+    Ok(HttpResponse {
+        status: 200,
+        headers: vec![("Content-Type".to_string(), "application/octet-stream".to_string())],
+        body: bytes,
+        close_connection: false,
+    })
+}
+
+fn load_drawing_svg(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<(WebDrawingSvg, [f64; 4]), WebError> {
+    let layout = layout_of(query)?;
+    let theme = if query_opt(query, "theme") == Some("light") {
+        "color"
+    } else {
+        "dark"
+    };
+    let key = format!("drawing:{layout}:{theme}");
+    let svg = doc
+        .jobs
+        .share(&key, cancel, || app.backend.render_svg(&doc.file, &layout, theme))?;
+    if svg.width == 0 || svg.height == 0 || !svg.bbox.iter().all(|v| v.is_finite()) {
+        return Err(WebError::unprocessable(
+            "NO_SIZE",
+            "The size of this drawing could not be read.",
+        ));
+    }
+    if svg.elements == 0 && svg.layout != "Model" {
+        return Err(WebError::unprocessable(
+            "EMPTY_DRAWING",
+            "There is nothing on this sheet.",
+        ));
+    }
+    let framed = if svg.elements == 0
+        && svg.layout == "Model"
+        && svg.bbox[2] > svg.bbox[0]
+        && svg.bbox[3] > svg.bbox[1]
+    {
+        svg.bbox
+    } else {
+        picture_box(svg.bbox, svg.width, svg.height)
+    };
+    Ok((svg, framed))
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(serde::Serialize)]
+struct DrawingJson<'a> {
+    #[serde(rename = "canOrder")]
+    can_order: bool,
+    layout: &'a str,
+    width: u32,
+    height: u32,
+    bbox: [f64; 4],
+    elements: usize,
+    #[serde(skip_serializing_if = "is_false")]
+    unseen: bool,
+    svg: &'a str,
+}
+
+fn get_drawing_json(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let (svg, framed) = load_drawing_svg(app, doc, query, cancel)?;
+    let svg_text = String::from_utf8(svg.svg_bytes)
+        .map_err(|_| WebError::unprocessable("BAD_PICTURE", "The picture of this drawing is damaged, so it cannot be shown."))?;
+    let payload = serde_json::to_value(DrawingJson {
+        can_order: svg.can_order,
+        layout: &svg.layout,
+        width: svg.width,
+        height: svg.height,
+        bbox: framed,
+        elements: svg.elements,
+        unseen: svg.unseen,
+        svg: &svg_text,
+    })
+    .map_err(|err| WebError::internal(err.to_string()))?;
+    HttpResponse::json(200, &payload)
+}
+
+fn get_drawing_svg(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let (svg, framed) = load_drawing_svg(app, doc, query, cancel)?;
+    let encoded_layout = percent_encode_rfc5987(&svg.layout);
+    let bbox_hdr = format!("{},{},{},{}", framed[0], framed[1], framed[2], framed[3]);
+    let mut headers = vec![
+        ("Content-Type".to_string(), "image/svg+xml; charset=utf-8".to_string()),
+        ("X-Cad-Layout".to_string(), encoded_layout),
+        ("X-Cad-Width".to_string(), svg.width.to_string()),
+        ("X-Cad-Height".to_string(), svg.height.to_string()),
+        ("X-Cad-Elements".to_string(), svg.elements.to_string()),
+        ("X-Cad-Bbox".to_string(), bbox_hdr),
+    ];
+    if svg.can_order {
+        headers.push(("X-Cad-Can-Order".to_string(), "1".to_string()));
+    }
+    if svg.unseen {
+        headers.push(("X-Cad-Unseen".to_string(), "1".to_string()));
+    }
+    Ok(HttpResponse {
+        status: 200,
+        headers,
+        body: svg.svg_bytes,
+        close_connection: false,
+    })
+}

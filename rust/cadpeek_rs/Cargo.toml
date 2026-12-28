@@ -13,6 +13,7 @@ members = [
     "../crates/cad-sidecar",
     "../crates/cad-scene-ir",
     "../crates/cad-vm",
+    "../crates/cad-web",
 ]
 default-members = ["."]
 
@@ -76,7 +77,8 @@ source-audit = ["cli", "acadrust/serde"]
 default = ["python", "agent-compiler", "domain-packs"]
 python = ["dep:pyo3", "agent-compiler", "domain-packs"]
 cli = ["cli-core", "domain-packs"]
-cli-core = ["dep:clap", "dep:sha2", "agent-compiler"]
+cli-core = ["dep:clap", "dep:sha2", "agent-compiler", "web"]
+web = ["dep:cad-web"]
 domain-packs = ["domain-aec", "domain-tarch", "domain-mcad"]
 domain-aec = []
 domain-tarch = []
@@ -108,6 +110,7 @@ cad-shx = { path = "../crates/cad-shx" }
 cad-sidecar = { path = "../crates/cad-sidecar" }
 cad-standards = { path = "../crates/cad-standards" }
 cad-vm = { path = "../crates/cad-vm", optional = true }
+cad-web = { path = "../crates/cad-web", optional = true }
 ezpz = { version = "0.2.29", optional = true }
 petgraph = { version = "0.8", optional = true }
 base64 = "0.23.1"

@@ -1978,6 +1978,37 @@ pub fn annotate_review_dxf_typed(
     })
 }
 
+/// Non-destructively annotate `input_path` and return the readback-verified `.dwg` or `.dxf`
+/// bytes in memory. Routes through [`annotate_review_dxf_typed`] and `writeback/` using an
+/// auto-cleaned temporary file of the matching suffix so `[P2-SINGLE-WRITEBACK-GATE]` and full
+/// readback fidelity checks stay intact.
+pub fn annotate_review_bytes_typed(
+    input_path: &str,
+    out_is_dwg: bool,
+    notes: &[ReviewAnnotation],
+    opts: &AnnotateReviewOpts<'_>,
+) -> Result<(AnnotateReviewOutcome, Vec<u8>), crate::CadError> {
+    let suffix = if out_is_dwg { ".dwg" } else { ".dxf" };
+    let tmp = tempfile::Builder::new()
+        .prefix(".cad-annotate-mem-")
+        .suffix(suffix)
+        .tempfile_in(std::env::temp_dir())
+        .map_err(|e| {
+            crate::CadError::runtime(format!("Failed creating temporary annotate file: {e}"))
+        })?;
+    let tmp_path = tmp.into_temp_path();
+    let out_str = tmp_path
+        .to_str()
+        .ok_or_else(|| crate::CadError::runtime("Temporary annotate path is not valid UTF-8"))?;
+    let mut outcome = annotate_review_dxf_typed(input_path, out_str, notes, opts)?;
+    let bytes = std::fs::read(&tmp_path).map_err(|e| {
+        crate::CadError::io(format!("Failed reading verified annotate bytes: {e}"), &e)
+    })?;
+    outcome.out_dxf_path.clear();
+    drop(tmp_path);
+    Ok((outcome, bytes))
+}
+
 // ===========================================================================
 // 3. UNIT TESTS
 // ===========================================================================
@@ -3285,5 +3316,67 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".cad-review-"))
             .collect();
         assert!(stray.is_empty(), "leftover temp files: {stray:?}");
+    }
+
+    #[test]
+    fn annotate_review_bytes_typed_verifies_roundtrip_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dxf = dir.path().join("mem_src.dxf");
+        let src_dwg = dir.path().join("mem_legacy.dwg");
+        let mut doc = CadDocument::with_version(DxfVersion::AC1018);
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 50., 50., 0.)))
+            .unwrap();
+        DxfWriter::new(&doc).write_to_file(&src_dxf).unwrap();
+        DwgWriter::write_to_file(&src_dwg, &doc).unwrap();
+
+        let notes = [ReviewAnnotation {
+            x: 10.0,
+            y: 20.0,
+            message: "MEM_CALLOUT_中文".into(),
+            radius: None,
+            severity: Some("warning".into()),
+        }];
+        let opts = AnnotateReviewOpts {
+            layout: "Model",
+            auto_rotate: false,
+            ..Default::default()
+        };
+        let (dxf_out, dxf_bytes) = annotate_review_bytes_typed(
+            src_dxf.to_str().unwrap(),
+            false,
+            &notes,
+            &opts,
+        )
+        .unwrap();
+        assert!(dxf_out.ok && dxf_out.out_dxf_path.is_empty());
+        let reread = DxfReader::from_reader(std::io::Cursor::new(dxf_bytes))
+            .unwrap()
+            .read()
+            .unwrap();
+        assert!(reread
+            .entities()
+            .any(|e| matches!(e, EntityType::Text(t) if t.value == "MEM_CALLOUT_中文")));
+
+        let lossy_err = annotate_review_bytes_typed(
+            src_dwg.to_str().unwrap(),
+            true,
+            &notes,
+            &opts,
+        )
+        .unwrap_err();
+        assert!(matches!(lossy_err, crate::CadError::LossyDwgWriteRefused(_)));
+
+        let (dwg_out, dwg_bytes) = annotate_review_bytes_typed(
+            src_dwg.to_str().unwrap(),
+            true,
+            &notes,
+            &AnnotateReviewOpts {
+                allow_lossy_dwg: true,
+                ..opts
+            },
+        )
+        .unwrap();
+        assert!(dwg_out.ok && dwg_out.out_dxf_path.is_empty());
+        assert!(dwg_bytes.starts_with(b"AC10"));
     }
 }

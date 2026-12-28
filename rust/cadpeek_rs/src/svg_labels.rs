@@ -280,6 +280,38 @@ pub struct SvgExportOpts<'a> {
     pub shx_dir: Option<&'a str>,
 }
 
+/// Strongly-typed options for pure-memory vector SVG export ([`export_svg_to_vec`]).
+#[derive(Clone, Copy)]
+pub struct SvgExportMemOpts<'a> {
+    pub path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub max_px: u32,
+    pub ctb_path: Option<&'a str>,
+    pub layers: Option<&'a [String]>,
+    pub font_path: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
+}
+
+impl<'a> From<&SvgExportOpts<'a>> for SvgExportMemOpts<'a> {
+    fn from(opts: &SvgExportOpts<'a>) -> Self {
+        Self {
+            path: opts.path,
+            layout: opts.layout,
+            auto_rotate: opts.auto_rotate,
+            theme: opts.theme,
+            bbox_override: opts.bbox_override,
+            max_px: opts.max_px,
+            ctb_path: opts.ctb_path,
+            layers: opts.layers,
+            font_path: opts.font_path,
+            shx_dir: opts.shx_dir,
+        }
+    }
+}
+
 /// Strongly-typed options for pixel-space label JSON export ([`export_labels_json`]).
 #[derive(Clone, Copy)]
 pub struct SvgLabelOpts<'a> {
@@ -1973,174 +2005,100 @@ pub fn export_svg_with_font(
     })
 }
 
-/// Export a CAD drawing (or cropped region) as a self-contained, layer-grouped vector SVG.
-pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, String> {
-    let SvgExportOpts {
-        path: path_str,
-        out_svg_path,
-        layout: layout_arg,
-        auto_rotate,
-        theme,
-        bbox_override,
-        max_px,
-        ctb_path,
-        layers,
-        font_path,
-        shx_dir,
-    } = *svg_opts;
-    if let Some(b) = bbox_override {
-        if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
-            return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
-        }
-    }
-    let path = Path::new(path_str);
-    crate::writeback::refuse_source_overwrite(&[path], Path::new(out_svg_path))?;
-    let (doc, probe, _doc_hit) = load_cached_doc(path)?;
-    let mut degraded_reasons: Vec<String> = Vec::new();
-    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
-    let scene_bbox = if let Some(b) = bbox_override {
-        (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
-    } else {
-        prepared.smart_bbox.ok_or_else(|| {
-            "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
-        })?
-    };
-    let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
-        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
-    })?;
+fn write_svg_chunk<W: std::io::Write>(
+    w: &mut W,
+    total_bytes: &mut usize,
+    s: &str,
+) -> std::io::Result<()> {
+    w.write_all(s.as_bytes())?;
+    *total_bytes += s.len();
+    Ok(())
+}
 
-    crate::error_classify::validate_theme(theme)?;
-    let theme_mode = ThemeMode::parse(theme);
-    let ctb_map = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
-            Ok(m) => Some(m),
-            Err(err) => {
-                degraded_reasons.push(format!("ctb_unreadable({cp}: {err})"));
-                None
-            }
-        },
-        None => None,
-    };
-    let vp = SvgViewport::new(target_bbox, max_px, prepared.ucs_deg);
-    let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
-
-    let layer_filter = layers.and_then(|ls| {
-        let s: std::collections::HashSet<String> = ls
-            .iter()
-            .map(|l| l.trim().to_ascii_lowercase())
-            .filter(|l| !l.is_empty())
-            .collect();
-        if s.is_empty() { None } else { Some(s) }
-    });
-    let opts = RichBuildOptions {
-        px_per_unit: vp.scale,
-        cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
-        view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
-        allow_subpixel_cull: true,
-        allow_mega_guard: true,
-        text_only: false,
-        expand_complex_linetypes: true,
-        generate_hatch_patterns: true,
-        decode_rasters: true,
-        shx_dir: shx_dir.map(String::from),
-        layer_filter,
-        include_nonplot: false,
-        skip_acis_wireframe: false,
-        shaded_3d_handles: None,
-    };
-    let (font_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
-    if let Some(w) = font_warn {
-        degraded_reasons.push(w);
-    }
-    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
-    let font = font_pair.map(|(f, _)| f);
-    let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
-
-    let mut emitter = SvgEmitter::new(
-        &ir,
-        &vp,
-        &lut,
-        font.as_deref(),
-        prepared.visible_entities > 60_000,
-        prepared.visible_entities > 250_000,
+fn stream_svg_document<W: std::io::Write>(
+    w: &mut W,
+    emitter: &SvgEmitter<'_>,
+    vp: SvgViewport,
+    bg_hex: &str,
+) -> std::io::Result<usize> {
+    let mut total_bytes = 0usize;
+    write_svg_chunk(w, &mut total_bytes, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
+    let header = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
+        vp.width, vp.height, vp.width, vp.height
     );
-    emitter.emit_all();
-    emitter.flush_open_stroke();
+    write_svg_chunk(w, &mut total_bytes, &header)?;
+    if !emitter.defs_buf.is_empty() {
+        write_svg_chunk(w, &mut total_bytes, "<defs>\n")?;
+        write_svg_chunk(w, &mut total_bytes, &emitter.defs_buf)?;
+        write_svg_chunk(w, &mut total_bytes, "</defs>\n")?;
+    }
+    let bg_rect = format!(
+        "<rect width=\"{}\" height=\"{}\" fill=\"{bg_hex}\"/>\n",
+        vp.width, vp.height
+    );
+    write_svg_chunk(w, &mut total_bytes, &bg_rect)?;
+    for (layer_name, body) in &emitter.layers {
+        if body.is_empty() {
+            continue;
+        }
+        let open_g = format!(
+            "<g data-layer=\"{}\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
+            escape_xml(layer_name)
+        );
+        write_svg_chunk(w, &mut total_bytes, &open_g)?;
+        write_svg_chunk(w, &mut total_bytes, body)?;
+        write_svg_chunk(w, &mut total_bytes, "</g>\n")?;
+    }
+    write_svg_chunk(w, &mut total_bytes, "</svg>\n")?;
+    Ok(total_bytes)
+}
 
-    let bg_hex = if theme_mode == ThemeMode::Dark {
-        "#000000"
-    } else {
-        "#ffffff"
-    };
-    let out_path = Path::new(out_svg_path);
+fn write_svg_atomic_file(
+    out_path: &Path,
+    emitter: &SvgEmitter<'_>,
+    vp: SvgViewport,
+    bg_hex: &str,
+) -> Result<usize, crate::CadError> {
+    use std::io::{BufWriter, Write as IoWrite};
     ensure_parent_dir(out_path)?;
     // Stream layer buffers via a same-directory temp file + atomic rename so mid-write
     // ENOSPC/I/O failures never leave a truncated `.svg` at `out_path`.
-    let byte_len: usize = {
-        use std::io::{BufWriter, Write as IoWrite};
-        let parent_dir = out_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let tmp_file = tempfile::NamedTempFile::new_in(parent_dir)
-            .map_err(|e| format!("Failed to create temp SVG in {}: {e}", parent_dir.display()))?;
+    let parent_dir = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_file = tempfile::NamedTempFile::new_in(parent_dir).map_err(|e| {
+        crate::CadError::runtime(format!(
+            "Failed to create temp SVG in {}: {e}",
+            parent_dir.display()
+        ))
+    })?;
+    let total_bytes = {
         let mut w = BufWriter::with_capacity(64 * 1024, tmp_file.as_file());
-        let mut total_bytes = 0usize;
-        let mut write_chunk = |s: &str| -> Result<(), String> {
-            w.write_all(s.as_bytes())
-                .map_err(|e| format!("Failed to write SVG {}: {e}", out_path.display()))?;
-            total_bytes += s.len();
-            Ok(())
-        };
-        write_chunk("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
-        let header = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
-            vp.width, vp.height, vp.width, vp.height
-        );
-        write_chunk(&header)?;
-        if !emitter.defs_buf.is_empty() {
-            write_chunk("<defs>\n")?;
-            write_chunk(&emitter.defs_buf)?;
-            write_chunk("</defs>\n")?;
-        }
-        let bg_rect = format!(
-            "<rect width=\"{}\" height=\"{}\" fill=\"{bg_hex}\"/>\n",
-            vp.width, vp.height
-        );
-        write_chunk(&bg_rect)?;
-        for (layer_name, body) in &emitter.layers {
-            if body.is_empty() {
-                continue;
-            }
-            let open_g = format!(
-                "<g data-layer=\"{}\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
-                escape_xml(layer_name)
-            );
-            write_chunk(&open_g)?;
-            write_chunk(body)?;
-            write_chunk("</g>\n")?;
-        }
-        write_chunk("</svg>\n")?;
-        w.flush()
-            .map_err(|e| format!("Failed to flush SVG {}: {e}", out_path.display()))?;
-        drop(w);
-        crate::cache_version::persist_named_temp_with_umask(tmp_file, out_path)
-            .map_err(|e| format!("Failed to finalize SVG {}: {}", out_path.display(), e.error))?;
-        total_bytes
+        let bytes = stream_svg_document(&mut w, emitter, vp, bg_hex).map_err(|e| {
+            crate::CadError::runtime(format!("Failed to write SVG {}: {e}", out_path.display()))
+        })?;
+        w.flush().map_err(|e| {
+            crate::CadError::runtime(format!("Failed to flush SVG {}: {e}", out_path.display()))
+        })?;
+        bytes
     };
+    crate::cache_version::persist_named_temp_with_umask(tmp_file, out_path).map_err(|e| {
+        crate::CadError::runtime(format!(
+            "Failed to finalize SVG {}: {}",
+            out_path.display(),
+            e.error
+        ))
+    })?;
+    Ok(total_bytes)
+}
 
-    crate::append_render_doc_degraded_reasons(
-        &mut degraded_reasons,
-        &doc,
-        &probe,
-        &xref_status,
-        None,
-        Some(path),
-        ir.cycle_refs_count,
-        ir.depth_truncated_count,
-    );
+fn resolve_svg_fallback_and_tags(
+    ir: &RichSceneIR,
+    probe: &crate::ProbeInfo,
+    degraded_reasons: &mut Vec<String>,
+) -> Option<String> {
     let mut fallback_reason: Option<String> = None;
     if probe.tianzheng_suspected {
         fallback_reason = Some("tianzheng_suspected".to_string());
@@ -2172,11 +2130,135 @@ pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, Stri
             degraded_reasons.push(tag);
         }
     }
+    fallback_reason
+}
 
+fn validate_svg_bbox(bbox_override: Option<(f64, f64, f64, f64)>) -> Result<(), crate::CadError> {
+    if let Some(b) = bbox_override {
+        if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
+            return Err(crate::CadError::invalid_bbox(
+                "InvalidBBox: bbox coordinates must be finite numbers",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn export_svg_core<F>(
+    svg_opts: &SvgExportMemOpts<'_>,
+    out_path_label: &str,
+    write_svg: F,
+) -> Result<SvgExportOutcome, crate::CadError>
+where
+    F: FnOnce(&SvgEmitter<'_>, SvgViewport, &str) -> Result<usize, crate::CadError>,
+{
+    validate_svg_bbox(svg_opts.bbox_override)?;
+    let path = Path::new(svg_opts.path);
+    let (doc, probe, _doc_hit) = load_cached_doc(path)?;
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    let prepared = PreparedLayout::prepare(
+        &doc,
+        path,
+        svg_opts.layout,
+        svg_opts.auto_rotate,
+        svg_opts.bbox_override.is_none(),
+    )?;
+    let scene_bbox = if let Some(b) = svg_opts.bbox_override {
+        (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
+    } else {
+        prepared.smart_bbox.ok_or_else(|| {
+            crate::CadError::empty_drawing(
+                "EmptyFile: no drawable entities or non-empty bounding box in layout",
+            )
+        })?
+    };
+    let target_bbox = prepared.framed_bbox(svg_opts.bbox_override).ok_or_else(|| {
+        crate::CadError::empty_drawing(
+            "EmptyFile: no drawable entities or non-empty bounding box in layout",
+        )
+    })?;
+
+    crate::error_classify::validate_theme_typed(svg_opts.theme)?;
+    let theme_mode = ThemeMode::parse(svg_opts.theme);
+    let ctb_map = match svg_opts.ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                degraded_reasons.push(format!("ctb_unreadable({cp}: {err})"));
+                None
+            }
+        },
+        None => None,
+    };
+    let vp = SvgViewport::new(target_bbox, svg_opts.max_px, prepared.ucs_deg);
+    let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
+
+    let layer_filter = svg_opts.layers.and_then(|ls| {
+        let s: std::collections::HashSet<String> = ls
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if s.is_empty() { None } else { Some(s) }
+    });
+    let opts = RichBuildOptions {
+        px_per_unit: vp.scale,
+        cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
+        view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
+        allow_subpixel_cull: true,
+        allow_mega_guard: true,
+        text_only: false,
+        expand_complex_linetypes: true,
+        generate_hatch_patterns: true,
+        decode_rasters: true,
+        shx_dir: svg_opts.shx_dir.map(String::from),
+        layer_filter,
+        include_nonplot: false,
+        skip_acis_wireframe: false,
+        shaded_3d_handles: None,
+    };
+    let (font_pair, font_warn) = crate::render::load_font_with_source_checked(svg_opts.font_path);
+    if let Some(w) = font_warn {
+        degraded_reasons.push(w);
+    }
+    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
+    let font = font_pair.map(|(f, _)| f);
+    let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
+    ir.check_text_layout()?;
+
+    let mut emitter = SvgEmitter::new(
+        &ir,
+        &vp,
+        &lut,
+        font.as_deref(),
+        prepared.visible_entities > 60_000,
+        prepared.visible_entities > 250_000,
+    );
+    emitter.emit_all();
+    emitter.flush_open_stroke();
+
+    let bg_hex = if theme_mode == ThemeMode::Dark {
+        "#000000"
+    } else {
+        "#ffffff"
+    };
+    let byte_len = write_svg(&emitter, vp, bg_hex)?;
+    crate::append_render_doc_degraded_reasons(
+        &mut degraded_reasons,
+        &doc,
+        &probe,
+        &xref_status,
+        None,
+        Some(path),
+        ir.cycle_refs_count,
+        ir.depth_truncated_count,
+    );
+    let fallback_reason = resolve_svg_fallback_and_tags(&ir, &probe, &mut degraded_reasons);
     let degraded = !degraded_reasons.is_empty();
     Ok(SvgExportOutcome {
         ok: true,
-        out_path: out_svg_path.to_string(),
+        out_path: out_path_label.to_string(),
         layout: ir.active_layout.clone(),
         width: vp.width,
         height: vp.height,
@@ -2197,6 +2279,31 @@ pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, Stri
         degraded,
         degraded_reasons,
     })
+}
+
+/// Export a CAD drawing (or cropped region) directly to an in-memory UTF-8 SVG byte buffer.
+pub fn export_svg_to_vec(
+    opts: &SvgExportMemOpts<'_>,
+) -> Result<(SvgExportOutcome, Vec<u8>), crate::CadError> {
+    let mut bytes = Vec::new();
+    let outcome = export_svg_core(opts, "", |emitter, vp, bg_hex| {
+        stream_svg_document(&mut bytes, emitter, vp, bg_hex)
+            .map_err(|e| crate::CadError::runtime(format!("Failed to write SVG to memory: {e}")))
+    })?;
+    Ok((outcome, bytes))
+}
+
+/// Export a CAD drawing (or cropped region) as a self-contained, layer-grouped vector SVG.
+pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, String> {
+    validate_svg_bbox(svg_opts.bbox_override).map_err(String::from)?;
+    let path = Path::new(svg_opts.path);
+    let out_path = Path::new(svg_opts.out_svg_path);
+    crate::writeback::refuse_source_overwrite(&[path], out_path).map_err(String::from)?;
+    let mem_opts = SvgExportMemOpts::from(svg_opts);
+    export_svg_core(&mem_opts, svg_opts.out_svg_path, |emitter, vp, bg_hex| {
+        write_svg_atomic_file(out_path, emitter, vp, bg_hex)
+    })
+    .map_err(String::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -2407,6 +2514,25 @@ mod tests {
         assert!(svg.contains("A&amp;B &lt;101&gt;"));
         assert!(svg.contains("transform=\"rotate("));
         assert!(svg.trim_end().ends_with("</svg>"));
+
+        let (mem_outcome, mem_bytes) = export_svg_to_vec(&SvgExportMemOpts {
+            path: dxf_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            theme: "color",
+            bbox_override: None,
+            max_px: 800,
+            ctb_path: None,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        assert_eq!(mem_bytes, svg.as_bytes());
+        assert_eq!(mem_outcome.width, outcome.width);
+        assert_eq!(mem_outcome.height, outcome.height);
+        assert_eq!(mem_outcome.bbox, outcome.bbox);
+        assert_eq!(mem_outcome.elements_written, outcome.elements_written);
 
         let _ = fs::remove_dir_all(&dir);
     }

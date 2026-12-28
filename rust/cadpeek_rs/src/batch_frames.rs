@@ -3691,7 +3691,7 @@ pub(crate) fn discover_project_files(
 }
 
 mod csv_export;
-pub use csv_export::write_stats_csv;
+pub use csv_export::{export_stats_csv_bytes, write_stats_csv, StatsCsvKind};
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();

@@ -81,10 +81,12 @@ pub use overlay_ops::*;
 mod array_page;
 mod array_bounds;
 mod own_properties;
+mod web_bridge;
 pub use array_page::{instance_mode, QueryPage};
 pub use own_properties::{
     effective_linetype, DrawingProperties, InstanceRow, OwnColor, OwnLineweight, OwnProperties,
 };
+pub use web_bridge::*;
 use spatial::Representation;
 pub mod source;
 
@@ -1958,9 +1960,6 @@ pub fn build_normalized_scene(
 ) -> Result<NormalizedScene, String> {
     build_normalized_scene_with_opts(doc, None, layout_arg, true, shx_dirs)
 }
-
-
-
 
 pub mod length;
 pub mod line_faces;

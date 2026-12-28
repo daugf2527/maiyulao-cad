@@ -845,6 +845,36 @@ struct QueryArgs {
     json: bool,
 }
 
+#[derive(Args)]
+struct WebArgs {
+    /// Optional .dwg or .dxf file to open immediately in the web viewer
+    file: Option<String>,
+    /// Bind host address for the embedded web server
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Bind TCP port (0 selects an available ephemeral port)
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    /// Open the viewer URL automatically in the default browser
+    #[arg(long)]
+    open: bool,
+    /// Disable opening the browser automatically
+    #[arg(long)]
+    no_open: bool,
+    /// Optional directory containing built web UI assets
+    #[arg(long)]
+    ui_dir: Option<String>,
+    /// Optional directory of sample CAD drawings
+    #[arg(long)]
+    samples_dir: Option<String>,
+    /// Enable frontend dev-server proxy mode
+    #[arg(long)]
+    dev_proxy: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Environment & built-in pure-Rust engine self-check
@@ -1530,6 +1560,8 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
+    /// Launch the embedded local CAD web viewer and editor server
+    Web(Box<WebArgs>),
 }
 
 fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), CadError> {
@@ -4758,6 +4790,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 print_annotate_human_summary(&res);
             }
         }
+        Commands::Web(args) => run_web_cmd(*args)?,
     }
     _rust_core::cad_trace::record_step("cli.exit", "ok", "ok");
     Ok(())
@@ -4781,6 +4814,30 @@ fn print_annotate_human_summary(res: &_rust_core::health_annotate::AnnotateRevie
             res.annotations_added,
             res.audit_anomalies_added
         );
+    }
+}
+
+fn run_web_cmd(args: WebArgs) -> Result<(), CadError> {
+    #[cfg(feature = "web")]
+    {
+        _rust_core::web_host::run_web_cli(_rust_core::web_host::WebCliOptions {
+            file: args.file,
+            host: args.host,
+            port: args.port,
+            open: args.open,
+            no_open: args.no_open,
+            ui_dir: args.ui_dir,
+            samples_dir: args.samples_dir,
+            dev_proxy: args.dev_proxy,
+            json: args.json,
+        })
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let _ = args;
+        Err(CadError::invalid_args(
+            "This build was compiled without the `web` feature; rebuild with `--features cli` or `--features web`.",
+        ))
     }
 }
 
@@ -5294,7 +5351,7 @@ mod tests {
             visible,
             vec![
                 "annotate", "audit", "diff", "doctor", "eval", "inspect", "mcp", "measure",
-                "query", "render",
+                "query", "render", "web",
             ]
         );
 

@@ -2,6 +2,77 @@
 use crate::cache_version::check_cancelled;
 use std::{fs, io::Write, path::Path};
 
+fn adapt_layered_pdf(
+    parsed: lopdf::Document,
+    page_count: usize,
+    layers: &super::Layers,
+    cad: &acadrust::CadDocument,
+) -> Result<Vec<u8>, crate::CadError> {
+    let adapted = layers
+        .adapt(parsed, cad)
+        .map_err(|e| crate::CadError::runtime(format!("PDF layers: {e}")))?;
+    let _reverify_budget = crate::memory_budget::reserve_typed(
+        "PDF layered verify",
+        adapted.len().saturating_mul(4),
+    )?;
+    let checked = lopdf::Document::load_mem(&adapted)
+        .map_err(|e| crate::CadError::runtime(format!("Invalid layered PDF: {e}")))?;
+    if checked.get_pages().len() != page_count {
+        return Err(crate::CadError::runtime("Layered PDF page count mismatch"));
+    }
+    drop(checked);
+    Ok(adapted)
+}
+
+pub(super) fn finalize_bytes(
+    doc: krilla::Document,
+    pages: &[super::PdfPageInfo],
+    layers: &super::Layers,
+    cad: &acadrust::CadDocument,
+    degraded_reasons: &mut Vec<String>,
+) -> Result<Vec<u8>, crate::CadError> {
+    let page_count = pages.len();
+    crate::cache_version::check_cancelled_typed()?;
+    let raw = doc
+        .finish()
+        .map_err(|e| crate::CadError::runtime(format!("krilla PDF finalize failed: {e:?}")))?;
+    crate::cache_version::check_cancelled_typed()?;
+    let _pdf_verify_budget = crate::memory_budget::reserve_typed(
+        "PDF finalize & verify",
+        raw.len().saturating_mul(6),
+    )?;
+    let mut parsed = lopdf::Document::load_mem(&raw)
+        .map_err(|e| crate::CadError::runtime(format!("Invalid PDF: {e}")))?;
+    if page_count == 0 || parsed.get_pages().len() != page_count {
+        return Err(crate::CadError::runtime("PDF page count mismatch"));
+    }
+    let has_vp = inject_iso32000_page_viewports(&mut parsed, pages)?;
+    let has_3tr = rewrite_zero_fill_alpha_text_to_3tr(&mut parsed)?;
+    let has_postproc = has_vp || has_3tr;
+    if layers.enabled() {
+        match adapt_layered_pdf(parsed, page_count, layers, cad) {
+            Ok(adapted) => Ok(adapted),
+            Err(e) if layers.required() => Err(e),
+            Err(_) => {
+                crate::cache_version::check_cancelled_typed()?;
+                degraded_reasons.push("pdf_layers_unavailable".to_owned());
+                save_raw_with_optional_vp(&raw, pages, has_postproc)
+            }
+        }
+    } else {
+        degraded_reasons.push("pdf_layers_unavailable".to_owned());
+        if has_postproc {
+            let mut out = Vec::with_capacity(raw.len() + 512);
+            parsed
+                .save_to(&mut out)
+                .map_err(|e| crate::CadError::runtime(format!("PDF viewport save: {e}")))?;
+            Ok(out)
+        } else {
+            Ok(raw)
+        }
+    }
+}
+
 pub(super) fn finish(
     doc: krilla::Document,
     source: &Path,
@@ -11,61 +82,7 @@ pub(super) fn finish(
     cad: &acadrust::CadDocument,
     degraded_reasons: &mut Vec<String>,
 ) -> Result<f64, String> {
-    let page_count = pages.len();
-    check_cancelled()?;
-    let raw = doc
-        .finish()
-        .map_err(|e| format!("krilla PDF finalize failed: {e:?}"))?;
-    check_cancelled()?;
-    let _pdf_verify_budget = crate::memory_budget::reserve(
-        "PDF finalize & verify",
-        raw.len().saturating_mul(6),
-    )?;
-    let mut parsed = lopdf::Document::load_mem(&raw).map_err(|e| format!("Invalid PDF: {e}"))?;
-    if page_count == 0 || parsed.get_pages().len() != page_count {
-        return Err("PDF page count mismatch".to_owned());
-    }
-    let has_vp = inject_iso32000_page_viewports(&mut parsed, pages).map_err(String::from)?;
-    let has_3tr = rewrite_zero_fill_alpha_text_to_3tr(&mut parsed).map_err(String::from)?;
-    let has_postproc = has_vp || has_3tr;
-    let adapt = |doc_with_vp: lopdf::Document| -> Result<Vec<u8>, String> {
-        let adapted = layers
-            .adapt(doc_with_vp, cad)
-            .map_err(|e| format!("PDF layers: {e}"))?;
-        let _reverify_budget = crate::memory_budget::reserve(
-            "PDF layered verify",
-            adapted.len().saturating_mul(4),
-        )?;
-        let checked =
-            lopdf::Document::load_mem(&adapted).map_err(|e| format!("Invalid layered PDF: {e}"))?;
-        if checked.get_pages().len() != page_count {
-            return Err("Layered PDF page count mismatch".to_owned());
-        }
-        drop(checked);
-        Ok(adapted)
-    };
-    let bytes = if layers.enabled() {
-        match adapt(parsed) {
-            Ok(adapted) => adapted,
-            Err(e) if layers.required() => return Err(e),
-            Err(_) => {
-                check_cancelled()?;
-                degraded_reasons.push("pdf_layers_unavailable".to_owned());
-                save_raw_with_optional_vp(&raw, pages, has_postproc).map_err(String::from)?
-            }
-        }
-    } else {
-        degraded_reasons.push("pdf_layers_unavailable".to_owned());
-        if has_postproc {
-            let mut out = Vec::with_capacity(raw.len() + 512);
-            parsed
-                .save_to(&mut out)
-                .map_err(|e| format!("PDF viewport save: {e}"))?;
-            out
-        } else {
-            raw
-        }
-    };
+    let bytes = finalize_bytes(doc, pages, layers, cad, degraded_reasons).map_err(String::from)?;
     publish(source, target, &bytes, check_cancelled)?;
     Ok((bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0)
 }

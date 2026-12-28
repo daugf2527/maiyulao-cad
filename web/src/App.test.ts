@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
+import { register } from 'node:module'
 import { test, type TestContext } from 'node:test'
 import { JSDOM } from 'jsdom'
 
 // Vite gives the page its pictures as addresses. Node needs to be told the same.
-registerHooks({
-  load: (url, context, next) =>
-    /\.(svg|png|css)(\?.*)?$/.test(url) ? { format: 'module', source: `export default ${JSON.stringify(url)}`, shortCircuit: true } : next(url, context),
-})
+register(
+  `data:text/javascript,${encodeURIComponent(
+    'export async function load(url, context, next) { return /\\.(svg|png|css)(\\?.*)?$/.test(url) ? { format: "module", source: `export default ${JSON.stringify(url)}`, shortCircuit: true } : next(url, context) }',
+  )}`,
+)
 
 // React looks for these when it loads, so everything with React in it is loaded after them.
 const { window } = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' })
@@ -54,7 +55,7 @@ test('a drawing that is not opened after all also stops its picture', async (t) 
     const id = url.split('/')[3]!
     if (url.startsWith('/api/docs?')) return Promise.resolve(Response.json({ id: `doc${++opened}`, name: 'plan.dwg', bytes: 1 }))
     if (url.includes('/inspect')) return new Promise((resolve) => inspections.push(() => resolve(Response.json({ inspect: { active_layout: 'Model' } }))))
-    if (url.includes('/drawing?')) renders.set(id, init.signal!)
+    if (url.includes('/drawing.svg?')) renders.set(id, init.signal!)
     return new Promise(() => {})
   })
   await page(t)
@@ -77,7 +78,7 @@ test('a new drawing is rendered once, on Model', async (t) => {
   t.mock.method(globalThis, 'fetch', (url: string) => {
     if (url.includes('/docs/new?')) return Promise.resolve(Response.json({ id: 'new', name: 'Drawing.dxf', bytes: 1, isNew: true }))
     if (url.includes('/inspect')) return Promise.resolve(Response.json({ inspect: { active_layout: 'Model' } }))
-    if (url.includes('/drawing?')) renders.push(new URL(url, 'http://localhost').searchParams.get('layout')!)
+    if (url.includes('/drawing.svg?')) renders.push(new URL(url, 'http://localhost').searchParams.get('layout')!)
     return new Promise(() => {})
   })
   await page(t)

@@ -76,6 +76,8 @@ pub use cad_runtime::block_defs;
 pub mod elicitation_eval;
 pub mod native_enablers_bridge;
 pub use cad_kernel::transform;
+#[cfg(feature = "web")]
+pub mod web_host;
 
 /// Unified L2 Scene IR facade re-exporting `cad_scene_ir::scene_ir` plus lazy domain-hook
 /// registration and test-only cross-layer/render probes kept in `maiyulao-cad`.

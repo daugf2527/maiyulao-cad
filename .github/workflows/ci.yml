@@ -553,6 +553,8 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - name: Verify embedded web-ui.pack matches web/dist
+        run: python3 ../scripts/ci/pack_web_ui.py --check
 
   web-cli:
     name: Web UI Smoke Test (real CLI)
@@ -580,6 +582,7 @@ jobs:
           export MAIYULAO_CAD_BIN="$GITHUB_WORKSPACE/rust/cadpeek_rs/target/ci/maiyulao-cad"
           chmod +x "$MAIYULAO_CAD_BIN"
           npm run test:cli
+          npm run test:rust-web
 
   npm-pack:
     name: npm Package Check

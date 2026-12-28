@@ -2473,6 +2473,71 @@ pub fn load_cad_doc_for_layout_cached(
         .map_err(String::from)
 }
 
+fn doc_cache() -> &'static Mutex<DocLruCache> {
+    CORE_DOC_CACHE.get_or_init(|| {
+        cad_runtime::memory_budget::register_cache_eviction_hook(clear_cad_doc_cache);
+        Mutex::new(DocLruCache::new())
+    })
+}
+
+fn build_cached_cad_doc(
+    path: &Path,
+    doc: Arc<CadDocument>,
+    probe: ProbeInfo,
+) -> Result<(Arc<CachedCadDoc>, usize), CadError> {
+    let est_bytes = estimate_doc_bytes_for_probe(&probe, &doc);
+    let mem_lease = Arc::new(crate::memory_budget::reserve_shared("cached document", est_bytes)?);
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
+    let layer_states = Arc::new(build_layer_states(&doc));
+    let cached = Arc::new(CachedCadDoc {
+        doc,
+        probe,
+        decode_ctx,
+        layer_states,
+        _mem_lease: mem_lease,
+    });
+    Ok((cached, est_bytes))
+}
+
+fn trim_evicted_doc_entries(evicted: Vec<DocCacheEntry>) {
+    let large_evicted = evicted.iter().any(|e| e.est_bytes >= TRIM_EVICT_THRESHOLD_BYTES);
+    drop(evicted);
+    if large_evicted {
+        maybe_trim_heap(60_000);
+    }
+}
+
+/// Inject an already-built `CadDocument` (for example right after an in-memory edit write)
+/// into `CORE_DOC_CACHE` so subsequent reads hot-hit without re-parsing disk.
+pub fn inject_cached_cad_doc(
+    path: &Path,
+    doc: Arc<CadDocument>,
+    probe: ProbeInfo,
+    version: FileVersion,
+) -> Result<Arc<CachedCadDoc>, CadError> {
+    let budget = doc_cache_budget_bytes();
+    let cache = doc_cache();
+    let canon_path = fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let raw_path = path.to_string_lossy().into_owned();
+    let (cached, est_bytes) = build_cached_cad_doc(path, doc, probe)?;
+    let evicted = lock_doc_cache(cache).insert_with_budget(
+        DocCacheEntry {
+            canon_path,
+            raw_path,
+            version,
+            pdf_scope: PdfLoadScope::AllPages,
+            est_bytes,
+            cached: Arc::clone(&cached),
+        },
+        budget,
+    );
+    trim_evicted_doc_entries(evicted);
+    Ok(cached)
+}
+
 fn load_versioned_doc_inner(
     path_str: &str,
     known: Option<FileVersion>,
@@ -2480,10 +2545,7 @@ fn load_versioned_doc_inner(
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), CadError> {
     let path = Path::new(path_str);
     let budget = doc_cache_budget_bytes();
-    let cache = CORE_DOC_CACHE.get_or_init(|| {
-        cad_runtime::memory_budget::register_cache_eviction_hook(clear_cad_doc_cache);
-        Mutex::new(DocLruCache::new())
-    });
+    let cache = doc_cache();
     let generation = lock_doc_cache(cache).generation;
 
     for _ in 0..MAX_LOAD_ATTEMPTS {
@@ -2512,17 +2574,7 @@ fn load_versioned_doc_inner(
             continue;
         }
         let (doc, probe) = loaded?;
-        let est_bytes = estimate_doc_bytes_for_probe(&probe, &doc);
-        let mem_lease = Arc::new(crate::memory_budget::reserve_shared("cached document", est_bytes)?);
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
-        let layer_states = Arc::new(build_layer_states(&doc));
-        let cached = Arc::new(CachedCadDoc {
-            doc: Arc::new(doc),
-            probe,
-            decode_ctx,
-            layer_states,
-            _mem_lease: mem_lease,
-        });
+        let (cached, est_bytes) = build_cached_cad_doc(path, Arc::new(doc), probe)?;
         let evicted = {
             let mut lru = lock_doc_cache(cache);
             if generation != lru.generation {
@@ -2539,11 +2591,7 @@ fn load_versioned_doc_inner(
             }
         };
         drop(_guard);
-        let large_evicted = evicted.iter().any(|e| e.est_bytes >= TRIM_EVICT_THRESHOLD_BYTES);
-        drop(evicted);
-        if large_evicted {
-            maybe_trim_heap(60_000);
-        }
+        trim_evicted_doc_entries(evicted);
         return Ok((cached, false, version));
     }
     Err(CadError::input_changed(
@@ -3173,5 +3221,37 @@ mod tests {
         sdoc.block_records.add(br).unwrap();
         let ih = sdoc.add_entity(EntityType::Insert(acadrust::entities::Insert::new("SP", acadrust::types::Vector3::ZERO))).unwrap();
         assert!(!is_lightweight_single_leaf_insert(&sdoc, sdoc.get_entity(ih).unwrap()));
+    }
+
+    #[test]
+    fn inject_cached_cad_doc_hot_hits_and_falls_back_on_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited.dxf");
+        fs::write(&path, b"0\nEOF\n").unwrap();
+        let version = FileVersion::read(&path, None).unwrap();
+
+        let mut doc = CadDocument::new();
+        let _ = doc.layers.add(acadrust::tables::Layer::new("INJECTED_HOT_LAYER"));
+        let injected = inject_cached_cad_doc(&path, Arc::new(doc), ProbeInfo::default(), version).unwrap();
+
+        let path_str = path.to_str().unwrap();
+        assert!(doc_cache_contains_path_for_test(path_str));
+        let (loaded, hit, loaded_ver) = load_versioned_doc(path_str, None).unwrap();
+        assert!(hit);
+        assert!(Arc::ptr_eq(&loaded, &injected));
+        assert!(loaded.doc.layers.get("INJECTED_HOT_LAYER").is_some());
+        assert!(loaded_ver.same_content(version));
+
+        // Non-existent path falls back cleanly from canonicalize failure to the raw path.
+        let missing = dir.path().join("missing_dir/ghost.dxf");
+        let fallback = inject_cached_cad_doc(
+            &missing,
+            Arc::new(CadDocument::new()),
+            ProbeInfo::default(),
+            version,
+        )
+        .unwrap();
+        assert!(Arc::strong_count(&fallback) >= 1);
+        assert!(doc_cache_contains_path_for_test(missing.to_str().unwrap()));
     }
 }

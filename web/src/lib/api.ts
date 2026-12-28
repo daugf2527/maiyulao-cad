@@ -3,6 +3,7 @@ import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, Note
 import type { NewUnits } from '../../shared/blankSheet.ts'
 import type { Messages } from '../i18n/en.ts'
 import { lookUp } from './format.ts'
+import { decodeSnapBinary } from './snapBinary.ts'
 import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types.ts'
 
 export class ApiError extends Error {
@@ -13,18 +14,129 @@ export class ApiError extends Error {
   }
 }
 
+const TOKEN_KEY = 'maiyulao-web-token'
+let fallbackToken: string | null = null
+
+/** Captures the one-time capability token from `#token=<hex>` on load and scrubs it from the address bar. */
+function extractSessionToken(): void {
+  if (typeof window === 'undefined') return
+  const hash = window.location.hash
+  if (!hash) return
+  const token = new URLSearchParams(hash.slice(1)).get('token')?.trim()
+  if (!token) return
+  try {
+    window.sessionStorage.setItem(TOKEN_KEY, token)
+  } catch {
+    fallbackToken = token
+  }
+  window.history.replaceState(null, '', window.location.pathname + window.location.search)
+}
+
+function readSessionToken(): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.sessionStorage.getItem(TOKEN_KEY)
+  } catch {
+    return fallbackToken
+  }
+}
+
+extractSessionToken()
+
 const helperDown = () => new ApiError('HELPER_DOWN', 'The local helper did not answer.')
 
-async function call(path: string, init: RequestInit = {}): Promise<Response> {
+async function fetchApi(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers)
   headers.set('x-maiyulao-client', 'web')
-  const response = await fetch(`/api${path}`, { ...init, headers }).catch((error: unknown) => {
+  const token = readSessionToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  return fetch(`/api${path}`, { ...init, headers }).catch((error: unknown) => {
     if (error instanceof DOMException && error.name === 'AbortError') throw error
     throw helperDown()
   })
-  if (response.ok) return response
+}
+
+async function throwApiError(response: Response): Promise<never> {
   const body = (await response.json().catch(() => null)) as { code?: string; message?: string } | null
   throw body?.code && body.message ? new ApiError(body.code, body.message) : helperDown()
+}
+
+async function call(path: string, init: RequestInit = {}): Promise<Response> {
+  const response = await fetchApi(path, init)
+  if (response.ok) return response
+  return throwApiError(response)
+}
+
+/** Prefers the binary/SVG endpoint on the Rust server, falling back to the legacy route only on route 404. */
+async function fetchPreferred(
+  preferredPath: string,
+  fallbackPath: string,
+  accept: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  const response = await fetchApi(preferredPath, { signal, headers: { accept } })
+  if (response.status !== 404) {
+    if (!response.ok) return throwApiError(response)
+    return response
+  }
+  const body = (await response.clone().json().catch(() => null)) as { code?: string; message?: string } | null
+  if (body?.code && body.message) throw new ApiError(body.code, body.message)
+  return call(fallbackPath, { signal })
+}
+
+function parseBboxHeader(raw: string | null): Box {
+  if (!raw) throw new ApiError('NO_SIZE', 'The size of this drawing could not be read.')
+  const trimmed = raw.trim()
+  let values: unknown
+  if (trimmed.startsWith('[')) {
+    try {
+      values = JSON.parse(trimmed)
+    } catch {
+      throw new ApiError('NO_SIZE', 'The size of this drawing could not be read.')
+    }
+  } else {
+    const parts = trimmed.split(',')
+    values = parts.every((part) => part.trim() !== '') ? parts.map(Number) : null
+  }
+  if (!Array.isArray(values) || values.length !== 4 || !values.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    throw new ApiError('NO_SIZE', 'The size of this drawing could not be read.')
+  }
+  return values as Box
+}
+
+function positiveHeader(headers: Headers, name: string): number {
+  const raw = headers.get(name)?.trim()
+  const value = raw ? Number(raw) : NaN
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new ApiError('NO_SIZE', 'The size of this drawing could not be read.')
+  }
+  return value
+}
+
+function decodeHeaderText(value: string | null): string | null {
+  if (!value) return null
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+async function drawingFromSvg(response: Response, fallbackLayout: string): Promise<Drawing> {
+  const { headers } = response
+  const width = positiveHeader(headers, 'x-cad-width')
+  const height = positiveHeader(headers, 'x-cad-height')
+  const bbox = parseBboxHeader(headers.get('x-cad-bbox'))
+  const rawElements = headers.get('x-cad-elements')?.trim()
+  const elements = rawElements ? Number(rawElements) : 0
+  if (!Number.isFinite(elements) || elements < 0) {
+    throw new ApiError('BAD_PICTURE', 'The picture of this drawing is damaged, so it cannot be shown.')
+  }
+  const layout = decodeHeaderText(headers.get('x-cad-layout'))?.trim() || fallbackLayout
+  const canOrder = headers.get('x-cad-can-order')?.trim() === '1'
+  const unseen = headers.get('x-cad-unseen')?.trim() === '1' ? (true as const) : undefined
+  const svg = await response.text()
+  return { canOrder, layout, width, height, bbox, elements, ...(unseen && { unseen }), svg }
 }
 
 async function get<T>(path: string, query: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
@@ -76,13 +188,31 @@ async function* linesOf<T>(response: Response): AsyncGenerator<T> {
 export type ExportRequest = { kind: ExportKind; layout: string; notes: NoteText[]; includeAudit: boolean }
 
 export const api = {
+  session: async (): Promise<Doc | null> => {
+    const response = await fetchApi('/session')
+    if (response.status === 404) return null
+    if (!response.ok) return throwApiError(response)
+    return (await response.json()) as Doc | null
+  },
   samples: () => get<string[]>('/samples'),
   openSample: (name: string) => post<Doc>(`/samples?${new URLSearchParams({ name })}`),
   newDrawing: (units: NewUnits) => post<Doc>(`/docs/new?${new URLSearchParams({ units })}`),
   openFile: (file: File) => post<Doc>(`/docs?${new URLSearchParams({ name: file.name })}`, file),
   inspect: (id: string, layout: string, signal: AbortSignal) => get<Inspect>(`/docs/${id}/inspect`, { layout }, signal),
-  drawing: (id: string, layout: string, theme: Theme, signal: AbortSignal) =>
-    get<Drawing>(`/docs/${id}/drawing`, { layout, theme }, signal),
+  drawing: async (id: string, layout: string, theme: Theme, signal: AbortSignal): Promise<Drawing> => {
+    const query = new URLSearchParams({ layout, theme }).toString()
+    const response = await fetchPreferred(
+      `/docs/${id}/drawing.svg?${query}`,
+      `/docs/${id}/drawing?${query}`,
+      'image/svg+xml, application/json',
+      signal,
+    )
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
+    if (contentType.includes('image/svg+xml')) {
+      return drawingFromSvg(response, layout)
+    }
+    return (await response.json()) as Drawing
+  },
   layers: (id: string, layout: string, signal: AbortSignal) => get<Layers>(`/docs/${id}/layers`, { layout }, signal),
   layerTable: (id: string, signal: AbortSignal) => get<LayerInfo[]>(`/docs/${id}/layer-table`, {}, signal),
   properties: (id: string, signal: AbortSignal) => get<Properties>(`/docs/${id}/properties`, {}, signal),
@@ -91,7 +221,20 @@ export const api = {
   audit: (id: string, layout: string, signal: AbortSignal) => get<Audit>(`/docs/${id}/audit`, { layout }, signal),
   instances: (id: string, layout: string, block: string, signal: AbortSignal) =>
     get<Instances>(`/docs/${id}/instances`, { layout, block }, signal),
-  snap: (id: string, layout: string, signal: AbortSignal) => get<SnapGeometry>(`/docs/${id}/snap`, { layout }, signal),
+  snap: async (id: string, layout: string, signal: AbortSignal): Promise<SnapGeometry> => {
+    const query = new URLSearchParams({ layout }).toString()
+    const response = await fetchPreferred(
+      `/docs/${id}/snap.bin?${query}`,
+      `/docs/${id}/snap?${query}`,
+      'application/octet-stream, application/json',
+      signal,
+    )
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
+    if (contentType.includes('application/octet-stream')) {
+      return decodeSnapBinary(await response.arrayBuffer())
+    }
+    return (await response.json()) as SnapGeometry
+  },
   search: (id: string, layout: string, text: string, signal: AbortSignal) =>
     get<Search>(`/docs/${id}/search`, { layout, text }, signal),
   at: (id: string, layout: string, box: Box) => get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(',') }),

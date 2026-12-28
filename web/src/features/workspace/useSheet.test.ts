@@ -24,8 +24,8 @@ test('the first selection and snaps can load while the picture is still on its w
   const root = createRoot(page.window.document.querySelector('#root')!)
   try {
     act(() => root.render(createElement(QueryClientProvider, { client }, createElement(Sheet))))
-    assert.ok(asked.includes('/api/docs/main/drawing?layout=ISO+A1&theme=light'))
-    assert.ok(asked.includes('/api/docs/main/snap?layout=ISO+A1'))
+    assert.ok(asked.includes('/api/docs/main/drawing.svg?layout=ISO+A1&theme=light'))
+    assert.ok(asked.includes('/api/docs/main/snap.bin?layout=ISO+A1'))
   } finally {
     act(() => root.unmount())
     client.clear()

@@ -1,0 +1,1121 @@
+//! Native pure-Rust `WebCadBackend` host + `maiyulao-cad web` CLI runner (`#[cfg(feature = "web")]`).
+//!
+//! Keeps `CORE_DOC_CACHE`, `SCENE_CACHE`, and a bounded per-sheet `WebSheetIndex` LRU warm in
+//! memory across HTTP requests (zero subprocess cold starts, zero intermediate JSON scraping).
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cad_kernel::request_ctx::request_cancelled;
+use cad_runtime::runtime_config::RuntimeConfig;
+use cad_scene_ir::cache_version::FileVersion;
+use cad_scene_ir::scene_ir::{
+    build_web_sheet_index, extract_web_layer_table, extract_web_sheet_properties, PageCursor,
+    QueryCountsOpts, QueryExecOpts, QueryPage, SceneQueryFilter, WebSheetIndex,
+};
+use cad_web::{
+    start_server, ShutdownTrigger, WebBinaryFile, WebCadBackend, WebDrawingSvg, WebExportKind,
+    WebExportRequest, WebNoteText, WebServerConfig, WebServerHandle,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::batch_frames::{export_stats_csv_bytes, StatsCsvKind};
+use crate::command_dispatch::measure::{MeasureRegion, MeasureRequest};
+use crate::command_dispatch::query::QueryResponse;
+use crate::command_dispatch::{
+    self, AuditLayoutBuildOpts, ContextOpts, DiffRequest, InspectRequest, JsonOutput,
+    LayoutMeasureRequest, MeasureFinalizeOpts, MeasureFlagSpec, QueryFinalizeOpts,
+    DEFAULT_INSPECT_MAX_TEXTS, DEFAULT_QUERY_LIMIT, DEFAULT_SVG_MAX_PX,
+};
+use crate::elicitation_eval::{self, EnvelopeFinalizeOpts};
+use crate::health_annotate::{
+    annotate_review_bytes_typed, audit_with_health, AnnotateReviewOpts, ReviewAnnotation,
+};
+use crate::native_enablers_bridge::AuditNativeOpts;
+use crate::pdf_export::{export_pdf_to_vec, PdfExportMemOpts};
+use crate::render::{render_scene_to_png_bytes, RenderMemOpts};
+use crate::render_vello::RenderBackend;
+use crate::response_envelope::{
+    AuditLayoutBody, AuditLayoutBodyOpts, InspectCliEnvelope, ResponseEnvelope, TypedAgentEnvelope,
+};
+use crate::svg_labels::{export_svg_to_vec, SvgExportMemOpts};
+use crate::{
+    doc_loader, drawing, list_target_layouts_for_all_file, request_doc_id_or_derive,
+    rule_pack_ctx, stats_impl_with_all_opts, topology, with_request_layout_snapshot, CadError,
+};
+
+const MAX_WEB_SHEET_CACHE: usize = 8;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Serialize)]
+struct NoExtra {}
+
+struct ValueJson;
+
+impl JsonOutput for ValueJson {
+    type Output = Value;
+    const DEGRADE_AXES: bool = false;
+
+    fn write(self, _label: &str, value: &impl Serialize) -> Result<Value, CadError> {
+        serde_json::to_value(value).map_err(|e| CadError::runtime(format!("Serialize web JSON: {e}")))
+    }
+}
+
+struct CachedSheetEntry {
+    file: PathBuf,
+    layout: String,
+    version: FileVersion,
+    index: Arc<WebSheetIndex>,
+}
+
+/// Pure-Rust in-process [`WebCadBackend`] wired directly into L1..L5 CAD engines.
+pub struct NativeWebBackend {
+    sheet_cache: Mutex<VecDeque<CachedSheetEntry>>,
+}
+
+impl Default for NativeWebBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeWebBackend {
+    pub fn new() -> Self {
+        Self {
+            sheet_cache: Mutex::new(VecDeque::with_capacity(MAX_WEB_SHEET_CACHE)),
+        }
+    }
+
+    fn sheet_index(&self, doc_path: &Path, layout: &str) -> Result<Arc<WebSheetIndex>, CadError> {
+        ensure_not_cancelled()?;
+        let file = path_str(doc_path)?;
+        let (_cached, _, version) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+        {
+            let mut guard = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard
+                .iter()
+                .position(|e| e.file == doc_path && e.layout == layout && e.version == version)
+            {
+                if let Some(hit) = guard.remove(pos) {
+                    let index = Arc::clone(&hit.index);
+                    guard.push_back(hit);
+                    return Ok(index);
+                }
+            }
+        }
+        ensure_not_cancelled()?;
+        let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, layout, true)
+            .map_err(CadError::from)?;
+        let index = build_web_sheet_index(&scene)?;
+        let mut guard = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| !(e.file == doc_path && e.layout == layout));
+        if guard.len() >= MAX_WEB_SHEET_CACHE {
+            guard.pop_front();
+        }
+        guard.push_back(CachedSheetEntry {
+            file: doc_path.to_path_buf(),
+            layout: layout.to_string(),
+            version,
+            index: Arc::clone(&index),
+        });
+        Ok(index)
+    }
+}
+
+fn ensure_not_cancelled() -> Result<(), CadError> {
+    if request_cancelled() {
+        return Err(CadError::runtime("Cancelled: web request aborted"));
+    }
+    Ok(())
+}
+
+fn path_str(path: &Path) -> Result<&str, CadError> {
+    path.to_str()
+        .ok_or_else(|| CadError::invalid_args("path is not valid UTF-8"))
+}
+
+fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+    ensure_not_cancelled()?;
+    let file = path_str(doc_path)?;
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
+    let cached = doc_loader::load_cad_doc_cached_typed(file)?;
+    let req = InspectRequest {
+        file,
+        layout,
+        auto_rotate: true,
+        fields: None,
+        full: false,
+        include_entities: false,
+        include_occluded: false,
+        max_texts: DEFAULT_INSPECT_MAX_TEXTS,
+        budget_tokens: None,
+        sheet_set: None,
+        out: None,
+        recursive: false,
+        max_files: None,
+        preview: None,
+        ctx: ContextOpts::default(),
+    };
+    if layout.eq_ignore_ascii_case("all") {
+        let (res, top_inspect) = command_dispatch::inspect_all_layouts_enriched(
+            &req,
+            &cached,
+            source_file.as_deref(),
+            &pack,
+            true,
+        )?;
+        let doc_id = res.doc_id.clone().or_else(|| request_doc_id_or_derive(file));
+        let wrapped = TypedAgentEnvelope::with_doc_id(&top_inspect, doc_id.as_deref(), NoExtra {});
+        let cli_env = InspectCliEnvelope {
+            doc_id: doc_id.as_deref(),
+            inspect: &wrapped,
+            preview: None,
+        };
+        return serde_json::to_value(cli_env)
+            .map_err(|e| CadError::runtime(format!("Failed serializing inspect envelope: {e}")));
+    }
+    let inspect_val = command_dispatch::inspect_single_layout_enriched(
+        &req,
+        &cached,
+        layout,
+        true,
+        source_file.as_deref(),
+        &pack,
+    )?;
+    let doc_id = inspect_val
+        .get("doc_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| request_doc_id_or_derive(file));
+    let cli_env = InspectCliEnvelope {
+        doc_id: doc_id.as_deref(),
+        inspect: &inspect_val,
+        preview: None,
+    };
+    serde_json::to_value(cli_env)
+        .map_err(|e| CadError::runtime(format!("Failed serializing inspect envelope: {e}")))
+}
+
+fn layers_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+    ensure_not_cancelled()?;
+    let file = path_str(doc_path)?;
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
+    let counts = QueryPage::counts_typed(
+        file,
+        layout,
+        &QueryCountsOpts {
+            auto_rotate: true,
+            filter: SceneQueryFilter {
+                bbox: None,
+                layers: &[],
+                etypes: &[],
+                block_name: None,
+                text_filter: None,
+                include_occluded: false,
+                include_hidden_layers: false,
+            },
+            instances: false,
+            group_by: Some("layer"),
+        },
+    )?;
+    let doc_id = crate::cache_version::verify_request_snapshot_version_typed(doc_path, None)?;
+    let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+        target_path: doc_path,
+        source_file: source_file.as_deref(),
+        pack: &pack,
+        save_context: false,
+        fields_filter: None,
+    })?;
+    let wrapped = TypedAgentEnvelope::with_doc_id(&counts, Some(doc_id.as_str()), &envelope)
+        .with_snapshot_version(Some(doc_id.as_str()));
+    serde_json::to_value(wrapped)
+        .map_err(|e| CadError::runtime(format!("Failed serializing layers count: {e}")))
+}
+
+enum WebMeasureMode<'a> {
+    Stats,
+    Rooms,
+    Instances(&'a str),
+}
+
+fn measure_in_request(
+    doc_path: &Path,
+    layout: &str,
+    mode: WebMeasureMode<'_>,
+) -> Result<Value, CadError> {
+    ensure_not_cancelled()?;
+    let file = path_str(doc_path)?;
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
+    let (eff_unit, eff_scale, unit_from_context) =
+        rule_pack_ctx::resolve_measure_priors(None, None, &pack);
+    let (rooms, instances, block_opt, limit) = match mode {
+        WebMeasureMode::Stats => (false, false, None, DEFAULT_QUERY_LIMIT),
+        WebMeasureMode::Rooms => (true, false, None, 0),
+        WebMeasureMode::Instances(blk) => (false, true, (!blk.is_empty()).then_some(blk), 2000),
+    };
+    let request = MeasureRequest {
+        flags: MeasureFlagSpec {
+            layout,
+            only: None,
+            loops: false,
+            rooms,
+            symbols: false,
+            instances,
+            line_faces: false,
+            mixed_faces: false,
+            has_csv_dir: false,
+            has_gap_tol: false,
+            has_block: block_opt.is_some(),
+            has_source: false,
+            unit: None,
+            scale: None,
+            gap_tol: None,
+            min_area: Some(0.0),
+        },
+        options: LayoutMeasureRequest {
+            file,
+            auto_rotate: true,
+            layers: &[],
+            layer_csv: None,
+            min_area: 0.0,
+            include_vertices: true,
+            limit,
+            unit: eff_unit,
+            scale: eff_scale,
+            include_nonplot_layers: false,
+            gap_tol: None,
+            include_occluded: false,
+            unit_from_context,
+        },
+        finalize: MeasureFinalizeOpts {
+            file,
+            active_layout: Some("all"),
+            unit_name: None,
+            region_bbox: None,
+            skip_block_enrichments: false,
+            unit_from_context,
+            source_file: source_file.as_deref(),
+            pack: &pack,
+            save_context: false,
+        },
+        offset: 0,
+        block: block_opt,
+        csv_dir: None,
+        only: None,
+    };
+    if layout.eq_ignore_ascii_case("all") {
+        let layouts = list_target_layouts_for_all_file(file).map_err(CadError::from)?;
+        return request.write_all(&layouts, |_| Ok(None), ValueJson);
+    }
+    let (active, reason) = command_dispatch::resolve_measure_norm_layout(file, layout)?;
+    let region = MeasureRegion {
+        layout: &active,
+        reason: reason.as_deref(),
+        bbox: None,
+    };
+    request.write_single(&region, |_| Ok(None), ValueJson)
+}
+
+fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+    ensure_not_cancelled()?;
+    let file = path_str(doc_path)?;
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
+    let eff_domain = rule_pack_ctx::resolve_audit_domain("core", &pack).to_string();
+    let native_opts = AuditNativeOpts {
+        dwg_path: Some(doc_path),
+        standards_path: None,
+        layer_state_path: None,
+        lisp_expr: None,
+        accore_plugin_path: None,
+    };
+    let env_opts = EnvelopeFinalizeOpts {
+        target_path: doc_path,
+        source_file: source_file.as_deref(),
+        pack: &pack,
+        save_context: false,
+        fields_filter: None,
+    };
+    if layout.eq_ignore_ascii_case("all") {
+        let (mut multi_body, signals, agg_metrics) = command_dispatch::audit_all_layouts(
+            AuditLayoutBuildOpts {
+                file,
+                layout: "all",
+                auto_rotate: true,
+                domain: &eff_domain,
+                bbox_filter: None,
+                layers: &[],
+                max_anomalies: None,
+                pack: &pack,
+            },
+            None,
+            false,
+            true,
+            |_| Ok(None),
+        )?;
+        let (native, envelope) = command_dispatch::build_audit_enablers_and_envelope(
+            file,
+            &signals,
+            &agg_metrics,
+            &native_opts,
+            &env_opts,
+            true,
+        )?;
+        let doc_id = request_doc_id_or_derive(file);
+        multi_body.native = Some(&native);
+        return serde_json::to_value(ResponseEnvelope::with_context(
+            doc_id,
+            multi_body,
+            envelope.unwrap_or_default(),
+        ))
+        .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout audit: {e}")));
+    }
+    let (res, health) = audit_with_health(file, layout, true, None, &[], None)
+        .map_err(CadError::from)?;
+    let eff_layout = res.active_layout.clone();
+    let prepared = command_dispatch::prepare_audit_layout(
+        &res,
+        &AuditLayoutBuildOpts {
+            file,
+            layout: &eff_layout,
+            auto_rotate: true,
+            domain: &eff_domain,
+            bbox_filter: None,
+            layers: &[],
+            max_anomalies: None,
+            pack: &pack,
+        },
+    )?;
+    let (native, envelope) = command_dispatch::build_audit_enablers_and_envelope(
+        file,
+        &prepared.signals,
+        &prepared.metrics,
+        &native_opts,
+        &env_opts,
+        true,
+    )?;
+    let doc_id = request_doc_id_or_derive(file);
+    let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+        res: &res,
+        health: &health,
+        domain: &eff_domain,
+        domain_payload: &prepared.domain_result.payload,
+        extra_degraded_reasons: &prepared.domain_result.extra_degraded_reasons,
+        max_anomalies: None,
+        item_axis_grid: None,
+        axis_grid_summary: None,
+        native: Some(&native),
+        context: envelope.as_ref(),
+        line_faces: None,
+        spec_audit: None,
+    });
+    serde_json::to_value(ResponseEnvelope::new(doc_id, body))
+        .map_err(|e| CadError::runtime(format!("Failed serializing audit response: {e}")))
+}
+
+fn search_in_request(doc_path: &Path, layout: &str, raw_text: &str) -> Result<Value, CadError> {
+    let cleaned: String = raw_text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let pattern = cleaned.trim();
+    if pattern.is_empty() {
+        return Ok(json!({ "total": 0, "hits": [] }));
+    }
+    ensure_not_cancelled()?;
+    let file = path_str(doc_path)?;
+    let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
+    let response = QueryResponse {
+        finalize: QueryFinalizeOpts {
+            file,
+            layout,
+            auto_rotate: true,
+            instances: false,
+            source_file: source_file.as_deref(),
+            pack: &pack,
+            save_context: false,
+        },
+        expected: None,
+        with_axes: false,
+        include_blocks: false,
+    };
+    let opts = QueryExecOpts {
+        auto_rotate: true,
+        filter: SceneQueryFilter {
+            bbox: None,
+            layers: &[],
+            etypes: &[],
+            block_name: None,
+            text_filter: Some((pattern, false)),
+            include_occluded: false,
+            include_hidden_layers: false,
+        },
+        cursor: PageCursor::new(0, 40),
+        include_points: false,
+        include_raw_text: false,
+        instances: false,
+    };
+    if layout.eq_ignore_ascii_case("all") {
+        let (_count, val) = command_dispatch::query::query_all_layouts(file, &opts, |_| Ok(None))?;
+        return QueryResponse {
+            finalize: QueryFinalizeOpts {
+                layout: "all",
+                ..response.finalize
+            },
+            ..response
+        }
+        .write_map(val, ValueJson);
+    }
+    let page = response.load_page(&opts, false)?;
+    response.write_page(&page, &opts, ValueJson)
+}
+
+fn export_binary_file(doc_path: &Path, req: &WebExportRequest) -> Result<WebBinaryFile, CadError> {
+    ensure_not_cancelled()?;
+    let file = path_str(doc_path)?;
+    let (data, content_type) = match req.kind {
+        WebExportKind::Drawing => {
+            let bytes = fs::read(doc_path)
+                .map_err(|e| CadError::io(format!("Failed reading drawing {}: {e}", doc_path.display()), &e))?;
+            (bytes, "application/octet-stream")
+        }
+        WebExportKind::Dxf => {
+            let (_out, bytes) = annotate_review_bytes_typed(
+                file,
+                false,
+                &[],
+                &AnnotateReviewOpts {
+                    include_audit_anomalies: false,
+                    layer_name: Some("0"),
+                    layout: "Model",
+                    auto_rotate: false,
+                    allow_lossy_dwg: false,
+                    strict_lossless: false,
+                    overlay: false,
+                },
+            )?;
+            (bytes, "application/octet-stream")
+        }
+        WebExportKind::Pdf | WebExportKind::PdfAll => {
+            let layout_arg = if req.kind == WebExportKind::PdfAll { "all" } else { &req.layout };
+            let (_out, bytes) = export_pdf_to_vec(&PdfExportMemOpts {
+                path: file,
+                layout: layout_arg,
+                auto_rotate: true,
+                theme: "color",
+                bbox_opt: None,
+                font_path: None,
+                ctb_path: None,
+                coord_grid: false,
+                layers: None,
+                physical: false,
+                stb_layers: None,
+                shx_dir: None,
+            })?;
+            (bytes, "application/pdf")
+        }
+        WebExportKind::Svg => {
+            let (_out, bytes) = export_svg_to_vec(&SvgExportMemOpts {
+                path: file,
+                layout: &req.layout,
+                auto_rotate: true,
+                theme: "color",
+                bbox_override: None,
+                max_px: DEFAULT_SVG_MAX_PX,
+                ctb_path: None,
+                layers: None,
+                font_path: None,
+                shx_dir: None,
+            })?;
+            (bytes, "image/svg+xml; charset=utf-8")
+        }
+        WebExportKind::Png => {
+            let (_out, bytes) = render_scene_to_png_bytes(&RenderMemOpts {
+                path: file,
+                layout: &req.layout,
+                auto_rotate: true,
+                theme: "color",
+                bbox_override: None,
+                max_px: 4096,
+                font_path: None,
+                ctb_path: None,
+                coord_grid: false,
+                revcloud_boxes: &[],
+                shx_dir: None,
+                layers: None,
+                renderer: RenderBackend::default(),
+            })?;
+            (bytes, "image/png")
+        }
+        WebExportKind::CsvBlocks | WebExportKind::CsvLayers => {
+            let stats = stats_impl_with_all_opts(
+                file,
+                &req.layout,
+                true,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                false,
+            )
+            .map_err(CadError::from)?;
+            let kind = if req.kind == WebExportKind::CsvBlocks {
+                StatsCsvKind::Blocks
+            } else {
+                StatsCsvKind::Layers
+            };
+            let bytes = export_stats_csv_bytes(&stats, kind)?;
+            (bytes, "text/csv; charset=utf-8")
+        }
+        WebExportKind::NotesDwg | WebExportKind::NotesDxf => {
+            let notes = req
+                .notes
+                .iter()
+                .map(|WebNoteText { x, y, message }| ReviewAnnotation {
+                    x: *x,
+                    y: *y,
+                    message: message.clone(),
+                    radius: None,
+                    severity: None,
+                })
+                .collect::<Vec<_>>();
+            let out_is_dwg = req.kind == WebExportKind::NotesDwg;
+            let (_out, bytes) = annotate_review_bytes_typed(
+                file,
+                out_is_dwg,
+                &notes,
+                &AnnotateReviewOpts {
+                    include_audit_anomalies: req.include_audit,
+                    layer_name: Some("AI_REVIEW_NOTES"),
+                    layout: &req.layout,
+                    auto_rotate: false,
+                    allow_lossy_dwg: false,
+                    strict_lossless: false,
+                    overlay: false,
+                },
+            )?;
+            (bytes, "application/octet-stream")
+        }
+    };
+    let stem = doc_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("drawing");
+    let (ext, suffix) = req.kind.file_ext_and_suffix();
+    let eff_ext = if req.kind == WebExportKind::Drawing {
+        doc_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default()
+    } else {
+        ext.to_string()
+    };
+    Ok(WebBinaryFile {
+        data,
+        file_name: format!("{stem}{suffix}{eff_ext}"),
+        content_type: content_type.to_string(),
+    })
+}
+
+impl WebCadBackend for NativeWebBackend {
+    fn inspect(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        let file = path_str(doc_path)?;
+        with_request_layout_snapshot(file, layout, || inspect_in_request(doc_path, layout))
+    }
+
+    fn layers(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        let file = path_str(doc_path)?;
+        with_request_layout_snapshot(file, layout, || layers_in_request(doc_path, layout))
+    }
+
+    fn layer_table(&self, doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
+        ensure_not_cancelled()?;
+        let file = path_str(doc_path)?;
+        let cached = doc_loader::load_cad_doc_cached_typed(file)?;
+        serde_json::to_value(extract_web_layer_table(&cached))
+            .map_err(|e| CadError::runtime(format!("Failed serializing layer table: {e}")))
+    }
+
+    fn properties(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        ensure_not_cancelled()?;
+        let file = path_str(doc_path)?;
+        let (cached, _, _) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+        serde_json::to_value(extract_web_sheet_properties(&cached, layout)?)
+            .map_err(|e| CadError::runtime(format!("Failed serializing properties: {e}")))
+    }
+
+    fn measure(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        let file = path_str(doc_path)?;
+        with_request_layout_snapshot(file, layout, || {
+            measure_in_request(doc_path, layout, WebMeasureMode::Stats)
+        })
+    }
+
+    fn rooms(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        let file = path_str(doc_path)?;
+        with_request_layout_snapshot(file, layout, || {
+            measure_in_request(doc_path, layout, WebMeasureMode::Rooms)
+        })
+    }
+
+    fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        let file = path_str(doc_path)?;
+        with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout))
+    }
+
+    fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError> {
+        let file = path_str(doc_path)?;
+        with_request_layout_snapshot(file, layout, || {
+            measure_in_request(doc_path, layout, WebMeasureMode::Instances(block))
+        })
+    }
+
+    fn search(&self, doc_path: &Path, layout: &str, text: &str) -> Result<Value, CadError> {
+        let file = path_str(doc_path)?;
+        with_request_layout_snapshot(file, layout, || search_in_request(doc_path, layout, text))
+    }
+
+    fn pick_at(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        bbox: [f64; 4],
+        limit: usize,
+    ) -> Result<Value, CadError> {
+        let index = self.sheet_index(doc_path, layout)?;
+        let res = index.query_at(bbox, limit)?;
+        serde_json::to_value(res)
+            .map_err(|e| CadError::runtime(format!("Failed serializing picked entities: {e}")))
+    }
+
+    fn pick_handles(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        handles: &[String],
+    ) -> Result<Value, CadError> {
+        let index = self.sheet_index(doc_path, layout)?;
+        let res = index.query_handles(handles);
+        serde_json::to_value(res)
+            .map_err(|e| CadError::runtime(format!("Failed serializing handle entities: {e}")))
+    }
+
+    fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        let index = self.sheet_index(doc_path, layout)?;
+        serde_json::to_value(index.to_snap_json())
+            .map_err(|e| CadError::runtime(format!("Failed serializing snap geometry: {e}")))
+    }
+
+    fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<Vec<u8>, CadError> {
+        let index = self.sheet_index(doc_path, layout)?;
+        Ok(index.snap_binary().to_vec())
+    }
+
+    fn render_svg(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        theme: &str,
+    ) -> Result<WebDrawingSvg, CadError> {
+        ensure_not_cancelled()?;
+        let file = path_str(doc_path)?;
+        match export_svg_to_vec(&SvgExportMemOpts {
+            path: file,
+            layout,
+            auto_rotate: true,
+            theme,
+            bbox_override: None,
+            max_px: DEFAULT_SVG_MAX_PX,
+            ctb_path: None,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        }) {
+            Ok((outcome, svg_bytes)) => Ok(WebDrawingSvg {
+                layout: outcome.layout,
+                width: outcome.width,
+                height: outcome.height,
+                bbox: outcome.bbox,
+                elements: outcome.elements_written,
+                can_order: true,
+                unseen: false,
+                svg_bytes,
+            }),
+            Err(CadError::EmptyDrawing(msg)) => blank_model_svg_fallback(file, layout, msg),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn diff(&self, before: &Path, after: &Path, layout: &str) -> Result<Value, CadError> {
+        ensure_not_cancelled()?;
+        let before_str = path_str(before)?;
+        let after_str = path_str(after)?;
+        let (_res, val) = command_dispatch::execute_diff(DiffRequest {
+            file_a: before_str,
+            file_b: after_str,
+            layout,
+            auto_rotate: true,
+            tol: None,
+            auto_align: false,
+            with_axes: false,
+            out: None,
+            pdf: None,
+            jpg: None,
+            theme: "color",
+            ctx: ContextOpts::default(),
+        })?;
+        Ok(val)
+    }
+
+    fn export(&self, doc_path: &Path, req: &WebExportRequest) -> Result<WebBinaryFile, CadError> {
+        let file = path_str(doc_path)?;
+        with_request_layout_snapshot(file, &req.layout, || export_binary_file(doc_path, req))
+    }
+
+    fn export_redline_pdf(
+        &self,
+        before: &Path,
+        after: &Path,
+        layout: &str,
+    ) -> Result<WebBinaryFile, CadError> {
+        ensure_not_cancelled()?;
+        let before_str = path_str(before)?;
+        let after_str = path_str(after)?;
+        let tmp_dir = tempfile::Builder::new()
+            .prefix(".cad-redline-")
+            .tempdir()
+            .map_err(|e| CadError::runtime(format!("Failed creating redline tempdir: {e}")))?;
+        let pdf_path = tmp_dir.path().join("redline.pdf");
+        let pdf_str = path_str(&pdf_path)?;
+        with_request_layout_snapshot(after_str, layout, || -> Result<(), CadError> {
+            topology::diff_impl_opts_with_theme(
+                before_str,
+                after_str,
+                layout,
+                true,
+                None,
+                Some(pdf_str),
+                None,
+                false,
+                "color",
+            )
+            .map_err(CadError::from)?;
+            Ok(())
+        })?;
+        let data = fs::read(&pdf_path)
+            .map_err(|e| CadError::io(format!("Failed reading redline PDF: {e}"), &e))?;
+        let stem = after
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("drawing");
+        Ok(WebBinaryFile {
+            data,
+            file_name: format!("{stem}-changes.pdf"),
+            content_type: "application/pdf".to_string(),
+        })
+    }
+
+    fn create_new(&self, units: &str, out_path: &Path) -> Result<Value, CadError> {
+        ensure_not_cancelled()?;
+        let out_str = path_str(out_path)?;
+        drawing::create_blank_web_drawing(units, out_str)
+    }
+
+    fn apply_edit_json(
+        &self,
+        doc_path: &Path,
+        snapshot_version: &str,
+        operations: &[Value],
+        out_path: &Path,
+    ) -> Result<Value, CadError> {
+        ensure_not_cancelled()?;
+        let before_str = path_str(doc_path)?;
+        let out_str = path_str(out_path)?;
+        let spec = json!({
+            "snapshot_version": snapshot_version,
+            "operations": operations,
+        });
+        drawing::edit_and_warm_cache_typed(before_str, &spec, out_str)
+    }
+
+    fn fingerprint(&self, doc_path: &Path) -> Result<String, CadError> {
+        ensure_not_cancelled()?;
+        let file = path_str(doc_path)?;
+        with_request_layout_snapshot(file, "auto", || {
+            crate::cache_version::verify_request_snapshot_version_typed(doc_path, None)
+        })
+    }
+}
+
+fn blank_model_svg_fallback(
+    file: &str,
+    layout: &str,
+    original_msg: String,
+) -> Result<WebDrawingSvg, CadError> {
+    let cached = doc_loader::load_cad_doc_cached_typed(file)?;
+    let (resolved_layout, _, _, _) =
+        cad_scene_ir::geometry_core::resolve_active_layout(&cached.doc, layout, cached.layer_states())
+            .map_err(|_| CadError::EmptyDrawing(original_msg.clone()))?;
+    if !resolved_layout.eq_ignore_ascii_case("Model") {
+        return Err(CadError::EmptyDrawing(original_msg));
+    }
+    let units = cad_scene_ir::scene_ir::resolve_drawing_units(&cached.doc);
+    let (w, h) = if matches!(units.insunits_code, 1 | 2) {
+        let to_m = units
+            .to_meters
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(if units.insunits_code == 1 { 0.0254 } else { 0.3048 });
+        ((60.0 * 0.3048) / to_m, (40.0 * 0.3048) / to_m)
+    } else {
+        let to_m = units
+            .to_meters
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.001);
+        (20.0 / to_m, 12.0 / to_m)
+    };
+    let width: u32 = 1200;
+    let height = ((f64::from(width) * h) / w)
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32;
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {width} {height}\" width=\"{width}\" height=\"{height}\"/>"
+    );
+    Ok(WebDrawingSvg {
+        layout: "Model".to_string(),
+        width,
+        height,
+        bbox: [0.0, 0.0, w, h],
+        elements: 0,
+        can_order: true,
+        unseen: cad_scene_ir::scene_ir::raw_model_has_entities(&cached.doc),
+        svg_bytes: svg.into_bytes(),
+    })
+}
+
+/// Configuration options for launching [`run_web_cli`].
+#[derive(Debug, Clone)]
+pub struct WebCliOptions {
+    pub file: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub open: bool,
+    pub no_open: bool,
+    pub ui_dir: Option<String>,
+    pub samples_dir: Option<String>,
+    pub dev_proxy: bool,
+    pub json: bool,
+}
+
+fn resolve_bind_addr(opts: &WebCliOptions, runtime: &RuntimeConfig) -> Result<SocketAddr, CadError> {
+    let host_raw = if opts.host != "127.0.0.1" {
+        opts.host.as_str()
+    } else {
+        runtime.web_host.as_deref().unwrap_or(&opts.host)
+    };
+    let port = if opts.port != 0 {
+        opts.port
+    } else {
+        runtime.web_port.unwrap_or(0)
+    };
+    let ip: IpAddr = if host_raw.trim().eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host_raw.trim().parse::<IpAddr>().map_err(|_| {
+            CadError::invalid_args(format!("web: invalid bind host address '{host_raw}'"))
+        })?
+    };
+    Ok(SocketAddr::new(ip, port))
+}
+
+fn resolve_samples_dir(explicit: Option<&str>, runtime: &RuntimeConfig) -> Option<PathBuf> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(raw));
+    }
+    if let Some(raw) = runtime.web_samples_dir.as_deref() {
+        return Some(PathBuf::from(raw));
+    }
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    for root in roots {
+        for ancestor in root.ancestors() {
+            let candidate = ancestor.join("tests/fixtures/public_dwgs");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+extern "C" fn handle_posix_signal(_sig: std::ffi::c_int) {
+    STOP_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_stop_signal_handlers() {
+    extern "C" {
+        fn signal(sig: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+    }
+    const SIGINT: std::ffi::c_int = 2;
+    const SIGTERM: std::ffi::c_int = 15;
+    // SAFETY: Async-signal-safe atomic store handler only.
+    unsafe {
+        signal(SIGINT, handle_posix_signal);
+        signal(SIGTERM, handle_posix_signal);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_win_ctrl(_ctrl_type: u32) -> i32 {
+    STOP_REQUESTED.store(true, Ordering::Release);
+    1
+}
+
+#[cfg(windows)]
+fn install_stop_signal_handlers() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    // SAFETY: Registers a static console control handler that sets an AtomicBool.
+    unsafe {
+        SetConsoleCtrlHandler(Some(handle_win_ctrl), 1);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn install_stop_signal_handlers() {}
+
+fn spawn_signal_watcher(trigger: ShutdownTrigger) -> Arc<AtomicBool> {
+    let finished = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&finished);
+    drop(
+        std::thread::Builder::new()
+            .name("cad-web-sigwatch".to_string())
+            .spawn(move || {
+                while !done.load(Ordering::Acquire) && !trigger.is_triggered() {
+                    if STOP_REQUESTED.load(Ordering::Acquire) {
+                        trigger.trigger();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }),
+    );
+    finished
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "linux")]
+    let cmd = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let cmd = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let cmd = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let cmd: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported OS browser launch",
+    ));
+    match cmd {
+        Ok(_child) => {}
+        Err(err) => eprintln!("warning: could not launch browser ({err}); open {url}"),
+    }
+}
+
+fn emit_startup_banner(handle: &WebServerHandle, ui_source: &str, opts: &WebCliOptions) -> Result<(), CadError> {
+    let bound = handle.bound_addr();
+    if opts.json {
+        let payload = json!({
+            "ok": true,
+            "url": handle.launch_url(),
+            "origin": handle.url(),
+            "token": handle.token(),
+            "host": bound.ip().to_string(),
+            "port": bound.port(),
+            "file": handle.preloaded_doc().map(|d| d.name.as_str()),
+            "ui_source": ui_source,
+        });
+        let line = serde_json::to_string(&payload)
+            .map_err(|e| CadError::runtime(format!("Failed serializing startup JSON: {e}")))?;
+        println!("{line}");
+    } else {
+        println!("Maiyulao CAD Web UI listening at {}", handle.launch_url());
+        if let Some(doc) = handle.preloaded_doc() {
+            println!("Opened drawing : {} ({} bytes)", doc.name, doc.bytes);
+        }
+        println!("Press Ctrl+C to stop.");
+    }
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+/// Start the embedded local CAD web server and block until interrupted (`SIGINT` / `SIGTERM`).
+pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
+    STOP_REQUESTED.store(false, Ordering::Release);
+    install_stop_signal_handlers();
+
+    let runtime = RuntimeConfig::from_env();
+    let bind_addr = resolve_bind_addr(&opts, &runtime)?;
+    let mut config = WebServerConfig::from_runtime_config(bind_addr, &runtime);
+    if let Some(ref ui_dir) = opts.ui_dir {
+        config.ui_dir = Some(PathBuf::from(ui_dir));
+    }
+    if let Some(ref file) = opts.file {
+        config.preloaded_file = Some(PathBuf::from(file));
+    }
+    config.samples_dir = resolve_samples_dir(opts.samples_dir.as_deref(), &runtime);
+    if opts.dev_proxy {
+        config.dev_proxy = true;
+    }
+
+    let ui_source = if config.dev_proxy {
+        "dev-proxy"
+    } else if config.ui_dir.is_some() {
+        "ui-dir"
+    } else if !cad_web::assets::EMBEDDED_ASSETS.is_empty() {
+        "embedded"
+    } else {
+        "none"
+    };
+
+    let backend = Arc::new(NativeWebBackend::new());
+    let handle = start_server(config, backend)?;
+    emit_startup_banner(&handle, ui_source, &opts)?;
+
+    if opts.open && !opts.no_open && !opts.json {
+        open_url_in_browser(&handle.launch_url());
+    }
+
+    let watch_done = handle.shutdown_trigger().map(spawn_signal_watcher);
+    handle.wait();
+    if let Some(done) = watch_done {
+        done.store(true, Ordering::Release);
+    }
+    Ok(())
+}
