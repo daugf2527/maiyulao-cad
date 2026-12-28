@@ -21,6 +21,7 @@ from four_dim_metrics import (
     classify_cad_file,
     discover_tiered_corpus,
     line_art_similarity,
+    oda_strict_compare_pair,
     run_eval,
 )
 
@@ -188,6 +189,43 @@ class TestReforgedFourDimGate(unittest.TestCase):
             im_leak.save(leaked)
             sim_leak = line_art_similarity(leaked, ref, tol_px=2.5, canvas_px=400)
             self.assertGreater(sim_leak["leaked_ink_cells"], 0)
+
+    def test_oda_comparison_ignores_the_handles_of_exported_round_trip_data(self) -> None:
+        """An edit adds objects, which moves the handles the DXF export gives to its own ones (#802)."""
+        def pairs(*tags: object) -> str:
+            return "".join(f"{code}\n{value}\n" for code, value in zip(tags[::2], tags[1::2]))
+
+        def export(path: Path, first: int, dictionary: str = "", key: str = "", added: str = "") -> Path:
+            made, record, content = (f"{first + i:X}" for i in range(3))
+            path.write_text(
+                pairs(0, "SECTION", 2, "TABLES", 0, "LAYER", 5, "10", 2, "0", 0, "ENDSEC")
+                + pairs(0, "SECTION", 2, "ENTITIES", 0, "ACAD_TABLE", 5, "528")
+                + pairs(102, "{ACAD_XDICTIONARY", 360, dictionary or made, 102, "}", 330, "1F")
+                + pairs(100, "AcDbEntity", 8, "0", 0, "ENDSEC", 0, "SECTION", 2, "OBJECTS")
+                + added
+                + pairs(0, "DICTIONARY", 5, "700", 330, "528", 100, "AcDbDictionary", 3, "NOTES", 360, "701")
+                + pairs(0, "DICTIONARY", 5, made, 330, "528", 100, "AcDbDictionary")
+                + (pairs(3, key, 360, "702") if key else "")
+                + pairs(3, "ACAD_XREC_ROUNDTRIP", 360, record)
+                + pairs(0, "XRECORD", 5, record, 102, "{ACAD_REACTORS", 330, made, 102, "}", 330, made)
+                + pairs(100, "AcDbXrecord", 360, content)
+                + pairs(0, "TABLECONTENT", 5, content, 330, record, 100, "AcDbLinkedData")
+                + pairs(0, "ENDSEC", 0, "EOF"),
+                encoding="utf-8",
+            )
+            return path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            before = export(root / "before.dxf", 0xE8F)
+            history = pairs(0, "XRECORD", 5, "E8F", 330, "C", 100, "AcDbXrecord", 1, "history")
+            after = oda_strict_compare_pair(before, export(root / "after.dxf", 0xE90, added=history), set())
+            self.assertTrue(after["strict_clean"], after)
+            self.assertEqual(after["shared_handles_checked"], 3)
+            for change in ({"dictionary": "700"}, {"key": "ACAD_MLATT"}):
+                with self.subTest(change=change):
+                    other = oda_strict_compare_pair(before, export(root / "other.dxf", 0xE8F, **change), set())
+                    self.assertEqual((other["strict_clean"], other["code_360_dict_drift"]), (False, 1))
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:

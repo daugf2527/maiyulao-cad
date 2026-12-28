@@ -435,6 +435,8 @@ def _snapshot_dxf_tags(dxf_path: Path) -> dict[str, Any]:
     layers: list[tuple[str | None, str | None]] = []
     seqends: Counter[tuple[str | None, str | None]] = Counter()
     per_handle: dict[str, dict[str, Any]] = {}
+    owners: dict[str, str] = {}
+    round_trip: dict[str, str] = {}
     last = None
     with dxf_path.open(encoding="utf-8", errors="surrogateescape") as stream:
         for grp in group_tags(ascii_tags_loader(stream)):
@@ -448,6 +450,15 @@ def _snapshot_dxf_tags(dxf_path: Path) -> dict[str, Any]:
                 lw_370 = tuple(t.value for t in grp if t.code == 370)
                 dict_360 = tuple(str(t.value).upper() for t in grp if t.code == 360)
                 xdata_apps = tuple(str(t.value).upper() for t in grp if t.code == 1001)
+                # The owner is the last 330 before the first subclass; reactors come before it.
+                for t in grp:
+                    if t.code == 100:
+                        break
+                    if t.code == 330:
+                        owners[handle] = str(t.value).upper()
+                keys = sorted(str(t.value) for t in grp if t.code == 3)
+                if last == "DICTIONARY" and "ACAD_XREC_ROUNDTRIP" in keys:
+                    round_trip[handle] = "+".join(keys)
                 has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
                 per_handle[handle] = {
                     "type": last,
@@ -459,6 +470,18 @@ def _snapshot_dxf_tags(dxf_path: Path) -> dict[str, Any]:
                 }
     if last != "EOF" or not layers:
         raise ValueError(f"Incomplete ODA DXF export: {dxf_path}")
+    # The export writes round-trip data of tables, view styles and attributes into dictionaries that
+    # the DWG lacks. It numbers them with the next free handles, so they move with every object an
+    # edit adds: compare what such a dictionary holds, and leave out the records it owns.
+    for handle, row in list(per_handle.items()):
+        at, seen = handle, set()
+        while at in owners and at not in round_trip and at not in seen:
+            seen.add(at)
+            at = owners[at]
+        if at in round_trip:
+            del per_handle[handle]
+        else:
+            row["dict_360"] = tuple(round_trip.get(h, h) for h in row["dict_360"])
     return {"layers": layers, "seqends": seqends, "handles": per_handle}
 
 
