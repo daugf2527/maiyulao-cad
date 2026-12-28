@@ -160,10 +160,20 @@ declare namespace cad {
     loop_count?: number;
   }
   interface HatchLoopRange { index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number; start: number; count: number; }
+  interface HatchPerimeter { outer: number; holes: number; total: number; exact: boolean; }
   interface EntityInfo {
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     bbox: [number, number, number, number]; center?: Pt; start?: Pt; end?: Pt; radius?: number;
-    start_angle?: number; end_angle?: number; length: number; area: number; closed: boolean;
+    start_angle?: number; end_angle?: number;
+    /** Curve length. Not a perimeter for a HATCH: 0 for an unclipped fill, the outline of the visible part when a viewport cuts it. */
+    length: number;
+    area: number; closed: boolean;
+    /** HATCH only. Sum of the loops that bound the filled area for its hatch style, in the same units and XY plane as `area`.
+     * `outer` counts outer, disjoint and island loops. Each loop is added in full, so a shared edge counts twice.
+     * `exact` is false with spline edges, gaps, reversed edges, or loops that overlap or cross: `total` may differ from the visible outline.
+     * `null` with `perimeter_unavailable_reason` in a HATCH clipped by a viewport. */
+    perimeter?: HatchPerimeter | null;
+    perimeter_unavailable_reason?: "viewport_clipped";
     /** A HATCH lists its loops one after another. Draw each loop on its own: `vertices.slice(start, start + count)`. */
     vertices?: Pt[];
     /** HATCH only, present exactly when `vertices` is. `count` includes a repeated closing point.
@@ -591,7 +601,8 @@ declare namespace cad {
   function loadIR(json: object | string): ConstructionIR;
   /** Inspect a drawing file, `.dst` sheet set, or list `.dxf`/`.dwg` files in a directory (read-only). */
   function inspect(fileOrDir: string, opts?: Opts): Result;
-  /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances. */
+  /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances.
+   * HATCH rows carry the same `perimeter` as DrawingDoc.entities(), with or without include_points. */
   function query(path: string, opts?: Opts): Result;
   /** source accepts a lineage ID or source_ref to measure one entity. */
   /** rooms:true selects candidates on one layout. Optional layer(s), bbox (centroid), unit,

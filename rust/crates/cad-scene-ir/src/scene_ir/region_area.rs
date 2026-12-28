@@ -344,7 +344,7 @@ fn trace_ring(items: &[EntityType], ring: &[RegionEdge], world: &Mat4) -> Option
     }).then(|| Ring { area: ring_area(&segs), segs, sampled })
 }
 
-fn seg_ends(seg: &PolyCurveSeg) -> [[f64; 2]; 2] {
+pub(super) fn seg_ends(seg: &PolyCurveSeg) -> [[f64; 2]; 2] {
     match *seg {
         PolyCurveSeg::Line(a, b) => [a, b],
         PolyCurveSeg::Shallow(_, ends) => ends,
@@ -363,7 +363,7 @@ fn ring_area(segs: &[PolyCurveSeg]) -> f64 {
     (signed_walk_area(segs.iter().map(|seg| seg_ends(seg)[0])) + bulges).abs()
 }
 
-fn ring_length(segs: &[PolyCurveSeg]) -> f64 {
+pub(super) fn ring_length(segs: &[PolyCurveSeg]) -> f64 {
     segs.iter().map(|seg| match seg {
         PolyCurveSeg::Line(a, b) => (b[0] - a[0]).hypot(b[1] - a[1]),
         PolyCurveSeg::Arc(a) | PolyCurveSeg::Shallow(a, _) => {
