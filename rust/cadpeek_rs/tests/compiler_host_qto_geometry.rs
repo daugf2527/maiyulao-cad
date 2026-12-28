@@ -3,7 +3,8 @@
 //! - `HATCH` `boundary_loops` exposed cleanly on `doc.entities()` and directly unionable by
 //!   `cad.booleanPolygons("union", hatches, [])` with exact `area` and `perimeter`;
 //! - `doc.segmentRelations()` separating short caps, collinear overlaps, parallel pairs,
-//!   cross-layer overlaps, and `bbox` clipping;
+//!   cross-layer overlaps, and `bbox` clipping, with order-independent, gap-preserving
+//!   collinear deduplication (#873);
 //! - `doc.viewports({ layout: "all" })` and `doc.summary().layouts` exposing PaperSpace
 //!   `clip_model_bbox` and `frozen_layers_in_vp` cleanly without full loop stitching.
 
@@ -149,4 +150,66 @@ fn hatch_entities_union_perimeter_segment_relations_and_viewports_work_end_to_en
     let vp_bbox = vps[0]["clip_model_bbox"].as_array().unwrap();
     assert!((vp_bbox[0].as_f64().unwrap() - 0.0).abs() < 1e-6);
     assert!((vp_bbox[2].as_f64().unwrap() - 500.0).abs() < 1e-6);
+}
+
+/// #873 regression through the real `cad_eval` surface (`new cad.Drawing()` -> DXF -> open):
+/// default `segmentRelations({})` must not depend on draw order or endpoint direction, must
+/// not bridge sub-tolerance gaps, and must not chain near-parallel runs transitively.
+#[test]
+fn segment_relations_dedup_is_order_independent_and_never_bridges_gaps() {
+    let ws = hermetic_tempdir();
+    let got = eval(
+        ws.path(),
+        r#"
+        function run(path, lines) {
+          const d = new cad.Drawing();
+          for (const line of lines) d.line(...line);
+          d.save(path);
+          d.close();
+          const r = cad.open(path).segmentRelations({});
+          return [r.main_len, r.unique_len, r.unique_count, r.collinear_tol];
+        }
+        const a = [0, 0, 1000, 0], b = [0, 0, 10, 0.0005];
+        const rev = (l) => [l[2], l[3], l[0], l[1]];
+        const chain = [0, 0.0009, 0.0018, 0.0027, 0.0036].map((y) => [0, y, 1000, y]);
+        return {
+          ab: run("ab.dxf", [a, b]),
+          ba: run("ba.dxf", [b, a]),
+          ba_rev: run("ba_rev.dxf", [rev(b), rev(a)]),
+          gap: run("gap.dxf", [[0, 0, 500, 0], [500.0009, 0, 1000, 0]]),
+          chain: run("chain.dxf", chain),
+          chain_shuffled: run(
+            "chain_shuffled.dxf",
+            [chain[3], rev(chain[0]), chain[4], chain[1], rev(chain[2])],
+          ),
+          dup: run("dup.dxf", [[0, 0, 600, 0], [600, 0, 0, 0], [400, 0, 1000, 0]]),
+        };
+        "#,
+    );
+    let f = |key: &str, i: usize| got[key][i].as_f64().unwrap_or_else(|| panic!("{key}: {got}"));
+
+    // Input permutation and endpoint reversal give identical results; the short near-collinear
+    // piece is absorbed into the long one (unique 1000, never 1010.0000000125).
+    assert_eq!(got["ab"], got["ba"], "{got}");
+    assert_eq!(got["ab"], got["ba_rev"], "{got}");
+    assert!((f("ab", 1) - 1000.0).abs() < 1e-9, "{got}");
+    assert_eq!(f("ab", 2), 1.0, "{got}");
+
+    // A 0.0009 gap (< tol ~0.001) is not filled: unique == main == 999.9991.
+    assert!((f("gap", 0) - 999.9991).abs() < 1e-9, "{got}");
+    assert_eq!(f("gap", 1), f("gap", 0), "{got}");
+    assert_eq!(f("gap", 2), 2.0, "{got}");
+
+    // Chained runs spanning 0.0036 (> tol) keep three representatives, not one, in any order.
+    assert!(f("chain", 3) >= 0.0009 && f("chain", 3) < 0.0018, "{got}");
+    assert!((f("chain", 0) - 5000.0).abs() < 1e-9, "{got}");
+    assert!((f("chain", 1) - 3000.0).abs() < 1e-9, "{got}");
+    assert_eq!(got["chain"], got["chain_shuffled"], "{got}");
+
+    // Real duplicates (including a reversed copy) are still removed exactly once.
+    assert!((f("dup", 0) - 1800.0).abs() < 1e-9, "{got}");
+    assert!((f("dup", 1) - 1000.0).abs() < 1e-9, "{got}");
+    for key in ["ab", "gap", "chain", "dup"] {
+        assert!(f(key, 1) <= f(key, 0), "unique_len must not exceed main_len: {key} {got}");
+    }
 }
