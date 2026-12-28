@@ -120,6 +120,24 @@ pub fn dimension_text_middle_wcs(d: &Dimension) -> Option<(f64, f64)> {
     (wx.is_finite() && wy.is_finite()).then_some((wx, wy))
 }
 
+/// Resolve the effective [`DimStyle`] for a `DIMENSION`: its named style (or the built-in
+/// standard style, carrying the header `$DIMLFAC` fallback) with any `ACAD`/`DSTYLE`
+/// extended-data overrides (`DIMLFAC` 144, `DIMLUNIT` 277, `DIMSCALE` 40, `DIMDEC` 271,
+/// `DIMPOST` code 3, ...) applied via `acadrust::tables::DimStyle::with_overrides()`.
+pub fn resolve_dim_style(doc: &CadDocument, d: &Dimension) -> DimStyle {
+    let base = d.base();
+    let base_style = doc.dim_styles.get(&base.style_name).cloned().unwrap_or_else(|| {
+        let mut s = DimStyle::standard();
+        if doc.header.dim_linear_scale.is_finite() && doc.header.dim_linear_scale > 0.0 {
+            s.dimlfac = doc.header.dim_linear_scale;
+        }
+        s
+    });
+    base_style
+        .with_overrides(&base.common.extended_data)
+        .unwrap_or(base_style)
+}
+
 /// Resolve effective `(DIMLFAC, DIMPOST, DIMLUNIT, dimpost_from_header)` for a `DIMENSION`
 /// by applying its `DimStyle` and any `ACAD`/`DSTYLE` extended-data overrides.
 pub fn resolve_dim_style_overrides_with_source(
@@ -128,20 +146,7 @@ pub fn resolve_dim_style_overrides_with_source(
 ) -> (Option<f64>, String, i16, bool) {
     let base = d.base();
     let style = doc.dim_styles.get(&base.style_name);
-
-    // Delegate all `ACAD`/`DSTYLE` overrides (including `DIMLFAC` 144, `DIMLUNIT` 277,
-    // `DIMSCALE` 40, `DIMDEC` 271, and string `DIMPOST` code 3) to official
-    // `acadrust::tables::DimStyle::with_overrides()`.
-    let base_style = style.cloned().unwrap_or_else(|| {
-        let mut s = DimStyle::standard();
-        if doc.header.dim_linear_scale.is_finite() && doc.header.dim_linear_scale > 0.0 {
-            s.dimlfac = doc.header.dim_linear_scale;
-        }
-        s
-    });
-    let eff_style = base_style
-        .with_overrides(&base.common.extended_data)
-        .unwrap_or(base_style);
+    let eff_style = resolve_dim_style(doc, d);
 
     let normalize_dimpost = |raw: &str| -> String {
         let t = raw.trim();

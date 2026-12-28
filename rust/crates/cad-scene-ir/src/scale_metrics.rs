@@ -135,28 +135,202 @@ pub fn resolve_dimension_text(
     effective_dim(doc, d, insert_scale).shown_text
 }
 
-/// Plain text of the `Text`/`MText` the renderer draws for a block-less dimension.
-///
-/// `explode_blockless_dimension` hands the dimension to `acadrust` with its resolved `DimStyle`,
-/// so the text already reflects `DIMLUNIT`/`DIMFRAC`/`DIMZIN`/`DIMDEC`/`DIMPOST`/`DIMLFAC`
-/// formatting instead of the generic decimal fallback in `resolve_dimension_override_text` (#776).
-fn exploded_blockless_dimension_text(
-    doc: &CadDocument,
-    d: &acadrust::entities::Dimension,
+#[derive(Clone, Copy, Default)]
+struct DimZeros {
+    feet: bool,
+    inches: bool,
+    leading: bool,
+    trailing: bool,
+}
+
+fn dim_zeros(dimzin: i16) -> DimZeros {
+    // DIMZIN low bits follow DXF group 78: 0 suppress neither, 1 suppress both,
+    // 2 suppress inches, 3 suppress feet; bits 4 and 8 suppress leading/trailing zeros.
+    let (feet, inches) = match dimzin & 3 {
+        0 => (true, true),
+        1 => (false, false),
+        2 => (false, true),
+        _ => (true, false),
+    };
+    DimZeros {
+        feet,
+        inches,
+        leading: dimzin & 4 != 0,
+        trailing: dimzin & 8 != 0,
+    }
+}
+
+fn dim_signed(negative: bool, text: String) -> String {
+    let rounds_to_zero = text.contains('0') && !text.contains(|c: char| matches!(c, '1'..='9'));
+    if negative && !rounds_to_zero {
+        format!("-{text}")
+    } else {
+        text
+    }
+}
+
+fn dim_decimal_text(x: f64, prec: usize, z: DimZeros, ds: char) -> String {
+    let m = 10f64.powi(prec as i32);
+    let mut s = format!("{:.*}", prec, (x * m).round() / m);
+    if z.trailing && s.contains('.') {
+        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
+    if z.leading && s.starts_with("0.") {
+        s.remove(0);
+    }
+    let (int, frac) = s.split_at(s.find('.').unwrap_or(s.len()));
+    format!("{int}{}", frac.replacen('.', &ds.to_string(), 1))
+}
+
+fn dim_fraction(x: f64, prec: usize) -> Option<(i64, i64, i64)> {
+    let den = 1i64 << prec.min(8);
+    let scaled = (x * den as f64).round();
+    if !scaled.is_finite() || scaled < 0.0 || scaled > i64::MAX as f64 {
+        return None;
+    }
+    let n = scaled as i64;
+    let (whole, mut num, mut den) = (n / den, n % den, den);
+    while num != 0 && num % 2 == 0 {
+        num /= 2;
+        den /= 2;
+    }
+    Some((whole, num, den))
+}
+
+/// Format a non-angular length for the non-decimal `DIMLUNIT` families, mirroring the renderer's
+/// `format_dimension_value` math (scientific=1, engineering=3, architectural=4, fractional=5).
+/// Stacked fractions keep MTEXT `\S..;` syntax; the caller strips formatting to plain text.
+fn format_dim_linear_units(
+    v: f64,
+    mode: i16,
+    prec: usize,
+    z: DimZeros,
+    ds: char,
+    frac_format: i16,
+) -> String {
+    let a = v.abs();
+    let fmt_frac = |num: i64, den: i64| match frac_format {
+        0 => format!("\\S{num}/{den};"),
+        1 => format!("\\S{num}#{den};"),
+        _ => format!("{num}/{den}"),
+    };
+    let text = match mode {
+        1 => {
+            let mut e = if a > 0.0 { a.log10().floor() as i32 } else { 0 };
+            let scaled = |e: i32| {
+                let k = prec as i32 - e;
+                if k >= 0 {
+                    (a * 10f64.powi(k)).round()
+                } else {
+                    (a / 10f64.powi(-k)).round()
+                }
+            };
+            let mut n = scaled(e);
+            if n >= 10f64.powi(prec as i32 + 1) {
+                e += 1;
+                n = scaled(e);
+            }
+            let digits = format!("{:0width$.0}", n, width = prec + 1);
+            let m = if prec == 0 {
+                digits
+            } else {
+                let mut chars = digits.chars();
+                match chars.next() {
+                    Some(first) => format!("{first}{ds}{}", chars.as_str()),
+                    None => digits,
+                }
+            };
+            format!("{m}E{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
+        }
+        3 => {
+            let m = 10f64.powi(prec as i32);
+            let total = (a * m).round() / m;
+            let feet = (total / 12.0).trunc();
+            let inches = total - feet * 12.0;
+            if z.feet && feet == 0.0 {
+                format!("{}\"", dim_decimal_text(inches, prec, z, ds))
+            } else if z.inches && inches == 0.0 {
+                format!("{feet}'")
+            } else {
+                format!("{feet}'-{}\"", dim_decimal_text(inches, prec, z, ds))
+            }
+        }
+        4 => match dim_fraction(a, prec) {
+            Some((inches, num, den)) => {
+                let (feet, inch) = (inches / 12, inches % 12);
+                let frac = if num != 0 {
+                    fmt_frac(num, den)
+                } else {
+                    String::new()
+                };
+                let inch_text = |drop_zero: bool| match (inch, frac.is_empty()) {
+                    (0, false) if drop_zero => frac.clone(),
+                    (i, false) => format!("{i} {frac}"),
+                    (i, true) => i.to_string(),
+                };
+                if z.feet && feet == 0 {
+                    format!("{}\"", inch_text(true))
+                } else if z.inches && inch == 0 && num == 0 {
+                    format!("{feet}'")
+                } else {
+                    format!("{feet}'-{}\"", inch_text(false))
+                }
+            }
+            None => dim_decimal_text(a, prec, z, ds),
+        },
+        5 => match dim_fraction(a, prec) {
+            Some((whole, num, den)) => match (whole, num) {
+                (w, 0) => format!("{w}"),
+                (0, n) => fmt_frac(n, den),
+                (w, n) => format!("{w} {}", fmt_frac(n, den)),
+            },
+            None => dim_decimal_text(a, prec, z, ds),
+        },
+        _ => dim_decimal_text(a, prec, z, ds),
+    };
+    dim_signed(v < 0.0, text)
+}
+
+/// Format a block-less non-angular dimension from its already-scaled numeric value and resolved
+/// `DimStyle` (DIMLUNIT/DIMDEC/DIMFRAC/DIMZIN/DIMDSEP/DIMRND/DIMPOST), without constructing or
+/// exploding a temporary `CadDocument`. Default decimal mode (`DIMLUNIT=2`) is handled by the
+/// caller's legacy path and never reaches this helper (#776).
+fn format_non_decimal_dimension_text(
+    shown_numeric: f64,
+    style: &acadrust::tables::DimStyle,
+    dimpost_eff: &str,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<String> {
-    let ent = EntityType::Dimension(Box::new(d.clone()));
-    crate::explode::explode_blockless_dimension(doc, &ent)
-        .into_iter()
-        .find_map(|part| {
-            let text = match part {
-                EntityType::MText(m) => decode_ctx.strip_mtext(&m.value, ""),
-                EntityType::Text(t) => decode_ctx.decode_text(&t.value, ""),
-                _ => return None,
-            };
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
+    if !shown_numeric.is_finite() {
+        return None;
+    }
+    let mut value = shown_numeric;
+    if style.dimrnd.is_finite() && style.dimrnd > 0.0 {
+        value = (value / style.dimrnd).round() * style.dimrnd;
+    }
+    let prec = style.dimdec.clamp(0, 12) as usize;
+    let ds = if style.dimdsep == 44 { ',' } else { '.' };
+    let mut text = format_dim_linear_units(
+        value,
+        style.dimlunit,
+        prec,
+        dim_zeros(style.dimzin),
+        ds,
+        style.dimfrac,
+    );
+    // Same DIMPOST rule as `resolve_dimension_override_text`. Radius/diameter glyph prefixes are
+    // deliberately not added here, so non-decimal styles keep the same prefix behavior as the
+    // default decimal path (#776 review).
+    if !dimpost_eff.is_empty() {
+        text = if dimpost_eff.contains("<>") {
+            dimpost_eff.replace("<>", &text)
+        } else {
+            format!("{text}{dimpost_eff}")
+        };
+    }
+    let plain = decode_ctx.strip_mtext(&text, "");
+    let trimmed = plain.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn effective_dim(
@@ -227,16 +401,18 @@ pub fn effective_dim(
     let formatted_from_formula =
         resolve_dimension_override_text(&override_clean, shown_numeric, &dimpost_eff);
 
-    // The renderer draws a block-less dimension by exploding it with its resolved `DimStyle`
-    // (DIMLUNIT/DIMFRAC/DIMZIN/DIMDEC/DIMPOST); reuse that text when the style selects a
-    // non-decimal unit family (scientific/engineering/architectural/fractional), where the
-    // generic decimal formatter disagrees with the shown value (#776). The default decimal
-    // mode (2) keeps its long-standing trimmed-decimal behavior.
-    let exploded_shown = if blk_shown.is_empty()
+    // Non-angular block-less dimensions whose style selects a non-decimal `DIMLUNIT` family
+    // (scientific/engineering/architectural/fractional) format from the resolved style so the
+    // shown value matches the renderer (#776). Angular dimensions use `DIMADEC`/`DIMAZIN`
+    // instead of `DIMLUNIT`, and the default decimal mode (2) keeps its long-standing
+    // trimmed-decimal behavior.
+    let formatted_non_decimal = if !angular
+        && blk_shown.is_empty()
         && !is_explicit_override
         && matches!(dimlunit_eff, 1 | 3 | 4 | 5)
     {
-        exploded_blockless_dimension_text(doc, d, &decode_ctx)
+        let style = cad_kernel::entity_geom::dimension::resolve_dim_style(doc, d);
+        format_non_decimal_dimension_text(shown_numeric, &style, &dimpost_eff, &decode_ctx)
     } else {
         None
     };
@@ -247,8 +423,8 @@ pub fn effective_dim(
         blk_shown.clone()
     } else if blk_shown.contains("<>") {
         resolve_dimension_override_text(&blk_shown, shown_numeric, &dimpost_eff)
-    } else if let Some(exploded) = exploded_shown {
-        exploded
+    } else if let Some(formatted) = formatted_non_decimal {
+        formatted
     } else {
         formatted_from_formula
     };
