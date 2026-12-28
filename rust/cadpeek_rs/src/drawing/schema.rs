@@ -115,6 +115,10 @@ pub(super) enum Shape {
         bulges: Option<Vec<f64>>,
         #[serde(default)]
         closed: bool,
+        /// Constant width of every segment (LWPOLYLINE group 43).
+        width: Option<f64>,
+        /// `[start, end]` width of the segment that leaves each vertex (groups 40/41).
+        widths: Option<Vec<[f64; 2]>>,
     },
     Circle {
         center: Point,

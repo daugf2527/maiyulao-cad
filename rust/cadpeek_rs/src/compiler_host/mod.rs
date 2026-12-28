@@ -2030,6 +2030,141 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn polyline_widths_are_written_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_polyline_widths_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.polyline([[0, 0], [40, 0], [40, 30]], { width: 2.5 });
+d.polyline([[0, 50], [40, 50], [60, 80]], { widths: [[0, 4], [4, 0], [0, 0]] });
+d.polyline([[80, 0], [120, 0], [120, 40], [80, 40]], { closed: true, bulges: [0, 0.5, 0, 0], widths: [[1, 1], [1, 3], [3, 3], [3, 1]] });
+d.polyline([[0, 100], [40, 100]]);
+d.save("widths.dxf");
+const doc = cad.open("widths.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let path = dir.join("widths.dxf");
+        let doc = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
+        let polys: Vec<&acadrust::entities::LwPolyline> = doc
+            .entities()
+            .filter_map(|e| match e {
+                acadrust::EntityType::LwPolyline(lp) => Some(lp),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(polys.len(), 4);
+        assert_eq!(polys[0].constant_width, 2.5);
+        let pairs = |lp: &acadrust::entities::LwPolyline| lp.vertices.iter().map(|v| [v.start_width, v.end_width]).collect::<Vec<_>>();
+        assert_eq!(pairs(polys[1]), [[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]);
+        assert_eq!(pairs(polys[2]), [[1.0, 1.0], [1.0, 3.0], [3.0, 3.0], [3.0, 1.0]]);
+        assert_eq!(polys[3].constant_width, 0.0);
+        assert!(pairs(polys[3]).iter().all(|p| *p == [0.0, 0.0]));
+
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let line = |n: usize| code.lines().filter(|l| l.starts_with("d.polyline(")).nth(n).unwrap_or_else(|| panic!("no polyline #{n}: {code}"));
+        assert!(line(0).contains("width: 2.5 }"), "{code}");
+        assert!(line(1).contains("widths: [[0, 4], [4, 0], [0, 0]]"), "{code}");
+        assert!(line(2).contains("bulges: [0, 0.5, 0, 0]") && line(2).contains("widths: [[1, 1], [1, 3], [3, 3], [3, 1]]"), "{code}");
+        assert!(!line(3).contains("width"), "a thin polyline stays unwritten: {code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+
+        // The replayed drawing renders the same picture as the original, and
+        // the widths are what makes it differ from a thin copy.
+        let thin = "const d = new cad.Drawing({ units: \"mm\" });\nd.polyline([[0, 0], [40, 0], [40, 30]]);\nd.polyline([[0, 50], [40, 50], [60, 80]]);\nd.polyline([[80, 0], [120, 0], [120, 40], [80, 40]], { closed: true, bulges: [0, 0.5, 0, 0] });\nd.polyline([[0, 100], [40, 100]]);\nd.save(\"thin.dxf\");\nreturn true;\n";
+        eval_cad_script(thin, &opts).unwrap_or_else(|e| panic!("thin failed: {e}"));
+        let png = |name: &str| {
+            let src = dir.join(format!("{name}.dxf"));
+            let out = dir.join(format!("{name}.png"));
+            crate::render::render_file_impl(
+                src.to_str().expect("utf-8 path"),
+                out.to_str().expect("utf-8 path"),
+                "Model",
+                false,
+                "light",
+                Some((-10.0, -10.0, 130.0, 110.0)),
+                400,
+                200,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("render {name}: {e}"));
+            std::fs::read(&out).expect("read png")
+        };
+        let (original, replayed, thin) = (png("widths"), png("replay"), png("thin"));
+        assert!(original == replayed, "the replay must render like the original");
+        assert!(original != thin, "the widths must show in the render");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polyline_rejects_bad_widths() {
+        let opts = CompilerEvalOpts::default();
+        for (bad, why) in [
+            ("{ width: 1, widths: [[1, 1], [1, 1]] }", "not both"),
+            ("{ width: -1 }", ">= 0"),
+            ("{ widths: [[1, 1]] }", "one [start, end] pair per point"),
+            ("{ widths: [[1, 1], [1, -2]] }", "widths[1]"),
+        ] {
+            let script = format!("const d = new cad.Drawing({{ units: \"mm\" }});\nd.polyline([[0, 0], [10, 0]], {bad});\nreturn true;\n");
+            let err = eval_cad_script(&script, &opts).expect_err(bad).to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_polyline_widths_json_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        for (extra, why) in [
+            (json!({"width": 1, "widths": [[1, 1], [1, 1]]}), "not both"),
+            (json!({"width": -1}), "width must be finite and non-negative"),
+            (json!({"widths": [[1, 1]]}), "one [start, end] pair per vertex"),
+            (json!({"widths": [[1, 1], [1, -2]]}), "widths must be finite and non-negative"),
+        ] {
+            let mut ent = json!({"type": "polyline", "points": [[0, 0], [10, 0]]});
+            for (k, v) in extra.as_object().expect("object") {
+                ent[k] = v.clone();
+            }
+            let spec = json!({"units": "mm", "entities": [ent]});
+            let out = dir.join("bad.dxf");
+            let err = crate::drawing::create(&spec, out.to_str().expect("utf-8 path")).expect_err(why);
+            assert!(err.contains(why), "{extra}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_counts_polyline_widths_it_cannot_write() {
+        use acadrust::entities::{LwPolyline, LwVertex};
+        use acadrust::types::Vector2;
+        let wide = |pts: &[[f64; 2]], w: f64| {
+            let mut lp = LwPolyline::new();
+            for &[x, y] in pts {
+                let mut v = LwVertex::new(Vector2::new(x, y));
+                v.start_width = w;
+                v.end_width = w;
+                lp.vertices.push(v);
+            }
+            lp
+        };
+        // A repeated vertex is merged by `polyline`, which would shift the widths.
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], 2.0)), Err(()));
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [10.0, 0.0]], f64::INFINITY)), Err(()));
+        // Drawn by absolute value, like the renderer.
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [10.0, 0.0]], -2.0)).as_deref(), Ok(", widths: [[2, 2], [2, 2]]"));
+        let mut constant = wide(&[[0.0, 0.0], [10.0, 0.0]], 5.0);
+        constant.constant_width = 1.5;
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(&constant).as_deref(), Ok(", width: 1.5"), "constant width wins, as in the render");
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [10.0, 0.0]], 0.0)).as_deref(), Ok(""));
+    }
+
+    #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();
         let mut lt = acadrust::tables::LineType::new("TOO_LONG");

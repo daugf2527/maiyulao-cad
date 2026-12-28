@@ -139,6 +139,28 @@ function __isSnapExpr(pt) {
   return !!(pt && typeof pt === "object" && !Array.isArray(pt) && typeof pt.snap === "string");
 }
 
+function __polylineWidths(ent, o, count) {
+  const bad = function (msg, actual) {
+    throw new CoachError("COACH_INVALID_POLYLINE", msg, { actual: actual });
+  };
+  if (o.width !== undefined && o.widths !== undefined) bad("polyline takes width or widths, not both");
+  if (o.width !== undefined) {
+    if (!__isFiniteNum(o.width) || o.width < 0) bad("polyline width must be a finite number >= 0", o.width);
+    ent.width = o.width;
+  }
+  if (o.widths !== undefined) {
+    if (!Array.isArray(o.widths) || o.widths.length !== count) {
+      bad("polyline widths needs one [start, end] pair per point", Array.isArray(o.widths) ? o.widths.length : o.widths);
+    }
+    ent.widths = o.widths.map(function (w, i) {
+      if (!Array.isArray(w) || w.length !== 2 || !w.every(function (x) { return __isFiniteNum(x) && x >= 0; })) {
+        bad("polyline widths[" + i + "] must be [start, end] with numbers >= 0", w);
+      }
+      return [w[0], w[1]];
+    });
+  }
+}
+
 function __checkPt(pt, label) {
   if (__isSnapExpr(pt)) {
     return pt;
@@ -779,7 +801,7 @@ class Drawing {
 
   polyline(points, opts) {
     const o = opts || {};
-    __checkKeys("polyline", opts, ["closed", "bulges"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("polyline", opts, ["closed", "bulges", "width", "widths"].concat(__COMMON_OPT_KEYS));
     if (!Array.isArray(points) || points.length < 2) {
       throw new CoachError("COACH_INVALID_POLYLINE", "polyline requires at least 2 points", {
         actual: points ? points.length : 0,
@@ -791,6 +813,7 @@ class Drawing {
     });
     const ent = { type: "polyline", points: clean, closed: !!o.closed };
     if (Array.isArray(o.bulges)) ent.bulges = o.bulges;
+    __polylineWidths(ent, o, clean.length);
     this._pushEntity(this._applyCommon(ent, o));
     return this;
   }

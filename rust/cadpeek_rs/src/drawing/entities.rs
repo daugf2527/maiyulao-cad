@@ -181,10 +181,43 @@ pub(super) fn block_record(
     Ok(handle)
 }
 
+/// Segment widths of a `polyline`: one constant `width` or a `[start, end]`
+/// pair per vertex, never both.
+#[derive(Default)]
+struct Widths {
+    width: Option<f64>,
+    widths: Option<Vec<[f64; 2]>>,
+}
+
+impl Widths {
+    fn apply(self, poly: &mut LwPolyline) -> Result<(), crate::CadError> {
+        use crate::CadError;
+        match (self.width, self.widths) {
+            (Some(_), Some(_)) => Err(CadError::invalid_args("polyline takes width or widths, not both")),
+            (Some(w), None) => {
+                poly.constant_width = non_negative(w, "width").map_err(CadError::invalid_args)?;
+                Ok(())
+            }
+            (None, Some(ws)) => {
+                if ws.len() != poly.vertices.len() {
+                    return Err(CadError::invalid_args("widths must have one [start, end] pair per vertex"));
+                }
+                for (v, [s, e]) in poly.vertices.iter_mut().zip(ws) {
+                    v.start_width = non_negative(s, "widths").map_err(CadError::invalid_args)?;
+                    v.end_width = non_negative(e, "widths").map_err(CadError::invalid_args)?;
+                }
+                Ok(())
+            }
+            (None, None) => Ok(()),
+        }
+    }
+}
+
 fn polyline(
     points: Vec<Point>,
     closed: bool,
     bulges: Option<Vec<f64>>,
+    widths: Widths,
 ) -> Result<EntityType, String> {
     if let Some(bs) = &bulges {
         if bs.len() != points.len() || (!closed && bs.last() != Some(&0.)) {
@@ -214,6 +247,7 @@ fn polyline(
             v.bulge = b;
         }
     }
+    widths.apply(&mut poly).map_err(|e| e.message().to_owned())?;
     if closed {
         poly.close();
     }
@@ -288,12 +322,14 @@ pub(super) fn add_item(
         Rect {
             from: [x, y],
             to: [u, v],
-        } => polyline(vec![[x, y], [u, y], [u, v], [x, v]], true, None)?,
+        } => polyline(vec![[x, y], [u, y], [u, v], [x, v]], true, None, Widths::default())?,
         Polyline {
             points,
             closed,
             bulges,
-        } => polyline(points, closed, bulges)?,
+            width,
+            widths,
+        } => polyline(points, closed, bulges, Widths { width, widths })?,
         Circle { center, radius } => {
             EntityType::Circle(acadrust::entities::Circle::from_center_radius(
                 point(center),

@@ -231,7 +231,8 @@ declare namespace cad {
     rect(x: number, y: number, w: number, h: number, opts?: CommonOpts): this;
     centeredRect(cx: number, cy: number, w: number, h: number, opts?: CommonOpts): this;
     offsetRect(x: number, y: number, w: number, h: number, delta: number, opts?: CommonOpts): this;
-    polyline(points: PtLike[], opts?: CommonOpts & { closed?: boolean; bulges?: number[] }): this;
+    /** `width`: constant segment width; `widths`: `[start, end]` width of the segment leaving each point (one pair per point). Use one or the other. */
+    polyline(points: PtLike[], opts?: CommonOpts & { closed?: boolean; bulges?: number[]; width?: number; widths?: [number, number][] }): this;
     offsetPolyline(points: Pt[], delta: number, opts?: OffsetPolygonOpts): this;
     /** Native i_overlay 9.4 polygon offset (or cavalier_contours when closed=false); draws contours unless opts.draw === false. */
     offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
@@ -301,7 +302,7 @@ declare namespace cad {
     hatch(boundary: Pt[] | Path | object, opts?: Opts): this;
     stroke(path: Path, opts?: Opts): this;
     rect(x: number, y: number, w: number, h: number, opts?: Opts): this;
-    polyline(points: PtLike[], opts?: { closed?: boolean; bulges?: number[]; layer?: string; color?: number }): this;
+    polyline(points: PtLike[], opts?: { closed?: boolean; bulges?: number[]; width?: number; widths?: [number, number][]; layer?: string; color?: number }): this;
     point(x: number | PtLike, y?: number | Opts, opts?: Opts): this;
     wipeout(points: PtLike[], opts?: { show_frame?: boolean; layer?: string; color?: number }): this;
     text(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;

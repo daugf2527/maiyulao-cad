@@ -247,6 +247,39 @@ fn hatch_gradient(h: &acadrust::entities::Hatch, pattern: &str) -> Option<Value>
 /// What an extended entity carries besides its geometry: target receiver (`"d"`
 /// or `"b"`), explicit ACI color, and `stroke`, the `lineweight` / `linetype`
 /// options it sets itself (empty when both are ByLayer), as a JS option suffix.
+/// `width` / `widths` option of a wide LWPOLYLINE, read the way the renderer
+/// reads it: a non-zero `constant_width` wins over the vertex widths, and
+/// widths are drawn by absolute value. Empty for a thin polyline. `Err` when
+/// the widths cannot be written as stored (a non-finite width, or repeated
+/// vertices that `polyline` would merge), so the caller counts the loss.
+pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Result<String, ()> {
+    const THIN: f64 = 1e-6;
+    let cw = lp.constant_width;
+    if cw.is_nan() {
+        return Ok(String::new());
+    }
+    if cw.is_finite() && cw.abs() > THIN {
+        let w = quantize_for_fmt(cw.abs()).ok_or(())?;
+        return Ok(format!(", width: {}", fmt_num(w)));
+    }
+    if lp.vertices.iter().all(|v| v.start_width.abs() <= THIN && v.end_width.abs() <= THIN) {
+        return Ok(String::new());
+    }
+    let pts: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.location.x, v.location.y]).collect();
+    let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
+    let kept = super::decompiler::normalize_polyline(&pts, &bulges, lp.is_closed).ok_or(())?;
+    if kept.0.len() != lp.vertices.len() {
+        return Err(());
+    }
+    let mut pairs = Vec::with_capacity(lp.vertices.len());
+    for v in &lp.vertices {
+        let s = quantize_for_fmt(v.start_width.abs()).ok_or(())?;
+        let e = quantize_for_fmt(v.end_width.abs()).ok_or(())?;
+        pairs.push(format!("[{}, {}]", fmt_num(s), fmt_num(e)));
+    }
+    Ok(format!(", widths: [{}]", pairs.join(", ")))
+}
+
 pub(super) struct ExtStyle<'a> {
     pub target: &'a str,
     pub color: Option<u8>,
