@@ -11,6 +11,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - **算量：`segmentRelations` 跨层匹配与双线配对改为在实际重叠区间内逐点求距 (`#875`)**：`against_matched_len` / `paired_face_len` 不再用伙伴线段两端的整体距离均值判定，而是在投影重叠区间内对有符号垂距（随沿线参数线性变化）与 `[min_gap, max_gap]` 双侧距离带求交并按交集长度累计；远超重叠区外延长的参考线不再被误判为 0，仅端点触及阈值的斜线也不再被整段计入，并正确处理部分匹配、反向绘制、穿过零距离与非零最小间距。
 - **`measure --xlsx` 与 `cad.exportXlsx` 合计行缓存值不再为 0 (`#876`)**: 自动合计行（`SUM` / `AVERAGE` / `COUNTA` / `MIN` / `MAX`）保留动态公式，同时按已写入明细以 Excel 引用语义（跳过文本/布尔/空白、按行序传播首个错误、`AVERAGE` 无数值为 `#DIV/0!`）计算并写入缓存结果；Summary 跨表合计改为按同一明细求值，保证 Summary、Layers/Blocks 合计与重算结果一致；无法预知结果的公式缓存为空串而非伪造的 `0`（openpyxl `data_only`、calamine 等不重算读取器不再误读为真实零，LibreOffice 会重算此类单元格）。
 - **`eval` 日志去重改为按原始记录判等 (`#887`)**: `console.*` 日志先按相邻原始行（含 `[warn]` / `[error]` 级别前缀）完全相等折叠计数，再压缩为预览；超过 240 字符的长行仅中段不同、或换行归一化后相同的不同记录不再被误折叠成 `[xN]`，只有真实重复才累加计数，末级截断也保留 `[xN]` 标记，条数与 2048 字节上限不变。
+- **CLI PDF 转 DWG/DXF 严格选页且拒绝无法兑现的选项 (`#898`)**: `render <in>.pdf -o <out>.dwg|.dxf` 改由共享的 `RenderRequest::validate_and_route()` 解析为 `RenderRoute::PdfImport`，不再在公共 `--bbox`/`--norm` 解析与 `cli.exit` 之前提前返回；`--layout` 只接受 `auto`（第 1 页）、`Page N` 或 `N`（`N >= 1`），`Page 0`、`Page X`、`all`、`Model` 等不再静默回退第 1 页，而是在写入前以 `INVALID_ARGS`（退出码 2）拒绝；该路径整页转换、不裁剪，`--bbox`/`--norm`（含非法值）以及 `--layer`/`--grid`/`--format`/`--save-context` 等光栅专属选项一律报错且不落盘；`flow.trajectory` 新增 `pdf_import.select`（请求与解析出的页码）、`pdf_import.region`（整页策略）与 `pdf_import.write`（实际写出页/总页数与格式）三个阶段。
 
 ## [13.4.0] - 2026-12-28
 
