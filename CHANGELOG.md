@@ -4,6 +4,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 修复
+
+- **HATCH 只共边的相邻环不再被误判为孔 (`#911`)**: 环嵌套判定的探测点改用 JTS/GEOS `InteriorPointArea` 扫描线构造，严格落在环的开内部且与起始顶点无关；此前凹环（U 形、L 形等）退回首顶点作探测点，可能正落在相邻环的共边上，导致 `query` 的 `boundary_loops`、`doc.entities()` 的 `loops` 角色与 `parent_index`、`perimeter` 的外环/孔划分及 `exact` 随存储起点变化。共用 `loop_nesting()` 的瓦片 GeoJSON 分面与 PDF 回写外环标志同步修正。
+
 ## [13.4.0] - 2026-12-28
 
 本版汇总 `v13.3.0` 之后的全部 47 项合入更新（含内嵌纯 Rust Web UI 演进、原生 Excel 算量与 QTO 桥接、RTree/HLOD 渲染加速、编译器/反编译器属性保真与多画图保存重构）：

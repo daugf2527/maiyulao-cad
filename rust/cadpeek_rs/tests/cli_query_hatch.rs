@@ -450,3 +450,68 @@ fn query_reports_the_perimeter_of_a_hatch_with_a_hole() {
         assert_eq!((&row["area"], &row["length"]), (&json!(84.0), &json!(0.0)), "{row}");
     }
 }
+
+/// Two HATCH loops that only share edges are disjoint, whichever vertex the second loop
+/// is stored from (#911): the notched rectangle and the U that fills the notch.
+#[test]
+fn query_hatch_loops_sharing_edges_are_disjoint_for_every_start_vertex() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    let notched = [[0., 0.], [3., 0.], [3., 6.], [7., 6.], [7., 0.], [10., 0.], [10., 10.], [0., 10.]];
+    let u = [[3., 6.], [3., 0.], [4., 0.], [4., 5.], [6., 5.], [6., 0.], [7., 0.], [7., 6.]];
+    let path_of = |pts: &[[f64; 2]]| {
+        let mut boundary = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+        let corners = pts.iter().map(|&[x, y]| Vector2::new(x, y)).collect();
+        boundary.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(corners, true)));
+        boundary
+    };
+    for k in 0..u.len() {
+        let path = dir.path().join(format!("u{k}.dxf"));
+        let mut hatch = Hatch::solid();
+        hatch.add_path(path_of(&notched));
+        hatch.add_path(path_of(&[&u[k..], &u[..k]].concat()));
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).expect("add hatch");
+        DxfWriter::new(&doc).write_to_file(&path).expect("write dxf");
+        let path = path.to_str().expect("utf8 path");
+        let q = run_cli(&[
+            "query", path, "--layout", "Model", "--type", "HATCH", "--include-points", "--json",
+        ]);
+        let row = &q["entities"][0];
+        let loops = row["hatch"]["boundary_loops"].as_array().expect("boundary_loops");
+        let roles: Vec<_> = loops.iter().map(|l| (&l["index"], &l["role"], l.get("parent_index"))).collect();
+        assert_eq!(
+            roles,
+            [(&json!(0), &json!("outer"), None), (&json!(1), &json!("disjoint"), None)],
+            "start vertex {k}: {row}"
+        );
+        let want = json!({ "outer": 82.0, "holes": 0.0, "total": 82.0, "exact": true });
+        assert_eq!(row["perimeter"], want, "start vertex {k}: {row}");
+        assert_eq!(row["area"], json!(90.0), "start vertex {k}: {row}");
+    }
+}
+
+/// `canteen.dwg` HATCH `50EC0` (#911): loop 2 only shares about 3066 units of boundary
+/// with loop 5 and is disjoint from it, while loops 0, 1 and 6 stay holes of loop 5.
+#[test]
+fn query_canteen_hatch_keeps_an_edge_sharing_loop_out_of_the_holes() {
+    let canteen = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs/canteen.dwg");
+    let canteen = canteen.to_str().expect("utf8 path");
+    let q = run_cli(&[
+        "query", canteen, "--layout", "Model", "--type", "HATCH", "--include-points",
+        "--limit", "0", "--json",
+    ]);
+    let row = q["entities"].as_array().expect("entities").iter()
+        .find(|row| row["handle"].as_u64() == Some(0x50EC0))
+        .expect("HATCH 50EC0 in canteen.dwg");
+    let loops = row["hatch"]["boundary_loops"].as_array().expect("boundary_loops");
+    let by_index = |i: u64| loops.iter().find(|l| l["index"] == i).unwrap_or_else(|| panic!("loop {i}: {row}"));
+    let l2 = by_index(2);
+    assert_eq!(l2["role"], "disjoint", "{l2}");
+    assert!(l2.get("parent_index").is_none(), "{l2}");
+    for i in [0, 1, 6] {
+        let hole = by_index(i);
+        assert_eq!((&hole["role"], &hole["parent_index"]), (&json!("hole"), &json!(5)), "{hole}");
+    }
+}

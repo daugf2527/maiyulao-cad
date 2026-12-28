@@ -242,21 +242,53 @@ pub fn bbox_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
         && inner[3] <= outer[3] + eps
 }
 
-/// A point to test the contour with: its vertex mean when that is inside, else a vertex.
+/// A point strictly inside the contour under the even–odd rule, independent of the
+/// vertex the contour starts from; `None` for a contour with no interior.
+///
+/// [`loop_nesting`] decides "is ring *i* inside ring *j*" by testing one probe of *i*
+/// against *j* with the boundary-inclusive [`point_in_polygon`]. For non-crossing rings
+/// that answer is only meaningful when the probe is in the open interior of *i*: a
+/// vertex or the vertex mean of a concave ring can sit on an edge it shares with an
+/// adjacent ring, which then reads as a parent (#911).
+///
+/// Uses the scan-line construction of JTS / GEOS `InteriorPointArea`: a horizontal line
+/// halfway between the two distinct vertex ordinates around the middle of the bounding
+/// box (so it passes through no vertex), cut by the edges that straddle it, and the
+/// midpoint of the widest inside interval. Only the set of edges matters, so every
+/// rotation of the same ring gets the same point.
 pub fn interior_probe_point(pts: &[[f64; 2]]) -> Option<[f64; 2]> {
-    if pts.is_empty() {
+    if pts.len() < 3 || !pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
         return None;
     }
-    let (mut sx, mut sy) = (0.0, 0.0);
-    for &[x, y] in pts {
-        sx += x;
-        sy += y;
+    let (min_y, max_y) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+        (lo.min(p[1]), hi.max(p[1]))
+    });
+    let mid = min_y + 0.5 * (max_y - min_y);
+    // Nearest vertex ordinates at or below and strictly above the middle.
+    let (below, above) = pts.iter().fold((min_y, max_y), |(lo, hi), p| {
+        let y = p[1];
+        (if y <= mid && y > lo { y } else { lo }, if y > mid && y < hi { y } else { hi })
+    });
+    if below >= above {
+        return None;
     }
-    let c = [sx / pts.len() as f64, sy / pts.len() as f64];
-    if pts.len() >= 3 && point_in_polygon(c[0], c[1], pts) {
-        return Some(c);
+    let scan_y = below + 0.5 * (above - below);
+    let mut xs: Vec<f64> = Vec::new();
+    let mut a = pts[pts.len() - 1];
+    for &b in pts {
+        // Half-open straddle, the same convention as the ray test in `point_in_polygon`.
+        if (a[1] > scan_y) != (b[1] > scan_y) {
+            xs.push(a[0] + (scan_y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+        }
+        a = b;
     }
-    pts.first().copied()
+    xs.sort_by(f64::total_cmp);
+    xs.chunks_exact(2)
+        .map(|pair| (pair[1] - pair[0], pair[0] + 0.5 * (pair[1] - pair[0])))
+        .filter(|&(width, x)| width > 0.0 && x.is_finite())
+        // Widest interval; the leftmost one on a tie.
+        .reduce(|best, cand| if cand.0 > best.0 { cand } else { best })
+        .map(|(_, x)| [x, scan_y])
 }
 
 /// Nesting of a projected fill loop. Parent indices refer to the original input,
@@ -529,5 +561,113 @@ mod tests {
         assert_eq!(geom.boundary_loops[0].area, 0.0);
         assert_eq!(geom.boundary_loops[1].role, "outer");
         assert!((geom.boundary_loops[1].area - 10_000.0).abs() < 1e-6);
+    }
+
+    /// The rings of #911: a rectangle with a notch in its bottom edge (76 units²) and the
+    /// U that fills the notch (14 units²). They share edges and do not overlap.
+    fn notched_rect_and_u() -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+        let c = [[0., 0.], [3., 0.], [3., 6.], [7., 6.], [7., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let u = [[3., 6.], [3., 0.], [4., 0.], [4., 5.], [6., 5.], [6., 0.], [7., 0.], [7., 6.]];
+        (c.to_vec(), u.to_vec())
+    }
+
+    fn rotations(ring: &[[f64; 2]]) -> impl Iterator<Item = Vec<[f64; 2]>> + '_ {
+        (0..ring.len()).flat_map(move |k| {
+            let r = [&ring[k..], &ring[..k]].concat();
+            let mut rev = r.clone();
+            rev.reverse();
+            [r, rev]
+        })
+    }
+
+    /// Distance from `p` to the nearest edge of the closed ring.
+    fn boundary_distance(p: [f64; 2], ring: &[[f64; 2]]) -> f64 {
+        let mut a = ring[ring.len() - 1];
+        let mut best = f64::INFINITY;
+        for &b in ring {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0.0 {
+                (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            best = best.min((p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy));
+            a = b;
+        }
+        best
+    }
+
+    #[test]
+    fn probe_point_is_strictly_inside_and_independent_of_the_start_vertex() {
+        let (c, u) = notched_rect_and_u();
+        let l_shape = vec![[0., 0.], [8., 0.], [8., 2.], [2., 2.], [2., 8.], [0., 8.]];
+        let comb = vec![[0., 0.], [9., 0.], [9., 4.], [8., 4.], [8., 1.], [5., 1.], [5., 4.],
+            [4., 4.], [4., 1.], [1., 1.], [1., 4.], [0., 4.]];
+        for ring in [&c, &u, &l_shape, &comb] {
+            let first = interior_probe_point(ring).expect("a ring with area has a probe");
+            for rotated in rotations(ring) {
+                let probe = interior_probe_point(&rotated).expect("probe");
+                assert_eq!(probe, first, "rotation {rotated:?}");
+                assert!(point_in_polygon(probe[0], probe[1], &rotated), "{probe:?} in {rotated:?}");
+                assert!(boundary_distance(probe, &rotated) > 0.25, "{probe:?} near {rotated:?}");
+            }
+        }
+        // Control: the vertex mean of the U, (5, 2.75), is outside it, and every vertex
+        // of the U on the shared edges is on the boundary of the notched rectangle.
+        assert!(!point_in_polygon(5.0, 2.75, &u));
+        for v in [[3., 6.], [3., 0.], [7., 0.], [7., 6.]] {
+            assert_eq!(boundary_distance(v, &c), 0.0);
+        }
+    }
+
+    #[test]
+    fn probe_point_rejects_rings_without_interior() {
+        assert_eq!(interior_probe_point(&[]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [1., 1.]]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [1., 1.], [2., 2.]]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [5., 0.], [9., 0.]]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [1., 0.], [f64::NAN, 1.]]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [1., 0.], [1., f64::INFINITY]]), None);
+    }
+
+    #[test]
+    fn loops_that_only_share_edges_are_disjoint_whatever_vertex_starts_them() {
+        let (c, u) = notched_rect_and_u();
+        for c_ring in rotations(&c) {
+            for u_ring in rotations(&u) {
+                for rings in [[c_ring.clone(), u_ring.clone()], [u_ring.clone(), c_ring.clone()]] {
+                    let nesting = loop_nesting(&rings);
+                    assert!(nesting.iter().all(|m| m.is_some_and(|m| m.depth == 0 && m.parent.is_none())),
+                        "{rings:?}: {nesting:?}");
+                    let roles = loop_roles(&nesting);
+                    let (c_at, u_at) = if rings[0] == c_ring { (0, 1) } else { (1, 0) };
+                    assert_eq!((roles[c_at], roles[u_at]), (Some("outer"), Some("disjoint")), "{rings:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn holes_sharing_edges_with_their_outer_loop_stay_holes() {
+        // A square hole in the corner, and a U-shaped hole along the bottom edge whose
+        // vertex mean is outside it; both touch the outer square only along edges.
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let corner = vec![[0., 0.], [4., 0.], [4., 4.], [0., 4.]];
+        let u_hole = vec![[5., 0.], [9., 0.], [9., 6.], [8., 6.], [8., 1.], [6., 1.], [6., 6.], [5., 6.]];
+        let island = vec![[1., 1.], [3., 1.], [3., 3.], [1., 3.]];
+        for corner in rotations(&corner) {
+            for u_hole in rotations(&u_hole) {
+                let rings = [outer.clone(), corner.clone(), u_hole, island.clone()];
+                let nesting = loop_nesting(&rings);
+                assert_eq!(
+                    loop_roles(&nesting),
+                    [Some("outer"), Some("hole"), Some("hole"), Some("island")],
+                    "{rings:?}"
+                );
+                let parents: Vec<_> = nesting.iter().map(|m| m.and_then(|m| m.parent)).collect();
+                assert_eq!(parents, [None, Some(0), Some(0), Some(1)]);
+            }
+        }
     }
 }
