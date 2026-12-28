@@ -4,6 +4,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **DXF 无表头符号表记录恢复（Nightly #20）**: 将 `acadrust` 升至 `d38da920`，`BLOCK_RECORD` 等符号表缺少 `0 TABLE` 表头时仍按表记录读入，修复 ezdxf `recover02.dxf` 活动图纸空间丢失、布局绑错块记录导致 `render` 报 `EMPTY_DRAWING` 的问题；四维门禁报告保留全部硬失败明细（`fail_samples`），夜间全量矩阵超时放宽至 45 分钟。
+
 ## [13.3.0] - 2026-12-28
 
 > 🎉 **1,000+ GitHub Stars 里程碑致谢**：`maiyulao-cad` 已正式突破 1,000 GitHub Stars！衷心感谢每一位贡献代码、提交 Issue 与测试样图的开发者及工程伙伴：[@yx-elite](https://github.com/yx-elite)、[@wcnzd](https://github.com/wcnzd)、[@suwubee](https://github.com/suwubee)、[@tqsJohn](https://github.com/tqsJohn)、[@shanliuling](https://github.com/shanliuling)、[@Kaleidoscope-XinFang](https://github.com/Kaleidoscope-XinFang)、[@asldja101](https://github.com/asldja101)、[@AXBIAO](https://github.com/AXBIAO)、[@dhb520cat](https://github.com/dhb520cat)、[@xieqing0918](https://github.com/xieqing0918)、[@liujiaqi222](https://github.com/liujiaqi222)、[@Levier007](https://github.com/Levier007)、[@mj8724](https://github.com/mj8724)、[@pipiguai87-alt](https://github.com/pipiguai87-alt)、[@kanalia7355](https://github.com/kanalia7355)，以及上游 [acadrust](https://github.com/hakanaktt/acadrust) / [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio) 与 [LINUX DO](https://linux.do) / QQ 交流群社区！

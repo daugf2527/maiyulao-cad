@@ -47,6 +47,17 @@ class TestReforgedFourDimGate(unittest.TestCase):
         ok_with_fail, _ = evaluate_ratchet({"draw": {"tally": t.to_dict()}}, {"draw": 1})
         self.assertFalse(ok_with_fail)
 
+    def test_hard_failures_are_never_truncated_out_of_the_report(self) -> None:
+        t = Tally()
+        for i in range(40):
+            t.record("diff", f"soft_{i}")
+        t.record("fail", "late_hard_failure", error="EMPTY_DRAWING")
+        d = t.to_dict(keep_non_pass_limit=25)
+        self.assertEqual(d["fail"], 1)
+        self.assertEqual([r["id"] for r in d["fail_samples"]], ["late_hard_failure"])
+        self.assertEqual(d["non_pass_samples"][0]["id"], "late_hard_failure")
+        self.assertEqual(len(d["non_pass_samples"]), 25)
+
     def test_regression_cannot_hide_behind_a_new_strict_pass(self) -> None:
         tally = Tally()
         tally.record("strict_pass", "base")

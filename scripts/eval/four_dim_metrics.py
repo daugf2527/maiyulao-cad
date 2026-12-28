@@ -59,7 +59,10 @@ class Tally:
         return self.strict_pass + self.diff + self.refused + self.fail
 
     def to_dict(self, *, keep_non_pass_limit: int = 25) -> dict[str, Any]:
-        non_pass = [r for r in self.records if r["status"] != "strict_pass"]
+        # Hard failures gate CI, so every one of them is kept (and listed first) even
+        # when hundreds of soft diffs would otherwise push them past the sample cap.
+        fails = [r for r in self.records if r["status"] == "fail"]
+        others = [r for r in self.records if r["status"] not in {"strict_pass", "fail"}]
         return {
             "strict_pass": self.strict_pass,
             "diff": self.diff,
@@ -67,7 +70,8 @@ class Tally:
             "fail": self.fail,
             "total": self.total,
             "strict_rate": round(self.strict_pass / max(self.total, 1), 4),
-            "non_pass_samples": non_pass[:keep_non_pass_limit],
+            "fail_samples": fails,
+            "non_pass_samples": fails + others[: max(keep_non_pass_limit - len(fails), 0)],
         }
 
 
