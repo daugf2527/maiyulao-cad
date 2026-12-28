@@ -2873,13 +2873,25 @@ fn round_bbox_bound(v: f64, dec: i32, edge: BBoxEdge) -> f64 {
     }
 }
 
+/// Keep budgeted inspect output compact only when the decimal extent recovers the upper bound.
+fn bbox_extent(lo: f64, hi: f64, dec: i32) -> f64 {
+    let delta = hi - lo;
+    let factor = 10_f64.powi(dec);
+    let compact = (delta * factor).round() / factor;
+    if compact.is_finite() && lo + compact == hi {
+        compact
+    } else {
+        delta
+    }
+}
+
 impl BBoxDict {
     /// Serialize an exact Scene IR box for machine consumers (`inspect`, `render`, `pdf`,
     /// `batch_frames`).
     ///
     /// Contract (#889): each axis keeps [`BBOX_SIGNIFICANT_DIGITS`] of its own extent, the
     /// rounded box contains the exact box (outward rounding), and `width`/`height` are derived
-    /// directly from the published endpoints without a second quantization.
+    /// from those endpoints. Compact extents must recover the same upper bound.
     /// Feeding the published box back into `measure --bbox` therefore never clips visible
     /// geometry.
     pub fn from_bounds(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
@@ -2895,7 +2907,14 @@ impl BBoxDict {
             round_bbox_bound(ymin, dy, BBoxEdge::Lower),
             round_bbox_bound(ymax, dy, BBoxEdge::Upper),
         );
-        Self { xmin: x0, ymin: y0, xmax: x1, ymax: y1, width: x1 - x0, height: y1 - y0 }
+        Self {
+            xmin: x0,
+            ymin: y0,
+            xmax: x1,
+            ymax: y1,
+            width: bbox_extent(x0, x1, dx),
+            height: bbox_extent(y0, y1, dy),
+        }
     }
 }
 
@@ -3360,6 +3379,9 @@ mod bbox_dict_contract_tests {
 
     #[test]
     fn grid_values_are_not_inflated() {
+        let text = BBoxDict::from_bounds(20.0, 0.0, 24.245, 595.75);
+        assert_eq!(text.width, 4.245);
+        assert_eq!(text.xmin + text.width, text.xmax);
         // Control group: ordinary sheet sizes and decimal inputs keep their exact decimals;
         // `297.1 * 100` is 29710.000000000004 in f64 and must not become 297.11.
         let b = BBoxDict::from_bounds(0.0, 0.0, 420.0, 297.1);

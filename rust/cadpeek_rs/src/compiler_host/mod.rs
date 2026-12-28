@@ -2399,7 +2399,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
 
         let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
         let line = |needle: &str| code.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}: {code}"));
-        assert!(line("\"WIDE\"").contains("width_factor: 0.5, oblique_deg: 15"), "{code}");
+        let angle = wide.oblique_angle.to_degrees();
+        assert!(line("\"WIDE\"").contains(&format!("width_factor: 0.5, oblique_deg: {angle}")), "{code}");
         assert!(line("\"MIRR\"").contains("backward: true, upside_down: true"), "{code}");
         let plain = line("\"PLAIN\"");
         assert!(!plain.contains("width_factor") && !plain.contains("oblique_deg") && !plain.contains("backward"), "{code}");
