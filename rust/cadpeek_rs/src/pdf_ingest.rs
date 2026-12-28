@@ -2786,6 +2786,33 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     })
 }
 
+/// Default SHX font restored on `Standard` when a PDF-derived document is materialized to
+/// DWG/DXF (matches `drawing::settings::apply_text_styles`).
+pub(crate) const PDF_EXPORT_STANDARD_FONT: &str = "simplex.shx";
+/// Default SHX BigFont (CJK) restored on `Standard` alongside [`PDF_EXPORT_STANDARD_FONT`].
+pub(crate) const PDF_EXPORT_STANDARD_BIGFONT: &str = "gbcbig.shx";
+
+/// Restore the default `Standard` SHX + BigFont before a PDF-derived document is written to
+/// DWG/DXF (issue #850).
+///
+/// PDF ingest clears `Standard.font_file` / `big_font_file` so read-only inspection does not
+/// report bogus `missing_shx_fonts`. A materialized CAD file with an empty `Standard` font,
+/// however, renders CJK annotations as `???` in AutoCAD/BricsCAD. Only empty fields are filled,
+/// so an explicitly configured font is never overwritten; the BigFont default is attached only
+/// when the SHX default is applied too, so a configured TrueType/primary font keeps no BigFont.
+#[cfg_attr(not(feature = "agent-compiler"), allow(dead_code))]
+pub(crate) fn restore_pdf_export_standard_fonts(doc: &mut CadDocument) {
+    let Some(style) = doc.text_styles.get_mut("Standard") else {
+        return;
+    };
+    if style.font_file.trim().is_empty() {
+        style.font_file = PDF_EXPORT_STANDARD_FONT.into();
+        if style.big_font_file.trim().is_empty() {
+            style.big_font_file = PDF_EXPORT_STANDARD_BIGFONT.into();
+        }
+    }
+}
+
 /// Decode one target PDF page (`1`-based) directly into `*Model_Space` of a fresh `AC1027`
 /// `CadDocument` with explicit scale handling for `cad.importPdf`.
 #[cfg(test)]
@@ -4457,5 +4484,78 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert_eq!(unicode_map.get(&0x04C1), Some(&'云'));
         assert!(build_gid_to_unicode_map(&build_sfnt(0)).is_empty(), "symbol cmap must be rejected");
         assert!(build_gid_to_unicode_map(b"not-a-font").is_empty());
+    }
+
+    fn standard_fonts(doc: &CadDocument) -> (String, String) {
+        let style = doc.text_styles.get("Standard").expect("Standard text style");
+        (style.font_file.clone(), style.big_font_file.clone())
+    }
+
+    #[test]
+    fn restore_pdf_export_standard_fonts_fills_only_empty_fields() {
+        // Cleared (PDF-ingest state) -> default SHX + BigFont.
+        let mut doc = CadDocument::new();
+        if let Some(s) = doc.text_styles.get_mut("Standard") {
+            s.font_file.clear();
+            s.big_font_file.clear();
+        }
+        restore_pdf_export_standard_fonts(&mut doc);
+        assert_eq!(
+            standard_fonts(&doc),
+            (PDF_EXPORT_STANDARD_FONT.to_string(), PDF_EXPORT_STANDARD_BIGFONT.to_string())
+        );
+        // Idempotent.
+        restore_pdf_export_standard_fonts(&mut doc);
+        assert_eq!(standard_fonts(&doc).0, "simplex.shx");
+        assert_eq!(standard_fonts(&doc).1, "gbcbig.shx");
+
+        // Explicit primary font is kept and no BigFont is attached to it.
+        let mut doc = CadDocument::new();
+        if let Some(s) = doc.text_styles.get_mut("Standard") {
+            s.font_file = "NotoSansCJK-Regular.ttc".into();
+            s.big_font_file.clear();
+        }
+        restore_pdf_export_standard_fonts(&mut doc);
+        assert_eq!(standard_fonts(&doc), ("NotoSansCJK-Regular.ttc".to_string(), String::new()));
+
+        // Explicit BigFont is kept while the empty primary font gets the default.
+        let mut doc = CadDocument::new();
+        if let Some(s) = doc.text_styles.get_mut("Standard") {
+            s.font_file = "  ".into();
+            s.big_font_file = "hztxt.shx".into();
+        }
+        restore_pdf_export_standard_fonts(&mut doc);
+        assert_eq!(standard_fonts(&doc), ("simplex.shx".to_string(), "hztxt.shx".to_string()));
+    }
+
+    #[test]
+    fn pdf_inspection_keeps_standard_fonts_cleared() {
+        let stream = "BT /F1 10 Tf 20 20 Td (NOTE) Tj ET\n";
+        let pdf = build_minimal_pdf(200.0, 200.0, 0, stream, None, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inspect.pdf");
+        std::fs::write(&path, pdf).unwrap();
+        let out = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::SinglePage(0)).unwrap();
+        // Read-only inspection must keep suppressing bogus `missing_shx_fonts` warnings.
+        assert_eq!(standard_fonts(&out.doc), (String::new(), String::new()));
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_to_dxf_restores_standard_shx_and_bigfont() {
+        let stream = "BT /F1 10 Tf 20 20 Td (NOTE) Tj ET\n";
+        let pdf = build_minimal_pdf(200.0, 200.0, 0, stream, None, false);
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("note.pdf");
+        std::fs::write(&pdf_path, pdf).unwrap();
+        let out_path = dir.path().join("note.dxf");
+        crate::compiler_host::pdf_import::import_pdf_in_process(&pdf_path, &out_path, None)
+            .expect("import PDF to DXF");
+        let read = acadrust::DxfReader::from_file(&out_path).unwrap().read().unwrap();
+        assert_eq!(
+            standard_fonts(&read),
+            ("simplex.shx".to_string(), "gbcbig.shx".to_string()),
+            "PDF-to-DXF export must not leave Standard fonts empty (#850)"
+        );
     }
 }

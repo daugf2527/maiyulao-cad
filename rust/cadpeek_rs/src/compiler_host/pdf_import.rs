@@ -253,6 +253,8 @@ pub fn import_pdf_in_process(
         .skipped_raster_images
         .saturating_add(image_report.skipped_images);
 
+    // Materialized CAD output must carry the default SHX + BigFont on `Standard` (#850).
+    crate::pdf_ingest::restore_pdf_export_standard_fonts(&mut outcome.doc);
     crate::drawing::lineage::initialize(&mut outcome.doc)?;
     recovery.persist(&mut outcome.doc)?;
     let doc = outcome.doc;
@@ -378,7 +380,9 @@ pub(super) fn save_doc_as_in_process(
     crate::drawing::lineage::append(&mut doc, Some(opened.version), Vec::new())?;
     if is_pdf {
         doc.version = DxfVersion::AC1027;
-        crate::drawing::settings::restore_default_standard_text_style_if_empty(&mut doc);
+        // The cached PDF doc keeps `Standard` fonts cleared for inspection; restore the
+        // default SHX + BigFont on the materialized DWG/DXF copy only (#850).
+        crate::pdf_ingest::restore_pdf_export_standard_fonts(&mut doc);
     }
     let is_dwg = format == "dwg";
     crate::writeback::publish_document_checked_typed(
