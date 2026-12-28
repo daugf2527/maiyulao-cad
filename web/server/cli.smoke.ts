@@ -23,7 +23,7 @@ const aiLog = path.join(temp, 'ai.log')
 const vite = spawn(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), '--port=0', '--bypass-lock'], {
   cwd: root,
   // The chat gets a stand-in for the AI program, so this needs no plan. The CAD program behind its tools is the real one.
-  env: { ...process.env, TMPDIR: temp, NO_COLOR: '1', STAND_IN_LOG: aiLog, MAIYULAO_CLAUDE_BIN: path.join(root, 'server/assistant/testing/claude.mjs') },
+  env: { ...process.env, TMPDIR: temp, NO_COLOR: '1', STAND_IN_LOG: aiLog, MAIYULAO_CLAUDE_BIN: path.join(root, 'server/assistant/testing/claude.mjs'), MAIYULAO_AGY_BIN: path.join(temp, 'no-agy') },
   stdio: ['pipe', 'pipe', 'inherit'],
 })
 let address = ''

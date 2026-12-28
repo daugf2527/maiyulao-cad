@@ -18,7 +18,7 @@ export type About = { docId: string; layout: string; selected: string[]; /** The
 export type Written = { question: string; text: string; mentions: Mention[]; files: Attached[] }
 
 /** Chosen at Send, even if the question has to wait for a drawing change. */
-type Choice = Pick<Question, 'service' | 'model' | 'effort' | 'search'>
+type Choice = Pick<Question, 'program' | 'service' | 'model' | 'effort' | 'search'>
 
 export type Message = Written & Choice & {
   id: number

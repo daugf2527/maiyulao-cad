@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AddAction, Doc } from '../../../shared/types.ts'
 import { useI18n } from '../../i18n/useI18n.ts'
+import { forProgram } from '../../i18n/forProgram.ts'
 import { api, ApiError, errorText } from '../../lib/api.ts'
 import type { DraftNews, Notify } from '../../lib/types.ts'
 import { actionsOf, drawnOf, withNews, type Live } from './live.ts'
@@ -137,6 +138,6 @@ export function useLive({ docId, changing, settling, adopt, onStop, onKept, noti
       return true
     },
     /** Why the person cannot change the drawing or leave it now, if so. */
-    whyNot: !isOpen ? null : shown.phase === 'drawing' ? t.live.isDrawing : isKeeping ? t.live.keeping : t.live.decideFirst,
+    whyNot: !isOpen ? null : forProgram(t, shown.program).live[shown.phase === 'drawing' ? 'isDrawing' : isKeeping ? 'keeping' : 'decideFirst'],
   }
 }

@@ -53,3 +53,20 @@ test('two drops at the same time still stop at the most files', async () => {
   assert.deepEqual(now.problems.map(({ code }) => code), ['tooMany', 'tooMany'])
   act(() => root.unmount())
 })
+
+test('a PDF is refused at once when the program cannot read it', async () => {
+  let now!: ReturnType<typeof useFiles>
+  const root = createRoot(window.document.getElementById('root')!)
+  const Page = () => {
+    now = useFiles({ pdf: false })
+    return null
+  }
+  await act(async () => root.render(createElement(Page)))
+  await act(async () => {
+    now.add([new File(['%PDF-1.7'], 'a.pdf'), new File(['a,b'], 'b.csv')])
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  })
+  assert.deepEqual(now.all.map(({ name }) => name), ['b.csv'])
+  assert.deepEqual(now.problems, [{ name: 'a.pdf', code: 'noPdf' }])
+  act(() => root.unmount())
+})

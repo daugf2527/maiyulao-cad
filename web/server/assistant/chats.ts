@@ -1,18 +1,18 @@
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import { ANTHROPIC, type AiStatus, type AiTool, type ChatEvent, type ChatProblem, type DraftResult, type Question, type Reply, type SignIn } from '../../shared/chat.ts'
+import { CAN, type AiStatus, type AiTool, type ChatEvent, type ChatProblem, type DraftResult, type ProgramId, type ProgramStatus, type Question, type Reply, type SignIn } from '../../shared/chat.ts'
 import { CliError } from '../cli/run.ts'
 import { createFolder, FORGOTTEN_MS, hasDoc, removeDoc, summary, type Folder, type StoredDoc } from '../documents/store.ts'
 import { AiError, type Session } from './adapter.ts'
 import { CadProgram, cadProgramsGone, cadProgramsLeft, killCadPrograms } from './cadProgram.ts'
-import { claude } from './claude/run.ts'
-import { killPrograms, programsGone, programsLeft } from './claude/program.ts'
 import type { Draft } from './draw/draft.ts'
 import { drawingFor } from './draw/tool.ts'
 import { forgetUntil, lastBegun, type Memory } from './memory.ts'
 import { personFor, type Waiting } from './person.ts'
 import { instructionsFor, wordsFor } from './prompt.ts'
+import { allProgramsGone, allProgramsLeft, forgetAll, harnessOf, killAllPrograms } from './registry.ts'
 import { scriptsOf } from './scripts.ts'
+import { forgetStatuses, programStatus, readStatus, statusOf } from './statuses.ts'
 import { openDoor } from './toolDoor.ts'
 import { shortTitle, toolsFor, type Begin } from './tools.ts'
 import { withoutPaths } from './withoutPaths.ts'
@@ -30,6 +30,8 @@ type Chat = Waiting & {
   copy?: { of: string; name: string }
   /** By the turn that the page made. Also those that the person went back from: the page brings them back when a new answer does not begin. */
   memories: Map<string, Memory>
+  /** Which AI program owns the stored sessions in `memories`. Switching programs clears them. */
+  programId?: ProgramId
   lastUsed: number
   /** What the AI drew, until the person keeps it or not. */
   draft?: Draft
@@ -102,7 +104,7 @@ async function close(opened: Promise<Chat>) {
   await chat.answer?.ended
   await dropDraft(chat)
   await chat.program.stop()
-  claude.forget(workOf(chat))
+  forgetAll(workOf(chat))
   await Promise.all([chat.drawing.remove(), chat.own.remove()])
 }
 
@@ -195,9 +197,9 @@ export async function replyTo(id: string, asked: string, reply: Reply) {
  * must be gone afterwards needs `closeChats` instead.
  */
 export function stopChats() {
-  killPrograms()
+  killAllPrograms()
   killCadPrograms()
-  for (const chat of open) claude.forget(workOf(chat))
+  for (const chat of open) forgetAll(workOf(chat))
   open.clear()
   chats.clear()
 }
@@ -213,7 +215,7 @@ export async function closeChats(within = CLOSE_MS) {
   let timer: NodeJS.Timeout | undefined
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      const pids = [...programsLeft(), ...cadProgramsLeft()]
+      const pids = [...allProgramsLeft(), ...cadProgramsLeft()]
       reject(new Error(`The chats did not stop within ${within} ms. Still there: ${answering.size} answers, programs ${pids.join(', ') || 'none'}.`))
     }, within)
   })
@@ -232,43 +234,38 @@ async function closeAll() {
   }
   await Promise.allSettled([...chats.keys()].map(endChat))
   await Promise.allSettled(ending)
-  // What is left only asked about Claude Code itself, and nobody waits for that now.
-  killPrograms()
-  await Promise.all([programsGone(), cadProgramsGone()])
+  // What is left only asked about the AI programs themselves, and nobody waits for that now.
+  killAllPrograms()
+  await Promise.all([allProgramsGone(), cadProgramsGone()])
 }
 
-let asking: Promise<AiStatus> | undefined
-/** What the AI program told last. The page shows the same list. */
-let known: AiStatus | undefined
-
-/** Two windows that ask at the same time get the same answer. */
-export function aiStatus(): Promise<AiStatus> {
-  if (closing > 0) return Promise.reject(stopping())
-  const answer: Promise<AiStatus> = (asking ??= claude.status().then((status) => {
-    if (asking === answer) known = status
-    return status
-  }).finally(() => {
-    if (asking === answer) asking = undefined
-  }))
-  return answer
+/** `program` is the one that the page wants to know about. See `programStatus`. */
+export async function aiStatus(preferred?: ProgramId): Promise<AiStatus> {
+  if (closing > 0) throw stopping()
+  return readStatus(preferred)
 }
 
-const isOffered = ({ model, effort }: Pick<Question, 'model' | 'effort'>) => {
-  const chosen = known?.models?.find(({ id }) => id === model)
-  return !known?.models || (chosen !== undefined && (!effort || chosen.efforts.includes(effort)))
+const isOffered = (program: ProgramStatus | undefined, { model, effort }: Pick<Question, 'model' | 'effort'>) => {
+  const chosen = program?.models?.find(({ id }) => id === model)
+  return !program?.models || (chosen !== undefined && (!effort || chosen.efforts.includes(effort)))
 }
 
 /** Lets only through what the person can choose from. Without a list, the AI program itself says what is wrong. */
 async function withModel(question: Question): Promise<Question> {
-  const choose = () => ({ ...question, model: question.model ?? known?.model })
+  const harness = harnessOf(question.program)
+  const choose = (program: ProgramStatus | undefined) => ({ ...question, program: harness.id, model: question.model ?? program?.model })
+  let current = statusOf(harness.id)
   // The list may have changed since the page got it.
-  if (!isOffered(choose())) {
-    const status = await aiStatus()
+  if (!current || !isOffered(current, choose(current))) {
+    if (closing > 0) throw stopping()
+    current = await programStatus(harness, harness.id)
     // A different service can offer different models. Ask for agreement before asking for another model.
-    if ((status.runsOn ?? ANTHROPIC) !== question.service) throw new AiError('AI_OTHER_SERVICE', 'Claude Code now uses another service.')
+    if (current && (current.runsOn ?? harness.service) !== question.service) {
+      throw new AiError('AI_OTHER_SERVICE', `${harness.name} now uses another service.`)
+    }
   }
-  const chosen = choose()
-  if (!isOffered(chosen)) throw new AiError('AI_MODEL', 'This model cannot be used.')
+  const chosen = choose(current)
+  if (!isOffered(current, chosen)) throw new AiError('AI_MODEL', 'This model cannot be used.')
   return chosen
 }
 
@@ -280,8 +277,17 @@ function isWithin(memory: Memory | undefined, one: Memory) {
   return false
 }
 
-async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, question, layout, selected, service, model, effort, search = false, draws = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void, onCost: (cost: number) => void) {
+async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, program, question, layout, selected, service, model, effort, search = false, draws = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void, onCost: (cost: number) => void) {
   signal.throwIfAborted()
+  const harness = harnessOf(program)
+  const can = CAN[harness.id]
+  // Refused before anything goes out: the program would drop them without a word.
+  if (!can.pdf && files.some(({ type }) => type === 'application/pdf')) throw new AiError('AI_NO_PDF', `${harness.name} cannot read PDF files.`)
+  // A request can ask for a search also where the page shows no switch.
+  search &&= can.search
+  // Never pass one harness's session ID into another harness.
+  if (chat.programId && chat.programId !== harness.id) chat.memories.clear()
+  chat.programId = harness.id
   const before = after.findLast((earlier) => chat.memories.has(earlier))
   const memory: Memory = { before: before === undefined ? undefined : chat.memories.get(before) }
   // Only a question that is asked again finds one: the page wants a decision before any other. The AI must hear that it
@@ -316,8 +322,8 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, questio
   const decided = kept ? (doc.line.includes(kept.doc.id) ? 'kept' : 'undone') : chat.decided
   const answerAfter = async (from: Memory | undefined): Promise<void> => {
     const turn = {
-      question: wordsFor(question, { changed: from !== undefined && from.seen !== seen, selected: selected.length, decided, search, files: files.length }),
-      files, service, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: instructionsFor(draws), model, effort, search, session: from?.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
+      question: wordsFor(question, { changed: from !== undefined && from.seen !== seen, selected: selected.length, decided, search, canSearch: can.search, files: files.length }),
+      files, service, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: instructionsFor(draws), model, effort, search, allowSearch: person.allowSearch, session: from?.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
       onSearch: (words: string) => begin({ tool: 'search', title: shortTitle(words) }),
       onCost,
       onInput: (tool: AiTool, use: string, piece: string) => tool === 'draw' && drawing.onPiece(use, piece),
@@ -329,7 +335,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, questio
       },
     }
     try {
-      await claude.answer(turn)
+      await harness.adapter.answer(turn)
     } catch (error) {
       if (!from || !isLost(error)) throw error
       // An answer that was stopped very early may not be saved. Nothing is lost then, and the person need not know.
@@ -382,7 +388,7 @@ async function answerChat(doc: StoredDoc, question: Question, signal: AbortSigna
   let cost: number | undefined
   const onCost = (more: number) => {
     // On a plan nobody pays for one answer. The sign-in can change later, so this must be decided now.
-    if (known?.pays !== 'plan') cost = (cost ?? 0) + more
+    if (statusOf(harnessOf(question.program).id)?.pays !== 'plan') cost = (cost ?? 0) + more
   }
   // The page then offers to start the chat again. A page that is gone does not see it.
   const refuseEnded = () => {
@@ -420,21 +426,19 @@ async function answerChat(doc: StoredDoc, question: Question, signal: AbortSigna
 }
 
 /** Waits for the person in the browser, and then sends `end`, with a problem when they are not signed in. */
-export function signIn(way: SignIn, signal: AbortSignal, send: (event: ChatEvent) => void): Promise<void> {
+export function signIn(program: ProgramId | undefined, way: SignIn, signal: AbortSignal, send: (event: ChatEvent) => void): Promise<void> {
   // `closeChats` stops it like an answer, because it starts programs too.
   const stop = new AbortController()
-  const over = waitForSignIn(way, AbortSignal.any([signal, stop.signal]), send)
+  const over = waitForSignIn(program, way, AbortSignal.any([signal, stop.signal]), send)
   answering.set(over, stop)
   return over.finally(() => answering.delete(over))
 }
 
-async function waitForSignIn(way: SignIn, signal: AbortSignal, send: (event: ChatEvent) => void) {
+async function waitForSignIn(program: ProgramId | undefined, way: SignIn, signal: AbortSignal, send: (event: ChatEvent) => void) {
   try {
     if (closing > 0) throw stopping()
-    await claude.signIn(way, signal)
-    // What is known, and an answer that is still on its way, may be from before.
-    asking = undefined
-    known = undefined
+    await harnessOf(program).adapter.signIn(way, signal)
+    forgetStatuses()
     send({ type: 'end' })
   } catch (error) {
     send({ type: 'end', problem: signal.aborted ? { code: 'CANCELLED', message: 'The sign-in was stopped.' } : problemOf(error) })

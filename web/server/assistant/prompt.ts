@@ -50,13 +50,15 @@ type Now = {
   /** What the person did with the last draft. */
   decided?: 'kept' | 'undone'
   search: boolean
+  /** The program has a switch for web search. */
+  canSearch?: boolean
   files: number
 }
 
 /** Our own words come first, so a question that starts with "/" is not taken as a command of the AI program. */
-export function wordsFor(question: string, { changed, selected, decided, search, files }: Now): string {
+export function wordsFor(question: string, { changed, selected, decided, search, canSearch = true, files }: Now): string {
   const notes = [
-    !search && 'Web search is off. If the question needs it, say that the person can turn it on under the question.',
+    !search && canSearch && 'Web search is off. If the question needs it, say that the person can turn it on under the question.',
     files > 0 && `The person added ${files} ${files === 1 ? 'file' : 'files'}, shown above.`,
     decided && `The person ${decided === 'kept' ? 'kept your last draft, so it is in the drawing now' : 'undid your last draft, so nothing of it is in the drawing'}.`,
     changed && 'The drawing or the sheet may have changed since your last answer, so ask again for every number.',

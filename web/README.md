@@ -44,9 +44,10 @@ On Windows, use the CLI from `install.ps1`, or set `MAIYULAO_CAD_BIN` to the ful
 
 ## Chat with an agent
 
-The bar at the bottom of the drawing opens a chat, also with the key `/`. It answers questions about the open drawing, such as "How many doors are there?". It uses the [Claude Code](https://code.claude.com/docs/en/setup) that is installed on your computer, with your own sign-in. The page never asks for an API key, and never stores one.
+The bar at the bottom of the drawing opens a chat, also with the key `/`. It answers questions about the open drawing, such as "How many doors are there?". It supports [Claude Code](https://code.claude.com/docs/en/setup) and [Antigravity](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) installed on your computer, with your own sign-in. The page never asks for an API key, and never stores one.
 
-- **Signing in:** the row at the bottom of the sidebar shows if Claude Code is ready. Without the sidebar, it is an icon at the top. Sign in there, or in the chat, with your Claude plan or with the Anthropic Console, where you pay for each use. This only starts Claude Code's own sign-in in your browser. The page never sees your password. It is the same sign-in that Claude Code has in your terminal.
+- **Signing in & switching programs:** the row at the bottom of the sidebar shows which AI program is active and if it is ready (without the sidebar, it is an icon at the top). Switch between Claude Code and Antigravity there, or sign in with your Claude plan, Anthropic Console, or Google account (`agy acp --login`). Each program starts its own browser sign-in, and the page never sees your password.
+- **With Antigravity:** there is no web search, and it cannot read PDF files here. Its questions go to Google. Before a question goes out, the page checks that Antigravity is limited to the tools for the drawing, and otherwise does not send it. That check costs one more small request to Google for each question, which holds only a random word. A chat keeps its program, and choosing the other one starts a new chat.
 - **What goes out:** your questions, the files that you add to them, and the file name, layer and block names, texts and numbers from the drawing that an answer needs. They go to Anthropic, or to the service that Claude Code is set to use, such as a company's own. The drawing file itself is not sent. Claude Code also adds the email address of your Claude account. Before the first question, the page says where they go and asks if you agree.
 - **What the AI can do:** look at the open drawing and measure it with the CLI, in a folder with only a copy of it. It can also show you a place: it selects objects, a layer, a room or a text, and the view goes there. Move the view yourself, and the AI leaves it alone for the rest of that answer. A click on the line in the chat goes there again. It cannot open your files, run commands or open web pages.
 - **Let it draw:** ask for something new, such as "Draw a 4 x 3 m room with a door". You see each line come, in orange, because it is only a draft. Your drawing changes when you press Keep (Enter), and one undo takes all of it back. Undo throws the draft away. A bar on the drawing says what the AI is doing, with a Stop button. Esc stops the AI, and pressing Esc again throws the draft away. You can zoom, move and measure meanwhile, and your own changes wait until you decide. When the drawing's dimension text is too small to read, new dimensions get a style of their own, and yours stay as they are. It draws on Model only, on layers that exist, and up to 2,000 objects before it asks if it may go on. It cannot move, change or erase objects. Check the sizes before you build on them
@@ -62,7 +63,7 @@ Texts in a drawing can try to give the AI orders. It is told to ignore them, and
 
 Your model, effort, web search and what you agreed to are in `.maiyulao-cad/web.json` in your home folder, for every browser on this computer. It never holds a password, a key or an account. Set `MAIYULAO_WEB_SETTINGS` to use another file.
 
-If Claude Code is somewhere else, set `MAIYULAO_CLAUDE_BIN` to its full path.
+If Claude Code or Antigravity is somewhere else, set `MAIYULAO_CLAUDE_BIN` or `MAIYULAO_AGY_BIN` to its full path.
 
 ## Who can use it
 

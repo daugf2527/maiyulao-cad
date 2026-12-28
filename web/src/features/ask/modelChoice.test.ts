@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { AiStatus } from '../../../shared/chat.ts'
-import { modelChoice } from './modelChoice.ts'
+import { ANTHROPIC, ANTIGRAVITY, type AiStatus } from '../../../shared/chat.ts'
+import { activeProgramStatus, modelChoice } from './modelChoice.ts'
 
 const model = (id: string, ...efforts: string[]) => ({ id, name: id, efforts, isOlder: false })
 const status: AiStatus = { state: 'ready', model: 'b', models: [model('a', 'low', 'max'), model('b', 'low'), model('c')] }
@@ -16,4 +16,26 @@ test('uses what the person chose, but only what is there', () => {
   assert.deepEqual(chosen(status, { model: 'b', effort: 'max' }), ['b', undefined], 'this model has no such effort')
   assert.deepEqual(chosen({ ...status, models: status.models!.slice(1) }, { model: 'a' }), ['b', undefined], 'the model is no longer there')
   assert.deepEqual(chosen({ state: 'ready' }, { model: 'a' }), [undefined, undefined])
+})
+
+test('activeProgramStatus picks preferred harness, falls back to first ready, and handles standalone mode', () => {
+  const multi: AiStatus = {
+    state: 'ready',
+    program: 'agy',
+    programs: [
+      { id: 'claude', name: 'Claude Code', service: ANTHROPIC, state: 'signed-out' },
+      { id: 'agy', name: 'Antigravity', service: ANTIGRAVITY, state: 'ready', model: 'gemini-4-neon', models: [model('gemini-4-neon', 'low', 'high')] },
+    ],
+  }
+  assert.equal(activeProgramStatus(multi).id, 'agy')
+  assert.equal(activeProgramStatus(multi, 'claude').id, 'claude')
+  assert.equal(activeProgramStatus({ state: 'missing' }).id, 'claude')
+  assert.equal(activeProgramStatus({ state: 'missing' }).state, 'missing')
+  const agyChoice = modelChoice(
+    activeProgramStatus(multi, 'agy'),
+    { agreed: [], search: false, program: 'agy', choices: { claude: { model: 'opus' }, agy: { model: 'gemini-4-neon', effort: 'low' } } },
+    () => {},
+    'agy',
+  )
+  assert.deepEqual([agyChoice.model?.id, agyChoice.effort], ['gemini-4-neon', 'low'])
 })

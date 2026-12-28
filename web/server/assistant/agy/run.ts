@@ -1,0 +1,131 @@
+import { randomUUID } from 'node:crypto'
+import { writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { ANTIGRAVITY, type SignIn } from '../../../shared/chat.ts'
+import type { Json } from '../../cli/run.ts'
+import { AiError, type Adapter, type Turn } from '../adapter.ts'
+import { quietClock } from '../claude/quietClock.ts'
+import { object } from '../json.ts'
+import { AcpClient } from './acp.ts'
+import { permissionReply, toolWatch } from './calls.ts'
+import { cleanAgyEnv } from './env.ts'
+import { isTooOld, problemOf } from './errors.ts'
+import { AGY_AGENT, AGY_MCP_SERVER, prepareAgySandbox, sandboxFiles } from './isolate.ts'
+import { resolveAgyModelId } from './models.ts'
+import { findAgy, startAgyProgram } from './program.ts'
+import { checkAgent, checkSeal } from './seal.ts'
+import { signInAgy } from './signIn.ts'
+import { acpArgs, agyStatus, CLIENT, rawModelsOf } from './status.ts'
+import { promptBlocksOf, toolGuide } from './words.ts'
+
+const QUIET_MS = 3 * 60 * 1000
+const INIT_MS = 20_000
+
+const missing = () => new AiError('AI_MISSING', 'Antigravity is not installed.')
+
+async function signIn(_way: SignIn, signal: AbortSignal) {
+  const program = await findAgy()
+  if (!program) throw missing()
+  await signInAgy(program, signal)
+}
+
+/** A new session, or a copy of the one before, with our tools and words. */
+async function openSession(client: AcpClient, { session, folder, instructions, tools, signal }: Turn) {
+  const mcpServers = [{ name: AGY_MCP_SERVER, type: 'http', url: tools.url, headers: [{ name: 'Authorization', value: `Bearer ${tools.key}` }] }]
+  const about = { cwd: folder, mcpServers, _meta: { antigravity: { systemPrompt: { append: `${instructions}\n\n${await toolGuide(tools)}` } } } }
+  if (!session) return client.rpc('session/new', about, INIT_MS)
+  return client.rpc('session/fork', { sessionId: session.id, ...about }, INIT_MS).catch((error: unknown) => {
+    if (signal.aborted) throw error
+    throw new AiError('AI_CHAT_LOST', 'Antigravity no longer has the earlier part of this chat.')
+  })
+}
+
+async function choose(client: AcpClient, sess: Json, sessionId: string, { model, effort }: Turn) {
+  const set = (configId: string, value: string) => client.rpc('session/set_config_option', { sessionId, configId, value }, INIT_MS)
+  const modelId = resolveAgyModelId(model, effort, rawModelsOf(sess).available)
+  if (modelId) await set('model', modelId).catch(() => client.rpc('session/set_model', { sessionId, modelId }, INIT_MS).catch(() => {}))
+  if (effort) await set('thought_level', effort).catch(() => {})
+  // Never `auto` or `turbo`.
+  await set('mode', 'default').catch(() => {})
+}
+
+async function answer(turn: Turn) {
+  const { signal, tools } = turn
+  const program = await findAgy()
+  if (!program) throw missing()
+  if (turn.service !== ANTIGRAVITY) throw new AiError('AI_OTHER_SERVICE', 'Antigravity service does not match the agreed service.')
+  const prompt = promptBlocksOf(turn)
+  // One folder for the whole chat, beside the secret file, so a later answer finds the earlier sessions.
+  const sandbox = path.join(path.dirname(turn.secretFile), 'agy')
+  const word = `maiyulao-check ${randomUUID()}`
+  await prepareAgySandbox(sandbox, tools.names, word)
+  signal.throwIfAborted()
+
+  let sessionId: string | undefined
+  /** Why the answer was stopped, when we did it. */
+  let stopped: AiError | undefined
+  const watch = toolWatch(tools.names)
+  const notSealed = (name: string) => new AiError('AI_NOT_SEALED', `Antigravity ran a tool that it must not have here (${name}).`)
+  const stop = (why: AiError) => {
+    stopped ??= why
+    void client.close()
+  }
+  const args = [...acpArgs(sandbox), '--agent', AGY_AGENT, '--log-file', sandboxFiles(sandbox).log]
+  const client = new AcpClient(startAgyProgram(program, args, { cwd: turn.folder, env: cleanAgyEnv() }), {
+    onHeard: () => clock.heard(),
+    onNotification: (method, params) => {
+      if (method !== 'session/update' || signal.aborted) return
+      const update = object(params.update)
+      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+        const ran = watch.see(update)
+        if (ran !== undefined) stop(notSealed(ran))
+      }
+      // The check has a session of its own, whose words are not for the person.
+      const content = object(update.content)
+      if (params.sessionId === sessionId && update.sessionUpdate === 'agent_message_chunk' && typeof content.text === 'string' && content.text) {
+        turn.onText(content.text)
+      }
+    },
+    onRequest: async (method, params) => {
+      if (method !== 'session/request_permission') throw new Error(`Unsupported method: ${method}`)
+      return permissionReply(params, tools.names)
+    },
+  })
+  const clock = quietClock(QUIET_MS, turn.askedUntil, () => stop(new AiError('AI_QUIET', 'Antigravity did not say anything for three minutes.')))
+  const onAbort = () => {
+    if (sessionId) client.notify('session/cancel', { sessionId })
+    void client.close()
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+
+  try {
+    const hello = await client.rpc('initialize', CLIENT, INIT_MS)
+    if (isTooOld(object(hello.agentInfo).version)) throw new AiError('AI_TOO_OLD', 'This Antigravity is too old.')
+    await checkSeal(client, sandbox, turn.folder, word)
+    const sess = await openSession(client, turn)
+    await checkAgent(sandbox)
+    sessionId = typeof sess.sessionId === 'string' ? sess.sessionId : undefined
+    if (!sessionId) throw new AiError('AI_FAILED', 'Antigravity did not return a session ID.')
+    turn.onSession({ id: sessionId })
+    await choose(client, sess, sessionId, turn)
+    // From here on the model may be asked, and only about this session.
+    await writeFile(sandboxFiles(sandbox).open, sessionId, { mode: 0o600 })
+    await client.rpc('session/prompt', { sessionId, prompt })
+    const open = watch.unfinished()
+    if (stopped || open !== undefined) throw stopped ?? notSealed(open!)
+  } catch (error) {
+    if (stopped) throw stopped
+    signal.throwIfAborted()
+    if ((client.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') throw missing()
+    throw problemOf(error, client.lastStderr)
+  } finally {
+    clock.stop()
+    signal.removeEventListener('abort', onAbort)
+    await client.close()
+  }
+}
+
+/** The sessions are in the chat's own folder, and go with it. */
+const forget = () => {}
+
+export const agy: Adapter = { status: () => agyStatus(), installed: async () => (await findAgy()) !== null, signIn, answer, forget }
