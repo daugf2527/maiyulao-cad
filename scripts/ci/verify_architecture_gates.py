@@ -1078,9 +1078,9 @@ def check_p2(notices: list[str] | None = None) -> list[str]:
             for ln, code in strip_tests_and_comments(domains_mod.read_text(encoding="utf-8"))
             if ".as_object_mut(" in code
         ]
-        if len(dom_hits) > 4:
+        if dom_hits:
             errors.append(
-                f"[P2-ZERO-JSON-PATCHING] domains/mod.rs .as_object_mut( count={len(dom_hits)} > 4 (legacy compat cap)"
+                f"[P2-ZERO-JSON-PATCHING] domains/mod.rs reintroduced post-hoc .as_object_mut( at lines {dom_hits[:5]}"
             )
 
     # 5d) Wave 4 T4/T2B permanent ratchet: zero raw `[f64; 6]` affine arrays in production code
@@ -1303,17 +1303,16 @@ LEGACY_SILENT_IO_SWALLOW_FILES: dict[str, int] = {}
 # Tracking issue #266 (32 files / 92 hits; exact count preserved across Step 3A split)
 LEGACY_TMA_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/batch_frames.rs": 5,
-    "rust/cadpeek_rs/src/cad_protocol.rs": 2,
+    "rust/cadpeek_rs/src/cad_protocol.rs": 1,
     "rust/cadpeek_rs/src/dimensions_scale.rs": 1,
     "rust/plugins/domains/aec_rooms_bridges.rs": 1,
     "rust/cadpeek_rs/src/drawing/dimensions.rs": 1,
     "rust/cadpeek_rs/src/health_annotate.rs": 1,
     "rust/cadpeek_rs/src/measure_search.rs": 3,
-    "rust/cadpeek_rs/src/pdf_export.rs": 4,
-    "rust/cadpeek_rs/src/pyo3_bindings.rs": 12,
+    "rust/cadpeek_rs/src/pdf_export.rs": 3,
+    "rust/cadpeek_rs/src/pyo3_bindings.rs": 7,
     "rust/cadpeek_rs/src/render.rs": 4,
     "rust/cadpeek_rs/src/rich_ir/normalize.rs": 2,
-    "rust/cadpeek_rs/src/svg_labels.rs": 1,
     "rust/cadpeek_rs/src/symbol_match.rs": 2,
     "rust/cadpeek_rs/src/tiles.rs": 4,
     "rust/cadpeek_rs/src/titleblock_tables.rs": 3,
@@ -1353,7 +1352,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/plugins/domains/aec_rooms.rs": 7,
     "rust/plugins/domains/arrow_attr.rs": 2,
     "rust/plugins/domains/mcad.rs": 5,
-    "rust/plugins/domains/mod.rs": 8,
+    "rust/plugins/domains/mod.rs": 1,
     "rust/cadpeek_rs/src/drawing/associative.rs": 5,
     "rust/cadpeek_rs/src/drawing/attributes.rs": 5,
     "rust/cadpeek_rs/src/drawing/batch.rs": 18,
@@ -1411,9 +1410,9 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/mcp_stdio/runtime.rs": 3,
     "rust/cadpeek_rs/src/measure_search.rs": 13,
     "rust/cadpeek_rs/src/native_enablers_bridge.rs": 1,
-    "rust/cadpeek_rs/src/pdf_export.rs": 8,
+    "rust/cadpeek_rs/src/pdf_export.rs": 7,
     "rust/cadpeek_rs/src/pdf_export/plot.rs": 3,
-    "rust/cadpeek_rs/src/pdf_export/publication.rs": 4,
+    "rust/cadpeek_rs/src/pdf_export/publication.rs": 3,
     "rust/cadpeek_rs/src/project_audit.rs": 4,
     "rust/cadpeek_rs/src/pyo3_bindings.rs": 4,
     "rust/cadpeek_rs/src/render.rs": 15,
@@ -1423,7 +1422,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/rich_ir/normalize.rs": 3,
     "rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs": 2,
     "rust/cadpeek_rs/src/sidecar_accore.rs": 1,
-    "rust/cadpeek_rs/src/svg_labels.rs": 7,
+    "rust/cadpeek_rs/src/svg_labels.rs": 5,
     "rust/cadpeek_rs/src/symbol_match.rs": 6,
     "rust/cadpeek_rs/src/symbol_takeoff.rs": 5,
     "rust/cadpeek_rs/src/tiles.rs": 11,
@@ -1501,13 +1500,11 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/plugins/domains/mod.rs", "compute_audit_domain_payload"): 445,
     ("rust/plugins/domains/project_consistency.rs", "check_with_coverage"): 232,
     ("rust/plugins/domains/room_reconcile.rs", "reconcile_rooms_with_pack"): 476,
-    ("rust/plugins/domains/tarch.rs", "decode_entity"): 220,
     ("rust/plugins/domains/titleblock.rs", "classify_attrib_slot_lexicon"): 238,
     ("rust/cadpeek_rs/src/drawing/derive.rs", "apply"): 382,
     ("rust/cadpeek_rs/src/drawing/dimensions.rs", "dimension"): 182,
     ("rust/cadpeek_rs/src/drawing/entities.rs", "add_item"): 373,
     ("rust/cadpeek_rs/src/drawing/suggestions.rs", "match_geometry"): 173,
-    ("rust/cadpeek_rs/src/drawing/transaction.rs", "edit_typed"): 185,
     ("rust/cadpeek_rs/src/elicitation_eval.rs", "build_scene_summary_from_scene"): 212,
     ("rust/cadpeek_rs/src/elicitation_eval.rs", "collect_scene_summary_state"): 158,
     ("rust/cadpeek_rs/src/health_annotate.rs", "annotate_review_dxf_typed"): 295,
@@ -1524,15 +1521,12 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/measure_search.rs", "search_inspect_output_with_opts"): 341,
     ("rust/cadpeek_rs/src/measure_search.rs", "stats_impl_with_opts"): 429,
     ("rust/cadpeek_rs/src/pdf_export.rs", "emit_all"): 412,
-    ("rust/cadpeek_rs/src/pdf_export.rs", "export_pdf"): 217,
     ("rust/cadpeek_rs/src/pdf_export.rs", "render_prepared_into_pdf_doc"): 175,
     ("rust/cadpeek_rs/src/render.rs", "draw_text_styled_u"): 303,
     ("rust/cadpeek_rs/src/render.rs", "emit_primitive"): 217,
-    ("rust/cadpeek_rs/src/render.rs", "render_scene"): 273,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "collect_prepared_xref_insert_boxes"): 203,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_dimension_or_table"): 226,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_hatch_entity"): 246,
-    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_insert_entity"): 209,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_linear_or_polyline"): 192,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_misc_or_proxy"): 287,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_ole2frame_fallback"): 309,
@@ -1544,7 +1538,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs", "decode_raster_image_from_bytes"): 157,
     ("rust/cadpeek_rs/src/svg_labels.rs", "emit_all"): 237,
     ("rust/cadpeek_rs/src/svg_labels.rs", "export_labels_from_scene_opts"): 249,
-    ("rust/cadpeek_rs/src/svg_labels.rs", "export_svg"): 218,
     ("rust/cadpeek_rs/src/svg_labels.rs", "measure_line_screen_bbox"): 177,
     ("rust/cadpeek_rs/src/symbol_takeoff.rs", "extract_exploded_symbols_from_scene"): 298,
     ("rust/cadpeek_rs/src/tiles.rs", "build_leaflet_html"): 218,
@@ -1566,7 +1559,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-enablers/src/dynamic_blocks.rs", "extract_dynamic_block_instance"): 229,
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "decode_document_custom_entities_with_registry"): 405,
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "extract_proxy_primitives_from_acgi"): 186,
-    ("rust/crates/cad-enablers/src/native_engines.rs", "evaluate_document_fields_with_context"): 152,
     ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
     ("rust/crates/cad-enablers/src/vertical_classes.rs", "inspect_vertical_classes"): 421,
     ("rust/crates/cad-json-projection/src/lib.rs", "apply_inspect_token_budget_map"): 491,
@@ -1584,7 +1576,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "compute_smart_bbox_with_stats_and_kinds"): 328,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "dimension_bbox_points_2d"): 169,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "exact_insert_bbox_mat4_with_clips"): 216,
-    ("rust/crates/cad-scene-ir/src/geometry_core.rs", "expand_insert_boxes_rec"): 155,
     ("rust/crates/cad-scene-ir/src/hatch_table.rs", "build_var_width_quads"): 160,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "detect_graphic_scale_bar"): 159,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "resolve_m_per_cad_with_scene_evidence"): 224,

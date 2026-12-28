@@ -2016,37 +2016,6 @@ pub(crate) struct PslgTitleBlockInput<'a> {
     pub sheet_bbox: Option<&'a BBoxDict>,
 }
 
-/// Level 3 fallback: construct exact PSLG planar arrangement 2-cells from raw linework in the
-/// title-block zone, assign texts by Point-in-Polygon, and extract label-value pairs over
-/// directed right/bottom adjacent faces and stacked top-label -> bottom-value cells.
-#[allow(clippy::too_many_arguments)]
-pub fn extract_pslg_title_block(
-    doc: &CadDocument,
-    ents: &[&EntityType],
-    layer_states: &HashMap<String, LayerState>,
-    texts: &[TextItem],
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
-    sheet_bbox: Option<&BBoxDict>,
-    pslg_budget_capped: &mut bool,
-) -> Option<TitleBlockInfo> {
-    extract_pslg_title_block_with_aliases(
-        &PslgTitleBlockInput {
-            doc,
-            ents,
-            layer_states,
-            texts,
-            do_rot,
-            cos_a,
-            sin_a,
-            sheet_bbox,
-        },
-        None,
-        pslg_budget_capped,
-    )
-}
-
 pub(crate) fn extract_pslg_title_block_with_aliases(
     input: &PslgTitleBlockInput<'_>,
     aliases: Option<&TitleBlockAliasMap>,

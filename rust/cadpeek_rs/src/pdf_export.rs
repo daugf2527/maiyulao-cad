@@ -2052,39 +2052,6 @@ pub fn export_pdf_impl(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn export_pdf_options(
-    path_str: &str,
-    out_path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme_str: &str,
-    bbox_opt: Option<(f64, f64, f64, f64)>,
-    font_path: Option<&str>,
-    ctb_path: Option<&str>,
-    coord_grid: bool,
-    layers: Option<&[String]>,
-    physical: bool,
-    stb_layers: Option<&str>,
-) -> Result<PdfExportOutcome, String> {
-    export_pdf(&PdfExportOpts {
-        path: path_str,
-        out_path: out_path_str,
-        layout: layout_arg,
-        auto_rotate,
-        theme: theme_str,
-        bbox_opt,
-        font_path,
-        ctb_path,
-        coord_grid,
-        layers,
-        physical,
-        stb_layers,
-        shx_dir: None,
-        lines_merge: false,
-    })
-}
-
 struct BuiltPdfDocument {
     doc: Arc<CadDocument>,
     probe: crate::ProbeInfo,

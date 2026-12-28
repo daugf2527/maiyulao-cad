@@ -28,9 +28,9 @@ use crate::batch_frames::{
 };
 use crate::dimensions_scale::StatsOutput;
 use crate::plugin_host::{
-    attach_axis_locations_to_json_with_pack, attach_axis_locations_with_locator,
-    compute_audit_domain_payload, extract_point_locator_with_pack, AxisGridSummary,
-    BoxedPointLocator, DomainAuditFilter, DomainAuditResult,
+    attach_axis_locations_to_json_with_pack, compute_audit_domain_payload,
+    extract_point_locator_with_pack, AxisGridSummary, BoxedPointLocator, DomainAuditFilter,
+    DomainAuditResult,
 };
 use crate::elicitation_eval::{
     self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
@@ -409,54 +409,6 @@ impl<'a> InspectRequest<'a> {
     }
 }
 
-/// Inspect a single layout and return its formatted base JSON value plus full `texts.len()`.
-pub fn inspect_single_layout_base(
-    req: &InspectRequest<'_>,
-    cached: &CachedCadDoc,
-    layout: &str,
-    single_layout: bool,
-) -> Result<(Value, usize), CadError> {
-    inspect_single_layout_base_with_pack(req, cached, layout, single_layout, None)
-}
-
-pub fn inspect_single_layout_base_with_pack(
-    req: &InspectRequest<'_>,
-    cached: &CachedCadDoc,
-    layout: &str,
-    single_layout: bool,
-    pack: Option<&RulePack>,
-) -> Result<(Value, usize), CadError> {
-    let tb_aliases = pack.and_then(rule_pack_ctx::compile_titleblock_aliases_arc);
-    let (res, frames) = inspect_for_output_with_aliases(
-        req.file,
-        cached,
-        InspectOutputOpts {
-            layout,
-            rotate: req.auto_rotate,
-            include_occluded: req.include_occluded,
-            fields: req.fields,
-            include_entities: req.include_entities,
-            single_layout,
-            tb_aliases,
-        },
-    )?;
-    let texts_len = res.texts.len();
-    let val = format_inspect_typed_value(
-        &res,
-        res.doc_id.clone(),
-        &InspectFormatOpts {
-            frames_out: frames.as_ref(),
-            fields: req.fields,
-            full: req.full,
-            max_texts: req.max_texts,
-            include_entities: req.include_entities,
-            native: None,
-        },
-        ContextEnvelope::default(),
-    );
-    Ok((val, texts_len))
-}
-
 /// Inspect a single layout and attach strongly-typed native enrichments, persisted context &
 /// elicitation envelope (via [`SceneSummarySignals::from_inspect`]), and optional token budget.
 pub fn inspect_single_layout_enriched(
@@ -523,25 +475,6 @@ pub fn inspect_single_layout_enriched(
         json_projection::apply_token_budget(&mut val, bt, req.file, false);
     }
     Ok(val)
-}
-
-/// Inspect every target layout for `--layout all` / `layout="all"`, returning the primary
-/// [`InspectOutput`] alongside the canonical multi-layout JSON object (`layouts_inspected`).
-pub fn inspect_all_layouts_base(
-    req: &InspectRequest<'_>,
-    cached: &CachedCadDoc,
-) -> Result<(InspectOutput, Value), CadError> {
-    let (res0, _, top_obj) = inspect_all_layouts_with_frames_and_pack(req, cached, None)?;
-    Ok((res0, top_obj))
-}
-
-pub fn inspect_all_layouts_base_with_pack(
-    req: &InspectRequest<'_>,
-    cached: &CachedCadDoc,
-    pack: Option<&RulePack>,
-) -> Result<(InspectOutput, Value), CadError> {
-    let (res0, _, top_obj) = inspect_all_layouts_with_frames_and_pack(req, cached, pack)?;
-    Ok((res0, top_obj))
 }
 
 fn inspect_single_layout_raw(
@@ -1271,54 +1204,6 @@ pub fn build_audit_layout_value(
         metrics: prepared.metrics,
         signals: prepared.signals,
     })
-}
-
-/// Attach axis locations to a built audit JSON value using its precomputed [`BoxedPointLocator`]
-/// (when available) or extracting the grid with the active [`RulePack`].
-pub fn attach_audit_axes_if_requested(
-    val: &mut Value,
-    with_axes: bool,
-    axis_grid: Option<&BoxedPointLocator>,
-    file: &str,
-    layout: &str,
-    auto_rotate: bool,
-    pack: &RulePack,
-) -> Result<(), CadError> {
-    if !with_axes {
-        return Ok(());
-    }
-    if let Some(grid) = axis_grid {
-        attach_axis_locations_with_locator(val, grid.as_ref());
-    } else {
-        attach_axis_locations_to_json_with_pack(val, file, layout, auto_rotate, Some(pack))?;
-    }
-    Ok(())
-}
-
-/// Compatibility wrapper attaching [`AuditNativeEnrichments`] and optional [`ContextEnvelope`]
-/// onto an existing audit JSON object map via [`build_audit_enablers_and_envelope`].
-pub fn attach_audit_enablers_and_envelope(
-    obj: &mut Map<String, Value>,
-    file: &str,
-    signals: &SceneSummarySignals,
-    metrics: &AuditComplianceMetrics,
-    native_opts: &AuditNativeOpts<'_>,
-    env_opts: &EnvelopeFinalizeOpts<'_>,
-    include_envelope: bool,
-) -> Result<(), CadError> {
-    let (native, envelope) = build_audit_enablers_and_envelope(
-        file,
-        signals,
-        metrics,
-        native_opts,
-        env_opts,
-        include_envelope,
-    )?;
-    merge_typed_into_map(obj, &native);
-    if let Some(env) = envelope {
-        merge_typed_into_map(obj, &env);
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

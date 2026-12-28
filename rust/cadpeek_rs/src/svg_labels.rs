@@ -1976,35 +1976,6 @@ impl<'a> SvgEmitter<'a> {
     }
 }
 
-/// Compatibility shim forwarding to [`export_svg`] for `command_dispatch`.
-#[allow(clippy::too_many_arguments)]
-pub fn export_svg_with_font(
-    path_str: &str,
-    out_svg_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    ctb_path: Option<&str>,
-    layers: Option<&[String]>,
-    font_path: Option<&str>,
-) -> Result<SvgExportOutcome, String> {
-    export_svg(&SvgExportOpts {
-        path: path_str,
-        out_svg_path,
-        layout: layout_arg,
-        auto_rotate,
-        theme,
-        bbox_override,
-        max_px,
-        ctb_path,
-        layers,
-        font_path,
-        shx_dir: None,
-    })
-}
-
 fn write_svg_chunk<W: std::io::Write>(
     w: &mut W,
     total_bytes: &mut usize,
