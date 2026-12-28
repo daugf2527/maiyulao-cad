@@ -442,8 +442,8 @@ pub(super) fn pattern(
     // acadrust's setters transform the definition lines, including base points
     // and dash lengths. Supply unrotated lines at unit scale to both paths.
     let pat = if let Some(lines) = opts.custom_lines {
-        if lines.is_empty() || lines.len() > 64 {
-            return Err("custom hatch pattern_lines must contain 1..64 lines".into());
+        if lines.is_empty() || lines.len() > 1024 {
+            return Err("custom hatch pattern_lines must contain 1..1024 lines".into());
         }
         let mut pat = HatchPattern::new(opts.name.unwrap_or("USER"));
         for line in lines {

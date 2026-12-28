@@ -3486,4 +3486,37 @@ return d.save("mleader_spline_replay.dwg");"#
         assert_eq!(rep["result"]["ok"], json!(true), "{rep}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn decompiler_roundtrips_complex_custom_hatch_over_64_lines() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_hatch_78_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..Default::default() };
+        let res = eval_cad_script(
+            r#"
+const d = new cad.Drawing({ units: "mm" });
+const lines = [];
+for (let i = 0; i < 80; i++) {
+  lines.push({ angle_deg: (i * 3) % 180, base: [i * 0.1, 0], offset: [0, 5], dashes: [2, -1] });
+}
+d.hatch([[0, 0], [50, 0], [50, 50], [0, 50]], { pattern: "COMPLEX80", scale: 1, pattern_lines: lines });
+d.save("hatch80.dwg");
+const doc = cad.open("hatch80.dwg", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec;
+"#,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("decompile failed: {e}"));
+        let code = res["result"]["code"].as_str().expect("code");
+        let rep = eval_cad_script(
+            &format!("{code}\nreturn d.save(\"hatch80_replay.dwg\");"),
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("replay failed: {e}"));
+        assert_eq!(rep["result"]["ok"], json!(true), "{rep}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
