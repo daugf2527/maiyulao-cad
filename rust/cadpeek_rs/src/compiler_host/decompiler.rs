@@ -225,11 +225,24 @@ impl EmitCtx {
         }
     }
 
-    /// `lineweight` and `linetype` options for an ELLIPSE, SPLINE, LEADER,
-    /// DIMENSION or INSERT, the other objects whose stroke `cad.Drawing` draws.
+    /// `lineweight` and `linetype` options for the other objects whose stroke
+    /// `cad.Drawing` draws: ELLIPSE, SPLINE, LEADER, DIMENSION, INSERT, HATCH,
+    /// POINT, WIPEOUT, MULTILEADER and TABLE.
     fn extended_stroke_opt(&mut self, doc: &CadDocument, e: &EntityType) -> String {
         let insert = cad_kernel::as_insert(e).is_some();
-        if !insert && !matches!(e, EntityType::Ellipse(_) | EntityType::Spline(_) | EntityType::Leader(_) | EntityType::Dimension(_)) {
+        let stroked = matches!(
+            e,
+            EntityType::Ellipse(_)
+                | EntityType::Spline(_)
+                | EntityType::Leader(_)
+                | EntityType::Dimension(_)
+                | EntityType::Hatch(_)
+                | EntityType::Point(_)
+                | EntityType::Wipeout(_)
+                | EntityType::MultiLeader(_)
+                | EntityType::Table(_)
+        );
+        if !insert && !stroked {
             return String::new();
         }
         let c = e.common();

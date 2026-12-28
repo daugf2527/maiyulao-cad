@@ -224,7 +224,7 @@ fn hatch_to_js_and_json(
         rec.extend(boundary.clone());
     }
     appearance.options(&mut opts);
-    let line = format!("{}.hatch({boundary}, {opts});", style.target);
+    let line = format!("{}.hatch({boundary}, {});", style.target, js_opts(&opts, style.stroke));
     Some((rec, line))
 }
 
@@ -433,10 +433,11 @@ fn emit_multileader(
             "height": h,
         }),
         format!(
-            "{receiver}.multileader({tips_js}, {at_js}, {}, {{ layer: {}, height: {}{color_opt} }});",
+            "{receiver}.multileader({tips_js}, {at_js}, {}, {{ layer: {}, height: {}{color_opt}{} }});",
             js_str(&text),
             js_str(safe_layer),
-            fmt_num(h)
+            fmt_num(h),
+            style.stroke
         ),
     ))
 }
@@ -460,7 +461,7 @@ pub(super) fn try_emit_extended(
             let pt = fmt_pt(p.location.x, p.location.y).ok_or("Point(invalid)")?;
             Some((
                 json!({ "handle": handle, "type": "point", "layer": raw_layer, "at": [p.location.x, p.location.y] }),
-                format!("{receiver}.point({pt}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
+                format!("{receiver}.point({pt}, {{ layer: {}{color_opt}{} }});", js_str(safe_layer), style.stroke),
             ))
         }
         EntityType::Wipeout(w) => {
@@ -478,7 +479,7 @@ pub(super) fn try_emit_extended(
             let pts_js = fmt_pts(&pts).ok_or("Wipeout(invalid)")?;
             Some((
                 json!({ "handle": handle, "type": "wipeout", "layer": raw_layer, "points": pts }),
-                format!("{receiver}.wipeout({pts_js}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
+                format!("{receiver}.wipeout({pts_js}, {{ layer: {}{color_opt}{} }});", js_str(safe_layer), style.stroke),
             ))
         }
         EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer, style)?),
@@ -536,7 +537,7 @@ pub(super) fn try_emit_extended(
                     "row_height": row_h,
                     "column_widths": widths,
                 }),
-                format!("{receiver}.table({at_js}, {cells_json}, {opts});"),
+                format!("{receiver}.table({at_js}, {cells_json}, {});", js_opts(&opts, style.stroke)),
             ))
         }
         _ => None,

@@ -1990,6 +1990,46 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn decompiler_keeps_the_stroke_of_hatches_points_wipeouts_multileaders_and_tables() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_other_stroke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("DASH_X", [5, -2.5]);
+d.hatch([[0, 0], [10, 0], [10, 10], [0, 10]], { lineweight: 50, linetype: "DASH_X" });
+d.hatch([[0, 20], [10, 20], [10, 30], [0, 30]]);
+d.point(20, 0, { lineweight: 35, linetype: "DASH_X" });
+d.wipeout([[30, 0], [40, 0], [40, 10], [30, 10]], { lineweight: 25 });
+d.multileader([[50, 0]], [60, 10], "A", { height: 2.5, linetype: "DASH_X" });
+d.table([80, 20], [["a", "b"], ["c", "d"]], { row_height: 5, column_width: 10, lineweight: 18, linetype: "DASH_X" });
+d.save("otherstroke.dxf");
+const doc = cad.open("otherstroke.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let line = |head: &str, n: usize| code.lines().filter(|l| l.starts_with(head)).nth(n).unwrap_or_else(|| panic!("no {head} #{n}: {code}"));
+        assert!(line("d.hatch(", 0).contains(r#"lineweight: 50, linetype: "DASH_X"});"#), "{code}");
+        assert!(!line("d.hatch(", 1).contains("lineweight") && !line("d.hatch(", 1).contains("linetype"), "ByLayer stays unwritten: {code}");
+        assert!(line("d.point(", 0).contains(r#"lineweight: 35, linetype: "DASH_X""#), "{code}");
+        assert!(line("d.wipeout(", 0).contains("lineweight: 25"), "{code}");
+        assert!(line("d.multileader(", 0).contains(r#"linetype: "DASH_X""#), "{code}");
+        assert!(line("d.table(", 0).contains(r#"lineweight: 18, linetype: "DASH_X"});"#), "{code}");
+        assert_eq!(code.matches(r#"d.linetype("DASH_X""#).count(), 1, "defined once: {code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn decompiler_keeps_the_stroke_of_inserts_and_dimensions() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_ins_dim_stroke_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
