@@ -22,6 +22,10 @@
 >
 > 👉 [Get started / pricing](https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad) · [Upgrade Plus to Pro with prorated difference](https://aipaypro.net/upgrade?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad)
 
+> **🚀 Sponsored by [TuanTuan AI](https://tuantuan-ai.app/home)** · Open, stable, and cost-effective AI API gateway supporting relay access to popular models including Claude, OpenAI, Gemini, and DeepSeek — priced as low as 7% of official rates.
+>
+> 👉 [Get started / API gateway](https://tuantuan-ai.app/home)
+
 No AutoCAD installed and a DWG file you cannot open? A TianZheng drawing that opens as proxy objects, with walls, doors and windows missing? A DWG you cannot view on a Mac? Need to count doors and valves, measure pipe lengths and room areas, catch faked dimensions, batch-convert hundreds of DWG files to PDF, or have AI draw a floor plan or a pressure-piping weld map from scratch? Hand the drawing to your AI — it reads the geometry, blocks, layers and text directly and works from real numbers, not screenshot guesses. And when it draws, it generates a real DWG/DXF you can open, not an image.
 
 One small file of about 21 MB. No AutoCAD, no ODA, no license fee — open source under `AGPL-3.0-only`. Fully local and offline; drawings never leave your machine.
