@@ -412,6 +412,20 @@ function layoutLabels(labels, obstacles, opts) {
 
 const __DRAWING_CHUNK_SIZE = 2048;
 
+function __appendTextStyle(list, name, opts) {
+  if (typeof name !== "string" || !name.trim()) {
+    throw new CoachError("COACH_INVALID_STYLE", "textStyle name must be a non-empty string");
+  }
+  const o = opts || {};
+  __checkKeys("textStyle", opts, ["font_file", "bigfont_file", "big_font_file", "width_factor"]);
+  const spec = { name: name };
+  if (typeof o.font_file === "string") spec.font_file = o.font_file;
+  if (typeof o.bigfont_file === "string") spec.bigfont_file = o.bigfont_file;
+  if (typeof o.big_font_file === "string") spec.bigfont_file = o.big_font_file;
+  if (__isFiniteNum(o.width_factor)) spec.width_factor = o.width_factor;
+  list.push(spec);
+}
+
 class Drawing {
   constructor(opts) {
     __checkKeys("Drawing", opts, [
@@ -606,17 +620,7 @@ class Drawing {
   }
 
   textStyle(name, opts) {
-    if (typeof name !== "string" || !name.trim()) {
-      throw new CoachError("COACH_INVALID_STYLE", "textStyle name must be a non-empty string");
-    }
-    const o = opts || {};
-    __checkKeys("textStyle", opts, ["font_file", "bigfont_file", "big_font_file", "width_factor"]);
-    const spec = { name: name };
-    if (typeof o.font_file === "string") spec.font_file = o.font_file;
-    if (typeof o.bigfont_file === "string") spec.bigfont_file = o.bigfont_file;
-    if (typeof o.big_font_file === "string") spec.bigfont_file = o.big_font_file;
-    if (__isFiniteNum(o.width_factor)) spec.width_factor = o.width_factor;
-    this._textStyles.push(spec);
+    __appendTextStyle(this._textStyles, name, opts);
     return this;
   }
 
@@ -1269,7 +1273,7 @@ class Drawing {
 
   table(at, cells, opts) {
     const o = opts || {};
-    __checkKeys("table", opts, ["row_height", "column_width", "column_widths"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("table", opts, ["row_height", "column_width", "column_widths", "text_height", "style"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "table",
       at: __checkPt(at, "table.at"),
@@ -1278,6 +1282,8 @@ class Drawing {
     };
     if (Array.isArray(o.column_widths)) ent.column_widths = o.column_widths;
     else ent.column_width = __checkPos(o.column_width, "table.column_width");
+    if (o.text_height !== undefined) ent.text_height = __checkPos(o.text_height, "table.text_height");
+    if (o.style) ent.style = String(o.style);
     this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
@@ -1791,6 +1797,7 @@ class EditTransaction {
     this._aliases = new Set();
     this._layers = [];
     this._blocks = [];
+    this._textStyles = [];
     this._nextRefId = 1;
     this._protect = null;
     this._undoStack = [];
@@ -1814,6 +1821,7 @@ class EditTransaction {
       aliases: Array.from(this._aliases),
       layers: this._layers.slice(),
       blocks: this._blocks.slice(),
+      textStyles: __cloneSpecValue(this._textStyles),
       nextRefId: this._nextRefId,
       protect: this._cloneProtect(),
     };
@@ -1824,6 +1832,7 @@ class EditTransaction {
     this._aliases = new Set(state.aliases);
     this._layers = state.layers.slice();
     this._blocks = state.blocks.slice();
+    this._textStyles = __cloneSpecValue(state.textStyles || []);
     this._nextRefId = state.nextRefId;
     this._protect = state.protect
       ? {
@@ -1924,6 +1933,14 @@ class EditTransaction {
     const self = this;
     return this._withStep(function () {
       __appendBlock(self._blocks, self._units, name, builderOrEntities, opts);
+      return self;
+    });
+  }
+
+  textStyle(name, opts) {
+    const self = this;
+    return this._withStep(function () {
+      __appendTextStyle(self._textStyles, name, opts);
       return self;
     });
   }
@@ -2167,6 +2184,7 @@ class EditTransaction {
     };
     if (this._layers.length > 0) tx.layers = this._layers;
     if (this._blocks.length > 0) tx.blocks = this._blocks;
+    if (this._textStyles.length > 0) tx.text_styles = __cloneSpecValue(this._textStyles);
     if (o.strict === true || o.strict_lossless === true) {
       tx.strict = true;
       tx.allow_lossy = false;

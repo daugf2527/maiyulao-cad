@@ -3407,6 +3407,13 @@ pub fn export_frames_unified_with_cad_rs(
             }
         }
 
+        if Path::new(path_str)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            crate::drawing::settings::restore_default_standard_text_style_if_empty(&mut sub_doc);
+        }
         if is_dwg {
             crate::writeback::sanitize_doc_for_dwg_write(&mut sub_doc);
         }

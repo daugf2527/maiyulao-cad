@@ -246,7 +246,7 @@ declare namespace cad {
     mtext(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }), opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }): this;
     leader(points: PtLike[], opts?: CommonOpts & { style?: string; arrow?: boolean }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: CommonOpts & { height?: number; arrow_size?: number }): this;
-    table(at: PtLike, cells: string[][], opts: CommonOpts & { row_height: number; column_width?: number; column_widths?: number[] }): this;
+    table(at: PtLike, cells: string[][], opts: CommonOpts & { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
     linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
     alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
@@ -285,6 +285,7 @@ declare namespace cad {
 
   class EditTransaction {
     layer(name: string, opts?: { color?: number; rgb?: [number, number, number]; linetype?: string; lineweight?: number | string; transparency?: number | string; plot?: boolean }): this;
+    textStyle(name: string, opts?: { font_file?: string; bigfont_file?: string; big_font_file?: string; width_factor?: number }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
     /** `layout` in the spec names an existing sheet. Without it the object goes to Model. */
     add(entitySpec: object): this;
@@ -308,7 +309,7 @@ declare namespace cad {
     mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; layer?: string; style?: string }): this;
     leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
-    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; layer?: string; color?: number }): this;
+    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;
     linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
     alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;

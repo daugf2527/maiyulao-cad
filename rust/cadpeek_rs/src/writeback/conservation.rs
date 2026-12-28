@@ -217,6 +217,43 @@ fn same_attribute_alignment(
     same_alignment_point(used, point(a), point(b))
 }
 
+pub(crate) fn is_table_roundtrip_xdict(doc: &CadDocument, dict_handle: Handle) -> bool {
+    use acadrust::objects::ObjectType;
+    let Some(ObjectType::Dictionary(dict)) = doc.objects.get(&dict_handle) else {
+        return false;
+    };
+    if dict.entries.len() != 1 {
+        return false;
+    }
+    let Some(rec_h) = dict.get("ACAD_XREC_ROUNDTRIP") else {
+        return false;
+    };
+    let Some(ObjectType::XRecord(rec)) = doc.objects.get(&rec_h) else {
+        return false;
+    };
+    rec.entries.iter().any(|entry| {
+        entry.code == 102 && entry.value.as_string() == Some("ACAD_ROUNDTRIP_2008_TABLE_ENTITY")
+    })
+}
+
+pub(crate) fn normalize_table_roundtrip_common<'a>(
+    actual_doc: &CadDocument,
+    expected: &EntityType,
+    actual: &'a EntityCommon,
+) -> std::borrow::Cow<'a, EntityCommon> {
+    if matches!(expected, EntityType::Table(_))
+        && expected.common().xdictionary_handle.is_none()
+        && actual
+            .xdictionary_handle
+            .is_some_and(|h| is_table_roundtrip_xdict(actual_doc, h))
+    {
+        let mut norm = actual.clone();
+        norm.xdictionary_handle = None;
+        return std::borrow::Cow::Owned(norm);
+    }
+    std::borrow::Cow::Borrowed(actual)
+}
+
 pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
     same_owned(a, b, a.owner_handle)
 }

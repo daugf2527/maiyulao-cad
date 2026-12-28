@@ -305,3 +305,59 @@ pub(super) fn same_object(a: &ObjectType, b: &ObjectType) -> bool {
     }
     same
 }
+
+pub(super) fn same_recompose_record(
+    expected: &CadDocument,
+    actual: &CadDocument,
+    handle: Handle,
+    obj: &ObjectType,
+    saved: &ObjectType,
+) -> bool {
+    use acadrust::objects::{XRecord, XRecordValue};
+    let Some(expected_rec) = expected
+        .named_objects_dictionary()
+        .and_then(|d| d.get("ACDB_RECOMPOSE_DATA"))
+    else {
+        return false;
+    };
+    if handle != expected_rec || actual.dwg_source_version.is_some() {
+        return false;
+    }
+    let (ObjectType::XRecord(x), ObjectType::XRecord(y)) = (obj, saved) else {
+        return false;
+    };
+    if x.owner != y.owner
+        || x.reactors != y.reactors
+        || x.xdictionary_handle != y.xdictionary_handle
+        || x.cloning_flags != y.cloning_flags
+        || !x.entries_complete
+        || !y.entries_complete
+    {
+        return false;
+    }
+    let parse_handles = |rec: &XRecord| -> Option<Vec<Handle>> {
+        let (first, rest) = rec.entries.split_first()?;
+        if first.code != 90 || !matches!(first.value, XRecordValue::Int32(1)) {
+            return None;
+        }
+        rest.iter()
+            .map(|e| match (e.code, &e.value) {
+                (330, XRecordValue::Handle(h)) => Some(*h),
+                _ => None,
+            })
+            .collect()
+    };
+    let (Some(exp_handles), Some(act_handles)) = (parse_handles(x), parse_handles(y)) else {
+        return false;
+    };
+    let kept_ok = exp_handles.iter().all(|h| {
+        let still_alive = expected.objects.contains_key(h) || expected.get_entity(*h).is_some();
+        !still_alive || act_handles.contains(h)
+    });
+    let added_ok = act_handles.iter().all(|h| {
+        exp_handles.contains(h)
+            || matches!(actual.get_entity(*h), Some(EntityType::Table(_)))
+            || matches!(actual.objects.get(h), Some(ObjectType::TableStyle(_)))
+    });
+    kept_ok && added_ok
+}
