@@ -46,6 +46,8 @@ struct EntityMeta<'a> {
     raw_layer: &'a str,
     appearance: Appearance,
     is_top_level: bool,
+    /// `lineweight` / `linetype` options the object sets itself.
+    stroke: &'a str,
 }
 
 struct BlockEmitOut<'a> {
@@ -223,10 +225,11 @@ impl EmitCtx {
         }
     }
 
-    /// `lineweight` and `linetype` options for an ELLIPSE, SPLINE or LEADER,
-    /// the extended entities whose stroke `cad.Drawing` draws.
+    /// `lineweight` and `linetype` options for an ELLIPSE, SPLINE, LEADER,
+    /// DIMENSION or INSERT, the other objects whose stroke `cad.Drawing` draws.
     fn extended_stroke_opt(&mut self, doc: &CadDocument, e: &EntityType) -> String {
-        if !matches!(e, EntityType::Ellipse(_) | EntityType::Spline(_) | EntityType::Leader(_)) {
+        let insert = cad_kernel::as_insert(e).is_some();
+        if !insert && !matches!(e, EntityType::Ellipse(_) | EntityType::Spline(_) | EntityType::Leader(_) | EntityType::Dimension(_)) {
             return String::new();
         }
         let c = e.common();
@@ -781,12 +784,14 @@ struct DimEmitCtx<'a> {
     handle: &'a str,
     layer: &'a str,
     appearance: Appearance,
+    /// `lineweight` / `linetype` options the dimension sets itself.
+    stroke: &'a str,
     entities_json: &'a mut Vec<Value>,
     code: &'a mut String,
 }
 
 fn emit_linear_dim(dl: &acadrust::entities::DimensionLinear, ctx: &mut DimEmitCtx<'_>) -> bool {
-    let color_opt = ctx.appearance.js();
+    let color_opt = ctx.appearance.js() + ctx.stroke;
     let rot_deg = dl.rotation.to_degrees().rem_euclid(360.0);
     let theta = if rot_deg > 0.0 && rot_deg < 360.0 {
         rot_deg.to_radians()
@@ -836,7 +841,7 @@ fn emit_linear_dim(dl: &acadrust::entities::DimensionLinear, ctx: &mut DimEmitCt
 }
 
 fn emit_aligned_dim(da: &acadrust::entities::DimensionAligned, ctx: &mut DimEmitCtx<'_>) -> bool {
-    let color_opt = ctx.appearance.js();
+    let color_opt = ctx.appearance.js() + ctx.stroke;
     let (dx, dy) = (da.second_point.x - da.first_point.x, da.second_point.y - da.first_point.y);
     let len = dx.hypot(dy);
     let mut rec = json!({
@@ -881,7 +886,7 @@ fn emit_radial_dim(
 ) -> bool {
     let (center, target) = pts;
     let offset = leader_len.max(0.0);
-    let color_opt = ctx.appearance.js();
+    let color_opt = ctx.appearance.js() + ctx.stroke;
     let mut rec = json!({
         "handle": ctx.handle,
         "type": "dimension",
@@ -913,14 +918,15 @@ pub(super) fn decompile_dimension_entity(
     d: &acadrust::entities::Dimension,
     handle: &str,
     layer: &str,
-    color: Option<u8>,
+    style: &super::decompiler_ext::ExtStyle<'_>,
     entities_json: &mut Vec<Value>,
     code: &mut String,
 ) -> bool {
     let mut ctx = DimEmitCtx {
         handle,
         layer,
-        appearance: Appearance::new(&d.base().common, color),
+        appearance: Appearance::new(&d.base().common, style.color),
+        stroke: style.stroke,
         entities_json,
         code,
     };
@@ -938,7 +944,7 @@ pub(super) fn decompile_dimension_entity(
                 da,
                 ctx.handle,
                 ctx.layer,
-                ctx.appearance,
+                (ctx.appearance, ctx.stroke),
                 ctx.entities_json,
                 ctx.code,
             )
@@ -1464,6 +1470,7 @@ fn emit_block_member(
             emitted = emit_attdef_in_block(doc, ad, block_key, ctx, body);
         } else if cad_kernel::as_insert(ent).is_some() {
             let mut none_json = None;
+            let stroke = ctx.extended_stroke_opt(doc, ent);
             let mut target = EmitTarget {
                 entities_json: &mut none_json,
                 code: body,
@@ -1476,6 +1483,7 @@ fn emit_block_member(
                     raw_layer: &ec.layer,
                     appearance: Appearance::new(ec, explicit_entity_aci(ec)),
                     is_top_level: false,
+                    stroke: &stroke,
                 },
                 ctx,
                 &mut target,
@@ -1635,11 +1643,12 @@ fn emit_single_entity(
         }
         EntityType::Dimension(d) => {
             let mut tmp = Vec::new();
+            let stroke = ctx.extended_stroke_opt(doc, e);
             let ok = decompile_dimension_entity(
                 d.as_ref(),
                 &handle,
                 &safe_layer,
-                color,
+                &super::decompiler_ext::ExtStyle { target: "d", color, stroke: &stroke },
                 &mut tmp,
                 code,
             );
@@ -1652,12 +1661,14 @@ fn emit_single_entity(
                 ctx.skip("Dimension(unsupported)");
             }
         }
-        other => match super::decompiler_ext::try_emit_extended(
+        other => {
+            let stroke = ctx.extended_stroke_opt(doc, other);
+            match super::decompiler_ext::try_emit_extended(
             other,
             &handle,
             raw_layer,
             &safe_layer,
-            &super::decompiler_ext::ExtStyle { target: "d", color, stroke: &ctx.extended_stroke_opt(doc, other) },
+            &super::decompiler_ext::ExtStyle { target: "d", color, stroke: &stroke },
             entities_json,
             code,
         ) {
@@ -1672,6 +1683,7 @@ fn emit_single_entity(
                         raw_layer,
                         appearance,
                         is_top_level: true,
+                        stroke: &stroke,
                     },
                     ctx,
                     target,
@@ -1679,7 +1691,8 @@ fn emit_single_entity(
                     ctx.emitted_count += 1;
                 }
             }
-        },
+        }
+        }
     }
 }
 
@@ -1689,8 +1702,8 @@ fn emit_insert_or_skip(
     ctx: &mut EmitCtx,
     target: &mut EmitTarget<'_>,
 ) -> bool {
-    let EntityMeta { target: receiver, handle, raw_layer, appearance, is_top_level } = meta;
-    let color_opt = appearance.js();
+    let EntityMeta { target: receiver, handle, raw_layer, appearance, is_top_level, stroke } = meta;
+    let color_opt = appearance.js() + stroke;
     let entities_json = &mut *target.entities_json;
     let code = &mut *target.code;
     let Some(ins) = cad_kernel::as_insert(e) else {

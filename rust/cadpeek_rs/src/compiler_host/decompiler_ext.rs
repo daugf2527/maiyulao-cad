@@ -556,7 +556,7 @@ pub(super) fn decompile_angular_3pt_dim(
     da: &acadrust::entities::DimensionAngular3Pt,
     handle: &str,
     layer: &str,
-    appearance: Appearance,
+    (appearance, stroke): (Appearance, &str),
     entities_json: &mut Vec<Value>,
     code: &mut String,
 ) -> bool {
@@ -592,7 +592,7 @@ pub(super) fn decompile_angular_3pt_dim(
         fmt_num(p2.x),
         fmt_num(p2.y),
         fmt_num(offset),
-        appearance.js(),
+        appearance.js() + stroke,
     );
     true
 }

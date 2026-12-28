@@ -2000,6 +2000,46 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn decompiler_keeps_the_stroke_of_inserts_and_dimensions() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_ins_dim_stroke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("HIDDEN_X", [5, -2.5]);
+d.block("TAG", (b) => { b.circle(0, 0, 5); });
+d.insert("TAG", 50, 0, { lineweight: 50, linetype: "HIDDEN_X" });
+d.insert("TAG", 80, 0);
+d.linearDim([0, 0], [20, 0], { offset: 5, lineweight: 35 });
+d.alignedDim([0, 20], [20, 30], { offset: 5, linetype: "HIDDEN_X" });
+d.angularDim([0, 50], [20, 50], [0, 70], { offset: 10, lineweight: 25 });
+d.save("insdimstroke.dxf");
+const doc = cad.open("insdimstroke.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let line = |head: &str, n: usize| code.lines().filter(|l| l.starts_with(head)).nth(n).unwrap_or_else(|| panic!("no {head} #{n}: {code}"));
+        assert!(line("d.insert(", 0).contains(r#"lineweight: 50, linetype: "HIDDEN_X""#), "{code}");
+        assert!(!line("d.insert(", 1).contains("lineweight") && !line("d.insert(", 1).contains("linetype"), "ByLayer stays unwritten: {code}");
+        let dim = |mode: &str| line(&format!("d.raw({{ type: \"dimension\", mode: \"{mode}\""), 0);
+        assert!(dim("linear").contains("lineweight: 35"), "{code}");
+        assert!(dim("aligned").contains(r#"linetype: "HIDDEN_X""#), "{code}");
+        assert!(dim("angular").contains("lineweight: 25"), "{code}");
+        assert_eq!(code.matches(r#"d.linetype("HIDDEN_X""#).count(), 1, "defined once: {code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();
         let mut lt = acadrust::tables::LineType::new("TOO_LONG");
@@ -2044,8 +2084,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         );
         let mut entities_json = Vec::new();
         let mut code = String::new();
-        assert!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", Some(1), &mut entities_json, &mut code));
-        assert!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", None, &mut entities_json, &mut code));
+        assert!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", &decompiler_ext::ExtStyle { target: "d", color: Some(1), stroke: "" }, &mut entities_json, &mut code));
+        assert!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut entities_json, &mut code));
         assert!(code.contains("mode: \"radius\""));
         assert!(code.contains("from: [10, 20], to: [15, 20]"));
         assert!(code.contains("color: 1"));
