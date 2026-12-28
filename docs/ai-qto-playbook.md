@@ -72,13 +72,16 @@
     layer: WALL_LAYERS,          // 目标墙/饰面图层
     against_layer: BASE_WALLS,   // 可选：叠加比对的土建/基准墙图层
     parallel_gap: [40, 350],     // 按当前图纸单位填入目标双线墙厚度区间，如 mm 单位 [40, 350]
-    max_cap_len: 350,            // 剔除端头封闭短tick线（<= 350mm），不误计入墙长
+    max_cap_len: 350,            // 原生长度 <= 350mm 的线列为端头候选（按裁剪前长度判定，bbox 切短的长墙线不受影响）
     against_max_gap: 350,        // 跨层贴合判距（饰面是否紧贴土建墙面）
     bbox: WORK_BBOX
   });
   ```
 - [ ] **2. 读懂返回指标并与实际构件对齐**：
-  - `short_cap_len`：被分离的门窗洞侧端头封口短线，通常**不应算作墙中心线长**；
+  - `short_cap_len`：**按长度筛出的端头候选**（判定用线段裁剪前的原生长度，`bbox` 把长墙线切短不会让它变成候选），并非都是真封口：
+    - `short_cap_bridged_len`：两端都接到同层横向线的短线，即门窗洞侧/墙端**真封口**，通常**不应算作墙中心线长**，只扣这一项；
+    - `short_cap_dangling_len`（一端相接的 tick/短垛）与 `short_cap_isolated_len`（孤立短线，如独立短墙、设备短边）**不要直接当端头剔除**，需结合图层与大样人工复核；
+  - `clipped_len` / `clipped_src_len`：被 `bbox` 裁剪的线在窗口内/裁剪前的长度；`clip_short_len` 是被分区边界切成 `<= max_cap_len` 的长线残段，**已计入** `unique_len`，分区汇总时各区 `unique_len` 直接相加即等于整图，不要再扣；
   - `collinear_dup_len`：同层完全或部分重画的共线冗余线长（已自动去重，不参与后续计长）。去重只在两段实际重叠区间内按 `collinear_tol` 对称判定，结果与绘制顺序、端点方向无关；不会把容差内的间隙补成实长，也不会沿近平行线链式传递合并，因此恒有 `unique_len <= main_len`；
   - `paired_centerline_approx_len`（`= 0.5 * paired_face_len`）：双线平行的墙体近似单道轴线长度；
     - 对**砌体/双面粉刷/双面乳胶漆隔墙**：`总墙面毛长 ≈ 2 × paired_centerline_approx_len + 单面处理逻辑`；

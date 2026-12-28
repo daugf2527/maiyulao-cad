@@ -138,6 +138,9 @@ fn hatch_entities_union_perimeter_segment_relations_and_viewports_work_end_to_en
     assert!((got["merged"]["perimeter"].as_f64().unwrap() - 960.0).abs() < 1e-4, "{}", got["merged"]);
 
     assert!((got["segRel"]["short_cap_len"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+    // Both 100-long caps join the y=500 and y=600 faces: genuine closing caps.
+    assert!((got["segRel"]["short_cap_bridged_len"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+    assert_eq!(got["segRel"]["short_cap_isolated_count"].as_u64(), Some(0));
     assert!((got["segRel"]["collinear_dup_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
     assert!((got["segRel"]["paired_centerline_approx_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
     assert!((got["segRel"]["unpaired_len"].as_f64().unwrap() - 300.0).abs() < 1e-6);
@@ -212,4 +215,54 @@ fn segment_relations_dedup_is_order_independent_and_never_bridges_gaps() {
     for key in ["ab", "gap", "chain", "dup"] {
         assert!(f(key, 1) <= f(key, 0), "unique_len must not exceed main_len: {key} {got}");
     }
+}
+
+/// #880: a single long line measured through a narrow `bbox` must not turn into a short cap,
+/// and zone-by-zone lengths must add up to the whole-drawing length. Contrasts: a genuine
+/// closing cap stays a bridged cap, a free-standing short line is flagged isolated.
+#[test]
+fn segment_relations_bbox_clip_keeps_long_line_out_of_short_caps() {
+    let ws = hermetic_tempdir();
+    let got = eval(
+        ws.path(),
+        r#"
+        const d = new cad.Drawing();
+        d.line(0, 0, 1000, 0);
+        d.save("solo.dxf");
+        const doc = cad.open("solo.dxf");
+        const zoneA = doc.segmentRelations({ max_cap_len: 100, bbox: [0, -1, 80, 1] });
+        const zoneB = doc.segmentRelations({ max_cap_len: 100, bbox: [80, -1, 1000, 1] });
+        const whole = doc.segmentRelations({ max_cap_len: 100 });
+
+        const b = new cad.Drawing();
+        b.line(0, 0, 1000, 0);
+        b.line(0, 50, 1000, 50);
+        b.line(0, 0, 0, 50);
+        b.line(1000, 0, 1000, 50);
+        b.line(0, 500, 60, 500);
+        b.save("band.dxf");
+        const band = cad.open("band.dxf").segmentRelations({ max_cap_len: 100 });
+        return { zoneA, zoneB, whole, band };
+        "#,
+    );
+    let num = |v: &Value, k: &str| v[k].as_f64().unwrap_or_else(|| panic!("{k} missing: {v}"));
+    let za = &got["zoneA"];
+    assert!((num(za, "raw_len") - 80.0).abs() < 1e-6, "{za}");
+    assert!(num(za, "short_cap_len").abs() < 1e-6, "{za}");
+    assert!((num(za, "unique_len") - 80.0).abs() < 1e-6, "{za}");
+    assert!((num(za, "clipped_src_len") - 1000.0).abs() < 1e-6, "{za}");
+    assert!((num(za, "clip_short_len") - 80.0).abs() < 1e-6, "{za}");
+    let zb = &got["zoneB"];
+    assert!((num(zb, "unique_len") - 920.0).abs() < 1e-6, "{zb}");
+    assert!(num(zb, "clip_short_len").abs() < 1e-6, "{zb}");
+    let whole = &got["whole"];
+    assert!((num(whole, "unique_len") - 1000.0).abs() < 1e-6, "{whole}");
+    assert_eq!(whole["clipped_count"].as_u64(), Some(0), "{whole}");
+    assert!((num(za, "unique_len") + num(zb, "unique_len") - num(whole, "unique_len")).abs() < 1e-6);
+
+    let band = &got["band"];
+    assert!((num(band, "short_cap_len") - 160.0).abs() < 1e-6, "{band}");
+    assert!((num(band, "short_cap_bridged_len") - 100.0).abs() < 1e-6, "{band}");
+    assert!((num(band, "short_cap_isolated_len") - 60.0).abs() < 1e-6, "{band}");
+    assert!((num(band, "unique_len") - 2000.0).abs() < 1e-6, "{band}");
 }

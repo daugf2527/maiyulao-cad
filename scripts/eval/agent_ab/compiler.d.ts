@@ -200,7 +200,20 @@ declare namespace cad {
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
   interface SegmentRelationMetrics {
-    raw_count: number; raw_len: number; short_cap_count: number; short_cap_len: number;
+    raw_count: number; raw_len: number;
+    /** Short-cap **candidates**: source (pre-`bbox`) length <= `max_cap_len`. A long segment the
+     *  `bbox` cut short is never a candidate; it stays in `main_*`/`unique_*` (see `clip_short_*`). */
+    short_cap_count: number; short_cap_len: number;
+    /** Candidates whose both ends touch a transverse same-layer segment: genuine closing caps. */
+    short_cap_bridged_count: number; short_cap_bridged_len: number;
+    /** Candidates with exactly one end on a transverse same-layer segment (ticks, stubs). */
+    short_cap_dangling_count: number; short_cap_dangling_len: number;
+    /** Free-standing short lines: neither end touches a transverse same-layer segment. */
+    short_cap_isolated_count: number; short_cap_isolated_len: number;
+    /** Segments the `bbox` trimmed: length kept inside and their native length before clipping. */
+    clipped_count: number; clipped_len: number; clipped_src_len: number;
+    /** Long segments left `<= max_cap_len` only by `bbox` clipping (kept in `main_*`/`unique_*`). */
+    clip_short_count: number; clip_short_len: number;
     main_count: number; main_len: number; unique_count: number; unique_len: number;
     collinear_dup_len: number; paired_face_len: number; paired_centerline_approx_len: number;
     unpaired_len: number; against_matched_len: number; against_unmatched_len: number;

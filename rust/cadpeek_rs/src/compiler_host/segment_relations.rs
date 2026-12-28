@@ -1,6 +1,12 @@
 //! Pure Euclidean 2D segment relation analysis (`doc.segmentRelations(opts)`):
 //! - Optional bbox clipping (`Liang-Barsky`),
-//! - Short-cap separation (`length <= max_cap_len`),
+//! - Short-cap candidate separation by the segment's **native** (pre-clip) length
+//!   (`source length <= max_cap_len`). A long segment shortened only because the `bbox` cut
+//!   it stays a main segment, so per-zone lengths add up to the whole (`#880`); such cut
+//!   stubs are reported on their own as `clip_short_*`,
+//! - Endpoint topology of each short-cap candidate on its own layer (`short_cap_bridged_*`
+//!   closes two transverse strands, `short_cap_dangling_*` touches one, `short_cap_isolated_*`
+//!   touches none), judged on the unclipped drawing,
 //! - Same-layer collinear overlap deduplication (`<= collinear_tol`): a symmetric test on the
 //!   actual overlap of two pieces, applied as an order-independent greedy representative cover
 //!   (no transitive chaining, no gap bridging, so `unique_len <= main_len`),
@@ -26,7 +32,12 @@ struct SegVec {
     b: [f64; 2],
     ux: f64,
     uy: f64,
+    /// Length inside the analysis window (after `bbox` clipping).
     len: f64,
+    /// Native length of the source segment before any `bbox` clipping.
+    src_len: f64,
+    /// `true` when the `bbox` trimmed part of the source segment away.
+    clipped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -48,12 +59,61 @@ struct LayerAccum {
     raw_len: f64,
     short_cap_count: usize,
     short_cap_len: f64,
+    short_cap_bridged_count: usize,
+    short_cap_bridged_len: f64,
+    short_cap_dangling_count: usize,
+    short_cap_dangling_len: f64,
+    short_cap_isolated_count: usize,
+    short_cap_isolated_len: f64,
+    clipped_count: usize,
+    clipped_len: f64,
+    clipped_src_len: f64,
+    clip_short_count: usize,
+    clip_short_len: f64,
     main_count: usize,
     main_len: f64,
     unique_count: usize,
     unique_len: f64,
     paired_face_len: f64,
     against_matched_len: f64,
+}
+
+impl LayerAccum {
+    fn add(&mut self, o: &LayerAccum) {
+        self.raw_count += o.raw_count;
+        self.raw_len += o.raw_len;
+        self.short_cap_count += o.short_cap_count;
+        self.short_cap_len += o.short_cap_len;
+        self.short_cap_bridged_count += o.short_cap_bridged_count;
+        self.short_cap_bridged_len += o.short_cap_bridged_len;
+        self.short_cap_dangling_count += o.short_cap_dangling_count;
+        self.short_cap_dangling_len += o.short_cap_dangling_len;
+        self.short_cap_isolated_count += o.short_cap_isolated_count;
+        self.short_cap_isolated_len += o.short_cap_isolated_len;
+        self.clipped_count += o.clipped_count;
+        self.clipped_len += o.clipped_len;
+        self.clipped_src_len += o.clipped_src_len;
+        self.clip_short_count += o.clip_short_count;
+        self.clip_short_len += o.clip_short_len;
+        self.main_count += o.main_count;
+        self.main_len += o.main_len;
+        self.unique_count += o.unique_count;
+        self.unique_len += o.unique_len;
+        self.paired_face_len += o.paired_face_len;
+        self.against_matched_len += o.against_matched_len;
+    }
+}
+
+/// Topological role of a short-cap candidate, read from how many of its endpoints touch a
+/// transverse (non-parallel) segment on the same layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapTopology {
+    /// Both endpoints touch transverse strands: a genuine closing cap between two runs.
+    Bridged,
+    /// Exactly one endpoint touches: a tick or stub hanging off one run.
+    Dangling,
+    /// Neither endpoint touches anything: a free-standing short line, not an end cap.
+    Isolated,
 }
 
 fn parse_nonneg_f64(opts: &Map<String, Value>, key: &str) -> Result<Option<f64>, CadError> {
@@ -182,6 +242,10 @@ fn clip_segment_bbox(
 }
 
 fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
+    let src_len = (s.x2 - s.x1).hypot(s.y2 - s.y1);
+    if src_len <= 1e-12 || !src_len.is_finite() {
+        return None;
+    }
     let (a, b) = match bbox {
         Some(bb) => clip_segment_bbox([s.x1, s.y1], [s.x2, s.y2], bb)?,
         None => ([s.x1, s.y1], [s.x2, s.y2]),
@@ -192,6 +256,10 @@ fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
     if len <= 1e-12 || !len.is_finite() {
         return None;
     }
+    // Relative tolerance: Liang-Barsky reproduces an uncut segment exactly (t0 = 0, t1 = 1),
+    // so any shortfall beyond rounding means the window really trimmed it.
+    let clipped = len < src_len - 1e-9 * src_len.max(1.0);
+    let len = if clipped { len } else { src_len };
     let (ux_raw, uy_raw) = (dx / len, dy / len);
     // Canonical orientation: `a -> b` always points along +x (or +y when vertical), so the
     // drawing direction of an entity never changes any downstream result.
@@ -205,7 +273,21 @@ fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
         ux,
         uy,
         len,
+        src_len,
+        clipped,
     })
+}
+
+fn point_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= 1e-24 {
+        0.0
+    } else {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+    };
+    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
 }
 
 fn build_rtree(segs: &[SegVec], pad: f64) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
@@ -425,6 +507,8 @@ fn deduplicate_collinear(main: &[SegVec], cfg: &RelationsCfg) -> Vec<SegVec> {
                 ux: s.ux,
                 uy: s.uy,
                 len: t1 - t0,
+                src_len: s.src_len,
+                clipped: s.clipped,
             });
         }
         kept[i] = pieces;
@@ -538,6 +622,17 @@ fn format_layer_json(acc: &LayerAccum) -> Value {
         "raw_len": acc.raw_len,
         "short_cap_count": acc.short_cap_count,
         "short_cap_len": acc.short_cap_len,
+        "short_cap_bridged_count": acc.short_cap_bridged_count,
+        "short_cap_bridged_len": acc.short_cap_bridged_len,
+        "short_cap_dangling_count": acc.short_cap_dangling_count,
+        "short_cap_dangling_len": acc.short_cap_dangling_len,
+        "short_cap_isolated_count": acc.short_cap_isolated_count,
+        "short_cap_isolated_len": acc.short_cap_isolated_len,
+        "clipped_count": acc.clipped_count,
+        "clipped_len": acc.clipped_len,
+        "clipped_src_len": acc.clipped_src_len,
+        "clip_short_count": acc.clip_short_count,
+        "clip_short_len": acc.clip_short_len,
         "main_count": acc.main_count,
         "main_len": acc.main_len,
         "unique_count": acc.unique_count,
@@ -551,36 +646,132 @@ fn format_layer_json(acc: &LayerAccum) -> Value {
     })
 }
 
+/// Classifies how many endpoints of each short-cap candidate touch a transverse segment of
+/// the same layer. Judged on the **unclipped** source geometry so a `bbox` edge never invents
+/// or removes a connection; parallel neighbours (duplicates, collinear continuations) do not
+/// count, because a closing cap joins strands across their direction.
+fn classify_cap_topology(
+    segs: &[FlatSegment],
+    candidates: &[usize],
+    cfg: &RelationsCfg,
+) -> Vec<CapTopology> {
+    let tol = cfg.collinear_tol;
+    let full: Vec<Option<SegVec>> = segs.iter().map(|fs| make_seg_vec(fs, None)).collect();
+    let items: Vec<_> = full
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, sv)| {
+            let s = sv.as_ref()?;
+            Some(GeomWithData::new(
+                Rectangle::from_corners(
+                    [s.a[0].min(s.b[0]) - tol, s.a[1].min(s.b[1]) - tol],
+                    [s.a[0].max(s.b[0]) + tol, s.a[1].max(s.b[1]) + tol],
+                ),
+                idx,
+            ))
+        })
+        .collect();
+    let tree = RTree::bulk_load(items);
+    candidates
+        .iter()
+        .map(|&k| {
+            let Some(cap) = full[k].as_ref() else {
+                return CapTopology::Isolated;
+            };
+            let touches = |p: [f64; 2]| {
+                let env = AABB::from_corners([p[0] - tol, p[1] - tol], [p[0] + tol, p[1] + tol]);
+                tree.locate_in_envelope_intersecting(env).any(|entry| {
+                    let j = entry.data;
+                    let Some(other) = full[j].as_ref().filter(|_| j != k) else {
+                        return false;
+                    };
+                    other.layer_low == cap.layer_low
+                        && (cap.ux * other.ux + cap.uy * other.uy).abs() < cfg.cos_tol
+                        && point_segment_distance(p, other.a, other.b) <= tol
+                })
+            };
+            match (touches(cap.a), touches(cap.b)) {
+                (true, true) => CapTopology::Bridged,
+                (false, false) => CapTopology::Isolated,
+                _ => CapTopology::Dangling,
+            }
+        })
+        .collect()
+}
+
+/// Splits segments into short-cap candidates and main segments.
+///
+/// The cap test uses the segment's native length (`src_len`), never the length left inside the
+/// `bbox`: clipping is a choice of analysis window, not a property of the drawing, so it must
+/// not change a segment's class. Otherwise one long line measured zone by zone loses every
+/// boundary piece shorter than `max_cap_len` (`#880`). Cut pieces that end up short stay in
+/// `main`/`unique` and are additionally reported as `clip_short_*`.
 fn collect_seg_vecs(
     segs: &[FlatSegment],
-    bbox: Option<[f64; 4]>,
-    max_cap_len: f64,
+    cfg: &RelationsCfg,
     by_layer: Option<&mut BTreeMap<String, LayerAccum>>,
 ) -> Vec<SegVec> {
-    // Visit segments in canonical order so that every length sum (and the dedup greedy
-    // order) is identical for any permutation of the input entities.
-    let mut all: Vec<SegVec> = segs.iter().filter_map(|fs| make_seg_vec(fs, bbox)).collect();
-    all.sort_by(canonical_cmp);
+    // Preserve original indices for topology queries while accumulating in canonical order.
+    let mut all: Vec<_> = segs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, fs)| make_seg_vec(fs, cfg.bbox).map(|sv| (idx, sv)))
+        .collect();
+    all.sort_by(|(_, x), (_, y)| canonical_cmp(x, y).then_with(|| x.src_len.total_cmp(&y.src_len)));
     let mut main_segs = Vec::with_capacity(all.len());
+    let mut caps: Vec<(usize, SegVec)> = Vec::new();
     let mut acc_map = by_layer;
-    for sv in all {
-        if max_cap_len > 0.0 && sv.len <= max_cap_len {
-            if let Some(map) = acc_map.as_deref_mut() {
-                let acc = map.entry(sv.layer.clone()).or_default();
-                acc.raw_count += 1;
-                acc.raw_len += sv.len;
+    let has_cap_rule = cfg.max_cap_len > 0.0;
+    for (idx, sv) in all {
+        let is_cap = has_cap_rule && sv.src_len <= cfg.max_cap_len;
+        if let Some(map) = acc_map.as_deref_mut() {
+            let acc = map.entry(sv.layer.clone()).or_default();
+            acc.raw_count += 1;
+            acc.raw_len += sv.len;
+            if sv.clipped {
+                acc.clipped_count += 1;
+                acc.clipped_len += sv.len;
+                acc.clipped_src_len += sv.src_len;
+            }
+            if is_cap {
                 acc.short_cap_count += 1;
                 acc.short_cap_len += sv.len;
-            }
-        } else {
-            if let Some(map) = acc_map.as_deref_mut() {
-                let acc = map.entry(sv.layer.clone()).or_default();
-                acc.raw_count += 1;
-                acc.raw_len += sv.len;
+            } else {
                 acc.main_count += 1;
                 acc.main_len += sv.len;
+                if has_cap_rule && sv.clipped && sv.len <= cfg.max_cap_len {
+                    acc.clip_short_count += 1;
+                    acc.clip_short_len += sv.len;
+                }
             }
+        }
+        if is_cap {
+            caps.push((idx, sv));
+        } else {
             main_segs.push(sv);
+        }
+    }
+    if let Some(map) = acc_map {
+        if !caps.is_empty() {
+            let idxs: Vec<usize> = caps.iter().map(|(i, _)| *i).collect();
+            let roles = classify_cap_topology(segs, &idxs, cfg);
+            for ((_, sv), role) in caps.iter().zip(roles) {
+                let acc = map.entry(sv.layer.clone()).or_default();
+                match role {
+                    CapTopology::Bridged => {
+                        acc.short_cap_bridged_count += 1;
+                        acc.short_cap_bridged_len += sv.len;
+                    }
+                    CapTopology::Dangling => {
+                        acc.short_cap_dangling_count += 1;
+                        acc.short_cap_dangling_len += sv.len;
+                    }
+                    CapTopology::Isolated => {
+                        acc.short_cap_isolated_count += 1;
+                        acc.short_cap_isolated_len += sv.len;
+                    }
+                }
+            }
         }
     }
     main_segs
@@ -598,16 +789,7 @@ fn summarize_relations_output(
     let mut total = LayerAccum::default();
     let mut layer_rows = Map::new();
     for (name, acc) in &by_layer {
-        total.raw_count += acc.raw_count;
-        total.raw_len += acc.raw_len;
-        total.short_cap_count += acc.short_cap_count;
-        total.short_cap_len += acc.short_cap_len;
-        total.main_count += acc.main_count;
-        total.main_len += acc.main_len;
-        total.unique_count += acc.unique_count;
-        total.unique_len += acc.unique_len;
-        total.paired_face_len += acc.paired_face_len;
-        total.against_matched_len += acc.against_matched_len;
+        total.add(acc);
         layer_rows.insert(name.clone(), format_layer_json(acc));
     }
 
@@ -637,8 +819,8 @@ pub(super) fn eval_segment_relations(
     };
 
     let mut by_layer: BTreeMap<String, LayerAccum> = BTreeMap::new();
-    let main_segs = collect_seg_vecs(&target_flat, cfg.bbox, cfg.max_cap_len, Some(&mut by_layer));
-    let against_segs = collect_seg_vecs(&against_flat, cfg.bbox, cfg.max_cap_len, None);
+    let main_segs = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
+    let against_segs = collect_seg_vecs(&against_flat, &cfg, None);
     Ok(summarize_relations_output(
         &main_segs,
         &against_segs,
@@ -690,8 +872,8 @@ mod tests {
             same_layer_only: false,
         };
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(&target_flat, cfg.bbox, cfg.max_cap_len, Some(&mut by_layer));
-        let against = collect_seg_vecs(&against_flat, cfg.bbox, cfg.max_cap_len, None);
+        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
+        let against = collect_seg_vecs(&against_flat, &cfg, None);
         let res = summarize_relations_output(&main, &against, &cfg, by_layer);
         assert!((res["raw_len"].as_f64().unwrap() - 13_900.0).abs() < 1e-6);
         assert!((res["short_cap_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
@@ -702,6 +884,173 @@ mod tests {
         assert!((res["unpaired_len"].as_f64().unwrap() - 1_500.0).abs() < 1e-6);
         // REF covers [0..2500] on both faces (y=0 gap=10, y=200 gap=210) -> 5000 on BAND faces
         assert!((res["against_matched_len"].as_f64().unwrap() - 5_000.0).abs() < 1e-6);
+        // Both caps close the y=0 and y=200 faces: genuine end caps, none isolated or dangling.
+        assert!((res["short_cap_bridged_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
+        assert_eq!(res["short_cap_bridged_count"].as_u64(), Some(2));
+        assert_eq!(res["short_cap_dangling_count"].as_u64(), Some(0));
+        assert_eq!(res["short_cap_isolated_count"].as_u64(), Some(0));
+        assert_eq!(res["clipped_count"].as_u64(), Some(0));
+    }
+
+    fn cfg_with(bbox: Option<[f64; 4]>, max_cap_len: f64) -> RelationsCfg {
+        RelationsCfg {
+            target_layers: HashSet::new(),
+            against_layers: HashSet::new(),
+            bbox,
+            parallel_gap: None,
+            max_cap_len,
+            collinear_tol: 1e-3,
+            cos_tol: 2.0_f64.to_radians().cos(),
+            against_max_gap: 1e-3,
+            same_layer_only: false,
+        }
+    }
+
+    fn relations(target: &[FlatSegment], against: &[FlatSegment], cfg: &RelationsCfg) -> Value {
+        let mut by_layer = BTreeMap::new();
+        let main = collect_seg_vecs(target, cfg, Some(&mut by_layer));
+        let against = collect_seg_vecs(against, cfg, None);
+        summarize_relations_output(&main, &against, cfg, by_layer)
+    }
+
+    fn f(v: &Value, key: &str) -> f64 {
+        v[key].as_f64().unwrap_or_else(|| panic!("missing {key} in {v}"))
+    }
+
+    fn approx(v: &Value, key: &str, want: f64) {
+        let got = f(v, key);
+        assert!((got - want).abs() < 1e-6, "{key}: got {got}, want {want} in {v}");
+    }
+
+    /// #880 repro: one 1000-long line seen through an 80-wide window must stay a main run.
+    #[test]
+    fn bbox_clipped_long_line_is_not_a_short_cap() {
+        let line = [mock_flat(1, "0", [0.0, 0.0], [1000.0, 0.0])];
+        let res = relations(&line, &[], &cfg_with(Some([0.0, -1.0, 80.0, 1.0]), 100.0));
+        approx(&res, "raw_len", 80.0);
+        approx(&res, "short_cap_len", 0.0);
+        assert_eq!(res["short_cap_count"].as_u64(), Some(0));
+        approx(&res, "main_len", 80.0);
+        approx(&res, "unique_len", 80.0);
+        // The cut is still visible and independently countable.
+        assert_eq!(res["clipped_count"].as_u64(), Some(1));
+        approx(&res, "clipped_len", 80.0);
+        approx(&res, "clipped_src_len", 1000.0);
+        assert_eq!(res["clip_short_count"].as_u64(), Some(1));
+        approx(&res, "clip_short_len", 80.0);
+        approx(&res["by_layer"]["0"], "unique_len", 80.0);
+    }
+
+    /// Zone-by-zone takeoff must add up to the whole-drawing takeoff (measure additivity).
+    #[test]
+    fn partitioned_lengths_add_up_to_the_whole() {
+        let line = [mock_flat(1, "0", [0.0, 0.0], [1000.0, 0.0])];
+        let whole = relations(&line, &[], &cfg_with(None, 100.0));
+        approx(&whole, "unique_len", 1000.0);
+        assert_eq!(whole["clipped_count"].as_u64(), Some(0));
+        approx(&whole, "clip_short_len", 0.0);
+        let zones = [[0.0, -1.0, 80.0, 1.0], [80.0, -1.0, 950.0, 1.0], [950.0, -1.0, 1000.0, 1.0]];
+        let mut sum = 0.0;
+        let mut clip_short = 0.0;
+        for z in zones {
+            let r = relations(&line, &[], &cfg_with(Some(z), 100.0));
+            approx(&r, "short_cap_len", 0.0);
+            sum += f(&r, "unique_len");
+            clip_short += f(&r, "clip_short_len");
+        }
+        assert!((sum - 1000.0).abs() < 1e-6, "zones sum {sum}");
+        // 80 + 50 are boundary stubs; the 870 middle piece is long and not a stub.
+        assert!((clip_short - 130.0).abs() < 1e-6, "clip_short {clip_short}");
+    }
+
+    /// A real closing cap stays a cap, keeps its bridged role, and stays a cap when the window
+    /// cuts through it (role read from the unclipped drawing).
+    #[test]
+    fn genuine_short_cap_is_bridged_even_when_clipped() {
+        let band = [
+            mock_flat(1, "W", [0.0, 0.0], [1000.0, 0.0]),
+            mock_flat(2, "W", [0.0, 50.0], [1000.0, 50.0]),
+            mock_flat(3, "W", [0.0, 0.0], [0.0, 50.0]),
+            mock_flat(4, "W", [1000.0, 0.0], [1000.0, 50.0]),
+        ];
+        let res = relations(&band, &[], &cfg_with(None, 100.0));
+        approx(&res, "short_cap_len", 100.0);
+        approx(&res, "short_cap_bridged_len", 100.0);
+        assert_eq!(res["short_cap_bridged_count"].as_u64(), Some(2));
+        approx(&res, "short_cap_isolated_len", 0.0);
+        approx(&res, "unique_len", 2000.0);
+
+        // Window keeps the left cap's lower half and 200 of the bottom face only.
+        let res = relations(&band, &[], &cfg_with(Some([-1.0, -1.0, 200.0, 25.0]), 100.0));
+        approx(&res, "short_cap_len", 25.0);
+        approx(&res, "short_cap_bridged_len", 25.0);
+        assert_eq!(res["clipped_count"].as_u64(), Some(2));
+        approx(&res, "unique_len", 200.0);
+        approx(&res, "clip_short_len", 0.0);
+    }
+
+    /// A free-standing short line is still a length candidate, but flagged isolated rather than
+    /// passing as an end cap; a tick hanging off one run is dangling.
+    #[test]
+    fn isolated_and_dangling_short_lines_are_told_apart_from_caps() {
+        let segs = [
+            mock_flat(1, "W", [0.0, 0.0], [1000.0, 0.0]),
+            mock_flat(2, "W", [500.0, 0.0], [500.0, 40.0]), // tick: one end on the run
+            mock_flat(3, "W", [0.0, 500.0], [60.0, 500.0]), // free-standing short line
+            mock_flat(4, "W", [0.0, 500.0], [60.0, 500.0]), // exact duplicate must not "bridge" it
+            mock_flat(5, "X", [2000.0, -20.0], [2000.0, 20.0]), // other-layer line under the cap
+            mock_flat(6, "W", [1990.0, 0.0], [2010.0, 0.0]), // short, crosses only layer X
+        ];
+        let res = relations(&segs, &[], &cfg_with(None, 100.0));
+        approx(&res, "short_cap_len", 40.0 + 60.0 + 60.0 + 40.0 + 20.0);
+        approx(&res, "short_cap_dangling_len", 40.0);
+        assert_eq!(res["short_cap_dangling_count"].as_u64(), Some(1));
+        approx(&res, "short_cap_isolated_len", 60.0 + 60.0 + 40.0 + 20.0);
+        approx(&res, "short_cap_bridged_len", 0.0);
+        approx(&res, "unique_len", 1000.0);
+        approx(&res["by_layer"]["X"], "short_cap_isolated_len", 40.0);
+    }
+
+    /// Collinear continuations do not make a short piece a cap: only transverse strands count.
+    #[test]
+    fn collinear_neighbours_do_not_bridge_a_short_piece() {
+        let segs = [
+            mock_flat(1, "W", [0.0, 0.0], [500.0, 0.0]),
+            mock_flat(2, "W", [500.0, 0.0], [550.0, 0.0]),
+            mock_flat(3, "W", [550.0, 0.0], [1000.0, 0.0]),
+        ];
+        let res = relations(&segs, &[], &cfg_with(None, 100.0));
+        approx(&res, "short_cap_len", 50.0);
+        approx(&res, "short_cap_isolated_len", 50.0);
+        approx(&res, "short_cap_bridged_len", 0.0);
+    }
+
+    /// Without a cap rule nothing is a cap and no stub is reported, clipped or not.
+    #[test]
+    fn zero_max_cap_len_disables_caps_and_stub_reporting() {
+        let segs = [
+            mock_flat(1, "W", [0.0, 0.0], [1000.0, 0.0]),
+            mock_flat(2, "W", [0.0, 0.0], [0.0, 10.0]),
+        ];
+        let res = relations(&segs, &[], &cfg_with(Some([0.0, -1.0, 80.0, 20.0]), 0.0));
+        assert_eq!(res["short_cap_count"].as_u64(), Some(0));
+        assert_eq!(res["clip_short_count"].as_u64(), Some(0));
+        assert_eq!(res["clipped_count"].as_u64(), Some(1));
+        approx(&res, "main_len", 90.0);
+    }
+
+    /// Reference segments are classified by native length too: a long reference line cut by the
+    /// window must still match the target run it lies against.
+    #[test]
+    fn clipped_against_reference_keeps_matching() {
+        let target = [mock_flat(1, "T", [0.0, 0.0], [1000.0, 0.0])];
+        let against = [mock_flat(2, "R", [0.0, -10.0], [1000.0, -10.0])];
+        let mut cfg = cfg_with(Some([0.0, -20.0, 80.0, 5.0]), 100.0);
+        cfg.against_max_gap = 20.0;
+        let res = relations(&target, &against, &cfg);
+        approx(&res, "unique_len", 80.0);
+        approx(&res, "against_matched_len", 80.0);
+        approx(&res, "against_unmatched_len", 0.0);
     }
 
     /// Default-parameter run over a bare line set, mirroring `doc.segmentRelations({})`.
