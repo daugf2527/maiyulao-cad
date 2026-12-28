@@ -94,9 +94,11 @@ AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 
 
 ## 致谢
 
+感谢每一位支持 `maiyulao-cad` 的工程师与开发者——项目已突破 **1,000+ GitHub Stars**！
+
 - 感谢核心上游纯 Rust DWG/DXF 编解码库 **[acadrust](https://github.com/hakanaktt/acadrust)**（[@hakanaktt](https://github.com/hakanaktt) & [@HakanSeven12](https://github.com/HakanSeven12)）以及优秀的开源 Rust 桌面/网页 2D/3D GPU CAD 软件 **[Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio)**（[@HakanSeven12](https://github.com/HakanSeven12)）在底层格式生态上的深度协作与支持！
-- 特别感谢项目协作者 [@tqsJohn](https://github.com/tqsJohn) 对 `maiyulao-cad` 的重要贡献与持续支持！
-- 同时感谢 [LINUX DO](https://linux.do) 社区的反馈与支持。
+- **社区贡献者**：衷心感谢 [@tqsJohn](https://github.com/tqsJohn)、[@yx-elite](https://github.com/yx-elite)、[@wcnzd](https://github.com/wcnzd)、[@suwubee](https://github.com/suwubee)、[@shanliuling](https://github.com/shanliuling)、[@Kaleidoscope-XinFang](https://github.com/Kaleidoscope-XinFang)、[@asldja101](https://github.com/asldja101)、[@AXBIAO](https://github.com/AXBIAO)、[@dhb520cat](https://github.com/dhb520cat)、[@xieqing0918](https://github.com/xieqing0918)、[@liujiaqi222](https://github.com/liujiaqi222)、[@Levier007](https://github.com/Levier007)、[@mj8724](https://github.com/mj8724)、[@pipiguai87-alt](https://github.com/pipiguai87-alt)、[@kanalia7355](https://github.com/kanalia7355) 的代码贡献，以及所有在群内和 Issue 中提交缺陷复现与图纸样本的开发者！
+- 同时感谢 [LINUX DO](https://linux.do) 社区与 QQ 交流群伙伴们的持续反馈与支持。
 
 ## 许可证
 

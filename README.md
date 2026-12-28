@@ -96,9 +96,11 @@ AI CAD drawing · DeepSeek CAD · text to CAD · floor plan from one sentence ·
 
 ## Acknowledgments
 
+Thank you to the **1,000+ engineers and developers** who have starred and supported `maiyulao-cad`!
+
 - **[acadrust](https://github.com/hakanaktt/acadrust)** (by [@hakanaktt](https://github.com/hakanaktt) & [@HakanSeven12](https://github.com/HakanSeven12)) — Pure-Rust native DWG/DXF codec powering Maiyulao CAD's read/write pipeline, and **[Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio)** (by [@HakanSeven12](https://github.com/HakanSeven12)) — Open-source Rust 2D/3D desktop & web CAD application with GPU-accelerated rendering.
-- Special thanks to our collaborator [@tqsJohn](https://github.com/tqsJohn) for his significant contributions and ongoing support to `maiyulao-cad`.
-- Thanks also to the [LINUX DO](https://linux.do) community for feedback and support.
+- **Contributors**: Deep gratitude to [@tqsJohn](https://github.com/tqsJohn), [@yx-elite](https://github.com/yx-elite), [@wcnzd](https://github.com/wcnzd), [@suwubee](https://github.com/suwubee), [@shanliuling](https://github.com/shanliuling), [@Kaleidoscope-XinFang](https://github.com/Kaleidoscope-XinFang), [@asldja101](https://github.com/asldja101), [@AXBIAO](https://github.com/AXBIAO), [@dhb520cat](https://github.com/dhb520cat), [@xieqing0918](https://github.com/xieqing0918), [@liujiaqi222](https://github.com/liujiaqi222), [@Levier007](https://github.com/Levier007), [@mj8724](https://github.com/mj8724), [@pipiguai87-alt](https://github.com/pipiguai87-alt), and [@kanalia7355](https://github.com/kanalia7355), along with every developer who reported issues, test cases, and sample drawings.
+- Thanks also to the [LINUX DO](https://linux.do) community and our QQ group members for continuous feedback and support.
 
 ## License
 

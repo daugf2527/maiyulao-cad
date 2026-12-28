@@ -1,9 +1,9 @@
 ---
 name: maiyulao-cad
-description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v13.2.0 (zero AutoCAD/ODA/Python required).
+description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v13.3.0 (zero AutoCAD/ODA/Python required).
 ---
 
-# `maiyulao-cad` v13.2.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
+# `maiyulao-cad` v13.3.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
 
 > **Unified `CanonicalScene` / `RichSceneIR` Architecture + Default JS/TS Compiler MCP (`cad_eval`) + 7 Orthogonal CLI Primitives**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf` / `.dst` / `.dws` / `.dwt`) with in-process JS/TS execution (zero Node.js), `ezpz` 2D constraint solver (`cad.sketch()`), `petgraph` parametric dependency graph (`cad.ir()`), `i_overlay` polygon offset/booleans, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI / Standards** vertical semantic packs.
 
@@ -129,7 +129,7 @@ See `examples/apartment.js` and `examples/flange-sketch-ir.js` for complete runn
 | 2 | `maiyulao-cad query <path>` | **Find targets** | `--text "<pat>" [--regex]`, `--instances [--block]`, `--like-bbox`, `--with-axes`, `--dependencies <handle>`, `--include-occluded`. |
 | 3 | `maiyulao-cad measure <file>` | **Calculate quantities** | BOM counts + per-layer lengths/closed areas (`--csv-dir`), `--loops [--min-area] [--gap-tol]`, `--include-occluded`, `--instances`. |
 | 4 | `maiyulao-cad render <file> -o <out>` | **Produce visuals / splits** | `.jpg/.png` (`--grid`, `--max-px`, `--max-kb`), searchable OCG `.pdf` (`--layout all`), `.svg`, `--split-frames`, `--tiles` (`--gcp`, `--format geojson`). |
-| 5 | `maiyulao-cad audit <file>` | **Inspect quality & semantics** | `0-100` health score, dimension tamper checks, `--standards <.dws|.dwt|.toml>`, `--domain aec|mcad`, `--with-axes`. |
+| 5 | `maiyulao-cad audit <file>` | **Inspect quality & semantics** | `0-100` health score, dimension tamper checks, `--spec`, `--standards <.dws|.dwt|.toml>`, `--domain aec|mcad`, `--with-axes`. |
 | 6 | `maiyulao-cad diff <old> <new>` | **Compare revisions** | 3-tier diff with `--auto-align` (RANSAC + Umeyama), `--with-axes`, `-o redline.jpg|redline.pdf`. |
 | 7 | `maiyulao-cad annotate <file> -o <out>` | **Markup / CLI JSON create & edit** | Review notes/clouds, or legacy file-based `--create plan.json` / `--edit ops.json`. |
 
