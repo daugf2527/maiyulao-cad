@@ -327,11 +327,22 @@ fn emit_spline(
     safe_layer: &str,
     style: &ExtStyle<'_>,
 ) -> Option<(Value, String)> {
+    let d = sp.degree as usize;
     if !sp.control_points.is_empty()
-        && sp.degree >= 1
-        && sp.knots.len() == sp.control_points.len() + (sp.degree as usize) + 1
+        && (1..=10).contains(&sp.degree)
+        && sp.control_points.len() > d
+        && sp.control_points.len() <= 4096
+        && sp.knots.len() == sp.control_points.len() + d + 1
+        && sp.knots.iter().all(|k| k.is_finite())
+        && sp.knots.windows(2).all(|w| w[0] <= w[1])
     {
-        let cps: Vec<[f64; 2]> = sp.control_points.iter().map(|p| [p.x, p.y]).collect();
+        let mut cps: Vec<[f64; 2]> = Vec::with_capacity(sp.control_points.len());
+        for p in &sp.control_points {
+            cps.push([quantize_for_fmt(p.x)?, quantize_for_fmt(p.y)?]);
+        }
+        if cps.windows(2).all(|w| w[0] == w[1]) {
+            return None;
+        }
         let cps_js = fmt_pts(&cps)?;
         let mut opts = json!({
             "degree": sp.degree,
@@ -373,6 +384,61 @@ fn emit_spline(
         return Some((rec, format!("{}.splineFit({fps_js}, {});", style.target, js_opts(&opts, style.stroke))));
     }
     None
+}
+
+fn emit_multileader(
+    ml: &acadrust::entities::MultiLeader,
+    handle: &str,
+    raw_layer: &str,
+    safe_layer: &str,
+    style: &ExtStyle<'_>,
+) -> Result<(Value, String), &'static str> {
+    let color_opt = Appearance::new(&ml.common, style.color).js();
+    let receiver = style.target;
+    let root = ml.context.leader_roots.first().ok_or("MultiLeader(no_root)")?;
+    let qax = quantize_for_fmt(ml.context.content_base_point.x).ok_or("MultiLeader(invalid)")?;
+    let qay = quantize_for_fmt(ml.context.content_base_point.y).ok_or("MultiLeader(invalid)")?;
+    let at = [ml.context.content_base_point.x, ml.context.content_base_point.y];
+    let mut tips: Vec<[f64; 2]> = Vec::new();
+    for ln in &root.lines {
+        if let Some(p) = ln.points.first() {
+            let qpx = quantize_for_fmt(p.x).ok_or("MultiLeader(invalid)")?;
+            let qpy = quantize_for_fmt(p.y).ok_or("MultiLeader(invalid)")?;
+            if [qpx, qpy] != [qax, qay] {
+                tips.push([p.x, p.y]);
+            }
+        }
+    }
+    if tips.is_empty() || tips.len() > 32 {
+        return Err("MultiLeader(no_tips)");
+    }
+    let plain = crate::strip_mtext_formatting(&ml.context.text_string);
+    let text = sanitize_single_line_text(&plain).ok_or("MultiLeader(invalid_text)")?;
+    if text.contains(['\\', '{', '}']) {
+        return Err("MultiLeader(formatted_text)");
+    }
+    let h = quantize_for_fmt(ml.context.text_height)
+        .filter(|&v| v > 0.0)
+        .ok_or("MultiLeader(invalid_height)")?;
+    let tips_js = fmt_pts(&tips).ok_or("MultiLeader(invalid)")?;
+    let at_js = fmt_pt(at[0], at[1]).ok_or("MultiLeader(invalid)")?;
+    Ok((
+        json!({
+            "handle": handle,
+            "type": "multileader",
+            "layer": raw_layer,
+            "points": tips,
+            "at": at,
+            "value": text,
+            "height": h,
+        }),
+        format!(
+            "{receiver}.multileader({tips_js}, {at_js}, {}, {{ layer: {}, height: {}{color_opt} }});",
+            js_str(&text),
+            js_str(safe_layer),
+            fmt_num(h)
+        ),
+    ))
 }
 
 /// Try to decompile extended drafting entities into JS + JSON.
@@ -434,40 +500,7 @@ pub(super) fn try_emit_extended(
                 ),
             ))
         }
-        EntityType::MultiLeader(ml) => {
-            let root = ml.context.leader_roots.first().ok_or("MultiLeader(no_root)")?;
-            let tips: Vec<[f64; 2]> = root
-                .lines
-                .iter()
-                .filter_map(|ln| ln.points.first().map(|p| [p.x, p.y]))
-                .collect();
-            if tips.is_empty() {
-                return Err("MultiLeader(no_tips)");
-            }
-            let text = sanitize_single_line_text(&ml.context.text_string)
-                .ok_or("MultiLeader(invalid_text)")?;
-            let at = [ml.context.content_base_point.x, ml.context.content_base_point.y];
-            let h = quantize_for_fmt(ml.context.text_height).filter(|&v| v > 0.0).ok_or("MultiLeader(invalid_height)")?;
-            let tips_js = fmt_pts(&tips).ok_or("MultiLeader(invalid)")?;
-            let at_js = fmt_pt(at[0], at[1]).ok_or("MultiLeader(invalid)")?;
-            Some((
-                json!({
-                    "handle": handle,
-                    "type": "multileader",
-                    "layer": raw_layer,
-                    "points": tips,
-                    "at": at,
-                    "value": text,
-                    "height": h,
-                }),
-                format!(
-                    "{receiver}.multileader({tips_js}, {at_js}, {}, {{ layer: {}, height: {}{color_opt} }});",
-                    js_str(&text),
-                    js_str(safe_layer),
-                    fmt_num(h)
-                ),
-            ))
-        }
+        EntityType::MultiLeader(ml) => Some(emit_multileader(ml, handle, raw_layer, safe_layer, style)?),
         EntityType::Table(tb) => {
             let nrows = tb.rows.len();
             let ncols = tb.columns.len();

@@ -3414,4 +3414,76 @@ return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null }};"#
         assert_eq!(nested_rep["result"]["attrs"]["TAG1"], json!("HELLO"), "{nested_rep}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn decompiler_roundtrips_formatted_multileader_and_clamped_duplicate_cv_spline() {
+        let dir = std::env::temp_dir().join(format!(
+            "cadpeek_mleader_spline_rt_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let src_path = dir.join("mleader_spline_src.dwg");
+        {
+            let mut doc = acadrust::CadDocument::new();
+            let mut ml = acadrust::entities::MultiLeaderBuilder::new()
+                .text(r"MULTILEADER\PTEST\P123", acadrust::Vector3::new(100.0, 50.0, 0.0))
+                .text_height(4.0)
+                .leader_line(vec![
+                    acadrust::Vector3::new(40.0, 10.0, 0.0),
+                    acadrust::Vector3::new(100.0, 50.0, 0.0),
+                ])
+                .build();
+            ml.context.leader_roots[0].connection_point = acadrust::Vector3::new(100.0, 50.0, 0.0);
+            doc.add_entity(acadrust::EntityType::MultiLeader(Box::new(ml)))
+                .expect("add multileader");
+
+            let mut blk = acadrust::tables::BlockRecord::new("CHAIR_SP".to_owned());
+            blk.handle = doc.allocate_handle();
+            let blk_h = blk.handle;
+            doc.block_records.add(blk).expect("add block");
+            let mut sp = acadrust::entities::Spline::from_control_points(
+                3,
+                vec![
+                    acadrust::Vector3::new(0.0, 0.0, 0.0),
+                    acadrust::Vector3::new(0.0, 0.0, 0.0),
+                    acadrust::Vector3::new(15.0, 10.0, 0.0),
+                    acadrust::Vector3::new(30.0, 5.0, 0.0),
+                    acadrust::Vector3::new(45.0, 0.0, 0.0),
+                ],
+            );
+            sp.knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+            sp.flags.planar = true;
+            sp.normal = acadrust::Vector3::UNIT_Z;
+            sp.common.owner_handle = blk_h;
+            doc.add_entity(acadrust::EntityType::Spline(sp)).expect("add block spline");
+            let ins = acadrust::entities::Insert::new("CHAIR_SP", acadrust::Vector3::new(200.0, 0.0, 0.0));
+            doc.add_entity(acadrust::EntityType::Insert(ins))
+                .expect("add insert");
+            acadrust::DwgWriter::write_to_file(&src_path, &doc).expect("write src dwg");
+        }
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..Default::default() };
+        let dec = eval_cad_script(
+            r#"
+const doc = cad.open("mleader_spline_src.dwg", { layout: "Model", auto_rotate: false });
+const d = doc.decompile();
+doc.close();
+return d;
+"#,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("decompile failed: {e}"));
+        let code = dec["result"]["code"].as_str().expect("code");
+        assert!(code.contains("MULTILEADER TEST 123"), "{code}");
+        assert_eq!(dec["result"]["loss_report"]["lossy"], json!(false), "{}", dec["result"]);
+        let rep = eval_cad_script(
+            &format!(
+                r#"{code}
+return d.save("mleader_spline_replay.dwg");"#
+            ),
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("replay failed: {e}\nCODE:\n{code}"));
+        assert_eq!(rep["result"]["ok"], json!(true), "{rep}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

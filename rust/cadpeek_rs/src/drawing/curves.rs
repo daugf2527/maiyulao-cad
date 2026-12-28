@@ -176,11 +176,14 @@ fn spline_from_control_points(spec: SplineSpec) -> Result<EntityType, String> {
     let points = spec
         .control_points
         .ok_or_else(|| "spline requires control_points or fit_points".to_owned())?;
+    let all_coincident = points.windows(2).all(|p| p[0] == p[1]);
     if !(1..=10).contains(&degree)
         || points.len() <= degree as usize
         || points.len() > 4096
+        || all_coincident
         || (!spec.closed
             && !spec.periodic
+            && spec.knots.is_none()
             && points.windows(2).any(|p| p[0] == p[1]))
     {
         return Err(
