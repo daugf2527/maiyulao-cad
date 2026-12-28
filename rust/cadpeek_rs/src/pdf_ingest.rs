@@ -36,7 +36,7 @@ use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::hayro_syntax::Pdf;
 use hayro_interpret::kurbo::{self, Affine, BezPath, Cap, PathEl, Point, Rect, Shape};
 use hayro_interpret::{
-    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask,
 };
 use rayon::prelude::*;
@@ -48,6 +48,7 @@ use crate::pdf_curves::{
     BIARC_MAX_ERROR_PAPER_MM,
 };
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
+use crate::scene_ir::{resolve_fill_rule_rings, PathFillRule};
 
 pub(crate) const DIMENSION_TAG: &[u8] = b"MaiyulaoDimensionV1";
 // sanitize_layer_name removes control characters. This internal key can
@@ -967,6 +968,22 @@ fn combine_opacity_u8(paint_alpha: u8, group_opacity: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
+/// ISO 32000-2 §8.5.3.3: map the interpreter's painting rule onto the overlay fill rule.
+fn path_fill_rule(rule: FillRule) -> PathFillRule {
+    match rule {
+        FillRule::NonZero => PathFillRule::NonZero,
+        FillRule::EvenOdd => PathFillRule::EvenOdd,
+    }
+}
+
+/// The painting rule of a filling draw mode, `None` for stroke-only or invisible paint.
+fn draw_mode_fill_rule(draw_mode: &DrawMode) -> Option<PathFillRule> {
+    match draw_mode {
+        DrawMode::Fill(rule) | DrawMode::FillAndStroke(rule, _) => Some(path_fill_rule(*rule)),
+        DrawMode::Stroke(_) | DrawMode::Invisible => None,
+    }
+}
+
 fn affine_mean_scale(aff: Affine) -> f64 {
     let [a, b, c, d, _, _] = aff.as_coeffs();
     0.5 * (a.hypot(b) + c.hypot(d))
@@ -976,6 +993,8 @@ struct SubpathCtx {
     transform: Affine,
     clip: Rect,
     is_fill_only: bool,
+    /// Painting rule of the fill (`f`/`B`/`W` vs `f*`/`B*`/`W*`); strokes ignore it.
+    fill_rule: PathFillRule,
     is_white_fill: bool,
     page_area_mm2: f64,
     curve_mode: PdfCurveMode,
@@ -1132,6 +1151,9 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
                 }
             }
         }
+        // Subpath orientation and the painting rule decide the painted region; a HATCH only
+        // knows odd-parity islands, so resolve the rule before the rings lose that meaning.
+        let loops = resolve_fill_rule_rings(loops, ctx.fill_rule);
         return if loops.is_empty() {
             Vec::new()
         } else {
@@ -1245,6 +1267,7 @@ impl<'b> PdfVectorCollector<'b> {
         path: &BezPath,
         transform: Affine,
         clip: Rect,
+        fill_rule: PathFillRule,
     ) -> Vec<Vec<[f64; 2]>> {
         let tr_bb = (transform * path.clone()).bounding_box();
         let is_full_page_sh = tr_bb.x0.is_finite()
@@ -1270,6 +1293,7 @@ impl<'b> PdfVectorCollector<'b> {
             transform,
             clip,
             is_fill_only: true,
+            fill_rule,
             is_white_fill: false,
             page_area_mm2: self.page_area_mm2,
             curve_mode: self.curve_mode,
@@ -1332,14 +1356,13 @@ impl<'b> PdfVectorCollector<'b> {
         if matches!(draw_mode, DrawMode::Invisible) {
             return;
         }
-        let is_fill = matches!(draw_mode, DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _));
+        let fill_rule = draw_mode_fill_rule(draw_mode);
         let clip = self.current_clip();
         match pat {
             hayro_interpret::pattern::Pattern::Shading(sp) => {
-                let Some(spec) = is_fill
-                    .then(|| crate::pdf_patterns::extract_pdf_gradient_spec(sp))
-                    .flatten()
-                else {
+                let Some((spec, fill_rule)) = fill_rule.and_then(|rule| {
+                    crate::pdf_patterns::extract_pdf_gradient_spec(sp).map(|spec| (spec, rule))
+                }) else {
                     self.unsupported_shadings = self.unsupported_shadings.saturating_add(1);
                     return;
                 };
@@ -1348,7 +1371,7 @@ impl<'b> PdfVectorCollector<'b> {
                 if alpha == 0 {
                     return;
                 }
-                let loops = self.resolve_pattern_fill_loops(path, transform, clip);
+                let loops = self.resolve_pattern_fill_loops(path, transform, clip, fill_rule);
                 if !loops.is_empty() {
                     self.push_geom(
                         RawGeom::GradientHatch { loops, spec },
@@ -1363,19 +1386,14 @@ impl<'b> PdfVectorCollector<'b> {
                 }
             }
             hayro_interpret::pattern::Pattern::Tiling(tp) => {
-                let Some(lines) = is_fill
-                    .then(|| {
-                        crate::pdf_patterns::extract_tiling_pattern_lines(
-                            tp,
-                            self.current_opacity(),
-                        )
-                    })
-                    .flatten()
-                else {
+                let Some((lines, fill_rule)) = fill_rule.and_then(|rule| {
+                    crate::pdf_patterns::extract_tiling_pattern_lines(tp, self.current_opacity())
+                        .map(|lines| (lines, rule))
+                }) else {
                     self.unsupported_patterns = self.unsupported_patterns.saturating_add(1);
                     return;
                 };
-                let loops = self.resolve_pattern_fill_loops(path, transform, clip);
+                let loops = self.resolve_pattern_fill_loops(path, transform, clip, fill_rule);
                 if !loops.is_empty() {
                     self.push_or_fuse_pattern_hatch(loops, lines);
                 }
@@ -1417,11 +1435,12 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 return;
             }
         };
-        if matches!(draw_mode, DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _)) {
+        if let Some(fill_rule) = draw_mode_fill_rule(draw_mode) {
             let ctx = SubpathCtx {
                 transform: props.transform,
                 clip,
                 is_fill_only: true,
+                fill_rule,
                 is_white_fill: rgb.is_some_and(crate::pdf_guard::is_near_white_rgb),
                 page_area_mm2: self.page_area_mm2,
                 curve_mode: self.curve_mode,
@@ -1448,6 +1467,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 transform: props.transform,
                 clip,
                 is_fill_only: false,
+                fill_rule: PathFillRule::NonZero,
                 is_white_fill: false,
                 page_area_mm2: self.page_area_mm2,
                 curve_mode: self.curve_mode,
@@ -1478,6 +1498,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 transform: Affine::IDENTITY,
                 clip: self.current_clip(),
                 is_fill_only: true,
+                fill_rule: path_fill_rule(clip_path.fill),
                 is_white_fill: false,
                 page_area_mm2: self.page_area_mm2,
                 curve_mode: self.curve_mode,
@@ -4522,6 +4543,108 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         }
         restore_pdf_export_standard_fonts(&mut doc);
         assert_eq!(standard_fonts(&doc), ("simplex.shx".to_string(), "hztxt.shx".to_string()));
+    }
+
+    /// Rings (paper mm) of every solid HATCH on the imported page.
+    fn solid_hatch_rings(out: &PdfExportOutcome) -> Vec<Vec<Vec<[f64; 2]>>> {
+        out.doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Hatch(h) if h.is_solid => Some(
+                    h.paths
+                        .iter()
+                        .flat_map(|p| p.edges.iter())
+                        .filter_map(|edge| match edge {
+                            BoundaryEdge::Polyline(pl) => {
+                                Some(pl.vertices.iter().map(|v| [v.x, v.y]).collect::<Vec<_>>())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn crossing_parity(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
+        let mut inside = false;
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    /// HATCH `Normal` (odd-parity) membership of a point given in PDF points.
+    fn hatch_fills_pt(rings_mm: &[Vec<[f64; 2]>], p_pt: [f64; 2]) -> bool {
+        let p = [p_pt[0] * PT_TO_MM, p_pt[1] * PT_TO_MM];
+        rings_mm.iter().filter(|r| crossing_parity(p, r)).count() % 2 == 1
+    }
+
+    /// Exact odd-parity HATCH area in pt² for rings whose source edges sit on whole points:
+    /// half-point lattice samples can never lie on such a boundary.
+    fn hatch_parity_area_pt2(rings_mm: &[Vec<[f64; 2]>]) -> f64 {
+        let pts = rings_mm.iter().flatten();
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in pts {
+            x0 = x0.min(p[0] / PT_TO_MM);
+            y0 = y0.min(p[1] / PT_TO_MM);
+            x1 = x1.max(p[0] / PT_TO_MM);
+            y1 = y1.max(p[1] / PT_TO_MM);
+        }
+        let mut hits = 0usize;
+        for y in (y0.round() as i64)..(y1.round() as i64) {
+            for x in (x0.round() as i64)..(x1.round() as i64) {
+                if hatch_fills_pt(rings_mm, [x as f64 + 0.5, y as f64 + 0.5]) {
+                    hits += 1;
+                }
+            }
+        }
+        hits as f64
+    }
+
+    #[test]
+    fn fill_rule_and_subpath_direction_decide_hatch_region_issue_897() {
+        const OUTER: &str = "36 36 216 108 re";
+        const SAME: &str = "108 54 72 72 re";
+        const REV: &str = "108 54 m 108 126 l 180 126 l 180 54 l h";
+        const MIRROR: &str = "-1 0 0 1 360 0 cm";
+        // (case, stream, expected HATCH area pt², probe pt, probe filled, ring count if fixed)
+        let cases: Vec<(&str, String, f64, [f64; 2], bool, Option<usize>)> = vec![
+            ("same f", format!("{OUTER} {SAME} f"), 23328.0, [144.0, 90.0], true, Some(1)),
+            ("same f*", format!("{OUTER} {SAME} f*"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("reverse f", format!("{OUTER} {REV} f"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("reverse f*", format!("{OUTER} {REV} f*"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("single f", format!("{OUTER} f"), 23328.0, [144.0, 90.0], true, Some(1)),
+            ("same B", format!("1 w {OUTER} {SAME} B"), 23328.0, [144.0, 90.0], true, Some(1)),
+            ("same B*", format!("1 w {OUTER} {SAME} B*"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("mirrored same f", format!("{MIRROR} {OUTER} {SAME} f"), 23328.0, [216.0, 90.0], true, Some(1)),
+            ("mirrored reverse f", format!("{MIRROR} {OUTER} {REV} f"), 18144.0, [216.0, 90.0], false, Some(2)),
+            ("crossing f", "36 36 144 108 re 108 54 144 72 re f".to_string(), 20736.0, [144.0, 90.0], true, Some(1)),
+            ("crossing f*", "36 36 144 108 re 108 54 144 72 re f*".to_string(), 15552.0, [144.0, 90.0], false, None),
+            ("disjoint f", "36 36 72 72 re 180 36 m 180 108 l 252 108 l 252 36 l h f".to_string(), 10368.0, [216.0, 72.0], true, Some(2)),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body, want_pt2, probe, want_filled, want_rings) in cases {
+            let path = dir.path().join("fill_rule.pdf");
+            let stream = format!("0 0 0 rg 0 0 0 RG {body}\n");
+            std::fs::write(&path, build_minimal_pdf(360.0, 288.0, 0, &stream, None, false)).unwrap();
+            let out = load_single_pdf_page_for_export(&path, 1, PdfScaleMode::Paper, PdfCurveMode::Native)
+                .unwrap_or_else(|e| panic!("{name}: import failed: {e:?}"));
+            let hatches = solid_hatch_rings(&out);
+            assert_eq!(hatches.len(), 1, "{name}: expected one solid HATCH, got {hatches:?}");
+            let rings = &hatches[0];
+            assert!(want_rings.is_none_or(|n| rings.len() == n), "{name}: rings {rings:?}");
+            let area = hatch_parity_area_pt2(rings);
+            assert_eq!(area, want_pt2, "{name}: HATCH area {:.2} mm² != {:.2} mm²",
+                area * PT_TO_MM * PT_TO_MM, want_pt2 * PT_TO_MM * PT_TO_MM);
+            assert_eq!(hatch_fills_pt(rings, probe), want_filled, "{name}: probe {probe:?}");
+            // The band between the rings is painted under every rule.
+            let band = if name.starts_with("mirrored") { [306.0, 40.0] } else { [54.0, 40.0] };
+            assert!(hatch_fills_pt(rings, band), "{name}: band {band:?} must stay filled");
+        }
     }
 
     #[test]
