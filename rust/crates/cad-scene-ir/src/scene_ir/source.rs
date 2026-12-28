@@ -1808,7 +1808,8 @@ mod tests {
             let spline = &result["spline"];
             assert_eq!(spline["basis"], expected);
             let fit = &spline["fit_reconstruction"];
-            assert_eq!(fit["boundary"], json!(["unit_tangent", "natural"]));
+            let start = if kind == 2 { "derivative" } else { "unit_tangent" };
+            assert_eq!(fit["boundary"], json!([start, "natural"]));
             assert_eq!(fit["consecutive_duplicates"], 1);
             assert_eq!(fit["station_count"], 4);
             assert_eq!(fit["max_station_residual_3d"], 0.);

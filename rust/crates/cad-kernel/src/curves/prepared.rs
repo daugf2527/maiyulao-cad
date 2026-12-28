@@ -161,8 +161,7 @@ impl SplinePlans {
             self.hits += 1;
             plan
         } else {
-            let start = nonzero_tangent(sp.begin_tangent);
-            let end = nonzero_tangent(sp.end_tangent);
+            let [start, end] = fit_end_tangents(sp);
             let (pts, periodic) = fit_points(&sp.fit_points, closed, start, end)?;
             let charge =
                 256 + key.capacity() * 8 + (pts.len() - 1) * size_of::<([Vector3; 4], [f64; 2])>();

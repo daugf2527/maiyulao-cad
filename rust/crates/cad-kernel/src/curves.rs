@@ -129,12 +129,14 @@ impl SplineSpan {
     }
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FitBoundary {
     Linear,
     Natural,
     UnitTangent,
+    /// The stored vector is the derivative itself (uniform knots).
+    Derivative,
     Periodic,
 }
 
@@ -790,11 +792,12 @@ fn trace_spline_into(
             trace,
         );
     }
+    let [start_tangent, end_tangent] = fit_end_tangents(sp);
     trace_fit(
         &sp.fit_points,
         sp.flags.closed || sp.flags.periodic,
-        nonzero_tangent(sp.begin_tangent),
-        nonzero_tangent(sp.end_tangent),
+        start_tangent,
+        end_tangent,
         sp.knot_parameterization,
         map,
         trace,
@@ -893,6 +896,15 @@ fn nonzero_tangent(v: Vector3) -> Option<Vector3> {
     } else {
         None
     }
+}
+
+/// The derivatives at the two ends of a fit-point curve, `None` for a natural
+/// end. AutoCAD stores a unit vector with chord-length knots, but the full
+/// derivative with uniform ones, where each fit segment has length 1.
+pub fn fit_end_tangents(sp: &Spline) -> [Option<Vector3>; 2] {
+    [sp.begin_tangent, sp.end_tangent].map(|v| {
+        nonzero_tangent(v).map(|unit| if sp.knot_parameterization == 2 { v } else { unit })
+    })
 }
 
 // The locked acadrust revision exposes flatten() but keeps nurbs_curve_parts
@@ -1013,7 +1025,7 @@ fn trace_fit(
     mut trace: SplineTrace,
 ) -> CurveResult<SplineTrace> {
     let (pts, is_periodic) = fit_points(raw_fit_points, closed_flag, start_tangent, end_tangent)?;
-    if pts.len() == 2 {
+    if pts.len() == 2 && start_tangent.is_none() && end_tangent.is_none() {
         trace.basis = SplineBasis::FitLine;
         trace.bezier(
             &mut [pts[0], pts[1]].map(|p| Weighted(map(p), 1.0)),
@@ -1191,7 +1203,11 @@ fn fit_cubics(
         [FitBoundary::Periodic; 2]
     } else {
         [start_tangent, end_tangent].map(|t| {
-            if t.is_some() { FitBoundary::UnitTangent } else { FitBoundary::Natural }
+            match t {
+                Some(_) if parameterization == 2 => FitBoundary::Derivative,
+                Some(_) => FitBoundary::UnitTangent,
+                None => FitBoundary::Natural,
+            }
         })
     };
     Ok(boundary)
@@ -1251,7 +1267,7 @@ fn solve_clamped_or_natural_second_derivs_3d(
     end_t: Option<Vector3>,
 ) -> Vec<Vector3> {
     let n = pts.len();
-    if n < 3 {
+    if n < 2 {
         return vec![Vector3::new(0., 0., 0.); n];
     }
     let mut a = vec![0.0; n];
@@ -1693,6 +1709,46 @@ mod tests {
         fit.end_tangent = Vector3::new(-1., 0., 0.);
         let clamped = trace_spline(&fit, |p| p).unwrap();
         assert_ne!(plain.parts[0].length_xy, clamped.parts[0].length_xy);
+    }
+
+    /// SPLINE 434 of the public ACadSharp sample `sample_AC1027.dwg` stores two fit points, uniform
+    /// knots and the derivatives at both ends. The control points are those of AutoCAD's own DXF.
+    #[test]
+    fn two_fit_points_follow_their_end_tangents_like_autocad() {
+        let near = |a: Vector3, b: Vector3| (a - b).length() < 1e-9;
+        let mut sp = Spline::from_fit_points(vec![
+            Vector3::new(250.45879078322412, 17.426024184844767, 0.),
+            Vector3::new(259.2245511100041, 27.28750455247221, 0.),
+        ]);
+        assert_eq!(trace_spline(&sp, |p| p).unwrap().parts[0].parameters.basis, SplineBasis::FitLine);
+        sp.knot_parameterization = 2;
+        sp.begin_tangent = Vector3::new(12.764940978905884, 32.4868715404406, 0.);
+        sp.end_tangent = Vector3::new(-0.4902389308192596, 29.35314911115819, 0.);
+        let expected = [
+            sp.fit_points[0],
+            Vector3::new(254.7137711095261, 28.25498136499163, 0.),
+            Vector3::new(259.3879640869438, 17.50312151541948, 0.),
+            sp.fit_points[1],
+        ];
+        let net = |sp: &Spline| -> Vec<Vector3> {
+            let net = spline_controls(sp, |p| p).unwrap();
+            net[0].iter().map(|c| Vector3::new(c[0], c[1], c[2])).collect()
+        };
+        assert!(net(&sp).iter().zip(expected).all(|(&a, b)| near(a, b)), "{:?}", net(&sp));
+        let part = &trace_spline(&sp, |p| p).unwrap().parts[0];
+        assert_eq!(part.parameters.basis, SplineBasis::FitUniform);
+        assert_eq!(part.parameters.fit_boundary, Some([FitBoundary::Derivative; 2]));
+        // Scaling the drawing scales the stored derivative with it.
+        let mut large = sp.clone();
+        large.fit_points.iter_mut().for_each(|p| *p = *p * 10.);
+        large.begin_tangent = sp.begin_tangent * 10.;
+        large.end_tangent = sp.end_tangent * 10.;
+        assert!(net(&large).iter().zip(expected).all(|(&a, b)| near(a, b * 10.)));
+        // With chord-length knots only the direction of a tangent counts.
+        sp.knot_parameterization = 0;
+        let chord = (sp.fit_points[1] - sp.fit_points[0]).length();
+        let expected = sp.fit_points[0] + sp.begin_tangent.normalize() * (chord / 3.);
+        assert!(near(net(&sp)[1], expected), "{:?}", net(&sp));
     }
 
     #[test]

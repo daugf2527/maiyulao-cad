@@ -372,7 +372,7 @@ fn emit_spline(
     if sp.fit_points.len() >= 2 {
         let fps: Vec<[f64; 2]> = sp.fit_points.iter().map(|p| [p.x, p.y]).collect();
         let fps_js = fmt_pts(&fps)?;
-        let rec = json!({
+        let mut rec = json!({
             "handle": handle,
             "type": "spline",
             "layer": raw_layer,
@@ -380,6 +380,17 @@ fn emit_spline(
             "closed": sp.flags.closed,
         });
         let mut opts = json!({ "closed": sp.flags.closed, "layer": safe_layer });
+        let [start, end] = cad_kernel::curves::fit_end_tangents(sp);
+        for (option, key, tangent) in [("startTangent", "start_tangent", start), ("endTangent", "end_tangent", end)] {
+            if let Some(t) = tangent.filter(|t| t.x != 0.0 || t.y != 0.0) {
+                opts[option] = json!([t.x, t.y]);
+                rec[key] = json!([t.x, t.y]);
+            }
+        }
+        if let Some(knots) = [(1, "centripetal"), (2, "uniform")].iter().find(|k| k.0 == sp.knot_parameterization) {
+            opts["parameterization"] = json!(knots.1);
+            rec["parameterization"] = json!(knots.1);
+        }
         Appearance::new(&sp.common, style.color).options(&mut opts);
         return Some((rec, format!("{}.splineFit({fps_js}, {});", style.target, js_opts(&opts, style.stroke))));
     }
