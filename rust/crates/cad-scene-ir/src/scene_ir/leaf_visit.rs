@@ -290,8 +290,7 @@ impl<'a> BuildCtx<'a> {
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
         let plane = crate::hatch_plane(h, &leaf.world);
-        let (all_pts, mut paths, hatch_geom, area) =
-            measure_hatch(h, &plane, &mut self.hatch_overlay);
+        let (all_pts, mut paths, hatch_geom, area) = measure_hatch(h, &plane, &mut self.hatch_overlay);
         let bbox = bbox_from_points(&all_pts)?;
         let perimeter =
             hatch_perimeter(h, &SceneMat2D::projected(plane), &hatch_geom.boundary_loops, &paths);

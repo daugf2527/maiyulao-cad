@@ -780,6 +780,54 @@ fn closed_area_inputs_borrow_native_geometry_and_own_reconstructed_arcs() {
     assert!(contour.prepare(&mut overlay, &mut RingBuffer::default(), &mut Vec::new()).unwrap().shapes.unwrap().is_empty());
 }
 
+/// The perimeter rides on the hatch paths: a row without paths pays nothing for it, and a row
+/// that drops its points still reports it without carrying rings or loops (#863 budget fix).
+#[test]
+fn an_owned_hatch_row_without_points_keeps_its_perimeter() {
+    let mut doc = CadDocument::new();
+    let mut edge = acadrust::entities::hatch::PolylineEdge::new(Vec::new(), true);
+    for (x, y) in [(0., 0.), (10., 0.), (10., 10.), (0., 10.)] {
+        edge.add_vertex(acadrust::types::Vector2::new(x, y), 0.);
+    }
+    let mut path = acadrust::entities::BoundaryPath::new();
+    path.add_edge(acadrust::entities::BoundaryEdge::Polyline(edge));
+    let mut hatch = acadrust::entities::Hatch::solid();
+    hatch.paths.push(path);
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+    // Negative control: a LINE carries neither a perimeter nor hatch paths.
+    let mut line = Line::new();
+    line.start = Vector3::ZERO;
+    line.end = Vector3::new(3., 4., 0.);
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let built = |etype: &str| scene.entities.iter().find(|e| e.etype == etype).unwrap();
+    let want = built("HATCH").perimeter().unwrap().unwrap();
+    assert_eq!((want.outer, want.holes, want.total), (40., 0., 40.));
+    assert!(want.exact);
+    assert!(built("LINE").perimeter().is_none() && built("LINE").hatch_paths.is_none());
+
+    let opts = QueryExecOpts::default();
+    for points in [false, true] {
+        let page = query_entity_view(&scene, &opts.filter, opts.cursor, points).unwrap();
+        let owned = query_scene_entities_in_scene_with_opts(&scene, &opts.filter, opts.cursor, points).unwrap();
+        assert_eq!(serde_json::to_vec(&page).unwrap(), serde_json::to_vec(&owned).unwrap());
+        assert_eq!(owned.entities.len(), 2);
+        for row in &owned.entities {
+            let json = serde_json::to_value(row).unwrap();
+            if row.etype == "HATCH" {
+                assert_eq!(row.perimeter(), Some(Ok(want)));
+                assert_eq!(json["perimeter"]["total"], 40.);
+                assert_eq!(json.get("hatch_paths").is_some(), points, "{json}");
+                assert_eq!(row.hatch_loops().is_some(), points);
+                assert_eq!(row.hatch_rings().count(), usize::from(points));
+            } else {
+                assert!(row.perimeter().is_none() && row.hatch_paths.is_none());
+                assert!(json.get("perimeter").is_none() && json.get("hatch_paths").is_none(), "{json}");
+            }
+        }
+    }
+}
+
 #[test]
 fn pdf_origin_controls_totals_without_changing_print_or_query_geometry() {
     use cad_kernel::origin::{attach, register, PaintOrigin};

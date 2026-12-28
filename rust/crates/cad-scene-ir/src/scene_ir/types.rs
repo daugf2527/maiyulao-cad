@@ -91,27 +91,24 @@ pub struct HatchPaths {
     pub style: acadrust::entities::HatchStyleType,
     #[serde(skip)]
     pub(super) metric: Option<HatchMetric>,
+    /// Boundary length of a HATCH, or why it is not known. `None` for a REGION face.
+    #[serde(skip)]
+    pub(super) perimeter: Option<Result<HatchPerimeter, &'static str>>,
     /// One entry per ring of a REGION face, empty for a hatch.
     #[serde(skip)]
     pub(super) traits: Box<[region_area::RingTraits]>,
-    /// Boundary length of a HATCH, or why it is not known. `None` for a REGION.
-    ///
-    /// Kept here rather than on `SceneEntity`: only filled rows carry paths, so the
-    /// per-row size of every other entity, and the scene workspace budget, stay as they were.
-    #[serde(skip)]
-    pub(super) perimeter: Option<Result<HatchPerimeter, &'static str>>,
 }
 
 impl HatchPaths {
-    /// The paths of a row that drops its points: no rings, the same style and perimeter.
-    pub(super) fn without_rings(&self) -> Box<Self> {
-        Box::new(Self {
+    /// What an owned row without points keeps: the perimeter, but no rings.
+    pub(super) fn perimeter_only(&self) -> Option<Box<Self>> {
+        self.perimeter.is_some().then(|| Box::new(Self {
             ends: Box::default(),
             style: self.style,
             metric: None,
-            traits: Box::default(),
             perimeter: self.perimeter,
-        })
+            traits: Box::default(),
+        }))
     }
 }
 
@@ -158,7 +155,7 @@ pub(super) fn pack_hatch(
     for ring in iter {
         points.extend(ring);
     }
-    (points, Box::new(HatchPaths { ends, style, metric: None, traits: Box::default(), perimeter: None }))
+    (points, Box::new(HatchPaths { ends, style, metric: None, perimeter: None, traits: Box::default() }))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -462,7 +459,7 @@ impl Serialize for QueryEntity<'_> {
             text: e.text.as_deref(),
             raw_text: include_raw_text.then_some(e.raw_text.as_deref()).flatten(),
             points: if include_points { &e.points } else { &[] },
-            // A row that dropped its points keeps paths only for the perimeter; it has no rings.
+            // An owned row without points keeps a perimeter there, but no rings.
             hatch_paths: e.hatch_paths.as_deref().filter(|p| include_points && !p.ends.is_empty()),
             hatch: if include_points { e.hatch.as_deref() } else { None },
             multileader: if include_points { e.multileader.as_deref() } else { None },
@@ -470,8 +467,8 @@ impl Serialize for QueryEntity<'_> {
             polyline_width: e.spatial.as_ref().and_then(spatial::SpatialSource::polyline_width_summary),
             length: e.length,
             area: e.area,
-            perimeter: e.perimeter().map(|p| p.ok()),
-            perimeter_unavailable_reason: e.perimeter().and_then(|p| p.err()),
+            perimeter: e.perimeter().map(Result::ok),
+            perimeter_unavailable_reason: e.perimeter().and_then(Result::err),
             closed: e.closed,
             height: e.height,
             rotation_deg: e.rotation_deg,

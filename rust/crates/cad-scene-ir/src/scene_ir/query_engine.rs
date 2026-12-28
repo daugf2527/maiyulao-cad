@@ -293,12 +293,7 @@ pub fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> 
                 text: src.text.clone(),
                 raw_text: src.raw_text.clone(),
                 points: Vec::new(),
-                // Keep only what the row reports without points: the perimeter of a HATCH.
-                hatch_paths: src
-                    .hatch_paths
-                    .as_deref()
-                    .filter(|paths| paths.perimeter.is_some())
-                    .map(HatchPaths::without_rings),
+                hatch_paths: src.hatch_paths.as_deref().and_then(HatchPaths::perimeter_only),
                 hatch: None,
                 multileader: None,
                 dimension: None,

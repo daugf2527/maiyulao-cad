@@ -2369,8 +2369,6 @@ pub(super) fn finalize_viewport_suffix(
             }
             return pt_ok;
         } else if let Some(paths) = ent.hatch_paths.as_deref() {
-            // The cut rings no longer follow the stored boundary, so its length is not known.
-            let perimeter = paths.perimeter.map(|_| Err("viewport_clipped"));
             let filled = ent.filled_rings(paths);
             if filled.is_empty() {
                 return false;
@@ -2389,7 +2387,7 @@ pub(super) fn finalize_viewport_suffix(
                 * inv_vp_scale;
             let (points, mut paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
             paths.traits = traits;
-            paths.perimeter = perimeter;
+            paths.perimeter = ent.perimeter().map(|_| Err("viewport_clipped"));
             let Some(bounds) = bbox_from_points(&points) else {
                 return false;
             };

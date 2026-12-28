@@ -231,46 +231,4 @@ mod tests {
             }
         }
     }
-
-    /// The perimeter rides on the hatch paths, so rows without paths pay nothing for it, and a
-    /// row that drops its points still reports it without carrying rings or loops.
-    #[test]
-    fn pointless_rows_keep_the_perimeter_without_rings() {
-        use acadrust::entities::Line;
-        use acadrust::types::Vector3;
-        let mut doc = CadDocument::new();
-        let h = Hatch { paths: vec![square(0.0, 10.0)], ..Hatch::solid() };
-        doc.add_entity(EntityType::Hatch(Box::new(h))).unwrap();
-        let mut line = Line::new();
-        line.end = Vector3::new(3.0, 4.0, 0.0);
-        doc.add_entity(EntityType::Line(line)).unwrap();
-        let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
-        let find = |etype: &str| scene.entities.iter().find(|e| e.etype == etype).unwrap();
-        let want = perimeter(40.0, 0.0, true);
-        assert_eq!(find("HATCH").perimeter(), Some(Ok(want)));
-        assert!(find("LINE").perimeter().is_none() && find("LINE").hatch_paths.is_none());
-
-        let opts = QueryExecOpts::default();
-        for points in [false, true] {
-            let view = query_entity_view(&scene, &opts.filter, opts.cursor, points).unwrap();
-            let owned = query_scene_entities_in_scene_with_opts(
-                &scene, &opts.filter, opts.cursor, points,
-            ).unwrap();
-            assert_eq!(serde_json::to_vec(&view).unwrap(), serde_json::to_vec(&owned).unwrap());
-            assert_eq!(owned.entities.len(), 2);
-            for row in &owned.entities {
-                let json = serde_json::to_value(row).unwrap();
-                if row.etype == "HATCH" {
-                    assert_eq!(row.perimeter(), Some(Ok(want)));
-                    assert_eq!(json["perimeter"]["total"], 40.0);
-                    assert_eq!(json.get("hatch_paths").is_some(), points, "{json}");
-                    assert_eq!(row.hatch_loops().is_some(), points);
-                    assert_eq!(row.hatch_rings().count(), usize::from(points));
-                } else {
-                    assert!(row.perimeter().is_none() && row.hatch_paths.is_none());
-                    assert!(json.get("perimeter").is_none() && json.get("hatch_paths").is_none());
-                }
-            }
-        }
-    }
 }
