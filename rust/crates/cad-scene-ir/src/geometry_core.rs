@@ -782,6 +782,15 @@ pub fn attrib_visual_corners_2d(
     attrib_visual_corners_2d_with_font(att, decode_ctx, "")
 }
 
+/// Visual corners of a visible attribute, its text decoded with the font of its text style.
+pub fn attribute_corners_2d(
+    att: &acadrust::entities::AttributeEntity,
+    source: TextSource<'_>,
+) -> Option<[(f64, f64); 4]> {
+    let font = doc_style_primary_font(source.doc, &att.text_style);
+    attrib_visual_corners_2d_with_font(att, source.decode, font)
+}
+
 /// Non-mutating ATTRIB visual corner estimator using the resolved style font name.
 pub fn attrib_visual_corners_2d_with_font(
     att: &acadrust::entities::AttributeEntity,

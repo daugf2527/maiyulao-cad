@@ -19,7 +19,9 @@ use super::{
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
-use cad_scene_ir::geometry_core::{dimension_bounds_2d, leaf_entity_bbox_mat4, TextSource};
+use cad_scene_ir::geometry_core::{
+    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4, TextSource,
+};
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
 use serde::Deserialize;
@@ -125,13 +127,12 @@ impl<'a> ExtentsCtx<'a> {
     }
 }
 
-/// How the layer of `ent` affects it, as `(blocks_container, hides_leaf)`: a frozen layer hides
-/// an insert with everything in it, a layer that is off only what is drawn on it.
-fn layer_effect_for_extents(ent: &EntityType, ctx: &ExtentsCtx<'_>, depth: usize) -> (bool, bool) {
+/// How the layer of an object affects it, as `(blocks_container, hides_leaf)`: a frozen layer
+/// hides an insert with everything in it, a layer that is off only what is drawn on it.
+fn layer_effect_for_extents(raw_ly: &str, ctx: &ExtentsCtx<'_>, depth: usize) -> (bool, bool) {
     let Some(layer_states) = ctx.layer_states else {
         return (false, false);
     };
-    let raw_ly = ent.common().layer.as_str();
     if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") {
         // An insert on a frozen layer is never expanded, so nothing inherits one.
         return (false, ctx.zero_hidden);
@@ -154,7 +155,12 @@ fn merge_block_extent(dst: &mut BlockExtent, src: BlockExtent, world: &Mat4) {
 
 /// The box around `bbox` after it is placed by `world`.
 fn placed_box([x0, y0, x1, y1]: [f64; 4], world: &Mat4) -> [f64; 4] {
-    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| world.apply_xy(x, y));
+    placed_corners_box([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], world)
+}
+
+/// The box around four corners after they are placed by `world`.
+fn placed_corners_box(corners: [(f64, f64); 4], world: &Mat4) -> [f64; 4] {
+    let corners = corners.map(|(x, y)| world.apply_xy(x, y));
     let mut b = [corners[0].0, corners[0].1, corners[0].0, corners[0].1];
     for (x, y) in &corners[1..] {
         b[0] = b[0].min(*x);
@@ -316,6 +322,34 @@ fn clipped_leaf_extent(
     }
 }
 
+/// Add the attributes of `ins`. They are stored in the coordinates around the block reference,
+/// so its own placement and its own XCLIP do not apply to them.
+fn add_attribute_extents(
+    ins: &acadrust::entities::Insert,
+    world: &Mat4,
+    ctx: &ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
+    depth: usize,
+) {
+    for att in &ins.attributes {
+        let hidden = ctx.layer_states.is_some() && att.common.invisible;
+        if hidden || layer_effect_for_extents(&att.common.layer, ctx, depth + 1).1 {
+            continue;
+        }
+        let source = TextSource { doc: ctx.doc, decode: ctx.decode };
+        let Some(corners) = attribute_corners_2d(att, source) else {
+            continue;
+        };
+        acc.any_entity = true;
+        acc.any_non_point = true;
+        let [x0, y0, x1, y1] = placed_corners_box(corners, world);
+        let clipped = ctx.clips.iter().try_fold((x0, y0, x1, y1), |b, clip| clip.clamp_box(b));
+        if let Some(b) = clipped {
+            union_bbox(&mut acc.bbox, b);
+        }
+    }
+}
+
 fn visit_extent_entity(
     ent: &EntityType,
     world: &Mat4,
@@ -326,13 +360,14 @@ fn visit_extent_entity(
     if ctx.layer_states.is_some() && ent.common().invisible {
         return Ok(());
     }
-    let (blocks_container, hides_leaf) = layer_effect_for_extents(ent, ctx, depth);
+    let (blocks_container, hides_leaf) = layer_effect_for_extents(&ent.common().layer, ctx, depth);
     if let Some(ins) = cad_kernel::as_insert(ent) {
         if blocks_container {
             return Ok(());
         }
         let outer = std::mem::replace(&mut ctx.zero_hidden, hides_leaf);
         let res = expand_insert_extents(ins, world, ctx, acc, depth);
+        add_attribute_extents(ins, world, ctx, acc, depth);
         ctx.zero_hidden = outer;
         return res;
     }
@@ -1414,5 +1449,76 @@ mod tests {
         let far = [-10.0, -37398010.0, 200.0, -37397990.0];
         assert_eq!(clipped_extents("*Model_Space", far, true), [98.0, -2.0, 210.0, 40.0]);
         assert_eq!(clipped_extents("TOP", far, true), [98.0, -2.0, 210.0, 40.0]);
+    }
+
+    /// Visible extents of a block reference in block TOP, which is inserted at the origin. Its
+    /// block has a line from (0, 0) to (10, 0) on layer "0", and its attribute covers
+    /// (100, 50) to (125.5, 55). `change` edits that reference.
+    fn attribute_extents(change: impl FnOnce(&mut CadDocument, Handle)) -> Result<[f64; 4], String> {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        b.define_block(&json!({"name": "ITEM", "entities": [
+            {"type": "line", "from": [0.0, 0.0], "to": [10.0, 0.0]},
+            {"type": "attdef", "tag": "NOTE", "at": [100.0, 50.0], "height": 5.0}
+        ]}))
+        .unwrap();
+        b.define_block(&json!({"name": "TOP", "entities": [
+            {"type": "insert", "block": "ITEM", "at": [0.0, 0.0], "attributes": {"NOTE": "FAR VALUE"}}
+        ]}))
+        .unwrap();
+        b.push_chunk(vec![json!({"type": "insert", "block": "TOP", "at": [0.0, 0.0]})]).unwrap();
+        let mut doc = b.doc;
+        let mut off = Layer::new("OFF");
+        off.flags.off = true;
+        doc.layers.add(off).unwrap();
+        doc.layers.add(Layer::new("ON")).unwrap();
+        let reference = doc.block_records.get("TOP").unwrap().entity_handles[0];
+        change(&mut doc, reference);
+        let states = cad_kernel::expander::build_layer_states(&doc);
+        let model = doc.block_records.get("*Model_Space").unwrap();
+        let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
+        fast_visible_layout_extents(&doc, &top, &states)
+    }
+
+    #[test]
+    fn visible_extents_include_the_attributes_that_are_shown_779() {
+        let edited = |edit: fn(&mut acadrust::entities::Insert)| {
+            attribute_extents(|doc, h| match doc.get_entity_mut(h) {
+                Some(EntityType::Insert(ins)) => edit(ins),
+                other => panic!("no block reference: {other:?}"),
+            })
+        };
+        let (line, note) = ([0.0, 0.0, 10.0, 0.0], [100.0, 50.0, 125.5, 55.0]);
+        assert_eq!(edited(|_| ()).unwrap(), [0.0, 0.0, 125.5, 55.0]);
+        assert_eq!(edited(|ins| ins.attributes[0].flags.invisible = true).unwrap(), line);
+        assert_eq!(edited(|ins| ins.attributes[0].common.invisible = true).unwrap(), line);
+        assert_eq!(edited(|ins| ins.attributes[0].common.layer = "OFF".into()).unwrap(), line);
+        // A layer that is off hides the attribute on layer "0" with the rest, but not one that
+        // has a layer of its own.
+        assert!(edited(|ins| ins.common.layer = "OFF".into()).is_err());
+        let own_layer = edited(|ins| {
+            ins.common.layer = "OFF".into();
+            ins.attributes[0].common.layer = "ON".into();
+        });
+        assert_eq!(own_layer.unwrap(), note);
+    }
+
+    #[test]
+    fn only_the_boundary_of_an_outer_insert_cuts_attributes_779() {
+        let clipped = |outer: bool, [x, y]: [f64; 2]| {
+            attribute_extents(|doc, h| {
+                let model = doc.block_records.get("*Model_Space").unwrap().entity_handles[0];
+                let ring = [[0.0, -5.0], [x, -5.0], [x, y], [0.0, y]];
+                crate::scene_ir::add_xclip_to_insert(
+                    doc,
+                    if outer { model } else { h },
+                    ring.map(|[x, y]| acadrust::types::Vector2::new(x, y)).to_vec(),
+                    false,
+                );
+            })
+            .unwrap()
+        };
+        assert_eq!(clipped(false, [5.0, 5.0]), [0.0, 0.0, 125.5, 55.0]);
+        assert_eq!(clipped(true, [5.0, 5.0]), [0.0, 0.0, 5.0, 0.0]);
+        assert_eq!(clipped(true, [110.0, 52.0]), [0.0, 0.0, 110.0, 52.0]);
     }
 }
