@@ -498,7 +498,7 @@ pub(super) fn entity_to_rich_json(
     map.insert("bbox".into(), json!(e.bbox));
     map.insert("length".into(), json!(e.length));
     map.insert("area".into(), json!(e.area));
-    if let Some(perimeter) = e.perimeter.as_deref() {
+    if let Some(perimeter) = e.perimeter() {
         map.insert("perimeter".into(), json!(perimeter.ok()));
         if let Err(reason) = perimeter {
             map.insert("perimeter_unavailable_reason".into(), json!(reason));
