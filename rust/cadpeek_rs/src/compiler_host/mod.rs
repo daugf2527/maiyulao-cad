@@ -2205,6 +2205,115 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn linetype_scale_is_written_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_linetype_scale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("DASH_X", [5, -2.5]);
+d.line(0, 0, 100, 0, { linetype: "DASH_X", linetype_scale: 2 });
+d.line(0, 10, 100, 10, { linetype: "DASH_X" });
+d.circle(0, 50, 20, { linetype_scale: 0.5 });
+d.polyline([[0, 100], [50, 100], [50, 130]], { linetype: "DASH_X", linetype_scale: 3 });
+d.text(0, 150, "A", { height: 5, linetype_scale: 4 });
+d.ellipse([120, 50], 20, 10, { linetype: "DASH_X", linetype_scale: 1.5 });
+d.block("TAG", (b) => { b.line(0, 0, 10, 0, { linetype: "DASH_X", linetype_scale: 2.5 }); });
+d.insert("TAG", 150, 0);
+d.save("ltscale.dxf");
+const doc = cad.open("ltscale.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let path = dir.join("ltscale.dxf");
+        let doc = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
+        let mut scales: Vec<f64> = doc.entities().map(|e| e.common().linetype_scale).collect();
+        scales.sort_by(f64::total_cmp);
+        assert_eq!(scales, [0.5, 1.0, 1.0, 1.5, 2.0, 3.0, 4.0], "insert and the plain line keep 1");
+
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let line = |head: &str, n: usize| code.lines().filter(|l| l.trim_start().starts_with(head)).nth(n).unwrap_or_else(|| panic!("no {head} #{n}: {code}"));
+        assert!(line("d.line(", 0).contains(r#"linetype: "DASH_X", linetype_scale: 2 }"#), "{code}");
+        assert!(!line("d.line(", 1).contains("linetype_scale"), "a scale of 1 stays unwritten: {code}");
+        assert!(line("d.circle(", 0).contains("linetype_scale: 0.5"), "{code}");
+        assert!(line("d.polyline(", 0).contains("linetype_scale: 3"), "{code}");
+        assert!(line("d.text(", 0).contains("linetype_scale: 4"), "{code}");
+        assert!(line("d.ellipse(", 0).contains("linetype_scale: 1.5"), "{code}");
+        assert!(line("b.line(", 0).contains("linetype_scale: 2.5"), "{code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+
+        // The scale changes the dashes in the render, and the replay draws them the same.
+        let plain = "const d = new cad.Drawing({ units: \"mm\" });\nd.linetype(\"DASH_X\", [5, -2.5]);\nd.line(0, 0, 100, 0, { linetype: \"DASH_X\" });\nd.save(\"plain.dxf\");\nreturn true;\n";
+        let scaled = "const d = new cad.Drawing({ units: \"mm\" });\nd.linetype(\"DASH_X\", [5, -2.5]);\nd.line(0, 0, 100, 0, { linetype: \"DASH_X\", linetype_scale: 2 });\nd.save(\"scaled.dxf\");\nconst doc = cad.open(\"scaled.dxf\", { layout: \"Model\", auto_rotate: false });\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n";
+        eval_cad_script(plain, &opts).unwrap_or_else(|e| panic!("plain failed: {e}"));
+        let scaled_code = eval_cad_script(scaled, &opts).unwrap_or_else(|e| panic!("scaled failed: {e}"));
+        let scaled_code = scaled_code["result"].as_str().expect("scaled code");
+        eval_cad_script(&format!("{scaled_code}\nd.save(\"scaled_replay.dxf\");\nreturn true;\n"), &opts)
+            .unwrap_or_else(|e| panic!("scaled replay failed: {e}"));
+        let png = |name: &str| {
+            let src = dir.join(format!("{name}.dxf"));
+            let out = dir.join(format!("{name}.png"));
+            crate::render::render_file_impl(
+                src.to_str().expect("utf-8 path"),
+                out.to_str().expect("utf-8 path"),
+                "Model",
+                false,
+                "light",
+                Some((-5.0, -5.0, 105.0, 5.0)),
+                400,
+                200,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("render {name}: {e}"));
+            std::fs::read(&out).expect("read png")
+        };
+        let (plain_png, scaled_png, replay_png) = (png("plain"), png("scaled"), png("scaled_replay"));
+        assert!(scaled_png == replay_png, "the replay must render like the original");
+        assert!(scaled_png != plain_png, "the scale must show in the render");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linetype_scale_rejects_bad_values_and_edits_in_place() {
+        let opts = CompilerEvalOpts::default();
+        for bad in ["0", "-1", "\"2\""] {
+            let script = format!("const d = new cad.Drawing({{ units: \"mm\" }});\nd.line(0, 0, 10, 0, {{ linetype_scale: {bad} }});\nreturn true;\n");
+            let err = eval_cad_script(&script, &opts).expect_err(bad).to_string();
+            assert!(err.contains("linetype_scale must be a finite number > 0"), "{bad}: {err}");
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_linetype_scale_json_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let src = dir.join("src.dxf");
+        let spec = json!({"units": "mm", "entities": [{"type": "line", "from": [0, 0], "to": [10, 0], "linetype_scale": 2}]});
+        crate::drawing::create(&spec, src.to_str().expect("utf-8 path")).expect("create with linetype_scale");
+        let bad = json!({"units": "mm", "entities": [{"type": "line", "from": [0, 0], "to": [10, 0], "linetype_scale": 0}]});
+        let err = crate::drawing::create(&bad, dir.join("bad.dxf").to_str().expect("utf-8 path")).expect_err("zero scale");
+        assert!(err.contains("linetype_scale must be a finite number > 0"), "{err}");
+
+        let doc = acadrust::DxfReader::from_file(&src).expect("open dxf").read().expect("read dxf");
+        let line = doc.entities().next().expect("one line");
+        assert_eq!(line.common().linetype_scale, 2.0);
+        let hex = format!("{:X}", line.common().handle.value());
+        let version = crate::cache_version::FileVersion::read(&src, None).expect("snapshot version");
+        let edits = json!({"snapshot_version": version.token(), "operations": [{"op": "set", "handle_hex": hex, "linetype_scale": 0.25}]});
+        let out = dir.join("edited.dxf");
+        crate::drawing::edit(src.to_str().expect("utf-8 path"), &edits, out.to_str().expect("utf-8 path"))
+            .unwrap_or_else(|e| panic!("edit failed: {e}"));
+        let edited = acadrust::DxfReader::from_file(&out).expect("open edited").read().expect("read edited");
+        let e = edited.entities().next().expect("one line");
+        assert_eq!(e.common().linetype_scale, 0.25);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();
         let mut lt = acadrust::tables::LineType::new("TOO_LONG");

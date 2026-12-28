@@ -87,6 +87,7 @@ pub(super) struct Item {
     pub color: Option<super::properties::EntityColor>,
     pub linetype: Option<String>,
     pub transparency: Option<super::properties::EntityTransparency>,
+    pub linetype_scale: Option<f64>,
     #[serde(flatten)]
     pub(super) shape: Shape,
 }

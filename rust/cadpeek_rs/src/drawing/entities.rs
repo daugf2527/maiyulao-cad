@@ -605,6 +605,7 @@ pub(super) fn add_item(
             color: item.color,
             linetype: item.linetype,
             transparency: item.transparency,
+            linetype_scale: item.linetype_scale,
         },
     )?;
     e.common_mut().layer = layer;

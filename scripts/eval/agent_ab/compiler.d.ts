@@ -206,7 +206,8 @@ declare namespace cad {
 
   type DwgFormatVersion = "AC1021" | "AC1024" | "AC1027" | "AC1032" | "2007" | "2010" | "2013" | "2018" | "R2007" | "R2010" | "R2013" | "R2018";
   type EntityColor = number | "ByLayer" | "ByBlock" | { rgb: [number, number, number] };
-  interface CommonOpts { layer?: string; color?: EntityColor; linetype?: string; lineweight?: number | string; transparency?: number | string; id?: string; }
+  /** `linetype_scale`: the object's own linetype scale (DXF 48, > 0, default 1). */
+  interface CommonOpts { layer?: string; color?: EntityColor; linetype?: string; lineweight?: number | string; transparency?: number | string; linetype_scale?: number; id?: string; }
 
   class Drawing {
     constructor(opts?: { units?: string; version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });

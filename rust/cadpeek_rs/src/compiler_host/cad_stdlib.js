@@ -37,7 +37,7 @@ function __isFiniteNum(v) {
   return typeof v === "number" && Number.isFinite(v);
 }
 
-const __COMMON_OPT_KEYS = ["layer", "color", "linetype", "lineweight", "transparency", "id"];
+const __COMMON_OPT_KEYS = ["layer", "color", "linetype", "lineweight", "transparency", "linetype_scale", "id"];
 
 function __checkColor(val, label) {
   if (__isFiniteNum(val)) {
@@ -577,6 +577,12 @@ class Drawing {
     if (opts.linetype !== undefined) ent.linetype = opts.linetype;
     if (opts.lineweight !== undefined) ent.lineweight = opts.lineweight;
     if (opts.transparency !== undefined) ent.transparency = opts.transparency;
+    if (opts.linetype_scale !== undefined) {
+      if (!__isFiniteNum(opts.linetype_scale) || opts.linetype_scale <= 0) {
+        throw new CoachError("COACH_INVALID_LINETYPE_SCALE", "linetype_scale must be a finite number > 0", { actual: opts.linetype_scale });
+      }
+      ent.linetype_scale = opts.linetype_scale;
+    }
     if (opts.id !== undefined) ent.id = opts.id;
     return ent;
   }

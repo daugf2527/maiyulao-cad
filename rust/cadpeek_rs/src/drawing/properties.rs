@@ -286,6 +286,8 @@ pub(super) struct EntityProps {
     pub(super) color: Option<EntityColor>,
     pub(super) linetype: Option<String>,
     pub(super) transparency: Option<EntityTransparency>,
+    /// Linetype scale of the object itself (DXF 48).
+    pub(super) linetype_scale: Option<f64>,
 }
 
 /// Add the linetypes of an edit. A name the drawing already has keeps its
@@ -368,6 +370,12 @@ pub(super) fn apply(
             resolved
         };
         c.linetype_handle = None;
+    }
+    if let Some(s) = props.linetype_scale {
+        if !(s.is_finite() && s > 0.) {
+            return Err("linetype_scale must be a finite number > 0".into());
+        }
+        c.linetype_scale = s;
     }
     if let Some(tr) = props.transparency {
         let native = tr.native_entity().map_err(|e| e.message().to_owned())?;

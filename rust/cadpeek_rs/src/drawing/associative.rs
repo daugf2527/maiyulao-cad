@@ -733,6 +733,7 @@ struct AssocHatchPayload {
     linetype: Option<String>,
     lineweight: Option<super::properties::Weight>,
     transparency: Option<super::properties::EntityTransparency>,
+    linetype_scale: Option<f64>,
     pattern: Option<String>,
     pattern_scale: Option<f64>,
     pattern_angle: Option<f64>,
@@ -920,6 +921,7 @@ pub(super) fn create_from_refs(
             color: payload.color,
             linetype: payload.linetype,
             transparency: payload.transparency,
+            linetype_scale: payload.linetype_scale,
         },
     )?;
     entity.common_mut().layer = layer;

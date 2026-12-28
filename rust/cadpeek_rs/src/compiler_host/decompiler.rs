@@ -204,10 +204,25 @@ impl EmitCtx {
             }
         }
     }
-    /// `linetype` option for an object that sets its own linetype. ByLayer
-    /// needs none. A linetype that cannot be rebuilt is left out, so the object
-    /// falls back to its layer's linetype, and is counted in loss_report.
+    /// `linetype` and `linetype_scale` options for an object that sets its
+    /// own. ByLayer and a scale of 1 need none. A linetype that cannot be
+    /// rebuilt is left out, so the object falls back to its layer's linetype,
+    /// and is counted in loss_report; so is a scale `d` would refuse.
     fn entity_linetype_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
+        let mut opt = self.entity_linetype_name_opt(doc, c);
+        let s = c.linetype_scale;
+        match quantize_for_fmt(s) {
+            Some(q) if q > 0.0 && s > 0.0 => {
+                if q != 1.0 {
+                    opt.push_str(&format!(", linetype_scale: {}", fmt_num(q)));
+                }
+            }
+            _ => self.skip("LINETYPE_SCALE"),
+        }
+        opt
+    }
+
+    fn entity_linetype_name_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
         let name = c.linetype.trim();
         if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
             return String::new();

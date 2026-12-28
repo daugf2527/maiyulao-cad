@@ -96,6 +96,7 @@ enum Command {
         color: Option<properties::EntityColor>,
         linetype: Option<String>,
         transparency: Option<properties::EntityTransparency>,
+        linetype_scale: Option<f64>,
         value: Option<String>,
         raw_value: Option<String>,
         text_override: Option<String>,
@@ -205,6 +206,7 @@ struct Appearance {
     color: Option<properties::EntityColor>,
     linetype: Option<String>,
     transparency: Option<properties::EntityTransparency>,
+    linetype_scale: Option<f64>,
 }
 
 impl Appearance {
@@ -226,6 +228,7 @@ impl Appearance {
                 color: self.color,
                 linetype: self.linetype,
                 transparency: self.transparency,
+                linetype_scale: self.linetype_scale,
             },
         )
     }
@@ -696,7 +699,7 @@ pub(super) fn apply(
         }
         Command::Set {
             handle_hex, attributes, dynamic_params, layer, lineweight, color,
-            linetype, transparency, value, raw_value, text_override, offset, from, to, expected_old,
+            linetype, transparency, linetype_scale, value, raw_value, text_override, offset, from, to, expected_old,
         } => {
             let h = handle(&handle_hex)?;
             if value.is_some() && raw_value.is_some() {
@@ -715,14 +718,14 @@ pub(super) fn apply(
                 )?;
             }
             if let Some(dyn_params) = dynamic_params {
-                if [attributes.is_some(), layer.is_some(), lineweight.is_some(), color.is_some(), linetype.is_some(), transparency.is_some(), value.is_some(), raw_value.is_some(), text_override.is_some(), offset.is_some(), from.is_some(), to.is_some()].into_iter().any(|b| b) { return Err("set dynamic_params separately from other properties".into()); }
+                if [attributes.is_some(), layer.is_some(), lineweight.is_some(), color.is_some(), linetype.is_some(), transparency.is_some(), linetype_scale.is_some(), value.is_some(), raw_value.is_some(), text_override.is_some(), offset.is_some(), from.is_some(), to.is_some()].into_iter().any(|b| b) { return Err("set dynamic_params separately from other properties".into()); }
                 super::dyn_block_eval::apply_dynamic_params(doc, batch, h, &dyn_params).map_err(|e| e.message().to_owned())?;
             } else if let Some(attributes) = attributes {
                 if layer.is_some()
                     || lineweight.is_some()
                     || color.is_some()
                     || linetype.is_some()
-                    || transparency.is_some()
+                    || transparency.is_some() || linetype_scale.is_some()
                     || value.is_some()
                     || raw_value.is_some()
                     || text_override.is_some()
@@ -737,7 +740,7 @@ pub(super) fn apply(
                 replace(doc, h, next)?;
                 batch.modified.insert(h);
             } else {
-                let look = Appearance { layer, lineweight, color, linetype, transparency };
+                let look = Appearance { layer, lineweight, color, linetype, transparency, linetype_scale };
                 let dimension = matches!(doc.get_entity(h), Some(EntityType::Dimension(_)));
                 if dimension && (value.is_some() || raw_value.is_some()) {
                     return Err("value requires TEXT or MTEXT".into());
@@ -763,7 +766,7 @@ pub(super) fn apply(
                 } else {
                     let content_only = (value.is_some() || raw_value.is_some()) && from.is_none() && to.is_none()
                         && look.layer.is_none() && look.lineweight.is_none()
-                        && look.color.is_none() && look.linetype.is_none();
+                        && look.color.is_none() && look.linetype.is_none() && look.linetype_scale.is_none();
                     let leader = matches!(doc.get_entity(h), Some(EntityType::MultiLeader(_)));
                     let mut e = if content_only || leader {
                         text_target(doc, h, batch)?.clone()
