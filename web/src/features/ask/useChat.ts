@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import type { ChatEvent, Reply, Request, Step } from '../../../shared/chat.ts'
 import { api, ApiError } from '../../lib/api.ts'
+import type { Attached } from './readFile.ts'
 
 /** An answer is words, steps and requests to the person, in the order they came. */
 export type Part =
@@ -11,6 +12,7 @@ export type Part =
 export type Message = {
   id: number
   question: string
+  files?: Attached[]
   /** What it was about when it was first sent. */
   about?: About
   parts: Part[]
@@ -18,6 +20,10 @@ export type Message = {
   problem?: unknown
   resetsAt?: number
 }
+
+/** An answered or stopped question cannot be sent again, so only the names and small pictures of its files stay. */
+const withoutData = (message: Message): Message =>
+  message.files ? { ...message, files: message.files.map((file) => ({ ...file, data: '' })) } : message
 
 /** Parts that did not change stay the same objects, so the page draws only the new one. */
 function withEvent(parts: Part[], event: Exclude<ChatEvent, { type: 'end' }>): Part[] {
@@ -75,7 +81,7 @@ export function useChat({ about, service, model, effort, search, changing, shown
   const last = messages.at(-1)
   const running = last?.state === 'running'
 
-  const run = useEffectEvent(async ({ id, question, about: first }: Message, { service, model, effort, search }: Pending) => {
+  const run = useEffectEvent(async ({ id, question, files = [], about: first }: Message, { service, model, effort, search }: Pending) => {
     const stop = new AbortController()
     answer.current = stop
     waiting.current = undefined
@@ -86,12 +92,12 @@ export function useChat({ about, service, model, effort, search, changing, shown
     const { docId, layout, selected } = first?.docId === about.docId ? first : about
     change(() => ({ about: { docId, layout, selected } }))
     try {
-      for await (const event of api.ask(docId, { chat, question, layout, selected, service, model, effort, search }, stop.signal)) {
+      for await (const event of api.ask(docId, { chat, question, layout, selected, service, model, effort, search, files: files.map(({ name, type, data }) => ({ name, type, data })) }, stop.signal)) {
         if (event.type === 'request-end') posting.current.delete(event.id)
         if (event.type !== 'end') change(({ parts }) => ({ parts: withEvent(parts, event) }))
         else {
           const { problem } = event
-          change(() => (problem ? { state: 'failed', problem: new ApiError(problem.code, problem.message), resetsAt: problem.resetsAt } : { state: 'done' }))
+          change((message) => (problem ? { state: 'failed', problem: new ApiError(problem.code, problem.message), resetsAt: problem.resetsAt } : { ...withoutData(message), state: 'done' }))
           return
         }
       }
@@ -109,17 +115,18 @@ export function useChat({ about, service, model, effort, search, changing, shown
     if (last?.state === 'running' && !changing && pending?.id === last.id) void run(last, pending)
   }, [changing, last])
 
-  const send = (question: string) => {
+  const send = (question: string, files: Attached[] = []) => {
     if (!service || running || waiting.current !== undefined || !question.trim()) return
     const id = ++count.current
     queue(id, service)
-    setMessages((all) => [...all, { id, question: question.trim(), parts: [], state: 'running' }])
+    // A failed question before this one is not offered again.
+    setMessages((all) => [...all.map(withoutData), { id, question: question.trim(), ...(files.length > 0 && { files }), parts: [], state: 'running' }])
   }
   const stop = () => {
     waiting.current = undefined
     answer.current?.abort()
     answer.current = null
-    setMessages((all) => all.map((message) => (message.state === 'running' ? { ...message, state: 'stopped' } : message)))
+    setMessages((all) => all.map((message) => (message.state === 'running' ? { ...withoutData(message), state: 'stopped' } : message)))
   }
 
   /** The first thing that the AI still waits for. */

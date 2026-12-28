@@ -9,6 +9,7 @@ import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import type { AddressInfo } from 'node:net'
+import { MAX_FILE_BYTES } from '../../shared/chat.ts'
 
 const temp = mkdtempSync(path.join(tmpdir(), 'ask-test-'))
 const LOG = path.join(temp, 'log')
@@ -63,4 +64,19 @@ test('a connection that breaks in the middle of an answer ends the answer, and n
   assert.deepEqual(failures, [])
   const alive = await fetch(`http://127.0.0.1:${port}/api/assistant`, { headers: { 'x-maiyulao-client': 'web', 'sec-fetch-site': 'same-origin' } })
   assert.equal(alive.status, 200)
+})
+
+test('files of exactly the most are taken, whatever the padding of their base64', async () => {
+  const { id } = await addUpload('plan.dxf', 6, (async function* () { yield Buffer.from('0\nEOF\n') })())
+  // One ends in "=" and the other in "==".
+  const status = async (...sizes: number[]) => {
+    const files = sizes.map((size) => ({ name: 'a.pdf', type: 'application/pdf', data: Buffer.alloc(size).toString('base64') }))
+    const body = JSON.stringify({ chat: randomUUID(), question: 'USE ask `1`', layout: 'Model', selected: [], service: 'Anthropic', files })
+    const response = await fetch(`http://localhost:${port}/api/docs/${id}/ask`, { method: 'POST', headers: { 'x-maiyulao-client': 'web', 'sec-fetch-site': 'same-origin' }, body })
+    await response.body?.cancel()
+    return response.status
+  }
+  const half = MAX_FILE_BYTES / 2
+  assert.equal(await status(half - 1, half + 1), 200)
+  assert.equal(await status(half - 1, half + 2), 422)
 })

@@ -70,7 +70,7 @@ export const en = {
     title: 'Ask about this drawing',
     chat: 'Chat',
     intro: 'Claude measures the open drawing and answers. It cannot change anything.',
-    sends: (service: string) => `Your questions, and the file name, names, texts and numbers from the drawing go to ${service}. The drawing file stays here.`,
+    sends: (service: string) => `Your questions, the files you add, and the drawing’s file name, names, texts and numbers go to ${service}. The drawing file stays here.`,
     plan: 'Uses your own Claude Code and its plan.',
     agree: 'Agree and start',
     setUp: {
@@ -86,6 +86,24 @@ export const en = {
       check: 'Check the drawing for errors and explain what to fix',
     },
     more: 'Add to the question',
+    addFiles: 'Files',
+    /** Beside `addFiles`, so very short. */
+    fileKinds: 'Images, PDF, text',
+    dropFiles: 'Drop to add',
+    aboutFiles: 'What should Claude do with this?',
+    showFiles: (n: number) => `Show ${n} more`,
+    fewerFiles: 'Show fewer',
+    /** Why a file cannot go on a question. */
+    moreBadFiles: (n: number) => (n === 1 ? 'One more file could not be added.' : `${n} more files could not be added.`),
+    badFile: {
+      office: (name: string) => `${name}: Office files cannot be read. Save it as PDF or CSV.`,
+      drawing: (name: string) => `${name}: this is a drawing. Open it with "Open a drawing".`,
+      kind: (name: string) => `${name}: this kind of file cannot be read. Images, PDF and text work.`,
+      broken: (name: string) => `${name}: this file could not be read.`,
+      tooBig: (name: string) => `${name}: too big. A question can hold 15 MB of files.`,
+      tooLong: (name: string) => `${name}: this text is too long. Add only the part that you need.`,
+      tooMany: (name: string) => `${name}: a question can hold 10 files.`,
+    },
     /** Words around something that the AI asks the person. */
     answer: 'Answer',
     answerWith: (n: number) => `Answer with ${n}`,
@@ -714,6 +732,7 @@ export const en = {
     AI_CHAT_LOST: 'Claude Code no longer has the earlier part of this chat. Try again to go on without it.',
     AI_NOT_SEALED: 'Claude Code started with tools that it must not have here, so it was stopped. Update Claude Code, then try again.',
     AI_MODEL: 'This model cannot be used with your account. Choose another one, then try again.',
+    AI_TOO_MUCH: 'Claude could not take these files, or the chat is full. A file may be damaged or have a password. Start a new chat with fewer or smaller files.',
     AI_TOO_MANY: 'Too many chats are answering now. Wait until one is ready or stop one, then try again.',
     AI_FAILED: 'Claude Code stopped without a complete answer. Try again. The terminal of this program may say why.',
     ASSISTANT_UNAVAILABLE: 'AI chat assistant is not bundled in standalone Rust server mode yet.',

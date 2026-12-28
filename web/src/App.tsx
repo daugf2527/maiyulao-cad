@@ -134,7 +134,9 @@ export default function App() {
       className="relative h-full"
       onDragOver={(event) => {
         event.preventDefault()
-        if (event.dataTransfer.types.includes('Files')) setDropping(true)
+        // The chat takes files too, and shows so itself.
+        const isOnChat = event.target instanceof Element && event.target.closest('[data-takes-files]') !== null
+        setDropping(event.dataTransfer.types.includes('Files') && !isOnChat)
       }}
       onDragLeave={(event) => !event.currentTarget.contains(event.relatedTarget as Node | null) && setDropping(false)}
       onDrop={onDrop}

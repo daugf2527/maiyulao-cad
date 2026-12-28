@@ -11,7 +11,7 @@ const { createRoot } = await import('react-dom/client')
 const { useChat } = await import('./useChat.ts')
 
 type Options = Parameters<typeof useChat>[0]
-type Call = { url: string; body: Record<string, unknown>; signal?: AbortSignal; send: (...events: ChatEvent[]) => Promise<void>; close: () => Promise<void>; /** Without waiting until React has done everything. */ sendLater: (event: ChatEvent) => Promise<void> }
+type Call = { url: string; body: Record<string, unknown>; signal?: AbortSignal; sendRaw: (text: string) => Promise<void>; send: (...events: ChatEvent[]) => Promise<void>; close: () => Promise<void>; /** Without waiting until React has done everything. */ sendLater: (event: ChatEvent) => Promise<void> }
 
 const calls: Call[] = []
 /** The next requests do not arrive. */
@@ -28,6 +28,7 @@ globalThis.fetch = (async (url: string, init: RequestInit) => {
     url: `${init.method} ${url}`,
     body: init.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
     signal: init.signal ?? undefined,
+    sendRaw: (words) => step(() => stream.enqueue(new TextEncoder().encode(words))),
     // Cut in the middle of a line, as a network does.
     send: (...events) => step(() => {
       const bytes = new TextEncoder().encode(events.map((event) => `${JSON.stringify(event)}\n`).join(''))
@@ -184,6 +185,38 @@ test('the helper hears when nobody looks, and when the chat ends', async () => {
   leave()
   assert.ok(asks()[1]!.signal!.aborted)
   assert.equal(others().filter((url) => url.startsWith('DELETE')).length, 2)
+})
+
+test('files go with their question, also when it is sent again, and an empty line changes nothing', async () => {
+  const { now, ready } = open()
+  await ready
+  const file = { id: 'x', name: 'a.csv', type: 'text/plain' as const, data: 'a,b', size: 3 }
+  await act(async () => now.chat.send('What is this?', [file]))
+  const sent = [{ name: 'a.csv', type: 'text/plain', data: 'a,b' }]
+  assert.deepEqual(asks()[0]!.body.files, sent)
+  await asks()[0]!.sendRaw('\n\n')
+  assert.equal(now.chat.messages[0]!.state, 'running')
+  await asks()[0]!.send({ type: 'end', problem: { code: 'AI_FAILED', message: '' } })
+  await act(async () => now.chat.again())
+  assert.deepEqual(asks()[1]!.body.files, sent)
+})
+
+test('the whole file of a question is kept only while it can be sent again', async () => {
+  const { now, ready } = open()
+  await ready
+  const file = { id: 'x', name: 'a.png', type: 'image/png' as const, data: 'AAAA', size: 3, preview: 'data:small' }
+  const ask = (words: string) => act(async () => now.chat.send(words, [file]))
+  const kept = () => now.chat.messages.map(({ files }) => files![0]!.data)
+  await ask('done')
+  await asks()[0]!.send({ type: 'end' })
+  await ask('stopped')
+  await act(async () => now.chat.stop())
+  await ask('failed')
+  await asks()[2]!.send({ type: 'end', problem: { code: 'AI_FAILED', message: '' } })
+  assert.deepEqual(kept(), ['', '', 'AAAA'])
+  await ask('next')
+  assert.deepEqual(kept(), ['', '', '', 'AAAA'])
+  assert.deepEqual(now.chat.messages[0]!.files, [{ ...file, data: '' }])
 })
 
 test('leaving the page ends the chat, also when the browser keeps the page for the Back button', async () => {

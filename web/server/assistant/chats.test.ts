@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, afterEach, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import type { AiStatus, ChatEvent } from '../../shared/chat.ts'
+import { MAX_FILE_TEXT, type AiStatus, type ChatEvent } from '../../shared/chat.ts'
 import type { Json } from '../cli/run.ts'
 
 const temp = mkdtempSync(path.join(tmpdir(), 'chat-test-'))
@@ -578,8 +578,18 @@ test('a question goes away when the AI does not wait for it any more', async () 
   const [doc, chat] = [await openPlan(), randomUUID()]
   const events = await ask(doc, chat, 'INTERVIEW GIVES UP')
   assert.equal(problemOf(events), undefined)
-  assert.ok(events.findIndex(({ type }) => type === 'request-end') > events.findIndex(({ type }) => type === 'request'))
+  const ended = events.findIndex(({ type }) => type === 'request-end')
+  assert.ok(events.slice(ended).some(({ type }) => type === 'text'), 'at once, not with the end of the answer')
   assert.equal(await lateReply(chat, idOf(events)), 422)
+})
+
+test('the page hears that the helper is still there while a question waits', async ({ mock }) => {
+  mock.timers.enable({ apis: ['setInterval'] })
+  const reader = (await send(await openPlan(), randomUUID(), 'INTERVIEW')).body!.pipeThrough(new TextDecoderStream()).getReader()
+  while (!(await reader.read()).value!.includes('"request"'));
+  mock.timers.tick(15_000)
+  assert.equal((await reader.read()).value, '\n')
+  await reader.cancel()
 })
 
 test('no reply is accepted after the AI program is gone, or after a stop', async () => {
@@ -622,6 +632,28 @@ test('a status that hangs is asked once, and ends with the helper', async () => 
   await Promise.all(both)
   assert.ok(!isRunning(asked().at(-1)!.pid))
   delete process.env.STAND_IN_STATUS
+})
+
+test('files go to the AI with their names, and others are refused', async () => {
+  const doc = await openPlan()
+  const data = Buffer.from('x').toString('base64')
+  const files = [{ name: 'a.png', type: 'image/png', data }, { name: 'b.pdf', type: 'application/pdf', data }, { name: 'c.csv', type: 'text/plain', data: 'a,b' }]
+  await ask(doc, randomUUID(), 'What is in these?', { files })
+  const { content, question } = starts().at(-1)! as unknown as { content: Json[]; question: string }
+  assert.deepEqual(content, [
+    { type: 'text', text: 'Picture "a.png":' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data } },
+    { type: 'document', title: 'b.pdf', source: { type: 'base64', media_type: 'application/pdf', data } },
+    { type: 'document', title: 'c.csv', source: { type: 'text', media_type: 'text/plain', data: 'a,b' } },
+  ])
+  assert.match(question, /added 3 files/)
+  for (const bad of [[{ name: 'x', type: 'text/html', data: 'a' }], [{ name: 'x', type: 'image/png', data: '<svg>' }], [null], 'x']) {
+    assert.equal((await send(doc, randomUUID(), 'What?', { files: bad })).status, 422)
+  }
+  const large = { name: 'x', type: 'application/pdf', data: 'A'.repeat(8 * 1024 * 1024) }
+  for (const many of [[large, large, large], [{ name: 'x', type: 'text/plain', data: 'a'.repeat(MAX_FILE_TEXT + 1) }]]) {
+    assert.equal((await send(doc, randomUUID(), 'What?', { files: many })).status, 422)
+  }
+  assert.equal((await send(doc, randomUUID(), 'What?', { files: Array.from({ length: 11 }, () => files[2]) })).status, 422)
 })
 
 test('a changed AI service gets no question before the person agrees to it', async () => {
