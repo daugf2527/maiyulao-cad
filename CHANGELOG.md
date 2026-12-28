@@ -6,7 +6,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ### 修复
 
-- **HATCH 只共边的相邻环不再被误判为孔 (`#911`)**: 环嵌套判定的探测点改用 JTS/GEOS `InteriorPointArea` 扫描线构造，严格落在环的开内部且与起始顶点无关；此前凹环（U 形、L 形等）退回首顶点作探测点，可能正落在相邻环的共边上，导致 `query` 的 `boundary_loops`、`doc.entities()` 的 `loops` 角色与 `parent_index`、`perimeter` 的外环/孔划分及 `exact` 随存储起点变化。共用 `loop_nesting()` 的瓦片 GeoJSON 分面与 PDF 回写外环标志同步修正。
+- **HATCH 只共边的相邻环不再被误判为孔 (`#911`)**: 环嵌套判定的探测点改用 JTS/GEOS `InteriorPointArea` 扫描线构造，严格落在环的开内部且与起始顶点无关；此前凹环（U 形、L 形等）退回首顶点作探测点，可能正落在相邻环的共边上，导致 `query` 的 `boundary_loops`、`doc.entities()` 的 `loops` 角色与 `parent_index`、`perimeter` 的外环/孔划分及 `exact` 随存储起点变化。对包围盒中线只与零宽“刺”（环沿同一条边去而复返、连接两块实体区域）相交、中线最宽区间为零或仅为浮点噪声的环（如 `canteen.dwg` HATCH `50EC0` 环 6），不再像 JTS 那样退回顶点或放弃探测，而是一次扫描全部相邻顶点纵坐标之间的条带取最宽内部区间，保证有面积的环总有严格内点、仍正确判为孔。共用 `loop_nesting()` 的瓦片 GeoJSON 分面与 PDF 回写外环标志同步修正。
 
 ## [13.4.0] - 2026-12-28
 

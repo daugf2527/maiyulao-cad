@@ -254,41 +254,98 @@ pub fn bbox_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
 /// Uses the scan-line construction of JTS / GEOS `InteriorPointArea`: a horizontal line
 /// halfway between the two distinct vertex ordinates around the middle of the bounding
 /// box (so it passes through no vertex), cut by the edges that straddle it, and the
-/// midpoint of the widest inside interval. Only the set of edges matters, so every
-/// rotation of the same ring gets the same point.
+/// midpoint of the widest inside interval.
+///
+/// JTS falls back to a vertex when that line meets the ring only in zero-width
+/// intervals, which is the very probe #911 rules out. Real fills have such rings: a
+/// loop whose region is two lobes joined by an edge it traverses out and back (a
+/// zero-width spike through the middle of its bounding box, `canteen.dwg` HATCH
+/// `50EC0` loop 6). So a middle line whose widest interval is not wider than a
+/// tolerance relative to the ring's size is not trusted; instead every slab between two
+/// consecutive distinct vertex ordinates is swept once and the widest inside interval
+/// of all their mid-lines is taken (the lowest slab, then the leftmost interval, on a
+/// tie). Every ring with area has a slab with a positive-width interval, so only rings
+/// without interior get `None`.
+///
+/// Crossings are computed on edges oriented upwards and only the set of edges matters,
+/// so every rotation and both directions of the same ring get the same point.
 pub fn interior_probe_point(pts: &[[f64; 2]]) -> Option<[f64; 2]> {
     if pts.len() < 3 || !pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
         return None;
     }
-    let (min_y, max_y) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-        (lo.min(p[1]), hi.max(p[1]))
-    });
-    let mid = min_y + 0.5 * (max_y - min_y);
-    // Nearest vertex ordinates at or below and strictly above the middle.
-    let (below, above) = pts.iter().fold((min_y, max_y), |(lo, hi), p| {
-        let y = p[1];
-        (if y <= mid && y > lo { y } else { lo }, if y > mid && y < hi { y } else { hi })
-    });
-    if below >= above {
-        return None;
-    }
-    let scan_y = below + 0.5 * (above - below);
-    let mut xs: Vec<f64> = Vec::new();
+    // Every non-horizontal edge as (lower end, upper end).
+    let mut edges: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(pts.len());
     let mut a = pts[pts.len() - 1];
     for &b in pts {
-        // Half-open straddle, the same convention as the ray test in `point_in_polygon`.
-        if (a[1] > scan_y) != (b[1] > scan_y) {
-            xs.push(a[0] + (scan_y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+        if a[1] < b[1] {
+            edges.push((a, b));
+        } else if b[1] < a[1] {
+            edges.push((b, a));
         }
         a = b;
     }
+    let mut ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
+    ys.sort_by(f64::total_cmp);
+    ys.dedup();
+    if ys.len() < 2 {
+        return None;
+    }
+    let bbox = loop_bbox(pts)?;
+    let tolerance = ((bbox[2] - bbox[0]).hypot(bbox[3] - bbox[1]) * 1e-6).max(1e-9);
+
+    // JTS line: between the vertex ordinates at or below and strictly above the middle.
+    let (min_y, max_y) = (ys[0], ys[ys.len() - 1]);
+    let mid = min_y + 0.5 * (max_y - min_y);
+    let above = ys.partition_point(|&y| y <= mid).clamp(1, ys.len() - 1);
+    if let Some(scan_y) = slab_mid_line(ys[above - 1], ys[above]) {
+        if let Some((width, x)) = widest_inside_interval(&edges, scan_y) {
+            if width > tolerance {
+                return Some([x, scan_y]);
+            }
+        }
+    }
+
+    // Sweep every slab, keeping the edges that span it active.
+    edges.sort_by(|e, f| e.0[1].total_cmp(&f.0[1]));
+    let mut next = 0;
+    let mut active: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut best: Option<(f64, [f64; 2])> = None;
+    for slab in ys.windows(2) {
+        while next < edges.len() && edges[next].0[1] <= slab[0] {
+            active.push(edges[next]);
+            next += 1;
+        }
+        active.retain(|e| e.1[1] >= slab[1]);
+        let Some(scan_y) = slab_mid_line(slab[0], slab[1]) else { continue };
+        if let Some((width, x)) = widest_inside_interval(&active, scan_y) {
+            if best.is_none_or(|(w, _)| width > w) {
+                best = Some((width, [x, scan_y]));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// The horizontal line halfway between two consecutive distinct vertex ordinates, when
+/// one exists strictly between them in floating point.
+fn slab_mid_line(lo: f64, hi: f64) -> Option<f64> {
+    let y = lo + 0.5 * (hi - lo);
+    (lo < y && y < hi).then_some(y)
+}
+
+/// Width and midpoint of the widest even–odd inside interval on the line `y`, which
+/// passes through no vertex; the leftmost one on a tie.
+fn widest_inside_interval(edges: &[([f64; 2], [f64; 2])], y: f64) -> Option<(f64, f64)> {
+    let mut xs: Vec<f64> = edges
+        .iter()
+        .filter(|(lo, hi)| lo[1] < y && y < hi[1])
+        .map(|(lo, hi)| lo[0] + (y - lo[1]) * (hi[0] - lo[0]) / (hi[1] - lo[1]))
+        .collect();
     xs.sort_by(f64::total_cmp);
     xs.chunks_exact(2)
         .map(|pair| (pair[1] - pair[0], pair[0] + 0.5 * (pair[1] - pair[0])))
         .filter(|&(width, x)| width > 0.0 && x.is_finite())
-        // Widest interval; the leftmost one on a tie.
         .reduce(|best, cand| if cand.0 > best.0 { cand } else { best })
-        .map(|(_, x)| [x, scan_y])
 }
 
 /// Nesting of a projected fill loop. Parent indices refer to the original input,
@@ -667,6 +724,109 @@ mod tests {
                 );
                 let parents: Vec<_> = nesting.iter().map(|m| m.and_then(|m| m.parent)).collect();
                 assert_eq!(parents, [None, Some(0), Some(0), Some(1)]);
+            }
+        }
+    }
+
+    /// Two lobes joined by an edge the ring traverses up and back down: a zero-width
+    /// spike through the middle of the bounding box, as in `canteen.dwg` HATCH `50EC0`
+    /// loop 6. `spike_dx` offsets the downward copy of the spike edge, so a non-zero
+    /// value leaves a float-noise sliver instead of an exact zero-width interval.
+    fn two_lobes_joined_by_a_spike(spike_dx: f64) -> Vec<[f64; 2]> {
+        let back = 2.0 + spike_dx;
+        vec![[0., 0.], [4., 0.], [4., 2.], [2., 2.], [2., 18.], [10., 18.], [10., 20.],
+            [0., 20.], [0., 18.], [back, 18.], [back, 2.], [0., 2.]]
+    }
+
+    /// `canteen.dwg` HATCH `50EC0` loop 6 as `query --include-points` reports it.
+    fn canteen_50ec0_loop_6() -> Vec<[f64; 2]> {
+        vec![
+            [33195.37146579975, 31975.871825352486],
+            [33195.37146579975, 31977.67182535249],
+            [33220.37146579975, 31977.67182535249],
+            [33220.37146579975, 32527.671825352445],
+            [33215.37146579963, 32527.671825352445],
+            [33215.37146579963, 32577.671825352445],
+            [33265.37146579963, 32577.671825352445],
+            [33265.37146579963, 32572.671825352445],
+            [33225.87146579963, 32572.671825352445],
+            [33225.011076241906, 32572.604111225715],
+            [33224.17187233057, 32572.402636192062],
+            [33223.37451805106, 32572.072361235474],
+            [33222.63864691202, 32571.621418821494],
+            [33221.9823785031, 32571.060912648958],
+            [33221.42187233056, 32570.404644240036],
+            [33220.97092991659, 32569.66877310099],
+            [33220.64065496001, 32568.871418821484],
+            [33220.439179926354, 32568.03221491014],
+            [33220.37146579963, 32567.171825352416],
+            [33220.37146579975, 32529.471825352448],
+            [33220.37146579975, 31977.67182535249],
+            [33196.5714657997, 31977.071825352454],
+            [33196.36308798651, 31977.053594656067],
+            [33196.161041627725, 31976.999456497393],
+            [33195.971465799725, 31976.911055836994],
+            [33195.80012066811, 31976.791078684197],
+            [33195.65221246799, 31976.643170484083],
+            [33195.5322353152, 31976.471825352462],
+            [33195.4438346548, 31976.28224952446],
+            [33195.38969649613, 31976.080203165675],
+            [33195.37146579975, 31975.871825352486],
+        ]
+    }
+
+    #[test]
+    fn probe_point_skips_a_zero_width_spike_through_the_middle_line() {
+        for spike_dx in [0.0, 1e-10, -1e-10] {
+            let ring = two_lobes_joined_by_a_spike(spike_dx);
+            // Control: the JTS middle line (y = 10) only meets the spike, in an interval
+            // that is empty or float noise, so it cannot give the probe.
+            let edges: Vec<_> = ring.iter().zip(ring.iter().cycle().skip(1))
+                .filter(|(a, b)| a[1] != b[1])
+                .map(|(&a, &b)| if a[1] < b[1] { (a, b) } else { (b, a) })
+                .collect();
+            assert!(widest_inside_interval(&edges, 10.0).is_none_or(|(w, _)| w < 1e-9), "{spike_dx}");
+            for rotated in rotations(&ring) {
+                let probe = interior_probe_point(&rotated).expect("a ring with area has a probe");
+                // The widest slab interval is the top lobe, 10 units wide.
+                assert_eq!(probe, [5.0, 19.0], "dx {spike_dx}, rotation {rotated:?}");
+                assert!(point_in_polygon(probe[0], probe[1], &rotated));
+                assert!(boundary_distance(probe, &rotated) > 0.25, "{probe:?} near {rotated:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn probe_point_of_the_canteen_spike_loop_is_inside_a_lobe() {
+        let ring = canteen_50ec0_loop_6();
+        let first = interior_probe_point(&ring).expect("loop 6 has area");
+        // The 50-unit top bar, not the spike at x ≈ 33220.37 through the middle line.
+        assert!(first[1] > 32572.67 && first[1] < 32577.68, "{first:?}");
+        assert!((first[0] - 33240.37146579963).abs() < 1e-6, "{first:?}");
+        for rotated in rotations(&ring) {
+            let probe = interior_probe_point(&rotated).expect("probe");
+            assert_eq!(probe, first, "rotation {rotated:?}");
+            assert!(point_in_polygon(probe[0], probe[1], &rotated));
+            assert!(boundary_distance(probe, &rotated) > 2.0, "{probe:?} near {rotated:?}");
+        }
+    }
+
+    #[test]
+    fn a_spike_loop_is_a_hole_only_when_its_lobes_are_inside() {
+        // Positive: both lobes inside the outer rectangle.
+        let outer = vec![[-1., -1.], [11., -1.], [11., 21.], [-1., 21.]];
+        // Control: an outer ring whose bounding box and area dominate the spike loop and
+        // which contains the spike, but only touches the lobes along y = 2 and y = 18.
+        let band = vec![[-1., -1.], [-0.5, -1.], [-0.5, 2.], [11., 2.], [11., 18.], [-0.5, 18.],
+            [-0.5, 21.], [-1., 21.]];
+        for spike_dx in [0.0, 1e-10] {
+            for ring in rotations(&two_lobes_joined_by_a_spike(spike_dx)) {
+                let nesting = loop_nesting(&[outer.clone(), ring.clone()]);
+                assert_eq!(loop_roles(&nesting), [Some("outer"), Some("hole")], "{ring:?}");
+                assert_eq!(nesting[1].and_then(|m| m.parent), Some(0));
+                let nesting = loop_nesting(&[band.clone(), ring.clone()]);
+                assert_eq!(loop_roles(&nesting), [Some("outer"), Some("disjoint")], "{ring:?}");
+                assert_eq!(nesting[1].and_then(|m| m.parent), None);
             }
         }
     }
