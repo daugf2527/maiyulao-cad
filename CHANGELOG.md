@@ -10,6 +10,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - **`segmentRelations` 端头短线按裁剪前原生长度判定，分区计长可加和 (`#880`)**: 此前 `collect_seg_vecs` 用 `bbox` 裁剪后的长度判断 `short_cap`，一条 1000 长的孤立直线在 80 宽窗口内会整段落入 `short_cap_len`、`unique_len` 降为 0，按手册剔除端头后分区漏计。现在端头候选只看线段原生长度，被窗口切短的长线仍计入 `main_*`/`unique_*`，各分区 `unique_len` 之和等于整图；裁剪信息单列 `clipped_count`/`clipped_len`/`clipped_src_len`，被裁成短段的长线单列 `clip_short_*`。端头候选再按裁剪前拓扑细分为 `short_cap_bridged_*`（两端均接同层横向线，真封口）、`short_cap_dangling_*`（仅一端相接）与 `short_cap_isolated_*`（孤立短线）；`against_layer` 参照线同样按原生长度判定，裁剪后的长参照线不再被丢弃。手册改为仅把 `short_cap_bridged_len` 当端头扣除。
 - **算量：`segmentRelations` 跨层匹配与双线配对改为在实际重叠区间内逐点求距 (`#875`)**：`against_matched_len` / `paired_face_len` 不再用伙伴线段两端的整体距离均值判定，而是在投影重叠区间内对有符号垂距（随沿线参数线性变化）与 `[min_gap, max_gap]` 双侧距离带求交并按交集长度累计；远超重叠区外延长的参考线不再被误判为 0，仅端点触及阈值的斜线也不再被整段计入，并正确处理部分匹配、反向绘制、穿过零距离与非零最小间距。
 - **`measure --xlsx` 与 `cad.exportXlsx` 合计行缓存值不再为 0 (`#876`)**: 自动合计行（`SUM` / `AVERAGE` / `COUNTA` / `MIN` / `MAX`）保留动态公式，同时按已写入明细以 Excel 引用语义（跳过文本/布尔/空白、按行序传播首个错误、`AVERAGE` 无数值为 `#DIV/0!`）计算并写入缓存结果；Summary 跨表合计改为按同一明细求值，保证 Summary、Layers/Blocks 合计与重算结果一致；无法预知结果的公式缓存为空串而非伪造的 `0`（openpyxl `data_only`、calamine 等不重算读取器不再误读为真实零，LibreOffice 会重算此类单元格）。
+- **`eval` 日志去重改为按原始记录判等 (`#887`)**: `console.*` 日志先按相邻原始行（含 `[warn]` / `[error]` 级别前缀）完全相等折叠计数，再压缩为预览；超过 240 字符的长行仅中段不同、或换行归一化后相同的不同记录不再被误折叠成 `[xN]`，只有真实重复才累加计数，末级截断也保留 `[xN]` 标记，条数与 2048 字节上限不变。
 
 ## [13.4.0] - 2026-12-28
 
