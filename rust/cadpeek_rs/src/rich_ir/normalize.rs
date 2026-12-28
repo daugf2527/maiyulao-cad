@@ -696,6 +696,32 @@ fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
     positive.then_some(max_width)
 }
 
+/// A 2D `POLYLINE` with segment widths, as the `LWPOLYLINE` it draws like: each
+/// vertex keeps its own `[start, end]` width, or the polyline's default widths
+/// (groups 40/41 on the `POLYLINE`) when it sets none. `None` for a thin
+/// polyline, which keeps the plain stroke path.
+fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline> {
+    let mut lp = LwPolyline::new();
+    for v in &p.vertices {
+        let (start, end) = if v.start_width == 0.0 && v.end_width == 0.0 {
+            (p.start_width, p.end_width)
+        } else {
+            (v.start_width, v.end_width)
+        };
+        let mut lv = acadrust::entities::LwVertex::new(acadrust::types::Vector2::new(v.location.x, v.location.y));
+        lv.bulge = v.bulge;
+        lv.start_width = start;
+        lv.end_width = end;
+        lp.vertices.push(lv);
+    }
+    lp.is_closed = p.flags.is_closed();
+    lp.normal = p.normal;
+    lp.elevation = p.elevation;
+    lp.common = p.common.clone();
+    lwpolyline_filled_vertex_width(&lp)?;
+    Some(lp)
+}
+
 /// Tessellate a wide `LWPOLYLINE` (including bulged arcs and per-segment tapered widths)
 /// into `(wx, wy, w_start, w_end)` tuples for `build_var_width_quads` (`i_overlay`).
 fn tessellate_wide_lwpolyline_world(
@@ -3819,6 +3845,16 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Polyline2D(p) => {
                 if p.vertices.len() < 2 {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
+                }
+                if let Some(lp) = polyline2d_wide_view(p) {
+                    let wide = EntityType::LwPolyline(lp);
+                    let sub = EmitCtx {
+                        e: &wide,
+                        eff_layer_lower: ctx.eff_layer_lower.clone(),
+                        lt_name: ctx.lt_name.clone(),
+                        ..*ctx
+                    };
+                    return self.emit_linear_or_polyline(&sub, stack);
                 }
                 let Some(spec) = crate::entity_geom::polyline::extract_polyline2d_plane(p, &world)
                 else {

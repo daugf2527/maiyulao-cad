@@ -71,20 +71,28 @@ fn resolve_text_style_name(doc: &CadDocument, requested: Option<&str>) -> Result
     }
 }
 
-fn resolve_default_mleader_style_handle(doc: &CadDocument) -> Option<Handle> {
+fn resolve_named_style_handle(doc: &CadDocument, dict_name: &str, primary: &str) -> Option<Handle> {
     let acadrust::objects::ObjectType::Dictionary(root) =
         doc.objects.get(&doc.header.named_objects_dict_handle)?
     else {
         return None;
     };
-    let styles_handle = root.get("ACAD_MLEADERSTYLE")?;
+    let styles_handle = root.get(dict_name)?;
     let acadrust::objects::ObjectType::Dictionary(styles) = doc.objects.get(&styles_handle)? else {
         return None;
     };
     styles
-        .get(&doc.header.current_mleader_style_name)
+        .get(primary)
         .or_else(|| styles.get("Standard"))
         .filter(|h| !h.is_null())
+}
+
+fn resolve_default_mleader_style_handle(doc: &CadDocument) -> Option<Handle> {
+    resolve_named_style_handle(
+        doc,
+        "ACAD_MLEADERSTYLE",
+        &doc.header.current_mleader_style_name,
+    )
 }
 
 fn resolve_default_text_style_handle(doc: &CadDocument) -> Option<Handle> {
@@ -98,21 +106,28 @@ fn resolve_default_text_style_handle(doc: &CadDocument) -> Option<Handle> {
         })
 }
 
-fn build_table_entity(
+struct TableBuildSpec {
     at: Point,
     cells: Vec<Vec<String>>,
     row_height: f64,
     column_width: Option<f64>,
     column_widths: Option<Vec<f64>>,
-) -> Result<EntityType, String> {
-    let cols = cells.first().map_or(0, Vec::len);
+    text_height: Option<f64>,
+    style: Option<String>,
+}
+
+fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityType, String> {
+    use acadrust::entities::table::{CellStyle, CellStylePropertyFlags as P, CellStyleType};
+
+    let cols = spec.cells.first().map_or(0, Vec::len);
     if cols == 0
-        || cells.len().saturating_mul(cols) > 4096
-        || cells.iter().any(|r| r.len() != cols)
+        || spec.cells.len().saturating_mul(cols) > 4096
+        || spec.cells.iter().any(|r| r.len() != cols)
     {
         return Err("expected rectangular table up to 4096 cells".into());
     }
-    let widths = match (column_width, column_widths) {
+    let row_height = positive(spec.row_height, "row_height")?;
+    let widths = match (spec.column_width, spec.column_widths) {
         (Some(w), None) => vec![positive(w, "column_width")?; cols],
         (None, Some(ws)) => {
             if ws.len() != cols {
@@ -127,21 +142,77 @@ fn build_table_entity(
             return Err("use either column_width or column_widths on table, not both".into());
         }
     };
-    let mut table = acadrust::entities::TableBuilder::new(cells.len(), cols)
-        .at(point(at))
+    let min_col_w = widths.iter().copied().fold(f64::INFINITY, f64::min);
+    let resolved_text_height = match spec.text_height {
+        Some(h) => positive(h, "text_height")?,
+        None => (row_height * 0.36).min(min_col_w * 0.16).max(row_height * 0.05),
+    };
+    let text_style_name = resolve_text_style_name(doc, spec.style.as_deref())?;
+    let text_style_handle = doc
+        .text_styles
+        .get(&text_style_name)
+        .map(|s| s.handle)
+        .filter(|h| !h.is_null());
+
+    let mut table = acadrust::entities::TableBuilder::new(spec.cells.len(), cols)
+        .at(point(spec.at))
         .column_width(widths[0])
-        .row_height(positive(row_height, "row_height")?);
-    for (i, row) in cells.iter().enumerate() {
+        .row_height(row_height);
+    for (i, row) in spec.cells.iter().enumerate() {
         for (j, s) in row.iter().enumerate() {
             super::properties::check_optional_text(s).map_err(|e| e.message().to_owned())?;
             table = table.cell_text(i, j, s);
         }
     }
     let mut built = table.build();
+    built.table_style_handle = resolve_named_style_handle(
+        doc,
+        "ACAD_TABLESTYLE",
+        &doc.header.current_table_style_name,
+    );
     for (col, w) in built.columns.iter_mut().zip(widths) {
         col.width = w;
     }
+    let style_flags =
+        P::ALIGNMENT | P::MARGIN_LEFT | P::MARGIN_TOP | P::MARGIN_RIGHT | P::MARGIN_BOTTOM;
+    let cell_margin = (resolved_text_height * 0.35)
+        .min(row_height * 0.15)
+        .min(min_col_w * 0.1);
+    let mut row_style = CellStyle::new();
+    row_style.style_type = CellStyleType::Row;
+    row_style.property_flags = style_flags;
+    row_style.override_flags = style_flags.bits() as i32;
+    row_style.content_format_override_flags = P::ALIGNMENT.bits() as i32;
+    row_style.margin_override_flags = 1;
+    row_style.alignment = 5;
+    row_style.margin_left = cell_margin;
+    row_style.margin_top = cell_margin;
+    row_style.margin_right = cell_margin;
+    row_style.margin_bottom = cell_margin;
+    let override_flags = (P::TEXT_HEIGHT | P::TEXT_STYLE).bits() as i32;
+    for row in &mut built.rows {
+        row.style = Some(row_style.clone());
+        for cell in &mut row.cells {
+            for content in &mut cell.contents {
+                content.format_override_flags |= override_flags;
+                content.text_height = resolved_text_height;
+                content.text_style_name.clone_from(&text_style_name);
+                content.text_style_handle = text_style_handle;
+            }
+        }
+    }
     Ok(EntityType::Table(Box::new(built)))
+}
+
+fn finalize_added_table(doc: &mut CadDocument, handle: Handle) -> Result<(), crate::CadError> {
+    if matches!(doc.get_entity(handle), Some(EntityType::Table(_)))
+        && !doc.refresh_table_block(handle)
+    {
+        return Err(crate::CadError::invalid_args(
+            "failed to build table block geometry",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
@@ -565,7 +636,20 @@ pub(super) fn add_item(
             row_height,
             column_width,
             column_widths,
-        } => build_table_entity(at, cells, row_height, column_width, column_widths)?,
+            text_height,
+            style,
+        } => build_table_entity(
+            doc,
+            TableBuildSpec {
+                at,
+                cells,
+                row_height,
+                column_width,
+                column_widths,
+                text_height,
+                style,
+            },
+        )?,
         Dimension {
             vertex,
             text_override,
@@ -605,6 +689,7 @@ pub(super) fn add_item(
             color: item.color,
             linetype: item.linetype,
             transparency: item.transparency,
+            linetype_scale: item.linetype_scale,
         },
     )?;
     e.common_mut().layer = layer;
@@ -614,5 +699,7 @@ pub(super) fn add_item(
     if crate::text_decode::entity_has_invalid_coords(&e) {
         return Err("entity coordinates exceed safe bounds (MAX_SAFE_COORD)".into());
     }
-    doc.add_entity(e).map_err(|e| e.to_string())
+    let handle = doc.add_entity(e).map_err(|e| e.to_string())?;
+    finalize_added_table(doc, handle).map_err(|e| e.message().to_owned())?;
+    Ok(handle)
 }

@@ -33,7 +33,7 @@ mod properties;
 mod relink;
 mod schema;
 pub(crate) mod session;
-mod settings;
+pub(crate) mod settings;
 mod snap;
 mod stretch;
 mod suggestions;

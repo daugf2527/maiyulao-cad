@@ -378,6 +378,7 @@ pub(super) fn save_doc_as_in_process(
     crate::drawing::lineage::append(&mut doc, Some(opened.version), Vec::new())?;
     if is_pdf {
         doc.version = DxfVersion::AC1027;
+        crate::drawing::settings::restore_default_standard_text_style_if_empty(&mut doc);
     }
     let is_dwg = format == "dwg";
     crate::writeback::publish_document_checked_typed(

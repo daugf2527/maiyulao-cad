@@ -87,6 +87,7 @@ pub(super) struct Item {
     pub color: Option<super::properties::EntityColor>,
     pub linetype: Option<String>,
     pub transparency: Option<super::properties::EntityTransparency>,
+    pub linetype_scale: Option<f64>,
     #[serde(flatten)]
     pub(super) shape: Shape,
 }
@@ -234,6 +235,10 @@ pub(super) enum Shape {
         row_height: f64,
         column_width: Option<f64>,
         column_widths: Option<Vec<f64>>,
+        #[serde(default)]
+        text_height: Option<f64>,
+        #[serde(default)]
+        style: Option<String>,
     },
     Dimension {
         vertex: Option<Point>,

@@ -939,7 +939,12 @@ fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBoun
         EntityType::Polyline2D(p2) => {
             let plane = mat.mul(&Mat4::from_ocs_arbitrary_axis(p2.normal));
             let max_w = p2.vertices.iter().fold(0.0_f64, |acc, v| {
-                acc.max(v.start_width.abs()).max(v.end_width.abs())
+                let (sw, ew) = if v.start_width == 0.0 && v.end_width == 0.0 {
+                    (p2.start_width, p2.end_width)
+                } else {
+                    (v.start_width, v.end_width)
+                };
+                acc.max(sw.abs()).max(ew.abs())
             });
             conservative_bulge_poly_bounds(
                 p2.vertices
@@ -947,7 +952,7 @@ fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBoun
                     .map(|v| (v.location.x, v.location.y, p2.elevation, v.bulge)),
                 p2.flags.is_closed(),
                 &plane,
-                max_w * 2.0,
+                crate::hatch_table::vertex_width_stroke_pad(max_w),
             )
         }
         EntityType::Polyline(p) => {
@@ -2529,6 +2534,37 @@ mod bounds_3d_tests {
         assert!(idx.should_visit_rich(
             &doc,
             &ins_ent,
+            &Mat4::IDENTITY,
+            "",
+            &RichVisitCull {
+                boxes: Some(&boxes),
+                subpixel: None,
+            },
+        ));
+    }
+
+    #[test]
+    fn wide_polyline2d_default_width_expands_conservative_bounds_for_visit() {
+        let mut doc = CadDocument::new();
+        let mut poly = acadrust::entities::Polyline2D::new();
+        poly.start_width = 12.0;
+        poly.end_width = 12.0;
+        poly.vertices.push(acadrust::entities::Vertex2D::new(
+            acadrust::types::Vector3::new(0.0, 0.0, 0.0),
+        ));
+        poly.vertices.push(acadrust::entities::Vertex2D::new(
+            acadrust::types::Vector3::new(10.0, 0.0, 0.0),
+        ));
+        let ent = EntityType::Polyline2D(poly);
+        doc.add_entity(ent.clone()).unwrap();
+
+        let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
+        // Half-width is 6.0 vertically around y=0; viewport box [0, 5.5, 10, 15] intersects
+        // the wide filled stroke even though the centerline is outside y=5.5..15.
+        let boxes = PaperSpaceCullBoxes::single([0.0, 5.5, 10.0, 15.0]);
+        assert!(idx.should_visit_rich(
+            &doc,
+            &ent,
             &Mat4::IDENTITY,
             "",
             &RichVisitCull {

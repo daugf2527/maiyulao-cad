@@ -36,27 +36,29 @@ pub(super) fn rebuild(
     let Some(EntityType::Hatch(old)) = original.get_entity(id) else {
         return Err(CadError::invalid_args("missing hatch"));
     };
-    if batch.modified.contains(&id)
-        || handles.iter().any(|h| {
-            batch.modified.contains(h)
-                && (batch.touch_count(*h) != 1
-                    || !matches!(batch.similarities.get(h), Some(Similarity::Translate(_))))
-        })
-    {
-        return Err(CadError::invalid_args(
-            "expected only boundary translations",
-        ));
+    if batch.modified.contains(&id) {
+        return Err(CadError::invalid_args("expected only boundary edits"));
     }
+    let only_translations = handles.iter().all(|h| {
+        !batch.modified.contains(h)
+            || (batch.touch_count(*h) == 1
+                && matches!(batch.similarities.get(h), Some(Similarity::Translate(_))))
+    });
     let mut paths = old.paths.clone();
     let mut seeds = old.seed_points.clone();
     verify_supports(original, id)?;
-    if handles
-        .iter()
-        .all(|h| matches!(original.get_entity(*h), Some(EntityType::Circle(_))))
+    if only_translations
+        && handles
+            .iter()
+            .all(|h| matches!(original.get_entity(*h), Some(EntityType::Circle(_))))
     {
         circles::update(original, doc, &mut paths, &mut seeds)?;
-    } else if closed::applies(original, old, handles) {
+    } else if closed::applies(original, old, handles, only_translations) {
         closed::update(original, doc, batch, &mut paths, &old.seed_points)?;
+    } else if !only_translations {
+        return Err(CadError::invalid_args(
+            "expected only boundary translations",
+        ));
     } else if handles
         .iter()
         .any(|h| matches!(original.get_entity(*h), Some(EntityType::Circle(_))))

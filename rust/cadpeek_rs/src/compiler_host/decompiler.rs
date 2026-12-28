@@ -204,10 +204,25 @@ impl EmitCtx {
             }
         }
     }
-    /// `linetype` option for an object that sets its own linetype. ByLayer
-    /// needs none. A linetype that cannot be rebuilt is left out, so the object
-    /// falls back to its layer's linetype, and is counted in loss_report.
+    /// `linetype` and `linetype_scale` options for an object that sets its
+    /// own. ByLayer and a scale of 1 need none. A linetype that cannot be
+    /// rebuilt is left out, so the object falls back to its layer's linetype,
+    /// and is counted in loss_report; so is a scale `d` would refuse.
     fn entity_linetype_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
+        let mut opt = self.entity_linetype_name_opt(doc, c);
+        let s = c.linetype_scale;
+        match quantize_for_fmt(s) {
+            Some(q) if q > 0.0 && s > 0.0 => {
+                if q != 1.0 {
+                    opt.push_str(&format!(", linetype_scale: {}", fmt_num(q)));
+                }
+            }
+            _ => self.skip("LINETYPE_SCALE"),
+        }
+        opt
+    }
+
+    fn entity_linetype_name_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
         let name = c.linetype.trim();
         if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
             return String::new();
@@ -1514,7 +1529,7 @@ fn emit_block_member(
                 },
                 ctx,
                 &mut target,
-            );
+            ) > 0;
         }
     }
     if emitted {
@@ -1702,7 +1717,7 @@ fn emit_single_entity(
             Ok(true) => ctx.emitted_count += 1,
             Err(reason) => ctx.skip(reason),
             Ok(false) => {
-                if emit_insert_or_skip(
+                ctx.emitted_count += emit_insert_or_skip(
                     other,
                     &EntityMeta {
                         target: "d",
@@ -1714,9 +1729,7 @@ fn emit_single_entity(
                     },
                     ctx,
                     target,
-                ) {
-                    ctx.emitted_count += 1;
-                }
+                );
             }
         }
         }
@@ -1728,21 +1741,22 @@ fn emit_insert_or_skip(
     meta: &EntityMeta<'_>,
     ctx: &mut EmitCtx,
     target: &mut EmitTarget<'_>,
-) -> bool {
+) -> usize {
     let EntityMeta { target: receiver, handle, raw_layer, appearance, is_top_level, stroke } = meta;
     let color_opt = appearance.js() + stroke;
-    let entities_json = &mut *target.entities_json;
-    let code = &mut *target.code;
     let Some(ins) = cad_kernel::as_insert(e) else {
         ctx.skip(&entity_type_label(e));
-        return false;
+        return 0;
     };
     let mirrored = ocs_mirrored(ins.normal);
-    let (at_x, at_y, rot_deg, sx, sy) = if mirrored == Some(true) {
-        (-ins.insert_point.x, ins.insert_point.y, -ins.rotation.to_degrees(), -ins.x_scale(), ins.y_scale())
-    } else {
-        (ins.insert_point.x, ins.insert_point.y, ins.rotation.to_degrees(), ins.x_scale(), ins.y_scale())
-    };
+    // In the -Z plane, reflecting world X reverses rotation and reflects local
+    // X (including column spacing). Row spacing and local Y do not change.
+    let sign = if mirrored == Some(true) { -1.0 } else { 1.0 };
+    let x = sign * ins.insert_point.x;
+    let y = ins.insert_point.y;
+    let angle = ins.rotation.to_degrees();
+    let rot_deg = if sign < 0.0 { (-angle).rem_euclid(360.0) } else { angle };
+    let (sx, sy) = (sign * ins.x_scale(), ins.y_scale());
     let mut attrs: BTreeMap<String, String> = BTreeMap::new();
     let mut attr_upper: HashSet<String> = HashSet::new();
     let mut attrs_valid = mirrored == Some(false);
@@ -1762,16 +1776,21 @@ fn emit_insert_or_skip(
         attrs.insert(a.tag.clone(), a.value.clone());
     }
     if *is_top_level {
-        if let Some(list) = entities_json.as_mut() {
+        if let Some(list) = target.entities_json.as_mut() {
             let mut rec = json!({
                 "handle": handle, "type": "insert", "layer": raw_layer,
-                "block": ins.block_name,
-                "at": [at_x, at_y],
-                "rotation_deg": rot_deg,
+                "block": ins.block_name, "at": [x, y], "rotation_deg": rot_deg,
                 "scale_x": sx, "scale_y": sy, "attributes": attrs,
             });
+            if cad_kernel::minsert_raw_cell_count(ins) > 1 {
+                rec["row_count"] = json!(ins.row_count.max(1));
+                rec["column_count"] = json!(ins.column_count.max(1));
+                rec["row_spacing"] = json!(ins.row_spacing);
+                rec["column_spacing"] = json!(sign * ins.column_spacing);
+            }
             if mirrored.is_none() {
                 rec["normal"] = json!([ins.normal.x, ins.normal.y, ins.normal.z]);
+                rec["elevation"] = json!(ins.insert_point.z);
             }
             appearance.record(&mut rec);
             list.push(rec);
@@ -1779,22 +1798,34 @@ fn emit_insert_or_skip(
     }
     if mirrored.is_none() {
         ctx.skip("Insert(tilted_ocs)");
-        return false;
+        return 0;
     }
     let block_key = ins.block_name.to_ascii_lowercase();
     let Some(safe_blk) = ctx.block_map.get(&block_key).cloned() else {
         ctx.skip("Insert(unresolved_block)");
-        return false;
+        return 0;
     };
     if !sx.is_finite()
         || !sy.is_finite()
         || sx.abs() < MIN_WRITER_SCALE
         || sy.abs() < MIN_WRITER_SCALE
-        || !at_x.is_finite()
-        || !at_y.is_finite()
+        || !rot_deg.is_finite()
+        || !cad_kernel::coord_is_valid(x)
+        || !cad_kernel::coord_is_valid(y)
     {
         ctx.skip("Insert(invalid_transform)");
-        return false;
+        return 0;
+    }
+    // The generated block already carries its base point. A zero base yields
+    // the per-cell insertion points without applying the base offset twice.
+    let Some(cells) = cad_kernel::expander::grid_cells(ins, acadrust::types::Vector3::ZERO) else {
+        ctx.skip("Insert(array_limit)");
+        return 0;
+    };
+    let count = cells.len();
+    if count > MAX_EMITTED_ENTITIES.saturating_sub(ctx.emitted_count) {
+        ctx.skip("entity_cap_exceeded");
+        return 0;
     }
     let attrs_opt = if attrs.is_empty() {
         String::new()
@@ -1812,19 +1843,38 @@ fn emit_insert_or_skip(
             String::new()
         }
     };
-    let safe_layer = ctx.safe_layer(raw_layer);
-    let _ = writeln!(
-        code,
-        "{receiver}.insert({}, {}, {}, {{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }});",
-        js_str(&safe_blk),
-        fmt_num(at_x),
-        fmt_num(at_y),
-        js_str(&safe_layer),
+    let block = js_str(&safe_blk);
+    let opts = format!(
+        "{{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }}",
+        js_str(&ctx.safe_layer(raw_layer)),
         fmt_num(rot_deg),
         fmt_num(sx),
         fmt_num(sy),
     );
-    true
+    let code = &mut *target.code;
+    if count == 1 {
+        let _ = writeln!(code, "{receiver}.insert({block}, {}, {}, {opts});", fmt_num(x), fmt_num(y));
+    } else {
+        // Drawing has no MINSERT primitive. Share the options once, and never
+        // leave a partial grid in the output if a later cell is out of bounds.
+        let start = code.len();
+        code.push('[');
+        for (i, cell) in cells.enumerate() {
+            let [cx, cy] = cell.cell_origin;
+            if !cad_kernel::coord_is_valid(cx) || !cad_kernel::coord_is_valid(cy) {
+                code.truncate(start);
+                ctx.skip("Insert(invalid_transform)");
+                return 0;
+            }
+            if i != 0 {
+                code.push(',');
+            }
+            let _ = write!(code, "[{},{}]", fmt_num(cx), fmt_num(cy));
+        }
+        let _ = writeln!(code, "].forEach(p => {receiver}.insert({block}, p[0], p[1], {opts}));");
+        ctx.skip("Insert(array_flattened)");
+    }
+    count
 }
 
 /// O(n log n) spatial point clustering using `rstar::RTree` and `petgraph::unionfind::UnionFind`.

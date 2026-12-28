@@ -41,6 +41,12 @@ pub(crate) struct EditExtendedReq {
     #[serde(default)]
     blocks: Vec<Block>,
     #[serde(default)]
+    font_file: Option<String>,
+    #[serde(default, alias = "big_font_file")]
+    bigfont_file: Option<String>,
+    #[serde(default)]
+    text_styles: Vec<super::schema::TextStyleSpec>,
+    #[serde(default)]
     dimension_styles: Vec<super::schema::Style>,
     #[serde(default)]
     linetypes: Vec<super::schema::LineTypeSpec>,
@@ -96,8 +102,15 @@ fn validate_request(req: &EditExtendedReq) -> Result<(usize, usize, usize), CadE
             "max_operations must be within 1..={HARD_MAX_EDIT_OPS} (got {op_cap})"
         )));
     }
+    let has_style_or_symbol_updates = req.font_file.is_some()
+        || req.bigfont_file.is_some()
+        || !req.text_styles.is_empty()
+        || !req.dimension_styles.is_empty()
+        || !req.linetypes.is_empty()
+        || !req.layers.is_empty()
+        || !req.blocks.is_empty();
     if req.snapshot_version.trim().is_empty()
-        || req.operations.is_empty()
+        || (req.operations.is_empty() && !has_style_or_symbol_updates)
         || req.operations.len() > op_cap
     {
         return Err(CadError::invalid_args(format!(
@@ -394,21 +407,22 @@ fn expand_extents_incremental(doc: &mut CadDocument, handles: &[Handle]) {
 }
 
 fn normalize_common_for_version<'a>(
-    version: acadrust::DxfVersion,
-    expected: &acadrust::entities::EntityCommon,
+    read: &CadDocument,
+    expected_entity: &EntityType,
     actual: &'a acadrust::entities::EntityCommon,
 ) -> std::borrow::Cow<'a, acadrust::entities::EntityCommon> {
-    // R14 (AC1014) and earlier DWG formats have no per-entity lineweight field;
-    // acadrust's R14 writer returns early and its reader populates Value(0).
+    let normalized = writeback::normalize_table_roundtrip_common(read, expected_entity, actual);
+    let expected = expected_entity.common();
+    let version = read.version;
     if version <= acadrust::DxfVersion::AC1014
         && expected.line_weight == acadrust::types::LineWeight::ByLayer
-        && actual.line_weight == acadrust::types::LineWeight::Value(0)
+        && normalized.line_weight == acadrust::types::LineWeight::Value(0)
     {
-        let mut norm = actual.clone();
+        let mut norm = normalized.into_owned();
         norm.line_weight = acadrust::types::LineWeight::ByLayer;
         return std::borrow::Cow::Owned(norm);
     }
-    std::borrow::Cow::Borrowed(actual)
+    normalized
 }
 
 fn describe_entity_diff(
@@ -418,7 +432,7 @@ fn describe_entity_diff(
     actual: &EntityType,
 ) -> Option<String> {
     let a = expected.common();
-    let b_cow = normalize_common_for_version(read.version, a, actual.common());
+    let b_cow = normalize_common_for_version(read, expected, actual.common());
     let b = b_cow.as_ref();
     let same = if writeback::r12::native(working, read) {
         let owner = writeback::r12::Identities::new(working, read).block(a.owner_handle);
@@ -554,6 +568,13 @@ fn has_non_ascii_additions(working: &CadDocument, batch: &Batch) -> bool {
             working.get_entity(h).is_some_and(|e| match e {
                 EntityType::Text(t) => !t.value.is_ascii() || !t.common.layer.is_ascii(),
                 EntityType::MText(m) => !m.value.is_ascii() || !m.common.layer.is_ascii(),
+                EntityType::Table(tb) => {
+                    !tb.common.layer.is_ascii()
+                        || tb.rows
+                            .iter()
+                            .flat_map(|r| &r.cells)
+                            .any(|c| !c.text_value().is_ascii())
+                }
                 _ => !e.common().layer.is_ascii(),
             })
         })
@@ -1319,6 +1340,12 @@ fn execute_extended_edit(
     let mut batch = Batch::with_limits(ent_cap, geom_budget);
     batch.targets = super::lineage::Targets::prepare(original, version, &mut req.operations)?;
     enrich_edit_operations(original, &mut req.operations);
+    super::settings::apply_edit_text_styles(
+        &mut working,
+        req.font_file.as_deref(),
+        req.bigfont_file.as_deref(),
+        std::mem::take(&mut req.text_styles),
+    )?;
     super::dimensions::add_styles(&mut working, std::mem::take(&mut req.dimension_styles))?;
     properties::add_linetypes(&mut working, &mut batch, std::mem::take(&mut req.linetypes))?;
     let added_blocks = apply_new_tables(
