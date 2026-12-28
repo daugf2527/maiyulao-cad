@@ -167,16 +167,20 @@ function inspect(file, extraArgs = []) {
 }
 
 function search(file, pattern, extraArgs = []) {
-  // Search strings such as "-A" are CAD label text, not CLI options.
-  return JSON.parse(run(["search", "--json", ...extraArgs, drawingPathArg(file), "--", pattern]));
+  // Attach pattern via `--text=` so leading dashes (e.g. "-A") are never parsed as flags.
+  return JSON.parse(run(["query", drawingPathArg(file), `--text=${pattern}`, "--json", ...extraArgs]));
 }
 
 function crop(file, outputPath, extraArgs = []) {
-  return run(["crop", drawingPathArg(file), "-o", drawingPathArg(outputPath), ...extraArgs]);
+  return run(["render", drawingPathArg(file), "-o", drawingPathArg(outputPath), ...extraArgs]);
 }
 
 function exportPdf(file, outputPath, extraArgs = []) {
-  return run(["pdf", drawingPathArg(file), "-o", drawingPathArg(outputPath), ...extraArgs]);
+  const args = ["render", drawingPathArg(file), "-o", drawingPathArg(outputPath)];
+  if (extraArgs.includes("--split-frames") && !extraArgs.some(a => a === "--format" || a.startsWith("--format="))) {
+    args.push("--format", "pdf");
+  }
+  return run([...args, ...extraArgs]);
 }
 
 function audit(file, extraArgs = []) {
@@ -184,7 +188,7 @@ function audit(file, extraArgs = []) {
 }
 
 function stats(file, extraArgs = []) {
-  return JSON.parse(run(["stats", drawingPathArg(file), "--json", ...extraArgs]));
+  return JSON.parse(run(["measure", drawingPathArg(file), "--json", ...extraArgs]));
 }
 
 function diff(oldFile, newFile, extraArgs = []) {

@@ -84,9 +84,9 @@ test("early stdin closure preserves native failure and releases the slot", async
 test("search treats a leading dash in CAD label text as a literal pattern", () => {
   const file = "drawing with spaces.dxf";
   assert.deepEqual(cad.search(file, "-A", ["--layout", "Model"]), [
-    "search", "--json", "--layout", "Model", file, "--", "-A",
+    "query", file, "--text=-A", "--json", "--layout", "Model",
   ]);
-  assert.deepEqual(cad.search(file, "REV"), ["search", "--json", file, "--", "REV"]);
+  assert.deepEqual(cad.search(file, "REV"), ["query", file, "--text=REV", "--json"]);
 });
 
 test("CAD helpers pass leading-dash drawing and output filenames literally", async () => {
@@ -97,16 +97,19 @@ test("CAD helpers pass leading-dash drawing and output filenames literally", asy
   assert.deepEqual(cad.inspect(file, ["--full"]), inspectArgs);
   assert.deepEqual(await cad.inspectAsync(file, ["--full"]), inspectArgs);
   assert.deepEqual(cad.search(file, "-A", ["--layout", "Model"]), [
-    "search", "--json", "--layout", "Model", local(file), "--", "-A",
+    "query", local(file), "--text=-A", "--json", "--layout", "Model",
   ]);
   assert.deepEqual(JSON.parse(cad.crop(file, "-detail.png", ["--theme", "color"])), [
-    "crop", local(file), "-o", local("-detail.png"), "--theme", "color",
+    "render", local(file), "-o", local("-detail.png"), "--theme", "color",
   ]);
   assert.deepEqual(JSON.parse(cad.exportPdf(file, "--sheet.pdf")), [
-    "pdf", local(file), "-o", local("--sheet.pdf"),
+    "render", local(file), "-o", local("--sheet.pdf"),
+  ]);
+  assert.deepEqual(JSON.parse(cad.exportPdf(file, "sheets", ["--split-frames"])), [
+    "render", local(file), "-o", "sheets", "--format", "pdf", "--split-frames",
   ]);
   assert.deepEqual(cad.audit(file), ["audit", local(file), "--json"]);
-  assert.deepEqual(cad.stats(file), ["stats", local(file), "--json"]);
+  assert.deepEqual(cad.stats(file), ["measure", local(file), "--json"]);
   assert.deepEqual(cad.diff(file, next), ["diff", local(file), local(next), "--json"]);
 
   const ordinary = path.join("drawings", "ground floor.dxf");

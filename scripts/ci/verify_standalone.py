@@ -35,19 +35,23 @@ def check_drawing(run, work, source, bounds, area, circles):
     errors = {}
     measured = None
     evidence = None
-    for verb in ("measure", "loops", "audit"):
-        data = run(verb, name)
-        value = data["total_net_area_cad" if verb == "audit" else "total_net_area"]
+    for tag, cmd in (
+        ("measure", ("measure",)),
+        ("measure_loops", ("measure", "--loops")),
+        ("audit", ("audit",)),
+    ):
+        data = run(*cmd, name)
+        value = data["total_net_area_cad" if tag == "audit" else "total_net_area"]
         require(not data["loops_incomplete"] and data["area_certainty"] == "exact",
-                f"{name} {verb} incomplete or approximate")
+                f"{name} {tag} incomplete or approximate")
         require(math.isclose(value, area, rel_tol=1e-9),
-                f"{name} {verb} net area {value}, expected {area}")
+                f"{name} {tag} net area {value}, expected {area}")
         current = data["net_area_error"]
         raw = current["before_output_rounding"]
         require(math.isclose(raw, area, rel_tol=1e-9)
                 and current["absolute_output_rounding"] == abs(raw - value)
                 and current["bound_unavailable_reason"] == "placement_and_arithmetic_error_not_verified",
-                f"{name} {verb} inconsistent rounding evidence {current}")
+                f"{name} {tag} inconsistent rounding evidence {current}")
         if measured is None:
             measured = value
             evidence = current
@@ -56,9 +60,9 @@ def check_drawing(run, work, source, bounds, area, circles):
                 require(projection["only"] == only and projection[key] == data[key]
                         and "total_net_area" not in projection,
                         f"{name} {only} projection disagrees with full measurement")
-        require(current == evidence, f"{name} {verb} rounding evidence differs from measure")
-        require(measured == value, f"{name} {verb} area {value} differs from measure {measured}")
-        errors[verb] = abs(value - area)
+        require(current == evidence, f"{name} {tag} rounding evidence differs from measure")
+        require(measured == value, f"{name} {tag} area {value} differs from measure {measured}")
+        errors[tag] = abs(value - area)
     png = source.stem + ".png"
     render = run("render", name, "-o", png, "--max-px", "256")
     if source == PARITY:
