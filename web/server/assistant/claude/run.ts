@@ -6,8 +6,8 @@ import { realpathSync } from 'node:fs'
 import { rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
-import { ANTHROPIC, type AiStatus } from '../../../shared/chat.ts'
-import { parseJson } from '../../cli/run.ts'
+import { ANTHROPIC, type AiStatus, type ChatFile } from '../../../shared/chat.ts'
+import { parseJson, type Json } from '../../cli/run.ts'
 import { AiError, type Adapter, type Turn } from '../adapter.ts'
 import { linesOf } from '../lines.ts'
 import { cleanEnvironment, serviceHost } from './environment.ts'
@@ -57,6 +57,16 @@ const writeSecret = async ({ secretFile, tools }: Turn) => {
   await writeFile(secretFile, JSON.stringify({ mcpServers: { [SERVER]: server } }), { mode: 0o600 })
 }
 
+/** The files come first, each with its name, and then the question. */
+function messageOf({ question, files }: Turn): string {
+  const blocks = files.flatMap(({ name, type, data }: ChatFile): Json[] => {
+    if (type === 'text/plain') return [{ type: 'document', title: name, source: { type: 'text', media_type: type, data } }]
+    const source = { type: 'base64', media_type: type, data }
+    return type === 'application/pdf' ? [{ type: 'document', title: name, source }] : [{ type: 'text', text: `Picture "${name}":` }, { type: 'image', source }]
+  })
+  return `${JSON.stringify({ type: 'user', message: { role: 'user', content: [...blocks, { type: 'text', text: question }] } })}\n`
+}
+
 async function answer(turn: Turn) {
   const { session, signal, tools } = turn
   const program = await findClaude()
@@ -69,7 +79,7 @@ async function answer(turn: Turn) {
   signal.throwIfAborted()
 
   const args = [
-    '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', ...sealed(turn.search),
+    '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', ...sealed(turn.search),
     '--mcp-config', turn.secretFile, '--allowedTools', tools.names.map(toolName).join(','),
     '--system-prompt', turn.instructions, '--model', turn.model ?? MODEL, ...(turn.effort ? ['--effort', turn.effort] : []),
     ...(session ? ['--resume', session.id] : ['--session-id', randomUUID()]),
@@ -88,7 +98,7 @@ async function answer(turn: Turn) {
   })
   const stop = () => void stopProgram(child)
   signal.addEventListener('abort', stop, { once: true })
-  child.stdin.end(turn.question)
+  child.stdin.end(messageOf(turn))
 
   try {
     for await (const line of linesOf(child.stdout)) {

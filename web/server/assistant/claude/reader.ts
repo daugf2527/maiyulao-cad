@@ -134,6 +134,7 @@ export function problemOf(said: string, problem?: string): AiError {
   if (problem === 'authentication_failed' || /not logged in|\/login/i.test(said)) return new AiError('AI_SIGNED_OUT', 'Claude Code is not signed in.')
   if (problem === 'billing_error') return new AiError('AI_BILLING', 'There is a problem with the payment for the AI.')
   if (/issue with the selected model/i.test(said)) return new AiError('AI_MODEL', 'This model cannot be used.')
+  if (/prompt is too long|request too large|maximum of \d+ (?:PDF )?pages|could not process (?:image|pdf)|PDF specified|(?:PDF|image)(?: was)? too large/i.test(said)) return new AiError('AI_TOO_MUCH', 'The AI could not take these files.')
   if (TOO_OLD.test(said)) return new AiError('AI_TOO_OLD', 'Claude Code is too old for this.')
   // The page has only general words for this, so the reason goes to the terminal.
   console.error(`Claude Code: ${said.trim().slice(0, 500).replace(/\S+@\S+/g, '…') || 'no answer'}`)

@@ -4739,16 +4739,11 @@ impl<'a> RichBuildCtx<'a> {
             e,
             mat,
             mat_scale,
-            eff_layer,
-            parent_color,
-            lw_mm_x100,
-            alpha_u8,
             style_id,
             clip_id,
             depth,
             ..
         } = ctx;
-        let eff_layer_lower = ctx.eff_layer_lower.as_str();
         let handle_hex = || ctx.handle_hex();
         match e {
             EntityType::Text(t) => {
@@ -4830,74 +4825,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MText(m) => {
-                let sfont = self.style_font_name(&m.style).to_string();
-                let field_txt = self.decode_ctx.resolve_entity_field_text(
-                    self.doc,
-                    m.common.xdictionary_handle,
-                    &sfont,
-                );
-                let raw = field_txt.as_deref().unwrap_or(&m.value);
-                let (base_wf, base_h) =
-                    resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, super::text_layout::MTEXT_DEFAULT_WIDTH);
-                let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
-                let opts = super::text_layout::LayoutOpts::new(
-                    self.layout_font,
-                    self.linked_mtext_col_widths.get(&m.common.handle).copied(),
-                );
-                let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
-                if layout.incomplete {
-                    self.note_unsupported("MTEXT_RUN_LIMIT");
-                    return self.skip_entity(e, "mtext_run_limit");
-                }
-                let rotation = super::text_layout::mtext_rotation(m);
-                let (sr, cr) = rotation.sin_cos();
-                let mrot = effective_text_rot_wcs(rotation, m.normal, &mat);
-                let (pf, bf) = self.style_font_pair(&m.style);
-                let grp = (layout.runs.len() > 1).then(|| {
-                    self.next_label_group = self.next_label_group.wrapping_add(1);
-                    self.next_label_group
-                });
-                let mut full_text = grp.map(|_| crate::decode_ctx::DocDecodeCtx::plain_mtext(&decoded));
-                let orig_anchor = mat.apply(m.insertion_point.x, m.insertion_point.y);
-                for (i, run) in layout.runs.into_iter().enumerate() {
-                    let style = if let Some(color) = run.color() {
-                        let ls = if self.vp_layer_overrides.is_empty() {
-                            &self.layer_states
-                        } else {
-                            &self.vp_layer_overrides
-                        };
-                        let color = resolve_entity_color(color, eff_layer_lower, ls, parent_color);
-                        self.styles.intern_ref(eff_layer, color, alpha_u8, lw_mm_x100, "continuous", 1000)
-                    } else {
-                        style_id
-                    };
-                    let (wx, wy) = mat.apply(
-                        m.insertion_point.x + run.x * cr - run.y * sr,
-                        m.insertion_point.y + run.x * sr + run.y * cr,
-                    );
-                    let primary_font = run.properties.font.as_ref()
-                        .map(|f| &f.name).filter(|s| !s.is_empty()).unwrap_or(&pf).clone();
-                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
-                        text: run.text,
-                        anchor_world: [wx, wy],
-                        height_world: run.height * mat_scale,
-                        width_factor: run.width,
-                        rotation_rad: mrot,
-                        align_x: 0.0,
-                        align_y: 0.0,
-                        underlined: run.properties.underline(),
-                        primary_font,
-                        big_font: bf.clone(),
-                        etype: "MTEXT",
-                        handle: handle_hex(),
-                        is_label: true,
-                        label_group: grp,
-                        group_full_text: full_text.take(),
-                        group_anchor_world: (i == 0 && grp.is_some()).then_some([orig_anchor.0, orig_anchor.1]),
-                        style,
-                        clip_id,
-                    })));
-                }
+                self.emit_mtext_entity(m, ctx);
             }
             EntityType::AttributeEntity(att) => {
                 if att.flags.invisible {
@@ -4950,6 +4878,184 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_attribute_label(label, mat, mat_scale, style_id, clip_id);
             }
             _ => {}
+        }
+    }
+
+    fn emit_mtext_entity(&mut self, m: &acadrust::entities::MText, ctx: &EmitCtx<'_>) {
+        let &EmitCtx {
+            e,
+            mat,
+            mat_scale,
+            eff_layer,
+            parent_color,
+            lw_mm_x100,
+            alpha_u8,
+            style_id,
+            clip_id,
+            ..
+        } = ctx;
+        let eff_layer_lower = ctx.eff_layer_lower.as_str();
+        let handle_hex = || ctx.handle_hex();
+        let sfont = self.style_font_name(&m.style).to_string();
+        let field_txt = self.decode_ctx.resolve_entity_field_text(
+            self.doc,
+            m.common.xdictionary_handle,
+            &sfont,
+        );
+        let raw = field_txt.as_deref().unwrap_or(&m.value);
+        let (base_wf, base_h) = resolve_style_wf_h(
+            &self.text_styles,
+            &m.style,
+            None,
+            m.height,
+            super::text_layout::MTEXT_DEFAULT_WIDTH,
+        );
+        let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
+        let opts = super::text_layout::LayoutOpts::new(
+            self.layout_font,
+            self.linked_mtext_col_widths.get(&m.common.handle).copied(),
+        );
+        let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
+        if layout.incomplete {
+            self.note_unsupported("MTEXT_RUN_LIMIT");
+            return self.skip_entity(e, "mtext_run_limit");
+        }
+        let rotation = super::text_layout::mtext_rotation(m);
+        let (sr, cr) = rotation.sin_cos();
+        let mrot = effective_text_rot_wcs(rotation, m.normal, &mat);
+        let (pf, bf) = self.style_font_pair(&m.style);
+        let grp = (layout.runs.len() > 1).then(|| {
+            self.next_label_group = self.next_label_group.wrapping_add(1);
+            self.next_label_group
+        });
+        let mut full_text = grp.map(|_| crate::decode_ctx::DocDecodeCtx::plain_mtext(&decoded));
+        let orig_anchor = mat.apply(m.insertion_point.x, m.insertion_point.y);
+        let local_to_world = |lx: f64, ly: f64| -> [f64; 2] {
+            let (wx, wy) = mat.apply(
+                m.insertion_point.x + lx * cr - ly * sr,
+                m.insertion_point.y + lx * sr + ly * cr,
+            );
+            [wx, wy]
+        };
+        for (i, run) in layout.runs.into_iter().enumerate() {
+            let style = if let Some(color) = run.color() {
+                let ls = if self.vp_layer_overrides.is_empty() {
+                    &self.layer_states
+                } else {
+                    &self.vp_layer_overrides
+                };
+                let color = resolve_entity_color(color, eff_layer_lower, ls, parent_color);
+                self.styles.intern_ref(eff_layer, color, alpha_u8, lw_mm_x100, "continuous", 1000)
+            } else {
+                style_id
+            };
+            let anchor_world = local_to_world(run.x, run.y);
+            let primary_font = run
+                .properties
+                .font
+                .as_ref()
+                .map(|f| &f.name)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&pf)
+                .clone();
+            self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                crate::rich_ir::PositionedTextData {
+                    text: run.text,
+                    anchor_world,
+                    height_world: run.height * mat_scale,
+                    width_factor: run.width,
+                    rotation_rad: mrot,
+                    align_x: 0.0,
+                    align_y: 0.0,
+                    underlined: run.properties.underline(),
+                    primary_font,
+                    big_font: bf.clone(),
+                    etype: "MTEXT",
+                    handle: handle_hex(),
+                    is_label: true,
+                    label_group: grp,
+                    group_full_text: full_text.take(),
+                    group_anchor_world: (i == 0 && grp.is_some())
+                        .then_some([orig_anchor.0, orig_anchor.1]),
+                    style,
+                    clip_id,
+                },
+            )));
+        }
+        if !self.text_only && !layout.bars.is_empty() {
+            self.emit_mtext_bars(layout.bars, local_to_world, ctx);
+        }
+    }
+
+    fn emit_mtext_bars(
+        &mut self,
+        bars: Vec<cad_scene_ir::mtext_layout::StackBar<'_>>,
+        local_to_world: impl Fn(f64, f64) -> [f64; 2],
+        ctx: &EmitCtx<'_>,
+    ) {
+        let &EmitCtx {
+            mat_scale,
+            eff_layer,
+            parent_color,
+            alpha_u8,
+            style_id,
+            clip_id,
+            ..
+        } = ctx;
+        let eff_layer_lower = ctx.eff_layer_lower.as_str();
+        let base_color = self
+            .styles
+            .get(style_id)
+            .map(|s| s.color)
+            .unwrap_or(ResolvedColor::Aci(7));
+        let lt_scale = crate::rich_ir::StyleEntry::encode_lt_scale(1.0);
+        for bar in bars {
+            let p0 = local_to_world(bar.start[0], bar.start[1]);
+            let p1 = local_to_world(bar.end[0], bar.end[1]);
+            if !(p0[0].is_finite()
+                && p0[1].is_finite()
+                && p1[0].is_finite()
+                && p1[1].is_finite())
+                || (p1[0] - p0[0]).hypot(p1[1] - p0[1]) == 0.0
+            {
+                continue;
+            }
+            let bar_color = match bar.color() {
+                Some(color) => {
+                    let ls = if self.vp_layer_overrides.is_empty() {
+                        &self.layer_states
+                    } else {
+                        &self.vp_layer_overrides
+                    };
+                    resolve_entity_color(color, eff_layer_lower, ls, parent_color)
+                }
+                None => base_color,
+            };
+            let bar_style = self.styles.intern_ref(
+                eff_layer,
+                bar_color,
+                alpha_u8,
+                None,
+                "continuous",
+                lt_scale,
+            );
+            let width_world = bar.thickness * mat_scale;
+            let constant_width_world = if width_world.is_finite() && width_world > 0.0 {
+                width_world
+            } else {
+                0.0
+            };
+            self.primitives.push(RichPrimitive::StrokePolyline {
+                pts: vec![p0, p1],
+                closed: false,
+                style: bar_style,
+                width_mul: 0.75,
+                constant_width_world,
+                force_solid: true,
+                explicit_dash_px: None,
+                bezier_cubics: None,
+                clip_id,
+            });
         }
     }
 

@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useEffectEvent, useRef, useState, type DragEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { SparklesIcon, XIcon } from 'lucide-react'
 import { ANTHROPIC } from '../../../shared/chat'
@@ -11,6 +11,7 @@ import { Problem } from '../../ui/Status'
 import { BarMotion } from './BarMotion'
 import { Composer } from './Composer'
 import { Conversation } from './Conversation'
+import { FileTray } from './FileRow'
 import { QuestionBar } from './QuestionBar'
 import { RequestCard, type Progress } from './RequestCard'
 import { RestBar } from './RestBar'
@@ -18,6 +19,7 @@ import { keepPress } from './keepPress'
 import { withMentions, type Mention } from './mentions'
 import { Notice, SetUp } from './SetUp'
 import { useChat, type About } from './useChat'
+import { useFiles } from './useFiles'
 import { useModel } from './useModel'
 import { useStatus } from './useStatus'
 
@@ -37,8 +39,10 @@ type Props = {
   onProblem: (error: unknown) => void
 }
 
-/** Remembers where the person said yes to. Another service is another question. */
-const AGREED = 'maiyulao-ai-agreed'
+/** Remembers where the person said yes to. Another service is another question. The number goes up when more is sent than the notice said before. */
+const AGREED = 'maiyulao-ai-agreed-2'
+/** A drawing that is dropped on the chat opens, as anywhere else on the page. */
+const DRAWING = /\.(?:dwg|dxf)$/i
 
 /** The chat with an AI about the open drawing. It starts in the bar on the drawing, and goes on in the panel. Loaded with the first click on the bar. */
 export default function Ask({ about, changing, inPanel, panel, wide, first, onWide, onOpen, onClose, onProblem }: Props) {
@@ -48,7 +52,10 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
   const [agreed, setAgreed] = useState(() => localStorage.getItem(AGREED))
   const [draft, setDraft] = useState('')
   const [mentions, setMentions] = useState<Mention[]>([])
+  const files = useFiles()
   const [progress, setProgress] = useState<Progress>()
+  const [isOver, setIsOver] = useState(false)
+  const picker = useRef<HTMLInputElement>(null)
   const choice = useModel(status.data ?? { state: 'missing' })
   const service = status.data?.runsOn ?? ANTHROPIC
   const isReady = status.data?.state === 'ready' && agreed === service
@@ -72,7 +79,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
 
   const isDockOpen = wide && !inPanel
   /** What is written stays in sight. Only an empty bar gets small by itself. */
-  const isEmpty = draft.trim() === '' && mentions.length === 0
+  const isEmpty = draft.trim() === '' && mentions.length === 0 && files.all.length === 0
   const leave = useEffectEvent((event: Event) => {
     const { target } = event
     if (!(target instanceof Element) || !target.isConnected || dock.current?.contains(target)) return
@@ -117,7 +124,8 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
   }, [code, refetch])
 
   const send = () => {
-    chat.send(withMentions(draft, mentions, ask))
+    chat.send(withMentions(draft, mentions, ask), files.all)
+    files.clear()
     setDraft('')
     setMentions([])
     onWide(false)
@@ -126,6 +134,24 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
   const exampleButtons = Object.values(ask.questions).slice(0, 3).map((example) => (
     <button key={example} type="button" className="card px-2.5 py-1.5 text-left" onClick={() => chat.send(example)}>{example}</button>
   ))
+  const addFiles = (added: File[]) => {
+    files.add(added)
+    // The next letters are about them. A question of the AI keeps the keyboard.
+    if (window.matchMedia('(pointer: fine)').matches) bar.current?.querySelector('textarea')?.focus({ preventScroll: true })
+  }
+  const drop = {
+    'data-takes-files': '',
+    onDragOver: ({ dataTransfer }: DragEvent) => dataTransfer.types.includes('Files') && setIsOver(true),
+    onDragLeave: ({ currentTarget, relatedTarget }: DragEvent) => !currentTarget.contains(relatedTarget as Node | null) && setIsOver(false),
+    onDrop: (event: DragEvent) => {
+      setIsOver(false)
+      const dropped = [...event.dataTransfer.files]
+      if (DRAWING.test(dropped[0]?.name ?? '')) return
+      event.preventDefault()
+      event.stopPropagation()
+      addFiles(dropped)
+    },
+  }
   const composer = (
     <Composer
       ref={bar}
@@ -136,6 +162,9 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
       onDraft={setDraft}
       mentions={mentions}
       onMentions={setMentions}
+      files={files}
+      onPickFiles={() => picker.current?.click()}
+      isOver={isOver}
       choice={choice}
       running={running}
       ready={isReady}
@@ -159,8 +188,19 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
 
   return (
     <>
+      {/* Not in the question field: that goes away when the AI asks something, and the window of the system may still be open. */}
+      <input
+        ref={picker}
+        type="file"
+        multiple
+        hidden
+        onChange={({ target }) => {
+          addFiles([...(target.files ?? [])])
+          target.value = ''
+        }}
+      />
       {!inPanel && (wide ? (
-        <div ref={dock} className="flex max-w-full flex-col items-center gap-2">
+        <div ref={dock} {...drop} className="flex max-w-full flex-col items-center gap-2">
           {todo && <div ref={fluidHeight} data-keeps-keys onKeyDown={({ key }) => key === 'Escape' && onWide(false)} className="floating pop flex max-h-80 w-120 max-w-full flex-col items-start gap-2 overflow-y-auto rounded-xl p-3">{todo}</div>}
           {waiting && <QuestionBar question={waiting} onAnswer={toAnswer} />}
           {composer}
@@ -169,7 +209,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
         <RestBar
           ref={bar}
           selected={about.selected.length}
-          draft={draft}
+          draft={draft || (files.all.length > 0 ? ask.aboutFiles : '')}
           doing={doing}
           unseen={unseen ? (last?.state === 'failed' ? 'failed' : 'ready') : undefined}
           onOpen={() => onWide(true)}
@@ -178,7 +218,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
         />
       ))}
       {panel && createPortal(
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div {...drop} className="flex min-h-0 flex-1 flex-col">
           <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line pr-2 pl-4">
             <SparklesIcon className="size-3.5 text-accent-ink" aria-hidden="true" />
             <h2 className="flex-1 font-semibold text-ink">{ask.open}</h2>
@@ -194,6 +234,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
           {inPanel && (
             <div ref={fluidHeight} className="flex min-h-0 flex-col justify-end p-2 pt-1">
               <p role="status" className="sr-only">{waiting && `${ask.aiAsks}: ${waiting}`}</p>
+              {request && <FileTray className="shrink-0 pb-1.5" files={files} />}
               {request ? (
                 <RequestCard
                   key={request.id}

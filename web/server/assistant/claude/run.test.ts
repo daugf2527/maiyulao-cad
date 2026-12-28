@@ -18,7 +18,7 @@ test('a chat can be forgotten also when its folder is deleted at the same time',
   const tools = await openDoor([])
   const nothing = () => {}
   const turn: Turn = {
-    question: 'Hello', askedUntil: () => 0, instructions: '', search: false, folder: temp, secretFile: path.join(temp, 'secret'), tools,
+    question: 'Hello', files: [], askedUntil: () => 0, instructions: '', search: false, folder: temp, secretFile: path.join(temp, 'secret'), tools,
     signal: new AbortController().signal, onText: nothing, onSearch: () => nothing, onSession: nothing,
   }
   await claude.answer(turn).finally(tools.close)

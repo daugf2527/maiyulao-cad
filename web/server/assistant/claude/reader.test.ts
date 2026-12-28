@@ -68,4 +68,7 @@ test('a limit that is only near does not stop the answer', () => {
 test('knows what Claude Code complains about', () => {
   const codes = ['Not logged in · Please run /login', 'This model needs 2.2.0 or newer is required', "error: unknown option '--tools'", 'API Error: 500', '', "There's an issue with the selected model (x). It may not exist or you may not have access to it."].map((said) => problemOf(said).code)
   assert.deepEqual(codes, ['AI_SIGNED_OUT', 'AI_TOO_OLD', 'AI_TOO_OLD', 'AI_FAILED', 'AI_FAILED', 'AI_MODEL'])
+  for (const said of ['Prompt is too long', 'Request too large (max 32MB)', 'The PDF specified is password protected.', 'The PDF specified was not valid.', 'PDF too large (max 100 pages, 32MB)', 'Image was too large. Try a smaller one.', 'API Error: 400 Could not process image']) {
+    assert.equal(problemOf(said).code, 'AI_TOO_MUCH', said)
+  }
 })

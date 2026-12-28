@@ -4,6 +4,17 @@ export const MAX_QUESTION = 8000
 /** As many as the page can select at once. */
 export const MAX_SELECTED = 100_000
 
+/** The files on one question. */
+export const MAX_FILES = 10
+/** All of them together. The AI takes 32 MB for a whole chat, and in a request the files are a third larger. */
+export const MAX_FILE_BYTES = 15 * 1024 * 1024
+/** In characters. A longer text would fill the memory of the AI. */
+export const MAX_FILE_TEXT = 300_000
+export const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const
+
+/** A file that the person put on a question. `data` is the text itself, or base64 for the others. */
+export type ChatFile = { name: string; type: (typeof IMAGE_TYPES)[number] | 'application/pdf' | 'text/plain'; data: string }
+
 /** The tools of the AI. It has no others. `permit` is only for the AI program, which asks there before it searches the web. */
 export type AiTool = 'look' | 'ask' | 'ask_person' | 'permit'
 
@@ -57,6 +68,7 @@ export type Question = {
   effort?: string
   /** The person allows the AI to search the web for this answer. */
   search?: boolean
+  files?: ChatFile[]
 }
 
 /** The answer comes as lines, each with one of these. The last one is always `end`. */

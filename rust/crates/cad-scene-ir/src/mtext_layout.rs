@@ -7,7 +7,7 @@
 use acadrust::entities::mtext::DrawingDirection;
 use acadrust::entities::mtext_format::{
     MTextColor, MTextDocument, MTextLineAlignment, MTextLineSpacing, MTextParagraph,
-    MTextParagraphAlignment, MTextScalar, SpanProperties, StackingData,
+    MTextParagraphAlignment, MTextScalar, SpanProperties, StackingData, StackingType,
 };
 use acadrust::entities::{EntityType, LineSpacingStyle, MText};
 use acadrust::types::Handle;
@@ -23,6 +23,22 @@ pub const MTEXT_DEFAULT_WIDTH: f64 = 0.78;
 /// Least advance, in em, of a space next to another space.
 const PADDED_SPACE_EM: f64 = 0.56;
 const NBSP: char = '\u{00A0}';
+/// Stacked numerator/denominator height as a fraction of the surrounding text height.
+const STACK_TEXT_SCALE: f64 = 0.65;
+/// Vertical midpoint of a nominal line of text, in multiples of its height.
+const STACK_MID_Y: f64 = 0.50;
+/// Half-gap between a horizontal fraction bar and its numerator/denominator boxes.
+const STACK_HORIZ_HALF_GAP: f64 = 0.15;
+/// Half-gap between numerator and denominator in bar-less tolerance/decimal stacks.
+const STACK_LIMIT_HALF_GAP: f64 = 0.08;
+/// Vertical half-span of a diagonal fraction bar around `STACK_MID_Y`.
+const STACK_DIAG_HALF_DY: f64 = 0.62;
+/// Horizontal half-span of a diagonal fraction bar, scaled by `height * horizontal_scale`.
+const STACK_DIAG_HALF_DX: f64 = 0.32;
+/// Horizontal clearance between each diagonal fraction half and the slash midpoint.
+const STACK_DIAG_PAD: f64 = 0.08;
+/// Fraction bar stroke thickness in multiples of the stack's nominal text height.
+const STACK_BAR_THICKNESS: f64 = 0.06;
 
 pub fn horizontal_scale(width_factor: f64) -> f32 {
     // resolve_style_wf_h already supplies a CAD style or a narrow fallback.
@@ -48,6 +64,19 @@ fn char_advance_em(text: &str, i: usize, advance: f64) -> f64 {
     }
 }
 
+fn span_color(properties: &SpanProperties) -> Option<Color> {
+    if let Some((r, g, b)) = properties.color_rgb {
+        return Some(Color::Rgb { r, g, b });
+    }
+    Some(match properties.color? {
+        MTextColor::None => return None,
+        MTextColor::Index(i) => Color::from_index(i as i16),
+        MTextColor::TrueColor(v) => Color::from_true_color_value(v as i32),
+        MTextColor::ByBlock => Color::ByBlock,
+        MTextColor::ByLayer => Color::ByLayer,
+    })
+}
+
 pub struct Run<'a> {
     pub text: String,
     pub x: f64,
@@ -56,20 +85,29 @@ pub struct Run<'a> {
     pub height: f64,
     pub width: f64,
     pub properties: &'a SpanProperties,
+    align_height: f64,
 }
 
 impl Run<'_> {
     pub fn color(&self) -> Option<Color> {
-        if let Some((r, g, b)) = self.properties.color_rgb {
-            return Some(Color::Rgb { r, g, b });
-        }
-        Some(match self.properties.color? {
-            MTextColor::None => return None,
-            MTextColor::Index(i) => Color::from_index(i as i16),
-            MTextColor::TrueColor(v) => Color::from_true_color_value(v as i32),
-            MTextColor::ByBlock => Color::ByBlock,
-            MTextColor::ByLayer => Color::ByLayer,
-        })
+        span_color(self.properties)
+    }
+}
+
+/// A divider stroke for a stacked fraction (`/` horizontal or `#` diagonal),
+/// in the same local CAD coordinates as [`Run`], before entity rotation/transform.
+#[derive(Debug, Clone)]
+pub struct StackBar<'a> {
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+    pub thickness: f64,
+    pub properties: &'a SpanProperties,
+    align_height: f64,
+}
+
+impl StackBar<'_> {
+    pub fn color(&self) -> Option<Color> {
+        span_color(self.properties)
     }
 }
 
@@ -79,6 +117,8 @@ pub const RUN_CHARS: usize = 512;
 
 pub struct Layout<'a> {
     pub runs: Vec<Run<'a>>,
+    /// Divider bars for stacked fractions (`/` horizontal, `#` diagonal) in local MTEXT coordinates.
+    pub bars: Vec<StackBar<'a>>,
     pub incomplete: bool,
     /// Box of the visible text relative to the insertion point, before rotation, as
     /// `[left, bottom, right, top]`. Descenders are left out and blank lines count for the
@@ -300,9 +340,100 @@ struct LineRules {
     blank_height: f64,
 }
 
+fn line_align_shift(align: Option<MTextLineAlignment>, line_h: f64, item_h: f64) -> f64 {
+    match align.unwrap_or_default() {
+        MTextLineAlignment::Bottom => 0.0,
+        MTextLineAlignment::Middle => 0.5 * (line_h - item_h),
+        MTextLineAlignment::Top => line_h - item_h,
+    }
+}
+
+struct DiagonalMetrics {
+    num_x: f64,
+    den_x: f64,
+    bar_x0: f64,
+    bar_x1: f64,
+    slot: f64,
+}
+
+fn diagonal_metrics(num_w: f64, den_w: f64, pad: f64, slash_half_dx: f64) -> DiagonalMetrics {
+    let mid = (num_w + pad).max(slash_half_dx);
+    let num_x = mid - pad - num_w;
+    let den_x = mid + pad;
+    let bar_x0 = mid - slash_half_dx;
+    let bar_x1 = mid + slash_half_dx;
+    let slot = (den_x + den_w).max(bar_x1);
+    DiagonalMetrics { num_x, den_x, bar_x0, bar_x1, slot }
+}
+
+struct StackGeometry {
+    slot: Advance,
+    num_x: f64,
+    num_off: f64,
+    den_x: f64,
+    den_off: f64,
+    bar: Option<([f64; 2], [f64; 2])>,
+}
+
+fn stack_geometry(
+    kind: StackingType,
+    height: f64,
+    width: f64,
+    num: Advance,
+    den: Advance,
+) -> StackGeometry {
+    let sub_h = height * STACK_TEXT_SCALE;
+    match kind {
+        StackingType::Horizontal => {
+            let slot = Advance { pen: num.pen.max(den.pen), metric: num.metric.max(den.metric) };
+            let bar_y = STACK_MID_Y * height;
+            let bar = (slot.pen > 0.0).then_some(([0.0, bar_y], [slot.pen, bar_y]));
+            StackGeometry {
+                slot,
+                num_x: 0.5 * (slot.pen - num.pen),
+                num_off: bar_y + STACK_HORIZ_HALF_GAP * height,
+                den_x: 0.5 * (slot.pen - den.pen),
+                den_off: bar_y - STACK_HORIZ_HALF_GAP * height - sub_h,
+                bar,
+            }
+        }
+        StackingType::Diagonal => {
+            let wf = f64::from(horizontal_scale(width));
+            let pad = STACK_DIAG_PAD * height * wf;
+            let slash_half_dx = STACK_DIAG_HALF_DX * height * wf;
+            let pen = diagonal_metrics(num.pen, den.pen, pad, slash_half_dx);
+            let metric = diagonal_metrics(num.metric, den.metric, pad, slash_half_dx);
+            let bar_y0 = (STACK_MID_Y - STACK_DIAG_HALF_DY) * height;
+            let bar_y1 = (STACK_MID_Y + STACK_DIAG_HALF_DY) * height;
+            StackGeometry {
+                slot: Advance { pen: pen.slot, metric: metric.slot },
+                num_x: pen.num_x,
+                num_off: STACK_MID_Y * height,
+                den_x: pen.den_x,
+                den_off: STACK_MID_Y * height - sub_h,
+                bar: Some(([pen.bar_x0, bar_y0], [pen.bar_x1, bar_y1])),
+            }
+        }
+        StackingType::Limit | StackingType::Decimal => {
+            let slot = Advance { pen: num.pen.max(den.pen), metric: num.metric.max(den.metric) };
+            let mid = STACK_MID_Y * height;
+            StackGeometry {
+                slot,
+                num_x: 0.5 * (slot.pen - num.pen),
+                num_off: mid + STACK_LIMIT_HALF_GAP * height,
+                den_x: 0.5 * (slot.pen - den.pen),
+                den_off: mid - STACK_LIMIT_HALF_GAP * height - sub_h,
+                bar: None,
+            }
+        }
+    }
+}
+
 struct LineState<'a, 'b> {
     runs: &'b mut Vec<Run<'a>>,
+    bars: &'b mut Vec<StackBar<'a>>,
     line_begin: usize,
+    bar_begin: usize,
     pos: Advance,
     /// Where the first visible character starts, and `pos` after the last one.
     ink_start: Option<f64>,
@@ -340,16 +471,26 @@ impl<'a> LineState<'a, '_> {
         // Trailing spaces hang past the text and do not move it.
         let left = origin - rules.align * self.ink_end.pen;
         for run in &mut self.runs[self.line_begin..] {
-            let shift = match run.properties.line_align.unwrap_or_default() {
-                MTextLineAlignment::Bottom => 0.0,
-                MTextLineAlignment::Middle => 0.5 * (h - run.height),
-                MTextLineAlignment::Top => h - run.height,
-            };
+            let shift = line_align_shift(run.properties.line_align, h, run.align_height);
             run.x += left;
             run.y = shift - baseline + run.y_offset;
             if !run.text.trim().is_empty() {
                 include(&mut cur.rise, run.y, run.y + run.height);
             }
+        }
+        for bar in &mut self.bars[self.bar_begin..] {
+            let shift = line_align_shift(bar.properties.line_align, h, bar.align_height);
+            let dy = shift - baseline;
+            bar.start[0] += left;
+            bar.end[0] += left;
+            bar.start[1] += dy;
+            bar.end[1] += dy;
+            let half_t = 0.5 * bar.thickness;
+            include(
+                &mut cur.rise,
+                bar.start[1].min(bar.end[1]) - half_t,
+                bar.start[1].max(bar.end[1]) + half_t,
+            );
         }
         if let Some(start) = self.ink_start.take() {
             let left = origin - rules.align * self.ink_end.metric;
@@ -363,6 +504,7 @@ impl<'a> LineState<'a, '_> {
         self.in_run = 0;
         self.prev_span = None;
         self.line_begin = self.runs.len();
+        self.bar_begin = self.bars.len();
     }
 
     fn push_char(&mut self, params: &LayoutParams<'_>, unit: &ParaUnit<'a>, cur: &mut LayoutCursor) -> bool {
@@ -378,6 +520,7 @@ impl<'a> LineState<'a, '_> {
                 height,
                 width,
                 properties,
+                align_height: height,
             };
             if !self.new_run(run) {
                 return false;
@@ -428,38 +571,66 @@ impl<'a> LineState<'a, '_> {
         let ParaUnit::Stack { st, height, width, properties } = *unit else {
             return true;
         };
-        let sub_h = height * 0.65;
+        let num_drawn: String = st.numerator.chars().map(glyph).collect();
+        let den_drawn: String = st.denominator.chars().map(glyph).collect();
+        let has_num = !num_drawn.trim().is_empty();
+        let has_den = !den_drawn.trim().is_empty();
+        if !has_num && !has_den {
+            return true;
+        }
+        let sub_h = height * STACK_TEXT_SCALE;
         let sub_scale = sub_h * EM_PER_HEIGHT * f64::from(horizontal_scale(width));
-        let num = params.opts.text_advance(&st.numerator, sub_scale);
-        let den = params.opts.text_advance(&st.denominator, sub_scale);
-        let slot = Advance { pen: num.pen.max(den.pen), metric: num.metric.max(den.metric) };
+        let num = if has_num { params.opts.text_advance(&num_drawn, sub_scale) } else { Advance::default() };
+        let den = if has_den { params.opts.text_advance(&den_drawn, sub_scale) } else { Advance::default() };
+        let geom = stack_geometry(st.stacking_type, height, width, num, den);
         let x_base = if params.vertical { cur.column } else { self.pos.pen };
-        for (text, own, off) in [
-            (&st.numerator, num.pen, height * 0.45),
-            (&st.denominator, den.pen, -height * 0.10),
+        let y_base = if params.vertical { -cur.down - height } else { 0.0 };
+        for (visible, text, x_rel, off) in [
+            (has_num, num_drawn, geom.num_x, geom.num_off),
+            (has_den, den_drawn, geom.den_x, geom.den_off),
         ] {
-            if text.is_empty() {
+            if !visible {
                 continue;
             }
-            let y = if params.vertical { -cur.down - sub_h + off } else { 0.0 };
+            let y = if params.vertical { y_base + off } else { 0.0 };
             if params.vertical {
                 include(&mut cur.rise, y, y + sub_h);
             }
             let run = Run {
-                text: text.clone(),
-                x: x_base + 0.5 * (slot.pen - own),
+                text,
+                x: x_base + x_rel,
                 y,
                 y_offset: if params.vertical { 0.0 } else { off },
                 height: sub_h,
                 width,
                 properties,
+                align_height: height,
             };
             if !self.new_run(run) {
                 return false;
             }
         }
+        if let Some(([bx0, by0], [bx1, by1])) = geom.bar {
+            let thickness = height * STACK_BAR_THICKNESS;
+            let bar = StackBar {
+                start: [x_base + bx0, y_base + by0],
+                end: [x_base + bx1, y_base + by1],
+                thickness,
+                properties,
+                align_height: height,
+            };
+            if params.vertical {
+                let half_t = 0.5 * thickness;
+                include(
+                    &mut cur.rise,
+                    bar.start[1].min(bar.end[1]) - half_t,
+                    bar.start[1].max(bar.end[1]) + half_t,
+                );
+            }
+            self.bars.push(bar);
+        }
         self.tallest = self.tallest.max(height);
-        self.advance_by(params, slot, (height, slot.metric > 0.0), cur);
+        self.advance_by(params, geom.slot, (height, geom.slot.metric > 0.0), cur);
         if params.vertical {
             cur.down += line_pitch;
         }
@@ -490,6 +661,7 @@ fn layout_paragraph<'a>(
     params: &LayoutParams<'_>,
     para: &'a MTextParagraph,
     runs: &mut Vec<Run<'a>>,
+    bars: &mut Vec<StackBar<'a>>,
     cur: &mut LayoutCursor,
 ) -> bool {
     if para.starts_column {
@@ -500,9 +672,12 @@ fn layout_paragraph<'a>(
     let rules = paragraph_rules(params, para);
     cur.down += pp.spacing_before_distance(params.base).unwrap_or(0.0);
     let line_begin = runs.len();
+    let bar_begin = bars.len();
     let mut line = LineState {
         runs,
+        bars,
         line_begin,
+        bar_begin,
         pos: Advance::default(),
         ink_start: None,
         ink_end: Advance::default(),
@@ -588,26 +763,34 @@ pub fn layout_mtext<'a>(
         line_spacing_style: m.line_spacing_style,
     };
     let mut runs = Vec::<Run<'a>>::new();
+    let mut bars = Vec::<StackBar<'a>>::new();
     let mut cur = LayoutCursor::default();
     let mut incomplete = false;
     for para in &doc.paragraphs {
-        if !layout_paragraph(&params, para, &mut runs, &mut cur) {
+        if !layout_paragraph(&params, para, &mut runs, &mut bars, &mut cur) {
             incomplete = true;
             break;
         }
     }
     let up = ay * cur.bottom;
     let back = |right: f64| if params.vertical { ax * right } else { 0.0 };
+    let pen_back = back(cur.right.pen);
     runs.retain_mut(|run| {
         run.y += up;
-        run.x -= back(cur.right.pen);
+        run.x -= pen_back;
         !run.text.trim().is_empty()
     });
+    for bar in &mut bars {
+        bar.start[0] -= pen_back;
+        bar.end[0] -= pen_back;
+        bar.start[1] += up;
+        bar.end[1] += up;
+    }
     // Blank lines before and after the text count for the height.
     include(&mut cur.rise, -cur.bottom, 0.0);
     let back = back(cur.right.metric);
     let extent = cur.ink.zip(cur.rise).map(|((x0, x1), (y0, y1))| [x0 - back, up + y0, x1 - back, up + y1]);
-    Layout { runs, incomplete, extent }
+    Layout { runs, bars, incomplete, extent }
 }
 
 #[cfg(test)]
@@ -765,8 +948,161 @@ mod tests {
     #[test]
     fn box_holds_stacks_and_survives_an_infinite_width() {
         let (_, stack) = lines(&mtext(r"12\S1/2;", 10.0, 0.0), None);
-        assert!((stack[3] - 1.0).abs() < 1e-9 && (stack[1] + 11.0).abs() < 1e-9, "{stack:?}");
+        assert!((stack[3] - 3.0).abs() < 1e-9 && (stack[1] + 13.0).abs() < 1e-9, "{stack:?}");
         let finite = lines(&mtext("ABC def", 10.0, 0.0), None);
         assert_eq!(lines(&mtext("ABC def", 10.0, f64::INFINITY), None), finite);
+    }
+
+    fn layout_of(m: &MText, font_em: Option<f64>) -> (MTextDocument, Layout<'static>) {
+        let doc = Box::leak(Box::new(
+            DocDecodeCtx::default_western().decode_mtext_spans(&m.value, ""),
+        ));
+        let advance = move |_: char| font_em.unwrap_or_default();
+        let font_advance = font_em.is_some().then_some(&advance as &dyn Fn(char) -> f64);
+        let opts = LayoutOpts { font_advance, linked_column_width: None };
+        let out = layout_mtext(m, doc, m.height, 1.0, opts);
+        (doc.clone(), out)
+    }
+
+    #[test]
+    fn horizontal_stacked_fraction_emits_centered_non_overlapping_bar() {
+        let m = mtext(r"12\S1/16;", 10.0, 0.0);
+        let (_, out) = layout_of(&m, None);
+        assert_eq!(out.bars.len(), 1, "horizontal fraction must emit 1 bar");
+        let num = out.runs.iter().find(|r| r.text == "1").expect("numerator");
+        let den = out.runs.iter().find(|r| r.text == "16").expect("denominator");
+        let bar = &out.bars[0];
+        // Horizontal bar spanning the wider denominator slot.
+        assert!((bar.start[1] - bar.end[1]).abs() < 1e-9, "bar must be horizontal: {bar:?}");
+        assert!(bar.end[0] > bar.start[0], "bar must have positive length: {bar:?}");
+        assert!((bar.start[0] - den.x).abs() < 1e-9, "bar left must align with slot");
+        assert!(num.x > den.x, "narrower numerator must be centered over denominator");
+        // Clean vertical clearance on both sides of the bar.
+        let half_t = 0.5 * bar.thickness;
+        assert!(den.y + den.height < bar.start[1] - half_t, "denominator must not touch bar");
+        assert!(bar.start[1] + half_t < num.y, "numerator must not touch bar");
+        let gap_top = num.y - bar.start[1];
+        let gap_bot = bar.start[1] - (den.y + den.height);
+        assert!((gap_top - gap_bot).abs() < 1e-9, "bar must be vertically centered: {gap_top} vs {gap_bot}");
+        assert!((bar.thickness - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn diagonal_stacked_fraction_emits_ascending_slash_between_halves() {
+        let m = mtext(r#"8'-6 \S15#16;""#, 10.0, 0.0);
+        let (_, out) = layout_of(&m, None);
+        assert_eq!(out.bars.len(), 1, "diagonal fraction must emit 1 bar");
+        let num = out.runs.iter().find(|r| r.text == "15").expect("numerator");
+        let den = out.runs.iter().find(|r| r.text == "16").expect("denominator");
+        let bar = &out.bars[0];
+        assert!(bar.end[0] > bar.start[0] && bar.end[1] > bar.start[1], "slash must ascend: {bar:?}");
+        assert!(num.x < den.x && num.y > den.y, "numerator must be upper-left of denominator");
+        let mid_x = 0.5 * (bar.start[0] + bar.end[0]);
+        let mid_y = 0.5 * (bar.start[1] + bar.end[1]);
+        let num_w = LayoutOpts { font_advance: None, linked_column_width: None }
+            .text_advance(&num.text, num.height * EM_PER_HEIGHT)
+            .pen;
+        assert!(num.x + num_w < mid_x, "numerator must stay left of slash midpoint");
+        assert!(den.x > mid_x, "denominator must stay right of slash midpoint");
+        assert!(mid_y > den.y && mid_y < num.y + num.height);
+        // Extent must be independent of the drawn font.
+        let ext_default = out.extent.expect("extent");
+        assert_eq!(layout_of(&m, Some(0.35)).1.extent, Some(ext_default));
+        assert_eq!(layout_of(&m, Some(0.85)).1.extent, Some(ext_default));
+        assert!(bar.start[0] >= ext_default[0] && bar.end[0] <= ext_default[2]);
+        assert!(bar.start[1] >= ext_default[1] && bar.end[1] <= ext_default[3]);
+    }
+
+    #[test]
+    fn tolerance_and_decimal_stacks_emit_no_bar_and_do_not_overlap() {
+        for raw in [r"10\S+0.05^-0.02;", r"\S1^2;", r"\S1^ 2;", r"\S3~.4;"] {
+            let m = mtext(raw, 10.0, 0.0);
+            let (_, out) = layout_of(&m, None);
+            assert!(out.bars.is_empty(), "{raw} must not emit a fraction bar: {:?}", out.bars);
+            let den = out.runs.last().expect("denominator");
+            let num = &out.runs[out.runs.len() - 2];
+            assert!(
+                num.y > den.y + den.height,
+                "{raw}: numerator ({}) must clear denominator top ({})",
+                num.y,
+                den.y + den.height
+            );
+        }
+    }
+
+    #[test]
+    fn stacked_fraction_edge_cases_empty_sides_spaces_color_and_alignments() {
+        // Empty numerator or denominator still draws a valid bar inside extent.
+        for raw in [r"\S/2;", r"\S1/;", r"\S#2;", r"\S1#;"] {
+            let m = mtext(raw, 10.0, 0.0);
+            let (_, out) = layout_of(&m, None);
+            assert_eq!(out.runs.len(), 1, "{raw}");
+            assert_eq!(out.bars.len(), 1, "{raw}");
+            let bar = &out.bars[0];
+            let ext = out.extent.expect("extent");
+            assert!(bar.start[0] >= ext[0] - 1e-9 && bar.end[0] <= ext[2] + 1e-9, "{raw}: {bar:?} vs {ext:?}");
+            assert!(bar.start[1] >= ext[1] - 1e-9 && bar.end[1] <= ext[3] + 1e-9, "{raw}: {bar:?} vs {ext:?}");
+        }
+        // Empty on both sides emits nothing.
+        for raw in [r"\S/;", r"\S#;", r"\S / ;"] {
+            let m = mtext(raw, 10.0, 0.0);
+            let (_, out) = layout_of(&m, None);
+            assert!(out.runs.is_empty() && out.bars.is_empty(), "{raw}");
+            assert_eq!(out.extent, None, "{raw}");
+        }
+        // Spaces inside numerator/denominator keep valid bar.
+        let (_, spaced) = layout_of(&mtext(r"\S 1 / 2 ;", 10.0, 0.0), None);
+        assert_eq!(spaced.runs.len(), 2);
+        assert_eq!(spaced.bars.len(), 1);
+        assert!(spaced.bars[0].end[0] > spaced.bars[0].start[0]);
+
+        // Inline color and height scaling propagate to the bar.
+        let (_, styled) = layout_of(&mtext(r"{\C1;\H0.5x;\S1/2;}", 10.0, 0.0), None);
+        assert_eq!(styled.bars.len(), 1);
+        assert_eq!(styled.bars[0].color(), Some(Color::from_index(1)));
+        assert!((styled.bars[0].thickness - 0.3).abs() < 1e-9);
+
+        // Line alignment (\A0, \A1, \A2) on a mixed-height line keeps bar centered between halves.
+        for code in [r"\A0;", r"\A1;", r"\A2;"] {
+            let raw = format!(r"{{\H20;BIG}}{code}12\S1/2;");
+            let (_, out) = layout_of(&mtext(&raw, 10.0, 0.0), None);
+            let num = out.runs.iter().find(|r| r.text == "1").unwrap();
+            let den = out.runs.iter().find(|r| r.text == "2").unwrap();
+            let bar = &out.bars[0];
+            let gap_top = num.y - bar.start[1];
+            let gap_bot = bar.start[1] - (den.y + den.height);
+            assert!((gap_top - gap_bot).abs() < 1e-9, "{code}: {gap_top} vs {gap_bot}");
+        }
+
+        // Attachment points and paragraph alignments shift runs and bars identically.
+        for att in [AttachmentPoint::TopLeft, AttachmentPoint::MiddleCenter, AttachmentPoint::BottomRight] {
+            for align in ["", r"\pqc;", r"\pqr;"] {
+                let mut m = mtext(&format!(r"{align}8'-6 \S1/2;"), 10.0, 120.0);
+                m.attachment_point = att;
+                let (_, out) = layout_of(&m, None);
+                let num = out.runs.iter().find(|r| r.text == "1").unwrap();
+                let den = out.runs.iter().find(|r| r.text == "2").unwrap();
+                let bar = &out.bars[0];
+                assert!(den.y + den.height < bar.start[1] && bar.start[1] < num.y);
+                assert!((bar.start[0] - num.x.min(den.x)).abs() < 1e-9);
+                assert!(bar.start[0] <= num.x && num.x < bar.end[0]);
+            }
+        }
+
+        // Vertical drawing direction keeps bar aligned with numerator and denominator.
+        let mut mv = mtext(r"A\S1/2;", 10.0, 0.0);
+        mv.drawing_direction = DrawingDirection::TopToBottom;
+        mv.attachment_point = AttachmentPoint::TopRight;
+        let (_, vout) = layout_of(&mv, Some(0.6));
+        let vnum = vout.runs.iter().find(|r| r.text == "1").unwrap();
+        let vden = vout.runs.iter().find(|r| r.text == "2").unwrap();
+        let vbar = &vout.bars[0];
+        assert!(vden.y + vden.height < vbar.start[1] && vbar.start[1] < vnum.y);
+        assert!((vbar.start[0] - vnum.x.min(vden.x)).abs() < 1e-9);
+
+        // Multi-line wrapped MTEXT places bars on their respective lines.
+        let (_, wrapped) = layout_of(&mtext(r"first \S1/2; second \S3#4;", 10.0, 60.0), None);
+        assert_eq!(wrapped.bars.len(), 2);
+        assert!(wrapped.bars[0].start[1] > wrapped.bars[1].start[1]);
     }
 }

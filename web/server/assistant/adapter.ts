@@ -1,4 +1,4 @@
-import type { AiStatus, AiTool } from '../../shared/chat.ts'
+import type { AiStatus, AiTool, ChatFile } from '../../shared/chat.ts'
 import { CliError } from '../cli/run.ts'
 
 /** A problem with the AI that the page can explain. */
@@ -19,6 +19,7 @@ export type Session = { id: string }
 
 export type Turn = {
   question: string
+  files: ChatFile[]
   /** Without a named service only Anthropic is allowed. */
   service?: string
   instructions: string

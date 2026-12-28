@@ -1,5 +1,7 @@
 import { Hono, type Context } from 'hono'
-import { MAX_QUESTION, MAX_SELECTED, PERMISSIONS, type Question, type Reply } from '../../shared/chat.ts'
+import {
+  IMAGE_TYPES, MAX_FILE_BYTES, MAX_FILE_TEXT, MAX_FILES, MAX_QUESTION, MAX_SELECTED, PERMISSIONS, type ChatFile, type Question, type Reply,
+} from '../../shared/chat.ts'
 import { aiStatus, askChat, endChat, replyTo, restChat } from '../assistant/chats.ts'
 import { eventStream } from '../assistant/eventStream.ts'
 import { gather } from '../assistant/gather.ts'
@@ -12,6 +14,26 @@ const HANDLE = /^[0-9A-F]{1,16}$/i
 /** These become arguments of the AI program, so they must not look like an option. */
 const NAME = /^[A-Za-z0-9][\w.:/@[\]-]{0,199}$/
 const isName = (value: unknown): value is string | undefined => value === undefined || (typeof value === 'string' && NAME.test(value))
+
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/
+/** The files as base64, and room for the question itself. */
+const MAX_BODY = Math.ceil(MAX_FILE_BYTES * 1.4) + 8 * 1024 * 1024
+
+function parseFiles(value: unknown): ChatFile[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw badRequest()
+  if (value.length > MAX_FILES) throw tooBig()
+  let bytes = 0
+  return value.map((file: Json | null) => {
+    const { name, type, data } = file ?? {}
+    if (typeof name !== 'string' || typeof data !== 'string' || !data) throw badRequest()
+    const isText = type === 'text/plain'
+    if (!isText && (!['application/pdf', ...IMAGE_TYPES].includes(type as ChatFile['type']) || !BASE64.test(data))) throw badRequest()
+    bytes += Buffer.byteLength(data, isText ? 'utf8' : 'base64')
+    if (bytes > MAX_FILE_BYTES || (isText && data.length > MAX_FILE_TEXT)) throw tooBig()
+    return { name: name.replace(/\s+/g, ' ').trim().slice(0, 200) || 'file', type: type as ChatFile['type'], data }
+  })
+}
 
 const MAX_REPLY = 20
 /** A browser may give up on an answer without any news, and a person can take long to reply. */
@@ -26,12 +48,12 @@ function parseReply({ permission, answers }: Json): Reply {
   return { answers: answers as (string[] | null)[] }
 }
 
-function parseQuestion({ chat, question, layout, selected, service, model, effort, search }: Json): Question {
+function parseQuestion({ chat, question, layout, selected, service, model, effort, search, files }: Json): Question {
   if (typeof chat !== 'string' || !CHAT.test(chat) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || typeof service !== 'string' || !service || !isName(model) || !isName(effort)) {
     throw badRequest()
   }
   if (question.length > MAX_QUESTION || selected.length > MAX_SELECTED) throw tooBig()
-  return { chat, service, model, effort, search: search === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
+  return { chat, service, files: parseFiles(files), model, effort, search: search === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
 }
 
 function chatOf(c: Context): string {
@@ -44,7 +66,7 @@ function chatOf(c: Context): string {
 export const assistantRoutes = new Hono()
   .get('/assistant', async (c) => c.json(await aiStatus()))
   .post('/docs/:id/ask', async (c) => {
-    const question = parseQuestion(await bodyOf(c))
+    const question = parseQuestion(await bodyOf(c, MAX_BODY))
     const doc = docOf(c)
     const lines = eventStream((send, left) => askChat(doc, question, AbortSignal.any([left, c.req.raw.signal]), gather(send)), ALIVE_MS)
     return new Response(lines, { headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' } })

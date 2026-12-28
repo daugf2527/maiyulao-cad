@@ -1,5 +1,5 @@
 import { createElement, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type Ref } from 'react'
-import { AtSignIcon, BoxIcon, ChevronDownIcon, GlobeIcon, LayersIcon, PlusIcon, SlashIcon, SquarePenIcon, XIcon } from 'lucide-react'
+import { AtSignIcon, BoxIcon, ChevronDownIcon, GlobeIcon, LayersIcon, PaperclipIcon, PlusIcon, SlashIcon, SquarePenIcon, UploadIcon, XIcon } from 'lucide-react'
 import { MAX_QUESTION } from '../../../shared/chat'
 import { useI18n } from '../../i18n/useI18n'
 import { count, lookUp } from '../../lib/format'
@@ -8,6 +8,7 @@ import { fluidHeight } from '../../ui/fluidHeight'
 import { joinRefs } from '../../ui/joinRefs'
 import { tip } from '../../ui/tip'
 import { EffortSlider } from './EffortSlider'
+import { FileTray } from './FileRow'
 import { Glow } from './Glow'
 import { takeKeyboard } from './keyboard'
 import { isSame, MAX_MENTIONS, withMentions, type Mention } from './mentions'
@@ -15,8 +16,10 @@ import { PickList, type PickItem } from './PickList'
 import { SendButton } from './SendButton'
 import { matching, optionId, typedBefore, withQuestion } from './typed'
 import type { ModelChoice } from './useModel'
+import type { Files } from './useFiles'
 import { useExample } from './useExample'
 import { useNames } from './useNames'
+import { pastesFiles } from './readFile'
 
 const MAX_HEIGHT = 140
 const MAX_ROWS = 60
@@ -36,6 +39,11 @@ type Props = {
   onDraft: (draft: string) => void
   mentions: Mention[]
   onMentions: (mentions: Mention[]) => void
+  files: Files
+  /** Opens the window of the system to choose files. */
+  onPickFiles: () => void
+  /** The person drags files over the chat now. */
+  isOver: boolean
   choice: ModelChoice
   running: boolean
   /** False while the person has not agreed yet, or there is no AI. */
@@ -54,7 +62,7 @@ type Props = {
 
 /** Where the person writes a question, with everything that they can set for it. */
 export function Composer({
-  ref, floats, docId, layout, draft, onDraft, mentions, onMentions, choice, running, ready, canSend, asked, selected, onSend, onStop, onNew, onLeave,
+  ref, floats, docId, layout, draft, onDraft, mentions, onMentions, files, onPickFiles, isOver, choice, running, ready, canSend, asked, selected, onSend, onStop, onNew, onLeave,
 }: Props) {
   const { ask } = useI18n().t
   const { models, model, effort, search } = choice
@@ -82,7 +90,7 @@ export function Composer({
   useLayoutEffect(() => {
     if (!box.current) return
     box.current.style.height = '0'
-    box.current.style.height = `${Math.min(MAX_HEIGHT, box.current.scrollHeight)}px`
+    box.current.style.height = `${Math.min(MAX_HEIGHT, window.innerHeight / 6, box.current.scrollHeight)}px`
   }, [draft])
   useEffect(() => {
     // In the chat, a finger would only bring up the keyboard over the answer.
@@ -122,7 +130,7 @@ export function Composer({
     onMentions([...mentions, one])
   }
 
-  const example = useExample(Object.values(ask.questions), floats && ready && !asked && selected === 0 && draft === '')
+  const example = useExample(Object.values(ask.questions), floats && ready && !asked && selected === 0 && files.all.length === 0 && draft === '')
 
   const items = ((): PickItem[] => {
     if (list === 'model') {
@@ -146,6 +154,7 @@ export function Composer({
     }
     if (list !== 'more') return []
     return [
+      { id: 'files', name: ask.addFiles, icon: <PaperclipIcon className={ICON} />, note: ask.fileKinds, pick: () => onPickFiles() },
       { id: 'names', name: ask.addNames, icon: <AtSignIcon className={ICON} />, note: '@', pick: () => open('names') },
       { id: 'questions', name: ask.addQuestion, icon: <SlashIcon className={ICON} />, note: '/', pick: () => open('questions') },
       { id: 'search', name: ask.steps.search, icon: <GlobeIcon className={ICON} />, checked: search, pick: () => choice.setSearch(!search) },
@@ -160,7 +169,7 @@ export function Composer({
     backToText()
   }
 
-  const isComplete = canSend && !running && draft.trim() !== '' && withMentions(draft, mentions, ask).length <= MAX_QUESTION
+  const isComplete = canSend && !running && !files.isReading && draft.trim() !== '' && withMentions(draft, mentions, ask).length <= MAX_QUESTION
   const atMost = effort !== undefined && effort === model?.efforts.at(-1)
   const effortName = effort ? (lookUp(ask.efforts, effort) ?? effort) : ask.defaultEffort
 
@@ -222,7 +231,14 @@ export function Composer({
       onClick={() => !root.current?.contains(document.activeElement) && backToText()}
     >
       <Glow on={atMost} moving={focused || running} text={draft} />
+      {isOver && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-xl bg-raised font-medium text-accent-ink">
+          <span className="absolute inset-0 rounded-xl bg-accent-soft shadow-[inset_0_0_0_1px_var(--accent)]" />
+          <UploadIcon className="relative size-3.5" aria-hidden="true" /><span className="relative">{ask.dropFiles}</span>
+        </div>
+      )}
       <div ref={fluidHeight} className="relative">
+        <FileTray className="px-1.5 pt-1.5" files={files} onRemoved={backToText} />
         {(mentions.length > 0 || search) && (
           <div className="flex flex-wrap gap-1 px-1.5 pt-1.5">
             {mentions.map((one) => (
@@ -250,7 +266,7 @@ export function Composer({
           rows={1}
           value={draft}
           maxLength={MAX_QUESTION}
-          placeholder={example ? undefined : selected > 0 ? ask.aboutSelected(selected) : asked ? ask.followUp : ask.placeholder}
+          placeholder={example ? undefined : files.all.length > 0 ? ask.aboutFiles : selected > 0 ? ask.aboutSelected(selected) : asked ? ask.followUp : ask.placeholder}
           role="combobox"
           aria-label={ask.placeholder}
           aria-autocomplete="list"
@@ -265,6 +281,12 @@ export function Composer({
             setOpened(null)
             setDismissed(null)
             setActive(0)
+          }}
+          onPaste={(event) => {
+            const { clipboardData } = event
+            if (!pastesFiles(clipboardData.files, clipboardData.getData('text/plain'))) return
+            event.preventDefault()
+            files.add([...clipboardData.files])
           }}
           onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
           onPointerDown={() => setOpened(null)}
@@ -310,7 +332,7 @@ export function Composer({
 
 function Chip({ icon, name, hint = name, remove, onRemove }: { icon: ReactNode; name: string; hint?: string; remove: string; onRemove: () => void }) {
   return (
-    <span className="pop flex h-(--control) max-w-full items-center gap-1.5 rounded-md bg-(--press) pr-1 pl-2 text-xs text-body">
+    <span className="pop flex h-(--control) max-w-full items-center gap-1.5 rounded-lg bg-(--press) pr-1 pl-2 text-xs text-body">
       <span className="shrink-0 text-muted" aria-hidden="true">{icon}</span>
       <span {...tip(hint)} className="max-w-36 truncate">{name}</span>
       <button type="button" aria-label={remove} className="grid size-4.5 shrink-0 place-items-center rounded text-muted hover:bg-(--hover) hover:text-ink" onClick={onRemove}><XIcon className="size-3" /></button>
