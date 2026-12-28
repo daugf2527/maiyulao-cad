@@ -14,14 +14,14 @@
 //! rust/crates/cad-plugin-api/tests/plugin_api_suite.rs 不覆盖 reason_codes，两者没有重叠。
 
 use cad_plugin_api::reason_codes::{
-    classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, REASON_CODES_VERSION,
+    classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7, REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
 /// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
-const SNAPSHOTS: [&[&str]; 6] = [FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6];
+const SNAPSHOTS: [&[&str]; 7] = [FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7];
 
 const RESERVED: [&str; 4] = [
     "output_too_large",
@@ -247,6 +247,7 @@ fn version_matches_frozen_snapshots() {
             "layer_unresolved_curve_containment",
         ]
     );
+    assert_eq!(&FROZEN_V7[FROZEN_V6.len()..], &["pdf_closed_shape_area_lossy"]);
     for (i, pair) in SNAPSHOTS.windows(2).enumerate() {
         let (older, newer) = (pair[0], pair[1]);
         assert!(newer.len() > older.len(), "snapshot {} appends no code to snapshot {}", i + 2, i + 1);
@@ -331,6 +332,7 @@ fn classify_known_templates() {
         ("frames_truncated(kept=256,total=300)", "frames_truncated"),
         ("loop_budget_exceeded(work_limit=1)", "loop_budget_exceeded"),
         ("layer_loop_budget_exceeded(6)", "layer_loop_budget_exceeded"),
+        ("pdf_closed_shape_area_lossy(2)", "pdf_closed_shape_area_lossy"),
         ("dwg_version_upgrade(AC1015->AC1027)", "dwg_version_upgrade"),
         ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),
         ("  unknown_entities(4)  ", "unknown_entities"),

@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 6;
+pub const REASON_CODES_VERSION: u32 = 7;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -301,6 +301,8 @@ reason_codes! {
         "Some layer boundaries could not be stitched into loops. Their areas are unavailable.";
     LayerUnresolvedCurveContainment => "layer_unresolved_curve_containment", Topology,
         "Curve containment could not be resolved for some layers. Their areas are unavailable.";
+    PdfClosedShapeAreaLossy => "pdf_closed_shape_area_lossy", Topology,
+        "Some closed shapes in the PDF could not keep their area; areas measured from the PDF are approximate.";
 }
 
 /// Frozen prefixes of the independent V5 snapshot. Keep the lengths fixed.
@@ -317,7 +319,10 @@ pub const FROZEN_V4: &[&str] = FROZEN_V5.split_at(100).0;
 pub const FROZEN_V5: &[&str] = FROZEN_V6.split_at(101).0;
 
 /// V6 distinguishes whole-drawing and per-layer loop budgets.
-pub const FROZEN_V6: &[&str] = &[
+pub const FROZEN_V6: &[&str] = FROZEN_V7.split_at(105).0;
+
+/// V7 appended only `pdf_closed_shape_area_lossy`.
+pub const FROZEN_V7: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -423,6 +428,7 @@ pub const FROZEN_V6: &[&str] = &[
     "layer_loop_budget_exceeded",
     "layer_stitch_incomplete",
     "layer_unresolved_curve_containment",
+    "pdf_closed_shape_area_lossy",
 ];
 
 /// Map a raw `degraded_reasons` entry to its code. Irregular families are matched
