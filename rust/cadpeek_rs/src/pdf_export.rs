@@ -2915,6 +2915,81 @@ mod tests {
     }
 
     #[test]
+    fn classic_polyline_widths_render_like_lwpolyline_widths() {
+        use acadrust::entities::{polyline::Vertex2D, Polyline2D};
+        use acadrust::Vector3;
+        let heavy = |vertex_width: f64, default_width: f64| {
+            let mut p = Polyline2D::new();
+            p.start_width = default_width;
+            p.end_width = default_width;
+            for [x, y] in [[0., 0.], [100., 0.], [100., 50.]] {
+                let mut v = Vertex2D::new(Vector3::new(x, y, 0.));
+                v.start_width = vertex_width;
+                v.end_width = vertex_width;
+                p.vertices.push(v);
+            }
+            p
+        };
+        let build = |p: Polyline2D| {
+            let mut doc = CadDocument::new();
+            doc.add_entity(EntityType::Polyline2D(p)).unwrap();
+            let path = Path::new("heavy.dxf");
+            let prepared = PreparedLayout::prepare(&doc, path, "Model", false, false).unwrap();
+            let opts = RichBuildOptions::default();
+            let raster = crate::rich_ir::build_rich_scene_ir_prepared_with_font(
+                &doc, path, &prepared, &opts, None,
+            );
+            let (vector, indices) = build_for_pdf(&doc, path, &prepared, &opts, None);
+            (raster.primitives, vector.primitives, indices.geometric_strokes)
+        };
+        // Widths on each vertex, and the polyline's default widths when the vertices set none.
+        // Like a uniform-width LWPOLYLINE, the raster fills the outline while the PDF keeps
+        // the centerline as one geometric pen of that width.
+        for wide in [heavy(10., 0.), heavy(0., 10.)] {
+            let (raster, vector, indices) = build(wide);
+            assert!(matches!(raster.as_slice(), [RichPrimitive::FilledContours { .. }]), "{raster:?}");
+            assert_eq!(indices, [0]);
+            assert!(matches!(vector.as_slice(),
+                [RichPrimitive::StrokePolyline { constant_width_world, force_solid: true, .. }]
+                if *constant_width_world == 10.0
+            ), "{vector:?}");
+        }
+        let (raster, _, _) = build(heavy(0., 0.));
+        assert!(matches!(raster.as_slice(), [RichPrimitive::StrokePolyline { constant_width_world, .. }] if *constant_width_world == 0.0), "{raster:?}");
+
+        // In a PNG, the heavy polyline looks exactly like the LWPOLYLINE with the same widths.
+        let dir = std::env::temp_dir().join(format!("cadpeek_heavy_widths_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut light = acadrust::entities::LwPolyline::from_points(vec![
+            acadrust::Vector2::new(0., 0.), acadrust::Vector2::new(100., 0.), acadrust::Vector2::new(100., 50.),
+        ]);
+        for v in &mut light.vertices {
+            v.start_width = 10.;
+            v.end_width = 10.;
+        }
+        let png = |name: &str, e: EntityType| {
+            let mut doc = CadDocument::new();
+            doc.add_entity(e).unwrap();
+            let dxf = dir.join(format!("{name}.dxf"));
+            let out = dir.join(format!("{name}.png"));
+            DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+            crate::render::render_file_impl(
+                dxf.to_str().unwrap(), out.to_str().unwrap(), "Model", false, "light",
+                Some((-20., -20., 120., 70.)), 400, 200, None,
+            )
+            .unwrap();
+            fs::read(&out).unwrap()
+        };
+        let heavy_png = png("heavy", EntityType::Polyline2D(heavy(10., 0.)));
+        let light_png = png("light", EntityType::LwPolyline(light));
+        let thin_png = png("thin", EntityType::Polyline2D(heavy(0., 0.)));
+        assert!(heavy_png == light_png, "a heavy polyline must render like the LWPOLYLINE");
+        assert!(heavy_png != thin_png, "its widths must show");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_pdf_export_injects_ocg_layer_tree() {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
