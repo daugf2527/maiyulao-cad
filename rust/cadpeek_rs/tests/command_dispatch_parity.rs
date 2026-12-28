@@ -307,6 +307,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         unit: None,
         scale: Some(-2.0),
         csv_dir: None,
+        xlsx: None,
         include_nonplot_layers: false,
         gap_tol: None,
         include_occluded: false,

@@ -492,6 +492,17 @@ fn summarize_module_output(
             let tot = val.get("total").and_then(Value::as_u64).unwrap_or(0);
             TraceOutput::Text(format!("free={free}/{tot}"))
         }
+        "exportXlsx" => {
+            let sheets = val
+                .get("sheet_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let bytes = val
+                .get("bytes_written")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            TraceOutput::Text(format!("sheets={sheets},bytes={bytes}"))
+        }
         _ => TraceOutput::Text("ok".to_owned()),
     }
 }
@@ -626,6 +637,15 @@ pub(super) fn build_module_trace(
                 .and_then(Value::as_str)
                 .unwrap_or("interior");
             ("layoutLabels", format!("layoutLabels({mode},n={n})"))
+        }
+        "exportXlsx" => {
+            let out = arg_basename(args, 0);
+            let sheets = args
+                .get(1)
+                .and_then(|v| v.get("sheets"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            ("exportXlsx", format!("exportXlsx({out},sheets={sheets})"))
         }
         other => (other, format!("{other}()")),
     };

@@ -166,18 +166,33 @@ pub fn with_command_context<T>(
     Ok((outcome, out))
 }
 
+/// The exported CSV/XLSX tables summarize one layout's full statistics.
+pub fn validate_stats_export_mode(
+    export_requested: bool,
+    export_label: &str,
+    layout: &str,
+    full_stats: bool,
+) -> Result<(), CadError> {
+    if export_requested && (layout.eq_ignore_ascii_case("all") || !full_stats) {
+        return Err(CadError::invalid_args(format!(
+            "{export_label} requires full statistics for one layout; choose Model or a named layout without loops or instances"
+        )));
+    }
+    Ok(())
+}
+
 /// The two exported CSV tables summarize one layout's full statistics.
 pub fn validate_stats_csv_mode(
     csv_requested: bool,
     layout: &str,
     full_stats: bool,
 ) -> Result<(), CadError> {
-    if csv_requested && (layout.eq_ignore_ascii_case("all") || !full_stats) {
-        return Err(CadError::invalid_args(
-            "CSV export (--csv-dir / csv_dir) requires full statistics for one layout; choose Model or a named layout without loops or instances",
-        ));
-    }
-    Ok(())
+    validate_stats_export_mode(
+        csv_requested,
+        "CSV export (--csv-dir / csv_dir)",
+        layout,
+        full_stats,
+    )
 }
 
 /// Canonicalize `measure --only` / `cad_measure(only=...)` mode values.
@@ -2409,6 +2424,7 @@ pub struct MeasureFlagSpec<'a> {
     pub line_faces: bool,
     pub mixed_faces: bool,
     pub has_csv_dir: bool,
+    pub has_xlsx: bool,
     pub has_gap_tol: bool,
     pub has_block: bool,
     pub has_source: bool,
@@ -2422,6 +2438,8 @@ impl<'a> MeasureFlagSpec<'a> {
     /// Validate measure options and return canonical `only` mode (`Some("blocks"|"lengths")`) if set.
     pub fn validate(&self) -> Result<Option<&'static str>, CadError> {
         let only_canon = self.only.and_then(canonical_measure_only);
+        let has_stats_export = self.has_csv_dir || self.has_xlsx;
+        let full_stats = !self.loops && !self.instances && !self.rooms && !self.symbols;
         if self.only.is_some()
             && (only_canon.is_none()
                 || self.loops
@@ -2430,7 +2448,7 @@ impl<'a> MeasureFlagSpec<'a> {
                 || self.instances
                 || self.line_faces
                 || self.mixed_faces
-                || self.has_csv_dir
+                || has_stats_export
                 || self.has_gap_tol
                 || self.has_block
                 || self.has_source
@@ -2446,7 +2464,7 @@ impl<'a> MeasureFlagSpec<'a> {
                 || self.instances
                 || self.line_faces
                 || self.mixed_faces
-                || self.has_csv_dir
+                || has_stats_export
                 || self.has_block
                 || self.has_source
                 || self.layout.eq_ignore_ascii_case("all"))
@@ -2461,7 +2479,7 @@ impl<'a> MeasureFlagSpec<'a> {
                 || self.instances
                 || self.line_faces
                 || self.mixed_faces
-                || self.has_csv_dir
+                || has_stats_export
                 || self.has_block
                 || self.has_source
                 || self.layout.eq_ignore_ascii_case("all"))
@@ -2470,11 +2488,8 @@ impl<'a> MeasureFlagSpec<'a> {
                 "symbols requires a single layout without other measurement modes",
             ));
         }
-        validate_stats_csv_mode(
-            self.has_csv_dir,
-            self.layout,
-            !self.loops && !self.instances && !self.rooms && !self.symbols,
-        )?;
+        validate_stats_csv_mode(self.has_csv_dir, self.layout, full_stats)?;
+        validate_stats_export_mode(self.has_xlsx, "XLSX export (--xlsx)", self.layout, full_stats)?;
         if (self.line_faces || self.mixed_faces)
             && (self.instances || self.layout.eq_ignore_ascii_case("all"))
         {
@@ -2615,6 +2630,7 @@ pub struct StatsRequest<'a> {
     pub unit: Option<&'a str>,
     pub scale: Option<f64>,
     pub csv_dir: Option<&'a str>,
+    pub xlsx: Option<&'a str>,
     pub include_nonplot_layers: bool,
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
@@ -2628,6 +2644,7 @@ impl<'a> StatsRequest<'a> {
             ));
         }
         validate_stats_csv_mode(self.csv_dir.is_some(), self.layout, true)?;
+        validate_stats_export_mode(self.xlsx.is_some(), "XLSX export (--xlsx)", self.layout, true)?;
         if let Some(u) = self.unit {
             error_classify::validate_unit_typed(u)?;
         }
@@ -2656,6 +2673,9 @@ pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
     )?;
     if let Some(dir) = req.csv_dir {
         crate::batch_frames::write_stats_csv(Path::new(dir), &res)?;
+    }
+    if let Some(xlsx_path) = req.xlsx {
+        crate::xlsx_export::write_measure_stats_xlsx(Path::new(xlsx_path), &res, req.file)?;
     }
     Ok(res)
 }
@@ -3488,6 +3508,7 @@ mod tests {
             unit: None,
             scale: None,
             csv_dir: Some("./csv"),
+            xlsx: None,
             include_nonplot_layers: false,
             gap_tol: None,
             include_occluded: false,

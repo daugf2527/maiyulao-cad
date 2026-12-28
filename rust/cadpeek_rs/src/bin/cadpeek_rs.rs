@@ -461,7 +461,7 @@ struct MeasureArgs {
     /// Path to .dwg or .dxf file
     file: String,
     /// Measure by lineage ID, instance:ID or source_ref (viewport paths use paper units)
-    #[arg(long, conflicts_with_all = ["instances","loops","rooms","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir"])]
+    #[arg(long, conflicts_with_all = ["instances","loops","rooms","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir","xlsx"])]
     source: Option<String>,
     /// Layout name (default: auto)
     #[arg(long, default_value = "auto")]
@@ -485,10 +485,10 @@ struct MeasureArgs {
     #[arg(long)]
     loops: bool,
     /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
-    #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
+    #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     rooms: bool,
     /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
-    #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
+    #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     symbols: bool,
     /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
     #[arg(long, requires = "json", conflicts_with = "instances")]
@@ -498,7 +498,7 @@ struct MeasureArgs {
     mixed_faces: bool,
     /// Skip area solving. Return grouped blocks or Model lengths for one layout.
     #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
-        "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
+        "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "xlsx", "gap_tol", "block",
     ])]
     only: Option<String>,
     /// Minimum polygon area in CAD squared units (when --loops is set)
@@ -528,6 +528,9 @@ struct MeasureArgs {
     /// Export blocks.csv and layers.csv from full statistics for one layout
     #[arg(long)]
     csv_dir: Option<String>,
+    /// Export Summary, Layers, and Blocks Excel workbook (.xlsx) with live formulas from full statistics for one layout
+    #[arg(long)]
+    xlsx: Option<String>,
     /// Zero-based offset for instances or LINE face details (does not page ordinary loops)
     #[arg(long, default_value_t = 0)]
     offset: usize,
@@ -2241,6 +2244,9 @@ fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError>
                 l.layer, l.entity_count, l.total_length, area_s
             );
         }
+        if let Some(xlsx_path) = req.xlsx {
+            println!("Exported XLSX: {xlsx_path}");
+        }
     }
     Ok(())
 }
@@ -3405,6 +3411,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 include_occluded,
                 gap_tol,
                 csv_dir,
+                xlsx,
                 offset,
                 limit,
                 context,
@@ -3421,6 +3428,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 line_faces,
                 mixed_faces,
                 has_csv_dir: csv_dir.is_some(),
+                has_xlsx: xlsx.is_some(),
                 has_gap_tol: gap_tol.is_some(),
                 has_block: block.is_some(),
                 has_source: source.is_some(),
@@ -3453,7 +3461,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let layers = parse_csv_list(&layer);
             let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
             let request = command_dispatch::measure::MeasureRequest {
-                flags, only: only_canon, finalize, offset, block: block.as_deref(), csv_dir: csv_dir.as_deref(),
+                flags, only: only_canon, finalize, offset, block: block.as_deref(), csv_dir: csv_dir.as_deref(), xlsx: xlsx.as_deref(),
                 options: command_dispatch::LayoutMeasureRequest {
                     file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
                     min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
@@ -3500,7 +3508,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 layout: &active, reason: reason.as_deref(), bbox: bb,
             };
             if json || only_canon.is_some() {
-                let cache = if json && !save_context && csv_dir.is_none() && !line_faces
+                let cache = if json && !save_context && csv_dir.is_none() && xlsx.is_none() && !line_faces
                     && !mixed_faces && !instances && !rooms && only.is_none() && measure_cache::enabled()
                 {
                     // Load the scene under the key the loops/stats pipeline uses, so the cache
@@ -4077,6 +4085,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         unit: None,
                         scale: None,
                         csv_dir: csv_dir.as_deref(),
+                        xlsx: None,
                         include_nonplot_layers: false,
                         gap_tol: None,
                         include_occluded: false,

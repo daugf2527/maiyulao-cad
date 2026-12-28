@@ -272,6 +272,7 @@ fn measure_in_request(
             line_faces: false,
             mixed_faces: false,
             has_csv_dir: false,
+            has_xlsx: false,
             has_gap_tol: false,
             has_block: block_opt.is_some(),
             has_source: false,
@@ -309,6 +310,7 @@ fn measure_in_request(
         offset: 0,
         block: block_opt,
         csv_dir: None,
+        xlsx: None,
         only: None,
     };
     if layout.eq_ignore_ascii_case("all") {

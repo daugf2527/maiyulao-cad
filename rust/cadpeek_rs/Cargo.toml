@@ -143,6 +143,7 @@ nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 cavalier_contours = "0.9.0"
 xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
+rust_xlsxwriter = { version = "0.107.0", default-features = false }
 
 [dev-dependencies]
 cad-scene-ir = { path = "../crates/cad-scene-ir", features = ["test-probes"] }

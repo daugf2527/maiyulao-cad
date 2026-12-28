@@ -549,6 +549,73 @@ declare namespace cad {
   function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
+  interface XlsxCellSpec {
+    v?: string | number | boolean | null;
+    f?: string;
+    formula?: string;
+    text?: string;
+    num_format?: string;
+    highlight?: boolean;
+    bold?: boolean;
+    bg_color?: string;
+    align?: "left" | "center" | "right";
+    comment?: string;
+  }
+  type XlsxCellValue = string | number | boolean | null | XlsxCellSpec;
+  interface XlsxColumnSpec {
+    label: string;
+    key?: string;
+    width?: number;
+    num_format?: string;
+    align?: "left" | "center" | "right";
+    /** Symbolic formula template expanded per row (`"{Length} * {Height}"` -> `"=B3*C3"`). */
+    row_formula?: string;
+    /** Auto footer aggregation (`"sum" | "avg" | "count" | "min" | "max"`) or static total label string. */
+    total?: string;
+  }
+  interface XlsxImageSpec {
+    path: string;
+    row?: number;
+    col?: number;
+    scale_width?: number;
+    scale_height?: number;
+    alt_text?: string;
+  }
+  interface XlsxSheetSpec {
+    name: string;
+    title?: string;
+    subtitle?: string;
+    note?: string;
+    freeze_header?: boolean;
+    auto_filter?: boolean;
+    auto_totals?: boolean;
+    headers: Array<string | XlsxColumnSpec>;
+    rows: Array<XlsxCellValue[] | Record<string, XlsxCellValue>>;
+    summary_rows?: Array<XlsxCellValue[] | Record<string, XlsxCellValue>>;
+    col_widths?: number[];
+    highlight_values?: string[];
+    images?: XlsxImageSpec[];
+  }
+  interface XlsxExportSpec {
+    sheets: XlsxSheetSpec[];
+    highlight_values?: string[];
+  }
+  interface XlsxSheetSummary {
+    name: string;
+    rows_written: number;
+    formula_cells: number;
+    highlighted_rows: number;
+    images_embedded: number;
+  }
+  interface XlsxExportResult {
+    ok: true;
+    out_path: string;
+    bytes_written: number;
+    sheet_count: number;
+    sheets: XlsxSheetSummary[];
+  }
+  /** Write a multi-sheet Excel `.xlsx` workbook with live formulas, symbolic column templates, auto totals, status highlights, and optional images. */
+  function exportXlsx(outPath: string, spec: XlsxExportSpec): XlsxExportResult;
   /** Return this full built-in TypeScript API declaration string at runtime. */
   function dts(): string;
   /** Alias for `cad.dts()`. */

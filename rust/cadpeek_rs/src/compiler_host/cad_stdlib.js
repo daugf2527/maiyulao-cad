@@ -432,6 +432,16 @@ function layoutLabels(labels, obstacles, opts) {
   return __native.layoutLabels(labels, obstacles || [], opts || {});
 }
 
+function exportXlsx(outPath, spec) {
+  if (typeof outPath !== "string" || !outPath.trim()) {
+    throw new CoachError("COACH_INVALID_OPTIONS", "exportXlsx(outPath, spec) requires a non-empty .xlsx path");
+  }
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+    throw new CoachError("COACH_INVALID_OPTIONS", "exportXlsx(outPath, spec) requires a workbook spec object");
+  }
+  return __native.exportXlsx(outPath, spec);
+}
+
 const __DRAWING_CHUNK_SIZE = 2048;
 
 function __appendTextStyle(list, name, opts) {
@@ -3071,6 +3081,7 @@ return {
   booleanPolygons: booleanPolygons,
   path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
+  exportXlsx: exportXlsx,
   dts: function () { return __native.dts(); },
   help: function () { return __native.dts(); },
 };

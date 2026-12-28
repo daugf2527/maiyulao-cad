@@ -78,6 +78,7 @@ pub mod native_enablers_bridge;
 pub use cad_kernel::transform;
 #[cfg(feature = "web")]
 pub mod web_host;
+pub mod xlsx_export;
 
 /// Unified L2 Scene IR facade re-exporting `cad_scene_ir::scene_ir` plus lazy domain-hook
 /// registration and test-only cross-layer/render probes kept in `maiyulao-cad`.
