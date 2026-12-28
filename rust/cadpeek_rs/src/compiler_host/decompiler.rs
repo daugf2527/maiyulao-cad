@@ -41,9 +41,22 @@ struct EmitTarget<'a> {
 }
 
 struct EntityMeta<'a> {
+    target: &'a str,
     handle: &'a str,
     raw_layer: &'a str,
     appearance: Appearance,
+    is_top_level: bool,
+}
+
+struct BlockEmitOut<'a> {
+    include_hidden: bool,
+    code: Option<&'a mut String>,
+}
+
+struct PolylineJsStyle<'a> {
+    target: &'a str,
+    layer: &'a str,
+    color_opt: &'a str,
 }
 
 /// Explicit entity-level ACI override (`1..=255`). `ByLayer`, `ByBlock`, `None`, and RGB return `None`.
@@ -149,6 +162,8 @@ fn record_transparency(rec: &mut Value, t: Transparency) {
 struct EmitCtx {
     layer_map: HashMap<String, String>,
     block_map: HashMap<String, String>,
+    block_attdefs: HashMap<String, HashSet<String>>,
+    bad_attdef_blocks: HashSet<String>,
     emitted_blocks: HashSet<String>,
     skipped_by_type: BTreeMap<String, usize>,
     skipped_count: usize,
@@ -162,13 +177,14 @@ struct EmitCtx {
 }
 
 impl EmitCtx {
-    /// `style` option for TEXT/MTEXT. Standard needs none. A style that cannot
+    /// `style` option for TEXT/MTEXT/ATTDEF. Standard needs none. A style that cannot
     /// be rebuilt losslessly by `cad.Drawing.textStyle` is left out and counted
     /// in `loss_report`.
     fn entity_text_style_opt(&mut self, doc: &CadDocument, e: &EntityType) -> String {
         let raw = match e {
             EntityType::Text(t) => t.style.trim(),
             EntityType::MText(m) => m.style.trim(),
+            EntityType::AttributeDefinition(ad) => ad.text_style.trim(),
             _ => return String::new(),
         };
         if raw.is_empty() || raw.eq_ignore_ascii_case("standard") {
@@ -411,6 +427,43 @@ pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
     }
 }
 
+fn emit_planar_polyline_js(
+    pts: &[[f64; 2]],
+    bulges: &[f64],
+    is_closed: bool,
+    style: &PolylineJsStyle<'_>,
+    code: &mut String,
+) -> Option<()> {
+    let (npts, nbulges, closed) = normalize_polyline(pts, bulges, is_closed)?;
+    let has_bulge = nbulges.iter().any(|b| b.abs() > 1e-12);
+    let pts_js: Vec<String> = npts
+        .iter()
+        .map(|p| format!("[{}, {}]", fmt_num(p[0]), fmt_num(p[1])))
+        .collect();
+    if has_bulge {
+        let bulges_js: Vec<String> = nbulges.iter().map(|b| fmt_num(*b)).collect();
+        let _ = writeln!(
+            code,
+            "{}.polyline([{}], {{ layer: {}, closed: {closed}, bulges: [{}]{} }});",
+            style.target,
+            pts_js.join(", "),
+            js_str(style.layer),
+            bulges_js.join(", "),
+            style.color_opt
+        );
+    } else {
+        let _ = writeln!(
+            code,
+            "{}.polyline([{}], {{ layer: {}, closed: {closed}{} }});",
+            style.target,
+            pts_js.join(", "),
+            js_str(style.layer),
+            style.color_opt
+        );
+    }
+    Some(())
+}
+
 pub(super) fn emit_curve_js(
     e: &EntityType,
     target: &str,
@@ -513,39 +566,68 @@ pub(super) fn emit_curve_js(
                 .map(|v| [sign * v.location.x, v.location.y])
                 .collect();
             let bulges: Vec<f64> = lp.vertices.iter().map(|v| sign * v.bulge).collect();
-            let Some((npts, nbulges, closed)) = normalize_polyline(&pts, &bulges, lp.is_closed)
-            else {
-                return Err("LwPolyline(degenerate)");
-            };
-            let has_bulge = nbulges.iter().any(|b| b.abs() > 1e-12);
-            let pts_js: Vec<String> = npts
-                .iter()
-                .map(|p| format!("[{}, {}]", fmt_num(p[0]), fmt_num(p[1])))
-                .collect();
-            if has_bulge {
-                let bulges_js: Vec<String> = nbulges.iter().map(|b| fmt_num(*b)).collect();
-                let _ = writeln!(
-                    code,
-                    "{target}.polyline([{}], {{ layer: {}, closed: {closed}, bulges: [{}]{color_opt} }});",
-                    pts_js.join(", "),
-                    js_str(layer),
-                    bulges_js.join(", ")
-                );
-            } else {
-                let _ = writeln!(
-                    code,
-                    "{target}.polyline([{}], {{ layer: {}, closed: {closed}{color_opt} }});",
-                    pts_js.join(", "),
-                    js_str(layer)
-                );
-            }
+            let style = PolylineJsStyle { target, layer, color_opt: &color_opt };
+            emit_planar_polyline_js(&pts, &bulges, lp.is_closed, &style, code)
+                .ok_or("LwPolyline(degenerate)")?;
+            Ok(true)
+        }
+        EntityType::Polyline2D(p2) => {
+            let mirrored = ocs_mirrored(p2.normal).ok_or("Polyline2D(tilted_ocs)")?;
+            let sign = if mirrored { -1.0 } else { 1.0 };
+            let (pts, bulges) = polyline2d_pts_bulges(p2, sign);
+            let style = PolylineJsStyle { target, layer, color_opt: &color_opt };
+            emit_planar_polyline_js(&pts, &bulges, p2.flags.is_closed(), &style, code)
+                .ok_or("Polyline2D(degenerate)")?;
             Ok(true)
         }
         _ => Ok(false),
     }
 }
 
-/// Entity record for LINE, CIRCLE, ARC and LWPOLYLINE in plan view. A curve
+fn polyline2d_pts_bulges(
+    p2: &acadrust::entities::Polyline2D,
+    sign: f64,
+) -> (Vec<[f64; 2]>, Vec<f64>) {
+    let ctrl_bit = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
+    let mut pts = Vec::with_capacity(p2.vertices.len());
+    let mut bulges = Vec::with_capacity(p2.vertices.len());
+    for v in &p2.vertices {
+        if v.flags.bits() & ctrl_bit != 0 {
+            continue;
+        }
+        pts.push([sign * v.location.x, v.location.y]);
+        bulges.push(sign * v.bulge);
+    }
+    if pts.is_empty() {
+        for v in &p2.vertices {
+            pts.push([sign * v.location.x, v.location.y]);
+            bulges.push(sign * v.bulge);
+        }
+    }
+    (pts, bulges)
+}
+
+fn bulge_polyline_json(
+    handle: &str,
+    layer: &str,
+    pts: Vec<[f64; 2]>,
+    bulges: Vec<f64>,
+    closed: bool,
+) -> Value {
+    let mut ent = json!({
+        "handle": handle,
+        "type": "polyline",
+        "layer": layer,
+        "points": pts,
+        "closed": closed,
+    });
+    if bulges.iter().any(|b| b.abs() > 1e-12) {
+        ent["bulges"] = json!(bulges);
+    }
+    ent
+}
+
+/// Entity record for LINE, CIRCLE, ARC, LWPOLYLINE and POLYLINE2D in plan view. A curve
 /// whose plane faces -Z is mirrored into world X like `emit_curve_js`; one on
 /// a tilted plane keeps its OCS values and carries its `normal`.
 pub(super) fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option<Value> {
@@ -598,23 +680,14 @@ pub(super) fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option
         }
         EntityType::LwPolyline(lp) => {
             let (sx, normal) = plane(lp.normal);
-            let pts: Vec<[f64; 2]> = lp
-                .vertices
-                .iter()
-                .map(|v| [sx * v.location.x, v.location.y])
-                .collect();
+            let pts: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [sx * v.location.x, v.location.y]).collect();
             let bulges: Vec<f64> = lp.vertices.iter().map(|v| sx * v.bulge).collect();
-            let mut ent = json!({
-                "handle": handle,
-                "type": "polyline",
-                "layer": layer,
-                "points": pts,
-                "closed": lp.is_closed,
-            });
-            if bulges.iter().any(|b| b.abs() > 1e-12) {
-                ent["bulges"] = json!(bulges);
-            }
-            (ent, normal)
+            (bulge_polyline_json(handle, layer, pts, bulges, lp.is_closed), normal)
+        }
+        EntityType::Polyline2D(p2) => {
+            let (sx, normal) = plane(p2.normal);
+            let (pts, bulges) = polyline2d_pts_bulges(p2, sx);
+            (bulge_polyline_json(handle, layer, pts, bulges, p2.flags.is_closed()), normal)
         }
         _ => return None,
     };
@@ -1066,16 +1139,82 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
     EmittedLayers { json: layers_json, map: layer_map, lost_linetypes, lost_transparency, linetype_defs }
 }
 
+fn block_member_visible(ent: &EntityType, scene: &NormalizedScene, include_hidden: bool) -> bool {
+    let ec = ent.common();
+    if ec.invisible {
+        return false;
+    }
+    include_hidden
+        || ec.layer.is_empty()
+        || ec.layer.eq_ignore_ascii_case("0")
+        || !scene.is_layer_hidden(&ec.layer)
+}
+
+fn collect_referenced_blocks_ordered(
+    doc: &CadDocument,
+    entities: &[&EntityType],
+    scene: &NormalizedScene,
+    include_hidden: bool,
+) -> Vec<String> {
+    fn visit(
+        doc: &CadDocument,
+        key: &str,
+        scene: &NormalizedScene,
+        include_hidden: bool,
+        state: &mut (HashSet<String>, HashSet<String>, Vec<String>),
+    ) {
+        if state.0.contains(key) || !state.1.insert(key.to_owned()) {
+            return;
+        }
+        if let Some(br) = doc.block_records.iter().find(|b| b.name.eq_ignore_ascii_case(key)) {
+            for &h in &br.entity_handles {
+                let Some(ent) = doc.get_entity(h) else { continue };
+                if !block_member_visible(ent, scene, include_hidden) {
+                    continue;
+                }
+                if let Some(ins) = cad_kernel::as_insert(ent) {
+                    let child = ins.block_name.to_ascii_lowercase();
+                    visit(doc, &child, scene, include_hidden, state);
+                }
+            }
+        }
+        state.1.remove(key);
+        if state.0.insert(key.to_owned()) {
+            state.2.push(key.to_owned());
+        }
+    }
+
+    let mut state = (HashSet::new(), HashSet::new(), Vec::new());
+    for e in entities {
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            let key = ins.block_name.to_ascii_lowercase();
+            visit(doc, &key, scene, include_hidden, &mut state);
+        }
+    }
+    state.2
+}
+
 /// Linetype names set by the objects that will be emitted: the visible
-/// entities and the members of the blocks they insert.
-fn entity_linetype_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]) -> Vec<&'a str> {
+/// entities and the visible members of the blocks they transitively insert.
+fn entity_linetype_names<'a>(
+    doc: &'a CadDocument,
+    entities: &[&'a EntityType],
+    scene: &NormalizedScene,
+    include_hidden: bool,
+) -> Vec<&'a str> {
     let mut names: Vec<&str> = entities.iter().map(|e| e.common().linetype.as_str()).collect();
-    let referenced: HashSet<String> = entities
-        .iter()
-        .filter_map(|e| cad_kernel::as_insert(e).map(|ins| ins.block_name.to_ascii_lowercase()))
-        .collect();
+    let referenced: HashSet<String> =
+        collect_referenced_blocks_ordered(doc, entities, scene, include_hidden)
+            .into_iter()
+            .collect();
     for br in doc.block_records.iter().filter(|br| referenced.contains(&br.name.to_ascii_lowercase())) {
-        names.extend(br.entity_handles.iter().filter_map(|&h| doc.get_entity(h)).map(|e| e.common().linetype.as_str()));
+        names.extend(
+            br.entity_handles
+                .iter()
+                .filter_map(|&h| doc.get_entity(h))
+                .filter(|e| block_member_visible(e, scene, include_hidden))
+                .map(|e| e.common().linetype.as_str()),
+        );
     }
     names.sort_unstable();
     names.dedup();
@@ -1125,20 +1264,26 @@ fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     ))
 }
 
-fn entity_text_style_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]) -> Vec<&'a str> {
+fn entity_text_style_names<'a>(
+    doc: &'a CadDocument,
+    entities: &[&'a EntityType],
+    scene: &NormalizedScene,
+    include_hidden: bool,
+) -> Vec<&'a str> {
     let style_of = |e: &'a EntityType| -> Option<&'a str> {
         match e {
             EntityType::Text(t) => Some(t.style.trim()),
             EntityType::MText(m) => Some(m.style.trim()),
+            EntityType::AttributeDefinition(ad) => Some(ad.text_style.trim()),
             _ => None,
         }
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("standard"))
     };
     let mut names: Vec<&str> = entities.iter().filter_map(|e| style_of(e)).collect();
-    let referenced: HashSet<String> = entities
-        .iter()
-        .filter_map(|e| cad_kernel::as_insert(e).map(|ins| ins.block_name.to_ascii_lowercase()))
-        .collect();
+    let referenced: HashSet<String> =
+        collect_referenced_blocks_ordered(doc, entities, scene, include_hidden)
+            .into_iter()
+            .collect();
     for br in doc
         .block_records
         .iter()
@@ -1148,6 +1293,7 @@ fn entity_text_style_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]
             br.entity_handles
                 .iter()
                 .filter_map(|&h| doc.get_entity(h))
+                .filter(|e| block_member_visible(e, scene, include_hidden))
                 .filter_map(style_of),
         );
     }
@@ -1158,13 +1304,13 @@ fn entity_text_style_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]
 
 fn emit_text_styles(
     doc: &CadDocument,
-    entities: &[&EntityType],
+    names: &[&str],
     code: &mut String,
     include_code: bool,
 ) -> Vec<(String, String)> {
     let mut defs: Vec<(String, String)> = Vec::new();
     let mut emitted = 0usize;
-    for name in entity_text_style_names(doc, entities) {
+    for &name in names {
         let key = name.to_ascii_uppercase();
         if defs.iter().any(|(k, _)| *k == key) {
             continue;
@@ -1185,21 +1331,180 @@ fn emit_text_styles(
     defs
 }
 
+fn emit_attdef_in_block(
+    doc: &CadDocument,
+    ad: &acadrust::entities::AttributeDefinition,
+    block_key: &str,
+    ctx: &mut EmitCtx,
+    body: &mut String,
+) -> bool {
+    if ad.is_constant() {
+        return false;
+    }
+    let reject_block = ad.is_multiline
+        || ad.normal != acadrust::types::Vector3::UNIT_Z
+        || ad.insertion_point.z != 0.0
+        || !crate::drawing::valid_name(&ad.tag)
+        || ad.tag.contains(char::is_whitespace)
+        || !ad.height.is_finite()
+        || ad.height <= 0.0
+        || !ad.insertion_point.x.is_finite()
+        || !ad.insertion_point.y.is_finite();
+    if reject_block {
+        ctx.bad_attdef_blocks.insert(block_key.to_owned());
+        return false;
+    }
+    let tag_upper = ad.tag.to_ascii_uppercase();
+    if ctx
+        .block_attdefs
+        .get(block_key)
+        .is_some_and(|set| set.contains(&tag_upper))
+    {
+        ctx.bad_attdef_blocks.insert(block_key.to_owned());
+        return false;
+    }
+    let default_clean = if ad.default_value.is_empty() {
+        String::new()
+    } else if let Some(clean) = sanitize_single_line_text(&ad.default_value) {
+        clean
+    } else {
+        ctx.bad_attdef_blocks.insert(block_key.to_owned());
+        return false;
+    };
+    let prompt_clean = sanitize_single_line_text(&ad.prompt).unwrap_or_else(|| ad.tag.clone());
+    let (Some(x), Some(y), Some(h)) = (
+        quantize_for_fmt(ad.insertion_point.x),
+        quantize_for_fmt(ad.insertion_point.y),
+        quantize_for_fmt(ad.height),
+    ) else {
+        ctx.bad_attdef_blocks.insert(block_key.to_owned());
+        return false;
+    };
+    let rot = if ad.rotation.is_finite() { ad.rotation.to_degrees() } else { 0.0 };
+    let layer = ctx.safe_layer(&ad.common.layer);
+    let style_opt = ctx.entity_text_style_opt(doc, &EntityType::AttributeDefinition(ad.clone()));
+    let lt = ctx.entity_linetype_opt(doc, &ad.common);
+    let app = Appearance::new(&ad.common, None).js() + fmt_lineweight_opt(ad.common.line_weight).as_str() + &lt;
+    let inv_opt = if ad.flags.invisible { ", invisible: true" } else { "" };
+    let def_opt = if default_clean.is_empty() {
+        String::new()
+    } else {
+        format!(", default: {}", js_str(&default_clean))
+    };
+    let _ = writeln!(
+        body,
+        "b.attdef({}, {}, {}, {{ layer: {}, height: {}, prompt: {}, rotation_deg: {}{def_opt}{inv_opt}{style_opt}{app} }});",
+        js_str(&ad.tag),
+        fmt_num(x),
+        fmt_num(y),
+        js_str(&layer),
+        fmt_num(h),
+        js_str(&prompt_clean),
+        fmt_num(rot),
+    );
+    ctx.block_attdefs
+        .entry(block_key.to_owned())
+        .or_default()
+        .insert(tag_upper);
+    true
+}
+
+fn emit_block_member(
+    doc: &CadDocument,
+    ent: &EntityType,
+    block_key: &str,
+    ctx: &mut EmitCtx,
+    body: &mut String,
+) -> bool {
+    let ec = ent.common();
+    let layer = ctx.safe_layer(&ec.layer);
+    let lt = ctx.entity_linetype_opt(doc, ec);
+    let mut refused: Option<&'static str> = None;
+    let mut emitted = match emit_curve_js(ent, "b", &layer, &lt, body) {
+        Ok(done) => done,
+        Err(reason) => {
+            refused = Some(reason);
+            false
+        }
+    } || {
+        let extra = format!("{}{}", ctx.entity_text_style_opt(doc, ent), lt);
+        match emit_text_js(ent, "b", &layer, &extra, body) {
+            Ok(done) => done,
+            Err(reason) => {
+                refused = Some(reason);
+                false
+            }
+        }
+    };
+    if !emitted && refused.is_none() {
+        let style = super::decompiler_ext::ExtStyle {
+            target: "b",
+            color: explicit_entity_aci(ec),
+            stroke: &ctx.extended_stroke_opt(doc, ent),
+        };
+        let handle = format!("{:X}", ec.handle.value());
+        emitted = match super::decompiler_ext::try_emit_extended(
+            ent,
+            &handle,
+            &ec.layer,
+            &layer,
+            &style,
+            &mut None,
+            body,
+        ) {
+            Ok(done) => done,
+            Err(reason) => {
+                refused = Some(reason);
+                false
+            }
+        };
+    }
+    if !emitted && refused.is_none() {
+        if let EntityType::AttributeDefinition(ad) = ent {
+            emitted = emit_attdef_in_block(doc, ad, block_key, ctx, body);
+        } else if cad_kernel::as_insert(ent).is_some() {
+            let mut none_json = None;
+            let mut target = EmitTarget {
+                entities_json: &mut none_json,
+                code: body,
+            };
+            return emit_insert_or_skip(
+                ent,
+                &EntityMeta {
+                    target: "b",
+                    handle: "",
+                    raw_layer: &ec.layer,
+                    appearance: Appearance::new(ec, explicit_entity_aci(ec)),
+                    is_top_level: false,
+                },
+                ctx,
+                &mut target,
+            );
+        }
+    }
+    if emitted {
+        if loses_transparency(ec.transparency) {
+            ctx.skip("ENTITY_TRANSPARENCY");
+        }
+        true
+    } else if let Some(reason) = refused {
+        ctx.skip(reason);
+        false
+    } else {
+        ctx.skip(&entity_type_label(ent));
+        false
+    }
+}
+
 fn emit_referenced_blocks(
     doc: &CadDocument,
     entities: &[&EntityType],
+    scene: &NormalizedScene,
     ctx: &mut EmitCtx,
-    code: Option<&mut String>,
+    mut out: BlockEmitOut<'_>,
 ) -> Vec<Value> {
-    let mut code = code;
-    let mut referenced: HashSet<String> = HashSet::new();
-    for e in entities {
-        if let Some(ins) = cad_kernel::as_insert(e) {
-            referenced.insert(ins.block_name.to_ascii_lowercase());
-        }
-    }
+    let ordered_refs = collect_referenced_blocks_ordered(doc, entities, scene, out.include_hidden);
     let mut blocks_json = Vec::new();
-    let mut used_lower: HashSet<String> = HashSet::new();
     for br in doc.block_records.iter() {
         if br.is_model_space() || br.is_paper_space() || br.entity_handles.is_empty() {
             continue;
@@ -1210,40 +1515,27 @@ fn emit_referenced_blocks(
                 "entity_count": br.entity_handles.len(),
             }));
         }
-        let key = br.name.to_ascii_lowercase();
-        if !referenced.contains(&key) || ctx.emitted_blocks.len() >= MAX_EMITTED_BLOCKS {
+    }
+    let mut used_lower: HashSet<String> = HashSet::new();
+    for key in ordered_refs {
+        if ctx.emitted_blocks.len() >= MAX_EMITTED_BLOCKS {
+            break;
+        }
+        let Some(br) = doc.block_records.iter().find(|b| b.name.eq_ignore_ascii_case(&key)) else {
+            continue;
+        };
+        if br.is_model_space() || br.is_paper_space() || br.entity_handles.is_empty() {
             continue;
         }
         let mut body = String::new();
         let mut count = 0usize;
         for &h in &br.entity_handles {
             let Some(ent) = doc.get_entity(h) else { continue };
-            let layer = ctx.safe_layer(&ent.common().layer);
-            let lt = ctx.entity_linetype_opt(doc, ent.common());
-            // Keep a specific reason (e.g. "Circle(tilted_ocs)") when a member
-            // is refused, so loss_report says why it was dropped.
-            let mut refused: Option<&'static str> = None;
-            let emitted = match emit_curve_js(ent, "b", &layer, &lt, &mut body) {
-                Ok(done) => done,
-                Err(reason) => {
-                    refused = Some(reason);
-                    false
-                }
-            } || {
-                let extra = format!("{}{}", ctx.entity_text_style_opt(doc, ent), lt);
-                emit_text_js(ent, "b", &layer, &extra, &mut body).unwrap_or(false)
-            };
-            if emitted {
-                if loses_transparency(ent.common().transparency) {
-                    ctx.skip("ENTITY_TRANSPARENCY");
-                }
+            if !block_member_visible(ent, scene, out.include_hidden) {
+                continue;
+            }
+            if emit_block_member(doc, ent, &key, ctx, &mut body) {
                 count += 1;
-            } else if let Some(reason) = refused {
-                ctx.skip(reason);
-            } else {
-                // Referenced blocks are decompiled separately from top-level entities.
-                // Keep unsupported members visible in loss_report instead of silently dropping them.
-                ctx.skip(&entity_type_label(ent));
             }
         }
         if count == 0 {
@@ -1252,11 +1544,11 @@ fn emit_referenced_blocks(
         let safe = sanitize_cad_name(&br.name, &mut used_lower, "BLK");
         ctx.block_map.insert(key, safe.clone());
         ctx.emitted_blocks.insert(safe.clone());
-        if let Some(out) = code.as_deref_mut() {
+        if let Some(code_out) = out.code.as_deref_mut() {
             let bp = cad_kernel::block_base_point(doc, &br.name);
             let (bx, by) = (fmt_num(bp.x), fmt_num(bp.y));
             let base_opt = if bx == "0" && by == "0" { String::new() } else { format!(", {{ base_point: [{bx}, {by}] }}") };
-            let _ = writeln!(out, "d.block({}, (b) => {{\n{body}}}{base_opt});", js_str(&safe));
+            let _ = writeln!(code_out, "d.block({}, (b) => {{\n{body}}}{base_opt});", js_str(&safe));
         }
     }
     blocks_json
@@ -1365,22 +1657,28 @@ fn emit_single_entity(
             &handle,
             raw_layer,
             &safe_layer,
-            &super::decompiler_ext::ExtStyle { color, stroke: &ctx.extended_stroke_opt(doc, other) },
+            &super::decompiler_ext::ExtStyle { target: "d", color, stroke: &ctx.extended_stroke_opt(doc, other) },
             entities_json,
             code,
         ) {
             Ok(true) => ctx.emitted_count += 1,
             Err(reason) => ctx.skip(reason),
-            Ok(false) => emit_insert_or_skip(
-                other,
-                &EntityMeta {
-                    handle: &handle,
-                    raw_layer,
-                    appearance,
-                },
-                ctx,
-                target,
-            ),
+            Ok(false) => {
+                if emit_insert_or_skip(
+                    other,
+                    &EntityMeta {
+                        target: "d",
+                        handle: &handle,
+                        raw_layer,
+                        appearance,
+                        is_top_level: true,
+                    },
+                    ctx,
+                    target,
+                ) {
+                    ctx.emitted_count += 1;
+                }
+            }
         },
     }
 }
@@ -1390,60 +1688,103 @@ fn emit_insert_or_skip(
     meta: &EntityMeta<'_>,
     ctx: &mut EmitCtx,
     target: &mut EmitTarget<'_>,
-) {
-    let EntityMeta { handle, raw_layer, appearance } = meta;
+) -> bool {
+    let EntityMeta { target: receiver, handle, raw_layer, appearance, is_top_level } = meta;
     let color_opt = appearance.js();
     let entities_json = &mut *target.entities_json;
     let code = &mut *target.code;
     let Some(ins) = cad_kernel::as_insert(e) else {
         ctx.skip(&entity_type_label(e));
-        return;
+        return false;
+    };
+    let mirrored = ocs_mirrored(ins.normal);
+    let (at_x, at_y, rot_deg, sx, sy) = if mirrored == Some(true) {
+        (-ins.insert_point.x, ins.insert_point.y, -ins.rotation.to_degrees(), -ins.x_scale(), ins.y_scale())
+    } else {
+        (ins.insert_point.x, ins.insert_point.y, ins.rotation.to_degrees(), ins.x_scale(), ins.y_scale())
     };
     let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+    let mut attr_upper: HashSet<String> = HashSet::new();
+    let mut attrs_valid = mirrored == Some(false);
     for a in &ins.attributes {
-        if !a.tag.is_empty() {
-            attrs.insert(a.tag.clone(), a.value.clone());
+        if a.tag.is_empty() {
+            attrs_valid = false;
+            continue;
+        }
+        if !attr_upper.insert(a.tag.to_ascii_uppercase()) {
+            attrs_valid = false;
+        }
+        if (!a.value.is_empty() && sanitize_single_line_text(&a.value).as_deref() != Some(a.value.as_str()))
+            || a.value.encode_utf16().count() > 255
+        {
+            attrs_valid = false;
+        }
+        attrs.insert(a.tag.clone(), a.value.clone());
+    }
+    if *is_top_level {
+        if let Some(list) = entities_json.as_mut() {
+            let mut rec = json!({
+                "handle": handle, "type": "insert", "layer": raw_layer,
+                "block": ins.block_name,
+                "at": [at_x, at_y],
+                "rotation_deg": rot_deg,
+                "scale_x": sx, "scale_y": sy, "attributes": attrs,
+            });
+            if mirrored.is_none() {
+                rec["normal"] = json!([ins.normal.x, ins.normal.y, ins.normal.z]);
+            }
+            appearance.record(&mut rec);
+            list.push(rec);
         }
     }
-    let (sx, sy) = (ins.x_scale(), ins.y_scale());
-    if let Some(list) = entities_json.as_mut() {
-        let mut rec = json!({
-            "handle": handle, "type": "insert", "layer": raw_layer,
-            "block": ins.block_name,
-            "at": [ins.insert_point.x, ins.insert_point.y],
-            "rotation_deg": ins.rotation.to_degrees(),
-            "scale_x": sx, "scale_y": sy, "attributes": attrs,
-        });
-        appearance.record(&mut rec);
-        list.push(rec);
+    if mirrored.is_none() {
+        ctx.skip("Insert(tilted_ocs)");
+        return false;
     }
-    let Some(safe_blk) = ctx.block_map.get(&ins.block_name.to_ascii_lowercase()) else {
+    let block_key = ins.block_name.to_ascii_lowercase();
+    let Some(safe_blk) = ctx.block_map.get(&block_key).cloned() else {
         ctx.skip("Insert(unresolved_block)");
-        return;
+        return false;
     };
     if !sx.is_finite()
         || !sy.is_finite()
         || sx.abs() < MIN_WRITER_SCALE
         || sy.abs() < MIN_WRITER_SCALE
-        || !ins.insert_point.x.is_finite()
-        || !ins.insert_point.y.is_finite()
+        || !at_x.is_finite()
+        || !at_y.is_finite()
     {
         ctx.skip("Insert(invalid_transform)");
-        return;
+        return false;
     }
+    let attrs_opt = if attrs.is_empty() {
+        String::new()
+    } else {
+        let can_attach = attrs_valid
+            && !ctx.bad_attdef_blocks.contains(&block_key)
+            && ctx
+                .block_attdefs
+                .get(&block_key)
+                .is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)));
+        if can_attach {
+            format!(", attrs: {}", json!(attrs))
+        } else {
+            ctx.skip("Insert(attributes)");
+            String::new()
+        }
+    };
     let safe_layer = ctx.safe_layer(raw_layer);
     let _ = writeln!(
         code,
-        "d.insert({}, {}, {}, {{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{color_opt} }});",
-        js_str(safe_blk),
-        fmt_num(ins.insert_point.x),
-        fmt_num(ins.insert_point.y),
+        "{receiver}.insert({}, {}, {}, {{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }});",
+        js_str(&safe_blk),
+        fmt_num(at_x),
+        fmt_num(at_y),
         js_str(&safe_layer),
-        fmt_num(ins.rotation.to_degrees()),
+        fmt_num(rot_deg),
         fmt_num(sx),
         fmt_num(sy),
     );
-    ctx.emitted_count += 1;
+    true
 }
 
 /// O(n log n) spatial point clustering using `rstar::RTree` and `petgraph::unionfind::UnionFind`.
@@ -1685,14 +2026,17 @@ pub(super) fn decompile_document_with_opts(
             !c.invisible && (opts.include_hidden || !scene.is_layer_hidden(&c.layer))
         })
         .collect();
-    let entity_linetypes = entity_linetype_names(doc, &visible_entities);
+    let entity_linetypes = entity_linetype_names(doc, &visible_entities, scene, opts.include_hidden);
     let layers = emit_layers(doc, scene, &mut code, opts.include_code, &entity_linetypes);
     let (layers_json, layer_map, lost_linetypes) = (layers.json, layers.map, layers.lost_linetypes);
-    let text_style_defs = emit_text_styles(doc, &visible_entities, &mut code, opts.include_code);
+    let text_styles = entity_text_style_names(doc, &visible_entities, scene, opts.include_hidden);
+    let text_style_defs = emit_text_styles(doc, &text_styles, &mut code, opts.include_code);
 
     let mut ctx = EmitCtx {
         layer_map,
         block_map: HashMap::new(),
+        block_attdefs: HashMap::new(),
+        bad_attdef_blocks: HashSet::new(),
         emitted_blocks: HashSet::new(),
         skipped_by_type: BTreeMap::new(),
         skipped_count: 0,
@@ -1709,8 +2053,12 @@ pub(super) fn decompile_document_with_opts(
     let blocks_json = emit_referenced_blocks(
         doc,
         &visible_entities,
+        scene,
         &mut ctx,
-        if opts.include_code { Some(&mut code) } else { None },
+        BlockEmitOut {
+            include_hidden: opts.include_hidden,
+            code: if opts.include_code { Some(&mut code) } else { None },
+        },
     );
 
     let mut entities_json = if opts.include_entities { Some(Vec::new()) } else { None };

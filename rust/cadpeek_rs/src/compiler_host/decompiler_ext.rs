@@ -167,8 +167,9 @@ fn hatch_to_js_and_json(
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
-    appearance: Appearance,
+    style: &ExtStyle<'_>,
 ) -> Option<(Value, String)> {
+    let appearance = Appearance::new(&h.common, style.color);
     let boundary = hatch_boundary(h)?;
 
     let mut opts = json!({
@@ -223,7 +224,7 @@ fn hatch_to_js_and_json(
         rec.extend(boundary.clone());
     }
     appearance.options(&mut opts);
-    let line = format!("d.hatch({boundary}, {opts});");
+    let line = format!("{}.hatch({boundary}, {opts});", style.target);
     Some((rec, line))
 }
 
@@ -243,12 +244,22 @@ fn hatch_gradient(h: &acadrust::entities::Hatch, pattern: &str) -> Option<Value>
     accepts_hatch_gradient(pattern, &gradient).then_some(gradient)
 }
 
-/// What an extended entity carries besides its geometry: its explicit ACI
-/// color, and `stroke`, the `lineweight` / `linetype` options it sets itself
-/// (empty when both are ByLayer), as a JS option suffix.
+/// What an extended entity carries besides its geometry: target receiver (`"d"`
+/// or `"b"`), explicit ACI color, and `stroke`, the `lineweight` / `linetype`
+/// options it sets itself (empty when both are ByLayer), as a JS option suffix.
 pub(super) struct ExtStyle<'a> {
+    pub target: &'a str,
     pub color: Option<u8>,
     pub stroke: &'a str,
+}
+
+fn sanitize_table_cell(raw: &str) -> Result<String, &'static str> {
+    let normalized = raw.replace('\r', "").replace('\n', " ").replace('\t', " ");
+    let cleaned: String = normalized.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.encode_utf16().count() > 255 {
+        return Err("Table(cell_too_long)");
+    }
+    Ok(cleaned)
 }
 
 /// A JSON options object written as a JS literal, followed by `stroke`.
@@ -297,7 +308,8 @@ fn emit_ellipse(
         "end_parameter": end,
     });
     let line = format!(
-        "d.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {}{}{} }});",
+        "{}.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {}{}{} }});",
+        style.target,
         fmt_num(ratio),
         js_str(safe_layer),
         fmt_num(sp),
@@ -343,7 +355,7 @@ fn emit_spline(
             opts["weights"] = json!(sp.weights);
             rec["weights"] = json!(sp.weights);
         }
-        let line = format!("d.splineControl({cps_js}, {});", js_opts(&opts, style.stroke));
+        let line = format!("{}.splineControl({cps_js}, {});", style.target, js_opts(&opts, style.stroke));
         return Some((rec, line));
     }
     if sp.fit_points.len() >= 2 {
@@ -358,7 +370,7 @@ fn emit_spline(
         });
         let mut opts = json!({ "closed": sp.flags.closed, "layer": safe_layer });
         Appearance::new(&sp.common, style.color).options(&mut opts);
-        return Some((rec, format!("d.splineFit({fps_js}, {});", js_opts(&opts, style.stroke))));
+        return Some((rec, format!("{}.splineFit({fps_js}, {});", style.target, js_opts(&opts, style.stroke))));
     }
     None
 }
@@ -376,12 +388,13 @@ pub(super) fn try_emit_extended(
 ) -> Result<bool, &'static str> {
     let appearance = Appearance::new(e.common(), style.color);
     let color_opt = appearance.js();
+    let receiver = style.target;
     let emitted: Option<(Value, String)> = match e {
         EntityType::Point(p) => {
             let pt = fmt_pt(p.location.x, p.location.y).ok_or("Point(invalid)")?;
             Some((
                 json!({ "handle": handle, "type": "point", "layer": raw_layer, "at": [p.location.x, p.location.y] }),
-                format!("d.point({pt}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
+                format!("{receiver}.point({pt}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
             ))
         }
         EntityType::Wipeout(w) => {
@@ -399,12 +412,12 @@ pub(super) fn try_emit_extended(
             let pts_js = fmt_pts(&pts).ok_or("Wipeout(invalid)")?;
             Some((
                 json!({ "handle": handle, "type": "wipeout", "layer": raw_layer, "points": pts }),
-                format!("d.wipeout({pts_js}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
+                format!("{receiver}.wipeout({pts_js}, {{ layer: {}{color_opt} }});", js_str(safe_layer)),
             ))
         }
         EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer, style)?),
         EntityType::Spline(sp) => Some(emit_spline(sp, handle, raw_layer, safe_layer, style).ok_or("Spline(unsupported)")?),
-        EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer, appearance).ok_or("Hatch(unsupported)")?),
+        EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer, style).ok_or("Hatch(unsupported)")?),
         EntityType::Leader(l) => {
             if l.vertices.len() < 2 {
                 return Err("Leader(degenerate)");
@@ -414,7 +427,7 @@ pub(super) fn try_emit_extended(
             Some((
                 json!({ "handle": handle, "type": "leader", "layer": raw_layer, "points": pts, "arrow": l.arrow_enabled }),
                 format!(
-                    "d.leader({pts_js}, {{ layer: {}, arrow: {}{color_opt}{} }});",
+                    "{receiver}.leader({pts_js}, {{ layer: {}, arrow: {}{color_opt}{} }});",
                     js_str(safe_layer),
                     l.arrow_enabled,
                     style.stroke
@@ -448,7 +461,7 @@ pub(super) fn try_emit_extended(
                     "height": h,
                 }),
                 format!(
-                    "d.multileader({tips_js}, {at_js}, {}, {{ layer: {}, height: {}{color_opt} }});",
+                    "{receiver}.multileader({tips_js}, {at_js}, {}, {{ layer: {}, height: {}{color_opt} }});",
                     js_str(&text),
                     js_str(safe_layer),
                     fmt_num(h)
@@ -465,7 +478,7 @@ pub(super) fn try_emit_extended(
             for r in 0..nrows {
                 let mut row = Vec::with_capacity(ncols);
                 for c in 0..ncols {
-                    row.push(tb.cell_text(r, c).unwrap_or("").to_owned());
+                    row.push(sanitize_table_cell(tb.cell_text(r, c).unwrap_or(""))?);
                 }
                 cells.push(row);
             }
@@ -490,7 +503,7 @@ pub(super) fn try_emit_extended(
                     "row_height": row_h,
                     "column_widths": widths,
                 }),
-                format!("d.table({at_js}, {cells_json}, {opts});"),
+                format!("{receiver}.table({at_js}, {cells_json}, {opts});"),
             ))
         }
         _ => None,

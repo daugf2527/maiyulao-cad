@@ -68,7 +68,7 @@ pub(crate) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
                 return Err(format!("PDF origin changed at {h} in {}", block.name));
             }
             if b.common().owner_handle != other.handle
-                || a.common().layer != b.common().layer
+                || !a.common().layer.eq_ignore_ascii_case(&b.common().layer)
                 || a.common().line_weight != b.common().line_weight
                 || a.common().color != b.common().color
                 || !lt(&a.common().linetype).eq_ignore_ascii_case(lt(&b.common().linetype))

@@ -133,7 +133,7 @@ fn build_table_entity(
         .row_height(positive(row_height, "row_height")?);
     for (i, row) in cells.iter().enumerate() {
         for (j, s) in row.iter().enumerate() {
-            super::properties::check_text(s)?;
+            super::properties::check_optional_text(s).map_err(|e| e.message().to_owned())?;
             table = table.cell_text(i, j, s);
         }
     }
@@ -359,9 +359,7 @@ pub(super) fn add_item(
             }
             let prompt = prompt.unwrap_or_else(|| tag.clone());
             super::properties::check_text(&prompt)?;
-            if !default.is_empty() {
-                super::properties::check_text(&default)?;
-            }
+            super::properties::check_optional_text(&default).map_err(|e| e.message().to_owned())?;
             let mut def = acadrust::entities::AttributeDefinition::new(tag, prompt, default)
                 .with_position(point(at))
                 .with_height(positive(height, "height")?)

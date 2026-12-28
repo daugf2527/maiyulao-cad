@@ -339,6 +339,13 @@ pub(super) fn check_text(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn check_optional_text(s: &str) -> Result<(), crate::CadError> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    check_text(s).map_err(crate::CadError::invalid_args)
+}
+
 pub(super) fn justify(t: &mut Text, j: &str) -> Result<(), String> {
     let (h, v) = match j.to_ascii_uppercase().as_str() {
         "L" | "LEFT" => (H::Left, V::Baseline),

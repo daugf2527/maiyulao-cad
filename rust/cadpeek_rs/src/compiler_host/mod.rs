@@ -2747,18 +2747,27 @@ return dec.code;
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut src = acadrust::CadDocument::new();
+        let mut br = acadrust::tables::BlockRecord::new("MIXED".to_owned());
+        br.handle = src.allocate_handle();
+        let br_handle = br.handle;
+        src.block_records.add(br).expect("add block record");
+        let mut ln = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        ln.common.owner_handle = br_handle;
+        src.add_entity(acadrust::EntityType::Line(ln)).expect("add line");
+        let mut ray = acadrust::entities::Ray::along_x(acadrust::types::Vector3::ZERO);
+        ray.common.owner_handle = br_handle;
+        src.add_entity(acadrust::EntityType::Ray(ray)).expect("add ray");
+        let ins = acadrust::entities::Insert::new("MIXED", acadrust::types::Vector3::new(20.0, 20.0, 0.0));
+        src.add_entity(acadrust::EntityType::Insert(ins)).expect("add insert");
+        let dxf_path = dir.join("block.dxf");
+        acadrust::DxfWriter::new(&src).write_to_file(&dxf_path).expect("write block.dxf");
+
         let opts = CompilerEvalOpts {
             workspace: Some(dir.clone()),
             ..CompilerEvalOpts::default()
         };
         let script = r#"
-const d = new cad.Drawing({ units: "mm" });
-d.block("MIXED", (b) => {
-  b.line(0, 0, 10, 0);
-  b.raw({ type: "hatch", layer: "0", points: [[0, 0], [10, 0], [10, 10], [0, 10]], pattern: "SOLID" });
-});
-d.insert("MIXED", 20, 20);
-d.save("block.dxf");
 const doc = cad.open("block.dxf", { layout: "Model", auto_rotate: false });
 const dec = doc.decompile();
 doc.close();
@@ -2774,8 +2783,8 @@ return dec;
             .as_object()
             .expect("skipped_by_type object");
         assert!(
-            skipped.keys().any(|key| key.contains("Hatch")),
-            "expected unsupported block HATCH in loss report: {skipped:?}"
+            skipped.keys().any(|key| key.contains("Ray")),
+            "expected unsupported block RAY in loss report: {skipped:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2917,7 +2926,7 @@ return dec.code;
             let mut list = Some(Vec::new());
             let mut code = String::new();
             let e = acadrust::EntityType::Ellipse(el.clone());
-            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { color: None, stroke: "" }, &mut list, &mut code);
+            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
             (done, list.unwrap_or_default(), code)
         };
         let (done, list, code) = emit(&el);
@@ -3197,6 +3206,212 @@ return { p2Ents, p2Texts, editErr, savedAsOk: savedAs.ok, imp, editedOk: edited.
         assert!(r["hybErr"].as_str().unwrap_or("").contains("HYBRID_RASTER_HANDOFF_TO_VLM"), "{r}");
         assert_eq!(r["hybOk"], json!(true), "{r}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_roundtrips_blank_table_cells_and_uppercase_defpoints_layer() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_bug12_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..Default::default() };
+        let dec_table = eval_cad_script(
+            r#"
+const d = new cad.Drawing({ units: "mm" });
+d.table([0, 100], [["COL_A", ""], ["", "V2"]], { row_height: 10, column_widths: [30, 30] });
+d.save("blank_table.dwg");
+const doc = cad.open("blank_table.dwg", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec;
+"#,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("table decompile failed: {e}"));
+        assert_eq!(dec_table["result"]["loss_report"]["lossy"], json!(false));
+        let table_code = dec_table["result"]["code"].as_str().expect("table code");
+        let table_replay = eval_cad_script(
+            &format!("{table_code}\nreturn d.save(\"blank_table_replay.dwg\");"),
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("table replay failed: {e}\nCODE:\n{table_code}"));
+        assert_eq!(table_replay["result"]["ok"], json!(true));
+
+        // Bug #2 fixture: uppercase DEFPOINTS layer + Dimension (whose *D block puts defpoints on "Defpoints")
+        let dec_dp = eval_cad_script(
+            r#"
+const d = new cad.Drawing({ units: "mm" });
+d.layer("DEFPOINTS", { color: 7 });
+d.alignedDim([0, 0], [100, 0], { offset: 20 });
+d.save("defpoints.dwg");
+const doc = cad.open("defpoints.dwg", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec;
+"#,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("defpoints decompile failed: {e}"));
+        let dp_code = dec_dp["result"]["code"].as_str().expect("defpoints code");
+        let dp_replay = eval_cad_script(
+            &format!("{dp_code}\nreturn d.save(\"defpoints_replay.dwg\");"),
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("defpoints replay failed: {e}\nCODE:\n{dp_code}"));
+        assert_eq!(dp_replay["result"]["ok"], json!(true));
+        assert_eq!(dp_replay["result"]["readback_verified"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompiler_filters_invisible_dynamic_members_and_mirrors_neg_z_inserts_and_polyline2d() {
+        use acadrust::types::Vector3;
+        let dir = std::env::temp_dir().join(format!("cadpeek_decompile_bug35_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut src = acadrust::CadDocument::new();
+
+        // 1. Dynamic block *U2 with 1 visible square and 1 invisible (hidden visibility state) giant square
+        let mut dyn_br = acadrust::tables::BlockRecord::new("*U2".to_owned());
+        dyn_br.handle = src.allocate_handle();
+        let dyn_h = dyn_br.handle;
+        src.block_records.add(dyn_br).expect("add *U2");
+        let mut vis_pl = acadrust::entities::LwPolyline::from_points(vec![
+            acadrust::types::Vector2::new(0.0, 0.0),
+            acadrust::types::Vector2::new(10.0, 0.0),
+            acadrust::types::Vector2::new(10.0, 10.0),
+            acadrust::types::Vector2::new(0.0, 10.0),
+        ]);
+        vis_pl.is_closed = true;
+        vis_pl.common.owner_handle = dyn_h;
+        src.add_entity(acadrust::EntityType::LwPolyline(vis_pl)).expect("add vis");
+        let mut hid_pl = acadrust::entities::LwPolyline::from_points(vec![
+            acadrust::types::Vector2::new(0.0, 0.0),
+            acadrust::types::Vector2::new(100.0, 0.0),
+            acadrust::types::Vector2::new(100.0, 100.0),
+            acadrust::types::Vector2::new(0.0, 100.0),
+        ]);
+        hid_pl.is_closed = true;
+        hid_pl.common.invisible = true;
+        hid_pl.common.owner_handle = dyn_h;
+        src.add_entity(acadrust::EntityType::LwPolyline(hid_pl)).expect("add hidden");
+        src.add_entity(acadrust::EntityType::Insert(
+            acadrust::entities::Insert::new("*U2", Vector3::ZERO),
+        ))
+        .expect("insert *U2");
+
+        // 2. -Z OCS mirrored INSERT of an asymmetric triangle block
+        let mut leaf_br = acadrust::tables::BlockRecord::new("TRI".to_owned());
+        leaf_br.handle = src.allocate_handle();
+        let leaf_h = leaf_br.handle;
+        src.block_records.add(leaf_br).expect("add TRI");
+        let mut tri = acadrust::entities::LwPolyline::from_points(vec![
+            acadrust::types::Vector2::new(0.0, 0.0),
+            acadrust::types::Vector2::new(10.0, 0.0),
+            acadrust::types::Vector2::new(0.0, 5.0),
+        ]);
+        tri.is_closed = true;
+        tri.common.owner_handle = leaf_h;
+        src.add_entity(acadrust::EntityType::LwPolyline(tri)).expect("add tri");
+
+        let mut mirrored_ins = acadrust::entities::Insert::new("TRI", Vector3::new(-50.0, 10.0, 0.0))
+            .with_scale(2.0, 1.0, 1.0)
+            .with_rotation(30_f64.to_radians());
+        mirrored_ins.normal = Vector3::new(0.0, 0.0, -1.0);
+        src.add_entity(acadrust::EntityType::Insert(mirrored_ins)).expect("add mirrored ins");
+
+        // 3. Top-level Polyline2D (Bug #7 partial)
+        let mut p2 = acadrust::entities::Polyline2D::new();
+        p2.flags.set_closed(true);
+        p2.add_vertex(acadrust::entities::Vertex2D::new(Vector3::new(200.0, 0.0, 0.0)));
+        p2.add_vertex(acadrust::entities::Vertex2D::new(Vector3::new(220.0, 0.0, 0.0)));
+        p2.add_vertex(acadrust::entities::Vertex2D::new(Vector3::new(220.0, 20.0, 0.0)));
+        p2.add_vertex(acadrust::entities::Vertex2D::new(Vector3::new(200.0, 20.0, 0.0)));
+        src.add_entity(acadrust::EntityType::Polyline2D(p2)).expect("add poly2d");
+
+        let src_dxf = dir.join("blocks_mirror_poly2d.dxf");
+        acadrust::DxfWriter::new(&src).write_to_file(&src_dxf).expect("write dxf");
+
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..Default::default() };
+        let dec1 = eval_cad_script(
+            r#"
+const doc = cad.open("blocks_mirror_poly2d.dxf", { layout: "Model", auto_rotate: false });
+const origSummary = doc.summary();
+const dec = doc.decompile();
+doc.close();
+return { origSummary, dec };
+"#,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("decompile failed: {e}"));
+        let code1 = dec1["result"]["dec"]["code"].as_str().expect("code1");
+        assert_eq!(dec1["result"]["dec"]["loss_report"]["lossy"], json!(false), "{}", dec1["result"]["dec"]);
+        let rep1 = eval_cad_script(
+            &format!(
+                r#"{code1}
+const saved = d.save("replay.dxf");
+const rep = cad.open("replay.dxf", {{ layout: "Model", auto_rotate: false }});
+const repSummary = rep.summary();
+rep.close();
+return {{ saved, repSummary }};"#
+            ),
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("replay failed: {e}\nCODE:\n{code1}"));
+        let orig_sum = &dec1["result"]["origSummary"];
+        let rep_sum = &rep1["result"]["repSummary"];
+        assert_eq!(rep1["result"]["saved"]["ok"], json!(true));
+        assert_eq!(orig_sum["visible_entity_count"], rep_sum["visible_entity_count"]);
+        let ob = orig_sum["bbox"].as_array().unwrap();
+        let rb = rep_sum["bbox"].as_array().unwrap();
+        for i in 0..4 {
+            assert!(
+                (ob[i].as_f64().unwrap() - rb[i].as_f64().unwrap()).abs() < 1e-4,
+                "bbox[{i}] mismatch: orig={ob:?} rep={rb:?}"
+            );
+        }
+
+        // 4. Nested blocks + rich block entities + ATTDEF/ATTRIB round-trip
+        let nested_dec = eval_cad_script(
+            r#"
+const d = new cad.Drawing({ units: "mm" });
+d.block("CHILD", b => b.circle(0, 0, 5));
+d.block("PARENT", b => {
+  b.insert("CHILD", 10, 0);
+  b.attdef("TAG1", 0, 12, { height: 3, prompt: "Enter TAG1" });
+  b.ellipse([0, 0], 15, 8);
+  b.splineFit([[0, 0], [5, 5], [10, 0]]);
+  b.hatch([[0, 0], [4, 0], [4, 4], [0, 4]], { pattern: "SOLID" });
+});
+d.insert("PARENT", 30, 40, { attrs: { TAG1: "HELLO" } });
+d.save("nested_src.dwg");
+const od = cad.open("nested_src.dwg", { layout: "Model", auto_rotate: false });
+const dec = od.decompile();
+od.close();
+return dec;
+"#,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("nested decompile failed: {e}"));
+        assert_eq!(nested_dec["result"]["loss_report"]["lossy"], json!(false), "{}", nested_dec["result"]);
+        let ncode = nested_dec["result"]["code"].as_str().expect("ncode");
+        let nested_rep = eval_cad_script(
+            &format!(
+                r#"{ncode}
+d.save("nested_replay.dwg");
+const rd = cad.open("nested_replay.dwg", {{ layout: "Model", auto_rotate: false }});
+const ins = rd.inserts();
+const parentIns = ins.find(i => i.block === "PARENT");
+rd.close();
+return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null }};"#
+            ),
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("nested replay failed: {e}\nCODE:\n{ncode}"));
+        assert_eq!(nested_rep["result"]["count"], json!(2), "{nested_rep}");
+        assert_eq!(nested_rep["result"]["attrs"]["TAG1"], json!("HELLO"), "{nested_rep}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
