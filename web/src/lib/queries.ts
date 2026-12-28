@@ -11,6 +11,8 @@ const keepSheet = (layout: string) => <T>(last: T | undefined, query?: Query<T, 
 
 /** Pictures and snap points can be many megabytes, and every edit makes new ones. Forget unused ones quickly. */
 const HEAVY_MS = 30_000
+/** Asking starts the AI program for a moment, so opening and closing the chat does not ask each time. */
+const AI_MS = 60_000
 
 /** One question about one sheet of one version. */
 const aboutSheet = <T>(name: string, ask: (id: string, layout: string, signal: AbortSignal) => Promise<T>) =>
@@ -26,8 +28,18 @@ const aboutSheet = <T>(name: string, ask: (id: string, layout: string, signal: A
  * The signal stops the CLI when nobody waits for the answer any more.
  */
 export const queries = {
-  /** Whether there is an AI that can answer. It may change while the page is open, such as after signing in. */
-  assistant: () => queryOptions({ queryKey: ['assistant'], queryFn: api.assistant, staleTime: 0 }),
+  /**
+   * Whether there is an AI that can answer. The person may install it or sign in somewhere else, so it asks again when
+   * they come back to the page.
+   */
+  assistant: () =>
+    queryOptions({
+      queryKey: ['assistant'],
+      queryFn: api.assistant,
+      staleTime: AI_MS,
+      refetchOnWindowFocus: ({ state }) => (state.data?.state === 'ready' ? false : 'always'),
+    }),
+  aiSettings: () => queryOptions({ queryKey: ['ai-settings'], queryFn: api.settings }),
   samples: () => queryOptions({ queryKey: ['samples'], queryFn: api.samples }),
   inspect: aboutSheet('inspect', api.inspect),
   layers: aboutSheet('layers', api.layers),

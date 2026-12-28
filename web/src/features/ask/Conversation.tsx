@@ -2,7 +2,9 @@ import { useEffect, useLayoutEffect, useRef, type Ref } from 'react'
 import { SparklesIcon } from 'lucide-react'
 import { useI18n } from '../../i18n/useI18n'
 import { errorText } from '../../lib/api'
+import { dollars } from '../../lib/format'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { tip } from '../../ui/tip'
 import { Answer } from './Answer'
 import { FileRow } from './FileRow'
 import { ReplyRow } from './ReplyRow'
@@ -12,11 +14,13 @@ import type { Message } from './useChat'
 /** This close to the end, the person reads along, and the end stays in view. */
 const NEAR = 40
 
-type Props = { messages: Message[]; lastQuestion: Ref<HTMLParagraphElement>; onAgain: () => void }
+type Props = { messages: Message[]; lastQuestion: Ref<HTMLParagraphElement>; onAgain: () => void; /** The person pays for each answer, so they see what it cost. */ pays: boolean }
 
-export function Conversation({ messages, lastQuestion, onAgain }: Props) {
+export function Conversation({ messages, lastQuestion, onAgain, pays }: Props) {
   const { t } = useI18n()
   const area = useRef<HTMLDivElement>(null)
+  const lastPaid = messages.findLast(({ cost }) => cost)
+  const total = messages.reduce((sum, { cost = 0 }) => sum + cost, 0)
   const isAtEnd = useRef(true)
   useLayoutEffect(() => {
     const box = area.current
@@ -44,13 +48,13 @@ export function Conversation({ messages, lastQuestion, onAgain }: Props) {
     <ScrollArea ref={area} role="log" aria-label={t.ask.chat} className="flex min-h-0 flex-1 flex-col gap-4 p-3 contain-content">
       {messages.map((message) => {
         const isLast = message === messages.at(-1)
-        return <Exchange key={message.id} message={message} question={isLast ? lastQuestion : undefined} onAgain={isLast ? onAgain : undefined} />
+        return <Exchange key={message.id} message={message} question={isLast ? lastQuestion : undefined} onAgain={isLast ? onAgain : undefined} costs={pays && message.cost ? [message.cost, ...(message === lastPaid && messages.length > 1 ? [total] : [])].map(dollars) : undefined} />
       })}
     </ScrollArea>
   )
 }
 
-function Exchange({ message, question: ref, onAgain }: { message: Message; question?: Ref<HTMLParagraphElement>; onAgain?: () => void }) {
+function Exchange({ message, question: ref, onAgain, costs }: { message: Message; question?: Ref<HTMLParagraphElement>; onAgain?: () => void; /** Of this answer, and at the end also of the whole chat. */ costs?: string[] }) {
   const { t, language } = useI18n()
   const { question, files, parts, state, problem, resetsAt } = message
   const last = parts.at(-1)
@@ -65,6 +69,7 @@ function Exchange({ message, question: ref, onAgain }: { message: Message; quest
           <SparklesIcon className="size-3.5 shrink-0" aria-hidden="true" />{t.ask.thinking}
         </p>
       )}
+      {costs && <p {...tip(t.ask.costHint)} className="flex justify-between text-xs text-muted tabular-nums"><span>{costs[0]}</span>{costs[1] && <span>{t.ask.costInChat(costs[1])}</span>}</p>}
       {state === 'stopped' && <p className="text-xs text-muted">{t.ask.stopped}</p>}
       {state === 'failed' && (
         <div role="alert" className="flex flex-col items-start gap-2 rounded-lg bg-bad-soft p-3 text-xs text-ink">
