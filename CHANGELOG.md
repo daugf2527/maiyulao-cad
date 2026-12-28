@@ -4,6 +4,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **同一 `Drawing` 可重复保存 (`#807`)**: 每次 `save()` 都写出完整图纸，可先后存 DXF 与 DWG，也可继续绘制后再存；路径、版本有误或缺少定义时，修正后可对同一对象重试。`close()` 之后的调用报 `COACH_DRAWING_CLOSED`。同时打开的图超过 8 张，或已调用 `save()` 的图合计超过 500000 个对象时，释放最早保存且未再修改的图，之后对它的调用报 `COACH_DRAWING_RELEASED`；保存失败或保存后又修改的图不会被释放，也不计入 8 张。被拒绝的对象不再占用几何预算。
+- **`toSpec()` 错误码区分已保存与已分块 (`#812`)**: 写出文件后报 `COACH_SPEC_SAVED`；`COACH_SPEC_STREAMED` 的说明改为真实触发条件（累计 2048 个实体、`autoLayoutLabels()`，或因路径以外的原因保存失败）。
+- **保存与多版本说明 (`#813`)**: `eval --help`、`cad_eval` 说明、Skill 与绘图指南补充双格式保存、失败重试、输出文件不覆盖及 `PATH` 中多个版本的检查方法。
+
 ## [13.3.0] - 2026-12-28
 
 > 🎉 **1,000+ GitHub Stars 里程碑致谢**：`maiyulao-cad` 已正式突破 1,000 GitHub Stars！衷心感谢每一位贡献代码、提交 Issue 与测试样图的开发者及工程伙伴：[@yx-elite](https://github.com/yx-elite)、[@wcnzd](https://github.com/wcnzd)、[@suwubee](https://github.com/suwubee)、[@tqsJohn](https://github.com/tqsJohn)、[@shanliuling](https://github.com/shanliuling)、[@Kaleidoscope-XinFang](https://github.com/Kaleidoscope-XinFang)、[@asldja101](https://github.com/asldja101)、[@AXBIAO](https://github.com/AXBIAO)、[@dhb520cat](https://github.com/dhb520cat)、[@xieqing0918](https://github.com/xieqing0918)、[@liujiaqi222](https://github.com/liujiaqi222)、[@Levier007](https://github.com/Levier007)、[@mj8724](https://github.com/mj8724)、[@pipiguai87-alt](https://github.com/pipiguai87-alt)、[@kanalia7355](https://github.com/kanalia7355)，以及上游 [acadrust](https://github.com/hakanaktt/acadrust) / [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio) 与 [LINUX DO](https://linux.do) / QQ 交流群社区！

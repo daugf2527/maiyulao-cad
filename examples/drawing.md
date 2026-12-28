@@ -97,6 +97,62 @@ spec = json.loads(Path("examples/apartment.json").read_text(encoding="utf-8"))
 print(create_drawing(spec, "apartment.dxf"))
 ```
 
+## Save one drawing as DXF and DWG
+
+Call `save()` once for each file. You do not have to draw again.
+Each save writes the whole drawing, for small and for large drawings.
+
+```js
+// both-formats.js
+const d = new cad.Drawing({ units: "mm", dimension_height: 120 });
+d.rect(0, 0, 4000, 3000);
+d.linearDim([0, 0], [4000, 0], { offset: -450 });
+d.save("room.dxf");
+return d.save("room.dwg");
+```
+
+```js
+// large-grid.js
+const d = new cad.Drawing({ units: "mm" });
+for (let i = 0; i < 5000; i++) d.line(0, i * 10, 1000, i * 10);
+d.save("grid.dxf");
+return d.save("grid.dwg");
+```
+
+`save()` never replaces a file. If the name is taken, save the same object again with a new name.
+
+```js
+// new-name.js
+const d = new cad.Drawing({ units: "mm" });
+d.circle(0, 0, 50);
+let name = "part.dxf";
+for (let n = 2; ; n++) {
+  try {
+    return d.save(name);
+  } catch (e) {
+    if (!e.message.includes("output already exists")) throw e;
+    name = "part-" + n + ".dxf";
+  }
+}
+```
+
+- You can draw more after a save and save again under a new name.
+- After a failed save, correct the path or the version, or add what was missing, for example a linetype or a block.
+  Then save the same object again. If an object, block, style or operation itself is invalid, you cannot remove it:
+  close the drawing and draw it again.
+- Without `dimension_height`, each save chooses the default height from the dimensions drawn so far.
+  Set `dimension_height` if all files must use the same height.
+- Handles can differ between the files, for example after you draw more. Do not use a handle from one file in another.
+- Call `toSpec()` before the first `save()`. It is not available after `save()`, after `autoLayoutLabels()`,
+  or when a drawing reaches 2048 objects.
+- Saved drawings stay open. There are two limits: 8 open drawings, and 500000 objects together in the drawings on which
+  you called `save()`. Above a limit, the oldest saved drawings without new changes are released. Their files stay, but
+  you cannot use these objects again.
+- Drawings with a failed save or with new changes are never released, and they do not count toward the 8.
+  If they hold more than 500000 objects together, the script ends with `HEAP_LIMIT_EXCEEDED`.
+  It also ends at a 9th open drawing without any `save()`. A drawing opens at 2048 objects.
+  Call `close()` when you are done with a drawing.
+
 ## Draw an opening and edit it without a query
 
 ```sh

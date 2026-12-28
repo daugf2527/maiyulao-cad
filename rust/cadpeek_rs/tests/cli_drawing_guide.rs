@@ -1,7 +1,7 @@
 #![cfg(feature = "cli")]
 //! Run the JavaScript examples from the drawing guide through the same CLI readers use.
 
-use acadrust::{DxfReader, EntityType};
+use acadrust::{CadDocument, DwgReader, DxfReader, EntityType};
 use serde_json::Value;
 use std::path::Path;
 
@@ -66,6 +66,57 @@ fn outline_writes_a_closed_rectangle_and_a_native_width_dimension() {
         _ => None,
     });
     assert_eq!(width, Some(4000.));
+}
+
+fn read_drawing(path: &Path) -> CadDocument {
+    if path.extension().is_some_and(|e| e == "dwg") {
+        DwgReader::from_file(path).expect("open").read().expect("read")
+    } else {
+        DxfReader::from_file(path).expect("open").read().expect("read")
+    }
+}
+
+#[test]
+fn both_formats_have_the_same_outline_and_width() {
+    let dir = hermetic_tempdir();
+    let receipt = run_example(dir.path(), "both-formats.js");
+    assert_eq!(receipt["format"], "dwg");
+    for name in ["room.dxf", "room.dwg"] {
+        let doc = read_drawing(&dir.path().join(name));
+        let outlines = doc.entities().filter(|e| matches!(e, EntityType::LwPolyline(_))).count();
+        let widths: Vec<_> = doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Dimension(d) => Some(d.measurement()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((outlines, widths), (1, vec![4000.]), "{name}");
+    }
+}
+
+#[test]
+fn large_grid_is_complete_in_both_formats() {
+    let dir = hermetic_tempdir();
+    let receipt = run_example(dir.path(), "large-grid.js");
+    assert_eq!(receipt["entities_created"], 5000);
+    for name in ["grid.dxf", "grid.dwg"] {
+        let doc = read_drawing(&dir.path().join(name));
+        let lines = doc.entities().filter(|e| matches!(e, EntityType::Line(_))).count();
+        assert_eq!(lines, 5000, "{name}");
+    }
+}
+
+#[test]
+fn new_name_keeps_the_existing_file() {
+    let dir = hermetic_tempdir();
+    let first = dir.path().join("part.dxf");
+    run_example(dir.path(), "new-name.js");
+    let before = std::fs::read(&first).expect("read part.dxf");
+    run_example(dir.path(), "new-name.js");
+    assert_eq!(std::fs::read(&first).expect("read part.dxf"), before);
+    let second = read_drawing(&dir.path().join("part-2.dxf"));
+    assert!(second.entities().any(|e| matches!(e, EntityType::Circle(_))));
 }
 
 fn create_from_example(workspace: &Path, spec: &str, output: &str) {

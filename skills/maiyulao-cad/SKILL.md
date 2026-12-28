@@ -38,6 +38,12 @@ Verify installation and CJK font discovery:
 maiyulao-cad doctor --json
 ```
 
+If a documented option or method is missing, an older copy may come first in `PATH`. List all copies, then check the version of each one:
+```bash
+type -a maiyulao-cad        # Windows: where.exe maiyulao-cad
+maiyulao-cad --version
+```
+
 > **MCP Server Registration (default JS/TS compiler)**: Generic MCP clients can use `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. **Codex CLI users should run `codex mcp add maiyulao-cad -- maiyulao-cad mcp` instead of pasting that JSON into `config.toml`.** The MCP server exposes only **`cad_eval`**; call `cad.dts()` (or run `maiyulao-cad eval --dts`) for the current TypeScript declarations.
 
 ## 1. Core Invariants
@@ -51,7 +57,7 @@ maiyulao-cad doctor --json
 5. **Dual-tier anti-hallucination physical area (`measure`)**:
    - `total_net_area_m2` is populated **only** when physical scale/units are verified. When uncalibrated, it stays `null` while `header_insunits_area_m2` exposes the unverified header-only fallback. Always check `scale_source`, `unit_mismatch_warning`, `scale_zones`, and `area_m2_unavailable_reason` before quoting square-meter quantities.
 6. **Always pass `--json`** on CLI verbs so stdout is pure machine-readable JSON (`{ "ok": false, "error_code": ..., "message": ..., "hint": ... }` on failure).
-7. **Non-destructive output**: Always write edits and new drawings to a fresh output path; never overwrite source files.
+7. **Non-destructive output**: Always write edits and new drawings to a fresh output path; never overwrite source files. If the path exists, choose a new name; do not delete the old file.
 
 ## 2. Default Mode: Embedded JS/TS (`cad_eval` / `maiyulao-cad eval`)
 
@@ -85,9 +91,19 @@ d.hatch([[0, 0], [600, 0], [600, 400], [0, 400]], { layer: "AREA", pattern: "SOL
 // `.raw()` remains an escape hatch for low-level custom spec fields.
 
 const saved = d.save("room.dwg");
+const dxf = d.save("room.dxf"); // the same drawing, no need to draw it again
 const area = cad.measure("room.dwg", { loops: true, layer: "AREA" });
-return { saved, area };
+return { saved, dxf, area };
 ```
+
+**Save rules**:
+- Each `d.save(path)` writes the whole drawing. Draw more and save again when needed.
+- A failed `d.save()` keeps the content. Correct the path or the version, or add a missing linetype, style, block or object, and call it again on the same object.
+- An object, block, style or operation that is itself invalid cannot be removed or replaced. Close the drawing and draw it again.
+- Call `d.toSpec()` before the first `d.save()`. After it, `toSpec()` throws `COACH_SPEC_SAVED`. It throws `COACH_SPEC_STREAMED` from 2048 objects on, after `autoLayoutLabels()`, and after a `save()` that failed for another reason than its path.
+- `d.close()` frees the memory; later calls throw `COACH_DRAWING_CLOSED`.
+- Limits: 8 open drawings, and 500000 objects together in drawings on which `save()` was called. Above a limit, the oldest saved drawings without new changes are released (`COACH_DRAWING_RELEASED`); their files stay. Drawings with a failed save or new changes are never released and do not count toward the 8.
+- `HEAP_LIMIT_EXCEEDED` ends the script, also inside `try`/`catch`: at a 9th open drawing without any `save()` (a drawing opens at 2048 objects), or when drawings with a failed save or new changes hold more than 500000 objects. Call `d.close()` on drawings that you do not need.
 
 > **JS facade vs full declarative spec**: `Drawing` exposes first-class methods for `ellipse` (two overloads: numeric radii `(center, rx, ry, opts)` or vector+ratio `(center, [mx, my], ratio, opts)` with `0 < ratio <= 1`), `spline` / `splineFit` / `splineControl` (with knots/weights/tangents), `hatch` (polyline/bulge/edge paths, islands, patterns & 2-color DXF `453=2` gradients), `leader`, `multileader`, `table`, `wipeout`, `attdef`, and `point`. Use `{ rgb: [r, g, b] }` (never bare `[r, g, b]`) for TrueColor, optional `transparency`, and expect `d.save()` to throw on existing paths (always write to a new filename). Unknown option keys are rejected strictly with actionable `how_to_fix` guidance. Use `cad.create(fullSpec, out)` when passing a complete declarative writer spec directly (including `linetypes`, `dimension_styles`, `text_styles`, `layouts`, and `operations` such as `trim`/`extend`/`break`/`fillet`/`chamfer`/`offset` (`corners: "sharp" | "round"`)/`stretch`/`explode`/`mirror`/`array`/`join`/`bind_parameter`/`set_parameter`). Dimension text respects `DIMLUNIT`/`DIMFRAC`/`DIMZIN`; MTEXT formatting can be preserved via `set.raw_value` and `query --include-raw-text`. Call `cad.dts()` (or `maiyulao-cad eval --dts`) for exact signatures.
 
