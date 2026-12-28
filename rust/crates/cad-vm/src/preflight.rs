@@ -6,14 +6,14 @@
 //! - Unnecessary `await` on synchronous known-global calls
 //! - Empty or comment-only scripts
 
-use crate::VmError;
+use crate::{elapsed_us, VmError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 use swc_common::{FileName, SourceMap, Span, sync::Lrc};
 use swc_ecma_ast as ast;
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax, lexer::Lexer};
 use swc_ecma_visit::{Visit, VisitWith};
+use web_time::Instant;
 
 /// Node/host modules blocked inside the sandboxed VM unless explicitly registered.
 const BLOCKED_HOST_MODULES: &[&str] = &[
@@ -137,10 +137,6 @@ pub fn preflight_source(
         errors: visitor.errors,
         warnings: visitor.warnings,
     })
-}
-
-fn elapsed_us(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 struct PreflightVisitor<'a> {

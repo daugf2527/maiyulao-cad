@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use web_time::Instant;
 
 /// Default deterministic instruction cap per execution (`5,000,000` instructions).
 pub const DEFAULT_MAX_INSTRUCTIONS: usize = 5_000_000;

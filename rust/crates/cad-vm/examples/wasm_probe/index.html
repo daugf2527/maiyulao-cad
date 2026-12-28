@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAD browser probe</title>
+<style>
+  body { max-width: 42rem; margin: 3rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui; color: #203349 }
+  h1 { margin: 0; font-size: 1.55rem }
+  p { margin: .6rem 0 1.2rem }
+  svg { display: block; width: 100%; margin: 1rem 0; background: #f0f5fa; border-radius: .5rem }
+  button, a { display: inline-block; background: #135e7a; color: white; padding: .55rem 1rem; font: inherit;
+    text-decoration: none; border: 0; border-radius: .35rem; cursor: pointer }
+  button:disabled { cursor: default; opacity: .55 }
+  [hidden] { display: none }
+  output { display: block; white-space: pre-line; font-variant-numeric: tabular-nums }
+</style>
+<h1>CAD browser probe</h1>
+<p>Run the fixed 9 × 6 m plan in a Web Worker. The preview uses the geometry read back from the DWG.</p>
+<button disabled>Draw and verify</button>
+<a hidden download="plan.dwg">Download DWG</a>
+<svg viewBox="-800 -800 10600 7600" role="img" aria-label="Verified floor plan">
+  <g transform="translate(0 6000) scale(1 -1)" stroke="#135e7a" fill="none" stroke-width="60" stroke-linecap="square"></g>
+</svg>
+<output>Loading the local module and sample…</output>
+<script type="module">
+  const button = document.querySelector("button");
+  const status = document.querySelector("output");
+  const link = document.querySelector("a");
+  const group = document.querySelector("g");
+  const worker = new Worker("./worker.js", { type: "module" });
+  let timer = setTimeout(() => fail("Loading timed out. Reload to retry."), 30000);
+
+  function fail(message) {
+    clearTimeout(timer);
+    worker.terminate();
+    button.disabled = true;
+    status.textContent = message;
+  }
+
+  worker.onerror = event => fail(event.message || "Worker failed to load");
+  worker.onmessage = ({ data }) => {
+    clearTimeout(timer);
+    if (data.error) return fail(data.error);
+    button.disabled = false;
+    if (data.ready) {
+      status.textContent = "Ready. You can disconnect before drawing.";
+      return;
+    }
+    for (const entity of data.preview) {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", entity.type);
+      const attrs = entity.type === "line"
+        ? { x1: entity.from[0], y1: entity.from[1], x2: entity.to[0], y2: entity.to[1] }
+        : { cx: entity.center[0], cy: entity.center[1], r: entity.radius };
+      for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
+      group.append(el);
+    }
+    link.href = URL.createObjectURL(new Blob([data.bytes], { type: "application/octet-stream" }));
+    link.hidden = false;
+    status.textContent = `Verified ${data.preview.length} entities · ${data.bytes.length} bytes · ${data.drawMs.toFixed(1)} ms to draw, write and reopen\n`
+      + `lineweights.dwg · ${data.count} model-space entities · ${data.readMs.toFixed(1)} ms to read`;
+  };
+  button.onclick = () => {
+    button.disabled = true;
+    group.replaceChildren();
+    if (!link.hidden) URL.revokeObjectURL(link.href);
+    link.hidden = true;
+    status.textContent = "Checking the VM and reading both drawings…";
+    timer = setTimeout(() => fail("Worker timed out. Reload to retry."), 30000);
+    worker.postMessage("run");
+  };
+</script>
+</html>
