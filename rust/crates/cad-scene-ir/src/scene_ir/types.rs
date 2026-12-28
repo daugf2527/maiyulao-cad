@@ -261,23 +261,26 @@ impl SceneEntity {
     }
 
     /// The loops of a HATCH in `points`, `None` for any other entity.
+    ///
+    /// Read from `hatch.boundary_loops`, the one description of the loops, so `loops` and the
+    /// input of `booleanPolygons()` never disagree. A viewport clip replaces those loops with
+    /// the cut rings (see `derived_boundary_loops`), whose `index` is the ring position.
     pub fn hatch_loops(&self) -> Option<Vec<HatchLoopRange>> {
-        use crate::entity_geom::hatch::{loop_nesting, loop_roles};
         let (paths, hatch) = (self.hatch_paths.as_deref()?, self.hatch.as_deref()?);
-        let range = |i: usize, index, role, parent_index| {
-            let start = i.checked_sub(1).map_or(0, |previous| paths.ends[previous]);
-            HatchLoopRange { index, role, parent_index, start, count: paths.ends[i] - start }
-        };
-        if paths.metric.is_some() {
-            return Some(hatch.boundary_loops.iter().enumerate()
-                .map(|(i, l)| range(i, l.index, l.role, l.parent_index)).collect());
-        }
-        // A viewport cut the row into new rings, which the stored loops do not describe.
-        let rings: Vec<_> = self.hatch_rings().map(<[_]>::to_vec).collect();
-        let nesting = loop_nesting(&rings);
-        let roles = loop_roles(&nesting);
-        Some(nesting.into_iter().zip(roles).enumerate()
-            .filter_map(|(i, (info, role))| Some(range(i, i, role?, info?.parent))).collect())
+        // Measured loops follow the rings in order; loops of cut rings name their ring.
+        let in_ring_order = paths.metric.is_some();
+        Some(hatch.boundary_loops.iter().enumerate().filter_map(|(i, l)| {
+            let ring = if in_ring_order { i } else { l.index };
+            let end = *paths.ends.get(ring)?;
+            let start = ring.checked_sub(1).map_or(0, |previous| paths.ends[previous]);
+            Some(HatchLoopRange {
+                index: l.index,
+                role: l.role,
+                parent_index: l.parent_index,
+                start,
+                count: end - start,
+            })
+        }).collect())
     }
 
     pub(super) fn filled_rings(&self, paths: &HatchPaths) -> Vec<Vec<[f64; 2]>> {

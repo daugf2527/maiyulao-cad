@@ -1585,7 +1585,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/scene_ir/mixed_faces.rs", "partition_in"): 217,
     ("rust/crates/cad-scene-ir/src/scene_ir/mixed_faces.rs", "solve_intersections"): 215,
     ("rust/crates/cad-scene-ir/src/scene_ir/model_vp_cache.rs", "conservative_leaf_bounds"): 255,
-    ("rust/crates/cad-scene-ir/src/scene_ir/model_vp_cache.rs", "finalize_viewport_suffix"): 158,
     ("rust/crates/cad-scene-ir/src/scene_ir/model_vp_cache.rs", "transform_scene_entity_similarity"): 196,
     ("rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs", "extract_closed_loops_with_opts"): 151,
     ("rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs", "paperspace_measure_with_opts"): 510,

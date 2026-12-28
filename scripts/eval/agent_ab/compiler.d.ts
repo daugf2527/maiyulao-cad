@@ -155,6 +155,8 @@ declare namespace cad {
   }
   interface HatchInfo {
     pattern: Record<string, any>;
+    /** The loops of the fill the row shows, the input of booleanPolygons(). In a HATCH cut by a viewport they are
+     * the cut rings: `index` is the position in this list and `edge_types` is ["line"]. */
     boundary_loops?: HatchLoopInfo[];
     boundary_loops_omitted?: boolean;
     loop_count?: number;
