@@ -36,19 +36,19 @@ use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::hayro_syntax::Pdf;
 use hayro_interpret::kurbo::{self, Affine, BezPath, Cap, PathEl, Point, Rect, Shape};
 use hayro_interpret::{
-    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image,
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask,
 };
 use rayon::prelude::*;
 
 use crate::error_classify::CadError;
+use crate::pdf_clip::{ClipRegion, ClipRule, RectRelation, StrokeCut};
 use crate::pdf_curves::{
     bez_to_biarc_polyline, bez_to_clamped_cubic_spline, classify_loop_external_flags,
     fit_circle_or_arc_exact, fit_ellipse_exact, FittedCurve, PdfCurveMode,
     BIARC_MAX_ERROR_PAPER_MM,
 };
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
-use crate::scene_ir::{resolve_fill_rule_rings, PathFillRule};
 
 pub(crate) const DIMENSION_TAG: &[u8] = b"MaiyulaoDimensionV1";
 // sanitize_layer_name removes control characters. This internal key can
@@ -112,6 +112,9 @@ pub(crate) struct PdfExportOutcome {
     pub stroked_text_suspected: bool,
     pub unsupported_shadings: usize,
     pub unsupported_patterns: usize,
+    /// Clip operations or clipped paints that exceeded the exact-clip budget and were
+    /// approximated by their bounding box (#896); 0 means every clip was applied exactly.
+    pub approximate_clips: usize,
     pub scale_ratio: Option<f64>,
     pub scale_source: &'static str,
     pub is_nts: bool,
@@ -356,8 +359,8 @@ struct PdfVectorCollector<'b> {
     source_error: Option<&'static str>,
     preserve_coincident_lines: bool,
     unmatched_end: bool,
-    clip_stack: Vec<Rect>,
-    clip_loops_stack: Vec<Option<Vec<Vec<[f64; 2]>>>>,
+    clip_stack: Vec<ClipRegion>,
+    approximate_clips: usize,
     opacity_stack: Vec<f32>,
     paths: Vec<RawPathEntity>,
     seen_round_dots: HashMap<(Source, RoundDotKey), usize>,
@@ -419,7 +422,7 @@ impl<'b> PdfVectorCollector<'b> {
             preserve_coincident_lines: false,
             unmatched_end: false,
             clip_stack: Vec::new(),
-            clip_loops_stack: Vec::new(),
+            approximate_clips: 0,
             opacity_stack: Vec::new(),
             paths: Vec::new(),
             seen_round_dots: HashMap::new(),
@@ -506,7 +509,19 @@ impl<'b> PdfVectorCollector<'b> {
     /// hayro's initial transform maps the rotated crop box to page space.
     /// Each explicit clip narrows that page, including when the result is empty.
     fn current_clip(&self) -> Rect {
-        self.clip_stack.last().copied().unwrap_or(self.page_bbox_mm)
+        self.clip_stack.last().map_or(self.page_bbox_mm, ClipRegion::bbox)
+    }
+
+    /// The exact clipping region (ISO 32000-2 §8.5.4); `current_clip` is its bounding box.
+    fn current_region(&self) -> ClipRegion {
+        self.clip_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| ClipRegion::from_rect(self.page_bbox_mm))
+    }
+
+    fn note_approximate_clips(&mut self, n: usize) {
+        self.approximate_clips = self.approximate_clips.saturating_add(n);
     }
 
     #[inline]
@@ -968,33 +983,21 @@ fn combine_opacity_u8(paint_alpha: u8, group_opacity: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-/// ISO 32000-2 §8.5.3.3: map the interpreter's painting rule onto the overlay fill rule.
-fn path_fill_rule(rule: FillRule) -> PathFillRule {
-    match rule {
-        FillRule::NonZero => PathFillRule::NonZero,
-        FillRule::EvenOdd => PathFillRule::EvenOdd,
-    }
-}
-
-/// The painting rule of a filling draw mode, `None` for stroke-only or invisible paint.
-fn draw_mode_fill_rule(draw_mode: &DrawMode) -> Option<PathFillRule> {
-    match draw_mode {
-        DrawMode::Fill(rule) | DrawMode::FillAndStroke(rule, _) => Some(path_fill_rule(*rule)),
-        DrawMode::Stroke(_) | DrawMode::Invisible => None,
-    }
-}
-
 fn affine_mean_scale(aff: Affine) -> f64 {
     let [a, b, c, d, _, _] = aff.as_coeffs();
     0.5 * (a.hypot(b) + c.hypot(d))
 }
 
-struct SubpathCtx {
+struct SubpathCtx<'a> {
     transform: Affine,
     clip: Rect,
+    /// Exact non-rectangular clip region; `None` when `clip` is the exact clip.
+    exact_clip: Option<&'a ClipRegion>,
+    /// Fill rule of a filled path, used to intersect its area with `exact_clip`.
+    fill_rule: ClipRule,
+    /// Paints whose exact clipping exceeded the budget and fell back to `clip`.
+    approximated: std::cell::Cell<usize>,
     is_fill_only: bool,
-    /// Painting rule of the fill (`f`/`B`/`W` vs `f*`/`B*`/`W*`); strokes ignore it.
-    fill_rule: PathFillRule,
     is_white_fill: bool,
     page_area_mm2: f64,
     curve_mode: PdfCurveMode,
@@ -1151,9 +1154,7 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
                 }
             }
         }
-        // Subpath orientation and the painting rule decide the painted region; a HATCH only
-        // knows odd-parity islands, so resolve the rule before the rings lose that meaning.
-        let loops = resolve_fill_rule_rings(loops, ctx.fill_rule);
+        let loops = clip_fill_to_region(loops, ctx);
         return if loops.is_empty() {
             Vec::new()
         } else {
@@ -1172,7 +1173,8 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             if ctx.line_cap == Cap::Round {
                 if let Some(d) = ctx.stroke_width_mm.filter(|d| d.is_finite() && *d > 0.0) {
                     let c_pt = ctx.transform * p0;
-                    let in_clip = ctx.clip.overlaps(Rect::from_center_size(c_pt, (d, d)));
+                    let in_clip = ctx.clip.overlaps(Rect::from_center_size(c_pt, (d, d)))
+                        && ctx.exact_clip.is_none_or(|r| r.contains_point([c_pt.x, c_pt.y]));
                     if in_clip && c_pt.x.is_finite() && c_pt.y.is_finite() {
                         out.push(RawGeom::RoundDot {
                             center: [c_pt.x, c_pt.y],
@@ -1188,11 +1190,14 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
         if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
             continue;
         }
+        let explicit_closed = sp.iter().any(|el| matches!(el, PathEl::ClosePath));
+        if emit_region_clipped_stroke(&mut out, &bez, bb, explicit_closed, ctx) {
+            continue;
+        }
         let clipped_inside = ctx.clip.contains_rect(bb);
         let has_curves = sp
             .iter()
             .any(|el| matches!(el, PathEl::CurveTo(..) | PathEl::QuadTo(..)));
-        let explicit_closed = sp.iter().any(|el| matches!(el, PathEl::ClosePath));
 
         if has_curves && clipped_inside {
             if let Some(c) = fit_circle_or_arc_exact(&sp, &bez, explicit_closed)
@@ -1216,6 +1221,74 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
         emit_stroke(&mut out, pts, explicit_closed, (!clipped_inside).then_some(ctx.clip));
     }
     out
+}
+
+/// Intersect fill loops with a non-rectangular clip area under the fill's own rule (#896).
+fn clip_fill_to_region(loops: Vec<Vec<[f64; 2]>>, ctx: &SubpathCtx<'_>) -> Vec<Vec<[f64; 2]>> {
+    use crate::scene_ir::{resolve_fill_rule_rings, PathFillRule};
+    let rule = match ctx.fill_rule {
+        ClipRule::NonZero => PathFillRule::NonZero,
+        ClipRule::EvenOdd => PathFillRule::EvenOdd,
+    };
+    // Resolve winding before any clip fast path. The resulting HATCH rings use parity.
+    let loops = resolve_fill_rule_rings(loops, rule);
+    let Some(region) = ctx.exact_clip else {
+        return loops;
+    };
+    if loops.is_empty() {
+        return loops;
+    }
+    let (loops, exact) = region.clip_fill_loops(loops, ClipRule::EvenOdd);
+    if !exact {
+        ctx.approximated.set(ctx.approximated.get().saturating_add(1));
+    }
+    loops
+}
+
+/// Exact-clip a stroked subpath against a non-rectangular clip region (#896): split it at
+/// every boundary crossing and emit only the visible pieces, so holes and the gaps between
+/// disjoint clip windows are never bridged. Returns `true` when the pieces (possibly none)
+/// were emitted; `false` keeps the native rectangle path because the subpath is wholly visible
+/// or the exact test exceeded its budget (then counted as an approximate clip).
+fn emit_region_clipped_stroke(
+    out: &mut Vec<RawGeom>,
+    bez: &BezPath,
+    bb: Rect,
+    explicit_closed: bool,
+    ctx: &SubpathCtx<'_>,
+) -> bool {
+    let Some(region) = ctx.exact_clip else {
+        return false;
+    };
+    match region.rect_relation(bb) {
+        RectRelation::Outside => return true,
+        RectRelation::Inside => return false,
+        RectRelation::Crossing => {}
+    }
+    let mut pts = flatten_bez_points(bez, adaptive_flatten_tol(bb));
+    let closed = pts.len() >= 3
+        && (explicit_closed
+            || pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= 1e-3));
+    if closed {
+        if let Some(&first) = pts.first() {
+            if pts.last() != Some(&first) {
+                pts.push(first);
+            }
+        }
+    }
+    match region.clip_polyline(&pts, closed) {
+        StrokeCut::Unchanged => false,
+        StrokeCut::Pieces(pieces) => {
+            for piece in pieces {
+                emit_stroke(out, piece, false, None);
+            }
+            true
+        }
+        StrokeCut::OverBudget => {
+            ctx.approximated.set(ctx.approximated.get().saturating_add(1));
+            false
+        }
+    }
 }
 
 fn emit_stroke(
@@ -1262,51 +1335,38 @@ fn emit_points(out: &mut Vec<RawGeom>, pts: Vec<[f64; 2]>, closed: bool) {
 }
 
 impl<'b> PdfVectorCollector<'b> {
+    /// Fill loops of a pattern-painted path intersected with the exact clip region (a full-page
+    /// `sh` therefore yields exactly the clip area, holes and disjoint windows included).
     fn resolve_pattern_fill_loops(
-        &self,
+        &mut self,
         path: &BezPath,
         transform: Affine,
-        clip: Rect,
-        fill_rule: PathFillRule,
+        fill_rule: ClipRule,
     ) -> Vec<Vec<[f64; 2]>> {
-        let tr_bb = (transform * path.clone()).bounding_box();
-        let is_full_page_sh = tr_bb.x0.is_finite()
-            && tr_bb.y0.is_finite()
-            && tr_bb.x1.is_finite()
-            && tr_bb.y1.is_finite()
-            && (tr_bb.width().abs() * tr_bb.height().abs()) >= 0.96 * self.page_area_mm2;
-        if is_full_page_sh {
-            if let Some(active_loops) = self.clip_loops_stack.iter().rev().flatten().next() {
-                let mut out = Vec::new();
-                for ring in active_loops {
-                    let pts = crate::pdf_guard::clip_polygon_rect(ring, clip);
-                    if pts.len() >= 3 {
-                        out.push(pts);
-                    }
-                }
-                if !out.is_empty() {
-                    return out;
-                }
-            }
-        }
+        let region = self.current_region();
+        let clip = region.bbox();
         let ctx = SubpathCtx {
             transform,
             clip,
-            is_fill_only: true,
+            exact_clip: region.exact(),
             fill_rule,
+            approximated: std::cell::Cell::new(0),
+            is_fill_only: true,
             is_white_fill: false,
             page_area_mm2: self.page_area_mm2,
             curve_mode: self.curve_mode,
             line_cap: Cap::Butt,
             stroke_width_mm: None,
         };
-        convert_subpaths(path, &ctx)
+        let loops = convert_subpaths(path, &ctx)
             .into_iter()
             .flat_map(|g| match g {
                 RawGeom::SolidHatch { loops } => loops,
                 _ => Vec::new(),
             })
-            .collect()
+            .collect();
+        self.note_approximate_clips(ctx.approximated.get());
+        loops
     }
 
     fn push_or_fuse_pattern_hatch(
@@ -1356,13 +1416,18 @@ impl<'b> PdfVectorCollector<'b> {
         if matches!(draw_mode, DrawMode::Invisible) {
             return;
         }
-        let fill_rule = draw_mode_fill_rule(draw_mode);
-        let clip = self.current_clip();
+        let fill_rule = match draw_mode {
+            DrawMode::Fill(rule) | DrawMode::FillAndStroke(rule, _) => Some(ClipRule::from(*rule)),
+            _ => None,
+        };
+        let is_fill = fill_rule.is_some();
+        let fill_rule = fill_rule.unwrap_or(ClipRule::NonZero);
         match pat {
             hayro_interpret::pattern::Pattern::Shading(sp) => {
-                let Some((spec, fill_rule)) = fill_rule.and_then(|rule| {
-                    crate::pdf_patterns::extract_pdf_gradient_spec(sp).map(|spec| (spec, rule))
-                }) else {
+                let Some(spec) = is_fill
+                    .then(|| crate::pdf_patterns::extract_pdf_gradient_spec(sp))
+                    .flatten()
+                else {
                     self.unsupported_shadings = self.unsupported_shadings.saturating_add(1);
                     return;
                 };
@@ -1371,7 +1436,7 @@ impl<'b> PdfVectorCollector<'b> {
                 if alpha == 0 {
                     return;
                 }
-                let loops = self.resolve_pattern_fill_loops(path, transform, clip, fill_rule);
+                let loops = self.resolve_pattern_fill_loops(path, transform, fill_rule);
                 if !loops.is_empty() {
                     self.push_geom(
                         RawGeom::GradientHatch { loops, spec },
@@ -1386,14 +1451,19 @@ impl<'b> PdfVectorCollector<'b> {
                 }
             }
             hayro_interpret::pattern::Pattern::Tiling(tp) => {
-                let Some((lines, fill_rule)) = fill_rule.and_then(|rule| {
-                    crate::pdf_patterns::extract_tiling_pattern_lines(tp, self.current_opacity())
-                        .map(|lines| (lines, rule))
-                }) else {
+                let Some(lines) = is_fill
+                    .then(|| {
+                        crate::pdf_patterns::extract_tiling_pattern_lines(
+                            tp,
+                            self.current_opacity(),
+                        )
+                    })
+                    .flatten()
+                else {
                     self.unsupported_patterns = self.unsupported_patterns.saturating_add(1);
                     return;
                 };
-                let loops = self.resolve_pattern_fill_loops(path, transform, clip, fill_rule);
+                let loops = self.resolve_pattern_fill_loops(path, transform, fill_rule);
                 if !loops.is_empty() {
                     self.push_or_fuse_pattern_hatch(loops, lines);
                 }
@@ -1405,7 +1475,8 @@ impl<'b> PdfVectorCollector<'b> {
 impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
         self.last_fill_glyph_run = None;
-        let clip = self.current_clip();
+        let region = self.current_region();
+        let clip = region.bbox();
         if clip.is_zero_area() {
             return;
         }
@@ -1435,12 +1506,14 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 return;
             }
         };
-        if let Some(fill_rule) = draw_mode_fill_rule(draw_mode) {
+        if let DrawMode::Fill(rule) | DrawMode::FillAndStroke(rule, _) = draw_mode {
             let ctx = SubpathCtx {
                 transform: props.transform,
                 clip,
+                exact_clip: region.exact(),
+                fill_rule: ClipRule::from(*rule),
+                approximated: std::cell::Cell::new(0),
                 is_fill_only: true,
-                fill_rule,
                 is_white_fill: rgb.is_some_and(crate::pdf_guard::is_near_white_rgb),
                 page_area_mm2: self.page_area_mm2,
                 curve_mode: self.curve_mode,
@@ -1459,6 +1532,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     },
                 );
             }
+            self.note_approximate_clips(ctx.approximated.get());
         }
         if let DrawMode::Stroke(stroke) | DrawMode::FillAndStroke(_, stroke) = draw_mode {
             let lw = (stroke.line_width as f64) * affine_mean_scale(props.transform);
@@ -1466,8 +1540,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let ctx = SubpathCtx {
                 transform: props.transform,
                 clip,
+                exact_clip: region.exact(),
+                fill_rule: ClipRule::NonZero,
+                approximated: std::cell::Cell::new(0),
                 is_fill_only: false,
-                fill_rule: PathFillRule::NonZero,
                 is_white_fill: false,
                 page_area_mm2: self.page_area_mm2,
                 curve_mode: self.curve_mode,
@@ -1487,48 +1563,34 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     },
                 );
             }
+            self.note_approximate_clips(ctx.approximated.get());
         }
     }
 
+    /// ISO 32000-2 §8.5.4: the new clipping path is the intersection of the current one with
+    /// the `W` (nonzero) / `W*` (even-odd) path, kept exactly; the rectangle is only its bounds.
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        let parent = self.current_region();
         let bb = clip_path.path.bounding_box();
-        if bb.x0.is_finite() && bb.y0.is_finite() && bb.x1.is_finite() && bb.y1.is_finite() {
-            self.clip_stack.push(self.current_clip().intersect(bb));
-            let ctx = SubpathCtx {
-                transform: Affine::IDENTITY,
-                clip: self.current_clip(),
-                is_fill_only: true,
-                fill_rule: path_fill_rule(clip_path.fill),
-                is_white_fill: false,
-                page_area_mm2: self.page_area_mm2,
-                curve_mode: self.curve_mode,
-                line_cap: Cap::Butt,
-                stroke_width_mm: None,
-            };
-            let loops: Vec<Vec<[f64; 2]>> = convert_subpaths(&clip_path.path, &ctx)
-                .into_iter()
-                .flat_map(|g| match g {
-                    RawGeom::SolidHatch { loops } => loops,
-                    _ => Vec::new(),
-                })
-                .collect();
-            self.clip_loops_stack
-                .push((!loops.is_empty()).then_some(loops));
-        } else {
-            self.clip_stack.push(self.current_clip());
-            self.clip_loops_stack.push(None);
+        if !bb.is_finite() {
+            self.clip_stack.push(parent);
+            return;
         }
+        let rings = crate::pdf_clip::flatten_clip_rings(&clip_path.path, adaptive_flatten_tol(bb));
+        let (region, exact) = parent.intersect_path(&rings, ClipRule::from(clip_path.fill));
+        if !exact {
+            self.note_approximate_clips(1);
+        }
+        self.clip_stack.push(region);
     }
 
     fn push_clip_rect(&mut self, rect: &Rect) {
-        let previous = self.current_clip();
-        self.clip_stack.push(if rect.is_finite() { previous.intersect(*rect) } else { previous });
-        self.clip_loops_stack.push(None);
+        let parent = self.current_region();
+        self.clip_stack.push(if rect.is_finite() { parent.intersect_rect(*rect) } else { parent });
     }
 
     fn pop_clip(&mut self) {
         self.clip_stack.pop();
-        self.clip_loops_stack.pop();
     }
 
     fn push_transparency_group(
@@ -1582,7 +1644,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
         else {
             return;
         };
-        let clip = self.current_clip();
+        let region = self.current_region();
+        let clip = region.bbox();
         if clip.is_zero_area() {
             return;
         }
@@ -1634,7 +1697,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let up = kurbo::Vec2::new(-uy * height_mm, ux * height_mm);
             let glyph_bounds = Rect::from_points(origin, endpoint)
                 .union(Rect::from_points(origin + up, endpoint + up));
-            if !clip.overlaps(glyph_bounds) {
+            if !clip.overlaps(glyph_bounds)
+                || region.exact().is_some_and(|r| r.rect_relation(glyph_bounds) == RectRelation::Outside)
+            {
                 continue;
             }
             let font_key = match &**g {
@@ -2215,6 +2280,7 @@ struct DecodedPdfPage {
     page_area_mm2: f64,
     unsupported_shadings: usize,
     unsupported_patterns: usize,
+    approximate_clips: usize,
     truncated_entities: bool,
     scale: PdfScaleResolution,
 }
@@ -2346,6 +2412,7 @@ fn decode_single_pdf_page(
         page_area_mm2: collector.page_area_mm2,
         unsupported_shadings: collector.unsupported_shadings,
         unsupported_patterns: collector.unsupported_patterns,
+        approximate_clips: collector.approximate_clips,
         truncated_entities: collector.truncated_entities,
         scale,
     })
@@ -2956,6 +3023,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let short_strokes = decoded.short_strokes;
     let unsupported_shadings = decoded.unsupported_shadings;
     let unsupported_patterns = decoded.unsupported_patterns;
+    let approximate_clips = decoded.approximate_clips;
     let truncated_entities = decoded.truncated_entities;
     let is_nts = decoded.scale.is_nts;
     let (mut scale_ratio, mut scale_source, mut coord_scale, mut insunits) = match scale_mode {
@@ -3038,6 +3106,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         stroked_text_suspected,
         unsupported_shadings,
         unsupported_patterns,
+        approximate_clips,
         scale_ratio,
         scale_source,
         is_nts,
@@ -3472,6 +3541,114 @@ mod tests {
         assert_eq!(out.images.len(), 1);
         assert_eq!(out.raster_images, 1);
         assert!((out.images[0].clip_rect.unwrap().x1 - 127.0).abs() < 1e-6);
+    }
+
+    /// Visible stroke pieces as `(x_min, x_max, length)` in paper mm, sorted by x.
+    fn stroke_pieces(out: &PdfExportOutcome) -> Vec<(f64, f64, f64)> {
+        let mut pieces: Vec<(f64, f64, f64)> = out.doc.entities().filter_map(|e| match e {
+            EntityType::Line(l) => Some((
+                l.start.x.min(l.end.x),
+                l.start.x.max(l.end.x),
+                (l.end.x - l.start.x).hypot(l.end.y - l.start.y),
+            )),
+            EntityType::LwPolyline(p) => {
+                let xs: Vec<f64> = p.vertices.iter().map(|v| v.location.x).collect();
+                let mut pts: Vec<(f64, f64)> = p.vertices.iter().map(|v| (v.location.x, v.location.y)).collect();
+                if p.is_closed {
+                    pts.push(pts[0]);
+                }
+                let len = pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+                Some((xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max), len))
+            }
+            _ => None,
+        }).collect();
+        // Exact boolean clips snap to i_overlay's integer grid (~1e-7 mm), so order on a 1 nm key.
+        let key = |v: f64| (v * 1e6).round();
+        pieces.sort_by(|a, b| key(a.0).total_cmp(&key(b.0)).then(key(a.1).total_cmp(&key(b.1))));
+        pieces
+    }
+
+    /// Import `stream` and require exactly the visible x-spans `want_pt` (PDF points), their
+    /// count, positions and summed length, with every clip applied exactly.
+    fn assert_visible_spans(stream: &str, want_pt: &[(f64, f64)]) {
+        let out = import_clipped_page(stream, 0);
+        let got = stroke_pieces(&out);
+        assert_eq!(got.len(), want_pt.len(), "{stream}: {got:?}");
+        for (g, w) in got.iter().zip(want_pt) {
+            let ok = (g.0 - w.0 * PT_TO_MM).abs() < 1e-6 && (g.1 - w.1 * PT_TO_MM).abs() < 1e-6;
+            assert!(ok, "{stream}: {got:?} vs {want_pt:?} pt");
+        }
+        let total: f64 = got.iter().map(|p| p.2).sum();
+        let want: f64 = want_pt.iter().map(|w| (w.1 - w.0) * PT_TO_MM).sum();
+        assert!((total - want).abs() < 1e-6, "{stream}: {total} mm vs {want} mm");
+        assert_eq!(out.approximate_clips, 0, "{stream}");
+    }
+
+    #[test]
+    fn non_rectangular_clips_split_strokes_without_bridging_holes_or_gaps() {
+        // #896: Poppler/Ghostscript show 144 pt of the 252 pt line; the bbox clip kept 216 pt.
+        let line = "2 w 18 72 m 270 72 l S";
+        let holed = [(36.0, 108.0), (180.0, 252.0)];
+        let ccw_outer_cw_inner = "36 36 m 252 36 l 252 144 l 36 144 l h 108 54 m 108 126 l 180 126 l 180 54 l h";
+        let cases: [(String, &[(f64, f64)]); 7] = [
+            (format!("36 36 216 108 re 108 54 72 72 re W* n {line}"), &holed),
+            (format!("36 36 216 108 re 108 54 72 72 re W n {line}"), &[(36.0, 252.0)]),
+            (format!("{ccw_outer_cw_inner} W n {line}"), &holed),
+            (format!("{ccw_outer_cw_inner} W* n {line}"), &holed),
+            (format!("36 36 72 108 re 180 36 72 108 re W n {line}"), &holed),
+            (format!("36 36 m 252 36 l 144 144 l h W n {line}"), &[(72.0, 216.0)]),
+            (format!("36 36 216 108 re W n {line}"), &[(36.0, 252.0)]),
+        ];
+        for (stream, want) in &cases {
+            assert_visible_spans(stream, want);
+        }
+    }
+
+    #[test]
+    fn exact_clip_restores_on_q_q_and_nests_by_intersection() {
+        assert_visible_spans(
+            "q 36 36 216 108 re 108 54 72 72 re W* n 2 w 18 72 m 270 72 l S Q 18 160 m 270 160 l S",
+            &[(18.0, 270.0), (36.0, 108.0), (180.0, 252.0)],
+        );
+        assert_visible_spans(
+            "q 36 36 216 108 re W n q 0 0 360 180 re 108 54 72 72 re W* n 18 72 m 270 72 l S Q \
+             18 100 m 270 100 l S Q",
+            &[(36.0, 108.0), (36.0, 252.0), (180.0, 252.0)],
+        );
+    }
+
+    #[test]
+    fn exact_clip_keeps_visible_shapes_whole_and_cuts_fills_closed_strokes_and_text() {
+        let hole = "36 36 216 108 re 108 54 72 72 re W* n";
+        let inside = import_clipped_page(&format!("{hole} 50 50 m 90 50 l 90 70 l 50 70 l h S"), 0);
+        let outline = inside.doc.entities().find_map(|e| match e {
+            EntityType::LwPolyline(p) => Some(p),
+            _ => None,
+        }).unwrap();
+        assert!(outline.is_closed && outline.vertices.len() == 4);
+
+        let wrapped = import_clipped_page(&format!("{hole} 90 60 m 200 60 l 200 70 l 90 70 l h S"), 0);
+        let mut lens: Vec<f64> = stroke_pieces(&wrapped).iter().map(|p| p.2 / PT_TO_MM).collect();
+        lens.sort_by(f64::total_cmp);
+        assert_eq!(lens.len(), 2, "{lens:?}");
+        assert!((lens[0] - 46.0).abs() < 1e-6 && (lens[1] - 50.0).abs() < 1e-6, "{lens:?}");
+        assert!(wrapped.doc.entities().all(|e| !matches!(e, EntityType::LwPolyline(p) if p.is_closed)));
+
+        let fill = import_clipped_page(&format!("{hole} 20 20 300 140 re f"), 0);
+        let hatches: Vec<_> = fill.doc.entities().filter_map(|e| match e {
+            EntityType::Hatch(h) => Some(h),
+            _ => None,
+        }).collect();
+        assert_eq!(hatches.len(), 1);
+        assert_eq!(hatches[0].paths.len(), 2);
+        assert!(hatches[0].paths.iter().any(|p| p.flags.is_external()));
+
+        let text = import_clipped_page(
+            &format!("{hole} BT /F1 12 Tf 130 80 Td (HOLE) Tj ET BT /F1 12 Tf 50 80 Td (KEPT) Tj ET"),
+            0,
+        );
+        assert!(text.doc.entities().any(|e| matches!(e, EntityType::Text(t) if t.value == "KEPT")));
+        assert!(!text.doc.entities().any(|e| matches!(e, EntityType::Text(t) if t.value.contains("HOLE"))));
     }
 
     #[test]
@@ -4613,6 +4790,10 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         const MIRROR: &str = "-1 0 0 1 360 0 cm";
         // (case, stream, expected HATCH area pt², probe pt, probe filled, ring count if fixed)
         let cases: Vec<(&str, String, f64, [f64; 2], bool, Option<usize>)> = vec![
+            ("clip hole, same f", format!("0 0 360 288 re 72 54 18 36 re W* n {OUTER} {SAME} f"),
+                22680.0, [144.0, 90.0], true, Some(2)),
+            ("clip hole, same f*", format!("0 0 360 288 re 72 54 18 36 re W* n {OUTER} {SAME} f*"),
+                17496.0, [144.0, 90.0], false, Some(3)),
             ("same f", format!("{OUTER} {SAME} f"), 23328.0, [144.0, 90.0], true, Some(1)),
             ("same f*", format!("{OUTER} {SAME} f*"), 18144.0, [144.0, 90.0], false, Some(2)),
             ("reverse f", format!("{OUTER} {REV} f"), 18144.0, [144.0, 90.0], false, Some(2)),
