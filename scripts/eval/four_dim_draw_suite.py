@@ -99,8 +99,19 @@ def _eval_complex_and_decompile(runner: Any, repo_root: Path, work: Path, tally:
     flange_js = (repo_root / "examples" / "flange-sketch-ir.js").read_text(encoding="utf-8")
     rc3, _res3, err3 = run_eval(runner, apt_dir, flange_js)
     q_ir = runner(["query", str(apt_dir / "flange-ir.dxf"), "--type", "CIRCLE", "--json"])[1] if rc3 == 0 else {}
-    # 1 outer + 1 bore + 1 seed_hole + 12 polar-patched bolt holes = 15 circles
-    ir_ok = rc3 == 0 and int(q_ir.get("total") or 0) == 15
+    # 1 outer + 1 bore + 12 polar-patched bolt holes on the r=80 pitch circle = 14 circles (#765)
+    holes = [e for e in (q_ir.get("entities") or []) if e.get("layer") == "HOLES"]
+    holes_on_pitch = len(holes) == 12 and all(
+        isinstance(e.get("bbox"), list)
+        and len(e["bbox"]) == 4
+        and math.isclose(
+            math.hypot((e["bbox"][0] + e["bbox"][2]) / 2.0, (e["bbox"][1] + e["bbox"][3]) / 2.0),
+            80.0,
+            abs_tol=1e-4,
+        )
+        for e in holes
+    )
+    ir_ok = rc3 == 0 and int(q_ir.get("total") or 0) == 14 and holes_on_pitch
     tally.record("strict_pass" if ir_ok else "fail", "draw::parametric_ir_patch_12_bolts_558", circles=q_ir.get("total"), error=None if ir_ok else err3)
 
     # Decompile 6 historical pitfalls (#546, #590, #616, #617, #618, #619, #630) + plain saveAs SHA-256

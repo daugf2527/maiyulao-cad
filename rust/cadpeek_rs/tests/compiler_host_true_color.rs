@@ -219,10 +219,14 @@ return cad.open("color.dxf").decompile();
 fn unrepresentable_transparency_keeps_source_bytes_and_flags_approximation() {
     let ws = hermetic_tempdir();
     let mut doc = CadDocument::new();
+    let mut layer = Layer::new("FROSTED");
+    layer.transparency = Transparency::Explicit(170);
+    doc.layers.add(layer).expect("add layer");
     // Neither a fractional percentage nor >90% is expressible by Drawing.
     for alpha in [1u8, 241] {
         let y = f64::from(alpha);
         let mut line = Line::from_coords(0., y, 0., 40., y, 0.);
+        line.common.layer = "FROSTED".to_owned();
         line.common.transparency = Transparency::Explicit(alpha);
         doc.add_entity(EntityType::Line(line)).expect("add line");
     }
@@ -233,6 +237,7 @@ fn unrepresentable_transparency_keeps_source_bytes_and_flags_approximation() {
     let report = &result["loss_report"];
     assert_eq!(report["lossy"], true);
     assert_eq!(report["skipped_by_type"]["ENTITY_TRANSPARENCY"], 2);
+    assert_eq!(report["skipped_by_type"]["LAYER_TRANSPARENCY"], 1);
     let entities = result["entities"].as_array().unwrap();
     for (alpha, approx) in [(1, 0), (241, 90)] {
         let e = entities
@@ -242,6 +247,10 @@ fn unrepresentable_transparency_keeps_source_bytes_and_flags_approximation() {
         assert_eq!(e["transparency"], approx);
     }
     let replayed = replay(ws.path(), &result);
+    assert_eq!(
+        replayed.layers.get("FROSTED").unwrap().transparency,
+        percent(67)
+    );
     let mut values: Vec<_> = replayed
         .model_space_entities()
         .map(|e| e.common().transparency)

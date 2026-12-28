@@ -1045,7 +1045,9 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
                 None => format!("color: {color}"),
             };
             if tr.is_explicit() && !tr.is_opaque() {
-                let _ = write!(appearance, ", transparency: {}", tr.as_percent_points().min(90.0));
+                if let Some(pct) = transparency_option(tr) {
+                    let _ = write!(appearance, ", transparency: {pct}");
+                }
             }
             let _ = writeln!(layer_code, "d.layer({}, {{ {appearance}{weight}{linetype}{plot} }});", js_str(&safe));
         }
