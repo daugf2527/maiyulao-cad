@@ -41,8 +41,62 @@ fn is_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn matches_source(data: &Value, selector: &str) -> bool {
-    let same = |v: &Value| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(selector));
+/// A `--source` filter keeps the kind of identity it names.
+///
+/// A lineage ID, a handle, a parent and the placement chain are shared by every
+/// placement of one block entity, while `instance:ID` names exactly one placement.
+/// Folding the prefix into a bare ID would let `instance:L` return the
+/// successful events of every placement whose lineage happens to be `L`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Selector<'a> {
+    /// A bare ID matches any identity field, as `doctor --replay --source ID` documents.
+    Any(&'a str),
+    /// `instance:ID` matches only fields that identify one placement.
+    Instance(&'a str),
+}
+
+impl<'a> Selector<'a> {
+    /// Same prefix rule as the selector the request itself received.
+    fn parse(text: &'a str) -> Self {
+        match text.strip_prefix(INSTANCE_PREFIX) {
+            Some(id) => Self::Instance(id),
+            None => Self::Any(text),
+        }
+    }
+
+    fn id(self) -> &'a str {
+        match self {
+            Self::Any(id) | Self::Instance(id) => id,
+        }
+    }
+
+    fn matches(self, data: &Value) -> bool {
+        match self {
+            Self::Any(id) => matches_any(data, id),
+            Self::Instance(id) => matches_instance(data, id),
+        }
+    }
+}
+
+const INSTANCE_PREFIX: &str = "instance:";
+
+/// Stages whose event `source` is, by construction, the instance ID of one
+/// placement: origin index rows, PDF marks, and returned PDF identities.
+/// Every other stage keys `source` by lineage ID, source_ref or selector text.
+const INSTANCE_STAGES: [&str; 5] = [
+    "query.placement",
+    "render.placement",
+    "pdf.mark",
+    "pdf.import",
+    "query.returned",
+];
+
+fn same_id(v: &Value, id: &str) -> bool {
+    v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(id))
+}
+
+fn matches_any(data: &Value, selector: &str) -> bool {
+    let same = |v: &Value| same_id(v, selector);
     let detail = &data["detail"];
     same(&data["source"])
         || [
@@ -64,6 +118,19 @@ fn matches_source(data: &Value, selector: &str) -> bool {
             .is_some_and(|p| p.iter().any(same))
 }
 
+/// Only instance fields count. A request selected by `instance:ID` records the
+/// selector kind, so its failure stays findable even though nothing resolved.
+fn matches_instance(data: &Value, id: &str) -> bool {
+    let detail = &data["detail"];
+    let keyed_by_instance = data["stage"]
+        .as_str()
+        .is_some_and(|stage| INSTANCE_STAGES.contains(&stage))
+        || detail["selector"].as_str() == Some("instance");
+    (keyed_by_instance && same_id(&data["source"], id))
+        || same_id(&detail["instance"], id)
+        || same_id(&detail["pdf_origin"]["instance"], id)
+}
+
 #[derive(Default)]
 struct Replay {
     by_id: HashMap<String, Request>,
@@ -75,7 +142,7 @@ struct Replay {
 
 struct Filter<'a> {
     trace: Option<&'a str>,
-    source: Option<&'a str>,
+    source: Option<Selector<'a>>,
     offset: usize,
     limit: usize,
 }
@@ -154,7 +221,7 @@ impl Replay {
             .is_some_and(|trace| !id.eq_ignore_ascii_case(trace))
             || filter
                 .source
-                .is_some_and(|s| event.node != "trace.entity" || !matches_source(d, s))
+                .is_some_and(|s| event.node != "trace.entity" || !s.matches(d))
         {
             return Ok(());
         }
@@ -225,9 +292,9 @@ pub fn replay(
     offset: usize,
     limit: usize,
 ) -> io::Result<Value> {
-    let source = source.map(|s| s.strip_prefix("instance:").unwrap_or(s));
+    let source = source.map(Selector::parse);
     if trace_id.is_some_and(|s| !is_id(s))
-        || source.is_some_and(str::is_empty)
+        || source.is_some_and(|s| s.id().is_empty())
         || !(1..=1000).contains(&limit)
     {
         return Err(io::Error::new(
@@ -345,6 +412,161 @@ mod tests {
         assert_eq!(all["diagnostics_skipped"], 1);
         assert_eq!(std::fs::read_to_string(f.path())?, log);
         Ok(())
+    }
+
+    /// Two placements I1 and I2 of one block entity share lineage L, handle
+    /// 27AFE and parent P. Issue #886: `instance:L` returned I1's success.
+    #[test]
+    fn instance_selector_keeps_its_kind_across_shared_lineage() -> io::Result<()> {
+        const I1: &str = "9820c6ec468d4826f6230b1fdf8afc61";
+        const I2: &str = "11111111111111111111111111111112";
+        const L: &str = "234a2702b24c0612160a52a0124e7e97";
+        const P: &str = "cccccccccccccccccccccccccccccccc";
+        const T: [&str; 6] = [
+            "00000000000000000000000000000001",
+            "00000000000000000000000000000002",
+            "00000000000000000000000000000003",
+            "00000000000000000000000000000004",
+            "00000000000000000000000000000005",
+            "00000000000000000000000000000006",
+        ];
+        let placement = |instance: &str, insert: &str| {
+            json!({"stage":"query.placement","source":instance,"detail":{
+                "handle":"27AFE","lineage_id":L,"parent":P,"kind":"ARC",
+                "insert_handle_path":[insert],
+                "placements":[{"handle":insert,"lineage_id":P}]
+            }})
+        };
+        let measured = |selector: &str,
+                        source: &str,
+                        instance: Option<&str>,
+                        lineage: Option<&str>| {
+            let ok = lineage.is_some();
+            let (handle, error) = if ok {
+                (json!("27AFE"), Value::Null)
+            } else {
+                (Value::Null, json!("STALE_SOURCE"))
+            };
+            json!({"stage":"measure.source","source":source,"detail":{
+                "ok":ok,"selector":selector,"handle":handle,"error_code":error,
+                "lineage_id":lineage,"instance":instance
+            }})
+        };
+        let end = |id: &str, ok: bool| row(id, 3, "trace.end", json!({"ok":ok}));
+        let mut f = NamedTempFile::new()?;
+        let log = [
+            // query --origin-index lists both placements in one request.
+            begin(T[0]),
+            row(T[0], 2, "trace.entity", placement(I1, "13431")),
+            row(T[0], 3, "trace.entity", placement(I2, "13432")),
+            row(T[0], 4, "trace.end", json!({"ok":true})),
+            // measure --source instance:I1 succeeds and resolves lineage L.
+            begin(T[1]),
+            row(T[1], 2, "trace.entity", measured("instance", I1, Some(I1), Some(L))),
+            end(T[1], true),
+            // measure --source instance:L names no placement and fails.
+            begin(T[2]),
+            row(T[2], 2, "trace.entity", measured("instance", L, None, None)),
+            end(T[2], false),
+            // measure --source L selects the same object by lineage.
+            begin(T[3]),
+            row(T[3], 2, "trace.entity", measured("native", L, None, Some(L))),
+            end(T[3], true),
+            // measure --source instance:27AFE gives a short handle as an instance.
+            begin(T[4]),
+            row(T[4], 2, "trace.entity", measured("instance", "27AFE", None, None)),
+            end(T[4], false),
+            // A whole-model length row whose PDF origin is placement I2.
+            begin(T[5]),
+            row(
+                T[5],
+                2,
+                "trace.entity",
+                json!({"stage":"measure.contribution","source":"v1.ab","detail":{
+                    "handle":"27AFE","lineage_id":L,
+                    "pdf_origin":{"kind":"ARC","instance":I2,"part":0}
+                }}),
+            ),
+            end(T[5], true),
+        ]
+        .concat();
+        f.write_all(log.as_bytes())?;
+        let picked = |source: &str| -> io::Result<Vec<(String, String, Value)>> {
+            let page = replay(f.path(), None, Some(source), 0, 100)?;
+            assert_eq!(page["truncated"], false);
+            assert_eq!(page["complete"], page["traces"] != 0);
+            Ok(page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    let stage = e["data"]["stage"].as_str().unwrap().to_owned();
+                    (e["trace_id"].as_str().unwrap().to_owned(), stage, e["outcome"].clone())
+                })
+                .collect())
+        };
+        let ev = |t: &str, stage: &str, ok: bool| (t.to_owned(), stage.to_owned(), json!(ok));
+
+        // Wrong instance: only the failed request, never I1's successful lineage match.
+        assert_eq!(
+            picked(&format!("instance:{L}"))?,
+            [ev(T[2], "measure.source", false)]
+        );
+        // The real instance still finds its index row and its own measurement, in any case.
+        let one = [ev(T[0], "query.placement", true), ev(T[1], "measure.source", true)];
+        assert_eq!(picked(&format!("instance:{I1}"))?, one);
+        assert_eq!(picked(&format!("instance:{}", I1.to_ascii_uppercase()))?, one);
+        // A second placement of the same lineage stays separate from I1's measurement.
+        assert_eq!(
+            picked(&format!("instance:{I2}"))?,
+            [ev(T[0], "query.placement", true), ev(T[5], "measure.contribution", true)]
+        );
+        // A short handle given as an instance is not a handle search.
+        assert_eq!(
+            picked("instance:27afe")?,
+            [ev(T[4], "measure.source", false)]
+        );
+        // The shared parent is never an instance.
+        assert!(picked(&format!("instance:{P}"))?.is_empty());
+
+        // Bare selectors keep the documented wide search.
+        let lineage = picked(L)?;
+        assert_eq!(
+            lineage,
+            [
+                ev(T[0], "query.placement", true),
+                ev(T[0], "query.placement", true),
+                ev(T[1], "measure.source", true),
+                ev(T[2], "measure.source", false),
+                ev(T[3], "measure.source", true),
+                ev(T[5], "measure.contribution", true),
+            ]
+        );
+        assert_eq!(picked("27afe")?.len(), 6);
+        assert_eq!(picked(P)?.len(), 2);
+
+        // The prefix is matched as the request matched it, and an empty instance is refused.
+        assert!(picked(&format!("INSTANCE:{I1}"))?.is_empty());
+        let err = replay(f.path(), None, Some("instance:"), 0, 1).expect_err("empty instance");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    #[test]
+    fn selector_parse_keeps_kind() {
+        assert_eq!(Selector::parse("instance:AB"), Selector::Instance("AB"));
+        assert_eq!(Selector::parse("AB"), Selector::Any("AB"));
+        assert_eq!(Selector::parse("instance:"), Selector::Instance(""));
+        // A source event logged before the selector kind existed only matches by
+        // its resolved instance, never by the selector text it failed on.
+        let legacy_failure = json!({"stage":"measure.source","source":"ab","detail":{"ok":false}});
+        assert!(!Selector::Instance("AB").matches(&legacy_failure));
+        assert!(Selector::Any("AB").matches(&legacy_failure));
+        let legacy_success = json!({"stage":"measure.source","source":"ab","detail":{
+            "ok":true,"instance":"ab","lineage_id":"cd"
+        }});
+        assert!(Selector::Instance("AB").matches(&legacy_success));
+        assert!(!Selector::Instance("CD").matches(&legacy_success));
     }
 
     #[test]
