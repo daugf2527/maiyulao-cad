@@ -277,7 +277,7 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
 }
 
 const MAX_OPEN_DOCS: usize = 16;
-pub const DEFAULT_MAX_OPEN_DOC_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_OPEN_DOC_BYTES: u64 = cad_runtime::runtime_config::DEFAULT_MAX_OPEN_DOC_BYTES;
 pub const HARD_MAX_OPEN_DOC_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_OPEN_IRS: usize = 32;
 const MAX_TOTAL_IR_ENTITIES: usize = crate::drawing::MAX_DRAWING_ENTITIES;

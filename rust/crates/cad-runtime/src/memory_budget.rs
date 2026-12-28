@@ -222,7 +222,7 @@ fn available(configured: usize, already_reserved: usize) -> usize {
     headroom_cap(configured, already_reserved, os_headroom)
 }
 
-/// Configured working-set budget in bytes: `CADPEEK_WORKING_SET_MB` in whole MiB (default 2048).
+/// Configured working-set budget in bytes: `MAIYULAO_WORKING_SET_MB` / `CADPEEK_WORKING_SET_MB` in whole MiB (default 3072).
 pub fn configured_limit() -> usize {
     working_set_budget_bytes()
 }
@@ -448,5 +448,18 @@ mod tests {
         let cap_abundant_os = headroom_cap(1536 * MIB, 512 * MIB, 4096 * MIB);
         assert_eq!(cap_abundant_os, 1536 * MIB);
         assert!(512 * MIB + 1100 * MIB > cap_abundant_os);
+    }
+
+    #[test]
+    fn three_gib_default_budget_admits_234mib_and_blocks_256mib_dwg_read() {
+        let limit = crate::runtime_config::DEFAULT_WORKING_SET_MB * MIB;
+        assert_eq!(limit, 3072 * MIB);
+        with_test_limit(limit, || {
+            let _ok_guard = reading((234 * MIB) as u64, true)
+                .expect("234 MiB DWG estimate (2840 MiB) must fit within 3 GiB default budget");
+            let err = reading((256 * MIB) as u64, true)
+                .expect_err("256 MiB DWG estimate (3104 MiB) must be blocked above 3 GiB budget");
+            assert!(err.to_string().contains("ResourceLimitExceeded"), "unexpected error: {err}");
+        });
     }
 }

@@ -313,7 +313,7 @@ fn doctor_engine_versions_match_cargo_lock() {
 }
 
 /// 未设置任何 CADPEEK_* / MAIYULAO_* 变量时：identity_fastpath 为 false，xref_policy 为 strict_dir，
-/// cache_budgets 依次为 192 / 128 / 2048 MiB（有效工作集不超过 2048）、XREF 场景复用开、measure 磁盘缓存关，
+/// cache_budgets 依次为 192 / 128 / 3072 MiB（有效工作集不超过 3072）、XREF 场景复用开、measure 磁盘缓存关，
 /// mcp 为三个协议版本、默认 2024-11-05、6 / 64 MiB、structured 开，ablation 为词表未消融、内容校验仅在非 unix 开
 #[test]
 fn doctor_reports_default_runtime_fields() {
@@ -338,9 +338,9 @@ fn doctor_reports_default_runtime_fields() {
     );
     assert_eq!(budgets["doc_cache_mb"], 192);
     assert_eq!(budgets["scene_cache_mb"], 128);
-    assert_eq!(budgets["working_set_mb"], 2048);
+    assert_eq!(budgets["working_set_mb"], 3072);
     let effective = budgets["working_set_effective_mb"].as_u64();
-    assert!(effective.is_some_and(|mb| mb <= 2048), "working_set_effective_mb: {effective:?}");
+    assert!(effective.is_some_and(|mb| mb <= 3072), "working_set_effective_mb: {effective:?}");
     assert_eq!(budgets["xref_scene_cache"], Value::Bool(true));
     assert_eq!(budgets["measure_disk_cache"], Value::Bool(false));
 
@@ -541,7 +541,7 @@ fn doctor_text_output_uses_derived_versions() {
     }
     let caches = lines[10];
     assert!(
-        caches.starts_with("Caches      : doc 192 MiB, scene 128 MiB, working set 2048 MiB (effective ")
+        caches.starts_with("Caches      : doc 192 MiB, scene 128 MiB, working set 3072 MiB (effective ")
             && caches.ends_with(" MiB), XREF scene reuse on, measure disk cache off"),
         "line 10: {caches}"
     );

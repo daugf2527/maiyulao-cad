@@ -12,8 +12,10 @@
 
 use std::ffi::OsString;
 
-/// Default memory & budget constants mirrored from runtime subsystems.
-pub const DEFAULT_WORKING_SET_MB: usize = 2048;
+/// Default memory & budget constants mirrored from runtime subsystems (`3 GiB` working-set cap).
+pub const DEFAULT_WORKING_SET_MB: usize = 3072;
+/// Default raw file byte budget for JS `cad.open()` / `eval --max-open-bytes` (`256 MiB`, paired with `3 GiB` working set).
+pub const DEFAULT_MAX_OPEN_DOC_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_DOC_CACHE_MB: usize = 192;
 pub const DEFAULT_SCENE_CACHE_MB: usize = 128;
 pub const DEFAULT_SURFACE_CACHE_MB: usize = 16;
@@ -464,6 +466,8 @@ mod tests {
         assert_eq!((cfg.font_cache_entries, cfg.font_cache_mb), (DEFAULT_FONT_CACHE_ENTRIES, DEFAULT_FONT_CACHE_MB));
         assert_eq!((cfg.shx_cache_entries, cfg.shx_cache_mb), (DEFAULT_SHX_CACHE_ENTRIES, DEFAULT_SHX_CACHE_MB));
         assert_eq!(cfg.working_set_mb, DEFAULT_WORKING_SET_MB);
+        assert_eq!(DEFAULT_WORKING_SET_MB, 3072);
+        assert_eq!(DEFAULT_MAX_OPEN_DOC_BYTES, 256 * 1024 * 1024);
         assert_eq!(cfg.doc_cache_mb, DEFAULT_DOC_CACHE_MB);
         assert_eq!(cfg.scene_cache_mb, DEFAULT_SCENE_CACHE_MB);
         assert_eq!(cfg.surface_cache_mb, DEFAULT_SURFACE_CACHE_MB);

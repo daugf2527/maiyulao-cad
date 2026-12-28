@@ -1330,8 +1330,8 @@ AI AGENT NOTES:
         /// Deterministic VM instruction budget (default: 5_000_000)
         #[arg(long, default_value_t = 5_000_000)]
         max_instructions: usize,
-        /// Open DrawingDoc total byte budget (default: 128 MiB, max: 1 GiB)
-        #[arg(long, default_value_t = 134_217_728)]
+        /// Open DrawingDoc total byte budget (default: 256 MiB, max: 1 GiB)
+        #[arg(long, default_value_t = cad_runtime::runtime_config::DEFAULT_MAX_OPEN_DOC_BYTES)]
         max_open_bytes: u64,
         /// Output machine-readable JSON (eval always emits JSON when executing scripts)
         #[arg(long)]
