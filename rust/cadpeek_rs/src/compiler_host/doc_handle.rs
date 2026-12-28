@@ -86,6 +86,18 @@ fn include_occluded(opts: Option<&serde_json::Map<String, Value>>) -> bool {
         .unwrap_or(false)
 }
 
+fn include_points(opts: Option<&serde_json::Map<String, Value>>) -> Result<bool, crate::CadError> {
+    let raw_rows = opts.and_then(|o| o.get("expand_blocks")).and_then(Value::as_bool) == Some(false);
+    match opts.and_then(|o| o.get("include_points")) {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if raw_rows => Err(crate::CadError::invalid_args(
+            "include_points needs expanded rows; remove expand_blocks: false",
+        )),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err(crate::CadError::invalid_args("include_points must be boolean")),
+    }
+}
+
 const SUMMARY_MAX_DEPTH: usize = 64;
 const SUMMARY_MAX_MEMO_ENTRIES: usize = 50_000;
 
@@ -534,6 +546,7 @@ impl OpenDocHandle {
             }
             "snapshotVersion" => Ok(Value::String(self.snapshot.clone())),
             "entities" => {
+                let include_points = include_points(opts)?;
                 if opts
                     .and_then(|o| o.get("expand_blocks"))
                     .and_then(Value::as_bool)
@@ -541,7 +554,7 @@ impl OpenDocHandle {
                 {
                     self.method_raw_entities(opts, include_hidden)
                 } else {
-                    self.method_entities(opts, include_hidden)
+                    self.method_entities(opts, include_hidden, include_points)
                 }
             }
             "rawEntities" => self.method_raw_entities(opts, include_hidden),
@@ -857,6 +870,7 @@ impl OpenDocHandle {
         &self,
         opts: Option<&serde_json::Map<String, Value>>,
         include_hidden: bool,
+        include_points: bool,
     ) -> Result<Value, String> {
         let sc = self.scene(include_hidden)?;
         let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
@@ -890,7 +904,7 @@ impl OpenDocHandle {
         let rows: Vec<Value> = res
             .entities
             .iter()
-            .map(|e| entity_to_rich_json(e, &self.cached.doc, &sc))
+            .map(|e| entity_to_rich_json(e, &self.cached.doc, &sc, include_points))
             .collect();
         Ok(Value::Array(rows))
     }

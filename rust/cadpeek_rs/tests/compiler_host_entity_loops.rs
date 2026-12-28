@@ -1,5 +1,6 @@
 #![cfg(all(feature = "cli", feature = "agent-compiler"))]
-//! `doc.entities()` rows of a HATCH: the loops inside `vertices` and the length of the boundary.
+//! `doc.entities()` rows of a HATCH: the loops inside `vertices`, the length of the boundary, and
+//! what a row with too many vertices says instead.
 
 use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
 use acadrust::{
@@ -317,21 +318,6 @@ fn a_viewport_lists_the_loops_it_shows() {
 }
 
 #[test]
-fn loops_are_left_out_together_with_the_vertices() {
-    let ws = hermetic_tempdir();
-    let script = r#"
-        return [511, 512].map(n => {
-            const d = new cad.Drawing({ units: "mm" });
-            d.hatch(cad.polarPoints(n, 10).map(p => [p.x, p.y]));
-            d.save(`poly${n}.dwg`);
-            const [row] = cad.open(`poly${n}.dwg`).entities();
-            return [row.vertices?.length ?? null, row.loops?.length ?? null];
-        });
-    "#;
-    assert_eq!(eval(ws.path(), script), json!([[512, 1], [null, null]]));
-}
-
-#[test]
 fn only_a_hatch_has_loops() {
     let ws = hermetic_tempdir();
     let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)];
@@ -640,4 +626,171 @@ fn other_entities_have_no_perimeter() {
         let expected = json!({ "line": 5, "types": ["LINE", "REGION", "SOLID"], "keys": [] });
         assert_eq!(eval(ws.path(), &script), expected, "{name}");
     }
+}
+
+#[test]
+fn a_row_above_the_limit_says_how_many_vertices_it_has() {
+    let ws = hermetic_tempdir();
+    let script = r#"
+        const describe = row => ({
+            vertices: row.vertices?.length ?? null,
+            loops: row.loops?.length ?? null,
+            omitted: row.vertices_omitted ?? null,
+        });
+        const save = (kind, n, ext, draw) => {
+            const d = new cad.Drawing({ units: "mm" });
+            draw(d, cad.polarPoints(n, 10).map(p => [p.x, p.y]));
+            const name = `${kind}${n}.${ext}`;
+            d.save(name);
+            return describe(cad.open(name).entities()[0]);
+        };
+        return ["dwg", "dxf"].map(ext => ({
+            hatches: [510, 511, 512, 513].map(n =>
+                save("hatch", n, ext, (d, points) => d.hatch(points))),
+            polylines: [512, 513].map(n =>
+                save("polyline", n, ext, (d, points) => d.polyline(points, { closed: true }))),
+        }));
+    "#;
+    let listed = |count: usize, loops: Option<usize>| {
+        json!({ "vertices": count, "loops": loops, "omitted": null })
+    };
+    for got in eval(ws.path(), script).as_array().expect("formats") {
+        // A hatch loop repeats its first point.
+        assert_eq!(got["hatches"][0], listed(511, Some(1)));
+        assert_eq!(got["hatches"][1], listed(512, Some(1)));
+        assert_eq!(got["polylines"][0], listed(512, None));
+        for (row, count, loop_count) in [
+            (&got["hatches"][2], 513, Some(1)),
+            (&got["hatches"][3], 514, Some(1)),
+            (&got["polylines"][1], 513, None),
+        ] {
+            assert_eq!((&row["vertices"], &row["loops"]), (&Value::Null, &Value::Null), "{row}");
+            let omitted = &row["omitted"];
+            assert_eq!(omitted["count"], count);
+            assert_eq!(omitted["limit"], 512);
+            assert_eq!(omitted["reason"], "vertex_limit");
+            assert_eq!(omitted.get("loop_count"), loop_count.map(Value::from).as_ref());
+            assert!(omitted["fetch"].as_str().expect("fetch").contains("include_points: true"));
+        }
+    }
+}
+
+/// A plate of 320 x 80 with 256 square holes: 1285 points in 257 loops.
+const PLATE: &str = r#"
+    const ring = (x, y, w, h) => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+    const holes = Array.from({ length: 256 }, (_, i) =>
+        ring((i % 32) * 10 + 2, Math.floor(i / 32) * 10 + 2, 5, 5));
+    const plate = () => {
+        const d = new cad.Drawing({ units: "mm" });
+        d.hatch({ points: ring(0, 0, 320, 80), holes });
+        return d;
+    };
+"#;
+
+fn assert_omitted_plate(what: &str, row: &Value) {
+    assert!(row.get("vertices").is_none() && row.get("loops").is_none(), "{what}: {row}");
+    assert_eq!(row["vertices_omitted"]["count"], 1285, "{what}");
+    assert_eq!(row["vertices_omitted"]["loop_count"], 257, "{what}");
+    assert_same_length(what, row, [800.0, 5120.0, 5920.0], true);
+}
+
+fn assert_whole_plate(what: &str, row: &Value) {
+    assert!(row.get("vertices_omitted").is_none(), "{what}");
+    let rings = cut(row);
+    assert_eq!(rings.len(), 257, "{what}");
+    assert_eq!(rings.iter().map(Vec::len).sum::<usize>(), 1285, "{what}");
+    assert!(rings.iter().all(|ring| ring.first() == ring.last()), "{what}");
+    assert_same_length(what, row, [800.0, 5120.0, 5920.0], true);
+}
+
+#[test]
+fn include_points_returns_every_loop() {
+    let ws = hermetic_tempdir();
+    let script = format!(
+        r#"{PLATE}
+        return ["plate.dwg", "plate.dxf"].map(name => {{
+            plate().save(name);
+            const doc = cad.open(name);
+            const options = {{ type: "HATCH" }};
+            const first = more => doc.entities({{ ...options, ...more }})[0];
+            return {{
+                short: first({{}}),
+                refused: first({{ include_points: false }}),
+                full: first({{ include_points: true }}),
+                paged: first({{ include_points: true, offset: 0, limit: 1 }}),
+            }};
+        }});"#
+    );
+    for rows in eval(ws.path(), &script).as_array().expect("formats") {
+        assert_close("area", number(&rows["short"], "area"), 19200.0, 1e-6);
+        assert_omitted_plate("default", &rows["short"]);
+        assert_eq!(rows["refused"], rows["short"]);
+        assert_whole_plate("full", &rows["full"]);
+        assert_eq!(rows["paged"], rows["full"]);
+    }
+}
+
+#[test]
+fn include_points_works_through_a_viewport() {
+    let ws = hermetic_tempdir();
+    let script = format!(
+        r#"{PLATE}
+        const d = plate();
+        d.layout("Sheet", [200, 100],
+            [{{ center: [100, 50], size: [170, 50], view_center: [160, 40], scale: 2 }}]);
+        d.save("sheet.dwg");
+        const doc = cad.open("sheet.dwg", {{ layout: "Sheet" }});
+        const first = more => doc.entities({{ type: "HATCH", ...more }})[0];
+        return [first({{}}), first({{ include_points: true }})];"#
+    );
+    let rows = eval(ws.path(), &script);
+    assert_omitted_plate("default", &rows[0]);
+    assert_whole_plate("full", &rows[1]);
+}
+
+#[test]
+fn include_points_leaves_small_rows_alone() {
+    let ws = hermetic_tempdir();
+    let mut drawing = hatches(vec![one_hole(), nested(), vec![bulge_circle(20.0, 0.0)]]);
+    drawing.push(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 3.0, 4.0, 0.0)));
+    for ext in BOTH {
+        let name = format!("small.{ext}");
+        write(ws.path(), &name, &drawing);
+        let script = format!(
+            r#"const doc = cad.open({name:?});
+            return [undefined, false, true]
+                .map(include_points => doc.entities({{ include_points }}))
+                .concat([doc.entities()]);"#
+        );
+        let got = eval(ws.path(), &script);
+        let got = got.as_array().expect("calls");
+        assert_eq!(got[3].as_array().map(Vec::len), Some(4));
+        assert!(got.iter().all(|rows| rows == &got[3]), "{name}");
+        assert!(!got[3].to_string().contains("vertices_omitted"), "{name}");
+    }
+}
+
+#[test]
+fn include_points_must_be_a_boolean_for_expanded_rows() {
+    let ws = hermetic_tempdir();
+    write(ws.path(), "plain.dxf", &hatches(vec![one_hole()]));
+    let script = r#"
+        const doc = cad.open("plain.dxf");
+        const attempt = options => {
+            try { return doc.entities(options).length; } catch (e) { return e.message; }
+        };
+        return [
+            { include_points: "yes" }, { include_points: 1 }, { include_points: null },
+            { include_points: true, expand_blocks: false },
+            { include_points: false, expand_blocks: false },
+        ].map(attempt);
+    "#;
+    let got = eval(ws.path(), script);
+    for i in 0..3 {
+        let message = got[i].as_str().unwrap_or_else(|| panic!("accepted: {got}"));
+        assert!(message.contains("InvalidArgs: include_points must be boolean"), "{message}");
+    }
+    let message = got[3].as_str().unwrap_or_else(|| panic!("accepted: {got}"));
+    assert!(message.contains("InvalidArgs: include_points needs expanded rows"), "{message}");
+    assert_eq!(got[4], 1);
 }

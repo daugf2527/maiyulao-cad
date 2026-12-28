@@ -160,6 +160,7 @@ declare namespace cad {
     loop_count?: number;
   }
   interface HatchLoopRange { index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number; start: number; count: number; }
+  interface VerticesOmitted { count: number; limit: number; reason: "vertex_limit"; loop_count?: number; fetch: string; }
   interface HatchPerimeter { outer: number; holes: number; total: number; exact: boolean; }
   interface EntityInfo {
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
@@ -180,6 +181,9 @@ declare namespace cad {
      * `index` is the stored path number, as in `hatch.boundary_loops` of query({ include_points: true }).
      * In a HATCH cut by a viewport it is the position in this list. */
     loops?: HatchLoopRange[];
+    /** Stands in for `vertices` and `loops` in a row above 512 points, where repeated closing points count.
+     * A row without `vertices` and `vertices_omitted` has no points. */
+    vertices_omitted?: VerticesOmitted;
     hatch?: HatchInfo; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
   }
   interface DimInfo {
@@ -234,8 +238,10 @@ declare namespace cad {
     summary(opts?: { include_frames?: boolean }): DocSummary;
     hiddenLayers(): HiddenLayerSummary;
     snapshotVersion(): string;
-    /** Expanded scene order by anchor (y descending, x ascending, handle). Use expand_blocks: false for rawEntities behavior. */
-    entities(opts?: DocPageOptions & { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; include_occluded?: boolean; expand_blocks?: boolean }): EntityInfo[];
+    /** Expanded scene order by anchor (y descending, x ascending, handle). Use expand_blocks: false for rawEntities behavior.
+     * include_points: true returns every vertex of rows that would have `vertices_omitted`. It cannot be combined with
+     * expand_blocks: false. On large drawings filter by type, layer or bbox, or page with offset and limit. */
+    entities(opts?: DocPageOptions & { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; include_occluded?: boolean; expand_blocks?: boolean; include_points?: boolean }): EntityInfo[];
     lineage(opts: { id: string } | { handle: string }): (EntityLineage & { children: string[] }) | null;
     /** Top-level entities in drawing order, counting each INSERT once. */
     rawEntities(opts?: DocPageOptions & { lineage?: boolean; type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean }): RawEntityInfo[];
