@@ -92,6 +92,18 @@ pub struct HatchPaths {
     pub(super) traits: Box<[region_area::RingTraits]>,
 }
 
+/// One loop of a hatch inside the joined points of its row.
+#[derive(Debug, Clone, Serialize)]
+pub struct HatchLoopRange {
+    /// Path number in the HATCH. In a row cut by a viewport, the position among its loops.
+    pub index: usize,
+    pub role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_index: Option<usize>,
+    pub start: usize,
+    pub count: usize,
+}
+
 pub use cad_kernel::entity_geom::leader::{
     MultiLeaderArrowhead, MultiLeaderGeometry, MultiLeaderRootGeometry,
 };
@@ -213,6 +225,26 @@ impl SceneEntity {
             *start = end;
             Some(ring)
         })
+    }
+
+    /// The loops of a HATCH in `points`, `None` for any other entity.
+    pub fn hatch_loops(&self) -> Option<Vec<HatchLoopRange>> {
+        use crate::entity_geom::hatch::{loop_nesting, loop_roles};
+        let (paths, hatch) = (self.hatch_paths.as_deref()?, self.hatch.as_deref()?);
+        let range = |i: usize, index, role, parent_index| {
+            let start = i.checked_sub(1).map_or(0, |previous| paths.ends[previous]);
+            HatchLoopRange { index, role, parent_index, start, count: paths.ends[i] - start }
+        };
+        if paths.metric.is_some() {
+            return Some(hatch.boundary_loops.iter().enumerate()
+                .map(|(i, l)| range(i, l.index, l.role, l.parent_index)).collect());
+        }
+        // A viewport cut the row into new rings, which the stored loops do not describe.
+        let rings: Vec<_> = self.hatch_rings().map(<[_]>::to_vec).collect();
+        let nesting = loop_nesting(&rings);
+        let roles = loop_roles(&nesting);
+        Some(nesting.into_iter().zip(roles).enumerate()
+            .filter_map(|(i, (info, role))| Some(range(i, i, role?, info?.parent))).collect())
     }
 
     pub(super) fn filled_rings(&self, paths: &HatchPaths) -> Vec<Vec<[f64; 2]>> {

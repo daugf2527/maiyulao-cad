@@ -441,6 +441,19 @@ pub(super) fn point_in_polygon(px: f64, py: f64, verts: &[[f64; 2]]) -> bool {
     inside
 }
 
+/// Most points a row lists.
+const MAX_ROW_VERTICES: usize = 512;
+
+fn insert_vertices(map: &mut serde_json::Map<String, Value>, e: &SceneEntity) {
+    if e.points.is_empty() || e.points.len() > MAX_ROW_VERTICES {
+        return;
+    }
+    map.insert("vertices".into(), json!(e.points));
+    if let Some(loops) = e.hatch_loops() {
+        map.insert("loops".into(), json!(loops));
+    }
+}
+
 pub(super) fn entity_to_rich_json(
     e: &SceneEntity,
     doc: &CadDocument,
@@ -474,9 +487,7 @@ pub(super) fn entity_to_rich_json(
     if e.rotation_deg != 0.0 {
         map.insert("rotation".into(), json!(e.rotation_deg));
     }
-    if !e.points.is_empty() && e.points.len() <= 512 {
-        map.insert("vertices".into(), json!(e.points));
-    }
+    insert_vertices(&mut map, e);
     let is_expanded_child = !e.block_path.is_empty() || e.source_document_id != 0;
     if is_expanded_child {
         // Expanded INSERT / XREF children reference block-local definition handles in

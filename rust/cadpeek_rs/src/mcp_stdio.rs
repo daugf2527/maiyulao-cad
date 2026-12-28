@@ -932,7 +932,7 @@ API CONTRACT (`globalThis.cad`):
   - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, bbox_unavailable_reason, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
   - `doc.hiddenLayers()` -> `{ hidden_layer_entity_count, hidden_by_layer }`
   - `doc.snapshotVersion()` -> string
-  - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, text?, height?, rotation?, block_name?, scale?, measurement?`)
+  - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, loops?, text?, height?, rotation?, block_name?, scale?, measurement?`)
   - `doc.rawEntities({ type?, layer?, block?, include_hidden?, offset?, limit? })` -> unexploded top-level space entities (counts each INSERT as 1)
   - `doc.texts({ layer?, regex?, include_hidden? })` -> `{ handle, type, layer, layer_hidden, layer_frozen, text, x, y, height, rotation, bbox }[]`
   - `doc.dimensions({ layer?, include_hidden? })` -> `{ handle, type, layer, display_text, numeric_text, actual_measurement, is_overridden, mismatch_delta, bbox }[]`

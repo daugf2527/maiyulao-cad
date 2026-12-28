@@ -139,11 +139,18 @@ declare namespace cad {
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     block_name?: string; text?: string;
   }
+  interface HatchLoopRange { index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number; start: number; count: number; }
   interface EntityInfo {
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     bbox: [number, number, number, number]; center?: Pt; start?: Pt; end?: Pt; radius?: number;
     start_angle?: number; end_angle?: number; length: number; area: number; closed: boolean;
-    vertices?: Pt[]; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
+    /** A HATCH lists its loops one after another. Draw each loop on its own: `vertices.slice(start, start + count)`. */
+    vertices?: Pt[];
+    /** HATCH only, present exactly when `vertices` is. `count` includes a repeated closing point.
+     * `index` is the stored path number, as in `hatch.boundary_loops` of query({ include_points: true }).
+     * In a HATCH cut by a viewport it is the position in this list. */
+    loops?: HatchLoopRange[];
+    text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
   }
   interface DimInfo {
     handle: string; type: string; layer: string; display_text: string; numeric_text: number | null;
