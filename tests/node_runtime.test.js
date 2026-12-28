@@ -84,9 +84,9 @@ test("early stdin closure preserves native failure and releases the slot", async
 test("search treats a leading dash in CAD label text as a literal pattern", () => {
   const file = "drawing with spaces.dxf";
   assert.deepEqual(cad.search(file, "-A", ["--layout", "Model"]), [
-    "query", file, "--text=-A", "--json", "--layout", "Model",
+    "search", "--json", "--layout", "Model", file, "--", "-A",
   ]);
-  assert.deepEqual(cad.search(file, "REV"), ["query", file, "--text=REV", "--json"]);
+  assert.deepEqual(cad.search(file, "REV"), ["search", "--json", file, "--", "REV"]);
 });
 
 test("CAD helpers pass leading-dash drawing and output filenames literally", async () => {
@@ -97,7 +97,7 @@ test("CAD helpers pass leading-dash drawing and output filenames literally", asy
   assert.deepEqual(cad.inspect(file, ["--full"]), inspectArgs);
   assert.deepEqual(await cad.inspectAsync(file, ["--full"]), inspectArgs);
   assert.deepEqual(cad.search(file, "-A", ["--layout", "Model"]), [
-    "query", local(file), "--text=-A", "--json", "--layout", "Model",
+    "search", "--json", "--layout", "Model", local(file), "--", "-A",
   ]);
   assert.deepEqual(JSON.parse(cad.crop(file, "-detail.png", ["--theme", "color"])), [
     "render", local(file), "-o", local("-detail.png"), "--theme", "color",
@@ -105,8 +105,21 @@ test("CAD helpers pass leading-dash drawing and output filenames literally", asy
   assert.deepEqual(JSON.parse(cad.exportPdf(file, "--sheet.pdf")), [
     "render", local(file), "-o", local("--sheet.pdf"),
   ]);
+  assert.deepEqual(JSON.parse(cad.exportPdf(file, "--SHEET.PDF")), [
+    "render", local(file), "-o", local("--SHEET.PDF"),
+  ]);
   assert.deepEqual(JSON.parse(cad.exportPdf(file, "sheets", ["--split-frames"])), [
     "render", local(file), "-o", "sheets", "--format", "pdf", "--split-frames",
+  ]);
+  assert.deepEqual(JSON.parse(cad.exportPdf(file, "sheets", ["--split-frames", "--format", "jpg"])), [
+    "render", local(file), "-o", "sheets", "--split-frames", "--format", "jpg",
+  ]);
+  // render would rasterise extension-less or non-.pdf outputs, so exportPdf keeps the pdf verb there.
+  assert.deepEqual(JSON.parse(cad.exportPdf(file, "-sheet")), [
+    "pdf", local(file), "-o", local("-sheet"),
+  ]);
+  assert.deepEqual(JSON.parse(cad.exportPdf(file, "sheet.png", ["--grid"])), [
+    "pdf", local(file), "-o", "sheet.png", "--grid",
   ]);
   assert.deepEqual(cad.audit(file), ["audit", local(file), "--json"]);
   assert.deepEqual(cad.stats(file), ["measure", local(file), "--json"]);
