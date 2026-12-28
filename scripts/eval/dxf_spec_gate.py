@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -59,7 +60,7 @@ d.hatch(
   }}
 );
 d.text([100, 3100], "DXF SPEC GATE", {{ layer: "ANNO", height: 120, justify: "center" }});
-d.mtext([100, 2700], "Line one\\\\PLine two", {{ layer: "ANNO", height: 100, width: 1200 }});
+d.mtext([100, 2700], "Line one\\nLine two", {{ layer: "ANNO", height: 100, width: 1200 }});
 d.linearDim([0, 0], [4000, 0], {{ layer: "ANNO", offset: -400, style: "CHILD_SPEC" }});
 d.leader([[1000, 1000], [1400, 1400]], {{ layer: "ANNO" }});
 d.wipeout([[500, 500], [700, 500], [700, 700], [500, 700]], {{ layer: "GEOM" }});
@@ -138,28 +139,80 @@ def _check_generated(bin_path: str) -> tuple[list[dict], int]:
                 "by_code": dict(collections.Counter(f["code"] for f in sa["findings"])),
             })
 
-        # Negative control: AC1021 with explicit transparency (440) must trigger version_unsupported_transparency.
+        # Decompile -> replay AC1032 showcase must preserve spec compliance (`error_count == 0`).
+        replay_name = "replayed_AC1032.dwg"
+        replay_script = ws / "replay_ac1032.js"
+        replay_script.write_text(
+            """
+const doc = cad.open("showcase_AC1032.dwg", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code };
+""",
+            encoding="utf-8",
+        )
+        r_dec = _run_cmd([bin_path, "eval", "--workspace", str(ws), "--file", str(replay_script), "--json"], cwd=ws)
+        if r_dec.returncode != 0:
+            failures += 1
+            results.append({"name": replay_name, "status": "decompile_failed", "stderr": r_dec.stderr.strip()})
+        else:
+            payload = json.loads(r_dec.stdout)["result"]
+            js_file = ws / f"{replay_name}.js"
+            js_file.write_text(f'{payload["code"]}\nreturn d.save("{replay_name}");\n', encoding="utf-8")
+            sub_gen = _run_cmd([bin_path, "eval", "--workspace", str(ws), "--file", str(js_file), "--json"], cwd=ws)
+            sub_out = ws / replay_name
+            if sub_gen.returncode != 0 or not sub_out.is_file():
+                failures += 1
+                results.append({"name": replay_name, "status": "replay_failed", "stderr": sub_gen.stderr.strip()})
+            else:
+                sa = _audit_spec(bin_path, sub_out)
+                ok = sa["error_count"] == 0
+                if not ok:
+                    failures += 1
+                results.append({"name": replay_name, "status": "ok" if ok else "spec_error", "error_count": sa["error_count"], "warning_count": sa["warning_count"], "by_code": dict(collections.Counter(f["code"] for f in sa["findings"]))})
+
+        # Negative control 1: compiler refuses explicit transparency (440) when targeting AC1021.
         neg_name = "neg_AC1021_transparency.dwg"
         neg_script = ws / "neg_ac1021_tr.js"
         neg_script.write_text(_js_showcase("AC1021", neg_name, True), encoding="utf-8")
         neg_gen = _run_cmd([bin_path, "eval", "--workspace", str(ws), "--file", str(neg_script), "--json"], cwd=ws)
-        neg_path = ws / neg_name
-        if neg_gen.returncode != 0 or not neg_path.is_file():
+        refused_cleanly = neg_gen.returncode != 0 and "AC1024" in (neg_gen.stdout + neg_gen.stderr)
+        if not refused_cleanly:
             failures += 1
-            results.append({"name": neg_name, "status": "generate_failed", "stderr": neg_gen.stderr.strip()})
-        else:
-            sa = _audit_spec(bin_path, neg_path)
-            codes = collections.Counter(f["code"] for f in sa["findings"])
-            ok = codes.get("version_unsupported_transparency", 0) > 0
-            if not ok:
+        results.append({
+            "name": f"{neg_name}_compiler_guard",
+            "status": "expected_refusal_caught" if refused_cleanly else "missed_compiler_guard",
+        })
+
+        # Negative control 2: audit --spec still catches DXF 440 transparency in pre-AC1024 files.
+        ac21_dxf = ws / "showcase_AC1021.dxf"
+        if ac21_dxf.is_file():
+            raw_dxf = ac21_dxf.read_bytes().decode("utf-8")
+            eol = "\r\n" if "\r\n" in raw_dxf else "\n"
+            patched_dxf, n_sub = re.subn(
+                r"(100\r?\nAcDbLine\r?\n)",
+                f"440{eol}33554496{eol}\\1",
+                raw_dxf,
+                count=1,
+            )
+            if n_sub != 1:
                 failures += 1
-            results.append({
-                "name": neg_name,
-                "status": "expected_violation_caught" if ok else "missed_expected_violation",
-                "error_count": sa["error_count"],
-                "warning_count": sa["warning_count"],
-                "by_code": dict(codes),
-            })
+                results.append({"name": "neg_AC1021_injected.dxf", "status": "patch_marker_not_found"})
+            else:
+                injected_dxf = ws / "neg_AC1021_injected.dxf"
+                injected_dxf.write_bytes(patched_dxf.encode("utf-8"))
+                sa = _audit_spec(bin_path, injected_dxf)
+                codes = collections.Counter(f["code"] for f in sa["findings"])
+                ok = codes.get("version_unsupported_transparency", 0) > 0
+                if not ok:
+                    failures += 1
+                results.append({
+                    "name": injected_dxf.name,
+                    "status": "expected_violation_caught" if ok else "missed_expected_violation",
+                    "error_count": sa["error_count"],
+                    "warning_count": sa["warning_count"],
+                    "by_code": dict(codes),
+                })
     return results, failures
 
 

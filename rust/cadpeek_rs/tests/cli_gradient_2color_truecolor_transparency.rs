@@ -323,3 +323,40 @@ fn invalid_layer_options_do_not_add_an_edit_step() {
         ["COACH_UNKNOWN_OPTION", "COACH_INVALID_COLOR", "COACH_INVALID_OPTIONS"], true
     ]));
 }
+
+#[test]
+fn ac1021_rejects_non_default_transparency_on_layers_entities_and_save_override() {
+    let ws = hermetic_tempdir();
+    let result = eval(
+        ws.path(),
+        r#"
+        const capture = fn => { try { fn(); return "accepted"; } catch (e) { return e.message || String(e); } };
+        const errLayer = capture(() => {
+            const d = new cad.Drawing({ units: "mm", version: "AC1021" });
+            d.layer("T_LAYER", { transparency: 30 });
+            d.line(0, 0, 10, 0, { layer: "T_LAYER" });
+            d.save("bad_layer.dwg");
+        });
+        const errEntity = capture(() => {
+            const d = new cad.Drawing({ units: "mm", version: "AC1021" });
+            d.line(0, 0, 10, 0, { transparency: 25 });
+            d.save("bad_entity.dwg");
+        });
+        const errSaveOverride = capture(() => {
+            const d = new cad.Drawing({ units: "mm" });
+            d.line(0, 0, 10, 0, { transparency: 40 });
+            d.save("bad_override.dwg", { version: "AC1021" });
+        });
+        const dOk = new cad.Drawing({ units: "mm", version: "AC1021" });
+        dOk.layer("ZERO_TR", { transparency: 0 });
+        dOk.line(0, 0, 10, 0, { layer: "ZERO_TR", transparency: "ByLayer" });
+        const okSave = dOk.save("ok_ac1021.dwg");
+        return { errLayer, errEntity, errSaveOverride, ok: okSave.ok };
+        "#,
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    for key in ["errLayer", "errEntity", "errSaveOverride"] {
+        let msg = result[key].as_str().unwrap_or("");
+        assert!(msg.contains("AC1024"), "{key}: expected AC1024+ version guard error, got: {msg}");
+    }
+}

@@ -686,9 +686,17 @@ impl NativeDrawingBuilder {
                 .map(properties::EntityTransparency::native_layer)
                 .transpose()
                 .map_err(|e| e.message().to_owned())?;
-            if tr.is_some_and(|t| !t.is_opaque()) {
-                properties::ensure_transparency_app_id(&mut self.doc)
-                    .map_err(|e| e.message().to_owned())?;
+            if let Some(t) = tr {
+                properties::check_version_transparency(
+                    &self.doc,
+                    t,
+                    &format!("Layer '{}'", layer.name),
+                )
+                .map_err(|e| e.message().to_owned())?;
+                if !t.is_opaque() {
+                    properties::ensure_transparency_app_id(&mut self.doc)
+                        .map_err(|e| e.message().to_owned())?;
+                }
             }
             if let Some(existing) = self.doc.layers.get_mut(&layer.name) {
                 existing.color = color;
@@ -1056,6 +1064,8 @@ impl NativeDrawingBuilder {
         let t_save = std::time::Instant::now();
         let (target, format) = super::new_target(out)?;
         self.apply_save_version_override(opts).map_err(String::from)?;
+        properties::check_doc_transparency_version(&self.doc)
+            .map_err(|e| e.message().to_owned())?;
         if self.entity_count() == 0 && self.operations.is_empty() {
             return Err("InvalidArgs: need at least one model entity".into());
         }

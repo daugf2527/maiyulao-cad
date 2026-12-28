@@ -214,6 +214,49 @@ impl EntityTransparency {
     }
 }
 
+pub(super) fn check_version_transparency(
+    doc: &CadDocument,
+    tr: Transparency,
+    target: &str,
+) -> Result<(), crate::CadError> {
+    if doc.version < acadrust::DxfVersion::AC1024
+        && crate::writeback::is_non_default_transparency(tr)
+    {
+        return Err(crate::CadError::invalid_args(format!(
+            "{target} transparency requires AC1024 (2010)+ (target version is {}); remove transparency or upgrade version to AC1024/AC1027/AC1032",
+            super::document::format_dwg_version(doc.version)
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn check_doc_transparency_version(doc: &CadDocument) -> Result<(), crate::CadError> {
+    if doc.version >= acadrust::DxfVersion::AC1024 {
+        return Ok(());
+    }
+    for l in doc.layers.iter() {
+        check_version_transparency(doc, l.transparency, &format!("Layer '{}'", l.name))?;
+    }
+    for e in doc.entities() {
+        check_version_transparency(doc, e.common().transparency, "Entity")?;
+    }
+    Ok(())
+}
+
+pub(super) fn apply_layer_transparency(
+    doc: &mut CadDocument,
+    layer: &mut acadrust::Layer,
+    tr: EntityTransparency,
+) -> Result<(), crate::CadError> {
+    let native = tr.native_layer()?;
+    check_version_transparency(doc, native, &format!("Layer '{}'", layer.name))?;
+    layer.transparency = native;
+    if !layer.transparency.is_opaque() {
+        ensure_transparency_app_id(doc)?;
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_transparency_app_id(doc: &mut CadDocument) -> Result<(), crate::CadError> {
     if doc.app_ids.contains("AcCmTransparency") {
         return Ok(());
@@ -327,7 +370,10 @@ pub(super) fn apply(
         c.linetype_handle = None;
     }
     if let Some(tr) = props.transparency {
-        c.transparency = tr.native_entity().map_err(|e| e.message().to_owned())?;
+        let native = tr.native_entity().map_err(|e| e.message().to_owned())?;
+        check_version_transparency(doc, native, "Entity")
+            .map_err(|e| e.message().to_owned())?;
+        c.transparency = native;
     }
     Ok(())
 }

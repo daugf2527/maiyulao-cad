@@ -153,6 +153,47 @@ fn find_r12_dangling_dim_blocks(doc: &CadDocument) -> Vec<Handle> {
         .collect()
 }
 
+fn find_r12_dangling_insert_blocks(doc: &CadDocument) -> Vec<Handle> {
+    doc.entities()
+        .filter_map(|e| {
+            let ins = cad_kernel::as_insert(e)?;
+            let name = ins.block_name.as_str();
+            (!name.is_empty() && doc.block_records.get(name).is_none())
+                .then_some(ins.common.handle)
+        })
+        .collect()
+}
+
+/// Mirror `acadrust::io::dwg::r12::needs_r12_downsave` so preflight catches R12
+/// DWG down-saves before `R12Writer` drops `BLOCK_RECORD` entries (e.g. `*X1`).
+pub(crate) fn r12_needs_downsave(doc: &CadDocument) -> bool {
+    doc.entities().any(|entity| {
+        !matches!(
+            entity,
+            EntityType::Point(_)
+                | EntityType::Line(_)
+                | EntityType::Circle(_)
+                | EntityType::Arc(_)
+                | EntityType::Text(_)
+                | EntityType::Solid(_)
+                | EntityType::Face3D(_)
+                | EntityType::Block(_)
+                | EntityType::BlockEnd(_)
+                | EntityType::Viewport(_)
+                | EntityType::AttributeDefinition(_)
+                | EntityType::AttributeEntity(_)
+                | EntityType::Dimension(_)
+                | EntityType::Polyline(_)
+                | EntityType::Polyline2D(_)
+                | EntityType::Polyline3D(_)
+                | EntityType::PolyfaceMesh(_)
+                | EntityType::PolygonMesh(_)
+                | EntityType::Shape(_)
+                | EntityType::Seqend(_)
+        ) && cad_kernel::as_insert(entity).is_none()
+    })
+}
+
 pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), crate::CadError> {
     if doc.version == DxfVersion::Unknown {
         return Err(crate::CadError::lossy_write_refused(
@@ -174,7 +215,9 @@ pub(crate) fn check_encoding(doc: &CadDocument, dwg: bool) -> Result<(), crate::
     let loss = if dwg {
         let (entities, objects) = inspect_dwg_write_losses(doc, doc.version);
         let r12_dangling = doc.version == DxfVersion::AC1009
-            && !find_r12_dangling_dim_blocks(doc).is_empty();
+            && (!find_r12_dangling_dim_blocks(doc).is_empty()
+                || !find_r12_dangling_insert_blocks(doc).is_empty()
+                || r12_needs_downsave(doc));
         r12_dangling
             || !entities.is_empty()
             || !objects.is_empty()
@@ -626,18 +669,20 @@ fn preflight_dwg_write(
     degraded_reasons: &mut Vec<String>,
 ) -> Result<(usize, usize, Vec<String>), crate::CadError> {
     let orig_version = doc.version;
-    let needs_version_upgrade = doc.version == DxfVersion::Unknown
-        || (doc.version < DxfVersion::AC1021 && opts.has_non_ascii_additions);
+    let r12_downsave_upgrade = orig_version == DxfVersion::AC1009 && r12_needs_downsave(doc);
+    let needs_version_upgrade = orig_version == DxfVersion::Unknown
+        || (orig_version < DxfVersion::AC1021 && opts.has_non_ascii_additions)
+        || r12_downsave_upgrade;
     let target_ver = if needs_version_upgrade {
         DxfVersion::AC1027
     } else {
-        doc.version
+        orig_version
     };
     let (bad_ents, bad_objs) = inspect_dwg_write_losses(doc, target_ver);
-    let r12_dangling_dims = if target_ver == DxfVersion::AC1009 {
-        find_r12_dangling_dim_blocks(doc)
+    let (r12_dangling_dims, r12_dangling_inserts) = if target_ver == DxfVersion::AC1009 {
+        (find_r12_dangling_dim_blocks(doc), find_r12_dangling_insert_blocks(doc))
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let bad_ent_cnt = bad_ents.len();
     let would_omit = bad_ent_cnt + bad_objs.len();
@@ -654,6 +699,12 @@ fn preflight_dwg_write(
         loss_reasons.push(format!(
             "dwg_r12_dangling_dim_blocks({})",
             r12_dangling_dims.len()
+        ));
+    }
+    if !r12_dangling_inserts.is_empty() {
+        loss_reasons.push(format!(
+            "dwg_r12_dangling_insert_blocks({})",
+            r12_dangling_inserts.len()
         ));
     }
     if !loss_reasons.is_empty() && (!opts.allow_lossy_dwg || opts.strict_lossless) {
@@ -686,6 +737,21 @@ fn preflight_dwg_write(
                 ));
             }
         }
+    }
+    if !r12_dangling_inserts.is_empty() {
+        for h in &r12_dangling_inserts {
+            if let Some(ins) = doc.get_entity(*h).and_then(cad_kernel::as_insert) {
+                if warnings.len() < 20 {
+                    warnings.push(format!(
+                        "Omitted dangling R12 Insert referencing missing block '{}' (handle {:X})",
+                        ins.block_name,
+                        h.value()
+                    ));
+                }
+            }
+        }
+        let purge: HashSet<Handle> = r12_dangling_inserts.iter().copied().collect();
+        purge_dangling_handles(doc, &purge);
     }
     if !loss_reasons.is_empty() {
         degraded_reasons.extend(loss_reasons);
@@ -1006,5 +1072,61 @@ mod tests {
             panic!("expected dimension");
         };
         assert!(cleared.base().block_name.is_empty());
+    }
+
+    #[test]
+    fn preflight_r12_hatch_and_dangling_insert_blocks_refused_strict_and_handled_lossy() {
+        use acadrust::entities::Insert;
+        let mut doc = CadDocument::with_version(DxfVersion::AC1009);
+        doc.add_entity(EntityType::Hatch(Box::new(acadrust::entities::Hatch::solid())))
+            .unwrap();
+        let mut degraded = Vec::new();
+        let strict_err = prepare_document_for_write(
+            &mut doc,
+            Path::new("out_r12.dwg"),
+            PreflightOptions {
+                is_dwg_out: true,
+                has_non_ascii_additions: false,
+                allow_lossy_dwg: false,
+                strict_lossless: true,
+            },
+            &mut degraded,
+        )
+        .expect_err("strict R12 write with HATCH must refuse cleanly instead of DwgWriter *X1 failure");
+        assert!(matches!(strict_err, crate::CadError::LossyWriteRefused(_)), "{strict_err}");
+
+        let mut degraded_lossy = Vec::new();
+        prepare_document_for_write(
+            &mut doc,
+            Path::new("out_r12.dwg"),
+            PreflightOptions {
+                is_dwg_out: true,
+                has_non_ascii_additions: false,
+                allow_lossy_dwg: true,
+                strict_lossless: false,
+            },
+            &mut degraded_lossy,
+        )
+        .expect("lossy R12 write with HATCH upgrades cleanly to AC1027");
+        assert_eq!(doc.version, DxfVersion::AC1027);
+        assert!(degraded_lossy.iter().any(|r| r == "dwg_version_upgrade(AC1009->AC1027)"));
+
+        let mut ins_doc = CadDocument::with_version(DxfVersion::AC1009);
+        ins_doc
+            .add_entity(EntityType::Insert(Insert::new("*X1", acadrust::Vector3::ZERO)))
+            .unwrap();
+        let ins_err = prepare_document_for_write(
+            &mut ins_doc,
+            Path::new("out_r12.dwg"),
+            PreflightOptions {
+                is_dwg_out: true,
+                has_non_ascii_additions: false,
+                allow_lossy_dwg: false,
+                strict_lossless: true,
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("strict R12 write must refuse dangling Insert *X1");
+        assert!(ins_err.to_string().contains("dwg_r12_dangling_insert_blocks(1)"), "{ins_err}");
     }
 }

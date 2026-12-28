@@ -92,10 +92,7 @@ pub(super) fn add_layer(doc: &mut CadDocument, layer: LayerSpec) -> Result<(), C
         l.is_plottable = plot;
     }
     if let Some(tr) = layer.transparency {
-        l.transparency = tr.native_layer()?;
-        if !l.transparency.is_opaque() {
-            super::properties::ensure_transparency_app_id(doc)?;
-        }
+        super::properties::apply_layer_transparency(doc, &mut l, tr)?;
     }
     l.handle = doc.allocate_handle();
     doc.layers

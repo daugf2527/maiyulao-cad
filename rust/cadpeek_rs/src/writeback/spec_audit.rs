@@ -551,7 +551,7 @@ fn required_entity_version(e: &EntityType) -> Option<(&'static str, DxfVersion)>
     }
 }
 
-fn is_non_default_transparency(t: Transparency) -> bool {
+pub(crate) fn is_non_default_transparency(t: Transparency) -> bool {
     matches!(t, Transparency::Explicit(v) if v != 0)
 }
 
