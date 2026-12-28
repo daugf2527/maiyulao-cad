@@ -2,6 +2,11 @@
 //! Signals of `inspect` that a reader uses to judge whether a drawing was read in full.
 mod support;
 
+use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, PolylineEdge};
+use acadrust::entities::{Hatch, Line, Shape, Text};
+use acadrust::tables::linetype::LineTypeComplexContent;
+use acadrust::tables::{LineType, LineTypeElement, TextStyle};
+use acadrust::{CadDocument, DwgWriter, DxfWriter, EntityType, Vector2, Vector3};
 use serde_json::{json, Value};
 use std::path::Path;
 use support::{hermetic_cmd, hermetic_tempdir, path_str};
@@ -187,6 +192,123 @@ fn inspect_and_render_agree_on_missing_shx_fonts() {
         assert_eq!(missing_font_reasons(&inspected), [&expected], "{name}");
         assert_eq!(missing_font_reasons(&rendered), [&expected], "{name}");
     }
+}
+
+const SYMBOL_FONT: &str = "absent_symbols_811.shx";
+
+/// A hatch, or the control line, and at most one object that draws with `SYMBOL_FONT`.
+fn drawing_with_symbol_style(case: &str) -> CadDocument {
+    let square = |min: f64, max: f64| {
+        let corners = [[min, min], [max, min], [max, max], [min, max]];
+        let corners = corners.map(|[x, y]| Vector2::new(x, y)).to_vec();
+        let mut path = BoundaryPath::new();
+        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(corners, true)));
+        path
+    };
+    let mut doc = CadDocument::new();
+    let mut style = TextStyle::new("SYMBOLS");
+    style.handle = doc.allocate_handle();
+    style.font_file = SYMBOL_FONT.into();
+    style.is_shape_file = case == "shape";
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+    let mut hatch = Hatch::solid();
+    hatch.add_path(square(0.0, 100.0));
+    match case {
+        "hatch_with_hole" => hatch.add_path(square(40.0, 60.0)),
+        "text" => {
+            let mut text = Text::with_value("A", Vector3::ZERO).with_height(5.0);
+            text.style = "SYMBOLS".into();
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        }
+        "shape" => {
+            let mut shape = Shape::new();
+            shape.shape_number = 65;
+            shape.style_name = "SYMBOLS".into();
+            shape.style_handle = Some(style.handle);
+            doc.add_entity(EntityType::Shape(shape)).unwrap();
+        }
+        "linetype_on_line" | "linetype_on_hatch" => {
+            let mut letter = LineTypeElement::dash(5.0);
+            let complex = letter.complex_mut();
+            complex.style_handle = style.handle;
+            complex.content = LineTypeComplexContent::Text { text: "A".into() };
+            let mut linetype = LineType::new("LETTERS");
+            linetype.add_element(letter);
+            linetype.add_element(LineTypeElement::space(-5.0));
+            doc.line_types.add(linetype).unwrap();
+            if case == "linetype_on_line" {
+                line.common.linetype = "LETTERS".into();
+            } else {
+                hatch.common.linetype = "LETTERS".into();
+            }
+        }
+        _ => {}
+    }
+    doc.text_styles.add(style).unwrap();
+    if matches!(case, "line" | "linetype_on_line") {
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+    if case != "line" {
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+    }
+    doc
+}
+
+/// A fill draws without fonts. It does not hide the font that other content needs (#811).
+#[test]
+fn only_content_that_draws_with_fonts_is_degraded_by_a_missing_font() {
+    let ws = hermetic_tempdir();
+    let mut wrong = Vec::new();
+    for (case, needs_font) in [
+        ("line", false),
+        ("hatch", false),
+        ("hatch_with_hole", false),
+        ("text", true),
+        ("shape", true),
+        ("linetype_on_line", true),
+        // The fill does not draw this linetype. Any complex linetype keeps the full font check.
+        ("linetype_on_hatch", true),
+    ] {
+        let doc = drawing_with_symbol_style(case);
+        for ext in ["dwg", "dxf"] {
+            let dir = ws.path().join(format!("{case}_{ext}"));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join(format!("drawing.{ext}"));
+            if ext == "dwg" {
+                DwgWriter::write_to_file(&path, &doc).unwrap();
+            } else {
+                DxfWriter::new(&doc).write_to_file(&path).unwrap();
+            }
+            let inventory = run(&["query", path_str(&path), "--json"])["missing_shx_fonts"].take();
+            assert!(
+                inventory.as_array().unwrap().contains(&json!(SYMBOL_FONT)),
+                "{case}.{ext}: {inventory}"
+            );
+            let png = dir.join("out.png");
+            for font_present in [false, true] {
+                if font_present {
+                    let font = acadrust::render::acadrust_shx();
+                    std::fs::write(dir.join(SYMBOL_FONT), font).unwrap();
+                }
+                let expected = if needs_font && !font_present {
+                    vec!["missing_shx_fonts(1)"]
+                } else {
+                    vec![]
+                };
+                let rendered = run(&["render", path_str(&path), "-o", path_str(&png), "--json"]);
+                for (command, out) in [("inspect", inspect(&path)), ("render", rendered)] {
+                    let clean = needs_font || out["degraded"] == false;
+                    if missing_font_reasons(&out) != expected || !clean {
+                        let reasons = &out["degraded_reasons"];
+                        wrong.push(format!(
+                            "{command} {case}.{ext}, font present: {font_present}: {reasons}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// `linetype_counts` shows what each object is drawn with, like `aci_counts` for color (#741).
