@@ -3,7 +3,7 @@
 use crate::cad_trace::{JOURNAL_VERSION, MAX_JOURNAL_BYTES, MAX_RECORD_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -29,6 +29,8 @@ struct Request {
     last_seq: u64,
     outcome: Option<bool>,
     selected: bool,
+    /// `trace.entity` events this request counted but did not write, by stage.
+    suppressed: BTreeMap<String, u64>,
 }
 
 fn invalid(why: impl Into<String>) -> io::Error {
@@ -126,7 +128,18 @@ impl Replay {
                 ()
             }
             "trace.step" if d["stage"].is_string() => (),
-            "trace.end" if d["ok"].is_boolean() => request.outcome = d["ok"].as_bool(),
+            "trace.end" if d["ok"].is_boolean() => {
+                request.outcome = d["ok"].as_bool();
+                if let Some(stages) = d["trace_entity_suppressed_by_stage"].as_object() {
+                    for (stage, count) in stages {
+                        let count = count
+                            .as_u64()
+                            .ok_or_else(|| invalid("malformed suppressed entity count"))?;
+                        let total = request.suppressed.entry(stage.clone()).or_insert(0);
+                        *total = total.saturating_add(count);
+                    }
+                }
+            }
             name if name.starts_with("trace.") => {
                 return Err(invalid("unsupported or malformed trace event"))
             }
@@ -167,7 +180,17 @@ impl Replay {
         }
         let selected = self.by_id.values().filter(|r| r.selected);
         let incomplete = selected.clone().filter(|r| r.outcome.is_none()).count();
-        let total_traces = selected.count();
+        let total_traces = selected.clone().count();
+        // Request completion and record completeness are separate facts: a finished request
+        // may still have dropped entity events under the production cap.
+        let mut suppressed: BTreeMap<String, u64> = BTreeMap::new();
+        for request in selected {
+            for (stage, count) in &request.suppressed {
+                let total = suppressed.entry(stage.clone()).or_insert(0);
+                *total = total.saturating_add(*count);
+            }
+        }
+        let suppressed_total = suppressed.values().fold(0u64, |a, b| a.saturating_add(*b));
         let mut events = Vec::with_capacity(self.events.len());
         for record in self.events {
             let outcome = record
@@ -185,6 +208,8 @@ impl Replay {
             "truncated": filter.offset.saturating_add(events.len()) < self.total,
             "traces": total_traces, "incomplete_traces": incomplete,
             "complete": total_traces != 0 && incomplete == 0,
+            "entity_events_suppressed": suppressed_total,
+            "entity_events_suppressed_by_stage": suppressed,
             "diagnostics_skipped": self.diagnostics_skipped, "events": events,
         }))
     }
@@ -319,6 +344,48 @@ mod tests {
         assert!(!all.to_string().contains("sensitive"));
         assert_eq!(all["diagnostics_skipped"], 1);
         assert_eq!(std::fs::read_to_string(f.path())?, log);
+        Ok(())
+    }
+
+    #[test]
+    fn finished_requests_still_report_dropped_entity_events() -> io::Result<()> {
+        let entity = json!({"stage":"pdf.import","source":A,"detail":{}});
+        let log = [
+            begin(A),
+            row(A, 2, "trace.entity", entity),
+            row(
+                A,
+                3,
+                "trace.end",
+                json!({"ok":true,"trace_entity_suppressed":1,
+                       "trace_entity_suppressed_by_stage":{"pdf.import":1}}),
+            ),
+            begin(B),
+            row(
+                B,
+                2,
+                "trace.end",
+                json!({"ok":true,"trace_entity_suppressed":0,
+                       "trace_entity_suppressed_by_stage":{}}),
+            ),
+        ]
+        .concat();
+        let mut f = NamedTempFile::new()?;
+        f.write_all(log.as_bytes())?;
+        let all = replay(f.path(), None, None, 0, 10)?;
+        assert_eq!(all["complete"], true);
+        assert_eq!(all["entity_events_suppressed"], 1);
+        assert_eq!(all["entity_events_suppressed_by_stage"]["pdf.import"], 1);
+        let clean = replay(f.path(), Some(B), None, 0, 10)?;
+        assert_eq!(clean["complete"], true);
+        assert_eq!(clean["entity_events_suppressed"], 0);
+        assert_eq!(clean["entity_events_suppressed_by_stage"], json!({}));
+
+        let mut bad = NamedTempFile::new()?;
+        let end = json!({"ok":true,"trace_entity_suppressed_by_stage":{"pdf.import":-1}});
+        write!(bad, "{}{}", begin(A), row(A, 2, "trace.end", end))?;
+        let err = replay(bad.path(), None, None, 0, 1).expect_err("negative count");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         Ok(())
     }
 
