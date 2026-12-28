@@ -93,6 +93,27 @@ jobs:
           cargo nextest run --locked --no-tests=pass -p maiyulao-cad --no-default-features --features cli
           cargo nextest run --locked --no-tests=pass --workspace --exclude maiyulao-cad
 
+  wasm-probe-budget:
+    name: Browser WASM Probe Build & First-Load Budget (#783)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: wasm-probe-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the browser probe (release, wasm32-unknown-unknown)
+        working-directory: rust/cadpeek_rs
+        run: cargo build --locked --release -p cad-vm --example wasm_probe --target wasm32-unknown-unknown
+      - name: Enforce the first-load gzip budget
+        run: python3 scripts/ci/verify_wasm_budget.py rust/cadpeek_rs/target/wasm32-unknown-unknown/release/examples/wasm_probe.wasm
+
   rust-cli-ci:
     name: Rust CLI Build (ci profile for Python & Web UI)
     needs: [changes]

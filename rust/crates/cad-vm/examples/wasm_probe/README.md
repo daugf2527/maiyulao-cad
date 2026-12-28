@@ -27,6 +27,15 @@ The public [lineweights fixture](../../../../../tests/fixtures/public_dwgs/PROVE
 3. Expect nine lines and two circles. The example writes millimetres to an in-memory DWG, reads it back, and compares the geometry including duplicate counts. The SVG uses the reopened entities. A separate read of `lineweights.dwg` must report 95 model-space entities.
 4. Download the verified DWG. Repeating the run measures a warm Worker. To exercise failure handling, remove the staged fixture and reload with the server running. No download should be available.
 
+## What CI keeps true
+
+Two checks keep these phase-0 conclusions from regressing between browser runs:
+
+- `[P2-WASM-PORTABLE-VM]` in `scripts/ci/verify_architecture_gates.py --phase p2` rejects std APIs in `cad-vm` and this example that compile for `wasm32-unknown-unknown` but trap or return `Unsupported` in a browser. Examples are the std clock, threads, the filesystem, processes, networking and `rayon`.
+- The `wasm-probe-budget` CI job builds this example with the release profile for `wasm32-unknown-unknown`. `scripts/ci/verify_wasm_budget.py` then fails if the module exceeds the 8 MiB gzip-9 first-load budget. The module is measured before `wasm-bindgen` strips its custom sections, so the figure is an upper bound.
+
+Neither check replaces the browser run above, which is the only test of the Worker, the browser clock and the DWG path.
+
 ## What the numbers cover
 
 The drawing timer covers the fixed script, DWG write, readback and verification. The sample timer covers the in-memory DWG read and model-space count. Both exclude network transfer and initial module loading. To measure compressed bytes on disk, run `gzip -9 -c "$site/wasm_probe_bg.wasm" | wc -c` and record the build profile and tool versions.

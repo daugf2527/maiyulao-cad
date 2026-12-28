@@ -40,6 +40,9 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        - `[P2-ERROR-CLASSIFY-GUESS-RATCHET]` (#263)
        - `[P2-NO-NEW-SCORE-MAGIC]` (#278)
        - `[P2-PUBLIC-REPO-HYGIENE]` (MIT public hygiene)
+   14. `[P2-WASM-PORTABLE-VM]` (#783): `cad-vm` and its browser probe use no std API that
+       compiles for wasm32-unknown-unknown but panics or returns Unsupported at run time
+       (`std::time::{Instant,SystemTime}`, `std::thread`, `std::fs`, `std::process`, `std::net`, `rayon`).
 """
 from __future__ import annotations
 
@@ -2124,6 +2127,147 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
     return errors
 
 
+# ---------------------------------------------------------------------------
+# Browser portability of the embedded JS/TS VM (#783)
+# ---------------------------------------------------------------------------
+# `wasm32-unknown-unknown` has no operating system. Rather than removing the
+# APIs, `std` ships stubs that *compile* and then fail at run time: the clock
+# (`Instant::now` / `SystemTime::now`) and `thread::spawn` panic, which a browser
+# reports as `RuntimeError: unreachable`; `std::fs` / `std::process` /
+# `std::net` return `Unsupported`, which degrades silently where the user never
+# sees a log. `cargo check --target wasm32-unknown-unknown` therefore cannot
+# catch these regressions. #823 found exactly this trap in `preflight_source`
+# and moved the VM to `web_time`; this gate keeps that phase-0 conclusion from
+# rotting. The browser host passes bytes in and out, so the VM itself must never
+# reach for the OS.
+WASM_PORTABLE_SOURCE_ROOTS = (
+    "rust/crates/cad-vm/src",
+    "rust/crates/cad-vm/examples/wasm_probe",
+)
+# Path prefix -> what happens on wasm32-unknown-unknown and what to use instead.
+WASM_UNSUPPORTED_PATHS: dict[str, str] = {
+    "std::time::Instant": "panics (time not implemented); use `web_time::Instant`",
+    "std::time::SystemTime": "panics (time not implemented); use `web_time::SystemTime`",
+    "std::time::UNIX_EPOCH": "only meaningful with the panicking clock; use `web_time::UNIX_EPOCH`",
+    "std::thread": "threads are unavailable (spawn panics, sleep traps); keep the VM single-threaded",
+    "std::fs": "returns Unsupported in the browser; take bytes from the host instead",
+    "std::process": "returns Unsupported in the browser",
+    "std::net": "returns Unsupported in the browser",
+    "rayon": "needs threads, unavailable on wasm32-unknown-unknown",
+}
+_WASM_USE_RE = re.compile(r"\buse\s+([^;]+);")
+_WASM_QUALIFIED_RE = re.compile(r"(?<![\w:])(?:::)?((?:std|rayon)(?:\s*::\s*[A-Za-z_]\w*)+)")
+
+
+def _split_top_level(tree: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    for ch in tree:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def expand_use_tree(tree: str, prefix: str = "") -> list[tuple[str, str]]:
+    """Expand a Rust `use` tree into `(full_path, bound_name)` pairs.
+
+    `std::{time::{self as t, Instant}, fs}` yields
+    `[("std::time", "t"), ("std::time::Instant", "Instant"), ("std::fs", "fs")]`.
+    A glob binds `*`.
+    """
+    tree = re.sub(r"\s+", " ", tree).strip()
+    if tree.startswith("::"):
+        tree = tree[2:].strip()
+    brace = tree.find("{")
+    if brace != -1 and tree.endswith("}"):
+        head = tree[:brace].strip().rstrip(":").strip()
+        base = "::".join(p for p in (prefix, head) if p)
+        out: list[tuple[str, str]] = []
+        for part in _split_top_level(tree[brace + 1 : -1]):
+            out.extend(expand_use_tree(part, base))
+        return out
+    alias = None
+    m = re.match(r"^(.*?)\s+as\s+(\w+)$", tree)
+    if m:
+        tree, alias = m.group(1).strip(), m.group(2)
+    segs = [s.strip() for s in tree.split("::") if s.strip()]
+    if segs and segs[-1] == "self":
+        segs = segs[:-1]
+    full = "::".join(p for p in (prefix, "::".join(segs)) if p)
+    name = alias or (full.rsplit("::", 1)[-1] if full else "")
+    if segs and segs[-1] == "*":
+        full, name = full[: -len("::*")], "*"
+    return [(full, name)]
+
+
+def _wasm_unsupported_reason(path: str) -> tuple[str, str] | None:
+    for key, reason in WASM_UNSUPPORTED_PATHS.items():
+        if path == key or path.startswith(key + "::"):
+            return key, reason
+    return None
+
+
+def find_wasm_unsupported_uses(text: str) -> list[tuple[int, str, str]]:
+    """Return `(line, path, reason)` for every OS-only std path in production Rust `text`.
+
+    Comments, string literals and `#[cfg(test)]` code are ignored. Imports are
+    expanded (including nested groups and aliases), and a module brought into
+    scope (`use std::time;` / `use std::time as t;`) is followed into its
+    qualified uses (`time::Instant::now()`).
+    """
+    lines = strip_tests_and_comments(text)
+    code = "\n".join(_STR_LIT_STRIP_RE.sub('""', c) for _, c in lines)
+
+    def line_of(offset: int) -> int:
+        return lines[code.count("\n", 0, offset)][0] if lines else 0
+
+    hits: dict[tuple[int, str], str] = {}
+
+    def record(offset: int, path: str) -> None:
+        found = _wasm_unsupported_reason(path)
+        if found:
+            hits.setdefault((line_of(offset), found[0]), found[1])
+
+    module_names: dict[str, str] = {}
+    for m in _WASM_USE_RE.finditer(code):
+        for full, name in expand_use_tree(m.group(1)):
+            record(m.start(), full)
+            if name and name != "*" and full.split("::", 1)[0] in ("std", "rayon"):
+                module_names[name] = full
+    for m in _WASM_QUALIFIED_RE.finditer(code):
+        record(m.start(), re.sub(r"\s+", "", m.group(1)))
+    for name, full in module_names.items():
+        if name in ("std", "rayon"):
+            continue
+        for m in re.finditer(rf"(?<![\w:]){re.escape(name)}\s*::\s*([A-Za-z_]\w*)", code):
+            record(m.start(), f"{full}::{m.group(1)}")
+    return sorted((ln, path, reason) for (ln, path), reason in hits.items())
+
+
+def check_wasm_portable_vm(repo_root: Path = REPO) -> list[str]:
+    errors: list[str] = []
+    for root_rel in WASM_PORTABLE_SOURCE_ROOTS:
+        root = repo_root / root_rel
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*.rs")):
+            rel = p.relative_to(repo_root).as_posix()
+            for ln, path, reason in find_wasm_unsupported_uses(p.read_text(encoding="utf-8")):
+                errors.append(
+                    f"[P2-WASM-PORTABLE-VM] {rel}:{ln} uses `{path}`, which on wasm32-unknown-unknown {reason} (#783)"
+                )
+    return errors
+
+
 def check_p2_standards_ratchets(
     repo_root: Path = REPO,
     notices: list[str] | None = None,
@@ -2142,6 +2286,7 @@ def check_p2_standards_ratchets(
     errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
+    errors.extend(check_wasm_portable_vm(repo_root))
     return errors
 
 

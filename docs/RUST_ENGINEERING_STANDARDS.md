@@ -61,6 +61,7 @@ Thresholds are mirrored in `rust/cadpeek_rs/clippy.toml` and enforced by P2 CI r
   - `WIPEOUT` masking, polygonal `XCLIP`, PaperSpace viewports, and large `MINSERT` grids (`400+` cells).
   - Zero-lexicon ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`).
 - **MIT Public Repository Hygiene (`[P2-PUBLIC-REPO-HYGIENE]`)**: Never commit proprietary/customer drawings, GPL-licensed assets or headers, personal home directory paths (`/home/<name>/`, `/Users/<name>/`, `C:\Users\<name>\`), or internal workspace identifiers.
+- **Browser-Portable VM (`[P2-WASM-PORTABLE-VM]`)**: `wasm32-unknown-unknown` ships `std` stubs that compile and then fail at run time, so `cargo check` for that target proves nothing about them. `cad-vm` reads the clock only through `web_time`, stays single-threaded, and takes bytes from its host instead of the filesystem, network or processes (`#783`, `#823`). The release build of `cad-vm`'s `wasm_probe` example must also stay within the 8 MiB gzip first-load budget (`scripts/ci/verify_wasm_budget.py`, CI job `wasm-probe-budget`).
 
 ---
 
@@ -97,3 +98,4 @@ Every standards gate below locks existing debt **strictly downward** (new files 
 | `[P2-NO-NEW-SCORE-MAGIC]` | Zero new heuristic `score +=` float accumulators (uses `TieredDetection` strict tiers) | 0 | 0 | Enforced (`#278` closed) |
 | `[P2-ZERO-MCP-BACKEDGE]` | Zero lower-layer (`L0..L4`) references to `mcp_stdio` | 0 | 0 | `#260` |
 | `[P2-PUBLIC-REPO-HYGIENE]` | Zero personal home paths or GPL license headers in tracked sources/docs/tests | 0 | 0 | Enforced |
+| `[P2-WASM-PORTABLE-VM]` | Zero std APIs in `cad-vm` (and its browser probe) that compile for `wasm32-unknown-unknown` but panic or return `Unsupported` at run time: `std::time::{Instant,SystemTime,UNIX_EPOCH}`, `std::thread`, `std::fs`, `std::process`, `std::net`, `rayon` (imports, aliases and call sites) | 0 | 0 | Enforced (`#783`) |
