@@ -2232,7 +2232,7 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         let doc = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
         let mut scales: Vec<f64> = doc.entities().map(|e| e.common().linetype_scale).collect();
         scales.sort_by(f64::total_cmp);
-        assert_eq!(scales, [0.5, 1.0, 1.0, 1.5, 2.0, 3.0, 4.0], "insert and the plain line keep 1");
+        assert_eq!(scales, [0.5, 1.0, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0], "insert and the plain line keep 1; the block line keeps 2.5");
 
         let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
         let line = |head: &str, n: usize| code.lines().filter(|l| l.trim_start().starts_with(head)).nth(n).unwrap_or_else(|| panic!("no {head} #{n}: {code}"));
