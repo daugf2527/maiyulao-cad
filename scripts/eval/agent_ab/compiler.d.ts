@@ -683,7 +683,7 @@ declare namespace cad {
     align?: "left" | "center" | "right";
     /** Symbolic formula template expanded per row (`"{Length} * {Height}"` -> `"=B3*C3"`). */
     row_formula?: string;
-    /** Auto footer aggregation (`"sum" | "avg" | "count" | "min" | "max"`) or static total label string. */
+    /** Auto footer aggregation (`"sum" | "avg" | "count" | "min" | "max"`) or static total label string. The footer keeps a live formula and caches the value it evaluates to over the written rows; formulas whose result is unknown (no `v`) cache an empty string, never a fake 0. */
     total?: string;
   }
   interface XlsxImageSpec {
