@@ -6518,6 +6518,7 @@ fn walk_single_paperspace_viewport<'a>(
         cull_boxes: cull_boxes.as_ref(),
         subpixel_spec: vp_subpixel,
         top_rot_mat: None,
+        cull_leaves_at_depth: true,
         vp_spatial,
     };
     let layout_path = ctx.origin_path;
@@ -6640,6 +6641,7 @@ fn walk_top_level_layout<'a>(
         cull_boxes: top_cull_boxes.as_ref(),
         subpixel_spec: top_subpixel,
         top_rot_mat,
+        cull_leaves_at_depth: false,
         vp_spatial: None,
     };
     let top_bbox_idx = top_sc.map(|sc| &sc.bbox_index);
@@ -6726,6 +6728,7 @@ struct RichWalkHooks<'a, 'b> {
     cull_boxes: Option<&'b crate::scene_ir::model_vp_cache::PaperSpaceCullBoxes>,
     subpixel_spec: Option<crate::scene_ir::model_vp_cache::SubpixelCullSpec>,
     top_rot_mat: Option<Mat4>,
+    cull_leaves_at_depth: bool,
     vp_spatial: Option<VpSpatialQuery<'b>>,
 }
 
@@ -6792,10 +6795,16 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for RichWalkHooks<'a, '_> {
         doc: &'a CadDocument,
         entity: &'a EntityType,
         mat: &Mat4,
-        _depth: usize,
+        depth: usize,
         _space: &str,
     ) -> bool {
         if self.active_prep.get() != 0 {
+            return true;
+        }
+        // In ModelSpace, preserve historical XCLIP/skip-trace semantics by pruning top-level
+        // entities and nested INSERT/MINSERT sub-blocks without emitting `outside_window` on
+        // nested leaf entities; PaperSpace viewports continue pruning at all depths.
+        if !self.cull_leaves_at_depth && depth > 0 && cad_kernel::as_insert(entity).is_none() {
             return true;
         }
         let is_xref_insert = cad_kernel::as_insert(entity).is_some_and(|ins| {
@@ -7873,7 +7882,41 @@ mod tests {
         assert_eq!(stroke_count, 1, "far depth=1 sub-insert line must be culled");
         assert_eq!(point_count, 1, "in-bounds nested POINT must be preserved");
 
-        // 2. Point protection under aggressive subpixel culling (`px_per_unit = 0.001`)
+        // 2. ModelSpace leaf inside nested INSERT outside cull_bbox must NOT emit SpatialCulled skip,
+        //    while nested far INSERT (INNER_SUB) is still culled (preserving test_nested_array_skip_reasons).
+        let mut far_leaf_doc = CadDocument::new();
+        let mut fbr = BlockRecord::new("XCLIP_SUB");
+        let fbh = far_leaf_doc.allocate_handle();
+        fbr.handle = fbh;
+        far_leaf_doc.block_records.add(fbr).unwrap();
+        let mut in_ln = Line::from_coords(0.0, 0.0, 0.0, 10.0, 10.0, 0.0);
+        in_ln.common.owner_handle = fbh;
+        far_leaf_doc.add_entity(EntityType::Line(in_ln)).unwrap();
+        let mut out_ln = Line::from_coords(200.0, 1.0, 0.0, 210.0, 1.0, 0.0);
+        out_ln.common.owner_handle = fbh;
+        far_leaf_doc.add_entity(EntityType::Line(out_ln)).unwrap();
+        far_leaf_doc
+            .add_entity(EntityType::Insert(Insert::new(
+                "XCLIP_SUB",
+                Vector3::new(0.0, 0.0, 0.0),
+            )))
+            .unwrap();
+        let fprep = PreparedLayout::prepare(&far_leaf_doc, Path::new("leaf.dxf"), "Model", false, true)
+            .expect("leaf prep");
+        let fir = build_rich_scene_ir_prepared(
+            &far_leaf_doc,
+            Path::new("leaf.dxf"),
+            &fprep,
+            &crop_opts,
+        );
+        let leaf_strokes = fir
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, RichPrimitive::StrokePolyline { .. }))
+            .count();
+        assert_eq!(leaf_strokes, 2, "ModelSpace nested leaf must not be SpatialCulled at depth>=1");
+
+        // 3. Point protection under aggressive subpixel culling (`px_per_unit = 0.001`)
         let sc = prepared.spatial_cache(&doc);
         assert!(
             !sc.bbox_index.entity_subpixel_safe(&EntityType::Insert(Insert::new(
