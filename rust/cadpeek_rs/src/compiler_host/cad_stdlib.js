@@ -412,6 +412,23 @@ function layoutLabels(labels, obstacles, opts) {
 
 const __DRAWING_CHUNK_SIZE = 2048;
 
+/** Drawings in the order of their last save. Some can have changes since then. */
+let __savedDrawings = [];
+
+/**
+ * Release saved drawings without changes, oldest first, while the native session limits require it.
+ * `justSaved` is the last in the list and stays. Without it, there must be room for one more drawing.
+ */
+function __makeRoom(justSaved) {
+  while (__savedDrawings.length > 0 && __savedDrawings[0] !== justSaved) {
+    const usage = __native.drawingUsage();
+    if (!usage.too_many_objects && (justSaved || !usage.too_many_open)) return;
+    // A drawing with changes is only taken off the list. It comes back with its next save.
+    const oldest = __savedDrawings.shift();
+    if (oldest._isSaved()) oldest._retire("released");
+  }
+}
+
 class Drawing {
   constructor(opts) {
     __checkKeys("Drawing", opts, [
@@ -443,6 +460,18 @@ class Drawing {
     this._opts = o;
     this._collector = o._collector === true;
     this._layers = {};
+    this._clearQueues();
+    this._nextRefId = 1;
+    this._session = null;
+    // "draft": all content is in the queues. "streamed": some of it is in the native session.
+    // "saved": a file was written. "closed" and "released" are final.
+    this._state = "draft";
+    // The native session changed after the last save.
+    this._changed = true;
+  }
+
+  /** A queue is always replaced, never emptied, so code that holds the old array is not affected. */
+  _clearQueues() {
     this._layerOrder = [];
     this._blocks = [];
     this._entities = [];
@@ -453,30 +482,50 @@ class Drawing {
     this._dimensionStyles = [];
     this._textStyles = [];
     this._layouts = [];
-    this._nextRefId = 1;
+  }
+
+  _isSaved() {
+    return !this._changed && [
+      this._layerOrder, this._blocks, this._entities, this._operations,
+      this._linetypes, this._dimensionStyles, this._textStyles, this._layouts,
+    ].every(function (queue) { return queue.length === 0; });
+  }
+
+  _assertUsable() {
+    if (this._state === "closed") {
+      throw new CoachError("COACH_DRAWING_CLOSED", "this Drawing is closed; create a new cad.Drawing");
+    }
+    if (this._state === "released") {
+      throw new CoachError(
+        "COACH_DRAWING_RELEASED",
+        "this Drawing was saved and then released to make room for other drawings; its saved files are complete. To change it, edit a saved file or draw it again in a new cad.Drawing"
+      );
+    }
+  }
+
+  /** Content went to the native session. */
+  _moved() {
+    if (this._state === "draft") this._state = "streamed";
+    this._changed = true;
+  }
+
+  /** Close for good and free the memory. */
+  _retire(state) {
+    const self = this;
+    const sess = this._session;
+    this._state = state;
     this._session = null;
-    this._streamed = false;
+    this._clearQueues();
+    // The queue itself refuses new objects, so drawing needs no check for each object.
+    this._entities = { push: function () { self._assertUsable(); } };
+    __savedDrawings = __savedDrawings.filter(function (d) { return d !== self; });
+    return sess ? sess.close() : { ok: true, closed: false };
   }
 
   _allocRefId() {
     const id = "e_" + this._nextRefId;
     this._nextRefId += 1;
     return id;
-  }
-
-  _flushConfig(sess) {
-    const cfg = {};
-    if (this._linetypes.length > 0) cfg.linetypes = this._linetypes;
-    if (this._dimensionStyles.length > 0) cfg.dimension_styles = this._dimensionStyles;
-    if (this._textStyles.length > 0) cfg.text_styles = this._textStyles;
-    if (this._layouts.length > 0) cfg.layouts = this._layouts;
-    if (Object.keys(cfg).length > 0) {
-      sess.configure(cfg);
-      this._linetypes.length = 0;
-      this._dimensionStyles.length = 0;
-      this._textStyles.length = 0;
-      this._layouts.length = 0;
-    }
   }
 
   _ensureSession() {
@@ -502,27 +551,62 @@ class Drawing {
         cfg.point_display_size = this._opts.point_display_size;
       }
       if (__isFiniteNum(this._opts.wipeout_frame)) cfg.wipeout_frame = this._opts.wipeout_frame;
+      __makeRoom(null);
       this._session = __native.drawingCreate(cfg);
     }
     return this._session;
   }
 
-  _flushChunk() {
+  _drainConfig(sess, queue, key) {
+    if (this[queue].length === 0) return;
+    const cfg = {};
+    cfg[key] = this[queue];
+    sess.configure(cfg);
+    this[queue] = [];
+    this._moved();
+  }
+
+  _drainEach(queue, send) {
+    const items = this[queue];
+    let sent = 0;
+    try {
+      while (sent < items.length) {
+        send(items[sent]);
+        sent += 1;
+      }
+    } finally {
+      if (sent > 0) {
+        this[queue] = items.slice(sent);
+        this._moved();
+      }
+    }
+  }
+
+  /** Send the queued content. After an error, only what was not accepted stays in the queues. */
+  _drain(sess) {
+    const layers = this._layers;
+    this._drainConfig(sess, "_linetypes", "linetypes");
+    this._drainConfig(sess, "_dimensionStyles", "dimension_styles");
+    this._drainConfig(sess, "_textStyles", "text_styles");
+    this._drainConfig(sess, "_layouts", "layouts");
+    this._drainEach("_layerOrder", function (name) { sess.defineLayer(layers[name]); });
+    this._drainEach("_blocks", function (block) { sess.defineBlock(block); });
     if (this._entities.length === 0) return;
-    const sess = this._ensureSession();
-    this._flushConfig(sess);
-    for (let i = 0; i < this._layerOrder.length; i++) {
-      sess.defineLayer(this._layers[this._layerOrder[i]]);
+    const before = sess.stats().entity_count;
+    try {
+      sess.pushChunk(this._entities, this._entityLines);
+    } finally {
+      const accepted = sess.stats().entity_count - before;
+      if (accepted > 0) {
+        this._entities = this._entities.slice(accepted);
+        this._entityLines = this._entityLines.slice(accepted);
+        this._moved();
+      }
     }
-    this._layerOrder.length = 0;
-    for (let i = 0; i < this._blocks.length; i++) {
-      sess.defineBlock(this._blocks[i]);
-    }
-    this._blocks.length = 0;
-    sess.pushChunk(this._entities, this._entityLines);
-    this._entities.length = 0;
-    this._entityLines.length = 0;
-    this._streamed = true;
+  }
+
+  _flushChunk() {
+    if (this._entities.length > 0) this._drain(this._ensureSession());
   }
 
   _pushEntity(ent) {
@@ -560,6 +644,7 @@ class Drawing {
   }
 
   layer(name, opts) {
+    this._assertUsable();
     const spec = __layerSpec(name, opts, this._layers[name]);
     if (this._layerOrder.indexOf(name) === -1) {
       this._layerOrder.push(name);
@@ -569,6 +654,7 @@ class Drawing {
   }
 
   linetype(name, pattern, opts) {
+    this._assertUsable();
     if (typeof name !== "string" || !name.trim()) {
       throw new CoachError("COACH_INVALID_LINETYPE", "linetype name must be a non-empty string");
     }
@@ -584,6 +670,7 @@ class Drawing {
   }
 
   dimStyle(name, opts) {
+    this._assertUsable();
     if (typeof name !== "string" || !name.trim()) {
       throw new CoachError("COACH_INVALID_STYLE", "dimStyle name must be a non-empty string");
     }
@@ -606,6 +693,7 @@ class Drawing {
   }
 
   textStyle(name, opts) {
+    this._assertUsable();
     if (typeof name !== "string" || !name.trim()) {
       throw new CoachError("COACH_INVALID_STYLE", "textStyle name must be a non-empty string");
     }
@@ -621,6 +709,7 @@ class Drawing {
   }
 
   layout(name, paperMm, viewports, opts) {
+    this._assertUsable();
     if (typeof name !== "string" || !name.trim()) {
       throw new CoachError("COACH_INVALID_LAYOUT", "layout name must be a non-empty string");
     }
@@ -839,6 +928,7 @@ class Drawing {
   }
 
   autoLayoutLabels(labels, opts) {
+    this._assertUsable();
     const o = opts || {};
     __checkKeys("autoLayoutLabels", opts, [
       "mode", "bounds", "margin", "seed", "max_iterations", "leader_threshold",
@@ -1407,6 +1497,7 @@ class Drawing {
   addInsert(blockName, x, y, opts) { return this._captureSingle(function (s) { s.insert(blockName, x, y, opts); }); }
 
   _pushDeriveOp(op) {
+    this._assertUsable();
     this._operations.push(op);
     if (__TRACE_LINES) this._operationLines.push(__native.sourceLine());
     return this;
@@ -1599,6 +1690,7 @@ class Drawing {
   }
 
   block(name, builderOrEntities, opts) {
+    this._assertUsable();
     if (typeof name !== "string" || !name.trim()) {
       throw new CoachError("COACH_INVALID_BLOCK", "block name must be a non-empty string");
     }
@@ -1680,7 +1772,8 @@ class Drawing {
   }
 
   toSpec() {
-    if (this._streamed) {
+    this._assertUsable();
+    if (this._state !== "draft") {
       throw new CoachError(
         "COACH_SPEC_STREAMED",
         "toSpec() is unavailable after save() or after >2048 entities were streamed to the native session"
@@ -1708,42 +1801,43 @@ class Drawing {
   }
 
   save(outPath, opts) {
+    this._assertUsable();
     __checkKeys("save", opts, ["version", "dwg_version", "include_entities", "include_changes"]);
     if (this._collector) {
       return __native.compileDrawing(this.toSpec(), outPath, opts || {});
     }
     const sess = this._ensureSession();
-    this._flushConfig(sess);
-    for (let i = 0; i < this._layerOrder.length; i++) {
-      sess.defineLayer(this._layers[this._layerOrder[i]]);
+    // Check the path before anything moves. A draft then needs no session, and toSpec() still works.
+    let accepted = false;
+    try {
+      sess.beginSave(outPath);
+      accepted = true;
+    } finally {
+      if (!accepted && this._state === "draft") {
+        sess.close();
+        this._session = null;
+      }
     }
-    this._layerOrder.length = 0;
-    for (let i = 0; i < this._blocks.length; i++) {
-      sess.defineBlock(this._blocks[i]);
-    }
-    this._blocks.length = 0;
-    if (this._entities.length > 0) {
-      sess.pushChunk(this._entities, this._entityLines);
-      this._entities.length = 0;
-      this._entityLines.length = 0;
-    }
+    this._drain(sess);
     if (this._operations.length > 0) {
       sess.pushOps(this._operations, this._operationLines);
-      this._operations.length = 0;
-      this._operationLines.length = 0;
+      this._operations = [];
+      this._operationLines = [];
+      this._moved();
     }
-    this._session = null;
-    this._streamed = true;
-    return sess.save(outPath, opts || {});
+    const receipt = sess.save(outPath, opts || {});
+    this._state = "saved";
+    this._changed = false;
+    const self = this;
+    __savedDrawings = __savedDrawings.filter(function (d) { return d !== self; });
+    __savedDrawings.push(this);
+    __makeRoom(this);
+    return receipt;
   }
 
   close() {
-    if (this._session) {
-      const s = this._session;
-      this._session = null;
-      return s.close();
-    }
-    return { ok: true, closed: false };
+    const done = this._state === "closed" || this._state === "released";
+    return done ? { ok: true, closed: false } : this._retire("closed");
   }
 
   dispose() {

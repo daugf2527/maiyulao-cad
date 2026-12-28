@@ -208,6 +208,10 @@ declare namespace cad {
   type EntityColor = number | "ByLayer" | "ByBlock" | { rgb: [number, number, number] };
   interface CommonOpts { layer?: string; color?: EntityColor; linetype?: string; lineweight?: number | string; transparency?: number | string; id?: string; }
 
+  /**
+   * Objects are checked in groups of 2048 and in `save()`. A draw call can therefore throw because of an earlier object.
+   * Its own object is then already queued, so do not repeat the call.
+   */
   class Drawing {
     constructor(opts?: { units?: string; version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
     layer(name: string, opts?: { color?: number; rgb?: [number, number, number]; linetype?: string; lineweight?: number | string; transparency?: number | string; plot?: boolean }): this;
@@ -277,8 +281,23 @@ declare namespace cad {
     axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
     raw(specEntity: object): this;
     toSpec(): object;
-    /** Never overwrites existing files: throws `HOST_ERROR: InvalidArgs: output already exists` if `outPath` exists. Delete your prior output or pick a new filename before redrawing. */
+    /**
+     * Writes the whole drawing to a new file. Draw more and save again, or save the same drawing as DXF and as DWG.
+     * Existing files are never overwritten: `HOST_ERROR: InvalidArgs: output already exists`.
+     *
+     * A failed save keeps the content. Correct the path or the version, or add what was missing (a linetype, a style, the
+     * block of an insert, an object that an operation names), and call `save()` again on the same object. An object, block,
+     * style or operation that is itself invalid cannot be removed or replaced: close the drawing and draw it again. The same
+     * applies to a block that inserts a block defined after it, and to a style based on a style defined after it.
+     *
+     * Saved drawings stay open. The oldest ones without new changes are released when another drawing opens while 8 are
+     * open, or when all drawings on which `save()` was called hold more than 500000 objects together. Their files stay;
+     * later calls throw `COACH_DRAWING_RELEASED`. Two cases end the script with `HEAP_LIMIT_EXCEEDED`, which `catch` cannot
+     * stop: a 9th open drawing without any `save()` (a drawing opens at 2048 objects), and more than 500000 objects in
+     * drawings with a failed save or with new changes. Use `close()` for drawings that you do not need.
+     */
     save(outPath: string, opts?: { version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; include_entities?: boolean; include_changes?: boolean }): Result;
+    /** Ends this drawing and frees its memory. Later calls throw `COACH_DRAWING_CLOSED`. */
     close(): Result;
     dispose(): Result;
   }

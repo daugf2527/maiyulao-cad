@@ -30,6 +30,7 @@ enum Edit {
     Join { handles: [String; 2] },
 }
 
+#[derive(Clone)]
 pub(super) struct Links {
     lines: Vec<Handle>,
     replacement: Option<Handle>,
