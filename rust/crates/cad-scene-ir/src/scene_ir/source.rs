@@ -111,6 +111,9 @@ pub fn instance_evidence(scene: &NormalizedScene, index: usize) -> Option<Value>
     row["inherited_parent_layer"] = json!(e.inherited_parent_layer);
     row["source_ref"] = json!(super::LoopOrigins::source_ref(scene, index));
     row["placement"] = json!(e.spatial.as_ref().map(|s| s.matrix().0));
+    if let Some(spatial) = &e.spatial {
+        row["native_geometry"] = json!(spatial.geometry);
+    }
     if let Some(Geometry::HatchPlane { normal, elevation }) =
         e.spatial.as_ref().map(|s| s.geometry.as_ref())
     {

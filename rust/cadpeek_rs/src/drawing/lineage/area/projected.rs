@@ -62,6 +62,7 @@ pub(super) fn bind(file: &str, record: &mut Record) -> Result<(), CadError> {
         row["model"] = json!({
             "source_ref":source::key(&record.source_doc_id,&model,e),
             "placement":spatial.matrix().0,
+            "native_geometry":spatial.geometry,
         });
     }
     Ok(())

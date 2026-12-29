@@ -277,6 +277,27 @@ fn closed_islands_do_not_exhaust_the_linework_budget() {
 }
 
 #[test]
+fn line_reprojection_rejects_stale_placement_and_native_input() {
+    let doc = build_multi_room_doc(1, 1, 0., 0.);
+    let rep = extract_virtual_rooms_from_doc(&doc, "grid.dxf", "Model", false, None).unwrap();
+    let evidence = rep.virtual_rooms[0].area_evidence.as_ref().unwrap();
+    assert!(evidence.verify_line_inputs().unwrap() > 0);
+    let row = evidence.subject_sources.edges.iter().find_map(|edge| {
+        let id = edge.scene_row?;
+        evidence.instances.iter().position(|r| r["scene_row"] == id && r["etype"] == "LWPOLYLINE")
+    }).unwrap();
+    let mut changed = evidence.clone();
+    let tx = changed.instances[row]["placement"][3].as_f64().unwrap();
+    changed.instances[row]["placement"][3] = serde_json::json!(tx + 1.);
+    assert!(changed.verify_line_inputs().is_err());
+    assert_eq!(changed.replay().polygons, evidence.replay().polygons);
+    let mut changed = evidence.clone();
+    let point = &mut changed.instances[row]["native_geometry"]["xy_bulge"][1][0];
+    *point = serde_json::json!(point.as_f64().unwrap() + 1.);
+    assert!(changed.verify_line_inputs().is_err());
+}
+
+#[test]
 fn default_budget_extracts_all_rooms_accurately_including_large_origin() {
     for offset in [0.0, 1e7] {
         let doc = build_multi_room_doc(2, 2, offset, offset);
@@ -863,6 +884,7 @@ fn pdf_net_evidence_roundtrip_and_stale_page() {
         assert_eq!(after["source_doc_id"], before["source_doc_id"]);
         for i in 0..2 {
             let area = &after["areas"][i];
+            assert!(area["line_edges_verified"].as_u64().unwrap() > 0);
             for key in ["net_polygons", "area_mm2", "area_evidence"] {
                 assert_eq!(area[key], before["areas"][i][key]);
             }

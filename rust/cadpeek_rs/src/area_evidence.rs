@@ -53,7 +53,93 @@ pub struct RoomEdgeSource {
     pub decoded: Option<(String, String)>,
 }
 
+type SegmentKey = [[u64; 2]; 2];
+
+fn segment_key(segment: [[f64; 2]; 2]) -> SegmentKey {
+    segment.map(|p| p.map(|x| if x == 0. { 0 } else { x.to_bits() }))
+}
+
+fn planar_segments(row: &serde_json::Value) -> Option<Option<BTreeSet<SegmentKey>>> {
+    use acadrust::types::Vector3;
+    use cad_kernel::transform::Mat4;
+    let native = &row["native_geometry"];
+    let matrix = Mat4(<[f64; 16]>::deserialize(&row["placement"]).ok()?);
+    let [a, b, c] = <[f64; 3]>::deserialize(&native["normal"]).ok()?;
+    let normal = Vector3::new(a, b, c);
+    let elevation = native["elevation"].as_f64()?;
+    let vertices = Vec::<[f64; 3]>::deserialize(&native["xy_bulge"]).ok()?;
+    if vertices.iter().any(|v| v[2] != 0.) {
+        return Some(None);
+    }
+    let mut points: Vec<[f64; 2]> = vertices.into_iter().map(|[x, y, _]| {
+        matrix.apply_ocs_xy(normal, x, y, elevation).into()
+    }).collect();
+    if native["closed"].as_bool()? {
+        points.push(*points.first()?);
+    }
+    Some(Some(points.windows(2).map(|w| segment_key([w[0], w[1]])).collect()))
+}
+
 impl RoomAreaEvidence {
+    /// Compare original line endpoints before noding, snapping and clipping.
+    /// Viewport paths may be cropped, so their uncut endpoints are not comparable here.
+    pub fn verify_line_inputs(&self) -> Result<usize, crate::CadError> {
+        use acadrust::types::Vector3;
+        use cad_kernel::transform::Mat4;
+        let mut verified = 0;
+        let mut planar = std::collections::BTreeMap::new();
+        let rings = std::iter::once(&self.subject_sources)
+            .chain(&self.child_sources)
+            .chain(&self.wall_sources)
+            .chain(&self.island_sources);
+        for ring in rings {
+            for edge in &ring.edges {
+                let Some(id) = edge.scene_row else { continue };
+                let invalid = || crate::CadError::stale_source(format!(
+                    "area edge {} has inconsistent input at scene row {id}", edge.edge
+                ));
+                if !ring.scene_rows.contains(&id) {
+                    return Err(invalid());
+                }
+                let index = self.instances.binary_search_by_key(&Some(id as u64), |row| {
+                    row["scene_row"].as_u64()
+                }).map_err(|_| invalid())?;
+                let row = &self.instances[index];
+                if row.get("viewport").is_some() {
+                    continue;
+                }
+                let native = &row["native_geometry"];
+                if native["kind"] == "planar" {
+                    let segments = planar.entry(id).or_insert_with(|| planar_segments(row));
+                    if let Some(lines) = segments.as_ref().ok_or_else(invalid)? {
+                        if !lines.contains(&segment_key(edge.input)) {
+                            return Err(invalid());
+                        }
+                        verified += 1;
+                    }
+                    continue;
+                }
+                if row["etype"] != "LINE" {
+                    continue;
+                }
+                if native["kind"] != "line" {
+                    return Err(invalid());
+                }
+                let ends = <[[f64; 3]; 2]>::deserialize(&native["ends"]).map_err(|_| invalid())?;
+                let matrix = Mat4(<[f64; 16]>::deserialize(&row["placement"]).map_err(|_| invalid())?);
+                let projected = ends.map(|[x, y, z]| {
+                    let p = matrix.transform_point(Vector3::new(x, y, z));
+                    [p.x, p.y]
+                });
+                if projected != edge.input {
+                    return Err(invalid());
+                }
+                verified += 1;
+            }
+        }
+        Ok(verified)
+    }
+
     fn source_rows(&self) -> BTreeSet<usize> {
         std::iter::once(&self.subject_sources)
             .chain(&self.child_sources)
