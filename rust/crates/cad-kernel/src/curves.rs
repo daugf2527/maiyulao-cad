@@ -220,9 +220,38 @@ impl SplineMap {
 /// `γ(2n)·Σ|b_i|B_i(t) <= 2n·ε·max|b_i|` (Farouki & Rajan 1987, Higham §5),
 /// and the monotone piece is evaluated once more after subdivision.
 /// Two samples closer than this cannot be distinguished as curve points.
-fn bernstein_roundoff(controls: impl Iterator<Item = (f64, f64)>, degree: usize) -> f64 {
-    let magnitude = controls.fold(0.0, |m: f64, (x, y)| m.max(x.abs()).max(y.abs()));
+fn bernstein_roundoff(magnitude: f64, degree: usize) -> f64 {
     (4 * degree.max(1)) as f64 * f64::EPSILON * magnitude
+}
+
+/// Where the current span starts in its part, and the roundoff of each
+/// coordinate the trace keeps. Rational blending is componentwise with a
+/// shared fraction, so the error of a coordinate is bounded by that
+/// coordinate's own control magnitude. X and Y share one bound so the test
+/// stays invariant under rotation in the drawing plane (#999). Z has its own
+/// bound: a large elevation cannot widen the XY test, and Z is compared
+/// exactly where it is constant (a constant coordinate blends exactly) or
+/// zeroed by the XY projection.
+#[derive(Default, Debug, Clone, Copy)]
+struct SpanRoundoff {
+    floor: usize,
+    xy: f64,
+    z: f64,
+}
+
+impl SpanRoundoff {
+    fn new(floor: usize, controls: &[Weighted]) -> Self {
+        let degree = controls.len().saturating_sub(1);
+        let (xy, z) = controls.iter().fold((0.0, 0.0), |(xy, z): (f64, f64), p| {
+            (xy.max(p.0.x.abs()).max(p.0.y.abs()), z.max(p.0.z.abs()))
+        });
+        Self { floor, xy: bernstein_roundoff(xy, degree), z: bernstein_roundoff(z, degree) }
+    }
+
+    /// Whether two samples of this span are the same curve point.
+    fn coincident(&self, a: Vector3, b: Vector3) -> bool {
+        (a.x - b.x).abs() <= self.xy && (a.y - b.y).abs() <= self.xy && (a.z - b.z).abs() <= self.z
+    }
 }
 
 fn lerp_parameter(a: f64, b: f64, t: f64) -> f64 {
@@ -253,8 +282,8 @@ pub struct SplineTrace {
     basis: SplineBasis,
     integral_origin: Point,
     integral_end: Point,
-    /// Vertices of the part before the current span, and the span's roundoff.
-    span_floor: (usize, f64),
+    /// Vertices of the part before the current span, and its roundoff.
+    span_floor: SpanRoundoff,
 }
 
 /// Projected Bézier controls in traversal order. Each entry is (x,y,z,w), with
@@ -293,28 +322,27 @@ impl SplineTrace {
         Ok(())
     }
 
-
-
     /// Append one sample of the current span (`span_floor`: the vertex count
     /// of the part when the span began, and its Bernstein roundoff). A
-    /// sample inside the evaluation roundoff of the previous vertex is the
-    /// same curve point: a chord between them has no length
-    /// and only exists for some orientations (an extremum root landing on a
-    /// span end, or a flattening sample rounding onto it). Such a chord is
-    /// merged away by noding and breaks the vertex/parameter correspondence
-    /// of the integrated walk. The terminal parameter wins over a sample of
-    /// this span so the exact Bezier endpoint is kept; otherwise the earlier
-    /// vertex is kept.
+    /// sample inside the evaluation roundoff of the previous vertex in every
+    /// coordinate the trace keeps is the same curve point: a chord between
+    /// them has no length and only exists for some orientations (an extremum
+    /// root landing on a span end, or a flattening sample rounding onto it).
+    /// Such a chord is merged away by noding and breaks the vertex/parameter
+    /// correspondence of the integrated walk. A 3D trace keeps Z, so a run
+    /// with constant XY and varying Z (a vertical segment) is a real chord.
+    /// The terminal parameter wins over a sample of this span so the exact
+    /// Bezier endpoint is kept; otherwise the earlier vertex is kept.
     fn append_sample(&mut self, point: Vector3, t: f64, projected: bool) -> CurveResult<()> {
         if self.metric_only {
             return self.append(point, t, projected);
         }
-        let (floor, roundoff) = self.span_floor;
+        let roundoff = self.span_floor;
         let display_only = self.display_only;
         let part = self.parts.last_mut().ok_or("spline_missing_part")?;
-        if let Some(last) = part.points.last() {
-            if (point.x - last.x).abs() <= roundoff && (point.y - last.y).abs() <= roundoff {
-                if t != 1.0 || part.points.len() <= floor {
+        if let Some(&last) = part.points.last() {
+            if roundoff.coincident(point, last) {
+                if t != 1.0 || part.points.len() <= roundoff.floor {
                     return Ok(());
                 }
                 part.points.pop();
@@ -558,10 +586,7 @@ impl SplineTrace {
             self.start(first.0)?;
         }
         let part = self.parts.last_mut().ok_or("spline_missing_part")?;
-        self.span_floor = (
-            part.points.len(),
-            bernstein_roundoff(controls.iter().map(|p| (p.0.x, p.0.y)), controls.len() - 1),
-        );
+        self.span_floor = SpanRoundoff::new(part.points.len(), controls);
         let map = &mut part.parameters;
         let a = xy(first.0);
         let b = xy(controls[controls.len()-1].0);
@@ -1558,6 +1583,14 @@ mod tests {
             check(placed(std::f64::consts::FRAC_PI_2, 1., 0.), None);
             check(base.iter().map(|&(x, y)| Vector3::new(-x, y, 0.)).collect(), None);
             check(placed(0., 1., 1e6), None);
+            // A 3D trace keeps a constant elevation exactly, so Z never
+            // separates roundoff duplicates and never widens the XY test.
+            for elevation in [250., -1e6, 1e12] {
+                let lifted = placed(0., 1., 0.).into_iter()
+                    .map(|p| Vector3::new(p.x, p.y, elevation))
+                    .collect();
+                assert_eq!(check(lifted, None), axis);
+            }
             for k in 0..64 {
                 check(placed(std::f64::consts::TAU * k as f64 / 64., 1., 0.), None);
             }
@@ -1574,6 +1607,116 @@ mod tests {
             (19.94989973208109, -1.4147440333540582),
         ];
         check(rotated.iter().map(|&(x, y)| Vector3::new(x, y, 0.)).collect(), None);
+    }
+
+    /// Clamped uniform knots for `count` controls of the given degree.
+    fn clamped_knots(degree: usize, count: usize) -> Vec<f64> {
+        let spans = count - degree;
+        let mut knots = vec![0.; degree + 1];
+        knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+        knots.resize(knots.len() + degree + 1, 1.);
+        knots
+    }
+
+    /// Vertex/parameter correspondence of every part of a full trace.
+    fn assert_trace_parameters(trace: &SplineTrace) {
+        for part in &trace.parts {
+            let map = &part.parameters;
+            assert_eq!(map.ends.len() + 1, part.points.len());
+            assert_eq!(map.ends.len(), map.projected.len());
+        }
+    }
+
+    /// Review of #1004: the roundoff merge compares every coordinate the
+    /// trace keeps. A riser (constant XY, varying Z) of a 3D trace is a real
+    /// chord: its vertices and its terminal endpoint must survive, under any
+    /// rotation in the drawing plane, at any scale and placement.
+    #[test]
+    fn vertical_risers_keep_vertices_in_3d_traces() {
+        // Degree 1: up, across, down. Both risers run through `rational`.
+        let stairs = [(0., 0., 0.), (0., 0., 10.), (10., 0., 10.), (10., 0., 0.)];
+        for (scale, shift, elevation) in [
+            (1., 0., 0.), (1e-6, 0., 0.), (1e6, 0., 0.), (1., 1e6, 0.), (1e-3, 1e6, -5e5),
+        ] {
+            for k in 0..16 {
+                let (s, c) = (std::f64::consts::TAU * k as f64 / 16.).sin_cos();
+                let controls: Vec<_> = stairs.iter()
+                    .map(|&(x, y, z)| Vector3::new(
+                        (x * c - y * s) * scale + shift,
+                        (x * s + y * c) * scale - 2. * shift,
+                        z * scale + elevation,
+                    ))
+                    .collect();
+                let mut sp = Spline::from_control_points(1, controls.clone());
+                sp.knots = clamped_knots(1, controls.len());
+                let trace = trace_spline(&sp, |p| p).unwrap();
+                assert_trace_parameters(&trace);
+                let pts = eval_spline_3d(&sp);
+                assert_eq!(pts.len(), controls.len(), "scale {scale} shift {shift} turn {k}: {pts:?}");
+                let magnitude = controls.iter()
+                    .fold(0., |m: f64, p| m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
+                for (p, q) in pts.iter().zip(&controls) {
+                    assert!((*p - *q).length() <= 64. * f64::EPSILON * magnitude, "{p:?} != {q:?}");
+                }
+                assert_eq!(pts.last(), controls.last());
+                let length = polyline_len_3d(&pts);
+                // Placement rounds each coordinate once; the chords are exact.
+                let placed_roundoff = 256. * f64::EPSILON * magnitude;
+                assert!((length - 30. * scale).abs() <= 1e-12 * scale + placed_roundoff, "{length}");
+            }
+        }
+
+        // Cubic on one vertical line: z = 90t - 240t^2 + 160t^3 climbs to
+        // 10 at t = 1/4, returns to 0 at t = 3/4 and ends at 10. Every sample
+        // shares its XY, so a merge that ignores Z keeps only the start.
+        let controls: Vec<_> = [0., 30., -20., 10.].iter()
+            .map(|&z| Vector3::new(3.5, -7.25, z))
+            .collect();
+        let mut sp = Spline::from_control_points(3, controls.clone());
+        sp.knots = clamped_knots(3, controls.len());
+        let trace = trace_spline(&sp, |p| p).unwrap();
+        assert_trace_parameters(&trace);
+        let pts = eval_spline_3d(&sp);
+        assert!(pts.len() > 3, "{pts:?}");
+        assert_eq!(pts.first(), controls.first());
+        assert_eq!(pts.last(), controls.last());
+        assert!(pts.iter().all(|p| p.x == 3.5 && p.y == -7.25));
+        assert!(pts.windows(2).all(|w| w[0].z != w[1].z), "{pts:?}");
+        let top = pts[..pts.len() / 2].iter().map(|p| p.z).fold(f64::MIN, f64::max);
+        let valley = pts[pts.len() / 4..].iter().map(|p| p.z).fold(f64::MAX, f64::min);
+        assert!((top - 10.).abs() < 1e-4 && valley.abs() < 1e-4, "{top} {valley}");
+        assert!((polyline_len_3d(&pts) - 30.).abs() < 1e-4);
+        // The XY projection keeps the riser's Z in its control net.
+        let (_, nets) = trace_spline_xy_with_controls(&sp, |p| p).unwrap();
+        assert_eq!(nets[0].iter().map(|c| c[2]).collect::<Vec<_>>(), [0., 30., -20., 10.]);
+    }
+
+    /// Counter-examples: Z only separates samples by more than its own
+    /// roundoff. A riser below the evaluation roundoff of its elevation is
+    /// the same curve point, like the XY duplicates of #999.
+    #[test]
+    fn sub_roundoff_risers_still_merge() {
+        let elevation = 1e6_f64;
+        let lifted = elevation.next_up();
+        let controls = vec![
+            Vector3::new(0., 0., elevation),
+            Vector3::new(0., 0., lifted),
+            Vector3::new(10., 0., lifted),
+        ];
+        let mut sp = Spline::from_control_points(1, controls.clone());
+        sp.knots = clamped_knots(1, controls.len());
+        let trace = trace_spline(&sp, |p| p).unwrap();
+        assert_trace_parameters(&trace);
+        assert_eq!(trace.parts[0].points, [controls[0], controls[2]]);
+        // One ulp is far above the roundoff of a riser near the origin.
+        let near = vec![
+            Vector3::new(0., 0., 0.),
+            Vector3::new(0., 0., f64::EPSILON),
+            Vector3::new(10., 0., f64::EPSILON),
+        ];
+        let mut sp = Spline::from_control_points(1, near.clone());
+        sp.knots = clamped_knots(1, near.len());
+        assert_eq!(eval_spline_3d(&sp), near);
     }
 
     #[test]
@@ -2024,4 +2167,3 @@ mod tests {
         assert!(eval_hatch_spline_edge_2d(&edge(17)).is_empty());
     }
 }
-
