@@ -38,7 +38,7 @@ pub use degradation::DegradationMeta;
 pub use geom2d::{
     bbox_from_points, boxes_intersect, contour_signed_area, coord_is_valid, normalize_bbox,
     orient2d, point_in_or_on_polygon, point_in_polygon, polyline_perimeter, ring_edge_crosses,
-    round_sig12, signed_walk_area, union_box, MAX_SAFE_COORD,
+    round_sig12, signed_walk_area, union_box, xyz_is_valid, MAX_SAFE_COORD,
 };
 pub use layer_table::{
     build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, normalize_vp_frozen_names,

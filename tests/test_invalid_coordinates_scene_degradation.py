@@ -31,6 +31,31 @@ def lwpoly(points, closed, layer="0"):
 TRIANGLE_NAN = lwpoly([(0, 0, "nan"), (10, 0, None), (10, 10, None)], closed=True)
 
 
+def polyline2d(first_z, closed=True):
+    """Heavy 2D POLYLINE whose first VERTEX stores ``first_z`` (the plane uses group 30 of the
+    POLYLINE header as elevation, so plan geometry never reads a vertex Z)."""
+    body = f"0\nPOLYLINE\n8\n0\n66\n1\n10\n0\n20\n0\n30\n0\n70\n{1 if closed else 0}\n"
+    for (x, y), z in zip([(0, 0), (10, 0), (10, 10)], [first_z, 0, 0]):
+        body += f"0\nVERTEX\n8\n0\n10\n{x}\n20\n{y}\n30\n{z}\n70\n0\n"
+    return body + "0\nSEQEND\n8\n0\n"
+
+
+def polyline3d(first_z):
+    body = "0\nPOLYLINE\n8\n0\n66\n1\n10\n0\n20\n0\n30\n0\n70\n8\n"
+    for (x, y), z in zip([(0, 0), (30, 40)], [first_z, 0]):
+        body += f"0\nVERTEX\n8\n0\n10\n{x}\n20\n{y}\n30\n{z}\n70\n32\n"
+    return body + "0\nSEQEND\n8\n0\n"
+
+
+def leader(first_z):
+    return (f"0\nLEADER\n8\n0\n100\nAcDbLeader\n76\n2\n10\n0\n20\n0\n30\n{first_z}\n"
+            "10\n30\n20\n40\n30\n0\n")
+
+
+def line_z(start_z):
+    return f"0\nLINE\n8\n0\n10\n0\n20\n0\n30\n{start_z}\n11\n30\n21\n40\n31\n0\n"
+
+
 def dxf(entities, blocks=""):
     block_section = f"0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n" if blocks else ""
     return HEADER + block_section + "0\nSECTION\n2\nENTITIES\n" + entities + "0\nENDSEC\n0\nEOF\n"
@@ -42,6 +67,20 @@ CASES = {
     "lwpoly_nan_bulge": LINES + TRIANGLE_NAN,
     "lwpoly_inf_bulge_trailing": LINES + lwpoly([(0, 0, None), (5, 0, None), (5, 5, "inf")], False),
     "lwpoly_neg_inf_bulge": LINES + lwpoly([(0, 0, "-inf"), (5, 5, None)], False),
+    # A stored Z that plan geometry never reads is still part of the entity: the probe counts
+    # it invalid, so extraction must skip it too instead of measuring its XY (34.142 / 50).
+    "polyline2d_nan_vertex_z": LINES + polyline2d("nan"),
+    "polyline2d_inf_vertex_z_open": LINES + polyline2d("-inf", closed=False),
+    "polyline2d_1e300_vertex_z": LINES + polyline2d("1e300"),
+    "line_1e300_z": LINES + line_z("1e300"),
+    "polyline3d_1e300_z": LINES + polyline3d("-1e300"),
+    "leader_nan_z": LINES + leader("nan"),
+    # A plan projection multiplies a conic's center Z by 0, so 1e300 used to be measured.
+    "circle_1e300_center_z": LINES + "0\nCIRCLE\n8\n0\n10\n10\n20\n10\n30\n1e300\n40\n5\n",
+    "arc_1e300_center_z": LINES + "0\nARC\n8\n0\n10\n10\n20\n10\n30\n-1e300\n40\n5\n50\n0\n51\n90\n",
+    "ellipse_1e300_center_z": LINES + (
+        "0\nELLIPSE\n8\n0\n100\nAcDbEllipse\n10\n0\n20\n0\n30\n1e300\n"
+        "11\n10\n21\n0\n31\n0\n40\n0.5\n41\n0\n42\n6.283185307179586\n"),
 }
 
 
@@ -117,6 +156,22 @@ def test_defined_extreme_bulges_stay_exact(tmp_path, points, length):
     assert measure["invalid_entities_skipped"] == 0
     # Coordinates near 1e14 carry ~0.016 ulp.
     assert measure["total_linear_length"] == pytest.approx(CLEAN_LENGTH + length, abs=0.1)
+
+
+@pytest.mark.parametrize("name, body, extra", [
+    # A vertex Z that differs from the elevation, and Z right at the 1e15 safe ceiling.
+    ("polyline2d_z7", polyline2d(7), 20 + 200 ** 0.5),
+    ("polyline2d_z_ceiling", polyline2d("-1e15"), 20 + 200 ** 0.5),
+    ("line_z_ceiling", line_z("1e15"), 50.0),
+    ("polyline3d_z_ceiling", polyline3d("1e15"), 50.0),
+    ("circle_z_ceiling", "0\nCIRCLE\n8\n0\n10\n10\n20\n10\n30\n-1e15\n40\n5\n", 10 * 3.141592653589793),
+])
+def test_defined_stored_z_extremes_stay_measured(tmp_path, name, body, extra):
+    measure = cli("measure", write(tmp_path, name, dxf(LINES + body)))
+    assert measure["probe"]["invalid_entities"] == 0
+    assert not any(r.startswith("invalid_coordinates") for r in measure["degraded_reasons"])
+    assert measure["invalid_entities_skipped"] == 0
+    assert measure["total_linear_length"] == pytest.approx(CLEAN_LENGTH + extra)
 
 
 def test_clean_drawing_stays_exact(tmp_path):

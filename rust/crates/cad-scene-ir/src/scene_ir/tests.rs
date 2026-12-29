@@ -3077,6 +3077,71 @@ fn invalid_coordinate_leaves_are_skipped_and_counted_like_the_loader_probe() {
 }
 
 #[test]
+fn stored_z_follows_one_rule_in_probe_and_scene() {
+    use acadrust::entities::{Leader, Polyline2D, Polyline3D, Vertex2D, Vertex3DPolyline};
+    let p2 = |z: f64| {
+        let mut p = Polyline2D::new();
+        p.flags.set_closed(true);
+        for [x, y] in [[0., 0.], [10., 0.], [10., 10.]] {
+            p.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.)));
+        }
+        p.vertices[0].location.z = z;
+        EntityType::Polyline2D(p)
+    };
+    let p3 = |z: f64| {
+        let mut p = Polyline3D::new();
+        p.vertices = vec![
+            Vertex3DPolyline::new(Vector3::new(0., 0., z)),
+            Vertex3DPolyline::new(Vector3::new(30., 40., 0.)),
+        ];
+        EntityType::Polyline3D(p)
+    };
+    let leader = |z: f64| {
+        let mut ld = Leader::new();
+        ld.vertices = vec![Vector3::new(0., 0., z), Vector3::new(30., 40., 0.)];
+        EntityType::Leader(ld)
+    };
+    let line = |z: f64| EntityType::Line(Line::from_coords(0., 0., z, 30., 40., 0.));
+    let max = crate::MAX_SAFE_COORD;
+    let undefined: Vec<EntityType> = vec![
+        p2(f64::NAN),
+        p2(f64::NEG_INFINITY),
+        p2(1e300),
+        line(1e300),
+        p3(-1e300),
+        leader(f64::NAN),
+        leader(f64::INFINITY),
+    ];
+    // Defined extremes: a vertex Z that differs from the elevation, and Z at the safe ceiling.
+    let defined: Vec<EntityType> = vec![p2(7.), p2(-max), line(max), p3(max), leader(-max)];
+
+    for (i, e) in undefined.iter().enumerate() {
+        assert!(crate::text_decode::entity_has_invalid_coords(e), "undefined #{i}");
+    }
+    for (i, e) in defined.iter().enumerate() {
+        assert!(!crate::text_decode::entity_has_invalid_coords(e), "defined #{i}");
+    }
+    let (n_undefined, n_defined) = (undefined.len(), defined.len());
+    let mut doc = CadDocument::new();
+    for e in undefined.into_iter().chain(defined) {
+        doc.add_entity(e).unwrap();
+    }
+
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // Every entity the probe counts is skipped and counted exactly once; nothing it accepts
+    // is lost.
+    assert_eq!(scene.invalid_entities_skipped, n_undefined, "{:?}", scene.entities);
+    assert_eq!(scene.entities.len(), n_defined, "{:?}", scene.entities);
+    assert!(scene.entities.iter().all(|e| e.length.is_finite() && e.area.is_finite()));
+    // The corrupt closed POLYLINE2D triangles never reach the scene as a 50-unit face.
+    let closed: Vec<_> = scene.entities.iter().filter(|e| e.closed).collect();
+    assert_eq!(closed.len(), 2, "{closed:?}");
+    for e in closed {
+        assert!((e.area - 50.).abs() < 1e-9 && e.bbox[2] - e.bbox[0] > 9.99, "{e:?}");
+    }
+}
+
+#[test]
 fn distinguish_curve_overlay_and_open_noding_budgets() {
     for code in ["conic_overlay_point_budget", "loop_noding_budget_exceeded"] {
         assert_eq!(crate::derive_area_m2_unavailable_reason(&[code.into()], None), code);

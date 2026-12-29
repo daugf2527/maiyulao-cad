@@ -5,7 +5,9 @@
 //! `rich_ir::normalize` (stroke polylines, variable-width quads, and leader strokes).
 
 use crate::curves::{bulge_poly_bbox_xy, visit_placed_bulge_poly_policy, ArcStepPolicy};
-use crate::geom2d::{bbox_from_points, contour_signed_area, coord_is_valid, polyline_perimeter};
+use crate::geom2d::{
+    bbox_from_points, contour_signed_area, coord_is_valid, polyline_perimeter, xyz_is_valid,
+};
 use crate::transform::Mat4;
 use acadrust::entities::{Leader, Line, LwPolyline, Polyline2D, Polyline3D};
 use acadrust::types::Vector3;
@@ -40,35 +42,73 @@ pub struct PlanarPolylineSpec {
 }
 
 /// Whether a bulge polyline (`LWPOLYLINE` / `POLYLINE2D`) has defined planar geometry: a safe
-/// elevation, safe vertex locations and a finite bulge on every vertex.
+/// elevation, every stored vertex component (`x`, `y` and, where the format stores one, `z`)
+/// within [`xyz_is_valid`], and a finite bulge on every vertex.
 ///
 /// A bulge is `tan(θ/4)` of a segment's included angle, so NaN/±Inf names no arc at all;
 /// [`crate::curves::bulge_arc`] maps it to `None` exactly like a straight `0` bulge, which
 /// would silently turn a corrupt arc into its chord with a finite length and area. Rejecting
 /// the whole entity here keeps every consumer (scene, loops, render, topology) on the same
 /// rule as the loader probe that reports it as `invalid_coordinates`.
+///
+/// A `POLYLINE2D` vertex stores a full 3D location although the plane takes its Z from the
+/// elevation. Plan geometry never reads that Z, so an XY-only check would keep measuring a
+/// polyline the probe already counts as invalid; the stored Z is therefore validated too.
 pub fn planar_bulge_polyline_is_valid(
     elevation: f64,
-    mut vertices: impl Iterator<Item = ([f64; 2], f64)>,
+    mut vertices: impl Iterator<Item = ([f64; 3], f64)>,
 ) -> bool {
     coord_is_valid(elevation)
-        && vertices.all(|([x, y], bulge)| coord_is_valid(x) && coord_is_valid(y) && bulge.is_finite())
+        && vertices.all(|([x, y, z], bulge)| xyz_is_valid(x, y, z) && bulge.is_finite())
 }
 
+/// Defined-geometry rule for `LWPOLYLINE` (2D vertices: no stored Z).
+///
+/// Single source shared with the loader probe (`entity_has_invalid_coords`).
 #[inline]
-fn lwpolyline_is_valid(lp: &LwPolyline) -> bool {
+pub fn lwpolyline_is_valid(lp: &LwPolyline) -> bool {
     planar_bulge_polyline_is_valid(
         lp.elevation,
-        lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+        lp.vertices.iter().map(|v| ([v.location.x, v.location.y, 0.0], v.bulge)),
+    )
+}
+
+/// Defined-geometry rule for `POLYLINE2D`, including each vertex's stored Z.
+///
+/// Single source shared with the loader probe (`entity_has_invalid_coords`).
+#[inline]
+pub fn polyline2d_is_valid(p2: &Polyline2D) -> bool {
+    planar_bulge_polyline_is_valid(
+        p2.elevation,
+        p2.vertices.iter().map(|v| ([v.location.x, v.location.y, v.location.z], v.bulge)),
     )
 }
 
 #[inline]
-fn polyline2d_is_valid(p2: &Polyline2D) -> bool {
-    planar_bulge_polyline_is_valid(
-        p2.elevation,
-        p2.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-    )
+fn vec3_is_valid(v: &Vector3) -> bool {
+    xyz_is_valid(v.x, v.y, v.z)
+}
+
+/// Defined-geometry rule for `LINE`: both endpoints, Z included.
+///
+/// Under a plan transform Z is multiplied by `0`, so a finite out-of-range Z (`1e300`) would
+/// otherwise vanish from the projected check while the probe reports the entity invalid.
+#[inline]
+pub fn line_is_valid(ln: &Line) -> bool {
+    vec3_is_valid(&ln.start) && vec3_is_valid(&ln.end)
+}
+
+/// Defined-geometry rule for `POLYLINE3D`: every vertex position, Z included.
+#[inline]
+pub fn polyline3d_is_valid(p3: &Polyline3D) -> bool {
+    p3.vertices.iter().all(|v| vec3_is_valid(&v.position))
+}
+
+/// Defined-geometry rule for classic `LEADER`: every WCS vertex, Z included (the XY
+/// projection in [`extract_leader_polyline`] never reads Z).
+#[inline]
+pub fn leader_is_valid(ld: &Leader) -> bool {
+    ld.vertices.iter().all(vec3_is_valid)
 }
 
 /// Build the canonical OCS-to-world plane transform for a planar entity with `(normal, elevation)`.
@@ -113,6 +153,9 @@ pub fn is_degenerate_origin_line(ln: &Line, world: &Mat4) -> bool {
 /// Computes edge length and rotation from the linear transform of `end - start` so large
 /// translations cannot erase short-edge precision.
 pub fn extract_line(ln: &Line, world: &Mat4) -> Option<ExtractedLine> {
+    if !line_is_valid(ln) {
+        return None;
+    }
     let (x0, y0) = world.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z);
     let (x1, y1) = world.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z);
     if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
@@ -229,7 +272,7 @@ pub fn sample_planar_bulge_world(spec: &PlanarPolylineSpec, px_scale: f64) -> Ve
 
 /// Extract canonical 2D projected `POLYLINE3D` geometry under `world`.
 pub fn extract_polyline3d(p3: &Polyline3D, world: &Mat4) -> Option<ExtractedPolyline> {
-    if p3.vertices.len() < 2 {
+    if p3.vertices.len() < 2 || !polyline3d_is_valid(p3) {
         return None;
     }
     let pts: Vec<[f64; 2]> = p3
@@ -265,7 +308,7 @@ pub fn extract_polyline3d(p3: &Polyline3D, world: &Mat4) -> Option<ExtractedPoly
 /// DXF `LEADER` vertices (group codes 10/20/30) are stored in WCS; XY projection uses
 /// `world.apply_xy` consistently across `scene_ir` and `rich_ir`.
 pub fn extract_leader_polyline(ld: &Leader, world: &Mat4) -> Option<ExtractedPolyline> {
-    if ld.vertices.len() < 2 {
+    if ld.vertices.len() < 2 || !leader_is_valid(ld) {
         return None;
     }
     let pts: Vec<[f64; 2]> = ld
@@ -418,7 +461,7 @@ mod tests {
         assert!(rejected(&lw(&[(0.0, 0.0, 0.0), (beyond, 0.0, 0.0)], 0.0)));
         assert!(rejected(&lw(&[(0.0, f64::NAN, 0.0), (1.0, 0.0, 0.0)], 0.0)));
         assert!(rejected(&lw(&[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], beyond)));
-        assert!(!planar_bulge_polyline_is_valid(0.0, [([0.0, 0.0], f64::NAN)].into_iter()));
+        assert!(!planar_bulge_polyline_is_valid(0.0, [([0.0, 0.0, 0.0], f64::NAN)].into_iter()));
         assert!(planar_bulge_polyline_is_valid(0.0, std::iter::empty()));
 
         // Defined extremes stay: near-chord and near-full-circle bulges, far from the origin
@@ -433,6 +476,97 @@ mod tests {
         assert!(bb[0] >= 1e14 - 1.0 && bb[2] <= 1e14 + 11.0, "{bb:?}");
         let edge = lw(&[(-MAX_SAFE_COORD, 0.0, 0.0), (MAX_SAFE_COORD, 0.0, 0.0)], 0.0);
         assert!(extract_lwpolyline_plane(&edge, &Mat4::IDENTITY).is_some());
+    }
+
+    #[test]
+    fn stored_z_is_validated_like_the_loader_probe() {
+        use crate::geom2d::MAX_SAFE_COORD;
+        use acadrust::entities::Vertex2D;
+        let beyond = MAX_SAFE_COORD * 10.0;
+        let undefined = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, beyond, -1e300];
+        // Defined Z extremes, including a vertex Z that differs from the elevation.
+        let defined = [0.0, 7.0, -1e14, MAX_SAFE_COORD, -MAX_SAFE_COORD];
+
+        // POLYLINE2D: the plane reads only `elevation`, so the stored vertex Z used to be
+        // invisible to extraction while the probe reported the entity invalid.
+        let p2 = |bad_z: f64, at: usize, closed: bool| {
+            let mut p = Polyline2D::new();
+            p.flags.set_closed(closed);
+            for (i, [x, y]) in [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]].into_iter().enumerate() {
+                let z = if i == at { bad_z } else { 0.0 };
+                p.vertices.push(Vertex2D::new(Vector3::new(x, y, z)));
+            }
+            p
+        };
+        for z in undefined {
+            for at in 0..3 {
+                for closed in [false, true] {
+                    let p = p2(z, at, closed);
+                    assert!(!polyline2d_is_valid(&p), "z={z} at={at}");
+                    assert!(extract_polyline2d_plane(&p, &Mat4::IDENTITY).is_none(), "z={z}");
+                    assert!(polyline2d_bbox_xy(&p, &Mat4::IDENTITY).is_none(), "z={z}");
+                }
+            }
+        }
+        for z in defined {
+            let p = p2(z, 1, true);
+            assert!(polyline2d_is_valid(&p), "z={z}");
+            let spec = extract_polyline2d_plane(&p, &Mat4::IDENTITY).expect("defined z");
+            assert_eq!(spec.raw_vertices.len(), 3);
+            // The plane still comes from the elevation: the stored Z never moves the XY.
+            let bb = polyline2d_bbox_xy(&p, &Mat4::IDENTITY).expect("defined z bbox");
+            for (got, want) in bb.into_iter().zip([0.0, 0.0, 10.0, 10.0]) {
+                assert!((got - want).abs() < 1e-9, "z={z} {bb:?}");
+            }
+        }
+
+        // LINE / POLYLINE3D: a plan transform multiplies Z by 0, so a finite out-of-range Z
+        // survived the projected finiteness check.
+        for z in undefined {
+            let ln = Line::from_coords(0.0, 0.0, z, 30.0, 40.0, 0.0);
+            assert!(!line_is_valid(&ln) && extract_line(&ln, &Mat4::IDENTITY).is_none(), "{z}");
+            let mut p3 = Polyline3D::new();
+            p3.vertices = vec![
+                Vertex3DPolyline::new(Vector3::new(0.0, 0.0, 0.0)),
+                Vertex3DPolyline::new(Vector3::new(30.0, 40.0, z)),
+            ];
+            assert!(!polyline3d_is_valid(&p3), "{z}");
+            assert!(extract_polyline3d(&p3, &Mat4::IDENTITY).is_none(), "{z}");
+            // LEADER: XY projection never reads Z at all, NaN included.
+            let mut ld = Leader::new();
+            ld.vertices = vec![Vector3::new(0.0, 0.0, z), Vector3::new(30.0, 40.0, 0.0)];
+            assert!(!leader_is_valid(&ld), "{z}");
+            assert!(extract_leader_polyline(&ld, &Mat4::IDENTITY).is_none(), "{z}");
+        }
+        for z in defined {
+            let ln = Line::from_coords(0.0, 0.0, z, 30.0, 40.0, z);
+            let ex = extract_line(&ln, &Mat4::IDENTITY).expect("defined line z");
+            assert!((ex.length - 50.0).abs() < 1e-9, "{z}");
+            let mut p3 = Polyline3D::new();
+            p3.vertices = vec![
+                Vertex3DPolyline::new(Vector3::new(0.0, 0.0, z)),
+                Vertex3DPolyline::new(Vector3::new(30.0, 40.0, 0.0)),
+            ];
+            let ex = extract_polyline3d(&p3, &Mat4::IDENTITY).expect("defined poly3d z");
+            assert!((ex.length - 50.0).abs() < 1e-9, "{z}");
+            let mut ld = Leader::new();
+            ld.vertices = vec![Vector3::new(0.0, 0.0, z), Vector3::new(30.0, 40.0, z)];
+            let ex = extract_leader_polyline(&ld, &Mat4::IDENTITY).expect("defined leader z");
+            assert!((ex.length - 50.0).abs() < 1e-9, "{z}");
+        }
+        // LWPOLYLINE stores no vertex Z; only its elevation carries one.
+        let mut lp = LwPolyline::new();
+        lp.vertices = vec![LwVertex {
+            location: Vector2::new(0.0, 0.0),
+            bulge: 0.0,
+            start_width: 0.0,
+            end_width: 0.0,
+            vertex_id: 0,
+        }];
+        lp.elevation = MAX_SAFE_COORD;
+        assert!(lwpolyline_is_valid(&lp));
+        lp.elevation = beyond;
+        assert!(!lwpolyline_is_valid(&lp));
     }
 
     #[test]

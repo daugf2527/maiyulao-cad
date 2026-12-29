@@ -4,7 +4,7 @@
 //! Shared by `scene_ir` (`SceneEntity` bbox / sampled points / length / area) and
 //! `rich_ir::normalize` (`RichPrimitive::Circle` / tessellated conic stroke polylines).
 
-use crate::geom2d::coord_is_valid;
+use crate::geom2d::{coord_is_valid, xyz_is_valid};
 use crate::transform::{Mat4, ProjectedArc};
 use acadrust::entities::{Arc, Circle, Ellipse};
 use acadrust::EntityType;
@@ -64,9 +64,39 @@ fn finalize_conic(kind: ConicKind, arc: ProjectedArc) -> Option<ExtractedConic> 
     })
 }
 
+#[inline]
+fn vec3_is_valid(v: &acadrust::types::Vector3) -> bool {
+    xyz_is_valid(v.x, v.y, v.z)
+}
+
+/// Defined-geometry rule for `CIRCLE`: center (Z included) and radius within the safe range.
+///
+/// Single source shared with the loader probe (`entity_has_invalid_coords`). A plan
+/// projection multiplies the center Z by `0`, so an out-of-range Z (`1e300`) would otherwise
+/// be measured while the probe reports the entity as `invalid_coordinates`.
+#[inline]
+pub fn circle_is_valid(ci: &Circle) -> bool {
+    vec3_is_valid(&ci.center) && coord_is_valid(ci.radius)
+}
+
+/// Defined-geometry rule for `ARC`: [`circle_is_valid`]'s rule plus finite angles.
+#[inline]
+pub fn arc_is_valid(ar: &Arc) -> bool {
+    vec3_is_valid(&ar.center)
+        && coord_is_valid(ar.radius)
+        && ar.start_angle.is_finite()
+        && ar.end_angle.is_finite()
+}
+
+/// Defined-geometry rule for `ELLIPSE`: center and major axis (Z included) and a finite ratio.
+#[inline]
+pub fn ellipse_is_valid(el: &Ellipse) -> bool {
+    vec3_is_valid(&el.center) && vec3_is_valid(&el.major_axis) && el.minor_axis_ratio.is_finite()
+}
+
 /// Extract canonical 2D projected conic geometry for a `CIRCLE`.
 pub fn extract_circle(ci: &Circle, world: &Mat4) -> Option<ExtractedConic> {
-    if !ci.radius.is_finite() || ci.radius.abs() <= 0.0 {
+    if !circle_is_valid(ci) || ci.radius.abs() <= 0.0 {
         return None;
     }
     let arc = world.project_circle(ci.center, ci.radius, ci.normal, 0.0, TAU)?;
@@ -75,11 +105,7 @@ pub fn extract_circle(ci: &Circle, world: &Mat4) -> Option<ExtractedConic> {
 
 /// Extract canonical 2D projected conic geometry for an `ARC`.
 pub fn extract_arc(ar: &Arc, world: &Mat4) -> Option<ExtractedConic> {
-    if !ar.radius.is_finite()
-        || ar.radius.abs() <= 0.0
-        || !ar.start_angle.is_finite()
-        || !ar.end_angle.is_finite()
-    {
+    if !arc_is_valid(ar) || ar.radius.abs() <= 0.0 {
         return None;
     }
     let arc = world.project_circle(ar.center, ar.radius, ar.normal, ar.start_angle, ar.end_angle)?;
@@ -88,7 +114,7 @@ pub fn extract_arc(ar: &Arc, world: &Mat4) -> Option<ExtractedConic> {
 
 /// Extract canonical 2D projected conic geometry for an `ELLIPSE`.
 pub fn extract_ellipse(el: &Ellipse, world: &Mat4) -> Option<ExtractedConic> {
-    if !el.minor_axis_ratio.is_finite()
+    if !ellipse_is_valid(el)
         || el.minor_axis_ratio.abs() <= 0.0
         || !el.start_parameter.is_finite()
         || !el.end_parameter.is_finite()
@@ -162,6 +188,53 @@ mod tests {
         bad_arc.start_angle = f64::NAN;
         bad_arc.end_angle = FRAC_PI_2;
         assert!(extract_arc(&bad_arc, &Mat4::IDENTITY).is_none());
+    }
+
+    #[test]
+    fn stored_center_z_is_validated_like_the_loader_probe() {
+        use crate::geom2d::MAX_SAFE_COORD;
+        // A plan transform multiplies Z by 0: a finite out-of-range Z survived projection.
+        for z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -MAX_SAFE_COORD * 10.0] {
+            let mut ci = Circle::new();
+            ci.center = Vector3::new(10.0, 10.0, z);
+            ci.radius = 5.0;
+            assert!(!circle_is_valid(&ci) && extract_circle(&ci, &Mat4::IDENTITY).is_none(), "{z}");
+
+            let mut ar = Arc::new();
+            ar.center = Vector3::new(10.0, 10.0, z);
+            ar.radius = 5.0;
+            ar.end_angle = FRAC_PI_2;
+            assert!(!arc_is_valid(&ar) && extract_arc(&ar, &Mat4::IDENTITY).is_none(), "{z}");
+
+            for bad_axis in [false, true] {
+                let mut el = Ellipse::new();
+                el.major_axis = Vector3::new(10.0, 0.0, if bad_axis { z } else { 0.0 });
+                el.center = Vector3::new(0.0, 0.0, if bad_axis { 0.0 } else { z });
+                el.minor_axis_ratio = 0.5;
+                el.start_parameter = 0.0;
+                el.end_parameter = TAU;
+                assert!(!ellipse_is_valid(&el), "{z} axis={bad_axis}");
+                assert!(extract_ellipse(&el, &Mat4::IDENTITY).is_none(), "{z} axis={bad_axis}");
+            }
+        }
+        // Radius past the safe ceiling is undefined even though it is finite.
+        let mut huge = Circle::new();
+        huge.radius = MAX_SAFE_COORD * 10.0;
+        assert!(!circle_is_valid(&huge) && extract_circle(&huge, &Mat4::IDENTITY).is_none());
+
+        // Defined extremes stay measurable: Z at the ceiling and far from the drawing plane.
+        for z in [MAX_SAFE_COORD, -MAX_SAFE_COORD, -1e14, 7.0] {
+            let mut ci = Circle::new();
+            ci.center = Vector3::new(10.0, 10.0, z);
+            ci.radius = 5.0;
+            let ex = extract_circle(&ci, &Mat4::IDENTITY).expect("defined circle z");
+            assert!((ex.bbox[2] - ex.bbox[0] - 10.0).abs() < 1e-6, "{z} {:?}", ex.bbox);
+            let mut ar = Arc::new();
+            ar.center = Vector3::new(10.0, 10.0, z);
+            ar.radius = 5.0;
+            ar.end_angle = FRAC_PI_2;
+            assert!(extract_arc(&ar, &Mat4::IDENTITY).is_some(), "{z}");
+        }
     }
 
     #[test]
