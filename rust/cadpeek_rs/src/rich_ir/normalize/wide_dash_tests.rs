@@ -29,7 +29,9 @@ fn equal_width_encodings_keep_the_same_dashed_stroke() {
     per_vertex.vertices[0].end_width = 5.;
     let mut classic = Polyline2D::new();
     for x in [0., 40.] {
-        classic.vertices.push(Vertex2D::new(Vector3::new(x, 0., 0.)));
+        classic
+            .vertices
+            .push(Vertex2D::new(Vector3::new(x, 0., 0.)));
     }
     classic.vertices[0].start_width = 5.;
     classic.vertices[0].end_width = 5.;
@@ -40,6 +42,7 @@ fn equal_width_encodings_keep_the_same_dashed_stroke() {
         EntityType::Polyline2D(classic),
     ] {
         let ir = dashed_scene(entity);
+        assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty());
         let [RichPrimitive::StrokePolyline {
             style,
             force_solid,
@@ -76,6 +79,7 @@ fn tapered_dashes_keep_phase_across_vertices_and_interpolate_at_each_cut() {
     lp.vertices[1].start_width = 2.7;
     lp.vertices[1].end_width = 6.;
     let ir = dashed_scene(EntityType::LwPolyline(lp));
+    assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty());
     let [RichPrimitive::FilledContours { contours, .. }] = ir.primitives.as_slice() else {
         panic!("expected dashed outlines, got {:?}", ir.primitives);
     };
@@ -96,6 +100,54 @@ fn tapered_dashes_keep_phase_across_vertices_and_interpolate_at_each_cut() {
                     "missing edge at ({x}, {y}) in {ring:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn tapered_budget_fallback_reports_loss_and_keeps_the_entire_outline() {
+    let mut lp = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(300_000., 0.)]);
+    lp.vertices[0].start_width = 2.;
+    lp.vertices[0].end_width = 6.;
+    let ir = dashed_scene(EntityType::LwPolyline(lp));
+    let [RichPrimitive::FilledContours { contours, .. }] = ir.primitives.as_slice() else {
+        panic!("expected fallback outline");
+    };
+    assert_eq!(contours.len(), 1);
+    assert!(contours[0].iter().any(|p| p[0] == 300_000.));
+    assert_eq!(
+        ir.canonical_scene().diagnostics.degraded_reasons,
+        ["wide_dash_cut_budget"]
+    );
+}
+
+#[test]
+fn tapered_solid_definitions_are_distinct_from_an_unknown_linetype() {
+    for name in [
+        "CONTINUOUS",
+        "SOLID",
+        "XREF|CONTINUOUS",
+        "EMPTY",
+        "NO_GAPS",
+        "MISSING_1072",
+    ] {
+        let mut doc = CadDocument::new();
+        doc.line_types.add(LineType::new("EMPTY")).unwrap();
+        let mut no_gaps = LineType::new("NO_GAPS");
+        no_gaps.add_element(LineTypeElement::dash(1.));
+        no_gaps.add_element(LineTypeElement::dash(2.));
+        doc.line_types.add(no_gaps).unwrap();
+        let mut lp = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(40., 0.)]);
+        lp.vertices[0].start_width = 2.;
+        lp.vertices[0].end_width = 6.;
+        lp.common.linetype = name.into();
+        doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+        let ir = build_rich_scene_ir(&doc, Path::new("wide.dxf"), "Model", false, None).unwrap();
+        let reasons = &ir.canonical_scene().diagnostics.degraded_reasons;
+        if name == "MISSING_1072" {
+            assert_eq!(reasons, &["wide_dash_pattern_unresolved"]);
+        } else {
+            assert!(reasons.is_empty(), "{name}: {reasons:?}");
         }
     }
 }

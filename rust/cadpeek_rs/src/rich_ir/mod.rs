@@ -683,6 +683,7 @@ pub struct RichSceneIR {
     pub has_image: bool,
     pub has_underlay: bool,
     pub viewport_rendered: bool,
+    pub(crate) wide_dash_fallbacks: normalize::WideDashFallbacks,
     pub unsupported_count: usize,
     pub unsupported_kinds: Vec<&'static str>,
     pub used_draworder: bool,
@@ -837,6 +838,7 @@ impl RichSceneIR {
         if invalid_parents != 0 {
             degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
         }
+        self.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
         if invalid_clips != 0 {
             degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
         }

@@ -17,6 +17,7 @@
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
 mod wide_dash;
+pub(crate) use wide_dash::WideDashFallbacks;
 
 use super::origins::{OriginPath, Sources};
 pub(crate) use super::origins::PdfPrimitives;
@@ -1586,6 +1587,7 @@ struct RichBuildCtx<'a> {
     trace_path: Vec<String>,
     next_label_group: u32,
     viewport_rendered: bool,
+    wide_dash_fallbacks: WideDashFallbacks,
     unsupported_count: usize,
     unsupported_kinds: Vec<&'static str>,
     complex_linetype_texts: usize,
@@ -3826,13 +3828,21 @@ impl<'a> RichBuildCtx<'a> {
                         {
                             return;
                         }
-                        let wverts = if is_dashed {
-                            self.dashed_vertices(&wverts, lp.is_closed, &edges, style_id).unwrap_or(wverts)
+                        let dashes = if is_dashed {
+                            self.dashed_vertices(&wverts, lp.is_closed, &edges, style_id)
                         } else {
-                            wverts
+                            Ok(None)
+                        };
+                        let (wverts, fallback) = match dashes {
+                            Ok(Some(cut)) => (cut, None),
+                            Ok(None) => (wverts, None),
+                            Err(reason) => (wverts, Some(reason)),
                         };
                         let quads = build_var_width_quads(&wverts, lp.is_closed);
                         if !quads.is_empty() {
+                            if let Some(reason) = fallback {
+                                self.wide_dash_fallbacks.record(reason);
+                            }
                             let contours: Vec<Vec<[f64; 2]>> = quads
                                 .into_iter()
                                 .map(|q| q.into_iter().map(|(x, y)| edges.apply_xy(x, y).into()).collect())
@@ -6146,6 +6156,7 @@ fn normalize_layout<'a>(
         }),
         next_label_group: 0,
         viewport_rendered: false,
+        wide_dash_fallbacks: WideDashFallbacks::default(),
         unsupported_count: 0,
         unsupported_kinds: Vec::new(),
         complex_linetype_texts: 0,
@@ -6238,6 +6249,7 @@ fn normalize_layout<'a>(
         has_image: prepared.has_image,
         has_underlay: prepared.has_underlay,
         viewport_rendered: ctx.viewport_rendered,
+        wide_dash_fallbacks: ctx.wide_dash_fallbacks,
         unsupported_count: ctx.unsupported_count,
         unsupported_kinds: ctx.unsupported_kinds,
         used_draworder,
@@ -7757,6 +7769,7 @@ mod tests {
             trace_path: Vec::new(),
             next_label_group: 0,
             viewport_rendered: false,
+            wide_dash_fallbacks: WideDashFallbacks::default(),
             unsupported_count: 0,
             unsupported_kinds: Vec::new(),
             complex_linetype_texts: 0,
