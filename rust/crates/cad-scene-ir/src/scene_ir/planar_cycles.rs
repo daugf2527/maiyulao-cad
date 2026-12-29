@@ -2246,6 +2246,25 @@ pub fn extract_minimal_faces_with_tag_checked(
     snap_tol: f64,
     min_seg_len: f64,
 ) -> (Vec<(Vec<[f64; 2]>, usize)>, Option<String>) {
+    let (faces, reason) = extract_tagged_faces_with_sources(segs_world, snap_tol, min_seg_len);
+    let rings = faces.into_iter().map(|f| (f.points, f.tagged_edge_count)).collect();
+    (rings, reason)
+}
+
+pub struct TaggedFace {
+    pub points: Vec<[f64; 2]>,
+    pub tagged_edge_count: usize,
+    /// (outgoing edge, original input segment, directed fraction of that input).
+    /// Coincident contributors share the same outgoing edge index.
+    pub contributors: Vec<(usize, usize, [f64; 2])>,
+}
+
+/// Keep the input index before short-edge filtering and through every noding split.
+pub fn extract_tagged_faces_with_sources(
+    segs_world: &[([f64; 2], [f64; 2], bool)],
+    snap_tol: f64,
+    min_seg_len: f64,
+) -> (Vec<TaggedFace>, Option<String>) {
     if segs_world.len() < 3 {
         return (Vec::new(), None);
     }
@@ -2267,15 +2286,18 @@ pub fn extract_minimal_faces_with_tag_checked(
     let eps_area = eps_len * eps_len;
     let wrapped: Vec<OpenSeg> = segs_world
         .iter()
-        .filter_map(|&(a, b, is_tagged)| {
+        .enumerate()
+        .filter_map(|(index, &(a, b, is_tagged))| {
             let la = (a[0] - ox, a[1] - oy);
             let lb = (b[0] - ox, b[1] - oy);
             if (lb.0 - la.0).hypot(lb.1 - la.1) > eps_len {
-                Some(OpenSeg::straight(
+                let mut segment = OpenSeg::straight(
                     la,
                     lb,
                     if is_tagged { "V".to_string() } else { "R".to_string() },
-                ))
+                );
+                segment.origin = Some(EdgeSource::whole(index, 0));
+                Some(segment)
             } else {
                 None
             }
@@ -2300,7 +2322,13 @@ pub fn extract_minimal_faces_with_tag_checked(
         .into_iter()
         .map(|c| {
             let world_pts = c.pts.into_iter().map(|[x, y]| [x + ox, y + oy]).collect();
-            (world_pts, c.tagged_edge_count)
+            TaggedFace {
+                points: world_pts,
+                tagged_edge_count: c.tagged_edge_count,
+                contributors: c.origins.edges.into_iter().map(|(edge, source)| {
+                    (edge, source.chord[0], source.interval)
+                }).collect(),
+            }
         })
         .collect();
     (faces, reason)

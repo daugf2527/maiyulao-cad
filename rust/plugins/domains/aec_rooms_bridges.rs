@@ -74,6 +74,7 @@ pub(crate) struct OpeningHint {
 /// Axis-oriented double-line wall thickness strip (`u` tangent, `n` normal).
 #[derive(Clone)]
 pub(crate) struct WallStrip {
+    pub source_pair: Option<[Option<usize>; 2]>,
     pub u: [f64; 2],
     pub n: [f64; 2],
     pub t_min: f64,
@@ -162,7 +163,7 @@ pub(crate) fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 
 /// Rotation-invariant check whether any column segment intersects or sits within `tol` of `(p0, p1)`.
 pub(crate) fn has_col_seg_near(
-    col_segs: &[([f64; 2], [f64; 2])],
+    col_segs: &[([f64; 2], [f64; 2], Option<usize>)],
     col_seg_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
     p0: [f64; 2],
     p1: [f64; 2],
@@ -174,7 +175,7 @@ pub(crate) fn has_col_seg_near(
         [p0[0].max(p1[0]) + broad_pad, p0[1].max(p1[1]) + broad_pad],
     );
     col_seg_tree.locate_in_envelope_intersecting(env).any(|nb| {
-        let (ca, cb) = col_segs[nb.data];
+        let (ca, cb, _) = col_segs[nb.data];
         let cm = [0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1])];
         dist_pt_seg(ca, p0, p1) <= tol
             || dist_pt_seg(cb, p0, p1) <= tol

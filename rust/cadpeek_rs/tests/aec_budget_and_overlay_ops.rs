@@ -128,7 +128,19 @@ fn default_budget_extracts_all_rooms_accurately_including_large_origin() {
             assert_eq!((replay.area * 100.).round() / 100., room.area_cad);
             assert_eq!(room.holes, room.net_polygons[0].holes);
             assert_eq!(room.vertices, room.net_polygons[0].exterior);
-            assert!(!evidence.boundary_candidates.is_empty());
+            assert!(!evidence.instances.is_empty());
+            assert_eq!(evidence.children.len(), evidence.child_sources.len());
+            assert_eq!(evidence.wall_strips.len(), evidence.wall_sources.len());
+            assert_eq!(evidence.islands.len(), evidence.island_sources.len());
+            for i in 0..evidence.subject.len() {
+                assert!(evidence.subject_sources.edges.iter().any(|e| e.edge == i));
+            }
+            assert!(evidence.subject_sources.edges.iter().any(|e| e.virtual_bridge));
+            for edge in &evidence.subject_sources.edges {
+                if let Some(row) = edge.scene_row {
+                    assert!(evidence.instances.iter().any(|e| e["scene_row"] == row));
+                }
+            }
             assert!(room.virtual_bridges_used >= 1);
             // 4m x 3m - 0.5m x 0.5m = 11.75 m²
             let area = room.area_m2.expect("area_m2");
@@ -493,4 +505,66 @@ fn split_room_with_overlapping_deductions_round_trips_every_component() {
     let diff: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(diff["unchanged"], 2);
     assert_eq!(diff["total_changes"], 0);
+}
+
+#[test]
+fn room_hatches_bind_components_to_verified_output_handles() {
+    let doc = build_multi_room_doc(1, 1, 0., 0.);
+    let rep = extract_virtual_rooms_from_doc(&doc, "grid.dxf", "Model", false, None).unwrap();
+    let room = &rep.virtual_rooms[0];
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("room.dwg");
+    let spec = serde_json::json!({"units":"mm", "entities":room.hatch_entities("0")});
+    let result = _rust_core::drawing::create(&spec, path.to_str().unwrap()).unwrap();
+    assert_eq!(result["readback_verified"], true);
+    assert!(result["snapshot_version"].is_string());
+    let entities = result["entities"].as_array().unwrap();
+    assert_eq!(entities.len(), room.net_polygons.len());
+    for (i, entity) in entities.iter().enumerate() {
+        assert_eq!(entity["id"], format!("room_{}_part_{i}", room.id));
+        assert!(entity["handle_hex"].is_string());
+    }
+}
+
+#[test]
+fn noded_edges_keep_original_indices_and_coincident_sources() {
+    let segments = [
+        ([0., 0.], [0., 0.], false),
+        ([0., 0.], [8., 0.], false),
+        ([8., 0.], [8., 4.], false),
+        ([8., 4.], [0., 4.], false),
+        ([0., 4.], [0., 0.], false),
+        ([4., 0.], [4., 4.], true),
+        ([8., 0.], [0., 0.], false),
+    ];
+    let (faces, abort) = _rust_core::scene_ir::extract_tagged_faces_with_sources(&segments, 0., 0.);
+    assert_eq!(abort, None);
+    assert_eq!(faces.len(), 2);
+    for f in faces {
+        assert_eq!(f.tagged_edge_count, 1);
+        let input = |id| f.contributors.iter().find(|c| c.1 == id).unwrap();
+        assert_eq!(input(1).0, input(6).0);
+        assert!((input(1).2[1] - input(1).2[0] - 0.5).abs() <= f64::EPSILON);
+        assert!((input(6).2[1] - input(6).2[0] + 0.5).abs() <= f64::EPSILON);
+    }
+}
+
+#[test]
+fn window_around_room_sample_does_not_count_the_whole_room() {
+    let doc = build_multi_room_doc(1, 1, 0., 0.);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rooms.dxf");
+    acadrust::DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let measure = |bbox: &str| {
+        let out = Command::new(BIN).arg("measure").arg(&path)
+            .args(["--rooms", "--bbox", bbox, "--json"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let full = measure("-1000,-1000,5000,4000");
+    let center = &full["rooms"][0]["centroid"];
+    let (x, y) = (center[0].as_f64().unwrap(), center[1].as_f64().unwrap());
+    let selected = measure(&format!("{},{},{},{}", x-1., y-1., x+1., y+1.));
+    assert_eq!(selected["rooms"], serde_json::json!([]));
+    assert!(selected["rooms_total_area_m2"].is_null());
 }

@@ -427,41 +427,8 @@ pub fn compute_audit_domain_payload(
                 },
             )
             .ok();
-            if let Some(ref mut vr) = vrooms_rep {
-                if !layer_set.is_empty() || norm_bbox.is_some() {
-                    vr.virtual_rooms.retain(|r| {
-                        if let Some(nb) = norm_bbox {
-                            r.bbox[0] >= nb[0]
-                                && r.bbox[2] <= nb[2]
-                                && r.bbox[1] >= nb[1]
-                                && r.bbox[3] <= nb[3]
-                        } else {
-                            true
-                        }
-                    });
-                    if let Some(nb) = norm_bbox {
-                        vr.door_openings.retain(|d| {
-                            d.xy[0] >= nb[0]
-                                && d.xy[0] <= nb[2]
-                                && d.xy[1] >= nb[1]
-                                && d.xy[1] <= nb[3]
-                        });
-                    }
-                    vr.virtual_rooms_total_area_m2 =
-                        if vr.unit_inferred || vr.virtual_rooms.is_empty() {
-                            None
-                        } else {
-                            Some(
-                                (vr.virtual_rooms
-                                    .iter()
-                                    .filter_map(|r| r.area_m2)
-                                    .sum::<f64>()
-                                    * 1000.0)
-                                    .round()
-                                    / 1000.0,
-                            )
-                        };
-                }
+            if let (Some(vr), Some(window)) = (&mut vrooms_rep, norm_bbox) {
+                vr.retain_in_window(window);
             }
 
             let mut arrow_attrs =
