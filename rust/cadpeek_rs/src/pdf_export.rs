@@ -342,6 +342,16 @@ struct PdfEmitter<'a, 'b> {
     lossy_closed_shapes: usize,
     layers: &'b mut Layers,
     current_ocg: Option<layers::Run>,
+    clip_run: ClipRun,
+}
+
+/// The clip chain held open on the surface for a run of consecutive primitives (#1001).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ClipRun {
+    /// The `clip_id` every primitive of the run shares (`None`: unclipped).
+    id: Option<u32>,
+    /// How many clip paths of that chain are pushed, each to be popped once.
+    depth: usize,
 }
 
 /// Strongly-typed options for vector PDF export ([`export_pdf`]).
@@ -557,6 +567,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
             pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
             drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, layers, current_ocg: None,
+            clip_run: ClipRun::default(),
         }
     }
 
@@ -729,6 +740,30 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         for _ in 0..count {
             self.surface.pop();
         }
+    }
+
+    /// Opens the clip chain of `clip_id` unless the previous primitive left that same chain open.
+    ///
+    /// A clip path is graphics state (ISO 32000-2 §8.5.4): it holds until the `Q` that restores
+    /// it. Pushing the chain again for every primitive repeats every vertex of a curved viewport
+    /// or XCLIP boundary once per object it clips, so the page grew with objects × boundary
+    /// vertices: a circular viewport over 36,095 true-colour SOLIDs ran out of time and memory
+    /// (#1001). A layer run is a marked-content sequence, which nests inside `q`…`Q` (§14.6), so
+    /// it closes before the clip changes and reopens inside the new chain.
+    fn enter_clip_run(&mut self, clip_id: Option<u32>) {
+        if self.clip_run.id == clip_id {
+            return;
+        }
+        self.close_ocg_layer();
+        self.leave_clip_run();
+        let depth = self.push_clip_chain(clip_id);
+        self.clip_run = ClipRun { id: clip_id, depth };
+    }
+
+    /// Restores the graphics state saved by [`Self::enter_clip_run`]; the surface is then unclipped.
+    fn leave_clip_run(&mut self) {
+        let run = std::mem::take(&mut self.clip_run);
+        self.pop_clips(run.depth);
     }
 
     fn resolve_dash(
@@ -1236,6 +1271,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             let Some(style) = self.ir.styles.get(prim.style_id()) else {
                 continue;
             };
+            self.enter_clip_run(prim.clip_id());
             if self.layers.enabled() {
                 self.switch_ocg_layer(&style.layer_name, pdf.origin(index));
             }
@@ -1244,7 +1280,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             let base_lw = self.base_lw * self.lut.effective_lw_mul(style);
             let stroke = |mul: f32| pen.map_or_else(|| (base_lw * mul).max(0.35), |p| p.1);
             let alpha_f = (style.alpha as f32) / 255.0;
-            let clips_pushed = self.push_clip_chain(prim.clip_id());
 
             match prim {
                 RichPrimitive::StrokePolyline { .. } => self.emit_stroke_polyline(pdf, index, prim, style),
@@ -1476,7 +1511,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             rgb_col, width_pt: 0.0, alpha_u8: alpha_override.unwrap_or(style.alpha),
                         })
                     {
-                        self.pop_clips(clips_pushed);
                         continue;
                     }
                     let clip_rect = self.vp.clip_rect();
@@ -1626,10 +1660,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     self.draw_text_line(&placement, rgb_col);
                 }
             }
-
-            self.pop_clips(clips_pushed);
         }
         self.close_ocg_layer();
+        self.leave_clip_run();
     }
 
     fn draw_coord_grid(&mut self, target_bbox: (f64, f64, f64, f64), divisions: usize) {
