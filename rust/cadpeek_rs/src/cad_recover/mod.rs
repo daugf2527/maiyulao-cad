@@ -48,6 +48,13 @@ const GLYPH_JUNCTION_REL_TOL: f64 = 0.01;
 /// A stroke cluster reads as text when at least this share of its strokes is joined to another
 /// stroke: letters are connected figures, while dash runs and hatch ticks are disjoint pieces.
 const MIN_GLYPH_JOINED_SHARE: f64 = 0.5;
+/// Two glyph strokes belong to one text ROI when their boxes are at most this share of the page's
+/// median glyph-figure span apart. A figure is a set of strokes that touch (a whole letter), so the
+/// span is a character size whether the PDF drew each letter as one path or exploded its curves
+/// into dozens of chord LINEs; letter and word spacing of engineering fonts stays below it.
+const GLYPH_LINK_GAP_REL: f64 = 0.8;
+/// Paper-space floor (mm) of that link distance, for pages whose figures are tiny specks.
+const GLYPH_LINK_GAP_MIN_PAPER_MM: f64 = 0.5;
 
 /// Summary returned by [`merge_collinear_dashed_lines`].
 #[derive(Debug, Clone, Default, Serialize)]
@@ -866,7 +873,8 @@ fn entity_glyph_stroke(e: &EntityType, min_len: f64, max_len: f64) -> Option<Gly
 struct GlyphClusters {
     strokes: Vec<GlyphStroke>,
     groups: Vec<Vec<usize>>,
-    median_span: f64,
+    /// Per stroke: joined to another stroke at a letter junction, or turning on its own.
+    joined: Vec<bool>,
 }
 
 fn page_scale(scale_ratio: f64) -> f64 {
@@ -882,6 +890,10 @@ fn glyph_stroke_len_range(s: f64) -> (f64, f64) {
 }
 
 /// Cluster glyph-sized vector strokes via `rstar::RTree` + `UnionFind`.
+///
+/// Strokes that touch are first united into figures (letters); the link distance is then scaled by
+/// the median figure span, so the partition does not depend on how finely the PDF writer exploded
+/// curved glyphs. Strokes whose boxes lie within that distance join the same cluster.
 fn cluster_glyph_strokes(doc: &CadDocument, s: f64) -> GlyphClusters {
     let (min_len, max_len) = glyph_stroke_len_range(s);
     let strokes: Vec<GlyphStroke> = doc
@@ -889,29 +901,32 @@ fn cluster_glyph_strokes(doc: &CadDocument, s: f64) -> GlyphClusters {
         .filter_map(|e| entity_glyph_stroke(e, min_len, max_len))
         .collect();
     if strokes.len() < MIN_ROI_STROKES {
-        return GlyphClusters { strokes, groups: Vec::new(), median_span: 0.0 };
+        let joined = strokes.iter().map(|st| st.self_joined).collect();
+        return GlyphClusters { strokes, groups: Vec::new(), joined };
     }
-    let mut spans: Vec<f64> = strokes
-        .iter()
-        .map(|st| (st.bbox[2] - st.bbox[0]).max(st.bbox[3] - st.bbox[1]))
-        .collect();
-    let median_span = median_sorted(&mut spans);
-    let gap = (median_span * 0.8).max(0.5 * s);
-    let padded = |b: [f64; 4]| ([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]);
+    let mut spans: Vec<f64> = strokes.iter().map(|st| bbox_span(st.bbox)).collect();
+    let tol = median_sorted(&mut spans) * GLYPH_JUNCTION_REL_TOL;
+    let (joined, mut uf) = glyph_contacts(&strokes, tol);
+    let gap = (median_figure_span(&strokes, &mut uf) * GLYPH_LINK_GAP_REL)
+        .max(GLYPH_LINK_GAP_MIN_PAPER_MM * s);
 
+    // Index every box grown by the link distance and query with the bare box: two strokes link
+    // exactly when their boxes are at most `gap` apart (growing both sides would double it).
     let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = strokes
         .iter()
         .enumerate()
         .map(|(i, st)| {
-            let (lo, hi) = padded(st.bbox);
-            GeomWithData::new(Rectangle::from_corners(lo, hi), i)
+            let b = st.bbox;
+            GeomWithData::new(
+                Rectangle::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]),
+                i,
+            )
         })
         .collect();
     let tree = RTree::bulk_load(items);
-    let mut uf = UnionFind::new(strokes.len());
     for (i, st) in strokes.iter().enumerate() {
-        let (lo, hi) = padded(st.bbox);
-        for other in tree.locate_in_envelope_intersecting(AABB::from_corners(lo, hi)) {
+        let b = st.bbox;
+        for other in tree.locate_in_envelope_intersecting(AABB::from_corners([b[0], b[1]], [b[2], b[3]])) {
             if other.data > i {
                 uf.union(i, other.data);
             }
@@ -919,25 +934,27 @@ fn cluster_glyph_strokes(doc: &CadDocument, s: f64) -> GlyphClusters {
     }
     let mut by_root: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for i in 0..strokes.len() {
-        by_root.entry(uf.find(i)).or_default().push(i);
+        by_root.entry(uf.find_mut(i)).or_default().push(i);
     }
     let groups = by_root
         .into_values()
         .filter(|g| g.len() >= MIN_ROI_STROKES)
         .collect();
-    GlyphClusters { strokes, groups, median_span }
+    GlyphClusters { strokes, groups, joined }
 }
 
-/// Mark each stroke that has a free end on another stroke of a different direction (a letter
-/// junction such as the stem of a `T` on its bar) or that turns on its own.
-fn joined_glyph_strokes(c: &GlyphClusters) -> Vec<bool> {
-    let mut joined: Vec<bool> = c.strokes.iter().map(|st| st.self_joined).collect();
-    if c.groups.is_empty() {
-        return joined;
-    }
-    let tol = c.median_span * GLYPH_JUNCTION_REL_TOL;
-    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, (usize, usize)>> = c
-        .strokes
+fn bbox_span(b: [f64; 4]) -> f64 {
+    (b[2] - b[0]).max(b[3] - b[1])
+}
+
+/// Contacts between glyph strokes: a free end that lies on another stroke (within `tol`) makes the
+/// two one figure. When the two also run in different directions (the stem of a `T` on its bar) it
+/// is a letter junction, and both strokes are marked joined; a stroke that turns on its own is
+/// joined as well. Returns the joined flags and the figure union.
+fn glyph_contacts(strokes: &[GlyphStroke], tol: f64) -> (Vec<bool>, UnionFind<usize>) {
+    let mut joined: Vec<bool> = strokes.iter().map(|st| st.self_joined).collect();
+    let mut figures = UnionFind::new(strokes.len());
+    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, (usize, usize)>> = strokes
         .iter()
         .enumerate()
         .flat_map(|(i, st)| {
@@ -948,28 +965,46 @@ fn joined_glyph_strokes(c: &GlyphClusters) -> Vec<bool> {
         })
         .collect();
     let tree = RTree::bulk_load(items);
-    for (i, st) in c.strokes.iter().enumerate() {
+    for (i, st) in strokes.iter().enumerate() {
         for &(end, theta) in &st.ends {
             for hit in tree.locate_in_envelope_intersecting(AABB::from_corners(end, end)) {
                 let (j, k) = hit.data;
                 if j == i {
                     continue;
                 }
-                let (a, b) = c.strokes[j].segs[k];
-                if point_seg_dist(end, a, b) <= tol && angle_diff_pi(theta, seg_theta(a, b)) > ANGLE_BIN_RAD {
+                let (a, b) = strokes[j].segs[k];
+                if point_seg_dist(end, a, b) > tol {
+                    continue;
+                }
+                figures.union(i, j);
+                if angle_diff_pi(theta, seg_theta(a, b)) > ANGLE_BIN_RAD {
                     joined[i] = true;
                     joined[j] = true;
                 }
             }
         }
     }
-    joined
+    (joined, figures)
+}
+
+/// Median span of the figures in `figures`: the character size of the page's stroked text.
+fn median_figure_span(strokes: &[GlyphStroke], figures: &mut UnionFind<usize>) -> f64 {
+    let mut boxes: HashMap<usize, [f64; 4]> = HashMap::new();
+    for (i, st) in strokes.iter().enumerate() {
+        let b = st.bbox;
+        boxes
+            .entry(figures.find_mut(i))
+            .and_modify(|f| *f = [f[0].min(b[0]), f[1].min(b[1]), f[2].max(b[2]), f[3].max(b[3])])
+            .or_insert(b);
+    }
+    let mut spans: Vec<f64> = boxes.into_values().map(bbox_span).collect();
+    median_sorted(&mut spans)
 }
 
 /// The glyph clusters of a page, taken once before the structural stages.
 ///
-/// The clustering gap derives from the median glyph-stroke span of the whole page, so clustering
-/// again after recovery would measure a different stroke population (a merged dash run drops out of
+/// The link distance derives from the median glyph-figure span of the whole page, so clustering
+/// again after recovery would measure a different figure population (a merged dash run drops out of
 /// the median) and could fuse or split text ROIs whose strokes were never touched. Freezing the
 /// clusters makes the strokes the stages are kept off and the ROIs reported afterwards one and the
 /// same set.
@@ -986,12 +1021,11 @@ impl StrokedTextPlan {
     pub(crate) fn new(doc: &CadDocument, scale_ratio: f64) -> Self {
         let scale = page_scale(scale_ratio);
         let clusters = cluster_glyph_strokes(doc, scale);
-        let joined = joined_glyph_strokes(&clusters);
         let text_like = clusters
             .groups
             .iter()
             .map(|g| {
-                let n_joined = g.iter().filter(|&&i| joined[i]).count();
+                let n_joined = g.iter().filter(|&&i| clusters.joined[i]).count();
                 (n_joined as f64) >= MIN_GLYPH_JOINED_SHARE * (g.len() as f64)
             })
             .collect();
@@ -1391,13 +1425,14 @@ mod tests {
             "stroked text must never be heuristically replaced with guessed TEXT/MTEXT"
         );
         assert_eq!(rep.stroked_text_strokes_shielded, shield.len(), "{rep:?}");
-        // Every dimension label and every valve tag is its own text-like ROI before recovery and
-        // comes out of all three stages as an ROI holding the very same, untouched strokes.
+        // Every dimension label and every valve tag is exactly one text-like ROI before recovery:
+        // no glyph split off on its own or lost below an ROI, no valve stub pulled in. It comes out
+        // of all three stages as the same ROI holding the very same, untouched strokes.
         for (word, handles) in &words {
             let set = hex_set(handles);
             assert!(set.is_subset(&shield_hex), "{word}: strokes must be shielded");
-            assert!(rois_before.iter().any(|r| r.is_superset(&set)), "{word}: no ROI before recovery");
-            assert!(rois_after.iter().any(|r| r.is_superset(&set)), "{word}: ROI lost by recovery");
+            assert!(rois_before.contains(&set), "{word}: not one ROI before recovery: {rois_before:?}");
+            assert!(rois_after.contains(&set), "{word}: ROI lost by recovery");
             for h in &set {
                 assert_eq!(ends_after.get(h), ends_before.get(h), "{word}: stroke {h} rewritten");
             }
@@ -1554,13 +1589,13 @@ mod tests {
 
     #[test]
     fn reported_text_rois_are_the_clusters_that_were_shielded_even_when_the_median_moves() {
-        // Three stroked `T` rows (3.5 mm high, 3.5 mm apart) and a real 24-dash line far below.
-        // With the dashes, the page's median glyph-stroke span is a 2.1 mm bar and the rows are
-        // three clusters; once the dashes merge into one long line the median becomes a 3.5 mm
-        // stem and a fresh clustering fuses all three rows into one ROI.
+        // Three stroked `T` rows (3.5 mm high, 2.5 mm apart) and a real 72-dash line far below.
+        // With the dashes, the page's median glyph-figure span is a 2.1 mm dash, a 1.68 mm link
+        // distance, and the rows are three clusters; once the dashes merge into one long line the
+        // median becomes a 3.5 mm `T`, a 2.8 mm link distance, and a fresh clustering fuses the rows.
         let mut doc = CadDocument::new();
-        let rows: Vec<Vec<Handle>> = (0..3).map(|r| add_t_row(&mut doc, 0.0, -7.0 * r as f64, 8)).collect();
-        let dashes = add_dash_run(&mut doc, 0.0, -40.0, 24);
+        let rows: Vec<Vec<Handle>> = (0..3).map(|r| add_t_row(&mut doc, 0.0, -6.0 * r as f64, 8)).collect();
+        let dashes = add_dash_run(&mut doc, 0.0, -40.0, 72);
         let row_sets: BTreeSet<BTreeSet<String>> = rows.iter().map(|r| hex_set(r)).collect();
         let before: BTreeSet<BTreeSet<String>> =
             roi_handle_sets(&cluster_stroked_text_rois(&doc, 1.0)).into_iter().collect();
@@ -1585,7 +1620,7 @@ mod tests {
         assert!(after.iter().all(|r| r.stroke_count == 16 && !r.handles_truncated), "{after:?}");
         // Same stroke count, so the rows are ordered top to bottom by their lower edge.
         let lows: Vec<f64> = after.iter().map(|r| r.bbox[1]).collect();
-        assert_eq!(lows, [-14.0, -7.0, 0.0]);
+        assert_eq!(lows, [-12.0, -6.0, 0.0]);
     }
 
     #[test]
@@ -1626,6 +1661,63 @@ mod tests {
         };
         l.end.y += 1.0;
         assert_eq!(roi_handle_sets(&plan.rois(&moved)), vec![hex_set(&bars[1..])]);
+    }
+
+    /// Curved glyphs as a PDF writer explodes them: rings of 24 chord LINEs (3.5 mm high), 12 per
+    /// word, 1.05 mm (0.3 h) between glyphs and 3.5 mm (1 h) between the two words, plus a lone
+    /// 3 mm stub 3.15 mm (0.9 h) right of the first word.
+    fn add_ring_words(doc: &mut CadDocument, chords: bool) -> (Vec<Vec<Handle>>, Handle) {
+        const H: f64 = 3.5;
+        const N: usize = 24;
+        const PER_WORD: usize = 12;
+        let ring = |cx: f64, cy: f64| -> Vec<[f64; 2]> {
+            (0..N)
+                .map(|k| {
+                    let a = std::f64::consts::TAU * k as f64 / N as f64;
+                    [cx + 0.5 * H * a.cos(), cy + 0.5 * H * a.sin()]
+                })
+                .collect()
+        };
+        let words: Vec<Vec<Handle>> = [0.0, -2.0 * H]
+            .into_iter()
+            .map(|y| {
+                (0..PER_WORD)
+                    .flat_map(|g| {
+                        let pts = ring(g as f64 * 1.3 * H, y);
+                        if chords {
+                            (0..N).map(|k| add_line_h(doc, pts[k], pts[(k + 1) % N])).collect::<Vec<_>>()
+                        } else {
+                            let mut pl = acadrust::entities::LwPolyline::from_points(
+                                pts.iter().map(|p| acadrust::types::Vector2::new(p[0], p[1])).collect(),
+                            );
+                            pl.is_closed = true;
+                            vec![doc.add_entity(EntityType::LwPolyline(pl)).unwrap()]
+                        }
+                    })
+                    .collect::<Vec<Handle>>()
+            })
+            .collect();
+        let x = (PER_WORD - 1) as f64 * 1.3 * H + 0.5 * H + 0.9 * H;
+        let stub = add_line_h(doc, [x, -0.5 * H], [x, 0.5 * H - 0.5]);
+        (words, stub)
+    }
+
+    #[test]
+    fn text_rois_follow_glyph_figures_however_finely_curves_were_exploded() {
+        for chords in [true, false] {
+            let mut doc = CadDocument::new();
+            let (words, stub) = add_ring_words(&mut doc, chords);
+            let plan = StrokedTextPlan::new(&doc, 1.0);
+            let rois: BTreeSet<BTreeSet<String>> = roi_handle_sets(&plan.rois(&doc)).into_iter().collect();
+            let expected: BTreeSet<BTreeSet<String>> = words.iter().map(|w| hex_set(w)).collect();
+            // A chord is a sliver of its glyph: scaled by chords, the link distance would fall to
+            // the 0.5 mm floor and split every word into one ROI per ring.
+            assert_eq!(rois, expected, "chords={chords}: one ROI per word");
+            assert!(rois.iter().all(|r| !r.contains(&hex(stub))), "chords={chords}: lone stub pulled in");
+            let shield = plan.shield();
+            assert_eq!(shield, words.iter().flatten().copied().collect::<HashSet<_>>(), "chords={chords}");
+            assert!(!shield.contains(&stub));
+        }
     }
 
     #[test]
