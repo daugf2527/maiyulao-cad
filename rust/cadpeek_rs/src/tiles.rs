@@ -3282,6 +3282,9 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let transparent_bg = is_geo && fmt == "png";
 
     let request = cad_kernel::request_ctx::RequestContext::capture();
+    // Fill paints that fell back to the source rings, summed over every rendered tile the way
+    // the PDF sums its pages, so the pyramid reports `canonical_fill_fallback` like the others.
+    let fill_fallbacks = std::sync::atomic::AtomicUsize::new(0);
     let tile_bytes = (tile_size as usize).pow(2) * (12 + MAX_TILE_CLIP_MASKS + 2)
         + MAX_TILE_GLYPH_CACHE_BYTES;
     let results: Result<Vec<_>, String> =
@@ -3395,6 +3398,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             emitter.emit_primitive(prim);
                         }
                     }
+                    fill_fallbacks.fetch_add(
+                        emitter.canvas.fill_fallbacks,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
 
                     let empty = emitter.canvas.drawn == 0
                         || (transparent_bg
@@ -3470,6 +3477,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     if capped_by_max_tiles {
         tile_degraded_reasons.push(format!("tile_max_tiles_capped({MAX_TILES_HARD_CAP})"));
     }
+    crate::rich_ir::report_fill_fallbacks(fill_fallbacks.into_inner(), &mut tile_degraded_reasons);
     let outcome = TilePyramidOutcome {
         ok: true,
         out_dir: out_dir.to_string(),
