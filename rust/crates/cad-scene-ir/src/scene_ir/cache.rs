@@ -331,7 +331,7 @@ pub(super) fn load_snapshot_with_hidden(
             Some(&mut deps), Some(&mut failures),
         );
         let mut scene = build_scene_with_diagnostics(
-            &cached.doc, Some(path), &key.layout, auto_rotate, &default_shx_dirs(), &xrefs,
+            &cached.doc, Some(path), &key.layout, auto_rotate, &[], &xrefs,
             Some(&failures), window.filter(|_| known.is_none()), include_hidden_layers,
         )?;
         drop(failures);

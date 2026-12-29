@@ -1325,15 +1325,9 @@ fn build_scene_with_diagnostics(
     let canonical_layer_states = crate::build_layer_states(doc);
     let mut layers = LayerTable::from_layer_states(&canonical_layer_states);
     let xclip = build_xclip_index(doc);
-    let missing_shx_fonts = if shx_dirs.is_empty() {
-        crate::shx_font::find_missing_shx_fonts_with_registry(doc, &decode_ctx.shx_registry)
-    } else {
-        let mut all_dirs: Vec<PathBuf> = shx_dirs.to_vec();
-        if let Some(ref d) = decode_ctx.doc_dir {
-            all_dirs.push(d.clone());
-        }
-        collect_missing_shx_fonts(doc, &all_dirs)
-    };
+    let missing_shx_fonts = crate::shx_font::find_missing_render_shx_fonts_with_dirs(
+        doc, &decode_ctx.shx_registry, shx_dirs,
+    );
     let style_fonts = build_style_font_map(doc);
     // Delegate layout auto-resolution to the single canonical `crate::resolve_active_layout`
     // so inspect / search / crop / query / loops / stats / annotate always pick the exact same layout.

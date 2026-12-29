@@ -853,7 +853,7 @@ fn resolve_model_scene_for_ps(
             parent_path_opt,
             "Model",
             false,
-            &default_shx_dirs(),
+            &[],
             &model_xrefs,
         )
         .map_err(|e| CadError::from_message(&e))?,
@@ -1892,6 +1892,21 @@ mod tests {
         let h = l.handle;
         doc.layers.add(l).unwrap();
         h
+    }
+
+    #[test]
+    fn paper_model_scene_ignores_unused_shx_styles() {
+        let mut doc = CadDocument::new();
+        add_rect(&mut doc, "0", 0., 0., 10., 10.);
+        let mut style = acadrust::tables::TextStyle::new("UNUSED");
+        style.font_file = "unused_model_1077.shx".into();
+        doc.text_styles.add(style).unwrap();
+
+        // No file path forces a fresh model scene for the paper-space measurement.
+        let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+        let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
+        assert!(model.missing_shx_fonts.is_empty(), "{:?}", model.missing_shx_fonts);
+        assert!(paper.missing_shx_fonts.is_empty());
     }
 
     #[test]

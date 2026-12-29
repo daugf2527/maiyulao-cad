@@ -309,7 +309,8 @@ pub fn canonical_shx_filename(raw: &str, is_bigfont: bool, has_ttf_override: boo
 }
 
 /// Inspect all `TextStyle` primary & bigfont `.shx` references against `shx_dirs`
-/// and return sorted unique missing `.shx` filenames.
+/// and return sorted unique missing `.shx` filenames. This filename inventory
+/// includes unused styles. Scene diagnostics use the drawing's registry instead.
 pub fn collect_missing_shx_fonts(doc: &CadDocument, shx_dirs: &[PathBuf]) -> Vec<String> {
     let mut available: HashSet<String> = HashSet::new();
     for dir in shx_dirs {
