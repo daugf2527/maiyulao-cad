@@ -88,6 +88,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "booleanPolygons",
     "path",
     "layoutLabels",
+    "match",
     "exportXlsx",
     "dts",
     "help",
@@ -117,6 +118,7 @@ const NATIVE_METHODS: &[&str] = &[
     "booleanPolygons",
     "cubicToBulges",
     "layoutLabels",
+    "match",
     "exportXlsx",
     "dts",
     "sourceLine",
@@ -628,6 +630,9 @@ impl CadCompilerHost {
             "layoutLabels" => label_layout::eval_layout_labels(args)
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
+            "match" => geometry_ops::eval_match(args)
+                .map(HostReturn::Json)
+                .map_err(String::from),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
@@ -1739,6 +1744,10 @@ mod tests {
     fn exports_stay_in_sync_with_dts_and_stdlib_ast() {
         let module = cad_stdlib().expect("embedded module");
         assert_eq!(module, include_str!("cad_stdlib.js"));
+        assert!(module.contains(&format!(
+            "const maxMatchCells = {};",
+            cad_kernel::matching::MAX_MATCH_CELLS
+        )));
         let report = cad_vm::preflight::inspect_module_contract(
             module,
             COMPILER_DTS,

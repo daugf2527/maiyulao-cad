@@ -662,6 +662,17 @@ declare namespace cad {
   function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
+  interface MatchResult {
+    pairs: Array<{ source_index: number; target_index: number; cost: number }>;
+    total_cost: number;
+  }
+  /** Minimum-cost one-to-one matching of source rows to target columns.
+   * Supply a rectangular array of finite nonnegative costs, up to 65,536 rows and 65,536 cells.
+   * Returns min(rows, columns) pairs in ascending source order with zero-based indices.
+   * An empty matrix or zero columns gives no pairs and zero cost.
+   * The exact sum of selected costs must not exceed Number.MAX_VALUE.
+   * @example cad.match([[1, 2], [1, 8]]).total_cost // 3 */
+  function match(costMatrix: number[][]): MatchResult;
   interface XlsxCellSpec {
     v?: string | number | boolean | null;
     f?: string;
