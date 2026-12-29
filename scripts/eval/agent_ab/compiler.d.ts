@@ -37,6 +37,8 @@ declare namespace cad {
     mid(index?: number, offset?: Pt): SnapExpr;
     center(offset?: Pt): SnapExpr;
     quadrant(index: number, offset?: Pt): SnapExpr;
+    /** Object `index` of a request that made several, such as one line of a center mark (`id.index`). A center mark's own ref stands for all its lines in `refs`. */
+    part(index: number): EntityRef;
   }
 
   interface SnapApi {
@@ -353,7 +355,7 @@ declare namespace cad {
     arcLengthDim(targetOrCenter: TargetRef | PtLike, optsOrFrom: (CommonOpts & { offset: number; text?: string; text_override?: string; style?: string }) | PtLike, to?: PtLike, opts?: CommonOpts & { offset: number; text?: string; text_override?: string; style?: string }): this;
     /** Radius shown from `center_override`; the value is the true radius. jog_angle_deg is 5..90 (default DIMJOGANG). */
     joggedRadiusDim(targetOrCenter: TargetRef | PtLike, optsOrRim: (CommonOpts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; parameter?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; text?: string; text_override?: string; style?: string }): this;
-    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. */
+    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. Through `add({ type: "center_mark", ... })` the returned ref names every line (in `refs`) and `ref.part(n)` names line n. */
     centerMark(targetOrCenter: TargetRef | PtLike, opts?: CommonOpts & { radius?: number; size?: number; style?: string }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
     insert(blockName: string, x: number | PtLike, y?: number | (CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }), opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): this;
@@ -445,7 +447,7 @@ declare namespace cad {
     arcLengthDim(targetOrCenter: TargetRef | PtLike, optsOrFrom: (Opts & { offset: number; text?: string; text_override?: string; style?: string }) | PtLike, to?: PtLike, opts?: Opts & { offset: number; text?: string; text_override?: string; style?: string }): this;
     /** Radius shown from `center_override`; the value is the true radius. jog_angle_deg is 5..90 (default DIMJOGANG). */
     joggedRadiusDim(targetOrCenter: TargetRef | PtLike, optsOrRim: (Opts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; parameter?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: Opts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; text?: string; text_override?: string; style?: string }): this;
-    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. */
+    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. Through `add({ type: "center_mark", ... })` the returned ref names every line (in `refs`) and `ref.part(n)` names line n. */
     centerMark(targetOrCenter: TargetRef | PtLike, opts?: Opts & { radius?: number; size?: number; style?: string }): this;
     insert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; attrs?: Record<string, string> }): this;
     addLine(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): EntityRef;

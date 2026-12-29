@@ -280,6 +280,79 @@ fn a_center_mark_takes_circle_or_arc_and_works_in_blocks() {
     assert!(ends.contains(&(16.0, 5.0)), "{ends:?}");
 }
 
+fn line_ends(doc: &CadDocument) -> Vec<[f64; 4]> {
+    doc.entities()
+        .filter_map(|e| match e {
+            EntityType::Line(l) => Some([l.start.x, l.start.y, l.end.x, l.end.y]),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_center_mark_id_names_every_line_for_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let marks = json!([
+        {"type": "center_mark", "id": "M", "center": [0, 0], "radius": 10, "size": -1},
+        {"type": "center_mark", "id": "K", "center": [50, 0], "size": 1}
+    ]);
+    // M.0 is one line of M; K stands for both lines of K.
+    let drawing = json!({"units": "mm", "entities": marks, "operations": [
+        {"op": "delete", "ref": "M.0", "etype": "LINE"},
+        {"op": "move", "ref": "K", "etype": "LINE", "delta": [0, 5]}
+    ]});
+    let (out, result) = create(dir.path(), "m.dxf", &drawing);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let got = line_ends(&read_native(&out));
+    assert_eq!(got.len(), 7, "{got:?}");
+    assert!(!got.contains(&[-1.0, 0.0, 1.0, 0.0]), "{got:?}");
+    assert!(got.contains(&[49.0, 5.0, 51.0, 5.0]) && got.contains(&[50.0, 4.0, 50.0, 6.0]), "{got:?}");
+
+    // One target cannot be a whole center mark, and there is no line past the last.
+    for (i, (extra, message)) in [
+        (json!({"type": "center_mark", "of": "M", "size": 1}), "M names 6 objects; use M.0 to M.5"),
+        (json!({"type": "line", "from": {"snap": "endpoint", "of": "K"}, "to": [9, 9]}), "K names 2 objects"),
+        (json!({"type": "line", "from": {"snap": "endpoint", "of": "K.2"}, "to": [9, 9]}), "unknown or forward reference K.2"),
+        (json!({"type": "line", "id": "M.1", "from": [0, 0], "to": [9, 9]}), "duplicate id M.1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut entities = marks.as_array().unwrap().clone();
+        entities.push(extra);
+        let (out, result) = create(dir.path(), &format!("bad{i}.dxf"), &json!({"units": "mm", "entities": entities}));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "case {i} must fail");
+        assert!(stderr.contains(message), "case {i}: expected {message:?} in {stderr}");
+        assert!(!out.exists());
+    }
+
+    // By edit: the receipt gives every line and its name, and the group deletes them all.
+    for ext in ["dxf", "dwg"] {
+        let base = json!({"units": "mm", "entities": [{"type": "line", "from": [0, 0], "to": [1, 1]}]});
+        let (src, result) = create(dir.path(), &format!("base.{ext}"), &base);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let add = json!({"op": "add", "id": "M", "type": "center_mark", "center": [0, 0], "radius": 10, "size": -1});
+        let (added, result) = edit(&src, json!([add]), &format!("added.{ext}"));
+        assert!(result.status.success(), "{ext}: {}", String::from_utf8_lossy(&result.stderr));
+        let v: Value = serde_json::from_slice(&result.stdout).expect("edit JSON");
+        let receipt = &v["changes"][0];
+        let handles: Vec<&str> = receipt["handles"].as_array().expect("handles").iter().filter_map(Value::as_str).collect();
+        assert_eq!(handles.len(), 6, "{ext}: {receipt}");
+        assert_eq!(receipt["handle_hex"], handles[0], "{ext}: {receipt}");
+        assert_eq!(receipt["ids"], json!(["M.0", "M.1", "M.2", "M.3", "M.4", "M.5"]), "{ext}: {receipt}");
+        let doc = read_native(&added);
+        for h in &handles {
+            let h = acadrust::Handle::new(u64::from_str_radix(h, 16).unwrap());
+            assert!(matches!(doc.get_entity(h), Some(EntityType::Line(_))), "{ext}: {h:?}");
+        }
+        let delete = json!({"op": "delete", "ref": "M", "etype": "LINE"});
+        let (gone, result) = edit(&src, json!([add, delete]), &format!("gone.{ext}"));
+        assert!(result.status.success(), "{ext}: {}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(line_ends(&read_native(&gone)), [[0.0, 0.0, 1.0, 1.0]], "{ext}");
+    }
+}
+
 fn edit(src: &Path, operations: Value, out: &str) -> (std::path::PathBuf, Output) {
     let src_str = src.to_str().unwrap();
     let query = run_json(&["query", src_str, "--limit", "1", "--json"]);
@@ -343,6 +416,9 @@ d.joggedRadiusDim([200, -90], [200, 10], { center_override: [208, -20], style: "
 d.linearDim([0, 100], [120, 100], { offset: 15, jog_at: [95, 115], style: "D" });
 d.alignedDim([0, 140], [120, 140], { offset: 15, jog_at: [95, 155], style: "D" });
 d.centerMark(arc, { size: 1 });
+// The ref of a center mark names its lines; part(n) is line n, here the lower center line.
+const cm = d.add({ type: "center_mark", center: [400, 0], radius: 10, size: -1 });
+d.line(cm.part(5).end(), [400, -30]);
 d.save("js.dwg");
 const tx = cad.open("js.dwg").beginEdit();
 tx.ordinateDim([60, 20], [80, 20], { axis: "y", style: "D" });
@@ -353,6 +429,10 @@ for (const bad of [
   () => new cad.Drawing().joggedRadiusDim([0, 0], [10, 0], { center_override: [5, 3], jog_angle_deg: Infinity }).save("n2.dxf"),
   () => new cad.Drawing().ordinateDim([0, 0], [0, 9], { axis: "x", datum: [NaN, 0] }).save("n3.dxf"),
   () => new cad.Drawing().centerMark([0, 0], { size: NaN, radius: -1 }).save("n4.dxf"),
+  // Two lines cannot be one snap target, and a part index is a whole number.
+  () => { const x = new cad.Drawing(); const m = x.add({ type: "center_mark", center: [0, 0], size: 1 }); x.line(m.end(), [5, 5]); x.save("n5.dxf"); },
+  () => new cad.Drawing().add({ type: "center_mark", center: [0, 0], size: 1 }).part(-1),
+  () => new cad.Drawing().add({ type: "center_mark", center: [0, 0], size: 1 }).part(1.5),
 ]) {
   let failed = false;
   try { bad(); } catch (e) { failed = true; }

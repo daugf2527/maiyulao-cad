@@ -267,6 +267,16 @@ class EntityRef {
   quadrant(index, offset) {
     return snap.quadrant(this, index, offset !== undefined ? { offset: offset } : undefined);
   }
+  // A request that makes several objects, such as a center mark, names object N `id.N`.
+  part(index) {
+    if (!Number.isInteger(index) || index < 0) {
+      throw new CoachError("COACH_INVALID_REF", "part(index) expects a non-negative integer index", {
+        actual: index,
+        expected: "integer >= 0",
+      });
+    }
+    return new EntityRef(this.id + "." + index, "entity");
+  }
 }
 
 function __checkPos(v, label) {

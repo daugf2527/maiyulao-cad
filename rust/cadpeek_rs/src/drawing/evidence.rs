@@ -111,13 +111,16 @@ impl Assertion {
         let entity = |key: &str| batch.on_layout(doc, key).map(|(e, _)| e);
         let (actual, expected, tolerance) = match self {
             Self::ChangedHandles { handles } => {
-                let expected = handles
+                // A group, such as a center mark's id, stands for each of its objects.
+                let listed = handles
                     .iter()
-                    .map(|s| batch.reference(s))
-                    .collect::<Result<BTreeSet<_>, _>>()?;
-                if expected.len() != handles.len() || &expected != changed {
+                    .map(|s| batch.references(s).map_err(|e| e.message().to_owned()))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .concat();
+                let expected: BTreeSet<_> = listed.iter().copied().collect();
+                if expected.len() != listed.len() || &expected != changed {
                     return Err(format!("changed_handles mismatch: expected {} unique handles, got {} changes; first difference {:?}",
-                        handles.len(), changed.len(), expected.symmetric_difference(changed).next().copied().map(hex)));
+                        listed.len(), changed.len(), expected.symmetric_difference(changed).next().copied().map(hex)));
                 }
                 return Ok(());
             }

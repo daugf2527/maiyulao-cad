@@ -41,13 +41,16 @@ impl ExpectedChanges {
         let set = |name: &str, keys: &[String]| -> Result<BTreeSet<Handle>, crate::CadError> {
             let mut out = BTreeSet::new();
             for key in keys {
-                let h = batch.reference(key).map_err(|e| {
-                    crate::CadError::invalid_args(format!("expected_changes.{name}: {e}"))
+                // A group, such as a center mark's id, stands for each of its objects.
+                let handles = batch.references(key).map_err(|e| {
+                    crate::CadError::invalid_args(format!("expected_changes.{name}: {}", e.message()))
                 })?;
-                if !out.insert(h) {
-                    return Err(crate::CadError::invalid_args(format!(
-                        "expected_changes.{name}: duplicate {key}"
-                    )));
+                for h in handles {
+                    if !out.insert(h) {
+                        return Err(crate::CadError::invalid_args(format!(
+                            "expected_changes.{name}: duplicate {key}"
+                        )));
+                    }
                 }
             }
             Ok(out)
