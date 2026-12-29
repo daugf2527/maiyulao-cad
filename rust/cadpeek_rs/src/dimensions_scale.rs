@@ -2029,6 +2029,41 @@ mod tests {
     }
 
     #[test]
+    fn dimension_insert_scale_respects_rotated_ordinate_axes() {
+        use acadrust::entities::DimensionOrdinate;
+        use cad_kernel::KernelMat2D;
+        use cad_scene_ir::dimension_insert_scale;
+
+        let mirrored = KernelMat2D::from_array([-2., 0., 0., 1., 800., 900.]);
+        let conformal = KernelMat2D::from_array([0., -3., -3., 0., 800., 900.]);
+        for (is_x, expected) in [(true, 80.), (false, 200.)] {
+            let mut ord = DimensionOrdinate::new(
+                Vector3::new(120., 110., 0.), Vector3::new(130., 150., 0.), is_x,
+            );
+            ord.definition_point = Vector3::new(20., 30., 0.);
+            ord.base.horizontal_direction = std::f64::consts::FRAC_PI_2;
+            ord.base.text = "2 m".into();
+            ord.refresh_measurement();
+            let dim = Dimension::Ordinate(ord);
+            assert_eq!(dimension_insert_scale(&dim, &conformal), conformal.scale_est());
+            let scale = dimension_insert_scale(&dim, &mirrored);
+            let sample = cad_scene_ir::extract_dim_scale_sample(
+                &CadDocument::new(), &dim, [0., 0., 200., 200.], scale,
+            ).unwrap();
+            let meters = sample.explicit_m_per_cad.unwrap();
+            assert!((meters - 2. / expected).abs() < 1e-12, "{is_x}: {meters}");
+        }
+
+        for dim in [
+            Dimension::Radius(Default::default()),
+            Dimension::Diameter(Default::default()),
+            Dimension::Angular3Pt(Default::default()),
+        ] {
+            assert_eq!(dimension_insert_scale(&dim, &mirrored), mirrored.scale_est());
+        }
+    }
+
+    #[test]
     fn resolve_dimension_text_handles_placeholder_dimlfac_empty_and_angular() {
         let mut doc = CadDocument::new();
         let mut ds = DimStyle::new("SCALE_2_5".to_string());

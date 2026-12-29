@@ -336,6 +336,7 @@ fn format_non_decimal_dimension_text(
 /// Stretch of the local measurement axis under the accumulated 2D INSERT.
 /// A linear dimension measures along its rotation even when the extension
 /// points are offset. An aligned dimension measures along the span itself.
+/// An ordinate measures along one local axis, independent of its leader.
 pub fn dimension_insert_scale(
     d: &acadrust::entities::Dimension,
     mat: &cad_kernel::KernelMat2D,
@@ -346,6 +347,11 @@ pub fn dimension_insert_scale(
     }
     let (ux, uy) = match d {
         Dimension::Linear(linear) => (linear.rotation.cos(), linear.rotation.sin()),
+        Dimension::Ordinate(ordinate) => {
+            let (x, y) = ordinate.local_axes();
+            let axis = if ordinate.is_ordinate_type_x { x } else { y };
+            (axis.x, axis.y)
+        }
         Dimension::Aligned(aligned) => {
             let dx = aligned.second_point.x - aligned.first_point.x;
             let dy = aligned.second_point.y - aligned.first_point.y;
