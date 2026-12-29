@@ -161,6 +161,8 @@ pub(crate) fn preflight_page_content(
 /// and a single stream that fails to decode opening the page empty. Output exceeding the remaining
 /// budget, and filter chains whose decoding cost cannot be bounded, fail before the page stream
 /// is materialized.
+/// A stream with a valid `/Predictor` is charged its codec output, the predictor step's peak
+/// buffer, which is never below the bytes the predictor leaves in the page stream.
 pub(crate) fn page_content_decoded_len(page: &Page<'_>, cap: usize) -> Result<usize, CadError> {
     let dict = page.raw();
     let total = if let Some(stream) = dict.get::<Stream<'_>>(CONTENTS_KEY) {
@@ -618,13 +620,154 @@ mod tests {
             (&b"3731>"[..], " /Filter [/ASCIIHexDecode /ASCIIHexDecode]"),
             (&b"3731>"[..], " /Filter [/ASCII85Decode /ASCIIHexDecode /FlateDecode]"),
             (&zlib[..], " /Filter [/FlateDecode /ASCIIHexDecode]"),
-            // A valid predictor rewrites the decoded rows, which is not measured here.
-            (&zlib[..], " /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 3 >>"),
         ] {
             let pdf = one_page_pdf(&[(data, Enc::Filtered(filter))], false);
             let err = preflight_page_content(&pdf.pages()[0]).unwrap_err();
             assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit, "{filter}");
             assert!(err.message().contains("cannot be measured"), "{filter}: {}", err.message());
+        }
+    }
+
+    /// Predictor rows as hayro reads them: PNG (10-15) drops one tag byte per `row_len + 1` bytes
+    /// of codec output, TIFF (2) keeps every byte.
+    fn predicted_len(codec_output: usize, png_row_len: Option<usize>) -> usize {
+        png_row_len.map_or(codec_output, |row| codec_output - codec_output.div_ceil(row + 1))
+    }
+
+    /// A valid predictor stream is admitted and charged its codec output, which is never below
+    /// what hayro's predictor leaves in the page stream, alone and inside an array.
+    fn assert_predictor_stream_is_charged_its_codec_output(
+        data: &[u8],
+        filter: &'static str,
+        codec_output: usize,
+        png_row_len: Option<usize>,
+    ) {
+        let predicted = predicted_len(codec_output, png_row_len);
+        let single = one_page_pdf(&[(data, Enc::Filtered(filter))], false);
+        let array = one_page_pdf(
+            &[(b"q", Enc::Raw), (data, Enc::Filtered(filter)), (b"Q", Enc::Raw)],
+            true,
+        );
+        // `q`, `Q` and one separator after each of the three elements.
+        for (pdf, charged, materialized) in [
+            (&single, codec_output, predicted),
+            (&array, codec_output + 5, predicted + 5),
+        ] {
+            let page = &pdf.pages()[0];
+            let counted = page_content_decoded_len(page, usize::MAX)
+                .unwrap_or_else(|e| panic!("{filter}: {}", e.message()));
+            assert_eq!(counted, charged, "{filter}");
+            assert_eq!(page_stream_len(pdf), materialized, "{filter}: hayro page stream");
+            assert!(counted >= page_stream_len(pdf), "{filter}");
+            let content_budget = preflight_page_content(page).expect(filter);
+            assert_eq!(content_budget.bytes(), charged, "{filter}");
+            let err = page_content_decoded_len(page, charged - 1).unwrap_err();
+            assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit, "{filter}");
+        }
+    }
+
+    #[test]
+    fn content_valid_predictor_streams_are_admitted_at_their_codec_output() {
+        // Three-byte PNG rows behind None, Sub, Up, Avg and Paeth tags, then a tag hayro does not
+        // know and copies unfiltered.
+        let png_rows: Vec<u8> = [
+            &[0, b'q', b' ', b'Q'][..],
+            &[1, b'q', 0xAF, 0x31],
+            &[2, 0, 0, 0],
+            &[3, 1, 2, 3],
+            &[4, 9, 9, 9],
+            &[7, b'a', b'b', b'c'],
+        ]
+        .concat();
+        let mut short_tail = png_rows.clone();
+        short_tail.extend_from_slice(&[0, b'x']);
+        let mut lone_tag = png_rows.clone();
+        lone_tag.push(0);
+        let tiff = b"q 1 0 0 1 5 5 cm Q\n".to_vec();
+        let zlib = |data: &[u8]| encode(data, &Enc::Zlib).0;
+        let hex: String = zlib(&png_rows).iter().map(|b| format!("{b:02x}")).collect();
+        let lzw = [128u8, 28, 68, 5, 24, 8]; // clear, 'q', space, 'Q', EOD
+        let cases: Vec<(Vec<u8>, &'static str, usize, Option<usize>)> = vec![
+            (zlib(&png_rows), " /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 3 >>", 24, Some(3)),
+            (zlib(&short_tail), " /Filter /FlateDecode /DecodeParms << /Predictor 10 /Columns 3 >>", 26, Some(3)),
+            (zlib(&lone_tag), " /Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns 3 >>", 25, Some(3)),
+            (zlib(&png_rows), " /Filter /FlateDecode /DecodeParms << /Predictor 11 /Colors 3 /Columns 2 >>", 24, Some(6)),
+            (zlib(&png_rows), " /Filter /FlateDecode /DecodeParms << /Predictor 14 /BitsPerComponent 16 /Columns 2 >>", 24, Some(4)),
+            (zlib(&png_rows), " /Filter /FlateDecode /DecodeParms << /Predictor 13 /BitsPerComponent 1 /Columns 9 >>", 24, Some(2)),
+            (hex.into_bytes(), " /Filter [/ASCIIHexDecode /FlateDecode] /DecodeParms [null << /Predictor 12 /Columns 3 >>]", 24, Some(3)),
+            (lzw.to_vec(), " /Filter /LZWDecode /DecodeParms << /Predictor 10 /Columns 2 >>", 3, Some(2)),
+            // TIFF rows of every bit depth, each ending in a partial row.
+            (zlib(&tiff), " /Filter /FlateDecode /DecodeParms << /Predictor 2 /Columns 4 >>", 19, None),
+            (zlib(&tiff), " /Filter /FlateDecode /DecodeParms << /Predictor 2 /Colors 2 /BitsPerComponent 16 /Columns 3 >>", 19, None),
+            (zlib(&tiff), " /Filter /FlateDecode /DecodeParms << /Predictor 2 /BitsPerComponent 4 /Columns 5 >>", 19, None),
+            (zlib(&tiff), " /Filter /FlateDecode /DecodeParms << /Predictor 2 /Colors 3 /BitsPerComponent 2 /Columns 3 >>", 19, None),
+            (zlib(&tiff), " /Filter /FlateDecode /DecodeParms << /Predictor 2 /BitsPerComponent 1 /Columns 12 >>", 19, None),
+            (lzw.to_vec(), " /Filter /LZWDecode /DecodeParms << /Predictor 2 /Columns 3 >>", 3, None),
+        ];
+        for (data, filter, codec_output, png_row_len) in &cases {
+            assert_predictor_stream_is_charged_its_codec_output(data, filter, *codec_output, *png_row_len);
+        }
+    }
+
+    #[test]
+    fn content_predictor_flate_bomb_is_rejected_by_byte_count_not_as_unmeasurable() {
+        let bomb = vec![0u8; 32 * MIB];
+        for filter in [
+            " /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1000 >>",
+            " /Filter /FlateDecode /DecodeParms << /Predictor 2 /Colors 4 /Columns 1000 >>",
+        ] {
+            let (zlib, _) = encode(&bomb, &Enc::Zlib);
+            let pdf = one_page_pdf(&[(&zlib, Enc::Filtered(filter))], false);
+            let err = crate::memory_budget::with_test_limit(MIB, || {
+                preflight_page_content(&pdf.pages()[0]).unwrap_err()
+            });
+            assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit, "{filter}");
+            let msg = err.message();
+            assert!(msg.contains("decodes to at least"), "{filter}: {msg}");
+            let counted: usize = msg
+                .split_whitespace()
+                .find_map(|w| w.parse().ok())
+                .expect("byte count in message");
+            assert!(counted > MIB && counted <= MIB + INFLATE_COUNT_WINDOW, "{filter}: {msg}");
+        }
+    }
+
+    #[test]
+    fn content_predictor_charge_bounds_page_stream_on_generated_inputs() {
+        // Valid, truncated and garbled codec payloads behind every predictor family: the charge is
+        // the codec output and hayro's page stream is exactly what the predictor keeps of it.
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let body = b"0 0 m 10 10 l S q 1 0 0 1 5 5 cm Q\n".repeat(300);
+        let (zlib, _) = encode(&body, &Enc::Zlib);
+        let filters: [(&'static str, Option<usize>); 6] = [
+            (" /Filter /FlateDecode /DecodeParms << /Predictor 2 /Columns 7 >>", None),
+            (" /Filter /FlateDecode /DecodeParms << /Predictor 2 /Colors 3 /BitsPerComponent 16 /Columns 5 >>", None),
+            (" /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >>", Some(7)),
+            (" /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 2 /BitsPerComponent 4 /Columns 9 >>", Some(9)),
+            (" /Filter /LZWDecode /DecodeParms << /Predictor 2 /BitsPerComponent 2 /Columns 11 >>", None),
+            (" /Filter /LZWDecode /DecodeParms << /Predictor 11 /Columns 5 >>", Some(5)),
+        ];
+        for i in 0..3000 {
+            let (filter, png_row_len) = filters[i % filters.len()];
+            let mut data: Vec<u8> = match i % 3 {
+                0 => zlib.clone(),
+                _ => (0..next() % 300).map(|_| next() as u8).collect(),
+            };
+            if !data.is_empty() && next() % 2 == 0 {
+                data.truncate(next() as usize % data.len());
+            }
+            let pdf = one_page_pdf(&[(&data, Enc::Filtered(filter))], false);
+            let counted = page_content_decoded_len(&pdf.pages()[0], usize::MAX)
+                .unwrap_or_else(|e| panic!("case {i} {filter}: {}", e.message()));
+            let materialized = page_stream_len(&pdf);
+            assert!(counted >= materialized, "case {i} {filter}");
+            assert_eq!(materialized, predicted_len(counted, png_row_len), "case {i} {filter} {data:?}");
         }
     }
 
@@ -681,6 +824,14 @@ mod tests {
             (&zlib, " /Filter [/Foo /FlateDecode] /DecodeParms [<< /Predictor 12 >> null]", Some(3)),
             (&zlib, " /Filter [/Foo /FlateDecode] /DecodeParms [null << /Predictor 99 >>]", None),
             (&zlib, " /Filter /FlateDecode /DecodeParms << /Predictor 2 /BitsPerComponent 3 >>", None),
+            // Predictors hayro gives up on: unknown numbers, an empty row, an overflowing row.
+            (&zlib, " /Filter /FlateDecode /DecodeParms << /Predictor 3 >>", None),
+            (&zlib, " /Filter /FlateDecode /DecodeParms << /Predictor 16 >>", None),
+            (&zlib, " /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 0 >>", None),
+            (&zlib, " /Filter /FlateDecode /DecodeParms << /Predictor 2 /Colors 0 >>", None),
+            (&zlib, " /Filter /FlateDecode /DecodeParms << /Predictor 12 /Colors 4611686018427387904 /BitsPerComponent 16 >>", None),
+            // Explicit /Predictor 1 is the identity.
+            (&zlib, " /Filter /FlateDecode /DecodeParms << /Predictor 1 /Columns 0 >>", Some(3)),
             (&[0xFF, 0xD8], " /Filter /DCTDecode", None),
             (b"q", " /F (external.bin)", None),
             (bad_hex_tail.as_bytes(), " /Filter [/ASCIIHexDecode /FlateDecode]", None),

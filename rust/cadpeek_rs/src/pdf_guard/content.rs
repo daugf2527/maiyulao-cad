@@ -154,7 +154,8 @@ fn wrapped_len(raw: &[u8], wrapper: Filter, cap: usize) -> Result<usize, Stop> {
 }
 
 /// Decoded length of a Flate or LZW stream, optionally behind one wrapper, and whether the
-/// predictor step will then reject the output.
+/// predictor step will then reject the output. With a predictor the length is the codec output,
+/// which bounds the predicted length from above and is what the page reader allocates.
 fn codec_len(
     raw: &[u8],
     wrapper: Option<Filter>,
@@ -162,12 +163,10 @@ fn codec_len(
     params: &Dict<'_>,
     cap: usize,
 ) -> Result<(usize, bool), Stop> {
-    // Predictors 2 and 10-15 rewrite the decoded rows; their output is not measured here.
-    let fails = match params.get::<u32>(b"Predictor").unwrap_or(1) {
-        1 => false,
-        predictor if predictor_rejects(predictor, params) => true,
-        _ => return Err(Stop::Unmeasurable),
-    };
+    // The predictor step runs on the codec's output buffer and never grows it: TIFF (2) rewrites
+    // each row in place and PNG (10-15) drops one tag byte per row, then truncates. The codec
+    // output is therefore the peak allocation and an upper bound on the predicted length.
+    let fails = predictor_rejects(params);
     // The page reader materializes the whole wrapper output before decoding it.
     let max_prefix = if wrapper.is_some() {
         cap.max(INFLATE_COUNT_WINDOW)
@@ -199,8 +198,13 @@ fn codec_len(
     Ok((count, fails))
 }
 
-/// Parameters the page reader's predictor step gives up on after decoding.
-fn predictor_rejects(predictor: u32, params: &Dict<'_>) -> bool {
+/// Parameters the page reader's predictor step gives up on after decoding. `/Predictor 1`, the
+/// default, leaves the output untouched.
+fn predictor_rejects(params: &Dict<'_>) -> bool {
+    let predictor = params.get::<u32>(b"Predictor").unwrap_or(1);
+    if predictor == 1 {
+        return false;
+    }
     let colors = params.get::<usize>(b"Colors").unwrap_or(1);
     let bits = params.get::<usize>(b"BitsPerComponent").unwrap_or(8);
     let columns = params.get::<usize>(b"Columns").unwrap_or(1);
