@@ -1,7 +1,0 @@
-2d6f3b4 1.40 s 0.75 user 130984 KB
-ef24474 1.27 s 0.74 user 127416 KB
-2d6f3b4 1.12 s 0.70 user 130900 KB
-ef24474 1.00 s 0.70 user 131540 KB
-2d6f3b4 1.30 s 0.74 user 127556 KB
-ef24474 1.32 s 0.81 user 129476 KB
-DONE
