@@ -2026,6 +2026,12 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
+    /// Emits one AutoCAD `IMAGE` entity: the decoded bitmap when possible, else a placeholder frame.
+    ///
+    /// DXF group code 70 bit 1 (`ImageDisplayFlags::SHOW_IMAGE`, the IMAGE "Show image" property)
+    /// is honoured first: an image the author switched off is neither displayed nor plotted by
+    /// AutoCAD, so it is skipped before any decode, quad or placeholder work. That is the drawing's
+    /// intent rather than a rendering gap, so it is not reported through `note_unsupported`.
     fn emit_raster_image_or_placeholder(
         &mut self,
         img: &acadrust::entities::RasterImage,
@@ -2035,42 +2041,11 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) {
-        if self.decode_rasters {
-            const MAX_TOTAL_RASTER_DECODED_BYTES: usize = 384 * 1024 * 1024;
-            if let Some(spec) =
-                raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
-            {
-                let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
-                    cached.clone()
-                } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
-                    self.raster_cache.insert(spec.resolved_path.clone(), None);
-                    None
-                } else {
-                    let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
-                        .ok()
-                        .map(Arc::new);
-                    if let Some(ref d) = loaded {
-                        let bytes = d
-                            .rgba_premul
-                            .len()
-                            .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
-                        self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
-                    }
-                    self.raster_cache
-                        .insert(spec.resolved_path.clone(), loaded.clone());
-                    loaded
-                };
-                if let Some(decoded) = decoded_opt {
-                    self.raster_quads += 1;
-                    self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
-                        spec,
-                        decoded,
-                        style: style_id,
-                        clip_id,
-                    })));
-                    return;
-                }
-            }
+        if !img.is_visible() {
+            return;
+        }
+        if self.decode_rasters && self.try_emit_decoded_raster(img, mat, alpha_u8, style_id, clip_id) {
+            return;
         }
 
         self.note_unsupported("IMAGE");
@@ -2173,6 +2148,54 @@ impl<'a> RichBuildCtx<'a> {
                 clip_id,
             })));
         }
+    }
+
+    /// Decodes a shown `IMAGE` into a `RasterQuad`; `false` when it cannot (missing file, budget, bad quad).
+    fn try_emit_decoded_raster(
+        &mut self,
+        img: &acadrust::entities::RasterImage,
+        mat: SceneMat2D,
+        alpha_u8: u8,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        const MAX_TOTAL_RASTER_DECODED_BYTES: usize = 384 * 1024 * 1024;
+        let Some(spec) =
+            raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
+        else {
+            return false;
+        };
+        let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
+            cached.clone()
+        } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
+            self.raster_cache.insert(spec.resolved_path.clone(), None);
+            None
+        } else {
+            let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
+                .ok()
+                .map(Arc::new);
+            if let Some(ref d) = loaded {
+                let bytes = d
+                    .rgba_premul
+                    .len()
+                    .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
+                self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
+            }
+            self.raster_cache
+                .insert(spec.resolved_path.clone(), loaded.clone());
+            loaded
+        };
+        let Some(decoded) = decoded_opt else {
+            return false;
+        };
+        self.raster_quads += 1;
+        self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
+            spec,
+            decoded,
+            style: style_id,
+            clip_id,
+        })));
+        true
     }
 
     fn emit_ole2frame_fallback(
@@ -8285,5 +8308,100 @@ mod tests {
             1,
             "20-line 2px block must collapse to 1 closed HLOD proxy quad while 60k offscreen lines are R-Tree culled"
         );
+    }
+
+    /// Visits one `IMAGE` through the real `visit_entity` walk (nested depth, affine, clip id).
+    fn visit_raster_image(ctx: &mut RichBuildCtx<'_>, img: acadrust::entities::RasterImage, mat: &Mat4) {
+        let walk = WalkCtx {
+            mat,
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: Some(5),
+            depth: 3,
+        };
+        let mut stack = Vec::new();
+        ctx.visit_entity(&EntityType::RasterImage(img), walk, &mut stack);
+    }
+
+    /// `(pixel world size, pixel count)` spanning micro (sub-nanometre) to mega (1e9 unit) images.
+    const RASTER_SCALE_CASES: [(f64, f64); 4] = [(1e-9, 4.0), (1.0, 10.0), (25.0, 64.0), (1e9, 2.0)];
+
+    fn scaled_raster_image(file_path: &str, pixel: f64, count: f64) -> acadrust::entities::RasterImage {
+        let mut img = acadrust::entities::RasterImage::new(file_path, Vector3::new(-3.0, 7.0, 0.0), count, count);
+        img.set_pixel_size(pixel);
+        img
+    }
+
+    #[test]
+    fn raster_image_show_flag_off_emits_nothing_and_is_not_degraded() {
+        let doc = CadDocument::new();
+        let nested = Mat4::translation(1e6, -2e6, 0.0).mul(&Mat4::scale(-0.5, 2.0, 1.0));
+        for decode in [false, true] {
+            for &(pixel, count) in &RASTER_SCALE_CASES {
+                for mat in [Mat4::IDENTITY, nested] {
+                    let mut ctx = test_context(&doc);
+                    ctx.decode_rasters = decode;
+                    let mut img = scaled_raster_image("hidden.png", pixel, count);
+                    // Group code 70 = 0b1110: every other display bit set, only SHOW_IMAGE cleared.
+                    img.flags = acadrust::entities::ImageDisplayFlags::SHOW_NOT_ALIGNED
+                        | acadrust::entities::ImageDisplayFlags::USE_CLIPPING_BOUNDARY
+                        | acadrust::entities::ImageDisplayFlags::TRANSPARENCY_ON;
+                    assert!(!img.is_visible());
+                    visit_raster_image(&mut ctx, img, &mat);
+                    assert!(
+                        ctx.primitives.is_empty(),
+                        "hidden IMAGE (decode={decode}, pixel={pixel}) must emit no raster or placeholder"
+                    );
+                    assert_eq!((ctx.unsupported_count, ctx.raster_quads), (0, 0));
+                    assert!(ctx.unsupported_kinds.is_empty());
+                    assert!(ctx.raster_cache.is_empty(), "hidden IMAGE must not be decoded");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raster_image_show_flag_on_keeps_placeholder_for_unresolved_file() {
+        let doc = CadDocument::new();
+        for &(pixel, count) in &RASTER_SCALE_CASES {
+            let mut ctx = test_context(&doc);
+            let img = scaled_raster_image("missing.png", pixel, count);
+            assert!(img.is_visible(), "RasterImage::new defaults to SHOW_IMAGE");
+            visit_raster_image(&mut ctx, img, &Mat4::IDENTITY);
+            assert_eq!(ctx.unsupported_kinds, ["IMAGE"], "pixel={pixel}");
+            assert!(ctx.primitives.iter().any(|p| matches!(
+                p,
+                RichPrimitive::StrokePolyline { closed: true, clip_id: Some(5), .. }
+            )));
+        }
+    }
+
+    #[test]
+    fn raster_image_show_flag_gates_decoded_raster_quad() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_show_image_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shown.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(&png).unwrap();
+        let parent = dir.join("sheet.dxf");
+        let doc = CadDocument::new();
+        let png_str = png.to_string_lossy().into_owned();
+        for show in [true, false] {
+            let mut ctx = test_context(&doc);
+            ctx.parent_path = &parent;
+            ctx.decode_rasters = true;
+            let mut img = scaled_raster_image(&png_str, 2.5, 4.0);
+            img.set_visible(show);
+            visit_raster_image(&mut ctx, img, &Mat4::IDENTITY);
+            let quads = ctx
+                .primitives
+                .iter()
+                .filter(|p| matches!(p, RichPrimitive::RasterQuad(_)))
+                .count();
+            assert_eq!((quads, ctx.raster_quads), if show { (1, 1) } else { (0, 0) }, "show={show}");
+            assert_eq!(ctx.primitives.len(), quads, "no placeholder next to a decoded or hidden IMAGE");
+            assert_eq!(ctx.unsupported_count, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
