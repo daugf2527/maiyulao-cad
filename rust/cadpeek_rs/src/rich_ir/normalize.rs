@@ -2059,6 +2059,9 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
+    /// Draws an `IMAGE` entity: its decoded pixels when they can be loaded,
+    /// otherwise a labelled placeholder frame that still marks where the
+    /// picture sits and counts the entity as unsupported.
     fn emit_raster_image_or_placeholder(
         &mut self,
         img: &acadrust::entities::RasterImage,
@@ -2068,49 +2071,79 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) {
-        if self.decode_rasters {
-            let of_page = img.file_path.starts_with(crate::pdf_images::PAGE_IMAGE)
-                && self.raster_cache.contains_key(Path::new(&img.file_path));
-            let spec = if of_page {
-                raster_vpclip::raster_quad_spec_at(self.doc, img, (&img.file_path).into(), mat, alpha_u8)
-            } else {
-                raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
-            };
-            if let Some(spec) = spec {
-                let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
-                    cached.clone()
-                } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
-                    self.raster_cache.insert(spec.resolved_path.clone(), None);
-                    None
-                } else {
-                    let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
-                        .ok()
-                        .map(Arc::new);
-                    if let Some(ref d) = loaded {
-                        let bytes = d
-                            .rgba_premul
-                            .len()
-                            .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
-                        self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
-                    }
-                    self.raster_cache
-                        .insert(spec.resolved_path.clone(), loaded.clone());
-                    loaded
-                };
-                if let Some(decoded) = decoded_opt {
-                    self.raster_quads += 1;
-                    self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
-                        spec,
-                        decoded,
-                        style: style_id,
-                        clip_id,
-                    })));
-                    return;
-                }
-            }
+        if self.decode_rasters && self.try_emit_decoded_raster(img, mat, alpha_u8, style_id, clip_id) {
+            return;
         }
-
         self.note_unsupported("IMAGE");
+        self.emit_raster_placeholder(img, mat, eff_layer, clip_id);
+    }
+
+    /// Pushes a `RasterQuad` for `img` when its quad resolves and its pixels
+    /// decode within the shared budget; returns whether one was pushed.
+    fn try_emit_decoded_raster(
+        &mut self,
+        img: &acadrust::entities::RasterImage,
+        mat: SceneMat2D,
+        alpha_u8: u8,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        // A page of an attached PDF underlay is already rendered into the
+        // cache under its own key, so it is placed at that key instead of
+        // being looked up on disk beside the drawing.
+        let of_page = img.file_path.starts_with(crate::pdf_images::PAGE_IMAGE)
+            && self.raster_cache.contains_key(Path::new(&img.file_path));
+        let spec = if of_page {
+            raster_vpclip::raster_quad_spec_at(self.doc, img, (&img.file_path).into(), mat, alpha_u8)
+        } else {
+            raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
+        };
+        let Some(spec) = spec else {
+            return false;
+        };
+        let Some(decoded) = self.decoded_raster(&spec.resolved_path) else {
+            return false;
+        };
+        self.raster_quads += 1;
+        self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
+            spec,
+            decoded,
+            style: style_id,
+            clip_id,
+        })));
+        true
+    }
+
+    /// The decoded pixels of the raster at `path`, decoded on first use while
+    /// the decoded total stays under `MAX_TOTAL_RASTER_DECODED_BYTES`. A miss
+    /// (an unreadable file or a spent budget) is remembered as `None`, so no
+    /// file is decoded twice in one build.
+    fn decoded_raster(&mut self, path: &Path) -> Option<Arc<raster_vpclip::DecodedRasterImage>> {
+        if let Some(cached) = self.raster_cache.get(path) {
+            return cached.clone();
+        }
+        let loaded = if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
+            None
+        } else {
+            raster_vpclip::decode_raster_image_safe(path).ok().map(Arc::new)
+        };
+        if let Some(d) = &loaded {
+            let bytes = d.rgba_premul.len().saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
+            self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
+        }
+        self.raster_cache.insert(path.to_path_buf(), loaded.clone());
+        loaded
+    }
+
+    /// Outlines an image that could not be drawn: a dashed frame, its two
+    /// diagonals, and its file name when the frame is large enough to read it.
+    fn emit_raster_placeholder(
+        &mut self,
+        img: &acadrust::entities::RasterImage,
+        mat: SceneMat2D,
+        eff_layer: &str,
+        clip_id: Option<u32>,
+    ) {
         let w_px = img.size.x;
         let h_px = img.size.y;
         if !(w_px.is_finite() && h_px.is_finite() && w_px > 0.0 && h_px > 0.0) {
@@ -7859,6 +7892,112 @@ mod tests {
             raster_decoded_bytes: 0,
             block_protos: Default::default(),
         }
+    }
+
+    fn placeholder_parts(ctx: &RichBuildCtx<'_>) -> (usize, Vec<String>) {
+        let frames = ctx.primitives.iter().filter(|p| matches!(p, RichPrimitive::StrokePolyline { .. })).count();
+        let labels = ctx.primitives.iter().filter_map(|p| match p {
+            RichPrimitive::PositionedText(t) => Some(t.text.clone()),
+            _ => None,
+        }).collect();
+        (frames, labels)
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_drawn_is_framed_and_named_when_large_enough() {
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        let img = acadrust::entities::RasterImage::new("C:/scans/site plan.png", Vector3::new(10.0, 20.0, 0.0), 100.0, 50.0);
+        ctx.emit_raster_image_or_placeholder(&img, SceneMat2D::identity(), 255, "0", StyleId(0), Some(4));
+        assert_eq!(placeholder_parts(&ctx), (3, vec!["[IMAGE: site plan.png]".to_string()]));
+        assert_eq!((ctx.unsupported_count, ctx.raster_quads), (1, 0));
+        let RichPrimitive::StrokePolyline { pts, closed, clip_id, .. } = &ctx.primitives[0] else {
+            panic!("the frame comes first");
+        };
+        assert!(*closed);
+        assert_eq!(*clip_id, Some(4));
+        assert_eq!(pts, &vec![[10.0, 20.0], [110.0, 20.0], [110.0, 70.0], [10.0, 70.0]]);
+
+        // Just under the readable size the frame stays but the name is dropped.
+        let mut ctx = test_context(&doc);
+        let small = acadrust::entities::RasterImage::new("a.png", Vector3::ZERO, 43.9, 50.0);
+        ctx.emit_raster_image_or_placeholder(&small, SceneMat2D::identity(), 255, "0", StyleId(0), None);
+        assert_eq!(placeholder_parts(&ctx), (3, Vec::new()));
+    }
+
+    #[test]
+    fn an_image_without_a_finite_positive_size_draws_nothing_but_is_counted() {
+        let doc = CadDocument::new();
+        for (w, h) in [(0.0, 50.0), (100.0, -1.0), (f64::NAN, 50.0), (100.0, f64::INFINITY)] {
+            let mut ctx = test_context(&doc);
+            let img = acadrust::entities::RasterImage::new("a.png", Vector3::ZERO, w, h);
+            ctx.emit_raster_image_or_placeholder(&img, SceneMat2D::identity(), 255, "0", StyleId(0), None);
+            assert!(ctx.primitives.is_empty(), "size {w}x{h}");
+            assert_eq!(ctx.unsupported_count, 1, "size {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn a_raster_is_decoded_once_and_only_within_the_budget() {
+        let dir = std::env::temp_dir().join(format!("cadpeek-decoded-raster-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("one.png");
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([10, 20, 30, 255])).save(&png).unwrap();
+        let doc = CadDocument::new();
+
+        let mut ctx = test_context(&doc);
+        let first = ctx.decoded_raster(&png).expect("decodes");
+        assert_eq!((first.width, first.height), (4, 3));
+        let spent = ctx.raster_decoded_bytes;
+        assert_eq!(spent, 4 * 3 * 4);
+        let again = ctx.decoded_raster(&png).expect("cached");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(ctx.raster_decoded_bytes, spent, "a cached raster is not charged twice");
+
+        // A file that cannot be read is remembered as missing.
+        let missing = dir.join("missing.png");
+        assert!(ctx.decoded_raster(&missing).is_none());
+        assert!(matches!(ctx.raster_cache.get(&missing), Some(None)));
+
+        // Once the budget is spent a readable file is not decoded at all.
+        let mut ctx = test_context(&doc);
+        ctx.raster_decoded_bytes = MAX_TOTAL_RASTER_DECODED_BYTES;
+        assert!(ctx.decoded_raster(&png).is_none());
+        assert!(matches!(ctx.raster_cache.get(&png), Some(None)));
+        assert_eq!(ctx.raster_decoded_bytes, MAX_TOTAL_RASTER_DECODED_BYTES);
+
+        // Just under the budget the file still decodes.
+        let mut ctx = test_context(&doc);
+        ctx.raster_decoded_bytes = MAX_TOTAL_RASTER_DECODED_BYTES - 1;
+        assert!(ctx.decoded_raster(&png).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_decoded_raster_is_drawn_as_a_quad_instead_of_a_placeholder() {
+        let dir = std::env::temp_dir().join(format!("cadpeek-raster-quad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::from_pixel(8, 6, image::Rgba([0, 0, 0, 255])).save(dir.join("plan.png")).unwrap();
+        let parent = dir.join("sheet.dwg");
+        let doc = CadDocument::new();
+        let img = acadrust::entities::RasterImage::new("plan.png", Vector3::ZERO, 8.0, 6.0);
+
+        let mut ctx = test_context(&doc);
+        ctx.parent_path = parent.as_path();
+        ctx.decode_rasters = true;
+        ctx.emit_raster_image_or_placeholder(&img, SceneMat2D::identity(), 255, "0", StyleId(0), Some(2));
+        assert_eq!((ctx.raster_quads, ctx.unsupported_count, ctx.primitives.len()), (1, 0, 1));
+        let RichPrimitive::RasterQuad(quad) = &ctx.primitives[0] else {
+            panic!("expected a raster quad");
+        };
+        assert_eq!((quad.spec.pixel_size, quad.clip_id), ([8, 6], Some(2)));
+
+        // With decoding off the same image falls back to its placeholder.
+        let mut ctx = test_context(&doc);
+        ctx.parent_path = parent.as_path();
+        ctx.emit_raster_image_or_placeholder(&img, SceneMat2D::identity(), 255, "0", StyleId(0), None);
+        assert_eq!((ctx.raster_quads, ctx.unsupported_count), (0, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
