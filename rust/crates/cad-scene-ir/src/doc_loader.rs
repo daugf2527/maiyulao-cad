@@ -2705,6 +2705,9 @@ pub fn tolerance_text_height_world(doc: &CadDocument) -> f64 {
 }
 
 #[cfg(test)]
+mod probe_layout_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::cad_trace::{enter_identity_stats, IdentityCounter, IdentityStats};
