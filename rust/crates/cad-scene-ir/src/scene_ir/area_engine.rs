@@ -1446,19 +1446,16 @@ pub(super) fn partitioned_area_with_identity(
         }
         (result, local, duplicates, #[cfg(any(test, feature = "test-probes"))] detail)
     };
-    let results: Vec<_> = if !budget.loop_work.is_active() && comps.len() >= 2 && input_count >= 128 {
-        let request = cad_kernel::request_ctx::RequestContext::capture();
-        cad_runtime::compute_pool::run_in_compute_pool(|| {
-            comps.into_par_iter().map(|comp| request.run(|| eval_comp(comp))).collect()
-        })
-    } else {
-        comps.into_iter().map(eval_comp).collect()
-    };
+    // Even the implicit work ceiling and the curve point allowance are shared.
+    // Costs depend on nesting and cannot be reserved from a bbox alone. Admit
+    // components in source order. Same-depth jobs still run in parallel once
+    // overlay_groups has reserved their cost in order.
+    let results = comps.into_iter().map(eval_comp);
     let mut total_net = 0.0_f64;
     let mut total_gross = 0.0_f64;
     let mut total_shapes = 0usize;
     let mut used_curve_discretization = false;
-    let incomplete = results.iter().any(|r| r.0.is_none());
+    let mut incomplete = false;
     #[cfg(any(test, feature = "test-probes"))]
     let mut trace = trace;
     for entry in results {
@@ -1470,7 +1467,10 @@ pub(super) fn partitioned_area_with_identity(
             map.extend(entry.2);
         }
         stats.merge(entry.1, 1.);
-        let Some((net, gross, cnt, curved_bool)) = entry.0 else { continue };
+        let Some((net, gross, cnt, curved_bool)) = entry.0 else {
+            incomplete = true;
+            continue;
+        };
         total_net += net;
         total_gross += gross;
         total_shapes += cnt;
@@ -3326,8 +3326,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         partial_reasons.push(lb_reason);
     }
     if overlay_budget.exhausted() {
-        // Which component runs first depends on Rayon scheduling. Do not
-        // expose schedule-dependent partial sums or estimated precision.
+        // A partial conic overlay cannot certify the total or its precision.
         any_area_degraded = true;
         any_incomplete = true;
         total_gross_area = 0.;
@@ -3420,14 +3419,14 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         "degraded" => degraded
     );
 
-    let work = if overlay_budget.loop_work.is_active() || overlay_budget.loop_work.is_exceeded()
-        || layer_budget.loop_work.is_exceeded()
+    let work = if !loop_budget_tripped
+        && (overlay_budget.loop_work.is_active() || layer_budget.loop_work.is_exceeded())
     {
         &layer_budget.loop_work
     } else {
         &overlay_budget.loop_work
     };
-    let loop_work_used = work.is_active().then(|| work.work_used());
+    let loop_work_used = (work.is_active() || work.is_exceeded()).then(|| work.work_used());
     let loop_work_limit = if layer_budget.loop_work.is_exceeded() {
         layer_budget.loop_work.work_limit()
     } else {
