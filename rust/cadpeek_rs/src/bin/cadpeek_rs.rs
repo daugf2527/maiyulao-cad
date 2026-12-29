@@ -564,15 +564,12 @@ struct RenderArgs {
     /// Highlight a lineage ID, instance:ID or native/viewport source_ref in an isolated PNG
     #[arg(long, conflicts_with_all = ["preview","tiles","split_frames","export_cad_dir","grid","ctb","layer","bbox","norm","labels_json"])]
     source: Option<String>,
-    /// Output path (.jpg/.png/.pdf/.svg/.glb, or directory when --split-frames or --tiles is set)
+    /// Output path (.jpg/.png/.pdf/.svg, or directory when --split-frames or --tiles is set)
     #[arg(short = 'o', long = "out")]
     out: String,
     /// Extract the embedded native DWG preview thumbnail (0ms, zero rendering) directly to --out
     #[arg(long)]
     preview: bool,
-    /// Chord tolerance in drawing units when exporting 3D .glb (default: 0.05)
-    #[arg(long)]
-    chord_tol: Option<f64>,
     /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
     #[arg(long, allow_hyphen_values = true)]
     bbox: Option<String>,
@@ -632,7 +629,7 @@ struct RenderArgs {
     /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps)
     #[arg(long, allow_hyphen_values = true)]
     gcp: Vec<String>,
-    /// Raster backend: tiny-skia (default) | vello | auto
+    /// Raster backend: tiny-skia (default) | auto ('vello' requires feature 'vello-experimental')
     #[arg(long, default_value = "tiny-skia")]
     renderer: String,
     /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
@@ -1909,7 +1906,7 @@ fn major_minor(v: &str) -> &str {
 
 fn build_doctor_json() -> Value {
     use _rust_core::engine_versions::{
-        ACADRUST, ACADRUST_GIT_REV, FONTDUE, I_OVERLAY, KRILLA, RSTAR, TINY_SKIA, TTF_PARSER,
+        ACADRUST, ACADRUST_GIT_REV, I_OVERLAY, KRILLA, RSTAR, TINY_SKIA, TTF_PARSER,
     };
     let font_ok = load_font_bytes(None).is_some();
     let allocator = if cfg!(not(any(target_os = "android", target_vendor = "win7"))) {
@@ -1940,7 +1937,7 @@ fn build_doctor_json() -> Value {
             "cad_standards": format!("{} (.dws/.dwt/.toml CHECKSTANDARDS + .dst sheet sets + .las layer states)", env!("CARGO_PKG_VERSION")),
             "cad_sidecar": format!("{} (ProjectGraph + exploded stroke-ROI detector + accoreconsole bridge + AutoLISP probe)", env!("CARGO_PKG_VERSION")),
             "parser_git_rev": (!ACADRUST_GIT_REV.is_empty()).then_some(ACADRUST_GIT_REV),
-            "font_raster": format!("fontdue {FONTDUE} (via acadrust)")
+            "font_raster": format!("ttf-parser {TTF_PARSER} + tiny-skia {} (LazyFont)", major_minor(TINY_SKIA))
         },
         "cjk_font_detected": font_ok
     });
@@ -3677,7 +3674,6 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 stb_layers: args.stb_layers.as_deref(),
                 source: args.source.as_deref(),
                 preview: args.preview,
-                chord_tol: args.chord_tol,
                 close_gaps: None,
                 split_frames: args.split_frames,
                 export_cad_dir: args.export_cad_dir.as_deref(),
@@ -3804,34 +3800,6 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         println!(
                             "SplitFrames CAD [{}]: {} frames -> {:?}",
                             res.active_layout, res.frame_count, args.export_cad_dir
-                        );
-                    }
-                }
-                RenderRoute::Glb => {
-                    let res = _rust_core::rich_ir::explode_bridge::export_document_glb_file(
-                        req.file,
-                        req.out,
-                        req.chord_tol,
-                        None,
-                    )?;
-                    if !res.ok {
-                        // Both text and --json modes must exit non-zero with a canonical
-                        // error_code rather than returning ok=false at rc=0.
-                        return Err(CadError::invalid_args(
-                            res.error
-                                .unwrap_or_else(|| "EmptyGlbExport: no 3D geometry".to_string()),
-                        ));
-                    }
-                    if args.common.json {
-                        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
-                    } else {
-                        println!(
-                            "GLB exported: {} ({:.2} KB, {} tris, {} verts, unit={})",
-                            res.out_path,
-                            res.size_kb,
-                            res.triangle_count,
-                            res.vertex_count,
-                            res.source_unit
                         );
                     }
                 }

@@ -52,6 +52,62 @@ fn edit(dir: &Path, from: &str, to: &str, operation: Value) {
 }
 
 #[test]
+fn narrow_fills_keep_their_instances_and_holes_across_pdf() {
+    use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, Hatch, PolylineEdge};
+    use acadrust::types::Vector2;
+    let temp = hermetic_tempdir();
+    let dir = temp.path();
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    doc.header.insertion_units = 4;
+    let strip = |x: f64, y: f64, w: f64, h: f64| {
+        [(x,y), (x+w,y), (x+w,y+h), (x,y+h)]
+    };
+    let width = 2f64.powi(-15);
+    for rings in [
+        vec![strip(0., 0., 1000., 1000.)],
+        vec![strip(50000., 30000., 5000., width)],
+        vec![strip(80000., 50000., width, 4000.)],
+        vec![[(20000., 20000.), (20000., 21000.), (20000. + width, 20000. + width),
+              (22000., 20000.)]],
+        vec![strip(60000., 40000., 6000., width * 4.),
+             strip(61000., 40000. + width, 4000., width)],
+    ] {
+        let mut hatch = Hatch::solid();
+        for (i, ring) in rings.iter().enumerate() {
+            let mut path = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+            path.flags.set_external(i == 0);
+            path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+                ring.iter().map(|&(x,y)| Vector2::new(x,y)).collect(), true,
+            )));
+            hatch.add_path(path);
+        }
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+    }
+    DwgWriter::write_to_file(dir.join("in.dwg"), &doc).unwrap();
+    let query = |name| call(dir, &["query", name, "--layout", "Model"], true);
+    let before = query("in.dwg");
+    let origins = call(dir, &["query", "in.dwg", "--origin-index"], true);
+    let report = call(dir, &["render", "in.dwg", "--layout", "Model", "-o", "page.pdf"], true);
+    assert_eq!(report["degraded"], false, "{report}");
+    call(dir, &["render", "page.pdf", "-o", "back.dwg"], true);
+    let after = query("back.dwg");
+    assert_eq!(before["total"], 5);
+    assert_eq!(after["total"], 5, "{after}");
+    for source in before["entities"].as_array().unwrap() {
+        let id = origins["instances"].as_array().unwrap().iter()
+            .find(|row| row["handle"] == source["handle_hex"]).unwrap()["instance"].as_str().unwrap();
+        let matched: Vec<_> = after["entities"].as_array().unwrap().iter()
+            .filter(|row| row["pdf_origin"]["instance"] == id).collect();
+        assert_eq!(matched.len(), 1, "{id}");
+        assert_eq!(matched[0]["etype"], "HATCH");
+        let expected = source["area"].as_f64().unwrap();
+        let actual = matched[0]["area"].as_f64().unwrap();
+        assert!(expected > 0. && (actual - expected).abs() <= expected * 0.001,
+                "{id} {actual} vs {expected}");
+    }
+}
+
+#[test]
 fn source_follows_move_but_rejects_a_reused_handle_after_split() {
     for version in [DxfVersion::AC1021, DxfVersion::AC1032] {
         let temp = hermetic_tempdir();

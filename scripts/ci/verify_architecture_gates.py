@@ -15,7 +15,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        inject into `cad_kernel::domain_lexicons_disabled()`; also scanned in
        `rust/crates/cad-sidecar/src`; the sidecar `project_graph.rs` holds 0 CJK
        literals and 0 `Regex::new` (lexicons injected from `domains/project_lexicon.rs`).
-    4. Release binary size cap: `<= 50.0 MiB` (`52_428_800` bytes; accounts for pure-Rust `hayro-interpret` PDF engine + `vello_cpu` + embedded `cad-vm` JS/TS compiler + `ezpz` 2D constraint solver) when `--check-binary` is passed.
+    4. Release binary size cap: `<= 50.0 MiB` (`52_428_800` bytes; accounts for pure-Rust `hayro-interpret` PDF engine + embedded `cad-vm` JS/TS compiler + `ezpz` 2D constraint solver; `vello_cpu` is opt-in via `vello-experimental`) when `--check-binary` is passed.
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
 
   --phase p1 (adds on top of p0):
@@ -1412,7 +1412,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/pyo3_bindings.rs": 4,
     "rust/cadpeek_rs/src/render.rs": 15,
     "rust/cadpeek_rs/src/render_3d_zbuf.rs": 2,
-    "rust/cadpeek_rs/src/rich_ir/explode_bridge.rs": 2,
+    "rust/cadpeek_rs/src/rich_ir/explode_bridge.rs": 1,
     "rust/cadpeek_rs/src/rich_ir/mod.rs": 1,
     "rust/cadpeek_rs/src/rich_ir/normalize.rs": 3,
     "rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs": 2,

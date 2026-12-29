@@ -778,12 +778,12 @@ fn render_attach_is_final() {
     let cli_glb = tmp.path().join("cli.glb");
     let cli = cli_json(&render_cli_args(file, path_str(&cli_glb)), false);
     assert_eq!(cli["ok"], false, "cli glb: {cli}");
-    assert_eq!(cli["error_code"], "INVALID_ARGS", "cli glb: {cli}");
+    assert_eq!(cli["error_code"], "UNSUPPORTED_FORMAT", "cli glb: {cli}");
     assert!(
-        cli["message"].as_str().is_some_and(|m| m.contains("EmptyGlbExport")),
+        cli["message"].as_str().is_some_and(|m| m.contains("glb")),
         "cli glb: {cli}"
     );
-    assert!(!cli_glb.exists(), "empty GLB must not be written");
+    assert!(!cli_glb.exists(), "unsupported GLB must not be written");
     let legacy_out = tmp.path().join("legacy.jpg");
     let legacy = cli_json(&["crop", file, "-o", path_str(&legacy_out), "--json"], true);
     assert_attach_is_final("cli legacy crop", &legacy);

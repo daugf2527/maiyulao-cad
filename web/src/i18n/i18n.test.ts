@@ -4,6 +4,9 @@ import { HATCH_PATTERNS } from '../../shared/types.ts'
 import { formatFor } from '../lib/format.ts'
 import { en } from './en.ts'
 import { LANGUAGES, pickLanguage } from './languages.ts'
+import { ja } from './ja.ts'
+import { ko } from './ko.ts'
+import { ru } from './ru.ts'
 import { zhCN } from './zh-CN.ts'
 
 /** Every message as text. Functions get sample values, so their sentences are checked too. */
@@ -28,11 +31,29 @@ test('no English was left behind in the Chinese text', () => {
   assert.deepEqual(left, [])
 })
 
+test('no English was left behind in the Japanese, Korean and Russian text', () => {
+  /** Names, sizes and AutoCAD's own ByLayer / ByBlock stay as they are. */
+  const sameInAll = new Set(['page.title', 'start.newSize.mm', 'start.newSize.in', 'selection.id', 'properties.byLayer', 'properties.byBlock', 'export.pdf', 'export.svg', 'tools.withKeys', ...HATCH_PATTERNS.filter((name) => name.startsWith('ANSI')).map((name) => `options.${name}`)])
+  const scripts = [
+    ['ja', ja, /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u],
+    ['ko', ko, /\p{Script=Hangul}/u],
+    ['ru', ru, /\p{Script=Cyrillic}/u],
+  ] as const
+  for (const [code, messages, script] of scripts) {
+    const left = texts(messages).filter(([path, text]) => !sameInAll.has(path) && !script.test(text))
+    assert.deepEqual(left, [], code)
+  }
+})
+
 test('picks the saved language, then the browser language, then English', () => {
   assert.equal(pickLanguage('en', ['zh-CN']), 'en')
   assert.equal(pickLanguage(null, ['zh-TW', 'en']), 'zh-CN')
   assert.equal(pickLanguage(null, ['ms-MY', 'en-GB', 'zh-CN']), 'en')
-  assert.equal(pickLanguage('toString', ['fr']), 'en')
+  assert.equal(pickLanguage('toString', ['de']), 'en')
+  assert.equal(pickLanguage(null, ['ja-JP']), 'ja')
+  assert.equal(pickLanguage(null, ['ko-KR']), 'ko')
+  assert.equal(pickLanguage(null, ['ru-RU', 'en']), 'ru')
+  assert.equal(pickLanguage(null, ['fr-CA']), 'fr')
 })
 
 test('reads what the CLI says about a change', () => {
