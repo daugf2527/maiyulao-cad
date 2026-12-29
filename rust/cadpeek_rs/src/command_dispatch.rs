@@ -3464,6 +3464,51 @@ mod tests {
         );
     }
 
+    /// `--format pdf|svg` is the explicit vector selector that replaces the retired `pdf`/`svg`
+    /// verbs: it may restate a matching `.pdf`/`.svg` extension or force a vector route for a
+    /// raster/extension-less `-o`, but it must never contradict a vector extension.
+    #[test]
+    fn render_explicit_vector_format_routes_and_refuses_contradictions() {
+        let routed = |out: &'static str, fmt: &'static str| {
+            let mut req = sample_render_req();
+            req.out = out;
+            req.format = Some(fmt);
+            req.validate_and_route()
+        };
+        // Accepted: format agrees with the vector extension (case/whitespace-insensitive).
+        assert_eq!(routed("sheet.svg", "svg").unwrap(), RenderRoute::Svg);
+        assert_eq!(routed("sheet.pdf", "pdf").unwrap(), RenderRoute::Pdf);
+        assert_eq!(routed("SHEET.SVG", " SVG ").unwrap(), RenderRoute::Svg);
+        assert_eq!(routed("SHEET.PDF", "Pdf").unwrap(), RenderRoute::Pdf);
+        // Accepted: explicit vector format wins over a raster or missing extension.
+        assert_eq!(routed("sheet.png", "pdf").unwrap(), RenderRoute::Pdf);
+        assert_eq!(routed("-sheet", "pdf").unwrap(), RenderRoute::Pdf);
+        assert_eq!(routed("sheet", "svg").unwrap(), RenderRoute::Svg);
+        // Control: raster formats keep the raster route.
+        assert_eq!(routed("sheet.png", "png").unwrap(), RenderRoute::Raster);
+        assert_eq!(routed("sheet.jpg", "jpeg").unwrap(), RenderRoute::Raster);
+        // Refused: the format contradicts the vector extension, or targets .glb.
+        for (out, fmt) in [
+            ("sheet.pdf", "svg"),
+            ("sheet.svg", "pdf"),
+            ("model.glb", "pdf"),
+            ("model.glb", "svg"),
+            ("sheet.svg", "png"),
+            ("sheet.pdf", "jpg"),
+        ] {
+            let err = routed(out, fmt).unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{out} --format {fmt}");
+            assert!(err.to_string().contains("InvalidFormat"), "{out} --format {fmt}: {err}");
+        }
+        // Refused: unknown formats on any extension.
+        for out in ["sheet.png", "sheet", "sheet.pdf"] {
+            let err = routed(out, "webp").unwrap_err();
+            assert!(err.to_string().contains("InvalidFormat"), "{out}: {err}");
+        }
+        let err = routed("sheet", "").unwrap_err();
+        assert!(err.to_string().contains("InvalidFormat"), "{err}");
+    }
+
     #[test]
     fn query_and_measure_flag_specs_fail_closed() {
         // Query combinations

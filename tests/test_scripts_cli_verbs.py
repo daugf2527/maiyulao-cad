@@ -115,9 +115,11 @@ def test_scripts_only_invoke_exposed_cli_commands():
     assert any(c.startswith("scripts/golden_parity_gate.py") and c.endswith(":render") for c in calls), calls
 
 # --- Flag-level contract: the verb existing is not enough, the binary must accept the argv. ---
-# The `render` primitive routes .svg/.pdf by the `-o` extension and refuses `--format svg|pdf`
-# outside `--split-frames` (INVALID_ARGS). An argv that passes the verb scan but carries such a
-# flag would again turn every gate step into ``ok=False`` and silently skip the comparison.
+# The `render` primitive routes .svg/.pdf by the `-o` extension. `--format pdf|svg` is the explicit
+# vector selector that replaced the retired `pdf`/`svg` verbs: it may restate a matching extension or
+# force a vector route for a raster/extension-less `-o`, but a format that contradicts a vector
+# extension (or targets .glb) is INVALID_ARGS. An argv that passes the verb scan but carries such a
+# contradiction would again turn every gate step into ``ok=False`` and silently skip the comparison.
 
 _FIXTURE_DXF = REPO_ROOT / "tests" / "fixtures" / "torture_master.dxf"
 _GATE_STEPS = ("inspect", "crop", "svg", "pdf", "query")
@@ -151,24 +153,59 @@ def test_golden_gate_every_render_step_is_accepted_by_binary(tmp_path):
     assert (tmp_path / "exports" / "torture.pdf").read_bytes().startswith(b"%PDF-")
 
 
+_VECTOR_MAGIC = {"svg": (b"<?xml", b"<svg"), "pdf": (b"%PDF-",)}
+
+
 @pytest.mark.skipif(not CAD_BIN.is_file(), reason="maiyulao-cad binary not present")
-@pytest.mark.parametrize("fmt", ["svg", "pdf"])
-def test_render_refuses_format_flag_for_vector_outputs(tmp_path, fmt):
+@pytest.mark.parametrize(
+    ("out_name", "fmt", "kind"),
+    [
+        ("x.svg", "svg", "svg"),
+        ("x.pdf", "pdf", "pdf"),
+        ("X.SVG", "SVG", "svg"),
+        ("sheet.png", "pdf", "pdf"),  # explicit vector format wins over a raster extension
+    ],
+)
+def test_render_accepts_explicit_vector_format(tmp_path, out_name, fmt, kind):
     gate = _gate_module()
-    out = tmp_path / f"x.{fmt}"
+    out = tmp_path / out_name
+    ok, payload, err = gate._run_json_cmd(
+        [str(CAD_BIN), "render", str(_FIXTURE_DXF), "-o", str(out), "--format", fmt, "--json"], 60
+    )
+    assert ok is True, err
+    assert payload.get("ok", True) is True, payload
+    head = out.read_bytes().lstrip()[:64]
+    assert head.startswith(_VECTOR_MAGIC[kind]), head
+
+
+@pytest.mark.skipif(not CAD_BIN.is_file(), reason="maiyulao-cad binary not present")
+@pytest.mark.parametrize(
+    ("out_name", "fmt"),
+    [
+        ("x.pdf", "svg"),
+        ("x.svg", "pdf"),
+        ("x.glb", "pdf"),
+        ("x.svg", "png"),
+        ("x.png", "webp"),
+    ],
+)
+def test_render_refuses_format_that_contradicts_output(tmp_path, out_name, fmt):
+    gate = _gate_module()
+    out = tmp_path / out_name
     ok, _payload, err = gate._run_json_cmd(
         [str(CAD_BIN), "render", str(_FIXTURE_DXF), "-o", str(out), "--format", fmt, "--json"], 60
     )
     assert ok is False
-    assert "InvalidFormat" in err, err
+    assert "rc=2" in err and "InvalidFormat" in err, err
     assert not out.exists()
-    # The same argv without --format is the gate's form and must succeed.
-    ok2, payload2, err2 = gate._run_json_cmd(
-        [str(CAD_BIN), "render", str(_FIXTURE_DXF), "-o", str(out), "--json"], 60
-    )
-    assert ok2 is True, err2
-    assert payload2.get("ok", True) is True
-    assert out.is_file() and out.stat().st_size > 0
+    # The gate's own form (extension-routed, no --format) must succeed for vector outputs.
+    if out.suffix.lower() in (".svg", ".pdf"):
+        ok2, payload2, err2 = gate._run_json_cmd(
+            [str(CAD_BIN), "render", str(_FIXTURE_DXF), "-o", str(out), "--json"], 60
+        )
+        assert ok2 is True, err2
+        assert payload2.get("ok", True) is True
+        assert out.is_file() and out.stat().st_size > 0
 
 
 def test_golden_gate_unrunnable_binary_fails_every_step_loudly(tmp_path):
