@@ -998,3 +998,7 @@ Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in
 Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Local entities may include linear dimensions, `attdef` and nested INSERTs of **earlier** definitions. Self-references and forward references fail. Use literal local coordinates, not Model aliases. Dimensions have cached display geometry and no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.
 
 The CLI accepts up to 64 MiB of JSON for `--create` or `--edit`. A creation request can contain up to 120,000 entities and operations combined, including entities in block definitions. It also has separate limits of 1,024 layers, 1,024 blocks and 1,024 operations. Repeated inserts count toward the expansion limit. Creation checks the saved file before publishing it. `readback_verified` reports that check. Inspect and render the file to verify the intended geometry and label placement.
+
+## More examples
+
+The [example gallery](gallery/README.md) has sixteen complete drawings, from a two-bedroom floor plan and a spur gear to a road cross-section and a quantity takeoff. Each script returns the facts it measured, and a test runs them all.
