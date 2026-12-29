@@ -37,19 +37,19 @@ Do not read anything else there. Remove it when `query` can answer this ([#452](
 
 ## Every word in every language
 
-**Very important. This is part of every feature, not a later step.** The page works in English and Simplified Chinese. A feature is not done until all of its text is in both.
+**Very important. This is part of every feature, not a later step.** The page works in English, Simplified Chinese, Japanese, Korean, Russian and French. A feature is not done until all of its text is in every one of them.
 
-- Never write text for people inside a component. Add it to `src/i18n/en.ts` and `src/i18n/zh-CN.ts`, then use `const { t } = useI18n()` and `t.layers.title`.
+- Never write text for people inside a component. Add it to `src/i18n/en.ts` and every other language file in `src/i18n/` (`zh-CN.ts`, `ja.ts`, `ko.ts`, `ru.ts`, `fr.ts`), then use `const { t } = useI18n()` and `t.layers.title`.
 - This covers labels, tooltips, placeholders, messages, errors, screen reader names and loading text.
 - Put values in with a function, such as `(n) => ...`. Never join pieces of a sentence, because the word order differs.
 - Get lengths, areas, units and object names from `fmt` in `useI18n()`.
 - The CLI writes English. Translate it by its code or fixed wording, as `findings`, `errors` and `changes` do. Show the CLI's own words when a code is new.
 - Never translate what comes from the drawing: layer names, block names, text and file names.
-- Use AutoCAD's own Chinese words: 图层, 图块, 布局, 对象捕捉, 多段线, 标注.
+- Use AutoCAD's own words in each language: 图层, 图块, 布局, 对象捕捉, 多段线, 标注 in Chinese; 画層, ブロック, オブジェクトスナップ in Japanese; 도면층, 블록, 객체 스냅 in Korean; слой, блок, объектная привязка in Russian; calque, bloc, accrochage aux objets in French.
 
-Three checks help. The build fails when a language misses a key. The lint fails on text written straight into a component. The tests fail when Chinese text is still English. They cannot see text inside code, such as `notify('Saved')` or `open ? 'Hide' : 'Show'`, so look for those yourself.
+Three checks help. The build fails when a language misses a key. The lint fails on text written straight into a component. The tests fail when Chinese, Japanese, Korean or Russian text is still English. They cannot see text inside code, such as `notify('Saved')` or `open ? 'Hide' : 'Show'`, so look for those yourself.
 
-To add a language, copy `en.ts`, translate it, and add it to `src/i18n/languages.ts`.
+To add a language, copy `en.ts`, translate it, add it to `src/i18n/languages.ts` and `pickLanguage`, and give it a wordmark in `src/ui/Brand.tsx`.
 
 ## Where things go
 
