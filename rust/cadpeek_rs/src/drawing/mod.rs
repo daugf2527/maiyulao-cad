@@ -48,7 +48,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io::Read, path::Path};
 pub use suggestions::suggest_links;
-pub use lineage::area::{export_net_drawing, replay_areas};
+pub use lineage::area::{export_net_drawing, replay_areas, pdf::export_evidence_pdf};
 pub use dependencies::dependencies;
 pub(crate) use curves::accepts_hatch_boundary;
 pub(crate) use properties::accepts_hatch_gradient;

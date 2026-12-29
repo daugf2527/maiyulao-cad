@@ -1,6 +1,7 @@
 //! A closed set of replayable differences. Only normalized inputs and the
 //! immutable output identities are persisted, never a second set of net rings.
 mod archive;
+pub(crate) mod pdf;
 mod projected;
 
 use super::{bad, storage, CadDocument, CadError, Index};
@@ -16,6 +17,8 @@ const KEY: &str = "MAIYULAO_NET_AREAS_V1";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pdf_history: Vec<pdf::Link>,
     source_doc_id: String,
     layout: String,
     degraded: bool,
@@ -39,6 +42,7 @@ impl Record {
             ));
         }
         let mut record = Self {
+            pdf_history: Vec::new(),
             source_doc_id: crate::request_doc_id_or_derive(file)
                 .ok_or_else(|| CadError::stale_source("missing area source snapshot"))?,
             layout: report.active_layout.clone(),
@@ -182,9 +186,19 @@ fn trace(stage: &str, record: &Record) {
 
 /// Verify the recorded components, not unrelated additions elsewhere in this DWG.
 pub fn replay_areas(file: &str) -> Result<Value, CadError> {
+    if std::path::Path::new(file)
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
+    {
+        return pdf::replay(file);
+    }
     let (cached, _, version) =
         crate::doc_loader::load_versioned_doc_for_layout(file, "Model", None)?;
     let doc = &cached.doc;
+    verify_record(doc, version.token(), false)
+}
+
+fn verify_record(doc: &CadDocument, version: String, pdf_page: bool) -> Result<Value, CadError> {
     let record = archive::read(doc)?;
     let ids = Index::persisted(doc)?.ok_or_else(|| bad("missing output lineage"))?;
     let (spec, mut rows) = record.reconstruct(None)?;
@@ -218,15 +232,41 @@ pub fn replay_areas(file: &str) -> Result<Value, CadError> {
                     item.id
                 )));
             }
-            components.push(
-                json!({"component":i, "lineage_id":id, "handle_hex":format!("{:X}",h.value())}),
-            );
+            let mut component =
+                json!({"component":i, "lineage_id":id, "handle_hex":format!("{:X}",h.value())});
+            if let Some(link) = record.pdf_history.last() {
+                let source = doc
+                    .get_entity(h)
+                    .and_then(|entity| cad_kernel::origin::saved(entity.common()))
+                    .ok_or_else(|| CadError::stale_source("missing PDF area identity"))?;
+                let instance = format!("{:032x}", source.instance);
+                if source.kind != "HATCH"
+                    || source.part != 0
+                    || link.instances.get(seen.len() - 1) != Some(&instance)
+                {
+                    return Err(CadError::stale_source("PDF area instance changed"));
+                }
+                if pdf_page {
+                    // In-memory decoding has no persistent DWG handle or drawing lineage.
+                    component = json!({"component":i, "lineage_id":instance});
+                }
+                component["pdf_instance"] = json!(instance);
+            }
+            components.push(component);
         }
         row["components"] = Value::Array(components);
     }
+    if record
+        .pdf_history
+        .iter()
+        .any(|link| link.instances.len() != seen.len())
+    {
+        return Err(CadError::stale_source("PDF instance count changed"));
+    }
     trace("measure.replay_areas", &record);
     Ok(
-        json!({"ok":true,"snapshot_version":version.token(),"source_doc_id":record.source_doc_id,
+        json!({"ok":true,"snapshot_version":version,"source_doc_id":record.source_doc_id,
+        "pdf_history":record.pdf_history,
         "source_layout":record.layout, "areas":rows, "components_verified":seen.len(),
         "degraded":record.degraded,"degraded_reasons":record.degraded_reasons}),
     )

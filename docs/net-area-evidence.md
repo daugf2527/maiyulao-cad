@@ -18,3 +18,20 @@ maiyulao-cad measure net.dwg --replay-areas --json
 - 净面图的命名对象字典使用 `MAIYULAO_NET_AREAS_V1`。第三方软件可能移除字典。请在传递或改图后再次运行复算。缺失记录、已失效的实体身份、单位变化或几何变化会报错。复算只验证已记录的填充，其他新增实体不计入合计。
 
 复算从记录的场景边界开始。原始文件未嵌入，不能只凭净面图重新执行源图识别或确认设计意图。记录含源图几何和实例信息，分享时请按源图的保密要求处理。
+
+## 携带证据的 PDF
+
+只有显式指定 `--evidence-pdf` 才会把整套净面记录嵌入单页模型空间 PDF。普通出图不附带这些记录。导出会先验证净面图，再回读临时 PDF，检查通过才发布，已有文件不会被覆盖。
+
+```sh
+maiyulao-cad measure net.dwg --replay-areas --evidence-pdf net.pdf --json
+maiyulao-cad measure net.pdf --replay-areas --json
+maiyulao-cad render net.pdf -o restored.dwg --json
+maiyulao-cad measure restored.dwg --replay-areas --json
+```
+
+默认回导使用自动比例和来源身份。程序核对页面内容与记录、测量比例、实例、每个环的顶点与面积，成功后从差集输入还原精确模型毫米坐标。回执的 `net_area_components_restored` 给出恢复的面数。手动指定比例或禁用来源身份时，按普通 PDF 路径导入，不恢复证据。输出也支持 DXF。
+
+PDF 复算使用页面里的 `pdf_instance`，回导图另有独立的 `lineage_id` 和句柄。`pdf_history` 按每次导出的先后顺序保存净面图快照、坐标偏移、每点对应的毫米数和按面积项与分量顺序排列的实例列表。每次复算仍从原始场景边界和扣减对象开始。
+
+页面记录的校验值用于检测变化，不能验证签发人。第三方工具可能移除私有记录。需要独立复算时请保留原始证据 PDF，并对收到的文件再次运行 `--replay-areas`。

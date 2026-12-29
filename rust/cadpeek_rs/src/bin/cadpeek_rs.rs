@@ -459,6 +459,9 @@ struct MeasureArgs {
         "include_occluded", "include_nonplot_layers"
     ])]
     replay_areas: bool,
+    /// Include the original boundaries, deductions and instance history in a new PDF.
+    #[arg(long, requires = "replay_areas")]
+    evidence_pdf: Option<String>,
     /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
     #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     symbols: bool,
@@ -2784,6 +2787,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 loops,
                 net_drawing,
                 replay_areas,
+                evidence_pdf,
                 rooms,
                 symbols,
                 line_faces,
@@ -2806,6 +2810,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 json,
             } = *boxed;
             if replay_areas {
+                if let Some(out) = evidence_pdf {
+                    return print_json_pretty(&_rust_core::drawing::export_evidence_pdf(&file, &out)?).map_err(CadError::from);
+                }
                 return print_json_pretty(&_rust_core::drawing::replay_areas(&file)?).map_err(CadError::from);
             }
             if net_drawing.is_some() && layout.eq_ignore_ascii_case("all") {

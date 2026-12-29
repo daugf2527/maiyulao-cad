@@ -587,6 +587,52 @@ fn area_cli(dir: &Path, args: &[&str], success: bool) -> Value {
 }
 
 #[test]
+fn pdf_net_evidence_roundtrip_and_stale_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let input = dir.join("rooms.dxf");
+    let doc = build_multi_room_doc(2, 1, 1e7, 1e7);
+    acadrust::DxfWriter::new(&doc).write_to_file(&input).unwrap();
+    area_cli(dir, &["measure", "rooms.dxf", "--rooms", "--net-drawing", "net.dwg"], true);
+    let before = area_cli(dir, &["measure", "net.dwg", "--replay-areas"], true);
+    area_cli(dir, &["measure", "net.dwg", "--replay-areas", "--evidence-pdf", "net.pdf"], true);
+    std::fs::remove_file(input).unwrap();
+    std::fs::remove_file(dir.join("net.dwg")).unwrap();
+    let imported = area_cli(dir, &["render", "net.pdf", "-o", "copy.dwg"], true);
+    assert_eq!(imported["net_area_components_restored"], 2);
+    for file in ["net.pdf", "copy.dwg"] {
+        let after = area_cli(dir, &["measure", file, "--replay-areas"], true);
+        assert_eq!(after, area_cli(dir, &["measure", file, "--replay-areas"], true));
+        assert_eq!(after["components_verified"], 2);
+        assert_eq!(after["source_doc_id"], before["source_doc_id"]);
+        for i in 0..2 {
+            let area = &after["areas"][i];
+            for key in ["net_polygons", "area_mm2", "area_evidence"] {
+                assert_eq!(area[key], before["areas"][i][key]);
+            }
+            assert_eq!(after["pdf_history"][0]["instances"][i],
+                       before["areas"][i]["components"][0]["lineage_id"]);
+            assert_eq!(area["components"][0]["pdf_instance"],
+                       before["areas"][i]["components"][0]["lineage_id"]);
+        }
+    }
+    let mut pdf = lopdf::Document::load(dir.join("net.pdf")).unwrap();
+    let page = pdf.get_pages()[&1];
+    pdf.get_dictionary_mut(page).unwrap().set("UserUnit", 2);
+    pdf.save(dir.join("scaled.pdf")).unwrap();
+    let scaled = area_cli(dir, &["measure", "scaled.pdf", "--replay-areas"], false);
+    assert_eq!(scaled["error_code"], "STALE_SOURCE");
+    pdf.get_dictionary_mut(page).unwrap().remove(b"UserUnit");
+    let mut altered = b"1 0 0 1 10 10 cm\n".to_vec();
+    altered.extend(pdf.get_page_content(page));
+    pdf.change_page_content(page, altered).unwrap();
+    pdf.save(dir.join("changed.pdf")).unwrap();
+    area_cli(dir, &["measure", "changed.pdf", "--replay-areas"], false);
+    area_cli(dir, &["render", "changed.pdf", "-o", "bad.dwg"], false);
+    assert!(!dir.join("bad.dwg").exists());
+}
+
+#[test]
 fn replay_area_after_removing_inputs_and_reject_changed_output() {
     for output in ["net.dwg", "net.dxf"] {
         let tmp = tempfile::tempdir().unwrap();
