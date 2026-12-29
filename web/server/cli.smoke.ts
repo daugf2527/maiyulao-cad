@@ -7,6 +7,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { EXAMPLE } from './assistant/draw/words.ts'
+import { runCli } from './cli/run.ts'
+import type { ChatEvent, DraftResult } from '../shared/chat.ts'
 import type { Doc, Drawing, EditResult, Entity, LayerInfo, Properties, SnapGeometry } from '../shared/types.ts'
 
 /**
@@ -27,7 +30,8 @@ let address = ''
 
 before(async () => {
   let seen = ''
-  for await (const piece of vite.stdout) {
+  // Leaving the loop must not close the pipe: Vite may still print, and it stops when it cannot.
+  for await (const piece of vite.stdout.iterator({ destroyOnReturn: false })) {
     seen += String(piece)
     const found = /http:\/\/[\d.]+:\d+/.exec(seen)?.[0]
     if (found) {
@@ -35,6 +39,7 @@ before(async () => {
       break
     }
   }
+  vite.stdout.resume()
   assert.ok(address, `The page did not start: ${seen}`)
 }, { timeout: 30_000 })
 
@@ -204,6 +209,146 @@ test('the AI gets real numbers, also after a change, and cannot leave its folder
   assert.equal(Number(after!.text), Number(before!.text) + 1)
 })
 
+/** The stand-in runs one `draw` with this script. */
+const scriptQuestion = (title: string, code: string) => `USE draw \`${JSON.stringify({ title, code })}\``
+
+/** A chat on a new drawing in mm. Gives what `draw` told the AI, and the events of the page. */
+async function drawer() {
+  const doc = (await (await post('/docs/new?units=mm')).json()) as Doc
+  const chat = randomUUID()
+  const turns: string[] = []
+  const draw = async (code: string) => {
+    const turn = randomUUID()
+    const text = await (await post(`/docs/${doc.id}/ask`, { chat, turn, after: [...turns], layout: 'Model', selected: [], service: 'Anthropic', question: scriptQuestion('Room', code) })).text()
+    turns.push(turn)
+    const log = readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { tool?: string; result: { content: { text: string }[]; isError?: boolean } })
+    const { result } = log.findLast(({ tool }) => tool === 'draw')!
+    const events = text.trim().split('\n').map((one) => JSON.parse(one) as ChatEvent)
+    return { said: result.content[0]!.text, isError: result.isError === true, events, draft: events.find((event) => event.type === 'draft') }
+  }
+  const keep = async (draft: ChatEvent | undefined) => {
+    assert.ok(draft?.type === 'draft')
+    return ((await (await post(`/chats/${chat}/drafts/${draft.draft}`, { doc: doc.id, last: draft.steps })).json()) as DraftResult).doc!
+  }
+  return { doc, draw, keep }
+}
+const dxfOf = async (id: string) => (await post(`/docs/${id}/export`, { kind: 'dxf', layout: 'Model', notes: [], includeAudit: false })).text()
+/** What a DXF says about each dimension: how far to which side its line is, its two witness points and its size. */
+function dimensionsIn(dxf: string) {
+  const pairs = dxf.split(/\r?\n/)
+  const found: Map<string, number>[] = []
+  let current: Map<string, number> | undefined
+  for (let i = 0; i + 1 < pairs.length; i += 2) {
+    const [code, value] = [pairs[i]!.trim(), pairs[i + 1]!.trim()]
+    if (code === '0') {
+      current = value === 'DIMENSION' ? new Map() : undefined
+      if (current) found.push(current)
+    } else if (['10', '20', '13', '23', '14', '24', '42', '50'].includes(code)) current?.set(code, Number(value))
+  }
+  const round = (value: number) => Number(value.toFixed(6))
+  return found.map((codes) => {
+    const at = (code: string) => codes.get(code) ?? 0
+    // A linear dimension has its own direction, and an aligned one goes along its two points.
+    const angle = codes.has('50') ? (at('50') * Math.PI) / 180 : Math.atan2(at('24') - at('23'), at('14') - at('13'))
+    const offset = Math.cos(angle) * (at('20') - at('23')) - Math.sin(angle) * (at('10') - at('13'))
+    return { offset: round(offset), size: round(at('42')), from: [round(at('13')), round(at('23'))], to: [round(at('14')), round(at('24'))] }
+  })
+}
+
+test('the example in the tool text draws a room with the real CLI', { timeout: 60_000 }, async () => {
+  const { draw, keep } = await drawer()
+  const { said, draft } = await draw(EXAMPLE)
+  assert.ok(draft?.type === 'draft', said)
+  assert.equal((JSON.parse(said) as { notDrawn?: number }).notDrawn, undefined, said)
+  const kept = await keep(draft)
+  const { entities } = await get<{ entities: Entity[] }>(`/docs/${kept.id}/at?layout=Model&bbox=-2000,-2000,6000,5000&many=1`)
+  assert.deepEqual([...new Set(entities.map(({ etype }) => etype))].sort(), ['ARC', 'DIMENSION', 'HATCH', 'LWPOLYLINE', 'TEXT'])
+  assert.equal(entities.find(({ etype }) => etype === 'DIMENSION')!.text, '4000')
+})
+
+test('a dimension of the AI is as big and on the same side as the CLI draws it', { timeout: 60_000 }, async () => {
+  const code = `for (const offset of [600, -600]) {
+  d.linearDim([0, 0], [4000, 1000], { axis: 'x', offset })
+  d.linearDim([0, 0], [4000, 1000], { axis: 'y', offset })
+  d.alignedDim([0, 0], [4000, 3000], { offset })
+  d.alignedDim([4000, 3000], [0, 0], { offset })
+  d.linearDim([0, 0], [4000, 0], { offset })
+}
+d.linearDim([0, 0], [4000, 1000], { axis: 'x', dim_line_point: [700, 2500] })
+d.alignedDim([0, 0], [4000, 3000], { dim_line_point: [-900, 1200] })
+d.linearDim([0, 0], [4000, 1000], { axis: 'y' })`
+  const { draw, keep } = await drawer()
+  const { said, draft } = await draw(code)
+  assert.ok(draft?.type === 'draft' && draft.steps === 13, said)
+  const ours = dimensionsIn(await dxfOf((await keep(draft)).id))
+  // The same script, saved by the CLI itself.
+  const file = path.join(temp, 'own.dxf')
+  await runCli(['eval', `--workspace=${temp}`, '--code', `const d = new cad.Drawing({ units: 'mm' }); ${code}\nreturn d.save(${JSON.stringify(path.basename(file))}).ok`])
+  assert.deepEqual(ours, dimensionsIn(readFileSync(file, 'utf8')))
+})
+
+test('a script that does not end, makes too much or fails draws nothing, and the AI hears why', { timeout: 90_000 }, async () => {
+  const { doc, draw } = await drawer()
+  const original = await dxfOf(doc.id)
+  const why = async (code: string) => {
+    const { said, isError, draft } = await draw(code)
+    assert.ok(isError && !draft, said)
+    return said
+  }
+  assert.match(await why('while (true) {}'), /Instruction budget exceeded[^]*Nothing of this script was drawn/)
+  assert.match(await why('for (let i = 0; i < 2100; i++) d.line(0, i, 1, i)'), /more than 2048 objects/)
+  assert.match(await why('d.line(0, 0, 100, 0)\nd.line(0, 0, nope, 0)'), /unknown variable nope[^]*Line 2:/)
+  assert.match((await draw("d.line(0, 0, 100, 0, { layer: 'No such layer' })")).said, /There is no layer/)
+  assert.equal(await dxfOf(doc.id), original)
+})
+
+test('a script that writes over the drawing changes nothing, and loops draw what they should', { timeout: 60_000 }, async () => {
+  const { doc, draw, keep } = await drawer()
+  const original = await dxfOf(doc.id)
+  const harm = `cad.create(${JSON.stringify({ units: 'mm', entities: [{ type: 'line', start: [0, 0], end: [1, 1], layer: '0' }] })}, "extra.dxf"); cad.annotate("extra.dxf", doc.path, [{ x: 1, y: 1, message: "x" }]); for (let i = 0; i < 100; i++) d.rect(i * 500, 0, 400, 400); return d.save(doc.path)`
+  const { draft, said } = await draw(harm)
+  assert.ok(draft?.type === 'draft' && draft.steps === 100, said)
+  assert.equal(await dxfOf(doc.id), original)
+  const started = Date.now()
+  const kept = await keep(draft)
+  console.log(`Keep of 100 objects: ${Date.now() - started} ms`)
+  assert.equal((await get<Drawing>(`/docs/${kept.id}/drawing?layout=Model`)).elements, 100)
+})
+
+test('what the AI draws is only in the drawing after Keep, and the CLI draws all of it', { timeout: 60_000 }, async () => {
+  const doc = await open('architectural_example-imperial.dwg')
+  const chat = randomUUID()
+  const code = `const wall = { layer: 'Wall' }
+d.line(1008, 212, 1140, 212, wall)
+d.polyline([[1008, 212], [1008, 320], [1140, 320]], wall)
+d.arc(1056, 212, 36, 0, 90, { layer: 'Doors' })
+d.circle(1100, 260, 6)
+d.text(1074, 280, 'BATH', { height: 6, justify: 'MC' })
+d.linearDim([1008, 320], [1140, 320], { axis: 'x', offset: 30 })
+d.hatch([[1010, 214], [1020, 214], [1020, 224]], { pattern: 'SOLID' })
+d.line(0, 0, 1, 1, { layer: 'No such layer' })`
+  const text = await (await post(`/docs/${doc.id}/ask`, {
+    chat, turn: randomUUID(), after: [], layout: 'Model', selected: [], service: 'Anthropic', question: scriptQuestion('Room', code),
+  })).text()
+  const events = text.trim().split('\n').map((one) => JSON.parse(one) as ChatEvent)
+  const draft = events.find((event) => event.type === 'draft')
+  assert.ok(draft?.type === 'draft' && draft.steps === 7, text)
+  const bytes = async (id: string) => Buffer.from(await (await post(`/docs/${id}/export`, { kind: 'drawing', layout: 'Model', notes: [], includeAudit: false })).arrayBuffer())
+  const original = readFileSync(path.join(root, '../tests/fixtures/public_dwgs/architectural_example-imperial.dwg'))
+  assert.ok((await bytes(doc.id)).equals(original), 'the drawing is the same, byte for byte, before Keep')
+  const { doc: kept, steps: numbers } = (await (await post(`/chats/${chat}/drafts/${draft.draft}`, { doc: doc.id, last: 7 })).json()) as DraftResult
+  assert.deepEqual(numbers, [1, 2, 3, 4, 5, 6, 7])
+  assert.ok((await bytes(doc.id)).equals(original), 'the version before it is still the original')
+  const { entities } = await get<{ entities: Entity[] }>(`/docs/${kept!.id}/at?layout=Model&bbox=1000,200,1200,400&many=1`)
+  // The text of the style in use is an eighth of an inch high, so the dimension brings one of its own.
+  const stylesOf = async (id: string) => (await get<Properties>(`/docs/${id}/properties`)).dimStyles
+  const styles = await stylesOf(doc.id)
+  assert.deepEqual((await stylesOf(kept!.id)).toSorted((a, b) => a.name.localeCompare(b.name)), [...styles, { name: 'DIM_10', height: 10, decimals: 0, comma: false, isLevel: true }].toSorted((a, b) => a.name.localeCompare(b.name)))
+  assert.equal(entities.find(({ etype }) => etype === 'DIMENSION')?.text, '132')
+  assert.deepEqual(entities.map(({ etype }) => etype).sort(), ['ARC', 'CIRCLE', 'DIMENSION', 'HATCH', 'LINE', 'LWPOLYLINE', 'TEXT'])
+  assert.deepEqual(entities.filter(({ layer }) => layer === 'Wall').map(({ etype }) => etype).sort(), ['LINE', 'LWPOLYLINE'])
+})
+
 test('a text with several lines is still there after saving and opening again', { timeout: 60_000 }, async () => {
   const doc = await open('title_block-iso.dwg')
   const value = 'First {line}\n第二行 \\P\n\n2^16 50%'
@@ -217,6 +362,56 @@ test('a text with several lines is still there after saving and opening again', 
   assert.equal(entities[0]!.text, value.replace('\n\n', '\n'))
   const { own } = await get<Properties>(`/docs/${again.id}/properties`)
   assert.equal(own[entities[0]!.handle_hex]?.text, value)
+})
+
+test('the AI can draw on a new drawing, with sizes that can be read, and Keep and saving work', { timeout: 60_000 }, async () => {
+  const doc = (await (await post('/docs/new?units=mm')).json()) as Doc
+  const chat = randomUUID()
+  const say = async (question: string, after: string[] = []) => {
+    const turn = randomUUID()
+    const text = await (await post(`/docs/${doc.id}/ask`, { chat, turn, after, layout: 'Model', selected: [], service: 'Anthropic', question })).text()
+    return { turn, text, events: text.trim().split('\n').map((one) => JSON.parse(one) as ChatEvent) }
+  }
+  const seen = await say('USE look `{}`')
+  const told = readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { tool?: string; result: { content: { text: string }[] } })
+  const look = JSON.parse(told.findLast(({ tool }) => tool)!.result.content[0]!.text) as { blankSheet: object; textHeight: number; emptyLayers: string[] }
+  assert.deepEqual([look.blankSheet, look.textHeight], [{ area: [0, 0, 20_000, 12_000] }, 250], seen.text)
+  assert.ok(look.emptyLayers.includes('Furniture'))
+  const code = `d.line(5000, 3000, 9000, 3000, { layer: 'Wall' })
+d.hatch([[5000, 3000], [9000, 3000], [9000, 5000], [5000, 5000]], { layer: 'Door', pattern: 'SOLID' })
+d.linearDim([5000, 3000], [9000, 3000], { layer: 'Dimension', axis: 'x', offset: -1000 })`
+  const { events, text } = await say(scriptQuestion('Wall', code), [seen.turn])
+  const draft = events.find((event) => event.type === 'draft')
+  assert.ok(draft?.type === 'draft' && draft.steps === 3, text)
+  const { doc: kept } = (await (await post(`/chats/${chat}/drafts/${draft.draft}`, { doc: doc.id, last: 3 })).json()) as DraftResult
+  const { dimStyles } = await get<Properties>(`/docs/${kept!.id}/properties`)
+  assert.deepEqual(dimStyles.map(({ name, height }) => [name, height]), [['Standard', 250]], 'the style of the new drawing is good enough')
+  const { entities } = await get<{ entities: Entity[] }>(`/docs/${kept!.id}/at?layout=Model&bbox=0,0,20000,12000&many=1`)
+  assert.deepEqual(entities.map(({ etype }) => etype).sort(), ['DIMENSION', 'HATCH', 'LINE'])
+  assert.equal(entities.find(({ etype }) => etype === 'DIMENSION')!.text, '4000')
+  const rendered = await get<Drawing>(`/docs/${kept!.id}/drawing?layout=Model&theme=light`)
+  if (rendered.canOrder !== false) {
+    // Draft hatches are ordered behind lines, so the hatch layer group appears before Wall in the SVG.
+    assert.ok(rendered.svg.indexOf('data-layer="Door"') < rendered.svg.indexOf('data-layer="Wall"'), 'draft hatch rendered behind line')
+  }
+  const dxf = await (await post(`/docs/${kept!.id}/export`, { kind: 'dxf', layout: 'Model', notes: [], includeAudit: false })).text()
+  assert.ok(dxf.includes('AcDbLine'))
+})
+
+test('the AI can draw on canteen.dwg and Keep produces a new version with the drawn object', { timeout: 90_000 }, async () => {
+  const doc = await open('canteen.dwg')
+  const chat = randomUUID()
+  const text = await (await post(`/docs/${doc.id}/ask`, {
+    chat, turn: randomUUID(), after: [], layout: 'Model', selected: [], service: 'Anthropic', question: scriptQuestion('Reference line', 'd.line(0, 0, 1000, 0)'),
+  })).text()
+  const events = text.trim().split('\n').map((one) => JSON.parse(one) as ChatEvent)
+  const draft = events.find((event) => event.type === 'draft')
+  assert.ok(draft?.type === 'draft' && draft.steps === 1, text)
+  const { doc: kept, steps: numbers } = (await (await post(`/chats/${chat}/drafts/${draft.draft}`, { doc: doc.id, last: 1 })).json()) as DraftResult
+  assert.deepEqual(numbers, [1])
+  assert.notEqual(kept!.id, doc.id)
+  const { entities } = await get<{ entities: Entity[] }>(`/docs/${kept!.id}/at?layout=Model&bbox=-10,-10,1010,10&many=1`)
+  assert.ok(entities.some(({ etype, length }) => etype === 'LINE' && Math.abs(length - 1000) < 1e-3))
 })
 
 test('a new drawing is an empty sheet that can be drawn on, emptied again and saved', { timeout: 90_000 }, async () => {
@@ -265,6 +460,12 @@ test('a Model with objects that nobody can see is not taken for an empty one', {
     const doc = (await (await ask('/docs?name=plan.dxf', { method: 'POST', body: dxf(off) })).json()) as Doc
     const { inchPatterns } = await get<Properties>(`/docs/${doc.id}/properties?layout=Model`)
     assert.equal(inchPatterns, true)
+    if (off) {
+      await (await post(`/docs/${doc.id}/ask`, { chat: randomUUID(), turn: randomUUID(), after: [], layout: 'Model', selected: [], service: 'Anthropic', question: 'USE look `{}`' })).text()
+      const told = readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { tool?: string; result: { content: { text: string }[] } })
+      const look = JSON.parse(told.findLast(({ tool }) => tool)!.result.content[0]!.text) as object
+      assert.ok('unseen' in look && !('blankSheet' in look), JSON.stringify(look))
+    }
     return get<Drawing>(`/docs/${doc.id}/drawing?layout=Model`)
   }))
   assert.deepEqual([hidden!.elements, hidden!.unseen, shown!.unseen], [0, true, undefined])

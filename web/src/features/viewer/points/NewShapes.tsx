@@ -20,21 +20,24 @@ const ANCHORS = { 0: 'start', 0.5: 'middle', 1: 'end' } as const
 /** Shapes that the picture does not have yet, in their own colour. The CLI's own picture replaces them. */
 export const NewShapes = ({ shapes, color, place, dimStyles }: Props) => (
   <g stroke={color} strokeWidth={1.5} fill="none" strokeLinecap="round" data-new-shapes={shapes.length}>
-    {shapes.map((shape, i) => {
-      if (shape.type === 'text') return <NewText key={i} text={shape} color={color} place={place} />
-      if (shape.type === 'mtext') return linesOf(shape).map((line, n) => <NewText key={`${i}-${n}`} text={line} color={color} place={place} />)
-      if (shape.type === 'hatch') return <Fill key={i} fill={shape} color={color} place={place} />
-      const style = shape.type === 'dimension' ? dimStyles.find(({ name }) => name === shape.style) : undefined
-      return (
-        <g key={i}>
-          <path d={edgePath(edgesOf(shape), place)} />
-          {shape.type === 'dimension' && style && <NewText text={sizeText(shape, style)} color={color} place={place} />}
-          {shape.type === 'leader' && <circle cx={place(pointOf(shape.points[0]!)).x} cy={place(pointOf(shape.points[0]!)).y} r={3} fill={color} stroke="none" />}
-        </g>
-      )
-    })}
+    {shapes.map((shape, i) => <NewShape key={i} shape={shape} color={color} place={place} dimStyles={dimStyles} />)}
   </g>
 )
+
+/** One of them. Its lines get their look from the group around it, and are as wide on a screen that is zoomed in. */
+export function NewShape({ shape, color, place, dimStyles }: Omit<Props, 'shapes'> & { shape: Shape }) {
+  if (shape.type === 'text') return <NewText text={shape} color={color} place={place} />
+  if (shape.type === 'mtext') return linesOf(shape).map((line, i) => <NewText key={i} text={line} color={color} place={place} />)
+  if (shape.type === 'hatch') return <Fill fill={shape} color={color} place={place} />
+  const style = shape.type === 'dimension' ? dimStyles.find(({ name }) => name === shape.style) : undefined
+  return (
+    <g>
+      <path d={edgePath(edgesOf(shape), place)} vectorEffect="non-scaling-stroke" />
+      {shape.type === 'dimension' && style && <NewText text={sizeText(shape, style)} color={color} place={place} />}
+      {shape.type === 'leader' && <circle cx={place(pointOf(shape.points[0]!)).x} cy={place(pointOf(shape.points[0]!)).y} r={3} fill={color} stroke="none" />}
+    </g>
+  )
+}
 
 const pointOf = ([x, y]: Vec): Point => ({ x, y })
 type TextShape = Extract<Shape, { type: 'text' }>
@@ -75,5 +78,5 @@ function NewText({ text, color, place }: { text: TextShape; color: string; place
 /** The area of a fill. Its pattern comes with the CLI's picture. */
 function Fill({ fill, color, place }: { fill: Extract<Shape, { type: 'hatch' }>; color: string; place: Place }) {
   const rings = [ringOf(fill.points, fill.bulges, true), ...fill.holes.map((points, i) => ringOf(points, fill.hole_bulges[i]!, true))]
-  return <path d={rings.map((ring) => `${edgePath(ring, place)}Z`).join('')} fill={color} fillOpacity={fill.pattern === 'SOLID' ? 0.6 : 0.2} fillRule="evenodd" />
+  return <path d={rings.map((ring) => `${edgePath(ring, place)}Z`).join('')} fill={color} fillOpacity={fill.pattern === 'SOLID' ? 0.6 : 0.2} fillRule="evenodd" vectorEffect="non-scaling-stroke" />
 }

@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { apply, flip } from '../../shared/matrix.ts'
 import { MAX_POINTS, MAX_TARGETS, type EachAction, type EditTarget, type Vec } from '../../shared/types.ts'
 import { CliError } from '../cli/run.ts'
-import { additions, curveOperation, eachOperation, needsMoreThan } from './operations.ts'
+import { additions, curveOperation, eachOperation, needsMoreThan, withHatchOrder } from './operations.ts'
 import { blamed, explain } from './refusal.ts'
 import { parseEdit } from './request.ts'
 
@@ -163,6 +163,7 @@ test('every kind of new object gets through with only its own fields', () => {
     { ...fill, pattern: 'SOLID', hole_bulges: [] },
     { type: 'leader', points: [[0, 0]], style: 'Standard' },
     { type: 'mtext', at: [0, 0], value: ' \n', height: 1, width: 5 },
+    { type: 'mtext', at: [0, 0], value: 'half \ud83d', height: 1, width: 5 },
     { type: 'mtext', at: [0, 0], value: 'a\tb', height: 1, width: 5 },
     { type: 'mtext', at: [0, 0], value: 'x', height: 1, width: -1 },
     { type: 'mtext', at: [0, 0], value: 'x'.repeat(16_385), height: 1, width: 5 },
@@ -279,4 +280,8 @@ test('new hatches go to the back together in the edit that adds them', () => {
   assert.ok(refs.every((id) => typeof id === 'string'))
   assert.equal(new Set(refs).size, 2)
   assert.deepEqual(ops[2], { op: 'draw_order', refs, to: 'back' })
+  const mixed = withHatchOrder([{ op: 'add', layer: 'Wall', type: 'line', from: [0, 0], to: [1, 0] }, { op: 'add', layer: 'Wall', ...fill }], true)
+  assert.deepEqual(mixed.map(({ op, id }) => [op, id]), [['add', undefined], ['add', 'fill1'], ['draw_order', undefined]])
+  assert.deepEqual(mixed[2], { op: 'draw_order', refs: ['fill1'], to: 'back' })
+  assert.equal(withHatchOrder([{ op: 'add', layer: 'Wall', ...fill }], false).length, 1)
 })

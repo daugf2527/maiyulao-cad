@@ -18,7 +18,7 @@ const text = (value: unknown) => (typeof value === 'string' ? value : '')
 const TOO_OLD = /requires? (?:a )?newer|or newer is required|unknown option/i
 
 /** Words of the answer, or a search that starts or ends. */
-type Said = string | { search: string; words: string } | { search: string; failed: boolean }
+type Said = string | { search: string; words: string } | { search: string; failed: boolean } | { tool: AiTool; use: string; piece: string }
 
 /** Turns what Claude Code prints, one message on each line, into the words of the answer. */
 export class Reader {
@@ -31,6 +31,8 @@ export class Reader {
   /** The pieces of the message that is being written. The whole message comes after its pieces, and must not be shown twice. */
   private message = { id: '', pieces: '', whole: '' }
   private wroteText = false
+  /** The tool that the AI writes the input of now. */
+  private using?: { tool: AiTool; use: string }
   private newBlock = false
   private limit?: { resetsAt?: number }
   private problem?: string
@@ -79,9 +81,15 @@ export class Reader {
 
   private piece(event: Json): Said[] {
     if (event.type === 'message_start') this.message = { id: text(object(event.message).id), pieces: '', whole: '' }
-    if (event.type === 'content_block_start') this.newBlock = true
+    if (event.type === 'content_block_start') {
+      this.newBlock = true
+      const { type, name, id } = object(event.content_block)
+      const tool = type === 'tool_use' ? this.tools.find((one) => toolName(one) === name) : undefined
+      this.using = tool && { tool, use: text(id) }
+    }
     if (event.type !== 'content_block_delta') return []
     const delta = object(event.delta)
+    if (delta.type === 'input_json_delta') return this.using && delta.partial_json ? [{ ...this.using, piece: text(delta.partial_json) }] : []
     if (delta.type !== 'text_delta') return []
     this.message.pieces += text(delta.text)
     return this.show(text(delta.text))

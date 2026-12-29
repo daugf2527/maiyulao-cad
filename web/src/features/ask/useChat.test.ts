@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 import { JSDOM } from 'jsdom'
 import type { ChatEvent, Shown } from '../../../shared/chat.ts'
+import type { DraftNews } from '../../lib/types.ts'
 
 // React looks for these when it loads, so everything with React in it is loaded after them.
 const { window } = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' })
@@ -53,6 +54,7 @@ const written = (text: string, files: Message['files'] = []) => ({ question: tex
 const undone: Message[] = []
 const followed: { place: Shown; turn: string }[] = []
 const started: string[] = []
+const drafted: DraftNews[] = []
 
 let leave = () => {}
 afterEach(() => {
@@ -62,10 +64,11 @@ afterEach(() => {
   undone.length = 0
   followed.length = 0
   started.length = 0
+  drafted.length = 0
 })
 function open(first: Partial<Options> = {}) {
   const now: { chat: ReturnType<typeof useChat> } = { chat: undefined! }
-  let options: Options = { about: { docId: 'one', layout: 'Model', selected: [] }, service: 'Anthropic', changing: false, shown: true, onUndone: (message) => undone.push(message), onFollow: (place, turn) => followed.push({ place, turn }), onStart: (turn) => started.push(turn), ...first }
+  let options: Options = { about: { docId: 'one', layout: 'Model', selected: [] }, service: 'Anthropic', changing: false, shown: true, onUndone: (message) => undone.push(message), onFollow: (place, turn) => followed.push({ place, turn }), onStart: (turn) => started.push(turn), onDraft: (news) => drafted.push(news), ...first }
   const root = createRoot(window.document.getElementById('root')!)
   /** Runs once, between a new picture of the page and the effects of it. */
   const next: { gap?: () => void } = {}
@@ -508,6 +511,22 @@ test('an answer that ends just after its last news is not asked for again', asyn
   await draw()
   assert.equal(now.chat.messages[0]?.state, 'done')
   assert.equal(asks().length, 1)
+})
+
+test('what the AI draws goes to the drawing, and the end of the answer and of the chat too', async () => {
+  const { now, ready } = open()
+  await ready
+  await act(async () => now.chat.send(written('Draw a room')))
+  const { chat } = asks()[0]!.body as { chat: string }
+  const from = { chat, docId: 'one' }
+  const event: ChatEvent = { type: 'draw', draft: 'd', steps: [{ n: 1, layer: '0', shape: { type: 'line', from: [0, 0], to: [1, 0] } }] }
+  await asks()[0]!.send({ type: 'step', step: { id: 1, tool: 'draw', title: 'Room' } }, event, { type: 'step-end', id: 1, failed: false, drawn: { steps: 1, refused: 0 } }, { type: 'draft', draft: 'd', steps: 1 })
+  assert.deepEqual(drafted, [{ type: 'gone' }, { type: 'begin', ...from, title: 'Room' }, { type: 'steps', ...from, event }])
+  assert.deepEqual(now.chat.messages[0]!.parts, [{ type: 'step', step: { id: 1, tool: 'draw', title: 'Room' }, state: 'done', drawn: { steps: 1, refused: 0 } }])
+  await act(async () => now.chat.stop())
+  assert.deepEqual(drafted.slice(3), [{ type: 'over', isStopped: true }])
+  await act(async () => now.chat.startNew())
+  assert.deepEqual(drafted.slice(4), [{ type: 'gone' }])
 })
 
 test('a stop or a new chat that comes just before the question goes out counts', async () => {

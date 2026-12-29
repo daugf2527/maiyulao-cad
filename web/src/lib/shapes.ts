@@ -18,11 +18,15 @@ export function bulgeArc(a: Vec, b: Vec, bulge: number): Arc {
   }
 }
 
+/** Less than this is no bend that anybody could see, and the centre of the arc is too far away for exact numbers. */
+const STRAIGHT = 1e-8
+
 /** The straight and round parts from one point to the next, and back to the first one when it is closed. */
 export const ringOf = (points: Vec[], bulges: number[], closed: boolean): Edge[] =>
   (closed ? points : points.slice(0, -1)).map((a, i) => {
     const b = points[(i + 1) % points.length]!
-    return bulges[i] ? bulgeArc(a, b, bulges[i]) : { a, b }
+    const bulge = bulges[i] ?? 0
+    return Math.abs(bulge) < STRAIGHT ? { a, b } : bulgeArc(a, b, bulge)
   })
 
 /** The opposite of `ringOf`, for edges that touch end to end and come back to the start. */

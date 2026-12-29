@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { MAX_KEPT, type Reply, type Shown } from '../../../shared/chat.ts'
 import { api, ApiError } from '../../lib/api.ts'
+import type { DraftNews } from '../../lib/types.ts'
 import { resend, settle, trimFileMemory, withEvent, type About, type Message, type Written } from './messages.ts'
 
 type Options = {
@@ -21,10 +22,12 @@ type Options = {
   onFollow: (shown: Shown, turn: string) => void
   /** An answer begins. */
   onStart: (turn: string) => void
+  /** Something happened to what the AI draws. */
+  onDraft: (news: DraftNews) => void
 }
 
 /** One chat about one drawing. It lives as long as the drawing is open, or until the person starts a new one. */
-export function useChat({ about, service, model, effort, search, changing, shown, onUndone, onFollow, onStart }: Options) {
+export function useChat({ about, service, model, effort, search, changing, shown, onUndone, onFollow, onStart, onDraft }: Options) {
   const choice = service ? { service, model, effort, search } : undefined
   const [chat, setChat] = useState<string>(() => crypto.randomUUID())
   const [messages, setMessages] = useState<Message[]>([])
@@ -40,6 +43,7 @@ export function useChat({ about, service, model, effort, search, changing, shown
     const { all, isUndone } = settle(now.current, { ...ended, endedAt: Date.now() })
     update(trimFileMemory(all))
     setOutcome(ended.state)
+    onDraft({ type: 'over', ...(ended.state === 'stopped' && { isStopped: true as const }) })
     if (isUndone) onUndone(ended)
   }
   /** The answer that is being made. Without one, a running message still waits for its turn. */
@@ -53,6 +57,7 @@ export function useChat({ about, service, model, effort, search, changing, shown
 
   const followNow = useEffectEvent(onFollow)
   const startNow = useEffectEvent(onStart)
+  const draftNow = useEffectEvent(onDraft)
 
   const run = useEffectEvent(async (next: Message) => {
     // React can run an effect of an older render after a stop, a new chat or the whole answer. A question that began is another object by then.
@@ -62,6 +67,8 @@ export function useChat({ about, service, model, effort, search, changing, shown
     answer.current = stop
     isKnown.current = true
     startNow(turn)
+    // The helper keeps only the draft of the last question.
+    draftNow({ type: 'gone' })
     /** Not there any more after a stop. */
     const message = () => now.current.find((one) => one.turn === turn && one.state === 'running')
     const change = (next: (message: Message) => Partial<Message>) =>
@@ -85,6 +92,9 @@ export function useChat({ about, service, model, effort, search, changing, shown
           // Until it begins, the old messages may come back, with all their files.
           update(trimFileMemory(now.current))
           if (event.type === 'step-end' && event.shown && message()) followNow(event.shown, turn)
+          if (!message()) continue
+          if (event.type === 'step' && event.step.tool === 'draw') draftNow({ type: 'begin', chat, docId, title: event.step.title })
+          if (event.type === 'draw' || event.type === 'draw-gone') draftNow({ type: 'steps', chat, docId, event })
         } else {
           const { problem, cost } = event
           end(problem ? { state: 'failed', cost, problem: new ApiError(problem.code, problem.message), resetsAt: problem.resetsAt } : { state: 'done', cost })
@@ -189,6 +199,7 @@ export function useChat({ about, service, model, effort, search, changing, shown
     startNew: () => {
       abort()
       update([])
+      onDraft({ type: 'gone' })
       setChat(crypto.randomUUID())
     },
   }

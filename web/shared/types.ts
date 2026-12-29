@@ -97,7 +97,8 @@ export type Dimension = { type: 'dimension'; from: Vec; to: Vec; text_middle_poi
   | { mode: 'angular'; vertex: Vec; offset: number }
 )
 /** `height` is that of the text in drawing units, with the scale of the style in it. `comma` writes 1,5 for 1.5. */
-export type DimStyle = { name: string; height: number; decimals: number; comma: boolean }
+/** `isLevel` text never turns with its line (DIMTIH). */
+export type DimStyle = { name: string; height: number; decimals: number; comma: boolean; isLevel?: true }
 
 /** The line weights that CAD programs know, in hundredths of a millimetre. */
 export const LINE_WEIGHTS = [0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211]

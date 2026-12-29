@@ -19,13 +19,13 @@ export const FORGOTTEN_MS = 12 * 60 * 60 * 1000
 const MAX_WARM = 4
 
 /** One version of a drawing on disk. An edit makes a new one and never changes this one. */
-export type StoredDoc = Doc & { file: string; dir: string; jobs: Jobs; family: Family; room: Room }
+export type StoredDoc = Doc & { file: string; dir: string; jobs: Jobs; family: Family; room: Room; /** Every version that led to this one, and itself. */ line: string[] }
 /** All versions of one open drawing share this, so a page that still works keeps its undo steps too. */
 type Family = { lastUsed: number; /** It was started here, so there is no file that it came from. */ isNew: boolean }
 /** What one file or folder may use on the disk. */
 type Room = { bytes: number }
 /** `bytes` is about how big the file will be. A new version belongs to the family of the one it comes from. */
-type Plan = { bytes: number; family?: Family; isNew?: boolean }
+type Plan = { bytes: number; family?: Family; line?: string[]; isNew?: boolean }
 
 /** The drawing used last is at the end. */
 const docs = new Map<string, StoredDoc>()
@@ -91,7 +91,7 @@ export async function createDoc(name: string, plan: Plan, write: (file: string) 
       await write(file)
     })
     const family = plan.family ?? { lastUsed: Date.now(), isNew: plan.isNew ?? false }
-    const doc: StoredDoc = { id, name: path.basename(name), bytes: room.bytes, file, dir, jobs: newJobs(), family, room }
+    const doc: StoredDoc = { id, name: path.basename(name), bytes: room.bytes, file, dir, jobs: newJobs(), family, room, line: [...(plan.line ?? []), id] }
     docs.set(id, doc)
     return doc
   } catch (error) {
@@ -211,6 +211,8 @@ export function getDoc(id: string): StoredDoc {
   for (const old of [...docs.values()].slice(0, -MAX_WARM)) stopKeeping(old.jobs)
   return doc
 }
+
+export const hasDoc = (id: string) => docs.has(id)
 
 export async function removeDoc(id: string) {
   const doc = docs.get(id)

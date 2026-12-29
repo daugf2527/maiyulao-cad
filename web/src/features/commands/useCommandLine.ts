@@ -12,6 +12,8 @@ type Options = {
   /** Returns false when the running command cannot use the text. */
   onAnswer: (text: string) => boolean
   onEnter: () => void
+  /** Enter when no command runs. Returns false when nothing waits for it, and then the last command starts again. */
+  onDecide: () => boolean
   onCancel: () => void
   onUnknown: (text: string, why: 'answer' | 'busy' | 'other' | 'unknown') => void
   /** Only when no command runs. Does nothing when nothing is selected. */
@@ -48,7 +50,7 @@ export function useCommandLine(options: Options) {
     write('')
     if (typed === '') {
       if (running) onEnter()
-      else if (last) run(last)
+      else if (!options.onDecide() && last) run(last)
       return
     }
     if (asking) {
@@ -63,7 +65,8 @@ export function useCommandLine(options: Options) {
   const onPlainKey = (event: KeyboardEvent): (() => void) | undefined => {
     const { key } = event
     if (key === 'Escape') {
-      return () => {
+      // A key that is held down is one press.
+      return event.repeat ? () => {} : () => {
         write('')
         onCancel()
       }

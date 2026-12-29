@@ -1,3 +1,4 @@
+import type { ChatEvent, DraftStep } from '../../shared/chat.ts'
 import type { Box, ChangeAction, Edge, EditTarget, Entity, NoteText, Settings, Vec } from '../../shared/types.ts'
 
 export type { Doc, Entity } from '../../shared/types.ts'
@@ -125,6 +126,14 @@ export type Sketch = { gone: Edge[]; shown: Edge[] }
 export type Edit = { action: ChangeAction; targets?: EditTarget[]; sketch?: Sketch }
 /** Objects that got new values, such as another layer. Their lines stayed as they were. */
 export type SetStep = { handles: string[]; settings: Settings }
+/** An object that the AI drew in its draft. The CLI refuses some of them. */
+export type LiveStep = DraftStep & { isRefused?: true }
+/** What happens to the draft of the AI. `over` is the end of the answer, `isStopped` when the person ended it, and `gone` the end of the draft. */
+export type DraftNews =
+  | { type: 'begin'; chat: string; docId: string; title?: string }
+  | { type: 'steps'; chat: string; docId: string; event: Extract<ChatEvent, { type: 'draw' | 'draw-gone' }> }
+  | { type: 'over'; isStopped?: true }
+  | { type: 'gone' }
 export type DrawTool = 'line' | 'polyline' | 'rectangle' | 'circle' | 'arc' | 'text'
 /** The running command. `select` means that none is running. */
 export type Tool = 'select' | 'pan' | 'zoom' | 'distance' | 'note' | ScriptTool | DrawTool

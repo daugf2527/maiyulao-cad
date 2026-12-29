@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import type { DimStyle } from '../../../shared/types.ts'
+import { readStep, type Known } from './steps.ts'
+
+const style = { name: 'Plan', height: 250 } as DimStyle
+const known: Known = { layers: [{ name: '0', color: 7 }, { name: 'Wall', color: 1 }, { name: 'Off', color: 1, hidden: true }] as Known['layers'], dimStyles: [style], dimStyle: 'Plan', textHeight: 250, unit: 'mm' }
+const read = (step: unknown) => readStep(step, known)
+const shape = (step: object) => {
+  const found = read({ layer: 'Wall', ...step })
+  return typeof found === 'string' ? assert.fail(found) : found.shape
+}
+
+test('the AI may leave out what has a usual value', () => {
+  assert.deepEqual(read({ type: 'line', from: [0, 0], to: [5, 0] }), { layer: '0', shape: { type: 'line', from: [0, 0], to: [5, 0] } })
+  assert.deepEqual(shape({ type: 'polyline', points: [[0, 0], [5, 0], [5, 5]] }), { type: 'polyline', points: [[0, 0], [5, 0], [5, 5]], bulges: [0, 0, 0], closed: false })
+  assert.equal((shape({ type: 'text', at: [0, 0], value: 'Hall', height: 250 }) as { rotation_deg: number }).rotation_deg, 0)
+  const fill = shape({ type: 'hatch', points: [[0, 0], [9, 0], [9, 9]], holes: [[[1, 1], [2, 1], [2, 2]]], pattern: 'SOLID' })
+  assert.deepEqual(fill.type === 'hatch' && [fill.bulges, fill.hole_bulges], [[0, 0, 0], [[0, 0, 0]]])
+})
+
+test('a dimension gets its line and its number where the page would put them', () => {
+  const size = shape({ type: 'dimension', from: [0, 0], to: [4000, 0], line_at: [1000, -600], axis: 'x' })
+  assert.ok(size.type === 'dimension' && size.mode === 'linear' && size.style === 'Plan' && size.dim_line_point[1] === -600)
+  assert.match(String(read({ type: 'dimension', from: [0, 0], to: [0, 9], line_at: [5, 5], axis: 'x' })), /needs from, to and line_at/)
+  assert.match(String(read({ type: 'dimension', from: [0, 0], to: [9, 0], line_at: [5, 5], style: 'Nope' })), /no dimension style "Nope"/)
+})
+
+test('a line that comes back to its first point is a closed one, as the CLI wants it', () => {
+  const back = shape({ type: 'polyline', points: [[0, 0], [5, 0], [5, 5], [0, 0]], bulges: [1, 0, 0, 0] })
+  assert.deepEqual(back, { type: 'polyline', points: [[0, 0], [5, 0], [5, 5]], bulges: [1, 0, 0], closed: true })
+  const fill = shape({ type: 'hatch', points: [[0, 0], [9, 0], [9, 9], [0, 0]], pattern: 'SOLID' })
+  assert.equal(fill.type === 'hatch' && fill.points.length, 3)
+})
+
+test('an ellipse and a long text can be drawn, and the bends of holes stay', () => {
+  assert.deepEqual(shape({ type: 'ellipse', center: [0, 0], major_axis: [5, 0], ratio: 0.5 }), { type: 'ellipse', center: [0, 0], major_axis: [5, 0], ratio: 0.5 })
+  assert.deepEqual(shape({ type: 'mtext', at: [0, 0], value: 'a\nb', height: 2 }), { type: 'mtext', at: [0, 0], value: 'a\nb', height: 2, width: 0 })
+  const fill = shape({ type: 'hatch', points: [[0, 0], [9, 0], [9, 9]], holes: [[[1, 1], [3, 1], [3, 3]]], hole_bulges: [[1, 0, 0]], pattern: 'SOLID' })
+  assert.deepEqual(fill.type === 'hatch' && fill.hole_bulges, [[1, 0, 0]])
+  assert.match(String(read({ type: 'ellipse', center: [0, 0], major_axis: [0, 0], ratio: 0.5 })), /^A ellipse needs/)
+  assert.match(String(read({ type: 'mtext', at: [0, 0], value: ' ', height: 2 })), /^A mtext needs/)
+})
+
+test('what cannot be drawn is said in words that the AI can use', () => {
+  const why = (step: unknown) => {
+    const found = read(step)
+    return typeof found === 'string' ? found : assert.fail(JSON.stringify(found))
+  }
+  for (const step of [null, 7, [], {}, { type: 'script' }, { type: 'insert' }, { type: 'constructor' }]) assert.match(why(step), /^Each step needs a type/)
+  assert.match(why({ type: 'line', layer: 'walls', from: [0, 0], to: [1, 1] }), /There is no layer "walls"/)
+  assert.match(why({ type: 'line', layer: 'Off', from: [0, 0], to: [1, 1] }), /hidden/)
+  const bad: object[] = [
+    { type: 'line', from: [0, 0], to: [0, 0] }, { type: 'line', from: [0, 0] }, { type: 'line', from: ['0', 0], to: [1, 1] }, { type: 'line', from: [0, null], to: [1, 1] },
+    { type: 'polyline', points: [[0, 0]] }, { type: 'polyline', points: [[1, 1], [1, 1]] }, { type: 'polyline', points: 'x' }, { type: 'polyline', points: [[0, 0], [1, 1]], bulges: [0] },
+    { type: 'circle', center: [0, 0], radius: 0 }, { type: 'circle', center: [0, 0], radius: -4 }, { type: 'arc', center: [0, 0], radius: 5, start_deg: 0 },
+    { type: 'text', at: [0, 0], value: '', height: 5 }, { type: 'text', at: [0, 0], value: 'a\nb', height: 5 }, { type: 'text', at: [0, 0], value: 'x'.repeat(256), height: 5 }, { type: 'text', at: [0, 0], value: 'a', height: 0 },
+    { type: 'hatch', points: [[0, 0], [1, 1]], pattern: 'SOLID' }, { type: 'hatch', points: [[0, 0], [1, 1], [1, 0]], pattern: 'NOPE' }, { type: 'hatch', points: [[0, 0], [1, 1], [1, 0]], holes: 'x', pattern: 'SOLID' },
+  ]
+  // Each of these costs a run of the CLI, which refuses them too.
+  bad.push(
+    { type: 'arc', center: [0, 0], radius: 5, start_deg: 0, end_deg: 360 }, { type: 'arc', center: [0, 0], radius: 5, start_deg: 90, end_deg: 90 },
+    { type: 'polyline', points: [[0, 0], [5, 0], [5, 0], [9, 9]] }, { type: 'polyline', points: [[0, 0], [0, 0]] }, { type: 'hatch', points: [[0, 0], [5, 0], [9, 0]], pattern: 'SOLID' },
+    { type: 'text', at: [0, 0], value: '   ', height: 5 }, { type: 'text', at: [0, 0], value: 'half \ud83d', height: 5 },
+  )
+  assert.match(why({ type: 'line', from: [0, 0], to: [1e300, 1] }), /further out/)
+  assert.match(why({ type: 'hatch', points: [[0, 0], [1, 1], [1e20, 0]], pattern: 'SOLID' }), /further out/)
+  for (const step of bad) assert.match(why(step), /^A \w+ needs /, JSON.stringify(step))
+})

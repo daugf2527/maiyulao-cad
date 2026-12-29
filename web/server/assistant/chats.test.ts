@@ -97,7 +97,7 @@ test('Claude Code starts sealed, and the question and the key are not in its arg
   assert.equal(after('--tools'), '')
   assert.equal(after('--setting-sources'), '')
   assert.equal(after('--permission-mode'), 'dontAsk')
-  assert.equal(after('--allowedTools'), 'mcp__drawing__look,mcp__drawing__ask,mcp__drawing__show,mcp__drawing__ask_person')
+  assert.equal(after('--allowedTools'), 'mcp__drawing__look,mcp__drawing__ask,mcp__drawing__show,mcp__drawing__ask_person,mcp__drawing__draw')
   for (const flag of ['--strict-mcp-config', '--disable-slash-commands', '--no-chrome']) assert.ok(args.includes(flag), flag)
   assert.equal(attachments, '1')
   assert.ok(!env.includes('ANTHROPIC_API_KEY'))

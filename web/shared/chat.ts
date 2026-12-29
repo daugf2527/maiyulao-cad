@@ -1,5 +1,5 @@
 /** What the page and the helper tell each other about the chat with an AI. */
-import type { Box } from './types.ts'
+import type { Box, DimStyle, Doc, Shape } from './types.ts'
 
 export const MAX_QUESTION = 8000
 /** As many as the page can select at once. */
@@ -17,13 +17,13 @@ export const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'
 export type ChatFile = { name: string; type: (typeof IMAGE_TYPES)[number] | 'application/pdf' | 'text/plain'; data: string }
 
 /** The tools of the AI. It has no others. `permit` is only for the AI program, which asks there before it searches the web. */
-export type AiTool = 'look' | 'ask' | 'show' | 'ask_person' | 'permit'
+export type AiTool = 'look' | 'ask' | 'show' | 'draw' | 'ask_person' | 'permit'
 
 /** What a script is for, which is only for the icon in the chat. */
 export const STEP_KINDS = ['count', 'measure', 'read', 'check'] as const
 
 /** One use of a tool, or one search on the web. `title` is in the words of the AI, so it is only ever shown as text. */
-export type Step = { id: number; tool: 'look' | 'ask' | 'show' | 'search'; kind?: (typeof STEP_KINDS)[number]; title?: string }
+export type Step = { id: number; tool: 'look' | 'ask' | 'show' | 'draw' | 'search'; kind?: (typeof STEP_KINDS)[number]; title?: string }
 
 /** A place that the AI points at. The helper found it in this version of the drawing, on this sheet. */
 export type Shown = {
@@ -41,6 +41,14 @@ export type Shown = {
   /** The layer that it is about. */
   layer?: string
 }
+
+/** A new object that the AI draws. `n` is its number in the draft. */
+export type DraftStep = { n: number; layer: string; shape: Shape; /** The style of this dimension, when the drawing does not have it yet. */ newStyle?: DimStyle }
+
+/** What one use of `draw` added to the draft, and what it could not. Only the first few of those have a name. */
+export type Drawn = { steps: number; refused: number; names?: { type: string; layer?: string }[] }
+/** The new version when the draft was kept, with the numbers of the steps that are in it. */
+export type DraftResult = { doc?: Doc; steps?: number[] }
 
 export type Choice = { name: string; detail?: string; recommended?: boolean }
 /** Something that the AI wants to know. Without choices, it is a question for yes or no. */
@@ -61,6 +69,8 @@ export type AiModel = {
 }
 
 export const ANTHROPIC = 'Anthropic'
+/** The name beside the pen of the AI. A name is the same in every language. */
+export const AI_NAME = 'Claude'
 
 export type AiStatus = {
   state: 'ready' | 'missing' | 'signed-out'
@@ -117,7 +127,13 @@ export type Question = {
 export type ChatEvent =
   | { type: 'text'; text: string }
   | { type: 'step'; step: Step }
-  | { type: 'step-end'; id: number; failed: boolean; shown?: Shown }
+  | { type: 'step-end'; id: number; failed: boolean; shown?: Shown; drawn?: Drawn }
+  /** The AI drew these in its draft. They come while it still writes. */
+  | { type: 'draw'; draft: string; steps: DraftStep[] }
+  /** These are not in the draft after all. With a problem, the CLI refused them. */
+  | { type: 'draw-gone'; draft: string; steps: number[]; problem?: ChatProblem }
+  /** The answer is over, and the person decides about what is in this draft. */
+  | { type: 'draft'; draft: string; steps: number }
   | { type: 'request'; request: Request }
   /** The AI does not wait for a reply any more, with or without one. */
   | { type: 'request-end'; id: string; reply?: Reply }

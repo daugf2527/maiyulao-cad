@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bulgeArc, edgesOf, snapOf } from './shapes.ts'
+import { bulgeArc, edgesOf, ringOf, snapOf } from './shapes.ts'
 
 const near = (actual: number[], wanted: number[]) =>
   actual.forEach((value, i) => assert.ok(Math.abs(value - wanted[i]!) < 1e-9, `${actual} is not ${wanted}`))
+
+test('a bend that nobody can see is a straight line, so its box stays a box', () => {
+  const [first, second] = ringOf([[0, 0], [10, 0], [10, 5]], [1e-320, 1e-9, 0], false)
+  assert.deepEqual([first, second], [{ a: [0, 0], b: [10, 0] }, { a: [10, 0], b: [10, 5] }])
+  assert.ok('center' in ringOf([[0, 0], [10, 0]], [-0.001, 0], false)[0]!)
+})
 
 test('a bulge of 1 is half a circle, and a negative one bends the other way', () => {
   const left = bulgeArc([0, 0], [10, 0], 1)
