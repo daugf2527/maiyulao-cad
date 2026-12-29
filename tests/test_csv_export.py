@@ -36,7 +36,7 @@ def _stats(path, binary):
         capture_output=True, check=True, timeout=30,
     )
     stats = json.loads(result.stdout)
-    for name in ("stats", "measure"):
+    for name in ("measure",):
         subprocess.run(
             [binary, name, SAMPLE, "--csv-dir", path / (name + "-text")],
             capture_output=True, check=True, timeout=30,
@@ -50,7 +50,7 @@ def _stats(path, binary):
                        f'{row["closed_area"]:.3f}'])
     assert len(layers) > 1 and len(blocks) > 1
     for tab, rows in [("blocks.csv", blocks), ("layers.csv", layers)]:
-        for invocation in ("measure", "measure-text", "stats-text"):
+        for invocation in ("measure", "measure-text"):
             assert (path / invocation / tab).read_bytes() == _csv_bytes(rows, "\n")
 
 
@@ -114,9 +114,8 @@ def test_stats_csv_requires_full_statistics_for_one_layout(tmp_path):
         ("measure", "all", (), False),
         ("measure", "Model", ("--instances", "--json"), False),
         ("measure", "Model", ("--loops", "--json"), False),
-        ("stats", "Model", ("--instances", "--json"), False),
         ("measure", "Model", ("--json",), True),
-        ("stats", "Layout1", (), True),
+        ("measure", "Layout1", (), True),
         ("measure", "auto", ("--json",), True),
     ]
     failed = []

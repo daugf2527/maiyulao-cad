@@ -30,6 +30,7 @@ jobs:
           python3 scripts/ci/sync_versions.py --check
           python3 scripts/ci/verify_architecture_gates.py --phase p2
           python3 -m unittest tests/test_visual_audit.py
+          python3 -m unittest tests/test_ci_install_deps.py
 
   changes:
     name: Detect Changed Paths
@@ -91,7 +92,29 @@ jobs:
         working-directory: rust/cadpeek_rs
         run: |
           cargo nextest run --locked --no-tests=pass -p maiyulao-cad --no-default-features --features cli
+          cargo nextest run --locked --no-tests=pass -p maiyulao-cad --no-default-features --features cli,vello-experimental -E 'test(vello)'
           cargo nextest run --locked --no-tests=pass --workspace --exclude maiyulao-cad
+
+  wasm-probe-budget:
+    name: Browser WASM Probe Build & First-Load Budget (#783)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: wasm-probe-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the browser probe (release, wasm32-unknown-unknown)
+        working-directory: rust/cadpeek_rs
+        run: cargo build --locked --release -p cad-vm --example wasm_probe --target wasm32-unknown-unknown
+      - name: Enforce the first-load gzip budget
+        run: python3 scripts/ci/verify_wasm_budget.py rust/cadpeek_rs/target/wasm32-unknown-unknown/release/examples/wasm_probe.wasm
 
   rust-cli-ci:
     name: Rust CLI Build (ci profile for Python & Web UI)
@@ -287,7 +310,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
             pip-pytest-${{ runner.os }}-
       - name: Download Linux CI CLI artifact
@@ -305,10 +328,8 @@ jobs:
           chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
           ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Install system CJK fonts & Python dependencies
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip pytest pytest-xdist ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile pytest-parallel
       - name: Install PyO3 wheel into .venv & verify Rust core
         run: |
           set -euo pipefail
@@ -348,7 +369,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
             pip-pytest-${{ runner.os }}-
       - name: Download Linux CI CLI artifact
@@ -366,10 +387,8 @@ jobs:
           chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
           ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Install system CJK fonts & Python dependencies
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile pytest
       - name: Install PyO3 wheel into .venv & verify Rust core
         run: |
           set -euo pipefail
@@ -411,7 +430,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-verify-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          key: pip-verify-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
             pip-verify-${{ runner.os }}-
       - name: Download Linux CI CLI artifact
@@ -429,10 +448,8 @@ jobs:
           chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
           ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Install system CJK fonts & Python dependencies
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile pytest
       - name: Install PyO3 wheel into .venv & verify Rust core
         run: |
           set -euo pipefail
@@ -473,7 +490,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
             pip-eval-${{ runner.os }}-
       - name: Download Linux CI CLI artifact
@@ -496,11 +513,8 @@ jobs:
           rm -rf "${RUNNER_TEMP}/cad-benchmark-corpus"
           mv _cad_benchmark_corpus "${RUNNER_TEMP}/cad-benchmark-corpus"
       - name: Install system CJK fonts, Ghostscript, Poppler & Python dependencies
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils ghostscript time util-linux
-          sudo apt-get install -y -qq libredwg-tools || true
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip ezdxf pikepdf pymupdf Pillow numpy scipy 'shapely>=2' pyyaml
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile eval
       - name: Run L1-L3 eval gates (hostile inputs, Even-Odd geometry, determinism, metamorphic)
         env:
           MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad

@@ -131,7 +131,7 @@ def test_fix2_structured_json_error_envelope(tmp_path: Path):
     dxf = tmp_path / "ok.dxf"
     _make_dense_dxf(dxf, n_texts=2, n_lines=4)
     res_bb = subprocess.run(
-        [str(BIN), "crop", str(dxf), "-o", str(tmp_path / "out.jpg"), "--bbox", "bad,coords", "--json"],
+        [str(BIN), "render", str(dxf), "-o", str(tmp_path / "out.jpg"), "--bbox", "bad,coords", "--json"],
         capture_output=True,
         text=True,
     )
@@ -191,7 +191,7 @@ def test_fix4_per_tile_label_index(tmp_path: Path):
 
     out_dir = tmp_path / "tiles_out"
     res = subprocess.run(
-        [str(BIN), "tile", str(dxf), "-o", str(out_dir), "--min-zoom", "1", "--max-zoom", "1", "--json"],
+        [str(BIN), "render", str(dxf), "--tiles", "-o", str(out_dir), "--min-zoom", "1", "--max-zoom", "1", "--json"],
         capture_output=True,
         text=True,
         check=True,

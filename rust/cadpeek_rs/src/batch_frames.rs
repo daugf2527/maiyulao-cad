@@ -10,7 +10,10 @@
 //! - [`search_catalog_rs`]: Instant offline cross-drawing search over `catalog_search.jsonl`.
 
 use crate::bbox_overlap::{envelope, intersection_union};
-use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
+use crate::pdf_export::{
+    export_pdf_frame_crops, export_pdf_with_scale_bbox, PdfExportOpts, PdfFrameCrop,
+    PdfFrameCropsOpts,
+};
 use crate::doc_loader::load_cached_doc;
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
@@ -113,8 +116,26 @@ pub struct FramesOutput {
     pub frames: Vec<FrameInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_views: Vec<SubViewRegion>,
+    /// Sheet-sized candidates that were *not* published as frames, with the reason.
+    /// Lets callers notice a sheet that was dropped instead of silently losing it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_review_candidates: Vec<FrameReviewCandidate>,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
+}
+
+/// A sheet-sized rectangle that passed geometry/nesting filters but was excluded from
+/// the published frame list because its own content and its structural peers did not
+/// prove it is an independent sheet. Reported so a reviewer can confirm the exclusion.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct FrameReviewCandidate {
+    pub bbox: [f64; 4],
+    pub width: f64,
+    pub height: f64,
+    pub source: String,
+    pub layer: String,
+    pub text_count: usize,
+    pub reason: &'static str,
 }
 
 #[derive(Serialize, Clone)]
@@ -148,6 +169,8 @@ pub struct SplitFramesOutcome {
     pub total_frames_detected: usize,
     #[serde(default)]
     pub frames_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_review_candidates: Vec<FrameReviewCandidate>,
     pub frames_json_path: String,
     pub combined_pdf_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +191,8 @@ pub struct UnifiedFramesOutcome {
     pub total_frames_detected: usize,
     #[serde(default)]
     pub frames_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_review_candidates: Vec<FrameReviewCandidate>,
     pub frames: Vec<FrameInfo>,
     pub out_dir: Option<String>,
     pub frames_json_path: Option<String>,
@@ -941,6 +966,395 @@ fn passes_frame_geometry_filter(
     smart_area <= 0.0 || area >= smart_area * 0.002
 }
 
+/// Inner/outer area ratio above which two nested rectangles are one (double) border
+/// rather than a sheet and its detail box. Shared by nesting dedupe and content counting.
+const CONCENTRIC_BORDER_AREA_RATIO: f64 = 0.72;
+
+/// Edge padding used when deciding what lies "inside" a sheet, as a fraction of the
+/// sheet's longer side (same padding the per-frame text/table ownership uses).
+const SHEET_EDGE_PAD_FRAC: f64 = 0.01;
+
+/// Two sheets cut from one template/paper size agree in both dimensions far closer than
+/// adjacent standard sizes do: ISO 216 neighbours differ by sqrt(2) (41%) and ANSI
+/// neighbours by >= 29%. A 2% relative band absorbs drafting round-off while staying an
+/// order of magnitude below any real size step, and is scale-free by construction.
+const SHEET_PEER_SIZE_REL_TOL: f64 = 0.02;
+
+/// Same row (column) means the sheets share at least half of the smaller sheet's height
+/// (width); a staggered sheet that overlaps less than that is a different arrangement row.
+const SHEET_PEER_MIN_BAND_OVERLAP: f64 = 0.5;
+
+/// Relative area treated as "touching, not overlapping" so a shared drawn edge (gap 0)
+/// survives floating-point round-off at any coordinate magnitude.
+const SHEET_OVERLAP_REL_EPS: f64 = 1e-9;
+
+/// Standard drawing paper proportions (long/short): ISO 216 A/B series (sqrt(2)),
+/// ANSI/ASME Y14.1 A/C (11x8.5, 22x17 -> 1.294) and B/D (17x11, 34x22 -> 1.545), 3:2.
+const STANDARD_PAPER_ASPECTS: [f64; 4] = [std::f64::consts::SQRT_2, 1.5, 1.294, 1.545];
+
+/// Loose absolute tolerance: "looks like a paper/border rectangle" (single-table guard).
+const PAPER_ASPECT_TOL: f64 = 0.04;
+
+/// Strict relative tolerance for the anchor-free sheet-layout proof. Real formats are
+/// exact up to drafting round-off (A1 841x594 is 0.11% off sqrt(2)), while the nearest
+/// common non-paper proportion, 4:3 rooms/screens, sits 3% from ANSI 1.294; 1% keeps
+/// the two apart, which the loose guard tolerance (0.04 absolute) does not.
+const SHEET_LAYOUT_ASPECT_REL_TOL: f64 = 0.01;
+
+fn is_standard_paper_aspect(long_over_short: f64) -> bool {
+    STANDARD_PAPER_ASPECTS
+        .iter()
+        .any(|&p| (long_over_short - p).abs() <= PAPER_ASPECT_TOL)
+}
+
+fn is_exact_paper_format_aspect(long_over_short: f64) -> bool {
+    STANDARD_PAPER_ASPECTS
+        .iter()
+        .any(|&p| (long_over_short - p).abs() <= SHEET_LAYOUT_ASPECT_REL_TOL * p)
+}
+
+/// Why a sheet-sized candidate failed its own (self-contained) evidence gates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SheetGateFailure {
+    /// Smaller than the extent-relative area floor.
+    BelowAreaThreshold,
+    /// Large enough, but fewer than three texts, no title block and no repeated border block.
+    SparseContent,
+}
+
+/// Geometry and content summary of a deferred candidate for the arrangement-level pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SparseSheetCandidate {
+    bbox: (f64, f64, f64, f64),
+    gate: SheetGateFailure,
+    /// Texts plus non-border entities owned by the candidate.
+    inner_content: usize,
+}
+
+/// Outcome of judging one deferred candidate against the sheet arrangement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SparseSheetVerdict {
+    /// Same size as, disjoint from, and the next slot beside a confirmed sheet.
+    PeerOfConfirmedSheet,
+    /// No sheet was self-evidently confirmed, but same-size disjoint neighbouring
+    /// paper-proportioned rectangles hold every visible entity of the drawing.
+    SheetLayoutCoversContent,
+    BelowAreaThreshold,
+    NoInnerContent,
+    NoSameSizeSheet,
+    OverlapsSheet,
+    NotAdjacentToSheet,
+    ContentOutsideSheetLayout,
+}
+
+impl SparseSheetVerdict {
+    fn is_rescued(self) -> bool {
+        matches!(self, Self::PeerOfConfirmedSheet | Self::SheetLayoutCoversContent)
+    }
+
+    /// Reason published in `frame_review_candidates`. Small rectangles below the area
+    /// floor with no same-size sheet peer are ordinary details and are not reported.
+    fn review_reason(self) -> Option<&'static str> {
+        match self {
+            Self::PeerOfConfirmedSheet | Self::SheetLayoutCoversContent | Self::BelowAreaThreshold => {
+                None
+            }
+            Self::NoInnerContent => Some("sheet_peer_without_content"),
+            Self::NoSameSizeSheet => Some("sparse_content_no_same_size_sheet"),
+            Self::OverlapsSheet => Some("sparse_content_overlaps_sheet"),
+            Self::NotAdjacentToSheet => Some("sparse_content_not_adjacent_to_sheet"),
+            Self::ContentOutsideSheetLayout => Some("sparse_layout_content_outside_sheets"),
+        }
+    }
+}
+
+fn normalized_sheet_dims(b: (f64, f64, f64, f64)) -> (f64, f64) {
+    let w = (b.2 - b.0).abs();
+    let h = (b.3 - b.1).abs();
+    if w >= h {
+        (w, h)
+    } else {
+        (h, w)
+    }
+}
+
+fn same_sheet_size(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    let (al, as_) = normalized_sheet_dims(a);
+    let (bl, bs) = normalized_sheet_dims(b);
+    let close = |x: f64, y: f64| {
+        x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0
+            && (x - y).abs() <= SHEET_PEER_SIZE_REL_TOL * x.max(y)
+    };
+    close(al, bl) && close(as_, bs)
+}
+
+fn sheets_overlap(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    let min_area = bbox_area(a).min(bbox_area(b));
+    intersection_area(a, b) > SHEET_OVERLAP_REL_EPS * min_area
+}
+
+/// True when `a` and `b` are consecutive slots of one row or column: their cross-axis
+/// bands overlap by at least half of the smaller sheet, and the free gap along the
+/// arrangement axis is no wider than one sheet (a wider gap would leave room for a
+/// missing sheet, i.e. a different, non-contiguous arrangement).
+fn sheets_are_arrangement_neighbours(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    let (aw, ah) = ((a.2 - a.0).abs(), (a.3 - a.1).abs());
+    let (bw, bh) = ((b.2 - b.0).abs(), (b.3 - b.1).abs());
+    let y_overlap = a.3.min(b.3) - a.1.max(b.1);
+    let x_overlap = a.2.min(b.2) - a.0.max(b.0);
+    let same_row = y_overlap >= SHEET_PEER_MIN_BAND_OVERLAP * ah.min(bh);
+    let same_col = x_overlap >= SHEET_PEER_MIN_BAND_OVERLAP * aw.min(bw);
+    let x_gap = (b.0 - a.2).max(a.0 - b.2);
+    let y_gap = (b.1 - a.3).max(a.1 - b.3);
+    let row_neighbour = same_row && x_gap >= -SHEET_OVERLAP_REL_EPS * aw.max(bw) && x_gap <= aw.min(bw);
+    let col_neighbour = same_col && y_gap >= -SHEET_OVERLAP_REL_EPS * ah.max(bh) && y_gap <= ah.min(bh);
+    row_neighbour || col_neighbour
+}
+
+fn sheet_contains_box(sheet: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    let pad = (sheet.2 - sheet.0).abs().max((sheet.3 - sheet.1).abs()) * SHEET_EDGE_PAD_FRAC;
+    b.0 >= sheet.0 - pad && b.1 >= sheet.1 - pad && b.2 <= sheet.2 + pad && b.3 <= sheet.3 + pad
+}
+
+/// Count text items strictly inside `bbox` so the 1% search padding cannot credit
+/// a text owned by an adjacent touching sheet as evidence for an empty slot.
+fn inner_text_count(texts: &[TextItem], bbox: (f64, f64, f64, f64)) -> usize {
+    texts
+        .iter()
+        .filter(|t| t.cx > bbox.0 && t.cx < bbox.2 && t.cy > bbox.1 && t.cy < bbox.3)
+        .count()
+}
+
+/// Count entity rows owned by a sheet candidate that are content rather than its border:
+/// rows lying entirely inside the padded sheet, smaller than a concentric double border,
+/// and not confined to the edge band where border lines/segments live.
+fn count_inner_sheet_content(
+    bbox: (f64, f64, f64, f64),
+    rows: &[crate::EntityRow],
+    tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+) -> usize {
+    let cand_area = bbox_area(bbox);
+    if cand_area.is_nan() || cand_area <= 0.0 {
+        return 0;
+    }
+    let pad = (bbox.2 - bbox.0).abs().max((bbox.3 - bbox.1).abs()) * SHEET_EDGE_PAD_FRAC;
+    let env = AABB::from_corners([bbox.0 - pad, bbox.1 - pad], [bbox.2 + pad, bbox.3 + pad]);
+    tree.locate_in_envelope(env)
+        .filter(|hit| {
+            let r = &rows[hit.data];
+            let rb = (r.xmin, r.ymin, r.xmax, r.ymax);
+            if bbox_area(rb) >= cand_area * CONCENTRIC_BORDER_AREA_RATIO {
+                return false;
+            }
+            let on_edge_band = r.xmax <= bbox.0 + pad
+                || r.xmin >= bbox.2 - pad
+                || r.ymax <= bbox.1 + pad
+                || r.ymin >= bbox.3 - pad;
+            !on_edge_band
+        })
+        .count()
+}
+
+/// Anchor-free proof used only when no sheet confirmed itself: same-size, pairwise
+/// disjoint, paper-proportioned neighbours (>= 2 per connected arrangement) that hold
+/// every visible entity of the drawing. Returns `None` when no such arrangement exists,
+/// `Some((members, proven))` otherwise.
+fn prove_sparse_sheet_layout(
+    pending: &[SparseSheetCandidate],
+    content: &[(f64, f64, f64, f64)],
+) -> Option<(Vec<usize>, bool)> {
+    let eligible: Vec<usize> = (0..pending.len())
+        .filter(|&i| {
+            let c = &pending[i];
+            let (l, s) = normalized_sheet_dims(c.bbox);
+            c.gate == SheetGateFailure::SparseContent
+                && c.inner_content > 0
+                && s > 0.0
+                && is_exact_paper_format_aspect(l / s)
+        })
+        .collect();
+    let mut parent: Vec<usize> = (0..eligible.len()).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for (a, &ia) in eligible.iter().enumerate() {
+        for (b, &ib) in eligible.iter().enumerate().skip(a + 1) {
+            let (ba, bb) = (pending[ia].bbox, pending[ib].bbox);
+            if same_sheet_size(ba, bb)
+                && !sheets_overlap(ba, bb)
+                && sheets_are_arrangement_neighbours(ba, bb)
+            {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                if ra != rb {
+                    parent[ra] = rb;
+                }
+            }
+        }
+    }
+    let mut comp_sizes: HashMap<usize, usize> = HashMap::new();
+    for i in 0..eligible.len() {
+        *comp_sizes.entry(find(&mut parent, i)).or_insert(0) += 1;
+    }
+    let members: Vec<usize> = (0..eligible.len())
+        .filter(|&i| comp_sizes[&find(&mut parent, i)] >= 2)
+        .map(|i| eligible[i])
+        .collect();
+    if members.is_empty() {
+        return None;
+    }
+    let pairwise_disjoint = members.iter().enumerate().all(|(k, &a)| {
+        members[k + 1..]
+            .iter()
+            .all(|&b| !sheets_overlap(pending[a].bbox, pending[b].bbox))
+    });
+    let covers_all = pairwise_disjoint
+        && !content.is_empty()
+        && content
+            .iter()
+            .all(|&b| members.iter().any(|&m| sheet_contains_box(pending[m].bbox, b)));
+    Some((members, covers_all))
+}
+
+fn entity_rows_rtree(rows: &[crate::EntityRow]) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    RTree::bulk_load(
+        rows.iter()
+            .enumerate()
+            .map(|(i, r)| {
+                GeomWithData::new(Rectangle::from_corners([r.xmin, r.ymin], [r.xmax, r.ymax]), i)
+            })
+            .collect(),
+    )
+}
+
+/// Arrangement-level pass over candidates that failed their own evidence gates.
+///
+/// A sheet whose own annotation is sparse (e.g. two labels on a mostly graphical sheet)
+/// is still an independent sheet when it is structurally a peer of the confirmed sheets.
+/// Rescued sheets are appended to `frames`; every other sheet-sized exclusion is
+/// returned as a review candidate so it never vanishes silently from split/PDF/DWG.
+fn resolve_deferred_sheets(
+    inspect: &InspectOutput,
+    confirmed: &[(f64, f64, f64, f64)],
+    pending: Vec<(SparseSheetCandidate, FrameInfo)>,
+    frames: &mut Vec<FrameInfo>,
+) -> Vec<FrameReviewCandidate> {
+    let mut review = Vec::new();
+    if pending.is_empty() {
+        return review;
+    }
+    // The anchor-free layout proof must see every visible entity; with partial rows it
+    // could not tell an all-sheets drawing from one with content outside the boxes.
+    let rows_complete =
+        !inspect.entity_rows.is_empty() && inspect.entity_rows.len() >= inspect.entity_rows_total;
+    let layout_content: Option<Vec<(f64, f64, f64, f64)>> = rows_complete.then(|| {
+        inspect
+            .entity_rows
+            .iter()
+            .map(|r| (r.xmin, r.ymin, r.xmax, r.ymax))
+            .chain(inspect.texts.iter().map(|t| (t.cx, t.cy, t.cx, t.cy)))
+            .collect()
+    });
+    let geoms: Vec<SparseSheetCandidate> = pending.iter().map(|(g, _)| *g).collect();
+    let verdicts = classify_sparse_sheet_candidates(confirmed, &geoms, layout_content.as_deref());
+    for ((geom, info), verdict) in pending.into_iter().zip(verdicts) {
+        if verdict.is_rescued() {
+            frames.push(info);
+        } else if let Some(reason) = verdict.review_reason() {
+            let (bbox, width, height) = published_frame_geometry(geom.bbox);
+            review.push(FrameReviewCandidate {
+                bbox,
+                width,
+                height,
+                source: info.source,
+                layer: info.layer,
+                text_count: info.text_count,
+                reason,
+            });
+        }
+    }
+    review
+}
+
+/// Judge every deferred (sparse or small) candidate against the sheet arrangement.
+///
+/// `confirmed` are sheets that passed their own evidence gates. A deferred candidate is
+/// kept when it is a structural peer of an accepted sheet (same size, disjoint, adjacent
+/// slot of the same row/column); kept peers become anchors themselves, so `[2,3,2]` and
+/// longer sparse runs resolve from one confirmed sheet. When nothing confirmed itself,
+/// `layout_content` (every visible entity, `None` when rows are incomplete) enables the
+/// anchor-free layout proof. Verdicts are returned in `pending` order.
+fn classify_sparse_sheet_candidates(
+    confirmed: &[(f64, f64, f64, f64)],
+    pending: &[SparseSheetCandidate],
+    layout_content: Option<&[(f64, f64, f64, f64)]>,
+) -> Vec<SparseSheetVerdict> {
+    let n = pending.len();
+    let mut verdicts = vec![SparseSheetVerdict::NoSameSizeSheet; n];
+    let mut rescued = vec![false; n];
+    let mut layout_refuted = vec![false; n];
+    let mut accepted: Vec<(f64, f64, f64, f64)> = confirmed.to_vec();
+
+    if confirmed.is_empty() {
+        if let Some(content) = layout_content {
+            if let Some((members, proven)) = prove_sparse_sheet_layout(pending, content) {
+                for m in members {
+                    if proven {
+                        rescued[m] = true;
+                        verdicts[m] = SparseSheetVerdict::SheetLayoutCoversContent;
+                        accepted.push(pending[m].bbox);
+                    } else {
+                        layout_refuted[m] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (i, c) in pending.iter().enumerate() {
+            if rescued[i] {
+                continue;
+            }
+            let has_peer = accepted.iter().any(|&a| same_sheet_size(a, c.bbox));
+            let verdict = if !has_peer {
+                if layout_refuted[i] {
+                    SparseSheetVerdict::ContentOutsideSheetLayout
+                } else if c.gate == SheetGateFailure::BelowAreaThreshold {
+                    SparseSheetVerdict::BelowAreaThreshold
+                } else {
+                    SparseSheetVerdict::NoSameSizeSheet
+                }
+            } else if accepted.iter().any(|&a| sheets_overlap(a, c.bbox)) {
+                SparseSheetVerdict::OverlapsSheet
+            } else if c.inner_content == 0 {
+                SparseSheetVerdict::NoInnerContent
+            } else if accepted
+                .iter()
+                .any(|&a| same_sheet_size(a, c.bbox) && sheets_are_arrangement_neighbours(a, c.bbox))
+            {
+                SparseSheetVerdict::PeerOfConfirmedSheet
+            } else {
+                SparseSheetVerdict::NotAdjacentToSheet
+            };
+            verdicts[i] = verdict;
+            if verdict.is_rescued() {
+                rescued[i] = true;
+                accepted.push(c.bbox);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    verdicts
+}
+
 #[cfg(test)]
 fn drop_tiled_multi_sheet_containers(cands: Vec<FrameCandidate>) -> Vec<FrameCandidate> {
     let (containers, _) = tiled_multi_sheet_container_members(&cands, &[]);
@@ -979,7 +1393,9 @@ fn deduplicate_nested_frames_with_stats(
             let contain_ratio = inter / ca;
             let area_ratio = ca / oa;
             // Double-border concentric frames (inner/outer > 0.72) or near-identical overlap
-            if iou > 0.72 || (contain_ratio > 0.85 && area_ratio > 0.72) {
+            if iou > CONCENTRIC_BORDER_AREA_RATIO
+                || (contain_ratio > 0.85 && area_ratio > CONCENTRIC_BORDER_AREA_RATIO)
+            {
                 return true;
             }
             // Inner title-block/detail box completely nested inside an already-kept outer frame
@@ -988,7 +1404,7 @@ fn deduplicate_nested_frames_with_stats(
                 && cand.bbox.1 >= outer.bbox.1 - pad
                 && cand.bbox.2 <= outer.bbox.2 + pad
                 && cand.bbox.3 <= outer.bbox.3 + pad;
-            inside_outer && contain_ratio > 0.88 && area_ratio < 0.72
+            inside_outer && contain_ratio > 0.88 && area_ratio < CONCENTRIC_BORDER_AREA_RATIO
         });
         if !dominated {
             total_detected += 1;
@@ -2038,6 +2454,9 @@ pub fn detect_frames_from_loaded(
         })
         .collect();
     let mut pslg_budget_capped = false;
+    let mut rows_tree: Option<RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>> = None;
+    let mut confirmed_bboxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut pending_sheets: Vec<(SparseSheetCandidate, FrameInfo)> = Vec::new();
     for cand in deduped {
         let (xmin, ymin, xmax, ymax) = cand.bbox;
         let w = xmax - xmin;
@@ -2137,9 +2556,15 @@ pub fn detect_frames_from_loaded(
             || (matched_tb.is_some() && area >= smart_area * 0.002);
         let passes_content =
             frame_texts.len() >= 3 || matched_tb.is_some() || is_repeated_border_block;
-        if !passes_area || !passes_content {
-            continue;
-        }
+        // Failing the self-contained gates defers (never drops) a candidate: the
+        // arrangement pass below judges it against the confirmed same-size sheets.
+        let gate_failure = (!passes_area)
+            .then_some(SheetGateFailure::BelowAreaThreshold)
+            .or((!passes_content).then_some(SheetGateFailure::SparseContent));
+        let inner_content = gate_failure.map_or(0, |_| {
+            let rows = rows_tree.get_or_insert_with(|| entity_rows_rtree(&inspect.entity_rows));
+            inner_text_count(&frame_texts, cand.bbox) + count_inner_sheet_content(cand.bbox, &inspect.entity_rows, rows)
+        });
 
         let frame_dims: Vec<&DimItem> = inspect
             .dims
@@ -2175,8 +2600,9 @@ pub fn detect_frames_from_loaded(
         let frame_inferred_scale = infer_subview_scale(&frame_dims);
 
         let _ = (&frame_dims, &excl);
+        let cand_bbox = cand.bbox;
         let (bbox, width, height) = published_frame_geometry(cand.bbox);
-        frames.push(FrameInfo {
+        let frame_info = FrameInfo {
             index: 0,
             bbox,
             width,
@@ -2204,8 +2630,23 @@ pub fn detect_frames_from_loaded(
             sub_views_truncated: false,
             total_sub_views_detected: 0,
             title_block: matched_tb,
-        });
+        };
+        match gate_failure {
+            None => {
+                confirmed_bboxes.push(cand_bbox);
+                frames.push(frame_info);
+            }
+            Some(gate) => {
+                let geom = SparseSheetCandidate { bbox: cand_bbox, gate, inner_content };
+                pending_sheets.push((geom, frame_info));
+            }
+        }
     }
+
+    // Sparse sheets are kept when they are structural peers of the confirmed sheets;
+    // whatever stays excluded is reported for review instead of vanishing silently.
+    let mut frame_review_candidates =
+        resolve_deferred_sheets(inspect, &confirmed_bboxes, pending_sheets, &mut frames);
 
     // Guard against isolated schedule tables on frameless drawings (e.g. a small right-side
     // room-area table occupying < 35% of the drawing extent when the box coincides with a detected
@@ -2237,11 +2678,7 @@ pub fn detect_frames_from_loaded(
                 } else {
                     0.0
                 };
-                let paper_asp = (asp - std::f64::consts::SQRT_2).abs() <= 0.04
-                    || (asp - 1.5).abs() <= 0.04
-                    || (asp - 1.294).abs() <= 0.04
-                    || (asp - 1.545).abs() <= 0.04;
-                layer_border || src_border || paper_asp
+                layer_border || src_border || is_standard_paper_aspect(asp)
             };
             let frame_dim_eps = f64::MIN_POSITIVE * 1e16;
             let is_structural_table_grid = if !is_border_or_paper && fw > frame_dim_eps && fh > frame_dim_eps {
@@ -2379,6 +2816,11 @@ pub fn detect_frames_from_loaded(
                 sv.bbox = crate::rot_bbox_aabb(sv.bbox, icos, isin);
             }
         }
+        // Review candidates share the canonical frame of `frames`; publish them alike.
+        for rc in &mut frame_review_candidates {
+            let r = crate::rot_bbox_aabb(rc.bbox, icos, isin);
+            (rc.bbox, rc.width, rc.height) = published_frame_geometry((r[0], r[1], r[2], r[3]));
+        }
     }
 
     let sub_views: Vec<SubViewRegion> = frames
@@ -2425,6 +2867,7 @@ pub fn detect_frames_from_loaded(
         total_sub_views_detected,
         frames,
         sub_views,
+        frame_review_candidates,
         degradation,
     })
 }
@@ -2879,13 +3322,31 @@ pub fn split_frames_export_with_opts(
     finalize_split_frames_manifest(opts, detected, out_root, items, &pdf_frame_args)
 }
 
+fn split_frame_pdf_crop(
+    drawing_title: Option<&str>,
+    drawing_no: Option<&str>,
+    index: usize,
+    crop_bbox: (f64, f64, f64, f64),
+    frame_bbox: [f64; 4],
+) -> PdfFrameCrop {
+    let label = drawing_title
+        .map(str::to_owned)
+        .or_else(|| drawing_no.map(str::to_owned))
+        .unwrap_or_else(|| format!("Frame_{index}"));
+    PdfFrameCrop {
+        label,
+        crop_bbox,
+        scale_bbox: Some((frame_bbox[0], frame_bbox[1], frame_bbox[2], frame_bbox[3])),
+    }
+}
+
 fn assemble_split_frame_items(
     opts: &SplitFramesExportOpts<'_>,
     out_root: &Path,
     export_frames: &[FrameInfo],
     raster_results: Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)>,
     is_png: bool,
-) -> (Vec<SplitFrameExportItem>, Vec<(String, (f64, f64, f64, f64))>) {
+) -> (Vec<SplitFrameExportItem>, Vec<PdfFrameCrop>) {
     let mut items = Vec::with_capacity(export_frames.len());
     let mut pdf_frame_args = Vec::with_capacity(export_frames.len());
     for (frame, (padded, stem, raster_res)) in export_frames.iter().zip(raster_results) {
@@ -2900,16 +3361,24 @@ fn assemble_split_frame_items(
         };
         let pdf_path = if opts.export_pdf {
             let pdf_target_str = out_root.join(format!("{stem}.pdf")).to_string_lossy().into_owned();
-            match export_pdf_impl(
-                opts.path_str,
-                &pdf_target_str,
-                opts.layout_arg,
-                opts.auto_rotate,
-                opts.theme,
-                Some(padded),
-                opts.font_path,
-                opts.ctb_path,
-                opts.grid,
+            match export_pdf_with_scale_bbox(
+                &PdfExportOpts {
+                    path: opts.path_str,
+                    out_path: &pdf_target_str,
+                    layout: opts.layout_arg,
+                    auto_rotate: opts.auto_rotate,
+                    theme: opts.theme,
+                    bbox_opt: Some(padded),
+                    font_path: opts.font_path,
+                    ctb_path: opts.ctb_path,
+                    coord_grid: opts.grid,
+                    layers: None,
+                    physical: false,
+                    stb_layers: None,
+                    shx_dir: None,
+                    lines_merge: false,
+                },
+                Some((frame.bbox[0], frame.bbox[1], frame.bbox[2], frame.bbox[3])),
             ) {
                 Ok(_) => Some(pdf_target_str),
                 Err(e) => {
@@ -2920,12 +3389,13 @@ fn assemble_split_frame_items(
         } else {
             None
         };
-        let label = frame
-            .drawing_title
-            .clone()
-            .or_else(|| frame.drawing_no.clone())
-            .unwrap_or_else(|| format!("Frame_{}", frame.index));
-        pdf_frame_args.push((label, padded));
+        pdf_frame_args.push(split_frame_pdf_crop(
+            frame.drawing_title.as_deref(),
+            frame.drawing_no.as_deref(),
+            frame.index,
+            padded,
+            frame.bbox,
+        ));
         items.push(SplitFrameExportItem {
             index: frame.index,
             bbox: frame.bbox,
@@ -2950,7 +3420,7 @@ fn finalize_split_frames_manifest(
     detected: FramesOutput,
     out_root: &Path,
     items: Vec<SplitFrameExportItem>,
-    pdf_frame_args: &[(String, (f64, f64, f64, f64))],
+    pdf_frame_args: &[PdfFrameCrop],
 ) -> Result<SplitFramesOutcome, crate::CadError> {
     let all_pdf = out_root.join("frames_all.pdf");
     let frames_json = out_root.join("frames.json");
@@ -2958,16 +3428,16 @@ fn finalize_split_frames_manifest(
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
     let combined_pdf_path = if opts.export_pdf && !pdf_frame_args.is_empty() {
         let all_pdf_str = all_pdf.to_string_lossy().into_owned();
-        match export_pdf_frames(
-            opts.path_str,
-            &all_pdf_str,
-            opts.layout_arg,
-            opts.auto_rotate,
-            opts.theme,
-            pdf_frame_args,
-            opts.font_path,
-            opts.ctb_path,
-        ) {
+        match export_pdf_frame_crops(&PdfFrameCropsOpts {
+            path_str: opts.path_str,
+            out_path_str: &all_pdf_str,
+            layout_arg: opts.layout_arg,
+            auto_rotate: opts.auto_rotate,
+            theme_str: opts.theme,
+            frames: pdf_frame_args,
+            font_path: opts.font_path,
+            ctb_path: opts.ctb_path,
+        }) {
             Ok(outcome) => {
                 pdf_missing_glyphs = outcome.missing_glyphs.clone();
                 pdf_degraded_reasons = outcome.degraded_reasons.clone();
@@ -2989,6 +3459,7 @@ fn finalize_split_frames_manifest(
         frame_count: items.len(),
         total_frames_detected: detected.total_frames_detected,
         frames_truncated: detected.frames_truncated,
+        frame_review_candidates: detected.frame_review_candidates,
         frames_json_path: frames_json_str,
         combined_pdf_path,
         pdf_missing_glyphs,
@@ -3146,6 +3617,42 @@ fn split_frames_export_impl(
     .map_err(String::from)
 }
 
+struct UnifiedPdfCtx<'a> {
+    path_str: &'a str,
+    layout_arg: &'a str,
+    auto_rotate: bool,
+    theme: &'a str,
+    ctb_path: Option<&'a str>,
+    font_path: Option<&'a str>,
+}
+
+impl UnifiedPdfCtx<'_> {
+    fn export_custom(
+        &self,
+        custom_pdf: &str,
+        frames: &[PdfFrameCrop],
+    ) -> Result<Option<(String, Option<crate::render::MissingGlyphsReport>, Vec<String>)>, crate::CadError> {
+        if frames.is_empty() {
+            return Ok(None);
+        }
+        let outcome = export_pdf_frame_crops(&PdfFrameCropsOpts {
+            path_str: self.path_str,
+            out_path_str: custom_pdf,
+            layout_arg: self.layout_arg,
+            auto_rotate: self.auto_rotate,
+            theme_str: self.theme,
+            frames,
+            font_path: self.font_path,
+            ctb_path: self.ctb_path,
+        })?;
+        Ok(Some((
+            custom_pdf.to_string(),
+            outcome.missing_glyphs,
+            outcome.degraded_reasons,
+        )))
+    }
+}
+
 /// Unified sheet-frame detection + optional JPEG/PDF export backed by `detect_frames_rs`.
 #[allow(clippy::too_many_arguments)]
 pub fn export_frames_unified_rs(
@@ -3167,6 +3674,14 @@ pub fn export_frames_unified_rs(
             "InvalidArgs: combined PDF output '{target}' must be a file, but is a directory"
         ));
     }
+    let pdf_ctx = UnifiedPdfCtx {
+        path_str,
+        layout_arg,
+        auto_rotate,
+        theme,
+        ctb_path,
+        font_path,
+    };
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
         // A caller asking for a custom combined PDF does not require the
         // legacy frames_all.pdf copy in the per-frame output directory.
@@ -3190,33 +3705,24 @@ pub fn export_frames_unified_rs(
         let mut pdf_missing_glyphs = split.pdf_missing_glyphs.clone();
         let mut pdf_degraded_reasons = split.pdf_degraded_reasons.clone();
         if let Some(custom_pdf) = custom_pdf {
-            let pdf_args: Vec<(String, (f64, f64, f64, f64))> = split
+            let pdf_args: Vec<PdfFrameCrop> = split
                 .items
                 .iter()
                 .map(|it| {
-                    let label = it
-                        .drawing_title
-                        .clone()
-                        .or_else(|| it.drawing_no.clone())
-                        .unwrap_or_else(|| format!("Frame_{}", it.index));
                     let [x0, y0, x1, y1] = it.padded_bbox;
-                    (label, (x0, y0, x1, y1))
+                    split_frame_pdf_crop(
+                        it.drawing_title.as_deref(),
+                        it.drawing_no.as_deref(),
+                        it.index,
+                        (x0, y0, x1, y1),
+                        it.bbox,
+                    )
                 })
                 .collect();
-            if !pdf_args.is_empty() {
-                let outcome = export_pdf_frames(
-                    path_str,
-                    custom_pdf,
-                    layout_arg,
-                    auto_rotate,
-                    theme,
-                    &pdf_args,
-                    font_path,
-                    ctb_path,
-                )?;
-                combined_pdf_path = Some(custom_pdf.to_string());
-                pdf_missing_glyphs = outcome.missing_glyphs;
-                pdf_degraded_reasons = outcome.degraded_reasons;
+            if let Some((path, glyphs, reasons)) = pdf_ctx.export_custom(custom_pdf, &pdf_args)? {
+                combined_pdf_path = Some(path);
+                pdf_missing_glyphs = glyphs;
+                pdf_degraded_reasons = reasons;
             }
         }
         let frames: Vec<FrameInfo> = split.items.iter().map(|it| it.frame.clone()).collect();
@@ -3228,6 +3734,7 @@ pub fn export_frames_unified_rs(
             frame_count: split.frame_count,
             total_frames_detected: split.total_frames_detected,
             frames_truncated: split.frames_truncated,
+            frame_review_candidates: split.frame_review_candidates,
             frames,
             out_dir: Some(split.out_dir),
             frames_json_path: Some(split.frames_json_path),
@@ -3242,38 +3749,29 @@ pub fn export_frames_unified_rs(
     let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
     let combined_pdf_path = if let Some(custom_pdf) = custom_pdf {
-        let pdf_args: Vec<(String, (f64, f64, f64, f64))> = detected
+        let pdf_args: Vec<PdfFrameCrop> = detected
             .frames
             .iter()
             .map(|f| {
                 let [x0, y0, x1, y1] = f.bbox;
                 let px = (x1 - x0).abs() * 0.015;
                 let py = (y1 - y0).abs() * 0.015;
-                let label = f
-                    .drawing_title
-                    .clone()
-                    .or_else(|| f.drawing_no.clone())
-                    .unwrap_or_else(|| format!("Frame_{}", f.index));
-                (label, (x0 - px, y0 - py, x1 + px, y1 + py))
+                split_frame_pdf_crop(
+                    f.drawing_title.as_deref(),
+                    f.drawing_no.as_deref(),
+                    f.index,
+                    (x0 - px, y0 - py, x1 + px, y1 + py),
+                    f.bbox,
+                )
             })
             .collect();
-        if !pdf_args.is_empty() {
-            let outcome = export_pdf_frames(
-                path_str,
-                custom_pdf,
-                layout_arg,
-                auto_rotate,
-                theme,
-                &pdf_args,
-                font_path,
-                ctb_path,
-            )?;
-            pdf_missing_glyphs = outcome.missing_glyphs;
-            pdf_degraded_reasons = outcome.degraded_reasons;
-            Some(custom_pdf.to_string())
-        } else {
-            None
-        }
+        pdf_ctx
+            .export_custom(custom_pdf, &pdf_args)?
+            .map(|(path, glyphs, reasons)| {
+                pdf_missing_glyphs = glyphs;
+                pdf_degraded_reasons = reasons;
+                path
+            })
     } else {
         None
     };
@@ -3286,6 +3784,7 @@ pub fn export_frames_unified_rs(
         frame_count: detected.frame_count,
         total_frames_detected: detected.total_frames_detected,
         frames_truncated: detected.frames_truncated,
+        frame_review_candidates: detected.frame_review_candidates,
         frames: detected.frames,
         out_dir: None,
         frames_json_path: None,
@@ -3294,6 +3793,35 @@ pub fn export_frames_unified_rs(
         pdf_degraded_reasons,
         items: Vec::new(),
     })
+}
+
+pub fn validate_cad_dir_path(cad_dir: &str) -> Result<(), crate::CadError> {
+    let trimmed = cad_dir.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let cad_root = Path::new(trimmed);
+    if cad_root.exists() && !cad_root.is_dir() {
+        return Err(crate::CadError::invalid_args(format!(
+            "export-cad-dir '{trimmed}' must be a directory, but is not a directory"
+        )));
+    }
+    if cad_root.join("frames.json").is_dir() {
+        return Err(crate::CadError::invalid_args(format!(
+            "split-frame CAD manifest '{trimmed}/frames.json' must be a file, but is a directory"
+        )));
+    }
+    if let Some(bad_parent) = cad_root
+        .ancestors()
+        .skip(1)
+        .find(|anc| !anc.as_os_str().is_empty() && anc.exists() && !anc.is_dir())
+    {
+        return Err(crate::CadError::invalid_args(format!(
+            "export-cad-dir parent '{}' exists and is not a directory",
+            bad_parent.display()
+        )));
+    }
+    Ok(())
 }
 
 fn normalize_cad_export_format(cad_format: &str) -> Result<(&'static str, bool), crate::CadError> {
@@ -3321,26 +3849,20 @@ struct FrameCadInputs<'a> {
     doc: &'a CadDocument,
     active_br_h: Handle,
     is_model: bool,
+    views: Option<&'a crate::frame_viewports::FrameViews<'a>>,
+    paper_defaults: &'a [Handle],
     ent_boxes: &'a [(Handle, Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)],
 }
 
-/// Clone `doc` and prune every entity outside the frame's padded bbox, preserving referenced
-/// non-layout block definitions. The caller writes the returned document.
-fn isolated_frame_document(
-    inputs: &FrameCadInputs<'_>,
+fn prune_frame_entities(
+    sub_doc: &mut CadDocument,
+    active_br_h: Handle,
     keep_handles: &HashSet<Handle>,
-    doomed_handles: &[Handle],
-    ext_min: (f64, f64),
-    ext_max: (f64, f64),
-) -> CadDocument {
-    let mut sub_doc: CadDocument = inputs.doc.clone();
-    if sub_doc.version < DxfVersion::AC1021 {
-        sub_doc.version = DxfVersion::AC1027;
-    }
+) {
     // Preserve non-layout block definitions referenced by kept inserts while pruning all
     // top-level entities outside the frame (active layout, other layouts, orphan entities)
     // and any UnknownEntity that did not fall into this frame.
-    let layout_br_handles: HashSet<Handle> = crate::collect_layouts(&sub_doc)
+    let layout_br_handles: HashSet<Handle> = crate::collect_layouts(sub_doc)
         .into_iter()
         .map(|(_, h)| h)
         .collect();
@@ -3355,7 +3877,7 @@ fn isolated_frame_document(
             block_def_ent_handles.extend(br.entity_handles.iter().copied());
         }
     }
-    let mut doomed_set: HashSet<Handle> = doomed_handles.iter().copied().collect();
+    let mut doomed_set = HashSet::new();
     for e in sub_doc.entities() {
         let h = e.common().handle;
         if keep_handles.contains(&h) {
@@ -3367,17 +3889,31 @@ fn isolated_frame_document(
             doomed_set.insert(h);
         }
     }
-    for &dh in &doomed_set {
-        sub_doc.remove_entity(dh);
-    }
-    crate::writeback::purge_dangling_handles(&mut sub_doc, &doomed_set);
+    // acadrust updates object ownership, layout.viewports and the active viewport together.
+    sub_doc.remove_entities(doomed_set.iter().copied());
+    crate::writeback::purge_dangling_handles(sub_doc, &doomed_set);
     for br in sub_doc.block_records.iter_mut() {
-        if br.handle == inputs.active_br_h {
+        if br.handle == active_br_h {
             br.entity_handles.retain(|h| keep_handles.contains(h));
         } else if layout_br_handles.contains(&br.handle) {
             br.entity_handles.retain(|h| !doomed_set.contains(h));
         }
     }
+}
+
+/// Clone `doc` and prune every entity outside the frame's bbox and selected viewports, preserving
+/// referenced non-layout block definitions. The caller writes and verifies the returned document.
+fn isolated_frame_document(
+    inputs: &FrameCadInputs<'_>,
+    keep_handles: &HashSet<Handle>,
+    ext_min: (f64, f64),
+    ext_max: (f64, f64),
+) -> CadDocument {
+    let mut sub_doc: CadDocument = inputs.doc.clone();
+    if sub_doc.version < DxfVersion::AC1021 {
+        sub_doc.version = DxfVersion::AC1027;
+    }
+    prune_frame_entities(&mut sub_doc, inputs.active_br_h, keep_handles);
     if ext_min.0.is_finite()
         && ext_min.1.is_finite()
         && ext_max.0.is_finite()
@@ -3396,7 +3932,7 @@ fn isolated_frame_document(
     sub_doc
 }
 
-/// Write one standalone native `.dwg`/`.dxf` file for `frame`. Returns `(cad_path, error)`.
+/// Write one standalone native `.dwg`/`.dxf` file for `frame` and verify viewport/model readback.
 fn write_isolated_frame_cad(
     inputs: &FrameCadInputs<'_>,
     frame: &FrameInfo,
@@ -3421,7 +3957,11 @@ fn write_isolated_frame_cad(
     let out_file_str = out_file.to_string_lossy().into_owned();
 
     let mut keep_handles: HashSet<Handle> = HashSet::new();
-    let mut doomed_handles: Vec<Handle> = Vec::new();
+    let deps = inputs.views.map(|v| v.select(frame.bbox)).transpose();
+    if let Ok(Some(selected)) = &deps {
+        selected.retain(&mut keep_handles);
+    }
+    keep_handles.extend(inputs.paper_defaults.iter().copied());
     let mut ext_min = (f64::INFINITY, f64::INFINITY);
     let mut ext_max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     for &(h, rot_b_opt, raw_b_opt) in inputs.ent_boxes {
@@ -3436,12 +3976,10 @@ fn write_isolated_frame_cad(
                 ext_max.0 = ext_max.0.max(rb.2);
                 ext_max.1 = ext_max.1.max(rb.3);
             }
-        } else {
-            doomed_handles.push(h);
         }
     }
 
-    let mut sub_doc = isolated_frame_document(inputs, &keep_handles, &doomed_handles, ext_min, ext_max);
+    let mut sub_doc = isolated_frame_document(inputs, &keep_handles, ext_min, ext_max);
     if Path::new(inputs.path_str)
         .extension()
         .and_then(|e| e.to_str())
@@ -3452,31 +3990,35 @@ fn write_isolated_frame_cad(
     if is_dwg {
         crate::writeback::sanitize_doc_for_dwg_write(&mut sub_doc);
     }
-    let write_res = crate::writeback::publish_document_checked(
-        &out_file,
-        is_dwg,
-        crate::writeback::PublishMode::Replace,
-        Some(crate::writeback::SourceGuard {
-            path: Path::new(inputs.path_str),
-            version: None,
-        }),
-        &sub_doc,
-        |_reread| Ok(()),
-    );
+    let write_res = deps.map_err(crate::CadError::from).and_then(|selection| {
+        let selected = selection.unwrap_or_default();
+        crate::writeback::publish_document_checked_typed(
+            &out_file,
+            is_dwg,
+            crate::writeback::PublishMode::Replace,
+            Some(crate::writeback::SourceGuard {
+                path: Path::new(inputs.path_str),
+                version: None,
+            }),
+            &sub_doc,
+            |reread| selected.verify(inputs.doc, reread, inputs.active_br_h),
+        )
+    });
     match write_res {
         Ok(_) => (Some(out_file_str), None),
-        Err(e) => (None, Some(e)),
+        Err(e) => (None, Some(String::from(e))),
     }
 }
 
 /// Export standalone `.dwg`/`.dxf` files for each frame into `job.export_cad_dir`, attaching
 /// `cad_path` to the matching `items` (creating CAD-only items when there are none).
 /// Returns the normalized format (`"dwg"` / `"dxf"`).
-fn write_frame_cad_files(
+pub fn write_frame_cad_files(
     job: &FrameCadExportJob<'_>,
     items: &mut Vec<SplitFrameExportItem>,
 ) -> Result<&'static str, crate::CadError> {
     let (fmt, is_dwg) = normalize_cad_export_format(job.cad_format)?;
+    validate_cad_dir_path(job.export_cad_dir)?;
     let export_cad_dir = job.export_cad_dir;
     let cad_root = Path::new(export_cad_dir);
     fs::create_dir_all(cad_root).map_err(|e| {
@@ -3497,11 +4039,23 @@ fn write_frame_cad_files(
     let rad = -job.ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
-    // Precompute rotated and raw bboxes for all entities in active layout once.
+    let views = crate::frame_viewports::FrameViews::build(
+        &doc_arc,
+        &layout_ents,
+        &layer_states,
+        if do_rot { (cos_a, sin_a) } else { (1., 0.) },
+    );
+    let mut paper_defaults = Vec::new();
     let mut ent_boxes: Vec<(Handle, Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)> =
         Vec::with_capacity(layout_ents.len());
     for &e in &layout_ents {
         let h = e.common().handle;
+        if let EntityType::Viewport(vp) = e {
+            if vp.id == 1 {
+                paper_defaults.push(h);
+            }
+            continue;
+        }
         let rot_b = crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, cos_a, sin_a, do_rot);
         let raw_b = if do_rot {
             crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, 1.0, 0.0, false)
@@ -3515,6 +4069,8 @@ fn write_frame_cad_files(
         doc: &doc_arc,
         active_br_h,
         is_model,
+        views: views.as_ref(),
+        paper_defaults: &paper_defaults,
         ent_boxes: &ent_boxes,
     };
 
@@ -3556,27 +4112,35 @@ fn write_frame_cad_files(
     Ok(fmt)
 }
 
-/// Attach standalone per-frame `.dwg`/`.dxf` exports to a standard split-frames outcome
-/// (`render --split-frames --export-cad-dir`). The split manifest in `out_dir` owns the output
-/// plan; CAD files are additional artifacts for the same frame set (#918).
+/// Fail when any frame in `items` failed standalone CAD export, preserving valid siblings (#922).
+pub fn check_frame_cad_failures(
+    items: &[SplitFrameExportItem],
+    fmt: &str,
+    cad_dir: &str,
+) -> Result<(), crate::CadError> {
+    let failed = items.iter().filter(|item| item.cad_path.is_none()).count();
+    if failed == 0 {
+        return Ok(());
+    }
+    let errors: Vec<_> = items
+        .iter()
+        .filter(|item| item.cad_path.is_none())
+        .map(|it| format!("frame {}: {}", it.index, it.error.as_deref().unwrap_or("no CAD output")))
+        .collect();
+    Err(crate::CadError::runtime(format!(
+        "Failed to export {failed} of {} {fmt} frames to '{cad_dir}': {}",
+        items.len(),
+        errors.join("; ")
+    )))
+}
+
+/// Attach standalone per-frame `.dwg`/`.dxf` exports to a standard split-frames outcome.
 pub fn export_split_frames_cad(
     job: &FrameCadExportJob<'_>,
     items: &mut Vec<SplitFrameExportItem>,
 ) -> Result<&'static str, crate::CadError> {
     let fmt = write_frame_cad_files(job, items)?;
-    // Never silently succeed (exit 0) when CAD export failed for all frames (or produced zero CAD files).
-    let cad_ok_cnt = items.iter().filter(|it| it.cad_path.is_some()).count();
-    let cad_err_msgs: Vec<String> = items
-        .iter()
-        .filter_map(|it| it.error.as_ref().map(|e| format!("frame {}: {e}", it.index)))
-        .collect();
-    if !items.is_empty() && cad_ok_cnt == 0 && !cad_err_msgs.is_empty() {
-        return Err(crate::CadError::runtime(format!(
-            "Failed to export any {fmt} frame to '{}': {}",
-            job.export_cad_dir,
-            cad_err_msgs.join("; ")
-        )));
-    }
+    check_frame_cad_failures(items, fmt, job.export_cad_dir)?;
     Ok(fmt)
 }
 
@@ -3629,29 +4193,33 @@ pub fn export_frames_unified_with_cad_rs(
     if outcome.out_dir.is_none() {
         outcome.out_dir = Some(cad_dir_str.to_string());
     }
-    let frames_json = Path::new(cad_dir_str).join("frames.json");
-    let json_text = serde_json::to_string_pretty(&outcome)
-        .map_err(|e| format!("Failed serializing frames.json: {e}"))?;
-    fs::write(&frames_json, json_text)
-        .map_err(|e| format!("Failed writing frames.json: {e}"))?;
-    if outcome.frames_json_path.is_none() {
-        outcome.frames_json_path = Some(frames_json.to_string_lossy().into_owned());
-    }
-
-    // Never silently succeed (exit 0) when CAD export failed for all frames (or produced zero CAD files).
-    let cad_ok_cnt = outcome.items.iter().filter(|it| it.cad_path.is_some()).count();
-    let cad_err_msgs: Vec<String> = outcome
+    outcome.ok &= outcome
         .items
         .iter()
-        .filter_map(|it| it.error.as_ref().map(|e| format!("frame {}: {e}", it.index)))
-        .collect();
-    if !outcome.items.is_empty() && cad_ok_cnt == 0 && !cad_err_msgs.is_empty() {
-        return Err(format!(
-            "Failed to export any {fmt} frame to '{cad_dir_str}': {}",
-            cad_err_msgs.join("; ")
-        ));
+        .all(|item| item.cad_path.is_some() && item.error.is_none());
+    let cad_manifest = Path::new(cad_dir_str).join("frames.json");
+    let json_text = serde_json::to_string_pretty(&outcome)
+        .map_err(|e| format!("Failed serializing frames.json: {e}"))?;
+    fs::write(&cad_manifest, &json_text)
+        .map_err(|e| format!("Failed writing frames.json: {e}"))?;
+    if let Some(ref primary_manifest) = outcome.frames_json_path {
+        let primary_path = Path::new(primary_manifest);
+        let write_primary = match (
+            std::fs::canonicalize(primary_path),
+            std::fs::canonicalize(cad_dir_str),
+        ) {
+            (Ok(a), Ok(b)) => a != b.join("frames.json"),
+            _ => primary_path != cad_manifest.as_path(),
+        };
+        if write_primary {
+            fs::write(primary_path, &json_text)
+                .map_err(|e| format!("Failed updating frames.json: {e}"))?;
+        }
+    } else {
+        outcome.frames_json_path = Some(cad_manifest.to_string_lossy().into_owned());
     }
 
+    check_frame_cad_failures(&outcome.items, fmt, cad_dir_str).map_err(|e| e.to_string())?;
     Ok(outcome)
 }
 
@@ -5960,6 +6528,418 @@ mod tests {
         let tiled = [member.bbox];
         assert!(passes_frame_geometry_filter(&member, 500.0, 4_000_000.0, &tiled));
         assert!(!passes_frame_geometry_filter(&member, 500.0, 4_000_000.0, &[]));
+    }
+
+    // ---- Issue #917: sparse sheets in a same-size arrangement -------------------------
+
+    fn sheet_bbox(s: f64, ox: f64, oy: f64, col: f64, row: f64) -> (f64, f64, f64, f64) {
+        // 841x594 (A1 landscape) slots on a 1000 x 800 pitch, scaled and translated.
+        let x0 = ox + (col * 1000.0) * s;
+        let y0 = oy + (row * 800.0) * s;
+        (x0, y0, x0 + 841.0 * s, y0 + 594.0 * s)
+    }
+
+    fn sparse(bbox: (f64, f64, f64, f64), inner_content: usize) -> SparseSheetCandidate {
+        SparseSheetCandidate {
+            bbox,
+            gate: SheetGateFailure::SparseContent,
+            inner_content,
+        }
+    }
+
+    /// Scales from micro-units to survey-sized coordinates, each with a far origin, so the
+    /// arrangement rules are proven scale/translation free (no absolute epsilon).
+    const ARRANGEMENT_SCALES: [(f64, f64); 4] =
+        [(1e-6, 3e-3), (1.0, 0.0), (1.0, -5e5), (1e6, 4.2e11)];
+
+    #[test]
+    fn test_sparse_middle_sheet_is_peer_of_confirmed_neighbours_at_all_scales() {
+        for (s, o) in ARRANGEMENT_SCALES {
+            let b = |c: f64| sheet_bbox(s, o, o, c, 0.0);
+            // [3,2,3]: outer sheets confirmed themselves, middle one is sparse.
+            let v = classify_sparse_sheet_candidates(&[b(0.0), b(2.0)], &[sparse(b(1.0), 3)], None);
+            assert_eq!(v, [SparseSheetVerdict::PeerOfConfirmedSheet], "scale {s}");
+            // [2,3,2]: only the middle confirmed; both ends are rescued from it.
+            let v = classify_sparse_sheet_candidates(
+                &[b(1.0)],
+                &[sparse(b(0.0), 3), sparse(b(2.0), 3)],
+                None,
+            );
+            assert!(v.iter().all(|x| *x == SparseSheetVerdict::PeerOfConfirmedSheet), "{v:?}");
+            // A long sparse run resolves transitively, independent of candidate order.
+            let v = classify_sparse_sheet_candidates(
+                &[b(0.0)],
+                &[sparse(b(4.0), 1), sparse(b(3.0), 1), sparse(b(2.0), 2), sparse(b(1.0), 1)],
+                None,
+            );
+            assert!(v.iter().all(|x| x.is_rescued()), "scale {s}: {v:?}");
+            // Column arrangement (sheets stacked vertically) is the same rule on the other axis.
+            let c = |r: f64| sheet_bbox(s, o, o, 0.0, r);
+            let v = classify_sparse_sheet_candidates(&[c(0.0)], &[sparse(c(1.0), 2)], None);
+            assert_eq!(v, [SparseSheetVerdict::PeerOfConfirmedSheet], "scale {s}");
+        }
+    }
+
+    #[test]
+    fn test_touching_and_portrait_peers_are_accepted() {
+        for (s, o) in ARRANGEMENT_SCALES {
+            let a = (o, o, o + 841.0 * s, o + 594.0 * s);
+            // Shared drawn edge (zero gap) is adjacency, not overlap.
+            let touching = (a.2, a.1, a.2 + 841.0 * s, a.3);
+            let v = classify_sparse_sheet_candidates(&[a], &[sparse(touching, 2)], None);
+            assert_eq!(v, [SparseSheetVerdict::PeerOfConfirmedSheet], "scale {s}");
+            // Same paper turned to portrait in the same row is still the same sheet size.
+            let portrait = (a.2 + 100.0 * s, a.1, a.2 + 694.0 * s, a.1 + 841.0 * s);
+            let v = classify_sparse_sheet_candidates(&[a], &[sparse(portrait, 2)], None);
+            assert_eq!(v, [SparseSheetVerdict::PeerOfConfirmedSheet], "scale {s}");
+        }
+    }
+
+    #[test]
+    fn test_sparse_rectangles_without_sheet_evidence_are_reported_not_rescued() {
+        for (s, o) in ARRANGEMENT_SCALES {
+            let a = sheet_bbox(s, o, o, 0.0, 0.0);
+            let w = 841.0 * s;
+            let h = 594.0 * s;
+            // Ordinary room rectangle beside a real sheet: different size.
+            let room = (a.2 + 50.0 * s, a.1, a.2 + 450.0 * s, a.1 + 300.0 * s);
+            // A size step of 5% is not the same template.
+            let near_size = (a.2 + 100.0 * s, a.1, a.2 + 100.0 * s + w * 1.05, a.3);
+            // Same size but a whole sheet-wide hole away.
+            let far = (a.2 + w * 1.5, a.1, a.2 + w * 2.5, a.3);
+            // Same size, staggered by 70% of the height: not the same row.
+            let staggered = (a.2 + 100.0 * s, a.1 + 0.7 * h, a.2 + 100.0 * s + w, a.3 + 0.7 * h);
+            // Same size, half overlapping the confirmed sheet.
+            let overlapping = (a.0 + 0.5 * w, a.1, a.2 + 0.5 * w, a.3);
+            // Same size, adjacent, but empty (an unused template slot).
+            let empty = sheet_bbox(s, o, o, 0.0, -1.0);
+            let pending = [
+                sparse(room, 1),
+                sparse(near_size, 2),
+                sparse(far, 2),
+                sparse(staggered, 2),
+                sparse(overlapping, 2),
+                sparse(empty, 0),
+            ];
+            let v = classify_sparse_sheet_candidates(&[a], &pending, None);
+            assert_eq!(
+                v,
+                [
+                    SparseSheetVerdict::NoSameSizeSheet,
+                    SparseSheetVerdict::NoSameSizeSheet,
+                    SparseSheetVerdict::NotAdjacentToSheet,
+                    SparseSheetVerdict::NotAdjacentToSheet,
+                    SparseSheetVerdict::OverlapsSheet,
+                    SparseSheetVerdict::NoInnerContent,
+                ],
+                "scale {s}"
+            );
+            assert!(v.iter().all(|x| x.review_reason().is_some()));
+        }
+    }
+
+    #[test]
+    fn test_small_details_below_area_floor_stay_silent() {
+        let a = sheet_bbox(1.0, 0.0, 0.0, 0.0, 0.0);
+        let detail = SparseSheetCandidate {
+            bbox: (900.0, 0.0, 1000.0, 60.0),
+            gate: SheetGateFailure::BelowAreaThreshold,
+            inner_content: 4,
+        };
+        let v = classify_sparse_sheet_candidates(&[a], &[detail], None);
+        assert_eq!(v, [SparseSheetVerdict::BelowAreaThreshold]);
+        assert_eq!(v[0].review_reason(), None);
+        assert!(!v[0].is_rescued());
+    }
+
+    #[test]
+    fn test_anchor_free_layout_requires_every_entity_inside_paper_sheets() {
+        for (s, o) in ARRANGEMENT_SCALES {
+            let b = |c: f64| sheet_bbox(s, o, o, c, 0.0);
+            let pending = [sparse(b(0.0), 2), sparse(b(1.0), 1), sparse(b(2.0), 2)];
+            let inside: Vec<(f64, f64, f64, f64)> = (0..3)
+                .flat_map(|i| {
+                    let bb = b(i as f64);
+                    let p = (bb.0 + 100.0 * s, bb.1 + 300.0 * s);
+                    [bb, (p.0, p.1, p.0, p.1)]
+                })
+                .collect();
+            let v = classify_sparse_sheet_candidates(&[], &pending, Some(inside.as_slice()));
+            assert!(
+                v.iter().all(|x| *x == SparseSheetVerdict::SheetLayoutCoversContent),
+                "scale {s}: {v:?}"
+            );
+
+            // One wall line outside the boxes refutes the "these are the sheets" proof.
+            let mut with_wall = inside.clone();
+            let bb = b(0.0);
+            with_wall.push((bb.0, bb.1 - 300.0 * s, b(2.0).2, bb.1 - 300.0 * s));
+            let v = classify_sparse_sheet_candidates(&[], &pending, Some(with_wall.as_slice()));
+            assert!(
+                v.iter().all(|x| *x == SparseSheetVerdict::ContentOutsideSheetLayout),
+                "scale {s}: {v:?}"
+            );
+
+            // Without complete entity rows the proof is not attempted.
+            let v = classify_sparse_sheet_candidates(&[], &pending, None);
+            assert!(v.iter().all(|x| *x == SparseSheetVerdict::NoSameSizeSheet));
+
+            // A single sparse sheet is no arrangement.
+            let v = classify_sparse_sheet_candidates(&[], &pending[..1], Some(&inside[..2]));
+            assert_eq!(v, [SparseSheetVerdict::NoSameSizeSheet]);
+        }
+    }
+
+    #[test]
+    fn test_anchor_free_layout_rejects_non_paper_room_rows() {
+        // Three identical 4000 x 3000 rooms sharing walls, each labelled once, nothing else:
+        // the row is contiguous and self-contained, but 4:3 is not a drawing paper format.
+        for s in [1e-3, 1.0, 1e4] {
+            let room = |i: f64| (i * 4000.0 * s, 0.0, (i + 1.0) * 4000.0 * s, 3000.0 * s);
+            let pending = [sparse(room(0.0), 1), sparse(room(1.0), 1), sparse(room(2.0), 1)];
+            let content: Vec<_> = (0..3).map(|i| room(i as f64)).collect();
+            let v = classify_sparse_sheet_candidates(&[], &pending, Some(content.as_slice()));
+            assert!(v.iter().all(|x| !x.is_rescued()), "scale {s}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn test_standard_paper_aspect_table() {
+        for asp in [841.0 / 594.0, 420.0 / 297.0, 11.0 / 8.5, 17.0 / 11.0, 36.0 / 24.0] {
+            assert!(is_exact_paper_format_aspect(asp), "{asp}");
+            assert!(is_standard_paper_aspect(asp), "{asp}");
+        }
+        // 4:3 is within the loose guard band of ANSI 1.294 but is not a paper format.
+        assert!(is_standard_paper_aspect(4.0 / 3.0));
+        assert!(!is_exact_paper_format_aspect(4.0 / 3.0));
+        for asp in [1.0, 2.0, f64::NAN, f64::INFINITY] {
+            assert!(!is_exact_paper_format_aspect(asp), "{asp}");
+            assert!(!is_standard_paper_aspect(asp), "{asp}");
+        }
+    }
+
+    fn build_sheet_row_doc(counts: &[usize], s: f64, origin: f64) -> CadDocument {
+        use acadrust::entities::{Circle, LwPolyline, LwVertex, Text};
+        use acadrust::Vector3;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        for (i, &n) in counts.iter().enumerate() {
+            let x = origin + i as f64 * 1000.0 * s;
+            let y = origin;
+            let mut frame = LwPolyline::new();
+            frame.is_closed = true;
+            frame.vertices = vec![
+                LwVertex::from_coords(x, y),
+                LwVertex::from_coords(x + 841.0 * s, y),
+                LwVertex::from_coords(x + 841.0 * s, y + 594.0 * s),
+                LwVertex::from_coords(x, y + 594.0 * s),
+            ];
+            doc.add_entity(EntityType::LwPolyline(frame)).unwrap();
+            doc.add_entity(EntityType::Circle(Circle::from_coords(
+                x + 350.0 * s,
+                y + 150.0 * s,
+                0.0,
+                25.0 * (i as f64 + 1.0) * s,
+            )))
+            .unwrap();
+            for j in 0..n {
+                let label = if j == 0 {
+                    format!("SHEET-0{}", i + 1)
+                } else {
+                    format!("PLAN-{j}")
+                };
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(label, Vector3::new(x + 100.0 * s, y + (300.0 + j as f64 * 45.0) * s, 0.0))
+                        .with_height(24.0 * s),
+                ))
+                .unwrap();
+            }
+        }
+        doc
+    }
+
+    /// Detect frames and assert one frame per sheet, in order, each owning exactly its
+    /// own `SHEET-0n` label at its own position (not just `frame_count >= 1`).
+    fn assert_every_sheet_split(counts: &[usize], s: f64, origin: f64) {
+        let doc = build_sheet_row_doc(counts, s, origin);
+        let probe = crate::ProbeInfo::default();
+        let ins = inspect_doc_rs("issue917.dxf", &doc, probe, "Model", false).unwrap();
+        let fr = detect_frames_from_loaded("issue917.dxf", &doc, &ins, "Model", false).unwrap();
+        let ctx = format!("counts={counts:?} scale={s} origin={origin}");
+        assert_eq!(fr.frame_count, counts.len(), "{ctx}");
+        assert_eq!(fr.total_frames_detected, counts.len(), "{ctx}");
+        assert!(!fr.frames_truncated, "{ctx}");
+        assert!(fr.frame_review_candidates.is_empty(), "{ctx}: {:?}", fr.frame_review_candidates);
+        for (i, f) in fr.frames.iter().enumerate() {
+            let x0 = origin + i as f64 * 1000.0 * s;
+            let tol = 1e-6 * (841.0 * s).max(x0.abs());
+            assert!((f.bbox[0] - x0).abs() <= tol, "{ctx}: frame {i} bbox {:?}", f.bbox);
+            assert!((f.width - 841.0 * s).abs() <= tol, "{ctx}: frame {i}");
+            assert_eq!(f.text_count, counts[i], "{ctx}: frame {i}");
+            let own: Vec<&TextItem> = ins
+                .texts
+                .iter()
+                .filter(|t| t.text.starts_with("SHEET-"))
+                .filter(|t| t.cx >= f.bbox[0] && t.cx <= f.bbox[2] && t.cy >= f.bbox[1] && t.cy <= f.bbox[3])
+                .collect();
+            assert_eq!(own.len(), 1, "{ctx}: frame {i} labels");
+            assert_eq!(own[0].text, format!("SHEET-0{}", i + 1), "{ctx}: frame {i}");
+        }
+    }
+
+    #[test]
+    fn test_issue_917_sparse_sheets_in_same_size_row_are_all_split() {
+        for (s, origin) in [(1.0, 0.0), (1000.0, 0.0), (1.0, 1.0e6)] {
+            for counts in [[3, 2, 3], [2, 3, 2], [3, 3, 3], [3, 1, 1], [2, 2, 2], [1, 1, 1]] {
+                assert_every_sheet_split(&counts, s, origin);
+            }
+        }
+    }
+
+    #[test]
+    fn test_issue_917_room_row_inside_walls_is_not_split_into_sheets() {
+        use acadrust::entities::{Line, LwPolyline, LwVertex, Text};
+        use acadrust::Vector3;
+
+        // Three identical sqrt(2) rooms sharing walls, one label each, plus the outer wall
+        // lines 240 mm outside them: plan content, not a sheet set.
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        for i in 0..3 {
+            let x = i as f64 * 4200.0;
+            let mut room = LwPolyline::new();
+            room.is_closed = true;
+            room.vertices = vec![
+                LwVertex::from_coords(x, 0.0),
+                LwVertex::from_coords(x + 4200.0, 0.0),
+                LwVertex::from_coords(x + 4200.0, 2970.0),
+                LwVertex::from_coords(x, 2970.0),
+            ];
+            doc.add_entity(EntityType::LwPolyline(room)).unwrap();
+            doc.add_entity(EntityType::Text(
+                Text::with_value(format!("ROOM-{i}"), Vector3::new(x + 1800.0, 1400.0, 0.0))
+                    .with_height(300.0),
+            ))
+            .unwrap();
+        }
+        for y in [-240.0, 2970.0 + 240.0] {
+            doc.add_entity(EntityType::Line(Line::from_coords(-240.0, y, 0.0, 12840.0, y, 0.0)))
+                .unwrap();
+        }
+        let probe = crate::ProbeInfo::default();
+        let ins = inspect_doc_rs("rooms.dxf", &doc, probe, "Model", false).unwrap();
+        let fr = detect_frames_from_loaded("rooms.dxf", &doc, &ins, "Model", false).unwrap();
+        assert_eq!(fr.frame_count, 1, "rooms must not become sheets: {:?}", fr.frames.iter().map(|f| f.bbox).collect::<Vec<_>>());
+        assert!(fr.frames[0].width > 3.0 * 4200.0 - 1.0, "{:?}", fr.frames[0].bbox);
+    }
+
+    /// Two touching A1 slots in a row (or stacked in a column) at scale `s` and offset
+    /// `o`, holding `labels` as `(text, x, y, height)` in unscaled sheet units.
+    fn detect_touching_pair(vertical: bool, labels: &[(&str, f64, f64, f64)], s: f64, o: f64) -> FramesOutput {
+        use acadrust::entities::{LwPolyline, LwVertex, Text};
+        use acadrust::Vector3;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        for i in 0..2 {
+            let (dx, dy) = if vertical { (0.0, i as f64 * 594.0) } else { (i as f64 * 841.0, 0.0) };
+            let (x, y) = (o + dx * s, o + dy * s);
+            let mut frame = LwPolyline::new();
+            frame.is_closed = true;
+            frame.vertices = vec![
+                LwVertex::from_coords(x, y),
+                LwVertex::from_coords(x + 841.0 * s, y),
+                LwVertex::from_coords(x + 841.0 * s, y + 594.0 * s),
+                LwVertex::from_coords(x, y + 594.0 * s),
+            ];
+            doc.add_entity(EntityType::LwPolyline(frame)).unwrap();
+        }
+        for &(t, x, y, h) in labels {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(t, Vector3::new(o + x * s, o + y * s, 0.0)).with_height(h * s),
+            ))
+            .unwrap();
+        }
+        let ins = inspect_doc_rs("pair.dxf", &doc, crate::ProbeInfo::default(), "Model", false).unwrap();
+        detect_frames_from_loaded("pair.dxf", &doc, &ins, "Model", false).unwrap()
+    }
+
+    fn frame_bboxes(fr: &FramesOutput) -> Vec<([f64; 4], &str)> {
+        fr.frames.iter().map(|f| (f.bbox, f.source.as_str())).collect()
+    }
+
+    #[test]
+    fn test_issue_917_empty_touching_slot_near_neighbor_text_is_not_rescued() {
+        // Only the first sheet is populated. Its last label is short enough that its whole
+        // glyph box stays inside that sheet, yet its centre falls in the empty neighbour's 1%
+        // search padding: padded ownership would credit it to the empty slot and rescue it.
+        let row = [("LEFT-0", 120.0, 300.0, 10.0), ("LEFT-1", 400.0, 300.0, 10.0), ("2", 834.0, 300.0, 10.0)];
+        let col = [("LOW-0", 120.0, 100.0, 10.0), ("LOW-1", 400.0, 300.0, 10.0), ("2", 400.0, 587.0, 5.0)];
+        for (s, o) in [(1.0, 0.0), (1000.0, 0.0), (1.0, 1.0e6)] {
+            for (vertical, labels) in [(false, &row), (true, &col)] {
+                let ctx = format!("vertical={vertical} s={s} o={o}");
+                let fr = detect_touching_pair(vertical, labels, s, o);
+                assert_eq!(fr.frame_count, 1, "{ctx}: empty touching slot must stay rejected: {:?}", frame_bboxes(&fr));
+                let kept = fr.frames[0].bbox;
+                let tol = 1e-6 * (841.0 * s).max(o.abs());
+                assert!((kept[0] - o).abs() <= tol && (kept[1] - o).abs() <= tol, "{ctx}: {kept:?}");
+                assert!((kept[2] - (o + 841.0 * s)).abs() <= tol, "{ctx}: {kept:?}");
+                assert!((kept[3] - (o + 594.0 * s)).abs() <= tol, "{ctx}: {kept:?}");
+                assert_eq!(fr.frames[0].text_count, 3, "{ctx}: the edge label belongs to the populated sheet");
+                // The empty slot is reported for review, never silently dropped.
+                let review = &fr.frame_review_candidates;
+                assert_eq!(review.len(), 1, "{ctx}: {review:?}");
+                let (ex, ey) = if vertical { (o, o + 594.0 * s) } else { (o + 841.0 * s, o) };
+                assert!((review[0].bbox[0] - ex).abs() <= tol && (review[0].bbox[1] - ey).abs() <= tol, "{ctx}: {review:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_issue_917_sparse_slot_with_own_label_at_shared_edge_is_still_rescued() {
+        // Positive control: the second slot's single label lies inside its own sheet just past
+        // the shared edge, so it is genuine evidence and the sparse slot is still split out.
+        let labels = [
+            ("LEFT-0", 120.0, 300.0, 10.0),
+            ("LEFT-1", 400.0, 300.0, 10.0),
+            ("LEFT-2", 600.0, 300.0, 10.0),
+            ("R", 845.0, 300.0, 10.0),
+        ];
+        for (s, o) in [(1.0, 0.0), (1000.0, 0.0), (1.0, 1.0e6)] {
+            let fr = detect_touching_pair(false, &labels, s, o);
+            let ctx = format!("s={s} o={o}");
+            assert_eq!(fr.frame_count, 2, "{ctx}: {:?}", frame_bboxes(&fr));
+            assert!(fr.frame_review_candidates.is_empty(), "{ctx}: {:?}", fr.frame_review_candidates);
+            let tol = 1e-6 * (841.0 * s).max(o.abs());
+            let mut xs: Vec<f64> = fr.frames.iter().map(|f| f.bbox[0]).collect();
+            xs.sort_by(f64::total_cmp);
+            assert!((xs[0] - o).abs() <= tol && (xs[1] - (o + 841.0 * s)).abs() <= tol, "{ctx}: {xs:?}");
+        }
+    }
+
+    #[test]
+    fn test_inner_text_count_owns_only_text_centres_strictly_inside() {
+        for (s, o) in [(1.0, 0.0), (1000.0, 0.0), (1.0, 1.0e6)] {
+            let sheet = (o + 841.0 * s, o, o + 1682.0 * s, o + 594.0 * s);
+            let at = |x: f64, y: f64| text_at(o + x * s, o + y * s, 10.0 * s);
+            let cases = [
+                (at(836.9, 300.0), 0, "centre in the neighbour, inside the 1% pad"),
+                (at(841.0, 300.0), 0, "centre exactly on the shared edge"),
+                (at(1682.0, 300.0), 0, "centre exactly on the outer edge"),
+                (at(1200.0, 0.0), 0, "centre exactly on the bottom edge"),
+                (at(1690.0, 300.0), 0, "centre in the outer 1% pad"),
+                (at(845.0, 300.0), 1, "centre just inside"),
+                (at(1200.0, 300.0), 1, "interior"),
+            ];
+            for (t, want, what) in cases {
+                assert_eq!(inner_text_count(std::slice::from_ref(&t), sheet), want, "{what} s={s} o={o}");
+            }
+        }
+        assert_eq!(inner_text_count(&[], (0.0, 0.0, 10.0, 10.0)), 0);
+        // Degenerate and NaN sheets own nothing.
+        assert_eq!(inner_text_count(&[text_at(5.0, 5.0, 1.0)], (5.0, 0.0, 5.0, 10.0)), 0);
+        assert_eq!(inner_text_count(&[text_at(5.0, 5.0, 1.0)], (f64::NAN, 0.0, 10.0, 10.0)), 0);
     }
 
     #[test]

@@ -487,6 +487,8 @@ export const zhCN: Messages = {
     roomNumber: (n) => `房间 ${n}`,
     area: '面积',
     roomsHint: '查找房间时会自动封闭门洞，请对照图纸核对结果。',
+    highlighted: (n) => `图纸上已高亮全部 ${count(n)} 个图块`,
+    notAllShown: (shown, total) => `共 ${count(total)} 个，图纸上只能显示 ${count(shown)} 个。引用前请人工核对这一行。`,
   },
   check: {
     loading: '正在检查尺寸',

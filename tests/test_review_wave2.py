@@ -158,7 +158,6 @@ def test_15_5_reject_invalid_domain_theme_and_nonfinite_numeric_params(tmp_path)
         ("diff", str(dxf), str(dxf), "--tol", "NaN", "--json"),
         ("render", str(dxf), "-o", str(tmp_path / "r.png"), "--theme", "bogus", "--json"),
         ("query", str(dxf), "--like-bbox", "0,0,100,100", "--min-score", "2.0", "--json"),
-        ("overlay-check", str(dxf), str(dxf), "--clash-tol", "-1", "--json"),
     ]
     for argv in cases:
         proc = run_cli(*argv)
@@ -214,20 +213,22 @@ def test_15_9_context_applied_distinguishes_effective_vs_saved_only(tmp_path):
 
 
 def test_15_10_hidden_domain_context_flags(tmp_path):
-    """#15.10: domain subcommands accept --context/--save-context; retired --profile rejected."""
+    """#15.10: audit domain profiles accept --context; retired legacy subcommands and --profile are rejected."""
     dxf = _make_framed_dxf(tmp_path / "dom.dxf")
     ctx = json.dumps({"domain": "aec"})
-    for sub, extra in [
-        ("axes", [str(dxf)]),
-        ("cross-check", [str(dxf)]),
-        ("overlay-check", [str(dxf), str(dxf)]),
-        ("pmi", [str(dxf)]),
-    ]:
-        p = run_cli(sub, *extra, "--context", ctx, "--json")
-        assert p.returncode == 0, f"{sub} failed: {p.stderr}"
+    for dom in ("aec", "mcad"):
+        p = run_cli("audit", str(dxf), "--domain", dom, "--context", ctx, "--json")
+        assert p.returncode == 0, f"audit --domain {dom} failed: {p.stderr}"
         assert json.loads(p.stdout)["context_applied"]["context"]["domain"] == "aec"
 
-    assert run_cli("mcp", "--profile", "extended").returncode != 0
+    for retired in (
+        ("axes", str(dxf)),
+        ("cross-check", str(dxf)),
+        ("overlay-check", str(dxf), str(dxf)),
+        ("pmi", str(dxf)),
+        ("mcp", "--profile", "extended"),
+    ):
+        assert run_cli(*retired).returncode != 0, f"retired command should fail: {retired}"
 
 
 def test_15_11_nonfinite_bbox_rejected(tmp_path):

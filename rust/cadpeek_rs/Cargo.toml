@@ -89,6 +89,8 @@ polygonize-eval = ["engine-eval", "cad-scene-ir/polygonize-eval"]
 # Opt-in feature to embed a user-supplied OFL subset CJK font (<= 5 MiB) via
 # MAIYULAO_EMBED_CJK_FONT=/path/to/subset.ttf without bloating default releases.
 embedded-cjk-font = []
+# Experimental multi-threaded vello_cpu raster backend (off in default release builds; opt-in for parity tests).
+vello-experimental = ["dep:vello_cpu"]
 
 [build-dependencies]
 miniz_oxide = "0.9"
@@ -98,7 +100,7 @@ sha2 = "0.11.3"
 getrandom = "0.4"
 miniz_oxide = { version = "0.9", optional = true }
 sha2 = { version = "0.11.3", optional = true }
-acadrust = { workspace = true, features = ["render", "export"] }
+acadrust = { workspace = true, features = ["render-compile"] }
 cad-enablers = { path = "../crates/cad-enablers" }
 cad-json-projection = { path = "../crates/cad-json-projection" }
 cad-kernel = { path = "../crates/cad-kernel" }
@@ -134,10 +136,10 @@ geo = { version = "0.34.0", default-features = false }
 rustc-hash = "2"
 skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
 tempfile = { workspace = true }
 tiny-skia = "0.12"
-vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"], optional = true }
 kurbo = "0.13.2"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 cavalier_contours = "0.9.0"

@@ -12,8 +12,9 @@ ezdxf = pytest.importorskip("ezdxf")
 
 
 def invoke(path, *args, command="measure", **env):
+    cli_args = [cad_bin(), "measure", path, "--loops", "--json", *args] if command == "loops" else [cad_bin(), command, path, "--json", *args]
     return json.loads(subprocess.check_output(
-        [cad_bin(), command, path, "--json", *args],
+        cli_args,
         env=dict(os.environ, **env), timeout=30))
 
 
@@ -470,6 +471,35 @@ def test_verified_junctions_and_nested_boundaries(tmp_path, case, reverse):
         if action == "loops":
             assert sorted(r["area"] for r in data["loops"]) == pytest.approx(expected)
             assert all(r["measurement"]["sample_source_ref"] for r in data["loops"])
+
+
+@pytest.mark.parametrize("angle", [0, 27, 45, 64])
+def test_layer_spline_partition_without_trace(tmp_path, monkeypatch, angle):
+    doc = ezdxf.new("R2010", units=4)
+    doc.layers.add("CUT")
+    block = doc.blocks.new("FACES")
+    block.add_open_spline([(0, 25), (50, -25), (100, 25)], degree=2)
+    block.add_line((0, 25), (100, 25))
+    block.add_line((50, -5), (50, 30))
+    # Force an isolated layer job. Rotation makes adjacent faces overlap in bbox.
+    block.add_line((-2, 10), (102, 10), dxfattribs={"layer": "CUT"})
+    doc.modelspace().add_blockref("FACES", (0, 0), dxfattribs={"rotation": angle})
+    path = tmp_path / "partition.dxf"
+    doc.saveas(path)
+    for name in ("MAIYULAO_TRACE_JSONL", "CADPEEK_TRACE_JSONL"):
+        monkeypatch.delenv(name, raising=False)
+    args = (path, "--layout", "Model", "--no-rotate")
+    plain = invoke(*args, RAYON_NUM_THREADS="1")
+    trace = tmp_path / "layers.jsonl"
+    traced = invoke(*args, MAIYULAO_TRACE_JSONL=str(trace), RAYON_NUM_THREADS="1")
+    assert any(e["node"] == "area.loops_summary" and e["data"]["restitch_layers"] > 0
+               for e in map(json.loads, trace.read_text().splitlines()))
+    assert plain["by_layer"] == traced["by_layer"]
+    assert plain["by_layer"] == invoke(*args, RAYON_NUM_THREADS="8")["by_layer"]
+    areas = {row["layer"]: row["closed_area"] for row in plain["by_layer"]}
+    # Area between y = (x - 50)^2 / 100 and y = 25.
+    assert areas["0"] == plain["total_net_area"] == pytest.approx(2 * 100 * 25 / 3)
+    assert areas["CUT"] == 0
 
 
 @pytest.mark.parametrize("kind", ["lw", "classic", "mixed", "duplicate"])

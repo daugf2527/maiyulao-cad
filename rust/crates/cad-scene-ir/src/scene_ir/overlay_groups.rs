@@ -110,6 +110,32 @@ impl Job<'_> {
     }
 }
 
+pub(super) const MAX_OVERLAY_INTERVALS: usize = 16;
+
+/// Whether `batched_curve_union` runs out of intervals on rings of these lengths.
+/// This assumes that later unions retain no points. Retained points only shorten
+/// an interval, so the real sweep never gets further: `true` proves that it fails.
+pub(super) fn sweep_must_fail(
+    lengths: &[usize],
+    mut remaining: usize,
+    flushes: usize,
+    limit: usize,
+) -> bool {
+    let mut used = flushes;
+    for &n in lengths {
+        if n > remaining {
+            used += 1;
+            if used >= MAX_OVERLAY_INTERVALS || n > limit {
+                crate::cad_trace!("area.overlay_refused", "flushes" => flushes, "rings" => lengths.len());
+                return true;
+            }
+            remaining = limit;
+        }
+        remaining -= n;
+    }
+    false
+}
+
 pub(super) fn evaluate(
     nodes: &[&ContourNode],
     stats: &mut OverlayError,
@@ -245,6 +271,30 @@ pub(super) fn evaluate(
         }
     }
     Some((total, count, curved))
+}
+
+#[test]
+fn sweep_refusal_at_its_extremes() {
+    // Nothing to place, or only empty rings, never needs another interval.
+    assert!(!sweep_must_fail(&[], 0, 0, 0));
+    assert!(!sweep_must_fail(&[0, 0], 0, 0, 0));
+    // A ring fits exactly, or is longer than any interval.
+    assert!(!sweep_must_fail(&[4], 4, 0, 4));
+    assert!(sweep_must_fail(&[5], 4, 0, 4));
+    // Sixteen full intervals fit; a seventeenth does not.
+    let full = [4; MAX_OVERLAY_INTERVALS + 1];
+    assert!(!sweep_must_fail(&full[1..], 4, 0, 4));
+    assert!(sweep_must_fail(&full, 4, 0, 4));
+    // Earlier flushes count against the same sixteen intervals.
+    let last = MAX_OVERLAY_INTERVALS - 1;
+    assert!(!sweep_must_fail(&[4, 4], 4, last - 1, 4));
+    assert!(sweep_must_fail(&[4, 4], 4, last, 4));
+    assert!(!sweep_must_fail(&[4], 4, last, 4));
+    // Retained points only shrink the current interval; the next one is empty.
+    assert!(!sweep_must_fail(&[3], 2, last - 1, 4));
+    assert!(sweep_must_fail(&[3], 2, last, 4));
+    // Counts at the top of usize neither overflow nor refuse.
+    assert!(!sweep_must_fail(&[usize::MAX, 1], usize::MAX, 0, usize::MAX));
 }
 
 #[test]

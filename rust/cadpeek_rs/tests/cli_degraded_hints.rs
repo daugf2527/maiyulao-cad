@@ -416,7 +416,7 @@ fn public_samples_keep_hint_invariants() {
     }
 }
 
-/// 隐藏 CLI 旧别名 loops / stats 在 blocked 与 missing 合成宿主上：结果根对象带 degraded_reasons，
+/// 核心动词 measure --loops / measure 在 blocked 与 missing 合成宿主上：结果根对象带 degraded_reasons，
 /// 且满足 check_object 不变量（degraded_hints 紧跟其后、逐条对应）
 #[test]
 fn legacy_loops_and_stats_carry_hints() {
@@ -424,9 +424,12 @@ fn legacy_loops_and_stats_carry_hints() {
     let root = tmp.path();
     for (name, host) in stage_synthetic(root) {
         let file = path_str(&host);
-        for verb in ["loops", "stats"] {
-            let tag = format!("cli {name} {verb}");
-            let v = cli_json(&tag, &[verb, file, "--json"], root);
+        for (label, args) in [
+            ("measure --loops", vec!["measure", file, "--loops", "--json"]),
+            ("measure", vec!["measure", file, "--json"]),
+        ] {
+            let tag = format!("cli {name} {label}");
+            let v = cli_json(&tag, &args, root);
             let obj = v
                 .as_object()
                 .unwrap_or_else(|| panic!("{tag}: result is not an object"));

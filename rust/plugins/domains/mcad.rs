@@ -1,6 +1,6 @@
 //! Pluggable MCAD (Mechanical Manufacturing PMI) semantic engine.
 //!
-//! Structured manufacturing information extraction (`maiyulao-cad pmi` / `audit --domain mcad` / MCP `cad_pmi`):
+//! Structured manufacturing information extraction (`maiyulao-cad audit --domain mcad` / MCP `cad_pmi`):
 //! 1. **GD&T Feature Control Frame (FCF) Parser**:
 //!    Decodes native AutoCAD `EntityType::Tolerance` (`{\Fgdt;...}` + `%%v` + `^J` composite frames)
 //!    across all 14 ASME Y14.5 / ISO 1101 geometric characteristics & material modifiers (`Ⓜ`/`Ⓛ`/`Ⓟ`/`⌀`),

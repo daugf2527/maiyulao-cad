@@ -250,7 +250,7 @@ def test_real_paperspace_viewport_and_multipage_pdf(tmp_path: Path):
     if futu is not None:
         pdf_all = tmp_path / "futu_all.pdf"
         res = subprocess.run(
-            [str(BIN), "pdf", str(futu), "-o", str(pdf_all), "--layout", "all", "--json"],
+            [str(BIN), "render", str(futu), "-o", str(pdf_all), "--layout", "all", "--json"],
             capture_output=True,
             text=True,
             check=True,

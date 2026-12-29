@@ -7,7 +7,6 @@
 //! - title-block metadata (`DWG NO` / `TITLE` / `SCALE` labels and their adjacent values)
 //! - discipline from drawing-number prefix or title keyword
 //! - sheet role (general notes / schedule / plan / detail)
-//! - global design parameters (concrete, rebar, seismic grade, general tolerance)
 //! - door / window / equipment schedule rows
 //! - equipment tag + rating mentions
 //! - detail callouts and defined detail labels
@@ -19,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_sidecar::project_graph::{
-    normalize_sheet_no, DetailCallout, EquipmentMention, GlobalDesignParam, ProjectLexiconHooks,
+    normalize_sheet_no, DetailCallout, EquipmentMention, ProjectLexiconHooks,
     ScheduleDefinition, SheetFacts, SheetText,
 };
 
@@ -31,7 +30,6 @@ pub fn project_lexicon_hooks() -> cad_sidecar::project_graph::ProjectLexiconHook
         title_metadata: extract_title_metadata,
         discipline: infer_discipline,
         sheet_role: classify_sheet_role,
-        global_params: extract_global_params,
         schedule_definitions: extract_schedule_definitions,
         equipment_mentions: extract_equipment_mentions,
         detail_callouts: extract_detail_callouts,
@@ -191,92 +189,6 @@ fn classify_sheet_role(title: &str, texts: &[SheetText], has_native_table: bool)
     } else {
         "unknown".to_string()
     }
-}
-
-fn extract_global_params(sh: &SheetFacts<'_>) -> Vec<GlobalDesignParam> {
-    let mut out = Vec::new();
-    let is_notes_sheet = sh.role == "general_notes";
-    let mut seen = BTreeSet::new();
-
-    for item in sh.texts {
-        let s = &item.text;
-        let has_notes_cue = is_notes_sheet
-            || s.contains("混凝土")
-            || s.contains("CONCRETE")
-            || s.contains("钢筋")
-            || s.contains("REBAR")
-            || s.contains("抗震")
-            || s.contains("SEISMIC")
-            || s.contains("未注公差")
-            || s.contains("TOLERANCE");
-        if !has_notes_cue {
-            continue;
-        }
-        for cap in lex::concrete_grades(s) {
-            // Avoid mistaking window tag C15xx / C20xx for concrete strength unless concrete context present.
-            if is_notes_sheet || s.contains("混凝土") || s.contains("砼") || s.contains("CONCRETE") {
-                let val = cap.to_string();
-                if seen.insert(("concrete_grade".to_string(), val.clone())) {
-                    out.push(GlobalDesignParam {
-                        category: "concrete_grade".to_string(),
-                        name: "concrete_strength".to_string(),
-                        value: val,
-                        source_sheet: sh.drawing_no.to_string(),
-                        raw_text: s.clone(),
-                    });
-                }
-            }
-        }
-        for cap in lex::rebar_grades(s) {
-            let val = cap.to_string();
-            if seen.insert(("rebar_grade".to_string(), val.clone())) {
-                out.push(GlobalDesignParam {
-                    category: "rebar_grade".to_string(),
-                    name: "rebar_grade".to_string(),
-                    value: val,
-                    source_sheet: sh.drawing_no.to_string(),
-                    raw_text: s.clone(),
-                });
-            }
-        }
-        if let Some(cap) = lex::seismic_grade_zh(s) {
-            let val = cap.to_string();
-            if seen.insert(("seismic_grade".to_string(), val.clone())) {
-                out.push(GlobalDesignParam {
-                    category: "seismic_grade".to_string(),
-                    name: "seismic_grade".to_string(),
-                    value: val,
-                    source_sheet: sh.drawing_no.to_string(),
-                    raw_text: s.clone(),
-                });
-            }
-        }
-        if let Some(cap) = lex::seismic_grade_en(s) {
-            let val = cap.to_string();
-            if seen.insert(("seismic_grade".to_string(), val.clone())) {
-                out.push(GlobalDesignParam {
-                    category: "seismic_grade".to_string(),
-                    name: "seismic_grade".to_string(),
-                    value: val,
-                    source_sheet: sh.drawing_no.to_string(),
-                    raw_text: s.clone(),
-                });
-            }
-        }
-        for cap in lex::general_tolerances(s) {
-            let val = cap.replace(' ', "");
-            if seen.insert(("general_tolerance".to_string(), val.clone())) {
-                out.push(GlobalDesignParam {
-                    category: "general_tolerance".to_string(),
-                    name: "general_tolerance".to_string(),
-                    value: val,
-                    source_sheet: sh.drawing_no.to_string(),
-                    raw_text: s.clone(),
-                });
-            }
-        }
-    }
-    out
 }
 
 fn group_texts_into_rows(texts: &[SheetText]) -> Vec<Vec<&SheetText>> {

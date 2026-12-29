@@ -328,26 +328,20 @@ pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySamp
         .sum();
     let uniform = overlay_steps(if max_area > 0.0 { conic_area / max_area } else { 1.0 });
     let mut plan = OverlaySampling { uniform, weighted: None, estimated: 0 };
-    let mut count = 0usize;
     let mut weight = 0.0;
     for n in nodes {
         if let Some(a) = &n.arc {
-            count = count.saturating_add(uniform);
             weight += TAU * a.det().abs().cbrt();
         } else if let Some(segs) = &n.curve_segments {
             for seg in segs {
-                match seg {
-                    PolyCurveSeg::Arc(a) | PolyCurveSeg::Shallow(a, _) => {
-                        count = count.saturating_add(plan.arc_steps(a, false));
-                        weight += a.sweep.abs() * a.det().abs().cbrt();
-                    }
-                    PolyCurveSeg::Line(..) => count = count.saturating_add(1),
+                if let PolyCurveSeg::Arc(a) | PolyCurveSeg::Shallow(a, _) = seg {
+                    weight += a.sweep.abs() * a.det().abs().cbrt();
                 }
             }
-        } else {
-            count = count.saturating_add(n.pts.len());
         }
     }
+    // Both plans are admitted by the length of the rings they materialize.
+    let count = plan.total_samples(nodes);
     plan.estimated = count;
     // The area lost to n chords is bounded by |det| * angle^3 / (12 n^2).
     // Allocate n proportional to the cube root of that coefficient, retaining
@@ -356,18 +350,7 @@ pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySamp
         let area_floor = disjoint_area_floor(nodes).max(max_area);
         let factor = (weight / (12.0 * AREA_REL_ERROR * area_floor)).sqrt();
         plan.weighted = Some(factor);
-        plan.estimated = nodes.iter().fold(0usize, |sum, node| {
-            if let Some(a) = &node.arc {
-                sum.saturating_add(plan.arc_steps(a, true))
-            } else if let Some(segs) = &node.curve_segments {
-                segs.iter().fold(sum, |total, seg| total.saturating_add(match seg {
-                    PolyCurveSeg::Line(..) => 1,
-                    PolyCurveSeg::Arc(a) | PolyCurveSeg::Shallow(a, _) => plan.arc_steps(a, false),
-                }))
-            } else {
-                sum.saturating_add(node.pts.len())
-            }
-        });
+        plan.estimated = plan.total_samples(nodes);
         if plan.estimated > MAX_OVERLAY_CONIC_POINTS {
             crate::cad_trace!("area.large_component", "points" => plan.estimated,
                 "area_floor" => area_floor, "weight" => weight, "nodes" => nodes.len(),
