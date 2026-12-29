@@ -136,6 +136,7 @@ fn build_handoff_detail(
         "stroked_text_suspected": outcome.stroked_text_suspected,
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
+        "approximate_clips": outcome.approximate_clips,
         "scale_ratio": outcome.scale_ratio,
         "scale_source": outcome.scale_source,
         "is_nts": outcome.is_nts,
@@ -165,6 +166,17 @@ fn materialization_options(
         use_source_identity,
         recover_placements,
     })
+}
+
+/// Prepares a freshly materialized PDF document for publishing: restores the default
+/// SHX + BigFont on `Standard` (#850), then initializes lineage and persists recovery.
+fn finalize_pdf_export_doc(
+    doc: &mut CadDocument,
+    recovery: crate::drawing::lineage::pdf::Recovery,
+) -> Result<(), crate::CadError> {
+    crate::pdf_ingest::restore_pdf_export_standard_fonts(doc);
+    crate::drawing::lineage::initialize(doc)?;
+    recovery.persist(doc)
 }
 
 pub fn import_pdf_in_process(
@@ -253,8 +265,7 @@ pub fn import_pdf_in_process(
         .skipped_raster_images
         .saturating_add(image_report.skipped_images);
 
-    crate::drawing::lineage::initialize(&mut outcome.doc)?;
-    recovery.persist(&mut outcome.doc)?;
+    finalize_pdf_export_doc(&mut outcome.doc, recovery)?;
     let doc = outcome.doc;
     publish_document_checked(
         target,
@@ -304,6 +315,7 @@ pub fn import_pdf_in_process(
         "stroked_text_suspected": outcome.stroked_text_suspected,
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
+        "approximate_clips": outcome.approximate_clips,
         "stroked_text_rois": stroked_text_rois,
         "dimension_nonplot_layer": outcome.dimension_layer,
         "preserve_coincident_lines": preserve_coincident_lines,
@@ -378,6 +390,9 @@ pub(super) fn save_doc_as_in_process(
     crate::drawing::lineage::append(&mut doc, Some(opened.version), Vec::new())?;
     if is_pdf {
         doc.version = DxfVersion::AC1027;
+        // The cached PDF doc keeps `Standard` fonts cleared for inspection; restore the
+        // default SHX + BigFont on the materialized DWG/DXF copy only (#850).
+        crate::pdf_ingest::restore_pdf_export_standard_fonts(&mut doc);
     }
     let is_dwg = format == "dwg";
     crate::writeback::publish_document_checked_typed(

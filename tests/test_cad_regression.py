@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import cad_compare as compare
@@ -233,3 +234,162 @@ def test_lost_paint_is_not_a_reproduced_failure():
         compare.check_controls(old, {"replay": {code: checks}}, delta)[code]
         == "changed_failure"
     )
+
+
+def _journal(n, *, cap=None, drop_import=None, suppressed=None, end_fields=True):
+    """Synthetic model.jsonl rows and audit data for n LINE entities (#877).
+
+    cap keeps the first `cap` events of each stage and reports the rest in trace.end,
+    as the runtime does. drop_import removes one written event without reporting it.
+    """
+    data, rows, dropped = {"entities": []}, [], Counter()
+    for stage in ("pdf.mark", "pdf.import", "measure.contribution", "render.placement"):
+        for i in range(n):
+            if cap is not None and i >= cap:
+                dropped[stage] += 1
+                continue
+            if stage == "pdf.import" and i == drop_import:
+                continue
+            uid = f"{i:032x}"
+            detail = {
+                "pdf.mark": {"part": 0, "kind": "LINE"},
+                "pdf.import": {
+                    "part": 0,
+                    "kind": "LINE",
+                    "handle": f"{i + 64:X}",
+                    "lineage_id": f"{i:032X}",
+                },
+                "measure.contribution": {"reason": "line"},
+                "render.placement": {},
+            }[stage]
+            rows.append(
+                {
+                    "node": "trace.entity",
+                    "data": {"stage": stage, "source": uid, "detail": detail},
+                }
+            )
+    for i in range(n):
+        data["entities"].append(
+            {
+                "id": f"{i:032x}",
+                "parts": [
+                    {
+                        "part": 0,
+                        "pdf": {"kind": "LINE", "spans": 1},
+                        "outputs": [
+                            {
+                                "origin_kind": "LINE",
+                                "handle": f"{i + 64:X}",
+                                "lineage_id": f"{i:032X}",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    by_stage = dict(dropped) if suppressed is None else suppressed
+    end = {"ok": True}
+    if end_fields:
+        end["trace_entity_suppressed"] = sum(by_stage.values())
+        end["trace_entity_suppressed_by_stage"] = by_stage
+    rows.append({"node": "trace.end", "data": end})
+    measure = {"basis": {"by_reason": {"line": {"count": n}}}}
+    return rows, data, measure
+
+
+def test_cap_boundary_reconciles_complete_journals_exactly():
+    # 256 entities fit under the production cap, 257 are recorded in full.
+    for n, cap in ((256, 256), (257, None)):
+        rows, data, measure = _journal(n, cap=cap)
+        assert suite.reconcile(rows, data, measure) == {
+            "marks": n,
+            "imports": n,
+            "contributions": n,
+        }
+
+
+def test_capped_journal_is_incomplete_with_stage_and_count_never_a_mismatch():
+    rows, data, measure = _journal(257, cap=256)
+    with pytest.raises(suite.IncompleteTrace) as caught:
+        suite.reconcile(rows, data, measure)
+    assert caught.value.suppressed == {
+        "measure.contribution": 1,
+        "pdf.import": 1,
+        "pdf.mark": 1,
+        "render.placement": 1,
+    }
+    assert "pdf.import=1" in str(caught.value)
+    assert isinstance(caught.value, repro.ERRORS)
+    rec = {"errors": {}}
+    with suite.stage(rec, "trace"):
+        suite.reconcile(rows, data, measure)
+    assert rec["errors"]["trace"]["type"] == "IncompleteTrace"
+    assert rec["errors"]["trace"]["suppressed"]["pdf.mark"] == 1
+
+
+def test_drop_in_an_unreconciled_stage_still_withholds_a_verdict():
+    rows, data, measure = _journal(10, suppressed={"render.placement": 3})
+    with pytest.raises(suite.IncompleteTrace, match="render.placement=3"):
+        suite.reconcile(rows, data, measure)
+
+
+def test_real_missing_event_in_a_full_journal_is_still_a_mismatch():
+    for n in (256, 257):
+        rows, data, measure = _journal(n, drop_import=n - 1)
+        with pytest.raises(ValueError, match="identity mismatch") as caught:
+            suite.reconcile(rows, data, measure)
+        assert not isinstance(caught.value, suite.IncompleteTrace)
+    rows, data, measure = _journal(257)
+    measure["basis"]["by_reason"]["line"]["count"] = 256
+    with pytest.raises(ValueError, match="Contribution trace mismatch"):
+        suite.reconcile(rows, data, measure)
+
+
+def test_journal_that_does_not_state_its_drops_or_failed_is_not_a_result():
+    rows, data, measure = _journal(3, end_fields=False)
+    with pytest.raises(ValueError, match="does not state dropped"):
+        suite.reconcile(rows, data, measure)
+    rows, data, measure = _journal(3)
+    rows[-1]["data"]["ok"] = False
+    with pytest.raises(ValueError, match="Failed trace request"):
+        suite.reconcile(rows, data, measure)
+
+
+def test_traced_calls_ask_for_a_full_entity_record(tmp_path):
+    env = suite.traced(tmp_path / "model.jsonl")
+    assert env[suite.TRACE] == str(tmp_path / "model.jsonl")
+    assert env[suite.TRACE_ENTITY_LIMIT] == "full"
+
+
+def test_line_drawings_across_the_entity_cap_pass(tmp_path):
+    """#877: 256 and 257 LINE drawings both reconcile against the built CLI."""
+    binary = common.cad_bin()
+    script = (
+        "for(const n of [256,257]){const d=new cad.Drawing({units:'mm'});"
+        "for(let i=0;i<n;i++) d.line(0,i,100,i);"
+        "d.save('lines'+n+'.dwg');d.close();} return true;"
+    )
+    audit.cli(binary, "eval", "--workspace", tmp_path, "--code", script)
+    files = [tmp_path / f"lines{n}.dwg" for n in (256, 257)]
+    out = tmp_path / "out"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(Path(suite.__file__)),
+            "--bin",
+            binary,
+            "--out",
+            out,
+            "--fail-on-loss",
+            *files,
+        ],
+        check=False,
+        timeout=300,
+    )
+    data = compare.load_run(out)
+    assert result.returncode == 0, {k: v["errors"] for k, v in data.items()}
+    totals = sorted(
+        tuple(rec["trace"][k] for k in ("marks", "imports", "contributions"))
+        for rec in data.values()
+    )
+    assert totals == [(256, 256, 256), (257, 257, 257)]

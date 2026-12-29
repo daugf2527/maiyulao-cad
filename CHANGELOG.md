@@ -4,6 +4,39 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 修复
+
+- **`segmentRelations` 共线去重与输入顺序无关、不再填平间隙 (`#873`)**: 去重改为在两段实际重叠区间内按公共角平分线坐标系对称判定，并按规范顺序（长度优先、端点字典序）做贪心代表覆盖；每段只保留未被已保留代表在 `collinear_tol` 内覆盖的部分。修复仅改变绘制顺序时 `unique_len` 由 `1000` 变为 `1010.0000000125`、`0.0009` 间隙被计入实长（`unique_len > main_len`）、以及相距 `0.0036` 的近平行链被并查集传递合并成一条的问题。
+- **`segmentRelations` 端头短线按裁剪前原生长度判定，分区计长可加和 (`#880`)**: 此前 `collect_seg_vecs` 用 `bbox` 裁剪后的长度判断 `short_cap`，一条 1000 长的孤立直线在 80 宽窗口内会整段落入 `short_cap_len`、`unique_len` 降为 0，按手册剔除端头后分区漏计。现在端头候选只看线段原生长度，被窗口切短的长线仍计入 `main_*`/`unique_*`，各分区 `unique_len` 之和等于整图；裁剪信息单列 `clipped_count`/`clipped_len`/`clipped_src_len`，被裁成短段的长线单列 `clip_short_*`。端头候选再按裁剪前拓扑细分为 `short_cap_bridged_*`（两端均接同层横向线，真封口）、`short_cap_dangling_*`（仅一端相接）与 `short_cap_isolated_*`（孤立短线）；`against_layer` 参照线同样按原生长度判定，裁剪后的长参照线不再被丢弃。手册改为仅把 `short_cap_bridged_len` 当端头扣除。
+- **算量：`segmentRelations` 跨层匹配与双线配对改为在实际重叠区间内逐点求距 (`#875`)**：`against_matched_len` / `paired_face_len` 不再用伙伴线段两端的整体距离均值判定，而是在投影重叠区间内对有符号垂距（随沿线参数线性变化）与 `[min_gap, max_gap]` 双侧距离带求交并按交集长度累计；远超重叠区外延长的参考线不再被误判为 0，仅端点触及阈值的斜线也不再被整段计入，并正确处理部分匹配、反向绘制、穿过零距离与非零最小间距。
+- **`measure --xlsx` 与 `cad.exportXlsx` 合计行缓存值不再为 0 (`#876`)**: 自动合计行（`SUM` / `AVERAGE` / `COUNTA` / `MIN` / `MAX`）保留动态公式，同时按已写入明细以 Excel 引用语义（跳过文本/布尔/空白、按行序传播首个错误、`AVERAGE` 无数值为 `#DIV/0!`）计算并写入缓存结果；Summary 跨表合计改为按同一明细求值，保证 Summary、Layers/Blocks 合计与重算结果一致；无法预知结果的公式缓存为空串而非伪造的 `0`（openpyxl `data_only`、calamine 等不重算读取器不再误读为真实零，LibreOffice 会重算此类单元格）。
+- **`eval` 日志去重改为按原始记录判等 (`#887`)**: `console.*` 日志先按相邻原始行（含 `[warn]` / `[error]` 级别前缀）完全相等折叠计数，再压缩为预览；超过 240 字符的长行仅中段不同、或换行归一化后相同的不同记录不再被误折叠成 `[xN]`，只有真实重复才累加计数，末级截断也保留 `[xN]` 标记，条数与 2048 字节上限不变。
+- **CLI PDF 转 DWG/DXF 严格选页且拒绝无法兑现的选项 (`#898`)**: `render <in>.pdf -o <out>.dwg|.dxf` 改由共享的 `RenderRequest::validate_and_route()` 解析为 `RenderRoute::PdfImport`，不再在公共 `--bbox`/`--norm` 解析与 `cli.exit` 之前提前返回；`--layout` 只接受 `auto`（第 1 页）、`Page N` 或 `N`（`N >= 1`），`Page 0`、`Page X`、`all`、`Model` 等不再静默回退第 1 页，而是在写入前以 `INVALID_ARGS`（退出码 2）拒绝；该路径整页转换、不裁剪，`--bbox`/`--norm`（含非法值）以及 `--layer`/`--grid`/`--format`/`--save-context` 等光栅专属选项一律报错且不落盘；`flow.trajectory` 新增 `pdf_import.select`（请求与解析出的页码）、`pdf_import.region`（整页策略）与 `pdf_import.write`（实际写出页/总页数与格式）三个阶段。
+- **PDF 导入按填充规则与子路径方向生成 `HATCH` (`#897`)**：`f`/`B`/`W` 的非零绕数与 `f*`/`B*`/`W*` 的奇偶规则不再在导入时丢失。同向嵌套环（如 `36 36 216 108 re 108 54 72 72 re f`）的内环绕数为 2，现按 ISO 32000-2 §8.5.3.3 实填，`hatch_area` 由 2258.06 mm² 恢复为 2903.22 mm²；奇偶规则、反向内环、相交环、自交单环、镜像与多个不相连环均按规则解析为互不重叠的外环与孔，图案/渐变填充与裁剪路径同样携带规则。
+
+## [13.4.0] - 2026-12-28
+
+本版汇总 `v13.3.0` 之后的全部 47 项合入更新（含内嵌纯 Rust Web UI 演进、原生 Excel 算量与 QTO 桥接、RTree/HLOD 渲染加速、编译器/反编译器属性保真与多画图保存重构）：
+
+### Web UI 插件与 AI 算量 / Excel 原生导出
+
+- **内置纯 Rust Web 插件演进与多媒体提问 (`#798`, `#859`, `#839`)**: 集成纯 Rust `cad-web` Web UI 插件与 `maiyulao-cad web` 子命令；Web AI 对话新增图片、PDF 与文本文件附件提问能力；中英文 README 上线团团 AI 赞助接入说明。
+- **原生 Excel 公式工作簿导出与 QTO 算量桥接 (`#871`, `#865`, `#863`)**: `cad_eval` 与 `measure` CLI 新增基于 `rust_xlsxwriter` 的原生带公式 `.xlsx` 工作簿导出；新增纯几何 QTO 桥接辅助函数与 AI 算量实战指南；`query` / `cad_eval` 为 `HATCH` 提供分环边界、各环独立周长与顶点省略说明（`loops` / `vertices_omitted`）。
+
+### 渲染性能、SHX 字体与 PDF/DXF 恢复保真
+
+- **空间索引渲染提速与渐变/多段线/堆叠分数修复 (`#841`, `#833`, `#843`, `#840`, `#860`, `#872`)**: 消除二次构图并引入空间 RTree/HLOD/LOD/实例化与 vello 分批波次渲染；`cad-shx` 改用 `OnceLock` 懒加载并共享基础注册表覆盖层；修正反转/导入径向渐变方向、经典 2D 多段线分段线宽绘制及 MTEXT 堆叠分数横线/斜线；**填充不再触发缺少 SHX 字体的误报 (`#811`, `#872`)**：`HATCH` 不使用字体，`inspect` 与 `render`（PNG/PDF/SVG）不再因图中有填充就把未使用的文字样式计入 `missing_shx_fonts` 降级，文字/`SHAPE`/复杂线型仍照常告警，`query` 仍完整列出引用缺失字体。
+- **DXF 无表头符号表恢复与 PDF/表格保真 (`#857`, `#856`, `#858`, `#800`, `#794`, `#793`, `#789`, `#842`)**: 将 `acadrust` 升至 `d38da920`，`BLOCK_RECORD` 等符号表缺少 `0 TABLE` 表头时仍按表记录读入（修复 `recover02.dxf` 报 `EMPTY_DRAWING`），四维门禁报告保留全部硬失败明细（`fail_samples`）且夜间全量矩阵超时放宽至 45 分钟；PDF 导出与转换恢复 `Standard` SHX + BigFont 字体并保留文本透明度，填充 `ACAD_TABLE` `*T*` 匿名块；支持无块定义标注格式化文本、`query` 跨布局隐藏图层过滤、忽略遮罩后方单位注释及块属性纳入包围盒统计。
+
+### 绘图编译器、事务与反编译保真
+
+- **同一 `Drawing` 可重复保存、路径预检与 `toSpec()` 精确诊断 (`#807`, `#812`, `#813`, `#795`, `#862`, `#870`)**: 每次 `save()` 都写出完整图纸，可先后存 DXF 与 DWG，也可继续绘制后再存；路径/版本有误或缺少定义时修正后可对同一对象重试；超过 8 张或累计 50 万对象按最近未使用安全释放未修改已保存图纸（拒绝对象不计预算）；`checkSavePath` 先校验扩展名/重名/边界再建原生会话，避免路径错误误释其他已保存图；`toSpec()` 精确区分 `COACH_SPEC_SAVED` 与 `COACH_SPEC_STREAMED`；`block()` 统一校验并避免嵌套子块重复写入。
+- **LWPOLYLINE/TEXT/MTEXT/线型比例双向读写与关联填充重算 (`#830`, `#831`, `#854`, `#855`, `#861`, `#796`, `#815`, `#838`, `#824`, `#822`, `#787`, `#788`, `#790`, `#791`, `#792`, `#823`, `#825`, `#832`, `#844`, `#845`, `#846`)**: 支持实体线型比例、LWPOLYLINE 全局/分段线宽、TEXT 宽度因子/倾斜角/镜像、MTEXT 附着点与行距写回与反编译，新增 `EditTransaction.textStyle`；关联填充部分边界重算扩展至缩放、旋转、拉伸与混合变换；平面块阵列全格重放、插入/标注/填充/遮罩/表格线宽线型保留、空白表元、动态块可见性与 `-Z` 镜像支持、样条拟合末端切向与 B-spline 填充求值、`CoachError` 诊断与 Worker 往返校验，以及 AC1021 透明度保护与 R12/R14 DXF 兼容保存。
+
+### SDK、架构清理与门禁收敛
+
+- **npm 7 动词迁移、兼容保留与死代码清理 (`#827`, `#828`, `#826`)**: 将 npm SDK 与 `verify_standalone.py` 迁移至 7 个核心 CLI 动词并保持 `search()` 与非 `.pdf` `exportPdf()` 向后兼容；清理已核验无用的 Rust shim 与 PyO3 绑定并收紧 `P2` 架构门禁基线。
+
 ## [13.3.0] - 2026-12-28
 
 > 🎉 **1,000+ GitHub Stars 里程碑致谢**：`maiyulao-cad` 已正式突破 1,000 GitHub Stars！衷心感谢每一位贡献代码、提交 Issue 与测试样图的开发者及工程伙伴：[@yx-elite](https://github.com/yx-elite)、[@wcnzd](https://github.com/wcnzd)、[@suwubee](https://github.com/suwubee)、[@tqsJohn](https://github.com/tqsJohn)、[@shanliuling](https://github.com/shanliuling)、[@Kaleidoscope-XinFang](https://github.com/Kaleidoscope-XinFang)、[@asldja101](https://github.com/asldja101)、[@AXBIAO](https://github.com/AXBIAO)、[@dhb520cat](https://github.com/dhb520cat)、[@xieqing0918](https://github.com/xieqing0918)、[@liujiaqi222](https://github.com/liujiaqi222)、[@Levier007](https://github.com/Levier007)、[@mj8724](https://github.com/mj8724)、[@pipiguai87-alt](https://github.com/pipiguai87-alt)、[@kanalia7355](https://github.com/kanalia7355)，以及上游 [acadrust](https://github.com/hakanaktt/acadrust) / [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio) 与 [LINUX DO](https://linux.do) / QQ 交流群社区！

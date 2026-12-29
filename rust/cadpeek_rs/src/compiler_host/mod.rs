@@ -15,6 +15,7 @@ mod pdf_ai_handoff;
 pub mod pdf_import;
 mod render_call;
 mod room_measure;
+mod segment_relations;
 mod sketch_dm;
 mod sketch_solver;
 
@@ -87,6 +88,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "booleanPolygons",
     "path",
     "layoutLabels",
+    "exportXlsx",
     "dts",
     "help",
 ];
@@ -102,6 +104,8 @@ const NATIVE_METHODS: &[&str] = &[
     "compileDrawing",
     "importPdf",
     "drawingCreate",
+    "drawingUsage",
+    "checkSavePath",
     "commitEdit",
     "historyOp",
     "note",
@@ -113,6 +117,7 @@ const NATIVE_METHODS: &[&str] = &[
     "booleanPolygons",
     "cubicToBulges",
     "layoutLabels",
+    "exportXlsx",
     "dts",
     "sourceLine",
 ];
@@ -384,6 +389,23 @@ impl CadCompilerHost {
         resolve_relative(self.workspace.as_deref(), raw)
     }
 
+    /// Trace a drawing save like `compileDrawing`, with its output path as the argument.
+    fn record_save_step(
+        &mut self,
+        args: &[Value],
+        json_out: Option<&Value>,
+        err_str: Option<&str>,
+    ) {
+        let synthetic_args = vec![json!({}), args.first().cloned().unwrap_or(Value::Null)];
+        self.checkpoints.record_step(build_module_trace(
+            "compileDrawing",
+            &synthetic_args,
+            json_out,
+            None,
+            err_str,
+        ));
+    }
+
     fn resolve_str(&self, raw: &str) -> Result<String, String> {
         self.resolve_path(raw)
             .map(|p| p.to_string_lossy().into_owned())
@@ -571,6 +593,18 @@ impl CadCompilerHost {
                     .map(HostReturn::Json)
             }
             "drawingCreate" => self.handle_drawing_create(args),
+            "drawingUsage" => {
+                Ok(HostReturn::Json(drawing_session::Usage::of(self.sessions.values()).to_json()))
+            }
+            // The same check as `beginSave` on a session, for a drawing that has no session yet.
+            "checkSavePath" => {
+                let raw = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or("InvalidArgs: save(out, opts?) requires output path")?;
+                crate::drawing::new_target(&self.resolve_str(raw)?)?;
+                Ok(HostReturn::Json(json!({ "ok": true })))
+            }
             "historyOp" => self
                 .handle_history_op(args)
                 .map_err(edit_history::HistoryOpError::into_host_json),
@@ -594,6 +628,7 @@ impl CadCompilerHost {
             "layoutLabels" => label_layout::eval_layout_labels(args)
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
+            "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
             _ => Err(format!(
@@ -615,6 +650,21 @@ impl CadCompilerHost {
             .and_then(Value::as_str);
         crate::drawing::create_with_version_typed(spec, &out_path, ver_override)
             .map(HostReturn::Json)
+    }
+
+    fn handle_export_xlsx(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let out_raw =
+            req_arg_str(args, 0, "exportXlsx(outPath, spec)").map_err(crate::CadError::from)?;
+        let out_path = PathBuf::from(self.resolve_str(out_raw).map_err(crate::CadError::from)?);
+        let spec = args.get(1).ok_or_else(|| {
+            crate::CadError::invalid_args(
+                "exportXlsx(outPath, spec) requires a workbook spec object",
+            )
+        })?;
+        crate::xlsx_export::export_xlsx_spec(&out_path, spec, |raw| {
+            self.resolve_path(raw).map_err(crate::CadError::from)
+        })
+        .map(HostReturn::Json)
     }
 
     fn handle_history_op(
@@ -656,14 +706,11 @@ impl CadCompilerHost {
     }
 
     fn handle_drawing_create(&mut self, args: &[Value]) -> Result<HostReturn, String> {
-        if self.sessions.len() >= drawing_session::MAX_OPEN_SESSIONS {
+        if let Some(message) = drawing_session::Usage::of(self.sessions.values()).limit_message() {
             return Err(json!({
                 "code": "HEAP_LIMIT_EXCEEDED",
                 "name": "RangeError",
-                "message": format!(
-                    "too many open DrawingSession handles (max {}); call save() or close()",
-                    drawing_session::MAX_OPEN_SESSIONS
-                )
+                "message": message,
             })
             .to_string());
         }
@@ -887,6 +934,13 @@ impl CadVmHost for CadCompilerHost {
             return Err(format!("ReferenceError: unsupported native module '{module}'"));
         }
         let res = self.dispatch_module_call(method, &args);
+        if method == "checkSavePath" {
+            // A good path is no step of its own. A wrong one is traced like the save it stopped.
+            if let Err(e) = &res {
+                self.record_save_step(&args, None, Some(e.as_str()));
+            }
+            return res;
+        }
         let (json_out, open_summary, err_str) = match &res {
             Ok(HostReturn::Json(v)) => (Some(v), None, None),
             Ok(HostReturn::Handle { handle_id, .. }) => (
@@ -896,7 +950,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "sourceLine") {
+        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }
@@ -925,20 +979,12 @@ impl CadVmHost for CadCompilerHost {
                     "ReferenceError: DrawingSession handle '{handle_id}' not found"
                 ))
             };
-            if method == "save" {
-                let (json_out, err_str) = match &res {
-                    Ok(HostReturn::Json(v)) => (Some(v), None),
-                    Ok(HostReturn::Handle { .. }) => (None, None),
-                    Err(e) => (None, Some(e.as_str())),
+            if method == "save" || (method == "beginSave" && res.is_err()) {
+                let json_out = match &res {
+                    Ok(HostReturn::Json(v)) => Some(v),
+                    _ => None,
                 };
-                let synthetic_args = vec![json!({}), args.first().cloned().unwrap_or(Value::Null)];
-                self.checkpoints.record_step(build_module_trace(
-                    "compileDrawing",
-                    &synthetic_args,
-                    json_out,
-                    None,
-                    err_str,
-                ));
+                self.record_save_step(&args, json_out, res.as_ref().err().map(String::as_str));
             }
             return res;
         }
@@ -2205,6 +2251,305 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn linetype_scale_is_written_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_linetype_scale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("DASH_X", [5, -2.5]);
+d.line(0, 0, 100, 0, { linetype: "DASH_X", linetype_scale: 2 });
+d.line(0, 10, 100, 10, { linetype: "DASH_X" });
+d.circle(0, 50, 20, { linetype_scale: 0.5 });
+d.polyline([[0, 100], [50, 100], [50, 130]], { linetype: "DASH_X", linetype_scale: 3 });
+d.text(0, 150, "A", { height: 5, linetype_scale: 4 });
+d.ellipse([120, 50], 20, 10, { linetype: "DASH_X", linetype_scale: 1.5 });
+d.block("TAG", (b) => { b.line(0, 0, 10, 0, { linetype: "DASH_X", linetype_scale: 2.5 }); });
+d.insert("TAG", 150, 0);
+d.save("ltscale.dxf");
+const doc = cad.open("ltscale.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let path = dir.join("ltscale.dxf");
+        let doc = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
+        let mut scales: Vec<f64> = doc.entities().map(|e| e.common().linetype_scale).collect();
+        scales.sort_by(f64::total_cmp);
+        assert_eq!(scales, [0.5, 1.0, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0], "insert and the plain line keep 1; the block line keeps 2.5");
+
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let line = |head: &str, n: usize| code.lines().filter(|l| l.trim_start().starts_with(head)).nth(n).unwrap_or_else(|| panic!("no {head} #{n}: {code}"));
+        assert!(line("d.line(", 0).contains(r#"linetype: "DASH_X", linetype_scale: 2 }"#), "{code}");
+        assert!(!line("d.line(", 1).contains("linetype_scale"), "a scale of 1 stays unwritten: {code}");
+        assert!(line("d.circle(", 0).contains("linetype_scale: 0.5"), "{code}");
+        assert!(line("d.polyline(", 0).contains("linetype_scale: 3"), "{code}");
+        assert!(line("d.text(", 0).contains("linetype_scale: 4"), "{code}");
+        assert!(line("d.ellipse(", 0).contains("linetype_scale: 1.5"), "{code}");
+        assert!(line("b.line(", 0).contains("linetype_scale: 2.5"), "{code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+
+        // The scale changes the dashes in the render, and the replay draws them the same.
+        let plain = "const d = new cad.Drawing({ units: \"mm\" });\nd.linetype(\"DASH_X\", [5, -2.5]);\nd.line(0, 0, 100, 0, { linetype: \"DASH_X\" });\nd.save(\"plain.dxf\");\nreturn true;\n";
+        let scaled = "const d = new cad.Drawing({ units: \"mm\" });\nd.linetype(\"DASH_X\", [5, -2.5]);\nd.line(0, 0, 100, 0, { linetype: \"DASH_X\", linetype_scale: 2 });\nd.save(\"scaled.dxf\");\nconst doc = cad.open(\"scaled.dxf\", { layout: \"Model\", auto_rotate: false });\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n";
+        eval_cad_script(plain, &opts).unwrap_or_else(|e| panic!("plain failed: {e}"));
+        let scaled_code = eval_cad_script(scaled, &opts).unwrap_or_else(|e| panic!("scaled failed: {e}"));
+        let scaled_code = scaled_code["result"].as_str().expect("scaled code");
+        eval_cad_script(&format!("{scaled_code}\nd.save(\"scaled_replay.dxf\");\nreturn true;\n"), &opts)
+            .unwrap_or_else(|e| panic!("scaled replay failed: {e}"));
+        let png = |name: &str| {
+            let src = dir.join(format!("{name}.dxf"));
+            let out = dir.join(format!("{name}.png"));
+            crate::render::render_file_impl(
+                src.to_str().expect("utf-8 path"),
+                out.to_str().expect("utf-8 path"),
+                "Model",
+                false,
+                "light",
+                Some((-5.0, -5.0, 105.0, 5.0)),
+                400,
+                200,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("render {name}: {e}"));
+            std::fs::read(&out).expect("read png")
+        };
+        let (plain_png, scaled_png, replay_png) = (png("plain"), png("scaled"), png("scaled_replay"));
+        assert!(scaled_png == replay_png, "the replay must render like the original");
+        assert!(scaled_png != plain_png, "the scale must show in the render");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linetype_scale_rejects_bad_values_and_edits_in_place() {
+        let opts = CompilerEvalOpts::default();
+        for bad in ["0", "-1", "\"2\""] {
+            let script = format!("const d = new cad.Drawing({{ units: \"mm\" }});\nd.line(0, 0, 10, 0, {{ linetype_scale: {bad} }});\nreturn true;\n");
+            let err = eval_cad_script(&script, &opts).expect_err(bad).to_string();
+            assert!(err.contains("linetype_scale must be a finite number > 0"), "{bad}: {err}");
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_linetype_scale_json_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let src = dir.join("src.dxf");
+        let spec = json!({"units": "mm", "entities": [{"type": "line", "from": [0, 0], "to": [10, 0], "linetype_scale": 2}]});
+        crate::drawing::create(&spec, src.to_str().expect("utf-8 path")).expect("create with linetype_scale");
+        let bad = json!({"units": "mm", "entities": [{"type": "line", "from": [0, 0], "to": [10, 0], "linetype_scale": 0}]});
+        let err = crate::drawing::create(&bad, dir.join("bad.dxf").to_str().expect("utf-8 path")).expect_err("zero scale");
+        assert!(err.contains("linetype_scale must be a finite number > 0"), "{err}");
+
+        let doc = acadrust::DxfReader::from_file(&src).expect("open dxf").read().expect("read dxf");
+        let line = doc.entities().next().expect("one line");
+        assert_eq!(line.common().linetype_scale, 2.0);
+        let hex = format!("{:X}", line.common().handle.value());
+        let version = crate::cache_version::FileVersion::read(&src, None).expect("snapshot version");
+        let edits = json!({"snapshot_version": version.token(), "operations": [{"op": "set", "handle_hex": hex, "linetype_scale": 0.25}]});
+        let out = dir.join("edited.dxf");
+        crate::drawing::edit(src.to_str().expect("utf-8 path"), &edits, out.to_str().expect("utf-8 path"))
+            .unwrap_or_else(|e| panic!("edit failed: {e}"));
+        let edited = acadrust::DxfReader::from_file(&out).expect("open edited").read().expect("read edited");
+        let e = edited.entities().next().expect("one line");
+        assert_eq!(e.common().linetype_scale, 0.25);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_width_factor_oblique_and_mirroring_are_written_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_text_format_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.text(0, 0, "WIDE", { height: 5, width_factor: 0.5, oblique_deg: 15 });
+d.text(0, 20, "MIRR", { height: 5, backward: true, upside_down: true });
+d.text(0, 40, "PLAIN", { height: 5 });
+d.block("TAG", (b) => { b.text(0, 0, "IN", { height: 2, width_factor: 0.8, oblique_deg: -10 }); });
+d.insert("TAG", 50, 0);
+d.save("textfmt.dxf");
+const doc = cad.open("textfmt.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let path = dir.join("textfmt.dxf");
+        let doc = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
+        let texts: Vec<&acadrust::Text> = doc
+            .entities()
+            .filter_map(|e| match e {
+                acadrust::EntityType::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let wide = texts.iter().find(|t| t.value == "WIDE").expect("WIDE");
+        assert_eq!(wide.width_factor, 0.5);
+        assert!((wide.oblique_angle.to_degrees() - 15.0).abs() < 1e-9);
+        let mirr = texts.iter().find(|t| t.value == "MIRR").expect("MIRR");
+        assert_eq!(mirr.generation_flags & 6, 6);
+        let plain = texts.iter().find(|t| t.value == "PLAIN").expect("PLAIN");
+        assert_eq!((plain.width_factor, plain.oblique_angle, plain.generation_flags & 6), (1.0, 0.0, 0));
+
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let line = |needle: &str| code.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}: {code}"));
+        let angle = wide.oblique_angle.to_degrees();
+        assert!(line("\"WIDE\"").contains(&format!("width_factor: 0.5, oblique_deg: {angle}")), "{code}");
+        assert!(line("\"MIRR\"").contains("backward: true, upside_down: true"), "{code}");
+        let plain = line("\"PLAIN\"");
+        assert!(!plain.contains("width_factor") && !plain.contains("oblique_deg") && !plain.contains("backward"), "{code}");
+        assert!(line("b.text(").contains("width_factor: 0.8, oblique_deg: -10"), "{code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_format_rejects_bad_values_and_counts_what_it_cannot_write() {
+        let opts = CompilerEvalOpts::default();
+        for (bad, msg) in [
+            ("width_factor: 0", "width_factor must be a finite number in (0, 100]"),
+            ("width_factor: -1", "width_factor must be a finite number in (0, 100]"),
+            ("oblique_deg: 90", "oblique_deg must be a finite number in [-85, 85]"),
+            ("backward: 1", "backward must be true or false"),
+        ] {
+            let script = format!("const d = new cad.Drawing({{ units: \"mm\" }});\nd.text(0, 0, \"A\", {{ {bad} }});\nreturn true;\n");
+            let err = eval_cad_script(&script, &opts).expect_err(bad).to_string();
+            assert!(err.contains(msg), "{bad}: {err}");
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_text_format_json_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ok = json!({"units": "mm", "entities": [{"type": "text", "at": [0, 0], "value": "A", "height": 2.5, "width_factor": 0.7, "oblique_deg": 12, "backward": true}]});
+        crate::drawing::create(&ok, dir.join("ok.dxf").to_str().expect("utf-8 path")).expect("create with text format");
+        let bad = json!({"units": "mm", "entities": [{"type": "text", "at": [0, 0], "value": "A", "height": 2.5, "oblique_deg": -86}]});
+        let err = crate::drawing::create(&bad, dir.join("bad.dxf").to_str().expect("utf-8 path")).expect_err("oblique out of range");
+        assert!(err.contains("oblique_deg must be a finite number in [-85, 85]"), "{err}");
+
+        // A width factor `d.text` refuses is left off and counted, not dropped silently.
+        let mut doc = acadrust::CadDocument::new();
+        let mut t = acadrust::Text::with_value("Z", acadrust::types::Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
+        t.width_factor = 250.0;
+        doc.add_entity(acadrust::EntityType::Text(t)).expect("add text");
+        let src = dir.join("wide.dxf");
+        acadrust::DxfWriter::new(&doc).write_to_file(&src).expect("write dxf");
+        let script = format!(
+            "const doc = cad.open({}, {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn {{ code: dec.code, loss: dec.loss_report }};\n",
+            serde_json::to_string(src.to_str().expect("utf-8 path")).expect("quote path")
+        );
+        let out = eval_cad_script(&script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code");
+        assert!(code.contains("\"Z\"") && !code.contains("width_factor"), "{code}");
+        assert_eq!(out["result"]["loss"]["skipped_by_type"]["TEXT_FORMAT"], json!(1), "{}", out["result"]["loss"]);
+        assert_eq!(out["result"]["loss"]["lossy"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn mtext_attachment_and_line_spacing_are_written_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_mtext_layout_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.mtext(50, 0, "BOTTOMRIGHT", { height: 5, width: 40, attach: "bottom_right" });
+d.mtext(50, 30, "TWO\nLINES", { height: 5, width: 40, line_spacing: 2 });
+d.mtext(50, 60, "MID", { height: 5, width: 40, attach: "middle_center", line_spacing: 0.5 });
+d.mtext(50, 90, "PLAIN", { height: 5, width: 40, attach: "top_left" });
+d.block("TAG", (b) => { b.mtext(0, 0, "IN", { height: 2, width: 10, attach: "top_right" }); });
+d.insert("TAG", 0, 0);
+d.save("mtextlayout.dxf");
+const doc = cad.open("mtextlayout.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, lossy: dec.loss_report.lossy };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let path = dir.join("mtextlayout.dxf");
+        let doc = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
+        let layout = |value: &str| {
+            doc.entities()
+                .find_map(|e| match e {
+                    acadrust::EntityType::MText(m) if m.value.starts_with(value) => {
+                        Some((m.attachment_point as i16, m.line_spacing_factor))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no MTEXT {value}"))
+        };
+        assert_eq!(layout("BOTTOMRIGHT"), (9, 1.0));
+        assert_eq!(layout("TWO"), (1, 2.0));
+        assert_eq!(layout("MID"), (5, 0.5));
+        assert_eq!(layout("PLAIN"), (1, 1.0));
+
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let line = |needle: &str| code.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}: {code}"));
+        assert!(line("\"BOTTOMRIGHT\"").contains(r#"attach: "bottom_right""#), "{code}");
+        assert!(line("LINES").contains("line_spacing: 2"), "{code}");
+        assert!(line("\"MID\"").contains(r#"attach: "middle_center", line_spacing: 0.5"#), "{code}");
+        let plain = line("\"PLAIN\"");
+        assert!(!plain.contains("attach") && !plain.contains("line_spacing"), "{code}");
+        assert!(line("b.mtext(").contains(r#"attach: "top_right""#), "{code}");
+        assert_eq!(out["result"]["lossy"], json!(false));
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mtext_layout_rejects_bad_values_and_counts_what_it_cannot_write() {
+        let opts = CompilerEvalOpts::default();
+        for (bad, msg) in [
+            ("attach: \"left\"", "mtext attach must be one of top_left"),
+            ("attach: 7", "mtext attach must be one of top_left"),
+            ("line_spacing: 0.1", "mtext line_spacing must be a finite number in [0.25, 4]"),
+            ("line_spacing: 5", "mtext line_spacing must be a finite number in [0.25, 4]"),
+        ] {
+            let script = format!("const d = new cad.Drawing({{ units: \"mm\" }});\nd.mtext(0, 0, \"A\", {{ {bad} }});\nreturn true;\n");
+            let err = eval_cad_script(&script, &opts).expect_err(bad).to_string();
+            assert!(err.contains(msg), "{bad}: {err}");
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_mtext_layout_json_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ok = json!({"units": "mm", "entities": [{"type": "mtext", "at": [0, 0], "value": "A", "height": 2.5, "width": 10, "attach": "bottom_center", "line_spacing": 1.5}]});
+        crate::drawing::create(&ok, dir.join("ok.dxf").to_str().expect("utf-8 path")).expect("create with mtext layout");
+        let bad = json!({"units": "mm", "entities": [{"type": "mtext", "at": [0, 0], "value": "A", "height": 2.5, "width": 10, "attach": "centre"}]});
+        let err = crate::drawing::create(&bad, dir.join("bad.dxf").to_str().expect("utf-8 path")).expect_err("unknown attach");
+        assert!(err.contains("mtext attach must be one of"), "{err}");
+
+        // A line spacing `d.mtext` refuses is left off and counted, not dropped silently.
+        let mut doc = acadrust::CadDocument::new();
+        let mut m = acadrust::entities::MText::with_value("Z", acadrust::types::Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
+        m.line_spacing_factor = 9.0;
+        doc.add_entity(acadrust::EntityType::MText(Box::new(m))).expect("add mtext");
+        let src = dir.join("spaced.dxf");
+        acadrust::DxfWriter::new(&doc).write_to_file(&src).expect("write dxf");
+        let script = format!(
+            "const doc = cad.open({}, {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn {{ code: dec.code, loss: dec.loss_report }};\n",
+            serde_json::to_string(src.to_str().expect("utf-8 path")).expect("quote path")
+        );
+        let out = eval_cad_script(&script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let code = out["result"]["code"].as_str().expect("decompiled code");
+        assert!(code.contains("\"Z\"") && !code.contains("line_spacing"), "{code}");
+        assert_eq!(out["result"]["loss"]["skipped_by_type"]["MTEXT_LAYOUT"], json!(1), "{}", out["result"]["loss"]);
+        assert_eq!(out["result"]["loss"]["lossy"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();
         let mut lt = acadrust::tables::LineType::new("TOO_LONG");
@@ -2212,9 +2557,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             lt.add_element(acadrust::tables::LineTypeElement { length: 1.0, complex: None });
         }
         doc.line_types.add(lt).expect("add linetype");
-        // Lengths that `d.linetype` rejects once written: all zero after
-        // rounding, or a total that overflows.
-        for (name, lengths) in [("TINY", vec![1e-20]), ("HUGE", vec![1e308, -1e308])] {
+        // Tiny nonzero elements survive replay. Zero and overflowing patterns remain invalid.
+        for (name, lengths) in [("TINY", vec![1e-20]), ("ZERO", vec![0.0]), ("HUGE", vec![1e308, -1e308])] {
             let mut lt = acadrust::tables::LineType::new(name);
             for length in lengths {
                 lt.add_element(acadrust::tables::LineTypeElement { length, complex: None });
@@ -2227,10 +2571,14 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert_eq!(decompiler::layer_linetype_opt(&doc, "TOO_LONG", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "too_long", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "MISSING", &mut defs, &mut lost), "");
-        assert_eq!(decompiler::layer_linetype_opt(&doc, "TINY", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "ZERO", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "HUGE", &mut defs, &mut lost), "");
         assert_eq!(lost, 5, "each layer that loses its linetype is counted");
         assert!(defs.iter().all(|(_, def)| def.is_empty()));
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "TINY", &mut defs, &mut lost), r#", linetype: "TINY""#);
+        let (_, code) = defs.last().expect("tiny pattern definition");
+        assert_eq!(code, &format!(r#"d.linetype("TINY", [{}]);"#, 1e-20_f64));
+        assert_eq!(lost, 5);
     }
 
     #[test]
@@ -3159,6 +3507,63 @@ return dec.code;
         let (done, list, code) = emit(&tilted);
         assert_eq!(done, Err("Ellipse(tilted_ocs)"));
         assert!(list.is_empty() && code.is_empty());
+    }
+
+    /// #878: a complete ellipse must decompile to a complete ellipse, and an
+    /// open arc to the very same parameter span, whatever the mirroring.
+    #[test]
+    fn decompiler_writes_ellipse_parameters_that_round_trip_exactly() {
+        use acadrust::types::Vector3;
+        use std::f64::consts::{PI, TAU};
+        let opts = |s: f64, e: f64| decompiler_ext::ellipse_param_opts(s, e).expect("finite span");
+        // Positive: a full turn from 0 is the Drawing default and writes nothing,
+        // also when it arrives mirrored as [-TAU, -0] or one ULP off TAU.
+        assert_eq!(opts(0.0, TAU), "");
+        assert_eq!(opts(-TAU, -0.0), "");
+        assert_eq!(opts(0.0, f64::from_bits(TAU.to_bits() - 1)), "");
+        assert_eq!(opts(TAU, 2.0 * TAU), "");
+        // Positive: a full turn from elsewhere keeps its start and spans exactly one turn.
+        let shifted = opts(1.0, 1.0 + TAU);
+        assert_eq!(shifted, format!(", startParamRad: 1, endParamRad: {}", 1.0 + TAU));
+        // Negative: a real near-full arc stays open with its exact bits, not 6.283185.
+        for (s, e) in [(0.0, TAU - 1e-7), (0.3, 0.3 + TAU - 2e-7), (-PI / 2.0, -0.0), (0.5235987755982988, 2.356194490192345)] {
+            let text = opts(s, e);
+            let num = |key: &str| -> f64 {
+                let at = text.find(key).unwrap_or_else(|| panic!("{key} in {text}")) + key.len();
+                text[at..].split(',').next().unwrap().trim().parse().unwrap()
+            };
+            assert_eq!(num("startParamRad: ").to_bits(), (if s == 0.0 { 0.0 } else { s }).to_bits(), "{text}");
+            assert_eq!(num("endParamRad: ").to_bits(), (if e == 0.0 { 0.0 } else { e }).to_bits(), "{text}");
+            assert!(!text.contains("-0,") && !text.ends_with("-0"), "{text}");
+        }
+        assert_ne!(opts(0.0, TAU - 1e-7), opts(0.0, TAU), "a near-full arc is not promoted to a full ellipse");
+        assert!(decompiler_ext::ellipse_param_opts(0.0, f64::NAN).is_none());
+
+        // The emitted call: a full ellipse carries no parameters, mirrored or not.
+        let mut el = acadrust::entities::Ellipse::new();
+        el.center = Vector3::new(0.0, 0.0, 0.0);
+        el.major_axis = Vector3::new(20.0, 0.0, 0.0);
+        el.minor_axis_ratio = 0.5;
+        el.start_parameter = 0.0;
+        el.end_parameter = TAU;
+        let emit = |el: &acadrust::entities::Ellipse| {
+            let mut list = Some(Vec::new());
+            let mut code = String::new();
+            let e = acadrust::EntityType::Ellipse(el.clone());
+            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
+            assert_eq!(done, Ok(true), "{code}");
+            code
+        };
+        for nz in [1.0, -1.0] {
+            el.normal = Vector3::new(0.0, 0.0, nz);
+            let code = emit(&el);
+            assert!(code.contains(r#"d.ellipse([0, 0], [20, 0], 0.5, { layer: "0""#), "nz={nz}: {code}");
+            assert!(!code.contains("ParamRad"), "nz={nz}: {code}");
+        }
+        el.normal = Vector3::new(0.0, 0.0, 1.0);
+        el.end_parameter = TAU - 1e-7;
+        let code = emit(&el);
+        assert!(code.contains(&format!("startParamRad: 0, endParamRad: {}", TAU - 1e-7)), "{code}");
     }
 
     #[test]

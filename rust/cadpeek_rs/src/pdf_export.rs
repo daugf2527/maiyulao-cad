@@ -51,6 +51,7 @@ mod curves_xobj;
 mod geo_links;
 mod layers;
 mod page_points;
+use page_points::ClosedPoints;
 mod plot;
 mod publication;
 mod shx_text;
@@ -86,6 +87,9 @@ pub struct PdfPageInfo {
     #[serde(skip)]
     pub(crate) vp_mm_per_pt: Option<f64>,
     invalid_lineage: bool,
+    /// Closed shapes whose area the page coordinates could not keep (#894).
+    #[serde(skip)]
+    pub(crate) lossy_closed_shapes: usize,
     #[serde(skip)]
     pub(crate) geo_measure: Option<geo_links::PdfGeoMeasure>,
 }
@@ -330,6 +334,7 @@ struct PdfEmitter<'a, 'b> {
     graphic_cache: HashMap<PdfGraphicKey, Graphic>,
     drawn: usize,
     text_drawn: usize,
+    lossy_closed_shapes: usize,
     layers: &'b mut Layers,
     current_ocg: Option<layers::Run>,
 }
@@ -545,7 +550,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         Self {
             pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
             pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
-            drawn: 0, text_drawn: 0, layers, current_ocg: None,
+            drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, layers, current_ocg: None,
         }
     }
 
@@ -774,6 +779,25 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.surface.set_stroke(Some(stroke));
         self.surface.draw_path(path);
         self.drawn += 1;
+    }
+
+    /// Stroke a closed shape whose points may be in a frame of their own, and count it when the
+    /// page could not keep its area.
+    fn paint_closed_stroke(
+        &mut self,
+        path: &krilla::geom::Path,
+        stroke: Stroke,
+        transform: Option<Transform>,
+        keeps_area: bool,
+    ) {
+        if let Some(t) = transform {
+            self.surface.push_transform(&t);
+        }
+        self.paint_stroke(path, stroke);
+        if transform.is_some() {
+            self.surface.pop();
+        }
+        self.lossy_closed_shapes += usize::from(!keeps_area);
     }
 
     fn pen(&self, rgb_col: (u8, u8, u8), width: f32, alpha: f32, dash: Option<StrokeDash>) -> Stroke {
@@ -1025,7 +1049,12 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
                 .filter(|&(x, y)| x.is_finite() && y.is_finite())
                 .collect();
-            let points = self.vp.stroke_points(&raw);
+            // A closed polyline keeps its area, like a fill (#894).
+            let ClosedPoints { points, keeps_area } = if chunk_closed {
+                self.vp.closed_polyline_points(&raw)
+            } else {
+                ClosedPoints { points: self.vp.stroke_points(&raw), keeps_area: true }
+            };
             let mut pb = PathBuilder::new();
             crate::render::for_each_clipped_run(&raw, chunk_closed, clip_rect, |run, keep_closed| {
                 points.add(&mut pb, run);
@@ -1034,7 +1063,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 }
             });
             if let Some(path) = pb.finish() {
-                self.paint_stroke(&path, pen.clone());
+                self.paint_closed_stroke(&path, pen.clone(), points.transform(), keeps_area);
             }
         });
     }
@@ -1175,10 +1204,11 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             );
             if let Some((path, _)) = arc {
                 self.stroke_path(&path, rgb_col, w, alpha_f, dash);
-            } else if let Some(path) = bezier_cubics.as_deref()
+            } else if let Some(curves) = bezier_cubics.as_deref()
                 .and_then(|cubics| curves_xobj::build_cubics_path(&self.vp, cubics))
             {
-                self.stroke_path(&path, rgb_col, w, alpha_f, dash);
+                let pen = self.pen(rgb_col, w, alpha_f, dash);
+                self.paint_closed_stroke(&curves.path, pen, curves.transform, curves.keeps_area);
             } else if !(dash.is_none() && explicit_dash_px.is_none()
                 && *constant_width_world == 0.0 && bezier_cubics.is_none()
                 && self.try_emit_shape_xobj(pts, &curves_xobj::ShapeXObjSpec {
@@ -1804,7 +1834,7 @@ fn render_prepared_into_pdf_doc(
         0.70
     };
 
-    let (drawn, text_drawn, pending_links) = {
+    let (drawn, text_drawn, lossy_closed_shapes, pending_links) = {
         let mut emitter = PdfEmitter::new(
             PdfEmitterInit {
                 ir: &ir,
@@ -1858,7 +1888,7 @@ fn render_prepared_into_pdf_doc(
             emitter.draw_coord_grid(target_bbox, 4);
         }
 
-        (emitter.drawn, emitter.text_drawn, emitter.pending_links)
+        (emitter.drawn, emitter.text_drawn, emitter.lossy_closed_shapes, emitter.pending_links)
     };
 
     surface.finish();
@@ -1888,8 +1918,17 @@ fn render_prepared_into_pdf_doc(
         depth_truncated_count: ir.depth_truncated_count,
         vp_mm_per_pt,
         invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
+        lossy_closed_shapes,
         geo_measure,
     })
+}
+
+/// Closed shapes whose area even exact points in a frame of their own could not keep (#894).
+fn push_lossy_closed_shapes(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
+    let lossy: usize = pages.iter().map(|p| p.lossy_closed_shapes).sum();
+    if lossy > 0 {
+        reasons.push(format!("pdf_closed_shape_area_lossy({lossy})"));
+    }
 }
 
 fn compute_page_vp_mm_per_pt(doc: &CadDocument, raw_layout: &str, pt_per_unit: f64) -> Option<f64> {
@@ -1975,6 +2014,7 @@ fn finish_pdf(
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
+    push_lossy_closed_shapes(&pages, &mut degraded_reasons);
     let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
     let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
@@ -2350,6 +2390,7 @@ fn finalize_pdf_outcome(
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
+    push_lossy_closed_shapes(&pages, &mut degraded_reasons);
     let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
     let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
@@ -2650,6 +2691,7 @@ fn finalize_diff_redline_pdf(
     if info.invalid_lineage {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
+    push_lossy_closed_shapes(std::slice::from_ref(&info), &mut degraded_reasons);
     let (size_kb, bytes_opt) = match out_path_opt {
         Some(out_path_str) => {
             let kb = publication::finish(
@@ -2912,6 +2954,81 @@ mod tests {
             assert!(indices.is_empty());
             assert!(matches!(vector.as_slice(), [RichPrimitive::FilledContours { .. }]));
         }
+    }
+
+    #[test]
+    fn classic_polyline_widths_render_like_lwpolyline_widths() {
+        use acadrust::entities::{polyline::Vertex2D, Polyline2D};
+        use acadrust::Vector3;
+        let heavy = |vertex_width: f64, default_width: f64| {
+            let mut p = Polyline2D::new();
+            p.start_width = default_width;
+            p.end_width = default_width;
+            for [x, y] in [[0., 0.], [100., 0.], [100., 50.]] {
+                let mut v = Vertex2D::new(Vector3::new(x, y, 0.));
+                v.start_width = vertex_width;
+                v.end_width = vertex_width;
+                p.vertices.push(v);
+            }
+            p
+        };
+        let build = |p: Polyline2D| {
+            let mut doc = CadDocument::new();
+            doc.add_entity(EntityType::Polyline2D(p)).unwrap();
+            let path = Path::new("heavy.dxf");
+            let prepared = PreparedLayout::prepare(&doc, path, "Model", false, false).unwrap();
+            let opts = RichBuildOptions::default();
+            let raster = crate::rich_ir::build_rich_scene_ir_prepared_with_font(
+                &doc, path, &prepared, &opts, None,
+            );
+            let (vector, indices) = build_for_pdf(&doc, path, &prepared, &opts, None);
+            (raster.primitives, vector.primitives, indices.geometric_strokes)
+        };
+        // Widths on each vertex, and the polyline's default widths when the vertices set none.
+        // Like a uniform-width LWPOLYLINE, the raster fills the outline while the PDF keeps
+        // the centerline as one geometric pen of that width.
+        for wide in [heavy(10., 0.), heavy(0., 10.)] {
+            let (raster, vector, indices) = build(wide);
+            assert!(matches!(raster.as_slice(), [RichPrimitive::FilledContours { .. }]), "{raster:?}");
+            assert_eq!(indices, [0]);
+            assert!(matches!(vector.as_slice(),
+                [RichPrimitive::StrokePolyline { constant_width_world, force_solid: true, .. }]
+                if *constant_width_world == 10.0
+            ), "{vector:?}");
+        }
+        let (raster, _, _) = build(heavy(0., 0.));
+        assert!(matches!(raster.as_slice(), [RichPrimitive::StrokePolyline { constant_width_world, .. }] if *constant_width_world == 0.0), "{raster:?}");
+
+        // In a PNG, the heavy polyline looks exactly like the LWPOLYLINE with the same widths.
+        let dir = std::env::temp_dir().join(format!("cadpeek_heavy_widths_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut light = acadrust::entities::LwPolyline::from_points(vec![
+            acadrust::Vector2::new(0., 0.), acadrust::Vector2::new(100., 0.), acadrust::Vector2::new(100., 50.),
+        ]);
+        for v in &mut light.vertices {
+            v.start_width = 10.;
+            v.end_width = 10.;
+        }
+        let png = |name: &str, e: EntityType| {
+            let mut doc = CadDocument::new();
+            doc.add_entity(e).unwrap();
+            let dxf = dir.join(format!("{name}.dxf"));
+            let out = dir.join(format!("{name}.png"));
+            DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+            crate::render::render_file_impl(
+                dxf.to_str().unwrap(), out.to_str().unwrap(), "Model", false, "light",
+                Some((-20., -20., 120., 70.)), 400, 200, None,
+            )
+            .unwrap();
+            fs::read(&out).unwrap()
+        };
+        let heavy_png = png("heavy", EntityType::Polyline2D(heavy(10., 0.)));
+        let light_png = png("light", EntityType::LwPolyline(light));
+        let thin_png = png("thin", EntityType::Polyline2D(heavy(0., 0.)));
+        assert!(heavy_png == light_png, "a heavy polyline must render like the LWPOLYLINE");
+        assert!(heavy_png != thin_png, "its widths must show");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Operation {
     MoveInsert {
@@ -54,6 +54,7 @@ pub(super) enum Operation {
     },
 }
 
+#[derive(Clone)]
 pub(super) struct Change {
     handle: Handle,
     action: Operation,

@@ -41,7 +41,7 @@ pub(crate) enum Op {
     Delete,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Event {
     op: Op,

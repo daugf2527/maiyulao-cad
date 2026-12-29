@@ -37,7 +37,7 @@ function __isFiniteNum(v) {
   return typeof v === "number" && Number.isFinite(v);
 }
 
-const __COMMON_OPT_KEYS = ["layer", "color", "linetype", "lineweight", "transparency", "id"];
+const __COMMON_OPT_KEYS = ["layer", "color", "linetype", "lineweight", "transparency", "linetype_scale", "id"];
 
 function __checkColor(val, label) {
   if (__isFiniteNum(val)) {
@@ -432,7 +432,77 @@ function layoutLabels(labels, obstacles, opts) {
   return __native.layoutLabels(labels, obstacles || [], opts || {});
 }
 
+function exportXlsx(outPath, spec) {
+  if (typeof outPath !== "string" || !outPath.trim()) {
+    throw new CoachError("COACH_INVALID_OPTIONS", "exportXlsx(outPath, spec) requires a non-empty .xlsx path");
+  }
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+    throw new CoachError("COACH_INVALID_OPTIONS", "exportXlsx(outPath, spec) requires a workbook spec object");
+  }
+  return __native.exportXlsx(outPath, spec);
+}
+
 const __DRAWING_CHUNK_SIZE = 2048;
+
+/** Drawings in the order of their last save. Some can have changes since then. */
+let __savedDrawings = [];
+
+/**
+ * Release saved drawings without changes, oldest first, while the native session limits require it.
+ * `justSaved` is the last in the list and stays. Without it, there must be room for one more drawing.
+ */
+function __makeRoom(justSaved) {
+  while (__savedDrawings.length > 0 && __savedDrawings[0] !== justSaved) {
+    const usage = __native.drawingUsage();
+    if (!usage.too_many_objects && (justSaved || !usage.too_many_open)) return;
+    // A drawing with changes is only taken off the list. It comes back with its next save.
+    const oldest = __savedDrawings.shift();
+    if (oldest._isSaved()) oldest._retire("released");
+  }
+}
+
+function __appendTextStyle(list, name, opts) {
+  if (typeof name !== "string" || !name.trim()) {
+    throw new CoachError("COACH_INVALID_STYLE", "textStyle name must be a non-empty string");
+  }
+  const o = opts || {};
+  __checkKeys("textStyle", opts, ["font_file", "bigfont_file", "big_font_file", "width_factor"]);
+  const spec = { name: name };
+  if (typeof o.font_file === "string") spec.font_file = o.font_file;
+  if (typeof o.bigfont_file === "string") spec.bigfont_file = o.bigfont_file;
+  if (typeof o.big_font_file === "string") spec.bigfont_file = o.big_font_file;
+  if (__isFiniteNum(o.width_factor)) spec.width_factor = o.width_factor;
+  list.push(spec);
+}
+
+// A TEXT's own width factor, oblique angle and mirroring (DXF 41 / 51 / 71).
+function __textFormat(ent, o) {
+  if (o.width_factor !== undefined) {
+    if (!__isFiniteNum(o.width_factor) || o.width_factor <= 0 || o.width_factor > 100) {
+      throw new CoachError("COACH_INVALID_TEXT_FORMAT", "text width_factor must be a finite number in (0, 100]", { actual: o.width_factor });
+    }
+    ent.width_factor = o.width_factor;
+  }
+  if (o.oblique_deg !== undefined) {
+    if (!__isFiniteNum(o.oblique_deg) || Math.abs(o.oblique_deg) > 85) {
+      throw new CoachError("COACH_INVALID_TEXT_FORMAT", "text oblique_deg must be a finite number in [-85, 85]", { actual: o.oblique_deg });
+    }
+    ent.oblique_deg = o.oblique_deg;
+  }
+  for (const key of ["backward", "upside_down"]) {
+    if (o[key] === undefined) continue;
+    if (typeof o[key] !== "boolean") {
+      throw new CoachError("COACH_INVALID_TEXT_FORMAT", `text ${key} must be true or false`, { actual: o[key] });
+    }
+    if (o[key]) ent[key] = true;
+  }
+}
+// The nine MTEXT attachment points (DXF 71 order) that mtext({ attach }) takes.
+const __MTEXT_ATTACH = [
+  "top_left", "top_center", "top_right",
+  "middle_left", "middle_center", "middle_right",
+  "bottom_left", "bottom_center", "bottom_right",
+];
 
 class Drawing {
   constructor(opts) {
@@ -465,6 +535,18 @@ class Drawing {
     this._opts = o;
     this._collector = o._collector === true;
     this._layers = {};
+    this._clearQueues();
+    this._nextRefId = 1;
+    this._session = null;
+    // "draft": all content is in the queues. "streamed": some of it is in the native session.
+    // "saved": a file was written. "closed" and "released" are final.
+    this._state = "draft";
+    // The native session changed after the last save.
+    this._changed = true;
+  }
+
+  /** A queue is always replaced, never emptied, so code that holds the old array is not affected. */
+  _clearQueues() {
     this._layerOrder = [];
     this._blocks = [];
     this._entities = [];
@@ -475,30 +557,50 @@ class Drawing {
     this._dimensionStyles = [];
     this._textStyles = [];
     this._layouts = [];
-    this._nextRefId = 1;
+  }
+
+  _isSaved() {
+    return !this._changed && [
+      this._layerOrder, this._blocks, this._entities, this._operations,
+      this._linetypes, this._dimensionStyles, this._textStyles, this._layouts,
+    ].every(function (queue) { return queue.length === 0; });
+  }
+
+  _assertUsable() {
+    if (this._state === "closed") {
+      throw new CoachError("COACH_DRAWING_CLOSED", "this Drawing is closed; create a new cad.Drawing");
+    }
+    if (this._state === "released") {
+      throw new CoachError(
+        "COACH_DRAWING_RELEASED",
+        "this Drawing was saved and then released to make room for other drawings; its saved files are complete. To change it, edit a saved file or draw it again in a new cad.Drawing"
+      );
+    }
+  }
+
+  /** Content went to the native session. */
+  _moved() {
+    if (this._state === "draft") this._state = "streamed";
+    this._changed = true;
+  }
+
+  /** Close for good and free the memory. */
+  _retire(state) {
+    const self = this;
+    const sess = this._session;
+    this._state = state;
     this._session = null;
-    this._streamed = false;
+    this._clearQueues();
+    // The queue itself refuses new objects, so drawing needs no check for each object.
+    this._entities = { push: function () { self._assertUsable(); } };
+    __savedDrawings = __savedDrawings.filter(function (d) { return d !== self; });
+    return sess ? sess.close() : { ok: true, closed: false };
   }
 
   _allocRefId() {
     const id = "e_" + this._nextRefId;
     this._nextRefId += 1;
     return id;
-  }
-
-  _flushConfig(sess) {
-    const cfg = {};
-    if (this._linetypes.length > 0) cfg.linetypes = this._linetypes;
-    if (this._dimensionStyles.length > 0) cfg.dimension_styles = this._dimensionStyles;
-    if (this._textStyles.length > 0) cfg.text_styles = this._textStyles;
-    if (this._layouts.length > 0) cfg.layouts = this._layouts;
-    if (Object.keys(cfg).length > 0) {
-      sess.configure(cfg);
-      this._linetypes.length = 0;
-      this._dimensionStyles.length = 0;
-      this._textStyles.length = 0;
-      this._layouts.length = 0;
-    }
   }
 
   _ensureSession() {
@@ -524,27 +626,62 @@ class Drawing {
         cfg.point_display_size = this._opts.point_display_size;
       }
       if (__isFiniteNum(this._opts.wipeout_frame)) cfg.wipeout_frame = this._opts.wipeout_frame;
+      __makeRoom(null);
       this._session = __native.drawingCreate(cfg);
     }
     return this._session;
   }
 
-  _flushChunk() {
+  _drainConfig(sess, queue, key) {
+    if (this[queue].length === 0) return;
+    const cfg = {};
+    cfg[key] = this[queue];
+    sess.configure(cfg);
+    this[queue] = [];
+    this._moved();
+  }
+
+  _drainEach(queue, send) {
+    const items = this[queue];
+    let sent = 0;
+    try {
+      while (sent < items.length) {
+        send(items[sent]);
+        sent += 1;
+      }
+    } finally {
+      if (sent > 0) {
+        this[queue] = items.slice(sent);
+        this._moved();
+      }
+    }
+  }
+
+  /** Send the queued content. After an error, only what was not accepted stays in the queues. */
+  _drain(sess) {
+    const layers = this._layers;
+    this._drainConfig(sess, "_linetypes", "linetypes");
+    this._drainConfig(sess, "_dimensionStyles", "dimension_styles");
+    this._drainConfig(sess, "_textStyles", "text_styles");
+    this._drainConfig(sess, "_layouts", "layouts");
+    this._drainEach("_layerOrder", function (name) { sess.defineLayer(layers[name]); });
+    this._drainEach("_blocks", function (block) { sess.defineBlock(block); });
     if (this._entities.length === 0) return;
-    const sess = this._ensureSession();
-    this._flushConfig(sess);
-    for (let i = 0; i < this._layerOrder.length; i++) {
-      sess.defineLayer(this._layers[this._layerOrder[i]]);
+    const before = sess.stats().entity_count;
+    try {
+      sess.pushChunk(this._entities, this._entityLines);
+    } finally {
+      const accepted = sess.stats().entity_count - before;
+      if (accepted > 0) {
+        this._entities = this._entities.slice(accepted);
+        this._entityLines = this._entityLines.slice(accepted);
+        this._moved();
+      }
     }
-    this._layerOrder.length = 0;
-    for (let i = 0; i < this._blocks.length; i++) {
-      sess.defineBlock(this._blocks[i]);
-    }
-    this._blocks.length = 0;
-    sess.pushChunk(this._entities, this._entityLines);
-    this._entities.length = 0;
-    this._entityLines.length = 0;
-    this._streamed = true;
+  }
+
+  _flushChunk() {
+    if (this._entities.length > 0) this._drain(this._ensureSession());
   }
 
   _pushEntity(ent) {
@@ -577,11 +714,18 @@ class Drawing {
     if (opts.linetype !== undefined) ent.linetype = opts.linetype;
     if (opts.lineweight !== undefined) ent.lineweight = opts.lineweight;
     if (opts.transparency !== undefined) ent.transparency = opts.transparency;
+    if (opts.linetype_scale !== undefined) {
+      if (!__isFiniteNum(opts.linetype_scale) || opts.linetype_scale <= 0) {
+        throw new CoachError("COACH_INVALID_LINETYPE_SCALE", "linetype_scale must be a finite number > 0", { actual: opts.linetype_scale });
+      }
+      ent.linetype_scale = opts.linetype_scale;
+    }
     if (opts.id !== undefined) ent.id = opts.id;
     return ent;
   }
 
   layer(name, opts) {
+    this._assertUsable();
     const spec = __layerSpec(name, opts, this._layers[name]);
     if (this._layerOrder.indexOf(name) === -1) {
       this._layerOrder.push(name);
@@ -591,6 +735,7 @@ class Drawing {
   }
 
   linetype(name, pattern, opts) {
+    this._assertUsable();
     if (typeof name !== "string" || !name.trim()) {
       throw new CoachError("COACH_INVALID_LINETYPE", "linetype name must be a non-empty string");
     }
@@ -606,6 +751,7 @@ class Drawing {
   }
 
   dimStyle(name, opts) {
+    this._assertUsable();
     if (typeof name !== "string" || !name.trim()) {
       throw new CoachError("COACH_INVALID_STYLE", "dimStyle name must be a non-empty string");
     }
@@ -628,21 +774,13 @@ class Drawing {
   }
 
   textStyle(name, opts) {
-    if (typeof name !== "string" || !name.trim()) {
-      throw new CoachError("COACH_INVALID_STYLE", "textStyle name must be a non-empty string");
-    }
-    const o = opts || {};
-    __checkKeys("textStyle", opts, ["font_file", "bigfont_file", "big_font_file", "width_factor"]);
-    const spec = { name: name };
-    if (typeof o.font_file === "string") spec.font_file = o.font_file;
-    if (typeof o.bigfont_file === "string") spec.bigfont_file = o.bigfont_file;
-    if (typeof o.big_font_file === "string") spec.bigfont_file = o.big_font_file;
-    if (__isFiniteNum(o.width_factor)) spec.width_factor = o.width_factor;
-    this._textStyles.push(spec);
+    this._assertUsable();
+    __appendTextStyle(this._textStyles, name, opts);
     return this;
   }
 
   layout(name, paperMm, viewports, opts) {
+    this._assertUsable();
     if (typeof name !== "string" || !name.trim()) {
       throw new CoachError("COACH_INVALID_LAYOUT", "layout name must be a non-empty string");
     }
@@ -862,6 +1000,7 @@ class Drawing {
   }
 
   autoLayoutLabels(labels, opts) {
+    this._assertUsable();
     const o = opts || {};
     __checkKeys("autoLayoutLabels", opts, [
       "mode", "bounds", "margin", "seed", "max_iterations", "leader_threshold",
@@ -919,7 +1058,7 @@ class Drawing {
       val = String(value);
       o = opts || {};
     }
-    __checkKeys("text", o, ["height", "rotation_deg", "rotation", "justify", "align", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("text", o, ["height", "rotation_deg", "rotation", "justify", "align", "style", "width_factor", "oblique_deg", "backward", "upside_down"].concat(__COMMON_OPT_KEYS));
     const height = __isFiniteNum(o.height) && o.height > 0 ? o.height : 2.5;
     const ent = {
       type: "text",
@@ -934,6 +1073,7 @@ class Drawing {
     };
     if (o.justify || o.align) ent.justify = o.justify || o.align;
     if (o.style) ent.style = String(o.style);
+    __textFormat(ent, o);
     this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
@@ -951,7 +1091,7 @@ class Drawing {
       val = String(value);
       o = opts || {};
     }
-    __checkKeys("mtext", o, ["height", "width", "rotation_deg", "rotation", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("mtext", o, ["height", "width", "rotation_deg", "rotation", "style", "attach", "line_spacing"].concat(__COMMON_OPT_KEYS));
     const height = __isFiniteNum(o.height) && o.height > 0 ? o.height : 2.5;
     const width = __isFiniteNum(o.width) && o.width >= 0 ? o.width : 0;
     const ent = {
@@ -967,6 +1107,18 @@ class Drawing {
           : 0,
     };
     if (o.style) ent.style = String(o.style);
+    if (o.attach !== undefined) {
+      if (typeof o.attach !== "string" || !__MTEXT_ATTACH.includes(o.attach)) {
+        throw new CoachError("COACH_INVALID_MTEXT_LAYOUT", "mtext attach must be one of " + __MTEXT_ATTACH.join(", "), { actual: o.attach });
+      }
+      if (o.attach !== "top_left") ent.attach = o.attach;
+    }
+    if (o.line_spacing !== undefined) {
+      if (!__isFiniteNum(o.line_spacing) || o.line_spacing < 0.25 || o.line_spacing > 4) {
+        throw new CoachError("COACH_INVALID_MTEXT_LAYOUT", "mtext line_spacing must be a finite number in [0.25, 4]", { actual: o.line_spacing });
+      }
+      ent.line_spacing = o.line_spacing;
+    }
     this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
@@ -1292,7 +1444,7 @@ class Drawing {
 
   table(at, cells, opts) {
     const o = opts || {};
-    __checkKeys("table", opts, ["row_height", "column_width", "column_widths"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("table", opts, ["row_height", "column_width", "column_widths", "text_height", "style"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "table",
       at: __checkPt(at, "table.at"),
@@ -1301,6 +1453,8 @@ class Drawing {
     };
     if (Array.isArray(o.column_widths)) ent.column_widths = o.column_widths;
     else ent.column_width = __checkPos(o.column_width, "table.column_width");
+    if (o.text_height !== undefined) ent.text_height = __checkPos(o.text_height, "table.text_height");
+    if (o.style) ent.style = String(o.style);
     this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
@@ -1403,6 +1557,7 @@ class Drawing {
   addInsert(blockName, x, y, opts) { return this._captureSingle(function (s) { s.insert(blockName, x, y, opts); }); }
 
   _pushDeriveOp(op) {
+    this._assertUsable();
     this._operations.push(op);
     if (__TRACE_LINES) this._operationLines.push(__native.sourceLine());
     return this;
@@ -1595,6 +1750,9 @@ class Drawing {
   }
 
   block(name, builderOrEntities, opts) {
+    // A closed or released drawing refuses new definitions before the builder runs.
+    // The name and the builder are checked in __appendBlock, shared with EditTransaction.
+    this._assertUsable();
     __checkKeys("block", opts, ["base_point"]);
     const layers = __appendBlock(this._blocks, this.units, name, builderOrEntities, opts);
     for (let i = 0; i < layers.length; i++) this._ensureLayer(layers[i]);
@@ -1655,10 +1813,19 @@ class Drawing {
   }
 
   toSpec() {
-    if (this._streamed) {
+    this._assertUsable();
+    if (this._state === "saved") {
+      throw new CoachError(
+        "COACH_SPEC_SAVED",
+        "toSpec() is unavailable after save(); call toSpec() before the first save(), or open the saved file"
+      );
+    }
+    if (this._state === "streamed") {
       throw new CoachError(
         "COACH_SPEC_STREAMED",
-        "toSpec() is unavailable after save() or after >2048 entities were streamed to the native session"
+        "toSpec() is unavailable because content already moved to the native session. This happens at " +
+          __DRAWING_CHUNK_SIZE + " queued entities, in autoLayoutLabels(), and in a save() that failed for another reason than its path. To write the drawing, call save(). If save() reports an invalid object, block, style or operation, close this drawing and draw it again",
+        { chunk_size: __DRAWING_CHUNK_SIZE }
       );
     }
     const layersMap = this._layers;
@@ -1683,42 +1850,46 @@ class Drawing {
   }
 
   save(outPath, opts) {
+    this._assertUsable();
     __checkKeys("save", opts, ["version", "dwg_version", "include_entities", "include_changes"]);
     if (this._collector) {
       return __native.compileDrawing(this.toSpec(), outPath, opts || {});
     }
+    // Without a session, check the path before one is opened. Opening a session can release saved
+    // drawings to make room, and a wrong or occupied path must not cost them.
+    if (!this._session) __native.checkSavePath(outPath);
     const sess = this._ensureSession();
-    this._flushConfig(sess);
-    for (let i = 0; i < this._layerOrder.length; i++) {
-      sess.defineLayer(this._layers[this._layerOrder[i]]);
+    // Check the path before anything moves. A draft then needs no session, and toSpec() still works.
+    let accepted = false;
+    try {
+      sess.beginSave(outPath);
+      accepted = true;
+    } finally {
+      if (!accepted && this._state === "draft") {
+        sess.close();
+        this._session = null;
+      }
     }
-    this._layerOrder.length = 0;
-    for (let i = 0; i < this._blocks.length; i++) {
-      sess.defineBlock(this._blocks[i]);
-    }
-    this._blocks.length = 0;
-    if (this._entities.length > 0) {
-      sess.pushChunk(this._entities, this._entityLines);
-      this._entities.length = 0;
-      this._entityLines.length = 0;
-    }
+    this._drain(sess);
     if (this._operations.length > 0) {
       sess.pushOps(this._operations, this._operationLines);
-      this._operations.length = 0;
-      this._operationLines.length = 0;
+      this._operations = [];
+      this._operationLines = [];
+      this._moved();
     }
-    this._session = null;
-    this._streamed = true;
-    return sess.save(outPath, opts || {});
+    const receipt = sess.save(outPath, opts || {});
+    this._state = "saved";
+    this._changed = false;
+    const self = this;
+    __savedDrawings = __savedDrawings.filter(function (d) { return d !== self; });
+    __savedDrawings.push(this);
+    __makeRoom(this);
+    return receipt;
   }
 
   close() {
-    if (this._session) {
-      const s = this._session;
-      this._session = null;
-      return s.close();
-    }
-    return { ok: true, closed: false };
+    const done = this._state === "closed" || this._state === "released";
+    return done ? { ok: true, closed: false } : this._retire("closed");
   }
 
   dispose() {
@@ -1814,6 +1985,7 @@ class EditTransaction {
     this._aliases = new Set();
     this._layers = [];
     this._blocks = [];
+    this._textStyles = [];
     this._nextRefId = 1;
     this._protect = null;
     this._undoStack = [];
@@ -1837,6 +2009,7 @@ class EditTransaction {
       aliases: Array.from(this._aliases),
       layers: this._layers.slice(),
       blocks: this._blocks.slice(),
+      textStyles: __cloneSpecValue(this._textStyles),
       nextRefId: this._nextRefId,
       protect: this._cloneProtect(),
     };
@@ -1847,6 +2020,7 @@ class EditTransaction {
     this._aliases = new Set(state.aliases);
     this._layers = state.layers.slice();
     this._blocks = state.blocks.slice();
+    this._textStyles = __cloneSpecValue(state.textStyles || []);
     this._nextRefId = state.nextRefId;
     this._protect = state.protect
       ? {
@@ -1947,6 +2121,14 @@ class EditTransaction {
     const self = this;
     return this._withStep(function () {
       __appendBlock(self._blocks, self._units, name, builderOrEntities, opts);
+      return self;
+    });
+  }
+
+  textStyle(name, opts) {
+    const self = this;
+    return this._withStep(function () {
+      __appendTextStyle(self._textStyles, name, opts);
       return self;
     });
   }
@@ -2190,6 +2372,7 @@ class EditTransaction {
     };
     if (this._layers.length > 0) tx.layers = this._layers;
     if (this._blocks.length > 0) tx.blocks = this._blocks;
+    if (this._textStyles.length > 0) tx.text_styles = __cloneSpecValue(this._textStyles);
     if (o.strict === true || o.strict_lossless === true) {
       tx.strict = true;
       tx.allow_lossy = false;
@@ -2227,6 +2410,8 @@ class DrawingDoc {
   pointInLoop(x, y, opts) { return this._h.pointInLoop(x, y, opts || {}); }
   segments(opts) { return this._h.segments(opts || {}); }
   duplicateSegments(opts) { return this._h.duplicateSegments(opts || {}); }
+  segmentRelations(opts) { return this._h.segmentRelations(opts || {}); }
+  viewports(opts) { return this._h.viewports(opts || {}); }
   decompile(opts) {
     __checkKeys("decompile", opts, ["include_hidden", "include_hidden_layers", "include_entities", "include_code"]);
     return this._h.decompile(opts || {});
@@ -3053,6 +3238,7 @@ return {
   booleanPolygons: booleanPolygons,
   path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
+  exportXlsx: exportXlsx,
   dts: function () { return __native.dts(); },
   help: function () { return __native.dts(); },
 };

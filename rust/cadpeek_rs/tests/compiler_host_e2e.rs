@@ -796,6 +796,32 @@ fn as_str_list<'a>(val: &'a Value, label: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn e2e_long_log_lines_fold_only_on_exact_raw_repeat() {
+    // #887: distinct long lines whose difference sits in the elided middle must
+    // not be folded into one `[x2]` entry; only byte-identical records may be.
+    let ws = temp_ws();
+    let opts = opts_in(ws.path());
+    let script = |ids: &str| {
+        format!(
+            r#"for (const id of [{ids}]) console.log("x".repeat(180) + id + "y".repeat(120)); return 1;"#
+        )
+    };
+
+    let distinct = eval_ok_or_panic("distinct long logs", &script(r#""A","B""#), &opts);
+    let distinct_logs = as_str_list(&distinct["logs"], "distinct long logs");
+    assert_eq!(distinct_logs.len(), 2, "logs={distinct_logs:?}");
+    assert!(distinct_logs.iter().all(|l| l.contains("...(+91 chars)...") && !l.contains("[x")));
+    assert_eq!(distinct["stats"]["logs_total"], 2);
+    assert_eq!(distinct["stats"]["logs_omitted"], 0);
+
+    let repeated = eval_ok_or_panic("repeated long logs", &script(r#""A","A""#), &opts);
+    let repeated_logs = as_str_list(&repeated["logs"], "repeated long logs");
+    assert_eq!(repeated_logs.len(), 1, "logs={repeated_logs:?}");
+    assert!(repeated_logs[0].ends_with(" [x2]"), "line={}", repeated_logs[0]);
+    assert_ne!(distinct["logs"], repeated["logs"]);
+}
+
+#[test]
 fn e2e_log_compression_and_checkpoint_rate_limiting() {
     let ws = temp_ws();
     let opts = opts_in(ws.path());

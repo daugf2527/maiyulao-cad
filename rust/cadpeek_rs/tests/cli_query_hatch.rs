@@ -391,3 +391,62 @@ fn query_hatch_prefers_stored_origin_before_projecting() {
         }
     }
 }
+
+#[test]
+fn query_reports_the_perimeter_of_a_hatch_with_a_hole() {
+    use _rust_core::command_dispatch::{pyo3_query_json, Pyo3QueryOpts};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    let path = dir.path().join("hole.dxf");
+    let square = |from: f64, to: f64| {
+        let corners = [[from, from], [to, from], [to, to], [from, to]];
+        let corners = corners.map(|[x, y]| Vector2::new(x, y)).to_vec();
+        let mut boundary = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+        boundary.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(corners, true)));
+        boundary
+    };
+    let mut hatch = Hatch::solid();
+    hatch.add_path(square(0.0, 10.0));
+    hatch.add_path(square(3.0, 7.0));
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).expect("add hatch");
+    DxfWriter::new(&doc).write_to_file(&path).expect("write dxf");
+    let path = path.to_str().expect("utf8 path");
+
+    let mut reports = Vec::new();
+    for layout in ["Model", "all"] {
+        let args = ["query", path, "--layout", layout, "--type", "HATCH", "--json"];
+        reports.push(run_cli(&args));
+        reports.push(run_cli(&[&args[..], &["--include-points"]].concat()));
+    }
+    let types = ["HATCH".to_owned()];
+    let python = pyo3_query_json(&Pyo3QueryOpts {
+        path,
+        layout: "Model",
+        bbox: None,
+        layers: &[],
+        types: &types,
+        block_name: None,
+        include_points: false,
+        limit: 10,
+        auto_rotate: true,
+        offset: 0,
+        include_occluded: false,
+        source: None,
+        count_only: false,
+        group_by: None,
+        suggest_links: None,
+        dependencies: None,
+        include_blocks: false,
+        include_properties: false,
+    });
+    reports.push(serde_json::from_str(&python.expect("python query")).expect("JSON"));
+    let want = json!({ "outer": 40.0, "holes": 16.0, "total": 56.0, "exact": true });
+    for report in &reports {
+        let row = &report["entities"][0];
+        assert_eq!(row["perimeter"], want, "{row}");
+        assert!(row.get("perimeter_unavailable_reason").is_none(), "{row}");
+        assert_eq!((&row["area"], &row["length"]), (&json!(84.0), &json!(0.0)), "{row}");
+    }
+}

@@ -86,6 +86,18 @@ fn include_occluded(opts: Option<&serde_json::Map<String, Value>>) -> bool {
         .unwrap_or(false)
 }
 
+fn include_points(opts: Option<&serde_json::Map<String, Value>>) -> Result<bool, crate::CadError> {
+    let raw_rows = opts.and_then(|o| o.get("expand_blocks")).and_then(Value::as_bool) == Some(false);
+    match opts.and_then(|o| o.get("include_points")) {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if raw_rows => Err(crate::CadError::invalid_args(
+            "include_points needs expanded rows; remove expand_blocks: false",
+        )),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err(crate::CadError::invalid_args("include_points must be boolean")),
+    }
+}
+
 const SUMMARY_MAX_DEPTH: usize = 64;
 const SUMMARY_MAX_MEMO_ENTRIES: usize = 50_000;
 
@@ -446,6 +458,74 @@ impl OpenDocHandle {
         )
     }
 
+    fn dispatch_geometry_query(
+        &self,
+        method: &str,
+        opts: Option<&serde_json::Map<String, Value>>,
+        include_hidden: bool,
+    ) -> Result<Value, crate::CadError> {
+        let layers: HashSet<String> =
+            parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))))
+                .into_iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+        match method {
+            "dimensions" => {
+                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                Ok(Value::Array(extract_dimensions(
+                    &self.cached.doc,
+                    &sc,
+                    &layers,
+                    include_hidden,
+                )))
+            }
+            "inserts" => {
+                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                let block = opts
+                    .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
+                    .and_then(Value::as_str);
+                Ok(Value::Array(extract_inserts(
+                    &self.cached.doc,
+                    &self.path,
+                    &sc,
+                    block,
+                    &layers,
+                    include_hidden,
+                )))
+            }
+            "segments" => {
+                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                let segs = extract_segments(&sc, &layers);
+                Ok(Value::Array(segs.iter().map(|s| s.to_json()).collect()))
+            }
+            "duplicateSegments" => {
+                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                let tol = opts.and_then(|o| o.get("tol")).and_then(Value::as_f64);
+                let segs = extract_segments(&sc, &layers);
+                Ok(Value::Array(find_duplicate_segments(
+                    &segs,
+                    tol,
+                    scene_bbox(&sc),
+                )))
+            }
+            "segmentRelations" => {
+                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                super::segment_relations::eval_segment_relations(&sc, opts)
+            }
+            "viewports" => {
+                let lay = opts
+                    .and_then(|o| o.get("layout"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.layout);
+                let vps = crate::scene_ir::extract_paperspace_viewports(&self.cached.doc, lay)?;
+                serde_json::to_value(vps).map_err(|e| crate::CadError::runtime(e.to_string()))
+            }
+            _ => Err(crate::CadError::invalid_args(format!(
+                "unsupported geometry query '{method}'"
+            ))),
+        }
+    }
+
     pub(super) fn call_method(
         &self,
         method: &str,
@@ -466,6 +546,7 @@ impl OpenDocHandle {
             }
             "snapshotVersion" => Ok(Value::String(self.snapshot.clone())),
             "entities" => {
+                let include_points = include_points(opts)?;
                 if opts
                     .and_then(|o| o.get("expand_blocks"))
                     .and_then(Value::as_bool)
@@ -473,77 +554,19 @@ impl OpenDocHandle {
                 {
                     self.method_raw_entities(opts, include_hidden)
                 } else {
-                    self.method_entities(opts, include_hidden)
+                    self.method_entities(opts, include_hidden, include_points)
                 }
             }
             "rawEntities" => self.method_raw_entities(opts, include_hidden),
             "lineage" => self.lineage()?
                 .lookup(&self.cached.doc, opts).map_err(String::from),
             "texts" => self.method_texts(opts, include_hidden),
-            "dimensions" => {
-                let sc = self.scene(include_hidden)?;
-                let layers: HashSet<String> = parse_string_list(
-                    opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))),
-                )
-                .into_iter()
-                .map(|s| s.to_ascii_lowercase())
-                .collect();
-                Ok(Value::Array(extract_dimensions(
-                    &self.cached.doc,
-                    &sc,
-                    &layers,
-                    include_hidden,
-                )))
-            }
-            "inserts" => {
-                let sc = self.scene(include_hidden)?;
-                let block = opts
-                    .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
-                    .and_then(Value::as_str);
-                let layers: HashSet<String> = parse_string_list(
-                    opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))),
-                )
-                .into_iter()
-                .map(|s| s.to_ascii_lowercase())
-                .collect();
-                Ok(Value::Array(extract_inserts(
-                    &self.cached.doc,
-                    &self.path,
-                    &sc,
-                    block,
-                    &layers,
-                    include_hidden,
-                )))
-            }
+            "dimensions" | "inserts" | "segments" | "duplicateSegments" | "segmentRelations"
+            | "viewports" => self
+                .dispatch_geometry_query(method, opts, include_hidden)
+                .map_err(|e| e.to_string()),
             "loops" => self.method_loops(opts),
             "pointInLoop" => self.method_point_in_loop(args),
-            "segments" => {
-                let sc = self.scene(include_hidden)?;
-                let layers: HashSet<String> = parse_string_list(
-                    opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))),
-                )
-                .into_iter()
-                .map(|s| s.to_ascii_lowercase())
-                .collect();
-                let segs = extract_segments(&sc, &layers);
-                Ok(Value::Array(segs.iter().map(|s| s.to_json()).collect()))
-            }
-            "duplicateSegments" => {
-                let sc = self.scene(include_hidden)?;
-                let layers: HashSet<String> = parse_string_list(
-                    opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))),
-                )
-                .into_iter()
-                .map(|s| s.to_ascii_lowercase())
-                .collect();
-                let tol = opts.and_then(|o| o.get("tol")).and_then(Value::as_f64);
-                let segs = extract_segments(&sc, &layers);
-                Ok(Value::Array(find_duplicate_segments(
-                    &segs,
-                    tol,
-                    scene_bbox(&sc),
-                )))
-            }
             "decompile" => self.method_decompile_opts(include_hidden, opts),
             "decompileIR" => self.method_decompile_ir(include_hidden),
             "inspect" => self.dispatch_in_view(opts, |o| super::call_inspect_in_process(&self.path_str, Some(o))),
@@ -583,7 +606,7 @@ impl OpenDocHandle {
                 })
             }
             _ => Err(format!(
-                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, lineage, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, saveAs, note (call cad.dts() for signatures)"
+                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, lineage, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, segmentRelations, viewports, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, saveAs, note (call cad.dts() for signatures)"
             )),
         }
     }
@@ -655,8 +678,20 @@ impl OpenDocHandle {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let layer_states = self.cached.layer_states();
-        let (active_layout, _br_h, top_ents, _summaries) =
+        let (active_layout, _br_h, top_ents, layout_summaries) =
             crate::resolve_active_layout(&self.cached.doc, &self.layout, layer_states)?;
+        let layouts_out: Vec<Value> = layout_summaries
+            .iter()
+            .map(|ls| {
+                json!({
+                    "name": ls.name,
+                    "raw_name": ls.raw_name,
+                    "entities": ls.entities,
+                    "annotations": ls.annotations,
+                    "direct_native_tables": ls.direct_native_tables,
+                })
+            })
+            .collect();
         let canon_layers = canonical_layer_map(&self.cached.doc);
         let mut ctx = FastSummaryWalk::new(&self.cached.doc, layer_states, &canon_layers);
         for &e in &top_ents {
@@ -703,6 +738,7 @@ impl OpenDocHandle {
             "raw_top_level_hidden_count": ctx.raw_top_level_hidden_count,
             "layers": layers_out,
             "blocks": blocks_out,
+            "layouts": layouts_out,
             "frame_count": frame_count,
             "frames_computed": include_frames,
         }))
@@ -834,6 +870,7 @@ impl OpenDocHandle {
         &self,
         opts: Option<&serde_json::Map<String, Value>>,
         include_hidden: bool,
+        include_points: bool,
     ) -> Result<Value, String> {
         let sc = self.scene(include_hidden)?;
         let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
@@ -867,7 +904,7 @@ impl OpenDocHandle {
         let rows: Vec<Value> = res
             .entities
             .iter()
-            .map(|e| entity_to_rich_json(e, &self.cached.doc, &sc))
+            .map(|e| entity_to_rich_json(e, &self.cached.doc, &sc, include_points))
             .collect();
         Ok(Value::Array(rows))
     }

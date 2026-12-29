@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "acadrust"
 version = "0.6.9"
-source = "git+https://github.com/daugf2527/acadrust.git?rev=e5a1b7c8f7eb1ba452e57fd95ecc3e6572cc73bb#e5a1b7c8f7eb1ba452e57fd95ecc3e6572cc73bb"
+source = "git+https://github.com/daugf2527/acadrust.git?rev=d38da920d4fde007e8cdc45ee47b7ac2de888b6c#d38da920d4fde007e8cdc45ee47b7ac2de888b6c"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "cad-enablers"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "cad-json-projection"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "cad-kernel"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "kurbo",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "cad-plugin-api"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "regex",
  "serde",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "cad-render-assets"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "adler2",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "cad-runtime"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "cad-scene-ir"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "cad-shx"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "encoding_rs",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "cad-sidecar"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "cad-standards"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "encoding_rs",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "cad-vm"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "anyhow",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "cad-web"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "cad-kernel",
  "cad-runtime",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "maiyulao-cad"
-version = "13.3.0"
+version = "13.4.0"
 dependencies = [
  "acadrust",
  "base64 0.23.1",
@@ -2173,6 +2173,7 @@ dependencies = [
  "rayon",
  "regex",
  "rstar 0.14.0",
+ "rust_xlsxwriter",
  "rustc-hash",
  "rustix",
  "serde",
@@ -3145,6 +3146,15 @@ dependencies = [
  "num-traits",
  "ordered-float",
  "smallvec",
+]
+
+[[package]]
+name = "rust_xlsxwriter"
+version = "0.107.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa9eb129d2e27b0ae98885cabe9e6389acfd98c31181294552828b0c6907a248"
+dependencies = [
+ "zip",
 ]
 
 [[package]]

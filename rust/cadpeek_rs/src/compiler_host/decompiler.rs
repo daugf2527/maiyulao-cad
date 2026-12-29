@@ -204,10 +204,25 @@ impl EmitCtx {
             }
         }
     }
-    /// `linetype` option for an object that sets its own linetype. ByLayer
-    /// needs none. A linetype that cannot be rebuilt is left out, so the object
-    /// falls back to its layer's linetype, and is counted in loss_report.
+    /// `linetype` and `linetype_scale` options for an object that sets its
+    /// own. ByLayer and a scale of 1 need none. A linetype that cannot be
+    /// rebuilt is left out, so the object falls back to its layer's linetype,
+    /// and is counted in loss_report; so is a scale `d` would refuse.
     fn entity_linetype_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
+        let mut opt = self.entity_linetype_name_opt(doc, c);
+        let s = c.linetype_scale;
+        match finite_parameter(s) {
+            Some(q) if q > 0.0 && s > 0.0 => {
+                if q != 1.0 {
+                    opt.push_str(&format!(", linetype_scale: {}", fmt_num(q)));
+                }
+            }
+            _ => self.skip("LINETYPE_SCALE"),
+        }
+        opt
+    }
+
+    fn entity_linetype_name_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
         let name = c.linetype.trim();
         if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
             return String::new();
@@ -263,6 +278,60 @@ impl EmitCtx {
         })
     }
 
+    /// `width_factor`, `oblique_deg`, `backward` and `upside_down` options for a
+    /// TEXT that sets its own (DXF 41 / 51 / 71). A width factor of 1 defers to
+    /// the style and writes nothing. A value `d.text` would refuse is left off and
+    /// counted as `TEXT_FORMAT`.
+    fn text_format_opt(&mut self, e: &EntityType) -> String {
+        let EntityType::Text(t) = e else {
+            return String::new();
+        };
+        let mut opt = String::new();
+        let mut lost = false;
+        match finite_parameter(t.width_factor) {
+            Some(w) if w == 1.0 => {}
+            Some(w) if w > 0.0 && w <= 100.0 => opt += &format!(", width_factor: {}", fmt_num(w)),
+            _ => lost = true,
+        }
+        match finite_parameter(t.oblique_angle.to_degrees()) {
+            Some(deg) if deg == 0.0 => {}
+            Some(deg) if deg.abs() <= 85.0 => opt += &format!(", oblique_deg: {}", fmt_num(deg)),
+            _ => lost = true,
+        }
+        if t.generation_flags & 2 != 0 {
+            opt += ", backward: true";
+        }
+        if t.generation_flags & 4 != 0 {
+            opt += ", upside_down: true";
+        }
+        if lost {
+            self.skip("TEXT_FORMAT");
+        }
+        opt
+    }
+
+    /// `attach` and `line_spacing` options for an MTEXT that is not top-left or
+    /// single-spaced (DXF 71 / 44). A line spacing `d.mtext` would refuse is left
+    /// off and counted as `MTEXT_LAYOUT`.
+    fn mtext_layout_opt(&mut self, e: &EntityType) -> String {
+        let EntityType::MText(m) = e else {
+            return String::new();
+        };
+        let mut opt = String::new();
+        let code = m.attachment_point as usize;
+        if code > 1 {
+            if let Some(name) = crate::drawing::MTEXT_ATTACH.get(code - 1) {
+                opt += &format!(", attach: {}", js_str(name));
+            }
+        }
+        match finite_parameter(m.line_spacing_factor) {
+            Some(f) if f == 1.0 => {}
+            Some(f) if (0.25..=4.0).contains(&f) => opt += &format!(", line_spacing: {}", fmt_num(f)),
+            _ => self.skip("MTEXT_LAYOUT"),
+        }
+        opt
+    }
+
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
@@ -276,43 +345,22 @@ impl EmitCtx {
     }
 }
 
-pub(super) fn quantize_for_fmt(v: f64) -> Option<f64> {
-    if !v.is_finite() {
-        return None;
-    }
-    let abs = v.abs();
-    if abs < 1e-9 {
-        return Some(0.0);
-    }
-    let scale = if abs >= 1e5 { 1_000_000_000.0 } else { 1_000_000.0 };
-    let r = (v * scale).round() / scale;
-    if !r.is_finite() {
-        return None;
-    }
-    Some(if r.abs() < 1e-9 { 0.0 } else { r })
+/// Validate before testing geometric degeneracy. Rounding here can turn a
+/// positive radius into zero or make distinct endpoints coincide (#878).
+pub(super) fn finite_parameter(v: f64) -> Option<f64> {
+    v.is_finite().then_some(v)
 }
 
 pub(super) fn fmt_num(v: f64) -> String {
-    let Some(r) = quantize_for_fmt(v) else {
-        return "0".to_owned();
-    };
-    if r == 0.0 {
-        return "0".to_owned();
+    fmt_num_roundtrip(v).unwrap_or_else(|| "0".to_owned())
+}
+
+/// Emit a round-trip decimal, normalizing signed zero.
+pub(super) fn fmt_num_roundtrip(v: f64) -> Option<String> {
+    if !v.is_finite() {
+        return None;
     }
-    if r.abs() < 1e5 && (r - r.round()).abs() < 1e-9 && r.abs() < 1e15 {
-        return format!("{}", r.round() as i64);
-    }
-    let s = if r.abs() >= 1e5 {
-        format!("{r:.9}")
-    } else {
-        format!("{r:.6}")
-    };
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    if trimmed == "-0" || trimmed.is_empty() {
-        "0".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    Some(if v == 0.0 { "0".to_owned() } else { format!("{v}") })
 }
 
 pub(super) fn js_str(s: &str) -> String {
@@ -407,11 +455,11 @@ pub(super) fn normalize_polyline(
     let mut out_pts: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
     let mut out_b: Vec<f64> = Vec::with_capacity(pts.len());
     for (i, &p) in pts.iter().enumerate() {
-        let (Some(qx), Some(qy)) = (quantize_for_fmt(p[0]), quantize_for_fmt(p[1])) else {
+        let (Some(qx), Some(qy)) = (finite_parameter(p[0]), finite_parameter(p[1])) else {
             return None;
         };
         let qpt = [qx, qy];
-        let Some(qb) = quantize_for_fmt(bulges.get(i).copied().unwrap_or(0.0)) else {
+        let Some(qb) = finite_parameter(bulges.get(i).copied().unwrap_or(0.0)) else {
             return None;
         };
         if out_pts.last() == Some(&qpt) {
@@ -505,10 +553,10 @@ pub(super) fn emit_curve_js(
     match e {
         EntityType::Line(l) => {
             let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                quantize_for_fmt(l.start.x),
-                quantize_for_fmt(l.start.y),
-                quantize_for_fmt(l.end.x),
-                quantize_for_fmt(l.end.y),
+                finite_parameter(l.start.x),
+                finite_parameter(l.start.y),
+                finite_parameter(l.end.x),
+                finite_parameter(l.end.y),
             ) else {
                 return Err("Line(degenerate)");
             };
@@ -529,9 +577,9 @@ pub(super) fn emit_curve_js(
             let mirrored = ocs_mirrored(ci.normal).ok_or("Circle(tilted_ocs)")?;
             let ocs_x = if mirrored { -ci.center.x } else { ci.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ocs_x),
-                quantize_for_fmt(ci.center.y),
-                quantize_for_fmt(ci.radius),
+                finite_parameter(ocs_x),
+                finite_parameter(ci.center.y),
+                finite_parameter(ci.radius),
             ) else {
                 return Err("Circle(degenerate)");
             };
@@ -551,9 +599,9 @@ pub(super) fn emit_curve_js(
             let mirrored = ocs_mirrored(ar.normal).ok_or("Arc(tilted_ocs)")?;
             let ocs_x = if mirrored { -ar.center.x } else { ar.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ocs_x),
-                quantize_for_fmt(ar.center.y),
-                quantize_for_fmt(ar.radius),
+                finite_parameter(ocs_x),
+                finite_parameter(ar.center.y),
+                finite_parameter(ar.radius),
             ) else {
                 return Err("Arc(degenerate)");
             };
@@ -567,12 +615,12 @@ pub(super) fn emit_curve_js(
                 (ar.start_angle.to_degrees(), ar.end_angle.to_degrees())
             };
             let (Some(sdeg), Some(edeg)) = (
-                quantize_for_fmt(start),
-                quantize_for_fmt(end),
+                finite_parameter(start),
+                finite_parameter(end),
             ) else {
                 return Err("Arc(degenerate)");
             };
-            if (edeg - sdeg).rem_euclid(360.0) <= 1e-6 {
+            if (edeg - sdeg).rem_euclid(360.0) == 0.0 {
                 return Err("Arc(degenerate)");
             }
             let _ = writeln!(
@@ -786,7 +834,7 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
             } else {
                 0.0
             };
-            let rot_opt = match quantize_for_fmt(m.rotation.to_degrees().rem_euclid(360.0)) {
+            let rot_opt = match finite_parameter(m.rotation.to_degrees().rem_euclid(360.0)) {
                 Some(deg) if deg != 0.0 && deg < 360.0 => format!(", rotation: {}", fmt_num(deg)),
                 _ => String::new(),
             };
@@ -1028,7 +1076,7 @@ fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     }
     // Validate the values the code will hold, the way `d.linetype` checks
     // them on replay: at least one non-zero length and a finite total.
-    let pattern_q = lt.elements.iter().map(|e| quantize_for_fmt(e.length)).collect::<Option<Vec<f64>>>()?;
+    let pattern_q = lt.elements.iter().map(|e| finite_parameter(e.length)).collect::<Option<Vec<f64>>>()?;
     if !pattern_q.iter().any(|&v| v != 0.0) || !pattern_q.iter().map(|v| v.abs()).sum::<f64>().is_finite() {
         return None;
     }
@@ -1277,7 +1325,7 @@ fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     if font_file.is_empty() {
         return None;
     }
-    let wf = quantize_for_fmt(ts.width_factor)?;
+    let wf = finite_parameter(ts.width_factor)?;
     if wf <= 0.0 {
         return None;
     }
@@ -1405,9 +1453,9 @@ fn emit_attdef_in_block(
     };
     let prompt_clean = sanitize_single_line_text(&ad.prompt).unwrap_or_else(|| ad.tag.clone());
     let (Some(x), Some(y), Some(h)) = (
-        quantize_for_fmt(ad.insertion_point.x),
-        quantize_for_fmt(ad.insertion_point.y),
-        quantize_for_fmt(ad.height),
+        finite_parameter(ad.insertion_point.x),
+        finite_parameter(ad.insertion_point.y),
+        finite_parameter(ad.height),
     ) else {
         ctx.bad_attdef_blocks.insert(block_key.to_owned());
         return false;
@@ -1460,7 +1508,7 @@ fn emit_block_member(
             false
         }
     } || {
-        let extra = format!("{}{}", ctx.entity_text_style_opt(doc, ent), lt);
+        let extra = format!("{}{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent), ctx.mtext_layout_opt(ent));
         match emit_text_js(ent, "b", &layer, &extra, body) {
             Ok(done) => done,
             Err(reason) => {
@@ -1514,7 +1562,7 @@ fn emit_block_member(
                 },
                 ctx,
                 &mut target,
-            );
+            ) > 0;
         }
     }
     if emitted {
@@ -1641,7 +1689,7 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c));
+            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.text_format_opt(e));
             match emit_text_js(e, "d", &safe_layer, &extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("Text(invalid)"),
@@ -1662,7 +1710,7 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c));
+            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.mtext_layout_opt(e));
             match emit_text_js(e, "d", &safe_layer, &extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("MText(invalid)"),
@@ -1702,7 +1750,7 @@ fn emit_single_entity(
             Ok(true) => ctx.emitted_count += 1,
             Err(reason) => ctx.skip(reason),
             Ok(false) => {
-                if emit_insert_or_skip(
+                ctx.emitted_count += emit_insert_or_skip(
                     other,
                     &EntityMeta {
                         target: "d",
@@ -1714,9 +1762,7 @@ fn emit_single_entity(
                     },
                     ctx,
                     target,
-                ) {
-                    ctx.emitted_count += 1;
-                }
+                );
             }
         }
         }
@@ -1728,21 +1774,22 @@ fn emit_insert_or_skip(
     meta: &EntityMeta<'_>,
     ctx: &mut EmitCtx,
     target: &mut EmitTarget<'_>,
-) -> bool {
+) -> usize {
     let EntityMeta { target: receiver, handle, raw_layer, appearance, is_top_level, stroke } = meta;
     let color_opt = appearance.js() + stroke;
-    let entities_json = &mut *target.entities_json;
-    let code = &mut *target.code;
     let Some(ins) = cad_kernel::as_insert(e) else {
         ctx.skip(&entity_type_label(e));
-        return false;
+        return 0;
     };
     let mirrored = ocs_mirrored(ins.normal);
-    let (at_x, at_y, rot_deg, sx, sy) = if mirrored == Some(true) {
-        (-ins.insert_point.x, ins.insert_point.y, -ins.rotation.to_degrees(), -ins.x_scale(), ins.y_scale())
-    } else {
-        (ins.insert_point.x, ins.insert_point.y, ins.rotation.to_degrees(), ins.x_scale(), ins.y_scale())
-    };
+    // In the -Z plane, reflecting world X reverses rotation and reflects local
+    // X (including column spacing). Row spacing and local Y do not change.
+    let sign = if mirrored == Some(true) { -1.0 } else { 1.0 };
+    let x = sign * ins.insert_point.x;
+    let y = ins.insert_point.y;
+    let angle = ins.rotation.to_degrees();
+    let rot_deg = if sign < 0.0 { (-angle).rem_euclid(360.0) } else { angle };
+    let (sx, sy) = (sign * ins.x_scale(), ins.y_scale());
     let mut attrs: BTreeMap<String, String> = BTreeMap::new();
     let mut attr_upper: HashSet<String> = HashSet::new();
     let mut attrs_valid = mirrored == Some(false);
@@ -1762,16 +1809,21 @@ fn emit_insert_or_skip(
         attrs.insert(a.tag.clone(), a.value.clone());
     }
     if *is_top_level {
-        if let Some(list) = entities_json.as_mut() {
+        if let Some(list) = target.entities_json.as_mut() {
             let mut rec = json!({
                 "handle": handle, "type": "insert", "layer": raw_layer,
-                "block": ins.block_name,
-                "at": [at_x, at_y],
-                "rotation_deg": rot_deg,
+                "block": ins.block_name, "at": [x, y], "rotation_deg": rot_deg,
                 "scale_x": sx, "scale_y": sy, "attributes": attrs,
             });
+            if cad_kernel::minsert_raw_cell_count(ins) > 1 {
+                rec["row_count"] = json!(ins.row_count.max(1));
+                rec["column_count"] = json!(ins.column_count.max(1));
+                rec["row_spacing"] = json!(ins.row_spacing);
+                rec["column_spacing"] = json!(sign * ins.column_spacing);
+            }
             if mirrored.is_none() {
                 rec["normal"] = json!([ins.normal.x, ins.normal.y, ins.normal.z]);
+                rec["elevation"] = json!(ins.insert_point.z);
             }
             appearance.record(&mut rec);
             list.push(rec);
@@ -1779,22 +1831,34 @@ fn emit_insert_or_skip(
     }
     if mirrored.is_none() {
         ctx.skip("Insert(tilted_ocs)");
-        return false;
+        return 0;
     }
     let block_key = ins.block_name.to_ascii_lowercase();
     let Some(safe_blk) = ctx.block_map.get(&block_key).cloned() else {
         ctx.skip("Insert(unresolved_block)");
-        return false;
+        return 0;
     };
     if !sx.is_finite()
         || !sy.is_finite()
         || sx.abs() < MIN_WRITER_SCALE
         || sy.abs() < MIN_WRITER_SCALE
-        || !at_x.is_finite()
-        || !at_y.is_finite()
+        || !rot_deg.is_finite()
+        || !cad_kernel::coord_is_valid(x)
+        || !cad_kernel::coord_is_valid(y)
     {
         ctx.skip("Insert(invalid_transform)");
-        return false;
+        return 0;
+    }
+    // The generated block already carries its base point. A zero base yields
+    // the per-cell insertion points without applying the base offset twice.
+    let Some(cells) = cad_kernel::expander::grid_cells(ins, acadrust::types::Vector3::ZERO) else {
+        ctx.skip("Insert(array_limit)");
+        return 0;
+    };
+    let count = cells.len();
+    if count > MAX_EMITTED_ENTITIES.saturating_sub(ctx.emitted_count) {
+        ctx.skip("entity_cap_exceeded");
+        return 0;
     }
     let attrs_opt = if attrs.is_empty() {
         String::new()
@@ -1812,19 +1876,38 @@ fn emit_insert_or_skip(
             String::new()
         }
     };
-    let safe_layer = ctx.safe_layer(raw_layer);
-    let _ = writeln!(
-        code,
-        "{receiver}.insert({}, {}, {}, {{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }});",
-        js_str(&safe_blk),
-        fmt_num(at_x),
-        fmt_num(at_y),
-        js_str(&safe_layer),
+    let block = js_str(&safe_blk);
+    let opts = format!(
+        "{{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }}",
+        js_str(&ctx.safe_layer(raw_layer)),
         fmt_num(rot_deg),
         fmt_num(sx),
         fmt_num(sy),
     );
-    true
+    let code = &mut *target.code;
+    if count == 1 {
+        let _ = writeln!(code, "{receiver}.insert({block}, {}, {}, {opts});", fmt_num(x), fmt_num(y));
+    } else {
+        // Drawing has no MINSERT primitive. Share the options once, and never
+        // leave a partial grid in the output if a later cell is out of bounds.
+        let start = code.len();
+        code.push('[');
+        for (i, cell) in cells.enumerate() {
+            let [cx, cy] = cell.cell_origin;
+            if !cad_kernel::coord_is_valid(cx) || !cad_kernel::coord_is_valid(cy) {
+                code.truncate(start);
+                ctx.skip("Insert(invalid_transform)");
+                return 0;
+            }
+            if i != 0 {
+                code.push(',');
+            }
+            let _ = write!(code, "[{},{}]", fmt_num(cx), fmt_num(cy));
+        }
+        let _ = writeln!(code, "].forEach(p => {receiver}.insert({block}, p[0], p[1], {opts}));");
+        ctx.skip("Insert(array_flattened)");
+    }
+    count
 }
 
 /// O(n log n) spatial point clustering using `rstar::RTree` and `petgraph::unionfind::UnionFind`.

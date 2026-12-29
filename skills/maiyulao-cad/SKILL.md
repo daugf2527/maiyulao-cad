@@ -1,9 +1,9 @@
 ---
 name: maiyulao-cad
-description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v13.3.0 (zero AutoCAD/ODA/Python required).
+description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v13.4.0 (zero AutoCAD/ODA/Python required).
 ---
 
-# `maiyulao-cad` v13.3.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
+# `maiyulao-cad` v13.4.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
 
 > **Unified `CanonicalScene` / `RichSceneIR` Architecture + Default JS/TS Compiler MCP (`cad_eval`) + 7 Orthogonal CLI Primitives**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf` / `.dst` / `.dws` / `.dwt`) with in-process JS/TS execution (zero Node.js), `ezpz` 2D constraint solver (`cad.sketch()`), `petgraph` parametric dependency graph (`cad.ir()`), `i_overlay` polygon offset/booleans, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI / Standards** vertical semantic packs.
 
@@ -38,12 +38,18 @@ Verify installation and CJK font discovery:
 maiyulao-cad doctor --json
 ```
 
+If a documented option or method is missing, an older copy may come first in `PATH`. List all copies, then check the version of each one:
+```bash
+type -a maiyulao-cad        # Windows: where.exe maiyulao-cad
+maiyulao-cad --version
+```
+
 > **MCP Server Registration (default JS/TS compiler)**: Generic MCP clients can use `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. **Codex CLI users should run `codex mcp add maiyulao-cad -- maiyulao-cad mcp` instead of pasting that JSON into `config.toml`.** The MCP server exposes only **`cad_eval`**; call `cad.dts()` (or run `maiyulao-cad eval --dts`) for the current TypeScript declarations.
 
 ## 1. Core Invariants
 1. **Default to `cad_eval` (MCP) / `maiyulao-cad eval` (CLI) for multi-step CAD workflows** — run `cad.open(path)` once to reuse the in-memory document cache, filter/compute in Rust, and return compact summaries (zero wasted round-trips or image tokens).
 2. **Call `cad.dts()` first when unsure of the JS/TS API** (`{"code":"return cad.dts();"}` or `maiyulao-cad eval --dts`).
-3. **Always inspect/query structured data before rendering pixels** — `doc.summary()`, `doc.entities()`, `doc.texts()`, `doc.dimensions()`, `doc.inserts()`, `doc.loops()` return exact CAD world coordinates.
+3. **Always inspect/query structured data before rendering pixels** — `doc.summary()`, `doc.entities()`, `doc.texts()`, `doc.dimensions()`, `doc.inserts()`, `doc.loops()` return exact CAD world coordinates. A HATCH row joins its loops in `vertices`; draw each entry of `loops` (`vertices.slice(start, start + count)`) separately. For the outline length of a HATCH read `perimeter.total`, not `length` (also on `query` rows); with `exact: false` it may differ from the visible outline. A row with `vertices_omitted` has more than 512 points; call `doc.entities({ ..., include_points: true })` with a narrow filter.
 4. **Never dump full drawings raw into context**:
    - In CLI mode, `inspect <file> --json` defaults to `summary_mode: true` (`entity_rows` omitted, `texts`/`text_rows`/`dims` capped at 80). Use `--fields` or `--budget-tokens`.
    - **Check layout scope before reporting missing content.** Inspect `active_layout`, `layouts`, `other_layouts`, `paper_layouts_summary`, and `direct_native_tables` (`--layout "<sheet>"` or `--layout all`).
@@ -51,7 +57,7 @@ maiyulao-cad doctor --json
 5. **Dual-tier anti-hallucination physical area (`measure`)**:
    - `total_net_area_m2` is populated **only** when physical scale/units are verified. When uncalibrated, it stays `null` while `header_insunits_area_m2` exposes the unverified header-only fallback. Always check `scale_source`, `unit_mismatch_warning`, `scale_zones`, and `area_m2_unavailable_reason` before quoting square-meter quantities.
 6. **Always pass `--json`** on CLI verbs so stdout is pure machine-readable JSON (`{ "ok": false, "error_code": ..., "message": ..., "hint": ... }` on failure).
-7. **Non-destructive output**: Always write edits and new drawings to a fresh output path; never overwrite source files.
+7. **Non-destructive output**: Always write edits and new drawings to a fresh output path; never overwrite source files. If the path exists, choose a new name; do not delete the old file.
 
 ## 2. Default Mode: Embedded JS/TS (`cad_eval` / `maiyulao-cad eval`)
 
@@ -61,10 +67,35 @@ All examples below work directly in MCP `cad_eval` (`{"code":"..."}`) or on the 
 ```js
 const doc = cad.open("plan.dwg", { layout: "Model" });
 const summary = doc.summary();
+const vps = doc.viewports({ layout: "all" }); // Fast PaperSpace clip_model_bbox & frozen layers without full loop stitching
 const hiddenTexts = doc.texts({ include_hidden: true }).filter((t) => t.layer_hidden);
 const fakeDims = doc.dimensions().filter((d) => d.is_overridden && Math.abs(d.mismatch_delta) > 1);
 const dups = doc.duplicateSegments();
-return { summary, hiddenCount: hiddenTexts.length, fakeDims, dupCount: dups.length };
+return { summary, vps: vps.length, hiddenCount: hiddenTexts.length, fakeDims, dupCount: dups.length };
+```
+
+### AI × CAD Cross-Discipline Quantity Takeoff Workflow (全专业通用算量母版 + 4 场景规则卡)
+Let Rust handle **exact geometry & viewport isolation** while the AI detects the drawing discipline first and loads the matching rule card (`AEC/Interior`, `MEP`, `Structural/Civil/Landscape`, or `MCAD/Steel BOM`) — see [references/qto-workflow.md](./references/qto-workflow.md) (bundled inside the skill, with **1 Universal Master Prompt + 4 Pluggable Cards**) and [docs/ai-qto-playbook.md](../../docs/ai-qto-playbook.md):
+
+1. **Detect Discipline, Scope & Outliers first (先判专业再锁视口)**: Inspect `doc.summary().layouts`, layers/blocks, and `doc.viewports({ layout: "all" })` to pin each sheet's `clip_model_bbox` and `frozen_layers_in_vp` (or isolate separate mechanical views / zone boundaries). Never run `cad.measure(file, { layout: "all" })` on huge 20+ layout files. Check `scale_source`, `total_net_area_m2` (`null` means uncalibrated), and `doc.dimensions()` `is_overridden` tamper deltas before quoting physical quantities.
+2. **Point, Line & Surface Primitives (点/线/面分步防踩坑)**:
+   - **Blocks (`doc.inserts()`)**: Count blocks, exclude legend templates, and warn if symbols were exploded onto layer `"0"`.
+   - **Linear runs (`doc.segmentRelations()`)**: Pass `parallel_gap` and `max_cap_len` to separate short end-cap candidates (judged on native pre-`bbox` length; deduct only `short_cap_bridged_len`, review `short_cap_dangling_len`/`short_cap_isolated_len`, and keep `clip_short_len` bbox-cut stubs, which stay in `unique_len`), merge collinear duplicates, pair opposite faces (`paired_centerline_approx_len` for walls/double-line ducts/beams), isolate single runs (`unpaired_len`), and check cross-layer overlaps (`against_matched_len`).
+   - **HATCH fills (`cad.booleanPolygons()`)**: Never sum raw `HATCH` areas blindly or flatten mixed patterns in one layer together. Group by `(layer, hatch.pattern.name, color)`, merge each group with `cad.booleanPolygons("union", groupHatches, [])` for net `area` and seam-free `perimeter`, intersect with closed zone boundary polylines when splitting sub-areas, and cross-check unhatched rooms in `doc.loops()`.
+3. **Hidden Dimensions, Schedules & Visual Check (补第三维、对表账、截图核验)**: Bind missing 2D-projected dimensions (ceiling/story heights, MEP vertical risers, slab/plate thicknesses, unit weights, opening exclusions) from `doc.texts()` / `cad.inspect()` tables, inspect `cad.render(..., { max_px: 1200, max_kb: 100, grid: true })`, and explicitly list unverified assumptions rather than guessing.
+
+> **Ready-to-paste Universal QTO Prompt**: Use the copy-paste Chinese & English cross-discipline master templates + 4 pluggable rule cards in [`references/qto-workflow.md`](./references/qto-workflow.md) (or invoke MCP prompt `measure-quantities`).
+
+```js
+// Quick QTO recipe: deduplicate ceiling hatches + decompose double-line partition & finish runs inside a viewport bbox
+const doc = cad.open("plan.dwg");
+const vp = doc.viewports({ layout: "all" })[0];
+const bbox = vp?.clip_model_bbox || doc.summary().bbox;
+const hatches = doc.entities({ type: "HATCH", layer: ["CEIL"], bbox });
+const ceilNet = cad.booleanPolygons("union", hatches, []);
+const wallRel = doc.segmentRelations({ layer: ["WALL"], parallel_gap: [40, 350], max_cap_len: 350, bbox });
+const finishRel = doc.segmentRelations({ layer: ["TILE"], against_layer: ["WALL"], against_max_gap: 350, bbox });
+return { ceilArea: ceilNet.area, ceilPerim: ceilNet.perimeter, wallRel, finishRel };
 ```
 
 Return a render result (`out_path` ending in `.jpg`/`.jpeg`/`.png`) from `cad_eval` to inspect geometry visually:
@@ -85,9 +116,19 @@ d.hatch([[0, 0], [600, 0], [600, 400], [0, 400]], { layer: "AREA", pattern: "SOL
 // `.raw()` remains an escape hatch for low-level custom spec fields.
 
 const saved = d.save("room.dwg");
+const dxf = d.save("room.dxf"); // the same drawing, no need to draw it again
 const area = cad.measure("room.dwg", { loops: true, layer: "AREA" });
-return { saved, area };
+return { saved, dxf, area };
 ```
+
+**Save rules**:
+- Each `d.save(path)` writes the whole drawing. Draw more and save again when needed.
+- A failed `d.save()` keeps the content. Correct the path or the version, or add a missing linetype, style, block or object, and call it again on the same object.
+- An object, block, style or operation that is itself invalid cannot be removed or replaced. Close the drawing and draw it again.
+- Call `d.toSpec()` before the first `d.save()`. After it, `toSpec()` throws `COACH_SPEC_SAVED`. It throws `COACH_SPEC_STREAMED` from 2048 objects on, after `autoLayoutLabels()`, and after a `save()` that failed for another reason than its path.
+- `d.close()` frees the memory; later calls throw `COACH_DRAWING_CLOSED`.
+- Limits: 8 open drawings, and 500000 objects together in drawings on which `save()` was called. Above a limit, the oldest saved drawings without new changes are released (`COACH_DRAWING_RELEASED`); their files stay. Drawings with a failed save or new changes are never released and do not count toward the 8.
+- `HEAP_LIMIT_EXCEEDED` ends the script, also inside `try`/`catch`: at a 9th open drawing without any `save()` (a drawing opens at 2048 objects), or when drawings with a failed save or new changes hold more than 500000 objects. Call `d.close()` on drawings that you do not need.
 
 > **JS facade vs full declarative spec**: `Drawing` exposes first-class methods for `ellipse` (two overloads: numeric radii `(center, rx, ry, opts)` or vector+ratio `(center, [mx, my], ratio, opts)` with `0 < ratio <= 1`), `spline` / `splineFit` / `splineControl` (with knots/weights/tangents), `hatch` (polyline/bulge/edge paths, islands, patterns & 2-color DXF `453=2` gradients), `leader`, `multileader`, `table`, `wipeout`, `attdef`, and `point`. Use `{ rgb: [r, g, b] }` (never bare `[r, g, b]`) for TrueColor, optional `transparency`, and expect `d.save()` to throw on existing paths (always write to a new filename). Unknown option keys are rejected strictly with actionable `how_to_fix` guidance. Use `cad.create(fullSpec, out)` when passing a complete declarative writer spec directly (including `linetypes`, `dimension_styles`, `text_styles`, `layouts`, and `operations` such as `trim`/`extend`/`break`/`fillet`/`chamfer`/`offset` (`corners: "sharp" | "round"`)/`stretch`/`explode`/`mirror`/`array`/`join`/`bind_parameter`/`set_parameter`). Dimension text respects `DIMLUNIT`/`DIMFRAC`/`DIMZIN`; MTEXT formatting can be preserved via `set.raw_value` and `query --include-raw-text`. Call `cad.dts()` (or `maiyulao-cad eval --dts`) for exact signatures.
 

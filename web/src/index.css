@@ -403,6 +403,27 @@
   .choice[aria-checked='false'] > .choice-check {
     visibility: hidden;
   }
+  /* The cross and the larger picture of a file (FileRow.tsx). A finger cannot point, so it always sees the cross. */
+  .file-remove,
+  .file-preview {
+    opacity: 0;
+    transition: opacity 150ms ease-out, scale 200ms var(--ease-fluid);
+  }
+  .file-preview {
+    scale: 0.95;
+  }
+  .file-chip:hover > .file-remove,
+  .file-chip:focus-within > .file-remove,
+  .file-chip:hover > .file-preview,
+  .file-chip:focus-within > .file-preview {
+    opacity: 1;
+    scale: 1;
+  }
+  @media (pointer: coarse) {
+    .file-remove {
+      opacity: 1;
+    }
+  }
   .prompt-pick {
     flex-shrink: 1;
     min-width: 0;

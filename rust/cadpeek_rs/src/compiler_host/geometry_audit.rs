@@ -441,10 +441,44 @@ pub(super) fn point_in_polygon(px: f64, py: f64, verts: &[[f64; 2]]) -> bool {
     inside
 }
 
+/// Most points a row lists unless the caller asks for all of them.
+const MAX_ROW_VERTICES: usize = 512;
+const FETCH_ALL_VERTICES: &str = "doc.entities({ ...same options, include_points: true }) returns \
+every vertex; add offset and limit: 1 to read a single row";
+
+fn insert_vertices(
+    map: &mut serde_json::Map<String, Value>,
+    e: &SceneEntity,
+    include_points: bool,
+) {
+    if e.points.is_empty() {
+        return;
+    }
+    let loops = e.hatch_loops();
+    if include_points || e.points.len() <= MAX_ROW_VERTICES {
+        map.insert("vertices".into(), json!(e.points));
+        if let Some(loops) = loops {
+            map.insert("loops".into(), json!(loops));
+        }
+        return;
+    }
+    let mut omitted = json!({
+        "count": e.points.len(),
+        "limit": MAX_ROW_VERTICES,
+        "reason": "vertex_limit",
+        "fetch": FETCH_ALL_VERTICES,
+    });
+    if let Some(loops) = loops {
+        omitted["loop_count"] = json!(loops.len());
+    }
+    map.insert("vertices_omitted".into(), omitted);
+}
+
 pub(super) fn entity_to_rich_json(
     e: &SceneEntity,
     doc: &CadDocument,
     scene: &NormalizedScene,
+    include_points: bool,
 ) -> Value {
     let (layer_hidden, layer_frozen) = if scene.include_hidden_layers {
         (scene.is_layer_hidden(&e.layer), scene.is_layer_frozen(&e.layer))
@@ -464,6 +498,12 @@ pub(super) fn entity_to_rich_json(
     map.insert("bbox".into(), json!(e.bbox));
     map.insert("length".into(), json!(e.length));
     map.insert("area".into(), json!(e.area));
+    if let Some(perimeter) = e.perimeter() {
+        map.insert("perimeter".into(), json!(perimeter.ok()));
+        if let Err(reason) = perimeter {
+            map.insert("perimeter_unavailable_reason".into(), json!(reason));
+        }
+    }
     map.insert("closed".into(), json!(e.closed));
     if let Some(ref txt) = e.text {
         map.insert("text".into(), json!(txt));
@@ -474,8 +514,21 @@ pub(super) fn entity_to_rich_json(
     if e.rotation_deg != 0.0 {
         map.insert("rotation".into(), json!(e.rotation_deg));
     }
-    if !e.points.is_empty() && e.points.len() <= 512 {
-        map.insert("vertices".into(), json!(e.points));
+    insert_vertices(&mut map, e, include_points);
+    if let Some(ref hg) = e.hatch {
+        let total_pts: usize = hg.boundary_loops.iter().map(|l| l.points.len()).sum();
+        if total_pts <= 16_384 {
+            map.insert("hatch".into(), json!(&**hg));
+        } else {
+            map.insert(
+                "hatch".into(),
+                json!({
+                    "pattern": &hg.pattern,
+                    "boundary_loops_omitted": true,
+                    "loop_count": hg.boundary_loops.len(),
+                }),
+            );
+        }
     }
     let is_expanded_child = !e.block_path.is_empty() || e.source_document_id != 0;
     if is_expanded_child {
@@ -817,7 +870,7 @@ mod tests {
             bbox: [970.0, 20.0, 990.0, 40.0],
             ..Default::default()
         };
-        let line_json = entity_to_rich_json(&line_ent, &doc, &sc);
+        let line_json = entity_to_rich_json(&line_ent, &doc, &sc, false);
         assert_eq!(line_json["start"], json!([990.0, 20.0]));
         assert_eq!(line_json["end"], json!([970.0, 40.0]));
 
@@ -829,9 +882,10 @@ mod tests {
             bbox: [970.0, -10.0, 990.0, 10.0],
             ..Default::default()
         };
-        let cir_json = entity_to_rich_json(&cir_ent, &doc, &sc);
+        let cir_json = entity_to_rich_json(&cir_ent, &doc, &sc, false);
         assert_eq!(cir_json["center"], json!([980.0, 0.0]));
         assert_eq!(cir_json["radius"], json!(10.0));
+        assert!(cir_json.get("vertices").is_none() && cir_json.get("vertices_omitted").is_none());
 
         // Un-transformed local ARC center/radius/angles must NOT leak onto expanded children.
         let arc_ent = SceneEntity {
@@ -843,7 +897,7 @@ mod tests {
             bbox: [970.0, 0.0, 980.0, 10.0],
             ..Default::default()
         };
-        let arc_json = entity_to_rich_json(&arc_ent, &doc, &sc);
+        let arc_json = entity_to_rich_json(&arc_ent, &doc, &sc, false);
         assert!(arc_json.get("center").is_none());
         assert!(arc_json.get("start_angle").is_none());
 
@@ -856,7 +910,7 @@ mod tests {
             bbox: [10.0, 20.0, 30.0, 40.0],
             ..Default::default()
         };
-        let top_json = entity_to_rich_json(&top_line, &doc, &sc);
+        let top_json = entity_to_rich_json(&top_line, &doc, &sc, false);
         assert_eq!(top_json["start"], json!([10.0, 20.0]));
         assert_eq!(top_json["end"], json!([30.0, 40.0]));
     }

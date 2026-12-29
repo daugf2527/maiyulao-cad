@@ -351,14 +351,16 @@ struct FrameCandidate {
     layer: String,
 }
 
-fn round_coord(v: f64, span: f64) -> f64 {
-    let dec = (3.0 - span.max(1e-9).log10().floor()).clamp(2.0, 6.0) as i32;
-    let factor = 10_f64.powi(dec);
-    (v * factor).round() / factor
-}
-
 fn round_bbox_array(bb: (f64, f64, f64, f64)) -> [f64; 4] {
     crate::geometry_core::round_bbox4_like_inspect(bb.into())
+}
+
+/// Published frame geometry on the shared `inspect` bbox contract (#889): each axis keeps its
+/// own precision, bounds round outward, and width/height come from the published bounds, so a
+/// thin frame never reports a zero extent and `bbox[0] + width == bbox[2]`.
+fn published_frame_geometry(bb: (f64, f64, f64, f64)) -> ([f64; 4], f64, f64) {
+    let d = crate::geometry_core::BBoxDict::from_bounds(bb.0, bb.1, bb.2, bb.3);
+    ([d.xmin, d.ymin, d.xmax, d.ymax], d.width, d.height)
 }
 
 fn bbox_area(b: (f64, f64, f64, f64)) -> f64 {
@@ -1401,16 +1403,14 @@ fn extract_sub_views_in_frame(
             })
             .collect();
         let scale = infer_subview_scale(&sub_dims);
-        let cw = b[2] - b[0];
-        let ch = b[3] - b[1];
-        let span = cw.max(ch);
+        let (bbox, width, height) = published_frame_geometry((b[0], b[1], b[2], b[3]));
         out.push(SubViewRegion {
             sub_view_id: idx + 1,
             frame_id,
             title,
-            bbox: round_bbox_array((b[0], b[1], b[2], b[3])),
-            width: round_coord(cw, span),
-            height: round_coord(ch, span),
+            bbox,
+            width,
+            height,
             inferred_scale: scale,
             entity_count: comp.count,
             text_count: tc,
@@ -2174,13 +2174,13 @@ pub fn detect_frames_from_loaded(
         let drawing_title = matched_tb.as_ref().and_then(|tb| tb.drawing_title.clone());
         let frame_inferred_scale = infer_subview_scale(&frame_dims);
 
-        let span = w.max(h);
         let _ = (&frame_dims, &excl);
+        let (bbox, width, height) = published_frame_geometry(cand.bbox);
         frames.push(FrameInfo {
             index: 0,
-            bbox: round_bbox_array(cand.bbox),
-            width: round_coord(w, span),
-            height: round_coord(h, span),
+            bbox,
+            width,
+            height,
             aspect_ratio: if h > 0.0 {
                 ((w / h) * 1000.0).round() / 1000.0
             } else {
@@ -2359,12 +2359,10 @@ pub fn detect_frames_from_loaded(
         let icos = inspect.layout_rot_rad.cos();
         let isin = inspect.layout_rot_rad.sin();
         for f in &mut frames {
-            f.bbox = crate::rot_bbox_aabb(f.bbox, icos, isin);
-            let w = (f.bbox[2] - f.bbox[0]).abs();
-            let h = (f.bbox[3] - f.bbox[1]).abs();
-            let span = w.max(h);
-            f.width = round_coord(w, span);
-            f.height = round_coord(h, span);
+            let r = crate::rot_bbox_aabb(f.bbox, icos, isin);
+            let w = (r[2] - r[0]).abs();
+            let h = (r[3] - r[1]).abs();
+            (f.bbox, f.width, f.height) = published_frame_geometry((r[0], r[1], r[2], r[3]));
             f.aspect_ratio = if h > 0.0 {
                 ((w / h) * 1000.0).round() / 1000.0
             } else {
@@ -2433,7 +2431,6 @@ pub fn detect_frames_from_loaded(
 
 fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo, bool)> {
     let sb = inspect.bbox.as_ref()?;
-    let span = sb.width.max(sb.height);
     let tb = inspect.title_block.clone();
     let drawing_no = tb.as_ref().and_then(|t| t.drawing_no.clone());
     let drawing_title = tb.as_ref().and_then(|t| t.drawing_title.clone());
@@ -2470,9 +2467,10 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
     Some((
         FrameInfo {
             index: 1,
-            bbox: round_bbox_array((sb.xmin, sb.ymin, sb.xmax, sb.ymax)),
-            width: round_coord(sb.width, span),
-            height: round_coord(sb.height, span),
+            // `sb` is already a published BBoxDict; reuse it instead of rounding a second time.
+            bbox: [sb.xmin, sb.ymin, sb.xmax, sb.ymax],
+            width: sb.width,
+            height: sb.height,
             aspect_ratio: if sb.height > 0.0 {
                 ((sb.width / sb.height) * 1000.0).round() / 1000.0
             } else {
@@ -3470,6 +3468,13 @@ pub fn export_frames_unified_with_cad_rs(
             }
         }
 
+        if Path::new(path_str)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            crate::drawing::settings::restore_default_standard_text_style_if_empty(&mut sub_doc);
+        }
         if is_dwg {
             crate::writeback::sanitize_doc_for_dwg_write(&mut sub_doc);
         }

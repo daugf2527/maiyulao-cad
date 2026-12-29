@@ -101,6 +101,27 @@ pub(super) fn add_layer(doc: &mut CadDocument, layer: LayerSpec) -> Result<(), C
     Ok(())
 }
 
+pub(crate) const DEFAULT_STANDARD_FONT_FILE: &str = "simplex.shx";
+pub(crate) const DEFAULT_STANDARD_BIGFONT_FILE: &str = "gbcbig.shx";
+
+pub(crate) fn apply_default_standard_text_style(doc: &mut CadDocument) {
+    if let Some(style) = doc.text_styles.get_mut("Standard") {
+        style.font_file = DEFAULT_STANDARD_FONT_FILE.into();
+        style.big_font_file = DEFAULT_STANDARD_BIGFONT_FILE.into();
+    }
+}
+
+pub(crate) fn restore_default_standard_text_style_if_empty(doc: &mut CadDocument) {
+    if let Some(style) = doc.text_styles.get_mut("Standard") {
+        if style.font_file.trim().is_empty() && style.true_type_font.trim().is_empty() {
+            style.font_file = DEFAULT_STANDARD_FONT_FILE.into();
+            if style.big_font_file.trim().is_empty() {
+                style.big_font_file = DEFAULT_STANDARD_BIGFONT_FILE.into();
+            }
+        }
+    }
+}
+
 pub(super) fn register_text_styles(
     doc: &mut CadDocument,
     text_styles: &[TextStyleSpec],
@@ -134,11 +155,20 @@ pub(super) fn register_text_styles(
             }
         };
         if let Some(existing) = doc.text_styles.get_mut(&name) {
+            if existing.xref_dependent
+                || !existing.xref_block_record_handle.is_null()
+                || name.contains('|')
+            {
+                return Err(CadError::invalid_args(format!(
+                    "cannot modify xref-dependent text style '{name}'"
+                )));
+            }
             update(existing);
             standard_font_set |= name.eq_ignore_ascii_case("Standard")
                 && (font_file.is_some() || ts.bigfont_file.is_some());
         } else {
             let mut style = TextStyle::new(&name);
+            style.handle = doc.allocate_handle();
             update(&mut style);
             doc.text_styles
                 .add(style)
@@ -148,12 +178,15 @@ pub(super) fn register_text_styles(
     Ok(standard_font_set)
 }
 
-pub(super) fn apply_text_styles(
+fn apply_text_style_updates(
     doc: &mut CadDocument,
     font_file: Option<&str>,
     bigfont_file: Option<&str>,
-    text_styles: Vec<TextStyleSpec>,
-) -> Result<(), CadError> {
+    text_styles: &[TextStyleSpec],
+) -> Result<bool, CadError> {
+    if text_styles.len() > 128 {
+        return Err(CadError::invalid_args("maximum 128 text styles"));
+    }
     let mut standard_font_set = false;
     if let Some(style) = doc.text_styles.get_mut("Standard") {
         if let Some(f) = font_file {
@@ -169,13 +202,31 @@ pub(super) fn apply_text_styles(
             standard_font_set = true;
         }
     }
-    standard_font_set |= register_text_styles(doc, &text_styles)?;
+    standard_font_set |= register_text_styles(doc, text_styles)?;
+    Ok(standard_font_set)
+}
+
+pub(super) fn apply_text_styles(
+    doc: &mut CadDocument,
+    font_file: Option<&str>,
+    bigfont_file: Option<&str>,
+    text_styles: Vec<TextStyleSpec>,
+) -> Result<(), CadError> {
+    let standard_font_set =
+        apply_text_style_updates(doc, font_file, bigfont_file, &text_styles)?;
     if !standard_font_set {
-        if let Some(style) = doc.text_styles.get_mut("Standard") {
-            style.font_file = "simplex.shx".into();
-            style.big_font_file = "gbcbig.shx".into();
-        }
+        apply_default_standard_text_style(doc);
     }
+    Ok(())
+}
+
+pub(super) fn apply_edit_text_styles(
+    doc: &mut CadDocument,
+    font_file: Option<&str>,
+    bigfont_file: Option<&str>,
+    text_styles: Vec<TextStyleSpec>,
+) -> Result<(), CadError> {
+    let _ = apply_text_style_updates(doc, font_file, bigfont_file, &text_styles)?;
     Ok(())
 }
 

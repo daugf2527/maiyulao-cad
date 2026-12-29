@@ -65,6 +65,11 @@ return d.save("many.dxf");
     assert_eq!(draw_summary["data"]["by_etype"]["LINE"], 300, "{draw_summary}");
     assert_eq!(draw_summary["data"]["published"], true, "{draw_summary}");
 
+    let trace_begin = draw_events
+        .iter()
+        .find(|e| e["node"] == "trace.begin")
+        .expect("expected trace.begin");
+    assert_eq!(trace_begin["data"]["entity_limit"], 256, "{trace_begin}");
     let trace_end = draw_events
         .iter()
         .find(|e| e["node"] == "trace.end")
@@ -107,6 +112,72 @@ return d.save("many.dxf");
         "{render_summary}"
     );
     assert!(render_summary["data"]["elapsed_ms"].is_u64(), "{render_summary}");
+}
+
+/// #877: an audit asks for every entity event explicitly; the cap and the drops are stated.
+#[test]
+fn full_trace_entity_recording_keeps_every_event_for_audits() {
+    let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+for (let i = 0; i < 300; i++) d.line([0, i], [100, i]);
+return d.save("full.dxf");
+"#;
+    let cases = [("full", 300usize, 0u64), ("300", 300, 0), ("299", 299, 1)];
+    for (limit, saved, dropped) in cases {
+        // `save` refuses an existing output (#807), so each run draws into its own workspace;
+        // sharing one would fail every run after the first before its journal could be read.
+        let ws = hermetic_tempdir();
+        let log = ws.path().join(format!("limit-{limit}.jsonl"));
+        let out = hermetic_cmd()
+            .current_dir(ws.path())
+            .env("MAIYULAO_TRACE_JSONL", &log)
+            .env("MAIYULAO_TRACE_ENTITY_LIMIT", limit)
+            .args([
+                "eval",
+                "--workspace",
+                path_str(ws.path()),
+                "--code",
+                script,
+                "--json",
+            ])
+            .output()
+            .expect("spawn eval");
+        assert!(
+            out.status.success(),
+            "eval failed: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let events = read_jsonl(&log);
+        let kept = events
+            .iter()
+            .filter(|e| e["node"] == "trace.entity" && e["data"]["stage"] == "draw.saved")
+            .count();
+        assert_eq!(kept, saved, "{limit}");
+        let begin = events
+            .iter()
+            .find(|e| e["node"] == "trace.begin")
+            .expect("expected trace.begin");
+        let expected_limit = match limit {
+            "full" => Value::Null,
+            n => serde_json::json!(n.parse::<u64>().expect("numeric cap")),
+        };
+        assert_eq!(begin["data"]["entity_limit"], expected_limit, "{begin}");
+        let end = events
+            .iter()
+            .find(|e| e["node"] == "trace.end")
+            .expect("expected trace.end");
+        assert_eq!(end["data"]["ok"], true, "{end}");
+        assert_eq!(end["data"]["trace_entity_suppressed"], dropped, "{end}");
+        let by_stage = end["data"]["trace_entity_suppressed_by_stage"]
+            .as_object()
+            .expect("suppression is always reported");
+        assert_eq!(
+            by_stage.get("draw.saved").and_then(Value::as_u64),
+            (dropped > 0).then_some(dropped),
+            "{end}"
+        );
+    }
 }
 
 /// `draw.saved` names the spec entry or operation that drew each object (#741).

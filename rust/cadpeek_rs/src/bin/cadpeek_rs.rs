@@ -461,7 +461,7 @@ struct MeasureArgs {
     /// Path to .dwg or .dxf file
     file: String,
     /// Measure by lineage ID, instance:ID or source_ref (viewport paths use paper units)
-    #[arg(long, conflicts_with_all = ["instances","loops","rooms","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir"])]
+    #[arg(long, conflicts_with_all = ["instances","loops","rooms","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir","xlsx"])]
     source: Option<String>,
     /// Layout name (default: auto)
     #[arg(long, default_value = "auto")]
@@ -485,10 +485,10 @@ struct MeasureArgs {
     #[arg(long)]
     loops: bool,
     /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
-    #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
+    #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     rooms: bool,
     /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
-    #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "block"])]
+    #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     symbols: bool,
     /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
     #[arg(long, requires = "json", conflicts_with = "instances")]
@@ -498,7 +498,7 @@ struct MeasureArgs {
     mixed_faces: bool,
     /// Skip area solving. Return grouped blocks or Model lengths for one layout.
     #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
-        "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
+        "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "xlsx", "gap_tol", "block",
     ])]
     only: Option<String>,
     /// Minimum polygon area in CAD squared units (when --loops is set)
@@ -528,6 +528,9 @@ struct MeasureArgs {
     /// Export blocks.csv and layers.csv from full statistics for one layout
     #[arg(long)]
     csv_dir: Option<String>,
+    /// Export Summary, Layers, and Blocks Excel workbook (.xlsx) with live formulas from full statistics for one layout
+    #[arg(long)]
+    xlsx: Option<String>,
     /// Zero-based offset for instances or LINE face details (does not page ordinary loops)
     #[arg(long, default_value_t = 0)]
     offset: usize,
@@ -1004,7 +1007,8 @@ AI AGENT NOTES:
   Routes automatically by --tiles, --split-frames, or -o file extension:
     * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
     * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default), png, or pdf (writes per-frame PDFs + <out>/frames_all.pdf)
-    * -o *.dwg/.dxf (from .pdf input) -> vector PDF->CAD import (defaults to mode='recover', useSourceIdentity=true; JS cad.importPdf defaults to mode='visual' — pass { mode: 'recover' } to match)
+    * -o *.dwg/.dxf (from .pdf input) -> vector PDF->CAD import of ONE whole page (defaults to mode='recover', useSourceIdentity=true; JS cad.importPdf defaults to mode='visual' — pass { mode: 'recover' } to match).
+                         --layout takes 'auto' (page 1), 'Page N' or N with N >= 1; 'all', other names, --bbox/--norm and raster-only options are refused before anything is written
     * -o *.pdf       -> searchable vector PDF (supports --layout all)
     * -o *.svg       -> layer-grouped vector SVG
     * -o *.jpg/.png  -> VLM-optimized raster crop")]
@@ -1342,6 +1346,17 @@ AI AGENT NOTES:
         allow_external_output: bool,
     },
     /// Execute JavaScript/TypeScript in-process against the pure-Rust CAD compiler & geometry coach
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad eval --dts
+  maiyulao-cad eval --code \"const d = new cad.Drawing(); d.circle(0, 0, 50); d.save('disc.dxf'); return d.save('disc.dwg');\"
+  maiyulao-cad eval --file draw.js --workspace out
+AI AGENT NOTES:
+  * save() writes the whole drawing. Call it again on the same object for another file or format.
+  * Output files must be new. If the path exists, call save() again with a new path; do not delete the old file.
+  * If save() reports invalid content, correct the script and draw the drawing again.
+  * Call toSpec() before the first save().
+  * If a documented method is missing, run 'type -a maiyulao-cad' (Windows: 'where.exe maiyulao-cad') and check --version of each copy.")]
     Eval {
         /// Optional '-' to read JavaScript/TypeScript source from stdin
         input: Option<String>,
@@ -2241,6 +2256,9 @@ fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError>
                 l.layer, l.entity_count, l.total_length, area_s
             );
         }
+        if let Some(xlsx_path) = req.xlsx {
+            println!("Exported XLSX: {xlsx_path}");
+        }
     }
     Ok(())
 }
@@ -2357,6 +2375,56 @@ fn execute_crop_cmd(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// `render <in>.pdf -o <out>.dwg|.dxf`: import the one page `validate_and_route` resolved.
+/// The trajectory records the requested layout, the page it resolved to and the region policy,
+/// so a caller can check from `flow.trajectory` which page was written and that it is whole.
+fn execute_pdf_import_cmd(
+    req: &RenderRequest<'_>,
+    page: command_dispatch::PdfImportPage,
+    json: bool,
+) -> Result<(), CadError> {
+    use _rust_core::cad_trace::record_step;
+    let requested = format!("page={}", page.page);
+    record_step(
+        "pdf_import.select",
+        req.layout,
+        &format!("{requested} ({})", page.selection()),
+    );
+    record_step("pdf_import.region", "bbox=none norm=none", "full_page");
+    let mut opts = serde_json::Map::new();
+    opts.insert("page".into(), json!(page.page));
+    opts.insert("mode".into(), json!("recover"));
+    opts.insert("useSourceIdentity".into(), json!(true));
+    let val = _rust_core::compiler_host::pdf_import::import_pdf_in_process(
+        Path::new(req.file),
+        Path::new(req.out),
+        Some(&opts),
+    )
+    .map_err(|e| {
+        record_step("pdf_import.write", &requested, "ERR");
+        CadError::from_message(&e)
+    })?;
+    record_step(
+        "pdf_import.write",
+        &requested,
+        &format!(
+            "page={}/{} {}",
+            val["page"],
+            val["page_count"],
+            val["format"].as_str().unwrap_or("?")
+        ),
+    );
+    if json {
+        print_json_pretty(&val)?;
+    } else {
+        println!(
+            "Imported PDF page {} -> {} ({} vector, {} text entities)",
+            val["page"], val["out_path"], val["vector_entities"], val["text_entities"]
+        );
     }
     Ok(())
 }
@@ -3405,6 +3473,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 include_occluded,
                 gap_tol,
                 csv_dir,
+                xlsx,
                 offset,
                 limit,
                 context,
@@ -3421,6 +3490,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 line_faces,
                 mixed_faces,
                 has_csv_dir: csv_dir.is_some(),
+                has_xlsx: xlsx.is_some(),
                 has_gap_tol: gap_tol.is_some(),
                 has_block: block.is_some(),
                 has_source: source.is_some(),
@@ -3453,7 +3523,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let layers = parse_csv_list(&layer);
             let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
             let request = command_dispatch::measure::MeasureRequest {
-                flags, only: only_canon, finalize, offset, block: block.as_deref(), csv_dir: csv_dir.as_deref(),
+                flags, only: only_canon, finalize, offset, block: block.as_deref(), csv_dir: csv_dir.as_deref(), xlsx: xlsx.as_deref(),
                 options: command_dispatch::LayoutMeasureRequest {
                     file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
                     min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
@@ -3500,7 +3570,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 layout: &active, reason: reason.as_deref(), bbox: bb,
             };
             if json || only_canon.is_some() {
-                let cache = if json && !save_context && csv_dir.is_none() && !line_faces
+                let cache = if json && !save_context && csv_dir.is_none() && xlsx.is_none() && !line_faces
                     && !mixed_faces && !instances && !rooms && only.is_none() && measure_cache::enabled()
                 {
                     // Load the scene under the key the loops/stats pipeline uses, so the cache
@@ -3558,39 +3628,6 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             Ok(())
         })?,
         Commands::Render(args) => {
-            let in_lower = args.common.file.to_ascii_lowercase();
-            let out_lower = args.out.to_ascii_lowercase();
-            if in_lower.ends_with(".pdf") && (out_lower.ends_with(".dwg") || out_lower.ends_with(".dxf")) {
-                let page = args
-                    .common
-                    .layout
-                    .trim()
-                    .trim_start_matches("Page ")
-                    .trim_start_matches("page ")
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&p| p >= 1)
-                    .unwrap_or(1);
-                let mut opts = serde_json::Map::new();
-                opts.insert("page".into(), serde_json::json!(page));
-                opts.insert("mode".into(), serde_json::json!("recover"));
-                opts.insert("useSourceIdentity".into(), serde_json::json!(true));
-                let val = _rust_core::compiler_host::pdf_import::import_pdf_in_process(
-                    Path::new(&args.common.file),
-                    Path::new(&args.out),
-                    Some(&opts),
-                )
-                .map_err(|e| CadError::from_message(&e))?;
-                if args.common.json {
-                    print_json_pretty(&val)?;
-                } else {
-                    println!(
-                        "Imported PDF page {} -> {} ({} vector, {} text entities)",
-                        val["page"], val["out_path"], val["vector_entities"], val["text_entities"]
-                    );
-                }
-                return Ok(());
-            }
             _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
             let renderer_backend = args
                 .renderer
@@ -3639,6 +3676,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 },
             };
             let route = req.validate_and_route()?;
+            if let RenderRoute::PdfImport(page) = route {
+                return execute_pdf_import_cmd(&req, page, args.common.json);
+            }
             if let (RenderRoute::Source, Some(id)) = (route, req.source) {
                 use _rust_core::scene_ir::source::{run, Action};
                 let val = run(
@@ -3665,6 +3705,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let v7_ctx = Some((source_file.as_deref(), &pack, args.save_context));
             match route {
                 RenderRoute::Source => return Err(CadError::invalid_args("missing source")),
+                RenderRoute::PdfImport(_) => {
+                    return Err(CadError::runtime("PDF to CAD import is dispatched before rule-pack resolution"))
+                }
                 RenderRoute::Preview => {
                     let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(req.file, req.out)?;
                     if args.common.json {
@@ -4077,6 +4120,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         unit: None,
                         scale: None,
                         csv_dir: csv_dir.as_deref(),
+                        xlsx: None,
                         include_nonplot_layers: false,
                         gap_tol: None,
                         include_occluded: false,

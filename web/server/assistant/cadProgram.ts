@@ -10,11 +10,20 @@ const ANSWER_MS = 30_000
 
 type Running = { child: ChildProcess; ready: Promise<void>; gone: Promise<void>; waiting: Map<number, (answer: Json | CliError) => void> }
 
-const all = new Set<ChildProcess>()
+/** Every CAD program until it is gone, with the moment that it is. */
+const all = new Map<ChildProcess, Promise<void>>()
 /** At once, for when the helper itself stops. */
 export function killCadPrograms() {
-  for (const child of all) killGroup(child, 'SIGKILL')
+  for (const child of all.keys()) killGroup(child, 'SIGKILL')
 }
+
+/** Ends when no CAD program that was started until then, or while it waits, is there any more. */
+export async function cadProgramsGone() {
+  while (all.size > 0) await Promise.all(all.values())
+}
+
+/** The CAD programs that are still there, for a message about what did not stop. */
+export const cadProgramsLeft = () => [...all.keys()].map(({ pid }) => pid)
 
 const tooOld = () => new CliError('CLI_TOO_OLD', 'This version of the CAD program cannot answer the AI. Please install a newer one.')
 
@@ -104,7 +113,6 @@ export class CadProgram {
   private open(): Running {
     const child = spawn(CLI, ['mcp', '--workspace', this.folder], { cwd: this.folder, stdio: ['pipe', 'pipe', 'ignore'], ...OWN_GROUP })
     const waiting: Running['waiting'] = new Map()
-    all.add(child)
     let leave = () => {}
     const gone = (error: CliError) => {
       leave()
@@ -121,6 +129,7 @@ export class CadProgram {
     child.once('close', () => gone(new CliError('CLI_FAILED', 'The CAD program stopped.')))
     void readAnswers(child.stdout, waiting)
     const running: Running = { child, waiting, ready: Promise.resolve(), gone: new Promise((resolve) => (leave = resolve)) }
+    all.set(child, running.gone)
     running.ready = this.greet(running)
     // Who asked hears of it. Nobody may be waiting yet.
     running.ready.catch(() => {})

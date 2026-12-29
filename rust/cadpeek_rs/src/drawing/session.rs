@@ -24,9 +24,11 @@ use cad_scene_ir::geometry_core::{
 };
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
+use crate::CadError;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(crate) const HARD_MAX_DRAWING_ENTITIES: usize = 500_000;
 pub(crate) const DEFAULT_GEOM_BUDGET: usize = 1_500_000;
@@ -530,6 +532,7 @@ fn item_kind_label(item: &Item) -> &'static str {
 }
 
 /// Incremental native `CadDocument` builder backing `DrawingSession` handles.
+#[derive(Clone)]
 pub(crate) struct NativeDrawingBuilder {
     units: String,
     max_entities: usize,
@@ -544,7 +547,8 @@ pub(crate) struct NativeDrawingBuilder {
     dimension_styles: Vec<Style>,
     text_styles: Vec<TextStyleSpec>,
     layouts: Vec<Sheet>,
-    deferred: Vec<Value>,
+    /// Shared, so that the copy made by each save does not copy the objects.
+    deferred: Arc<Vec<Value>>,
     operations: Vec<Value>,
     /// The script lines of `deferred` and `operations`, by position.
     deferred_lines: Vec<(usize, u64)>,
@@ -615,7 +619,7 @@ impl NativeDrawingBuilder {
             dimension_styles: Vec::new(),
             text_styles: Vec::new(),
             layouts: Vec::new(),
-            deferred: Vec::new(),
+            deferred: Arc::default(),
             operations: Vec::new(),
             deferred_lines: Vec::new(),
             operation_lines: Vec::new(),
@@ -812,44 +816,73 @@ impl NativeDrawingBuilder {
                 self.max_entities
             ));
         }
-        let owner = block_record(&mut self.doc, &block.name, false)?;
-        if let Some(bp) = block.base_point {
-            if !bp[0].is_finite() || !bp[1].is_finite() {
-                return Err(format!("block {} base_point must be finite", block.name));
-            }
-            self.doc
-                .block_records
-                .get_mut(&block.name)
-                .ok_or("missing block")?
-                .base_point = point(bp);
-        }
-        if !tags.is_empty() {
-            self.doc
-                .block_records
-                .get_mut(&block.name)
-                .ok_or("missing block")?
-                .flags
-                .has_attributes = true;
-        }
+        let key = block.name.to_lowercase();
         let block_ent_added = block.entities.len();
-        for (i, item) in block.entities.into_iter().enumerate() {
-            if let Some(ref ly) = item.layer {
-                self.ensure_layer(ly)?;
-            }
-            let dim = if matches!(item.shape, Shape::Dimension { .. }) {
-                self.batch.dimension_index(&self.doc)?
-            } else {
-                0
-            };
-            entities::add_item(&mut self.doc, item, Some(owner), dim)
-                .map_err(|e| format!("block {} entities[{i}]: {e}", block.name))?;
+        let records = self.doc.block_records.len();
+        if let Err(e) = self.fill_block(block, !tags.is_empty()) {
+            self.remove_blocks_from(records);
+            return Err(e.message().to_owned());
         }
-        self.block_depths.insert(block.name.to_lowercase(), depth);
-        self.batch.costs.insert(block.name.to_lowercase(), cost);
+        self.block_depths.insert(key.clone(), depth);
+        self.batch.costs.insert(key, cost);
         self.block_entity_count = self
             .block_entity_count
             .saturating_add(block_ent_added);
         self.block_count += 1;
+        Ok(())
+    }
+
+    /// Remove the block records from position `first` on, with their objects. A block that fails
+    /// can own graphics blocks of its dimensions, and all of them are at the end of the table.
+    fn remove_blocks_from(&mut self, first: usize) {
+        let added: Vec<_> = self
+            .doc
+            .block_records
+            .iter()
+            .skip(first)
+            .map(|record| (record.name.clone(), record.entity_handles.clone()))
+            .collect();
+        for (name, handles) in added {
+            self.doc.remove_entities(handles);
+            self.doc.block_records.remove(&name);
+        }
+    }
+
+    fn fill_block(&mut self, block: Block, has_attributes: bool) -> Result<(), CadError> {
+        let owner = block_record(&mut self.doc, &block.name, false).map_err(CadError::invalid_args)?;
+        if let Some(bp) = block.base_point {
+            if !bp[0].is_finite() || !bp[1].is_finite() {
+                return Err(CadError::invalid_args(format!(
+                    "block {} base_point must be finite",
+                    block.name
+                )));
+            }
+            self.doc
+                .block_records
+                .get_mut(&block.name)
+                .ok_or_else(|| CadError::runtime("missing block"))?
+                .base_point = point(bp);
+        }
+        if has_attributes {
+            self.doc
+                .block_records
+                .get_mut(&block.name)
+                .ok_or_else(|| CadError::runtime("missing block"))?
+                .flags
+                .has_attributes = true;
+        }
+        for (i, item) in block.entities.into_iter().enumerate() {
+            if let Some(ref ly) = item.layer {
+                self.ensure_layer(ly).map_err(CadError::invalid_args)?;
+            }
+            let dim = if matches!(item.shape, Shape::Dimension { .. }) {
+                self.batch.dimension_index(&self.doc).map_err(CadError::invalid_args)?
+            } else {
+                0
+            };
+            entities::add_item(&mut self.doc, item, Some(owner), dim)
+                .map_err(|e| CadError::invalid_args(format!("block {} entities[{i}]: {e}", block.name)))?;
+        }
         Ok(())
     }
 
@@ -899,7 +932,7 @@ impl NativeDrawingBuilder {
                 }
                 self.deferred_lines
                     .extend(line.map(|line| (self.deferred.len(), line)));
-                self.deferred.push(raw);
+                Arc::make_mut(&mut self.deferred).push(raw);
                 continue;
             }
             let item: Item =
@@ -927,8 +960,10 @@ impl NativeDrawingBuilder {
                 ));
             }
             self.batch.reserve(1, weight)?;
-            let h = entities::add_item(&mut self.doc, item, None, 0)
-                .map_err(|e| format!("entities[{idx}]: {e}"))?;
+            let h = entities::add_item(&mut self.doc, item, None, 0).map_err(|e| {
+                self.batch.give_back(1, weight);
+                format!("entities[{idx}]: {e}")
+            })?;
             self.record_entity_obstacles(h);
             self.batch.record_immediate(idx, kind, h);
             self.batch.source_lines.extend(line.map(|line| (idx, line)));
@@ -966,6 +1001,11 @@ impl NativeDrawingBuilder {
 
     pub(crate) fn entity_count(&self) -> usize {
         self.immediate_count.saturating_add(self.deferred.len())
+    }
+
+    /// All objects that the open session keeps in memory.
+    pub(crate) fn retained_entities(&self) -> usize {
+        self.entity_count().saturating_add(self.block_entity_count)
     }
 
     pub(crate) fn obstacles(&self) -> &[[f64; 4]] {
@@ -1095,6 +1135,7 @@ impl NativeDrawingBuilder {
         );
     }
 
+    /// Finish the drawing and write it. Save a clone to keep the builder for more changes.
     pub(crate) fn save(mut self, out: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
         let t_save = std::time::Instant::now();
         let (target, format) = super::new_target(out)?;
@@ -1116,7 +1157,7 @@ impl NativeDrawingBuilder {
         }
         let deferred = std::mem::take(&mut self.deferred);
         let base_idx = self.immediate_count;
-        for (i, item) in deferred.into_iter().enumerate() {
+        for (i, item) in deferred.iter().cloned().enumerate() {
             crate::cache_version::check_cancelled()?;
             self.batch
                 .add(&mut self.doc, item, base_idx + i)
@@ -1309,6 +1350,79 @@ mod tests {
         assert_eq!(res["entities_created"], 3);
         assert_eq!(res["readback_verified"], true);
         assert_eq!(res["entities_omitted"], true);
+    }
+
+    #[test]
+    fn a_builder_can_be_saved_again_and_stays_unchanged() {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        b.define_block(&json!({"name": "MARK", "entities": [
+            {"type": "circle", "center": [0, 0], "radius": 2}
+        ]})).unwrap();
+        b.push_chunk(vec![
+            json!({"type": "line", "id": "a", "from": [0, 0], "to": [100, 0]}),
+            json!({"type": "line", "id": "b", "from": [0, 5], "to": [100, 5]}),
+            json!({"type": "circle", "center": [50, 50], "radius": 5}),
+            json!({"type": "insert", "block": "MARK", "at": [10, 10]}),
+            json!({"type": "dimension", "axis": "x", "from": [0, 0], "to": [100, 0], "offset": 9}),
+        ]).unwrap();
+        b.push_ops(
+            vec![
+                json!({"op": "draw_order", "handles": ["b"], "to": "back"}),
+                json!({"op": "rename_block", "old_name": "MARK", "new_name": "SIGN"}),
+            ],
+            None,
+        ).unwrap();
+        let td = tempfile::tempdir().unwrap();
+        let path = |name: &str| td.path().join(name).to_string_lossy().into_owned();
+        assert!(b.clone().save(&path("a.dxf"), json!({"version": "AC9999"}).as_object()).is_err());
+        let before = (b.doc.entities().count(), b.deferred.len(), b.operations.len());
+        let first = b.clone().save(&path("a.dxf"), None).unwrap();
+        for name in ["b.dxf", "c.dwg"] {
+            let next = b.clone().save(&path(name), None).unwrap();
+            assert_eq!(next["entities_created"], first["entities_created"], "{name}");
+            assert_eq!(next["bbox"], first["bbox"], "{name}");
+        }
+        assert_eq!((b.doc.entities().count(), b.deferred.len(), b.operations.len()), before);
+        assert!(b.doc.block_records.contains("MARK"));
+        let read = |name: &str| acadrust::DxfReader::from_file(path(name)).unwrap().read().unwrap();
+        let (a, b) = (read("a.dxf"), read("b.dxf"));
+        assert!(b.block_records.contains("SIGN") && !b.block_records.contains("MARK"));
+        let entities = |doc: &CadDocument| doc.entities().map(|e| format!("{e:?}")).collect::<Vec<_>>();
+        assert_eq!(entities(&a), entities(&b));
+    }
+
+    #[test]
+    fn a_rejected_object_gives_its_geometry_budget_back() {
+        let opts = json!({"max_geometry_budget": 6000});
+        let mut b = NativeDrawingBuilder::new(opts.as_object().unwrap()).unwrap();
+        let points: Vec<_> = (0..4000).map(|i| json!([i, i % 2])).collect();
+        let shape = json!({"type": "polyline", "points": points, "linetype": "LONG"});
+        for _ in 0..3 {
+            assert!(b.push_chunk(vec![shape.clone()]).unwrap_err().contains("unknown linetype"));
+        }
+        b.configure(json!({"linetypes": [{"name": "LONG", "pattern": [10, -5]}]}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(b.push_chunk(vec![shape.clone()]).unwrap(), 1);
+        assert!(b.push_chunk(vec![shape]).unwrap_err().contains("geometry budget"));
+    }
+
+    #[test]
+    fn a_failed_block_is_removed() {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        let counts = |b: &NativeDrawingBuilder| {
+            (b.doc.block_records.len(), b.doc.entities().count(), b.block_count, b.retained_entities())
+        };
+        let before = counts(&b);
+        let spec = json!({"name": "MARK", "entities": [
+            {"type": "dimension", "axis": "x", "from": [0, 0], "to": [4, 0], "offset": 3},
+            {"type": "line", "from": [0, 0], "to": [4, 0], "linetype": "LONG"}
+        ]});
+        assert!(b.define_block(&spec).unwrap_err().contains("LONG"));
+        assert_eq!(counts(&b), before);
+        b.configure(json!({"linetypes": [{"name": "LONG", "pattern": [10, -5]}]}).as_object().unwrap())
+            .unwrap();
+        b.define_block(&spec).unwrap();
+        assert_eq!((b.block_count, b.retained_entities()), (1, 2));
     }
 
     #[test]

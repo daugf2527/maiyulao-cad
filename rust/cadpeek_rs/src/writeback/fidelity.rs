@@ -491,8 +491,9 @@ pub(crate) fn writeback_fidelity_report(
             continue;
         };
         let mut entity_lossy = false;
+        let saved_common = conservation::normalize_table_roundtrip_common(actual, e, saved.common());
         if crate::dxftype_name(e) != crate::dxftype_name(saved)
-            || !conservation::same_owned(e.common(), saved.common(), ids.block(e.common().owner_handle))
+            || !conservation::same_owned(e.common(), saved_common.as_ref(), ids.block(e.common().owner_handle))
         {
             common.record(handle);
             entity_lossy = true;
@@ -598,7 +599,12 @@ pub(crate) fn writeback_fidelity_report(
         }
         match actual.objects.get(&ids.object(h)) {
             None => objects_missing += 1,
-            Some(saved) if !ids.same_object(obj, saved) => object_content.record(h),
+            Some(saved)
+                if !ids.same_object(obj, saved)
+                    && !super::references::same_recompose_record(expected, actual, h, obj, saved) =>
+            {
+                object_content.record(h)
+            }
             _ => {}
         }
     }

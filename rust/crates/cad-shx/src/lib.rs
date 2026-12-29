@@ -1370,7 +1370,8 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
             EntityType::Line(_) | EntityType::Arc(_) | EntityType::Circle(_)
             | EntityType::Point(_) | EntityType::Ellipse(_) | EntityType::Spline(_)
             | EntityType::LwPolyline(_) | EntityType::Polyline(_) | EntityType::Polyline2D(_)
-            | EntityType::Polyline3D(_) | EntityType::Solid(_) | EntityType::Face3D(_) => continue,
+            | EntityType::Polyline3D(_) | EntityType::Solid(_) | EntityType::Face3D(_)
+            | EntityType::Hatch(_) => continue,
             // DIMSTYLE overrides, embedded attributes, inline fonts and other indirect
             // references require the original document-wide check.
             other => {
@@ -2193,6 +2194,28 @@ mod tests {
         line.common.linetype = "SymbolsLine".into();
         doc.add_entity(EntityType::Line(line)).unwrap();
         assert_eq!(find_missing_render_shx_fonts_with_registry(&doc, &reg), inventory);
+    }
+
+    #[test]
+    fn render_ignores_unused_styles_beside_a_hatch() {
+        use acadrust::entities::{Hatch, Text};
+
+        let mut doc = CadDocument::new();
+        let reg = ShxFontRegistry::default();
+        for name in ["used", "unused"] {
+            let mut style = TextStyle::new(name);
+            style.font_file = format!("missing_{name}.shx");
+            doc.text_styles.add(style).unwrap();
+        }
+        doc.add_entity(EntityType::Hatch(Box::new(Hatch::solid()))).unwrap();
+        assert!(find_missing_render_shx_fonts_with_registry(&doc, &reg).is_empty());
+        let inventory = find_missing_shx_fonts_with_registry(&doc, &reg);
+        assert_eq!(inventory, ["missing_unused.shx", "missing_used.shx"]);
+
+        let mut text = Text::default();
+        text.style = "used".into();
+        doc.add_entity(EntityType::Text(text)).unwrap();
+        assert_eq!(find_missing_render_shx_fonts_with_registry(&doc, &reg), ["missing_used.shx"]);
     }
 
     #[test]

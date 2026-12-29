@@ -17,6 +17,12 @@ struct Edit {
     snapshot_version: String,
     operations: Vec<Value>,
     #[serde(default)]
+    font_file: Option<String>,
+    #[serde(default, alias = "big_font_file")]
+    bigfont_file: Option<String>,
+    #[serde(default)]
+    text_styles: Vec<super::schema::TextStyleSpec>,
+    #[serde(default)]
     dimension_styles: Vec<super::schema::Style>,
     #[serde(default)]
     linetypes: Vec<super::schema::LineTypeSpec>,
@@ -184,8 +190,13 @@ fn validate_edit_request<'a>(
             "max_operations must be within 1..={HARD_MAX_EDIT_OPS} (got {op_cap})"
         )));
     }
+    let has_style_or_symbol_updates = request.font_file.is_some()
+        || request.bigfont_file.is_some()
+        || !request.text_styles.is_empty()
+        || !request.dimension_styles.is_empty()
+        || !request.linetypes.is_empty();
     if request.snapshot_version.trim().is_empty()
-        || request.operations.is_empty()
+        || (request.operations.is_empty() && !has_style_or_symbol_updates)
         || request.operations.len() > op_cap
     {
         return Err(crate::CadError::invalid_args(format!(
@@ -229,6 +240,22 @@ fn warm_doc_cache(
     Ok(())
 }
 
+fn apply_edit_prelude(
+    working: &mut acadrust::CadDocument,
+    batch: &mut Batch,
+    request: &mut Edit,
+) -> Result<(), crate::CadError> {
+    super::settings::apply_edit_text_styles(
+        working,
+        request.font_file.as_deref(),
+        request.bigfont_file.as_deref(),
+        std::mem::take(&mut request.text_styles),
+    )?;
+    super::dimensions::add_styles(working, std::mem::take(&mut request.dimension_styles))?;
+    super::properties::add_linetypes(working, batch, std::mem::take(&mut request.linetypes))?;
+    Ok(())
+}
+
 fn edit_impl(
     file: &str,
     spec: &Value,
@@ -262,9 +289,8 @@ fn edit_impl(
     let _working_budget = crate::memory_budget::reserve("edit working copy", estimate)?;
     let mut working = (**original).clone();
     check_cancelled()?;
-    super::dimensions::add_styles(&mut working, request.dimension_styles)?;
     let mut batch = Batch::new();
-    super::properties::add_linetypes(&mut working, &mut batch, request.linetypes)?;
+    apply_edit_prelude(&mut working, &mut batch, &mut request)?;
     batch.targets = super::lineage::Targets::prepare(original, version, &mut request.operations)?;
     batch.apply_edit(original, &mut working, request.operations, dwg)?;
     super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;

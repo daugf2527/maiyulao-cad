@@ -24,7 +24,7 @@ geo = { path = "../crates/geo-compat" }
 rstar = { path = "../crates/rstar-compat" }
 
 [workspace.dependencies]
-acadrust = { git = "https://github.com/daugf2527/acadrust.git", rev = "e5a1b7c8f7eb1ba452e57fd95ecc3e6572cc73bb", features = ["arch", "civil", "map"] }
+acadrust = { git = "https://github.com/daugf2527/acadrust.git", rev = "d38da920d4fde007e8cdc45ee47b7ac2de888b6c", features = ["arch", "civil", "map"] }
 tempfile = "3"
 walkdir = "3.1"
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
@@ -42,7 +42,7 @@ unimplemented = "warn"
 
 [package]
 name = "maiyulao-cad"
-version = "13.3.0"
+version = "13.4.0"
 edition = "2021"
 rust-version = "1.92"
 license = "AGPL-3.0-only"
@@ -143,6 +143,7 @@ nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 cavalier_contours = "0.9.0"
 xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
+rust_xlsxwriter = { version = "0.107.0", default-features = false }
 
 [dev-dependencies]
 cad-scene-ir = { path = "../crates/cad-scene-ir", features = ["test-probes"] }

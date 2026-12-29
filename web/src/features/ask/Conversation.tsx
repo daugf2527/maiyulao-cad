@@ -4,6 +4,7 @@ import { useI18n } from '../../i18n/useI18n'
 import { errorText } from '../../lib/api'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Answer } from './Answer'
+import { FileRow } from './FileRow'
 import { ReplyRow } from './ReplyRow'
 import { StepRow } from './StepRow'
 import type { Message } from './useChat'
@@ -51,11 +52,12 @@ export function Conversation({ messages, lastQuestion, onAgain }: Props) {
 
 function Exchange({ message, question: ref, onAgain }: { message: Message; question?: Ref<HTMLParagraphElement>; onAgain?: () => void }) {
   const { t, language } = useI18n()
-  const { question, parts, state, problem, resetsAt } = message
+  const { question, files, parts, state, problem, resetsAt } = message
   const last = parts.at(-1)
   const time = resetsAt && new Date(resetsAt).toLocaleString(language, { weekday: 'short', hour: 'numeric', minute: '2-digit' })
   return (
     <div className="flex flex-col gap-2">
+      {files && <FileRow files={files} />}
       <p ref={ref} className="ml-6 self-end rounded-lg bg-track px-2.5 py-1.5 wrap-anywhere whitespace-pre-wrap text-ink">{question}</p>
       {parts.map((part, i) => (part.type === 'text' ? <Answer key={i} text={part.text} /> : part.type === 'request' ? <ReplyRow key={i} {...part} running={state === 'running'} /> : <StepRow key={i} {...part} running={state === 'running' && part.state === 'running'} />))}
       {state === 'running' && (!last || (last.type === 'step' && last.state !== 'running') || (last.type === 'request' && (last.reply || last.ended) && !parts.some((part) => part.type === 'step' && part.state === 'running'))) && (

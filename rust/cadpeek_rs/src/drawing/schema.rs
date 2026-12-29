@@ -33,7 +33,7 @@ pub(super) struct Drawing {
     pub(super) wipeout_frame: Option<i16>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TextStyleSpec {
     pub(super) name: String,
@@ -61,7 +61,7 @@ const fn default_layer_color() -> u8 {
     7
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LineTypeSpec {
     pub name: String,
@@ -87,6 +87,7 @@ pub(super) struct Item {
     pub color: Option<super::properties::EntityColor>,
     pub linetype: Option<String>,
     pub transparency: Option<super::properties::EntityTransparency>,
+    pub linetype_scale: Option<f64>,
     #[serde(flatten)]
     pub(super) shape: Shape,
 }
@@ -139,6 +140,16 @@ pub(super) enum Shape {
         #[serde(alias = "align")]
         justify: Option<String>,
         style: Option<String>,
+        /// The text's own width factor (DXF 41); `None` keeps 1, which defers to the style.
+        width_factor: Option<f64>,
+        /// Oblique angle in degrees (DXF 51).
+        oblique_deg: Option<f64>,
+        /// Mirrored in X (DXF 71 bit 2).
+        #[serde(default)]
+        backward: bool,
+        /// Mirrored in Y (DXF 71 bit 4).
+        #[serde(default)]
+        upside_down: bool,
     },
     Attdef {
         tag: String,
@@ -215,6 +226,10 @@ pub(super) enum Shape {
         #[serde(default)]
         rotation_deg: f64,
         style: Option<String>,
+        /// Attachment point (DXF 71): `top_left` (default) .. `bottom_right`.
+        attach: Option<String>,
+        /// Line spacing factor (DXF 44), 0.25..4.
+        line_spacing: Option<f64>,
     },
     Leader {
         points: Vec<Point>,
@@ -234,6 +249,10 @@ pub(super) enum Shape {
         row_height: f64,
         column_width: Option<f64>,
         column_widths: Option<Vec<f64>>,
+        #[serde(default)]
+        text_height: Option<f64>,
+        #[serde(default)]
+        style: Option<String>,
     },
     Dimension {
         vertex: Option<Point>,
@@ -349,7 +368,7 @@ pub(super) enum Axis {
     Y,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Style {
     pub name: String,
@@ -366,7 +385,7 @@ pub(super) struct Style {
     pub text_gap: Option<f64>,
     pub decimals: Option<i16>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Sheet {
     pub name: String,
@@ -377,7 +396,7 @@ pub(super) struct Sheet {
     pub plot_offset_mm: Option<Point>,
     pub viewports: Vec<View>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct View {
     #[serde(default)]

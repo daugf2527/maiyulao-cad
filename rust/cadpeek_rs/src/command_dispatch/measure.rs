@@ -22,6 +22,7 @@ pub struct MeasureRequest<'a> {
     pub offset: usize,
     pub block: Option<&'a str>,
     pub csv_dir: Option<&'a str>,
+    pub xlsx: Option<&'a str>,
     pub only: Option<&'a str>,
 }
 
@@ -93,6 +94,7 @@ impl<'a> MeasureRequest<'a> {
             unit: o.unit,
             scale: o.scale,
             csv_dir: self.csv_dir,
+            xlsx: self.xlsx,
             include_nonplot_layers: o.include_nonplot_layers,
             gap_tol: o.gap_tol,
             include_occluded: o.include_occluded,

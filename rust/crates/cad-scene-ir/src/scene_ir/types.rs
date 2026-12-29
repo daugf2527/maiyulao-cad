@@ -1,6 +1,10 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
 use super::*;
 
+mod hatch_perimeter;
+pub use hatch_perimeter::HatchPerimeter;
+pub(super) use hatch_perimeter::hatch_perimeter;
+
 /// The enclosing token supplies the document, layout and insertion path.
 #[derive(Debug, Clone, Serialize)]
 pub struct TextContributor {
@@ -87,9 +91,37 @@ pub struct HatchPaths {
     pub style: acadrust::entities::HatchStyleType,
     #[serde(skip)]
     pub(super) metric: Option<HatchMetric>,
+    /// Boundary length of a HATCH, or why it is not known. `None` for a REGION face.
+    #[serde(skip)]
+    pub(super) perimeter: Option<Result<HatchPerimeter, &'static str>>,
     /// One entry per ring of a REGION face, empty for a hatch.
     #[serde(skip)]
     pub(super) traits: Box<[region_area::RingTraits]>,
+}
+
+impl HatchPaths {
+    /// What an owned row without points keeps: the perimeter, but no rings.
+    pub(super) fn perimeter_only(&self) -> Option<Box<Self>> {
+        self.perimeter.is_some().then(|| Box::new(Self {
+            ends: Box::default(),
+            style: self.style,
+            metric: None,
+            perimeter: self.perimeter,
+            traits: Box::default(),
+        }))
+    }
+}
+
+/// One loop of a hatch inside the joined points of its row.
+#[derive(Debug, Clone, Serialize)]
+pub struct HatchLoopRange {
+    /// Path number in the HATCH. In a row cut by a viewport, the position among its loops.
+    pub index: usize,
+    pub role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_index: Option<usize>,
+    pub start: usize,
+    pub count: usize,
 }
 
 pub use cad_kernel::entity_geom::leader::{
@@ -123,7 +155,7 @@ pub(super) fn pack_hatch(
     for ring in iter {
         points.extend(ring);
     }
-    (points, Box::new(HatchPaths { ends, style, metric: None, traits: Box::default() }))
+    (points, Box::new(HatchPaths { ends, style, metric: None, perimeter: None, traits: Box::default() }))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -213,6 +245,39 @@ impl SceneEntity {
             *start = end;
             Some(ring)
         })
+    }
+
+    /// Boundary length of a HATCH, or why it is not known. `None` for any other entity.
+    pub fn perimeter(&self) -> Option<Result<HatchPerimeter, &'static str>> {
+        self.hatch_paths.as_deref()?.perimeter
+    }
+
+    pub(super) fn scale_perimeter(&mut self, s: f64) {
+        if let Some(Ok(p)) = self.hatch_paths.as_deref_mut().and_then(|paths| paths.perimeter.as_mut()) {
+            p.outer *= s;
+            p.holes *= s;
+            p.total *= s;
+        }
+    }
+
+    /// The loops of a HATCH in `points`, `None` for any other entity.
+    pub fn hatch_loops(&self) -> Option<Vec<HatchLoopRange>> {
+        use crate::entity_geom::hatch::{loop_nesting, loop_roles};
+        let (paths, hatch) = (self.hatch_paths.as_deref()?, self.hatch.as_deref()?);
+        let range = |i: usize, index, role, parent_index| {
+            let start = i.checked_sub(1).map_or(0, |previous| paths.ends[previous]);
+            HatchLoopRange { index, role, parent_index, start, count: paths.ends[i] - start }
+        };
+        if paths.metric.is_some() {
+            return Some(hatch.boundary_loops.iter().enumerate()
+                .map(|(i, l)| range(i, l.index, l.role, l.parent_index)).collect());
+        }
+        // A viewport cut the row into new rings, which the stored loops do not describe.
+        let rings: Vec<_> = self.hatch_rings().map(<[_]>::to_vec).collect();
+        let nesting = loop_nesting(&rings);
+        let roles = loop_roles(&nesting);
+        Some(nesting.into_iter().zip(roles).enumerate()
+            .filter_map(|(i, (info, role))| Some(range(i, i, role?, info?.parent))).collect())
     }
 
     pub(super) fn filled_rings(&self, paths: &HatchPaths) -> Vec<Vec<[f64; 2]>> {
@@ -350,6 +415,10 @@ impl Serialize for QueryEntity<'_> {
             polyline_width: Option<spatial::PolylineWidthSummary>,
             length: f64,
             area: f64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            perimeter: Option<Option<HatchPerimeter>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            perimeter_unavailable_reason: Option<&'static str>,
             closed: bool,
             #[serde(default)]
             height: f64,
@@ -390,13 +459,16 @@ impl Serialize for QueryEntity<'_> {
             text: e.text.as_deref(),
             raw_text: include_raw_text.then_some(e.raw_text.as_deref()).flatten(),
             points: if include_points { &e.points } else { &[] },
-            hatch_paths: if include_points { e.hatch_paths.as_deref() } else { None },
+            // An owned row without points keeps a perimeter there, but no rings.
+            hatch_paths: e.hatch_paths.as_deref().filter(|p| include_points && !p.ends.is_empty()),
             hatch: if include_points { e.hatch.as_deref() } else { None },
             multileader: if include_points { e.multileader.as_deref() } else { None },
             dimension: if include_points { e.dimension.as_deref() } else { None },
             polyline_width: e.spatial.as_ref().and_then(spatial::SpatialSource::polyline_width_summary),
             length: e.length,
             area: e.area,
+            perimeter: e.perimeter().map(Result::ok),
+            perimeter_unavailable_reason: e.perimeter().and_then(Result::err),
             closed: e.closed,
             height: e.height,
             rotation_deg: e.rotation_deg,
@@ -1269,6 +1341,18 @@ impl NormalizedScene {
         reasons
     }
 
+    /// Reasons the geometry of the canonical view carries: splines and projections that failed,
+    /// underlays of unknown size and regions without an area.
+    fn geometry_reasons(&self) -> Vec<String> {
+        self.spline_errors
+            .iter()
+            .chain(&self.projection_errors)
+            .cloned()
+            .chain(leaf_visit::unknown_extents_reason(self.unknown_underlay_extents))
+            .chain(self.omitted_regions.reason())
+            .collect()
+    }
+
     pub fn quantity_degradations(&self) -> Vec<String> {
         let mut reasons = collect_scene_input_degradations(self);
         reasons.extend_from_slice(&self.projection_errors);
@@ -1430,13 +1514,7 @@ impl NormalizedScene {
                 invalid_entities_skipped: self.invalid_entities_skipped,
                 occluded_entities_count: self.occluded_entities_count,
                 bbox_outliers_excluded: 0,
-                degraded_reasons: self
-                    .spline_errors
-                    .iter()
-                    .chain(&self.projection_errors)
-                    .cloned()
-                    .chain(self.omitted_regions.reason())
-                    .collect(),
+                degraded_reasons: self.geometry_reasons(),
             },
             shared_rtree: Some(&self.entity_rtree),
         })
@@ -1510,9 +1588,7 @@ impl NormalizedScene {
                 // scene to future fallible callers.
                 self.unavailable_canonical
                     .get_or_init(|| {
-                        let mut reasons = self.spline_errors.clone();
-                        reasons.extend_from_slice(&self.projection_errors);
-                        reasons.extend(self.omitted_regions.reason());
+                        let mut reasons = self.geometry_reasons();
                         reasons.push(reason);
                         Box::new(cad_kernel::CanonicalScene::from_entities(
                                 self.path.clone(),

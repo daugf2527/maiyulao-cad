@@ -929,17 +929,17 @@ Execute JavaScript/TypeScript in-process against the pure-Rust CAD kernel via gl
 
 API CONTRACT (`globalThis.cad`):
 - Open & cache drawing: `const doc = cad.open(path, { layout?, auto_rotate?, include_hidden?, max_file_bytes? })` -> `DrawingDoc`:
-  - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, bbox_unavailable_reason, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
+  - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, bbox_unavailable_reason, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], layouts: [{ name, raw_name, entities, annotations, direct_native_tables }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
   - `doc.hiddenLayers()` -> `{ hidden_layer_entity_count, hidden_by_layer }`
   - `doc.snapshotVersion()` -> string
-  - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, closed, vertices?, text?, height?, rotation?, block_name?, scale?, measurement?`)
+  - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, include_points?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, perimeter?, closed, vertices?, loops?, vertices_omitted?, text?, height?, rotation?, block_name?, scale?, measurement?`)
   - `doc.rawEntities({ type?, layer?, block?, include_hidden?, offset?, limit? })` -> unexploded top-level space entities (counts each INSERT as 1)
   - `doc.texts({ layer?, regex?, include_hidden? })` -> `{ handle, type, layer, layer_hidden, layer_frozen, text, x, y, height, rotation, bbox }[]`
   - `doc.dimensions({ layer?, include_hidden? })` -> `{ handle, type, layer, display_text, numeric_text, actual_measurement, is_overridden, mismatch_delta, bbox }[]`
   - `doc.inserts({ block?, layer?, include_hidden? })` -> `{ handle, block, layer, x, y, scale, rotation, bbox, attrs }[]`
   - `doc.loops({ layer?, bbox? })` -> `{ index, layer, area, area_m2, perimeter, bbox, centroid, vertices }[]`
   - `doc.pointInLoop(x, y, { layer? })` -> `{ inside, loop_index, area }`
-  - `doc.segments({ layer?, include_hidden? })` / `doc.duplicateSegments({ layer?, tol? })`
+  - `doc.segments({ layer?, include_hidden? })` / `doc.duplicateSegments({ layer?, tol? })` / `doc.segmentRelations({ layer?, against_layer?, parallel_gap?, max_cap_len?, bbox? })` / `doc.viewports({ layout? })`
   - `doc.decompile({ include_hidden? })` -> `{ snapshot_version, units, layers, blocks, entities, code }`
   - `doc.decompileIR({ include_hidden? })` -> `ConstructionIR` dependency graph lifted from doc entities
   - `doc.beginEdit()` -> `EditTransaction`: `.move(targets, dx, dy)`, `.rotate(targets, cx, cy, angleDeg)`, `.scale(targets, cx, cy, factor)`, `.delete(targets)`, `.set(target, patch)`, `.protect({ layers?, handles?, tol? })`, `.commit(outPath)`
@@ -949,9 +949,10 @@ API CONTRACT (`globalThis.cad`):
   - `.rect(x,y,w,h,opts?)`, `.centeredRect(cx,cy,w,h,opts?)`, `.offsetRect(x,y,w,h,delta,opts?)`, `.polyline(pts,{closed?,bulges?,layer?})`, `.offsetPolyline(pts,delta,opts?)`
   - `.text(x,y,val,opts?)`, `.mtext(x,y,val,opts?)`, `.linearDim(p1,p2,{offset?,layer?,text?,axis?})`, `.block(name, builderFn, {base_point?})`, `.insert(block,x,y,{layer?,scale?,rotation?,attrs?})`
   - `.polarArray(n, r, (i,x,y,deg)=>..., {center?,startDeg?,stepDeg?})`, `.axisGrid({xSpans,ySpans,origin?,overhang?})`, `.raw(specEntity)`, `.toSpec()`, `.save(outPath, opts?)`
+  - `save()` writes the whole drawing and can be called again, e.g. for `.dxf` and `.dwg`. `outPath` must be a new file. After a wrong path or a missing definition, correct it and call `save()` again on the same object; if the content itself is invalid, `close()` the drawing and draw it again. Call `toSpec()` before the first `save()`.
 - 2D constraint sketch solver: `cad.sketch(opts?)` / `cad.solveSketch(spec)` -> fluent `.point/.line/.circle/.arc` + constraints (`.fixed/.coincident/.distance/.horizontal/.vertical/.parallel/.perpendicular/.angle/.tangent/.radius/...`) -> `.solve()` (with DOF diagnostics) -> `.emitTo(doc, opts?)`
 - Parametric dependency IR: `cad.ir(opts?)` / `cad.loadIR(json)` -> `.param/.params/.primitive/.sketch/.polarPattern/.linearPattern/.assert/.evaluate()/.patchParams(updates,{allow_protected?})/.patchNode(id,spec)/.inspect()/.toJSON()/.flatten()/.compileTo(outPath)`
-- Top-level helpers: `cad.inspect(fileOrDir, opts?)`, `cad.query(path, opts?)`, `cad.measure(path, opts?)`, `cad.audit(fileOrProjectDir, opts?)` (pass dir for multi-sheet index/callout audit), `cad.diff(a, b, opts?)`, `cad.render(path, out, opts?)`, `cad.create(spec, out)`, `cad.edit(path, tx, out)`, `cad.note(path, out, notes)`, `cad.assert(cond, msg, detail?)`, `cad.checkAll(fns)`, `cad.assertProtected(before, after, {layers?,handles?,tol?})`, `cad.polarPoints(...)`, `cad.axisGrid(...)`, `cad.dts()`, `cad.help()`.
+- Top-level helpers: `cad.inspect(fileOrDir, opts?)`, `cad.query(path, opts?)`, `cad.measure(path, opts?)`, `cad.audit(fileOrProjectDir, opts?)` (pass dir for multi-sheet index/callout audit), `cad.diff(a, b, opts?)`, `cad.render(path, out, opts?)`, `cad.create(spec, out)`, `cad.edit(path, tx, out)`, `cad.note(path, out, notes)`, `cad.exportXlsx(outPath, spec)` (multi-sheet `.xlsx` with live formulas, `{col}` templates, `total` rows, status highlights & PNG/JPEG images), `cad.assert(cond, msg, detail?)`, `cad.checkAll(fns)`, `cad.assertProtected(before, after, {layers?,handles?,tol?})`, `cad.polarPoints(...)`, `cad.axisGrid(...)`, `cad.dts()`, `cad.help()`.
 
 EXAMPLES:
 1. Inspect & hidden layers: `const d = cad.open('plan.dxf'); return { s: d.summary(), hidden: d.texts({ include_hidden: true }).filter(t => t.layer_hidden) };`

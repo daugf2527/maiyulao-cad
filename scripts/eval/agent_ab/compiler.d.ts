@@ -3,6 +3,11 @@
 // Ex1: const d = new cad.Drawing({ units: "mm" }); d.circle(0,0,100,{layer:"OUTER"});
 //      d.polarArray(8, 80, (i,x,y) => d.circle(x,y,9,{layer:"HOLES"})); return d.save("flange.dxf");
 // Ex2: const doc = cad.open("plan.dxf"); return { h: doc.hiddenLayers(), t: doc.texts({ include_hidden: true }).length };
+// Ex3 (QTO workflow): const doc = cad.open("plan.dwg"); const vp = doc.viewports({ layout: "all" })[0];
+//      const bbox = vp?.clip_model_bbox || doc.summary().bbox;
+//      const hatchNet = cad.booleanPolygons("union", doc.entities({ type: "HATCH", layer: ["SLAB"], bbox }), []);
+//      const segRel = doc.segmentRelations({ layer: ["WALL"], parallel_gap: [40, 350], max_cap_len: 350, bbox });
+//      return { area: hatchNet.area, perim: hatchNet.perimeter, segRel, fakeDims: doc.dimensions().filter(d => d.is_overridden) };
 
 declare namespace cad {
   type Pt = [number, number];
@@ -63,9 +68,9 @@ declare namespace cad {
     draw?: boolean;
   }
   interface BooleanPolygon { exterior: Pt[]; holes: Pt[][]; }
-  type PolygonInput = Pt[] | Pt[][] | BooleanPolygon | BooleanPolygon[] | { polygons: BooleanPolygon[] };
+  type PolygonInput = Pt[] | Pt[][] | BooleanPolygon | BooleanPolygon[] | EntityInfo | EntityInfo[] | { polygons: BooleanPolygon[] };
   interface OffsetPolygonResult { contours: Pt[][]; bulge_contours?: Array<{ points: Pt[]; bulges: number[]; closed: boolean }>; polygons: BooleanPolygon[]; area: number; closed: boolean; }
-  interface BooleanPolygonsResult { polygons: BooleanPolygon[]; area: number; }
+  interface BooleanPolygonsResult { polygons: BooleanPolygon[]; area: number; perimeter: number; }
 
   interface LabelLayoutInput {
     id?: string;
@@ -119,6 +124,9 @@ declare namespace cad {
   }
 
   interface HiddenLayerSummary { hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>; }
+  interface DocSummaryLayout {
+    name: string; raw_name: string; entities: number; annotations: number; direct_native_tables: number;
+  }
   interface DocSummary {
     path: string; layout: string; units: string; insunits_code: number;
     /** `null` when no extent could be computed; `bbox_unavailable_reason` then says why. */
@@ -126,7 +134,9 @@ declare namespace cad {
     visible_entity_count: number; hidden_layer_entity_count: number; hidden_by_layer: Record<string, number>;
     raw_top_level_entity_count: number; raw_top_level_hidden_count: number;
     layers: Array<{ name: string; frozen: boolean; off: boolean; hidden: boolean; color: number; rgb?: [number, number, number]; visible_count: number; hidden_count: number; raw_top_level_count: number }>;
-    blocks: Array<{ name: string; count: number }>; frame_count: number;
+    blocks: Array<{ name: string; count: number }>;
+    layouts: DocSummaryLayout[];
+    frame_count: number;
   }
   interface EntityLineage {
     id: string; handle: string; op: string; parents: string[]; retired_by: string | null;
@@ -139,11 +149,42 @@ declare namespace cad {
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     block_name?: string; text?: string;
   }
+  interface HatchLoopInfo {
+    index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number;
+    closed: boolean; edge_types: string[]; points: Pt[]; bulges?: number[]; area: number; bbox: BBox4;
+  }
+  interface HatchInfo {
+    pattern: Record<string, any>;
+    boundary_loops?: HatchLoopInfo[];
+    boundary_loops_omitted?: boolean;
+    loop_count?: number;
+  }
+  interface HatchLoopRange { index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number; start: number; count: number; }
+  interface VerticesOmitted { count: number; limit: number; reason: "vertex_limit"; loop_count?: number; fetch: string; }
+  interface HatchPerimeter { outer: number; holes: number; total: number; exact: boolean; }
   interface EntityInfo {
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     bbox: [number, number, number, number]; center?: Pt; start?: Pt; end?: Pt; radius?: number;
-    start_angle?: number; end_angle?: number; length: number; area: number; closed: boolean;
-    vertices?: Pt[]; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
+    start_angle?: number; end_angle?: number;
+    /** Curve length. Not a perimeter for a HATCH: 0 for an unclipped fill, the outline of the visible part when a viewport cuts it. */
+    length: number;
+    area: number; closed: boolean;
+    /** HATCH only. Sum of the loops that bound the filled area for its hatch style, in the same units and XY plane as `area`.
+     * `outer` counts outer, disjoint and island loops. Each loop is added in full, so a shared edge counts twice.
+     * `exact` is false with spline edges, gaps, reversed edges, or loops that overlap or cross: `total` may differ from the visible outline.
+     * `null` with `perimeter_unavailable_reason` in a HATCH clipped by a viewport. */
+    perimeter?: HatchPerimeter | null;
+    perimeter_unavailable_reason?: "viewport_clipped";
+    /** A HATCH lists its loops one after another. Draw each loop on its own: `vertices.slice(start, start + count)`. */
+    vertices?: Pt[];
+    /** HATCH only, present exactly when `vertices` is. `count` includes a repeated closing point.
+     * `index` is the stored path number, as in `hatch.boundary_loops` of query({ include_points: true }).
+     * In a HATCH cut by a viewport it is the position in this list. */
+    loops?: HatchLoopRange[];
+    /** Stands in for `vertices` and `loops` in a row above 512 points, where repeated closing points count.
+     * A row without `vertices` and `vertices_omitted` has no points. */
+    vertices_omitted?: VerticesOmitted;
+    hatch?: HatchInfo; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
   }
   interface DimInfo {
     handle: string; type: string; layer: string; display_text: string; numeric_text: number | null;
@@ -158,6 +199,45 @@ declare namespace cad {
     perimeter: number; bbox: [number, number, number, number]; centroid: Pt; vertices: Pt[];
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
+  interface SegmentRelationMetrics {
+    raw_count: number; raw_len: number;
+    /** Short-cap **candidates**: source (pre-`bbox`) length <= `max_cap_len`. A long segment the
+     *  `bbox` cut short is never a candidate; it stays in `main_*`/`unique_*` (see `clip_short_*`). */
+    short_cap_count: number; short_cap_len: number;
+    /** Candidates whose both ends touch a transverse same-layer segment: genuine closing caps. */
+    short_cap_bridged_count: number; short_cap_bridged_len: number;
+    /** Candidates with exactly one end on a transverse same-layer segment (ticks, stubs). */
+    short_cap_dangling_count: number; short_cap_dangling_len: number;
+    /** Free-standing short lines: neither end touches a transverse same-layer segment. */
+    short_cap_isolated_count: number; short_cap_isolated_len: number;
+    /** Segments the `bbox` trimmed: length kept inside and their native length before clipping. */
+    clipped_count: number; clipped_len: number; clipped_src_len: number;
+    /** Long segments left `<= max_cap_len` only by `bbox` clipping (kept in `main_*`/`unique_*`). */
+    clip_short_count: number; clip_short_len: number;
+    main_count: number; main_len: number; unique_count: number; unique_len: number;
+    collinear_dup_len: number; paired_face_len: number; paired_centerline_approx_len: number;
+    unpaired_len: number; against_matched_len: number; against_unmatched_len: number;
+  }
+  interface SegmentRelationsOpts {
+    layer?: string | string[]; layers?: string | string[];
+    against_layer?: string | string[]; against_layers?: string | string[];
+    bbox?: BBox4 | string; parallel_gap?: [number, number];
+    max_cap_len?: number; collinear_tol?: number; angle_tol_deg?: number;
+    against_max_gap?: number; same_layer_only?: boolean; include_hidden?: boolean;
+  }
+  interface SegmentRelationsResult extends SegmentRelationMetrics {
+    parallel_gap_applied: [number, number] | null;
+    max_cap_len: number;
+    collinear_tol: number;
+    against_max_gap: number;
+    by_layer: Record<string, SegmentRelationMetrics>;
+  }
+  interface ViewportInfo {
+    layout: string; handle: string; id: number; scale_ratio: string; lambda: number;
+    twist_deg: number; non_plan: boolean; perspective: boolean;
+    paper_bbox: BBox4; clip_model_polygon: Pt[]; clip_model_bbox: BBox4 | null;
+    frozen_layers_in_vp: string[];
+  }
 
   interface DocPageOptions {
     /** Skip this many matching rows after filtering (default 0). */
@@ -171,8 +251,10 @@ declare namespace cad {
     summary(opts?: { include_frames?: boolean }): DocSummary;
     hiddenLayers(): HiddenLayerSummary;
     snapshotVersion(): string;
-    /** Expanded scene order by anchor (y descending, x ascending, handle). Use expand_blocks: false for rawEntities behavior. */
-    entities(opts?: DocPageOptions & { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; include_occluded?: boolean; expand_blocks?: boolean }): EntityInfo[];
+    /** Expanded scene order by anchor (y descending, x ascending, handle). Use expand_blocks: false for rawEntities behavior.
+     * include_points: true returns every vertex of rows that would have `vertices_omitted`. It cannot be combined with
+     * expand_blocks: false. On large drawings filter by type, layer or bbox, or page with offset and limit. */
+    entities(opts?: DocPageOptions & { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; include_occluded?: boolean; expand_blocks?: boolean; include_points?: boolean }): EntityInfo[];
     lineage(opts: { id: string } | { handle: string }): (EntityLineage & { children: string[] }) | null;
     /** Top-level entities in drawing order, counting each INSERT once. */
     rawEntities(opts?: DocPageOptions & { lineage?: boolean; type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean }): RawEntityInfo[];
@@ -184,6 +266,10 @@ declare namespace cad {
     pointInLoop(x: number, y: number, opts?: { layer?: string | string[] }): { inside: boolean; loop_index: number | null; area: number | null };
     segments(opts?: { layer?: string | string[]; include_hidden?: boolean }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
     duplicateSegments(opts?: { layer?: string | string[]; tol?: number }): DuplicateSegmentGroup[];
+    /** Pure-geometric separation of short caps, collinear overlaps, parallel-paired bands, and cross-layer overlaps (no domain constants). */
+    segmentRelations(opts?: SegmentRelationsOpts): SegmentRelationsResult;
+    /** Fast PaperSpace viewport clip polygons (`clip_model_bbox`), scale ratios, and `frozen_layers_in_vp` (pass `{ layout: 'all' }` across all sheets). */
+    viewports(opts?: { layout?: string }): ViewportInfo[];
     decompile(opts?: { include_hidden?: boolean; include_hidden_layers?: boolean; include_entities?: boolean; include_code?: boolean }): { snapshot_version: string; layout: string; units: string; layers: any[]; blocks: any[]; entities: any[]; code: string; structure: Record<string, any>; loss_report: { lossy: boolean; replayable: boolean; emitted_entity_count: number; emitted_block_count: number; skipped_count: number; skipped_by_type: Record<string, number> } };
     /** Lift drawing entities into a live parametric ConstructionIR dependency graph. */
     decompileIR(opts?: { include_hidden?: boolean }): ConstructionIR;
@@ -206,8 +292,13 @@ declare namespace cad {
 
   type DwgFormatVersion = "AC1021" | "AC1024" | "AC1027" | "AC1032" | "2007" | "2010" | "2013" | "2018" | "R2007" | "R2010" | "R2013" | "R2018";
   type EntityColor = number | "ByLayer" | "ByBlock" | { rgb: [number, number, number] };
-  interface CommonOpts { layer?: string; color?: EntityColor; linetype?: string; lineweight?: number | string; transparency?: number | string; id?: string; }
+  /** `linetype_scale`: the object's own linetype scale (DXF 48, > 0, default 1). */
+  interface CommonOpts { layer?: string; color?: EntityColor; linetype?: string; lineweight?: number | string; transparency?: number | string; linetype_scale?: number; id?: string; }
 
+  /**
+   * Objects are checked in groups of 2048 and in `save()`. A draw call can therefore throw because of an earlier object.
+   * Its own object is then already queued, so do not repeat the call.
+   */
   class Drawing {
     constructor(opts?: { units?: string; version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
     layer(name: string, opts?: { color?: number; rgb?: [number, number, number]; linetype?: string; lineweight?: number | string; transparency?: number | string; plot?: boolean }): this;
@@ -243,11 +334,11 @@ declare namespace cad {
     point(x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts): this;
     wipeout(points: PtLike[], opts?: CommonOpts & { show_frame?: boolean }): this;
     attdef(tag: string, x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts & { height?: number; default?: string; prompt?: string; rotation_deg?: number; rotation?: number; invisible?: boolean; style?: string }): this;
-    text(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string }), opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string }): this;
-    mtext(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }), opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }): this;
+    text(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }), opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }): this;
+    mtext(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }), opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: CommonOpts & { style?: string; arrow?: boolean }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: CommonOpts & { height?: number; arrow_size?: number }): this;
-    table(at: PtLike, cells: string[][], opts: CommonOpts & { row_height: number; column_width?: number; column_widths?: number[] }): this;
+    table(at: PtLike, cells: string[][], opts: CommonOpts & { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
     linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
     alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
@@ -262,8 +353,8 @@ declare namespace cad {
     addPolyline(points: PtLike[], opts?: CommonOpts & { closed?: boolean; bulges?: number[] }): EntityRef;
     addRect(x: number, y: number, w: number, h: number, opts?: CommonOpts): EntityRef;
     addPoint(x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts): EntityRef;
-    addText(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string }): EntityRef;
-    addMtext(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string }): EntityRef;
+    addText(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }): EntityRef;
+    addMtext(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): EntityRef;
     addInsert(blockName: string, x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): EntityRef;
     fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; id?: string }): this;
     chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; id?: string }): this;
@@ -277,15 +368,37 @@ declare namespace cad {
     polarArray(count: number, radius: number, cb?: (i: number, x: number, y: number, angleDeg: number) => void, opts?: { center?: Pt; startDeg?: number; stepDeg?: number }): Array<{ index: number; x: number; y: number; angleDeg: number }>;
     axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): { xs: number[]; ys: number[]; intersections: Pt[]; spansX: number[]; spansY: number[]; drawAxes(doc: Drawing, opts?: Opts): void; drawDimensions(doc: Drawing, opts?: Opts): void };
     raw(specEntity: object): this;
+    /**
+     * The drawing as a JSON spec for `cad.create()`. Call it before the first `save()`; after that it throws `COACH_SPEC_SAVED`.
+     * It throws `COACH_SPEC_STREAMED` when content already moved to the native session: at 2048 queued entities, in
+     * `autoLayoutLabels()`, or in a `save()` that failed for another reason than its path. A closed drawing throws
+     * `COACH_DRAWING_CLOSED`, a released one `COACH_DRAWING_RELEASED`.
+     */
     toSpec(): object;
-    /** Never overwrites existing files: throws `HOST_ERROR: InvalidArgs: output already exists` if `outPath` exists. Delete your prior output or pick a new filename before redrawing. */
+    /**
+     * Writes the whole drawing to a new file. Draw more and save again, or save the same drawing as DXF and as DWG.
+     * Existing files are never overwritten: `HOST_ERROR: InvalidArgs: output already exists`.
+     *
+     * A failed save keeps the content. Correct the path or the version, or add what was missing (a linetype, a style, the
+     * block of an insert, an object that an operation names), and call `save()` again on the same object. An object, block,
+     * style or operation that is itself invalid cannot be removed or replaced: close the drawing and draw it again. The same
+     * applies to a block that inserts a block defined after it, and to a style based on a style defined after it.
+     *
+     * Saved drawings stay open. The oldest ones without new changes are released when another drawing opens while 8 are
+     * open, or when all drawings on which `save()` was called hold more than 500000 objects together. Their files stay;
+     * later calls throw `COACH_DRAWING_RELEASED`. Two cases end the script with `HEAP_LIMIT_EXCEEDED`, which `catch` cannot
+     * stop: a 9th open drawing without any `save()` (a drawing opens at 2048 objects), and more than 500000 objects in
+     * drawings with a failed save or with new changes. Use `close()` for drawings that you do not need.
+     */
     save(outPath: string, opts?: { version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; include_entities?: boolean; include_changes?: boolean }): Result;
+    /** Ends this drawing and frees its memory. Later calls throw `COACH_DRAWING_CLOSED`. */
     close(): Result;
     dispose(): Result;
   }
 
   class EditTransaction {
     layer(name: string, opts?: { color?: number; rgb?: [number, number, number]; linetype?: string; lineweight?: number | string; transparency?: number | string; plot?: boolean }): this;
+    textStyle(name: string, opts?: { font_file?: string; bigfont_file?: string; big_font_file?: string; width_factor?: number }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
     /** `layout` in the spec names an existing sheet. Without it the object goes to Model. */
     add(entitySpec: object): this;
@@ -305,11 +418,11 @@ declare namespace cad {
     polyline(points: PtLike[], opts?: { closed?: boolean; bulges?: number[]; width?: number; widths?: [number, number][]; layer?: string; color?: number }): this;
     point(x: number | PtLike, y?: number | Opts, opts?: Opts): this;
     wipeout(points: PtLike[], opts?: { show_frame?: boolean; layer?: string; color?: number }): this;
-    text(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
-    mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; layer?: string; style?: string }): this;
+    text(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; rotation_deg?: number; layer?: string; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }): this;
+    mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; rotation_deg?: number; layer?: string; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
-    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; layer?: string; color?: number }): this;
+    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;
     linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
     alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
@@ -507,7 +620,8 @@ declare namespace cad {
   function loadIR(json: object | string): ConstructionIR;
   /** Inspect a drawing file, `.dst` sheet set, or list `.dxf`/`.dwg` files in a directory (read-only). */
   function inspect(fileOrDir: string, opts?: Opts): Result;
-  /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances. */
+  /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances.
+   * HATCH rows carry the same `perimeter` as DrawingDoc.entities(), with or without include_points. */
   function query(path: string, opts?: Opts): Result;
   /** source accepts a lineage ID or source_ref to measure one entity. */
   /** rooms:true selects candidates on one layout. Optional layer(s), bbox (centroid), unit,
@@ -548,6 +662,73 @@ declare namespace cad {
   function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
+  interface XlsxCellSpec {
+    v?: string | number | boolean | null;
+    f?: string;
+    formula?: string;
+    text?: string;
+    num_format?: string;
+    highlight?: boolean;
+    bold?: boolean;
+    bg_color?: string;
+    align?: "left" | "center" | "right";
+    comment?: string;
+  }
+  type XlsxCellValue = string | number | boolean | null | XlsxCellSpec;
+  interface XlsxColumnSpec {
+    label: string;
+    key?: string;
+    width?: number;
+    num_format?: string;
+    align?: "left" | "center" | "right";
+    /** Symbolic formula template expanded per row (`"{Length} * {Height}"` -> `"=B3*C3"`). */
+    row_formula?: string;
+    /** Auto footer aggregation (`"sum" | "avg" | "count" | "min" | "max"`) or static total label string. The footer keeps a live formula and caches the value it evaluates to over the written rows; formulas whose result is unknown (no `v`) cache an empty string, never a fake 0. */
+    total?: string;
+  }
+  interface XlsxImageSpec {
+    path: string;
+    row?: number;
+    col?: number;
+    scale_width?: number;
+    scale_height?: number;
+    alt_text?: string;
+  }
+  interface XlsxSheetSpec {
+    name: string;
+    title?: string;
+    subtitle?: string;
+    note?: string;
+    freeze_header?: boolean;
+    auto_filter?: boolean;
+    auto_totals?: boolean;
+    headers: Array<string | XlsxColumnSpec>;
+    rows: Array<XlsxCellValue[] | Record<string, XlsxCellValue>>;
+    summary_rows?: Array<XlsxCellValue[] | Record<string, XlsxCellValue>>;
+    col_widths?: number[];
+    highlight_values?: string[];
+    images?: XlsxImageSpec[];
+  }
+  interface XlsxExportSpec {
+    sheets: XlsxSheetSpec[];
+    highlight_values?: string[];
+  }
+  interface XlsxSheetSummary {
+    name: string;
+    rows_written: number;
+    formula_cells: number;
+    highlighted_rows: number;
+    images_embedded: number;
+  }
+  interface XlsxExportResult {
+    ok: true;
+    out_path: string;
+    bytes_written: number;
+    sheet_count: number;
+    sheets: XlsxSheetSummary[];
+  }
+  /** Write a multi-sheet Excel `.xlsx` workbook with live formulas, symbolic column templates, auto totals, status highlights, and optional images. */
+  function exportXlsx(outPath: string, spec: XlsxExportSpec): XlsxExportResult;
   /** Return this full built-in TypeScript API declaration string at runtime. */
   function dts(): string;
   /** Alias for `cad.dts()`. */

@@ -17,6 +17,10 @@ import pdf_entity_audit as audit
 from cad_compare import compare, load_run
 
 TRACE = "MAIYULAO_TRACE_JSONL"
+# Production keeps a per-stage cap on trace.entity (#751). An exact reconciliation (#702)
+# needs every event, so each traced run asks for a full record. trace.end still states the
+# events each stage dropped and any drop makes the check incomplete (#877).
+TRACE_ENTITY_LIMIT = "MAIYULAO_TRACE_ENTITY_LIMIT"
 SITES = {
     "edit": "drawing/transaction.rs::edit_typed",
     "measure": "measure_search.rs::measure_only_typed",
@@ -24,6 +28,20 @@ SITES = {
     "import": "pdf_ingest.rs::load_single_pdf_page_for_export_with_mode",
     "index": "origin_index.rs::build",
 }
+
+
+class IncompleteTrace(ValueError):
+    """The journal counted trace.entity events it did not write: no exact verdict exists."""
+
+    def __init__(self, suppressed):
+        self.suppressed = dict(sorted(suppressed.items()))
+        detail = ", ".join(f"{stage}={count}" for stage, count in self.suppressed.items())
+        super().__init__(f"Incomplete trace, unrecorded trace.entity events: {detail}")
+
+
+def traced(trace):
+    """Environment of one fully recorded CLI call."""
+    return {**os.environ, TRACE: str(trace), TRACE_ENTITY_LIMIT: "full"}
 
 
 def save(path, obj):
@@ -56,6 +74,8 @@ def stage(record, name):
             "detail": str(exc)[:600],
             "inspect": SITES.get(site),
         }
+        if isinstance(exc, IncompleteTrace):
+            record["errors"][name]["suppressed"] = exc.suppressed
 
 
 def measure(binary, source, trace):
@@ -67,7 +87,7 @@ def measure(binary, source, trace):
         "Model",
         "--only",
         "lengths",
-        env={**os.environ, TRACE: str(trace)},
+        env=traced(trace),
     )
     return {
         "total": result["total_linear_length"],
@@ -86,7 +106,7 @@ def edited_line(binary, source, trace):
         binary,
         source.parent,
         'cad.open("input.dwg",{layout:"Model"}).beginEdit().line(0,0,3,4).commit("edit.dwg")',
-        env={**os.environ, TRACE: str(trace)},
+        env=traced(trace),
     )
     if not repro.strict_edit(result) or result["entities_created"] != 1:
         raise ValueError("Commit did not verify the new entity")
@@ -100,7 +120,7 @@ def edited_line(binary, source, trace):
         )
     edit = source.with_name("edit.dwg")
     args = (edit, "--layout", "Model", "--source", uid)
-    env = {**os.environ, TRACE: str(trace)}
+    env = traced(trace)
     length = audit.cli(binary, "measure", *args, env=env)
     image = source.with_name("line.png")
     render = audit.cli(binary, "render", *args, "-o", image, env=env)
@@ -116,6 +136,8 @@ def edited_line(binary, source, trace):
         raise ValueError("Edited line identity, length or render mismatch")
     replay = audit.cli(binary, "doctor", "--replay", trace, "--source", uid)
     events = replay["events"]
+    if replay["entity_events_suppressed"]:
+        raise IncompleteTrace(replay["entity_events_suppressed_by_stage"])
     if (
         not replay["complete"]
         or replay["truncated"]
@@ -178,27 +200,34 @@ def findings(report, cases):
             }
 
 
-def verify_trace(binary, trace, data, measure_result):
-    replay = audit.cli(binary, "doctor", "--replay", trace, "--limit", "1")
-    if not replay["complete"]:
-        raise ValueError("Unfinished trace")
-    marks, imports, reasons = Counter(), Counter(), Counter()
-    with trace.open(encoding="utf-8") as stream:
-        for event in map(json.loads, stream):
-            d = event["data"]
-            if event["node"] == "trace.end" and not d["ok"]:
+def reconcile(events, data, measure_result):
+    """Offset recorded entity events against every PDF mark and returned object.
+
+    Only a complete journal can be offset exactly. A capped stage makes the counts
+    differ without a missing entity, and a genuine loss can hide behind the cap, so
+    any drop raises IncompleteTrace before the comparison instead of a verdict.
+    """
+    marks, imports, reasons, suppressed = Counter(), Counter(), Counter(), Counter()
+    for event in events:
+        d = event["data"]
+        if event["node"] == "trace.end":
+            if not d["ok"]:
                 raise ValueError("Failed trace request")
-            if event["node"] != "trace.entity":
-                continue
-            t = d["detail"]
-            if d["stage"] == "pdf.mark":
-                marks[d["source"], t["part"], t["kind"]] += 1
-            elif d["stage"] == "pdf.import":
-                imports[
-                    d["source"], t["part"], t["kind"], t["handle"], t["lineage_id"]
-                ] += 1
-            elif d["stage"] == "measure.contribution":
-                reasons[t["reason"]] += 1
+            if "trace_entity_suppressed_by_stage" not in d:
+                raise ValueError("Trace does not state dropped trace.entity events")
+            suppressed.update(d["trace_entity_suppressed_by_stage"])
+            continue
+        if event["node"] != "trace.entity":
+            continue
+        t = d["detail"]
+        if d["stage"] == "pdf.mark":
+            marks[d["source"], t["part"], t["kind"]] += 1
+        elif d["stage"] == "pdf.import":
+            imports[d["source"], t["part"], t["kind"], t["handle"], t["lineage_id"]] += 1
+        elif d["stage"] == "measure.contribution":
+            reasons[t["reason"]] += 1
+    if suppressed := +suppressed:
+        raise IncompleteTrace(suppressed)
     totals = {
         "marks": marks.total(),
         "imports": imports.total(),
@@ -210,9 +239,7 @@ def verify_trace(binary, trace, data, measure_result):
             if mark := part["pdf"]:
                 marks[(*key, mark["kind"])] -= mark["spans"]
             for obj in part["outputs"]:
-                imports[
-                    (*key, obj["origin_kind"], obj["handle"], obj["lineage_id"])
-                ] -= 1
+                imports[(*key, obj["origin_kind"], obj["handle"], obj["lineage_id"])] -= 1
     if marks != Counter() or imports != Counter():
         raise ValueError("Trace/PDF/returned identity mismatch")
     if measure_result and reasons != Counter(
@@ -220,6 +247,14 @@ def verify_trace(binary, trace, data, measure_result):
     ):
         raise ValueError("Contribution trace mismatch")
     return totals
+
+
+def verify_trace(binary, trace, data, measure_result):
+    replay = audit.cli(binary, "doctor", "--replay", trace, "--limit", "1")
+    if not replay["complete"]:
+        raise ValueError("Unfinished trace")
+    with trace.open(encoding="utf-8") as stream:
+        return reconcile(map(json.loads, stream), data, measure_result)
 
 
 def check_audit(report, record):
@@ -311,7 +346,7 @@ def sample(args, source, folder, previous):
                 copy=None,
                 require_index=True,
             ),
-            env={**os.environ, TRACE: str(trace)},
+            env=traced(trace),
         )
         check_audit(data, record)
         save(folder / "parts.json", summarize(data))
@@ -416,6 +451,7 @@ def main():
     if args.dwg_attempts < 0:
         parser.error("Negative trial budget")
     os.environ.pop(TRACE, None)
+    os.environ.pop(TRACE_ENTITY_LIMIT, None)
     try:
         return run(args)
     except repro.ERRORS as exc:
