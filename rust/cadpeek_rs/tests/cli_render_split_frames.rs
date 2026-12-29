@@ -1,9 +1,9 @@
 #![cfg(feature = "cli")]
 
 use acadrust::{
-    entities::{LwPolyline, LwVertex, Text},
+    entities::{Circle, LwPolyline, LwVertex, Text},
     types::{Vector2, Vector3},
-    CadDocument, DxfWriter, EntityType,
+    CadDocument, DxfReader, DxfWriter, EntityType,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -40,6 +40,112 @@ fn build_two_sheet_fixture(path: &Path) {
         doc.add_entity(EntityType::Text(label)).expect("add label");
     }
     DxfWriter::new(&doc).write_to_file(path).expect("write dxf");
+}
+
+/// Issue #917 fixture: three identical A1 frames whose text counts follow `counts`.
+fn build_sheet_row_fixture(path: &Path, counts: &[usize]) {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    for (i, &n) in counts.iter().enumerate() {
+        let x0 = i as f64 * 1000.0;
+        let mut frame = LwPolyline::new();
+        frame.is_closed = true;
+        frame.add_vertex(LwVertex::new(Vector2::new(x0, 0.0)));
+        frame.add_vertex(LwVertex::new(Vector2::new(x0 + 841.0, 0.0)));
+        frame.add_vertex(LwVertex::new(Vector2::new(x0 + 841.0, 594.0)));
+        frame.add_vertex(LwVertex::new(Vector2::new(x0, 594.0)));
+        doc.add_entity(EntityType::LwPolyline(frame)).expect("add frame");
+        doc.add_entity(EntityType::Circle(Circle::from_coords(
+            x0 + 350.0,
+            150.0,
+            0.0,
+            25.0 * (i as f64 + 1.0),
+        )))
+        .expect("add circle");
+        for j in 0..n {
+            let mut label = Text::new();
+            label.value = if j == 0 {
+                format!("SHEET-0{}", i + 1)
+            } else {
+                format!("PLAN-{j}")
+            };
+            label.insertion_point = Vector3::new(x0 + 100.0, 300.0 + j as f64 * 45.0, 0.0);
+            label.height = 24.0;
+            label.common.layer = "0".to_string();
+            doc.add_entity(EntityType::Text(label)).expect("add label");
+        }
+    }
+    DxfWriter::new(&doc).write_to_file(path).expect("write dxf");
+}
+
+#[test]
+fn split_frames_keeps_sparse_sheets_in_pdf_and_standalone_cad() {
+    for counts in [[3usize, 2, 3], [2, 3, 2], [1, 1, 1]] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+        let dxf = dir.path().join("three.dxf");
+        build_sheet_row_fixture(&dxf, &counts);
+        let sheets = dir.path().join("sheets");
+        let cad = dir.path().join("cad");
+        let out = run_raw(&[
+            "render",
+            dxf.to_str().unwrap(),
+            "--split-frames",
+            "--format",
+            "pdf",
+            "-o",
+            sheets.to_str().unwrap(),
+            "--export-cad-dir",
+            cad.to_str().unwrap(),
+            "--cad-format",
+            "dxf",
+            "--json",
+        ]);
+        assert!(
+            out.status.success(),
+            "{counts:?}: split failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(val["frame_count"], 3, "{counts:?}: {val}");
+        assert_eq!(val["total_frames_detected"], 3, "{counts:?}: {val}");
+        assert!(val.get("frame_review_candidates").is_none(), "{counts:?}: {val}");
+        let items = val["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 3, "{counts:?}");
+        for (i, item) in items.iter().enumerate() {
+            let bbox = item["bbox"].as_array().expect("bbox");
+            assert_eq!(bbox[0].as_f64().unwrap(), i as f64 * 1000.0, "{counts:?}: {item}");
+            assert_eq!(item["text_count"], counts[i], "{counts:?}: {item}");
+            assert!(item["pdf_path"].as_str().is_some(), "{counts:?}: {item}");
+        }
+        assert!(sheets.join("frames_all.pdf").is_file(), "{counts:?}");
+
+        // Each standalone CAD sheet re-opens with exactly its own label at its own place.
+        let mut seen: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&cad).expect("cad dir") {
+            let p = entry.unwrap().path();
+            if !p.extension().is_some_and(|e| e == "dxf") {
+                continue;
+            }
+            let doc = DxfReader::from_file(&p).unwrap().read().unwrap();
+            let labels: Vec<(String, f64)> = doc
+                .entities()
+                .filter_map(|e| match e {
+                    EntityType::Text(t) if t.value.starts_with("SHEET-") => {
+                        Some((t.value.clone(), t.insertion_point.x))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.len(), 1, "{counts:?}: {p:?} labels {labels:?}");
+            let (label, x) = &labels[0];
+            let n: f64 = label["SHEET-0".len()..].parse().expect("sheet number");
+            assert_eq!(*x, (n - 1.0) * 1000.0 + 100.0, "{counts:?}: {p:?}");
+            seen.push(label.clone());
+        }
+        seen.sort();
+        assert_eq!(seen, ["SHEET-01", "SHEET-02", "SHEET-03"], "{counts:?}");
+    }
 }
 
 #[test]

@@ -53,6 +53,8 @@ pub struct FramesOutcome {
     pub frames_truncated: bool,
     #[serde(default)]
     pub total_frames_detected: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_review_candidates: Vec<crate::batch_frames::FrameReviewCandidate>,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
 }
@@ -147,6 +149,7 @@ pub fn frames_impl(
         pdf_path: pdf_out,
         frames_truncated: detected.frames_truncated,
         total_frames_detected: detected.total_frames_detected,
+        frame_review_candidates: detected.frame_review_candidates,
         degradation,
     })
 }
