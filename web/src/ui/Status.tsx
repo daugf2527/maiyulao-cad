@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { Component, type ErrorInfo, type ReactNode } from 'react'
 import type { UseQueryResult } from '@tanstack/react-query'
 import { AlertTriangleIcon } from 'lucide-react'
 import { useI18n } from '../i18n/useI18n'
@@ -54,4 +54,34 @@ export function Loaded<T>({ query, title, detail, children }: {
   if (query.isPending) return <Working title={title} detail={detail} />
   if (query.isError) return <Problem error={query.error} onRetry={() => void query.refetch()} />
   return children(query.data)
+}
+
+type BoundaryProps = {
+  /** Clears a caught failure when the person switches drawings, sheets or tabs. */
+  resetKey?: string
+  children: ReactNode
+}
+type BoundaryState = { error: unknown; hasError: boolean; resetKey?: string }
+
+/** Keeps an unexpected render failure inside its panel instead of blanking the whole page. */
+export class ErrorBoundary extends Component<BoundaryProps, BoundaryState> {
+  state: BoundaryState = { error: null, hasError: false, resetKey: this.props.resetKey }
+
+  static getDerivedStateFromError(error: unknown): Partial<BoundaryState> {
+    return { error, hasError: true }
+  }
+
+  static getDerivedStateFromProps(props: BoundaryProps, state: BoundaryState): Partial<BoundaryState> | null {
+    if (props.resetKey === state.resetKey) return null
+    return { error: null, hasError: false, resetKey: props.resetKey }
+  }
+
+  componentDidCatch(error: unknown, info: ErrorInfo) {
+    console.error('[ErrorBoundary]', error, info.componentStack)
+  }
+
+  render() {
+    if (!this.state.hasError) return this.props.children
+    return <Problem error={this.state.error} onRetry={() => this.setState({ error: null, hasError: false })} />
+  }
 }
