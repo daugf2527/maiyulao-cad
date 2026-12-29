@@ -85,6 +85,85 @@ fn unresolved_inserts_report_visible_references_and_distinct_names() {
 }
 
 #[test]
+fn hybrid_inspect_merges_paper_space_unresolved_inserts_only_when_paper_is_merged() {
+    use acadrust::objects::{Layout, ObjectType};
+    let mut doc = drawing("LEAF", false);
+    doc.add_entity(EntityType::Insert(Insert::new("MISSING_TOP", Vector3::ZERO)))
+        .unwrap();
+    let ps_h = doc.block_records.get("*Paper_Space").unwrap().handle;
+    if !doc.objects.values().any(|o| {
+        matches!(o, ObjectType::Layout(l) if l.block_record == ps_h)
+    }) {
+        let ly_h = doc.allocate_handle();
+        let mut ly = Layout::new("Layout1");
+        ly.handle = ly_h;
+        ly.block_record = ps_h;
+        doc.objects.insert(ly_h, ObjectType::Layout(Box::new(ly)));
+    }
+    // Case-variant of a Model-space name plus a paper-only name: references are counted per
+    // INSERT, while samples stay deduplicated across both walks.
+    let mut paper = Vec::new();
+    for name in ["missing_top", "MISSING_PAPER"] {
+        paper.push(
+            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(5., 5., 0.))))
+                .unwrap(),
+        );
+    }
+    paper.push(
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 50., 0., 0.)))
+            .unwrap(),
+    );
+    let note = acadrust::entities::Text::with_value("SHEET NOTE".to_string(), Vector3::ZERO)
+        .with_height(2.5);
+    paper.push(doc.add_entity(EntityType::Text(note)).unwrap());
+    if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+        ms.entity_handles.retain(|h| !paper.contains(h));
+    }
+    doc.block_records
+        .iter_mut()
+        .find(|br| br.handle == ps_h)
+        .unwrap()
+        .entity_handles
+        .extend(paper);
+
+    let unresolved = |out: &crate::InspectOutput| {
+        let reasons: Vec<_> = out
+            .degraded_reasons
+            .iter()
+            .filter(|r| r.starts_with("unresolved_block_refs("))
+            .cloned()
+            .collect();
+        assert!(
+            !out.degraded_reasons.iter().any(|r| r == "titleblock_pslg_budget_capped"),
+            "{:?}",
+            out.degraded_reasons
+        );
+        (
+            out.warning_counts.get("unresolved_block_refs").copied(),
+            out.warning_samples.get("unresolved_block_refs").cloned(),
+            reasons,
+        )
+    };
+    let hybrid =
+        crate::inspect_doc_rs("hybrid.dxf", &doc, crate::ProbeInfo::default(), "auto", false)
+            .unwrap();
+    assert_eq!(hybrid.paper_layouts_summary.len(), 1, "Model must stay active");
+    let (count, names, reasons) = unresolved(&hybrid);
+    assert_eq!(count, Some(3));
+    assert_eq!(names.unwrap(), ["MISSING_TOP", "MISSING_PAPER"]);
+    assert_eq!(reasons, ["unresolved_block_refs(3)"]);
+    assert!(hybrid.degraded);
+
+    let model =
+        crate::inspect_doc_rs("hybrid.dxf", &doc, crate::ProbeInfo::default(), "Model", false)
+            .unwrap();
+    let (count, names, reasons) = unresolved(&model);
+    assert_eq!(count, Some(1), "explicit Model never merges PaperSpace content");
+    assert_eq!(names.unwrap(), ["MISSING_TOP"]);
+    assert_eq!(reasons, ["unresolved_block_refs(1)"]);
+}
+
+#[test]
 fn unresolved_inserts_exclude_valid_children_and_cycles() {
     let tmp = tempfile::tempdir().unwrap();
     for (nested, cycles) in [("LEAF", false), ("OUTER", true)] {

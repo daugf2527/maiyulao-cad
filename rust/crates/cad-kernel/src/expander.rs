@@ -606,6 +606,9 @@ impl UnresolvedBlocks {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WalkOutcome {
     pub cancelled: bool,
+    /// The walk stopped early on a traversal limit: entity/block-visit budget, block entity cap,
+    /// nesting depth, block cycle or MINSERT grid cap. Missing block definitions are not limits
+    /// and are counted in [`Self::unresolved_blocks`] instead.
     pub truncated: bool,
     pub entities_visited: usize,
     pub block_visits: usize,
@@ -1660,7 +1663,9 @@ impl<'a> SceneWalker<'a> {
         }
 
         let Some(br) = resolve_insert_block(env.doc, ins) else {
-            rt.outcome.truncated = true;
+            // A dangling reference is incomplete source data, not a walk limit: it is reported
+            // only through `unresolved_blocks` so budget consumers never see it as truncation
+            // (the scene sink maps `WalkSkipReason::UnresolvedBlock` the same way).
             rt.outcome.unresolved_blocks.count += 1;
             rt.outcome.unresolved_blocks.sample(&ins.block_name);
             sink.on_skip(
@@ -2436,6 +2441,98 @@ mod tests {
         assert!(out.truncated);
         assert!(out.budget_exhausted);
         assert!(out.entities_visited <= 1_024);
+    }
+
+    #[test]
+    fn unresolved_inserts_are_counted_without_marking_the_walk_truncated() {
+        let mut doc = CadDocument::new();
+        let mut leaf = acadrust::tables::BlockRecord::new("LEAF");
+        leaf.entity_handles.push(
+            doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)))
+                .expect("leaf line"),
+        );
+        doc.block_records.add(leaf).expect("add LEAF");
+        let mut outer = acadrust::tables::BlockRecord::new("OUTER");
+        for name in ["LEAF", "MISSING_NESTED"] {
+            let mut ins = Insert::new(name, Vector3::ZERO);
+            ins.common.handle = acadrust::Handle::NULL;
+            outer
+                .entity_handles
+                .push(doc.add_entity(EntityType::Insert(ins)).expect("nested insert"));
+        }
+        doc.block_records.add(outer).expect("add OUTER");
+        let roots: Vec<_> = ["OUTER", "OUTER", "MISSING_TOP", "missing_top", "LEAF"]
+            .into_iter()
+            .map(|name| {
+                doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+                    .expect("root insert")
+            })
+            .collect();
+        let ents: Vec<_> = roots
+            .iter()
+            .map(|h| doc.get_entity(*h).expect("root entity"))
+            .collect();
+
+        #[derive(Default)]
+        struct CountSink {
+            lines: usize,
+            unresolved_skips: usize,
+            other_skips: usize,
+        }
+        impl<'a> SceneSink<'a> for CountSink {
+            fn on_entity(&mut self, v: &EntityVisit<'a, '_>) -> WalkControl {
+                if matches!(v.entity, EntityType::Line(_)) {
+                    self.lines += 1;
+                }
+                WalkControl::Continue
+            }
+            fn on_skip(&mut self, _: &'a EntityType, _: usize, _: &str, reason: WalkSkipReason) {
+                if reason == WalkSkipReason::UnresolvedBlock {
+                    self.unresolved_skips += 1;
+                } else {
+                    self.other_skips += 1;
+                }
+            }
+        }
+        let layer_states = build_layer_states(&doc);
+        let mut walker = SceneWalker::new(WalkOptions::default());
+        let mut sink = CountSink::default();
+        let out = walker.walk_entities(
+            &doc,
+            acadrust::Handle::NULL,
+            &ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Model",
+            &mut DefaultWalkHooks,
+            &mut sink,
+        );
+        // Every resolvable reference still expands: OUTER x2 -> LEAF, plus the root LEAF.
+        assert_eq!(sink.lines, 3);
+        assert_eq!((sink.unresolved_skips, sink.other_skips), (4, 0));
+        assert_eq!(out.unresolved_blocks.count, 4);
+        assert_eq!(out.unresolved_blocks.names, ["MISSING_NESTED", "MISSING_TOP"]);
+        assert!(!out.truncated, "dangling references are not a traversal limit");
+        assert!(!out.budget_exhausted && !out.cancelled);
+        assert_eq!((out.depth_truncated_count, out.cycle_refs_count), (0, 0));
+
+        // A real limit hit alongside a dangling reference keeps both signals independent.
+        let mut capped = SceneWalker::new(WalkOptions {
+            max_depth: 1,
+            ..WalkOptions::default()
+        });
+        let out = capped.walk_entities(
+            &doc,
+            acadrust::Handle::NULL,
+            &ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Model",
+            &mut DefaultWalkHooks,
+            &mut CountSink::default(),
+        );
+        assert!(out.truncated && out.depth_truncated_count > 0);
+        assert_eq!(out.unresolved_blocks.count, 2, "nested refs sit below the depth cap");
     }
 
     #[test]

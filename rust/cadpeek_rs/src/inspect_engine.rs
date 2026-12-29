@@ -470,11 +470,7 @@ fn extract_active_layout_entities<'doc>(
         blk_visit_budget,
         accum,
     )?;
-    let missing = outcome.unresolved_blocks;
-    if missing.count > 0 {
-        accum.warning_counts.insert("unresolved_block_refs".into(), missing.count);
-        accum.warning_samples.insert("unresolved_block_refs".into(), missing.names);
-    }
+    accum.unresolved_blocks.extend(outcome.unresolved_blocks);
     Ok(())
 }
 
@@ -510,6 +506,9 @@ fn collect_paper_layouts_summary(
         let ps_boxes = ps.boxes;
         if hybrid {
             accum.proxy_banners_filtered.add(ps_banners_filtered);
+            // Hybrid output merges this layout's content, so its dangling references degrade it
+            // too; explicit Model only lists PaperSpace summaries and keeps its own diagnostics.
+            accum.unresolved_blocks.extend(ps.unresolved_blocks);
         }
         if ps_texts.is_empty() && ps_native_tables.is_empty() {
             continue;
