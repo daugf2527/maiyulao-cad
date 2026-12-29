@@ -17,7 +17,7 @@ import { snapOf } from '../../lib/shapes'
 import type { AddTool, Doc, Notify, Side, Tab, Theme } from '../../lib/types'
 import { IconButton } from '../../ui/Buttons'
 import { Segments } from '../../ui/Segments'
-import { Problem, Working } from '../../ui/Status'
+import { ErrorBoundary, Problem, Working } from '../../ui/Status'
 import { AiMenu } from '../ask/AiMenu'
 import { RestBar } from '../ask/RestBar'
 import type { SigningIn } from '../ask/useSignIn'
@@ -488,14 +488,16 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   return (
     <div className="relative flex h-full bg-shell">
       <Sidebar open={layersOpen} foot={<AiMenu asRow signIn={signIn} enabled={ready} />} onCollapse={() => setLayersOpen(false)}>
-        <LayersPanel
-          layers={allLayers}
-          paint={paint}
-          hidden={layers.hidden}
-          onToggle={layers.toggle}
-          onShowAll={layers.showAll}
-          onHideAll={layers.hideAll}
-        />
+        <ErrorBoundary resetKey={`${sheet.detailsId}:${layout}`}>
+          <LayersPanel
+            layers={allLayers}
+            paint={paint}
+            hidden={layers.hidden}
+            onToggle={layers.toggle}
+            onShowAll={layers.showAll}
+            onHideAll={layers.hideAll}
+          />
+        </ErrorBoundary>
       </Sidebar>
       {/* On a wide screen the work area is a rounded card on the shell. */}
       <div
@@ -740,53 +742,55 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
             {tab !== 'ask' && tabs('mx-2 mt-2 shrink-0 lg:hidden')}
             <div ref={setAskPanel} className={tab === 'ask' && ready ? 'swap flex min-h-0 flex-1 flex-col' : 'hidden'} />
             <div key={tab} className={tab === 'ask' && ready ? 'hidden' : 'swap flex min-h-0 flex-1 flex-col'}>
-              {!ready && !sheet.error && <Working title={t.start.reading} />}
-              {ready && tab === 'takeoff' && (
-                <TakeoffPanel
-                  key={layout}
-                  docId={sheet.detailsId}
-                  layout={layout}
-                  ready={sheet.drawing !== undefined}
-                  block={block}
-                  room={focus?.kind === 'room' ? focus.room.id : null}
-                  onBlock={(name) => setFocus(name ? { kind: 'block', name } : null)}
-                  onRoom={(room) => (room ? lookAt({ kind: 'room', room }, room.bbox) : setFocus(null))}
-                />
-              )}
-              {ready && tab === 'check' && (
-                <CheckPanel
-                  docId={sheet.detailsId}
-                  layout={layout}
-                  active={focus?.kind === 'issue' ? focus.issue.handle : null}
-                  saving={save.isPending}
-                  onIssue={(issue) => lookAt({ kind: 'issue', issue }, boxAround(issue, sheet.small * 6))}
-                  onSave={saveChecked}
-                />
-              )}
-              {ready && tab === 'compare' && (
-                <ComparePanel
-                  doc={{ ...doc, id: sheet.detailsId }}
-                  before={before}
-                  layout={layout}
-                  side={side}
-                  active={focus?.kind === 'change' ? changeKey(focus.change) : null}
-                  opening={opening}
-                  saving={save.isPending}
-                  onChoose={actions.onOpenBefore}
-                  onClear={() => {
-                    changeSide('after')
-                    setFocus(null)
-                    actions.onClearBefore()
-                  }}
-                  onSide={changeSide}
-                  onChange={(change) => {
-                    if (change.status !== 'modified') changeSide(change.status === 'removed' ? 'before' : 'after')
-                    if (change.bbox) lookAt({ kind: 'change', change }, change.bbox)
-                  }}
-                  onSave={() => before && save.mutate(() => api.saveRedline(before.id, doc.id, layout))}
-                />
-              )}
-              {ready && tab === 'info' && <InfoPanel docId={sheet.detailsId} layout={layout} summary={sheet.info} />}
+              <ErrorBoundary resetKey={`${sheet.detailsId}:${layout}:${tab}`}>
+                {!ready && !sheet.error && <Working title={t.start.reading} />}
+                {ready && tab === 'takeoff' && (
+                  <TakeoffPanel
+                    key={layout}
+                    docId={sheet.detailsId}
+                    layout={layout}
+                    ready={sheet.drawing !== undefined}
+                    block={block}
+                    room={focus?.kind === 'room' ? focus.room.id : null}
+                    onBlock={(name) => setFocus(name ? { kind: 'block', name } : null)}
+                    onRoom={(room) => (room ? lookAt({ kind: 'room', room }, room.bbox) : setFocus(null))}
+                  />
+                )}
+                {ready && tab === 'check' && (
+                  <CheckPanel
+                    docId={sheet.detailsId}
+                    layout={layout}
+                    active={focus?.kind === 'issue' ? focus.issue.handle : null}
+                    saving={save.isPending}
+                    onIssue={(issue) => lookAt({ kind: 'issue', issue }, boxAround(issue, sheet.small * 6))}
+                    onSave={saveChecked}
+                  />
+                )}
+                {ready && tab === 'compare' && (
+                  <ComparePanel
+                    doc={{ ...doc, id: sheet.detailsId }}
+                    before={before}
+                    layout={layout}
+                    side={side}
+                    active={focus?.kind === 'change' ? changeKey(focus.change) : null}
+                    opening={opening}
+                    saving={save.isPending}
+                    onChoose={actions.onOpenBefore}
+                    onClear={() => {
+                      changeSide('after')
+                      setFocus(null)
+                      actions.onClearBefore()
+                    }}
+                    onSide={changeSide}
+                    onChange={(change) => {
+                      if (change.status !== 'modified') changeSide(change.status === 'removed' ? 'before' : 'after')
+                      if (change.bbox) lookAt({ kind: 'change', change }, change.bbox)
+                    }}
+                    onSave={() => before && save.mutate(() => api.saveRedline(before.id, doc.id, layout))}
+                  />
+                )}
+                {ready && tab === 'info' && <InfoPanel docId={sheet.detailsId} layout={layout} summary={sheet.info} />}
+              </ErrorBoundary>
             </div>
           </DetailsPanel>
         </div>
