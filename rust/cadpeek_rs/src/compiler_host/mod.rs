@@ -2623,7 +2623,9 @@ return { code: dec.code, entities: dec.entities, loss: dec.loss_report, texts };
         }
         assert!(wrap_deg(f64::NAN).is_nan() && wrap_deg(f64::INFINITY).is_nan());
         // A -Z text a hair either side of 180° reads at plan-view ~0, never 360.
-        for deg in [180.00000000000003, 180.00000000000006, 179.99999999999997, 540.0000000000001] {
+        // `deg.to_radians()` is the first use of `deg`, so the array is typed
+        // explicitly: an untyped `{float}` literal cannot resolve the method (E0689).
+        for deg in [180.00000000000003_f64, 180.00000000000006, 179.99999999999997, 540.0000000000001] {
             let mut t = acadrust::Text::with_value("A", Vector3::new(5.0, 30.0, 0.0)).with_height(2.0);
             t.rotation = deg.to_radians();
             t.normal = Vector3::new(0.0, 0.0, -1.0);
