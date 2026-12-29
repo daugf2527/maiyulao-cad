@@ -386,7 +386,14 @@ fn inject_iso32000_page_viewports(
             any_injected = true;
         }
         let mut vp_entries: Vec<Object> = Vec::new();
-        if let Some(mm_per_pt) = info.vp_mm_per_pt.filter(|v| v.is_finite() && *v > 0.0) {
+        let whole = info.vp_mm_per_pt.filter(|v| v.is_finite() && *v > 0.0).map(|mm_per_pt| {
+            super::frame_scale::ViewMeasure {
+                bounds: [0., 0., f64::from(info.width_pt), f64::from(info.height_pt)],
+                mm_per_pt,
+            }
+        });
+        for view in whole.iter().chain(&info.detail_measures) {
+            let mm_per_pt = view.mm_per_pt;
             let paper_ratio = mm_per_pt / (25.4 / 72.0);
             let nf_linear = dictionary! {
                 "Type" => "NumberFormat",
@@ -410,12 +417,7 @@ fn inject_iso32000_page_viewports(
             });
             vp_entries.push(Object::Dictionary(dictionary! {
                 "Type" => "Viewport",
-                "BBox" => vec![
-                    Object::from(0.0_f32),
-                    Object::from(0.0_f32),
-                    Object::from(info.width_pt),
-                    Object::from(info.height_pt),
-                ],
+                "BBox" => Object::Array(view.bounds.into_iter().map(Object::from).collect()),
                 "Name" => text_string(&info.layout),
                 "Measure" => Object::Reference(measure_id),
             }));

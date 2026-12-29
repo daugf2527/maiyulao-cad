@@ -8,7 +8,9 @@ use serde_json::{json, Map, Value};
 
 use crate::pdf_curves::PdfCurveMode;
 use crate::pdf_images::PdfImageMode;
-use crate::pdf_ingest::{load_single_pdf_page_for_export_with_mode, PdfMaterialization, PdfScaleMode};
+use crate::pdf_ingest::{
+    load_single_pdf_page_for_export_with_mode, PdfMaterialization, PdfPageContent, PdfScaleMode,
+};
 use crate::writeback::{publish_document_checked, PublishMode};
 
 /// Hybrid scanned-underlay heuristic: refuse silent DXF creation when more than half the sheet
@@ -91,6 +93,12 @@ fn parse_allow_partial_hybrid(opts: Option<&Map<String, Value>>) -> bool {
     .unwrap_or(false)
 }
 
+/// `allowEmptyPage: true` keeps a blank source page as an explicitly reported empty drawing
+/// (`page_content: "blank"`, `empty_output: true`) instead of refusing it (#919).
+fn parse_allow_empty_page(opts: Option<&Map<String, Value>>) -> Result<bool, crate::CadError> {
+    import_flag(opts, "allowEmptyPage")
+}
+
 fn parse_page_1based(opts: Option<&Map<String, Value>>) -> Result<usize, String> {
     let Some(raw) = opts.and_then(|o| o.get("page")) else {
         return Ok(1);
@@ -108,14 +116,18 @@ fn parse_page_1based(opts: Option<&Map<String, Value>>) -> Result<usize, String>
     Ok(page)
 }
 
-fn vlm_handoff_error(code: &str, message: &str, detail: Value) -> String {
-    json!({
-        "code": code,
-        "name": "CoachError",
-        "message": message,
-        "detail": detail,
-    })
-    .to_string()
+/// Structured `CoachError` payload carried verbatim as the error text: JS callers get `e.code`
+/// and `e.detail`, and the CLI bridge [`cad_error_from_host`] keeps a canonical `code` typed.
+fn coach_error(code: &str, message: &str, detail: Value) -> crate::CadError {
+    crate::CadError::runtime(
+        json!({
+            "code": code,
+            "name": "CoachError",
+            "message": message,
+            "detail": detail,
+        })
+        .to_string(),
+    )
 }
 
 fn build_handoff_detail(
@@ -132,7 +144,8 @@ fn build_handoff_detail(
         "raster_images": outcome.raster_images,
         "raster_coverage_ratio": outcome.raster_coverage_ratio,
         "has_raster_underlay": outcome.has_raster_underlay,
-        "is_raster_only": outcome.is_raster_only,
+        "page_content": outcome.page_content.as_str(),
+        "is_raster_only": outcome.is_raster_only(),
         "stroked_text_suspected": outcome.stroked_text_suspected,
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
@@ -143,6 +156,88 @@ fn build_handoff_detail(
         "truncated_entities": outcome.truncated_entities,
         "ai_handoff": raster_ai_handoff,
     })
+}
+
+/// Typed CLI error for a host error string. A `CoachError` payload whose `code` is a canonical
+/// wire code (for example `EMPTY_DRAWING`) keeps that code and exit status instead of
+/// degrading to `RUNTIME_ERROR`; any other string is classified as before.
+pub fn cad_error_from_host(err: &str) -> crate::CadError {
+    let typed = serde_json::from_str::<Value>(err).ok().and_then(|v| {
+        let code = crate::CadErrorCode::from_code_str(v.get("code")?.as_str()?)?;
+        let typed = crate::CadError::from_message(v.get("message")?.as_str()?);
+        (typed.code() == code).then_some(typed)
+    });
+    typed.unwrap_or_else(|| crate::CadError::from_message(err))
+}
+
+/// Refuses to materialize a page with nothing CAD can hold (#919).
+///
+/// A blank page reports the canonical `EMPTY_DRAWING` code, which is what any later
+/// `render` of a zero-entity output would report, now raised before anything is written
+/// and carrying the source page number so batch callers can list it without counting it as
+/// converted. A page whose only paint is unsupported is not blank: it reports
+/// `PDF_CONTENT_UNMATERIALIZED` and has no opt-in, because an empty file would silently drop
+/// that paint. Drawing and raster pages pass through to their own checks.
+fn refuse_contentless_page(
+    outcome: &crate::pdf_ingest::PdfExportOutcome,
+    allow_empty_page: bool,
+    detail: &Value,
+) -> Result<(), crate::CadError> {
+    let (page, pages) = (outcome.page_1based, outcome.page_count);
+    match outcome.page_content {
+        PdfPageContent::Blank if !allow_empty_page => Err(coach_error(
+            "EMPTY_DRAWING",
+            &format!(
+                "EmptyFile: PDF page {page} of {pages} is blank (no vector paths, text, raster images or unsupported paint); nothing was written. Skip the page, or pass {{ allowEmptyPage: true }} to write an explicitly empty drawing."
+            ),
+            detail.clone(),
+        )),
+        PdfPageContent::Unmaterialized => Err(coach_error(
+            "PDF_CONTENT_UNMATERIALIZED",
+            &format!(
+                "PDF page {page} of {pages} paints content but none of it could be materialized (unsupported_shadings={}, unsupported_patterns={}, truncated_entities={}); nothing was written. Inspect the page with a multimodal VLM instead of converting it to CAD.",
+                outcome.unsupported_shadings, outcome.unsupported_patterns, outcome.truncated_entities
+            ),
+            detail.clone(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a decoded page that must not become a CAD file (blank, unmaterialized, scanned, or a
+/// scan under a sparse vector stamp) and reports whether the page is handed to a VLM.
+fn check_page_convertible(
+    outcome: &crate::pdf_ingest::PdfExportOutcome,
+    allow_partial: bool,
+    allow_empty_page: bool,
+) -> Result<bool, crate::CadError> {
+    let is_hybrid_stamp_only =
+        outcome.has_raster_underlay && outcome.vector_entities < HYBRID_STAMP_MAX_VECTORS;
+    let handoff = outcome.is_raster_only() || is_hybrid_stamp_only;
+    let raster_ai_handoff = handoff.then(|| {
+        super::pdf_ai_handoff::build_raster_only_ai_handoff(
+            outcome.is_raster_only(),
+            outcome.raster_images,
+            outcome.raster_coverage_ratio,
+        )
+    });
+    let detail = build_handoff_detail(outcome, handoff, raster_ai_handoff);
+    refuse_contentless_page(outcome, allow_empty_page, &detail)?;
+    if outcome.is_raster_only() && !allow_partial {
+        return Err(coach_error(
+            "RASTER_ONLY_HANDOFF_TO_VLM",
+            "PDF page contains only raster imagery with no vector paths or text; inspect it directly with a multimodal VLM instead of converting to CAD.",
+            detail,
+        ));
+    }
+    if is_hybrid_stamp_only && !allow_partial {
+        return Err(coach_error(
+            "HYBRID_RASTER_HANDOFF_TO_VLM",
+            "PDF page has a high-coverage scanned raster underlay with sparse vector overlays (e.g. stamps/border); hand it to a VLM or pass { allowPartialHybrid: true } to export vectors only.",
+            detail,
+        ));
+    }
+    Ok(handoff)
 }
 
 fn import_flag(opts: Option<&Map<String, Value>>, key: &str) -> Result<bool, crate::error_classify::CadError> {
@@ -192,6 +287,7 @@ pub fn import_pdf_in_process(
     let recover = parse_recover_mode(opts)?;
     let image_mode = parse_image_mode(opts)?;
     let allow_partial = parse_allow_partial_hybrid(opts);
+    let allow_empty_page = parse_allow_empty_page(opts)?;
 
     let materialization = materialization_options(opts, image_mode, recover)?;
     let use_source_identity = materialization.use_source_identity;
@@ -200,31 +296,7 @@ pub fn import_pdf_in_process(
         pdf_path, page, scale_mode, curve_mode, materialization,
     )
     .map_err(|e| e.to_string())?;
-    let is_hybrid_stamp_only =
-        outcome.has_raster_underlay && outcome.vector_entities < HYBRID_STAMP_MAX_VECTORS;
-    let handoff = outcome.is_raster_only || is_hybrid_stamp_only;
-    let raster_ai_handoff = handoff.then(|| {
-        super::pdf_ai_handoff::build_raster_only_ai_handoff(
-            outcome.is_raster_only,
-            outcome.raster_images,
-            outcome.raster_coverage_ratio,
-        )
-    });
-    let detail = build_handoff_detail(&outcome, handoff, raster_ai_handoff);
-    if outcome.is_raster_only && !allow_partial {
-        return Err(vlm_handoff_error(
-            "RASTER_ONLY_HANDOFF_TO_VLM",
-            "PDF page contains only raster imagery with no vector paths or text; inspect it directly with a multimodal VLM instead of converting to CAD.",
-            detail,
-        ));
-    }
-    if is_hybrid_stamp_only && !allow_partial {
-        return Err(vlm_handoff_error(
-            "HYBRID_RASTER_HANDOFF_TO_VLM",
-            "PDF page has a high-coverage scanned raster underlay with sparse vector overlays (e.g. stamps/border); hand it to a VLM or pass { allowPartialHybrid: true } to export vectors only.",
-            detail,
-        ));
-    }
+    let handoff = check_page_convertible(&outcome, allow_partial, allow_empty_page)?;
 
     let decoded_count = outcome.vector_entities + outcome.text_entities;
     let mut recovery = crate::drawing::lineage::pdf::Recovery::default();
@@ -266,6 +338,9 @@ pub fn import_pdf_in_process(
         .saturating_add(image_report.skipped_images);
 
     finalize_pdf_export_doc(&mut outcome.doc, recovery)?;
+    // `doc` is moved out of `outcome` below, after which `&outcome` methods no longer borrow-check
+    // (E0382); every later page-class query reads this `Copy` of the class instead.
+    let page_content = outcome.page_content;
     let doc = outcome.doc;
     publish_document_checked(
         target,
@@ -280,7 +355,7 @@ pub fn import_pdf_in_process(
         &super::pdf_ai_handoff::PdfHandoffCtx {
             out_path: &out_str,
             scale_source: &outcome.scale_source,
-            is_raster_only: outcome.is_raster_only,
+            is_raster_only: page_content.is_raster_only(),
             has_raster_underlay: outcome.has_raster_underlay,
             raster_images: outcome.raster_images,
             raster_coverage_ratio: outcome.raster_coverage_ratio,
@@ -292,6 +367,7 @@ pub fn import_pdf_in_process(
     if use_source_identity && crate::cad_trace::is_enabled() {
         crate::drawing::lineage::trace_import(&doc, page);
     }
+    let empty_output = doc.entities().next().is_none();
     Ok(json!({
         "ok": true,
         "out_path": out_str,
@@ -325,6 +401,8 @@ pub fn import_pdf_in_process(
         "recover_report": recover_report,
         "ai_handoff": ai_handoff,
         "mode": if recover { "recover" } else { "visual" },
+        "page_content": page_content.as_str(),
+        "empty_output": empty_output,
         "handoff_to_vlm": handoff,
         "truncated_entities": outcome.truncated_entities,
     }))
@@ -344,8 +422,9 @@ pub(super) fn save_doc_as_in_process(
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
     let allow_partial = parse_allow_partial_hybrid(opts);
+    let allow_empty_page = parse_allow_empty_page(opts)?;
     if is_pdf && cached.probe.pdf_is_raster_only && !allow_partial {
-        return Err(vlm_handoff_error(
+        return Err(coach_error(
             "RASTER_ONLY_HANDOFF_TO_VLM",
             "Opened PDF is raster-only with no vector paths or text; hand it to a multimodal VLM instead of exporting to CAD.",
             json!({
@@ -354,7 +433,27 @@ pub(super) fn save_doc_as_in_process(
                 "raster_images": cached.probe.pdf_raster_images,
                 "raster_coverage_ratio": cached.probe.pdf_raster_coverage_ratio,
             }),
-        ));
+        )
+        .into());
+    }
+
+    // A PDF that decoded to nothing (blank, or only paint the importer cannot represent) must not
+    // become a zero-entity DWG/DXF reported as saved (#919). Raster-only PDFs are handled above.
+    let decoded_nothing = cached.doc.entities().next().is_none();
+    if is_pdf && !cached.probe.pdf_is_raster_only && !allow_empty_page && decoded_nothing {
+        return Err(coach_error(
+            "EMPTY_DRAWING",
+            &format!(
+                "EmptyFile: opened PDF ({} page(s)) decoded no vector paths, text or raster images; nothing was written. Pass {{ allowEmptyPage: true }} to save an explicitly empty drawing.",
+                cached.probe.pdf_page_count
+            ),
+            json!({
+                "page_count": cached.probe.pdf_page_count,
+                "page_content": "blank_or_unmaterialized",
+                "raster_images": cached.probe.pdf_raster_images,
+            }),
+        )
+        .into());
     }
 
     let doc = &cached.doc;

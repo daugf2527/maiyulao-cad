@@ -89,6 +89,8 @@ pub struct PdfPageInfo {
     pub(crate) vp_mm_per_pt: Option<f64>,
     #[serde(skip)]
     ambiguous_frame_scale: bool,
+    #[serde(skip)]
+    detail_measures: Vec<frame_scale::ViewMeasure>,
     invalid_lineage: bool,
     /// Closed shapes whose area the page coordinates could not keep (#894).
     #[serde(skip)]
@@ -1919,7 +1921,11 @@ fn render_prepared_into_pdf_doc(
         width_pt: vp.width_pt,
         height_pt: vp.height_pt,
         model_mm_per_paper_mm,
-        ambiguous_frame_scale: matches!(frame_scale, frame_scale::FrameScale::Ambiguous),
+        ambiguous_frame_scale: matches!(frame_scale, frame_scale::FrameScale::Ambiguous | frame_scale::FrameScale::Mixed(_)),
+        detail_measures: match frame_scale {
+            frame_scale::FrameScale::Mixed(views) => views,
+            _ => Vec::new(),
+        },
         bbox: crate::round_bbox4_like_inspect([
             target_bbox.0,
             target_bbox.1,

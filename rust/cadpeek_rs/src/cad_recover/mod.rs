@@ -113,7 +113,7 @@ pub(crate) fn run_full_pdf_recovery_for_export(
             && outcome.scale_ratio.is_none()
             && crate::pdf_ingest::allows_dimension_scale(outcome.scale_source)
             && !outcome.is_nts
-            && !outcome.is_raster_only
+            && !outcome.is_raster_only()
         {
             let t_scale = std::time::Instant::now();
             let probe = dimensions::probe_dimension_consensus_scale(&outcome.doc);
@@ -1106,7 +1106,7 @@ mod tests {
             raster_images: 0,
             raster_coverage_ratio: 0.0,
             has_raster_underlay: false,
-            is_raster_only: false,
+            page_content: crate::pdf_ingest::PdfPageContent::Drawing,
             stroked_text_suspected: true,
             unsupported_shadings: 0,
             unsupported_patterns: 0,

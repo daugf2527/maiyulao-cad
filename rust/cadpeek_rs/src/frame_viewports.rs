@@ -49,6 +49,13 @@ impl<'a> FrameView<'a> {
         self.paper.passes_box(frame)
     }
 
+    /// Paper bounds in the same rotated coordinates as the frame. Mere
+    /// contact at an edge has no area to measure.
+    pub fn clipped_bounds(&self, frame: [f64; 4]) -> Option<[f64; 4]> {
+        let (l, b, r, t) = self.paper.clamp_box(frame.into())?;
+        (l < r && b < t).then_some([l, b, r, t])
+    }
+
     pub fn planar(&self) -> bool {
         self.valid_clip
             && self.bounds.iter().all(|x| x.is_finite())

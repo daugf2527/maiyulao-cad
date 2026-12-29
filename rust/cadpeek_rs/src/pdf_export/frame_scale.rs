@@ -4,11 +4,21 @@ use crate::frame_viewports::FrameView;
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleText};
 use acadrust::CadDocument;
 
-#[derive(Clone, Copy, Default)]
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy)]
+pub(super) struct ViewMeasure {
+    pub bounds: [f64; 4],
+    pub mm_per_pt: f64,
+}
+
+#[derive(Default)]
 pub(super) enum FrameScale {
     #[default]
     NoViewport,
     Calibrated(f64),
+    Mixed(Vec<ViewMeasure>),
     Ambiguous,
 }
 
@@ -24,24 +34,26 @@ pub(super) fn resolve(
     } else {
         (1., 0.)
     };
-    let mut scale = None;
+    let mut views = Vec::new();
     for &vp in &layout.ps_viewports {
         let view = FrameView::new(doc, vp, rotation);
-        if !view.intersects(frame) {
+        let Some(bounds) = view.clipped_bounds(frame) else {
             continue;
-        }
+        };
         if !view.planar() {
             return FrameScale::Ambiguous;
         }
-        let ratio = vp.view_height / vp.height;
-        if scale.is_some_and(|s| cad_kernel::round_sig12(s) != cad_kernel::round_sig12(ratio)) {
-            return FrameScale::Ambiguous;
-        }
-        scale = Some(ratio);
+        views.push((bounds, vp.view_height / vp.height));
     }
-    let Some(ratio) = scale else {
+    let Some(&(_, ratio)) = views.first() else {
         return FrameScale::NoViewport;
     };
+    if views
+        .iter()
+        .any(|&(_, r)| cad_kernel::round_sig12(r) != cad_kernel::round_sig12(ratio))
+    {
+        return mixed_measures(doc, page, views);
+    }
     let mm_per_unit = crate::scene_ir::resolve_drawing_units(doc)
         .to_mm
         .or_else(|| unitless_witness(doc, layout, page, ir, ratio));
@@ -54,6 +66,32 @@ pub(super) fn resolve(
     } else {
         FrameScale::Ambiguous
     }
+}
+
+/// Preserve independent ISO /Measure dictionaries without assigning a
+/// page-wide scale. A title-block label cannot supply units for several views.
+fn mixed_measures(doc: &CadDocument, page: PdfViewport, views: Vec<([f64; 4], f64)>) -> FrameScale {
+    let Some(mm) = crate::scene_ir::resolve_drawing_units(doc).to_mm else {
+        return FrameScale::Ambiguous;
+    };
+    // PDF /BBox is expressed in default user space, origin at the lower left.
+    // FrameView already rotated the paper polygon before intersecting it.
+    let x = |v: f64| (page.pad + (v - page.xmin) * page.scale).clamp(0., f64::from(page.width_pt));
+    let y = |v: f64| (page.pad + (v - page.ymin) * page.scale).clamp(0., f64::from(page.height_pt));
+    let mut details = Vec::with_capacity(views.len());
+    for ([l, b, r, t], ratio) in views {
+        let mm_per_pt = mm * ratio / page.scale;
+        let bounds = [x(l), y(b), x(r), y(t)];
+        if !crate::pdf_ingest::valid_import_scale(mm_per_pt / crate::pdf_ingest::PT_TO_MM)
+            || !bounds.iter().all(|n| n.is_finite())
+            || bounds[0] >= bounds[2]
+            || bounds[1] >= bounds[3]
+        {
+            return FrameScale::Ambiguous;
+        }
+        details.push(ViewMeasure { bounds, mm_per_pt });
+    }
+    FrameScale::Mixed(details)
 }
 
 /// For unitless files require independent, agreeing paper text and viewport scale.
