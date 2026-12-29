@@ -22,7 +22,11 @@ _ASSET_URL_RE = re.compile(
     r"(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
 )
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+# Opening of an inline link or image: optional ``!``, then link text with backslash escapes and
+# at most one level of nested brackets. The ``(...)`` tail is parsed by ``_parse_link_tail``.
+_LINK_OPEN_RE = re.compile(r"(?<!\\)(?P<bang>!?)\[(?P<label>(?:[^\[\]\\]|\\.|\[(?:[^\[\]\\]|\\.)*\])*)\]\(")
+_ASCII_PUNCT = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+_TITLE_CLOSE = {'"': '"', "'": "'", "(": ")"}
 _HTML_IMG_RE = re.compile(r"<(?:img|source)\b[^>]*?\b(?:src|srcset)=\"([^\"]+)\"", re.IGNORECASE)
 
 
@@ -75,19 +79,108 @@ def caption_after(text: str, line_index: int) -> str:
     return " ".join(para)
 
 
+def _skip_ws(s: str, i: int) -> int:
+    """Skip spaces, tabs and at most one line ending (CommonMark "optional whitespace" in a link tail)."""
+    seen_newline = False
+    while i < len(s) and s[i] in " \t\n":
+        if s[i] == "\n":
+            if seen_newline:
+                break
+            seen_newline = True
+        i += 1
+    return i
+
+
+def _unescape(raw: str) -> str:
+    """Resolve CommonMark backslash escapes (only ASCII punctuation is escapable)."""
+    return re.sub(r"\\(.)", lambda m: m.group(1) if m.group(1) in _ASCII_PUNCT else m.group(0), raw)
+
+
+def _parse_link_tail(s: str, i: int) -> tuple[str, int] | None:
+    """Parse an inline link tail ``(destination "title")`` starting at ``s[i] == "("``.
+
+    Follows CommonMark 0.31.2 section 6.3: the destination is ``<...>`` (no line ending, no
+    unescaped ``<``/``>``) or a run of non-space, non-control characters with balanced
+    parentheses; the optional title is ``"..."``, ``'...'`` or ``(...)``, must be separated from
+    the destination by whitespace, and may contain backslash escapes. Returns the unescaped
+    destination and the index just past ``)``, or ``None`` when the text is not a link tail.
+    """
+    assert s[i] == "("
+    i = _skip_ws(s, i + 1)
+    if i < len(s) and s[i] == "<":
+        j = i + 1
+        while j < len(s) and s[j] not in "<>\n":
+            j += 2 if s[j] == "\\" and j + 1 < len(s) else 1
+        if j >= len(s) or s[j] != ">":
+            return None
+        dest, i = s[i + 1 : j], j + 1
+    else:
+        j, depth = i, 0
+        while j < len(s):
+            c = s[j]
+            if c == "\\" and j + 1 < len(s) and s[j + 1] in _ASCII_PUNCT:
+                j += 2
+                continue
+            if c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F:
+                break
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            j += 1
+        if depth:
+            return None
+        dest, i = s[i:j], j
+    k = _skip_ws(s, i)
+    if k < len(s) and s[k] in _TITLE_CLOSE and k > i:
+        close, j = _TITLE_CLOSE[s[k]], k + 1
+        while j < len(s) and s[j] != close:
+            if s[k] == "(" and s[j] == "(":
+                return None  # an unescaped "(" is not allowed inside a (...) title
+            j += 2 if s[j] == "\\" and j + 1 < len(s) else 1
+        if j >= len(s):
+            return None
+        k = _skip_ws(s, j + 1)
+    if k >= len(s) or s[k] != ")":
+        return None
+    return _unescape(dest), k + 1
+
+
+def inline_links(text: str) -> list[tuple[bool, str, str]]:
+    """(is_image, link text, destination) of every CommonMark inline link or image in ``text``."""
+    out: list[tuple[bool, str, str]] = []
+    pos = 0
+    while (m := _LINK_OPEN_RE.search(text, pos)) is not None:
+        tail = _parse_link_tail(text, m.end() - 1)
+        if tail is None:
+            pos = m.start() + 1
+            continue
+        out.append((m.group("bang") == "!", m.group("label"), tail[0]))
+        # Resume just past "[" so an image nested in link text (a linked badge) is found too.
+        pos = m.start() + len(m.group("bang")) + 1
+    return out
+
+
 def has_fallback_link(caption: str, asset_id: str) -> bool:
-    """A markdown link whose target is the same asset URL, so non-GitHub renderers can still reach it."""
+    """A markdown link (not an image) whose target is the same asset URL, so non-GitHub renderers can still reach it."""
     url = f"https://github.com/user-attachments/assets/{asset_id}"
-    return re.search(r"\[[^\]]+\]\(" + re.escape(url) + r"\)", caption) is not None and not caption.startswith(url)
+    if caption.startswith(url):
+        return False
+    return any(not is_image and label.strip() and dest == url for is_image, label, dest in inline_links(caption))
 
 
 def local_media_refs(text: str) -> list[str]:
     """Relative paths of images referenced by markdown or HTML, outside fenced code."""
     body = "\n".join(_strip_fenced_code(text))
     refs: list[str] = []
-    for raw in _MD_IMAGE_RE.findall(body) + _HTML_IMG_RE.findall(body):
-        for candidate in raw.split(","):
-            path = candidate.strip().split(" ")[0]
+    md = [(dest, False) for is_image, _, dest in inline_links(body) if is_image]
+    html = [(raw, True) for raw in _HTML_IMG_RE.findall(body)]
+    for raw, is_srcset in md + html:
+        # Only HTML ``srcset`` is a comma list of "url descriptor"; a markdown destination is one path.
+        for candidate in raw.split(",") if is_srcset else [raw]:
+            path = candidate.strip().split(" ")[0] if is_srcset else candidate.strip()
             if not path or re.match(r"^[a-z][a-z0-9+.-]*:", path, re.IGNORECASE) or path.startswith("#"):
                 continue
             refs.append(path.split("#")[0].split("?")[0])
@@ -130,6 +223,29 @@ def test_github_video_embed_detection(doc: str, expected: list[tuple[int, str]])
         (f"{URL}", False),  # a second bare URL is not a caption
         (f"[Watch](https://github.com/user-attachments/assets/{'0' * 8}-0000-0000-0000-{'0' * 12})", False),
         (f"[Watch]({URL}/x)", False),
+        # CommonMark link titles and angle-bracket destinations are still the same link.
+        (f'[看]({URL} "t")', True),
+        (f"[看]({URL} 't')", True),
+        (f"[看]({URL} (t))", True),
+        (f'[看]({URL}\t"含 \\"引号\\" 的标题")', True),
+        (f"[看](<{URL}>)", True),
+        (f'[看](<{URL}> "t")', True),
+        (f'[看]( {URL}  "t"  )', True),
+        (f"[看 [视频]]({URL})", True),  # nested brackets in the link text
+        (f"开头 [demo]({URL}) 结尾", True),
+        # Not links to the asset, or not links at all.
+        (f"![看]({URL})", False),  # an image is not a fallback link (broken image off GitHub)
+        (f'![看]({URL} "t")', False),
+        (f"[]({URL})", False),  # empty link text: nothing to click
+        (f"\\[看]({URL})", False),  # escaped bracket: literal text
+        (f'[看]({URL}"t")', False),  # title must be separated by whitespace
+        (f'[看]({URL} "t)', False),  # unterminated title
+        (f"[看]({URL} 't\")", False),  # mismatched title quotes
+        (f"[看]({URL} (t(x)))", False),  # unescaped "(" inside a (...) title
+        (f"[看](<{URL}> x)", False),  # trailing garbage after the destination
+        (f"[看](<{URL})", False),  # unclosed angle bracket
+        (f'[看]({URL} "t" "u")', False),  # two titles
+        (f'[看](https://example.com "{URL}")', False),  # URL only in the title
     ],
 )
 def test_fallback_link_detection(caption: str, ok: bool) -> None:
@@ -140,12 +256,27 @@ def test_local_media_ref_extraction() -> None:
     doc = (
         "![a](./docs/a.gif)\n"
         '![b](docs/b.png "title")\n'
+        "![b2](docs/b2.png 'title')\n"
+        "![b3](docs/b3.png (title))\n"
+        "![b4](<docs/with space.png>)\n"
+        "![b5](docs/e(1).png)\n"
+        "[![b6](docs/badge.svg)](https://example.com)\n"
+        "\\![not](docs/escaped.png)\n"
         "![c](https://example.com/c.png)\n"
         '<img src="./web/logo.svg" width="1">\n'
         '<source srcset="https://x/y.png">\n'
         "```\n![d](./docs/in_code.gif)\n```\n"
     )
-    assert local_media_refs(doc) == ["./docs/a.gif", "docs/b.png", "./web/logo.svg"]
+    assert local_media_refs(doc) == [
+        "./docs/a.gif",
+        "docs/b.png",
+        "docs/b2.png",
+        "docs/b3.png",
+        "docs/with space.png",
+        "docs/e(1).png",
+        "docs/badge.svg",
+        "./web/logo.svg",
+    ]
 
 
 # --------------------------------------------------------------------------- repository gates
