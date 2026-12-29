@@ -158,6 +158,9 @@ declare namespace cad {
     /** The loops of the fill the row shows, the input of booleanPolygons(). In a HATCH cut by a viewport they are
      * the cut rings: `index` is the position in this list and `edge_types` is ["line"]. */
     boundary_loops?: HatchLoopInfo[];
+    /** The style that fills `boundary_loops` when it is not `pattern.style`: "Normal" for the cut rings of a viewport
+     * clip, which already are the visible fill. `pattern.style` keeps the authored style. booleanPolygons() reads it first. */
+    boundary_style?: "Normal" | "Outer" | "Ignore";
     boundary_loops_omitted?: boolean;
     loop_count?: number;
   }
