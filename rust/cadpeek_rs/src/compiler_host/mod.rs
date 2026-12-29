@@ -2610,6 +2610,130 @@ return { code: dec.code, entities: dec.entities, loss: dec.loss_report, texts };
     }
 
     #[test]
+    fn wrap_deg_keeps_mirrored_angles_within_one_turn() {
+        use super::decompiler::{text_plan_pose, wrap_deg};
+        use acadrust::types::Vector3;
+        // `rem_euclid` rounds these up to exactly 360 or hands back -0.0; both are plan-view 0.
+        for v in [180.0 - 180.00000000000003, -1e-300, -0.0, 0.0, 360.0, -360.0, -1e300] {
+            let w = wrap_deg(v);
+            assert_eq!(w.to_bits(), 0f64.to_bits(), "{v} -> {w}");
+        }
+        for (v, want) in [(725.0, 5.0), (-90.0, 270.0), (359.5, 359.5), (180.5, 180.5), (-5.684341886080802e-14, 359.99999999999994)] {
+            assert_eq!(wrap_deg(v), want, "{v}");
+        }
+        assert!(wrap_deg(f64::NAN).is_nan() && wrap_deg(f64::INFINITY).is_nan());
+        // A -Z text a hair either side of 180° reads at plan-view ~0, never 360.
+        for deg in [180.00000000000003, 180.00000000000006, 179.99999999999997, 540.0000000000001] {
+            let mut t = acadrust::Text::with_value("A", Vector3::new(5.0, 30.0, 0.0)).with_height(2.0);
+            t.rotation = deg.to_radians();
+            t.normal = Vector3::new(0.0, 0.0, -1.0);
+            let p = text_plan_pose(&t).expect("-Z text");
+            assert!((0.0..360.0).contains(&p.rotation_deg), "{deg}: {p:?}");
+            assert!(p.rotation_deg.min(360.0 - p.rotation_deg) < 1e-9, "{deg}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn tilted_text_and_mtext_are_refused_once_and_mirrored_angles_stay_below_360() {
+        fn g(code: u16, value: impl std::fmt::Display) -> String {
+            format!("{code}\n{value}\n")
+        }
+        fn text(value: &str, x: f64, y: f64, rot: &str, n: [f64; 3], extra: &str) -> String {
+            [g(0, "TEXT"), g(8, "T"), g(10, x), g(20, y), g(30, 0), g(40, 2), g(1, value), g(50, rot), extra.to_owned(), g(210, n[0]), g(220, n[1]), g(230, n[2])].concat()
+        }
+        fn mtext(value: &str, x: f64, y: f64, n: [f64; 3], extra: &str) -> String {
+            [g(0, "MTEXT"), g(8, "T"), g(10, x), g(20, y), g(30, 0), g(40, 2), g(41, 20), g(1, value), extra.to_owned(), g(210, n[0]), g(220, n[1]), g(230, n[2])].concat()
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_text_tilted_once_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (tilt, neg, up) = ([0.6, 0.0, 0.8], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+        // Written by hand so the tilted MTEXT normals and the angle one ulp past
+        // 180° reach the reader exactly as an AutoCAD DXF would carry them.
+        // TILTWF / MTILT / BMTILT also carry a width factor / line spacing that
+        // `d.text` / `d.mtext` would refuse: with the entity refused, those must
+        // not be counted a second time as TEXT_FORMAT / MTEXT_LAYOUT.
+        let blocks = [
+            g(0, "SECTION"), g(2, "BLOCKS"),
+            g(0, "BLOCK"), g(8, "0"), g(2, "TBLK"), g(70, 0), g(10, 0), g(20, 0), g(30, 0), g(3, "TBLK"),
+            text("BKEEP", 1.0, 2.0, "0", up, ""),
+            mtext("BMTILT", 1.0, 5.0, tilt, &g(44, 9)),
+            g(0, "ENDBLK"), g(8, "0"), g(0, "ENDSEC"),
+        ]
+        .concat();
+        let entities = [
+            g(0, "SECTION"), g(2, "ENTITIES"),
+            text("EDGE", 5.0, 40.0, "180.00000000000003", neg, ""),
+            text("TILTWF", 5.0, 50.0, "10", tilt, &g(41, 250)),
+            mtext("MTILT", 5.0, 60.0, tilt, &g(44, 9)),
+            mtext("MNEG", 5.0, 70.0, neg, ""),
+            mtext("MUP", 5.0, 80.0, up, ""),
+            g(0, "INSERT"), g(8, "0"), g(2, "TBLK"), g(10, 100), g(20, 0), g(30, 0),
+            g(0, "ENDSEC"), g(0, "EOF"),
+        ]
+        .concat();
+        std::fs::write(dir.join("tilted.dxf"), blocks + &entities).expect("write tilted.dxf");
+
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const doc = cad.open("tilted.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+const texts = doc.texts();
+doc.close();
+return { code: dec.code, entities: dec.entities, loss: dec.loss_report, texts };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let res = &out["result"];
+        let code = res["code"].as_str().expect("decompiled code").to_owned();
+        let loss = &res["loss"];
+        assert_eq!(loss["skipped_by_type"], json!({ "Text(tilted_ocs)": 1, "MText(tilted_ocs)": 2 }), "{loss}");
+        assert_eq!(loss["skipped_count"], json!(3), "each tilted entity is counted once: {loss}");
+        assert_eq!(loss["lossy"], json!(true), "{loss}");
+        assert_eq!(loss["emitted_entity_count"], json!(4), "EDGE, MNEG, MUP and the insert: {loss}");
+        assert_eq!(loss["emitted_block_count"], json!(1), "{loss}");
+        for gone in ["\"TILTWF\"", "\"MTILT\"", "\"BMTILT\"", "width_factor", "line_spacing"] {
+            assert!(!code.contains(gone), "{gone} must not be written: {code}");
+        }
+        for kept in ["b.text(1, 2, \"BKEEP\"", "d.mtext(5, 70, \"MNEG\"", "d.mtext(5, 80, \"MUP\""] {
+            assert!(code.contains(kept), "{kept} missing: {code}");
+        }
+        let edge = code.lines().find(|l| l.contains("\"EDGE\"")).unwrap_or_else(|| panic!("no EDGE: {code}"));
+        assert!(edge.starts_with("d.text(-5, 40,") && edge.contains("rotation: 0,") && edge.contains("upside_down: true"), "{edge}");
+
+        let ents = res["entities"].as_array().expect("entities");
+        let ent = |v: &str| ents.iter().find(|e| e["value"] == json!(v)).unwrap_or_else(|| panic!("no {v} in {ents:?}"));
+        let nums = |v: &Value| -> Vec<f64> {
+            v.as_array()
+                .unwrap_or_else(|| panic!("number array expected: {v}"))
+                .iter()
+                .map(|n| n.as_f64().unwrap_or_else(|| panic!("number expected: {n}")))
+                .collect()
+        };
+        assert_eq!(ent("EDGE")["rotation_deg"].as_f64(), Some(0.0), "{}", ent("EDGE"));
+        assert_eq!(nums(&ent("TILTWF")["normal"]), [0.6, 0.0, 0.8]);
+        assert_eq!(nums(&ent("MTILT")["normal"]), [0.6, 0.0, 0.8]);
+        for v in ["EDGE", "MNEG", "MUP"] {
+            assert!(ent(v).get("normal").is_none(), "{v} is in plan view: {}", ent(v));
+        }
+
+        // Replay: EDGE keeps the plan-view angle the scene reported for the source.
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst texts = doc.texts();\ndoc.close();\nreturn {{ texts }};\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        let scene_rot = |texts: &Value, v: &str| -> Option<f64> {
+            texts.as_array()?.iter().find(|t| t["text"] == json!(v))?["rotation"].as_f64()
+        };
+        let (a, b) = (scene_rot(&res["texts"], "EDGE").expect("source EDGE"), scene_rot(&again["result"]["texts"], "EDGE").expect("replay EDGE"));
+        let d = (a - b).rem_euclid(360.0);
+        assert!(d.min(360.0 - d) < 1e-9, "EDGE: source {a} vs replay {b}");
+        for v in ["TILTWF", "MTILT", "BMTILT"] {
+            assert!(scene_rot(&again["result"]["texts"], v).is_none(), "{v} must not be replayed flattened");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mtext_attachment_and_line_spacing_are_written_and_round_trip() {
         let dir = std::env::temp_dir().join(format!("cadpeek_mtext_layout_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

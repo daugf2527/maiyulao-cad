@@ -287,8 +287,9 @@ impl EmitCtx {
             return String::new();
         };
         // The flags as the plan view reads them: a -Z extrusion toggles
-        // `upside_down` (see `text_plan_pose`). A tilted text is refused by
-        // `emit_text_js`, so its own flags are as good as any here.
+        // `upside_down` (see `text_plan_pose`). `emit_text_js` only asks for
+        // these options once the text has a plan-view pose, so a tilted text
+        // never gets here and is counted once, as `Text(tilted_ocs)`.
         let flags = text_plan_pose(t).map_or(t.generation_flags, |p| p.generation_flags);
         let mut opt = String::new();
         let mut lost = false;
@@ -508,6 +509,29 @@ pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
     }
 }
 
+/// `deg` wrapped into [0, 360) for an angle the -Z mirror (`180 - a`, `-a`)
+/// produced. `f64::rem_euclid` can round a tiny negative input up to exactly
+/// `360.0` (`(180.0 - 180.00000000000003).rem_euclid(360.0) == 360.0`), and a
+/// zero may come back as `-0.0`; both are the plan-view angle 0. Any other
+/// value, NaN included, is left as `rem_euclid` gives it.
+pub(super) fn wrap_deg(deg: f64) -> f64 {
+    let m = deg.rem_euclid(360.0);
+    if m == 360.0 || m == 0.0 {
+        0.0
+    } else {
+        m
+    }
+}
+
+/// OCS baseline angle of a TEXT in degrees; a non-finite angle reads as 0.
+fn text_ocs_deg(t: &acadrust::entities::Text) -> f64 {
+    if t.rotation.is_finite() {
+        t.rotation.to_degrees()
+    } else {
+        0.0
+    }
+}
+
 /// A TEXT as it reads in plan view, the frame `d.text` writes in.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct TextPlanPose {
@@ -531,9 +555,9 @@ pub(super) struct TextPlanPose {
 pub(super) fn text_plan_pose(t: &acadrust::entities::Text) -> Result<TextPlanPose, &'static str> {
     let mirrored = ocs_mirrored(t.normal).ok_or("Text(tilted_ocs)")?;
     let (x, y) = crate::text_anchor_ocs(t);
-    let ocs_deg = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
+    let ocs_deg = text_ocs_deg(t);
     let (rotation_deg, generation_flags) = if mirrored {
-        ((180.0 - ocs_deg).rem_euclid(360.0), t.generation_flags ^ 4)
+        (wrap_deg(180.0 - ocs_deg), t.generation_flags ^ 4)
     } else {
         (ocs_deg, t.generation_flags)
     };
@@ -548,8 +572,7 @@ pub(super) fn text_to_json(t: &acadrust::entities::Text, handle: &str, layer: &s
         Ok(pose) => (pose, None),
         Err(_) => {
             let (x, y) = crate::text_anchor_ocs(t);
-            let ocs_deg = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
-            let pose = TextPlanPose { x, y, rotation_deg: ocs_deg, generation_flags: t.generation_flags };
+            let pose = TextPlanPose { x, y, rotation_deg: text_ocs_deg(t), generation_flags: t.generation_flags };
             (pose, Some([t.normal.x, t.normal.y, t.normal.z]))
         }
     };
@@ -676,7 +699,7 @@ pub(super) fn emit_curve_js(
             }
             // Mirroring x maps an OCS angle a to 180 - a and reverses the sweep.
             let (start, end) = if mirrored {
-                ((180.0 - ar.end_angle.to_degrees()).rem_euclid(360.0), (180.0 - ar.start_angle.to_degrees()).rem_euclid(360.0))
+                (wrap_deg(180.0 - ar.end_angle.to_degrees()), wrap_deg(180.0 - ar.start_angle.to_degrees()))
             } else {
                 (ar.start_angle.to_degrees(), ar.end_angle.to_degrees())
             };
@@ -807,7 +830,7 @@ pub(super) fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option
             let (sx, normal) = plane(ar.normal);
             let (start, end) = (ar.start_angle.to_degrees(), ar.end_angle.to_degrees());
             // Mirroring x maps an angle a to 180 - a and reverses the sweep.
-            let (start, end) = if sx < 0.0 { ((180.0 - end).rem_euclid(360.0), (180.0 - start).rem_euclid(360.0)) } else { (start, end) };
+            let (start, end) = if sx < 0.0 { (wrap_deg(180.0 - end), wrap_deg(180.0 - start)) } else { (start, end) };
             (
                 json!({
                     "handle": handle,
@@ -862,8 +885,20 @@ pub(super) fn text_justify_opt(t: &acadrust::entities::Text) -> &'static str {
     }
 }
 
-fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = Appearance::new(e.common(), None).js() + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt;
+/// Write a TEXT or MTEXT as `{target}.text(...)` / `{target}.mtext(...)`.
+/// `extra_opt` builds the style, linetype and format options, and counts in
+/// `loss_report` what of those it cannot write; it is only called once the
+/// entity itself is going to be written, so a refused entity is counted once,
+/// under its refusal reason, and never also as `TEXT_FORMAT` / `TEXT_STYLE` /
+/// `MTEXT_LAYOUT` / `LINETYPE_SCALE` for options nobody will replay.
+fn emit_text_js(
+    e: &EntityType,
+    target: &str,
+    layer: &str,
+    extra_opt: impl FnOnce() -> String,
+    code: &mut String,
+) -> Result<bool, &'static str> {
+    let options = move || Appearance::new(e.common(), None).js() + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt().as_str();
     match e {
         EntityType::Text(t) => {
             let TextPlanPose { x, y, rotation_deg: rot, .. } = text_plan_pose(t)?;
@@ -874,6 +909,7 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
                 return Err("Text(invalid_value)");
             };
             let justify = text_justify_opt(t);
+            let color_opt = options();
             let _ = writeln!(
                 code,
                 "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {}{justify}{color_opt} }});",
@@ -887,6 +923,12 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
             Ok(true)
         }
         EntityType::MText(m) => {
+            // MTEXT keeps its insertion point and direction in WCS, so a +Z or
+            // -Z plane is written as stored. A tilted plane has no plan-view
+            // MTEXT: refused like TEXT and the curves instead of flattened.
+            if ocs_mirrored(m.normal).is_none() {
+                return Err("MText(tilted_ocs)");
+            }
             let (x, y) = (m.insertion_point.x, m.insertion_point.y);
             if !x.is_finite() || !y.is_finite() || !m.height.is_finite() || m.height <= 0.0 {
                 return Err("MText(invalid)");
@@ -903,6 +945,7 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
                 Some(deg) if deg != 0.0 && deg < 360.0 => format!(", rotation: {}", fmt_num(deg)),
                 _ => String::new(),
             };
+            let color_opt = options();
             let _ = writeln!(
                 code,
                 "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {}{rot_opt}{color_opt} }});",
@@ -1573,8 +1616,8 @@ fn emit_block_member(
             false
         }
     } || {
-        let extra = format!("{}{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent), ctx.mtext_layout_opt(ent));
-        match emit_text_js(ent, "b", &layer, &extra, body) {
+        let extra = || format!("{}{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent), ctx.mtext_layout_opt(ent));
+        match emit_text_js(ent, "b", &layer, extra, body) {
             Ok(done) => done,
             Err(reason) => {
                 refused = Some(reason);
@@ -1749,8 +1792,8 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.text_format_opt(e));
-            match emit_text_js(e, "d", &safe_layer, &extra, code) {
+            let extra = || format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.text_format_opt(e));
+            match emit_text_js(e, "d", &safe_layer, extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 Err(reason @ "Text(tilted_ocs)") => ctx.skip(reason),
                 _ => ctx.skip("Text(invalid)"),
@@ -1764,6 +1807,11 @@ fn emit_single_entity(
                     "value": m.value, "height": m.height, "width": m.rectangle_width,
                     "rotation_deg": m.rotation.to_degrees(),
                 });
+                // A tilted MTEXT is refused by `emit_text_js`; its record keeps
+                // the stored values and carries its `normal`, like `curve_to_json`.
+                if ocs_mirrored(m.normal).is_none() {
+                    rec["normal"] = json!([m.normal.x, m.normal.y, m.normal.z]);
+                }
                 let st = m.style.trim();
                 if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
                     rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
@@ -1771,9 +1819,10 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.mtext_layout_opt(e));
-            match emit_text_js(e, "d", &safe_layer, &extra, code) {
+            let extra = || format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.mtext_layout_opt(e));
+            match emit_text_js(e, "d", &safe_layer, extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
+                Err(reason @ "MText(tilted_ocs)") => ctx.skip(reason),
                 _ => ctx.skip("MText(invalid)"),
             }
         }
@@ -1849,7 +1898,7 @@ fn emit_insert_or_skip(
     let x = sign * ins.insert_point.x;
     let y = ins.insert_point.y;
     let angle = ins.rotation.to_degrees();
-    let rot_deg = if sign < 0.0 { (-angle).rem_euclid(360.0) } else { angle };
+    let rot_deg = if sign < 0.0 { wrap_deg(-angle) } else { angle };
     let (sx, sy) = (sign * ins.x_scale(), ins.y_scale());
     let mut attrs: BTreeMap<String, String> = BTreeMap::new();
     let mut attr_upper: HashSet<String> = HashSet::new();
