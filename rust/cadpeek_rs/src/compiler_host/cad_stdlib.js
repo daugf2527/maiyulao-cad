@@ -2418,14 +2418,17 @@ class EditTransaction {
   }
 }
 
-// Check before the host JSON bridge can turn a non-finite number into null.
+// Counts and page bounds are checked here so a bad one is a CoachError naming the key.
+// Past Number.MAX_SAFE_INTEGER a number no longer names one integer, and the JSON host
+// bridge would hand the native side a float it rejects with a bare InvalidArgs.
 function __countOptions(opts, keys) {
   if (!opts) return {};
   for (const key of keys) {
     const value = opts[key];
-    if (value !== undefined && value !== null && (!Number.isInteger(value) || value < 0)) {
+    if (value !== undefined && value !== null && (!Number.isSafeInteger(value) || value < 0)) {
       throw new CoachError("COACH_INVALID_OPTIONS", "InvalidArgs: " + key + " must be a nonnegative integer", {
-        option: key, how_to_fix: "Pass a nonnegative integer for " + key + " or omit the option."
+        option: key, actual: typeof value === "number" ? String(value) : typeof value,
+        how_to_fix: "Pass an integer from 0 to Number.MAX_SAFE_INTEGER for " + key + ", or null or nothing for the default."
       });
     }
   }

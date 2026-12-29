@@ -68,7 +68,8 @@ pub(super) fn parse_bbox_opt(v: Option<&Value>) -> Result<Option<[f64; 4]>, Stri
     }
 }
 
-const DEFAULT_DOC_LIMIT: usize = 100_000;
+/// Page size of `doc.entities()`, `doc.rawEntities()` and `doc.texts()` when no limit is given.
+pub(super) const DEFAULT_DOC_LIMIT: usize = 100_000;
 
 fn include_occluded(opts: Option<&serde_json::Map<String, Value>>) -> bool {
     opts.and_then(|o| o.get("include_occluded"))

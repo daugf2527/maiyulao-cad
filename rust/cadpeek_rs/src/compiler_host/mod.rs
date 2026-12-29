@@ -1138,20 +1138,29 @@ fn commit_edit_in_process(
     })
 }
 
+/// Largest integer every JSON implementation reads exactly (RFC 7493 §2.2, `Number.MAX_SAFE_INTEGER`).
+const MAX_EXACT_JSON_INTEGER: f64 = ((1u64 << f64::MANTISSA_DIGITS) - 1) as f64;
+
+/// A count or page bound: absent or `null` means the default; otherwise a JSON integer
+/// that is not negative. JSON does not tell `2` from `2.0` (RFC 8259 §6), so an integral
+/// float is taken when it is exact. A count past `usize::MAX` saturates: no window or
+/// file list can be that long.
 fn parse_usize_opt(
     opts: Option<&Map<String, Value>>,
     key: &str,
 ) -> Result<Option<usize>, crate::CadError> {
-    match opts.and_then(|o| o.get(key)) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .map(Some)
-            .ok_or_else(|| {
-                crate::CadError::invalid_args(format!("{key} must be a nonnegative integer"))
-            }),
-    }
+    let Some(value) = opts.and_then(|o| o.get(key)).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let count = value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && (0.0..=MAX_EXACT_JSON_INTEGER).contains(n))
+            .map(|n| n as u64)
+    });
+    count
+        .map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX)))
+        .ok_or_else(|| crate::CadError::invalid_args(format!("{key} must be a nonnegative integer")))
 }
 
 fn page_cursor(
@@ -1168,6 +1177,9 @@ pub(super) fn call_inspect_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    // Checked before the path picks a branch, as the JS wrapper does: a bad count is
+    // an error even where this kind of path does not use it.
+    let max_files = parse_usize_opt(opts, "max_files")?;
     let p = Path::new(path);
     if crate::project_audit::is_dst_path(p) {
         return crate::project_audit::inspect_dst_path(p).map_err(|e| e.message().to_owned());
@@ -1177,7 +1189,6 @@ pub(super) fn call_inspect_in_process(
             .and_then(|o| o.get("recursive"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let max_files = parse_usize_opt(opts, "max_files")?;
         let found = crate::batch_frames::discover_project_files(
             path,
             recursive,
@@ -1591,6 +1602,7 @@ pub(super) fn call_audit_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    let max_files = parse_usize_opt(opts, "max_files")?;
     let p = Path::new(path);
     if p.is_dir() || crate::project_audit::is_dst_path(p) {
         let has_bbox = opts.and_then(|o| o.get("bbox")).is_some_and(|v| !v.is_null());
@@ -1602,7 +1614,7 @@ pub(super) fn call_audit_in_process(
                 .and_then(|o| o.get("recursive"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-            max_files: parse_usize_opt(opts, "max_files")?,
+            max_files,
         };
         return crate::project_audit::audit_project_graph_path(p, &audit_opts)
             .map_err(|e| e.message().to_owned());
@@ -1714,20 +1726,118 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    /// The five kinds of invalid count the review names: negative, fractional, numeric
+    /// string, boolean, array.
+    fn invalid_counts() -> [Value; 5] {
+        [json!(-1), json!(1.5), json!("2"), json!(false), json!([])]
+    }
+
+    fn assert_rejects_count(got: Result<Value, String>, call: &str, key: &str, bad: &Value) {
+        let err = got.expect_err(&format!("{call} accepted {key}={bad}"));
+        assert_eq!(
+            err,
+            format!("InvalidArgs: {key} must be a nonnegative integer"),
+            "{call} with {key}={bad}"
+        );
+    }
+
     #[test]
     fn numeric_options_validate_native_calls_without_the_js_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.dxf"), "").unwrap();
+        std::fs::write(dir.path().join("b.dxf"), "").unwrap();
+        let root = dir.path().to_str().unwrap();
+        // Never opened: the count must be refused before any file is read.
+        let drawing = dir.path().join("absent.dxf");
+        let drawing = drawing.to_str().unwrap();
         for key in ["offset", "limit", "max_files"] {
-            for bad in [json!(-1), json!(1.5), json!("2"), json!(false), json!([])] {
-                let opts = json!({ (key): bad });
-                let err = parse_usize_opt(opts.as_object(), key).unwrap_err();
-                assert!(matches!(err, crate::CadError::InvalidArgs(_)));
-                assert!(err.to_string().contains(key));
+            for bad in invalid_counts() {
+                let opts = json!({ (key): bad.clone() });
+                let opts = opts.as_object();
+                let err = parse_usize_opt(opts, key).unwrap_err();
+                assert_eq!(err, crate::CadError::invalid_args(format!("{key} must be a nonnegative integer")));
+                if key == "max_files" {
+                    // A drawing path does not use max_files, and a bad one is still refused.
+                    for path in [root, drawing] {
+                        assert_rejects_count(call_inspect_in_process(path, opts), "inspect", key, &bad);
+                        assert_rejects_count(call_audit_in_process(path, opts), "audit", key, &bad);
+                    }
+                } else {
+                    assert_rejects_count(call_query_in_process(drawing, opts), "query", key, &bad);
+                    assert_rejects_count(call_measure_in_process(drawing, opts), "measure", key, &bad);
+                    let mut rooms = opts.unwrap().clone();
+                    rooms.insert("rooms".into(), json!(true));
+                    assert_rejects_count(call_measure_in_process(drawing, Some(&rooms)), "rooms", key, &bad);
+                    assert!(matches!(page_cursor(opts, doc_handle::DEFAULT_DOC_LIMIT), Err(crate::CadError::InvalidArgs(_))));
+                }
             }
         }
-        assert_eq!(page_cursor(None, DEFAULT_QUERY_LIMIT).unwrap().limit, 200);
-        let nulls = json!({"offset": null, "limit": null});
-        let page = page_cursor(nulls.as_object(), 100_000).unwrap();
-        assert_eq!((page.offset, page.limit), (0, 100_000));
+    }
+
+    #[test]
+    fn null_numeric_options_fall_back_to_their_defaults() {
+        let nulls = json!({"offset": null, "limit": null, "max_files": null});
+        for key in ["offset", "limit", "max_files"] {
+            assert_eq!(parse_usize_opt(nulls.as_object(), key).unwrap(), None, "{key}: null");
+            assert_eq!(parse_usize_opt(Some(&Map::new()), key).unwrap(), None, "{key}: absent");
+            assert_eq!(parse_usize_opt(None, key).unwrap(), None, "{key}: no options");
+        }
+        for default_limit in [DEFAULT_QUERY_LIMIT, doc_handle::DEFAULT_DOC_LIMIT] {
+            for opts in [None, nulls.as_object()] {
+                let page = page_cursor(opts, default_limit).unwrap();
+                assert_eq!((page.offset, page.limit), (0, default_limit));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.dxf", "b.dxf", "c.dxf"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let root = dir.path().to_str().unwrap();
+        let listed = |opts: Value| {
+            let out = call_inspect_in_process(root, opts.as_object()).unwrap();
+            (out["files_count"].as_u64().unwrap(), out["total_found"].as_u64().unwrap())
+        };
+        assert_eq!(listed(json!({"max_files": null})), (3, 3));
+        assert_eq!(listed(json!({})), (3, 3));
+        assert_eq!(listed(json!({"max_files": 0})), (0, 3));
+        assert_eq!(listed(json!({"max_files": 2.0})), (2, 3));
+        assert_eq!(listed(json!({"max_files": u64::MAX})), (3, 3));
+    }
+
+    #[test]
+    fn numeric_option_boundaries_follow_json_integers() {
+        let max_exact = (1u64 << f64::MANTISSA_DIGITS) - 1;
+        let accepted = [
+            (json!(0), 0),
+            (json!(0.0), 0),
+            (json!(-0.0), 0),
+            (json!(7.0), 7),
+            (json!(max_exact), max_exact),
+            (json!(max_exact as f64), max_exact),
+            (json!(u64::MAX), u64::MAX),
+        ];
+        for (value, want) in accepted {
+            let opts = json!({ "limit": value.clone() });
+            let want = usize::try_from(want).unwrap_or(usize::MAX);
+            assert_eq!(parse_usize_opt(opts.as_object(), "limit").unwrap(), Some(want), "limit={value}");
+        }
+        // Integral floats past the exact range, and any negative or fractional number.
+        let rejected = [
+            json!((max_exact + 1) as f64),
+            json!(1e20),
+            json!(f64::MAX),
+            json!(i64::MIN),
+            json!(-1.0),
+            json!(-0.5),
+            json!(0.5),
+            json!(f64::EPSILON),
+            json!({}),
+        ];
+        for value in rejected {
+            let opts = json!({ "offset": value.clone() });
+            assert!(parse_usize_opt(opts.as_object(), "offset").is_err(), "offset={value}");
+        }
     }
 
     #[test]

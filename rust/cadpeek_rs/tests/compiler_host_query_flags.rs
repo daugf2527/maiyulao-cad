@@ -123,7 +123,8 @@ function check(name, key, value, run) {
       failures.push([name, key, value, e.message]);
   }
 }
-for (const bad of [-1, 1.5, "2", false, NaN, Infinity]) {
+const unsafe = Number.MAX_SAFE_INTEGER + 1;
+for (const bad of [-1, 1.5, "2", false, [], {}, NaN, Infinity, -Infinity, unsafe, 1e20, Number.MAX_VALUE, -Number.MIN_VALUE]) {
   for (const key of ["offset", "limit"]) {
     const opts = {};
     opts[key] = bad;
@@ -154,8 +155,11 @@ fn valid_page_windows_keep_null_defaults_and_zero_limit_semantics() {
 const page = cad.query("plan.dxf", {offset: 1, limit: 2.0});
 const all = doc.query({offset: null, limit: 0});
 const rows = doc.entities({limit: null});
+const widest = doc.query({offset: -0, limit: Number.MAX_SAFE_INTEGER});
 return [
   page.offset, page.returned, all.returned, rows.length,
+  widest.offset, widest.returned,
+  doc.entities({offset: Number.MAX_SAFE_INTEGER}).length,
   doc.entities({offset: 1, limit: 0}).length,
   doc.entities({expand_blocks: false, offset: 1, limit: 2}).length,
   doc.texts({offset: 1}).length,
@@ -165,7 +169,7 @@ return [
 "#,
     )
     .expect("valid options");
-    assert_eq!(result, json!([1, 2, 6, 6, 5, 2, 0, 1, 0]));
+    assert_eq!(result, json!([1, 2, 6, 6, 0, 6, 0, 5, 2, 0, 1, 0]));
 }
 
 #[test]
