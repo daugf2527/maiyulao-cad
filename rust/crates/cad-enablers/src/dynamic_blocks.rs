@@ -11,10 +11,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use acadrust::entities::{AttributeEntity, EntityType, Insert};
 use acadrust::objects::{
-    BlockEvalValue, BlockEvaluationGraph, BlockLookupAction, BlockLookupParameter,
-    BlockPropertiesTable, BlockPropertiesTableField, BlockPropertiesTableValue,
-    BlockVisibilityParameter, DynamicBlockData, DynamicBlockObject, ObjectType, XRecord,
-    XRecordValue,
+    BlockEvalValue, BlockLookupAction, BlockLookupParameter, BlockPropertiesTable,
+    BlockPropertiesTableField, BlockPropertiesTableValue, BlockVisibilityParameter,
+    DynamicBlockData, DynamicBlockObject, ObjectType, XRecord, XRecordValue,
 };
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
@@ -52,7 +51,7 @@ pub fn extract_dynamic_block_instance(
         .unwrap_or_else(|| insert.block_name.clone());
 
     let has_purge_preventer = detect_purge_preventer(doc, insert, def_handle);
-    let graph = def_handle.and_then(|h| find_evaluation_graph(doc, h));
+    let graph = def_handle.and_then(|h| cad_kernel::dynamic_evaluation_graph(doc, h, None));
     let is_dynamic = definition.is_some() || graph.is_some() || has_purge_preventer;
 
     let mut parameters: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
@@ -681,21 +680,6 @@ fn detect_purge_preventer(
         }
     }
     false
-}
-
-fn find_evaluation_graph(doc: &CadDocument, def_handle: Handle) -> Option<&BlockEvaluationGraph> {
-    let xdict = doc.extension_dictionary_handle(def_handle)?;
-    let ObjectType::Dictionary(dict) = doc.objects.get(&xdict)? else {
-        return None;
-    };
-    let graph_handle = dict.get("ACAD_ENHANCEDBLOCK")?;
-    match doc.objects.get(&graph_handle)? {
-        ObjectType::DynamicBlock(DynamicBlockObject {
-            data: DynamicBlockData::EvaluationGraph(graph),
-            ..
-        }) => Some(graph),
-        _ => None,
-    }
 }
 
 fn saved_parameter_xrecord(doc: &CadDocument, insert: Handle, node_id: i32) -> Option<&XRecord> {

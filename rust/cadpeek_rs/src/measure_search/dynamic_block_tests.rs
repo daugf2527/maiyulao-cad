@@ -1,10 +1,11 @@
 use super::{collect_quantities, scene_ir, QuantityScope};
 use acadrust::entities::{EntityType, Insert};
 use acadrust::objects::{
-    BlockRepresentationData, Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType,
+    BlockEvaluationGraph, BlockRepresentationData, Dictionary, DynamicBlockData,
+    DynamicBlockObject, ObjectType, XRecord,
 };
 use acadrust::tables::BlockRecord;
-use acadrust::types::{Handle, Vector3};
+use acadrust::types::{DxfVersion, Handle, Vector3};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::CadDocument;
 use std::collections::HashSet;
@@ -131,4 +132,155 @@ fn static_reference_keeps_its_spelling_with_a_dangling_tag() {
         cad_scene_ir::resolve_effective_block_name_rs(&doc, &insert),
         ("BENCH".to_owned(), false)
     );
+}
+
+#[test]
+fn definition_graph_decides_direct_references_in_every_track() {
+    /// What a definition's `ACAD_ENHANCEDBLOCK` entry points at.
+    enum Enhanced {
+        Graph,
+        NotAGraph,
+        Dangling,
+    }
+
+    fn add_record(doc: &mut CadDocument, name: &str) -> Handle {
+        let mut record = BlockRecord::new(name);
+        record.handle = doc.allocate_handle();
+        let handle = record.handle;
+        doc.block_records.add(record).unwrap();
+        handle
+    }
+
+    fn add_insert(doc: &mut CadDocument, name: &str, x: f64) {
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0)))).unwrap();
+    }
+
+    /// `saved_link: false` leaves the dictionary reachable only through its owner,
+    /// as a DWG record can arrive without its extension-dictionary handle.
+    fn enhanced_block(doc: &mut CadDocument, definition: Handle, kind: Enhanced, saved_link: bool) {
+        let root = doc.allocate_handle();
+        let node = doc.allocate_handle();
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = definition;
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        match kind {
+            Enhanced::Graph => {
+                doc.objects.insert(
+                    node,
+                    ObjectType::DynamicBlock(DynamicBlockObject {
+                        handle: node,
+                        owner: root,
+                        dxf_name: "ACAD_EVALUATION_GRAPH".into(),
+                        cpp_class_name: "AcDbEvalGraph".into(),
+                        data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                        ..Default::default()
+                    }),
+                );
+            }
+            Enhanced::NotAGraph => {
+                let mut record = XRecord::new();
+                record.handle = node;
+                record.owner = root;
+                doc.objects.insert(node, ObjectType::XRecord(record));
+            }
+            Enhanced::Dangling => {}
+        }
+        if saved_link {
+            doc.set_extension_dictionary(definition, root);
+        }
+    }
+
+    /// Kernel, scene, enablers and takeoff must agree on every INSERT:
+    /// `(raw name, dynamic definition name or None for a static block)`.
+    fn assert_tracks_agree(doc: &CadDocument, expected: &[(&str, Option<&str>)]) {
+        let owned = doc.owned_dictionaries();
+        let scene = scene_ir::build_normalized_scene(doc, "Model", &[]).unwrap();
+        assert_eq!(scene.block_instances.len(), expected.len());
+        for insert in doc.entities().filter_map(cad_kernel::as_insert) {
+            let raw = insert.block_name.as_str();
+            let canonical = expected.iter().find(|(r, _)| *r == raw).unwrap().1;
+            let dynamic = canonical.is_some();
+            let name = canonical.unwrap_or(raw);
+            for index in [None, Some(&owned)] {
+                let definition = cad_kernel::resolve_dynamic_definition(doc, insert, index);
+                assert_eq!(definition.map(|r| r.name.as_str()), canonical, "{raw}");
+            }
+            assert_eq!(
+                cad_scene_ir::resolve_effective_block_name_rs(doc, insert),
+                (name.to_owned(), dynamic),
+                "{raw}"
+            );
+            let info = cad_enablers::extract_dynamic_block_instance(doc, insert);
+            assert_eq!((info.canonical_block_name.as_str(), info.is_dynamic), (name, dynamic));
+            let row = scene
+                .block_instances
+                .iter()
+                .find(|row| row.raw_block_name == raw)
+                .unwrap();
+            assert_eq!(row.block_name, name);
+            assert_eq!(row.canonical_block.as_deref(), canonical, "{raw}");
+            assert_eq!(row.is_dynamic_block, dynamic, "{raw}");
+        }
+
+        let scope = QuantityScope {
+            effective_layout: "Model",
+            layer_set: &HashSet::new(),
+            norm_region: None,
+            include_nonplot_layers: false,
+            include_occluded: false,
+        };
+        let rows = collect_quantities(&scene, &scope, None, Some("blocks"))
+            .unwrap()
+            .by_block;
+        assert_eq!(rows.len(), expected.len());
+        for &(raw, canonical) in expected {
+            let row = rows
+                .iter()
+                .find(|row| row.block == canonical.unwrap_or(raw))
+                .unwrap();
+            assert_eq!(row.canonical_block.as_deref(), canonical, "{raw}");
+            assert_eq!((row.count, row.dynamic_count), (1, usize::from(canonical.is_some())));
+        }
+    }
+
+    // A direct reference to an unmodified dynamic definition is dynamic.
+    // In memory the saved link is the only link; a DWG record may lack it.
+    for dwg in [false, true] {
+        let mut doc = CadDocument::new();
+        if dwg {
+            doc.dwg_source_version = Some(DxfVersion::AC1032);
+        }
+        let parent = add_record(&mut doc, "Parent");
+        add_record(&mut doc, "Bench");
+        enhanced_block(&mut doc, parent, Enhanced::Graph, !dwg);
+        // The native check misses a DWG record's dictionary found only by its owner.
+        assert_eq!(doc.is_dynamic_block(parent), !dwg);
+        assert!(cad_kernel::dynamic_evaluation_graph(&doc, parent, None).is_some());
+        add_insert(&mut doc, "Parent", 0.0);
+        add_insert(&mut doc, "Bench", 10.0);
+        assert_tracks_agree(&doc, &[("Parent", Some("Parent")), ("Bench", None)]);
+    }
+
+    // An ACAD_ENHANCEDBLOCK entry that is not an evaluation graph proves nothing.
+    for dwg in [false, true] {
+        let mut doc = CadDocument::new();
+        if dwg {
+            doc.dwg_source_version = Some(DxfVersion::AC1032);
+        }
+        let record = add_record(&mut doc, "Record");
+        let dangling = add_record(&mut doc, "Dangling");
+        add_record(&mut doc, "Plain");
+        enhanced_block(&mut doc, record, Enhanced::NotAGraph, !dwg);
+        enhanced_block(&mut doc, dangling, Enhanced::Dangling, !dwg);
+        for definition in [record, dangling, Handle::NULL] {
+            assert!(cad_kernel::dynamic_evaluation_graph(&doc, definition, None).is_none());
+            assert!(!doc.is_dynamic_block(definition));
+        }
+        for (name, x) in [("Record", 0.0), ("Dangling", 10.0), ("Plain", 20.0)] {
+            add_insert(&mut doc, name, x);
+        }
+        assert_tracks_agree(&doc, &[("Record", None), ("Dangling", None), ("Plain", None)]);
+    }
 }
