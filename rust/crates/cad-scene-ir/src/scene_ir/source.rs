@@ -663,7 +663,7 @@ fn hatch_paths(source: &[acadrust::entities::BoundaryPath]) -> Result<Vec<Value>
     Ok(paths)
 }
 
-fn hatch_boundary(entity: &acadrust::EntityType) -> Result<Value, String> {
+pub fn hatch_boundary(entity: &acadrust::EntityType) -> Result<Value, String> {
     let acadrust::EntityType::Hatch(h) = entity else {
         return Err("MissingSource: hatch definition unavailable".into());
     };

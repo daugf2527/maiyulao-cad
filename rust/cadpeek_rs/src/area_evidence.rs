@@ -124,6 +124,49 @@ fn planar_segments(row: &serde_json::Value) -> Option<Option<BTreeSet<SegmentKey
     Some(Some(points.windows(2).map(|w| segment_key([w[0], w[1]])).collect()))
 }
 
+fn hatch_segments(row: &serde_json::Value) -> Option<Option<BTreeSet<SegmentKey>>> {
+    use acadrust::types::Vector3;
+    use cad_kernel::transform::Mat4;
+    let boundary = &row["hatch_boundary"];
+    if boundary["is_mpolygon"].as_bool()? {
+        return Some(None);
+    }
+    let matrix = Mat4(<[f64; 16]>::deserialize(&row["placement"]).ok()?);
+    let [a, b, c] = <[f64; 3]>::deserialize(&boundary["normal"]).ok()?;
+    let z = boundary["elevation"].as_f64()?;
+    let project = |[x, y]: [f64; 2]| -> [f64; 2] {
+        matrix.apply_ocs_xy(Vector3::new(a, b, c), x, y, z).into()
+    };
+    let mut lines = BTreeSet::new();
+    for path in boundary["paths"].as_array()? {
+        for edge in path["edges"].as_array()? {
+            let mut points = match edge["kind"].as_str()? {
+                "line" => vec![
+                    project(<[f64; 2]>::deserialize(&edge["start"]).ok()?),
+                    project(<[f64; 2]>::deserialize(&edge["end"]).ok()?),
+                ],
+                "polyline" => {
+                    let vertices = Vec::<[f64; 3]>::deserialize(&edge["vertices_xy_bulge"]).ok()?;
+                    if vertices.iter().any(|v| v[2] != 0.) {
+                        return Some(None);
+                    }
+                    vertices.into_iter().map(|[x, y, _]| project([x, y])).collect()
+                }
+                "circle" | "ellipse" | "spline" => return Some(None),
+                _ => return None,
+            };
+            if edge["closed"] == true {
+                points.push(*points.first()?);
+            }
+            for w in points.windows(2) {
+                lines.insert(segment_key([w[0], w[1]]));
+                lines.insert(segment_key([w[1], w[0]]));
+            }
+        }
+    }
+    Some(Some(lines))
+}
+
 pub(crate) fn canonicalize_island(points: &mut [[f64; 2]]) -> (usize, bool) {
     let key = |p: [f64; 2]| p.map(|v| if v == 0. { 0 } else { v.to_bits() });
     let n = points.len();
@@ -220,8 +263,11 @@ impl RoomAreaEvidence {
                     continue;
                 }
                 let native = &row["native_geometry"];
-                if native["kind"] == "planar" {
-                    let segments = planar.entry(id).or_insert_with(|| planar_segments(row));
+                let hatch = row.get("hatch_boundary").is_some();
+                if native["kind"] == "planar" || hatch {
+                    let segments = planar.entry(id).or_insert_with(|| {
+                        if hatch { hatch_segments(row) } else { planar_segments(row) }
+                    });
                     if let Some(lines) = segments.as_ref().ok_or_else(invalid)? {
                         if !lines.contains(&segment_key(edge.input)) {
                             return Err(invalid());
@@ -286,12 +332,29 @@ impl RoomAreaEvidence {
     }
 
     #[cfg(feature = "domain-packs")]
-    pub(crate) fn bind_instances(&mut self, scene: &crate::scene_ir::NormalizedScene) {
+    pub(crate) fn bind_instances(
+        &mut self,
+        scene: &crate::scene_ir::NormalizedScene,
+        doc: &acadrust::CadDocument,
+    ) -> Result<(), crate::CadError> {
         let rows = self.source_rows();
-        self.instances = rows
-            .into_iter()
-            .filter_map(|row| crate::scene_ir::source::instance_evidence(scene, row))
-            .collect();
+        self.instances.clear();
+        for index in rows {
+            let Some(mut row) = crate::scene_ir::source::instance_evidence(scene, index) else {
+                continue;
+            };
+            let entity = &scene.entities[index];
+            if entity.source_document_id == 0 && entity.etype == "HATCH" {
+                if let Some(original @ acadrust::EntityType::Hatch(_)) =
+                    doc.get_entity(acadrust::Handle::new(entity.handle))
+                {
+                    row["hatch_boundary"] = crate::scene_ir::source::hatch_boundary(original)
+                        .map_err(crate::CadError::from)?;
+                }
+            }
+            self.instances.push(row);
+        }
+        Ok(())
     }
 
     pub fn replay(&self) -> BooleanPolygonsResult {

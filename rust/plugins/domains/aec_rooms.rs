@@ -4065,7 +4065,7 @@ fn extract_rooms_on_layers_with_budget(
                 island_sources: kr.island_sources.into_iter().cloned().collect(),
                 instances: Vec::new(),
         };
-        evidence.bind_instances(scene_ref);
+        evidence.bind_instances(scene_ref, doc)?;
         let mut handle_set = BTreeSet::new();
         let mut layer_set_ev = BTreeSet::new();
         for (handle, layer) in evidence.subject_sources.edges.iter().filter_map(|e| e.decoded.as_ref()) {

@@ -708,6 +708,25 @@ fn hatch_instances_retain_their_object_plane_and_placement() {
     assert_eq!(row["hatch_plane"]["elevation"], 17.);
     assert_eq!(row["hatch_plane"]["normal"], serde_json::json!([0.,0.,1.]));
     assert_eq!(row["placement"].as_array().unwrap().len(), 16);
+    let mut row = row;
+    let handle = acadrust::Handle::new(scene.entities[0].handle);
+    row["hatch_boundary"] =
+        _rust_core::scene_ir::source::hatch_boundary(doc.get_entity(handle).unwrap()).unwrap();
+    let rooms = build_multi_room_doc(1, 1, 0., 0.);
+    let report = extract_virtual_rooms_from_doc(&rooms, "grid.dxf", "Model", false, None).unwrap();
+    let mut evidence = report.virtual_rooms[0].area_evidence.clone().unwrap();
+    evidence.instances = vec![row];
+    evidence.child_sources.clear();
+    evidence.island_sources.clear();
+    evidence.wall_sources.clear();
+    evidence.subject_sources.scene_rows = [0].into_iter().collect();
+    evidence.subject_sources.edges.truncate(1);
+    let edge = &mut evidence.subject_sources.edges[0];
+    edge.scene_row = Some(0);
+    edge.input = [[9., 0.], [0., 0.]];
+    assert_eq!(evidence.verify_line_inputs().unwrap(), 1);
+    evidence.instances[0]["hatch_boundary"]["paths"][0]["edges"][0]["end"][0] = 10.into();
+    assert!(evidence.verify_line_inputs().is_err());
 }
 
 #[test]
