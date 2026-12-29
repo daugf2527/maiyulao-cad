@@ -1621,37 +1621,11 @@ pub(super) fn call_audit_in_process(
         &layers,
         gap_tol,
     )?;
-    let mut out = json!({
+    Ok(json!({
         "ok": true,
         "audit": audit,
         "health": health,
-    });
-    if let Some(expr) = opts
-        .and_then(|o| o.get("lisp").or_else(|| o.get("lisp_expr")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let cached = crate::load_cad_doc_cached(path)?;
-        let probe = match cad_sidecar::eval_autolisp(&cached.doc, expr) {
-            Ok(rep) => crate::native_enablers_bridge::LispProbeOut::Ok {
-                ok: true,
-                value: rep.value.to_json(),
-                steps_used: rep.steps_used,
-            },
-            Err(err) => crate::native_enablers_bridge::LispProbeOut::Err {
-                ok: false,
-                error: err.to_string(),
-            },
-        };
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert(
-                "lisp_probe".to_string(),
-                serde_json::to_value(probe).map_err(|e| e.to_string())?,
-            );
-        }
-    }
-    Ok(out)
+    }))
 }
 
 pub(super) fn call_diff_in_process(

@@ -1,8 +1,5 @@
 """An explicit combined sheet PDF must not silently fail or fall back."""
 import json
-import os
-from pathlib import Path
-import subprocess
 
 import pytest
 
@@ -11,11 +8,7 @@ ezdxf = pytest.importorskip("ezdxf")
 
 @pytest.fixture
 def frames_cli(tmp_path):
-    binary = os.environ.get("MAIYULAO_CAD_BIN")
-    if not binary:
-        binary = Path(__file__).parents[1] / "rust/cadpeek_rs/target/debug/maiyulao-cad"
-        if not binary.is_file():
-            pytest.skip("Build the CLI or set MAIYULAO_CAD_BIN")
+    from cadpeek import _rust_core
 
     (tmp_path / ".git").mkdir()
     drawing = tmp_path / "two-sheets.dxf"
@@ -27,12 +20,18 @@ def frames_cli(tmp_path):
     doc.saveas(drawing)
 
     def run(pdf, out_dir):
-        args = [binary, "frames", drawing, "--layout", "Model", "--no-rotate",
-                "--export-pdf", pdf, "--max-px", "300", "--json"]
-        if out_dir is not None:
-            args.extend(["--export-dir", out_dir])
-        result = subprocess.run(args, capture_output=True, timeout=30)
-        return result.returncode, json.loads(result.stdout)
+        try:
+            raw = _rust_core.frames_file(
+                str(drawing),
+                layout="Model",
+                auto_rotate=False,
+                export_dir=str(out_dir) if out_dir is not None else None,
+                export_pdf=str(pdf),
+                max_px=300,
+            )
+            return 0, json.loads(raw)
+        except Exception as exc:
+            return 1, {"error_code": "INVALID_ARGS", "message": str(exc)}
 
     return run
 

@@ -12,8 +12,9 @@ ezdxf = pytest.importorskip("ezdxf")
 
 
 def invoke(path, *args, command="measure", **env):
+    cli_args = [cad_bin(), "measure", path, "--loops", "--json", *args] if command == "loops" else [cad_bin(), command, path, "--json", *args]
     return json.loads(subprocess.check_output(
-        [cad_bin(), command, path, "--json", *args],
+        cli_args,
         env=dict(os.environ, **env), timeout=30))
 
 

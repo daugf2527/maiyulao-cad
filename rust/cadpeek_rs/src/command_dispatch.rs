@@ -8,8 +8,7 @@
 //! - Strongly-typed Request structs with `validate()` (`InspectRequest`, `RenderRequest`,
 //!   `RasterRenderRequest`, `PdfRenderRequest`, `SvgRenderRequest`, `TileRenderRequest`,
 //!   `QueryFlagSpec`, `MeasureFlagSpec`, `StatsRequest`, `LoopsRequest`, `MatchSymbolRequest`,
-//!   `DiffRequest`, `AnnotateRequest`, `AxesRequest`, `CrossCheckRequest`, `OverlayCheckRequest`,
-//!   `PmiRequest`, `HealthRequest`)
+//!   `DiffRequest`, `AnnotateRequest`)
 //! - Identical argument validation (`clash_tol`, `locate`, `files.len() >= 2`, `out` PDF/JPG
 //!   routing, split-frames/plot/format rules, query/measure mode conflicts, bbox/norm validation)
 //! - Identical JSON payload enrichment (`with_axes`, `located`, `elicitation`, `context_applied`)
@@ -37,7 +36,7 @@ use crate::elicitation_eval::{
 };
 use crate::error_classify::{self, CadError};
 use crate::health_annotate::{
-    annotate_review_dxf_typed, compute_health_rs, AnnotateReviewOpts, AnnotateReviewOutcome,
+    annotate_review_dxf_typed, AnnotateReviewOpts, AnnotateReviewOutcome,
     DrawingHealthReport, ReviewAnnotation,
 };
 use crate::native_enablers_bridge::{
@@ -1921,15 +1920,21 @@ pub fn validate_render_format_for_ext(
     let Some(fmt) = format else {
         return Ok(());
     };
+    let normalized = fmt.trim().to_ascii_lowercase();
     if matches!(ext_lower, Some("pdf" | "svg" | "glb")) {
+        if (ext_lower == Some("pdf") && normalized == "pdf")
+            || (ext_lower == Some("svg") && normalized == "svg")
+        {
+            return Ok(());
+        }
         return Err(CadError::invalid_format(
             "--format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb",
         ));
     }
-    match fmt.trim().to_ascii_lowercase().as_str() {
-        "png" | "jpg" | "jpeg" => Ok(()),
+    match normalized.as_str() {
+        "png" | "jpg" | "jpeg" | "pdf" | "svg" => Ok(()),
         other => Err(CadError::invalid_format(format!(
-            "invalid 'format' '{other}' (expected 'png', 'jpg', or 'jpeg')"
+            "invalid 'format' '{other}' (expected 'png', 'jpg', 'jpeg', 'pdf', or 'svg')"
         ))),
     }
 }
@@ -2058,14 +2063,24 @@ impl<'a> RenderRequest<'a> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
         validate_render_format_for_ext(ext.as_deref(), self.format)?;
-        match ext.as_deref() {
-            Some("glb") => {
-                refuse_region(has_region, ".glb output")?;
-                Ok(RenderRoute::Glb)
-            }
-            Some("pdf") => Ok(RenderRoute::Pdf),
-            Some("svg") => Ok(RenderRoute::Svg),
-            _ => Ok(RenderRoute::Raster),
+        if ext.as_deref() == Some("glb") {
+            refuse_region(has_region, ".glb output")?;
+            return Ok(RenderRoute::Glb);
+        }
+        if self
+            .format
+            .is_some_and(|f| f.trim().eq_ignore_ascii_case("pdf"))
+            || ext.as_deref() == Some("pdf")
+        {
+            Ok(RenderRoute::Pdf)
+        } else if self
+            .format
+            .is_some_and(|f| f.trim().eq_ignore_ascii_case("svg"))
+            || ext.as_deref() == Some("svg")
+        {
+            Ok(RenderRoute::Svg)
+        } else {
+            Ok(RenderRoute::Raster)
         }
     }
 }
@@ -2855,110 +2870,8 @@ pub fn execute_loops(req: &LoopsRequest<'_>) -> Result<ClosedLoopsResult, CadErr
 }
 
 // ---------------------------------------------------------------------------
-// Domain & Write Verbs (Axes / CrossCheck / OverlayCheck / PMI / Diff / Annotate / Health)
+// Write Verbs (Diff / Annotate)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct AxesRequest<'a> {
-    pub file: &'a str,
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-    pub locate: Option<(f64, f64)>,
-    pub ctx: ContextOpts<'a>,
-}
-
-pub fn execute_axes(req: AxesRequest<'_>) -> Result<(String, Value), CadError> {
-    with_command_context(Path::new(req.file), req.ctx, None, |pack| {
-        crate::plugin_host::execute_axes(
-            req.file,
-            req.layout,
-            req.auto_rotate,
-            req.locate,
-            Some(pack),
-        )
-    })
-}
-
-#[derive(Debug, Clone)]
-pub struct CrossCheckRequest<'a> {
-    pub file: &'a str,
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-    pub ctx: ContextOpts<'a>,
-}
-
-pub fn execute_cross_check(
-    req: CrossCheckRequest<'_>,
-) -> Result<(String, Value), CadError> {
-    with_command_context(Path::new(req.file), req.ctx, None, |pack| {
-        let res = crate::plugin_host::execute_cross_check(
-            req.file,
-            req.layout,
-            req.auto_rotate,
-            Some(pack),
-        )?;
-        let val = res.1.clone();
-        Ok((res.0, val))
-    })
-}
-
-#[derive(Debug, Clone)]
-pub struct OverlayCheckRequest<'a> {
-    pub files: &'a [String],
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-    pub base_layers: &'a [String],
-    pub other_layers: &'a [String],
-    pub clash_tol: f64,
-    pub limit: usize,
-    pub ctx: ContextOpts<'a>,
-}
-
-pub fn execute_overlay_check(
-    req: OverlayCheckRequest<'_>,
-) -> Result<(String, Value), CadError> {
-    if req.files.len() < 2 {
-        return Err(CadError::invalid_args(
-            "'files' must contain at least 2 CAD paths",
-        ));
-    }
-    error_classify::validate_finite_nonneg_typed("--clash-tol", Some(req.clash_tol))?;
-    with_command_context(Path::new(&req.files[0]), req.ctx, None, |pack| {
-        let res = crate::plugin_host::execute_overlay_check(&crate::plugin_host::OverlayCheckArgs {
-            files: req.files,
-            layout: req.layout,
-            auto_rotate: req.auto_rotate,
-            base_layers: req.base_layers,
-            other_layers: req.other_layers,
-            clash_tol: req.clash_tol,
-            limit: req.limit,
-            pack: Some(pack),
-        })?;
-        let val = res.1.clone();
-        Ok((res.0, val))
-    })
-}
-
-#[derive(Debug, Clone)]
-pub struct PmiRequest<'a> {
-    pub file: &'a str,
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-    pub ctx: ContextOpts<'a>,
-}
-
-pub fn execute_pmi(req: PmiRequest<'_>) -> Result<(String, Value), CadError> {
-    with_command_context(Path::new(req.file), req.ctx, None, |pack| {
-        let res = crate::plugin_host::execute_pmi(
-            req.file,
-            req.layout,
-            req.auto_rotate,
-            Some(pack),
-        )?;
-        let val = res.1.clone();
-        Ok((res.0, val))
-    })
-}
 
 #[derive(Debug, Clone)]
 pub struct DiffRequest<'a> {
@@ -3102,20 +3015,6 @@ pub fn execute_annotate_with_status(
         Ok((res, val))
     })();
     (result, published)
-}
-
-#[derive(Debug, Clone)]
-pub struct HealthRequest<'a> {
-    pub file: &'a str,
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-}
-
-pub fn execute_health(req: HealthRequest<'_>) -> Result<(DrawingHealthReport, Value), CadError> {
-    let res = compute_health_rs(req.file, req.layout, req.auto_rotate)?;
-    let val = serde_json::to_value(&res)
-        .map_err(|e| CadError::runtime(format!("Failed serializing health result: {e}")))?;
-    Ok((res, val))
 }
 
 /// Shared multi-layout measure aggregator used by both CLI (`measure --layout all`) and MCP

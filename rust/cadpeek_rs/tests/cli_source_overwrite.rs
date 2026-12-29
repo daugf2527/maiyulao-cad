@@ -95,13 +95,13 @@ fn svg_keeps_the_source_drawing() {
     let plan = write_dxf(tmp.path(), "plan.dxf", 100.0);
     let file = path_str(&plan);
 
-    assert_refused(&["svg", file, "-o", file], &[&plan]);
+    assert_refused(&["render", file, "-o", file, "--format", "svg"], &[&plan]);
     let svg = tmp.path().join("plan.svg");
-    assert_written(&["svg", file, "-o", path_str(&svg)], &svg);
+    assert_written(&["render", file, "-o", path_str(&svg)], &svg);
 
     // The refusal must not hide that the drawing is missing.
     let gone = tmp.path().join("gone.dxf");
-    let (ok, text) = run(&["svg", path_str(&gone), "-o", path_str(&gone)]);
+    let (ok, text) = run(&["render", path_str(&gone), "-o", path_str(&gone), "--format", "svg"]);
     assert!(!ok && text.contains("FileNotFound"), "{text}");
 }
 

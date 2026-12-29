@@ -1338,7 +1338,7 @@ LEGACY_TMA_FILES: dict[str, int] = {
 LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/batch_frames.rs": 32,
     "rust/cadpeek_rs/src/batch_frames/csv_export.rs": 4,
-    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 18,
+    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 13,
     "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/construction_ir.rs": 58,
     "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 16,
@@ -1601,8 +1601,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/scene_ir/wipeout.rs", "apply_wipeout_occlusion"): 289,
     ("rust/crates/cad-scene-ir/src/text_stitch.rs", "collect_stitched_with"): 224,
     ("rust/crates/cad-sidecar/src/accore_bridge.rs", "build_accore_invocation"): 185,
-    ("rust/crates/cad-sidecar/src/lisp_probe.rs", "call_by_name"): 541,
-    ("rust/crates/cad-sidecar/src/lisp_probe.rs", "eval_inner"): 350,
     ("rust/crates/cad-sidecar/src/stroke_ocr.rs", "detect_exploded_stroke_text"): 306,
     ("rust/crates/cad-standards/src/dws_importer.rs", "check_document_against_standards_with_metrics"): 342,
     ("rust/crates/cad-standards/src/dws_importer.rs", "evaluate_single_compliance_rule"): 183,

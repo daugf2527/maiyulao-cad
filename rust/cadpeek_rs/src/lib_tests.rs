@@ -2726,24 +2726,6 @@ fn test_wave1_to_wave4_surgical_truth_regressions() {
     let (px, py) = m.apply(10.0, 0.0);
     assert!((px - 95.0).abs() < 1e-6 && (py - 200.0).abs() < 1e-6, "got ({px}, {py})");
 
-    // 6. Wave 1: AutoLISP Dimension type, 3-arg (equal a b fuzz), and dynamic scoping
-    let mut lisp_doc = CadDocument::new();
-    let da = DimensionAligned::default();
-    lisp_doc
-        .add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(da))))
-        .unwrap();
-    let rep_dim = cad_sidecar::eval_autolisp(&lisp_doc, r#"(sslength (ssget "X" '((0 . "DIMENSION"))))"#)
-        .expect("ssget DIMENSION");
-    assert_eq!(rep_dim.value, cad_sidecar::LispValue::Int(1));
-    let rep_eq = cad_sidecar::eval_autolisp(&lisp_doc, "(equal 1.0 1.05 0.1)").expect("equal fuzz");
-    assert_eq!(rep_eq.value, cad_sidecar::LispValue::Bool(true));
-    let rep_dyn = cad_sidecar::eval_autolisp(
-        &lisp_doc,
-        "(defun inner () (+ x 5)) (defun outer (x) (inner)) (outer 37)",
-    )
-    .expect("dynamic scope");
-    assert_eq!(rep_dyn.value, cad_sidecar::LispValue::Int(42));
-
     // 7. Wave 3: Shared image::codecs::jpeg encoder (no jpeg-encoder crate)
     let rgb = vec![128u8; 16 * 16 * 3];
     let jpg = crate::render::encode_rgb_jpeg(&rgb, 16, 16, 80).expect("jpeg encode");

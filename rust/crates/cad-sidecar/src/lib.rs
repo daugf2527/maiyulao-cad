@@ -7,11 +7,8 @@
 //!    and deterministic JSON-RPC stdio sidecar OCR client.
 //! 3. [`accore_bridge`]: Safe sandboxed headless host bridge for Windows `.arx`/`.dbx`/`.dll`/`.vlx`
 //!    plugins via `accoreconsole.exe` or `ZWCAD.exe /b`.
-//! 4. [`lisp_probe`]: Zero-I/O, step-budgeted pure-Rust read-only AutoLISP DXF-group-code
-//!    sandbox supporting `ssget`, `entget`, `assoc`, `tblsearch`, and `getvar`.
 
 pub mod accore_bridge;
-pub mod lisp_probe;
 mod process_tree;
 pub mod project_graph;
 pub mod stroke_ocr;
@@ -19,10 +16,6 @@ pub mod stroke_ocr;
 pub use accore_bridge::{
     build_accore_invocation, execute_accore_invocation, validate_plugin_path, AccoreBridgeConfig,
     AccoreBridgeError, AccoreExecutionResult, AccoreInvocation, HostKind, PluginKind,
-};
-pub use lisp_probe::{
-    eval_autolisp, eval_autolisp_with_config, LispConfig, LispError, LispEvalReport, LispSandbox,
-    LispValue,
 };
 pub use project_graph::{
     normalize_sheet_no, register_project_lexicon_hooks, ContradictionKind,

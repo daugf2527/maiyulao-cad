@@ -13,6 +13,8 @@ ezdxf = pytest.importorskip("ezdxf")
 
 
 def cli(verb, path, *args):
+    if verb == "loops":
+        return cli("measure", path, "--loops", *args)
     return json.loads(subprocess.check_output(
         [common.cad_bin(), verb, path, "--layout", "Model", "--no-rotate", "--json", *args],
         timeout=30,
