@@ -479,6 +479,32 @@ pub enum RichPrimitive {
     PositionedText(Box<PositionedTextData>),
 }
 
+/// Both painters need the complete set of rings for parity and winding fills.
+/// Never paint a partial projection, even if it still has a valid exterior.
+pub(crate) fn paint_fill_rings<'a>(
+    source: &'a [Vec<[f64; 2]>],
+    geometry: Option<cad_kernel::CanonicalGeometry>,
+    fallbacks: &mut usize,
+) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
+    let rings = geometry.as_ref().map(cad_kernel::canonical_fill_rings).unwrap_or_default();
+    if rings.len() < source.len() {
+        let drawable = |ring: &&Vec<[f64; 2]>| {
+            ring.len() >= 3 && ring.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+        };
+        if rings.iter().filter(drawable).count() < source.iter().filter(drawable).count() {
+            *fallbacks += 1;
+            return std::borrow::Cow::Borrowed(source);
+        }
+    }
+    std::borrow::Cow::Owned(rings)
+}
+
+pub(crate) fn report_fill_fallbacks(count: usize, reasons: &mut Vec<String>) {
+    if count > 0 {
+        reasons.push(format!("canonical_fill_fallback({count})"));
+    }
+}
+
 impl RichPrimitive {
     #[inline]
     pub fn style_id(&self) -> StyleId {
@@ -938,6 +964,74 @@ mod tests {
     use acadrust::types::Vector3;
     use acadrust::{CadDocument, EntityType, Handle};
     use std::path::Path;
+
+    #[test]
+    fn canonical_projection_keeps_crossing_holes_for_even_odd_paint() {
+        fn pixels(rings: &[Vec<[f64; 2]>]) -> Vec<u8> {
+            use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+            let mut path = PathBuilder::new();
+            for ring in rings {
+                path.move_to(ring[0][0] as f32, ring[0][1] as f32);
+                for &[x, y] in &ring[1..] {
+                    path.line_to(x as f32, y as f32);
+                }
+                path.close();
+            }
+            let mut image = Pixmap::new(120, 120).unwrap();
+            image.fill_path(
+                &path.finish().unwrap(),
+                &Paint::default(),
+                FillRule::EvenOdd,
+                Transform::from_scale(10., 10.),
+                None,
+            );
+            image.data().to_vec()
+        }
+
+        // P's probe belongs to A, but C is in the part of P beyond A's notch.
+        let source = vec![
+            vec![[0., 0.], [10., 0.], [10., 6.], [4., 6.], [4., 10.], [0., 10.]],
+            vec![[5., 1.], [9., 1.], [9., 9.], [5., 9.]],
+            vec![[6., 7.], [8., 7.], [8., 8.], [6., 8.]],
+        ];
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let contours: Vec<_> = order.iter().map(|&i| source[i].clone()).collect();
+            let primitive = RichPrimitive::FilledContours {
+                contours: contours.clone(),
+                fill_rule: RichFillRule::EvenOdd,
+                use_fill_palette: true,
+                alpha_override: None,
+                gradient: None,
+                style: StyleId(0),
+                clip_id: None,
+            };
+            let geometry = primitive.canonical_geometry().unwrap();
+            let mut count = 0;
+            let rings = paint_fill_rings(&contours, Some(geometry), &mut count);
+            assert_eq!(count, 0);
+            assert_eq!(rings.len(), 3);
+            assert!(contours.iter().all(|c| rings.contains(c)));
+            assert!(pixels(&rings) == pixels(&source), "even-odd pixels changed");
+        }
+    }
+
+    #[test]
+    fn canonical_projection_incomplete_fill_uses_source_and_reports_once() {
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let partial = || Some(cad_kernel::CanonicalGeometry::Polyline {
+            points: outer.clone(),
+            closed: true,
+        });
+        let source = [outer.clone(), vec![[2., 2.], [3., 2.], [3., 3.]]];
+        let mut count = 0;
+        let rings = paint_fill_rings(&source, partial(), &mut count);
+        assert_eq!(rings.as_ref(), &source);
+        let invalid = [outer.clone(), Vec::new()];
+        assert_eq!(paint_fill_rings(&invalid, partial(), &mut count).len(), 1);
+        let mut reasons = Vec::new();
+        report_fill_fallbacks(count, &mut reasons);
+        assert_eq!(reasons, ["canonical_fill_fallback(1)"]);
+    }
 
     #[test]
     fn canonical_projection_preserves_holes_and_disconnected_regions() {

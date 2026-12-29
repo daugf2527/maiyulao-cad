@@ -3383,6 +3383,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             drawn: 0,
                             text_drawn: 0,
                             text_greeked: 0,
+                            fill_fallbacks: 0,
                         },
                         MAX_TILE_CLIP_MASKS,
                     );

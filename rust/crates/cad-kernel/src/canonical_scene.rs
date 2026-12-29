@@ -90,20 +90,41 @@ pub fn canonical_fill_rings(geometry: &CanonicalGeometry) -> Vec<Vec<[f64; 2]>> 
 /// kernel's existing nesting rules. Invalid rings are omitted without shifting source indices.
 pub fn canonical_polygons_from_rings(rings: &[Vec<[f64; 2]>]) -> Vec<CanonicalPolygon> {
     let loops = crate::entity_geom::hatch::derived_boundary_loops(rings);
-    let mut shells = std::collections::BTreeMap::<usize, usize>::new();
+    // A crossing pair can be classified as two holes when only one probe is
+    // inside the outer loop. Follow strictly larger parents to the nearest
+    // shell. Memoize the result so even a deep chain is walked only once.
+    let mut owners = vec![None; rings.len()];
+    let mut parents = vec![None; rings.len()];
     let mut polygons = Vec::new();
     for lp in &loops {
+        parents[lp.index] = lp.parent_index;
         if matches!(lp.role, "outer" | "disjoint" | "island") {
-            shells.insert(lp.index, polygons.len());
+            owners[lp.index] = Some(polygons.len());
             polygons.push(CanonicalPolygon {
                 exterior: lp.points.clone(),
                 holes: Vec::new(),
             });
         }
     }
+    let mut path = Vec::new();
     for lp in loops.iter().filter(|lp| lp.role == "hole") {
-        if let Some(&polygon) = lp.parent_index.as_ref().and_then(|index| shells.get(index)) {
-            polygons[polygon].holes.push(lp.points.clone());
+        let mut cursor = lp.index;
+        while owners[cursor].is_none() {
+            let Some(parent) = parents[cursor] else { break };
+            path.push(cursor);
+            cursor = parent;
+        }
+        if let Some(owner) = owners[cursor] {
+            polygons[owner].holes.push(lp.points.clone());
+            for index in path.drain(..) {
+                owners[index] = Some(owner);
+            }
+        } else {
+            // Preserve the source winding even if a future classifier returns
+            // a parentless hole. Fill consumers must still see every ring.
+            path.clear();
+            owners[lp.index] = Some(polygons.len());
+            polygons.push(CanonicalPolygon { exterior: lp.points.clone(), holes: Vec::new() });
         }
     }
     polygons

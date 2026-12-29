@@ -99,6 +99,8 @@ pub struct PdfPageInfo {
     #[serde(skip)]
     pub(crate) lossy_closed_shapes: usize,
     #[serde(skip)]
+    fill_fallbacks: usize,
+    #[serde(skip)]
     pub(crate) geo_measure: Option<geo_links::PdfGeoMeasure>,
 }
 
@@ -343,6 +345,7 @@ struct PdfEmitter<'a, 'b> {
     drawn: usize,
     text_drawn: usize,
     lossy_closed_shapes: usize,
+    fill_fallbacks: usize,
     layers: &'b mut Layers,
     current_ocg: Option<layers::Run>,
 }
@@ -559,7 +562,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         Self {
             pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
             pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
-            drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, layers, current_ocg: None,
+            drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, fill_fallbacks: 0, layers, current_ocg: None,
         }
     }
 
@@ -1461,13 +1464,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     gradient,
                     ..
                 } => {
-                    let canonical_rings = prim
-                        .canonical_geometry()
-                        .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
-                    let contours = canonical_rings
-                        .as_deref()
-                        .filter(|rings| !rings.is_empty())
-                        .unwrap_or(contours.as_slice());
+                    let rings = crate::rich_ir::paint_fill_rings(
+                        contours, prim.canonical_geometry(), &mut self.fill_fallbacks,
+                    );
+                    let contours = rings.as_ref();
                     let rgb_col = if *use_fill_palette {
                         pen.map_or_else(|| self.lut.resolve_fill_resolved(style.color), |p| p.0)
                     } else {
@@ -1916,7 +1916,7 @@ fn render_prepared_into_pdf_doc(
         0.70
     };
 
-    let (drawn, text_drawn, lossy_closed_shapes, pending_links) = {
+    let (drawn, text_drawn, lossy_closed_shapes, fill_fallbacks, pending_links) = {
         let mut emitter = PdfEmitter::new(
             PdfEmitterInit {
                 ir: &ir,
@@ -1949,7 +1949,10 @@ fn render_prepared_into_pdf_doc(
             emitter.draw_coord_grid(target_bbox, 4);
         }
 
-        (emitter.drawn, emitter.text_drawn, emitter.lossy_closed_shapes, emitter.pending_links)
+        (
+            emitter.drawn, emitter.text_drawn, emitter.lossy_closed_shapes,
+            emitter.fill_fallbacks, emitter.pending_links,
+        )
     };
 
     surface.finish();
@@ -2003,12 +2006,14 @@ fn render_prepared_into_pdf_doc(
         vp_mm_per_pt,
         invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
         lossy_closed_shapes,
+        fill_fallbacks,
         geo_measure,
     })
 }
 
 /// Closed shapes whose area even exact points in a frame of their own could not keep (#894).
-fn push_lossy_closed_shapes(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
+fn push_closed_shape_diagnostics(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
+    crate::rich_ir::report_fill_fallbacks(pages.iter().map(|p| p.fill_fallbacks).sum(), reasons);
     let lossy: usize = pages.iter().map(|p| p.lossy_closed_shapes).sum();
     if lossy > 0 {
         reasons.push(format!("pdf_closed_shape_area_lossy({lossy})"));
@@ -2098,7 +2103,7 @@ fn finish_pdf(
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    push_lossy_closed_shapes(&pages, &mut degraded_reasons);
+    push_closed_shape_diagnostics(&pages, &mut degraded_reasons);
     let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
     let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
@@ -2484,7 +2489,7 @@ fn finalize_pdf_outcome(
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    push_lossy_closed_shapes(&pages, &mut degraded_reasons);
+    push_closed_shape_diagnostics(&pages, &mut degraded_reasons);
     let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
     let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
@@ -2836,7 +2841,7 @@ fn finalize_diff_redline_pdf(
     if info.invalid_lineage {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    push_lossy_closed_shapes(std::slice::from_ref(&info), &mut degraded_reasons);
+    push_closed_shape_diagnostics(std::slice::from_ref(&info), &mut degraded_reasons);
     let (size_kb, bytes_opt) = match out_path_opt {
         Some(out_path_str) => {
             let kb = publication::finish(
