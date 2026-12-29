@@ -1015,6 +1015,41 @@ mod tests {
         }
     }
 
+    /// The projection of a `FilledContours` keeps every ring either painter can draw, so the
+    /// source fallback stays a guard for foreign geometry and never fires for real fills.
+    #[test]
+    fn canonical_projection_of_filled_contours_never_falls_back() {
+        let square = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+        let contours = vec![
+            square(0., 0., 10.),
+            square(0., 0., 10.),
+            Vec::new(),
+            vec![[1., 1.], [2., 1.], [3., 1.]],
+            vec![[f64::NAN, 2.], [3., 2.], [3., 3.]],
+            square(2., 2., 6.),
+            square(3., 3., 4.),
+            square(4., 4., 2.),
+        ];
+        for fill_rule in [RichFillRule::EvenOdd, RichFillRule::Winding] {
+            let primitive = RichPrimitive::FilledContours {
+                contours: contours.clone(),
+                fill_rule,
+                use_fill_palette: true,
+                alpha_override: None,
+                gradient: None,
+                style: StyleId(0),
+                clip_id: None,
+            };
+            let mut count = 0;
+            let rings = paint_fill_rings(&contours, primitive.canonical_geometry(), &mut count);
+            assert_eq!(count, 0);
+            // Only the empty ring is left out; it has nothing to paint.
+            assert_eq!(rings.len(), contours.len() - 1);
+            let finite = |c: &&Vec<[f64; 2]>| !c.is_empty() && c.iter().all(|p| p[0].is_finite());
+            assert!(contours.iter().filter(finite).all(|c| rings.contains(c)));
+        }
+    }
+
     #[test]
     fn canonical_projection_incomplete_fill_uses_source_and_reports_once() {
         let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];

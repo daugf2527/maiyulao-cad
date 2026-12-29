@@ -155,7 +155,7 @@ pub struct SplitFrameExportItem {
     pub cad_path: Option<String>,
     pub error: Option<String>,
     /// Diagnostics of this frame's raster image, such as `canonical_fill_fallback(n)`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub raster_degraded_reasons: Vec<String>,
     pub frame: FrameInfo,
 }
