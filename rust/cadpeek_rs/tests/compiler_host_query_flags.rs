@@ -161,6 +161,7 @@ const nativeFileEntries = [
 ];
 const HOW_TO_FIX = (key) =>
   "Pass an integer from 0 to Number.MAX_SAFE_INTEGER for " + key + ", or null or nothing for the default.";
+const ACTUAL = (value) => (typeof value === "number" ? String(value) : typeof value);
 function caught(run) {
   try { run(); return null; } catch (e) { return e; }
 }
@@ -178,8 +179,9 @@ function check(name, key, value, run) {{
   if (e === null) {{ failures.push([name, key, String(value), "accepted"]); return; }}
   const want = "InvalidArgs: " + key + " must be a nonnegative integer";
   if (e.code !== "COACH_INVALID_OPTIONS" || e.name !== "CoachError" || e.message !== want ||
-      !e.detail || e.detail.option !== key || e.detail.how_to_fix !== HOW_TO_FIX(key))
-    failures.push([name, key, String(value), String(e.code) + " " + e.message]);
+      !e.detail || e.detail.option !== key || e.detail.how_to_fix !== HOW_TO_FIX(key) ||
+      e.detail.actual !== ACTUAL(value))
+    failures.push([name, key, String(value), String(e.code) + " " + e.message + " " + JSON.stringify(e.detail)]);
 }}
 let checked = 0;
 for (const bad of {INVALID_COUNTS}) {{
@@ -218,7 +220,8 @@ function check(name, key, value, run) {{
   const viaWrapper = caught(() => wrapperError(key, value)) || {{detail: {{}}}};
   if (e.code !== viaWrapper.code || e.name !== viaWrapper.name || e.message !== viaWrapper.message ||
       !e.detail || e.detail.option !== key || e.detail.how_to_fix !== HOW_TO_FIX(key) ||
-      e.detail.how_to_fix !== viaWrapper.detail.how_to_fix)
+      e.detail.how_to_fix !== viaWrapper.detail.how_to_fix ||
+      e.detail.actual !== ACTUAL(value) || e.detail.actual !== viaWrapper.detail.actual)
     failures.push([name, key, String(value), String(e.code) + " " + e.message + " " + JSON.stringify(e.detail)]);
   else structured++;
 }}
@@ -232,9 +235,10 @@ for (const bad of {INVALID_COUNTS}) {{
     for (const [name, run] of nativePageEntries) check(name, key, bad, run);
   for (const [name, run] of nativeFileEntries) check(name, "max_files", bad, run);
 }}
-// Where both sides can see the value, they report the same actual.
+// Wherever both sides can see the value, they report the same actual, the text String() gives.
 const same = [];
-for (const bad of [-1, 1.5, "2", false, [], {{}}, Number.MAX_SAFE_INTEGER + 1]) {{
+for (const bad of [-1, 1.5, "2", false, [], {{}}, Number.MAX_SAFE_INTEGER + 1, 1e20, Number.MAX_VALUE,
+                   -Number.MIN_VALUE, 1e21, Math.pow(2, 64)]) {{
   const a = caught(() => doc.query({{offset: bad}})), b = caught(() => doc._h.query({{offset: bad}}));
   const actual = (e) => (e && e.detail ? e.detail.actual : null);
   same.push(actual(a) === actual(b) ? actual(a) : [actual(a), actual(b)]);
@@ -249,7 +253,20 @@ return {{failures, structured, refusedByBridge, same}};
     assert_eq!(got["refusedByBridge"], 3 * (2 * 10 + 2));
     assert_eq!(
         got["same"],
-        json!(["-1", "1.5", "string", "boolean", "object", "object", "9007199254740992"])
+        json!([
+            "-1",
+            "1.5",
+            "string",
+            "boolean",
+            "object",
+            "object",
+            "9007199254740992",
+            "100000000000000000000",
+            "1.7976931348623157e+308",
+            "-5e-324",
+            "1e+21",
+            "18446744073709552000"
+        ])
     );
 }
 

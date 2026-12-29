@@ -21,16 +21,20 @@ pub(super) const MAX_EXACT_JSON_INTEGER: u64 = (1u64 << f64::MANTISSA_DIGITS) - 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InvalidCount {
     pub(super) option: &'static str,
-    /// The JS `typeof` of a value that is not a number, or the number as text. The wrapper
-    /// writes a number with JS `String()` and this module as JSON text; the two agree on
-    /// every integer and on plain decimals such as `1.5`.
+    /// The JS `typeof` of a value that is not a number, or the number as JS `String()`
+    /// writes it, the text the wrapper reports. The bridge hands over a script's number as a
+    /// JSON integer or float of the same value, so its `f64` is that number exactly; JSON
+    /// text is not used, since it spells numbers its own way (`1e+20`, `1e20`) and changes
+    /// with the `serde_json` release.
     pub(super) actual: String,
 }
 
 impl InvalidCount {
     fn new(option: &'static str, value: &Value) -> Self {
         let actual = match value {
-            Value::Number(n) => n.to_string(),
+            Value::Number(n) => n
+                .as_f64()
+                .map_or_else(|| n.to_string(), cad_vm::js_number_to_string),
             Value::String(_) => "string".to_owned(),
             Value::Bool(_) => "boolean".to_owned(),
             Value::Null | Value::Array(_) | Value::Object(_) => "object".to_owned(),
@@ -119,8 +123,9 @@ mod tests {
     }
 
     /// Every invalid count the review names that can cross the JSON host bridge, shaped as the
-    /// bridge delivers it, with the `detail.actual` the error must report. `NaN` and the
-    /// infinities cannot cross; `compiler_host_query_flags` shows the bridge refusing them.
+    /// bridge delivers it, with the `detail.actual` the error must report: JS `String(value)`
+    /// for a number (checked against Node), `typeof value` otherwise. `NaN` and the infinities
+    /// cannot cross; `compiler_host_query_flags` shows the bridge refusing them.
     fn invalid_counts() -> Vec<(Value, &'static str)> {
         vec![
             (json!(-1), "-1"),
@@ -131,8 +136,9 @@ mod tests {
             (json!({}), "object"),
             // Number.MAX_SAFE_INTEGER + 1: the bridge writes it as an exact u64.
             (json!(MAX_EXACT_JSON_INTEGER + 1), "9007199254740992"),
-            (json!(1e20), "1e20"),
-            (json!(f64::MAX), "1.7976931348623157e308"),
+            // Below 1e21 JS writes every digit; JSON libraries write `1e20` or `1e+20`.
+            (json!(1e20), "100000000000000000000"),
+            (json!(f64::MAX), "1.7976931348623157e+308"),
             (json!(neg_min_value()), "-5e-324"),
         ]
     }
@@ -255,27 +261,52 @@ mod tests {
             let opts = json!({ "limit": value.clone() });
             assert_eq!(count_option(opts.as_object(), "limit").unwrap(), Some(saturated(want)), "limit={value}");
         }
-        // One past the exact range in either representation, and the far ends of both.
+        // One past the exact range in either representation, and the far ends of both, each
+        // with the text JS `String()` gives the number the bridge carries (checked against
+        // Node). `max + 2` is no JS number: it reads as the nearest one, `2^53`.
         let rejected = [
-            json!(max + 1),
-            json!(max + 2),
-            json!((max + 1) as f64),
-            json!(u64::MAX),
-            json!(1e20),
-            json!(f64::MAX),
-            json!(i64::MIN),
-            json!(-1.0),
-            json!(-0.5),
-            json!(0.5),
-            json!(f64::EPSILON),
-            json!(neg_min_value()),
-            json!(f64::from_bits(1)),
+            (json!(max + 1), "9007199254740992"),
+            (json!(max + 2), "9007199254740992"),
+            (json!((max + 1) as f64), "9007199254740992"),
+            (json!(u64::MAX), "18446744073709552000"),
+            (json!(1e20), "100000000000000000000"),
+            (json!(f64::MAX), "1.7976931348623157e+308"),
+            (json!(i64::MIN), "-9223372036854776000"),
+            (json!(-1.0), "-1"),
+            (json!(-0.5), "-0.5"),
+            (json!(0.5), "0.5"),
+            (json!(f64::EPSILON), "2.220446049250313e-16"),
+            (json!(neg_min_value()), "-5e-324"),
+            (json!(f64::from_bits(1)), "5e-324"),
         ];
-        for value in rejected {
+        for (value, actual) in rejected {
             let opts = json!({ "offset": value.clone() });
             let err = count_option(opts.as_object(), "offset").expect_err(&format!("offset={value}"));
             assert_eq!(err.option, "offset");
-            assert_eq!(err.actual, value.to_string(), "offset={value}");
+            assert_eq!(err.actual, actual, "offset={value}");
+        }
+    }
+
+    /// `detail.actual` follows JS `Number::toString` across its notation thresholds, so the
+    /// native error reads like the wrapper's for any number (expected text from Node).
+    #[test]
+    fn actual_is_the_text_js_string_gives_the_number() {
+        let cases = [
+            (json!(123.456), "123.456"),
+            (json!(0.000001), "0.000001"),
+            (json!(1e-7), "1e-7"),
+            (json!(-1e-7), "-1e-7"),
+            (json!(1e21), "1e+21"),
+            (json!(1.5e21), "1.5e+21"),
+            (json!(-1.5e-10), "-1.5e-10"),
+        ];
+        for (value, actual) in cases {
+            let opts = json!({ "limit": value.clone() });
+            let err = count_option(opts.as_object(), "limit").expect_err(&format!("limit={value}"));
+            assert_eq!(err.actual, actual, "limit={value}");
+            let body: Value = serde_json::from_str(&String::from(err)).unwrap();
+            assert_eq!(body["detail"]["actual"], actual, "limit={value}");
+            assert_eq!(body["detail"]["option"], "limit");
         }
     }
 }
