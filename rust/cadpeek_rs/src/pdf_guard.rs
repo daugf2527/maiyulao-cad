@@ -156,18 +156,21 @@ pub(crate) fn preflight_page_content(
     Ok(reservation)
 }
 
-/// Decoded length of a page's `/Contents`, mirroring `Page::page_stream()` (one separator byte
-/// after each array element) without retaining the bytes. Unknown decoding costs and
-/// output exceeding the remaining budget both fail before the page stream is materialized.
+/// Decoded length of a page's `/Contents`, mirroring `Page::page_stream()` without retaining the
+/// bytes: one separator byte after each array element, an element that fails to decode skipped,
+/// and a single stream that fails to decode opening the page empty. Output exceeding the remaining
+/// budget, and filter chains whose decoding cost cannot be bounded, fail before the page stream
+/// is materialized.
 pub(crate) fn page_content_decoded_len(page: &Page<'_>, cap: usize) -> Result<usize, CadError> {
     let dict = page.raw();
     let total = if let Some(stream) = dict.get::<Stream<'_>>(CONTENTS_KEY) {
-        stream_decoded_len(&stream, cap)?
+        stream_decoded_len(&stream, cap)?.unwrap_or(0)
     } else if let Some(array) = dict.get::<Array<'_>>(CONTENTS_KEY) {
         let mut total = 0usize;
         for stream in array.filter_iter::<Stream<'_>>() {
-            let len = stream_decoded_len(&stream, cap.saturating_sub(total))?;
-            total = total.saturating_add(len).saturating_add(1);
+            if let Some(len) = stream_decoded_len(&stream, cap.saturating_sub(total))? {
+                total = total.saturating_add(len).saturating_add(1);
+            }
             if total > cap {
                 break;
             }
@@ -610,15 +613,132 @@ mod tests {
 
     #[test]
     fn content_unmeasurable_filters_fail_closed_before_decoding() {
+        let (zlib, _) = encode(b"q Q", &Enc::Zlib);
         for (data, filter) in [
             (&b"3731>"[..], " /Filter [/ASCIIHexDecode /ASCIIHexDecode]"),
-            (&b"invalid"[..], " /Filter /FlateDecode"),
-            (&b"zz~>"[..], " /Filter [/ASCII85Decode /FlateDecode]"),
+            (&b"3731>"[..], " /Filter [/ASCII85Decode /ASCIIHexDecode /FlateDecode]"),
+            (&zlib[..], " /Filter [/FlateDecode /ASCIIHexDecode]"),
+            // A valid predictor rewrites the decoded rows, which is not measured here.
+            (&zlib[..], " /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 3 >>"),
         ] {
             let pdf = one_page_pdf(&[(data, Enc::Filtered(filter))], false);
             let err = preflight_page_content(&pdf.pages()[0]).unwrap_err();
             assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit, "{filter}");
+            assert!(err.message().contains("cannot be measured"), "{filter}: {}", err.message());
         }
+    }
+
+    /// Count a page holding the stream alone and as the middle of three array elements, and check
+    /// both against hayro's own decoded page stream. `None` means hayro drops the stream.
+    fn assert_counts_like_page_stream(data: &[u8], filter: &'static str, decoded: Option<usize>) {
+        let single = one_page_pdf(&[(data, Enc::Filtered(filter))], false);
+        let array = one_page_pdf(
+            &[(b"q", Enc::Raw), (data, Enc::Filtered(filter)), (b"Q", Enc::Raw)],
+            true,
+        );
+        for (pdf, expected) in [
+            (&single, decoded.unwrap_or(0)),
+            (&array, decoded.map_or(4, |n| n + 5)),
+        ] {
+            let page = &pdf.pages()[0];
+            let counted = page_content_decoded_len(page, usize::MAX).unwrap_or_else(|e| {
+                panic!("{filter}: {}", e.message());
+            });
+            assert_eq!(counted, expected, "{filter}");
+            assert_eq!(page_stream_len(pdf), expected, "{filter}: hayro page stream");
+            let content_budget = preflight_page_content(page).expect(filter);
+            assert_eq!(content_budget.bytes(), expected, "{filter}");
+        }
+    }
+
+    #[test]
+    fn content_streams_hayro_cannot_decode_are_skipped_like_page_stream() {
+        let (zlib, _) = encode(b"q Q", &Enc::Zlib);
+        let hex_zlib: String = zlib.iter().map(|b| format!("{b:02x}")).collect();
+        let bad_hex_tail = format!("{hex_zlib}g>");
+        let cases: &[(&[u8], &'static str, Option<usize>)] = &[
+            // Not DEFLATE data at all: hayro keeps the empty output.
+            (b"invalid", " /Filter /FlateDecode", Some(0)),
+            // Refers to six bytes before its start; hayro retries against a zero window.
+            (&[131, 128, 66, 133, 64, 0], " /Filter /FlateDecode", Some(9)),
+            // A truncated literal ends the data (PDFBOX-3990), a missing EOD or repeat byte fails.
+            (&[2, b'q', b' ', b'Q', 5, b'a'], " /Filter /RunLengthDecode", Some(3)),
+            (&[2, b'q', b' ', b'Q'], " /Filter /RunLengthDecode", None),
+            (&[2, b'q', b' ', b'Q', 200], " /Filter /RunLengthDecode", None),
+            (b"", " /Filter /RunLengthDecode", None),
+            // `z` inside a group flushes the partial group first.
+            (b"Gaz~>", " /Filter /ASCII85Decode", Some(5)),
+            (b"Ga{~>", " /Filter /ASCII85Decode", None),
+            (b"Gap9`0~>", " /Filter /ASCII85Decode", None),
+            (b"uuuuu~>", " /Filter /ASCII85Decode", None),
+            (b"7g>", " /Filter /ASCIIHexDecode", None),
+            // clear, 'q', then code 300 while the next free code is 258.
+            (&[128, 28, 101, 128], " /Filter /LZWDecode", None),
+            // A leading Crypt filter is applied by `raw_data()`; a later one cannot decode.
+            (&zlib, " /Filter [/Crypt /FlateDecode]", Some(3)),
+            (&zlib, " /Filter [/FlateDecode /Crypt]", None),
+            // An unknown filter name still takes its DecodeParms slot.
+            (&zlib, " /Filter [/Foo /FlateDecode] /DecodeParms [<< /Predictor 12 >> null]", Some(3)),
+            (&zlib, " /Filter [/Foo /FlateDecode] /DecodeParms [null << /Predictor 99 >>]", None),
+            (&zlib, " /Filter /FlateDecode /DecodeParms << /Predictor 2 /BitsPerComponent 3 >>", None),
+            (&[0xFF, 0xD8], " /Filter /DCTDecode", None),
+            (b"q", " /F (external.bin)", None),
+            (bad_hex_tail.as_bytes(), " /Filter [/ASCIIHexDecode /FlateDecode]", None),
+        ];
+        for &(data, filter, decoded) in cases {
+            assert_counts_like_page_stream(data, filter, decoded);
+        }
+    }
+
+    #[test]
+    fn content_truncated_or_corrupt_flate_keeps_the_partial_output_like_page_stream() {
+        let body = b"0 0 m 10 10 l S\n".repeat(4000);
+        let (zlib, _) = encode(&body, &Enc::Zlib);
+        let (deflate, _) = encode(&body, &Enc::BareDeflate);
+        let mut corrupt = zlib.clone();
+        let middle = corrupt.len() / 2;
+        corrupt[middle..middle + 16].fill(0xFF);
+        let truncated_hex: String = zlib[..zlib.len() / 2].iter().map(|b| format!("{b:02x}")).collect();
+        for (data, filter) in [
+            (&zlib[..zlib.len() / 2], " /Filter /FlateDecode"),
+            (&deflate[..deflate.len() / 3], " /Filter /FlateDecode"),
+            (&corrupt[..], " /Filter /FlateDecode"),
+            (truncated_hex.as_bytes(), " /Filter [/ASCIIHexDecode /FlateDecode]"),
+        ] {
+            let pdf = one_page_pdf(&[(data, Enc::Filtered(filter))], false);
+            let counted = page_content_decoded_len(&pdf.pages()[0], usize::MAX).expect(filter);
+            assert!(counted > 0 && counted < body.len(), "{filter}: {counted}");
+            assert_eq!(counted, page_stream_len(&pdf), "{filter}");
+        }
+
+        // Partial output still counts against the budget.
+        let bomb = vec![b' '; 32 * MIB];
+        let (zlib, _) = encode(&bomb, &Enc::Zlib);
+        let pdf = one_page_pdf(&[(&zlib[..zlib.len() * 3 / 4], Enc::Filtered(" /Filter /FlateDecode"))], false);
+        let err = page_content_decoded_len(&pdf.pages()[0], MIB).unwrap_err();
+        assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit);
+        let counted: usize = err.message().split_whitespace()
+            .find_map(|w| w.parse().ok()).expect("byte count");
+        assert!(counted > MIB && counted <= MIB + INFLATE_COUNT_WINDOW, "{}", err.message());
+    }
+
+    #[test]
+    fn content_wrapper_failure_drops_the_stream_even_when_its_codec_output_is_oversized() {
+        // hayro decodes the whole hex envelope before inflating, so the bad tail drops the
+        // stream and the 4 MiB inflation never happens.
+        let (zlib, _) = encode(&vec![b' '; 4 * MIB], &Enc::Zlib);
+        let hex: String = zlib.iter().map(|b| format!("{b:02x}")).collect();
+        let bad = format!("{hex}g>");
+        let enc = Enc::Filtered(" /Filter [/ASCIIHexDecode /FlateDecode]");
+        let pdf = one_page_pdf(&[(bad.as_bytes(), enc)], false);
+        assert_eq!(page_content_decoded_len(&pdf.pages()[0], 1024).expect("dropped"), 0);
+        assert_eq!(page_stream_len(&pdf), 0);
+
+        let good = format!("{hex}>");
+        let enc = Enc::Filtered(" /Filter [/ASCIIHexDecode /FlateDecode]");
+        let pdf = one_page_pdf(&[(good.as_bytes(), enc)], false);
+        let err = page_content_decoded_len(&pdf.pages()[0], 1024).unwrap_err();
+        assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit);
     }
 
     #[test]
@@ -768,5 +888,58 @@ mod tests {
         let aff = Affine::new([100.0 / 4367.0, 0.0, 0.0, -100.0 / 3214.0, 50.0, 100.0]);
         let area = image_rect_intersection_area(aff, 4367.0, 3214.0, page);
         assert!((area - 5000.0).abs() < 1e-4, "expected 5000.0, got {area}");
+    }
+
+    #[test]
+    fn content_count_matches_page_stream_on_generated_filter_inputs() {
+        // Deterministic xorshift input: valid, truncated, and garbled payloads behind every
+        // measured filter shape. Each one counted must match hayro's decoded page stream.
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let body = b"0 0 m 10 10 l S q 1 0 0 1 5 5 cm Q\n".repeat(300);
+        let (zlib, _) = encode(&body, &Enc::Zlib);
+        let hex: String = zlib.iter().map(|b| format!("{b:02x}")).collect();
+        let alphabet = b"!uz~>0123456789abcdefABCDEFg \n";
+        let filters = [
+            " /Filter /FlateDecode",
+            " /Filter /LZWDecode",
+            " /Filter /RunLengthDecode",
+            " /Filter /ASCII85Decode",
+            " /Filter /ASCIIHexDecode",
+            " /Filter [/ASCIIHexDecode /FlateDecode]",
+            " /Filter [/ASCII85Decode /LZWDecode]",
+            " /Filter [/RunLengthDecode /FlateDecode]",
+            " /Filter [/ASCIIHexDecode /LZWDecode] /DecodeParms [null << /EarlyChange 0 >>]",
+        ];
+        for i in 0..6000 {
+            let filter = filters[i % filters.len()];
+            let mut data: Vec<u8> = match i % 4 {
+                0 => zlib.clone(),
+                1 => hex.as_bytes().to_vec(),
+                2 => (0..next() % 300).map(|_| next() as u8).collect(),
+                _ => (0..next() % 300).map(|_| alphabet[(next() % 30) as usize]).collect(),
+            };
+            if !data.is_empty() {
+                match next() % 4 {
+                    0 => data.truncate(next() as usize % data.len()),
+                    1 => {
+                        for _ in 0..3 {
+                            let at = next() as usize % data.len();
+                            data[at] = next() as u8;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let pdf = one_page_pdf(&[(b"q", Enc::Raw), (&data, Enc::Filtered(filter))], true);
+            let counted = page_content_decoded_len(&pdf.pages()[0], usize::MAX)
+                .unwrap_or_else(|e| panic!("case {i} {filter}: {}", e.message()));
+            assert_eq!(counted, page_stream_len(&pdf), "case {i} {filter} {data:?}");
+        }
     }
 }
