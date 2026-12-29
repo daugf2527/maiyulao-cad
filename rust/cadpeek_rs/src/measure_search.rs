@@ -459,7 +459,7 @@ pub fn measure_only_typed(
     let bounds = bbox
         .map(crate::error_classify::validate_region_bbox)
         .transpose()?;
-    let (doc, _, version) = crate::doc_loader::load_versioned_doc(path, None)?;
+    let (doc, _, version) = crate::doc_loader::load_versioned_doc_for_layout(path, layout, None)?;
     let (active, reason, _) =
         resolve_measure_layout_with_reason(&doc.doc, layout, &build_layer_states(&doc.doc))?;
     if only == "lengths" && !active.eq_ignore_ascii_case("Model") {
@@ -638,13 +638,14 @@ pub fn stats_impl_with_opts(
         Some(s) => return Err(format!("InvalidScale: --scale must be finite and > 0 (got {s})")),
         None => 1.0,
     };
-    let (cached, _, version) = crate::doc_loader::load_versioned_doc(path_str, None)?;
-    let probe = cached.probe.clone();
+    let (cached, _, version) =
+        crate::doc_loader::load_versioned_doc_for_layout(path_str, layout_arg, None)?;
     let (effective_layout, layout_selection_reason, active_layout_per_tilemode) = {
         let doc = &cached.doc;
         let layer_states = build_layer_states(doc);
         resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?
     };
+    let probe = cached.probe.for_layout(&effective_layout).into_owned();
     let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
 
     let scene = crate::scene_ir::load_scene_snapshot(

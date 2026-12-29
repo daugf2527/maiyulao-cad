@@ -65,6 +65,8 @@ pub struct ProbeInfo {
     pub pdf_has_raster_underlay: bool,
     pub pdf_is_raster_only: bool,
     pub pdf_stroked_text_suspected: bool,
+    /// Page 2 onward when a book was loaded together. Projected before serialization.
+    pub pdf_layout_scales: Arc<[crate::scale_consensus::PdfScaleResolution]>,
     pub pdf_scale_ratio: Option<f64>,
     pub pdf_scale_source: Option<&'static str>,
     pub pdf_is_nts: bool,
@@ -73,6 +75,26 @@ pub struct ProbeInfo {
 }
 
 impl ProbeInfo {
+    /// An all-pages cache entry can also satisfy single-page requests. Its primary scale
+    /// describes Model, so use the selected sheet before reporting scale or degradation.
+    pub fn for_layout(&self, layout: &str) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        if self.pdf_layout_scales.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let PdfLoadScope::SinglePage(index) = PdfLoadScope::from_layout_arg(layout) else {
+            return Cow::Borrowed(self);
+        };
+        let Some(scale) = index.checked_sub(1).and_then(|i| self.pdf_layout_scales.get(i)) else {
+            return Cow::Borrowed(self);
+        };
+        let mut probe = self.clone();
+        probe.pdf_scale_ratio = scale.ratio;
+        probe.pdf_scale_source = Some(scale.source);
+        probe.pdf_is_nts = scale.is_nts;
+        Cow::Owned(probe)
+    }
+
     pub fn attach_extra(&mut self, extra: ProbeExtra) {
         self.invalid_entity_samples
             .retain(|s| !s.starts_with('\0'));
@@ -1346,6 +1368,7 @@ pub struct PdfIngestOutcome {
     pub has_raster_underlay: bool,
     pub is_raster_only: bool,
     pub stroked_text_suspected: bool,
+    pub layout_scales: Arc<[crate::scale_consensus::PdfScaleResolution]>,
     pub scale_ratio: Option<f64>,
     pub scale_source: &'static str,
     pub is_nts: bool,
@@ -1447,6 +1470,7 @@ fn load_pdf_cad_doc_typed(
         pdf_has_raster_underlay: outcome.has_raster_underlay,
         pdf_is_raster_only: outcome.is_raster_only,
         pdf_stroked_text_suspected: outcome.stroked_text_suspected,
+        pdf_layout_scales: outcome.layout_scales,
         pdf_scale_ratio: outcome.scale_ratio,
         pdf_scale_source: Some(outcome.scale_source),
         pdf_is_nts: outcome.is_nts,

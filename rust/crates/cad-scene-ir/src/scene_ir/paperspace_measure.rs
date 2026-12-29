@@ -864,7 +864,12 @@ fn try_cached_model_scene(doc: &CadDocument, scene_ps: &NormalizedScene) -> Opti
     if scene_ps.path.is_empty() || doc.block_records.iter().any(crate::fidelity_ext::is_xref_block) {
         return None;
     }
-    if !Path::new(&scene_ps.path).is_file() {
+    // A single-page PDF snapshot has an empty Model placeholder. Never cache it
+    // as the first page when measuring independent sheets in the same process.
+    let path = Path::new(&scene_ps.path);
+    if !path.is_file() || (path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        && doc.model_space_entities().next().is_none())
+    {
         return None;
     }
     load_or_build_scene_with_rotate(&scene_ps.path, "Model", false).ok()

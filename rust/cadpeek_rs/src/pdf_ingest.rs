@@ -2662,13 +2662,8 @@ fn append_decoded_page_to_doc(
     coord_scale_override: Option<f64>,
 ) -> MaterializedPage {
     let force_model = coord_scale_override.is_some();
-    let coord_scale = coord_scale_override.unwrap_or_else(|| {
-        if decoded.page_idx == 0 {
-            decoded.scale.ratio.unwrap_or(1.0)
-        } else {
-            1.0
-        }
-    });
+    // Geometry and text arrive in paper mm on every page. Export overrides remain explicit.
+    let coord_scale = coord_scale_override.or(decoded.scale.ratio).unwrap_or(1.0);
     let layout_name = if force_model || decoded.page_idx == 0 {
         None
     } else {
@@ -2743,6 +2738,7 @@ struct PdfParallelFoldResult {
     truncated_pages: bool,
     truncated_entities: bool,
     primary_scale: PdfScaleResolution,
+    layout_scales: Vec<PdfScaleResolution>,
 }
 
 fn decode_all_pdf_pages_parallel(
@@ -2767,6 +2763,7 @@ fn decode_all_pdf_pages_parallel(
         max_raster_coverage_ratio: 0.0,
         truncated_pages: false,
         truncated_entities: false,
+        layout_scales: Vec::new(),
         primary_scale: PdfScaleResolution {
             ratio: None,
             is_nts: false,
@@ -2807,6 +2804,9 @@ fn decode_all_pdf_pages_parallel(
             let decoded = decoded_res?;
             if decoded.page_idx == 0 {
                 out.primary_scale = decoded.scale.clone();
+            } else {
+                // Batches are folded in page order. Keep metadata, never the decoded paths.
+                out.layout_scales.push(decoded.scale.clone());
             }
             let ratio = decoded.raster_coverage_ratio();
             out.max_raster_coverage_ratio = out.max_raster_coverage_ratio.max(ratio);
@@ -2850,6 +2850,7 @@ fn decode_single_pdf_page_fold(
         max_raster_coverage_ratio: 0.0,
         truncated_pages: false,
         truncated_entities: false,
+        layout_scales: Vec::new(),
         primary_scale: PdfScaleResolution {
             ratio: None,
             is_nts: false,
@@ -2888,6 +2889,27 @@ fn decode_single_pdf_page_fold(
     Ok(single)
 }
 
+/// Index the physical sheet without decoding its contents or applying the drawing scale.
+fn add_pdf_layout(doc: &mut CadDocument, page: &Page<'_>, number: usize) -> Result<(), CadError> {
+    use hayro_interpret::hayro_syntax::page::Rotation;
+
+    let name = format!("Page {number}");
+    let handle = doc.add_layout(&name).map_err(|err| CadError::invalid_args(err.to_string()))?;
+    let Some(acadrust::objects::ObjectType::Layout(layout)) = doc.objects.get_mut(&handle) else {
+        return Err(CadError::invalid_args(format!("Missing PDF layout {name}")));
+    };
+    let media = page.media_box();
+    let (mut width, mut height) = (media.width(), media.height());
+    if matches!(page.rotation(), Rotation::Horizontal | Rotation::FlippedHorizontal) {
+        std::mem::swap(&mut width, &mut height);
+    }
+    let mm_per_point = PT_TO_MM * read_page_user_unit(page);
+    layout.plot_paper_units = 1;
+    layout.paper_width = width * mm_per_point;
+    layout.paper_height = height * mm_per_point;
+    Ok(())
+}
+
 /// Load a vector PDF file via `hayro-interpret` with full page-directory indexing and either
 /// on-demand single-page decoding (`SinglePage`) or streaming `rayon` parallel batches (`AllPages`).
 pub(crate) fn load_pdf_as_cad_document_scoped(
@@ -2915,11 +2937,8 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     // Index the complete page directory (`Model` + `Page 2` .. `Page N`) upfront with zero
     // arbitrary 100-page truncation so callers can inspect the full catalog and jump directly to
     // any page via `--layout "Page N"`.
-    for page_idx in 1..total_pages {
-        let layout_name = format!("Page {}", page_idx + 1);
-        if let Err(err) = doc.add_layout(&layout_name) {
-            crate::cad_trace!("pdf_ingest.add_layout_failed", "layout" => &layout_name, "error" => format!("{err}"));
-        }
+    for (page_idx, page) in pages.iter().enumerate().skip(1) {
+        add_pdf_layout(&mut doc, page, page_idx + 1)?;
     }
 
     let mut has_dashed = false;
@@ -3007,6 +3026,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         has_raster_underlay,
         is_raster_only,
         stroked_text_suspected,
+        layout_scales: fold.layout_scales.into(),
         scale_ratio: primary_scale.ratio,
         scale_source: primary_scale.source,
         is_nts: primary_scale.is_nts,
@@ -3375,6 +3395,9 @@ pub(crate) fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64
 pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, CadError> {
     load_pdf_as_cad_document_scoped(path, PdfLoadScope::AllPages)
 }
+
+#[cfg(test)]
+mod page_units_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
