@@ -494,9 +494,9 @@ pub fn measure_only_typed(
     let q = collect_quantities(&scene, &scope, None, Some(only))?;
     let mut reasons = scene.quantity_degradations();
     let detail = if only == "layer-areas" {
-        let summary = scene_ir::compute_layer_areas(
-            &scene, &filter.into_iter().collect::<Vec<_>>(), bounds, nonplot, occluded,
-        );
+        let mut selected: Vec<_> = filter.into_iter().collect();
+        selected.sort_unstable();
+        let summary = scene_ir::compute_layer_areas(&scene, &selected, bounds, nonplot, occluded);
         reasons.extend(summary.degraded_reasons.iter().cloned());
         let reliable = !summary.loops_incomplete && !crate::has_doc_completeness_degradation(&reasons);
         MeasureOnlyDetail::LayerAreas {
@@ -653,12 +653,13 @@ fn layer_rows(
             } else {
                 loop_summary.area_certainty
             };
+            let net = loop_summary.by_layer_net_area.get(&ly_key).copied().unwrap_or_default();
             LayerStatRow {
                 layer,
                 entity_count: acc.entity_count,
                 total_length: round_sig12(acc.total_length * s_mult),
                 closed_area: (layer_areas_reliable && ly_cert.is_reliable())
-                    .then(|| round_sig12(loop_summary.by_layer_net_area.get(&ly_key).copied().unwrap_or_default() * area_scale)),
+                    .then(|| round_sig12(net * area_scale)),
                 area_certainty: ly_cert,
                 types: acc.types,
             }

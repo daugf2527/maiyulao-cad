@@ -531,6 +531,7 @@ def test_layer_spline_partition_without_trace(tmp_path, monkeypatch, angle):
     assert any(e["node"] == "area.loops_summary" and e["data"]["restitch_layers"] > 0
                for e in map(json.loads, trace.read_text().splitlines()))
     assert plain["by_layer"] == traced["by_layer"]
+    assert plain["by_layer"] == invoke(*args, "--only", "layer-areas")["by_layer"]
     assert plain["by_layer"] == invoke(*args, RAYON_NUM_THREADS="8")["by_layer"]
     areas = {row["layer"]: row["closed_area"] for row in plain["by_layer"]}
     # Area between y = (x - 50)^2 / 100 and y = 25.

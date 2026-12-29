@@ -826,6 +826,7 @@ EXAMPLES:
   maiyulao-cad measure drawing.dwg --json
   maiyulao-cad measure drawing.dwg --layer A-WALL --csv-dir ./bom_csv --json
   maiyulao-cad measure drawing.dwg --only lengths --layout Model --json
+  maiyulao-cad measure drawing.dwg --only layer-areas --layout Model --json
   maiyulao-cad measure drawing.dwg --only blocks --json
   maiyulao-cad measure drawing.dwg --loops --layer A-AREA --min-area 10.0 --json
   maiyulao-cad measure drawing.dwg --instances --block DOOR --json
