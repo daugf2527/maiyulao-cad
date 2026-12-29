@@ -471,8 +471,8 @@ struct MeasureArgs {
     /// Compare current and source-curve faces per local partition. Does not affect quantities.
     #[arg(long, requires = "json", conflicts_with = "instances")]
     mixed_faces: bool,
-    /// Skip area solving. Return grouped blocks or Model lengths for one layout.
-    #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
+    /// Return grouped blocks, Model lengths or independent Model layer areas without a whole drawing union.
+    #[arg(long, value_parser = ["blocks", "lengths", "layer-areas"], conflicts_with_all = [
         "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "xlsx", "gap_tol", "block",
     ])]
     only: Option<String>,

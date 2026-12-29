@@ -1677,6 +1677,19 @@ pub fn compute_closed_loops_with_gap_tol<'a>(
     measure_geometry(scene, layers, bbox_filter, gap_tol_opt, false, false, false)
 }
 
+/// Use the request budget for layer unions. Never populate the whole-scene cache.
+pub fn compute_layer_areas(
+    scene: &NormalizedScene,
+    layers: &[String],
+    bbox: Option<[f64; 4]>,
+    nonplot: bool,
+    occluded: bool,
+) -> LoopOverlaySummary {
+    compute_closed_loops_with_all_opts_budgeted(
+        scene, layers, bbox, None, nonplot, occluded, LoopWork::LayersOnly,
+    )
+}
+
 pub fn compute_closed_loops_with_all_opts<'a>(
     scene: &'a NormalizedScene,
     layers: &[String],
@@ -2397,6 +2410,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
 
 pub(super) enum LoopWork {
     Whole,
+    LayersOnly,
     Reserved { layers: bool, plan: Option<stitch::LinePlan> },
     WithLayers,
     NativePaper(Vec<usize>),
@@ -2452,8 +2466,7 @@ struct CompletedSpace {
     budget: spline_nodes::SamplingBudget,
     raw_loops: Vec<RawLoopWorld>,
     aliases: FxHashMap<usize, usize>,
-    net_space: f64,
-    overlay_curved: bool,
+    whole: Option<(f64, bool)>,
 }
 
 struct AreaReportScope<'a> {
@@ -2669,9 +2682,11 @@ impl LayerTotals {
                     ));
                 }
             }
-        } else if inputs.len() == 1 && inputs.values().next().is_some_and(|v| v.len() == whole_len) {
+        } else if let Some((net, curved)) = space.whole.filter(|_| {
+            inputs.len() == 1 && inputs.values().next().is_some_and(|v| v.len() == whole_len)
+        }) {
             if let Some((key, _)) = inputs.into_iter().next() {
-                self.accumulate(key, space.net_space * inv_scale2, space.overlay_curved);
+                self.accumulate(key, net * inv_scale2, curved);
             }
             return;
         }
@@ -2743,7 +2758,9 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     #[cfg(not(test))]
     let overlay_budget = OverlayBudget::default();
     let native_paper = matches!(work, LoopWork::NativePaper(_));
-    let compute_per_layer = native_paper || matches!(work, LoopWork::WithLayers | LoopWork::Reserved { layers: true, .. });
+    let layers_only = matches!(work, LoopWork::LayersOnly);
+    let compute_per_layer = native_paper || layers_only
+        || matches!(work, LoopWork::WithLayers | LoopWork::Reserved { layers: true, .. });
     let reserved = matches!(work, LoopWork::Reserved { .. });
     let norm_bbox = bbox_filter.map(normalize_bbox);
     let cont_axes = norm_bbox.map(bbox_axis_eps);
@@ -3133,6 +3150,15 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         }
         // Only the prefix belongs to the whole space. Independent layer reconstructions
         // may overlap it and must never contribute to the whole-space union or row IDs.
+        if layers_only {
+            // Keep the shared noding and exact contours, but do not compute or
+            // cache a cross-layer union. A single layer still needs its own solve.
+            completed_spaces.push(CompletedSpace {
+                scale, deferred, all_overlay_inputs, by_layer_inputs, bounds, budget,
+                raw_loops: Vec::new(), aliases: FxHashMap::default(), whole: None,
+            });
+            continue;
+        }
         let whole_len = all_overlay_inputs.len();
         crate::cad_trace!("area.before_overlay",
             "work_used" => overlay_budget.loop_work.work_used(),
@@ -3229,7 +3255,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         }
         let space = CompletedSpace {
             scale, deferred, all_overlay_inputs, by_layer_inputs,
-            bounds, budget, raw_loops, aliases, net_space, overlay_curved,
+            bounds, budget, raw_loops, aliases, whole: Some((net_space, overlay_curved)),
         };
         if compute_per_layer {
             completed_spaces.push(space);
@@ -3246,20 +3272,24 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     }
     for (_space_idx, mut space) in completed_spaces.into_iter().enumerate() {
         if !any_area_degraded && !overlay_budget.loop_work.is_exceeded() {
-            if !scene.model_clips.is_empty() && scene.active_layout.eq_ignore_ascii_case("Model") {
+            if let Some((net_space, _)) = space.whole.filter(|_| {
+                !scene.model_clips.is_empty() && scene.active_layout.eq_ignore_ascii_case("Model")
+            }) {
                 clip_area = Some(if clip_area.is_some() || space.scale != 1.0 {
                     Err("multiple_model_spaces")
                 } else {
                     source::clip_area(
                         scene, &space.all_overlay_inputs,
                         space.raw_loops.iter().map(|r| (r.inputs.clone(), &r.origins)),
-                        space.net_space, &layer_budget,
+                        net_space, &layer_budget,
                     )
                 });
             }
             layer_totals.collect(&mut space, &scope, &layer_budget);
         }
-        space.publish(&scope, &mut rows, &mut ring_buffer, _space_idx);
+        if !layers_only {
+            space.publish(&scope, &mut rows, &mut ring_buffer, _space_idx);
+        }
     }
 
     if overlay_budget.loop_work.is_cancelled() || layer_budget.loop_work.is_cancelled()
@@ -3344,7 +3374,11 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         } else {
             AreaCertainty::Exact
         };
-        (Some(total_net_area), Some(total_gross_area), None, None, certainty)
+        if layers_only {
+            (None, None, None, None, AreaCertainty::Unavailable)
+        } else {
+            (Some(total_net_area), Some(total_gross_area), None, None, certainty)
+        }
     };
     if !incomplete_layers.is_empty() && !any_area_degraded {
         let mut counts = std::collections::BTreeMap::new();
@@ -3375,6 +3409,8 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
 
     crate::cad_trace!(
         "area.loops_summary",
+        "layers_only" => layers_only,
+        "work_used" => layer_budget.loop_work.work_used(),
         "compute_per_layer" => compute_per_layer,
         "open_segs" => open_segments_processed,
         "restitch_layers" => trace_per_layer_restitch_layers,
