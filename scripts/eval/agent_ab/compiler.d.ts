@@ -201,6 +201,9 @@ declare namespace cad {
     perimeter: number; bbox: [number, number, number, number]; centroid: Pt; vertices: Pt[];
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
+  /** Native ARC and polyline arc spans count once with their analytic length.
+   *  Collinear deduplication, parallel pairing and cross-layer matching operate on straight spans.
+   *  Short arcs test their endpoint tangents against transverse straight spans on the same layer. */
   interface SegmentRelationMetrics {
     raw_count: number; raw_len: number;
     /** Short-cap **candidates**: source (pre-`bbox`) length <= `max_cap_len`. A long segment the

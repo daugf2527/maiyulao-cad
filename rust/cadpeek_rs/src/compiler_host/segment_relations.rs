@@ -1,5 +1,7 @@
 //! Pure Euclidean 2D segment relation analysis (`doc.segmentRelations(opts)`):
-//! - Optional bbox clipping (`Liang-Barsky`),
+//! - Exact native lengths for ARC and bulged polyline spans. Curves do not enter line
+//!   deduplication or pairing. Short arcs test their endpoint tangents against real lines.
+//! - Optional bbox clipping (Liang-Barsky for lines, angular intervals for curves),
 //! - Short-cap candidate separation by the segment's **native** (pre-clip) length
 //!   (`source length <= max_cap_len`). A long segment shortened only because the `bbox` cut
 //!   it stays a main segment, so per-zone lengths add up to the whole (`#880`); such cut
@@ -20,13 +22,15 @@
 //! Completely domain-agnostic: zero hardcoded layer names or physical thickness heuristics.
 
 use super::doc_handle::{parse_bbox_opt, parse_string_list};
-use super::geometry_audit::{extract_segments, scene_bbox, FlatSegment};
+use super::geometry_audit::{scene_bbox, FlatSegment};
 use crate::scene_ir::NormalizedScene;
 use crate::CadError;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
+
+mod native;
 
 #[derive(Debug, Clone)]
 struct SegVec {
@@ -83,6 +87,27 @@ struct LayerAccum {
 }
 
 impl LayerAccum {
+    fn record_span(&mut self, source: f64, len: f64, clipped: bool, max_cap_len: f64) {
+        self.raw_count += 1;
+        self.raw_len += len;
+        if clipped {
+            self.clipped_count += 1;
+            self.clipped_len += len;
+            self.clipped_src_len += source;
+        }
+        if source <= max_cap_len {
+            self.short_cap_count += 1;
+            self.short_cap_len += len;
+        } else {
+            self.main_count += 1;
+            self.main_len += len;
+            if clipped && len <= max_cap_len {
+                self.clip_short_count += 1;
+                self.clip_short_len += len;
+            }
+        }
+    }
+
     fn add(&mut self, o: &LayerAccum) {
         self.raw_count += o.raw_count;
         self.raw_len += o.raw_len;
@@ -245,6 +270,10 @@ fn clip_segment_bbox(
     ((cb[0] - ca[0]).hypot(cb[1] - ca[1]) > 1e-12).then_some((ca, cb))
 }
 
+fn is_clipped(len: f64, src_len: f64) -> bool {
+    len < src_len - 1e-9 * src_len.max(1.0)
+}
+
 fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
     let src_len = (s.x2 - s.x1).hypot(s.y2 - s.y1);
     if src_len <= 1e-12 || !src_len.is_finite() {
@@ -262,7 +291,7 @@ fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
     }
     // Relative tolerance: Liang-Barsky reproduces an uncut segment exactly (t0 = 0, t1 = 1),
     // so any shortfall beyond rounding means the window really trimmed it.
-    let clipped = len < src_len - 1e-9 * src_len.max(1.0);
+    let clipped = is_clipped(len, src_len);
     let len = if clipped { len } else { src_len };
     let (ux_raw, uy_raw) = (dx / len, dy / len);
     // Canonical orientation: `a -> b` always points along +x (or +y when vertical), so the
@@ -704,7 +733,7 @@ fn format_layer_json(acc: &LayerAccum) -> Value {
 /// count, because a closing cap joins strands across their direction.
 fn classify_cap_topology(
     segs: &[FlatSegment],
-    candidates: &[usize],
+    candidates: &[native::Cap],
     cfg: &RelationsCfg,
 ) -> Vec<CapTopology> {
     let tol = cfg.collinear_tol;
@@ -726,23 +755,25 @@ fn classify_cap_topology(
     let tree = RTree::bulk_load(items);
     candidates
         .iter()
-        .map(|&k| {
-            let Some(cap) = full[k].as_ref() else {
-                return CapTopology::Isolated;
-            };
-            let touches = |p: [f64; 2]| {
+        .map(|cap| {
+            let touches = |end: &native::End| {
+                let p = end.point;
+                let [ux, uy] = end.direction;
+                if ux == 0. && uy == 0. {
+                    return false;
+                }
                 let env = AABB::from_corners([p[0] - tol, p[1] - tol], [p[0] + tol, p[1] + tol]);
                 tree.locate_in_envelope_intersecting(env).any(|entry| {
                     let j = entry.data;
-                    let Some(other) = full[j].as_ref().filter(|_| j != k) else {
+                    let Some(other) = full[j].as_ref().filter(|_| Some(j) != cap.line_index) else {
                         return false;
                     };
-                    other.layer_low == cap.layer_low
-                        && (cap.ux * other.ux + cap.uy * other.uy).abs() < cfg.cos_tol
+                    other.layer.eq_ignore_ascii_case(&cap.layer)
+                        && (ux * other.ux + uy * other.uy).abs() < cfg.cos_tol
                         && point_segment_distance(p, other.a, other.b) <= tol
                 })
             };
-            match (touches(cap.a), touches(cap.b)) {
+            match (touches(&cap.ends[0]), touches(&cap.ends[1])) {
                 (true, true) => CapTopology::Bridged,
                 (false, false) => CapTopology::Isolated,
                 _ => CapTopology::Dangling,
@@ -762,6 +793,7 @@ fn collect_seg_vecs(
     segs: &[FlatSegment],
     cfg: &RelationsCfg,
     by_layer: Option<&mut BTreeMap<String, LayerAccum>>,
+    mut caps: Vec<native::Cap>,
 ) -> Vec<SegVec> {
     // Preserve original indices for topology queries while accumulating in canonical order.
     let mut all: Vec<_> = segs
@@ -771,43 +803,25 @@ fn collect_seg_vecs(
         .collect();
     all.sort_by(|(_, x), (_, y)| canonical_cmp(x, y).then_with(|| x.src_len.total_cmp(&y.src_len)));
     let mut main_segs = Vec::with_capacity(all.len());
-    let mut caps: Vec<(usize, SegVec)> = Vec::new();
     let mut acc_map = by_layer;
-    let has_cap_rule = cfg.max_cap_len > 0.0;
     for (idx, sv) in all {
-        let is_cap = has_cap_rule && sv.src_len <= cfg.max_cap_len;
+        let is_cap = sv.src_len <= cfg.max_cap_len;
         if let Some(map) = acc_map.as_deref_mut() {
-            let acc = map.entry(sv.layer.clone()).or_default();
-            acc.raw_count += 1;
-            acc.raw_len += sv.len;
-            if sv.clipped {
-                acc.clipped_count += 1;
-                acc.clipped_len += sv.len;
-                acc.clipped_src_len += sv.src_len;
-            }
-            if is_cap {
-                acc.short_cap_count += 1;
-                acc.short_cap_len += sv.len;
-            } else {
-                acc.main_count += 1;
-                acc.main_len += sv.len;
-                if has_cap_rule && sv.clipped && sv.len <= cfg.max_cap_len {
-                    acc.clip_short_count += 1;
-                    acc.clip_short_len += sv.len;
-                }
-            }
+            map.entry(sv.layer.clone()).or_default()
+                .record_span(sv.src_len, sv.len, sv.clipped, cfg.max_cap_len);
         }
         if is_cap {
-            caps.push((idx, sv));
+            if acc_map.is_some() {
+                caps.push(native::Cap::line(idx, &segs[idx], &sv));
+            }
         } else {
             main_segs.push(sv);
         }
     }
     if let Some(map) = acc_map {
         if !caps.is_empty() {
-            let idxs: Vec<usize> = caps.iter().map(|(i, _)| *i).collect();
-            let roles = classify_cap_topology(segs, &idxs, cfg);
-            for ((_, sv), role) in caps.iter().zip(roles) {
+            let roles = classify_cap_topology(segs, &caps, cfg);
+            for (sv, role) in caps.iter().zip(roles) {
                 let acc = map.entry(sv.layer.clone()).or_default();
                 match role {
                     CapTopology::Bridged => {
@@ -863,16 +877,18 @@ pub(super) fn eval_segment_relations(
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, CadError> {
     let cfg = parse_cfg(opts, scene)?;
-    let target_flat = extract_segments(scene, &cfg.target_layers);
+    let mut by_layer = BTreeMap::new();
+    let mut caps = Vec::new();
+    let target_flat = native::extract(scene, &cfg.target_layers, |layer, part| {
+        native::record_arc(layer, part, &cfg, &mut by_layer, &mut caps);
+    });
     let against_flat = if cfg.against_layers.is_empty() {
         Vec::new()
     } else {
-        extract_segments(scene, &cfg.against_layers)
+        native::extract(scene, &cfg.against_layers, |_, _| {})
     };
-
-    let mut by_layer: BTreeMap<String, LayerAccum> = BTreeMap::new();
-    let main_segs = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
-    let against_segs = collect_seg_vecs(&against_flat, &cfg, None);
+    let main_segs = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer), caps);
+    let against_segs = collect_seg_vecs(&against_flat, &cfg, None, Vec::new());
     Ok(summarize_relations_output(
         &main_segs,
         &against_segs,
@@ -884,6 +900,7 @@ pub(super) fn eval_segment_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod native;
 
     fn mock_flat(handle: u64, layer: &str, a: [f64; 2], b: [f64; 2]) -> FlatSegment {
         FlatSegment {
@@ -924,8 +941,8 @@ mod tests {
             same_layer_only: false,
         };
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
-        let against = collect_seg_vecs(&against_flat, &cfg, None);
+        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer), Vec::new());
+        let against = collect_seg_vecs(&against_flat, &cfg, None, Vec::new());
         let res = summarize_relations_output(&main, &against, &cfg, by_layer);
         assert!((res["raw_len"].as_f64().unwrap() - 13_900.0).abs() < 1e-6);
         assert!((res["short_cap_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
@@ -960,8 +977,8 @@ mod tests {
 
     fn relations(target: &[FlatSegment], against: &[FlatSegment], cfg: &RelationsCfg) -> Value {
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(target, cfg, Some(&mut by_layer));
-        let against = collect_seg_vecs(against, cfg, None);
+        let main = collect_seg_vecs(target, cfg, Some(&mut by_layer), Vec::new());
+        let against = collect_seg_vecs(against, cfg, None, Vec::new());
         summarize_relations_output(&main, &against, cfg, by_layer)
     }
 
@@ -1151,7 +1168,7 @@ mod tests {
             same_layer_only: false,
         };
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(&flat, &cfg, Some(&mut by_layer));
+        let main = collect_seg_vecs(&flat, &cfg, Some(&mut by_layer), Vec::new());
         summarize_relations_output(&main, &[], &cfg, by_layer)
     }
 
@@ -1375,8 +1392,8 @@ mod tests {
             same_layer_only: false,
         };
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
-        let against = collect_seg_vecs(&against_flat, &cfg, None);
+        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer), Vec::new());
+        let against = collect_seg_vecs(&against_flat, &cfg, None, Vec::new());
         let res = summarize_relations_output(&main, &against, &cfg, by_layer);
         res["against_matched_len"].as_f64().expect("against_matched_len")
     }
