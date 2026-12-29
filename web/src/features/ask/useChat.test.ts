@@ -55,7 +55,7 @@ afterEach(() => {
 })
 function open(first: Partial<Options> = {}) {
   const now: { chat: ReturnType<typeof useChat> } = { chat: undefined! }
-  let options: Options = { service: 'Anthropic', about: { docId: 'one', layout: 'Model', selected: [] }, changing: false, shown: true, ...first }
+  let options: Options = { about: { docId: 'one', layout: 'Model', selected: [] }, service: 'Anthropic', changing: false, shown: true, ...first }
   const root = createRoot(window.document.getElementById('root')!)
   /** Runs once, between a new picture of the page and the effects of it. */
   const next: { gap?: () => void } = {}
@@ -199,6 +199,20 @@ test('files go with their question, also when it is sent again, and an empty lin
   await asks()[0]!.send({ type: 'end', problem: { code: 'AI_FAILED', message: '' } })
   await act(async () => now.chat.again())
   assert.deepEqual(asks()[1]!.body.files, sent)
+})
+
+test('a question goes where the person agreed to when they sent it, and every try counts for the cost', async () => {
+  const { now, draw, ready } = open({ changing: true })
+  await ready
+  await act(async () => now.chat.send('How many?'))
+  await draw({ service: 'ai.example.com' })
+  await draw({ changing: false })
+  assert.equal(asks()[0]!.body.service, 'Anthropic')
+  await asks()[0]!.send({ type: 'end', cost: 0.5, problem: { code: 'AI_OTHER_SERVICE', message: '' } })
+  await act(async () => now.chat.again())
+  assert.equal(asks()[1]!.body.service, 'ai.example.com', 'again is a new yes')
+  await asks()[1]!.send({ type: 'end', cost: 0.25 })
+  assert.equal(now.chat.messages[0]!.cost, 0.75)
 })
 
 test('the whole file of a question is kept only while it can be sent again', async () => {

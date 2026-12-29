@@ -44,9 +44,11 @@ test('the key for the chat starts no command', () => {
   assert.deepEqual(told, ['ask', 'run line'])
 })
 
-test('a box with its own keys keeps the keyboard', () => {
+test('an open menu and a box with its own keys keep the keyboard', () => {
   const { document, KeyboardEvent } = page.window
-  document.body.insertAdjacentHTML('beforeend', '<div data-keeps-keys><button></button></div>')
+  document.body.insertAdjacentHTML('beforeend', '<div data-menu></div><div data-keeps-keys><button></button></div>')
+  press('l', 'Enter')
+  document.querySelector('[data-menu]')!.remove()
   const button = document.querySelector('[data-keeps-keys] button')!
   for (const key of ['l', 'Enter']) act(() => void button.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })))
   assert.deepEqual(told, [])

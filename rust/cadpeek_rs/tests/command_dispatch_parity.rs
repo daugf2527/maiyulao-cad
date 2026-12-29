@@ -235,6 +235,8 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         split_frames: false,
         split_frames_pdf: false,
         split_frames_png: false,
+        export_cad_dir: None,
+        cad_format: "dwg",
         shx_dir: None,
         labels_json: None,
         allow_labels_overwrite: false,

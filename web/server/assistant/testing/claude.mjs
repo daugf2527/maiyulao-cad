@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Stands in for Claude Code in the tests, so they need no plan and no network. It prints the same kinds of lines as
 // Claude Code 2.1.357, and really uses the tools. The question says how to behave.
+import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { text } from 'node:stream/consumers'
 
@@ -10,11 +11,29 @@ const log = (entry) => appendFileSync(process.env.STAND_IN_LOG, `${JSON.stringif
 const say = (line) => process.stdout.write(`${JSON.stringify(line)}\n`)
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+const signedIn = `${process.env.STAND_IN_LOG}.signed-in`
+if (args[0] === 'auth' && args[1] === 'login') {
+  log({ login: args[2], pid: process.pid })
+  console.log('If the browser did not open, visit: https://example.com/code')
+  // A person who takes their time, one who says no, and one who is quick.
+  if (process.env.STAND_IN_LOGIN === 'slow') await new Promise(() => setInterval(() => {}, 1000))
+  await wait(Number(process.env.STAND_IN_LOGIN_MS ?? 0))
+  if (process.env.STAND_IN_LOGIN === 'no') process.exit(1)
+  if (process.env.STAND_IN_LOGIN === 'browser') {
+    const browser = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { stdio: 'inherit' })
+    log({ browser: browser.pid })
+    browser.unref()
+  }
+  if (process.env.STAND_IN_LOGIN === 'nothing') process.exit(0)
+  writeFileSync(signedIn, args[2] === '--console' ? 'api_key' : 'claude.ai')
+  process.exit(0)
+}
 if (args[0] === 'auth') {
   log({ status: true, pid: process.pid })
   if (process.env.STAND_IN_STATUS === 'slow') await new Promise(() => setInterval(() => {}, 1000))
   if (process.env.STAND_IN_STATUS === 'late') await wait(600)
-  console.log(JSON.stringify({ loggedIn: process.env.STAND_IN_SIGNED_OUT !== '1' }))
+  const method = existsSync(signedIn) ? readFileSync(signedIn, 'utf8') : undefined
+  console.log(JSON.stringify({ loggedIn: method !== undefined || process.env.STAND_IN_SIGNED_OUT !== '1', authMethod: method, apiKeySource: process.env.STAND_IN_KEY_SOURCE }))
   process.exit(0)
 }
 if (args[0] === 'purge') {
@@ -139,4 +158,4 @@ if (question.includes('AT ONCE')) {
 // The second half comes only with the whole message, as from a service that sends no pieces.
 await write('There are ', 'There are 12 doors.')
 writeFileSync(sessions, [...known, id].join('\n'))
-say({ type: 'result', subtype: 'success', is_error: false, result: 'There are 12 doors.', session_id: id })
+say({ type: 'result', subtype: 'success', is_error: false, result: 'There are 12 doors.', session_id: id, total_cost_usd: 0.0312 })

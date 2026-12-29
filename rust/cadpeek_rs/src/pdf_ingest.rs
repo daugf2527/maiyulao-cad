@@ -2272,6 +2272,12 @@ fn parse_single_vp_measure(vp_dict: &Dict<'_>) -> Option<Result<(f64, f64), &'st
     Some(Ok((vp_area, c * unit_to_mm)))
 }
 
+/// Shared /VP consensus, also used to corroborate nominal printed ratios
+/// against the unrounded CAD view. Never snap the geometry to the label.
+pub(crate) fn viewport_scales_agree(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-3 * a.min(b).max(1e-12)
+}
+
 /// Resolve ISO 32000-1 §12.9 Page `/VP` -> `/Measure` (`/Subtype /RL`) rectilinear viewport
 /// scale before falling back to title-block / graphic-scale-bar text consensus.
 /// Refuses multi-scale sheets containing 2+ `/VP` entries with disagreeing scales.
@@ -2281,6 +2287,13 @@ fn resolve_pdf_page_vp_scale(
     page_dims_pt: (f64, f64),
     fallback: PdfScaleResolution,
 ) -> PdfScaleResolution {
+    if page.raw().get::<bool>(b"MaiyulaoUncalibratedFrame") == Some(true) {
+        return PdfScaleResolution {
+            ratio: None,
+            is_nts: fallback.is_nts,
+            source: "frame_viewport_uncalibrated",
+        };
+    }
     let Some(vp_arr) = page.raw().get::<Array<'_>>(b"VP") else {
         return fallback;
     };
@@ -2304,7 +2317,7 @@ fn resolve_pdf_page_vp_scale(
     }
     let min_s = vps.iter().map(|v| v.1).fold(f64::INFINITY, f64::min);
     let max_s = vps.iter().map(|v| v.1).fold(0.0_f64, f64::max);
-    if (max_s - min_s) > 1e-3 * min_s.max(1e-12) {
+    if !viewport_scales_agree(min_s, max_s) {
         return PdfScaleResolution {
             ratio: None,
             is_nts: false,
@@ -2325,6 +2338,11 @@ fn resolve_pdf_page_vp_scale(
     } else {
         fallback
     }
+}
+
+/// A viewport conflict cannot be resolved by sampling dimensions from just one detail.
+pub(crate) fn allows_dimension_scale(source: &str) -> bool {
+    !matches!(source, "frame_viewport_uncalibrated" | "multi_viewport_uncalibrated" | "anisotropic_vp_uncalibrated")
 }
 
 /// Compact, thread-transferable decoded payload for one PDF page.
@@ -2810,6 +2828,67 @@ fn decode_all_pdf_pages_parallel(
     Ok(out)
 }
 
+struct SinglePageFoldOut<'a> {
+    doc: &'a mut CadDocument,
+    known_layers: &'a mut HashSet<String>,
+    has_dashed: &'a mut bool,
+}
+
+/// Decode a single PDF page cleanly when callers only need `SinglePage` scope.
+fn decode_single_pdf_page_fold(
+    pdf: &Pdf,
+    pages: &[Page<'_>],
+    target_idx: usize,
+    entity_budget: usize,
+    settings: &InterpreterSettings,
+    out: &mut SinglePageFoldOut<'_>,
+) -> Result<PdfParallelFoldResult, CadError> {
+    let mut single = PdfParallelFoldResult {
+        total_vectors: 0,
+        total_texts: 0,
+        total_short_strokes: 0,
+        total_rasters: 0,
+        max_raster_coverage_ratio: 0.0,
+        truncated_pages: false,
+        truncated_entities: false,
+        primary_scale: PdfScaleResolution {
+            ratio: None,
+            is_nts: false,
+            source: "uncalibrated",
+        },
+    };
+    if let Some(page) = pages.get(target_idx) {
+        crate::cache_version::check_cancelled_typed()?;
+        let decoded = decode_single_pdf_page(
+            pdf,
+            page,
+            &PdfDecodeOpts {
+                page_idx: target_idx,
+                page_entity_budget: entity_budget,
+                shared_budget: None,
+                settings,
+                curve_mode: PdfCurveMode::Native,
+                materialization: PdfMaterialization::default(),
+            },
+        )?;
+        single.max_raster_coverage_ratio = decoded.raster_coverage_ratio();
+        single.total_vectors = decoded.paths.len();
+        single.total_texts = decoded.texts.len();
+        single.total_short_strokes = decoded.short_strokes;
+        single.total_rasters = decoded.raster_images;
+        single.truncated_entities = decoded.truncated_entities;
+        single.primary_scale = decoded.scale.clone();
+        append_decoded_page_to_doc(
+            out.doc,
+            out.known_layers,
+            out.has_dashed,
+            decoded,
+            None,
+        );
+    }
+    Ok(single)
+}
+
 /// Load a vector PDF file via `hayro-interpret` with full page-directory indexing and either
 /// on-demand single-page decoding (`SinglePage`) or streaming `rayon` parallel batches (`AllPages`).
 pub(crate) fn load_pdf_as_cad_document_scoped(
@@ -2849,46 +2928,18 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     known_layers.insert("0".to_string());
 
     let fold = match scope {
-        PdfLoadScope::SinglePage(target_idx) => {
-            let mut single = PdfParallelFoldResult {
-                total_vectors: 0,
-                total_texts: 0,
-                total_short_strokes: 0,
-                total_rasters: 0,
-                max_raster_coverage_ratio: 0.0,
-                truncated_pages: false,
-                truncated_entities: false,
-                primary_scale: PdfScaleResolution {
-                    ratio: None,
-                    is_nts: false,
-                    source: "uncalibrated",
-                },
-            };
-            if let Some(page) = pages.get(target_idx) {
-                crate::cache_version::check_cancelled_typed()?;
-                let decoded = decode_single_pdf_page(
-                    &pdf,
-                    page,
-                    &PdfDecodeOpts {
-                        page_idx: target_idx,
-                        page_entity_budget: entity_budget,
-                        shared_budget: None,
-                        settings: &settings,
-                        curve_mode: PdfCurveMode::Native,
-                        materialization: PdfMaterialization::default(),
-                    },
-                )?;
-                single.max_raster_coverage_ratio = decoded.raster_coverage_ratio();
-                single.total_vectors = decoded.paths.len();
-                single.total_texts = decoded.texts.len();
-                single.total_short_strokes = decoded.short_strokes;
-                single.total_rasters = decoded.raster_images;
-                single.truncated_entities = decoded.truncated_entities;
-                single.primary_scale = decoded.scale.clone();
-                append_decoded_page_to_doc(&mut doc, &mut known_layers, &mut has_dashed, decoded, None);
-            }
-            single
-        }
+        PdfLoadScope::SinglePage(target_idx) => decode_single_pdf_page_fold(
+            &pdf,
+            pages,
+            target_idx,
+            entity_budget,
+            &settings,
+            &mut SinglePageFoldOut {
+                doc: &mut doc,
+                known_layers: &mut known_layers,
+                has_dashed: &mut has_dashed,
+            },
+        )?,
         PdfLoadScope::AllPages => decode_all_pdf_pages_parallel(
             &pdf,
             pages,
@@ -2923,7 +2974,9 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         fold.total_short_strokes,
     );
     let mut primary_scale = fold.primary_scale;
-    if !is_raster_only && !primary_scale.is_nts && primary_scale.ratio.is_none() {
+    if !is_raster_only && !primary_scale.is_nts && primary_scale.ratio.is_none()
+        && allows_dimension_scale(primary_scale.source)
+    {
         let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(&doc);
         if let Some(r) = probe.ratio {
             rescale_model_entities_in_place(&mut doc, r);
@@ -3133,13 +3186,10 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let (mut scale_ratio, mut scale_source, mut coord_scale, mut insunits) = match scale_mode {
         PdfScaleMode::Paper => (None, "paper_mm", 1.0, 0_i16),
         PdfScaleMode::Fixed(s) => (Some(s), "explicit", s, 4_i16),
-        PdfScaleMode::Auto => {
-            if let Some(r) = decoded.scale.ratio {
-                (Some(r), decoded.scale.source, r, 4_i16)
-            } else {
-                (None, decoded.scale.source, 1.0, 0_i16)
-            }
-        }
+        PdfScaleMode::Auto => match decoded.scale.ratio {
+            Some(r) => (Some(r), decoded.scale.source, r, 4_i16),
+            None => (None, decoded.scale.source, 1.0, 0_i16),
+        },
     };
     let is_raster_only = page_content.is_raster_only();
     let has_raster_underlay = raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
@@ -3174,7 +3224,9 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     if use_source_identity && entity_stream_order.len() != vector_entities + text_entities {
         return Err(CadError::invalid_args("PDF materialization lost vector or text entities"));
     }
-    if scale_mode == PdfScaleMode::Auto && scale_ratio.is_none() && !is_nts && !is_raster_only {
+    if scale_mode == PdfScaleMode::Auto && scale_ratio.is_none() && !is_nts && !is_raster_only
+        && allows_dimension_scale(scale_source)
+    {
         let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(&doc);
         if let Some(r) = probe.ratio {
             rescale_model_entities_in_place(&mut doc, r);

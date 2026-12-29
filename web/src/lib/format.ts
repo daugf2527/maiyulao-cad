@@ -67,3 +67,6 @@ export function formatFor(t: Messages) {
   }
 }
 export type Format = ReturnType<typeof formatFor>
+
+/** About how many US dollars. Less than a cent is not nothing. */
+export const dollars = (value: number) => (value < 0.01 ? '< $0.01' : `≈ $${value.toFixed(2)}`)

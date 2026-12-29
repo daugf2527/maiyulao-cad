@@ -2083,6 +2083,16 @@ fn wrap_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     Some(bmp)
 }
 
+#[path = "ole_dib.rs"]
+mod ole_dib;
+
+fn decode_ole_dib(dib: &[u8]) -> Option<OleVisualPayload> {
+    let bmp = wrap_dib_as_bmp(dib)?;
+    decode_raster_image_from_bytes(&bmp, PathBuf::from("olepres.bmp"), None)
+        .ok()
+        .map(OleVisualPayload::Raster)
+}
+
 pub(crate) fn extract_ole_visual_fallback(
     ole: &acadrust::entities::Ole2Frame,
 ) -> Option<OleVisualPayload> {
@@ -2092,26 +2102,31 @@ pub(crate) fn extract_ole_visual_fallback(
     // Delegate CFB / frame-header / Ole10Native / OlePres000..2 / WMFC reassembly to upstream
     // `acadrust::entities::Ole2Frame::presentation()`, while keeping our full GDI EMF/WMF text+color
     // interpreter (`parse_emf_bytes` / `parse_wmf_bytes`).
-    match ole.presentation()? {
+    decode_ole_presentation(ole.presentation()?)
+}
+
+// Prefer the existing vector interpretation. A bitmap-only presentation has
+// no vector commands, but can still paint the entire OLE frame.
+fn decode_ole_presentation(presentation: OlePresentation) -> Option<OleVisualPayload> {
+    match presentation {
         OlePresentation::Raster(bytes) => {
             decode_raster_image_from_bytes(&bytes, PathBuf::from("ole_raster.bin"), None)
                 .ok()
                 .map(OleVisualPayload::Raster)
         }
-        OlePresentation::Dib(dib) => {
-            let bmp = wrap_dib_as_bmp(&dib)?;
-            decode_raster_image_from_bytes(&bmp, PathBuf::from("olepres.bmp"), None)
-                .ok()
-                .map(OleVisualPayload::Raster)
-        }
-        OlePresentation::Emf(emf) => parse_emf_bytes(&emf).map(OleVisualPayload::Vector),
+        OlePresentation::Dib(dib) => decode_ole_dib(&dib),
+        OlePresentation::Emf(emf) => parse_emf_bytes(&emf)
+            .map(OleVisualPayload::Vector)
+            .or_else(|| decode_ole_dib(ole_dib::emf(&emf)?)),
         OlePresentation::Wmf(wmf) => {
             let slice = if wmf.len() > 22 && wmf[0..4] == [0xD7, 0xCD, 0xC6, 0x9A] {
                 &wmf[22..]
             } else {
                 &wmf[..]
             };
-            parse_wmf_bytes(slice).map(OleVisualPayload::Vector)
+            parse_wmf_bytes(slice)
+                .map(OleVisualPayload::Vector)
+                .or_else(|| decode_ole_dib(ole_dib::wmf(slice)?))
         }
     }
 }
@@ -3449,6 +3464,29 @@ mod tests {
         assert_eq!(grid[3], vec!["", "", "99"]);
         assert_eq!(merges, &vec![[0, 0, 1, 1]]);
     }
+
+    #[test]
+    fn ole_dib_metafiles_use_raster_fallback() {
+        use super::ole_dib::tests::{make_emf, make_wmf};
+
+        let mut placeable = vec![0; 22];
+        placeable[..4].copy_from_slice(&0x9AC6_CDD7u32.to_le_bytes());
+        placeable.extend(make_wmf(1));
+        for preview in [
+            OlePresentation::Emf(make_emf()),
+            OlePresentation::Wmf(make_wmf(1)),
+            OlePresentation::Wmf(placeable),
+        ] {
+            let Some(OleVisualPayload::Raster(image)) = decode_ole_presentation(preview) else {
+                panic!("expected a decoded full-frame raster");
+            };
+            assert_eq!((image.width, image.height), (1, 1));
+            assert_eq!(image.rgba_premul[3], 255);
+            assert!(image.rgba_premul[2] > 0);
+        }
+        assert!(decode_ole_presentation(OlePresentation::Wmf(make_wmf(2))).is_none());
+    }
+
     #[test]
     fn test_dib_headerless_wrapping_and_emf_vector_fallback() {
         let mut dib = vec![0u8; 40 + 16];

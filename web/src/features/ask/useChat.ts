@@ -18,6 +18,8 @@ export type Message = {
   parts: Part[]
   state: 'running' | 'done' | 'stopped' | 'failed'
   problem?: unknown
+  /** In US dollars, with the tries before that failed. */
+  cost?: number
   resetsAt?: number
 }
 
@@ -96,8 +98,11 @@ export function useChat({ about, service, model, effort, search, changing, shown
         if (event.type === 'request-end') posting.current.delete(event.id)
         if (event.type !== 'end') change(({ parts }) => ({ parts: withEvent(parts, event) }))
         else {
-          const { problem } = event
-          change((message) => (problem ? { state: 'failed', problem: new ApiError(problem.code, problem.message), resetsAt: problem.resetsAt } : { ...withoutData(message), state: 'done' }))
+          const { problem, cost = 0 } = event
+          change((message) => {
+            const total = (message.cost ?? 0) + cost
+            return problem ? { state: 'failed', cost: total, problem: new ApiError(problem.code, problem.message), resetsAt: problem.resetsAt } : { ...withoutData(message), state: 'done', cost: total }
+          })
           return
         }
       }

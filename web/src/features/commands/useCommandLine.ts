@@ -99,7 +99,7 @@ export function useCommandLine(options: Options) {
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || event.altKey || event.isComposing) return
     // An open dialog, menu or text box keeps the keyboard to itself.
-    if (document.querySelector('dialog[open], [role=menu]')) return
+    if (document.querySelector('dialog[open], [data-menu]')) return
     if (event.target instanceof Element && event.target.closest('input, textarea, [data-keeps-keys]')) return
     const action = event.metaKey || event.ctrlKey ? onCommandKey(event) : onPlainKey(event)
     if (!action) return
