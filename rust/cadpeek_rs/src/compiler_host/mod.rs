@@ -19,7 +19,8 @@ mod segment_relations;
 mod sketch_dm;
 mod sketch_solver;
 
-use crate::command_dispatch::{canonical_query_group, QueryFlagSpec};
+use crate::command_dispatch::{canonical_query_group, QueryFlagSpec, DEFAULT_QUERY_LIMIT};
+use crate::scene_ir::PageCursor;
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
 use construction_ir::{ConstructionIr, IrNodeSpec};
 use doc_handle::{parse_bbox_opt, parse_string_list, resolve_relative, OpenDocHandle};
@@ -1137,6 +1138,32 @@ fn commit_edit_in_process(
     })
 }
 
+fn parse_usize_opt(
+    opts: Option<&Map<String, Value>>,
+    key: &str,
+) -> Result<Option<usize>, crate::CadError> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                crate::CadError::invalid_args(format!("{key} must be a nonnegative integer"))
+            }),
+    }
+}
+
+fn page_cursor(
+    opts: Option<&Map<String, Value>>,
+    default_limit: usize,
+) -> Result<PageCursor, crate::CadError> {
+    Ok(PageCursor::new(
+        parse_usize_opt(opts, "offset")?.unwrap_or(0),
+        parse_usize_opt(opts, "limit")?.unwrap_or(default_limit),
+    ))
+}
+
 pub(super) fn call_inspect_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
@@ -1150,10 +1177,7 @@ pub(super) fn call_inspect_in_process(
             .and_then(|o| o.get("recursive"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let max_files = opts
-            .and_then(|o| o.get("max_files"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
+        let max_files = parse_usize_opt(opts, "max_files")?;
         let found = crate::batch_frames::discover_project_files(
             path,
             recursive,
@@ -1278,16 +1302,8 @@ pub(super) fn call_query_in_process(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let raw_group = opts.and_then(|o| o.get("group_by")).and_then(Value::as_str);
-    let offset = opts
-        .and_then(|o| o.get("offset"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(0);
-    let limit = opts
-        .and_then(|o| o.get("limit"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(200);
+    let cursor = page_cursor(opts, DEFAULT_QUERY_LIMIT)?;
+    let PageCursor { offset, limit } = cursor;
     let expected_snapshot = opts
         .and_then(|o| o.get("snapshot_version"))
         .and_then(Value::as_str);
@@ -1341,7 +1357,6 @@ pub(super) fn call_query_in_process(
         .map_err(|e| e.to_string())?;
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
-    let cursor = crate::scene_ir::PageCursor::new(offset, limit);
     if layout.eq_ignore_ascii_case("all") {
         let opts = crate::scene_ir::QueryExecOpts {
             auto_rotate,
@@ -1389,6 +1404,7 @@ fn measure_all_layouts_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
     layers: &[String],
+    PageCursor { offset, limit }: PageCursor,
     priors: (Option<&str>, Option<f64>, bool),
 ) -> Result<Value, crate::CadError> {
     let auto_rotate = !opts
@@ -1404,16 +1420,6 @@ fn measure_all_layouts_in_process(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox"))).map_err(crate::CadError::from)?;
-    let offset = opts
-        .and_then(|o| o.get("offset"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(0);
-    let limit = opts
-        .and_then(|o| o.get("limit"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(200);
     let layout_names =
         crate::list_target_layouts_for_all_file(path).map_err(crate::CadError::from)?;
     if instances && !loops_mode {
@@ -1487,6 +1493,7 @@ pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    let cursor = page_cursor(opts, DEFAULT_QUERY_LIMIT)?;
     if let Some(args) = opts {
         match args.get("rooms") {
             Some(Value::Bool(true)) => return room_measure::measure(path, args).map_err(String::from),
@@ -1519,6 +1526,7 @@ pub(super) fn call_measure_in_process(
             path,
             opts,
             &layers,
+            cursor,
             (eff_unit.as_deref(), eff_scale, unit_from_context),
         )
         .map_err(|e| e.to_string());
@@ -1541,11 +1549,6 @@ pub(super) fn call_measure_in_process(
             .and_then(|o| o.get("no_vertices"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let limit = opts
-            .and_then(|o| o.get("limit"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(200);
         let mut out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
             path,
             layout,
@@ -1554,7 +1557,7 @@ pub(super) fn call_measure_in_process(
             bbox,
             min_area,
             include_vertices,
-            limit,
+            cursor.limit,
             eff_unit.as_deref(),
             eff_scale,
             include_nonplot,
@@ -1599,10 +1602,7 @@ pub(super) fn call_audit_in_process(
                 .and_then(|o| o.get("recursive"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-            max_files: opts
-                .and_then(|o| o.get("max_files"))
-                .and_then(Value::as_u64)
-                .map(|n| n as usize),
+            max_files: parse_usize_opt(opts, "max_files")?,
         };
         return crate::project_audit::audit_project_graph_path(p, &audit_opts)
             .map_err(|e| e.message().to_owned());
@@ -1713,6 +1713,22 @@ pub(super) fn call_note_in_process(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn numeric_options_validate_native_calls_without_the_js_wrapper() {
+        for key in ["offset", "limit", "max_files"] {
+            for bad in [json!(-1), json!(1.5), json!("2"), json!(false), json!([])] {
+                let opts = json!({ (key): bad });
+                let err = parse_usize_opt(opts.as_object(), key).unwrap_err();
+                assert!(matches!(err, crate::CadError::InvalidArgs(_)));
+                assert!(err.to_string().contains(key));
+            }
+        }
+        assert_eq!(page_cursor(None, DEFAULT_QUERY_LIMIT).unwrap().limit, 200);
+        let nulls = json!({"offset": null, "limit": null});
+        let page = page_cursor(nulls.as_object(), 100_000).unwrap();
+        assert_eq!((page.offset, page.limit), (0, 100_000));
+    }
 
     #[test]
     fn exports_stay_in_sync_with_dts_and_stdlib_ast() {

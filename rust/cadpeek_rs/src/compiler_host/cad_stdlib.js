@@ -2418,6 +2418,20 @@ class EditTransaction {
   }
 }
 
+// Check before the host JSON bridge can turn a non-finite number into null.
+function __countOptions(opts, keys) {
+  if (!opts) return {};
+  for (const key of keys) {
+    const value = opts[key];
+    if (value !== undefined && value !== null && (!Number.isInteger(value) || value < 0)) {
+      throw new CoachError("COACH_INVALID_OPTIONS", "InvalidArgs: " + key + " must be a nonnegative integer", {
+        option: key, how_to_fix: "Pass a nonnegative integer for " + key + " or omit the option."
+      });
+    }
+  }
+  return opts;
+}
+
 class DrawingDoc {
   constructor(nativeHandle) {
     this._h = nativeHandle;
@@ -2427,10 +2441,10 @@ class DrawingDoc {
   summary(opts) { return this._h.summary(opts || {}); }
   hiddenLayers() { return this._h.hiddenLayers(); }
   snapshotVersion() { return this._h.snapshotVersion(); }
-  entities(opts) { return this._h.entities(opts || {}); }
-  rawEntities(opts) { return this._h.rawEntities(opts || {}); }
+  entities(opts) { return this._h.entities(__countOptions(opts, ["offset", "limit"])); }
+  rawEntities(opts) { return this._h.rawEntities(__countOptions(opts, ["offset", "limit"])); }
   lineage(opts) { return this._h.lineage(opts || {}); }
-  texts(opts) { return this._h.texts(opts || {}); }
+  texts(opts) { return this._h.texts(__countOptions(opts, ["offset", "limit"])); }
   dimensions(opts) { return this._h.dimensions(opts || {}); }
   inserts(opts) { return this._h.inserts(opts || {}); }
   loops(opts) { return this._h.loops(opts || {}); }
@@ -2460,10 +2474,10 @@ class DrawingDoc {
     } catch (_e) {}
     return new EditTransaction(this.path, this.snapshotVersion(), units);
   }
-  inspect(opts) { return this._h.inspect(opts || {}); }
-  query(opts) { return this._h.query(opts || {}); }
-  measure(opts) { return this._h.measure(opts || {}); }
-  audit(opts) { return this._h.audit(opts || {}); }
+  inspect(opts) { return this._h.inspect(__countOptions(opts, ["max_files"])); }
+  query(opts) { return this._h.query(__countOptions(opts, ["offset", "limit"])); }
+  measure(opts) { return this._h.measure(__countOptions(opts, ["offset", "limit"])); }
+  audit(opts) { return this._h.audit(__countOptions(opts, ["max_files"])); }
   render(out, opts) { return this._h.render(out, opts || {}); }
   saveAs(out, opts) { return this._h.saveAs(out, opts || {}); }
   note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
@@ -3240,10 +3254,10 @@ return {
   },
   createHistory: createHistory,
   openHistory: openHistory,
-  inspect: function (path, opts) { return __native.inspect(path, opts || {}); },
-  query: function (path, opts) { return __native.query(path, opts || {}); },
-  measure: function (path, opts) { return __native.measure(path, opts || {}); },
-  audit: function (path, opts) { return __native.audit(path, opts || {}); },
+  inspect: function (path, opts) { return __native.inspect(path, __countOptions(opts, ["max_files"])); },
+  query: function (path, opts) { return __native.query(path, __countOptions(opts, ["offset", "limit"])); },
+  measure: function (path, opts) { return __native.measure(path, __countOptions(opts, ["offset", "limit"])); },
+  audit: function (path, opts) { return __native.audit(path, __countOptions(opts, ["max_files"])); },
   diff: function (a, b, opts) { return __native.diff(a, b, opts || {}); },
   render: function (path, out, opts) { return __native.render(path, out, opts || {}); },
   create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },

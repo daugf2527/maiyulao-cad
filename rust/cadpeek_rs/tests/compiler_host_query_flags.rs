@@ -109,3 +109,70 @@ fn room_measurement_rejects_ignored_filters_and_mixed_modes() {
         eval_plan(&format!("return doc.measure({opts});")).expect_err(opts);
     }
 }
+
+#[test]
+fn invalid_numeric_options_never_fall_back_to_the_first_page_or_all_files() {
+    let failures = eval_plan(
+        r#"
+const failures = [];
+function check(name, key, value, run) {
+  try { run(); failures.push([name, key, value, "accepted"]); }
+  catch (e) {
+    if (e.code !== "COACH_INVALID_OPTIONS" || e.name !== "CoachError" ||
+        !e.message.includes(key) || e.detail.option !== key || !e.detail.how_to_fix.includes(key))
+      failures.push([name, key, value, e.message]);
+  }
+}
+for (const bad of [-1, 1.5, "2", false, NaN, Infinity]) {
+  for (const key of ["offset", "limit"]) {
+    const opts = {};
+    opts[key] = bad;
+    check("query", key, bad, () => cad.query("plan.dxf", opts));
+    check("doc.query", key, bad, () => doc.query(opts));
+    check("measure", key, bad, () => cad.measure("plan.dxf", opts));
+    check("loops", key, bad, () => doc.measure({...opts, loops: true}));
+    check("all", key, bad, () => doc.measure({...opts, layout: "all", instances: true}));
+    check("entities", key, bad, () => doc.entities(opts));
+    check("raw", key, bad, () => doc.entities({...opts, expand_blocks: false}));
+    check("rawEntities", key, bad, () => doc.rawEntities(opts));
+    check("texts", key, bad, () => doc.texts(opts));
+  }
+  check("inspect", "max_files", bad, () => cad.inspect(".", {max_files: bad}));
+  check("audit", "max_files", bad, () => cad.audit(".", {max_files: bad}));
+}
+return failures;
+"#,
+    )
+    .expect("exercise invalid options");
+    assert_eq!(failures, json!([]));
+}
+
+#[test]
+fn valid_page_windows_keep_null_defaults_and_zero_limit_semantics() {
+    let result = eval_plan(
+        r#"
+const page = cad.query("plan.dxf", {offset: 1, limit: 2.0});
+const all = doc.query({offset: null, limit: 0});
+const rows = doc.entities({limit: null});
+return [
+  page.offset, page.returned, all.returned, rows.length,
+  doc.entities({offset: 1, limit: 0}).length,
+  doc.entities({expand_blocks: false, offset: 1, limit: 2}).length,
+  doc.texts({offset: 1}).length,
+  cad.inspect(".", {max_files: null}).files_count,
+  cad.inspect(".", {max_files: 0}).files_count
+];
+"#,
+    )
+    .expect("valid options");
+    assert_eq!(result, json!([1, 2, 6, 6, 5, 2, 0, 1, 0]));
+}
+
+#[test]
+fn uncaught_numeric_option_error_reports_the_key_and_repair() {
+    let err = eval_plan(r#"return cad.query("plan.dxf", {offset: "2"});"#).unwrap_err();
+    let body: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(body["error_code"], "COACH_INVALID_OPTIONS");
+    assert_eq!(body["detail"]["option"], "offset");
+    assert!(body["detail"]["how_to_fix"].as_str().unwrap().contains("offset"));
+}
