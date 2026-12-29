@@ -10,9 +10,7 @@ use cad_sidecar::accore_bridge::{
     AccoreBridgeError, HostKind, PluginKind,
 };
 use cad_sidecar::project_graph::ProjectGraph;
-use cad_sidecar::stroke_ocr::{
-    detect_exploded_stroke_text, StrokeOcrConfig, StrokeOcrError, StrokeOcrSidecarClient,
-};
+use cad_sidecar::stroke_ocr::{detect_exploded_stroke_text, StrokeOcrConfig};
 
 fn add_text(doc: &mut CadDocument, s: &str, x: f64, y: f64, height: f64, layer: &str) {
     let mut t = Text::new();
@@ -61,7 +59,6 @@ fn project_graph_without_registered_lexicon_is_structure_only() {
 
     let graph = ProjectGraph::from_documents(&[("S-01.dxf", &notes)]);
     assert_eq!(graph.sheets.len(), 1);
-    assert!(graph.global_design_params.is_empty(), "{:?}", graph.global_design_params);
     assert!(graph.schedule_definitions.is_empty(), "{:?}", graph.schedule_definitions);
     assert!(graph.detail_callout_links.is_empty(), "{:?}", graph.detail_callout_links);
     assert!(graph.cross_sheet_contradictions.is_empty(), "{:?}", graph.cross_sheet_contradictions);
@@ -74,7 +71,7 @@ fn project_graph_without_registered_lexicon_is_structure_only() {
 }
 
 // ============================================================================
-// 2. Dirty-CAD Stroke-OCR Detection & Stdio JSON-RPC Client Tests
+// 2. Dirty-CAD Stroke-OCR Pure-Geometry ROI Detection Tests
 // ============================================================================
 
 /// Draw a synthetic exploded block-letter glyph (e.g. "H" / "E" / "A") at `(x0, y0)` with size `w x h`.
@@ -156,58 +153,6 @@ fn test_stroke_ocr_triggers_when_low_text_and_many_short_strokes() {
     assert_eq!(diag.text_entity_count, 2);
     assert!(diag.total_short_strokes >= 50);
     assert!(!diag.candidate_text_rois.is_empty());
-}
-
-#[test]
-fn test_stroke_ocr_sidecar_stdio_jsonrpc_roundtrip() {
-    let mut doc = CadDocument::new();
-    for i in 0..13 {
-        add_exploded_glyph(&mut doc, 20.0 + (i as f64) * 5.5, 40.0, 3.5, 5.0);
-    }
-    let diag = detect_exploded_stroke_text(&doc, &StrokeOcrConfig::default());
-    assert!(diag.exploded_stroke_text_detected);
-
-    // Deterministic mock OCR sidecar using Python one-liner over stdio JSON-RPC
-    let mock_script = r#"
-import json, sys
-req = json.loads(sys.stdin.readline())
-assert req["method"] == "ocr_rois"
-results = [
-    {"roi_id": r["roi_id"], "text": "EXPLODED_TITLE_" + r["roi_id"], "confidence": 0.96, "bbox": r["bbox"]}
-    for r in req["rois"]
-]
-print(json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "results": results}), flush=True)
-"#;
-    let client = StrokeOcrSidecarClient::new(
-        "python3",
-        vec!["-c".to_string(), mock_script.to_string()],
-        Duration::from_secs(5),
-    );
-    let recovered = client
-        .recognize_rois(&diag.candidate_text_rois)
-        .expect("ocr roundtrip");
-    assert_eq!(recovered.len(), diag.candidate_text_rois.len());
-    assert_eq!(recovered[0].roi_id, "roi-0001");
-    assert_eq!(recovered[0].text, "EXPLODED_TITLE_roi-0001");
-    assert!((recovered[0].confidence - 0.96).abs() < 1e-6);
-}
-
-#[test]
-fn test_stroke_ocr_sidecar_timeout_kills_hung_process() {
-    let mut doc = CadDocument::new();
-    for i in 0..13 {
-        add_exploded_glyph(&mut doc, 20.0 + (i as f64) * 5.5, 40.0, 3.5, 5.0);
-    }
-    let diag = detect_exploded_stroke_text(&doc, &StrokeOcrConfig::default());
-    let client = StrokeOcrSidecarClient::new(
-        "python3",
-        vec!["-c".to_string(), "import time; time.sleep(10)".to_string()],
-        Duration::from_millis(150),
-    );
-    let err = client
-        .recognize_rois(&diag.candidate_text_rois)
-        .expect_err("must time out");
-    assert!(matches!(err, StrokeOcrError::Timeout(_)));
 }
 
 // ============================================================================

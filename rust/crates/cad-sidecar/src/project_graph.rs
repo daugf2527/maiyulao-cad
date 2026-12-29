@@ -3,13 +3,12 @@
 //! Scans a directory of `.dwg`/`.dxf` drawings and/or an Autodesk `.dst` sheet set
 //! (`acadrust::sheet_set::SheetSetDatabase`) to build a unified [`ProjectGraph`]:
 //! - `sheets`: per-drawing metadata (`drawing_no`, `drawing_title`, `scale`, `file_path`, `discipline`)
-//! - `global_design_params`: concrete grade, rebar grade, seismic grade, general tolerance from notes sheets
 //! - `schedule_definitions`: door/window/equipment schedule specs & quantities
 //! - `detail_callout_links` & `dangling_callout_refs`: detail index callouts (`3 / J-05`, `DETAIL 3 / A-201`)
 //! - `cross_sheet_contradictions`: equipment/parameter mismatches & schedule-vs-plan count/omission mismatches
 //!
-//! This module holds no keyword list or regex. Title metadata, discipline, sheet role, design
-//! parameters, schedules, equipment tags, detail callouts and plan tags come from the domain
+//! This module holds no keyword list or regex. Title metadata, discipline, sheet role,
+//! schedules, equipment tags, detail callouts and plan tags come from the domain
 //! layer through [`register_project_lexicon_hooks`]; when nothing is registered or domain
 //! lexicons are ablated through the shared `cad_kernel` switch, the graph is structure-only.
 
@@ -136,16 +135,6 @@ fn deserialize_null_as_empty<'de, D: serde::Deserializer<'de>>(de: D) -> Result<
     Ok(Option::<String>::deserialize(de)?.unwrap_or_default())
 }
 
-/// A project-wide engineering parameter extracted from general-notes sheets.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct GlobalDesignParam {
-    pub category: String,
-    pub name: String,
-    pub value: String,
-    pub source_sheet: String,
-    pub raw_text: String,
-}
-
 /// A door, window, or equipment definition extracted from schedule/system sheets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScheduleDefinition {
@@ -215,7 +204,6 @@ pub struct FailedSheetFile {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProjectGraph {
     pub sheets: Vec<SheetRecord>,
-    pub global_design_params: Vec<GlobalDesignParam>,
     pub schedule_definitions: Vec<ScheduleDefinition>,
     pub detail_callout_links: Vec<DetailCalloutLink>,
     pub dangling_callout_refs: Vec<DanglingCalloutRef>,
@@ -298,7 +286,7 @@ pub type DetailCallout = (String, String, String, [f64; 2]);
 ///
 /// The sidecar itself holds no keyword list or regex; without registered hooks (or with
 /// domain lexicons ablated) every sheet reduces to structure only: no drawing number or title
-/// from text, discipline `"general"`, role `"unknown"`, and empty parameter, schedule,
+/// from text, discipline `"general"`, role `"unknown"`, and empty schedule,
 /// equipment, callout, detail-label and plan-tag lists.
 #[derive(Clone, Copy)]
 pub struct ProjectLexiconHooks {
@@ -308,7 +296,6 @@ pub struct ProjectLexiconHooks {
     pub discipline: fn(&str, &str) -> String,
     /// Sheet role from `(drawing_title, texts, has_native_table)`.
     pub sheet_role: fn(&str, &[SheetText], bool) -> String,
-    pub global_params: fn(&SheetFacts<'_>) -> Vec<GlobalDesignParam>,
     pub schedule_definitions: fn(&SheetFacts<'_>) -> Vec<ScheduleDefinition>,
     pub equipment_mentions: fn(&SheetFacts<'_>) -> Vec<EquipmentMention>,
     pub detail_callouts: fn(&SheetFacts<'_>) -> Vec<DetailCallout>,
@@ -895,7 +882,6 @@ fn extract_sheet(
 /// Facts needed by cross-sheet joins only. No CAD objects or full text arrays survive.
 pub struct SheetSummary {
     record: SheetRecord,
-    params: Vec<GlobalDesignParam>,
     schedules: Vec<ScheduleDefinition>,
     equipment: Vec<EquipmentMention>,
     labels: BTreeSet<String>,
@@ -937,7 +923,6 @@ impl SheetSummary {
         let Some(lex) = project_lexicon() else {
             return Self {
                 record: sheet.record,
-                params: Vec::new(),
                 schedules: Vec::new(),
                 equipment: Vec::new(),
                 labels: BTreeSet::new(),
@@ -946,7 +931,6 @@ impl SheetSummary {
             };
         };
         let facts = sheet.facts();
-        let params = (lex.global_params)(&facts);
         let schedules = if facts.role == "schedule" || !facts.native_tables.is_empty() {
             (lex.schedule_definitions)(&facts)
         } else {
@@ -960,7 +944,7 @@ impl SheetSummary {
         };
         let labels = (lex.defined_detail_labels)(&facts);
         let callouts = (lex.detail_callouts)(&facts);
-        Self { record: sheet.record, params, schedules, equipment, labels, callouts, plan_tags }
+        Self { record: sheet.record, schedules, equipment, labels, callouts, plan_tags }
     }
 }
 
@@ -1013,7 +997,6 @@ fn join_summaries(mut extracted: Vec<SheetSummary>, dst_sheets: &[SheetRecord]) 
     let mut equipment_mentions = Vec::new();
     let mut detail_labels_by_sheet = BTreeMap::new();
     for sh in &mut extracted {
-        graph.global_design_params.append(&mut sh.params);
         graph.schedule_definitions.append(&mut sh.schedules);
         equipment_mentions.append(&mut sh.equipment);
         detail_labels_by_sheet.insert(normalize_sheet_no(&sh.record.drawing_no), std::mem::take(&mut sh.labels));

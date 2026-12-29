@@ -300,22 +300,23 @@ pub fn import_pdf_in_process(
 
     let decoded_count = outcome.vector_entities + outcome.text_entities;
     let mut recovery = crate::drawing::lineage::pdf::Recovery::default();
-    let recover_report = if recover {
+    let mut recover_report = if recover {
         Some(crate::cad_recover::run_full_pdf_recovery_for_export(
             &mut outcome,
-            matches!(scale_mode, PdfScaleMode::Auto),
             &mut recovery,
         ))
     } else {
         None
     };
-    let stroked_text_rois = if outcome.stroked_text_suspected {
-        crate::cad_recover::cluster_stroked_text_rois(
+    let stroked_text_rois = match recover_report.as_mut() {
+        // Recovery clustered the glyph strokes before its stages ran and shielded exactly those
+        // clusters; clustering the recovered page again would measure a different stroke set.
+        Some(report) => std::mem::take(&mut report.stroked_text_rois),
+        None if outcome.stroked_text_suspected => crate::cad_recover::cluster_stroked_text_rois(
             &outcome.doc,
             outcome.scale_ratio.unwrap_or(1.0),
-        )
-    } else {
-        Vec::new()
+        ),
+        None => Vec::new(),
     };
 
     let image_report = if image_mode == PdfImageMode::Sidecar && !outcome.images.is_empty() {
