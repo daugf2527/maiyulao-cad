@@ -10,7 +10,7 @@ ignore = [
     { id = "RUSTSEC-2026-0542", reason = "humantime 2.4.0 is unmaintained; no upstream fix available" },
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 proc-macro is unmaintained; no upstream fix available" },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz 0.20.1 is unmaintained (pulled by krilla 0.8.2)" },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25.1 is unmaintained (pulled by fontdue/rustybuzz)" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25.1 is unmaintained (pulled by cad-render-assets/krilla)" },
 ]
 
 [licenses]

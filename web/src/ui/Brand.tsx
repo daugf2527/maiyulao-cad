@@ -17,6 +17,10 @@ export const LoadingLogo = () => <Brand svg={loading} width={72} />
 const WORDMARKS: Record<Language, { svg: string; scale: number }> = {
   en: { svg: wordmark, scale: 1 },
   'zh-CN': { svg: wordmarkZh, scale: 0.9 },
+  ja: { svg: wordmark, scale: 1 },
+  ko: { svg: wordmark, scale: 1 },
+  ru: { svg: wordmark, scale: 1 },
+  fr: { svg: wordmark, scale: 1 },
 }
 
 /** `width` is the width of the English name. */

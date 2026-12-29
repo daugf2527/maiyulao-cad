@@ -8,41 +8,55 @@
 //! rasterizer (`LazyFont` + label de-confliction + halo + exact clip masks).
 
 use std::fmt;
+#[cfg(feature = "vello-experimental")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::str::FromStr;
+#[cfg(feature = "vello-experimental")]
 use std::sync::Arc;
 
 use serde::Serialize;
+#[cfg(feature = "vello-experimental")]
 use tiny_skia::Color as SkColor;
+#[cfg(feature = "vello-experimental")]
 use vello_cpu::color::{AlphaColor, Srgb};
+#[cfg(feature = "vello-experimental")]
 use vello_cpu::kurbo::{Affine, BezPath, Cap, Circle, Join, Point, Rect, Shape, Stroke};
+#[cfg(feature = "vello-experimental")]
 use vello_cpu::peniko::{
     ColorStop, ColorStops, Extend, Fill, Gradient, ImageAlphaType, ImageQuality, ImageSampler,
     LinearGradientPosition, RadialGradientPosition,
 };
+#[cfg(feature = "vello-experimental")]
 use vello_cpu::{
     Image, ImageSource, Level, Pixmap as VelloPixmap, PixmapMut, RasterizerSettings, RenderContext,
     RenderMode, RenderSettings, Resources, TargetInit,
 };
 
+use crate::render::RasterEmitter;
+#[cfg(feature = "vello-experimental")]
 use crate::render::{
     clamp_wide_stroke_mul, clip_polygon_f64, clip_segment_f64,
-    for_each_clipped_run, resolve_ir_dash_vec, PixelProjector, RasterEmitter, ThemeMode,
+    for_each_clipped_run, resolve_ir_dash_vec, PixelProjector, ThemeMode,
 };
+#[cfg(feature = "vello-experimental")]
 use crate::rich_ir::{
     clip_chain, GradientFillMeta, RichFillRule, RichPrimitive, StyleEntry,
 };
 
 /// Hard safety cap on canvas dimensions routed to `vello_cpu` (guards upstream `vello#2040`).
+#[cfg(feature = "vello-experimental")]
 pub const VELLO_MAX_CANVAS_DIM: u32 = 16_384;
 
 /// Minimum `RichSceneIR` primitive count for [`RenderBackend::Auto`] to choose `vello_cpu`.
+#[cfg(feature = "vello-experimental")]
 pub const VELLO_AUTO_MIN_PRIMITIVES: usize = 10_000;
 
 /// Maximum worker threads passed to `vello_cpu::RenderSettings` (guards upstream `vello#1798`).
+#[cfg(feature = "vello-experimental")]
 pub const VELLO_MAX_THREADS: usize = 8;
 
 /// Maximum text / occluder interleaving segments before falling back to `tiny-skia`.
+#[cfg(feature = "vello-experimental")]
 const VELLO_MAX_INTERLEAVE_SEGMENTS: usize = 16;
 
 /// Selectable 2D raster backend for CAD rendering.
@@ -80,8 +94,17 @@ impl FromStr for RenderBackend {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "tiny-skia" | "tiny_skia" | "tinyskia" => Ok(Self::TinySkia),
+            #[cfg(feature = "vello-experimental")]
             "vello" | "vello-cpu" | "vello_cpu" => Ok(Self::Vello),
+            #[cfg(not(feature = "vello-experimental"))]
+            "vello" | "vello-cpu" | "vello_cpu" => Err(
+                "renderer 'vello' requires the 'vello-experimental' Cargo feature (not bundled in default builds; use 'tiny-skia')"
+                    .to_string(),
+            ),
+            #[cfg(feature = "vello-experimental")]
             "auto" => Ok(Self::Auto),
+            #[cfg(not(feature = "vello-experimental"))]
+            "auto" => Ok(Self::TinySkia),
             other => Err(format!(
                 "invalid renderer '{other}' (expected 'tiny-skia', 'vello', or 'auto')"
             )),
@@ -90,6 +113,7 @@ impl FromStr for RenderBackend {
 }
 
 /// Honest reason why a `vello_cpu` render request fell back to `tiny-skia`.
+#[cfg(feature = "vello-experimental")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VelloFallbackReason {
     CanvasDimensionOutOfRange,
@@ -100,6 +124,7 @@ pub enum VelloFallbackReason {
     Panicked,
 }
 
+#[cfg(feature = "vello-experimental")]
 impl VelloFallbackReason {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -114,6 +139,7 @@ impl VelloFallbackReason {
 }
 
 /// Pure routing decision computed before allocating a `vello_cpu::RenderContext`.
+#[cfg(feature = "vello-experimental")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveBackendDecision {
     pub try_vello: bool,
@@ -121,12 +147,14 @@ pub struct EffectiveBackendDecision {
 }
 
 /// Hard dimension gate required by `#310` before entering `vello_cpu`.
+#[cfg(feature = "vello-experimental")]
 #[inline]
 pub const fn vello_canvas_dims_allowed(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && width <= VELLO_MAX_CANVAS_DIM && height <= VELLO_MAX_CANVAS_DIM
 }
 
 /// Bounded thread count for `vello_cpu::RenderSettings` (`1..=8`, fallback `4`).
+#[cfg(feature = "vello-experimental")]
 #[inline]
 pub fn vello_worker_threads() -> u16 {
     std::thread::available_parallelism()
@@ -135,6 +163,7 @@ pub fn vello_worker_threads() -> u16 {
 }
 
 /// Decide whether to execute the scene with `vello_cpu` or stay on `tiny-skia`.
+#[cfg(feature = "vello-experimental")]
 pub const fn select_effective_backend(
     requested: RenderBackend,
     width: u32,
@@ -189,6 +218,19 @@ pub(crate) fn render_ir_with_backend<'a>(
 
 /// Like [`render_ir_with_backend`], optionally compositing over an existing canvas
 /// (e.g. pre-rendered 3D Z-buffer triangles) via `TargetInit::SrcOver`.
+#[cfg(not(feature = "vello-experimental"))]
+pub(crate) fn render_ir_with_backend_composited<'a>(
+    emitter: &mut RasterEmitter<'a, '_>,
+    _requested: RenderBackend,
+    _preserve_existing_canvas: bool,
+) -> (&'static str, Option<String>) {
+    emitter.emit_all();
+    (RenderBackend::TinySkia.as_str(), None)
+}
+
+/// Like [`render_ir_with_backend`], optionally compositing over an existing canvas
+/// (e.g. pre-rendered 3D Z-buffer triangles) via `TargetInit::SrcOver`.
+#[cfg(feature = "vello-experimental")]
 pub(crate) fn render_ir_with_backend_composited<'a>(
     emitter: &mut RasterEmitter<'a, '_>,
     requested: RenderBackend,
@@ -238,6 +280,7 @@ pub(crate) fn render_ir_with_backend_composited<'a>(
     }
 }
 
+#[cfg(feature = "vello-experimental")]
 fn reset_emitter_for_fallback(emitter: &mut RasterEmitter<'_, '_>, saved_bg: Option<&[u8]>) {
     if let Some(bytes) = saved_bg {
         let dst = emitter.canvas.pixmap.data_mut();
@@ -260,13 +303,16 @@ fn reset_emitter_for_fallback(emitter: &mut RasterEmitter<'_, '_>, saved_bg: Opt
     }
 }
 
+#[cfg(feature = "vello-experimental")]
 const PENDING_TEXT_CHUNK: usize = 32;
 
+#[cfg(feature = "vello-experimental")]
 #[inline]
 fn aabbs_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
 }
 
+#[cfg(feature = "vello-experimental")]
 fn text_conservative_world_bbox(prim: &RichPrimitive, px_scale: f64) -> Option<[f64; 4]> {
     let RichPrimitive::PositionedText(d) = prim else {
         return None;
@@ -282,6 +328,7 @@ fn text_conservative_world_bbox(prim: &RichPrimitive, px_scale: f64) -> Option<[
     Some([ax - pad, ay - pad, ax + pad, ay + pad])
 }
 
+#[cfg(feature = "vello-experimental")]
 fn occluder_conservative_world_bbox(prim: &RichPrimitive, px_scale: f64) -> Option<[f64; 4]> {
     let [x0, y0, x1, y1] = prim.world_bbox()?;
     let pad = 2.0 / px_scale.max(1e-9);
@@ -292,6 +339,7 @@ fn occluder_conservative_world_bbox(prim: &RichPrimitive, px_scale: f64) -> Opti
 /// Godot-style overlap-aware painter's-order batching tracker shared by precheck & execution:
 /// queued text only forces an interleaved GPU/raster flush when a later occluder
 /// (`WipeoutMask`, `FilledContours`, `RasterQuad`) actually intersects a pending text AABB.
+#[cfg(feature = "vello-experimental")]
 struct TextOccluderTracker {
     px_scale: f64,
     pending_boxes: Vec<[f64; 4]>,
@@ -300,6 +348,7 @@ struct TextOccluderTracker {
     interleave_flushes: usize,
 }
 
+#[cfg(feature = "vello-experimental")]
 impl TextOccluderTracker {
     fn new(px_scale: f64) -> Self {
         Self {
@@ -368,6 +417,7 @@ impl TextOccluderTracker {
     }
 }
 
+#[cfg(feature = "vello-experimental")]
 fn precheck_scene_for_vello(emitter: &RasterEmitter<'_, '_>) -> Result<(), VelloFallbackReason> {
     let (w, h) = (emitter.canvas.pixmap.width(), emitter.canvas.pixmap.height());
     if !vello_canvas_dims_allowed(w, h) {
@@ -415,6 +465,7 @@ fn precheck_scene_for_vello(emitter: &RasterEmitter<'_, '_>) -> Result<(), Vello
     Ok(())
 }
 
+#[cfg(feature = "vello-experimental")]
 struct VelloStrokeOpts<'a> {
     rgb: (u8, u8, u8),
     alpha: u8,
@@ -423,6 +474,7 @@ struct VelloStrokeOpts<'a> {
     force_butt_cap: bool,
 }
 
+#[cfg(feature = "vello-experimental")]
 struct VelloDriver<'a> {
     ctx: RenderContext,
     resources: Resources,
@@ -436,6 +488,7 @@ struct VelloDriver<'a> {
     tracker: TextOccluderTracker,
 }
 
+#[cfg(feature = "vello-experimental")]
 impl<'a> VelloDriver<'a> {
     fn new(
         width: u16,
@@ -1165,6 +1218,7 @@ impl<'a> VelloDriver<'a> {
     }
 }
 
+#[cfg(feature = "vello-experimental")]
 #[inline]
 const fn to_vello_fill(rule: RichFillRule) -> Fill {
     match rule {
@@ -1173,6 +1227,7 @@ const fn to_vello_fill(rule: RichFillRule) -> Fill {
     }
 }
 
+#[cfg(feature = "vello-experimental")]
 fn render_scene_vello_inner<'a>(
     emitter: &mut RasterEmitter<'a, '_>,
     preserve_existing_canvas: bool,
@@ -1197,7 +1252,7 @@ fn render_scene_vello_inner<'a>(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vello-experimental"))]
 mod tests {
     use super::*;
     use crate::render::{render_scene, RenderSceneOpts};
@@ -1633,5 +1688,49 @@ mod tests {
             em_ov.canvas.pixmap.pixels().iter().all(|p| p.red() > 240 && p.green() > 240 && p.blue() > 240),
             "overlapping WipeoutMask must flush queued text before masking"
         );
+    }
+}
+
+#[cfg(all(test, not(feature = "vello-experimental")))]
+mod default_build_tests {
+    use super::*;
+    use crate::render::{PaletteLut, RenderResources, ThemeMode, Viewport};
+    use crate::rich_ir::build_rich_scene_ir;
+    use acadrust::entities::Line;
+    use acadrust::{CadDocument, EntityType, Vector3};
+    use std::collections::HashMap;
+    use std::path::Path;
+    use tiny_skia::Pixmap;
+
+    #[test]
+    fn default_build_rejects_vello_and_routes_auto_to_tiny_skia() {
+        assert_eq!("tiny-skia".parse::<RenderBackend>().unwrap(), RenderBackend::TinySkia);
+        assert_eq!("auto".parse::<RenderBackend>().unwrap(), RenderBackend::TinySkia);
+        let err = "vello".parse::<RenderBackend>().unwrap_err();
+        assert!(err.contains("vello-experimental"), "unexpected error: {err}");
+
+        let mut doc = CadDocument::new();
+        let mut l = Line::new();
+        l.start = Vector3::new(0.0, 50.0, 0.0);
+        l.end = Vector3::new(100.0, 50.0, 0.0);
+        doc.add_entity(EntityType::Line(l)).expect("add line");
+        let ir = build_rich_scene_ir(&doc, Path::new("default_fallback.dxf"), "Model", false, None)
+            .expect("build rich scene ir");
+        let vp = Viewport::new((0.0, 0.0, 100.0, 100.0), 64, 0.0);
+        let lut = PaletteLut::new_with_ctb(ThemeMode::Light, None);
+        let shx = crate::render::cached_shx_registry(None);
+        let pix = Pixmap::new(vp.width, vp.height).expect("pixmap");
+        let mut cache = HashMap::new();
+        let mut emitter = RasterEmitter::new(
+            RenderResources { ir: &ir, lut: &lut, shx_registry: &shx, font: None },
+            &vp,
+            pix,
+            &mut cache,
+            false,
+        );
+        let (used, fb) = render_ir_with_backend_composited(&mut emitter, RenderBackend::Vello, false);
+        assert_eq!(used, "tiny-skia");
+        assert_eq!(fb, None);
+        assert!(emitter.canvas.drawn >= 1);
     }
 }

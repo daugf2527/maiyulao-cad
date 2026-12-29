@@ -1754,7 +1754,6 @@ pub enum RenderRoute {
     Tiles,
     ExportCad,
     SplitFrames { format: SplitFramesFormat },
-    Glb,
     Pdf,
     Svg,
     Raster,
@@ -1852,7 +1851,6 @@ pub struct RenderRequest<'a> {
     pub stb_layers: Option<&'a str>,
     pub source: Option<&'a str>,
     pub preview: bool,
-    pub chord_tol: Option<f64>,
     pub close_gaps: Option<f64>,
     pub split_frames: bool,
     pub export_cad_dir: Option<&'a str>,
@@ -1889,7 +1887,7 @@ pub fn validate_split_frames_out_and_format(
         .map(|e| e.to_ascii_lowercase());
     if matches!(
         ext.as_deref(),
-        Some("pdf" | "jpg" | "jpeg" | "png" | "svg" | "glb")
+        Some("pdf" | "jpg" | "jpeg" | "png" | "svg")
     ) {
         return Err(CadError::invalid_args(format!(
             "--split-frames expects --out (-o) to be an output directory, not a file path '{out}'; use '-o <dir> --split-frames --format pdf' for per-frame PDFs and <dir>/frames_all.pdf"
@@ -1928,7 +1926,7 @@ pub fn validate_render_format_for_ext(
             return Ok(());
         }
         return Err(CadError::invalid_format(
-            "--format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb",
+            "--format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg",
         ));
     }
     match normalized.as_str() {
@@ -1964,7 +1962,6 @@ impl<'a> RenderRequest<'a> {
             (self.ctb.is_some(), "--ctb"),
             (self.font.is_some(), "--font"),
             (self.shx_dir.is_some(), "--shx-dir"),
-            (self.chord_tol.is_some(), "--chord-tol"),
             (self.epsg.is_some(), "--epsg"),
             (self.ctx.context.is_some(), "--context"),
             (self.ctx.save_context, "--save-context"),
@@ -2064,8 +2061,9 @@ impl<'a> RenderRequest<'a> {
             .map(|e| e.to_ascii_lowercase());
         validate_render_format_for_ext(ext.as_deref(), self.format)?;
         if ext.as_deref() == Some("glb") {
-            refuse_region(has_region, ".glb output")?;
-            return Ok(RenderRoute::Glb);
+            return Err(CadError::unsupported_format(
+                "3D .glb export is no longer supported; use .png, .jpg, .pdf, or .svg",
+            ));
         }
         if self
             .format
@@ -3221,7 +3219,6 @@ mod tests {
             stb_layers: None,
             source: None,
             preview: false,
-            chord_tol: None,
             close_gaps: None,
             split_frames: false,
             export_cad_dir: None,
@@ -3376,9 +3373,10 @@ mod tests {
         assert_eq!(req.validate_and_route().unwrap(), RenderRoute::Svg);
 
         req.out = "model.glb";
-        assert_eq!(req.validate_and_route().unwrap(), RenderRoute::Glb);
+        assert!(req.validate_and_route().is_err());
 
         // Format rejected for non-raster extensions
+        req.out = "sheet.pdf";
         req.format = Some("png");
         let err = req.validate_and_route().unwrap_err();
         assert_eq!(err.code(), CadErrorCode::InvalidArgs);

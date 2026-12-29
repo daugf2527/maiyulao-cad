@@ -14,6 +14,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - **`eval` 日志去重改为按原始记录判等 (`#887`)**: `console.*` 日志先按相邻原始行（含 `[warn]` / `[error]` 级别前缀）完全相等折叠计数，再压缩为预览；超过 240 字符的长行仅中段不同、或换行归一化后相同的不同记录不再被误折叠成 `[xN]`，只有真实重复才累加计数，末级截断也保留 `[xN]` 标记，条数与 2048 字节上限不变。
 - **CLI PDF 转 DWG/DXF 严格选页且拒绝无法兑现的选项 (`#898`)**: `render <in>.pdf -o <out>.dwg|.dxf` 改由共享的 `RenderRequest::validate_and_route()` 解析为 `RenderRoute::PdfImport`，不再在公共 `--bbox`/`--norm` 解析与 `cli.exit` 之前提前返回；`--layout` 只接受 `auto`（第 1 页）、`Page N` 或 `N`（`N >= 1`），`Page 0`、`Page X`、`all`、`Model` 等不再静默回退第 1 页，而是在写入前以 `INVALID_ARGS`（退出码 2）拒绝；该路径整页转换、不裁剪，`--bbox`/`--norm`（含非法值）以及 `--layer`/`--grid`/`--format`/`--save-context` 等光栅专属选项一律报错且不落盘；`flow.trajectory` 新增 `pdf_import.select`（请求与解析出的页码）、`pdf_import.region`（整页策略）与 `pdf_import.write`（实际写出页/总页数与格式）三个阶段。
 - **PDF 导入按填充规则与子路径方向生成 `HATCH` (`#897`)**：`f`/`B`/`W` 的非零绕数与 `f*`/`B*`/`W*` 的奇偶规则不再在导入时丢失。同向嵌套环（如 `36 36 216 108 re 108 54 72 72 re f`）的内环绕数为 2，现按 ISO 32000-2 §8.5.3.3 实填，`hatch_area` 由 2258.06 mm² 恢复为 2903.22 mm²；奇偶规则、反向内环、相交环、自交单环、镜像与多个不相连环均按规则解析为互不重叠的外环与孔，图案/渐变填充与裁剪路径同样携带规则。
+- **注定超出曲线求并点数预算的图更早返回 (`#801`)**：大量圆弧相互重叠时，面积求并最多分 16 批，此前要做完前 15 批才报 `conic_overlay_point_budget`。现在求并前和每批之后先按剩余轮廓的点数推算，确定放不下就立即返回；重叠后保留点很多的图仍可能做满 15 批，耗时基本不变。原因码、空面积和能算出的面积都不变。
 
 ### Web UI 算量复核
 

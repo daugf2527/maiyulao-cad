@@ -5439,7 +5439,12 @@ mod tests {
         };
         let opaque = make_doc(acadrust::types::Transparency::OPAQUE);
         let semi = make_doc(acadrust::types::Transparency::Explicit(204));
-        for backend in [RenderBackend::TinySkia, RenderBackend::Vello] {
+        let backends: &[RenderBackend] = if cfg!(feature = "vello-experimental") {
+            &[RenderBackend::TinySkia, RenderBackend::Vello]
+        } else {
+            &[RenderBackend::TinySkia]
+        };
+        for &backend in backends {
             let luma_opaque = render_min_luma(&opaque, backend);
             let luma_semi = render_min_luma(&semi, backend);
             assert!(
