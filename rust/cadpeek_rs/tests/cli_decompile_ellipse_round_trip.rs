@@ -74,7 +74,7 @@ fn redraw_keeps_distinct_radii_endpoints_and_block_parameters() {
         let js = code.as_str().expect("decompiled drawing");
         eval(ws, &format!("{js}\nd.save('b.dwg'); return true;"));
         let quantities = |file: &str| {
-            let r = run_json(&["measure", file, "--json"], ws, "measure");
+            let r = run_json(&["measure", path_str(&ws.join(file)), "--json"], ws, "measure");
             (r["total_linear_length"].clone(), r["total_net_area"].clone())
         };
         let original = quantities("a.dwg");
