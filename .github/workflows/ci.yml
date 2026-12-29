@@ -417,6 +417,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # independent 层的 tests/test_layer_contracts.py::test_upstream_dwg 会现场执行
+      # `cargo test --no-default-features --features cli --test raw_reference`，与 rust-tests
+      # 同一特性集：必须钉死同版工具链并只读复用 rust-tests 的热缓存，否则冷编译会把该层
+      # 拖过 verify_layers.py 的单层截止时间（tests/test_ci_cargo_consumers.py 守护）。
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: rust-tests-linux
+          save-if: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
