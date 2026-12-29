@@ -26,22 +26,28 @@ fn unequal_disks_share_one_area_allowance_across_workers_and_consumers() {
         std::f64::consts::PI * (r * r + s * s) - r * r * (r / d).acos() - s * s * (s / d).acos()
             + r * s;
     let mut baseline = None;
-    for (action, threads) in [
-        ("measure", "1"),
-        ("loops", "2"),
-        ("audit", "4"),
-        ("measure", "8"),
+    for (action, threads, loops_mode) in [
+        ("measure", "1", false),
+        ("measure", "2", true),
+        ("audit", "4", false),
+        ("measure", "8", false),
     ] {
         let trace = dir.path().join(format!("{action}-{threads}.trace"));
-        let output = hermetic_cmd()
-            .args([action, path_str(&file), "--layout", "Model", "--json"])
+        let mut command = hermetic_cmd();
+        command.args([action, path_str(&file), "--layout", "Model"]);
+        if loops_mode {
+            command.arg("--loops");
+        }
+        let output = command
+            .arg("--json")
             .env("MAIYULAO_TRACE_JSONL", &trace)
             .env("RAYON_NUM_THREADS", threads)
             .output()
             .unwrap();
         assert!(
             output.status.success(),
-            "{}",
+            "action={action} threads={threads} stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
