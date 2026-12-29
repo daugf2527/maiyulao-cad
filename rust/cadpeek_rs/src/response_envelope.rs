@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::advanced_tables::{DiagonalHeaderInfo, OleTableItem, StitchedTableItem};
-use crate::batch_frames::{FrameInfo, FramesOutput, SubViewRegion};
+use crate::batch_frames::{FrameInfo, FrameReviewCandidate, FramesOutput, SubViewRegion};
 use crate::block_defs::BlockDefinitionOut;
 use crate::dim_audit::{DimAnchorAnomaly, DimChainAnomaly};
 use crate::dimensions_scale::{
@@ -163,6 +163,8 @@ pub struct InspectFramesSection<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub degraded_reasons: Option<&'a [String]>,
     pub frames: &'a [FrameInfo],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub frame_review_candidates: &'a [FrameReviewCandidate],
 }
 
 impl<'a> InspectFramesSection<'a> {
@@ -179,6 +181,7 @@ impl<'a> InspectFramesSection<'a> {
                 .degraded
                 .then_some(fr.degradation.degraded_reasons.as_slice()),
             frames: fr.frames.as_slice(),
+            frame_review_candidates: fr.frame_review_candidates.as_slice(),
         }
     }
 }
