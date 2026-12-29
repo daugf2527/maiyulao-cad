@@ -120,10 +120,14 @@ return { ok: true };
         assert_eq!(std_style.big_font_file, "gbcbig.shx", "{name} big_font_file");
     }
 
+    // The retired `frames` alias is served by the canonical `render --export-cad-dir` route
+    // (`-o` is only written for --split-frames / PDF outputs, never for a CAD-only split).
     let cad_dir = ws.join("frames_cad");
     let frames_out = cli(&[
-        "frames",
+        "render",
         pdf_path.to_str().unwrap(),
+        "-o",
+        ws.join("frames_unused_out").to_str().unwrap(),
         "--export-cad-dir",
         cad_dir.to_str().unwrap(),
         "--cad-format",
@@ -132,8 +136,19 @@ return { ok: true };
     ]);
     assert!(
         frames_out.status.success(),
-        "frames --export-cad-dir failed: {}",
+        "render --export-cad-dir failed: {}",
         String::from_utf8_lossy(&frames_out.stderr)
+    );
+    let frames_json: Value =
+        serde_json::from_slice(&frames_out.stdout).expect("render --export-cad-dir JSON");
+    assert_eq!(frames_json["ok"], json!(true), "{frames_json}");
+    assert!(
+        frames_json["frame_count"].as_u64().unwrap_or(0) >= 1,
+        "expected at least one detected frame: {frames_json}"
+    );
+    assert!(
+        !ws.join("frames_unused_out").exists(),
+        "a CAD-only split must not create the unused -o target"
     );
     let exported_dwgs: Vec<_> = fs::read_dir(&cad_dir)
         .unwrap()
