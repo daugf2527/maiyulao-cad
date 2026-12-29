@@ -239,6 +239,15 @@ def _print_ledger_table(report: dict[str, Any]) -> None:
             brief = ", ".join(f"{s['id']}({s['status']})" for s in samples[:4])
             more = f" ...+{len(samples) - 4}" if len(samples) > 4 else ""
             print(f"  * [{dim}] 非满分明细(保留分母): {brief}{more}")
+    structure = (report["dimensions"].get("pdf-dwg") or {}).get("structure_recovery") or {}
+    for variant, row in (structure.get("summary") or {}).items():
+        if not row["samples"]:
+            continue
+        lost = ", ".join(f"{m}={n}" for m, n in row["mismatch"].items() if n) or "-"
+        print(
+            f"  * [pdf-dwg 结构恢复/{variant}] 结构等价 {row['equivalent']}/{row['samples']} | "
+            f"源身份可用 {row['identity_available']} | 出错 {row['errors']} | 不一致: {lost}"
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
