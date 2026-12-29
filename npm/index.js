@@ -167,11 +167,7 @@ function inspect(file, extraArgs = []) {
 }
 
 function search(file, pattern, extraArgs = []) {
-  // Stay on the hidden `search` verb until `query --text` reaches parity: `query` returns scene-entity
-  // rows (no source/x/y/suggested_bbox), skips table cells and design notes, and defaults to
-  // --limit 200 instead of 100. Migrating would silently change the SDK's search() result shape.
-  // Search strings such as "-A" are CAD label text, not CLI options, hence the `--` separator.
-  return JSON.parse(run(["search", "--json", ...extraArgs, drawingPathArg(file), "--", pattern]));
+  return JSON.parse(run(["query", drawingPathArg(file), `--text=${pattern}`, "--json", ...extraArgs]));
 }
 
 function crop(file, outputPath, extraArgs = []) {
@@ -180,13 +176,9 @@ function crop(file, outputPath, extraArgs = []) {
 
 function exportPdf(file, outputPath, extraArgs = []) {
   const splitFrames = extraArgs.includes("--split-frames");
-  // `render` routes on the output extension: only `.pdf` yields a PDF and every other name falls back
-  // to a raster image. exportPdf() promises a PDF, so non-.pdf single-file outputs keep the `pdf` verb.
-  if (!splitFrames && path.extname(String(outputPath)).toLowerCase() !== ".pdf") {
-    return run(["pdf", drawingPathArg(file), "-o", drawingPathArg(outputPath), ...extraArgs]);
-  }
+  const hasFormat = extraArgs.some(a => a === "--format" || a.startsWith("--format="));
   const args = ["render", drawingPathArg(file), "-o", drawingPathArg(outputPath)];
-  if (splitFrames && !extraArgs.some(a => a === "--format" || a.startsWith("--format="))) {
+  if (!hasFormat && (splitFrames || path.extname(String(outputPath)).toLowerCase() !== ".pdf")) {
     args.push("--format", "pdf");
   }
   return run([...args, ...extraArgs]);

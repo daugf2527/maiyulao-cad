@@ -98,91 +98,6 @@ pub(super) fn printed_scale(s: &str) -> Option<&str> {
     Some(&s[start..end])
 }
 
-/// `\b(C(?:15|20|25|30|35|40|45|50|55|60|65|70|75|80))\b`, every match.
-pub(super) fn concrete_grades(s: &str) -> Vec<&str> {
-    const GRADES: [&str; 14] =
-        ["15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80"];
-    find_iter(s, |i| {
-        if !ascii_boundary(s, i) {
-            return None;
-        }
-        let (_, end) = first_lit(s, lit(s, i, "C")?, &GRADES, false)?;
-        ascii_boundary(s, end).then(|| (&s[i..end], end))
-    })
-}
-
-/// `\b(HPB300|HRB335|HRB400E?|HRB500E?|CRB550|CRB600H)\b`, every match.
-pub(super) fn rebar_grades(s: &str) -> Vec<&str> {
-    const GRADES: [&str; 8] =
-        ["HPB300", "HRB335", "HRB400E", "HRB400", "HRB500E", "HRB500", "CRB550", "CRB600H"];
-    find_iter(s, |i| {
-        if !ascii_boundary(s, i) {
-            return None;
-        }
-        GRADES
-            .iter()
-            .filter_map(|g| lit(s, i, g))
-            .find(|&e| ascii_boundary(s, e))
-            .map(|e| (&s[i..e], e))
-    })
-}
-
-/// `抗震等级[：:\s为]*([特一二三四]级)`
-pub(super) fn seismic_grade_zh(s: &str) -> Option<&str> {
-    find(s, |i| {
-        let gap = lit(s, i, "抗震等级")?;
-        let (grade, _) = run(s, gap, |c| matches!(c, '：' | ':' | '为') || c.is_whitespace(), usize::MAX);
-        let (level, n) = run(s, grade, |c| matches!(c, '特' | '一' | '二' | '三' | '四'), 1);
-        let end = lit(s, level, "级").filter(|_| n == 1)?;
-        Some(&s[grade..end])
-    })
-}
-
-/// `(?i)SEISMIC\s+(?:DESIGN\s+)?(?:GRADE|CATEGORY|CLASS)\s*[:=]?\s*([A-E1-4]+)`
-pub(super) fn seismic_grade_en(s: &str) -> Option<&str> {
-    find(s, |i| {
-        let ws1 = lit_ci(s, i, "SEISMIC")?;
-        let after = skip_ws(s, ws1);
-        if after == ws1 {
-            return None;
-        }
-        let design = lit_ci(s, after, "DESIGN").and_then(|e| {
-            let w = skip_ws(s, e);
-            (w > e).then_some(w)
-        });
-        let kind_at = |j: usize| first_lit(s, j, &["GRADE", "CATEGORY", "CLASS"], true).map(|(_, e)| e);
-        let kind_end = design.and_then(kind_at).or_else(|| kind_at(after))?;
-        let start = label_sep(s, kind_end, &[':', '='], false)?;
-        let (end, n) = run(s, start, |c| matches!(c.to_ascii_uppercase(), 'A'..='E' | '1'..='4'), usize::MAX);
-        (n > 0).then(|| &s[start..end])
-    })
-}
-
-/// `(?i)\b(GB/T\s*1804-[fmcv]|ISO\s*2768-[fmcv][HKL]?)\b`, every match.
-pub(super) fn general_tolerances(s: &str) -> Vec<&str> {
-    let class = |j: usize| char_at(s, j).filter(|c| matches!(c.to_ascii_lowercase(), 'f' | 'm' | 'c' | 'v'));
-    find_iter(s, |i| {
-        if !ascii_boundary(s, i) {
-            return None;
-        }
-        let gb = || -> Option<usize> {
-            let j = lit_ci(s, skip_ws(s, lit_ci(s, i, "GB/T")?), "1804-")?;
-            let e = j + class(j)?.len_utf8();
-            ascii_boundary(s, e).then_some(e)
-        };
-        let iso = || -> Option<usize> {
-            let j = lit_ci(s, skip_ws(s, lit_ci(s, i, "ISO")?), "2768-")?;
-            let e = j + class(j)?.len_utf8();
-            let hkl = char_at(s, e)
-                .filter(|c| matches!(c.to_ascii_uppercase(), 'H' | 'K' | 'L') || *c == '\u{212A}')
-                .map(|c| e + c.len_utf8());
-            hkl.filter(|&h| ascii_boundary(s, h)).or_else(|| ascii_boundary(s, e).then_some(e))
-        };
-        let end = gb().or_else(iso)?;
-        Some((&s[i..end], end))
-    })
-}
-
 /// `^(FM|M|C|GM|LM|ML|MC|D-|W-)(\d{2,4}[A-Za-z]?)$`: (prefix, code).
 pub(super) fn door_window_code(s: &str) -> Option<(&str, &str)> {
     const PREFIXES: [&str; 9] = ["FM", "M", "C", "GM", "LM", "ML", "MC", "D-", "W-"];
@@ -423,9 +338,6 @@ mod tests {
     #[test]
     fn tokens_next_to_cjk_text_match_with_ascii_boundaries() {
         assert_eq!(printed_scale("比例1:100"), Some("1:100"));
-        assert_eq!(concrete_grades("采用C35混凝土，垫层为C20"), vec!["C35", "C20"]);
-        assert_eq!(rebar_grades("钢筋HRB400E级"), vec!["HRB400E"]);
-        assert_eq!(general_tolerances("未注公差按GB/T 1804-m执行"), vec!["GB/T 1804-m"]);
         assert_eq!(equipment_tag("设1#TR变压器"), Some("1#TR"));
         assert_eq!(equipment_specs("设1#TR变压器630kVA一台"), vec![("1#TR", "630kVA")]);
         assert_eq!(dimension_pair("洞口900x2100高"), Some(("900", "2100")));
@@ -443,27 +355,20 @@ mod tests {
 
     #[test]
     fn longer_identifiers_are_not_tokens() {
-        assert!(concrete_grades("XC35 C350 C35_").is_empty());
-        assert!(rebar_grades("HRB4000 AHRB400").is_empty());
         assert_eq!(plan_door_window_tag("M10210 AM1021 M1021A"), Some("M1021A"));
         assert_eq!(equipment_tag("ABCDE-12"), None);
         assert_eq!(dimension_pair("12345x2100"), None);
         assert_eq!(equipment_rating("50kVAX"), None);
-        assert!(general_tolerances("GB/T 1804-mx").is_empty());
     }
 
     #[test]
     fn long_s_and_kelvin_fold_under_case_insensitive_patterns() {
         assert_eq!(printed_scale("\u{17F}CALE 1:50"), Some("1:50"));
         assert_eq!(equipment_rating("10 \u{212A}VA"), Some("10 \u{212A}VA"));
-        // The Kelvin sign is not an ASCII word character, so the boundary falls before it.
-        assert_eq!(general_tolerances("ISO 2768-m\u{212A}"), vec!["ISO 2768-m"]);
-        assert_eq!(general_tolerances("ISO 2768-mK"), vec!["ISO 2768-mK"]);
     }
 
     #[test]
     fn full_width_digits_are_digits_but_not_ascii_word_characters() {
-        assert_eq!(concrete_grades("１C35"), vec!["C35"]);
         // No ASCII word character on either side of a full-width run: no boundary inside it.
         assert_eq!(printed_scale("比例 1:１００"), None);
         assert_eq!(printed_scale("比例1:5０"), Some("1:5"));
@@ -500,11 +405,6 @@ mod tests {
         let re_no = re(r"(?i)^(?:图\s*号|DWG\.?\s*NO\.?|DRAWING\s*NO\.?|SHEET\s*NO\.?)\s*[:：=]?\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,24})");
         let re_title = re(r"(?i)^(?:图\s*名|DRAWING\s*TITLE|SHEET\s*TITLE|TITLE)\s*[:：=]\s*(.+)");
         let re_scale = re(r"(?i)^(?:比\s*例|SCALE)\s*[:：=]?\s*(?-u:\b)(1\s*:\s*\d+(?:\.\d+)?|\d+\s*:\s*1)(?-u:\b)");
-        let re_conc = re(r"(?-u:\b)(C(?:15|20|25|30|35|40|45|50|55|60|65|70|75|80))(?-u:\b)");
-        let re_rebar = re(r"(?-u:\b)(HPB300|HRB335|HRB400E?|HRB500E?|CRB550|CRB600H)(?-u:\b)");
-        let re_szh = re(r"抗震等级[：:\s为]*([特一二三四]级)");
-        let re_sen = re(r"(?i)SEISMIC\s+(?:DESIGN\s+)?(?:GRADE|CATEGORY|CLASS)\s*[:=]?\s*([A-E1-4]+)");
-        let re_tol = re(r"(?i)(?-u:\b)(GB/T\s*1804-[fmcv]|ISO\s*2768-[fmcv][HKL]?)(?-u:\b)");
         let re_dw = re(r"^(FM|M|C|GM|LM|ML|MC|D-|W-)(\d{2,4}[A-Za-z]?)$");
         let re_eq = re(r"(?-u:\b)(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)(?-u:\b)");
         let re_dim = re(r"(?-u:\b)(\d{3,4})\s*[xX×*]\s*(\d{3,4})(?-u:\b)");
@@ -545,11 +445,6 @@ mod tests {
             assert_eq!(first(&re_no, s), own(drawing_no(s)), "drawing_no {s:?}");
             assert_eq!(first(&re_title, s), own(drawing_title(s)), "drawing_title {s:?}");
             assert_eq!(first(&re_scale, s), own(printed_scale(s)), "printed_scale {s:?}");
-            assert_eq!(all(&re_conc, s), owns(concrete_grades(s)), "concrete_grades {s:?}");
-            assert_eq!(all(&re_rebar, s), owns(rebar_grades(s)), "rebar_grades {s:?}");
-            assert_eq!(first(&re_szh, s), own(seismic_grade_zh(s)), "seismic_grade_zh {s:?}");
-            assert_eq!(first(&re_sen, s), own(seismic_grade_en(s)), "seismic_grade_en {s:?}");
-            assert_eq!(all(&re_tol, s), owns(general_tolerances(s)), "general_tolerances {s:?}");
             assert_eq!(pair(&re_dw, s), own2(door_window_code(s)), "door_window_code {s:?}");
             assert_eq!(first(&re_eq, s), own(equipment_tag(s)), "equipment_tag {s:?}");
             assert_eq!(pair(&re_dim, s), own2(dimension_pair(s)), "dimension_pair {s:?}");

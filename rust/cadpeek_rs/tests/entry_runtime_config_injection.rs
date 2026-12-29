@@ -3,7 +3,7 @@
 //! CLI 子进程黑盒测试；PyO3 入口见 tests/test_python_runtime.py。
 //! 漏掉注入时开关会静默失效，因此用真实子进程验证环境变量确实生效：
 //! - 词表消融：title_block-iso.dwg 默认识别出 title_block，任一消融变量置真后为 null；
-//! - OCR sidecar：炸开的笔画文字在未配置时报 sidecar_not_configured，主名与旧名都能启用。
+//! - 炸开笔画文字：inspect 仅输出纯几何 ROI 检测结果，不再拉起外置 OCR 子进程或返回 ocr_status。
 //! 子进程清除所有 CADPEEK_* / MAIYULAO_* 变量后只设置用例需要的变量。
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -81,17 +81,20 @@ fn write_exploded_text_dxf(path: &Path) {
     std::fs::write(path, dxf).expect("write exploded text dxf");
 }
 
-/// 指向不存在的程序即可区分"已配置但启动失败"与"未配置"，无需真实 OCR 程序
+/// 炸开的笔画文字仅返回纯几何 ROI 诊断字段，不再包含外置 OCR 子进程字段。
 #[test]
-fn ocr_sidecar_accepts_primary_and_legacy_variable() {
+fn inspect_reports_pure_geometric_exploded_stroke_rois_without_ocr_sidecar() {
     let tmp = hermetic_tempdir();
     let file = tmp.path().join("exploded.dxf");
     write_exploded_text_dxf(&file);
-    let absent = tmp.path().join("no-such-ocr");
-    let status = |env: &[(&str, &str)]| cli_inspect(&file, env)["exploded_stroke_text"]["ocr_status"].take();
-    assert_eq!(status(&[]), "sidecar_not_configured");
-    for name in ["MAIYULAO_OCR_SIDECAR", "CADPEEK_OCR_SIDECAR"] {
-        assert_eq!(status(&[(name, "  ")]), "sidecar_not_configured", "blank {name}");
-        assert_eq!(status(&[(name, path_str(&absent))]), "sidecar_error", "{name}");
-    }
+    let inspect = cli_inspect(&file, &[]);
+    let diag = &inspect["exploded_stroke_text"];
+    assert_eq!(diag["exploded_stroke_text_detected"], true, "{diag}");
+    assert!(
+        diag["candidate_text_rois"]
+            .as_array()
+            .is_some_and(|rois| !rois.is_empty()),
+        "{diag}"
+    );
+    assert!(diag.get("ocr_status").is_none(), "{diag}");
 }

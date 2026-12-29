@@ -47,6 +47,8 @@ def _cli_bin() -> Path:
 
 
 def _run_cli(*args: str, timeout: int = 60) -> tuple[int, dict | None, str]:
+    if args and args[0] == "loops":
+        args = ("measure", *args[1:], "--loops")
     cp = subprocess.run(
         [str(_cli_bin()), *args],
         capture_output=True,

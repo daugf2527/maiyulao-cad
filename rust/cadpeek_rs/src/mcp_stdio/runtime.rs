@@ -1,7 +1,7 @@
 //! One reader, a bounded worker queue and one writer. No transport I/O under the state lock.
 use super::*;
 #[cfg(unix)]
-use cad_sidecar::stroke_ocr::InterruptiblePipe;
+use cad_sidecar::InterruptiblePipe;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},

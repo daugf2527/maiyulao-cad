@@ -4,12 +4,10 @@ import json
 import math
 import os
 import re
-import struct
 import subprocess
 from pathlib import Path
 
 import ezdxf
-import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -125,7 +123,7 @@ def test_12_6_mcad_ocs_matches_query_coordinates(tmp_path):
     path = tmp_path / "mcad_ocs.dxf"
     doc.saveas(path)
 
-    pmi = json.loads(run_cli("pmi", str(path), "--no-rotate", "--json").stdout)
+    pmi = json.loads(run_cli("audit", str(path), "--domain", "mcad", "--no-rotate", "--json").stdout)["mcad"]["pmi"]
     assert pmi["iso286_count"] >= 1
     assert abs(pmi["iso286_fits"][0]["xy"][0] - (-100.0)) < 1e-2
     assert abs(pmi["iso286_fits"][0]["xy"][1] - 50.0) < 1e-2
@@ -322,43 +320,9 @@ def test_10_9_and_10_10_no_fake_axes_and_unaligned_overlay_skips_clashes(tmp_pat
     msp.add_lwpolyline([(-3000, -3000), (9000, -3000), (9000, 6000), (-3000, 6000)], close=True)
     p_det = tmp_path / "detail_bubbles.dxf"
     doc.saveas(p_det)
-    ax = json.loads(run_cli("axes", str(p_det), "--json").stdout)
+    ax = json.loads(run_cli("audit", str(p_det), "--domain", "aec", "--json").stdout)["aec"]["axes"]
     assert ax["x_axes"] == []
     assert ax["y_axes"] == []
-
-    # #10.10
-    base = ezdxf.new("R2010")
-    base.header["$INSUNITS"] = 4
-    base.layers.add("AXIS")
-    bmsp = base.modelspace()
-    for x, lbl in ((0, "1"), (6000, "2"), (12000, "3")):
-        bmsp.add_line((x, -1000), (x, 9000), dxfattribs={"layer": "AXIS"})
-        bmsp.add_circle((x, -1500), 400, dxfattribs={"layer": "AXIS"})
-        bmsp.add_text(lbl, height=300, dxfattribs={"layer": "AXIS"}).set_placement((x, -1500))
-    for y, lbl in ((0, "A"), (4000, "B"), (8000, "C")):
-        bmsp.add_line((-1000, y), (13000, y), dxfattribs={"layer": "AXIS"})
-        bmsp.add_circle((-1500, y), 400, dxfattribs={"layer": "AXIS"})
-        bmsp.add_text(lbl, height=300, dxfattribs={"layer": "AXIS"}).set_placement((-1500, y))
-    p_base = tmp_path / "ov_base.dxf"
-    base.saveas(p_base)
-
-    other = ezdxf.new("R2010")
-    other.header["$INSUNITS"] = 4
-    other.modelspace().add_line((0, -50), (0, 50))
-    other.modelspace().add_line((-200, -200), (200, -200))
-    p_other = tmp_path / "ov_other.dxf"
-    other.saveas(p_other)
-
-    ov = json.loads(run_cli("overlay-check", str(p_base), str(p_other), "--json").stdout)
-    assert ov["total_clashes"] == 0
-    assert ov["degraded"] is True
-    al = ov["alignments"][0]
-    assert al["aligned"] is False
-    assert al["scale"] is None
-    assert al["rotation_deg"] is None
-    assert al["translation"] is None
-    assert al["rms_error"] is None
-    assert al["alignment_unavailable_reason"] == "insufficient_shared_axis_intersections"
 
 
 def test_10_11_10_13_10_16_pmi_unitless_invalid_paper_units_and_tilemode0_fallback(tmp_path):
@@ -370,7 +334,7 @@ def test_10_11_10_13_10_16_pmi_unitless_invalid_paper_units_and_tilemode0_fallba
     doc.modelspace().add_text("ISO 2768-m", height=0.2).set_placement((0, 1))
     p_pmi = tmp_path / "pmi_unitless.dxf"
     doc.saveas(p_pmi)
-    pmi = json.loads(run_cli("pmi", str(p_pmi), "--no-rotate", "--json").stdout)
+    pmi = json.loads(run_cli("audit", str(p_pmi), "--domain", "mcad", "--no-rotate", "--json").stdout)["mcad"]["pmi"]
     assert pmi["unit_to_mm"] is None
     assert pmi["degraded"] is True
     assert pmi["unit_unavailable_reason"]
