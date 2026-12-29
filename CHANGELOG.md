@@ -12,6 +12,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 - **只改外观或图案的 `set` 不再被连带解除关联 (`#818`)**: 同一次编辑中另一操作需要解除关联时，只改颜色、图层、图案等的 `set` 目标保留原有关联，`association_detached_fallback` 只统计真正解除的对象。
 - `query.missing_shx_fonts` 现在与 `inspect` 共用字体注册表，识别图纸目录、配置目录和系统目录下的 SHX 字体（#1077）。当文字样式引用可直接确定时，查询结果会排除未使用样式的缺失字体。需要核对整张图的缺失字体清单时，仍可使用 `cad_shx::find_missing_shx_fonts_with_registry`。
+- **多段线中的细线段不再漏画 (`#984`)**: `LWPOLYLINE` 与二维 `POLYLINE` 只有部分线段带宽度时，宽度为 0 的线段现在按对象的凸度、线型、线宽、图层与颜色画成普通线（PNG / SVG / PDF / 布局出图 / Web 页面一致），带宽度的线段仍按填充绘制。二维样条拟合 `POLYLINE` 的控制框顶点（顶点标志 16）按 AutoCAD 默认（`SPLFRAME` 0）不再画出，全细线与带宽度的情况均如此。
 
 ### 绘图与编辑
 
