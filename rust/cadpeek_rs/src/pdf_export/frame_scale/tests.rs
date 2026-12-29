@@ -268,19 +268,35 @@ fn sheet_scale_split_pdf_ignores_neighbor_viewport_inside_padding() {
     )
     .unwrap();
     assert_eq!(split.items.len(), 2);
-    for (idx, expected_ratio) in [(0, 100.), (1, 200.)] {
+    let line_len = |doc: &CadDocument| {
+        doc.entities()
+            .find_map(|e| match e {
+                EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut single_ratios = Vec::new();
+    let mut combined_ratios = Vec::new();
+    let combined = std::path::Path::new(split.combined_pdf_path.as_deref().unwrap());
+    for idx in 0..2 {
         let single_pdf = std::path::Path::new(split.items[idx].pdf_path.as_deref().unwrap());
+        let parsed = lopdf::Document::load(single_pdf).unwrap();
+        let vp_entries = parsed
+            .get_dictionary(parsed.get_pages()[&1])
+            .unwrap()
+            .get(b"VP")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(vp_entries.len(), 1, "frame {idx} leaked neighbor viewport");
         let imported =
             load_single_pdf_page_for_export(single_pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native)
                 .unwrap();
         assert_eq!(imported.scale_source, "pdf_vp_measure", "frame {idx}");
-        assert!(
-            (imported.scale_ratio.unwrap() - expected_ratio).abs() < 0.01,
-            "frame {idx}: {:?}",
-            imported.scale_ratio
-        );
-        let combined =
-            std::path::Path::new(split.combined_pdf_path.as_deref().unwrap());
+        assert!((line_len(&imported.doc) - 20000.).abs() < 1., "frame {idx}");
+        single_ratios.push(imported.scale_ratio.unwrap());
+
         let combined_page = load_single_pdf_page_for_export(
             combined,
             idx + 1,
@@ -289,11 +305,15 @@ fn sheet_scale_split_pdf_ignores_neighbor_viewport_inside_padding() {
         )
         .unwrap();
         assert_eq!(combined_page.scale_source, "pdf_vp_measure", "combined page {}", idx + 1);
-        assert!(
-            (combined_page.scale_ratio.unwrap() - expected_ratio).abs() < 0.01,
-            "combined page {}: {:?}",
-            idx + 1,
-            combined_page.scale_ratio
-        );
+        assert!((line_len(&combined_page.doc) - 20000.).abs() < 1., "combined {}", idx + 1);
+        combined_ratios.push(combined_page.scale_ratio.unwrap());
     }
+    assert!(
+        (single_ratios[1] / single_ratios[0] - 2.).abs() < 1e-4,
+        "single ratios: {single_ratios:?}"
+    );
+    assert!(
+        (combined_ratios[1] / combined_ratios[0] - 2.).abs() < 1e-4,
+        "combined ratios: {combined_ratios:?}"
+    );
 }
