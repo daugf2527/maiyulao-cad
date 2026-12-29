@@ -68,14 +68,5 @@ export function formatFor(t: Messages) {
 }
 export type Format = ReturnType<typeof formatFor>
 
-/** A moment as the person says it: the time, with the date when it was not `today`, which is in the form of `toDateString`. */
-export function momentText(at: number, today: string, language: string) {
-  const moment = new Date(at)
-  const time = { hour: 'numeric', minute: '2-digit' } as const
-  const isSameYear = moment.getFullYear() === new Date(today).getFullYear()
-  const day = moment.toDateString() === today ? {} : { month: 'short', day: 'numeric', ...(!isSameYear && { year: 'numeric' }) } as const
-  return { short: moment.toLocaleString(language, { ...day, ...time }), full: moment.toLocaleString(language, { dateStyle: 'full', timeStyle: 'medium' }) }
-}
-
 /** About how many US dollars. Less than a cent is not nothing. */
 export const dollars = (value: number) => (value < 0.01 ? '< $0.01' : `≈ $${value.toFixed(2)}`)

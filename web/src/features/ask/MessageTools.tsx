@@ -1,6 +1,6 @@
 import { memo, type ReactNode } from 'react'
 import { useI18n } from '../../i18n/useI18n'
-import { momentText } from '../../lib/format'
+import { momentText } from '../../lib/moment'
 import { CopyButton } from '../../ui/CopyButton'
 import { tip } from '../../ui/tip'
 
@@ -33,6 +33,7 @@ export const MessageTools = ({ at, today, copies, shown, className = '', childre
 /** The browser is slow at writing a time, and the chat is drawn many times during an answer. */
 const Moment = memo(({ at, today }: { at: number; today: string }) => {
   const { language } = useI18n()
-  const { short, full } = momentText(at, today, language)
-  return <time dateTime={new Date(at).toISOString()} {...tip(full)} className="mr-1 whitespace-nowrap tabular-nums">{short}</time>
+  const text = momentText(at, today, language)
+  if (!text) return null
+  return <time dateTime={text.iso} {...tip(text.full)} className="mr-1 whitespace-nowrap tabular-nums">{text.short}</time>
 })
