@@ -32,11 +32,16 @@ pub fn run(
                 .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b'v'));
         if safe {
             let entity = result.as_ref().map_or(&Value::Null, |v| &v["entity"]);
+            // `source` holds the selector text without its prefix. Keep the kind
+            // so `doctor --replay --source instance:ID` can tell a failed
+            // instance request from a lineage, handle or source_ref request.
+            let kind = if instance.is_some() { "instance" } else { "native" };
             crate::cad_trace::emit_entity(
                 stage,
                 id,
                 json!({
-                    "ok":result.is_ok(),"error_code":result.as_ref().err().map(|e|e.classify().code),
+                    "ok":result.is_ok(),"selector":kind,
+                    "error_code":result.as_ref().err().map(|e|e.classify().code),
                     "handle":entity["handle_hex"], "kind":entity["etype"],
                     "source_document_id":entity["source_document_id"],
                     "length_xy":result.as_ref().ok().and_then(|v|v.get("length_xy")),

@@ -1109,6 +1109,7 @@ mod tests {
             stroked_text_suspected: true,
             unsupported_shadings: 0,
             unsupported_patterns: 0,
+            approximate_clips: 0,
             scale_ratio: None,
             scale_source: "uncalibrated",
             is_nts: false,

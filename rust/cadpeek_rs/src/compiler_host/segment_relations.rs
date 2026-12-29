@@ -1,9 +1,21 @@
 //! Pure Euclidean 2D segment relation analysis (`doc.segmentRelations(opts)`):
 //! - Optional bbox clipping (`Liang-Barsky`),
-//! - Short-cap separation (`length <= max_cap_len`),
-//! - Same-layer collinear overlap deduplication (`<= collinear_tol`),
+//! - Short-cap candidate separation by the segment's **native** (pre-clip) length
+//!   (`source length <= max_cap_len`). A long segment shortened only because the `bbox` cut
+//!   it stays a main segment, so per-zone lengths add up to the whole (`#880`); such cut
+//!   stubs are reported on their own as `clip_short_*`,
+//! - Endpoint topology of each short-cap candidate on its own layer (`short_cap_bridged_*`
+//!   closes two transverse strands, `short_cap_dangling_*` touches one, `short_cap_isolated_*`
+//!   touches none), judged on the unclipped drawing,
+//! - Same-layer collinear overlap deduplication (`<= collinear_tol`): a symmetric test on the
+//!   actual overlap of two pieces, applied as an order-independent greedy representative cover
+//!   (no transitive chaining, no gap bridging, so `unique_len <= main_len`),
 //! - Opposite-face parallel pairing across an explicit distance band (`[min_gap, max_gap]`),
 //! - Cross-layer proximity matching (`against_layers`, within `against_max_gap`).
+//!
+//! Pairing and cross-layer matching measure the perpendicular distance pointwise inside the
+//! projected overlap of two near-parallel segments and credit only the length where that
+//! distance stays inside the band, never an endpoint average of the whole partner segment.
 //!
 //! Completely domain-agnostic: zero hardcoded layer names or physical thickness heuristics.
 
@@ -24,7 +36,12 @@ struct SegVec {
     b: [f64; 2],
     ux: f64,
     uy: f64,
+    /// Length inside the analysis window (after `bbox` clipping).
     len: f64,
+    /// Native length of the source segment before any `bbox` clipping.
+    src_len: f64,
+    /// `true` when the `bbox` trimmed part of the source segment away.
+    clipped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +63,17 @@ struct LayerAccum {
     raw_len: f64,
     short_cap_count: usize,
     short_cap_len: f64,
+    short_cap_bridged_count: usize,
+    short_cap_bridged_len: f64,
+    short_cap_dangling_count: usize,
+    short_cap_dangling_len: f64,
+    short_cap_isolated_count: usize,
+    short_cap_isolated_len: f64,
+    clipped_count: usize,
+    clipped_len: f64,
+    clipped_src_len: f64,
+    clip_short_count: usize,
+    clip_short_len: f64,
     main_count: usize,
     main_len: f64,
     unique_count: usize,
@@ -54,33 +82,42 @@ struct LayerAccum {
     against_matched_len: f64,
 }
 
-struct UnionFind {
-    parent: Vec<usize>,
+impl LayerAccum {
+    fn add(&mut self, o: &LayerAccum) {
+        self.raw_count += o.raw_count;
+        self.raw_len += o.raw_len;
+        self.short_cap_count += o.short_cap_count;
+        self.short_cap_len += o.short_cap_len;
+        self.short_cap_bridged_count += o.short_cap_bridged_count;
+        self.short_cap_bridged_len += o.short_cap_bridged_len;
+        self.short_cap_dangling_count += o.short_cap_dangling_count;
+        self.short_cap_dangling_len += o.short_cap_dangling_len;
+        self.short_cap_isolated_count += o.short_cap_isolated_count;
+        self.short_cap_isolated_len += o.short_cap_isolated_len;
+        self.clipped_count += o.clipped_count;
+        self.clipped_len += o.clipped_len;
+        self.clipped_src_len += o.clipped_src_len;
+        self.clip_short_count += o.clip_short_count;
+        self.clip_short_len += o.clip_short_len;
+        self.main_count += o.main_count;
+        self.main_len += o.main_len;
+        self.unique_count += o.unique_count;
+        self.unique_len += o.unique_len;
+        self.paired_face_len += o.paired_face_len;
+        self.against_matched_len += o.against_matched_len;
+    }
 }
 
-impl UnionFind {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-        }
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            let p = self.parent[x];
-            self.parent[x] = self.parent[p];
-            x = p;
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            self.parent[rb] = ra;
-        }
-    }
+/// Topological role of a short-cap candidate, read from how many of its endpoints touch a
+/// transverse (non-parallel) segment on the same layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapTopology {
+    /// Both endpoints touch transverse strands: a genuine closing cap between two runs.
+    Bridged,
+    /// Exactly one endpoint touches: a tick or stub hanging off one run.
+    Dangling,
+    /// Neither endpoint touches anything: a free-standing short line, not an end cap.
+    Isolated,
 }
 
 fn parse_nonneg_f64(opts: &Map<String, Value>, key: &str) -> Result<Option<f64>, CadError> {
@@ -209,6 +246,10 @@ fn clip_segment_bbox(
 }
 
 fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
+    let src_len = (s.x2 - s.x1).hypot(s.y2 - s.y1);
+    if src_len <= 1e-12 || !src_len.is_finite() {
+        return None;
+    }
     let (a, b) = match bbox {
         Some(bb) => clip_segment_bbox([s.x1, s.y1], [s.x2, s.y2], bb)?,
         None => ([s.x1, s.y1], [s.x2, s.y2]),
@@ -219,9 +260,15 @@ fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
     if len <= 1e-12 || !len.is_finite() {
         return None;
     }
+    // Relative tolerance: Liang-Barsky reproduces an uncut segment exactly (t0 = 0, t1 = 1),
+    // so any shortfall beyond rounding means the window really trimmed it.
+    let clipped = len < src_len - 1e-9 * src_len.max(1.0);
+    let len = if clipped { len } else { src_len };
     let (ux_raw, uy_raw) = (dx / len, dy / len);
+    // Canonical orientation: `a -> b` always points along +x (or +y when vertical), so the
+    // drawing direction of an entity never changes any downstream result.
     let flip = ux_raw < -1e-12 || (ux_raw.abs() <= 1e-12 && uy_raw < 0.0);
-    let (ux, uy) = if flip { (-ux_raw, -uy_raw) } else { (ux_raw, uy_raw) };
+    let (a, b, ux, uy) = if flip { (b, a, -ux_raw, -uy_raw) } else { (a, b, ux_raw, uy_raw) };
     Some(SegVec {
         layer: s.layer.clone(),
         layer_low: s.layer.to_ascii_lowercase(),
@@ -230,7 +277,21 @@ fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
         ux,
         uy,
         len,
+        src_len,
+        clipped,
     })
+}
+
+fn point_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= 1e-24 {
+        0.0
+    } else {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+    };
+    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
 }
 
 fn build_rtree(segs: &[SegVec], pad: f64) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
@@ -248,7 +309,7 @@ fn build_rtree(segs: &[SegVec], pad: f64) -> RTree<GeomWithData<Rectangle<[f64; 
     RTree::bulk_load(items)
 }
 
-fn merged_intervals(mut ivs: Vec<(f64, f64)>, bridge_gap: f64) -> Vec<(f64, f64)> {
+fn merge_intervals(mut ivs: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     if ivs.is_empty() {
         return ivs;
     }
@@ -256,7 +317,7 @@ fn merged_intervals(mut ivs: Vec<(f64, f64)>, bridge_gap: f64) -> Vec<(f64, f64)
     let mut out = Vec::with_capacity(ivs.len());
     let mut cur = ivs[0];
     for (s, e) in ivs.into_iter().skip(1) {
-        if s <= cur.1 + bridge_gap {
+        if s <= cur.1 {
             cur.1 = cur.1.max(e);
         } else {
             out.push(cur);
@@ -268,7 +329,7 @@ fn merged_intervals(mut ivs: Vec<(f64, f64)>, bridge_gap: f64) -> Vec<(f64, f64)
 }
 
 fn sum_intervals(ivs: Vec<(f64, f64)>) -> f64 {
-    merged_intervals(ivs, 0.0)
+    merge_intervals(ivs)
         .into_iter()
         .map(|(s, e)| (e - s).max(0.0))
         .sum()
@@ -282,116 +343,261 @@ fn project_to_line(p: [f64; 2], origin: [f64; 2], ux: f64, uy: f64) -> (f64, f64
     (along, perp)
 }
 
+/// Total, input-order-independent ranking used by collinear deduplication and every
+/// length accumulation: same layer first, longer segments first, then lexicographic
+/// canonical endpoints (`make_seg_vec` already orients `a -> b` canonically), finally the
+/// original-case layer name. Two segments that compare `Equal` are geometrically identical,
+/// so whichever of them is visited first cannot change any output value.
+fn canonical_cmp(x: &SegVec, y: &SegVec) -> std::cmp::Ordering {
+    x.layer_low
+        .cmp(&y.layer_low)
+        .then_with(|| y.len.total_cmp(&x.len))
+        .then_with(|| x.a[0].total_cmp(&y.a[0]))
+        .then_with(|| x.a[1].total_cmp(&y.a[1]))
+        .then_with(|| x.b[0].total_cmp(&y.b[0]))
+        .then_with(|| x.b[1].total_cmp(&y.b[1]))
+        .then_with(|| x.layer.cmp(&y.layer))
+}
+
+/// Parameter interval (along `s`, measured from `s.a`) of the part of piece `s_iv` of `s`
+/// that lies within `collinear_tol` of piece `k_iv` of `k` **inside their actual overlap**.
+///
+/// The test is geometrically symmetric in `(s, k)`: both pieces are expressed in the frame of
+/// their common angle bisector `m` (normal `n`), the overlap is the intersection of their
+/// axial extents on `m`, and the separation is `|y_s(x) - y_k(x)|` along `n` (only inside
+/// the `angle_tol_deg` cone). Because the separation is linear in `x`, the within-tolerance
+/// part is a single closed sub-interval.
+/// Nothing outside the overlap is ever reported, so a gap between two collinear pieces is
+/// never treated as covered (no implicit gap bridging).
+fn covered_within_tol(
+    s: &SegVec,
+    s_iv: (f64, f64),
+    k: &SegVec,
+    k_iv: (f64, f64),
+    cfg: &RelationsCfg,
+) -> Option<(f64, f64)> {
+    let tol = cfg.collinear_tol;
+    let dot = s.ux * k.ux + s.uy * k.uy;
+    if dot.abs() < cfg.cos_tol {
+        return None;
+    }
+    let sign = if dot >= 0.0 { 1.0 } else { -1.0 };
+    let (kx, ky) = (sign * k.ux, sign * k.uy);
+    let (mx_raw, my_raw) = (s.ux + kx, s.uy + ky);
+    let mlen = mx_raw.hypot(my_raw);
+    if mlen <= 1e-12 {
+        return None;
+    }
+    let (mx, my) = (mx_raw / mlen, my_raw / mlen);
+    let (nx, ny) = (-my, mx);
+    let o = s.a;
+    let frame = |p: [f64; 2]| {
+        let dx = p[0] - o[0];
+        let dy = p[1] - o[1];
+        (dx * mx + dy * my, dx * nx + dy * ny)
+    };
+    let at = |seg: &SegVec, t: f64| [seg.a[0] + t * seg.ux, seg.a[1] + t * seg.uy];
+
+    // `dot(s.u, m) = cos(theta / 2) > 0`, so axial order follows the parameter on `s`.
+    let (xs0, ys0) = frame(at(s, s_iv.0));
+    let (xs1, ys1) = frame(at(s, s_iv.1));
+    let (mut xk0, mut yk0) = frame(at(k, k_iv.0));
+    let (mut xk1, mut yk1) = frame(at(k, k_iv.1));
+    if xk0 > xk1 {
+        std::mem::swap(&mut xk0, &mut xk1);
+        std::mem::swap(&mut yk0, &mut yk1);
+    }
+    let (sdx, kdx) = (xs1 - xs0, xk1 - xk0);
+    if sdx <= 1e-12 || kdx <= 1e-12 {
+        return None;
+    }
+    let xl = xs0.max(xk0);
+    let xr = xs1.min(xk1);
+    if xr - xl <= 1e-12 {
+        return None;
+    }
+    let ys = |x: f64| ys0 + (x - xs0) * (ys1 - ys0) / sdx;
+    let yk = |x: f64| yk0 + (x - xk0) * (yk1 - yk0) / kdx;
+    let dl = ys(xl) - yk(xl);
+    let dr = ys(xr) - yk(xr);
+    let (u0, u1) = if (dr - dl).abs() <= f64::EPSILON * (1.0 + dl.abs() + dr.abs()) {
+        if dl.abs().max(dr.abs()) > tol {
+            return None;
+        }
+        (0.0, 1.0)
+    } else {
+        let r0 = (-tol - dl) / (dr - dl);
+        let r1 = (tol - dl) / (dr - dl);
+        (r0.min(r1).max(0.0), r0.max(r1).min(1.0))
+    };
+    if u1 <= u0 {
+        return None;
+    }
+    let x_lo = xl + u0 * (xr - xl);
+    let x_hi = xl + u1 * (xr - xl);
+    let span = s_iv.1 - s_iv.0;
+    let t_lo = (s_iv.0 + (x_lo - xs0) / sdx * span).clamp(s_iv.0, s_iv.1);
+    let t_hi = (s_iv.0 + (x_hi - xs0) / sdx * span).clamp(s_iv.0, s_iv.1);
+    (t_hi - t_lo > 1e-12).then_some((t_lo, t_hi))
+}
+
+/// `[0, len]` minus the (already merged, sorted) covered intervals.
+fn subtract_intervals(len: f64, covered: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut cursor = 0.0_f64;
+    for &(s, e) in covered {
+        if s > cursor {
+            out.push((cursor, s.min(len)));
+        }
+        cursor = cursor.max(e);
+        if cursor >= len {
+            break;
+        }
+    }
+    if cursor < len {
+        out.push((cursor, len));
+    }
+    out
+}
+
+/// Same-layer collinear deduplication (`collinear_tol`, `angle_tol_deg`).
+///
+/// Greedy representative cover in the canonical order of `canonical_cmp` (`main` must already
+/// be sorted by it): every segment keeps only the parts of itself that are **not** within
+/// `collinear_tol` of a part already kept by an earlier segment, measured on the actual
+/// overlap by the symmetric test of `covered_within_tol`. Guarantees:
+/// - the output is a function of the segment set only (input order and endpoint direction do
+///   not matter);
+/// - every removed point lies within `collinear_tol` of a *kept* representative, so the error
+///   is bounded for the whole group and never chains transitively across near-parallel runs;
+/// - each kept piece is a sub-piece of an original segment, so gaps are never filled and
+///   `unique_len <= main_len` always holds.
 fn deduplicate_collinear(main: &[SegVec], cfg: &RelationsCfg) -> Vec<SegVec> {
     if main.is_empty() {
         return Vec::new();
     }
-    let tree = build_rtree(main, cfg.collinear_tol);
-    let mut uf = UnionFind::new(main.len());
-    for (i, si) in main.iter().enumerate() {
+    let tol = cfg.collinear_tol;
+    let tree = build_rtree(main, tol);
+    let mut kept: Vec<Vec<(f64, f64)>> = vec![Vec::new(); main.len()];
+    let mut unique = Vec::with_capacity(main.len());
+    for (i, s) in main.iter().enumerate() {
         let env = AABB::from_corners(
-            [si.a[0].min(si.b[0]) - cfg.collinear_tol, si.a[1].min(si.b[1]) - cfg.collinear_tol],
-            [si.a[0].max(si.b[0]) + cfg.collinear_tol, si.a[1].max(si.b[1]) + cfg.collinear_tol],
+            [s.a[0].min(s.b[0]) - tol, s.a[1].min(s.b[1]) - tol],
+            [s.a[0].max(s.b[0]) + tol, s.a[1].max(s.b[1]) + tol],
         );
+        let mut covered = Vec::new();
         for entry in tree.locate_in_envelope_intersecting(env) {
             let j = entry.data;
-            if j <= i || main[j].layer_low != si.layer_low {
+            if j >= i || main[j].layer_low != s.layer_low {
                 continue;
             }
-            let sj = &main[j];
-            if (si.ux * sj.ux + si.uy * sj.uy).abs() < cfg.cos_tol {
-                continue;
-            }
-            let (ta0, pa) = project_to_line(si.a, si.a, si.ux, si.uy);
-            let (ta1, _) = project_to_line(si.b, si.a, si.ux, si.uy);
-            let (tb0, pb0) = project_to_line(sj.a, si.a, si.ux, si.uy);
-            let (tb1, pb1) = project_to_line(sj.b, si.a, si.ux, si.uy);
-            let _ = pa;
-            if pb0 > cfg.collinear_tol || pb1 > cfg.collinear_tol {
-                continue;
-            }
-            let ia = (ta0.min(ta1), ta0.max(ta1));
-            let ib = (tb0.min(tb1), tb0.max(tb1));
-            if ia.1 + cfg.collinear_tol >= ib.0 && ib.1 + cfg.collinear_tol >= ia.0 {
-                uf.union(i, j);
+            for &piece in &kept[j] {
+                let full = (0.0, s.len);
+                if let Some(iv) = covered_within_tol(s, full, &main[j], piece, cfg) {
+                    covered.push(iv);
+                }
             }
         }
-    }
-
-    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for idx in 0..main.len() {
-        groups.entry(uf.find(idx)).or_default().push(idx);
-    }
-    let mut unique = Vec::with_capacity(groups.len());
-    for (_, idxs) in groups {
-        let rep_idx = idxs
-            .iter()
-            .copied()
-            .max_by(|&a, &b| main[a].len.total_cmp(&main[b].len))
-            .unwrap_or(idxs[0]);
-        let rep = &main[rep_idx];
-        let ivs: Vec<(f64, f64)> = idxs
-            .iter()
-            .map(|&idx| {
-                let s = &main[idx];
-                let (t0, _) = project_to_line(s.a, rep.a, rep.ux, rep.uy);
-                let (t1, _) = project_to_line(s.b, rep.a, rep.ux, rep.uy);
-                (t0.min(t1), t0.max(t1))
-            })
+        let pieces: Vec<(f64, f64)> = subtract_intervals(s.len, &merge_intervals(covered))
+            .into_iter()
+            .filter(|&(t0, t1)| t1 - t0 > 1e-9)
             .collect();
-        for (s, e) in merged_intervals(ivs, cfg.collinear_tol) {
-            let len = e - s;
-            if len <= 1e-12 {
-                continue;
-            }
+        for &(t0, t1) in &pieces {
             unique.push(SegVec {
-                layer: rep.layer.clone(),
-                layer_low: rep.layer_low.clone(),
-                a: [rep.a[0] + s * rep.ux, rep.a[1] + s * rep.uy],
-                b: [rep.a[0] + e * rep.ux, rep.a[1] + e * rep.uy],
-                ux: rep.ux,
-                uy: rep.uy,
-                len,
+                layer: s.layer.clone(),
+                layer_low: s.layer_low.clone(),
+                a: [s.a[0] + t0 * s.ux, s.a[1] + t0 * s.uy],
+                b: [s.a[0] + t1 * s.ux, s.a[1] + t1 * s.uy],
+                ux: s.ux,
+                uy: s.uy,
+                len: t1 - t0,
+                src_len: s.src_len,
+                clipped: s.clipped,
             });
         }
+        kept[i] = pieces;
     }
     unique
 }
 
+/// Signed perpendicular offset of `p` from the support line through `origin` with unit
+/// direction `(ux, uy)`, measured along the left normal `(-uy, ux)`.
+fn signed_offset(p: [f64; 2], origin: [f64; 2], ux: f64, uy: f64) -> f64 {
+    -(p[0] - origin[0]) * uy + (p[1] - origin[1]) * ux
+}
+
+/// Shortest along-axis length credited as a real overlap or band match; shorter spans are
+/// single-point contacts produced by floating-point rounding.
+const MIN_MATCH_LEN: f64 = 1e-9;
+/// Relative slope below which an offset function is treated as constant (exactly parallel).
+const FLAT_SLOPE_REL: f64 = 1e-12;
+
+/// Sub-interval of `span = [t0, t1]` on which the affine offset `s(t)` (with
+/// `offsets = [s(t0), s(t1)]`) stays inside the closed `band = [lo, hi]`. Touching the band at
+/// a single point is not a match.
+fn affine_band_interval(span: [f64; 2], offsets: [f64; 2], band: [f64; 2]) -> Option<(f64, f64)> {
+    let ([t0, t1], [s0, s1], [lo, hi]) = (span, offsets, band);
+    let ds = s1 - s0;
+    let scale = s0.abs().max(s1.abs()).max(1.0);
+    let (a, b) = if ds.abs() <= FLAT_SLOPE_REL * scale {
+        let s = 0.5 * (s0 + s1);
+        if !(lo..=hi).contains(&s) {
+            return None;
+        }
+        (t0, t1)
+    } else {
+        let dt = t1 - t0;
+        let ta = t0 + (lo - s0) / ds * dt;
+        let tb = t0 + (hi - s0) / ds * dt;
+        (t0.max(ta.min(tb)), t1.min(ta.max(tb)))
+    };
+    (b - a > MIN_MATCH_LEN).then_some((a, b))
+}
+
+/// Portions of `u` (as `[start, end]` offsets from `u`'s lower end along `u`) whose
+/// perpendicular distance to the near-parallel segment `v` lies within `[min_gap, max_gap]`.
+///
+/// The distance is evaluated pointwise inside the actual projected overlap of the two
+/// segments: `v`'s signed offset from `u`'s support line is affine in the along-axis
+/// parameter, so the matching set is the intersection of that affine function with the
+/// two-sided band `min_gap <= |s| <= max_gap` (at most two intervals, e.g. when `v` crosses
+/// `u` with a non-zero `min_gap`). Distances at `v`'s endpoints outside the overlap never
+/// influence the result.
 fn interval_overlap_with_band(
     u: &SegVec,
     v: &SegVec,
     min_gap: f64,
     max_gap: f64,
     cos_tol: f64,
-) -> Option<(f64, f64)> {
+) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
     if (u.ux * v.ux + u.uy * v.uy).abs() < cos_tol {
-        return None;
+        return out;
     }
     let (u0, _) = project_to_line(u.a, u.a, u.ux, u.uy);
     let (u1, _) = project_to_line(u.b, u.a, u.ux, u.uy);
     let (ulo, uhi) = (u0.min(u1), u0.max(u1));
-    let (v0, p0) = project_to_line(v.a, u.a, u.ux, u.uy);
-    let (v1, p1) = project_to_line(v.b, u.a, u.ux, u.uy);
-    let vlo = v0.min(v1);
-    let vhi = v0.max(v1);
-    let o0 = ulo.max(vlo);
-    let o1 = uhi.min(vhi);
-    if o1 - o0 <= 1e-9 {
-        return None;
+    let (tv0, _) = project_to_line(v.a, u.a, u.ux, u.uy);
+    let (tv1, _) = project_to_line(v.b, u.a, u.ux, u.uy);
+    let dtv = tv1 - tv0;
+    if dtv.abs() <= MIN_MATCH_LEN {
+        return out;
     }
-    let p_mid = 0.5 * (p0 + p1);
-    if p_mid < min_gap || p_mid > max_gap || p0.max(p1) > max_gap + 1e-6 && p0.min(p1) < min_gap - 1e-6 {
-        return None;
+    let o0 = ulo.max(tv0.min(tv1));
+    let o1 = uhi.min(tv0.max(tv1));
+    if o1 - o0 <= MIN_MATCH_LEN {
+        return out;
     }
-    if p0 > max_gap + (o1 - o0) * 0.05 && p1 > max_gap + (o1 - o0) * 0.05 {
-        return None;
+    let sv0 = signed_offset(v.a, u.a, u.ux, u.uy);
+    let sv1 = signed_offset(v.b, u.a, u.ux, u.uy);
+    let offset_at = |t: f64| sv0 + (sv1 - sv0) * ((t - tv0) / dtv);
+    let (s_lo, s_hi) = (offset_at(o0), offset_at(o1));
+    for band in [[min_gap, max_gap], [-max_gap, -min_gap]] {
+        if let Some((a, b)) = affine_band_interval([o0, o1], [s_lo, s_hi], band) {
+            out.push((a - ulo, b - ulo));
+        }
     }
-    if p_mid >= min_gap && p_mid <= max_gap {
-        Some((o0 - ulo, o1 - ulo))
-    } else {
-        None
-    }
+    out
 }
 
 fn evaluate_relations(
@@ -420,11 +626,13 @@ fn evaluate_relations(
                 if j == i || (cfg.same_layer_only && unique[j].layer_low != u.layer_low) {
                     continue;
                 }
-                if let Some(iv) =
-                    interval_overlap_with_band(u, &unique[j], min_gap, max_gap, cfg.cos_tol)
-                {
-                    ivs.push(iv);
-                }
+                ivs.extend(interval_overlap_with_band(
+                    u,
+                    &unique[j],
+                    min_gap,
+                    max_gap,
+                    cfg.cos_tol,
+                ));
             }
             acc.paired_face_len += sum_intervals(ivs).min(u.len);
         }
@@ -443,11 +651,13 @@ fn evaluate_relations(
             let mut ivs = Vec::new();
             for entry in against_tree.locate_in_envelope_intersecting(env) {
                 let a_seg = &against[entry.data];
-                if let Some(iv) =
-                    interval_overlap_with_band(u, a_seg, 0.0, cfg.against_max_gap, cfg.cos_tol)
-                {
-                    ivs.push(iv);
-                }
+                ivs.extend(interval_overlap_with_band(
+                    u,
+                    a_seg,
+                    0.0,
+                    cfg.against_max_gap,
+                    cfg.cos_tol,
+                ));
             }
             acc.against_matched_len += sum_intervals(ivs).min(u.len);
         }
@@ -464,6 +674,17 @@ fn format_layer_json(acc: &LayerAccum) -> Value {
         "raw_len": acc.raw_len,
         "short_cap_count": acc.short_cap_count,
         "short_cap_len": acc.short_cap_len,
+        "short_cap_bridged_count": acc.short_cap_bridged_count,
+        "short_cap_bridged_len": acc.short_cap_bridged_len,
+        "short_cap_dangling_count": acc.short_cap_dangling_count,
+        "short_cap_dangling_len": acc.short_cap_dangling_len,
+        "short_cap_isolated_count": acc.short_cap_isolated_count,
+        "short_cap_isolated_len": acc.short_cap_isolated_len,
+        "clipped_count": acc.clipped_count,
+        "clipped_len": acc.clipped_len,
+        "clipped_src_len": acc.clipped_src_len,
+        "clip_short_count": acc.clip_short_count,
+        "clip_short_len": acc.clip_short_len,
         "main_count": acc.main_count,
         "main_len": acc.main_len,
         "unique_count": acc.unique_count,
@@ -477,35 +698,132 @@ fn format_layer_json(acc: &LayerAccum) -> Value {
     })
 }
 
+/// Classifies how many endpoints of each short-cap candidate touch a transverse segment of
+/// the same layer. Judged on the **unclipped** source geometry so a `bbox` edge never invents
+/// or removes a connection; parallel neighbours (duplicates, collinear continuations) do not
+/// count, because a closing cap joins strands across their direction.
+fn classify_cap_topology(
+    segs: &[FlatSegment],
+    candidates: &[usize],
+    cfg: &RelationsCfg,
+) -> Vec<CapTopology> {
+    let tol = cfg.collinear_tol;
+    let full: Vec<Option<SegVec>> = segs.iter().map(|fs| make_seg_vec(fs, None)).collect();
+    let items: Vec<_> = full
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, sv)| {
+            let s = sv.as_ref()?;
+            Some(GeomWithData::new(
+                Rectangle::from_corners(
+                    [s.a[0].min(s.b[0]) - tol, s.a[1].min(s.b[1]) - tol],
+                    [s.a[0].max(s.b[0]) + tol, s.a[1].max(s.b[1]) + tol],
+                ),
+                idx,
+            ))
+        })
+        .collect();
+    let tree = RTree::bulk_load(items);
+    candidates
+        .iter()
+        .map(|&k| {
+            let Some(cap) = full[k].as_ref() else {
+                return CapTopology::Isolated;
+            };
+            let touches = |p: [f64; 2]| {
+                let env = AABB::from_corners([p[0] - tol, p[1] - tol], [p[0] + tol, p[1] + tol]);
+                tree.locate_in_envelope_intersecting(env).any(|entry| {
+                    let j = entry.data;
+                    let Some(other) = full[j].as_ref().filter(|_| j != k) else {
+                        return false;
+                    };
+                    other.layer_low == cap.layer_low
+                        && (cap.ux * other.ux + cap.uy * other.uy).abs() < cfg.cos_tol
+                        && point_segment_distance(p, other.a, other.b) <= tol
+                })
+            };
+            match (touches(cap.a), touches(cap.b)) {
+                (true, true) => CapTopology::Bridged,
+                (false, false) => CapTopology::Isolated,
+                _ => CapTopology::Dangling,
+            }
+        })
+        .collect()
+}
+
+/// Splits segments into short-cap candidates and main segments.
+///
+/// The cap test uses the segment's native length (`src_len`), never the length left inside the
+/// `bbox`: clipping is a choice of analysis window, not a property of the drawing, so it must
+/// not change a segment's class. Otherwise one long line measured zone by zone loses every
+/// boundary piece shorter than `max_cap_len` (`#880`). Cut pieces that end up short stay in
+/// `main`/`unique` and are additionally reported as `clip_short_*`.
 fn collect_seg_vecs(
     segs: &[FlatSegment],
-    bbox: Option<[f64; 4]>,
-    max_cap_len: f64,
+    cfg: &RelationsCfg,
     by_layer: Option<&mut BTreeMap<String, LayerAccum>>,
 ) -> Vec<SegVec> {
-    let mut main_segs = Vec::with_capacity(segs.len());
+    // Preserve original indices for topology queries while accumulating in canonical order.
+    let mut all: Vec<_> = segs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, fs)| make_seg_vec(fs, cfg.bbox).map(|sv| (idx, sv)))
+        .collect();
+    all.sort_by(|(_, x), (_, y)| canonical_cmp(x, y).then_with(|| x.src_len.total_cmp(&y.src_len)));
+    let mut main_segs = Vec::with_capacity(all.len());
+    let mut caps: Vec<(usize, SegVec)> = Vec::new();
     let mut acc_map = by_layer;
-    for fs in segs {
-        let Some(sv) = make_seg_vec(fs, bbox) else {
-            continue;
-        };
-        if max_cap_len > 0.0 && sv.len <= max_cap_len {
-            if let Some(map) = acc_map.as_deref_mut() {
-                let acc = map.entry(sv.layer.clone()).or_default();
-                acc.raw_count += 1;
-                acc.raw_len += sv.len;
+    let has_cap_rule = cfg.max_cap_len > 0.0;
+    for (idx, sv) in all {
+        let is_cap = has_cap_rule && sv.src_len <= cfg.max_cap_len;
+        if let Some(map) = acc_map.as_deref_mut() {
+            let acc = map.entry(sv.layer.clone()).or_default();
+            acc.raw_count += 1;
+            acc.raw_len += sv.len;
+            if sv.clipped {
+                acc.clipped_count += 1;
+                acc.clipped_len += sv.len;
+                acc.clipped_src_len += sv.src_len;
+            }
+            if is_cap {
                 acc.short_cap_count += 1;
                 acc.short_cap_len += sv.len;
-            }
-        } else {
-            if let Some(map) = acc_map.as_deref_mut() {
-                let acc = map.entry(sv.layer.clone()).or_default();
-                acc.raw_count += 1;
-                acc.raw_len += sv.len;
+            } else {
                 acc.main_count += 1;
                 acc.main_len += sv.len;
+                if has_cap_rule && sv.clipped && sv.len <= cfg.max_cap_len {
+                    acc.clip_short_count += 1;
+                    acc.clip_short_len += sv.len;
+                }
             }
+        }
+        if is_cap {
+            caps.push((idx, sv));
+        } else {
             main_segs.push(sv);
+        }
+    }
+    if let Some(map) = acc_map {
+        if !caps.is_empty() {
+            let idxs: Vec<usize> = caps.iter().map(|(i, _)| *i).collect();
+            let roles = classify_cap_topology(segs, &idxs, cfg);
+            for ((_, sv), role) in caps.iter().zip(roles) {
+                let acc = map.entry(sv.layer.clone()).or_default();
+                match role {
+                    CapTopology::Bridged => {
+                        acc.short_cap_bridged_count += 1;
+                        acc.short_cap_bridged_len += sv.len;
+                    }
+                    CapTopology::Dangling => {
+                        acc.short_cap_dangling_count += 1;
+                        acc.short_cap_dangling_len += sv.len;
+                    }
+                    CapTopology::Isolated => {
+                        acc.short_cap_isolated_count += 1;
+                        acc.short_cap_isolated_len += sv.len;
+                    }
+                }
+            }
         }
     }
     main_segs
@@ -523,16 +841,7 @@ fn summarize_relations_output(
     let mut total = LayerAccum::default();
     let mut layer_rows = Map::new();
     for (name, acc) in &by_layer {
-        total.raw_count += acc.raw_count;
-        total.raw_len += acc.raw_len;
-        total.short_cap_count += acc.short_cap_count;
-        total.short_cap_len += acc.short_cap_len;
-        total.main_count += acc.main_count;
-        total.main_len += acc.main_len;
-        total.unique_count += acc.unique_count;
-        total.unique_len += acc.unique_len;
-        total.paired_face_len += acc.paired_face_len;
-        total.against_matched_len += acc.against_matched_len;
+        total.add(acc);
         layer_rows.insert(name.clone(), format_layer_json(acc));
     }
 
@@ -562,8 +871,8 @@ pub(super) fn eval_segment_relations(
     };
 
     let mut by_layer: BTreeMap<String, LayerAccum> = BTreeMap::new();
-    let main_segs = collect_seg_vecs(&target_flat, cfg.bbox, cfg.max_cap_len, Some(&mut by_layer));
-    let against_segs = collect_seg_vecs(&against_flat, cfg.bbox, cfg.max_cap_len, None);
+    let main_segs = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
+    let against_segs = collect_seg_vecs(&against_flat, &cfg, None);
     Ok(summarize_relations_output(
         &main_segs,
         &against_segs,
@@ -615,8 +924,8 @@ mod tests {
             same_layer_only: false,
         };
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(&target_flat, cfg.bbox, cfg.max_cap_len, Some(&mut by_layer));
-        let against = collect_seg_vecs(&against_flat, cfg.bbox, cfg.max_cap_len, None);
+        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
+        let against = collect_seg_vecs(&against_flat, &cfg, None);
         let res = summarize_relations_output(&main, &against, &cfg, by_layer);
         assert!((res["raw_len"].as_f64().unwrap() - 13_900.0).abs() < 1e-6);
         assert!((res["short_cap_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
@@ -627,5 +936,498 @@ mod tests {
         assert!((res["unpaired_len"].as_f64().unwrap() - 1_500.0).abs() < 1e-6);
         // REF covers [0..2500] on both faces (y=0 gap=10, y=200 gap=210) -> 5000 on BAND faces
         assert!((res["against_matched_len"].as_f64().unwrap() - 5_000.0).abs() < 1e-6);
+        // Both caps close the y=0 and y=200 faces: genuine end caps, none isolated or dangling.
+        assert!((res["short_cap_bridged_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
+        assert_eq!(res["short_cap_bridged_count"].as_u64(), Some(2));
+        assert_eq!(res["short_cap_dangling_count"].as_u64(), Some(0));
+        assert_eq!(res["short_cap_isolated_count"].as_u64(), Some(0));
+        assert_eq!(res["clipped_count"].as_u64(), Some(0));
+    }
+
+    fn cfg_with(bbox: Option<[f64; 4]>, max_cap_len: f64) -> RelationsCfg {
+        RelationsCfg {
+            target_layers: HashSet::new(),
+            against_layers: HashSet::new(),
+            bbox,
+            parallel_gap: None,
+            max_cap_len,
+            collinear_tol: 1e-3,
+            cos_tol: 2.0_f64.to_radians().cos(),
+            against_max_gap: 1e-3,
+            same_layer_only: false,
+        }
+    }
+
+    fn relations(target: &[FlatSegment], against: &[FlatSegment], cfg: &RelationsCfg) -> Value {
+        let mut by_layer = BTreeMap::new();
+        let main = collect_seg_vecs(target, cfg, Some(&mut by_layer));
+        let against = collect_seg_vecs(against, cfg, None);
+        summarize_relations_output(&main, &against, cfg, by_layer)
+    }
+
+    fn f(v: &Value, key: &str) -> f64 {
+        v[key].as_f64().unwrap_or_else(|| panic!("missing {key} in {v}"))
+    }
+
+    fn approx(v: &Value, key: &str, want: f64) {
+        let got = f(v, key);
+        assert!((got - want).abs() < 1e-6, "{key}: got {got}, want {want} in {v}");
+    }
+
+    /// #880 repro: one 1000-long line seen through an 80-wide window must stay a main run.
+    #[test]
+    fn bbox_clipped_long_line_is_not_a_short_cap() {
+        let line = [mock_flat(1, "0", [0.0, 0.0], [1000.0, 0.0])];
+        let res = relations(&line, &[], &cfg_with(Some([0.0, -1.0, 80.0, 1.0]), 100.0));
+        approx(&res, "raw_len", 80.0);
+        approx(&res, "short_cap_len", 0.0);
+        assert_eq!(res["short_cap_count"].as_u64(), Some(0));
+        approx(&res, "main_len", 80.0);
+        approx(&res, "unique_len", 80.0);
+        // The cut is still visible and independently countable.
+        assert_eq!(res["clipped_count"].as_u64(), Some(1));
+        approx(&res, "clipped_len", 80.0);
+        approx(&res, "clipped_src_len", 1000.0);
+        assert_eq!(res["clip_short_count"].as_u64(), Some(1));
+        approx(&res, "clip_short_len", 80.0);
+        approx(&res["by_layer"]["0"], "unique_len", 80.0);
+    }
+
+    /// Zone-by-zone takeoff must add up to the whole-drawing takeoff (measure additivity).
+    #[test]
+    fn partitioned_lengths_add_up_to_the_whole() {
+        let line = [mock_flat(1, "0", [0.0, 0.0], [1000.0, 0.0])];
+        let whole = relations(&line, &[], &cfg_with(None, 100.0));
+        approx(&whole, "unique_len", 1000.0);
+        assert_eq!(whole["clipped_count"].as_u64(), Some(0));
+        approx(&whole, "clip_short_len", 0.0);
+        let zones = [[0.0, -1.0, 80.0, 1.0], [80.0, -1.0, 950.0, 1.0], [950.0, -1.0, 1000.0, 1.0]];
+        let mut sum = 0.0;
+        let mut clip_short = 0.0;
+        for z in zones {
+            let r = relations(&line, &[], &cfg_with(Some(z), 100.0));
+            approx(&r, "short_cap_len", 0.0);
+            sum += f(&r, "unique_len");
+            clip_short += f(&r, "clip_short_len");
+        }
+        assert!((sum - 1000.0).abs() < 1e-6, "zones sum {sum}");
+        // 80 + 50 are boundary stubs; the 870 middle piece is long and not a stub.
+        assert!((clip_short - 130.0).abs() < 1e-6, "clip_short {clip_short}");
+    }
+
+    /// A real closing cap stays a cap, keeps its bridged role, and stays a cap when the window
+    /// cuts through it (role read from the unclipped drawing).
+    #[test]
+    fn genuine_short_cap_is_bridged_even_when_clipped() {
+        let band = [
+            mock_flat(1, "W", [0.0, 0.0], [1000.0, 0.0]),
+            mock_flat(2, "W", [0.0, 50.0], [1000.0, 50.0]),
+            mock_flat(3, "W", [0.0, 0.0], [0.0, 50.0]),
+            mock_flat(4, "W", [1000.0, 0.0], [1000.0, 50.0]),
+        ];
+        let res = relations(&band, &[], &cfg_with(None, 100.0));
+        approx(&res, "short_cap_len", 100.0);
+        approx(&res, "short_cap_bridged_len", 100.0);
+        assert_eq!(res["short_cap_bridged_count"].as_u64(), Some(2));
+        approx(&res, "short_cap_isolated_len", 0.0);
+        approx(&res, "unique_len", 2000.0);
+
+        // Window keeps the left cap's lower half and 200 of the bottom face only.
+        let res = relations(&band, &[], &cfg_with(Some([-1.0, -1.0, 200.0, 25.0]), 100.0));
+        approx(&res, "short_cap_len", 25.0);
+        approx(&res, "short_cap_bridged_len", 25.0);
+        assert_eq!(res["clipped_count"].as_u64(), Some(2));
+        approx(&res, "unique_len", 200.0);
+        approx(&res, "clip_short_len", 0.0);
+    }
+
+    /// A free-standing short line is still a length candidate, but flagged isolated rather than
+    /// passing as an end cap; a tick hanging off one run is dangling.
+    #[test]
+    fn isolated_and_dangling_short_lines_are_told_apart_from_caps() {
+        let segs = [
+            mock_flat(1, "W", [0.0, 0.0], [1000.0, 0.0]),
+            mock_flat(2, "W", [500.0, 0.0], [500.0, 40.0]), // tick: one end on the run
+            mock_flat(3, "W", [0.0, 500.0], [60.0, 500.0]), // free-standing short line
+            mock_flat(4, "W", [0.0, 500.0], [60.0, 500.0]), // exact duplicate must not "bridge" it
+            mock_flat(5, "X", [2000.0, -20.0], [2000.0, 20.0]), // other-layer line under the cap
+            mock_flat(6, "W", [1990.0, 0.0], [2010.0, 0.0]), // short, crosses only layer X
+        ];
+        let res = relations(&segs, &[], &cfg_with(None, 100.0));
+        approx(&res, "short_cap_len", 40.0 + 60.0 + 60.0 + 40.0 + 20.0);
+        approx(&res, "short_cap_dangling_len", 40.0);
+        assert_eq!(res["short_cap_dangling_count"].as_u64(), Some(1));
+        approx(&res, "short_cap_isolated_len", 60.0 + 60.0 + 40.0 + 20.0);
+        approx(&res, "short_cap_bridged_len", 0.0);
+        approx(&res, "unique_len", 1000.0);
+        approx(&res["by_layer"]["X"], "short_cap_isolated_len", 40.0);
+    }
+
+    /// Collinear continuations do not make a short piece a cap: only transverse strands count.
+    #[test]
+    fn collinear_neighbours_do_not_bridge_a_short_piece() {
+        let segs = [
+            mock_flat(1, "W", [0.0, 0.0], [500.0, 0.0]),
+            mock_flat(2, "W", [500.0, 0.0], [550.0, 0.0]),
+            mock_flat(3, "W", [550.0, 0.0], [1000.0, 0.0]),
+        ];
+        let res = relations(&segs, &[], &cfg_with(None, 100.0));
+        approx(&res, "short_cap_len", 50.0);
+        approx(&res, "short_cap_isolated_len", 50.0);
+        approx(&res, "short_cap_bridged_len", 0.0);
+    }
+
+    /// Without a cap rule nothing is a cap and no stub is reported, clipped or not.
+    #[test]
+    fn zero_max_cap_len_disables_caps_and_stub_reporting() {
+        let segs = [
+            mock_flat(1, "W", [0.0, 0.0], [1000.0, 0.0]),
+            mock_flat(2, "W", [0.0, 0.0], [0.0, 10.0]),
+        ];
+        let res = relations(&segs, &[], &cfg_with(Some([0.0, -1.0, 80.0, 20.0]), 0.0));
+        assert_eq!(res["short_cap_count"].as_u64(), Some(0));
+        assert_eq!(res["clip_short_count"].as_u64(), Some(0));
+        assert_eq!(res["clipped_count"].as_u64(), Some(1));
+        approx(&res, "main_len", 90.0);
+    }
+
+    /// Reference segments are classified by native length too: a long reference line cut by the
+    /// window must still match the target run it lies against.
+    #[test]
+    fn clipped_against_reference_keeps_matching() {
+        let target = [mock_flat(1, "T", [0.0, 0.0], [1000.0, 0.0])];
+        let against = [mock_flat(2, "R", [0.0, -10.0], [1000.0, -10.0])];
+        let mut cfg = cfg_with(Some([0.0, -20.0, 80.0, 5.0]), 100.0);
+        cfg.against_max_gap = 20.0;
+        let res = relations(&target, &against, &cfg);
+        approx(&res, "unique_len", 80.0);
+        approx(&res, "against_matched_len", 80.0);
+        approx(&res, "against_unmatched_len", 0.0);
+    }
+
+    #[test]
+    fn clipped_duplicate_matches_only_the_in_band_part() {
+        let mut target = [
+            mock_flat(1, "T", [0.0, 0.0], [1000.0, 0.0]),
+            mock_flat(2, "T", [1000.0, 0.0], [0.0, 0.0]),
+        ];
+        let against = [mock_flat(3, "R", [0.0, 0.0], [1000.0, 10.0])];
+        let mut cfg = cfg_with(Some([0.0, -1.0, 80.0, 1.0]), 100.0);
+        cfg.against_max_gap = 0.4;
+        for _ in 0..2 {
+            let res = relations(&target, &against, &cfg);
+            approx(&res, "short_cap_len", 0.0);
+            approx(&res, "main_len", 160.0);
+            approx(&res, "unique_len", 80.0);
+            approx(&res, "against_matched_len", 40.0);
+            target.reverse();
+        }
+    }
+
+    /// Default-parameter run over a bare line set, mirroring `doc.segmentRelations({})`.
+    fn run_default(lines: &[[f64; 4]]) -> Value {
+        let flat: Vec<FlatSegment> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| mock_flat(i as u64 + 1, "0", [l[0], l[1]], [l[2], l[3]]))
+            .collect();
+        let (mut xmin, mut ymin, mut xmax, mut ymax) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for l in lines {
+            xmin = xmin.min(l[0]).min(l[2]);
+            ymin = ymin.min(l[1]).min(l[3]);
+            xmax = xmax.max(l[0]).max(l[2]);
+            ymax = ymax.max(l[1]).max(l[3]);
+        }
+        let diag = (xmax - xmin).hypot(ymax - ymin);
+        let cfg = RelationsCfg {
+            target_layers: HashSet::new(),
+            against_layers: HashSet::new(),
+            bbox: None,
+            parallel_gap: None,
+            max_cap_len: 0.0,
+            collinear_tol: (diag * 1e-6).clamp(1e-4, 0.25),
+            cos_tol: 2.0_f64.to_radians().cos(),
+            against_max_gap: 0.0,
+            same_layer_only: false,
+        };
+        let mut by_layer = BTreeMap::new();
+        let main = collect_seg_vecs(&flat, &cfg, Some(&mut by_layer));
+        summarize_relations_output(&main, &[], &cfg, by_layer)
+    }
+
+    fn lens(v: &Value) -> (f64, f64, f64) {
+        (
+            v["main_len"].as_f64().unwrap(),
+            v["unique_len"].as_f64().unwrap(),
+            v["collinear_dup_len"].as_f64().unwrap(),
+        )
+    }
+
+    fn permutations(items: &[[f64; 4]]) -> Vec<Vec<[f64; 4]>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(i);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, head);
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    fn reversed(l: [f64; 4]) -> [f64; 4] {
+        [l[2], l[3], l[0], l[1]]
+    }
+
+    /// Every permutation and every endpoint reversal must give bit-identical metrics.
+    fn assert_order_and_direction_invariant(lines: &[[f64; 4]]) -> Value {
+        let base = run_default(lines);
+        for perm in permutations(lines) {
+            for mask in 0..(1u32 << perm.len()) {
+                let variant: Vec<[f64; 4]> = perm
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &l)| if mask & (1 << k) != 0 { reversed(l) } else { l })
+                    .collect();
+                let got = run_default(&variant);
+                assert_eq!(got, base, "variant {variant:?} diverged from {lines:?}");
+            }
+        }
+        base
+    }
+
+    #[test]
+    fn issue_873_short_near_collinear_overlap_is_order_independent() {
+        // #873: [a, b] gave 1000 while [b, a] gave 1010.0000000125.
+        let a = [0.0, 0.0, 1000.0, 0.0];
+        let b = [0.0, 0.0, 10.0, 0.0005];
+        let res = assert_order_and_direction_invariant(&[a, b]);
+        let (main, unique, dup) = lens(&res);
+        assert!((main - (1000.0 + 10.0_f64.hypot(0.0005))).abs() < 1e-9, "{res}");
+        assert!((unique - 1000.0).abs() < 1e-9, "{res}");
+        assert!((dup - 10.0_f64.hypot(0.0005)).abs() < 1e-9, "{res}");
+        assert_eq!(res["unique_count"].as_u64(), Some(1), "{res}");
+    }
+
+    #[test]
+    fn issue_873_sub_tolerance_gap_is_never_bridged() {
+        // #873: the 0.0009 gap used to be filled, yielding unique 1000 > main 999.9991.
+        let gap = [[0.0, 0.0, 500.0, 0.0], [500.0009, 0.0, 1000.0, 0.0]];
+        let res = assert_order_and_direction_invariant(&gap);
+        let (main, unique, dup) = lens(&res);
+        assert!((main - 999.9991).abs() < 1e-9, "{res}");
+        assert_eq!(unique, main, "no gap bridging: {res}");
+        assert_eq!(dup, 0.0, "{res}");
+        assert_eq!(res["unique_count"].as_u64(), Some(2), "{res}");
+
+        // Control: exactly abutting collinear pieces are distinct, not duplicates.
+        let abut = [[0.0, 0.0, 500.0, 0.0], [500.0, 0.0, 1000.0, 0.0]];
+        let res = assert_order_and_direction_invariant(&abut);
+        let (main, unique, dup) = lens(&res);
+        assert_eq!((main, unique, dup), (1000.0, 1000.0, 0.0), "{res}");
+    }
+
+    #[test]
+    fn issue_873_chained_near_parallel_runs_do_not_collapse_transitively() {
+        // #873: five 1000-long runs 0.0009 apart (span 0.0036 > tol ~0.001) collapsed to 1000.
+        let chain: Vec<[f64; 4]> =
+            [0.0, 0.0009, 0.0018, 0.0027, 0.0036].iter().map(|&y| [0.0, y, 1000.0, y]).collect();
+        let res = assert_order_and_direction_invariant(&chain);
+        let tol = res["collinear_tol"].as_f64().unwrap();
+        let (main, unique, _) = lens(&res);
+        assert!((main - 5000.0).abs() < 1e-9, "{res}");
+        // Greedy cover keeps y=0, y=0.0018, y=0.0036; each dropped run is within tol of a kept one.
+        assert!((unique - 3000.0).abs() < 1e-9, "{res}");
+        assert_eq!(res["unique_count"].as_u64(), Some(3), "{res}");
+        assert!(0.0009 <= tol && 0.0018 > tol, "fixture assumes tol ~0.001, got {tol}");
+        assert!(unique <= main, "{res}");
+    }
+
+    #[test]
+    fn true_duplicates_and_partial_overlaps_are_removed_exactly_once() {
+        // Exact duplicate (drawn backwards), partial overlap, and a contained piece.
+        let lines = [
+            [0.0, 0.0, 600.0, 0.0],
+            [600.0, 0.0, 0.0, 0.0],
+            [400.0, 0.0, 1000.0, 0.0],
+            [100.0, 0.0, 200.0, 0.0],
+        ];
+        let res = assert_order_and_direction_invariant(&lines);
+        let (main, unique, dup) = lens(&res);
+        assert_eq!(main, 1900.0, "{res}");
+        assert!((unique - 1000.0).abs() < 1e-9, "{res}");
+        assert!((dup - 900.0).abs() < 1e-9, "{res}");
+    }
+
+    #[test]
+    fn separated_parallels_slanted_and_crossing_lines_are_not_deduplicated() {
+        // Negative controls: a parallel 0.01 away (10x tol), a line at 5 deg (> 2 deg), and a
+        // perpendicular crossing must all survive untouched.
+        let lines = [
+            [0.0, 0.0, 1000.0, 0.0],
+            [0.0, 0.01, 1000.0, 0.01],
+            [0.0, 0.0, 1000.0 * 5f64.to_radians().cos(), 1000.0 * 5f64.to_radians().sin()],
+            [500.0, -500.0, 500.0, 500.0],
+        ];
+        let res = assert_order_and_direction_invariant(&lines);
+        let (main, unique, dup) = lens(&res);
+        assert_eq!(unique, main, "{res}");
+        assert_eq!(dup, 0.0, "{res}");
+        assert_eq!(res["unique_count"].as_u64(), Some(4), "{res}");
+    }
+
+    #[test]
+    fn symmetric_overlap_test_matches_in_both_directions() {
+        let cfg = RelationsCfg {
+            target_layers: HashSet::new(),
+            against_layers: HashSet::new(),
+            bbox: None,
+            parallel_gap: None,
+            max_cap_len: 0.0,
+            collinear_tol: 1e-3,
+            cos_tol: 2.0_f64.to_radians().cos(),
+            against_max_gap: 0.0,
+            same_layer_only: false,
+        };
+        let cover =
+            |s: &SegVec, k: &SegVec| covered_within_tol(s, (0.0, s.len), k, (0.0, k.len), &cfg);
+        let mk = |l: [f64; 4]| {
+            make_seg_vec(&mock_flat(1, "L", [l[0], l[1]], [l[2], l[3]]), None).unwrap()
+        };
+        let long = mk([0.0, 0.0, 1000.0, 0.0]);
+        let short = mk([0.0, 0.0, 10.0, 0.0005]);
+        let a = cover(&short, &long).unwrap();
+        let b = cover(&long, &short).unwrap();
+        assert!(a.0.abs() < 1e-9 && (a.1 - short.len).abs() < 1e-9, "{a:?}");
+        assert!(b.0.abs() < 1e-9 && (b.1 - 10.0).abs() < 1e-6, "{b:?}");
+        // Diverging segment: only the part whose separation stays <= tol is covered.
+        let fan = mk([0.0, 0.0, 100.0, 0.01]); // separation reaches tol at x = 10
+        let c = cover(&fan, &long).unwrap();
+        assert!(c.0.abs() < 1e-9 && (c.1 - 10.0).abs() < 1e-3, "{c:?}");
+        // No overlap at all -> nothing covered, regardless of distance.
+        let apart = mk([1000.0005, 0.0, 2000.0, 0.0]);
+        assert!(cover(&apart, &long).is_none());
+    }
+
+    #[test]
+    fn unique_len_never_exceeds_main_len_on_dense_noisy_fixture() {
+        // Deterministic pseudo-random near-collinear clutter around three base lines.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut lines = Vec::new();
+        for base_y in [0.0, 300.0, 300.002] {
+            for _ in 0..40 {
+                let x0 = next() * 900.0;
+                let x1 = x0 + 10.0 + next() * 400.0;
+                let dy0 = (next() - 0.5) * 0.003;
+                let dy1 = (next() - 0.5) * 0.003;
+                lines.push([x0, base_y + dy0, x1, base_y + dy1]);
+            }
+        }
+        let fwd = run_default(&lines);
+        let mut rev = lines.clone();
+        rev.reverse();
+        let rev: Vec<[f64; 4]> = rev.into_iter().map(reversed).collect();
+        assert_eq!(run_default(&rev), fwd);
+        let (main, unique, dup) = lens(&fwd);
+        assert!(unique <= main, "{fwd}");
+        assert!((main - unique - dup).abs() < 1e-9, "{fwd}");
+        assert!(unique > 0.0, "{fwd}");
+    }
+
+    fn seg(a: [f64; 2], b: [f64; 2]) -> SegVec {
+        make_seg_vec(&mock_flat(0, "L", a, b), None).expect("non-degenerate test segment")
+    }
+
+    /// Length of `u` matched by `v` within `gap`, with the default 2 degree angle tolerance.
+    fn band_len(u: &SegVec, v: &SegVec, gap: [f64; 2]) -> f64 {
+        let cos_tol = 2.0_f64.to_radians().cos();
+        sum_intervals(interval_overlap_with_band(u, v, gap[0], gap[1], cos_tol))
+    }
+
+    /// `against_matched_len` of MAIN (0,0)-(1000,0) against one REF line within `max_gap`.
+    fn against_matched(reference: [f64; 4], max_gap: f64) -> f64 {
+        let target_flat = vec![mock_flat(1, "MAIN", [0.0, 0.0], [1000.0, 0.0])];
+        let against_flat = vec![mock_flat(
+            2,
+            "REF",
+            [reference[0], reference[1]],
+            [reference[2], reference[3]],
+        )];
+        let cfg = RelationsCfg {
+            target_layers: HashSet::from(["main".to_owned()]),
+            against_layers: HashSet::from(["ref".to_owned()]),
+            bbox: None,
+            parallel_gap: None,
+            max_cap_len: 0.0,
+            collinear_tol: 1e-3,
+            cos_tol: 2.0_f64.to_radians().cos(),
+            against_max_gap: max_gap,
+            same_layer_only: false,
+        };
+        let mut by_layer = BTreeMap::new();
+        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
+        let against = collect_seg_vecs(&against_flat, &cfg, None);
+        let res = summarize_relations_output(&main, &against, &cfg, by_layer);
+        res["against_matched_len"].as_f64().expect("against_matched_len")
+    }
+
+    fn assert_close(got: f64, want: f64, label: &str) {
+        assert!((got - want).abs() < 1e-6, "{label}: got {got}, want {want}");
+    }
+
+    #[test]
+    fn against_match_uses_distance_inside_overlap_not_whole_partner_average() {
+        // #875: partner extended far beyond the overlap stays within 1..11 over x in [0, 1000].
+        assert_close(against_matched([0.0, 1.0, 1000.0, 11.0], 20.0), 1000.0, "same span");
+        assert_close(against_matched([0.0, 1.0, 10000.0, 101.0], 20.0), 1000.0, "extended");
+        // Distance falls from 35 to exactly 20 over the overlap: only an endpoint touches the band.
+        assert_close(against_matched([0.0, 35.0, 2000.0, 5.0], 20.0), 0.0, "endpoint touch");
+        assert_close(against_matched([0.0, 5.0, 1000.0, 5.0], 20.0), 1000.0, "parallel");
+        // Reversed drawing direction of the reference must not change the result.
+        assert_close(against_matched([10000.0, 101.0, 0.0, 1.0], 20.0), 1000.0, "reversed");
+        assert_close(against_matched([2000.0, 5.0, 0.0, 35.0], 20.0), 0.0, "reversed touch");
+        // Partner extending past both ends of MAIN only credits MAIN's own length.
+        assert_close(against_matched([-5000.0, 3.0, 6000.0, 3.0], 20.0), 1000.0, "covering");
+    }
+
+    #[test]
+    fn band_match_counts_partial_reverse_zero_crossing_and_min_gap() {
+        let u = seg([0.0, 0.0], [1000.0, 0.0]);
+        let u_rev = seg([1000.0, 0.0], [0.0, 0.0]);
+        // Partial: offset rises 0 -> 30, within 20 for x in [0, 666.67].
+        let rising = seg([0.0, 0.0], [1000.0, 30.0]);
+        let rising_rev = seg([1000.0, 30.0], [0.0, 0.0]);
+        assert_close(band_len(&u, &rising, [0.0, 20.0]), 2000.0 / 3.0, "partial");
+        assert_close(band_len(&u_rev, &rising_rev, [0.0, 20.0]), 2000.0 / 3.0, "partial rev");
+        // Crossing zero distance: offset -15 -> 15.
+        let cross = seg([0.0, -15.0], [1000.0, 15.0]);
+        let cross_rev = seg([1000.0, 15.0], [0.0, -15.0]);
+        assert_close(band_len(&u, &cross, [0.0, 10.0]), 2000.0 / 3.0, "cross zero");
+        // Non-zero min gap splits the crossing into [166.67, 333.33] and [666.67, 833.33].
+        assert_close(band_len(&u, &cross, [5.0, 10.0]), 1000.0 / 3.0, "cross min gap");
+        assert_close(band_len(&u_rev, &cross_rev, [5.0, 10.0]), 1000.0 / 3.0, "cross min rev");
+        let cross_ivs = interval_overlap_with_band(&u, &cross, 5.0, 10.0, 0.99);
+        assert_eq!(cross_ivs.len(), 2, "{cross_ivs:?}");
+        // Non-zero min gap on exact parallels, on both sides of `u`.
+        let parallel = |y: f64| seg([0.0, y], [1000.0, y]);
+        assert_close(band_len(&u, &parallel(5.0), [10.0, 20.0]), 0.0, "too close");
+        assert_close(band_len(&u, &parallel(15.0), [10.0, 20.0]), 1000.0, "above");
+        assert_close(band_len(&u, &parallel(-15.0), [10.0, 20.0]), 1000.0, "below");
+        // Controls: too far, no along-axis overlap, and beyond the angle tolerance.
+        assert_close(band_len(&u, &parallel(25.0), [0.0, 20.0]), 0.0, "too far");
+        let disjoint = seg([2000.0, 5.0], [3000.0, 5.0]);
+        let angled = seg([0.0, 0.0], [1000.0, 60.0]);
+        assert_close(band_len(&u, &disjoint, [0.0, 20.0]), 0.0, "disjoint");
+        assert_close(band_len(&u, &angled, [0.0, 20.0]), 0.0, "angled");
     }
 }

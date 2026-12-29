@@ -1759,6 +1759,76 @@ pub enum RenderRoute {
     Pdf,
     Svg,
     Raster,
+    /// `render <in>.pdf -o <out>.dwg|.dxf`: materialize exactly one whole PDF page as a drawing.
+    PdfImport(PdfImportPage),
+}
+
+/// The one PDF page a PDF to CAD import writes, resolved strictly from `--layout`.
+///
+/// The importer converts a single whole page, so the selection is either `auto` (page 1) or an
+/// explicit 1-based page number. Anything else is refused instead of falling back to page 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdfImportPage {
+    /// 1-based page number handed to the importer.
+    pub page: usize,
+    /// `true` when the caller asked for `auto` rather than naming a page.
+    pub auto: bool,
+}
+
+impl PdfImportPage {
+    /// Parse `auto`, `Page N` (also `page_N`, `page-N`) or a bare `N`, with `N >= 1`.
+    pub fn parse(layout: &str) -> Result<Self, CadError> {
+        let raw = layout.trim();
+        if raw.eq_ignore_ascii_case("auto") {
+            return Ok(Self { page: 1, auto: true });
+        }
+        if raw.eq_ignore_ascii_case("all") || raw == "*" {
+            return Err(CadError::invalid_args(
+                "PDF to CAD import writes one page per drawing; --layout all is not supported. \
+                 Pass --layout \"Page N\" and convert each page to its own .dwg/.dxf",
+            ));
+        }
+        // `Page` is followed by whitespace or by one `_` / `-` separator, so `Page -2` stays
+        // invalid instead of reading as page 2.
+        let digits = match raw.get(..4) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("page") => {
+                let rest = &raw[4..];
+                rest.strip_prefix(['_', '-']).unwrap_or_else(|| rest.trim_start())
+            }
+            _ => raw,
+        };
+        let page = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            digits.parse::<usize>().ok().filter(|&n| n >= 1)
+        } else {
+            None
+        };
+        page.map(|page| Self { page, auto: false }).ok_or_else(|| {
+            CadError::invalid_args(format!(
+                "invalid --layout '{raw}' for PDF to CAD import: expected 'auto', 'Page N' or N, \
+                 with pages numbered from 1"
+            ))
+        })
+    }
+
+    /// How the page was chosen, for trajectories and messages.
+    pub fn selection(&self) -> &'static str {
+        if self.auto {
+            "auto"
+        } else {
+            "explicit"
+        }
+    }
+}
+
+/// `true` for a `.pdf` input written to a `.dwg` / `.dxf` drawing (PDF to CAD import).
+pub fn is_pdf_to_cad(file: &str, out: &str) -> bool {
+    let ext = |p: &str| {
+        Path::new(p)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+    };
+    ext(file).as_deref() == Some("pdf") && matches!(ext(out).as_deref(), Some("dwg" | "dxf"))
 }
 
 #[derive(Debug, Clone)]
@@ -1865,6 +1935,49 @@ pub fn validate_render_format_for_ext(
 }
 
 impl<'a> RenderRequest<'a> {
+    /// A PDF to CAD import converts one whole page with no crop and no raster styling, so every
+    /// option it cannot honour is refused before anything is written, never silently dropped.
+    fn validate_pdf_import(&self) -> Result<PdfImportPage, CadError> {
+        if self.bbox.is_some() || self.norm.is_some() {
+            return Err(CadError::invalid_args(
+                "PDF to CAD import (.dwg/.dxf output) converts the whole page and does not crop; \
+                 omit --bbox/--norm, or render a cropped image, .pdf or .svg instead",
+            ));
+        }
+        let unsupported = [
+            (self.source.is_some(), "--source"),
+            (self.preview, "--preview"),
+            (self.tiles, "--tiles"),
+            (self.split_frames, "--split-frames"),
+            (self.export_cad_dir.is_some(), "--export-cad-dir"),
+            (self.plot, "--plot"),
+            (self.stb_layers.is_some(), "--stb-layers"),
+            (!self.layers.is_empty(), "--layer"),
+            (self.format.is_some(), "--format"),
+            (self.labels_json.is_some(), "--labels-json"),
+            (self.grid, "--grid"),
+            (self.ctb.is_some(), "--ctb"),
+            (self.font.is_some(), "--font"),
+            (self.shx_dir.is_some(), "--shx-dir"),
+            (self.chord_tol.is_some(), "--chord-tol"),
+            (self.epsg.is_some(), "--epsg"),
+            (self.ctx.context.is_some(), "--context"),
+            (self.ctx.save_context, "--save-context"),
+        ];
+        let refused: Vec<&str> = unsupported
+            .iter()
+            .filter(|(set, _)| *set)
+            .map(|(_, flag)| *flag)
+            .collect();
+        if !refused.is_empty() {
+            return Err(CadError::invalid_args(format!(
+                "PDF to CAD import (.dwg/.dxf output) does not support {}; omit them",
+                refused.join(", ")
+            )));
+        }
+        PdfImportPage::parse(self.layout)
+    }
+
     /// Fail-closed validation and polymorphic route resolution shared by CLI `render` and MCP `cad_render`.
     pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
         if self.file.trim().is_empty() {
@@ -1902,6 +2015,9 @@ impl<'a> RenderRequest<'a> {
         }
         if let Some((u0, v0, u1, v1)) = self.norm {
             error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
+        }
+        if is_pdf_to_cad(self.file, self.out) {
+            return self.validate_pdf_import().map(RenderRoute::PdfImport);
         }
         if self.source.is_some() {
             return Ok(RenderRoute::Source);
@@ -3253,6 +3369,100 @@ mod tests {
         });
         let err = bad_preview.validate().unwrap_err();
         assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+    }
+
+    #[test]
+    fn pdf_import_page_parses_auto_and_positive_pages_only() {
+        let ok = |layout: &str| PdfImportPage::parse(layout).unwrap();
+        assert_eq!(ok("auto"), PdfImportPage { page: 1, auto: true });
+        assert_eq!(ok(" AUTO "), PdfImportPage { page: 1, auto: true });
+        for (layout, page) in [
+            ("Page 1", 1),
+            ("Page 2", 2),
+            ("page 2", 2),
+            ("PAGE_12", 12),
+            ("page-3", 3),
+            ("Page2", 2),
+            ("2", 2),
+            (" 7 ", 7),
+        ] {
+            assert_eq!(ok(layout), PdfImportPage { page, auto: false }, "{layout}");
+        }
+        assert_eq!(ok("auto").selection(), "auto");
+        assert_eq!(ok("Page 2").selection(), "explicit");
+        for layout in [
+            "Page 0", "0", "Page X", "Page", "page ", "all", "ALL", "*", "Model", "Layout1",
+            "-1", "+2", "Page -2", "2.0", "2 3", "Pages 2", "99999999999999999999999",
+        ] {
+            let err = PdfImportPage::parse(layout).unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{layout}");
+        }
+        assert!(PdfImportPage::parse("all")
+            .unwrap_err()
+            .to_string()
+            .contains("one page per drawing"));
+    }
+
+    #[test]
+    fn pdf_to_cad_render_routes_to_import_and_refuses_unhonoured_options() {
+        assert!(is_pdf_to_cad("in.PDF", "out.dwg"));
+        assert!(is_pdf_to_cad("dir/in.pdf", "out.DXF"));
+        assert!(!is_pdf_to_cad("in.pdf", "out.pdf"));
+        assert!(!is_pdf_to_cad("in.pdf", "out.png"));
+        assert!(!is_pdf_to_cad("in.dwg", "out.dxf"));
+        assert!(!is_pdf_to_cad("in.pdf.bak", "out.dwg"));
+
+        let mut req = sample_render_req();
+        req.file = "pages.pdf";
+        for out in ["result.dwg", "result.dxf"] {
+            req.out = out;
+            req.layout = "auto";
+            assert_eq!(
+                req.validate_and_route().unwrap(),
+                RenderRoute::PdfImport(PdfImportPage { page: 1, auto: true })
+            );
+            req.layout = "Page 2";
+            assert_eq!(
+                req.validate_and_route().unwrap(),
+                RenderRoute::PdfImport(PdfImportPage { page: 2, auto: false })
+            );
+            for bad in ["Page 0", "Page X", "all"] {
+                req.layout = bad;
+                assert_eq!(req.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidArgs);
+            }
+        }
+
+        // A region is refused instead of being dropped while the whole page is written.
+        let mut region = sample_render_req();
+        region.file = "pages.pdf";
+        region.out = "result.dwg";
+        region.layout = "Page 2";
+        region.bbox = Some((0.0, 0.0, 1.0, 1.0));
+        let err = region.validate_and_route().unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+        assert!(err.to_string().contains("does not crop"), "{err}");
+        region.bbox = None;
+        region.norm = Some((0.0, 0.0, 0.1, 0.1));
+        assert!(region.validate_and_route().unwrap_err().to_string().contains("does not crop"));
+        // An invalid norm keeps its own typed error ahead of routing.
+        region.norm = Some((1.5, 0.0, 0.2, 0.2));
+        assert_eq!(region.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidBBox);
+
+        let layers = ["A-WALL".to_owned()];
+        let mut opts = sample_render_req();
+        opts.file = "pages.pdf";
+        opts.out = "result.dxf";
+        opts.layers = &layers[..];
+        opts.grid = true;
+        opts.format = Some("png");
+        let err = opts.validate_and_route().unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+        let msg = err.to_string();
+        assert!(msg.contains("--layer") && msg.contains("--grid") && msg.contains("--format"), "{msg}");
+
+        // Control: the same options stay valid for a raster render of the same PDF.
+        opts.out = "page.png";
+        assert_eq!(opts.validate_and_route().unwrap(), RenderRoute::Raster);
     }
 
     #[test]

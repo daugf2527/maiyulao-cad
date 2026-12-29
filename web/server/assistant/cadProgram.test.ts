@@ -8,8 +8,13 @@ import { fileURLToPath } from 'node:url'
 const temp = mkdtempSync(path.join(tmpdir(), 'cad-test-'))
 process.env.MAIYULAO_CAD_BIN = fileURLToPath(new URL('testing/cad.mjs', import.meta.url))
 process.env.STAND_IN_LOG = path.join(temp, 'log')
-const { CadProgram } = await import('./cadProgram.ts')
-after(() => rmSync(temp, { recursive: true, force: true }))
+const { CadProgram, cadProgramsGone, killCadPrograms } = await import('./cadProgram.ts')
+after(async () => {
+  // A program works in this folder until it is gone, so the folder goes only after it.
+  killCadPrograms()
+  await cadProgramsGone()
+  rmSync(temp, { recursive: true, force: true })
+})
 
 test('stays awake between questions, rests when nobody asks, and starts again', async () => {
   const program = new CadProgram(temp, 200)

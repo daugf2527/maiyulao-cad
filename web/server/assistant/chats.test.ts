@@ -16,11 +16,12 @@ Object.assign(process.env, {
 })
 // Read only now, because they look at the names above when they start.
 const { app } = await import('../app.ts')
-const { aiStatus, stopChats } = await import('./chats.ts')
+const { aiStatus, closeChats, stopChats } = await import('./chats.ts')
 const { cleanUp, addUpload, getDoc } = await import('../documents/store.ts')
 
-after(() => {
-  stopChats()
+after(async () => {
+  // Programs that end or tidy up can still write into the folder for a moment, so it goes only after them.
+  await closeChats()
   cleanUp()
   rmSync(temp, { recursive: true, force: true })
 })

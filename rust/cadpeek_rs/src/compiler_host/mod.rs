@@ -2399,7 +2399,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
 
         let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
         let line = |needle: &str| code.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}: {code}"));
-        assert!(line("\"WIDE\"").contains("width_factor: 0.5, oblique_deg: 15"), "{code}");
+        let angle = wide.oblique_angle.to_degrees();
+        assert!(line("\"WIDE\"").contains(&format!("width_factor: 0.5, oblique_deg: {angle}")), "{code}");
         assert!(line("\"MIRR\"").contains("backward: true, upside_down: true"), "{code}");
         let plain = line("\"PLAIN\"");
         assert!(!plain.contains("width_factor") && !plain.contains("oblique_deg") && !plain.contains("backward"), "{code}");
@@ -2556,9 +2557,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             lt.add_element(acadrust::tables::LineTypeElement { length: 1.0, complex: None });
         }
         doc.line_types.add(lt).expect("add linetype");
-        // Lengths that `d.linetype` rejects once written: all zero after
-        // rounding, or a total that overflows.
-        for (name, lengths) in [("TINY", vec![1e-20]), ("HUGE", vec![1e308, -1e308])] {
+        // Tiny nonzero elements survive replay. Zero and overflowing patterns remain invalid.
+        for (name, lengths) in [("TINY", vec![1e-20]), ("ZERO", vec![0.0]), ("HUGE", vec![1e308, -1e308])] {
             let mut lt = acadrust::tables::LineType::new(name);
             for length in lengths {
                 lt.add_element(acadrust::tables::LineTypeElement { length, complex: None });
@@ -2571,10 +2571,14 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert_eq!(decompiler::layer_linetype_opt(&doc, "TOO_LONG", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "too_long", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "MISSING", &mut defs, &mut lost), "");
-        assert_eq!(decompiler::layer_linetype_opt(&doc, "TINY", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "ZERO", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "HUGE", &mut defs, &mut lost), "");
         assert_eq!(lost, 5, "each layer that loses its linetype is counted");
         assert!(defs.iter().all(|(_, def)| def.is_empty()));
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "TINY", &mut defs, &mut lost), r#", linetype: "TINY""#);
+        let (_, code) = defs.last().expect("tiny pattern definition");
+        assert_eq!(code, &format!(r#"d.linetype("TINY", [{}]);"#, 1e-20_f64));
+        assert_eq!(lost, 5);
     }
 
     #[test]
@@ -3503,6 +3507,63 @@ return dec.code;
         let (done, list, code) = emit(&tilted);
         assert_eq!(done, Err("Ellipse(tilted_ocs)"));
         assert!(list.is_empty() && code.is_empty());
+    }
+
+    /// #878: a complete ellipse must decompile to a complete ellipse, and an
+    /// open arc to the very same parameter span, whatever the mirroring.
+    #[test]
+    fn decompiler_writes_ellipse_parameters_that_round_trip_exactly() {
+        use acadrust::types::Vector3;
+        use std::f64::consts::{PI, TAU};
+        let opts = |s: f64, e: f64| decompiler_ext::ellipse_param_opts(s, e).expect("finite span");
+        // Positive: a full turn from 0 is the Drawing default and writes nothing,
+        // also when it arrives mirrored as [-TAU, -0] or one ULP off TAU.
+        assert_eq!(opts(0.0, TAU), "");
+        assert_eq!(opts(-TAU, -0.0), "");
+        assert_eq!(opts(0.0, f64::from_bits(TAU.to_bits() - 1)), "");
+        assert_eq!(opts(TAU, 2.0 * TAU), "");
+        // Positive: a full turn from elsewhere keeps its start and spans exactly one turn.
+        let shifted = opts(1.0, 1.0 + TAU);
+        assert_eq!(shifted, format!(", startParamRad: 1, endParamRad: {}", 1.0 + TAU));
+        // Negative: a real near-full arc stays open with its exact bits, not 6.283185.
+        for (s, e) in [(0.0, TAU - 1e-7), (0.3, 0.3 + TAU - 2e-7), (-PI / 2.0, -0.0), (0.5235987755982988, 2.356194490192345)] {
+            let text = opts(s, e);
+            let num = |key: &str| -> f64 {
+                let at = text.find(key).unwrap_or_else(|| panic!("{key} in {text}")) + key.len();
+                text[at..].split(',').next().unwrap().trim().parse().unwrap()
+            };
+            assert_eq!(num("startParamRad: ").to_bits(), (if s == 0.0 { 0.0 } else { s }).to_bits(), "{text}");
+            assert_eq!(num("endParamRad: ").to_bits(), (if e == 0.0 { 0.0 } else { e }).to_bits(), "{text}");
+            assert!(!text.contains("-0,") && !text.ends_with("-0"), "{text}");
+        }
+        assert_ne!(opts(0.0, TAU - 1e-7), opts(0.0, TAU), "a near-full arc is not promoted to a full ellipse");
+        assert!(decompiler_ext::ellipse_param_opts(0.0, f64::NAN).is_none());
+
+        // The emitted call: a full ellipse carries no parameters, mirrored or not.
+        let mut el = acadrust::entities::Ellipse::new();
+        el.center = Vector3::new(0.0, 0.0, 0.0);
+        el.major_axis = Vector3::new(20.0, 0.0, 0.0);
+        el.minor_axis_ratio = 0.5;
+        el.start_parameter = 0.0;
+        el.end_parameter = TAU;
+        let emit = |el: &acadrust::entities::Ellipse| {
+            let mut list = Some(Vec::new());
+            let mut code = String::new();
+            let e = acadrust::EntityType::Ellipse(el.clone());
+            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
+            assert_eq!(done, Ok(true), "{code}");
+            code
+        };
+        for nz in [1.0, -1.0] {
+            el.normal = Vector3::new(0.0, 0.0, nz);
+            let code = emit(&el);
+            assert!(code.contains(r#"d.ellipse([0, 0], [20, 0], 0.5, { layer: "0""#), "nz={nz}: {code}");
+            assert!(!code.contains("ParamRad"), "nz={nz}: {code}");
+        }
+        el.normal = Vector3::new(0.0, 0.0, 1.0);
+        el.end_parameter = TAU - 1e-7;
+        let code = emit(&el);
+        assert!(code.contains(&format!("startParamRad: 0, endParamRad: {}", TAU - 1e-7)), "{code}");
     }
 
     #[test]

@@ -211,7 +211,7 @@ impl EmitCtx {
     fn entity_linetype_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
         let mut opt = self.entity_linetype_name_opt(doc, c);
         let s = c.linetype_scale;
-        match quantize_for_fmt(s) {
+        match finite_parameter(s) {
             Some(q) if q > 0.0 && s > 0.0 => {
                 if q != 1.0 {
                     opt.push_str(&format!(", linetype_scale: {}", fmt_num(q)));
@@ -288,12 +288,12 @@ impl EmitCtx {
         };
         let mut opt = String::new();
         let mut lost = false;
-        match quantize_for_fmt(t.width_factor) {
+        match finite_parameter(t.width_factor) {
             Some(w) if w == 1.0 => {}
             Some(w) if w > 0.0 && w <= 100.0 => opt += &format!(", width_factor: {}", fmt_num(w)),
             _ => lost = true,
         }
-        match quantize_for_fmt(t.oblique_angle.to_degrees()) {
+        match finite_parameter(t.oblique_angle.to_degrees()) {
             Some(deg) if deg == 0.0 => {}
             Some(deg) if deg.abs() <= 85.0 => opt += &format!(", oblique_deg: {}", fmt_num(deg)),
             _ => lost = true,
@@ -324,7 +324,7 @@ impl EmitCtx {
                 opt += &format!(", attach: {}", js_str(name));
             }
         }
-        match quantize_for_fmt(m.line_spacing_factor) {
+        match finite_parameter(m.line_spacing_factor) {
             Some(f) if f == 1.0 => {}
             Some(f) if (0.25..=4.0).contains(&f) => opt += &format!(", line_spacing: {}", fmt_num(f)),
             _ => self.skip("MTEXT_LAYOUT"),
@@ -345,43 +345,22 @@ impl EmitCtx {
     }
 }
 
-pub(super) fn quantize_for_fmt(v: f64) -> Option<f64> {
-    if !v.is_finite() {
-        return None;
-    }
-    let abs = v.abs();
-    if abs < 1e-9 {
-        return Some(0.0);
-    }
-    let scale = if abs >= 1e5 { 1_000_000_000.0 } else { 1_000_000.0 };
-    let r = (v * scale).round() / scale;
-    if !r.is_finite() {
-        return None;
-    }
-    Some(if r.abs() < 1e-9 { 0.0 } else { r })
+/// Validate before testing geometric degeneracy. Rounding here can turn a
+/// positive radius into zero or make distinct endpoints coincide (#878).
+pub(super) fn finite_parameter(v: f64) -> Option<f64> {
+    v.is_finite().then_some(v)
 }
 
 pub(super) fn fmt_num(v: f64) -> String {
-    let Some(r) = quantize_for_fmt(v) else {
-        return "0".to_owned();
-    };
-    if r == 0.0 {
-        return "0".to_owned();
+    fmt_num_roundtrip(v).unwrap_or_else(|| "0".to_owned())
+}
+
+/// Emit a round-trip decimal, normalizing signed zero.
+pub(super) fn fmt_num_roundtrip(v: f64) -> Option<String> {
+    if !v.is_finite() {
+        return None;
     }
-    if r.abs() < 1e5 && (r - r.round()).abs() < 1e-9 && r.abs() < 1e15 {
-        return format!("{}", r.round() as i64);
-    }
-    let s = if r.abs() >= 1e5 {
-        format!("{r:.9}")
-    } else {
-        format!("{r:.6}")
-    };
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    if trimmed == "-0" || trimmed.is_empty() {
-        "0".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    Some(if v == 0.0 { "0".to_owned() } else { format!("{v}") })
 }
 
 pub(super) fn js_str(s: &str) -> String {
@@ -476,11 +455,11 @@ pub(super) fn normalize_polyline(
     let mut out_pts: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
     let mut out_b: Vec<f64> = Vec::with_capacity(pts.len());
     for (i, &p) in pts.iter().enumerate() {
-        let (Some(qx), Some(qy)) = (quantize_for_fmt(p[0]), quantize_for_fmt(p[1])) else {
+        let (Some(qx), Some(qy)) = (finite_parameter(p[0]), finite_parameter(p[1])) else {
             return None;
         };
         let qpt = [qx, qy];
-        let Some(qb) = quantize_for_fmt(bulges.get(i).copied().unwrap_or(0.0)) else {
+        let Some(qb) = finite_parameter(bulges.get(i).copied().unwrap_or(0.0)) else {
             return None;
         };
         if out_pts.last() == Some(&qpt) {
@@ -574,10 +553,10 @@ pub(super) fn emit_curve_js(
     match e {
         EntityType::Line(l) => {
             let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                quantize_for_fmt(l.start.x),
-                quantize_for_fmt(l.start.y),
-                quantize_for_fmt(l.end.x),
-                quantize_for_fmt(l.end.y),
+                finite_parameter(l.start.x),
+                finite_parameter(l.start.y),
+                finite_parameter(l.end.x),
+                finite_parameter(l.end.y),
             ) else {
                 return Err("Line(degenerate)");
             };
@@ -598,9 +577,9 @@ pub(super) fn emit_curve_js(
             let mirrored = ocs_mirrored(ci.normal).ok_or("Circle(tilted_ocs)")?;
             let ocs_x = if mirrored { -ci.center.x } else { ci.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ocs_x),
-                quantize_for_fmt(ci.center.y),
-                quantize_for_fmt(ci.radius),
+                finite_parameter(ocs_x),
+                finite_parameter(ci.center.y),
+                finite_parameter(ci.radius),
             ) else {
                 return Err("Circle(degenerate)");
             };
@@ -620,9 +599,9 @@ pub(super) fn emit_curve_js(
             let mirrored = ocs_mirrored(ar.normal).ok_or("Arc(tilted_ocs)")?;
             let ocs_x = if mirrored { -ar.center.x } else { ar.center.x };
             let (Some(cx), Some(cy), Some(r)) = (
-                quantize_for_fmt(ocs_x),
-                quantize_for_fmt(ar.center.y),
-                quantize_for_fmt(ar.radius),
+                finite_parameter(ocs_x),
+                finite_parameter(ar.center.y),
+                finite_parameter(ar.radius),
             ) else {
                 return Err("Arc(degenerate)");
             };
@@ -636,12 +615,12 @@ pub(super) fn emit_curve_js(
                 (ar.start_angle.to_degrees(), ar.end_angle.to_degrees())
             };
             let (Some(sdeg), Some(edeg)) = (
-                quantize_for_fmt(start),
-                quantize_for_fmt(end),
+                finite_parameter(start),
+                finite_parameter(end),
             ) else {
                 return Err("Arc(degenerate)");
             };
-            if (edeg - sdeg).rem_euclid(360.0) <= 1e-6 {
+            if (edeg - sdeg).rem_euclid(360.0) == 0.0 {
                 return Err("Arc(degenerate)");
             }
             let _ = writeln!(
@@ -855,7 +834,7 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
             } else {
                 0.0
             };
-            let rot_opt = match quantize_for_fmt(m.rotation.to_degrees().rem_euclid(360.0)) {
+            let rot_opt = match finite_parameter(m.rotation.to_degrees().rem_euclid(360.0)) {
                 Some(deg) if deg != 0.0 && deg < 360.0 => format!(", rotation: {}", fmt_num(deg)),
                 _ => String::new(),
             };
@@ -1097,7 +1076,7 @@ fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     }
     // Validate the values the code will hold, the way `d.linetype` checks
     // them on replay: at least one non-zero length and a finite total.
-    let pattern_q = lt.elements.iter().map(|e| quantize_for_fmt(e.length)).collect::<Option<Vec<f64>>>()?;
+    let pattern_q = lt.elements.iter().map(|e| finite_parameter(e.length)).collect::<Option<Vec<f64>>>()?;
     if !pattern_q.iter().any(|&v| v != 0.0) || !pattern_q.iter().map(|v| v.abs()).sum::<f64>().is_finite() {
         return None;
     }
@@ -1346,7 +1325,7 @@ fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     if font_file.is_empty() {
         return None;
     }
-    let wf = quantize_for_fmt(ts.width_factor)?;
+    let wf = finite_parameter(ts.width_factor)?;
     if wf <= 0.0 {
         return None;
     }
@@ -1474,9 +1453,9 @@ fn emit_attdef_in_block(
     };
     let prompt_clean = sanitize_single_line_text(&ad.prompt).unwrap_or_else(|| ad.tag.clone());
     let (Some(x), Some(y), Some(h)) = (
-        quantize_for_fmt(ad.insertion_point.x),
-        quantize_for_fmt(ad.insertion_point.y),
-        quantize_for_fmt(ad.height),
+        finite_parameter(ad.insertion_point.x),
+        finite_parameter(ad.insertion_point.y),
+        finite_parameter(ad.height),
     ) else {
         ctx.bad_attdef_blocks.insert(block_key.to_owned());
         return false;

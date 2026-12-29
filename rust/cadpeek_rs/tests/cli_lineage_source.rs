@@ -302,6 +302,13 @@ fn trace_nested_placement_from_model_through_pdf_and_replay_without_writing() {
         false,
     );
     assert_eq!(failed["error_code"], "STALE_SOURCE");
+    // #886: the lineage both placements share, and the leaf handle, given as instances.
+    let lineage = rows[0]["lineage_id"].as_str().unwrap();
+    let wrong = format!("instance:{lineage}");
+    let refused = traced(&["measure", "in.dwg", "--source", &wrong], false);
+    assert_eq!(refused["error_code"], "STALE_SOURCE");
+    let short = format!("instance:{}", rows[0]["handle"].as_str().unwrap());
+    traced(&["measure", "in.dwg", "--source", &short], false);
     traced(&["measure", "in.dwg", "--layout", "Model"], true);
     let before = std::fs::read(&log).unwrap();
     let inner = rows[0]["placements"][1]["lineage_id"].as_str().unwrap();
@@ -344,6 +351,36 @@ fn trace_nested_placement_from_model_through_pdf_and_replay_without_writing() {
                 .any(|e| e["data"]["stage"] == stage),
             "{stage} {events}"
         );
+    }
+    // #886: instance:ID never widens to the lineage, handle, parent or placement chain.
+    let by_source = |source: &str| -> Vec<Value> {
+        let page = traced(&["doctor", "--replay", "run.jsonl", "--source", source], true);
+        page["events"].as_array().unwrap().clone()
+    };
+    for selector in [wrong.as_str(), short.as_str()] {
+        let found = by_source(selector);
+        assert_eq!(found.len(), 1, "{selector}: {found:?}");
+        assert_eq!(found[0]["data"]["stage"], "measure.source");
+        assert_eq!(found[0]["data"]["detail"]["selector"], "instance");
+        assert_eq!(found[0]["outcome"], false);
+    }
+    let other = rows[1]["instance"].as_str().unwrap();
+    for (instance, measured) in [(id, true), (other, false)] {
+        let found = by_source(format!("instance:{instance}").as_str());
+        assert!(!found.is_empty());
+        for e in &found {
+            let (data, detail) = (&e["data"], &e["data"]["detail"]);
+            assert!(
+                data["source"] == instance
+                    || detail["instance"] == instance
+                    || detail["pdf_origin"]["instance"] == instance,
+                "{instance}: {e}"
+            );
+        }
+        let success = found
+            .iter()
+            .any(|e| e["data"]["stage"] == "measure.source" && e["outcome"] == true);
+        assert_eq!(success, measured, "{instance}");
     }
     assert_eq!(std::fs::read(&log).unwrap(), before);
     std::fs::write(dir.join("partial.jsonl"), &before[..before.len() - 1]).unwrap();

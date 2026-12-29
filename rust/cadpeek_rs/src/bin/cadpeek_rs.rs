@@ -1010,7 +1010,8 @@ AI AGENT NOTES:
   Routes automatically by --tiles, --split-frames, or -o file extension:
     * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
     * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default), png, or pdf (writes per-frame PDFs + <out>/frames_all.pdf)
-    * -o *.dwg/.dxf (from .pdf input) -> vector PDF->CAD import (defaults to mode='recover', useSourceIdentity=true; JS cad.importPdf defaults to mode='visual' — pass { mode: 'recover' } to match)
+    * -o *.dwg/.dxf (from .pdf input) -> vector PDF->CAD import of ONE whole page (defaults to mode='recover', useSourceIdentity=true; JS cad.importPdf defaults to mode='visual' — pass { mode: 'recover' } to match).
+                         --layout takes 'auto' (page 1), 'Page N' or N with N >= 1; 'all', other names, --bbox/--norm and raster-only options are refused before anything is written
     * -o *.pdf       -> searchable vector PDF (supports --layout all)
     * -o *.svg       -> layer-grouped vector SVG
     * -o *.jpg/.png  -> VLM-optimized raster crop")]
@@ -2381,6 +2382,56 @@ fn execute_crop_cmd(
     Ok(())
 }
 
+/// `render <in>.pdf -o <out>.dwg|.dxf`: import the one page `validate_and_route` resolved.
+/// The trajectory records the requested layout, the page it resolved to and the region policy,
+/// so a caller can check from `flow.trajectory` which page was written and that it is whole.
+fn execute_pdf_import_cmd(
+    req: &RenderRequest<'_>,
+    page: command_dispatch::PdfImportPage,
+    json: bool,
+) -> Result<(), CadError> {
+    use _rust_core::cad_trace::record_step;
+    let requested = format!("page={}", page.page);
+    record_step(
+        "pdf_import.select",
+        req.layout,
+        &format!("{requested} ({})", page.selection()),
+    );
+    record_step("pdf_import.region", "bbox=none norm=none", "full_page");
+    let mut opts = serde_json::Map::new();
+    opts.insert("page".into(), json!(page.page));
+    opts.insert("mode".into(), json!("recover"));
+    opts.insert("useSourceIdentity".into(), json!(true));
+    let val = _rust_core::compiler_host::pdf_import::import_pdf_in_process(
+        Path::new(req.file),
+        Path::new(req.out),
+        Some(&opts),
+    )
+    .map_err(|e| {
+        record_step("pdf_import.write", &requested, "ERR");
+        CadError::from_message(&e)
+    })?;
+    record_step(
+        "pdf_import.write",
+        &requested,
+        &format!(
+            "page={}/{} {}",
+            val["page"],
+            val["page_count"],
+            val["format"].as_str().unwrap_or("?")
+        ),
+    );
+    if json {
+        print_json_pretty(&val)?;
+    } else {
+        println!(
+            "Imported PDF page {} -> {} ({} vector, {} text entities)",
+            val["page"], val["out_path"], val["vector_entities"], val["text_entities"]
+        );
+    }
+    Ok(())
+}
+
 fn execute_pdf_cmd(
     req: &PdfRenderRequest<'_>,
     json: bool,
@@ -3580,39 +3631,6 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             Ok(())
         })?,
         Commands::Render(args) => {
-            let in_lower = args.common.file.to_ascii_lowercase();
-            let out_lower = args.out.to_ascii_lowercase();
-            if in_lower.ends_with(".pdf") && (out_lower.ends_with(".dwg") || out_lower.ends_with(".dxf")) {
-                let page = args
-                    .common
-                    .layout
-                    .trim()
-                    .trim_start_matches("Page ")
-                    .trim_start_matches("page ")
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&p| p >= 1)
-                    .unwrap_or(1);
-                let mut opts = serde_json::Map::new();
-                opts.insert("page".into(), serde_json::json!(page));
-                opts.insert("mode".into(), serde_json::json!("recover"));
-                opts.insert("useSourceIdentity".into(), serde_json::json!(true));
-                let val = _rust_core::compiler_host::pdf_import::import_pdf_in_process(
-                    Path::new(&args.common.file),
-                    Path::new(&args.out),
-                    Some(&opts),
-                )
-                .map_err(|e| CadError::from_message(&e))?;
-                if args.common.json {
-                    print_json_pretty(&val)?;
-                } else {
-                    println!(
-                        "Imported PDF page {} -> {} ({} vector, {} text entities)",
-                        val["page"], val["out_path"], val["vector_entities"], val["text_entities"]
-                    );
-                }
-                return Ok(());
-            }
             _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
             let renderer_backend = args
                 .renderer
@@ -3661,6 +3679,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 },
             };
             let route = req.validate_and_route()?;
+            if let RenderRoute::PdfImport(page) = route {
+                return execute_pdf_import_cmd(&req, page, args.common.json);
+            }
             if let (RenderRoute::Source, Some(id)) = (route, req.source) {
                 use _rust_core::scene_ir::source::{run, Action};
                 let val = run(
@@ -3687,6 +3708,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let v7_ctx = Some((source_file.as_deref(), &pack, args.save_context));
             match route {
                 RenderRoute::Source => return Err(CadError::invalid_args("missing source")),
+                RenderRoute::PdfImport(_) => {
+                    return Err(CadError::runtime("PDF to CAD import is dispatched before rule-pack resolution"))
+                }
                 RenderRoute::Preview => {
                     let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(req.file, req.out)?;
                     if args.common.json {
