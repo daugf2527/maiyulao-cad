@@ -79,6 +79,10 @@ ANCESTOR_CONFIG_FILES = (
 )
 
 _STRING_LITERAL = re.compile(r'(?<![A-Za-z0-9_#])"((?:[^"\\\n]|\\.)*)"')
+# include_str!/include_bytes!/#[path] 的字面量总是相对所在文件目录，可以不含 ``/``。
+_FILE_RELATIVE_LITERAL = re.compile(
+    r'(?:\binclude_(?:str|bytes)!\s*\(\s*|#\s*\[\s*path\s*=\s*)"((?:[^"\\\n]|\\.)*)"'
+)
 
 # 工作流过滤块缺失、过滤名不存在或 YAML 本身不合法（dorny/paths-filter 运行时同样失败）。
 FilterError = FilterSyntaxError
@@ -179,6 +183,12 @@ def _strip_format_tail(lit: str) -> str:
 def scan_rust_literals(rel_file: str, text: str, manifest_dir: PurePosixPath | None) -> list[str]:
     candidates: list[str] = []
     file_dir = PurePosixPath(rel_file).parent
+    for m in _FILE_RELATIVE_LITERAL.finditer(text):
+        lit = m.group(1).replace("\\\\", "\\")
+        if lit and "\\" not in lit and not lit.startswith("/"):
+            resolved = normalize(file_dir, lit)
+            if resolved is not None:
+                candidates.append(resolved)
     for m in _STRING_LITERAL.finditer(text):
         lit = _strip_format_tail(m.group(1).replace("\\\\", "\\"))
         if not lit or "\\" in lit or "://" in lit:
@@ -263,6 +273,8 @@ def collect_external_inputs(
     seen: set[str] = set()
 
     def add(candidate: str, origin: str) -> None:
+        if candidate == rust_root:
+            return  # 与仓库根一样，rust/ 本身只是拼接基准（如 tests 里的 "../.."），不是输入
         for f in tracked.resolve(candidate):
             if f in seen:
                 continue
@@ -281,7 +293,7 @@ def collect_external_inputs(
         text = read_text(rel)
         mdir = manifest_dir_for(rel, manifests)
         for lineno, line in enumerate(text.splitlines(), 1):
-            if '"' not in line or "/" not in line:
+            if '"' not in line or ("/" not in line and "include_" not in line and "path" not in line):
                 continue
             for cand in scan_rust_literals(rel, line, mdir):
                 add(cand, f"{rel}:{lineno}")
