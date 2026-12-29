@@ -53,6 +53,9 @@ jobs:
           filters: |
             rust:
               - 'rust/**'
+              - 'examples/**'
+              - 'tests/fixtures/**'
+              - 'scripts/eval/agent_ab/compiler.d.ts'
               - 'pyproject.toml'
               - '.github/workflows/ci.yml'
               - 'scripts/ci/**'
