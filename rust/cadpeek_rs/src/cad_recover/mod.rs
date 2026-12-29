@@ -881,6 +881,82 @@ fn glyph_stroke_len_range(s: f64) -> (f64, f64) {
     (GLYPH_STROKE_MIN_PAPER_MM * s, GLYPH_STROKE_MAX_PAPER_MM * s)
 }
 
+const SMOOTH_CHORD_COS_MIN: f64 = 0.5;
+
+fn unit_vec(a: [f64; 2], b: [f64; 2]) -> Option<[f64; 2]> {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len = dx.hypot(dy);
+    (len > 0.0).then(|| [dx / len, dy / len])
+}
+
+/// Flatten degree-2 smooth chord chains (exploded curve polylines from PDF/SHX glyphs) into one
+/// span per curve before taking the page median, so tiny arc tessellation steps never pull `gap`
+/// far below real glyph spacing. Disjoint strokes, corners (>= 60 deg), and junctions stay split.
+fn smoothed_curve_spans(strokes: &[GlyphStroke], min_len: f64) -> Vec<f64> {
+    let tol = (min_len * 0.05).max(1e-6);
+    let end_items: Vec<GeomWithData<Rectangle<[f64; 2]>, (usize, bool)>> = strokes
+        .iter()
+        .enumerate()
+        .filter(|(_, st)| st.segs.len() == 1)
+        .flat_map(|(i, st)| {
+            let (a, b) = st.segs[0];
+            [false, true].into_iter().map(move |is_end| {
+                let p = if is_end { b } else { a };
+                GeomWithData::new(Rectangle::from_corners([p[0] - tol, p[1] - tol], [p[0] + tol, p[1] + tol]), (i, is_end))
+            })
+        })
+        .collect();
+    let tree = RTree::bulk_load(end_items);
+    let mut uf = UnionFind::new(strokes.len());
+    for (i, st) in strokes.iter().enumerate() {
+        if st.segs.len() != 1 {
+            continue;
+        }
+        let (a, b) = st.segs[0];
+        let Some(dir_i) = unit_vec(a, b) else { continue; };
+        for is_end in [false, true] {
+            let p = if is_end { b } else { a };
+            let hits: Vec<(usize, bool)> = tree
+                .locate_in_envelope_intersecting(AABB::from_corners([p[0], p[1]], [p[0], p[1]]))
+                .filter(|h| h.data.0 != i)
+                .map(|h| h.data)
+                .collect();
+            if hits.len() != 1 {
+                continue;
+            }
+            let (j, j_end) = hits[0];
+            if strokes[j].layer != st.layer {
+                continue;
+            }
+            let (ja, jb) = strokes[j].segs[0];
+            let q = if j_end { jb } else { ja };
+            if (p[0] - q[0]).hypot(p[1] - q[1]) > tol {
+                continue;
+            }
+            let Some(dir_j) = unit_vec(ja, jb) else { continue; };
+            // Outward traversal dot product: -1 means antiparallel (collinear reverse), +1 smooth continuation.
+            let sign = if is_end != j_end { 1.0 } else { -1.0 };
+            if (dir_i[0] * dir_j[0] + dir_i[1] * dir_j[1]) * sign > SMOOTH_CHORD_COS_MIN {
+                uf.union(i, j);
+            }
+        }
+    }
+    let mut merged: BTreeMap<usize, [f64; 4]> = BTreeMap::new();
+    for (i, st) in strokes.iter().enumerate() {
+        let root = uf.find(i);
+        merged
+            .entry(root)
+            .and_modify(|bb| {
+                bb[0] = bb[0].min(st.bbox[0]);
+                bb[1] = bb[1].min(st.bbox[1]);
+                bb[2] = bb[2].max(st.bbox[2]);
+                bb[3] = bb[3].max(st.bbox[3]);
+            })
+            .or_insert(st.bbox);
+    }
+    merged.into_values().map(|b| (b[2] - b[0]).max(b[3] - b[1])).collect()
+}
+
 /// Cluster glyph-sized vector strokes via `rstar::RTree` + `UnionFind`.
 fn cluster_glyph_strokes(doc: &CadDocument, s: f64) -> GlyphClusters {
     let (min_len, max_len) = glyph_stroke_len_range(s);
@@ -891,10 +967,7 @@ fn cluster_glyph_strokes(doc: &CadDocument, s: f64) -> GlyphClusters {
     if strokes.len() < MIN_ROI_STROKES {
         return GlyphClusters { strokes, groups: Vec::new(), median_span: 0.0 };
     }
-    let mut spans: Vec<f64> = strokes
-        .iter()
-        .map(|st| (st.bbox[2] - st.bbox[0]).max(st.bbox[3] - st.bbox[1]))
-        .collect();
+    let mut spans = smoothed_curve_spans(&strokes, min_len);
     let median_span = median_sorted(&mut spans);
     let gap = (median_span * 0.8).max(0.5 * s);
     let padded = |b: [f64; 4]| ([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]);
