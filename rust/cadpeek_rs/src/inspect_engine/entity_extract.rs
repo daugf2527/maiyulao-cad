@@ -7,9 +7,10 @@ use crate::dimensions_scale::{
     estimate_cad_text_width, text_entity_visual_center_ocs,
 };
 use crate::geometry_core::{
-    attrib_anchor_xy, attrib_visual_corners_2d_with_font, entity_bbox_rotated_indexed,
-    mtext_value_corners_2d, ocs_xy, proxy_text_etype, text_visual_corners_2d_with_font,
-    visual_corners_aabb_xf, TextItem, TextSource,
+    attdef_anchor_xy, attdef_visual_corners_2d, attrib_anchor_xy,
+    attrib_visual_corners_2d_with_font, entity_bbox_rotated_indexed, mtext_value_corners_2d,
+    proxy_text_etype, text_visual_corners_2d_with_font, visual_corners_aabb_xf, TextItem,
+    TextSource,
 };
 use crate::scene_ir::SceneMat2D;
 use crate::text_decode::text_anchor_ocs;
@@ -218,24 +219,27 @@ pub(crate) fn extract_block_const_attdef(
     if txt.is_empty() {
         return;
     }
-    let (ox, oy) = ocs_xy(
-        attdef.normal.z,
-        attdef.insertion_point.x,
-        attdef.insertion_point.y,
-    );
+    // Same DXF 72/73 anchor and box as an ATTRIB of this justification (and as the
+    // preview), so a constant Center/Right attribute is not read at its cached group 10.
+    let (ox, oy) = attdef_anchor_xy(attdef);
     let (wx, wy) = placement.mat.apply(ox, oy);
-    if !placement.in_clip(wx, wy) {
+    if !wx.is_finite() || !wy.is_finite() || !placement.in_clip(wx, wy) {
         return;
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-    let h_w = (attdef.height * sc).abs();
-    let est_w = estimate_cad_text_width(&txt, h_w.max(1e-4), attdef.width_factor.abs().max(0.1));
-    let vb = Some([rx, ry, rx + est_w.max(h_w * 0.5), ry + h_w.max(1e-4)]);
+    let vb = visual_corners_aabb_xf(
+        attdef_visual_corners_2d(attdef, &txt),
+        placement.mat_opt(),
+        placement.rotation.do_rot,
+        placement.rotation.cos_a,
+        placement.rotation.sin_a,
+    );
+    let (cx, cy) = vb.map_or((rx, ry), |[x0, y0, x1, y1]| (0.5 * (x0 + x1), 0.5 * (y0 + y1)));
     target.texts.push(TextItem {
         x: norm_coord(rx),
         y: norm_coord(ry),
-        cx: norm_coord(rx + 0.5 * est_w),
-        cy: norm_coord(ry + 0.5 * h_w),
+        cx: norm_coord(cx),
+        cy: norm_coord(cy),
         text: txt,
         etype: "ATTRIB".to_string(),
         layer: meta.layer,

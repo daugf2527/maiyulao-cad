@@ -510,17 +510,27 @@ impl<'a> BuildCtx<'a> {
         if txt.is_empty() {
             return None;
         }
-        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-            attdef.normal,
-            attdef.insertion_point.x,
-            attdef.insertion_point.y,
-            attdef.insertion_point.z,
-        );
+        // A template or constant ATTDEF is placed by the same DXF 72/73 rule as an
+        // ATTRIB (and as the preview): group 11 anchors Center, Middle, Right and the
+        // non-baseline Left justifications, so a cached group 10 never moves it.
+        let (ox, oy) = crate::geometry_core::attdef_anchor_xy(attdef);
         let (wx, wy) = leaf.mat.apply(ox, oy);
+        if !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
         let h = attdef.height.abs() * leaf.mat.scale_est().max(1e-9);
-        let h_eff = h.max(1e-12);
-        let w = cad_kernel::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
-        let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h_eff];
+        let bbox = crate::geometry_core::attdef_visual_corners_2d(attdef, &txt)
+            .and_then(|corners| {
+                let wpts: Vec<[f64; 2]> = corners
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        let (x, y) = leaf.mat.apply(cx, cy);
+                        [x, y]
+                    })
+                    .collect();
+                bbox_from_points(&wpts)
+            })
+            .unwrap_or([wx, wy, wx, wy]);
         let attdef_rot_deg =
             effective_text_rotation_wcs_rad(&leaf.mat, attdef.normal, attdef.rotation).to_degrees();
         self.push_entity(

@@ -816,17 +816,137 @@ pub fn attrib_justification(
     AttribJustification { align_x, align_y, stores_alignment_point, anchor_is_alignment_point }
 }
 
+/// The placement an ATTRIB and an ATTDEF share (DXF groups 10, 11, 40, 41, 50, 72, 73
+/// and 210). A constant ATTDEF is drawn by every INSERT of its block from these fields
+/// alone, so scene geometry, inspect text and viewport culling place both entity kinds
+/// through this one view of the shared justification rule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttribPlacement {
+    pub insertion_point: acadrust::Vector3,
+    pub alignment_point: acadrust::Vector3,
+    pub normal: acadrust::Vector3,
+    pub height: f64,
+    pub rotation: f64,
+    pub width_factor: f64,
+    pub horizontal: acadrust::entities::HorizontalAlignment,
+    pub vertical: acadrust::entities::VerticalAlignment,
+}
+
+impl From<&acadrust::entities::AttributeEntity> for AttribPlacement {
+    fn from(att: &acadrust::entities::AttributeEntity) -> Self {
+        Self {
+            insertion_point: att.insertion_point,
+            alignment_point: att.alignment_point,
+            normal: att.normal,
+            height: att.height,
+            rotation: att.rotation,
+            width_factor: att.width_factor,
+            horizontal: att.horizontal_alignment,
+            vertical: att.vertical_alignment,
+        }
+    }
+}
+
+impl From<&acadrust::entities::AttributeDefinition> for AttribPlacement {
+    fn from(def: &acadrust::entities::AttributeDefinition) -> Self {
+        Self {
+            insertion_point: def.insertion_point,
+            alignment_point: def.alignment_point,
+            normal: def.normal,
+            height: def.height,
+            rotation: def.rotation,
+            width_factor: def.width_factor,
+            horizontal: def.horizontal_alignment,
+            vertical: def.vertical_alignment,
+        }
+    }
+}
+
+impl AttribPlacement {
+    pub fn justification(&self) -> AttribJustification {
+        attrib_justification(self.horizontal, self.vertical)
+    }
+
+    /// The effective OCS anchor in WCS XY: a finite group 11 whenever the justification
+    /// places the text by it, at the block origin too; group 10 otherwise.
+    pub fn anchor_xy(&self) -> (f64, f64) {
+        let use_align = self.justification().anchor_is_alignment_point
+            && self.alignment_point.x.is_finite()
+            && self.alignment_point.y.is_finite();
+        let pt = if use_align {
+            self.alignment_point
+        } else {
+            self.insertion_point
+        };
+        cad_kernel::transform::ocs_to_wcs_2d(self.normal, pt.x, pt.y, pt.z)
+    }
+
+    /// Visual corners of `text` (already decoded) laid out by this placement, or `None`
+    /// when the text is blank.
+    pub fn corners_2d(&self, text: &str) -> Option<[(f64, f64); 4]> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let h = self.height.abs().max(1e-12);
+        let justification = self.justification();
+        let (align_x, align_y) = (justification.align_x, justification.align_y);
+        // Aligned and Fit fit the text between group 10 and group 11.
+        let fitted = (justification.stores_alignment_point
+            && !justification.anchor_is_alignment_point)
+            .then(|| {
+                (self.alignment_point.x - self.insertion_point.x)
+                    .hypot(self.alignment_point.y - self.insertion_point.y)
+            })
+            .filter(|span| span.is_finite() && *span > 0.0);
+        let w = fitted.unwrap_or_else(|| {
+            estimate_cad_text_width(trimmed, h, self.width_factor).max(h * 0.25)
+        });
+        let (ox, oy) = self.anchor_xy();
+        let lx0 = -align_x * w;
+        let lx1 = (1.0 - align_x) * w;
+        let ly0 = -align_y * h;
+        let ly1 = (1.0 - align_y) * h;
+        let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(self.normal);
+        let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+        let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
+            self.normal,
+            self.rotation.cos(),
+            self.rotation.sin(),
+            0.0,
+        );
+        let ulen = ux.hypot(uy);
+        let (cr, sr) = if ulen > 1e-12 {
+            (mir * ux / ulen, mir * uy / ulen)
+        } else {
+            (self.rotation.cos(), self.rotation.sin())
+        };
+        Some([
+            (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
+            (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
+            (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
+            (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
+        ])
+    }
+}
+
 pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
-    let use_align = attrib_justification(att.horizontal_alignment, att.vertical_alignment)
-        .anchor_is_alignment_point
-        && att.alignment_point.x.is_finite()
-        && att.alignment_point.y.is_finite();
-    let pt = if use_align {
-        att.alignment_point
-    } else {
-        att.insertion_point
-    };
-    cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z)
+    AttribPlacement::from(att).anchor_xy()
+}
+
+/// Anchor of an ATTDEF (a template, or a constant attribute every INSERT draws) by the
+/// same justification rule as [`attrib_anchor_xy`].
+pub fn attdef_anchor_xy(def: &acadrust::entities::AttributeDefinition) -> (f64, f64) {
+    AttribPlacement::from(def).anchor_xy()
+}
+
+/// Visual corners of an ATTDEF showing `text` (its decoded default or tag), by the same
+/// rule as [`attrib_visual_corners_2d_with_font`].
+pub fn attdef_visual_corners_2d(
+    def: &acadrust::entities::AttributeDefinition,
+    text: &str,
+) -> Option<[(f64, f64); 4]> {
+    AttribPlacement::from(def).corners_2d(text)
 }
 
 pub fn attrib_visual_corners_2d(
@@ -862,47 +982,7 @@ pub fn attrib_visual_corners_2d_with_font(
         Some(&decode_ctx.shx_registry),
     )
     .0;
-    let trimmed = txt.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let h = att.height.abs().max(1e-12);
-    let justification = attrib_justification(att.horizontal_alignment, att.vertical_alignment);
-    let (align_x, align_y) = (justification.align_x, justification.align_y);
-    // Aligned and Fit fit the text between group 10 and group 11.
-    let fitted = (justification.stores_alignment_point && !justification.anchor_is_alignment_point)
-        .then(|| {
-            (att.alignment_point.x - att.insertion_point.x)
-                .hypot(att.alignment_point.y - att.insertion_point.y)
-        })
-        .filter(|span| span.is_finite() && *span > 0.0);
-    let w = fitted
-        .unwrap_or_else(|| estimate_cad_text_width(trimmed, h, att.width_factor).max(h * 0.25));
-    let (ox, oy) = attrib_anchor_xy(att);
-    let lx0 = -align_x * w;
-    let lx1 = (1.0 - align_x) * w;
-    let ly0 = -align_y * h;
-    let ly1 = (1.0 - align_y) * h;
-    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(att.normal);
-    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
-    let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
-        att.normal,
-        att.rotation.cos(),
-        att.rotation.sin(),
-        0.0,
-    );
-    let ulen = ux.hypot(uy);
-    let (cr, sr) = if ulen > 1e-12 {
-        (mir * ux / ulen, mir * uy / ulen)
-    } else {
-        (att.rotation.cos(), att.rotation.sin())
-    };
-    Some([
-        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
-        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
-    ])
+    AttribPlacement::from(att).corners_2d(&txt)
 }
 
 
@@ -3581,5 +3661,52 @@ mod attrib_justification_tests {
             let c = attrib_visual_corners_2d(&att, &decode).expect("degenerate corners");
             assert!(c[1].0 > c[0].0, "{h:?} {c:?}");
         }
+    }
+
+    #[test]
+    fn an_attdef_is_placed_exactly_like_an_attrib_of_the_same_justification() {
+        use acadrust::entities::AttributeDefinition;
+        let decode = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_936");
+        let mut att = AttributeEntity::simple("TAG", "AAAA");
+        let mut def = AttributeDefinition::constant("TAG", "AAAA");
+        for (start, anchor, rotation) in [
+            // A cached group 10 far from an origin group 11.
+            (Vector3::new(-16.0, -5.0, 0.0), Vector3::ZERO, 0.0),
+            // Coincident points, as ezdxf writes them, on a rotated baseline.
+            (Vector3::new(7.0, 3.0, 0.0), Vector3::new(7.0, 3.0, 0.0), 0.7),
+            // Far from the origin, where the anchor must not lose its offset.
+            (Vector3::new(1e9, -1e9, 0.0), Vector3::new(1e9 + 40.0, -1e9, 0.0), 0.0),
+        ] {
+            for v in VERTICAL {
+                for h in [H::Left, H::Center, H::Right, H::Aligned, H::Middle, H::Fit] {
+                    att.set_alignment(h, v);
+                    def.set_alignment(h, v);
+                    (att.insertion_point, def.insertion_point) = (start, start);
+                    (att.alignment_point, def.alignment_point) = (anchor, anchor);
+                    (att.height, def.height) = (2.0, 2.0);
+                    (att.rotation, def.rotation) = (rotation, rotation);
+                    assert_eq!(attdef_anchor_xy(&def), attrib_anchor_xy(&att), "{h:?} {v:?}");
+                    assert_eq!(
+                        attdef_visual_corners_2d(&def, "AAAA"),
+                        attrib_visual_corners_2d(&att, &decode),
+                        "{h:?} {v:?}"
+                    );
+                }
+            }
+        }
+        // Center keeps an origin group 11 however far the cached group 10 is.
+        def.set_alignment(H::Center, V::Baseline);
+        def.insertion_point = Vector3::new(-1e6, 1e6, 0.0);
+        def.alignment_point = Vector3::ZERO;
+        assert!(same(attdef_anchor_xy(&def), (0.0, 0.0)));
+        let c = attdef_visual_corners_2d(&def, "AAAA").expect("centred corners");
+        assert!(same((c[0].0 + c[1].0, c[0].1), (0.0, 0.0)), "{c:?}");
+        // A non-finite group 11 is unusable, so the text falls back to group 10.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            def.alignment_point = Vector3::new(bad, 0.0, 0.0);
+            assert!(same(attdef_anchor_xy(&def), (-1e6, 1e6)), "{bad}");
+        }
+        // Blank text has no box.
+        assert_eq!(attdef_visual_corners_2d(&def, " \t"), None);
     }
 }

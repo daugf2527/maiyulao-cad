@@ -276,3 +276,82 @@ fn changing_glyphs_can_change_the_start_without_changing_the_length() {
     assert!(centered("WW").insertion_point.x < -8.);
     assert!(centered("ii").insertion_point.x > -8.);
 }
+
+/// A constant ATTDEF has no ATTRIB: every INSERT draws it from the ATTDEF itself.
+/// Its cached group 10 is far from group 11, as an older writer may leave it.
+fn constant_labels(path: &Path) {
+    use acadrust::entities::{Insert, VerticalAlignment};
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let mut block = BlockRecord::new("CONST");
+    block.handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    for (tag, h, v, start, anchor) in [
+        ("CENTER", HorizontalAlignment::Center, VerticalAlignment::Baseline, [-50., -5.], [0., 0.]),
+        ("RIGHT", HorizontalAlignment::Right, VerticalAlignment::Baseline, [-50., 25.], [0., 30.]),
+        ("TOPLEFT", HorizontalAlignment::Left, VerticalAlignment::Top, [-50., 45.], [0., 50.]),
+        // Left/Baseline has no group 11: whatever it holds, the text starts at group 10.
+        ("LEFT", HorizontalAlignment::Left, VerticalAlignment::Baseline, [-8., 75.], [0., 0.]),
+    ] {
+        let mut def = AttributeDefinition::constant(tag, "AA").with_height(10.);
+        def.common.owner_handle = owner;
+        def.set_alignment(h, v);
+        def.insertion_point = Vector3::new(start[0], start[1], 0.);
+        def.alignment_point = Vector3::new(anchor[0], anchor[1], 0.);
+        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+    }
+    doc.add_entity(EntityType::Insert(Insert::new("CONST", Vector3::new(100., 200., 0.))))
+        .unwrap();
+    DwgWriter::write_to_file(path, &doc).unwrap();
+}
+
+#[test]
+fn constant_attdef_is_placed_by_its_justification_in_scene_and_inspect_932() {
+    let dir = hermetic_tempdir();
+    let src = dir.path().join("constant.dwg");
+    constant_labels(&src);
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * (1. + b.abs());
+    // A bbox may be rounded outward to 4 significant digits of its span (`BBoxDict`),
+    // 2 decimals at this size: an edge up to 0.01 outside the exact box, a width 0.02.
+    let edge = |a: f64, b: f64| (a - b).abs() <= 0.02 + 1e-9 * b.abs();
+    // World anchor (block point moved by (100, 200)) and the shares of the advance and
+    // of the height before it. The advance is the estimator's, the same for all four.
+    let expected = [
+        ("CENTER", [100., 200.], (0.5, 0.)),
+        ("RIGHT", [100., 230.], (1., 0.)),
+        ("TOPLEFT", [100., 250.], (0., 1.)),
+        ("LEFT", [92., 275.], (0., 0.)),
+    ];
+    let tmp = dir.path();
+    let args = ["query", path_str(&src), "--type", "ATTRIB", "--json"];
+    let scene = run_json(&args, tmp, "scene");
+    let rows = scene["entities"].as_array().expect("scene rows");
+    assert_eq!(rows.len(), expected.len(), "{scene}");
+    let args = ["inspect", path_str(&src), "--json"];
+    let inspect = run_json(&args, tmp, "inspect");
+    let texts = inspect["inspect"]["texts"].as_array().expect("inspect texts");
+    let mut advances = Vec::new();
+    for (tag, anchor, (share_x, share_y)) in expected {
+        // Every row shows the same value, so match each one by its own bottom edge.
+        let bottom = anchor[1] - share_y * 10.;
+        let row = rows
+            .iter()
+            .find(|r| edge(r["bbox"][1].as_f64().unwrap(), bottom))
+            .unwrap_or_else(|| panic!("{tag}: no scene row with bottom {bottom} in {scene}"));
+        let [x0, y0, x1, y1] = [0_usize, 1, 2, 3].map(|k| row["bbox"][k].as_f64().unwrap());
+        let advance = x1 - x0;
+        assert!(advance > 0., "{tag}: {row}");
+        assert!(edge(x0 + share_x * advance, anchor[0]), "{tag}: {row}");
+        assert!(edge(y1 - y0, 10.), "{tag}: {row}");
+        advances.push(advance);
+        assert!(
+            texts.iter().any(|t| {
+                t["text"] == "AA"
+                    && near(t["x"].as_f64().unwrap(), anchor[0])
+                    && near(t["y"].as_f64().unwrap(), anchor[1])
+            }),
+            "{tag}: no inspect text at {anchor:?} in {texts:?}"
+        );
+    }
+    assert!(advances.iter().all(|&w| edge(w, advances[0])), "{advances:?}");
+}
