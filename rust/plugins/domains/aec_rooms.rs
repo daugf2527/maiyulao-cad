@@ -26,7 +26,7 @@ use crate::rot_xy;
 use crate::rule_pack_ctx::MeasureUnits;
 use crate::scene_ir::{
     contour_signed_area as poly_signed_area, polygon_centroid,
-    polygon_difference_components, BooleanPolygonsResult, OverlayPolygon, polyline_perimeter, NormalizedScene, PolyCurveSeg,
+    polygon_difference_components, BooleanPolygonsResult, OverlayPolygon, polyline_perimeter, NormalizedScene,
 };
 use acadrust::CadDocument;
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -339,18 +339,7 @@ fn canonical_dir(a: [f64; 2], b: [f64; 2]) -> Option<([f64; 2], [f64; 2], f64)> 
     Some(([ux, uy], [-uy, ux], len))
 }
 
-fn sample_projected_arc(pa: &cad_kernel::transform::ProjectedArc, w_min: f64) -> Vec<[f64; 2]> {
-    let sweep_abs = pa.sweep.abs();
-    if !(sweep_abs.is_finite() && sweep_abs > 1e-9) {
-        return Vec::new();
-    }
-    let r = 0.5 * (pa.u.0.hypot(pa.u.1) + pa.v.0.hypot(pa.v.1));
-    let max_steps = (r * sweep_abs / w_min.max(1e-6)).floor().max(1.0) as usize;
-    let steps = ((sweep_abs / 0.02).ceil() as usize).clamp(1, 320).min(max_steps);
-    (0..=steps)
-        .map(|k| pa.point(pa.start + pa.sweep * (k as f64 / steps as f64)).into())
-        .collect()
-}
+use crate::area_evidence::curves::{sample_projected_arc, wall_points};
 
 /// Estimate CAD-unit search scale from `NormalizedScene` extents & text heights ONLY when
 /// authoritative scale calibration is unavailable (`unit_inferred = true`, `area_m2 = None`).
@@ -1509,6 +1498,7 @@ fn extract_rooms_on_layers_with_budget(
     let sl_cos_face = rules.door_facing_angle_deg.to_radians().cos();
 
     let mut all_segs: Vec<RawSeg> = Vec::new();
+    let mut wall_curves = std::collections::BTreeMap::new();
     let mut geo_leaf_cands: Vec<([f64; 2], [f64; 2], String)> = Vec::new();
     let mut col_segs: Vec<ObstacleSegment> = Vec::new();
     let mut door_arcs: Vec<DoorArc> = Vec::new();
@@ -1666,7 +1656,10 @@ fn extract_rooms_on_layers_with_budget(
         if e.etype == "ARC" {
             if role == EntityRole::ExplicitWall {
                 let sampled = match e.projected_arc.as_deref() {
-                    Some(pa) => sample_projected_arc(pa, w_min),
+                    Some(pa) => {
+                        wall_curves.insert(ei, w_min);
+                        sample_projected_arc(pa, w_min)
+                    }
                     None => e.points.clone(),
                 };
                 for pair in sampled.windows(2) {
@@ -1805,38 +1798,9 @@ fn extract_rooms_on_layers_with_budget(
         // Polyline (LWPOLYLINE / POLYLINE / POLYLINE2D / POLYLINE3D)
         let has_bulge_curves = e.curve_segments.is_some();
         let curved_wall = is_wall_ly && has_bulge_curves;
-        let pts: Vec<[f64; 2]> = if curved_wall {
-            if let Some(csegs) = e.curve_segments.as_deref() {
-                let mut refined = Vec::new();
-                for cs in csegs {
-                    match cs {
-                        PolyCurveSeg::Line(p0, p1) => {
-                            if refined.last() != Some(p0) {
-                                refined.push(*p0);
-                            }
-                            refined.push(*p1);
-                        }
-                        PolyCurveSeg::Arc(pa) | PolyCurveSeg::Shallow(pa, _) => {
-                            let arc_pts = sample_projected_arc(pa, w_min);
-                            for pt in arc_pts {
-                                if refined.last() != Some(&pt) {
-                                    refined.push(pt);
-                                }
-                            }
-                        }
-                    }
-                }
-                if e.closed && refined.len() > 2 {
-                    if let (Some(&first), Some(&last)) = (refined.first(), refined.last()) {
-                        if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-6 {
-                            refined.pop();
-                        }
-                    }
-                }
-                refined
-            } else {
-                e.points.clone()
-            }
+        let pts = if let Some(segments) = e.curve_segments.as_deref().filter(|_| curved_wall) {
+            wall_curves.insert(ei, w_min);
+            wall_points(segments, e.closed, w_min)
         } else {
             e.points.clone()
         };
@@ -4065,7 +4029,7 @@ fn extract_rooms_on_layers_with_budget(
                 island_sources: kr.island_sources.into_iter().cloned().collect(),
                 instances: Vec::new(),
         };
-        evidence.bind_instances(scene_ref, doc)?;
+        evidence.bind_instances(scene_ref, doc, &wall_curves)?;
         let mut handle_set = BTreeSet::new();
         let mut layer_set_ev = BTreeSet::new();
         for (handle, layer) in evidence.subject_sources.edges.iter().filter_map(|e| e.decoded.as_ref()) {

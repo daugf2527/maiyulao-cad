@@ -103,7 +103,7 @@ impl Record {
                 .ok_or_else(|| {
                     CadError::invalid_args("net drawing requires calibrated units (set --unit)")
                 })?;
-            let line_edges_verified = self.native_inputs.then(|| ev.verify_line_inputs()).transpose()?;
+            let edges = self.native_inputs.then(|| ev.verify_edges()).transpose()?;
             let island_owners_verified = self.native_inputs.then(|| ev.verify_island_inputs()).transpose()?;
             let strips_verified = self.strip_inputs.then(|| ev.verify_strip_inputs()).transpose()?;
             let net = ev.replay();
@@ -130,7 +130,8 @@ impl Record {
                 }
                 rows.push(
                     json!({"id":item.id, "area_cad":net.area, "area_mm2":net.area * scale.powi(2),
-                    "line_edges_verified":line_edges_verified,
+                    "line_edges_verified":edges.map(|v| v.0),
+                    "sampled_edges_verified":edges.map(|v| v.1),
                     "island_owners_verified":island_owners_verified,
                     "strips_verified":strips_verified,
                     "net_polygons":net.polygons, "area_evidence":ev, "components":[]}),

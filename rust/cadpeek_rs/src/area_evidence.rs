@@ -2,6 +2,7 @@
 use crate::scene_ir::{polygon_difference_components, BooleanPolygonsResult, OverlayPolygon};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+pub(crate) mod curves;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,8 +95,8 @@ fn segment_key(segment: [[f64; 2]; 2]) -> SegmentKey {
 }
 
 enum PlanarInput {
-    Curved,
-    Straight(Vec<[f64; 2]>),
+    LegacyCurve,
+    Points(Vec<[f64; 2]>),
 }
 
 fn planar_points(row: &serde_json::Value) -> Option<PlanarInput> {
@@ -107,17 +108,20 @@ fn planar_points(row: &serde_json::Value) -> Option<PlanarInput> {
     let normal = Vector3::new(a, b, c);
     let elevation = native["elevation"].as_f64()?;
     let vertices = Vec::<[f64; 3]>::deserialize(&native["xy_bulge"]).ok()?;
+    if row.get("wall_sampling_width").is_some() || row.get("scene_sampling").is_some() {
+        return curves::planar_curve(row, &vertices, matrix, normal, elevation).map(PlanarInput::Points);
+    }
     if vertices.iter().any(|v| v[2] != 0.) {
-        return Some(PlanarInput::Curved);
+        return Some(PlanarInput::LegacyCurve);
     }
     let points: Vec<[f64; 2]> = vertices.into_iter().map(|[x, y, _]| {
         matrix.apply_ocs_xy(normal, x, y, elevation).into()
     }).collect();
-    Some(PlanarInput::Straight(points))
+    Some(PlanarInput::Points(points))
 }
 
 fn planar_segments(row: &serde_json::Value) -> Option<Option<BTreeSet<SegmentKey>>> {
-    let PlanarInput::Straight(mut points) = planar_points(row)? else { return Some(None) };
+    let PlanarInput::Points(mut points) = planar_points(row)? else { return Some(None) };
     if row["native_geometry"]["closed"].as_bool()? {
         points.push(*points.first()?);
     }
@@ -202,7 +206,7 @@ impl RoomAreaEvidence {
                 if row.get("viewport").is_some() || row["native_geometry"]["kind"] != "planar" {
                     continue;
                 }
-                let PlanarInput::Straight(mut points) = planar_points(row).ok_or_else(invalid)? else {
+                let PlanarInput::Points(mut points) = planar_points(row).ok_or_else(invalid)? else {
                     continue;
                 };
                 if points.first() == points.last() {
@@ -238,9 +242,14 @@ impl RoomAreaEvidence {
     /// Compare original line endpoints before noding, snapping and clipping.
     /// Viewport paths may be cropped, so their uncut endpoints are not comparable here.
     pub fn verify_line_inputs(&self) -> Result<usize, crate::CadError> {
+        self.verify_edges().map(|(lines, _)| lines)
+    }
+
+    pub fn verify_edges(&self) -> Result<(usize, usize), crate::CadError> {
         use acadrust::types::Vector3;
         use cad_kernel::transform::Mat4;
         let mut verified = 0;
+        let mut sampled = 0;
         let mut planar = std::collections::BTreeMap::new();
         let rings = std::iter::once(&self.subject_sources)
             .chain(&self.child_sources)
@@ -264,15 +273,23 @@ impl RoomAreaEvidence {
                 }
                 let native = &row["native_geometry"];
                 let hatch = row.get("hatch_boundary").is_some();
-                if native["kind"] == "planar" || hatch {
+                let arc = native["kind"] == "circular" && row.get("wall_sampling_width").is_some();
+                if native["kind"] == "planar" || hatch || arc {
                     let segments = planar.entry(id).or_insert_with(|| {
-                        if hatch { hatch_segments(row) } else { planar_segments(row) }
+                        if arc {
+                            let points = curves::arc_points(row)?;
+                            Some(Some(points.windows(2).map(|w| segment_key([w[0], w[1]])).collect()))
+                        } else if hatch { hatch_segments(row) } else { planar_segments(row) }
                     });
                     if let Some(lines) = segments.as_ref().ok_or_else(invalid)? {
                         if !lines.contains(&segment_key(edge.input)) {
                             return Err(invalid());
                         }
-                        verified += 1;
+                        if row.get("wall_sampling_width").is_some() || row.get("scene_sampling").is_some() {
+                            sampled += 1;
+                        } else {
+                            verified += 1;
+                        }
                     }
                     continue;
                 }
@@ -294,7 +311,7 @@ impl RoomAreaEvidence {
                 verified += 1;
             }
         }
-        Ok(verified)
+        Ok((verified, sampled))
     }
 
     fn source_rows(&self) -> BTreeSet<usize> {
@@ -336,6 +353,7 @@ impl RoomAreaEvidence {
         &mut self,
         scene: &crate::scene_ir::NormalizedScene,
         doc: &acadrust::CadDocument,
+        wall_curves: &std::collections::BTreeMap<usize, f64>,
     ) -> Result<(), crate::CadError> {
         let rows = self.source_rows();
         self.instances.clear();
@@ -344,6 +362,11 @@ impl RoomAreaEvidence {
                 continue;
             };
             let entity = &scene.entities[index];
+            if let Some(width) = wall_curves.get(&index) {
+                row["wall_sampling_width"] = serde_json::json!(width);
+            } else if entity.curve_segments.is_some() {
+                row["scene_sampling"] = true.into();
+            }
             if entity.source_document_id == 0 && entity.etype == "HATCH" {
                 if let Some(original @ acadrust::EntityType::Hatch(_)) =
                     doc.get_entity(acadrust::Handle::new(entity.handle))

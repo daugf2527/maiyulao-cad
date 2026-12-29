@@ -305,6 +305,65 @@ fn line_reprojection_rejects_stale_placement_and_native_input() {
 }
 
 #[test]
+fn bulged_column_replays_native_vertices_after_source_removal() {
+    let mut doc = concentric_columns(&[]);
+    let mut column = LwPolyline::new();
+    column.common.layer = "S-COLUMN".into();
+    column.is_closed = true;
+    for (x, y) in [(0.,0.), (500.,0.), (500.,500.), (0.,500.)] {
+        column.vertices.push(LwVertex::new(Vector2::new(x,y)));
+    }
+    column.vertices[3].bulge = 0.5;
+    doc.add_entity(EntityType::LwPolyline(column)).unwrap();
+    let report = extract_virtual_rooms_from_doc(&doc, "arc.dxf", "Model", false, None).unwrap();
+    let mut ev = report.virtual_rooms[0].area_evidence.clone().unwrap();
+    assert_eq!(ev.verify_island_inputs().unwrap(), 1);
+    let row = ev.instances.iter_mut().find(|r| r["layer"] == "S-COLUMN").unwrap();
+    assert_eq!(row["scene_sampling"], true);
+    row["native_geometry"]["xy_bulge"][3][2] = serde_json::json!(-0.5);
+    assert!(ev.verify_island_inputs().is_err());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let input = dir.join("arc.dxf");
+    acadrust::DxfWriter::new(&doc).write_to_file(&input).unwrap();
+    area_cli(dir, &["measure", "arc.dxf", "--rooms", "--net-drawing", "net.dwg"], true);
+    std::fs::remove_file(input).unwrap();
+    let after = area_cli(dir, &["measure", "net.dwg", "--replay-areas"], true);
+    assert_eq!(after["areas"][0]["island_owners_verified"], 1);
+}
+
+#[test]
+fn arc_wall_replays_native_radius() {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    for i in 0..4 {
+        let mut arc = Arc::new();
+        arc.common.layer = "WALL".into();
+        arc.radius = 3000.;
+        arc.start_angle = i as f64 * std::f64::consts::FRAC_PI_2;
+        arc.end_angle = (i+1) as f64 * std::f64::consts::FRAC_PI_2;
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+    }
+    let report = extract_virtual_rooms_from_doc(&doc, "arc.dxf", "Model", false, None).unwrap();
+    assert_eq!(report.virtual_rooms.len(), 1);
+    let mut ev = report.virtual_rooms[0].area_evidence.clone().unwrap();
+    assert_eq!(ev.verify_edges().unwrap(), (0, ev.subject_sources.edges.len()));
+    assert!(!ev.subject_sources.edges.is_empty());
+    ev.instances[0]["native_geometry"]["radius"] = serde_json::json!(3100.);
+    assert!(ev.verify_edges().is_err());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let input = dir.join("wall.dxf");
+    acadrust::DxfWriter::new(&doc).write_to_file(&input).unwrap();
+    area_cli(dir, &["measure", "wall.dxf", "--rooms", "--net-drawing", "net.dwg"], true);
+    std::fs::remove_file(input).unwrap();
+    let after = area_cli(dir, &["measure", "net.dwg", "--replay-areas"], true);
+    let room = &after["areas"][0];
+    assert_eq!(room["sampled_edges_verified"], room["area_evidence"]["subject_sources"]["edges"].as_array().unwrap().len());
+    assert_eq!(room["net_polygons"], serde_json::json!(report.virtual_rooms[0].net_polygons));
+}
+
+#[test]
 fn strip_replay_requires_the_original_axis_intervals() {
     use _rust_core::area_evidence::{GeneratedBoundary, RingSources, StripGeometry};
     let doc = build_multi_room_doc(1, 1, 0., 0.);
