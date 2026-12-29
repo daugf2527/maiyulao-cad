@@ -110,6 +110,32 @@ impl Job<'_> {
     }
 }
 
+pub(super) const MAX_OVERLAY_INTERVALS: usize = 16;
+
+/// Whether `batched_curve_union` runs out of intervals on rings of these lengths.
+/// This assumes that later unions retain no points. Retained points only shorten
+/// an interval, so the real sweep never gets further: `true` proves that it fails.
+pub(super) fn sweep_must_fail(
+    lengths: &[usize],
+    mut remaining: usize,
+    flushes: usize,
+    limit: usize,
+) -> bool {
+    let mut used = flushes;
+    for &n in lengths {
+        if n > remaining {
+            used += 1;
+            if used >= MAX_OVERLAY_INTERVALS || n > limit {
+                crate::cad_trace!("area.overlay_refused", "flushes" => flushes, "rings" => lengths.len());
+                return true;
+            }
+            remaining = limit;
+        }
+        remaining -= n;
+    }
+    false
+}
+
 pub(super) fn evaluate(
     nodes: &[&ContourNode],
     stats: &mut OverlayError,

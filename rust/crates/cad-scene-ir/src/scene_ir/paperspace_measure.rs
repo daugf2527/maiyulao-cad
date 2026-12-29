@@ -356,18 +356,8 @@ pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySamp
         let area_floor = disjoint_area_floor(nodes).max(max_area);
         let factor = (weight / (12.0 * AREA_REL_ERROR * area_floor)).sqrt();
         plan.weighted = Some(factor);
-        plan.estimated = nodes.iter().fold(0usize, |sum, node| {
-            if let Some(a) = &node.arc {
-                sum.saturating_add(plan.arc_steps(a, true))
-            } else if let Some(segs) = &node.curve_segments {
-                segs.iter().fold(sum, |total, seg| total.saturating_add(match seg {
-                    PolyCurveSeg::Line(..) => 1,
-                    PolyCurveSeg::Arc(a) | PolyCurveSeg::Shallow(a, _) => plan.arc_steps(a, false),
-                }))
-            } else {
-                sum.saturating_add(node.pts.len())
-            }
-        });
+        plan.estimated = nodes.iter()
+            .fold(0usize, |sum, node| sum.saturating_add(plan.sample_count(node)));
         if plan.estimated > MAX_OVERLAY_CONIC_POINTS {
             crate::cad_trace!("area.large_component", "points" => plan.estimated,
                 "area_floor" => area_floor, "weight" => weight, "nodes" => nodes.len(),
