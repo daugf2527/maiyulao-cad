@@ -1548,7 +1548,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/topology.rs", "hash_entity_local_content"): 232,
     ("rust/cadpeek_rs/src/writeback/conservation.rs", "same_payload"): 264,
     ("rust/cadpeek_rs/src/writeback/fidelity.rs", "writeback_fidelity_report"): 307,
-    ("rust/crates/cad-enablers/src/dynamic_blocks.rs", "extract_dynamic_block_instance_in"): 229,
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "decode_document_custom_entities_with_registry"): 405,
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "extract_proxy_primitives_from_acgi"): 186,
     ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
