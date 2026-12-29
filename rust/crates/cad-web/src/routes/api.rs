@@ -252,7 +252,7 @@ fn binary_attachment_response(file: WebBinaryFile) -> Result<HttpResponse, WebEr
                 format!("attachment; filename*=UTF-8''{encoded_name}"),
             ),
         ],
-        body: file.data,
+        body: file.data.into(),
         close_connection: false,
     })
 }

@@ -1,5 +1,6 @@
 //! Dependency-inversion backend trait, pure DTOs, and HTTP error mapping.
 
+use crate::http::codec::SharedBytes;
 use cad_runtime::error_classify::{CadError, CadErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +18,7 @@ pub struct WebDrawingSvg {
     pub elements: usize,
     pub can_order: bool,
     pub unseen: bool,
-    pub svg_bytes: Vec<u8>,
+    pub svg_bytes: SharedBytes,
 }
 
 /// Supported export formats (`web/shared/types.ts::EXPORT_KINDS`).
@@ -131,6 +132,15 @@ pub trait WebCadBackend: Send + Sync + 'static {
         self.properties(doc_path, layout)
     }
     fn measure(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn measure_with_opts(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        fast: bool,
+    ) -> Result<Value, CadError> {
+        let _ = fast;
+        self.measure(doc_path, layout)
+    }
     fn rooms(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn rooms_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
         let _ = (doc_path, layout);
@@ -164,12 +174,12 @@ pub trait WebCadBackend: Send + Sync + 'static {
         layout: &str,
         handles: &[String],
     ) -> Result<Value, CadError>;
-    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<SharedBytes>, CadError> {
         let _ = (doc_path, layout);
         Ok(None)
     }
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
-    fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<Vec<u8>, CadError>;
+    fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<SharedBytes, CadError>;
     fn render_svg(
         &self,
         doc_path: &Path,

@@ -164,7 +164,7 @@ fn serve_static(app: &AppState, head: &ParsedHead, raw_path: &str) -> HttpRespon
             HttpResponse {
                 status: asset.status,
                 headers,
-                body: asset.body,
+                body: asset.body.into(),
                 close_connection: false,
             }
         }
