@@ -343,7 +343,7 @@ pub(super) fn load_snapshot_with_hidden(
         )).count();
         crate::append_scene_doc_degraded_reasons(
             &mut scene.doc_reasons, &cached.probe, blocked,
-            scene.active_layout.eq_ignore_ascii_case("Model"),
+            scene.is_model_space,
         );
         // Lazily initialize query_enrich on first actual query enrichment request so
         // `query --count-only`, `measure`, `audit`, and `loops` never pay upfront full-doc scans.

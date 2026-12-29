@@ -162,7 +162,7 @@ pub fn resolve_drawing_units(doc: &CadDocument) -> DrawingUnits {
 /// - PaperSpace: only a layout supplies paper units. $MEASUREMENT selects
 ///   drawing conventions and cannot establish a physical paper scale.
 pub fn resolve_space_units(doc: &CadDocument, raw_layout: &str) -> DrawingUnits {
-    if raw_layout.eq_ignore_ascii_case("Model") {
+    if crate::is_model_layout(doc, raw_layout) {
         return resolve_drawing_units(doc);
     }
     let Some(paper) = layout_paper_units(doc, raw_layout) else {

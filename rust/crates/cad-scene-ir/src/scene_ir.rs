@@ -1343,8 +1343,7 @@ fn build_scene_with_diagnostics(
     let sort_index = cad_kernel::SortOrderIndex::build(doc);
 
     let units = resolve_space_units(doc, &raw_layout);
-
-    let is_model = raw_layout.eq_ignore_ascii_case("Model");
+    let is_model = Some(br_h) == crate::model_block_handle(doc);
     let ucs_deg = if auto_rotate && is_model {
         crate::detect_ucs_deg(doc, &raw_layout, &ents, &canonical_layer_states)
     } else {
@@ -1886,6 +1885,7 @@ fn build_scene_with_diagnostics(
         doc_id: None,
         doc_reasons: Vec::new(),
         active_layout: decode_ctx.decode_text(&raw_layout, ""),
+        is_model_space: is_model,
         ucs_deg,
         units,
         layers,
