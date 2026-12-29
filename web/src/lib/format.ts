@@ -1,22 +1,29 @@
 import type { Messages } from '../i18n/en.ts'
-import type { Change, Units } from './types.ts'
+import type { Change, DimIssue, Units } from './types.ts'
 
 const SHORT: Record<string, string> = {
   millimeters: 'mm', centimeters: 'cm', meters: 'm', kilometers: 'km', inches: 'in', feet: 'ft',
 }
+const MISSING = '—'
+
+const hasNumber = (value: number | null | undefined): value is number =>
+  typeof value === 'number' && Number.isFinite(value)
 
 const number = (value: number, digits = 2) =>
   value.toLocaleString('en', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 
-export const count = (value: number) => value.toLocaleString('en')
+export const count = (value: number | null | undefined) => (hasNumber(value) ? value.toLocaleString('en') : MISSING)
 /** For English only. Chinese has no plural. */
 export const plural = (value: number, one: string, many = `${one}s`) => `${count(value)} ${value === 1 ? one : many}`
 
 /** A size exactly as the drawing measures it, without rounding noise. */
-export const size = (value: number, unit: string) => `${Number(value.toFixed(3))} ${unit}`
+export const size = (value: number | null | undefined, unit: string) =>
+  hasNumber(value) ? `${Number(value.toFixed(3))} ${unit}` : MISSING
 
-export const fileSize = (bytes: number) =>
-  bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${number(bytes / 1024 / 1024, 1)} MB`
+export const fileSize = (bytes: number | null | undefined) => {
+  if (!hasNumber(bytes)) return MISSING
+  return bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${number(bytes / 1024 / 1024, 1)} MB`
+}
 
 export const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 
@@ -39,13 +46,15 @@ export function formatFor(t: Messages) {
     unitName: (name?: string) => SHORT[name?.toLowerCase() ?? ''] ?? unknown,
 
     /** Drawings without a known unit are shown in plain "units". We never guess metres. */
-    length: (value: number, units?: Units) => {
+    length: (value: number | null | undefined, units?: Units) => {
+      if (!hasNumber(value)) return MISSING
       if (!units?.to_meters) return `${number(value)} ${unknown}`
       const metres = value * units.to_meters
       return metres > 0 && metres < SMALL.length ? `${short(metres * 1000)} mm` : `${number(metres)} m`
     },
 
-    area: (value: number, units?: Units) => {
+    area: (value: number | null | undefined, units?: Units) => {
+      if (!hasNumber(value)) return MISSING
       if (!units?.to_meters) return `${number(value)} ${unknown}²`
       const metres = value * units.to_meters ** 2
       return metres > 0 && metres < SMALL.area ? `${short(metres * 1e6)} mm²` : `${number(metres)} m²`
@@ -75,6 +84,18 @@ export function momentText(at: number, today: string, language: string) {
   const isSameYear = moment.getFullYear() === new Date(today).getFullYear()
   const day = moment.toDateString() === today ? {} : { month: 'short', day: 'numeric', ...(!isSameYear && { year: 'numeric' }) } as const
   return { short: moment.toLocaleString(language, { ...day, ...time }), full: moment.toLocaleString(language, { dateStyle: 'full', timeStyle: 'medium' }) }
+}
+
+/** Formats a dimension discrepancy, treating null/undefined/non-finite parsed overrides as hand-edited. */
+export function dimensionDifference(
+  issue: Pick<DimIssue, 'parsed_shown' | 'measured_cad'>,
+  unit: string,
+  check: Messages['check'],
+): string {
+  if (!hasNumber(issue.parsed_shown) || !hasNumber(issue.measured_cad)) return check.byHand
+  const gap = issue.parsed_shown - issue.measured_cad
+  const by = size(Math.abs(gap), unit)
+  return gap > 0 ? check.tooLong(by) : check.tooShort(by)
 }
 
 /** About how many US dollars. Less than a cent is not nothing. */
