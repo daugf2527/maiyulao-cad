@@ -354,6 +354,31 @@ def test_union_sampling_evidence(tmp_path, nested, distance, sx, sy, angle, monk
     assert values[0] == values[1] == values[2]
 
 
+@pytest.mark.parametrize("r", [4., 10000.])
+@pytest.mark.parametrize("tangent", [False, True])
+def test_union_sampling_small_disk(tmp_path, r, tangent):
+    doc = ezdxf.new("R2010", units=4)
+    d = r + 1 if tangent else math.hypot(r, 1)
+    doc.modelspace().add_circle((0, 0), r)
+    doc.modelspace().add_circle((d, 0), 1)
+    path = tmp_path / "small_disk.dxf"
+    doc.saveas(path)
+    expected = math.pi * (r * r + 1)
+    if not tangent:
+        # Orthogonal intersection. atan avoids cancellation for a small angle.
+        expected -= r * r * math.atan(1 / r) + math.atan(r) - r
+    rc, result, err = _run_cli("measure", str(path), "--layout", "Model", "--json")
+    assert rc == 0 and result, err
+    error = result["net_area_error"]
+    stats = error["same_depth_union"]
+    bound = stats["sampling_area_bound_before_quantization"]
+    if tangent and stats["union_calls"] == 0:
+        assert result["total_net_area"] == pytest.approx(expected, abs=error["absolute_output_rounding"] + math.ulp(expected))
+    else:
+        assert stats["covered_groups"] == 1 and 0 < bound <= math.pi * r**2 * 8e-7
+        assert abs(error["before_output_rounding"] - expected) <= bound
+
+
 @pytest.mark.parametrize("layout", ["Model", "Layout1"])
 def test_union_precision_multiple_groups(tmp_path, monkeypatch, layout):
     monkeypatch.delenv("CADPEEK_TRACE_JSONL", raising=False)

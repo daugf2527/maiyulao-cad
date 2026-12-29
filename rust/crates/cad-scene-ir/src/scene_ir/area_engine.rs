@@ -646,10 +646,14 @@ pub(super) fn compute_strict_containment_depths_budgeted(
     let mut order: Vec<usize> = (0..k).collect();
     order.sort_by(|&a, &b| nodes[b].area.total_cmp(&nodes[a].area));
 
-    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = (0..k)
+    // A parent must have strictly larger area, even when its box matches.
+    // Index that monotone condition so entire subtrees can be discarded.
+    type ParentBox = GeomWithData<Rectangle<[f64; 3]>, usize>;
+    let items: Vec<ParentBox> = (0..k)
         .map(|i| {
             let b = nodes[i].bbox;
-            GeomWithData::new(Rectangle::from_corners([b[0], b[1]], [b[2], b[3]]), i)
+            let a = nodes[i].area;
+            GeomWithData::new(Rectangle::from_corners([b[0], b[1], a], [b[2], b[3], a]), i)
         })
         .collect();
     let tree = RTree::bulk_load(items);
@@ -658,12 +662,12 @@ pub(super) fn compute_strict_containment_depths_budgeted(
     // is actually queried as a candidate parent).
     let mut outer_edge_trees: Vec<Option<EdgeRTree>> = vec![None; k];
     let mut depths = vec![0usize; k];
-    struct PossibleParent([f64; 4], f64);
-    impl rstar::SelectionFunction<GeomWithData<Rectangle<[f64; 2]>, usize>> for PossibleParent {
-        fn should_unpack_parent(&self, env: &AABB<[f64; 2]>) -> bool {
-            let [x0, y0] = env.lower();
-            let [x1, y1] = env.upper();
-            bbox_contained_in(self.0, [x0, y0, x1, y1], self.1)
+    struct PossibleParent([f64; 4], f64, f64);
+    impl rstar::SelectionFunction<ParentBox> for PossibleParent {
+        fn should_unpack_parent(&self, env: &AABB<[f64; 3]>) -> bool {
+            let [x0, y0, _] = env.lower();
+            let [x1, y1, max_area] = env.upper();
+            max_area > self.2 && bbox_contained_in(self.0, [x0, y0, x1, y1], self.1)
         }
     }
     let mut cands: Vec<usize> = Vec::new();
@@ -686,7 +690,7 @@ pub(super) fn compute_strict_containment_depths_budgeted(
         let area_i = nodes[i].area;
         cands.clear();
         let mut step_visits = 0u64;
-        for cand in tree.locate_with_selection_function(PossibleParent(bi, eps)) {
+        for cand in tree.locate_with_selection_function(PossibleParent(bi, eps, area_i)) {
             visits += 1;
             step_visits += 1;
             let j = cand.data;
@@ -710,6 +714,7 @@ pub(super) fn compute_strict_containment_depths_budgeted(
                 depths[b]
                     .cmp(&depths[a])
                     .then_with(|| nodes[a].area.total_cmp(&nodes[b].area))
+                    .then_with(|| a.cmp(&b))
             });
         }
         for &j in &cands {
@@ -1551,9 +1556,15 @@ pub(super) fn contours_by_depth_budgeted<'a>(
     eps_len: f64,
     loop_budget: Option<&overlay_budget::LoopWorkBudget>,
 ) -> Option<Vec<Vec<&'a ContourNode>>> {
-    if unique.len() > 1000 { crate::cad_trace!("area.nesting", "nodes" => unique.len()); }
+    if unique.len() > 1000 {
+        crate::cad_trace!("area.nesting", "nodes" => unique.len(),
+            "work_used" => loop_budget.map(|lb| lb.work_used()));
+    }
     let depths = compute_strict_containment_depths_budgeted(unique, eps_len, loop_budget)?;
-    if unique.len() > 1000 { crate::cad_trace!("area.nested", "nodes" => unique.len()); }
+    if unique.len() > 1000 {
+        crate::cad_trace!("area.nested", "nodes" => unique.len(),
+            "work_used" => loop_budget.map(|lb| lb.work_used()));
+    }
     let max_depth = depths.iter().copied().max().unwrap_or(0);
     let mut by_depth = vec![Vec::new(); max_depth + 1];
     for (node, depth) in unique.iter().zip(depths) {
@@ -3124,6 +3135,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         // may overlap it and must never contribute to the whole-space union or row IDs.
         let whole_len = all_overlay_inputs.len();
         crate::cad_trace!("area.before_overlay",
+            "work_used" => overlay_budget.loop_work.work_used(),
             "contours" => whole_len,
             "layers" => by_layer_inputs.len(),
             "deferred_layers" => deferred.is_some(),
@@ -3180,7 +3192,8 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                 )
             };
         overlay_error.merge(space_error, inv_scale);
-        crate::cad_trace!("area.after_overlay", "incomplete" => incomplete);
+        crate::cad_trace!("area.after_overlay", "incomplete" => incomplete,
+            "work_used" => overlay_budget.loop_work.work_used());
         trace_overlay_calls += 1;
         used_curve_approx |= overlay_curved;
         let world_net = net_space * inv_scale2;
