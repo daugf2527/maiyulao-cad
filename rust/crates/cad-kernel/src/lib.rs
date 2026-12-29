@@ -16,6 +16,7 @@ pub mod geom2d;
 pub mod hatch_patterns;
 pub mod layer_table;
 pub mod mat2d;
+pub mod matching;
 pub mod mtext;
 pub mod origin;
 pub mod quantity;

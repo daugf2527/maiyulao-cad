@@ -55,6 +55,10 @@ const MAX_WEB_SHEET_CACHE: usize = 8;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the server has joined its workers and removed its work directory, so the Windows
+/// console-close handler can hold the process open until cleanup has finished.
+static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
+
 #[derive(Serialize)]
 struct NoExtra {}
 
@@ -259,7 +263,8 @@ fn measure_in_request(
     let (rooms, instances, block_opt, limit) = match mode {
         WebMeasureMode::Stats => (false, false, None, DEFAULT_QUERY_LIMIT),
         WebMeasureMode::Rooms => (true, false, None, 0),
-        WebMeasureMode::Instances(blk) => (false, true, (!blk.is_empty()).then_some(blk), 2000),
+        // Every placed block of a takeoff row: a capped page would highlight fewer than the row counts (#867).
+        WebMeasureMode::Instances(blk) => (false, true, (!blk.is_empty()).then_some(blk), 0),
     };
     let request = MeasureRequest {
         flags: MeasureFlagSpec {
@@ -973,23 +978,59 @@ extern "C" fn handle_posix_signal(_sig: std::ffi::c_int) {
     STOP_REQUESTED.store(true, Ordering::Release);
 }
 
+/// Stop gracefully on `SIGINT`, `SIGTERM` and `SIGHUP`.
+///
+/// `SIGHUP` is what a desktop launcher's terminal (`Terminal=true` desktop entry, a macOS
+/// `.command` in Terminal.app) delivers when its window is closed. Its default disposition kills
+/// the process before the workers join and the temporary work directory is removed, so it is
+/// routed through the same graceful shutdown. A `SIGHUP` / `SIGINT` disposition inherited as
+/// ignored (`nohup`, a non-interactive `&` background job) is kept ignored, the POSIX convention
+/// that lets such a server outlive its terminal on purpose.
 #[cfg(unix)]
 fn install_stop_signal_handlers() {
     extern "C" {
-        fn signal(sig: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+        fn signal(sig: std::ffi::c_int, handler: usize) -> usize;
     }
+    const SIG_IGN: usize = 1;
+    const SIGHUP: std::ffi::c_int = 1;
     const SIGINT: std::ffi::c_int = 2;
     const SIGTERM: std::ffi::c_int = 15;
-    // SAFETY: Async-signal-safe atomic store handler only.
-    unsafe {
-        signal(SIGINT, handle_posix_signal);
-        signal(SIGTERM, handle_posix_signal);
+    let handler = handle_posix_signal as extern "C" fn(std::ffi::c_int) as usize;
+    for (sig, keep_inherited_ignore) in [(SIGHUP, true), (SIGINT, true), (SIGTERM, false)] {
+        // SAFETY: Installs an async-signal-safe handler that only stores an atomic flag, and
+        // restores `SIG_IGN` when that was the disposition inherited from the parent process.
+        unsafe {
+            let previous = signal(sig, handler);
+            if keep_inherited_ignore && previous == SIG_IGN {
+                signal(sig, SIG_IGN);
+            }
+        }
     }
 }
 
+/// Upper bound the console-close handler holds the process open for cleanup. Windows ends the
+/// process as soon as the handler returns for `CTRL_CLOSE_EVENT` / `CTRL_LOGOFF_EVENT` /
+/// `CTRL_SHUTDOWN_EVENT`, and force-kills it once the system timeout (5 s by default) elapses.
 #[cfg(windows)]
-unsafe extern "system" fn handle_win_ctrl(_ctrl_type: u32) -> i32 {
+const WIN_CLOSE_CLEANUP_BUDGET: Duration = Duration::from_millis(4_000);
+
+#[cfg(windows)]
+const WIN_CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_win_ctrl(ctrl_type: u32) -> i32 {
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
     STOP_REQUESTED.store(true, Ordering::Release);
+    if matches!(ctrl_type, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) {
+        // The handler runs on its own system thread: wait (bounded) until the main thread has
+        // joined the workers and removed the work directory before letting Windows end us.
+        let deadline = std::time::Instant::now() + WIN_CLOSE_CLEANUP_BUDGET;
+        while !SHUTDOWN_COMPLETE.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(WIN_CLEANUP_POLL_INTERVAL);
+        }
+    }
     1
 }
 
@@ -1030,23 +1071,88 @@ fn spawn_signal_watcher(trigger: ShutdownTrigger) -> Arc<AtomicBool> {
     finished
 }
 
+#[cfg(target_os = "linux")]
+fn browser_command(url: &str) -> Option<std::process::Command> {
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(url);
+    Some(cmd)
+}
+
+#[cfg(target_os = "macos")]
+fn browser_command(url: &str) -> Option<std::process::Command> {
+    let mut cmd = std::process::Command::new("open");
+    cmd.arg(url);
+    Some(cmd)
+}
+
+#[cfg(target_os = "windows")]
+fn browser_command(url: &str) -> Option<std::process::Command> {
+    let mut cmd = std::process::Command::new("rundll32");
+    cmd.args(["url.dll,FileProtocolHandler", url]);
+    Some(cmd)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn browser_command(_url: &str) -> Option<std::process::Command> {
+    None
+}
+
+/// Put the browser launcher in its own process group so the hangup a closing launcher terminal
+/// sends to the viewer's (foreground) process group never reaches a browser it started.
+#[cfg(unix)]
+fn detach_from_console(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    cmd.process_group(0);
+}
+
+/// Start the browser launcher without the viewer's console, so closing the launcher window
+/// (`CTRL_CLOSE_EVENT` goes to every process attached to it) never closes the browser.
+#[cfg(windows)]
+fn detach_from_console(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt as _;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    cmd.creation_flags(DETACHED_PROCESS);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn detach_from_console(_cmd: &mut std::process::Command) {}
+
+fn warn_open_manually(url: &str, reason: &str) {
+    // The launcher terminal may already be gone; a failed diagnostic write must not panic.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "warning: could not launch browser ({reason}); open {url}"
+    );
+}
+
+/// Wait for the short-lived launcher (`xdg-open` / `open` / `rundll32`) on a side thread so it
+/// never lingers as a zombie for the server's lifetime, and report a launcher that failed.
+fn reap_browser_launcher(mut child: std::process::Child, url: &str) {
+    let url = url.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("cad-web-browser-reap".to_string())
+        .spawn(move || match child.wait() {
+            Ok(status) if !status.success() => {
+                warn_open_manually(&url, &format!("launcher exited with {status}"));
+            }
+            Ok(_) => {}
+            Err(err) => warn_open_manually(&url, &err.to_string()),
+        });
+    drop(spawned);
+}
+
 fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "linux")]
-    let cmd = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(target_os = "macos")]
-    let cmd = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "windows")]
-    let cmd = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let cmd: std::io::Result<std::process::Child> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "unsupported OS browser launch",
-    ));
-    match cmd {
-        Ok(_child) => {}
-        Err(err) => eprintln!("warning: could not launch browser ({err}); open {url}"),
+    let Some(mut cmd) = browser_command(url) else {
+        warn_open_manually(url, "unsupported OS browser launch");
+        return;
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    detach_from_console(&mut cmd);
+    match cmd.spawn() {
+        Ok(child) => reap_browser_launcher(child, url),
+        Err(err) => warn_open_manually(url, &err.to_string()),
     }
 }
 
@@ -1077,9 +1183,15 @@ fn emit_startup_banner(handle: &WebServerHandle, ui_source: &str, opts: &WebCliO
     Ok(())
 }
 
-/// Start the embedded local CAD web server and block until interrupted (`SIGINT` / `SIGTERM`).
+/// Start the embedded local CAD web server and block until interrupted.
+///
+/// The server stops gracefully (workers joined, temporary work directory removed) on `SIGINT`,
+/// `SIGTERM`, `SIGHUP` (the launcher terminal window closed) or a Windows console close /
+/// logoff / shutdown, so a desktop launcher that keeps the viewer in a visible terminal leaves
+/// nothing running or on disk once that window is closed.
 pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
     STOP_REQUESTED.store(false, Ordering::Release);
+    SHUTDOWN_COMPLETE.store(false, Ordering::Release);
     install_stop_signal_handlers();
 
     let runtime = RuntimeConfig::from_env();
@@ -1116,6 +1228,7 @@ pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
 
     let watch_done = handle.shutdown_trigger().map(spawn_signal_watcher);
     handle.wait();
+    SHUTDOWN_COMPLETE.store(true, Ordering::Release);
     if let Some(done) = watch_done {
         done.store(true, Ordering::Release);
     }

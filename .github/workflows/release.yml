@@ -75,6 +75,7 @@ jobs:
           cp "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" dist_bin/
           cp README.md README_ZH.md LICENSE dist_bin/
           cp -R examples dist_bin/
+          python3 scripts/ci/stage_desktop_launchers.py --platform linux dist_bin
           tar -czf "maiyulao-cad-${TAG}-${{ matrix.asset_target }}.tar.gz" -C dist_bin .
       - uses: actions/upload-artifact@v7
         with:
@@ -110,6 +111,8 @@ jobs:
           Copy-Item "rust/cadpeek_rs/target/x86_64-pc-windows-msvc/release/maiyulao-cad.exe" dist_bin/
           Copy-Item README.md, README_ZH.md, LICENSE dist_bin/
           Copy-Item -Recurse examples dist_bin/
+          python scripts/ci/stage_desktop_launchers.py --platform windows dist_bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path dist_bin/* -DestinationPath "maiyulao-cad-$tag-windows-x86_64.zip" -Force
       - uses: actions/upload-artifact@v7
         with:
@@ -151,6 +154,8 @@ jobs:
           Copy-Item "rust/cadpeek_rs/target/x86_64-win7-windows-msvc/release/maiyulao-cad.exe" dist_bin/
           Copy-Item README.md, README_ZH.md, LICENSE dist_bin/
           Copy-Item -Recurse examples dist_bin/
+          python scripts/ci/stage_desktop_launchers.py --platform windows dist_bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path dist_bin/* -DestinationPath "maiyulao-cad-$tag-windows-x86_64-win7.zip" -Force
       - uses: actions/upload-artifact@v7
         with:
@@ -191,6 +196,7 @@ jobs:
           cp "$bin" dist_bin/
           cp README.md README_ZH.md LICENSE dist_bin/
           cp -R examples dist_bin/
+          python3 scripts/ci/stage_desktop_launchers.py --platform macos dist_bin
           tar -czf "maiyulao-cad-${TAG}-darwin-arm64.tar.gz" -C dist_bin .
       - uses: actions/upload-artifact@v7
         with:
@@ -253,6 +259,7 @@ jobs:
           cp "$bin" dist_bin/
           cp README.md README_ZH.md LICENSE dist_bin/
           cp -R examples dist_bin/
+          python3 scripts/ci/stage_desktop_launchers.py --platform macos dist_bin
           tar -czf "maiyulao-cad-${TAG}-darwin-x86_64.tar.gz" -C dist_bin .
       - uses: actions/upload-artifact@v7
         with:

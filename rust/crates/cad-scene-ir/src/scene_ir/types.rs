@@ -1255,6 +1255,7 @@ pub struct NormalizedScene {
     pub pdf_scale_provenance: Option<crate::CalibratedScale>,
     pub spline_errors: Vec<String>,
     pub(super) omitted_regions: region_area::OmittedRegions,
+    pub(super) unknown_underlay_extents: usize,
     // Other wire projections contribute length but never enter the planar loop solver.
     pub projection_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
@@ -1281,8 +1282,8 @@ impl NormalizedScene {
     }
 
     /// Canonical list of scene degradation reasons (MINSERT/entity truncation, block depth/cycle
-    /// limits, missing/cyclic XREFs, spline/projection errors, plot unit errors, and document
-    /// probe reasons), deduplicated in deterministic order.
+    /// limits, missing/cyclic XREFs, spline/projection errors, underlays of unknown size, plot unit
+    /// errors, and document probe reasons), deduplicated in deterministic order.
     pub fn degraded_reasons(&self) -> Vec<String> {
         let mut reasons = self.placement_reasons();
         reasons.extend(self.omitted_regions.reason());
@@ -1302,6 +1303,9 @@ impl NormalizedScene {
         }
         for r in &self.projection_errors {
             push_unique(r.clone());
+        }
+        if let Some(r) = leaf_visit::unknown_extents_reason(self.unknown_underlay_extents) {
+            push_unique(r);
         }
         if self.missing_xrefs_count > 0 {
             push_unique(
@@ -1335,6 +1339,18 @@ impl NormalizedScene {
             push_unique(r.clone());
         }
         reasons
+    }
+
+    /// Reasons the geometry of the canonical view carries: splines and projections that failed,
+    /// underlays of unknown size and regions without an area.
+    fn geometry_reasons(&self) -> Vec<String> {
+        self.spline_errors
+            .iter()
+            .chain(&self.projection_errors)
+            .cloned()
+            .chain(leaf_visit::unknown_extents_reason(self.unknown_underlay_extents))
+            .chain(self.omitted_regions.reason())
+            .collect()
     }
 
     pub fn quantity_degradations(&self) -> Vec<String> {
@@ -1498,13 +1514,7 @@ impl NormalizedScene {
                 invalid_entities_skipped: self.invalid_entities_skipped,
                 occluded_entities_count: self.occluded_entities_count,
                 bbox_outliers_excluded: 0,
-                degraded_reasons: self
-                    .spline_errors
-                    .iter()
-                    .chain(&self.projection_errors)
-                    .cloned()
-                    .chain(self.omitted_regions.reason())
-                    .collect(),
+                degraded_reasons: self.geometry_reasons(),
             },
             shared_rtree: Some(&self.entity_rtree),
         })
@@ -1578,9 +1588,7 @@ impl NormalizedScene {
                 // scene to future fallible callers.
                 self.unavailable_canonical
                     .get_or_init(|| {
-                        let mut reasons = self.spline_errors.clone();
-                        reasons.extend_from_slice(&self.projection_errors);
-                        reasons.extend(self.omitted_regions.reason());
+                        let mut reasons = self.geometry_reasons();
                         reasons.push(reason);
                         Box::new(cad_kernel::CanonicalScene::from_entities(
                                 self.path.clone(),

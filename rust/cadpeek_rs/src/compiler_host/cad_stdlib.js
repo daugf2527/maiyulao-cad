@@ -425,6 +425,33 @@ function booleanPolygons(op, subject, clip) {
   return __native.booleanPolygons(op, subject, clip);
 }
 
+function match(costMatrix) {
+  if (arguments.length !== 1 || !Array.isArray(costMatrix)) {
+    throw new CoachError("COACH_INVALID_COST_MATRIX", "cad.match requires exactly one array of cost rows");
+  }
+  // Check the kernel limit before repeated row references expand into JSON.
+  const maxMatchCells = 65536;
+  const rows = costMatrix.length;
+  const width = rows && Array.isArray(costMatrix[0]) ? costMatrix[0].length : 0;
+  if (rows > maxMatchCells || rows * width > maxMatchCells) {
+    throw new CoachError("COACH_INVALID_COST_MATRIX", "cad.match accepts up to " + maxMatchCells + " rows and cells");
+  }
+  for (let i = 0; i < rows; i++) {
+    const row = costMatrix[i];
+    if (!Array.isArray(row) || row.length !== width) {
+      throw new CoachError("COACH_INVALID_COST_MATRIX", "costMatrix[" + i + "] must be an array of length " + width);
+    }
+    // An indexed loop also visits holes in sparse arrays.
+    for (let j = 0; j < width; j++) {
+      const cost = row[j];
+      if (!Number.isFinite(cost) || cost < 0) {
+        throw new CoachError("COACH_INVALID_COST_MATRIX", "costMatrix[" + i + "][" + j + "] must be a finite nonnegative number");
+      }
+    }
+  }
+  return __native.match(costMatrix);
+}
+
 function layoutLabels(labels, obstacles, opts) {
   if (!Array.isArray(labels)) {
     throw new CoachError("COACH_INVALID_LABELS", "layoutLabels requires a labels array");
@@ -3238,6 +3265,7 @@ return {
   booleanPolygons: booleanPolygons,
   path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
+  match: match,
   exportXlsx: exportXlsx,
   dts: function () { return __native.dts(); },
   help: function () { return __native.dts(); },
