@@ -253,3 +253,64 @@ fn named_solid_linetypes_keep_the_continuous_outline() {
         }
     }
 }
+
+#[test]
+fn classic_default_widths_follow_the_same_rules_as_vertex_widths() {
+    // Groups 40/41 on the POLYLINE apply to every vertex that sets no width.
+    let classic = |start: f64, end: f64| {
+        let mut p = Polyline2D::new();
+        for x in [0., 7., 40.] {
+            p.vertices.push(Vertex2D::new(Vector3::new(x, 0., 0.)));
+        }
+        p.start_width = start;
+        p.end_width = end;
+        dashed_scene(EntityType::Polyline2D(p))
+    };
+    let uniform = classic(5., 5.);
+    assert!(uniform.canonical_scene().diagnostics.degraded_reasons.is_empty());
+    let [RichPrimitive::StrokePolyline {
+        style,
+        force_solid,
+        explicit_dash_px,
+        constant_width_world,
+        ..
+    }] = uniform.primitives.as_slice()
+    else {
+        panic!("expected a single dashed stroke, got {:?}", uniform.primitives);
+    };
+    assert_eq!(*constant_width_world, 5.);
+    let dash = crate::render::resolve_ir_dash_vec(
+        &uniform,
+        uniform.styles.get(*style).unwrap(),
+        *force_solid,
+        *explicit_dash_px,
+        1.,
+        5.,
+    );
+    assert_eq!(dash, Some(vec![12., 8.]));
+
+    // Each segment tapers from 2 to 6, so the cut dashes restart the width at x = 7.
+    let tapered = classic(2., 6.);
+    assert!(tapered.canonical_scene().diagnostics.degraded_reasons.is_empty());
+    let [RichPrimitive::FilledContours { contours, .. }] = tapered.primitives.as_slice() else {
+        panic!("expected dashed outlines, got {:?}", tapered.primitives);
+    };
+    assert_eq!(contours.len(), 2, "{contours:?}");
+    let has = |x: f64, y: f64| {
+        contours
+            .iter()
+            .flatten()
+            .any(|p| (p[0] - x).hypot(p[1] - y) < 1e-6)
+    };
+    // Half width is 1 + 2 * s / len on a segment of length len, at distance s from its start.
+    let half = |x: f64| if x <= 7. { 1. + 2. * x / 7. } else { 1. + 2. * (x - 7.) / 33. };
+    for x in [0., 7., 12., 20., 32.] {
+        for y in [-half(x), half(x)] {
+            assert!(has(x, y), "missing edge at ({x}, {y}) in {contours:?}");
+        }
+    }
+    assert!(
+        !contours.iter().flatten().any(|p| p[0] > 12. + 1e-6 && p[0] < 20. - 1e-6),
+        "{contours:?}"
+    );
+}
