@@ -209,3 +209,26 @@ fn split_readback_rejects_a_changed_clip_before_replacing_an_existing_file() {
     assert!(failed.message().contains("changed viewport"), "{failed:?}");
     assert_eq!(std::fs::read(&path).unwrap(), b"prior output");
 }
+
+#[test]
+fn touching_sheet_viewport_on_shared_border_is_excluded() {
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        10000., 20000., 0., 30000., 20000., 0.,
+    )))
+    .unwrap();
+    for (id, vp_x) in [(2, 420.), (3, 1041.)] {
+        let mut vp = Viewport::with_size(Vector3::new(vp_x, 300., 0.), 400., 400.);
+        vp.id = id;
+        vp.view_center = Vector3::new(20000., 20000., 0.);
+        vp.view_height = 40000.;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    let layers = crate::build_layer_states(&doc);
+    let (_, _, ents, _) = crate::resolve_active_layout(&doc, "Layout1", &layers).unwrap();
+    let views = super::FrameViews::build(&doc, &ents, &layers, (1., 0.)).unwrap();
+    let selected = views.select([0., 0., 841., 594.]).unwrap();
+    assert_eq!(selected.views.len(), 1);
+    assert_eq!(selected.views[0].id, 2);
+}

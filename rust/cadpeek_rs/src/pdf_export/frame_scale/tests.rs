@@ -215,3 +215,85 @@ fn sheet_scale_fitted_label_alone_cannot_calibrate_unitless_geometry() {
     assert_eq!(back.doc.header.insertion_units, 0);
     assert_eq!(back.scale_source, "frame_viewport_uncalibrated");
 }
+
+#[test]
+fn sheet_scale_split_pdf_ignores_neighbor_viewport_inside_padding() {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        10000., 20000., 0., 30000., 20000., 0.,
+    )))
+    .unwrap();
+    // Place Sheet B within Sheet A's 1.5% render padding (841 + 12.6 = 853.6),
+    // with Sheet B's viewport starting at x = 845 so padded crop overlaps it
+    // while unpadded frame [0, 0, 841, 594] excludes it cleanly.
+    for (id, x, label, vh) in [
+        (2, 0., "SHEET-A", 40000.),
+        (3, 844., "SHEET-B", 80000.),
+    ] {
+        let mut frame = LwPolyline::new();
+        frame.close();
+        for (dx, y) in [(0., 0.), (841., 0.), (841., 594.), (0., 594.)] {
+            frame.add_point(Vector2::new(x + dx, y));
+        }
+        doc.add_entity_to_layout(EntityType::LwPolyline(frame), "Layout1")
+            .unwrap();
+        let vp_x = if id == 2 { 639. } else { x + 201. };
+        let mut vp = Viewport::with_size(Vector3::new(vp_x, 300., 0.), 400., 400.);
+        vp.id = id;
+        vp.view_center = Vector3::new(20000., 20000., 0.);
+        vp.view_height = vh;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+        let text =
+            Text::with_value(label.to_string(), Vector3::new(x + 620., 45., 0.)).with_height(10.);
+        doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+            .unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("tight.dxf");
+    DxfWriter::new(&doc).write_to_file(&src).unwrap();
+    let split = crate::batch_frames::split_frames_export_rs(
+        src.to_str().unwrap(),
+        tmp.path().to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        800,
+        100,
+        true,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(split.items.len(), 2);
+    for (idx, expected_ratio) in [(0, 100.), (1, 200.)] {
+        let single_pdf = std::path::Path::new(split.items[idx].pdf_path.as_deref().unwrap());
+        let imported =
+            load_single_pdf_page_for_export(single_pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native)
+                .unwrap();
+        assert_eq!(imported.scale_source, "pdf_vp_measure", "frame {idx}");
+        assert!(
+            (imported.scale_ratio.unwrap() - expected_ratio).abs() < 0.01,
+            "frame {idx}: {:?}",
+            imported.scale_ratio
+        );
+        let combined =
+            std::path::Path::new(split.combined_pdf_path.as_deref().unwrap());
+        let combined_page = load_single_pdf_page_for_export(
+            combined,
+            idx + 1,
+            PdfScaleMode::Auto,
+            PdfCurveMode::Native,
+        )
+        .unwrap();
+        assert_eq!(combined_page.scale_source, "pdf_vp_measure", "combined page {}", idx + 1);
+        assert!(
+            (combined_page.scale_ratio.unwrap() - expected_ratio).abs() < 0.01,
+            "combined page {}: {:?}",
+            idx + 1,
+            combined_page.scale_ratio
+        );
+    }
+}

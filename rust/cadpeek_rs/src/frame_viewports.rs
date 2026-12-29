@@ -46,7 +46,7 @@ impl<'a> FrameView<'a> {
     }
 
     pub fn intersects(&self, frame: [f64; 4]) -> bool {
-        self.paper.passes_box(frame)
+        self.clipped_bounds(frame).is_some()
     }
 
     /// Paper bounds in the same rotated coordinates as the frame. Mere
@@ -226,7 +226,7 @@ impl Dependencies<'_> {
                         || extract_vp_clip_polygon_paper(doc, saved).is_none()))
                 || !crate::writeback::same_viewport_projection(vp, saved)
             {
-                return Err(crate::CadError::runtime(format!(
+                return Err(crate::CadError::lossy_write_refused(format!(
                     "Split CAD changed viewport {:X}",
                     h.value()
                 )));

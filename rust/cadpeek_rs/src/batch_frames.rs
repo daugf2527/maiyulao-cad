@@ -10,7 +10,10 @@
 //! - [`search_catalog_rs`]: Instant offline cross-drawing search over `catalog_search.jsonl`.
 
 use crate::bbox_overlap::{envelope, intersection_union};
-use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
+use crate::pdf_export::{
+    export_pdf_frame_crops, export_pdf_with_scale_bbox, PdfExportOpts, PdfFrameCrop,
+    PdfFrameCropsOpts,
+};
 use crate::doc_loader::load_cached_doc;
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
@@ -2879,13 +2882,31 @@ pub fn split_frames_export_with_opts(
     finalize_split_frames_manifest(opts, detected, out_root, items, &pdf_frame_args)
 }
 
+fn split_frame_pdf_crop(
+    drawing_title: Option<&str>,
+    drawing_no: Option<&str>,
+    index: usize,
+    crop_bbox: (f64, f64, f64, f64),
+    frame_bbox: [f64; 4],
+) -> PdfFrameCrop {
+    let label = drawing_title
+        .map(str::to_owned)
+        .or_else(|| drawing_no.map(str::to_owned))
+        .unwrap_or_else(|| format!("Frame_{index}"));
+    PdfFrameCrop {
+        label,
+        crop_bbox,
+        scale_bbox: Some((frame_bbox[0], frame_bbox[1], frame_bbox[2], frame_bbox[3])),
+    }
+}
+
 fn assemble_split_frame_items(
     opts: &SplitFramesExportOpts<'_>,
     out_root: &Path,
     export_frames: &[FrameInfo],
     raster_results: Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)>,
     is_png: bool,
-) -> (Vec<SplitFrameExportItem>, Vec<(String, (f64, f64, f64, f64))>) {
+) -> (Vec<SplitFrameExportItem>, Vec<PdfFrameCrop>) {
     let mut items = Vec::with_capacity(export_frames.len());
     let mut pdf_frame_args = Vec::with_capacity(export_frames.len());
     for (frame, (padded, stem, raster_res)) in export_frames.iter().zip(raster_results) {
@@ -2900,16 +2921,24 @@ fn assemble_split_frame_items(
         };
         let pdf_path = if opts.export_pdf {
             let pdf_target_str = out_root.join(format!("{stem}.pdf")).to_string_lossy().into_owned();
-            match export_pdf_impl(
-                opts.path_str,
-                &pdf_target_str,
-                opts.layout_arg,
-                opts.auto_rotate,
-                opts.theme,
-                Some(padded),
-                opts.font_path,
-                opts.ctb_path,
-                opts.grid,
+            match export_pdf_with_scale_bbox(
+                &PdfExportOpts {
+                    path: opts.path_str,
+                    out_path: &pdf_target_str,
+                    layout: opts.layout_arg,
+                    auto_rotate: opts.auto_rotate,
+                    theme: opts.theme,
+                    bbox_opt: Some(padded),
+                    font_path: opts.font_path,
+                    ctb_path: opts.ctb_path,
+                    coord_grid: opts.grid,
+                    layers: None,
+                    physical: false,
+                    stb_layers: None,
+                    shx_dir: None,
+                    lines_merge: false,
+                },
+                Some((frame.bbox[0], frame.bbox[1], frame.bbox[2], frame.bbox[3])),
             ) {
                 Ok(_) => Some(pdf_target_str),
                 Err(e) => {
@@ -2920,12 +2949,13 @@ fn assemble_split_frame_items(
         } else {
             None
         };
-        let label = frame
-            .drawing_title
-            .clone()
-            .or_else(|| frame.drawing_no.clone())
-            .unwrap_or_else(|| format!("Frame_{}", frame.index));
-        pdf_frame_args.push((label, padded));
+        pdf_frame_args.push(split_frame_pdf_crop(
+            frame.drawing_title.as_deref(),
+            frame.drawing_no.as_deref(),
+            frame.index,
+            padded,
+            frame.bbox,
+        ));
         items.push(SplitFrameExportItem {
             index: frame.index,
             bbox: frame.bbox,
@@ -2950,7 +2980,7 @@ fn finalize_split_frames_manifest(
     detected: FramesOutput,
     out_root: &Path,
     items: Vec<SplitFrameExportItem>,
-    pdf_frame_args: &[(String, (f64, f64, f64, f64))],
+    pdf_frame_args: &[PdfFrameCrop],
 ) -> Result<SplitFramesOutcome, crate::CadError> {
     let all_pdf = out_root.join("frames_all.pdf");
     let frames_json = out_root.join("frames.json");
@@ -2958,16 +2988,16 @@ fn finalize_split_frames_manifest(
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
     let combined_pdf_path = if opts.export_pdf && !pdf_frame_args.is_empty() {
         let all_pdf_str = all_pdf.to_string_lossy().into_owned();
-        match export_pdf_frames(
-            opts.path_str,
-            &all_pdf_str,
-            opts.layout_arg,
-            opts.auto_rotate,
-            opts.theme,
-            pdf_frame_args,
-            opts.font_path,
-            opts.ctb_path,
-        ) {
+        match export_pdf_frame_crops(&PdfFrameCropsOpts {
+            path_str: opts.path_str,
+            out_path_str: &all_pdf_str,
+            layout_arg: opts.layout_arg,
+            auto_rotate: opts.auto_rotate,
+            theme_str: opts.theme,
+            frames: pdf_frame_args,
+            font_path: opts.font_path,
+            ctb_path: opts.ctb_path,
+        }) {
             Ok(outcome) => {
                 pdf_missing_glyphs = outcome.missing_glyphs.clone();
                 pdf_degraded_reasons = outcome.degraded_reasons.clone();
@@ -3190,30 +3220,31 @@ pub fn export_frames_unified_rs(
         let mut pdf_missing_glyphs = split.pdf_missing_glyphs.clone();
         let mut pdf_degraded_reasons = split.pdf_degraded_reasons.clone();
         if let Some(custom_pdf) = custom_pdf {
-            let pdf_args: Vec<(String, (f64, f64, f64, f64))> = split
+            let pdf_args: Vec<PdfFrameCrop> = split
                 .items
                 .iter()
                 .map(|it| {
-                    let label = it
-                        .drawing_title
-                        .clone()
-                        .or_else(|| it.drawing_no.clone())
-                        .unwrap_or_else(|| format!("Frame_{}", it.index));
                     let [x0, y0, x1, y1] = it.padded_bbox;
-                    (label, (x0, y0, x1, y1))
+                    split_frame_pdf_crop(
+                        it.drawing_title.as_deref(),
+                        it.drawing_no.as_deref(),
+                        it.index,
+                        (x0, y0, x1, y1),
+                        it.bbox,
+                    )
                 })
                 .collect();
             if !pdf_args.is_empty() {
-                let outcome = export_pdf_frames(
+                let outcome = export_pdf_frame_crops(&PdfFrameCropsOpts {
                     path_str,
-                    custom_pdf,
+                    out_path_str: custom_pdf,
                     layout_arg,
                     auto_rotate,
-                    theme,
-                    &pdf_args,
+                    theme_str: theme,
+                    frames: &pdf_args,
                     font_path,
                     ctb_path,
-                )?;
+                })?;
                 combined_pdf_path = Some(custom_pdf.to_string());
                 pdf_missing_glyphs = outcome.missing_glyphs;
                 pdf_degraded_reasons = outcome.degraded_reasons;
@@ -3242,32 +3273,33 @@ pub fn export_frames_unified_rs(
     let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
     let combined_pdf_path = if let Some(custom_pdf) = custom_pdf {
-        let pdf_args: Vec<(String, (f64, f64, f64, f64))> = detected
+        let pdf_args: Vec<PdfFrameCrop> = detected
             .frames
             .iter()
             .map(|f| {
                 let [x0, y0, x1, y1] = f.bbox;
                 let px = (x1 - x0).abs() * 0.015;
                 let py = (y1 - y0).abs() * 0.015;
-                let label = f
-                    .drawing_title
-                    .clone()
-                    .or_else(|| f.drawing_no.clone())
-                    .unwrap_or_else(|| format!("Frame_{}", f.index));
-                (label, (x0 - px, y0 - py, x1 + px, y1 + py))
+                split_frame_pdf_crop(
+                    f.drawing_title.as_deref(),
+                    f.drawing_no.as_deref(),
+                    f.index,
+                    (x0 - px, y0 - py, x1 + px, y1 + py),
+                    f.bbox,
+                )
             })
             .collect();
         if !pdf_args.is_empty() {
-            let outcome = export_pdf_frames(
+            let outcome = export_pdf_frame_crops(&PdfFrameCropsOpts {
                 path_str,
-                custom_pdf,
+                out_path_str: custom_pdf,
                 layout_arg,
                 auto_rotate,
-                theme,
-                &pdf_args,
+                theme_str: theme,
+                frames: &pdf_args,
                 font_path,
                 ctb_path,
-            )?;
+            })?;
             pdf_missing_glyphs = outcome.missing_glyphs;
             pdf_degraded_reasons = outcome.degraded_reasons;
             Some(custom_pdf.to_string())

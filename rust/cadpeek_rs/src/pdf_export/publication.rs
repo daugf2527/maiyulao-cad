@@ -394,7 +394,7 @@ fn inject_iso32000_page_viewports(
         });
         for view in whole.iter().chain(&info.detail_measures) {
             let mm_per_pt = view.mm_per_pt;
-            let paper_ratio = mm_per_pt / (25.4 / 72.0);
+            let paper_ratio = mm_per_pt / crate::pdf_ingest::PT_TO_MM;
             let nf_linear = dictionary! {
                 "Type" => "NumberFormat",
                 "U" => text_string("mm"),

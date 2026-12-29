@@ -2833,6 +2833,67 @@ fn decode_all_pdf_pages_parallel(
     Ok(out)
 }
 
+struct SinglePageFoldOut<'a> {
+    doc: &'a mut CadDocument,
+    known_layers: &'a mut HashSet<String>,
+    has_dashed: &'a mut bool,
+}
+
+/// Decode a single PDF page cleanly when callers only need `SinglePage` scope.
+fn decode_single_pdf_page_fold(
+    pdf: &hayro_syntax::Pdf,
+    pages: &[hayro_syntax::page::Page<'_>],
+    target_idx: usize,
+    entity_budget: usize,
+    settings: &InterpreterSettings,
+    out: &mut SinglePageFoldOut<'_>,
+) -> Result<PdfParallelFoldResult, CadError> {
+    let mut single = PdfParallelFoldResult {
+        total_vectors: 0,
+        total_texts: 0,
+        total_short_strokes: 0,
+        total_rasters: 0,
+        max_raster_coverage_ratio: 0.0,
+        truncated_pages: false,
+        truncated_entities: false,
+        primary_scale: PdfScaleResolution {
+            ratio: None,
+            is_nts: false,
+            source: "uncalibrated",
+        },
+    };
+    if let Some(page) = pages.get(target_idx) {
+        crate::cache_version::check_cancelled_typed()?;
+        let decoded = decode_single_pdf_page(
+            pdf,
+            page,
+            &PdfDecodeOpts {
+                page_idx: target_idx,
+                page_entity_budget: entity_budget,
+                shared_budget: None,
+                settings,
+                curve_mode: PdfCurveMode::Native,
+                materialization: PdfMaterialization::default(),
+            },
+        )?;
+        single.max_raster_coverage_ratio = decoded.raster_coverage_ratio();
+        single.total_vectors = decoded.paths.len();
+        single.total_texts = decoded.texts.len();
+        single.total_short_strokes = decoded.short_strokes;
+        single.total_rasters = decoded.raster_images;
+        single.truncated_entities = decoded.truncated_entities;
+        single.primary_scale = decoded.scale.clone();
+        append_decoded_page_to_doc(
+            out.doc,
+            out.known_layers,
+            out.has_dashed,
+            decoded,
+            None,
+        );
+    }
+    Ok(single)
+}
+
 /// Load a vector PDF file via `hayro-interpret` with full page-directory indexing and either
 /// on-demand single-page decoding (`SinglePage`) or streaming `rayon` parallel batches (`AllPages`).
 pub(crate) fn load_pdf_as_cad_document_scoped(
@@ -2872,46 +2933,18 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     known_layers.insert("0".to_string());
 
     let fold = match scope {
-        PdfLoadScope::SinglePage(target_idx) => {
-            let mut single = PdfParallelFoldResult {
-                total_vectors: 0,
-                total_texts: 0,
-                total_short_strokes: 0,
-                total_rasters: 0,
-                max_raster_coverage_ratio: 0.0,
-                truncated_pages: false,
-                truncated_entities: false,
-                primary_scale: PdfScaleResolution {
-                    ratio: None,
-                    is_nts: false,
-                    source: "uncalibrated",
-                },
-            };
-            if let Some(page) = pages.get(target_idx) {
-                crate::cache_version::check_cancelled_typed()?;
-                let decoded = decode_single_pdf_page(
-                    &pdf,
-                    page,
-                    &PdfDecodeOpts {
-                        page_idx: target_idx,
-                        page_entity_budget: entity_budget,
-                        shared_budget: None,
-                        settings: &settings,
-                        curve_mode: PdfCurveMode::Native,
-                        materialization: PdfMaterialization::default(),
-                    },
-                )?;
-                single.max_raster_coverage_ratio = decoded.raster_coverage_ratio();
-                single.total_vectors = decoded.paths.len();
-                single.total_texts = decoded.texts.len();
-                single.total_short_strokes = decoded.short_strokes;
-                single.total_rasters = decoded.raster_images;
-                single.truncated_entities = decoded.truncated_entities;
-                single.primary_scale = decoded.scale.clone();
-                append_decoded_page_to_doc(&mut doc, &mut known_layers, &mut has_dashed, decoded, None);
-            }
-            single
-        }
+        PdfLoadScope::SinglePage(target_idx) => decode_single_pdf_page_fold(
+            &pdf,
+            pages,
+            target_idx,
+            entity_budget,
+            &settings,
+            &mut SinglePageFoldOut {
+                doc: &mut doc,
+                known_layers: &mut known_layers,
+                has_dashed: &mut has_dashed,
+            },
+        )?,
         PdfLoadScope::AllPages => decode_all_pdf_pages_parallel(
             &pdf,
             pages,
