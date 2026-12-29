@@ -1481,7 +1481,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     }
                     let clip_rect = self.vp.clip_rect();
                     let mut pb = PathBuilder::new();
-                    let mut any = false;
+                    let mut rings = Vec::with_capacity(contours.len());
                     let (mut gx0, mut gy0, mut gx1, mut gy1) =
                         (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
                     for ring in contours {
@@ -1490,7 +1490,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         }
                         let raw: Vec<(f64, f64)> = ring
                             .iter()
-                            .take(65536)
                             .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
                             .collect();
                         let clipped = crate::render::clip_polygon_f64(&raw, clip_rect);
@@ -1503,12 +1502,22 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             gx1 = gx1.max(px as f32);
                             gy1 = gy1.max(py as f32);
                         }
-                        self.vp.fill_points(&clipped).add(&mut pb, &clipped);
-                        pb.close();
-                        any = true;
+                        rings.push(match clipped {
+                            std::borrow::Cow::Borrowed(_) => raw,
+                            std::borrow::Cow::Owned(points) => points,
+                        });
                     }
-                    if any {
+                    if !rings.is_empty() {
+                        let ClosedPoints { points, keeps_area } = self.vp.compound_fill(&rings);
+                        for ring in &rings {
+                            points.add(&mut pb, ring);
+                            pb.close();
+                        }
                         if let Some(path) = pb.finish() {
+                            self.lossy_closed_shapes += usize::from(!keeps_area);
+                            if let Some(transform) = points.transform() {
+                                self.surface.push_transform(&transform);
+                            }
                             if let Some(g) = gradient {
                                 if gx0 < gx1 && gy0 < gy1 {
                                     let rot_extra = if self.vp.do_rot {
@@ -1540,7 +1549,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                                             cx,
                                             cy,
                                             cr: half,
-                                            transform: Transform::identity(),
+                                            transform: points.transform().and_then(|t| t.invert()).unwrap_or_default(),
                                             spread_method: SpreadMethod::Pad,
                                             stops,
                                             anti_alias: true,
@@ -1555,7 +1564,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                                             y1: cy - dy,
                                             x2: cx + dx,
                                             y2: cy + dy,
-                                            transform: Transform::identity(),
+                                            transform: points.transform().and_then(|t| t.invert()).unwrap_or_default(),
                                             spread_method: SpreadMethod::Pad,
                                             stops,
                                             anti_alias: true,
@@ -1577,6 +1586,11 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             } else {
                                 self.fill_path(&path, rgb_col, eff_alpha, kr);
                             }
+                            if points.transform().is_some() {
+                                self.surface.pop();
+                            }
+                        } else {
+                            self.lossy_closed_shapes += 1;
                         }
                     }
                 }

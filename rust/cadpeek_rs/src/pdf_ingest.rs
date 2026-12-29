@@ -1151,17 +1151,11 @@ fn adaptive_flatten_tol(bb: Rect) -> f64 {
     }
 }
 
-fn adaptive_close_tol(bb: Rect) -> f64 {
-    let span = bb.width().max(bb.height());
-    if span.is_finite() && span > 0.0 {
-        (span * 1e-4).clamp(1e-7, 1e-3)
-    } else {
-        1e-7
-    }
+fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
+    flatten_with_spacing(bez, tol, (tol * 0.002).max(1e-7))
 }
 
-fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
-    let dedup_eps = (tol * 0.002).max(1e-7);
+fn flatten_with_spacing(bez: &BezPath, tol: f64, dedup_eps: f64) -> Vec<[f64; 2]> {
     let mut pts = Vec::new();
     kurbo::flatten(bez.elements().iter().copied(), tol, |el| match el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => {
@@ -1188,39 +1182,22 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
             let bez = BezPath::from_vec(sp);
             let bb = bez.bounding_box();
-            if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
+            if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.is_zero_area() {
                 continue;
             }
             if ctx.is_white_fill && (bb.width() * bb.height()) >= ctx.page_area_mm2 * 0.70 {
                 continue;
             }
-            let close_tol = adaptive_close_tol(bb);
-            let mut pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
-            if pts.len() >= 3 {
-                let first = pts[0];
-                if let Some(&last) = pts.last() {
-                    if (first[0] - last[0]).hypot(first[1] - last[1]) <= close_tol {
-                        pts.pop();
-                    }
-                }
-            }
+            // Fill implicitly closes every subpath. A short closing edge is still an
+            // edge, even when much smaller than the curve flattening tolerance.
+            let mut pts = flatten_with_spacing(&bez, adaptive_flatten_tol(bb), 0.0);
             pts = if ctx.clip.contains_rect(bb) {
                 crate::pdf_guard::dedup_closed_polygon(pts)
             } else {
                 crate::pdf_guard::clip_polygon_rect(&pts, ctx.clip)
             };
-            if pts.len() >= 3 {
-                let area2 = (0..pts.len())
-                    .map(|i| {
-                        let a = pts[i];
-                        let b = pts[(i + 1) % pts.len()];
-                        a[0] * b[1] - b[0] * a[1]
-                    })
-                    .sum::<f64>()
-                    .abs();
-                if area2 > 0.0 {
-                    loops.push(pts);
-                }
+            if pts.len() >= 3 && cad_kernel::geom2d::contour_signed_area(&pts).abs() > 0.0 {
+                loops.push(pts);
             }
         }
         let loops = clip_fill_to_region(loops, ctx);
@@ -1541,8 +1518,14 @@ impl<'b> PdfVectorCollector<'b> {
     }
 }
 
+// hayro's raster-oriented fill_path_impl turns paths with a nearly zero
+// device extent into strokes before dispatch. Use one f32 ULP at 1 mm as
+// the vector device unit. Power-of-two scaling is exact in both directions.
+const DEVICE_TO_MM: Affine = Affine::scale(f32::EPSILON as f64);
+
 impl Device<'_> for PdfVectorCollector<'_> {
-    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
+    fn draw_path(&mut self, path: &BezPath, mut props: DrawProps<'_>, draw_mode: &DrawMode) {
+        props.transform = DEVICE_TO_MM * props.transform;
         self.last_fill_glyph_run = None;
         let region = self.current_region();
         let clip = region.bbox();
@@ -1553,7 +1536,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
             self.truncated_entities = true;
             return;
         }
-        if let Paint::Pattern(ref pat) = props.paint {
+        if let Paint::Pattern(ref mut pat) = props.paint {
+            use hayro_interpret::pattern::Pattern;
+            let matrix = match pat.as_mut() {
+                Pattern::Shading(shading) => &mut shading.matrix,
+                Pattern::Tiling(tiling) => &mut tiling.matrix,
+            };
+            *matrix = DEVICE_TO_MM * *matrix;
             self.handle_pattern_draw(pat, path, props.transform, draw_mode);
             return;
         }
@@ -1640,12 +1629,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
     /// the `W` (nonzero) / `W*` (even-odd) path, kept exactly; the rectangle is only its bounds.
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
         let parent = self.current_region();
-        let bb = clip_path.path.bounding_box();
+        let path = DEVICE_TO_MM * &clip_path.path;
+        let bb = path.bounding_box();
         if !bb.is_finite() {
             self.clip_stack.push(parent);
             return;
         }
-        let rings = crate::pdf_clip::flatten_clip_rings(&clip_path.path, adaptive_flatten_tol(bb));
+        let rings = crate::pdf_clip::flatten_clip_rings(&path, adaptive_flatten_tol(bb));
         let (region, exact) = parent.intersect_path(&rings, ClipRule::from(clip_path.fill));
         if !exact {
             self.note_approximate_clips(1);
@@ -1655,7 +1645,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
 
     fn push_clip_rect(&mut self, rect: &Rect) {
         let parent = self.current_region();
-        self.clip_stack.push(if rect.is_finite() { parent.intersect_rect(*rect) } else { parent });
+        let rect = DEVICE_TO_MM.transform_rect_bbox(*rect);
+        self.clip_stack.push(if rect.is_finite() { parent.intersect_rect(rect) } else { parent });
     }
 
     fn pop_clip(&mut self) {
@@ -1686,9 +1677,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_glyph_run(
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
-        props: DrawProps<'_>,
+        mut props: DrawProps<'_>,
         draw_mode: &DrawMode,
     ) {
+        props.transform = DEVICE_TO_MM * props.transform;
         // NOTE: Intentionally keep `DrawMode::Invisible` (`3 Tr` in PDF) because AutoCAD
         // `DWG To PDF.pc3` exports SHX text as vector strokes plus an invisible searchable
         // Unicode text overlay (`3 Tr`) carrying room labels, dimensions, and scale notes.
@@ -1798,7 +1790,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
         }
     }
 
-    fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
+    fn draw_image(&mut self, image: Image<'_, '_>, mut props: ImageDrawProps<'_>) {
+        props.transform = DEVICE_TO_MM * props.transform;
         self.last_fill_glyph_run = None;
         let clip_rect = self.current_clip();
         if clip_rect.is_zero_area() {
@@ -2458,9 +2451,10 @@ fn decode_single_pdf_page(
         Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
 
     let page_cache = InterpreterCache::new();
+    let device = DEVICE_TO_MM.inverse();
     let mut context = Context::new(
-        init_aff,
-        page_bbox_mm,
+        device * init_aff,
+        device.transform_rect_bbox(page_bbox_mm),
         &page_cache,
         pdf.xref(),
         opts.settings.clone(),
