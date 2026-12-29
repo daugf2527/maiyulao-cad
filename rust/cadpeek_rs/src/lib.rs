@@ -25,6 +25,7 @@ pub use cad_scene_ir::decode_ctx;
 pub use cad_runtime::doc_identity;
 pub use cad_runtime::agent_hints;
 pub mod dim_audit;
+pub mod draw_binary;
 #[cfg(feature = "domain-packs")]
 #[path = "../../plugins/domains/mod.rs"]
 pub mod domains;
@@ -78,6 +79,8 @@ pub use cad_runtime::block_defs;
 pub mod elicitation_eval;
 pub mod native_enablers_bridge;
 pub use cad_kernel::transform;
+#[cfg(feature = "web")]
+pub mod web_binary_panels;
 #[cfg(feature = "web")]
 pub mod web_host;
 pub mod xlsx_export;

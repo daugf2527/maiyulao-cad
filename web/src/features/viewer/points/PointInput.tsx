@@ -2,6 +2,7 @@ import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } f
 import type { DimStyle, Entity, Point, Shape, SnapGeometry } from '../../../../shared/types'
 import { angle, distance, isDistance, readPoint, straighten } from '../../../lib/points'
 import { edgeIndexOf } from '../../../lib/edgeIndex'
+import { createRafThrottle, type RafThrottle } from '../../../lib/rafThrottle'
 import type { Aid, Edit, Units } from '../../../lib/types'
 import { worldPerPixel, type Sheet, type View } from '../canvas/view'
 import { ChangePreview } from '../selection/ChangePreview'
@@ -81,6 +82,12 @@ export function PointInput(props: Props) {
   const [hover, setHover] = useState<Hover | null>(null)
   const [remembered, setRemembered] = useState(NONE)
   const resting = useRef<{ at: Point; timer: number } | null>(null)
+  const pendingMoveRef = useRef<{ at: Point; reach: number } | null>(null)
+  const lastHoverRef = useRef<Hover | null>(null)
+  const moveThrottleRef = useRef<RafThrottle | null>(null)
+  const resolveRef = useRef<(at: Point, reach: number) => Hover>(() => ({ at: { x: 0, y: 0 }, snap: null, guides: [], jumps: false }))
+  const restRef = useRef<(at: Point | null) => void>(() => {})
+  const trackOnRef = useRef(false)
 
   const rest = (at: Point | null) => {
     if (resting.current && at && same(resting.current.at, at)) return
@@ -114,22 +121,53 @@ export function PointInput(props: Props) {
     return { at: straight ?? free, snap: null, guides: [], jumps: onGrid && !straight }
   }
   const accept = (at: Point) => {
+    moveThrottleRef.current?.cancel()
+    pendingMoveRef.current = null
+    lastHoverRef.current = null
     rest(null)
     setRemembered(NONE)
     onPoint(at)
   }
+  useEffect(() => {
+    resolveRef.current = resolve
+    restRef.current = rest
+    trackOnRef.current = aids.has('track')
+  })
+  useEffect(() => {
+    const throttle = createRafThrottle(() => {
+      const req = pendingMoveRef.current
+      pendingMoveRef.current = null
+      if (!req) return
+      const next = resolveRef.current(req.at, req.reach)
+      lastHoverRef.current = next
+      restRef.current(next.snap && trackOnRef.current ? next.snap.at : null)
+      setHover(next)
+    })
+    moveThrottleRef.current = throttle
+    return () => {
+      throttle.cancel()
+      moveThrottleRef.current = null
+    }
+  }, [])
   useImperativeHandle(ref, () => ({
     move: (at, reach) => {
-      const next = resolve(at, reach)
-      rest(next.snap && aids.has('track') ? next.snap.at : null)
-      setHover(next)
-      return next.jumps ? next.at : null
+      pendingMoveRef.current = { at, reach }
+      moveThrottleRef.current?.schedule()
+      const latest = lastHoverRef.current
+      return latest?.jumps ? latest.at : null
     },
     leave: () => {
+      moveThrottleRef.current?.cancel()
+      pendingMoveRef.current = null
+      lastHoverRef.current = null
       rest(null)
       setHover(null)
     },
-    click: (at, reach) => accept(resolve(at, reach).at),
+    click: (at, reach) => {
+      moveThrottleRef.current?.cancel()
+      pendingMoveRef.current = null
+      accept(resolve(at, reach).at)
+    },
     type: (text) => {
       // On a single guide, a distance counts from the point that the guide starts at.
       const base = isDistance(text) && hover?.guides.length === 1 ? hover.guides[0]!.from : from

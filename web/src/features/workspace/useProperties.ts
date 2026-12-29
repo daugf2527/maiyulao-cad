@@ -13,6 +13,7 @@ const NO_STYLES: DimStyle[] = []
 
 type Options = {
   docId: string
+  layout: string
   /** False while more urgent answers, such as the picture, are still on their way. */
   ready: boolean
   selection: Entity[]
@@ -20,13 +21,20 @@ type Options = {
   pending: PendingEdit[]
 }
 
+const MAX_SCOPED_HANDLES = 1000
+
 /** The colour, line type, line weight and text of the selected objects, with the changes that are still on their way. */
-export function useProperties({ docId, ready, selection, history, pending }: Options) {
-  // The drawing that was opened is read early, so the first selection is answered at once. Later versions wait for one.
-  const enabled = ready && (docId === history?.root || selection.length > 0)
-  const { data, isPending } = useQuery({ ...queries.properties(docId), enabled })
-  // No edit changes the line types and the styles, so they come from the drawing that was opened.
-  const { data: first } = useQuery({ ...queries.properties(history?.root ?? docId), enabled: ready })
+export function useProperties({ docId, layout, ready, selection, history, pending }: Options) {
+  const scopedHandles = useMemo(
+    () => (selection.length > 0 && selection.length <= MAX_SCOPED_HANDLES
+      ? selection.map((e) => e.handle_hex).sort()
+      : undefined),
+    [selection],
+  )
+  const enabled = ready && layout.length > 0 && selection.length > 0
+  const { data, isPending } = useQuery({ ...queries.properties(docId, layout, scopedHandles), enabled })
+  // Header metadata (line types, dim styles, display flags) never scans entities.
+  const { data: first } = useQuery({ ...queries.propertiesMeta(history?.root ?? docId), enabled: ready })
   const set = useMemo(() => {
     const coming = pending.flatMap(({ edit: { action }, targets }) =>
       action.op === 'set' ? [{ handles: targets.map((target) => target.handle_hex), settings: action }] : [],

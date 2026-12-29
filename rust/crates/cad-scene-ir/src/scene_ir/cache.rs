@@ -1,7 +1,7 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
 use super::*;
 
-/// Scene cache budget in bytes: `MAIYULAO_SCENE_CACHE_MB` / `CADPEEK_SCENE_CACHE_MB` (default 128).
+/// Scene cache budget in bytes: `MAIYULAO_SCENE_CACHE_MB` / `CADPEEK_SCENE_CACHE_MB` (default 512).
 pub fn scene_cache_budget_bytes() -> usize {
     cad_runtime::runtime_config::RuntimeConfig::from_env().scene_cache_bytes()
 }
@@ -172,6 +172,7 @@ pub(super) fn lock_scene_cache(m: &Mutex<SceneLruCache>) -> std::sync::MutexGuar
 }
 
 pub fn clear_scene_cache() {
+    super::paperspace_measure::clear_ps_breakdown_cache();
     let evicted: Vec<CachedSceneSlot> = SCENE_CACHE
         .get()
         .map(|m| lock_scene_cache(m).clear())

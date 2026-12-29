@@ -55,6 +55,22 @@ fn resolve_wipeout_scene(
         {
             return Some(sc);
         }
+        if !opts.path_str.is_empty() && Path::new(opts.path_str).is_file() {
+            if let Ok(arc) = scene_ir::load_or_build_scene_with_rotate(
+                opts.path_str,
+                opts.raw_layout,
+                opts.auto_rotate,
+            ) {
+                crate::doc_loader::record_request_doc_scene(ctx.doc, opts.raw_layout, &arc);
+                crate::doc_loader::record_request_scene(
+                    opts.path_str,
+                    opts.raw_layout,
+                    opts.auto_rotate,
+                    &arc,
+                );
+                return Some(arc);
+            }
+        }
     }
     let sc = scene_ir::build_normalized_scene_tracked(
         ctx.doc,
@@ -248,8 +264,18 @@ pub(crate) struct LayoutSemanticResult {
 
 /// Dependency-closed selection flags so `--fields bbox` (etc.) skips expensive grid-table
 /// PSLG extraction and OLE probing when none of the requested fields consume them.
+///
+/// Only derived, field-scoped work may be gated here. Everything an always-emitted output
+/// depends on stays unconditional: the XREF closure behind `doc_id`, the XREF cycle count
+/// behind `degraded_reasons` / `warning_counts`, the WIPEOUT occlusion count, and the physical
+/// `inspect.texts` behind the `texts_total` / `stitched_tokens_total` keys that every
+/// `--fields` projection retains (see `json_projection::project_fields`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LayoutFieldNeeds {
+    /// Bind `dims[].bound_targets` (snap tolerance scales with the deduplicated text heights).
+    pub dim_binding: bool,
+    /// Build the deduplicated/stitched text view consumed by the internal semantic analyzers.
+    pub dedup_texts: bool,
     pub text_rows: bool,
     pub vertical_labels: bool,
     pub grid_tables: bool,
@@ -261,6 +287,8 @@ pub(crate) struct LayoutFieldNeeds {
 
 impl LayoutFieldNeeds {
     pub const ALL: Self = Self {
+        dim_binding: true,
+        dedup_texts: true,
         text_rows: true,
         vertical_labels: true,
         grid_tables: true,

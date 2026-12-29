@@ -295,9 +295,8 @@ impl<'a> BuildCtx<'a> {
         if !ent.inherited_parent_layer {
             ent.inherited_parent_layer = self.current_entity_inherited_parent_layer;
         }
-        if ent.insert_handle_path.is_empty() && !self.insert_handle_stack.is_empty() {
-            ent.insert_handle_path = self.insert_handle_stack.clone();
-        }
+        if ent.insert_handle_path.is_empty() && !self.insert_handle_stack.is_empty() { ent.insert_handle_path = self.insert_handle_stack.clone(); }
+        if ent.points.capacity() > ent.points.len() + 4 { ent.points.shrink_to_fit(); }
         self.entities.push(ent);
     }
 

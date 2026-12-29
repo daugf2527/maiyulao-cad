@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { memo, useMemo, type ReactNode } from 'react'
 import { useI18n } from '../../../i18n/useI18n'
 import { count } from '../../../lib/format'
 import type { Entity, Units } from '../../../lib/types'
@@ -29,21 +29,26 @@ export function EntityCard({ entity, text, units, rows, onClose }: Common & { en
   )
 }
 
-export function GroupCard({ entities, units, rows, onClose }: Common & { entities: Entity[] }) {
+export const GroupCard = memo(function GroupCard({ entities, units, rows, onClose }: Common & { entities: Entity[] }) {
   const { t, fmt } = useI18n()
-  const kinds = new Map<string, number>()
-  for (const { etype } of entities) {
-    const name = fmt.entityName(etype)
-    kinds.set(name, (kinds.get(name) ?? 0) + 1)
-  }
-  const length = entities.reduce((sum, entity) => sum + entity.length, 0)
+  const { sorted, length } = useMemo(() => {
+    const kinds = new Map<string, number>()
+    let totalLen = 0
+    for (let i = 0; i < entities.length; i += 1) {
+      const entity = entities[i]!
+      const name = fmt.entityName(entity.etype)
+      kinds.set(name, (kinds.get(name) ?? 0) + 1)
+      totalLen += entity.length
+    }
+    return { sorted: [...kinds].sort((a, b) => b[1] - a[1]), length: totalLen }
+  }, [entities, fmt])
   return (
     <FloatingCard title={t.selection.count(entities.length)} onClose={onClose}>
       {rows}
       <ScrollArea className="mt-1 flex max-h-56 flex-col gap-1">
-        {[...kinds].sort((a, b) => b[1] - a[1]).map(([name, total]) => <Fact key={name} mono name={name} value={count(total)} />)}
+        {sorted.map(([name, total]) => <Fact key={name} mono name={name} value={count(total)} />)}
         <Fact mono name={t.selection.totalLength} value={fmt.length(length, units)} />
       </ScrollArea>
     </FloatingCard>
   )
-}
+})

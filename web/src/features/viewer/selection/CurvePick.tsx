@@ -1,6 +1,7 @@
-import { useImperativeHandle, useState, type Ref } from 'react'
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
 import type { Entity, Point } from '../../../../shared/types'
 import type { Curve, CurveFinder } from '../../../lib/curves'
+import { createRafThrottle, type RafThrottle } from '../../../lib/rafThrottle'
 import type { Edit } from '../../../lib/types'
 import type { Sheet, View } from '../canvas/view'
 import { edgePath } from '../points/edgePath'
@@ -29,6 +30,29 @@ const NONE: Entity[] = []
 export function CurvePick({ ref, finder, preview, onPick, onMiss, fence, sheet, view, hidden, place }: Props) {
   const [pointer, setPointer] = useState<{ at: Point; reach: number; shift: boolean } | null>(null)
   const [stroke, setStroke] = useState<{ points: Point[]; crossed: Crossed[]; shift: boolean } | null>(null)
+  const pendingMoveRef = useRef<{ at: Point; reach: number; shift: boolean } | null>(null)
+  const strokeRef = useRef<{ points: Point[]; crossed: Crossed[]; shift: boolean } | null>(null)
+  const moveThrottleRef = useRef<RafThrottle | null>(null)
+  const strokeThrottleRef = useRef<RafThrottle | null>(null)
+  useEffect(() => {
+    const moveThrottle = createRafThrottle(() => {
+      const next = pendingMoveRef.current
+      pendingMoveRef.current = null
+      if (next) setPointer(next)
+    })
+    const strokeThrottle = createRafThrottle(() => {
+      const cur = strokeRef.current
+      setStroke(cur ? { points: cur.points.slice(), crossed: cur.crossed.slice(), shift: cur.shift } : null)
+    })
+    moveThrottleRef.current = moveThrottle
+    strokeThrottleRef.current = strokeThrottle
+    return () => {
+      moveThrottle.cancel()
+      strokeThrottle.cancel()
+      moveThrottleRef.current = null
+      strokeThrottleRef.current = null
+    }
+  }, [])
   const cut = stroke && stroke.crossed.length > 0 ? fence?.preview(stroke.crossed, stroke.shift) : null
   // Looked up again here, because the line can be gone after a click without the pointer moving.
   const curve = pointer && finder?.curveAt(pointer.at, pointer.reach)
@@ -37,10 +61,15 @@ export function CurvePick({ ref, finder, preview, onPick, onMiss, fence, sheet, 
 
   useImperativeHandle(ref, () => ({
     move: (at, reach, shift) => {
-      setPointer({ at, reach, shift })
+      pendingMoveRef.current = { at, reach, shift }
+      moveThrottleRef.current?.schedule()
       return null
     },
-    leave: () => setPointer(null),
+    leave: () => {
+      moveThrottleRef.current?.cancel()
+      pendingMoveRef.current = null
+      setPointer(null)
+    },
     click: (at, reach, shift) => {
       const found = finder?.curveAt(at, reach)
       if (found && found !== 'changing') onPick({ curve: found, at, shift })
@@ -49,13 +78,26 @@ export function CurvePick({ ref, finder, preview, onPick, onMiss, fence, sheet, 
     type: () => false,
     drag: fence
       ? {
-          over: (at, shift) =>
-            setStroke((now) => {
-              const last = now?.points.at(-1)
-              return { points: [...(now?.points ?? []), at], crossed: [...(now?.crossed ?? []), ...((last && finder?.crossedBy(last, at)) ?? [])], shift }
-            }),
+          over: (at, shift) => {
+            let cur = strokeRef.current
+            if (!cur) {
+              cur = { points: [], crossed: [], shift }
+              strokeRef.current = cur
+            }
+            const last = cur.points.at(-1)
+            cur.points.push(at)
+            if (last && finder) {
+              const hits = finder.crossedBy(last, at)
+              for (let i = 0; i < hits.length; i += 1) cur.crossed.push(hits[i]!)
+            }
+            cur.shift = shift
+            strokeThrottleRef.current?.schedule()
+          },
           end: (shift, done) => {
-            if (done && stroke && stroke.crossed.length > 0) fence.onCross(stroke.crossed, shift)
+            strokeThrottleRef.current?.cancel()
+            const final = strokeRef.current
+            strokeRef.current = null
+            if (done && final && final.crossed.length > 0) fence.onCross(final.crossed, shift)
             setStroke(null)
           },
         }

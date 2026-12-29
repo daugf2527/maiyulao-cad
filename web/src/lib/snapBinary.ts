@@ -1,4 +1,4 @@
-import type { Arc, SnapGeometry, Vec } from '../../shared/types.ts'
+import type { Edge, SnapGeometry } from '../../shared/types.ts'
 import { ApiError } from './api.ts'
 import { pointAt } from './edges.ts'
 
@@ -12,10 +12,9 @@ const END_FLOATS = 2
 const META_U32S = 2
 
 const utf8 = new TextDecoder('utf-8', { fatal: true })
-
 type OwnedEdge = SnapGeometry['edges'][number]
 
-type Header = {
+export type SnapHeader = {
   layerCount: number
   objectCount: number
   segCount: number
@@ -33,12 +32,10 @@ type Header = {
   endMetaOffset: number
 }
 
-const badSnap = (reason: string) => new ApiError('BAD_SNAP', `Invalid snap binary: ${reason}`)
+export const badSnap = (reason: string) => new ApiError('BAD_SNAP', `Invalid snap binary: ${reason}`)
 
-function parseHeader(buffer: ArrayBuffer): Header {
-  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < HEADER_BYTES) {
-    throw badSnap('truncated header')
-  }
+export function parseSnapHeader(buffer: ArrayBuffer): SnapHeader {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < HEADER_BYTES) throw badSnap('truncated header')
   const view = new DataView(buffer)
   if (view.getUint32(0, true) !== MAGIC_SNAP) throw badSnap('bad magic')
   if (view.getUint32(4, true) !== SNAP_VERSION) throw badSnap('unsupported version')
@@ -54,7 +51,7 @@ function parseHeader(buffer: ArrayBuffer): Header {
   const objectRecsOffset = layerLensOffset + layerCount * 4
   const stringsOffset = objectRecsOffset + objectCount * OBJECT_RECORD_BYTES
   const afterStrings = stringsOffset + stringsByteLen
-  // Align relative to the ArrayBuffer start so Float64Array views never raise RangeError when layerCount is odd.
+  // Align relative to ArrayBuffer start so Float64Array views never raise RangeError when layerCount is odd.
   const segCoordsOffset = afterStrings + ((8 - (afterStrings % 8)) % 8)
   const segMetaOffset = segCoordsOffset + segCount * SEG_FLOATS * 8
   const arcCoordsOffset = segMetaOffset + segCount * META_U32S * 4
@@ -65,45 +62,41 @@ function parseHeader(buffer: ArrayBuffer): Header {
 
   if (buffer.byteLength !== totalBytes) throw badSnap('size mismatch')
   return {
-    layerCount,
-    objectCount,
-    segCount,
-    arcCount,
-    endCount,
-    stringsByteLen,
-    layerLensOffset,
-    objectRecsOffset,
-    stringsOffset,
-    segCoordsOffset,
-    segMetaOffset,
-    arcCoordsOffset,
-    arcMetaOffset,
-    endCoordsOffset,
-    endMetaOffset,
+    layerCount, objectCount, segCount, arcCount, endCount, stringsByteLen,
+    layerLensOffset, objectRecsOffset, stringsOffset,
+    segCoordsOffset, segMetaOffset, arcCoordsOffset, arcMetaOffset, endCoordsOffset, endMetaOffset,
   }
 }
 
-function decodeStrings(buffer: ArrayBuffer, h: Header) {
+/** Fast ASCII decoder for handles/etypes with strict UTF-8 fallback when any byte >= 0x80. */
+function decodeAsciiOrUtf8(bytes: Uint8Array, start: number, len: number): string {
+  for (let i = start; i < start + len; i += 1) {
+    if (bytes[i]! >= 0x80) {
+      try { return utf8.decode(bytes.subarray(start, start + len)) } catch { throw badSnap('invalid UTF-8') }
+    }
+  }
+  let out = ''
+  const end = start + len
+  for (let i = start; i < end; i += 1) out += String.fromCharCode(bytes[i]!)
+  return out
+}
+
+export function decodeSnapStrings(buffer: ArrayBuffer, h: SnapHeader) {
   const view = new DataView(buffer)
   const layerStrLens = new Uint32Array(buffer, h.layerLensOffset, h.layerCount)
   const stringsBlob = new Uint8Array(buffer, h.stringsOffset, h.stringsByteLen)
   let cursor = 0
 
-  const take = (len: number): string => {
+  const take = (len: number, allowAsciiFast: boolean): string => {
     if (cursor + len > h.stringsByteLen) throw badSnap('string exceeds blob')
-    const slice = stringsBlob.subarray(cursor, cursor + len)
+    const start = cursor
     cursor += len
-    try {
-      return utf8.decode(slice)
-    } catch {
-      throw badSnap('invalid UTF-8')
-    }
+    if (allowAsciiFast) return decodeAsciiOrUtf8(stringsBlob, start, len)
+    try { return utf8.decode(stringsBlob.subarray(start, cursor)) } catch { throw badSnap('invalid UTF-8') }
   }
 
   const layers: string[] = new Array(h.layerCount)
-  for (let i = 0; i < h.layerCount; i += 1) {
-    layers[i] = take(layerStrLens[i]!)
-  }
+  for (let i = 0; i < h.layerCount; i += 1) layers[i] = take(layerStrLens[i]!, false)
 
   const objects: SnapGeometry['objects'] = new Array(h.objectCount)
   for (let i = 0; i < h.objectCount; i += 1) {
@@ -111,35 +104,37 @@ function decodeStrings(buffer: ArrayBuffer, h: Header) {
     const handleLen = view.getUint16(recOff, true)
     const etypeLen = view.getUint16(recOff + 2, true)
     const closed = view.getUint8(recOff + 4) !== 0
-    objects[i] = { handle_hex: take(handleLen), etype: take(etypeLen), closed }
+    objects[i] = { handle_hex: take(handleLen, true), etype: take(etypeLen, true), closed }
   }
-
   if (cursor !== h.stringsByteLen) throw badSnap('unconsumed string bytes')
   return { layers, objects }
 }
 
-function checkIndex(layer: number, owner: number, h: Header) {
-  if (layer >= h.layerCount || owner >= h.objectCount) throw badSnap('index out of bounds')
-}
-
-function checkFinite(values: number[]) {
-  for (const v of values) {
-    if (!Number.isFinite(v)) throw badSnap('non-finite coordinate')
+export const checkFinite4 = (a: number, b: number, c: number, d: number) => {
+  if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c) || !Number.isFinite(d)) {
+    throw badSnap('non-finite coordinate')
   }
 }
 
-/** Rebuilds sequential edge order for polylines that contain both segments and arcs. */
-function mergeChain(list: OwnedEdge[], segCount: number): OwnedEdge[] {
+export const checkFinite5 = (a: number, b: number, c: number, d: number, e: number) => {
+  if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c) || !Number.isFinite(d) || !Number.isFinite(e)) {
+    throw badSnap('non-finite coordinate')
+  }
+}
+
+export const checkIndex = (layer: number, owner: number, h: SnapHeader) => {
+  if (layer >= h.layerCount || owner >= h.objectCount) throw badSnap('index out of bounds')
+}
+
+export function mergeEdgeChain(list: OwnedEdge[], segCount: number): OwnedEdge[] {
   const segs = list.slice(0, segCount)
   const arcs = list.slice(segCount)
-
   const tryMerge = (startWithSeg: boolean): OwnedEdge[] | null => {
     const out: OwnedEdge[] = []
     let si = 0
     let ai = 0
     out.push(startWithSeg ? segs[si++]! : arcs[ai++]!)
     let curEnd = pointAt(out[0]!, 1)
-
     while (si < segs.length || ai < arcs.length) {
       const s = si < segs.length ? pointAt(segs[si]!, 0) : null
       const a = ai < arcs.length ? pointAt(arcs[ai]!, 0) : null
@@ -153,11 +148,13 @@ function mergeChain(list: OwnedEdge[], segCount: number): OwnedEdge[] {
     }
     return out
   }
-
   return tryMerge(true) ?? tryMerge(false) ?? list
 }
 
-function readGeometry(buffer: ArrayBuffer, h: Header, objects: SnapGeometry['objects']) {
+/** Eagerly decode `SnapBinaryV1` into `SnapGeometry` (used in Node/jsdom tests and fallback). */
+export function decodeSnapBinary(buffer: ArrayBuffer): SnapGeometry {
+  const h = parseSnapHeader(buffer)
+  const { layers, objects } = decodeSnapStrings(buffer, h)
   const segCoords = new Float64Array(buffer, h.segCoordsOffset, h.segCount * SEG_FLOATS)
   const segMeta = new Uint32Array(buffer, h.segMetaOffset, h.segCount * META_U32S)
   const arcCoords = new Float64Array(buffer, h.arcCoordsOffset, h.arcCount * ARC_FLOATS)
@@ -165,74 +162,47 @@ function readGeometry(buffer: ArrayBuffer, h: Header, objects: SnapGeometry['obj
   const endCoords = new Float64Array(buffer, h.endCoordsOffset, h.endCount * END_FLOATS)
   const endMeta = new Uint32Array(buffer, h.endMetaOffset, h.endCount * META_U32S)
 
-  const buckets: OwnedEdge[][] = Array.from({ length: h.objectCount }, () => [])
-  const segCounts = new Uint32Array(h.objectCount)
-  const mixed = new Set<number>()
-
+  const byOwner = new Map<number, OwnedEdge[]>()
+  const segCountByOwner = new Map<number, number>()
+  const pushEdge = (edge: OwnedEdge, isSeg: boolean) => {
+    let list = byOwner.get(edge.owner)
+    if (!list) { list = []; byOwner.set(edge.owner, list) }
+    list.push(edge)
+    if (isSeg) segCountByOwner.set(edge.owner, (segCountByOwner.get(edge.owner) ?? 0) + 1)
+  }
   for (let i = 0; i < h.segCount; i += 1) {
     const c = i * SEG_FLOATS
     const m = i * META_U32S
-    const ax = segCoords[c]!
-    const ay = segCoords[c + 1]!
-    const bx = segCoords[c + 2]!
-    const by = segCoords[c + 3]!
-    const layer = segMeta[m]!
-    const owner = segMeta[m + 1]!
-    checkIndex(layer, owner, h)
-    checkFinite([ax, ay, bx, by])
-    segCounts[owner]! += 1
-    buckets[owner]!.push({ a: [ax, ay] as Vec, b: [bx, by] as Vec, layer, owner })
+    const [ax, ay, bx, by] = [segCoords[c]!, segCoords[c + 1]!, segCoords[c + 2]!, segCoords[c + 3]!]
+    const [layer, owner] = [segMeta[m]!, segMeta[m + 1]!]
+    checkFinite4(ax, ay, bx, by); checkIndex(layer, owner, h)
+    pushEdge({ a: [ax, ay], b: [bx, by], layer, owner }, true)
   }
-
   for (let i = 0; i < h.arcCount; i += 1) {
     const c = i * ARC_FLOATS
     const m = i * META_U32S
-    const cx = arcCoords[c]!
-    const cy = arcCoords[c + 1]!
-    const radius = arcCoords[c + 2]!
-    const start = arcCoords[c + 3]!
-    const sweep = arcCoords[c + 4]!
-    const layer = arcMeta[m]!
-    const owner = arcMeta[m + 1]!
-    checkIndex(layer, owner, h)
-    checkFinite([cx, cy, radius, start, sweep])
-    if (segCounts[owner]! > 0) mixed.add(owner)
-    const arc: Arc & { layer: number; owner: number } = { center: [cx, cy], radius, start, sweep, layer, owner }
-    buckets[owner]!.push(arc)
+    const [cx, cy, r, start, sweep] = [arcCoords[c]!, arcCoords[c + 1]!, arcCoords[c + 2]!, arcCoords[c + 3]!, arcCoords[c + 4]!]
+    const [layer, owner] = [arcMeta[m]!, arcMeta[m + 1]!]
+    checkFinite5(cx, cy, r, start, sweep); checkIndex(layer, owner, h)
+    pushEdge({ center: [cx, cy], radius: r, start, sweep, layer, owner }, false)
   }
-
-  for (const owner of mixed) {
-    const etype = objects[owner]!.etype
-    if (etype === 'LWPOLYLINE' || etype === 'POLYLINE') {
-      buckets[owner] = mergeChain(buckets[owner]!, segCounts[owner]!)
-    }
-  }
-
   const edges: OwnedEdge[] = []
-  for (const group of buckets) {
-    for (const edge of group) edges.push(edge)
+  for (let owner = 0; owner < objects.length; owner += 1) {
+    const list = byOwner.get(owner)
+    if (!list) continue
+    const sc = segCountByOwner.get(owner) ?? 0
+    if (sc > 0 && sc < list.length) edges.push(...mergeEdgeChain(list, sc))
+    else edges.push(...list)
   }
-
   const ends: SnapGeometry['ends'] = new Array(h.endCount)
   for (let i = 0; i < h.endCount; i += 1) {
     const c = i * END_FLOATS
     const m = i * META_U32S
-    const x = endCoords[c]!
-    const y = endCoords[c + 1]!
-    const layer = endMeta[m]!
-    const owner = endMeta[m + 1]!
+    const [x, y] = [endCoords[c]!, endCoords[c + 1]!]
+    const [layer, owner] = [endMeta[m]!, endMeta[m + 1]!]
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw badSnap('non-finite coordinate')
     checkIndex(layer, owner, h)
-    checkFinite([x, y])
     ends[i] = { at: [x, y], layer, owner }
   }
-
-  return { edges, ends }
-}
-
-/** Decodes a little-endian `SnapBinaryV1` payload into exact `SnapGeometry`. */
-export function decodeSnapBinary(buffer: ArrayBuffer): SnapGeometry {
-  const header = parseHeader(buffer)
-  const { layers, objects } = decodeStrings(buffer, header)
-  const { edges, ends } = readGeometry(buffer, header, objects)
-  return { layers, objects, edges, ends }
+  return { layers, objects, edges, ends } as SnapGeometry & { edges: (Edge & { layer: number; owner: number })[] }
 }
