@@ -2977,6 +2977,106 @@ fn preserved_auxiliary_records_are_scoped_to_model_measurements() {
 }
 
 #[test]
+fn invalid_coordinate_probe_degrades_scene_measurements_as_doc_completeness() {
+    use crate::{DegradedReasonKind, DegradedScope};
+    let reasons_of = |p: &crate::ProbeInfo, model| {
+        let mut reasons = Vec::new();
+        crate::append_scene_doc_degraded_reasons(&mut reasons, p, 0, model);
+        reasons
+    };
+    let mut probe = crate::ProbeInfo::default();
+    assert!(reasons_of(&probe, true).is_empty());
+    for (count, model) in [(1, true), (1, false), (7, true), (usize::MAX, false)] {
+        probe.invalid_entities = count;
+        let reasons = reasons_of(&probe, model);
+        let tag = format!("invalid_coordinates({count})");
+        assert_eq!(reasons, [tag.clone()]);
+        assert_eq!(DegradedReasonKind::InvalidCoordinates.format_with_count(count), tag);
+        assert_eq!(DegradedReasonKind::classify(&tag), DegradedReasonKind::InvalidCoordinates);
+        assert_eq!(DegradedReasonKind::InvalidCoordinates.scope(), DegradedScope::Document);
+        assert!(crate::has_doc_completeness_degradation(&reasons));
+        assert_eq!(crate::derive_area_m2_unavailable_reason(&reasons, None), "invalid_coordinates");
+        assert_eq!(loop_area_unavailable_reason(&reasons, None), "invalid_coordinates");
+    }
+    // Render and the scene may share one list: a second pass adds no duplicate.
+    let mut reasons = reasons_of(&probe, true);
+    crate::append_scene_doc_degraded_reasons(&mut reasons, &probe, 0, true);
+    assert_eq!(reasons.len(), 1);
+    // A missing XREF still names the m2 reason first.
+    reasons.push(DegradedReasonKind::MissingXrefs.format_with_count(1));
+    assert_eq!(crate::derive_area_m2_unavailable_reason(&reasons, None), "missing_xrefs");
+    // Look-alike scene tags are not this document defect.
+    for other in ["invalid_coordinates", "skipped_scene_inputs", "invalid_geometry_or_metric(2)"] {
+        assert_ne!(DegradedReasonKind::classify(other), DegradedReasonKind::InvalidCoordinates);
+    }
+}
+
+#[test]
+fn invalid_coordinate_leaves_are_skipped_and_counted_like_the_loader_probe() {
+    let poly = |pts: &[(f64, f64, f64)], closed: bool| {
+        let mut lp = LwPolyline::new();
+        lp.vertices = pts
+            .iter()
+            .map(|&(x, y, b)| acadrust::entities::LwVertex::with_bulge(Vector2::new(x, y), b))
+            .collect();
+        lp.is_closed = closed;
+        lp
+    };
+    let tri = [(0., 0., f64::NAN), (10., 0., 0.), (10., 10., 0.)];
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 100., 0., 0.))).unwrap();
+    // Each must be skipped and counted once: NaN bulge on a drawn segment, ±Inf bulge on the
+    // trailing vertex, a NaN radius and a coordinate past the safe ceiling.
+    doc.add_entity(EntityType::LwPolyline(poly(&tri, true))).unwrap();
+    let open = [(0., 0., 0.), (5., 0., 0.), (5., 5., f64::INFINITY)];
+    doc.add_entity(EntityType::LwPolyline(poly(&open, false))).unwrap();
+    let neg = [(0., 0., f64::NEG_INFINITY), (5., 5., 0.)];
+    doc.add_entity(EntityType::LwPolyline(poly(&neg, false))).unwrap();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(10., 10., 0., f64::NAN))).unwrap();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 1e300, 0., 0.))).unwrap();
+    // Extreme but defined geometry stays: a near-chord bulge far from the origin and a
+    // semicircle bulge on a unit chord.
+    let far = [(1e14, 1e14, 1e-12), (1e14 + 3., 1e14 + 4., 0.)];
+    doc.add_entity(EntityType::LwPolyline(poly(&far, false))).unwrap();
+    let full = [(0., 0., 1.), (1., 0., 0.)];
+    doc.add_entity(EntityType::LwPolyline(poly(&full, false))).unwrap();
+    // Nested in a block, the corrupt polyline is skipped per placement while its valid
+    // sibling is kept per placement.
+    let mut br = BlockRecord::new("BAD_BULGE");
+    let br_h = doc.allocate_handle();
+    br.handle = br_h;
+    doc.block_records.add(br).unwrap();
+    let mut nested = poly(&tri, true);
+    nested.common.owner_handle = br_h;
+    doc.add_entity(EntityType::LwPolyline(nested)).unwrap();
+    let mut sibling = Line::from_coords(0., 0., 0., 2., 0., 0.);
+    sibling.common.owner_handle = br_h;
+    doc.add_entity(EntityType::Line(sibling)).unwrap();
+    for x in [300., 600.] {
+        doc.add_entity(EntityType::Insert(Insert::new("BAD_BULGE", Vector3::new(x, 0., 0.))))
+            .unwrap();
+    }
+
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.invalid_entities_skipped, 5 + 2, "{:?}", scene.entities);
+    assert!(scene.entities.iter().all(|e| e.etype != "CIRCLE"));
+    assert!(scene.entities.iter().all(|e| e.length.is_finite() && e.area.is_finite()));
+    let mut lines: Vec<f64> =
+        scene.entities.iter().filter(|e| e.etype == "LINE").map(|e| e.length).collect();
+    lines.sort_by(f64::total_cmp);
+    assert_eq!(lines, [2., 2., 100.]);
+    let polys: Vec<_> = scene.entities.iter().filter(|e| e.etype == "LWPOLYLINE").collect();
+    assert_eq!(polys.len(), 2, "only the defined polylines survive: {polys:?}");
+    // Coordinates near 1e14 carry ~0.016 ulp, so the far chord is checked at that scale.
+    assert!(polys.iter().any(|e| (e.length - 5.).abs() < 0.1 && e.bbox[0] >= 1e14 - 1.));
+    let half = std::f64::consts::FRAC_PI_2;
+    assert!(polys.iter().any(|e| (e.length - half).abs() < 1e-3 && e.bbox[3] - e.bbox[1] > 0.49));
+    // The only closed inputs were the corrupt triangles: none of their chords (34.14) or
+    // area (50) may reach the scene as a straightened closed ring.
+    assert!(polys.iter().all(|e| !e.closed));
+}
+
+#[test]
 fn distinguish_curve_overlay_and_open_noding_budgets() {
     for code in ["conic_overlay_point_budget", "loop_noding_budget_exceeded"] {
         assert_eq!(crate::derive_area_m2_unavailable_reason(&[code.into()], None), code);

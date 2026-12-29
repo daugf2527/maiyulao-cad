@@ -5,7 +5,7 @@
 //! `rich_ir::normalize` (stroke polylines, variable-width quads, and leader strokes).
 
 use crate::curves::{bulge_poly_bbox_xy, visit_placed_bulge_poly_policy, ArcStepPolicy};
-use crate::geom2d::{bbox_from_points, contour_signed_area, polyline_perimeter};
+use crate::geom2d::{bbox_from_points, contour_signed_area, coord_is_valid, polyline_perimeter};
 use crate::transform::Mat4;
 use acadrust::entities::{Leader, Line, LwPolyline, Polyline2D, Polyline3D};
 use acadrust::types::Vector3;
@@ -37,6 +37,38 @@ pub struct PlanarPolylineSpec {
     pub raw_vertices: Vec<((f64, f64), f64)>,
     pub closed: bool,
     pub plane: Mat4,
+}
+
+/// Whether a bulge polyline (`LWPOLYLINE` / `POLYLINE2D`) has defined planar geometry: a safe
+/// elevation, safe vertex locations and a finite bulge on every vertex.
+///
+/// A bulge is `tan(θ/4)` of a segment's included angle, so NaN/±Inf names no arc at all;
+/// [`crate::curves::bulge_arc`] maps it to `None` exactly like a straight `0` bulge, which
+/// would silently turn a corrupt arc into its chord with a finite length and area. Rejecting
+/// the whole entity here keeps every consumer (scene, loops, render, topology) on the same
+/// rule as the loader probe that reports it as `invalid_coordinates`.
+pub fn planar_bulge_polyline_is_valid(
+    elevation: f64,
+    mut vertices: impl Iterator<Item = ([f64; 2], f64)>,
+) -> bool {
+    coord_is_valid(elevation)
+        && vertices.all(|([x, y], bulge)| coord_is_valid(x) && coord_is_valid(y) && bulge.is_finite())
+}
+
+#[inline]
+fn lwpolyline_is_valid(lp: &LwPolyline) -> bool {
+    planar_bulge_polyline_is_valid(
+        lp.elevation,
+        lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+    )
+}
+
+#[inline]
+fn polyline2d_is_valid(p2: &Polyline2D) -> bool {
+    planar_bulge_polyline_is_valid(
+        p2.elevation,
+        p2.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+    )
 }
 
 /// Build the canonical OCS-to-world plane transform for a planar entity with `(normal, elevation)`.
@@ -107,7 +139,7 @@ pub fn extract_line(ln: &Line, world: &Mat4) -> Option<ExtractedLine> {
 /// Zero-allocation exact analytic XY bounding box `[xmin, ymin, xmax, ymax]` for an `LWPOLYLINE`
 /// (including exact circular bulge arc extrema) under `world`.
 pub fn lwpolyline_bbox_xy(lp: &LwPolyline, world: &Mat4) -> Option<[f64; 4]> {
-    if lp.vertices.is_empty() {
+    if lp.vertices.is_empty() || !lwpolyline_is_valid(lp) {
         return None;
     }
     let plane = ocs_plane_matrix(world, lp.normal, lp.elevation)?;
@@ -121,7 +153,7 @@ pub fn lwpolyline_bbox_xy(lp: &LwPolyline, world: &Mat4) -> Option<[f64; 4]> {
 /// Zero-allocation exact analytic XY bounding box `[xmin, ymin, xmax, ymax]` for a `POLYLINE2D`
 /// (including exact circular bulge arc extrema) under `world`.
 pub fn polyline2d_bbox_xy(p2: &Polyline2D, world: &Mat4) -> Option<[f64; 4]> {
-    if p2.vertices.is_empty() {
+    if p2.vertices.is_empty() || !polyline2d_is_valid(p2) {
         return None;
     }
     let plane = ocs_plane_matrix(world, p2.normal, p2.elevation)?;
@@ -134,7 +166,7 @@ pub fn polyline2d_bbox_xy(p2: &Polyline2D, world: &Mat4) -> Option<[f64; 4]> {
 
 /// Extract canonical planar OCS specification for an `LWPOLYLINE`.
 pub fn extract_lwpolyline_plane(lp: &LwPolyline, world: &Mat4) -> Option<PlanarPolylineSpec> {
-    if lp.vertices.is_empty() {
+    if lp.vertices.is_empty() || !lwpolyline_is_valid(lp) {
         return None;
     }
     let plane = ocs_plane_matrix(world, lp.normal, lp.elevation)?;
@@ -152,7 +184,7 @@ pub fn extract_lwpolyline_plane(lp: &LwPolyline, world: &Mat4) -> Option<PlanarP
 
 /// Extract canonical planar OCS specification for a `POLYLINE2D`.
 pub fn extract_polyline2d_plane(p2: &Polyline2D, world: &Mat4) -> Option<PlanarPolylineSpec> {
-    if p2.vertices.is_empty() {
+    if p2.vertices.is_empty() || !polyline2d_is_valid(p2) {
         return None;
     }
     let plane = ocs_plane_matrix(world, p2.normal, p2.elevation)?;
@@ -343,6 +375,64 @@ mod tests {
         lp.elevation = f64::NAN;
         assert!(extract_lwpolyline_plane(&lp, &Mat4::IDENTITY).is_none());
         assert!(lwpolyline_bbox_xy(&lp, &Mat4::IDENTITY).is_none());
+    }
+
+    #[test]
+    fn undefined_bulges_and_unsafe_coordinates_reject_the_whole_polyline() {
+        use crate::geom2d::MAX_SAFE_COORD;
+        let lw = |pts: &[(f64, f64, f64)], elevation: f64| {
+            let mut lp = LwPolyline::new();
+            lp.elevation = elevation;
+            lp.vertices = pts
+                .iter()
+                .map(|&(x, y, bulge)| LwVertex {
+                    location: Vector2::new(x, y),
+                    bulge,
+                    start_width: 0.0,
+                    end_width: 0.0,
+                    vertex_id: 0,
+                })
+                .collect();
+            lp
+        };
+        let rejected = |lp: &LwPolyline| {
+            extract_lwpolyline_plane(lp, &Mat4::IDENTITY).is_none()
+                && lwpolyline_bbox_xy(lp, &Mat4::IDENTITY).is_none()
+        };
+        // A NaN/Inf bulge names no arc. It must not degrade to the chord, whether it sits on
+        // a drawn segment, on the closing segment, or on the unused trailing vertex.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for closed in [false, true] {
+                for pts in [
+                    [(0.0, 0.0, bad), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0)],
+                    [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, bad)],
+                ] {
+                    let mut lp = lw(&pts, 0.0);
+                    lp.is_closed = closed;
+                    assert!(rejected(&lp), "bulge {bad} closed={closed}");
+                }
+            }
+        }
+        // Same safe-coordinate ceiling as the loader probe.
+        let beyond = MAX_SAFE_COORD * 10.0;
+        assert!(rejected(&lw(&[(0.0, 0.0, 0.0), (beyond, 0.0, 0.0)], 0.0)));
+        assert!(rejected(&lw(&[(0.0, f64::NAN, 0.0), (1.0, 0.0, 0.0)], 0.0)));
+        assert!(rejected(&lw(&[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], beyond)));
+        assert!(!planar_bulge_polyline_is_valid(0.0, [([0.0, 0.0], f64::NAN)].into_iter()));
+        assert!(planar_bulge_polyline_is_valid(0.0, std::iter::empty()));
+
+        // Defined extremes stay: near-chord and near-full-circle bulges, far from the origin
+        // and right at the safe ceiling.
+        for bulge in [1e-12, -1e-12, 1.0, -1e6, 1e12] {
+            let lp = lw(&[(0.0, 0.0, bulge), (10.0, 0.0, 0.0)], 0.0);
+            assert!(extract_lwpolyline_plane(&lp, &Mat4::IDENTITY).is_some(), "{bulge}");
+            assert!(lwpolyline_bbox_xy(&lp, &Mat4::IDENTITY).is_some(), "{bulge}");
+        }
+        let far = lw(&[(1e14, -1e14, 0.5), (1e14 + 10.0, -1e14, 0.0)], 1e14);
+        let bb = lwpolyline_bbox_xy(&far, &Mat4::IDENTITY).expect("far polyline bbox");
+        assert!(bb[0] >= 1e14 - 1.0 && bb[2] <= 1e14 + 11.0, "{bb:?}");
+        let edge = lw(&[(-MAX_SAFE_COORD, 0.0, 0.0), (MAX_SAFE_COORD, 0.0, 0.0)], 0.0);
+        assert!(extract_lwpolyline_plane(&edge, &Mat4::IDENTITY).is_some());
     }
 
     #[test]

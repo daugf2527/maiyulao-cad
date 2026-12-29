@@ -466,10 +466,9 @@ pub(crate) fn collect_inspect_diagnostics(
         ));
     }
     if input.probe.invalid_entities > 0 {
-        degraded_reasons.push(format!(
-            "invalid_coordinates({})",
-            input.probe.invalid_entities
-        ));
+        degraded_reasons.push(
+            DegradedReasonKind::InvalidCoordinates.format_with_count(input.probe.invalid_entities),
+        );
     }
     if degen_dropped > 0 {
         degraded_reasons.push(format!("degenerate_entities_dropped({degen_dropped})"));
