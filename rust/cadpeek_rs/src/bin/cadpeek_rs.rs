@@ -1938,7 +1938,7 @@ fn build_doctor_json() -> Value {
             "cad_plugin_api": format!("{} (epistemic elicitation + .maiyulao-context.toml + CommandSpec)", env!("CARGO_PKG_VERSION")),
             "cad_enablers": format!("{} (dynamic blocks + annotative + DIESEL fields + smart count + DB audit + vertical classes)", env!("CARGO_PKG_VERSION")),
             "cad_standards": format!("{} (.dws/.dwt/.toml CHECKSTANDARDS + .dst sheet sets + .las layer states)", env!("CARGO_PKG_VERSION")),
-            "cad_sidecar": format!("{} (ProjectGraph + exploded stroke-OCR + accoreconsole bridge + AutoLISP probe)", env!("CARGO_PKG_VERSION")),
+            "cad_sidecar": format!("{} (ProjectGraph + exploded stroke-ROI detector + accoreconsole bridge + AutoLISP probe)", env!("CARGO_PKG_VERSION")),
             "parser_git_rev": (!ACADRUST_GIT_REV.is_empty()).then_some(ACADRUST_GIT_REV),
             "font_raster": format!("fontdue {FONTDUE} (via acadrust)")
         },
