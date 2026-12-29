@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use super::decompiler::{
     fmt_num, fmt_num_roundtrip, js_str, finite_parameter, sanitize_single_line_text, Appearance,
 };
-use crate::drawing::{accepts_hatch_boundary, accepts_hatch_gradient};
+use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style};
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
     let qx = finite_parameter(x)?;
@@ -172,16 +172,25 @@ fn hatch_to_js_and_json(
     let appearance = Appearance::new(&h.common, style.color);
     let boundary = hatch_boundary(h)?;
 
-    let mut opts = json!({
-        "layer": safe_layer,
-        "pattern": if h.is_solid { "SOLID".to_owned() } else { h.pattern.name.clone() },
-        "style": match h.style {
+    let stored_pattern = if h.is_solid { "SOLID" } else { h.pattern.name.as_str() };
+    // A user-defined or custom pattern can be stored without a name. `d.hatch`
+    // rejects a blank `pattern`, so such a fill is written by its lines alone.
+    let pattern_name = Some(stored_pattern).filter(|name| !name.trim().is_empty());
+    let mut fields = serde_json::Map::new();
+    fields.insert("layer".to_owned(), json!(safe_layer));
+    if let Some(name) = pattern_name {
+        fields.insert("pattern".to_owned(), json!(name));
+    }
+    fields.insert(
+        "style".to_owned(),
+        json!(match h.style {
             HatchStyleType::Outer => "outer",
             HatchStyleType::Ignore => "ignore",
             HatchStyleType::Normal => "normal",
-        },
-        "double": h.is_double,
-    });
+        }),
+    );
+    fields.insert("double".to_owned(), json!(h.is_double));
+    let mut opts = Value::Object(fields);
     if !h.is_solid {
         let scale = Some(h.pattern_scale).filter(|s| s.is_normal() && *s > 0.0);
         let angle = Some(h.pattern_angle).filter(|a| a.is_finite());
@@ -209,13 +218,19 @@ fn hatch_to_js_and_json(
         }
     }
     if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
-        opts["gradient"] = hatch_gradient(h, opts["pattern"].as_str()?)?;
+        opts["gradient"] = hatch_gradient(h);
+    }
+    // Replaying the line runs the same check. A fill it cannot draw again
+    // (no name and no lines, an unknown name, a gradient over a line pattern)
+    // is counted as a skipped hatch instead of a script that fails on replay.
+    if !accepts_hatch_style(&opts) {
+        return None;
     }
     let mut rec = json!({
         "handle": handle,
         "type": "hatch",
         "layer": raw_layer,
-        "pattern": opts["pattern"],
+        "pattern": stored_pattern,
         "is_solid": h.is_solid,
         "style": opts["style"],
         "double": h.is_double,
@@ -228,20 +243,19 @@ fn hatch_to_js_and_json(
     Some((rec, line))
 }
 
-/// The gradient in a form that `d.hatch` accepts, or `None` if it cannot be drawn again.
-fn hatch_gradient(h: &acadrust::entities::Hatch, pattern: &str) -> Option<Value> {
+/// The gradient in the form of the `gradient` option of `d.hatch`.
+fn hatch_gradient(h: &acadrust::entities::Hatch) -> Value {
     let gradient = &h.gradient_color;
     let color = |c: &acadrust::entities::hatch::GradientColorEntry| match c.color.true_color_rgb() {
         Some((r, g, b)) => json!({ "pos": c.value, "rgb": [r, g, b] }),
         None => json!({ "pos": c.value, "aci": c.color.index() }),
     };
-    let gradient = json!({
+    json!({
         "name": gradient.name,
         "angle_deg": gradient.angle.to_degrees(),
         "shift": gradient.shift,
         "colors": gradient.colors.iter().map(color).collect::<Vec<Value>>(),
-    });
-    accepts_hatch_gradient(pattern, &gradient).then_some(gradient)
+    })
 }
 
 /// What an extended entity carries besides its geometry: target receiver (`"d"`
