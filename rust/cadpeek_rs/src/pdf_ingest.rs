@@ -10,6 +10,8 @@
 //! - Strictly pure kernel (zero `domains::` imports, zero CJK/domain lexicons).
 //! - Raster-only scanned PDFs (`0` vector paths + `0` text + `>=1` raster images) are flagged
 //!   explicitly as `is_raster_only = true` with `$INSUNITS = 0` so downstream takeoff fails closed.
+//! - Pages are classified by [`PdfPageContent`]; blank pages and pages whose only paint cannot be
+//!   materialized are never written as zero-entity drawings reported as success (#919).
 //! - Scale calibration reuses `scale_consensus::resolve_pdf_paper_scale` (`graphic_scale_bar`,
 //!   `NTS` abstention, metric `1:N`, imperial `1/8" = 1'-0"` / `1" = 20'`). Uncalibrated or NTS
 //!   PDFs keep `$INSUNITS = 0` (unitless paper mm) and never invent real-world metres/m².
@@ -79,6 +81,57 @@ const HYBRID_RASTER_COVERAGE_THRESHOLD: f64 = 0.50;
 
 pub(crate) use cad_scene_ir::doc_loader::{PdfIngestOutcome, PdfLoadScope};
 
+/// What a decoded PDF page holds, judged from what the interpreter painted (#919).
+///
+/// A page that paints nothing and a page whose only paint the importer cannot represent both
+/// decode to zero vectors, zero text runs and zero images, yet only the first is truly blank.
+/// Writing either as a zero-entity DWG/DXF and reporting `ok` hides the outcome until a later
+/// render fails with `EMPTY_DRAWING`, so every materializing caller classifies the page first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PdfPageContent {
+    /// At least one vector path or text run was decoded (raster underlays may sit beneath).
+    Drawing,
+    /// Raster imagery only: a scanned sheet that belongs to a multimodal VLM, not CAD.
+    RasterOnly,
+    /// Paint was seen but none of it could be materialized: unsupported shadings or tiling
+    /// patterns, or an entity budget exhausted before the first entity. Not blank.
+    Unmaterialized,
+    /// Nothing visible was painted: an empty content stream, or paint that is invisible,
+    /// fully transparent or clipped away entirely (ISO 32000-2 §8.5.4, §9.3.6, §11).
+    Blank,
+}
+
+impl PdfPageContent {
+    /// Classify one page (or, for read-only ingestion, a whole book) from its decode counters.
+    pub(crate) fn classify(
+        vector_entities: usize,
+        text_entities: usize,
+        raster_images: usize,
+        unsupported_paints: usize,
+        truncated_entities: bool,
+    ) -> Self {
+        if vector_entities > 0 || text_entities > 0 {
+            Self::Drawing
+        } else if raster_images > 0 {
+            Self::RasterOnly
+        } else if unsupported_paints > 0 || truncated_entities {
+            Self::Unmaterialized
+        } else {
+            Self::Blank
+        }
+    }
+
+    /// Stable wire name reported as `page_content` by `cad.importPdf`.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Drawing => "drawing",
+            Self::RasterOnly => "raster_only",
+            Self::Unmaterialized => "unmaterialized",
+            Self::Blank => "blank",
+        }
+    }
+}
+
 /// Scale policy for explicit single-page PDF materialization (`cad.importPdf`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum PdfScaleMode {
@@ -108,7 +161,8 @@ pub(crate) struct PdfExportOutcome {
     pub raster_images: usize,
     pub raster_coverage_ratio: f64,
     pub has_raster_underlay: bool,
-    pub is_raster_only: bool,
+    /// Content class of the source page as decoded, before any recovery pass (#919).
+    pub page_content: PdfPageContent,
     pub stroked_text_suspected: bool,
     pub unsupported_shadings: usize,
     pub unsupported_patterns: usize,
@@ -124,6 +178,14 @@ pub(crate) struct PdfExportOutcome {
     pub skipped_raster_images: usize,
     pub dimension_layer: Option<String>,
     pub entity_stream_order: Vec<(acadrust::Handle, usize)>,
+}
+
+impl PdfExportOutcome {
+    /// Scanned sheet with raster imagery only; derived from [`Self::page_content`] so the two
+    /// can never disagree.
+    pub(crate) fn is_raster_only(&self) -> bool {
+        self.page_content == PdfPageContent::RasterOnly
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2285,6 +2347,24 @@ struct DecodedPdfPage {
     scale: PdfScaleResolution,
 }
 
+impl DecodedPdfPage {
+    /// Fraction of the page area covered by raster imagery, in `0.0..=1.0`.
+    fn raster_coverage_ratio(&self) -> f64 {
+        (self.raster_area_mm2 / self.page_area_mm2.max(1.0)).clamp(0.0, 1.0)
+    }
+
+    /// Content class of the page as decoded (#919).
+    fn content(&self) -> PdfPageContent {
+        PdfPageContent::classify(
+            self.paths.len(),
+            self.texts.len(),
+            self.raster_images,
+            self.unsupported_shadings.saturating_add(self.unsupported_patterns),
+            self.truncated_entities,
+        )
+    }
+}
+
 /// Derive the total decoded-entity ceiling directly from repository-wide budgets
 /// (`CADPEEK_MAX_EXPANDED_ENTITIES` and `CADPEEK_WORKING_SET_MB`) instead of private constants.
 fn pdf_entity_budget_from_repo() -> usize {
@@ -2709,7 +2789,7 @@ fn decode_all_pdf_pages_parallel(
             if decoded.page_idx == 0 {
                 out.primary_scale = decoded.scale.clone();
             }
-            let ratio = (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+            let ratio = decoded.raster_coverage_ratio();
             out.max_raster_coverage_ratio = out.max_raster_coverage_ratio.max(ratio);
             out.total_vectors = out.total_vectors.saturating_add(decoded.paths.len());
             out.total_texts = out.total_texts.saturating_add(decoded.texts.len());
@@ -2796,8 +2876,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
                         materialization: PdfMaterialization::default(),
                     },
                 )?;
-                single.max_raster_coverage_ratio =
-                    (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+                single.max_raster_coverage_ratio = decoded.raster_coverage_ratio();
                 single.total_vectors = decoded.paths.len();
                 single.total_texts = decoded.texts.len();
                 single.total_short_strokes = decoded.short_strokes;
@@ -2825,8 +2904,15 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         }
     }
 
-    let is_raster_only =
-        fold.total_vectors == 0 && fold.total_texts == 0 && fold.total_rasters > 0;
+    // Read-only ingestion does not count unsupported paints across pages; only the raster-only
+    // verdict is consumed here, and it does not depend on that counter.
+    let is_raster_only = PdfPageContent::classify(
+        fold.total_vectors,
+        fold.total_texts,
+        fold.total_rasters,
+        0,
+        fold.truncated_entities,
+    ) == PdfPageContent::RasterOnly;
     let has_raster_underlay = fold.max_raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected = is_stroked_text_suspected(
         is_raster_only,
@@ -3008,8 +3094,8 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     } else {
         HashMap::new()
     };
-    let raster_coverage_ratio =
-        (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+    let raster_coverage_ratio = decoded.raster_coverage_ratio();
+    let page_content = decoded.content();
     let vector_entities = decoded.paths.len();
     let text_entities = decoded.texts.len();
     let raster_images = decoded.raster_images;
@@ -3037,7 +3123,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
             }
         }
     };
-    let is_raster_only = vector_entities == 0 && text_entities == 0 && raster_images > 0;
+    let is_raster_only = page_content == PdfPageContent::RasterOnly;
     let has_raster_underlay = raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected =
         is_stroked_text_suspected(is_raster_only, text_entities, short_strokes);
@@ -3102,7 +3188,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         raster_images,
         raster_coverage_ratio,
         has_raster_underlay,
-        is_raster_only,
+        page_content,
         stroked_text_suspected,
         unsupported_shadings,
         unsupported_patterns,
@@ -3237,7 +3323,7 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
@@ -4857,5 +4943,285 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             ("simplex.shx".to_string(), "gbcbig.shx".to_string()),
             "PDF-to-DXF export must not leave Standard fonts empty (#850)"
         );
+    }
+
+    /// Multi-page PDF with one `(width_pt, height_pt, content)` triple per page, the standard
+    /// Helvetica font as `/F1` and, when `with_image`, a 1x1 gray image as `/Im0` (#919).
+    pub(crate) fn build_book_pdf(pages: &[(f64, f64, &str)], with_image: bool) -> Vec<u8> {
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            String::new(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x7f\nendstream".to_string(),
+        ];
+        let xobj = if with_image { " /XObject << /Im0 4 0 R >>" } else { "" };
+        let mut kids = Vec::new();
+        for (w, h, stream) in pages {
+            let page_id = objs.len() + 1;
+            kids.push(format!("{page_id} 0 R"));
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /Font << /F1 3 0 R >>{xobj} >> /Contents {} 0 R >>",
+                page_id + 1
+            ));
+            objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        }
+        objs[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len());
+        let mut buf: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (idx, body) in objs.iter().enumerate() {
+            offsets.push(buf.len());
+            let _ = writeln!(buf, "{} 0 obj\n{body}\nendobj", idx + 1);
+        }
+        let xref_pos = buf.len();
+        let _ = writeln!(buf, "xref\n0 {}\n0000000000 65535 f ", objs.len() + 1);
+        for off in offsets {
+            let _ = writeln!(buf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            buf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
+            objs.len() + 1
+        );
+        buf
+    }
+
+    /// One page whose only paint is a Coons patch mesh (`/ShadingType 6`), which the importer
+    /// reports as an unsupported shading and does not materialize.
+    pub(crate) fn build_mesh_only_pdf() -> Vec<u8> {
+        let stream = "q 10 10 40 40 re W n /Sh0 sh Q\n";
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            "<< /ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1] /Length 0 >>\nstream\n\nendstream".to_string(),
+        ];
+        let mut buf: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (idx, body) in objs.iter().enumerate() {
+            offsets.push(buf.len());
+            let _ = writeln!(buf, "{} 0 obj\n{body}\nendobj", idx + 1);
+        }
+        let xref_pos = buf.len();
+        let _ = writeln!(buf, "xref\n0 {}\n0000000000 65535 f ", objs.len() + 1);
+        for off in offsets {
+            let _ = writeln!(buf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            buf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
+            objs.len() + 1
+        );
+        buf
+    }
+
+    /// The 3 x 3 unit minimum, US Letter and the 14 400 unit (200 in) maximum page size of
+    /// ISO 32000-1 Annex C.2.
+    const PAGE_SIZES_PT: [(f64, f64); 3] = [(3.0, 3.0), (612.0, 792.0), (14_400.0, 14_400.0)];
+
+    /// Content streams that paint nothing: empty, nested `q`/`Q`, state and transforms only,
+    /// an empty text object, nested clips that are never painted, and a path ended with `n`.
+    const BLANK_STREAMS: [&str; 7] = [
+        "",
+        "q Q",
+        "q q q q Q Q Q Q",
+        "q 1 0 0 1 0 0 cm 0 0 0 rg 0 0 0 RG 2 w Q",
+        "BT ET",
+        "q 0 0 1 1 re W n q 0 0 1 1 re W n Q Q",
+        "0 0 m 1 1 l n",
+    ];
+
+    fn export_page(bytes: Vec<u8>, page: usize) -> PdfExportOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.pdf");
+        std::fs::write(&path, bytes).unwrap();
+        load_single_pdf_page_for_export(&path, page, PdfScaleMode::Paper, PdfCurveMode::Native)
+            .unwrap_or_else(|e| panic!("export page {page}: {e:?}"))
+    }
+
+    #[test]
+    fn pdf_page_content_classify_covers_every_class_and_extreme_counts() {
+        use PdfPageContent::*;
+        let max = usize::MAX;
+        let cases = [
+            ((0, 0, 0, 0, false), Blank),
+            ((1, 0, 0, 0, false), Drawing),
+            ((0, 1, 0, 0, false), Drawing),
+            ((max, max, max, max, true), Drawing),
+            ((1, 0, max, max, true), Drawing),
+            ((0, 0, 1, 0, false), RasterOnly),
+            ((0, 0, max, max, true), RasterOnly),
+            ((0, 0, 0, 1, false), Unmaterialized),
+            ((0, 0, 0, max, false), Unmaterialized),
+            ((0, 0, 0, 0, true), Unmaterialized),
+        ];
+        for ((v, t, r, u, trunc), want) in cases {
+            assert_eq!(PdfPageContent::classify(v, t, r, u, trunc), want, "{:?}", (v, t, r, u, trunc));
+        }
+        let names: Vec<_> = [Drawing, RasterOnly, Unmaterialized, Blank].map(PdfPageContent::as_str).to_vec();
+        assert_eq!(names, ["drawing", "raster_only", "unmaterialized", "blank"]);
+    }
+
+    #[test]
+    fn blank_pages_classify_as_blank_at_every_page_scale_and_nesting_depth() {
+        for (w, h) in PAGE_SIZES_PT {
+            for rotate in [0, 90] {
+                for stream in BLANK_STREAMS {
+                    let out = export_page(build_minimal_pdf(w, h, rotate, stream, None, false), 1);
+                    let what = format!("{w}x{h} pt, rotate {rotate}, stream {stream:?}");
+                    assert_eq!(out.page_content, PdfPageContent::Blank, "{what}");
+                    assert!(!out.is_raster_only(), "{what}");
+                    assert_eq!(out.doc.entities().count(), 0, "{what}");
+                    assert_eq!(out.page_1based, 1, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn painted_pages_are_never_blank_at_any_page_scale() {
+        for (w, h) in PAGE_SIZES_PT {
+            let line = format!("0 0 0 RG 0.1 w 0 0 m {w} {h} l S");
+            let out = export_page(build_minimal_pdf(w, h, 0, &line, None, false), 1);
+            assert_eq!(out.page_content, PdfPageContent::Drawing, "{w}x{h} line");
+            assert!(out.vector_entities > 0, "{w}x{h} line");
+
+            let nested = format!("q q q {line} Q Q Q");
+            let out = export_page(build_minimal_pdf(w, h, 0, &nested, None, false), 1);
+            assert_eq!(out.page_content, PdfPageContent::Drawing, "{w}x{h} nested line");
+
+            let text = "BT /F1 0.5 Tf 0 0.2 Td (A) Tj ET";
+            let out = export_page(build_minimal_pdf(w, h, 0, text, None, false), 1);
+            assert_eq!(out.page_content, PdfPageContent::Drawing, "{w}x{h} text");
+
+            let scan = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q");
+            let out = export_page(build_minimal_pdf(w, h, 0, &scan, None, true), 1);
+            assert_eq!(out.page_content, PdfPageContent::RasterOnly, "{w}x{h} scan");
+            assert!(out.is_raster_only(), "{w}x{h} scan");
+        }
+    }
+
+    #[test]
+    fn unsupported_paint_only_page_is_unmaterialized_not_blank() {
+        let out = export_page(build_mesh_only_pdf(), 1);
+        assert_eq!(out.doc.entities().count(), 0);
+        assert!(out.unsupported_shadings >= 1);
+        assert_eq!(out.page_content, PdfPageContent::Unmaterialized);
+        assert!(!out.is_raster_only());
+    }
+
+    #[test]
+    fn book_pages_keep_their_own_content_class_and_page_number() {
+        let pages = [
+            (612.0, 792.0, "0 0 0 RG 1 w 72 72 m 540 720 l S"),
+            (612.0, 792.0, ""),
+            (612.0, 792.0, "BT /F1 12 Tf 72 72 Td (NOTE) Tj ET"),
+            (612.0, 792.0, "q Q"),
+        ];
+        let bytes = build_book_pdf(&pages, false);
+        let want = [
+            PdfPageContent::Drawing,
+            PdfPageContent::Blank,
+            PdfPageContent::Drawing,
+            PdfPageContent::Blank,
+        ];
+        for (idx, want) in want.into_iter().enumerate() {
+            let out = export_page(bytes.clone(), idx + 1);
+            assert_eq!(out.page_content, want, "page {}", idx + 1);
+            assert_eq!((out.page_1based, out.page_count), (idx + 1, 4));
+        }
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    fn import_err(pdf: &Path, out: &Path, opts: Option<serde_json::Value>) -> serde_json::Value {
+        let opts = opts.map(|v| v.as_object().cloned().unwrap());
+        let err = crate::compiler_host::pdf_import::import_pdf_in_process(pdf, out, opts.as_ref())
+            .expect_err("import must be refused");
+        assert!(!out.exists(), "refused import wrote {}", out.display());
+        serde_json::from_str(&err).unwrap_or_else(|_| serde_json::json!({ "raw": err }))
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_refuses_blank_pages_with_their_page_number_and_writes_nothing() {
+        use crate::compiler_host::pdf_import::{cad_error_from_host, import_pdf_in_process};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("book.pdf");
+        let pages = [
+            (612.0, 792.0, "0 0 0 RG 1 w 72 72 m 540 720 l S"),
+            (612.0, 792.0, ""),
+            (14_400.0, 14_400.0, "q q Q Q"),
+            (3.0, 3.0, "0 0 0 RG 0.1 w 0 0 m 3 3 l S"),
+        ];
+        std::fs::write(&pdf, build_book_pdf(&pages, false)).unwrap();
+
+        for (page, ext) in [(2, "dwg"), (2, "dxf"), (3, "dwg"), (3, "dxf")] {
+            let out = dir.path().join(format!("p{page}.{ext}"));
+            let err = import_err(&pdf, &out, Some(json!({ "page": page })));
+            assert_eq!(err["code"], "EMPTY_DRAWING", "{err}");
+            assert_eq!(err["detail"]["page"], page, "{err}");
+            assert_eq!(err["detail"]["page_count"], 4, "{err}");
+            assert_eq!(err["detail"]["page_content"], "blank", "{err}");
+            assert_eq!(err["detail"]["handoff_to_vlm"], false, "{err}");
+            let typed = cad_error_from_host(&err.to_string());
+            assert_eq!(typed.code(), crate::CadErrorCode::EmptyDrawing, "{typed}");
+            // Recover mode with source identity is what the CLI asks for.
+            let recover = json!({ "page": page, "mode": "recover", "useSourceIdentity": true });
+            assert_eq!(import_err(&pdf, &out, Some(recover))["code"], "EMPTY_DRAWING");
+        }
+
+        for page in [1, 4] {
+            let out = dir.path().join(format!("p{page}.dwg"));
+            let opts = json!({ "page": page }).as_object().cloned().unwrap();
+            let ok = import_pdf_in_process(&pdf, &out, Some(&opts)).expect("drawn page imports");
+            assert_eq!(ok["page_content"], "drawing", "{ok}");
+            assert_eq!(ok["empty_output"], false, "{ok}");
+            assert!(out.exists());
+        }
+
+        let kept = dir.path().join("kept.dxf");
+        let opts = json!({ "page": 2, "allowEmptyPage": true }).as_object().cloned().unwrap();
+        let ok = import_pdf_in_process(&pdf, &kept, Some(&opts)).expect("explicit empty page");
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["page"], 2, "{ok}");
+        assert_eq!(ok["page_content"], "blank", "{ok}");
+        assert_eq!(ok["empty_output"], true, "{ok}");
+        let read = acadrust::DxfReader::from_file(&kept).unwrap().read().unwrap();
+        assert_eq!(read.entities().count(), 0);
+
+        let bad = json!({ "page": 2, "allowEmptyPage": "yes" });
+        let err = import_err(&pdf, &dir.path().join("bad.dwg"), Some(bad));
+        assert!(err["raw"].as_str().unwrap_or("").contains("allowEmptyPage must be a boolean"), "{err}");
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_keeps_unsupported_and_scanned_pages_apart_from_blank_ones() {
+        use crate::compiler_host::pdf_import::cad_error_from_host;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+
+        let mesh = dir.path().join("mesh.pdf");
+        std::fs::write(&mesh, build_mesh_only_pdf()).unwrap();
+        for opts in [None, Some(json!({ "allowEmptyPage": true }))] {
+            let err = import_err(&mesh, &dir.path().join("mesh.dwg"), opts);
+            assert_eq!(err["code"], "PDF_CONTENT_UNMATERIALIZED", "{err}");
+            assert_eq!(err["detail"]["page_content"], "unmaterialized", "{err}");
+            assert!(err["detail"]["unsupported_shadings"].as_u64().unwrap_or(0) >= 1, "{err}");
+        }
+
+        let scan = dir.path().join("scan.pdf");
+        let pages = [(200.0, 200.0, "q 100 0 0 100 10 10 cm /Im0 Do Q")];
+        std::fs::write(&scan, build_book_pdf(&pages, true)).unwrap();
+        let err = import_err(&scan, &dir.path().join("scan.dwg"), Some(json!({ "allowEmptyPage": true })));
+        assert_eq!(err["code"], "RASTER_ONLY_HANDOFF_TO_VLM", "{err}");
+        assert_eq!(err["detail"]["page_content"], "raster_only", "{err}");
+
+        // Non-canonical codes keep their previous CLI classification; plain strings are unchanged.
+        assert_eq!(cad_error_from_host(&err.to_string()).code(), crate::CadErrorCode::RuntimeError);
+        assert_eq!(cad_error_from_host("EmptyFile: x.pdf").code(), crate::CadErrorCode::EmptyDrawing);
+        let forged = json!({ "code": "EMPTY_DRAWING", "message": "no canonical prefix" }).to_string();
+        assert_eq!(cad_error_from_host(&forged).code(), crate::CadErrorCode::RuntimeError);
     }
 }

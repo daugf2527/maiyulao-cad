@@ -284,7 +284,8 @@ declare namespace cad {
     audit(opts?: Opts): Result;
     /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
     render(out: string, opts?: Opts): Result;
-    saveAs(out: string, opts?: { allowPartialHybrid?: boolean; reencode?: true }): Result;
+    /** A PDF that decoded to nothing throws EMPTY_DRAWING unless allowEmptyPage is true. */
+    saveAs(out: string, opts?: { allowPartialHybrid?: boolean; allowEmptyPage?: boolean; reencode?: true }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
     close(): Result;
     dispose(): Result;
@@ -645,8 +646,11 @@ declare namespace cad {
    * In recover mode the placement table groups visible Model members into nested INSERTs.
    * recover_report.source_inserts_recovered and source_inserts_skipped count top-level instances.
    * source_blocks_recovered includes nested definitions. Old exports use geometric recovery.
-   * source_entities and unattributed_entities count decoded vectors and text before recovery. */
-  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean }): Result;
+   * source_entities and unattributed_entities count decoded vectors and text before recovery.
+   * page_content is "drawing", "raster_only", "unmaterialized" or "blank"; empty_output is true when the written drawing holds no entities.
+   * A blank page throws EMPTY_DRAWING (detail.page, detail.page_count) and writes nothing unless allowEmptyPage is true.
+   * A page whose only paint is unsupported throws PDF_CONTENT_UNMATERIALIZED and has no opt-in. */
+  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean; allowEmptyPage?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
   function note(path: string, out: string, notes: object[], opts?: Opts): Result;
   function assert(condition: boolean, message: string, detail?: object): void;

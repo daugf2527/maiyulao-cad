@@ -3819,6 +3819,73 @@ return { p2Ents, p2Texts, editErr, savedAsOk: savedAs.ok, imp, editedOk: edited.
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #919: a script that converts a whole book learns which pages were blank, by their source
+    /// page number, instead of receiving zero-entity drawings reported as converted.
+    #[test]
+    fn import_pdf_batch_reports_blank_pages_by_number_and_save_as_refuses_empty_pdfs() {
+        use crate::pdf_ingest::tests::{build_book_pdf, build_mesh_only_pdf};
+        let dir = tempfile::tempdir().unwrap();
+        let pages = [
+            (612.0, 792.0, "0 0 0 RG 1 w 72 72 m 540 720 l S"),
+            (612.0, 792.0, ""),
+            (3.0, 3.0, "BT /F1 0.5 Tf 0 0.2 Td (A) Tj ET"),
+            (14_400.0, 14_400.0, "q q q Q Q Q"),
+        ];
+        std::fs::write(dir.path().join("book.pdf"), build_book_pdf(&pages, false)).unwrap();
+        std::fs::write(dir.path().join("blank.pdf"), build_book_pdf(&[(612.0, 792.0, "")], false)).unwrap();
+        std::fs::write(dir.path().join("mesh.pdf"), build_mesh_only_pdf()).unwrap();
+        let opts = CompilerEvalOpts { workspace: Some(dir.path().to_path_buf()), ..Default::default() };
+        let script = r#"
+const converted = [], skipped = [];
+for (let page = 1; page <= 4; page++) {
+  for (const ext of ["dwg", "dxf"]) {
+    try {
+      const r = cad.importPdf("book.pdf", "p" + page + "." + ext, { page });
+      converted.push({ page: r.page, ext, content: r.page_content, empty: r.empty_output });
+    } catch (e) {
+      skipped.push({ page: e.detail.page, pages: e.detail.page_count, ext, code: e.code, content: e.detail.page_content });
+    }
+  }
+}
+const kept = cad.importPdf("book.pdf", "kept.dwg", { page: 2, allowEmptyPage: true });
+let renderKept = "";
+try { cad.render("kept.dwg", "kept.pdf"); } catch (e) { renderKept = e.code + ":" + e.message; }
+let meshErr = null;
+try { cad.importPdf("mesh.pdf", "mesh.dwg", { allowEmptyPage: true }); } catch (e) { meshErr = e.code; }
+const doc = cad.open("blank.pdf");
+let saveErr = null;
+try { doc.saveAs("blank-save.dxf"); } catch (e) { saveErr = e.code; }
+const saved = doc.saveAs("blank-kept.dxf", { allowEmptyPage: true });
+doc.close();
+return { converted, skipped, kept, renderKept, meshErr, saveErr, savedOk: saved.ok, savedCount: saved.entity_count };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let r = &out["result"];
+        let converted: Vec<_> = r["converted"].as_array().unwrap().iter()
+            .map(|c| (c["page"].as_u64().unwrap(), c["content"].as_str().unwrap(), c["empty"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(converted, [(1_u64, "drawing", false), (1, "drawing", false), (3, "drawing", false), (3, "drawing", false)], "{r}");
+        let skipped: Vec<_> = r["skipped"].as_array().unwrap().iter()
+            .map(|s| (s["page"].as_u64().unwrap(), s["pages"].as_u64().unwrap(), s["code"].as_str().unwrap(), s["content"].as_str().unwrap()))
+            .collect();
+        let blank = |page: u64| (page, 4_u64, "EMPTY_DRAWING", "blank");
+        assert_eq!(skipped, [blank(2), blank(2), blank(4), blank(4)], "{r}");
+        for page in [2, 4] {
+            for ext in ["dwg", "dxf"] {
+                assert!(!dir.path().join(format!("p{page}.{ext}")).exists(), "page {page} {ext} written");
+            }
+        }
+        assert_eq!(r["kept"]["page_content"], json!("blank"), "{r}");
+        assert_eq!(r["kept"]["empty_output"], json!(true), "{r}");
+        let render_kept = r["renderKept"].as_str().unwrap_or("");
+        assert!(render_kept.contains("EMPTY_DRAWING") || render_kept.contains("EmptyFile"), "{r}");
+        assert_eq!(r["meshErr"], json!("PDF_CONTENT_UNMATERIALIZED"), "{r}");
+        assert_eq!(r["saveErr"], json!("EMPTY_DRAWING"), "{r}");
+        assert!(!dir.path().join("blank-save.dxf").exists());
+        assert_eq!(r["savedOk"], json!(true), "{r}");
+        assert_eq!(r["savedCount"], json!(0), "{r}");
+    }
+
     #[test]
     fn decompiler_roundtrips_blank_table_cells_and_uppercase_defpoints_layer() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_bug12_{}", std::process::id()));

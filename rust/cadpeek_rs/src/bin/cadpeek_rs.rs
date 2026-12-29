@@ -2406,7 +2406,7 @@ fn execute_pdf_import_cmd(
     )
     .map_err(|e| {
         record_step("pdf_import.write", &requested, "ERR");
-        CadError::from_message(&e)
+        _rust_core::compiler_host::pdf_import::cad_error_from_host(&e)
     })?;
     record_step(
         "pdf_import.write",
