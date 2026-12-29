@@ -93,23 +93,15 @@ impl WallStrip {
             && nv <= self.n_max + margin
     }
 
-    pub(crate) fn to_ccw_poly(&self) -> Vec<[f64; 2]> {
-        let p = |t: f64, nv: f64| -> [f64; 2] {
-            [
-                t * self.u[0] + nv * self.n[0],
-                t * self.u[1] + nv * self.n[1],
-            ]
-        };
-        let mut pts = vec![
-            p(self.t_min, self.n_min),
-            p(self.t_max, self.n_min),
-            p(self.t_max, self.n_max),
-            p(self.t_min, self.n_max),
-        ];
-        if crate::scene_ir::contour_signed_area(&pts) < 0.0 {
-            pts.reverse();
+    pub(crate) fn geometry(&self) -> crate::area_evidence::StripGeometry {
+        crate::area_evidence::StripGeometry {
+            u: self.u,
+            n: self.n,
+            t_min: self.t_min,
+            t_max: self.t_max,
+            n_min: self.n_min,
+            n_max: self.n_max,
         }
-        pts
     }
 
     /// True ONLY when this wall strip's interior genuinely penetrates the interior of `face_pts`

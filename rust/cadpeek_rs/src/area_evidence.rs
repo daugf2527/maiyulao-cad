@@ -10,6 +10,38 @@ pub enum GeneratedBoundary {
     VirtualBridge,
 }
 
+/// Axis projections used to construct a wall or a virtual closure.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StripGeometry {
+    pub u: [f64; 2],
+    pub n: [f64; 2],
+    pub t_min: f64,
+    pub t_max: f64,
+    pub n_min: f64,
+    pub n_max: f64,
+}
+
+impl StripGeometry {
+    pub(crate) fn to_ccw_poly(&self) -> Vec<[f64; 2]> {
+        let p = |t: f64, nv: f64| -> [f64; 2] {
+            [
+                t * self.u[0] + nv * self.n[0],
+                t * self.u[1] + nv * self.n[1],
+            ]
+        };
+        let mut pts = vec![
+            p(self.t_min, self.n_min),
+            p(self.t_max, self.n_min),
+            p(self.t_max, self.n_max),
+            p(self.t_min, self.n_max),
+        ];
+        if crate::scene_ir::contour_signed_area(&pts) < 0.0 {
+            pts.reverse();
+        }
+        pts
+    }
+}
+
 /// Inputs in normalized scene XY. Subtract the union of the three clip
 /// groups once. Shared or overlapping boundaries are not independent holes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +70,8 @@ pub struct RingSources {
     pub edges: Vec<RoomEdgeSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generated: Option<GeneratedBoundary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strip: Option<Box<StripGeometry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoded_handle: Option<String>,
 }
@@ -81,6 +115,20 @@ fn planar_segments(row: &serde_json::Value) -> Option<Option<BTreeSet<SegmentKey
 }
 
 impl RoomAreaEvidence {
+    pub fn verify_strip_inputs(&self) -> Result<usize, crate::CadError> {
+        if self.wall_strips.len() != self.wall_sources.len() {
+            return Err(crate::CadError::stale_source("wall strip input count changed"));
+        }
+        for (i, (ring, source)) in self.wall_strips.iter().zip(&self.wall_sources).enumerate() {
+            if source.generated.is_none()
+                || !source.strip.as_ref().is_some_and(|strip| strip.to_ccw_poly() == *ring)
+            {
+                return Err(crate::CadError::stale_source(format!("wall strip {i} changed")));
+            }
+        }
+        Ok(self.wall_strips.len())
+    }
+
     /// Compare original line endpoints before noding, snapping and clipping.
     /// Viewport paths may be cropped, so their uncut endpoints are not comparable here.
     pub fn verify_line_inputs(&self) -> Result<usize, crate::CadError> {

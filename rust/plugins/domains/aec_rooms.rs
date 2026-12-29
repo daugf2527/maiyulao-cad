@@ -79,6 +79,7 @@ impl RingSources {
         Self {
             scene_rows: strip.source_pair.into_iter().flatten().flatten().collect(),
             generated: Some(if strip.source_pair.is_some() { GeneratedBoundary::WallPair } else { GeneratedBoundary::VirtualBridge }),
+            strip: Some(Box::new(strip.geometry())),
             ..Self::default()
         }
     }
@@ -3706,7 +3707,7 @@ fn extract_rooms_on_layers_with_budget(
     let strip_polys: Vec<([f64; 4], Vec<[f64; 2]>)> = wall_strips
         .iter()
         .map(|ws| {
-            let p = ws.to_ccw_poly();
+            let p = ws.geometry().to_ccw_poly();
             (poly_bbox(&p), p)
         })
         .collect();

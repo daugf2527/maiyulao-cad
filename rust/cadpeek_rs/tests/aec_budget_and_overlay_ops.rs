@@ -298,6 +298,28 @@ fn line_reprojection_rejects_stale_placement_and_native_input() {
 }
 
 #[test]
+fn strip_replay_requires_the_original_axis_intervals() {
+    use _rust_core::area_evidence::{GeneratedBoundary, RingSources, StripGeometry};
+    let doc = build_multi_room_doc(1, 1, 0., 0.);
+    let rep = extract_virtual_rooms_from_doc(&doc, "grid.dxf", "Model", false, None).unwrap();
+    let mut evidence = rep.virtual_rooms[0].area_evidence.clone().unwrap();
+    let index = evidence.wall_strips.len();
+    evidence.wall_strips.push(vec![[1.,2.], [5.,2.], [5.,4.], [1.,4.]]);
+    evidence.wall_sources.push(RingSources {
+        generated: Some(GeneratedBoundary::VirtualBridge),
+        strip: Some(Box::new(StripGeometry {
+            u: [1., 0.], n: [0., 1.], t_min: 1., t_max: 5., n_min: 2., n_max: 4.,
+        })),
+        ..Default::default()
+    });
+    assert_eq!(evidence.verify_strip_inputs().unwrap(), index + 1);
+    evidence.wall_sources[index].strip.as_mut().unwrap().t_max = 6.;
+    assert!(evidence.verify_strip_inputs().is_err());
+    evidence.wall_sources[index].strip = None;
+    assert!(evidence.verify_strip_inputs().is_err());
+}
+
+#[test]
 fn default_budget_extracts_all_rooms_accurately_including_large_origin() {
     for offset in [0.0, 1e7] {
         let doc = build_multi_room_doc(2, 2, offset, offset);
@@ -885,6 +907,7 @@ fn pdf_net_evidence_roundtrip_and_stale_page() {
         for i in 0..2 {
             let area = &after["areas"][i];
             assert!(area["line_edges_verified"].as_u64().unwrap() > 0);
+            assert_eq!(area["strips_verified"], area["area_evidence"]["wall_strips"].as_array().unwrap().len());
             for key in ["net_polygons", "area_mm2", "area_evidence"] {
                 assert_eq!(area[key], before["areas"][i][key]);
             }
