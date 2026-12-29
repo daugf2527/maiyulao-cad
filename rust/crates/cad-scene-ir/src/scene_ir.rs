@@ -629,7 +629,8 @@ impl<'a> BuildCtx<'a> {
     ) -> Option<[f64; 4]> {
         let base = d.base();
         let mat = &leaf.mat;
-        let eff = crate::effective_dim(self.doc, d, mat.scale_est());
+        let scale = crate::dimension_insert_scale(d, mat);
+        let eff = crate::effective_dim(self.doc, d, scale);
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
         let raw_pts = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
@@ -642,7 +643,7 @@ impl<'a> BuildCtx<'a> {
             .collect();
         let bbox = bbox_from_points(&pts)?;
         if leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox) {
-            if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, mat.scale_est()) {
+            if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, scale) {
                 self.dim_samples.push(sample);
             }
         }

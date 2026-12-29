@@ -4613,7 +4613,8 @@ impl<'a> RichBuildCtx<'a> {
                             );
                         }
                     } else {
-                        let eff = crate::effective_dim(self.doc, d, mat_scale);
+                        let scale = cad_scene_ir::dimension_insert_scale(d, &mat);
+                        let eff = crate::effective_dim(self.doc, d, scale);
                         let shown = eff.shown_text;
                         if !shown.is_empty() {
                             if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d) {

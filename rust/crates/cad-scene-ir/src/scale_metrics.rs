@@ -333,6 +333,35 @@ fn format_non_decimal_dimension_text(
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Stretch of the local measurement axis under the accumulated 2D INSERT.
+/// A linear dimension measures along its rotation even when the extension
+/// points are offset. An aligned dimension measures along the span itself.
+pub fn dimension_insert_scale(
+    d: &acadrust::entities::Dimension,
+    mat: &cad_kernel::KernelMat2D,
+) -> f64 {
+    use acadrust::entities::Dimension;
+    if mat.is_conformal() {
+        return mat.scale_est();
+    }
+    let (ux, uy) = match d {
+        Dimension::Linear(linear) => (linear.rotation.cos(), linear.rotation.sin()),
+        Dimension::Aligned(aligned) => {
+            let dx = aligned.second_point.x - aligned.first_point.x;
+            let dy = aligned.second_point.y - aligned.first_point.y;
+            let span = dx.hypot(dy);
+            if !span.is_finite() || span == 0.0 {
+                return mat.scale_est();
+            }
+            (dx / span, dy / span)
+        }
+        _ => return mat.scale_est(),
+    };
+    let (wx, wy) = mat.apply_vec(ux, uy);
+    let scale = wx.hypot(wy);
+    if scale.is_finite() { scale } else { mat.scale_est() }
+}
+
 pub fn effective_dim(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
