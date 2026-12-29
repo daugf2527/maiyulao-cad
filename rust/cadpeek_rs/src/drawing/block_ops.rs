@@ -26,6 +26,9 @@ use std::collections::HashSet;
 
 const MAX_BLOCKIFY_HANDLES: usize = 512;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RenameBlockOp {
@@ -84,7 +87,7 @@ fn apply_rename_block(
         || old_br.is_paper_space()
         || old_br.is_anonymous()
         || is_xref_block(old_br)
-        || doc.is_dynamic_block(old_br.handle)
+        || cad_kernel::dynamic_evaluation_graph(doc, old_br.handle, None).is_some()
     {
         return Err(CadError::invalid_args(format!(
             "rename_block refuses system, anonymous, xref, or dynamic block '{}'",
@@ -224,7 +227,10 @@ fn ensure_blockifiable_entity(
         let br = cad_kernel::resolve_insert_block(doc, ins).ok_or_else(|| {
             CadError::invalid_args(format!("unknown nested block '{}'", ins.block_name))
         })?;
-        if br.is_anonymous() || is_xref_block(br) || doc.is_dynamic_block(br.handle) {
+        if br.is_anonymous()
+            || is_xref_block(br)
+            || cad_kernel::dynamic_evaluation_graph(doc, br.handle, None).is_some()
+        {
             return Err(CadError::invalid_args(format!(
                 "blockify refuses dynamic, anonymous, or xref insert '{}'",
                 ins.block_name

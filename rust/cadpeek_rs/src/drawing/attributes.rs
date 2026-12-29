@@ -50,7 +50,7 @@ pub(super) fn attach(
     if block.is_anonymous()
         || block.is_model_space()
         || crate::fidelity_ext::is_xref_block(block)
-        || doc.is_dynamic_block(block.handle)
+        || cad_kernel::dynamic_evaluation_graph(doc, block.handle, None).is_some()
     {
         return Err("expected static local definition".into());
     }

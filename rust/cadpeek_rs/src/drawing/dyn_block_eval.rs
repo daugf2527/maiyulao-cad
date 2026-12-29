@@ -24,21 +24,6 @@ fn invalid(msg: impl Into<String>) -> CadError {
     CadError::invalid_args(msg.into())
 }
 
-fn find_block_graph(doc: &CadDocument, def_h: Handle) -> Option<BlockEvaluationGraph> {
-    let xdic = doc.extension_dictionary_handle(def_h)?;
-    let ObjectType::Dictionary(dict) = doc.objects.get(&xdic)? else {
-        return None;
-    };
-    let graph_h = dict.get("ACAD_ENHANCEDBLOCK")?;
-    match doc.objects.get(&graph_h)? {
-        ObjectType::DynamicBlock(DynamicBlockObject {
-            data: DynamicBlockData::EvaluationGraph(g),
-            ..
-        }) => Some(g.clone()),
-        _ => None,
-    }
-}
-
 fn next_anonymous_name(doc: &CadDocument) -> String {
     let mut n = 1usize;
     loop {
@@ -463,7 +448,10 @@ fn clone_anon_block_with_tag(
     Ok((anon_name, member_count))
 }
 
-fn validate_dyn_target(doc: &CadDocument, insert_h: Handle) -> Result<(String, f64), CadError> {
+fn validate_dyn_target(
+    doc: &CadDocument,
+    insert_h: Handle,
+) -> Result<(&acadrust::entities::Insert, f64), CadError> {
     let ent = doc.get_entity(insert_h).ok_or_else(|| invalid("unknown edit target"))?;
     super::transforms::unlocked_on_layout(doc, ent).map_err(invalid)?;
     let ins = cad_kernel::as_insert(ent).ok_or_else(|| invalid("dynamic_params requires INSERT"))?;
@@ -475,7 +463,7 @@ fn validate_dyn_target(doc: &CadDocument, insert_h: Handle) -> Result<(String, f
     if (sx - sy).abs() > 1e-10 * sx.max(1.0) {
         return Err(invalid("dynamic_params requires uniform INSERT scale"));
     }
-    Ok((ins.block_name.clone(), sx))
+    Ok((ins, sx))
 }
 
 fn saved_enhanced_node_ids(doc: &CadDocument, insert_h: Handle) -> HashSet<i32> {
@@ -641,22 +629,25 @@ pub(super) fn apply_dynamic_params(
     if params.is_empty() {
         return Err(invalid("dynamic_params cannot be empty"));
     }
-    let (blk_name, scale_x) = validate_dyn_target(doc, insert_h)?;
-    let br = doc.block_records.get(&blk_name).ok_or_else(|| invalid("missing block definition"))?;
-    if br.flags.is_external || crate::fidelity_ext::is_xref_block(br) {
+    let (ins, scale_x) = validate_dyn_target(doc, insert_h)?;
+    let br = cad_kernel::resolve_insert_block(doc, ins).ok_or_else(|| invalid("missing block definition"))?;
+    let external = |b: &acadrust::tables::BlockRecord| b.flags.is_external || crate::fidelity_ext::is_xref_block(b);
+    let resolved = cad_kernel::resolve_dynamic_insert(doc, ins, None);
+    if external(br) || resolved.definition.is_some_and(external) {
         return Err(invalid("external reference blocks do not support dynamic_params"));
     }
-    let def_h = doc
-        .dynamic_block_definition(br.handle)
-        .or_else(|| doc.is_dynamic_block(br.handle).then_some(br.handle))
-        .ok_or_else(|| invalid(format!("block '{blk_name}' is not a dynamic block")))?;
-    let def_record = doc
-        .block_records
-        .iter()
-        .find(|r| r.handle == def_h)
-        .cloned()
-        .ok_or_else(|| invalid("missing canonical dynamic block definition"))?;
-    let graph = find_block_graph(doc, def_h).ok_or_else(|| invalid("missing dynamic evaluation graph"))?;
+    let def_record = resolved.definition
+        .ok_or_else(|| invalid(format!("block '{}' is not a dynamic block", ins.block_name)))?;
+    let def_h = def_record.handle;
+    let graph = resolved.graph.ok_or_else(|| invalid("missing dynamic evaluation graph"))?.clone();
+    let members = def_record.entity_handles.clone();
+    // acadrust reads its DWG side index when resolving property values. Link the
+    // already verified owner dictionary, without creating a second dictionary.
+    if doc.dwg_source_version.is_some() && !doc.is_dynamic_block(def_h) {
+        let root = cad_kernel::owner_extension_dictionary(doc, def_h, None)
+            .ok_or_else(|| invalid("missing dynamic definition dictionary"))?;
+        doc.set_extension_dictionary(def_h, root);
+    }
     let props = doc
         .dynamic_block_properties(def_h, Some(insert_h))
         .map_err(|e| invalid(e.to_string()))?;
@@ -679,8 +670,7 @@ pub(super) fn apply_dynamic_params(
     // Re-apply previously customized ACAD_ENHANCEDBLOCKDATA parameters alongside overrides so
     // editing one parameter on a *U<N> instance never silently resets earlier parameters.
     let saved_ids = saved_enhanced_node_ids(doc, insert_h);
-    let cloned: BTreeMap<Handle, EntityType> = def_record
-        .entity_handles
+    let cloned: BTreeMap<Handle, EntityType> = members
         .iter()
         .filter_map(|&eh| doc.get_entity(eh).map(|e| (eh, e.clone())))
         .collect();
@@ -744,6 +734,15 @@ mod tests {
 
     #[test]
     fn visibility_and_linear_params_create_anonymous_block_and_roundtrip_cache() {
+        check_dynamic_params(false);
+    }
+
+    #[test]
+    fn owner_dictionary_dynamic_parameters_keep_their_values() {
+        check_dynamic_params(true);
+    }
+
+    fn check_dynamic_params(owner_only: bool) {
         let mut doc = CadDocument::new();
         let def_h = block_record(&mut doc, "DYN_DOOR", false).expect("block");
         let l1_h = doc
@@ -803,10 +802,21 @@ mod tests {
         gobj.data = DynamicBlockData::EvaluationGraph(graph);
         doc.objects.insert(graph_h, ObjectType::DynamicBlock(gobj));
 
-        let xdic_h = doc.ensure_extension_dictionary(def_h);
+        let xdic_h = if owner_only {
+            doc.dwg_source_version = Some(acadrust::DxfVersion::AC1032);
+            let mut dict = Dictionary::new();
+            dict.handle = doc.allocate_handle();
+            dict.owner = def_h;
+            let handle = dict.handle;
+            doc.objects.insert(handle, ObjectType::Dictionary(dict));
+            handle
+        } else {
+            doc.ensure_extension_dictionary(def_h)
+        };
         if let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&xdic_h) {
             d.set("ACAD_ENHANCEDBLOCK".to_owned(), graph_h);
         }
+        assert_eq!(doc.is_dynamic_block(def_h), !owner_only);
 
         let model_h = doc.block_records.get("*Model_Space").expect("model").handle;
         let ins_h = doc

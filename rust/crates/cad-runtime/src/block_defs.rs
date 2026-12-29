@@ -130,24 +130,28 @@ pub fn extract_referenced_block_definitions(
     doc: &CadDocument,
     referenced_names: &[String],
 ) -> Vec<BlockDefinitionOut> {
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut stack: Vec<String> = Vec::with_capacity(cad_kernel::MAX_BLOCK_DEPTH + 1);
+    let mut traversal = DefinitionTraversal::default();
     let mut out: Vec<BlockDefinitionOut> = Vec::new();
     for raw_name in referenced_names {
-        collect_block_def_postorder(doc, raw_name, 0, &mut visited, &mut stack, &mut out);
+        collect_block_def_postorder(doc, raw_name, &mut traversal, &mut out);
     }
     out
+}
+
+#[derive(Default)]
+struct DefinitionTraversal {
+    visited: HashSet<String>,
+    stack: Vec<String>,
+    index: cad_kernel::DynamicBlockIndex,
 }
 
 fn collect_block_def_postorder(
     doc: &CadDocument,
     raw_name: &str,
-    depth: usize,
-    visited: &mut HashSet<String>,
-    stack: &mut Vec<String>,
+    traversal: &mut DefinitionTraversal,
     out: &mut Vec<BlockDefinitionOut>,
 ) {
-    if cad_kernel::check_block_expand(depth, raw_name, stack)
+    if cad_kernel::check_block_expand(traversal.stack.len(), raw_name, &traversal.stack)
         != cad_kernel::BlockExpandGuard::Allow
     {
         return;
@@ -158,24 +162,17 @@ fn collect_block_def_postorder(
     let upper = br.name.to_ascii_uppercase();
     if upper == "*MODEL_SPACE"
         || upper.starts_with("*PAPER_SPACE")
-        || visited.contains(&upper)
+        || traversal.visited.contains(&upper)
     {
         return;
     }
-    stack.push(br.name.clone());
+    traversal.stack.push(br.name.clone());
 
     // Recurse into nested INSERTs first so child definitions precede parents in `blocks[]`.
     for &h in &br.entity_handles {
         if let Some(ent) = doc.get_entity(h) {
             if let Some(ins) = cad_kernel::expander::as_insert(ent) {
-                collect_block_def_postorder(
-                    doc,
-                    &ins.block_name,
-                    depth + 1,
-                    visited,
-                    stack,
-                    out,
-                );
+                collect_block_def_postorder(doc, &ins.block_name, traversal, out);
             }
         }
     }
@@ -363,15 +360,15 @@ fn collect_block_def_postorder(
         handle_hex: format!("{:X}", br.handle.value()),
         base_point: [br.base_point.x, br.base_point.y],
         is_anonymous: br.is_anonymous(),
-        is_dynamic_block: doc.is_dynamic_block(br.handle),
+        is_dynamic_block: cad_kernel::dynamic_evaluation_graph(doc, br.handle, Some(&traversal.index)).is_some(),
         entity_count: br.entity_handles.len(),
         attdefs,
         entities,
         skipped_entity_types,
     });
 
-    stack.pop();
-    visited.insert(upper);
+    traversal.stack.pop();
+    traversal.visited.insert(upper);
 }
 
 #[cfg(test)]

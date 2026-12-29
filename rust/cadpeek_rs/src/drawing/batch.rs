@@ -433,7 +433,10 @@ impl Batch {
                         .block_records
                         .get(block)
                         .ok_or_else(|| format!("unknown block {block}"))?;
-                    if !self.editing || b.is_anonymous() || doc.is_dynamic_block(b.handle) {
+                    if !self.editing
+                        || b.is_anonymous()
+                        || cad_kernel::dynamic_evaluation_graph(doc, b.handle, None).is_some()
+                    {
                         return Err("expected static block".into());
                     }
                     let mut stack = Vec::new();
