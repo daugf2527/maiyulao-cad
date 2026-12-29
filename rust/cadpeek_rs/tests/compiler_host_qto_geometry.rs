@@ -3,7 +3,8 @@
 //! - `HATCH` `boundary_loops` exposed cleanly on `doc.entities()` and directly unionable by
 //!   `cad.booleanPolygons("union", hatches, [])` with exact `area` and `perimeter`;
 //! - `doc.segmentRelations()` separating short caps, collinear overlaps, parallel pairs,
-//!   cross-layer overlaps, and `bbox` clipping;
+//!   cross-layer overlaps, and `bbox` clipping, with order-independent, gap-preserving
+//!   collinear deduplication (#873);
 //! - `doc.viewports({ layout: "all" })` and `doc.summary().layouts` exposing PaperSpace
 //!   `clip_model_bbox` and `frozen_layers_in_vp` cleanly without full loop stitching.
 
@@ -137,6 +138,9 @@ fn hatch_entities_union_perimeter_segment_relations_and_viewports_work_end_to_en
     assert!((got["merged"]["perimeter"].as_f64().unwrap() - 960.0).abs() < 1e-4, "{}", got["merged"]);
 
     assert!((got["segRel"]["short_cap_len"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+    // Both 100-long caps join the y=500 and y=600 faces: genuine closing caps.
+    assert!((got["segRel"]["short_cap_bridged_len"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+    assert_eq!(got["segRel"]["short_cap_isolated_count"].as_u64(), Some(0));
     assert!((got["segRel"]["collinear_dup_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
     assert!((got["segRel"]["paired_centerline_approx_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
     assert!((got["segRel"]["unpaired_len"].as_f64().unwrap() - 300.0).abs() < 1e-6);
@@ -149,4 +153,153 @@ fn hatch_entities_union_perimeter_segment_relations_and_viewports_work_end_to_en
     let vp_bbox = vps[0]["clip_model_bbox"].as_array().unwrap();
     assert!((vp_bbox[0].as_f64().unwrap() - 0.0).abs() < 1e-6);
     assert!((vp_bbox[2].as_f64().unwrap() - 500.0).abs() < 1e-6);
+}
+
+/// #873 regression through the real `cad_eval` surface (`new cad.Drawing()` -> DXF -> open):
+/// default `segmentRelations({})` must not depend on draw order or endpoint direction, must
+/// not bridge sub-tolerance gaps, and must not chain near-parallel runs transitively.
+#[test]
+fn segment_relations_dedup_is_order_independent_and_never_bridges_gaps() {
+    let ws = hermetic_tempdir();
+    let got = eval(
+        ws.path(),
+        r#"
+        function run(path, lines) {
+          const d = new cad.Drawing();
+          for (const line of lines) d.line(...line);
+          d.save(path);
+          d.close();
+          const r = cad.open(path).segmentRelations({});
+          return [r.main_len, r.unique_len, r.unique_count, r.collinear_tol];
+        }
+        const a = [0, 0, 1000, 0], b = [0, 0, 10, 0.0005];
+        const rev = (l) => [l[2], l[3], l[0], l[1]];
+        const chain = [0, 0.0009, 0.0018, 0.0027, 0.0036].map((y) => [0, y, 1000, y]);
+        return {
+          ab: run("ab.dxf", [a, b]),
+          ba: run("ba.dxf", [b, a]),
+          ba_rev: run("ba_rev.dxf", [rev(b), rev(a)]),
+          gap: run("gap.dxf", [[0, 0, 500, 0], [500.0009, 0, 1000, 0]]),
+          chain: run("chain.dxf", chain),
+          chain_shuffled: run(
+            "chain_shuffled.dxf",
+            [chain[3], rev(chain[0]), chain[4], chain[1], rev(chain[2])],
+          ),
+          dup: run("dup.dxf", [[0, 0, 600, 0], [600, 0, 0, 0], [400, 0, 1000, 0]]),
+        };
+        "#,
+    );
+    let f = |key: &str, i: usize| got[key][i].as_f64().unwrap_or_else(|| panic!("{key}: {got}"));
+
+    // Input permutation and endpoint reversal give identical results; the short near-collinear
+    // piece is absorbed into the long one (unique 1000, never 1010.0000000125).
+    assert_eq!(got["ab"], got["ba"], "{got}");
+    assert_eq!(got["ab"], got["ba_rev"], "{got}");
+    assert!((f("ab", 1) - 1000.0).abs() < 1e-9, "{got}");
+    assert_eq!(f("ab", 2), 1.0, "{got}");
+
+    // A 0.0009 gap (< tol ~0.001) is not filled: unique == main == 999.9991.
+    assert!((f("gap", 0) - 999.9991).abs() < 1e-9, "{got}");
+    assert_eq!(f("gap", 1), f("gap", 0), "{got}");
+    assert_eq!(f("gap", 2), 2.0, "{got}");
+
+    // Chained runs spanning 0.0036 (> tol) keep three representatives, not one, in any order.
+    assert!(f("chain", 3) >= 0.0009 && f("chain", 3) < 0.0018, "{got}");
+    assert!((f("chain", 0) - 5000.0).abs() < 1e-9, "{got}");
+    assert!((f("chain", 1) - 3000.0).abs() < 1e-9, "{got}");
+    assert_eq!(got["chain"], got["chain_shuffled"], "{got}");
+
+    // Real duplicates (including a reversed copy) are still removed exactly once.
+    assert!((f("dup", 0) - 1800.0).abs() < 1e-9, "{got}");
+    assert!((f("dup", 1) - 1000.0).abs() < 1e-9, "{got}");
+    for key in ["ab", "gap", "chain", "dup"] {
+        assert!(f(key, 1) <= f(key, 0), "unique_len must not exceed main_len: {key} {got}");
+    }
+}
+
+/// #880: a single long line measured through a narrow `bbox` must not turn into a short cap,
+/// and zone-by-zone lengths must add up to the whole-drawing length. Contrasts: a genuine
+/// closing cap stays a bridged cap, a free-standing short line is flagged isolated.
+#[test]
+fn segment_relations_bbox_clip_keeps_long_line_out_of_short_caps() {
+    let ws = hermetic_tempdir();
+    let got = eval(
+        ws.path(),
+        r#"
+        const d = new cad.Drawing();
+        d.line(0, 0, 1000, 0);
+        d.save("solo.dxf");
+        const doc = cad.open("solo.dxf");
+        const zoneA = doc.segmentRelations({ max_cap_len: 100, bbox: [0, -1, 80, 1] });
+        const zoneB = doc.segmentRelations({ max_cap_len: 100, bbox: [80, -1, 1000, 1] });
+        const whole = doc.segmentRelations({ max_cap_len: 100 });
+
+        const b = new cad.Drawing();
+        b.line(0, 0, 1000, 0);
+        b.line(0, 50, 1000, 50);
+        b.line(0, 0, 0, 50);
+        b.line(1000, 0, 1000, 50);
+        b.line(0, 500, 60, 500);
+        b.save("band.dxf");
+        const band = cad.open("band.dxf").segmentRelations({ max_cap_len: 100 });
+        return { zoneA, zoneB, whole, band };
+        "#,
+    );
+    let num = |v: &Value, k: &str| v[k].as_f64().unwrap_or_else(|| panic!("{k} missing: {v}"));
+    let za = &got["zoneA"];
+    assert!((num(za, "raw_len") - 80.0).abs() < 1e-6, "{za}");
+    assert!(num(za, "short_cap_len").abs() < 1e-6, "{za}");
+    assert!((num(za, "unique_len") - 80.0).abs() < 1e-6, "{za}");
+    assert!((num(za, "clipped_src_len") - 1000.0).abs() < 1e-6, "{za}");
+    assert!((num(za, "clip_short_len") - 80.0).abs() < 1e-6, "{za}");
+    let zb = &got["zoneB"];
+    assert!((num(zb, "unique_len") - 920.0).abs() < 1e-6, "{zb}");
+    assert!(num(zb, "clip_short_len").abs() < 1e-6, "{zb}");
+    let whole = &got["whole"];
+    assert!((num(whole, "unique_len") - 1000.0).abs() < 1e-6, "{whole}");
+    assert_eq!(whole["clipped_count"].as_u64(), Some(0), "{whole}");
+    assert!((num(za, "unique_len") + num(zb, "unique_len") - num(whole, "unique_len")).abs() < 1e-6);
+
+    let band = &got["band"];
+    assert!((num(band, "short_cap_len") - 160.0).abs() < 1e-6, "{band}");
+    assert!((num(band, "short_cap_bridged_len") - 100.0).abs() < 1e-6, "{band}");
+    assert!((num(band, "short_cap_isolated_len") - 60.0).abs() < 1e-6, "{band}");
+    assert!((num(band, "unique_len") - 2000.0).abs() < 1e-6, "{band}");
+}
+
+#[test]
+fn segment_relations_against_match_ignores_partner_distance_outside_overlap() {
+    // #875: the cross-layer distance must be measured inside the actual overlap, not averaged
+    // over the whole reference line (which may extend far past the measured segment).
+    let ws = hermetic_tempdir();
+    let got = eval(
+        ws.path(),
+        r#"
+        function probe(file, line) {
+          const d = new cad.Drawing();
+          d.line(0, 0, 1000, 0, { layer: "MAIN" });
+          d.line(...line, { layer: "REF" });
+          d.save(file);
+          d.close();
+          return cad.open(file).segmentRelations({
+            layer: "MAIN", against_layer: "REF", against_max_gap: 20,
+          }).against_matched_len;
+        }
+        return [
+          probe("a.dxf", [0, 1, 1000, 11]),
+          probe("b.dxf", [0, 1, 10000, 101]),
+          probe("c.dxf", [0, 35, 2000, 5]),
+          probe("d.dxf", [0, 5, 1000, 5]),
+          probe("e.dxf", [10000, 101, 0, 1]),
+          probe("f.dxf", [0, 25, 1000, 25]),
+        ];
+        "#,
+    );
+    let want = [1000.0, 1000.0, 0.0, 1000.0, 1000.0, 0.0];
+    let arr = got.as_array().unwrap_or_else(|| panic!("{got}"));
+    assert_eq!(arr.len(), want.len(), "{got}");
+    for (i, (g, w)) in arr.iter().zip(want).enumerate() {
+        let g = g.as_f64().unwrap_or_else(|| panic!("probe {i}: {got}"));
+        assert!((g - w).abs() < 1e-6, "probe {i}: got {g}, want {w} ({got})");
+    }
 }

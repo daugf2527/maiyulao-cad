@@ -8,6 +8,12 @@
 //! for hot per-entity inner-loop nodes, `<= 256` for general diagnostic/decision nodes per
 //! request scope) and recursive UTF-8 char-boundary safe payload compression.
 //!
+//! `trace.entity` keeps at most `MAIYULAO_TRACE_ENTITY_LIMIT` events per stage and request
+//! (default [`crate::runtime_config::DEFAULT_TRACE_ENTITY_LIMIT`]). `trace.begin` states the cap in force
+//! (`entity_limit`, `null` for `full`) and `trace.end` always states how many events each stage
+//! dropped, in the manner of OpenTelemetry's span limits and dropped counts, so a reconciliation
+//! can tell an unrecorded entity from a missing one. Audits set `full`.
+//!
 //! Document identity counters and execution-step data-flow traces are request-scoped:
 //! [`IdentityTrace`] installs an [`IdentityStats`] scope only while tracing is enabled and emits
 //! both `identity.summary` (exact 12-field contract) and `flow.trajectory` when the CLI command,
@@ -49,10 +55,10 @@ static ACTIVE_FLOW_SCOPES: AtomicUsize = AtomicUsize::new(0);
 static FLOW_BY_STATS: OnceLock<Mutex<BTreeMap<usize, Weak<Mutex<FlowTracker>>>>> = OnceLock::new();
 static ACTIVE_FLOW: OnceLock<Mutex<Option<Weak<Mutex<FlowTracker>>>>> = OnceLock::new();
 static GLOBAL_NODE_EMITS: OnceLock<Mutex<GlobalNodeWindow>> = OnceLock::new();
+static ENTITY_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
 
 const MAX_HOT_NODE_EMITS: u64 = 4;
 const MAX_DECISION_NODE_EMITS: u64 = 256;
-const MAX_TRACE_ENTITY_PER_STAGE: u64 = 256;
 const GLOBAL_WINDOW_SECS: u64 = 1;
 const MAX_TRACE_STR_CHARS: usize = 200;
 const TRACE_STR_HEAD_CHARS: usize = 140;
@@ -75,6 +81,13 @@ pub fn is_enabled() -> bool {
             ENABLED_FLAG.store(true, Ordering::Relaxed);
         }
         on
+    })
+}
+
+/// Per-stage `trace.entity` cap for new request scopes; `None` records every event.
+fn configured_entity_limit() -> Option<u64> {
+    *ENTITY_LIMIT.get_or_init(|| {
+        crate::runtime_config::RuntimeConfig::from_env().trace_entity_limit
     })
 }
 
@@ -466,6 +479,7 @@ struct FlowTracker {
     suppressed_by_node: BTreeMap<String, u64>,
     entity_emits_by_stage: BTreeMap<String, u64>,
     suppressed_entities_by_stage: BTreeMap<String, u64>,
+    entity_limit: Option<u64>,
     ok: bool,
     outcome_note: Option<String>,
 }
@@ -494,6 +508,7 @@ impl Default for FlowTracker {
             suppressed_by_node: BTreeMap::new(),
             entity_emits_by_stage: BTreeMap::new(),
             suppressed_entities_by_stage: BTreeMap::new(),
+            entity_limit: configured_entity_limit(),
             ok: true,
             outcome_note: None,
         }
@@ -513,6 +528,14 @@ struct FlowSnapshot {
 }
 
 impl FlowTracker {
+    #[cfg(test)]
+    fn with_entity_limit(entity_limit: Option<u64>) -> Self {
+        Self {
+            entity_limit,
+            ..Self::default()
+        }
+    }
+
     fn allow_or_suppress_node(&mut self, node: &str) -> bool {
         let limit = node_emit_limit(node);
         let count = self.emits_by_node.entry(node.to_owned()).or_insert(0);
@@ -529,7 +552,7 @@ impl FlowTracker {
     fn allow_or_suppress_entity(&mut self, stage: &str) -> bool {
         let count = self.entity_emits_by_stage.entry(stage.to_owned()).or_insert(0);
         *count = count.saturating_add(1);
-        if *count <= MAX_TRACE_ENTITY_PER_STAGE {
+        if self.entity_limit.is_none_or(|limit| *count <= limit) {
             true
         } else {
             let sup = self
@@ -688,10 +711,12 @@ impl IdentityTrace {
         ACTIVE_FLOW_SCOPES.fetch_add(1, Ordering::Relaxed);
         clear_global_node_emits();
         let scope = enter_identity_stats(Some(Arc::clone(&stats)));
+        let entity_limit = flow.lock().unwrap_or_else(|e| e.into_inner()).entity_limit;
         emit(
             "trace.begin",
             serde_json::json!({
-                "transport": transport, "verb": verb, "build": env!("CARGO_PKG_VERSION")
+                "transport": transport, "verb": verb, "build": env!("CARGO_PKG_VERSION"),
+                "entity_limit": entity_limit
             }),
         );
         Self {
@@ -781,16 +806,15 @@ impl Drop for IdentityTrace {
         );
         end_data.insert("total_us".into(), serde_json::json!(total_us));
         end_data.insert("error_code".into(), serde_json::json!(code));
-        if snap.suppressed_entities > 0 {
-            end_data.insert(
-                "trace_entity_suppressed".into(),
-                serde_json::json!(snap.suppressed_entities),
-            );
-            end_data.insert(
-                "trace_entity_suppressed_by_stage".into(),
-                serde_json::json!(snap.suppressed_entities_by_stage),
-            );
-        }
+        // Always present, so a reader never mistakes an absent field for a complete record.
+        end_data.insert(
+            "trace_entity_suppressed".into(),
+            serde_json::json!(snap.suppressed_entities),
+        );
+        end_data.insert(
+            "trace_entity_suppressed_by_stage".into(),
+            serde_json::json!(snap.suppressed_entities_by_stage),
+        );
         emit("trace.end", Value::Object(end_data));
         if let Some(map) = FLOW_BY_STATS.get() {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -810,6 +834,7 @@ impl Drop for IdentityTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_config::DEFAULT_TRACE_ENTITY_LIMIT;
 
     #[test]
     fn trace_destination_rejects_partial_lines_and_non_logs() -> io::Result<()> {
@@ -850,9 +875,9 @@ mod tests {
 
     #[test]
     fn trace_entity_is_bounded_per_stage_and_counts_suppressed() {
-        let mut tracker = FlowTracker::default();
+        let mut tracker = FlowTracker::with_entity_limit(Some(DEFAULT_TRACE_ENTITY_LIMIT));
         let mut saved_allowed = 0u64;
-        for _ in 0..(MAX_TRACE_ENTITY_PER_STAGE + 40) {
+        for _ in 0..(DEFAULT_TRACE_ENTITY_LIMIT + 40) {
             if tracker.allow_or_suppress_entity("draw.saved") {
                 saved_allowed += 1;
             }
@@ -863,7 +888,7 @@ mod tests {
                 pdf_allowed += 1;
             }
         }
-        assert_eq!(saved_allowed, MAX_TRACE_ENTITY_PER_STAGE);
+        assert_eq!(saved_allowed, DEFAULT_TRACE_ENTITY_LIMIT);
         assert_eq!(pdf_allowed, 5);
         let snap = tracker.snapshot();
         assert_eq!(snap.suppressed_entities, 40);
@@ -876,6 +901,40 @@ mod tests {
             Some(&40)
         );
         assert_eq!(snap.suppressed_events, 40);
+    }
+
+    /// #877: the 256th event of a stage is kept and the 257th is counted, never silently lost.
+    #[test]
+    fn trace_entity_boundary_counts_exactly_the_events_past_the_cap() {
+        for (events, dropped) in [(256u64, 0u64), (257, 1)] {
+            let mut tracker = FlowTracker::with_entity_limit(Some(256));
+            let kept = (0..events)
+                .filter(|_| tracker.allow_or_suppress_entity("pdf.import"))
+                .count() as u64;
+            assert_eq!(kept + dropped, events);
+            let snap = tracker.snapshot();
+            assert_eq!(snap.suppressed_entities, dropped);
+            assert_eq!(
+                snap.suppressed_entities_by_stage.get("pdf.import").copied(),
+                (dropped > 0).then_some(dropped)
+            );
+        }
+    }
+
+    #[test]
+    fn full_entity_recording_keeps_every_event_and_reports_no_drops() {
+        let mut tracker = FlowTracker::with_entity_limit(None);
+        let events = DEFAULT_TRACE_ENTITY_LIMIT * 4 + 1;
+        for stage in ["pdf.mark", "pdf.import", "measure.contribution"] {
+            let kept = (0..events)
+                .filter(|_| tracker.allow_or_suppress_entity(stage))
+                .count() as u64;
+            assert_eq!(kept, events, "{stage}");
+        }
+        let snap = tracker.snapshot();
+        assert_eq!(snap.suppressed_entities, 0);
+        assert!(snap.suppressed_entities_by_stage.is_empty());
+        assert_eq!(snap.suppressed_events, 0);
     }
 
     #[test]

@@ -48,6 +48,7 @@ pub mod mcp_stdio;
 pub mod origin_index;
 #[cfg(feature = "cli-core")]
 pub mod trace_journal;
+pub(crate) mod pdf_clip;
 pub(crate) mod pdf_curves;
 pub mod pdf_export;
 pub(crate) mod pdf_guard;

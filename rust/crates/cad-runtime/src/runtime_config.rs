@@ -29,6 +29,8 @@ pub const DEFAULT_MCP_OUTPUT_MB: usize = 64;
 pub const DEFAULT_MCP_RESULT_MB: usize = 6;
 pub const DEFAULT_NODING_BUDGET_MS: u64 = 30_000;
 pub const DEFAULT_WEB_MAX_STORED_MB: usize = 4096;
+/// Production cap on `trace.entity` events per stage and request; dropped events are counted.
+pub const DEFAULT_TRACE_ENTITY_LIMIT: u64 = 256;
 
 /// Machine-readable descriptor for every supported runtime environment variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +61,7 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_SHX_CACHE_MB", legacy_alias: None, description: "SHX font registry cache budget in MiB (the newest registry is always kept)" },
     EnvVarSpec { primary: "MAIYULAO_MAX_DWG_DECOMPRESSED_MB", legacy_alias: Some("CADPEEK_MAX_DWG_DECOMPRESSED_MB"), description: "DWG decompression ceiling in MiB" },
     EnvVarSpec { primary: "MAIYULAO_TRACE_JSONL", legacy_alias: Some("CADPEEK_TRACE_JSONL"), description: "Optional JSONL path for structured runtime traces" },
+    EnvVarSpec { primary: "MAIYULAO_TRACE_ENTITY_LIMIT", legacy_alias: None, description: "trace.entity events kept per stage and request (default 256, dropped ones are counted in trace.end); `full` records every event for audits" },
     EnvVarSpec { primary: "MAIYULAO_MEASURE_CACHE_DIR", legacy_alias: Some("CADPEEK_MEASURE_CACHE_DIR"), description: "Opt-in disk directory for CLI measure cache" },
     EnvVarSpec { primary: "MAIYULAO_PDF_OCG", legacy_alias: Some("CADPEEK_PDF_OCG"), description: "Override PDF Optional Content Group (OCG) layer export" },
     EnvVarSpec { primary: "MAIYULAO_BATCH_THREADS", legacy_alias: Some("CADPEEK_BATCH_THREADS"), description: "Dedicated Rayon batch thread pool size" },
@@ -113,6 +116,8 @@ pub struct RuntimeConfig {
     pub shx_cache_mb: usize,
     pub max_dwg_decompressed_mb: usize,
     pub trace_jsonl: Option<String>,
+    /// Per-stage `trace.entity` cap of one request; `None` records every event (`full`).
+    pub trace_entity_limit: Option<u64>,
     pub measure_cache_dir: Option<OsString>,
     pub pdf_ocg: Option<OsString>,
     pub batch_threads: Option<usize>,
@@ -188,6 +193,25 @@ impl<F: FnMut(&str) -> Option<OsString>> EnvLookup<F> {
     fn u64_opt(&mut self, primary: &str, alias: Option<&str>) -> Option<u64> {
         self.text(primary, alias)
             .and_then(|v| v.trim().parse::<u64>().ok())
+    }
+
+    /// `full` or `unlimited` lift the cap, a positive integer replaces it. Like the
+    /// OpenTelemetry span limits, an unparsable value keeps the default; `0` would
+    /// silently drop the replay journal, so it is rejected the same way.
+    fn trace_entity_limit(&mut self) -> Option<u64> {
+        let Some(raw) = self.text("MAIYULAO_TRACE_ENTITY_LIMIT", None) else {
+            return Some(DEFAULT_TRACE_ENTITY_LIMIT);
+        };
+        let raw = raw.trim();
+        if ["full", "unlimited"].iter().any(|w| raw.eq_ignore_ascii_case(w)) {
+            return None;
+        }
+        Some(
+            raw.parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .unwrap_or(DEFAULT_TRACE_ENTITY_LIMIT),
+        )
     }
 
     /// Truthy flag: `1`, `true`, `yes` or `on` (trimmed, case-insensitive).
@@ -275,6 +299,7 @@ impl RuntimeConfig {
             shx_cache_mb: env.usize_opt("MAIYULAO_SHX_CACHE_MB", None).unwrap_or(DEFAULT_SHX_CACHE_MB),
             max_dwg_decompressed_mb: env.usize_opt("MAIYULAO_MAX_DWG_DECOMPRESSED_MB", Some("CADPEEK_MAX_DWG_DECOMPRESSED_MB")).unwrap_or(DEFAULT_MAX_DWG_DECOMPRESSED_MB),
             trace_jsonl: env.text("MAIYULAO_TRACE_JSONL", Some("CADPEEK_TRACE_JSONL")).filter(|v| !v.trim().is_empty()),
+            trace_entity_limit: env.trace_entity_limit(),
             measure_cache_dir: env.os("MAIYULAO_MEASURE_CACHE_DIR", Some("CADPEEK_MEASURE_CACHE_DIR")).filter(|v| !v.is_empty()),
             pdf_ocg: env.os("MAIYULAO_PDF_OCG", Some("CADPEEK_PDF_OCG")),
             batch_threads: env.usize_opt("MAIYULAO_BATCH_THREADS", Some("CADPEEK_BATCH_THREADS")),
@@ -378,6 +403,7 @@ impl RuntimeConfig {
                     || k == "RAYON_NUM_THREADS")
                     && k != "CADPEEK_TRACE_JSONL"
                     && k != "MAIYULAO_TRACE_JSONL"
+                    && k != "MAIYULAO_TRACE_ENTITY_LIMIT"
             })
             .collect();
         settings.sort();
@@ -509,6 +535,8 @@ mod tests {
         assert_eq!(cfg.surface_cache_mb, DEFAULT_SURFACE_CACHE_MB);
         assert_eq!(cfg.max_dwg_decompressed_mb, DEFAULT_MAX_DWG_DECOMPRESSED_MB);
         assert_eq!(cfg.noding_budget_ms, DEFAULT_NODING_BUDGET_MS);
+        assert_eq!(cfg.trace_entity_limit, Some(DEFAULT_TRACE_ENTITY_LIMIT));
+        assert_eq!(DEFAULT_TRACE_ENTITY_LIMIT, 256);
         assert!(cfg.xref_cache_enabled);
         assert!(cfg.mcp_structured);
         assert!(!cfg.verify_content);
@@ -524,6 +552,22 @@ mod tests {
         assert_eq!(cfg.web_max_stored_mb, 4096);
         assert!(!cfg.web_dev_proxy);
         assert!(ENV_VAR_SPECS.len() >= 30);
+    }
+
+    #[test]
+    fn trace_entity_limit_is_explicitly_full_or_a_positive_cap() {
+        let limit = |raw: &'static str| {
+            let lookup = move |k: &str| (k == "MAIYULAO_TRACE_ENTITY_LIMIT").then_some(raw);
+            RuntimeConfig::from_lookup(lookup).trace_entity_limit
+        };
+        assert_eq!(limit("full"), None);
+        assert_eq!(limit(" Unlimited "), None);
+        assert_eq!(limit("4096"), Some(4096));
+        assert_eq!(limit("1"), Some(1));
+        for kept_default in ["0", "-1", "", "all", "256x"] {
+            assert_eq!(limit(kept_default), Some(DEFAULT_TRACE_ENTITY_LIMIT), "{kept_default:?}");
+        }
+        assert!(ENV_VAR_SPECS.iter().any(|s| s.primary == "MAIYULAO_TRACE_ENTITY_LIMIT"));
     }
 
     #[test]

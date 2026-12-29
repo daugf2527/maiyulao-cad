@@ -232,10 +232,28 @@ pub fn loop_bbox(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
     (min_x.is_finite() && min_y.is_finite()).then_some([min_x, min_y, max_x, max_y])
 }
 
-/// Whether `inner` lies in `outer`, with a tolerance relative to the size of `outer`.
+/// Fraction of a loop's bounding-box diagonal below which loop-nesting decisions treat a
+/// length as round-off rather than geometry.
+const NESTING_REL_TOL: f64 = 1e-6;
+
+/// Round-off tolerance for nesting decisions about a loop with bounding box `bbox`:
+/// [`NESTING_REL_TOL`] of its diagonal, and never below the rounding of coordinates of
+/// its magnitude (a few ulps of its farthest corner from the origin).
+///
+/// It has no absolute CAD-unit floor, so it scales linearly with the drawing: a loop
+/// scaled by a power of two gets a tolerance scaled by the same factor, and micro
+/// (`1e-12`) and GIS (`1e12`) drawings get the same decisions as millimetre ones.
+fn nesting_tolerance(bbox: [f64; 4]) -> f64 {
+    let diag = (bbox[2] - bbox[0]).hypot(bbox[3] - bbox[1]);
+    let magnitude = bbox.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let rounding = magnitude * f64::EPSILON * 16.0;
+    let relative = crate::ScaleContext::relative_span_eps(diag, NESTING_REL_TOL);
+    if rounding.is_finite() { relative.max(rounding) } else { relative }
+}
+
+/// Whether `inner` lies in `outer`, with a [`nesting_tolerance`] relative to `outer`.
 pub fn bbox_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
-    let diag = (outer[2] - outer[0]).hypot(outer[3] - outer[1]);
-    let eps = (diag * 1e-6).max(1e-9);
+    let eps = nesting_tolerance(outer);
     inner[0] >= outer[0] - eps
         && inner[1] >= outer[1] - eps
         && inner[2] <= outer[2] + eps
@@ -260,8 +278,9 @@ pub fn bbox_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
 /// intervals, which is the very probe #911 rules out. Real fills have such rings: a
 /// loop whose region is two lobes joined by an edge it traverses out and back (a
 /// zero-width spike through the middle of its bounding box, `canteen.dwg` HATCH
-/// `50EC0` loop 6). So a middle line whose widest interval is not wider than a
-/// tolerance relative to the ring's size is not trusted; instead every slab between two
+/// `50EC0` loop 6). So a middle line whose widest interval is not wider than the
+/// ring's [`nesting_tolerance`] (relative to its size, with no absolute floor, so the
+/// choice is the same at every drawing scale) is not trusted; instead every slab between two
 /// consecutive distinct vertex ordinates is swept once and the widest inside interval
 /// of all their mid-lines is taken (the lowest slab, then the leftmost interval, on a
 /// tie). Every ring with area has a slab with a positive-width interval, so only rings
@@ -291,7 +310,7 @@ pub fn interior_probe_point(pts: &[[f64; 2]]) -> Option<[f64; 2]> {
         return None;
     }
     let bbox = loop_bbox(pts)?;
-    let tolerance = ((bbox[2] - bbox[0]).hypot(bbox[3] - bbox[1]) * 1e-6).max(1e-9);
+    let tolerance = nesting_tolerance(bbox);
 
     // JTS line: between the vertex ordinates at or below and strictly above the middle.
     let (min_y, max_y) = (ys[0], ys[ys.len() - 1]);
@@ -829,5 +848,132 @@ mod tests {
                 assert_eq!(nesting[1].and_then(|m| m.parent), None);
             }
         }
+    }
+
+    /// Powers of two from micro (`2^-60` ≈ `8.7e-19`) to GIS (`2^60` ≈ `1.2e18`) drawing
+    /// scales: multiplying by them is exact in floating point, so a scale-homogeneous
+    /// construction must give exactly the scaled answer.
+    fn pow2_scales() -> [f64; 7] {
+        [-60, -40, -20, 0, 20, 40, 60].map(|k| 2f64.powi(k))
+    }
+
+    fn scaled(ring: &[[f64; 2]], s: f64) -> Vec<[f64; 2]> {
+        ring.iter().map(|&[x, y]| [x * s, y * s]).collect()
+    }
+
+    fn translated(ring: &[[f64; 2]], d: [f64; 2]) -> Vec<[f64; 2]> {
+        ring.iter().map(|&[x, y]| [x + d[0], y + d[1]]).collect()
+    }
+
+    #[test]
+    fn probe_point_is_scale_homogeneous_from_micro_to_gis_drawings() {
+        let (c, u) = notched_rect_and_u();
+        let l_shape = vec![[0., 0.], [8., 0.], [8., 2.], [2., 2.], [2., 8.], [0., 8.]];
+        let rings = [c, u, l_shape, two_lobes_joined_by_a_spike(0.0),
+            two_lobes_joined_by_a_spike(1e-10), canteen_50ec0_loop_6()];
+        for ring in &rings {
+            let unit = interior_probe_point(ring).expect("a ring with area has a probe");
+            for s in pow2_scales() {
+                let big = scaled(ring, s);
+                let probe = interior_probe_point(&big).expect("scaled ring keeps its area");
+                // Same construction branch and the same point, scaled exactly: an absolute
+                // tolerance floor would switch micro rings from the middle line to the
+                // slab sweep and move the probe.
+                assert_eq!(probe, [unit[0] * s, unit[1] * s], "scale {s:e}, {ring:?}");
+                assert!(point_in_polygon(probe[0], probe[1], &big), "scale {s:e}");
+                let span = crate::ScaleContext::points_span(&big);
+                assert!(boundary_distance(probe, &big) > span * 1e-3, "scale {s:e}: {probe:?}");
+            }
+        }
+        // Control: the U's middle line gives an interval only 1 unit wide, so at 2^-40
+        // (width ≈ 9.1e-13) it is the relative tolerance, not a fixed CAD-unit floor,
+        // that keeps the middle-line probe (3.5, 2.5).
+        let u = notched_rect_and_u().1;
+        let s = pow2_scales()[1];
+        assert_eq!(interior_probe_point(&scaled(&u, s)), Some([3.5 * s, 2.5 * s]));
+    }
+
+    #[test]
+    fn nesting_is_scale_homogeneous_for_shared_edges_holes_and_spikes() {
+        let (c, u) = notched_rect_and_u();
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let corner = vec![[0., 0.], [4., 0.], [4., 4.], [0., 4.]];
+        let u_hole = vec![[5., 0.], [9., 0.], [9., 6.], [8., 6.], [8., 1.], [6., 1.], [6., 6.], [5., 6.]];
+        let island = vec![[1., 1.], [3., 1.], [3., 3.], [1., 3.]];
+        let spike_outer = vec![[-1., -1.], [11., -1.], [11., 21.], [-1., 21.]];
+        let band = vec![[-1., -1.], [-0.5, -1.], [-0.5, 2.], [11., 2.], [11., 18.], [-0.5, 18.],
+            [-0.5, 21.], [-1., 21.]];
+        let spike = two_lobes_joined_by_a_spike(1e-10);
+        for s in pow2_scales() {
+            let sc = |r: &Vec<[f64; 2]>| scaled(r, s);
+            // Negative: rings that only share edges are not nested at any scale.
+            for rings in [[sc(&c), sc(&u)], [sc(&u), sc(&c)]] {
+                let nesting = loop_nesting(&rings);
+                assert!(nesting.iter().all(|m| m.is_some_and(|m| m.depth == 0)), "scale {s:e}");
+            }
+            // Positive: holes and an island touching their parents along edges.
+            let rings = [sc(&outer), sc(&corner), sc(&u_hole), sc(&island)];
+            let nesting = loop_nesting(&rings);
+            assert_eq!(loop_roles(&nesting),
+                [Some("outer"), Some("hole"), Some("hole"), Some("island")], "scale {s:e}");
+            let parents: Vec<_> = nesting.iter().map(|m| m.and_then(|m| m.parent)).collect();
+            assert_eq!(parents, [None, Some(0), Some(0), Some(1)], "scale {s:e}");
+            // Spike loop: a hole inside the rectangle, disjoint from the band.
+            assert_eq!(loop_roles(&loop_nesting(&[sc(&spike_outer), sc(&spike)])),
+                [Some("outer"), Some("hole")], "scale {s:e}");
+            assert_eq!(loop_roles(&loop_nesting(&[sc(&band), sc(&spike)])),
+                [Some("outer"), Some("disjoint")], "scale {s:e}");
+        }
+    }
+
+    #[test]
+    fn nesting_far_from_the_origin_keeps_shared_edge_loops_apart() {
+        // Offsets that are exact in floating point for these integer rings, up to 2^40
+        // (≈ 1.1e12, GIS / survey coordinates with sub-unit features).
+        let (c, u) = notched_rect_and_u();
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let u_hole = vec![[5., 0.], [9., 0.], [9., 6.], [8., 6.], [8., 1.], [6., 1.], [6., 6.], [5., 6.]];
+        for k in [0u32, 20, 33, 40] {
+            let d = [(1u64 << k) as f64, -((1u64 << k) as f64)];
+            let (c, u) = (translated(&c, d), translated(&u, d));
+            for rings in [[c.clone(), u.clone()], [u.clone(), c.clone()]] {
+                let nesting = loop_nesting(&rings);
+                assert!(nesting.iter().all(|m| m.is_some_and(|m| m.depth == 0 && m.parent.is_none())),
+                    "offset 2^{k}: {nesting:?}");
+            }
+            let probe = interior_probe_point(&u).expect("probe");
+            assert!(point_in_polygon(probe[0], probe[1], &u), "offset 2^{k}");
+            assert!(!point_in_polygon(probe[0], probe[1], &c), "offset 2^{k}: {probe:?}");
+            let rings = [translated(&outer, d), translated(&u_hole, d)];
+            assert_eq!(loop_roles(&loop_nesting(&rings)), [Some("outer"), Some("hole")], "offset 2^{k}");
+        }
+    }
+
+    #[test]
+    fn bbox_containment_tolerance_is_relative_with_no_absolute_floor() {
+        for s in pow2_scales() {
+            let outer = [0.0, 0.0, 10.0 * s, 10.0 * s];
+            // Positive: identical and shared-edge boxes, and round-off far below the
+            // relative tolerance, are contained.
+            assert!(bbox_contains(outer, outer), "scale {s:e}");
+            assert!(bbox_contains(outer, [0.0, 0.0, 4.0 * s, 4.0 * s]), "scale {s:e}");
+            assert!(bbox_contains(outer, [0.0, 0.0, 10.0 * s * (1.0 + 1e-9), 4.0 * s]), "scale {s:e}");
+            // Negative: a box sticking out by 1% of the size is not, at any scale. A fixed
+            // `1e-9` CAD-unit floor accepted it at `2^-40` and below.
+            assert!(!bbox_contains(outer, [0.0, 0.0, 10.1 * s, 4.0 * s]), "scale {s:e}");
+            assert!(!bbox_contains(outer, [-0.1 * s, 0.0, 4.0 * s, 4.0 * s]), "scale {s:e}");
+        }
+        // Far from the origin the tolerance never falls below coordinate rounding: at
+        // `2^52` one ulp is 1 unit, so an overshoot of a few ulps is round-off while one
+        // of many ulps is not.
+        let base = 2f64.powi(52);
+        let outer = [base, base, base + 4.0, base + 4.0];
+        assert!(bbox_contains(outer, outer));
+        assert!(bbox_contains(outer, [base, base, base + 8.0, base + 4.0]));
+        assert!(!bbox_contains(outer, [base, base, base + 64.0, base + 4.0]));
+        // Degenerate and non-finite boxes do not panic and contain nothing larger.
+        assert!(bbox_contains([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
+        assert!(!bbox_contains([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 2.0, 1.0]));
+        assert!(!bbox_contains([0.0, 0.0, f64::INFINITY, 1.0], [0.0, 0.0, 1.0, 2.0]));
     }
 }

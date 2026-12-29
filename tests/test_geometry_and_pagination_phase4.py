@@ -845,8 +845,15 @@ def test_hatch_placement_before_xy_projection(tmp_path, hn, bn, base, outer):
         assert call(action)["hatch_area"] == pytest.approx(expected)
     image = tmp_path / "plane.png"
     result = call("render", "-o", str(image), "--theme", "color", "--max-px", "480")
-    # Output metadata follows inspect rounding. Query points stay at full precision.
-    assert result["bbox"] == [round(v, 2) for v in bounds]
+    # Output metadata follows the inspect bbox contract (#889): each axis keeps four significant
+    # digits of its own extent and rounds outward. Query points stay at full precision.
+    published = result["bbox"]
+    for axis in (0, 1):
+        lo, hi = bounds[axis], bounds[axis + 2]
+        step = 10.0 ** -min(6, max(2, 3 - math.floor(math.log10(hi - lo))))
+        noise = 1e-9 * max(1.0, abs(lo), abs(hi))  # ezdxf vs Scene IR transform noise
+        assert lo - step - noise < published[axis] <= lo + noise
+        assert hi - noise <= published[axis + 2] < hi + step + noise
     with Image.open(image) as rgb:
         red, green, blue = rgb.convert("RGB").getpixel((rgb.width // 2, rgb.height // 2))
         assert red > max(green, blue) + 40

@@ -3,7 +3,13 @@
 //! Provides a declarative multi-sheet builder (`export_xlsx_spec`) with live Excel formulas,
 //! symbolic column-name template expansion (`"{Length} * {Height}"` -> `"=C3*D3"`), cached formula
 //! results, auto-total footer rows, status-driven row highlighting, optional embedded images, and
-//! atomic temp-file publishing. Also renders `StatsOutput` into a 3-sheet workbook for CLI
+//! atomic temp-file publishing.
+//!
+//! Cached-result contract (#876): every formula cell stores either the value its formula really
+//! evaluates to (caller-supplied `v`, or an auto-total aggregate this writer computes from the
+//! cells it wrote) or an empty cached string. It never stores the `rust_xlsxwriter` default `0`,
+//! which non-recalculating readers (openpyxl `data_only`, calamine, viewers, PDF converters)
+//! would report as a real zero. Also renders `StatsOutput` into a 3-sheet workbook for CLI
 //! `measure --xlsx`.
 
 use crate::error_classify::CadError;
@@ -186,6 +192,167 @@ struct CellWriteCtx<'a> {
 
 struct CellCounters {
     formula_cells: usize,
+}
+
+/// What a written cell reports to a reader that does not recalculate: its stored value, or its
+/// formula's cached result, classified the way Excel range aggregates (`SUM`, `COUNTA`, ...) see
+/// a referenced cell.
+#[derive(Clone, Debug, PartialEq)]
+enum CachedCell {
+    Blank,
+    Number(f64),
+    Text,
+    Bool,
+    Error(String),
+    /// A formula whose result this writer does not know (cached as an empty string).
+    Unknown,
+}
+
+impl CachedCell {
+    /// Classify a formula result string exactly as `rust_xlsxwriter` types it in `<c t=..>`.
+    fn from_formula_result(result: &str) -> Self {
+        if let Ok(n) = result.parse::<f64>() {
+            if n.is_finite() {
+                return Self::Number(n);
+            }
+        }
+        match result {
+            "#DIV/0!" | "#N/A" | "#NAME?" | "#NULL!" | "#NUM!" | "#REF!" | "#VALUE!"
+            | "#GETTING_DATA" => Self::Error(result.to_owned()),
+            "TRUE" | "FALSE" => Self::Bool,
+            _ => Self::Text,
+        }
+    }
+}
+
+/// Excel aggregate functions supported by the `total` column spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AggregateFn {
+    Sum,
+    Average,
+    CountA,
+    Min,
+    Max,
+}
+
+impl AggregateFn {
+    fn parse(spec: &str) -> Option<Self> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "sum" => Some(Self::Sum),
+            "avg" | "average" => Some(Self::Average),
+            "count" => Some(Self::CountA),
+            "min" => Some(Self::Min),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    fn excel_name(self) -> &'static str {
+        match self {
+            Self::Sum => "SUM",
+            Self::Average => "AVERAGE",
+            Self::CountA => "COUNTA",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+        }
+    }
+}
+
+/// Order-preserving fold of one column's data cells with Excel range-reference semantics:
+/// `SUM`/`AVERAGE`/`MIN`/`MAX` read numbers only (text, booleans and blanks in a reference are
+/// skipped) and return the first error in range order; `COUNTA` counts every non-blank cell,
+/// including formulas and errors. A formula whose result is unknown poisons the numeric
+/// aggregates (its value could be anything, including an error), never `COUNTA`.
+#[derive(Default)]
+struct ColumnAggregate {
+    sum: f64,
+    numeric: usize,
+    nonblank: usize,
+    min: Option<f64>,
+    max: Option<f64>,
+    /// First cell, in range order, that stops the numeric aggregates from being known:
+    /// `Some(None)` = unknown formula result, `Some(Some(err))` = a cached Excel error.
+    poison: Option<Option<String>>,
+}
+
+impl ColumnAggregate {
+    fn push(&mut self, cell: &CachedCell) {
+        if !matches!(cell, CachedCell::Blank) {
+            self.nonblank += 1;
+        }
+        if self.poison.is_some() {
+            return;
+        }
+        match cell {
+            CachedCell::Number(n) => {
+                // Plain sequential addition in row order, matching Excel's own evaluation.
+                self.sum += *n;
+                self.numeric += 1;
+                self.min = Some(self.min.map_or(*n, |m| m.min(*n)));
+                self.max = Some(self.max.map_or(*n, |m| m.max(*n)));
+            }
+            CachedCell::Error(e) => self.poison = Some(Some(e.clone())),
+            CachedCell::Unknown => self.poison = Some(None),
+            CachedCell::Blank | CachedCell::Text | CachedCell::Bool => {}
+        }
+    }
+
+    /// The value `=FN(range)` evaluates to over the pushed cells, or `None` when it depends on a
+    /// formula result this writer does not know. Errors are returned as Excel error literals.
+    fn evaluate(&self, func: AggregateFn) -> Option<Value> {
+        if func == AggregateFn::CountA {
+            return Some(json!(self.nonblank));
+        }
+        match &self.poison {
+            Some(None) => return None,
+            Some(Some(err)) => return Some(json!(err)),
+            None => {}
+        }
+        let n = match func {
+            AggregateFn::Sum => self.sum,
+            AggregateFn::Average if self.numeric == 0 => return Some(json!("#DIV/0!")),
+            AggregateFn::Average => self.sum / self.numeric as f64,
+            AggregateFn::Min => self.min.unwrap_or(0.0),
+            AggregateFn::Max => self.max.unwrap_or(0.0),
+            AggregateFn::CountA => unreachable!("handled above"),
+        };
+        Some(excel_number_value(n))
+    }
+}
+
+/// A finite aggregate as a JSON number in its shortest exact form (integral values without a
+/// `.0`, as Excel itself stores them); a non-finite result is Excel's `#NUM!` overflow error.
+fn excel_number_value(n: f64) -> Value {
+    const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if !n.is_finite() {
+        return json!("#NUM!");
+    }
+    if n.fract() == 0.0 && n.abs() <= MAX_EXACT_INT {
+        // `as` is exact here; `+ 0.0` folds -0.0 into 0.
+        return json!((n + 0.0) as i64);
+    }
+    serde_json::Number::from_f64(n)
+        .map(Value::Number)
+        .unwrap_or_else(|| json!("#NUM!"))
+}
+
+/// Width estimate plus the cached view of one written cell.
+struct CellOutcome {
+    width: f64,
+    cached: CachedCell,
+}
+
+impl CellOutcome {
+    fn new(width: f64, cached: CachedCell) -> Self {
+        Self { width, cached }
+    }
+}
+
+/// What writing one row produced.
+struct RowOutcome {
+    highlighted: bool,
+    formula_cells: usize,
+    cached: Vec<CachedCell>,
 }
 
 #[derive(Default)]
@@ -633,6 +800,10 @@ fn write_sheet_from_spec(
     worksheet
         .set_name(&sheet_name)
         .map_err(|e| CadError::runtime(format!("Failed setting sheet name '{sheet_name}': {e}")))?;
+    // A formula without a known result must not masquerade as a real zero (#876): cache an empty
+    // string instead of rust_xlsxwriter's default "0". Must precede every formula write, since
+    // the default is captured per cell at write time.
+    worksheet.set_formula_result_default("");
 
     let mut styles = StyleCache::new();
     let mut col_widths: Vec<f64> = headers
@@ -701,6 +872,8 @@ fn write_sheet_body_rows(
     let data_start_1based = row_cursor + 1;
     let mut highlighted_rows = 0usize;
     let mut formula_cells = 0usize;
+    let mut column_aggregates: Vec<ColumnAggregate> =
+        opts.headers.iter().map(|_| ColumnAggregate::default()).collect();
     for row_val in rows {
         crate::cache_version::check_cancelled_typed()?;
         let mut ctx = RowWriteContext {
@@ -713,11 +886,14 @@ fn write_sheet_body_rows(
             styles,
             col_widths,
         };
-        let (hi, formulas) = write_sheet_row(worksheet, row_val, &mut ctx)?;
-        if hi {
+        let row = write_sheet_row(worksheet, row_val, &mut ctx)?;
+        if row.highlighted {
             highlighted_rows += 1;
         }
-        formula_cells += formulas;
+        formula_cells += row.formula_cells;
+        for (agg, cell) in column_aggregates.iter_mut().zip(&row.cached) {
+            agg.push(cell);
+        }
         row_cursor += 1;
     }
     let data_end_1based = (!rows.is_empty()).then_some(row_cursor);
@@ -733,12 +909,12 @@ fn write_sheet_body_rows(
             styles,
             col_widths,
         };
-        formula_cells += write_auto_total_row(
-            worksheet,
-            &mut ctx,
-            data_start_1based,
-            data_end_1based,
-        )?;
+        let data_range = DataRange {
+            start_1based: data_start_1based,
+            end_1based: data_end_1based,
+        };
+        formula_cells +=
+            write_auto_total_row(worksheet, &mut ctx, &data_range, &column_aggregates)?;
         row_cursor += 1;
         footer_written += 1;
     }
@@ -754,11 +930,11 @@ fn write_sheet_body_rows(
                 styles,
                 col_widths,
             };
-            let (hi, formulas) = write_sheet_row(worksheet, srow, &mut ctx)?;
-            if hi {
+            let row = write_sheet_row(worksheet, srow, &mut ctx)?;
+            if row.highlighted {
                 highlighted_rows += 1;
             }
-            formula_cells += formulas;
+            formula_cells += row.formula_cells;
             row_cursor += 1;
             footer_written += 1;
         }
@@ -973,9 +1149,10 @@ fn write_sheet_row(
     worksheet: &mut Worksheet,
     row_val: &Value,
     ctx: &mut RowWriteContext<'_>,
-) -> Result<(bool, usize), CadError> {
+) -> Result<RowOutcome, CadError> {
     let (cells, row_hi) = extract_row_cells(row_val, ctx.headers, ctx.highlight_tokens)?;
     let mut counters = CellCounters { formula_cells: 0 };
+    let mut cached = Vec::with_capacity(cells.len());
     let mut state = CellWriterState {
         styles: ctx.styles,
         counters: &mut counters,
@@ -999,12 +1176,17 @@ fn write_sheet_row(
             col_def,
             col_lookup: ctx.col_lookup,
         };
-        let est_width = write_single_cell(worksheet, &effective, &cctx, &mut state)?;
-        if est_width > ctx.col_widths[col_idx] {
-            ctx.col_widths[col_idx] = est_width;
+        let outcome = write_single_cell(worksheet, &effective, &cctx, &mut state)?;
+        if outcome.width > ctx.col_widths[col_idx] {
+            ctx.col_widths[col_idx] = outcome.width;
         }
+        cached.push(outcome.cached);
     }
-    Ok((row_hi, counters.formula_cells))
+    Ok(RowOutcome {
+        highlighted: row_hi,
+        formula_cells: counters.formula_cells,
+        cached,
+    })
 }
 
 fn write_single_cell(
@@ -1012,7 +1194,7 @@ fn write_single_cell(
     cell: &Value,
     ctx: &CellWriteCtx<'_>,
     state: &mut CellWriterState<'_>,
-) -> Result<f64, CadError> {
+) -> Result<CellOutcome, CadError> {
     let default_bg = ctx.row_highlighted.then_some(HIGHLIGHT_FILL_RGB);
     if cell.is_null() {
         let key = StyleKey {
@@ -1026,7 +1208,7 @@ fn write_single_cell(
         worksheet
             .write_blank(ctx.row_0based, ctx.col_0based, state.styles.get(&key))
             .map_err(|e| CadError::runtime(format!("Failed writing blank cell: {e}")))?;
-        return Ok(10.0);
+        return Ok(CellOutcome::new(10.0, CachedCell::Blank));
     }
     if let Some(b) = cell.as_bool() {
         let key = StyleKey {
@@ -1040,7 +1222,7 @@ fn write_single_cell(
         worksheet
             .write_boolean_with_format(ctx.row_0based, ctx.col_0based, b, state.styles.get(&key))
             .map_err(|e| CadError::runtime(format!("Failed writing boolean cell: {e}")))?;
-        return Ok(10.0);
+        return Ok(CellOutcome::new(10.0, CachedCell::Bool));
     }
     if let Some(n) = cell.as_f64() {
         if !n.is_finite() {
@@ -1057,7 +1239,8 @@ fn write_single_cell(
         worksheet
             .write_number_with_format(ctx.row_0based, ctx.col_0based, n, state.styles.get(&key))
             .map_err(|e| CadError::runtime(format!("Failed writing numeric cell: {e}")))?;
-        return Ok((format!("{n}").len() as f64 + 3.0).clamp(10.0, 24.0));
+        let width = (format!("{n}").len() as f64 + 3.0).clamp(10.0, 24.0);
+        return Ok(CellOutcome::new(width, CachedCell::Number(n)));
     }
     if let Some(s) = cell.as_str() {
         let ov = CellOverrides {
@@ -1093,7 +1276,7 @@ fn write_text_cell(
     ctx: &CellWriteCtx<'_>,
     ov: &CellOverrides<'_>,
     styles: &mut StyleCache,
-) -> Result<f64, CadError> {
+) -> Result<CellOutcome, CadError> {
     let wrap = text.contains('\n');
     let key = StyleKey {
         role: ctx.role,
@@ -1110,7 +1293,13 @@ fn write_text_cell(
         .write_string_with_format(ctx.row_0based, ctx.col_0based, text, styles.get(&key))
         .map_err(|e| CadError::runtime(format!("Failed writing text cell: {e}")))?;
     let max_line = text.lines().map(cjk_visual_width).fold(0.0_f64, f64::max);
-    Ok((max_line + 3.0).clamp(10.0, 56.0))
+    // rust_xlsxwriter stores an empty formatted string as a blank cell.
+    let cached = if text.is_empty() {
+        CachedCell::Blank
+    } else {
+        CachedCell::Text
+    };
+    Ok(CellOutcome::new((max_line + 3.0).clamp(10.0, 56.0), cached))
 }
 
 fn write_formula_cell(
@@ -1119,10 +1308,11 @@ fn write_formula_cell(
     ctx: &CellWriteCtx<'_>,
     ov: &CellOverrides<'_>,
     state: &mut CellWriterState<'_>,
-) -> Result<f64, CadError> {
+) -> Result<CellOutcome, CadError> {
     let expanded = expand_symbolic_formula(input.raw, ctx.col_lookup, ctx.row_0based + 1)?;
     let mut formula = Formula::new(expanded);
     let mut est_w = 14.0_f64;
+    let mut cached = CachedCell::Unknown;
     if let Some(cv) = input.cached.filter(|v| !v.is_null()) {
         let cached_s = match cv {
             Value::Number(n) => {
@@ -1138,6 +1328,7 @@ fn write_formula_cell(
             Value::Bool(false) => "FALSE".to_owned(),
             other => other.to_string(),
         };
+        cached = CachedCell::from_formula_result(&cached_s);
         formula = formula.set_result(cached_s);
     }
     let key = StyleKey {
@@ -1160,7 +1351,7 @@ fn write_formula_cell(
         )
         .map_err(|e| CadError::runtime(format!("Failed writing formula cell: {e}")))?;
     state.counters.formula_cells += 1;
-    Ok(est_w.clamp(12.0, 48.0))
+    Ok(CellOutcome::new(est_w.clamp(12.0, 48.0), cached))
 }
 
 fn write_structured_cell(
@@ -1169,7 +1360,7 @@ fn write_structured_cell(
     ctx: &CellWriteCtx<'_>,
     base_ov: &CellOverrides<'_>,
     state: &mut CellWriterState<'_>,
-) -> Result<f64, CadError> {
+) -> Result<CellOutcome, CadError> {
     let bg_rgb = match obj.get("bg_color").and_then(Value::as_str) {
         Some(hex) => Some(parse_hex_rgb(hex)?),
         None if obj.get("highlight").and_then(Value::as_bool) == Some(true) => {
@@ -1227,7 +1418,8 @@ fn write_structured_cell(
         worksheet
             .write_number_with_format(ctx.row_0based, ctx.col_0based, n, state.styles.get(&key))
             .map_err(|e| CadError::runtime(format!("Failed writing cell.v number: {e}")))?;
-        return Ok((format!("{n}").len() as f64 + 3.0).clamp(10.0, 24.0));
+        let width = (format!("{n}").len() as f64 + 3.0).clamp(10.0, 24.0);
+        return Ok(CellOutcome::new(width, CachedCell::Number(n)));
     }
     if let Some(b) = val.as_bool() {
         let key = StyleKey {
@@ -1244,16 +1436,22 @@ fn write_structured_cell(
         worksheet
             .write_boolean_with_format(ctx.row_0based, ctx.col_0based, b, state.styles.get(&key))
             .map_err(|e| CadError::runtime(format!("Failed writing cell.v boolean: {e}")))?;
-        return Ok(10.0);
+        return Ok(CellOutcome::new(10.0, CachedCell::Bool));
     }
     write_single_cell(worksheet, val, ctx, state)
+}
+
+/// 1-based inclusive row span of a sheet's data rows (`end_1based` is `None` for no rows).
+struct DataRange {
+    start_1based: u32,
+    end_1based: Option<u32>,
 }
 
 fn write_auto_total_row(
     worksheet: &mut Worksheet,
     ctx: &mut RowWriteContext<'_>,
-    data_start_1based: u32,
-    data_end_1based: Option<u32>,
+    data_range: &DataRange,
+    column_aggregates: &[ColumnAggregate],
 ) -> Result<usize, CadError> {
     let synthetic: Vec<Value> = ctx
         .headers
@@ -1263,37 +1461,45 @@ fn write_auto_total_row(
             let col_letter = excel_col_name(col_idx as u16);
             match h.total.as_deref().map(str::trim) {
                 None => Value::Null,
-                Some(spec) => build_total_cell_value(spec, &col_letter, data_start_1based, data_end_1based),
+                Some(spec) => build_total_cell_value(
+                    spec,
+                    &col_letter,
+                    data_range,
+                    &column_aggregates[col_idx],
+                ),
             }
         })
         .collect();
     let row_val = Value::Array(synthetic);
-    let (_, formulas) = write_sheet_row(worksheet, &row_val, ctx)?;
-    Ok(formulas)
+    Ok(write_sheet_row(worksheet, &row_val, ctx)?.formula_cells)
 }
 
+/// Build the footer cell for one column's `total` spec: a live `=FN(range)` formula carrying the
+/// value it evaluates to over the data rows just written (so non-recalculating readers see the
+/// real total, #876), or a static label for non-aggregate specs.
 fn build_total_cell_value(
     spec: &str,
     col_letter: &str,
-    start_row: u32,
-    end_row: Option<u32>,
+    data_range: &DataRange,
+    aggregate: &ColumnAggregate,
 ) -> Value {
-    let fn_name = match spec.to_ascii_lowercase().as_str() {
-        "sum" => Some("SUM"),
-        "avg" | "average" => Some("AVERAGE"),
-        "count" => Some("COUNTA"),
-        "min" => Some("MIN"),
-        "max" => Some("MAX"),
-        _ => None,
+    let Some(func) = AggregateFn::parse(spec) else {
+        return json!(spec);
     };
-    if let Some(excel_fn) = fn_name {
-        return match end_row {
-            Some(end) => json!(format!("={excel_fn}({col_letter}{start_row}:{col_letter}{end})")),
-            None if matches!(excel_fn, "SUM" | "COUNTA") => json!(0),
-            None => Value::Null,
+    let Some(end) = data_range.end_1based else {
+        // No data rows: an inverted `B4:B3` range would be wrong, so write literal results.
+        return match func {
+            AggregateFn::Sum | AggregateFn::CountA => json!(0),
+            AggregateFn::Average | AggregateFn::Min | AggregateFn::Max => Value::Null,
         };
+    };
+    let excel_fn = func.excel_name();
+    let start = data_range.start_1based;
+    let formula = format!("={excel_fn}({col_letter}{start}:{col_letter}{end})");
+    match aggregate.evaluate(func) {
+        Some(cached) => json!({ "f": formula, "v": cached }),
+        None => json!(formula),
     }
-    json!(spec)
 }
 
 fn embed_sheet_images(
@@ -1381,19 +1587,28 @@ pub fn write_measure_stats_xlsx(
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| format!("{:?}", stats.area_certainty));
 
-    let entities_formula = (!stats.by_layer.is_empty())
-        .then(|| format!("=SUM(Layers!B{layers_start}:B{layers_end})"));
-    let inserts_formula = (!stats.by_block.is_empty())
-        .then(|| format!("=SUM(Blocks!B{blocks_start}:B{blocks_end})"));
-    let length_formula = (!stats.by_layer.is_empty())
-        .then(|| format!("=SUM(Layers!C{layers_start}:C{layers_end})"));
+    // Each cross-sheet total caches the value its own formula evaluates to over the very cells the
+    // Layers/Blocks sheets store, folded with the same Excel semantics as their auto-total footers,
+    // so Summary, the detail footers and a full recalculation always agree (#876).
+    let entities_total = (!stats.by_layer.is_empty()).then(|| LiveTotal {
+        formula: format!("=SUM(Layers!B{layers_start}:B{layers_end})"),
+        cached: sum_of_cells(stats.by_layer.iter().map(|l| l.entity_count as f64)),
+    });
+    let inserts_total = (!stats.by_block.is_empty()).then(|| LiveTotal {
+        formula: format!("=SUM(Blocks!B{blocks_start}:B{blocks_end})"),
+        cached: sum_of_cells(stats.by_block.iter().map(|b| b.count as f64)),
+    });
+    let length_total = (!stats.by_layer.is_empty()).then(|| LiveTotal {
+        formula: format!("=SUM(Layers!C{layers_start}:C{layers_end})"),
+        cached: sum_of_cells(stats.by_layer.iter().map(|l| l.total_length)),
+    });
 
     let summary_rows = build_measure_summary_rows(
         stats,
         &area_certainty_s,
-        entities_formula.as_deref(),
-        inserts_formula.as_deref(),
-        length_formula.as_deref(),
+        entities_total.as_ref(),
+        inserts_total.as_ref(),
+        length_total.as_ref(),
     );
     let layer_rows: Vec<Value> = stats
         .by_layer
@@ -1503,12 +1718,38 @@ pub fn write_measure_stats_xlsx(
     .map(|_| ())
 }
 
+/// A live formula together with the value it evaluates to.
+struct LiveTotal {
+    formula: String,
+    cached: Value,
+}
+
+/// `=SUM(...)` over numeric cells, evaluated exactly as the workbook writer folds a column.
+fn sum_of_cells(values: impl IntoIterator<Item = f64>) -> Value {
+    let mut agg = ColumnAggregate::default();
+    for v in values {
+        agg.push(&CachedCell::Number(v));
+    }
+    agg.evaluate(AggregateFn::Sum)
+        .unwrap_or(Value::Null)
+}
+
+/// A Summary count cell: the live cross-sheet `SUM` when there are detail rows, otherwise the
+/// measured count as a plain number (there is no range to sum, and a `=0` formula cached with a
+/// non-zero value would disagree with its own recalculation).
+fn summary_count_cell(total: Option<&LiveTotal>, measured: usize) -> Value {
+    match total {
+        Some(t) => json!({ "f": t.formula, "v": t.cached, "num_format": "#,##0" }),
+        None => json!({ "v": measured, "num_format": "#,##0" }),
+    }
+}
+
 fn build_measure_summary_rows(
     stats: &StatsOutput,
     area_certainty: &str,
-    entities_formula: Option<&str>,
-    inserts_formula: Option<&str>,
-    length_formula: Option<&str>,
+    entities_total: Option<&LiveTotal>,
+    inserts_total: Option<&LiveTotal>,
+    length_total: Option<&LiveTotal>,
 ) -> Vec<Value> {
     let diag_status = if stats.degraded || stats.loops_incomplete {
         "warning"
@@ -1520,40 +1761,28 @@ fn build_measure_summary_rows(
     } else {
         "ok"
     };
-    let metric_cell = |formula: Option<&str>, val: Option<f64>| -> Value {
-        match (formula, val) {
-            (Some(f), Some(v)) => json!({ "f": f, "v": v }),
-            (Some(f), None) => json!({ "f": f }),
-            (None, Some(v)) => json!(v),
-            (None, None) => Value::Null,
-        }
+    let length_cell = match length_total {
+        Some(t) => json!({ "f": t.formula, "v": t.cached }),
+        None => json!(stats.total_linear_length),
     };
     vec![
         json!({
             "metric": "Total Visible Entities",
-            "value": {
-                "f": entities_formula.unwrap_or("=0"),
-                "v": stats.total_visible_entities,
-                "num_format": "#,##0"
-            },
+            "value": summary_count_cell(entities_total, stats.total_visible_entities),
             "unit": "entities",
             "status": "ok",
             "notes": format!("Layout selection: {}", stats.layout_selection_reason),
         }),
         json!({
             "metric": "Total Block Inserts",
-            "value": {
-                "f": inserts_formula.unwrap_or("=0"),
-                "v": stats.total_inserts,
-                "num_format": "#,##0"
-            },
+            "value": summary_count_cell(inserts_total, stats.total_inserts),
             "unit": "inserts",
             "status": "ok",
             "notes": format!("Unique blocks: {}", stats.by_block.len()),
         }),
         json!({
             "metric": "Total Linear Length",
-            "value": metric_cell(length_formula, Some(stats.total_linear_length)),
+            "value": length_cell,
             "unit": stats.units.name,
             "status": diag_status,
             "notes": stats.measure_unit.as_deref().unwrap_or("drawing units"),
@@ -1749,5 +1978,204 @@ mod tests {
         assert!(archive
             .file_names()
             .any(|n| n.is_ok_and(|name| name.starts_with("xl/media/image"))));
+    }
+
+    /// Cell XML (`<c r="REF" ...>...</c>`) for one reference in a worksheet part.
+    fn cell_xml<'a>(sheet_xml: &'a str, cell_ref: &str) -> &'a str {
+        let open = format!("<c r=\"{cell_ref}\"");
+        let start = sheet_xml
+            .find(&open)
+            .unwrap_or_else(|| panic!("cell {cell_ref} missing in {sheet_xml}"));
+        let rest = &sheet_xml[start..];
+        let end = rest.find("</c>").map(|i| i + 4).unwrap_or_else(|| {
+            rest.find("/>").map(|i| i + 2).expect("cell element closes")
+        });
+        &rest[..end]
+    }
+
+    #[test]
+    fn auto_total_footer_caches_the_aggregate_of_written_multi_row_data() {
+        let tmp = tempdir().unwrap();
+        let out = tmp.path().join("totals.xlsx");
+        let spec = json!({
+            "sheets": [{
+                "name": "Totals",
+                "freeze_header": false,
+                "headers": [
+                    { "label": "Item", "total": "Total" },
+                    { "label": "Qty", "total": "sum" },
+                    { "label": "Len", "total": "sum" },
+                    { "label": "Avg", "total": "avg" },
+                    { "label": "Lo", "total": "min" },
+                    { "label": "Hi", "total": "max" },
+                    { "label": "Tag", "total": "count" }
+                ],
+                "rows": [
+                    ["a", 48000, 0.1, 2.0, -1.5, 3.0, "x"],
+                    ["b", { "f": "=70+1", "v": 71 }, 0.2, "n/a", 4.0, true, null],
+                    ["c", 0, null, 4.0, 2.0, -7.0, { "f": "=\"y\"", "v": "y" }]
+                ]
+            }]
+        });
+        export_xlsx_spec(&out, &spec, |_| unreachable!()).unwrap();
+
+        // Independent oracle: the same column folds Excel performs on recalculation.
+        let qty: f64 = 48000.0 + 71.0 + 0.0;
+        let len: f64 = 0.1 + 0.2;
+        let avg: f64 = (2.0 + 4.0) / 2.0;
+
+        let xml = read_zip_entry(&out, "xl/worksheets/sheet1.xml");
+        // Live formulas are kept ...
+        assert!(cell_xml(&xml, "B5").contains("<f>SUM(B2:B4)</f>"), "{xml}");
+        assert!(cell_xml(&xml, "D5").contains("<f>AVERAGE(D2:D4)</f>"), "{xml}");
+        assert!(cell_xml(&xml, "G5").contains("<f>COUNTA(G2:G4)</f>"), "{xml}");
+        // ... and every footer carries its real result instead of rust_xlsxwriter's default 0.
+        assert!(cell_xml(&xml, "B5").contains("<v>48071"), "{xml}");
+
+        let mut wb: Xlsx<_> = open_workbook(&out).unwrap();
+        let r = wb.worksheet_range("Totals").unwrap();
+        assert_eq!(r.get((4, 0)), Some(&Data::String("Total".to_owned())));
+        assert_eq!(r.get((4, 1)), Some(&Data::Float(qty)));
+        assert_eq!(r.get((4, 2)), Some(&Data::Float(len)), "f64 sum in row order, like Excel");
+        assert_eq!(r.get((4, 3)), Some(&Data::Float(avg)), "text is skipped by AVERAGE");
+        assert_eq!(r.get((4, 4)), Some(&Data::Float(-1.5)));
+        assert_eq!(r.get((4, 5)), Some(&Data::Float(3.0)), "booleans are skipped by MAX");
+        assert_eq!(r.get((4, 6)), Some(&Data::Float(2.0)), "COUNTA skips only the blank");
+    }
+
+    #[test]
+    fn auto_total_footer_keeps_real_zero_and_empty_sheet_literals() {
+        let tmp = tempdir().unwrap();
+        let out = tmp.path().join("zero.xlsx");
+        let spec = json!({
+            "sheets": [
+                {
+                    "name": "Zero",
+                    "headers": [
+                        { "label": "Item", "total": "Total" },
+                        { "label": "Qty", "total": "sum" },
+                        { "label": "Note", "total": "avg" },
+                        { "label": "Lo", "total": "min" }
+                    ],
+                    "rows": [["a", 0, "text", "t"], ["b", 0.0, null, null]]
+                },
+                {
+                    "name": "Empty",
+                    "headers": [
+                        { "label": "Item", "total": "Total" },
+                        { "label": "Qty", "total": "sum" },
+                        { "label": "Tag", "total": "count" },
+                        { "label": "Avg", "total": "avg" }
+                    ],
+                    "rows": []
+                }
+            ]
+        });
+        export_xlsx_spec(&out, &spec, |_| unreachable!()).unwrap();
+
+        let zero_xml = read_zip_entry(&out, "xl/worksheets/sheet1.xml");
+        let b4 = cell_xml(&zero_xml, "B4");
+        assert!(b4.contains("<f>SUM(B2:B3)</f><v>0</v>"), "{b4}");
+        assert!(!b4.contains("t=\""), "a real zero is numeric: {b4}");
+        // AVERAGE over no numbers is #DIV/0! in Excel; the cache says so instead of 0.
+        let c4 = cell_xml(&zero_xml, "C4");
+        assert!(c4.contains("t=\"e\"") && c4.contains("<v>#DIV/0!</v>"), "{c4}");
+        // MIN over no numbers is 0 in Excel.
+        assert!(cell_xml(&zero_xml, "D4").contains("<f>MIN(D2:D3)</f><v>0</v>"), "{zero_xml}");
+
+        let empty_xml = read_zip_entry(&out, "xl/worksheets/sheet2.xml");
+        assert!(!empty_xml.contains("<f>"), "no inverted ranges: {empty_xml}");
+        let mut wb: Xlsx<_> = open_workbook(&out).unwrap();
+        let e = wb.worksheet_range("Empty").unwrap();
+        assert_eq!(e.get((1, 1)), Some(&Data::Float(0.0)));
+        assert_eq!(e.get((1, 2)), Some(&Data::Float(0.0)));
+    }
+
+    #[test]
+    fn formulas_with_unknown_results_never_cache_a_fake_zero() {
+        let tmp = tempdir().unwrap();
+        let out = tmp.path().join("unknown.xlsx");
+        let spec = json!({
+            "sheets": [{
+                "name": "Unknown",
+                "headers": [
+                    { "label": "Item", "total": "Total" },
+                    { "label": "L", "key": "l" },
+                    { "label": "H", "key": "h" },
+                    { "label": "Area", "key": "a", "row_formula": "{l} * {h}", "total": "sum" },
+                    { "label": "Rows", "key": "r", "row_formula": "{l} * 0", "total": "count" },
+                    { "label": "Err", "key": "e", "total": "sum" }
+                ],
+                "rows": [
+                    { "Item": "w1", "l": 2.0, "h": 3.0, "e": { "f": "=1/0", "v": "#DIV/0!" } },
+                    { "Item": "w2", "l": 4.0, "h": 1.0, "e": 5.0 }
+                ],
+                "summary_rows": [["Check", null, null, { "f": "=D4*2" }, null, null]]
+            }]
+        });
+        export_xlsx_spec(&out, &spec, |_| unreachable!()).unwrap();
+        let xml = read_zip_entry(&out, "xl/worksheets/sheet1.xml");
+
+        // Per-row formulas without a supplied `v` are unknown: cached as an empty string so
+        // non-recalculating readers do not see 0 and LibreOffice recalculates them.
+        let d2 = cell_xml(&xml, "D2");
+        assert!(d2.contains("<f>B2 * C2</f>") && d2.contains("t=\"str\""), "{d2}");
+        assert!(!d2.contains("<v>0</v>"), "{d2}");
+        // A SUM over unknown cells is unknown too ...
+        let d4 = cell_xml(&xml, "D4");
+        assert!(d4.contains("<f>SUM(D2:D3)</f>") && !d4.contains("<v>0</v>"), "{d4}");
+        // ... but COUNTA only needs to know the cells are non-blank.
+        assert!(cell_xml(&xml, "E4").contains("<f>COUNTA(E2:E3)</f><v>2</v>"), "{xml}");
+        // A cached error propagates through SUM exactly as Excel would evaluate it.
+        let f4 = cell_xml(&xml, "F4");
+        assert!(f4.contains("t=\"e\"") && f4.contains("<v>#DIV/0!</v>"), "{f4}");
+        // Caller summary formulas without `v` follow the same contract.
+        let d5 = cell_xml(&xml, "D5");
+        assert!(d5.contains("<f>D4*2</f>") && !d5.contains("<v>0</v>"), "{d5}");
+
+        let mut wb: Xlsx<_> = open_workbook(&out).unwrap();
+        let r = wb.worksheet_range("Unknown").unwrap();
+        assert_ne!(r.get((3, 3)), Some(&Data::Float(0.0)));
+        assert_eq!(r.get((3, 4)), Some(&Data::Float(2.0)));
+    }
+
+    #[test]
+    fn column_aggregate_follows_excel_reference_semantics_in_range_order() {
+        let fold = |cells: &[CachedCell]| {
+            let mut agg = ColumnAggregate::default();
+            for c in cells {
+                agg.push(c);
+            }
+            agg
+        };
+        let mixed = fold(&[
+            CachedCell::Number(1.0),
+            CachedCell::Text,
+            CachedCell::Bool,
+            CachedCell::Blank,
+            CachedCell::Number(2.5),
+        ]);
+        assert_eq!(mixed.evaluate(AggregateFn::Sum), Some(json!(3.5)));
+        assert_eq!(mixed.evaluate(AggregateFn::Average), Some(json!(1.75)));
+        assert_eq!(mixed.evaluate(AggregateFn::CountA), Some(json!(4)));
+        assert_eq!(mixed.evaluate(AggregateFn::Min), Some(json!(1)));
+        assert_eq!(mixed.evaluate(AggregateFn::Max), Some(json!(2.5)));
+
+        // The first unresolved cell in range order decides: an unknown result before an error
+        // could itself be a different error, so the total stays unknown.
+        let unknown_first = fold(&[CachedCell::Unknown, CachedCell::Error("#REF!".into())]);
+        assert_eq!(unknown_first.evaluate(AggregateFn::Sum), None);
+        assert_eq!(unknown_first.evaluate(AggregateFn::CountA), Some(json!(2)));
+        let error_first = fold(&[CachedCell::Error("#REF!".into()), CachedCell::Unknown]);
+        assert_eq!(error_first.evaluate(AggregateFn::Max), Some(json!("#REF!")));
+
+        let overflow = fold(&[CachedCell::Number(f64::MAX), CachedCell::Number(f64::MAX)]);
+        assert_eq!(overflow.evaluate(AggregateFn::Sum), Some(json!("#NUM!")));
+
+        assert_eq!(CachedCell::from_formula_result("48071"), CachedCell::Number(48071.0));
+        assert_eq!(CachedCell::from_formula_result("TRUE"), CachedCell::Bool);
+        assert_eq!(CachedCell::from_formula_result("#N/A"), CachedCell::Error("#N/A".into()));
+        assert_eq!(CachedCell::from_formula_result("inf"), CachedCell::Text);
+        assert_eq!(CachedCell::from_formula_result(""), CachedCell::Text);
     }
 }
