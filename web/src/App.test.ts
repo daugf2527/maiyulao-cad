@@ -198,3 +198,37 @@ test('an unexpected panel render error is isolated by ErrorBoundary without blan
   assert.ok(alert)
   assert.ok((alert.textContent ?? '').includes(en.unknownError))
 })
+
+test('ErrorBoundary clears a caught failure by itself when its resetKey changes, and only then', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  // Named in a variable for the same reason as the page.
+  const statusFile: string = './ui/Status.tsx'
+  const { ErrorBoundary } = await import(statusFile)
+  const host = window.document.createElement('div')
+  window.document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => {
+    act(() => root.unmount())
+    host.remove()
+  })
+  const Panel = ({ broken }: { broken: boolean }) => {
+    if (broken) throw new Error('panel broke')
+    return createElement('p', { 'data-panel': '' }, 'fine')
+  }
+  const show = (resetKey: string, broken: boolean) =>
+    act(async () => root.render(createElement(I18nContext, { value: { t: en, fmt: formatFor(en), language: 'en' } as never },
+      createElement(ErrorBoundary, { resetKey }, createElement(Panel, { broken })))))
+  const state = () => ({ alert: host.querySelector('[role="alert"]') !== null, panel: host.querySelector('[data-panel]') !== null })
+
+  await show('doc-a:Model:takeoff', true)
+  assert.deepEqual(state(), { alert: true, panel: false })
+  // The same key keeps the failure on screen, even once the child could render again.
+  await show('doc-a:Model:takeoff', false)
+  assert.deepEqual(state(), { alert: true, panel: false })
+  // Another drawing, sheet or tab clears it without a click.
+  await show('doc-a:Model:check', false)
+  assert.deepEqual(state(), { alert: false, panel: true })
+  // And it still catches the next failure after the reset.
+  await show('doc-b:Model:check', true)
+  assert.deepEqual(state(), { alert: true, panel: false })
+})

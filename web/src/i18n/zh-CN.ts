@@ -524,6 +524,7 @@ export const zhCN: Messages = {
     byHand: '手动改过',
     tooLong: (size) => `标大了 ${size}`,
     tooShort: (size) => `标小了 ${size}`,
+    same: '与实际一致',
     loose: (n) => `${count(n)} 处尺寸没有对应的线条`,
     other: '其他问题',
     save: '圈出问题并另存副本',

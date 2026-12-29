@@ -16,9 +16,32 @@ export const count = (value: number | null | undefined) => (hasNumber(value) ? v
 /** For English only. Chinese has no plural. */
 export const plural = (value: number, one: string, many = `${one}s`) => `${count(value)} ${value === 1 ? one : many}`
 
-/** A size exactly as the drawing measures it, without rounding noise. */
+/** The most fraction digits that `toFixed` and `Intl.NumberFormat` take (ECMA-262, ECMA-402). */
+const MAX_FRACTION_DIGITS = 100
+
+/**
+ * Fraction digits of the shortest text that reads back as this very number (ECMA-262 `Number::toString`).
+ * That is the precision the value came with, whatever the drawing's unit, so nothing true is rounded away.
+ */
+const decimals = (value: number) => {
+  const [mantissa = '', exponent = '0'] = Math.abs(value).toString().split('e')
+  const fraction = mantissa.split('.')[1]?.length ?? 0
+  return Math.min(MAX_FRACTION_DIGITS, Math.max(0, fraction - Number(exponent)))
+}
+
+/** Plain digits, never `1e-7`, with no thousands separator, as sizes are written on drawings. */
+const plain = (value: number) =>
+  value.toLocaleString('en', { useGrouping: false, maximumFractionDigits: decimals(value) })
+
+/**
+ * `a - b` without binary noise. The exact difference of two decimals has no more fraction digits than either of them,
+ * so rounding to that many removes only the float64 error (8000 − 7999.99 is 0.01, not 0.010000000000218).
+ */
+const difference = (a: number, b: number) => Number((a - b).toFixed(Math.max(decimals(a), decimals(b))))
+
+/** A size exactly as the drawing measures it: all the digits it has and none it does not, in any unit. */
 export const size = (value: number | null | undefined, unit: string) =>
-  hasNumber(value) ? `${Number(value.toFixed(3))} ${unit}` : MISSING
+  hasNumber(value) ? `${plain(value)} ${unit}` : MISSING
 
 export const fileSize = (bytes: number | null | undefined) => {
   if (!hasNumber(bytes)) return MISSING
@@ -84,7 +107,8 @@ export function dimensionDifference(
   check: Messages['check'],
 ): string {
   if (!hasNumber(issue.parsed_shown) || !hasNumber(issue.measured_cad)) return check.byHand
-  const gap = issue.parsed_shown - issue.measured_cad
+  const gap = difference(issue.parsed_shown, issue.measured_cad)
+  if (gap === 0) return check.same
   const by = size(Math.abs(gap), unit)
   return gap > 0 ? check.tooLong(by) : check.tooShort(by)
 }

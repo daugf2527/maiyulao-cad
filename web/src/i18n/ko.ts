@@ -524,6 +524,7 @@ export const ko: Messages = {
     byHand: '직접 수정됨',
     tooLong: (size) => `${size} 큼`,
     tooShort: (size) => `${size} 작음`,
+    same: '도면과 일치',
     loose: (n) => `치수 ${count(n)}개가 어떤 선에도 연결되어 있지 않습니다`,
     other: '기타 문제',
     save: '문제를 표시한 사본 저장',

@@ -530,6 +530,7 @@ export const fr: Messages = {
     byHand: 'Modifiée à la main',
     tooLong: (size) => `${size} de trop`,
     tooShort: (size) => `${size} de moins`,
+    same: 'Identique au dessin',
     loose: (n) => (n < 2 ? `${count(n)} cote liée à aucune ligne` : `${count(n)} cotes liées à aucune ligne`),
     other: 'Autres constats',
     save: 'Enregistrer une copie avec ces cotes entourées',

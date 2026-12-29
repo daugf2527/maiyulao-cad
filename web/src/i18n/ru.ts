@@ -538,6 +538,7 @@ export const ru: Messages = {
     byHand: 'Изменён вручную',
     tooLong: (size: string) => `Больше на ${size}`,
     tooShort: (size: string) => `Меньше на ${size}`,
+    same: 'Совпадает с чертежом',
     loose: (n: number) => `Размеров без привязки к линиям: ${count(n)}`,
     other: 'Другие замечания',
     save: 'Сохранить копию с обведёнными ошибками',

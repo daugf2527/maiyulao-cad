@@ -553,6 +553,7 @@ export const en = {
     byHand: 'Changed by hand',
     tooLong: (size: string) => `${size} too long`,
     tooShort: (size: string) => `${size} too short`,
+    same: 'Same as drawn',
     loose: (n: number) => `${plural(n, 'size')} not attached to any line`,
     other: 'Other findings',
     save: 'Save a copy with these circled',

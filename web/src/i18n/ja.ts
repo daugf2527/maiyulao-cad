@@ -524,6 +524,7 @@ export const ja: Messages = {
     byHand: '手動で変更',
     tooLong: (size) => `${size} 長すぎ`,
     tooShort: (size) => `${size} 短すぎ`,
+    same: '図形と一致',
     loose: (n) => `${count(n)} か所の寸法がどの線にも関連付いていません`,
     other: 'その他の問題',
     save: '問題を丸で囲んでコピーを保存',
