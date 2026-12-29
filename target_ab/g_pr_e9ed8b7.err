@@ -1,0 +1,3 @@
+error [RESOURCE_LIMIT]: ResourceLimitExceeded: cached document needs ~548274730 bytes, 0 reserved, 495989760 available budget
+Command exited with non-zero status 1
+pr_e9ed8b7 wall=55.53 user=3.58 sys=5.23 rss=516940KB majflt=243971
