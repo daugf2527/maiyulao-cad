@@ -1473,7 +1473,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/batch_frames.rs", "catalog_impl"): 211,
     ("rust/cadpeek_rs/src/batch_frames.rs", "collect_raw_frame_candidates"): 343,
     ("rust/cadpeek_rs/src/batch_frames.rs", "detect_frames_from_loaded"): 600,
-    ("rust/cadpeek_rs/src/batch_frames.rs", "export_frames_unified_with_cad_rs"): 245,
     ("rust/cadpeek_rs/src/batch_frames.rs", "process_single_catalog_file"): 188,
     ("rust/cadpeek_rs/src/batch_frames.rs", "search_catalog_paged_rs"): 246,
     ("rust/cadpeek_rs/src/batch_frames.rs", "search_dir_or_catalog_paged_rs"): 285,
