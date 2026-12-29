@@ -1,5 +1,5 @@
 import { memo } from 'react'
-import { gridStep, MAJOR } from '../points/gridStep'
+import { gridStep, gridTicks, MAJOR } from '../points/gridStep'
 import { fromScreen, sheetToWorld, toScreen, worldPerPixel, worldToSheet, type Sheet, type Size, type View } from './view'
 
 /** Lines on round numbers behind the drawing. Their distance follows the zoom. */
@@ -13,10 +13,10 @@ export const Grid = memo(function Grid({ sheet, view, screen }: { sheet: Sheet; 
   const add = (index: number, line: string) => {
     paths[index % MAJOR === 0 ? 'major' : 'minor'] += line
   }
-  for (let i = Math.ceil(low.x / step); i * step <= high.x; i += 1) {
+  for (const i of gridTicks(low.x, high.x, step)) {
     add(i, `M${crisp(toScreen(view, worldToSheet(sheet, { x: i * step, y: 0 })).x)} 0V${screen.height}`)
   }
-  for (let i = Math.ceil(low.y / step); i * step <= high.y; i += 1) {
+  for (const i of gridTicks(low.y, high.y, step)) {
     add(i, `M0 ${crisp(toScreen(view, worldToSheet(sheet, { x: 0, y: i * step })).y)}H${screen.width}`)
   }
   return (

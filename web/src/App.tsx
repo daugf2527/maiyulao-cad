@@ -10,6 +10,7 @@ import { useI18n } from './i18n/useI18n'
 import { api, errorText } from './lib/api'
 import { inspectOpening } from './lib/queries'
 import type { Doc, Notify, Theme, ToastMessage } from './lib/types'
+import { ErrorBoundary } from './ui/Status'
 import { Toast } from './ui/Toast'
 import { Tooltip } from './ui/Tooltip'
 
@@ -154,34 +155,36 @@ export default function App() {
           if (file) openNext({ file }, role.current)
         }}
       />
-      {doc && history ? (
-        <Workspace
-          key={history.root}
-          doc={doc}
-          edits={edits}
-          before={before}
-          theme={theme}
-          opening={open.isPending}
-          signIn={signIn}
-          notify={notify}
-          toast={toast && <Toast key={toast.id} {...toast} onClose={() => setToast(null)} />}
-          onTheme={toggleTheme}
-          onOpen={() => choose('main')}
-          onNew={onNew}
-          onOpenBefore={() => choose('before')}
-          onClearBefore={() => changeBefore(null)}
-        />
-      ) : (
-        <StartScreen
-          theme={theme}
-          opening={open.isPending}
-          error={open.error}
-          onTheme={toggleTheme}
-          onChoose={() => choose('main')}
-          onNew={onNew}
-          onSample={(sample) => openNext({ sample })}
-        />
-      )}
+      <ErrorBoundary resetKey={doc?.id ?? 'start'}>
+        {doc && history ? (
+          <Workspace
+            key={history.root}
+            doc={doc}
+            edits={edits}
+            before={before}
+            theme={theme}
+            opening={open.isPending}
+            signIn={signIn}
+            notify={notify}
+            toast={toast && <Toast key={toast.id} {...toast} onClose={() => setToast(null)} />}
+            onTheme={toggleTheme}
+            onOpen={() => choose('main')}
+            onNew={onNew}
+            onOpenBefore={() => choose('before')}
+            onClearBefore={() => changeBefore(null)}
+          />
+        ) : (
+          <StartScreen
+            theme={theme}
+            opening={open.isPending}
+            error={open.error}
+            onTheme={toggleTheme}
+            onChoose={() => choose('main')}
+            onNew={onNew}
+            onSample={(sample) => openNext({ sample })}
+          />
+        )}
+      </ErrorBoundary>
       {dropping && (
         <div className="pointer-events-none absolute inset-3 z-40 grid place-items-center rounded-xl border-2 border-dashed border-accent bg-accent-soft">
           <p className="floating rounded-lg px-5 py-3 font-semibold text-ink">{t.page.dropToOpen}</p>
