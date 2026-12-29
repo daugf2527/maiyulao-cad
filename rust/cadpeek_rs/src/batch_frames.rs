@@ -3375,7 +3375,7 @@ fn assemble_split_frame_items(
                     layers: None,
                     physical: false,
                     stb_layers: None,
-                    shx_dir: None,
+                    shx_dir: opts.shx_dir,
                     lines_merge: false,
                 },
                 Some((frame.bbox[0], frame.bbox[1], frame.bbox[2], frame.bbox[3])),
@@ -3437,6 +3437,7 @@ fn finalize_split_frames_manifest(
             frames: pdf_frame_args,
             font_path: opts.font_path,
             ctb_path: opts.ctb_path,
+            shx_dir: opts.shx_dir,
         }) {
             Ok(outcome) => {
                 pdf_missing_glyphs = outcome.missing_glyphs.clone();
@@ -3644,6 +3645,7 @@ impl UnifiedPdfCtx<'_> {
             frames,
             font_path: self.font_path,
             ctb_path: self.ctb_path,
+            shx_dir: None,
         })?;
         Ok(Some((
             custom_pdf.to_string(),

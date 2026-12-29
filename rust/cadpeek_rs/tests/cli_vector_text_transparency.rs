@@ -143,3 +143,85 @@ fn shx_strokes_take_the_text_opacity_and_the_search_overlay_stays_invisible() {
     assert_eq!(pdf.strokes, [204], "{pdf:?}");
     assert!(pdf.hidden_text && pdf.text.is_empty(), "{pdf:?}");
 }
+
+// Only the explicitly supplied directory contains the SHX file. The frame is
+// opaque, so the 204-alpha strokes can only be from the text.
+#[test]
+fn split_pdfs_use_the_same_shx_directory_as_the_frame_image() {
+    use acadrust::{entities::LwPolyline, Vector2};
+
+    let tmp = hermetic_tempdir();
+    let fonts = hermetic_tempdir();
+    std::fs::write(
+        fonts.path().join("frame_only.shx"),
+        acadrust::render::acadrust_shx(),
+    )
+    .unwrap();
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    let mut frame = LwPolyline::from_points(vec![
+        Vector2::new(0., 0.),
+        Vector2::new(841., 0.),
+        Vector2::new(841., 594.),
+        Vector2::new(0., 594.),
+    ]);
+    frame.is_closed = true;
+    doc.add_entity(EntityType::LwPolyline(frame)).unwrap();
+    let mut style = TextStyle::new("EXTERNAL");
+    style.font_file = "frame_only.shx".into();
+    doc.text_styles.add(style).unwrap();
+    let mut text = Text::with_value("ABC", Vector3::new(100., 300., 0.)).with_height(24.);
+    text.style = "EXTERNAL".into();
+    text.common.transparency = Transparency::from_percent_points(20.);
+    doc.add_entity(EntityType::Text(text)).unwrap();
+    let source = tmp.path().join("sheet.dxf");
+    DxfWriter::new(&doc).write_to_file(&source).unwrap();
+
+    let mut reference = None;
+    for mode in ["missing", "environment", "option"] {
+        let output = tmp.path().join(mode);
+        let mut cmd = hermetic_cmd();
+        cmd.current_dir(tmp.path()).args([
+            "render",
+            path_str(&source),
+            "--split-frames",
+            "--format",
+            "pdf",
+            "-o",
+            path_str(&output),
+            "--json",
+        ]);
+        if mode == "environment" {
+            cmd.env("MAIYULAO_SHX_DIR", fonts.path());
+        } else if mode == "option" {
+            cmd.arg("--shx-dir").arg(fonts.path());
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{mode}: {result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["frame_count"], 1, "{mode}: {report}");
+        let item = &report["items"][0];
+        let jpg = std::fs::read(item["jpg_path"].as_str().unwrap()).unwrap();
+        if mode == "environment" {
+            reference = Some(jpg);
+        } else if mode == "option" {
+            assert!(
+                reference.as_ref() == Some(&jpg),
+                "JPG differs from environment"
+            );
+        }
+        let strokes = [&item["pdf_path"], &report["combined_pdf_path"]].map(|path| {
+            let page = pdf_paints(Path::new(path.as_str().unwrap()));
+            page.strokes.contains(&204)
+        });
+        let missing = report["pdf_degraded_reasons"]
+            .as_array()
+            .is_some_and(|reasons| {
+                reasons
+                    .iter()
+                    .any(|reason| reason == "missing_shx_fonts(1)")
+            });
+        assert_eq!(strokes, [mode != "missing"; 2], "{mode}: {report}");
+        assert_eq!(missing, mode == "missing", "{mode}: {report}");
+    }
+}
