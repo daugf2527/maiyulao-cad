@@ -34,6 +34,8 @@
 
 https://github.com/user-attachments/assets/04b0af93-0294-40e9-92b3-a1fdfdd9d2da
 
+**WebUI 实录 55 秒**：不装 AutoCAD，网页里直接看 DWG 图纸，右边自动算量。这里播放不了（PyPI、npm、crates.io 或离线安装包）？[点这里直接看视频](https://github.com/user-attachments/assets/04b0af93-0294-40e9-92b3-a1fdfdd9d2da)。
+
 - **一句话画出 180㎡ 三室一厅户型图**，画完直接算量：[知乎视频](https://www.zhihu.com/pin/2116471745997809290)
 - **一句话把摩托车发动机拆成 6 张工程图纸**：[小红书视频](https://www.xiaohongshu.com/explore/6b21f6cc000000000f03074a)
 
