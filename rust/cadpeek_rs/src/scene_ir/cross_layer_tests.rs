@@ -90,8 +90,7 @@ fn test_unified_ir_cross_pipeline_parity_minsert_ocs_xclip_canonical() {
     t_out.value = "CLIP_OUT".to_string();
     t_out.insertion_point = Vector3::new(60.0, 60.0, 0.0);
     t_out.height = 3.0;
-    let mut l_in = Line::from_coords(10.0, 20.0, 0.0, 30.0, 20.0, 0.0);
-    l_in.common.owner_handle = br_h;
+    let l_in = Line::from_coords(10.0, 20.0, 0.0, 30.0, 20.0, 0.0);
     let _ = doc.add_entity(EntityType::Text(t1)).unwrap();
     let _ = doc.add_entity(EntityType::Text(t_out)).unwrap();
     let _ = doc.add_entity(EntityType::Line(l_in)).unwrap();
@@ -147,13 +146,28 @@ fn test_unified_ir_cross_pipeline_parity_minsert_ocs_xclip_canonical() {
             .entities
             .iter()
             .filter(|e| e.text.as_deref() == Some("CLIP_OUT"))
-            .map(|e| (e.handle, e.insert_handle_path.clone()))
+            .map(|e| (e.source_document_id, e.handle, e.insert_handle_path.clone()))
             .collect();
         keys.sort();
         keys
     };
     assert_eq!(cells(norm_canon), cells(&rich_canon));
     assert_eq!(cells(norm_canon).len(), 4);
+    let norm_line = norm_canon
+        .entities
+        .iter()
+        .find(|entity| entity.etype == "LINE" && (entity.length - 20.).abs() < 1e-9)
+        .expect("normalized line canonical row");
+    let rich_line = rich_canon
+        .entities
+        .iter()
+        .find(|entity| (entity.length - norm_line.length).abs() < 1e-9)
+        .expect("rich line canonical row");
+    assert!((rich_line.length - norm_line.length).abs() < 1e-9);
+    assert!(rich_line.geometry.is_some(), "RichSceneIR must publish line geometry");
+    let (recomputed_length, recomputed_area) = rich_line.recompute_metrics().unwrap();
+    assert!((recomputed_length - rich_line.length).abs() < 1e-9);
+    assert!((recomputed_area - rich_line.area).abs() < 1e-9);
     assert!(
         rich.clips.iter().any(|c| c.inverted),
         "rich_ir MUST preserve inverted XCLIP flag in ClipRegion (parity with scene_ir)"

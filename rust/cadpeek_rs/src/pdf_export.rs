@@ -1461,6 +1461,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     gradient,
                     ..
                 } => {
+                    let canonical_rings = prim
+                        .canonical_geometry()
+                        .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+                    let contours = canonical_rings
+                        .as_deref()
+                        .filter(|rings| !rings.is_empty())
+                        .unwrap_or(contours.as_slice());
                     let rgb_col = if *use_fill_palette {
                         pen.map_or_else(|| self.lut.resolve_fill_resolved(style.color), |p| p.0)
                     } else {
@@ -1598,6 +1605,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     }
                 }
                 RichPrimitive::WipeoutMask { polygon, .. } => {
+                    let canonical_rings = prim
+                        .canonical_geometry()
+                        .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+                    let polygon = canonical_rings
+                        .as_deref()
+                        .and_then(|rings| rings.first())
+                        .map_or(polygon.as_slice(), Vec::as_slice);
                     if polygon.len() >= 3 {
                         let raw: Vec<(f64, f64)> = polygon
                             .iter()

@@ -10,7 +10,7 @@ pub use crate::render_vello::RenderBackend;
 use crate::ctb::CtbMap;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
-    RichPrimitive, RichSceneIR, StyleEntry,
+    GradientFillMeta, RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::rot_xy;
 use acadrust::{CadDocument, Color, Handle};
@@ -2839,6 +2839,69 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         self.draw_text_styled_u(placement, rgb, clip_mask, clip_rect_opt);
     }
 
+    fn emit_filled_contours(
+        &mut self,
+        prim: &RichPrimitive,
+        contours: &[Vec<[f64; 2]>],
+        fill_rule: RichFillRule,
+        use_fill_palette: bool,
+        alpha_override: Option<u8>,
+        gradient: Option<&GradientFillMeta>,
+        style: &StyleEntry,
+        clip_mask: Option<&Mask>,
+    ) {
+        let canonical = prim
+            .canonical_geometry()
+            .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+        let contours = canonical
+            .as_deref()
+            .filter(|rings| !rings.is_empty())
+            .unwrap_or(contours);
+        let rgb = if use_fill_palette {
+            self.lut.resolve_fill_resolved(style.color)
+        } else {
+            self.lut.resolve_resolved(style.color)
+        };
+        self.fill_contours(
+            contours,
+            (rgb.0, rgb.1, rgb.2, alpha_override.unwrap_or(style.alpha)),
+            BlendMode::SourceOver,
+            fill_rule,
+            gradient,
+            clip_mask,
+        );
+    }
+
+    fn emit_wipeout_mask(
+        &mut self,
+        prim: &RichPrimitive,
+        polygon: &[[f64; 2]],
+        clip_mask: Option<&Mask>,
+    ) {
+        let canonical = prim
+            .canonical_geometry()
+            .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+        let polygon = canonical
+            .as_deref()
+            .and_then(|rings| rings.first())
+            .map_or(polygon, Vec::as_slice);
+        let (rgba, blend_mode) = if self.transparent_bg {
+            ((0, 0, 0, 255), BlendMode::DestinationOut)
+        } else if self.lut.theme == ThemeMode::Dark {
+            ((0, 0, 0, 255), BlendMode::SourceOver)
+        } else {
+            ((255, 255, 255, 255), BlendMode::SourceOver)
+        };
+        self.fill_contours(
+            std::slice::from_ref(&polygon.to_vec()),
+            rgba,
+            blend_mode,
+            RichFillRule::EvenOdd,
+            None,
+            clip_mask,
+        );
+    }
+
     pub(crate) fn emit_primitive(
         &mut self,
         prim: &RichPrimitive,
@@ -2993,40 +3056,18 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 alpha_override,
                 gradient,
                 ..
-            } => {
-                let rgb = if *use_fill_palette {
-                    self.lut.resolve_fill_resolved(style.color)
-                } else {
-                    self.lut.resolve_resolved(style.color)
-                };
-                let alpha = alpha_override.unwrap_or(style.alpha);
-                self.fill_contours(
-                    contours,
-                    (rgb.0, rgb.1, rgb.2, alpha),
-                    BlendMode::SourceOver,
-                    *fill_rule,
-                    gradient.as_deref(),
-                    clip_mask,
-                );
-            }
+            } => self.emit_filled_contours(
+                prim,
+                contours,
+                *fill_rule,
+                *use_fill_palette,
+                *alpha_override,
+                gradient.as_deref(),
+                style,
+                clip_mask,
+            ),
             RichPrimitive::WipeoutMask { polygon, .. } => {
-                // A transparent tile has no background color to paint over
-                // previous entities. Remove their covered pixels instead.
-                let (rgba, blend_mode) = if self.transparent_bg {
-                    ((0, 0, 0, 255), BlendMode::DestinationOut)
-                } else if self.lut.theme == ThemeMode::Dark {
-                    ((0, 0, 0, 255), BlendMode::SourceOver)
-                } else {
-                    ((255, 255, 255, 255), BlendMode::SourceOver)
-                };
-                self.fill_contours(
-                    std::slice::from_ref(polygon),
-                    rgba,
-                    blend_mode,
-                    RichFillRule::EvenOdd,
-                    None,
-                    clip_mask,
-                );
+                self.emit_wipeout_mask(prim, polygon, clip_mask);
             }
             RichPrimitive::RasterQuad(rq) => {
                 self.draw_raster_quad(&rq.spec, &rq.decoded, clip_mask);

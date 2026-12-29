@@ -1,5 +1,6 @@
 //! Snapshot-bound inputs for replaying a planar difference independently of extraction.
 use crate::scene_ir::{polygon_difference_components, BooleanPolygonsResult, OverlayPolygon};
+use cad_kernel::canonical_scene::{CanonicalGeometry, CanonicalPolygon};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub(crate) mod curves;
@@ -63,6 +64,15 @@ pub struct RoomAreaEvidence {
     pub wall_sources: Vec<RingSources>,
     pub island_sources: Vec<RingSources>,
     pub instances: Vec<serde_json::Value>,
+    /// The single resolved areal result consumed by measurement, rendering, and writeback.
+    /// An empty value is accepted only for decoding legacy records and is rejected before
+    /// publication by the lineage verifier.
+    #[serde(default = "empty_canonical_geometry")]
+    pub canonical_geometry: CanonicalGeometry,
+}
+
+fn empty_canonical_geometry() -> CanonicalGeometry {
+    CanonicalGeometry::Polygons { polygons: Vec::new() }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -186,6 +196,35 @@ pub(crate) fn canonicalize_island(points: &mut [[f64; 2]]) -> (usize, bool) {
 }
 
 impl RoomAreaEvidence {
+    pub(crate) fn canonical_geometry_from_polygons(polygons: &[OverlayPolygon]) -> CanonicalGeometry {
+        CanonicalGeometry::Polygons {
+            polygons: polygons
+                .iter()
+                .map(|polygon| CanonicalPolygon {
+                    exterior: polygon.exterior.clone(),
+                    holes: polygon.holes.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Recompute the immutable inputs for verification only.
+    pub fn replay_canonical(&self) -> CanonicalGeometry {
+        let result = self.replay();
+        Self::canonical_geometry_from_polygons(&result.polygons)
+    }
+
+    /// Return the stored canonical geometry. This is the only geometry used for publication.
+    #[inline]
+    pub fn canonical(&self) -> &CanonicalGeometry {
+        &self.canonical_geometry
+    }
+
+    /// Return the canonical replay metrics for verification only.
+    pub fn replay_metrics(&self) -> (f64, f64) {
+        cad_kernel::canonical_geometry_metrics(&self.replay_canonical())
+    }
+
     /// Check every coincident owner of a directly captured closed planar island.
     pub fn verify_island_inputs(&self) -> Result<usize, crate::CadError> {
         let mut owners = 0;
@@ -391,6 +430,20 @@ impl RoomAreaEvidence {
             .collect();
         polygon_difference_components(&self.subject, &clips, self.origin)
     }
+
+    pub(crate) fn overlay_polygons_from_canonical(
+        geometry: &CanonicalGeometry,
+    ) -> Vec<OverlayPolygon> {
+        geometry
+            .polygon_components()
+            .unwrap_or(&[])
+            .iter()
+            .map(|polygon| OverlayPolygon {
+                exterior: polygon.exterior.clone(),
+                holes: polygon.holes.clone(),
+            })
+            .collect()
+    }
 }
 
 /// Use the same component order for the wire report and persisted identities.
@@ -416,4 +469,64 @@ pub(crate) fn hatch_entities(
             })
         })
         .collect()
+}
+
+pub(crate) fn canonical_hatch_entities(
+    id: usize,
+    geometry: &CanonicalGeometry,
+    layer: &str,
+    scale: f64,
+) -> Vec<serde_json::Value> {
+    let Some(polygons) = geometry.polygon_components() else {
+        return Vec::new();
+    };
+    let map = |ring: &Vec<[f64; 2]>| {
+        ring.iter()
+            .map(|[x, y]| [x * scale, y * scale])
+            .collect::<Vec<_>>()
+    };
+    polygons
+        .iter()
+        .enumerate()
+        .map(|(index, polygon)| {
+            serde_json::json!({
+                "type": "hatch", "pattern": "SOLID", "layer": layer,
+                "id": format!("room_{id}_part_{index}"),
+                "points": map(&polygon.exterior),
+                "holes": polygon.holes.iter().map(map).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_canonical_preserves_holes_and_metrics() {
+        let evidence = RoomAreaEvidence {
+            subject: vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]],
+            children: vec![vec![[2., 2.], [8., 2.], [8., 8.], [2., 8.]]],
+            wall_strips: Vec::new(),
+            islands: Vec::new(),
+            origin: [0., 0.],
+            layout: "Model".to_string(),
+            ucs_deg: 0.,
+            unit_to_mm: Some(1.),
+            doc_id: Some("test".to_string()),
+            subject_sources: RingSources::default(),
+            child_sources: vec![RingSources::default()],
+            wall_sources: Vec::new(),
+            island_sources: Vec::new(),
+            instances: Vec::new(),
+            canonical_geometry: empty_canonical_geometry(),
+        };
+        let geometry = evidence.replay_canonical();
+        let (perimeter, area) = cad_kernel::canonical_geometry_metrics(&geometry);
+        assert!((area - 64.).abs() < 1e-9);
+        assert!((perimeter - 64.).abs() < 1e-9);
+        assert_eq!(geometry.polygon_components().unwrap()[0].holes.len(), 1);
+        assert_eq!(canonical_hatch_entities(1, &geometry, "0", 1.).len(), 1);
+    }
 }

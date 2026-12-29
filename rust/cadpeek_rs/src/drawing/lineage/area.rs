@@ -1,11 +1,11 @@
-//! A closed set of replayable differences. Only normalized inputs and the
-//! immutable output identities are persisted, never a second set of net rings.
+//! A closed set of replayable differences. Normalized inputs and the canonical
+//! resolved output are persisted together with immutable output identities.
 mod archive;
 pub(crate) mod pdf;
 mod projected;
 
 use super::{bad, storage, CadDocument, CadError, Index};
-use crate::area_evidence::{hatch_entities, RoomAreaEvidence};
+use crate::area_evidence::{canonical_hatch_entities, RoomAreaEvidence};
 use crate::drawing::{batch::Batch, build, create_verified, Drawing, MAX_DRAWING_ENTITIES};
 use crate::response_envelope::MeasureRoomsBody;
 use serde::{Deserialize, Serialize};
@@ -110,12 +110,21 @@ impl Record {
             let viewport_paths_verified = self.viewport_inputs.then(|| ev.verify_viewport_inputs()).transpose()?;
             let island_owners_verified = self.native_inputs.then(|| ev.verify_island_inputs()).transpose()?;
             let strips_verified = self.strip_inputs.then(|| ev.verify_strip_inputs()).transpose()?;
-            let net = ev.replay();
-            if net.polygons.is_empty() || !(net.area * scale.powi(2)).is_finite() || net.area <= 0.
+            let replay_geometry = ev.replay_canonical();
+            if replay_geometry != *ev.canonical() {
+                return Err(CadError::stale_source(
+                    "area evidence inputs no longer reproduce canonical geometry",
+                ));
+            }
+            let geometry = ev.canonical().clone();
+            let (canonical_perimeter, canonical_area) = cad_kernel::canonical_geometry_metrics(&geometry);
+            let polygons = RoomAreaEvidence::overlay_polygons_from_canonical(&geometry);
+            if polygons.is_empty() || !(canonical_area * scale.powi(2)).is_finite() || canonical_area <= 0.
+            || !canonical_perimeter.is_finite()
             {
                 return Err(bad("invalid area difference"));
             }
-            if entities.len().saturating_add(net.polygons.len()) > MAX_DRAWING_ENTITIES {
+            if entities.len().saturating_add(polygons.len()) > MAX_DRAWING_ENTITIES {
                 return Err(CadError::resource_limit("too many net area components"));
             }
             if let Some(input) = report {
@@ -123,26 +132,33 @@ impl Record {
                     .rooms
                     .get(i)
                     .ok_or_else(|| bad("missing measured area"))?;
-                if row["net_polygons"] != json!(net.polygons)
-                    || row["area_cad"] != json!((net.area * 100.).round() / 100.)
-                {
-                    return Err(bad("area replay differs from measured components"));
+                if row["net_polygons"] != json!(polygons) {
+                    return Err(bad(&format!(
+                        "canonical components differ from measured components (expected={}, actual={})",
+                        json!(polygons), row["net_polygons"]
+                    )));
+                }
+                if row["area_cad"] != json!((canonical_area * 100.).round() / 100.) {
+                    return Err(bad(&format!(
+                        "canonical area differs from measured area (id={}, expected={}, actual={}, components={})",
+                        item.id, (canonical_area * 100.).round() / 100., row["area_cad"], polygons.len()
+                    )));
                 }
             } else {
-                if item.outputs.len() != net.polygons.len() {
+                if item.outputs.len() != polygons.len() {
                     return Err(bad("area component count changed"));
                 }
                 rows.push(
-                    json!({"id":item.id, "area_cad":net.area, "area_mm2":net.area * scale.powi(2),
+                    json!({"id":item.id, "area_cad":canonical_area, "area_mm2":canonical_area * scale.powi(2),
                     "line_edges_verified":edges.map(|v| v.0),
                     "sampled_edges_verified":edges.map(|v| v.1),
                     "viewport_paths_verified":viewport_paths_verified,
                     "island_owners_verified":island_owners_verified,
                     "strips_verified":strips_verified,
-                    "net_polygons":net.polygons, "area_evidence":ev, "components":[]}),
+                    "net_polygons":polygons, "area_evidence":ev, "components":[]}),
                 );
             }
-            entities.extend(hatch_entities(item.id, &net.polygons, "0", scale));
+            entities.extend(canonical_hatch_entities(item.id, &geometry, "0", scale));
         }
         Ok((json!({"units":"mm","entities":entities}), rows))
     }

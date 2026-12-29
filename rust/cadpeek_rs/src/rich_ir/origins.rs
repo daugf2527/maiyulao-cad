@@ -10,7 +10,7 @@ use xxhash_rust::xxh3::Xxh3;
 #[derive(Debug, Clone, Default)]
 pub(super) struct Origins {
     paths: Vec<(usize, String, String)>,
-    pub(super) runs: Runs<(u64, usize)>,
+    pub(super) runs: Runs<(u64, usize, usize)>,
 }
 
 impl Origins {
@@ -69,7 +69,7 @@ impl PdfPrimitives {
 #[derive(Clone, Copy)]
 pub(super) enum OriginPath {
     Off,
-    Indexed(usize),
+    Indexed { path: usize, source_document_id: usize },
     Pdf {
         scope: u128,
         source: usize,
@@ -149,6 +149,12 @@ impl Sources {
         source: usize,
         xref: &crate::fidelity_ext::ResolvedXref,
     ) -> OriginPath {
+        if let OriginPath::Indexed { path, .. } = path {
+            return OriginPath::Indexed {
+                path,
+                source_document_id: source,
+            };
+        }
         let OriginPath::Pdf {
             scope,
             path: parent,
@@ -243,11 +249,11 @@ impl OriginPath {
     ) -> Self {
         match self {
             Self::Off => Self::Off,
-            Self::Indexed(parent) => {
+            Self::Indexed { path: parent, source_document_id } => {
                 index
                     .paths
                     .push((parent, ins.block_name.clone(), cell.instance_key(ins)));
-                Self::Indexed(index.paths.len())
+                Self::Indexed { path: index.paths.len(), source_document_id }
             }
             Self::Pdf {
                 scope,

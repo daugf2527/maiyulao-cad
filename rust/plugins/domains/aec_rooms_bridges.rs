@@ -84,15 +84,6 @@ pub(crate) struct WallStrip {
 }
 
 impl WallStrip {
-    pub(crate) fn contains_point(&self, p: [f64; 2], margin: f64) -> bool {
-        let t = p[0] * self.u[0] + p[1] * self.u[1];
-        let nv = p[0] * self.n[0] + p[1] * self.n[1];
-        t >= self.t_min - margin
-            && t <= self.t_max + margin
-            && nv >= self.n_min - margin
-            && nv <= self.n_max + margin
-    }
-
     pub(crate) fn geometry(&self) -> crate::area_evidence::StripGeometry {
         crate::area_evidence::StripGeometry {
             u: self.u,

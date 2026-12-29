@@ -97,6 +97,21 @@ fn overlay_polygons_perimeter(polys: &[OverlayPolygon]) -> f64 {
         .sum()
 }
 
+fn overlay_polygons_area(polys: &[OverlayPolygon]) -> f64 {
+    polys
+        .iter()
+        .map(|polygon| {
+            let exterior = contour_signed_area(&polygon.exterior).abs();
+            let holes = polygon
+                .holes
+                .iter()
+                .map(|hole| contour_signed_area(hole).abs())
+                .sum::<f64>();
+            (exterior - holes).max(0.0)
+        })
+        .sum()
+}
+
 /// Outcome of a 2D polygon Boolean difference `subject \ (⋃ clips)`.
 #[derive(Debug, Clone)]
 pub struct DifferenceOutcome {
@@ -277,7 +292,6 @@ fn shapes_to_overlay_polygons(
 ) -> (Vec<OverlayPolygon>, f64) {
     let [ox, oy] = origin;
     let mut scored: Vec<(f64, OverlayPolygon)> = Vec::with_capacity(shapes.len());
-    let mut total_area = 0.0_f64;
     for shape in shapes {
         let Some(first_ring) = shape.first() else {
             continue;
@@ -289,8 +303,6 @@ fn shapes_to_overlay_polygons(
         if net_pos <= 0.0 || !net_pos.is_finite() {
             continue;
         }
-        total_area += net_pos;
-
         let mut ext: Vec<[f64; 2]> = first_ring.iter().map(|p| [p[0] + ox, p[1] + oy]).collect();
         if contour_signed_area(first_ring) < 0.0 {
             ext.reverse();
@@ -309,7 +321,8 @@ fn shapes_to_overlay_polygons(
         scored.push((net_pos, OverlayPolygon { exterior: ext, holes }));
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let polygons = scored.into_iter().map(|(_, p)| p).collect();
+    let polygons: Vec<OverlayPolygon> = scored.into_iter().map(|(_, p)| p).collect();
+    let total_area = overlay_polygons_area(&polygons);
     (polygons, total_area)
 }
 
