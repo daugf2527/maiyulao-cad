@@ -314,15 +314,17 @@ pub fn resolve_effective_block_name_rs(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
 ) -> (String, bool) {
-    effective_block_name(doc, ins, None)
+    resolve_effective_block_name_in(doc, ins, None)
 }
 
-pub(crate) fn effective_block_name(
+/// [`resolve_effective_block_name_rs`] for a caller resolving many INSERTs of `doc`,
+/// which passes one [`cad_kernel::DynamicBlockIndex`] of `doc` for all of them.
+pub fn resolve_effective_block_name_in(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
-    owned: Option<&HashMap<Handle, Handle>>,
+    index: Option<&cad_kernel::DynamicBlockIndex>,
 ) -> (String, bool) {
-    match cad_kernel::resolve_dynamic_definition(doc, ins, owned) {
+    match cad_kernel::resolve_dynamic_definition(doc, ins, index) {
         Some(definition) => (definition.name.clone(), true),
         None => (ins.block_name.clone(), false),
     }
