@@ -108,6 +108,11 @@ pub fn instance_evidence(scene: &NormalizedScene, index: usize) -> Option<Value>
     row["scene_row"] = json!(index);
     row["source_ref"] = json!(super::LoopOrigins::source_ref(scene, index));
     row["placement"] = json!(e.spatial.as_ref().map(|s| s.matrix().0));
+    if let Some(Geometry::HatchPlane { normal, elevation }) =
+        e.spatial.as_ref().map(|s| s.geometry.as_ref())
+    {
+        row["hatch_plane"] = json!({ "normal": normal, "elevation": elevation });
+    }
     if let Some(vp) = viewport(scene, index) {
         row["viewport"] = json!({
             "handle_hex": format!("{:X}", vp.handle),

@@ -547,6 +547,29 @@ fn cli_measure_rooms_survives_domain_lexicon_ablation() {
 }
 
 #[test]
+fn hatch_instances_retain_their_object_plane_and_placement() {
+    use _rust_core::scene_ir::{build_normalized_scene_with_opts, source::instance_evidence};
+    use acadrust::entities::{BoundaryEdge, BoundaryPath, Hatch, LineEdge};
+    let mut doc = CadDocument::new();
+    let mut hatch = Hatch::solid().with_elevation(17.);
+    let mut path = BoundaryPath::external();
+    for points in [(0.,0.), (9.,0.), (9.,6.), (0.,6.), (0.,0.)].windows(2) {
+        path.add_edge(BoundaryEdge::Line(LineEdge {
+            start: Vector2::new(points[0].0, points[0].1),
+            end: Vector2::new(points[1].0, points[1].1),
+        }));
+    }
+    hatch.add_path(path);
+    doc.add_entity(EntityType::Hatch(hatch.into())).unwrap();
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let row = instance_evidence(&scene, 0).unwrap();
+    assert_eq!(row["etype"], "HATCH");
+    assert_eq!(row["hatch_plane"]["elevation"], 17.);
+    assert_eq!(row["hatch_plane"]["normal"], serde_json::json!([0.,0.,1.]));
+    assert_eq!(row["placement"].as_array().unwrap().len(), 16);
+}
+
+#[test]
 fn split_room_with_overlapping_deductions_round_trips_every_component() {
     use _rust_core::scene_ir::polygon_difference_components;
     let rect = |a, b, c, d| [[a, b], [c, b], [c, d], [a, d]];
