@@ -643,8 +643,13 @@ fn window_around_room_sample_does_not_count_the_whole_room() {
 }
 
 fn area_cli(dir: &Path, args: &[&str], success: bool) -> Value {
+    area_cli_threads(dir, args, success, "2")
+}
+
+fn area_cli_threads(dir: &Path, args: &[&str], success: bool, threads: &str) -> Value {
     let out = Command::new(BIN)
         .current_dir(dir)
+        .env("RAYON_NUM_THREADS", threads)
         .args(args)
         .arg("--json")
         .output()
@@ -694,9 +699,33 @@ fn sparse_columns_exceed_legacy_count_and_replay_as_holes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     acadrust::DxfWriter::new(&doc).write_to_file(dir.join("hall.dxf")).unwrap();
+    let measure = ["measure", "hall.dxf", "--rooms"];
+    let one = area_cli_threads(dir, &measure, true, "1");
+    assert_eq!(one, area_cli_threads(dir, &measure, true, "8"));
+    assert_self_diff(dir, "hall.dxf");
     area_cli(dir, &["measure", "hall.dxf", "--rooms", "--net-drawing", "hall.dwg"], true);
+    assert_self_diff(dir, "hall.dwg");
     let replay = area_cli(dir, &["measure", "hall.dwg", "--replay-areas"], true);
     assert_eq!(replay["areas"][0]["net_polygons"], serde_json::json!(room.net_polygons));
+    assert_eq!(replay["areas"][0]["area_mm2"].as_f64(), Some(138_500_000.0));
+    area_cli(dir, &["measure", "hall.dwg", "--replay-areas", "--evidence-pdf", "hall.pdf"], true);
+    area_cli(dir, &["render", "hall.pdf", "-o", "copy.dwg"], true);
+    for file in ["hall.pdf", "copy.dwg"] {
+        let result = area_cli_threads(dir, &["measure", file, "--replay-areas"], true, "8");
+        assert_eq!(result["components_verified"], 1);
+        for key in ["area_mm2", "net_polygons", "area_evidence"] {
+            assert_eq!(result["areas"][0][key], replay["areas"][0][key], "{file} {key}");
+        }
+    }
+    assert_self_diff(dir, "copy.dwg");
+}
+
+fn assert_self_diff(dir: &Path, file: &str) {
+    let result = area_cli(dir, &["diff", file, file], true);
+    for field in ["total_changes", "added", "removed", "modified"] {
+        assert_eq!(result[field], 0, "{file} {field}");
+    }
+    assert_eq!(result["changes"], serde_json::json!([]));
 }
 
 #[test]
