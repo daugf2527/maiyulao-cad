@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { AiStatus } from '../../../shared/chat.ts'
-import { queries } from '../../lib/queries'
+import { queries } from '../../lib/queries.ts'
 
 const LAST = 'maiyulao-ai-status'
 
@@ -18,8 +18,8 @@ function lastReady(): AiStatus | undefined {
  * Whether the AI can answer, and with which models. Asking takes a moment, so the bar first shows what was true the
  * last time (`isPlaceholderData`). Nothing may be sent before the real answer is there.
  */
-export function useStatus() {
-  const status = useQuery({ ...queries.assistant(), placeholderData: lastReady })
+export function useStatus({ enabled = true } = {}) {
+  const status = useQuery({ ...queries.assistant(), enabled, placeholderData: lastReady })
   const { data, isPlaceholderData } = status
   useEffect(() => {
     if (!data || isPlaceholderData) return

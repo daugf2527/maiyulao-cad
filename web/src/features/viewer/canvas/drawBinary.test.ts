@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { decodeDrawBinary } from './drawBinary.ts'
+import { compileBatchPath } from './drawBinaryTypes.ts'
 
 function buildSampleCdrw(): ArrayBuffer {
   const layer = new TextEncoder().encode('0')
@@ -125,8 +126,42 @@ test('decodeDrawBinary handles interleaved layer and CJK text offsets', () => {
   dv.setUint32(off, l0.length, true); off += 4
   dv.setUint32(off, strLen, true); off += 4
   dv.setUint32(off, l0.length + t0.length, true); off += 4
+  dv.setInt32(off + 8, -1, true)
   dv.setUint32(off + 12, 0xffffffff, true)
   const scene = decodeDrawBinary(buf, 'dark')
   assert.deepEqual(scene.layers, ['0', '墙体'])
   assert.equal(scene.texts[0]?.text, '轴线')
+})
+
+test('decodeDrawBinary and compileBatchPath reject out-of-bounds style/layer/coords indices', () => {
+  const te = new TextEncoder()
+  const badBatch = buildSampleCdrw()
+  const strLen = te.encode('0').length + te.encode('你好').length
+  const batchOff = 68 + strLen + ((4 - (strLen % 4)) % 4) + 8 + 24
+  new DataView(badBatch).setUint16(batchOff + 6, 9, true) // bad styleIdx
+  assert.throws(() => decodeDrawBinary(badBatch, 'dark'), /styleIdx/)
+
+  const badClip = buildSampleCdrw()
+  new DataView(badClip).setInt32(batchOff + 8, 5, true) // bad clipIdx
+  assert.throws(() => decodeDrawBinary(badClip, 'dark'), /clipIdx/)
+
+  const fakePath2D = globalThis.Path2D
+  globalThis.Path2D = class {
+    moveTo() {}
+    lineTo() {}
+    arc() {}
+    closePath() {}
+  } as unknown as typeof Path2D
+  try {
+    assert.throws(
+      () => compileBatchPath(new Uint32Array([2]), new Float32Array([0, 0])),
+      /coords out of bounds/,
+    )
+    assert.throws(
+      () => compileBatchPath(new Uint32Array([2 << 30]), new Float32Array([0, 0])),
+      /coords out of bounds/,
+    )
+  } finally {
+    globalThis.Path2D = fakePath2D
+  }
 })

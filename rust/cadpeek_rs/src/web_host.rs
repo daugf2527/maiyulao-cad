@@ -54,7 +54,7 @@ use crate::{
 const MAX_WEB_SHEET_CACHE: usize = 8;
 const MAX_WEB_PINNED_SCENES: usize = 1;
 const MAX_PINNED_SCENE_ENTITIES: usize = 250_000;
-const WEB_FAST_INSPECT_FIELDS: &str = "doc_id,active_layout,layouts,other_layouts,visible_entities,bbox,probe,missing_shx_fonts,xrefs,needs_oda_fallback,oda_fallback_reason";
+const WEB_FAST_INSPECT_FIELDS: &str = "doc_id,active_layout,layouts,other_layouts,visible_entities,bbox,probe,texts,missing_shx_fonts,xrefs,needs_oda_fallback,oda_fallback_reason";
 const WEB_INFO_INSPECT_FIELDS: &str = "doc_id,active_layout,layouts,other_layouts,visible_entities,bbox,probe,texts,title_block,design_notes,native_tables,missing_shx_fonts,xrefs,needs_oda_fallback,oda_fallback_reason";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);

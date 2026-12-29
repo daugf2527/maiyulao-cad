@@ -21,7 +21,7 @@ type Options = {
   pending: PendingEdit[]
 }
 
-const MAX_SCOPED_HANDLES = 200
+const MAX_SCOPED_HANDLES = 1000
 
 /** The colour, line type, line weight and text of the selected objects, with the changes that are still on their way. */
 export function useProperties({ docId, layout, ready, selection, history, pending }: Options) {

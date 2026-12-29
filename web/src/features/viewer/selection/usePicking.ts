@@ -4,6 +4,7 @@ import { boxAround, boxSize } from '../../../../shared/box.ts'
 import { useI18n } from '../../../i18n/useI18n.ts'
 import { api, errorText } from '../../../lib/api.ts'
 import {
+  isPickSceneLoaded,
   pickAreaOffThread,
   pickHandlesOffThread,
   pickPointOffThread,
@@ -19,6 +20,7 @@ type Options = {
   sheet: string
   hidden: ReadonlySet<string>
   pickScene?: PickSceneHandle | null
+  onPickSceneMiss?: (handle: PickSceneHandle) => void
   onFocus: Dispatch<SetStateAction<Focus | null>>
   notify: Notify
 }
@@ -26,13 +28,34 @@ type Options = {
 const isAbortError = (error: unknown) => error instanceof DOMException && error.name === 'AbortError'
 
 /** Selects as AutoCAD does: every click and box adds to the selection, and with Shift it takes away. */
-export function usePicking({ docId, sheet, hidden, pickScene = null, onFocus, notify }: Options) {
+export function usePicking({ docId, sheet, hidden, pickScene = null, onPickSceneMiss, onFocus, notify }: Options) {
   const { t } = useI18n()
   /** Goes up when the picks so far no longer count, so an answer that comes later selects nothing. */
   const round = useRef(0)
   const controllers = useRef(new Set<AbortController>())
   const [picks, setPicks] = useState({ count: 0, failed: false })
   const activeScene = pickScene && pickScene.docId === docId && pickScene.layout === sheet ? pickScene : null
+
+  const queryWithFallback = async (
+    askWorker: (scene: PickSceneHandle) => Promise<Picked>,
+    askHttp: () => Promise<Picked>,
+    filterHttp: (entities: Entity[]) => Entity[],
+  ): Promise<{ entities: Entity[]; units: Picked['units']; truncated: boolean }> => {
+    if (activeScene) {
+      if (isPickSceneLoaded(activeScene)) {
+        try {
+          return await askWorker(activeScene)
+        } catch (error) {
+          if (isAbortError(error)) throw error
+          onPickSceneMiss?.(activeScene)
+        }
+      } else {
+        onPickSceneMiss?.(activeScene)
+      }
+    }
+    const res = await askHttp()
+    return { ...res, entities: filterHttp(res.entities) }
+  }
 
   useEffect(() => {
     const active = controllers.current
@@ -45,7 +68,6 @@ export function usePicking({ docId, sheet, hidden, pickScene = null, onFocus, no
 
   const ask = async (
     makeQuestion: (signal: AbortSignal) => Promise<Picked>,
-    choose: (entities: Entity[]) => Entity[],
     take: Take,
   ) => {
     const asked = round.current
@@ -54,13 +76,12 @@ export function usePicking({ docId, sheet, hidden, pickScene = null, onFocus, no
     setPicks(({ count, failed }) => ({ count: count + 1, failed: count > 0 && failed }))
     let missed = false
     try {
-      const { entities, units, truncated } = await makeQuestion(ctrl.signal)
+      const { entities: chosen, units, truncated } = await makeQuestion(ctrl.signal)
       if (asked !== round.current) return true
-      const chosen = choose(entities)
       // A click on an empty place keeps the selection, as in AutoCAD. A tap has no Esc key, so it clears it.
       if (chosen.length > 0 || take === 'toggle') onFocus((focus) => (chosen.length > 0 ? select(focus, chosen, units, take) : null))
       missed = truncated
-      if (truncated) notify(t.selection.truncated(entities.length))
+      if (truncated) notify(t.selection.truncated(chosen.length))
       return chosen.length > 0
     } catch (error) {
       if (asked !== round.current || isAbortError(error)) return true
@@ -89,8 +110,11 @@ export function usePicking({ docId, sheet, hidden, pickScene = null, onFocus, no
       const smallest = (entities: Entity[]) =>
         entities.filter((entity) => !exclude?.has(entity.handle_hex) && touches(area, entity, hidden)).sort((a, b) => boxSize(a.bbox) - boxSize(b.bbox)).slice(0, 1)
       return ask(
-        (signal) => activeScene ? pickPointOffThread(activeScene, area, hidden, exclude, signal) : api.at(docId, sheet, area, signal),
-        activeScene ? (all) => all : smallest,
+        (signal) => queryWithFallback(
+          (scene) => pickPointOffThread(scene, area, hidden, exclude, signal),
+          () => api.at(docId, sheet, area, signal),
+          smallest,
+        ),
         touch ? 'toggle' : shift ? 'remove' : 'add',
       )
     },
@@ -98,29 +122,40 @@ export function usePicking({ docId, sheet, hidden, pickScene = null, onFocus, no
     pickArea: (box: Box, crossing: boolean, { shift }: Press) => {
       const fits = crossing ? touches : isInside
       void ask(
-        (signal) => activeScene ? pickAreaOffThread(activeScene, box, crossing, hidden, signal) : api.inside(docId, sheet, box, !crossing, signal),
-        activeScene ? (all) => all : (all) => all.filter((entity) => fits(box, entity, hidden)),
+        (signal) => queryWithFallback(
+          (scene) => pickAreaOffThread(scene, box, crossing, hidden, signal),
+          () => api.inside(docId, sheet, box, !crossing, signal),
+          (all) => all.filter((entity) => fits(box, entity, hidden)),
+        ),
         shift ? 'remove' : 'add',
       )
     },
     pickAll: (box: Box) =>
       void ask(
-        (signal) => activeScene ? pickAreaOffThread(activeScene, box, true, hidden, signal) : api.inside(docId, sheet, box, false, signal),
-        activeScene ? (all) => all : (all) => all.filter((entity) => touches(box, entity, hidden)),
+        (signal) => queryWithFallback(
+          (scene) => pickAreaOffThread(scene, box, true, hidden, signal),
+          () => api.inside(docId, sheet, box, false, signal),
+          (all) => all.filter((entity) => touches(box, entity, hidden)),
+        ),
         'replace',
       ),
     /** Returns false when none of them are there any more. */
     pickHandles: (handles: string[]) =>
       ask(
-        (signal) => activeScene ? pickHandlesOffThread(activeScene, handles, signal) : api.objects(docId, sheet, handles, signal),
-        (all) => all,
+        (signal) => queryWithFallback(
+          (scene) => pickHandlesOffThread(scene, handles, signal),
+          () => api.objects(docId, sheet, handles, signal),
+          (all) => all,
+        ),
         'replace',
       ),
     /** Reads selected objects again, after a change gave them another size. */
     refresh: async (handles: string[]) => {
-      const { entities } = activeScene
-        ? await pickHandlesOffThread(activeScene, handles)
-        : await api.objects(docId, sheet, handles)
+      const { entities } = await queryWithFallback(
+        (scene) => pickHandlesOffThread(scene, handles),
+        () => api.objects(docId, sheet, handles),
+        (all) => all,
+      )
       const fresh = new Map(entities.map((entity) => [entity.handle_hex, entity]))
       onFocus((focus) =>
         focus?.kind === 'entities' ? { ...focus, entities: focus.entities.map((entity) => fresh.get(entity.handle_hex) ?? entity) } : focus,

@@ -1,4 +1,5 @@
 import type { Vec } from '../../shared/types.ts'
+import { checkStringIndex, validateCsrStarts, validateStringEnds } from './binaryValidation.ts'
 import type { Instances, Room, Rooms } from './types.ts'
 
 const INSTANCES_MAGIC = 0x534e4943 // "CINS" little-endian
@@ -6,11 +7,13 @@ const ROOMS_MAGIC = 0x534d5243 // "CRMS" little-endian
 const BINARY_VERSION = 1
 const INSTANCES_HEADER_BYTES = 32
 const ROOMS_HEADER_BYTES = 48
-const decoder = new TextDecoder()
+const decoder = new TextDecoder('utf-8', { fatal: true })
 
-function makeStringReader(strEnds: Uint32Array, strBlob: Uint8Array) {
+function makeStringReader(strEnds: Uint32Array, strBlob: Uint8Array, label: string) {
+  validateStringEnds(strEnds, strBlob.byteLength, label)
   const cache = new Array<string | undefined>(strEnds.length)
   return (idx: number): string => {
+    checkStringIndex(idx, strEnds.length, false, label)
     const cached = cache[idx]
     if (cached !== undefined) return cached
     const start = idx === 0 ? 0 : strEnds[idx - 1]!
@@ -47,14 +50,16 @@ export function decodeInstancesBinary(buffer: ArrayBuffer): Instances {
   const meta = new Int32Array(buffer, metaOff, count * 5)
   const bboxes = new Float32Array(buffer, bboxOff, count * 4)
   const pathStarts = new Uint32Array(buffer, pstartsOff, count + 1)
+  validateCsrStarts(pathStarts, count, pathItemCount, 'Instances')
   const pathStrs = new Uint32Array(buffer, pstrsOff, pathItemCount)
-  const readStr = makeStringReader(new Uint32Array(buffer, sendsOff, sc), new Uint8Array(buffer, blobOff, blobLen))
+  const readStr = makeStringReader(new Uint32Array(buffer, sendsOff, sc), new Uint8Array(buffer, blobOff, blobLen), 'Instances')
 
   const instances: Instances['instances'] = new Array(count)
   for (let i = 0; i < count; i += 1) {
     const mo = i * 5
     const bo = i * 4
     const layerIdx = meta[mo + 3]!
+    checkStringIndex(layerIdx, sc, true, 'Instances')
     const hasBbox = meta[mo + 4]! !== 0
     const ps = pathStarts[i]!
     const pe = pathStarts[i + 1]!
@@ -105,14 +110,16 @@ export function decodeRoomsBinary(buffer: ArrayBuffer): Rooms {
   const meta = new Int32Array(buffer, metaOff, rc * 2)
   const bboxes = new Float32Array(buffer, bboxOff, rc * 4)
   const ptStarts = new Uint32Array(buffer, pstartsOff, rc + 1)
+  validateCsrStarts(ptStarts, rc, ptc, 'Rooms')
   const coords = new Float32Array(buffer, coordsOff, ptc * 2)
-  const readStr = makeStringReader(new Uint32Array(buffer, sendsOff, sc), new Uint8Array(buffer, blobOff, blobLen))
+  const readStr = makeStringReader(new Uint32Array(buffer, sendsOff, sc), new Uint8Array(buffer, blobOff, blobLen), 'Rooms')
 
   const rooms: Room[] = new Array(rc)
   for (let i = 0; i < rc; i += 1) {
     const areaM2 = areas[i * 2]!
     const areaCad = areas[i * 2 + 1]!
     const nameIdx = meta[i * 2 + 1]!
+    checkStringIndex(nameIdx, sc, true, 'Rooms')
     const bo = i * 4
     const ps = ptStarts[i]!
     const pe = ptStarts[i + 1]!

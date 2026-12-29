@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { SlidersHorizontalIcon } from 'lucide-react'
 import type { Box, Entity, ExportKind, HatchPattern, Settings } from '../../../shared/types'
 import { inInches, type NewUnits } from '../../../shared/blankSheet'
@@ -18,7 +18,9 @@ import type { AddTool, Doc, Notify, Side, Tab, Theme } from '../../lib/types'
 import { IconButton } from '../../ui/Buttons'
 import { Segments } from '../../ui/Segments'
 import { Problem, Working } from '../../ui/Status'
+import { AiMenu } from '../ask/AiMenu'
 import { RestBar } from '../ask/RestBar'
+import type { SigningIn } from '../ask/useSignIn'
 import { CheckPanel } from '../check/CheckPanel'
 import { CommandLine } from '../commands/CommandLine'
 import { OPTION_KEYS } from '../commands/options'
@@ -72,6 +74,7 @@ type Props = {
   before: Doc | null
   theme: Theme
   opening: boolean
+  signIn: SigningIn
   notify: Notify
   /** The message to show now, if any. */
   toast: ReactNode
@@ -95,7 +98,8 @@ function promptText({ prompts, options }: Messages, id: Exclude<keyof Messages['
 }
 
 /** One open drawing. It joins the viewer and the panels; the work itself is in their own folders. */
-export function Workspace({ doc, edits, before, theme, opening, notify, toast, ...actions }: Props) {
+export function Workspace({ doc, edits, before, theme, opening, signIn, notify, toast, ...actions }: Props) {
+  const queryClient = useQueryClient()
   const { t } = useI18n()
   const viewer = useRef<ViewerHandle>(null)
   const [tab, setTab] = useState<Tab>('takeoff')
@@ -146,6 +150,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
     sheet: layout,
     hidden: layers.hidden,
     pickScene: pickIndex.data ?? null,
+    onPickSceneMiss: () => void queryClient.invalidateQueries({ queryKey: ['pick', sheet.shownDoc.id, layout] }),
     onFocus: setFocus,
     notify,
   })
@@ -482,7 +487,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
 
   return (
     <div className="relative flex h-full bg-shell">
-      <Sidebar open={layersOpen} onCollapse={() => setLayersOpen(false)}>
+      <Sidebar open={layersOpen} foot={<AiMenu asRow signIn={signIn} enabled={ready} />} onCollapse={() => setLayersOpen(false)}>
         <LayersPanel
           layers={allLayers}
           paint={paint}
@@ -523,6 +528,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
               onLayer={layers.showOnly}
             />
           )}
+          ai={<AiMenu signIn={signIn} enabled={ready} />}
           exportMenu={<ExportMenu edited={edits.canSave} isNew={doc.isNew} notes={notes.written.length} saving={save.isPending} onExport={exportFile} />}
           onOpen={actions.onOpen}
           onNew={actions.onNew}
@@ -559,7 +565,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
               )}
             </ToolStrip>
             <main className="@container relative min-h-0 flex-1 overflow-hidden">
-              {(sheet.svg || sheet.rawSvg || sheet.drawBin) && sheet.drawing ? (
+              {(sheet.svg || sheet.rawSvg || sheet.drawBin) && sheet.drawing && !sheet.workerFailed ? (
                 <Viewer
                   key={layout}
                   ref={viewer}
@@ -616,6 +622,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   onDoubleClick={() => (properties.text || properties.fields.length > 0) && editText()}
                   onZoom={setZoom}
                   onRightClick={command.tool === 'select' ? undefined : command.enter}
+                  onRenderError={sheet.onRenderError}
                 />
               ) : (
                 <div className="grid size-full place-items-center bg-canvas">
@@ -709,6 +716,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                       panel={askPanel}
                       wide={askWide}
                       first={askFirst}
+                      signIn={signIn}
                       onWide={setAskWide}
                       onOpen={() => changeTab('ask')}
                       onClose={closeAsk}

@@ -69,3 +69,22 @@ test('decodeRoomsBinary round-trips CRMS v1 with RTC coordinates and nullable ar
   assert.equal(decoded.rooms[1]!.area_m2, null)
   assert.deepEqual(decoded.rooms[1]!.bbox, [0, 0, 2, 2])
 })
+
+test('panelBinary rejects out-of-bounds string offsets and CSR slices', () => {
+  const st = strTable(['A1', 'BLK'])
+  const blobOff = 32 + 20 + 16 + 8 + 0 + st.ends.length * 4
+  const buf = new ArrayBuffer(blobOff + st.len)
+  const dv = new DataView(buf)
+  dv.setUint32(0, 0x534e4943, true); dv.setUint32(4, 1, true); dv.setUint32(8, 1, true); dv.setUint32(12, 0, true)
+  dv.setUint32(16, 1, true); dv.setUint32(20, 0, true); dv.setUint32(24, st.ends.length, true); dv.setUint32(28, st.len, true)
+  ;[0, 1, 1, 99, 0].forEach((v, i) => dv.setInt32(32 + i * 4, v, true))
+  ;[0, 0].forEach((v, i) => dv.setUint32(68 + i * 4, v, true))
+  st.ends.forEach((v, i) => dv.setUint32(76 + i * 4, v, true))
+  assert.throws(() => decodeInstancesBinary(buf), /out of bounds/)
+
+  const badStarts = buf.slice(0)
+  const dv2 = new DataView(badStarts)
+  dv2.setInt32(32 + 12, -1, true)
+  dv2.setUint32(68 + 4, 99, true)
+  assert.throws(() => decodeInstancesBinary(badStarts), /out of bounds/)
+})

@@ -14,10 +14,10 @@ export type Inspect = {
     other_layouts?: { name: string }[]
     visible_entities: number
     probe: { version_code: string; file_size_bytes: number }
-    texts: { height: number }[]
-    title_block: Record<string, unknown> | null
-    design_notes: { header?: string; text: string }[]
-    native_tables: { table_title?: string; grid: (string | null)[][] }[]
+    texts?: { height: number }[]
+    title_block?: Record<string, unknown> | null
+    design_notes?: { header?: string; text: string }[]
+    native_tables?: { table_title?: string; grid: (string | null)[][] }[]
     missing_shx_fonts?: string[]
     linetype_counts?: Record<string, number>
     xrefs?: unknown[]

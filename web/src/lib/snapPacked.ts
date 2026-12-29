@@ -112,26 +112,36 @@ export function createPackedEdgeIndex(p: PackedSnapData): PackedEdgeIndex {
   const endMeta = new Uint32Array(raw, header.endMetaOffset, header.endCount * 2)
   const edgeTree = p.edgeTreeData ? Flatbush.from(p.edgeTreeData) : null
   const endTree = p.endTreeData ? Flatbush.from(p.endTreeData) : null
+  const totalEdges = header.segCount + header.arcCount
+  // Cache each materialized edge by packed index so `regionFinder` sees stable `===` identity.
+  const edgeCache = new Array<PackedIndexedEdge | undefined>(totalEdges)
 
   const materialize = (idx: number): PackedIndexedEdge => {
+    if (idx < 0 || idx >= totalEdges) throw badSnap('edge index out of bounds')
+    const cached = edgeCache[idx]
+    if (cached) return cached
+    let out: PackedIndexedEdge
     if (idx < header.segCount) {
       const c = idx * 4
       const m = idx * 2
       const [ax, ay, bx, by] = [segCoords[c]!, segCoords[c + 1]!, segCoords[c + 2]!, segCoords[c + 3]!]
-      return {
+      out = {
         a: [ax, ay], b: [bx, by], layer: segMeta[m]!, owner: segMeta[m + 1]!,
         box: [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)],
       }
+    } else {
+      const ai = idx - header.segCount
+      const c = ai * 5
+      const m = ai * 2
+      const edge = {
+        center: [arcCoords[c]!, arcCoords[c + 1]!] as [number, number],
+        radius: arcCoords[c + 2]!, start: arcCoords[c + 3]!, sweep: arcCoords[c + 4]!,
+        layer: arcMeta[m]!, owner: arcMeta[m + 1]!,
+      }
+      out = { ...edge, box: boxOf(edge) }
     }
-    const ai = idx - header.segCount
-    const c = ai * 5
-    const m = ai * 2
-    const edge = {
-      center: [arcCoords[c]!, arcCoords[c + 1]!] as [number, number],
-      radius: arcCoords[c + 2]!, start: arcCoords[c + 3]!, sweep: arcCoords[c + 4]!,
-      layer: arcMeta[m]!, owner: arcMeta[m + 1]!,
-    }
-    return { ...edge, box: boxOf(edge) }
+    edgeCache[idx] = out
+    return out
   }
 
   return {

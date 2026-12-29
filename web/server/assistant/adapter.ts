@@ -1,4 +1,4 @@
-import type { AiStatus, AiTool, ChatFile } from '../../shared/chat.ts'
+import type { AiStatus, AiTool, ChatFile, SignIn } from '../../shared/chat.ts'
 import { CliError } from '../cli/run.ts'
 
 /** A problem with the AI that the page can explain. */
@@ -20,8 +20,8 @@ export type Session = { id: string }
 export type Turn = {
   question: string
   files: ChatFile[]
-  /** Without a named service only Anthropic is allowed. */
-  service?: string
+  /** Where the person agreed to send it. The adapter must not send it anywhere else. */
+  service: string
   instructions: string
   model?: string
   effort?: string
@@ -44,6 +44,8 @@ export type Turn = {
   onSearch: (words: string) => (failed: boolean) => void
   /** Called as soon as the program names it, so a chat can also go on after an answer that was stopped. */
   onSession: (session: Session) => void
+  /** What this answer cost in US dollars, as the program estimates it. */
+  onCost: (cost: number) => void
 }
 
 /**
@@ -53,6 +55,8 @@ export type Turn = {
 export type Adapter = {
   /** Asks the AI nothing, so it costs nothing. */
   status: () => Promise<AiStatus>
+  /** Starts the program's own sign-in, and ends when the person is signed in. Throws an `AiError` when that did not work. */
+  signIn: (way: SignIn, signal: AbortSignal) => Promise<void>
   /** Ends when the answer is complete. Throws an `AiError` for a problem the page can explain. */
   answer: (turn: Turn) => Promise<void>
   /** Deletes what the program kept of the chats in this folder. It may still run when the helper stops. */

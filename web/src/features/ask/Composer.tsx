@@ -15,7 +15,7 @@ import { isSame, MAX_MENTIONS, withMentions, type Mention } from './mentions'
 import { PickList, type PickItem } from './PickList'
 import { SendButton } from './SendButton'
 import { matching, optionId, typedBefore, withQuestion } from './typed'
-import type { ModelChoice } from './useModel'
+import type { ModelChoice } from './modelChoice'
 import type { Files } from './useFiles'
 import { useExample } from './useExample'
 import { useNames } from './useNames'
@@ -134,7 +134,7 @@ export function Composer({
 
   const items = ((): PickItem[] => {
     if (list === 'model') {
-      return models.map(({ id, name, isOlder }) => ({ id, name, note: isOlder ? ask.older : undefined, checked: id === model?.id, pick: () => choice.setModel(id) }))
+      return models.map(({ id, name, isOlder }) => ({ id, name, note: isOlder ? ask.older : undefined, checked: id === model?.id, pick: () => choice.change({ model: id }) }))
     }
     if (list === 'questions') {
       const all = Object.entries(ask.questions).map(([name, question]) => ({
@@ -147,7 +147,7 @@ export function Composer({
       return matching(left, query, MAX_ROWS).map((one) => ({
         id: `${one.kind} ${one.name}`,
         name: one.name,
-        icon: createElement(KIND_ICONS[one.kind], { className: 'size-3.5' }),
+        icon: createElement(KIND_ICONS[one.kind], { className: ICON }),
         note: `${ask.kinds[one.kind]} ${count(one.count ?? 0)}`,
         pick: () => mention({ kind: one.kind, name: one.name }),
       }))
@@ -157,7 +157,7 @@ export function Composer({
       { id: 'files', name: ask.addFiles, icon: <PaperclipIcon className={ICON} />, note: ask.fileKinds, pick: () => onPickFiles() },
       { id: 'names', name: ask.addNames, icon: <AtSignIcon className={ICON} />, note: '@', pick: () => open('names') },
       { id: 'questions', name: ask.addQuestion, icon: <SlashIcon className={ICON} />, note: '/', pick: () => open('questions') },
-      { id: 'search', name: ask.steps.search, icon: <GlobeIcon className={ICON} />, checked: search, pick: () => choice.setSearch(!search) },
+      { id: 'search', name: ask.steps.search, icon: <GlobeIcon className={ICON} />, checked: search, pick: () => choice.change({ search: !search }) },
       ...(onNew ? [{ id: 'new', name: ask.startNew, icon: <SquarePenIcon className={ICON} />, pick: onNew }] : []),
     ]
   })()
@@ -254,7 +254,7 @@ export function Composer({
               />
             ))}
             {search && <Chip icon={<GlobeIcon className="size-3" />} name={ask.steps.search} hint={ask.searchOn} remove={ask.remove(ask.steps.search)} onRemove={() => {
-              choice.setSearch(false)
+              choice.change({ search: false })
               backToText()
             }} />}
           </div>
@@ -314,7 +314,7 @@ export function Composer({
         <span className="flex-1" />
         <SendButton running={running} ready={isComplete} onSend={onSend} onStop={onStop} />
       </div>
-      {list === 'effort' && model && <EffortSlider id={listId} efforts={model.efforts} effort={effort} onChange={choice.setEffort} place={place} />}
+      {list === 'effort' && model && <EffortSlider id={listId} efforts={model.efforts} effort={effort} onChange={(next) => choice.change({ effort: next ?? null })} place={place} />}
       {hasList && (
         <PickList
           id={listId}

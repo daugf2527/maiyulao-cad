@@ -46,6 +46,8 @@ export const ANTHROPIC = 'Anthropic'
 
 export type AiStatus = {
   state: 'ready' | 'missing' | 'signed-out'
+  /** Who pays: a plan of Claude, or the person for each use. Not known for another service or an older program. */
+  pays?: 'plan' | 'use'
   /** Where the AI runs when the person's own settings send it to another service, such as a company's gateway. */
   runsOn?: string
   /** What the person can choose from, as the AI program itself tells. Without a list there is no choice. */
@@ -53,6 +55,21 @@ export type AiStatus = {
   /** The one to use when the person has not chosen. */
   model?: string
 }
+
+/** The two ways to sign in. Both belong to the AI program, and the page never sees a password or a key. */
+export const SIGN_INS = ['plan', 'console'] as const
+export type SignIn = (typeof SIGN_INS)[number]
+
+/** What the person chose, for every browser on this computer. Never a password, a key or who is signed in. */
+export type AiSettings = {
+  /** The services that the person agreed to send to. */
+  agreed: string[]
+  search: boolean
+  model?: string
+  effort?: string
+}
+/** Only what changes. Null takes the choice back. */
+export type SettingsChange = { agree?: string; search?: boolean; model?: string; effort?: string | null }
 
 export type Question = {
   /** Made by the page, one for each chat. */
@@ -79,7 +96,8 @@ export type ChatEvent =
   | { type: 'request'; request: Request }
   /** The AI does not wait for a reply any more, with or without one. */
   | { type: 'request-end'; id: string; reply?: Reply }
-  | { type: 'end'; problem?: ChatProblem }
+  /** `cost` is in US dollars, as the AI program estimates it. */
+  | { type: 'end'; problem?: ChatProblem; cost?: number }
 
 /** `code` has its words in the page's languages. `message` is the English one. `resetsAt` is in milliseconds. */
 export type ChatProblem = { code: string; message: string; resetsAt?: number }

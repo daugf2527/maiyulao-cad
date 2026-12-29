@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { UnsavedDialog } from './features/edit/UnsavedDialog'
 import { useHistory } from './features/edit/useHistory'
+import { useSignIn } from './features/ask/useSignIn'
 import { StartScreen } from './features/start/StartScreen'
 import { Workspace } from './features/workspace/Workspace'
 import type { NewUnits } from '../shared/blankSheet'
@@ -117,6 +118,7 @@ export default function App() {
     role.current = as
     fileInput.current?.click()
   }
+  const signIn = useSignIn()
   const toggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark'
     localStorage.setItem('maiyulao-theme', next)
@@ -160,6 +162,7 @@ export default function App() {
           before={before}
           theme={theme}
           opening={open.isPending}
+          signIn={signIn}
           notify={notify}
           toast={toast && <Toast key={toast.id} {...toast} onClose={() => setToast(null)} />}
           onTheme={toggleTheme}

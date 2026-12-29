@@ -67,6 +67,7 @@ export function compileBatchPath(subpaths: Uint32Array, coords: Float32Array): P
     const tag = subpaths[i]!
     const kind = tag >>> 30
     if (kind === 2) {
+      if (c + 3 > coords.length) throw new Error('Invalid draw binary: circle coords out of bounds')
       const cx = coords[c]!
       const cy = coords[c + 1]!
       const r = coords[c + 2]!
@@ -75,6 +76,7 @@ export function compileBatchPath(subpaths: Uint32Array, coords: Float32Array): P
       c += 3
     } else {
       const n = tag & SUB_COUNT_MASK
+      if (c + n * 2 > coords.length) throw new Error('Invalid draw binary: polyline coords out of bounds')
       if (n >= 2) {
         path.moveTo(coords[c]!, coords[c + 1]!)
         for (let k = 1; k < n; k += 1) path.lineTo(coords[c + k * 2]!, coords[c + k * 2 + 1]!)

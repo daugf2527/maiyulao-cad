@@ -29,13 +29,14 @@ export function usePaint(options: {
   way?: Glide
   screen: Size
   hidden: ReadonlySet<string>
+  onWorkerError?: (error: Error) => void
 }) {
-  const { svg, rawSvg = null, drawBin = null, theme, showWeights, elements, view, way, screen, hidden } = options
+  const { svg, rawSvg = null, drawBin = null, theme, showWeights, elements, view, way, screen, hidden, onWorkerError } = options
   const workerActive = rawSvg !== null || drawBin !== null
   const hostRef = useRef<HTMLDivElement>(null)
   const painted = useRef<View | null>(null)
 
-  useWorkerCanvas({ hostRef, rawSvg, drawBin, theme, view, screen, hidden, showWeights })
+  useWorkerCanvas({ hostRef, rawSvg, drawBin, theme, view, screen, hidden, showWeights, onError: onWorkerError })
 
   useLayoutEffect(() => {
     if (workerActive || !svg) return

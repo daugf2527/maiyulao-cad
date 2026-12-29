@@ -1,6 +1,6 @@
 // The way of reading follows Kinemate, packages/ai/src/claude/reader.ts and read-errors.ts. Copyright 2026 Yi Xian and
 // Kinemate contributors. Licensed under the Apache License, Version 2.0. See LICENSE-APACHE in this folder.
-// Changed: reads the text piece by piece, and leaves out prices.
+// Changed: reads the text piece by piece, and has no price list.
 import type { AiTool } from '../../../shared/chat.ts'
 import type { Json } from '../../cli/run.ts'
 import { AiError } from '../adapter.ts'
@@ -25,6 +25,8 @@ export class Reader {
   /** Set when Claude Code said that the answer is complete. */
   done = false
   session?: string
+  /** In US dollars. Claude Code tells it with the last line, also when the answer failed. */
+  cost?: number
   private readonly tools: AiTool[]
   /** The pieces of the message that is being written. The whole message comes after its pieces, and must not be shown twice. */
   private message = { id: '', pieces: '', whole: '' }
@@ -118,6 +120,7 @@ export class Reader {
   }
 
   private end(line: Json) {
+    if (typeof line.total_cost_usd === 'number' && line.total_cost_usd > 0) this.cost = line.total_cost_usd
     if (!line.is_error) {
       this.done = true
       return

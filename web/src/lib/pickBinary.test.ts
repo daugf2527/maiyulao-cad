@@ -136,3 +136,17 @@ test('CPCK switches to zero-tuple flatPoints Float64Array above 250 entities', (
   assert.equal(attached[0]!.parts[0]!.flatPoints?.length, 4)
   assert.equal(attached[259]!.parts[0]!.flatPoints?.[2], 260)
 })
+
+test('CPCK rejects non-monotonic string tables and out-of-bounds indices', () => {
+  const buf = encodePickFixture('Meters', 1, [{
+    handle_hex: 'H1', etype: 'LINE', layer: '0', bbox: [0, 0, 1, 1], text: null, length: 1, area: 0,
+    parts: [{ etype: 'LINE', layer: '0', bbox: [0, 0, 1, 1], points: [[0, 0], [1, 1]], closed: false }],
+  }])
+  const badStr = buf.slice(0)
+  new DataView(badStr).setInt32(56 + 16 + 0, 999, true) // bad handle string index
+  assert.throws(() => decodePickBinary(badStr), /out of bounds/)
+
+  const badCsr = buf.slice(0)
+  new DataView(badCsr).setUint32(56 + 16 + 24 + 16 + 4, 99, true) // entPartStarts[1] > pc
+  assert.throws(() => decodePickBinary(badCsr), /out of bounds/)
+})

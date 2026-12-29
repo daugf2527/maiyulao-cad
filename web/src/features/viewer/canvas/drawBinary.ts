@@ -97,6 +97,7 @@ export function decodeDrawBinary(buffer: ArrayBuffer, theme: Theme): DrawBinaryS
   for (let i = 0; i < clipCount; i += 1) {
     ensure(12)
     const parentIdx = dv.getInt32(off, true)
+    if (parentIdx < -1 || parentIdx >= clipCount || parentIdx === i) throw badBin('clip parent out of bounds')
     const rule = dv.getUint32(off + 4, true) === 1 ? 'evenodd' : 'nonzero'
     const ringCount = dv.getUint32(off + 8, true)
     off += 12
@@ -125,7 +126,8 @@ export function decodeDrawBinary(buffer: ArrayBuffer, theme: Theme): DrawBinaryS
     off += 24
     const stroke = (flags & SF_HAS_STROKE) !== 0 ? hexOf(sRgba, theme) : null
     const fill = (flags & SF_HAS_FILL) !== 0 ? hexOf(fRgba, theme) : null
-    const dash = dashLen >= 2 && dashStart + dashLen <= dashFloatCount
+    if (dashLen > 0 && dashStart + dashLen > dashFloatCount) throw badBin('dash slice out of bounds')
+    const dash = dashLen >= 2
       ? Array.from(dashFloats.subarray(dashStart, dashStart + dashLen))
       : null
     styles[i] = {
@@ -149,6 +151,9 @@ export function decodeDrawBinary(buffer: ArrayBuffer, theme: Theme): DrawBinaryS
     const layerIdx = dv.getUint16(off + 4, true)
     const styleIdx = dv.getUint16(off + 6, true)
     const clipIdx = dv.getInt32(off + 8, true)
+    if (layerIdx >= layerCount) throw badBin('batch layerIdx out of bounds')
+    if (styleIdx >= styleCount) throw badBin('batch styleIdx out of bounds')
+    if (clipIdx < -1 || clipIdx >= clipCount) throw badBin('batch clipIdx out of bounds')
     const x0 = dv.getFloat32(off + 12, true)
     const y0 = dv.getFloat32(off + 16, true)
     const x1 = dv.getFloat32(off + 20, true)
@@ -172,6 +177,8 @@ export function decodeDrawBinary(buffer: ArrayBuffer, theme: Theme): DrawBinaryS
     const layerIdx = dv.getUint16(off + 4, true)
     const flags = dv.getUint16(off + 6, true)
     const clipIdx = dv.getInt32(off + 8, true)
+    if (layerIdx >= layerCount) throw badBin('text layerIdx out of bounds')
+    if (clipIdx < -1 || clipIdx >= clipCount) throw badBin('text clipIdx out of bounds')
     const col = hexOf(dv.getUint32(off + 12, true), theme)
     const align: CanvasTextAlign = (flags & 3) === 2 ? 'right' : (flags & 3) === 1 ? 'center' : 'left'
     texts[i] = {

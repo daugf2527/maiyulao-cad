@@ -57,7 +57,7 @@ Orange means "main action", "chosen" or "on". Do not use it as decoration. The l
 
 ## Icons
 
-- Only from `lucide-react`. Never draw one by hand. The logo is the exception.
+- Only from `lucide-react`. Never draw one by hand. There are two exceptions: our logo, and the icon of the AI in use. It is the one of the model, such as Claude, not of the program, such as Claude Code. It comes unchanged from [Lobe Icons](https://github.com/lobehub/lobe-icons), into `src/assets/ai/`. It has its own colour in the sidebar, and the colour of the icons beside it in the header. It is 12px, because it has no free edge as lucide's icons do. As long as no AI is ready, the page shows lucide's `Bot`.
 - `size-3.5` (14px) as a rule, `size-3` for small arrows, and `size-4` for the main button.
 - An icon without words needs a label: use `IconButton`.
 
@@ -101,6 +101,7 @@ A 2px orange outline. For a text field it goes around the whole field. A list ke
 | A button with only an icon | `IconButton` |
 | Tabs | `Segments` |
 | Pick one of a few, or another menu | `ChoiceMenu`, `Menu` |
+| A menu that holds more than a list | `Menu` with `dialog` |
 | A window, a small card on the drawing | `Dialog`, `FloatingCard` |
 | A name with its value | `Fact` |
 | Something that scrolls | `ScrollArea` |

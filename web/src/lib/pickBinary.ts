@@ -1,13 +1,14 @@
 import Flatbush from 'flatbush'
 import { contains, overlaps, boxSize } from '../../shared/box.ts'
 import type { Box, Entity, Part, Vec } from '../../shared/types.ts'
+import { checkStringIndex, validateCsrStarts, validateStringEnds } from './binaryValidation.ts'
 import type { Units } from './types.ts'
 
 const PICK_MAGIC = 0x4b435043 // "CPCK" little-endian
 const PICK_VERSION = 1
 const PICK_HEADER_BYTES = 56
 const FLAT_THRESHOLD = 250
-const decoder = new TextDecoder()
+const decoder = new TextDecoder('utf-8', { fatal: true })
 
 export type WirePart = Omit<Part, 'flatPoints'> & { fpOff?: number; fpLen?: number }
 export type WireEntity = Omit<Entity, 'parts'> & { parts: WirePart[] }
@@ -40,6 +41,7 @@ export type PickScene = {
 }
 
 function getStr(s: PickScene, idx: number): string {
+  checkStringIndex(idx, s.strEnds.length, false, 'Pick')
   const cached = s.strCache[idx]
   if (cached !== undefined) return cached
   const start = idx === 0 ? 0 : s.strEnds[idx - 1]!
@@ -137,16 +139,31 @@ export function decodePickBinary(buffer: ArrayBuffer): PickScene {
   const entInts = new Int32Array(buffer, intsOff, ec * 6)
   const entBbox = new Float32Array(buffer, eboxOff, ec * 4)
   const entPartStarts = new Uint32Array(buffer, epsOff, ec + 1)
+  validateCsrStarts(entPartStarts, ec, pc, 'Pick')
   const partMeta = new Uint32Array(buffer, pmOff, pc * 4)
   const partBbox = new Float32Array(buffer, pboxOff, pc * 4)
   const partPtStarts = new Uint32Array(buffer, ppsOff, pc + 1)
+  validateCsrStarts(partPtStarts, pc, ptc, 'Pick parts')
   const coords = new Float32Array(buffer, coordsOff, ptc * 2)
   const strEnds = new Uint32Array(buffer, sendsOff, sc)
+  validateStringEnds(strEnds, blobLen, 'Pick')
   const strBlob = new Uint8Array(buffer, blobOff, blobLen)
 
+  for (let ei = 0; ei < ec; ei += 1) {
+    const io = ei * 6
+    checkStringIndex(entInts[io]!, sc, false, 'Pick')
+    checkStringIndex(entInts[io + 1]!, sc, true, 'Pick')
+    checkStringIndex(entInts[io + 2]!, sc, false, 'Pick')
+    checkStringIndex(entInts[io + 3]!, sc, false, 'Pick')
+    checkStringIndex(entInts[io + 4]!, sc, true, 'Pick')
+    checkStringIndex(entInts[io + 5]!, sc, true, 'Pick')
+  }
   const tree = pc > 0 ? new Flatbush(pc, 16, Float32Array) : null
   for (let i = 0; i < pc; i += 1) {
     const o = i * 4
+    if (partMeta[o]! >= ec) throw new Error('Pick binary part entity index out of bounds')
+    checkStringIndex(partMeta[o + 1]!, sc, false, 'Pick')
+    checkStringIndex(partMeta[o + 2]!, sc, false, 'Pick')
     tree!.add(partBbox[o]!, partBbox[o + 1]!, partBbox[o + 2]!, partBbox[o + 3]!)
   }
   tree?.finish()

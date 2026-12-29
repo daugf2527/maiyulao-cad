@@ -12,7 +12,7 @@ export type WorkerIn =
 
 export type WorkerOut =
   | { type: 'ready'; generation: number }
-  | { type: 'error'; generation: number }
+  | { type: 'error'; generation: number; message: string }
   | { type: 'painted'; generation: number; seq: number; bitmap: ImageBitmap; paintedView: View; cssWidth: number; cssHeight: number }
 
 type CompiledBinClip = { path: Path2D; rule: 'evenodd' | 'nonzero'; parent: number }
@@ -74,20 +74,28 @@ function binClipChain(clips: CompiledBinClip[], idx: number): CompiledBinClip[] 
 function stepBinCompile(gen: number, initial: boolean) {
   if (gen !== currentGen || !binScene) return
   const s = binScene
-  const deadline = performance.now() + SLICE_BUDGET_MS
-  const limit = initial ? Math.min(s.batches.length, FIRST_SLICE_BATCHES) : s.batches.length
-  while (s.compileCursor < limit) {
-    const i = s.compileCursor
-    const b = s.batches[i]!
-    s.batchPaths[i] = compileBatchPath(b.subpaths, b.coords)
-    s.compileCursor += 1
-    if (!initial && (s.compileCursor & 31) === 0 && performance.now() >= deadline) break
-  }
-  if (initial || s.compileCursor >= s.batches.length) {
-    self.postMessage({ type: 'ready', generation: gen } satisfies WorkerOut)
-  }
-  if (s.compileCursor < s.batches.length) {
-    sliceTimer = setTimeout(() => stepBinCompile(gen, false), 0) as unknown as number
+  try {
+    const deadline = performance.now() + SLICE_BUDGET_MS
+    const limit = initial ? Math.min(s.batches.length, FIRST_SLICE_BATCHES) : s.batches.length
+    while (s.compileCursor < limit) {
+      const i = s.compileCursor
+      const b = s.batches[i]!
+      s.batchPaths[i] = compileBatchPath(b.subpaths, b.coords)
+      s.compileCursor += 1
+      if (!initial && (s.compileCursor & 31) === 0 && performance.now() >= deadline) break
+    }
+    if (initial || s.compileCursor >= s.batches.length) {
+      self.postMessage({ type: 'ready', generation: gen } satisfies WorkerOut)
+    }
+    if (s.compileCursor < s.batches.length) {
+      sliceTimer = setTimeout(() => stepBinCompile(gen, false), 0) as unknown as number
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.error('[canvasWorker]', err)
+    binScene = null
+    mode = 'none'
+    self.postMessage({ type: 'error', generation: gen, message } satisfies WorkerOut)
   }
 }
 
@@ -146,7 +154,8 @@ function drawBinScene(msg: Extract<WorkerIn, { type: 'paint' }>, s: BinState) {
       if (!p) continue
       const b = s.batches[id]!
       if (hidden.has(s.layers[b.layerIdx] ?? '0')) continue
-      const st = s.styles[b.styleIdx]!
+      const st = s.styles[b.styleIdx]
+      if (!st) continue
       if (!st.fill && b.x1 - b.x0 < minSpan && b.y1 - b.y0 < minSpan) continue
       switchClip(b.clipIdx)
       if (st.fill) { ctx.globalAlpha = st.fillAlpha; ctx.fillStyle = st.fill; ctx.fill(p, st.fillRule) }
@@ -170,16 +179,20 @@ function drawBinScene(msg: Extract<WorkerIn, { type: 'paint' }>, s: BinState) {
       if (nextFont !== lastFont) { ctx.font = nextFont; lastFont = nextFont }
       ctx.textAlign = t.align
       ctx.textBaseline = 'alphabetic'
-      if (Math.abs(t.rotDeg) > 0.5) {
-        ctx.save(); ctx.translate(t.rotCx, t.rotCy); ctx.rotate((t.rotDeg * Math.PI) / 180); ctx.translate(-t.rotCx, -t.rotCy)
-        if (t.textLength > 0) ctx.fillText(t.text, t.x, t.y, t.textLength); else ctx.fillText(t.text, t.x, t.y)
-        ctx.restore()
-      } else if (t.textLength > 0) ctx.fillText(t.text, t.x, t.y, t.textLength)
+      const rotated = Math.abs(t.rotDeg) > 0.5
+      if (rotated) {
+        ctx.save()
+        ctx.translate(t.rotCx, t.rotCy)
+        ctx.rotate((t.rotDeg * Math.PI) / 180)
+        ctx.translate(-t.rotCx, -t.rotCy)
+      }
+      if (t.textLength > 0) ctx.fillText(t.text, t.x, t.y, t.textLength)
       else ctx.fillText(t.text, t.x, t.y)
       if (t.underline && t.textLength > 0) {
         const sx = t.align === 'right' ? t.x - t.textLength : t.align === 'center' ? t.x - t.textLength / 2 : t.x
         ctx.fillRect(sx, t.y + t.fontSize * 0.12, t.textLength, Math.max(t.fontSize * 0.06, 0.5 / f.k))
       }
+      if (rotated) ctx.restore()
     }
   }
   switchClip(-1)
@@ -202,7 +215,13 @@ self.onmessage = (event: MessageEvent<WorkerIn>) => {
       binScene = { rtcX: d.rtcX, rtcY: d.rtcY, layers: d.layers, clips: compileBinClips(d.clips), styles: d.styles, batches: d.batches, batchPaths: new Array(d.batches.length).fill(null), texts: d.texts, tree, compileCursor: 0 }
       svgItems = []; svgClipMap = new Map()
       stepBinCompile(msg.generation, true)
-    } catch (err) { console.error('[canvasWorker]', err); binScene = null; mode = 'none'; self.postMessage({ type: 'error', generation: msg.generation } satisfies WorkerOut) }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      console.error('[canvasWorker]', err)
+      binScene = null
+      mode = 'none'
+      self.postMessage({ type: 'error', generation: msg.generation, message } satisfies WorkerOut)
+    }
     return
   }
   if (msg.type === 'load') {
@@ -216,7 +235,14 @@ self.onmessage = (event: MessageEvent<WorkerIn>) => {
         return it
       })
       self.postMessage({ type: 'ready', generation: msg.generation } satisfies WorkerOut)
-    } catch (err) { console.error('[canvasWorker]', err); svgClipMap = new Map(); svgItems = []; mode = 'none'; self.postMessage({ type: 'error', generation: msg.generation } satisfies WorkerOut) }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      console.error('[canvasWorker]', err)
+      svgClipMap = new Map()
+      svgItems = []
+      mode = 'none'
+      self.postMessage({ type: 'error', generation: msg.generation, message } satisfies WorkerOut)
+    }
     return
   }
   if (msg.generation !== currentGen || !ctx) return

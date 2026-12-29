@@ -13,6 +13,8 @@ type Options = { doc: Doc; before: Doc | null; theme: Theme; showBefore: boolean
 export function useSheet({ doc, before, theme, showBefore, needAudit = false }: Options) {
   const [layout, setLayout] = useState('auto')
   const [detailsId, setDetailsId] = useState(doc.id)
+  const [disableBinFor, setDisableBinFor] = useState<string | null>(null)
+  const [workerError, setWorkerError] = useState<{ key: string; error: Error } | null>(null)
 
   const inspect = useQuery({ ...queries.inspect(detailsId, layout), placeholderData: keepPreviousData })
   const info = inspect.data?.inspect
@@ -21,8 +23,10 @@ export function useSheet({ doc, before, theme, showBefore, needAudit = false }: 
   const enabled = sheet !== undefined
   const name = sheet ?? ''
   const shownDoc = showBefore && before ? before : doc
+  const renderKey = `${shownDoc.id}\0${name}\0${theme}`
+  const allowBinary = disableBinFor !== renderKey
 
-  const drawing = useQuery({ ...queries.drawing(shownDoc.id, name, theme), enabled })
+  const drawing = useQuery({ ...queries.drawing(shownDoc.id, name, theme, allowBinary), enabled })
   const hasPicture = drawing.data !== undefined
   // After an edit the picture comes first. The counts and checks wait for it, so they do not slow it down.
   if (detailsId !== doc.id && !drawing.isPlaceholderData) setDetailsId(doc.id)
@@ -38,7 +42,8 @@ export function useSheet({ doc, before, theme, showBefore, needAudit = false }: 
   const picture = useMemo(() => {
     try {
       if (!drawing.data) return { svg: null, rawSvg: null, drawBin: null, error: null }
-      if (drawing.data.binary && canOffscreenPaint()) {
+      if (drawing.data.binary) {
+        if (!allowBinary || !canOffscreenPaint()) return { svg: null, rawSvg: null, drawBin: null, error: null }
         return { svg: null, rawSvg: null, drawBin: drawing.data.binary, error: null }
       }
       if (drawing.data.elements >= HEAVY && canOffscreenPaint()) {
@@ -49,12 +54,20 @@ export function useSheet({ doc, before, theme, showBefore, needAudit = false }: 
     } catch (error) {
       return { svg: null, rawSvg: null, drawBin: null, error }
     }
-  }, [drawing.data, theme])
+  }, [drawing.data, theme, allowBinary])
   const layerList = useMemo(() => [...(layers.data?.groups ?? [])].sort((a, b) => b.count - a.count), [layers.data])
   const names = useMemo(() => {
     const all = [...(info?.layouts ?? []), ...(info?.other_layouts ?? [])].map((l) => l.name)
     return [...new Set(all)].sort((a, b) => Number(b === 'Model') - Number(a === 'Model'))
   }, [info])
+  const activeWorkerError = workerError?.key === renderKey ? workerError.error : null
+  const onRenderError = (error: Error) => {
+    if (picture.drawBin !== null) {
+      setDisableBinFor(renderKey)
+      return
+    }
+    setWorkerError({ key: renderKey, error })
+  }
 
   return {
     info,
@@ -78,8 +91,12 @@ export function useSheet({ doc, before, theme, showBefore, needAudit = false }: 
     snapId,
     /** A small distance that suits the size of this drawing, in world units. */
     small: drawing.data ? boxSize(drawing.data.bbox) * 0.03 : 1,
-    error: inspect.error ?? drawing.error ?? picture.error,
+    workerFailed: activeWorkerError !== null,
+    onRenderError,
+    error: inspect.error ?? drawing.error ?? picture.error ?? activeWorkerError,
     retry: () => {
+      setDisableBinFor(null)
+      setWorkerError(null)
       if (inspect.isError) return void inspect.refetch()
       void drawing.refetch()
       if (snap.isError) void snap.refetch()

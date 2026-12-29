@@ -49,13 +49,15 @@ export function useWorkerCanvas(options: {
   screen: Size
   hidden: ReadonlySet<string>
   showWeights: boolean
+  onError?: (error: Error) => void
 }) {
-  const { hostRef, rawSvg, drawBin, theme, view, screen, hidden, showWeights } = options
+  const { hostRef, rawSvg, drawBin, theme, view, screen, hidden, showWeights, onError } = options
   const active = rawSvg !== null || drawBin !== null
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const workerRef = useRef<Worker | null>(null)
   const genRef = useRef(0)
   const readyGenRef = useRef(0)
+  const erroredGenRef = useRef(0)
   const sentLoadGenRef = useRef(0)
   const seqRef = useRef(0)
   const inFlightRef = useRef(false)
@@ -64,7 +66,12 @@ export function useWorkerCanvas(options: {
   const timerRef = useRef(0)
   const paintedRef = useRef<PaintedState | null>(null)
   const viewRef = useRef<View | null>(view)
+  const onErrorRef = useRef(onError)
   const lastFlagsRef = useRef<{ hidden: ReadonlySet<string>; showWeights: boolean; screen: Size } | null>(null)
+
+  useLayoutEffect(() => {
+    onErrorRef.current = onError
+  }, [onError])
 
   const sendJob = useCallback((job: PaintJob) => {
     const worker = workerRef.current
@@ -114,6 +121,10 @@ export function useWorkerCanvas(options: {
       }
       if (msg.type === 'error') {
         inFlightRef.current = false
+        if (erroredGenRef.current !== msg.generation) {
+          erroredGenRef.current = msg.generation
+          onErrorRef.current?.(new Error(msg.message || 'Canvas worker failed'))
+        }
         return
       }
       inFlightRef.current = false
@@ -141,6 +152,13 @@ export function useWorkerCanvas(options: {
       if (pendingRef.current) sendJob(pendingRef.current)
     }
     const pendingLoad = pendingLoadRef.current
+    worker.onerror = (event) => {
+      inFlightRef.current = false
+      if (erroredGenRef.current !== genRef.current) {
+        erroredGenRef.current = genRef.current
+        onErrorRef.current?.(new Error(event.message || 'Canvas worker crashed'))
+      }
+    }
     if (pendingLoad && sentLoadGenRef.current !== pendingLoad.generation) {
       sentLoadGenRef.current = pendingLoad.generation
       postLoad(worker, pendingLoad)
