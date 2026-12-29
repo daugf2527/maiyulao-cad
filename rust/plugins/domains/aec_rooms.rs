@@ -91,34 +91,56 @@ impl RingSources {
     }
 }
 
-fn in_net_polygons(pt: [f64; 2], polygons: &[OverlayPolygon]) -> bool {
-    polygons.iter().any(|p| point_in_poly(pt, &p.exterior)
-        && !p.holes.iter().any(|h| point_in_poly(pt, h)))
-}
-
 impl VirtualRoom {
+    /// Validate that all serialized geometry projections are derived from the
+    /// same canonical result before a report leaves the extraction pipeline.
+    pub(crate) fn validate_geometry_contract(&self) -> bool {
+        let Some(geometry) = self.geometry.as_ref() else {
+            return false;
+        };
+        let Some(evidence) = self.area_evidence.as_deref() else {
+            return false;
+        };
+        if evidence.canonical() != geometry {
+            return false;
+        }
+        let polygons = RoomAreaEvidence::overlay_polygons_from_canonical(geometry);
+        if polygons.is_empty() || polygons != self.net_polygons {
+            return false;
+        }
+        let Some(primary) = geometry.polygon_components().and_then(|p| p.first()) else {
+            return false;
+        };
+        if primary.exterior != self.vertices || primary.holes != self.holes {
+            return false;
+        }
+        let (perimeter, area) = cad_kernel::canonical_geometry_metrics(geometry);
+        if !area.is_finite()
+            || !perimeter.is_finite()
+            || r2(area) != self.area_cad
+            || r2(perimeter) != self.perimeter_cad
+        {
+            return false;
+        }
+        true
+    }
+
     /// A drawing batch returns these IDs alongside the verified output handles.
     /// The identifiers are local to this report and ordered like net_polygons.
     pub fn hatch_entities(&self, layer: &str) -> Vec<serde_json::Value> {
-        self.geometry.as_ref().map_or_else(
-            || crate::area_evidence::hatch_entities(self.id, &self.net_polygons, layer, 1.),
-            |geometry| canonical_hatch_entities(self.id, geometry, layer, 1.),
-        )
+        self.geometry
+            .as_ref()
+            .map_or_else(Vec::new, |geometry| canonical_hatch_entities(self.id, geometry, layer, 1.))
     }
 
     pub(super) fn contains(&self, pt: [f64; 2]) -> bool {
-        if self.net_polygons.is_empty() {
-            return point_in_poly(pt, &self.vertices)
-                && !self.holes.iter().any(|h| point_in_poly(pt, h));
-        }
         self.geometry
             .as_ref()
             .and_then(cad_kernel::CanonicalGeometry::polygon_components)
-            .map(|polygons| polygons.iter().any(|polygon| {
+            .is_some_and(|polygons| polygons.iter().any(|polygon| {
                 point_in_poly(pt, &polygon.exterior)
                     && !polygon.holes.iter().any(|hole| point_in_poly(pt, hole))
             }))
-            .unwrap_or_else(|| in_net_polygons(pt, &self.net_polygons))
     }
 }
 
@@ -3976,6 +3998,10 @@ fn extract_rooms_on_layers_with_budget(
     for kr in kept_rooms {
         let bb = kr.bb;
         let centroid = kr.centroid;
+        let geometry = RoomAreaEvidence::canonical_geometry_from_polygons(&kr.net.polygons);
+        let canonical_polygons = geometry
+            .polygon_components()
+            .ok_or_else(|| "room overlay did not produce polygon geometry".to_string())?;
 
         // Bind interior room texts via R*-tree (excluding texts inside subtracted islands or inner cores)
         let mut inside_texts: Vec<(&RoomText, i32, f64)> = Vec::new();
@@ -3987,7 +4013,10 @@ fn extract_rooms_on_layers_with_budget(
         text_indices.sort_unstable();
         for ti in text_indices {
             let rt = &room_texts[ti];
-            if !in_net_polygons(rt.xy, &kr.net.polygons) {
+            if !canonical_polygons.iter().any(|polygon| {
+                point_in_poly(rt.xy, &polygon.exterior)
+                    && !polygon.holes.iter().any(|hole| point_in_poly(rt.xy, hole))
+            }) {
                 continue;
             }
             let sc = is_room_name_candidate(&rt.text);
@@ -3998,7 +4027,7 @@ fn extract_rooms_on_layers_with_budget(
 
         // Distance to a single component cannot resolve competing names for a compound face.
         let name = inside_texts.first().filter(|t| t.1 > 0).and_then(|best| {
-            if kr.net.polygons.len() > 1 && inside_texts.iter()
+            if canonical_polygons.len() > 1 && inside_texts.iter()
                 .any(|other| other.1 == best.1 && other.0.text.trim() != best.0.text.trim())
             {
                 ambiguous_groups += 1;
@@ -4038,10 +4067,9 @@ fn extract_rooms_on_layers_with_budget(
                     .map(|&i| RingSources::strip(&wall_strips[i])).collect(),
                 island_sources: kr.island_sources.into_iter().cloned().collect(),
                 instances: Vec::new(),
-                canonical_geometry: cad_kernel::CanonicalGeometry::Polygons { polygons: Vec::new() },
+                canonical_geometry: geometry.clone(),
         };
         evidence.bind_instances(scene_ref, doc, &wall_curves)?;
-        let geometry = RoomAreaEvidence::canonical_geometry_from_polygons(&kr.net.polygons);
         let (perimeter_cad, area_cad) = cad_kernel::canonical_geometry_metrics(&geometry);
         evidence.canonical_geometry = geometry.clone();
         let Some(primary) = kr.net.polygons.first() else { continue };
@@ -4101,6 +4129,11 @@ fn extract_rooms_on_layers_with_budget(
             },
         )
     };
+    for room in &virtual_rooms {
+        if !room.validate_geometry_contract() {
+            return Err(format!("room {} canonical geometry contract failed", room.id).into());
+        }
+    }
     let (total_m2, area_m2_unavailable_reason) =
         compute_rooms_total_m2(&virtual_rooms, unit_inferred);
 

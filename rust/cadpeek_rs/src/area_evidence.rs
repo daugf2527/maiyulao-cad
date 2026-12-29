@@ -446,31 +446,6 @@ impl RoomAreaEvidence {
     }
 }
 
-/// Use the same component order for the wire report and persisted identities.
-pub(crate) fn hatch_entities(
-    id: usize,
-    polygons: &[OverlayPolygon],
-    layer: &str,
-    scale: f64,
-) -> Vec<serde_json::Value> {
-    let map = |ring: &Vec<[f64; 2]>| {
-        ring.iter()
-            .map(|[x, y]| [x * scale, y * scale])
-            .collect::<Vec<_>>()
-    };
-    polygons
-        .iter()
-        .enumerate()
-        .map(|(index, p)| {
-            serde_json::json!({
-                "type": "hatch", "pattern": "SOLID", "layer": layer,
-                "id": format!("room_{id}_part_{index}"),
-                "points": map(&p.exterior), "holes": p.holes.iter().map(map).collect::<Vec<_>>(),
-            })
-        })
-        .collect()
-}
-
 pub(crate) fn canonical_hatch_entities(
     id: usize,
     geometry: &CanonicalGeometry,

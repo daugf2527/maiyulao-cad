@@ -1476,7 +1476,17 @@ mod tests {
             vertices: vec![[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]],
             holes: Vec::new(),
             net_polygons: Vec::new(),
-            geometry: None,
+            geometry: Some(cad_kernel::CanonicalGeometry::Polygons {
+                polygons: vec![cad_kernel::CanonicalPolygon {
+                    exterior: vec![
+                        [bb[0], bb[1]],
+                        [bb[2], bb[1]],
+                        [bb[2], bb[3]],
+                        [bb[0], bb[3]],
+                    ],
+                    holes: Vec::new(),
+                }],
+            }),
             area_evidence: None,
             virtual_bridges_used: 0,
             subtracted_islands: 0,

@@ -167,13 +167,14 @@ impl Record {
         &mut self,
         doc: &mut CadDocument,
         batch: &Batch,
-        report: &MeasureRoomsBody,
     ) -> Result<(), CadError> {
         let ids = Index::persisted(doc)?.ok_or_else(|| bad("missing output lineage"))?;
-        for (item, room) in self.areas.iter_mut().zip(&report.rooms) {
-            let polygons = room["net_polygons"]
-                .as_array()
-                .ok_or_else(|| bad("missing net polygons"))?;
+        for item in &mut self.areas {
+            let polygons = item
+                .area_evidence
+                .canonical()
+                .polygon_components()
+                .ok_or_else(|| bad("canonical area geometry is not polygonal"))?;
             for i in 0..polygons.len() {
                 let h = batch
                     .reference(&format!("room_{}_part_{i}", item.id))
@@ -194,7 +195,7 @@ pub fn export_net_drawing(
     let mut record = Record::from_report(file, report)?;
     let (spec, _) = record.reconstruct(Some(report))?;
     let mut receipt = create_verified(&spec, out, None, |doc, batch| {
-        record.attach(doc, batch, report)
+        record.attach(doc, batch)
     })?;
     receipt["source_doc_id"] = json!(record.source_doc_id);
     receipt["degraded"] = json!(record.degraded);
