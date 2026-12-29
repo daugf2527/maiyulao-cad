@@ -237,11 +237,11 @@ def measure_drawing(
             "bbox": _extract_bbox(ins.get("bbox")),
         }
 
-    # 2. crop -o <jpg> --max-px 960 --max-kb 120 --labels-json <lbl.json> --json
+    # 2. render -o <jpg> --max-px 960 --max-kb 120 --labels-json <lbl.json> --json
     ok_crop, crop_raw, err_crop = _run_json_cmd(
         [
             bin_path,
-            "crop",
+            "render",
             str(drawing_path),
             "-o",
             str(jpg_path),
@@ -281,9 +281,10 @@ def measure_drawing(
             "text_drawn": int(crop_raw.get("text_drawn") or 0),
         }
 
-    # 3. svg -o <svg> --json
+    # 3. render -o <svg> --format svg --json
     ok_svg, svg_raw, err_svg = _run_json_cmd(
-        [bin_path, "svg", str(drawing_path), "-o", str(svg_path), "--json"], timeout_s
+        [bin_path, "render", str(drawing_path), "-o", str(svg_path), "--format", "svg", "--json"],
+        timeout_s,
     )
     if not ok_svg or not svg_path.is_file():
         msg = err_svg or "svg output missing"
@@ -297,9 +298,10 @@ def measure_drawing(
             "text_elements": int(svg_raw.get("text_elements") or 0),
         }
 
-    # 4. pdf -o <pdf> --json
+    # 4. render -o <pdf> --format pdf --json
     ok_pdf, pdf_raw, err_pdf = _run_json_cmd(
-        [bin_path, "pdf", str(drawing_path), "-o", str(pdf_path), "--json"], timeout_s
+        [bin_path, "render", str(drawing_path), "-o", str(pdf_path), "--format", "pdf", "--json"],
+        timeout_s,
     )
     if not ok_pdf or not pdf_path.is_file():
         msg = err_pdf or "pdf output missing"

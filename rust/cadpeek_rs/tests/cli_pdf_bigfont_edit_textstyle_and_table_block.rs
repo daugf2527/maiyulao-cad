@@ -122,7 +122,7 @@ return { ok: true };
 
     let cad_dir = ws.join("frames_cad");
     let frames_out = cli(&[
-        "frames",
+        "render",
         pdf_path.to_str().unwrap(),
         "--export-cad-dir",
         cad_dir.to_str().unwrap(),
