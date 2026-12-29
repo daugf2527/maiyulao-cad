@@ -62,7 +62,7 @@ impl DrawingScaleContext {
         doc: &CadDocument,
         ents: &[&EntityType],
         layer_states: &HashMap<String, LayerState>,
-        blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+        blk_bboxes: &crate::geometry_core::BlockBounds,
     ) -> Self {
         let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len().min(4096));
         for &e in ents {

@@ -195,10 +195,15 @@ pub fn effective_wrap_width(m: &MText, linked_column_width: Option<f64>) -> f64 
     }
 }
 
+/// Column width of each linked continuation `MTEXT` of one document. A null handle never links,
+/// and a handle means nothing in another document, so an XREF needs its own map.
+pub type LinkedColumnWidths = HashMap<Handle, f64>;
+
 /// Map linked continuation `MTEXT` handles (from `ACAD_MTEXT_COLUMNS_BEGIN`
 /// .. `ACAD_MTEXT_COLUMNS_END` in a lead entity's `"ACAD"` XDATA) to the
-/// lead entity's single-column width.
-pub fn collect_linked_mtext_column_widths(doc: &CadDocument) -> HashMap<Handle, f64> {
+/// lead entity's single-column width. Reads the whole drawing: call it once per document,
+/// never per entity.
+pub fn collect_linked_mtext_column_widths(doc: &CadDocument) -> LinkedColumnWidths {
     let mut out = HashMap::new();
     for entity in doc.entities() {
         let EntityType::MText(m) = entity else { continue };

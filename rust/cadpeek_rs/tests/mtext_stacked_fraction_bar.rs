@@ -439,7 +439,11 @@ fn dimfrac_dimensions_draw_fraction_bars_and_keep_bounds_consistent() {
         let decode_ctx = _rust_core::decode_ctx::DocDecodeCtx::from_doc(&saved, Some(&out));
         let corners = cad_scene_ir::mtext_visual_corners_2d(
             mtext,
-            cad_scene_ir::TextSource { doc: &saved, decode: &decode_ctx },
+            cad_scene_ir::TextSource {
+                doc: &saved,
+                decode: &decode_ctx,
+                linked_columns: &cad_scene_ir::mtext_layout::LinkedColumnWidths::new(),
+            },
         )
         .expect("mtext visual corners");
         for (cx, cy) in corners {

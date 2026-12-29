@@ -337,7 +337,7 @@ impl<'a> BuildCtx<'a> {
     }
 
     pub(super) fn visit_text(&mut self, t: &Text, leaf: LeafVisitCtx<'_>) -> Option<[f64; 4]> {
-        let font = resolve_style_font(self.style_fonts, &t.style);
+        let font = resolve_style_font(&self.text_tables.style_fonts, &t.style);
         let txt = self
             .decode_ctx
             .resolve_entity_field_text(self.doc, t.common.xdictionary_handle, font)
@@ -389,14 +389,23 @@ impl<'a> BuildCtx<'a> {
         Some(bbox)
     }
 
+    /// Document that owns the entities being visited: the host, or the XREF the walk is in.
+    pub(super) fn text_source(&self) -> crate::TextSource<'_> {
+        crate::TextSource {
+            doc: self.doc,
+            decode: &self.decode_ctx,
+            linked_columns: &self.text_tables.linked_columns,
+        }
+    }
+
     pub(super) fn visit_mtext(&mut self, m: &MText, leaf: LeafVisitCtx<'_>) -> Option<[f64; 4]> {
-        let font = resolve_style_font(self.style_fonts, &m.style);
+        let font = resolve_style_font(&self.text_tables.style_fonts, &m.style);
         let field = self
             .decode_ctx
             .resolve_entity_field_text(self.doc, m.common.xdictionary_handle, font)
             .filter(|s| s != "####");
         let value = field.as_deref().unwrap_or(&m.value);
-        let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
+        let source = self.text_source();
         let bounds = crate::mtext_value_corners_2d(m, value, source, font);
         let txt = field.unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
         if txt.is_empty() {
@@ -462,7 +471,7 @@ impl<'a> BuildCtx<'a> {
         if att.flags.invisible {
             return None;
         }
-        let font = resolve_style_font(self.style_fonts, &att.text_style);
+        let font = resolve_style_font(&self.text_tables.style_fonts, &att.text_style);
         let txt = self.decode_ctx.extract_attrib_text(self.doc, att, font);
         if txt.is_empty() {
             return None;
@@ -520,7 +529,7 @@ impl<'a> BuildCtx<'a> {
             Ok(value) => value,
             Err(_) => return None,
         };
-        let font = resolve_style_font(self.style_fonts, &attdef.text_style);
+        let font = resolve_style_font(&self.text_tables.style_fonts, &attdef.text_style);
         let txt = self
             .decode_ctx
             .extract_attdef_text(self.doc, attdef, font, raw_val);
@@ -1597,7 +1606,7 @@ mod tests {
         let layers = LayerTable::from_layer_states(&layer_states);
         let xclip = build_xclip_index(&doc);
         let sort_index = cad_kernel::SortOrderIndex::build(&doc);
-        let style_fonts = HashMap::new();
+        let text_tables = TextTables::default();
         let xrefs = HashMap::new();
         let mut surfaces = crate::explode::SurfaceCache::new();
         let mut definitions = spatial::Definitions::default();
@@ -1623,7 +1632,7 @@ mod tests {
             xclip: &xclip,
             model_clips: &mut model_clips,
             sort_index: &sort_index,
-            style_fonts: &style_fonts,
+            text_tables: &text_tables,
             xrefs: &xrefs,
             xref_failures: None,
             xref_issues: &mut xref_issues,

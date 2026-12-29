@@ -46,7 +46,7 @@ use crate::{
 };
 use crate::geometry_core::{
     compute_smart_bbox_unrounded_with_kinds, compute_smart_bbox_with_stats_and_kinds,
-    is_text_like_entity,
+    is_text_like_entity, BlockBounds, TextSource,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -87,7 +87,7 @@ pub struct PreparedLayout<'a> {
     pub block_record_handle: Handle,
     pub ucs_deg: f64,
     pub layer_states: HashMap<String, LayerState>,
-    pub blk_bboxes: HashMap<String, (f64, f64, f64, f64)>,
+    pub blk_bboxes: BlockBounds,
     pub xclip_index: crate::scene_ir::XClipIndex,
     pub resolved_xrefs: Vec<ResolvedXref>,
     pub sort_index: SortOrderIndex<'a>,
@@ -113,7 +113,7 @@ struct CachedPreparedArtifact {
     block_record_handle: Handle,
     ucs_deg: f64,
     layer_states: HashMap<String, LayerState>,
-    blk_bboxes: HashMap<String, (f64, f64, f64, f64)>,
+    blk_bboxes: BlockBounds,
     xclip_index: crate::scene_ir::XClipIndex,
     resolved_xrefs: Vec<ResolvedXref>,
     visible_entities: usize,
@@ -606,7 +606,7 @@ struct BboxScanCtx<'a> {
     doc: &'a CadDocument,
     layer_states: &'a HashMap<String, LayerState>,
     xclip_index: &'a crate::scene_ir::XClipIndex,
-    blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    blk_bboxes: &'a BlockBounds,
     xref_names_lower: &'a HashSet<String>,
     rot: Rotation2D,
 }
@@ -633,6 +633,8 @@ fn expand_sparse_inserts_into_boxes(
         xref_names_lower,
         rot: Rotation2D { do_rot, cos_a, sin_a },
     } = *ctx;
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let source = TextSource { doc, decode: &decode, linked_columns: &blk_bboxes.linked_columns };
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
@@ -655,7 +657,7 @@ fn expand_sparse_inserts_into_boxes(
             if xclip_index.get(ins).is_none() {
                 let before = expanded.len();
                 expand_insert_boxes_for_smart_bbox(
-                    doc,
+                    source,
                     ins,
                     layer_states,
                     cos_a,
@@ -837,7 +839,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     raw_layout: &str,
     ents: &[&'a EntityType],
     layer_states: &HashMap<String, LayerState>,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    blk_bboxes: &BlockBounds,
     xclip_index: &crate::scene_ir::XClipIndex,
     cos_a: f64,
     sin_a: f64,
@@ -6166,7 +6168,7 @@ fn normalize_layout<'a>(
         xclip_index: Arc::new(prepared.xclip_index.clone()),
         anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
         lt_by_handle: Arc::new(lt_by_handle),
-        linked_mtext_col_widths: Arc::new(super::text_layout::collect_linked_mtext_column_widths(doc)),
+        linked_mtext_col_widths: Arc::clone(&prepared.blk_bboxes.linked_columns),
         complex_linetypes: Arc::new(complex_linetypes),
         merged_linetypes: linetypes,
         in_xref: false,

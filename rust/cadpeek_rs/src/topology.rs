@@ -8,6 +8,7 @@
 
 use crate::pdf_export::{export_diff_redline_pdf, export_pdf_frames};
 use crate::doc_loader::load_cached_doc;
+use crate::geometry_core::BlockBounds;
 use crate::render::{render_file_ex, render_file_with_revclouds};
 use crate::scene_ir::{OwnLineweight, OwnProperties};
 use crate::{
@@ -3034,8 +3035,9 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &hh.to_le_bytes());
         }
         _ => {
+            // MTEXT, DIMENSION and INSERT have their own arms, so nothing here needs block bounds.
             if let Some((x0, y0, x1, y1)) =
-                entity_bbox_rotated(doc, e, &HashMap::new(), 1.0, 0.0, false)
+                entity_bbox_rotated(doc, e, &BlockBounds::default(), 1.0, 0.0, false)
             {
                 hash_i64(&mut h, q(x0));
                 hash_i64(&mut h, q(y0));

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::decode_ctx;
 use crate::dimensions_scale::{DimItem, GeomAnchorEntry, NativeTableItem};
-use crate::geometry_core::{compute_block_bboxes_with_xclip, TextItem};
+use crate::geometry_core::{compute_block_bboxes_with_xclip, BlockBounds, TextItem};
 use crate::render;
 #[cfg(test)]
 use crate::scene_ir::SceneMat2D;
@@ -115,7 +115,7 @@ pub(crate) struct DocViewContext<'a> {
     pub layer_states: HashMap<String, LayerState>,
     pub text_styles: HashMap<String, (f64, f64)>,
     pub text_style_fonts: HashMap<String, (String, String)>,
-    pub blk_bboxes: HashMap<String, (f64, f64, f64, f64)>,
+    pub blk_bboxes: BlockBounds,
     pub xclip_index: crate::scene_ir::XClipIndex,
     pub sort_index: crate::rich_ir::SortOrderIndex<'a>,
     pub anno_active_scale_name: String,
