@@ -1186,6 +1186,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             let pen = self.geometric_pen(rgb_col, *constant_width_world, alpha_f);
             self.emit_polyline(pts, *closed, pen);
         } else {
+            let lineweight = stroke(*width_mul);
             let w = if *constant_width_world > 1e-6 {
                 let world = (*constant_width_world * self.vp.scale) as f32;
                 if pen.is_some() {
@@ -1195,7 +1196,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     world.clamp(base_lw, max_pt)
                 }
             } else {
-                stroke(*width_mul)
+                lineweight
             };
             let arc = pdf.arcs.binary_search_by_key(&index, |entry| entry.0).ok()
                 .and_then(|i| self.vp.circular_path(pdf.arcs[i].1));
@@ -1203,11 +1204,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 || cad_kernel::geom2d::polyline_perimeter(pts, *closed) * self.vp.scale,
                 |(_, length)| *length,
             );
+            // A dashed pen uses butt caps, so a polyline width never closes a
+            // gap. Judge gaps by the lineweight, as PNG and SVG do (#1046).
             let dash = self.resolve_dash(
                 style,
                 *force_solid,
                 *explicit_dash_px,
-                w,
+                lineweight,
                 length,
             );
             if let Some((path, _)) = arc {

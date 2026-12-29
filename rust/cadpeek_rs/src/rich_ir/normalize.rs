@@ -3806,9 +3806,7 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
-                let is_dashed = !lt_name.is_empty()
-                    && !lt_name.eq_ignore_ascii_case("continuous")
-                    && !lt_name.eq_ignore_ascii_case("bylayer");
+                let is_dashed = !crate::render::is_solid_linetype_name(lt_name);
                 let stroke_width = wide_dash::stroke_width(lp, is_dashed);
                 if let Some(max_w) = lwpolyline_filled_vertex_width(lp) {
                     // An unevenly scaled line is outlined in its own plane, then both edges move.

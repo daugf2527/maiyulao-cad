@@ -1470,6 +1470,12 @@ fn solid_linetype(name: &str) -> bool {
     matches!(name, "" | "continuous" | "continous" | "solid" | "bylayer" | "byblock")
 }
 
+/// Whether a name draws solid before any `LTYPE` lookup, with the same
+/// spellings and xref prefixes as `resolve_linetype_pattern`.
+pub(crate) fn is_solid_linetype_name(name: &str) -> bool {
+    solid_linetype(&strip_linetype_xref_prefix(name).to_ascii_lowercase())
+}
+
 fn name_fallback_dash_px(lt_lower: &str, scale: f32) -> DashPattern {
     let base = strip_linetype_xref_prefix(lt_lower);
     if solid_linetype(base) {

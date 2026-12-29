@@ -151,3 +151,105 @@ fn tapered_solid_definitions_are_distinct_from_an_unknown_linetype() {
         }
     }
 }
+
+#[test]
+fn uniform_width_ignores_only_the_open_end_vertex() {
+    let polyline = |closed: bool| {
+        let mut lp = LwPolyline::from_points(vec![
+            Vector2::new(0., 0.),
+            Vector2::new(40., 0.),
+            Vector2::new(40., 40.),
+        ]);
+        lp.is_closed = closed;
+        for v in &mut lp.vertices {
+            v.start_width = 5.;
+            v.end_width = 5.;
+        }
+        // An open polyline never draws this width; a closed one draws it on the closing edge.
+        lp.vertices[2].start_width = 9.;
+        lp.vertices[2].end_width = 9.;
+        dashed_scene(EntityType::LwPolyline(lp))
+    };
+    let open = polyline(false);
+    assert!(
+        matches!(
+            open.primitives.as_slice(),
+            [RichPrimitive::StrokePolyline { constant_width_world, .. }] if *constant_width_world == 5.
+        ),
+        "{:?}",
+        open.primitives
+    );
+    let closed = polyline(true);
+    let [RichPrimitive::FilledContours { contours, .. }] = closed.primitives.as_slice() else {
+        panic!("a closed taper must cut its dashes, got {:?}", closed.primitives);
+    };
+    assert!(contours.len() > 1, "{contours:?}");
+    assert!(closed.canonical_scene().diagnostics.degraded_reasons.is_empty());
+}
+
+#[test]
+fn tapered_dash_phase_continues_around_a_corner() {
+    // 7 units along x, then 33 along y. The first dash turns the corner and
+    // ends at arc length 12; the second covers 20 to 32.
+    let mut lp = LwPolyline::from_points(vec![
+        Vector2::new(0., 0.),
+        Vector2::new(7., 0.),
+        Vector2::new(7., 33.),
+    ]);
+    lp.vertices[0].start_width = 2.;
+    lp.vertices[0].end_width = 2.7;
+    lp.vertices[1].start_width = 2.7;
+    lp.vertices[1].end_width = 6.;
+    let ir = dashed_scene(EntityType::LwPolyline(lp));
+    assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty());
+    let [RichPrimitive::FilledContours { contours, .. }] = ir.primitives.as_slice() else {
+        panic!("expected dashed outlines, got {:?}", ir.primitives);
+    };
+    assert_eq!(contours.len(), 2, "{contours:?}");
+    let has = |x: f64, y: f64| {
+        contours
+            .iter()
+            .flatten()
+            .any(|p| (p[0] - x).hypot(p[1] - y) < 1e-6)
+    };
+    // Half width is 1 + s / 20 at arc length s.
+    for (x, y) in [(0., -1.), (0., 1.), (5.4, 5.), (8.6, 5.), (5., 13.), (9., 13.), (4.4, 25.), (9.6, 25.)] {
+        assert!(has(x, y), "missing edge at ({x}, {y}) in {contours:?}");
+    }
+    // Nothing is painted in the gap between arc lengths 12 and 20.
+    assert!(
+        !contours
+            .iter()
+            .flatten()
+            .any(|p| p[1] > 5. + 1e-6 && p[1] < 13. - 1e-6),
+        "{contours:?}"
+    );
+}
+
+#[test]
+fn named_solid_linetypes_keep_the_continuous_outline() {
+    let kind = |name: &str, constant: bool| {
+        let mut doc = CadDocument::new();
+        let mut lp = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(40., 0.)]);
+        if constant {
+            lp.constant_width = 5.;
+        } else {
+            lp.vertices[0].start_width = 5.;
+            lp.vertices[0].end_width = 5.;
+        }
+        lp.common.linetype = name.into();
+        doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+        let ir = build_rich_scene_ir(&doc, Path::new("wide.dxf"), "Model", false, None).unwrap();
+        assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty(), "{name}");
+        match ir.primitives.as_slice() {
+            [RichPrimitive::FilledContours { contours, .. }] => contours.len(),
+            other => panic!("{name}: expected the continuous outline, got {other:?}"),
+        }
+    };
+    for constant in [true, false] {
+        let continuous = kind("CONTINUOUS", constant);
+        for name in ["SOLID", "Continous", "XREF|CONTINUOUS", "XREF$0$CONTINUOUS", "ByBlock"] {
+            assert_eq!(kind(name, constant), continuous, "{name}");
+        }
+    }
+}

@@ -1,0 +1,301 @@
+diff --git a/rust/cadpeek_rs/src/pdf_export.rs b/rust/cadpeek_rs/src/pdf_export.rs
+index ff9853f..283409f 100644
+--- a/rust/cadpeek_rs/src/pdf_export.rs
++++ b/rust/cadpeek_rs/src/pdf_export.rs
+@@ -1186,6 +1186,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
+             let pen = self.geometric_pen(rgb_col, *constant_width_world, alpha_f);
+             self.emit_polyline(pts, *closed, pen);
+         } else {
++            let lineweight = stroke(*width_mul);
+             let w = if *constant_width_world > 1e-6 {
+                 let world = (*constant_width_world * self.vp.scale) as f32;
+                 if pen.is_some() {
+@@ -1195,7 +1196,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
+                     world.clamp(base_lw, max_pt)
+                 }
+             } else {
+-                stroke(*width_mul)
++                lineweight
+             };
+             let arc = pdf.arcs.binary_search_by_key(&index, |entry| entry.0).ok()
+                 .and_then(|i| self.vp.circular_path(pdf.arcs[i].1));
+@@ -1203,11 +1204,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
+                 || cad_kernel::geom2d::polyline_perimeter(pts, *closed) * self.vp.scale,
+                 |(_, length)| *length,
+             );
++            // A dashed pen uses butt caps, so a polyline width never closes a
++            // gap. Judge gaps by the lineweight, as PNG and SVG do (#1046).
+             let dash = self.resolve_dash(
+                 style,
+                 *force_solid,
+                 *explicit_dash_px,
+-                w,
++                lineweight,
+                 length,
+             );
+             if let Some((path, _)) = arc {
+diff --git a/rust/cadpeek_rs/src/render.rs b/rust/cadpeek_rs/src/render.rs
+index b135d26..e63264a 100644
+--- a/rust/cadpeek_rs/src/render.rs
++++ b/rust/cadpeek_rs/src/render.rs
+@@ -1470,6 +1470,12 @@ fn solid_linetype(name: &str) -> bool {
+     matches!(name, "" | "continuous" | "continous" | "solid" | "bylayer" | "byblock")
+ }
+ 
++/// Whether a name draws solid before any `LTYPE` lookup, with the same
++/// spellings and xref prefixes as `resolve_linetype_pattern`.
++pub(crate) fn is_solid_linetype_name(name: &str) -> bool {
++    solid_linetype(&strip_linetype_xref_prefix(name).to_ascii_lowercase())
++}
++
+ fn name_fallback_dash_px(lt_lower: &str, scale: f32) -> DashPattern {
+     let base = strip_linetype_xref_prefix(lt_lower);
+     if solid_linetype(base) {
+diff --git a/rust/cadpeek_rs/src/rich_ir/normalize.rs b/rust/cadpeek_rs/src/rich_ir/normalize.rs
+index b49bd6b..95550c8 100644
+--- a/rust/cadpeek_rs/src/rich_ir/normalize.rs
++++ b/rust/cadpeek_rs/src/rich_ir/normalize.rs
+@@ -3806,9 +3806,7 @@ impl<'a> RichBuildCtx<'a> {
+                 else {
+                     return self.skip_entity(e, "insufficient_polyline_geometry");
+                 };
+-                let is_dashed = !lt_name.is_empty()
+-                    && !lt_name.eq_ignore_ascii_case("continuous")
+-                    && !lt_name.eq_ignore_ascii_case("bylayer");
++                let is_dashed = !crate::render::is_solid_linetype_name(lt_name);
+                 let stroke_width = wide_dash::stroke_width(lp, is_dashed);
+                 if let Some(max_w) = lwpolyline_filled_vertex_width(lp) {
+                     // An unevenly scaled line is outlined in its own plane, then both edges move.
+diff --git a/rust/cadpeek_rs/src/rich_ir/normalize/wide_dash_tests.rs b/rust/cadpeek_rs/src/rich_ir/normalize/wide_dash_tests.rs
+index 9042e95..8767ea2 100644
+--- a/rust/cadpeek_rs/src/rich_ir/normalize/wide_dash_tests.rs
++++ b/rust/cadpeek_rs/src/rich_ir/normalize/wide_dash_tests.rs
+@@ -151,3 +151,105 @@ fn tapered_solid_definitions_are_distinct_from_an_unknown_linetype() {
+         }
+     }
+ }
++
++#[test]
++fn uniform_width_ignores_only_the_open_end_vertex() {
++    let polyline = |closed: bool| {
++        let mut lp = LwPolyline::from_points(vec![
++            Vector2::new(0., 0.),
++            Vector2::new(40., 0.),
++            Vector2::new(40., 40.),
++        ]);
++        lp.is_closed = closed;
++        for v in &mut lp.vertices {
++            v.start_width = 5.;
++            v.end_width = 5.;
++        }
++        // An open polyline never draws this width; a closed one draws it on the closing edge.
++        lp.vertices[2].start_width = 9.;
++        lp.vertices[2].end_width = 9.;
++        dashed_scene(EntityType::LwPolyline(lp))
++    };
++    let open = polyline(false);
++    assert!(
++        matches!(
++            open.primitives.as_slice(),
++            [RichPrimitive::StrokePolyline { constant_width_world, .. }] if *constant_width_world == 5.
++        ),
++        "{:?}",
++        open.primitives
++    );
++    let closed = polyline(true);
++    let [RichPrimitive::FilledContours { contours, .. }] = closed.primitives.as_slice() else {
++        panic!("a closed taper must cut its dashes, got {:?}", closed.primitives);
++    };
++    assert!(contours.len() > 1, "{contours:?}");
++    assert!(closed.canonical_scene().diagnostics.degraded_reasons.is_empty());
++}
++
++#[test]
++fn tapered_dash_phase_continues_around_a_corner() {
++    // 7 units along x, then 33 along y. The first dash turns the corner and
++    // ends at arc length 12; the second covers 20 to 32.
++    let mut lp = LwPolyline::from_points(vec![
++        Vector2::new(0., 0.),
++        Vector2::new(7., 0.),
++        Vector2::new(7., 33.),
++    ]);
++    lp.vertices[0].start_width = 2.;
++    lp.vertices[0].end_width = 2.7;
++    lp.vertices[1].start_width = 2.7;
++    lp.vertices[1].end_width = 6.;
++    let ir = dashed_scene(EntityType::LwPolyline(lp));
++    assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty());
++    let [RichPrimitive::FilledContours { contours, .. }] = ir.primitives.as_slice() else {
++        panic!("expected dashed outlines, got {:?}", ir.primitives);
++    };
++    assert_eq!(contours.len(), 2, "{contours:?}");
++    let has = |x: f64, y: f64| {
++        contours
++            .iter()
++            .flatten()
++            .any(|p| (p[0] - x).hypot(p[1] - y) < 1e-6)
++    };
++    // Half width is 1 + s / 20 at arc length s.
++    for (x, y) in [(0., -1.), (0., 1.), (5.4, 5.), (8.6, 5.), (5., 13.), (9., 13.), (4.4, 25.), (9.6, 25.)] {
++        assert!(has(x, y), "missing edge at ({x}, {y}) in {contours:?}");
++    }
++    // Nothing is painted in the gap between arc lengths 12 and 20.
++    assert!(
++        !contours
++            .iter()
++            .flatten()
++            .any(|p| p[1] > 5. + 1e-6 && p[1] < 13. - 1e-6),
++        "{contours:?}"
++    );
++}
++
++#[test]
++fn named_solid_linetypes_keep_the_continuous_outline() {
++    let kind = |name: &str, constant: bool| {
++        let mut doc = CadDocument::new();
++        let mut lp = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(40., 0.)]);
++        if constant {
++            lp.constant_width = 5.;
++        } else {
++            lp.vertices[0].start_width = 5.;
++            lp.vertices[0].end_width = 5.;
++        }
++        lp.common.linetype = name.into();
++        doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
++        let ir = build_rich_scene_ir(&doc, Path::new("wide.dxf"), "Model", false, None).unwrap();
++        assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty(), "{name}");
++        match ir.primitives.as_slice() {
++            [RichPrimitive::FilledContours { contours, .. }] => contours.len(),
++            other => panic!("{name}: expected the continuous outline, got {other:?}"),
++        }
++    };
++    for constant in [true, false] {
++        let continuous = kind("CONTINUOUS", constant);
++        for name in ["SOLID", "Continous", "XREF|CONTINUOUS", "XREF$0$CONTINUOUS", "ByBlock"] {
++            assert_eq!(kind(name, constant), continuous, "{name}");
++        }
++    }
++}
+diff --git a/rust/cadpeek_rs/tests/cli_wide_dash_fallback.rs b/rust/cadpeek_rs/tests/cli_wide_dash_fallback.rs
+index 70d30d5..fbac9d3 100644
+--- a/rust/cadpeek_rs/tests/cli_wide_dash_fallback.rs
++++ b/rust/cadpeek_rs/tests/cli_wide_dash_fallback.rs
+@@ -3,9 +3,9 @@
+ #[path = "support/bounded_cli.rs"]
+ mod bounded_cli;
+ 
+-use acadrust::entities::LwPolyline;
++use acadrust::entities::{polyline::Vertex2D, LwPolyline, Point, Polyline2D};
+ use acadrust::tables::{LineType, LineTypeElement};
+-use acadrust::{CadDocument, DxfWriter, EntityType, Vector2};
++use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
+ use bounded_cli::{hermetic_tempdir, path_str, run_json};
+ use std::path::Path;
+ 
+@@ -104,3 +104,106 @@ fn wide_dash_loss_reaches_tile_metadata() {
+         }
+     }
+ }
++
++/// One 1000-unit line with a 12/8 pattern, in one of the three uniform width encodings.
++fn write_uniform(path: &Path, encoding: &str, width: f64) {
++    let mut doc = CadDocument::new();
++    let mut pattern = LineType::new("WIDE_12_8");
++    pattern.add_element(LineTypeElement::dash(12.));
++    pattern.add_element(LineTypeElement::space(8.));
++    doc.line_types.add(pattern).unwrap();
++    let ends = [0., 1000.];
++    let mut entity = match encoding {
++        "constant" => {
++            let mut lp = LwPolyline::from_points(ends.map(|x| Vector2::new(x, 0.)).to_vec());
++            lp.constant_width = width;
++            EntityType::LwPolyline(lp)
++        }
++        "vertex" => {
++            let mut lp = LwPolyline::from_points(ends.map(|x| Vector2::new(x, 0.)).to_vec());
++            lp.vertices[0].start_width = width;
++            lp.vertices[0].end_width = width;
++            EntityType::LwPolyline(lp)
++        }
++        _ => {
++            let mut p = Polyline2D::new();
++            for x in ends {
++                let mut v = Vertex2D::new(Vector3::new(x, 0., 0.));
++                v.start_width = width;
++                v.end_width = width;
++                p.vertices.push(v);
++            }
++            EntityType::Polyline2D(p)
++        }
++    };
++    entity.common_mut().linetype = "WIDE_12_8".into();
++    doc.add_entity(entity).unwrap();
++    // Fix the extents so every width is drawn at the same page scale.
++    for (x, y) in [(-500., -1500.), (1500., 1500.)] {
++        doc.add_entity(EntityType::Point(Point::from_coords(x, y, 0.))).unwrap();
++    }
++    DxfWriter::new(&doc).write_to_file(path).unwrap();
++}
++
++fn pdf_dash_arrays(path: &Path) -> Vec<Vec<f32>> {
++    let parsed = lopdf::Document::load(path).unwrap();
++    let page = parsed.get_pages()[&1];
++    let ops = parsed.get_and_decode_page_content(page).unwrap();
++    ops.operations
++        .iter()
++        .filter(|op| op.operator == "d")
++        .filter_map(|op| op.operands.first()?.as_array().ok())
++        .map(|arr| arr.iter().map(|v| v.as_float().unwrap()).collect::<Vec<f32>>())
++        .filter(|arr| !arr.is_empty())
++        .collect()
++}
++
++fn svg_dash_arrays(path: &Path) -> Vec<String> {
++    let text = std::fs::read_to_string(path).unwrap();
++    text.split("stroke-dasharray=\"")
++        .skip(1)
++        .filter_map(|rest| rest.split('"').next().map(str::to_owned))
++        .collect()
++}
++
++/// The page scale is the same in every case, so the dash pattern must not depend
++/// on how the width is written or on how wide it is (#1046). A gap is judged
++/// by the lineweight because a dashed pen has butt caps.
++#[test]
++fn uniform_wide_dashes_match_for_every_encoding_and_width() {
++    let ws = hermetic_tempdir();
++    let mut pdf = Vec::new();
++    let mut svg = Vec::new();
++    for encoding in ["constant", "vertex", "classic"] {
++        for width in [5., 30., 300.] {
++            let input = ws.path().join(format!("{encoding}_{width}.dxf"));
++            write_uniform(&input, encoding, width);
++            for ext in ["pdf", "svg"] {
++                let out = input.with_extension(ext);
++                let result = run_json(
++                    &["render", path_str(&input), "-o", path_str(&out), "--json"],
++                    ws.path(),
++                    &format!("{encoding}-{width}-{ext}"),
++                );
++                assert_eq!(result["degraded"], false, "{encoding}-{width}-{ext}: {result}");
++                if ext == "pdf" {
++                    pdf.push((encoding, width, pdf_dash_arrays(&out)));
++                } else {
++                    svg.push((encoding, width, svg_dash_arrays(&out)));
++                }
++            }
++        }
++    }
++    let (_, _, first) = &pdf[0];
++    assert_eq!(first.len(), 1, "{pdf:?}");
++    assert_eq!(first[0].len(), 2, "{pdf:?}");
++    assert!((first[0][0] / first[0][1] - 1.5).abs() < 1e-3, "{pdf:?}");
++    for (encoding, width, arrays) in &pdf {
++        assert_eq!(arrays, first, "pdf {encoding} width {width}");
++    }
++    let (_, _, first) = &svg[0];
++    assert_eq!(first.len(), 1, "{svg:?}");
++    for (encoding, width, arrays) in &svg {
++        assert_eq!(arrays, first, "svg {encoding} width {width}");
++    }
++}
