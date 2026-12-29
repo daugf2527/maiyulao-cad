@@ -565,3 +565,110 @@ fn unresolvable_inserts_resolve_to_nothing_in_every_entry_point() {
     doc.add_entity(EntityType::Insert(orphan)).unwrap();
     assert!(cad_enablers::extract_all_dynamic_blocks(&doc).is_empty());
 }
+
+#[test]
+fn resolved_insert_hands_on_the_graph_its_definition_was_decided_by() {
+    fn add_record(doc: &mut CadDocument, name: &str, anonymous: bool) -> Handle {
+        let mut record = BlockRecord::new(name);
+        record.handle = doc.allocate_handle();
+        record.flags.anonymous = anonymous;
+        let handle = record.handle;
+        doc.block_records.add(record).unwrap();
+        handle
+    }
+
+    /// An evaluation graph reachable only through its owner, as a DWG record can
+    /// arrive without its extension-dictionary handle.
+    fn owner_only_graph(doc: &mut CadDocument, definition: Handle) {
+        let root = doc.allocate_handle();
+        let node = doc.allocate_handle();
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = definition;
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        doc.objects.insert(
+            node,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: node,
+                owner: root,
+                data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                ..Default::default()
+            }),
+        );
+    }
+
+    fn graph_ptr(graph: Option<&BlockEvaluationGraph>) -> Option<*const BlockEvaluationGraph> {
+        graph.map(std::ptr::from_ref)
+    }
+
+    let mut doc = CadDocument::new();
+    doc.dwg_source_version = Some(DxfVersion::AC1032);
+    let parent = add_record(&mut doc, "Parent", false);
+    let bench = add_record(&mut doc, "Bench", false);
+    add_record(&mut doc, "*U7", true);
+    owner_only_graph(&mut doc, parent);
+    // Positive: a direct reference (decided by the graph of the record it names)
+    // and an evaluated *U reference (whose graph is the definition's, not its own).
+    for (name, x) in [("Parent", 0.0), ("*U7", 10.0), ("Bench", 20.0)] {
+        let mut insert = Insert::new(name, Vector3::new(x, 0.0, 0.0));
+        if name == "*U7" {
+            let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
+            tag.add_value(XDataValue::Handle(parent));
+            insert.common.extended_data.add_record(tag);
+        }
+        doc.add_entity(EntityType::Insert(insert)).unwrap();
+    }
+    let parent_graph = graph_ptr(cad_kernel::dynamic_evaluation_graph(&doc, parent, None));
+    assert!(parent_graph.is_some());
+
+    let shared = cad_kernel::DynamicBlockIndex::default();
+    // Extreme: an INSERT naming no record at all.
+    let missing = Insert::new("Missing", Vector3::new(30.0, 0.0, 0.0));
+    let mut inserts: Vec<&Insert> = doc.entities().filter_map(cad_kernel::as_insert).collect();
+    inserts.push(&missing);
+    assert_eq!(inserts.len(), 4);
+    // Twice through, so the second pass answers from what the shared index stored.
+    for _ in 0..2 {
+        for insert in &inserts {
+            let raw = insert.block_name.as_str();
+            for index in [None, Some(&shared)] {
+                let resolved = cad_kernel::resolve_dynamic_insert(&doc, insert, index);
+                // The one-pass answer equals the three separate lookups it replaces.
+                let definition = cad_kernel::resolve_dynamic_definition(&doc, insert, index);
+                let record = definition.or_else(|| cad_kernel::resolve_insert_block(&doc, insert));
+                let graph = record
+                    .and_then(|r| cad_kernel::dynamic_evaluation_graph(&doc, r.handle, index));
+                assert_eq!(resolved.definition.map(|r| r.handle), definition.map(|r| r.handle));
+                assert_eq!(resolved.record.map(|r| r.handle), record.map(|r| r.handle));
+                assert_eq!(graph_ptr(resolved.graph), graph_ptr(graph), "{raw}");
+
+                let (definition, record, graph) = match raw {
+                    "Parent" | "*U7" => (Some(parent), Some(parent), parent_graph),
+                    // Negative: a static reference keeps its record and has no graph.
+                    "Bench" => (None, Some(bench), None),
+                    // Extreme: an INSERT naming no record resolves to nothing at all.
+                    _ => (None, None, None),
+                };
+                assert_eq!(resolved.definition.map(|r| r.handle), definition, "{raw}");
+                assert_eq!(resolved.record.map(|r| r.handle), record, "{raw}");
+                assert_eq!(graph_ptr(resolved.graph), graph, "{raw}");
+            }
+        }
+    }
+
+    // The batch and the single extraction keep the same dynamic INSERTs.
+    let single: Vec<_> = inserts
+        .iter()
+        .map(|insert| cad_enablers::extract_dynamic_block_instance(&doc, insert))
+        .filter(|info| info.is_dynamic)
+        .collect();
+    let batch = cad_enablers::extract_dynamic_blocks_from_entities(&doc, doc.entities());
+    assert_eq!(batch, single);
+    let mut names: Vec<(&str, &str)> = batch
+        .iter()
+        .map(|info| (info.raw_block_name.as_str(), info.canonical_block_name.as_str()))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, [("*U7", "Parent"), ("Parent", "Parent")]);
+}

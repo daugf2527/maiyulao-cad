@@ -93,17 +93,15 @@ fn linked_definition(
     }
 }
 
-/// The dynamic definition of one INSERT together with the evaluation graph that
-/// goes with it, resolved in one pass so a definition's graph is looked up at most
-/// once per INSERT.
+/// What one INSERT resolves to, gathered in one pass so no lookup runs twice.
 #[derive(Clone, Copy, Default)]
 pub struct DynamicInsert<'a> {
-    /// The dynamic definition, or None for a static INSERT.
+    /// The dynamic definition, or None for a static block.
     pub definition: Option<&'a BlockRecord>,
-    /// The record the INSERT's metadata is read from: `definition`, else the block
+    /// The record parameters are read from: the dynamic definition, else the block
     /// record the INSERT names.
     pub record: Option<&'a BlockRecord>,
-    /// The `ACAD_ENHANCEDBLOCK` evaluation graph of `record`.
+    /// The evaluation graph (`ACAD_ENHANCEDBLOCK`) of `record`.
     pub graph: Option<&'a BlockEvaluationGraph>,
 }
 
@@ -117,38 +115,39 @@ pub fn resolve_dynamic_definition<'a>(
     resolve(doc, insert, index).definition
 }
 
-/// [`resolve_dynamic_definition`] together with the evaluation graph of the record
-/// the INSERT reads its metadata from. When the resolution already looked up the
-/// graph of the referenced record (the direct-reference test), that graph is handed
-/// back instead of being looked up a second time.
+/// [`resolve_dynamic_definition`] together with the record parameters are read from
+/// and that record's [`dynamic_evaluation_graph`].
+///
+/// A direct reference is decided by the graph of the record it names; that graph is
+/// handed on rather than looked up a second time.
 pub fn resolve_dynamic_insert<'a>(
     doc: &'a CadDocument,
     insert: &Insert,
     index: Option<&DynamicBlockIndex>,
 ) -> DynamicInsert<'a> {
-    let resolved = resolve(doc, insert, index);
-    let record = resolved.definition.or(resolved.raw);
-    let graph = match (record, resolved.raw_graph) {
-        (Some(record), Some(raw_graph))
-            if resolved.raw.is_some_and(|raw| raw.handle == record.handle) =>
-        {
-            raw_graph
-        }
+    let Resolved {
+        definition,
+        raw,
+        raw_graph,
+    } = resolve(doc, insert, index);
+    let record = definition.or(raw);
+    let graph = match (record, raw.zip(raw_graph)) {
+        (Some(record), Some((raw, graph))) if record.handle == raw.handle => graph,
         (Some(record), _) => dynamic_evaluation_graph(doc, record.handle, index),
         (None, _) => None,
     };
     DynamicInsert {
-        definition: resolved.definition,
+        definition,
         record,
         graph,
     }
 }
 
-/// What one resolution found, with the referenced record's graph once looked up.
 struct Resolved<'a> {
     definition: Option<&'a BlockRecord>,
+    /// The block record the INSERT names.
     raw: Option<&'a BlockRecord>,
-    /// `Some(graph)` once the graph of `raw` has been looked up.
+    /// The graph of `raw`, when the direct-reference step read it.
     raw_graph: Option<Option<&'a BlockEvaluationGraph>>,
 }
 

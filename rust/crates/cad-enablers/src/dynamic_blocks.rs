@@ -50,8 +50,8 @@ struct InsertDefinition<'a> {
 
 impl<'a> InsertDefinition<'a> {
     fn of(doc: &'a CadDocument, insert: &Insert, index: Option<&DynamicBlockIndex>) -> Self {
-        // One resolution names the definition and hands back its graph, so the
-        // graph the direct-reference test already found is not looked up again.
+        // One resolution yields the definition, the record and its graph; the graph a
+        // direct reference was decided by is not looked up again.
         let resolved = cad_kernel::resolve_dynamic_insert(doc, insert, index);
         let handle = resolved.record.map(|r| r.handle);
         Self {
