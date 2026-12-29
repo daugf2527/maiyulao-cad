@@ -171,6 +171,10 @@ class TestReleaseReuse(unittest.TestCase):
         self.assertIn("reuse-verified-artifacts", jobs)
         self.assertEqual(jobs["resolve-reuse"]["permissions"]["actions"], "read")
         self.assertEqual(jobs["reuse-verified-artifacts"]["permissions"]["actions"], "read")
+        # Reuse helper jobs must check out the workflow commit (`github.sha`), not an older tag lacking release_reuse.py
+        self.assertNotIn("with", jobs["resolve-reuse"]["steps"][0])
+        self.assertNotIn("with", jobs["reuse-verified-artifacts"]["steps"][0])
+        self.assertIn("FETCH_HEAD^{commit}", jobs["resolve-reuse"]["steps"][1]["run"])
 
         for build_job in (
             "build-linux",

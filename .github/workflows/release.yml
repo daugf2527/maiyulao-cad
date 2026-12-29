@@ -55,14 +55,13 @@ jobs:
       reusable_artifact_ids: ${{ steps.plan.outputs.reusable_artifact_ids }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag || github.ref }}
       - name: Verify source run provenance and plan missing targets
         id: plan
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TARGET_REF: ${{ inputs.tag || github.ref }}
           RUN_ID: ${{ inputs.reuse_run_id }}
           ARM64_RUN_ID: ${{ inputs.reuse_arm64_run_id }}
           SKIP_MACOS: ${{ inputs.skip_macos }}
@@ -73,7 +72,8 @@ jobs:
             exit 1
           fi
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
-          EXPECTED_SHA="$(git rev-parse HEAD)"
+          git fetch --no-tags --depth=1 origin "$TARGET_REF"
+          EXPECTED_SHA="$(git rev-parse 'FETCH_HEAD^{commit}')"
           gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}" > reuse-meta.json
           gh api --paginate --jq '.artifacts[]' "repos/${GH_REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" | jq -s . > reuse-artifacts.json
           skip_flag=""
@@ -97,8 +97,6 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.resolve-reuse.outputs.reusable_artifact_ids }}
