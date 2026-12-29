@@ -201,9 +201,10 @@ declare namespace cad {
     perimeter: number; bbox: [number, number, number, number]; centroid: Pt; vertices: Pt[];
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
-  /** Native ARC and polyline arc spans count once with their analytic length.
-   *  Collinear deduplication, parallel pairing and cross-layer matching operate on straight spans.
-   *  Short arcs test their endpoint tangents against transverse straight spans on the same layer. */
+  /** Native ARC and polyline arc spans count with their analytic length and follow the same rules
+   *  as straight spans: collinear deduplication, parallel pairing and cross-layer matching use exact
+   *  circular geometry (foot inside the partner, separation in the band, tangents within the angle).
+   *  Short arcs test their endpoint tangents against transverse same-layer lines and arcs. */
   interface SegmentRelationMetrics {
     raw_count: number; raw_len: number;
     /** Short-cap **candidates**: source (pre-`bbox`) length <= `max_cap_len`. A long segment the
@@ -222,6 +223,9 @@ declare namespace cad {
     main_count: number; main_len: number; unique_count: number; unique_len: number;
     collinear_dup_len: number; paired_face_len: number; paired_centerline_approx_len: number;
     unpaired_len: number; against_matched_len: number; against_unmatched_len: number;
+    /** Unique length on non-circular (affinely distorted) arcs: deduplicated against the same
+     *  support only, never paired or matched, so it is also part of `unpaired_len`. */
+    affine_arc_len: number;
   }
   interface SegmentRelationsOpts {
     layer?: string | string[]; layers?: string | string[];

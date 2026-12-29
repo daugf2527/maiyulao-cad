@@ -1,14 +1,18 @@
 //! Segment relations use source spans rather than display tessellation.
-use super::{FlatSegment, HashSet, LayerAccum, NormalizedScene, RelationsCfg};
+use super::{FlatSegment, HashSet, NormalizedScene};
 use crate::scene_ir::PolyCurveSeg;
 
+#[derive(Debug, Clone)]
 pub(super) struct End {
     pub point: [f64; 2],
     pub direction: [f64; 2],
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct Cap {
     pub line_index: Option<usize>,
+    /// Index of the cap's own arc among the unclipped arc strands.
+    pub arc_index: Option<usize>,
     pub layer: String,
     pub ends: [End; 2],
     pub len: f64,
@@ -21,6 +25,7 @@ impl Cap {
         let direction = [dx / visible.src_len, dy / visible.src_len];
         Self {
             line_index: Some(index),
+            arc_index: None,
             layer: visible.layer.clone(),
             ends: [
                 End {
@@ -37,8 +42,8 @@ impl Cap {
     }
 }
 
-/// Keep the public flat-segment audit unchanged. Only native straight spans
-/// enter the collinear, parallel and cross-layer line indices.
+/// Keep the public flat-segment audit unchanged. Native straight spans become flat
+/// segments; native arcs go to `on_arc` with their exact geometry.
 pub(super) fn extract(
     scene: &NormalizedScene,
     layers: &HashSet<String>,
@@ -74,57 +79,34 @@ pub(super) fn extract(
     lines
 }
 
-pub(super) fn record_arc(
-    layer: &str,
-    part: PolyCurveSeg,
-    cfg: &RelationsCfg,
-    by_layer: &mut super::BTreeMap<String, LayerAccum>,
-    caps: &mut Vec<Cap>,
-) {
-    let (arc, ends) = match part {
-        PolyCurveSeg::Arc(arc) => (arc, None),
-        PolyCurveSeg::Shallow(arc, ends) => (arc, Some(ends)),
-        PolyCurveSeg::Line(..) => return,
-    };
-    let Some(source) = part.arc_length(None) else {
-        return;
-    };
-    let visible = cfg
-        .bbox
-        .and_then(|bb| part.arc_length(Some(bb)))
-        .unwrap_or(source);
-    if !(source.is_finite() && source > 0. && visible.is_finite() && visible > 0.) {
-        return;
-    }
-    let clipped = super::is_clipped(visible, source);
-    let len = if clipped { visible } else { source };
-    let acc = by_layer.entry(layer.to_owned()).or_default();
-    acc.record_span(source, len, clipped, cfg.max_cap_len);
-    if source > cfg.max_cap_len {
-        // Collinear deduplication only applies to lines.
-        acc.unique_count += 1;
-        acc.unique_len += len;
-        return;
-    }
-    // Test each original endpoint against real transverse linework using
-    // the local tangent. A window cut cannot create a new connection.
-    let endpoint = |i: usize, t: f64| {
-        let (sin, cos) = t.sin_cos();
-        let dx = arc.v.0 * cos - arc.u.0 * sin;
-        let dy = arc.v.1 * cos - arc.u.1 * sin;
-        let length = dx.hypot(dy);
-        let point = ends.map_or_else(|| arc.point(t).into(), |points| points[i]);
-        let direction = if length > 0. {
-            [dx / length, dy / length]
-        } else {
-            [0., 0.]
+impl Cap {
+    /// A short native arc: its two real ends with the local tangent. A window cut cannot
+    /// create a new connection, so the ends are those of the unclipped arc.
+    pub(super) fn arc(index: usize, layer: &str, part: PolyCurveSeg, len: f64) -> Option<Self> {
+        let (arc, ends) = match part {
+            PolyCurveSeg::Arc(arc) => (arc, None),
+            PolyCurveSeg::Shallow(arc, ends) => (arc, Some(ends)),
+            PolyCurveSeg::Line(..) => return None,
         };
-        End { point, direction }
-    };
-    caps.push(Cap {
-        line_index: None,
-        layer: layer.to_owned(),
-        ends: [endpoint(0, arc.start), endpoint(1, arc.start + arc.sweep)],
-        len,
-    });
+        let endpoint = |i: usize, t: f64| {
+            let (sin, cos) = t.sin_cos();
+            let dx = arc.v.0 * cos - arc.u.0 * sin;
+            let dy = arc.v.1 * cos - arc.u.1 * sin;
+            let length = dx.hypot(dy);
+            let point = ends.map_or_else(|| arc.point(t).into(), |points| points[i]);
+            let direction = if length > 0. {
+                [dx / length, dy / length]
+            } else {
+                [0., 0.]
+            };
+            End { point, direction }
+        };
+        Some(Self {
+            line_index: None,
+            arc_index: Some(index),
+            layer: layer.to_owned(),
+            ends: [endpoint(0, arc.start), endpoint(1, arc.start + arc.sweep)],
+            len,
+        })
+    }
 }

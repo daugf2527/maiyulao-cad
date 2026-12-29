@@ -51,11 +51,12 @@ fn native_semicircle_is_one_segment_in_both_encodings() {
 }
 
 #[test]
-fn native_mixed_polyline_only_pairs_straight_portions() {
+fn native_mixed_polyline_relates_straight_and_curved_portions() {
     let mut doc = CadDocument::new();
-    for (name, y) in [("W", 0.), ("REF", 100.)] {
-        add_path(&mut doc, name, &[[0., y], [2000., y], [3000., y]], -1.);
-    }
+    add_path(&mut doc, "W", &[[0., 0.], [2000., 0.], [3000., 0.]], -1.);
+    // Concentric reference face 100 inside the arc, plus the straight run 100 above.
+    add_path(&mut doc, "REF", &[[100., 0.], [1900., 0.]], -1.);
+    add_path(&mut doc, "REF", &[[2000., 100.], [3000., 100.]], 0.);
     let r = report(
         &doc,
         json!({
@@ -66,7 +67,8 @@ fn native_mixed_polyline_only_pairs_straight_portions() {
     assert_eq!(r["raw_count"], 2);
     assert_eq!(r["main_count"], 2);
     approx(&r, "raw_len", 1000. * (PI + 1.));
-    approx(&r, "against_matched_len", 1000.);
+    approx(&r, "against_matched_len", 1000. * (PI + 1.));
+    // The arc and the line of one path never face each other.
     approx(&r, "paired_face_len", 0.);
     assert!(r["by_layer"].get("REF").is_none());
 }
