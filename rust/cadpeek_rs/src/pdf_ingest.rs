@@ -2442,7 +2442,8 @@ fn decode_single_pdf_page(
     page: &Page<'_>,
     opts: &PdfDecodeOpts<'_>,
 ) -> Result<DecodedPdfPage, CadError> {
-    crate::pdf_guard::preflight_page_q_depth(page)?;
+    // Holds the decoded content's working-set charge for the whole interpretation (#1008).
+    let _content_budget = crate::pdf_guard::preflight_page_content(page)?;
     let user_unit = read_page_user_unit(page);
     let pt_to_mm = PT_TO_MM * user_unit;
     let (w_pt, h_pt) = page.render_dimensions();
