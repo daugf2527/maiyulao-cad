@@ -563,10 +563,12 @@ fn stretched_dimension(jog: bool) -> (CadDocument, Handle, Handle) {
 fn a_jogged_dimension_refuses_a_stretch_it_cannot_redraw() {
     let dir = tempfile::tempdir().unwrap();
     for jog in [false, true] {
-        let (doc, line, _) = stretched_dimension(jog);
+        let (doc, line, id) = stretched_dimension(jog);
         let src = dir.path().join(format!("stretch{jog}.dwg"));
         DwgWriter::write_to_file(&src, &doc).unwrap();
-        let (out, result) = edit(&src, json!([move_line(line, [-56., 0.])]), &format!("out{jog}.dwg"));
+        let mut strict = move_line(line, [-56., 0.]);
+        strict["on_association"] = json!("reject");
+        let (out, result) = edit(&src, json!([strict]), &format!("strict{jog}.dwg"));
         let stderr = String::from_utf8_lossy(&result.stderr);
         if jog {
             assert!(!result.status.success(), "a stretch would drop the zigzag");
@@ -575,6 +577,23 @@ fn a_jogged_dimension_refuses_a_stretch_it_cannot_redraw() {
         } else {
             // The same stretch without a jog still follows: the refusal is the jog's alone.
             assert!(result.status.success(), "{stderr}");
+        }
+        // Without `reject`, a dimension that cannot follow is detached, and says so. It keeps
+        // its place and its jog.
+        let (out, result) = edit(&src, json!([move_line(line, [-56., 0.])]), &format!("out{jog}.dwg"));
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["associations_updated"], !jog, "{receipt}");
+        assert_eq!(receipt["degraded"] == true, jog, "{receipt}");
+        if jog {
+            assert_eq!(receipt["degraded_reasons"], json!(["association_detached_fallback(1)"]));
+            let (before, after) = (read_native(&src), read_native(&out));
+            assert_eq!(jog_of(&after, id), jog_of(&before, id));
+            let place = |doc: &CadDocument| match doc.get_entity(id) {
+                Some(EntityType::Dimension(d)) => (d.definition_point(), d.measurement()),
+                _ => panic!("missing dimension"),
+            };
+            assert_eq!(place(&after), place(&before));
         }
     }
 }
