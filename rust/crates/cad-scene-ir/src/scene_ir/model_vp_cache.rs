@@ -2373,35 +2373,8 @@ pub(super) fn finalize_viewport_suffix(
                 rescale_vp_entity(ent);
             }
             return pt_ok;
-        } else if let Some(paths) = ent.hatch_paths.as_deref() {
-            let filled = ent.filled_rings(paths);
-            if filled.is_empty() {
-                return false;
-            }
-            let shapes = filled.overlay_as::<i64>(&masks, OverlayRule::Intersect, FillRule::NonZero);
-            if shapes.is_empty() {
-                return false;
-            }
-            ent.area = shapes_net_area_local(&shapes) * inv_vp_scale2;
-            let traits = region_area::clipped_traits(ent, &shapes);
-            let rings: Vec<_> = shapes.into_iter().flatten().collect();
-            ent.length = rings
-                .iter()
-                .map(|r| polyline_perimeter(r, true))
-                .sum::<f64>()
-                * inv_vp_scale;
-            let (points, mut paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
-            paths.traits = traits;
-            paths.perimeter = ent.perimeter().map(|_| Err("viewport_clipped"));
-            let Some(bounds) = bbox_from_points(&points) else {
-                return false;
-            };
-            ent.points = points;
-            ent.hatch_paths = Some(paths);
-            ent.bbox = bounds;
-            ent.curve_segments = None;
-            ent.seg_curvatures = Vec::new();
-            return true;
+        } else if ent.hatch_paths.is_some() {
+            return clip_filled_row(ent, &masks, inv_vp_scale);
         } else if ent.closed && ent.points.len() >= 3 {
             let shapes = clip_polygon_shapes_by_contours(&ent.points, &masks);
             let fragments = shapes.into_iter().filter_map(|shape| {
@@ -2435,6 +2408,49 @@ pub(super) fn finalize_viewport_suffix(
             scale: spec.vp_scale,
         });
     }
+}
+
+/// Cut a filled row (a HATCH or a REGION face) to the visible part of a viewport. Every
+/// description of its geometry is rebuilt from the same cut rings: `points`, the ring ends,
+/// `area`, `length`, `bbox` and, for a HATCH, `hatch.boundary_loops`, which `loops` and
+/// `booleanPolygons()` read (#910). `false` when nothing of the fill is visible.
+#[allow(clippy::ptr_arg)]
+fn clip_filled_row(ent: &mut SceneEntity, masks: &Vec<&[[f64; 2]]>, inv_vp_scale: f64) -> bool {
+    let Some(paths) = ent.hatch_paths.as_deref() else {
+        return false;
+    };
+    let filled = ent.filled_rings(paths);
+    if filled.is_empty() {
+        return false;
+    }
+    let shapes = filled.overlay_as::<i64>(masks, OverlayRule::Intersect, FillRule::NonZero);
+    if shapes.is_empty() {
+        return false;
+    }
+    ent.area = shapes_net_area_local(&shapes) * (inv_vp_scale * inv_vp_scale);
+    let traits = region_area::clipped_traits(ent, &shapes);
+    let rings: Vec<_> = shapes.into_iter().flatten().collect();
+    ent.length = rings
+        .iter()
+        .map(|r| polyline_perimeter(r, true))
+        .sum::<f64>()
+        * inv_vp_scale;
+    // The stored loops describe the uncut boundary paths; the cut rings replace them.
+    if let Some(hatch) = ent.hatch.as_deref_mut() {
+        hatch.boundary_loops = crate::entity_geom::hatch::derived_boundary_loops(&rings);
+    }
+    let (points, mut paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
+    paths.traits = traits;
+    paths.perimeter = ent.perimeter().map(|_| Err("viewport_clipped"));
+    let Some(bounds) = bbox_from_points(&points) else {
+        return false;
+    };
+    ent.points = points;
+    ent.hatch_paths = Some(paths);
+    ent.bbox = bounds;
+    ent.curve_segments = None;
+    ent.seg_curvatures = Vec::new();
+    true
 }
 
 pub(super) fn push_viewport_frame_entity(ctx: &mut BuildCtx<'_>, vp: &Viewport, raw_layout: &str) {
