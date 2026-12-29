@@ -2835,8 +2835,8 @@ struct SinglePageFoldOut<'a> {
 
 /// Decode a single PDF page cleanly when callers only need `SinglePage` scope.
 fn decode_single_pdf_page_fold(
-    pdf: &hayro_syntax::Pdf,
-    pages: &[hayro_syntax::page::Page<'_>],
+    pdf: &Pdf,
+    pages: &[Page<'_>],
     target_idx: usize,
     entity_budget: usize,
     settings: &InterpreterSettings,
