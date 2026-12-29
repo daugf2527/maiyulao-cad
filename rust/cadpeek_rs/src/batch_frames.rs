@@ -3617,6 +3617,42 @@ fn split_frames_export_impl(
     .map_err(String::from)
 }
 
+struct UnifiedPdfCtx<'a> {
+    path_str: &'a str,
+    layout_arg: &'a str,
+    auto_rotate: bool,
+    theme: &'a str,
+    ctb_path: Option<&'a str>,
+    font_path: Option<&'a str>,
+}
+
+impl UnifiedPdfCtx<'_> {
+    fn export_custom(
+        &self,
+        custom_pdf: &str,
+        frames: &[PdfFrameCrop],
+    ) -> Result<Option<(String, Option<crate::render::MissingGlyphsReport>, Vec<String>)>, crate::CadError> {
+        if frames.is_empty() {
+            return Ok(None);
+        }
+        let outcome = export_pdf_frame_crops(&PdfFrameCropsOpts {
+            path_str: self.path_str,
+            out_path_str: custom_pdf,
+            layout_arg: self.layout_arg,
+            auto_rotate: self.auto_rotate,
+            theme_str: self.theme,
+            frames,
+            font_path: self.font_path,
+            ctb_path: self.ctb_path,
+        })?;
+        Ok(Some((
+            custom_pdf.to_string(),
+            outcome.missing_glyphs,
+            outcome.degraded_reasons,
+        )))
+    }
+}
+
 /// Unified sheet-frame detection + optional JPEG/PDF export backed by `detect_frames_rs`.
 #[allow(clippy::too_many_arguments)]
 pub fn export_frames_unified_rs(
@@ -3638,6 +3674,14 @@ pub fn export_frames_unified_rs(
             "InvalidArgs: combined PDF output '{target}' must be a file, but is a directory"
         ));
     }
+    let pdf_ctx = UnifiedPdfCtx {
+        path_str,
+        layout_arg,
+        auto_rotate,
+        theme,
+        ctb_path,
+        font_path,
+    };
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
         // A caller asking for a custom combined PDF does not require the
         // legacy frames_all.pdf copy in the per-frame output directory.
@@ -3675,20 +3719,10 @@ pub fn export_frames_unified_rs(
                     )
                 })
                 .collect();
-            if !pdf_args.is_empty() {
-                let outcome = export_pdf_frame_crops(&PdfFrameCropsOpts {
-                    path_str,
-                    out_path_str: custom_pdf,
-                    layout_arg,
-                    auto_rotate,
-                    theme_str: theme,
-                    frames: &pdf_args,
-                    font_path,
-                    ctb_path,
-                })?;
-                combined_pdf_path = Some(custom_pdf.to_string());
-                pdf_missing_glyphs = outcome.missing_glyphs;
-                pdf_degraded_reasons = outcome.degraded_reasons;
+            if let Some((path, glyphs, reasons)) = pdf_ctx.export_custom(custom_pdf, &pdf_args)? {
+                combined_pdf_path = Some(path);
+                pdf_missing_glyphs = glyphs;
+                pdf_degraded_reasons = reasons;
             }
         }
         let frames: Vec<FrameInfo> = split.items.iter().map(|it| it.frame.clone()).collect();
@@ -3731,23 +3765,13 @@ pub fn export_frames_unified_rs(
                 )
             })
             .collect();
-        if !pdf_args.is_empty() {
-            let outcome = export_pdf_frame_crops(&PdfFrameCropsOpts {
-                path_str,
-                out_path_str: custom_pdf,
-                layout_arg,
-                auto_rotate,
-                theme_str: theme,
-                frames: &pdf_args,
-                font_path,
-                ctb_path,
-            })?;
-            pdf_missing_glyphs = outcome.missing_glyphs;
-            pdf_degraded_reasons = outcome.degraded_reasons;
-            Some(custom_pdf.to_string())
-        } else {
-            None
-        }
+        pdf_ctx
+            .export_custom(custom_pdf, &pdf_args)?
+            .map(|(path, glyphs, reasons)| {
+                pdf_missing_glyphs = glyphs;
+                pdf_degraded_reasons = reasons;
+                path
+            })
     } else {
         None
     };
