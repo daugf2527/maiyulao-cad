@@ -615,7 +615,8 @@ mod tests {
             let counted = page_content_decoded_len(&pdf.pages()[0], usize::MAX).expect("within budget");
             assert_eq!(counted, expected);
             assert_eq!(counted, page_stream_len(&pdf), "count must mirror hayro's decoded page stream");
-            preflight_page_content(&pdf.pages()[0]).expect("small page is admitted");
+            let content_budget = preflight_page_content(&pdf.pages()[0]).expect("small page is admitted");
+            assert_eq!(content_budget.bytes(), expected, "reservation must charge exactly the decoded page stream");
         }
     }
 
@@ -658,8 +659,10 @@ mod tests {
         let body = line.repeat(70 * MIB / line.len() + 1);
         assert!(body.len() > MAX_PDF_CONTENT_STREAM_BYTES);
         let pdf = one_page_pdf(&[(body.as_slice(), Enc::Zlib)], false);
-        let _budget = preflight_page_content(&pdf.pages()[0]).expect("large self-export page is admitted");
-        assert_eq!(page_stream_len(&pdf), body.len());
+        let content_budget = preflight_page_content(&pdf.pages()[0]).expect("large self-export page is admitted");
+        assert_eq!(content_budget.bytes(), body.len());
+        // The charge stays held while hayro materializes the same decoded stream.
+        assert_eq!(page_stream_len(&pdf), content_budget.bytes());
     }
 
     #[test]
@@ -667,7 +670,9 @@ mod tests {
         let depth = MAX_PDF_Q_STACK_DEPTH;
         let balanced = format!("{}0 0 m 1 1 l S\n{}", "q ".repeat(depth), "Q ".repeat(depth));
         let pdf = one_page_pdf(&[(balanced.as_bytes(), Enc::Zlib)], false);
-        preflight_page_content(&pdf.pages()[0]).expect("depth at the limit is admitted");
+        let content_budget = preflight_page_content(&pdf.pages()[0]).expect("depth at the limit is admitted");
+        assert_eq!(content_budget.bytes(), balanced.len());
+        drop(content_budget);
 
         let over = "q ".repeat(depth + 1);
         let pdf = one_page_pdf(&[(over.as_bytes(), Enc::Zlib)], false);
