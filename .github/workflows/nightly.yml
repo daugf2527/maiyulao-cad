@@ -31,12 +31,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-      - name: Install dependencies & build release CLI
+      - name: Install system packages & Python dependencies
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile nightly
+      - name: Build PyO3 extension & release CLI
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb poppler-utils ghostscript time util-linux
-          sudo apt-get install -y -qq libredwg-tools || true
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy
+          set -euo pipefail
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --locked
           cd rust/cadpeek_rs && cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
       - name: Check 1008 paired geometry cases

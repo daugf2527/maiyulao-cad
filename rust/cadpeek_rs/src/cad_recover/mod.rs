@@ -1059,7 +1059,7 @@ mod tests {
             raster_images: 0,
             raster_coverage_ratio: 0.0,
             has_raster_underlay: false,
-            is_raster_only: false,
+            page_content: crate::pdf_ingest::PdfPageContent::Drawing,
             stroked_text_suspected: true,
             unsupported_shadings: 0,
             unsupported_patterns: 0,
@@ -1075,8 +1075,16 @@ mod tests {
             dimension_layer: None,
             entity_stream_order: Vec::new(),
         };
+        let units_before = outcome.doc.header.insertion_units;
         let rep = run_full_pdf_recovery_for_export(&mut outcome, &mut Recovery::default());
         let rois = cluster_stroked_text_rois(&outcome.doc, outcome.scale_ratio.unwrap_or(1.0));
+        // Stroked dimension labels are never read back, so recovery has no text to re-probe
+        // the dimension-consensus scale from: an uncalibrated page stays uncalibrated.
+        assert_eq!(outcome.scale_ratio, None);
+        assert_eq!(outcome.scale_source, "uncalibrated");
+        assert_eq!(outcome.coord_scale, 1.0);
+        assert_eq!(outcome.doc.header.insertion_units, units_before);
+        assert_eq!(outcome.text_entities, 0);
         assert_eq!(rep.shx_texts_recovered, 0, "{rep:?}");
         assert_eq!(rep.shx_strokes_removed, 0, "{rep:?}");
         assert_eq!(

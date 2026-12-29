@@ -6,6 +6,9 @@
 use super::*;
 use crate::explode::LocalGeometry;
 
+mod underlay;
+pub(super) use underlay::{split_reasons, unknown_extents_reason};
+
 #[inline]
 fn raw_text_if_formatted(raw: &str, display: &str) -> Option<Box<str>> {
     if raw != display && (cad_kernel::mtext::has_mtext_formatting(raw) || raw.contains("%%")) {
@@ -1242,6 +1245,9 @@ impl<'a> BuildCtx<'a> {
         e: &EntityType,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
+        if let EntityType::Underlay(underlay) = e {
+            return self.visit_underlay(underlay, leaf);
+        }
         let bb = e.bounding_box();
         let is_zero = bb.min.x.abs() < 1e-12
             && bb.min.y.abs() < 1e-12
