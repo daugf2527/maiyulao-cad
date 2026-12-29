@@ -23,8 +23,9 @@ use serde_json::{json, Map, Value};
 
 use crate::batch_frames::{
     check_frame_cad_failures, inspect_directory_rs, split_frames_export_rs,
-    split_frames_export_with_opts, validate_cad_dir_path, write_frame_cad_files,
-    BatchCatalogOutcome, FramesOutput, SplitFramesExportOpts, SplitFramesOutcome,
+    split_frames_export_with_opts, validate_cad_dir_path, validate_output_dir_path,
+    validate_split_frames_out_dir, write_frame_cad_files, BatchCatalogOutcome, FramesOutput,
+    SplitFramesExportOpts, SplitFramesOutcome,
 };
 use crate::dimensions_scale::StatsOutput;
 use crate::plugin_host::{
@@ -2041,6 +2042,7 @@ impl<'a> RenderRequest<'a> {
                     )));
                 }
             }
+            validate_output_dir_path(crate::batch_frames::TILES_OUT_LABEL, self.out)?;
             return Ok(RenderRoute::Tiles);
         }
         if self.split_frames {
@@ -2052,6 +2054,9 @@ impl<'a> RenderRequest<'a> {
                 self.format,
                 has_region,
             )?;
+            // The `-o` directory of the same plan gets the same route-time path check as
+            // `--export-cad-dir`, so neither is reported only after frame detection (#997).
+            validate_split_frames_out_dir(self.out)?;
             if let Some(cad_dir) = self.export_cad_dir.filter(|s| !s.trim().is_empty()) {
                 let cad_fmt = if self.cad_format.trim().is_empty() {
                     "dwg"
@@ -2159,6 +2164,9 @@ impl<'a> RasterRenderRequest<'a> {
                 error_classify::validate_cad_format_typed(cad_fmt)?;
                 validate_cad_dir_path(cad_dir)?;
             }
+        }
+        if self.split_frames {
+            validate_split_frames_out_dir(self.out)?;
         }
         let has_region = self.bbox.is_some() || self.norm.is_some();
         if self.split_frames && self.split_frames_pdf {
@@ -2469,6 +2477,7 @@ impl<'a> TileRenderRequest<'a> {
                 self.format
             )));
         }
+        validate_output_dir_path(crate::batch_frames::TILES_OUT_LABEL, self.out)?;
         Ok(())
     }
 }
@@ -3850,5 +3859,113 @@ mod tests {
                 format: SplitFramesFormat::Png
             }
         );
+    }
+
+    /// #997: `-o` of `--split-frames` and `--tiles` gets the same route-time directory check
+    /// as `--export-cad-dir`, on the CLI route and on both MCP request validators.
+    #[test]
+    fn split_frames_and_tiles_out_reject_non_directory_paths_upfront() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let regular_file = dir.path().join("not-a-dir");
+        std::fs::write(&regular_file, b"occupied").expect("write file");
+        let nested_under_file = regular_file.join("nested");
+        let mut deep_under_file = regular_file.clone();
+        for level in 0..64 {
+            deep_under_file.push(format!("d{level}"));
+        }
+        let manifest_slot = dir.path().join("manifest-slot");
+        std::fs::create_dir_all(manifest_slot.join("frames.json")).expect("dir at frames.json");
+
+        for bad in [&regular_file, &nested_under_file, &deep_under_file] {
+            let bad_s = bad.to_str().unwrap();
+            for tiles in [false, true] {
+                let mut req = sample_render_req();
+                req.out = bad_s;
+                req.split_frames = !tiles;
+                req.tiles = tiles;
+                req.format = Some(if tiles { "geojson" } else { "png" });
+                let err = req.validate_and_route().unwrap_err();
+                assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{bad:?} tiles={tiles}: {err}");
+                let label = if tiles {
+                    crate::batch_frames::TILES_OUT_LABEL
+                } else {
+                    crate::batch_frames::SPLIT_FRAMES_OUT_LABEL
+                };
+                assert!(err.to_string().contains(label), "{err}");
+                assert!(
+                    err.to_string().contains(regular_file.to_str().unwrap()),
+                    "{err}"
+                );
+            }
+
+            let raster = RasterRenderRequest {
+                file: "sample.dxf",
+                out: bad_s,
+                layout: "Model",
+                auto_rotate: true,
+                theme: "dark",
+                split_frames: true,
+                split_frames_png: true,
+                ..Default::default()
+            };
+            assert_eq!(raster.validate().unwrap_err().code(), CadErrorCode::InvalidArgs);
+
+            let tile = TileRenderRequest {
+                file: "sample.dxf",
+                out: bad_s,
+                layout: "Model",
+                auto_rotate: true,
+                theme: "dark",
+                min_zoom: 0,
+                max_zoom: 0,
+                tile_size: 256,
+                format: "png",
+                epsg: None,
+                gcps: &[],
+                ctb: None,
+                font: None,
+                shx_dir: None,
+                layers: None,
+            };
+            assert_eq!(tile.validate().unwrap_err().code(), CadErrorCode::InvalidArgs);
+        }
+
+        // The split manifest slot is part of the same `-o` plan.
+        let mut slot_req = sample_render_req();
+        slot_req.out = manifest_slot.to_str().unwrap();
+        slot_req.split_frames = true;
+        slot_req.format = Some("pdf");
+        assert_eq!(
+            slot_req.validate_and_route().unwrap_err().code(),
+            CadErrorCode::InvalidArgs
+        );
+
+        // Positive: missing nested paths and existing directories still route.
+        let mut deep_missing = dir.path().join("fresh");
+        for level in 0..64 {
+            deep_missing.push(format!("m{level}"));
+        }
+        for good in [dir.path().to_path_buf(), deep_missing] {
+            let good_s = good.to_str().unwrap();
+            let mut req = sample_render_req();
+            req.out = good_s;
+            req.split_frames = true;
+            req.format = Some("png");
+            assert_eq!(
+                req.validate_and_route().unwrap(),
+                RenderRoute::SplitFrames {
+                    format: SplitFramesFormat::Png
+                }
+            );
+            let mut tiles_req = sample_render_req();
+            tiles_req.out = good_s;
+            tiles_req.tiles = true;
+            tiles_req.format = Some("png");
+            assert_eq!(tiles_req.validate_and_route().unwrap(), RenderRoute::Tiles);
+        }
+        // A non-split raster `-o` is a file path, so a regular file there stays allowed.
+        let mut raster_req = sample_render_req();
+        raster_req.out = regular_file.to_str().unwrap();
+        assert_eq!(raster_req.validate_and_route().unwrap(), RenderRoute::Raster);
     }
 }

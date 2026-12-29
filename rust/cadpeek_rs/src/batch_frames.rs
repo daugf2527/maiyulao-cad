@@ -3282,8 +3282,7 @@ pub fn split_frames_export_with_opts(
         &detected.frames
     };
     let out_root = Path::new(opts.out_dir);
-    fs::create_dir_all(out_root)
-        .map_err(|e| crate::CadError::from(format!("Failed creating output dir {}: {e}", opts.out_dir)))?;
+    create_output_dir(SPLIT_FRAMES_OUT_LABEL, opts.out_dir)?;
 
     let frames_json = out_root.join("frames.json");
     let all_pdf = out_root.join("frames_all.pdf");
@@ -3795,33 +3794,86 @@ pub fn export_frames_unified_rs(
     })
 }
 
-pub fn validate_cad_dir_path(cad_dir: &str) -> Result<(), crate::CadError> {
-    let trimmed = cad_dir.trim();
+/// CLI/MCP label of the `--split-frames` output directory, as named in `INVALID_ARGS` messages.
+pub const SPLIT_FRAMES_OUT_LABEL: &str = "--split-frames out (-o)";
+/// CLI/MCP label of the `--tiles` output directory, as named in `INVALID_ARGS` messages.
+pub const TILES_OUT_LABEL: &str = "--tiles out (-o)";
+/// CLI label of the directory catalog output directory, as named in `INVALID_ARGS` messages.
+pub const CATALOG_OUT_LABEL: &str = "catalog out (-o)";
+const EXPORT_CAD_DIR_LABEL: &str = "export-cad-dir";
+
+/// True when `path` names an entry that can never be used as a directory: an existing file
+/// (or other non-directory), or a dangling symlink. Unreadable entries are left to the OS.
+fn is_non_directory_entry(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => !meta.is_dir(),
+        Err(_) => fs::symlink_metadata(path).is_ok(),
+    }
+}
+
+/// Reject an output directory argument that `create_dir_all` can never create: the path itself
+/// already exists and is not a directory (`EEXIST`), or one of its ancestors is (`ENOTDIR`).
+/// Call it while routing, before any drawing is loaded, so a usage error exits 2 with
+/// `INVALID_ARGS` naming `label` rather than 1 with `RUNTIME_ERROR` after the work ran (#997).
+pub fn validate_output_dir_path(label: &str, dir: &str) -> Result<(), crate::CadError> {
+    let trimmed = dir.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    let cad_root = Path::new(trimmed);
-    if cad_root.exists() && !cad_root.is_dir() {
+    let root = Path::new(trimmed);
+    if is_non_directory_entry(root) {
         return Err(crate::CadError::invalid_args(format!(
-            "export-cad-dir '{trimmed}' must be a directory, but is not a directory"
+            "{label} '{trimmed}' must be a directory, but is not a directory"
         )));
     }
-    if cad_root.join("frames.json").is_dir() {
-        return Err(crate::CadError::invalid_args(format!(
-            "split-frame CAD manifest '{trimmed}/frames.json' must be a file, but is a directory"
-        )));
-    }
-    if let Some(bad_parent) = cad_root
+    if let Some(bad_parent) = root
         .ancestors()
         .skip(1)
-        .find(|anc| !anc.as_os_str().is_empty() && anc.exists() && !anc.is_dir())
+        .find(|anc| !anc.as_os_str().is_empty() && is_non_directory_entry(anc))
     {
         return Err(crate::CadError::invalid_args(format!(
-            "export-cad-dir parent '{}' exists and is not a directory",
+            "{label} parent '{}' exists and is not a directory",
             bad_parent.display()
         )));
     }
     Ok(())
+}
+
+/// `fs::create_dir_all` for a user-supplied output directory. When creation fails because the
+/// path (or an ancestor) is not a directory — including one turned into a file after routing —
+/// the error is `INVALID_ARGS` naming `label`; it is decided from the filesystem, not from the OS
+/// error text or kind, which differ across platforms. Every other failure stays a runtime error.
+pub fn create_output_dir(label: &str, dir: &str) -> Result<(), crate::CadError> {
+    fs::create_dir_all(Path::new(dir)).map_err(|e| {
+        validate_output_dir_path(label, dir)
+            .err()
+            .unwrap_or_else(|| {
+                crate::CadError::runtime(format!("Failed creating output dir {dir}: {e}"))
+            })
+    })
+}
+
+/// Rejects a split-frame manifest path `<dir>/frames.json` that is a directory.
+fn validate_frames_manifest_slot(dir: &str, what: &str) -> Result<(), crate::CadError> {
+    let trimmed = dir.trim();
+    if !trimmed.is_empty() && Path::new(trimmed).join("frames.json").is_dir() {
+        return Err(crate::CadError::invalid_args(format!(
+            "{what} '{trimmed}/frames.json' must be a file, but is a directory"
+        )));
+    }
+    Ok(())
+}
+
+/// Route-time check of the `--split-frames` output directory (`-o` / MCP `out`): it must be
+/// creatable as a directory and its `frames.json` manifest slot must not be a directory.
+pub fn validate_split_frames_out_dir(out_dir: &str) -> Result<(), crate::CadError> {
+    validate_output_dir_path(SPLIT_FRAMES_OUT_LABEL, out_dir)?;
+    validate_frames_manifest_slot(out_dir, "split-frame output")
+}
+
+pub fn validate_cad_dir_path(cad_dir: &str) -> Result<(), crate::CadError> {
+    validate_output_dir_path(EXPORT_CAD_DIR_LABEL, cad_dir)?;
+    validate_frames_manifest_slot(cad_dir, "split-frame CAD manifest")
 }
 
 fn normalize_cad_export_format(cad_format: &str) -> Result<(&'static str, bool), crate::CadError> {
@@ -4872,8 +4924,7 @@ fn catalog_impl(
     let DiscoveredCadFiles { files, skipped_dirs, total_found, dst_files, .. } =
         discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files, with_graph)?;
     let out_root = Path::new(out_dir);
-    fs::create_dir_all(out_root)
-        .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
+    create_output_dir(CATALOG_OUT_LABEL, out_dir).map_err(String::from)?;
 
     use crate::cache_version::{check_cancelled, wait_for_key};
     use tempfile::NamedTempFile;
@@ -7874,5 +7925,70 @@ mod tests {
             let (inter, union) = intersection_union(bb.into(), bb.into(), 0.0);
             assert!((box_iou(inter, union, f64::MIN_POSITIVE) - 1.0).abs() < 1e-9, "box_iou drift at k={k}");
         }
+    }
+
+    /// #997: output directories that can never be created are usage errors, both when checked
+    /// up front and when `create_dir_all` hits them (a file appearing after routing).
+    #[test]
+    fn output_dir_validation_and_creation_classify_non_directories_as_invalid_args() {
+        use crate::CadErrorCode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("occupied");
+        fs::write(&file, b"x").expect("write file");
+        let mut deep = file.clone();
+        for level in 0..96 {
+            deep.push(format!("z{level}"));
+        }
+        for bad in [file.clone(), file.join("child"), deep] {
+            let bad_s = bad.to_str().unwrap();
+            for result in [
+                validate_output_dir_path(TILES_OUT_LABEL, bad_s),
+                create_output_dir(TILES_OUT_LABEL, bad_s),
+                validate_split_frames_out_dir(bad_s),
+                validate_cad_dir_path(bad_s),
+            ] {
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{bad:?}: {err}");
+                assert!(err.to_string().contains(file.to_str().unwrap()), "{err}");
+            }
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"x", "the occupying file is never touched");
+
+        // Empty / whitespace-only paths are left to the caller's own required-argument check.
+        assert!(validate_output_dir_path(TILES_OUT_LABEL, "").is_ok());
+        assert!(validate_output_dir_path(TILES_OUT_LABEL, "   ").is_ok());
+
+        // Creatable paths: an existing directory and a deep, missing, non-ASCII nest.
+        let mut fresh = dir.path().join("出图 out");
+        for level in 0..32 {
+            fresh.push(format!("n{level}"));
+        }
+        for good in [dir.path().to_path_buf(), fresh.clone()] {
+            let good_s = good.to_str().unwrap();
+            validate_output_dir_path(SPLIT_FRAMES_OUT_LABEL, good_s).expect("valid dir");
+            create_output_dir(SPLIT_FRAMES_OUT_LABEL, good_s).expect("create dir");
+            assert!(good.is_dir());
+        }
+        // Idempotent on an existing directory.
+        create_output_dir(SPLIT_FRAMES_OUT_LABEL, fresh.to_str().unwrap()).expect("re-create");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_dir_validation_rejects_dangling_symlink_and_accepts_symlinked_dir() {
+        use crate::CadErrorCode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &dangling).unwrap();
+        let err = create_output_dir(CATALOG_OUT_LABEL, dangling.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{err}");
+
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let nested = linked.join("a").join("b");
+        create_output_dir(CATALOG_OUT_LABEL, nested.to_str().unwrap()).expect("through symlink");
+        assert!(real.join("a").join("b").is_dir());
     }
 }
