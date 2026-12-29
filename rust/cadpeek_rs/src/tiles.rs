@@ -3013,6 +3013,9 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 .map(|m| m.degraded_reasons.clone())
                 .unwrap_or_default(),
         );
+        let mut scene_reasons = Vec::new();
+        ir.hatch_limits.append_reason(&mut scene_reasons);
+        degradation.extend(scene_reasons);
         let gj_truncated =
             gj_stats.dropped_features > 0 || gj_stats.truncated_segment_features > 0;
         if gj_stats.dropped_features > 0 {
@@ -3079,6 +3082,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         .as_ref()
         .map(|m| m.degraded_reasons.clone())
         .unwrap_or_default();
+    ir.hatch_limits.append_reason(&mut tile_degraded_reasons);
     let ctb_map: Option<CtbMap> = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
             Ok(m) => Some(m),
