@@ -1690,3 +1690,47 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, not(feature = "vello-experimental")))]
+mod default_build_tests {
+    use super::*;
+    use crate::render::{PaletteLut, RenderResources, ThemeMode, Viewport};
+    use crate::rich_ir::build_rich_scene_ir;
+    use acadrust::entities::Line;
+    use acadrust::{CadDocument, EntityType, Vector3};
+    use std::collections::HashMap;
+    use std::path::Path;
+    use tiny_skia::Pixmap;
+
+    #[test]
+    fn default_build_rejects_vello_and_routes_auto_to_tiny_skia() {
+        assert_eq!("tiny-skia".parse::<RenderBackend>().unwrap(), RenderBackend::TinySkia);
+        assert_eq!("auto".parse::<RenderBackend>().unwrap(), RenderBackend::TinySkia);
+        let err = "vello".parse::<RenderBackend>().unwrap_err();
+        assert!(err.contains("vello-experimental"), "unexpected error: {err}");
+
+        let mut doc = CadDocument::new();
+        let mut l = Line::new();
+        l.start = Vector3::new(0.0, 50.0, 0.0);
+        l.end = Vector3::new(100.0, 50.0, 0.0);
+        doc.add_entity(EntityType::Line(l)).expect("add line");
+        let ir = build_rich_scene_ir(&doc, Path::new("default_fallback.dxf"), "Model", false, None)
+            .expect("build rich scene ir");
+        let vp = Viewport::new((0.0, 0.0, 100.0, 100.0), 64, 0.0);
+        let lut = PaletteLut::new_with_ctb(ThemeMode::Light, None);
+        let shx = crate::render::cached_shx_registry(None);
+        let pix = Pixmap::new(vp.width, vp.height).expect("pixmap");
+        let mut cache = HashMap::new();
+        let mut emitter = RasterEmitter::new(
+            RenderResources { ir: &ir, lut: &lut, shx_registry: &shx, font: None },
+            &vp,
+            pix,
+            &mut cache,
+            false,
+        );
+        let (used, fb) = render_ir_with_backend_composited(&mut emitter, RenderBackend::Vello, false);
+        assert_eq!(used, "tiny-skia");
+        assert_eq!(fb, None);
+        assert!(emitter.canvas.drawn >= 1);
+    }
+}
