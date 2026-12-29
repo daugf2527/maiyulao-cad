@@ -65,13 +65,15 @@ pub fn default_enabler_registry() -> cad_plugin_api::EnablerRegistry {
 }
 
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 /// Strongly-typed metadata serialized under `aec.virtual_rooms_meta`.
 #[derive(Debug, Clone, Serialize)]
 pub struct VirtualRoomsMeta {
     pub unit_to_mm: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub space_unit_to_mm: BTreeMap<String, f64>,
     pub unit_inferred: bool,
     pub area_m2_unavailable_reason: Option<&'static str>,
     pub wall_pairs_detected: usize,
@@ -84,8 +86,17 @@ pub struct VirtualRoomsMeta {
 
 impl VirtualRoomsMeta {
     pub fn from_report(r: &aec_rooms::VirtualRoomsReport) -> Self {
+        let mut space_unit_to_mm = BTreeMap::new();
+        for room in &r.virtual_rooms {
+            if let (Some(space), Some(ev)) = (room.space.as_deref(), room.area_evidence.as_deref()) {
+                if let Some(unit) = ev.unit_to_mm.filter(|v| v.is_finite() && *v > 0.0) {
+                    space_unit_to_mm.insert(space.to_owned(), unit);
+                }
+            }
+        }
         Self {
             unit_to_mm: r.unit_to_mm,
+            space_unit_to_mm,
             unit_inferred: r.unit_inferred,
             area_m2_unavailable_reason: r.area_m2_unavailable_reason,
             wall_pairs_detected: r.wall_pairs_detected,

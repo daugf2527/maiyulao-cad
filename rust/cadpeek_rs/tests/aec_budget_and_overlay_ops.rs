@@ -371,6 +371,8 @@ fn overlapping_viewports_preserve_physical_area_and_separate_budgets() {
     assert_eq!(report, area_cli_threads(dir, &args, true, "8"));
     assert_eq!(report["rooms_count"], 2, "{report}");
     assert_eq!(report["rooms_meta"]["area_m2_unavailable_reason"], "multiple_room_spaces");
+    assert_eq!(report["rooms_meta"]["space_unit_to_mm"]["Views:VP2"], 50.0);
+    assert_eq!(report["rooms_meta"]["space_unit_to_mm"]["Views:VP3"], 100.0);
     assert!(report["rooms_total_area_m2"].is_null());
     let mut export = args.to_vec();
     export.extend(["--net-drawing", "scaled.dwg"]);
