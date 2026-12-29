@@ -293,7 +293,7 @@ fn collect_block_def_postorder(
                     value: m.value.clone(),
                     height: m.height,
                     width: m.rectangle_width,
-                    rotation_deg: cad_kernel::mtext_rotation(m).to_degrees().rem_euclid(360.0),
+                    rotation_deg: cad_kernel::mtext_rotation_deg(m),
                 });
             }
             EntityType::Ellipse(el) => {

@@ -23,6 +23,22 @@ pub fn mtext_rotation(m: &MText) -> f64 {
         .map_or(m.rotation, |dir| dir.y.atan2(dir.x))
 }
 
+/// [`mtext_rotation`] in degrees, in the half-open range `[0, 360)`.
+///
+/// `rem_euclid` alone keeps the sign of `-0.0` and can round a tiny negative
+/// angle (an axis just below +X) up to exactly `360.0`; both fold to `0.0`
+/// here. Every exported MTEXT `rotation_deg` goes through this one function so
+/// the block, decompile and query outputs share one range. A non-finite angle
+/// stays non-finite so callers can still reject it.
+pub fn mtext_rotation_deg(m: &MText) -> f64 {
+    let deg = mtext_rotation(m).to_degrees().rem_euclid(360.0);
+    if deg == 0.0 || deg >= 360.0 {
+        0.0
+    } else {
+        deg
+    }
+}
+
 /// Map ASCII superscript-eligible characters (`0-9+-=()ni`) to Unicode superscripts.
 pub fn map_unicode_superscript(s: &str) -> Option<String> {
     if s.is_empty() {
@@ -748,5 +764,41 @@ mod tests {
         ] {
             assert_deg(mtext_rotation(&mtext_with(45.0, Some(axis))), 45.0);
         }
+    }
+
+    fn assert_half_open_deg(m: &MText, expected: f64) {
+        let got = mtext_rotation_deg(m);
+        assert!((0.0..360.0).contains(&got) && got.is_sign_positive(), "{got} outside [0, 360)");
+        assert!((got - expected).abs() < 1e-9, "got {got} degrees, expected {expected}");
+    }
+
+    #[test]
+    fn mtext_rotation_deg_reports_the_axis_in_the_half_open_turn() {
+        // atan2 reports a downward axis as -90; the exported angle is 270.
+        assert_half_open_deg(&mtext_with(0.0, Some((0.0, -1.0, 0.0))), 270.0);
+        assert_half_open_deg(&mtext_with(0.0, Some((-1.0, 0.0, 0.0))), 180.0);
+        assert_half_open_deg(&mtext_with(0.0, Some((-1.0, -0.0, 0.0))), 180.0);
+        let (s, c) = f64::to_radians(-30.0).sin_cos();
+        assert_half_open_deg(&mtext_with(0.0, Some((c, s, 0.0))), 330.0);
+        // Fallback angles outside one turn fold into it as well.
+        assert_half_open_deg(&mtext_with(-30.0, None), 330.0);
+        assert_half_open_deg(&mtext_with(720.0, None), 0.0);
+        assert_half_open_deg(&mtext_with(-360.0, None), 0.0);
+        assert_half_open_deg(&mtext_with(359.5, None), 359.5);
+    }
+
+    #[test]
+    fn mtext_rotation_deg_never_reports_a_full_turn_or_negative_zero() {
+        // A tiny negative angle rounds to exactly 360.0 under rem_euclid alone.
+        assert_eq!((-1e-17_f64).to_degrees().rem_euclid(360.0), 360.0);
+        for axis in [(1.0, -1e-17, 0.0), (1.0, -f64::MIN_POSITIVE, 0.0), (1.0, -0.0, 0.0)] {
+            let got = mtext_rotation_deg(&mtext_with(0.0, Some(axis)));
+            assert!(got == 0.0 && got.is_sign_positive(), "{axis:?} -> {got}");
+        }
+        let got = mtext_rotation_deg(&mtext_with(-0.0, None));
+        assert!(got == 0.0 && got.is_sign_positive(), "{got}");
+        // A non-finite fallback angle stays non-finite for callers to reject.
+        assert!(mtext_rotation_deg(&mtext_with(f64::NAN, None)).is_nan());
+        assert!(mtext_rotation_deg(&mtext_with(f64::INFINITY, None)).is_nan());
     }
 }

@@ -3395,8 +3395,11 @@ return dec.code;
         (line, rec)
     }
 
+    /// The record's `rotation_deg`, which must already lie in `[0, 360)` like block defs report it.
     fn rec_rotation_deg(rec: &serde_json::Value) -> f64 {
-        rec["rotation_deg"].as_f64().expect("rotation_deg").rem_euclid(360.0)
+        let deg = rec["rotation_deg"].as_f64().expect("rotation_deg");
+        assert!((0.0..360.0).contains(&deg) && deg.is_sign_positive(), "unnormalized rotation_deg: {rec}");
+        deg
     }
 
     /// The `rotation` option of a decompiled `d.mtext(...)` line, if it has one.
@@ -3435,6 +3438,24 @@ return dec.code;
             let (line, rec) = decompile_single_mtext(40.0, axis);
             assert_line_rotation(&line, 40.0);
             assert!((rec_rotation_deg(&rec) - 40.0).abs() < 1e-9, "{rec}");
+        }
+    }
+
+    #[test]
+    fn decompiler_reports_mtext_rotation_in_the_half_open_turn() {
+        // atan2 reports a downward DWG axis as -90; both outputs must say 270.
+        let (line, rec) = decompile_single_mtext(0.0, Some(acadrust::Vector3::new(0.0, -1.0, 0.0)));
+        assert_line_rotation(&line, 270.0);
+        assert!((rec_rotation_deg(&rec) - 270.0).abs() < 1e-9, "{rec}");
+        // Negative DXF angles fold the same way.
+        let (line, rec) = decompile_single_mtext(-30.0, None);
+        assert_line_rotation(&line, 330.0);
+        assert!((rec_rotation_deg(&rec) - 330.0).abs() < 1e-9, "{rec}");
+        // An axis a hair below +X must not round up to a full turn: it is 0 and gets no option.
+        for axis in [acadrust::Vector3::new(1.0, -1e-17, 0.0), acadrust::Vector3::new(1.0, -0.0, 0.0)] {
+            let (line, rec) = decompile_single_mtext(0.0, Some(axis));
+            assert_eq!(line_rotation_deg(&line), None, "{line}");
+            assert_eq!(rec_rotation_deg(&rec), 0.0, "{rec}");
         }
     }
 
