@@ -7,14 +7,15 @@
 //! 3. [`blockify`]: Repeated 2D symbol & anchor-OBB subgraph clustering ($E(2)$ isometry pose fit
 //!    + 5 MDL/falsification gates) into native `BlockRecord` + `Insert` instances.
 //! 4. Spatial clustering (`rstar` + `UnionFind`) of glyph-sized stroked segments into VLM OCR
-//!    bounding-box ROIs when `stroked_text_suspected` is true.
+//!    bounding-box ROIs when `stroked_text_suspected` is true. The strokes of every ROI that reads
+//!    as text are shielded from stages 1-3, so they reach the VLM exactly as the PDF drew them.
 
 pub(crate) mod block_attrib;
 pub(crate) mod blockify;
 pub(crate) mod dimensions;
 mod placed_blocks;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::f64::consts::PI;
 
 use crate::drawing::lineage::pdf::Recovery;
@@ -40,6 +41,13 @@ const GLYPH_STROKE_MAX_PAPER_MM: f64 = 8.0;
 const MIN_ROI_STROKES: usize = 12;
 const MAX_STROKED_TEXT_ROIS: usize = 64;
 const MAX_INLINE_ROI_HANDLES: usize = 512;
+/// An end of a glyph stroke that lies on another stroke within this share of the page's median
+/// glyph-stroke span joins the two. Glyph outlines share their path vertices, so the tolerance only
+/// absorbs the coordinate rounding of the PDF writer, far below inter-glyph spacing.
+const GLYPH_JUNCTION_REL_TOL: f64 = 0.01;
+/// A stroke cluster reads as text when at least this share of its strokes is joined to another
+/// stroke: letters are connected figures, while dash runs and hatch ticks are disjoint pieces.
+const MIN_GLYPH_JOINED_SHARE: f64 = 0.5;
 
 /// Summary returned by [`merge_collinear_dashed_lines`].
 #[derive(Debug, Clone, Default, Serialize)]
@@ -76,13 +84,17 @@ pub(crate) struct PdfRecoverReport {
     pub recovered_blocks_truncated: bool,
     pub singleton_symbols: Vec<blockify::SingletonSymbolRoi>,
     pub clipped_border_rois: Vec<ClippedBorderRoi>,
+    /// Strokes of text-like stroked ROIs that no structural stage was allowed to merge, consume or
+    /// blockify (see [`stroked_text_shield`]).
+    pub stroked_text_strokes_shielded: usize,
 }
 
 /// Regroup verified placements first. Only ungrouped model entities enter these stages.
 /// 1. Reconstruct exploded `DIMENSION` entities before dashed-line merging or block clustering.
 /// 2. Merge collinear fragmented `DASHED` / `CENTER` lines and cluster repeated 2D symbols into
 ///    `BLOCK` + `INSERT` (recovering enclosed varying tags as `ATTDEF` / `ATTRIB`).
-/// Outlined/stroked text is preserved untouched for geometric ROI clustering and VLM recognition.
+/// When the page is suspected of outlined/stroked text, the strokes of every text-like ROI are
+/// shielded from all three stages, so they stay untouched for ROI clustering and VLM recognition.
 pub(crate) fn run_full_pdf_recovery_for_export(
     outcome: &mut crate::pdf_ingest::PdfExportOutcome,
     recovery: &mut Recovery,
@@ -94,7 +106,17 @@ pub(crate) fn run_full_pdf_recovery_for_export(
         placed_blocks::restore(&mut outcome.doc, &outcome.placement_paths, recovery);
     crate::cad_trace!("cad_recover.stage", "stage" => "placements",
         "expected" => expected, "blocks" => blocks, "inserts" => inserts);
-    let mut report = run_structural_recovery(&mut outcome.doc, recovery, expected == 0);
+    // Computed after the verified placements moved into their blocks, so it covers exactly the
+    // loose strokes the structural stages below are about to see.
+    let shield = if outcome.stroked_text_suspected {
+        stroked_text_shield(&outcome.doc, outcome.scale_ratio.unwrap_or(1.0))
+    } else {
+        HashSet::new()
+    };
+    crate::cad_trace!("cad_recover.stage", "stage" => "stroked_text_shield",
+        "strokes" => shield.len());
+    let mut report = run_structural_recovery(&mut outcome.doc, recovery, expected == 0, &shield);
+    report.stroked_text_strokes_shielded = shield.len();
     report.source_blocks_recovered = blocks;
     report.source_inserts_recovered = inserts;
     report.source_inserts_skipped = expected.saturating_sub(inserts);
@@ -103,13 +125,15 @@ pub(crate) fn run_full_pdf_recovery_for_export(
     report
 }
 
+/// `shield` holds handles no stage may read, merge, consume or replace.
 fn run_structural_recovery(
     doc: &mut CadDocument,
     recovery: &mut Recovery,
     infer_blocks: bool,
+    shield: &HashSet<Handle>,
 ) -> PdfRecoverReport {
     let t_dim = std::time::Instant::now();
-    let dim_rep = dimensions::recover_exploded_dimensions(doc, recovery);
+    let dim_rep = dimensions::recover_exploded_dimensions(doc, recovery, shield);
     crate::cad_trace!(
         "cad_recover.stage",
         "stage" => "dimensions",
@@ -117,7 +141,7 @@ fn run_structural_recovery(
         "recovered" => dim_rep.dimensions_recovered
     );
     let t_dash = std::time::Instant::now();
-    let dash_rep = merge_collinear_dashed_lines(doc, recovery);
+    let dash_rep = merge_collinear_dashed_lines(doc, recovery, shield);
     crate::cad_trace!(
         "cad_recover.stage",
         "stage" => "dashed",
@@ -126,7 +150,7 @@ fn run_structural_recovery(
     );
     let t_blk = std::time::Instant::now();
     let blk_rep = if infer_blocks {
-        blockify::recover_repeated_blocks(doc, recovery)
+        blockify::recover_repeated_blocks(doc, recovery, shield)
     } else {
         blockify::BlockifyReport::default()
     };
@@ -557,9 +581,19 @@ fn collect_pending_merges(
 }
 
 /// Reconstruct collinear fragmented `DASHED` and `CENTER` lines inside `*Model_Space`.
-pub(crate) fn merge_collinear_dashed_lines(doc: &mut CadDocument, recovery: &mut Recovery) -> DashedMergeReport {
+/// Lines in `shield` are never merged, but still guard gaps as transverse strokes.
+pub(crate) fn merge_collinear_dashed_lines(
+    doc: &mut CadDocument,
+    recovery: &mut Recovery,
+    shield: &HashSet<Handle>,
+) -> DashedMergeReport {
     let mut all_lines = collect_model_lines(doc);
     all_lines.retain(|s| doc.layers.get(&s.layer).is_none_or(|layer| layer.is_plottable));
+    for s in &mut all_lines {
+        if shield.contains(&s.handle) {
+            s.is_mergeable = false;
+        }
+    }
     let mut report = DashedMergeReport::default();
     if all_lines.len() < MIN_DASHED_RUN_SEGMENTS {
         return report;
@@ -744,55 +778,101 @@ struct GlyphStroke {
     handle: Handle,
     layer: String,
     bbox: [f64; 4],
+    /// Non-degenerate straight pieces of the stroke (a polyline contributes its chords).
+    segs: Vec<([f64; 2], [f64; 2])>,
+    /// Free ends with the direction of the piece they end, for junction tests.
+    ends: Vec<([f64; 2], f64)>,
+    /// A polyline that turns (or closes) is a connected figure on its own.
+    self_joined: bool,
+}
+
+fn seg_theta(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (b[1] - a[1]).atan2(b[0] - a[0]).rem_euclid(PI)
+}
+
+fn point_seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+}
+
+fn polyline_glyph_stroke(p: &acadrust::entities::LwPolyline, min_len: f64, max_len: f64) -> Option<GlyphStroke> {
+    let pts: Vec<[f64; 2]> = p.vertices.iter().map(|v| [v.location.x, v.location.y]).collect();
+    let mut bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for q in &pts {
+        bbox = [bbox[0].min(q[0]), bbox[1].min(q[1]), bbox[2].max(q[0]), bbox[3].max(q[1])];
+    }
+    let span = (bbox[2] - bbox[0]).max(bbox[3] - bbox[1]);
+    if !(min_len..=max_len).contains(&span) {
+        return None;
+    }
+    let segs: Vec<([f64; 2], [f64; 2])> = pts
+        .windows(2)
+        .map(|w| (w[0], w[1]))
+        .chain(p.is_closed.then(|| (pts[pts.len() - 1], pts[0])))
+        .filter(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]) > 0.0)
+        .collect();
+    let turns = |i: usize, j: usize| {
+        angle_diff_pi(seg_theta(segs[i].0, segs[i].1), seg_theta(segs[j].0, segs[j].1)) > ANGLE_BIN_RAD
+    };
+    let n = segs.len();
+    let self_joined = (1..n).any(|i| turns(i - 1, i)) || (p.is_closed && n >= 3);
+    let ends = match (p.is_closed, segs.first(), segs.last()) {
+        (false, Some(f), Some(l)) => vec![(f.0, seg_theta(f.0, f.1)), (l.1, seg_theta(l.0, l.1))],
+        _ => Vec::new(),
+    };
+    Some(GlyphStroke {
+        handle: p.common.handle,
+        layer: p.common.layer.clone(),
+        bbox,
+        segs,
+        ends,
+        self_joined,
+    })
 }
 
 fn entity_glyph_stroke(e: &EntityType, min_len: f64, max_len: f64) -> Option<GlyphStroke> {
     match e {
         EntityType::Line(l) => {
-            let len = (l.end.x - l.start.x).hypot(l.end.y - l.start.y);
+            let (a, b) = ([l.start.x, l.start.y], [l.end.x, l.end.y]);
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let theta = seg_theta(a, b);
             (min_len..=max_len).contains(&len).then(|| GlyphStroke {
                 handle: l.common.handle,
                 layer: l.common.layer.clone(),
-                bbox: [
-                    l.start.x.min(l.end.x),
-                    l.start.y.min(l.end.y),
-                    l.start.x.max(l.end.x),
-                    l.start.y.max(l.end.y),
-                ],
+                bbox: [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])],
+                segs: vec![(a, b)],
+                ends: vec![(a, theta), (b, theta)],
+                self_joined: false,
             })
         }
-        EntityType::LwPolyline(p) if p.vertices.len() >= 2 => {
-            let mut min_x = f64::INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            for v in &p.vertices {
-                min_x = min_x.min(v.location.x);
-                min_y = min_y.min(v.location.y);
-                max_x = max_x.max(v.location.x);
-                max_y = max_y.max(v.location.y);
-            }
-            let span = (max_x - min_x).max(max_y - min_y);
-            (span >= min_len && span <= max_len).then(|| GlyphStroke {
-                handle: p.common.handle,
-                layer: p.common.layer.clone(),
-                bbox: [min_x, min_y, max_x, max_y],
-            })
-        }
+        EntityType::LwPolyline(p) if p.vertices.len() >= 2 => polyline_glyph_stroke(p, min_len, max_len),
         _ => None,
     }
 }
 
-/// Cluster glyph-sized vector strokes via `rstar::RTree` + `UnionFind` into tight ROI boxes.
-pub(crate) fn cluster_stroked_text_rois(
-    doc: &CadDocument,
-    scale_ratio: f64,
-) -> Vec<StrokedTextRoi> {
-    let s = if scale_ratio.is_finite() && scale_ratio > 0.0 {
+/// Glyph-sized strokes of a page and their proximity clusters of at least [`MIN_ROI_STROKES`].
+struct GlyphClusters {
+    strokes: Vec<GlyphStroke>,
+    groups: Vec<Vec<usize>>,
+    median_span: f64,
+}
+
+fn page_scale(scale_ratio: f64) -> f64 {
+    if scale_ratio.is_finite() && scale_ratio > 0.0 {
         scale_ratio
     } else {
         1.0
-    };
+    }
+}
+
+/// Cluster glyph-sized vector strokes via `rstar::RTree` + `UnionFind`.
+fn cluster_glyph_strokes(doc: &CadDocument, s: f64) -> GlyphClusters {
     let min_len = GLYPH_STROKE_MIN_PAPER_MM * s;
     let max_len = GLYPH_STROKE_MAX_PAPER_MM * s;
     let strokes: Vec<GlyphStroke> = doc
@@ -800,81 +880,151 @@ pub(crate) fn cluster_stroked_text_rois(
         .filter_map(|e| entity_glyph_stroke(e, min_len, max_len))
         .collect();
     if strokes.len() < MIN_ROI_STROKES {
-        return Vec::new();
+        return GlyphClusters { strokes, groups: Vec::new(), median_span: 0.0 };
     }
     let mut spans: Vec<f64> = strokes
         .iter()
         .map(|st| (st.bbox[2] - st.bbox[0]).max(st.bbox[3] - st.bbox[1]))
         .collect();
-    let gap = (median_sorted(&mut spans) * 0.8).max(0.5 * s);
+    let median_span = median_sorted(&mut spans);
+    let gap = (median_span * 0.8).max(0.5 * s);
+    let padded = |b: [f64; 4]| ([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]);
 
     let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = strokes
         .iter()
         .enumerate()
         .map(|(i, st)| {
-            let b = st.bbox;
-            GeomWithData::new(
-                Rectangle::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]),
-                i,
-            )
+            let (lo, hi) = padded(st.bbox);
+            GeomWithData::new(Rectangle::from_corners(lo, hi), i)
         })
         .collect();
     let tree = RTree::bulk_load(items);
     let mut uf = UnionFind::new(strokes.len());
     for (i, st) in strokes.iter().enumerate() {
-        let b = st.bbox;
-        let env = AABB::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]);
-        for other in tree.locate_in_envelope_intersecting(env) {
+        let (lo, hi) = padded(st.bbox);
+        for other in tree.locate_in_envelope_intersecting(AABB::from_corners(lo, hi)) {
             if other.data > i {
                 uf.union(i, other.data);
             }
         }
     }
-
-    let mut groups: HashMap<usize, ([f64; 4], Vec<String>, BTreeMap<&str, usize>)> = HashMap::new();
-    for (i, st) in strokes.iter().enumerate() {
-        let root = uf.find(i);
-        let b = st.bbox;
-        let entry = groups
-            .entry(root)
-            .or_insert((b, Vec::new(), BTreeMap::new()));
-        entry.0[0] = entry.0[0].min(b[0]);
-        entry.0[1] = entry.0[1].min(b[1]);
-        entry.0[2] = entry.0[2].max(b[2]);
-        entry.0[3] = entry.0[3].max(b[3]);
-        entry.1.push(format!("{:X}", st.handle.value()));
-        *entry.2.entry(st.layer.as_str()).or_insert(0) += 1;
+    let mut by_root: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..strokes.len() {
+        by_root.entry(uf.find(i)).or_default().push(i);
     }
-
-    let mut rois: Vec<StrokedTextRoi> = groups
+    let groups = by_root
         .into_values()
-        .filter(|(_, handles, _)| handles.len() >= MIN_ROI_STROKES)
-        .map(|(bbox, mut handles, layer_counts)| {
-            handles.sort();
-            let layer = layer_counts
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
-                .map(|(k, _)| k.to_owned())
-                .unwrap_or_else(|| "0".to_owned());
-            let estimated_height = (bbox[3] - bbox[1]).max(1e-3);
-            let pad = (0.6 * estimated_height).max(1.0 * s);
-            let stroke_count = handles.len();
-            let handles_truncated = stroke_count > MAX_INLINE_ROI_HANDLES;
-            if handles_truncated {
-                handles.clear();
-            }
-            StrokedTextRoi {
-                bbox,
-                crop_bbox: [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad],
-                stroke_count,
-                handles,
-                handles_truncated,
-                estimated_height,
-                layer,
-            }
+        .filter(|g| g.len() >= MIN_ROI_STROKES)
+        .collect();
+    GlyphClusters { strokes, groups, median_span }
+}
+
+/// Mark each stroke that has a free end on another stroke of a different direction (a letter
+/// junction such as the stem of a `T` on its bar) or that turns on its own.
+fn joined_glyph_strokes(c: &GlyphClusters) -> Vec<bool> {
+    let mut joined: Vec<bool> = c.strokes.iter().map(|st| st.self_joined).collect();
+    if c.groups.is_empty() {
+        return joined;
+    }
+    let tol = c.median_span * GLYPH_JUNCTION_REL_TOL;
+    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, (usize, usize)>> = c
+        .strokes
+        .iter()
+        .enumerate()
+        .flat_map(|(i, st)| {
+            st.segs
+                .iter()
+                .enumerate()
+                .map(move |(k, &(a, b))| GeomWithData::new(seg_rect(a, b, tol), (i, k)))
         })
         .collect();
-    rois.sort_by(|a, b| b.stroke_count.cmp(&a.stroke_count));
+    let tree = RTree::bulk_load(items);
+    for (i, st) in c.strokes.iter().enumerate() {
+        for &(end, theta) in &st.ends {
+            for hit in tree.locate_in_envelope_intersecting(AABB::from_corners(end, end)) {
+                let (j, k) = hit.data;
+                if j == i {
+                    continue;
+                }
+                let (a, b) = c.strokes[j].segs[k];
+                if point_seg_dist(end, a, b) <= tol && angle_diff_pi(theta, seg_theta(a, b)) > ANGLE_BIN_RAD {
+                    joined[i] = true;
+                    joined[j] = true;
+                }
+            }
+        }
+    }
+    joined
+}
+
+/// Handles of every stroke of a text-like stroked cluster: one that [`cluster_stroked_text_rois`]
+/// reports as a ROI and whose strokes are mostly joined into connected figures. Dash runs and
+/// hatch ticks of glyph size are disjoint, so they stay open to the structural stages.
+pub(crate) fn stroked_text_shield(doc: &CadDocument, scale_ratio: f64) -> HashSet<Handle> {
+    let clusters = cluster_glyph_strokes(doc, page_scale(scale_ratio));
+    let joined = joined_glyph_strokes(&clusters);
+    let mut shield = HashSet::new();
+    for g in &clusters.groups {
+        let n_joined = g.iter().filter(|&&i| joined[i]).count();
+        if (n_joined as f64) >= MIN_GLYPH_JOINED_SHARE * (g.len() as f64) {
+            shield.extend(g.iter().map(|&i| clusters.strokes[i].handle));
+        }
+    }
+    shield
+}
+
+fn stroked_text_roi(strokes: &[GlyphStroke], group: &[usize], s: f64) -> StrokedTextRoi {
+    let mut bbox = strokes[group[0]].bbox;
+    let mut handles = Vec::with_capacity(group.len());
+    let mut layer_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for &i in group {
+        let b = strokes[i].bbox;
+        bbox = [bbox[0].min(b[0]), bbox[1].min(b[1]), bbox[2].max(b[2]), bbox[3].max(b[3])];
+        handles.push(format!("{:X}", strokes[i].handle.value()));
+        *layer_counts.entry(strokes[i].layer.as_str()).or_insert(0) += 1;
+    }
+    handles.sort();
+    let layer = layer_counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(k, _)| k.to_owned())
+        .unwrap_or_else(|| "0".to_owned());
+    let estimated_height = (bbox[3] - bbox[1]).max(1e-3);
+    let pad = (0.6 * estimated_height).max(1.0 * s);
+    let stroke_count = handles.len();
+    let handles_truncated = stroke_count > MAX_INLINE_ROI_HANDLES;
+    if handles_truncated {
+        handles.clear();
+    }
+    StrokedTextRoi {
+        bbox,
+        crop_bbox: [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad],
+        stroke_count,
+        handles,
+        handles_truncated,
+        estimated_height,
+        layer,
+    }
+}
+
+/// Cluster glyph-sized vector strokes into tight ROI boxes for VLM crop-and-OCR handoff.
+pub(crate) fn cluster_stroked_text_rois(
+    doc: &CadDocument,
+    scale_ratio: f64,
+) -> Vec<StrokedTextRoi> {
+    let s = page_scale(scale_ratio);
+    let clusters = cluster_glyph_strokes(doc, s);
+    let mut rois: Vec<StrokedTextRoi> = clusters
+        .groups
+        .iter()
+        .map(|g| stroked_text_roi(&clusters.strokes, g, s))
+        .collect();
+    rois.sort_by(|a, b| {
+        b.stroke_count
+            .cmp(&a.stroke_count)
+            .then_with(|| a.bbox[1].total_cmp(&b.bbox[1]))
+            .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
+    });
     rois.truncate(MAX_STROKED_TEXT_ROIS);
     rois
 }
@@ -883,12 +1033,72 @@ pub(crate) fn cluster_stroked_text_rois(
 mod tests {
     use super::*;
 
-    fn add_line(doc: &mut CadDocument, p0: [f64; 2], p1: [f64; 2]) {
+    use std::collections::{BTreeSet, HashMap};
+
+    fn add_line_h(doc: &mut CadDocument, p0: [f64; 2], p1: [f64; 2]) -> Handle {
         doc.add_entity(EntityType::Line(CadLine::from_points(
             Vector3::new(p0[0], p0[1], 0.0),
             Vector3::new(p1[0], p1[1], 0.0),
         )))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn add_line(doc: &mut CadDocument, p0: [f64; 2], p1: [f64; 2]) {
+        add_line_h(doc, p0, p1);
+    }
+
+    fn hex(h: Handle) -> String {
+        format!("{:X}", h.value())
+    }
+
+    fn line_ends(doc: &CadDocument) -> HashMap<String, [f64; 4]> {
+        doc.entities()
+            .filter_map(|e| match e {
+                EntityType::Line(l) => Some((hex(l.common.handle), [l.start.x, l.start.y, l.end.x, l.end.y])),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn roi_handle_sets(rois: &[StrokedTextRoi]) -> Vec<BTreeSet<String>> {
+        rois.iter().map(|r| r.handles.iter().cloned().collect()).collect()
+    }
+
+    fn hex_set(handles: &[Handle]) -> BTreeSet<String> {
+        handles.iter().map(|h| hex(*h)).collect()
+    }
+
+    /// Stroked `T` glyphs (3.5 mm high): every stem ends on its bar, and the bars of a row are
+    /// collinear and equidistant, the exact rhythm of a fragmented DASHED line.
+    fn add_t_row(doc: &mut CadDocument, x0: f64, y: f64, count: usize) -> Vec<Handle> {
+        let (h, w, adv) = (3.5, 2.1, 2.8);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let x = x0 + i as f64 * adv;
+            out.push(add_line_h(doc, [x, y + h], [x + w, y + h]));
+            out.push(add_line_h(doc, [x + 0.5 * w, y + h], [x + 0.5 * w, y]));
+        }
+        out
+    }
+
+    /// A real fragmented DASHED line whose dashes (2.1 mm, 1.05 mm gaps) are as small as glyphs.
+    fn add_dash_run(doc: &mut CadDocument, x0: f64, y: f64, count: usize) -> Vec<Handle> {
+        (0..count)
+            .map(|i| {
+                let x = x0 + i as f64 * 3.15;
+                add_line_h(doc, [x, y], [x + 2.1, y])
+            })
+            .collect()
+    }
+
+    /// Disjoint vertical ticks (3 mm) spaced like glyph strokes but joined to nothing.
+    fn add_ticks(doc: &mut CadDocument, x0: f64, count: usize) -> Vec<Handle> {
+        (0..count)
+            .map(|i| {
+                let x = x0 + i as f64 * 1.5;
+                add_line_h(doc, [x, 0.0], [x, 3.0])
+            })
+            .collect()
     }
 
     #[test]
@@ -904,7 +1114,7 @@ mod tests {
             add_line(&mut doc, [x, 50.0], [x + len, 50.0]);
             x += len + 3.0;
         }
-        let rep = merge_collinear_dashed_lines(&mut doc, &mut Recovery::default());
+        let rep = merge_collinear_dashed_lines(&mut doc, &mut Recovery::default(), &HashSet::new());
         assert_eq!(rep.groups_merged, 2, "{rep:?}");
         assert_eq!(rep.dashed_count, 1);
         assert_eq!(rep.center_count, 1);
@@ -930,7 +1140,7 @@ mod tests {
             let x0 = i as f64 * 15.0;
             add_line(&mut doc, [x0, 9000.0], [x0 + 10.0, 9000.0]);
         }
-        let rep = merge_collinear_dashed_lines(&mut doc, &mut Recovery::default());
+        let rep = merge_collinear_dashed_lines(&mut doc, &mut Recovery::default(), &HashSet::new());
         let crosses_wall = doc.entities().any(|e| match e {
             EntityType::Line(l) => {
                 (l.start.y - 9000.0).abs() < 1e-6 && l.start.x < 57.5 && l.end.x > 57.5
@@ -984,6 +1194,7 @@ mod tests {
                 .unwrap();
         };
         let add_word = |d: &mut CadDocument, word: &str, ox: f64, oy: f64, h: f64, rot: f64| {
+            let mut handles = Vec::new();
             let mut cx = 0.0;
             let (sr, cr) = rot.sin_cos();
             for ch in word.chars() {
@@ -994,11 +1205,12 @@ mod tests {
                         let p1 = [w[1].0 + cx, w[1].1];
                         let a = [ox + p0[0] * cr - p0[1] * sr, oy + p0[0] * sr + p0[1] * cr];
                         let b = [ox + p1[0] * cr - p1[1] * sr, oy + p1[0] * sr + p1[1] * cr];
-                        add_line(d, a, b);
+                        handles.push(add_line_h(d, a, b));
                     }
                 }
                 cx += g.advance + 0.12 * h;
             }
+            handles
         };
 
         // Exploded horizontal dimension "3600" (0 PDF text objects — pure SHX strokes!)
@@ -1007,7 +1219,10 @@ mod tests {
         add_arrow(&mut doc, [[0.0, -600.0], [220.0, -560.0], [220.0, -640.0]]);
         add_arrow(&mut doc, [[3600.0, -600.0], [3380.0, -560.0], [3380.0, -640.0]]);
         add_line(&mut doc, [220.0 * s, -600.0 * s], [3380.0 * s, -600.0 * s]);
-        add_word(&mut doc, "3600", 1600.0 * s, -540.0 * s, 130.0 * s, 0.0);
+        let mut words = vec![(
+            "3600",
+            add_word(&mut doc, "3600", 1600.0 * s, -540.0 * s, 130.0 * s, 0.0),
+        )];
 
         // Exploded vertical dimension "4800"
         add_line(&mut doc, [-100.0 * s, 0.0], [-720.0 * s, 0.0]);
@@ -1015,7 +1230,10 @@ mod tests {
         add_arrow(&mut doc, [[-600.0, 0.0], [-560.0, 220.0], [-640.0, 220.0]]);
         add_arrow(&mut doc, [[-600.0, 4800.0], [-560.0, 4580.0], [-640.0, 4580.0]]);
         add_line(&mut doc, [-600.0 * s, 220.0 * s], [-600.0 * s, 4580.0 * s]);
-        add_word(&mut doc, "4800", -420.0 * s, 2100.0 * s, 130.0 * s, std::f64::consts::FRAC_PI_2);
+        words.push((
+            "4800",
+            add_word(&mut doc, "4800", -420.0 * s, 2100.0 * s, 130.0 * s, std::f64::consts::FRAC_PI_2),
+        ));
 
         // 4 repeated valves enclosing pure stroked SHX tags "V-01".."V-04"
         for (vx, vy, rot, tag) in [
@@ -1040,7 +1258,7 @@ mod tests {
                 [(vx + r * cr) * s, (vy + r * sr) * s],
                 [(vx + 0.65 * r * cr) * s, (vy + 0.65 * r * sr) * s],
             );
-            add_word(&mut doc, tag, (vx - 160.0) * s, (vy - 40.0) * s, 80.0 * s, 0.0);
+            words.push((tag, add_word(&mut doc, tag, (vx - 160.0) * s, (vy - 40.0) * s, 80.0 * s, 0.0)));
         }
 
         // Negative trap: 16 parallel vertical hatch ticks
@@ -1075,9 +1293,15 @@ mod tests {
             dimension_layer: None,
             entity_stream_order: Vec::new(),
         };
+        let shield = stroked_text_shield(&outcome.doc, 1.0);
+        let shield_hex: BTreeSet<String> = shield.iter().map(|h| hex(*h)).collect();
+        let ends_before = line_ends(&outcome.doc);
+        let rois_before = roi_handle_sets(&cluster_stroked_text_rois(&outcome.doc, 1.0));
         let units_before = outcome.doc.header.insertion_units;
         let rep = run_full_pdf_recovery_for_export(&mut outcome, &mut Recovery::default());
-        let rois = cluster_stroked_text_rois(&outcome.doc, outcome.scale_ratio.unwrap_or(1.0));
+        let rois_after =
+            roi_handle_sets(&cluster_stroked_text_rois(&outcome.doc, outcome.scale_ratio.unwrap_or(1.0)));
+        let ends_after = line_ends(&outcome.doc);
         // Stroked dimension labels are never read back, so recovery has no text to re-probe
         // the dimension-consensus scale from: an uncalibrated page stays uncalibrated.
         assert_eq!(outcome.scale_ratio, None);
@@ -1096,12 +1320,163 @@ mod tests {
             0,
             "stroked text must never be heuristically replaced with guessed TEXT/MTEXT"
         );
-        assert!(!rois.is_empty(), "stroked text clusters must be preserved for VLM ROIs");
+        assert_eq!(rep.stroked_text_strokes_shielded, shield.len(), "{rep:?}");
+        // Every dimension label and every valve tag is its own text-like ROI before recovery and
+        // comes out of all three stages as an ROI holding the very same, untouched strokes.
+        for (word, handles) in &words {
+            let set = hex_set(handles);
+            assert!(set.is_subset(&shield_hex), "{word}: strokes must be shielded");
+            assert!(rois_before.iter().any(|r| r.is_superset(&set)), "{word}: no ROI before recovery");
+            assert!(rois_after.iter().any(|r| r.is_superset(&set)), "{word}: ROI lost by recovery");
+            for h in &set {
+                assert_eq!(ends_after.get(h), ends_before.get(h), "{word}: stroke {h} rewritten");
+            }
+        }
+        for roi in rois_before.iter().filter(|r| r.is_subset(&shield_hex)) {
+            assert!(rois_after.contains(roi), "shielded ROI {roi:?} changed by recovery");
+        }
+        // The labels are strokes, not measurement text: no DIMENSION may be fabricated from them,
+        // and none of the witness lines, spines or arrowheads may be consumed.
+        assert_eq!(rep.dimensions_recovered, 0, "{rep:?}");
+        assert_eq!(rep.dimension_primitives_removed, 0, "{rep:?}");
         assert_eq!(rep.block_attributes_recovered, 0, "{rep:?}");
+        // With the tags shielded, the four valves are the same circle + two stubs under rotation:
+        // one block, four inserts, and the differing stroked tags stay loose for the VLM.
         assert_eq!(rep.blocks_recovered, 1, "{rep:?}");
-        // Without shx_match stripping enclosed glyph strokes into TEXT, only the two
-        // unencumbered valve symbols match cleanly as 3-entity blocks while differing
-        // stroked tags stay intact for VLM recognition.
-        assert_eq!(rep.inserts_recovered, 2, "{rep:?}");
+        assert_eq!(rep.inserts_recovered, 4, "{rep:?}");
+    }
+
+    #[test]
+    fn equidistant_repeated_glyph_bars_never_merge_into_dashed() {
+        // Trap check: unshielded, the dashed stage fuses the eight collinear `T` bars into a line.
+        let mut bare = CadDocument::new();
+        let bare_glyphs = add_t_row(&mut bare, 0.0, 0.0, 8);
+        let rep = merge_collinear_dashed_lines(&mut bare, &mut Recovery::default(), &HashSet::new());
+        assert_eq!((rep.dashed_count, rep.segments_removed), (1, 8), "{rep:?}");
+        assert_eq!(line_ends(&bare).len(), bare_glyphs.len() - 8 + 1);
+
+        let mut doc = CadDocument::new();
+        let glyphs = add_t_row(&mut doc, 0.0, 0.0, 8);
+        let dashes = add_dash_run(&mut doc, 0.0, -40.0, 24);
+        let shield = stroked_text_shield(&doc, 1.0);
+        let glyph_handles: HashSet<Handle> = glyphs.iter().copied().collect();
+        assert_eq!(shield, glyph_handles, "only the joined glyph strokes are shielded, never the dash run");
+        let ends_before = line_ends(&doc);
+        let rois_before = roi_handle_sets(&cluster_stroked_text_rois(&doc, 1.0));
+        let glyph_set = hex_set(&glyphs);
+        assert!(rois_before.contains(&glyph_set), "{rois_before:?}");
+        assert!(rois_before.contains(&hex_set(&dashes)), "the dash run is an ROI before recovery");
+
+        let rep = run_structural_recovery(&mut doc, &mut Recovery::default(), true, &shield);
+        assert_eq!((rep.dashed_count, rep.segments_removed), (1, dashes.len()), "{rep:?}");
+        let ends_after = line_ends(&doc);
+        for h in &glyph_set {
+            assert_eq!(ends_after.get(h), ends_before.get(h), "glyph stroke {h} rewritten");
+        }
+        assert!(hex_set(&dashes).iter().all(|h| !ends_after.contains_key(h)));
+        assert_eq!(roi_handle_sets(&cluster_stroked_text_rois(&doc, 1.0)), vec![glyph_set]);
+    }
+
+    #[test]
+    fn shield_takes_joined_glyph_clusters_only_at_or_above_half_joined() {
+        // 3 `T` (6 joined) + 6 disjoint ticks = 12 strokes, exactly half joined: shielded.
+        let mut half = CadDocument::new();
+        let mut members = add_t_row(&mut half, 0.0, 0.0, 3);
+        members.extend(add_ticks(&mut half, 8.7, 6));
+        assert_eq!(cluster_stroked_text_rois(&half, 1.0).len(), 1);
+        let expected: HashSet<Handle> = members.iter().copied().collect();
+        assert_eq!(stroked_text_shield(&half, 1.0), expected);
+
+        // 2 `T` (4 joined) + 8 ticks = 12 strokes, one third joined: still an ROI, not shielded.
+        let mut sparse = CadDocument::new();
+        add_t_row(&mut sparse, 0.0, 0.0, 2);
+        add_ticks(&mut sparse, 5.9, 8);
+        assert_eq!(cluster_stroked_text_rois(&sparse, 1.0).len(), 1);
+        assert!(stroked_text_shield(&sparse, 1.0).is_empty());
+
+        // 5 `T` + 1 tick = 11 strokes: below an ROI, so nothing to shield.
+        let mut small = CadDocument::new();
+        add_t_row(&mut small, 0.0, 0.0, 5);
+        add_ticks(&mut small, 16.1, 1);
+        assert!(cluster_stroked_text_rois(&small, 1.0).is_empty());
+        assert!(stroked_text_shield(&small, 1.0).is_empty());
+
+        // 20 disjoint parallel bars: an ROI (see the VLM handoff test) but no letter junction.
+        let mut bars = CadDocument::new();
+        for i in 0..20 {
+            let x = 100.0 + (i as f64) * 1.5;
+            add_line(&mut bars, [x, 100.0], [x, 104.0]);
+        }
+        assert_eq!(cluster_stroked_text_rois(&bars, 1.0).len(), 1);
+        assert!(stroked_text_shield(&bars, 1.0).is_empty());
+
+        // 14 closed polyline rings (an `O` each) are connected figures on their own.
+        let mut rings = CadDocument::new();
+        let mut ring_handles = HashSet::new();
+        for i in 0..14 {
+            let x = i as f64 * 2.6;
+            let mut ring = acadrust::entities::LwPolyline::from_points(vec![
+                acadrust::types::Vector2::new(x, 0.0),
+                acadrust::types::Vector2::new(x + 2.0, 0.0),
+                acadrust::types::Vector2::new(x + 2.0, 3.0),
+                acadrust::types::Vector2::new(x, 3.0),
+            ]);
+            ring.is_closed = true;
+            ring_handles.insert(rings.add_entity(EntityType::LwPolyline(ring)).unwrap());
+        }
+        assert_eq!(stroked_text_shield(&rings, 1.0), ring_handles);
+    }
+
+    #[test]
+    fn native_text_dimensions_still_recover_beside_shielded_glyph_strokes() {
+        use acadrust::entities::{Solid, Text};
+        let s = 1.0_f64 / 20.0_f64;
+        let build = |with_glyphs: bool| {
+            let mut doc = CadDocument::new();
+            let arrow = |d: &mut CadDocument, pts: [[f64; 2]; 3]| {
+                let v = |p: [f64; 2]| Vector3::new(p[0] * s, p[1] * s, 0.0);
+                d.add_entity(EntityType::Solid(Solid::new(v(pts[0]), v(pts[1]), v(pts[2]), v(pts[2]))))
+                    .unwrap();
+            };
+            add_line(&mut doc, [0.0, -100.0 * s], [0.0, -720.0 * s]);
+            add_line(&mut doc, [3600.0 * s, -100.0 * s], [3600.0 * s, -720.0 * s]);
+            arrow(&mut doc, [[0.0, -600.0], [220.0, -560.0], [220.0, -640.0]]);
+            arrow(&mut doc, [[3600.0, -600.0], [3380.0, -560.0], [3380.0, -640.0]]);
+            add_line(&mut doc, [220.0 * s, -600.0 * s], [3380.0 * s, -600.0 * s]);
+            let mut t = Text::with_value("3600", Vector3::new(1600.0 * s, -540.0 * s, 0.0));
+            t.height = 130.0 * s;
+            doc.add_entity(EntityType::Text(t)).unwrap();
+
+            add_line(&mut doc, [-100.0 * s, 0.0], [-720.0 * s, 0.0]);
+            add_line(&mut doc, [-100.0 * s, 4800.0 * s], [-720.0 * s, 4800.0 * s]);
+            arrow(&mut doc, [[-600.0, 0.0], [-560.0, 220.0], [-640.0, 220.0]]);
+            arrow(&mut doc, [[-600.0, 4800.0], [-560.0, 4580.0], [-640.0, 4580.0]]);
+            add_line(&mut doc, [-600.0 * s, 220.0 * s], [-600.0 * s, 4580.0 * s]);
+            let mut t = Text::with_value("4800", Vector3::new(-420.0 * s, 2100.0 * s, 0.0));
+            t.height = 130.0 * s;
+            t.rotation = std::f64::consts::FRAC_PI_2;
+            doc.add_entity(EntityType::Text(t)).unwrap();
+
+            // A stroked note between the witness lines, just above the horizontal dimension.
+            let glyphs = if with_glyphs { add_t_row(&mut doc, 80.0, -15.0, 8) } else { Vec::new() };
+            (doc, glyphs)
+        };
+
+        let (mut base, _) = build(false);
+        let base_rep = run_structural_recovery(&mut base, &mut Recovery::default(), false, &HashSet::new());
+        assert_eq!(base_rep.dimensions_recovered, 2, "{base_rep:?}");
+
+        let (mut doc, glyphs) = build(true);
+        let shield = stroked_text_shield(&doc, 1.0);
+        assert_eq!(shield, glyphs.iter().copied().collect::<HashSet<_>>());
+        let ends_before = line_ends(&doc);
+        let rep = run_structural_recovery(&mut doc, &mut Recovery::default(), false, &shield);
+        assert_eq!(rep.dimensions_recovered, base_rep.dimensions_recovered, "{rep:?}");
+        assert_eq!(rep.dimension_primitives_removed, base_rep.dimension_primitives_removed, "{rep:?}");
+        assert_eq!(rep.dashed_count, 0, "{rep:?}");
+        let ends_after = line_ends(&doc);
+        for h in &hex_set(&glyphs) {
+            assert_eq!(ends_after.get(h), ends_before.get(h), "glyph stroke {h} rewritten");
+        }
     }
 }

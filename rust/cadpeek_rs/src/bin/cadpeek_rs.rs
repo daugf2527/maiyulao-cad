@@ -1946,6 +1946,15 @@ fn build_doctor_json() -> Value {
     });
     if let Value::Object(map) = &mut obj {
         map.extend(_rust_core::runtime_report::doctor_runtime_fields(measure_cache::enabled()));
+        // Only present while a removed variable is still set, so a removal is never silent.
+        let retired = cad_runtime::runtime_config::RuntimeConfig::retired_env_vars_from_env();
+        if !retired.is_empty() {
+            let entries = retired
+                .iter()
+                .map(|v| serde_json::json!({ "name": v.name, "status": "ignored", "note": v.note }))
+                .collect();
+            map.insert("retired_env_vars".to_string(), Value::Array(entries));
+        }
         // Appended last so every existing key keeps its position.
         map.insert("fonts".to_string(), build_doctor_fonts_json());
     }
@@ -2762,6 +2771,13 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 );
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
                 print_doctor_font_lines(&obj);
+                for v in obj["retired_env_vars"].as_array().into_iter().flatten() {
+                    println!(
+                        "Retired env : {} is set but ignored. {}",
+                        v["name"].as_str().unwrap_or_default(),
+                        v["note"].as_str().unwrap_or_default()
+                    );
+                }
             }
         }
         Commands::Inspect(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {

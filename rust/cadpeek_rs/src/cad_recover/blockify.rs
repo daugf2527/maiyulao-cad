@@ -1258,10 +1258,18 @@ fn collect_singleton_symbols(
 }
 
 /// Cluster congruent repeated 2D symbols and anchor-OBB subgraphs into `PDF_BLK_{n}` block
-/// definitions + `Insert` references.
-pub(crate) fn recover_repeated_blocks(doc: &mut CadDocument, recovery: &mut super::Recovery) -> BlockifyReport {
+/// definitions + `Insert` references. Entities in `shield` never become block members.
+pub(crate) fn recover_repeated_blocks(
+    doc: &mut CadDocument,
+    recovery: &mut super::Recovery,
+    shield: &HashSet<Handle>,
+) -> BlockifyReport {
     let mut report = BlockifyReport::default();
-    let prims: Vec<Prim2D> = doc.entities().filter_map(sample_entity_2d).collect();
+    let prims: Vec<Prim2D> = doc
+        .entities()
+        .filter(|e| !shield.contains(&e.common().handle))
+        .filter_map(sample_entity_2d)
+        .collect();
     if prims.len() < 3 {
         return report;
     }

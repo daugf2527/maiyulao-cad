@@ -93,6 +93,22 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_WEB_DEV_PROXY", legacy_alias: None, description: "Enable frontend dev-server proxy mode when set to 1/true/yes/on" },
 ];
 
+/// A runtime variable whose feature was removed. Nothing reads it any more; `doctor` names it
+/// while it is still set, so the removal never goes unnoticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredEnvVar {
+    pub name: &'static str,
+    pub note: &'static str,
+}
+
+const OCR_SIDECAR_RETIRED_NOTE: &str = "The external stroke-OCR sidecar was removed, so this variable has no effect. Stroked text is reported as geometric ROIs instead (`inspect`: exploded_stroke_text.candidate_text_rois; PDF import: stroked_text_rois) for a VLM to read.";
+
+/// Retired variables, each with what replaced it.
+pub const RETIRED_ENV_VARS: &[RetiredEnvVar] = &[
+    RetiredEnvVar { name: "MAIYULAO_OCR_SIDECAR", note: OCR_SIDECAR_RETIRED_NOTE },
+    RetiredEnvVar { name: "CADPEEK_OCR_SIDECAR", note: OCR_SIDECAR_RETIRED_NOTE },
+];
+
 /// Immutable, strongly-typed snapshot of all `L1..L5` runtime configuration knobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeConfig {
@@ -248,6 +264,19 @@ impl RuntimeConfig {
     /// decoded text, too often to build a whole snapshot each time.
     pub fn shx_dir_from_env() -> Option<(&'static str, OsString)> {
         EnvLookup { lookup: |key: &str| std::env::var_os(key) }.shx_dir()
+    }
+
+    /// [`RETIRED_ENV_VARS`] that are set in the process environment, a blank value included.
+    pub fn retired_env_vars_from_env() -> Vec<RetiredEnvVar> {
+        Self::retired_env_vars_from_lookup(|key| std::env::var_os(key))
+    }
+
+    /// [`Self::retired_env_vars_from_env`] over an arbitrary OS-string lookup closure.
+    pub fn retired_env_vars_from_lookup<F>(mut lookup: F) -> Vec<RetiredEnvVar>
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        RETIRED_ENV_VARS.iter().copied().filter(|v| lookup(v.name).is_some()).collect()
     }
 
     /// Build a [`RuntimeConfig`] from a pure UTF-8 lookup closure (zero global env mutation).
@@ -509,6 +538,26 @@ mod tests {
         assert!(mixed.domain_lexicons_disabled && !mixed.project_consistency_disabled);
         let consistency = RuntimeConfig::from_lookup(|k| (k == "MAIYULAO_DISABLE_PROJECT_CONSISTENCY").then_some("1"));
         assert!(consistency.project_consistency_disabled && !consistency.domain_lexicons_disabled);
+    }
+
+    #[test]
+    fn retired_ocr_sidecar_names_are_reported_but_never_read() {
+        assert!(RuntimeConfig::retired_env_vars_from_lookup(|_| None).is_empty());
+        let blank_legacy =
+            RuntimeConfig::retired_env_vars_from_lookup(|k| (k == "CADPEEK_OCR_SIDECAR").then(OsString::new));
+        assert_eq!(blank_legacy.iter().map(|v| v.name).collect::<Vec<_>>(), ["CADPEEK_OCR_SIDECAR"]);
+        let both = RuntimeConfig::retired_env_vars_from_lookup(|k| {
+            matches!(k, "MAIYULAO_OCR_SIDECAR" | "CADPEEK_OCR_SIDECAR").then(|| OsString::from("/opt/ocr"))
+        });
+        assert_eq!(both.iter().map(|v| v.name).collect::<Vec<_>>(), ["MAIYULAO_OCR_SIDECAR", "CADPEEK_OCR_SIDECAR"]);
+        for v in RETIRED_ENV_VARS {
+            assert!(!v.note.is_empty());
+            assert!(
+                ENV_VAR_SPECS.iter().all(|s| s.primary != v.name && s.legacy_alias != Some(v.name)),
+                "{} is registered as live and retired at once",
+                v.name
+            );
+        }
     }
 
     #[test]
