@@ -66,10 +66,117 @@ class TestWasmPortableVmDetection(unittest.TestCase):
             "use rayon::prelude::*;\n": "rayon",
             "fn f() { std::process::exit(1) }\n": "std::process",
             "fn f() { let _ = std::net::TcpStream::connect(\"x\"); }\n": "std::net",
+            # Glob imports: the glob path itself is portable, the names it binds are not.
+            "use std::time::*;\nfn f() { let _ = Instant::now(); }\n": "std::time::Instant",
+            "use std::time::*;\nfn f() { let _ = SystemTime::now(); }\n": "std::time::SystemTime",
+            "use std::time::*;\nfn f() -> u64 { UNIX_EPOCH.elapsed().unwrap().as_secs() }\n": "std::time::UNIX_EPOCH",
+            "use std::*;\nfn f() { thread::spawn(|| ()); }\n": "std::thread",
+            "use std::*;\nfn f() { let _ = time::Instant::now(); }\n": "std::time::Instant",
+            "use std::*;\nfn f() { let _ = fs::read(\"a\"); }\n": "std::fs",
+            "use std::*;\nfn f() { process::exit(1) }\n": "std::process",
+            "use std::*;\nfn f() { let _ = net::TcpStream::connect(\"x\"); }\n": "std::net",
+            "use ::std::{io, *};\nfn f() { thread::sleep(Default::default()); }\n": "std::thread",
+            "use std::{time::{self, *}};\nfn f() { let _ = Instant::now(); }\n": "std::time::Instant",
+            "use std::time as t;\nuse t::*;\nfn f() { let _ = Instant::now(); }\n": "std::time::Instant",
+            "use std::*;\nuse time::*;\nfn f() { let _ = SystemTime::now(); }\n": "std::time::SystemTime",
+            "use std::thread::*;\nfn f() { spawn(|| ()); }\n": "std::thread",
+            # A `use` rooted at an alias, even one declared after it, and multi-segment alias paths.
+            "use t::Instant;\nuse std::time as t;\n": "std::time::Instant",
+            "use std as s;\nfn f() { let _ = s::fs::read(\"a\"); }\n": "std::fs",
+            "use std as s;\nfn f() { let _ = s :: time :: Instant :: now(); }\n": "std::time::Instant",
+            # Char/byte literals and raw strings must not hide the rest of the line.
+            "fn f() { let q = '\"'; let _ = std::fs::read(\"a\"); }\n": "std::fs",
+            "fn f() { let q = b'\"'; let _ = std::fs::read(\"a\"); }\n": "std::fs",
+            "fn f() { let q = '\\''; let _ = std::fs::read(\"a\"); }\n": "std::fs",
+            "fn f() { let q = '\\u{22}'; std::process::exit(0) }\n": "std::process",
+            "fn f() { let q = '\\x22'; std::process::exit(0) }\n": "std::process",
+            "fn f() { let s = r#\"\" // \"#; std::thread::yield_now(); }\n": "std::thread",
+            "fn f<'a>(x: &'a str) -> &'a str { std::process::abort() }\n": "std::process",
         }
         for src, expected in cases.items():
             with self.subTest(src=src):
                 self.assertIn(expected, _paths(src))
+
+    def test_glob_reports_each_use_site_not_the_portable_import(self) -> None:
+        src = "use std::time::*;\nfn f() -> Duration {\n    let a = Instant::now();\n    let b: Instant = a;\n    b.elapsed()\n}\n"
+        self.assertEqual(
+            [(ln, p) for ln, p, _ in vag.find_wasm_unsupported_uses(src)],
+            [(3, "std::time::Instant"), (4, "std::time::Instant")],
+        )
+
+    def test_code_off_on_wasm_is_skipped_but_uncertain_cfg_is_scanned(self) -> None:
+        skipped = {
+            "same-line cfg(test) module": "#[cfg(test)] mod t { use std::fs; }\n",
+            "same-line #[test] fn": "#[test] fn t() { std::fs::read(\"a\").ok(); }\n",
+            "tokio::test": "#[tokio::test]\nasync fn t() { std::thread::spawn(|| ()); }\n",
+            "cfg(test) use": "#[cfg(test)]\nuse std::time::Instant;\n",
+            "host-only fn": "#[cfg(not(target_arch = \"wasm32\"))]\nfn host() { std::fs::read(\"a\").ok(); }\n",
+            "host-only family": "#[cfg(not(target_family = \"wasm\"))]\nuse std::time::Instant;\n",
+            "windows": "#[cfg(windows)]\nfn w() { std::process::exit(0) }\n",
+            "all(unix, feature)": "#[cfg(all(unix, feature = \"x\"))]\nfn u() { std::fs::read(\"a\").ok(); }\n",
+            "any(test, linux)": "#[cfg(any(test, target_os = \"linux\"))]\nfn u() { std::fs::read(\"a\").ok(); }\n",
+            "stacked attributes": "#[cfg(test)]\n#[allow(dead_code)]\n#[inline]\nfn t() { std::fs::read(\"a\").ok(); }\n",
+            "statement in fn": "fn f() {\n    #[cfg(not(target_arch = \"wasm32\"))]\n    let _ = std::fs::read(\"a\");\n}\n",
+            "file-level inner cfg": "#![cfg(not(target_arch = \"wasm32\"))]\nuse std::fs;\nfn f() { std::process::exit(0) }\n",
+            "nested block comment": "/* a /* b */ std::fs::read() */ fn f() {}\n",
+            "raw string": "fn f() { let s = r##\"std::fs::read(\"#\") \"##; }\n",
+            "line comment": "fn f() {} // use std::fs;\n",
+            "string with comment marker": "fn f() { let s = \"// \\\" std::fs::read\"; }\n",
+        }
+        for label, src in skipped.items():
+            with self.subTest(label=label):
+                self.assertEqual(_paths(src), [])
+        scanned = {
+            "wasm-only cfg": "#[cfg(target_arch = \"wasm32\")]\nfn w() { std::fs::read(\"a\").ok(); }\n",
+            "feature cfg": "#[cfg(feature = \"x\")]\nfn w() { std::fs::read(\"a\").ok(); }\n",
+            "not(test)": "#[cfg(not(test))]\nfn w() { std::fs::read(\"a\").ok(); }\n",
+            "any(test, feature)": "#[cfg(any(test, feature = \"x\"))]\nfn w() { std::fs::read(\"a\").ok(); }\n",
+            "malformed cfg": "#[cfg(not(test, feature))]\nfn w() { std::fs::read(\"a\").ok(); }\n",
+            "cfg_attr is not cfg": "#[cfg_attr(test, allow(dead_code))]\nfn w() { std::fs::read(\"a\").ok(); }\n",
+            "inner cfg inside a module": "mod m {\n    #![cfg(test)]\n}\nfn w() { std::fs::read(\"a\").ok(); }\n",
+        }
+        for label, src in scanned.items():
+            with self.subTest(label=label):
+                self.assertIn("std::fs", _paths(src))
+
+    def test_skipped_item_never_swallows_the_next_one(self) -> None:
+        cases = {
+            "generic commas": "#[test] fn t<A, B: Into<Vec<u8>>>() {}\nfn f() { std::fs::read(\"a\").ok(); }\n",
+            "brace char in test module": "#[cfg(test)]\nmod t {\n    fn g() -> char { '{' }\n}\nfn f() { std::fs::read(\"a\").ok(); }\n",
+            "closing brace char": "#[cfg(test)]\nmod t { fn g() -> char { '}' } }\nfn f() { std::fs::read(\"a\").ok(); }\n",
+            "array type semicolon": "#[cfg(test)]\nconst C: [u8; 2] = [1, 2];\nfn f() { std::fs::read(\"a\").ok(); }\n",
+            "struct field": "struct S {\n    #[cfg(test)]\n    a: Vec<u8>,\n    b: std::fs::File,\n}\n",
+            "match arm": "fn f(x: u8) {\n    match x {\n        #[cfg(test)]\n        0 => {}\n        _ => { std::fs::read(\"a\").ok(); }\n    }\n}\n",
+        }
+        for label, src in cases.items():
+            with self.subTest(label=label):
+                self.assertIn("std::fs", _paths(src))
+
+    def test_extreme_scales_and_nesting(self) -> None:
+        self.assertEqual(vag.find_wasm_unsupported_uses(""), [])
+        self.assertEqual(vag.find_wasm_unsupported_uses("\n" * 5), [])
+        # A 20k-line file: the one trap on the last line is reported at its exact line.
+        big = "fn f() { let _ = 1 + 2; }\n" * 20_000 + "fn g() { std::thread::yield_now(); }\n"
+        self.assertEqual([(ln, p) for ln, p, _ in vag.find_wasm_unsupported_uses(big)], [(20_001, "std::thread")])
+        # 200 nested modules: a test module at the bottom is skipped, production code after it is not.
+        depth = 200
+        nested = "mod m {\n" * depth + "#[cfg(test)] mod t { use std::fs; }\nfn p() { std::process::exit(0) }\n" + "}\n" * depth
+        self.assertEqual(_paths(nested), ["std::process"])
+        # A deeply nested use tree still binds the leaf name.
+        tree = "use std::" + "{" * 50 + "time::Instant" + "}" * 50 + ";\n"
+        self.assertEqual(_paths(tree), ["std::time::Instant"])
+        # A long run of literals and nested comments keeps line numbers exact.
+        noisy = "/* /* */ */ let a = '\"'; let b = \"'\"; let c = r#\"\"\"#;\n" * 1000 + "fn z() { std::fs::read(\"a\").ok(); }\n"
+        self.assertEqual([ln for ln, _, _ in vag.find_wasm_unsupported_uses(noisy)], [1001])
+
+    def test_mask_keeps_offsets_and_line_breaks(self) -> None:
+        src = "let a = '\"'; /* x\n /* y */ \n */ let s = r#\"a\nb\"#; // c\nlet l: &'static str = \"q\";\n"
+        masked = vag.mask_rust_source(src)
+        self.assertEqual(len(masked), len(src))
+        self.assertEqual([i for i, c in enumerate(masked) if c == "\n"], [i for i, c in enumerate(src) if c == "\n"])
+        self.assertNotIn('"', masked)
+        self.assertNotIn("/*", masked)
+        self.assertIn("&'static str", masked)
 
     def test_reports_the_source_line(self) -> None:
         src = "// header\n\nuse web_time::Duration;\nfn f() {\n    let _ = std::time::Instant::now();\n}\n"
@@ -101,6 +208,74 @@ class TestWasmPortableVmDetection(unittest.TestCase):
     def test_unrelated_module_named_like_std_is_not_followed(self) -> None:
         src = "mod time { pub struct Instant; }\nfn f() { let _ = time::Instant; }\n"
         self.assertEqual(_paths(src), [])
+
+    def test_explicit_imports_and_local_items_shadow_globs(self) -> None:
+        cases = [
+            "use web_time::Instant;\nuse std::time::*;\nfn f() { let _ = Instant::now(); let _ = Duration::ZERO; }\n",
+            "use std::time::*;\nfn f() -> Duration { Duration::from_millis(1) }\n",
+            "use std::*;\nmod time { pub struct Instant; }\nfn f() { let _ = time::Instant; }\n",
+            "use web_time as time;\nuse std::*;\nfn f() { let _ = time::Instant::now(); }\n",
+            "use std::time::*;\nstruct Instant;\nfn f() { let _ = Instant; }\n",
+            "use std::*;\nfn f(thread: u8) -> u8 { thread }\n",
+            "use std::*;\nfn f() { let _ = collections::BTreeMap::<u8, u8>::new(); }\n",
+            "use std::time::*;\nfn f(x: web_time::Instant) { let _ = x.Instant; }\n",
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                self.assertEqual(_paths(src), [])
+        # Shadowing one glob name leaves the others bound.
+        self.assertEqual(
+            _paths("use web_time::Instant;\nuse std::time::*;\nfn f() { let _ = SystemTime::now(); }\n"),
+            ["std::time::SystemTime"],
+        )
+
+
+class TestCfgEvaluationOnWasm(unittest.TestCase):
+    def test_truth_table(self) -> None:
+        table = {
+            "test": False,
+            "not(test)": True,
+            'target_arch = "wasm32"': True,
+            'target_arch = "x86_64"': False,
+            'not(target_arch = "wasm32")': False,
+            'target_family = "wasm"': True,
+            'target_os = "unknown"': True,
+            'target_os = "linux"': False,
+            "unix": False,
+            "windows": False,
+            'all(target_arch = "wasm32", target_os = "unknown")': True,
+            'all(target_arch = "wasm32", feature = "x")': None,
+            'all(unix, feature = "x")': False,
+            'any(test, all(target_arch = "wasm32", target_os = "unknown"))': True,
+            'any(test, feature = "x")': None,
+            'not(any(test, feature = "x"))': None,
+            "all()": True,
+            "any()": False,
+            'feature = "x"': None,
+            "debug_assertions": None,
+            "": None,
+            "not(test, unix)": None,
+            "all(test": None,
+            'target_arch "wasm32"': None,
+            "test test": None,
+        }
+        for expr, expected in table.items():
+            with self.subTest(expr=expr):
+                self.assertIs(vag.eval_cfg_on_wasm(expr), expected)
+
+    def test_deeply_nested_predicate(self) -> None:
+        self.assertIs(vag.eval_cfg_on_wasm("not(" * 101 + "test" + ")" * 101), True)
+        self.assertIs(vag.eval_cfg_on_wasm("not(" * 100 + "test" + ")" * 100), False)
+
+
+class TestSharedLineHelpersUnderstandCharLiterals(unittest.TestCase):
+    def test_strip_line_comment_keeps_string_after_quote_char(self) -> None:
+        line = "let q = '\"'; let s = \"//x\"; // trailing"
+        self.assertEqual(vag._strip_line_comment(line).rstrip(), "let q = '\"'; let s = \"//x\";")
+
+    def test_brace_char_in_test_module_does_not_hide_production_code(self) -> None:
+        src = "#[cfg(test)]\nmod t {\n    fn g() -> char { '{' }\n}\nfn prod() {}\n"
+        self.assertEqual([code.strip() for _, code in vag.strip_tests_and_comments(src)], ["fn prod() {}"])
 
 
 class TestWasmPortableVmGate(unittest.TestCase):
