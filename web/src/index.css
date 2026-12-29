@@ -35,6 +35,8 @@
   --color-good-soft: var(--good-soft);
   --color-bad: var(--bad);
   --color-bad-soft: var(--bad-soft);
+  /* Only for the icon of Claude. */
+  --color-claude: #d97757;
 }
 
 /* Black and white with cool greys. The logo's orange is the only accent; accent-ink is the same orange, readable as text. */
@@ -444,9 +446,14 @@
   .turning {
     display: inline-grid;
   }
-  .turning > svg {
+  .turning > * {
     grid-area: 1 / 1;
     transition: scale 260ms var(--ease-fluid), rotate 260ms var(--ease-fluid), opacity 160ms ease-out;
+  }
+  /* These fill their whole box, and lucide leaves an edge free. At 12px they look as large as its icons of 14px. */
+  .ai-icon {
+    font-size: 12px;
+    pointer-events: none;
   }
   .turning > [data-off] {
     scale: 0.3;

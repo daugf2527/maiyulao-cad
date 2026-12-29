@@ -16,11 +16,14 @@ import { QuestionBar } from './QuestionBar'
 import { RequestCard, type Progress } from './RequestCard'
 import { RestBar } from './RestBar'
 import { keepPress } from './keepPress'
+import { takeLostKeyboard } from './keyboard'
 import { withMentions, type Mention } from './mentions'
+import { modelChoice } from './modelChoice'
 import { Notice, SetUp } from './SetUp'
 import { useChat, type About } from './useChat'
 import { useFiles } from './useFiles'
-import { useModel } from './useModel'
+import { useSettings } from './useSettings'
+import type { SigningIn } from './useSignIn'
 import { useStatus } from './useStatus'
 
 type Props = {
@@ -33,32 +36,32 @@ type Props = {
   /** The bar on the drawing is in use. */
   wide: boolean
   first?: DOMRect
+  signIn: SigningIn
   onWide: (wide: boolean) => void
   onOpen: () => void
   onClose: () => void
   onProblem: (error: unknown) => void
 }
 
-/** Remembers where the person said yes to. Another service is another question. The number goes up when more is sent than the notice said before. */
-const AGREED = 'maiyulao-ai-agreed-2'
 /** A drawing that is dropped on the chat opens, as anywhere else on the page. */
-const DRAWING = /\.(?:dwg|dxf)$/i
+const OPENS = /\.(?:dwg|dxf)$/i
 
 /** The chat with an AI about the open drawing. It starts in the bar on the drawing, and goes on in the panel. Loaded with the first click on the bar. */
-export default function Ask({ about, changing, inPanel, panel, wide, first, onWide, onOpen, onClose, onProblem }: Props) {
+export default function Ask({ about, changing, inPanel, panel, wide, first, signIn, onWide, onOpen, onClose, onProblem }: Props) {
   const { t } = useI18n()
   const { ask } = t
   const status = useStatus()
-  const [agreed, setAgreed] = useState(() => localStorage.getItem(AGREED))
+  const { settings, isPending, change } = useSettings(onProblem)
   const [draft, setDraft] = useState('')
   const [mentions, setMentions] = useState<Mention[]>([])
   const files = useFiles()
   const [progress, setProgress] = useState<Progress>()
   const [isOver, setIsOver] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
-  const choice = useModel(status.data ?? { state: 'missing' })
+  const choice = modelChoice(status.data ?? { state: 'missing' }, settings, change)
+  // Another service is another question.
   const service = status.data?.runsOn ?? ANTHROPIC
-  const isReady = status.data?.state === 'ready' && agreed === service
+  const isReady = status.data?.state === 'ready' && settings.agreed.includes(service)
   const canSend = isReady && !status.isPlaceholderData && !status.isError
   const chat = useChat({
     service: canSend ? service : undefined,
@@ -103,14 +106,14 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
   /** What has to be done before the first question. */
   const todo: ReactNode =
     status.isError ? <Problem error={status.error} onRetry={retry} />
-    : !status.data || status.isPlaceholderData || isReady ? null
-    : status.data.state !== 'ready' ? <SetUp state={status.data.state} checking={status.isFetching} onRetry={retry} />
+    : !status.data || status.isPlaceholderData || isPending || isReady ? null
+    : status.data.state !== 'ready' ? <SetUp state={status.data.state} signIn={signIn} checking={status.isFetching} onCheck={retry} />
     : (
       <Notice
         service={service}
+        pays={status.data.pays}
         onAgree={() => {
-          localStorage.setItem(AGREED, service)
-          setAgreed(service)
+          change({ agree: service })
           bar.current?.querySelector('textarea')?.focus()
         }}
       />
@@ -122,6 +125,12 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
   useEffect(() => {
     if (code === 'AI_SIGNED_OUT' || code === 'AI_OTHER_SERVICE') void refetch()
   }, [code, refetch])
+  // The button that was pressed is gone, and the question is next.
+  useEffect(() => {
+    // In the panel, a finger would bring up the keyboard over the answer.
+    const isInUse = isDockOpen || (inPanel && window.matchMedia('(pointer: fine)').matches)
+    if (isInUse && !signIn.way) takeLostKeyboard(bar.current?.querySelector('textarea') ?? null)
+  }, [isDockOpen, inPanel, signIn.way])
 
   const send = () => {
     chat.send(withMentions(draft, mentions, ask), files.all)
@@ -146,7 +155,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
     onDrop: (event: DragEvent) => {
       setIsOver(false)
       const dropped = [...event.dataTransfer.files]
-      if (DRAWING.test(dropped[0]?.name ?? '')) return
+      if (OPENS.test(dropped[0]?.name ?? '')) return
       event.preventDefault()
       event.stopPropagation()
       addFiles(dropped)
@@ -229,7 +238,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
               {todo ?? <><p className="mb-1 text-muted">{ask.intro}</p>{exampleButtons}</>}
             </ScrollArea>
           ) : (
-            <Conversation messages={messages} lastQuestion={question} onAgain={chat.again} />
+            <Conversation messages={messages} lastQuestion={question} onAgain={chat.again} pays={status.data?.pays === 'use'} />
           )}
           {inPanel && (
             <div ref={fluidHeight} className="flex min-h-0 flex-col justify-end p-2 pt-1">

@@ -104,7 +104,7 @@ pub(super) fn images(
     let mut all = HashMap::new();
     for (name, image) in pages.values().flatten().flat_map(|page| &page.images) {
         if all.insert(name.clone(), Some(Arc::clone(image))).is_none() {
-            bytes += image.rgba_premul.len();
+            bytes += image.decoded_bytes();
         }
     }
     (all, bytes)

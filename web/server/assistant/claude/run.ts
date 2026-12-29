@@ -5,7 +5,7 @@ import { realpathSync } from 'node:fs'
 import { rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
-import { ANTHROPIC, type AiStatus, type ChatFile } from '../../../shared/chat.ts'
+import { ANTHROPIC, type AiStatus, type ChatFile, type SignIn } from '../../../shared/chat.ts'
 import { parseJson, type Json } from '../../cli/run.ts'
 import { AiError, type Adapter, type Turn } from '../adapter.ts'
 import { linesOf } from '../lines.ts'
@@ -13,6 +13,7 @@ import { cleanEnvironment, serviceHost } from './environment.ts'
 import { listModels } from './models.ts'
 import { askProgram, findClaude, startProgram, startTidying, stopProgram } from './program.ts'
 import { quietClock } from './quietClock.ts'
+import { signInWith } from './signIn.ts'
 import { problemOf, Reader, SEARCH, SERVER, toolName } from './reader.ts'
 
 /** When the person has not chosen: quick, good with numbers, and light on their plan. */
@@ -22,6 +23,9 @@ const QUIET_MS = 3 * 60 * 1000
 
 /** A person may think, or be at lunch, before they reply to a question of the AI. */
 const REPLY_MS = 24 * 60 * 60 * 1000
+
+/** Sign-ins that belong to a plan. Every other one is paid for each use. */
+const PLANS = new Set(['claude.ai', 'oauth_token'])
 
 const missing = () => new AiError('AI_MISSING', 'Claude Code is not installed.')
 
@@ -46,7 +50,15 @@ async function status(): Promise<AiStatus> {
   // Another service has its own key, which `auth status` does not know about.
   if (runsOn) return { state: 'ready', runsOn, ...choice }
   // An older version may not know this question. The answer itself then says what is wrong.
-  return parseJson(account ?? '')?.loggedIn === false ? { state: 'signed-out' } : { state: 'ready', ...choice }
+  const { loggedIn, authMethod, apiKeySource } = parseJson(account ?? '') ?? {}
+  if (loggedIn === false) return { state: 'signed-out' }
+  return { state: 'ready', ...(typeof authMethod === 'string' && { pays: PLANS.has(authMethod) && !apiKeySource ? 'plan' : 'use' }), ...choice }
+}
+
+async function signIn(way: SignIn, signal: AbortSignal) {
+  const program = await findClaude()
+  if (!program) throw missing()
+  await signInWith(program, way, signal)
 }
 
 /** The key is in a file, because other people on the computer can read the arguments of a program. */
@@ -71,8 +83,8 @@ async function answer(turn: Turn) {
   const program = await findClaude()
   if (!program) throw missing()
   const env = cleanEnvironment()
-  // Check the same environment that starts the program. Settings can change after consent.
-  if ((serviceHost(env) ?? ANTHROPIC) !== (turn.service ?? ANTHROPIC)) throw new AiError('AI_OTHER_SERVICE', 'Claude Code now uses another service.')
+  // The person's settings can name another service at any time, also after they agreed to this one.
+  if ((serviceHost(env) ?? ANTHROPIC) !== turn.service) throw new AiError('AI_OTHER_SERVICE', 'Claude Code now uses another service.')
   used = program
   await writeSecret(turn)
   signal.throwIfAborted()
@@ -119,6 +131,7 @@ async function answer(turn: Turn) {
   } finally {
     clock.stop()
     signal.removeEventListener('abort', stop)
+    if (reader.cost) turn.onCost(reader.cost)
     // Without a reader, it could wait for one forever.
     child.stdout.resume()
     // After its answer it still saves the chat, and ends by itself. Everything else is stopped.
@@ -149,4 +162,4 @@ function forget(folder: string) {
   startTidying(used, ['purge', '--yes', place], { env: cleanEnvironment(), cwd: os.homedir() })
 }
 
-export const claude: Adapter = { status, answer, forget }
+export const claude: Adapter = { status, signIn, answer, forget }

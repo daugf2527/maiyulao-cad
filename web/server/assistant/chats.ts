@@ -1,6 +1,6 @@
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import { ANTHROPIC, type AiStatus, type ChatEvent, type ChatProblem, type Question, type Reply } from '../../shared/chat.ts'
+import { ANTHROPIC, type AiStatus, type ChatEvent, type ChatProblem, type Question, type Reply, type SignIn } from '../../shared/chat.ts'
 import { CliError } from '../cli/run.ts'
 import { createFolder, FORGOTTEN_MS, type Folder, type StoredDoc } from '../documents/store.ts'
 import { AiError, type Session } from './adapter.ts'
@@ -178,8 +178,13 @@ let known: AiStatus | undefined
 /** Two windows that ask at the same time get the same answer. */
 export function aiStatus(): Promise<AiStatus> {
   if (closing > 0) return Promise.reject(stopping())
-  asking ??= claude.status().then((status) => (known = status)).finally(() => (asking = undefined))
-  return asking
+  const answer: Promise<AiStatus> = (asking ??= claude.status().then((status) => {
+    if (asking === answer) known = status
+    return status
+  }).finally(() => {
+    if (asking === answer) asking = undefined
+  }))
+  return answer
 }
 
 const isOffered = ({ model, effort }: Pick<Question, 'model' | 'effort'>) => {
@@ -203,7 +208,7 @@ async function withModel(question: Question): Promise<Question> {
 
 const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
 
-async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, selected, service, model, effort, search = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
+async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, selected, service, model, effort, search = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void, onCost: (cost: number) => void) {
   signal.throwIfAborted()
   if (chat.copy?.of !== doc.id) chat.copy = { of: doc.id, name: await chat.drawing.keepCopy(doc) }
   const { name } = chat.copy
@@ -227,6 +232,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
       question: wordsFor(question, { changed: chat.session !== undefined && chat.seen !== seen, selected: selected.length, search, files: files.length }),
       files, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: INSTRUCTIONS, service, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
       onSearch: (words: string) => begin({ tool: 'search', title: shortTitle(words) }),
+      onCost,
       onText: (text: string) => send({ type: 'text', text }),
       onSession: (session: Session) => {
         chat.session = session
@@ -269,6 +275,12 @@ export function askChat(doc: StoredDoc, question: Question, signal: AbortSignal,
 async function answerChat(doc: StoredDoc, question: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
   let done: () => void = () => {}
   let chat: Chat | undefined
+  /** An answer that failed can cost something too. */
+  let cost: number | undefined
+  const onCost = (more: number) => {
+    // On a plan nobody pays for one answer. The sign-in can change later, so this must be decided now.
+    if (known?.pays !== 'plan') cost = (cost ?? 0) + more
+  }
   // The page then offers to start the chat again. A page that is gone does not see it.
   const refuseEnded = () => {
     if (closing > 0) throw stopping()
@@ -292,14 +304,36 @@ async function answerChat(doc: StoredDoc, question: Question, signal: AbortSigna
     const stop = new AbortController()
     chat.answer = { stop, ended: new Promise<void>((resolve) => (done = resolve)) }
     chat.lastUsed = Date.now()
-    await makeAnswer(chat, doc, chosen, AbortSignal.any([signal, stop.signal]), send)
-    send({ type: 'end' })
+    await makeAnswer(chat, doc, chosen, AbortSignal.any([signal, stop.signal]), send, onCost)
+    send({ type: 'end', cost })
   } catch (error) {
     // Who stopped it knows that.
-    send(signal.aborted || (error as Error)?.name === 'AbortError' ? { type: 'end' } : { type: 'end', problem: problemOf(error) })
+    send(signal.aborted || (error as Error)?.name === 'AbortError' ? { type: 'end', cost } : { type: 'end', cost, problem: problemOf(error) })
   } finally {
     asked.delete(question)
     if (chat) chat.answer = undefined
     done()
+  }
+}
+
+/** Waits for the person in the browser, and then sends `end`, with a problem when they are not signed in. */
+export function signIn(way: SignIn, signal: AbortSignal, send: (event: ChatEvent) => void): Promise<void> {
+  // `closeChats` stops it like an answer, because it starts programs too.
+  const stop = new AbortController()
+  const over = waitForSignIn(way, AbortSignal.any([signal, stop.signal]), send)
+  answering.set(over, stop)
+  return over.finally(() => answering.delete(over))
+}
+
+async function waitForSignIn(way: SignIn, signal: AbortSignal, send: (event: ChatEvent) => void) {
+  try {
+    if (closing > 0) throw stopping()
+    await claude.signIn(way, signal)
+    // What is known, and an answer that is still on its way, may be from before.
+    asking = undefined
+    known = undefined
+    send({ type: 'end' })
+  } catch (error) {
+    send({ type: 'end', problem: signal.aborted ? { code: 'CANCELLED', message: 'The sign-in was stopped.' } : problemOf(error) })
   }
 }

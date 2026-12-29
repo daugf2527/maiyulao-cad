@@ -2059,6 +2059,26 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
+    /// The decoded pixels of an image file, read at most once per sheet and charged to the
+    /// sheet's byte budget by [`raster_vpclip::DecodedRasterImage::decoded_bytes`]. A file that
+    /// fails to decode, or that comes after the budget is spent, is remembered as `None` so it is
+    /// not read again. Pages of attached PDFs are in the cache from the start.
+    fn cached_raster(&mut self, path: &Path) -> Option<Arc<raster_vpclip::DecodedRasterImage>> {
+        if let Some(cached) = self.raster_cache.get(path) {
+            return cached.clone();
+        }
+        let loaded = if self.raster_decoded_bytes < MAX_TOTAL_RASTER_DECODED_BYTES {
+            raster_vpclip::decode_raster_image_safe(path).ok().map(Arc::new)
+        } else {
+            None
+        };
+        if let Some(image) = &loaded {
+            self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(image.decoded_bytes());
+        }
+        self.raster_cache.insert(path.to_path_buf(), loaded.clone());
+        loaded
+    }
+
     fn emit_raster_image_or_placeholder(
         &mut self,
         img: &acadrust::entities::RasterImage,
@@ -2077,27 +2097,7 @@ impl<'a> RichBuildCtx<'a> {
                 raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
             };
             if let Some(spec) = spec {
-                let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
-                    cached.clone()
-                } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
-                    self.raster_cache.insert(spec.resolved_path.clone(), None);
-                    None
-                } else {
-                    let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
-                        .ok()
-                        .map(Arc::new);
-                    if let Some(ref d) = loaded {
-                        let bytes = d
-                            .rgba_premul
-                            .len()
-                            .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
-                        self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
-                    }
-                    self.raster_cache
-                        .insert(spec.resolved_path.clone(), loaded.clone());
-                    loaded
-                };
-                if let Some(decoded) = decoded_opt {
+                if let Some(decoded) = self.cached_raster(&spec.resolved_path) {
                     self.raster_quads += 1;
                     self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
                         spec,
@@ -7859,6 +7859,82 @@ mod tests {
             raster_decoded_bytes: 0,
             block_protos: Default::default(),
         }
+    }
+
+    fn write_png(dir: &Path, name: &str, width: u32, height: u32) -> PathBuf {
+        let path = dir.join(name);
+        image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]))
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn cached_raster_decodes_a_file_once_and_charges_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_png(dir.path(), "plan.png", 3, 2);
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        let first = ctx.cached_raster(&path).expect("a valid PNG decodes");
+        assert_eq!((first.width, first.height, first.decoded_bytes()), (3, 2, 24));
+        assert_eq!(ctx.raster_decoded_bytes, 24);
+        // The second use comes from the cache, so the file is not needed any more.
+        std::fs::remove_file(&path).unwrap();
+        let again = ctx.cached_raster(&path).expect("cached");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(ctx.raster_decoded_bytes, 24);
+    }
+
+    #[test]
+    fn cached_raster_remembers_files_that_do_not_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken.png");
+        std::fs::write(&broken, b"not an image").unwrap();
+        let missing = dir.path().join("missing.png");
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        assert!(ctx.cached_raster(&broken).is_none());
+        assert!(ctx.cached_raster(&missing).is_none());
+        assert!(matches!(ctx.raster_cache.get(&broken), Some(None)));
+        assert!(matches!(ctx.raster_cache.get(&missing), Some(None)));
+        // Neither is read again while the sheet is built, even once it would decode.
+        write_png(dir.path(), "broken.png", 1, 1);
+        assert!(ctx.cached_raster(&broken).is_none());
+        assert_eq!(ctx.raster_decoded_bytes, 0);
+    }
+
+    #[test]
+    fn cached_raster_reads_files_until_the_byte_budget_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = write_png(dir.path(), "last.png", 1, 1);
+        let over = write_png(dir.path(), "over.png", 1, 1);
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        ctx.raster_decoded_bytes = MAX_TOTAL_RASTER_DECODED_BYTES - 1;
+        assert!(ctx.cached_raster(&last).is_some(), "one byte of room still reads a file");
+        assert_eq!(ctx.raster_decoded_bytes, MAX_TOTAL_RASTER_DECODED_BYTES + 3);
+        assert!(ctx.cached_raster(&over).is_none());
+        assert!(matches!(ctx.raster_cache.get(&over), Some(None)));
+        assert_eq!(ctx.raster_decoded_bytes, MAX_TOTAL_RASTER_DECODED_BYTES + 3);
+    }
+
+    #[test]
+    fn cached_raster_returns_pages_already_in_the_cache_past_the_budget() {
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        let name = PathBuf::from(format!("{}1x1:00", crate::pdf_images::PAGE_IMAGE));
+        let page = Arc::new(raster_vpclip::DecodedRasterImage {
+            width: 1,
+            height: 1,
+            rgba_premul: vec![0; 4],
+            raw_jpeg: None,
+            source_path: name.clone(),
+        });
+        ctx.raster_cache.insert(name.clone(), Some(Arc::clone(&page)));
+        ctx.raster_decoded_bytes = MAX_TOTAL_RASTER_DECODED_BYTES;
+        let got = ctx.cached_raster(&name).expect("pages are read before the sheet");
+        assert!(Arc::ptr_eq(&got, &page));
+        assert_eq!(ctx.raster_decoded_bytes, MAX_TOTAL_RASTER_DECODED_BYTES);
     }
 
     #[test]

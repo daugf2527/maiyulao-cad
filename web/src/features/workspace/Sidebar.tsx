@@ -6,10 +6,10 @@ import { IconButton } from '../../ui/Buttons'
 import { ResizeHandle } from '../../ui/ResizeHandle'
 import { usePanelSize } from '../../ui/usePanelSize'
 
-type Props = { open: boolean; children: ReactNode; onCollapse: () => void }
+type Props = { open: boolean; children: ReactNode; foot: ReactNode; onCollapse: () => void }
 
-/** The full-height left column: the brand on top, the layers below. On a small screen it slides over the drawing, under the header. */
-export function Sidebar({ open, children, onCollapse }: Props) {
+/** The full-height left column: the brand on top, the layers below, and the AI program at the bottom. On a small screen it slides over the drawing, under the header. */
+export function Sidebar({ open, children, foot, onCollapse }: Props) {
   const { t } = useI18n()
   const width = usePanelSize('sidebar-width', { initial: 256, min: 244, max: 440 })
   return (
@@ -32,6 +32,7 @@ export function Sidebar({ open, children, onCollapse }: Props) {
             </IconButton>
           </div>
           {children}
+          <div className="shrink-0 px-3 pb-3">{foot}</div>
         </div>
       </div>
       <ResizeHandle label={t.panels.sidebarWidth} edge="right" panel={width} className="max-lg:hidden" />

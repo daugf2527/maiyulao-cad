@@ -10,3 +10,8 @@ export function takeKeyboard(element: HTMLElement, onTaken?: () => void) {
   take(30)
   return () => cancelAnimationFrame(frame)
 }
+
+/** For the button that comes in the place of the one that was pressed. It must not take the keyboard from anything else. */
+export const takeLostKeyboard = (element: HTMLElement | null) => {
+  if (document.activeElement === document.body) element?.focus()
+}
