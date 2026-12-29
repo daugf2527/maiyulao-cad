@@ -27,6 +27,9 @@ mod entity_extract;
 mod layout_analysis;
 mod table_extract;
 mod walk_bridge;
+#[cfg(test)]
+#[path = "inspect_engine/tests.rs"]
+mod unresolved_insert_tests;
 
 pub(crate) use context::{resolve_primary_style_font, DocViewContext, Rotation2D};
 use context::ExtractionAccum;
@@ -458,7 +461,7 @@ fn extract_active_layout_entities<'doc>(
     blk_visit_budget: &mut usize,
     accum: &mut ExtractionAccum,
 ) -> Result<(), String> {
-    walk_bridge::walk_active_layout(
+    let outcome = walk_bridge::walk_active_layout(
         ctx,
         raw_layout,
         br_h,
@@ -467,6 +470,11 @@ fn extract_active_layout_entities<'doc>(
         blk_visit_budget,
         accum,
     )?;
+    let missing = outcome.unresolved_blocks;
+    if missing.count > 0 {
+        accum.warning_counts.insert("unresolved_block_refs".into(), missing.count);
+        accum.warning_samples.insert("unresolved_block_refs".into(), missing.names);
+    }
     Ok(())
 }
 

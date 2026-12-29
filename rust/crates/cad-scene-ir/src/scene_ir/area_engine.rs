@@ -1827,6 +1827,11 @@ pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<S
             reasons.push(r.clone());
         }
     }
+    if scene.unresolved_blocks.count > 0 {
+        reasons.push(
+            crate::DegradedReasonKind::UnresolvedBlockRefs.format_with_count(scene.unresolved_blocks.count),
+        );
+    }
     if scene.missing_xrefs_count > 0 {
         reasons.push(
             crate::DegradedReasonKind::MissingXrefs.format_with_count(scene.missing_xrefs_count),

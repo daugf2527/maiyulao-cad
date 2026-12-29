@@ -270,6 +270,8 @@ pub struct AuditOutcome {
     pub total_gross_area_cad_lower_bound: Option<f64>,
     #[serde(default)]
     pub loops_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1408,6 +1410,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         total_net_area_cad_lower_bound,
         total_gross_area_cad_lower_bound,
         loops_incomplete,
+        unresolved_block_names: scene.unresolved_blocks.names.clone(),
         degradation,
         partial_reasons: loop_summary.partial_reasons.clone(),
         loop_work_used: loop_summary.loop_work_used,

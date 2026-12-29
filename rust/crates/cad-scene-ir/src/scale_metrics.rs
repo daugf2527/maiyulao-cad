@@ -1016,6 +1016,7 @@ pub enum DegradedReasonKind {
     XrefCycleTruncated,
     DwgSkippedUnknownObjects,
     UnresolvedBlockRecords,
+    UnresolvedBlockRefs,
     MemoryBudgetExceeded,
     DegradedSplineGeometry,
     SceneTruncated,
@@ -1038,6 +1039,8 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated
         } else if raw.starts_with("dwg_skipped_unknown_objects(") {
             Self::DwgSkippedUnknownObjects
+        } else if raw.starts_with("unresolved_block_refs(") {
+            Self::UnresolvedBlockRefs
         } else if raw.starts_with("unresolved_block_records(") {
             Self::UnresolvedBlockRecords
         } else if raw.contains("ResourceLimitExceeded") {
@@ -1080,6 +1083,7 @@ impl DegradedReasonKind {
             Self::NonPlanViewport | Self::PerspectiveViewport => DegradedScope::Viewport,
             Self::MemoryBudgetExceeded
             | Self::DegradedSplineGeometry
+            | Self::UnresolvedBlockRefs
             | Self::SceneTruncated
             | Self::LoopNodingBudgetExceeded
             | Self::LoopCycleStepLimitReached
@@ -1109,6 +1113,7 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated => Some("xref_cycle_truncated"),
             Self::DwgSkippedUnknownObjects => Some("dwg_skipped_unknown_objects"),
             Self::UnresolvedBlockRecords => Some("unresolved_block_records"),
+            Self::UnresolvedBlockRefs => Some("unresolved_block_refs"),
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
@@ -1129,7 +1134,7 @@ impl DegradedReasonKind {
             Self::DwgSkippedUnknownObjects | Self::UnresolvedBlockRecords => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
-            Self::SceneTruncated => 5,
+            Self::SceneTruncated | Self::UnresolvedBlockRefs => 5,
             Self::LoopNodingBudgetExceeded => 6,
             Self::LoopCycleStepLimitReached => 7,
             Self::ConicOverlayPointBudget => 8,
@@ -1145,6 +1150,7 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated => format!("xref_cycle_truncated({count})"),
             Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
             Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
+            Self::UnresolvedBlockRefs => format!("unresolved_block_refs({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
             Self::PerspectiveViewport => "perspective_viewport".to_string(),

@@ -1249,6 +1249,7 @@ pub struct NormalizedScene {
     pub invalid_entities_skipped: usize,
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
+    pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
     pub(super) xref_issues: Vec<XrefIssue>,
     pub occluded_entities_count: usize,
     pub include_hidden_layers: bool,
@@ -1309,6 +1310,10 @@ impl NormalizedScene {
         }
         if let Some(r) = leaf_visit::unknown_extents_reason(self.unknown_underlay_extents) {
             push_unique(r);
+        }
+        if self.unresolved_blocks.count > 0 {
+            push_unique(crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(self.unresolved_blocks.count));
         }
         if self.missing_xrefs_count > 0 {
             push_unique(

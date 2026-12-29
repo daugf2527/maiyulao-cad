@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 8;
+pub const REASON_CODES_VERSION: u32 = 9;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -305,6 +305,8 @@ reason_codes! {
         "Some closed shapes in the PDF could not keep their area; areas measured from the PDF are approximate.";
     UnderlayExtentUnknown => "underlay_extent_unknown", Unsupported,
         "The drawing does not store the size of some underlays; only their insertion points are in the bounds.";
+    UnresolvedBlockRefs => "unresolved_block_refs", Parse,
+        "Some INSERTs refer to missing block definitions. Their geometry is absent from the result.";
 }
 
 /// Frozen prefixes of the independent V5 snapshot. Keep the lengths fixed.
@@ -327,7 +329,10 @@ pub const FROZEN_V6: &[&str] = FROZEN_V7.split_at(105).0;
 pub const FROZEN_V7: &[&str] = FROZEN_V8.split_at(106).0;
 
 /// V8 appended only `underlay_extent_unknown`.
-pub const FROZEN_V8: &[&str] = &[
+pub const FROZEN_V8: &[&str] = FROZEN_V9.split_at(107).0;
+
+/// V9 adds missing INSERT definitions separately from block record ownership.
+pub const FROZEN_V9: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -435,6 +440,7 @@ pub const FROZEN_V8: &[&str] = &[
     "layer_unresolved_curve_containment",
     "pdf_closed_shape_area_lossy",
     "underlay_extent_unknown",
+    "unresolved_block_refs",
 ];
 
 /// Map a raw `degraded_reasons` entry to its code. Irregular families are matched

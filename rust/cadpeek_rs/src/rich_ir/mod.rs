@@ -692,12 +692,28 @@ pub struct RichSceneIR {
     pub nonrect_vpclips: usize,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    pub unresolved_block_refs: usize,
     pub hidden_layer_entity_count: usize,
     pub hidden_by_layer: BTreeMap<String, usize>,
     cached_canonical: CachedCanonicalCell,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BlockSkips {
+    pub cycles: usize,
+    pub depth: usize,
+    pub unresolved: usize,
+}
+
 impl RichSceneIR {
+    pub(crate) fn block_skips(&self) -> BlockSkips {
+        BlockSkips {
+            cycles: self.cycle_refs_count,
+            depth: self.depth_truncated_count,
+            unresolved: self.unresolved_block_refs,
+        }
+    }
+
     /// Never publish a partial drawing after a single MTEXT exceeded the layout budget.
     pub(crate) fn check_text_layout(&self) -> Result<(), String> {
         if self.unsupported_kinds.contains(&"MTEXT_RUN_LIMIT") {
@@ -709,6 +725,21 @@ impl RichSceneIR {
     /// Borrow the lazily materialized [`cad_kernel::CanonicalScene`] view (cached on demand).
     pub fn canonical_scene(&self) -> &cad_kernel::CanonicalScene {
         self.cached_canonical.0.get_or_init(|| self.to_canonical_scene())
+    }
+
+    fn canonical_warnings(&self, invalid_parents: usize, invalid_clips: usize) -> Vec<String> {
+        let mut degraded_reasons = Vec::new();
+        if self.unresolved_block_refs > 0 {
+            degraded_reasons.push(crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(self.unresolved_block_refs));
+        }
+        if invalid_parents != 0 {
+            degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
+        }
+        if invalid_clips != 0 {
+            degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
+        }
+        degraded_reasons
     }
 
     /// Project this [`RichSceneIR`] into the shared [`cad_kernel::CanonicalScene`] contract
@@ -833,13 +864,7 @@ impl RichSceneIR {
                 flags,
             });
         }
-        let mut degraded_reasons = Vec::new();
-        if invalid_parents != 0 {
-            degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
-        }
-        if invalid_clips != 0 {
-            degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
-        }
+        let degraded_reasons = self.canonical_warnings(invalid_parents, invalid_clips);
         crate::scene_ir::build_canonical_scene_shared(
             crate::scene_ir::CanonicalProjectionSpec {
                 path: String::new(),

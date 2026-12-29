@@ -2267,8 +2267,7 @@ where
         &prep.xref_status,
         None,
         Some(path),
-        prep.ir.cycle_refs_count,
-        prep.ir.depth_truncated_count,
+        prep.ir.block_skips(),
     );
     let fallback_reason = resolve_svg_fallback_and_tags(&prep.ir, &prep.probe, &mut prep.degraded_reasons);
     let degraded = !prep.degraded_reasons.is_empty();

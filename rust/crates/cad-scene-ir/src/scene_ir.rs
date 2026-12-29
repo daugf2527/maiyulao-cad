@@ -1433,6 +1433,14 @@ fn build_scene_with_diagnostics(
 
     let mut space_scales: HashMap<String, f64> = HashMap::new();
     let mut viewport_rows = Vec::new();
+    let mut unresolved_blocks = cad_kernel::expander::UnresolvedBlocks::default();
+    let mut finish_walk = |outcome: cad_kernel::expander::WalkOutcome| {
+        unresolved_blocks.extend(outcome.unresolved_blocks);
+        if outcome.cancelled {
+            return crate::cache_version::check_cancelled();
+        }
+        Ok(())
+    };
 
     let ordered_ents = sort_index.entity_view(br_h, ents.into());
     let mut planned_page_cells: Option<array_page::Selection> = None;
@@ -1500,9 +1508,7 @@ fn build_scene_with_diagnostics(
             &mut hooks,
             &mut sink,
         );
-        if outcome.cancelled {
-            crate::cache_version::check_cancelled()?;
-        }
+        finish_walk(outcome)?;
     } else {
         // Pre-plan all renderable PaperSpace viewports to enable Layer 1 conservative ModelSpace
         // spatial pruning and Layer 2 same-signature multi-viewport snapshot sharing (B9).
@@ -1675,9 +1681,7 @@ fn build_scene_with_diagnostics(
                                     &mut hooks,
                                     &mut sink,
                                 );
-                                if outcome.cancelled {
-                                    crate::cache_version::check_cancelled()?;
-                                }
+                                finish_walk(outcome)?;
                                 let snap_entities = ctx.entities.split_off(before_len);
                                 let snap_blocks = ctx.block_instances.split_off(before_blk_len);
                                 let snap_dims = ctx.dim_samples.split_off(before_dim_len);
@@ -1759,9 +1763,7 @@ fn build_scene_with_diagnostics(
                                 &mut hooks,
                                 &mut sink,
                             );
-                            if outcome.cancelled {
-                                crate::cache_version::check_cancelled()?;
-                            }
+                            finish_walk(outcome)?;
                         }
                         model_vp_cache::finalize_viewport_suffix(
                             &mut ctx,
@@ -1827,9 +1829,7 @@ fn build_scene_with_diagnostics(
                 &mut hooks,
                 &mut sink,
             );
-            if outcome.cancelled {
-                crate::cache_version::check_cancelled()?;
-            }
+            finish_walk(outcome)?;
         }
     }
 
@@ -1906,6 +1906,7 @@ fn build_scene_with_diagnostics(
         invalid_entities_skipped,
         missing_xrefs_count,
         missing_xref_blocks,
+        unresolved_blocks,
         xref_issues,
         spline_errors,
         omitted_regions,

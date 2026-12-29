@@ -500,6 +500,9 @@ pub(crate) fn collect_inspect_diagnostics(
     if cycle_refs_count > 0 {
         degraded_reasons.push(format!("block_cycle_refs({cycle_refs_count})"));
     }
+    if let Some(&count) = accum.warning_counts.get("unresolved_block_refs") {
+        degraded_reasons.push(DegradedReasonKind::UnresolvedBlockRefs.format_with_count(count));
+    }
     if !missing_shx_fonts.is_empty() {
         degraded_reasons.push(format!("missing_shx_fonts({})", missing_shx_fonts.len()));
     }

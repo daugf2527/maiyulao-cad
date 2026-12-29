@@ -572,6 +572,36 @@ impl Default for WalkOptions {
     }
 }
 
+/// Missing definitions encountered during expansion. Keep a bounded sample
+/// even if a drawing contains millions of distinct dangling references.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnresolvedBlocks {
+    pub count: usize,
+    pub names: Vec<String>,
+}
+
+impl UnresolvedBlocks {
+    fn sample(&mut self, name: &str) {
+        const MAX_SAMPLES: usize = 8;
+        const MAX_CHARS: usize = 255;
+        if self.names.len() >= MAX_SAMPLES {
+            return;
+        }
+        let end = name.char_indices().nth(MAX_CHARS).map_or(name.len(), |(i, _)| i);
+        let name = &name[..end];
+        if !self.names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            self.names.push(name.to_owned());
+        }
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        for name in other.names {
+            self.sample(&name);
+        }
+    }
+}
+
 /// Summary counters produced by a [`SceneWalker`] pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WalkOutcome {
@@ -581,6 +611,7 @@ pub struct WalkOutcome {
     pub block_visits: usize,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    pub unresolved_blocks: UnresolvedBlocks,
     pub minsert_cells_truncated: usize,
     pub budget_exhausted: bool,
     pub hidden_layer_skipped: usize,
@@ -1629,6 +1660,9 @@ impl<'a> SceneWalker<'a> {
         }
 
         let Some(br) = resolve_insert_block(env.doc, ins) else {
+            rt.outcome.truncated = true;
+            rt.outcome.unresolved_blocks.count += 1;
+            rt.outcome.unresolved_blocks.sample(&ins.block_name);
             sink.on_skip(
                 insert_entity,
                 depth,
