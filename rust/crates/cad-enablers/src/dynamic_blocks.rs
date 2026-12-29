@@ -7,6 +7,7 @@
 //! `BlockAlignmentParameter`, `BlockLookupParameter`, `BlockLookupAction`,
 //! `BlockPropertiesTable`) and `CadDocument::dynamic_block_properties`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use acadrust::entities::{AttributeEntity, EntityType, Insert};
@@ -19,6 +20,7 @@ use acadrust::objects::{
 use acadrust::tables::BlockRecord;
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
+use acadrust::document::DynamicBlockProperty;
 use acadrust::CadDocument;
 use cad_kernel::DynamicBlockIndex;
 
@@ -65,6 +67,84 @@ impl<'a> InsertDefinition<'a> {
     fn is_dynamic(&self) -> bool {
         self.dynamic.is_some() || self.graph.is_some() || self.has_purge_preventer
     }
+}
+
+/// What one pass over a drawing's `INSERT`s asks of acadrust, answered once.
+///
+/// acadrust reads an `INSERT`'s saved parameters (`dynamic_block_properties`) and its
+/// attributes' `ACAD_MLATT` markers through `CadDocument::extension_dictionary_handle`,
+/// which walks every object of the drawing whenever the owner saved no dictionary
+/// handle. A direct reference to an unmodified dynamic definition owns no extension
+/// dictionary, so each such `INSERT` walked every object once per parameter node and
+/// once or twice per attribute. The memo answers those lookups from the
+/// [`DynamicBlockIndex`] (one walk per drawing) and shares the answers that depend
+/// only on the definition.
+struct InsertMemo<'a> {
+    index: DynamicBlockIndex,
+    /// `dynamic_block_properties` of `INSERT`s that own no extension dictionary, keyed
+    /// by the definition and the stored `INSERT`'s absolute scale factors, the only
+    /// facts such an answer reads. `None` is an `INSERT` read at unit scale, which
+    /// acadrust answers exactly as it does without an `INSERT`.
+    plain_properties: RefCell<HashMap<(Handle, Option<[u64; 3]>), Vec<DynamicBlockProperty>>>,
+    /// `CadDocument::block_visibility_param_for_def` of each definition, which scans
+    /// every visibility parameter of the drawing.
+    visibility: RefCell<HashMap<Handle, Option<&'a BlockVisibilityParameter>>>,
+}
+
+impl<'a> InsertMemo<'a> {
+    fn new() -> Self {
+        Self {
+            index: DynamicBlockIndex::default(),
+            plain_properties: RefCell::default(),
+            visibility: RefCell::default(),
+        }
+    }
+
+    /// `doc.dynamic_block_properties(definition, Some(insert))`, the error read as no
+    /// properties, as the extraction always did.
+    fn properties(&self, doc: &CadDocument, definition: Handle, insert: Handle) -> Vec<DynamicBlockProperty> {
+        let ask = |insert| doc.dynamic_block_properties(definition, insert).unwrap_or_default();
+        // An INSERT with saved parameters reads them; only one without may share.
+        if self.index.extension_dictionary(doc, insert).is_some() {
+            return ask(Some(insert));
+        }
+        let scale = plain_scale(doc, insert);
+        let key = (definition, scale);
+        if let Some(known) = self.plain_properties.borrow().get(&key) {
+            return known.clone();
+        }
+        let answer = ask(scale.map(|_| insert));
+        self.plain_properties.borrow_mut().insert(key, answer.clone());
+        answer
+    }
+
+    /// `doc.dynamic_visibility_for_insert(insert)`, each definition's parameter found once.
+    fn visibility_for_insert(
+        &self,
+        doc: &'a CadDocument,
+        insert: Handle,
+    ) -> Option<(Handle, &'a BlockVisibilityParameter)> {
+        let definition = doc.dynamic_definition_for_insert(insert)?;
+        let known = self.visibility.borrow().get(&definition).copied();
+        let parameter = match known {
+            Some(parameter) => parameter,
+            None => {
+                let parameter = doc.block_visibility_param_for_def(definition);
+                self.visibility.borrow_mut().insert(definition, parameter);
+                parameter
+            }
+        };
+        parameter.map(|p| (definition, p))
+    }
+}
+
+/// The absolute scale factors `dynamic_block_properties` reads from the stored `INSERT`
+/// under `insert`, or None when it reads unit scale: no stored `INSERT`, or factors of
+/// magnitude one, which multiply every value by one and pass its uniform-scale check.
+fn plain_scale(doc: &CadDocument, insert: Handle) -> Option<[u64; 3]> {
+    let stored = doc.get_entity(insert).and_then(cad_kernel::as_insert)?;
+    let factors = [stored.x_scale(), stored.y_scale(), stored.z_scale()].map(f64::abs);
+    (factors != [1.0; 3]).then(|| factors.map(f64::to_bits))
 }
 
 /// Graph metadata needed for Flip labels, Visibility handle/states, uncached
@@ -169,12 +249,13 @@ pub fn extract_dynamic_block_instance(
     extract_defined_instance(doc, insert, &definition, None)
 }
 
-fn extract_defined_instance(
-    doc: &CadDocument,
+fn extract_defined_instance<'a>(
+    doc: &'a CadDocument,
     insert: &Insert,
     definition: &InsertDefinition<'_>,
-    index: Option<&DynamicBlockIndex>,
+    memo: Option<&InsertMemo<'a>>,
 ) -> DynamicBlockInstanceInfo {
+    let index = memo.map(|m| &m.index);
     let insert_handle_hex = format!("{:X}", insert.common.handle.value());
     let def_handle = definition.handle;
     let canonical_block_name = definition
@@ -191,7 +272,7 @@ fn extract_defined_instance(
     //    (handles Visibility, Linear, Polar, Rotation + FlipAction reflection, XY, Point, Flip,
     //    User, and Constraint parameters with uniform scale multiplication).
     let upstream_props = def_handle
-        .and_then(|def_h| doc.dynamic_block_properties(def_h, Some(insert.common.handle)).ok())
+        .map(|def_h| upstream_properties(doc, def_h, insert.common.handle, memo))
         .unwrap_or_default();
 
     // 1. Collect minimal graph metadata needed for Flip labels, Visibility handle/states,
@@ -247,7 +328,7 @@ fn extract_defined_instance(
 
     // Side-view fallback when visibility parameter was registered outside the evaluation graph.
     if visibility_state.is_none() {
-        if let Some((_, vis_param)) = doc.dynamic_visibility_for_insert(insert.common.handle) {
+        if let Some((_, vis_param)) = side_visibility(doc, insert.common.handle, memo) {
             apply_side_visibility(
                 doc,
                 insert.common.handle,
@@ -300,7 +381,7 @@ fn extract_defined_instance(
         apply_table_matches(table_matches, &mut parameters, &mut lookup_matches);
     }
 
-    let attributes = merge_legacy_multiline_attribs(&insert.attributes, doc);
+    let attributes = merge_multiline_attribs_in(&insert.attributes, doc, index);
 
     DynamicBlockInstanceInfo {
         insert_handle: insert_handle_hex,
@@ -314,6 +395,34 @@ fn extract_defined_instance(
         parameters,
         lookup_matches,
         attributes,
+    }
+}
+
+/// `doc.dynamic_block_properties(definition, Some(insert))`, the error read as no
+/// properties, through `memo` when the caller extracts a whole drawing.
+fn upstream_properties(
+    doc: &CadDocument,
+    definition: Handle,
+    insert: Handle,
+    memo: Option<&InsertMemo<'_>>,
+) -> Vec<DynamicBlockProperty> {
+    match memo {
+        Some(memo) => memo.properties(doc, definition, insert),
+        None => doc
+            .dynamic_block_properties(definition, Some(insert))
+            .unwrap_or_default(),
+    }
+}
+
+/// `doc.dynamic_visibility_for_insert(insert)`, through `memo` when one is given.
+fn side_visibility<'a>(
+    doc: &'a CadDocument,
+    insert: Handle,
+    memo: Option<&InsertMemo<'a>>,
+) -> Option<(Handle, &'a BlockVisibilityParameter)> {
+    match memo {
+        Some(memo) => memo.visibility_for_insert(doc, insert),
+        None => doc.dynamic_visibility_for_insert(insert),
     }
 }
 
@@ -342,15 +451,15 @@ pub fn extract_dynamic_blocks_from_entities<'a>(
     doc: &CadDocument,
     entities: impl IntoIterator<Item = &'a EntityType>,
 ) -> Vec<DynamicBlockInstanceInfo> {
-    let index = DynamicBlockIndex::default();
+    let memo = InsertMemo::new();
     entities
         .into_iter()
         .filter_map(cad_kernel::as_insert)
         .filter_map(|insert| {
-            let definition = InsertDefinition::of(doc, insert, Some(&index));
+            let definition = InsertDefinition::of(doc, insert, Some(&memo.index));
             definition
                 .is_dynamic()
-                .then(|| extract_defined_instance(doc, insert, &definition, Some(&index)))
+                .then(|| extract_defined_instance(doc, insert, &definition, Some(&memo)))
         })
         .collect()
 }
@@ -366,9 +475,18 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
     doc: &CadDocument,
     entities: impl IntoIterator<Item = &'a EntityType>,
 ) -> Vec<DynamicBomVariant> {
+    group_dynamic_bom_variants_from_instances(&extract_dynamic_blocks_from_entities(doc, entities))
+}
+
+/// Group instances already extracted by [`extract_dynamic_blocks_from_entities`] into
+/// BOM variants, so a caller that needs both the instances and their variants extracts
+/// the drawing once.
+pub fn group_dynamic_bom_variants_from_instances(
+    instances: &[DynamicBlockInstanceInfo],
+) -> Vec<DynamicBomVariant> {
     let mut grouped: BTreeMap<String, DynamicBomVariant> = BTreeMap::new();
 
-    for info in extract_dynamic_blocks_from_entities(doc, entities) {
+    for info in instances {
         let mut key_params: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
         for (k, v) in &info.parameters {
             // Skip visibility parameter itself (represented in visibility_state) and None.
@@ -413,7 +531,7 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
                 insert_handles: Vec::new(),
             });
         entry.count += 1;
-        entry.insert_handles.push(info.insert_handle);
+        entry.insert_handles.push(info.insert_handle.clone());
     }
 
     grouped.into_values().collect()
@@ -454,6 +572,16 @@ pub fn merge_legacy_multiline_attribs(
     attribs: &[AttributeEntity],
     doc: &CadDocument,
 ) -> BTreeMap<String, String> {
+    merge_multiline_attribs_in(attribs, doc, None)
+}
+
+/// [`merge_legacy_multiline_attribs`] with each attribute's extension dictionary found
+/// through `index` when one is given.
+fn merge_multiline_attribs_in(
+    attribs: &[AttributeEntity],
+    doc: &CadDocument,
+    index: Option<&DynamicBlockIndex>,
+) -> BTreeMap<String, String> {
     // Pass 1: record unsuffixed tags, ACAD_MLATT markers, and 3-digit `_001` chains.
     let mut unsuffixed_tags: HashSet<String> = HashSet::new();
     let mut canonical_tag: HashMap<String, String> = HashMap::new();
@@ -463,7 +591,7 @@ pub fn merge_legacy_multiline_attribs(
 
     for attrib in attribs {
         let tag_trimmed = attrib.tag.trim();
-        let has_mlatt = attrib_has_acad_mlatt(attrib, doc);
+        let has_mlatt = attrib_has_acad_mlatt(attrib, doc, index);
         attrib_mlatt.push(has_mlatt);
 
         if let Some((base, seq_str)) = split_seq_suffix(tag_trimmed) {
@@ -505,7 +633,7 @@ pub fn merge_legacy_multiline_attribs(
     let mut buckets: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
 
     for (idx, attrib) in attribs.iter().enumerate() {
-        let raw_text = extract_single_attrib_text(attrib, doc);
+        let raw_text = extract_single_attrib_text(attrib, doc, index);
         let tag_trimmed = attrib.tag.trim();
 
         if let Some((base, seq_str)) = split_seq_suffix(tag_trimmed) {
@@ -549,15 +677,27 @@ pub fn merge_legacy_multiline_attribs(
     out
 }
 
-fn attrib_has_acad_mlatt(attrib: &AttributeEntity, doc: &CadDocument) -> bool {
+/// The extension dictionary of `attrib`: the handle it saved, else the one it owns.
+fn attrib_extension_dictionary(
+    attrib: &AttributeEntity,
+    doc: &CadDocument,
+    index: Option<&DynamicBlockIndex>,
+) -> Option<Handle> {
+    attrib
+        .common
+        .xdictionary_handle
+        .or_else(|| cad_kernel::owner_extension_dictionary(doc, attrib.common.handle, index))
+}
+
+fn attrib_has_acad_mlatt(
+    attrib: &AttributeEntity,
+    doc: &CadDocument,
+    index: Option<&DynamicBlockIndex>,
+) -> bool {
     if attrib.common.extended_data.get_record("ACAD_MLATT").is_some() {
         return true;
     }
-    let Some(xdict_handle) = attrib
-        .common
-        .xdictionary_handle
-        .or_else(|| doc.extension_dictionary_handle(attrib.common.handle))
-    else {
+    let Some(xdict_handle) = attrib_extension_dictionary(attrib, doc, index) else {
         return false;
     };
     let Some(ObjectType::Dictionary(xdict)) = doc.objects.get(&xdict_handle) else {
@@ -566,7 +706,11 @@ fn attrib_has_acad_mlatt(attrib: &AttributeEntity, doc: &CadDocument) -> bool {
     xdict.contains_key("ACAD_MLATT")
 }
 
-fn extract_single_attrib_text(attrib: &AttributeEntity, doc: &CadDocument) -> String {
+fn extract_single_attrib_text(
+    attrib: &AttributeEntity,
+    doc: &CadDocument,
+    index: Option<&DynamicBlockIndex>,
+) -> String {
     // 1. Modern R2018+ embedded MTEXT payload carries all lines.
     if let Some(mtext) = &attrib.embedded_mtext {
         let normalized = normalize_mtext_newlines(&mtext.value);
@@ -576,7 +720,7 @@ fn extract_single_attrib_text(attrib: &AttributeEntity, doc: &CadDocument) -> St
     }
 
     // 2. Pre-R2018 `ACAD_MLATT` stored in attribute extension dictionary.
-    if let Some(mlatt_lines) = extract_acad_mlatt_from_xdict(attrib, doc) {
+    if let Some(mlatt_lines) = extract_acad_mlatt_from_xdict(attrib, doc, index) {
         if !mlatt_lines.is_empty() {
             let base = normalize_mtext_newlines(&attrib.value);
             // If ACAD_MLATT already includes the first line, return it directly;
@@ -620,11 +764,12 @@ fn extract_single_attrib_text(attrib: &AttributeEntity, doc: &CadDocument) -> St
     normalize_mtext_newlines(&attrib.value)
 }
 
-fn extract_acad_mlatt_from_xdict(attrib: &AttributeEntity, doc: &CadDocument) -> Option<Vec<String>> {
-    let xdict_handle = attrib
-        .common
-        .xdictionary_handle
-        .or_else(|| doc.extension_dictionary_handle(attrib.common.handle))?;
+fn extract_acad_mlatt_from_xdict(
+    attrib: &AttributeEntity,
+    doc: &CadDocument,
+    index: Option<&DynamicBlockIndex>,
+) -> Option<Vec<String>> {
+    let xdict_handle = attrib_extension_dictionary(attrib, doc, index)?;
     let ObjectType::Dictionary(xdict) = doc.objects.get(&xdict_handle)? else {
         return None;
     };
@@ -1314,5 +1459,121 @@ fn consume_properties_table_value(
             Some(DynamicParamValue::Handle(format!("{:X}", h.value())))
         }
         BlockPropertiesTableValue::Binary(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::*;
+    use acadrust::objects::{BlockEvaluationNode, BlockLinearParameter, Dictionary};
+    use acadrust::types::Vector3;
+
+    /// A dynamic definition `DYN` with one linear parameter `Width` of 900.
+    fn dynamic_definition(doc: &mut CadDocument) -> Handle {
+        let definition = doc.allocate_handle();
+        let mut record = BlockRecord::new("DYN");
+        record.handle = definition;
+        doc.block_records.add(record).unwrap();
+        let (root, graph, linear) = (doc.allocate_handle(), doc.allocate_handle(), doc.allocate_handle());
+        let mut parameter = BlockLinearParameter::default();
+        parameter.parameter.parameter.element.eval.node_id = 1;
+        parameter.parameter.definition_end_point = Vector3::new(900.0, 0.0, 0.0);
+        parameter.distance_name = "Width".into();
+        let object = |handle, owner, data| {
+            ObjectType::DynamicBlock(DynamicBlockObject { handle, owner, data, ..Default::default() })
+        };
+        doc.objects.insert(linear, object(linear, graph, DynamicBlockData::LinearParameter(Box::new(parameter))));
+        let nodes = vec![BlockEvaluationNode { id: 1, expression: linear, ..Default::default() }];
+        let evaluation = BlockEvaluationGraph { nodes, ..Default::default() };
+        doc.objects.insert(graph, object(graph, root, DynamicBlockData::EvaluationGraph(evaluation)));
+        let mut dictionary = Dictionary::new();
+        dictionary.handle = root;
+        dictionary.owner = definition;
+        dictionary.add_entry("ACAD_ENHANCEDBLOCK", graph);
+        doc.objects.insert(root, ObjectType::Dictionary(dictionary));
+        doc.set_extension_dictionary(definition, root);
+        definition
+    }
+
+    fn width(info: &DynamicBlockInstanceInfo) -> Option<&DynamicParamValue> {
+        info.parameters.get("Width")
+    }
+
+    #[test]
+    fn direct_references_share_one_answer_per_definition_and_scale() {
+        let mut doc = CadDocument::new();
+        let definition = dynamic_definition(&mut doc);
+        let scales = [1.0, 1.0, -1.0, 2.0, 2.0, -2.0];
+        for (i, s) in scales.into_iter().enumerate() {
+            let insert = Insert::new("DYN", Vector3::new(i as f64, 0.0, 0.0)).with_scale(s, s, s);
+            doc.add_entity(EntityType::Insert(insert)).unwrap();
+        }
+        let memo = InsertMemo::new();
+        let infos: Vec<_> = doc
+            .entities()
+            .filter_map(cad_kernel::as_insert)
+            .map(|insert| {
+                let definition = InsertDefinition::of(&doc, insert, Some(&memo.index));
+                assert!(definition.is_dynamic());
+                extract_defined_instance(&doc, insert, &definition, Some(&memo))
+            })
+            .collect();
+        // Unit and mirrored references share the unit answer; |2| shares one scaled answer.
+        let keys: HashSet<_> = memo.plain_properties.borrow().keys().copied().collect();
+        let doubled = Some([2.0_f64.to_bits(); 3]);
+        assert_eq!(keys, HashSet::from([(definition, None), (definition, doubled)]));
+        let widths: Vec<_> = infos.iter().map(width).collect();
+        let unit = Some(&DynamicParamValue::Real(900.0));
+        let twice = Some(&DynamicParamValue::Real(1800.0));
+        assert_eq!(widths, [unit, unit, unit, twice, twice, twice]);
+        // Each definition's visibility parameter is looked up once (this one has none).
+        assert_eq!(memo.visibility.borrow().get(&definition).copied(), Some(None));
+    }
+
+    #[test]
+    fn insert_with_saved_parameters_never_reads_the_shared_answer() {
+        let mut doc = CadDocument::new();
+        dynamic_definition(&mut doc);
+        let plain = doc.add_entity(EntityType::Insert(Insert::new("DYN", Vector3::ZERO))).unwrap();
+        let saved = doc.add_entity(EntityType::Insert(Insert::new("DYN", Vector3::ZERO))).unwrap();
+        let (xdict, rep, cache, data, record) = (
+            doc.allocate_handle(),
+            doc.allocate_handle(),
+            doc.allocate_handle(),
+            doc.allocate_handle(),
+            doc.allocate_handle(),
+        );
+        let mut entry = XRecord::named("1");
+        entry.handle = record;
+        entry.owner = data;
+        entry.entries = vec![
+            acadrust::objects::XRecordEntry::point3d(10, 0.0, 0.0, 0.0),
+            acadrust::objects::XRecordEntry::point3d(11, 1200.0, 0.0, 0.0),
+        ];
+        doc.objects.insert(record, ObjectType::XRecord(entry));
+        for (handle, owner, key, child) in [
+            (data, cache, "1", record),
+            (cache, rep, "ACAD_ENHANCEDBLOCKDATA", data),
+            (rep, xdict, "AppDataCache", cache),
+            (xdict, saved, "AcDbBlockRepresentation", rep),
+        ] {
+            let mut dictionary = Dictionary::new();
+            dictionary.handle = handle;
+            dictionary.owner = owner;
+            dictionary.add_entry(key, child);
+            doc.objects.insert(handle, ObjectType::Dictionary(dictionary));
+        }
+        let memo = InsertMemo::new();
+        // The saved INSERT is found by its owned dictionary alone, as acadrust's walk finds it.
+        assert_eq!(memo.index.extension_dictionary(&doc, saved), Some(xdict));
+        assert_eq!(memo.index.extension_dictionary(&doc, plain), None);
+        let definition = doc.block_records.get("DYN").unwrap().handle;
+        let read = |h| memo.properties(&doc, definition, h);
+        assert_eq!(read(plain), doc.dynamic_block_properties(definition, Some(plain)).unwrap());
+        assert_eq!(read(saved), doc.dynamic_block_properties(definition, Some(saved)).unwrap());
+        let value = |props: Vec<DynamicBlockProperty>| props.into_iter().map(|p| p.value).collect::<Vec<_>>();
+        assert_eq!(value(read(plain)), [BlockEvalValue::Real(900.0)]);
+        assert_eq!(value(read(saved)), [BlockEvalValue::Real(1200.0)]);
+        assert_eq!(memo.plain_properties.borrow().len(), 1);
     }
 }

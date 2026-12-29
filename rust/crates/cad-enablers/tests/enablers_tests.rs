@@ -1384,3 +1384,97 @@ fn dynamic_block_lookup_comma_choice_lists_and_paperspace_entity_iterators() {
         group_dynamic_bom_variants_from_entities(&doc, doc.entities_in_block("*Paper_Space"));
     assert_eq!(ps_bom.len(), 2);
 }
+
+/// Direct references to an unmodified dynamic definition own no extension dictionary.
+/// The batch extraction answers them from one index of the drawing and shares what
+/// depends only on the definition and the scale; every value must still equal the
+/// authoritative per-INSERT answer, including mirrored, scaled, non-uniformly scaled
+/// and near-zero references, and the cached evaluated INSERTs keep their own values.
+#[test]
+fn batch_extraction_answers_direct_references_like_each_insert_alone() {
+    let (mut doc, h_door_1, _h_door_2, h_door_3) = build_dynamic_door_doc();
+    let scales = [
+        (1.0, 1.0, 1.0),
+        (1.0, 1.0, 1.0),
+        (-1.0, 1.0, 1.0),
+        (2.0, 2.0, 2.0),
+        (-2.0, 2.0, -2.0),
+        (2.0, 1.0, 1.0),
+        (0.0, 0.0, 0.0),
+        (f64::MAX, f64::MAX, f64::MAX),
+    ];
+    let mut direct = Vec::new();
+    for (i, &(x, y, z)) in scales.iter().enumerate() {
+        let mut insert = Insert::new("DOOR_DYN", Vector3::new(10_000.0 + 1_000.0 * i as f64, 0.0, 0.0));
+        insert.set_x_scale(x);
+        insert.set_y_scale(y);
+        insert.set_z_scale(z);
+        direct.push(doc.add_entity(EntityType::Insert(insert)).unwrap());
+    }
+
+    // One direct reference carries an ACAD_MLATT attribute whose dictionary is known only
+    // by its owner, as a DWG attribute can arrive without its saved dictionary handle.
+    let mut title = AttributeEntity::simple("TITLE", "DOOR");
+    title.common.handle = doc.allocate_handle();
+    let xdict_h = doc.allocate_handle();
+    let mlatt_h = doc.allocate_handle();
+    let mut mlatt = XRecord::named("ACAD_MLATT");
+    mlatt.handle = mlatt_h;
+    mlatt.owner = xdict_h;
+    mlatt.entries = vec![XRecordEntry::string(1, "FIRE RATED")];
+    doc.objects.insert(mlatt_h, ObjectType::XRecord(mlatt));
+    let mut xdict = Dictionary::new();
+    xdict.handle = xdict_h;
+    xdict.owner = title.common.handle;
+    xdict.add_entry("ACAD_MLATT", mlatt_h);
+    doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+    let mut labelled = Insert::new("DOOR_DYN", Vector3::new(30_000.0, 0.0, 0.0));
+    labelled.attributes.push(title);
+    let h_labelled = doc.add_entity(EntityType::Insert(labelled)).unwrap();
+
+    let batch = extract_dynamic_blocks_from_entities(&doc, doc.entities());
+    let all: Vec<Handle> = [h_door_1, _h_door_2, h_door_3]
+        .into_iter()
+        .chain(direct.iter().copied())
+        .chain(std::iter::once(h_labelled))
+        .collect();
+    assert_eq!(batch.len(), all.len(), "every INSERT of the dynamic block is dynamic");
+    let by_handle = |h: Handle| {
+        let hex = format!("{:X}", h.value());
+        batch.iter().find(|i| i.insert_handle == hex).unwrap()
+    };
+    for &h in &all {
+        let EntityType::Insert(ins) = doc.get_entity(h).unwrap() else {
+            panic!("expected insert");
+        };
+        assert_eq!(by_handle(h), &extract_dynamic_block_instance(&doc, ins), "{h:?}");
+    }
+
+    let width = |h: Handle| by_handle(h).parameters.get("DoorWidth").cloned();
+    // Positive: the saved caches of the evaluated INSERTs are still read per INSERT.
+    assert_eq!(width(h_door_1), Some(DynamicParamValue::Real(900.0)));
+    assert_eq!(width(h_door_3), Some(DynamicParamValue::Real(1500.0)));
+    assert_eq!(
+        by_handle(h_door_3).parameters.get("FlipState"),
+        Some(&DynamicParamValue::Bool(true))
+    );
+    // Direct references read the definition, scaled by the magnitude of the uniform scale.
+    assert_eq!(width(direct[0]), Some(DynamicParamValue::Real(900.0)));
+    assert_eq!(width(direct[2]), Some(DynamicParamValue::Real(900.0)));
+    assert_eq!(width(direct[3]), Some(DynamicParamValue::Real(1800.0)));
+    assert_eq!(width(direct[4]), Some(DynamicParamValue::Real(1800.0)));
+    // Negative: a non-uniform reference exposes no dynamic properties, never a shared answer.
+    assert_eq!(width(direct[5]), None);
+    assert_eq!(by_handle(direct[5]).visibility_state.as_deref(), Some("Single"));
+    assert_eq!(
+        by_handle(h_labelled).attributes.get("TITLE").map(String::as_str),
+        Some("DOOR\nFIRE RATED")
+    );
+
+    // The inspect path groups the instances it already holds; same variants as extracting again.
+    assert_eq!(
+        cad_enablers::group_dynamic_bom_variants_from_instances(&batch),
+        group_dynamic_bom_variants_from_entities(&doc, doc.entities())
+    );
+    assert!(cad_enablers::group_dynamic_bom_variants_from_instances(&[]).is_empty());
+}
