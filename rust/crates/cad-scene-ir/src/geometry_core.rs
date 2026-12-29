@@ -2809,19 +2809,111 @@ pub struct BBoxDict {
     pub height: f64,
 }
 
+/// Significant digits that `inspect`/`render`/`pdf` keep for each bbox axis extent.
+const BBOX_SIGNIFICANT_DIGITS: i32 = 4;
+/// Coarsest and finest decimal places a serialized bbox coordinate may carry.
+const BBOX_MIN_DECIMALS: i32 = 2;
+const BBOX_MAX_DECIMALS: i32 = 6;
+
+/// Decimal places for one bbox axis, chosen from **that axis' own extent** (#889).
+///
+/// Sharing one precision across both axes (derived from the larger span) rounds a thin
+/// axis to zero: a 200 x 0.002 ellipse used to serialize as height 0. A degenerate or
+/// non-finite extent keeps the finest precision.
+fn bbox_axis_decimals(span: f64) -> i32 {
+    let span = span.abs();
+    if !(span.is_finite() && span > 0.0) {
+        return BBOX_MAX_DECIMALS;
+    }
+    let dec = BBOX_SIGNIFICANT_DIGITS - 1 - span.log10().floor() as i32;
+    dec.clamp(BBOX_MIN_DECIMALS, BBOX_MAX_DECIMALS)
+}
+
+#[derive(Clone, Copy)]
+enum BBoxEdge {
+    Lower,
+    Upper,
+}
+
+/// Round one bbox bound to `dec` decimals **outward** so the serialized box always contains
+/// the exact Scene IR box: lower bounds round toward -inf, upper bounds toward +inf.
+///
+/// The decision is made on the decoded `f64` rather than on `v * 10^dec`, so a value whose
+/// nearest decimal already lies on the outer side (including `v` itself, e.g. `297.1`, whose
+/// scaled form is `29710.000000000004`) keeps that decimal. When the inward decimal and
+/// the input are adjacent floats, preserve the input itself: neither trim a boundary
+/// segment nor inflate a rotated block by a whole decimal step.
+fn round_bbox_bound(v: f64, dec: i32, edge: BBoxEdge) -> f64 {
+    let factor = 10_f64.powi(dec);
+    let scaled = v * factor;
+    if !scaled.is_finite() {
+        return v;
+    }
+    let outward = |c: f64| match edge {
+        BBoxEdge::Lower => c <= v,
+        BBoxEdge::Upper => c >= v,
+    };
+    let nearest = scaled.round() / factor;
+    if outward(nearest) {
+        // `+ 0.0` folds -0.0 into 0.0 so JSON never carries a signed zero.
+        return nearest + 0.0;
+    }
+    if nearest.next_up() == v || nearest.next_down() == v {
+        return v + 0.0;
+    }
+    let candidate = match edge {
+        BBoxEdge::Lower => scaled.floor() / factor,
+        BBoxEdge::Upper => scaled.ceil() / factor,
+    };
+    // At large magnitudes the decimal grid can be finer than a single float.
+    if outward(candidate) {
+        candidate + 0.0
+    } else {
+        v + 0.0
+    }
+}
+
+/// Keep budgeted inspect output compact only when the decimal extent recovers the upper bound.
+fn bbox_extent(lo: f64, hi: f64, dec: i32) -> f64 {
+    let delta = hi - lo;
+    let factor = 10_f64.powi(dec);
+    let compact = (delta * factor).round() / factor;
+    if compact.is_finite() && lo + compact == hi {
+        compact
+    } else {
+        delta
+    }
+}
+
 impl BBoxDict {
+    /// Serialize an exact Scene IR box for machine consumers (`inspect`, `render`, `pdf`,
+    /// `batch_frames`).
+    ///
+    /// Contract (#889): each axis keeps [`BBOX_SIGNIFICANT_DIGITS`] of its own extent, the
+    /// rounded box contains the exact box (outward rounding), and `width`/`height` are derived
+    /// from those endpoints. Compact extents must recover the same upper bound.
+    /// Feeding the published box back into `measure --bbox` therefore never clips visible
+    /// geometry.
     pub fn from_bounds(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
-        let span = (xmax - xmin).abs().max((ymax - ymin).abs());
-        let dec = (3.0 - span.max(1e-9).log10().floor()).clamp(2.0, 6.0) as i32;
-        let factor = 10_f64.powi(dec);
-        let r = |v: f64| (v * factor).round() / factor;
+        let (xmin, xmax) = (xmin.min(xmax), xmin.max(xmax));
+        let (ymin, ymax) = (ymin.min(ymax), ymin.max(ymax));
+        let dx = bbox_axis_decimals(xmax - xmin);
+        let dy = bbox_axis_decimals(ymax - ymin);
+        let (x0, x1) = (
+            round_bbox_bound(xmin, dx, BBoxEdge::Lower),
+            round_bbox_bound(xmax, dx, BBoxEdge::Upper),
+        );
+        let (y0, y1) = (
+            round_bbox_bound(ymin, dy, BBoxEdge::Lower),
+            round_bbox_bound(ymax, dy, BBoxEdge::Upper),
+        );
         Self {
-            xmin: r(xmin),
-            ymin: r(ymin),
-            xmax: r(xmax),
-            ymax: r(ymax),
-            width: r(xmax - xmin),
-            height: r(ymax - ymin),
+            xmin: x0,
+            ymin: y0,
+            xmax: x1,
+            ymax: y1,
+            width: bbox_extent(x0, x1, dx),
+            height: bbox_extent(y0, y1, dy),
         }
     }
 }
@@ -3200,5 +3292,153 @@ mod leaf_bbox_tests {
             resolve_active_layout_with_reason(&dwg_doc, "Page 1", &HashMap::new()).is_err(),
             "ordinary drawing without Page 2 must not silently alias Page 1"
         );
+    }
+}
+
+#[cfg(test)]
+mod bbox_dict_contract_tests {
+    //! #889: the published bbox keeps each axis' own precision, contains the exact box, and
+    //! derives width/height from the published bounds.
+    use super::{round_bbox4_like_inspect, BBoxDict};
+
+    fn exact(b: &BBoxDict) -> [f64; 6] {
+        [b.xmin, b.ymin, b.xmax, b.ymax, b.width, b.height]
+    }
+
+    fn assert_contains(raw: [f64; 4], b: &BBoxDict) {
+        assert!(
+            b.xmin <= raw[0] && b.ymin <= raw[1] && b.xmax >= raw[2] && b.ymax >= raw[3],
+            "published {:?} must contain exact {raw:?}",
+            exact(b)
+        );
+    }
+
+    #[test]
+    fn thin_ellipse_keeps_minor_axis_889() {
+        let b = BBoxDict::from_bounds(-100.0, -0.001, 100.0, 0.001);
+        assert_eq!(exact(&b), [-100.0, -0.001, 100.0, 0.001, 200.0, 0.002]);
+        assert_eq!(
+            round_bbox4_like_inspect([-100.0, -0.001, 100.0, 0.001]),
+            [-100.0, -0.001, 100.0, 0.001],
+            "render/pdf/svg metadata share the inspect contract"
+        );
+    }
+
+    #[test]
+    fn swapped_axes_are_symmetric_889() {
+        let b = BBoxDict::from_bounds(-0.001, -100.0, 0.001, 100.0);
+        assert_eq!(exact(&b), [-0.001, -100.0, 0.001, 100.0, 0.002, 200.0]);
+    }
+
+    #[test]
+    fn translated_narrow_boxes_never_collapse_889() {
+        // Narrow rectangle far from the origin, both orientations, plus an ellipse-like box
+        // whose extremes are irrational.
+        let r = (2.0_f64).sqrt() * 1e-3;
+        let cases = [
+            [5000.0, 7000.0, 5000.0004, 7300.0],
+            [7000.0, 5000.0, 7300.0, 5000.0004],
+            [123.456 - 50.0, 987.654 - r, 123.456 + 50.0, 987.654 + r],
+            [987.654 - r, 123.456 - 50.0, 987.654 + r, 123.456 + 50.0],
+        ];
+        for raw in cases {
+            let b = BBoxDict::from_bounds(raw[0], raw[1], raw[2], raw[3]);
+            assert_contains(raw, &b);
+            assert!(b.width > 0.0 && b.height > 0.0, "{raw:?} -> {:?}", exact(&b));
+            // The published extent stays within one grid step per side of the exact extent.
+            for (got, want) in [(b.width, raw[2] - raw[0]), (b.height, raw[3] - raw[1])] {
+                assert!(got >= want && got <= want * 2.0 + 2e-6, "{raw:?} -> {:?}", exact(&b));
+            }
+        }
+    }
+
+    #[test]
+    fn outward_rounding_contains_and_extents_match_bounds() {
+        // Deterministic LCG sweep over magnitudes from 1e-4 to 1e6.
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        for _ in 0..2_000 {
+            let cx = (next() - 0.5) * 2e6;
+            let cy = (next() - 0.5) * 2e6;
+            let w = 10_f64.powf(next() * 10.0 - 4.0);
+            let h = 10_f64.powf(next() * 10.0 - 4.0);
+            let raw = [cx - w, cy - h, cx + w, cy + h];
+            let b = BBoxDict::from_bounds(raw[0], raw[1], raw[2], raw[3]);
+            assert_contains(raw, &b);
+            assert!(b.width > 0.0 && b.height > 0.0, "{raw:?} -> {:?}", exact(&b));
+            // Re-publishing a published box is a fixed point (inspect -> render -> pdf).
+            let again = BBoxDict::from_bounds(b.xmin, b.ymin, b.xmax, b.ymax);
+            assert_eq!(exact(&again)[..4], exact(&b)[..4], "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn grid_values_are_not_inflated() {
+        let text = BBoxDict::from_bounds(20.0, 0.0, 24.245, 595.75);
+        assert_eq!(text.width, 4.245);
+        assert_eq!(text.xmin + text.width, text.xmax);
+        // Control group: ordinary sheet sizes and decimal inputs keep their exact decimals;
+        // `297.1 * 100` is 29710.000000000004 in f64 and must not become 297.11.
+        let b = BBoxDict::from_bounds(0.0, 0.0, 420.0, 297.1);
+        assert_eq!(exact(&b), [0.0, 0.0, 420.0, 297.1, 420.0, 297.1]);
+        let b = BBoxDict::from_bounds(0.0, 0.0, 841.0, 594.0);
+        assert_eq!(exact(&b), [0.0, 0.0, 841.0, 594.0, 841.0, 594.0]);
+        let b = BBoxDict::from_bounds(0.1 + 0.2, 0.0, 1000.0, 10.0);
+        assert_eq!(b.xmin, 0.3, "0.3 <= 0.30000000000000004 already lies outward");
+    }
+
+    #[test]
+    fn transform_noise_does_not_add_a_grid_step_895() {
+        // #895 CI: a MULTILEADER inside a block inserted at 270 deg. `cos(270 deg)` is not 0,
+        // so the block corner at x = 102.5 arrives one ulp above it and used to publish 102.51.
+        let (s, c) = 270_f64.to_radians().sin_cos();
+        let rotated = 70.0 + c * -40.0 - s * 32.5;
+        assert!((rotated - 102.5).abs() < 1e-12, "the input really is 102.5 plus noise: {rotated}");
+        for raw in [
+            [70.0, 21.3, rotated, 90.0],
+            [70_f64.next_down(), 21.3_f64.next_down(), 102.5_f64.next_up(), 90_f64.next_up()],
+            [0.0, 0.0, 0.1 + 0.2, 10.0],
+            [-100.0, (-0.001_f64).next_down(), 100.0, 0.001_f64.next_up()],
+        ] {
+            let [x0, y0, x1, y1] = raw;
+            let b = BBoxDict::from_bounds(x0, y0, x1, y1);
+            assert_contains(raw, &b);
+            assert_eq!(exact(&b), [x0, y0, x1, y1, x1 - x0, y1 - y0]);
+        }
+    }
+
+    #[test]
+    fn real_geometry_past_a_grid_value_still_rounds_outward_895() {
+        // Control group: geometry that genuinely crosses a grid value by more than noise must
+        // still widen the box, or `measure --bbox` would clip it (#889 stays fixed).
+        let raw = [70.0 - 1e-6, 21.3 - 1e-6, 102.5 + 1e-6, 90.0 + 1e-6];
+        let b = BBoxDict::from_bounds(raw[0], raw[1], raw[2], raw[3]);
+        assert_contains(raw, &b);
+        assert_eq!(exact(&b)[..4], [69.99, 21.29, 102.51, 90.01]);
+        // A non-adjacent value still rounds outward at six decimals.
+        let raw = [-100.0, -0.001 - 1e-9, 100.0, 0.001 + 1e-9];
+        let b = BBoxDict::from_bounds(raw[0], raw[1], raw[2], raw[3]);
+        assert_contains(raw, &b);
+        assert_eq!([b.ymin, b.ymax], [-0.001001, 0.001001]);
+    }
+
+    #[test]
+    fn large_extents_keep_two_decimals_and_round_outward() {
+        let b = BBoxDict::from_bounds(-95.536_02, -1.414_21, 100.0, 3.141_59);
+        assert_eq!(exact(&b), [-95.54, -1.415, 100.0, 3.142, 100.0 + 95.54, 3.142 + 1.415]);
+    }
+
+    #[test]
+    fn degenerate_axis_and_signed_zero() {
+        let b = BBoxDict::from_bounds(12_345.678, 0.0, 12_345.678, 1.0);
+        assert_eq!(exact(&b), [12_345.678, 0.0, 12_345.678, 1.0, 0.0, 1.0]);
+        let b = BBoxDict::from_bounds(-0.0, -0.0, 10.0, 10.0);
+        assert_eq!(b.xmin.to_bits(), 0.0_f64.to_bits(), "no signed zero in JSON");
+        assert_eq!(b.ymin.to_bits(), 0.0_f64.to_bits(), "no signed zero in JSON");
     }
 }

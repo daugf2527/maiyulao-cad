@@ -4,9 +4,9 @@ import { ANTHROPIC, type AiStatus, type ChatEvent, type ChatProblem, type Questi
 import { CliError } from '../cli/run.ts'
 import { createFolder, FORGOTTEN_MS, type Folder, type StoredDoc } from '../documents/store.ts'
 import { AiError, type Session } from './adapter.ts'
-import { CadProgram, killCadPrograms } from './cadProgram.ts'
+import { CadProgram, cadProgramsGone, cadProgramsLeft, killCadPrograms } from './cadProgram.ts'
 import { claude } from './claude/run.ts'
-import { killPrograms } from './claude/program.ts'
+import { killPrograms, programsGone, programsLeft } from './claude/program.ts'
 import { personFor, type Waiting } from './person.ts'
 import { INSTRUCTIONS, wordsFor } from './prompt.ts'
 import { scriptsOf } from './scripts.ts'
@@ -44,6 +44,12 @@ const ending = new Set<Promise<void>>()
 /** The end of a chat can arrive before its question. Only the last ones matter. */
 const ended = new Set<string>()
 const MAX_ENDED = 1000
+/** Answers that are not over yet, each with what stops it. Also those whose chat is not there yet or was taken away. */
+const answering = new Map<Promise<void>, AbortController>()
+/** How many `closeChats` are not over. Meanwhile nothing new starts, so that what they wait for comes to an end. */
+let closing = 0
+const CLOSE_MS = 10_000
+const stopping = () => new CliError('HELPER_DOWN', 'The local helper is stopping.', 503)
 
 async function openChat(id: string): Promise<Chat> {
   const [drawing, own] = await Promise.all([createFolder(), createFolder()])
@@ -117,7 +123,11 @@ export async function replyTo(id: string, asked: string, reply: Reply) {
   request.reply(reply)
 }
 
-/** For when the helper stops, so nothing here may take time. The folders are inside the one that `cleanUp` deletes. */
+/**
+ * For when the helper stops, so nothing here may take time. The folders are inside the one that `cleanUp` deletes.
+ * Programs that are killed now can still write for a moment, and answers that were on their way go on, so a folder that
+ * must be gone afterwards needs `closeChats` instead.
+ */
 export function stopChats() {
   killPrograms()
   killCadPrograms()
@@ -126,12 +136,48 @@ export function stopChats() {
   chats.clear()
 }
 
+/**
+ * Stops every answer and chat, and ends when nothing that they started is there any more: no answer that could start a
+ * program, and no program, also none that tidies up after a chat. Only then may their folders be deleted. Questions that
+ * come meanwhile are refused. Fails with what is still there after `within` milliseconds, and the rest still goes on.
+ */
+export async function closeChats(within = CLOSE_MS) {
+  closing++
+  const closed = closeAll().finally(() => closing--)
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const pids = [...programsLeft(), ...cadProgramsLeft()]
+      reject(new Error(`The chats did not stop within ${within} ms. Still there: ${answering.size} answers, programs ${pids.join(', ') || 'none'}.`))
+    }, within)
+  })
+  try {
+    await Promise.race([closed, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function closeAll() {
+  // An answer can start programs until it is over, so the answers end first.
+  while (answering.size > 0) {
+    for (const stop of answering.values()) stop.abort()
+    await Promise.allSettled(answering.keys())
+  }
+  await Promise.allSettled([...chats.keys()].map(endChat))
+  await Promise.allSettled(ending)
+  // What is left only asked about Claude Code itself, and nobody waits for that now.
+  killPrograms()
+  await Promise.all([programsGone(), cadProgramsGone()])
+}
+
 let asking: Promise<AiStatus> | undefined
 /** What the AI program told last. The page shows the same list. */
 let known: AiStatus | undefined
 
 /** Two windows that ask at the same time get the same answer. */
 export function aiStatus(): Promise<AiStatus> {
+  if (closing > 0) return Promise.reject(stopping())
   asking ??= claude.status().then((status) => (known = status)).finally(() => (asking = undefined))
   return asking
 }
@@ -213,11 +259,19 @@ function problemOf(error: unknown): ChatProblem {
 }
 
 /** Answers one question about one version of a drawing. `send` gets the answer piece by piece, and `end` as the last one. */
-export async function askChat(doc: StoredDoc, question: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
+export function askChat(doc: StoredDoc, question: Question, signal: AbortSignal, send: (event: ChatEvent) => void): Promise<void> {
+  const stop = new AbortController()
+  const answer = answerChat(doc, question, AbortSignal.any([signal, stop.signal]), send)
+  answering.set(answer, stop)
+  return answer.finally(() => answering.delete(answer))
+}
+
+async function answerChat(doc: StoredDoc, question: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
   let done: () => void = () => {}
   let chat: Chat | undefined
   // The page then offers to start the chat again. A page that is gone does not see it.
   const refuseEnded = () => {
+    if (closing > 0) throw stopping()
     if (ended.delete(question.chat) || (chat && !open.has(chat))) throw new AiError('AI_CHAT_LOST', 'This chat has ended.')
   }
   try {

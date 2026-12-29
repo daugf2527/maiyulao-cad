@@ -1339,7 +1339,7 @@ LEGACY_TMA_FILES: dict[str, int] = {
 
 # Tracking issue #263 (125 files / 790 hits; every migrated function lowers its file, never raise a number)
 LEGACY_STRING_ERROR_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/batch_frames.rs": 33,
+    "rust/cadpeek_rs/src/batch_frames.rs": 32,
     "rust/cadpeek_rs/src/batch_frames/csv_export.rs": 4,
     "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 18,
     "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 1,
