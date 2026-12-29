@@ -1015,7 +1015,22 @@ fn extract_ocg_name(dict: &Dict<'_>) -> Option<String> {
 }
 
 fn decode_pdf_text_bytes(bytes: &[u8]) -> Option<String> {
-    // PDF text strings use PDFDocEncoding unless a Unicode BOM is present.
+    if let Some(data) = bytes.strip_prefix(b"\xFE\xFF") {
+        // Preserve readable spans on either side of an unpaired surrogate.
+        let units = data.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
+        return Some(
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        );
+    }
+    // Some exporters omit the UTF-8 BOM. Only prefer that interpretation when
+    // the entire unmarked string is valid multibyte UTF-8.
+    if !bytes.is_ascii() && !bytes.starts_with(b"\xEF\xBB\xBF") {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Some(text.to_owned());
+        }
+    }
     lopdf::decode_text_string(&lopdf::Object::string_literal(bytes)).ok()
 }
 
@@ -4883,6 +4898,30 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             decode_pdf_text_bytes(b"\xEF\xBB\xBF\xE4\xBA\x91").as_deref(),
             Some("云")
         );
+    }
+
+    #[test]
+    fn pdf_unicode_recovers_bomless_utf8_layer_names() {
+        let page = export_page(
+            build_minimal_pdf(
+                300.,
+                200.,
+                0,
+                "/OC /L1 BDC 20 20 m 40 40 l S EMC",
+                Some(r"\344\272\221"),
+                false,
+            ),
+            1,
+        );
+        assert!(page.doc.entities().any(|e| e.common().layer == "云"));
+        assert_eq!(decode_pdf_text_bytes(b"mm").as_deref(), Some("mm"));
+        assert_eq!(decode_pdf_text_bytes(b"Caf\xE9").as_deref(), Some("Café"));
+    }
+
+    #[test]
+    fn pdf_unicode_preserves_text_around_isolated_utf16_surrogates() {
+        let name = b"\xFE\xFF\x00A\xD8\x00\x00B\xDC\x00\x00C";
+        assert_eq!(decode_pdf_text_bytes(name).as_deref(), Some("A\u{FFFD}B\u{FFFD}C"));
     }
 
     #[test]
