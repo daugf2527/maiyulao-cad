@@ -1,9 +1,11 @@
 #![cfg(feature = "cli")]
 //! Ordinate, arc length, jogged radius, jogged linear and center marks (#818).
 
-use acadrust::entities::{Dimension, Entity};
-use acadrust::xdata::XDataValue;
-use acadrust::{CadDocument, DwgReader, DxfReader, EntityType};
+use acadrust::entities::{Dimension, DimensionAligned, DimensionLinear, Entity, Line};
+use acadrust::objects::DimensionOsnap;
+use acadrust::tables::{AppId, BlockRecord};
+use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, EntityType, Handle, Vector3};
 use serde_json::{json, Value};
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::path::Path;
@@ -396,6 +398,184 @@ fn edit_adds_the_types_and_a_jogged_line_follows_its_offset() {
         assert_eq!(at.map(|p| p.y), Some(130.0), "the jog follows the dimension line");
         let jog = dimensions(&after)[5].base().common.extended_data.get_record(JOG).expect("jog kept").values.clone();
         assert!(format!("{jog:?}").contains("130"), "jog follows the dimension line: {jog:?}");
+    }
+}
+
+fn jog_of(doc: &CadDocument, id: Handle) -> (Vector3, Vec<XDataValue>) {
+    let Some(EntityType::Dimension(d)) = doc.get_entity(id) else {
+        panic!("missing dimension {id}")
+    };
+    let values = d.base().common.extended_data.get_record(JOG).expect("jog XDATA").values.clone();
+    let at = values
+        .iter()
+        .find_map(|v| match v {
+            XDataValue::Point3D(p) => Some(*p),
+            _ => None,
+        })
+        .expect("jog point");
+    (at, values)
+}
+
+/// Put a jog on a dimension as AutoCAD stores it: a plain 1010 point.
+fn put_jog(doc: &mut CadDocument, id: Handle, at: Vector3) {
+    if !doc.app_ids.contains(JOG) {
+        let mut app = AppId::new(JOG);
+        app.handle = doc.allocate_handle();
+        doc.app_ids.add(app).unwrap();
+    }
+    let mut record = ExtendedDataRecord::new(JOG);
+    for value in [
+        XDataValue::Integer16(387),
+        XDataValue::Integer16(3),
+        XDataValue::Integer16(389),
+        XDataValue::Point3D(at),
+    ] {
+        record.add_value(value);
+    }
+    doc.get_entity_mut(id).unwrap().common_mut().extended_data.add_record(record);
+}
+
+fn move_line(line: Handle, delta: [f64; 2]) -> Value {
+    json!({"op": "move", "handle_hex": format!("{:X}", line.value()), "etype": "LINE", "delta": delta})
+}
+
+#[test]
+fn a_jogged_dimension_is_never_moved_copied_rotated_or_scaled_without_its_jog() {
+    // Only a DIMASSOC component moves a dimension directly; a free one refuses
+    // every transform instead of saving a stale jog.
+    for ext in ["dxf", "dwg"] {
+        let dir = tempfile::tempdir().unwrap();
+        let drawing = json!({"units": "mm", "dimension_styles": style(), "entities": [all_types()[5].clone()]});
+        let (src, result) = create(dir.path(), &format!("jog.{ext}"), &drawing);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let doc = read_native(&src);
+        let id = dimensions(&doc)[0].base().common.handle;
+        let hex = format!("{:X}", id.value());
+        let before = jog_of(&doc, id);
+        for (i, op) in [
+            json!({"op": "move", "delta": [10, 20]}),
+            json!({"op": "copy", "delta": [0, 50]}),
+            json!({"op": "rotate", "center": [0, 0], "angle_deg": 90}),
+            json!({"op": "scale", "center": [0, 0], "factor": 2}),
+            json!({"op": "move", "delta": [1e300, 0]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut op = op;
+            op["handle_hex"] = json!(hex);
+            op["etype"] = json!("DIMENSION_LINEAR");
+            let (out, result) = edit(&src, json!([op]), &format!("t{i}.{ext}"));
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(!result.status.success(), "{ext} case {i} must be refused");
+            assert!(stderr.contains("unsupported XY entity"), "{ext} case {i}: {stderr}");
+            assert!(!out.exists(), "{ext} case {i}");
+        }
+        assert_eq!(jog_of(&read_native(&src), id), before);
+    }
+}
+
+/// An aligned dimension tied to both ends of one line, with a jog on its bar.
+fn associated_jog() -> (CadDocument, Handle, Handle, Vector3) {
+    let mut doc = CadDocument::new();
+    let (a, b) = (Vector3::ZERO, Vector3::new(100., 0., 0.));
+    let line = doc.add_entity(EntityType::Line(Line::from_points(a, b))).unwrap();
+    let mut dim = DimensionAligned::new(a, b);
+    dim.set_offset(10.);
+    dim.base.definition_point = dim.definition_point;
+    let bar = dim.definition_point;
+    let id = doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim)))).unwrap();
+    doc.build_dimension_block(id).unwrap();
+    doc.associate_dimension_point(id, 0, line, DimensionOsnap::Start).unwrap();
+    doc.associate_dimension_point(id, 1, line, DimensionOsnap::End).unwrap();
+    let at = Vector3::new(30., bar.y, 0.);
+    put_jog(&mut doc, id, at);
+    (doc, line, id, at)
+}
+
+#[test]
+fn an_associative_jog_follows_every_rigid_move_of_its_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (doc, line, id, start) = associated_jog();
+    let mut src = dir.path().join("source.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let (first, record) = jog_of(&read_native(&src), id);
+    assert_eq!(first, start);
+    // Twice: the second edit starts from the jog the first one saved.
+    for (i, delta) in [[3., 4.], [-1e3, 2.5e3]].into_iter().enumerate() {
+        let (out, result) = edit(&src, json!([move_line(line, delta)]), &format!("{i}.dwg"));
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["associations_updated"], true);
+        let before = read_native(&src);
+        let after = read_native(&out);
+        let (was, _) = jog_of(&before, id);
+        let (at, values) = jog_of(&after, id);
+        assert!(near(at.x, was.x + delta[0]) && near(at.y, was.y + delta[1]) && at.z == 0., "{i}: {was:?} -> {at:?}");
+        // The record keeps AutoCAD's form: the same labels, the place still a 1010 point.
+        assert_eq!(values.len(), record.len());
+        assert_eq!(values[..3], record[..3]);
+        let Some(EntityType::Dimension(d)) = after.get_entity(id) else { panic!() };
+        assert!(near(at.y, d.definition_point().y), "{i}: the jog stays on the bar");
+        src = out;
+    }
+    let (end, _) = jog_of(&read_native(&src), id);
+    assert!(near(end.x, start.x + 3. - 1e3) && near(end.y, start.y + 4. + 2.5e3));
+}
+
+/// A horizontal dimension whose second witness is tied to a line, so moving
+/// the line stretches it.
+fn stretched_dimension(jog: bool) -> (CadDocument, Handle, Handle) {
+    let mut doc = CadDocument::new();
+    let mut arrow = BlockRecord::new("_ArchTick");
+    arrow.handle = doc.allocate_handle();
+    arrow.block_entity_handle = doc.allocate_handle();
+    arrow.block_end_handle = doc.allocate_handle();
+    let style = doc.dim_styles.get_mut("Standard").unwrap();
+    style.dimblk = arrow.handle;
+    style.dimblk_name = arrow.name.clone();
+    style.dimtad = 1;
+    style.dimscale = 1.;
+    style.dimtxt = 2.5;
+    style.dimgap = 0.5;
+    style.dimdec = 0;
+    style.dimlunit = 2;
+    style.dimtxsty = "Standard".into();
+    doc.block_records.add(arrow).unwrap();
+    let line = doc
+        .add_entity(EntityType::Line(Line::from_coords(100., 0., 0., 100., 20., 0.)))
+        .unwrap();
+    let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(100., 0., 0.));
+    dim.set_offset(10.);
+    dim.base.definition_point = dim.definition_point;
+    dim.base.actual_measurement = 100.;
+    let bar = dim.definition_point;
+    let h = doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim)))).unwrap();
+    doc.build_dimension_block(h).unwrap();
+    doc.associate_dimension_point(h, 1, line, DimensionOsnap::Start).unwrap();
+    if jog {
+        put_jog(&mut doc, h, Vector3::new(30., bar.y, 0.));
+    }
+    (doc, line, h)
+}
+
+#[test]
+fn a_jogged_dimension_refuses_a_stretch_it_cannot_redraw() {
+    let dir = tempfile::tempdir().unwrap();
+    for jog in [false, true] {
+        let (doc, line, _) = stretched_dimension(jog);
+        let src = dir.path().join(format!("stretch{jog}.dwg"));
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let (out, result) = edit(&src, json!([move_line(line, [-56., 0.])]), &format!("out{jog}.dwg"));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if jog {
+            assert!(!result.status.success(), "a stretch would drop the zigzag");
+            assert!(stderr.contains("a jogged dimension follows only a rigid move"), "{stderr}");
+            assert!(!out.exists());
+        } else {
+            // The same stretch without a jog still follows: the refusal is the jog's alone.
+            assert!(result.status.success(), "{stderr}");
+        }
     }
 }
 

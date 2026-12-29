@@ -961,13 +961,11 @@ pub(super) fn update(
         let before = d.definition_point;
         reposition(doc, d, offset, from, to)?;
         let shift = d.definition_point - before;
-        if let Some(at) = super::dim_jog::position(dim) {
-            let across = match dim.as_ref() {
-                Dimension::Linear(d) => Vector3::new(-d.rotation.sin(), d.rotation.cos(), 0.),
-                _ => Vector3::ZERO,
-            };
-            super::dim_jog::set_position(dim, at + across * shift.dot(&across));
-        }
+        let across = match dim.as_ref() {
+            Dimension::Linear(d) => Vector3::new(-d.rotation.sin(), d.rotation.cos(), 0.),
+            _ => Vector3::ZERO,
+        };
+        super::dim_jog::carry(dim, |at| at + across * shift.dot(&across)).map_err(|e| e.message().to_owned())?;
     }
     // acadrust explodes an existing *D block verbatim. Regenerate both
     // graphics sets from their witnesses and style, not that cached block.

@@ -5,6 +5,7 @@ use crate::CadError;
 use acadrust::{
     entities::Dimension,
     tables::AppId,
+    types::Transform,
     xdata::{ExtendedDataRecord, XDataValue},
     CadDocument, EntityType, Handle, Line, Vector3,
 };
@@ -15,6 +16,12 @@ const APPLICATION: &str = "ACAD_DSTYLE_DIMJAG_POSITION";
 const HEIGHT_FACTOR: f64 = 1.5;
 
 /// The stored place of the jog.
+///
+/// AutoCAD keeps it as a plain 1010 point, which `ExtendedData::apply_transform`
+/// leaves alone: that transform carries only 1011 world positions, 1012
+/// displacements and 1013 directions. Switching to 1011 would break the record
+/// AutoCAD reads, so every edit that moves a dimension's geometry carries the
+/// jog itself, through [`carry`].
 pub(super) fn position(dim: &Dimension) -> Option<Vector3> {
     let record = dim.base().common.extended_data.get_record(APPLICATION)?;
     record.values.iter().find_map(|v| match v {
@@ -23,7 +30,7 @@ pub(super) fn position(dim: &Dimension) -> Option<Vector3> {
     })
 }
 
-pub(super) fn set_position(dim: &mut Dimension, at: Vector3) {
+fn set_position(dim: &mut Dimension, at: Vector3) {
     let mut record = ExtendedDataRecord::new(APPLICATION);
     for value in [
         XDataValue::Integer16(387),
@@ -36,6 +43,39 @@ pub(super) fn set_position(dim: &mut Dimension, at: Vector3) {
     let data = &mut dim.base_mut().common.extended_data;
     data.remove_record(APPLICATION);
     data.add_record(record);
+}
+
+/// Move the jog of an existing dimension with its geometry, in place: the
+/// rest of the record and its place among the dimension's records stay as
+/// read. Returns whether the jog moved. A dimension without a jog is left
+/// alone.
+pub(super) fn carry(dim: &mut Dimension, map: impl Fn(Vector3) -> Vector3) -> Result<bool, CadError> {
+    let Some(mut record) = dim.base().common.extended_data.get_record(APPLICATION).cloned() else {
+        return Ok(false);
+    };
+    let Some(slot) = record.values.iter_mut().find_map(|v| match v {
+        XDataValue::Point3D(p) => Some(p),
+        _ => None,
+    }) else {
+        return Ok(false);
+    };
+    let moved = map(*slot);
+    if !(moved.x.is_finite() && moved.y.is_finite() && moved.z.is_finite()) {
+        return Err(CadError::invalid_args("jog position beyond coordinate range"));
+    }
+    if moved == *slot {
+        return Ok(false);
+    }
+    *slot = moved;
+    let common = &mut dim.base_mut().common;
+    common.extended_data.upsert_record(record);
+    common.raw_record = None;
+    Ok(true)
+}
+
+/// [`carry`] the jog through the transform that moved its dimension.
+pub(super) fn transform(dim: &mut Dimension, matrix: &Transform) -> Result<bool, CadError> {
+    carry(dim, |p| matrix.apply(p))
 }
 
 /// Put a jog on a new dimension, before its graphics are drawn.
