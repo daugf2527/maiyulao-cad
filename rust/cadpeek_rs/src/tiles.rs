@@ -3089,6 +3089,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         },
         None => None,
     };
+    ir.linetype_rep_limits.append_reason(&mut tile_degraded_reasons);
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
 
     // Collect visible text labels from RichSceneIR and build spatial RTree

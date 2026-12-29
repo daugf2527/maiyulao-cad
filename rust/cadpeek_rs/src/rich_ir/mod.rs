@@ -687,6 +687,7 @@ pub struct RichSceneIR {
     pub unsupported_kinds: Vec<&'static str>,
     pub used_draworder: bool,
     pub complex_linetype_texts: usize,
+    pub(crate) linetype_rep_limits: linetype::RepLimitHits,
     pub exploded_fallbacks: usize,
     pub raster_quads: usize,
     pub nonrect_vpclips: usize,
@@ -840,6 +841,7 @@ impl RichSceneIR {
         if invalid_clips != 0 {
             degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
         }
+        self.linetype_rep_limits.append_reason(&mut degraded_reasons);
         crate::scene_ir::build_canonical_scene_shared(
             crate::scene_ir::CanonicalProjectionSpec {
                 path: String::new(),

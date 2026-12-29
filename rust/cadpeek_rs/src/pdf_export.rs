@@ -82,6 +82,8 @@ pub struct PdfPageInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
     #[serde(skip)]
+    linetype_rep_limits: crate::rich_ir::linetype::RepLimitHits,
+    #[serde(skip)]
     pub(crate) cycle_refs_count: usize,
     #[serde(skip)]
     pub(crate) depth_truncated_count: usize,
@@ -1980,6 +1982,7 @@ fn render_prepared_into_pdf_doc(
         drawn_primitives: drawn,
         text_drawn,
         missing_glyphs,
+        linetype_rep_limits: ir.linetype_rep_limits,
         cycle_refs_count: ir.cycle_refs_count,
         depth_truncated_count: ir.depth_truncated_count,
         vp_mm_per_pt,
@@ -1995,6 +1998,17 @@ fn push_lossy_closed_shapes(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
     if lossy > 0 {
         reasons.push(format!("pdf_closed_shape_area_lossy({lossy})"));
     }
+}
+
+fn push_linetype_limits(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
+    if let [page] = pages {
+        return page.linetype_rep_limits.append_reason(reasons);
+    }
+    let mut linetypes = crate::rich_ir::linetype::RepLimitHits::default();
+    for page in pages {
+        linetypes.merge(&page.linetype_rep_limits);
+    }
+    linetypes.append_reason(reasons);
 }
 
 fn compute_page_vp_mm_per_pt(doc: &CadDocument, raw_layout: &str, pt_per_unit: f64) -> Option<f64> {
@@ -2077,6 +2091,7 @@ fn finish_pdf(
     } = source;
     let path = Path::new(path_str);
     attach_page_outlines(&mut pdf_doc, &pages);
+    push_linetype_limits(&pages, &mut degraded_reasons);
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
@@ -2463,6 +2478,7 @@ fn finalize_pdf_outcome(
     } = built;
     let path = Path::new(path_str);
     attach_page_outlines(&mut pdf_doc, &pages);
+    push_linetype_limits(&pages, &mut degraded_reasons);
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
@@ -2815,6 +2831,7 @@ fn finalize_diff_redline_pdf(
         info.cycle_refs_count,
         info.depth_truncated_count,
     );
+    info.linetype_rep_limits.append_reason(&mut degraded_reasons);
     if info.invalid_lineage {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
