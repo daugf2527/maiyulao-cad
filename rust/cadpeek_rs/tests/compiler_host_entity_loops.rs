@@ -317,6 +317,68 @@ fn a_viewport_lists_the_loops_it_shows() {
     assert_close("area", number(cut_out, "area"), 48.0, 1e-6);
 }
 
+/// Boolean inputs describe the painted surface, even when the geometric loop roles
+/// are identical. An island returns in Normal, stays cut out in Outer and fills in Ignore.
+#[test]
+fn boolean_polygons_use_the_hatch_fill_style() {
+    let ws = hermetic_tempdir();
+    for ext in BOTH {
+        for (style, area, perimeter) in [
+            (HatchStyleType::Normal, 68.0, 72.0),
+            (HatchStyleType::Outer, 64.0, 64.0),
+            (HatchStyleType::Ignore, 100.0, 40.0),
+        ] {
+            let name = format!("{style:?}.{ext}");
+            let fill = Hatch { style, ..hatch(nested()) };
+            write(ws.path(), &name, &[EntityType::Hatch(Box::new(fill))]);
+            let script = r#"
+                const row = cad.open(file).entities({ type: "HATCH" })[0];
+                const box = [[0,0], [10,0], [10,10], [0,10]];
+                const merged = cad.booleanPolygons("union", row, []);
+                const cut = cad.booleanPolygons("difference", box, row.hatch);
+                const output = "copy-" + file;
+                new cad.Drawing({units: "mm"}).hatch(merged).save(output);
+                return {
+                    source: row.area, measured: cad.measure(file).hatch_area,
+                    union: merged.area, perimeter: merged.perimeter, cut: cut.area,
+                    saved: cad.measure(output).hatch_area,
+                    legacy: cad.booleanPolygons("union", {boundary_loops: row.hatch.boundary_loops}, []).area
+                };
+            "#;
+            let result = eval(ws.path(), &format!("const file = {name:?};\n{script}"));
+            for key in ["source", "measured", "union", "saved"] {
+                assert_close(&format!("{name} {key}"), number(&result, key), area, 1e-8);
+            }
+            assert_close(&name, number(&result, "perimeter"), perimeter, 1e-8);
+            assert_close(&name, number(&result, "cut"), 100.0 - area, 1e-8);
+            assert_close(&name, number(&result, "legacy"), 68.0, 1e-8);
+        }
+    }
+}
+
+/// Resolve the nesting of each hatch separately before a Boolean combines the inputs.
+#[test]
+fn boolean_polygons_keep_each_hatch_style_and_origin() {
+    let ws = hermetic_tempdir();
+    let result = eval(ws.path(), r#"
+        const square = (x,y,w) => [[x,y],[x+w,y],[x+w,y+w],[x,y+w]];
+        const fill = (style,x) => ({pattern: {style}, boundary_loops: [
+            {points: square(x+4,4,2), role: "island", index: 0, parent_index: 4},
+            {points: square(x+20,0,3), role: "disjoint", index: 5},
+            {points: square(x+2,2,6).reverse(), role: "hole", index: 4, parent_index: 2},
+            {points: square(x,0,10), role: "outer", index: 2}
+        ]});
+        const inputs = ["normal","outer","ignore"].map((style,i) => fill(style, 1e9 + i*30));
+        const union = cad.booleanPolygons("union", inputs, []);
+        const clip = cad.booleanPolygons("intersection", square(1e9,0,90), inputs);
+        return [union.area, union.perimeter, clip.area];
+    "#);
+    // The three filled areas are 68, 64 and 100, each with a separate 3 x 3 piece.
+    for (i, expected) in [259.0, 212.0, 259.0].into_iter().enumerate() {
+        assert_close("mixed hatch styles", result[i].as_f64().unwrap(), expected, 1e-8);
+    }
+}
+
 /// #910: a viewport clip rebuilds `hatch.boundary_loops`, so `booleanPolygons()` measures the
 /// fill the row shows instead of the uncut hatch. Sheets cut the outline, cut around the hole,
 /// cut the hatch into two pieces, show it whole, and cut it at scale 2.

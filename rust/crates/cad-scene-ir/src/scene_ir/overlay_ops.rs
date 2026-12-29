@@ -426,6 +426,23 @@ pub fn offset_closed_polygon_i_overlay(
     })
 }
 
+/// Resolve one hatch before combining it with other Boolean inputs. Keep the
+/// solver's grouping of shells and holes when restoring each local origin.
+pub fn hatch_fill_polygons(
+    rings: Vec<std::borrow::Cow<'_, [[f64; 2]]>>,
+    style: acadrust::entities::HatchStyleType,
+) -> Result<Vec<OverlayPolygon>, CadError> {
+    for ring in &rings {
+        validate_ring_coords(ring, "hatch ring")?;
+    }
+    let mut polygons = Vec::new();
+    super::solve_components(rings, style, |bb, shapes| {
+        let (group, _) = shapes_to_overlay_polygons(shapes, [bb[0], bb[1]]);
+        polygons.extend(group);
+    });
+    Ok(polygons)
+}
+
 /// Run a 2D polygon Boolean operation (`Union`, `Difference`, `Intersection`, `Xor`) via
 /// `i_overlay 9.4` (`i64` integer-snap engine) in a shared local-origin coordinate frame.
 pub fn boolean_polygons_i_overlay(
