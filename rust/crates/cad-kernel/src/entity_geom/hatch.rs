@@ -556,6 +556,40 @@ pub fn extract_hatch_geometry(
     }
 }
 
+/// Loops of rings that no longer come from the stored boundary paths, such as the pieces a
+/// viewport clip cut a `HATCH` into. They replace the stored loops, so every consumer of
+/// `boundary_loops` (Boolean operations, loop ranges) reads the geometry the row shows.
+///
+/// `index` is the position of the ring in `rings` and `parent_index` the position of the
+/// enclosing ring, since no path of the source entity matches a cut ring. The rings are
+/// straight chords, so every loop has the single edge type `"line"` and no bulges.
+pub fn derived_boundary_loops(rings: &[Vec<[f64; 2]>]) -> Vec<HatchBoundaryLoop> {
+    let nesting = loop_nesting(rings);
+    let roles = loop_roles(&nesting);
+    rings
+        .iter()
+        .zip(nesting.into_iter().zip(roles))
+        .enumerate()
+        .filter_map(|(index, (ring, entry))| {
+            let (Some(info), Some(role)) = entry else {
+                return None;
+            };
+            Some(HatchBoundaryLoop {
+                index,
+                role,
+                parent_index: info.parent,
+                depth: info.depth,
+                closed: ring.len() >= 3,
+                edge_types: vec!["line"],
+                points: ring.clone(),
+                bulges: None,
+                area: info.area,
+                bbox: info.bbox,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,6 +671,37 @@ mod tests {
         assert_eq!(geom.boundary_loops[0].area, 0.0);
         assert_eq!(geom.boundary_loops[1].role, "outer");
         assert!((geom.boundary_loops[1].area - 10_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn derived_loops_name_ring_positions_and_nest_holes_islands_and_pieces() {
+        let square = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+        // Two pieces of a cut fill: the larger one keeps a hole with an island inside it.
+        let rings = vec![
+            square(0.0, 0.0, 10.0),
+            square(2.0, 2.0, 6.0),
+            square(4.0, 4.0, 2.0),
+            square(20.0, 0.0, 3.0),
+        ];
+        let loops = derived_boundary_loops(&rings);
+        let got: Vec<_> = loops.iter().map(|l| (l.index, l.role, l.parent_index)).collect();
+        assert_eq!(
+            got,
+            [(0, "outer", None), (1, "hole", Some(0)), (2, "island", Some(1)), (3, "disjoint", None)]
+        );
+        for (lp, ring) in loops.iter().zip(&rings) {
+            assert_eq!(&lp.points, ring);
+            assert!(lp.closed && lp.bulges.is_none());
+            assert_eq!(lp.edge_types, ["line"]);
+            assert_eq!(Some(lp.bbox), loop_bbox(ring));
+        }
+        assert_eq!(loops.iter().map(|l| l.area).collect::<Vec<_>>(), [100.0, 36.0, 4.0, 9.0]);
+        // Negative control: nothing to describe, and a ring without finite points is left out
+        // without shifting the position of the rings after it.
+        assert!(derived_boundary_loops(&[]).is_empty());
+        let sparse = derived_boundary_loops(&[vec![[f64::NAN, 0.0]], square(0.0, 0.0, 1.0)]);
+        assert_eq!(sparse.len(), 1);
+        assert_eq!((sparse[0].index, sparse[0].role), (1, "outer"));
     }
 
     /// The rings of #911: a rectangle with a notch in its bottom edge (76 units²) and the
