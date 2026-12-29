@@ -94,7 +94,7 @@ pub(crate) enum PdfPageContent {
     /// Raster imagery only: a scanned sheet that belongs to a multimodal VLM, not CAD.
     RasterOnly,
     /// Paint was seen but none of it could be materialized: unsupported shadings or tiling
-    /// patterns, or an entity budget exhausted before the first entity. Not blank.
+    /// patterns, unmappable glyphs, or an exhausted entity budget. Not blank.
     Unmaterialized,
     /// Nothing visible was painted: an empty content stream, or paint that is invisible,
     /// fully transparent or clipped away entirely (ISO 32000-2 §8.5.4, §9.3.6, §11).
@@ -173,6 +173,7 @@ pub(crate) struct PdfExportOutcome {
     pub stroked_text_suspected: bool,
     pub unsupported_shadings: usize,
     pub unsupported_patterns: usize,
+    pub skipped_unmapped_glyphs: usize,
     /// Clip operations or clipped paints that exceeded the exact-clip budget and were
     /// approximated by their bounding box (#896); 0 means every clip was applied exactly.
     pub approximate_clips: usize,
@@ -445,6 +446,7 @@ struct PdfVectorCollector<'b> {
     raster_area_mm2: f64,
     unsupported_shadings: usize,
     unsupported_patterns: usize,
+    skipped_unmapped_glyphs: usize,
     last_fill_glyph_run: Option<GlyphRunSig>,
     truncated_entities: bool,
     curve_mode: PdfCurveMode,
@@ -507,6 +509,7 @@ impl<'b> PdfVectorCollector<'b> {
             raster_area_mm2: 0.0,
             unsupported_shadings: 0,
             unsupported_patterns: 0,
+            skipped_unmapped_glyphs: 0,
             last_fill_glyph_run: None,
             truncated_entities: false,
             curve_mode: PdfCurveMode::Native,
@@ -730,35 +733,22 @@ impl<'b> PdfVectorCollector<'b> {
         fk
     }
 
-    fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> String {
-        match g.as_unicode() {
-            Some(BfString::Char(c)) => return c.to_string(),
-            Some(BfString::String(s)) => return s,
-            None => {}
-        }
-        // When a PDF omits CID entries from `/ToUnicode`, fall back to the embedded
-        // font's own non-symbol Unicode `cmap` keyed by the resolved glyph ID before
-        // resorting to raw ASCII byte codes (which misread e.g. GID 0x28 as '(' instead of 'E').
-        if let Glyph::Outline(og) = g {
+    fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> Option<String> {
+        glyph_text(g.as_unicode(), g.char_code(), || {
+            let Glyph::Outline(og) = g else {
+                return None;
+            };
             let gid = og.glyph_id();
-            if gid != hayro_interpret::font::GlyphId::NOTDEF {
-                if let Some(fd) = og.font_data() {
-                    let map = self
-                        .font_gid_to_unicode
-                        .entry(fd.cache_key)
-                        .or_insert_with(|| build_gid_to_unicode_map((*fd.data).as_ref()));
-                    if let Some(&ch) = map.get(&gid.to_u32()) {
-                        return ch.to_string();
-                    }
-                }
+            if gid == hayro_interpret::font::GlyphId::NOTDEF {
+                return None;
             }
-        }
-        let cc = g.char_code();
-        if (0x20..=0x7E).contains(&cc) {
-            char::from_u32(cc).map(|c| c.to_string()).unwrap_or_default()
-        } else {
-            String::new()
-        }
+            let fd = og.font_data()?;
+            self.font_gid_to_unicode
+                .entry(fd.cache_key)
+                .or_insert_with(|| build_gid_to_unicode_map((*fd.data).as_ref()))
+                .get(&gid.to_u32())
+                .copied()
+        })
     }
 
     /// True when any opaque `SolidHatch` emitted strictly after `prev_seq` intersects `bb`.
@@ -803,7 +793,40 @@ fn raw_geom_bbox(geom: &RawGeom) -> Option<Rect> {
     }
 }
 
-/// Count paper-space sub-segments whose physical length sits in the CAD lettering stroke band.
+fn is_unmapped_char(ch: char) -> bool {
+    matches!(
+        ch,
+        char::REPLACEMENT_CHARACTER
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{FFFFD}'
+            | '\u{100000}'..='\u{10FFFD}'
+    )
+}
+
+/// ToUnicode may expand one glyph into several characters. Keep a valid
+/// mapping intact and consult the font only if the whole mapping is unusable.
+fn glyph_text(
+    mapped: Option<BfString>,
+    code: u32,
+    from_gid: impl FnOnce() -> Option<char>,
+) -> Option<String> {
+    let missing = mapped.is_none();
+    match mapped {
+        Some(BfString::Char(c)) if !is_unmapped_char(c) => return Some(c.to_string()),
+        Some(BfString::String(s)) if !s.chars().any(is_unmapped_char) => return Some(s),
+        _ => {}
+    }
+    // A bad explicit mapping provides no evidence that the PDF character
+    // code is ASCII. Preserve the legacy ASCII fallback only for absent entries.
+    if let Some(ch) = from_gid() {
+        return Some(ch.to_string());
+    }
+    if missing && (0x20..=0x7E).contains(&code) {
+        return char::from_u32(code).map(|ch| ch.to_string());
+    }
+    None
+}
+
 fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
     use skrifa::MetadataProvider;
     use std::collections::hash_map::Entry;
@@ -823,7 +846,7 @@ fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
         let Some(ch) = char::from_u32(cp) else {
             continue;
         };
-        if ch.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+        if ch.is_control() || is_unmapped_char(ch) {
             continue;
         }
         match out.entry(gid_u32) {
@@ -840,6 +863,7 @@ fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
     out
 }
 
+/// Count paper-space sub-segments whose physical length sits in the CAD lettering stroke band.
 fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
     match geom {
         RawGeom::Line { p0, p1 } => {
@@ -983,32 +1007,31 @@ fn collect_font_descriptor_caps(fonts: &Dict<'_>, out: &mut HashMap<String, f64>
 }
 
 fn extract_ocg_name(dict: &Dict<'_>) -> Option<String> {
-    if let Some(s) = dict.get::<PdfString<'_>>(NAME) {
-        let raw = decode_pdf_text_bytes(&s);
-        if let Some(clean) = sanitize_layer_name(&raw) {
-            return Some(clean);
-        }
-    }
-    if let Some(ocg) = dict.get::<Dict<'_>>(b"OCG") {
-        if let Some(s) = ocg.get::<PdfString<'_>>(NAME) {
-            let raw = decode_pdf_text_bytes(&s);
-            if let Some(clean) = sanitize_layer_name(&raw) {
-                return Some(clean);
-            }
-        }
-    }
-    None
+    let name = |d: &Dict<'_>| {
+        let bytes = d.get::<PdfString<'_>>(NAME)?;
+        sanitize_layer_name(&decode_pdf_text_bytes(&bytes)?)
+    };
+    name(dict).or_else(|| name(&dict.get::<Dict<'_>>(b"OCG")?))
 }
 
-fn decode_pdf_text_bytes(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
+fn decode_pdf_text_bytes(bytes: &[u8]) -> Option<String> {
+    if let Some(data) = bytes.strip_prefix(b"\xFE\xFF") {
+        // Preserve readable spans on either side of an unpaired surrogate.
+        let units = data.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
+        return Some(
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        );
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    // Some exporters omit the UTF-8 BOM. Only prefer that interpretation when
+    // the entire unmarked string is valid multibyte UTF-8.
+    if !bytes.is_ascii() && !bytes.starts_with(b"\xEF\xBB\xBF") {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Some(text.to_owned());
+        }
+    }
+    lopdf::decode_text_string(&lopdf::Object::string_literal(bytes)).ok()
 }
 
 enum ResolvedPaint {
@@ -1713,7 +1736,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
         let layer = self.current_layer();
         for g in glyph_run.glyphs() {
             let text_str = self.resolve_glyph_text(g);
-            if text_str.is_empty() || text_str.chars().all(|c| c.is_control()) {
+            if text_str
+                .as_ref()
+                .is_some_and(|s| s.chars().all(char::is_control))
+            {
                 continue;
             }
             let full = props.transform * g.transform();
@@ -1752,7 +1778,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
             };
             let adv_mm = match pdf_adv_units.filter(|w| w.is_finite() && *w > 0.0) {
                 Some(w) => (w as f64) * (sx / UNITS_PER_EM_F64),
-                None => estimate_glyph_advance_mm(&text_str, height_mm) * width_factor,
+                None => {
+                    estimate_glyph_advance_mm(text_str.as_deref().unwrap_or_default(), height_mm)
+                        * width_factor
+                }
             };
             let endpoint = origin + kurbo::Vec2::new(ux * adv_mm, uy * adv_mm);
             let up = kurbo::Vec2::new(-uy * height_mm, ux * height_mm);
@@ -1763,6 +1792,11 @@ impl Device<'_> for PdfVectorCollector<'_> {
             {
                 continue;
             }
+            // Count only glyphs that survive the same clip as visible text.
+            let Some(text_str) = text_str else {
+                self.skipped_unmapped_glyphs = self.skipped_unmapped_glyphs.saturating_add(1);
+                continue;
+            };
             let font_key = match &**g {
                 Glyph::Outline(og) => Some(self.observe_outline_font_cap(og, &text_str)),
                 Glyph::Type3(_) => None,
@@ -2263,7 +2297,7 @@ fn parse_single_vp_measure(vp_dict: &Dict<'_>) -> Option<Result<(f64, f64), &'st
     let c = nf.get::<f64>(b"C").filter(|v| v.is_finite() && *v > 0.0)?;
     let unit_str = nf
         .get::<PdfString<'_>>(b"U")
-        .map(|s| decode_pdf_text_bytes(&s))
+        .and_then(|s| decode_pdf_text_bytes(&s))
         .or_else(|| {
             nf.get::<Name<'_>>(b"U")
                 .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
@@ -2360,6 +2394,7 @@ struct DecodedPdfPage {
     page_area_mm2: f64,
     unsupported_shadings: usize,
     unsupported_patterns: usize,
+    skipped_unmapped_glyphs: usize,
     approximate_clips: usize,
     truncated_entities: bool,
     scale: PdfScaleResolution,
@@ -2377,7 +2412,9 @@ impl DecodedPdfPage {
             self.paths.len(),
             self.texts.len(),
             self.raster_images,
-            self.unsupported_shadings.saturating_add(self.unsupported_patterns),
+            self.unsupported_shadings
+                .saturating_add(self.unsupported_patterns)
+                .saturating_add(self.skipped_unmapped_glyphs),
             self.truncated_entities,
         )
     }
@@ -2512,6 +2549,7 @@ fn decode_single_pdf_page(
         page_area_mm2: collector.page_area_mm2,
         unsupported_shadings: collector.unsupported_shadings,
         unsupported_patterns: collector.unsupported_patterns,
+        skipped_unmapped_glyphs: collector.skipped_unmapped_glyphs,
         approximate_clips: collector.approximate_clips,
         truncated_entities: collector.truncated_entities,
         scale,
@@ -3162,9 +3200,9 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     };
     let images = std::mem::take(&mut decoded.images);
     let skipped_raster_images = decoded.skipped_raster_images;
-    let short_strokes = decoded.short_strokes;
     let unsupported_shadings = decoded.unsupported_shadings;
     let unsupported_patterns = decoded.unsupported_patterns;
+    let skipped_unmapped_glyphs = decoded.skipped_unmapped_glyphs;
     let approximate_clips = decoded.approximate_clips;
     let truncated_entities = decoded.truncated_entities;
     let is_nts = decoded.scale.is_nts;
@@ -3179,7 +3217,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let is_raster_only = page_content.is_raster_only();
     let has_raster_underlay = raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected =
-        is_stroked_text_suspected(is_raster_only, text_entities, short_strokes);
+        is_stroked_text_suspected(is_raster_only, text_entities, decoded.short_strokes);
 
     let mut doc = CadDocument::new();
     doc.version = acadrust::DxfVersion::AC1027;
@@ -3247,6 +3285,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         stroked_text_suspected,
         unsupported_shadings,
         unsupported_patterns,
+        skipped_unmapped_glyphs,
         approximate_clips,
         scale_ratio,
         scale_source,
@@ -4770,6 +4809,122 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert_eq!(line_tr, vec![acadrust::types::Transparency::Explicit(204)], "alpha=0 line dropped, /CA 0.2 kept");
     }
 
+    fn mapped_text_pdf(stream: &str) -> Vec<u8> {
+        // Helvetica has no embedded Unicode cmap. Printable input bytes must
+        // not be mistaken for ASCII when a ToUnicode entry is corrupt.
+        let bytes = build_minimal_pdf(300., 200., 0, stream, None, false);
+        let mut pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+            /CMapName /Test def /CMapType 2 def
+            1 begincodespacerange <00> <FF> endcodespacerange
+            6 beginbfchar
+            <41> <FFFD>
+            <42> <E123>
+            <43> <00660069>
+            <44> <4E91>
+            <45> <005A>
+            <46> <0041FFFD>
+            endbfchar
+            endcmap CMapName currentdict /CMap defineresource pop end end";
+        let map = pdf.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), cmap.to_vec()));
+        pdf.get_dictionary_mut((4, 0))
+            .unwrap()
+            .set("ToUnicode", map);
+        let mut out = Vec::new();
+        pdf.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn pdf_unicode_preserves_ligatures_and_skips_unrecoverable_mappings() {
+        let pdf = mapped_text_pdf("BT /F1 14 Tf 20 60 Td (ABCDEF) Tj ET");
+        let page = export_page(pdf, 1);
+        let text: String = page
+            .doc
+            .entities()
+            .filter_map(|entity| match entity {
+                EntityType::Text(t) => Some(t.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "fi云Z");
+        assert_eq!(page.skipped_unmapped_glyphs, 3);
+    }
+
+    #[test]
+    fn pdf_unicode_skipped_glyphs_are_unmaterialized_unless_clipped_out() {
+        let stream = "BT /F1 14 Tf 20 60 Td (AB) Tj ET";
+        let page = export_page(mapped_text_pdf(stream), 1);
+        assert_eq!(page.page_content, PdfPageContent::Unmaterialized);
+        assert_eq!(page.skipped_unmapped_glyphs, 2);
+        let clipped = export_page(mapped_text_pdf(&format!("0 0 1 1 re W n {stream}")), 1);
+        assert_eq!(clipped.page_content, PdfPageContent::Blank);
+        assert_eq!(clipped.skipped_unmapped_glyphs, 0);
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn pdf_unicode_reports_unmapped_text_instead_of_writing_a_blank_drawing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("unmapped.pdf");
+        std::fs::write(&pdf, mapped_text_pdf("BT /F1 14 Tf 20 60 Td (AB) Tj ET")).unwrap();
+        let err = import_err(
+            &pdf,
+            &dir.path().join("unmapped.dxf"),
+            Some(serde_json::json!({"allowEmptyPage": true})),
+        );
+        assert_eq!(err["code"], "PDF_CONTENT_UNMATERIALIZED");
+        assert_eq!(err["detail"]["skipped_unmapped_glyphs"], 2);
+    }
+
+    #[test]
+    fn pdf_unicode_decodes_pdfdocencoding_layers_and_marked_unicode_strings() {
+        let page = export_page(
+            build_minimal_pdf(
+                300.,
+                200.,
+                0,
+                "/OC /L1 BDC 20 20 m 40 40 l S EMC",
+                Some(r"Caf\351-\240"),
+                false,
+            ),
+            1,
+        );
+        assert!(page.doc.entities().any(|e| e.common().layer == "Café-€"));
+        assert_eq!(
+            decode_pdf_text_bytes(b"\xFE\xFF\x4E\x91").as_deref(),
+            Some("云")
+        );
+        assert_eq!(
+            decode_pdf_text_bytes(b"\xEF\xBB\xBF\xE4\xBA\x91").as_deref(),
+            Some("云")
+        );
+    }
+
+    #[test]
+    fn pdf_unicode_recovers_bomless_utf8_layer_names() {
+        let page = export_page(
+            build_minimal_pdf(
+                300.,
+                200.,
+                0,
+                "/OC /L1 BDC 20 20 m 40 40 l S EMC",
+                Some(r"\344\272\221"),
+                false,
+            ),
+            1,
+        );
+        assert!(page.doc.entities().any(|e| e.common().layer == "云"));
+        assert_eq!(decode_pdf_text_bytes(b"mm").as_deref(), Some("mm"));
+        assert_eq!(decode_pdf_text_bytes(b"Caf\xE9").as_deref(), Some("Café"));
+    }
+
+    #[test]
+    fn pdf_unicode_preserves_text_around_isolated_utf16_surrogates() {
+        let name = b"\xFE\xFF\x00A\xD8\x00\x00B\xDC\x00\x00C";
+        assert_eq!(decode_pdf_text_bytes(name).as_deref(), Some("A\u{FFFD}B\u{FFFD}C"));
+    }
+
     #[test]
     fn build_gid_to_unicode_map_handles_valid_symbol_and_invalid_fonts() {
         // Minimal sfnt with a single Windows Unicode BMP cmap format-4 table mapping:
@@ -4814,6 +4969,13 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             sfnt
         };
         let unicode_map = build_gid_to_unicode_map(&build_sfnt(1));
+        for ch in ['\u{FFFD}', '\u{E000}', '\u{F8FF}', '\u{F0000}', '\u{10FFFD}'] {
+            let recovered = glyph_text(Some(BfString::Char(ch)), 0x28, || {
+                unicode_map.get(&0x28).copied()
+            });
+            assert_eq!(recovered.as_deref(), Some("E"));
+        }
+        assert_eq!(glyph_text(None, 0x28, || None).as_deref(), Some("("));
         assert_eq!(unicode_map.get(&0x0028), Some(&'E'));
         assert_eq!(unicode_map.get(&0x0033), Some(&'P'));
         assert_eq!(unicode_map.get(&0x04C1), Some(&'云'));
