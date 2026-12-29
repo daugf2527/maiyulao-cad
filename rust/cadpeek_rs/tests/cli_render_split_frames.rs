@@ -116,9 +116,12 @@ fn split_frames_keeps_sparse_sheets_in_pdf_and_standalone_cad() {
         }
         assert!(sheets.join("frames_all.pdf").is_file(), "{counts:?}");
 
+        // `render` always requires `-o`; a pure CAD split writes into that directory.
         let out_cad = run_raw(&[
             "render",
             dxf.to_str().unwrap(),
+            "-o",
+            cad.to_str().unwrap(),
             "--export-cad-dir",
             cad.to_str().unwrap(),
             "--cad-format",
