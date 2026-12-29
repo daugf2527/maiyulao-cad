@@ -842,7 +842,7 @@ fn one_build_index_serves_every_sink_and_every_placement() {
     // is walked by a sink of its own.
     for insert in references(parent) {
         doc.add_entity_to_layout(EntityType::Insert(insert), "Layout1").unwrap();
-        doc.add_entity_to_layout(EntityType::Viewport(Viewport::new()), "Layout1")
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(Viewport::new())), "Layout1")
             .unwrap();
     }
 
