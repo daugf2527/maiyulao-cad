@@ -86,6 +86,8 @@ pub struct PdfPageInfo {
     #[serde(skip)]
     pub(crate) depth_truncated_count: usize,
     #[serde(skip)]
+    hatch_limits: crate::rich_ir::HatchLimits,
+    #[serde(skip)]
     pub(crate) vp_mm_per_pt: Option<f64>,
     #[serde(skip)]
     ambiguous_frame_scale: bool,
@@ -1982,6 +1984,7 @@ fn render_prepared_into_pdf_doc(
         missing_glyphs,
         cycle_refs_count: ir.cycle_refs_count,
         depth_truncated_count: ir.depth_truncated_count,
+        hatch_limits: ir.hatch_limits,
         vp_mm_per_pt,
         invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
         lossy_closed_shapes,
@@ -1989,8 +1992,13 @@ fn render_prepared_into_pdf_doc(
     })
 }
 
-/// Closed shapes whose area even exact points in a frame of their own could not keep (#894).
-fn push_lossy_closed_shapes(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
+fn push_page_geometry_reasons(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
+    let mut limits = crate::rich_ir::HatchLimits::default();
+    for page in pages {
+        limits.include(&page.hatch_limits);
+    }
+    limits.append_reason(reasons);
+    // Closed shapes whose area even exact points in a frame of their own could not keep (#894).
     let lossy: usize = pages.iter().map(|p| p.lossy_closed_shapes).sum();
     if lossy > 0 {
         reasons.push(format!("pdf_closed_shape_area_lossy({lossy})"));
@@ -2080,7 +2088,7 @@ fn finish_pdf(
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    push_lossy_closed_shapes(&pages, &mut degraded_reasons);
+    push_page_geometry_reasons(&pages, &mut degraded_reasons);
     let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
     let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
@@ -2466,7 +2474,7 @@ fn finalize_pdf_outcome(
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    push_lossy_closed_shapes(&pages, &mut degraded_reasons);
+    push_page_geometry_reasons(&pages, &mut degraded_reasons);
     let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
     let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
@@ -2818,7 +2826,7 @@ fn finalize_diff_redline_pdf(
     if info.invalid_lineage {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    push_lossy_closed_shapes(std::slice::from_ref(&info), &mut degraded_reasons);
+    push_page_geometry_reasons(std::slice::from_ref(&info), &mut degraded_reasons);
     let (size_kb, bytes_opt) = match out_path_opt {
         Some(out_path_str) => {
             let kb = publication::finish(

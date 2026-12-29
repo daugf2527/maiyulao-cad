@@ -1590,6 +1590,7 @@ struct RichBuildCtx<'a> {
     exploded_fallbacks: usize,
     raster_quads: usize,
     nonrect_vpclips: usize,
+    hatch_limits: super::HatchLimits,
     depth_truncated_count: usize,
     cycle_refs_count: usize,
     hidden_layer_entity_count: usize,
@@ -4132,6 +4133,23 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
+    fn limited_hatch_loops(
+        &mut self,
+        e: &EntityType,
+        paths: &[acadrust::entities::BoundaryPath],
+        plane: &Mat4,
+        limit: usize,
+    ) -> Vec<Vec<[f64; 2]>> {
+        // The projector skips degenerate paths. Probe one more accepted loop
+        // before the caller filters short rings, preserving the output budget.
+        let mut loops = crate::hatch_boundary_loops(paths, plane, limit + 1);
+        if loops.len() > limit {
+            self.hatch_limits.record(self.parent_path, e.common().handle);
+            loops.truncate(limit);
+        }
+        loops
+    }
+
     fn emit_hatch_entity(&mut self, h: &acadrust::entities::Hatch, ctx: &EmitCtx<'_>) {
         let &EmitCtx {
             e,
@@ -4145,7 +4163,10 @@ impl<'a> RichBuildCtx<'a> {
             ..
         } = ctx;
         let eff_layer_lower = ctx.eff_layer_lower.as_str();
-                if self.subpixel_cull && h.paths.len() > 2048 {
+                const HATCH_LIMIT: usize = 2048;
+                const INVALID_LOOP_LIMIT: usize = 512;
+                if self.subpixel_cull && h.paths.len() > HATCH_LIMIT {
+                    self.hatch_limits.record(self.parent_path, e.common().handle);
                     return self.skip_entity(e, "hatch_path_limit");
                 }
                 let polydisplay = if h.is_mpolygon {
@@ -4156,7 +4177,7 @@ impl<'a> RichBuildCtx<'a> {
                     None
                 };
                 let plane = crate::hatch_plane(h, &world);
-                let mut loops = crate::hatch_boundary_loops(&h.paths, &plane, 2048);
+                let mut loops = self.limited_hatch_loops(e, &h.paths, &plane, HATCH_LIMIT);
                 loops.retain(|ring| ring.len() >= 3);
                 // For `MPOLYGON`, stroke boundary loops + `mpolygon_invalid_loops` unless `POLYDISPLAY == 1` (fill only).
                 if h.is_mpolygon && polydisplay != Some(1) {
@@ -4173,7 +4194,8 @@ impl<'a> RichBuildCtx<'a> {
                         });
                     }
                     if !h.mpolygon_invalid_loops.is_empty() {
-                        for pts in crate::hatch_boundary_loops(&h.mpolygon_invalid_loops, &plane, 512) {
+                        let invalid = self.limited_hatch_loops(e, &h.mpolygon_invalid_loops, &plane, INVALID_LOOP_LIMIT);
+                        for pts in invalid {
                             if pts.len() >= 2 {
                                 self.primitives.push(RichPrimitive::StrokePolyline {
                                     pts,
@@ -6150,6 +6172,7 @@ fn normalize_layout<'a>(
         exploded_fallbacks: 0,
         raster_quads: 0,
         nonrect_vpclips: 0,
+        hatch_limits: Default::default(),
         depth_truncated_count: 0,
         cycle_refs_count: 0,
         hidden_layer_entity_count: 0,
@@ -6243,6 +6266,7 @@ fn normalize_layout<'a>(
         exploded_fallbacks: ctx.exploded_fallbacks,
         raster_quads: ctx.raster_quads,
         nonrect_vpclips: ctx.nonrect_vpclips,
+        hatch_limits: ctx.hatch_limits,
         depth_truncated_count: ctx.depth_truncated_count,
         cycle_refs_count: ctx.cycle_refs_count,
         hidden_layer_entity_count: ctx.hidden_layer_entity_count,
@@ -7681,6 +7705,49 @@ mod tests {
     };
 
     #[test]
+    fn hatch_limit_tracks_accepted_paths_and_whole_hatch_skips() {
+        use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, PolylineEdge};
+        use acadrust::entities::Hatch;
+        use acadrust::types::Vector2;
+
+        let mut ring = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+        let points = vec![Vector2::new(0., 0.), Vector2::new(3., 0.), Vector2::new(3., 4.)];
+        ring.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(points, true)));
+        let render = |count, invalid, display: &str, cull| {
+            let mut doc = CadDocument::new();
+            assert!(doc.set_drawing_variable("POLYDISPLAY", display));
+            let mut hatch = Hatch::solid();
+            hatch.is_mpolygon = invalid > 0;
+            hatch.paths = vec![ring.clone(); count];
+            // A degenerate path does not use up a projected loop.
+            hatch.paths.push(BoundaryPath::new());
+            hatch.mpolygon_invalid_loops = vec![ring.clone(); invalid];
+            let entity = EntityType::Hatch(Box::new(hatch));
+            let mut ctx = test_context(&doc);
+            ctx.subpixel_cull = cull;
+            let walk = WalkCtx {
+                mat: &Mat4::IDENTITY,
+                parent_color: ResolvedColor::Aci(7),
+                parent_lt: "continuous",
+                parent_layer: "0",
+                clip_id: None,
+                depth: 0,
+            };
+            ctx.visit_entity(&entity, walk, &mut Vec::new());
+            let mut reasons = Vec::new();
+            ctx.hatch_limits.append_reason(&mut reasons);
+            (ctx.primitives.len(), reasons)
+        };
+        assert!(render(2048, 0, "0", false).1.is_empty());
+        assert!(render(1, 512, "0", false).1.is_empty());
+        let warning = vec!["hatch_path_limit(1)".to_owned()];
+        assert_eq!(render(1, 513, "2", false), (513, warning.clone()));
+        assert!(render(1, 513, "1", false).1.is_empty());
+        assert_eq!(render(2049, 513, "0", false).1, warning);
+        assert_eq!(render(2049, 0, "0", true), (0, warning));
+    }
+
+    #[test]
     fn a_closed_spline_with_open_ends_gets_a_closing_line() {
         let points = [(0., 0.), (4., 6.), (9., 5.), (12., 0.), (15., 3.)].map(|(x, y)| Vector3::new(x, y, 0.));
         let spline = acadrust::entities::Spline::from_control_points(3, points.to_vec());
@@ -7758,6 +7825,7 @@ mod tests {
             exploded_fallbacks: 0,
             raster_quads: 0,
             nonrect_vpclips: 0,
+            hatch_limits: Default::default(),
             depth_truncated_count: 0,
             cycle_refs_count: 0,
             hidden_layer_entity_count: 0,
