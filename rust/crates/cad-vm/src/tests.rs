@@ -1694,3 +1694,180 @@ fn typescript_first_parse_keeps_generic_calls_and_plain_js_semantics() {
     assert_eq!(err.name, "SyntaxError", "{err:?}");
     assert!(err.message.starts_with("TS_PROGRAM 1:7:"), "{err:?}");
 }
+
+/// PR #948 review: the instruction budget decides only *whether* a hostless
+/// bootstrap finishes, never the state it finishes in, so the cache answers by
+/// the instructions the bootstrap charged instead of keying on the budget.
+#[test]
+fn snapshot_reuse_decides_by_charged_instructions_at_every_boundary() {
+    use crate::{SnapshotReuse, snapshot_reuse};
+    // Successful entry built under 1_000 that charged 400 instructions.
+    assert_eq!(snapshot_reuse(1_000, Some(400), 1_000), SnapshotReuse::Clone);
+    assert_eq!(snapshot_reuse(1_000, Some(400), usize::MAX), SnapshotReuse::Clone);
+    assert_eq!(snapshot_reuse(1_000, Some(400), 401), SnapshotReuse::Clone);
+    // Fuel would reach zero exactly at the boundary: the live run decides.
+    assert_eq!(snapshot_reuse(1_000, Some(400), 400), SnapshotReuse::Live);
+    assert_eq!(snapshot_reuse(1_000, Some(400), 399), SnapshotReuse::Live);
+    assert_eq!(snapshot_reuse(1_000, Some(400), 1), SnapshotReuse::Live);
+    assert_eq!(snapshot_reuse(1_000, Some(400), 0), SnapshotReuse::Live);
+    // A bootstrap that charged its whole budget is still replayed at that budget.
+    assert_eq!(snapshot_reuse(400, Some(400), 400), SnapshotReuse::Clone);
+    // A zero-instruction bootstrap needs at least one unit of fuel below its build budget.
+    assert_eq!(snapshot_reuse(10, Some(0), 1), SnapshotReuse::Clone);
+    assert_eq!(snapshot_reuse(10, Some(0), 0), SnapshotReuse::Live);
+    // Failed or stateful entries: never cloned; only a larger budget retries.
+    assert_eq!(snapshot_reuse(1_000, None, 1_000), SnapshotReuse::Live);
+    assert_eq!(snapshot_reuse(1_000, None, 999), SnapshotReuse::Live);
+    assert_eq!(snapshot_reuse(1_000, None, 1_001), SnapshotReuse::Rebuild);
+    assert_eq!(snapshot_reuse(0, None, usize::MAX), SnapshotReuse::Rebuild);
+    assert_eq!(snapshot_reuse(usize::MAX, None, usize::MAX), SnapshotReuse::Live);
+}
+
+#[test]
+fn bootstrap_snapshot_key_ignores_budget_but_not_heap_shaping_inputs() {
+    let libs: crate::libraries::Libraries = BTreeMap::from([(
+        "__cad_native".to_owned(),
+        BTreeMap::from([("open".to_owned(), "__cad_native.open".to_owned())]),
+    )]);
+    let base = CadVmConfig::default();
+    let key = |config: &CadVmConfig| crate::bootstrap_snapshot_key("cad", "return {};", &libs, config);
+    let reference = key(&base);
+    for budget in [0, 1, 500, 60_000_000, usize::MAX] {
+        let config = CadVmConfig { max_instructions: budget, ..base.clone() };
+        assert_eq!(key(&config), reference, "budget {budget} must share the snapshot");
+    }
+    // Filename and preflight globals never reach the bootstrap heap either.
+    let config = CadVmConfig { filename: "other.js".to_owned(), ..base.clone() };
+    assert_eq!(key(&config), reference);
+    // Negative: every input that shapes the finished heap splits the key.
+    let shaped = [
+        CadVmConfig { max_heap_bytes: base.max_heap_bytes / 2, ..base.clone() },
+        CadVmConfig { random_seed: base.random_seed.wrapping_add(1), ..base.clone() },
+        CadVmConfig { fixed_now_ms: 1, ..base.clone() },
+    ];
+    for config in &shaped {
+        assert_ne!(key(config), reference, "{config:?} must not share the snapshot");
+    }
+    assert_ne!(crate::bootstrap_snapshot_key("cad2", "return {};", &libs, &base), reference);
+    assert_ne!(crate::bootstrap_snapshot_key("cad", "return { a: 1 };", &libs, &base), reference);
+    assert_ne!(
+        crate::bootstrap_snapshot_key("cad", "return {};", &crate::libraries::Libraries::new(), &base),
+        reference
+    );
+}
+
+#[test]
+fn bootstrap_snapshot_shared_across_budgets_matches_live_outcome() {
+    // A unique, pure, loop-heavy bootstrap so no other test shares its entry.
+    let boot = r#"
+        const __native = require("__cad_native");
+        let acc = 0;
+        for (let i = 0; i < 3000; i++) acc += i;
+        return { acc: acc, probe: "pr948-budget-shared" };
+    "#;
+    let run = |budget: usize| {
+        CadVm::new(CadVmConfig { max_instructions: budget, ..CadVmConfig::default() })
+            .eval_with_module_bootstrap("cad", boot, "return cad.acc;", &mut NativeBootstrapHost::new())
+    };
+    let starved = |budget: usize| {
+        let err = run(budget).expect_err("a bootstrap that cannot finish must fail like a live run");
+        assert_eq!(err.code, "INSTRUCTION_BUDGET_EXCEEDED", "{err:?}");
+    };
+    // Cold entry built under a starving budget, then a larger budget rebuilds it.
+    starved(1_000);
+    let mut used = Vec::new();
+    for budget in [crate::DEFAULT_MAX_INSTRUCTIONS, 2_000_000, 3_000_001, usize::MAX] {
+        let out = run(budget).expect("bootstrap fits this budget");
+        assert_eq!(out.value, json!(4_498_500));
+        used.push(out.telemetry.instructions_used);
+    }
+    // The user phase is charged the same whatever budget the caller chose.
+    assert!(used.windows(2).all(|w| w[0] == w[1]), "{used:?}");
+    // A warm successful entry must not leak into a budget too small for the bootstrap.
+    starved(1_000);
+    starved(1);
+    starved(0);
+    assert_eq!(run(2_500_000).expect("warm again").value, json!(4_498_500));
+}
+
+/// PR #948 review: Stage 8 adds `heap.generators`, `heap.generator_functions`,
+/// `heap.async_generator_functions`, `Frame::generator` and
+/// `Frame::generator_function` to the persisted runtime. A suspended runtime
+/// saved without them must still restore and resume.
+#[test]
+fn runtime_snapshot_without_stage8_generator_fields_restores_and_resumes() {
+    let libs = BTreeMap::from([(
+        "io".to_owned(),
+        BTreeMap::from([("read".to_owned(), "io.read".to_owned())]),
+    )]);
+    let prog = crate::compile_with_libraries(
+        r#"
+        import { read } from "io";
+        const raw = read({ path: "legacy.txt" });
+        return raw + "!";
+        "#,
+        libs,
+    )
+    .expect("compile");
+    let mut rt = crate::Runtime::new(prog, crate::ENTRY, Vec::new()).expect("runtime init");
+    match rt.next() {
+        crate::State::Action(_) => {}
+        other => panic!("expected a host suspension, got {other:?}"),
+    }
+    let mut raw = serde_json::to_value(&rt).expect("serialize suspended runtime");
+    let heap = raw.get_mut("heap").and_then(Value::as_object_mut).expect("heap object");
+    for key in ["generators", "generator_functions", "async_generator_functions"] {
+        assert!(heap.remove(key).is_some(), "current snapshots carry heap.{key}");
+    }
+    let frames = raw.get_mut("frames").and_then(Value::as_array_mut).expect("frames");
+    assert!(!frames.is_empty(), "a suspended runtime keeps its frames");
+    for frame in frames.iter_mut() {
+        let frame = frame.as_object_mut().expect("frame object");
+        for key in ["generator", "generator_function"] {
+            assert!(frame.remove(key).is_some(), "current frames carry {key}");
+        }
+    }
+    let mut restored: crate::Runtime =
+        serde_json::from_value(raw).expect("serde(default) fills the Stage 8 fields");
+    restored.resume(json!("legacy"), false).expect("resume");
+    match restored.next() {
+        crate::State::Returned(v) => assert_eq!(v, json!("legacy!")),
+        other => panic!("expected Returned, got {other:?}"),
+    }
+}
+
+#[test]
+fn runtime_snapshot_suspended_inside_generator_round_trips() {
+    let libs = BTreeMap::from([(
+        "io".to_owned(),
+        BTreeMap::from([("read".to_owned(), "io.read".to_owned())]),
+    )]);
+    let prog = crate::compile_with_libraries(
+        r#"
+        import { read } from "io";
+        function* steps() {
+            yield "a";
+            const mid = read({ path: "g" });
+            yield mid;
+            yield "z";
+        }
+        const out = [];
+        for (const v of steps()) out.push(v);
+        return out.join(",");
+        "#,
+        libs,
+    )
+    .expect("compile");
+    let mut rt = crate::Runtime::new(prog, crate::ENTRY, Vec::new()).expect("runtime init");
+    match rt.next() {
+        crate::State::Action(_) => {}
+        other => panic!("expected a host suspension inside the generator, got {other:?}"),
+    }
+    let snap = serde_json::to_string(&rt).expect("serialize");
+    let mut restored: crate::Runtime = serde_json::from_str(&snap).expect("restore");
+    restored.resume(json!("m"), false).expect("resume");
+    match restored.next() {
+        crate::State::Returned(v) => assert_eq!(v, json!("a,m,z")),
+        other => panic!("expected Returned, got {other:?}"),
+    }
+}

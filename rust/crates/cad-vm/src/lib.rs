@@ -722,16 +722,91 @@ fn bootstrap_digest(parts: &[&[u8]], libs: &libraries::Libraries) -> String {
 /// A finalized bootstrap `Runtime` and the id of the object it returned.
 type BootstrapSnapshot = (std::sync::Arc<Runtime>, heap::HeapId);
 
+/// One snapshot-cache entry: the outcome of running a bootstrap without a host
+/// under `built_budget` instructions.
+///
+/// The instruction budget is deliberately *not* part of the cache key. During a
+/// run the budget is only ever compared against the fuel left (`fuel == 0`
+/// before each instruction, and `count > fuel` for the `Array.prototype.fill`
+/// fast path), so it decides *whether* a bootstrap finishes, never *what* state
+/// it finishes in. Callers derive the budget per call (MCP `cad_eval` maps
+/// `timeout_ms` to `timeout_ms * 500`, PyO3 `eval_cad(max_instructions=...)`),
+/// and keying on it rebuilt the whole stdlib snapshot for every distinct value
+/// and evicted the hot entry. Instead the entry records what the bootstrap
+/// charged, and [`snapshot_reuse`] answers each caller exactly as a live
+/// bootstrap under that caller's budget would.
+#[derive(Clone)]
+struct SnapshotEntry {
+    built_budget: usize,
+    /// The snapshot and the instructions its bootstrap charged, or `None` when
+    /// the hostless run did not end in a clean pure return.
+    outcome: Option<(BootstrapSnapshot, u64)>,
+}
+
+/// How a cached bootstrap outcome serves a caller with a given budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotReuse {
+    /// Clone the snapshot: a live bootstrap under this budget ends in the same state.
+    Clone,
+    /// Run the bootstrap live, which reports the outcome with its own classification.
+    Live,
+    /// The entry was built under a smaller budget and failed; a larger budget may succeed.
+    Rebuild,
+}
+
+/// Decide how an entry built under `built_budget` (that charged `charged`
+/// instructions when it succeeded) serves a caller with `budget`.
+///
+/// Fuel only ever decreases, so a successful run under `built_budget` is
+/// replayed identically under any `budget >= built_budget`. Under a smaller
+/// budget the run is still identical while fuel never reaches zero, i.e. when
+/// `charged < budget`; otherwise (`charged >= budget`) the live run decides,
+/// so the exact exhaustion boundary is never guessed from the cache.
+fn snapshot_reuse(built_budget: usize, charged: Option<u64>, budget: usize) -> SnapshotReuse {
+    match charged {
+        Some(charged) if budget >= built_budget || charged < budget as u64 => SnapshotReuse::Clone,
+        Some(_) => SnapshotReuse::Live,
+        None if budget > built_budget => SnapshotReuse::Rebuild,
+        None => SnapshotReuse::Live,
+    }
+}
+
+/// Cache key of a bootstrap snapshot: every input that shapes the finished
+/// bootstrap heap (module name, source, registered libraries, heap limit,
+/// `Math.random()` seed, `Date.now()`), and not the instruction budget, which
+/// [`snapshot_reuse`] handles per call.
+fn bootstrap_snapshot_key(
+    module_name: &str,
+    bootstrap_js: &str,
+    libs: &libraries::Libraries,
+    config: &CadVmConfig,
+) -> String {
+    let heap_limit = (config.max_heap_bytes as u64).to_le_bytes();
+    let seed = config.random_seed.to_le_bytes();
+    let now = config.fixed_now_ms.to_le_bytes();
+    bootstrap_digest(
+        &[
+            b"snapshot".as_slice(),
+            module_name.as_bytes(),
+            bootstrap_js.as_bytes(),
+            heap_limit.as_slice(),
+            seed.as_slice(),
+            now.as_slice(),
+        ],
+        libs,
+    )
+}
+
 /// Pre-warm pure bootstrap scripts (those that only `require(...)` registered
 /// libraries without issuing host tool/handle calls) into a reusable `Runtime`
 /// snapshot so each `eval_with_module_bootstrap` call clones the initialized
 /// heap instead of re-executing the entire stdlib.
 ///
-/// The snapshot is built under the caller's own `CadVmConfig`, and every
-/// config field the bootstrap phase can observe (instruction budget, heap
-/// limit, `Math.random()` seed, `Date.now()`) is part of the key, so a warm
-/// clone is byte-for-byte the state a live bootstrap would have produced for
-/// that call, including the PRNG position the user phase continues from.
+/// Every config field that shapes the finished bootstrap state (heap limit,
+/// `Math.random()` seed, `Date.now()`) is part of the key, so a warm clone is
+/// byte-for-byte the state a live bootstrap would have produced for that call,
+/// including the PRNG position the user phase continues from. The instruction
+/// budget only decides whether the bootstrap finishes; see [`SnapshotEntry`].
 fn cached_bootstrap_snapshot(
     module_name: &str,
     bootstrap_js: &str,
@@ -739,37 +814,35 @@ fn cached_bootstrap_snapshot(
     config: &CadVmConfig,
 ) -> anyhow::Result<Option<BootstrapSnapshot>> {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<BootstrapLru<Option<BootstrapSnapshot>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<BootstrapLru<SnapshotEntry>>> = OnceLock::new();
 
-    let budget = (config.max_instructions as u64).to_le_bytes();
-    let heap_limit = (config.max_heap_bytes as u64).to_le_bytes();
-    let seed = config.random_seed.to_le_bytes();
-    let now = config.fixed_now_ms.to_le_bytes();
-    let key = bootstrap_digest(
-        &[
-            b"snapshot".as_slice(),
-            module_name.as_bytes(),
-            bootstrap_js.as_bytes(),
-            budget.as_slice(),
-            heap_limit.as_slice(),
-            seed.as_slice(),
-            now.as_slice(),
-        ],
-        libs,
-    );
+    let budget = config.max_instructions;
+    let key = bootstrap_snapshot_key(module_name, bootstrap_js, libs, config);
     let cache = CACHE.get_or_init(|| Mutex::new(BootstrapLru::new()));
     if let Ok(mut guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
-            return Ok(hit);
+        if let Some(entry) = guard.get(&key) {
+            let charged = entry.outcome.as_ref().map(|(_, charged)| *charged);
+            match snapshot_reuse(entry.built_budget, charged, budget) {
+                SnapshotReuse::Clone => return Ok(entry.outcome.map(|(snapshot, _)| snapshot)),
+                SnapshotReuse::Live => return Ok(None),
+                SnapshotReuse::Rebuild => {}
+            }
         }
     }
 
     // Only compile errors propagate: they are reported against the bootstrap
     // source exactly as the live path would.
     let boot_program = cached_bootstrap_program(bootstrap_js, libs)?;
-    let snapshot = build_bootstrap_snapshot(module_name, boot_program, libs, config);
+    let outcome = build_bootstrap_snapshot(module_name, boot_program, libs, config);
+    let snapshot = outcome.as_ref().map(|(snapshot, _)| snapshot.clone());
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, snapshot.clone());
+        guard.insert(
+            key,
+            SnapshotEntry {
+                built_budget: budget,
+                outcome,
+            },
+        );
     }
     Ok(snapshot)
 }
@@ -785,7 +858,7 @@ fn build_bootstrap_snapshot(
     boot_program: Program,
     libs: &libraries::Libraries,
     config: &CadVmConfig,
-) -> Option<BootstrapSnapshot> {
+) -> Option<(BootstrapSnapshot, u64)> {
     let mut rt = Runtime::new_with_config(boot_program, ENTRY, Vec::new(), config).ok()?;
     rt.set_skip_gc_on_suspend(true);
     rt.set_retain_root_vm_value(true);
@@ -794,8 +867,10 @@ fn build_bootstrap_snapshot(
         match state {
             State::Returned(_) => {
                 let boot_obj_id = rt.take_root_vm_value_id()?;
+                // Read before finalizing: what the bootstrap phase charged.
+                let charged = rt.total_instructions();
                 rt.finalize_bootstrap_snapshot(module_name, boot_obj_id).ok()?;
-                return Some((std::sync::Arc::new(rt), boot_obj_id));
+                return Some(((std::sync::Arc::new(rt), boot_obj_id), charged));
             }
             State::Action(action) => match action.kind {
                 ActionKind::Require { library } => {
