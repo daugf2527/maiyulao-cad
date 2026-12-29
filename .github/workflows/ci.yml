@@ -417,12 +417,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/cadpeek_rs
-          shared-key: rust-tests-linux
-          save-if: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -430,9 +424,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-verify-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
+          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
-            pip-verify-${{ runner.os }}-
+            pip-pytest-${{ runner.os }}-
       - name: Download Linux CI CLI artifact
         uses: actions/download-artifact@v8
         with:
