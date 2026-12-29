@@ -25,6 +25,15 @@ on:
         description: "Legacy macOS arm64-only reuse run ID (leave empty when using reuse_run_id)"
         type: string
         default: ""
+      macos_arm64_runner:
+        description: "Apple Silicon macOS runner label for darwin-arm64"
+        type: choice
+        options:
+          - macos-26
+          - macos-latest
+          - macos-15
+          - xcode-27
+        default: macos-26
 
 permissions:
   contents: read
@@ -270,8 +279,8 @@ jobs:
   build-macos-arm64:
     needs: [resolve-reuse]
     if: ${{ !cancelled() && !inputs.python_only && !inputs.skip_macos && !inputs.reuse_arm64_run_id && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_macos_arm64 == 'true')) }}
-    name: Build CLI + Wheel (macos-15 / darwin-arm64, macOS 11+)
-    runs-on: macos-15
+    name: Build CLI + Wheel (${{ inputs.macos_arm64_runner || 'macos-26' }} / darwin-arm64, macOS 11+)
+    runs-on: ${{ inputs.macos_arm64_runner || 'macos-26' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -617,7 +626,7 @@ jobs:
   recover-arm-wheel:
     needs: recover-python
     if: ${{ needs.recover-python.outputs.missing_arm == 'true' }}
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_arm64_runner || 'macos-26' }}
     permissions:
       contents: read
     env:
