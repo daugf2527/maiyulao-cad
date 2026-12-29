@@ -3625,6 +3625,9 @@ struct UnifiedPdfCtx<'a> {
     theme: &'a str,
     ctb_path: Option<&'a str>,
     font_path: Option<&'a str>,
+    /// Explicit SHX font directory; must match the one the per-frame rasters use so
+    /// the custom combined PDF resolves the same glyphs and `missing_shx_fonts` diagnostics.
+    shx_dir: Option<&'a str>,
 }
 
 impl UnifiedPdfCtx<'_> {
@@ -3645,7 +3648,7 @@ impl UnifiedPdfCtx<'_> {
             frames,
             font_path: self.font_path,
             ctb_path: self.ctb_path,
-            shx_dir: None,
+            shx_dir: self.shx_dir,
         })?;
         Ok(Some((
             custom_pdf.to_string(),
@@ -3669,6 +3672,7 @@ pub fn export_frames_unified_rs(
     ctb_path: Option<&str>,
     font_path: Option<&str>,
     grid: bool,
+    shx_dir: Option<&str>,
 ) -> Result<UnifiedFramesOutcome, String> {
     let custom_pdf = export_pdf_path.filter(|s| !s.trim().is_empty());
     if let Some(target) = custom_pdf.filter(|s| Path::new(s).is_dir()) {
@@ -3683,6 +3687,7 @@ pub fn export_frames_unified_rs(
         theme,
         ctb_path,
         font_path,
+        shx_dir,
     };
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
         // A caller asking for a custom combined PDF does not require the
@@ -3700,7 +3705,7 @@ pub fn export_frames_unified_rs(
             ctb_path,
             font_path,
             grid,
-            None,
+            shx_dir,
             default_combined_required,
         )?;
         let mut combined_pdf_path = split.combined_pdf_path.clone();
@@ -4164,6 +4169,7 @@ pub fn export_frames_unified_with_cad_rs(
     ctb_path: Option<&str>,
     font_path: Option<&str>,
     grid: bool,
+    shx_dir: Option<&str>,
 ) -> Result<UnifiedFramesOutcome, String> {
     let mut outcome = export_frames_unified_rs(
         path_str,
@@ -4177,6 +4183,7 @@ pub fn export_frames_unified_with_cad_rs(
         ctb_path,
         font_path,
         grid,
+        shx_dir,
     )?;
 
     let Some(cad_dir_str) = export_cad_dir.filter(|s| !s.trim().is_empty()) else {
@@ -7323,6 +7330,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(res.frame_count, 2);
