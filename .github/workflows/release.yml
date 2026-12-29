@@ -17,8 +17,12 @@ on:
         description: "Skip macOS builds (e.g. during hosted runner capacity outages) and publish other platforms without overwriting Tier-B installers"
         type: boolean
         default: false
+      reuse_run_id:
+        description: "Optional release.yml run ID on the exact same tag commit to reuse any already-built non-expired artifacts and build only missing targets"
+        type: string
+        default: ""
       reuse_arm64_run_id:
-        description: "Optional release.yml run ID on the exact same tag commit to reuse verified macOS arm64 artifacts during hosted arm64 runner outages"
+        description: "Legacy macOS arm64-only reuse run ID (leave empty when using reuse_run_id)"
         type: string
         default: ""
 
@@ -26,19 +30,120 @@ permissions:
   contents: read
 
 jobs:
+  resolve-reuse:
+    if: ${{ !inputs.python_only && inputs.reuse_run_id != '' }}
+    name: Plan cross-run artifact reuse
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      linux_matrix: ${{ steps.plan.outputs.linux_matrix }}
+      wheels_matrix: ${{ steps.plan.outputs.wheels_matrix }}
+      build_linux: ${{ steps.plan.outputs.build_linux }}
+      build_wheels: ${{ steps.plan.outputs.build_wheels }}
+      build_windows: ${{ steps.plan.outputs.build_windows }}
+      build_windows_win7: ${{ steps.plan.outputs.build_windows_win7 }}
+      build_android: ${{ steps.plan.outputs.build_android }}
+      build_sdist: ${{ steps.plan.outputs.build_sdist }}
+      build_macos_arm64: ${{ steps.plan.outputs.build_macos_arm64 }}
+      build_macos_intel: ${{ steps.plan.outputs.build_macos_intel }}
+      reuse_sdist: ${{ steps.plan.outputs.reuse_sdist }}
+      reuse_wheels: ${{ steps.plan.outputs.reuse_wheels }}
+      reuse_bins: ${{ steps.plan.outputs.reuse_bins }}
+      reusable_csv: ${{ steps.plan.outputs.reusable_csv }}
+      reusable_artifact_ids: ${{ steps.plan.outputs.reusable_artifact_ids }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Verify source run provenance and plan missing targets
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.reuse_run_id }}
+          ARM64_RUN_ID: ${{ inputs.reuse_arm64_run_id }}
+          SKIP_MACOS: ${{ inputs.skip_macos }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ARM64_RUN_ID" ]; then
+            echo "::error::Specify either reuse_run_id or reuse_arm64_run_id, not both."
+            exit 1
+          fi
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          EXPECTED_SHA="$(git rev-parse HEAD)"
+          gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}" > reuse-meta.json
+          gh api --paginate --jq '.artifacts[]' "repos/${GH_REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" | jq -s . > reuse-artifacts.json
+          skip_flag=""
+          if [ "$SKIP_MACOS" = "true" ]; then
+            skip_flag="--skip-macos"
+          fi
+          python3 scripts/ci/release_reuse.py plan \
+            --run-meta reuse-meta.json \
+            --artifacts reuse-artifacts.json \
+            --repo "$GH_REPO" \
+            --sha "$EXPECTED_SHA" \
+            $skip_flag
+
+  reuse-verified-artifacts:
+    needs: [resolve-reuse]
+    if: ${{ !inputs.python_only && inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.reusable_csv != '' }}
+    name: Verify & stage reused release artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.resolve-reuse.outputs.reusable_artifact_ids }}
+          path: reused-src
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify binary headers and stage reused artifacts
+        shell: bash
+        env:
+          REUSABLE_CSV: ${{ needs.resolve-reuse.outputs.reusable_csv }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/release_reuse.py stage \
+            --reusable "$REUSABLE_CSV" \
+            --src reused-src \
+            --out reused-staged \
+            --tag "$TAG"
+      - uses: actions/upload-artifact@v7
+        if: ${{ needs.resolve-reuse.outputs.reuse_bins == 'true' }}
+        with:
+          name: reused-bins
+          path: reused-staged/bins/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: ${{ needs.resolve-reuse.outputs.reuse_wheels == 'true' }}
+        with:
+          name: wheels-reused
+          path: reused-staged/wheels/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: ${{ needs.resolve-reuse.outputs.reuse_sdist == 'true' }}
+        with:
+          name: sdist
+          path: reused-staged/sdist/*.tar.gz
+          if-no-files-found: error
+
   build-linux:
-    if: ${{ !inputs.python_only }}
+    needs: [resolve-reuse]
+    if: ${{ !cancelled() && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_linux == 'true')) }}
     name: Build CLI (${{ matrix.asset_target }}, Ubuntu 22.04 / glibc 2.35)
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            rust_target: x86_64-unknown-linux-gnu
-            asset_target: linux-x86_64
-          - os: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-gnu
-            asset_target: linux-aarch64
+        include: ${{ fromJSON((inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_linux == 'true' && needs.resolve-reuse.outputs.linux_matrix) || '[{"os":"ubuntu-latest","rust_target":"x86_64-unknown-linux-gnu","asset_target":"linux-x86_64"},{"os":"ubuntu-24.04-arm","rust_target":"aarch64-unknown-linux-gnu","asset_target":"linux-aarch64"}]') }}
     runs-on: ${{ matrix.os }}
     container:
       image: ubuntu:22.04
@@ -83,7 +188,8 @@ jobs:
           path: maiyulao-cad-*.*
 
   build-windows:
-    if: ${{ !inputs.python_only }}
+    needs: [resolve-reuse]
+    if: ${{ !cancelled() && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_windows == 'true')) }}
     name: Build CLI (windows-x86_64 / Win10+ static CRT)
     runs-on: windows-latest
     steps:
@@ -120,7 +226,8 @@ jobs:
           path: maiyulao-cad-*.*
 
   build-windows-win7:
-    if: ${{ !inputs.python_only }}
+    needs: [resolve-reuse]
+    if: ${{ !cancelled() && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_windows_win7 == 'true')) }}
     name: Build CLI (windows-x86_64-win7 / Tier-3 Win7 SP1 compat)
     runs-on: windows-latest
     steps:
@@ -163,7 +270,8 @@ jobs:
           path: maiyulao-cad-*.zip
 
   build-macos-arm64:
-    if: ${{ !inputs.python_only && !inputs.skip_macos && !inputs.reuse_arm64_run_id }}
+    needs: [resolve-reuse]
+    if: ${{ !cancelled() && !inputs.python_only && !inputs.skip_macos && !inputs.reuse_arm64_run_id && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_macos_arm64 == 'true')) }}
     name: Build CLI + Wheel (macos-15 / darwin-arm64, macOS 11+)
     runs-on: macos-15
     env:
@@ -226,7 +334,8 @@ jobs:
           if-no-files-found: error
 
   build-macos-intel:
-    if: ${{ !inputs.python_only && !inputs.skip_macos }}
+    needs: [resolve-reuse]
+    if: ${{ !cancelled() && !inputs.python_only && !inputs.skip_macos && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_macos_intel == 'true')) }}
     name: Build CLI + Wheel (macos-15-intel / darwin-x86_64, macOS 11+)
     runs-on: macos-15-intel
     env:
@@ -289,7 +398,7 @@ jobs:
           if-no-files-found: error
 
   reuse-macos-arm64:
-    if: ${{ !inputs.python_only && !inputs.skip_macos && inputs.reuse_arm64_run_id }}
+    if: ${{ !inputs.python_only && !inputs.skip_macos && !inputs.reuse_run_id && inputs.reuse_arm64_run_id }}
     name: Reuse verified macOS arm64 artifacts (same tag commit)
     runs-on: ubuntu-latest
     permissions:
@@ -373,7 +482,8 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    if: ${{ !inputs.python_only }}
+    needs: [resolve-reuse]
+    if: ${{ !cancelled() && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_android == 'true')) }}
     name: Build CLI (android-aarch64)
     runs-on: ubuntu-latest
     steps:
@@ -415,24 +525,13 @@ jobs:
           path: maiyulao-cad-*.tar.gz
 
   build-wheels:
-    if: ${{ !inputs.python_only }}
+    needs: [resolve-reuse]
+    if: ${{ !cancelled() && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_wheels == 'true')) }}
     name: Build Python Wheels (${{ matrix.os }} / ${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64
-            manylinux: "2_28"
-            py: python3.12
-          - os: ubuntu-24.04-arm
-            target: aarch64
-            manylinux: "2_28"
-            py: python3.12
-          - os: windows-latest
-            target: x64
-            manylinux: ""
-            py: python
+        include: ${{ fromJSON((inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_wheels == 'true' && needs.resolve-reuse.outputs.wheels_matrix) || '[{"os":"ubuntu-latest","target":"x86_64","manylinux":"2_28","py":"python3.12"},{"os":"ubuntu-24.04-arm","target":"aarch64","manylinux":"2_28","py":"python3.12"},{"os":"windows-latest","target":"x64","manylinux":"","py":"python"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -454,7 +553,8 @@ jobs:
           path: dist/*.whl
 
   build-sdist:
-    if: ${{ !inputs.python_only }}
+    needs: [resolve-reuse]
+    if: ${{ !cancelled() && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_sdist == 'true')) }}
     name: Build Python sdist
     runs-on: ubuntu-latest
     steps:
@@ -603,8 +703,8 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-windows-win7, build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-android, build-wheels, build-sdist]
-    if: ${{ !cancelled() && !inputs.python_only && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-windows-win7.result == 'success' && needs.build-android.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && ((needs.build-macos-intel.result == 'success' && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped')) }}
+    needs: [resolve-reuse, reuse-verified-artifacts, build-linux, build-windows, build-windows-win7, build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-android, build-wheels, build-sdist]
+    if: ${{ !cancelled() && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped' && needs.reuse-verified-artifacts.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && (needs.reuse-verified-artifacts.result == 'success' || (needs.resolve-reuse.outputs.reusable_csv == '' && needs.reuse-verified-artifacts.result == 'skipped')))) && (needs.build-linux.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_linux == 'false' && needs.build-linux.result == 'skipped')) && (needs.build-windows.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_windows == 'false' && needs.build-windows.result == 'skipped')) && (needs.build-windows-win7.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_windows_win7 == 'false' && needs.build-windows-win7.result == 'skipped')) && (needs.build-android.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_android == 'false' && needs.build-android.result == 'skipped')) && (needs.build-wheels.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_wheels == 'false' && needs.build-wheels.result == 'skipped')) && (needs.build-sdist.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_sdist == 'false' && needs.build-sdist.result == 'skipped')) && (((!inputs.skip_macos && (needs.build-macos-intel.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_macos_intel == 'false' && needs.build-macos-intel.result == 'skipped')) && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success') || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_macos_arm64 == 'false' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped'))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -692,8 +792,8 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-wheels, build-sdist, publish-github-release]
-    if: ${{ !cancelled() && vars.ENABLE_PYPI_PUBLISH == 'true' && needs.publish-github-release.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && ((needs.build-macos-intel.result == 'success' && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped')) }}
+    needs: [resolve-reuse, reuse-verified-artifacts, build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-wheels, build-sdist, publish-github-release]
+    if: ${{ !cancelled() && vars.ENABLE_PYPI_PUBLISH == 'true' && needs.publish-github-release.result == 'success' && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped' && needs.reuse-verified-artifacts.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && (needs.reuse-verified-artifacts.result == 'success' || (needs.resolve-reuse.outputs.reusable_csv == '' && needs.reuse-verified-artifacts.result == 'skipped')))) && (needs.build-wheels.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_wheels == 'false' && needs.build-wheels.result == 'skipped')) && (needs.build-sdist.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_sdist == 'false' && needs.build-sdist.result == 'skipped')) && (((!inputs.skip_macos && (needs.build-macos-intel.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_macos_intel == 'false' && needs.build-macos-intel.result == 'skipped')) && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success') || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_macos_arm64 == 'false' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped'))) }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
