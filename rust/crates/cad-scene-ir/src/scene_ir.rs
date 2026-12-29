@@ -61,6 +61,7 @@ mod wipeout;
 mod query_engine;
 mod planar_cycles;
 mod overlay_ops;
+pub mod placement;
 mod arc_metric;
 mod contour_identity;
 pub mod shallow;

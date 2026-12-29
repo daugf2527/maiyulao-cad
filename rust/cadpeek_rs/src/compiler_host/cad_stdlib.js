@@ -425,6 +425,93 @@ function booleanPolygons(op, subject, clip) {
   return __native.booleanPolygons(op, subject, clip);
 }
 
+function place(region, obstacles, opts) {
+  const maxPlaceVertices = 65536;
+  const maxPlaceHoles = 256;
+  const maxPlaceCandidates = 65536;
+  function invalid(reason) {
+    throw new CoachError("COACH_INVALID_PLACEMENT", "cad.place " + reason);
+  }
+  if (arguments.length !== 3 || !Array.isArray(obstacles) || !opts || typeof opts !== "object" || Array.isArray(opts)) {
+    invalid("requires a region, an array of obstacles and an options object");
+  }
+  __checkKeys("cad.place", opts, ["minSpacing", "mode", "margin", "count"]);
+  const minSpacing = opts.minSpacing;
+  const mode = opts.mode === undefined ? "grid" : opts.mode;
+  const margin = opts.margin === undefined ? 0 : opts.margin;
+  const count = opts.count;
+  if (!__isFiniteNum(minSpacing) || minSpacing <= 0) invalid("minSpacing must be finite and positive");
+  if (mode !== "grid" && mode !== "boundary") invalid("mode must be grid or boundary");
+  if (!__isFiniteNum(margin) || margin < 0 || margin > 1e11) invalid("margin must be between 0 and 1e11");
+  const options = { minSpacing, mode, margin };
+  if (count !== undefined) {
+    if (!Number.isInteger(count) || count < 1 || count > maxPlaceCandidates) {
+      invalid("count must be an integer from 1 to " + maxPlaceCandidates);
+    }
+    options.count = count;
+  }
+
+  // Check the whole budget before expanding shared rings into numeric pairs.
+  const pending = [];
+  let remaining = maxPlaceVertices;
+  let remainingHoles = maxPlaceHoles;
+  function ring(points) {
+    const n = Array.isArray(points) ? points.length : 0;
+    if (!Number.isInteger(n) || n < 3) invalid("rings require at least three points");
+    if (n > remaining) invalid("accepts up to " + maxPlaceVertices + " vertices in total");
+    remaining -= n;
+    const clean = [];
+    pending.push({ points, n, clean });
+    return clean;
+  }
+  function polygon(value) {
+    if (Array.isArray(value)) {
+      if (value.length === 4 && typeof value[0] === "number") {
+        const left = value[0], bottom = value[1], right = value[2], top = value[3];
+        const exterior = ring([[left, bottom], [right, bottom], [right, top], [left, top]]);
+        if (!Number.isFinite(left) || !Number.isFinite(bottom) || !Number.isFinite(right) || !Number.isFinite(top)) {
+          invalid("box coordinates must be finite");
+        }
+        if (left >= right || bottom >= top) invalid("expected xmin < xmax and ymin < ymax");
+        return { exterior };
+      }
+      return { exterior: ring(value) };
+    }
+    if (!value || typeof value !== "object") invalid("expected a box, ring or polygon");
+    __checkKeys("cad.place polygon", value, ["exterior", "holes"]);
+    const exterior = ring(value.exterior);
+    const holes = [];
+    const input = value.holes;
+    if (input !== undefined) {
+      if (!Array.isArray(input)) invalid("holes must be an array of rings");
+      const n = input.length;
+      if (!Number.isInteger(n) || n < 0 || n > remainingHoles) invalid("accepts up to " + maxPlaceHoles + " holes in total");
+      remainingHoles -= n;
+      if (n * 3 > remaining) invalid("too many holes for the vertex limit");
+      for (let i = 0; i < n; i++) holes.push(ring(input[i]));
+    }
+    return { exterior, holes };
+  }
+  const area = polygon(region);
+  const obstacleCount = obstacles.length;
+  if (!Number.isInteger(obstacleCount) || obstacleCount < 0 || obstacleCount * 3 > remaining) {
+    invalid("invalid obstacle count for the vertex limit");
+  }
+  const blocked = [];
+  for (let i = 0; i < obstacleCount; i++) blocked.push(polygon(obstacles[i]));
+  for (let j = 0; j < pending.length; j++) {
+    const points = pending[j].points, n = pending[j].n, clean = pending[j].clean;
+    for (let i = 0; i < n; i++) {
+      const p = points[i];
+      if (!Array.isArray(p) || p.length !== 2) invalid("expected an [x, y] pair");
+      const x = p[0], y = p[1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) invalid("coordinates must be finite");
+      clean.push([x, y]);
+    }
+  }
+  return __native.place(area, blocked, options);
+}
+
 function match(costMatrix) {
   if (arguments.length !== 1 || !Array.isArray(costMatrix)) {
     throw new CoachError("COACH_INVALID_COST_MATRIX", "cad.match requires exactly one array of cost rows");
@@ -3265,6 +3352,7 @@ return {
   booleanPolygons: booleanPolygons,
   path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
+  place: place,
   match: match,
   exportXlsx: exportXlsx,
   dts: function () { return __native.dts(); },

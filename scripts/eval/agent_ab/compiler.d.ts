@@ -668,6 +668,27 @@ declare namespace cad {
   function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
+  type PlaceRegion = BBox4 | Pt[] | { exterior: Pt[]; holes?: Pt[][] };
+  interface PlaceOptions {
+    /** Positive candidate step and minimum distance between returned points. */
+    minSpacing: number;
+    /** Grid scans rows from [xmin + margin, ymin + margin], increasing x then y (default).
+     * Boundary samples each inset exterior edge from its start, excluding its end. */
+    mode?: "grid" | "boundary";
+    /** Clearance from the region boundary, holes and obstacles (0 to 1e11 inclusive). Defaults to zero. */
+    margin?: number;
+    /** Select up to this many points by deterministic greedy max-min sampling (1..65536).
+     * Start at the first feasible candidate. Each next candidate maximizes the distance
+     * to its nearest selected point, breaking ties in scan order.
+     * Omit to return all accepted points in scan order. */
+    count?: number;
+  }
+  /** Place points in a region, excluding holes and obstacles including their edges.
+   * At zero margin the outer region edge is allowed. Boxes require xmin < xmax and ymin < ymax.
+   * Coordinates must be finite and within ±1e12. The region and obstacles together may have
+   * up to 65,536 vertices and 256 holes. The candidate limit is 65,536 before filtering.
+   * @example cad.place([0, 0, 8, 4], [], { minSpacing: 2, margin: 1 }).points */
+  function place(region: PlaceRegion, obstacles: PlaceRegion[], opts: PlaceOptions): { points: Pt[] };
   interface MatchResult {
     pairs: Array<{ source_index: number; target_index: number; cost: number }>;
     total_cost: number;

@@ -88,6 +88,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "booleanPolygons",
     "path",
     "layoutLabels",
+    "place",
     "match",
     "exportXlsx",
     "dts",
@@ -118,6 +119,7 @@ const NATIVE_METHODS: &[&str] = &[
     "booleanPolygons",
     "cubicToBulges",
     "layoutLabels",
+    "place",
     "match",
     "exportXlsx",
     "dts",
@@ -630,6 +632,9 @@ impl CadCompilerHost {
             "layoutLabels" => label_layout::eval_layout_labels(args)
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
+            "place" => geometry_ops::eval_place(args)
+                .map(HostReturn::Json)
+                .map_err(String::from),
             "match" => geometry_ops::eval_match(args)
                 .map(HostReturn::Json)
                 .map_err(String::from),
@@ -1721,6 +1726,18 @@ mod tests {
         assert!(module.contains(&format!(
             "const maxMatchCells = {};",
             cad_kernel::matching::MAX_MATCH_CELLS
+        )));
+        assert!(module.contains(&format!(
+            "const maxPlaceVertices = {};",
+            crate::scene_ir::placement::MAX_VERTICES
+        )));
+        assert!(module.contains(&format!(
+            "const maxPlaceHoles = {};",
+            crate::scene_ir::placement::MAX_HOLES
+        )));
+        assert!(module.contains(&format!(
+            "const maxPlaceCandidates = {};",
+            crate::scene_ir::placement::MAX_CANDIDATES
         )));
         let report = cad_vm::preflight::inspect_module_contract(
             module,
