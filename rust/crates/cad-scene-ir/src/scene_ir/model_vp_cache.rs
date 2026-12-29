@@ -2404,6 +2404,8 @@ pub(super) fn finalize_viewport_suffix(
     });
     if spec.before_len < ctx.entities.len() {
         viewport_rows.push(ViewportRows {
+            masks: effective_vp_clips,
+            rectangular: vp_clip.is_none(),
             model_to_paper: spec.model_to_paper,
             rows: spec.before_len..ctx.entities.len(),
             handle: spec.vp.common.handle.value(),

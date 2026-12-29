@@ -124,9 +124,39 @@ pub fn instance_evidence(scene: &NormalizedScene, index: usize) -> Option<Value>
             "handle_hex": format!("{:X}", vp.handle),
             "scale": vp.scale,
             "model_to_paper": vp.model_to_paper,
+            "masks":vp.masks, "rectangular":vp.rectangular,
+            "visible_path":e.points, "closed":e.closed,
         });
     }
     Some(row)
+}
+
+/// Use the same polygon and stroke clipping rules as viewport finalization.
+pub fn viewport_path_matches(
+    input: &[[f64; 2]], closed: bool, rings: &[Vec<[f64; 2]>],
+    rectangular: bool, visible: &[[f64; 2]],
+) -> bool {
+    if rings.is_empty() || rings.iter().any(|r| r.len() < 3) || visible.len() < 2 {
+        return false;
+    }
+    if rectangular {
+        let [rect] = rings else { return false };
+        let Some([x0, y0, x1, y1]) = super::bbox_from_points(rect) else { return false };
+        if rect.as_slice() != [[x0,y0],[x1,y0],[x1,y1],[x0,y1]] {
+            return false;
+        }
+        if input.iter().all(|p| p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) {
+            return input == visible;
+        }
+    }
+    let masks: Vec<_> = rings.iter().map(Vec::as_slice).collect();
+    if closed {
+        super::clip_polygon_shapes_by_contours(input, &masks)
+            .iter().any(|shape| shape.first().is_some_and(|outer| outer == visible))
+    } else {
+        super::clip_open_polyline_by_contours(input, &masks)
+            .iter().any(|path| path == visible)
+    }
 }
 
 fn unit_evidence(units: &super::DrawingUnits) -> Value {

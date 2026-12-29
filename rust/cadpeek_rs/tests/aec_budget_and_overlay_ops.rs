@@ -333,6 +333,106 @@ fn bulged_column_replays_native_vertices_after_source_removal() {
 }
 
 #[test]
+fn viewport_instances_keep_model_identity_and_distinct_clips() {
+    use acadrust::{entities::Viewport, objects::{Layout, ObjectType}, tables::BlockRecord};
+    let mut doc = build_multi_room_doc(1, 1, 0., 0.);
+    let first = doc.block_records.get("*Model_Space").unwrap().entity_handles[0];
+    let EntityType::LwPolyline(inner) = doc.get_entity_mut(first).unwrap() else {
+        panic!("expected the inner wall polyline");
+    };
+    inner.vertices.insert(0, LwVertex::from_coords(1500., -2000.));
+    let paper = "*Paper_Space";
+    if doc.block_records.get(paper).is_none() {
+        let mut block = BlockRecord::new(paper);
+        block.handle = doc.allocate_handle();
+        doc.block_records.add(block).unwrap();
+    }
+    let mut layout = Layout::new("Views");
+    layout.handle = doc.allocate_handle();
+    layout.block_record = doc.block_records.get(paper).unwrap().handle;
+    doc.objects.insert(layout.handle, ObjectType::Layout(Box::new(layout)));
+    for id in [2,3] {
+        let mut vp = Viewport::new();
+        vp.id = id;
+        vp.center = Vector3::new(8000. * f64::from(id), 4000., 0.);
+        vp.width = 5000.;
+        vp.height = 4000.;
+        vp.view_height = 4000.;
+        vp.view_target = Vector3::new(2000., 1500., 0.);
+        vp.view_center = Vector3::ZERO;
+        vp.view_direction = Vector3::UNIT_Z;
+        vp.status.is_off = false;
+        vp.off_screen = false;
+        vp.dxf_status = Some(1);
+        if id == 3 {
+            let mut boundary = LwPolyline::new();
+            boundary.is_closed = true;
+            boundary.vertices = [(21500.,2000.), (26500.,2000.), (26500.,5800.),
+                (26300.,6000.), (21500.,6000.)].into_iter()
+                .map(|(x,y)| LwVertex::from_coords(x,y)).collect();
+            let h = doc.add_entity(EntityType::LwPolyline(boundary)).unwrap();
+            doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.retain(|v| *v != h);
+            doc.block_records.get_mut(paper).unwrap().entity_handles.push(h);
+            vp.clip_boundary_handle = h;
+            vp.status.non_rectangular_clipping = true;
+        }
+        let handle = doc.add_entity(EntityType::Viewport(Box::new(vp))).unwrap();
+        doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.retain(|h| *h != handle);
+        doc.block_records.get_mut(paper).unwrap().entity_handles.push(handle);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let input = dir.join("views.dxf");
+    acadrust::DxfWriter::new(&doc).write_to_file(&input).unwrap();
+    area_cli(dir, &["measure", "views.dxf", "--rooms", "--layout", "Views", "--unit", "mm",
+        "--net-drawing", "net.dwg"], true);
+    std::fs::remove_file(input).unwrap();
+    let after = area_cli(dir, &["measure", "net.dwg", "--replay-areas"], true);
+    let areas = after["areas"].as_array().unwrap();
+    assert_eq!(areas.len(), 2);
+    let mut paths = Vec::new();
+    for area in areas {
+        assert!(area["viewport_paths_verified"].as_u64().unwrap() > 0);
+        let mut ev: _rust_core::area_evidence::RoomAreaEvidence =
+            serde_json::from_value(area["area_evidence"].clone()).unwrap();
+        let pos = ev.instances.iter().position(|r| {
+            r["model"]["native_geometry"]["xy_bulge"][0][1] == -2000.0
+                && r["viewport"]["visible_path"].as_array().unwrap().iter().any(|p| p[1] == 2000.)
+        }).expect("the clipped wall fragment must reach the viewport boundary");
+        let row = &ev.instances[pos];
+        paths.push((row["model"]["source_ref"].clone(), row["source_ref"].clone(),
+            row["viewport"]["masks"][0].as_array().unwrap().len()));
+        let mut stale = ev.clone();
+        let vp = &mut stale.instances[pos]["viewport"];
+        for p in vp["masks"][0].as_array_mut().unwrap() {
+            if p[1] == 2000. { p[1] = 2100.into(); }
+        }
+        assert!(stale.verify_viewport_inputs().is_err());
+        let mut missing = ev.clone();
+        missing.instances[pos]["viewport"].as_object_mut().unwrap().remove("masks");
+        assert!(missing.verify_viewport_inputs().is_err());
+        let row = ev.instances.iter_mut().find(|r| r["etype"] == "LWPOLYLINE").unwrap();
+        row["viewport"]["model_to_paper"][3] = 0.into();
+        assert!(ev.verify_viewport_inputs().is_err());
+    }
+    assert_eq!(paths[0].0, paths[1].0);
+    assert_ne!(paths[0].1, paths[1].1);
+    let mut sides = [paths[0].2, paths[1].2];
+    sides.sort();
+    assert_eq!(sides, [4,5]);
+    area_cli(dir, &["measure", "net.dwg", "--replay-areas", "--evidence-pdf", "views.pdf"], true);
+    area_cli(dir, &["render", "views.pdf", "-o", "copy.dwg"], true);
+    for file in ["views.pdf", "copy.dwg"] {
+        let replay = area_cli(dir, &["measure", file, "--replay-areas"], true);
+        for (area, restored) in areas.iter().zip(replay["areas"].as_array().unwrap()) {
+            assert_eq!(area["area_evidence"], restored["area_evidence"]);
+            assert_eq!(area["viewport_paths_verified"], restored["viewport_paths_verified"]);
+        }
+        assert_eq!(replay["areas"].as_array().unwrap().len(), areas.len());
+    }
+}
+
+#[test]
 fn arc_wall_replays_native_radius() {
     let mut doc = CadDocument::new();
     doc.header.insertion_units = 4;

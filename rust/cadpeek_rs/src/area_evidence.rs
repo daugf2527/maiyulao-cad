@@ -3,6 +3,7 @@ use crate::scene_ir::{polygon_difference_components, BooleanPolygonsResult, Over
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub(crate) mod curves;
+mod viewport;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

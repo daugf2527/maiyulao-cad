@@ -1099,6 +1099,8 @@ pub(super) struct LeasedCanonical {
 
 // Ranges cover the projected rows only, excluding the paper frame.
 pub(super) struct ViewportRows {
+    pub(super) masks: Vec<Vec<[f64; 2]>>,
+    pub(super) rectangular: bool,
     pub(super) model_to_paper: [f64; 16],
     pub(super) rows: std::ops::Range<usize>,
     pub(super) handle: u64,

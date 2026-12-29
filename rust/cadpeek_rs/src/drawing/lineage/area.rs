@@ -22,6 +22,8 @@ struct Record {
     native_inputs: bool,
     #[serde(default)]
     strip_inputs: bool,
+    #[serde(default)]
+    viewport_inputs: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pdf_history: Vec<pdf::Link>,
     source_doc_id: String,
@@ -49,6 +51,7 @@ impl Record {
         let mut record = Self {
             native_inputs: true,
             strip_inputs: true,
+            viewport_inputs: true,
             pdf_history: Vec::new(),
             source_doc_id: crate::request_doc_id_or_derive(file)
                 .ok_or_else(|| CadError::stale_source("missing area source snapshot"))?,
@@ -104,6 +107,7 @@ impl Record {
                     CadError::invalid_args("net drawing requires calibrated units (set --unit)")
                 })?;
             let edges = self.native_inputs.then(|| ev.verify_edges()).transpose()?;
+            let viewport_paths_verified = self.viewport_inputs.then(|| ev.verify_viewport_inputs()).transpose()?;
             let island_owners_verified = self.native_inputs.then(|| ev.verify_island_inputs()).transpose()?;
             let strips_verified = self.strip_inputs.then(|| ev.verify_strip_inputs()).transpose()?;
             let net = ev.replay();
@@ -132,6 +136,7 @@ impl Record {
                     json!({"id":item.id, "area_cad":net.area, "area_mm2":net.area * scale.powi(2),
                     "line_edges_verified":edges.map(|v| v.0),
                     "sampled_edges_verified":edges.map(|v| v.1),
+                    "viewport_paths_verified":viewport_paths_verified,
                     "island_owners_verified":island_owners_verified,
                     "strips_verified":strips_verified,
                     "net_polygons":net.polygons, "area_evidence":ev, "components":[]}),
