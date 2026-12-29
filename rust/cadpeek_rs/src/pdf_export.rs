@@ -47,6 +47,8 @@ use std::f64::consts::TAU;
 use std::path::Path;
 use std::sync::Arc;
 
+mod clip_run;
+use clip_run::ClipRun;
 mod curves_xobj;
 mod geo_links;
 mod frame_scale;
@@ -342,6 +344,7 @@ struct PdfEmitter<'a, 'b> {
     lossy_closed_shapes: usize,
     layers: &'b mut Layers,
     current_ocg: Option<layers::Run>,
+    clip_run: ClipRun,
 }
 
 /// Strongly-typed options for vector PDF export ([`export_pdf`]).
@@ -557,6 +560,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
             pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
             drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, layers, current_ocg: None,
+            clip_run: ClipRun::default(),
         }
     }
 
@@ -1236,6 +1240,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             let Some(style) = self.ir.styles.get(prim.style_id()) else {
                 continue;
             };
+            self.enter_clip_run(prim.clip_id());
             if self.layers.enabled() {
                 self.switch_ocg_layer(&style.layer_name, pdf.origin(index));
             }
@@ -1244,7 +1249,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             let base_lw = self.base_lw * self.lut.effective_lw_mul(style);
             let stroke = |mul: f32| pen.map_or_else(|| (base_lw * mul).max(0.35), |p| p.1);
             let alpha_f = (style.alpha as f32) / 255.0;
-            let clips_pushed = self.push_clip_chain(prim.clip_id());
 
             match prim {
                 RichPrimitive::StrokePolyline { .. } => self.emit_stroke_polyline(pdf, index, prim, style),
@@ -1476,7 +1480,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             rgb_col, width_pt: 0.0, alpha_u8: alpha_override.unwrap_or(style.alpha),
                         })
                     {
-                        self.pop_clips(clips_pushed);
                         continue;
                     }
                     let clip_rect = self.vp.clip_rect();
@@ -1626,10 +1629,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     self.draw_text_line(&placement, rgb_col);
                 }
             }
-
-            self.pop_clips(clips_pushed);
         }
         self.close_ocg_layer();
+        self.leave_clip_run();
     }
 
     fn draw_coord_grid(&mut self, target_bbox: (f64, f64, f64, f64), divisions: usize) {
