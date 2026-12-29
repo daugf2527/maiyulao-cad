@@ -1340,7 +1340,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 3,
     "rust/cadpeek_rs/src/compiler_host/geometry_audit.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/mod.rs": 25,
-    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 7,
+    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 6,
     "rust/cadpeek_rs/src/compiler_host/render_call.rs": 2,
     "rust/cadpeek_rs/src/compiler_host/sketch_solver.rs": 31,
     "rust/plugins/domains/aec.rs": 9,
