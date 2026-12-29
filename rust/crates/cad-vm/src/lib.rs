@@ -496,11 +496,7 @@ impl CadVm {
         // Compile user_source first so syntax errors report exact 1-based user line:col
         // without running bootstrap side effects.
         let compile_start = Instant::now();
-        let user_program = match compiler::compile_with_bootstrap_module(
-            user_source,
-            user_libs,
-            module_name,
-        ) {
+        let user_program = match compile_user_for_bootstrap(user_source, user_libs, module_name) {
             Ok(prog) => {
                 telemetry.compiled_functions = prog.function_count();
                 telemetry.compiled_instructions = prog.instruction_count();
@@ -887,6 +883,40 @@ fn build_bootstrap_snapshot(
             State::Failed(_) | State::Waiting => return None,
         }
     }
+}
+
+/// User code mounted on a module bootstrap may not declare functions under
+/// [`runtime::BOOT_FUNCTION_PREFIX`]: such a function would replace the renamed
+/// bootstrap function of the same id and be attributed to bootstrap source.
+/// Reported as a `SyntaxError` at the function, before the bootstrap runs.
+fn compile_user_for_bootstrap(
+    user_source: &str,
+    libs: libraries::Libraries,
+    module_name: &str,
+) -> anyhow::Result<Program> {
+    let program = compiler::compile_with_bootstrap_module(user_source, libs, module_name)?;
+    match reserved_boot_function_error(&program) {
+        Some(err) => Err(err),
+        None => Ok(program),
+    }
+}
+
+fn reserved_boot_function_error(program: &Program) -> Option<anyhow::Error> {
+    let (id, function) = program
+        .functions
+        .iter()
+        .find(|(id, _)| id.starts_with(runtime::BOOT_FUNCTION_PREFIX))?;
+    let at = function
+        .code
+        .first()
+        .map_or(Location { line: 0, column: 0 }, |inst| inst.at.clone());
+    Some(anyhow::anyhow!(
+        "TS_PROGRAM {}:{}: function '{}' uses the prefix '{}' reserved for module bootstrap code; rename it",
+        at.line,
+        at.column,
+        id.split('@').next().unwrap_or(id),
+        runtime::BOOT_FUNCTION_PREFIX
+    ))
 }
 
 fn cached_bootstrap_program(

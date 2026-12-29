@@ -7,6 +7,11 @@ use std::collections::{BTreeSet, VecDeque};
 mod generators;
 pub(crate) use generators::Generator;
 
+/// Prefix that `finalize_bootstrap_snapshot` gives every non-prelude function
+/// of a module bootstrap, so bootstrap and user programs share one function
+/// table without colliding. User programs may not declare names under it.
+pub(crate) const BOOT_FUNCTION_PREFIX: &str = "__boot$";
+
 /// Capture is program memory, bounded to prevent runaway console loops.
 pub const CONSOLE_CAPTURE_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 pub const INSTRUCTION_LIMIT: usize = crate::DEFAULT_MAX_INSTRUCTIONS;

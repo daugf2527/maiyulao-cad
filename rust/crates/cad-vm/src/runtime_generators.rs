@@ -40,6 +40,12 @@ impl Generator {
         self.asynchronous && !self.queue.is_empty()
     }
 
+    /// The durable suspended frames, so a finalized bootstrap snapshot can
+    /// rename the function ids they resume into.
+    pub(super) fn suspended_frames_mut(&mut self) -> &mut [Frame] {
+        &mut self.frames
+    }
+
     pub(crate) fn roots(&self) -> Vec<VmValue> {
         let mut roots = Vec::new();
         for request in &self.queue {

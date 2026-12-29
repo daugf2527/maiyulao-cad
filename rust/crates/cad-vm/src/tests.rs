@@ -1490,6 +1490,175 @@ fn bootstrap_snapshot_runtime_failures_fall_back_to_live_classification() {
 }
 
 #[test]
+fn bootstrap_snapshot_renames_suspended_generator_frames() {
+    // A generator paused at `yield` during the bootstrap keeps durable frames
+    // that name bootstrap functions by id. Finalizing must rename them with the
+    // bootstrap prefix too, or resuming from the user phase would run the
+    // user's same-named function (or fail to find the function at all).
+    let boot = r#"
+        const __native = require("__cad_native");
+        function* counter() {
+            let i = 0;
+            while (true) { yield i; i += 1; }
+        }
+        const it = counter();
+        it.next();
+        return { it, counter };
+    "#;
+    let user = r#"
+        function counter() { return "user"; }
+        const a = cad.it.next().value;
+        const b = cad.it.next().value;
+        const fresh = cad.counter();
+        return [a, b, fresh.next().value, counter()];
+    "#;
+    // Cold (live bootstrap) and warm (cloned snapshot) calls must agree.
+    for _ in 0..2 {
+        let out = CadVm::default()
+            .eval_with_module_bootstrap("cad", boot, user, &mut NativeBootstrapHost::new())
+            .expect("resuming a bootstrap generator must succeed");
+        assert_eq!(out.value, json!([1, 2, 0, "user"]));
+    }
+}
+
+#[test]
+fn bootstrap_snapshot_keeps_pending_async_continuations_and_reactions() {
+    // An async function awaiting, and a `.then` registered on, a promise the
+    // bootstrap leaves pending are not transient state: the user phase settles
+    // the promise and both must run the bootstrap's code, not be dropped and
+    // not resolve to a user function of the same name.
+    let boot = r#"
+        const __native = require("__cad_native");
+        let release;
+        const gate = new Promise((resolve) => { release = resolve; });
+        const state = { awaited: false, thened: 0 };
+        async function waiter() {
+            const v = await gate;
+            state.awaited = true;
+            return v * 2;
+        }
+        const result = waiter();
+        gate.then((v) => { state.thened = v; });
+        return { release, state, result };
+    "#;
+    let user = r#"
+        function waiter() { return "user"; }
+        cad.release(21);
+        const doubled = await cad.result;
+        return { doubled, awaited: cad.state.awaited, thened: cad.state.thened, mine: waiter() };
+    "#;
+    for _ in 0..2 {
+        let out = CadVm::default()
+            .eval_with_module_bootstrap("cad", boot, user, &mut NativeBootstrapHost::new())
+            .expect("settling a bootstrap promise from user code must succeed");
+        assert_eq!(
+            out.value,
+            json!({ "doubled": 42, "awaited": true, "thened": 21, "mine": "user" })
+        );
+    }
+}
+
+#[test]
+fn bootstrap_reserved_prefix_is_rejected_in_user_code() {
+    let boot = r#"
+        const __native = require("__cad_native");
+        function read(p) { return "boot:" + p; }
+        return { read: read };
+    "#;
+    // Negative: a user function under the bootstrap prefix would replace the
+    // renamed bootstrap `read` and be attributed to bootstrap source.
+    let hijack = "\nfunction __boot$read(p) { return \"hijacked\"; }\nreturn cad.read(\"x\");\n";
+    for _ in 0..2 {
+        let err = CadVm::default()
+            .eval_with_module_bootstrap("cad", boot, hijack, &mut NativeBootstrapHost::new())
+            .expect_err("reserved bootstrap prefix must be rejected");
+        assert_eq!(err.code, "SYNTAX_ERROR", "{err:?}");
+        assert_eq!(err.name, "SyntaxError", "{err:?}");
+        assert!(err.message.contains("__boot$read"), "{err:?}");
+        assert!(err.message.contains("reserved"), "{err:?}");
+        assert!(
+            matches!(err.location, Some(ref at) if at.line == 2),
+            "error must point at the user function: {err:?}"
+        );
+    }
+    // Positive boundaries: a name that merely resembles the prefix, a nested
+    // function (whose id is scoped under its parent), and a plain same-named
+    // user function all keep working and never touch the bootstrap's `read`.
+    let allowed = r#"
+        function __bootX() { return 1; }
+        function outer() {
+            function __boot$inner() { return 2; }
+            return __boot$inner();
+        }
+        function read() { return "user"; }
+        return [__bootX(), outer(), read(), cad.read("x")];
+    "#;
+    for _ in 0..2 {
+        let out = CadVm::default()
+            .eval_with_module_bootstrap("cad", boot, allowed, &mut NativeBootstrapHost::new())
+            .expect("names outside the reserved prefix must run");
+        assert_eq!(out.value, json!([1, 2, "user", "boot:x"]));
+    }
+}
+
+#[test]
+fn finalize_bootstrap_snapshot_is_single_shot_and_guards_mount() {
+    let config = CadVmConfig::default();
+    let boot = crate::compile("function helper() { return 7; } return { helper: helper };")
+        .expect("compile bootstrap");
+    let mut rt = crate::Runtime::new_with_config(boot, crate::ENTRY, Vec::new(), &config)
+        .expect("bootstrap runtime");
+    rt.set_retain_root_vm_value(true);
+    let state = rt.start();
+    assert!(matches!(state, crate::State::Returned(_)), "bootstrap did not return: {state:?}");
+    let boot_obj = rt.take_root_vm_value_id().expect("bootstrap export object");
+
+    // Negative: user code cannot be mounted on an unfinalized bootstrap.
+    let user_program = |source: &str| {
+        crate::compiler::compile_with_bootstrap_module(source, crate::libraries::builtin(), "cad")
+    };
+    let user = user_program("return cad.helper();").expect("compile user");
+    let err = rt
+        .clone()
+        .mount_user_on_bootstrap("cad", boot_obj, user.clone(), &config)
+        .expect_err("mount before finalize must fail");
+    assert!(format!("{err:#}").contains("must be finalized"), "{err:#}");
+
+    rt.finalize_bootstrap_snapshot("cad", boot_obj).expect("first finalize");
+    let ids: Vec<String> = rt.program.functions.keys().cloned().collect();
+    assert!(
+        ids.iter().all(|id| id.starts_with("$$") || id.starts_with("__boot$")),
+        "every bootstrap function must carry the prefix: {ids:?}"
+    );
+    assert!(ids.iter().any(|id| id == "__boot$helper"), "{ids:?}");
+
+    // Negative: a second finalize must not prefix the functions again.
+    let err = rt
+        .finalize_bootstrap_snapshot("cad", boot_obj)
+        .expect_err("second finalize must fail");
+    assert!(format!("{err:#}").contains("already finalized"), "{err:#}");
+    let after: Vec<String> = rt.program.functions.keys().cloned().collect();
+    assert_eq!(ids, after, "a rejected finalize must leave the snapshot untouched");
+    assert!(after.iter().all(|id| !id.starts_with("__boot$__boot$")), "{after:?}");
+
+    // Negative: a reserved user name is rejected and leaves the snapshot clonable.
+    let reserved = user_program("function __boot$helper() { return 0; } return __boot$helper();")
+        .expect("compile reserved user");
+    let err = rt
+        .clone()
+        .mount_user_on_bootstrap("cad", boot_obj, reserved, &config)
+        .expect_err("reserved prefix must be rejected at mount");
+    assert!(format!("{err:#}").contains("reserved"), "{err:#}");
+
+    rt.mount_user_on_bootstrap("cad", boot_obj, user, &config)
+        .expect("mount on finalized bootstrap");
+    match rt.start() {
+        crate::State::Returned(value) => assert_eq!(value, json!(7)),
+        other => panic!("expected Returned(7), got {other:?}"),
+    }
+}
+
+#[test]
 fn bootstrap_lru_evicts_only_the_coldest_entry_at_capacity() {
     let mut lru = crate::BootstrapLru::new();
     for i in 0..crate::BOOTSTRAP_CACHE_CAPACITY {

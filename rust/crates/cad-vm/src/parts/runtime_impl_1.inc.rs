@@ -571,16 +571,26 @@ impl Runtime {
         }
     }
 
-    /// Prefix all non-prelude functions from the completed bootstrap program,
-    /// register `boot_obj_id` in `required` and `globalThis[module_name]`, and
-    /// clear transient bootstrap state so the resulting `Runtime` can be
-    /// cloned across invocations.
+    /// Prefix all non-prelude functions from the completed bootstrap program
+    /// with [`BOOT_FUNCTION_PREFIX`] (in the function table, in heap closures
+    /// and metadata, and in every suspended frame that resumes into bootstrap
+    /// code), register `boot_obj_id` in `required` and `globalThis[module_name]`,
+    /// and clear transient bootstrap state so the resulting `Runtime` can be
+    /// cloned across invocations. A bootstrap can be finalized only once.
     pub(crate) fn finalize_bootstrap_snapshot(
         &mut self,
         module_name: &str,
         boot_obj_id: HeapId,
     ) -> Result<()> {
-        const BOOT_PREFIX: &str = "__boot$";
+        // Finalizing twice would prefix every bootstrap function a second time
+        // and orphan the closures already renamed once.
+        ensure!(
+            self.boot_source.is_none(),
+            "bootstrap for module '{module_name}' is already finalized"
+        );
+        self.heap.get(boot_obj_id).with_context(|| {
+            format!("bootstrap export object for module '{module_name}' is not on the heap")
+        })?;
         let renamed: BTreeSet<String> = self
             .program
             .functions
@@ -593,17 +603,23 @@ impl Runtime {
         for (id, mut func) in old_functions {
             if renamed.contains(&id) {
                 for inst in &mut func.code {
-                    rewrite_op_fn_ids(&mut inst.op, &renamed, BOOT_PREFIX);
+                    rewrite_op_fn_ids(&mut inst.op, &renamed, BOOT_FUNCTION_PREFIX);
                 }
                 self.program
                     .functions
-                    .insert(format!("{BOOT_PREFIX}{id}"), func);
+                    .insert(format!("{BOOT_FUNCTION_PREFIX}{id}"), func);
             } else {
                 self.program.functions.insert(id, func);
             }
         }
+        // Every place that names a bootstrap function by id must follow the
+        // rename: closures and per-function metadata on the heap, and the
+        // suspended frames that resume into bootstrap code later (generators
+        // paused at a `yield`, async functions paused at an `await` on a
+        // promise the user phase settles, and pending `.then` reactions).
         self.heap
-            .rename_closures_and_metadata(&renamed, BOOT_PREFIX);
+            .rename_closures_and_metadata(&renamed, BOOT_FUNCTION_PREFIX);
+        self.rename_suspended_boot_frames(&renamed);
         self.boot_source = Some(std::mem::take(&mut self.program.source));
 
         // 1. Live module cache: `require(module_name)` and `import ... from "<module_name>"`
@@ -611,14 +627,16 @@ impl Runtime {
 
         // 2. `globalThis[module_name]`
         self.heap.initialize_intrinsics()?;
-        if let Some(VmValue::Reference(global_id)) = self.heap.intrinsic("globalThis") {
-            self.heap.set_property(
-                global_id,
-                module_name.to_owned(),
-                VmValue::Reference(boot_obj_id),
-            )?;
-        }
+        let Some(VmValue::Reference(global_id)) = self.heap.intrinsic("globalThis") else {
+            bail!("globalThis is not initialized; cannot expose bootstrap module '{module_name}'");
+        };
+        self.heap.set_property(
+            global_id,
+            module_name.to_owned(),
+            VmValue::Reference(boot_obj_id),
+        )?;
 
+        // 3. Transient execution state of the finished bootstrap phase.
         self.frames.clear();
         self.module_env = None;
         self.retain_root_vm_value = false;
@@ -628,11 +646,15 @@ impl Runtime {
         self.result = Value::Null;
         self.error = None;
         self.pending = None;
+        // The job queue (and the bookkeeping each queued job owns) is drained
+        // before the bootstrap returns. Reactions and suspended coroutines are
+        // not transient: they hang off promises still pending on the heap, and
+        // the user phase may settle those promises, so they are kept (renamed
+        // above) instead of being silently dropped.
         self.promises.clear_pending_jobs();
         self.microtasks.clear();
         self.forwarding.clear();
         self.adopting.clear();
-        self.reactions.clear();
         self.async_promises.clear();
         self.throw_sites.clear();
         self.async_actions.clear();
@@ -650,6 +672,33 @@ impl Runtime {
         Ok(())
     }
 
+    /// Rename the function ids of frames suspended inside the bootstrap, which
+    /// live outside `self.frames`: paused generators, async continuations
+    /// waiting on a pending promise, and the call sites pending reactions
+    /// attribute their work to.
+    fn rename_suspended_boot_frames(&mut self, renamed: &BTreeSet<String>) {
+        let generator_frames = self
+            .heap
+            .generators
+            .values_mut()
+            .flat_map(|generator| generator.suspended_frames_mut().iter_mut());
+        let coroutine_frames = self
+            .continuations
+            .values_mut()
+            .flat_map(|coroutine| coroutine.frames.iter_mut());
+        for frame in generator_frames.chain(coroutine_frames) {
+            rename_boot_function_id(&mut frame.function, renamed);
+            if let Some((function, _)) = &mut frame.work_origin {
+                rename_boot_function_id(function, renamed);
+            }
+        }
+        for reaction in self.reactions.values_mut() {
+            if let Some((function, _)) = &mut reaction.work_origin {
+                rename_boot_function_id(function, renamed);
+            }
+        }
+    }
+
     /// Mount `user_program` onto a finalized (or freshly cloned) bootstrap
     /// `Runtime` with independent 1-based source locations and a fresh
     /// per-call instruction budget. Heap limit, PRNG position and clock are
@@ -663,6 +712,21 @@ impl Runtime {
         user_program: Program,
         config: &crate::CadVmConfig,
     ) -> Result<()> {
+        // Validate before touching `self`, so a rejected mount leaves the
+        // finalized bootstrap exactly as it was.
+        ensure!(
+            self.boot_source.is_some(),
+            "bootstrap for module '{module_name}' must be finalized before mounting user code"
+        );
+        if let Some(id) = user_program
+            .functions
+            .keys()
+            .find(|id| id.starts_with(BOOT_FUNCTION_PREFIX))
+        {
+            bail!(
+                "SyntaxError: function '{id}' uses the prefix '{BOOT_FUNCTION_PREFIX}' reserved for module bootstrap code"
+            );
+        }
         // Read before `user_program` is taken apart below.
         let commonjs = user_program.commonjs;
         self.program.source = user_program.source;
@@ -1107,6 +1171,13 @@ impl Runtime {
 
     pub fn logs_since(&self, start: usize) -> Vec<String> {
         self.logs.get(start..).map(|s| s.to_vec()).unwrap_or_default()
+    }
+}
+
+/// Give a bootstrap function id its [`BOOT_FUNCTION_PREFIX`], exactly once.
+fn rename_boot_function_id(id: &mut String, renamed: &BTreeSet<String>) {
+    if renamed.contains(id.as_str()) {
+        *id = format!("{BOOT_FUNCTION_PREFIX}{id}");
     }
 }
 
