@@ -2156,7 +2156,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 .skipped(handle, dxftype_name(e), visit.space, reason);
         }
 
-        if visit.space == self.ctx.native_space && self.ctx.entities.len() > first {
+        if visit.space == self.ctx.native_space.name && self.ctx.entities.len() > first {
             if let Some(source) = spatial::SpatialSource::capture(
                 e,
                 visit.world_mat,

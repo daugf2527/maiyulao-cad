@@ -18,6 +18,18 @@ fn raw_text_if_formatted(raw: &str, display: &str) -> Option<Box<str>> {
     }
 }
 
+/// The layout a scene build is native to. Model identity comes from the layout's block
+/// record (`*Model_Space`), never from its tab label, which writers localize ("模型",
+/// "Modelo") and which a paper tab may itself spell "Model".
+#[derive(Clone, Copy)]
+pub(super) struct NativeSpace<'b> {
+    pub(super) name: &'b str,
+    pub(super) is_model: bool,
+}
+
+/// Probe builds that never emit native leaves.
+pub(super) const NO_NATIVE_SPACE: NativeSpace<'static> = NativeSpace { name: "", is_model: false };
+
 pub(super) struct LeafVisitCtx<'b> {
     pub(super) world: Mat4,
     pub(super) mat: SceneMat2D,
@@ -143,7 +155,7 @@ impl<'a> BuildCtx<'a> {
                 acadrust::types::Vector3::new(x, y, 0.0)
             })
         };
-        let traced = if leaf.space == self.native_space {
+        let traced = if leaf.space == self.native_space.name {
             match self.definitions.curves.splines().placed(sp, world) {
                 Ok((trace, controls)) => {
                     *placed_parts = Some(controls);
@@ -901,6 +913,14 @@ impl<'a> BuildCtx<'a> {
         self.visit_proxy_extent(pf.as_ref()?, leaf)
     }
 
+    /// Model-space identity of a leaf: it belongs to this build's native space and that
+    /// space is the `*Model_Space` block record. Viewport-projected leaves (`<layout>:VP<n>`)
+    /// and paper tabs stay paper even when a writer labels them "Model", and a localized
+    /// model tab ("模型", "Modelo") stays model.
+    fn leaf_in_model_space(&self, leaf: &LeafVisitCtx<'_>) -> bool {
+        self.native_space.is_model && leaf.space == self.native_space.name
+    }
+
     fn visit_decoded_custom_entity(
         &mut self,
         e: &EntityType,
@@ -910,13 +930,14 @@ impl<'a> BuildCtx<'a> {
     ) -> Option<[f64; 4]> {
         let dec =
             crate::protocol::decode_single_custom_dxf_entity_scaled(e, self.doc.header.dim_scale)?;
-        let is_paper = !leaf.space.eq_ignore_ascii_case("Model");
+        let is_paper = !self.leaf_in_model_space(leaf);
         let mut renderable = dec.renderable(self.doc.header.dim_scale, is_paper);
         if renderable.strokes.is_empty() && renderable.texts.is_empty() {
             renderable = fallback_decoded_renderable(
                 &dec,
                 self.doc.header.dim_scale,
                 leaf,
+                is_paper,
             );
         }
         self.emit_decoded_renderable(&dec, renderable, leaf, (skip_strokes, skip_texts))
@@ -1370,9 +1391,9 @@ fn fallback_decoded_renderable(
     dec: &crate::protocol::DecodedCustomEntity,
     doc_dim_scale: f64,
     leaf: &LeafVisitCtx<'_>,
+    is_paper: bool,
 ) -> crate::protocol::DecodedCustomRenderable {
     let mut out = crate::protocol::DecodedCustomRenderable::default();
-    let is_paper = !leaf.space.eq_ignore_ascii_case("Model");
     let scale_est = leaf.mat.scale_est().max(1e-9);
     if matches!(dec.kind, crate::protocol::CustomEntityKind::Text) {
         if let (Some(center), Some(txt), Some(base_h)) = (
@@ -1550,6 +1571,21 @@ mod tests {
         renderable: DecodedCustomRenderable,
         skip: (bool, bool),
     ) -> (Option<[f64; 4]>, Vec<SceneEntity>) {
+        with_ctx("Model", true, |ctx| {
+            let block_path: Arc<[String]> = Arc::default();
+            let leaf = make_leaf(&block_path);
+            let bbox = ctx.emit_decoded_renderable(dec, renderable, &leaf, skip);
+            (bbox, std::mem::take(&mut ctx.entities))
+        })
+    }
+
+    /// Builds a minimal `BuildCtx` whose native space is `native_space`; `native_is_model`
+    /// mirrors whether that space resolved to the `*Model_Space` block record.
+    fn with_ctx<R>(
+        native_space: &str,
+        native_is_model: bool,
+        f: impl FnOnce(&mut BuildCtx<'_>) -> R,
+    ) -> R {
         let doc = CadDocument::new();
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
         let layer_states = crate::build_layer_states(&doc);
@@ -1564,7 +1600,7 @@ mod tests {
         let mut xref_issues = Vec::new();
         let mut ctx = BuildCtx {
             window: None,
-            native_space: "Model",
+            native_space: NativeSpace { name: native_space, is_model: native_is_model },
             doc: &doc,
             placements: Default::default(),
             definitions: &mut definitions,
@@ -1605,10 +1641,7 @@ mod tests {
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
-        let block_path: Arc<[String]> = Arc::default();
-        let leaf = make_leaf(&block_path);
-        let bbox = ctx.emit_decoded_renderable(dec, renderable, &leaf, skip);
-        (bbox, ctx.entities)
+        f(&mut ctx)
     }
 
     #[test]
@@ -1689,5 +1722,46 @@ mod tests {
         assert_eq!(partial_ents[0].representation, Representation::TextAnchor);
         assert!(partial_ents[0].custom_decoded_text);
         assert_eq!(partial_ents[0].text.as_deref(), Some("±0.000"));
+    }
+
+    /// TianZheng text whose height came from $DIMSCALE: model space keeps the drawing-unit
+    /// height, paper space divides it back to plotted millimetres.
+    fn dim_scaled_text() -> DecodedCustomEntity {
+        let mut dec = make_decoded("TCH_TEXT", CustomEntityKind::Text, Some("A-01"));
+        dec.center = Some([10.0, 20.0]);
+        dec.height = Some(350.0);
+        dec.object_scale = Some(100.0);
+        dec.object_scale_source = Some("dim_scale".to_string());
+        dec
+    }
+
+    fn fallback_height(native_space: &str, native_is_model: bool, leaf_space: &str) -> f64 {
+        let dec = dim_scaled_text();
+        with_ctx(native_space, native_is_model, |ctx| {
+            let block_path: Arc<[String]> = Arc::default();
+            let leaf = LeafVisitCtx { space: leaf_space, ..make_leaf(&block_path) };
+            let is_paper = !ctx.leaf_in_model_space(&leaf);
+            let out = fallback_decoded_renderable(&dec, 100.0, &leaf, is_paper);
+            assert_eq!(out.texts.len(), 1);
+            out.texts[0].height
+        })
+    }
+
+    #[test]
+    fn custom_entity_space_follows_model_block_record_not_tab_label() {
+        // Localized model tabs (zh-CN, es, de) and the canonical label all keep model heights.
+        for name in ["Model", "MODEL", "模型", "Modelo", "Modell"] {
+            assert_eq!(fallback_height(name, true, name), 350.0, "model tab {name}");
+        }
+        // A paper tab that a writer labelled "Model" is still paper space.
+        assert_eq!(fallback_height("Model", false, "Model"), 3.5);
+        assert_eq!(fallback_height("model", false, "model"), 3.5);
+        // Viewport-projected model geometry inside a paper build stays on the paper path,
+        // even when the paper tab itself is called "Model".
+        assert_eq!(fallback_height("Layout1", false, "Layout1:VP2"), 3.5);
+        assert_eq!(fallback_height("Model", false, "Model:VP2"), 3.5);
+        // A leaf outside the native model space never inherits model identity by label.
+        assert_eq!(fallback_height("模型", true, "Model"), 3.5);
+        assert_eq!(fallback_height("模型", true, "模型:VP2"), 3.5);
     }
 }

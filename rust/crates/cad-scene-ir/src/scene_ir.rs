@@ -65,7 +65,7 @@ mod arc_metric;
 mod contour_identity;
 pub mod shallow;
 use arc_metric::ArcMetric;
-use leaf_visit::LeafVisitCtx;
+use leaf_visit::{LeafVisitCtx, NativeSpace};
 pub use cad_kernel::SortOrderIndex;
 pub use xclip::*;
 pub use layer_table::*;
@@ -186,7 +186,7 @@ impl<'a> PreparedSceneXref<'a> {
 
 struct BuildCtx<'a> {
     window: Option<&'a QueryWindow>,
-    native_space: &'a str,
+    native_space: NativeSpace<'a>,
     doc: &'a CadDocument,
     placements: spatial::Placements,
     definitions: &'a mut spatial::Definitions,
@@ -860,7 +860,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
         let mut probe_issues = Vec::new();
         let probe_ctx = BuildCtx {
             window: effective_window,
-            native_space: "",
+            native_space: leaf_visit::NO_NATIVE_SPACE,
             doc,
             placements: Default::default(),
             definitions: &mut probe_defs,
@@ -1388,7 +1388,7 @@ fn build_scene_with_diagnostics(
     let root_anno_scale = crate::host_active_annotation_scale_name(doc);
     let mut ctx = BuildCtx {
         window,
-        native_space: &raw_layout,
+        native_space: NativeSpace { name: &raw_layout, is_model },
         doc,
         model_clips: &mut model_clips,
         placements: Default::default(),
