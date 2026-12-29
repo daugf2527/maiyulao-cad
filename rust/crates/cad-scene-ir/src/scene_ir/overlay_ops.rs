@@ -246,7 +246,7 @@ fn bbox_center_of_points<'a>(pts: impl Iterator<Item = &'a [f64; 2]>) -> Option<
     Some((origin, diag))
 }
 
-fn clean_local_ring(ring: &[[f64; 2]], origin: [f64; 2], eps: f64, want_ccw: bool) -> Vec<[f64; 2]> {
+fn clean_local_ccw_ring(ring: &[[f64; 2]], origin: [f64; 2], eps: f64) -> Vec<[f64; 2]> {
     let [ox, oy] = origin;
     let mut local: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
     for &[x, y] in ring {
@@ -272,10 +272,7 @@ fn clean_local_ring(ring: &[[f64; 2]], origin: [f64; 2], eps: f64, want_ccw: boo
     if local.len() < 3 {
         return Vec::new();
     }
-    let signed = contour_signed_area(&local);
-    if want_ccw && signed < 0.0 {
-        local.reverse();
-    } else if !want_ccw && signed > 0.0 {
+    if contour_signed_area(&local) < 0.0 {
         local.reverse();
     }
     local
@@ -373,7 +370,7 @@ pub fn offset_closed_polygon_i_overlay(
         });
     };
     let eps = (diag * 1e-11).max(1e-12);
-    let local = clean_local_ring(ring, origin, eps, true);
+    let local = clean_local_ccw_ring(ring, origin, eps);
     if local.len() < 3 {
         return Ok(OffsetContoursResult {
             contours: Vec::new(),
@@ -463,33 +460,8 @@ pub fn boolean_polygons_i_overlay(
     };
     let eps = (diag * 1e-11).max(1e-12);
 
-    let mut subj_rings: Vec<Vec<[f64; 2]>> = Vec::new();
-    for p in subjects {
-        let ext = clean_local_ring(&p.exterior, origin, eps, true);
-        if ext.len() >= 3 {
-            subj_rings.push(ext);
-            for h in &p.holes {
-                let hole = clean_local_ring(h, origin, eps, false);
-                if hole.len() >= 3 {
-                    subj_rings.push(hole);
-                }
-            }
-        }
-    }
-    let mut clip_rings: Vec<Vec<[f64; 2]>> = Vec::new();
-    for p in clips {
-        let ext = clean_local_ring(&p.exterior, origin, eps, true);
-        if ext.len() >= 3 {
-            clip_rings.push(ext);
-            for h in &p.holes {
-                let hole = clean_local_ring(h, origin, eps, false);
-                if hole.len() >= 3 {
-                    clip_rings.push(hole);
-                }
-            }
-        }
-    }
-
+    let subj_rings = material_rings(subjects, origin, eps)?;
+    let clip_rings = material_rings(clips, origin, eps)?;
     let empty = match op {
         PolygonBoolOp::Intersection => subj_rings.is_empty() || clip_rings.is_empty(),
         PolygonBoolOp::Difference => subj_rings.is_empty(),
@@ -523,6 +495,41 @@ pub fn boolean_polygons_i_overlay(
         area,
         perimeter,
     })
+}
+
+/// Resolve each exterior against the union of its own holes. Flattening raw
+/// holes first lets negative winding become material or cancel a sibling.
+fn material_rings(
+    polygons: &[OverlayPolygon],
+    origin: [f64; 2],
+    eps: f64,
+) -> Result<Vec<Vec<[f64; 2]>>, CadError> {
+    let mut rings = Vec::with_capacity(polygons.len());
+    for polygon in polygons {
+        let exterior = clean_local_ccw_ring(&polygon.exterior, origin, eps);
+        if exterior.is_empty() {
+            continue;
+        }
+        let holes: Vec<_> = polygon.holes.iter()
+            .map(|h| clean_local_ccw_ring(h, origin, eps))
+            .filter(|h| !h.is_empty())
+            .collect();
+        if holes.is_empty() {
+            rings.push(exterior);
+            continue;
+        }
+        // All clips wind alike. Difference emits CCW shells and CW holes,
+        // including every component when a cut splits the exterior.
+        // Keep the grid within the existing cleanup tolerance. A full
+        // i64 grid can stall on near-collinear clips, while i32 loses thin cuts.
+        let scale = 2_f64.powf(-eps.log2().floor());
+        let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip_fixed_scale_custom(
+            &exterior, &holes, Default::default(), SINGLE_THREAD_OVERLAY_SOLVER, scale,
+        ).map_err(|e| CadError::runtime(format!("Cannot scale polygon holes: {e:?}")))?;
+        let shapes = overlay.overlay(OverlayRule::Difference, FillRule::NonZero);
+        rings.extend(shapes.into_iter().flatten());
+    }
+    Ok(rings)
 }
 
 /// PDF path-painting fill rule (ISO 32000-2:2020 §8.5.3.3).
@@ -720,6 +727,9 @@ fn nested_orientation_alternates(rings: &[Vec<[f64; 2]>], boxes: &[[f64; 4]]) ->
     }
     true
 }
+
+#[cfg(test)]
+mod hole_tests;
 
 #[cfg(test)]
 mod tests {
@@ -958,5 +968,9 @@ mod tests {
         );
         assert!(t0.elapsed() < std::time::Duration::from_secs(1), "took {:?}", t0.elapsed());
         assert!(out.net_area.is_finite());
+
+        let polygon = OverlayPolygon { exterior: subj, holes: clips };
+        let cut = boolean_polygons_i_overlay(PolygonBoolOp::Union, &[polygon], &[]).unwrap();
+        assert!(cut.area.is_finite());
     }
 }
