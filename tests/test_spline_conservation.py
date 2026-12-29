@@ -253,3 +253,77 @@ def test_nested_array_source_to_world(tmp_path, normal):
         bounds = np.array(row["bbox"]).reshape(2, 2)
         assert (xy.min(axis=0) >= bounds[0]-1e-10).all()
         assert (xy.max(axis=0) <= bounds[1]+1e-10).all()
+
+
+def _alternating_loop(space, waves, layer="S"):
+    # Uniform cubic B-spline whose control Y alternates: when axis aligned,
+    # every Y extremum sits on an inner knot, i.e. on a Bezier span end.
+    controls = [(i, 8. if i % 2 else -8.) for i in range(waves)] + [(waves - 1., -20.), (0., -20.)]
+    count, degree = len(controls), 3
+    knots = [0.]*(degree + 1) + [i/(count - degree) for i in range(1, count - degree)] + [1.]*(degree + 1)
+    spline = space.add_spline(dxfattribs={"layer": layer})
+    spline.dxf.degree = degree
+    spline.control_points = controls
+    spline.knots = knots
+    space.add_line(controls[-1], controls[0], dxfattribs={"layer": layer})
+    return spline
+
+
+def _dense_shoelace(spline):
+    # Independent reference: 200k-point polygon of the analytic curve plus the closing LINE.
+    xy = np.array(list(spline.construction_tool().points(np.linspace(0., 1., 200001))))[:, :2]
+    x, y = xy[:, 0], xy[:, 1]
+    return 0.5*abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+@pytest.mark.parametrize("waves", [5, 20])
+@pytest.mark.parametrize("transform", [
+    "identity", "quarter", "rot0.4", "rot1.35", "rot1.5", "mirror_x", "mirror_y",
+    "translate", "far", "tiny", "huge", "nested",
+])
+def test_spline_loop_area_is_rigid_motion_invariant(tmp_path, waves, transform):
+    """#999: an extremum on a knot must not leave a roundoff-length chord that
+    noding drops, which degraded the face to the sampled (low) polygon area."""
+    from ezdxf.math import Matrix44
+
+    reference_doc = ezdxf.new("R2010")
+    reference = _alternating_loop(reference_doc.modelspace(), waves)
+    exact = _dense_shoelace(reference)
+    curve = list(reference.construction_tool().approximate(200000))
+    perimeter = sum(a.distance(b) for a, b in zip(curve, curve[1:])) + curve[-1].distance(curve[0])
+
+    doc = ezdxf.new("R2010")
+    scale = {"tiny": 1e-6, "huge": 1e6}.get(transform, 1.)
+    matrix = {
+        "identity": Matrix44(),
+        "quarter": Matrix44.z_rotate(math.pi/2),
+        "rot0.4": Matrix44.z_rotate(.4),
+        "rot1.35": Matrix44.z_rotate(1.35),
+        "rot1.5": Matrix44.z_rotate(1.5),
+        "mirror_x": Matrix44.scale(-1, 1, 1),
+        "mirror_y": Matrix44.scale(1, -1, 1),
+        "translate": Matrix44.translate(.123, .456, 0),
+        "far": Matrix44.translate(1e6, -2e6, 0),
+        "tiny": Matrix44.scale(scale, scale, 1),
+        "huge": Matrix44.scale(scale, scale, 1),
+    }.get(transform)
+    if transform == "nested":
+        # Axis-aligned source inside two block levels, each a quarter turn.
+        inner = doc.blocks.new("INNER")
+        _alternating_loop(inner, waves, layer="0")
+        outer = doc.blocks.new("OUTER")
+        outer.add_blockref("INNER", (3, 4), dxfattribs={"rotation": 90})
+        doc.modelspace().add_blockref("OUTER", (-50, 25), dxfattribs={"rotation": 270, "layer": "S"})
+    else:
+        space = doc.modelspace()
+        _alternating_loop(space, waves)
+        for entity in space:
+            entity.transform(matrix)
+    path = tmp_path / f"wave{waves}_{transform}.dxf"
+    doc.saveas(path)
+    result = cli("loops", path)
+    assert result["total"] == 1
+    row, = result["loops"]
+    assert row["measurement"]["area_method"] == "integrated_edges"
+    assert row["area"] == pytest.approx(exact*scale*scale, rel=1e-6)
+    assert row["perimeter"] == pytest.approx(perimeter*scale, rel=1e-6)

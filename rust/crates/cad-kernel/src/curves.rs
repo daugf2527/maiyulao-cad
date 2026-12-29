@@ -215,6 +215,16 @@ impl SplineMap {
     }
 }
 
+/// Forward error bound of evaluating or subdividing a degree-n Bernstein
+/// polynomial: de Casteljau and Horner-Bernstein both stay within
+/// `γ(2n)·Σ|b_i|B_i(t) <= 2n·ε·max|b_i|` (Farouki & Rajan 1987, Higham §5),
+/// and the monotone piece is evaluated once more after subdivision.
+/// Two samples closer than this cannot be distinguished as curve points.
+fn bernstein_roundoff(controls: impl Iterator<Item = (f64, f64)>, degree: usize) -> f64 {
+    let magnitude = controls.fold(0.0, |m: f64, (x, y)| m.max(x.abs()).max(y.abs()));
+    (4 * degree.max(1)) as f64 * f64::EPSILON * magnitude
+}
+
 fn lerp_parameter(a: f64, b: f64, t: f64) -> f64 {
     if t == 0. {
         a
@@ -243,6 +253,8 @@ pub struct SplineTrace {
     basis: SplineBasis,
     integral_origin: Point,
     integral_end: Point,
+    /// Vertices of the part before the current span, and the span's roundoff.
+    span_floor: (usize, f64),
 }
 
 /// Projected Bézier controls in traversal order. Each entry is (x,y,z,w), with
@@ -279,6 +291,41 @@ impl SplineTrace {
         part.points.push(point);
         self.point_count += 1;
         Ok(())
+    }
+
+
+
+    /// Append one sample of the current span (`span_floor`: the vertex count
+    /// of the part when the span began, and its Bernstein roundoff). A
+    /// sample inside the evaluation roundoff of the previous vertex is the
+    /// same curve point: a chord between them has no length
+    /// and only exists for some orientations (an extremum root landing on a
+    /// span end, or a flattening sample rounding onto it). Such a chord is
+    /// merged away by noding and breaks the vertex/parameter correspondence
+    /// of the integrated walk. The terminal parameter wins over a sample of
+    /// this span so the exact Bezier endpoint is kept; otherwise the earlier
+    /// vertex is kept.
+    fn append_sample(&mut self, point: Vector3, t: f64, projected: bool) -> CurveResult<()> {
+        if self.metric_only {
+            return self.append(point, t, projected);
+        }
+        let (floor, roundoff) = self.span_floor;
+        let display_only = self.display_only;
+        let part = self.parts.last_mut().ok_or("spline_missing_part")?;
+        if let Some(last) = part.points.last() {
+            if (point.x - last.x).abs() <= roundoff && (point.y - last.y).abs() <= roundoff {
+                if t != 1.0 || part.points.len() <= floor {
+                    return Ok(());
+                }
+                part.points.pop();
+                if !display_only {
+                    part.parameters.ends.pop();
+                    part.parameters.projected.pop();
+                }
+                self.point_count -= 1;
+            }
+        }
+        self.append(point, t, projected)
     }
 
     fn start(&mut self, point: Vector3) -> CurveResult<()> {
@@ -346,14 +393,14 @@ impl SplineTrace {
                                 }
                                 lerp_parameter(range.start, range.end, t)
                             };
-                            result = self.append(Vector3::new(prev.x, prev.y, z), u, true);
+                            result = self.append_sample(Vector3::new(prev.x, prev.y, z), u, true);
                         }
                     }
                 }
             });
             result?;
             if let Some(p) = pending {
-                self.append(Vector3::new(p.x, p.y, z), range.end, false)?;
+                self.append_sample(Vector3::new(p.x, p.y, z), range.end, false)?;
             }
         }
         Ok(())
@@ -418,7 +465,7 @@ impl SplineTrace {
             {
                 self.rational_extrema(controls, range)?;
             }
-            return self.append(b, range[1], false);
+            return self.append_sample(b, range[1], false);
         }
         if depth == MAX_DEPTH {
             return Err("spline_depth_budget");
@@ -475,7 +522,7 @@ impl SplineTrace {
                     net[i] = net[i].blend(net[i+1], t)?;
                 }
             }
-            self.append(net[0].0, u, false)?;
+            self.append_sample(net[0].0, u, false)?;
             prev = u;
         }
         Ok(())
@@ -511,6 +558,10 @@ impl SplineTrace {
             self.start(first.0)?;
         }
         let part = self.parts.last_mut().ok_or("spline_missing_part")?;
+        self.span_floor = (
+            part.points.len(),
+            bernstein_roundoff(controls.iter().map(|p| (p.0.x, p.0.y)), controls.len() - 1),
+        );
         let map = &mut part.parameters;
         let a = xy(first.0);
         let b = xy(controls[controls.len()-1].0);
@@ -1441,6 +1492,90 @@ mod tests {
             .sum()
     }
 
+    /// #999: an extremum root on a knot (t≈4e-17) or a flattening sample that
+    /// rounds onto a span end must not leave a roundoff-length chord. Noding
+    /// drops such a chord and the face loses its integrated area.
+    #[test]
+    fn extrema_on_knots_leave_no_roundoff_chord() {
+        fn uniform_knots(count: usize) -> Vec<f64> {
+            let mut knots = vec![0.; 4];
+            knots.extend((1..count - 3).map(|i| i as f64 / (count - 3) as f64));
+            knots.extend([1.; 4]);
+            knots
+        }
+        fn check(controls: Vec<Vector3>, weights: Option<Vec<f64>>) -> usize {
+            let count = controls.len();
+            let roundoff = 12. * f64::EPSILON
+                * controls.iter().fold(0., |m: f64, p| m.max(p.x.abs()).max(p.y.abs()));
+            let (first, last) = (controls[0], controls[count - 1]);
+            let mut sp = Spline::from_control_points(3, controls);
+            sp.knots = uniform_knots(count);
+            if let Some(w) = weights {
+                sp.weights = w;
+            }
+            let trace = trace_spline(&sp, |p| p).unwrap();
+            assert_eq!(trace.parts.len(), 1);
+            let part = &trace.parts[0];
+            let map = &part.parameters;
+            assert_eq!(part.points.first(), Some(&first));
+            assert_eq!(part.points.last(), Some(&last));
+            assert_eq!(map.ends.len() + 1, part.points.len());
+            assert_eq!(map.ends.len(), map.projected.len());
+            for (k, w) in part.points.windows(2).enumerate() {
+                assert!(
+                    (w[1].x - w[0].x).abs().max((w[1].y - w[0].y).abs()) > roundoff,
+                    "roundoff chord {k}: {:?} -> {:?}", w[0], w[1],
+                );
+            }
+            // Local parameters increase strictly inside every span.
+            for (i, span) in map.spans.iter().enumerate() {
+                let end = map.spans.get(i + 1).map_or(map.ends.len(), |s| s.first_chord);
+                let local = &map.ends[span.first_chord..end];
+                assert!(local.first().is_some_and(|&t| t > 0.));
+                assert!(local.windows(2).all(|p| p[0] < p[1]), "{local:?}");
+                assert_eq!(local.last(), Some(&1.));
+            }
+            part.points.len()
+        }
+        for waves in [5usize, 8, 20] {
+            let base: Vec<_> = (0..waves)
+                .map(|i| (i as f64, if i % 2 == 1 { 8. } else { -8. }))
+                .chain([(waves as f64 - 1., -20.), (0., -20.)])
+                .collect();
+            let placed = |angle: f64, scale: f64, shift: f64| {
+                let (s, c) = angle.sin_cos();
+                base.iter()
+                    .map(|&(x, y)| Vector3::new(
+                        (x * c - y * s) * scale + shift, (x * s + y * c) * scale - 2. * shift, 0.,
+                    ))
+                    .collect::<Vec<_>>()
+            };
+            // Axis aligned (every Y extremum on a knot), a quarter turn, a
+            // mirror, sub-micron and kilometre scales, and a far placement.
+            let axis = check(placed(0., 1., 0.), None);
+            assert_eq!(check(placed(0., 1e-6, 0.), None), axis);
+            assert_eq!(check(placed(0., 1e6, 0.), None), axis);
+            check(placed(std::f64::consts::FRAC_PI_2, 1., 0.), None);
+            check(base.iter().map(|&(x, y)| Vector3::new(-x, y, 0.)).collect(), None);
+            check(placed(0., 1., 1e6), None);
+            for k in 0..64 {
+                check(placed(std::f64::consts::TAU * k as f64 / 64., 1., 0.), None);
+            }
+            // Weighted spans reach the same roots through rational_extrema.
+            let weights = (0..base.len()).map(|i| 1. + (i % 3) as f64 * 0.5).collect();
+            check(placed(0., 1., 0.), Some(weights));
+        }
+        // Exact controls of ezdxf's 1.5 rad rotation: the flattening sample
+        // two ulps before the span end used to survive as its own vertex.
+        let rotated = [
+            (7.979959892832436, -0.5658976133416233), (-7.909222691164732, 1.5633925999456777),
+            (8.121434296167841, 1.4290923598664858), (-7.767748287829327, 3.5583825731537866),
+            (8.262908699503248, 3.4240823330745944), (20.232848538751902, 2.5752359130621594),
+            (19.94989973208109, -1.4147440333540582),
+        ];
+        check(rotated.iter().map(|&(x, y)| Vector3::new(x, y, 0.)).collect(), None);
+    }
+
     #[test]
     fn narrow_and_reparameterized_spans_retain_extrema_and_length() {
         let mut sp = Spline::from_control_points(
@@ -1889,3 +2024,4 @@ mod tests {
         assert!(eval_hatch_spline_edge_2d(&edge(17)).is_empty());
     }
 }
+
