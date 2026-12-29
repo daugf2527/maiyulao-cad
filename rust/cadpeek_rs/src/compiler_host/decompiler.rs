@@ -834,7 +834,8 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
             } else {
                 0.0
             };
-            let rot_opt = match finite_parameter(m.rotation.to_degrees().rem_euclid(360.0)) {
+            // A DWG MTEXT keeps its direction only in the X axis, so read the loaded baseline.
+            let rot_opt = match finite_parameter(cad_kernel::mtext_rotation(m).to_degrees().rem_euclid(360.0)) {
                 Some(deg) if deg != 0.0 && deg < 360.0 => format!(", rotation: {}", fmt_num(deg)),
                 _ => String::new(),
             };
@@ -1701,7 +1702,7 @@ fn emit_single_entity(
                     "handle": handle, "type": "mtext", "layer": raw_layer,
                     "at": [m.insertion_point.x, m.insertion_point.y],
                     "value": m.value, "height": m.height, "width": m.rectangle_width,
-                    "rotation_deg": m.rotation.to_degrees(),
+                    "rotation_deg": cad_kernel::mtext_rotation(m).to_degrees(),
                 });
                 let st = m.style.trim();
                 if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {

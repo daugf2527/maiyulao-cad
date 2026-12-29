@@ -674,7 +674,8 @@ fn presentation_detail(
             }),
             acadrust::EntityType::MText(t) => json!({
                 "value":t.value, "normal":point(t.normal), "height":t.height,
-                "insertion_wcs":point(t.insertion_point), "rotation_rad":t.rotation,
+                "insertion_wcs":point(t.insertion_point),
+                "rotation_rad":crate::mtext_layout::mtext_rotation(t),
             }),
             acadrust::EntityType::Dimension(d) => json!({
                 "text_override":d.base().text, "normal":point(d.base().normal),

@@ -3360,6 +3360,84 @@ return dec.code;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Decompile one MTEXT and return its `d.mtext(...)` line and its entities JSON record.
+    fn decompile_single_mtext(rotation_deg: f64, axis: Option<acadrust::Vector3>) -> (String, serde_json::Value) {
+        let mut doc = acadrust::CadDocument::new();
+        let mut m = acadrust::entities::MText::new();
+        m.value = "NOTE".into();
+        m.height = 2.5;
+        m.rectangle_width = 30.0;
+        m.insertion_point = acadrust::Vector3::new(10.0, 20.0, 0.0);
+        m.rotation = rotation_deg.to_radians();
+        m.dwg_x_direction = axis;
+        doc.add_entity(acadrust::EntityType::MText(Box::new(m))).expect("add mtext");
+        let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .expect("scene");
+        let out = super::decompiler::decompile_document_with_opts(
+            &doc,
+            &scene,
+            "test",
+            super::decompiler::DecompileOpts::default(),
+        );
+        let code = out["code"].as_str().expect("decompiled code");
+        let line = code
+            .lines()
+            .find(|l| l.starts_with("d.mtext(") && l.contains("\"NOTE\""))
+            .unwrap_or_else(|| panic!("no mtext line: {code}"))
+            .to_owned();
+        let rec = out["entities"]
+            .as_array()
+            .expect("entities")
+            .iter()
+            .find(|r| r["type"] == "mtext")
+            .cloned()
+            .unwrap_or_else(|| panic!("no mtext record: {out}"));
+        (line, rec)
+    }
+
+    fn rec_rotation_deg(rec: &serde_json::Value) -> f64 {
+        rec["rotation_deg"].as_f64().expect("rotation_deg").rem_euclid(360.0)
+    }
+
+    /// The `rotation` option of a decompiled `d.mtext(...)` line, if it has one.
+    fn line_rotation_deg(line: &str) -> Option<f64> {
+        let rest = line.split(", rotation: ").nth(1)?;
+        let end = rest.find(|c: char| c == ',' || c == ' ' || c == '}').unwrap_or(rest.len());
+        Some(rest[..end].parse().unwrap_or_else(|e| panic!("bad rotation in {line}: {e}")))
+    }
+
+    fn assert_line_rotation(line: &str, expected_deg: f64) {
+        let got = line_rotation_deg(line).unwrap_or_else(|| panic!("no rotation option: {line}"));
+        assert!((got - expected_deg).abs() < 1e-9, "{line}");
+    }
+
+    #[test]
+    fn decompiler_keeps_the_direction_of_a_dwg_mtext() {
+        // DWG MTEXT: the direction lives only in the X axis and `rotation` is 0.
+        let (line, rec) = decompile_single_mtext(0.0, Some(acadrust::Vector3::new(0.0, 1.0, 0.0)));
+        assert_line_rotation(&line, 90.0);
+        assert!((rec_rotation_deg(&rec) - 90.0).abs() < 1e-9, "{rec}");
+
+        let (s, c) = 210_f64.to_radians().sin_cos();
+        let (line, rec) = decompile_single_mtext(0.0, Some(acadrust::Vector3::new(c, s, 0.0)));
+        assert_line_rotation(&line, 210.0);
+        assert!((rec_rotation_deg(&rec) - 210.0).abs() < 1e-9, "{rec}");
+    }
+
+    #[test]
+    fn decompiler_mtext_direction_falls_back_to_the_angle_and_omits_zero() {
+        // A horizontal DWG axis must not be overridden by a stale angle, and needs no option.
+        let (line, rec) = decompile_single_mtext(40.0, Some(acadrust::Vector3::new(1.0, 0.0, 0.0)));
+        assert_eq!(line_rotation_deg(&line), None, "{line}");
+        assert!(rec_rotation_deg(&rec).abs() < 1e-9, "{rec}");
+        // No usable axis: the DXF angle is still emitted.
+        for axis in [None, Some(acadrust::Vector3::new(0.0, 0.0, 0.0))] {
+            let (line, rec) = decompile_single_mtext(40.0, axis);
+            assert_line_rotation(&line, 40.0);
+            assert!((rec_rotation_deg(&rec) - 40.0).abs() < 1e-9, "{rec}");
+        }
+    }
+
     #[test]
     fn decompiler_keeps_the_base_point_of_referenced_blocks() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_block_base_{}", std::process::id()));
