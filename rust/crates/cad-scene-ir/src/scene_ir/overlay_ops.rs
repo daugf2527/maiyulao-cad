@@ -210,6 +210,75 @@ pub fn polygon_difference_net_and_largest_shell(
     }
 }
 
+/// Outcome of a 2D polygon Boolean intersection `subject ∩ clip`.
+#[derive(Debug, Clone, Default)]
+pub struct IntersectionOutcome {
+    /// Total net positive area of all resulting shapes in CAD drawing units².
+    pub net_area: f64,
+    /// Every resulting shape (`rings[0]` CCW outer ring + `rings[1..]` holes) in world
+    /// coordinates (re-translated by `+origin` after the local-frame overlay).
+    pub shapes: Vec<Vec<Vec<[f64; 2]>>>,
+}
+
+/// Compute `subject ∩ clip` with the same single-threaded `i32` `FloatOverlay` in a local
+/// frame shifted by `-origin` as [`polygon_difference_net_and_largest_shell`], so clipping a
+/// column outline to a room ring shares the difference pass's precision and convergence
+/// guarantees on real (near-collinear, far-from-origin) CAD rings.
+pub fn polygon_intersection_shapes(
+    subj: &[[f64; 2]],
+    clip: &[[f64; 2]],
+    origin: [f64; 2],
+) -> IntersectionOutcome {
+    if !origin[0].is_finite()
+        || !origin[1].is_finite()
+        || !ring_is_finite(subj)
+        || !ring_is_finite(clip)
+    {
+        return IntersectionOutcome::default();
+    }
+    let [ox, oy] = origin;
+    let to_local_ccw = |ring: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        let mut v: Vec<[f64; 2]> = ring.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
+        if contour_signed_area(&v) < 0.0 {
+            v.reverse();
+        }
+        v
+    };
+    let subj_local = to_local_ccw(subj);
+    let clip_local = to_local_ccw(clip);
+    let positive = |r: &[[f64; 2]]| {
+        let a = contour_signed_area(r).abs();
+        a > 0.0 && a.is_finite()
+    };
+    if !positive(&subj_local) || !positive(&clip_local) {
+        return IntersectionOutcome::default();
+    }
+    let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
+        Default::default(),
+        SINGLE_THREAD_OVERLAY_SOLVER,
+        0,
+    );
+    overlay.reinit_with_subj_and_clip(&subj_local, &clip_local);
+    let mut net_area = 0.0_f64;
+    let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    for sh in overlay.overlay(OverlayRule::Intersect, FillRule::NonZero) {
+        if sh.is_empty() || sh[0].len() < 3 {
+            continue;
+        }
+        let a = cad_kernel::geom2d::shape_net_area(&sh);
+        if !(a > 0.0) {
+            continue;
+        }
+        net_area += a;
+        shapes.push(
+            sh.into_iter()
+                .map(|ring| ring.into_iter().map(|p| [p[0] + ox, p[1] + oy]).collect())
+                .collect(),
+        );
+    }
+    IntersectionOutcome { net_area, shapes }
+}
+
 fn validate_ring_coords(ring: &[[f64; 2]], label: &str) -> Result<(), CadError> {
     for (idx, p) in ring.iter().enumerate() {
         if !p[0].is_finite()
@@ -861,6 +930,31 @@ mod tests {
             assert_eq!(shell.len(), 2, "expected outer + 1 hole ring");
             assert!((shell[0][0][0] - offset).abs() <= 10.0 + 1e-4);
         }
+    }
+
+    #[test]
+    fn intersection_clips_straddling_ring_and_rejects_tangent_or_degenerate_inputs() {
+        let room = [[0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0]];
+        for offset in [0.0, 1e9] {
+            let sh = |[x, y]: [f64; 2]| [x + offset, y + offset];
+            let room_s = room.map(sh);
+            // Wall-straddling column (CW on purpose): only the interior half survives.
+            let col = [[-300.0, 3000.0], [-300.0, 3600.0], [300.0, 3600.0], [300.0, 3000.0]].map(sh);
+            let out = polygon_intersection_shapes(&col, &room_s, [offset, offset]);
+            assert!((out.net_area - 300.0 * 600.0).abs() < 1e-3, "offset={offset} area={}", out.net_area);
+            assert_eq!(out.shapes.len(), 1);
+            assert_eq!(out.shapes[0].len(), 1, "a clipped rectangle has no hole ring");
+            assert!(out.shapes[0][0].iter().all(|p| p[0] >= offset - 1e-6));
+            // Exterior-tangent column (shares the wall face only) has no interior overlap.
+            let tangent = [[-600.0, 3000.0], [0.0, 3000.0], [0.0, 3600.0], [-600.0, 3600.0]].map(sh);
+            let t = polygon_intersection_shapes(&tangent, &room_s, [offset, offset]);
+            assert!(t.net_area.abs() < 1e-6 && t.shapes.is_empty(), "tangent={t:?}");
+        }
+        let nan = [[f64::NAN, 0.0], [1.0, 0.0], [1.0, 1.0]];
+        assert!(polygon_intersection_shapes(&nan, &room, [0.0, 0.0]).shapes.is_empty());
+        let flat = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]];
+        assert_eq!(polygon_intersection_shapes(&flat, &room, [0.0, 0.0]).net_area, 0.0);
+        assert!(polygon_intersection_shapes(&room, &room, [f64::INFINITY, 0.0]).shapes.is_empty());
     }
 
     #[test]
