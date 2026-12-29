@@ -1093,6 +1093,9 @@ impl DegradedReasonKind {
         }
     }
 
+    /// Document-wide input defects, independent of the walked scene. Scene-scope defects such as
+    /// `UnresolvedBlockRefs` and `SceneTruncated` are counted per walk and already withdraw net,
+    /// gross and closed areas through the area engine's scene input degradations.
     #[inline]
     pub fn is_doc_completeness(self) -> bool {
         matches!(

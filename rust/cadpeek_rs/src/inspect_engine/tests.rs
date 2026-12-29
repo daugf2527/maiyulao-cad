@@ -250,3 +250,70 @@ fn unresolved_inserts_degrade_vector_outputs_without_discarding_valid_geometry()
     assert_eq!(pdf.total_pages, 1);
     assert!(bytes.starts_with(b"%PDF-"));
 }
+
+/// A missing block definition withholds geometry exactly like a missing XREF, so `measure` and
+/// `audit` must withdraw net, gross and closed areas the same way and keep only the lower bound.
+#[test]
+fn unresolved_inserts_withdraw_areas_like_missing_xrefs() {
+    use acadrust::entities::{LwPolyline, LwVertex};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut areas = Vec::new();
+    for case in ["clean", "missing_block", "missing_xref"] {
+        let mut doc = CadDocument::new();
+        let mut square = LwPolyline::new();
+        square.is_closed = true;
+        square.vertices = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)]
+            .into_iter()
+            .map(|(x, y)| LwVertex::from_coords(x, y))
+            .collect();
+        doc.add_entity(EntityType::LwPolyline(square)).unwrap();
+        if case == "missing_xref" {
+            let mut xr = BlockRecord::new("XR");
+            xr.handle = doc.allocate_handle();
+            xr.flags.is_xref = true;
+            xr.xref_path = "absent_reference.dxf".to_string();
+            doc.block_records.add(xr).unwrap();
+        }
+        let target = if case == "missing_block" { "GONE" } else { "XR" };
+        if case != "clean" {
+            doc.add_entity(EntityType::Insert(Insert::new(target, Vector3::new(20., 0., 0.))))
+                .unwrap();
+        }
+        let path = tmp.path().join(format!("{case}.dxf"));
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let file = path.to_str().unwrap();
+        let stats = crate::stats_impl(file, "Model", false, None, None).unwrap();
+        let audit = crate::topology::audit_impl(file, "Model", false).unwrap();
+        areas.push((
+            case,
+            stats.total_net_area,
+            stats.total_gross_area,
+            stats.total_gross_area_lower_bound,
+            stats.total_closed_area,
+            stats.loops_incomplete,
+            audit.total_net_area_cad,
+            audit.total_gross_area_cad,
+            audit.total_gross_area_cad_lower_bound,
+            audit.loops_incomplete,
+        ));
+    }
+    let exact = Some(100.);
+    assert_eq!(
+        areas[0],
+        ("clean", exact, exact, None, exact, false, exact, exact, None, false)
+    );
+    for case in &areas[1..] {
+        assert_eq!(
+            (case.1, case.2, case.3, case.4, case.5),
+            (None, None, exact, None, true),
+            "measure {}",
+            case.0
+        );
+        assert_eq!(
+            (case.6, case.7, case.8, case.9),
+            (None, None, exact, true),
+            "audit {}",
+            case.0
+        );
+    }
+}

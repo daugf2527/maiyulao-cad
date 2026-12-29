@@ -1104,7 +1104,7 @@ pub(super) struct ViewportRows {
     pub(super) scale: f64,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub(super) struct XrefIssue {
     pub(super) source_document_id: usize,
     pub(super) block_name: String,
