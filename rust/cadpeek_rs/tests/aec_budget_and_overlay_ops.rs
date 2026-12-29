@@ -587,6 +587,46 @@ fn area_cli(dir: &Path, args: &[&str], success: bool) -> Value {
 }
 
 #[test]
+fn sparse_columns_exceed_legacy_count_and_replay_as_holes() {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    for d in [0., 200.] {
+        let (x, y) = (16000. + d, 11000. + d);
+        add_poly(&mut doc, &[(-d, -d), (x, -d), (x, y), (-d, y)], true, "WALL");
+    }
+    for i in 1..=15 {
+        for j in 1..=10 {
+            let (x, y) = (1000. * i as f64, 1000. * j as f64);
+            add_poly(
+                &mut doc,
+                &[(x, y), (x + 500., y), (x + 500., y + 500.), (x, y + 500.)],
+                true,
+                "S-COLUMN",
+            );
+        }
+    }
+    let report = extract_virtual_rooms_from_doc(&doc, "hall.dxf", "Model", false, None).unwrap();
+    assert!(!report.degradation.degraded, "{:?}", report.degradation);
+    assert_eq!(report.virtual_rooms.len(), 1);
+    let room = &report.virtual_rooms[0];
+    assert_eq!(room.area_m2, Some(176. - 150. * 0.25));
+    assert_eq!(room.net_polygons[0].holes.len(), 150);
+    let evidence = room.area_evidence.as_ref().unwrap();
+    assert_eq!(evidence.island_sources.len(), 150);
+    assert_eq!(evidence.replay().polygons, room.net_polygons);
+    let budget = AecRoomsBudget { max_overlay_work: 300, ..Default::default() };
+    let limited = extract_virtual_rooms_from_doc_with_budget(&doc, "hall.dxf", "Model", false, budget).unwrap();
+    assert!(limited.degradation.degraded);
+    assert!(limited.virtual_rooms.is_empty());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    acadrust::DxfWriter::new(&doc).write_to_file(dir.join("hall.dxf")).unwrap();
+    area_cli(dir, &["measure", "hall.dxf", "--rooms", "--net-drawing", "hall.dwg"], true);
+    let replay = area_cli(dir, &["measure", "hall.dwg", "--replay-areas"], true);
+    assert_eq!(replay["areas"][0]["net_polygons"], serde_json::json!(room.net_polygons));
+}
+
+#[test]
 fn pdf_net_evidence_roundtrip_and_stale_page() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

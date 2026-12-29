@@ -554,7 +554,7 @@ pub struct AecRoomsBudget {
     pub max_candidate_faces: usize,
     /// Maximum containment-hierarchy checks across Step 3 DAG construction.
     pub max_containment_checks: u64,
-    /// Maximum clip polygons passed into a single per-face Boolean difference call.
+    /// Optional stricter per-face count limit. By default the work budget bounds input size.
     pub max_clips_per_face: usize,
     /// Total deterministic work budget across all per-face Boolean difference calls.
     pub max_overlay_work: u64,
@@ -571,10 +571,27 @@ impl Default for AecRoomsBudget {
             max_step2_ops: 1_000_000,
             max_candidate_faces: 4_000,
             max_containment_checks: 1_500_000,
-            max_clips_per_face: 128,
+            max_clips_per_face: usize::MAX,
             max_overlay_work: 20_000,
         }
     }
+}
+
+/// Charge each unordered pair of potentially interacting clips exactly once per pass.
+/// Query before inserting so neither self-pairs nor traversal order affect the cost.
+fn overlay_remaining(clips: &[&[[f64; 2]]], remaining: u64) -> Option<u64> {
+    let verts = clips.iter().try_fold(0u64, |n, c| n.checked_add(c.len() as u64))?;
+    let mut left = remaining.checked_sub(1)?.checked_sub(clips.len() as u64)?.checked_sub(verts / 4)?;
+    let mut tree = RTree::new();
+    for clip in clips {
+        let [x0, y0, x1, y1] = poly_bbox(clip);
+        let env = AABB::from_corners([x0, y0], [x1, y1]);
+        for _ in tree.locate_in_envelope_intersecting(env) {
+            left = left.checked_sub(1)?;
+        }
+        tree.insert(Rectangle::from_corners([x0, y0], [x1, y1]));
+    }
+    Some(left)
 }
 
 const NUM_ANGLE_BUCKETS: i32 = 60; // 3° buckets over [0, π)
@@ -3774,7 +3791,7 @@ fn extract_rooms_on_layers_with_budget(
     }
 
     let mut kept_rooms: Vec<KeptRoom> = Vec::new();
-    let mut overlay_work_used = 0u64;
+    let mut remaining = budget.max_overlay_work;
     let mut faces_skipped_clip_cap = 0usize;
     let mut max_clips_seen = 0usize;
     for f in 0..nf {
@@ -3862,46 +3879,43 @@ fn extract_rooms_on_layers_with_budget(
         base_clips.extend_from_slice(&child_polys);
         base_clips.extend_from_slice(&overlapping_strips);
 
-        let overlay_call_cost = |clips: &[&[[f64; 2]]]| -> u64 {
-            let verts: usize = clips.iter().map(|c| c.len()).sum();
-            1 + clips.len() as u64 + (verts as u64 / 4)
-        };
-
         let need_base_pass = !base_clips.is_empty()
-            && (enclosed_islands.is_empty() || child_polys.is_empty());
+            && !enclosed_islands.is_empty() && child_polys.is_empty();
+        let base_len = base_clips.len();
+        let mut all_clips = base_clips;
+        all_clips.extend_from_slice(&enclosed_islands);
+        // Reserve both passes atomically. Never publish an intermediate wall-only result.
+        let after_base = if need_base_pass {
+            overlay_remaining(&all_clips[..base_len], remaining)
+        } else {
+            Some(remaining)
+        };
+        if !all_clips.is_empty() {
+            let Some(left) = after_base.and_then(|r| overlay_remaining(&all_clips, r)) else {
+                crate::cad_trace!("rooms.overlay_exhausted", "face" => f,
+                    "clips" => total_clip_count, "remaining" => remaining);
+                degradation.push(format!(
+                    "virtual_rooms_overlay_budget_exceeded(processed={f},total={nf},budget={})",
+                    budget.max_overlay_work
+                ));
+                break;
+            };
+            remaining = left;
+        }
         let origin = [bb[0], bb[1]];
-        let base = if !need_base_pass {
-            None
+        let area_after_walls_children = if need_base_pass {
+            polygon_difference_components(&cf.pts, &all_clips[..base_len], origin).area
         } else {
-            let cost = overlay_call_cost(&base_clips);
-            if overlay_work_used.saturating_add(cost) > budget.max_overlay_work {
-                degradation.push(format!(
-                    "virtual_rooms_overlay_budget_exceeded(processed={f},total={nf},budget={})",
-                    budget.max_overlay_work
-                ));
-                break;
-            }
-            overlay_work_used = overlay_work_used.saturating_add(cost);
-            Some(polygon_difference_components(&cf.pts, &base_clips, origin))
+            cf.gross_area
         };
-
-        let area_after_walls_children = base.as_ref().map_or(cf.gross_area, |r| r.area);
-        let net = if enclosed_islands.is_empty() {
-            base.unwrap_or_else(|| polygon_difference_components(&cf.pts, &[], origin))
-        } else {
-            let mut all_clips = base_clips;
-            all_clips.extend_from_slice(&enclosed_islands);
-            let cost = overlay_call_cost(&all_clips);
-            if overlay_work_used.saturating_add(cost) > budget.max_overlay_work {
-                degradation.push(format!(
-                    "virtual_rooms_overlay_budget_exceeded(processed={f},total={nf},budget={})",
-                    budget.max_overlay_work
-                ));
-                break;
-            }
-            overlay_work_used = overlay_work_used.saturating_add(cost);
-            polygon_difference_components(&cf.pts, &all_clips, origin)
-        };
+        let net = polygon_difference_components(&cf.pts, &all_clips, origin);
+        let area_after_walls_children = if enclosed_islands.is_empty() {
+            net.area
+        } else { area_after_walls_children };
+        crate::cad_trace!("rooms.overlay", "face" => f, "clips" => total_clip_count,
+            "gross" => cf.gross_area, "net" => net.area, "perimeter" => cf.perim,
+            "children" => child_polys.len(), "walls" => overlapping_strips.len(),
+            "islands" => enclosed_islands.len(), "used" => budget.max_overlay_work - remaining);
 
         let net_area_cad = net.area;
         if net_area_cad < min_room_area_cad {
@@ -3994,6 +4008,7 @@ fn extract_rooms_on_layers_with_budget(
 
     // Build final VirtualRooms with semantic binding
     let mut virtual_rooms: Vec<VirtualRoom> = Vec::with_capacity(kept_rooms.len());
+    let mut ambiguous_groups = 0usize;
     for kr in kept_rooms {
         let bb = kr.bb;
         let centroid = kr.centroid;
@@ -4017,10 +4032,19 @@ fn extract_rooms_on_layers_with_budget(
         }
         inside_texts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
 
-        let name = inside_texts
-            .first()
-            .filter(|t| t.1 > 0)
-            .map(|t| t.0.text.clone());
+        // Distance to a single component cannot resolve competing names for a compound face.
+        let name = inside_texts.first().filter(|t| t.1 > 0).and_then(|best| {
+            if kr.net.polygons.len() > 1 && inside_texts.iter()
+                .any(|other| other.1 == best.1 && other.0.text.trim() != best.0.text.trim())
+            {
+                ambiguous_groups += 1;
+                crate::cad_trace!("rooms.ambiguous_name", "face" => kr.face_index,
+                    "components" => kr.net.polygons.len(), "area" => kr.net_area);
+                None
+            } else {
+                Some(best.0.text.clone())
+            }
+        });
         let mut labels: Vec<String> = Vec::new();
         let mut seen_lbl: HashSet<String> = HashSet::new();
         for (rt, _, _) in &inside_texts {
@@ -4088,6 +4112,9 @@ fn extract_rooms_on_layers_with_budget(
         });
     }
 
+    if ambiguous_groups > 0 {
+        degradation.push(format!("virtual_rooms_ambiguous_compound_names(count={ambiguous_groups})"));
+    }
     let virtual_rooms = if tarch_spaces.is_empty() {
         virtual_rooms
     } else {
@@ -4163,6 +4190,19 @@ pub fn extract_virtual_rooms_rs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_work_counts_touching_pairs_once_in_any_order() {
+        let a = [[0., 0.], [2., 0.], [2., 2.], [0., 2.]];
+        let b = [[2., 1.], [4., 1.], [4., 2.], [2., 2.]];
+        let c = [[3., 1.], [5., 1.], [5., 2.], [3., 2.]];
+        for clips in [[&a[..], &b[..], &c[..]], [&c[..], &a[..], &b[..]]] {
+            // One call, three rings, twelve vertices and two intersecting envelopes.
+            assert_eq!(overlay_remaining(&clips, 9), Some(0));
+            assert_eq!(overlay_remaining(&clips, 8), None);
+        }
+        assert_eq!(overlay_remaining(&[&a[..]; 200], AecRoomsBudget::default().max_overlay_work), None);
+    }
     use acadrust::entities::{Arc, Line, LwPolyline, LwVertex, Text};
     use acadrust::{CadDocument, EntityType, Vector2, Vector3};
 
