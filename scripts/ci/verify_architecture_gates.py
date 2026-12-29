@@ -40,6 +40,9 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        - `[P2-ERROR-CLASSIFY-GUESS-RATCHET]` (#263)
        - `[P2-NO-NEW-SCORE-MAGIC]` (#278)
        - `[P2-PUBLIC-REPO-HYGIENE]` (MIT public hygiene)
+   14. `[P2-WASM-PORTABLE-VM]` (#783): `cad-vm` and its browser probe use no std API that
+       compiles for wasm32-unknown-unknown but panics or returns Unsupported at run time
+       (`std::time::{Instant,SystemTime}`, `std::thread`, `std::fs`, `std::process`, `std::net`, `rayon`).
 """
 from __future__ import annotations
 
@@ -138,12 +141,15 @@ VENDOR_RE = re.compile(r'"[^"]*(?<![A-Za-z0-9])(?:TCH_|TIANZHENG|TARCH|AECC_)[^"
 STR_LIT_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
-_LINE_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|//.*$')
-_STR_LIT_STRIP_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 _TEST_ATTR_RE = re.compile(r"^#\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]$")
+# Every Rust literal that can hide quotes, braces or `//`: raw strings (`r#"…"#`),
+# plain/byte strings, and char/byte literals including `'"'`, `'{'`, `'\''`,
+# `'\x7f'` and `'\u{1F600}'`. Lifetimes (`'a`) never match: they have no closing quote.
 _RUST_LIT_RE = re.compile(
-    r'r(#+)"[\s\S]*?"\1|r"[^"]*"|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\.|[^\'\\])\''
+    r'r(?P<raw_hashes>#+)"[\s\S]*?"(?P=raw_hashes)|r"[^"]*"|"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\(?:u\{[0-9A-Fa-f_]{1,8}\}|x[0-9A-Fa-f]{2}|[\s\S])|[^'\\\n])'"
 )
+_LINE_COMMENT_OR_LIT_RE = re.compile(rf"{_RUST_LIT_RE.pattern}|//.*$")
 _FN_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?"
     r"(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
@@ -155,17 +161,15 @@ _PROD_LINES_CACHE: dict[Path, tuple[int, int, list[tuple[int, str]], str]] = {}
 def _strip_line_comment(line: str) -> str:
     if "//" not in line:
         return line
-    if '"' not in line:
+    if '"' not in line and "'" not in line:
         return line.split("//", 1)[0]
-    return _LINE_COMMENT_OR_STR_RE.sub(
-        lambda m: m.group(0) if m.group(0).startswith('"') else "", line
-    )
+    return _LINE_COMMENT_OR_LIT_RE.sub(lambda m: "" if m.group(0).startswith("//") else m.group(0), line)
 
 
 def _brace_delta(line: str) -> tuple[int, int]:
     if "{" not in line and "}" not in line:
         return 0, 0
-    s = _STR_LIT_STRIP_RE.sub("", line) if '"' in line else line
+    s = _RUST_LIT_RE.sub("", line) if ('"' in line or "'" in line) else line
     return s.count("{"), s.count("}")
 
 
@@ -180,16 +184,7 @@ def strip_tests_and_comments(text: str) -> list[tuple[int, str]]:
     in_test_attr = False
     skip_brace_depth = 0
     for idx, raw in enumerate(cleaned.splitlines(), 1):
-        if "//" in raw:
-            line = (
-                raw.split("//", 1)[0]
-                if '"' not in raw
-                else _LINE_COMMENT_OR_STR_RE.sub(
-                    lambda m: m.group(0) if m.group(0).startswith('"') else "", raw
-                )
-            )
-        else:
-            line = raw
+        line = _strip_line_comment(raw)
         if skip_brace_depth > 0:
             if "{" in line or "}" in line:
                 opened, closed = _brace_delta(line)
@@ -2123,6 +2118,440 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
     return errors
 
 
+# ---------------------------------------------------------------------------
+# Browser portability of the embedded JS/TS VM (#783)
+# ---------------------------------------------------------------------------
+# `wasm32-unknown-unknown` has no operating system. Rather than removing the
+# APIs, `std` ships stubs that *compile* and then fail at run time: the clock
+# (`Instant::now` / `SystemTime::now`) and `thread::spawn` panic, which a browser
+# reports as `RuntimeError: unreachable`; `std::fs` / `std::process` /
+# `std::net` return `Unsupported`, which degrades silently where the user never
+# sees a log. `cargo check --target wasm32-unknown-unknown` therefore cannot
+# catch these regressions. #823 found exactly this trap in `preflight_source`
+# and moved the VM to `web_time`; this gate keeps that phase-0 conclusion from
+# rotting. The browser host passes bytes in and out, so the VM itself must never
+# reach for the OS.
+WASM_PORTABLE_SOURCE_ROOTS = (
+    "rust/crates/cad-vm/src",
+    "rust/crates/cad-vm/examples/wasm_probe",
+)
+# Path prefix -> what happens on wasm32-unknown-unknown and what to use instead.
+WASM_UNSUPPORTED_PATHS: dict[str, str] = {
+    "std::time::Instant": "panics (time not implemented); use `web_time::Instant`",
+    "std::time::SystemTime": "panics (time not implemented); use `web_time::SystemTime`",
+    "std::time::UNIX_EPOCH": "only meaningful with the panicking clock; use `web_time::UNIX_EPOCH`",
+    "std::thread": "threads are unavailable (spawn panics, sleep traps); keep the VM single-threaded",
+    "std::fs": "returns Unsupported in the browser; take bytes from the host instead",
+    "std::process": "returns Unsupported in the browser",
+    "std::net": "returns Unsupported in the browser",
+    "rayon": "needs threads, unavailable on wasm32-unknown-unknown",
+}
+
+
+def _split_top_level(tree: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    for ch in tree:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def expand_use_tree(tree: str, prefix: str = "") -> list[tuple[str, str]]:
+    """Expand a Rust `use` tree into `(full_path, bound_name)` pairs.
+
+    `std::{time::{self as t, Instant}, fs}` yields
+    `[("std::time", "t"), ("std::time::Instant", "Instant"), ("std::fs", "fs")]`.
+    A glob binds `*`.
+    """
+    tree = re.sub(r"\s+", " ", tree).strip()
+    if tree.startswith("::"):
+        tree = tree[2:].strip()
+    brace = tree.find("{")
+    if brace != -1 and tree.endswith("}"):
+        head = tree[:brace].strip().rstrip(":").strip()
+        base = "::".join(p for p in (prefix, head) if p)
+        out: list[tuple[str, str]] = []
+        for part in _split_top_level(tree[brace + 1 : -1]):
+            out.extend(expand_use_tree(part, base))
+        return out
+    alias = None
+    m = re.match(r"^(.*?)\s+as\s+(\w+)$", tree)
+    if m:
+        tree, alias = m.group(1).strip(), m.group(2)
+    segs = [s.strip() for s in tree.split("::") if s.strip()]
+    if segs and segs[-1] == "self":
+        segs = segs[:-1]
+    full = "::".join(p for p in (prefix, "::".join(segs)) if p)
+    name = alias or (full.rsplit("::", 1)[-1] if full else "")
+    if segs and segs[-1] == "*":
+        full, name = full[: -len("::*")], "*"
+    return [(full, name)]
+
+
+_WASM_USE_RE = re.compile(r"\buse\s+([^;]+);")
+_WASM_QUALIFIED_RE = re.compile(r"(?<![\w:])(?:::)?((?:std|rayon)(?:\s*::\s*[A-Za-z_]\w*)+)")
+_WASM_ROOT_CRATES = ("std", "rayon")
+# Item kinds whose definition in the scanned file shadows a glob-imported name.
+_WASM_LOCAL_ITEM_RE = re.compile(
+    r"\b(?:struct|enum|union|type|trait|mod|fn|const|static)\s+([A-Za-z_]\w*)\b|\bmacro_rules!\s*([A-Za-z_]\w*)"
+)
+# One token of Rust source the masker must not look inside: a literal or a line comment.
+# A block comment is opened here and closed by hand, because Rust block comments nest.
+_RUST_MASK_TOKEN_RE = re.compile(rf"(?P<lit>{_RUST_LIT_RE.pattern})|(?P<line>//[^\n]*)|(?P<block>/\*)")
+_RUST_BLOCK_EDGE_RE = re.compile(r"/\*|\*/")
+
+
+def _blank(span: str) -> str:
+    return "".join("\n" if ch == "\n" else " " for ch in span)
+
+
+def mask_rust_source(text: str) -> str:
+    """Blank comments and literals in Rust `text`, keeping every offset and line break.
+
+    One left-to-right scan decides what is code, so `"//"` stays a string, a
+    `"` inside a comment or a char literal (`'"'`) never opens a string, raw and
+    byte strings (`r#"…"#`, `b"…"`) are understood, and nested block comments
+    (`/* /* */ */`) are closed at the right `*/`. Lifetimes (`'a`) stay code.
+    """
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _RUST_MASK_TOKEN_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.start()])
+        end = m.end()
+        if m.group("block") is not None:
+            depth = 1
+            while depth and end < n:
+                edge = _RUST_BLOCK_EDGE_RE.search(text, end)
+                if edge is None:
+                    end = n
+                    break
+                depth += 1 if edge.group(0) == "/*" else -1
+                end = edge.end()
+        out.append(_blank(text[m.start() : end]))
+        pos = end
+    return "".join(out)
+
+
+# --- `#[cfg(...)]` evaluation for wasm32-unknown-unknown ---------------------
+# Three-valued: True / False on this target, None when it depends on something
+# the gate cannot know (features, debug_assertions, ...). Only an item whose
+# predicate is definitely False is dropped, so anything uncertain stays scanned.
+_WASM_CFG_KEY_VALUES: dict[str, str] = {
+    "target_arch": "wasm32",
+    "target_family": "wasm",
+    "target_os": "unknown",
+    "target_vendor": "unknown",
+    "target_pointer_width": "32",
+}
+_WASM_CFG_FLAGS: dict[str, bool] = {"test": False, "unix": False, "windows": False, "wasm": True}
+_CFG_TOKEN_RE = re.compile(r'\s*(?:([A-Za-z_]\w*)|("(?:\\.|[^"\\])*")|([=(),]))')
+
+
+def _tokenize_cfg(expr: str) -> list[str] | None:
+    toks: list[str] = []
+    pos = 0
+    expr = expr.rstrip()
+    while pos < len(expr):
+        m = _CFG_TOKEN_RE.match(expr, pos)
+        if m is None:
+            return None
+        toks.append(m.group(m.lastindex or 0))
+        pos = m.end()
+    return toks
+
+
+def eval_cfg_on_wasm(expr: str) -> bool | None:
+    """Evaluate a `cfg(...)` predicate body for a non-test wasm32-unknown-unknown build."""
+    toks = _tokenize_cfg(expr)
+    if not toks:
+        return None
+    i = 0
+
+    def parse() -> bool | None:
+        nonlocal i
+        if i >= len(toks) or not re.fullmatch(r"[A-Za-z_]\w*", toks[i]):
+            raise ValueError("expected a cfg predicate")
+        name = toks[i]
+        i += 1
+        if i < len(toks) and toks[i] == "(":
+            i += 1
+            args: list[bool | None] = []
+            while i < len(toks) and toks[i] != ")":
+                args.append(parse())
+                if i < len(toks) and toks[i] == ",":
+                    i += 1
+            if i >= len(toks):
+                raise ValueError("unclosed cfg group")
+            i += 1
+            if name == "not":
+                if len(args) != 1:
+                    raise ValueError("not() takes one predicate")
+                return None if args[0] is None else not args[0]
+            if name == "all":
+                return False if False in args else (True if all(a is True for a in args) else None)
+            if name == "any":
+                return True if True in args else (False if all(a is False for a in args) else None)
+            raise ValueError(f"unknown cfg combinator {name}")
+        if i < len(toks) and toks[i] == "=":
+            if i + 1 >= len(toks) or not toks[i + 1].startswith('"'):
+                raise ValueError("cfg key without a string value")
+            value = toks[i + 1][1:-1]
+            i += 2
+            expected = _WASM_CFG_KEY_VALUES.get(name)
+            return None if expected is None else value == expected
+        return _WASM_CFG_FLAGS.get(name)
+
+    try:
+        result = parse()
+    except ValueError:
+        return None
+    return result if i == len(toks) else None
+
+
+_ATTR_START_RE = re.compile(r"#\s*(!?)\s*\[")
+_ATTR_BODY_RE = re.compile(r"^\s*([A-Za-z_][\w:]*)\s*(?:\((.*)\))?\s*$", re.S)
+_CLOSERS = {")": "(", "]": "[", "}": "{"}
+
+
+def _match_bracket(code: str, open_at: int) -> int:
+    """Index just past the bracket matching `code[open_at]`, or `len(code)` when unbalanced."""
+    depth = 0
+    for j in range(open_at, len(code)):
+        ch = code[j]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return len(code)
+
+
+def _attr_is_off_on_wasm(body: str) -> bool:
+    m = _ATTR_BODY_RE.match(body)
+    if m is None:
+        return False
+    path, args = m.group(1), m.group(2)
+    if args is None:
+        # `#[test]`, `#[tokio::test]`, `#[bench]` only exist in test/bench builds.
+        return path.rsplit("::", 1)[-1] in ("test", "bench")
+    return path == "cfg" and eval_cfg_on_wasm(args) is False
+
+
+def _item_end(code: str, start: int) -> int:
+    """End of the item, statement, field or arm that begins at `start` (attributes already skipped).
+
+    It ends at `;` or `,` outside any bracket, right after its first top-level
+    `{…}` body, or before a closer that belongs to the enclosing scope. Angle
+    brackets of generics are tracked only so `fn f<A, B>` is not cut at its comma;
+    a stop that comes early leaves code scanned, never hides it.
+    """
+    depth = 0
+    angle = 0
+    j = start
+    n = len(code)
+    while j < n:
+        ch = code[j]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return j
+            depth -= 1
+            if depth == 0:
+                angle = 0
+                if ch == "}":
+                    return j + 1
+        elif depth == 0:
+            if ch == ";":
+                return j + 1
+            if ch == "," and angle <= 0:
+                return j + 1
+            if ch == "<" and code[j + 1 : j + 2] not in ("=", "<"):
+                angle += 1
+            elif ch == ">" and code[j - 1 : j] not in ("-", "=") and code[j + 1 : j + 2] != "=":
+                angle -= 1
+        j += 1
+    return n
+
+
+def drop_items_off_on_wasm(text: str, masked: str) -> str:
+    """Blank, in `masked`, every item a non-test wasm32-unknown-unknown build never compiles.
+
+    That is anything under `#[cfg(test)]`, `#[test]`, or a `#[cfg(...)]` that is
+    definitely false on the target (`not(target_arch = "wasm32")`, `windows`,
+    `all(unix, ...)`), whether the attribute sits on its own line or on the same
+    line as the item, and nested at any depth. A false inner `#![cfg(...)]` at
+    file level drops the whole file. Attribute arguments are read from `text`,
+    because `masked` has its string literals blanked.
+    """
+    chars = list(masked)
+    pos = 0
+    while True:
+        m = _ATTR_START_RE.search(masked, pos)
+        if m is None:
+            break
+        close = _match_bracket(masked, m.end() - 1)
+        inner, body = m.group(1) == "!", text[m.end() : close - 1]
+        if not _attr_is_off_on_wasm(body):
+            pos = close
+            continue
+        if inner:
+            # An inner attribute switches off its enclosing scope; at file level that is everything.
+            if masked.count("{", 0, m.start()) == masked.count("}", 0, m.start()):
+                return _blank(masked)
+            pos = close
+            continue
+        start = close
+        while True:
+            ws = len(masked[start:]) - len(masked[start:].lstrip())
+            nxt = _ATTR_START_RE.match(masked, start + ws)
+            if nxt is None or nxt.group(1):
+                start += ws
+                break
+            start = _match_bracket(masked, nxt.end() - 1)
+        end = _item_end(masked, start)
+        for k in range(m.start(), end):
+            if chars[k] != "\n":
+                chars[k] = " "
+        pos = end
+    return "".join(chars)
+
+
+def _wasm_unsupported_reason(path: str) -> tuple[str, str] | None:
+    for key, reason in WASM_UNSUPPORTED_PATHS.items():
+        if path == key or path.startswith(key + "::"):
+            return key, reason
+    return None
+
+
+def _is_wasm_root(path: str) -> bool:
+    return path.split("::", 1)[0] in _WASM_ROOT_CRATES
+
+
+def _resolve_use_root(path: str, bindings: dict[str, set[str]]) -> list[str]:
+    """Rewrite a `use` path whose first segment is a name already bound to a std/rayon path."""
+    head, _, rest = path.partition("::")
+    if head in _WASM_ROOT_CRATES or head not in bindings:
+        return [path]
+    return [f"{target}::{rest}" if rest else target for target in sorted(bindings[head])]
+
+
+def _glob_bindings(glob: str) -> dict[str, str]:
+    """Names a glob `use <glob>::*;` brings in that lead to an OS-only path.
+
+    `std::time::*` binds `Instant`, `SystemTime`, `UNIX_EPOCH`; `std::*` binds
+    the modules `time`, `thread`, `fs`, `process`, `net`. A glob of a path that
+    is itself OS-only (`std::thread::*`) is reported at the import.
+    """
+    out: dict[str, str] = {}
+    for key in WASM_UNSUPPORTED_PATHS:
+        if key.startswith(glob + "::"):
+            name = key[len(glob) + 2 :].split("::", 1)[0]
+            out[name] = f"{glob}::{name}"
+    return out
+
+
+def find_wasm_unsupported_uses(text: str) -> list[tuple[int, str, str]]:
+    """Return `(line, path, reason)` for every OS-only std path in production Rust `text`.
+
+    Comments, all literal kinds and code a non-test wasm32 build never compiles
+    (`#[cfg(test)]`, `#[test]`, `#[cfg(not(target_arch = "wasm32"))]`, ...) are
+    ignored. Imports are expanded (nested groups, aliases, `self`, globs), a
+    `use` rooted at an earlier binding (`use t::Instant;` after `use std::time
+    as t;`) is resolved, and every name an import binds is followed to its uses:
+    a module by its qualified paths (`time::Instant::now()`), an OS-only item
+    also bare (`Instant::now()` after `use std::time::*;`). Explicit imports and
+    local items shadow glob imports, as in rustc's name resolution.
+    """
+    masked = mask_rust_source(text)
+    code = drop_items_off_on_wasm(text, masked)
+
+    def line_of(offset: int) -> int:
+        return code.count("\n", 0, offset) + 1
+
+    hits: dict[tuple[int, str], str] = {}
+
+    def record(offset: int, path: str) -> None:
+        found = _wasm_unsupported_reason(path)
+        if found:
+            hits.setdefault((line_of(offset), found[0]), found[1])
+
+    uses = [(m.start(), expand_use_tree(m.group(1))) for m in _WASM_USE_RE.finditer(code)]
+    local_items = {a or b for a, b in _WASM_LOCAL_ITEM_RE.findall(code)}
+    explicit_names = {name for _, pairs in uses for _, name in pairs if name and name != "*"}
+    # name -> every std/rayon path it is bound to, by an explicit import or by a glob
+    # that neither an explicit import nor a local item shadows.
+    bindings: dict[str, set[str]] = {}
+    resolved: list[tuple[int, str, str]] = []
+    # Resolve to a fixpoint: a `use` may be rooted at an alias or a glob-bound module
+    # declared after it (`use t::*;` before `use std::time as t;`, `use std::*; use time::*;`).
+    for _ in range(len(uses) + 2):
+        size = sum(len(v) for v in bindings.values())
+        resolved = [
+            (offset, path, name)
+            for offset, pairs in uses
+            for full, name in pairs
+            for path in _resolve_use_root(full, bindings)
+        ]
+        for _offset, path, name in resolved:
+            if not _is_wasm_root(path):
+                continue
+            if name == "*":
+                for bound, full in _glob_bindings(path).items():
+                    if bound not in explicit_names and bound not in local_items:
+                        bindings.setdefault(bound, set()).add(full)
+            elif name and name not in _WASM_ROOT_CRATES:
+                bindings.setdefault(name, set()).add(path)
+        if sum(len(v) for v in bindings.values()) == size:
+            break
+    for offset, path, _name in resolved:
+        record(offset, path)
+    for m in _WASM_QUALIFIED_RE.finditer(code):
+        record(m.start(), re.sub(r"\s+", "", m.group(1)))
+    for name, paths in bindings.items():
+        pattern = re.compile(rf"(?<![\w:.$]){re.escape(name)}\b((?:\s*::\s*[A-Za-z_]\w*)*)")
+        for m in pattern.finditer(code):
+            rest = re.sub(r"\s+", "", m.group(1))
+            for full in paths:
+                # A module (snake_case by Rust convention) is only reached through a path
+                # below it, so a same-named local such as `thread: u8` is not a use; an
+                # OS-only type or constant (`Instant`, `UNIX_EPOCH`) is a use even bare.
+                if rest or (full.rsplit("::", 1)[-1][:1].isupper() and _wasm_unsupported_reason(full)):
+                    record(m.start(), full + rest)
+    return sorted((ln, path, reason) for (ln, path), reason in hits.items())
+
+
+def check_wasm_portable_vm(repo_root: Path = REPO) -> list[str]:
+    errors: list[str] = []
+    for root_rel in WASM_PORTABLE_SOURCE_ROOTS:
+        root = repo_root / root_rel
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*.rs")):
+            rel = p.relative_to(repo_root).as_posix()
+            for ln, path, reason in find_wasm_unsupported_uses(p.read_text(encoding="utf-8")):
+                errors.append(
+                    f"[P2-WASM-PORTABLE-VM] {rel}:{ln} uses `{path}`, which on wasm32-unknown-unknown {reason} (#783)"
+                )
+    return errors
+
+
 def check_p2_standards_ratchets(
     repo_root: Path = REPO,
     notices: list[str] | None = None,
@@ -2141,6 +2570,7 @@ def check_p2_standards_ratchets(
     errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
+    errors.extend(check_wasm_portable_vm(repo_root))
     return errors
 
 

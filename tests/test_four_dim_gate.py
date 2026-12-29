@@ -14,9 +14,10 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
 from edit_fidelity_spike import ATTR_VALUE
 from four_dim_draw_suite import _check_apartment_move, _check_block_attributes
-from four_dim_gate import evaluate_ratchet, observed_limits, read_limits
-from four_dim_takeoff_pdf_suite import _check_canteen_dimensions
+from four_dim_gate import evaluate_ratchet, observed_limits, read_limits, structure_summary_lines
+from four_dim_takeoff_pdf_suite import _check_canteen_dimensions, _eval_corpus_pdf_roundtrip_fidelity
 from four_dim_metrics import (
+    CorpusItem,
     Tally,
     classify_cad_file,
     discover_tiered_corpus,
@@ -144,6 +145,56 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 tally = Tally()
                 _check_canteen_dimensions(runner, REPO_ROOT, Path(tmp), tally)
                 self.assertEqual(tally.records[0]["status"], expected)
+
+    def test_structure_matrix_is_reported_without_touching_the_tally(self) -> None:
+        # #920: the matrix runs even when the visual roundtrip is skipped, and never scores.
+        block = {"block_name": "VALVE", "insert_handle_path": ["A"], "attribs": {}}
+        rows = {"INSERT": [block, {**block, "insert_handle_path": ["B"]}], "DIMENSION": []}
+
+        def runner(args):
+            if args[0] == "query":
+                kind = args[args.index("--type") + 1]
+                key = "instances" if kind == "INSERT" else "entities"
+                return 0, {key: rows[kind], "next_offset": None, "truncated": False}, ""
+            if args[0] == "render":
+                Path(args[args.index("-o") + 1]).write_bytes(b"x")
+                return 0, {"mode": "recover", "page": 1, "use_source_identity": True, "source_entities": 2}, ""
+            if args[0] == "eval":
+                return 0, {"result": {}}, ""
+            return 0, {}, ""  # inspect: no visible entities, so the visual roundtrip is skipped
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "valves.dwg"
+            src.touch()
+            tally = Tally()
+            item = CorpusItem(src, "valves.dwg", ".dwg", "AC1032", "tier1_core", 1)
+            found = _eval_corpus_pdf_roundtrip_fidelity(runner, [item], lambda _p: 0, Path(tmp) / "w", tally)
+        self.assertEqual(tally.total, 0)
+        self.assertEqual([r["id"] for r in found], ["valves.dwg"])
+        cells = found[0]["variants"]
+        self.assertTrue(cells["cli_default"]["equivalent"])
+        self.assertIn("no import result", cells["visual"]["error"])
+
+    def test_structure_ledger_lines_show_rows_that_failed_outright(self) -> None:
+        zero = {"samples": 0, "equivalent": 0, "identity_available": 0, "errors": 0, "row_errors": 0,
+                "mismatch": {"sharing": 0}}
+        self.assertEqual(structure_summary_lines({"visual": zero}), [])
+        # Legacy summaries without `row_errors` keep working.
+        self.assertEqual(structure_summary_lines({"visual": {k: v for k, v in zero.items() if k != "row_errors"}}), [])
+        failed = structure_summary_lines({"visual": {**zero, "row_errors": 3}})
+        self.assertEqual(len(failed), 1)
+        self.assertIn("整行失败 3", failed[0])
+        self.assertIn("结构等价 0/0", failed[0])
+        mixed = structure_summary_lines({"cli_default": {**zero, "samples": 4, "equivalent": 2, "errors": 1,
+                                                          "row_errors": 1, "mismatch": {"sharing": 1}}})
+        self.assertIn("结构等价 2/4", mixed[0])
+        self.assertIn("出错 1 (整行失败 1)", mixed[0])
+        self.assertIn("sharing=1", mixed[0])
+
+    def test_structure_recovery_never_enters_the_ratchet(self) -> None:
+        tally = {"strict_pass": 1, "diff": 0, "refused": 0}
+        dims = {"pdf-dwg": {"tally": tally, "structure_recovery": {"summary": {"visual": {"samples": 9}}}}}
+        self.assertEqual(observed_limits(dims), ({"pdf-dwg": 1}, {"pdf-dwg": {"diff": 0, "refused": 0}}))
 
     def test_baseline_schema_compatibility(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

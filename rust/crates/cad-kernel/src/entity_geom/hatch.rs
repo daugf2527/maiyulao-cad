@@ -232,31 +232,139 @@ pub fn loop_bbox(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
     (min_x.is_finite() && min_y.is_finite()).then_some([min_x, min_y, max_x, max_y])
 }
 
-/// Whether `inner` lies in `outer`, with a tolerance relative to the size of `outer`.
+/// Fraction of a loop's bounding-box diagonal below which loop-nesting decisions treat a
+/// length as round-off rather than geometry.
+const NESTING_REL_TOL: f64 = 1e-6;
+
+/// Round-off tolerance for nesting decisions about a loop with bounding box `bbox`:
+/// [`NESTING_REL_TOL`] of its diagonal, and never below the rounding of coordinates of
+/// its magnitude (a few ulps of its farthest corner from the origin).
+///
+/// It has no absolute CAD-unit floor, so it scales linearly with the drawing: a loop
+/// scaled by a power of two gets a tolerance scaled by the same factor, and micro
+/// (`1e-12`) and GIS (`1e12`) drawings get the same decisions as millimetre ones.
+fn nesting_tolerance(bbox: [f64; 4]) -> f64 {
+    let diag = (bbox[2] - bbox[0]).hypot(bbox[3] - bbox[1]);
+    let magnitude = bbox.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let rounding = magnitude * f64::EPSILON * 16.0;
+    let relative = crate::ScaleContext::relative_span_eps(diag, NESTING_REL_TOL);
+    if rounding.is_finite() { relative.max(rounding) } else { relative }
+}
+
+/// Whether `inner` lies in `outer`, with a [`nesting_tolerance`] relative to `outer`.
 pub fn bbox_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
-    let diag = (outer[2] - outer[0]).hypot(outer[3] - outer[1]);
-    let eps = (diag * 1e-6).max(1e-9);
+    let eps = nesting_tolerance(outer);
     inner[0] >= outer[0] - eps
         && inner[1] >= outer[1] - eps
         && inner[2] <= outer[2] + eps
         && inner[3] <= outer[3] + eps
 }
 
-/// A point to test the contour with: its vertex mean when that is inside, else a vertex.
+/// A point strictly inside the contour under the even–odd rule, independent of the
+/// vertex the contour starts from; `None` for a contour with no interior.
+///
+/// [`loop_nesting`] decides "is ring *i* inside ring *j*" by testing one probe of *i*
+/// against *j* with the boundary-inclusive [`point_in_polygon`]. For non-crossing rings
+/// that answer is only meaningful when the probe is in the open interior of *i*: a
+/// vertex or the vertex mean of a concave ring can sit on an edge it shares with an
+/// adjacent ring, which then reads as a parent (#911).
+///
+/// Uses the scan-line construction of JTS / GEOS `InteriorPointArea`: a horizontal line
+/// halfway between the two distinct vertex ordinates around the middle of the bounding
+/// box (so it passes through no vertex), cut by the edges that straddle it, and the
+/// midpoint of the widest inside interval.
+///
+/// JTS falls back to a vertex when that line meets the ring only in zero-width
+/// intervals, which is the very probe #911 rules out. Real fills have such rings: a
+/// loop whose region is two lobes joined by an edge it traverses out and back (a
+/// zero-width spike through the middle of its bounding box, `canteen.dwg` HATCH
+/// `50EC0` loop 6). So a middle line whose widest interval is not wider than the
+/// ring's [`nesting_tolerance`] (relative to its size, with no absolute floor, so the
+/// choice is the same at every drawing scale) is not trusted; instead every slab between two
+/// consecutive distinct vertex ordinates is swept once and the widest inside interval
+/// of all their mid-lines is taken (the lowest slab, then the leftmost interval, on a
+/// tie). Every ring with area has a slab with a positive-width interval, so only rings
+/// without interior get `None`.
+///
+/// Crossings are computed on edges oriented upwards and only the set of edges matters,
+/// so every rotation and both directions of the same ring get the same point.
 pub fn interior_probe_point(pts: &[[f64; 2]]) -> Option<[f64; 2]> {
-    if pts.is_empty() {
+    if pts.len() < 3 || !pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
         return None;
     }
-    let (mut sx, mut sy) = (0.0, 0.0);
-    for &[x, y] in pts {
-        sx += x;
-        sy += y;
+    // Every non-horizontal edge as (lower end, upper end).
+    let mut edges: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(pts.len());
+    let mut a = pts[pts.len() - 1];
+    for &b in pts {
+        if a[1] < b[1] {
+            edges.push((a, b));
+        } else if b[1] < a[1] {
+            edges.push((b, a));
+        }
+        a = b;
     }
-    let c = [sx / pts.len() as f64, sy / pts.len() as f64];
-    if pts.len() >= 3 && point_in_polygon(c[0], c[1], pts) {
-        return Some(c);
+    let mut ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
+    ys.sort_by(f64::total_cmp);
+    ys.dedup();
+    if ys.len() < 2 {
+        return None;
     }
-    pts.first().copied()
+    let bbox = loop_bbox(pts)?;
+    let tolerance = nesting_tolerance(bbox);
+
+    // JTS line: between the vertex ordinates at or below and strictly above the middle.
+    let (min_y, max_y) = (ys[0], ys[ys.len() - 1]);
+    let mid = min_y + 0.5 * (max_y - min_y);
+    let above = ys.partition_point(|&y| y <= mid).clamp(1, ys.len() - 1);
+    if let Some(scan_y) = slab_mid_line(ys[above - 1], ys[above]) {
+        if let Some((width, x)) = widest_inside_interval(&edges, scan_y) {
+            if width > tolerance {
+                return Some([x, scan_y]);
+            }
+        }
+    }
+
+    // Sweep every slab, keeping the edges that span it active.
+    edges.sort_by(|e, f| e.0[1].total_cmp(&f.0[1]));
+    let mut next = 0;
+    let mut active: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut best: Option<(f64, [f64; 2])> = None;
+    for slab in ys.windows(2) {
+        while next < edges.len() && edges[next].0[1] <= slab[0] {
+            active.push(edges[next]);
+            next += 1;
+        }
+        active.retain(|e| e.1[1] >= slab[1]);
+        let Some(scan_y) = slab_mid_line(slab[0], slab[1]) else { continue };
+        if let Some((width, x)) = widest_inside_interval(&active, scan_y) {
+            if best.is_none_or(|(w, _)| width > w) {
+                best = Some((width, [x, scan_y]));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// The horizontal line halfway between two consecutive distinct vertex ordinates, when
+/// one exists strictly between them in floating point.
+fn slab_mid_line(lo: f64, hi: f64) -> Option<f64> {
+    let y = lo + 0.5 * (hi - lo);
+    (lo < y && y < hi).then_some(y)
+}
+
+/// Width and midpoint of the widest even–odd inside interval on the line `y`, which
+/// passes through no vertex; the leftmost one on a tie.
+fn widest_inside_interval(edges: &[([f64; 2], [f64; 2])], y: f64) -> Option<(f64, f64)> {
+    let mut xs: Vec<f64> = edges
+        .iter()
+        .filter(|(lo, hi)| lo[1] < y && y < hi[1])
+        .map(|(lo, hi)| lo[0] + (y - lo[1]) * (hi[0] - lo[0]) / (hi[1] - lo[1]))
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    xs.chunks_exact(2)
+        .map(|pair| (pair[1] - pair[0], pair[0] + 0.5 * (pair[1] - pair[0])))
+        .filter(|&(width, x)| width > 0.0 && x.is_finite())
+        .reduce(|best, cand| if cand.0 > best.0 { cand } else { best })
 }
 
 /// Nesting of a projected fill loop. Parent indices refer to the original input,
@@ -594,5 +702,343 @@ mod tests {
         let sparse = derived_boundary_loops(&[vec![[f64::NAN, 0.0]], square(0.0, 0.0, 1.0)]);
         assert_eq!(sparse.len(), 1);
         assert_eq!((sparse[0].index, sparse[0].role), (1, "outer"));
+    }
+
+    /// The rings of #911: a rectangle with a notch in its bottom edge (76 units²) and the
+    /// U that fills the notch (14 units²). They share edges and do not overlap.
+    fn notched_rect_and_u() -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+        let c = [[0., 0.], [3., 0.], [3., 6.], [7., 6.], [7., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let u = [[3., 6.], [3., 0.], [4., 0.], [4., 5.], [6., 5.], [6., 0.], [7., 0.], [7., 6.]];
+        (c.to_vec(), u.to_vec())
+    }
+
+    fn rotations(ring: &[[f64; 2]]) -> impl Iterator<Item = Vec<[f64; 2]>> + '_ {
+        (0..ring.len()).flat_map(move |k| {
+            let r = [&ring[k..], &ring[..k]].concat();
+            let mut rev = r.clone();
+            rev.reverse();
+            [r, rev]
+        })
+    }
+
+    /// Distance from `p` to the nearest edge of the closed ring.
+    fn boundary_distance(p: [f64; 2], ring: &[[f64; 2]]) -> f64 {
+        let mut a = ring[ring.len() - 1];
+        let mut best = f64::INFINITY;
+        for &b in ring {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0.0 {
+                (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            best = best.min((p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy));
+            a = b;
+        }
+        best
+    }
+
+    #[test]
+    fn probe_point_is_strictly_inside_and_independent_of_the_start_vertex() {
+        let (c, u) = notched_rect_and_u();
+        let l_shape = vec![[0., 0.], [8., 0.], [8., 2.], [2., 2.], [2., 8.], [0., 8.]];
+        let comb = vec![[0., 0.], [9., 0.], [9., 4.], [8., 4.], [8., 1.], [5., 1.], [5., 4.],
+            [4., 4.], [4., 1.], [1., 1.], [1., 4.], [0., 4.]];
+        for ring in [&c, &u, &l_shape, &comb] {
+            let first = interior_probe_point(ring).expect("a ring with area has a probe");
+            for rotated in rotations(ring) {
+                let probe = interior_probe_point(&rotated).expect("probe");
+                assert_eq!(probe, first, "rotation {rotated:?}");
+                assert!(point_in_polygon(probe[0], probe[1], &rotated), "{probe:?} in {rotated:?}");
+                assert!(boundary_distance(probe, &rotated) > 0.25, "{probe:?} near {rotated:?}");
+            }
+        }
+        // Control: the vertex mean of the U, (5, 2.75), is outside it, and every vertex
+        // of the U on the shared edges is on the boundary of the notched rectangle.
+        assert!(!point_in_polygon(5.0, 2.75, &u));
+        for v in [[3., 6.], [3., 0.], [7., 0.], [7., 6.]] {
+            assert_eq!(boundary_distance(v, &c), 0.0);
+        }
+    }
+
+    #[test]
+    fn probe_point_rejects_rings_without_interior() {
+        assert_eq!(interior_probe_point(&[]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [1., 1.]]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [1., 1.], [2., 2.]]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [5., 0.], [9., 0.]]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [1., 0.], [f64::NAN, 1.]]), None);
+        assert_eq!(interior_probe_point(&[[0., 0.], [1., 0.], [1., f64::INFINITY]]), None);
+    }
+
+    #[test]
+    fn loops_that_only_share_edges_are_disjoint_whatever_vertex_starts_them() {
+        let (c, u) = notched_rect_and_u();
+        for c_ring in rotations(&c) {
+            for u_ring in rotations(&u) {
+                for rings in [[c_ring.clone(), u_ring.clone()], [u_ring.clone(), c_ring.clone()]] {
+                    let nesting = loop_nesting(&rings);
+                    assert!(nesting.iter().all(|m| m.is_some_and(|m| m.depth == 0 && m.parent.is_none())),
+                        "{rings:?}: {nesting:?}");
+                    let roles = loop_roles(&nesting);
+                    let (c_at, u_at) = if rings[0] == c_ring { (0, 1) } else { (1, 0) };
+                    assert_eq!((roles[c_at], roles[u_at]), (Some("outer"), Some("disjoint")), "{rings:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn holes_sharing_edges_with_their_outer_loop_stay_holes() {
+        // A square hole in the corner, and a U-shaped hole along the bottom edge whose
+        // vertex mean is outside it; both touch the outer square only along edges.
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let corner = vec![[0., 0.], [4., 0.], [4., 4.], [0., 4.]];
+        let u_hole = vec![[5., 0.], [9., 0.], [9., 6.], [8., 6.], [8., 1.], [6., 1.], [6., 6.], [5., 6.]];
+        let island = vec![[1., 1.], [3., 1.], [3., 3.], [1., 3.]];
+        for corner in rotations(&corner) {
+            for u_hole in rotations(&u_hole) {
+                let rings = [outer.clone(), corner.clone(), u_hole, island.clone()];
+                let nesting = loop_nesting(&rings);
+                assert_eq!(
+                    loop_roles(&nesting),
+                    [Some("outer"), Some("hole"), Some("hole"), Some("island")],
+                    "{rings:?}"
+                );
+                let parents: Vec<_> = nesting.iter().map(|m| m.and_then(|m| m.parent)).collect();
+                assert_eq!(parents, [None, Some(0), Some(0), Some(1)]);
+            }
+        }
+    }
+
+    /// Two lobes joined by an edge the ring traverses up and back down: a zero-width
+    /// spike through the middle of the bounding box, as in `canteen.dwg` HATCH `50EC0`
+    /// loop 6. `spike_dx` offsets the downward copy of the spike edge, so a non-zero
+    /// value leaves a float-noise sliver instead of an exact zero-width interval.
+    fn two_lobes_joined_by_a_spike(spike_dx: f64) -> Vec<[f64; 2]> {
+        let back = 2.0 + spike_dx;
+        vec![[0., 0.], [4., 0.], [4., 2.], [2., 2.], [2., 18.], [10., 18.], [10., 20.],
+            [0., 20.], [0., 18.], [back, 18.], [back, 2.], [0., 2.]]
+    }
+
+    /// `canteen.dwg` HATCH `50EC0` loop 6 as `query --include-points` reports it.
+    fn canteen_50ec0_loop_6() -> Vec<[f64; 2]> {
+        vec![
+            [33195.37146579975, 31975.871825352486],
+            [33195.37146579975, 31977.67182535249],
+            [33220.37146579975, 31977.67182535249],
+            [33220.37146579975, 32527.671825352445],
+            [33215.37146579963, 32527.671825352445],
+            [33215.37146579963, 32577.671825352445],
+            [33265.37146579963, 32577.671825352445],
+            [33265.37146579963, 32572.671825352445],
+            [33225.87146579963, 32572.671825352445],
+            [33225.011076241906, 32572.604111225715],
+            [33224.17187233057, 32572.402636192062],
+            [33223.37451805106, 32572.072361235474],
+            [33222.63864691202, 32571.621418821494],
+            [33221.9823785031, 32571.060912648958],
+            [33221.42187233056, 32570.404644240036],
+            [33220.97092991659, 32569.66877310099],
+            [33220.64065496001, 32568.871418821484],
+            [33220.439179926354, 32568.03221491014],
+            [33220.37146579963, 32567.171825352416],
+            [33220.37146579975, 32529.471825352448],
+            [33220.37146579975, 31977.67182535249],
+            [33196.5714657997, 31977.071825352454],
+            [33196.36308798651, 31977.053594656067],
+            [33196.161041627725, 31976.999456497393],
+            [33195.971465799725, 31976.911055836994],
+            [33195.80012066811, 31976.791078684197],
+            [33195.65221246799, 31976.643170484083],
+            [33195.5322353152, 31976.471825352462],
+            [33195.4438346548, 31976.28224952446],
+            [33195.38969649613, 31976.080203165675],
+            [33195.37146579975, 31975.871825352486],
+        ]
+    }
+
+    #[test]
+    fn probe_point_skips_a_zero_width_spike_through_the_middle_line() {
+        for spike_dx in [0.0, 1e-10, -1e-10] {
+            let ring = two_lobes_joined_by_a_spike(spike_dx);
+            // Control: the JTS middle line (y = 10) only meets the spike, in an interval
+            // that is empty or float noise, so it cannot give the probe.
+            let edges: Vec<_> = ring.iter().zip(ring.iter().cycle().skip(1))
+                .filter(|(a, b)| a[1] != b[1])
+                .map(|(&a, &b)| if a[1] < b[1] { (a, b) } else { (b, a) })
+                .collect();
+            assert!(widest_inside_interval(&edges, 10.0).is_none_or(|(w, _)| w < 1e-9), "{spike_dx}");
+            for rotated in rotations(&ring) {
+                let probe = interior_probe_point(&rotated).expect("a ring with area has a probe");
+                // The widest slab interval is the top lobe, 10 units wide.
+                assert_eq!(probe, [5.0, 19.0], "dx {spike_dx}, rotation {rotated:?}");
+                assert!(point_in_polygon(probe[0], probe[1], &rotated));
+                assert!(boundary_distance(probe, &rotated) > 0.25, "{probe:?} near {rotated:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn probe_point_of_the_canteen_spike_loop_is_inside_a_lobe() {
+        let ring = canteen_50ec0_loop_6();
+        let first = interior_probe_point(&ring).expect("loop 6 has area");
+        // The 50-unit top bar, not the spike at x ≈ 33220.37 through the middle line.
+        assert!(first[1] > 32572.67 && first[1] < 32577.68, "{first:?}");
+        assert!((first[0] - 33240.37146579963).abs() < 1e-6, "{first:?}");
+        for rotated in rotations(&ring) {
+            let probe = interior_probe_point(&rotated).expect("probe");
+            assert_eq!(probe, first, "rotation {rotated:?}");
+            assert!(point_in_polygon(probe[0], probe[1], &rotated));
+            assert!(boundary_distance(probe, &rotated) > 2.0, "{probe:?} near {rotated:?}");
+        }
+    }
+
+    #[test]
+    fn a_spike_loop_is_a_hole_only_when_its_lobes_are_inside() {
+        // Positive: both lobes inside the outer rectangle.
+        let outer = vec![[-1., -1.], [11., -1.], [11., 21.], [-1., 21.]];
+        // Control: an outer ring whose bounding box and area dominate the spike loop and
+        // which contains the spike, but only touches the lobes along y = 2 and y = 18.
+        let band = vec![[-1., -1.], [-0.5, -1.], [-0.5, 2.], [11., 2.], [11., 18.], [-0.5, 18.],
+            [-0.5, 21.], [-1., 21.]];
+        for spike_dx in [0.0, 1e-10] {
+            for ring in rotations(&two_lobes_joined_by_a_spike(spike_dx)) {
+                let nesting = loop_nesting(&[outer.clone(), ring.clone()]);
+                assert_eq!(loop_roles(&nesting), [Some("outer"), Some("hole")], "{ring:?}");
+                assert_eq!(nesting[1].and_then(|m| m.parent), Some(0));
+                let nesting = loop_nesting(&[band.clone(), ring.clone()]);
+                assert_eq!(loop_roles(&nesting), [Some("outer"), Some("disjoint")], "{ring:?}");
+                assert_eq!(nesting[1].and_then(|m| m.parent), None);
+            }
+        }
+    }
+
+    /// Powers of two from micro (`2^-60` ≈ `8.7e-19`) to GIS (`2^60` ≈ `1.2e18`) drawing
+    /// scales: multiplying by them is exact in floating point, so a scale-homogeneous
+    /// construction must give exactly the scaled answer.
+    fn pow2_scales() -> [f64; 7] {
+        [-60, -40, -20, 0, 20, 40, 60].map(|k| 2f64.powi(k))
+    }
+
+    fn scaled(ring: &[[f64; 2]], s: f64) -> Vec<[f64; 2]> {
+        ring.iter().map(|&[x, y]| [x * s, y * s]).collect()
+    }
+
+    fn translated(ring: &[[f64; 2]], d: [f64; 2]) -> Vec<[f64; 2]> {
+        ring.iter().map(|&[x, y]| [x + d[0], y + d[1]]).collect()
+    }
+
+    #[test]
+    fn probe_point_is_scale_homogeneous_from_micro_to_gis_drawings() {
+        let (c, u) = notched_rect_and_u();
+        let l_shape = vec![[0., 0.], [8., 0.], [8., 2.], [2., 2.], [2., 8.], [0., 8.]];
+        let rings = [c, u, l_shape, two_lobes_joined_by_a_spike(0.0),
+            two_lobes_joined_by_a_spike(1e-10), canteen_50ec0_loop_6()];
+        for ring in &rings {
+            let unit = interior_probe_point(ring).expect("a ring with area has a probe");
+            for s in pow2_scales() {
+                let big = scaled(ring, s);
+                let probe = interior_probe_point(&big).expect("scaled ring keeps its area");
+                // Same construction branch and the same point, scaled exactly: an absolute
+                // tolerance floor would switch micro rings from the middle line to the
+                // slab sweep and move the probe.
+                assert_eq!(probe, [unit[0] * s, unit[1] * s], "scale {s:e}, {ring:?}");
+                assert!(point_in_polygon(probe[0], probe[1], &big), "scale {s:e}");
+                let span = crate::ScaleContext::points_span(&big);
+                assert!(boundary_distance(probe, &big) > span * 1e-3, "scale {s:e}: {probe:?}");
+            }
+        }
+        // Control: the U's middle line gives an interval only 1 unit wide, so at 2^-40
+        // (width ≈ 9.1e-13) it is the relative tolerance, not a fixed CAD-unit floor,
+        // that keeps the middle-line probe (3.5, 2.5).
+        let u = notched_rect_and_u().1;
+        let s = pow2_scales()[1];
+        assert_eq!(interior_probe_point(&scaled(&u, s)), Some([3.5 * s, 2.5 * s]));
+    }
+
+    #[test]
+    fn nesting_is_scale_homogeneous_for_shared_edges_holes_and_spikes() {
+        let (c, u) = notched_rect_and_u();
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let corner = vec![[0., 0.], [4., 0.], [4., 4.], [0., 4.]];
+        let u_hole = vec![[5., 0.], [9., 0.], [9., 6.], [8., 6.], [8., 1.], [6., 1.], [6., 6.], [5., 6.]];
+        let island = vec![[1., 1.], [3., 1.], [3., 3.], [1., 3.]];
+        let spike_outer = vec![[-1., -1.], [11., -1.], [11., 21.], [-1., 21.]];
+        let band = vec![[-1., -1.], [-0.5, -1.], [-0.5, 2.], [11., 2.], [11., 18.], [-0.5, 18.],
+            [-0.5, 21.], [-1., 21.]];
+        let spike = two_lobes_joined_by_a_spike(1e-10);
+        for s in pow2_scales() {
+            let sc = |r: &Vec<[f64; 2]>| scaled(r, s);
+            // Negative: rings that only share edges are not nested at any scale.
+            for rings in [[sc(&c), sc(&u)], [sc(&u), sc(&c)]] {
+                let nesting = loop_nesting(&rings);
+                assert!(nesting.iter().all(|m| m.is_some_and(|m| m.depth == 0)), "scale {s:e}");
+            }
+            // Positive: holes and an island touching their parents along edges.
+            let rings = [sc(&outer), sc(&corner), sc(&u_hole), sc(&island)];
+            let nesting = loop_nesting(&rings);
+            assert_eq!(loop_roles(&nesting),
+                [Some("outer"), Some("hole"), Some("hole"), Some("island")], "scale {s:e}");
+            let parents: Vec<_> = nesting.iter().map(|m| m.and_then(|m| m.parent)).collect();
+            assert_eq!(parents, [None, Some(0), Some(0), Some(1)], "scale {s:e}");
+            // Spike loop: a hole inside the rectangle, disjoint from the band.
+            assert_eq!(loop_roles(&loop_nesting(&[sc(&spike_outer), sc(&spike)])),
+                [Some("outer"), Some("hole")], "scale {s:e}");
+            assert_eq!(loop_roles(&loop_nesting(&[sc(&band), sc(&spike)])),
+                [Some("outer"), Some("disjoint")], "scale {s:e}");
+        }
+    }
+
+    #[test]
+    fn nesting_far_from_the_origin_keeps_shared_edge_loops_apart() {
+        // Offsets that are exact in floating point for these integer rings, up to 2^40
+        // (≈ 1.1e12, GIS / survey coordinates with sub-unit features).
+        let (c, u) = notched_rect_and_u();
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let u_hole = vec![[5., 0.], [9., 0.], [9., 6.], [8., 6.], [8., 1.], [6., 1.], [6., 6.], [5., 6.]];
+        for k in [0u32, 20, 33, 40] {
+            let d = [(1u64 << k) as f64, -((1u64 << k) as f64)];
+            let (c, u) = (translated(&c, d), translated(&u, d));
+            for rings in [[c.clone(), u.clone()], [u.clone(), c.clone()]] {
+                let nesting = loop_nesting(&rings);
+                assert!(nesting.iter().all(|m| m.is_some_and(|m| m.depth == 0 && m.parent.is_none())),
+                    "offset 2^{k}: {nesting:?}");
+            }
+            let probe = interior_probe_point(&u).expect("probe");
+            assert!(point_in_polygon(probe[0], probe[1], &u), "offset 2^{k}");
+            assert!(!point_in_polygon(probe[0], probe[1], &c), "offset 2^{k}: {probe:?}");
+            let rings = [translated(&outer, d), translated(&u_hole, d)];
+            assert_eq!(loop_roles(&loop_nesting(&rings)), [Some("outer"), Some("hole")], "offset 2^{k}");
+        }
+    }
+
+    #[test]
+    fn bbox_containment_tolerance_is_relative_with_no_absolute_floor() {
+        for s in pow2_scales() {
+            let outer = [0.0, 0.0, 10.0 * s, 10.0 * s];
+            // Positive: identical and shared-edge boxes, and round-off far below the
+            // relative tolerance, are contained.
+            assert!(bbox_contains(outer, outer), "scale {s:e}");
+            assert!(bbox_contains(outer, [0.0, 0.0, 4.0 * s, 4.0 * s]), "scale {s:e}");
+            assert!(bbox_contains(outer, [0.0, 0.0, 10.0 * s * (1.0 + 1e-9), 4.0 * s]), "scale {s:e}");
+            // Negative: a box sticking out by 1% of the size is not, at any scale. A fixed
+            // `1e-9` CAD-unit floor accepted it at `2^-40` and below.
+            assert!(!bbox_contains(outer, [0.0, 0.0, 10.1 * s, 4.0 * s]), "scale {s:e}");
+            assert!(!bbox_contains(outer, [-0.1 * s, 0.0, 4.0 * s, 4.0 * s]), "scale {s:e}");
+        }
+        // Far from the origin the tolerance never falls below coordinate rounding: at
+        // `2^52` one ulp is 1 unit, so an overshoot of a few ulps is round-off while one
+        // of many ulps is not.
+        let base = 2f64.powi(52);
+        let outer = [base, base, base + 4.0, base + 4.0];
+        assert!(bbox_contains(outer, outer));
+        assert!(bbox_contains(outer, [base, base, base + 8.0, base + 4.0]));
+        assert!(!bbox_contains(outer, [base, base, base + 64.0, base + 4.0]));
+        // Degenerate and non-finite boxes do not panic and contain nothing larger.
+        assert!(bbox_contains([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]));
+        assert!(!bbox_contains([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 2.0, 1.0]));
+        assert!(!bbox_contains([0.0, 0.0, f64::INFINITY, 1.0], [0.0, 0.0, 1.0, 2.0]));
     }
 }

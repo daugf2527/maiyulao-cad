@@ -49,6 +49,7 @@ from four_dim_metrics import (
     run_eval,
 )
 from four_dim_pdf_exams import run_all_pdf_exams
+from pdf_structure_recovery import evaluate_structure_recovery, summarize_structure_rows
 
 
 # ---------------------------------------------------------------------------
@@ -423,8 +424,13 @@ def _eval_corpus_pdf_roundtrip_fidelity(
     dwgread_fn: Any,
     work: Path,
     tally: Tally,
-) -> None:
-    """Evaluate real drawings on 4 strict fidelity ratios (layers, mojibake/dedup, aspect, 8x8 visual F1)."""
+) -> list[dict[str, Any]]:
+    """Evaluate real drawings on 4 strict fidelity ratios (layers, mojibake/dedup, aspect, 8x8 visual F1).
+
+    Returns the per-drawing structure recovery matrix (`pdf_structure_recovery`), which compares the
+    visual, recover (with and without source identity) and CLI imports on one fixed layout and page.
+    """
+    structure_rows: list[dict[str, Any]] = []
     for idx, it in enumerate(items):
         sub = work / f"pdf_rt_{idx:03d}"
         sub.mkdir(parents=True, exist_ok=True)
@@ -445,6 +451,16 @@ def _eval_corpus_pdf_roundtrip_fidelity(
             else:
                 tally.record("strict_pass", f"vector_pdf_triage::{it.rel_id}")
             continue
+
+        # Structure matrix runs on its own export, so a failed visual roundtrip never hides it.
+        structure = evaluate_structure_recovery(
+            runner,
+            lambda ws, code: run_eval(runner, ws, code),
+            it.path,
+            sub / "structure",
+        )
+        if structure is not None:
+            structure_rows.append({"id": it.rel_id, **structure})
 
         # CAD -> PDF -> DWG 4-metric roundtrip
         _, ins0_raw, _ = runner(["inspect", str(it.path), "--json"])
@@ -520,7 +536,8 @@ def _eval_corpus_pdf_roundtrip_fidelity(
                 auto_fit_f1=auto_sim["f1_tol"],
             )
 
-        # Honest separate check: Native object (`INSERT` & `DIMENSION`) survival across PDF roundtrip!
+        # Native object (`INSERT` & `DIMENSION`) counts after the default JS import, which is `visual`.
+        # This row is the picture baseline only; block/dimension recovery is the structure matrix above.
         orig_types = ins0.get("entity_types") or {}
         orig_inserts = int(orig_types.get("INSERT") or 0)
         orig_dims = int(orig_types.get("DIMENSION") or 0)
@@ -533,9 +550,11 @@ def _eval_corpus_pdf_roundtrip_fidelity(
             tally.record(
                 "strict_pass" if kept_native else "diff",
                 f"pdf_native_blocks_dims::{it.rel_id}",
+                import_mode="visual",
                 inserts_before_after=[orig_inserts, back_inserts],
                 dims_before_after=[orig_dims, back_dims],
             )
+    return structure_rows
 
 
 def _eval_52check_pdf_pages_rulers_and_template(
@@ -813,7 +832,7 @@ def run_pdf_dwg_suite(
     exams_res = run_all_pdf_exams(bin_path, work_dir / "pr1_to_8_exams")
     for ex in exams_res["exams"]:
         tally.record("strict_pass" if ex["ok"] else "fail", ex["id"], **{k: v for k, v in ex.items() if k not in {"id", "ok"}})
-    _eval_corpus_pdf_roundtrip_fidelity(runner, corpus_sample, dwgread_fn, work_dir / "corpus_rt", tally)
+    structure_rows = _eval_corpus_pdf_roundtrip_fidelity(runner, corpus_sample, dwgread_fn, work_dir / "corpus_rt", tally)
     pdf52 = _eval_52check_pdf_pages_rulers_and_template(runner, repo_root, shutil.which("dwgread"), work_dir, tally)
     bc_quad = _eval_bricscad_real_apartment_four_quadrants(runner, bricscad_runner, repo_root, dwgread_fn, work_dir, tally)
     return {
@@ -821,4 +840,6 @@ def run_pdf_dwg_suite(
         "pr1_to_8_exams_passed": f"{exams_res['passed']}/{exams_res['total']}",
         "pdf_52_checks": pdf52,
         "bricscad_real_apartment_quadrants": bc_quad,
+        # Reported beside the ledger, not tallied: see `pdf_structure_recovery` (#920).
+        "structure_recovery": {"summary": summarize_structure_rows(structure_rows), "rows": structure_rows},
     }
