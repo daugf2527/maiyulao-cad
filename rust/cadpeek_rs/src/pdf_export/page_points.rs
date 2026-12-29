@@ -41,6 +41,18 @@ pub(super) struct LocalFrame {
 }
 
 impl LocalFrame {
+    /// Minimise the sum of absolute coordinate offsets. Bent slivers can
+    /// have two long arms and no single useful principal axis.
+    fn median_origin(points: &[(f64, f64)]) -> Self {
+        let median = |mut values: Vec<f64>| {
+            let mid = values.len() / 2;
+            *values.select_nth_unstable_by(mid, f64::total_cmp).1 as f32
+        };
+        let x = median(points.iter().map(|p| p.0).collect());
+        let y = median(points.iter().map(|p| p.1).collect());
+        Self { m: [1., 0., 0., 1., x, y] }
+    }
+
     /// Centred on the points, with x along their longest direction.
     fn along(points: &[(f64, f64)]) -> Self {
         let n = points.len().max(1) as f64;
@@ -117,6 +129,32 @@ impl PdfViewport {
         } else {
             first
         }
+    }
+
+    /// A PDF fill applies its winding rule to the whole path. If one ring needs
+    /// local coordinates, all its siblings must use the same frame.
+    pub(super) fn compound_fill(&self, rings: &[Vec<(f64, f64)>]) -> ClosedPoints {
+        let preserves = |kind| rings.iter().all(|ring| {
+            keeps_area(ring, |at| polygon_area(ring, at), kind)
+        });
+        let rounded = rings.iter().all(|ring| self.fill_points(ring) == PagePoints::Rounded);
+        if rounded {
+            return ClosedPoints { points: PagePoints::Rounded, keeps_area: true };
+        }
+        let Some(ring) = rings.iter().find(|ring| {
+            !keeps_area(ring, |at| polygon_area(ring, at), PagePoints::Exact)
+        }) else {
+            return ClosedPoints { points: PagePoints::Exact, keeps_area: true };
+        };
+        let points = PagePoints::Local(LocalFrame::along(ring));
+        if preserves(points) {
+            return ClosedPoints { points, keeps_area: true };
+        }
+        let translated = PagePoints::Local(LocalFrame::median_origin(ring));
+        if preserves(translated) {
+            return ClosedPoints { points: translated, keeps_area: true };
+        }
+        ClosedPoints { points, keeps_area: false }
     }
 
     /// The points of a stroked closed polyline.
