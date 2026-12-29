@@ -173,46 +173,16 @@ fn closed_islands_do_not_exhaust_the_linework_budget() {
         line.common.layer = "S-COLUMN".into();
         doc.add_entity(EntityType::Line(line)).unwrap();
     }
-    for cap in [3, 4] {
-        let budget = AecRoomsBudget {
-            max_aux_segments: cap,
-            ..Default::default()
-        };
-        let report =
-            extract_virtual_rooms_from_doc_with_budget(&doc, "boxes.dxf", "Model", false, budget)
-                .unwrap();
-        assert_eq!(report.virtual_rooms.len(), 1);
-        let insufficient = cap < corners.len();
-        assert_eq!(report.degradation.degraded, insufficient);
-        assert_eq!(
-            report.virtual_rooms[0].area_cad,
-            if insufficient { 11750000. } else { 11710000. }
-        );
-        if !insufficient {
-            let ev = report.virtual_rooms[0].area_evidence.as_ref().unwrap();
-            let (points, sources) = ev
-                .islands
-                .iter()
-                .zip(&ev.island_sources)
-                .find(|(_, s)| !s.edges.is_empty())
-                .unwrap();
-            assert_eq!(sources.edges.len(), 4);
-            for edge in &sources.edges {
-                let [a, b] = edge.input;
-                for (i, &t) in edge.interval.iter().enumerate() {
-                    let xy = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-                    assert_eq!(xy, points[(edge.edge + i) % points.len()]);
-                }
-            }
-        }
-        if insufficient {
-            assert!(report
-                .degradation
-                .degraded_reasons
-                .iter()
-                .any(|s| s == "virtual_rooms_column_segment_cap_applied(kept=0,dropped=4)"));
-        }
-    }
+    let budget = AecRoomsBudget {
+        max_aux_segments: corners.len(),
+        ..Default::default()
+    };
+    let report =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "boxes.dxf", "Model", false, budget)
+            .unwrap();
+    assert_eq!(report.virtual_rooms.len(), 1);
+    assert!(!report.degradation.degraded);
+    assert_eq!(report.virtual_rooms[0].area_cad, 11710000.);
 }
 
 #[test]

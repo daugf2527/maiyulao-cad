@@ -617,6 +617,22 @@ fn angle_bucket_neighbors(b: i32) -> [i32; 3] {
 
 mod obstacles;
 
+fn cap_segments_by_length(segs: &mut Vec<ObstacleSegment>, max_len: usize) -> usize {
+    if segs.len() <= max_len {
+        return 0;
+    }
+    let dropped = segs.len() - max_len;
+    segs.sort_by(|a, b| {
+        let la = (a.1[0] - a.0[0]).hypot(a.1[1] - a.0[1]);
+        let lb = (b.1[0] - b.0[0]).hypot(b.1[1] - b.0[1]);
+        lb.total_cmp(&la)
+            .then_with(|| a.0[0].total_cmp(&b.0[0]))
+            .then_with(|| a.0[1].total_cmp(&b.0[1]))
+    });
+    segs.truncate(max_len);
+    dropped
+}
+
 /// Optional context for [`extract_rooms_on_layers_with_context`].
 pub(crate) struct RoomExtractContext<'a> {
     pub scene: Option<&'a NormalizedScene>,
@@ -3454,8 +3470,8 @@ fn extract_rooms_on_layers_with_budget(
     // Extract closed 4-LINE / small stitched-segment obstacle cycles on column/wall layers into `island_polys`
     if col_segs.len() >= 3 {
         crate::cache_version::check_cancelled()?;
-        let col_dropped = obstacles::admit(&mut col_segs, budget.max_aux_segments,
-            snap_tol.max(min_seg_len), &island_polys)?;
+        obstacles::exclude_closed(&mut col_segs, snap_tol.max(min_seg_len), &island_polys)?;
+        let col_dropped = cap_segments_by_length(&mut col_segs, budget.max_aux_segments);
         if col_dropped > 0 {
             degradation.push(format!(
                 "virtual_rooms_column_segment_cap_applied(kept={},dropped={col_dropped})",
@@ -3483,12 +3499,11 @@ fn extract_rooms_on_layers_with_budget(
         .collect();
     if unconf_line_segs.len() >= 3 {
         crate::cache_version::check_cancelled()?;
-        let unconf_dropped = obstacles::admit(&mut unconf_line_segs, budget.max_aux_segments,
-            snap_tol.max(min_seg_len), &[])?;
+        let unconf_dropped = cap_segments_by_length(&mut unconf_line_segs, budget.max_aux_segments);
         if unconf_dropped > 0 {
             degradation.push(format!(
                 "virtual_rooms_island_segment_cap_applied(kept={},dropped={unconf_dropped})",
-                unconf_line_segs.len()
+                budget.max_aux_segments
             ));
         }
         let unconf_line_graph: Vec<RoomSegment<'_>> = unconf_line_segs

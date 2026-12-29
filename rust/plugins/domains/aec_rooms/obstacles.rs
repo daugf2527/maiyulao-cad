@@ -52,16 +52,15 @@ pub(super) fn unique(inputs: Vec<Island>) -> Vec<Island> {
     rings.into_values().collect()
 }
 
-/// Preserve the total admission cap. Don't spend it rediscovering isolated
-/// closed contours and don't turn arbitrary subsets of a graph into faces.
-pub(super) fn admit(
+/// Avoid snapping independent, already closed sources into a fictitious
+/// intermediate obstacle. Mixed groups must still participate in noding.
+pub(super) fn exclude_closed(
     segments: &mut Vec<ObstacleSegment>,
-    cap: usize,
     margin: f64,
     existing: &[Island],
-) -> Result<usize, crate::CadError> {
-    if segments.len() <= cap && existing.is_empty() {
-        return Ok(0);
+) -> Result<(), crate::CadError> {
+    if existing.is_empty() {
+        return Ok(());
     }
     let groups = crate::scene_ir::partition_by_bounds(segments.len(), 0., |i| {
         let (a, b, _) = segments[i];
@@ -82,32 +81,27 @@ pub(super) fn admit(
             }
         }
     }
-    let mut kept = Vec::with_capacity(cap.min(segments.len()));
-    let mut dropped = 0;
-    let mut redundant = 0;
+    let mut retain = vec![true; segments.len()];
     for group in groups {
         crate::cache_version::check_cancelled_typed()?;
-        if group.len() < 3 {
-            continue;
-        }
         let closed = group.iter().all(|&i| {
             let (a, b, row) = segments[i];
             direct.contains(&(row, key(a), key(b)))
         });
         if closed {
-            redundant += group.len();
-        } else if group.len() <= cap - kept.len() {
-            kept.extend(group.into_iter().map(|i| segments[i]));
-        } else {
-            dropped += group.len();
+            for i in group {
+                retain[i] = false;
+            }
         }
     }
+    let count = segments.len();
+    let mut iter = retain.into_iter();
+    segments.retain(|_| iter.next().unwrap_or(true));
     crate::cad_trace::emit(
-        "rooms.obstacle_budget",
+        "rooms.obstacle_inputs",
         serde_json::json!({
-            "inputs":segments.len(),"closed":redundant,"kept":kept.len(),"dropped":dropped,"cap":cap
+            "inputs":count, "already_closed":count-segments.len(), "remaining":segments.len()
         }),
     );
-    *segments = kept;
-    Ok(dropped)
+    Ok(())
 }
