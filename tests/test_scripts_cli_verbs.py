@@ -113,3 +113,76 @@ def test_scripts_only_invoke_exposed_cli_commands():
     assert not stale, "\n".join(stale)
     # The golden parity gate is the canonical consumer; it must stay covered by this scan.
     assert any(c.startswith("scripts/golden_parity_gate.py") and c.endswith(":render") for c in calls), calls
+
+# --- Flag-level contract: the verb existing is not enough, the binary must accept the argv. ---
+# The `render` primitive routes .svg/.pdf by the `-o` extension and refuses `--format svg|pdf`
+# outside `--split-frames` (INVALID_ARGS). An argv that passes the verb scan but carries such a
+# flag would again turn every gate step into ``ok=False`` and silently skip the comparison.
+
+_FIXTURE_DXF = REPO_ROOT / "tests" / "fixtures" / "torture_master.dxf"
+_GATE_STEPS = ("inspect", "crop", "svg", "pdf", "query")
+
+
+def _gate_module():
+    import sys
+
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    import golden_parity_gate
+
+    return golden_parity_gate
+
+
+@pytest.mark.skipif(not CAD_BIN.is_file(), reason="maiyulao-cad binary not present")
+def test_golden_gate_every_render_step_is_accepted_by_binary(tmp_path):
+    gate = _gate_module()
+    record = gate.measure_drawing(
+        str(CAD_BIN), _FIXTURE_DXF, tmp_path, "torture", save_artifacts=True, timeout_s=120
+    )
+    assert record["errors"] == [], record["errors"]
+    assert record["ok"] is True
+    for step in _GATE_STEPS:
+        assert record[step]["ok"] is True, (step, record[step])
+    assert record["crop"]["width"] > 0 and record["crop"]["height"] > 0
+    assert record["svg"]["elements_written"] > 0
+    assert record["pdf"]["page_count"] >= 1
+    svg_head = (tmp_path / "exports" / "torture.svg").read_bytes().lstrip()[:64]
+    assert svg_head.startswith((b"<?xml", b"<svg")), svg_head
+    assert (tmp_path / "exports" / "torture.pdf").read_bytes().startswith(b"%PDF-")
+
+
+@pytest.mark.skipif(not CAD_BIN.is_file(), reason="maiyulao-cad binary not present")
+@pytest.mark.parametrize("fmt", ["svg", "pdf"])
+def test_render_refuses_format_flag_for_vector_outputs(tmp_path, fmt):
+    gate = _gate_module()
+    out = tmp_path / f"x.{fmt}"
+    ok, _payload, err = gate._run_json_cmd(
+        [str(CAD_BIN), "render", str(_FIXTURE_DXF), "-o", str(out), "--format", fmt, "--json"], 60
+    )
+    assert ok is False
+    assert "InvalidFormat" in err, err
+    assert not out.exists()
+    # The same argv without --format is the gate's form and must succeed.
+    ok2, payload2, err2 = gate._run_json_cmd(
+        [str(CAD_BIN), "render", str(_FIXTURE_DXF), "-o", str(out), "--json"], 60
+    )
+    assert ok2 is True, err2
+    assert payload2.get("ok", True) is True
+    assert out.is_file() and out.stat().st_size > 0
+
+
+def test_golden_gate_unrunnable_binary_fails_every_step_loudly(tmp_path):
+    gate = _gate_module()
+    record = gate.measure_drawing(
+        str(tmp_path / "missing-maiyulao-cad"),
+        _FIXTURE_DXF,
+        tmp_path,
+        "t",
+        save_artifacts=False,
+        timeout_s=5,
+    )
+    assert record["ok"] is False
+    for step in _GATE_STEPS:
+        assert record[step]["ok"] is False, step
+    assert any(e.startswith("svg:") for e in record["errors"])
+    assert any(e.startswith("pdf:") for e in record["errors"])

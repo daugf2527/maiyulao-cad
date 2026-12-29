@@ -17,6 +17,37 @@ use serde_json::{json, Value};
 const MAX_COORD_ABS: f64 = 1e12;
 const DEFAULT_OPEN_ARC_STEP_RAD: f64 = std::f64::consts::PI / 16.0;
 
+/// Bound the numeric copy even for calls made without the JS wrapper.
+pub(super) fn eval_match(args: &[Value]) -> Result<Value, CadError> {
+    use cad_kernel::matching::{minimum_cost_matching, MAX_MATCH_CELLS};
+
+    let [Value::Array(rows)] = args else {
+        return Err(CadError::invalid_args("cad.match requires one cost matrix"));
+    };
+    let width = rows.first().and_then(Value::as_array).map_or(0, Vec::len);
+    if rows.len().saturating_mul(width.max(1)) > MAX_MATCH_CELLS {
+        return Err(CadError::invalid_args(format!(
+            "cad.match accepts up to {MAX_MATCH_CELLS} rows and cells"
+        )));
+    }
+    let mut costs = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let entries = row.as_array().filter(|r| r.len() == width).ok_or_else(|| {
+            CadError::invalid_args("cad.match requires a rectangular cost matrix")
+        })?;
+        let mut values = Vec::with_capacity(width);
+        for (j, value) in entries.iter().enumerate() {
+            values.push(value.as_f64().ok_or_else(|| {
+                CadError::invalid_args(format!("cad.match costMatrix[{i}][{j}] must be a number"))
+            })?);
+        }
+        costs.push(values);
+    }
+    let result = minimum_cost_matching(&costs)
+        .map_err(|e| CadError::invalid_args(format!("cad.match: {e}")))?;
+    serde_json::to_value(result).map_err(|e| CadError::runtime(e.to_string()))
+}
+
 /// Entry point for `__cad_native.offsetPolygon(points, delta, opts?)`.
 pub(super) fn eval_offset_polygon(args: &[Value]) -> Result<Value, CadError> {
     let raw_input = args.first().ok_or_else(|| {
@@ -613,6 +644,25 @@ fn sample_cavalier_polyline(pline: &Polyline<f64>, origin: [f64; 2]) -> Vec<[f64
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn match_validates_native_arguments_without_the_js_wrapper() {
+        assert!(eval_match(&[]).is_err());
+        assert!(eval_match(&[json!([]), json!([])]).is_err());
+        for bad in [
+            json!(null),
+            json!([0]),
+            json!([[], [0]]),
+            json!([[-1]]),
+            json!([[true]]),
+            json!([["1"]]),
+            json!([[null]]),
+        ] {
+            assert!(eval_match(&[bad]).is_err());
+        }
+        let oversized = Value::Array(vec![json!([]); cad_kernel::matching::MAX_MATCH_CELLS + 1]);
+        assert!(eval_match(&[oversized]).is_err());
+    }
 
     fn concave_l_shape() -> Value {
         json!([

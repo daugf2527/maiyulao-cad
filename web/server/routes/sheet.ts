@@ -37,7 +37,7 @@ export const sheetRoutes = new Hono()
   .get('/measure', ask('measure'))
   .get('/rooms', ask('measure', () => ['--rooms', '--limit=0']))
   .get('/audit', ask('audit'))
-  .get('/instances', ask('measure', (c) => ['--instances', `--block=${nameOf(c.req.query('block'))}`, '--limit=2000']))
+  .get('/instances', ask('measure', (c) => ['--instances', `--block=${nameOf(c.req.query('block'))}`, '--limit=0']))
   .get('/search', async (c) => {
     // Pasted text can have a tab or a line end in it, and the CLI cannot be started with some control characters.
     const text = c.req.query('text')?.replace(/\p{Cc}/gu, ' ').trim().slice(0, MAX_NAME)

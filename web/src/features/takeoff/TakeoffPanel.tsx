@@ -3,7 +3,8 @@ import { useQuery } from '@tanstack/react-query'
 import { useI18n } from '../../i18n/useI18n'
 import { count, oneLine } from '../../lib/format'
 import { queries } from '../../lib/queries'
-import type { Room } from '../../lib/types'
+import type { Measure, Room } from '../../lib/types'
+import { blockLedger, checkLedger } from '../../../shared/takeoffLedger'
 import { Fact } from '../../ui/Fact'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Segments } from '../../ui/Segments'
@@ -62,6 +63,7 @@ export function TakeoffPanel({ docId, layout, block, room, onBlock, onRoom }: Pr
                 ))}
               </List>
             )}
+            {mode === 'blocks' && block !== null && <Coverage docId={docId} layout={layout} block={block} measure={data} />}
             {mode === 'rooms' && <RoomList docId={docId} layout={layout} active={room} onRoom={onRoom} />}
             {mode === 'lengths' && (
               <List left={t.takeoff.layer} right={t.takeoff.lineLength}>
@@ -83,6 +85,28 @@ export function TakeoffPanel({ docId, layout, block, room, onBlock, onRoom }: Pr
         </div>
       )}
     </Loaded>
+  )
+}
+
+/**
+ * How many of the row's blocks are highlighted. A row must never look smaller on the drawing than it counts, so when some
+ * blocks cannot be shown the panel says so instead of leaving it to be noticed (#867).
+ */
+function Coverage({ docId, layout, block, measure }: { docId: string; layout: string; block: string; measure: Measure }) {
+  const { t } = useI18n()
+  const instances = useQuery(queries.instances(docId, layout, block))
+  if (!instances.data) return null
+  const counts = measure.by_block.filter((item) => item.block === block)
+  const ledger = blockLedger({
+    fingerprint: docId, layout, units: measure.units, scale_source: measure.scale_source, counts, instances: instances.data.instances,
+  })
+  const row = ledger.items[0]
+  if (!row) return null
+  const short = instances.data.truncated === true || checkLedger(ledger).some((problem) => problem.code === 'sum_mismatch')
+  return (
+    <div className="border-t border-line px-3.5 py-2 text-xs">
+      {short ? <Caution>{t.takeoff.notAllShown(row.members.length, row.quantity)}</Caution> : <PanelHint>{t.takeoff.highlighted(row.members.length)}</PanelHint>}
+    </div>
   )
 }
 

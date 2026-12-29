@@ -4,7 +4,9 @@
 # Pin version:
 #   $env:MAIYULAO_CAD_VERSION="v8.0.0"; irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 param(
-    [switch]$SkipVerify
+    [switch]$SkipVerify,
+    # Skip the Start Menu shortcut to the double-click web viewer launcher (#892).
+    [switch]$NoShortcut
 )
 $ErrorActionPreference = "Stop"
 # Windows 7 / Server 2008 R2 PowerShell defaults to TLS 1.0; GitHub requires TLS 1.2+.
@@ -251,6 +253,30 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     [void][MaiyulaoCad.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$Result)
 }
 
+function Add-WebViewerShortcut {
+    # Start Menu entry for the launcher shipped in newer archives: it runs
+    # `maiyulao-cad.exe web --open [file]` in a visible console, so closing that window
+    # stops the viewer, and a .dwg/.dxf dropped on the shortcut opens directly.
+    param([string]$Dir)
+    $Launcher = Join-Path $Dir "Maiyulao-CAD-Web.cmd"
+    if (-not (Test-Path -LiteralPath $Launcher)) {
+        return $null
+    }
+    $Programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
+    if (-not $Programs) {
+        return $null
+    }
+    $LinkPath = Join-Path $Programs "Maiyulao CAD Web Viewer.lnk"
+    $Shell = New-Object -ComObject WScript.Shell
+    $Link = $Shell.CreateShortcut($LinkPath)
+    $Link.TargetPath = $Launcher
+    $Link.WorkingDirectory = $Dir
+    $Link.IconLocation = (Join-Path $Dir "maiyulao-cad.exe") + ",0"
+    $Link.Description = "Open DWG/DXF drawings in the Maiyulao CAD web viewer"
+    $Link.Save()
+    return $LinkPath
+}
+
 function Add-UserPathEntry {
     param(
         [string]$Dir,
@@ -374,6 +400,17 @@ try {
     $BinPath = Join-Path $InstallDir "maiyulao-cad.exe"
     Write-Host "Installed to $BinPath"
     & $BinPath --version
+    if (-not $NoShortcut -and $env:MAIYULAO_NO_SHORTCUT -ne "1") {
+        try {
+            $LinkPath = Add-WebViewerShortcut -Dir $InstallDir
+            if ($LinkPath) {
+                Write-Host "Start Menu: $LinkPath (double-click, or drop a .dwg/.dxf on it)"
+            }
+        } catch {
+            Write-Warning "Could not create the Start Menu shortcut: $($_.Exception.Message)"
+        }
+    }
+    Write-Host "Web viewer: maiyulao-cad web --open [drawing.dwg]  (close the window or Ctrl+C to stop)"
 } finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }

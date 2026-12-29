@@ -317,6 +317,87 @@ fn a_viewport_lists_the_loops_it_shows() {
     assert_close("area", number(cut_out, "area"), 48.0, 1e-6);
 }
 
+/// #910: a viewport clip rebuilds `hatch.boundary_loops`, so `booleanPolygons()` measures the
+/// fill the row shows instead of the uncut hatch. Sheets cut the outline, cut around the hole,
+/// cut the hatch into two pieces, show it whole, and cut it at scale 2.
+const CLIPS: &str = r#"
+    const d = new cad.Drawing({ units: "mm" });
+    d.hatch({ points: [[0,0],[10,0],[10,10],[0,10]], holes: [[[3,3],[7,3],[7,7],[3,7]]] });
+    const sheet = (name, size, view_center, scale) =>
+        d.layout(name, [100, 100], [{ center: [50, 50], size, view_center, scale }]);
+    sheet("WHOLE", [40, 40], [5, 5], 1);
+    sheet("OUTLINE", [3, 3], [8, 5], 1);
+    sheet("AROUND_HOLE", [6, 6], [5, 5], 1);
+    sheet("PIECES", [12, 2], [5, 5], 1);
+    sheet("SCALED", [3, 3], [8, 5], 2);
+    d.save("clip.dwg");
+    const shoelace = pts => Math.abs(pts.reduce((sum, p, i) => {
+        const q = pts[(i + 1) % pts.length];
+        return sum + p[0] * q[1] - q[0] * p[1];
+    }, 0)) / 2;
+    const inside = (p, b) => p[0] >= b[0] - 1e-9 && p[1] >= b[1] - 1e-9
+        && p[0] <= b[2] + 1e-9 && p[1] <= b[3] + 1e-9;
+    const sheets = ["Model", "WHOLE", "OUTLINE", "AROUND_HOLE", "PIECES", "SCALED"];
+    return Object.fromEntries(sheets.map(layout => {
+        const rows = cad.open("clip.dwg", { layout }).entities({ type: "HATCH" });
+        const [row] = rows;
+        const loops = row.hatch.boundary_loops;
+        return [layout, {
+            rows: rows.length,
+            area: row.area,
+            union: cad.booleanPolygons("union", [row], []).area,
+            own: loops.reduce((s, l) => s + (l.role === "hole" ? -1 : 1) * shoelace(l.points), 0),
+            in_bbox: loops.every(l => l.points.every(p => inside(p, row.bbox))),
+            boundary: loops.map(l => [l.index, l.role, l.parent_index ?? null]),
+            loops: row.loops.map(l => [l.index, l.role, l.parent_index ?? null]),
+        }];
+    }));
+"#;
+
+#[test]
+fn boolean_polygons_measure_the_part_a_viewport_shows() {
+    let ws = hermetic_tempdir();
+    let got = eval(ws.path(), CLIPS);
+    // (sheet, row area, union area, loops)
+    let expected = [
+        ("Model", 84.0, 84.0, json!([[0, "outer", null], [1, "hole", 0]])),
+        ("WHOLE", 84.0, 84.0, json!([[0, "outer", null], [1, "hole", 0]])),
+        // The example of the issue: before the fix the union was 84, the uncut hatch.
+        ("OUTLINE", 7.5, 7.5, json!([[0, "outer", null]])),
+        ("AROUND_HOLE", 20.0, 20.0, json!([[0, "outer", null], [1, "hole", 0]])),
+        // Points stay on the sheet while `area` is in model units (1 sheet mm = 2 model mm),
+        // so the union of the visible 22 model mm² is 22 / 2² on the sheet, not the uncut 21.
+        ("SCALED", 22.0, 5.5, json!([[0, "outer", null]])),
+    ];
+    for (sheet, area, union, loops) in expected {
+        let row = &got[sheet];
+        assert_eq!(row["rows"], 1, "{sheet}: {row}");
+        assert_close(&format!("{sheet} area"), number(row, "area"), area, 1e-6);
+        assert_close(&format!("{sheet} union"), number(row, "union"), union, 1e-6);
+        assert_close(&format!("{sheet} own loops"), number(row, "own"), union, 1e-6);
+        assert_eq!(row["boundary"], loops, "{sheet}: {row}");
+        assert_eq!(row["loops"], row["boundary"], "{sheet}: loops and boundary_loops agree");
+        assert_eq!(row["in_bbox"], true, "{sheet}: no loop reaches past the clipped bbox");
+    }
+    // Two separate pieces left and right of the hole: two filled loops and no hole.
+    let pieces = &got["PIECES"];
+    assert_close("PIECES area", number(pieces, "area"), 12.0, 1e-6);
+    assert_close("PIECES union", number(pieces, "union"), 12.0, 1e-6);
+    let mut roles: Vec<_> = pieces["boundary"]
+        .as_array()
+        .expect("loops")
+        .iter()
+        .map(|l| (l[1].as_str().expect("role").to_owned(), l[2].clone()))
+        .collect();
+    roles.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        roles,
+        [("disjoint".to_owned(), Value::Null), ("outer".to_owned(), Value::Null)],
+        "{pieces}"
+    );
+    assert_eq!(pieces["loops"], pieces["boundary"], "{pieces}");
+}
+
 #[test]
 fn only_a_hatch_has_loops() {
     let ws = hermetic_tempdir();
