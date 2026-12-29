@@ -188,17 +188,9 @@ fn guarded_world_xy(
     })
 }
 
-/// Whether an OCS extrusion `normal` names a direction the arbitrary-axis algorithm can use:
-/// every component finite.
-///
-/// Only the direction matters, so a finite magnitude is never range-checked:
-/// [`crate::transform::normalize_ocs_normal`] rescales huge components before normalizing, and a
-/// zero-length normal takes the kernel-wide `+Z` default. A NaN/Inf component names no
-/// direction at all. Single source for [`ocs_plane_matrix`] and the planar polyline rules.
-#[inline]
-pub fn ocs_normal_is_defined(normal: &Vector3) -> bool {
-    normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite()
-}
+/// OCS normal rule shared with the conic rules; see [`crate::transform::ocs_normal_is_defined`].
+/// Single source for [`ocs_plane_matrix`] and the planar polyline rules.
+pub use crate::transform::ocs_normal_is_defined;
 
 /// Defined-geometry rule for `LWPOLYLINE` (2D vertices: no stored Z), its normal included.
 ///

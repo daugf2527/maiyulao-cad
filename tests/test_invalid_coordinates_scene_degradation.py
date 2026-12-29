@@ -75,6 +75,24 @@ def ellipse_sweep(start, end):
             f"11\n10\n21\n0\n31\n0\n40\n0.5\n41\n{start}\n42\n{end}\n")
 
 
+def circle_normal(nz, nx=0):
+    """Circle r=5 (perimeter 10*pi) on extrusion ``(nx, 0, nz)``."""
+    return f"0\nCIRCLE\n8\n0\n10\n10\n20\n10\n30\n0\n40\n5\n210\n{nx}\n220\n0\n230\n{nz}\n"
+
+
+def arc_normal(nz, ny=0):
+    """Quarter arc r=5 (length 2.5*pi) on extrusion ``(0, ny, nz)``."""
+    return ("0\nARC\n8\n0\n10\n10\n20\n10\n30\n0\n40\n5\n"
+            f"210\n0\n220\n{ny}\n230\n{nz}\n50\n0\n51\n90\n")
+
+
+def ellipse_normal(nz):
+    """Full ellipse a=10, b=5 on extrusion ``(0, 0, nz)`` (the normal spans the minor axis)."""
+    return ("0\nELLIPSE\n8\n0\n100\nAcDbEllipse\n10\n0\n20\n0\n30\n0\n"
+            f"11\n10\n21\n0\n31\n0\n210\n0\n220\n0\n230\n{nz}\n"
+            "40\n0.5\n41\n0\n42\n6.283185307179586\n")
+
+
 def dxf(entities, blocks=""):
     block_section = f"0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n" if blocks else ""
     return HEADER + block_section + "0\nSECTION\n2\nENTITIES\n" + entities + "0\nENDSEC\n0\nEOF\n"
@@ -108,6 +126,14 @@ CASES = {
     "polyline2d_neg_inf_normal": LINES + polyline2d_normal("-inf"),
     "ellipse_nan_start_parameter": LINES + ellipse_sweep("nan", 6.283185307179586),
     "ellipse_inf_end_parameter": LINES + ellipse_sweep(0, "inf"),
+    # Conics follow the same normal rule as the polylines: a NaN/Inf extrusion used to be
+    # replaced by +Z and measured there while an identical polyline normal was rejected.
+    "circle_nan_normal": LINES + circle_normal("nan"),
+    "circle_inf_normal_x": LINES + circle_normal(1, nx="inf"),
+    "arc_neg_inf_normal_y": LINES + arc_normal(1, ny="-inf"),
+    "arc_nan_normal": LINES + arc_normal("nan"),
+    "ellipse_nan_normal": LINES + ellipse_normal("nan"),
+    "ellipse_inf_normal": LINES + ellipse_normal("inf"),
 }
 
 
@@ -212,6 +238,13 @@ HALF_ELLIPSE = 3.141592653589793 * (45 - (35 * 25) ** 0.5) / 2
     ("lwpoly_huge_normal", lwpoly_normal("1e300"), TRIANGLE_PERIMETER),
     ("lwpoly_zero_normal", lwpoly_normal(0), TRIANGLE_PERIMETER),
     ("polyline2d_flipped_normal", polyline2d_normal(-1), TRIANGLE_PERIMETER),
+    ("circle_flipped_normal", circle_normal(-1), 10 * 3.141592653589793),
+    ("circle_huge_normal", circle_normal("1e300"), 10 * 3.141592653589793),
+    ("circle_zero_normal", circle_normal(0), 10 * 3.141592653589793),
+    ("arc_flipped_normal", arc_normal(-1), 2.5 * 3.141592653589793),
+    ("arc_huge_normal", arc_normal("-1e300"), 2.5 * 3.141592653589793),
+    ("ellipse_flipped_normal", ellipse_normal(-1), 2 * HALF_ELLIPSE),
+    ("ellipse_huge_normal", ellipse_normal("1e300"), 2 * HALF_ELLIPSE),
     # Wrap-around (start > end) and far-from-zero sweeps are defined half ellipses.
     ("ellipse_wraparound", ellipse_sweep(4.71238898038469, 1.5707963267948966), HALF_ELLIPSE),
     ("ellipse_far_parameters", ellipse_sweep(-628.3185307179587, -625.1769380643689),

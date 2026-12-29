@@ -3172,9 +3172,41 @@ fn ocs_normal_and_ellipse_sweep_follow_one_rule_in_probe_and_scene() {
         el.end_parameter = end;
         EntityType::Ellipse(el)
     };
+    let circle = |normal: Vector3| {
+        let mut ci = acadrust::entities::Circle::new();
+        ci.normal = normal;
+        ci.center = Vector3::new(50., 50., 0.);
+        ci.radius = 5.;
+        EntityType::Circle(ci)
+    };
+    let arc = |normal: Vector3| {
+        let mut ar = acadrust::entities::Arc::new();
+        ar.normal = normal;
+        ar.center = Vector3::new(50., 50., 0.);
+        ar.radius = 5.;
+        ar.end_angle = FRAC_PI_2;
+        EntityType::Arc(ar)
+    };
+    let ellipse_n = |normal: Vector3| {
+        let mut el = Ellipse::new();
+        el.normal = normal;
+        el.major_axis = Vector3::new(10., 0., 0.);
+        el.minor_axis_ratio = 0.5;
+        el.start_parameter = 0.;
+        el.end_parameter = TAU;
+        EntityType::Ellipse(el)
+    };
     // The extractors always dropped these; the probe used to call them valid, so they
     // vanished from every total with `invalid_entities_skipped == 0` and no degradation.
+    // Conics with a NaN/Inf normal were the opposite case: `normalize_ocs_normal` turned the
+    // normal into +Z and the scene measured a plane the entity never named.
     let undefined: Vec<EntityType> = vec![
+        circle(Vector3::new(0., 0., f64::NAN)),
+        circle(Vector3::new(f64::INFINITY, 0., 1.)),
+        arc(Vector3::new(0., f64::NEG_INFINITY, 1.)),
+        arc(Vector3::new(f64::NAN, f64::NAN, f64::NAN)),
+        ellipse_n(Vector3::new(0., 0., f64::INFINITY)),
+        ellipse_n(Vector3::new(f64::NAN, 0., 1.)),
         lw(Vector3::new(0., 0., f64::NAN)),
         lw(Vector3::new(f64::INFINITY, 0., 1.)),
         p2(Vector3::new(0., f64::NEG_INFINITY, 1.)),
@@ -3186,6 +3218,10 @@ fn ocs_normal_and_ellipse_sweep_follow_one_rule_in_probe_and_scene() {
     // Defined extremes: flipped, huge and zero-length (+Z default) normals, a wrap-around
     // ellipse sweep and one far from parameter 0.
     let defined: Vec<EntityType> = vec![
+        circle(Vector3::new(0., 0., -1.)),
+        circle(Vector3::new(0., 0., 0.)),
+        arc(Vector3::new(0., 0., f64::MAX)),
+        ellipse_n(Vector3::new(0., 0., -f64::MAX)),
         lw(Vector3::new(0., 0., -1.)),
         lw(Vector3::new(0., 0., f64::MAX)),
         p2(Vector3::new(0., 0., 0.)),
@@ -3209,6 +3245,12 @@ fn ocs_normal_and_ellipse_sweep_follow_one_rule_in_probe_and_scene() {
     assert_eq!(scene.invalid_entities_skipped, n_undefined, "{:?}", scene.entities);
     assert_eq!(scene.entities.len(), n_defined, "{:?}", scene.entities);
     assert!(scene.entities.iter().all(|e| e.length.is_finite() && e.area.is_finite()));
+    // Only the defined circles reach the scene, each with its exact r = 5 area.
+    let circles: Vec<_> = scene.entities.iter().filter(|e| e.etype == "CIRCLE").collect();
+    assert_eq!(circles.len(), 2, "{circles:?}");
+    for c in circles {
+        assert!((c.area - 25. * std::f64::consts::PI).abs() < 1e-6, "{c:?}");
+    }
 }
 
 #[test]

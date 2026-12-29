@@ -5,7 +5,7 @@
 //! `rich_ir::normalize` (`RichPrimitive::Circle` / tessellated conic stroke polylines).
 
 use crate::geom2d::{coord_is_valid, xyz_is_valid};
-use crate::transform::{Mat4, ProjectedArc};
+use crate::transform::{ocs_normal_is_defined, Mat4, ProjectedArc};
 use acadrust::entities::{Arc, Circle, Ellipse};
 use acadrust::EntityType;
 use std::f64::consts::TAU;
@@ -69,34 +69,43 @@ fn vec3_is_valid(v: &acadrust::types::Vector3) -> bool {
     xyz_is_valid(v.x, v.y, v.z)
 }
 
-/// Defined-geometry rule for `CIRCLE`: center (Z included) and radius within the safe range.
+/// Defined-geometry rule for `CIRCLE`: center (Z included) and radius within the safe range,
+/// and a defined OCS normal ([`ocs_normal_is_defined`]).
 ///
 /// Single source shared with the loader probe (`entity_has_invalid_coords`). A plan
 /// projection multiplies the center Z by `0`, so an out-of-range Z (`1e300`) would otherwise
-/// be measured while the probe reports the entity as `invalid_coordinates`.
+/// be measured while the probe reports the entity as `invalid_coordinates`. The normal is the
+/// plane the center and radius live in: a NaN/Inf component names no plane, and
+/// [`crate::transform::normalize_ocs_normal`] would otherwise silently measure the circle on
+/// `+Z`. This is the same rule `LWPOLYLINE`/`POLYLINE2D` apply to their normal.
 #[inline]
 pub fn circle_is_valid(ci: &Circle) -> bool {
-    vec3_is_valid(&ci.center) && coord_is_valid(ci.radius)
+    ocs_normal_is_defined(&ci.normal) && vec3_is_valid(&ci.center) && coord_is_valid(ci.radius)
 }
 
-/// Defined-geometry rule for `ARC`: [`circle_is_valid`]'s rule plus finite angles.
+/// Defined-geometry rule for `ARC`: [`circle_is_valid`]'s rule (normal included) plus finite
+/// angles.
 #[inline]
 pub fn arc_is_valid(ar: &Arc) -> bool {
-    vec3_is_valid(&ar.center)
+    ocs_normal_is_defined(&ar.normal)
+        && vec3_is_valid(&ar.center)
         && coord_is_valid(ar.radius)
         && ar.start_angle.is_finite()
         && ar.end_angle.is_finite()
 }
 
-/// Defined-geometry rule for `ELLIPSE`: center and major axis (Z included), a finite ratio and
-/// finite start/end parameters.
+/// Defined-geometry rule for `ELLIPSE`: center and major axis (Z included), a defined normal,
+/// a finite ratio and finite start/end parameters.
 ///
 /// The parameters bound the sampled sweep exactly like an `ARC`'s angles, so a NaN/Inf one
 /// names no curve; [`extract_ellipse`] rejects it, and the loader probe must count it as
-/// `invalid_coordinates` instead of the entity vanishing from measurement unreported.
+/// `invalid_coordinates` instead of the entity vanishing from measurement unreported. The
+/// normal spans the minor axis (`normal x major`), so a NaN/Inf one names no minor axis and is
+/// rejected by the same [`ocs_normal_is_defined`] rule instead of falling back to `+Z`.
 #[inline]
 pub fn ellipse_is_valid(el: &Ellipse) -> bool {
-    vec3_is_valid(&el.center)
+    ocs_normal_is_defined(&el.normal)
+        && vec3_is_valid(&el.center)
         && vec3_is_valid(&el.major_axis)
         && el.minor_axis_ratio.is_finite()
         && el.start_parameter.is_finite()
@@ -275,6 +284,113 @@ mod tests {
             let ex = extract_ellipse(&e, &Mat4::IDENTITY).expect("defined ellipse sweep");
             assert!((ex.major_radius - 10.0).abs() < 1e-9, "{start}..{end}");
             assert!(ex.bbox.iter().all(|v| v.is_finite()), "{start}..{end}");
+        }
+    }
+
+    #[test]
+    fn ocs_normal_follows_one_rule_for_conics_and_planar_polylines() {
+        use crate::entity_geom::polyline::{lwpolyline_is_valid, polyline2d_is_valid};
+        use acadrust::entities::{LwPolyline, Polyline2D};
+        let circle = |n: Vector3| {
+            let mut ci = Circle::new();
+            ci.normal = n;
+            ci.center = Vector3::new(3.0, 4.0, 0.0);
+            ci.radius = 2.0;
+            ci
+        };
+        let arc = |n: Vector3| {
+            let mut ar = Arc::new();
+            ar.normal = n;
+            ar.center = Vector3::new(3.0, 4.0, 0.0);
+            ar.radius = 2.0;
+            ar.start_angle = 0.0;
+            ar.end_angle = FRAC_PI_2;
+            ar
+        };
+        let ellipse = |n: Vector3| {
+            let mut el = Ellipse::new();
+            el.normal = n;
+            el.center = Vector3::new(3.0, 4.0, 0.0);
+            el.major_axis = Vector3::new(10.0, 0.0, 0.0);
+            el.minor_axis_ratio = 0.5;
+            el.start_parameter = 0.0;
+            el.end_parameter = TAU;
+            el
+        };
+        let lw = |n: Vector3| {
+            let mut lp = LwPolyline::new();
+            lp.normal = n;
+            lp
+        };
+        let p2 = |n: Vector3| {
+            let mut p = Polyline2D::new();
+            p.normal = n;
+            p
+        };
+        // The rule the loader probe reads must agree with every conic extractor on every
+        // normal, and with the rule the planar polylines already apply to theirs.
+        let agrees = |n: Vector3| {
+            let at = [n.x, n.y, n.z];
+            let w = Mat4::IDENTITY;
+            let ok = ocs_normal_is_defined(&n);
+            let (ci, ar, el) = (circle(n), arc(n), ellipse(n));
+            assert_eq!(circle_is_valid(&ci), ok, "circle {at:?}");
+            assert_eq!(arc_is_valid(&ar), ok, "arc {at:?}");
+            assert_eq!(ellipse_is_valid(&el), ok, "ellipse {at:?}");
+            assert_eq!(extract_circle(&ci, &w).is_some(), ok, "circle {at:?}");
+            assert_eq!(extract_arc(&ar, &w).is_some(), ok, "arc {at:?}");
+            assert_eq!(extract_ellipse(&el, &w).is_some(), ok, "ellipse {at:?}");
+            for e in [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(el)] {
+                assert_eq!(extract_conic(&e, &w).is_some(), ok, "conic {at:?}");
+            }
+            assert_eq!(lwpolyline_is_valid(&lw(n)), ok, "lwpolyline {at:?}");
+            assert_eq!(polyline2d_is_valid(&p2(n)), ok, "polyline2d {at:?}");
+            ok
+        };
+        // A NaN/Inf component names no plane: normalize_ocs_normal used to fall back to +Z
+        // and the conic was measured there while the polyline rule rejected the same normal.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for axis in 0..3 {
+                let mut c = [0.0, 0.0, 1.0];
+                c[axis] = bad;
+                assert!(!agrees(Vector3::new(c[0], c[1], c[2])), "{bad} on axis {axis}");
+            }
+            assert!(!agrees(Vector3::new(bad, bad, bad)), "{bad} on every axis");
+        }
+        // Only the direction matters: flipped, tilted, huge, f64::MAX, smallest-normal and
+        // zero-length (the DXF +Z default) normals stay defined and measurable.
+        for n in [
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(0.6, 0.0, 0.8),
+            Vector3::new(1e300, -1e300, 1e300),
+            Vector3::new(0.0, 0.0, f64::MAX),
+            Vector3::new(0.0, 0.0, -f64::MAX),
+            Vector3::new(0.0, 0.0, f64::MIN_POSITIVE),
+            Vector3::new(0.0, 0.0, 0.0),
+        ] {
+            assert!(agrees(n), "{:?}", [n.x, n.y, n.z]);
+        }
+        // A huge normal names the same plane as its unit direction, and the zero-length
+        // default is exactly +Z.
+        let w = Mat4::IDENTITY;
+        let pairs = [
+            (Vector3::new(0.0, 0.0, -1.0), Vector3::new(0.0, 0.0, -f64::MAX)),
+            (Vector3::new(0.0, 0.0, 1.0), Vector3::new(0.0, 0.0, 0.0)),
+        ];
+        let bbox_of = |n: Vector3| {
+            let conics = [
+                EntityType::Circle(circle(n)),
+                EntityType::Arc(arc(n)),
+                EntityType::Ellipse(ellipse(n)),
+            ];
+            conics.map(|e| extract_conic(&e, &w).expect("defined conic").bbox)
+        };
+        for (unit, other) in pairs {
+            for (a, b) in bbox_of(unit).into_iter().zip(bbox_of(other)) {
+                for (x, y) in a.into_iter().zip(b) {
+                    assert!((x - y).abs() < 1e-9, "{a:?} {b:?}");
+                }
+            }
         }
     }
 
