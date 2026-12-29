@@ -382,7 +382,6 @@ fn overlay_plan(nodes: &[&ContourNode], whole_union: bool) -> OverlaySampling {
         if !factor.is_finite() || factor <= 0. {
             return plan;
         }
-        let uniform_plan = plan;
         plan.weighted = Some(factor);
         plan.estimated = plan.total_samples(nodes);
         if plan.estimated > MAX_OVERLAY_CONIC_POINTS {
