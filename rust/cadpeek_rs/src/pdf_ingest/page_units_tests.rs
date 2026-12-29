@@ -138,6 +138,35 @@ fn pdf_scale_tags(reasons: &[String]) -> Vec<&str> {
     tags
 }
 
+/// `degraded_reasons` of a serialized inspect envelope. The envelope omits the key when nothing
+/// degraded (`skip_serializing_if`), so absence reads as no reasons; any other non-array value is
+/// a broken envelope and fails loudly instead of passing as empty.
+fn envelope_degraded_reasons(envelope: &serde_json::Value, layout: &str) -> Vec<String> {
+    match envelope.get("degraded_reasons") {
+        None => Vec::new(),
+        Some(value) => serde_json::from_value(value.clone())
+            .unwrap_or_else(|e| panic!("{layout}: degraded_reasons is not a string list: {e}")),
+    }
+}
+
+#[test]
+fn envelope_degraded_reasons_reads_omitted_key_as_empty_and_rejects_malformed() {
+    let omitted = serde_json::json!({ "probe": {} });
+    assert!(envelope_degraded_reasons(&omitted, "Model").is_empty());
+    let empty = serde_json::json!({ "degraded_reasons": [] });
+    assert!(envelope_degraded_reasons(&empty, "Model").is_empty());
+    let listed = serde_json::json!({ "degraded_reasons": ["pdf_nts_abstained", "x"] });
+    assert_eq!(envelope_degraded_reasons(&listed, "Page 5"), ["pdf_nts_abstained", "x"]);
+    for malformed in [
+        serde_json::json!({ "degraded_reasons": null }),
+        serde_json::json!({ "degraded_reasons": "pdf_nts_abstained" }),
+        serde_json::json!({ "degraded_reasons": [1] }),
+    ] {
+        let caught = std::panic::catch_unwind(|| envelope_degraded_reasons(&malformed, "Page 4"));
+        assert!(caught.is_err(), "{malformed}");
+    }
+}
+
 /// A long-lived host (MCP, web viewer, PyO3) may already hold the whole book when a single
 /// sheet is requested. Every entry that reports scale degradation must then read the requested
 /// sheet's own evidence, exactly as a cold single-page load does, and never page one's.
@@ -168,8 +197,7 @@ fn every_sheet_entry_after_opening_the_book_reports_that_sheet_scale() {
             crate::command_dispatch::pyo3_inspect_json(path, layout, false, false).unwrap();
         let inspect: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(inspect["probe"]["pdf_scale_ratio"].as_f64(), ratio, "pyo3 {layout}");
-        let reasons: Vec<String> =
-            serde_json::from_value(inspect["degraded_reasons"].clone()).unwrap();
+        let reasons = envelope_degraded_reasons(&inspect, layout);
         assert_eq!(pdf_scale_tags(&reasons), want, "pyo3 inspect {layout}");
 
         let (svg, _) = crate::svg_labels::export_svg_to_vec(&crate::svg_labels::SvgExportMemOpts {
