@@ -231,7 +231,10 @@ const TOP_LONG_ABOUT: &str = "\
 卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) engine for humans & AI Agents.
 Zero Python, zero ODA, zero GUI required. Reads binary DWG (AC1009–AC1032) & DXF natively with
 7 orthogonal core primitives (inspect, query, measure, render, audit, diff, annotate),
-deterministic exit codes (0=ok, 1=runtime/parse error, 2=CLI usage error), and structured --json.";
+deterministic exit codes (0=ok, 1=runtime/parse error, 2=CLI usage error), and structured --json.
+Desktop viewer: `maiyulao-cad web --open [drawing.dwg]` serves the embedded web viewer and opens it
+in your browser; close that terminal window (or press Ctrl+C) to stop it. Release archives ship a
+double-click launcher for this (see README).";
 
 const AGENT_AFTER_HELP: &str = "\
 AI AGENT QUICKSTART (7 ORTHOGONAL CORE PRIMITIVES):
@@ -2403,7 +2406,7 @@ fn execute_pdf_import_cmd(
     )
     .map_err(|e| {
         record_step("pdf_import.write", &requested, "ERR");
-        CadError::from_message(&e)
+        _rust_core::compiler_host::pdf_import::cad_error_from_host(&e)
     })?;
     record_step(
         "pdf_import.write",
