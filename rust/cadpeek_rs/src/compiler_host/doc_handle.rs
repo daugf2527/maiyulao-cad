@@ -68,17 +68,8 @@ pub(super) fn parse_bbox_opt(v: Option<&Value>) -> Result<Option<[f64; 4]>, Stri
     }
 }
 
-fn page_cursor(opts: Option<&serde_json::Map<String, Value>>) -> PageCursor {
-    let read = |key: &str| {
-        opts.and_then(|o| o.get(key))
-            .and_then(Value::as_u64)
-            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
-    };
-    PageCursor::new(
-        read("offset").unwrap_or(0),
-        read("limit").unwrap_or(100_000),
-    )
-}
+/// Page size of `doc.entities()`, `doc.rawEntities()` and `doc.texts()` when no limit is given.
+pub(super) const DEFAULT_DOC_LIMIT: usize = 100_000;
 
 fn include_occluded(opts: Option<&serde_json::Map<String, Value>>) -> bool {
     opts.and_then(|o| o.get("include_occluded"))
@@ -754,6 +745,7 @@ impl OpenDocHandle {
         opts: Option<&serde_json::Map<String, Value>>,
         include_hidden: bool,
     ) -> Result<Value, String> {
+        let PageCursor { mut offset, limit } = super::page_cursor(opts, DEFAULT_DOC_LIMIT)?;
         let layer_states = self.cached.layer_states();
         let lineage = match opts.and_then(|o| o.get("lineage")) {
             None | Some(Value::Bool(false)) => None,
@@ -778,7 +770,6 @@ impl OpenDocHandle {
             .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase);
-        let PageCursor { mut offset, limit } = page_cursor(opts);
 
         let mut rows = Vec::new();
         for e in self.top_level_space_entities()? {
@@ -872,6 +863,7 @@ impl OpenDocHandle {
         include_hidden: bool,
         include_points: bool,
     ) -> Result<Value, String> {
+        let cursor = super::page_cursor(opts, DEFAULT_DOC_LIMIT)?;
         let sc = self.scene(include_hidden)?;
         let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
         let etypes = parse_string_list(opts.and_then(|o| o.get("type").or_else(|| o.get("types"))));
@@ -898,7 +890,7 @@ impl OpenDocHandle {
         let res = crate::scene_ir::query_scene_entities_in_scene_with_opts(
             &sc,
             &filter,
-            page_cursor(opts),
+            cursor,
             true,
         )?;
         let rows: Vec<Value> = res
@@ -914,6 +906,7 @@ impl OpenDocHandle {
         opts: Option<&serde_json::Map<String, Value>>,
         include_hidden: bool,
     ) -> Result<Value, String> {
+        let cursor = super::page_cursor(opts, DEFAULT_DOC_LIMIT)?;
         let sc = self.scene(include_hidden)?;
         let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
         let regex_pat = opts.and_then(|o| o.get("regex")).and_then(Value::as_str);
@@ -930,7 +923,7 @@ impl OpenDocHandle {
         let res = crate::scene_ir::query_scene_entities_in_scene_with_opts(
             &sc,
             &filter,
-            page_cursor(opts),
+            cursor,
             true,
         )?;
         let rows: Vec<Value> = res

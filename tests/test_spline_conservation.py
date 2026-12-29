@@ -253,3 +253,163 @@ def test_nested_array_source_to_world(tmp_path, normal):
         bounds = np.array(row["bbox"]).reshape(2, 2)
         assert (xy.min(axis=0) >= bounds[0]-1e-10).all()
         assert (xy.max(axis=0) <= bounds[1]+1e-10).all()
+
+
+def _alternating_loop(space, waves, layer="S"):
+    # Uniform cubic B-spline whose control Y alternates: when axis aligned,
+    # every Y extremum sits on an inner knot, i.e. on a Bezier span end.
+    controls = [(i, 8. if i % 2 else -8.) for i in range(waves)] + [(waves - 1., -20.), (0., -20.)]
+    count, degree = len(controls), 3
+    knots = [0.]*(degree + 1) + [i/(count - degree) for i in range(1, count - degree)] + [1.]*(degree + 1)
+    spline = space.add_spline(dxfattribs={"layer": layer})
+    spline.dxf.degree = degree
+    spline.control_points = controls
+    spline.knots = knots
+    space.add_line(controls[-1], controls[0], dxfattribs={"layer": layer})
+    return spline
+
+
+def _dense_shoelace(spline):
+    # Independent reference: 200k-point polygon of the analytic curve plus the closing LINE.
+    xy = np.array(list(spline.construction_tool().points(np.linspace(0., 1., 200001))))[:, :2]
+    x, y = xy[:, 0], xy[:, 1]
+    return 0.5*abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+@pytest.mark.parametrize("waves", [5, 20])
+@pytest.mark.parametrize("transform", [
+    "identity", "quarter", "rot0.4", "rot1.35", "rot1.5", "mirror_x", "mirror_y",
+    "translate", "far", "tiny", "huge", "nested",
+])
+def test_spline_loop_area_is_rigid_motion_invariant(tmp_path, waves, transform):
+    """#999: an extremum on a knot must not leave a roundoff-length chord that
+    noding drops, which degraded the face to the sampled (low) polygon area."""
+    from ezdxf.math import Matrix44
+
+    reference_doc = ezdxf.new("R2010")
+    reference = _alternating_loop(reference_doc.modelspace(), waves)
+    exact = _dense_shoelace(reference)
+    curve = list(reference.construction_tool().approximate(200000))
+    perimeter = sum(a.distance(b) for a, b in zip(curve, curve[1:])) + curve[-1].distance(curve[0])
+
+    doc = ezdxf.new("R2010")
+    scale = {"tiny": 1e-6, "huge": 1e6}.get(transform, 1.)
+    matrix = {
+        "identity": Matrix44(),
+        "quarter": Matrix44.z_rotate(math.pi/2),
+        "rot0.4": Matrix44.z_rotate(.4),
+        "rot1.35": Matrix44.z_rotate(1.35),
+        "rot1.5": Matrix44.z_rotate(1.5),
+        "mirror_x": Matrix44.scale(-1, 1, 1),
+        "mirror_y": Matrix44.scale(1, -1, 1),
+        "translate": Matrix44.translate(.123, .456, 0),
+        "far": Matrix44.translate(1e6, -2e6, 0),
+        "tiny": Matrix44.scale(scale, scale, 1),
+        "huge": Matrix44.scale(scale, scale, 1),
+    }.get(transform)
+    if transform == "nested":
+        # Axis-aligned source inside two block levels, each a quarter turn.
+        inner = doc.blocks.new("INNER")
+        _alternating_loop(inner, waves, layer="0")
+        outer = doc.blocks.new("OUTER")
+        outer.add_blockref("INNER", (3, 4), dxfattribs={"rotation": 90})
+        doc.modelspace().add_blockref("OUTER", (-50, 25), dxfattribs={"rotation": 270, "layer": "S"})
+    else:
+        space = doc.modelspace()
+        _alternating_loop(space, waves)
+        for entity in space:
+            entity.transform(matrix)
+    path = tmp_path / f"wave{waves}_{transform}.dxf"
+    doc.saveas(path)
+    result = cli("loops", path)
+    assert result["total"] == 1
+    row, = result["loops"]
+    assert row["measurement"]["area_method"] == "integrated_edges"
+    assert row["area"] == pytest.approx(exact*scale*scale, rel=1e-6)
+    assert row["perimeter"] == pytest.approx(perimeter*scale, rel=1e-6)
+
+
+STAIRS = [(2, 5, 0), (2, 5, 10), (12, 5, 10), (12, 5, 0)]
+
+
+def _stroked_paths(svg):
+    """Vertex lists of the stroked SVG paths (M/L/H/V absolute commands)."""
+    import re
+    paths = []
+    for d in re.findall(r'<path d="([^"]*)" stroke=', svg):
+        points, x, y = [], 0., 0.
+        for cmd, args in re.findall(r"([MLHVZ])([^MLHVZ]*)", d):
+            values = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?(?:e-?\d+)?", args)]
+            if cmd == "H":
+                values = [(v, y) for v in values]
+            elif cmd == "V":
+                values = [(x, v) for v in values]
+            else:
+                values = list(zip(values[::2], values[1::2]))
+            for x, y in values:
+                points.append((x, y))
+        paths.append(points)
+    return paths
+
+
+def _render_viewport(tmp_path, name, direction, angle=0.):
+    """Degree-1 3D spline (riser, run, riser) shown through one viewport."""
+    doc = ezdxf.new("R2013")
+    turn = ezdxf.math.Matrix44.z_rotate(angle)
+    doc.modelspace().add_open_spline(
+        [turn.transform(p) for p in STAIRS], degree=1, knots=[0, 0, 1/3, 2/3, 1, 1],
+    )
+    viewport = doc.layouts.get("Layout1").add_viewport(
+        center=(100, 100), size=(100, 100), view_center_point=(0, 5), view_height=40,
+    )
+    viewport.dxf.view_direction_vector = turn.transform_direction(direction)
+    path = tmp_path / f"{name}.dxf"
+    doc.saveas(path)
+    out = tmp_path / f"{name}.svg"
+    subprocess.check_output(
+        [common.cad_bin(), "render", path, "-o", out, "--layout", "Layout1", "--json"], timeout=30,
+    )
+    paths = _stroked_paths(out.read_text())
+    assert len(paths) == 1, paths
+    return paths[0]
+
+
+@pytest.mark.parametrize("direction", [(0, -1, 0), (1, -1, 0)])
+def test_side_view_keeps_spline_risers(tmp_path, direction):
+    # Review of #1004: the XY roundoff merge dropped every sample of a riser
+    # (constant XY, varying Z), so a side view drew one diagonal stroke.
+    a, b, c, d = _render_viewport(tmp_path, "side", direction)
+    assert a[0] == pytest.approx(b[0], abs=.01) and c[0] == pytest.approx(d[0], abs=.01)
+    assert b[1] == pytest.approx(c[1], abs=.01)
+    rise = abs(a[1] - b[1])
+    assert rise > 100
+    assert abs(d[1] - c[1]) == pytest.approx(rise, abs=.01)
+    if direction == (0, -1, 0):
+        assert abs(c[0] - b[0]) == pytest.approx(rise, abs=.01)
+
+
+def test_edge_on_view_keeps_both_risers(tmp_path):
+    # Seen along the run, the run collapses but both risers stay: up, then
+    # back down the same screen line, not a single point.
+    a, b, c = _render_viewport(tmp_path, "edge", (1, 0, 0))
+    assert b[0] == pytest.approx(a[0], abs=.01) and c[0] == pytest.approx(a[0], abs=.01)
+    assert abs(a[1] - b[1]) > 100
+    assert c == pytest.approx(a, abs=.01)
+
+
+@pytest.mark.parametrize("angle", [.4, math.pi/2, 2.5])
+def test_side_view_risers_survive_rigid_rotation(tmp_path, angle):
+    # Turning the spline and the view together is a rigid motion of the scene.
+    reference = _render_viewport(tmp_path, "front", (0, -1, 0))
+    turned = _render_viewport(tmp_path, f"turned{angle}", (0, -1, 0), angle)
+    assert len(turned) == len(reference) == 4
+    for p, q in zip(turned, reference):
+        assert p == pytest.approx(q, abs=.05)
+
+
+def test_plan_view_risers_add_no_stroke(tmp_path):
+    # Counter-example: from above the risers project onto their feet, so the
+    # spline is one stroke along the run with no degenerate extra vertices.
+    path = _render_viewport(tmp_path, "plan", (0, 0, 1))
+    assert len(path) == 2, path
+    assert path[0][1] == pytest.approx(path[1][1], abs=.01)

@@ -2158,7 +2158,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 .skipped(handle, dxftype_name(e), visit.space, reason);
         }
 
-        if visit.space == self.ctx.native_space && self.ctx.entities.len() > first {
+        if visit.space == self.ctx.native_space.name && self.ctx.entities.len() > first {
             if let Some(source) = spatial::SpatialSource::capture(
                 e,
                 visit.world_mat,
@@ -2437,11 +2437,16 @@ fn clip_filled_row(ent: &mut SceneEntity, masks: &Vec<&[[f64; 2]]>, inv_vp_scale
         .map(|r| polyline_perimeter(r, true))
         .sum::<f64>()
         * inv_vp_scale;
-    // The stored loops describe the uncut boundary paths; the cut rings replace them.
+    // The cut rings are the resolved fill: shells with their holes and the islands in them,
+    // never overlapping, which even-odd parity (`Normal`) reproduces whatever style the
+    // source was authored with. The packed paths and the loops that replace the uncut
+    // boundary paths carry that one style, so `booleanPolygons()` does not re-solve the
+    // holes of the visible fill with the authored style.
+    let resolved = acadrust::entities::HatchStyleType::Normal;
     if let Some(hatch) = ent.hatch.as_deref_mut() {
-        hatch.boundary_loops = crate::entity_geom::hatch::derived_boundary_loops(&rings);
+        hatch.replace_with_filled_rings(&rings, resolved);
     }
-    let (points, mut paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
+    let (points, mut paths) = pack_hatch(rings, resolved);
     paths.traits = traits;
     paths.perimeter = ent.perimeter().map(|_| Err("viewport_clipped"));
     let Some(bounds) = bbox_from_points(&points) else {
