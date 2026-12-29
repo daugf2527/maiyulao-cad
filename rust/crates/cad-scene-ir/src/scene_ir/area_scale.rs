@@ -72,7 +72,7 @@ impl CachedAllLoops {
         if net.is_none() {
             reason = Some(loop_area_unavailable_reason(&self.degraded_reasons, reason));
         }
-        let model = scene.active_layout.eq_ignore_ascii_case("Model");
+        let model = scene.is_model_space;
         let scale_zones = if model && reason.as_deref() == Some("multi_scale_modelspace") {
             crate::compute_scale_zones_for_loops(
                 &samples, &self.rows, units.insunits_code, units.to_meters, &vote, area_scale,
