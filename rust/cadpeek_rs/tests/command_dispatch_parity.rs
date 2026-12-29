@@ -312,6 +312,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         include_nonplot_layers: false,
         gap_tol: None,
         include_occluded: false,
+        skip_closed_loops: false,
     }
     .validate()
     .is_err());
@@ -329,6 +330,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         include_nonplot_layers: false,
         gap_tol: None,
         include_occluded: false,
+        skip_closed_loops: false,
     }
     .validate()
     .is_err());
