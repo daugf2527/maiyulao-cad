@@ -926,6 +926,11 @@ impl OverlaySampling {
             node.pts.len()
         }
     }
+
+    /// Points that materializing every ring with this plan produces, saturating.
+    pub(super) fn total_samples(self, nodes: &[&ContourNode]) -> usize {
+        nodes.iter().fold(0, |sum, node| sum.saturating_add(self.sample_count(node)))
+    }
 }
 
 pub(super) fn materialize_contour_node_for_overlay<'a>(

@@ -2894,6 +2894,43 @@ fn sample_count_matches_the_materialized_ring() {
 }
 
 #[test]
+fn level_plans_estimate_the_points_they_materialize() {
+    let half_disk = |x: f64, shallow: bool| {
+        let arc = crate::transform::ProjectedArc {
+            center: (x, 0.), u: (1., 0.), v: (0., 1.), start: 0., sweep: PI,
+        };
+        let (right, left) = ([x + 1., 0.], [x - 1., 0.]);
+        let curve = if shallow {
+            PolyCurveSeg::Shallow(arc, [right, left])
+        } else {
+            PolyCurveSeg::Arc(arc)
+        };
+        regular_node(x, 0., 1., 5)
+            .with_curve_segments(Some(vec![PolyCurveSeg::Line(left, right), curve]))
+    };
+    let materialized = |nodes: &[&ContourNode], plan| nodes.iter().map(|node| {
+        let mut budget = usize::MAX;
+        materialize_contour_node_for_overlay(node, plan, &mut budget).unwrap().0.len()
+    }).sum::<usize>();
+    let empty = compute_level_overlay_steps(&[]);
+    assert_eq!((empty.estimated, empty.weighted), (0, None));
+    let polygon = regular_node(0., 0., 1., 5);
+    assert_eq!(compute_level_overlay_steps(&[&polygon]).estimated, 5);
+    // A few rings keep the uniform plan; sixty overlapping disks exceed its
+    // budget and switch to the weighted one. Both must count what they emit.
+    for (disks, weighted) in [(3, false), (60, true)] {
+        let nodes: Vec<_> = (0..disks).map(|i| circle_node(0.5 * f64::from(i), 0., 1.))
+            .chain([half_disk(-5., false), half_disk(-8., true), regular_node(-11., 0., 1., 7)])
+            .collect();
+        let refs: Vec<_> = nodes.iter().collect();
+        let plan = compute_level_overlay_steps(&refs);
+        assert_eq!(plan.weighted.is_some(), weighted, "{disks}");
+        assert_eq!(plan.estimated, materialized(&refs, plan), "{disks}");
+        assert!(plan.estimated <= MAX_OVERLAY_CONIC_POINTS, "{disks}");
+    }
+}
+
+#[test]
 fn a_dense_circle_grid_keeps_its_budget_reason() {
     let mut doc = CadDocument::new();
     for i in 0..58 * 53 {
