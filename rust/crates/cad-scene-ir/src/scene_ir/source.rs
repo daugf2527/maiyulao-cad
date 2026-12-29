@@ -100,6 +100,24 @@ pub fn identity(e: &SceneEntity) -> Value {
     row
 }
 
+/// A snapshot row, including the full instance path. Never infer a placement
+/// from a handle shared by several INSERTs or by two clipped viewports.
+pub fn instance_evidence(scene: &NormalizedScene, index: usize) -> Option<Value> {
+    let e = scene.entities.get(index)?;
+    let mut row = identity(e);
+    row["scene_row"] = json!(index);
+    row["source_ref"] = json!(super::LoopOrigins::source_ref(scene, index));
+    row["placement"] = json!(e.spatial.as_ref().map(|s| s.matrix().0));
+    if let Some(vp) = viewport(scene, index) {
+        row["viewport"] = json!({
+            "handle_hex": format!("{:X}", vp.handle),
+            "scale": vp.scale,
+            "model_to_paper": vp.model_to_paper,
+        });
+    }
+    Some(row)
+}
+
 fn unit_evidence(units: &super::DrawingUnits) -> Value {
     let status = match units.units_source.as_str() {
         "missing_plot_settings" => "missing_plot_settings",

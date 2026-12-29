@@ -1767,6 +1767,7 @@ fn build_scene_with_diagnostics(
                             &mut ctx,
                             &mut viewport_rows,
                             model_vp_cache::ViewportFinalizeSpec {
+                                model_to_paper: pvp.vp_mat.0,
                                 vp,
                                 vp_scale,
                                 vp_box,

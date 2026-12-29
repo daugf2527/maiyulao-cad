@@ -53,8 +53,9 @@ impl Default for PolygonOffsetOptions {
 }
 
 /// One 2D polygon with an oriented CCW exterior ring and zero or more CW hole rings.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct OverlayPolygon {
+    #[serde(rename = "points")]
     pub exterior: Vec<[f64; 2]>,
     pub holes: Vec<Vec<[f64; 2]>>,
 }
@@ -115,21 +116,18 @@ fn ring_is_finite(ring: &[[f64; 2]]) -> bool {
 }
 
 /// Compute `subject \ (⋃ clips)` via single-threaded `i_overlay::FloatOverlay` in a
-/// local frame shifted by `-origin`, returning total net area and the largest resulting
-/// shape (re-translated back to world coordinates).
+/// local frame shifted by `-origin`, returning all net components in descending area order
+/// (re-translated back to world coordinates).
 ///
 /// Both `subj_ccw` and `clips` are automatically oriented CCW in the local frame before
 /// running `OverlayRule::Difference` under `FillRule::NonZero`.
-pub fn polygon_difference_net_and_largest_shell(
+pub fn polygon_difference_components(
     subj_ccw: &[[f64; 2]],
     clips: &[&[[f64; 2]]],
     origin: [f64; 2],
-) -> DifferenceOutcome {
+) -> BooleanPolygonsResult {
     if !origin[0].is_finite() || !origin[1].is_finite() || !ring_is_finite(subj_ccw) {
-        return DifferenceOutcome {
-            net_area: 0.0,
-            largest_shell: None,
-        };
+        return BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
     }
     let [ox, oy] = origin;
     let mut subj_local: Vec<[f64; 2]> = subj_ccw
@@ -141,10 +139,7 @@ pub fn polygon_difference_net_and_largest_shell(
     }
     let subj_area = contour_signed_area(&subj_local).abs();
     if !(subj_area > 0.0 && subj_area.is_finite()) {
-        return DifferenceOutcome {
-            net_area: 0.0,
-            largest_shell: None,
-        };
+        return BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
     }
 
     let raw_clips: Vec<Vec<[f64; 2]>> = clips
@@ -163,9 +158,10 @@ pub fn polygon_difference_net_and_largest_shell(
             .into_iter()
             .map(|p| [p[0] + ox, p[1] + oy])
             .collect();
-        return DifferenceOutcome {
-            net_area: subj_area,
-            largest_shell: Some(vec![world_subj]),
+        return BooleanPolygonsResult {
+            area: subj_area,
+            perimeter: super::polyline_perimeter(&world_subj, true),
+            polygons: vec![OverlayPolygon { exterior: world_subj, holes: Vec::new() }],
         };
     }
 
@@ -177,36 +173,30 @@ pub fn polygon_difference_net_and_largest_shell(
     // `i32` preserves 28+ bits of relative precision across the local bbox (~60 nm on
     // a 16.5 m room) while converging in milliseconds.
     let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
-        Default::default(),
+        i_overlay::float::overlay::OverlayOptions::ogc(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
     overlay.reinit_with_subj_and_clip(&subj, &raw_clips);
     let shapes = overlay.overlay(OverlayRule::Difference, FillRule::NonZero);
 
-    let mut sum_net = 0.0_f64;
-    let mut best_shell: Option<(f64, Vec<Vec<[f64; 2]>>)> = None;
-    for sh in shapes {
-        if sh.is_empty() {
-            continue;
-        }
-        let a_pos = cad_kernel::geom2d::shape_net_area(&sh);
-        sum_net += a_pos;
-        if a_pos > best_shell.as_ref().map_or(0.0, |(area, _)| *area) && sh[0].len() >= 3 {
-            best_shell = Some((a_pos, sh));
-        }
-    }
+    let (polygons, area) = shapes_to_overlay_polygons(shapes, origin);
+    let perimeter = overlay_polygons_perimeter(&polygons);
+    BooleanPolygonsResult { polygons, area, perimeter }
+}
 
-    let largest_shell = best_shell.map(|(_, shape)| {
-        shape
-            .into_iter()
-            .map(|ring| ring.into_iter().map(|p| [p[0] + ox, p[1] + oy]).collect())
-            .collect()
-    });
-
+/// Compatibility view for callers that only need a representative interior point.
+pub fn polygon_difference_net_and_largest_shell(
+    subj_ccw: &[[f64; 2]],
+    clips: &[&[[f64; 2]]],
+    origin: [f64; 2],
+) -> DifferenceOutcome {
+    let result = polygon_difference_components(subj_ccw, clips, origin);
     DifferenceOutcome {
-        net_area: sum_net,
-        largest_shell,
+        net_area: result.area,
+        largest_shell: result.polygons.into_iter().next().map(|polygon| {
+            std::iter::once(polygon.exterior).chain(polygon.holes).collect()
+        }),
     }
 }
 

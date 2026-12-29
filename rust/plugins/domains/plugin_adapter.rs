@@ -296,6 +296,8 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         for r in &mut vr.virtual_rooms {
             r.vertices.clear();
             r.holes.clear();
+            r.net_polygons.clear();
+            r.area_evidence = None;
         }
     }
     let returned = vr.virtual_rooms.len();

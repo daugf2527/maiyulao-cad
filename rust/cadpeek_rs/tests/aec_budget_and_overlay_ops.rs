@@ -122,6 +122,13 @@ fn default_budget_extracts_all_rooms_accurately_including_large_origin() {
         assert_eq!(rep.virtual_rooms.len(), 4, "offset={offset} rooms={:?}", rep.virtual_rooms);
         for room in &rep.virtual_rooms {
             assert_eq!(room.subtracted_islands, 1);
+            let evidence = room.area_evidence.as_ref().unwrap();
+            let replay = evidence.replay();
+            assert_eq!(replay.polygons, room.net_polygons);
+            assert_eq!((replay.area * 100.).round() / 100., room.area_cad);
+            assert_eq!(room.holes, room.net_polygons[0].holes);
+            assert_eq!(room.vertices, room.net_polygons[0].exterior);
+            assert!(!evidence.boundary_candidates.is_empty());
             assert!(room.virtual_bridges_used >= 1);
             // 4m x 3m - 0.5m x 0.5m = 11.75 m²
             let area = room.area_m2.expect("area_m2");
@@ -452,4 +459,38 @@ fn cli_measure_rooms_survives_domain_lexicon_ablation() {
             "canteen.dwg ablated within_5_pct={within5}/36 fell below 86% zero-drop regression bar"
         );
     }
+}
+
+#[test]
+fn split_room_with_overlapping_deductions_round_trips_every_component() {
+    use _rust_core::scene_ir::polygon_difference_components;
+    let rect = |a, b, c, d| [[a, b], [c, b], [c, d], [a, d]];
+    let outer = rect(0., 0., 20., 10.);
+    let wall = rect(8., -1., 10., 11.);
+    let column = rect(1., 1., 4., 4.);
+    let overlap = rect(2., 2., 5., 5.);
+    let net = polygon_difference_components(&outer, &[&wall, &column, &overlap], [0., 0.]);
+    assert_eq!(net.polygons.len(), 2);
+    assert_eq!(net.polygons.iter().map(|p| p.holes.len()).sum::<usize>(), 1);
+    // 200 minus a strip of 20 and a union of 9 + 9 - 4.
+    assert_eq!((net.area * 100.).round(), 16600.);
+    let entities: Vec<_> = net.polygons.iter().map(|p| {
+        let mut hatch = serde_json::to_value(p).unwrap();
+        hatch["type"] = "hatch".into();
+        hatch["layer"] = "0".into();
+        hatch["pattern"] = "SOLID".into();
+        hatch
+    }).collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("net.dwg");
+    let file = path.to_str().unwrap();
+    let spec = serde_json::json!({"units": "mm", "entities": entities});
+    _rust_core::drawing::create(&spec, file).unwrap();
+    let saved = _rust_core::stats_impl(file, "Model", false, None, None).unwrap();
+    assert_eq!((saved.hatch_area * 100.).round(), (net.area * 100.).round());
+    let out = Command::new(BIN).args(["diff", file, file, "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let diff: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(diff["unchanged"], 2);
+    assert_eq!(diff["total_changes"], 0);
 }

@@ -12,6 +12,7 @@ use rstar::{RTree, AABB};
 /// Normalized wall-candidate segment carrying entity provenance for evidence traceability.
 #[derive(Clone)]
 pub(crate) struct RawSeg {
+    pub scene_row: Option<usize>,
     pub a: [f64; 2],
     pub b: [f64; 2],
     pub layer: String,

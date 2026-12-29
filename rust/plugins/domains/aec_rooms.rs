@@ -7,7 +7,7 @@
 //!    door swing `ARC`s, or door/window `INSERT`/TArch openings) with virtual closure segments.
 //! 3. Nodes the combined wall + virtual-bridge planar graph, extracts minimal bounded interior
 //!    room faces via a planar half-edge rotation system, filters out wall-thickness strips,
-//!    subtracts interior column/shaft islands via `scene_ir::polygon_difference_net_and_largest_shell`,
+//!    subtracts interior column/shaft islands via `scene_ir::polygon_difference_components`,
 //!    and binds interior room labels and `AxisGrid` engineering coordinates.
 
 use crate::domains::aec::AxisGrid;
@@ -26,7 +26,7 @@ use crate::rot_xy;
 use crate::rule_pack_ctx::MeasureUnits;
 use crate::scene_ir::{
     contour_signed_area as poly_signed_area, polygon_centroid,
-    polygon_difference_net_and_largest_shell, polyline_perimeter, NormalizedScene, PolyCurveSeg,
+    polygon_difference_components, BooleanPolygonsResult, OverlayPolygon, polyline_perimeter, NormalizedScene, PolyCurveSeg,
 };
 use acadrust::CadDocument;
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -49,7 +49,12 @@ pub struct VirtualRoom {
     pub perimeter_cad: f64,
     pub centroid: [f64; 2],
     pub bbox: [f64; 4],
+    /// Largest component for single-polygon clients. Use net_polygons for totals.
     pub vertices: Vec<[f64; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub net_polygons: Vec<OverlayPolygon>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_evidence: Option<Box<RoomAreaEvidence>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<Vec<[f64; 2]>>,
     pub virtual_bridges_used: usize,
@@ -60,6 +65,46 @@ pub struct VirtualRoom {
     pub source_handles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_layers: Vec<String>,
+}
+
+/// Inputs in normalized scene XY. Subtract the union of the three clip
+/// groups once. Shared or overlapping boundaries are not independent holes.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomAreaEvidence {
+    pub subject: Vec<[f64; 2]>,
+    pub children: Vec<Vec<[f64; 2]>>,
+    pub wall_strips: Vec<Vec<[f64; 2]>>,
+    pub islands: Vec<Vec<[f64; 2]>>,
+    pub origin: [f64; 2],
+    pub layout: String,
+    pub ucs_deg: f64,
+    pub unit_to_mm: Option<f64>,
+    pub doc_id: Option<String>,
+    /// Spatial boundary candidates, not a claim of exact CAD ownership.
+    pub boundary_candidates: Vec<serde_json::Value>,
+}
+
+impl RoomAreaEvidence {
+    pub fn replay(&self) -> BooleanPolygonsResult {
+        let clips: Vec<_> = self.children.iter().chain(&self.wall_strips)
+            .chain(&self.islands).map(Vec::as_slice).collect();
+        polygon_difference_components(&self.subject, &clips, self.origin)
+    }
+}
+
+fn in_net_polygons(pt: [f64; 2], polygons: &[OverlayPolygon]) -> bool {
+    polygons.iter().any(|p| point_in_poly(pt, &p.exterior)
+        && !p.holes.iter().any(|h| point_in_poly(pt, h)))
+}
+
+impl VirtualRoom {
+    pub(super) fn contains(&self, pt: [f64; 2]) -> bool {
+        if self.net_polygons.is_empty() {
+            return point_in_poly(pt, &self.vertices)
+                && !self.holes.iter().any(|h| point_in_poly(pt, h));
+        }
+        in_net_polygons(pt, &self.net_polygons)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,25 +167,13 @@ fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     pts
 }
 
-fn overlay_difference_area_and_pt(
-    subj_ccw: &[[f64; 2]],
-    clips: &[&[[f64; 2]]],
-    bb: [f64; 4],
-) -> (f64, Option<[f64; 2]>) {
-    let origin = [bb[0], bb[1]];
-    let outcome = polygon_difference_net_and_largest_shell(subj_ccw, clips, origin);
-    let pt = outcome.largest_shell.and_then(|shape| {
-        let mut rings = shape.into_iter().map(|ring| {
-            geo::LineString::from(
-                ring.into_iter()
-                    .map(|p| [p[0] - origin[0], p[1] - origin[1]])
-                    .collect::<Vec<_>>(),
-            )
-        });
-        let polygon = geo::Polygon::new(rings.next()?, rings.collect());
-        room_sample(&polygon).map(|p| [p.x() + origin[0], p.y() + origin[1]])
-    });
-    (outcome.net_area, pt)
+fn net_sample(result: &BooleanPolygonsResult, origin: [f64; 2]) -> Option<[f64; 2]> {
+    let shape = result.polygons.first()?;
+    let local = |ring: &Vec<[f64; 2]>| geo::LineString::from_iter(
+        ring.iter().map(|p| [p[0] - origin[0], p[1] - origin[1]]),
+    );
+    let polygon = geo::Polygon::new(local(&shape.exterior), shape.holes.iter().map(local).collect());
+    room_sample(&polygon).map(|p| [p.x() + origin[0], p.y() + origin[1]])
 }
 
 fn is_room_name_candidate(s: &str) -> i32 {
@@ -729,6 +762,7 @@ fn pair_below_heavy_pen_cutoff(cutoff: Option<f64>, si: &RawSeg, sj: &RawSeg) ->
 }
 
 struct HatchSegSink<'a> {
+    scene_row: usize,
     all_segs: &'a mut Vec<RawSeg>,
     col_segs: &'a mut Vec<([f64; 2], [f64; 2])>,
     island_polys: &'a mut Vec<(Vec<[f64; 2]>, bool)>,
@@ -906,6 +940,7 @@ fn collect_tarch_entities(
                                 a,
                                 b,
                                 layer: te.layer.clone(),
+                                scene_row: None,
                                 handle_hex: te.handle.clone(),
                                 lineweight_mm: None,
                                 in_small_repeated_block: false,
@@ -928,6 +963,7 @@ fn collect_tarch_entities(
                                 a: [a[0] + sign * n[0] * hw, a[1] + sign * n[1] * hw],
                                 b: [b[0] + sign * n[0] * hw, b[1] + sign * n[1] * hw],
                                 layer: te.layer.clone(),
+                                scene_row: None,
                                 handle_hex: te.handle.clone(),
                                 lineweight_mm: None,
                                 in_small_repeated_block: false,
@@ -1075,7 +1111,9 @@ fn build_tarch_space_room(
         perimeter_cad: r2(perim_cad),
         centroid: [r2(sp.label_point[0]), r2(sp.label_point[1])],
         bbox: [r2(sp.bb[0]), r2(sp.bb[1]), r2(sp.bb[2]), r2(sp.bb[3])],
-        vertices: sp.pts.iter().map(|p| [r2(p[0]), r2(p[1])]).collect(),
+        vertices: sp.pts.clone(),
+        net_polygons: vec![OverlayPolygon { exterior: sp.pts.clone(), holes: Vec::new() }],
+        area_evidence: None,
         holes: Vec::new(),
         virtual_bridges_used: 0,
         subtracted_islands: 0,
@@ -1108,7 +1146,7 @@ fn reconcile_rooms_with_tarch_spaces(
                     return false;
                 }
                 let (ov_sp, _) = space_bbox_overlap_ratios(sp.bb, rooms[ri].bbox);
-                ov_sp >= 0.60 && point_in_poly(sp.label_point, &rooms[ri].vertices)
+                ov_sp >= 0.60 && rooms[ri].contains(sp.label_point)
             })
             .map(|(si, _)| si)
             .collect();
@@ -1135,7 +1173,7 @@ fn reconcile_rooms_with_tarch_spaces(
             if ov_sp <= 0.0 && ov_r <= 0.0 {
                 continue;
             }
-            let label_in_room = point_in_poly(sp.label_point, &rooms[ri].vertices);
+            let label_in_room = rooms[ri].contains(sp.label_point);
             let centroid_in_space = point_in_poly(rooms[ri].centroid, &sp.pts);
             let matched = (label_in_room && ov_sp >= 0.45)
                 || (centroid_in_space && ov_r >= 0.45)
@@ -1154,7 +1192,9 @@ fn reconcile_rooms_with_tarch_spaces(
             room_consumed[ri] = true;
             space_consumed[si] = true;
             let mut upgraded = rooms[ri].clone();
-            upgraded.vertices = sp.pts.iter().map(|p| [r2(p[0]), r2(p[1])]).collect();
+            upgraded.vertices.clone_from(&sp.pts);
+            upgraded.net_polygons = vec![OverlayPolygon { exterior: sp.pts.clone(), holes: Vec::new() }];
+            upgraded.area_evidence = None;
             upgraded.bbox = [r2(sp.bb[0]), r2(sp.bb[1]), r2(sp.bb[2]), r2(sp.bb[3])];
             upgraded.centroid = [r2(sp.label_point[0]), r2(sp.label_point[1])];
             upgraded.area_cad = r2(sp.poly_area_cad);
@@ -1345,6 +1385,7 @@ fn push_solid_hatch_wall_segs(
                     a,
                     b,
                     layer: e.layer.clone(),
+                    scene_row: Some(sink.scene_row),
                     handle_hex: e.handle_hex.clone(),
                     lineweight_mm: e.lineweight_mm,
                     in_small_repeated_block: params.in_small_repeated_block,
@@ -1584,6 +1625,7 @@ fn extract_rooms_on_layers_with_budget(
                             a: pair[0],
                             b: pair[1],
                             layer: e.layer.clone(),
+                            scene_row: Some(ei),
                             handle_hex: e.handle_hex.clone(),
                             lineweight_mm: e.lineweight_mm,
                             in_small_repeated_block,
@@ -1620,7 +1662,7 @@ fn extract_rooms_on_layers_with_budget(
             continue;
         }
 
-        if e.etype == "HATCH" { push_solid_hatch_wall_segs(e, &mut HatchSegSink { all_segs: &mut all_segs, col_segs: &mut col_segs, island_polys: &mut island_polys, excluded_table_bboxes }, &HatchSegParams { role, w_min, min_island_area_cad, max_island_area_cad, in_small_repeated_block }); continue; }
+        if e.etype == "HATCH" { push_solid_hatch_wall_segs(e, &mut HatchSegSink { scene_row: ei, all_segs: &mut all_segs, col_segs: &mut col_segs, island_polys: &mut island_polys, excluded_table_bboxes }, &HatchSegParams { role, w_min, min_island_area_cad, max_island_area_cad, in_small_repeated_block }); continue; }
 
         // Linear & polyline wall/column/opening geometry
         let is_line = e.etype == "LINE";
@@ -1698,6 +1740,7 @@ fn extract_rooms_on_layers_with_budget(
                     a,
                     b,
                     layer: e.layer.clone(),
+                    scene_row: Some(ei),
                     handle_hex: e.handle_hex.clone(),
                     lineweight_mm: e.lineweight_mm,
                     in_small_repeated_block,
@@ -1822,6 +1865,7 @@ fn extract_rooms_on_layers_with_budget(
                         a,
                         b,
                         layer: e.layer.clone(),
+                        scene_row: Some(ei),
                         handle_hex: e.handle_hex.clone(),
                         lineweight_mm: e.lineweight_mm,
                         in_small_repeated_block,
@@ -3659,6 +3703,8 @@ fn extract_rooms_on_layers_with_budget(
         perim: f64,
         bb: [f64; 4],
         centroid: [f64; 2],
+        net: BooleanPolygonsResult,
+        wall_clips: Vec<&'a [[f64; 2]]>,
         direct_child_polys: Vec<&'a [[f64; 2]]>,
         enclosed_islands: Vec<&'a [[f64; 2]]>,
         subtracted_count: usize,
@@ -3746,7 +3792,7 @@ fn extract_rooms_on_layers_with_budget(
         let mut base_clips: Vec<&[[f64; 2]]> =
             Vec::with_capacity(child_polys.len() + overlapping_strips.len());
         base_clips.extend_from_slice(&child_polys);
-        base_clips.extend(overlapping_strips);
+        base_clips.extend_from_slice(&overlapping_strips);
 
         let overlay_call_cost = |clips: &[&[[f64; 2]]]| -> u64 {
             let verts: usize = clips.iter().map(|c| c.len()).sum();
@@ -3755,8 +3801,9 @@ fn extract_rooms_on_layers_with_budget(
 
         let need_base_pass = !base_clips.is_empty()
             && (enclosed_islands.is_empty() || child_polys.is_empty());
-        let (area_after_walls_children, pt_base) = if !need_base_pass {
-            (cf.gross_area, None)
+        let origin = [bb[0], bb[1]];
+        let base = if !need_base_pass {
+            None
         } else {
             let cost = overlay_call_cost(&base_clips);
             if overlay_work_used.saturating_add(cost) > budget.max_overlay_work {
@@ -3767,11 +3814,12 @@ fn extract_rooms_on_layers_with_budget(
                 break;
             }
             overlay_work_used = overlay_work_used.saturating_add(cost);
-            overlay_difference_area_and_pt(&cf.pts, &base_clips, bb)
+            Some(polygon_difference_components(&cf.pts, &base_clips, origin))
         };
 
-        let (net_area_cad, pt_net) = if enclosed_islands.is_empty() {
-            (area_after_walls_children, pt_base)
+        let area_after_walls_children = base.as_ref().map_or(cf.gross_area, |r| r.area);
+        let net = if enclosed_islands.is_empty() {
+            base.unwrap_or_else(|| polygon_difference_components(&cf.pts, &[], origin))
         } else {
             let mut all_clips = base_clips;
             all_clips.extend_from_slice(&enclosed_islands);
@@ -3784,9 +3832,10 @@ fn extract_rooms_on_layers_with_budget(
                 break;
             }
             overlay_work_used = overlay_work_used.saturating_add(cost);
-            overlay_difference_area_and_pt(&cf.pts, &all_clips, bb)
+            polygon_difference_components(&cf.pts, &all_clips, origin)
         };
 
+        let net_area_cad = net.area;
         if net_area_cad < min_room_area_cad {
             continue;
         }
@@ -3804,7 +3853,11 @@ fn extract_rooms_on_layers_with_budget(
         }
 
         let approx_width = 2.0 * net_area_cad / cf.perim;
-        let sample_pt = pt_net.unwrap_or(cf.interior_pt);
+        let sample_pt = if total_clip_count == 0 {
+            cf.interior_pt
+        } else {
+            net_sample(&net, origin).unwrap_or(cf.interior_pt)
+        };
         let inside_wall_strip = point_in_any_wall_strip(sample_pt);
         let narrow_strip = approx_width <= wall_thick_ref * 1.15;
         if inside_wall_strip && approx_width <= wall_thick_ref * 1.6 {
@@ -3845,6 +3898,8 @@ fn extract_rooms_on_layers_with_budget(
             perim: cf.perim,
             bb,
             centroid,
+            net,
+            wall_clips: overlapping_strips,
             direct_child_polys: child_polys,
             enclosed_islands,
             subtracted_count,
@@ -3882,12 +3937,7 @@ fn extract_rooms_on_layers_with_budget(
         text_indices.sort_unstable();
         for ti in text_indices {
             let rt = &room_texts[ti];
-            if !point_in_poly(rt.xy, kr.pts) {
-                continue;
-            }
-            if kr.enclosed_islands.iter().any(|ip| point_in_poly(rt.xy, ip))
-                || kr.direct_child_polys.iter().any(|cp| point_in_poly(rt.xy, cp))
-            {
+            if !in_net_polygons(rt.xy, &kr.net.polygons) {
                 continue;
             }
             let sc = is_room_name_candidate(&rt.text);
@@ -3912,15 +3962,8 @@ fn extract_rooms_on_layers_with_budget(
             axis_grid.and_then(|g| format_room_axis_location(g, centroid, bb, mm_to_unit));
         let area_m2 = (!unit_inferred).then(|| r3(kr.net_area * area_to_m2));
 
-        let mut holes: Vec<Vec<[f64; 2]>> =
-            Vec::with_capacity(kr.direct_child_polys.len() + kr.enclosed_islands.len());
-        for cp in &kr.direct_child_polys {
-            holes.push(cp.iter().map(|p| [r2(p[0]), r2(p[1])]).collect());
-        }
-        for ip in &kr.enclosed_islands {
-            holes.push(ip.iter().map(|p| [r2(p[0]), r2(p[1])]).collect());
-        }
-
+        let Some(primary) = kr.net.polygons.first() else { continue };
+        let mut rows = BTreeSet::new();
         // Evidence chain: deterministic sorted wall-entity handles and layers bounding this room
         let mut handle_set: BTreeSet<String> = BTreeSet::new();
         let mut layer_set_ev: BTreeSet<String> = BTreeSet::new();
@@ -3941,6 +3984,7 @@ fn extract_rooms_on_layers_with_budget(
                 }
                 let s = &cand_segs[si];
                 if dist_pt_seg(mid, s.a, s.b) <= ev_tol {
+                    rows.extend(s.scene_row);
                     if !s.handle_hex.is_empty() {
                         handle_set.insert(s.handle_hex.clone());
                     }
@@ -3961,8 +4005,22 @@ fn extract_rooms_on_layers_with_budget(
             perimeter_cad: r2(kr.perim),
             centroid: [r2(centroid[0]), r2(centroid[1])],
             bbox: [r2(bb[0]), r2(bb[1]), r2(bb[2]), r2(bb[3])],
-            vertices: kr.pts.iter().map(|p| [r2(p[0]), r2(p[1])]).collect(),
-            holes,
+            vertices: primary.exterior.clone(),
+            holes: primary.holes.clone(),
+            net_polygons: kr.net.polygons,
+            area_evidence: Some(Box::new(RoomAreaEvidence {
+                subject: kr.pts.to_vec(),
+                origin: [bb[0], bb[1]],
+                children: kr.direct_child_polys.into_iter().map(<[_]>::to_vec).collect(),
+                wall_strips: kr.wall_clips.into_iter().map(<[_]>::to_vec).collect(),
+                islands: kr.enclosed_islands.into_iter().map(<[_]>::to_vec).collect(),
+                ucs_deg,
+                layout: scene_ref.active_layout.clone(),
+                doc_id: scene_ref.doc_id().map(str::to_owned),
+                unit_to_mm: (!unit_inferred).then_some(unit_to_mm),
+                boundary_candidates: rows.into_iter().filter_map(|row|
+                    crate::scene_ir::source::instance_evidence(scene_ref, row)).collect(),
+            })),
             virtual_bridges_used: kr.vcount,
             subtracted_islands: kr.subtracted_count,
             axis_location,
@@ -4066,7 +4124,9 @@ mod tests {
             let shift = |[x, y]: [f64; 2]| [offset + x, offset + y];
             let outer = shell.map(shift);
             let hole = shaft.map(shift);
-            let (area, sample) = overlay_difference_area_and_pt(&outer, &[&hole], poly_bbox(&outer));
+            let [x, y, _, _] = poly_bbox(&outer);
+            let net = polygon_difference_components(&outer, &[&hole], [x, y]);
+            let (area, sample) = (net.area, net_sample(&net, [x, y]));
             assert!((area - 84.).abs() < 1e-6);
             let [x, y] = sample.unwrap().map(|v| v - offset);
             assert!(x > 0. && x < 10. && y > 0. && y < 10.);
