@@ -1622,6 +1622,16 @@ fn extract_rooms_on_layers_with_budget(
 
         if e.etype == "HATCH" { push_solid_hatch_wall_segs(e, &mut HatchSegSink { all_segs: &mut all_segs, col_segs: &mut col_segs, island_polys: &mut island_polys, excluded_table_bboxes }, &HatchSegParams { role, w_min, min_island_area_cad, max_island_area_cad, in_small_repeated_block }); continue; }
 
+        // Use the scene ring once. Stitching its chords via col_segs can duplicate the obstacle.
+        if role == EntityRole::ColumnObstacle && e.closed
+            && matches!(e.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE")
+        {
+            let area = poly_signed_area(&e.points).abs();
+            if e.points.len() >= 3 && (min_island_area_cad..=max_island_area_cad).contains(&area) {
+                island_polys.push((e.points.clone(), true));
+            }
+            continue;
+        }
         // Linear & polyline wall/column/opening geometry
         let is_line = e.etype == "LINE";
         let is_poly = matches!(
