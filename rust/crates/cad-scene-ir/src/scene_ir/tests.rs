@@ -2726,6 +2726,224 @@ fn batched_union_keeps_holes_and_overlaps() {
     assert!(batched_curve_union(&refs, plan, 3, &mut stats).is_none());
 }
 
+/// `batched_curve_union` before the early refusal, kept as the reference for its results.
+fn batched_curve_union_reference(
+    nodes: &[&ContourNode],
+    plan: OverlaySampling,
+    limit: usize,
+    stats: &mut OverlayError,
+) -> Option<(f64, usize)> {
+    let mut ordered = nodes.to_vec();
+    ordered.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+    let mut pending = Vec::new();
+    let mut remaining = limit;
+    let mut area = 0.0;
+    let mut count = 0;
+    let mut batches = 0;
+    for node in ordered {
+        let mut budget = limit;
+        let (pts, _) = materialize_contour_node_for_overlay(node, plan, &mut budget)?;
+        if pts.len() > limit { return None; }
+        if pts.len() > remaining {
+            batches += 1;
+            if batches >= 16 { return None; }
+            let shapes = overlay_error::batch_union(&pending, stats);
+            pending.clear();
+            remaining = limit;
+            for shape in shapes {
+                let bb = bbox_from_points(shape.first()?)?;
+                let one = std::slice::from_ref(&shape);
+                if bb[2] < node.bbox[0] {
+                    area += shapes_net_area_local(one);
+                    count += 1;
+                } else {
+                    for ring in shapes_to_oriented_contours(one, 0.0, 0.0) {
+                        remaining = remaining.checked_sub(ring.len())?;
+                        pending.push(ring);
+                    }
+                }
+            }
+        }
+        remaining = remaining.checked_sub(pts.len())?;
+        pending.push(pts.into_owned());
+    }
+    let shapes = overlay_error::batch_union(&pending, stats);
+    Some((area + shapes_net_area_local(&shapes), count + shapes.len()))
+}
+
+const PLAIN_RINGS: OverlaySampling = OverlaySampling { uniform: 8, weighted: None, estimated: 0 };
+
+fn regular_node(x: f64, y: f64, r: f64, sides: usize) -> ContourNode {
+    let pts: Vec<_> = (0..sides).map(|i| {
+        let (sin, cos) = (TAU * i as f64 / sides as f64).sin_cos();
+        [x + r * cos, y + r * sin]
+    }).collect();
+    let bb = bbox_from_points(&pts).unwrap();
+    let area = contour_signed_area(&pts).abs();
+    ContourNode::new(pts, bb, area, None, 1e-9)
+}
+
+fn circle_node(x: f64, y: f64, r: f64) -> ContourNode {
+    let arc = crate::transform::ProjectedArc {
+        center: (x, y), u: (r, 0.), v: (0., r), start: 0., sweep: TAU,
+    };
+    ContourNode::new(overlay_conic(&arc, 32), [x-r, y-r, x+r, y+r], PI * r * r, Some(arc), 1e-9)
+}
+
+#[test]
+fn sixteen_overlay_intervals_fit_and_one_more_point_does_not() {
+    // In x order each 4-point ring shares an interval of 9 points with a 5-point ring.
+    let run = |last: usize| {
+        let nodes: Vec<_> = (0..16).map(|i| regular_node(20. * i as f64, 0., 1., 4))
+            .chain((0..16).map(|i| {
+                regular_node(20. * i as f64 + 10., 0., 1., if i == 15 { last } else { 5 })
+            }))
+            .collect();
+        let refs: Vec<_> = nodes.iter().collect();
+        let mut stats = OverlayError::default();
+        let result = batched_curve_union(&refs, PLAIN_RINGS, 9, &mut stats);
+        (result.map(|r| r.1), stats.union_calls)
+    };
+    assert_eq!(run(5), (Some(32), 16));
+    assert_eq!(run(6), (None, 0));
+}
+
+#[test]
+fn retained_rings_refuse_the_sweep_after_a_flush() {
+    // The bar stays pending to the end, so only half of each interval is free.
+    let run = |small: usize| {
+        let bar = ContourNode::new(
+            vec![[0., 0.], [1000., 0.], [1000., 1.], [0., 1.]],
+            [0., 0., 1000., 1.], 1000., None, 1e-9,
+        );
+        let nodes: Vec<_> = std::iter::once(bar)
+            .chain((0..small).map(|i| regular_node(20. * i as f64 + 10., 10., 1., 4)))
+            .collect();
+        let refs: Vec<_> = nodes.iter().collect();
+        let mut stats = OverlayError::default();
+        let result = batched_curve_union(&refs, PLAIN_RINGS, 8, &mut stats);
+        (result.map(|r| r.1), stats.union_calls)
+    };
+    assert_eq!(run(16), (Some(17), 16));
+    assert_eq!(run(24), (None, 8));
+}
+
+#[test]
+fn refusing_early_never_changes_a_finished_union() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut pick = |n: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let (mut flushed, mut refused_early) = (0, 0);
+    for case in 0..80 {
+        let nodes: Vec<_> = (0..5 + pick(80)).map(|_| {
+            let (x, y) = (pick(9000) as f64 * 0.1, pick(600) as f64 * 0.1);
+            let r = 2. + pick(150) as f64 * 0.1;
+            match pick(3) {
+                0 => regular_node(x, y, r, 4),
+                1 => regular_node(x, y, r, 3 + pick(20) as usize),
+                _ => circle_node(x, y, r),
+            }
+        }).collect();
+        let refs: Vec<_> = nodes.iter().collect();
+        let plan = OverlaySampling {
+            uniform: 8 + pick(24) as usize,
+            weighted: (case % 2 == 1).then_some(0.8),
+            estimated: 0,
+        };
+        let limit = 40 + pick(61) as usize;
+        let (mut stats, mut full_stats) = (OverlayError::default(), OverlayError::default());
+        let result = batched_curve_union(&refs, plan, limit, &mut stats);
+        let full = batched_curve_union_reference(&refs, plan, limit, &mut full_stats);
+        assert_eq!(result.map(|r| (r.0.to_bits(), r.1)), full.map(|r| (r.0.to_bits(), r.1)), "case {case}");
+        if full.is_some() {
+            assert_eq!(serde_json::to_string(&stats).unwrap(), serde_json::to_string(&full_stats).unwrap());
+            flushed += usize::from(stats.union_calls > 1);
+        } else {
+            assert!(stats.union_calls <= full_stats.union_calls, "case {case}");
+            refused_early += usize::from(stats.union_calls < full_stats.union_calls);
+        }
+    }
+    assert!(flushed >= 10 && refused_early >= 10, "{flushed} {refused_early}");
+}
+
+#[test]
+fn sample_count_matches_the_materialized_ring() {
+    let arc = |sweep| crate::transform::ProjectedArc {
+        center: (0., 0.), u: (1., 0.), v: (0., 1.), start: 0., sweep,
+    };
+    let ring = || regular_node(0., 0., 1., 5);
+    let half = PolyCurveSeg::Line([-1., 0.], [1., 0.]);
+    let nodes = [
+        circle_node(0., 0., 1.),
+        ring(),
+        ring().with_curve_segments(Some(vec![half.clone(), PolyCurveSeg::Arc(arc(PI))])),
+        ring().with_curve_segments(Some(vec![
+            half, PolyCurveSeg::Shallow(arc(PI), [[1., 0.], [-1., 0.]]),
+        ])),
+    ];
+    // The sparse plan reaches the minimum counts, which differ for a full circle and an arc.
+    for (uniform, weighted) in [(37, None), (37, Some(9.3)), (37, Some(0.5))] {
+        let plan = OverlaySampling { uniform, weighted, estimated: 0 };
+        for (i, node) in nodes.iter().enumerate() {
+            let (pts, _) = materialize_contour_node_for_overlay(node, plan, &mut 1000).unwrap();
+            assert_eq!(plan.sample_count(node), pts.len(), "{weighted:?} {i}");
+        }
+    }
+}
+
+#[test]
+fn level_plans_estimate_the_points_they_materialize() {
+    let half_disk = |x: f64, shallow: bool| {
+        let arc = crate::transform::ProjectedArc {
+            center: (x, 0.), u: (1., 0.), v: (0., 1.), start: 0., sweep: PI,
+        };
+        let (right, left) = ([x + 1., 0.], [x - 1., 0.]);
+        let curve = if shallow {
+            PolyCurveSeg::Shallow(arc, [right, left])
+        } else {
+            PolyCurveSeg::Arc(arc)
+        };
+        regular_node(x, 0., 1., 5)
+            .with_curve_segments(Some(vec![PolyCurveSeg::Line(left, right), curve]))
+    };
+    let materialized = |nodes: &[&ContourNode], plan| nodes.iter().map(|node| {
+        let mut budget = usize::MAX;
+        materialize_contour_node_for_overlay(node, plan, &mut budget).unwrap().0.len()
+    }).sum::<usize>();
+    let empty = compute_level_overlay_steps(&[]);
+    assert_eq!((empty.estimated, empty.weighted), (0, None));
+    let polygon = regular_node(0., 0., 1., 5);
+    assert_eq!(compute_level_overlay_steps(&[&polygon]).estimated, 5);
+    // A few rings keep the uniform plan; sixty overlapping disks exceed its
+    // budget and switch to the weighted one. Both must count what they emit.
+    for (disks, weighted) in [(3, false), (60, true)] {
+        let nodes: Vec<_> = (0..disks).map(|i| circle_node(0.5 * f64::from(i), 0., 1.))
+            .chain([half_disk(-5., false), half_disk(-8., true), regular_node(-11., 0., 1., 7)])
+            .collect();
+        let refs: Vec<_> = nodes.iter().collect();
+        let plan = compute_level_overlay_steps(&refs);
+        assert_eq!(plan.weighted.is_some(), weighted, "{disks}");
+        assert_eq!(plan.estimated, materialized(&refs, plan), "{disks}");
+        assert!(plan.estimated <= MAX_OVERLAY_CONIC_POINTS, "{disks}");
+    }
+}
+
+#[test]
+fn a_dense_circle_grid_keeps_its_budget_reason() {
+    let mut doc = CadDocument::new();
+    for i in 0..58 * 53 {
+        let (x, y) = (17. * f64::from(i % 58), 17. * f64::from(i / 58));
+        doc.add_entity(EntityType::Circle(Circle::from_coords(x, y, 0., 10.))).unwrap();
+    }
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let sum = compute_closed_loops_with_gap_tol(&scene, &[], None, None);
+    assert_eq!(sum.degraded_reasons, ["conic_overlay_point_budget"]);
+    assert_eq!(sum.total_net_area, None);
+    assert_eq!(sum.rows.len(), 3074);
+}
+
 #[test]
 fn preserved_auxiliary_records_are_scoped_to_model_measurements() {
     let mut probe = crate::ProbeInfo {

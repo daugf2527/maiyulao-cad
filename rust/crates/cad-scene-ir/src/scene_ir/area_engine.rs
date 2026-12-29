@@ -912,6 +912,25 @@ impl OverlaySampling {
         };
         ((density * angle).ceil() as usize).max(if full { 8 } else { 4 })
     }
+
+    /// Length of the ring that `materialize_contour_node_for_overlay` returns.
+    pub(super) fn sample_count(self, node: &ContourNode) -> usize {
+        if let Some(arc) = &node.arc {
+            self.arc_steps(arc, true)
+        } else if let Some(segs) = &node.curve_segments {
+            segs.iter().map(|seg| match seg {
+                PolyCurveSeg::Line(..) => 1,
+                PolyCurveSeg::Arc(a) | PolyCurveSeg::Shallow(a, _) => self.arc_steps(a, false),
+            }).fold(0, usize::saturating_add)
+        } else {
+            node.pts.len()
+        }
+    }
+
+    /// Points that materializing every ring with this plan produces, saturating.
+    pub(super) fn total_samples(self, nodes: &[&ContourNode]) -> usize {
+        nodes.iter().fold(0, |sum, node| sum.saturating_add(self.sample_count(node)))
+    }
 }
 
 pub(super) fn materialize_contour_node_for_overlay<'a>(
@@ -1111,18 +1130,21 @@ pub(super) fn batched_curve_union(
     // remaining input, neither its exterior nor its holes can change.
     let mut ordered = nodes.to_vec();
     ordered.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+    let lengths: Vec<_> = ordered.iter().map(|n| plan.sample_count(n)).collect();
+    if overlay_groups::sweep_must_fail(&lengths, limit, 0, limit) { return None; }
     let mut pending = Vec::new();
     let mut remaining = limit;
     let mut area = 0.0;
     let mut count = 0;
     let mut batches = 0;
-    for node in ordered {
+    for (i, node) in ordered.into_iter().enumerate() {
         let mut budget = limit;
         let (pts, _) = materialize_contour_node_for_overlay(node, plan, &mut budget)?;
+        debug_assert_eq!(pts.len(), lengths[i]);
         if pts.len() > limit { return None; }
         if pts.len() > remaining {
             batches += 1;
-            if batches >= 16 { return None; }
+            if batches >= overlay_groups::MAX_OVERLAY_INTERVALS { return None; }
             let shapes = overlay_error::batch_union(&pending, stats);
             pending.clear();
             remaining = limit;
@@ -1141,6 +1163,9 @@ pub(super) fn batched_curve_union(
             }
             crate::cad_trace!("area.overlay_batch", "retained" => limit - remaining,
                 "incoming" => pts.len(), "finished" => count);
+            if overlay_groups::sweep_must_fail(&lengths[i..], remaining, batches, limit) {
+                return None;
+            }
         }
         remaining = remaining.checked_sub(pts.len())?;
         pending.push(pts.into_owned());
@@ -2622,7 +2647,9 @@ impl LayerTotals {
                     })).abs();
                     let curved = cycle_is_curved(&cycle, polygon_area);
                     let index = space.all_overlay_inputs.len();
-                    if curved && crate::cad_trace::is_enabled() {
+                    // Adjacent spline faces use their partition to sum integrated
+                    // areas. This is solver input even when tracing is disabled.
+                    if curved {
                         scope.record(&mut space.bounds, &mut space.budget, index, &cycle);
                     }
                     entry.push(index);

@@ -177,27 +177,37 @@ fn collect_files(root: &Path, dir: &Path, prefix: &str, out: &mut Vec<(String, P
     }
 }
 
-fn read_git_head(manifest_dir: &Path) -> String {
-    let git_dir_out = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
+fn git_path(manifest_dir: &Path, name: &str) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-path", name])
         .current_dir(manifest_dir)
-        .output();
-    if let Ok(out) = git_dir_out {
-        if out.status.success() {
-            let git_dir_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let git_dir = if Path::new(&git_dir_str).is_absolute() {
-                PathBuf::from(git_dir_str)
-            } else {
-                manifest_dir.join(git_dir_str)
-            };
-            let head_path = git_dir.join("HEAD");
-            if head_path.is_file() {
-                println!("cargo:rerun-if-changed={}", head_path.display());
-                if let Ok(head_txt) = fs::read_to_string(&head_path) {
-                    if let Some(ref_rel) = head_txt.trim().strip_prefix("ref: ") {
-                        let ref_path = git_dir.join(ref_rel.trim());
-                        if ref_path.is_file() {
-                            println!("cargo:rerun-if-changed={}", ref_path.display());
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8(out.stdout).ok()?;
+    let path = path.trim_end();
+    (!path.is_empty()).then(|| manifest_dir.join(path))
+}
+
+fn read_git_head(manifest_dir: &Path) -> String {
+    // A linked checkout owns HEAD but ordinary branch refs live in the
+    // common git directory. Let Git resolve both locations.
+    if let Some(head) = git_path(manifest_dir, "HEAD").filter(|p| p.is_file()) {
+        println!("cargo:rerun-if-changed={}", head.display());
+        if let Ok(text) = fs::read_to_string(head) {
+            if let Some(name) = text.trim().strip_prefix("ref: ") {
+                if let Some(branch) = git_path(manifest_dir, name) {
+                    if branch.is_file() {
+                        println!("cargo:rerun-if-changed={}", branch.display());
+                    } else {
+                        // A commit can create a loose ref without updating packed-refs.
+                        if let Some(parent) = branch.ancestors().find(|p| p.is_dir()) {
+                            println!("cargo:rerun-if-changed={}", parent.display());
+                        }
+                        if let Some(packed) = git_path(manifest_dir, "packed-refs").filter(|p| p.is_file()) {
+                            println!("cargo:rerun-if-changed={}", packed.display());
                         }
                     }
                 }
@@ -250,6 +260,12 @@ fn main() {
     collect_files(&manifest_dir, &src_dir, "", &mut files);
 
     if let Some(rust_dir) = manifest_dir.parent() {
+        // The domain modules are included via #[path] outside the crate tree.
+        let plugins = rust_dir.join("plugins");
+        if plugins.is_dir() {
+            println!("cargo:rerun-if-changed={}", plugins.display());
+            collect_files(rust_dir, &plugins, "", &mut files);
+        }
         let crates_root = rust_dir.join("crates");
         // Keep the fingerprint in sync when a new sibling crate joins the workspace.
         // The member directory name, not the checkout's absolute path, enters the hash.
