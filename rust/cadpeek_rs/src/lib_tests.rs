@@ -1151,7 +1151,9 @@ fn test_dim_anchors_dimlfac_and_bound_targets() {
 #[test]
 fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     use acadrust::entities::{Insert, Line, Text};
-    use acadrust::objects::{Dictionary, Field, XRecord};
+    use acadrust::objects::{
+        BlockRepresentationData, Dictionary, DynamicBlockData, DynamicBlockObject, Field,
+    };
     use acadrust::tables::BlockRecord;
     use acadrust::types::Vector3;
     use acadrust::DxfWriter;
@@ -1189,10 +1191,21 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     xdict.entries.push(("AcDbBlockRepresentation".to_string(), rep_h));
     doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
 
-    let mut xrec = XRecord::default();
-    xrec.handle = rep_h;
-    xrec.owner = xdict_h;
-    doc.objects.insert(rep_h, ObjectType::XRecord(xrec));
+    // An empty XRecord loses the in-memory parent link on DXF round-trip.
+    doc.objects.insert(
+        rep_h,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: rep_h,
+            owner: xdict_h,
+            dxf_name: "ACDB_BLOCKREPRESENTATION_DATA".into(),
+            cpp_class_name: "AcDbBlockRepresentationData".into(),
+            data: DynamicBlockData::Representation(BlockRepresentationData {
+                flags: 0,
+                block: dyn_def_h,
+            }),
+            ..Default::default()
+        }),
+    );
     doc.block_representations.insert(rep_h, dyn_def_h);
 
     // 2. ACAD_FIELD object in doc.objects
@@ -1276,7 +1289,9 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     );
 
     let st_out = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats");
-    assert!(st_out.by_block.iter().any(|b| b.count == 1 && b.dynamic_count == 1));
+    assert!(st_out.by_block.iter().any(|b| {
+        b.count == 1 && b.dynamic_count == 1 && b.canonical_block.as_deref() == Some("Door_Single")
+    }), "{:?}", st_out.by_block);
 
     // Explicit --unit m & --scale 20 unit/scale differential test on 2m x 2m structure
     let dir2 = std::env::temp_dir().join(format!("cadpeek_v10_unit_scale_{}", std::process::id()));

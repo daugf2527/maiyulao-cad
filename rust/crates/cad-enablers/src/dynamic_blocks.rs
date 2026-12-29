@@ -43,18 +43,17 @@ pub fn extract_dynamic_block_instance(
     insert: &Insert,
 ) -> DynamicBlockInstanceInfo {
     let insert_handle_hex = format!("{:X}", insert.common.handle.value());
-    let def_handle = resolve_canonical_definition_handle(doc, insert);
-    let canonical_block_name = def_handle
-        .and_then(|h| doc.block_records.iter().find(|r| r.handle == h))
+    let definition = cad_kernel::resolve_dynamic_definition(doc, insert, None);
+    let def_handle = definition
+        .or_else(|| cad_kernel::resolve_insert_block(doc, insert))
+        .map(|r| r.handle);
+    let canonical_block_name = definition
         .map(|r| r.name.clone())
         .unwrap_or_else(|| insert.block_name.clone());
 
     let has_purge_preventer = detect_purge_preventer(doc, insert, def_handle);
     let graph = def_handle.and_then(|h| find_evaluation_graph(doc, h));
-    let is_dynamic = graph.is_some()
-        || def_handle.is_some_and(|h| doc.is_dynamic_block(h))
-        || canonical_block_name != insert.block_name
-        || has_purge_preventer;
+    let is_dynamic = definition.is_some() || graph.is_some() || has_purge_preventer;
 
     let mut parameters: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
     let mut node_values: HashMap<i32, DynamicParamValue> = HashMap::new();
@@ -619,82 +618,6 @@ fn normalize_mtext_newlines(raw: &str) -> String {
         .replace("\\p", "\n")
         .replace("\r\n", "\n")
         .replace('\r', "\n")
-}
-
-fn resolve_canonical_definition_handle(doc: &CadDocument, insert: &Insert) -> Option<Handle> {
-    // 1. Native `CadDocument::dynamic_definition_for_insert` (walks AcDbBlockRepresentationData)
-    if let Some(def_h) = doc.dynamic_definition_for_insert(insert.common.handle) {
-        if let Some(resolved) = doc.dynamic_block_definition(def_h) {
-            return Some(resolved);
-        }
-        if doc.is_dynamic_block(def_h) {
-            return Some(def_h);
-        }
-        // Check if insert's own block record differs from def_h (anonymous *U -> parent)
-        let raw_h = cad_kernel::resolve_insert_block(doc, insert).map(|r| r.handle);
-        if raw_h != Some(def_h) {
-            return Some(def_h);
-        }
-    }
-
-    // 2. Check `DynamicBlockData::Representation` explicitly inside INSERT extension dictionary
-    if let Some(xdict) = insert
-        .common
-        .xdictionary_handle
-        .or_else(|| doc.extension_dictionary_handle(insert.common.handle))
-    {
-        if let Some(rep_block) = find_representation_block_in_tree(doc, xdict, 0) {
-            return Some(rep_block);
-        }
-    }
-
-    // 3. Native `doc.dynamic_block_definition` (since acadrust #1153, reads BOTH DWG
-    //    `eed_by_handle` and in-memory `object_xdata` `AcDbBlockRepBTag`) + INSERT XData fallback.
-    if let Some(h) = extract_block_rep_btag_handle(&insert.common.extended_data) {
-        if doc.block_records.iter().any(|r| r.handle == h) {
-            return Some(h);
-        }
-    }
-    if let Some(rec) = cad_kernel::resolve_insert_block(doc, insert) {
-        if let Some(resolved) = doc.dynamic_block_definition(rec.handle) {
-            return Some(resolved);
-        }
-        return Some(rec.handle);
-    }
-    None
-}
-
-fn find_representation_block_in_tree(
-    doc: &CadDocument,
-    dict_handle: Handle,
-    depth: usize,
-) -> Option<Handle> {
-    if depth > 8 {
-        return None;
-    }
-    match doc.objects.get(&dict_handle)? {
-        ObjectType::DynamicBlock(DynamicBlockObject {
-            data: DynamicBlockData::Representation(rep),
-            ..
-        }) if !rep.block.is_null() => Some(rep.block),
-        ObjectType::Dictionary(d) => d
-            .entries
-            .iter()
-            .find_map(|(_, h)| find_representation_block_in_tree(doc, *h, depth + 1)),
-        ObjectType::DictionaryWithDefault(d) => d
-            .entries
-            .iter()
-            .find_map(|(_, h)| find_representation_block_in_tree(doc, *h, depth + 1)),
-        _ => None,
-    }
-}
-
-fn extract_block_rep_btag_handle(xdata: &acadrust::xdata::ExtendedData) -> Option<Handle> {
-    let record = xdata.get_record("AcDbBlockRepBTag")?;
-    record.values.iter().find_map(|v| match v {
-        XDataValue::Handle(h) if !h.is_null() => Some(*h),
-        _ => None,
-    })
 }
 
 fn detect_purge_preventer(

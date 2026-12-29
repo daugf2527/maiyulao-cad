@@ -153,6 +153,15 @@ struct LyAcc {
     types: BTreeMap<String, usize>,
 }
 
+#[derive(Default)]
+struct BlkAcc<'a> {
+    canonical_block: Option<&'a str>,
+    count: usize,
+    layers: HashSet<String>,
+    dynamic_count: usize,
+    sample_attribs: Vec<BTreeMap<String, String>>,
+}
+
 struct Quantities<'a> {
     breakdown: scene_ir::length::Breakdown,
     by_block: Vec<BlockStatRow>,
@@ -200,13 +209,7 @@ fn collect_quantities<'a>(
         include_occluded,
     } = *scope;
     let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
-    struct BlkAcc {
-        count: usize,
-        layers: HashSet<String>,
-        dynamic_count: usize,
-        sample_attribs: Vec<BTreeMap<String, String>>,
-    }
-    let mut blk_map: HashMap<String, BlkAcc> = HashMap::new();
+    let mut blk_map: HashMap<&str, BlkAcc<'_>> = HashMap::new();
     let mut ly_map: HashMap<String, LyAcc> = HashMap::new();
     let mut vis_entities = 0usize;
     let mut total_inserts = 0usize;
@@ -305,20 +308,12 @@ fn collect_quantities<'a>(
             continue;
         }
         total_inserts += 1;
-        let is_dyn = bi.is_dynamic_block
-            || bi.block_name.starts_with("*U")
-            || bi.raw_block_name.starts_with("*U");
-        let bacc = blk_map.entry(bi.block_name.clone()).or_insert_with(|| BlkAcc {
-            count: 0,
-            layers: HashSet::new(),
-            dynamic_count: 0,
-            sample_attribs: Vec::new(),
-        });
+        let canonical = bi.canonical_block.as_deref();
+        let bacc = blk_map.entry(canonical.unwrap_or(&bi.block_name)).or_default();
+        bacc.canonical_block = canonical.or(bacc.canonical_block);
         bacc.count += 1;
         bacc.layers.insert(bi.layer.clone());
-        if is_dyn {
-            bacc.dynamic_count += 1;
-        }
+        bacc.dynamic_count += usize::from(bi.is_dynamic_block);
         if !bi.attribs.is_empty() && bacc.sample_attribs.len() < 5 {
             bacc.sample_attribs.push(bi.attribs.as_ref().clone());
         }
@@ -329,14 +324,9 @@ fn collect_quantities<'a>(
         .map(|(block, acc)| {
             let mut layers: Vec<String> = acc.layers.into_iter().collect();
             layers.sort();
-            let canonical_block = if acc.dynamic_count > 0 && !block.starts_with("*U") {
-                Some(block.clone())
-            } else {
-                None
-            };
             BlockStatRow {
-                block,
-                canonical_block,
+                block: block.to_owned(),
+                canonical_block: acc.canonical_block.map(str::to_owned),
                 count: acc.count,
                 layers,
                 dynamic_count: acc.dynamic_count,
@@ -1485,3 +1475,6 @@ pub fn search_file_rs(
 ) -> Result<SearchOutput, String> {
     search_file_rs_paged(path, pattern, is_regex, layout, auto_rotate, 0, limit)
 }
+
+#[cfg(test)]
+mod dynamic_block_tests;

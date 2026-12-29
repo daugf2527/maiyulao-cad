@@ -9,6 +9,7 @@ pub mod ablation;
 pub mod canonical_scene;
 pub mod curves;
 pub mod degradation;
+mod dynamic_blocks;
 pub mod entity_geom;
 pub mod expander;
 pub mod format_units;
@@ -35,6 +36,7 @@ pub use canonical_scene::{
 };
 pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
+pub use dynamic_blocks::resolve_dynamic_definition;
 pub use geom2d::{
     bbox_from_points, boxes_intersect, contour_signed_area, coord_is_valid, normalize_bbox,
     orient2d, point_in_or_on_polygon, point_in_polygon, polyline_perimeter, ring_edge_crosses,

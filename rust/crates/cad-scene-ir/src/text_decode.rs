@@ -309,42 +309,23 @@ fn resolve_field_object_text_with_ctx_rec(
     res
 }
 
-/// Resolve an `INSERT`'s effective block definition name, recovering the parent
-/// dynamic block name for anonymous `*U...` instances via `AcDbBlockRepBTag` /
-/// `dynamic_definition_for_insert` / `dynamic_block_definition`.
+/// Return the dynamic definition name or preserve the original spelling for static INSERTs.
 pub fn resolve_effective_block_name_rs(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
 ) -> (String, bool) {
-    let find_name_by_handle = |h: Handle| -> Option<String> {
-        doc.block_records
-            .iter()
-            .find(|br| br.handle == h)
-            .map(|br| br.name.clone())
-            .filter(|n| !n.trim().is_empty())
-    };
-    // acadrust also returns the referenced definition for ordinary static inserts.
-    if let Some(def_h) = doc.dynamic_definition_for_insert(ins.common.handle)
-        .filter(|h| cad_kernel::resolve_insert_block(doc, ins).is_some_and(|br| br.handle != *h))
-    {
-        if let Some(name) = find_name_by_handle(def_h) {
-            return (name, true);
-        }
+    effective_block_name(doc, ins, None)
+}
+
+pub(crate) fn effective_block_name(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    owned: Option<&HashMap<Handle, Handle>>,
+) -> (String, bool) {
+    match cad_kernel::resolve_dynamic_definition(doc, ins, owned) {
+        Some(definition) => (definition.name.clone(), true),
+        None => (ins.block_name.clone(), false),
     }
-    if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-        if let Some(def_h) = doc.dynamic_block_definition(br.handle) {
-            if let Some(name) = find_name_by_handle(def_h) {
-                return (name, true);
-            }
-        }
-        if doc.is_dynamic_block(br.handle)
-            || (br.is_anonymous() && ins.block_name.starts_with("*U"))
-        {
-            return (ins.block_name.clone(), true);
-        }
-    }
-    let is_anon_dyn = ins.block_name.starts_with("*U");
-    (ins.block_name.clone(), is_anon_dyn)
 }
 
 pub fn iter_object_entries_deterministic<'a>(
