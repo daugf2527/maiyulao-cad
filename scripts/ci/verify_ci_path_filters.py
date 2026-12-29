@@ -24,9 +24,13 @@ PR 会跳过 Rust checks。手写清单会随新增测试漂移，因此本门�
 * Cargo 分层配置与 rustup 覆盖文件：从各清单目录向上到仓库根的 ``.cargo/config.toml``、
   ``.cargo/config``、``rust-toolchain.toml``、``rust-toolchain``。
 
-``rust`` 过滤的 glob 按 ``paths-filter`` 所用 picomatch（``dot: true``）的子集实现：
-``**``、``*``、``?`` 与字面量。遇到无法精确求值的语法（``!``、``{}``、``[]``、``()``）直接失败，
-避免静默误判。
+``rust`` 过滤按 ``dorny/paths-filter`` 的真实语义求值（见 ``paths_filter_semantics.py``）：
+picomatch（``dot: true``）glob 的取反、``{}``、``[]``、``()``/扩展 glob、开头的 ``/`` 等写法、
+状态规则、YAML 锚点与 ``predicate-quantifier`` 都按原意计算。一个输入只有在**所有**变更
+状态下都必然触发过滤才算覆盖；``rust/`` 内的 ``.rs``、Cargo 清单/锁文件与被引用文件同样
+逐个检查，因此取反排除（如 ``!rust/**/tests/**``）误伤 Rust 输入也会被抓到。对 picomatch
+2.x/4.x 结果不一致或依赖 picomatch 怪癖、无法精确判定的 glob，只有当它影响某个输入的
+结论时才失败，并逐条给出原因，不会因为 glob 合法却少见而整段崩溃。
 
 用法::
 
@@ -42,7 +46,19 @@ import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Iterable
+from typing import Iterable, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths_filter_semantics import (  # noqa: E402
+    FilterSyntaxError,
+    Glob,
+    PathsFilterConfig,
+    Rule,
+    covers,
+    dead_globs,
+    parse_paths_filter,
+    unknown_globs,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WORKFLOW = ".github/workflows/ci.yml"
@@ -51,6 +67,9 @@ RUST_ROOT = "rust"
 
 # Cargo 清单中只影响打包（cargo package / publish）的键，不参与编译与测试。
 PACKAGING_ONLY_KEYS = frozenset({"readme", "license-file", "include", "exclude"})
+# rust/ 内必然参与构建与测试的文件：源码、清单与锁文件。
+RUST_SOURCE_SUFFIXES = (".rs",)
+RUST_MANIFEST_NAMES = ("Cargo.toml", "Cargo.lock")
 # Cargo 分层配置与 rustup 工具链覆盖文件，从清单目录向上逐级查找。
 ANCESTOR_CONFIG_FILES = (
     ".cargo/config.toml",
@@ -60,11 +79,9 @@ ANCESTOR_CONFIG_FILES = (
 )
 
 _STRING_LITERAL = re.compile(r'(?<![A-Za-z0-9_#])"((?:[^"\\\n]|\\.)*)"')
-_UNSUPPORTED_GLOB = re.compile(r"[!{}\[\]()]")
 
-
-class FilterError(ValueError):
-    """工作流过滤块缺失、无法解析或使用了不支持的 glob 语法。"""
+# 工作流过滤块缺失、过滤名不存在或 YAML 本身不合法（dorny/paths-filter 运行时同样失败）。
+FilterError = FilterSyntaxError
 
 
 @dataclass(frozen=True)
@@ -73,83 +90,22 @@ class ExternalInput:
     origin: str  # 引用位置，如 rust/cadpeek_rs/tests/x.rs:12
 
 
+@dataclass(frozen=True)
+class Verdict:
+    item: ExternalInput
+    statuses: tuple[Optional[str], ...]  # 未必然触发过滤的变更状态（None = statusMap 之外）
+
+
 @dataclass
 class Report:
-    inputs: list[ExternalInput] = field(default_factory=list)
+    inputs: list[ExternalInput] = field(default_factory=list)  # rust/ 之外的输入
+    internal: list[ExternalInput] = field(default_factory=list)  # rust/ 之内的输入
     packaging_only: list[tuple[str, str]] = field(default_factory=list)
-    uncovered: list[ExternalInput] = field(default_factory=list)
-
-
-# --------------------------------------------------------------------------- glob
-
-
-def glob_to_regex(pattern: str) -> re.Pattern[str]:
-    """把 picomatch（``dot: true``）子集 glob 编译为整串匹配的正则。"""
-    if not pattern or pattern.startswith("/") or _UNSUPPORTED_GLOB.search(pattern):
-        raise FilterError(f"unsupported glob syntax in path filter: {pattern!r}")
-    segments = pattern.split("/")
-    out: list[str] = []
-    for i, seg in enumerate(segments):
-        last = i == len(segments) - 1
-        if seg == "**":
-            # ``**`` 匹配零个或多个完整路径段。
-            out.append(".*" if last else "(?:[^/]+/)*")
-            continue
-        if "**" in seg:
-            raise FilterError(f"'**' must be a whole path segment: {pattern!r}")
-        part = []
-        for ch in seg:
-            if ch == "*":
-                part.append("[^/]*")
-            elif ch == "?":
-                part.append("[^/]")
-            else:
-                part.append(re.escape(ch))
-        out.append("".join(part) + ("" if last else "/"))
-    return re.compile("".join(out) + r"\Z")
-
-
-def path_matches(path: str, patterns: Iterable[re.Pattern[str]]) -> bool:
-    return any(p.match(path) for p in patterns)
-
-
-# ------------------------------------------------------------------------ workflow
-
-
-def parse_path_filters(workflow_text: str) -> dict[str, list[str]]:
-    """读取 ``dorny/paths-filter`` 的 ``filters: |`` 块，返回 {过滤名: [glob, ...]}。"""
-    lines = workflow_text.splitlines()
-    start = next(
-        (i for i, line in enumerate(lines) if re.match(r"^\s*filters:\s*\|\s*$", line)),
-        None,
-    )
-    if start is None:
-        raise FilterError("no 'filters: |' block found in workflow")
-    base_indent = len(lines[start]) - len(lines[start].lstrip())
-    filters: dict[str, list[str]] = {}
-    current: str | None = None
-    for line in lines[start + 1 :]:
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip())
-        if indent <= base_indent:
-            break
-        body = line.strip()
-        if body.startswith("#"):
-            continue
-        name = re.fullmatch(r"([A-Za-z0-9_-]+):", body)
-        if name:
-            current = name.group(1)
-            if current in filters:
-                raise FilterError(f"duplicate path filter {current!r}")
-            filters[current] = []
-            continue
-        item = re.fullmatch(r"-\s+(?:'([^']*)'|\"([^\"]*)\"|(\S+))", body)
-        if item and current is not None:
-            filters[current].append(next(g for g in item.groups() if g is not None))
-            continue
-        raise FilterError(f"cannot parse path filter line: {line!r}")
-    return filters
+    uncovered: list[Verdict] = field(default_factory=list)  # 确定不触发
+    unproven: list[Verdict] = field(default_factory=list)  # 无法证明触发
+    unknown_globs: list[Glob] = field(default_factory=list)
+    dead_globs: list[str] = field(default_factory=list)
+    quantifier: str = "some"
 
 
 # --------------------------------------------------------------------- repository
@@ -308,10 +264,16 @@ def collect_external_inputs(
 
     def add(candidate: str, origin: str) -> None:
         for f in tracked.resolve(candidate):
-            if is_under(f, rust_root) or f in seen:
+            if f in seen:
                 continue
             seen.add(f)
-            report.inputs.append(ExternalInput(f, origin))
+            target = report.internal if is_under(f, rust_root) else report.inputs
+            target.append(ExternalInput(f, origin))
+
+    for rel in tracked.files:
+        name = PurePosixPath(rel).name
+        if is_under(rel, rust_root) and (rel.endswith(RUST_SOURCE_SUFFIXES) or name in RUST_MANIFEST_NAMES):
+            add(rel, "rust source/manifest")
 
     for rel in tracked.files:
         if not is_under(rel, rust_root) or not rel.endswith(".rs"):
@@ -339,21 +301,6 @@ def collect_external_inputs(
     return report
 
 
-def filter_patterns(workflow_text: str, filter_name: str) -> list[re.Pattern[str]]:
-    """编译指定过滤的 glob；过滤缺失或不覆盖 ``rust/**`` 时失败。"""
-    filters = parse_path_filters(workflow_text)
-    if filter_name not in filters:
-        raise FilterError(f"path filter {filter_name!r} not found in workflow")
-    patterns = [glob_to_regex(g) for g in filters[filter_name]]
-    if not path_matches(f"{RUST_ROOT}/Cargo.toml", patterns):
-        raise FilterError(f"path filter {filter_name!r} must cover {RUST_ROOT}/**")
-    return patterns
-
-
-def uncovered_inputs(inputs: Iterable[ExternalInput], patterns: list[re.Pattern[str]]) -> list[ExternalInput]:
-    return [i for i in inputs if not path_matches(i.path, patterns)]
-
-
 def collect_repo_inputs(repo: Path, tracked_files: list[str] | None = None) -> Report:
     tracked = TrackedTree(tracked_files if tracked_files is not None else git_tracked_files(repo))
     return collect_external_inputs(
@@ -361,12 +308,38 @@ def collect_repo_inputs(repo: Path, tracked_files: list[str] | None = None) -> R
     )
 
 
-def verify(repo: Path, workflow: str, filter_name: str, tracked_files: list[str] | None = None) -> Report:
-    # 先校验过滤块，语法错误不必扫描源码。
-    patterns = filter_patterns((repo / workflow).read_text(encoding="utf-8"), filter_name)
-    report = collect_repo_inputs(repo, tracked_files)
-    report.uncovered = uncovered_inputs(report.inputs, patterns)
+def load_filter(workflow_text: str, filter_name: str) -> tuple[PathsFilterConfig, list[Rule]]:
+    config = parse_paths_filter(workflow_text)
+    if filter_name not in config.rules:
+        raise FilterError(f"path filter {filter_name!r} not found in workflow")
+    return config, config.rules[filter_name]
+
+
+def evaluate(report: Report, config: PathsFilterConfig, rules: list[Rule], tracked_files: Iterable[str]) -> Report:
+    """逐个输入判定：所有变更状态下必然触发 → 覆盖；确定漏掉 → uncovered；否则 unproven。"""
+    report.quantifier = config.quantifier
+    report.uncovered, report.unproven = [], []
+    for item in report.inputs + report.internal:
+        verdict, missing = covers(rules, item.path, config.quantifier)
+        if verdict is True:
+            continue
+        target = report.uncovered if verdict is False else report.unproven
+        target.append(Verdict(item, tuple(missing)))
+    report.unknown_globs = unknown_globs(rules)
+    report.dead_globs = dead_globs(rules, tracked_files)
     return report
+
+
+def verify(repo: Path, workflow: str, filter_name: str, tracked_files: list[str] | None = None) -> Report:
+    # 先解析过滤块，YAML 错误不必扫描源码。
+    config, rules = load_filter((repo / workflow).read_text(encoding="utf-8"), filter_name)
+    files = tracked_files if tracked_files is not None else git_tracked_files(repo)
+    report = collect_repo_inputs(repo, files)
+    return evaluate(report, config, rules, files)
+
+
+def _status_text(statuses: tuple[Optional[str], ...]) -> str:
+    return ",".join(s if s is not None else "<other>" for s in statuses)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -384,20 +357,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.verbose:
         for item in report.inputs:
             print(f"input  {item.path}  <- {item.origin}")
+        for item in report.internal:
+            print(f"rust   {item.path}  <- {item.origin}")
         for key, path in report.packaging_only:
             print(f"packaging-only  {key} = {path}")
+    for glob in report.dead_globs:
+        hint = " (paths-filter matches repo-relative paths, which never start with '/')" if glob.startswith("/") else ""
+        print(f"WARNING: glob {glob!r} in the '{args.filter}' path filter matches no tracked file{hint}", file=sys.stderr)
     if report.uncovered:
         print(
-            f"ERROR: {len(report.uncovered)} external Rust input(s) not covered by "
-            f"the '{args.filter}' path filter in {args.workflow}:",
+            f"ERROR: {len(report.uncovered)} Rust input(s) not covered by the '{args.filter}' path "
+            f"filter in {args.workflow} (predicate-quantifier: {report.quantifier}):",
             file=sys.stderr,
         )
-        for item in report.uncovered:
-            print(f"  {item.path}  <- {item.origin}", file=sys.stderr)
+        for v in report.uncovered:
+            print(f"  {v.item.path}  <- {v.item.origin}  [missed: {_status_text(v.statuses)}]", file=sys.stderr)
+    if report.unproven:
+        print(
+            f"ERROR: coverage of {len(report.unproven)} Rust input(s) by the '{args.filter}' path filter "
+            "cannot be proven: these globs have no exact meaning shared by picomatch 2.x and 4.x:",
+            file=sys.stderr,
+        )
+        for glob in report.unknown_globs:
+            print(f"  glob {glob.raw!r}: {glob.unknown_reason}", file=sys.stderr)
+        for v in report.unproven:
+            print(f"  {v.item.path}  <- {v.item.origin}  [undecided: {_status_text(v.statuses)}]", file=sys.stderr)
+    if report.uncovered or report.unproven:
         return 1
     print(
-        f"OK: {len(report.inputs)} external Rust input file(s) covered by the "
-        f"'{args.filter}' path filter; {len(report.packaging_only)} packaging-only reference(s) ignored."
+        f"OK: {len(report.inputs)} external and {len(report.internal)} in-tree Rust input file(s) "
+        f"covered by the '{args.filter}' path filter (predicate-quantifier: {report.quantifier}); "
+        f"{len(report.packaging_only)} packaging-only reference(s) ignored."
     )
     return 0
 
