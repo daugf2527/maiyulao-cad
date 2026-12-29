@@ -1,4 +1,4 @@
-import type { AiStatus, ChatEvent, Question, Reply } from '../../shared/chat.ts'
+import type { AiSettings, AiStatus, ChatEvent, Question, Reply, SettingsChange, SignIn } from '../../shared/chat.ts'
 import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, NoteText, Properties, SnapGeometry } from '../../shared/types.ts'
 import type { NewUnits } from '../../shared/blankSheet.ts'
 import type { Messages } from '../i18n/en.ts'
@@ -319,6 +319,17 @@ export const api = {
   edit: async (id: string, body: EditRequest) =>
     (await call(`/docs/${id}/edit`, asJson(body))).json() as Promise<EditResult>,
   assistant: () => get<AiStatus>('/assistant'),
+  /** Ends when the person is signed in. Stopping the signal stops the sign-in too. */
+  signIn: async (way: SignIn, signal: AbortSignal) => {
+    for await (const event of linesOf<ChatEvent>(await call('/assistant/sign-in', { ...asJson({ way }), signal }))) {
+      if (event.type !== 'end') continue
+      if (event.problem) throw new ApiError(event.problem.code, event.problem.message)
+      return
+    }
+    throw helperDown()
+  },
+  settings: () => get<AiSettings>('/assistant/settings'),
+  changeSettings: async (change: SettingsChange) => (await call('/assistant/settings', asJson(change))).json() as Promise<AiSettings>,
   /** Asks the AI. Stopping the signal stops the AI too. */
   ask: async function* (id: string, question: Question, signal: AbortSignal) {
     yield* linesOf<ChatEvent>(await call(`/docs/${id}/ask`, { ...asJson(question), signal }))

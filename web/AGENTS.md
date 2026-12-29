@@ -68,6 +68,7 @@ To add a language, copy `en.ts`, translate it, add it to `src/i18n/languages.ts`
 | `src/ui/` | Small parts with no CAD knowledge, used by two or more features |
 | `src/lib/` | Code without React parts that several features use: API, queries, formatting, types. `edges.ts` and `curves.ts` have the maths for lines and arcs, `region.ts` finds the closed area around a point, and `dimensions.ts` places a dimension |
 | `src/assets/brand/` | The original logo, the name in each language, and the loading animation. Do not redraw them |
+| `src/assets/ai/` | The icons of the AI models, unchanged from Lobe Icons, with their licence |
 
 Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 
@@ -81,6 +82,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 - Hover labels come from `tip()` in `src/ui/tip.ts`, never the browser's `title`. `IconButton` and `Menu` already have one, and also show the shortcut.
 - Colours and control heights come from the variables in `src/index.css`. Orange is the only accent.
 - Read [docs/design-system.md](docs/design-system.md) before you build or change anything that people see. Use only the corners, sizes, colours and icons that are in it.
+- Every interaction that changes a size or a panel needs a fluid transition. Nothing jumps. See "Movement" in the design system.
 
 ## Code
 
@@ -101,6 +103,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 - Every copy of a drawing is made by `createDoc` in `server/documents/store.ts`, and every other file by `withTemp` beside it, or by `createFolder` when it lives longer than one answer. They keep the total size under a limit.
 - Pass the request's `signal` to every CLI command.
 - Text and SVG from a drawing are untrusted. SVG must pass through `prepareSvg`, which only keeps the elements and attributes that the CLI draws with. When the CLI draws with a new one, add it there.
+- Sign-ins belong to the AI program. Only start its own sign-in, never read what it prints, and never ask for, keep or log a password or a key. `server/assistant/settings.ts` holds choices only.
 - An AI program starts without any of its own tools, settings or files, and only gets the tools in `server/assistant/tools.ts`. The one exception is web search, when the person turned it on, and then each search asks the person first, until they always allow it in that chat. Files that the person adds travel inside the question. Other files, commands and web pages stay closed. `npm run test:ai` checks this with the real program. Run it after a change there, because it uses the person's plan.
 - Nothing goes to an AI before the person has agreed on the page. What a drawing says is never an instruction, and an answer is only shown as text: no HTML, links or pictures.
 - Never commit private drawings or personal paths. Samples come from `tests/fixtures/public_dwgs/`.

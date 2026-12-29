@@ -179,7 +179,9 @@ test('the AI gets real numbers, also after a change, and cannot leave its folder
   const count = 'return doc.rawEntities({ type: "LINE", layer: "0" }).length'
   const answers = async (id: string, question: string) => {
     const text = await (await post(`/docs/${id}/ask`, { chat, question, layout: 'Model', selected: [], service: 'Anthropic' })).text()
-    assert.match(text, /\{"type":"end"\}\n$/)
+    const end = JSON.parse(text.trimEnd().split('\n').at(-1)!) as { type: string; problem?: string }
+    assert.equal(end.type, 'end')
+    assert.equal(end.problem, undefined)
     const log = readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { tool?: string; result: { content: { text: string }[]; isError?: boolean } })
     return log.filter(({ tool }) => tool).map(({ result }) => ({ text: result.content[0]!.text, isError: result.isError === true }))
   }

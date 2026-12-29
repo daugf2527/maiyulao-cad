@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { tip } from './tip'
 
 type Props = {
@@ -14,7 +14,9 @@ type Props = {
   /** Opens upward, for a button at the bottom of the page. */
   up?: boolean
   disabled?: boolean
-  /** The items need the role `menuitem` or `menuitemradio`. */
+  /** Holds more than a list: any buttons and words. It stays open when one of them is used. */
+  dialog?: boolean
+  /** Without `dialog`, the items need the role `menuitem` or `menuitemradio`. */
   children: ReactNode
 }
 
@@ -25,9 +27,10 @@ const ORIGINS = {
 }
 
 const ITEM = '[role^=menuitem]:not(:disabled)'
+const CONTROL = 'button:not(:disabled), a[href]'
 
 /** A button that opens a small list. The arrow keys move in it. It closes on a choice, on Escape and when the focus leaves. */
-export function Menu({ label, button, buttonClass = 'control', className = '', menuClass = 'w-56', align = 'right', up, disabled, children }: Props) {
+export function Menu({ label, button, buttonClass = 'control', className = '', menuClass = 'w-56', align = 'right', up, disabled, dialog, children }: Props) {
   const [open, setOpen] = useState(false)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -37,6 +40,11 @@ export function Menu({ label, button, buttonClass = 'control', className = '', m
     buttonRef.current?.focus()
     close()
   }
+
+  // A button in it that is gone took the keyboard along. Then Escape and a click elsewhere would no longer close it.
+  useEffect(() => {
+    if (open && document.activeElement === document.body) buttonRef.current?.focus()
+  })
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === 'Escape' && open) {
@@ -50,7 +58,7 @@ export function Menu({ label, button, buttonClass = 'control', className = '', m
       setOpen(true)
       return
     }
-    const items = [...(listRef.current?.querySelectorAll<HTMLElement>(ITEM) ?? [])]
+    const items = [...(listRef.current?.querySelectorAll<HTMLElement>(dialog ? CONTROL : ITEM) ?? [])]
     const focused = items.findIndex((item) => item === document.activeElement)
     const step = event.key === 'ArrowDown' ? 1 : -1
     // The first press goes to the chosen item, when there is one.
@@ -63,9 +71,11 @@ export function Menu({ label, button, buttonClass = 'control', className = '', m
     <div
       className={`relative ${className}`}
       // Safari does not focus a clicked button. Without this and focus() below, the menu closes before the click arrives.
-      onMouseDown={(e) => e.preventDefault()}
+      // Words to copy take the focus themselves.
+      onMouseDown={(e) => !(e.target as Element).closest('code') && e.preventDefault()}
       onKeyDown={onKeyDown}
-      onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && close()}
+      // Another window in front, such as a page to sign in, is not a way out of it.
+      onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && !(dialog && !document.hasFocus()) && close()}
     >
       <button
         ref={buttonRef}
@@ -73,7 +83,7 @@ export function Menu({ label, button, buttonClass = 'control', className = '', m
         className={buttonClass}
         aria-label={label}
         {...tip(label)}
-        aria-haspopup="menu"
+        aria-haspopup={dialog ? 'dialog' : 'menu'}
         aria-expanded={open}
         disabled={disabled}
         onClick={(e) => {
@@ -86,9 +96,10 @@ export function Menu({ label, button, buttonClass = 'control', className = '', m
       {open && (
         <div
           ref={listRef}
-          role="menu"
+          data-menu
+          role={dialog ? 'dialog' : 'menu'}
           aria-label={label}
-          onClick={(e) => (e.target as Element).closest(ITEM) && closeAndReturn()}
+          onClick={(e) => !dialog && (e.target as Element).closest(ITEM) && closeAndReturn()}
           className={`floating pop absolute z-30 rounded-lg px-1 ${SIDES[align]} ${ORIGINS[up ? 'up' : 'down'][align]} ${menuClass}`}
         >
           {children}
