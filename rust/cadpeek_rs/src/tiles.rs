@@ -11,7 +11,7 @@ use crate::render::{
     load_cached_doc, PaletteLut, PixelProjector, RasterCanvas, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
+    build_rich_scene_ir_prepared_with_font, DrawingFiles, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
 };
 use crate::{is_finite_box, rot_xy};
 use acadrust::objects::ObjectType;
@@ -2915,8 +2915,9 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         None => (None, None, None),
     };
 
+    let files = DrawingFiles { path, shx_dir };
     // Unrotated prepared layout first so geographic-degree detection works cleanly
-    let raw_prepared = PreparedLayout::prepare(&doc, path, layout_arg, false, true)?;
+    let raw_prepared = PreparedLayout::prepare(&doc, files, layout_arg, false, true)?;
     let raw_cad_bbox = raw_prepared.smart_bbox.ok_or_else(|| {
         "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
     })?;
@@ -2933,7 +2934,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let is_geo = mapper.is_some();
 
     let prepared = if !is_geo && auto_rotate {
-        PreparedLayout::prepare(&doc, path, layout_arg, true, true)?
+        PreparedLayout::prepare(&doc, files, layout_arg, true, true)?
     } else {
         raw_prepared
     };

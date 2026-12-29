@@ -134,7 +134,12 @@ impl<'a> DocViewContext<'a> {
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
         let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
         let anno_active_scale_name = cad_enablers::document_annotation_scale(doc).name;
-        let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
+        let blk_bboxes = compute_block_bboxes_with_xclip(
+            doc,
+            &decode_ctx.shx_registry,
+            &layer_states,
+            Some(&xclip_index),
+        );
         let proxy_banners = crate::cad_protocol::ProxyBannerRegistry::from_doc(doc);
         Self {
             doc,

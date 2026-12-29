@@ -9,7 +9,7 @@
 pub use crate::render_vello::RenderBackend;
 use crate::ctb::CtbMap;
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
+    build_rich_scene_ir_prepared_with_font, DrawingFiles, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::rot_xy;
@@ -3888,7 +3888,8 @@ impl<'a> PreparedFrameRenderBatch<'a> {
     ) -> Result<Self, String> {
         crate::error_classify::validate_theme(opts.theme)?;
         let theme_mode = ThemeMode::parse(opts.theme);
-        let prepared = PreparedLayout::prepare(doc, path, opts.layout, opts.auto_rotate, false)?;
+        let files = DrawingFiles { path, shx_dir: opts.shx_dir };
+        let prepared = PreparedLayout::prepare(doc, files, opts.layout, opts.auto_rotate, false)?;
         let ctb_map = match opts.ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
             Some(cp) => crate::ctb::parse_ctb_file_checked(Path::new(cp)).ok(),
             None => None,
@@ -4313,7 +4314,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare_cached(
         &doc,
-        path,
+        DrawingFiles { path, shx_dir: opts.shx_dir },
         opts.layout,
         opts.auto_rotate,
         opts.bbox_override.is_none(),

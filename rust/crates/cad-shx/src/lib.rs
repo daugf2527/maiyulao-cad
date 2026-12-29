@@ -12,10 +12,12 @@ use acadrust::{
     xdata::ExtendedData,
     CadDocument, EntityType, Handle, TextStyle,
 };
+use shape_refs::{ShapeRef, SymbolStyles};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
 pub mod builtin_shx;
+pub mod shape_refs;
 
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -1226,6 +1228,22 @@ pub fn cached_shx_registry_for_drawing(
     cached_shx_registry_for_doc_dir(extra_dir, drawing_path.and_then(drawing_parent_dir))
 }
 
+/// The fonts for the shapes of an xref: those beside its own file come first, then all those of
+/// the drawing that refers to it. Drawing and bounds must both ask here (#803).
+pub fn shx_registry_for_xref(host: &Arc<ShxFontRegistry>, xref_path: &Path) -> Arc<ShxFontRegistry> {
+    let dirs = cached_doc_dir_shx_dirs(drawing_parent_dir(xref_path));
+    if dirs.iter().all(|dir| host.search_dirs.contains(dir)) {
+        return Arc::clone(host);
+    }
+    let dirs_key: Vec<_> = dirs.iter().map(|dir| dir.to_string_lossy()).collect();
+    // The entry holds its host, so no other registry can take that address meanwhile.
+    let cache_key = format!("xref of {:p}:{}", Arc::as_ptr(host), dirs_key.join("\u{1}"));
+    cached_shx_registry_hit(&cache_key).unwrap_or_else(|| {
+        let registry = ShxFontRegistry::with_dirs_under(Arc::clone(host), &dirs);
+        cached_shx_registry_store(cache_key, Arc::new(registry))
+    })
+}
+
 fn cached_shx_registry_for_doc_dir(
     extra_dir: Option<&Path>,
     doc_dir: Option<&Path>,
@@ -1338,7 +1356,8 @@ pub fn find_missing_shx_fonts_with_registry(
     missing_shx_fonts(doc, reg, false)
 }
 
-/// Only omit unused styles from `inspect` and `render` warnings when all font references are direct.
+/// Only omit unused text styles from `inspect` and `render` warnings when all font references are
+/// direct. A shape file is reported only for shapes that need it and have no built-in outline.
 pub fn find_missing_render_shx_fonts_with_registry(
     doc: &CadDocument,
     reg: &ShxFontRegistry,
@@ -1361,8 +1380,13 @@ pub fn find_missing_render_shx_fonts_with_dirs(
 }
 
 fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool) -> Vec<String> {
+    let mut direct_only = render_only;
     // Even a LINE can draw SHX shapes or text via a complex LTYPE (DXF 340).
-    let mut direct_only = render_only && !doc.line_types.iter().any(|lt| lt.is_complex());
+    let mut symbols = if render_only {
+        SymbolStyles::of_linetypes(doc)
+    } else {
+        SymbolStyles::default()
+    };
     let mut used_styles: HashSet<String> = HashSet::new();
     let style_names: HashMap<Handle, &String> = doc
         .text_styles
@@ -1386,6 +1410,10 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
             | EntityType::LwPolyline(_) | EntityType::Polyline(_) | EntityType::Polyline2D(_)
             | EntityType::Polyline3D(_) | EntityType::Solid(_) | EntityType::Face3D(_)
             | EntityType::Hatch(_) => continue,
+            EntityType::Shape(shape) if render_only => {
+                symbols.add_shape(ShapeRef::of_entity(doc, shape));
+                continue;
+            }
             // DIMSTYLE overrides, embedded attributes, inline fonts and other indirect
             // references require the original document-wide check.
             other => {
@@ -1396,6 +1424,7 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
         };
         used_styles.insert(style.to_ascii_lowercase());
     }
+    direct_only &= !symbols.unresolved;
 
     let mut missing: BTreeMap<String, String> = BTreeMap::new();
     let mut record_missing = |raw: &str| {
@@ -1423,8 +1452,9 @@ fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool
             .or_insert(candidate);
     };
     for style in doc.text_styles.iter() {
-        let style_used = used_styles.contains(&style.name.to_ascii_lowercase());
-        if direct_only && !style_used {
+        let style_used =
+            used_styles.contains(&style.name.to_ascii_lowercase()) || symbols.need(style);
+        if !style_used && (direct_only || render_only && symbols.rule_out(style)) {
             continue;
         }
         let primary = style.font_file.trim();
@@ -2210,6 +2240,295 @@ mod tests {
         assert_eq!(find_missing_render_shx_fonts_with_registry(&doc, &reg), inventory);
     }
 
+    /// A drawing with the linetype `FENCE`, whose mark is `content` in a style of `font`.
+    fn doc_with_mark(font: &str, content: acadrust::tables::linetype::LineTypeComplexContent) -> CadDocument {
+        use acadrust::tables::{linetype::LineTypeComplexContent, LineType, LineTypeElement};
+
+        let mut doc = CadDocument::new();
+        let mut style = TextStyle::new("");
+        style.handle = doc.allocate_handle();
+        style.font_file = font.into();
+        style.is_shape_file = matches!(content, LineTypeComplexContent::Shape { .. });
+        if !style.is_shape_file {
+            style.name = "Marks".into();
+        }
+        let mut gap = LineTypeElement::space(1.0);
+        gap.complex_mut().style_handle = style.handle;
+        gap.complex_mut().content = content;
+        let mut linetype = LineType::new("FENCE");
+        linetype.handle = doc.allocate_handle();
+        linetype.add_element(LineTypeElement::dash(1.0));
+        linetype.add_element(gap);
+        doc.line_types.add(linetype).unwrap();
+        doc.text_styles.add_allow_duplicate(style);
+        doc
+    }
+
+    fn shape_mark(shape_number: i16) -> acadrust::tables::linetype::LineTypeComplexContent {
+        acadrust::tables::linetype::LineTypeComplexContent::Shape { shape_number }
+    }
+
+    fn missing_in_render(doc: &CadDocument) -> Vec<String> {
+        find_missing_render_shx_fonts_with_registry(doc, &ShxFontRegistry::default())
+    }
+
+    /// One `DSTYLE` override of a dimension, as AutoCAD stores it.
+    fn dimstyle_override(code: i16, handle: Handle) -> acadrust::xdata::ExtendedData {
+        use acadrust::xdata::{ExtendedData, ExtendedDataRecord, XDataValue};
+
+        let mut record = ExtendedDataRecord::new("ACAD");
+        for value in [
+            XDataValue::String("DSTYLE".into()),
+            XDataValue::ControlString("{".into()),
+            XDataValue::Integer16(code),
+            XDataValue::Handle(handle),
+            XDataValue::ControlString("}".into()),
+        ] {
+            record.add_value(value);
+        }
+        let mut xdata = ExtendedData::new();
+        xdata.add_record(record);
+        xdata
+    }
+
+    /// Each way to refer to a linetype counts, and a definition alone does not.
+    #[test]
+    fn only_referenced_complex_linetypes_need_their_fonts() {
+        use acadrust::entities::{Dimension, DimensionLinear, Insert, Line, MLine, Ray, UnknownEntity};
+        use acadrust::objects::{KnownXRecordKind, XRecordValue};
+        use acadrust::tables::{linetype::LineTypeComplexContent, DimStyle, Layer};
+        use acadrust::types::Vector3;
+
+        let line = |linetype: &str, layer: &str| {
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            line.common.linetype = linetype.into();
+            line.common.layer = layer.into();
+            EntityType::Line(line)
+        };
+        let insert = |linetype: &str, layer: &str| {
+            let mut insert = Insert::new("B", Vector3::ZERO);
+            insert.common.linetype = linetype.into();
+            insert.common.layer = layer.into();
+            EntityType::Insert(insert)
+        };
+        let text = LineTypeComplexContent::Text { text: "GAS".into() };
+        let mut wrong = Vec::new();
+        for (content, font) in [(shape_mark(7), "other.shx"), (text, "absent_text.shx")] {
+            let mut check = |case: &str, needed: bool, edit: &dyn Fn(&mut CadDocument, Handle)| {
+                let mut doc = doc_with_mark(font, content.clone());
+                let mut fenced = Layer::new("FENCES");
+                fenced.line_type = "FENCE".into();
+                doc.layers.add(fenced).unwrap();
+                let linetype = doc.line_types.get("FENCE").unwrap().handle;
+                edit(&mut doc, linetype);
+                let found = missing_in_render(&doc);
+                if found.iter().any(|f| f == font) != needed {
+                    wrong.push(format!("{font} {case}: {found:?}"));
+                }
+            };
+            let add = |entity: EntityType| {
+                move |doc: &mut CadDocument, _: Handle| {
+                    doc.add_entity(entity.clone()).unwrap();
+                }
+            };
+            check("only defined", false, &|_, _| {});
+            check("continuous line on its layer", false, &add(line("Continuous", "FENCES")));
+            check("line on another layer", false, &add(line("", "0")));
+            check("direct", true, &add(line("fence", "0")));
+            check("bylayer", true, &add(line("", "FENCES")));
+            check("explicit bylayer", true, &add(line("ByLayer", "FENCES")));
+            check("byblock parent", true, &add(insert("FENCE", "0")));
+            check("layer of a block reference", true, &add(insert("Continuous", "FENCES")));
+            check("by handle", true, &|doc, handle| {
+                let mut ray = Ray::new(Vector3::ZERO, Vector3::UNIT_X);
+                ray.common.linetype = String::new();
+                ray.common.linetype_handle = Some(handle);
+                doc.add_entity(EntityType::Ray(ray)).unwrap();
+            });
+            check("dangling linetype handle", true, &|doc, _| {
+                let mut ray = Ray::new(Vector3::ZERO, Vector3::UNIT_X);
+                ray.common.linetype = String::new();
+                ray.common.linetype_handle = Some(Handle::new(0xFFFF));
+                doc.add_entity(EntityType::Ray(ray)).unwrap();
+            });
+            check("extension lines of a dimension style", true, &|doc, handle| {
+                let mut dim_style = DimStyle::new("D1");
+                dim_style.dimltex1_handle = handle;
+                doc.dim_styles.add(dim_style).unwrap();
+            });
+            check("object with linetypes of its own", true, &add(EntityType::MLine(MLine::new())));
+            check("custom object", true, &add(EntityType::Unknown(UnknownEntity::new("X"))));
+            // A writer can leave out the flag, the name is enough.
+            for flag in [true, false] {
+                check(&format!("drawn by an xref, flag {flag}"), true, &|doc, _| {
+                    let mut linetype = doc.line_types.get("FENCE").unwrap().clone();
+                    linetype.name = "REF|FENCE".into();
+                    linetype.xref_dependent = flag;
+                    doc.line_types.add(linetype).unwrap();
+                });
+            }
+            check("layer override of a viewport", true, &|doc, handle| {
+                let layer = doc.layers.get("0").unwrap().handle;
+                let viewport = doc.allocate_handle();
+                let kind = KnownXRecordKind::LayerViewportLinetypeOverride;
+                let value = XRecordValue::Handle(handle);
+                assert!(doc.set_layer_viewport_override(layer, kind, viewport, value));
+            });
+            // 341 is an arrowhead. A dimension keeps every style with a name in the report.
+            for code in [341, 345, 346, 347] {
+                let needed = code != 341 || font == "absent_text.shx";
+                check(&format!("dimension override {code}"), needed, &|doc, handle| {
+                    let mut dimension = DimensionLinear::new(Vector3::ZERO, Vector3::UNIT_X);
+                    dimension.base.common.extended_data = dimstyle_override(code, handle);
+                    let dimension = Dimension::Linear(dimension);
+                    doc.add_entity(EntityType::Dimension(dimension.into())).unwrap();
+                });
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Only a shape file has no name. Text can use any other style, whatever its flag says.
+    #[test]
+    fn a_named_style_is_reported_although_it_is_flagged_as_a_shape_file() {
+        use acadrust::entities::{AttributeEntity, Insert};
+
+        for (name, reported) in [("ODD", true), ("", false)] {
+            let mut doc = CadDocument::new();
+            let mut style = TextStyle::new(name);
+            style.handle = doc.allocate_handle();
+            (style.font_file, style.is_shape_file) = ("odd.shx".into(), true);
+            doc.text_styles.add_allow_duplicate(style);
+            let mut insert = Insert::new("B", acadrust::types::Vector3::ZERO);
+            let mut attribute = AttributeEntity::default();
+            attribute.text_style = "ODD".into();
+            insert.attributes.push(attribute);
+            doc.add_entity(EntityType::Insert(insert)).unwrap();
+            assert_eq!(missing_in_render(&doc) == ["odd.shx"], reported, "{name:?}");
+        }
+    }
+
+    /// The built-in outlines stand for `ltypeshp.shx` 130..=134 and for nothing else.
+    #[test]
+    fn a_used_shape_needs_its_file_unless_the_built_in_outline_covers_it() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::types::Vector3;
+
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line.common.linetype = "FENCE".into();
+        for (font, number, needed) in [
+            ("ltypeshp.shx", 130, false),
+            ("LTYPESHP", 134, false),
+            ("C:\\Fonts\\LTypeShp.SHX", 132, false),
+            ("ltypeshp.shx", 0, true),
+            ("ltypeshp.shx", 129, true),
+            ("ltypeshp.shx", 135, true),
+            ("ltypeshp.shx", 200, true),
+            ("other.shx", 132, true),
+            ("my_ltypeshp.shx", 132, true),
+        ] {
+            let mut doc = doc_with_mark(font, shape_mark(number));
+            doc.add_entity(EntityType::Line(line.clone())).unwrap();
+            // A block reference keeps the check of all text styles.
+            for with_insert in [false, true] {
+                if with_insert {
+                    let insert = Insert::new("B", Vector3::ZERO);
+                    doc.add_entity(EntityType::Insert(insert)).unwrap();
+                }
+                let found = missing_in_render(&doc);
+                let base = font.rsplit('\\').next().unwrap();
+                assert_eq!(
+                    found.iter().any(|f| f == base),
+                    needed,
+                    "{font} {number} {with_insert}: {found:?}"
+                );
+            }
+            let inventory = find_missing_shx_fonts_with_registry(&doc, &ShxFontRegistry::default());
+            assert!(!inventory.is_empty(), "{font} {number}");
+        }
+
+        // A mark whose style cannot be found keeps the report of all shape files.
+        let mut doc = doc_with_mark("ltypeshp.shx", shape_mark(132));
+        let mark = doc.line_types.get_mut("FENCE").unwrap().elements[1].complex_mut();
+        mark.style_handle = Handle::new(0xFFFF);
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        assert_eq!(missing_in_render(&doc), ["ltypeshp.shx"]);
+    }
+
+    #[test]
+    fn a_shape_object_needs_its_file_unless_the_built_in_outline_covers_it() {
+        use acadrust::entities::Shape;
+
+        let missing_with = |fonts: &[&str], number: i32, name: &str, by_handle: bool| {
+            let mut doc = CadDocument::new();
+            let mut shape = Shape::new();
+            shape.shape_number = number;
+            shape.shape_name = name.into();
+            for font in fonts {
+                let mut style = TextStyle::new("");
+                style.handle = doc.allocate_handle();
+                style.is_shape_file = true;
+                style.font_file = (*font).into();
+                if by_handle {
+                    shape.style_handle = shape.style_handle.or(Some(style.handle));
+                }
+                doc.text_styles.add_allow_duplicate(style);
+            }
+            doc.add_entity(EntityType::Shape(shape)).unwrap();
+            missing_in_render(&doc)
+        };
+        // DWG: a style and a number.
+        assert!(missing_with(&["ltypeshp.shx"], 132, "", true).is_empty());
+        assert!(missing_with(&["ltypeshp.shx", "other.shx"], 132, "", true).is_empty());
+        assert_eq!(missing_with(&["ltypeshp.shx"], 135, "", true), ["ltypeshp.shx"]);
+        assert_eq!(missing_with(&["other.shx"], 132, "", true), ["other.shx"]);
+        // DXF: only a name. Another shape file may hold a shape of the same name.
+        assert!(missing_with(&["ltypeshp.shx"], 0, "Box", false).is_empty());
+        assert_eq!(missing_with(&["ltypeshp.shx"], 0, "FOO", false), ["ltypeshp.shx"]);
+        assert_eq!(
+            missing_with(&["ltypeshp.shx", "other.shx"], 0, "BOX", false),
+            ["ltypeshp.shx", "other.shx"]
+        );
+        // A number without a style says nothing about its file.
+        assert_eq!(missing_with(&["ltypeshp.shx"], 132, "", false), ["ltypeshp.shx"]);
+    }
+
+    /// The host lists the shape files of an xref, but not the objects that draw with them.
+    #[test]
+    fn a_shape_file_of_an_xref_stays_reported() {
+        use acadrust::entities::Insert;
+        use acadrust::types::Vector3;
+
+        for (name, reported) in [("", false), ("SHAPE|REF", true)] {
+            let mut doc = CadDocument::new();
+            let mut style = TextStyle::new(name);
+            style.is_shape_file = true;
+            style.font_file = "ltypeshp.shx".into();
+            doc.text_styles.add_allow_duplicate(style);
+            let insert = Insert::new("REF", Vector3::ZERO);
+            doc.add_entity(EntityType::Insert(insert)).unwrap();
+            let found = missing_in_render(&doc);
+            assert_eq!(found.iter().any(|f| f == "ltypeshp.shx"), reported, "{name:?}: {found:?}");
+        }
+    }
+
+    /// An unused complex linetype hides no text font (#803).
+    #[test]
+    fn an_unused_complex_linetype_leaves_the_text_font_reports() {
+        use acadrust::entities::Text;
+
+        let mut doc = doc_with_mark("ltypeshp.shx", shape_mark(200));
+        for name in ["used", "unused"] {
+            let mut style = TextStyle::new(name);
+            style.font_file = format!("missing_{name}.shx");
+            doc.text_styles.add(style).unwrap();
+        }
+        let mut text = Text::default();
+        text.style = "used".into();
+        doc.add_entity(EntityType::Text(text)).unwrap();
+        assert_eq!(missing_in_render(&doc), ["missing_used.shx"]);
+    }
+
     #[test]
     fn render_ignores_unused_styles_beside_a_hatch() {
         use acadrust::entities::{Hatch, Text};
@@ -2727,6 +3046,33 @@ mod drawing_dir_registry_tests {
     fn write_font(dir: &Path, name: &str) {
         fs::create_dir_all(dir).expect("create font dir");
         fs::write(dir.join(name), acadrust::render::acadrust_shx()).expect("write shx");
+    }
+
+    #[test]
+    fn an_xref_looks_beside_itself_and_then_where_its_host_looks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonical tempdir");
+        let dir = |name: &str| root.join(name);
+        for (folder, font) in
+            [("host", "host_only.shx"), ("a", "a_only.shx"), ("a/b/fonts", "b_only.shx"), ("extra", "extra_only.shx")]
+        {
+            write_font(&dir(folder), font);
+        }
+        fs::create_dir_all(dir("plain")).expect("create plain");
+        // Not from the cache: other tests compare the registry that all drawings share.
+        let host_dirs = [dir("extra"), dir("host")];
+        let host = Arc::new(ShxFontRegistry::with_dirs_under(Arc::default(), host_dirs));
+        for same in ["host/x.dxf", "plain/x.dxf"] {
+            assert!(Arc::ptr_eq(&shx_registry_for_xref(&host, &dir(same)), &host), "{same}");
+        }
+        let child = shx_registry_for_xref(&host, &dir("a/x.dxf"));
+        let nested = shx_registry_for_xref(&child, &dir("a/b/x.dxf"));
+        assert!(Arc::ptr_eq(&child, &shx_registry_for_xref(&host, &dir("a/y.dxf"))), "built once");
+        for font in ["host_only.shx", "extra_only.shx", "a_only.shx"] {
+            assert!(child.get(font).is_some() && nested.get(font).is_some(), "{font}");
+        }
+        assert!(child.get("b_only.shx").is_none() && nested.get("b_only.shx").is_some());
+        assert!(host.get("a_only.shx").is_none(), "the host does not look beside its xrefs");
     }
 
     #[test]

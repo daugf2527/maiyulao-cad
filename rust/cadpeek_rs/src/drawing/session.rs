@@ -465,12 +465,12 @@ pub(super) fn extents_of(
 /// visibility/frozen rules without allocating a `NormalizedScene`.
 pub(crate) fn fast_visible_layout_extents(
     doc: &CadDocument,
+    decode: &DocDecodeCtx,
     top_ents: &[&EntityType],
     layer_states: &HashMap<String, cad_kernel::expander::LayerState>,
 ) -> Result<[f64; 4], String> {
-    let decode = DocDecodeCtx::from_doc(doc, None);
     let linked_columns = collect_linked_mtext_column_widths(doc);
-    let source = TextSource { doc, decode: &decode, linked_columns: &linked_columns };
+    let source = TextSource { doc, decode, linked_columns: &linked_columns };
     let mut ctx = ExtentsCtx::new(source, Some(layer_states));
     let mut acc = BlockExtent::default();
     for &ent in top_ents {
@@ -1305,7 +1305,7 @@ mod tests {
         let layers = cad_kernel::expander::build_layer_states(doc);
         for actual in [
             fast_model_extents(doc).unwrap(),
-            fast_visible_layout_extents(doc, &top, &layers).unwrap(),
+            fast_visible_layout_extents(doc, &DocDecodeCtx::from_doc(doc, None), &top, &layers).unwrap(),
             extents_of(doc, &collect_linked_mtext_column_widths(doc), handles).unwrap().unwrap(),
         ] {
             for (a, b) in actual.into_iter().zip(expected) {
@@ -1647,7 +1647,7 @@ mod tests {
         let states = cad_kernel::expander::build_layer_states(&doc);
         let model = doc.block_records.get("*Model_Space").unwrap();
         let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
-        fast_visible_layout_extents(&doc, &top, &states).unwrap()
+        fast_visible_layout_extents(&doc, &DocDecodeCtx::from_doc(&doc, None), &top, &states).unwrap()
     }
 
     #[test]
@@ -1691,7 +1691,7 @@ mod tests {
         let states = cad_kernel::expander::build_layer_states(&doc);
         let model = doc.block_records.get("*Model_Space").unwrap();
         let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
-        fast_visible_layout_extents(&doc, &top, &states)
+        fast_visible_layout_extents(&doc, &DocDecodeCtx::from_doc(&doc, None), &top, &states)
     }
 
     #[test]

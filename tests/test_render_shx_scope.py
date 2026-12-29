@@ -1,6 +1,9 @@
 """Query and render report the same direct and indirect SHX dependencies as inspect."""
 
+import cmath
 import json
+import math
+import re
 import subprocess
 from pathlib import Path
 
@@ -65,3 +68,96 @@ def test_render_keeps_referenced_shx(tmp_path: Path, kind: str):
     doc.saveas(path)
     out = _cli("render", path, "-o", path.with_suffix(".png"))
     assert "missing_shx_fonts(1)" in out["degraded_reasons"]
+
+
+def _shape_line(path: Path, font: str, number: int):
+    """A line of 10 units dash and 10 units gap, with a shape of 2 units per shape unit in the gap."""
+    doc = ezdxf.new("R2013")
+    doc.styles.get_shx(font)
+    pattern = f"A,10,-5,[{number},{font},x=-2,s=2],-5"
+    doc.linetypes.add("Marks", pattern=pattern, length=20)
+    doc.modelspace().add_line((0, 0), (100, 0), dxfattribs={"linetype": "Marks"})
+    doc.saveas(path)
+
+
+def test_linetype_shape_stands_in_its_gap(tmp_path: Path):
+    """The offset of a mark starts at the end of its own pattern element (#803)."""
+    path = tmp_path / "box.dxf"
+    _shape_line(path, "ltypeshp.shx", 132)
+    svg = path.with_suffix(".svg")
+    out = _cli("render", path, "-o", svg)
+    assert not out["degraded"]
+    data = re.search(r' d="([^"]+)"', svg.read_text())[1]
+    dashes, sides = [], []
+    axis = re.match(r"M[-\d.]+ ([-\d.]+)H", data)[1]
+    for x, y, kind, end in re.findall(r"M([-\d.]+) ([-\d.]+)([HV])([-\d.]+)", data):
+        if kind == "H" and y == axis:
+            dashes.append((float(x), float(end)))
+        elif kind == "V":
+            sides.append(float(x))
+    unit = (dashes[1][0] - dashes[0][0]) / 20
+    marks = sorted({round((x - dashes[0][0]) / unit, 1) for x in sides})
+    assert marks[:4] == [13, 17, 33, 37], (marks, data)
+
+
+@pytest.mark.parametrize(
+    "font, number, placeholder",
+    [("ltypeshp.shx", 132, False), ("ltypeshp.shx", 200, True), ("absent_803.shx", 132, True)],
+)
+def test_xref_shapes_use_the_styles_of_their_own_file(tmp_path: Path, font, number, placeholder):
+    _shape_line(tmp_path / "child.dxf", font, number)
+    host = ezdxf.new("R2013")
+    # The host has its own first shape file, which the lines of the xref never use.
+    host.styles.get_shx("absent_803.shx" if font == "ltypeshp.shx" else "ltypeshp.shx")
+    host.add_xref_def("child.dxf", "CHILD")
+    host.modelspace().add_blockref("CHILD", (0, 0))
+    path = tmp_path / "host.dxf"
+    host.saveas(path)
+    out = _cli("render", path, "-o", tmp_path / "host.svg")
+    assert out["unsupported_kinds"] == (["SHAPE"] if placeholder else [])
+    if not placeholder:
+        assert not out["degraded"], out
+
+
+@pytest.mark.parametrize("line", [((0, 0), (100, 0)), ((100, 0), (0, 0)), ((0, 0), (0, 100)), ((0, 100), (0, 0))])
+@pytest.mark.parametrize("upright", [False, True])
+def test_linetype_text_stands_in_its_gap(tmp_path: Path, line, upright):
+    """The offset of a text leads to the left end of its baseline, also when the text is flipped (#803)."""
+    doc = ezdxf.new("R2013")
+    pattern = 'A,10,-5,["GAS",Standard,s=2,x=-4,y=-1],-10'
+    marks = doc.linetypes.add("Marks", pattern=pattern, length=25)
+    if upright:
+        tags = marks.pattern_tags.tags
+        kind = tags.index((74, 2))  # a text
+        tags[kind] = type(tags[kind])(74, 2 | 8)
+    doc.modelspace().add_line(*line, dxfattribs={"linetype": "Marks"})
+    path = tmp_path / "gas.dxf"
+    doc.saveas(path)
+    svg = path.with_suffix(".svg")
+    _cli("render", path, "-o", svg)
+    image = svg.read_text()
+
+    data = re.search(r'<path[^>]* d="([^"]+)"', image)[1]
+    points = [complex(float(x), float(y)) for x, y in re.findall(r"M([-\d.]+) ([-\d.]+)", data)]
+    step = (points[1] - points[0]) / 25  # one unit along the line, as drawn
+    tag, text = re.search(r"<text([^>]*)>([^<]*)</text>", image).groups()
+    attributes = dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
+    number = lambda name: float(attributes[name])  # noqa: E731
+    degrees, *center = (
+        map(float, re.findall(r"[-\d.]+", attributes["transform"])) if "transform" in attributes else (0, 0, 0)
+    )
+    width = number("textLength")
+    left = {"start": 0, "middle": -width / 2, "end": -width}[attributes.get("text-anchor", "start")]
+    top = -number("font-size") / 1.28  # the font size of the height of the text
+    turn = cmath.exp(1j * math.radians(degrees))
+    corners = [
+        ((complex(number("x") + x, number("y") + y) - complex(*center)) * turn + complex(*center) - points[0]) / step
+        for x in (left, left + width)
+        for y in (0, top)
+    ]
+    along, across = [c.real for c in corners], [c.imag for c in corners]
+    assert text == "GAS"
+    assert min(along) == pytest.approx(11, abs=0.05) and max(along) < 25, corners
+    assert (min(across), max(across)) == pytest.approx((-1, 1), abs=0.05), corners
+    upside_down = abs((degrees + 180) % 360 - 180) > 90.5
+    assert upside_down == (line[0][0] > line[1][0] and not upright)

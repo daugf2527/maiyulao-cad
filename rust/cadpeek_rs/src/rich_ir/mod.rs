@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub use cad_kernel::sort_order::SortOrderIndex;
-pub use normalize::{build_rich_scene_ir, build_rich_scene_ir_prepared, PreparedLayout};
+pub use normalize::{build_rich_scene_ir, build_rich_scene_ir_prepared, DrawingFiles, PreparedLayout};
 pub(crate) use normalize::build_rich_scene_ir_prepared_with_font;
 
 // ============================================================================

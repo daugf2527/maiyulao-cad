@@ -10,7 +10,7 @@ use crate::render::{
     LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    build_rich_scene_ir_prepared_with_font, ClipRegion, DrawingFiles, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 pub(crate) use crate::render::{PixelProjector, Viewport as SvgViewport};
@@ -757,7 +757,13 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
 
     let path = Path::new(path_str);
     let (doc, _probe, _doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+    let prepared = PreparedLayout::prepare(
+        &doc,
+        DrawingFiles { path, shx_dir },
+        layout_arg,
+        auto_rotate,
+        bbox_override.is_none(),
+    )?;
     let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
         "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
     })?;
@@ -2151,7 +2157,7 @@ pub(crate) fn prepare_rich_ir_for_svg_opts(
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     let prepared = PreparedLayout::prepare(
         &doc,
-        path,
+        DrawingFiles { path, shx_dir: svg_opts.shx_dir },
         svg_opts.layout,
         svg_opts.auto_rotate,
         svg_opts.bbox_override.is_none(),
@@ -2265,7 +2271,7 @@ where
         &prep.doc,
         &prep.probe,
         &prep.xref_status,
-        None,
+        svg_opts.shx_dir,
         Some(path),
         prep.ir.cycle_refs_count,
         prep.ir.depth_truncated_count,

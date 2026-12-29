@@ -126,6 +126,7 @@ impl<'a> PreparedSceneXref<'a> {
         resolved: &'a [crate::fidelity_ext::ResolvedXref],
         document_ids: &BTreeMap<&'a Path, usize>,
         next_prep_id: &mut usize,
+        parent_fonts: &Arc<cad_shx::ShxFontRegistry>,
     ) -> HashMap<String, Self> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
@@ -137,8 +138,9 @@ impl<'a> PreparedSceneXref<'a> {
                 .unwrap_or(0);
             let eff_states = crate::effective_xref_layer_states(parent_layer_states, xr);
             let sort_index = cad_kernel::SortOrderIndex::build(&xr.doc);
+            let fonts = cad_shx::shx_registry_for_xref(parent_fonts, &xr.resolved_path);
             let children =
-                Self::build_map(&eff_states, &xr.children, document_ids, next_prep_id);
+                Self::build_map(&eff_states, &xr.children, document_ids, next_prep_id, &fonts);
             out.insert(
                 xr.block_name.to_ascii_lowercase(),
                 Self {
@@ -149,7 +151,7 @@ impl<'a> PreparedSceneXref<'a> {
                     layer_states: eff_states,
                     xclip: build_xclip_index(&xr.doc),
                     sort_index,
-                    text_tables: TextTables::from_doc(&xr.doc),
+                    text_tables: TextTables::from_doc(&xr.doc, fonts),
                     proxy_banners: ProxyBannerRegistry::from_doc(&xr.doc),
                     anno_active_scale_name: crate::host_active_annotation_scale_name(&xr.doc),
                     children,
@@ -1330,7 +1332,7 @@ fn build_scene_with_diagnostics(
     let missing_shx_fonts = crate::shx_font::find_missing_render_shx_fonts_with_dirs(
         doc, &decode_ctx.shx_registry, shx_dirs,
     );
-    let text_tables = TextTables::from_doc(doc);
+    let text_tables = TextTables::from_doc(doc, Arc::clone(&decode_ctx.shx_registry));
     // Delegate layout auto-resolution to the single canonical `crate::resolve_active_layout`
     // so inspect / search / crop / query / loops / stats / annotate always pick the exact same layout.
     let (raw_layout, br_h, ents, _summaries) =
@@ -1372,6 +1374,7 @@ fn build_scene_with_diagnostics(
         resolved_xrefs,
         &document_ids,
         &mut next_prep_id,
+        &decode_ctx.shx_registry,
     );
     PreparedSceneXref::merge_canonical_layer_names(&prepared_xrefs, &mut layers.canonical_names);
     let mut xref_by_id: Vec<Option<&PreparedSceneXref<'_>>> = Vec::new();

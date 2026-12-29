@@ -4,6 +4,7 @@
 //! a pre-resolved [`LeafVisitCtx`] and emits normalized [`SceneEntity`] rows into `BuildCtx`.
 
 use super::*;
+use crate::entity_geom::shape::shape_bounds;
 use crate::explode::LocalGeometry;
 
 mod underlay;
@@ -578,17 +579,22 @@ impl<'a> BuildCtx<'a> {
         shp: &acadrust::entities::Shape,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
-        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-            shp.normal,
-            shp.insertion_point.x,
-            shp.insertion_point.y,
-            shp.insertion_point.z,
-        );
-        let (wx, wy) = leaf.mat.apply(ox, oy);
-        let sz = shp.size.abs() * leaf.mat.scale_est().max(1e-9);
-        let r = (sz * 0.5).max(1e-12);
-        let pts = vec![[wx, wy - r], [wx + r, wy], [wx, wy + r], [wx - r, wy]];
-        let bbox = [wx - r, wy - r, wx + r, wy + r];
+        let fonts = &self.text_tables.shape_fonts;
+        let drawn = shape_bounds(self.doc, shp, fonts, |x, y| leaf.mat.apply(x, y)).map(<[f64; 4]>::from);
+        let bbox = drawn.unwrap_or_else(|| {
+            let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+                shp.normal,
+                shp.insertion_point.x,
+                shp.insertion_point.y,
+                shp.insertion_point.z,
+            );
+            let (wx, wy) = leaf.mat.apply(ox, oy);
+            let sz = shp.size.abs() * leaf.mat.scale_est().max(1e-9);
+            let r = (sz * 0.5).max(1e-12);
+            [wx - r, wy - r, wx + r, wy + r]
+        });
+        let [cx, cy] = [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
+        let pts = vec![[cx, bbox[1]], [bbox[2], cy], [cx, bbox[3]], [bbox[0], cy]];
         let lbl = shp.shape_name.trim();
         self.push_entity(
             SceneEntity {

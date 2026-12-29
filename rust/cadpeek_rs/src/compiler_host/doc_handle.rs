@@ -695,9 +695,12 @@ impl OpenDocHandle {
             .map(|(name, count)| json!({ "name": name, "count": count }))
             .collect();
         // `[0, 0, 0, 0]` would read as a real extent at the origin, so report why there is none.
+        let decode =
+            crate::decode_ctx::DocDecodeCtx::from_doc(&self.cached.doc, Some(self.path.as_path()));
         let (bbox, bbox_unavailable_reason) =
             match crate::drawing::session::fast_visible_layout_extents(
                 &self.cached.doc,
+                &decode,
                 &top_ents,
                 layer_states,
             ) {

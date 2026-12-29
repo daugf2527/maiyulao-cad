@@ -103,7 +103,7 @@ pub fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> impl Iterator<
     hatch_boundary_loops(&h.paths, &plane, usize::MAX).into_iter().flatten().map(Into::into)
 }
 
-fn point_bounds(mut pts: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64, f64, f64)> {
+pub(crate) fn point_bounds(mut pts: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64, f64, f64)> {
     let (x, y) = pts.next()?;
     let bbox = pts.fold((x, y, x, y), |(x0, y0, x1, y1), (x, y)| {
         (x0.min(x), y0.min(y), x1.max(x), y1.max(y))
@@ -900,6 +900,7 @@ pub fn attrib_visual_corners_2d_with_font(
 fn exact_insert_leaf_bbox_mat4(
     e: &EntityType,
     world: &crate::transform::Mat4,
+    source: TextSource<'_>,
 ) -> Option<Option<(f64, f64, f64, f64)>> {
     match e {
         EntityType::Circle(c) => Some(world.transform_circle_bbox_xy(c.center, c.radius, c.normal)),
@@ -931,6 +932,11 @@ fn exact_insert_leaf_bbox_mat4(
             ))
         }
         EntityType::Spline(sp) => Some(spline_bbox(sp, *world)),
+        EntityType::Shape(shape) => {
+            let fonts = &source.decode.shx_registry;
+            crate::entity_geom::shape::shape_bounds(source.doc, shape, fonts, |x, y| world.apply_xy(x, y))
+                .map(Some)
+        }
         EntityType::Solid(s) => {
             let mut sx0 = f64::INFINITY;
             let mut sy0 = f64::INFINITY;
@@ -1050,7 +1056,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
     dim_scale: f64,
 ) -> Option<(f64, f64, f64, f64)> {
     let decode_ctx = source.decode;
-    if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world) {
+    if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world, source) {
         return bb;
     }
     let box_of_4 = |pts: [(f64, f64); 4]| -> Option<(f64, f64, f64, f64)> {
@@ -1109,6 +1115,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
             is_finite_box(b).then_some(b)
         }
         EntityType::Shape(shp) => {
+            // Drawn as a placeholder (real strokes are handled by `exact_insert_leaf_bbox_mat4`).
             let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
                 shp.normal,
                 shp.insertion_point.x,
@@ -1682,14 +1689,25 @@ pub struct BlockBounds {
     /// Bounds of each block definition, in the coordinates of the block.
     pub boxes: HashMap<String, (f64, f64, f64, f64)>,
     pub linked_columns: std::sync::Arc<LinkedColumnWidths>,
+    /// Reads text and shapes with the fonts that draw them.
+    decode: Option<std::sync::Arc<crate::decode_ctx::DocDecodeCtx>>,
+}
+
+impl BlockBounds {
+    pub fn decode_ctx(&self, doc: &CadDocument) -> std::sync::Arc<crate::decode_ctx::DocDecodeCtx> {
+        self.decode
+            .clone()
+            .unwrap_or_else(|| crate::decode_ctx::DocDecodeCtx::from_doc(doc, None))
+    }
 }
 
 pub fn compute_block_bboxes_with_xclip(
     doc: &CadDocument,
+    fonts: &std::sync::Arc<cad_shx::ShxFontRegistry>,
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
 ) -> BlockBounds {
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::with_fonts(doc, std::sync::Arc::clone(fonts));
     let linked_columns = std::sync::Arc::new(collect_linked_mtext_column_widths(doc));
     let source = TextSource { doc, decode: &decode_ctx, linked_columns: &linked_columns };
     let mut memo: HashMap<String, CachedBlockBbox> = HashMap::new();
@@ -1714,7 +1732,7 @@ pub fn compute_block_bboxes_with_xclip(
             boxes.insert(br.name.clone(), bb);
         }
     }
-    BlockBounds { boxes, linked_columns }
+    BlockBounds { boxes, linked_columns, decode: Some(decode_ctx) }
 }
 
 pub fn compute_block_bboxes(
@@ -1722,7 +1740,8 @@ pub fn compute_block_bboxes(
     layer_states: &HashMap<String, LayerState>,
 ) -> BlockBounds {
     let xclip_index = crate::scene_ir::build_xclip_index(doc);
-    compute_block_bboxes_with_xclip(doc, layer_states, Some(&xclip_index))
+    let fonts = cad_shx::ShxFontRegistry::global_snapshot();
+    compute_block_bboxes_with_xclip(doc, &fonts, layer_states, Some(&xclip_index))
 }
 
 /// Single-source XCLIP WCS AABB adapter backed exclusively by `scene_ir::XClipIndex`.
@@ -1938,7 +1957,7 @@ pub fn annotated_entity_bbox(
     if anno.is_identity() {
         return entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), cos_a, sin_a, do_rot);
     }
-    let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let ctx = blk_bboxes.decode_ctx(doc);
     let corners = match e {
         EntityType::Text(t) => {
             text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(doc, &t.style))
@@ -1997,7 +2016,8 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             (x, y)
         }
     };
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let decode_ctx = blk_bboxes.decode_ctx(doc);
+    let source = TextSource { doc, decode: &decode_ctx, linked_columns: &blk_bboxes.linked_columns };
     let rot_mat = if do_rot {
         crate::transform::Mat4::from_affine2d([cos_a, -sin_a, sin_a, cos_a, 0.0, 0.0])
     } else {
@@ -2017,7 +2037,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             let mut visited_leaf_budget = 2048usize;
             let mut exact_stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
             match exact_insert_bbox_mat4_with_clips(
-                doc,
+                source,
                 ins,
                 &rot_mat,
                 layer_states,
@@ -2051,10 +2071,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 do_rot,
             )
         }
-        _ => {
-            let source = TextSource { doc, decode: &decode_ctx, linked_columns: &blk_bboxes.linked_columns };
-            leaf_entity_bbox_mat4_scaled(e, &rot_mat, !do_rot, source, doc.header.dim_scale)
-        }
+        _ => leaf_entity_bbox_mat4_scaled(e, &rot_mat, !do_rot, source, doc.header.dim_scale),
     }
 }
 
@@ -2611,7 +2628,7 @@ pub enum ExactInsertBbox {
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
 #[allow(clippy::too_many_arguments)]
 pub fn exact_insert_bbox_mat4_with_clips(
-    doc: &CadDocument,
+    source: TextSource<'_>,
     ins: &acadrust::entities::Insert,
     parent_mat: &crate::transform::Mat4,
     layer_states: Option<&HashMap<String, LayerState>>,
@@ -2621,6 +2638,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
     leaf_budget: &mut usize,
     depth: usize,
 ) -> ExactInsertBbox {
+    let doc = source.doc;
     if *leaf_budget == 0 {
         return ExactInsertBbox::Fallback;
     }
@@ -2737,7 +2755,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                         continue;
                     };
                     match exact_insert_bbox_mat4_with_clips(
-                        doc,
+                        source,
                         sub,
                         &cell_m,
                         layer_states,
@@ -2776,7 +2794,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                     push_clipped_xy!(wx, wy, &cell_clips);
                 }
                 _ => {
-                    if let Some(bb_opt) = exact_insert_leaf_bbox_mat4(e, &cell_m) {
+                    if let Some(bb_opt) = exact_insert_leaf_bbox_mat4(e, &cell_m, source) {
                         *leaf_budget = leaf_budget.saturating_sub(1);
                         if let Some(b) = bb_opt {
                             push_clipped_box!(b, &cell_clips);
@@ -3131,7 +3149,7 @@ mod leaf_bbox_tests {
             let mut ins = acadrust::entities::Insert::new("BLK", Vector3::new(10.0, 20.0, 0.0));
             ins.normal = normal;
             exact_insert_bbox_mat4_with_clips(
-                &doc,
+                TextSource { doc: &doc, decode: &ctx, linked_columns: &LinkedColumnWidths::new() },
                 &ins,
                 &crate::transform::Mat4::IDENTITY,
                 None,
