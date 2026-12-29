@@ -286,6 +286,10 @@ impl EmitCtx {
         let EntityType::Text(t) = e else {
             return String::new();
         };
+        // The flags as the plan view reads them: a -Z extrusion toggles
+        // `upside_down` (see `text_plan_pose`). A tilted text is refused by
+        // `emit_text_js`, so its own flags are as good as any here.
+        let flags = text_plan_pose(t).map_or(t.generation_flags, |p| p.generation_flags);
         let mut opt = String::new();
         let mut lost = false;
         match finite_parameter(t.width_factor) {
@@ -298,10 +302,10 @@ impl EmitCtx {
             Some(deg) if deg.abs() <= 85.0 => opt += &format!(", oblique_deg: {}", fmt_num(deg)),
             _ => lost = true,
         }
-        if t.generation_flags & 2 != 0 {
+        if flags & 2 != 0 {
             opt += ", backward: true";
         }
-        if t.generation_flags & 4 != 0 {
+        if flags & 4 != 0 {
             opt += ", upside_down: true";
         }
         if lost {
@@ -502,6 +506,68 @@ pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// A TEXT as it reads in plan view, the frame `d.text` writes in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TextPlanPose {
+    /// WCS anchor, the point `text_anchor_ocs` gives.
+    pub x: f64,
+    pub y: f64,
+    /// WCS baseline angle in degrees.
+    pub rotation_deg: f64,
+    /// DXF 71 generation flags (2 backward, 4 upside down) in that frame.
+    pub generation_flags: i16,
+}
+
+/// Plan-view pose of a TEXT stored in its OCS. On a -Z extrusion OCS x is WCS
+/// -x, so the OCS baseline angle θ runs at WCS 180° - θ and the glyphs are
+/// reflected across that baseline: that is the upright text at 180° - θ with
+/// `upside_down` toggled, the same angle the scene reports
+/// (`effective_text_rotation_wcs_rad`). Width factor, oblique angle and
+/// justification carry over unchanged because the baseline keeps its
+/// direction. A tilted plane has no plan-view TEXT and is refused as
+/// `Text(tilted_ocs)`, like the curves `ocs_mirrored` serves.
+pub(super) fn text_plan_pose(t: &acadrust::entities::Text) -> Result<TextPlanPose, &'static str> {
+    let mirrored = ocs_mirrored(t.normal).ok_or("Text(tilted_ocs)")?;
+    let (x, y) = crate::text_anchor_ocs(t);
+    let ocs_deg = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
+    let (rotation_deg, generation_flags) = if mirrored {
+        ((180.0 - ocs_deg).rem_euclid(360.0), t.generation_flags ^ 4)
+    } else {
+        (ocs_deg, t.generation_flags)
+    };
+    Ok(TextPlanPose { x, y, rotation_deg, generation_flags })
+}
+
+/// Entity record for a TEXT in the plan-view frame of `text_plan_pose`, with
+/// `backward` / `upside_down` when that frame sets them. A tilted text keeps its
+/// OCS angle and flags and carries its `normal`, like `curve_to_json`.
+pub(super) fn text_to_json(t: &acadrust::entities::Text, handle: &str, layer: &str) -> Value {
+    let (pose, normal) = match text_plan_pose(t) {
+        Ok(pose) => (pose, None),
+        Err(_) => {
+            let (x, y) = crate::text_anchor_ocs(t);
+            let ocs_deg = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
+            let pose = TextPlanPose { x, y, rotation_deg: ocs_deg, generation_flags: t.generation_flags };
+            (pose, Some([t.normal.x, t.normal.y, t.normal.z]))
+        }
+    };
+    let mut rec = json!({
+        "handle": handle, "type": "text", "layer": layer,
+        "at": [pose.x, pose.y], "value": t.value, "height": t.height,
+        "rotation_deg": pose.rotation_deg,
+    });
+    if pose.generation_flags & 2 != 0 {
+        rec["backward"] = json!(true);
+    }
+    if pose.generation_flags & 4 != 0 {
+        rec["upside_down"] = json!(true);
+    }
+    if let Some(n) = normal {
+        rec["normal"] = json!(n);
+    }
+    rec
 }
 
 fn emit_planar_polyline_js(
@@ -800,14 +866,13 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
     let color_opt = Appearance::new(e.common(), None).js() + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt;
     match e {
         EntityType::Text(t) => {
-            let (x, y) = crate::text_anchor_ocs(t);
+            let TextPlanPose { x, y, rotation_deg: rot, .. } = text_plan_pose(t)?;
             if !x.is_finite() || !y.is_finite() || !t.height.is_finite() || t.height <= 0.0 {
                 return Err("Text(invalid)");
             }
             let Some(clean) = sanitize_single_line_text(&t.value) else {
                 return Err("Text(invalid_value)");
             };
-            let rot = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
             let justify = text_justify_opt(t);
             let _ = writeln!(
                 code,
@@ -1676,12 +1741,7 @@ fn emit_single_entity(
     match e {
         EntityType::Text(t) => {
             if let Some(list) = entities_json.as_mut() {
-                let (x, y) = crate::text_anchor_ocs(t);
-                let mut rec = json!({
-                    "handle": handle, "type": "text", "layer": raw_layer,
-                    "at": [x, y], "value": t.value, "height": t.height,
-                    "rotation_deg": t.rotation.to_degrees(),
-                });
+                let mut rec = text_to_json(t, &handle, raw_layer);
                 let st = t.style.trim();
                 if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
                     rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
@@ -1692,6 +1752,7 @@ fn emit_single_entity(
             let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.text_format_opt(e));
             match emit_text_js(e, "d", &safe_layer, &extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
+                Err(reason @ "Text(tilted_ocs)") => ctx.skip(reason),
                 _ => ctx.skip("Text(invalid)"),
             }
         }
