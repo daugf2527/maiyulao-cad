@@ -154,6 +154,9 @@ pub struct SplitFrameExportItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cad_path: Option<String>,
     pub error: Option<String>,
+    /// Diagnostics of this frame's raster image, such as `canonical_fill_fallback(n)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_degraded_reasons: Vec<String>,
     pub frame: FrameInfo,
 }
 
@@ -3344,16 +3347,19 @@ fn assemble_split_frame_items(
     opts: &SplitFramesExportOpts<'_>,
     out_root: &Path,
     export_frames: &[FrameInfo],
-    raster_results: Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)>,
+    raster_results: Vec<((f64, f64, f64, f64), String, Result<(String, usize), crate::CadError>)>,
     is_png: bool,
 ) -> (Vec<SplitFrameExportItem>, Vec<PdfFrameCrop>) {
     let mut items = Vec::with_capacity(export_frames.len());
     let mut pdf_frame_args = Vec::with_capacity(export_frames.len());
     for (frame, (padded, stem, raster_res)) in export_frames.iter().zip(raster_results) {
         let mut errs: Vec<String> = Vec::new();
+        let mut raster_degraded_reasons = Vec::new();
         let (jpg_path, png_path) = match raster_res {
-            Ok(p) if is_png => (None, Some(p)),
-            Ok(p) => (Some(p), None),
+            Ok((p, fill_fallbacks)) => {
+                crate::rich_ir::report_fill_fallbacks(fill_fallbacks, &mut raster_degraded_reasons);
+                if is_png { (None, Some(p)) } else { (Some(p), None) }
+            }
             Err(e) => {
                 errs.push(format!("{}: {e}", if is_png { "png" } else { "jpg" }));
                 (None, None)
@@ -3409,6 +3415,7 @@ fn assemble_split_frame_items(
             pdf_path,
             cad_path: None,
             error: (!errs.is_empty()).then(|| errs.join("; ")),
+            raster_degraded_reasons,
             frame: frame.clone(),
         });
     }
@@ -3510,7 +3517,7 @@ fn frame_padded_and_stem(frame: &FrameInfo) -> ((f64, f64, f64, f64), String) {
 fn render_split_frame_jpgs_shared(
     opts: &SplitFrameJpgBatchOpts<'_>,
     export_frames: &[FrameInfo],
-) -> Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)> {
+) -> Vec<((f64, f64, f64, f64), String, Result<(String, usize), crate::CadError>)> {
     let planned: Vec<((f64, f64, f64, f64), String, String)> = export_frames
         .iter()
         .map(|frame| {
@@ -3567,7 +3574,7 @@ fn render_split_frame_jpgs_shared(
     let run_one = |(padded, stem, target): &((f64, f64, f64, f64), String, String)| {
         let res = request
             .run(|| batch.render_frame_jpg(target, *padded))
-            .map(|()| target.clone())
+            .map(|fill_fallbacks| (target.clone(), fill_fallbacks))
             .map_err(crate::CadError::from);
         (*padded, stem.clone(), res)
     };
@@ -4102,6 +4109,7 @@ pub fn write_frame_cad_files(
                 pdf_path: None,
                 cad_path,
                 error: err_opt,
+                raster_degraded_reasons: Vec::new(),
                 frame: frame.clone(),
             });
         }

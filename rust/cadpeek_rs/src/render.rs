@@ -3957,11 +3957,12 @@ impl<'a> PreparedFrameRenderBatch<'a> {
     }
 
     /// Rasterize a single frame crop using the shared read-only [`PreparedLayout`] and resources.
+    /// Returns how many fills fell back to their source contours, for the caller's diagnostics.
     pub(crate) fn render_frame_jpg(
         &self,
         out_path_str: &str,
         bbox: (f64, f64, f64, f64),
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         if !(bbox.0.is_finite() && bbox.1.is_finite() && bbox.2.is_finite() && bbox.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
         }
@@ -4024,7 +4025,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             emitter.draw_coord_grid_ruler(target_bbox, 4);
         }
         encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), self.max_kb)?;
-        Ok(())
+        Ok(emitter.canvas.fill_fallbacks)
     }
 }
 
