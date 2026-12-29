@@ -20,16 +20,7 @@ pub(super) fn unique(inputs: Vec<Island>) -> Vec<Island> {
         if n < 3 {
             continue;
         }
-        let (offset, reverse) = cad_kernel::sort_order::canonical_start(
-            n,
-            true,
-            |i| key(points[i]),
-            |i| key(points[n - 1 - i]),
-        );
-        if reverse {
-            points.reverse();
-        }
-        points.rotate_left(offset);
+        let (offset, reverse) = crate::area_evidence::canonicalize_island(&mut points);
         for edge in &mut sources.edges {
             if reverse {
                 // Traversing the old end first makes it the new outgoing vertex.

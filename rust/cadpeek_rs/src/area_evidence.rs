@@ -93,7 +93,12 @@ fn segment_key(segment: [[f64; 2]; 2]) -> SegmentKey {
     segment.map(|p| p.map(|x| if x == 0. { 0 } else { x.to_bits() }))
 }
 
-fn planar_segments(row: &serde_json::Value) -> Option<Option<BTreeSet<SegmentKey>>> {
+enum PlanarInput {
+    Curved,
+    Straight(Vec<[f64; 2]>),
+}
+
+fn planar_points(row: &serde_json::Value) -> Option<PlanarInput> {
     use acadrust::types::Vector3;
     use cad_kernel::transform::Mat4;
     let native = &row["native_geometry"];
@@ -103,18 +108,76 @@ fn planar_segments(row: &serde_json::Value) -> Option<Option<BTreeSet<SegmentKey
     let elevation = native["elevation"].as_f64()?;
     let vertices = Vec::<[f64; 3]>::deserialize(&native["xy_bulge"]).ok()?;
     if vertices.iter().any(|v| v[2] != 0.) {
-        return Some(None);
+        return Some(PlanarInput::Curved);
     }
-    let mut points: Vec<[f64; 2]> = vertices.into_iter().map(|[x, y, _]| {
+    let points: Vec<[f64; 2]> = vertices.into_iter().map(|[x, y, _]| {
         matrix.apply_ocs_xy(normal, x, y, elevation).into()
     }).collect();
-    if native["closed"].as_bool()? {
+    Some(PlanarInput::Straight(points))
+}
+
+fn planar_segments(row: &serde_json::Value) -> Option<Option<BTreeSet<SegmentKey>>> {
+    let PlanarInput::Straight(mut points) = planar_points(row)? else { return Some(None) };
+    if row["native_geometry"]["closed"].as_bool()? {
         points.push(*points.first()?);
     }
     Some(Some(points.windows(2).map(|w| segment_key([w[0], w[1]])).collect()))
 }
 
+pub(crate) fn canonicalize_island(points: &mut [[f64; 2]]) -> (usize, bool) {
+    let key = |p: [f64; 2]| p.map(|v| if v == 0. { 0 } else { v.to_bits() });
+    let n = points.len();
+    let (offset, reverse) = cad_kernel::sort_order::canonical_start(
+        n, true, |i| key(points[i]), |i| key(points[n - 1 - i]),
+    );
+    if reverse {
+        points.reverse();
+    }
+    points.rotate_left(offset);
+    (offset, reverse)
+}
+
 impl RoomAreaEvidence {
+    /// Check every coincident owner of a directly captured closed planar island.
+    pub fn verify_island_inputs(&self) -> Result<usize, crate::CadError> {
+        let mut owners = 0;
+        if self.islands.len() != self.island_sources.len() {
+            return Err(crate::CadError::stale_source("island input count changed"));
+        }
+        for (ring, source) in self.islands.iter().zip(&self.island_sources) {
+            if !source.edges.is_empty() {
+                continue;
+            }
+            for &id in &source.scene_rows {
+                let invalid = || crate::CadError::stale_source(format!(
+                    "closed island differs from scene row {id}"
+                ));
+                let index = self.instances.binary_search_by_key(&Some(id as u64), |row| {
+                    row["scene_row"].as_u64()
+                }).map_err(|_| invalid())?;
+                let row = &self.instances[index];
+                if row.get("viewport").is_some() || row["native_geometry"]["kind"] != "planar" {
+                    continue;
+                }
+                let PlanarInput::Straight(mut points) = planar_points(row).ok_or_else(invalid)? else {
+                    continue;
+                };
+                if points.first() == points.last() {
+                    points.pop();
+                }
+                if row["native_geometry"]["closed"] != true || points.len() < 3 {
+                    return Err(invalid());
+                }
+                canonicalize_island(&mut points);
+                if points != *ring {
+                    return Err(invalid());
+                }
+                owners += 1;
+            }
+        }
+        Ok(owners)
+    }
+
     pub fn verify_strip_inputs(&self) -> Result<usize, crate::CadError> {
         if self.wall_strips.len() != self.wall_sources.len() {
             return Err(crate::CadError::stale_source("wall strip input count changed"));

@@ -153,8 +153,15 @@ fn island_identification_preserves_distinct_rings_and_all_coincident_owners() {
                 .flat_map(|s| s.scene_rows.iter().copied())
                 .collect();
             assert_eq!(owners.len(), 2);
+            assert_eq!(ev.verify_island_inputs().unwrap(), 2);
             if other == square {
                 assert_eq!(ev.islands.len(), 1);
+                let mut modified = ev.clone();
+                let id = *owners.last().unwrap();
+                let second = modified.instances.iter_mut().find(|row| row["scene_row"] == id).unwrap();
+                let tx = second["placement"][3].as_f64().unwrap();
+                second["placement"][3] = serde_json::json!(tx + 1.);
+                assert!(modified.verify_island_inputs().is_err());
             }
             assert!(ev.island_sources.iter().all(|s| s.edges.is_empty()));
             assert_eq!(ev.islands.len(), if other == square { 1 } else { 2 });
@@ -865,6 +872,7 @@ fn sparse_columns_exceed_legacy_count_and_replay_as_holes() {
     let replay = area_cli(dir, &["measure", "hall.dwg", "--replay-areas"], true);
     assert_eq!(replay["areas"][0]["net_polygons"], serde_json::json!(room.net_polygons));
     assert_eq!(replay["areas"][0]["area_mm2"].as_f64(), Some(138_500_000.0));
+    assert_eq!(replay["areas"][0]["island_owners_verified"], 150);
     area_cli(dir, &["measure", "hall.dwg", "--replay-areas", "--evidence-pdf", "hall.pdf"], true);
     area_cli(dir, &["render", "hall.pdf", "-o", "copy.dwg"], true);
     for file in ["hall.pdf", "copy.dwg"] {
