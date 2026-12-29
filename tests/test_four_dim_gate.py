@@ -14,7 +14,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
 from edit_fidelity_spike import ATTR_VALUE
 from four_dim_draw_suite import _check_apartment_move, _check_block_attributes
-from four_dim_gate import evaluate_ratchet, observed_limits, read_limits
+from four_dim_gate import evaluate_ratchet, observed_limits, read_limits, structure_summary_lines
 from four_dim_takeoff_pdf_suite import _check_canteen_dimensions, _eval_corpus_pdf_roundtrip_fidelity
 from four_dim_metrics import (
     CorpusItem,
@@ -174,6 +174,27 @@ class TestReforgedFourDimGate(unittest.TestCase):
         cells = found[0]["variants"]
         self.assertTrue(cells["cli_default"]["equivalent"])
         self.assertIn("no import result", cells["visual"]["error"])
+
+    def test_structure_ledger_lines_show_rows_that_failed_outright(self) -> None:
+        zero = {"samples": 0, "equivalent": 0, "identity_available": 0, "errors": 0, "row_errors": 0,
+                "mismatch": {"sharing": 0}}
+        self.assertEqual(structure_summary_lines({"visual": zero}), [])
+        # Legacy summaries without `row_errors` keep working.
+        self.assertEqual(structure_summary_lines({"visual": {k: v for k, v in zero.items() if k != "row_errors"}}), [])
+        failed = structure_summary_lines({"visual": {**zero, "row_errors": 3}})
+        self.assertEqual(len(failed), 1)
+        self.assertIn("整行失败 3", failed[0])
+        self.assertIn("结构等价 0/0", failed[0])
+        mixed = structure_summary_lines({"cli_default": {**zero, "samples": 4, "equivalent": 2, "errors": 1,
+                                                          "row_errors": 1, "mismatch": {"sharing": 1}}})
+        self.assertIn("结构等价 2/4", mixed[0])
+        self.assertIn("出错 1 (整行失败 1)", mixed[0])
+        self.assertIn("sharing=1", mixed[0])
+
+    def test_structure_recovery_never_enters_the_ratchet(self) -> None:
+        tally = {"strict_pass": 1, "diff": 0, "refused": 0}
+        dims = {"pdf-dwg": {"tally": tally, "structure_recovery": {"summary": {"visual": {"samples": 9}}}}}
+        self.assertEqual(observed_limits(dims), ({"pdf-dwg": 1}, {"pdf-dwg": {"diff": 0, "refused": 0}}))
 
     def test_baseline_schema_compatibility(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

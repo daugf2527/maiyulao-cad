@@ -12,6 +12,8 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
 from pdf_structure_recovery import (  # noqa: E402
     QUERY_PAGE_ROWS,
+    STAGE_EXPORT,
+    STAGE_SOURCE_QUERY,
     VARIANTS,
     compare_structure,
     evaluate_structure_recovery,
@@ -67,6 +69,19 @@ class SignatureTest(unittest.TestCase):
         self.assertTrue(verdict["checks"]["sharing"])
         deep = [ins("L", [str(i) for i in range(n)]) for n in range(1, 33)]
         self.assertEqual(structure_signature(deep, [])["max_depth"], 32)
+
+    def test_minsert_cells_are_one_path_element(self) -> None:
+        # The scene IR writes a MINSERT cell into the same path element ("F[1,2]"), so array cells
+        # sit at their parent's depth instead of adding a level per row/column.
+        cells = [ins("GRID", ["F[0,0]"]), ins("GRID", ["F[1,2]"]), ins("GRID", ["F[1023,1023]"])]
+        nested = [ins("BAY", ["B"]), ins("GRID", ["B", "F[0,0]"]), ins("GRID", ["B", "F[1,2]"])]
+        top = structure_signature(cells, [])
+        self.assertEqual((top["placements"], top["top_level"], top["max_depth"]), (3, 3, 1))
+        sig = structure_signature(nested, [])
+        self.assertEqual((sig["placements"], sig["top_level"], sig["max_depth"]), (3, 1, 2))
+        # Splitting a cell into its own element would be a real depth change and must not compare equal.
+        exploded = [ins("BAY", ["B"]), ins("GRID", ["B", "F", "[0,0]"]), ins("GRID", ["B", "F", "[1,2]"])]
+        self.assertFalse(compare_structure(sig, structure_signature(exploded, []))["checks"]["instances"])
 
     def test_attribute_multiset_keeps_multiplicity(self) -> None:
         twice = [ins("TAG", ["1"], {"ID": "D1"}), ins("TAG", ["2"], {"ID": "D1"})]
@@ -150,7 +165,8 @@ class PagingTest(unittest.TestCase):
 class MatrixTest(unittest.TestCase):
     """End-to-end over a fake CLI: fixed layout/page, all four variants, identity availability."""
 
-    def run_matrix(self, source_rows, outputs, *, js_fail=False):
+    def run_matrix(self, source_rows, outputs, *, js_fail=False, source_query=None, export=None, js_result=None):
+        """`source_query`/`export` override the fake CLI's reply for that call: (rc, payload, err[, write])."""
         calls: list[list[str]] = []
         tmp = Path(tempfile.mkdtemp())
         source = tmp / "src.dwg"
@@ -160,11 +176,18 @@ class MatrixTest(unittest.TestCase):
             calls.append(args)
             if args[0] == "query":
                 path = Path(args[2])
+                if path == source and source_query is not None:
+                    return source_query(args)
                 inserts, dims = source_rows if path == source else outputs[path.stem.removeprefix("struct_")]
                 rows = inserts if "INSERT" in args else dims
                 key = "instances" if "INSERT" in args else "entities"
                 return 0, {key: rows, "next_offset": None, "truncated": False}, ""
             if args[0] == "render" and args[-3] == "-o" and args[-2].endswith(".pdf"):
+                if export is not None:
+                    rc, payload, err, write = export
+                    if write:
+                        Path(args[-2]).write_bytes(b"%PDF")
+                    return rc, payload, err
                 Path(args[-2]).write_bytes(b"%PDF")
                 return 0, {}, ""
             if args[0] == "render":
@@ -177,6 +200,8 @@ class MatrixTest(unittest.TestCase):
             plan = json.loads(code.split("const plan = ", 1)[1].split(";\n", 1)[0])
             if js_fail:
                 return 1, {}, "eval crashed"
+            if js_result is not None:
+                return 0, js_result, ""
             out = {}
             for name, file, opts in plan:
                 if name == "recover_identity_ignored" and "boom" in outputs:
@@ -233,10 +258,94 @@ class MatrixTest(unittest.TestCase):
             self.assertIn("eval crashed", row["variants"][name]["error"])
         self.assertTrue(row["variants"]["cli_default"]["equivalent"])
 
+    def assert_row_failed(self, row, stage, needle):
+        self.assertEqual((row["stage"], row["layout"], row["page"]), (stage, "Model", 1))
+        self.assertIn(needle, row["error"])
+        self.assertEqual(list(row["variants"]), [v.name for v in VARIANTS])
+        for name, cell in row["variants"].items():
+            with self.subTest(variant=name):
+                self.assertEqual((cell["stage"], cell["equivalent"]), (stage, False))
+                self.assertIn(needle, cell["error"])
+        for name, acc in summarize_structure_rows([row]).items():
+            with self.subTest(summary=name):
+                self.assertEqual({k: acc[k] for k in ("samples", "equivalent", "errors", "row_errors")},
+                                 {"samples": 1, "equivalent": 0, "errors": 1, "row_errors": 1})
+
+    def test_source_query_failure_is_counted_for_every_variant(self) -> None:
+        # Non-zero exit on the first source page: nothing is exported or imported.
+        row, calls = self.run_matrix((VALVES, []), {}, source_query=lambda a: (3, {}, "DWG_READ: bad header"))
+        self.assert_row_failed(row, STAGE_SOURCE_QUERY, "DWG_READ: bad header")
+        self.assertFalse(any(c[0] == "render" for c in calls))
+        # Exit 0 with a missing array, and an error on a later page, fail the same way.
+        row, _ = self.run_matrix((VALVES, []), {}, source_query=lambda a: (0, {"oops": []}, ""))
+        self.assert_row_failed(row, STAGE_SOURCE_QUERY, "no `instances` array")
+        many = [ins("V", [f"A{i}"]) for i in range(QUERY_PAGE_ROWS + 1)]
+
+        def later_page(args):
+            off = int(args[args.index("--offset") + 1])
+            if off:
+                return 124, {}, ""
+            return 0, {"instances": many[:QUERY_PAGE_ROWS], "next_offset": QUERY_PAGE_ROWS, "truncated": True}, ""
+        row, _ = self.run_matrix((VALVES, []), {}, source_query=later_page)
+        self.assert_row_failed(row, STAGE_SOURCE_QUERY, "exit 124")
+
+    def test_export_failure_is_counted_for_every_variant(self) -> None:
+        src = (VALVES, [dim("linear")])
+        for label, export, needle in (
+            ("non-zero exit", (2, {}, "PDF_EXPORT: layout missing", False), "PDF_EXPORT: layout missing"),
+            ("non-zero exit without stderr", (139, {}, "", False), "export exit 139"),
+            ("non-zero exit despite a file", (1, {}, "partial write", True), "partial write"),
+            ("exit 0 without a PDF", (0, {}, "", False), "without writing the PDF"),
+        ):
+            with self.subTest(case=label):
+                row, calls = self.run_matrix(src, {}, export=export)
+                self.assert_row_failed(row, STAGE_EXPORT, needle)
+                # The source was measured, so its signature stays on the row for the report.
+                self.assertEqual(row["source"]["placements"], 2)
+                self.assertTrue(row["source_complete"])
+                self.assertFalse(any(c[0] == "render" and c[1].endswith(".pdf") for c in calls))
+
+    def test_non_object_import_results_are_errors_not_crashes(self) -> None:
+        src = (VALVES, [])
+        row, _ = self.run_matrix(src, {"cli_default": src},
+                                 js_result={"visual": "ok", "recover_source_identity": [], "recover_identity_ignored": 7})
+        self.assertIn("import returned str", row["variants"]["visual"]["error"])
+        self.assertIn("no import result", row["variants"]["recover_source_identity"]["error"])
+        self.assertIn("import returned int", row["variants"]["recover_identity_ignored"]["error"])
+        self.assertTrue(row["variants"]["cli_default"]["equivalent"])
+        self.assertEqual(summarize_structure_rows([row])["visual"]["errors"], 1)
+
     def test_source_without_blocks_or_dimensions_is_skipped(self) -> None:
         row, calls = self.run_matrix(([], []), {})
         self.assertIsNone(row)
         self.assertFalse(any(c[0] == "render" for c in calls))
+
+
+class SummaryTest(unittest.TestCase):
+    GOOD = {"variants": {v.name: {"equivalent": True, "identity_available": True,
+                                  "checks": {m: True for m in ("instances", "sharing")}} for v in VARIANTS}}
+
+    def test_row_error_without_cells_is_counted(self) -> None:
+        # Rows written before row-level failures carried cells, or by any other producer.
+        for bad in ({"error": "boom"}, {"error": "boom", "variants": {}}, {"error": "boom", "variants": None}):
+            with self.subTest(row=bad):
+                for acc in summarize_structure_rows([bad]).values():
+                    self.assertEqual((acc["samples"], acc["errors"], acc["row_errors"], acc["equivalent"]), (1, 1, 1, 0))
+
+    def test_malformed_row_without_error_is_never_dropped(self) -> None:
+        acc = summarize_structure_rows([{"variants": {"visual": "x"}}])
+        self.assertEqual((acc["visual"]["samples"], acc["visual"]["errors"], acc["visual"]["row_errors"]), (1, 1, 0))
+        self.assertEqual(acc["cli_default"]["errors"], 1)
+
+    def test_counts_hold_from_empty_to_large_corpora(self) -> None:
+        empty = summarize_structure_rows([])
+        self.assertTrue(all(a["samples"] == a["errors"] == a["row_errors"] == 0 for a in empty.values()))
+        for failed in (1, 10_000):
+            rows = [self.GOOD] + [{"error": "boom"}] * failed
+            with self.subTest(failed=failed):
+                for acc in summarize_structure_rows(rows).values():
+                    self.assertEqual((acc["samples"], acc["equivalent"], acc["errors"], acc["row_errors"]),
+                                     (failed + 1, 1, failed, failed))
 
 
 if __name__ == "__main__":

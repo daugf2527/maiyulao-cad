@@ -240,14 +240,29 @@ def _print_ledger_table(report: dict[str, Any]) -> None:
             more = f" ...+{len(samples) - 4}" if len(samples) > 4 else ""
             print(f"  * [{dim}] 非满分明细(保留分母): {brief}{more}")
     structure = (report["dimensions"].get("pdf-dwg") or {}).get("structure_recovery") or {}
-    for variant, row in (structure.get("summary") or {}).items():
-        if not row["samples"]:
+    for line in structure_summary_lines(structure.get("summary") or {}):
+        print(line)
+
+
+def structure_summary_lines(summary: dict[str, dict[str, Any]]) -> list[str]:
+    """One ledger line per structure-recovery variant (#920).
+
+    A variant is silent only when nothing ran for it at all: a row that failed before its
+    variants ran (`row_errors`) is printed even with no samples, so a matrix that failed outright
+    stays visible next to the ledger.
+    """
+    lines: list[str] = []
+    for variant, row in summary.items():
+        row_errors = int(row.get("row_errors") or 0)
+        if not row.get("samples") and not row_errors:
             continue
-        lost = ", ".join(f"{m}={n}" for m, n in row["mismatch"].items() if n) or "-"
-        print(
-            f"  * [pdf-dwg 结构恢复/{variant}] 结构等价 {row['equivalent']}/{row['samples']} | "
-            f"源身份可用 {row['identity_available']} | 出错 {row['errors']} | 不一致: {lost}"
+        lost = ", ".join(f"{m}={n}" for m, n in (row.get("mismatch") or {}).items() if n) or "-"
+        lines.append(
+            f"  * [pdf-dwg 结构恢复/{variant}] 结构等价 {row.get('equivalent', 0)}/{row.get('samples', 0)} | "
+            f"源身份可用 {row.get('identity_available', 0)} | 出错 {row.get('errors', 0)} "
+            f"(整行失败 {row_errors}) | 不一致: {lost}"
         )
+    return lines
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
