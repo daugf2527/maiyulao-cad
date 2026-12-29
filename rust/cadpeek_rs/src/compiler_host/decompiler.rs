@@ -164,7 +164,11 @@ fn record_transparency(rec: &mut Value, t: Transparency) {
 struct EmitCtx {
     layer_map: HashMap<String, String>,
     block_map: HashMap<String, String>,
-    block_attdefs: HashMap<String, HashSet<String>>,
+    /// Lower-cased block key -> upper-cased tag -> the ATTDEF as the emitted
+    /// `b.attdef(...)` rebuilds it, which replay derives each ATTRIB from.
+    block_attdefs: HashMap<String, BTreeMap<String, acadrust::entities::AttributeDefinition>>,
+    /// Lower-cased block key -> the base point the emitted `d.block` carries.
+    block_bases: HashMap<String, acadrust::types::Vector3>,
     bad_attdef_blocks: HashSet<String>,
     emitted_blocks: HashSet<String>,
     skipped_by_type: BTreeMap<String, usize>,
@@ -1438,7 +1442,7 @@ fn emit_attdef_in_block(
     if ctx
         .block_attdefs
         .get(block_key)
-        .is_some_and(|set| set.contains(&tag_upper))
+        .is_some_and(|defs| defs.contains_key(&tag_upper))
     {
         ctx.bad_attdef_blocks.insert(block_key.to_owned());
         return false;
@@ -1482,10 +1486,16 @@ fn emit_attdef_in_block(
         js_str(&prompt_clean),
         fmt_num(rot),
     );
+    // Mirror what `b.attdef` builds from exactly the options written above.
+    let mut replayed = acadrust::entities::AttributeDefinition::new(ad.tag.clone(), String::new(), String::new())
+        .with_position(acadrust::types::Vector3::new(x, y, 0.0))
+        .with_height(h)
+        .with_rotation_degrees(rot.rem_euclid(360.0));
+    replayed.alignment_point = acadrust::types::Vector3::ZERO;
     ctx.block_attdefs
         .entry(block_key.to_owned())
         .or_default()
-        .insert(tag_upper);
+        .insert(tag_upper, replayed);
     true
 }
 
@@ -1625,10 +1635,11 @@ fn emit_referenced_blocks(
             continue;
         }
         let safe = sanitize_cad_name(&br.name, &mut used_lower, "BLK");
+        let bp = cad_kernel::block_base_point(doc, &br.name);
+        ctx.block_bases.insert(key.clone(), acadrust::types::Vector3::new(bp.x, bp.y, 0.0));
         ctx.block_map.insert(key, safe.clone());
         ctx.emitted_blocks.insert(safe.clone());
         if let Some(code_out) = out.code.as_deref_mut() {
-            let bp = cad_kernel::block_base_point(doc, &br.name);
             let (bx, by) = (fmt_num(bp.x), fmt_num(bp.y));
             let base_opt = if bx == "0" && by == "0" { String::new() } else { format!(", {{ base_point: [{bx}, {by}] }}") };
             let _ = writeln!(code_out, "d.block({}, (b) => {{\n{body}}}{base_opt});", js_str(&safe));
@@ -1769,6 +1780,78 @@ fn emit_single_entity(
     }
 }
 
+/// Relative tolerance between a source ATTRIB and its replayed derivation:
+/// far above the rounding the degree/radian and transform round trip adds
+/// (about 1e-15), far below any edit a user can make.
+const ATTRIB_LAYOUT_REL_TOL: f64 = 1e-9;
+
+/// Whether replaying `d.insert(..., { attrs })` puts every ATTRIB of `ins`
+/// where the source has it. `attrs` carries values only, so replay re-derives
+/// each ATTRIB from the emitted ATTDEF and INSERT transform
+/// (`drawing::derived_attribute`); an instance moved by grips, mirrored with
+/// MIRRTEXT=0 or restyled apart from its definition comes back reset (#1013).
+fn attributes_replay_in_place(
+    ins: &acadrust::entities::Insert,
+    block_key: &str,
+    at: [f64; 2],
+    rot_deg: f64,
+    scale: [f64; 2],
+    ctx: &EmitCtx,
+) -> bool {
+    let (Some(defs), Some(&base)) = (ctx.block_attdefs.get(block_key), ctx.block_bases.get(block_key)) else {
+        return false;
+    };
+    let replayed = acadrust::entities::Insert::new(
+        ins.block_name.clone(),
+        acadrust::types::Vector3::new(at[0], at[1], 0.0),
+    )
+    .with_scale(scale[0], scale[1], 1.0)
+    .with_rotation(rot_deg.rem_euclid(360.0).to_radians());
+    ins.attributes.iter().all(|a| {
+        defs.get(&a.tag.to_ascii_uppercase()).is_some_and(|d| {
+            same_attribute_layout(a, &crate::drawing::derived_attribute(d, None, base, &replayed))
+        })
+    })
+}
+
+/// Compares what a reader sees of an ATTRIB's placement: position, alignment,
+/// rotation, height, width, obliquing, mirror flags and extrusion. The length
+/// tolerance scales with the coordinates and text height involved.
+fn same_attribute_layout(
+    src: &acadrust::entities::AttributeEntity,
+    want: &acadrust::entities::AttributeEntity,
+) -> bool {
+    use std::f64::consts::TAU;
+    let (p, q) = (src.insertion_point, want.insertion_point);
+    let span = [p.x, p.y, q.x, q.y, src.height, want.height]
+        .iter()
+        .fold(1.0_f64, |m, v| m.max(v.abs()));
+    let near = |a: f64, b: f64| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL * span;
+    let ratio = |a: f64, b: f64| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL * a.abs().max(b.abs());
+    let angle = |a: f64, b: f64| {
+        let d = (a - b).rem_euclid(TAU);
+        d.min(TAU - d) <= ATTRIB_LAYOUT_REL_TOL
+    };
+    let aligned = |e: &acadrust::entities::AttributeEntity| {
+        e.horizontal_alignment.to_value() != 0 || e.vertical_alignment.to_value() != 0
+    };
+    let (sa, wa) = (src.alignment_point, want.alignment_point);
+    let (sn, wn) = (src.normal, want.normal);
+    near(p.x, q.x)
+        && near(p.y, q.y)
+        && src.horizontal_alignment.to_value() == want.horizontal_alignment.to_value()
+        && src.vertical_alignment.to_value() == want.vertical_alignment.to_value()
+        && (!(aligned(src) || aligned(want)) || (near(sa.x, wa.x) && near(sa.y, wa.y)))
+        && angle(src.rotation, want.rotation)
+        && ratio(src.height, want.height)
+        && ratio(src.width_factor, want.width_factor)
+        && angle(src.oblique_angle, want.oblique_angle)
+        && src.text_generation_flags & 6 == want.text_generation_flags & 6
+        && [(sn.x, wn.x), (sn.y, wn.y), (sn.z, wn.z)]
+            .iter()
+            .all(|(a, b)| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL)
+}
+
 fn emit_insert_or_skip(
     e: &EntityType,
     meta: &EntityMeta<'_>,
@@ -1868,8 +1951,11 @@ fn emit_insert_or_skip(
             && ctx
                 .block_attdefs
                 .get(&block_key)
-                .is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)));
+                .is_some_and(|defs| attr_upper.iter().all(|t| defs.contains_key(t)));
         if can_attach {
+            if !attributes_replay_in_place(ins, &block_key, [x, y], rot_deg, [sx, sy], ctx) {
+                ctx.skip("Insert(attribute_placement)");
+            }
             format!(", attrs: {}", json!(attrs))
         } else {
             ctx.skip("Insert(attributes)");
@@ -2159,6 +2245,7 @@ pub(super) fn decompile_document_with_opts(
         layer_map,
         block_map: HashMap::new(),
         block_attdefs: HashMap::new(),
+        block_bases: HashMap::new(),
         bad_attdef_blocks: HashSet::new(),
         emitted_blocks: HashSet::new(),
         skipped_by_type: BTreeMap::new(),

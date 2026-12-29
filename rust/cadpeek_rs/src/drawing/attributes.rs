@@ -3,7 +3,7 @@
 use super::{properties::check_text, transforms::validate_placement};
 use crate::expander::{as_insert_mut, resolve_insert_block};
 use acadrust::{
-    entities::{AttributeEntity, Insert},
+    entities::{AttributeDefinition, AttributeEntity, Insert},
     objects::ObjectType,
     CadDocument, EntityType, Handle, Vector3,
 };
@@ -54,7 +54,7 @@ pub(super) fn attach(
     {
         return Err("expected static local definition".into());
     }
-    let scale = Vector3::new(ins.x_scale(), ins.y_scale(), ins.z_scale());
+    let block_bp = cad_kernel::block_base_point(doc, &ins.block_name);
     let mut seen = HashSet::new();
     for &handle in &block.entity_handles {
         let Some(EntityType::AttributeDefinition(d)) = doc.get_entity(handle) else {
@@ -71,15 +71,7 @@ pub(super) fn attach(
         {
             return Err("expected unique single-line XY attribute definitions".into());
         }
-        let mut attr = AttributeEntity::from_definition(d, values.remove(&key));
-        let block_bp = cad_kernel::block_base_point(doc, &ins.block_name);
-        attr.insertion_point = attr.insertion_point - block_bp;
-        attr.alignment_point = attr.alignment_point - block_bp;
-        attr.apply_insert_transform(ins.insert_point, scale, ins.rotation);
-        if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
-            attr.alignment_point = Vector3::ZERO;
-        }
-        attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
+        let attr = derived_attribute(d, values.remove(&key), block_bp, ins);
         ins.attributes.push(attr);
     }
     complete(values)?;
@@ -87,6 +79,28 @@ pub(super) fn attach(
         fresh_identity(doc, ins);
     }
     Ok(())
+}
+
+/// The ATTRIB `attach` derives from one definition for `ins`: the definition
+/// is taken off the block base point, then placed by the INSERT transform.
+/// Decompile checks source instances against this same derivation, because
+/// replaying `d.insert(..., { attrs })` can restore nothing else (#1013).
+pub(crate) fn derived_attribute(
+    d: &AttributeDefinition,
+    value: Option<String>,
+    block_bp: Vector3,
+    ins: &Insert,
+) -> AttributeEntity {
+    let scale = Vector3::new(ins.x_scale(), ins.y_scale(), ins.z_scale());
+    let mut attr = AttributeEntity::from_definition(d, value);
+    attr.insertion_point = attr.insertion_point - block_bp;
+    attr.alignment_point = attr.alignment_point - block_bp;
+    attr.apply_insert_transform(ins.insert_point, scale, ins.rotation);
+    if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
+        attr.alignment_point = Vector3::ZERO;
+    }
+    attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
+    attr
 }
 
 pub(super) fn placement(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {

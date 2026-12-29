@@ -1,6 +1,7 @@
 //! Model-space drawing commands shared by CLI, MCP and PyO3.
 mod associative;
 mod attributes;
+pub(crate) use attributes::derived_attribute;
 mod batch;
 mod blocked;
 mod block_ops;
