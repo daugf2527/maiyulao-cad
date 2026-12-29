@@ -1,6 +1,0 @@
-{
-  "ok": false,
-  "error_code": "RESOURCE_LIMIT",
-  "message": "ResourceLimitExceeded: DWG read needs ~527511296 bytes, 0 reserved, 488266240 available budget",
-  "hint": "Reduce concurrency or drawing size. Check CADPEEK_WORKING_SET_MB and operating system limits."
-}

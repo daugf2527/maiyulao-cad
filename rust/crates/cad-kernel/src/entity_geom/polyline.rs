@@ -9,7 +9,7 @@ use crate::geom2d::{
     bbox_from_points, contour_signed_area, coord_is_valid, polyline_perimeter, xyz_is_valid,
 };
 use crate::transform::Mat4;
-use acadrust::entities::{Leader, Line, LwPolyline, Polyline2D, Polyline3D};
+use acadrust::entities::{Leader, Line, LwPolyline, LwVertex, Polyline2D, Polyline3D, Vertex2D};
 use acadrust::types::Vector3;
 
 /// Canonical 2D projected `LINE` geometry.
@@ -64,9 +64,128 @@ pub fn planar_bulge_polyline_is_valid(
     elevation: f64,
     mut vertices: impl Iterator<Item = ([f64; 3], f64)>,
 ) -> bool {
-    ocs_normal_is_defined(normal)
-        && coord_is_valid(elevation)
-        && vertices.all(|([x, y, z], bulge)| xyz_is_valid(x, y, z) && bulge.is_finite())
+    planar_frame_is_valid(normal, elevation) && vertices.all(|v| planar_vertex_is_valid(&v))
+}
+
+/// Frame half of [`planar_bulge_polyline_is_valid`]: a defined OCS normal and a safe elevation.
+#[inline]
+pub fn planar_frame_is_valid(normal: &Vector3, elevation: f64) -> bool {
+    ocs_normal_is_defined(normal) && coord_is_valid(elevation)
+}
+
+/// Vertex half of [`planar_bulge_polyline_is_valid`]: the stored location (`x`, `y`, `z`)
+/// within [`xyz_is_valid`] and a finite bulge.
+///
+/// The extractors evaluate it inside their own single vertex pass ([`guarded`]); the loader
+/// probe evaluates it through [`planar_bulge_polyline_is_valid`]. Both read this one rule.
+#[inline]
+pub fn planar_vertex_is_valid(&([x, y, z], bulge): &([f64; 3], f64)) -> bool {
+    xyz_is_valid(x, y, z) && bulge.is_finite()
+}
+
+/// `LWPOLYLINE` vertex as `([x, y, z], bulge)`; the format stores no vertex Z.
+#[inline]
+fn lw_vertex(v: &LwVertex) -> ([f64; 3], f64) {
+    ([v.location.x, v.location.y, 0.0], v.bulge)
+}
+
+/// `POLYLINE2D` vertex as `([x, y, z], bulge)`, its stored Z included.
+#[inline]
+fn p2_vertex(v: &Vertex2D) -> ([f64; 3], f64) {
+    ([v.location.x, v.location.y, v.location.z], v.bulge)
+}
+
+/// Iterator adapter that checks a defined-geometry `rule` on each item while the extractor
+/// reads it, and ends the stream at the first rejection (remembering it).
+///
+/// Validity is a property of the entity definition, but the extractors run once per placement
+/// (every `INSERT` instance, every viewport, every consumer pass). A separate `all()` scan in
+/// front of the extractor's own traversal therefore doubled the vertex memory traffic of every
+/// placement of every polyline; fusing the rule into the one traversal keeps the rule exact at
+/// the pre-validation cost of a single pass.
+struct RuleGuard<I, F> {
+    items: I,
+    rule: F,
+    rejected: bool,
+}
+
+impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for RuleGuard<I, F> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<I::Item> {
+        if self.rejected {
+            return None;
+        }
+        let item = self.items.next()?;
+        if (self.rule)(&item) {
+            Some(item)
+        } else {
+            self.rejected = true;
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        // The stream may end early at a rejection, so no lower bound is promised.
+        (0, if self.rejected { Some(0) } else { self.items.size_hint().1 })
+    }
+}
+
+/// Run `consume` over `items` with `rule` checked in the same pass.
+///
+/// Same result as checking `items.all(rule)` first and then consuming, while touching each
+/// item once: `None` when any item breaks the rule (including items `consume` left unread)
+/// or when `consume` itself fails; once rejected, the rest of the stream is not scanned.
+fn guarded<I, F, R>(
+    items: I,
+    rule: F,
+    consume: impl FnOnce(&mut RuleGuard<I, F>) -> Option<R>,
+) -> Option<R>
+where
+    I: Iterator,
+    F: FnMut(&I::Item) -> bool,
+{
+    let mut guard = RuleGuard {
+        items,
+        rule,
+        rejected: false,
+    };
+    let out = consume(&mut guard)?;
+    // A consumer may succeed without reading every item; the unread tail must pass too.
+    while guard.next().is_some() {}
+    (!guard.rejected).then_some(out)
+}
+
+/// Collect planar `((x, y), bulge)` vertices with [`planar_vertex_is_valid`] checked in the
+/// same pass; `len` is the exact vertex count (one allocation).
+fn guarded_raw_vertices(
+    vertices: impl Iterator<Item = ([f64; 3], f64)>,
+    len: usize,
+) -> Option<Vec<((f64, f64), f64)>> {
+    guarded(vertices, planar_vertex_is_valid, |vs| {
+        let mut raw = Vec::with_capacity(len);
+        raw.extend(vs.map(|([x, y, _], bulge)| ((x, y), bulge)));
+        Some(raw)
+    })
+}
+
+/// Project WCS points to world XY with [`vec3_is_valid`] checked in the same pass; `len` is
+/// the exact point count (one allocation).
+fn guarded_world_xy(
+    points: impl Iterator<Item = Vector3>,
+    len: usize,
+    project: impl Fn(&Vector3) -> (f64, f64),
+) -> Option<Vec<[f64; 2]>> {
+    guarded(points, vec3_is_valid, |ps| {
+        let mut out = Vec::with_capacity(len);
+        out.extend(ps.map(|p| {
+            let (wx, wy) = project(&p);
+            [wx, wy]
+        }));
+        Some(out)
+    })
 }
 
 /// Whether an OCS extrusion `normal` names a direction the arbitrary-axis algorithm can use:
@@ -86,11 +205,7 @@ pub fn ocs_normal_is_defined(normal: &Vector3) -> bool {
 /// Single source shared with the loader probe (`entity_has_invalid_coords`).
 #[inline]
 pub fn lwpolyline_is_valid(lp: &LwPolyline) -> bool {
-    planar_bulge_polyline_is_valid(
-        &lp.normal,
-        lp.elevation,
-        lp.vertices.iter().map(|v| ([v.location.x, v.location.y, 0.0], v.bulge)),
-    )
+    planar_bulge_polyline_is_valid(&lp.normal, lp.elevation, lp.vertices.iter().map(lw_vertex))
 }
 
 /// Defined-geometry rule for `POLYLINE2D`, including its normal and each vertex's stored Z.
@@ -98,11 +213,7 @@ pub fn lwpolyline_is_valid(lp: &LwPolyline) -> bool {
 /// Single source shared with the loader probe (`entity_has_invalid_coords`).
 #[inline]
 pub fn polyline2d_is_valid(p2: &Polyline2D) -> bool {
-    planar_bulge_polyline_is_valid(
-        &p2.normal,
-        p2.elevation,
-        p2.vertices.iter().map(|v| ([v.location.x, v.location.y, v.location.z], v.bulge)),
-    )
+    planar_bulge_polyline_is_valid(&p2.normal, p2.elevation, p2.vertices.iter().map(p2_vertex))
 }
 
 #[inline]
@@ -199,42 +310,37 @@ pub fn extract_line(ln: &Line, world: &Mat4) -> Option<ExtractedLine> {
 /// Zero-allocation exact analytic XY bounding box `[xmin, ymin, xmax, ymax]` for an `LWPOLYLINE`
 /// (including exact circular bulge arc extrema) under `world`.
 pub fn lwpolyline_bbox_xy(lp: &LwPolyline, world: &Mat4) -> Option<[f64; 4]> {
-    if lp.vertices.is_empty() || !lwpolyline_is_valid(lp) {
+    if lp.vertices.is_empty() || !planar_frame_is_valid(&lp.normal, lp.elevation) {
         return None;
     }
     let plane = ocs_plane_matrix(world, lp.normal, lp.elevation)?;
-    bulge_poly_bbox_xy(
-        lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-        lp.is_closed,
-        &plane,
-    )
+    // [`lwpolyline_is_valid`]'s vertex rule rides the bbox pass itself (one traversal).
+    guarded(lp.vertices.iter().map(lw_vertex), planar_vertex_is_valid, |vs| {
+        bulge_poly_bbox_xy(vs.map(|([x, y, _], b)| ([x, y], b)), lp.is_closed, &plane)
+    })
 }
 
 /// Zero-allocation exact analytic XY bounding box `[xmin, ymin, xmax, ymax]` for a `POLYLINE2D`
 /// (including exact circular bulge arc extrema) under `world`.
 pub fn polyline2d_bbox_xy(p2: &Polyline2D, world: &Mat4) -> Option<[f64; 4]> {
-    if p2.vertices.is_empty() || !polyline2d_is_valid(p2) {
+    if p2.vertices.is_empty() || !planar_frame_is_valid(&p2.normal, p2.elevation) {
         return None;
     }
     let plane = ocs_plane_matrix(world, p2.normal, p2.elevation)?;
-    bulge_poly_bbox_xy(
-        p2.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-        p2.flags.is_closed(),
-        &plane,
-    )
+    // [`polyline2d_is_valid`]'s vertex rule rides the bbox pass itself (one traversal).
+    let closed = p2.flags.is_closed();
+    guarded(p2.vertices.iter().map(p2_vertex), planar_vertex_is_valid, |vs| {
+        bulge_poly_bbox_xy(vs.map(|([x, y, _], b)| ([x, y], b)), closed, &plane)
+    })
 }
 
 /// Extract canonical planar OCS specification for an `LWPOLYLINE`.
 pub fn extract_lwpolyline_plane(lp: &LwPolyline, world: &Mat4) -> Option<PlanarPolylineSpec> {
-    if lp.vertices.is_empty() || !lwpolyline_is_valid(lp) {
+    if lp.vertices.is_empty() || !planar_frame_is_valid(&lp.normal, lp.elevation) {
         return None;
     }
     let plane = ocs_plane_matrix(world, lp.normal, lp.elevation)?;
-    let raw_vertices: Vec<((f64, f64), f64)> = lp
-        .vertices
-        .iter()
-        .map(|v| ((v.location.x, v.location.y), v.bulge))
-        .collect();
+    let raw_vertices = guarded_raw_vertices(lp.vertices.iter().map(lw_vertex), lp.vertices.len())?;
     Some(PlanarPolylineSpec {
         raw_vertices,
         closed: lp.is_closed,
@@ -244,15 +350,11 @@ pub fn extract_lwpolyline_plane(lp: &LwPolyline, world: &Mat4) -> Option<PlanarP
 
 /// Extract canonical planar OCS specification for a `POLYLINE2D`.
 pub fn extract_polyline2d_plane(p2: &Polyline2D, world: &Mat4) -> Option<PlanarPolylineSpec> {
-    if p2.vertices.is_empty() || !polyline2d_is_valid(p2) {
+    if p2.vertices.is_empty() || !planar_frame_is_valid(&p2.normal, p2.elevation) {
         return None;
     }
     let plane = ocs_plane_matrix(world, p2.normal, p2.elevation)?;
-    let raw_vertices: Vec<((f64, f64), f64)> = p2
-        .vertices
-        .iter()
-        .map(|v| ((v.location.x, v.location.y), v.bulge))
-        .collect();
+    let raw_vertices = guarded_raw_vertices(p2.vertices.iter().map(p2_vertex), p2.vertices.len())?;
     Some(PlanarPolylineSpec {
         raw_vertices,
         closed: p2.flags.is_closed(),
@@ -289,17 +391,13 @@ pub fn sample_planar_bulge_world(spec: &PlanarPolylineSpec, px_scale: f64) -> Ve
 
 /// Extract canonical 2D projected `POLYLINE3D` geometry under `world`.
 pub fn extract_polyline3d(p3: &Polyline3D, world: &Mat4) -> Option<ExtractedPolyline> {
-    if p3.vertices.len() < 2 || !polyline3d_is_valid(p3) {
+    if p3.vertices.len() < 2 {
         return None;
     }
-    let pts: Vec<[f64; 2]> = p3
-        .vertices
-        .iter()
-        .map(|v| {
-            let (wx, wy) = world.apply_xyz_xy(v.position.x, v.position.y, v.position.z);
-            [wx, wy]
-        })
-        .collect();
+    // [`polyline3d_is_valid`]'s rule rides the projection pass itself (one traversal).
+    let pts = guarded_world_xy(p3.vertices.iter().map(|v| v.position), p3.vertices.len(), |p| {
+        world.apply_xyz_xy(p.x, p.y, p.z)
+    })?;
     let bbox = bbox_from_points(&pts)?;
     let closed = p3.flags.closed;
     let length = polyline_perimeter(&pts, closed);
@@ -325,17 +423,13 @@ pub fn extract_polyline3d(p3: &Polyline3D, world: &Mat4) -> Option<ExtractedPoly
 /// DXF `LEADER` vertices (group codes 10/20/30) are stored in WCS; XY projection uses
 /// `world.apply_xy` consistently across `scene_ir` and `rich_ir`.
 pub fn extract_leader_polyline(ld: &Leader, world: &Mat4) -> Option<ExtractedPolyline> {
-    if ld.vertices.len() < 2 || !leader_is_valid(ld) {
+    if ld.vertices.len() < 2 {
         return None;
     }
-    let pts: Vec<[f64; 2]> = ld
-        .vertices
-        .iter()
-        .map(|v| {
-            let (wx, wy) = world.apply_xy(v.x, v.y);
-            [wx, wy]
-        })
-        .collect();
+    // [`leader_is_valid`]'s rule rides the projection pass itself (one traversal).
+    let pts = guarded_world_xy(ld.vertices.iter().copied(), ld.vertices.len(), |p| {
+        world.apply_xy(p.x, p.y)
+    })?;
     let bbox = bbox_from_points(&pts)?;
     let length = polyline_perimeter(&pts, false);
     if !length.is_finite() {
@@ -658,6 +752,140 @@ mod tests {
         for (a, b) in unit.into_iter().zip(huge) {
             assert!((a - b).abs() < 1e-9, "{unit:?} {huge:?}");
         }
+    }
+
+    #[test]
+    fn rule_guard_reads_each_item_once_and_matches_a_separate_all_scan() {
+        use std::cell::Cell;
+        let calls = Cell::new(0usize);
+        let rule = |v: &i32| {
+            calls.set(calls.get() + 1);
+            *v >= 0
+        };
+        // A defined stream: every item is checked exactly once and the consumer sees all.
+        assert_eq!(guarded(0..1000, rule, |it| Some(it.sum::<i32>())), Some(499_500));
+        assert_eq!(calls.get(), 1000);
+        // A rejection stops the scan at the offending item: no second pass, no tail scan.
+        calls.set(0);
+        assert_eq!(guarded([1, 2, -3, 4, 5].into_iter(), rule, |it| Some(it.count())), None);
+        assert_eq!(calls.get(), 3);
+        // Rejection at the first and at the last item; an empty stream stays defined.
+        assert_eq!(guarded([-1, 2].into_iter(), rule, |it| Some(it.count())), None);
+        assert_eq!(guarded([1, -2].into_iter(), rule, |it| Some(it.count())), None);
+        assert_eq!(guarded(std::iter::empty::<i32>(), rule, |it| Some(it.count())), Some(0));
+        // A consumer that succeeds after a prefix must not let the unread tail skip the rule.
+        calls.set(0);
+        assert_eq!(guarded([1, 2, 3, -4].into_iter(), rule, |it| it.next()), None);
+        assert_eq!(calls.get(), 4);
+        assert_eq!(guarded([1, 2, 3, 4].into_iter(), rule, |it| it.next()), Some(1));
+        // The consumer's own failure wins without scanning further.
+        calls.set(0);
+        assert_eq!(guarded([1, -2, 3].into_iter(), rule, |_| None::<()>), None);
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn fused_rule_agrees_with_the_probe_at_every_rejection_position() {
+        use crate::geom2d::MAX_SAFE_COORD;
+        use acadrust::entities::Vertex2D;
+        const N: usize = 1025;
+        let w = Mat4::IDENTITY;
+        let xy = |i: usize| (i as f64 * 0.5, (i % 7) as f64 - 3.0);
+        let positions = [None, Some(0), Some(1), Some(N / 2), Some(N - 2), Some(N - 1)];
+        let undefined = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, MAX_SAFE_COORD * 10.0];
+        for at in positions {
+            for bad in undefined {
+                let pick = |i: usize, ok: f64| if Some(i) == at { bad } else { ok };
+                // A non-finite value goes into the bulge, an out-of-range one into Y.
+                let in_bulge = !bad.is_finite();
+                for closed in [false, true] {
+                    let mut lp = LwPolyline::new();
+                    lp.is_closed = closed;
+                    lp.vertices = (0..N)
+                        .map(|i| {
+                            let (x, y) = xy(i);
+                            LwVertex {
+                                location: Vector2::new(x, if in_bulge { y } else { pick(i, y) }),
+                                bulge: if in_bulge { pick(i, 0.25) } else { 0.25 },
+                                start_width: 0.0,
+                                end_width: 0.0,
+                                vertex_id: 0,
+                            }
+                        })
+                        .collect();
+                    let ok = lwpolyline_is_valid(&lp);
+                    assert_eq!(ok, at.is_none(), "lw {at:?} {bad} closed={closed}");
+                    assert_eq!(ok, extract_lwpolyline_plane(&lp, &w).is_some(), "lw {at:?}");
+                    let bb = lwpolyline_bbox_xy(&lp, &w);
+                    assert_eq!(ok, bb.is_some(), "lw bbox {at:?} {bad}");
+                    if ok {
+                        // The fused pass computes exactly the bbox of the unguarded traversal.
+                        let plane = ocs_plane_matrix(&w, lp.normal, lp.elevation).unwrap();
+                        let raw = lp.vertices.iter();
+                        let raw = raw.map(|v| ([v.location.x, v.location.y], v.bulge));
+                        assert_eq!(bb, bulge_poly_bbox_xy(raw, closed, &plane));
+                        let spec = extract_lwpolyline_plane(&lp, &w).unwrap();
+                        assert_eq!(spec.raw_vertices.len(), N);
+                        assert_eq!(spec.raw_vertices[N - 1], ((xy(N - 1).0, xy(N - 1).1), 0.25));
+                    }
+
+                    let mut p2 = Polyline2D::new();
+                    p2.flags.set_closed(closed);
+                    for i in 0..N {
+                        let (x, y) = xy(i);
+                        p2.vertices.push(Vertex2D::new(Vector3::new(x, y, pick(i, 0.0))));
+                    }
+                    let ok = polyline2d_is_valid(&p2);
+                    assert_eq!(ok, at.is_none(), "p2 {at:?} {bad} closed={closed}");
+                    assert_eq!(ok, extract_polyline2d_plane(&p2, &w).is_some(), "p2 {at:?}");
+                    assert_eq!(ok, polyline2d_bbox_xy(&p2, &w).is_some(), "p2 bbox {at:?}");
+                }
+
+                let mut p3 = Polyline3D::new();
+                p3.vertices = (0..N)
+                    .map(|i| {
+                        let (x, y) = xy(i);
+                        Vertex3DPolyline::new(Vector3::new(x, y, pick(i, 1.0)))
+                    })
+                    .collect();
+                let ok = polyline3d_is_valid(&p3);
+                assert_eq!(ok, at.is_none(), "p3 {at:?} {bad}");
+                let ex = extract_polyline3d(&p3, &w);
+                assert_eq!(ok, ex.is_some(), "p3 {at:?} {bad}");
+                if let Some(ex) = ex {
+                    assert_eq!(ex.points.len(), N);
+                    assert_eq!(ex.points[N - 1], [xy(N - 1).0, xy(N - 1).1]);
+                }
+
+                let mut ld = Leader::new();
+                ld.vertices = (0..N)
+                    .map(|i| {
+                        let (x, y) = xy(i);
+                        Vector3::new(x, y, pick(i, 0.0))
+                    })
+                    .collect();
+                let ok = leader_is_valid(&ld);
+                assert_eq!(ok, at.is_none(), "leader {at:?} {bad}");
+                assert_eq!(ok, extract_leader_polyline(&ld, &w).is_some(), "leader {at:?}");
+            }
+        }
+        // Single-vertex planar polylines stay defined (bbox of one point, one raw vertex).
+        let mut one = LwPolyline::new();
+        one.vertices = vec![LwVertex {
+            location: Vector2::new(3.0, 4.0),
+            bulge: 0.0,
+            start_width: 0.0,
+            end_width: 0.0,
+            vertex_id: 0,
+        }];
+        let bb = lwpolyline_bbox_xy(&one, &w).expect("single-vertex bbox");
+        for (got, want) in bb.into_iter().zip([3.0, 4.0, 3.0, 4.0]) {
+            assert!((got - want).abs() < 1e-12, "{bb:?}");
+        }
+        assert_eq!(extract_lwpolyline_plane(&one, &w).unwrap().raw_vertices.len(), 1);
+        one.vertices[0].bulge = f64::NAN;
+        assert!(lwpolyline_bbox_xy(&one, &w).is_none());
+        assert!(extract_lwpolyline_plane(&one, &w).is_none());
     }
 
     #[test]
