@@ -3142,6 +3142,76 @@ fn stored_z_follows_one_rule_in_probe_and_scene() {
 }
 
 #[test]
+fn ocs_normal_and_ellipse_sweep_follow_one_rule_in_probe_and_scene() {
+    use acadrust::entities::{Ellipse, Polyline2D, Vertex2D};
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let lw = |normal: Vector3| {
+        let mut lp = LwPolyline::new();
+        lp.normal = normal;
+        lp.is_closed = true;
+        lp.vertices = [(0., 0.), (10., 0.), (10., 10.)]
+            .into_iter()
+            .map(|(x, y)| acadrust::entities::LwVertex::with_bulge(Vector2::new(x, y), 0.))
+            .collect();
+        EntityType::LwPolyline(lp)
+    };
+    let p2 = |normal: Vector3| {
+        let mut p = Polyline2D::new();
+        p.normal = normal;
+        p.flags.set_closed(true);
+        for [x, y] in [[0., 0.], [10., 0.], [10., 10.]] {
+            p.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.)));
+        }
+        EntityType::Polyline2D(p)
+    };
+    let ellipse = |start: f64, end: f64| {
+        let mut el = Ellipse::new();
+        el.major_axis = Vector3::new(10., 0., 0.);
+        el.minor_axis_ratio = 0.5;
+        el.start_parameter = start;
+        el.end_parameter = end;
+        EntityType::Ellipse(el)
+    };
+    // The extractors always dropped these; the probe used to call them valid, so they
+    // vanished from every total with `invalid_entities_skipped == 0` and no degradation.
+    let undefined: Vec<EntityType> = vec![
+        lw(Vector3::new(0., 0., f64::NAN)),
+        lw(Vector3::new(f64::INFINITY, 0., 1.)),
+        p2(Vector3::new(0., f64::NEG_INFINITY, 1.)),
+        p2(Vector3::new(0., 0., f64::NAN)),
+        ellipse(f64::NAN, TAU),
+        ellipse(0., f64::INFINITY),
+        ellipse(f64::NEG_INFINITY, f64::NAN),
+    ];
+    // Defined extremes: flipped, huge and zero-length (+Z default) normals, a wrap-around
+    // ellipse sweep and one far from parameter 0.
+    let defined: Vec<EntityType> = vec![
+        lw(Vector3::new(0., 0., -1.)),
+        lw(Vector3::new(0., 0., f64::MAX)),
+        p2(Vector3::new(0., 0., 0.)),
+        ellipse(3. * FRAC_PI_2, FRAC_PI_2),
+        ellipse(-100. * TAU, -100. * TAU + FRAC_PI_2),
+    ];
+
+    for (i, e) in undefined.iter().enumerate() {
+        assert!(crate::text_decode::entity_has_invalid_coords(e), "undefined #{i}");
+    }
+    for (i, e) in defined.iter().enumerate() {
+        assert!(!crate::text_decode::entity_has_invalid_coords(e), "defined #{i}");
+    }
+    let (n_undefined, n_defined) = (undefined.len(), defined.len());
+    let mut doc = CadDocument::new();
+    for e in undefined.into_iter().chain(defined) {
+        doc.add_entity(e).unwrap();
+    }
+
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.invalid_entities_skipped, n_undefined, "{:?}", scene.entities);
+    assert_eq!(scene.entities.len(), n_defined, "{:?}", scene.entities);
+    assert!(scene.entities.iter().all(|e| e.length.is_finite() && e.area.is_finite()));
+}
+
+#[test]
 fn distinguish_curve_overlay_and_open_noding_budgets() {
     for code in ["conic_overlay_point_budget", "loop_noding_budget_exceeded"] {
         assert_eq!(crate::derive_area_m2_unavailable_reason(&[code.into()], None), code);

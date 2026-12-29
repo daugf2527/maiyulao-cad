@@ -88,10 +88,19 @@ pub fn arc_is_valid(ar: &Arc) -> bool {
         && ar.end_angle.is_finite()
 }
 
-/// Defined-geometry rule for `ELLIPSE`: center and major axis (Z included) and a finite ratio.
+/// Defined-geometry rule for `ELLIPSE`: center and major axis (Z included), a finite ratio and
+/// finite start/end parameters.
+///
+/// The parameters bound the sampled sweep exactly like an `ARC`'s angles, so a NaN/Inf one
+/// names no curve; [`extract_ellipse`] rejects it, and the loader probe must count it as
+/// `invalid_coordinates` instead of the entity vanishing from measurement unreported.
 #[inline]
 pub fn ellipse_is_valid(el: &Ellipse) -> bool {
-    vec3_is_valid(&el.center) && vec3_is_valid(&el.major_axis) && el.minor_axis_ratio.is_finite()
+    vec3_is_valid(&el.center)
+        && vec3_is_valid(&el.major_axis)
+        && el.minor_axis_ratio.is_finite()
+        && el.start_parameter.is_finite()
+        && el.end_parameter.is_finite()
 }
 
 /// Extract canonical 2D projected conic geometry for a `CIRCLE`.
@@ -114,11 +123,7 @@ pub fn extract_arc(ar: &Arc, world: &Mat4) -> Option<ExtractedConic> {
 
 /// Extract canonical 2D projected conic geometry for an `ELLIPSE`.
 pub fn extract_ellipse(el: &Ellipse, world: &Mat4) -> Option<ExtractedConic> {
-    if !ellipse_is_valid(el)
-        || el.minor_axis_ratio.abs() <= 0.0
-        || !el.start_parameter.is_finite()
-        || !el.end_parameter.is_finite()
-    {
+    if !ellipse_is_valid(el) || el.minor_axis_ratio.abs() <= 0.0 {
         return None;
     }
     let arc = world.project_ellipse(el)?;
@@ -234,6 +239,42 @@ mod tests {
             ar.radius = 5.0;
             ar.end_angle = FRAC_PI_2;
             assert!(extract_arc(&ar, &Mat4::IDENTITY).is_some(), "{z}");
+        }
+    }
+
+    #[test]
+    fn ellipse_parameters_follow_one_rule_in_probe_and_extraction() {
+        use std::f64::consts::PI;
+        let el = |start: f64, end: f64| {
+            let mut el = Ellipse::new();
+            el.center = Vector3::new(5.0, 5.0, 0.0);
+            el.major_axis = Vector3::new(10.0, 0.0, 0.0);
+            el.minor_axis_ratio = 0.5;
+            el.start_parameter = start;
+            el.end_parameter = end;
+            el
+        };
+        // A NaN/Inf parameter names no sweep: extraction always rejected it, and the rule the
+        // loader probe reads must reject it too instead of the entity vanishing unreported.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for e in [el(bad, TAU), el(0.0, bad), el(bad, bad)] {
+                assert!(!ellipse_is_valid(&e), "{bad}");
+                assert!(extract_ellipse(&e, &Mat4::IDENTITY).is_none(), "{bad}");
+                assert!(extract_conic(&EntityType::Ellipse(e), &Mat4::IDENTITY).is_none());
+            }
+        }
+        // Defined sweeps stay: full, half, wrap-around (start > end), negative and far from 0.
+        for (start, end) in [
+            (0.0, TAU),
+            (-FRAC_PI_2, FRAC_PI_2),
+            (3.0 * FRAC_PI_2, FRAC_PI_2),
+            (-100.0 * TAU, -100.0 * TAU + PI),
+        ] {
+            let e = el(start, end);
+            assert!(ellipse_is_valid(&e), "{start}..{end}");
+            let ex = extract_ellipse(&e, &Mat4::IDENTITY).expect("defined ellipse sweep");
+            assert!((ex.major_radius - 10.0).abs() < 1e-9, "{start}..{end}");
+            assert!(ex.bbox.iter().all(|v| v.is_finite()), "{start}..{end}");
         }
     }
 

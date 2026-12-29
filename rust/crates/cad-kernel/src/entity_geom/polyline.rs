@@ -54,31 +54,52 @@ pub struct PlanarPolylineSpec {
 /// A `POLYLINE2D` vertex stores a full 3D location although the plane takes its Z from the
 /// elevation. Plan geometry never reads that Z, so an XY-only check would keep measuring a
 /// polyline the probe already counts as invalid; the stored Z is therefore validated too.
+///
+/// The OCS extrusion `normal` must be defined too ([`ocs_normal_is_defined`]): it is the plane
+/// [`ocs_plane_matrix`] builds for every consumer, and a NaN/Inf component makes that plane —
+/// and therefore the whole entity — undefined. Leaving it out let the probe report a polyline
+/// as valid while extraction silently dropped it.
 pub fn planar_bulge_polyline_is_valid(
+    normal: &Vector3,
     elevation: f64,
     mut vertices: impl Iterator<Item = ([f64; 3], f64)>,
 ) -> bool {
-    coord_is_valid(elevation)
+    ocs_normal_is_defined(normal)
+        && coord_is_valid(elevation)
         && vertices.all(|([x, y, z], bulge)| xyz_is_valid(x, y, z) && bulge.is_finite())
 }
 
-/// Defined-geometry rule for `LWPOLYLINE` (2D vertices: no stored Z).
+/// Whether an OCS extrusion `normal` names a direction the arbitrary-axis algorithm can use:
+/// every component finite.
+///
+/// Only the direction matters, so a finite magnitude is never range-checked:
+/// [`crate::transform::normalize_ocs_normal`] rescales huge components before normalizing, and a
+/// zero-length normal takes the kernel-wide `+Z` default. A NaN/Inf component names no
+/// direction at all. Single source for [`ocs_plane_matrix`] and the planar polyline rules.
+#[inline]
+pub fn ocs_normal_is_defined(normal: &Vector3) -> bool {
+    normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite()
+}
+
+/// Defined-geometry rule for `LWPOLYLINE` (2D vertices: no stored Z), its normal included.
 ///
 /// Single source shared with the loader probe (`entity_has_invalid_coords`).
 #[inline]
 pub fn lwpolyline_is_valid(lp: &LwPolyline) -> bool {
     planar_bulge_polyline_is_valid(
+        &lp.normal,
         lp.elevation,
         lp.vertices.iter().map(|v| ([v.location.x, v.location.y, 0.0], v.bulge)),
     )
 }
 
-/// Defined-geometry rule for `POLYLINE2D`, including each vertex's stored Z.
+/// Defined-geometry rule for `POLYLINE2D`, including its normal and each vertex's stored Z.
 ///
 /// Single source shared with the loader probe (`entity_has_invalid_coords`).
 #[inline]
 pub fn polyline2d_is_valid(p2: &Polyline2D) -> bool {
     planar_bulge_polyline_is_valid(
+        &p2.normal,
         p2.elevation,
         p2.vertices.iter().map(|v| ([v.location.x, v.location.y, v.location.z], v.bulge)),
     )
@@ -114,11 +135,7 @@ pub fn leader_is_valid(ld: &Leader) -> bool {
 /// Build the canonical OCS-to-world plane transform for a planar entity with `(normal, elevation)`.
 #[inline]
 pub fn ocs_plane_matrix(world: &Mat4, normal: Vector3, elevation: f64) -> Option<Mat4> {
-    if !normal.x.is_finite()
-        || !normal.y.is_finite()
-        || !normal.z.is_finite()
-        || !elevation.is_finite()
-    {
+    if !ocs_normal_is_defined(&normal) || !elevation.is_finite() {
         return None;
     }
     Some(
@@ -461,8 +478,9 @@ mod tests {
         assert!(rejected(&lw(&[(0.0, 0.0, 0.0), (beyond, 0.0, 0.0)], 0.0)));
         assert!(rejected(&lw(&[(0.0, f64::NAN, 0.0), (1.0, 0.0, 0.0)], 0.0)));
         assert!(rejected(&lw(&[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], beyond)));
-        assert!(!planar_bulge_polyline_is_valid(0.0, [([0.0, 0.0, 0.0], f64::NAN)].into_iter()));
-        assert!(planar_bulge_polyline_is_valid(0.0, std::iter::empty()));
+        let z = Vector3::UNIT_Z;
+        assert!(!planar_bulge_polyline_is_valid(&z, 0.0, [([0.0; 3], f64::NAN)].into_iter()));
+        assert!(planar_bulge_polyline_is_valid(&z, 0.0, std::iter::empty()));
 
         // Defined extremes stay: near-chord and near-full-circle bulges, far from the origin
         // and right at the safe ceiling.
@@ -567,6 +585,79 @@ mod tests {
         assert!(lwpolyline_is_valid(&lp));
         lp.elevation = beyond;
         assert!(!lwpolyline_is_valid(&lp));
+    }
+
+    #[test]
+    fn undefined_ocs_normal_follows_one_rule_in_probe_and_extraction() {
+        use acadrust::entities::Vertex2D;
+        let lw = |normal: Vector3| {
+            let mut lp = LwPolyline::new();
+            lp.normal = normal;
+            lp.is_closed = true;
+            lp.vertices = [(0.0, 0.0, 0.5), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0)]
+                .into_iter()
+                .map(|(x, y, bulge)| LwVertex {
+                    location: Vector2::new(x, y),
+                    bulge,
+                    start_width: 0.0,
+                    end_width: 0.0,
+                    vertex_id: 0,
+                })
+                .collect();
+            lp
+        };
+        let p2 = |normal: Vector3| {
+            let mut p = Polyline2D::new();
+            p.normal = normal;
+            p.flags.set_closed(true);
+            for [x, y] in [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]] {
+                p.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.0)));
+            }
+            p
+        };
+        // The rule the probe reads must agree with every extractor on every input: a NaN/Inf
+        // component used to pass the probe while `ocs_plane_matrix` dropped the entity.
+        let agrees = |normal: Vector3| {
+            let (l, p) = (lw(normal), p2(normal));
+            let w = Mat4::IDENTITY;
+            let at = [normal.x, normal.y, normal.z];
+            let l_ok = lwpolyline_is_valid(&l);
+            let p_ok = polyline2d_is_valid(&p);
+            assert_eq!(l_ok, extract_lwpolyline_plane(&l, &w).is_some(), "{at:?}");
+            assert_eq!(l_ok, lwpolyline_bbox_xy(&l, &w).is_some(), "{at:?}");
+            assert_eq!(p_ok, extract_polyline2d_plane(&p, &w).is_some(), "{at:?}");
+            assert_eq!(p_ok, polyline2d_bbox_xy(&p, &w).is_some(), "{at:?}");
+            assert_eq!(l_ok, p_ok, "{at:?}");
+            assert_eq!(l_ok, ocs_normal_is_defined(&normal), "{at:?}");
+            assert_eq!(l_ok, ocs_plane_matrix(&w, normal, 0.0).is_some(), "{at:?}");
+            l_ok
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for axis in 0..3 {
+                let mut c = [0.0, 0.0, 1.0];
+                c[axis] = bad;
+                assert!(!agrees(Vector3::new(c[0], c[1], c[2])), "{bad} on axis {axis}");
+            }
+        }
+        // Only the direction matters: flipped, tilted, huge, subnormal and zero-length normals
+        // (the kernel-wide +Z default) stay defined and measurable.
+        for n in [
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(1e300, -1e300, 1e300),
+            Vector3::new(0.0, 0.0, f64::MAX),
+            Vector3::new(0.0, 0.0, f64::MIN_POSITIVE),
+            Vector3::new(0.0, 0.0, 0.0),
+        ] {
+            assert!(agrees(n), "{:?}", [n.x, n.y, n.z]);
+        }
+        // A huge normal names the same plane as its unit direction.
+        let unit = lwpolyline_bbox_xy(&lw(Vector3::new(0.0, 0.0, -1.0)), &Mat4::IDENTITY);
+        let huge = lwpolyline_bbox_xy(&lw(Vector3::new(0.0, 0.0, -f64::MAX)), &Mat4::IDENTITY);
+        let (unit, huge) = (unit.expect("unit"), huge.expect("huge"));
+        for (a, b) in unit.into_iter().zip(huge) {
+            assert!((a - b).abs() < 1e-9, "{unit:?} {huge:?}");
+        }
     }
 
     #[test]

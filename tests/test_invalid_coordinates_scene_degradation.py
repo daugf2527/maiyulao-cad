@@ -56,6 +56,25 @@ def line_z(start_z):
     return f"0\nLINE\n8\n0\n10\n0\n20\n0\n30\n{start_z}\n11\n30\n21\n40\n31\n0\n"
 
 
+def lwpoly_normal(nz, nx=0):
+    """Closed 10x10 right triangle (perimeter 20 + 10*sqrt(2)) on extrusion ``(nx, 0, nz)``."""
+    return (f"0\nLWPOLYLINE\n8\n0\n90\n3\n70\n1\n210\n{nx}\n220\n0\n230\n{nz}\n"
+            "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n10\n")
+
+
+def polyline2d_normal(nz):
+    body = f"0\nPOLYLINE\n8\n0\n66\n1\n10\n0\n20\n0\n30\n0\n70\n1\n210\n0\n220\n0\n230\n{nz}\n"
+    for x, y in [(0, 0), (10, 0), (10, 10)]:
+        body += f"0\nVERTEX\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n70\n0\n"
+    return body + "0\nSEQEND\n8\n0\n"
+
+
+def ellipse_sweep(start, end):
+    """Ellipse a=10, b=5 sweeping parameters ``start`` -> ``end`` (group codes 41/42)."""
+    return ("0\nELLIPSE\n8\n0\n100\nAcDbEllipse\n10\n0\n20\n0\n30\n0\n"
+            f"11\n10\n21\n0\n31\n0\n40\n0.5\n41\n{start}\n42\n{end}\n")
+
+
 def dxf(entities, blocks=""):
     block_section = f"0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n" if blocks else ""
     return HEADER + block_section + "0\nSECTION\n2\nENTITIES\n" + entities + "0\nENDSEC\n0\nEOF\n"
@@ -81,6 +100,14 @@ CASES = {
     "ellipse_1e300_center_z": LINES + (
         "0\nELLIPSE\n8\n0\n100\nAcDbEllipse\n10\n0\n20\n0\n30\n1e300\n"
         "11\n10\n21\n0\n31\n0\n40\n0.5\n41\n0\n42\n6.283185307179586\n"),
+    # A NaN/Inf extrusion names no OCS plane, and a NaN/Inf ellipse parameter names no sweep:
+    # extraction always dropped them, but the probe called them valid, so they vanished from
+    # every total while the result stayed ``exact`` with no degradation.
+    "lwpoly_nan_normal": LINES + lwpoly_normal("nan"),
+    "lwpoly_inf_normal_x": LINES + lwpoly_normal(1, nx="inf"),
+    "polyline2d_neg_inf_normal": LINES + polyline2d_normal("-inf"),
+    "ellipse_nan_start_parameter": LINES + ellipse_sweep("nan", 6.283185307179586),
+    "ellipse_inf_end_parameter": LINES + ellipse_sweep(0, "inf"),
 }
 
 
@@ -172,6 +199,30 @@ def test_defined_stored_z_extremes_stay_measured(tmp_path, name, body, extra):
     assert not any(r.startswith("invalid_coordinates") for r in measure["degraded_reasons"])
     assert measure["invalid_entities_skipped"] == 0
     assert measure["total_linear_length"] == pytest.approx(CLEAN_LENGTH + extra)
+
+
+TRIANGLE_PERIMETER = 20 + 200 ** 0.5
+# Ramanujan's perimeter of the a=10, b=5 ellipse: half of it for a half sweep.
+HALF_ELLIPSE = 3.141592653589793 * (45 - (35 * 25) ** 0.5) / 2
+
+
+@pytest.mark.parametrize("name, body, extra", [
+    # Only the extrusion's direction matters: flipped, huge and zero-length (+Z default).
+    ("lwpoly_flipped_normal", lwpoly_normal(-1), TRIANGLE_PERIMETER),
+    ("lwpoly_huge_normal", lwpoly_normal("1e300"), TRIANGLE_PERIMETER),
+    ("lwpoly_zero_normal", lwpoly_normal(0), TRIANGLE_PERIMETER),
+    ("polyline2d_flipped_normal", polyline2d_normal(-1), TRIANGLE_PERIMETER),
+    # Wrap-around (start > end) and far-from-zero sweeps are defined half ellipses.
+    ("ellipse_wraparound", ellipse_sweep(4.71238898038469, 1.5707963267948966), HALF_ELLIPSE),
+    ("ellipse_far_parameters", ellipse_sweep(-628.3185307179587, -625.1769380643689),
+     HALF_ELLIPSE),
+])
+def test_defined_normals_and_ellipse_sweeps_stay_measured(tmp_path, name, body, extra):
+    measure = cli("measure", write(tmp_path, name, dxf(LINES + body)))
+    assert measure["probe"]["invalid_entities"] == 0
+    assert not any(r.startswith("invalid_coordinates") for r in measure["degraded_reasons"])
+    assert measure["invalid_entities_skipped"] == 0
+    assert measure["total_linear_length"] == pytest.approx(CLEAN_LENGTH + extra, rel=1e-6)
 
 
 def test_clean_drawing_stays_exact(tmp_path):
