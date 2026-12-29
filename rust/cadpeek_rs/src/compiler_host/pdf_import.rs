@@ -665,6 +665,7 @@ const cases = [
 const errors = [];
 for (const [opts, key] of cases) {
   for (const run of [path => cad.importPdf("hybrid.pdf", path, opts),
+                     path => cad.importPdf("raster.pdf", path, opts),
                      path => hybrid.saveAs(path, opts),
                      path => raster.saveAs(path, opts)]) {
     const path = "invalid-" + errors.length + ".dxf";
@@ -682,6 +683,12 @@ const gates = {
   saveRasterDefault: gate("refused-3.dxf", p => raster.saveAs(p)),
   saveRasterCanonicalFalse: gate("refused-4.dxf",
     p => raster.saveAs(p, { allowPartialHybrid: false, allow_partial_hybrid: true })),
+  importRasterDefault: gate("refused-7.dxf", p => cad.importPdf("raster.pdf", p)),
+  importRasterCanonicalNull: gate("refused-8.dxf",
+    p => cad.importPdf("raster.pdf", p, { allowPartialHybrid: null, allow_partial_hybrid: true })),
+  // A near-miss spelling is not an alias: it is not honoured, so the gate still refuses.
+  importNearMiss: gate("refused-9.dxf", p => cad.importPdf("hybrid.pdf", p, { AllowPartialHybrid: true })),
+  saveRasterNearMiss: gate("refused-10.dxf", p => raster.saveAs(p, { "allow_partial_hybrid ": true })),
 };
 const message = (path, f) => { try { f(path); return "accepted"; } catch (e) { return e.message; } };
 const curveShadowed = {
@@ -695,21 +702,30 @@ const undefinedCanonical = cad.importPdf("hybrid.pdf", "undefined-canonical.dxf"
   { allowPartialHybrid: undefined, allow_partial_hybrid: true });
 const rasterAlias = raster.saveAs("raster-alias.dxf", { allow_partial_hybrid: true });
 const importBoth = cad.importPdf("hybrid.pdf", "both.dxf", { allowPartialHybrid: true, allow_partial_hybrid: false });
+const rasterImportAlias = cad.importPdf("raster.pdf", "raster-import-alias.dxf", { allow_partial_hybrid: true });
+// ...and a near-miss next to a real spelling is neither validated nor allowed to interfere.
+const nearMissBeside = cad.importPdf("hybrid.pdf", "near-miss.dxf",
+  { allowPartialHybrid: true, AllowPartialHybrid: "yes", "allow_partial_hybrid ": 0 });
 hybrid.close();
 raster.close();
-return { errors, gates, curveShadowed, undefinedCanonical: undefinedCanonical.ok, rasterAlias: rasterAlias.ok, importBoth: importBoth.ok };
+return { errors, gates, curveShadowed, undefinedCanonical: undefinedCanonical.ok, rasterAlias: rasterAlias.ok,
+         importBoth: importBoth.ok, rasterImportAlias, nearMissBeside: nearMissBeside.ok };
 "#;
         let out = eval_cad_script(script, &opts).unwrap();
         let result = &out["result"];
         let errors = result["errors"].as_array().unwrap();
-        assert_eq!(errors.len(), 12, "{result}");
+        // 4 invalid option sets x (importPdf hybrid, importPdf raster, saveAs hybrid, saveAs raster).
+        assert_eq!(errors.len(), 16, "{result}");
         assert_invalid_args_without_output(dir.path(), errors);
 
         let gates = &result["gates"];
-        for name in ["importDefault", "importCanonicalFalse", "importCanonicalNull"] {
+        for name in ["importDefault", "importCanonicalFalse", "importCanonicalNull", "importNearMiss"] {
             assert_eq!(gates[name], "HYBRID_RASTER_HANDOFF_TO_VLM", "{name}: {result}");
         }
-        for name in ["saveRasterDefault", "saveRasterCanonicalFalse"] {
+        for name in [
+            "saveRasterDefault", "saveRasterCanonicalFalse", "importRasterDefault", "importRasterCanonicalNull",
+            "saveRasterNearMiss",
+        ] {
             assert_eq!(gates[name], "RASTER_ONLY_HANDOFF_TO_VLM", "{name}: {result}");
         }
         let curve_refusal = "InvalidArgs: importPdf curve_mode must be 'native' or 'biarc'";
@@ -725,10 +741,14 @@ return { errors, gates, curveShadowed, undefinedCanonical: undefinedCanonical.ok
         assert_eq!(result["rasterAlias"], true, "{result}");
         assert_eq!(result["importBoth"], true, "{result}");
         assert!(reopened_entity_count(&dir.path().join("both.dxf")) > 0);
+        assert_eq!(result["rasterImportAlias"]["ok"], true, "{result}");
+        assert_eq!(result["rasterImportAlias"]["page_content"], "raster_only", "{result}");
+        assert_eq!(result["nearMissBeside"], true, "{result}");
+        assert!(reopened_entity_count(&dir.path().join("near-miss.dxf")) > 0);
     }
 
     /// Options holding each `(key, value)` pair whose value is `Some`; `None` leaves the key out.
-    fn options(pairs: [(&str, Option<&Value>); 2]) -> Value {
+    fn options<const N: usize>(pairs: [(&str, Option<&Value>); N]) -> Value {
         let map: serde_json::Map<String, Value> = pairs
             .into_iter()
             .filter_map(|(key, value)| value.map(|v| (key.to_owned(), v.clone())))
@@ -736,133 +756,166 @@ return { errors, gates, curveShadowed, undefinedCanonical: undefinedCanonical.ok
         Value::Object(map)
     }
 
-    /// Each state a well-formed spelling can be in: absent, `null`, `false`, `true`.
-    fn flag_states() -> [Option<Value>; 4] {
-        [None, Some(Value::Null), Some(json!(false)), Some(json!(true))]
-    }
-
-    /// Every invalid shape a switch can arrive in: strings that read as booleans, each number
-    /// representation serde_json keeps (u64, i64 and f64, with their extremes, signed zero, the
-    /// smallest positive float and a float equal to 1) and containers, empty or holding a bool.
-    fn invalid_flag_values() -> Vec<Value> {
-        let values = vec![
-            json!("true"), json!("false"), json!(""), json!("null"), json!("1"),
+    /// Every number representation serde_json keeps (u64, i64 and f64 with their extremes, signed
+    /// zero, the smallest positive float and floats equal to an integer) and every container
+    /// shape, empty or wrapping a plausible value. No option parsed here takes a number or a
+    /// container, so each of these must be refused by every aliased option.
+    fn json_shape_extremes() -> Vec<Value> {
+        vec![
             json!(0), json!(1), json!(-1), json!(u64::MAX), json!(i64::MIN),
             json!(0.5), json!(1.0), json!(-0.0), json!(f64::MIN_POSITIVE), json!(f64::MAX), json!(f64::MIN),
             json!([]), json!([true]), json!([null]), json!({}), json!({ "value": true }),
-        ];
-        // A non-finite float would serialize to `null` (a valid state), so guard the fixture.
-        assert!(values.iter().all(|v| !v.is_null() && !v.is_boolean()), "{values:?}");
-        values
+        ]
     }
 
-    /// The full contract: all 16 combinations of well-formed states against a literal truth
-    /// table, then every invalid value under either spelling against every state of the other
-    /// spelling (and under both), each refused with the exact `InvalidArgs` for the right key.
+    /// Keys that resemble one of the two accepted spellings without being either: case,
+    /// separator, padding, invisible-character and plural variants of both.
+    fn near_miss_keys(canonical: &str, alias: &str) -> Vec<String> {
+        let mut keys = BTreeSet::new();
+        for key in [canonical, alias] {
+            let mut first_upper = key.to_owned();
+            first_upper[..1].make_ascii_uppercase();
+            keys.extend([
+                first_upper,
+                key.to_ascii_lowercase(),
+                key.to_ascii_uppercase(),
+                key.replace('_', "-"),
+                format!(" {key}"),
+                format!("{key} "),
+                format!("{key}s"),
+                format!("{key}\u{200b}"),
+                format!("\u{feff}{key}"),
+            ]);
+        }
+        // Mechanical variants that land on an accepted spelling (the lowercase snake_case alias)
+        // are not near misses; drop them so the property below stays meaningful.
+        keys.retain(|k| k != canonical && k != alias);
+        keys.into_iter().collect()
+    }
+
+    /// The contract every option with a camelCase key and a snake_case alias must meet, checked
+    /// exhaustively over its fixtures (#994):
+    ///
+    /// 1. the 4x4 truth table of well-formed states (absent, `null` and two meaningful values)
+    ///    under each spelling against `expected[canonical][alias]`;
+    /// 2. each invalid value under one spelling against every well-formed state of the other,
+    ///    refused with the exact `InvalidArgs` naming the spelling that carried it;
+    /// 3. every ordered pair of invalid values under both spellings (equal or not), where the
+    ///    canonical key's refusal is reported first;
+    /// 4. near-miss keys are not aliases: adding one, with any value, never changes the result.
+    ///
+    /// Each section also proves its cases were pairwise distinct, so a fixture that collapses
+    /// onto another (or onto a well-formed state) fails here instead of shrinking coverage.
+    fn assert_aliased_option_contract<T: PartialEq + std::fmt::Debug + Copy>(
+        parse: fn(Option<&serde_json::Map<String, Value>>) -> Result<T, crate::CadError>,
+        (canonical, alias): (&str, &str),
+        states: &[Option<Value>; 4],
+        expected: [[T; 4]; 4],
+        invalid: &[Value],
+        refusal: fn(&str) -> crate::CadError,
+    ) {
+        let run = |pairs: [(&str, Option<&Value>); 2], seen: &mut BTreeSet<String>| {
+            let opts = options(pairs);
+            assert!(seen.insert(opts.to_string()), "duplicate case {opts}");
+            (parse(opts.as_object()), opts)
+        };
+        assert_eq!(parse(None), Ok(expected[0][0]), "no options at all is the all-absent default");
+
+        let mut seen = BTreeSet::new();
+        for (ci, c) in states.iter().enumerate() {
+            for (ai, a) in states.iter().enumerate() {
+                let (got, opts) = run([(canonical, c.as_ref()), (alias, a.as_ref())], &mut seen);
+                assert_eq!(got, Ok(expected[ci][ai]), "{opts}");
+            }
+        }
+        assert_eq!(seen.len(), states.len() * states.len(), "well-formed states must be distinct");
+
+        let mut seen = BTreeSet::new();
+        for bad in invalid {
+            for other in states {
+                let (got, opts) = run([(canonical, Some(bad)), (alias, other.as_ref())], &mut seen);
+                assert_eq!(got, Err(refusal(canonical)), "{opts}");
+                let (got, opts) = run([(canonical, other.as_ref()), (alias, Some(bad))], &mut seen);
+                assert_eq!(got, Err(refusal(alias)), "{opts}");
+            }
+        }
+        assert_eq!(seen.len(), invalid.len() * states.len() * 2, "invalid values must be distinct");
+
+        let mut seen = BTreeSet::new();
+        for bad_canonical in invalid {
+            for bad_alias in invalid {
+                let (got, opts) =
+                    run([(canonical, Some(bad_canonical)), (alias, Some(bad_alias))], &mut seen);
+                assert_eq!(got, Err(refusal(canonical)), "{opts}");
+            }
+        }
+        assert_eq!(seen.len(), invalid.len() * invalid.len());
+
+        let near_misses = near_miss_keys(canonical, alias);
+        assert!(near_misses.len() >= 16, "{near_misses:?}");
+        let stray_values: Vec<Value> =
+            states.iter().flatten().cloned().chain([json!("yes"), json!(1), json!({})]).collect();
+        let bases = states
+            .iter()
+            .flat_map(|c| states.iter().map(move |a| (c.as_ref(), a.as_ref())))
+            .chain([(Some(&invalid[0]), None), (None, Some(&invalid[0]))]);
+        for (c, a) in bases {
+            let base = options([(canonical, c), (alias, a)]);
+            let want = parse(base.as_object());
+            for near_miss in &near_misses {
+                for stray in &stray_values {
+                    let opts = options([(canonical, c), (alias, a), (near_miss.as_str(), Some(stray))]);
+                    assert_eq!(parse(opts.as_object()), want, "{opts} vs {base}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn allow_partial_hybrid_parser_contract() {
-        use crate::CadError;
-        const CANONICAL: &str = "allowPartialHybrid";
-        const ALIAS: &str = "allow_partial_hybrid";
-        let parse = |c: Option<&Value>, a: Option<&Value>| {
-            let opts = options([(CANONICAL, c), (ALIAS, a)]);
-            (super::parse_allow_partial_hybrid(opts.as_object()), opts)
-        };
-        assert_eq!(super::parse_allow_partial_hybrid(None), Ok(false));
-
-        // EXPECTED[canonical][alias] over [absent, null, false, true]: a present canonical key
-        // decides (null counts as off); only an absent one defers to the alias.
-        const EXPECTED: [[bool; 4]; 4] = [
-            [false, false, false, true],
-            [false, false, false, false],
-            [false, false, false, false],
-            [true, true, true, true],
-        ];
-        let states = flag_states();
-        for (ci, c) in states.iter().enumerate() {
-            for (ai, a) in states.iter().enumerate() {
-                let (got, opts) = parse(c.as_ref(), a.as_ref());
-                assert_eq!(got, Ok(EXPECTED[ci][ai]), "{opts}");
-            }
-        }
-
-        let refused = |key: &str| -> Result<bool, CadError> {
-            Err(CadError::invalid_args(format!("{key} must be a boolean")))
-        };
-        let mut checked = 0;
-        for bad in invalid_flag_values() {
-            for other in &states {
-                let (got, opts) = parse(Some(&bad), other.as_ref());
-                assert_eq!(got, refused(CANONICAL), "{opts}");
-                let (got, opts) = parse(other.as_ref(), Some(&bad));
-                assert_eq!(got, refused(ALIAS), "{opts}");
-                checked += 2;
-            }
-            // Both spellings invalid: the canonical key is reported first.
-            let (got, opts) = parse(Some(&bad), Some(&bad));
-            assert_eq!(got, refused(CANONICAL), "{opts}");
-            checked += 1;
-        }
-        assert_eq!(checked, invalid_flag_values().len() * 9);
-
-        // Only the two exact spellings are read: near-miss keys are not aliases, so they are
-        // neither validated nor honoured.
-        let near_misses = ["AllowPartialHybrid", "allowpartialhybrid", "allow-partial-hybrid", "allowPartialHybrid "];
-        for near_miss in near_misses {
-            for value in [json!("yes"), json!(true)] {
-                let opts = options([(near_miss, Some(&value)), (ALIAS, None)]);
-                assert_eq!(super::parse_allow_partial_hybrid(opts.as_object()), Ok(false), "{opts}");
-            }
-        }
+        // Strings that read as booleans or null, then every number and container shape.
+        let mut invalid = vec![json!("true"), json!("false"), json!(""), json!("null"), json!("1")];
+        invalid.extend(json_shape_extremes());
+        assert_eq!(invalid.len(), 21);
+        assert_aliased_option_contract(
+            super::parse_allow_partial_hybrid,
+            ("allowPartialHybrid", "allow_partial_hybrid"),
+            &[None, Some(Value::Null), Some(json!(false)), Some(json!(true))],
+            // EXPECTED[canonical][alias] over [absent, null, false, true]: a present canonical
+            // key decides (null counts as off); only an absent one defers to the alias.
+            [
+                [false, false, false, true],
+                [false, false, false, false],
+                [false, false, false, false],
+                [true, true, true, true],
+            ],
+            &invalid,
+            |key| crate::CadError::invalid_args(format!("{key} must be a boolean")),
+        );
     }
 
-    /// `curveMode` shares the alias resolution: a shadowed `curve_mode` is still validated,
-    /// the canonical key decides when present (even as `null`), and errors name their key.
+    /// `curveMode` shares the alias resolution, so it meets the same contract with its own
+    /// well-formed states (written in mixed case and padding, which the parser normalizes).
     #[test]
     fn curve_mode_alias_parser_contract() {
-        use crate::pdf_curves::PdfCurveMode::{self, Biarc, Native};
-        use crate::CadError;
-        const CANONICAL: &str = "curveMode";
-        const ALIAS: &str = "curve_mode";
-        let parse = |c: Option<&Value>, a: Option<&Value>| {
-            let opts = options([(CANONICAL, c), (ALIAS, a)]);
-            (super::parse_curve_mode(opts.as_object()), opts)
-        };
-        assert_eq!(super::parse_curve_mode(None), Ok(Native));
-
-        // EXPECTED[canonical][alias] over [absent, null, native, biarc] (written in mixed case
-        // and padding, which the parser normalizes).
-        let states = [None, Some(Value::Null), Some(json!(" Native ")), Some(json!("BIARC"))];
-        const EXPECTED: [[PdfCurveMode; 4]; 4] = [
-            [Native, Native, Native, Biarc],
-            [Native, Native, Native, Native],
-            [Native, Native, Native, Native],
-            [Biarc, Biarc, Biarc, Biarc],
+        use crate::pdf_curves::PdfCurveMode::{Biarc, Native};
+        let mut invalid = vec![
+            json!("spline"), json!("biarcs"), json!("nativ"), json!("native biarc"), json!("biarc\u{0}"),
+            json!(true), json!(false), json!(["biarc"]), json!({ "mode": "biarc" }),
         ];
-        for (ci, c) in states.iter().enumerate() {
-            for (ai, a) in states.iter().enumerate() {
-                let (got, opts) = parse(c.as_ref(), a.as_ref());
-                assert_eq!(got, Ok(EXPECTED[ci][ai]), "{opts}");
-            }
-        }
-
-        let refused = |key: &str| -> Result<PdfCurveMode, CadError> {
-            Err(CadError::invalid_args(format!("importPdf {key} must be 'native' or 'biarc'")))
-        };
-        let bad_values = [
-            json!("spline"), json!("biarcs"), json!("native biarc"), json!(true), json!(false),
-            json!(0), json!(-1), json!(u64::MAX), json!(0.5), json!(f64::MAX),
-            json!([]), json!(["biarc"]), json!({}), json!({ "mode": "biarc" }),
-        ];
-        for bad in &bad_values {
-            for other in &states {
-                let (got, opts) = parse(Some(bad), other.as_ref());
-                assert_eq!(got, refused(CANONICAL), "{opts}");
-                let (got, opts) = parse(other.as_ref(), Some(bad));
-                assert_eq!(got, refused(ALIAS), "{opts}");
-            }
-            let (got, opts) = parse(Some(bad), Some(bad));
-            assert_eq!(got, refused(CANONICAL), "{opts}");
-        }
+        invalid.extend(json_shape_extremes());
+        assert_aliased_option_contract(
+            super::parse_curve_mode,
+            ("curveMode", "curve_mode"),
+            &[None, Some(Value::Null), Some(json!(" Native ")), Some(json!("BIARC"))],
+            [
+                [Native, Native, Native, Biarc],
+                [Native, Native, Native, Native],
+                [Native, Native, Native, Native],
+                [Biarc, Biarc, Biarc, Biarc],
+            ],
+            &invalid,
+            |key| crate::CadError::invalid_args(format!("importPdf {key} must be 'native' or 'biarc'")),
+        );
     }
 }
