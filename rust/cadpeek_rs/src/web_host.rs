@@ -340,7 +340,6 @@ fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         dwg_path: Some(doc_path),
         standards_path: None,
         layer_state_path: None,
-        lisp_expr: None,
         accore_plugin_path: None,
     };
     let env_opts = EnvelopeFinalizeOpts {

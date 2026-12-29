@@ -18,7 +18,7 @@ use cad_enablers::{
     DocumentUpstreamMetadata, DuplicateBlockAnomaly, DynamicBomVariant, EvaluatedFieldEntry,
     UnderlaysAndGisReport, VbaProjectAuditSummary, VerticalClassesReport,
 };
-use cad_sidecar::{detect_exploded_stroke_text, eval_autolisp, ExplodedStrokeDiagnosis, StrokeOcrConfig};
+use cad_sidecar::{detect_exploded_stroke_text, ExplodedStrokeDiagnosis, StrokeOcrConfig};
 use cad_standards::{
     check_document_against_standards_with_metrics, extract_document_layer_states,
     load_standards_from_file, load_standards_from_toml_file, read_dst_database, read_las_file,
@@ -303,23 +303,7 @@ pub struct AuditNativeOpts<'a> {
     pub dwg_path: Option<&'a Path>,
     pub standards_path: Option<&'a str>,
     pub layer_state_path: Option<&'a str>,
-    pub lisp_expr: Option<&'a str>,
     pub accore_plugin_path: Option<&'a str>,
-}
-
-/// Strongly-typed AutoLISP probe result serialized as `"lisp_probe"`.
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum LispProbeOut {
-    Ok {
-        ok: bool,
-        value: Value,
-        steps_used: usize,
-    },
-    Err {
-        ok: bool,
-        error: String,
-    },
 }
 
 /// Strongly-typed database integrity summary serialized as `"db_integrity"`.
@@ -350,14 +334,12 @@ pub struct AuditNativeEnrichments {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layer_state_audit: Option<LayerStateValidationReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lisp_probe: Option<LispProbeOut>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub accore_plugin: Option<Value>,
     pub db_integrity: DbIntegritySummary,
     pub overlapping_block_duplicates: OverlappingBlockDuplicatesSummary,
 }
 
-/// Build strongly-typed `standards_audit`, `layer_state_audit`, `lisp_probe`, `accore_plugin`,
+/// Build strongly-typed `standards_audit`, `layer_state_audit`, `accore_plugin`,
 /// `db_integrity`, and `overlapping_block_duplicates` enrichments for `audit`.
 pub fn build_audit_native_enrichments(
     doc: &CadDocument,
@@ -403,22 +385,6 @@ pub fn build_audit_native_enrichments(
     } else {
         None
     };
-
-    let lisp_probe = opts
-        .lisp_expr
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|expr| match eval_autolisp(doc, expr) {
-            Ok(rep) => LispProbeOut::Ok {
-                ok: true,
-                value: rep.value.to_json(),
-                steps_used: rep.steps_used,
-            },
-            Err(err) => LispProbeOut::Err {
-                ok: false,
-                error: err.to_string(),
-            },
-        });
 
     let accore_plugin = if let Some(plugin) = opts
         .accore_plugin_path
@@ -489,7 +455,6 @@ pub fn build_audit_native_enrichments(
     Ok(AuditNativeEnrichments {
         standards_audit,
         layer_state_audit,
-        lisp_probe,
         accore_plugin,
         db_integrity,
         overlapping_block_duplicates,

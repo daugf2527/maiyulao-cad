@@ -55,7 +55,7 @@ def test_cjk_and_multiline_labels_json_cli(tmp_path: Path):
     res = subprocess.run(
         [
             str(BIN),
-            "crop",
+            "render",
             str(dxf),
             "-o",
             str(jpg),
@@ -100,7 +100,7 @@ def test_optional_real_cjk_dwg_labels_json_coverage(tmp_path: Path):
     subprocess.run(
         [
             str(BIN),
-            "crop",
+            "render",
             str(OPTIONAL_CJK_DWG),
             "-o",
             str(jpg),

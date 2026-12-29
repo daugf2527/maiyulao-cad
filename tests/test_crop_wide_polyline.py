@@ -26,7 +26,7 @@ def _binary():
 
 def _crop_cli(binary, drawing, bbox, out):
     return json.loads(subprocess.check_output(
-        [binary, "crop", str(drawing), "--out", str(out), "--layout", "Model",
+        [binary, "render", str(drawing), "--out", str(out), "--layout", "Model",
          "--no-rotate", "--max-px", "480", f"--bbox={','.join(map(str, bbox))}", "--json"],
         timeout=30,
     ))
