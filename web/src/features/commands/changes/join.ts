@@ -12,8 +12,15 @@ export function join(entities: Entity[]): Outcome {
   const ends = new Map<Entity, [Point, Point]>()
   for (const entity of entities) {
     const [part] = entity.parts
-    if (!JOINS.has(entity.etype) || !part || part.closed || part.points.length < 2) return problem('EDIT_JOIN')
-    ends.set(entity, [toPoint(part.points[0]!), toPoint(part.points.at(-1)!)])
+    if (!JOINS.has(entity.etype) || !part || part.closed) return problem('EDIT_JOIN')
+    const fp = part.flatPoints
+    if (fp && fp.length >= 4) {
+      ends.set(entity, [{ x: fp[0]!, y: fp[1]! }, { x: fp[fp.length - 2]!, y: fp[fp.length - 1]! }])
+    } else if (part.points.length >= 2) {
+      ends.set(entity, [toPoint(part.points[0]!), toPoint(part.points.at(-1)!)])
+    } else {
+      return problem('EDIT_JOIN')
+    }
   }
   const points = [...ends.values()].flat()
   const [xs, ys] = [points.map((p) => p.x), points.map((p) => p.y)]

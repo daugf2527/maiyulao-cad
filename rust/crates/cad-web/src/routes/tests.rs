@@ -23,8 +23,8 @@ impl WebCadBackend for StubBackend {
     fn layer_table(&self, _doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
         Ok(json!([]))
     }
-    fn properties(&self, _doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
-        Ok(json!({ "showWeights": false, "lineTypes": [], "dimStyles": [], "dimStyle": "", "own": {} }))
+    fn properties(&self, _doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        Ok(json!({ "layout": layout, "showWeights": false, "lineTypes": [], "dimStyles": [], "dimStyle": "", "own": {} }))
     }
     fn measure(&self, _doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
         for _ in 0..80 {
@@ -321,6 +321,19 @@ fn end_to_end_http_session_guard_upload_drawing_and_disconnect_cancel() {
     let (st, _, body) = send_raw_http(addr, snap_req.as_bytes());
     assert_eq!(st, 200);
     assert_eq!(body, vec![1, 2, 3, 4]);
+
+    // /properties must isolate caches by layout
+    let p_model_req = format!(
+        "GET /api/docs/{doc_id}/properties?layout=Model HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    let p_lay1_req = format!(
+        "GET /api/docs/{doc_id}/properties?layout=Layout1 HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    let (st1, _, b1) = send_raw_http(addr, p_model_req.as_bytes());
+    let (st2, _, b2) = send_raw_http(addr, p_lay1_req.as_bytes());
+    assert_eq!((st1, st2), (200, 200));
+    assert_eq!(serde_json::from_slice::<Value>(&b1).unwrap()["layout"], "Model");
+    assert_eq!(serde_json::from_slice::<Value>(&b2).unwrap()["layout"], "Layout1");
 
     // Disconnect watcher cancels slow /measure call when client sends TCP FIN
     let mut abort_stream = TcpStream::connect(addr).unwrap();

@@ -825,6 +825,49 @@ fn severity_rank(sev: &str) -> u8 {
     }
 }
 
+/// Bound unitless multi-sheet `sheet_diag` to local feature scale derived from texts and P90
+/// dimension spans so distant drawing islands do not explode R-tree query windows or tolerances.
+fn effective_dim_scale_ctx(dims: &[DimGeomRecord], scale_ctx: &ScaleContext) -> ScaleContext {
+    if scale_ctx.insunits_to_mm.is_some() {
+        return *scale_ctx;
+    }
+    let mut spans: Vec<f64> = dims
+        .iter()
+        .map(|d| d.measured_cad)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    let p90_span = if spans.is_empty() {
+        0.0
+    } else {
+        spans.sort_by(f64::total_cmp);
+        spans[(spans.len() * 9 / 10).min(spans.len() - 1)]
+    };
+    let text_synthesized = p90_span > 0.0
+        && scale_ctx.sheet_diag > p90_span * 50.0
+        && (scale_ctx.median_text_h - scale_ctx.sheet_diag * 0.004).abs()
+            <= scale_ctx.sheet_diag * 1e-9;
+    let text_cap = if text_synthesized {
+        0.0
+    } else {
+        scale_ctx.median_text_h * 500.0
+    };
+    let feature_diag_cap = text_cap.max(p90_span * 12.0);
+    if feature_diag_cap.is_finite()
+        && feature_diag_cap > 0.0
+        && feature_diag_cap < scale_ctx.sheet_diag
+    {
+        let ratio = feature_diag_cap / scale_ctx.sheet_diag;
+        return ScaleContext {
+            sheet_w: scale_ctx.sheet_w * ratio,
+            sheet_h: scale_ctx.sheet_h * ratio,
+            sheet_diag: feature_diag_cap,
+            median_text_h: scale_ctx.median_text_h.min(feature_diag_cap * 0.05),
+            ..*scale_ctx
+        };
+    }
+    *scale_ctx
+}
+
 /// Run scale-adaptive dimension anchor snap and chain closure checks.
 pub(crate) fn run_dim_geom_audit(
     dims: &[DimGeomRecord],
@@ -837,8 +880,9 @@ pub(crate) fn run_dim_geom_audit(
         return DimGeomAuditResult::default();
     }
 
-    let anchor_out = audit_dim_anchors(dims, scene, active_space, norm_bbox, scale_ctx);
-    let chain_out = audit_dim_chains(dims, scale_ctx);
+    let eff_ctx = effective_dim_scale_ctx(dims, scale_ctx);
+    let anchor_out = audit_dim_anchors(dims, scene, active_space, norm_bbox, &eff_ctx);
+    let chain_out = audit_dim_chains(dims, &eff_ctx);
 
     DimGeomAuditResult {
         anchor_anomalies: anchor_out.0,
@@ -2005,5 +2049,44 @@ mod tests {
                 anom.axis_drift_cad
             );
         }
+    }
+
+    #[test]
+    fn test_multi_sheet_unitless_canvas_isolates_local_sheet_scale() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 0; // unitless multi-sheet canvas
+
+        // Sheet A at origin with a 22.5-unit drifted anchor on the partition wall
+        doc.add_entity(make_rect_poly(0.0, 0.0, 75.0, 10000.0, "WALL"))
+            .unwrap();
+        doc.add_entity(make_rect_poly(75.0, 1155.0, 500.0, 1230.0, "WALL"))
+            .unwrap();
+        doc.add_entity(make_vdim(75.0, 0.0, 1230.0, -400.0)).unwrap();
+        doc.add_entity(make_vdim(75.0, 0.0, 1207.5, -600.0)).unwrap();
+
+        // Distant Sheet B 20M units away (inflates global sheet_diag to ~20M)
+        let ox = 20_000_000.0;
+        doc.add_entity(make_rect_poly(ox, 0.0, ox + 75.0, 10000.0, "WALL"))
+            .unwrap();
+        doc.add_entity(make_rect_poly(ox + 75.0, 1155.0, ox + 500.0, 1230.0, "WALL"))
+            .unwrap();
+        doc.add_entity(make_vdim(ox + 75.0, 0.0, 1230.0, ox - 400.0))
+            .unwrap();
+
+        let out = audit_doc(&doc, "Model", false).unwrap();
+        assert_eq!(
+            out.dim_anchor_anomalies.len(),
+            1,
+            "expected only the 22.5-unit drifted anchor on Sheet A, got {:?}",
+            out.dim_anchor_anomalies
+        );
+        let anom = &out.dim_anchor_anomalies[0];
+        assert_eq!(anom.kind, "anchor_snap_drift");
+        assert_eq!(anom.anchor_which, "defpoint2");
+        assert!(
+            anom.axis_drift_cad.is_some_and(|d| (d - 22.5).abs() < 0.5),
+            "expected +22.5 drift, got {:?}",
+            anom.axis_drift_cad
+        );
     }
 }

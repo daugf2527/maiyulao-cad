@@ -16,8 +16,8 @@ use cad_kernel::request_ctx::request_cancelled;
 use cad_runtime::runtime_config::RuntimeConfig;
 use cad_scene_ir::cache_version::FileVersion;
 use cad_scene_ir::scene_ir::{
-    build_web_sheet_index, extract_web_layer_table, extract_web_sheet_properties, PageCursor,
-    QueryCountsOpts, QueryExecOpts, QueryPage, SceneQueryFilter, WebSheetIndex,
+    build_web_sheet_index, extract_web_layer_table, extract_web_sheet_properties_filtered,
+    PageCursor, QueryCountsOpts, QueryExecOpts, QueryPage, SceneQueryFilter, WebSheetIndex,
 };
 use cad_web::{
     start_server, ShutdownTrigger, WebBinaryFile, WebCadBackend, WebDrawingSvg, WebExportKind,
@@ -52,6 +52,10 @@ use crate::{
 };
 
 const MAX_WEB_SHEET_CACHE: usize = 8;
+const MAX_WEB_PINNED_SCENES: usize = 1;
+const MAX_PINNED_SCENE_ENTITIES: usize = 250_000;
+const WEB_FAST_INSPECT_FIELDS: &str = "doc_id,active_layout,layouts,other_layouts,visible_entities,bbox,probe,texts,missing_shx_fonts,xrefs,needs_oda_fallback,oda_fallback_reason";
+const WEB_INFO_INSPECT_FIELDS: &str = "doc_id,active_layout,layouts,other_layouts,visible_entities,bbox,probe,texts,title_block,design_notes,native_tables,missing_shx_fonts,xrefs,needs_oda_fallback,oda_fallback_reason";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -80,9 +84,18 @@ struct CachedSheetEntry {
     index: Arc<WebSheetIndex>,
 }
 
+struct PinnedWebScene {
+    file: PathBuf,
+    layout: String,
+    version: FileVersion,
+    scene: Arc<cad_scene_ir::scene_ir::NormalizedScene>,
+}
+
 /// Pure-Rust in-process [`WebCadBackend`] wired directly into L1..L5 CAD engines.
 pub struct NativeWebBackend {
     sheet_cache: Mutex<VecDeque<CachedSheetEntry>>,
+    pinned_scenes: Mutex<VecDeque<PinnedWebScene>>,
+    scene_locks: cad_scene_ir::cache_version::KeyLocks,
 }
 
 impl Default for NativeWebBackend {
@@ -95,18 +108,80 @@ impl NativeWebBackend {
     pub fn new() -> Self {
         Self {
             sheet_cache: Mutex::new(VecDeque::with_capacity(MAX_WEB_SHEET_CACHE)),
+            pinned_scenes: Mutex::new(VecDeque::with_capacity(MAX_WEB_PINNED_SCENES)),
+            scene_locks: cad_scene_ir::cache_version::KeyLocks::new(),
         }
+    }
+
+    fn resolve_and_pin_scene(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+    ) -> Result<(String, Arc<cad_scene_ir::scene_ir::NormalizedScene>), CadError> {
+        ensure_not_cancelled()?;
+        let file = path_str(doc_path)?;
+        let (cached, _, version) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+        let (resolved, _, _, _) =
+            cad_scene_ir::geometry_core::resolve_active_layout(&cached.doc, layout, cached.layer_states())
+                .map_err(|e| CadError::from_message(&e))?;
+        let key_lock = self.scene_locks.acquire(&format!("{}:{resolved}", doc_path.display()));
+        let _guard = cad_scene_ir::cache_version::wait_for_key(&key_lock).map_err(CadError::from)?;
+        {
+            let mut guard = self.pinned_scenes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard
+                .iter()
+                .position(|e| e.file == doc_path && e.layout == resolved && e.version.same_content(version))
+            {
+                if let Some(hit) = guard.remove(pos) {
+                    let scene = Arc::clone(&hit.scene);
+                    guard.push_back(hit);
+                    doc_loader::record_request_scene(file, &resolved, true, &scene);
+                    if resolved != layout {
+                        doc_loader::record_request_scene(file, layout, true, &scene);
+                    }
+                    return Ok((resolved, scene));
+                }
+            }
+        }
+        ensure_not_cancelled()?;
+        let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, &resolved, true)
+            .map_err(CadError::from)?;
+        doc_loader::record_request_scene(file, &resolved, true, &scene);
+        if resolved != layout {
+            doc_loader::record_request_scene(file, layout, true, &scene);
+        }
+        let max_bytes = RuntimeConfig::from_env().working_set_bytes().saturating_mul(2) / 3;
+        let est = scene.entities.len().saturating_mul(1024);
+        if est <= max_bytes {
+            let mut guard = self.pinned_scenes.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|e| !(e.file == doc_path && e.layout == resolved));
+            while guard.len() >= MAX_WEB_PINNED_SCENES {
+                if let Some(pos) = guard.iter().position(|e| e.file != doc_path) {
+                    guard.remove(pos);
+                } else {
+                    guard.pop_front();
+                }
+            }
+            guard.push_back(PinnedWebScene {
+                file: doc_path.to_path_buf(),
+                layout: resolved.clone(),
+                version,
+                scene: Arc::clone(&scene),
+            });
+        }
+        Ok((resolved, scene))
     }
 
     fn sheet_index(&self, doc_path: &Path, layout: &str) -> Result<Arc<WebSheetIndex>, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
         let (_cached, _, version) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+        let (resolved, scene) = self.resolve_and_pin_scene(doc_path, layout)?;
         {
             let mut guard = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard
                 .iter()
-                .position(|e| e.file == doc_path && e.layout == layout && e.version == version)
+                .position(|e| e.file == doc_path && e.layout == resolved && e.version.same_content(version))
             {
                 if let Some(hit) = guard.remove(pos) {
                     let index = Arc::clone(&hit.index);
@@ -116,20 +191,27 @@ impl NativeWebBackend {
             }
         }
         ensure_not_cancelled()?;
-        let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, layout, true)
-            .map_err(CadError::from)?;
         let index = build_web_sheet_index(&scene)?;
         let mut guard = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|e| !(e.file == doc_path && e.layout == layout));
+        guard.retain(|e| !(e.file == doc_path && e.layout == resolved));
         if guard.len() >= MAX_WEB_SHEET_CACHE {
             guard.pop_front();
         }
+        let release_mega = scene.entities.len() > MAX_PINNED_SCENE_ENTITIES;
         guard.push_back(CachedSheetEntry {
             file: doc_path.to_path_buf(),
-            layout: layout.to_string(),
+            layout: resolved.clone(),
             version,
             index: Arc::clone(&index),
         });
+        drop(guard);
+        if release_mega {
+            let mut pinned = self.pinned_scenes.lock().unwrap_or_else(|e| e.into_inner());
+            pinned.retain(|e| !(e.file == doc_path && e.layout == resolved));
+            drop(pinned);
+            drop(scene);
+            cad_scene_ir::maybe_trim_heap(MAX_PINNED_SCENE_ENTITIES);
+        }
         Ok(index)
     }
 }
@@ -146,7 +228,7 @@ fn path_str(path: &Path) -> Result<&str, CadError> {
         .ok_or_else(|| CadError::invalid_args("path is not valid UTF-8"))
 }
 
-fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+fn inspect_in_request(doc_path: &Path, layout: &str, full_info: bool) -> Result<Value, CadError> {
     ensure_not_cancelled()?;
     let file = path_str(doc_path)?;
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
@@ -155,7 +237,13 @@ fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> 
         file,
         layout,
         auto_rotate: true,
-        fields: None,
+        fields: if layout.eq_ignore_ascii_case("all") {
+            None
+        } else if full_info {
+            Some(WEB_INFO_INSPECT_FIELDS)
+        } else {
+            Some(WEB_FAST_INSPECT_FIELDS)
+        },
         full: false,
         include_entities: false,
         include_occluded: false,
@@ -292,7 +380,7 @@ fn measure_in_request(
             layers: &[],
             layer_csv: None,
             min_area: 0.0,
-            include_vertices: true,
+            include_vertices: rooms,
             limit,
             unit: eff_unit,
             scale: eff_scale,
@@ -306,7 +394,7 @@ fn measure_in_request(
             active_layout: Some("all"),
             unit_name: None,
             region_bbox: None,
-            skip_block_enrichments: false,
+            skip_block_enrichments: true,
             unit_from_context,
             source_file: source_file.as_deref(),
             pack: &pack,
@@ -636,13 +724,25 @@ fn export_binary_file(doc_path: &Path, req: &WebExportRequest) -> Result<WebBina
 
 impl WebCadBackend for NativeWebBackend {
     fn inspect(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        self.inspect_with_detail(doc_path, layout, false)
+    }
+
+    fn inspect_with_detail(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        full_info: bool,
+    ) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || inspect_in_request(doc_path, layout))
+        with_request_layout_snapshot(file, layout, || inspect_in_request(doc_path, layout, full_info))
     }
 
     fn layers(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || layers_in_request(doc_path, layout))
+        with_request_layout_snapshot(file, layout, || {
+            let (resolved, _) = self.resolve_and_pin_scene(doc_path, layout)?;
+            layers_in_request(doc_path, &resolved)
+        })
     }
 
     fn layer_table(&self, doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
@@ -654,16 +754,26 @@ impl WebCadBackend for NativeWebBackend {
     }
 
     fn properties(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        self.properties_filtered(doc_path, layout, None)
+    }
+
+    fn properties_filtered(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        handles: Option<&[String]>,
+    ) -> Result<Value, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
         let (cached, _, _) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
-        serde_json::to_value(extract_web_sheet_properties(&cached, layout)?)
+        serde_json::to_value(extract_web_sheet_properties_filtered(&cached, layout, handles)?)
             .map_err(|e| CadError::runtime(format!("Failed serializing properties: {e}")))
     }
 
     fn measure(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
         with_request_layout_snapshot(file, layout, || {
+            let _ = self.resolve_and_pin_scene(doc_path, layout);
             measure_in_request(doc_path, layout, WebMeasureMode::Stats)
         })
     }
@@ -671,13 +781,22 @@ impl WebCadBackend for NativeWebBackend {
     fn rooms(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
         with_request_layout_snapshot(file, layout, || {
+            let _ = self.resolve_and_pin_scene(doc_path, layout);
             measure_in_request(doc_path, layout, WebMeasureMode::Rooms)
         })
     }
 
+    fn rooms_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+        let val = self.rooms(doc_path, layout)?;
+        Ok(Some(crate::web_binary_panels::encode_rooms_binary_v1(&val)?))
+    }
+
     fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout))
+        with_request_layout_snapshot(file, layout, || {
+            let _ = self.resolve_and_pin_scene(doc_path, layout);
+            audit_in_request(doc_path, layout)
+        })
     }
 
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError> {
@@ -685,6 +804,16 @@ impl WebCadBackend for NativeWebBackend {
         with_request_layout_snapshot(file, layout, || {
             measure_in_request(doc_path, layout, WebMeasureMode::Instances(block))
         })
+    }
+
+    fn instances_binary(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        block: &str,
+    ) -> Result<Option<Vec<u8>>, CadError> {
+        let val = self.instances(doc_path, layout, block)?;
+        Ok(Some(crate::web_binary_panels::encode_instances_binary_v1(&val)?))
     }
 
     fn search(&self, doc_path: &Path, layout: &str, text: &str) -> Result<Value, CadError> {
@@ -699,8 +828,16 @@ impl WebCadBackend for NativeWebBackend {
         bbox: [f64; 4],
         limit: usize,
     ) -> Result<Value, CadError> {
-        let index = self.sheet_index(doc_path, layout)?;
-        let res = index.query_at(bbox, limit)?;
+        self.pick_at_query(doc_path, cad_web::WebPickQuery { layout, bbox, limit, inside_only: false })
+    }
+
+    fn pick_at_query(
+        &self,
+        doc_path: &Path,
+        query: cad_web::WebPickQuery<'_>,
+    ) -> Result<Value, CadError> {
+        let index = self.sheet_index(doc_path, query.layout)?;
+        let res = index.query_at_ref(query.bbox, query.limit, query.inside_only)?;
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing picked entities: {e}")))
     }
@@ -712,9 +849,14 @@ impl WebCadBackend for NativeWebBackend {
         handles: &[String],
     ) -> Result<Value, CadError> {
         let index = self.sheet_index(doc_path, layout)?;
-        let res = index.query_handles(handles);
+        let res = index.query_handles_ref(handles);
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing handle entities: {e}")))
+    }
+
+    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+        let index = self.sheet_index(doc_path, layout)?;
+        Ok(Some(index.pick_binary()?.to_vec()))
     }
 
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
@@ -759,6 +901,45 @@ impl WebCadBackend for NativeWebBackend {
                 svg_bytes,
             }),
             Err(CadError::EmptyDrawing(msg)) => blank_model_svg_fallback(file, layout, msg),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn render_binary(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        theme: &str,
+    ) -> Result<Option<WebDrawingSvg>, CadError> {
+        ensure_not_cancelled()?;
+        let file = path_str(doc_path)?;
+        match crate::draw_binary::export_draw_binary_to_vec(&SvgExportMemOpts {
+            path: file,
+            layout,
+            auto_rotate: true,
+            theme,
+            bbox_override: None,
+            max_px: DEFAULT_SVG_MAX_PX,
+            ctb_path: None,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        }) {
+            Ok(Some((outcome, bytes))) => Ok(Some(WebDrawingSvg {
+                layout: outcome.layout,
+                width: outcome.width,
+                height: outcome.height,
+                bbox: outcome.bbox,
+                elements: outcome.elements_written,
+                can_order: true,
+                unseen: false,
+                svg_bytes: bytes,
+            })),
+            Ok(None) => Ok(None),
+            Err(CadError::EmptyDrawing(msg)) => {
+                let _ = blank_model_svg_fallback(file, layout, msg)?;
+                Ok(None)
+            }
             Err(err) => Err(err),
         }
     }

@@ -705,7 +705,18 @@ fn split_shells_share_area_inputs_with_reported_loops() {
         doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
         let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
         let sum = compute_closed_loops_with_all_opts(&scene, &[], None, None, false, false);
-        let region = prepare_model_region_contours(&scene, &[], &HashSet::new(), false, None, false);
+        let frozen = HashSet::new();
+        let region = prepare_model_region_contours(
+            &scene,
+            &[],
+            &RegionPrepOpts {
+                frozen_layers: &frozen,
+                include_nonplot_layers: false,
+                gap_tol: None,
+                include_occluded: false,
+            },
+            None,
+        );
         assert!(region.degraded_reasons.is_empty());
         assert_eq!(region.contours.len(), count);
         assert!(!sum.degraded && !sum.loops_incomplete);

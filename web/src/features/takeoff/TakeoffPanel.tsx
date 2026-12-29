@@ -17,16 +17,17 @@ const MODES: Mode[] = ['blocks', 'rooms', 'lengths']
 type Props = {
   docId: string
   layout: string
+  ready?: boolean
   block: string | null
   room: number | null
   onBlock: (name: string | null) => void
   onRoom: (room: Room | null) => void
 }
 
-export function TakeoffPanel({ docId, layout, block, room, onBlock, onRoom }: Props) {
+export function TakeoffPanel({ docId, layout, ready = true, block, room, onBlock, onRoom }: Props) {
   const { t, fmt } = useI18n()
   const [mode, setMode] = useState<Mode>('blocks')
-  const measure = useQuery(queries.measure(docId, layout))
+  const measure = useQuery({ ...queries.measure(docId, layout), enabled: ready })
   const change = (next: Mode) => {
     setMode(next)
     onBlock(null)

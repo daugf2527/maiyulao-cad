@@ -13,7 +13,7 @@ pub mod store;
 
 pub use backend::{
     map_cad_error, WebBinaryFile, WebCadBackend, WebDrawingSvg, WebError, WebExportKind,
-    WebExportRequest, WebNoteText,
+    WebExportRequest, WebNoteText, WebPickQuery,
 };
 pub use edit_ops::{is_handle, is_name, EditOutcome};
 pub use frame::picture_box;

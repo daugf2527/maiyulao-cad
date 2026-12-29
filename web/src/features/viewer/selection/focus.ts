@@ -54,13 +54,15 @@ export function marksFor({ focus, tab, side, diff, issues, instances, issueSize 
 const NONE: Entity[] = []
 export const selectionOf = (focus: Focus | null): Entity[] => (focus?.kind === 'entities' ? focus.entities : NONE)
 
+const entityKey = (entity: Entity) => (entity.space ? `${entity.space}\0${entity.handle_hex}` : entity.handle_hex)
+
 /** `toggle` is for fingers, which have no Shift key: a second tap takes the object out again. */
 export type Take = 'add' | 'remove' | 'replace' | 'toggle'
 export function select(focus: Focus | null, found: Entity[], units: Units, take: Take): Focus | null {
   const chosen = take === 'replace' ? NONE : selectionOf(focus)
   const without = (list: Entity[], other: Entity[]) => {
-    const handles = new Set(other.map((entity) => entity.handle_hex))
-    return list.filter((entity) => !handles.has(entity.handle_hex))
+    const keys = new Set(other.map(entityKey))
+    return list.filter((entity) => !keys.has(entityKey(entity)))
   }
   const added = without(found, chosen)
   const takesAway = take === 'remove' || (take === 'toggle' && added.length === 0)
