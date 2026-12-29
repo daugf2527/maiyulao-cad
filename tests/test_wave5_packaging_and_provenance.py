@@ -126,48 +126,72 @@ def test_all_tracked_fixtures_have_verified_sha256_and_permissive_provenance() -
     assert "tests/fixtures" not in pyproject_text
 
 
+# Exact per-job GITHUB_TOKEN scopes allowed above the read-only baseline (Issue #36).
+# ``actions: read`` is granted only to jobs that consume artifacts of *another*
+# release.yml run (REST ``GET /actions/runs/{id}[/artifacts]`` and
+# ``actions/download-artifact`` with ``run-id`` + ``github-token``), which GitHub
+# documents as requiring a token with ``actions:read``.
+ALLOWED_ELEVATED_JOB_PERMISSIONS: dict[str, dict[str, dict[str, str]]] = {
+    "release.yml": {
+        "publish-github-release": {"contents": "write"},
+        "publish-recovered-arm": {"contents": "write", "id-token": "write"},
+        "publish-pypi": {"contents": "read", "id-token": "write"},
+        "publish-recovered-python": {"contents": "read", "id-token": "write"},
+        "resolve-reuse": {"contents": "read", "actions": "read"},
+        "reuse-verified-artifacts": {"contents": "read", "actions": "read"},
+        "reuse-macos-arm64": {"contents": "read", "actions": "read"},
+        "sync-back": {"contents": "write"},
+        "publish-mcp-registry": {"contents": "read", "id-token": "write"},
+    },
+    "mcp-registry.yml": {
+        "publish-mcp-registry": {"contents": "read", "id-token": "write"},
+    },
+    "docker-publish.yml": {
+        "build": {"contents": "read", "packages": "write"},
+        "merge": {"contents": "read", "packages": "write"},
+    },
+    "ci.yml": {},
+    "nightly.yml": {},
+}
+
+READ_ONLY_PERMISSIONS = {"contents": "read"}
+
+
+def _workflow_permission_violations(
+    wf_name: str, data: dict, job_allow: dict[str, dict[str, str]]
+) -> list[str]:
+    """Return every least-privilege violation in one parsed workflow (empty list == compliant).
+
+    Allowlisted jobs must match their scopes *exactly* (no extra or broader scope);
+    every other job may only narrow to ``{contents: read}`` or inherit the top level.
+    Allowlist entries for jobs that no longer exist are reported as stale.
+    """
+    violations: list[str] = []
+    top = data.get("permissions")
+    if top != READ_ONLY_PERMISSIONS:
+        violations.append(f"{wf_name} top-level permissions must be strictly {READ_ONLY_PERMISSIONS}, got {top}")
+    jobs = data.get("jobs") or {}
+    for job_id, job_cfg in jobs.items():
+        perms = (job_cfg or {}).get("permissions")
+        if perms is None:
+            continue
+        expected = job_allow.get(job_id, READ_ONLY_PERMISSIONS)
+        if perms != expected:
+            kind = "unexpected permissions" if job_id in job_allow else "should not request elevated permissions:"
+            violations.append(f"{wf_name}:{job_id} {kind} {perms}, expected {expected}")
+    for job_id in sorted(set(job_allow) - set(jobs)):
+        violations.append(f"{wf_name}:{job_id} is allowlisted but no longer exists (stale elevated grant)")
+    return violations
+
+
 def test_workflow_least_privilege_permissions_and_checksum_publication() -> None:
     """Issue #36: workflow-level permissions must be read-only; release & CI downloads must verify SHA-256."""
     wf_dir = REPO_ROOT / ".github" / "workflows"
-    allowed_write_jobs = {
-        "release.yml": {
-            "publish-github-release": {"contents": "write"},
-            "publish-recovered-arm": {"contents": "write", "id-token": "write"},
-            "publish-pypi": {"contents": "read", "id-token": "write"},
-            "publish-recovered-python": {"contents": "read", "id-token": "write"},
-            "reuse-macos-arm64": {"contents": "read", "actions": "read"},
-            "sync-back": {"contents": "write"},
-            "publish-mcp-registry": {"contents": "read", "id-token": "write"},
-        },
-        "mcp-registry.yml": {
-            "publish-mcp-registry": {"contents": "read", "id-token": "write"},
-        },
-        "docker-publish.yml": {
-            "build": {"contents": "read", "packages": "write"},
-            "merge": {"contents": "read", "packages": "write"},
-        },
-        "ci.yml": {},
-        "nightly.yml": {},
-    }
-
-    for wf_name, job_allow in allowed_write_jobs.items():
-        wf_path = wf_dir / wf_name
-        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
-        assert data.get("permissions") == {"contents": "read"}, (
-            f"{wf_name} top-level permissions must be strictly {{'contents': 'read'}}, got {data.get('permissions')}"
-        )
-        for job_id, job_cfg in (data.get("jobs") or {}).items():
-            perms = job_cfg.get("permissions")
-            if perms is None:
-                continue
-            if job_id in job_allow:
-                assert perms == job_allow[job_id], (
-                    f"{wf_name}:{job_id} unexpected permissions {perms}, expected {job_allow[job_id]}"
-                )
-            else:
-                assert perms == {"contents": "read"}, (
-                    f"{wf_name}:{job_id} should not request elevated permissions: {perms}"
-                )
+    violations: list[str] = []
+    for wf_name, job_allow in ALLOWED_ELEVATED_JOB_PERMISSIONS.items():
+        data = yaml.safe_load((wf_dir / wf_name).read_text(encoding="utf-8"))
+        violations.extend(_workflow_permission_violations(wf_name, data, job_allow))
+    assert not violations, "\n".join(violations)
 
     release_txt = (wf_dir / "release.yml").read_text(encoding="utf-8")
     assert "### SHA-256 Checksums" in release_txt
@@ -181,6 +205,64 @@ def test_workflow_least_privilege_permissions_and_checksum_publication() -> None
     nightly_txt = (wf_dir / "nightly.yml").read_text(encoding="utf-8")
     assert "ODA_APPIMAGE_SHA256" in nightly_txt
     assert "sha256sum -c -" in nightly_txt
+
+
+def _release_workflow() -> dict:
+    return yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+
+
+def test_actions_read_is_granted_only_to_cross_run_artifact_consumers() -> None:
+    """Every job holding ``actions: read`` must actually read another run's artifacts, and nothing else may hold it."""
+    jobs = _release_workflow()["jobs"]
+    holders = {j for j, cfg in jobs.items() if (cfg.get("permissions") or {}).get("actions")}
+    assert holders == {"resolve-reuse", "reuse-verified-artifacts", "reuse-macos-arm64"}
+    for job_id in holders:
+        perms = jobs[job_id]["permissions"]
+        assert perms["actions"] == "read", f"{job_id} must never get actions: {perms['actions']}"
+        assert all(v == "read" for v in perms.values()), f"{job_id} must be read-only: {perms}"
+        steps = jobs[job_id].get("steps") or []
+        cross_run_download = any(
+            str(st.get("uses", "")).startswith("actions/download-artifact@")
+            and "run-id" in (st.get("with") or {})
+            and "github-token" in (st.get("with") or {})
+            for st in steps
+        )
+        runs_api = any("/actions/runs/" in str(st.get("run", "")) for st in steps)
+        assert cross_run_download or runs_api, f"{job_id} holds actions: read without any cross-run artifact access"
+
+
+@pytest.mark.parametrize(
+    ("job_id", "perms", "needle"),
+    [
+        # broader scope than allowlisted on a reuse job
+        ("resolve-reuse", {"contents": "read", "actions": "write"}, "unexpected permissions"),
+        # write escalation piggy-backing on the reuse job
+        ("reuse-verified-artifacts", {"contents": "write", "actions": "read"}, "unexpected permissions"),
+        # an allowlisted job silently dropping/changing its scope set is also a drift
+        ("resolve-reuse", {"contents": "read"}, "unexpected permissions"),
+        # a non-allowlisted job quietly acquiring actions: read
+        ("build-linux", {"contents": "read", "actions": "read"}, "should not request elevated permissions"),
+        # empty mapping is not the declared read-only baseline either
+        ("build-sdist", {}, "should not request elevated permissions"),
+    ],
+)
+def test_permission_gate_rejects_scope_drift(job_id: str, perms: dict, needle: str) -> None:
+    data = _release_workflow()
+    data["jobs"][job_id]["permissions"] = perms
+    violations = _workflow_permission_violations("release.yml", data, ALLOWED_ELEVATED_JOB_PERMISSIONS["release.yml"])
+    assert any(job_id in v and needle in v for v in violations), violations
+
+
+def test_permission_gate_accepts_current_workflow_and_flags_stale_or_top_level_drift() -> None:
+    data = _release_workflow()
+    allow = ALLOWED_ELEVATED_JOB_PERMISSIONS["release.yml"]
+    assert _workflow_permission_violations("release.yml", data, allow) == []
+
+    removed = dict(data, jobs={k: v for k, v in data["jobs"].items() if k != "resolve-reuse"})
+    assert any("stale elevated grant" in v for v in _workflow_permission_violations("release.yml", removed, allow))
+
+    elevated_top = dict(data, permissions={"contents": "read", "actions": "read"})
+    assert any("top-level" in v for v in _workflow_permission_violations("release.yml", elevated_top, allow))
 
 
 def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Path) -> None:
