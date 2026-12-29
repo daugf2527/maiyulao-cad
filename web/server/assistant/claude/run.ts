@@ -1,7 +1,6 @@
 // The options follow Kinemate, packages/ai/src/claude/run.ts. Copyright 2026 Yi Xian and Kinemate contributors.
 // Licensed under the Apache License, Version 2.0. See LICENSE-APACHE in this folder. Changed: talks to the program
 // directly instead of through the Agent SDK.
-import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
@@ -12,7 +11,7 @@ import { AiError, type Adapter, type Turn } from '../adapter.ts'
 import { linesOf } from '../lines.ts'
 import { cleanEnvironment, serviceHost } from './environment.ts'
 import { listModels } from './models.ts'
-import { askProgram, findClaude, startProgram, stopProgram } from './program.ts'
+import { askProgram, findClaude, startProgram, startTidying, stopProgram } from './program.ts'
 import { quietClock } from './quietClock.ts'
 import { problemOf, Reader, SEARCH, SERVER, toolName } from './reader.ts'
 
@@ -147,9 +146,7 @@ function forget(folder: string) {
     return
   }
   // On its own and started at once, because the helper may be stopping now. The folder may be gone before it reads the name.
-  spawn(used, ['purge', '--yes', place], { env: cleanEnvironment(), cwd: os.homedir(), stdio: 'ignore', detached: true, windowsHide: true })
-    .on('error', () => {})
-    .unref()
+  startTidying(used, ['purge', '--yes', place], { env: cleanEnvironment(), cwd: os.homedir() })
 }
 
 export const claude: Adapter = { status, answer, forget }

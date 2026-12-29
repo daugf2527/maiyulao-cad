@@ -12,7 +12,12 @@ const temp = mkdtempSync(path.join(tmpdir(), 'run-test-'))
 const LOG = path.join(temp, 'log')
 Object.assign(process.env, { STAND_IN_LOG: LOG, MAIYULAO_CLAUDE_BIN: fileURLToPath(new URL('../testing/claude.mjs', import.meta.url)), CLAUDE_CONFIG_DIR: temp })
 const { claude } = await import('./run.ts')
-after(() => rmSync(temp, { recursive: true, force: true }))
+const { programsGone } = await import('./program.ts')
+// What tidies up after a chat writes into the log until it is gone, so the folder goes only after it.
+after(async () => {
+  await programsGone()
+  rmSync(temp, { recursive: true, force: true })
+})
 
 test('a chat can be forgotten also when its folder is deleted at the same time', async () => {
   const tools = await openDoor([])

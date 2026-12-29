@@ -8,13 +8,13 @@ use serde_json::{json, Value};
 use std::fmt::Write as _;
 
 use super::decompiler::{
-    fmt_num, js_str, quantize_for_fmt, sanitize_single_line_text, Appearance,
+    fmt_num, fmt_num_roundtrip, js_str, finite_parameter, sanitize_single_line_text, Appearance,
 };
 use crate::drawing::{accepts_hatch_boundary, accepts_hatch_gradient};
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
-    let qx = quantize_for_fmt(x)?;
-    let qy = quantize_for_fmt(y)?;
+    let qx = finite_parameter(x)?;
+    let qy = finite_parameter(y)?;
     Some(format!("[{}, {}]", fmt_num(qx), fmt_num(qy)))
 }
 
@@ -259,7 +259,7 @@ pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Resul
         return Ok(String::new());
     }
     if cw.is_finite() && cw.abs() > THIN {
-        let w = quantize_for_fmt(cw.abs()).ok_or(())?;
+        let w = finite_parameter(cw.abs()).ok_or(())?;
         return Ok(format!(", width: {}", fmt_num(w)));
     }
     if lp.vertices.iter().all(|v| v.start_width.abs() <= THIN && v.end_width.abs() <= THIN) {
@@ -273,8 +273,8 @@ pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Resul
     }
     let mut pairs = Vec::with_capacity(lp.vertices.len());
     for v in &lp.vertices {
-        let s = quantize_for_fmt(v.start_width.abs()).ok_or(())?;
-        let e = quantize_for_fmt(v.end_width.abs()).ok_or(())?;
+        let s = finite_parameter(v.start_width.abs()).ok_or(())?;
+        let e = finite_parameter(v.end_width.abs()).ok_or(())?;
         pairs.push(format!("[{}, {}]", fmt_num(s), fmt_num(e)));
     }
     Ok(format!(", widths: [{}]", pairs.join(", ")))
@@ -304,6 +304,40 @@ fn js_opts(opts: &Value, stroke: &str) -> String {
     }
 }
 
+/// The `startParamRad`/`endParamRad` options that redraw the parameter span
+/// `[start, end]` exactly.
+///
+/// A complete turn is judged by the kernel's own rule (`positive_sweep`), the
+/// same one `entities()`, `measure` and the area code use, so the decompiler
+/// never disagrees with them about what is closed. A full ellipse starting at
+/// parameter 0 is the `cad.Drawing` default and writes no parameters at all;
+/// one that starts elsewhere keeps its start and spans exactly `start + TAU`.
+/// Every other span is written with round-trip exact numbers, so a near-full
+/// open arc stays open and a closed one never decays into an arc (#878).
+pub(super) fn ellipse_param_opts(start: f64, end: f64) -> Option<String> {
+    use std::f64::consts::TAU;
+    if !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    if cad_kernel::transform::positive_sweep(start, end) == Some(TAU) {
+        let s0 = start.rem_euclid(TAU);
+        let s0 = if s0 >= TAU { 0.0 } else { s0 };
+        if s0 == 0.0 {
+            return Some(String::new());
+        }
+        return Some(format!(
+            ", startParamRad: {}, endParamRad: {}",
+            fmt_num_roundtrip(s0)?,
+            fmt_num_roundtrip(s0 + TAU)?
+        ));
+    }
+    Some(format!(
+        ", startParamRad: {}, endParamRad: {}",
+        fmt_num_roundtrip(start)?,
+        fmt_num_roundtrip(end)?
+    ))
+}
+
 /// An ELLIPSE keeps its center and major axis in WCS, but a mirrored -Z normal
 /// runs its parameters clockwise in plan view: the point at `t` is the +Z
 /// point at `-t`. Such an ellipse is written as the +Z one over `[-end, -start]`.
@@ -324,12 +358,11 @@ fn emit_ellipse(
     let invalid = "Ellipse(invalid)";
     let center = fmt_pt(el.center.x, el.center.y).ok_or(invalid)?;
     let major = fmt_pt(el.major_axis.x, el.major_axis.y).ok_or(invalid)?;
-    let ratio = quantize_for_fmt(el.minor_axis_ratio).ok_or(invalid)?;
+    let ratio = finite_parameter(el.minor_axis_ratio).ok_or(invalid)?;
     if ratio <= 0.0 || ratio > 1.0 {
         return Err(invalid);
     }
-    let sp = quantize_for_fmt(start).ok_or(invalid)?;
-    let ep = quantize_for_fmt(end).ok_or(invalid)?;
+    let params = ellipse_param_opts(start, end).ok_or(invalid)?;
     let rec = json!({
         "handle": handle,
         "type": "ellipse",
@@ -341,12 +374,10 @@ fn emit_ellipse(
         "end_parameter": end,
     });
     let line = format!(
-        "{}.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {}{}{} }});",
+        "{}.ellipse({center}, {major}, {}, {{ layer: {}{params}{}{} }});",
         style.target,
         fmt_num(ratio),
         js_str(safe_layer),
-        fmt_num(sp),
-        fmt_num(ep),
         Appearance::new(&el.common, style.color).js(),
         style.stroke
     );
@@ -371,7 +402,7 @@ fn emit_spline(
     {
         let mut cps: Vec<[f64; 2]> = Vec::with_capacity(sp.control_points.len());
         for p in &sp.control_points {
-            cps.push([quantize_for_fmt(p.x)?, quantize_for_fmt(p.y)?]);
+            cps.push([finite_parameter(p.x)?, finite_parameter(p.y)?]);
         }
         if cps.windows(2).all(|w| w[0] == w[1]) {
             return None;
@@ -440,14 +471,14 @@ fn emit_multileader(
     let color_opt = Appearance::new(&ml.common, style.color).js();
     let receiver = style.target;
     let root = ml.context.leader_roots.first().ok_or("MultiLeader(no_root)")?;
-    let qax = quantize_for_fmt(ml.context.content_base_point.x).ok_or("MultiLeader(invalid)")?;
-    let qay = quantize_for_fmt(ml.context.content_base_point.y).ok_or("MultiLeader(invalid)")?;
+    let qax = finite_parameter(ml.context.content_base_point.x).ok_or("MultiLeader(invalid)")?;
+    let qay = finite_parameter(ml.context.content_base_point.y).ok_or("MultiLeader(invalid)")?;
     let at = [ml.context.content_base_point.x, ml.context.content_base_point.y];
     let mut tips: Vec<[f64; 2]> = Vec::new();
     for ln in &root.lines {
         if let Some(p) = ln.points.first() {
-            let qpx = quantize_for_fmt(p.x).ok_or("MultiLeader(invalid)")?;
-            let qpy = quantize_for_fmt(p.y).ok_or("MultiLeader(invalid)")?;
+            let qpx = finite_parameter(p.x).ok_or("MultiLeader(invalid)")?;
+            let qpy = finite_parameter(p.y).ok_or("MultiLeader(invalid)")?;
             if [qpx, qpy] != [qax, qay] {
                 tips.push([p.x, p.y]);
             }
@@ -461,7 +492,7 @@ fn emit_multileader(
     if text.contains(['\\', '{', '}']) {
         return Err("MultiLeader(formatted_text)");
     }
-    let h = quantize_for_fmt(ml.context.text_height)
+    let h = finite_parameter(ml.context.text_height)
         .filter(|&v| v > 0.0)
         .ok_or("MultiLeader(invalid_height)")?;
     let tips_js = fmt_pts(&tips).ok_or("MultiLeader(invalid)")?;

@@ -41,10 +41,25 @@ export async function findClaude(env: NodeJS.ProcessEnv = process.env, home = os
   return null
 }
 
-const running = new Set<ChildProcess>()
-function remember(child: ChildProcess) {
-  running.add(child)
-  child.once('close', () => running.delete(child))
+/** Every program that this helper started, until it is gone. Until then it may still write into its folders. */
+const running = new Map<ChildProcess, Promise<void>>()
+/** Programs that only tidy up after a chat. They end by themselves, and are never stopped. */
+const tidying = new Set<ChildProcess>()
+
+function remember(child: ChildProcess, tidy = false) {
+  const gone = new Promise<void>((resolve) => {
+    const leave = () => {
+      running.delete(child)
+      tidying.delete(child)
+      resolve()
+    }
+    // Its output is read to the end before this, so nothing that it said is lost.
+    child.once('close', leave)
+    // One that never started has no output to wait for.
+    child.once('error', () => child.pid === undefined && leave())
+  })
+  running.set(child, gone)
+  if (tidy) tidying.add(child)
 }
 
 /** Runs it for a short question about itself. Gives what it printed, also when it ended with an error. */
@@ -52,6 +67,17 @@ export function askProgram(program: string, args: string[], env: Record<string, 
   return new Promise((resolve) => {
     remember(execFile(program, args, { env, timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, cwd: os.tmpdir() }, (_error, stdout) => resolve(stdout)))
   })
+}
+
+/**
+ * On its own and not waited for by the helper's own end, so that it can finish after the helper stopped. Until then
+ * `programsGone` knows of it, because it can still write where the chat was.
+ */
+export function startTidying(program: string, args: string[], options: { cwd: string; env: Record<string, string> }) {
+  const child = spawn(program, args, { ...options, stdio: 'ignore', detached: true, windowsHide: true })
+  child.on('error', () => {})
+  child.unref()
+  remember(child, true)
 }
 
 export function startProgram(program: string, args: string[], options: { cwd: string; env: Record<string, string> }) {
@@ -72,7 +98,15 @@ export async function stopProgram(child: ChildProcess) {
   clearTimeout(timer)
 }
 
-/** At once, for when the helper itself stops. */
+/** At once, for when the helper itself stops. Those that tidy up go on. */
 export function killPrograms() {
-  for (const child of running) killGroup(child, 'SIGKILL')
+  for (const child of running.keys()) if (!tidying.has(child)) killGroup(child, 'SIGKILL')
 }
+
+/** Ends when no program that was started until then, or while it waits, is there any more. */
+export async function programsGone() {
+  while (running.size > 0) await Promise.all(running.values())
+}
+
+/** The programs that are still there, for a message about what did not stop. */
+export const programsLeft = () => [...running.keys()].map(({ pid }) => pid)
