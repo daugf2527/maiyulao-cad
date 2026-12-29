@@ -1071,7 +1071,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     // Reuse unified scene_ir loop + NonZero i_overlay engine (guarantees C: measure == loops == audit).
     // On explicit PaperSpace layouts, isolate native paper geometry from viewport model geometry via
     // `compute_paperspace_measure_breakdown` so paper units and model units are NEVER summed together.
-    let is_paper_layout = !raw_layout.eq_ignore_ascii_case("Model");
+    let is_paper_layout = !scene.is_model_space;
     let (paper_space_breakdown, loop_summary) = if is_paper_layout {
         let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(
             doc, &raw_layout, &scene, layers, bbox_filter, false, false, None, None, gap_tol_opt,
