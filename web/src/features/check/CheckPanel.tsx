@@ -1,8 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { CircleCheckIcon } from 'lucide-react'
 import { useI18n } from '../../i18n/useI18n'
-import type { Messages } from '../../i18n/en'
-import { size } from '../../lib/format'
+import { dimensionDifference, size } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import type { Audit, DimIssue } from '../../lib/types'
 import { SaveButton } from '../../ui/Buttons'
@@ -49,7 +48,7 @@ function Findings({ data, active, saving, onIssue, onSave }: Omit<Props, 'docId'
           >
             <span className="flex justify-between gap-3 text-xs">
               <span className="text-muted">{t.check.sizeOn(issue.handle)}</span>
-              <span className="font-medium text-warn">{difference(issue, unit, t.check)}</span>
+              <span className="font-medium text-warn">{dimensionDifference(issue, unit, t.check)}</span>
             </span>
             <span className="mt-1.5 grid grid-cols-2 gap-3">
               <Value name={t.check.written} value={issue.shown} />
@@ -121,10 +120,3 @@ const Value = ({ name, value }: { name: string; value: string }) => (
     <span className="truncate font-mono text-sm text-ink">{value}</span>
   </span>
 )
-
-function difference(issue: DimIssue, unit: string, check: Messages['check']): string {
-  if (issue.parsed_shown === undefined) return check.byHand
-  const gap = issue.parsed_shown - issue.measured_cad
-  const by = size(Math.abs(gap), unit)
-  return gap > 0 ? check.tooLong(by) : check.tooShort(by)
-}

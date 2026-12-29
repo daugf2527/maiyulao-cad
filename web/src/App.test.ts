@@ -15,7 +15,7 @@ const { window } = new JSDOM('<div id="root"></div>', { url: 'http://localhost/'
 Object.assign(globalThis, {
   window, document: window.document, localStorage: window.localStorage, IS_REACT_ACT_ENVIRONMENT: true,
   ResizeObserver: class { observe() {} disconnect() {} unobserve() {} },
-  HTMLElement: window.HTMLElement, Element: window.Element, Node: window.Node,
+  HTMLElement: window.HTMLElement, Element: window.Element, Node: window.Node, DOMParser: window.DOMParser,
   // The page's listeners only accept signals from the page's own window.
   AbortController: window.AbortController, AbortSignal: window.AbortSignal,
   requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
@@ -34,8 +34,13 @@ const pageFile: string = './App.tsx'
 const { default: App } = await import(pageFile)
 const { I18nContext } = await import('./i18n/useI18n.ts')
 const { en } = await import('./i18n/en.ts')
+const { formatFor } = await import('./lib/format.ts')
 
 const settle = () => new Promise((done) => setTimeout(done, 10))
+const mockSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100"><path d="M0 0L100 100" stroke="#ffffff"/></svg>'
+const flush = async () => {
+  for (let i = 0; i < 6; i += 1) await act(async () => { await settle() })
+}
 /** The whole page, with a server that the test answers for. */
 async function page(t: TestContext) {
   const client = new QueryClient()
@@ -44,7 +49,7 @@ async function page(t: TestContext) {
     act(() => root.unmount())
     client.clear()
   })
-  await act(async () => root.render(createElement(QueryClientProvider, { client }, createElement(I18nContext, { value: { t: en, language: 'en' } as never }, createElement(App)))))
+  await act(async () => root.render(createElement(QueryClientProvider, { client }, createElement(I18nContext, { value: { t: en, fmt: formatFor(en), language: 'en' } as never }, createElement(App)))))
 }
 
 test('a drawing that is not opened after all also stops its picture', async (t) => {
@@ -88,4 +93,108 @@ test('a new drawing is rendered once, on Model', async (t) => {
     await settle()
   })
   assert.deepEqual(renders, ['Model'])
+})
+
+function mockOpenDrawing(t: TestContext, measurePayload: unknown) {
+  t.mock.method(globalThis, 'fetch', (url: string) => {
+    if (url.startsWith('/api/docs?')) return Promise.resolve(Response.json({ id: 'large-doc', name: 'plan.dwg', bytes: 1 }))
+    if (url.includes('/inspect')) {
+      return Promise.resolve(Response.json({
+        inspect: {
+          active_layout: 'Model',
+          layouts: [{ name: 'Model' }],
+          visible_entities: 353127,
+          probe: { version_code: 'AC1032', file_size_bytes: 1 },
+          needs_oda_fallback: false,
+          oda_fallback_reason: null,
+        },
+      }))
+    }
+    if (url.includes('/drawing.svg?')) {
+      return Promise.resolve(new Response(mockSvg, {
+        status: 200,
+        headers: {
+          'content-type': 'image/svg+xml; charset=utf-8',
+          'x-cad-layout': 'Model',
+          'x-cad-width': '100',
+          'x-cad-height': '100',
+          'x-cad-bbox': '0,0,100,100',
+          'x-cad-elements': '1',
+          'x-cad-can-order': '1',
+        },
+      }))
+    }
+    if (url.includes('/drawing?')) {
+      return Promise.resolve(Response.json({
+        canOrder: true, layout: 'Model', width: 100, height: 100, bbox: [0, 0, 100, 100], elements: 1, svg: mockSvg,
+      }))
+    }
+    if (url.includes('/measure?')) return Promise.resolve(Response.json(measurePayload))
+    if (url.includes('/layers?')) return Promise.resolve(Response.json({ groups: [{ layer: '0', count: 1 }] }))
+    if (url.includes('/layer-table')) return Promise.resolve(Response.json([]))
+    if (url.includes('/properties')) return Promise.resolve(Response.json({ showWeights: false, lineTypes: ['Continuous'], dimStyles: [], dimStyle: '', own: {} }))
+    if (url.includes('/snap.bin?') || url.includes('/snap?')) return Promise.resolve(Response.json({ layers: [], objects: [], edges: [], ends: [] }))
+    if (url.includes('/assistant')) return Promise.resolve(Response.json({ state: 'missing' }))
+    return Promise.resolve(new Response(null, { status: 404 }))
+  })
+}
+
+async function openMockFile() {
+  await act(async () => {
+    const input = window.document.querySelector('input[type=file]')!
+    Object.defineProperty(input, 'files', { configurable: true, value: [new File(['x'], 'plan.dwg')] })
+    input.dispatchEvent(new window.Event('change', { bubbles: true }))
+    await settle()
+  })
+  await flush()
+}
+
+function useWideScreen(t: TestContext) {
+  const prev = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes('min-width: 1024px'),
+    addEventListener() {},
+    removeEventListener() {},
+  })) as never
+  t.after(() => { window.matchMedia = prev })
+}
+
+test('degraded measure with null total_net_area keeps viewer and takeoff panel alive', async (t) => {
+  useWideScreen(t)
+  mockOpenDrawing(t, {
+    units: { name: 'Unitless', to_meters: null },
+    total_visible_entities: 353127,
+    total_linear_length: 2054698.01,
+    total_net_area: null,
+    loops_incomplete: true,
+    degraded: true,
+    scale_source: 'uncalibrated',
+    by_block: [],
+    by_layer: [{ layer: '0', total_length: 2006162.13, closed_area: null }],
+  })
+  await page(t)
+  await openMockFile()
+
+  const root = window.document.getElementById('root')!
+  assert.ok(root.childElementCount > 0)
+  assert.ok(window.document.querySelector('[data-viewer]'))
+  const text = root.textContent ?? ''
+  assert.ok(text.includes('—'))
+  assert.ok(text.includes(en.takeoff.incomplete))
+})
+
+test('an unexpected panel render error is isolated by ErrorBoundary without blanking the viewer', async (t) => {
+  useWideScreen(t)
+  t.mock.method(console, 'error', () => {})
+  mockOpenDrawing(t, {
+    units: { name: 'Unitless', to_meters: null },
+    by_block: null,
+  })
+  await page(t)
+  await openMockFile()
+
+  assert.ok(window.document.querySelector('[data-viewer]'))
+  const alert = window.document.querySelector('[role="alert"]')
+  assert.ok(alert)
+  assert.ok((alert.textContent ?? '').includes(en.unknownError))
 })
