@@ -95,10 +95,6 @@ fn split_frames_keeps_sparse_sheets_in_pdf_and_standalone_cad() {
             "pdf",
             "-o",
             sheets.to_str().unwrap(),
-            "--export-cad-dir",
-            cad.to_str().unwrap(),
-            "--cad-format",
-            "dxf",
             "--json",
         ]);
         assert!(
@@ -119,6 +115,23 @@ fn split_frames_keeps_sparse_sheets_in_pdf_and_standalone_cad() {
             assert!(item["pdf_path"].as_str().is_some(), "{counts:?}: {item}");
         }
         assert!(sheets.join("frames_all.pdf").is_file(), "{counts:?}");
+
+        let out_cad = run_raw(&[
+            "render",
+            dxf.to_str().unwrap(),
+            "--export-cad-dir",
+            cad.to_str().unwrap(),
+            "--cad-format",
+            "dxf",
+            "--json",
+        ]);
+        assert!(
+            out_cad.status.success(),
+            "{counts:?}: export-cad-dir failed: {}",
+            String::from_utf8_lossy(&out_cad.stderr)
+        );
+        let val_cad: Value = serde_json::from_slice(&out_cad.stdout).expect("cad json");
+        assert_eq!(val_cad["frame_count"], 3, "{counts:?}: {val_cad}");
 
         // Each standalone CAD sheet re-opens with exactly its own label at its own place.
         let mut seen: Vec<String> = Vec::new();

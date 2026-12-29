@@ -1113,6 +1113,15 @@ fn sheet_contains_box(sheet: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> b
     b.0 >= sheet.0 - pad && b.1 >= sheet.1 - pad && b.2 <= sheet.2 + pad && b.3 <= sheet.3 + pad
 }
 
+/// Count text items strictly inside `bbox` so the 1% search padding cannot credit
+/// a text owned by an adjacent touching sheet as evidence for an empty slot.
+fn inner_text_count(texts: &[TextItem], bbox: (f64, f64, f64, f64)) -> usize {
+    texts
+        .iter()
+        .filter(|t| t.cx > bbox.0 && t.cx < bbox.2 && t.cy > bbox.1 && t.cy < bbox.3)
+        .count()
+}
+
 /// Count entity rows owned by a sheet candidate that are content rather than its border:
 /// rows lying entirely inside the padded sheet, smaller than a concentric double border,
 /// and not confined to the edge band where border lines/segments live.
@@ -2551,7 +2560,7 @@ pub fn detect_frames_from_loaded(
             .or((!passes_content).then_some(SheetGateFailure::SparseContent));
         let inner_content = gate_failure.map_or(0, |_| {
             let rows = rows_tree.get_or_insert_with(|| entity_rows_rtree(&inspect.entity_rows));
-            frame_texts.len() + count_inner_sheet_content(cand.bbox, &inspect.entity_rows, rows)
+            inner_text_count(&frame_texts, cand.bbox) + count_inner_sheet_content(cand.bbox, &inspect.entity_rows, rows)
         });
 
         let frame_dims: Vec<&DimItem> = inspect
@@ -6597,6 +6606,38 @@ mod tests {
         let fr = detect_frames_from_loaded("rooms.dxf", &doc, &ins, "Model", false).unwrap();
         assert_eq!(fr.frame_count, 1, "rooms must not become sheets: {:?}", fr.frames.iter().map(|f| f.bbox).collect::<Vec<_>>());
         assert!(fr.frames[0].width > 3.0 * 4200.0 - 1.0, "{:?}", fr.frames[0].bbox);
+    }
+
+    #[test]
+    fn test_issue_917_empty_touching_slot_near_neighbor_text_is_not_rescued() {
+        use acadrust::entities::{LwPolyline, LwVertex, Text};
+        use acadrust::Vector3;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        for i in 0..2 {
+            let x = i as f64 * 841.0;
+            let mut frame = LwPolyline::new();
+            frame.is_closed = true;
+            frame.vertices = vec![
+                LwVertex::from_coords(x, 0.0),
+                LwVertex::from_coords(x + 841.0, 0.0),
+                LwVertex::from_coords(x + 841.0, 594.0),
+                LwVertex::from_coords(x, 594.0),
+            ];
+            doc.add_entity(EntityType::LwPolyline(frame)).unwrap();
+        }
+        // Populate only the left sheet, placing one short label within 1% of the shared edge.
+        for (j, x) in [(0, 120.0), (1, 400.0), (2, 838.0)] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(format!("LEFT-{j}"), Vector3::new(x, 300.0, 0.0)).with_height(10.0),
+            ))
+            .unwrap();
+        }
+        let ins = inspect_doc_rs("touching_empty.dxf", &doc, crate::ProbeInfo::default(), "Model", false).unwrap();
+        let fr = detect_frames_from_loaded("touching_empty.dxf", &doc, &ins, "Model", false).unwrap();
+        assert_eq!(fr.frame_count, 1, "empty touching slot must stay rejected: {:?}", fr.frames);
+        assert!(fr.frames[0].bbox[2] <= 841.5, "{:?}", fr.frames[0].bbox);
     }
 
     #[test]
