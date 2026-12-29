@@ -22,8 +22,8 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::batch_frames::{
-    check_frame_cad_failures, inspect_directory_rs, split_frames_export_rs,
-    split_frames_export_with_opts, validate_cad_dir_path, write_frame_cad_files,
+    check_frame_cad_failures, inspect_directory_rs, split_frames_export_with_opts,
+    split_frames_export_with_shx_rs, validate_cad_dir_path, write_frame_cad_files,
     BatchCatalogOutcome, FramesOutput, SplitFramesExportOpts, SplitFramesOutcome,
 };
 use crate::dimensions_scale::StatsOutput;
@@ -2324,7 +2324,7 @@ impl<'a> PdfRenderRequest<'a> {
 pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput, CadError> {
     req.validate()?;
     if req.split_frames {
-        let res = split_frames_export_rs(
+        let res = split_frames_export_with_shx_rs(
             req.file,
             req.out,
             req.layout,
@@ -2336,6 +2336,7 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
             req.ctb,
             req.font,
             req.grid,
+            req.shx_dir,
         )?;
         return Ok(PdfRenderOutput::SplitFrames(res));
     }
