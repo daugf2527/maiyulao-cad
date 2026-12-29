@@ -396,6 +396,27 @@ fn same_viewport_layers(a: &[Handle], b: &[Handle]) -> bool {
     left == right
 }
 
+/// DWG readers derive viewport IDs from the layout order. Splitting can
+/// legitimately renumber a retained view without changing its projection.
+pub(crate) fn same_viewport_projection(
+    x: &acadrust::entities::Viewport,
+    y: &acadrust::entities::Viewport,
+) -> bool {
+    let pt = |p: Vector3, q: Vector3| {
+        close_tol(p.x, q.x, 1e-10) && close_tol(p.y, q.y, 1e-10)
+    };
+    x.is_locked() == y.is_locked()
+        && same_angle(x.twist_angle, y.twist_angle)
+        && near(x.view_direction, y.view_direction)
+        && near(x.view_target, y.view_target)
+        && same_viewport_layers(&x.frozen_layers, &y.frozen_layers)
+        && pt(x.center, y.center)
+        && close_tol(x.width, y.width, 1e-10)
+        && close_tol(x.height, y.height, 1e-10)
+        && pt(x.view_center, y.view_center)
+        && close_tol(x.view_height, y.view_height, 1e-10)
+}
+
 /// The caller also checks identity and common fields for *all* entity types.
 /// Keep this comparison independent of visibility, projection and tessellation.
 pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
@@ -633,20 +654,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 && vx.iter().zip(&vy).all(|(p, q)| pt(*p, *q))
         }
         (EntityType::Viewport(x), EntityType::Viewport(y)) => {
-            let pt = |p: Vector3, q: Vector3| {
-                close_tol(p.x, q.x, 1e-10) && close_tol(p.y, q.y, 1e-10)
-            };
-            x.id == y.id
-                && x.is_locked() == y.is_locked()
-                && same_angle(x.twist_angle, y.twist_angle)
-                && near(x.view_direction, y.view_direction)
-                && near(x.view_target, y.view_target)
-                && same_viewport_layers(&x.frozen_layers, &y.frozen_layers)
-                && pt(x.center, y.center)
-                && close_tol(x.width, y.width, 1e-10)
-                && close_tol(x.height, y.height, 1e-10)
-                && pt(x.view_center, y.view_center)
-                && close_tol(x.view_height, y.view_height, 1e-10)
+            x.id == y.id && same_viewport_projection(x, y)
         }
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
