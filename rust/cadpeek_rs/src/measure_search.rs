@@ -201,7 +201,7 @@ fn collect_quantities<'a>(
         include_nonplot_layers,
         include_occluded,
     } = *scope;
-    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
+    let is_paperspace = !scene.is_model_space;
     struct BlkAcc {
         count: usize,
         layers: HashSet<String>,
@@ -464,7 +464,7 @@ pub fn measure_only_typed(
     let (doc, _, version) = crate::doc_loader::load_versioned_doc(path, None)?;
     let (active, reason, _) =
         resolve_measure_layout_with_reason(&doc.doc, layout, &build_layer_states(&doc.doc))?;
-    if only == "lengths" && !active.eq_ignore_ascii_case("Model") {
+    if only == "lengths" && !cad_scene_ir::is_model_layout(&doc.doc, &active) {
         return Err(crate::CadError::invalid_args(
             "lengths requires Model. Use full measure for paper and viewport lengths",
         ));
@@ -648,15 +648,14 @@ pub fn stats_impl_with_opts(
         let layer_states = build_layer_states(doc);
         resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?
     };
-    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
-
     let scene = crate::scene_ir::load_scene_snapshot(
         path_str,
         &effective_layout,
         auto_rotate,
         Some((&cached, version)),
     )?;
-    let unit_mismatch_warning = if effective_layout.eq_ignore_ascii_case("Model") {
+    let is_paperspace = !scene.is_model_space;
+    let unit_mismatch_warning = if !is_paperspace {
         detect_unit_mismatch_from_texts(
             cached.doc.header.insertion_units,
             scene.unit_note_texts(include_occluded),

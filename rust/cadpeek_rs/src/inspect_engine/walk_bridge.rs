@@ -217,7 +217,6 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         handle: Option<String>,
         check_clip: bool,
     ) {
-        let sc = mat.scale_est();
         if check_clip {
             let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d) else {
                 return;
@@ -231,7 +230,6 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
             self.ctx.doc,
             d,
             mat,
-            sc,
             self.ctx.rotation.do_rot,
             self.ctx.rotation.cos_a,
             self.ctx.rotation.sin_a,
@@ -647,7 +645,6 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
                             self.ctx.doc,
                             d,
                             mat,
-                            mat.scale_est(),
                             false,
                             1.0,
                             0.0,

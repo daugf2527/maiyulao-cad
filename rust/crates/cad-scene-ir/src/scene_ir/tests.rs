@@ -573,6 +573,31 @@ fn test_decode_cad_text_for_font_latin_and_c1_strip() {
 }
 
 #[test]
+fn scene_shx_explicit_dirs_supplement_the_drawing_registry() {
+    let local = tempfile::tempdir().unwrap();
+    let fonts = local.path().join("fonts");
+    fs::create_dir(&fonts).unwrap();
+    let extra = tempfile::tempdir().unwrap();
+    let data = acadrust::render::acadrust_shx();
+    fs::write(fonts.join("bundled_1077.shx"), data).unwrap();
+    fs::write(extra.path().join("extra_1077.shx"), data).unwrap();
+    let mut doc = CadDocument::new();
+    for (i, name) in ["bundled_1077", "extra_1077", "missing_1077"].iter().enumerate() {
+        let mut style = TextStyle::new(*name);
+        style.font_file = format!("{name}.shx");
+        doc.text_styles.add(style).unwrap();
+        let mut text = Text::with_value("A", Vector3::new(i as f64, 0., 0.));
+        text.style = name.to_string();
+        doc.add_entity(EntityType::Text(text)).unwrap();
+    }
+    let path = local.path().join("model.dxf");
+    let scene = build_normalized_scene_with_opts(
+        &doc, Some(&path), "Model", false, &[extra.path().to_path_buf()],
+    ).unwrap();
+    assert_eq!(scene.missing_shx_fonts, ["missing_1077.shx"]);
+}
+
+#[test]
 fn test_drawing_units_and_missing_shx_telemetry() {
     let mut doc = CadDocument::new();
     doc.header.insertion_units = 4; // Millimeters

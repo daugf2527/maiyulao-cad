@@ -317,3 +317,97 @@ fn unresolved_inserts_withdraw_areas_like_missing_xrefs() {
         );
     }
 }
+
+/// One paper layout must report the same number of unresolved references from `stats`, the
+/// Rich IR used by renders, SVG and PDF, whether each viewport's ModelSpace comes from a shared
+/// snapshot, a snapshot that cannot be translated exactly (the spline forces a fresh walk) or a
+/// walk of its own (a different frozen set gives the second viewport its own signature).
+#[test]
+fn paper_layout_unresolved_counts_agree_across_stats_rich_ir_and_exports() {
+    use acadrust::entities::{Spline, Viewport};
+    use acadrust::tables::Layer;
+    let tmp = tempfile::tempdir().unwrap();
+    let expected = "unresolved_block_refs(2)";
+    let unresolved = |reasons: &[String], what: &str, case: &str| {
+        let found: Vec<_> =
+            reasons.iter().filter(|r| r.starts_with("unresolved_block_refs(")).collect();
+        assert!(
+            !found.is_empty() && found.iter().all(|r| *r == expected),
+            "{what} {case}: {reasons:?}"
+        );
+    };
+    for (spline, share) in [(false, true), (true, true), (false, false), (true, false)] {
+        let case = format!("spline={spline} share={share}");
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+            .unwrap();
+        doc.add_entity(EntityType::Insert(Insert::new("MISSING", Vector3::new(2., 2., 0.))))
+            .unwrap();
+        if spline {
+            let mut s = Spline::new();
+            s.degree = 1;
+            s.control_points = vec![Vector3::new(0., 5., 0.), Vector3::new(10., 5., 0.)];
+            s.knots = vec![0., 0., 1., 1.];
+            doc.add_entity(EntityType::Spline(s)).unwrap();
+        }
+        let mut decoy = Layer::new("DECOY");
+        decoy.handle = doc.allocate_handle();
+        let decoy_h = decoy.handle;
+        doc.layers.add(decoy).unwrap();
+        for (id, x) in [(2, 50.), (3, 150.)] {
+            let mut vp = Viewport::with_size(Vector3::new(x, 50., 0.), 40., 40.);
+            vp.id = id;
+            vp.view_center = Vector3::new(5., 0., 0.);
+            vp.view_height = 40.;
+            if !share && id == 3 {
+                vp.frozen_layers.push(decoy_h);
+            }
+            doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+                .unwrap();
+        }
+        let path = tmp.path().join(format!("paper_{spline}_{share}.dxf"));
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let file = path.to_str().unwrap();
+
+        let stats = crate::stats_impl(file, "Layout1", false, None, None).unwrap();
+        unresolved(&stats.degraded_reasons, "stats", &case);
+        assert_eq!(stats.unresolved_block_names, ["MISSING"], "{case}");
+
+        let (loaded, _, _) = crate::doc_loader::load_cached_doc(&path).unwrap();
+        let rich =
+            crate::rich_ir::normalize::build_rich_scene_ir(&loaded, &path, "Layout1", false, None)
+                .unwrap();
+        assert_eq!(rich.unresolved_block_refs, 2, "rich {case}");
+
+        let (svg, _) = crate::svg_labels::export_svg_to_vec(&crate::svg_labels::SvgExportMemOpts {
+            path: file,
+            layout: "Layout1",
+            auto_rotate: false,
+            theme: "light",
+            bbox_override: None,
+            max_px: 300,
+            ctb_path: None,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        unresolved(&svg.degraded_reasons, "svg", &case);
+        let (pdf, _) = crate::pdf_export::export_pdf_to_vec(&crate::pdf_export::PdfExportMemOpts {
+            path: file,
+            layout: "Layout1",
+            auto_rotate: false,
+            theme: "light",
+            bbox_opt: None,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            layers: None,
+            physical: false,
+            stb_layers: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        unresolved(&pdf.degraded_reasons, "pdf", &case);
+    }
+}

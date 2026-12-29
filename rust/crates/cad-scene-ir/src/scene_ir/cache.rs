@@ -332,7 +332,7 @@ pub(super) fn load_snapshot_with_hidden(
             Some(&mut deps), Some(&mut failures),
         );
         let mut scene = build_scene_with_diagnostics(
-            &cached.doc, Some(path), &key.layout, auto_rotate, &default_shx_dirs(), &xrefs,
+            &cached.doc, Some(path), &key.layout, auto_rotate, &[], &xrefs,
             Some(&failures), window.filter(|_| known.is_none()), include_hidden_layers,
         )?;
         drop(failures);
@@ -344,7 +344,7 @@ pub(super) fn load_snapshot_with_hidden(
         )).count();
         crate::append_scene_doc_degraded_reasons(
             &mut scene.doc_reasons, &cached.probe, blocked,
-            scene.active_layout.eq_ignore_ascii_case("Model"),
+            scene.is_model_space,
         );
         // Lazily initialize query_enrich on first actual query enrichment request so
         // `query --count-only`, `measure`, `audit`, and `loops` never pay upfront full-doc scans.

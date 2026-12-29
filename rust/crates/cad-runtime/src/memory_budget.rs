@@ -44,6 +44,14 @@ pub struct Reservation<'a> {
     bytes: usize,
 }
 
+impl Reservation<'_> {
+    /// Bytes this reservation keeps charged until it is dropped.
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         self.counter.fetch_sub(self.bytes, Relaxed);
@@ -386,6 +394,27 @@ mod tests {
         });
         assert_eq!(count.load(Relaxed), 6);
         drop(guard);
+        assert_eq!(count.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn reservation_reports_exact_charge_and_releases_it_on_drop() {
+        let count = AtomicUsize::new(0);
+        // Zero-byte and exact-limit claims are admitted and report what they hold.
+        let empty = try_claim(&count, 0, 0).unwrap();
+        assert_eq!(empty.bytes(), 0);
+        let full = try_claim(&count, 10, 10).unwrap();
+        assert_eq!(full.bytes(), 10);
+        assert_eq!(count.load(Relaxed), 10);
+        // One byte past the limit is refused without charging anything.
+        assert_eq!(try_claim(&count, 1, 10).unwrap_err(), 10);
+        assert_eq!(count.load(Relaxed), 10);
+        drop(full);
+        drop(empty);
+        assert_eq!(count.load(Relaxed), 0);
+        let max = try_claim(&count, usize::MAX, usize::MAX).unwrap();
+        assert_eq!(max.bytes(), usize::MAX);
+        drop(max);
         assert_eq!(count.load(Relaxed), 0);
     }
 

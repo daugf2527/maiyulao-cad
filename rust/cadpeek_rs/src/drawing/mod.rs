@@ -50,7 +50,7 @@ use std::{io::Read, path::Path};
 pub use suggestions::suggest_links;
 pub use dependencies::dependencies;
 pub(crate) use curves::accepts_hatch_boundary;
-pub(crate) use properties::accepts_hatch_gradient;
+pub(crate) use properties::accepts_hatch_style;
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed};
 
