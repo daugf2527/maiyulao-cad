@@ -1849,7 +1849,7 @@ fn build_scene_with_diagnostics(
     let hidden_by_layer = ctx.hidden_by_layer;
     let missing_xref_blocks = ctx.missing_xref_blocks;
     let spline_errors = ctx.spline_errors.into_iter().map(str::to_owned).collect();
-    let (omitted_regions, projection_errors) = region_area::OmittedRegions::split_off(ctx.projection_errors);
+    let (omitted_regions, unknown_underlay_extents, projection_errors) = leaf_visit::split_reasons(ctx.projection_errors);
     let dim_samples = ctx.dim_samples;
     // All retained definitions now belong to the emitted rows.
     drop(definitions);
@@ -1910,6 +1910,7 @@ fn build_scene_with_diagnostics(
         xref_issues,
         spline_errors,
         omitted_regions,
+        unknown_underlay_extents,
         projection_errors,
         occluded_entities_count,
         include_hidden_layers,

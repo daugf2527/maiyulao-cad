@@ -12,6 +12,7 @@ They are **not** part of the shipped `maiyulao-cad` release binary or Python whe
 | `four_dim_draw_suite.py` | Complex apartment + `#538` opening stretch + `decompile` 6 pitfalls + associative hatch 4-tier + strict zero-lossy edits + ODA tag diff + BricsCAD ping-pong | `four_dim_gate.py` |
 | `four_dim_render_suite.py` | OFF/FROZEN zero-leak, Nyquist dense hatch, WIPEOUT mask, empty-sheet filter, 5-channel GeoJSON/SHX conservation & 8x8 grid BricsCAD parity | `four_dim_gate.py` |
 | `four_dim_takeoff_pdf_suite.py` | `canteen.dwg` 36-room schedule + 6 dirty-CAD traps + historical takeoff/audit/diff regressions + ODA DXF equivalence + 4-ratio PDF<->DWG roundtrips | `four_dim_gate.py` |
+| `pdf_structure_recovery.py` | PDF->DWG structure matrix on one fixed layout/page: visual vs recover (with / without source identity) vs CLI default, comparing placements, shared definitions, attributes, dimension types and constraints (reported, not tallied) | `four_dim_takeoff_pdf_suite.py` |
 | `four_dim_pdf_exams.py` | `PR-1..PR-8` historical PDF<->DWG regression exams (`2 Tr`/`3 Tr` dedup, Bezier circle/holed hatch, `re B` & zero-len cap, hybrid scan block, sidecar) | `four_dim_takeoff_pdf_suite.py` |
 | `four_dim_metrics.py` | 4-state `Tally`, energy-preserving `BOX` 8x8 spatial grid line-art parity, multi-engine PDF rasterization, ODA `ACAD2018` DXF group-code tag auditor | `four_dim_gate.py` |
 | [cad_regression.py](cad_regression.md) | Model-space trace reconciliation, paired PDF reproducers and DWG reduction | Offline batches and public pytest fixtures |

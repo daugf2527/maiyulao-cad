@@ -6,6 +6,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ### 修复
 
+- **HATCH 只共边的相邻环不再被误判为孔 (`#911`)**: 环嵌套判定的探测点改用 JTS/GEOS `InteriorPointArea` 扫描线构造，严格落在环的开内部且与起始顶点无关；此前凹环（U 形、L 形等）退回首顶点作探测点，可能正落在相邻环的共边上，导致 `query` 的 `boundary_loops`、`doc.entities()` 的 `loops` 角色与 `parent_index`、`perimeter` 的外环/孔划分及 `exact` 随存储起点变化。对包围盒中线只与零宽“刺”（环沿同一条边去而复返、连接两块实体区域）相交、中线最宽区间为零或仅为浮点噪声的环（如 `canteen.dwg` HATCH `50EC0` 环 6），不再像 JTS 那样退回顶点或放弃探测，而是一次扫描全部相邻顶点纵坐标之间的条带取最宽内部区间，保证有面积的环总有严格内点、仍正确判为孔。共用 `loop_nesting()` 的瓦片 GeoJSON 分面与 PDF 回写外环标志同步修正。
 - **`segmentRelations` 共线去重与输入顺序无关、不再填平间隙 (`#873`)**: 去重改为在两段实际重叠区间内按公共角平分线坐标系对称判定，并按规范顺序（长度优先、端点字典序）做贪心代表覆盖；每段只保留未被已保留代表在 `collinear_tol` 内覆盖的部分。修复仅改变绘制顺序时 `unique_len` 由 `1000` 变为 `1010.0000000125`、`0.0009` 间隙被计入实长（`unique_len > main_len`）、以及相距 `0.0036` 的近平行链被并查集传递合并成一条的问题。
 - **`segmentRelations` 端头短线按裁剪前原生长度判定，分区计长可加和 (`#880`)**: 此前 `collect_seg_vecs` 用 `bbox` 裁剪后的长度判断 `short_cap`，一条 1000 长的孤立直线在 80 宽窗口内会整段落入 `short_cap_len`、`unique_len` 降为 0，按手册剔除端头后分区漏计。现在端头候选只看线段原生长度，被窗口切短的长线仍计入 `main_*`/`unique_*`，各分区 `unique_len` 之和等于整图；裁剪信息单列 `clipped_count`/`clipped_len`/`clipped_src_len`，被裁成短段的长线单列 `clip_short_*`。端头候选再按裁剪前拓扑细分为 `short_cap_bridged_*`（两端均接同层横向线，真封口）、`short_cap_dangling_*`（仅一端相接）与 `short_cap_isolated_*`（孤立短线）；`against_layer` 参照线同样按原生长度判定，裁剪后的长参照线不再被丢弃。手册改为仅把 `short_cap_bridged_len` 当端头扣除。
 - **算量：`segmentRelations` 跨层匹配与双线配对改为在实际重叠区间内逐点求距 (`#875`)**：`against_matched_len` / `paired_face_len` 不再用伙伴线段两端的整体距离均值判定，而是在投影重叠区间内对有符号垂距（随沿线参数线性变化）与 `[min_gap, max_gap]` 双侧距离带求交并按交集长度累计；远超重叠区外延长的参考线不再被误判为 0，仅端点触及阈值的斜线也不再被整段计入，并正确处理部分匹配、反向绘制、穿过零距离与非零最小间距。
@@ -13,6 +14,11 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - **`eval` 日志去重改为按原始记录判等 (`#887`)**: `console.*` 日志先按相邻原始行（含 `[warn]` / `[error]` 级别前缀）完全相等折叠计数，再压缩为预览；超过 240 字符的长行仅中段不同、或换行归一化后相同的不同记录不再被误折叠成 `[xN]`，只有真实重复才累加计数，末级截断也保留 `[xN]` 标记，条数与 2048 字节上限不变。
 - **CLI PDF 转 DWG/DXF 严格选页且拒绝无法兑现的选项 (`#898`)**: `render <in>.pdf -o <out>.dwg|.dxf` 改由共享的 `RenderRequest::validate_and_route()` 解析为 `RenderRoute::PdfImport`，不再在公共 `--bbox`/`--norm` 解析与 `cli.exit` 之前提前返回；`--layout` 只接受 `auto`（第 1 页）、`Page N` 或 `N`（`N >= 1`），`Page 0`、`Page X`、`all`、`Model` 等不再静默回退第 1 页，而是在写入前以 `INVALID_ARGS`（退出码 2）拒绝；该路径整页转换、不裁剪，`--bbox`/`--norm`（含非法值）以及 `--layer`/`--grid`/`--format`/`--save-context` 等光栅专属选项一律报错且不落盘；`flow.trajectory` 新增 `pdf_import.select`（请求与解析出的页码）、`pdf_import.region`（整页策略）与 `pdf_import.write`（实际写出页/总页数与格式）三个阶段。
 - **PDF 导入按填充规则与子路径方向生成 `HATCH` (`#897`)**：`f`/`B`/`W` 的非零绕数与 `f*`/`B*`/`W*` 的奇偶规则不再在导入时丢失。同向嵌套环（如 `36 36 216 108 re 108 54 72 72 re f`）的内环绕数为 2，现按 ISO 32000-2 §8.5.3.3 实填，`hatch_area` 由 2258.06 mm² 恢复为 2903.22 mm²；奇偶规则、反向内环、相交环、自交单环、镜像与多个不相连环均按规则解析为互不重叠的外环与孔，图案/渐变填充与裁剪路径同样携带规则。
+
+### Web UI 算量复核
+
+- **清单条目 ↔ 图元证据契约与覆盖层重放引擎 (`#867`)**: 新增 `web/shared/takeoffLedger.ts`（`takeoff-ledger/v1` / `takeoff-review/v1`）：每行算量强制携带构成图元（`handle + bbox + contrib`），`checkLedger` 校验 `Σcontrib == quantity`、句柄重复计入与非法外包盒；人工增补 / 剔除 / 改归属 / 新建行以不改 DWG 的覆盖层记录，结果一律由基线 + 操作纯函数重放得出（重算即重放、撤销即弹出），重复归属与跨类型改归属被拒绝且不入覆盖层，图纸版本变化后引用已删除句柄的操作标记为待确认而非静默丢弃，未标定比例时拒绝凭空生成面积/长度；`rowsOf` 支持图元反查归属行。
+- **高亮不再静默截断 (`#867`)**: 移除 `Highlights.tsx` 的 `MAX_MARKS = 1500` 硬顶，改为按样式合并为单一路径全部绘制；Node 与内嵌 Rust Web 后端的 `/instances` 取消 2000 条上限；算量面板在块行高亮数少于计数时明确提示人工核对。
 
 ## [13.4.0] - 2026-12-28
 

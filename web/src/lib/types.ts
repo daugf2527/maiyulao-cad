@@ -51,7 +51,19 @@ export type Room = {
 }
 export type Rooms = { rooms: Room[]; rooms_total_area_m2: number | null }
 
-export type Instances = { total: number; instances: { block_name: string; canonical_block: string; bbox: Box | null }[] }
+/** Every placed block of a row. `truncated` is never set by the page's own request, which asks for all of them. */
+export type Instances = {
+  total: number
+  truncated?: boolean
+  instances: {
+    handle_hex: string
+    block_name: string
+    canonical_block: string
+    layer?: string
+    bbox: Box | null
+    insert_handle_path?: string[]
+  }[]
+}
 
 export type DimIssue = {
   handle: string

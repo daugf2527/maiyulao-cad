@@ -514,6 +514,9 @@ export const en = {
     roomNumber: (n: number) => `Room ${n}`,
     area: 'Area',
     roomsHint: 'Doorways are closed automatically to find each room, so check these against the drawing.',
+    highlighted: (n: number) => `All ${plural(n, 'block')} highlighted on the drawing`,
+    notAllShown: (shown: number, total: number) =>
+      `Only ${count(shown)} of ${count(total)} can be shown on the drawing. Check this row by hand before you quote it.`,
   },
   check: {
     loading: 'Checking the sizes',
