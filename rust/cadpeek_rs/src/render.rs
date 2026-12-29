@@ -3957,10 +3957,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
     }
 
     /// Rasterize a single frame crop using the shared read-only [`PreparedLayout`] and resources.
-    ///
-    /// Returns how many fills were painted from their source rings because the canonical
-    /// projection was partial, so the batch can report `canonical_fill_fallback` like the
-    /// full-scene raster and PDF paths do.
+    /// Returns how many fills fell back to their source contours, for the caller's diagnostics.
     pub(crate) fn render_frame_jpg(
         &self,
         out_path_str: &str,

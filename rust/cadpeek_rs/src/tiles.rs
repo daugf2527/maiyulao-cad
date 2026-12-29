@@ -3282,9 +3282,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let transparent_bg = is_geo && fmt == "png";
 
     let request = cad_kernel::request_ctx::RequestContext::capture();
-    // Fill paints that fell back to the source rings, summed over every rendered tile the way
-    // the PDF sums its pages, so the pyramid reports `canonical_fill_fallback` like the others.
-    let fill_fallbacks = std::sync::atomic::AtomicUsize::new(0);
+    // A fill spans many tiles; count each primitive that fell back once.
+    let fill_fallback_prims = std::sync::Mutex::new(std::collections::BTreeSet::<usize>::new());
     let tile_bytes = (tile_size as usize).pow(2) * (12 + MAX_TILE_CLIP_MASKS + 2)
         + MAX_TILE_GLYPH_CACHE_BYTES;
     let results: Result<Vec<_>, String> =
@@ -3390,18 +3389,25 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                         },
                         MAX_TILE_CLIP_MASKS,
                     );
+                    let mut fell_back = Vec::new();
                     for (i, &idx) in job.indices.iter().enumerate() {
                         if i % 256 == 0 && cad_kernel::request_ctx::request_cancelled() {
                             return (Err("Cancelled: request cancelled".to_owned()), emitter.canvas.pixmap);
                         }
                         if let Some(prim) = ir.primitives.get(idx) {
+                            let before = emitter.canvas.fill_fallbacks;
                             emitter.emit_primitive(prim);
+                            if emitter.canvas.fill_fallbacks > before {
+                                fell_back.push(idx);
+                            }
                         }
                     }
-                    fill_fallbacks.fetch_add(
-                        emitter.canvas.fill_fallbacks,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    if !fell_back.is_empty() {
+                        fill_fallback_prims
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(fell_back);
+                    }
 
                     let empty = emitter.canvas.drawn == 0
                         || (transparent_bg
@@ -3469,6 +3475,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         .or(max_candidate_zoom)
         .unwrap_or(min_z);
     let tile_truncated = zoom_grid_capped || capped_by_max_tiles;
+    crate::rich_ir::report_fill_fallbacks(
+        fill_fallback_prims.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).len(),
+        &mut tile_degraded_reasons,
+    );
     if zoom_grid_capped {
         tile_degraded_reasons.push(format!(
             "tile_zoom_grid_budget_capped(requested_max_zoom={max_z},effective_max_zoom={effective_max_zoom})"
@@ -3477,7 +3487,6 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     if capped_by_max_tiles {
         tile_degraded_reasons.push(format!("tile_max_tiles_capped({MAX_TILES_HARD_CAP})"));
     }
-    crate::rich_ir::report_fill_fallbacks(fill_fallbacks.into_inner(), &mut tile_degraded_reasons);
     let outcome = TilePyramidOutcome {
         ok: true,
         out_dir: out_dir.to_string(),

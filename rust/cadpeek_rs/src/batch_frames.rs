@@ -154,6 +154,9 @@ pub struct SplitFrameExportItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cad_path: Option<String>,
     pub error: Option<String>,
+    /// Diagnostics of this frame's raster image, such as `canonical_fill_fallback(n)`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub raster_degraded_reasons: Vec<String>,
     pub frame: FrameInfo,
 }
 
@@ -177,9 +180,6 @@ pub struct SplitFramesOutcome {
     pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf_degraded_reasons: Vec<String>,
-    /// Degradation of the per-frame rasters (JPG/PNG), such as `canonical_fill_fallback(n)`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub raster_degraded_reasons: Vec<String>,
     pub items: Vec<SplitFrameExportItem>,
 }
 
@@ -204,9 +204,6 @@ pub struct UnifiedFramesOutcome {
     pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf_degraded_reasons: Vec<String>,
-    /// Degradation of the per-frame rasters (JPG/PNG), such as `canonical_fill_fallback(n)`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub raster_degraded_reasons: Vec<String>,
     pub items: Vec<SplitFrameExportItem>,
 }
 
@@ -3306,7 +3303,7 @@ pub fn split_frames_export_with_opts(
 
     let is_png = opts.raster_ext.eq_ignore_ascii_case("png");
     let raster_ext = if is_png { "png" } else { "jpg" };
-    let (raster_results, raster_fill_fallbacks) = render_split_frame_jpgs_shared(
+    let raster_results = render_split_frame_jpgs_shared(
         &SplitFrameJpgBatchOpts {
             path_str: opts.path_str,
             out_root,
@@ -3325,17 +3322,7 @@ pub fn split_frames_export_with_opts(
     );
 
     let (items, pdf_frame_args) = assemble_split_frame_items(opts, out_root, export_frames, raster_results, is_png);
-    let mut raster_degraded_reasons = Vec::new();
-    crate::rich_ir::report_fill_fallbacks(raster_fill_fallbacks, &mut raster_degraded_reasons);
-    let exports = SplitFrameExports { items, pdf_frame_args, raster_degraded_reasons };
-    finalize_split_frames_manifest(opts, detected, out_root, exports)
-}
-
-/// What the per-frame export produced before the manifest and the combined PDF are written.
-struct SplitFrameExports {
-    items: Vec<SplitFrameExportItem>,
-    pdf_frame_args: Vec<PdfFrameCrop>,
-    raster_degraded_reasons: Vec<String>,
+    finalize_split_frames_manifest(opts, detected, out_root, items, &pdf_frame_args)
 }
 
 fn split_frame_pdf_crop(
@@ -3360,16 +3347,19 @@ fn assemble_split_frame_items(
     opts: &SplitFramesExportOpts<'_>,
     out_root: &Path,
     export_frames: &[FrameInfo],
-    raster_results: Vec<SplitFrameRaster>,
+    raster_results: Vec<((f64, f64, f64, f64), String, Result<(String, usize), crate::CadError>)>,
     is_png: bool,
 ) -> (Vec<SplitFrameExportItem>, Vec<PdfFrameCrop>) {
     let mut items = Vec::with_capacity(export_frames.len());
     let mut pdf_frame_args = Vec::with_capacity(export_frames.len());
     for (frame, (padded, stem, raster_res)) in export_frames.iter().zip(raster_results) {
         let mut errs: Vec<String> = Vec::new();
+        let mut raster_degraded_reasons = Vec::new();
         let (jpg_path, png_path) = match raster_res {
-            Ok(p) if is_png => (None, Some(p)),
-            Ok(p) => (Some(p), None),
+            Ok((p, fill_fallbacks)) => {
+                crate::rich_ir::report_fill_fallbacks(fill_fallbacks, &mut raster_degraded_reasons);
+                if is_png { (None, Some(p)) } else { (Some(p), None) }
+            }
             Err(e) => {
                 errs.push(format!("{}: {e}", if is_png { "png" } else { "jpg" }));
                 (None, None)
@@ -3425,6 +3415,7 @@ fn assemble_split_frame_items(
             pdf_path,
             cad_path: None,
             error: (!errs.is_empty()).then(|| errs.join("; ")),
+            raster_degraded_reasons,
             frame: frame.clone(),
         });
     }
@@ -3435,9 +3426,9 @@ fn finalize_split_frames_manifest(
     opts: &SplitFramesExportOpts<'_>,
     detected: FramesOutput,
     out_root: &Path,
-    exports: SplitFrameExports,
+    items: Vec<SplitFrameExportItem>,
+    pdf_frame_args: &[PdfFrameCrop],
 ) -> Result<SplitFramesOutcome, crate::CadError> {
-    let SplitFrameExports { items, pdf_frame_args, raster_degraded_reasons } = exports;
     let all_pdf = out_root.join("frames_all.pdf");
     let frames_json = out_root.join("frames.json");
     let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
@@ -3450,7 +3441,7 @@ fn finalize_split_frames_manifest(
             layout_arg: opts.layout_arg,
             auto_rotate: opts.auto_rotate,
             theme_str: opts.theme,
-            frames: &pdf_frame_args,
+            frames: pdf_frame_args,
             font_path: opts.font_path,
             ctb_path: opts.ctb_path,
         }) {
@@ -3480,7 +3471,6 @@ fn finalize_split_frames_manifest(
         combined_pdf_path,
         pdf_missing_glyphs,
         pdf_degraded_reasons,
-        raster_degraded_reasons,
         items,
     };
 
@@ -3522,18 +3512,12 @@ fn frame_padded_and_stem(frame: &FrameInfo) -> ((f64, f64, f64, f64), String) {
     (padded, stem)
 }
 
-/// One rendered frame: its padded crop, its file stem, and the raster path or the error.
-type SplitFrameRaster = ((f64, f64, f64, f64), String, Result<String, crate::CadError>);
-
 /// Prepare the host drawing's `PreparedLayout`, palette, font, and SHX registry ONCE and render
 /// every frame's JPG in parallel using the isolated `batch_rayon_pool()` (<= 4 workers).
-///
-/// Also returns the fill paints that fell back to source rings, summed over every frame the
-/// way the PDF sums its pages.
 fn render_split_frame_jpgs_shared(
     opts: &SplitFrameJpgBatchOpts<'_>,
     export_frames: &[FrameInfo],
-) -> (Vec<SplitFrameRaster>, usize) {
+) -> Vec<((f64, f64, f64, f64), String, Result<(String, usize), crate::CadError>)> {
     let planned: Vec<((f64, f64, f64, f64), String, String)> = export_frames
         .iter()
         .map(|frame| {
@@ -3547,16 +3531,15 @@ fn render_split_frame_jpgs_shared(
         })
         .collect();
     if planned.is_empty() {
-        return (Vec::new(), 0);
+        return Vec::new();
     }
     let cached = match crate::load_cad_doc_cached(opts.path_str) {
         Ok(c) => c,
         Err(e) => {
-            let failed: Vec<SplitFrameRaster> = planned
+            return planned
                 .into_iter()
                 .map(|(padded, stem, _)| (padded, stem, Err(crate::CadError::from(e.clone()))))
                 .collect();
-            return (failed, 0);
         }
     };
     let batch = match crate::render::PreparedFrameRenderBatch::prepare(
@@ -3576,14 +3559,12 @@ fn render_split_frame_jpgs_shared(
     ) {
         Ok(b) => b,
         Err(e) => {
-            let failed: Vec<SplitFrameRaster> = planned
+            return planned
                 .into_iter()
                 .map(|(padded, stem, _)| (padded, stem, Err(crate::CadError::from(e.clone()))))
                 .collect();
-            return (failed, 0);
         }
     };
-    let fill_fallbacks = std::sync::atomic::AtomicUsize::new(0);
     let request = cad_kernel::request_ctx::RequestContext::capture();
     let pool = if planned.len() >= 2 {
         batch_rayon_pool()
@@ -3593,14 +3574,11 @@ fn render_split_frame_jpgs_shared(
     let run_one = |(padded, stem, target): &((f64, f64, f64, f64), String, String)| {
         let res = request
             .run(|| batch.render_frame_jpg(target, *padded))
-            .map(|fallbacks| {
-                fill_fallbacks.fetch_add(fallbacks, std::sync::atomic::Ordering::Relaxed);
-                target.clone()
-            })
+            .map(|fill_fallbacks| (target.clone(), fill_fallbacks))
             .map_err(crate::CadError::from);
         (*padded, stem.clone(), res)
     };
-    let out: Vec<SplitFrameRaster> = if let Some(pool) = pool.as_ref() {
+    let out = if let Some(pool) = pool.as_ref() {
         pool.install(|| planned.par_iter().map(run_one).collect())
     } else {
         planned.iter().map(run_one).collect()
@@ -3608,7 +3586,7 @@ fn render_split_frame_jpgs_shared(
     if let Some(pool) = pool {
         pool.broadcast(|_| crate::maybe_trim_heap(60_000));
     }
-    (out, fill_fallbacks.into_inner())
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3770,7 +3748,6 @@ pub fn export_frames_unified_rs(
             combined_pdf_path,
             pdf_missing_glyphs,
             pdf_degraded_reasons,
-            raster_degraded_reasons: split.raster_degraded_reasons,
             items: split.items,
         });
     }
@@ -3821,7 +3798,6 @@ pub fn export_frames_unified_rs(
         combined_pdf_path,
         pdf_missing_glyphs,
         pdf_degraded_reasons,
-        raster_degraded_reasons: Vec::new(),
         items: Vec::new(),
     })
 }
@@ -4133,6 +4109,7 @@ pub fn write_frame_cad_files(
                 pdf_path: None,
                 cad_path,
                 error: err_opt,
+                raster_degraded_reasons: Vec::new(),
                 frame: frame.clone(),
             });
         }
@@ -6288,37 +6265,64 @@ pub fn search_dir_or_catalog_paged_rs(
 mod tests {
     use super::*;
 
-    /// The per-frame rasters report fill fallbacks beside the PDF reasons, and the field stays
-    /// out of the manifest when nothing fell back, so clean exports keep their exact shape.
+    /// Each frame's raster reports its own fill fallbacks, and a clean frame keeps the exact
+    /// manifest shape it had before the field existed.
     #[test]
-    fn split_frames_manifest_reports_raster_fill_fallbacks_only_when_present() {
-        let outcome = |fallbacks: usize| {
+    fn split_frame_item_reports_raster_fill_fallbacks_only_when_present() {
+        let item = |fallbacks: usize| {
             let mut raster_degraded_reasons = Vec::new();
             crate::rich_ir::report_fill_fallbacks(fallbacks, &mut raster_degraded_reasons);
-            SplitFramesOutcome {
-                ok: true,
-                file: "a.dwg".into(),
-                out_dir: "out".into(),
-                active_layout: "Model".into(),
-                ucs_deg: 0.0,
-                frame_count: 0,
-                total_frames_detected: 0,
-                frames_truncated: false,
-                frame_review_candidates: Vec::new(),
-                frames_json_path: "out/frames.json".into(),
-                combined_pdf_path: None,
-                pdf_missing_glyphs: None,
-                pdf_degraded_reasons: Vec::new(),
+            SplitFrameExportItem {
+                index: 1,
+                bbox: [0.0, 0.0, 10.0, 5.0],
+                padded_bbox: [-1.0, -1.0, 11.0, 6.0],
+                drawing_no: None,
+                drawing_title: None,
+                text_count: 0,
+                table_count: 0,
+                jpg_path: Some("out/frame_1.jpg".into()),
+                png_path: None,
+                pdf_path: None,
+                cad_path: None,
+                error: None,
                 raster_degraded_reasons,
-                items: Vec::new(),
+                frame: FrameInfo {
+                    index: 1,
+                    bbox: [0.0, 0.0, 10.0, 5.0],
+                    width: 10.0,
+                    height: 5.0,
+                    aspect_ratio: 2.0,
+                    source: "test".into(),
+                    layer: String::new(),
+                    drawing_no: None,
+                    drawing_no_source: None,
+                    drawing_no_confidence: None,
+                    drawing_title: None,
+                    text_count: 0,
+                    table_count: 0,
+                    dims_count: 0,
+                    table_titles: Vec::new(),
+                    table_indices: Vec::new(),
+                    design_notes: Vec::new(),
+                    design_note_indices: Vec::new(),
+                    inferred_scale: None,
+                    sub_views: Vec::new(),
+                    sub_views_truncated: false,
+                    total_sub_views_detected: 0,
+                    title_block: None,
+                },
             }
         };
-        let clean = serde_json::to_value(outcome(0)).unwrap();
+        let clean = serde_json::to_value(item(0)).unwrap();
         assert!(clean.get("raster_degraded_reasons").is_none(), "{clean}");
-        let degraded = serde_json::to_value(outcome(3)).unwrap();
-        let expected = serde_json::json!(["canonical_fill_fallback(3)"]);
-        assert_eq!(degraded["raster_degraded_reasons"], expected);
-        assert!(degraded.get("pdf_degraded_reasons").is_none(), "{degraded}");
+        let single = serde_json::to_value(item(1)).unwrap();
+        assert_eq!(
+            single["raster_degraded_reasons"],
+            serde_json::json!(["canonical_fill_fallback(1)"])
+        );
+        let many = serde_json::to_value(item(usize::MAX)).unwrap();
+        let expected = format!("canonical_fill_fallback({})", usize::MAX);
+        assert_eq!(many["raster_degraded_reasons"], serde_json::json!([expected]));
     }
 
     #[test]
