@@ -540,7 +540,7 @@ fn format_room_axis_location(
 pub struct AecRoomsBudget {
     /// Maximum candidate segments admitted into Step 1 parallel-wall detection.
     pub max_cand_segments: usize,
-    /// Maximum segments admitted into auxiliary obstacle face extraction (`col_segs`, unconfirmed lines).
+    /// Optional stricter input limit. By default the noder bounds pairs, splits and memory.
     pub max_aux_segments: usize,
     /// Maximum segments admitted into primary room-graph planar face extraction.
     pub max_graph_segments: usize,
@@ -564,7 +564,7 @@ impl Default for AecRoomsBudget {
     fn default() -> Self {
         Self {
             max_cand_segments: 12_000,
-            max_aux_segments: 4_000,
+            max_aux_segments: usize::MAX,
             max_graph_segments: 16_000,
             max_step1_checks: 1_500_000,
             max_wall_strips: 8_000,
@@ -616,22 +616,6 @@ fn angle_bucket_neighbors(b: i32) -> [i32; 3] {
 }
 
 mod obstacles;
-
-fn cap_segments_by_length(segs: &mut Vec<ObstacleSegment>, max_len: usize) -> usize {
-    if segs.len() <= max_len {
-        return 0;
-    }
-    let dropped = segs.len() - max_len;
-    segs.sort_by(|a, b| {
-        let la = (a.1[0] - a.0[0]).hypot(a.1[1] - a.0[1]);
-        let lb = (b.1[0] - b.0[0]).hypot(b.1[1] - b.0[1]);
-        lb.total_cmp(&la)
-            .then_with(|| a.0[0].total_cmp(&b.0[0]))
-            .then_with(|| a.0[1].total_cmp(&b.0[1]))
-    });
-    segs.truncate(max_len);
-    dropped
-}
 
 /// Optional context for [`extract_rooms_on_layers_with_context`].
 pub(crate) struct RoomExtractContext<'a> {
@@ -1316,8 +1300,10 @@ impl VirtualRoomsReport {
         self.door_openings.retain(|d| {
             d.xy[0] >= x0 && d.xy[0] <= x1 && d.xy[1] >= y0 && d.xy[1] <= y1
         });
-        (self.virtual_rooms_total_area_m2, self.area_m2_unavailable_reason) =
-            compute_rooms_total_m2(&self.virtual_rooms, self.unit_inferred);
+        if self.virtual_rooms_total_area_m2.is_some() || !self.virtual_rooms.is_empty() {
+            (self.virtual_rooms_total_area_m2, self.area_m2_unavailable_reason) =
+                compute_rooms_total_m2(&self.virtual_rooms, self.unit_inferred);
+        }
     }
 }
 
@@ -1350,8 +1336,7 @@ fn collect_door_openings(
     door_arcs: &[DoorArc],
     virtual_bridges: &[([f64; 2], [f64; 2])],
     ctx: &DoorOpeningCollectCtx,
-    degradation: &mut cad_kernel::DegradationMeta,
-) -> (Vec<DoorOpeningItem>, bool) {
+) -> Vec<DoorOpeningItem> {
     let mut door_openings: Vec<DoorOpeningItem> = Vec::new();
     for da in door_arcs {
         let w_mm = da.radius * ctx.unit_to_mm;
@@ -1399,16 +1384,12 @@ fn collect_door_openings(
         }
         door_openings.extend(bridge_openings);
     }
-    door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
-    let total_doors = door_openings.len();
-    let truncated = total_doors > 256;
-    if truncated {
-        degradation.push(format!(
-            "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
-        ));
-        door_openings.truncate(256);
-    }
-    (door_openings, truncated)
+    // Window selection runs later. A global width prefix can hide every door in a window.
+    door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm)
+        .then_with(|| a.xy[0].total_cmp(&b.xy[0]))
+        .then_with(|| a.xy[1].total_cmp(&b.xy[1]))
+        .then_with(|| a.source.cmp(b.source)));
+    door_openings
 }
 
 fn push_solid_hatch_wall_segs(
@@ -2033,6 +2014,12 @@ fn extract_rooms_on_layers_with_budget(
         }
     }
 
+    let door_ctx = DoorOpeningCollectCtx {
+        unit_to_mm,
+        mm_to_unit,
+        door_min_mm: rules.door_min_mm,
+        door_max_mm: rules.door_max_mm,
+    };
     if cand_segs.len() < 4 {
         let virtual_rooms = if tarch_spaces.is_empty() {
             Vec::new()
@@ -2061,7 +2048,7 @@ fn extract_rooms_on_layers_with_budget(
             virtual_bridges_inserted: 0,
             virtual_rooms,
             virtual_rooms_total_area_m2: total_m2,
-            door_openings: Vec::new(),
+            door_openings: collect_door_openings(&door_arcs, &[], &door_ctx),
             segments_filtered,
             door_openings_truncated: false,
             degradation,
@@ -2604,17 +2591,7 @@ fn extract_rooms_on_layers_with_budget(
             };
             let (total_m2, area_m2_unavailable_reason) =
                 compute_rooms_total_m2(&virtual_rooms, unit_inferred);
-            let (door_openings, door_openings_truncated) = collect_door_openings(
-                &door_arcs,
-                &[],
-                &DoorOpeningCollectCtx {
-                    unit_to_mm,
-                    mm_to_unit,
-                    door_min_mm: rules.door_min_mm,
-                    door_max_mm: rules.door_max_mm,
-                },
-                &mut degradation,
-            );
+            let door_openings = collect_door_openings(&door_arcs, &[], &door_ctx);
             return Ok(VirtualRoomsReport {
                 unit_to_mm,
                 unit_inferred,
@@ -2625,7 +2602,7 @@ fn extract_rooms_on_layers_with_budget(
                 virtual_rooms_total_area_m2: total_m2,
                 door_openings,
                 segments_filtered,
-                door_openings_truncated,
+                door_openings_truncated: false,
                 degradation,
             });
         }
@@ -3467,22 +3444,39 @@ fn extract_rooms_on_layers_with_budget(
 
     let text_tree = build_room_text_tree(&room_texts);
 
-    // Extract closed 4-LINE / small stitched-segment obstacle cycles on column/wall layers into `island_polys`
+    // A missing edge can open a whole column ring. No room can be certified
+    // against an incomplete obstacle graph, even if the remaining edges node cleanly.
+    let incomplete_obstacles = |mut meta: cad_kernel::DegradationMeta, reason: String| {
+        crate::cad_trace!("rooms.incomplete_obstacles", "reason" => &reason);
+        meta.push(reason);
+        VirtualRoomsReport {
+            unit_to_mm,
+            unit_inferred,
+            area_m2_unavailable_reason: Some("incomplete_obstacle_graph"),
+            wall_pairs_detected,
+            virtual_bridges_inserted: virtual_bridges.len(),
+            virtual_rooms: Vec::new(),
+            virtual_rooms_total_area_m2: None,
+            door_openings: collect_door_openings(&door_arcs, &virtual_bridges, &door_ctx),
+            segments_filtered,
+            door_openings_truncated: false,
+            degradation: meta,
+        }
+    };
     if col_segs.len() >= 3 {
         crate::cache_version::check_cancelled()?;
         obstacles::exclude_closed(&mut col_segs, snap_tol.max(min_seg_len), &island_polys)?;
-        let col_dropped = cap_segments_by_length(&mut col_segs, budget.max_aux_segments);
-        if col_dropped > 0 {
-            degradation.push(format!(
-                "virtual_rooms_column_segment_cap_applied(kept={},dropped={col_dropped})",
-                col_segs.len()
-            ));
+        if col_segs.len() > budget.max_aux_segments {
+            return Ok(incomplete_obstacles(degradation, format!(
+                "virtual_rooms_column_segment_cap_applied(total={},limit={})",
+                col_segs.len(), budget.max_aux_segments
+            )));
         }
         let col_graph: Vec<RoomSegment<'_>> =
             col_segs.iter().map(|&(a, b, row)| (a, b, false, row, None)).collect();
         let (col_faces, col_abort) = extract_planar_minimal_faces(&col_graph, snap_tol, min_seg_len)?;
         if let Some(reason) = col_abort {
-            degradation.push(format!("virtual_rooms_column_faces_aborted({reason})"));
+            return Ok(incomplete_obstacles(degradation, format!("virtual_rooms_column_faces_aborted({reason})")));
         }
         for (pts, _, sources) in col_faces {
             let area = poly_signed_area(&pts).abs();
@@ -3491,7 +3485,7 @@ fn extract_rooms_on_layers_with_budget(
             }
         }
     }
-    let mut unconf_line_segs: Vec<ObstacleSegment> = cand_segs
+    let unconf_line_segs: Vec<ObstacleSegment> = cand_segs
         .iter()
         .enumerate()
         .filter(|&(i, s)| s.from_line && s.is_wall_layer && !confirmed_wall[i] && !is_jamb_cap[i])
@@ -3499,12 +3493,11 @@ fn extract_rooms_on_layers_with_budget(
         .collect();
     if unconf_line_segs.len() >= 3 {
         crate::cache_version::check_cancelled()?;
-        let unconf_dropped = cap_segments_by_length(&mut unconf_line_segs, budget.max_aux_segments);
-        if unconf_dropped > 0 {
-            degradation.push(format!(
-                "virtual_rooms_island_segment_cap_applied(kept={},dropped={unconf_dropped})",
-                budget.max_aux_segments
-            ));
+        if unconf_line_segs.len() > budget.max_aux_segments {
+            return Ok(incomplete_obstacles(degradation, format!(
+                "virtual_rooms_island_segment_cap_applied(total={},limit={})",
+                unconf_line_segs.len(), budget.max_aux_segments
+            )));
         }
         let unconf_line_graph: Vec<RoomSegment<'_>> = unconf_line_segs
             .into_iter()
@@ -3513,7 +3506,7 @@ fn extract_rooms_on_layers_with_budget(
         let (unconf_faces, unconf_abort) =
             extract_planar_minimal_faces(&unconf_line_graph, snap_tol, min_seg_len)?;
         if let Some(reason) = unconf_abort {
-            degradation.push(format!("virtual_rooms_island_faces_aborted({reason})"));
+            return Ok(incomplete_obstacles(degradation, format!("virtual_rooms_island_faces_aborted({reason})")));
         }
         for (pts, _, sources) in unconf_faces {
             let area = poly_signed_area(&pts).abs();
@@ -4129,17 +4122,7 @@ fn extract_rooms_on_layers_with_budget(
     let (total_m2, area_m2_unavailable_reason) =
         compute_rooms_total_m2(&virtual_rooms, unit_inferred);
 
-    let (door_openings, door_openings_truncated) = collect_door_openings(
-        &door_arcs,
-        &virtual_bridges,
-        &DoorOpeningCollectCtx {
-            unit_to_mm,
-            mm_to_unit,
-            door_min_mm: rules.door_min_mm,
-            door_max_mm: rules.door_max_mm,
-        },
-        &mut degradation,
-    );
+    let door_openings = collect_door_openings(&door_arcs, &virtual_bridges, &door_ctx);
 
     Ok(VirtualRoomsReport {
         unit_to_mm,
@@ -4151,7 +4134,7 @@ fn extract_rooms_on_layers_with_budget(
         virtual_rooms_total_area_m2: total_m2,
         door_openings,
         segments_filtered,
-        door_openings_truncated,
+        door_openings_truncated: false,
         degradation,
     })
 }

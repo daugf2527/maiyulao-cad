@@ -163,6 +163,87 @@ fn island_identification_preserves_distinct_rings_and_all_coincident_owners() {
 }
 
 #[test]
+fn only_identified_columns_and_shafts_reduce_floor_area() {
+    for (layer, deducted) in [
+        ("DUCT-AIR-TERMINAL", false), ("M-DUCT", false),
+        ("COLOR", false), ("PRODUCT", false), ("COLLECTOR", false),
+        ("S-COL", true), ("S-COLUMN1", true), ("DUCT-SHAFT", true),
+    ] {
+        let mut doc = concentric_columns(&[]);
+        add_poly(&mut doc, &[(0., 0.), (300., 0.), (300., 300.), (0., 300.)], true, layer);
+        let report = extract_virtual_rooms_from_doc(&doc, "role.dxf", "Model", false, None).unwrap();
+        assert_eq!(report.virtual_rooms.len(), 1, "{layer}");
+        let room = &report.virtual_rooms[0];
+        assert_eq!(room.area_cad, if deducted { 11910000. } else { 12000000. }, "{layer}");
+        assert_eq!(room.area_evidence.as_ref().unwrap().islands.len(), usize::from(deducted), "{layer}");
+    }
+}
+
+#[test]
+fn short_column_edges_survive_long_disconnected_linework() {
+    let mut doc = concentric_columns(&[]);
+    let mut add = |x, y, u, v| {
+        let mut line = Line::from_coords(x, y, 0., u, v, 0.);
+        line.common.layer = "S-COLUMN".into();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    };
+    for i in 0..4000 {
+        let x = 10000. + i as f64 * 100.;
+        add(x, 0., x, 600.);
+    }
+    add(0., 0., 500., 0.);
+    add(500., 0., 500., 500.);
+    add(500., 500., 0., 500.);
+    add(0., 500., 0., 0.);
+    let report = extract_virtual_rooms_from_doc(&doc, "column.dxf", "Model", false, None).unwrap();
+    assert_eq!(report.virtual_rooms.len(), 1, "{:?}", report.degradation);
+    let room = &report.virtual_rooms[0];
+    assert_eq!(room.area_cad, 11750000.);
+    let ev = room.area_evidence.as_ref().unwrap();
+    assert_eq!(ev.island_sources[0].scene_rows.len(), 4);
+    assert_eq!(ev.instances.iter().filter(|r| r["layer"] == "S-COLUMN").count(), 4);
+    assert_eq!(ev.replay().polygons, room.net_polygons);
+}
+
+#[test]
+fn door_arcs_survive_without_an_enclosing_wall_graph() {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    let mut arc = Arc::new();
+    arc.common.layer = "DOOR".into();
+    arc.radius = 900.;
+    arc.end_angle = std::f64::consts::FRAC_PI_2;
+    doc.add_entity(EntityType::Arc(arc)).unwrap();
+    let report = extract_virtual_rooms_from_doc(&doc, "door.dxf", "Model", false, None).unwrap();
+    assert!(report.virtual_rooms.is_empty());
+    assert_eq!(report.door_openings.len(), 1);
+    assert_eq!(report.door_openings[0].clear_width_mm, 900.);
+}
+
+#[test]
+fn door_window_sees_wide_opening_beyond_the_old_prefix() {
+    let mut doc = build_multi_room_doc(1, 1, 0., 0.);
+    for i in (1..=256).rev() {
+        let mut arc = Arc::new();
+        arc.common.layer = "DOOR".into();
+        arc.center = Vector3::new(i as f64 * 10000., 0., 0.);
+        arc.radius = if i == 256 { 1200. } else { 900. };
+        arc.end_angle = std::f64::consts::FRAC_PI_2;
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    acadrust::DxfWriter::new(&doc).write_to_file(dir.join("doors.dxf")).unwrap();
+    let all = area_cli(dir, &["measure", "doors.dxf", "--rooms"], true);
+    let openings = all["door_openings"].as_array().unwrap();
+    assert_eq!(openings.len(), 257);
+    assert_eq!(all["rooms_meta"]["door_openings_truncated"], false);
+    assert!(openings.windows(2).all(|w| w[0]["xy"][0].as_f64() < w[1]["xy"][0].as_f64()));
+    let local = area_cli(dir, &["measure", "doors.dxf", "--rooms", "--bbox", "2559000,-1000,2561000,1000"], true);
+    assert_eq!(local["door_openings"], serde_json::json!([openings[256]]));
+}
+
+#[test]
 fn closed_islands_do_not_exhaust_the_linework_budget() {
     let mut doc = concentric_columns(&[(500., 500.)]);
     let corners = [[900., 0.], [1100., 0.], [1100., 200.], [900., 200.]];
@@ -183,6 +264,16 @@ fn closed_islands_do_not_exhaust_the_linework_budget() {
     assert_eq!(report.virtual_rooms.len(), 1);
     assert!(!report.degradation.degraded);
     assert_eq!(report.virtual_rooms[0].area_cad, 11710000.);
+
+    let limited = AecRoomsBudget { max_aux_segments: corners.len() - 1, ..Default::default() };
+    let blocked =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "boxes.dxf", "Model", false, limited)
+            .unwrap();
+    assert!(blocked.virtual_rooms.is_empty());
+    assert_eq!(blocked.virtual_rooms_total_area_m2, None);
+    assert_eq!(blocked.area_m2_unavailable_reason, Some("incomplete_obstacle_graph"));
+    assert!(blocked.degradation.degraded_reasons.iter()
+        .any(|reason| reason.starts_with("virtual_rooms_column_segment_cap_applied(")));
 }
 
 #[test]

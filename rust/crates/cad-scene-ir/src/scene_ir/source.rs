@@ -106,6 +106,9 @@ pub fn instance_evidence(scene: &NormalizedScene, index: usize) -> Option<Value>
     let e = scene.entities.get(index)?;
     let mut row = identity(e);
     row["scene_row"] = json!(index);
+    row["layer"] = json!(e.layer);
+    row["block_path"] = json!(e.block_path);
+    row["inherited_parent_layer"] = json!(e.inherited_parent_layer);
     row["source_ref"] = json!(super::LoopOrigins::source_ref(scene, index));
     row["placement"] = json!(e.spatial.as_ref().map(|s| s.matrix().0));
     if let Some(Geometry::HatchPlane { normal, elevation }) =
