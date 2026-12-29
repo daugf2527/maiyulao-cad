@@ -149,6 +149,7 @@ fn build_handoff_detail(
         "stroked_text_suspected": outcome.stroked_text_suspected,
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
+        "skipped_unmapped_glyphs": outcome.skipped_unmapped_glyphs,
         "approximate_clips": outcome.approximate_clips,
         "scale_ratio": outcome.scale_ratio,
         "scale_source": outcome.scale_source,
@@ -195,8 +196,8 @@ fn refuse_contentless_page(
         PdfPageContent::Unmaterialized => Err(coach_error(
             "PDF_CONTENT_UNMATERIALIZED",
             &format!(
-                "PDF page {page} of {pages} paints content but none of it could be materialized (unsupported_shadings={}, unsupported_patterns={}, truncated_entities={}); nothing was written. Inspect the page with a multimodal VLM instead of converting it to CAD.",
-                outcome.unsupported_shadings, outcome.unsupported_patterns, outcome.truncated_entities
+                "PDF page {page} of {pages} paints content but none of it could be materialized (unsupported_shadings={}, unsupported_patterns={}, skipped_unmapped_glyphs={}, truncated_entities={}); nothing was written. Inspect the page with a multimodal VLM instead of converting it to CAD.",
+                outcome.unsupported_shadings, outcome.unsupported_patterns, outcome.skipped_unmapped_glyphs, outcome.truncated_entities
             ),
             detail.clone(),
         )),
@@ -392,6 +393,7 @@ pub fn import_pdf_in_process(
         "stroked_text_suspected": outcome.stroked_text_suspected,
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
+        "skipped_unmapped_glyphs": outcome.skipped_unmapped_glyphs,
         "approximate_clips": outcome.approximate_clips,
         "stroked_text_rois": stroked_text_rois,
         "dimension_nonplot_layer": outcome.dimension_layer,
