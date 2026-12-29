@@ -91,6 +91,22 @@ function __checkKeys(method, opts, allowed) {
   }
 }
 
+function __optionalNumber(label, value) {
+  if (value !== undefined && !__isFiniteNum(value)) {
+    throw new CoachError("COACH_INVALID_OPTIONS", label + " must be a finite number", { actual: value });
+  }
+  return value;
+}
+
+function __optionalScale(label, value, allowMirror) {
+  __optionalNumber(label, value);
+  if (value !== undefined && (allowMirror ? value === 0 : value <= 0)) {
+    const expected = allowMirror ? "nonzero" : "positive";
+    throw new CoachError("COACH_INVALID_OPTIONS", label + " must be " + expected, { actual: value });
+  }
+  return value;
+}
+
 function __layerSpec(name, opts, previous) {
   if (typeof name !== "string" || !name.trim()) {
     throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string (e.g. d.layer(\"WALL\", { color: 1 }))", {
@@ -1317,15 +1333,28 @@ class Drawing {
       if (r && typeof r === "object" && typeof r.handle === "string" && r.handle.length > 0) return r.handle;
       throw new CoachError("COACH_INVALID_HATCH", "associative hatch ref must be an EntityRef, entity id, or handle_hex");
     }
+    // Validate both spellings once, before any polygon can be staged.
+    const pattern = o.pattern;
+    const isDouble = o.double;
+    if (pattern !== undefined && (typeof pattern !== "string" || !pattern.trim())) {
+      throw new CoachError("COACH_INVALID_OPTIONS", "hatch.pattern must be a non-empty string", { actual: pattern });
+    }
+    if (isDouble !== undefined && typeof isDouble !== "boolean") {
+      throw new CoachError("COACH_INVALID_OPTIONS", "hatch.double must be a boolean", { actual: isDouble });
+    }
+    const scale = __optionalScale("hatch.scale", o.scale);
+    const patternScale = __optionalScale("hatch.pattern_scale", o.pattern_scale);
+    const angle = __optionalNumber("hatch.angleDeg", o.angleDeg);
+    const patternAngle = __optionalNumber("hatch.pattern_angle", o.pattern_angle);
     function applyStyle(ent) {
-      if (o.pattern) ent.pattern = String(o.pattern);
-      if (__isFiniteNum(o.scale)) ent.pattern_scale = o.scale;
-      if (__isFiniteNum(o.pattern_scale)) ent.pattern_scale = o.pattern_scale;
-      if (__isFiniteNum(o.angleDeg)) ent.pattern_angle = o.angleDeg;
-      if (__isFiniteNum(o.pattern_angle)) ent.pattern_angle = o.pattern_angle;
+      if (pattern !== undefined) ent.pattern = pattern;
+      if (scale !== undefined) ent.pattern_scale = scale;
+      if (patternScale !== undefined) ent.pattern_scale = patternScale;
+      if (angle !== undefined) ent.pattern_angle = angle;
+      if (patternAngle !== undefined) ent.pattern_angle = patternAngle;
       if (o.origin) ent.origin = __checkPt(o.origin, "hatch.origin");
       if (o.style) ent.style = String(o.style);
-      if (typeof o.double === "boolean") ent.double = o.double;
+      if (isDouble !== undefined) ent.double = isDouble;
       const lines = o.customLines || o.pattern_lines;
       if (Array.isArray(lines)) ent.pattern_lines = lines;
       if (o.gradient) ent.gradient = o.gradient;
@@ -1797,19 +1826,21 @@ class Drawing {
       o = opts || {};
     }
     __checkKeys("insert", o, ["rotation_deg", "rotation", "scale", "scale_x", "scale_y", "attrs", "attributes"].concat(__COMMON_OPT_KEYS));
+    const rotationDeg = __optionalNumber("insert.rotation_deg", o.rotation_deg);
+    const rotation = __optionalNumber("insert.rotation", o.rotation);
+    const scale = __optionalScale("insert.scale", o.scale);
+    // Only per-axis scales can be negative (mirrored INSERT).
+    const scaleX = __optionalScale("insert.scale_x", o.scale_x, true);
+    const scaleY = __optionalScale("insert.scale_y", o.scale_y, true);
     const ent = {
       type: "insert",
       block: blockName,
       at: at,
-      rotation_deg: __isFiniteNum(o.rotation_deg)
-        ? o.rotation_deg
-        : __isFiniteNum(o.rotation)
-          ? o.rotation
-          : 0,
+      rotation_deg: rotationDeg !== undefined ? rotationDeg : rotation !== undefined ? rotation : 0,
     };
-    if (__isFiniteNum(o.scale)) ent.scale = o.scale;
-    if (__isFiniteNum(o.scale_x)) ent.scale_x = o.scale_x;
-    if (__isFiniteNum(o.scale_y)) ent.scale_y = o.scale_y;
+    if (scale !== undefined) ent.scale = scale;
+    if (scaleX !== undefined) ent.scale_x = scaleX;
+    if (scaleY !== undefined) ent.scale_y = scaleY;
     const attrs = o.attrs || o.attributes;
     if (attrs && typeof attrs === "object") ent.attributes = attrs;
     this._pushEntity(this._applyCommon(ent, o));
