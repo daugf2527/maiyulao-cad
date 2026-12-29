@@ -321,16 +321,26 @@ fn inspect_and_detect_frames(
         || wants("stitched_tables")
         || need_title_block
         || need_degraded;
-    let need_texts = wants("texts")
+    // `dims[].bound_targets` is reported by `dims` and carried into the frame sections.
+    let need_dim_binding = wants("dims") || frames;
+    // Consumers of the deduplicated/stitched text view: the semantic analyzers, the dimension
+    // binder, and the diagnostics derived from it (`needs_oda_fallback` / `oda_fallback_reason`
+    // weigh the text count, `unit_mismatch_warning` scans the texts; `diagonal_headers` and
+    // `degraded` are already covered by `need_grid_tables`). The physical `texts` field needs
+    // no entry: the lossless view is always built because `texts_total` is always projected.
+    let need_dedup_texts = need_dim_binding
         || wants("text_rows")
         || wants("vertical_labels")
+        || wants("needs_oda_fallback")
+        || wants("oda_fallback_reason")
+        || wants("unit_mismatch_warning")
         || need_grid_tables
         || need_title_block
         || need_notes
         || need_callouts;
     let field_needs = LayoutFieldNeeds {
-        dims: wants("dims"),
-        wipeout_texts: need_texts,
+        dim_binding: need_dim_binding,
+        dedup_texts: need_dedup_texts,
         text_rows: wants("text_rows"),
         vertical_labels: wants("vertical_labels"),
         grid_tables: need_grid_tables,
@@ -647,7 +657,7 @@ fn inspect_with_rows_inner(
                 include_occluded: opts.include_occluded,
                 policy: &policy,
             },
-            opts.field_needs.wipeout_texts,
+            opts.field_needs.dedup_texts,
             &mut deps,
             &mut accum.texts,
         );
@@ -688,7 +698,7 @@ fn inspect_with_rows_inner(
     let bbox = sheet_bbox.clone();
     accum.boxes = Vec::new();
     accum.box_is_text = Vec::new();
-    if opts.field_needs.dims {
+    if opts.field_needs.dim_binding {
         bind_dim_targets_rs(
             &mut accum.dims,
             &accum.geom_anchors,
@@ -827,25 +837,30 @@ fn inspect_with_rows_inner(
     })
 }
 
+/// Resolve the shared WIPEOUT/XREF scene and build the text views of one inspected layout.
+///
+/// [`apply_wipeout_and_xref_texts`] always runs, whatever `--fields` selects: the tracked scene
+/// build records the XREF closure in `deps` (the `v2:` `doc_id` is derived from it; skipping it
+/// collapses a closure's identity to the bare host token), reports the XREF cycle count and the
+/// WIPEOUT occlusion count, and filters/projects the physical texts behind the always-projected
+/// `texts_total` / `stitched_tokens_total`. Only the deduplicated/stitched view, consumed solely
+/// by internal analyzers, is skipped when `need_dedup_texts` is false.
+///
+/// Returns `(wipeout_xref, dedup_texts, lossless_texts, stitched_tokens_total)`.
 fn prepare_inspect_texts(
     ctx: &DocViewContext<'_>,
     opts: &layout_analysis::WipeoutXrefOpts<'_>,
-    need_texts: bool,
+    need_dedup_texts: bool,
     deps: &mut fidelity_ext::XrefDependencies,
     texts: &mut Vec<TextItem>,
 ) -> (layout_analysis::WipeoutXrefResult, Vec<TextItem>, Vec<TextItem>, usize) {
-    if !need_texts {
-        *texts = Vec::new();
-        return (
-            layout_analysis::WipeoutXrefResult { occluded_entities_count: 0, xref_cycle_cnt: 0 },
-            Vec::new(),
-            Vec::new(),
-            0,
-        );
-    }
     let wipeout_xref = apply_wipeout_and_xref_texts(ctx, opts, deps, texts);
     let raw = std::mem::take(texts);
-    let dedup_texts = dedup_and_stitch_texts_rs(raw.clone());
+    let dedup_texts = if need_dedup_texts {
+        dedup_and_stitch_texts_rs(raw.clone())
+    } else {
+        Vec::new()
+    };
     let (lossless_texts, stitched_tokens_total) = prepare_lossless_texts_rs(raw);
     (wipeout_xref, dedup_texts, lossless_texts, stitched_tokens_total)
 }
